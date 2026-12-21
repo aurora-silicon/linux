@@ -132,7 +132,7 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
-/* Largest PCM buffer, and the playback preallocation: 3 MiB. */
+/* Largest PCM buffer: 3 MiB. */
 #define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
 
 struct mca_cluster {
@@ -1069,10 +1069,8 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	/*
-	 * The capture buffer is not preallocated (see mca_pcm_new()), so the
-	 * core does not bound it by a preallocation: bound it here, at the size
-	 * the playback preallocation (and formerly the capture one) allows. An
-	 * unbounded maximum lets a client that sets no buffer size, such as
+	 * Neither stream is bounded by a preallocation (see mca_pcm_new()).
+	 * An unbounded maximum lets a client that sets no buffer size, such as
 	 * speakersafetyd on the speaker sense PCM, ask for gigabytes and fail
 	 * hw_params with -ENOMEM.
 	 */
@@ -1388,6 +1386,7 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		struct snd_pcm_substream *substream =
 			rtd->pcm->streams[i].substream;
 		struct dma_chan *chan;
+		int type, ret;
 
 		if (!substream)
 			continue;
@@ -1410,14 +1409,13 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		 * Allocated at hw_params to the buffer's own size, as ALSA syncs
 		 * the whole allocation on every read.
 		 */
-		if (i == SNDRV_PCM_STREAM_CAPTURE)
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_NONCOHERENT,
-						   chan->device->dev, 0, SIZE_MAX);
-		else
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-						   chan->device->dev, MCA_BUFFER_BYTES_MAX,
-						   SIZE_MAX);
+		type = i == SNDRV_PCM_STREAM_CAPTURE ? SNDRV_DMA_TYPE_NONCOHERENT :
+						       SNDRV_DMA_TYPE_DEV_IRAM;
+		ret = snd_pcm_set_managed_buffer(substream, type, chan->device->dev,
+						 0, SIZE_MAX);
 		dma_release_channel(chan);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
