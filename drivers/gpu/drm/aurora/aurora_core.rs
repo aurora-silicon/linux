@@ -17097,4 +17097,66 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_classic_power_schedule_first_busy_after_idle() {
+        // First submit after idle with a due sample brings forward an unsettled 250 ms backstop
+        // timer immediately via ModMs(0) and sets force_sample off the submit path.
+        eqs!(
+            power::classic_power_schedule(
+                true, false, true, false, true, true, Some(power::ZONE_POLL_FAST_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(0), true),
+            // First submit after idle with only CLPC attached and a due sample refreshes at 0 ms.
+            power::classic_power_schedule(
+                true, false, false, true, true, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(0), false),
+            // Rapid submit-wait-repeat (< SAMPLE_NS since last sample, no long idle poll queued)
+            // stays on ArmMs so small depth-1 jobs never wake the worker on every submit.
+            power::classic_power_schedule(
+                true, false, true, true, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ArmMs(5), false),
+            // If an idle worker sampled < SAMPLE_NS ago and armed a 250 ms backstop poll, the
+            // first submit still brings that long poll forward to the next sample deadline.
+            power::classic_power_schedule(
+                true, false, true, false, false, true, Some(4_000_000),
+            ) => (power::ClassicPowerSchedule::ModMs(4), false),
+            // Subsequent submits while already busy keep ArmMs.
+            power::classic_power_schedule(
+                true, true, true, true, true, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ArmMs(5), false),
+            // Worker reschedules with ModMs when cooling or CLPC is attached.
+            power::classic_power_schedule(
+                false, true, true, false, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            power::classic_power_schedule(
+                false, true, false, true, false, false, Some(power::SAMPLE_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            // First submit after idle with neither cooling nor CLPC brings forward a long decay
+            // timer without churning when no long poll is queued.
+            power::classic_power_schedule(
+                true, false, false, false, false, true, Some(power::RAMP_WINDOW_NS),
+            ) => (power::ClassicPowerSchedule::ModMs(5), false),
+            // Idle worker with no next deadline schedules nothing.
+            power::classic_power_schedule(
+                false, false, false, false, false, false, None,
+            ) => (power::ClassicPowerSchedule::None, false)
+        );
+    }
+
+    #[test]
+    fn test_classic_tx_remaining_mask_order() {
+        let all = (1u32 << 1) | (1u32 << 0) | (1u32 << 2);
+        let render = (1u32 << 1) | (1u32 << 0);
+        eqs!(
+            // Failure on FS (1) keeps FS, TA, and Compute in strict [1, 0, 2] retry order.
+            fw::classic_tx_remaining_mask(all, 1) => all,
+            // Failure on TA (0) assumes FS already rang and retries TA + Compute.
+            fw::classic_tx_remaining_mask(all, 0) => (1u32 << 0) | (1u32 << 2),
+            // Failure on Compute (2) retries only Compute.
+            fw::classic_tx_remaining_mask(all, 2) => 1u32 << 2,
+            // Render pair failing at FS retries both FS and TA; failing at TA retries only TA.
+            fw::classic_tx_remaining_mask(render, 1) => render,
+            fw::classic_tx_remaining_mask(render, 0) => 1u32 << 0
+        );
+    }
 }
