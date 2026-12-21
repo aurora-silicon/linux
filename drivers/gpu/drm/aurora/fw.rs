@@ -5421,6 +5421,8 @@ pub(crate) struct Firmware {
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     #[pin]
     clpc_set_lock: Mutex<()>,
+    #[pin]
+    m5_effort: SpinLockIrq<power::M5Effort>,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
@@ -6140,6 +6142,7 @@ impl Firmware {
                 m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
                 clpc_set_lock <- new_mutex!(()),
+                m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -10261,9 +10264,10 @@ impl Firmware {
         };
         if let Some(prev) = prev {
             shim::clpc_set_power_mw(prev.raw(), 0);
-            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut());
+            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut(), false);
             shim::clpc_quiesce(prev.raw());
         }
+        self.m5_effort.lock().reset();
         self.restore_clpc_effort();
         if next_raw != 0 { self.clpc_raw.store(next_raw, Ordering::Release); }
     }
@@ -10280,7 +10284,7 @@ impl Firmware {
                         } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr);
+                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.is_m5_family());
                 }
             }
         }
@@ -10385,13 +10389,31 @@ impl Firmware {
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
+    fn m5_desired_effort(&self) -> (u32, u64) {
+        if !self.spec.is_m5_family() {
+            return (power::FULL_EFFORT, 0);
+        }
+        let now = crate::fence::now_ns();
+        let bound = self.feed.bound(now);
+        let waiters = shim::out_waiters();
+        let compute_waiters = shim::out_compute_waiters();
+        let mut st = self.m5_effort.lock();
+        st.note_bound(bound);
+        st.note_waiters(now, waiters);
+        st.note_compute_waiters(now, compute_waiters);
+        (power::m5_submission_effort(true, &st), waiters.1)
+    }
+
     #[inline]
     pub(crate) fn poke_clpc(&self) {
         self.sksm_clpc_busy_publish();
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
-            if !raw.is_null() { shim::clpc_poke(raw); }
+            if !raw.is_null() {
+                let (effort, seen_waits) = self.m5_desired_effort();
+                shim::clpc_poke_effort(raw, effort, seen_waits);
+            }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.note_m5_thermal_activity();
@@ -13978,9 +14000,10 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
+        self.m5_effort.lock().reset();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
-            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false);
         }
     }
 

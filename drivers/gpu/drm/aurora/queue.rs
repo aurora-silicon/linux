@@ -1885,6 +1885,7 @@ type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
 struct OutputAnchor {
     index: usize,
     scope: Option<(Fence, shim::OutFence)>,
+    anchor_out: Option<shim::OutFence>,
     tl_node: Option<shim::TimelineNode>,
 }
 
@@ -5841,33 +5842,71 @@ pub(crate) fn m5_tvb_should_promote(
 ) -> bool { want && !promoted && submitted != 0 && in_flight == 0 && !deferred() && drained() }
 
 impl KickOutputs {
-    fn attach(&mut self, fence: Fence, timeline: Option<&shim::ProgressTimeline>) -> Result {
+    fn attach(
+        &mut self, fence: Fence, timeline: Option<&shim::ProgressTimeline>,
+        track_waiters: bool, compute_only: bool, extra_out: Option<shim::OutFence>,
+    ) -> Result {
         attach_out_syncs(
             &mut self.stack, self.len, core::mem::take(&mut self.heap), self.anchor.take(), fence,
-            timeline,
+            timeline, track_waiters, compute_only, extra_out,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_out_syncs(
     stack_out: &mut [Option<OutSync>; 4], stack_out_len: usize, mut heap_out: KVec<OutSync>,
     anchor: Option<OutputAnchor>, final_fence: Fence, timeline: Option<&shim::ProgressTimeline>,
+    track_waiters: bool, compute_only: bool, extra_out: Option<shim::OutFence>,
 ) -> Result {
     let anchor_idx = anchor.as_ref().map(|a| a.index);
-    let (scope, tl_node) = match anchor { Some(a) => (a.scope, a.tl_node), None => (None, None) };
+    let (scope, anchor_out, tl_node) = match anchor {
+        Some(a) => (a.scope, a.anchor_out, a.tl_node),
+        None => (None, None, None),
+    };
+    let mut anchor_fence: Option<Fence> = None;
     if let Some(aidx) = anchor_idx {
         let slot_ref = if aidx < stack_out_len { stack_out[aidx].as_mut().ok_or(EINVAL)? } else {
             &mut heap_out[aidx - stack_out_len]
         };
         let (ref obj, _, point, ref mut chain_opt) = *slot_ref;
-        if let Some(chain) = chain_opt.take() { obj.add_point(chain, &final_fence, point); }
+        let chain_fence = if track_waiters {
+            if let Some(ao) = anchor_out {
+                ao.arm_exported(&[final_fence.raw()], None, compute_only)
+            } else {
+                final_fence.clone()
+            }
+        } else {
+            final_fence.clone()
+        };
+        if let Some(chain) = chain_opt.take() { obj.add_point(chain, &chain_fence, point); }
         if let (Some(tl), Some(node)) = (timeline, tl_node) {
-            tl.arm_syncobj(node, obj, &final_fence, point);
+            tl.arm_syncobj(node, obj, &chain_fence, &final_fence, point);
         }
+        anchor_fence = Some(chain_fence);
     }
     let exported_fence = match scope {
-        Some((previous, scope)) => scope.arm(&[previous.raw(), final_fence.raw()], None),
-        None => final_fence,
+        Some((previous, scope)) => {
+            if track_waiters {
+                scope.arm_exported(&[previous.raw(), final_fence.raw()], None, compute_only)
+            } else {
+                scope.arm(&[previous.raw(), final_fence.raw()], None)
+            }
+        }
+        None => {
+            if let Some(af) = anchor_fence {
+                af
+            } else if track_waiters {
+                if let Some(eo) = extra_out {
+                    eo.arm_exported(&[final_fence.raw()], None, compute_only)
+                } else {
+                    shim::out_mark_exported(&final_fence, compute_only);
+                    final_fence
+                }
+            } else {
+                final_fence
+            }
+        }
     };
     for (i, slot) in stack_out[..stack_out_len].iter_mut().enumerate() {
         if Some(i) == anchor_idx { continue; }
@@ -8524,7 +8563,9 @@ impl Queue {
             }
         }
         if !resumed {
-            *outputs = Self::prepare_outputs(file, out_syncs)?;
+            *outputs = Self::prepare_outputs(
+                file, out_syncs, self.spec.is_m5_family(), &self.progress_timeline,
+            )?;
             *out = OutFenceLease::take(self);
         }
         let stopped = if out.fence.is_none() {
@@ -8576,6 +8617,7 @@ impl Queue {
     }
     fn prepare_outputs(
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
+        track_waiters: bool, timeline: &shim::ProgressTimeline,
     ) -> Result<KickOutputs> {
         let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
         let mut stack_out_len = 0usize;
@@ -8629,16 +8671,24 @@ impl Queue {
             if out_syncs.len() > 1 {
                 if let Some(prev) = anchor.fence_get().filter(|f| !shim::fence_is_signaled(f.raw()))
                 {
-                    scope = Some((prev, shim::OutFence::new().ok_or(ENOMEM)?));
+                    let scope_prev = if track_waiters {
+                        timeline.scope_prev(&prev).unwrap_or(prev)
+                    } else {
+                        prev
+                    };
+                    scope = Some((scope_prev, shim::OutFence::new().ok_or(ENOMEM)?));
                 }
             }
         }
+        let anchor_out = if track_waiters && anchor_idx.is_some() {
+            Some(shim::OutFence::new().ok_or(ENOMEM)?)
+        } else { None };
         let tl_node = if anchor_idx.is_some() {
             Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
         } else { None };
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
-            anchor: anchor_idx.map(|index| OutputAnchor { index, scope, tl_node }),
+            anchor: anchor_idx.map(|index| OutputAnchor { index, scope, anchor_out, tl_node }),
             published: false,
         })
     }
@@ -11393,7 +11443,7 @@ impl Queue {
                 of.arm(&leaves[..n], None)
             }
         };
-        outputs.attach(fence, Some(&self.progress_timeline))?;
+        outputs.attach(fence, Some(&self.progress_timeline), false, false, None)?;
         Ok(Next::Done)
     }
     #[inline(never)]
@@ -12441,6 +12491,9 @@ impl Queue {
             }
             None => {}
         }
+        let compute_only = pending.iter().any(Option::is_some)
+            && rend.iter().all(Option::is_none)
+            && foreign.iter().all(Option::is_none);
         let mut all: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
         for (a, p) in all.iter_mut().zip(core::iter::Iterator::chain(
             core::iter::Iterator::chain(pending.into_iter(), rend), foreign,
@@ -12463,7 +12516,15 @@ impl Queue {
                 of.arm(&leaves[..n], None)
             }
         };
-        outputs.attach(final_fence, Some(&self.progress_timeline))?;
+        let track_waiters = self.spec.is_m5_family() && n != 0;
+        let extra_out = if track_waiters && n == 1 && outputs.anchor.is_none() {
+            out.fence.take()
+        } else {
+            None
+        };
+        outputs.attach(
+            final_fence, Some(&self.progress_timeline), track_waiters, compute_only, extra_out,
+        )?;
         Ok(Next::Done)
     }
     #[allow(clippy::too_many_arguments)]
@@ -12674,7 +12735,9 @@ impl Queue {
             Ok(fence) => {
                 outputs.published = false;
                 if published { self.fw.arm_progress_watchdog(); }
-                outputs.attach(fence, Some(&self.progress_timeline))?;
+                outputs.attach(
+                    fence, Some(&self.progress_timeline), self.spec.is_m5_family(), false, None,
+                )?;
                 Ok(Next::Done)
             }
             Err(e) => self.kick_failed(e, published, outputs, out).map(|()| Next::Done),
@@ -12999,7 +13062,7 @@ impl Queue {
         let refusal = e == ENOMEM || e == ENOSPC;
         if refusal && !published { return Err(e); }
         let failed = self.failed_fence(published, out);
-        outputs.attach(failed, Some(&self.progress_timeline))?;
+        outputs.attach(failed, Some(&self.progress_timeline), false, false, None)?;
         Err(if refusal { EIO } else { e })
     }
     fn failed_fence(&self, published: bool, out: &mut OutFenceLease<'_>) -> Fence {
@@ -15753,7 +15816,7 @@ mod kick_output_tests {
         let another = uapi::drm_aurora_kick { prod_bytes: 64, ..request };
         if saved.matches(&another) { return Ok(false); }
         let failed = saved.fence.take().ok_or(EINVAL)?.arm(&[published.raw()], Some(EIO));
-        saved.outputs.attach(failed.clone(), None)?;
+        saved.outputs.attach(failed.clone(), None, false, false, None)?;
         let point = timeline.fence_get().ok_or(EINVAL)?.chain_find_seqno(1)?.ok_or(EINVAL)?;
         if shim::fence_is_signaled(point.raw()) { return Ok(false); }
         slot.retire_hardirq(stamp, 1);
