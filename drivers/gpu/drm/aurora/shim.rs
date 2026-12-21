@@ -500,6 +500,9 @@ shim_result!(
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
     ): c_int;
+    fn display_prepare => aurora_shim_display_prepare(
+        dev: *mut bindings::device, compat: *const c_char,
+    ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(

@@ -489,6 +489,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     })
             }
             let spec = if chip_id == 0x8142 {
+                if crate::fw_compat::needs_m5_backend(dev) {
+                    return Err(ENODEV);
+                }
                 select_t8142_spec(dev)?
             } else {
                 base_spec
@@ -496,7 +499,6 @@ impl platform::Driver for AuroraPlatformDriver {
             #[inline(never)]
             fn select_and_validate_fw(
                 dev: &kernel::device::Device,
-                raw_dev: *mut bindings::device,
                 mut spec: &'static chip::ChipSpec,
             ) -> Result<(&'static chip::ChipSpec, &'static crate::abi::AbiProfile)> {
                 let version = crate::fw_compat::read_os_fw_version(dev);
@@ -520,10 +522,13 @@ impl platform::Driver for AuroraPlatformDriver {
                         return Err(ENODEV);
                     }
                 }
-                crate::abi::validate_device_handoff(spec, raw_dev)?;
+                crate::abi::validate_device_handoff(spec, dev)?;
                 Ok((spec, prof))
             }
-            let (spec, profile) = select_and_validate_fw(dev, raw_dev, spec)?;
+            let (spec, profile) = select_and_validate_fw(dev, spec)?;
+            if let Some(display) = spec.classic.and_then(|layout| layout.display_compatible) {
+                crate::shim::display_prepare(raw_dev, display.as_ptr())?;
+            }
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };

@@ -5797,10 +5797,12 @@ mod tests {
                 let spec = chip::select_sksm_for_fw(base, ver);
                 let prof = abi::select_profile(spec, Some(ver));
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
-                    && !abi::firmware_predates_profile(spec, prof, ver);
+                    && !abi::firmware_predates_profile(spec, prof, ver)
+                    && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
                 let expected = match spec.gpu_gen {
                     13 | 14 => false,
                     15 | 16 => ver >= [27, 2, 0],
+                    _ if spec.chip_id == 0x8142 => ver >= [27, 0, 0],
                     _ => true,
                 };
                 eqs!(eligible => expected);
@@ -5811,6 +5813,24 @@ mod tests {
         let prof = abi::select_profile(dual, Some(old));
         checks!([prof.major, prof.minor, prof.patch] == old,
             !abi::firmware_predates_profile(dual, prof, old));
+    }
+
+    #[test]
+    fn test_classic_display_and_handoff() {
+        for (id, display) in [
+            (0x8132, Some(c"apple,t8132-display-subsystem")),
+            (0x8122, Some(c"apple,t8122-display-subsystem")),
+            (0x6030, Some(c"apple,t6030-display-subsystem")),
+            (0x6031, Some(c"apple,t6031-display-subsystem")),
+            (0x6034, Some(c"apple,t6031-display-subsystem")),
+            (0x6032, None),
+        ] {
+            let layout = ok!(chip::lookup_by_id(id)).classic_layout();
+            let h = ok!(layout.handoff.as_ref());
+            assert_eq!(layout.display_compatible, display);
+            assert_eq!(h.version, 2);
+            assert_eq!(h.compat.is_none(), id == 0x8132);
+        }
     }
 
     #[test]
@@ -10989,7 +11009,7 @@ mod tests {
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
         let h = ok!(spec.classic_layout().handoff.as_ref());
         assert_eq!(h.property, c"apple,g16-handoff-version");
-        assert_eq!(h.compat, [27, 2]);
+        assert_eq!(h.compat, Some([27, 2]));
 
         let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
         opp.count = 9;

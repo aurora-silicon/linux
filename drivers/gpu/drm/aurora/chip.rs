@@ -250,7 +250,7 @@ pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 8;
 pub(crate) struct ClassicHandoff {
     pub(crate) property: &'static CStr,
     pub(crate) version: u32,
-    pub(crate) compat: [u32; 2],
+    pub(crate) compat: Option<[u32; 2]>,
     pub(crate) seg_flags: [u32; 3],
 }
 
@@ -261,6 +261,8 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Native display supplier, if described by this family of device trees.
+    pub(crate) display_compatible: Option<&'static CStr>,
     /// Where on the PPL handoff page a firmware that powers the GPU off while idle records
     /// whether it is powered; `None` where it publishes no such byte (stock g16/hw.rs
     /// `FwLayout::powered`).
@@ -320,9 +322,21 @@ pub(crate) struct ClassicLayout {
     pub(crate) fs_uma_ptc: u64,
 }
 
+const G16_HANDOFF: ClassicHandoff = ClassicHandoff {
+    property: c"apple,g16-handoff-version",
+    version: 2,
+    compat: Some([27, 2]),
+    seg_flags: [0x1, 0x10, 0x0],
+};
+
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
-    handoff: None,
+    // Aura's M4 loader publishes the segment layout without apple,firmware-compat.
+    handoff: Some(ClassicHandoff {
+        compat: None,
+        ..G16_HANDOFF
+    }),
+    display_compatible: Some(c"apple,t8132-display-subsystem"),
     handoff_powered: Some(CLASSIC_HANDOFF_POWERED),
     tx_ring_header: false,
     main_core_slots: None,
@@ -361,10 +375,9 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: Some(ClassicHandoff {
         property: c"apple,m3-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
+        ..G16_HANDOFF
     }),
+    display_compatible: Some(c"apple,t8122-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: false,
     main_core_slots: None,
@@ -395,7 +408,8 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
 
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
-    handoff: None,
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6030-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(20),
@@ -430,12 +444,8 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
 /// +0x3020 total power object size), and four-cluster compute/FS scaling words.
 pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15C_27_2,
-    handoff: Some(ClassicHandoff {
-        property: c"apple,g16-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
-    }),
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6031-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(40),
@@ -469,6 +479,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
 /// Eight cluster voltage lanes, two-die CS/AFR tables, 8-cluster preemption tail
 /// (0xd80 + 8 * 0x700 = 0x4580, 32 KiB buffer) and 1 MiB compute context store.
 pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
+    display_compatible: None,
     main_core_slots: Some(80),
     voltage_lanes: 8,
     aux_dies: 2,
