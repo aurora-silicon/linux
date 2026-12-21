@@ -994,14 +994,24 @@ impl SepData {
         }
     }
 
-    /// Tells the enclave the keyboard's link went up or down (0x09). On an
-    /// acknowledged link-up the lifecycle moves on; a link-down answers
-    /// nothing.
+    /// Tells the enclave the keyboard's link went up or down (0x09). An
+    /// acknowledged link-up feeds `Event::Connected`; an acknowledged
+    /// link-down feeds no event back. Any unacknowledged exchange reports
+    /// `Event::Failed`, which lets the lifecycle fall back to a new session
+    /// if a link-up was reusing one from before.
     fn stac_run_connection_state(&self, id: &AccessoryId, up: bool) -> Option<Event> {
         let req = stac_ops::connection_state_request(id, up);
         match self.stac_call(stac_ops::Op::ConnectionState, &req, 0) {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {
                 up.then_some(Event::Connected)
+            }
+            Ok(crate::stac::Reply::Refused(status)) if up => {
+                dev_info_ratelimited!(
+                    self.dev,
+                    "stac: connection state 1 refused (status {:#x})\n",
+                    status
+                );
+                Some(Event::Failed)
             }
             other => {
                 dev_info_ratelimited!(
