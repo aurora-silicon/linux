@@ -1888,6 +1888,19 @@ out:
 	return false;
 }
 
+static bool apple_nvme_crypto_key_supported(const struct blk_crypto_key *key)
+{
+	const struct blk_crypto_config *cfg = &key->crypto_cfg;
+
+	if (WARN_ON_ONCE(cfg->crypto_mode != BLK_ENCRYPTION_MODE_AES_256_XTS ||
+			 cfg->key_type != BLK_CRYPTO_KEY_TYPE_HW_WRAPPED ||
+			 cfg->data_unit_size != APPLE_NVME_CRYPTO_DATA_UNIT_SIZE))
+		return false;
+
+	/* The blk-crypto profile cannot advertise a wrapped key size. */
+	return key->size == APPLE_NVME_CRYPTO_KEY_SIZE;
+}
+
 /*
  * Sets up the command of req, maps its data and starts it. The caller issues
  * it with apple_nvme_submit_cmd(), or apple_nvme_fill_tcb() and
@@ -1910,19 +1923,10 @@ static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
 	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;
-	if (unlikely(req->crypt_ctx)) {
-		const struct blk_crypto_key *key = req->crypt_ctx->bc_key;
-
-		if (WARN_ON_ONCE(key->size != APPLE_NVME_CRYPTO_KEY_SIZE ||
-				 key->crypto_cfg.crypto_mode !=
-					 BLK_ENCRYPTION_MODE_AES_256_XTS ||
-				 key->crypto_cfg.key_type !=
-					 BLK_CRYPTO_KEY_TYPE_HW_WRAPPED ||
-				 key->crypto_cfg.data_unit_size !=
-					 APPLE_NVME_CRYPTO_DATA_UNIT_SIZE)) {
-			ret = BLK_STS_NOTSUPP;
-			goto out_free_cmd;
-		}
+	if (unlikely(req->crypt_ctx) &&
+	    !apple_nvme_crypto_key_supported(req->crypt_ctx->bc_key)) {
+		ret = BLK_STS_NOTSUPP;
+		goto out_free_cmd;
 	}
 
 	if (blk_rq_nr_phys_segments(req)) {

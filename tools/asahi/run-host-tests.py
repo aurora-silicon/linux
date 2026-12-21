@@ -14,7 +14,9 @@ need the hardware are listed as such). A new test that is not registered fails
 the run, so it cannot be silently skipped.
 
 Negative controls read older revisions with `git show`, so the checkout needs
-the commits (a full or treeless clone, not a depth-1 one).
+the commits (a full or treeless clone, not a depth-1 one). In a partial clone
+git fetches the old trees and blobs on demand; the tests find a `git` wrapper
+first on PATH that runs a read-only git command again after a transport error.
 
 A test that reads device trees gets '{dtc}', this tree's scripts/dtc/dtc, built
 with the kconfig tool unless --dtc names one.
@@ -49,6 +51,70 @@ KILL = 'kill'
 # a Rust panic (exit 101). A Python traceback means the harness itself broke.
 KILL_SIGN = re.compile(r'FAIL line [0-9]+|Assertion|": -6\b|"exit": 101\b|panicked at')
 BROKEN_SIGN = re.compile(r'Traceback \(most recent call last\)')
+
+# A partial (treeless or blobless) clone fetches the trees and blobs of an old revision from the remote on demand, one
+# connection per test. Many tests at once can lose such a fetch to the network ("SSL connection timeout", then "could
+# not fetch <oid> from promisor remote" after ~5 minutes), which failed the test rather than the code. The tests run
+# with this wrapper first on PATH: a read-only command that fails with a transport error runs again after a pause, one
+# retry at a time. Anything else runs the real git directly.
+GIT_RETRY = r'''#!{python} -I
+import fcntl, os, subprocess, sys, time
+
+REAL = {real!r}
+LOCK = {lock!r}
+READ_ONLY = {{'archive', 'blame', 'cat-file', 'describe', 'diff', 'diff-tree', 'for-each-ref', 'grep', 'log',
+             'ls-files', 'ls-tree', 'merge-base', 'name-rev', 'rev-list', 'rev-parse', 'show'}}
+TRANSIENT = (b'from promisor remote', b'unable to access', b'RPC failed', b'early EOF', b'remote end hung up',
+             b'Could not resolve host', b'Connection timed out', b'Connection reset', b'SSL connection timeout')
+DELAYS = (10, 30, 60)
+
+
+def command(args):
+    i = 0
+    while i < len(args):
+        if args[i] in ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path'):
+            i += 2
+        elif args[i].startswith('-'):
+            i += 1
+        else:
+            return args[i]
+    return None
+
+
+args = sys.argv[1:]
+if command(args) not in READ_ONLY or any(a == '--stdin' or a.startswith('--batch') for a in args):
+    os.execv(REAL, [REAL] + args)
+for attempt in range(len(DELAYS) + 1):
+    if attempt:
+        with open(LOCK, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.run([REAL] + args, stdin=subprocess.DEVNULL, capture_output=True)
+    else:
+        p = subprocess.run([REAL] + args, stdin=subprocess.DEVNULL, capture_output=True)
+    if p.returncode == 0 or attempt == len(DELAYS) or not any(t in p.stderr for t in TRANSIENT):
+        break
+    sys.stderr.write(f'git-retry: git {{command(args)}} failed on a transport error (attempt {{attempt + 1}}): '
+                     f'{{p.stderr.decode(errors="replace").strip().splitlines()[-1]}}; '
+                     f'again in {{DELAYS[attempt]}} s\n')
+    sys.stderr.flush()
+    time.sleep(DELAYS[attempt])
+sys.stdout.buffer.write(p.stdout)
+sys.stderr.buffer.write(p.stderr)
+sys.exit(p.returncode)
+'''
+
+
+def git_retry(work, real=None):
+    """Write the git wrapper into work/git-retry and return that directory (None without a git on PATH)."""
+    real = real or shutil.which('git')
+    if not real:
+        return None
+    d = work / 'git-retry'
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / 'git'
+    path.write_text(GIT_RETRY.format(python=sys.executable, real=str(Path(real).resolve()), lock=str(d / 'lock')))
+    path.chmod(0o755)
+    return d
 
 
 def out(flag='--out'):
@@ -654,6 +720,7 @@ ASAHI_TESTS = {
                                    'ignore-no-window-r0', 'ignore-no-window-ctrl',
                                    'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
+    'apple-dart-dcp-dtb-tests.py': [(['--dtc', '{dtc}'], PASS)],
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -2460,10 +2527,12 @@ def kill_group(p):
         pass
 
 
-def run(job, timeout):
+def run(job, timeout, git_dir=None):
     label, cmd, cwd, expect, d, extra = job
     (d / 'tmp').mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TMPDIR=str(d / 'tmp'), **extra)
+    if git_dir:
+        env['PATH'] = str(git_dir) + os.pathsep + env.get('PATH', os.defpath)
     start = time.monotonic()
     # Each test runs in its own session: a timeout (or an interrupted run) stops the test and everything it started, such
     # as a compiler or a `git show` of an old revision, which would otherwise outlive it, re-parented to init.
@@ -2577,11 +2646,12 @@ def run_all(args, work):
     todo = jobs(work, conf.resolve(), dtc.resolve())
     if args.only:
         todo = [j for j in todo if args.only in j[0]]
+    git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []
     start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for label, ok, why, took, log in pool.map(lambda j: run(j, args.timeout), todo):
+        for label, ok, why, took, log in pool.map(lambda j: run(j, args.timeout, git_dir), todo):
             print(f'{"ok" if ok else "FAIL"} {label} ({took:.1f}s){"" if ok else ": " + why}', flush=True)
             if not ok:
                 failed.append((label, log))

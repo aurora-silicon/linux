@@ -89,7 +89,8 @@ thread_local! {
     static ATTACH_ERROR: Cell<bool> = const { Cell::new(false) };
     static PROBE_ERROR: Cell<i32> = const { Cell::new(0) };
     static PRE_ACTIVATION: Cell<u32> = const { Cell::new(0) };
-    static G15_PLUS_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static G15_PLUS_PARAM: Cell<i32> = const { Cell::new(-1) };
+    static VERSION: Cell<Option<[u32; 3]>> = const { Cell::new(None) };
 }
 struct Core<'a>(PhantomData<&'a ()>);
 struct Device { data: Cell<*mut core::ffi::c_void>, g16_handoff: bool }
@@ -226,7 +227,11 @@ mod driver {
             })
         }
     }
-    pub fn g15_plus_enabled() -> bool { G15_PLUS_ENABLED.with(Cell::get) }
+    // BINDING_POLICY
+    pub fn g15_plus_enabled() -> bool { should_bind_generation(true, true, -1, G15_PLUS_PARAM.get()) }
+    pub fn g15_g16_enabled(_: &Device) -> bool {
+        fixed_profile_enabled(true, G15_PLUS_PARAM.get(), VERSION.get())
+    }
     pub struct AsahiPlatformDriverData<'bound> { value: u8, bound: PhantomData<&'bound ()> }
     pub struct AsahiPlatformDriver;
     impl AsahiPlatformDriver {
@@ -258,6 +263,8 @@ fn callback<'bound, T: platform::Driver>(
     // CALLBACK
 }
 fn reset(fail_alloc: bool, touch: bool, error: i32) {
+    REPROBE.store(false, Ordering::Release);
+    VERSION.set(Some([27, 2, 0]));
     MODULE_READY.store(true, Ordering::Release);
     BINDING_READY.set(false);
     QUEUE_SHARE_READY.set(false);
@@ -265,7 +272,7 @@ fn reset(fail_alloc: bool, touch: bool, error: i32) {
     EXEC_SHARE_READY.set(false);
     G17_READY.set(false);
     FAIL_ALLOC.set(fail_alloc); TOUCH.set(touch); PROBE_ERROR.set(error);
-    RETAINED.set(false); ALLOCS.set(0); PROBES.set(0); G15_PLUS_ENABLED.set(true);
+    RETAINED.set(false); ALLOCS.set(0); PROBES.set(0); G15_PLUS_PARAM.set(1);
 }
 static CFG: Config = Config { name: "test", chip_id: 0x6030 };
 static PDEV: platform::Device<Core<'static>> = platform::Device {
@@ -347,7 +354,7 @@ fn main() {
     assert_eq!(PROBES.get(), 0);
     println!("g16-handoff-declined: PASS");
     reset(false, true, 0);
-    G15_PLUS_ENABLED.set(false);
+    G15_PLUS_PARAM.set(0);
     let pdev = platform::Device {
         base: Device { data: Cell::new(core::ptr::null_mut()), g16_handoff: false },
         ctx: PhantomData,
@@ -360,6 +367,57 @@ fn main() {
     assert_eq!(PROBES.get(), 0);
     println!("g15-plus-disabled-declined: PASS");
     module_cases();
+    // Coexistence yields by generation, but a pre-27.2 GPU needs the retry.
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+    VERSION.set(Some([26, 6, 2]));
+    G15_PLUS_PARAM.set(0);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+    G15_PLUS_PARAM.set(-1);
+    ACTIVATED.set(false);
+    MODULE_READY.store(false, Ordering::Release);
+    PDEV.base.data.set(core::ptr::null_mut());
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+    assert_eq!(PROBES.get(), 0);
+    g15::activate();
+    assert!(ACTIVATED.get());
+    assert_eq!(PROBES.get(), 1);
+    unsafe { drop(Box::from_raw(PDEV.base.data.get().cast::<Driver<'_>>())); }
+    // Unfilled <0 0 0> GPU placeholders fall through to /chosen, then keep drm/aurora.
+    let zero = [0u8; 12];
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"27.2\0"), None);
+    assert_eq!(ver, Some([27, 2, 0]));
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), None, Some(b"26.6.2\0"));
+    assert_eq!(ver, Some([26, 6, 2]));
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    PDEV.base.data.set(core::ptr::null_mut());
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Ok(0));
+    assert_eq!(PROBES.get(), 1);
+    unsafe { drop(Box::from_raw(PDEV.base.data.get().cast::<Driver<'_>>())); }
+
+    let ver = driver::fw_compat::resolve_os_fw_version(Some(&zero), None, None);
+    assert_eq!(ver, None);
+    reset(false, true, 0);
+    G15_PLUS_PARAM.set(-1);
+    VERSION.set(ver);
+    assert_eq!(callback::<Driver<'static>>(&PDEV, Some(&cfg)), Err(ENODEV));
+
+    assert_eq!(
+        driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"0.0.0\0"), Some(b"0.0\0")),
+        None,
+    );
+    assert_eq!(
+        driver::fw_compat::resolve_os_fw_version(Some(&zero), Some(b"0.0.0\0"), Some(b"27.2\0")),
+        Some([27, 2, 0]),
+    );
 }
 '''
 
@@ -406,6 +464,18 @@ def main():
                 raise RuntimeError("vendored host dependency failed: " + name + "\n" + built.stderr)
         (out / "host-dependency-commands.json").write_text(json.dumps(commands, indent=2) + "\n")
     sources = {name: (ROOT / name).read_text() for name in [PROBE_PATH, "rust/kernel/platform.rs", "rust/kernel/device.rs", "rust/kernel/init.rs", "rust/kernel/alloc/kbox.rs", "drivers/gpu/drm/asahi/asahi_core.rs", "drivers/gpu/drm/asahi/g15/glue.c"]}
+    policy = (ROOT / "drivers/gpu/drm/asahi/driver.rs").read_text()
+    compat = (ROOT / "drivers/gpu/drm/aurora/fw_compat.rs").read_text()
+    minimum = next(line for line in compat.splitlines() if "const FIXED_PROFILE_MIN:" in line)
+    compat_fns = "\n".join([
+        minimum,
+        item(compat, "pub(crate) fn parse_os_fw_version("),
+        item(compat, "fn gpu_version("),
+        item(compat, "pub(crate) fn resolve_os_fw_version("),
+    ])
+    binding = ("pub(crate) mod fw_compat {\n" + compat_fns + "\n}\n"
+               + item(policy, "pub(crate) const fn should_bind_generation(") + "\n"
+               + item(policy, "fn fixed_profile_enabled(")).replace("crate::fw_compat::", "fw_compat::")
     probe = item(sources[PROBE_PATH], "    fn probe<'bound>(")
     driver = item(sources[PROBE_PATH], "#[pin_data]\npub(crate) struct Driver<'bound>").replace("pub(crate) ", "")
     macro = item(sources["rust/kernel/init.rs"], "macro_rules! try_pin_init")
@@ -415,6 +485,9 @@ def main():
     callback = callback[:callback.index("            Ok(0)") + len("            Ok(0)")]
     ready = "static MODULE_READY: AtomicBool = AtomicBool::new(false);"
     assert ready in sources[PROBE_PATH]
+    retry = "static REPROBE: AtomicBool = AtomicBool::new(false);"
+    assert retry in sources[PROBE_PATH]
+    ready += "\n" + retry
     activate = item(sources[PROBE_PATH], "pub(crate) fn activate()")
     core = sources["drivers/gpu/drm/asahi/asahi_core.rs"]
     # Keep the actual conditional G16 alias and registration helper in both builds.
@@ -478,7 +551,7 @@ int main(void) {
         needle = "                        None\n"
         assert probe.count(needle) == 1
         variants["retained-error-unbinds"] = (probe.replace(needle, "                        return Err(error);\n"), module_code)
-        gate = "                if !MODULE_READY.load(Ordering::Acquire) {\n                    return Err(ENODEV);\n                }\n"
+        gate = "                if !MODULE_READY.load(Ordering::SeqCst) {\n                    return Err(ENODEV);\n                }\n"
         assert probe.count(gate) == 1
         variants["no-registration-readiness-gate"] = (probe.replace(gate, ""), module_code)
         variants["pre-activation-defers"] = (probe.replace(gate, gate.replace("ENODEV", "EPROBE_DEFER")), module_code)
@@ -495,6 +568,7 @@ int main(void) {
                 continue
             # Macro definitions precede the fake registration, just as kernel prelude exports them.
             source = macro + "\n" + PREFIX.replace("#![allow(dead_code, unused_variables)]\n", "").replace("    // SET_DRVDATA", set_data) + "\n" + ready + "\n" + driver + "\nimpl platform::Driver for Driver<'_> {\n    type IdInfo = &'static Config;\n    type Data<'bound> = Driver<'bound>;\n" + method + "\n}\nmod g15 { use super::*; pub type Driver<'a> = super::Driver<'a>; " + activate + "\n}\ntype G15Registration = driver::Registration<platform::Adapter<g15::Driver<'static>>>;\n" + "mod g16 { pub struct Driver; pub const DRIVER_NAME: &std::ffi::CStr = c\"aurora-g16\"; }\n" + g16_registration + "\n" + module_variant + "\n" + SUFFIX.replace("    // CALLBACK", callback)
+            source = source.replace("    // BINDING_POLICY", binding)
             source = "#![allow(dead_code, unused_variables, private_bounds, private_interfaces)]\n" + source
             label = ("g16-" if enable_g16 else "") + name
             src = out / (label + ".rs"); src.write_text(source)

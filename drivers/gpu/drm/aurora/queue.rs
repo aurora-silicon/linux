@@ -1405,6 +1405,50 @@ pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     }
 }
 
+pub(crate) fn compute_pool_covers(
+    is_hal400: bool,
+    pool_blocks: usize,
+    g18_hwm: Option<hal400::ComputePoolHwm>,
+    cmd: &DecodedCmd,
+    need: usize,
+) -> bool {
+    if is_hal400 && cmd.has_resources {
+        let req = cmd.compute_plan.g18_hwm();
+        g18_hwm.is_some_and(|cur| cur.covers(&req) && pool_blocks >= cur.blocks)
+    } else {
+        pool_blocks >= need
+    }
+}
+
+/// Whether a compute dispatch must wait for its stamp slot to drain before growing or
+/// reconfiguring an SKSM compute pool. Classic queues have no SKSM compute graph or
+/// dynamic compute pool, so they never block on `KeepReason::Pool`.
+pub(crate) fn compute_pool_retire<F>(
+    spec: &ChipSpec,
+    need: impl FnOnce() -> Result<usize>,
+    covers: impl FnOnce(usize) -> Result<bool>,
+    latest_pending: impl FnOnce() -> Option<F>,
+) -> Result<Option<Option<F>>> {
+    if spec.is_classic() {
+        return Ok(None);
+    }
+    let need = need()?;
+    let covered = covers(need).is_ok_and(|ok| ok);
+    Ok((!covered).then(latest_pending))
+}
+
+pub(crate) fn pool_keep<F>(
+    from_kick: bool,
+    pool_retire: Option<Option<F>>,
+) -> Option<(Option<F>, KeepReason)> {
+    let retire = pool_retire?;
+    match pool_wait(from_kick, retire) {
+        PoolWait::Grow => None,
+        PoolWait::KeepForWorker => Some((None, KeepReason::Pool)),
+        PoolWait::Retire(f) => Some((Some(f), KeepReason::Pool)),
+    }
+}
+
 #[cfg(CONFIG_KUNIT)]
 pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
     match grown {
@@ -1885,7 +1929,7 @@ impl SksmComputeLayout {
         } else if self.is_v26b123 { 0x44000 } else { 0x14000 }
     }
     #[inline]
-    fn pool(&self) -> SksmPoolLayout { self.pool }
+    pub(crate) fn pool(&self) -> SksmPoolLayout { self.pool }
     pub(crate) fn range(&self, obj: CompObj) -> (u64, u64) {
         match obj {
             CompObj::KickRing => (self.ctrl_base, 0x20000),
@@ -2443,7 +2487,7 @@ impl SksmPoolLayout {
     }
     #[inline]
     const fn m5_dir_bytes(&self) -> usize { (self.dir_entries as usize) * 8 }
-    fn seed_tables(&self, mem: &PinnedPages) -> Result {
+    pub(crate) fn seed_tables(&self, mem: &PinnedPages) -> Result {
         if mem.size() < self.total { return Err(EINVAL); }
         if self.is_hal400 {
             let mut list: KVec<u8> = KVec::from_elem(0u8, 0x4000, GFP_KERNEL)?;
@@ -2745,7 +2789,6 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     bulk: Option<SksmComputeBulk>,
     bulk_scrub: BulkScrub,
-    pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
     g18_hwm: Option<hal400::ComputePoolHwm>,
@@ -2772,6 +2815,8 @@ pub(crate) struct SksmComputeGraph {
     kill_cookie: u64,
     /// Persists firmware kill ack even if the rolling cookie ring wraps.
     kill_acked: AtomicBool,
+    /// Reset generation (+1) at which `ContextKilled` was first observed settled.
+    kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -3131,6 +3176,15 @@ pub(crate) struct BulkScrubJob {
 }
 
 impl BulkScrubJob {
+    pub(crate) fn begin_compute(
+        scrub: &mut BulkScrub,
+        mem: Arc<PinnedPages>,
+        lay: &SksmComputeLayout,
+    ) -> Option<Self> {
+        let gen = scrub.begin()?;
+        let pool = lay.pool();
+        Some(Self { gen, mem, pool, pool_bytes: pool.total })
+    }
     pub(crate) fn gen(&self) -> u32 { self.gen }
     pub(crate) fn run(&self) -> Result {
         let data = self.pool_bytes.saturating_sub(self.pool.table_bytes);
@@ -3462,11 +3516,7 @@ impl SksmComputeGraph {
     }
     fn begin_bulk_scrub(&mut self) -> Option<BulkScrubJob> {
         let mem = self.bulk.as_ref()?.pool.clone();
-        let gen = self.bulk_scrub.begin()?;
-        Some(BulkScrubJob {
-            gen, mem, pool: SksmPoolLayout::new(self.is_m5, false, self.pool_gva),
-            pool_bytes: self.pool_bytes,
-        })
+        BulkScrubJob::begin_compute(&mut self.bulk_scrub, mem, &self.lay)
     }
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
         if self.bulk.is_some() { return Ok(()); }
@@ -3564,7 +3614,9 @@ impl SksmComputeGraph {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
         let acked = killed && self.observe_kill_ack(was_killed);
-        let restarted = cur_rgen > self.quarantine_rgen;
+        let restarted = quarantine_restarted_since_kill(
+            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
+        );
         quarantine_settled(
             killed, acked,
             || self.is_drained() && self.pool_settled(), restarted, stopped,
@@ -3774,7 +3826,6 @@ impl SksmComputeGraph {
                 usage_gva: lay.range(CompObj::Usage).0,
                 operand_gva: lay.range(CompObj::Operand).0,
                 bulk_scrub: BulkScrub::default(),
-                pool_gva: lay.pool().gva,
                 pool_bytes: lay.pool().total,
                 grown_pool: None, g18_hwm: None,
                 comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
@@ -3784,7 +3835,7 @@ impl SksmComputeGraph {
                 last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
                 m5_installed: false, m5_install_end: None, consume_since: None, policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
-                kill_acked: AtomicBool::new(false),
+                kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
             }? Error),
@@ -3894,12 +3945,7 @@ impl SksmComputeGraph {
         self.grown_pool.as_ref().map_or(self.layout().pool().gva, |p| p.obj.gva)
     }
     fn pool_covers_compute(&self, cmd: &DecodedCmd, need: usize) -> bool {
-        if self.is_hal400 && cmd.has_resources {
-            let req = cmd.compute_plan.g18_hwm();
-            self.g18_hwm.is_some_and(|cur| cur.covers(&req) && self.pool_blocks() >= cur.blocks)
-        } else {
-            self.pool_blocks() >= need
-        }
+        compute_pool_covers(self.is_hal400, self.pool_blocks(), self.g18_hwm, cmd, need)
     }
     fn install_g18_pool_unlocked(
         &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>,
@@ -4019,6 +4065,7 @@ impl SksmComputeGraph {
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 g.kill_acked.store(false, Ordering::Release);
+                g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 drop(g.ctx.consumed());
                 fw.return_sksm_comp_graph(g);
@@ -4216,6 +4263,8 @@ pub(crate) struct SksmRenderGraph {
     kill_cookie: u64,
     /// Persists firmware kill ack even if the rolling cookie ring wraps.
     kill_acked: AtomicBool,
+    /// Reset generation (+1) at which `ContextKilled` was first observed settled.
+    kill_ack_rgen: AtomicU64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     quarantine_claim: Option<QuotaClaim>,
@@ -4809,10 +4858,14 @@ impl SksmRenderGraph {
         if self.held_until_stop { return stopped; }
         let killed = self.kill_cookie != 0;
         let acked = killed && self.observe_kill_ack(was_killed);
-        quarantine_settled(
-            killed, acked, || self.is_drained(),
-            cur_rgen > self.quarantine_rgen, stopped,
-        )
+        let restarted = quarantine_restarted_since_kill(
+            killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
+        );
+        quarantine_settled(killed, acked, || self.is_drained(), restarted, stopped)
+            && compute_quarantine_pool_settled(
+                self.is_m5, self.queues_published() && self.plan_pool_used,
+                || self.is_drained(), restarted, stopped,
+            )
     }
     pub(crate) fn qids(&self) -> [u32; 2] { [self.ta_qid, self.fs_qid] }
     fn scrub_bulk(&self) -> Result {
@@ -5120,7 +5173,7 @@ impl SksmRenderGraph {
         let (ta_kick_gva, ta_kick_bytes) = lay.range(RendObj::TaKickRing);
         let (fs_kick_gva, fs_kick_bytes) = lay.range(RendObj::FsKickRing);
         let (desc_gva, desc_bytes) = lay.range(RendObj::Descriptors);
-        let per_render_meta = pb_layout.wide_render_pool && !is_hal400;
+        let per_render_meta = (pb_layout.wide_render_pool || is_v26b123) && !is_hal400;
         let pb_bytes = pb_layout.bytes();
         let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
         let pb_token = fw.next_pb_token();
@@ -5194,6 +5247,7 @@ impl SksmRenderGraph {
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),
                 kill_cookie: 0, kill_acked: AtomicBool::new(false),
+                kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, pinned_vm: None, quarantine_claim: None,
                 held_until_stop: false,
                 _qids: RenderQids { fw: fw_qids, ta: *ta_qid, fs: *fs_qid },
@@ -5467,6 +5521,7 @@ impl SksmRenderGraph {
                 g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 g.kill_acked.store(false, Ordering::Release);
+                g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 let rebound = g.previous_queues.is_none();
                 if rebound { drop(g.ctx.consumed()); }
@@ -7144,6 +7199,29 @@ pub(crate) fn persist_kill_ack(
         return true;
     }
     false
+}
+/// Tracks whether a GPU restart completed *after* `ContextKilled` was first observed at a
+/// settled generation (non-recovery). On non-M5 SKSM firmware, `ContextKill` itself can
+/// trigger a fault/recovery generation bump before the firmware finishes dropping internal
+/// references to unretired kicks on the pool; counting that recovery as a post-kill restart
+/// would prematurely emit `DEVCTL_FREELIST_RELEASE` on an active pool slot.
+pub(crate) fn quarantine_restarted_since_kill(
+    killed: bool, acked: bool, cur_rgen: u64, quarantine_rgen: u64, kill_ack_rgen: &AtomicU64,
+) -> bool {
+    if !killed {
+        return cur_rgen > quarantine_rgen;
+    }
+    if !acked {
+        return false;
+    }
+    let encoded = cur_rgen.saturating_add(1);
+    let latched = match kill_ack_rgen.compare_exchange(
+        0, encoded, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        Ok(_) => encoded,
+        Err(prev) => prev,
+    };
+    encoded > latched
 }
 pub(crate) fn compute_quarantine_pool_settled(
     is_m5: bool, pool_used: bool, drained_and_counters: impl FnOnce() -> bool, restarted: bool,
@@ -10183,6 +10261,11 @@ impl Queue {
         shim::out_resolve(&out, &leaves, err);
     }
 
+    fn tier3_render_waits_prior_render(cmd: &DecodedCmd) -> bool {
+        u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+            && cmd.render.ta_prior_render != 0
+    }
+
     fn submit_tier3_cmd(
         &self,
         g: &mut QueueInner,
@@ -10205,6 +10288,20 @@ impl Queue {
         };
         if let Some(f) = other.as_ref().filter(|f| !shim::fence_is_signaled(f.raw())) {
             return Ok(Tier3Submit::Wait(f.clone()));
+        }
+        /* Tier3Runtime pipelines TA immediately ahead of prior FS without an
+         * FS->TA firmware barrier. When a render's vertex/tiling half depends
+         * on an earlier render (ta_prior_render != 0, e.g. fragment->vertex
+         * barriers where DRM_ASAHI_RENDER_FRAGMENT_BARRIERS is not set), wait
+         * for the prior render's FS fence before publishing TA. */
+        if Self::tier3_render_waits_prior_render(cmd) {
+            if let Some(f) = g
+                .tier3_render_fence
+                .as_ref()
+                .filter(|f| !shim::fence_is_signaled(f.raw()))
+            {
+                return Ok(Tier3Submit::Wait(f.clone()));
+            }
         }
         let mut ts_node = ts_list
             .iter()
@@ -10884,11 +10981,14 @@ impl Queue {
                         }
                     }
                     let pool_retire = if is_compute {
-                        let need = self.compute_pool_need(cmd)?;
-                        let covers = g
-                            .comp_graph(comp_ch)
-                            .is_ok_and(|sc| sc.pool_covers_compute(cmd, need));
-                        (!covers).then(|| comp_slot.latest_pending())
+                        compute_pool_retire(
+                            self.spec,
+                            || self.compute_pool_need(cmd),
+                            |need| {
+                                g.comp_graph(comp_ch).map(|sc| sc.pool_covers_compute(cmd, need))
+                            },
+                            || comp_slot.latest_pending(),
+                        )?
                     } else if !is_compute && self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
@@ -10902,18 +11002,9 @@ impl Queue {
                             sr.plan_pool_used.then(|| rend_slot.latest_pending()).flatten()
                         })
                     } else { None };
-                    if let Some(retire) = pool_retire {
-                        match pool_wait(ring_prod.is_some(), retire) {
-                            PoolWait::Grow => {}
-                            PoolWait::KeepForWorker => {
-                                blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                continue 'cmds;
-                            }
-                            PoolWait::Retire(f) => {
-                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::Pool));
-                                continue 'cmds;
-                            }
-                        }
+                    if let Some((gate, reason)) = pool_keep(ring_prod.is_some(), pool_retire) {
+                        blocked = Some((ci, tmp_cons, gate, reason));
+                        continue 'cmds;
                     }
                     let query_access = compute_needs_ts_barrier(true, cmd.compute.compute_flags);
                     if compute_needs_ts_barrier(is_compute, cmd.compute.compute_flags) {
@@ -14110,6 +14201,7 @@ impl Queue {
             (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16), kill, failed,
         );
         sc.kill_acked.store(false, Ordering::Release);
+        sc.kill_ack_rgen.store(0, Ordering::Release);
         self.fw.log_sksm_quarantine(
             "compute", qid, self.vm.asid(), log_drained, sc.submitted,
             sc.item_prod, sc.read_item_done(),
@@ -14185,6 +14277,7 @@ impl Queue {
             failed,
         );
         sr.kill_acked.store(false, Ordering::Release);
+        sr.kill_ack_rgen.store(0, Ordering::Release);
         let (d_ta, d_fs) = sr.read_pair_done();
         fw.log_sksm_quarantine(
             "render", sr.fs_qid, vm.asid(), log_drained, sr.submitted,
@@ -14726,6 +14819,158 @@ mod kick_output_tests {
     #[test]
     fn test_partial_kick_timeline_waits_for_published_prefix_on_error() {
         assert!(matches!(retry_timeline(), Ok(true)));
+    }
+    #[test]
+    fn test_tier3_render_waits_prior_render_only_on_ta_prior() {
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        cmd.render.frag_prior_render = 1;
+        assert!(!Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.render.ta_prior_render = 1;
+        assert!(Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.render.ta_prior_render = 2;
+        assert!(Queue::tier3_render_waits_prior_render(&cmd));
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        assert!(!Queue::tier3_render_waits_prior_render(&cmd));
+    }
+    #[test]
+    fn test_classic_compute_skips_sksm_pool_retire() {
+        // Classic queues have no SKSM compute graph (`comp_graph()` returns `Err(ENODEV)`),
+        // so back-to-back dispatches must pipeline to depth >= 2 without `KeepReason::Pool`.
+        for chip_id in [0x6030u32, 0x8132] {
+            let spec = crate::chip::lookup_by_id(chip_id).unwrap();
+            assert!(spec.is_classic());
+            let slot = Arc::pin_init(
+                StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap();
+            for from_kick in [true, true, false] {
+                let retire = compute_pool_retire(
+                    spec,
+                    || Ok(0),
+                    |_| Err(ENODEV),
+                    || slot.latest_pending(),
+                )
+                .unwrap();
+                assert!(pool_keep(from_kick, retire).is_none());
+                assert!(slot.push(false).is_ok());
+            }
+            assert!(slot.in_flight() >= 2);
+            slot.abort_all(ECANCELED);
+        }
+
+        // SKSM compute queues still gate on `KeepReason::Pool` whenever `pool_covers_compute`
+        // is false, and pipeline cleanly once covered.
+        let sksm_spec = crate::chip::lookup_by_id(0x6040).unwrap();
+        assert!(!sksm_spec.is_classic());
+        let sksm_slot = Arc::pin_init(
+            StampSlot::new_with_base(7, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+
+        // Covered pool pipelines back-to-back dispatches to depth 2.
+        let mut last_fence = None;
+        let mut last_stamp = 0u64;
+        for _ in 0..2 {
+            let retire = compute_pool_retire(
+                sksm_spec,
+                || Ok(64),
+                |need| Ok(compute_pool_covers(false, 64, None, &cmd, need)),
+                || sksm_slot.latest_pending(),
+            )
+            .unwrap();
+            assert!(pool_keep(true, retire).is_none());
+            let (f, s) = sksm_slot.push(false).unwrap();
+            last_fence = Some(f);
+            last_stamp = s;
+        }
+        assert_eq!(sksm_slot.in_flight(), 2);
+        let latest = last_fence.unwrap();
+
+        // Uncovered pool blocks kick for worker and blocks worker on the latest pending fence.
+        let retire_kick = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(pool_keep(true, retire_kick), Some((None, KeepReason::Pool))));
+
+        let retire_worker = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pool_keep(false, retire_worker),
+            Some((Some(f), KeepReason::Pool)) if f.raw() == latest.raw()
+        ));
+
+        // Once drained, worker proceeds to grow (`PoolWait::Grow` -> `None`).
+        assert_eq!(sksm_slot.retire_hardirq(last_stamp, 0), 2);
+        let retire_drained = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(pool_keep(false, retire_drained).is_none());
+
+        // HAL400 compute resources require an installed covering HWM before pipelining.
+        let hal400_spec = crate::chip::lookup_by_id(0x8152).unwrap();
+        assert!(!hal400_spec.is_classic() && hal400_spec.is_hal400());
+        let raw_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            flags: 1,
+            registers_16: 128,
+            scratch_bytes: 384,
+            spectpr_scratch_bytes: 384,
+            staging_16: 16,
+            constant_registers_16: 0,
+            constant_scratch_bytes: 0,
+            constant_staging_16: 0,
+            local_bytes: 0,
+            imageblock_stride: 0,
+            variable_shared_bytes: 0,
+            local_size: [64, 1, 1],
+            reserved: 0,
+        };
+        let mut res_cmd = DecodedCmd::zeroed();
+        res_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        res_cmd.has_resources = true;
+        res_cmd.compute_plan = hal400::plan_compute_uapi(&raw_res, 12).unwrap();
+        let hwm = res_cmd.compute_plan.g18_hwm();
+        let (f_g18, _) = sksm_slot.push(false).unwrap();
+
+        let g18_uncovered = compute_pool_retire(
+            hal400_spec,
+            || Ok(hwm.blocks),
+            |need| Ok(compute_pool_covers(true, hwm.blocks, None, &res_cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pool_keep(false, g18_uncovered),
+            Some((Some(f), KeepReason::Pool)) if f.raw() == f_g18.raw()
+        ));
+
+        let g18_covered = compute_pool_retire(
+            hal400_spec,
+            || Ok(hwm.blocks),
+            |need| Ok(compute_pool_covers(true, hwm.blocks, Some(hwm), &res_cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(pool_keep(true, g18_covered).is_none());
+        sksm_slot.abort_all(ECANCELED);
     }
 }
 

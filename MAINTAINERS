@@ -2827,6 +2827,7 @@ F:	drivers/dma/apple-admac.c
 F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
+F:	drivers/gpu/drm/aurora/fw_compat.rs
 F:	drivers/gpu/drm/aurora/sleep.*
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon*.c
@@ -2907,6 +2908,7 @@ F:	include/uapi/linux/apple-sep.h
 F:	include/uapi/linux/apple_sep_attest.h
 F:	net/bluetooth/brcm.c
 F:	net/bluetooth/brcm.h
+F:	tools/asahi/apple-dart-dcp-dtb-tests.py
 F:	tools/asahi/dart-sleep-*-tests.*
 F:	tools/asahi/sleep_test_utils.py
 F:	tools/testing/selftests/drivers/apple/

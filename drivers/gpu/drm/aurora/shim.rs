@@ -331,12 +331,12 @@ extern "C" {
         dev: *mut bindings::device, userptr: u64, size: u64, readonly: bool,
         pages_out: *mut *mut *mut bindings::page, nr_pages_out: *mut c_ulong,
         file_pages_out: *mut c_ulong, sgt_out: *mut *mut bindings::sg_table,
-        mm_out: *mut *mut bindings::mm_struct,
+        mm_out: *mut *mut bindings::mm_struct, frags_out: *mut *mut c_void,
     ) -> c_int;
     fn aurora_shim_userptr_unpin(
         dev: *mut bindings::device, pages: *mut *mut bindings::page, nr_pages: c_ulong,
         file_pages: c_ulong, sgt: *mut bindings::sg_table, readonly: bool,
-        mm: *mut bindings::mm_struct,
+        mm: *mut bindings::mm_struct, frags: *mut c_void,
     );
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_userptr_headroom_selftest() -> c_int;
@@ -1951,6 +1951,8 @@ pub(crate) struct UserptrPin {
     pub(crate) readonly: bool,
     /// The creating process's mm, held by `mmgrab()` until the pages are uncharged and unpinned.
     mm: *mut bindings::mm_struct,
+    /// Opaque `CONFIG_MM_SUBPAGE` fragment pin handle, or null for native-page pins.
+    frags: *mut c_void,
 }
 
 impl UserptrPin {
@@ -1962,6 +1964,7 @@ impl UserptrPin {
         let mut file_pages = 0;
         let mut sgt = core::ptr::null_mut();
         let mut mm = core::ptr::null_mut();
+        let mut frags = core::ptr::null_mut();
         // SAFETY: `dev` is valid and output pointers are valid locals.
         to_result(unsafe {
             aurora_shim_userptr_pin(
@@ -1974,6 +1977,7 @@ impl UserptrPin {
                 &mut file_pages,
                 &mut sgt,
                 &mut mm,
+                &mut frags,
             )
         })?;
         let this = Self {
@@ -1984,6 +1988,7 @@ impl UserptrPin {
             sgt,
             readonly,
             mm,
+            frags,
         };
         this.charge_rss(true);
         Ok(this)
@@ -2015,6 +2020,7 @@ impl Drop for UserptrPin {
                 self.sgt,
                 self.readonly,
                 self.mm,
+                self.frags,
             );
         }
     }

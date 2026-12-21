@@ -120,6 +120,7 @@ const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool supports_xrgb2101010,
 				       bool xrgb_is_alpha, bool xrgb_opaque_x,
 				       bool native26, u32 *num_fmts);
+bool apple_cursor_primary_format_ok(u32 format, bool opaque_x);
 #endif
 
 int apple_plane_fb_extent(const struct drm_format_info *fmt,

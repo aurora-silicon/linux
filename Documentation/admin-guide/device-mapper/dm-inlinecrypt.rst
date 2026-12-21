@@ -29,29 +29,34 @@ Parameters::
     BLK_ENCRYPTION_MODE_AES_256_XTS (i.e. aes-xts-plain64) is supported.
 
 <key>
-    Key used for encryption. It is encoded either as a hexadecimal number
-    or it can be passed as <key_string> prefixed with single colon
-    character (':') for keys residing in kernel keyring service.
-    You can only use key sizes that are valid for the selected cipher.
-    Note that the size in bytes of a valid key must be in below range.
+    Supply hexadecimal key bytes or, with CONFIG_KEYS enabled, a reference
+    of the form ``:<key_size>:logon:<key_description>``. The leading colon
+    is required for a reference.
 
-        [BLK_CRYPTO_KEY_TYPE_RAW, BLK_CRYPTO_KEY_TYPE_HW_WRAPPED]
-
-<key_string>
-    The kernel keyring key is identified by string in following format:
-    <key_size>:<keyring_type>:<key_description>.
+    For aes-xts-plain64 a raw key is 64 bytes (128 hexadecimal digits).
+    The block layer accepts hardware-wrapped keys from 32 bytes through
+    BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE. The device must support the
+    wrapped key format and encryption configuration.
 
 <key_size>
-    The encryption key size in bytes. The kernel key payload size must match
-    the value passed in <key_size>.
-
-<keyring_type>
-    The type of the key inside the kernel keyring. It can be either 'logon',
-    or 'trusted' kernel key type.
+    Size of the keyring payload in bytes. It must match the payload length
+    at table load time.
 
 <key_description>
-    The kernel keyring key description inlinecrypt target should look for
-    when loading key of <keyring_type>.
+    Description of a logon key accessible to the caller. Include the
+    service prefix and colon, and omit whitespace. Only the logon key
+    type is supported.
+
+    The target copies the payload when the table is loaded. Updating or
+    revoking the key affects future lookups. An active table and a loaded
+    inactive table each retain their own copy across suspend and resume.
+    Reloading a table with a different key does not re-encrypt existing
+    data.
+
+    For keyring-backed tables, table status reports the reference. Two
+    tables can therefore report the same reference while holding different
+    key bytes. For a hexadecimal key, the target returns the key bytes
+    in table status.
 
 <iv_offset>
     The IV offset is a sector count that is added to the sector number
@@ -69,14 +74,17 @@ Parameters::
     Number of optional parameters. If there are no optional parameters,
     the optional parameters section can be skipped or #opt_params can be zero.
     Otherwise #opt_params is the number of following arguments.
+    Repeated ``keytype`` or ``sector_size`` options must agree. Conflicting
+    values cause the table load to fail regardless of their order.
 
-    Example of optional parameters section:
-        keytype:raw allow_discards sector_size:4096 iv_large_sectors
+    An example with four optional parameters::
+
+        4 keytype:raw allow_discards sector_size:4096 iv_large_sectors
 
 <key_type>
-    The type of the key as seen by the block layer, either standard or
-    hardware-wrapped. The string is supplied in the table as <keytype:raw>
-    or <keytype:hw-wrapped>.
+    Use ``keytype:raw`` (the default) or ``keytype:hw-wrapped``. This
+    selects how the block layer interprets the bytes, independently of
+    whether the table supplies them directly or by reference.
 
 allow_discards
     Block discard requests (a.k.a. TRIM) are passed through the inlinecrypt
@@ -105,25 +113,17 @@ iv_large_sectors
     second sector will be 1, and <iv_offset> must be a multiple of
     <sector_size> (in 512-byte units).
 
-Example scripts
+Keyring example
 ===============
-Currently, dm-inlinecrypt devices must be set up directly using dmsetup.
-There is no userspace support yet to integrate dm-inlinecrypt with LUKS
-or cryptsetup. In particular, cryptsetup currently only supports
-dm-crypt, and cannot be used to create dm-inlinecrypt mappings.
 
-The following examples demonstrate how to create dm-inlinecrypt devices
-using dmsetup
+This script uses dmsetup to map the backing device given as its first
+argument. It assumes a 64-byte raw key is already available as a logon
+key with the description ``fde:dminlinecrypt_test_key``. The device size
+must be a multiple of 4096 bytes for this example.
 
 ::
 
 	#!/bin/sh
-	# Create a inlinecrypt device using dmsetup
-	dmsetup create inlinecrypt1 --table "0 `blockdev --getsz $1` inlinecrypt aes-xts-plain64 babebabebabebabebabebabebabebabebabebabebabebabebabebabebabebabe 0 0 $1 0 1 keytype:raw"
-
-::
-
-	#!/bin/sh
-	# Create a inlinecrypt device using dmsetup when encryption key is stored in keyring service
-	dmsetup create inlinecrypt2 --table "0 `blockdev --getsz $1` inlinecrypt aes-xts-plain64 :64:logon:fde:dminlinecrypt_test_key 0 0 $1 0 1 keytype:raw"
-
+	sectors=$(blockdev --getsz "$1") || exit 1
+	dmsetup create inlinecrypt1 --table "0 $sectors inlinecrypt aes-xts-plain64 \
+	:64:logon:fde:dminlinecrypt_test_key 0 $1 0 3 keytype:raw sector_size:4096 iv_large_sectors"

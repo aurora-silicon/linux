@@ -334,6 +334,8 @@ config DM_INLINECRYPT_KUNIT_TEST
 	  Test data unit number ranges for inline encryption mappings.
 	  Check single-unit mappings, changes in the required IV width
 	  and overflow at the last representable 512-byte sector.
+	  Check table status for wrapped key references and, with KEYS,
+	  the lifetime of a synthetic logon key across revocation.
 	  No block device or encryption hardware is required.
 
 config DM_SNAPSHOT
