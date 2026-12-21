@@ -717,12 +717,13 @@ static int apple_wdt_probe(struct platform_device *pdev)
 
 		if (apple_wdt_use_smc_deadline(wdt)) {
 			/*
-			 * Leftover WD1/WD2 from firmware or an older kernel
-			 * is not the v2 runtime route: stop it. Adopt a
-			 * live SMC deadline (and only that) as the backstop.
+			 * Leftover WD2 from firmware or an older kernel is not
+			 * the v2 runtime route: stop it. Adopt a live SMC
+			 * deadline as the hibernation backstop; otherwise adopt
+			 * a running WD1 watchdog (e.g. an Aura trial boot) on
+			 * the runtime WD1 route so watchdog.open_timeout still
+			 * enforces a reset if startup hangs.
 			 */
-			if (wd1_ctrl)
-				writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 			if (wd2_ctrl) {
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
@@ -737,7 +738,14 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				deadline = apple_wdt_deadline_arm(wdt, s);
 				dev_info(dev, "adopted SMC AP deadline, refreshed to 0x%x\n",
 					 deadline);
+			} else if ((wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) && !is_kdump_kernel()) {
+				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+				apple_wdt_start_hw(wdt);
+				dev_info(dev, "adopted running WD1 watchdog, refreshing to %u s\n",
+					 wdt->wdd.timeout);
 			} else {
+				if (wd1_ctrl)
+					writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
 		} else {
