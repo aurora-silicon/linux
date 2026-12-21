@@ -262,12 +262,6 @@
 #include "hwmon-mini.dtsi"
 
 &smc_hwmon {
-	fan-f0ac {
-		apple,fan-manual-control;
-	};
-};
-
-&smc_hwmon {
 	apple,thermal-pressure-key = "mTPL";
 };
 

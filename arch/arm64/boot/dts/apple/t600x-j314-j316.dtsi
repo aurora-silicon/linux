@@ -856,20 +856,6 @@
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
-&smc_hwmon {
-	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0D";
-	apple,fan-guard-millicelsius = <100000>;
-	apple,fan-guard-hysteresis-millicelsius = <10000>;
-
-	fan-f0ac {
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-manual-control;
-	};
-};
-
 #ifndef NO_T600X_HWMON
 /*
  * GPU temperatures. The SMC publishes them only while the GPU is powered:

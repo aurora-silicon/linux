@@ -302,14 +302,6 @@
 				     "Tp0z";
 		apple,soc-die-passive-millicelsius = <100000>;
 		apple,soc-die-hot-millicelsius = <110000>;
-		apple,fan-guard-keys = "Te07", "Te08", "Te09", "Te0c", "Te0e",
-				       "Te0f", "Te0g", "Te0h", "Te0i", "Tp05",
-				       "Tp07", "Tp09", "Tp0A", "Tp0E", "Tp0G",
-				       "Tp0I", "Tp0L", "Tp0b", "Tp0d", "Tp0g",
-				       "Tp0j", "Tp0m", "Tp0o", "Tp0r", "Tp0t",
-				       "Tp0u", "Tp0w", "Tp0x", "Tp0y", "Tp0z";
-		apple,fan-guard-millicelsius = <100000>;
-		apple,fan-guard-hysteresis-millicelsius = <10000>;
 		apple,thermal-pressure-key = "mTPL";
 
 		/* One fan; mode key in lower case on T8152. */
@@ -319,7 +311,6 @@
 			apple,fan-maximum = "F0Mx";
 			apple,fan-target = "F0Tg";
 			apple,fan-mode = "F0md";
-			apple,fan-manual-control;
 			label = "Fan";
 		};
 
