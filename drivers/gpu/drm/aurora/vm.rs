@@ -4461,25 +4461,29 @@ impl Vm {
             None
         };
 
+        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(2, GFP_KERNEL)?;
         let mut unmap = [(0u64, 0u64); 2];
         let mut un = 0usize;
-        if grow_tpc {
-            if let Some(old) = sc.large_tpc.take() {
-                unmap[un] = (t3::TIER3_RENDER_LARGE_TPC_VA, old.size() as u64);
-                un += 1;
-            }
+        let old_tpc = if grow_tpc { sc.large_tpc.take() } else { None };
+        if let Some(ref old) = old_tpc {
+            unmap[un] = (t3::TIER3_RENDER_LARGE_TPC_VA, old.size() as u64);
+            un += 1;
         }
-        if grow_tilemap {
-            if let Some(old) = sc.large_tilemap.take() {
-                unmap[un] = (t3::TIER3_RENDER_LARGE_TILEMAP_VA, old.size() as u64);
-                un += 1;
-            }
+        let old_tilemap = if grow_tilemap {
+            sc.large_tilemap.take()
+        } else {
+            None
+        };
+        if let Some(ref old) = old_tilemap {
+            unmap[un] = (t3::TIER3_RENDER_LARGE_TILEMAP_VA, old.size() as u64);
+            un += 1;
         }
         if un > 0 {
             self.unmap_internal_ranges(&unmap[..un]);
         }
+        drop(old_tpc);
+        drop(old_tilemap);
 
-        let mut batch: KVec<(u64, &[u64], u64)> = KVec::with_capacity(2, GFP_KERNEL)?;
         let mut new_ranges = [(0u64, 0u64); 2];
         let mut nr = 0usize;
         if let Some(ref p) = new_tpc {
