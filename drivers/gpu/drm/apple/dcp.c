@@ -7739,6 +7739,9 @@ int dcp_poweron(struct platform_device *pdev)
 	if (dcp_t6041_dpms_capable(dcp) && dcp_dpms_power_on(dcp))
 		return 0;
 
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
+
 	if (dcp_is_typec_output(dcp)) {
 		/* This CRTC now owns the current Type-C display session. */
 		dcp_typec_claim(dcp);
@@ -7803,6 +7806,9 @@ int dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 		}
 	}
+
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 
 	_dcp_poweron(dcp);
 	if (dcp->avep)
@@ -15181,9 +15187,10 @@ static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 	return ret ?: dcp_s2r_domains_off(dcp);
 }
 
-static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
+VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 {
 	bool ext = dcp_s2r_ext_capable(dcp);
+	bool was_crashed = READ_ONCE(dcp->crashed);
 
 	dcp_s2r_put_darts(dcp);
 	/* An attached display's crossbar output; its link reconnects from the Type-C work. */
@@ -15199,6 +15206,15 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	iomfb_pause_presentation(dcp, false);
+	if (was_crashed) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		if (con) {
+			if (dcp->main_display)
+				WRITE_ONCE(con->connected, true);
+			dcp_queue_hotplug(con);
+		}
+	}
 	if (ext && !READ_ONCE(dcp->typec_work_enabled))
 		dcp_enable_typec_work(dcp);
 	if (ext && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
@@ -19656,13 +19672,15 @@ static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp)
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 	struct dcp_t6041_chain *chain;
 
-	if (!host || host->t6041_power.relink_ext || !dcp->hw.external_processor ||
-	    dcp->hw.no_ext_idle || !dcp_desktop_external(dcp) ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
-	    !dcp->v27_methods[dcpep_unnamed_500].tag[0])
+	if (!host || !dcp->hw.external_processor || dcp->hw.no_ext_idle ||
+	    !dcp_desktop_external(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0])
 		return false;
 
-	/* Only an independent chain named by its DT phandle can idle alone. */
+	/*
+	 * Only an independent chain can idle alone: on T6041 the one named by its
+	 * DT phandle, on T6040 the one its endpoint maps to (dcp_ext_chain()).
+	 */
 	chain = dcp_ext_chain(host, dcp);
 	return chain && !chain->fabric;
 }

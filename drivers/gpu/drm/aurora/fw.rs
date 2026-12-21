@@ -8210,13 +8210,15 @@ impl Firmware {
                 self.observe_stats_power();
                 self.drain_stats_rings_now(now_ns);
                 let live = self.observe_stats_power();
-                if self.spec.is_classic() {
-                    let requested = {
+                let requested = self
+                    .spec
+                    .is_classic()
+                    .then(|| {
                         let power = self.classic_power.lock();
                         power.ready.then_some(power.effective)
-                    };
-                    return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
-                }
+                    })
+                    .flatten();
+                return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
             }
         }
         let pstate_view = self.pstate.view.load(Ordering::Acquire);

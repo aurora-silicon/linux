@@ -547,9 +547,11 @@ static void dcp_iboot_av_work(struct work_struct *work)
 static void dcp_iboot_dpav_init(struct apple_epic_service *service,
 				const char *name, const char *class, s64 unit)
 {
-	struct dcp_iboot *ib = READ_ONCE(service->ep->dcp->iboot);
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
 
-	if (ib && name && strstr(name, "dcpav-video-interface"))
+	if (ib && !READ_ONCE(dcp->quiescing) && name &&
+	    strstr(name, "dcpav-video-interface"))
 		dcp_iboot_av_started(ib);
 }
 
@@ -634,10 +636,10 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	struct apple_dcp *dcp = ib->dcp;
 
 	WRITE_ONCE(ib->ready, false);
+	cancel_delayed_work_sync(&ib->av_work);
 	dcp_hdcp_quiesce(dcp);
 	dcp_hdcp_fini(dcp);
 	WRITE_ONCE(dcp->quiescing, true);
-	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
@@ -645,6 +647,7 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
+	disable_delayed_work_sync(&ib->av_work);
 	if (!IS_ERR_OR_NULL(dcp->rtk))
 		apple_rtkit_free_retaining_buffers(dcp->rtk);
 	WRITE_ONCE(dcp->rtk, NULL);
@@ -1429,6 +1432,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		goto err_poll;
 	}
 
+	cancel_delayed_work_sync(&ib->av_work);
 	ib->s2r_stopped = true;
 	return 0;
 
@@ -1501,3 +1505,208 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	}
 	return 0;
 }
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct iomfb_iboot_detach_race {
+	struct work_struct work;
+	struct dcp_iboot *ib;
+	struct apple_dcp_afkep *ep;
+	struct completion started;
+};
+
+static void iomfb_iboot_detach_race_work(struct work_struct *work)
+{
+	struct iomfb_iboot_detach_race *race =
+		container_of(work, struct iomfb_iboot_detach_race, work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+	complete(&race->started);
+	/*
+	 * Wait until dcp_iboot_detach() enters afk_quiesce(dptx_controller_ep),
+	 * which sets ep->stopping before draining ep->wq.
+	 */
+	while (!READ_ONCE(race->ep->stopping) && time_before(jiffies, deadline))
+		usleep_range(500, 1000);
+	dcp_iboot_av_started(race->ib);
+}
+
+/*
+ * dcp_iboot_detach() must drain and disable ib->av_work after quiescing
+ * dcp->dptx_controller_ep so an in-flight DPAV callback on that endpoint's
+ * workqueue cannot re-arm ib->av_work to run after teardown frees ib.
+ */
+static void iomfb_iboot_detach_drains_and_disables_av_work_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	struct iomfb_iboot_detach_race race = {};
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	ctrl_ep->dcp = dcp;
+	afk_ep_init_state(ctrl_ep);
+	ctrl_ep->wq = alloc_ordered_workqueue("kunit-iboot-dpav", 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep->wq);
+	dcp->dptx_controller_ep = ctrl_ep;
+
+	race.ib = ib;
+	race.ep = ctrl_ep;
+	init_completion(&race.started);
+	INIT_WORK(&race.work, iomfb_iboot_detach_race_work);
+
+	KUNIT_ASSERT_TRUE(test, queue_work(ctrl_ep->wq, &race.work));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&race.started, 2 * HZ),
+			0UL);
+
+	dcp_iboot_detach(ib);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Post-detach calls must not re-arm av_work. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+/*
+ * Once dcp->quiescing is set, dcp_iboot_dpav_init() must not arm ib->av_work.
+ */
+static void iomfb_iboot_dpav_init_skips_when_quiescing_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+	ctrl_ep->dcp = dcp;
+	ctrl_ep->services[0].ep = ctrl_ep;
+
+	WRITE_ONCE(dcp->quiescing, true);
+	dcp_iboot_dpav_init(&ctrl_ep->services[0], "dcpav-video-interface",
+			    NULL, 0);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct dcp_iboot *iomfb_iboot_s2r_test_ib;
+
+static bool iomfb_iboot_s2r_via_fw_stub(void)
+{
+	return true;
+}
+
+static int iomfb_iboot_s2r_audio_idle_stub(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static void iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub(struct apple_rtkit *rtk)
+{
+	/* Simulate a late DPAV announcement flushed from RTKit RX. */
+	dcp_iboot_av_started(iomfb_iboot_s2r_test_ib);
+}
+
+static void iomfb_iboot_s2r_darts_dark_stub(struct dcp_iboot *ib, bool dark)
+{
+}
+
+static int iomfb_iboot_s2r_rtkit_stop_stub(struct apple_rtkit *rtk,
+					   void __iomem *ctrl)
+{
+	return 0;
+}
+
+/*
+ * dcp_iboot_suspend() must cancel any ib->av_work armed during RTKit RX
+ * quiesce, without permanently disabling av_work across resume.
+ */
+static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-s2r");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	dcp->dev = dev;
+	dcp->iboot = ib;
+	/* Non-NULL sentinels; all MMIO/RTKit calls are stubbed below. */
+	dcp->rtk = (struct apple_rtkit *)ib;
+	ib->dcp = dcp;
+	ib->coproc = (__force void __iomem *)ib;
+	mutex_init(&ib->lock);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	iomfb_iboot_s2r_test_ib = ib;
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iomfb_iboot_s2r_via_fw_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_audio_idle,
+				   iomfb_iboot_s2r_audio_idle_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_quiesce,
+				   iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_darts_dark,
+				   iomfb_iboot_s2r_darts_dark_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_stop,
+				   iomfb_iboot_s2r_rtkit_stop_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	iomfb_iboot_s2r_test_ib = NULL;
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Suspend must not permanently disable av_work for future resume. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_TRUE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct kunit_case iomfb_iboot_test_cases[] = {
+	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
+	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
+	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
+	{}
+};
+
+static struct kunit_suite iomfb_iboot_test_suite = {
+	.name = "apple-dcp-iomfb-iboot",
+	.test_cases = iomfb_iboot_test_cases,
+};
+
+kunit_test_suite(iomfb_iboot_test_suite);
+#endif

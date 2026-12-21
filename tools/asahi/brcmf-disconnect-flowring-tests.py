@@ -59,6 +59,7 @@ typedef unsigned long ulong;
 
 #define BRCMF_MAX_IFS 4
 #define BRCMF_FLOWRING_INVALID_ID 0xffffffffU
+#define BRCMF_FLOWRING_INVALID_TID 0xff
 #define BRCMF_H2D_TXFLOWRING_MAX_ITEM 512
 #define BRCMF_H2D_TXFLOWRING_ITEMSIZE 48
 #define BRCMF_H2D_MSGRING_CONTROL_SUBMIT 0
@@ -361,6 +362,10 @@ static void *dma_alloc_coherent(void *dev, size_t sz, dma_addr_t *h, int gfp)
 	dma_allocs++;
 	*h = 0xbf688000ULL;
 	return (void *)0x1000;
+}
+static void dma_free_coherent(void *dev, size_t sz, void *buf, dma_addr_t h)
+{
+	(void)dev; (void)sz; (void)buf; (void)h;
 }
 static void brcmf_commonring_config(struct brcmf_commonring *r, u16 max, u16 sz, void *buf)
 {

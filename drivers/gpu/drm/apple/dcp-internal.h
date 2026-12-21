@@ -2439,6 +2439,8 @@ int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+void iomfb_queue_timeout(struct work_struct *work);
+void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

@@ -1065,6 +1065,141 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+static void apple_nvme_test_shutdown_timeout(struct kunit *test)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+	enum system_states off = SYSTEM_POWER_OFF;
+	ktime_t now = ms_to_ktime(1000);
+
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->removing = true;
+	anv->final_shutdown_start = now;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, false, off, now), 0U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_RESTART, now), 5000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_HALT, now), 5000U);
+
+	/* CAP.TO of 5 half-seconds costs three whole seconds in core. */
+	anv->ctrl.cap = 5ULL << 24;
+	now = ktime_add_ms(now, 500);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 16500U);
+	KUNIT_EXPECT_EQ(test, anv->ctrl.shutdown_timeout, 5U);
+	anv->ctrl.shutdown_timeout = 0;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->ctrl.shutdown_timeout = 2;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 2000U);
+	anv->ctrl.shutdown_timeout = 7;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 7000U);
+	anv->ctrl.shutdown_timeout = 40;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 16500U);
+	now = ktime_add_ms(now, 16500);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+	anv->ctrl.cap = 255ULL << 24;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 0U);
+
+	anv->hw = &apple_nvme_t8152_hw;
+	anv->ctrl.shutdown_timeout = 5;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 5000U);
+	anv->final_shutdown_start = 0;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 5000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, false, off, now), 0U);
+}
+
+struct apple_nvme_test_shn {
+	unsigned int checks;
+	unsigned int crash_at;
+	u32 status;
+};
+
+/* Leave the first poll pending, then deliver the firmware response. */
+static bool apple_nvme_test_shn_crashed(struct apple_nvme *anv)
+{
+	struct apple_nvme_test_shn *shn = kunit_get_current_test()->priv;
+
+	if (++shn->checks == 3 && shn->status)
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, shn->status);
+	return shn->checks == shn->crash_at;
+}
+
+static struct apple_nvme *apple_nvme_test_shn_init(struct kunit *test,
+						   struct apple_nvme_test_shn *shn)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+
+	test->priv = shn;
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed, apple_nvme_test_shn_crashed);
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	return anv;
+}
+
+static void apple_nvme_test_shn_skip(struct kunit *test)
+{
+	static const struct {
+		u32 cc, csts;
+	} cases[] = {
+		{ 0, NVME_CSTS_RDY },
+		{ NVME_CC_ENABLE, 0 },
+		{ NVME_CC_ENABLE, NVME_CSTS_RDY | NVME_CSTS_CFS },
+		{ NVME_CC_ENABLE, NVME_CSTS_RDY | NVME_CSTS_SHST_OCCUR },
+		{ NVME_CC_ENABLE | NVME_CC_SHN_NORMAL, NVME_CSTS_RDY },
+	};
+	struct apple_nvme_test_shn shn = { .crash_at = 1 };
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 0), 0);
+	KUNIT_EXPECT_EQ(test, shn.checks, 0U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 10), 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_ENABLE);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		apple_nvme_test_set_reg(anv, NVME_REG_CC, cases[i].cc);
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, cases[i].csts);
+		KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 10), 0);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), cases[i].cc);
+	}
+	KUNIT_EXPECT_EQ(test, shn.checks, ARRAY_SIZE(cases) + 1);
+}
+
+static void apple_nvme_test_shn_poll(struct kunit *test)
+{
+	static const struct {
+		u32 status;
+		unsigned int crash_at;
+		int result;
+	} cases[] = {
+		{ NVME_CSTS_SHST_CMPLT, 0, 0 },
+		{ NVME_CSTS_CFS | NVME_CSTS_SHST_CMPLT, 0, -EIO },
+		{ NVME_CSTS_RDY, 3, -EIO },
+		{ NVME_CSTS_RDY, 0, -ETIMEDOUT },
+	};
+	struct apple_nvme_test_shn shn;
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	u32 cc = NVME_CC_ENABLE | NVME_CC_IOSQES;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		shn.checks = 0;
+		shn.crash_at = cases[i].crash_at;
+		shn.status = cases[i].status;
+		apple_nvme_test_set_reg(anv, NVME_REG_CC, cc);
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+		KUNIT_EXPECT_EQ(test, apple_nvme_send_shn(anv, 100), cases[i].result);
+		if (cases[i].result != -ETIMEDOUT)
+			KUNIT_EXPECT_EQ(test, shn.checks, 3U);
+		KUNIT_EXPECT_EQ(test, anv->ctrl.ctrl_config, cc | NVME_CC_SHN_NORMAL);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC),
+				cc | NVME_CC_SHN_NORMAL);
+
+		/* Even a failed notification must allow the normal CC.EN clear. */
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, 0);
+		KUNIT_EXPECT_EQ(test, nvme_disable_ctrl(&anv->ctrl, false), 0);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_IOSQES);
+	}
+}
+
 struct apple_nvme_test_pd {
 	struct dev_pm_domain domain;
 	unsigned int detach_calls;
@@ -1289,6 +1424,9 @@ static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 }
 
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
+	KUNIT_CASE(apple_nvme_test_shn_skip),
+	KUNIT_CASE(apple_nvme_test_shn_poll),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),
