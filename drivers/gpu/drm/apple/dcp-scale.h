@@ -513,13 +513,17 @@ static inline bool dcp_scale_cursor_axis(int pd1, int pd2,
 					 u32 *dst_out, u32 *dst_len_out)
 {
 	int lo = vp_lo;
-	int hi = split ? (2 * split < vp_hi ? 2 * split : vp_hi) : vp_hi;
+	int hi;
 	int min_dst = (int)DCP_SCALE_MIN_DST;
 	int d1, d2, pd_len, pad_l, pad_r, grow, before;
-	u32 src_pad_l, src_pad_r;
+	u64 src_pad_l, src_pad_r;
 	bool active_split;
 
-	if (!src_len || pd1 >= pd2 || lo >= hi)
+	if (!src_len || pd1 >= pd2 || lo >= vp_hi ||
+	    split < 0 || split > INT_MAX / 2)
+		return false;
+	hi = split ? (2 * split < vp_hi ? 2 * split : vp_hi) : vp_hi;
+	if (lo >= hi)
 		return false;
 	if (pd1 < lo)
 		pd1 = lo;
@@ -561,17 +565,17 @@ static inline bool dcp_scale_cursor_axis(int pd1, int pd2,
 	if ((pad_l && clip_lo) || (pad_r && clip_hi))
 		return false;
 
-	src_pad_l = pad_l ? (u32)div_u64((u64)pad_l * src_len + (u32)pd_len / 2,
-					 (u32)pd_len) : 0;
-	src_pad_r = pad_r ? (u32)div_u64((u64)pad_r * src_len + (u32)pd_len / 2,
-					 (u32)pd_len) : 0;
+	src_pad_l = pad_l ? div_u64((u64)pad_l * src_len + (u32)pd_len / 2,
+				    (u32)pd_len) : 0;
+	src_pad_r = pad_r ? div_u64((u64)pad_r * src_len + (u32)pd_len / 2,
+				    (u32)pd_len) : 0;
 	if (src_pad_l > pad || src_pad_r > pad ||
 	    src_pad_l > vis_src ||
 	    (u64)vis_src + src_len + src_pad_r > fb_len)
 		return false;
 
-	*src_out = vis_src - src_pad_l;
-	*src_len_out = src_len + src_pad_l + src_pad_r;
+	*src_out = vis_src - (u32)src_pad_l;
+	*src_len_out = src_len + (u32)src_pad_l + (u32)src_pad_r;
 	*dst_out = (u32)d1;
 	*dst_len_out = (u32)(d2 - d1);
 	return true;
@@ -607,7 +611,9 @@ static inline bool dcp_scale_cursor_rects(const struct dcp_scale_viewport *vp,
 	if (dcp_scale_map_dst_rect(vp, virt_w, virt_h,
 				   dst_x1, dst_y1, dst_x2, dst_y2, &pd))
 		return false;
-	if ((u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h)
+	if ((u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h ||
+	    (u64)vp->x + vp->w > INT_MAX || (u64)vp->y + vp->h > INT_MAX ||
+	    split > (u32)(INT_MAX / 2))
 		return false;
 	if (!dcp_scale_cursor_axis((int)pd.x, (int)(pd.x + pd.w),
 				   (int)vp->x, (int)(vp->x + vp->w), (int)split,

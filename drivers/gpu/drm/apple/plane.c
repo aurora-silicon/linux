@@ -843,27 +843,20 @@ static bool apple_cursor_scaled_rects(const struct drm_plane_state *base,
  * this commit.
  */
 static bool apple_cursor_update_rects(struct apple_plane_state *as,
-				      const struct drm_crtc_state *crtc_state,
-				      struct drm_atomic_commit *commit)
+				      const struct drm_crtc_state *crtc_state)
 {
 	struct drm_plane_state *base = &as->base;
 	const struct drm_display_mode *mode = &crtc_state->mode;
 	struct apple_dcp *dcp = apple_cursor_dcp(base->crtc);
 	u32 split = dcp_peer_split_width_v27(dcp);
-	bool scaled = apple_plane_is_scaled(dcp, crtc_state,
-					    apple_commit_underscan(dcp, base->crtc,
-								   commit, NULL, NULL));
 	bool fits;
 
-	if (scaled) {
-		const struct drm_display_mode *phys;
-		struct dcp_scale_viewport vp;
+	if (as->cursor_scaled) {
+		const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 
-		if (!apple_plane_scaled_viewport(dcp, crtc_state, base->crtc,
-						 commit, &phys, &vp) &&
-		    apple_cursor_scaled_rects(base, crtc_state, dcp, phys, &vp,
-					      split, &as->src_rect,
-					      &as->dst_rect))
+		if (apple_cursor_scaled_rects(base, crtc_state, dcp, phys,
+					      &as->cursor_vp, split,
+					      &as->src_rect, &as->dst_rect))
 			return true;
 		as->shadow_live = false;
 		return false;
@@ -1125,8 +1118,7 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 			      drm_to_dcp_rect(&base->dst);
 	if (to_apple_plane(plane)->cursor && base->visible &&
 	    !apple_cursor_update_rects(new_state,
-				       drm_atomic_get_new_crtc_state(commit, base->crtc),
-				       commit)) {
+				       drm_atomic_get_new_crtc_state(commit, base->crtc))) {
 		memset(&new_state->surf, 0, sizeof(new_state->surf));
 		return;
 	}
@@ -2331,6 +2323,7 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 	int ret;
 
 	as->direct = false;
+	as->cursor_scaled = false;
 	/* The helper would keep it: drm_gem_plane_helper_prepare_fb(). */
 	if (!state->fb && state->fence)
 		return -EINVAL;
@@ -2389,6 +2382,8 @@ static int apple_cursor_atomic_check(struct drm_plane *plane,
 						  commit, &phys, &vp);
 		if (ret)
 			return ret;
+		as->cursor_vp = vp;
+		as->cursor_scaled = true;
 		if (!apple_cursor_scaled_rects(state, crtc_state, target, phys,
 					       &vp, 0, &src, &dst))
 			state->visible = false;
@@ -2480,6 +2475,8 @@ apple_plane_duplicate_state(struct drm_plane *plane)
 	apple_plane_state->shadow = old_apple_plane_state->shadow;
 	apple_plane_state->shadow_src = old_apple_plane_state->shadow_src;
 	apple_plane_state->shadow_rect = old_apple_plane_state->shadow_rect;
+	apple_plane_state->cursor_vp = old_apple_plane_state->cursor_vp;
+	apple_plane_state->cursor_scaled = old_apple_plane_state->cursor_scaled;
 	if (apple_plane_state->shadow)
 		drm_framebuffer_get(apple_plane_state->shadow);
 	if (apple_plane_state->shadow_src)

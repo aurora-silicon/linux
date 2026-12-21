@@ -773,6 +773,53 @@ static void scale_cursor_rects(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dst.y, vp.y + 20U);
 	KUNIT_EXPECT_EQ(test, dst.w, 64U);
 	KUNIT_EXPECT_EQ(test, dst.h, 64U);
+
+	/* Underscan-inset viewport keeps a clipped edge cursor inside the inset. */
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	lim = dcp_scale_limits_init(0, 1920, 1080);
+	KUNIT_ASSERT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 64, 36), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 1920, 1080,
+						       0, &lim,
+						       0, 0, 4, 4,
+						       pad + 60, pad + 60, 4, 4,
+						       true, false, true, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.x, vp.x);
+	KUNIT_EXPECT_EQ(test, dst.y, vp.y);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+	KUNIT_EXPECT_EQ(test, src.x, pad + 60);
+	KUNIT_EXPECT_EQ(test, src.y, pad + 60);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 1920, 1080, &lim), 0);
+
+	/* Degenerate and overflow inputs are rejected safely. */
+	vp = (struct dcp_scale_viewport){ (u32)INT_MAX - 10, 0, 64, 64 };
+	KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_rects(&vp, 64, 64, U32_MAX, 64,
+							0, &lim,
+							0, 0, 64, 64,
+							pad, pad, 64, 64,
+							false, false, false, false,
+							pad, 64 + 2 * pad, 64 + 2 * pad,
+							&src, &dst));
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 1920, 1080,
+							(u32)(INT_MAX / 2) + 1, &lim,
+							100, 100, 164, 164,
+							pad, pad, 64, 64,
+							false, false, false, false,
+							pad, 64 + 2 * pad, 64 + 2 * pad,
+							&src, &dst));
+	/* Huge src_len must not truncate u64 -> u32 before checking > pad. */
+	{
+		u32 sx, sw, dx, dw;
+
+		KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_axis(100, 102, 0, 1920, 0,
+							       pad, 0x80000000U,
+							       false, false,
+							       pad, 0x80000000U + 2 * pad,
+							       &sx, &sw, &dx, &dw));
+	}
 }
 
 static struct kunit_case dcp_scale_cases[] = {
