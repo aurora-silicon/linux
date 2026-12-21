@@ -88,7 +88,7 @@ fn record(tag: [u8; 4]) -> [u8; 8] {
 
 /// Whether `image` holds a whole entropy record of `tag` at `off`: the tag, the length 8 and the
 /// 8 entropy bytes, all inside `image`.
-fn record_at(image: &[u8], off: usize, tag: [u8; 4]) -> bool {
+pub(crate) fn record_at(image: &[u8], off: usize, tag: [u8; 4]) -> bool {
     off.checked_add(16)
         .and_then(|end| image.get(off..end))
         .is_some_and(|whole| whole[..8] == record(tag))
@@ -202,16 +202,21 @@ pub(crate) struct Measured {
 /// Copies the TEXT loaded at `text` (DATA `data_size` bytes) twice, before any firmware-visible
 /// write, and keeps the copy if both agree (`EAGAIN` if the TEXT changed meanwhile).
 pub(crate) fn measure(text: Range<u64>, data_size: u64) -> Result<Measured> {
+    Ok(Measured {
+        text: copy_stable(text)?,
+        data_size,
+    })
+}
+
+/// Read a stable snapshot of a loader-reserved firmware TEXT range.
+pub(crate) fn copy_stable(text: Range<u64>) -> Result<KVVec<u8>> {
     let size = usize::try_from(text.end.checked_sub(text.start).ok_or(EINVAL)?)?;
     let copy = copy_physical(text.start, size)?;
     let again = copy_physical(text.start, size)?;
     if copy.as_slice() != again.as_slice() {
         return Err(EAGAIN);
     }
-    Ok(Measured {
-        text: copy,
-        data_size,
-    })
+    Ok(copy)
 }
 
 impl Measured {

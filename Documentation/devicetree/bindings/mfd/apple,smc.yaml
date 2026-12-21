@@ -121,6 +121,14 @@ properties:
       transport for the SMC's saved state. Without the property the SMC is
       told when the sleep controller's SoC sequence says so.
 
+  apple,lid-wake-settle-ms:
+    default: 0
+    description:
+      Duration in milliseconds after system sleep starts during which a
+      lid-open notification from the SMC is held rather than waking the
+      system, for platforms whose SMC can emit a transient lid-open event
+      while entering sleep.
+
   apple,wake-reasons:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     minItems: 1

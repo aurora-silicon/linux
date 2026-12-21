@@ -55,7 +55,7 @@ pub(crate) fn rmb() {
 
 /// `ktime_get_ns()`.
 pub(crate) fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 /// Counter value carried by a native 25G83 submit-pipe record (the 24 MHz counter of the

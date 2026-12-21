@@ -21,6 +21,7 @@ use kernel::{
     bindings,
     device::{
         self,
+        Bound,
         Core, //
     },
     dma::{
@@ -113,7 +114,7 @@ const OPTIONAL_BOOTARGS: [(&[u8; 4], &CStr); 5] = [
 
 struct PmpAllocation {
     addr: u64,
-    alloc: Coherent<[u8]>,
+    alloc: Coherent<'static, [u8]>,
 }
 
 #[repr(C)]
@@ -146,7 +147,7 @@ struct IoregEntry {
 }
 
 struct PmpState {
-    iova_table: Option<Coherent<[IovaTableEntry]>>,
+    iova_table: Option<Coherent<'static, [IovaTableEntry]>>,
     allocs: KVec<PmpAllocation>,
     /// The number and total size of `allocs`.
     alloc_budget: AllocBudget,
@@ -177,7 +178,7 @@ impl PmpState {
         }
         None
     }
-    fn get_buf(&mut self, addr: u64) -> Option<&mut Coherent<[u8]>> {
+    fn get_buf(&mut self, addr: u64) -> Option<&mut Coherent<'static, [u8]>> {
         let idx = self.find_alloc(addr)?;
         Some(&mut self.allocs[idx].alloc)
     }
@@ -512,8 +513,10 @@ impl PmpData {
         // callback, and `probe()` error teardown, `PmpDriver::unbind()`, and
         // `PmpDriver::drop()` call `teardown()` -> `stop_rtkit()` (which runs
         // `apple_rtkit_free_retaining_buffers()` to drain callbacks) before
-        // device unbind completes.
-        let bound_dev = unsafe { self.dev.as_bound() };
+        // device unbind completes. `stop_rtkit()` also frees or leaks the table,
+        // so `'static` does not outlive the binding.
+        let bound_dev: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(self.dev.as_bound()) };
         let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(
             bound_dev,
             IOVA_TABLE_MAX_ENTRIES,
@@ -578,7 +581,7 @@ impl PmpData {
         if !already_mapped {
             self.pio_mapped.store(true, Ordering::Release);
         }
-        let table: Coherent<[IovaTableEntry]> = table.into();
+        let table: Coherent<'static, [IovaTableEntry]> = table.into();
         let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();
         state.iova_table = Some(table);
         Ok(msg)
@@ -587,8 +590,10 @@ impl PmpData {
         // SAFETY: `malloc()` only runs from an RTKit `recv_message()` callback,
         // and `probe()` error teardown, `PmpDriver::unbind()`, and
         // `PmpDriver::drop()` call `teardown()` -> `stop_rtkit()` before device
-        // unbind completes.
-        let bound_dev = unsafe { self.dev.as_bound() };
+        // unbind completes. `stop_rtkit()` also frees or leaks the allocations,
+        // so `'static` does not outlive the binding.
+        let bound_dev: &'static device::Device<Bound> =
+            unsafe { &*core::ptr::from_ref(self.dev.as_bound()) };
         let mut state = self.state.lock();
         if !state.alloc_budget.claim(size) {
             dev_err!(

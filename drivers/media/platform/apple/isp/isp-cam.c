@@ -648,7 +648,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132/T6041: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041/T8142: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
@@ -1621,6 +1621,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
 
+	isp->mlvnr_enabled = false;
 	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
@@ -1637,6 +1638,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 						     0);
 	if (err)
 		return err;
+	isp->mlvnr_enabled = true;
 	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 }
 

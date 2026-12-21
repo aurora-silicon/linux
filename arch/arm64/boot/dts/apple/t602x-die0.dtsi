@@ -178,7 +178,8 @@
 			reg = <0x10>;
 			label = "pmp-venc-sys";
 			#power-domain-cells = <0>;
-			power-domains = <&ps_venc_sys>;
+			/* Not ps_venc_sys: AVE1 shares this entry and must not keep AVE0 on. */
+			power-domains = <&ps_afr>;
 			status = "disabled";
 		};
 
@@ -1109,6 +1110,7 @@
 			<AIC_IRQ 0 1149 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1142 IRQ_TYPE_LEVEL_HIGH>;
 		mboxes = <&agx_mbox>;
+		apple,clpc = <&clpc>;
 		power-domains = <&ps_gfx>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 				<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;

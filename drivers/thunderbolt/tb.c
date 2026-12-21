@@ -13,7 +13,7 @@
 #include <linux/export.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
-#include <linux/platform_data/x86/apple.h>
+#include <linux/stringify.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <kunit/visibility.h>
@@ -55,7 +55,7 @@ static unsigned int asym_threshold = TB_ASYM_THRESHOLD;
 module_param_named(asym_threshold, asym_threshold, uint, 0444);
 MODULE_PARM_DESC(asym_threshold,
 		"threshold (Mb/s) when to Gen 4 switch link symmetry. 0 disables. (default: "
-		__MODULE_STRING(TB_ASYM_THRESHOLD) ")");
+		__stringify(TB_ASYM_THRESHOLD) ")");
 
 /**
  * struct tb_cm - Simple Thunderbolt connection manager
@@ -106,7 +106,8 @@ struct tb_cm {
 	bool hotplug_active;
 	bool stopping;
 	bool resume_cleanup_pending;
-	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept;
+	bool cio_prepared, cio_ctl_stopped, cio_changed, cio_host_slept,
+	     cio_wake_aborted;
 	unsigned long cio_bw_pending;
 	struct apple_router_sleep cio_router;
 	u64 cio_host_uid;
@@ -4730,6 +4731,91 @@ static void tb_free_unplugged_xdomains(struct tb_switch *sw)
 	}
 }
 
+static void tb_retire_invalid_tunnels_sw(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel, *n;
+	int i;
+
+	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+		if (!tb_tunnel_is_invalid(tunnel))
+			continue;
+
+		if (tb_tunnel_is_dp(tunnel)) {
+			tb_dp_tunnel_cancel_dprx(tunnel);
+			tb_dp_tunnel_notify(tunnel, false);
+			tb_dp_tunnel_deactivate_host(tunnel);
+			tb_detach_bandwidth_group(tunnel->src_port);
+			pm_runtime_mark_last_busy(&tunnel->dst_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->dst_port->sw->dev);
+			pm_runtime_mark_last_busy(&tunnel->src_port->sw->dev);
+			pm_runtime_put_autosuspend(&tunnel->src_port->sw->dev);
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			tb_usb3_tunnel_deactivate_host(tunnel);
+		} else if (tb_tunnel_is_pci(tunnel)) {
+			tb_pci_tunnel_deactivate_host(tunnel);
+		}
+
+		for (i = 0; i < tunnel->npaths; i++) {
+			if (tunnel->paths[i])
+				tunnel->paths[i]->activated = false;
+		}
+		tb_tunnel_set_active(tunnel, false);
+		list_del(&tunnel->list);
+		tb_tunnel_put(tunnel);
+	}
+}
+
+static void tb_free_unplugged_children_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (!tb_port_has_remote(port))
+			continue;
+
+		if (port->remote->sw->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_remove_dp_resources(port->remote->sw);
+			tb_switch_remove(port->remote->sw);
+			port->remote = NULL;
+			if (port->dual_link_port)
+				port->dual_link_port->remote = NULL;
+		} else {
+			tb_free_unplugged_children_sw(port->remote->sw);
+		}
+	}
+}
+
+static void tb_free_unplugged_xdomains_sw(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		if (tb_is_upstream_port(port))
+			continue;
+		if (port->xdomain && port->xdomain->is_unplugged) {
+			tb_retimer_remove_all(port);
+			tb_xdomain_remove(port->xdomain);
+			port->xdomain = NULL;
+		} else if (port->remote) {
+			tb_free_unplugged_xdomains_sw(port->remote->sw);
+		}
+	}
+}
+
+/*
+ * After a failed CIO wake, the host router is unresponsive and queued for a
+ * full port restart. Retire tunnels and downstream routers in software only
+ * so dpm_complete() issues no config-space I/O against the dead router.
+ */
+static void tb_cio_abort_cleanup(struct tb *tb)
+{
+	tb_retire_invalid_tunnels_sw(tb);
+	tb_free_unplugged_children_sw(tb->root_switch);
+	tb_free_unplugged_xdomains_sw(tb->root_switch);
+}
+
 static void tb_resume_cleanup(struct tb *tb)
 {
 	tb_free_invalid_tunnels(tb);
@@ -4743,6 +4829,9 @@ static int tb_resume_noirq(struct tb *tb)
 	struct tb_tunnel *tunnel, *n;
 	unsigned int usb3_delay = 0;
 	LIST_HEAD(tunnels);
+
+	if (tcm->cio_wake_aborted)
+		return 0;
 
 	tb_dbg(tb, "resuming...\n");
 
@@ -4823,6 +4912,9 @@ static int tb_thaw_noirq(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 
+	if (tcm->cio_wake_aborted)
+		return 0;
+
 	tcm->hotplug_active = true;
 	if (tcm->dp_tunnel_pending)
 		tb_queue_dp_tunnels(tb);
@@ -4869,14 +4961,19 @@ static void tb_restore_dp_resources(struct tb_switch *sw)
 static void tb_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
-	bool rescan = false;
+	bool rescan = false, aborted = false;
 
 	scoped_guard(mutex, &tb->lock) {
+		aborted = tcm->cio_wake_aborted;
 		if (tcm->resume_cleanup_pending) {
-			tb_resume_cleanup(tb);
+			if (aborted) {
+				tb_cio_abort_cleanup(tb);
+			} else {
+				tb_resume_cleanup(tb);
+				tcm->hotplug_active = true;
+				rescan = true;
+			}
 			tcm->resume_cleanup_pending = false;
-			tcm->hotplug_active = true;
-			rescan = true;
 		}
 	}
 
@@ -4886,9 +4983,14 @@ static void tb_complete(struct tb *tb)
 	 * need to run another rescan.
 	 */
 	if (tb_domain_unregister_unplugged_xdomains(tb) || rescan) {
-		scoped_guard(mutex, &tb->lock)
-			tb_scan_switch(tb->root_switch);
+		if (!aborted) {
+			scoped_guard(mutex, &tb->lock)
+				tb_scan_switch(tb->root_switch);
+		}
 	}
+
+	if (aborted)
+		return;
 
 	/*
 	 * Routers kept awake through system sleep send no plug events for
@@ -4991,81 +5093,6 @@ static const struct tb_cm_ops tb_cm_ops = {
 	.disconnect_xdomain_paths = tb_disconnect_xdomain_paths,
 };
 
-/*
- * During suspend the Thunderbolt controller is reset and all PCIe
- * tunnels are lost. The NHI driver will try to reestablish all tunnels
- * during resume. This adds device links between the tunneled PCIe
- * downstream ports and the NHI so that the device core will make sure
- * NHI is resumed first before the rest.
- */
-static bool tb_apple_add_links(struct tb_nhi *nhi)
-{
-	struct pci_dev *nhi_pdev = to_pci_dev(nhi->dev);
-	struct pci_dev *upstream, *pdev;
-	bool ret;
-
-	if (!x86_apple_machine)
-		return false;
-
-	switch (nhi_pdev->device) {
-	case PCI_DEVICE_ID_INTEL_LIGHT_RIDGE:
-	case PCI_DEVICE_ID_INTEL_CACTUS_RIDGE_4C:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_2C_NHI:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_4C_NHI:
-		break;
-	default:
-		return false;
-	}
-
-	upstream = pci_upstream_bridge(nhi_pdev);
-	while (upstream) {
-		if (!pci_is_pcie(upstream))
-			return false;
-		if (pci_pcie_type(upstream) == PCI_EXP_TYPE_UPSTREAM)
-			break;
-		upstream = pci_upstream_bridge(upstream);
-	}
-
-	if (!upstream)
-		return false;
-
-	/*
-	 * For each hotplug downstream port, create add device link
-	 * back to NHI so that PCIe tunnels can be re-established after
-	 * sleep.
-	 */
-	ret = false;
-	for_each_pci_bridge(pdev, upstream->subordinate) {
-		const struct device_link *link;
-
-		if (!pci_is_pcie(pdev))
-			continue;
-		if (pci_pcie_type(pdev) != PCI_EXP_TYPE_DOWNSTREAM ||
-		    !pdev->is_pciehp)
-			continue;
-
-		link = device_link_add(&pdev->dev, nhi->dev,
-				       DL_FLAG_AUTOREMOVE_SUPPLIER |
-				       DL_FLAG_PM_RUNTIME);
-		if (link) {
-			dev_dbg(nhi->dev, "created link from %s\n",
-				dev_name(&pdev->dev));
-			ret = true;
-		} else {
-			dev_warn(nhi->dev, "device link creation from %s failed\n",
-				 dev_name(&pdev->dev));
-		}
-	}
-
-	return ret;
-}
-
-/* Hosts without ACPI tables may order their tunneled native ports themselves. */
-static bool tb_nhi_add_links(struct tb_nhi *nhi)
-{
-	return nhi->ops && nhi->ops->add_links && nhi->ops->add_links(nhi);
-}
-
 static void tb_cm_init(struct tb_cm *tcm)
 {
 	INIT_LIST_HEAD(&tcm->tunnel_list);
@@ -5097,15 +5124,6 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	tb_cm_init(tb_priv(tb));
 
 	tb_dbg(tb, "using software connection manager\n");
-
-	/*
-	 * Device links are needed to make sure we establish tunnels
-	 * before the PCIe/USB stack is resumed so complain here if we
-	 * found them missing.
-	 */
-	if (!tb_nhi_add_links(nhi) && !tb_apple_add_links(nhi) &&
-	    !tb_acpi_add_links(nhi))
-		tb_warn(tb, "device links to tunneled native ports are missing!\n");
 
 	return tb;
 }
