@@ -87,9 +87,12 @@ cat > "$R/init" <<EOF
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-# The virtio port is announced asynchronously. The host's boot watchdog
-# also bounds this wait. Keep the test stream off the printk console.
-while [ ! -c /dev/vport0p1 ]; do sleep 0.1; done
+# The distribution kernel has the port's bus driver as a module.
+modprobe virtio_pci 2>/dev/null
+# The virtio port is announced asynchronously, and its node exists shortly
+# before it can be opened; a failing exec would end init. The host's boot
+# watchdog also bounds this wait. Keep the test stream off the printk console.
+until [ -c /dev/vport0p1 ] && (: > /dev/vport0p1) 2>/dev/null; do sleep 0.1; done
 exec > /dev/vport0p1
 shard=0
 for arg in \$(cat /proc/cmdline); do

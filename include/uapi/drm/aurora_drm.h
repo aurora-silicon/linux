@@ -215,6 +215,13 @@ enum drm_aurora_feat_compat_flags {
 	 * with EOPNOTSUPP.
 	 */
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH		= 1ULL << 25,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets carrying both
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES and Gen2 ray-query SCS storage
+	 * are planned and encoded natively on HAL400 compute queues. Without
+	 * this bit, such packets are refused with EINVAL.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
 };
 
 enum drm_aurora_sched_tier {

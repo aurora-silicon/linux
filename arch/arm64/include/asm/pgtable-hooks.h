@@ -6,6 +6,7 @@
 
 #include <linux/bits.h>
 #include <linux/compiler.h>
+#include <linux/errno.h>
 #include <linux/types.h>
 #include <asm/cmpxchg.h>
 #include <asm/memory.h>

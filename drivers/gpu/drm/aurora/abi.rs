@@ -284,8 +284,10 @@ pub(crate) const fn validate_classic_handoff(
     flags: [u32; 3],
 ) -> bool {
     version == expected.version
-        && compat[0] == expected.compat[0]
-        && compat[1] == expected.compat[1]
+        && match expected.compat {
+            Some([major, minor]) => compat[0] == major && compat[1] == minor,
+            None => true,
+        }
         && vas[0] >= CLASSIC_FW_SEG_VA_MIN
         && (vas[0] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
         && (vas[1] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
@@ -299,17 +301,19 @@ pub(crate) const fn validate_classic_handoff(
 
 /// Validates that the device tree's firmware compatibility and handoff layout match a supported
 /// ABI before powering domains or booting firmware, where the chip spec defines a handoff contract.
-pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::device) -> Result {
+pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: &kernel::device::Device) -> Result {
     let Some(expected) = spec.classic.and_then(|c| c.handoff.as_ref()) else {
         return Ok(());
     };
-    let Some(version) = read_handoff_version(dev, expected.property) else {
+    let Some(version) = crate::fw_compat::classic_handoff_version(dev, expected.property) else {
         return Err(ENODEV);
     };
+    let dev = dev.as_raw();
     let mut compat = [0u32; 3];
     let mut vas = [0u64; 3];
     let mut flags = [0u32; 3];
-    if shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+    if (expected.compat.is_some()
+        && shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0)
         || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
         || !validate_classic_handoff(expected, version, compat, vas, flags)
