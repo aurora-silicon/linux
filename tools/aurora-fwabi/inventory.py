@@ -70,6 +70,8 @@ def generated():
     gpu = module('gpu-fw-gen')
     for path, name, *_ in gpu.BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name, *_ in gpu.AURORA_BINDINGS:
+        syms.add((f'drivers/gpu/drm/aurora/{path}', name))
     for path, name in module('gpu-struct-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-cluster-check').BINDINGS:
@@ -186,6 +188,10 @@ AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s ad
 
 # (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
 RULES = [
+    ('GPU Aurora: InitData root version words', 'linux',
+     r'drivers/gpu/drm/aurora/.*\.rs$',
+     r'^(?:pub\(crate\) )?const (ROOT_VER_\w+): u64 = ',
+     'PLANNED', f'{OWNER}: bind the root word to its build and GPU in gpu-fw-gen.py', 'ipsw'),
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b(?!: usize)',

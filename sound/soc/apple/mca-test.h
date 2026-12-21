@@ -712,6 +712,350 @@ static void mca_cluster_saved_kind_consumer_playback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mca_cluster_saved_kind(be_cl), (u8)0);
 }
 
+struct mca_probe_stub_state {
+	struct device *pd_attach_ret;
+	struct device *last_detached;
+	int reset_ret;
+	unsigned int detach_calls;
+	unsigned int rearm_calls;
+};
+
+static struct device *mca_test_pd_attach_stub(struct device *dev, unsigned int id)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	return st->pd_attach_ret;
+}
+
+static void mca_test_pd_detach_stub(struct device *dev, bool power_off)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	st->detach_calls++;
+	st->last_detached = dev;
+}
+
+static int mca_test_reset_stub(struct reset_control *rstc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	return st->reset_ret;
+}
+
+static int mca_test_rearm_stub(struct reset_control *rstc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	if (rstc)
+		st->rearm_calls++;
+	return 0;
+}
+
+static void mca_probe_pd_attach_preserves_defer_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_probe_stub_state st = {
+		.pd_attach_ret = ERR_PTR(-EPROBE_DEFER),
+	};
+	int i, ret;
+
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].pd_dev = NULL;
+	mca->rstc = (struct reset_control *)0x1;
+	test->priv = &st;
+
+	kunit_activate_static_stub(test, mca_pd_attach_by_id, mca_test_pd_attach_stub);
+	kunit_activate_static_stub(test, mca_pd_detach, mca_test_pd_detach_stub);
+	kunit_activate_static_stub(test, mca_reset_control_rearm, mca_test_rearm_stub);
+
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	KUNIT_EXPECT_EQ(test, ret, -EPROBE_DEFER);
+	KUNIT_EXPECT_NULL(test, mca->pd_link);
+	KUNIT_EXPECT_NULL(test, mca->rstc);
+
+	apple_mca_release(mca);
+	KUNIT_EXPECT_EQ(test, st.detach_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st.rearm_calls, 0U);
+}
+
+static void mca_probe_reset_failure_skips_rearm_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_probe_stub_state st = {
+		.pd_attach_ret = env->pd_dev[0],
+		.reset_ret = -ETIMEDOUT,
+	};
+	int i, ret;
+
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].pd_dev = NULL;
+	mca->rstc = (struct reset_control *)0x1;
+	test->priv = &st;
+
+	kunit_activate_static_stub(test, mca_pd_attach_by_id, mca_test_pd_attach_stub);
+	kunit_activate_static_stub(test, mca_pd_detach, mca_test_pd_detach_stub);
+	kunit_activate_static_stub(test, mca_reset_control_reset, mca_test_reset_stub);
+	kunit_activate_static_stub(test, mca_reset_control_rearm, mca_test_rearm_stub);
+
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, mca->rstc);
+
+	apple_mca_release(mca);
+	KUNIT_EXPECT_NULL(test, mca->pd_link);
+	KUNIT_EXPECT_NULL(test, mca->pd_dev);
+	KUNIT_EXPECT_EQ(test, st.detach_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, st.last_detached, env->pd_dev[0]);
+	KUNIT_EXPECT_EQ(test, st.rearm_calls, 0U);
+}
+
+static void mca_test_seed_cluster_regs(struct mca_data *mca,
+				       struct mca_cluster *fe,
+				       struct mca_cluster *be)
+{
+	size_t j;
+
+	for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+		writel_relaxed(0x1000U + j, fe->base + mca_saved_regs[j]);
+	for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++) {
+		u32 val = 0x200U + j;
+
+		if (j >= 2 && (j % 2) == 0)
+			val |= SERDES_STATUS_EN;
+		writel_relaxed(val, fe->base + mca_saved_status[j]);
+	}
+	writel_relaxed(0xaa550001U, mca->switch_base + REG_DMA_ADAPTER_A(fe->no));
+	writel_relaxed(0xaa550002U, mca->switch_base + REG_DMA_ADAPTER_B(fe->no));
+
+	for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+		writel_relaxed(0x3000U + j, be->base + mca_saved_port[j]);
+}
+
+static void mca_test_wipe_mmio(struct mca_data *mca)
+{
+	int i;
+
+	memset((__force void *)mca->switch_base, 0, MCA_TEST_SWITCH_SIZE);
+	for (i = 0; i < mca->nclusters; i++)
+		memset((__force void *)mca->clusters[i].base, 0, MCA_TEST_REG_SIZE);
+}
+
+static void mca_test_expect_cluster_regs(struct kunit *test,
+					 struct mca_data *mca,
+					 struct mca_cluster *fe,
+					 struct mca_cluster *be)
+{
+	size_t j;
+
+	for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(fe->base + mca_saved_regs[j]),
+				(u32)(0x1000U + j));
+	for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++) {
+		u32 expected = 0x200U + j;
+
+		if (j >= 2 && (j % 2) == 0)
+			expected |= SERDES_STATUS_EN;
+		KUNIT_EXPECT_EQ(test, readl_relaxed(fe->base + mca_saved_status[j]),
+				expected);
+	}
+	KUNIT_EXPECT_EQ(test,
+			readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_A(fe->no)),
+			0xaa550001U);
+	KUNIT_EXPECT_EQ(test,
+			readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_B(fe->no)),
+			0xaa550002U);
+	for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(be->base + mca_saved_port[j]),
+				(u32)(0x3000U + j));
+}
+
+/*
+ * Genpd powers switchable audio domains off across s2idle, freeze/thaw, and
+ * poweroff/restore, wiping MCA MMIO. All three late/early PM pairs must save
+ * and restore both FE (saved_kind == 2) and BE (saved_kind == 1) registers
+ * unconditionally without gating on pm_suspend_via_firmware().
+ */
+static void mca_pm_ops_save_restore_all_sleep_phases_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	/* Put BE on cluster 0 and FE on cluster 1 to also verify ordering. */
+	struct mca_cluster *be = &mca->clusters[0];
+	struct mca_cluster *fe = &mca->clusters[1];
+	struct {
+		int (*save)(struct device *dev);
+		int (*restore)(struct device *dev);
+	} phases[3];
+	size_t p;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	phases[0].save = apple_mca_pm_ops.suspend_late;
+	phases[0].restore = apple_mca_pm_ops.resume_early;
+	phases[1].save = apple_mca_pm_ops.freeze_late;
+	phases[1].restore = apple_mca_pm_ops.thaw_early;
+	phases[2].save = apple_mca_pm_ops.poweroff_late;
+	phases[2].restore = apple_mca_pm_ops.restore_early;
+
+	be->port_data_started = true;
+	fe->syncgen_in_use = 1;
+
+	for (p = 0; p < ARRAY_SIZE(phases); p++) {
+		KUNIT_ASSERT_NOT_NULL(test, phases[p].save);
+		KUNIT_ASSERT_NOT_NULL(test, phases[p].restore);
+
+		mca_test_seed_cluster_regs(mca, fe, be);
+		KUNIT_ASSERT_EQ(test, phases[p].save(env->dev), 0);
+		KUNIT_EXPECT_EQ(test, be->saved_kind, (u8)1);
+		KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)2);
+
+		mca_test_wipe_mmio(mca);
+		KUNIT_ASSERT_EQ(test, phases[p].restore(env->dev), 0);
+		mca_test_expect_cluster_regs(test, mca, fe, be);
+		KUNIT_EXPECT_EQ(test, be->saved_kind, (u8)0);
+		KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)0);
+	}
+
+	/* Idempotent when power stayed on (registers not wiped). */
+	KUNIT_ASSERT_EQ(test, apple_mca_pm_ops.suspend_late(env->dev), 0);
+	KUNIT_ASSERT_EQ(test, apple_mca_pm_ops.resume_early(env->dev), 0);
+	mca_test_expect_cluster_regs(test, mca, fe, be);
+	KUNIT_EXPECT_EQ(test, be->saved_kind, (u8)0);
+	KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)0);
+}
+
+struct mca_test_restore_guard {
+	struct kunit *test;
+	void __iomem *fe_base;
+	unsigned int config_writes_while_disabled;
+	unsigned int violations;
+};
+
+static struct mca_test_restore_guard *mca_test_active_restore_guard;
+
+static void mca_test_restore_writel_stub(u32 val, void __iomem *addr)
+{
+	struct mca_test_restore_guard *guard = mca_test_active_restore_guard;
+
+	if (guard && addr >= guard->fe_base &&
+	    addr < guard->fe_base + MCA_TEST_REG_SIZE) {
+		ptrdiff_t off = (const u8 __force *)addr -
+				(const u8 __force *)guard->fe_base;
+		size_t j;
+
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++) {
+			if (off != mca_saved_regs[j])
+				continue;
+			if ((readl_relaxed(guard->fe_base + REG_SYNCGEN_STATUS) &
+			     SYNCGEN_STATUS_EN) ||
+			    (readl_relaxed(guard->fe_base + REG_STATUS) &
+			     STATUS_MCLK_EN) ||
+			    (readl_relaxed(guard->fe_base + CLUSTER_RXA_OFF) &
+			     SERDES_STATUS_EN) ||
+			    (readl_relaxed(guard->fe_base + CLUSTER_TXA_OFF) &
+			     SERDES_STATUS_EN) ||
+			    (readl_relaxed(guard->fe_base + CLUSTER_RXB_OFF) &
+			     SERDES_STATUS_EN) ||
+			    (readl_relaxed(guard->fe_base + CLUSTER_TXB_OFF) &
+			     SERDES_STATUS_EN))
+				guard->violations++;
+			else
+				guard->config_writes_while_disabled++;
+			break;
+		}
+	}
+	writel_relaxed(val, addr);
+}
+
+/*
+ * When power stays on across sleep (e.g. s2idle, aborted S2R, or thaw),
+ * REG_SYNCGEN_STATUS (SYNCGEN_STATUS_EN) and REG_STATUS (STATUS_MCLK_EN)
+ * remain set on entry to apple_mca_restore(). Writing REG_SYNCGEN_HI_PERIOD
+ * with SYNCGEN_STATUS_EN still set stalls the MCA bus on T8103. Verify every
+ * mca_saved_regs[] write happens only while serdes, syncgen, and MCLK enables
+ * are cleared, and that all enables are re-applied afterward.
+ */
+static void mca_pm_ops_restore_disables_before_config_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *be = &mca->clusters[0];
+	struct mca_cluster *fe = &mca->clusters[1];
+	struct mca_test_restore_guard guard = {
+		.test = test,
+		.fe_base = fe->base,
+	};
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	be->port_data_started = true;
+	fe->syncgen_in_use = 1;
+	mca_test_seed_cluster_regs(mca, fe, be);
+	/* Ensure STATUS_MCLK_EN and SYNCGEN_STATUS_EN are both live on save. */
+	writel_relaxed(0x200U | STATUS_MCLK_EN, fe->base + REG_STATUS);
+	writel_relaxed(0x200U | SYNCGEN_STATUS_EN, fe->base + REG_SYNCGEN_STATUS);
+
+	KUNIT_ASSERT_EQ(test, apple_mca_pm_ops.suspend_late(env->dev), 0);
+
+	/* Keep MMIO unwiped (warm sleep: SYNCGEN_STATUS_EN & STATUS_MCLK_EN live). */
+	mca_test_active_restore_guard = &guard;
+	kunit_activate_static_stub(test, mca_restore_writel,
+				   mca_test_restore_writel_stub);
+
+	KUNIT_ASSERT_EQ(test, apple_mca_pm_ops.resume_early(env->dev), 0);
+	mca_test_active_restore_guard = NULL;
+
+	KUNIT_EXPECT_EQ(test, guard.violations, 0U);
+	KUNIT_EXPECT_EQ(test, guard.config_writes_while_disabled,
+			(unsigned int)ARRAY_SIZE(mca_saved_regs));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(fe->base + REG_STATUS),
+			0x200U | STATUS_MCLK_EN);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(fe->base + REG_SYNCGEN_STATUS),
+			0x200U | SYNCGEN_STATUS_EN);
+	KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)0);
+	KUNIT_EXPECT_EQ(test, be->saved_kind, (u8)0);
+}
+
+/*
+ * A runtime-suspended MCA device has its power domain off already; late/early
+ * sleep callbacks must return immediately without touching MMIO.
+ */
+static void mca_pm_ops_skips_runtime_suspended_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_cluster *fe = &mca->clusters[0];
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	fe->syncgen_in_use = 1;
+	writel_relaxed(0xdeadbeefU, fe->base + REG_MCLK_CONF);
+
+	pm_runtime_disable(env->dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(env->dev), 0);
+	KUNIT_ASSERT_TRUE(test, pm_runtime_status_suspended(env->dev));
+
+	KUNIT_EXPECT_EQ(test, apple_mca_pm_ops.suspend_late(env->dev), 0);
+	KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)0);
+
+	/* Even with a non-zero saved_kind, restore must not write MMIO. */
+	fe->saved_kind = 2;
+	fe->saved[0] = 0x12345678U;
+	writel_relaxed(0U, fe->base + REG_MCLK_CONF);
+	KUNIT_EXPECT_EQ(test, apple_mca_pm_ops.resume_early(env->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(fe->base + REG_MCLK_CONF), 0U);
+	KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)2);
+}
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
@@ -731,6 +1075,11 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_pointer_xrun_skips_capture_sync_test),
 	KUNIT_CASE(mca_fe_hw_free_after_clk_provider_flip_test),
 	KUNIT_CASE(mca_cluster_saved_kind_consumer_playback_test),
+	KUNIT_CASE(mca_probe_pd_attach_preserves_defer_test),
+	KUNIT_CASE(mca_probe_reset_failure_skips_rearm_test),
+	KUNIT_CASE(mca_pm_ops_save_restore_all_sleep_phases_test),
+	KUNIT_CASE(mca_pm_ops_restore_disables_before_config_test),
+	KUNIT_CASE(mca_pm_ops_skips_runtime_suspended_test),
 	{}
 };
 

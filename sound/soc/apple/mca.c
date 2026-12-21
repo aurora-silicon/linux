@@ -38,7 +38,6 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
-#include <linux/suspend.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -61,6 +60,8 @@
 #define SYNCGEN_STATUS_EN	BIT(0)
 #define REG_SYNCGEN_MCLK_SEL	0x104
 #define SYNCGEN_MCLK_SEL	GENMASK(3, 0)
+#define SYNCGEN_MCLK_FE_CLK(n)	((n) + 1)
+#define SYNCGEN_MCLK_BE_CLK(n)	((n) + 7)
 #define REG_SYNCGEN_HI_PERIOD	0x108
 #define REG_SYNCGEN_LO_PERIOD	0x10c
 
@@ -133,7 +134,7 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
-/* Largest PCM buffer, and the playback preallocation: 3 MiB. */
+/* Largest PCM buffer: 3 MiB. */
 #define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
 
 struct mca_cluster {
@@ -352,7 +353,8 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 		return -EINVAL;
 	}
 
-	writel_relaxed(cl->no + 1, cl->base + REG_SYNCGEN_MCLK_SEL);
+	writel_relaxed(SYNCGEN_MCLK_FE_CLK(cl->no),
+		       cl->base + REG_SYNCGEN_MCLK_SEL);
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 		   SYNCGEN_STATUS_EN);
 	mca_modify(cl, REG_STATUS, STATUS_MCLK_EN, STATUS_MCLK_EN);
@@ -424,8 +426,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			return -EINVAL;
 		}
 
-		writel_relaxed(port + 6 + 1,
-			       cl->base + REG_SYNCGEN_MCLK_SEL);
+		mca_modify(cl, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+			   SYNCGEN_MCLK_BE_CLK(port));
 		mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 			   SYNCGEN_STATUS_EN);
 	}
@@ -553,6 +555,7 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	unsigned int mask, nchannels;
+	int ret;
 
 	if (cl->tdm_slots) {
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -565,9 +568,18 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 		nchannels = 2;
 	}
 
-	return snd_pcm_hw_constraint_minmax(substream->runtime,
-					    SNDRV_PCM_HW_PARAM_CHANNELS,
-					    1, nchannels);
+	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+					   SNDRV_PCM_HW_PARAM_CHANNELS,
+					   1, nchannels);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * ASoC only marks the DAI as started when .startup() returns 0.
+	 * Since snd_pcm_hw_constraint_minmax() may return 1, explicitly
+	 * return 0 to ensure the DAI is correctly marked as started.
+	 */
+	return 0;
 }
 
 static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
@@ -1070,10 +1082,8 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	/*
-	 * The capture buffer is not preallocated (see mca_pcm_new()), so the
-	 * core does not bound it by a preallocation: bound it here, at the size
-	 * the playback preallocation (and formerly the capture one) allows. An
-	 * unbounded maximum lets a client that sets no buffer size, such as
+	 * Neither stream is bounded by a preallocation (see mca_pcm_new()).
+	 * An unbounded maximum lets a client that sets no buffer size, such as
 	 * speakersafetyd on the speaker sense PCM, ask for gigabytes and fail
 	 * hw_params with -ENOMEM.
 	 */
@@ -1389,6 +1399,7 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		struct snd_pcm_substream *substream =
 			rtd->pcm->streams[i].substream;
 		struct dma_chan *chan;
+		int type, ret;
 
 		if (!substream)
 			continue;
@@ -1411,14 +1422,13 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		 * Allocated at hw_params to the buffer's own size, as ALSA syncs
 		 * the whole allocation on every read.
 		 */
-		if (i == SNDRV_PCM_STREAM_CAPTURE)
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_NONCOHERENT,
-						   chan->device->dev, 0, SIZE_MAX);
-		else
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-						   chan->device->dev, MCA_BUFFER_BYTES_MAX,
-						   SIZE_MAX);
+		type = i == SNDRV_PCM_STREAM_CAPTURE ? SNDRV_DMA_TYPE_NONCOHERENT :
+						       SNDRV_DMA_TYPE_DEV_IRAM;
+		ret = snd_pcm_set_managed_buffer(substream, type, chan->device->dev,
+						 0, SIZE_MAX);
 		dma_release_channel(chan);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -1436,6 +1446,38 @@ static const struct snd_soc_component_driver mca_component = {
 	.pcm_new = mca_pcm_new,
 };
 
+static struct device *mca_pd_attach_by_id(struct device *dev, unsigned int id)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_attach_by_id, dev, id);
+#endif
+	return dev_pm_domain_attach_by_id(dev, id);
+}
+
+static void mca_pd_detach(struct device *dev, bool power_off)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_detach, dev, power_off);
+#endif
+	dev_pm_domain_detach(dev, power_off);
+}
+
+static int mca_reset_control_reset(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_reset, rstc);
+#endif
+	return reset_control_reset(rstc);
+}
+
+static int mca_reset_control_rearm(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_rearm, rstc);
+#endif
+	return reset_control_rearm(rstc);
+}
+
 static void apple_mca_release(struct mca_data *mca)
 {
 	int i;
@@ -1447,7 +1489,7 @@ static void apple_mca_release(struct mca_data *mca)
 			clk_put(cl->clk_parent);
 
 		if (!IS_ERR_OR_NULL(cl->pd_dev))
-			dev_pm_domain_detach(cl->pd_dev, true);
+			mca_pd_detach(cl->pd_dev, true);
 	}
 
 	if (mca->pd_link) {
@@ -1455,10 +1497,43 @@ static void apple_mca_release(struct mca_data *mca)
 		mca->pd_link = NULL;
 	}
 
-	if (!IS_ERR_OR_NULL(mca->pd_dev))
-		dev_pm_domain_detach(mca->pd_dev, true);
+	if (!IS_ERR_OR_NULL(mca->pd_dev)) {
+		mca_pd_detach(mca->pd_dev, true);
+		mca->pd_dev = NULL;
+	}
 
-	reset_control_rearm(mca->rstc);
+	mca_reset_control_rearm(mca->rstc);
+}
+
+static int apple_mca_attach_base_pd_and_reset(struct mca_data *mca)
+{
+	int ret;
+
+	mca->pd_dev = mca_pd_attach_by_id(mca->dev, 0);
+	if (IS_ERR(mca->pd_dev)) {
+		ret = PTR_ERR(mca->pd_dev);
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	mca->pd_link = device_link_add(mca->dev, mca->pd_dev,
+				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					       DL_FLAG_RPM_ACTIVE);
+	if (!mca->pd_link) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return -EINVAL;
+	}
+
+	ret = mca_reset_control_reset(mca->rstc);
+	if (ret) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	return 0;
 }
 
 static int apple_mca_probe(struct platform_device *pdev)
@@ -1479,8 +1554,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
 
-	mca = devm_kzalloc(&pdev->dev, struct_size(mca, clusters, nclusters),
-			   GFP_KERNEL);
+	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;
@@ -1514,25 +1588,9 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	mca->pd_dev = dev_pm_domain_attach_by_id(&pdev->dev, 0);
-	if (IS_ERR(mca->pd_dev)) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	if (ret)
 		goto err_release;
-	}
-
-	mca->pd_link = device_link_add(&pdev->dev, mca->pd_dev,
-				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					       DL_FLAG_RPM_ACTIVE);
-	if (!mca->pd_link) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
-		goto err_release;
-	}
-
-	reset_control_reset(mca->rstc);
 
 	for (i = 0; i < nclusters; i++) {
 		struct mca_cluster *cl = &clusters[i];
@@ -1629,6 +1687,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		goto err_release;
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 
@@ -1661,12 +1720,15 @@ MODULE_DEVICE_TABLE(of, apple_mca_of_match);
 /*
  * hw_params, startup and prepare are the only places a stream's cluster, serdes, port and
  * DMA adapter setup is written; an open stream (speakersafetyd keeps the sense capture open)
- * keeps it across a sleep. A sleep that cuts the power (suspend-to-RAM through the
- * platform's firmware path) takes the registers, so each cluster's are saved here, after
- * ASoC suspended every stream, and written back before anything resumes them: the
- * configuration first, then the port routing, the enables last. The NCO channels feeding the
- * clusters come back in their own resume_early, which runs first (probe order). A sleep that
- * kept the power writes the same values again.
+ * keeps it across a sleep. Switchable audio power domains (ps_audio_p and ps_mca*) may be
+ * powered down by genpd across s2idle, aborted S2R, hibernation freeze/thaw, and poweroff/
+ * restore, wiping the MCA registers, or kept powered when a parent domain stays on. Save
+ * every active cluster's registers after ASoC has suspended the streams and restore them
+ * before anything resumes them: disable serdes, syncgen, and MCLK first (writing
+ * REG_SYNCGEN_HI_PERIOD while SYNCGEN_STATUS_EN is still set stalls the MCA bus on T8103
+ * when power stayed on), then write the configuration and port routing, and re-enable last.
+ * The NCO channels feeding the clusters come back in their own resume_early, which runs
+ * first (probe order).
  */
 static const u16 mca_saved_regs[] = {
 	/* configuration */
@@ -1748,6 +1810,14 @@ static int apple_mca_save(struct device *dev)
 	return 0;
 }
 
+static void mca_restore_writel(u32 val, void __iomem *addr)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_restore_writel, val, addr);
+#endif
+	writel_relaxed(val, addr);
+}
+
 static int apple_mca_restore(struct device *dev)
 {
 	struct mca_data *mca = dev_get_drvdata(dev);
@@ -1766,18 +1836,32 @@ static int apple_mca_restore(struct device *dev)
 		n++;
 		if (kind == 1)
 			continue;	/* after every front end, below */
-		writel_relaxed(cl->saved_dma[0], mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
-		writel_relaxed(cl->saved_dma[1], mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
-		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
-			writel_relaxed(cl->saved[j], cl->base + mca_saved_regs[j]);
-		/* Serdes units held in reset or off as they were; their enables after the clock. */
+		/*
+		 * Hold serdes, syncgen, and MCLK disabled before writing
+		 * configuration registers; when power stayed on across sleep,
+		 * writing REG_SYNCGEN_HI_PERIOD with SYNCGEN_STATUS_EN set
+		 * stalls the bus on T8103.
+		 */
 		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
-			writel_relaxed(st[j] & ~SERDES_STATUS_EN, cl->base + mca_saved_status[j]);
-		writel_relaxed(st[1], cl->base + REG_SYNCGEN_STATUS);
-		writel_relaxed(st[0], cl->base + REG_STATUS);
+			mca_restore_writel(st[j] & ~SERDES_STATUS_EN,
+					   cl->base + mca_saved_status[j]);
+		mca_restore_writel(st[1] & ~SYNCGEN_STATUS_EN,
+				   cl->base + REG_SYNCGEN_STATUS);
+		mca_restore_writel(st[0] & ~STATUS_MCLK_EN,
+				   cl->base + REG_STATUS);
+		mca_restore_writel(cl->saved_dma[0],
+				   mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		mca_restore_writel(cl->saved_dma[1],
+				   mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			mca_restore_writel(cl->saved[j],
+					   cl->base + mca_saved_regs[j]);
+		mca_restore_writel(st[1], cl->base + REG_SYNCGEN_STATUS);
+		mca_restore_writel(st[0], cl->base + REG_STATUS);
 		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
 			if (st[j] & SERDES_STATUS_EN)
-				writel_relaxed(st[j], cl->base + mca_saved_status[j]);
+				mca_restore_writel(st[j],
+						   cl->base + mca_saved_status[j]);
 	}
 	/* The back ends' ports, once the front ends driving them are back. */
 	for (i = 0; i < mca->nclusters; i++) {
@@ -1785,7 +1869,8 @@ static int apple_mca_restore(struct device *dev)
 
 		if (cl->saved_kind == 1)
 			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
-				writel_relaxed(cl->saved_port[j], cl->base + mca_saved_port[j]);
+				mca_restore_writel(cl->saved_port[j],
+						   cl->base + mca_saved_port[j]);
 		cl->saved_kind = 0;
 	}
 	if (n)
@@ -1794,67 +1879,8 @@ static int apple_mca_restore(struct device *dev)
 	return 0;
 }
 
-static void apple_mca_discard_saved(struct device *dev)
-{
-	struct mca_data *mca = dev_get_drvdata(dev);
-	int i;
-
-	for (i = 0; i < mca->nclusters; i++)
-		mca->clusters[i].saved_kind = 0;
-}
-
-static int __maybe_unused apple_mca_suspend_late(struct device *dev)
-{
-	if (!pm_suspend_via_firmware())
-		return 0;
-
-	return apple_mca_save(dev);
-}
-
-static int __maybe_unused apple_mca_resume_early(struct device *dev)
-{
-	if (!pm_resume_via_firmware())
-		return 0;
-
-	return apple_mca_restore(dev);
-}
-
-#ifdef CONFIG_HIBERNATION
-static int apple_mca_freeze_late(struct device *dev)
-{
-	return apple_mca_save(dev);
-}
-
-static int apple_mca_thaw_early(struct device *dev)
-{
-	apple_mca_discard_saved(dev);
-	return 0;
-}
-
-static int apple_mca_restore_early(struct device *dev)
-{
-	if (!pm_hibernate_restored_cold()) {
-		apple_mca_discard_saved(dev);
-		return 0;
-	}
-	return apple_mca_restore(dev);
-}
-#endif
-
 static const struct dev_pm_ops apple_mca_pm_ops = {
-	.suspend_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.resume_early = pm_sleep_ptr(apple_mca_resume_early),
-#ifdef CONFIG_HIBERNATION
-	.freeze_late = apple_mca_freeze_late,
-	.thaw_early = apple_mca_thaw_early,
-	.poweroff_late = apple_mca_freeze_late,
-	.restore_early = apple_mca_restore_early,
-#else
-	.freeze_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.thaw_early = pm_sleep_ptr(apple_mca_resume_early),
-	.poweroff_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.restore_early = pm_sleep_ptr(apple_mca_resume_early),
-#endif
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_save, apple_mca_restore)
 };
 
 static struct platform_driver apple_mca_driver = {

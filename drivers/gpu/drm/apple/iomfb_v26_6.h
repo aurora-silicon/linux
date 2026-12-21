@@ -13,18 +13,10 @@
 struct apple_dcp;
 struct apple_rtkit;
 struct apple_dcp_v26;
-struct dcp_v26_board;
 struct device;
 struct drm_atomic_commit;
 struct drm_crtc;
 struct drm_crtc_state;
-
-/*
- * The board of a 25G83 IOMFB DCP node (by compatible and machine): NULL if the
- * node is not one, ERR_PTR(-ENODEV) if the machine is not a known board.
- */
-const struct dcp_v26_board *iomfb_v26_6_board(struct device *dev);
-const char *iomfb_v26_6_board_name(const struct dcp_v26_board *board);
 
 /* Platform probe: firmware identity, boot loader handoff, PMP acknowledgment. */
 int iomfb_v26_6_probe(struct apple_dcp *dcp);

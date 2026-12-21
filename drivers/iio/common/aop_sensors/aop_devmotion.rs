@@ -20,7 +20,7 @@ use core::{
 
 use kernel::{
     bindings, c_str,
-    device::{self, Core},
+    device::{self, Bound, Core},
     dma::Coherent,
     driver, new_delayed_work, new_mutex, new_spinlock, of, platform,
     prelude::*,
@@ -330,7 +330,7 @@ struct State {
     payload_len: usize,
     stride: usize,
     #[pin]
-    ring: Mutex<Option<Coherent<[u8]>>>,
+    ring: Mutex<Option<Coherent<'static, [u8]>>>,
     #[pin]
     sample: SpinLock<Sample>,
     /// Firmware confirmed ClientOpen and has not confirmed ClientClose.
@@ -915,10 +915,11 @@ impl MotionIio {
         // core's own DART stream: the service device has no DMA setup.
         let aop_dev = dev.parent().ok_or(ENODEV)?;
         // SAFETY: The AOP core unbinds its service devices before it unbinds
-        // itself, so the parent is bound while this probe runs. The reference
-        // is used only for the allocation; the buffer keeps its own device
-        // reference.
-        let aop_dev = unsafe { aop_dev.as_bound() };
+        // itself, so the parent is bound while this probe runs, and still when
+        // the last reference to `State` drops or leaks the ring: unbinding this
+        // service device stops the work items that hold one.
+        let aop_dev: &'static device::Device<Bound> =
+            unsafe { &*ptr::from_ref(aop_dev.as_bound()) };
         let ring = Coherent::<u8>::zeroed_slice(aop_dev, ring_size, GFP_KERNEL)?;
         let spec = KBox::pin(
             Spec {

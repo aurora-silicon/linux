@@ -37,12 +37,15 @@
 #include <drm/drm_fbdev_ttm.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_vblank.h>
 
 #include <core/gpuobj.h>
 #include <core/option.h>
 #include <core/pci.h>
 #include <core/tegra.h>
+#include <subdev/clk.h>
+#include <subdev/pmu.h>
 
 #include <nvif/driver.h>
 #include <nvif/fifo.h>
@@ -103,17 +106,17 @@ MODULE_PARM_DESC(modeset, "enable driver (default: auto, "
 int nouveau_modeset = -1;
 module_param_named(modeset, nouveau_modeset, int, 0400);
 
-MODULE_PARM_DESC(atomic, "Expose atomic ioctl (default: disabled)");
-static int nouveau_atomic = 0;
+MODULE_PARM_DESC(atomic, "Expose atomic ioctl (default: auto, "
+			 "0 = disabled, 1 = enabled)");
+static int nouveau_atomic = -1;
 module_param_named(atomic, nouveau_atomic, int, 0400);
 
 MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1)");
 static int nouveau_runtime_pm = -1;
 module_param_named(runpm, nouveau_runtime_pm, int, 0400);
 
-static struct drm_driver driver_stub;
-static struct drm_driver driver_pci;
-static struct drm_driver driver_platform;
+static const struct drm_driver driver_legacy_kms;
+static const struct drm_driver driver_atomic_kms;
 
 #ifdef CONFIG_DEBUG_FS
 struct dentry *nouveau_debugfs_root;
@@ -331,9 +334,8 @@ nouveau_accel_ce_fini(struct nouveau_drm *drm)
 	nouveau_channel_idle(drm->cechan);
 	/*
 	 * TTM copies run on drm->ttm.chan, which is the CE channel or the
-	 * kernel GR channel; both are deleted from here on. nouveau_ttm_fini()
-	 * still evicts the BOs left in VRAM afterwards, so fall back to CPU
-	 * copies rather than leave TTM a freed channel.
+	 * kernel GR channel. Clear both pointers before deleting the channels
+	 * since the TTM device can outlive hardware removal.
 	 */
 	drm->ttm.move = NULL;
 	drm->ttm.chan = NULL;
@@ -345,6 +347,7 @@ static void
 nouveau_accel_ce_init(struct nouveau_drm *drm)
 {
 	struct nvif_device *device = &drm->client.device;
+	bool priv;
 	u64 runm;
 	int ret = 0;
 
@@ -357,7 +360,11 @@ nouveau_accel_ce_init(struct nouveau_drm *drm)
 		return;
 	}
 
-	ret = nouveau_channel_new(&drm->client, true, runm, NvDmaFB, NvDmaTT, &drm->cechan);
+	/* priv copy engine only works on kepler and newer. */
+	priv = device->info.family >= NV_DEVICE_INFO_V0_KEPLER;
+
+	ret = nouveau_channel_new(&drm->client, priv, runm, NvDmaFB, NvDmaTT,
+				  &drm->cechan);
 	if (ret)
 		NV_ERROR(drm, "failed to create ce channel, %d\n", ret);
 }
@@ -606,11 +613,30 @@ nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
 	mutex_unlock(&drm->clients_lock);
 }
 
+/*
+ * The root NVIF device starts the GP104 pollers before the DRM client,
+ * display or even PCI enablement is guaranteed. Drain both users of the
+ * PMU super-surface before unwinding those resources. The PMU keeps its
+ * periodic cooling policy until DETACH.
+ */
+static void
+nouveau_drm_quiesce_pollers(struct nouveau_drm *drm)
+{
+	struct nvkm_device *device = drm->nvkm;
+	struct nvkm_pmu_fan *fan = device->pmu ? device->pmu->fan : NULL;
+
+	gp100_clk_quiesce(device->clk);
+	if (fan)
+		fan->stop(fan);
+}
+
 static void
 nouveau_drm_device_fini(struct nouveau_drm *drm)
 {
 	struct drm_device *dev = drm->dev;
 	struct nouveau_cli *cli, *temp_cli;
+
+	ttm_device_disable_swapout(&drm->ttm.bdev);
 
 	if (nouveau_pmops_runtime()) {
 		pm_runtime_get_sync(dev->dev);
@@ -624,6 +650,13 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_hwmon_fini(dev);
 	nouveau_debugfs_fini(drm);
 
+	nouveau_drm_quiesce_pollers(drm);
+	if (drm->nvkm->pmu && drm->nvkm->pmu->fan &&
+	    !nvkm_device_is_gone(drm->nvkm) &&
+	    nvkm_rd32(drm->nvkm, 0x000000) != ~0U &&
+	    nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);
 	nouveau_display_destroy(dev);
@@ -632,14 +665,9 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_accel_fini(drm);
 	nouveau_bios_takedown(dev);
 
-	nouveau_ttm_fini(drm);
-	nouveau_vga_fini(drm);
-
 	/*
-	 * There may be existing clients from as-yet unclosed files. For now,
-	 * clean them up here rather than deferring until the file is closed,
-	 * but this likely not correct if we want to support hot-unplugging
-	 * properly.
+	 * An open client's UVMM can drop the last GEM reference on unmap.
+	 * Its BO still needs the TTM resource managers at that point.
 	 */
 	mutex_lock(&drm->clients_lock);
 	list_for_each_entry_safe(cli, temp_cli, &drm->clients, head) {
@@ -649,6 +677,8 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	}
 	mutex_unlock(&drm->clients_lock);
 
+	nouveau_ttm_fini(drm);
+	nouveau_vga_fini(drm);
 	nouveau_cli_fini(&drm->client);
 	destroy_workqueue(drm->sched_wq);
 	mutex_destroy(&drm->clients_lock);
@@ -662,12 +692,16 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 
 	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_PERCPU,
 					WQ_MAX_ACTIVE);
-	if (!drm->sched_wq)
+	if (!drm->sched_wq) {
+		nouveau_drm_quiesce_pollers(drm);
 		return -ENOMEM;
+	}
 
 	ret = nouveau_cli_init(drm, "DRM", &drm->client);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_wq;
+	}
 
 	INIT_LIST_HEAD(&drm->clients);
 	mutex_init(&drm->clients_lock);
@@ -683,23 +717,34 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	nouveau_vga_init(drm);
 
 	ret = nouveau_ttm_init(drm);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_ttm;
+	}
 
 	ret = nouveau_bios_init(dev);
-	if (ret)
+	if (ret) {
+		ttm_device_disable_swapout(&drm->ttm.bdev);
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_bios;
+	}
 
 	nouveau_accel_init(drm);
 
 	ret = nouveau_display_create(dev);
-	if (ret)
+	if (ret) {
+		ttm_device_disable_swapout(&drm->ttm.bdev);
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_dispctor;
+	}
 
 	if (dev->mode_config.num_crtc) {
 		ret = nouveau_display_init(dev, false, false);
-		if (ret)
+		if (ret) {
+			ttm_device_disable_swapout(&drm->ttm.bdev);
+			nouveau_drm_quiesce_pollers(drm);
 			goto fail_dispinit;
+		}
 	}
 
 	nouveau_debugfs_init(drm);
@@ -742,21 +787,16 @@ fail_wq:
 static void
 nouveau_drm_device_del(struct nouveau_drm *drm)
 {
-	if (drm->dev)
-		drm_dev_put(drm->dev);
-
 	nvif_mmu_dtor(&drm->mmu);
 	nvif_device_dtor(&drm->device);
 	nvif_client_dtor(&drm->_client);
 	nvif_parent_dtor(&drm->parent);
 
-	mutex_destroy(&drm->client_mutex);
-	kfree(drm);
+	drm_dev_put(drm->dev);
 }
 
 static struct nouveau_drm *
-nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *parent,
-		       struct nvkm_device *device)
+nouveau_drm_device_new(struct device *parent, struct nvkm_device *device)
 {
 	static const struct nvif_mclass
 	mmus[] = {
@@ -765,26 +805,47 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 		{ NVIF_CLASS_MMU_NV04 , -1 },
 		{}
 	};
+	const struct drm_driver *driver;
 	struct nouveau_drm *drm;
+	struct drm_device *dev;
 	int ret;
 
-	drm = kzalloc_obj(*drm);
-	if (!drm)
-		return ERR_PTR(-ENOMEM);
+	if (device->card_type >= NV_50) {
+		if (nouveau_atomic)
+			driver = &driver_atomic_kms;
+		else
+			driver = &driver_legacy_kms;
+	} else {
+		if (nouveau_atomic == 1)
+			dev_warn(parent, "Atomic modesetting not supported (needs nv50+)\n");
 
-	drm->nvkm = device;
-
-	drm->dev = drm_dev_alloc(drm_driver, parent);
-	if (IS_ERR(drm->dev)) {
-		ret = PTR_ERR(drm->dev);
-		goto done;
+		driver = &driver_legacy_kms;
 	}
 
+	dev = drm_dev_alloc(driver, parent);
+	if (IS_ERR(dev))
+		return ERR_CAST(dev);
+
+	/* The embedded TTM device is needed until the last DRM file or
+	 * exported buffer drops its reference.
+	 */
+	drm = drmm_kzalloc(dev, sizeof(*drm), GFP_KERNEL);
+	if (!drm) {
+		drm_dev_put(dev);
+		return ERR_PTR(-ENOMEM);
+	}
+	ret = drmm_mutex_init(dev, &drm->client_mutex);
+	if (ret) {
+		drm_dev_put(dev);
+		return ERR_PTR(ret);
+	}
+
+	drm->nvkm = device;
+	drm->dev = dev;
 	drm->dev->dev_private = drm;
 	dev_set_drvdata(parent, drm);
 
 	nvif_parent_ctor(&nouveau_parent, &drm->parent);
-	mutex_init(&drm->client_mutex);
 	drm->_client.object.parent = &drm->parent;
 
 	ret = nvif_driver_init(NULL, nouveau_config, nouveau_debug, "drm",
@@ -818,6 +879,7 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 
 done:
 	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		nouveau_drm_device_del(drm);
 		drm = NULL;
 	}
@@ -901,24 +963,23 @@ static int nouveau_drm_probe(struct pci_dev *pdev,
 		return ret;
 
 	/* Remove conflicting drivers (vesafb, efifb etc). */
-	ret = aperture_remove_conflicting_pci_devices(pdev, driver_pci.name);
+	ret = aperture_remove_conflicting_pci_devices(pdev, DRIVER_NAME);
 	if (ret)
 		goto fail_nvkm;
 
 	pci_set_master(pdev);
 
-	if (nouveau_atomic)
-		driver_pci.driver_features |= DRIVER_ATOMIC;
-
-	drm = nouveau_drm_device_new(&driver_pci, &pdev->dev, device);
+	drm = nouveau_drm_device_new(&pdev->dev, device);
 	if (IS_ERR(drm)) {
 		ret = PTR_ERR(drm);
 		goto fail_nvkm;
 	}
 
 	ret = pci_enable_device(pdev);
-	if (ret)
+	if (ret) {
+		nouveau_drm_quiesce_pollers(drm);
 		goto fail_drm;
+	}
 
 	ret = nouveau_drm_device_init(drm);
 	if (ret)
@@ -959,6 +1020,10 @@ static void
 nouveau_drm_remove(struct pci_dev *pdev)
 {
 	struct nouveau_drm *drm = pci_get_drvdata(pdev);
+
+	if (drm && !nvkm_device_is_gone(drm->nvkm) &&
+	    nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff)
+		nvkm_device_mark_gone(drm->nvkm);
 
 	/* revert our workaround */
 	if (drm->old_pm_cap)
@@ -1364,10 +1429,15 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct drm_file *filp = file->private_data;
 	struct drm_device *dev = filp->minor->dev;
 	long ret;
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
+		drm_dev_exit(idx);
 		return ret;
 	}
 
@@ -1382,6 +1452,7 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1401,35 +1472,55 @@ nouveau_driver_fops = {
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 };
 
-static struct drm_driver
-driver_stub = {
-	.driver_features = DRIVER_GEM |
-			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE |
-			   DRIVER_MODESET |
-			   DRIVER_RENDER,
-	.open = nouveau_drm_open,
-	.postclose = nouveau_drm_postclose,
-
-#if defined(CONFIG_DEBUG_FS)
-	.debugfs_init = nouveau_drm_debugfs_init,
+#ifdef CONFIG_DEBUG_FS
+#define NOUVEAU_DEBUGFS_OPS .debugfs_init = nouveau_drm_debugfs_init,
+#else
+#define NOUVEAU_DEBUGFS_OPS
 #endif
 
-	.ioctls = nouveau_ioctls,
-	.num_ioctls = ARRAY_SIZE(nouveau_ioctls),
-	.fops = &nouveau_driver_fops,
+#define NOUVEAU_DRIVER_OPS                                              \
+	.open = nouveau_drm_open,                                       \
+	.postclose = nouveau_drm_postclose,                             \
+                                                                        \
+	NOUVEAU_DEBUGFS_OPS						\
+                                                                        \
+	.ioctls = nouveau_ioctls,                                       \
+	.num_ioctls = ARRAY_SIZE(nouveau_ioctls),                       \
+	.fops = &nouveau_driver_fops,                                   \
+                                                                        \
+	.gem_prime_import = nouveau_gem_prime_import,                  \
+	.gem_prime_import_sg_table = nouveau_gem_prime_import_sg_table, \
+                                                                        \
+	.dumb_create = nouveau_display_dumb_create,                     \
+	.dumb_map_offset = drm_gem_ttm_dumb_map_offset,                 \
+                                                                        \
+	DRM_FBDEV_TTM_DRIVER_OPS,                                       \
+                                                                        \
+	.name = DRIVER_NAME,                                            \
+	.desc = DRIVER_DESC,                                            \
+	.major = DRIVER_MAJOR,                                          \
+	.minor = DRIVER_MINOR,                                          \
+	.patchlevel = DRIVER_PATCHLEVEL
 
-	.gem_prime_import_sg_table = nouveau_gem_prime_import_sg_table,
+static const struct drm_driver
+driver_legacy_kms = {
+	.driver_features = DRIVER_GEM
+			 | DRIVER_SYNCOBJ
+			 | DRIVER_SYNCOBJ_TIMELINE
+			 | DRIVER_MODESET
+			 | DRIVER_RENDER,
+	NOUVEAU_DRIVER_OPS,
+};
 
-	.dumb_create = nouveau_display_dumb_create,
-	.dumb_map_offset = drm_gem_ttm_dumb_map_offset,
-
-	DRM_FBDEV_TTM_DRIVER_OPS,
-
-	.name = DRIVER_NAME,
-	.desc = DRIVER_DESC,
-	.major = DRIVER_MAJOR,
-	.minor = DRIVER_MINOR,
-	.patchlevel = DRIVER_PATCHLEVEL,
+static const struct drm_driver
+driver_atomic_kms = {
+	.driver_features = DRIVER_GEM
+			 | DRIVER_SYNCOBJ
+			 | DRIVER_SYNCOBJ_TIMELINE
+			 | DRIVER_MODESET
+			 | DRIVER_RENDER
+			 | DRIVER_ATOMIC,
+	NOUVEAU_DRIVER_OPS,
 };
 
 static struct pci_device_id
@@ -1458,6 +1549,7 @@ static void nouveau_display_options(void)
 	DRM_DEBUG_DRIVER("... debug        : %s\n", nouveau_debug);
 	DRM_DEBUG_DRIVER("... noaccel      : %d\n", nouveau_noaccel);
 	DRM_DEBUG_DRIVER("... modeset      : %d\n", nouveau_modeset);
+	DRM_DEBUG_DRIVER("... atomic       : %d\n", nouveau_atomic);
 	DRM_DEBUG_DRIVER("... runpm        : %d\n", nouveau_runtime_pm);
 	DRM_DEBUG_DRIVER("... vram_pushbuf : %d\n", nouveau_vram_pushbuf);
 	DRM_DEBUG_DRIVER("... hdmimhz      : %d\n", nouveau_hdmimhz);
@@ -1497,7 +1589,7 @@ nouveau_platform_device_create(const struct nvkm_device_tegra_func *func,
 	if (err)
 		goto err_free;
 
-	drm = nouveau_drm_device_new(&driver_platform, &pdev->dev, *pdevice);
+	drm = nouveau_drm_device_new(&pdev->dev, *pdevice);
 	if (IS_ERR(drm)) {
 		err = PTR_ERR(drm);
 		goto err_free;
@@ -1521,9 +1613,6 @@ static int __init
 nouveau_drm_init(void)
 {
 	int ret;
-
-	driver_pci = driver_stub;
-	driver_platform = driver_stub;
 
 	nouveau_display_options();
 
@@ -1586,4 +1675,5 @@ module_exit(nouveau_drm_exit);
 MODULE_DEVICE_TABLE(pci, nouveau_drm_pci_table);
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL and additional rights");

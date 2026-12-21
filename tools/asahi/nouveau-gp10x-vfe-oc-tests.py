@@ -74,6 +74,7 @@ typedef int64_t s64;
 #define U32_MAX UINT32_MAX
 #define S32_MIN INT32_MIN
 #define S32_MAX INT32_MAX
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define swap(a, b) do { __typeof__(a) __t = (a); (a) = (b); (b) = __t; } while (0)
 
 static inline int fls64(u64 x)
@@ -94,6 +95,8 @@ struct nvkm_bios {
 	u32 imaged_addr;
 	u16 bit_p_len;
 	bool strict_bounds;
+	u32 vfe_fuse_mask;
+	u32 vfe_fuse_f32[32];
 };
 
 static u32 nvbios_xlate(struct nvkm_bios *b, u32 a)

@@ -21,6 +21,9 @@
 
 #include "tb.h"
 
+/* How long a hop is given to drain when a path is deactivated */
+#define TB_PORT_PENDING_TIMEOUT		500 /* ms */
+
 /* Switch NVM support */
 
 struct nvm_auth_status {
@@ -497,10 +500,14 @@ int tb_port_state(struct tb_port *port)
  * * %1 - If the port is connected and in state %TB_PORT_UP.
  * * Negative errno - An error occurred.
  */
+#define TB_WAIT_PORT_TIMEOUT_MS	1000
+#define TB_WAIT_PORT_POLL_US	10000
+
 int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 {
-	int retries = 10;
+	ktime_t deadline;
 	int state;
+
 	if (!port->cap_phy) {
 		tb_port_WARN(port, "does not have PHY\n");
 		return -EINVAL;
@@ -510,7 +517,8 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 		return -EINVAL;
 	}
 
-	while (retries--) {
+	deadline = ktime_add_ms(ktime_get(), TB_WAIT_PORT_TIMEOUT_MS);
+	for (;;) {
 		state = tb_port_state(port);
 		switch (state) {
 		case TB_PORT_DISABLED:
@@ -522,7 +530,6 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 				/* used during resume */
 				tb_port_dbg(port,
 					    "is unplugged (state: 7), retrying...\n");
-				msleep(100);
 				break;
 			}
 			tb_port_dbg(port, "is unplugged (state: 7)\n");
@@ -547,9 +554,12 @@ int tb_wait_for_port(struct tb_port *port, bool wait_if_unplugged)
 			tb_port_dbg(port,
 				    "is connected, link is not up (state: %d), retrying...\n",
 				    state);
-			msleep(100);
+			break;
 		}
 
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(TB_WAIT_PORT_POLL_US, TB_WAIT_PORT_POLL_US + 2000);
 	}
 	tb_port_warn(port,
 		     "failed to reach state TB_PORT_UP. Ignoring port...\n");
@@ -716,6 +726,7 @@ static int tb_init_port(struct tb_port *port)
 	int cap;
 
 	INIT_LIST_HEAD(&port->list);
+	port->pp_timeout_msec = TB_PORT_PENDING_TIMEOUT;
 
 	/* Control adapter does not have configuration space */
 	if (!port->port)
@@ -3503,6 +3514,7 @@ int tb_switch_add(struct tb_switch *sw)
 		dev_err(&sw->dev, "failed to add device: %d\n", ret);
 		return ret;
 	}
+	device_enable_async_suspend(&sw->dev);
 
 	if (tb_route(sw)) {
 		dev_info(&sw->dev, "new device found, vendor=%#x device=%#x\n",
