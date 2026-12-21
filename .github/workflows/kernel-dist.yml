@@ -195,6 +195,8 @@ jobs:
       - name: Build
         env:
           AURORA_REVISION: ${{ needs.plan.outputs.revision }}
+          # apfs asks for the moving stable toolchain; keep it on the kernel's.
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
           CCACHE_MAXSIZE: 3G
           CCACHE_COMPILERCHECK: content
@@ -283,7 +285,7 @@ jobs:
       - name: Attest the payload
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/kernel-dist-*.tar.zst
+          subject-path: dist/kernel-dist-*.tar.xz
       - name: Publish the payload
         env:
           GH_TOKEN: ${{ github.token }}
@@ -292,7 +294,7 @@ jobs:
         run: |
           set -euo pipefail
           krel=$(cat dist/kernel.release)
-          file=kernel-dist-$krel.tar.zst
+          file=kernel-dist-$krel.tar.xz
           tag=dist-$krel
           sum=$(sha256sum "dist/$file" | cut -d' ' -f1)
           {

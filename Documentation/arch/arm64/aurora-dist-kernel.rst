@@ -65,7 +65,7 @@ Building and pinning
    gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha on main>
 
 The workflow builds on arm64, boots the result under QEMU, loads every module
-and publishes ``kernel-dist-<release>.tar.zst`` in the prerelease
+and publishes ``kernel-dist-<release>.tar.xz`` in the prerelease
 ``dist-<release>``, with a build provenance attestation. Its summary shows the
 URL and SHA-256 to pin. A commit is published only once.
 

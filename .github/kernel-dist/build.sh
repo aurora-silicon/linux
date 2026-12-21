@@ -8,10 +8,11 @@
 # The kernel release is <version>-aurora<N>. kernel-dist.yml counts N; 0 marks a
 # build that is not published.
 #
-# Writes kernel-dist-<release>.tar.zst: the image, signed modules (apfs.ko
+# Writes kernel-dist-<release>.tar.xz: the image, signed modules (apfs.ko
 # included), device trees, headers for external modules, vDSO debug files, config,
 # System.map and the aurora-userpages source, laid out so that a package only
 # copies files. Documentation/arch/arm64/aurora-dist-kernel.rst describes it.
+# It is xz because dpkg-source reads no zstd.
 #
 # Needs clang/lld, rustc with rust-src, bindgen and pahole in PATH. Run it on
 # arm64: the headers contain host programs that run on the user's Mac.
@@ -97,14 +98,14 @@ if [[ -n $(find "$P" -name 'signing_key.pem') ]]; then
 	echo "::error::the payload contains the private signing key"; exit 1
 fi
 tar --sort=name --mtime="$KBUILD_BUILD_TIMESTAMP" --owner=0 --group=0 --numeric-owner \
-	-C "$D" -c "kernel-dist-$KREL" | zstd -T0 -19 -q -o "$D/kernel-dist-$KREL.tar.zst" -f
+	-C "$D" -c "kernel-dist-$KREL" | xz -T0 -6 > "$D/kernel-dist-$KREL.tar.xz"
 # The QEMU smoke test takes the image and the module tree.
 gzip -nc "$P/Image" > "$D/Image.gz"
 tar --owner=0 --group=0 -C "$P" -c "lib/modules/$KREL" | zstd -T0 -q -o "$D/modules.tar.zst" -f
 echo "$KREL" > "$D/kernel.release"
 echo "$COMMIT" > "$D/source.commit"
 printf '%s modules, %s device trees\n' "$(find "$MODULES" -name '*.ko' | wc -l)" "$(find "$P/dtb" -name '*.dtb' | wc -l)"
-du -sh "$P"/* "$D/kernel-dist-$KREL.tar.zst"
+du -sh "$P"/* "$D/kernel-dist-$KREL.tar.xz"
 rm -rf -- "$P"
 echo "::endgroup::"
 echo "BUILD-OK $KREL"
