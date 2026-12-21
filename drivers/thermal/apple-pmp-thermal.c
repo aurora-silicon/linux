@@ -97,6 +97,7 @@ static struct {
 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
 	bool critical_dumped;
 	bool ready;
+	bool setup_paused;
 	bool sleep_paused;
 	u64 sleep_paused_ns;
 } pmp_thermal = {
@@ -872,6 +873,7 @@ static void apple_pmp_thermal_cleanup(void)
 	pmp_thermal.failed_reader = NULL;
 	pmp_thermal.gpu_published = false;
 	pmp_thermal.sleep_paused_ns = 0;
+	pmp_thermal.setup_paused = false;
 	pmp_thermal.enabled = false;
 	pmp_thermal.ready = false;
 }
@@ -1139,10 +1141,15 @@ static void apple_pmp_thermal_setup_work(struct work_struct *work)
 	 * deferred platform probes. Retry only this startup dependency while
 	 * cpufreq keeps its unmanaged QoS ceiling and no ownership is claimed.
 	 */
-	if (ret == -EPROBE_DEFER)
-		schedule_delayed_work(&pmp_thermal.setup_work, HZ);
-	else if (ret)
+	if (ret == -EPROBE_DEFER) {
+		if (!schedule_delayed_work(&pmp_thermal.setup_work, HZ)) {
+			guard(mutex)(&pmp_thermal.lifecycle_lock);
+			if (!pmp_thermal.ready)
+				pmp_thermal.setup_paused = true;
+		}
+	} else if (ret) {
 		pr_err("apple-pmp-thermal: setup failed: %d; cpufreq ownership retained\n", ret);
+	}
 }
 
 static int apple_pmp_thermal_probe(struct platform_device *pdev)
@@ -1156,6 +1163,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 		return -ENODEV;
 	pmp_thermal.sensors = sensors;
 	pmp_thermal.gpu_published = false;
+	pmp_thermal.setup_paused = false;
 	pmp_thermal.sleep_paused_ns = 0;
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
@@ -1185,7 +1193,18 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
  */
 static int apple_pmp_thermal_prepare(struct device *dev)
 {
+	bool setup_pending;
+
+	/*
+	 * Stop and disable deferred setup retries before taking lifecycle_lock
+	 * so a running setup_work cannot deadlock on the same lock and a late
+	 * -EPROBE_DEFER retry cannot re-arm setup_work across sleep.
+	 */
+	setup_pending = disable_delayed_work_sync(&pmp_thermal.setup_work);
+
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
+	if (setup_pending && !pmp_thermal.ready)
+		pmp_thermal.setup_paused = true;
 	if (pmp_thermal.polling)
 		apple_pmp_poll_stop();
 	if (pmp_thermal.power_polling)
@@ -1199,11 +1218,14 @@ static int apple_pmp_thermal_prepare(struct device *dev)
 static void apple_pmp_thermal_complete(struct device *dev)
 {
 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
+	bool resume_setup = false;
 
 	guard(mutex)(&pmp_thermal.lifecycle_lock);
 	if (!pmp_thermal.sleep_paused)
 		return;
 	pmp_thermal.sleep_paused = false;
+	resume_setup = pmp_thermal.setup_paused && !pmp_thermal.ready;
+	pmp_thermal.setup_paused = false;
 	scoped_guard(mutex, &pmp_thermal.lock) {
 		u64 now = ktime_get_ns();
 
@@ -1231,6 +1253,9 @@ static void apple_pmp_thermal_complete(struct device *dev)
 			}
 		}
 	}
+	enable_delayed_work(&pmp_thermal.setup_work);
+	if (resume_setup)
+		schedule_delayed_work(&pmp_thermal.setup_work, 0);
 	if (pmp_thermal.power_polling)
 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
