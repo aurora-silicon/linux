@@ -264,6 +264,7 @@ struct apple_cpu_priv {
 	struct apple_fast_die *fast_die;
 	struct device *cpu_dev;
 	void __iomem *reg_base;
+	struct cpumask opp_cpus;
 	const struct apple_soc_cpufreq_info *info;
 	bool transition_failed;
 	unsigned int expected_pstate;
@@ -2550,6 +2551,12 @@ static int apple_soc_cpufreq_init_state(const struct apple_soc_cpufreq_info *inf
 	return 0;
 }
 
+static void apple_soc_cpufreq_remove_opp_table(const struct cpumask *cpumask)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_cpufreq_remove_opp_table, cpumask);
+	dev_pm_opp_of_cpumask_remove_table(cpumask);
+}
+
 static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *p;
@@ -2591,6 +2598,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		dev_err(cpu_dev, "%s: failed to add OPP table: %d\n", __func__, ret);
 		goto out_iounmap;
 	}
+	cpumask_copy(&priv->opp_cpus, policy->cpus);
 
 	ret = dev_pm_opp_get_opp_count(cpu_dev);
 	if (ret <= 0) {
@@ -2711,7 +2719,7 @@ out_clear_policy:
 out_free_cpufreq_table:
 	dev_pm_opp_free_cpufreq_table(cpu_dev, &freq_table);
 out_free_table:
-	dev_pm_opp_of_cpumask_remove_table(policy->cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 out_iounmap:
 	iounmap(reg_base);
 	of_node_put(cluster);
@@ -2742,10 +2750,12 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	mutex_unlock(&apple_soc_thermal_owner_lock);
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
 	/*
-	 * The core clears the last CPU from policy->cpus before calling
-	 * ->exit(), so remove the tables of every CPU the policy covered.
+	 * Remove the OPP tables of every CPU they were added to during ->init().
+	 * Early core teardown (before cpumask_copy(related_cpus, cpus)) leaves
+	 * policy->related_cpus empty, while last-CPU offline clears policy->cpus
+	 * before calling ->exit().
 	 */
-	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 	iounmap(priv->reg_base);
 	kfree(priv);
 }
