@@ -345,6 +345,39 @@ impl ForeignTsWriters {
             }
         }
     }
+    pub(crate) fn can_record_fences(&mut self, fences: &[Option<Fence>]) -> bool {
+        self.prune();
+        let mut ctxs = [0u64; FOREIGN_TS_MAX];
+        let mut n = 0usize;
+        for f in self.fences.iter().flatten() {
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        for f in fences.iter().flatten() {
+            // SAFETY: `f` is a live `Fence` held in `fences`.
+            if !unsafe { fence::fw_source(f.raw()) }.is_some_and(|s| s.has_host_ts)
+                || shim::fence_is_signaled(f.raw())
+            {
+                continue;
+            }
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            if ctxs[..n].contains(&ctx) { continue; }
+            if n >= FOREIGN_TS_MAX { return false; }
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        true
+    }
+    pub(crate) fn record_fences(&mut self, fences: &[Option<Fence>]) {
+        self.prune();
+        for f in fences.iter().flatten() {
+            // SAFETY: `f` is a live `Fence` held in `fences`.
+            if unsafe { fence::fw_source(f.raw()) }.is_some_and(|s| s.has_host_ts) {
+                self.insert(f);
+            }
+        }
+    }
     pub(crate) fn first_pending(&mut self) -> Option<Fence> {
         self.prune();
         self.fences.iter().flatten().next().cloned()
@@ -3490,6 +3523,30 @@ pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
     }
 }
 
+pub(crate) fn tier3_compute_ts_barrier(
+    compute_flags: u32,
+    prior_render: u64,
+    prior_compute: u64,
+    render_ts_fence: &mut Option<Fence>,
+    comp_ts_fence: &mut Option<Fence>,
+    foreign_ts_writers: &mut ForeignTsWriters,
+) -> Option<Fence> {
+    if !compute_needs_ts_barrier(true, compute_flags) {
+        return None;
+    }
+    match ts_barrier(prior_render != 0, core::slice::from_ref(render_ts_fence)) {
+        TsBarrier::Clear => *render_ts_fence = None,
+        TsBarrier::Pass => {}
+        TsBarrier::Wait(rf) => return Some(rf),
+    }
+    match ts_barrier(prior_compute != 0, core::slice::from_ref(comp_ts_fence)) {
+        TsBarrier::Clear => *comp_ts_fence = None,
+        TsBarrier::Pass => {}
+        TsBarrier::Wait(cf) => return Some(cf),
+    }
+    foreign_ts_writers.first_pending()
+}
+
 enum WnClaimed<'a> {
     Claimed(WnClaim<'a>),
     Busy(Option<Fence>),
@@ -6296,6 +6353,8 @@ struct QueueInner {
     tier3_comp_fence: Option<Fence>,
     tier3_comp_qi: Option<usize>,
     tier3_render_fence: Option<Fence>,
+    tier3_comp_ts_fence: Option<Fence>,
+    tier3_render_ts_fence: Option<Fence>,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
@@ -7841,6 +7900,7 @@ impl Queue {
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,
                     tier3_comp_fence: None, tier3_comp_qi: None, tier3_render_fence: None,
+                    tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
@@ -10734,7 +10794,21 @@ impl Queue {
             .iter()
             .position(|(end, _)| *end == cmd.end_cons)
             .map(|pos| ts_list.swap_remove(pos).1);
+        let had_ts = ts_node.is_some();
         let res = if is_compute {
+            if let Some(wf) = tier3_compute_ts_barrier(
+                cmd.compute.compute_flags,
+                cmd.compute.prior_render,
+                cmd.compute.prior_compute,
+                &mut g.tier3_render_ts_fence,
+                &mut g.tier3_comp_ts_fence,
+                &mut g.foreign_ts_writers,
+            ) {
+                if let Some(ts) = ts_node {
+                    let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
+                }
+                return Ok(Tier3Submit::Wait(wf));
+            }
             let mut sticky_qi = g
                 .tier3_comp_fence
                 .as_ref()
@@ -10748,10 +10822,9 @@ impl Queue {
             } else {
                 crate::v27_2_rt::Tier3HwWaits::new(gen)
             };
-            let cmd_no_query = no_query_access
-                || (cmd.compute.compute_flags
-                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
-                    != 0;
+            let cmd_no_query = (cmd.compute.compute_flags
+                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
+                != 0;
             if Self::tier3_compute_waits_prior_render(cmd) {
                 if let Some(f) = g
                     .tier3_render_fence
@@ -10867,8 +10940,14 @@ impl Queue {
         if let Ok(Tier3Submit::Submitted(ref f)) = res {
             if is_compute {
                 g.tier3_comp_fence = Some(f.clone());
+                if had_ts {
+                    g.tier3_comp_ts_fence = Some(f.clone());
+                }
             } else {
                 g.tier3_render_fence = Some(f.clone());
+                if had_ts {
+                    g.tier3_render_ts_fence = Some(f.clone());
+                }
             }
         }
         res
@@ -10922,8 +11001,10 @@ impl Queue {
             )
         }) {
             Some((hw, fences))
-                if hw.is_empty() || Self::tier3_has_gpu_cmd(&d.cmds[d.next..]) =>
+                if (hw.is_empty() || Self::tier3_has_gpu_cmd(&d.cmds[d.next..]))
+                    && g.foreign_ts_writers.can_record_fences(&fences) =>
             {
+                g.foreign_ts_writers.record_fences(&fences);
                 (hw, fences)
             }
             _ => {
@@ -11144,6 +11225,7 @@ impl Queue {
         let mut ext_fences: [Option<Fence>; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS] =
             [const { None }; crate::v27_2_rt::TIER3_MAX_EXT_BARRIERS];
         let mut ext_applied_mask = 0u8;
+        let k_no_query = deferred_no_query_access(kick_no_query_access, &cmds);
         let mut must_defer = !g.backlog[0].is_empty();
         if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
             match self.fw.tier3_source_gen().and_then(|gen| {
@@ -11152,11 +11234,15 @@ impl Queue {
                     &inputs,
                     self.vm.id,
                     gen,
-                    kick_no_query_access,
+                    k_no_query,
                     !Self::tier3_has_render_cmd(&cmds),
                 )
             }) {
-                Some((hw, fences)) if hw.is_empty() || Self::tier3_has_gpu_cmd(&cmds) => {
+                Some((hw, fences))
+                    if (hw.is_empty() || Self::tier3_has_gpu_cmd(&cmds))
+                        && g.foreign_ts_writers.can_record_fences(&fences) =>
+                {
+                    g.foreign_ts_writers.record_fences(&fences);
                     ext_waits = hw;
                     ext_fences = fences;
                 }
@@ -15049,6 +15135,8 @@ impl Queue {
         if self.spec.is_tier3() {
             let (cf, rf) = {
                 let mut g = self.inner.lock();
+                g.tier3_comp_ts_fence = None;
+                g.tier3_render_ts_fence = None;
                 (g.tier3_comp_fence.take(), g.tier3_render_fence.take())
             };
             let mut quarantined = false;
