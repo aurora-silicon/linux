@@ -329,13 +329,9 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
-    # Ubuntu 24.04's QEMU 8.2.2 hangs before userspace on this kernel. Twelve
-    # hosted jobs per run would fill the org's shared GitHub-hosted slots.
-    runs-on: >-
-      ${{ github.repository == 'aurora-silicon/linux' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
-          'nscloud-ubuntu-26.04-arm64-4x8' || 'ubuntu-26.04-arm' }}
+    # Stay on GitHub's machines: the emulated guests run 2-3x slower on
+    # Namespace's arm64, which makes timing-sensitive KUnit suites fail or hang.
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
