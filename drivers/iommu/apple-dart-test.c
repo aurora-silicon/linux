@@ -3773,6 +3773,235 @@ static void apple_dart_test_four_level_no_tree(struct kunit *test)
 	apple_dart_test_four_teardown(&four, domain);
 }
 
+static void apple_dart_test_alloc_paging_locked_pm(struct kunit *test)
+{
+	struct apple_dart_master_cfg master = {};
+	struct dev_iommu iommu = { .priv = &master };
+	struct iommu_domain *paging;
+	struct apple_dart *dart;
+	struct device *client;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-alloc-locked-pm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dart->hw = &apple_dart_hw_t8103;
+	dart->pgsize = SZ_4K;
+	dart->ias = 32;
+	dart->oas = 36;
+	dart->dma_max = DMA_BIT_MASK(32);
+	dart->num_streams = 16;
+	dart->locked = true;
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+
+	client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->iommu = &iommu;
+
+	master.locked = 1;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+	master.dma_min = 0;
+	master.dma_max = dart->dma_max;
+	writel(dart->hw->ttbr_valid, dart->regs + DART_TTBR(dart, 0, 0));
+
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	/* A locked DART whose runtime PM resume fails must abort before MMIO. */
+	scoped_guard(spinlock_irqsave, &dart->dev->power.lock)
+		dart->dev->power.runtime_error = -EIO;
+	paging = apple_dart_domain_alloc_paging(client);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(paging));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(paging), -EINVAL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+
+	/* Once powered, domain allocation succeeds and releases its PM reference. */
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dart->dev), 0);
+	paging = apple_dart_domain_alloc_paging(client);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(paging));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+
+	apple_dart_domain_free(paging);
+	pm_runtime_disable(dart->dev);
+}
+
+static void apple_dart_test_finalize_locked_rollback(struct kunit *test)
+{
+	struct apple_dart_master_cfg master = {};
+	struct dev_iommu iommu = { .priv = &master };
+	struct apple_dart_domain *domain;
+	struct iommu_domain *paging, *other;
+	struct apple_dart *dart;
+	struct device *client;
+	u64 *root;
+	int idx;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-finalize-rollback");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dart->hw = &apple_dart_hw_t8103;
+	dart->pgsize = SZ_4K;
+	dart->ias = 32;
+	dart->oas = 36;
+	dart->dma_max = DMA_BIT_MASK(32);
+	dart->num_streams = 16;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+
+	client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->iommu = &iommu;
+
+	master.locked = 1;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+	master.dma_min = 0;
+	master.dma_max = dart->dma_max;
+
+	root = apple_dart_test_reserved_table(test);
+	/* Valid TTBR[0], invalid TTBR[1]: 4-TTBR 3-level finalize must unwind TTBR[0]. */
+	writel(((virt_to_phys(root) >> dart->hw->ttbr_shift) <<
+		dart->hw->ttbr_addr_field_shift) | dart->hw->ttbr_valid,
+	       dart->regs + DART_TTBR(dart, 0, 0));
+	writel(0, dart->regs + DART_TTBR(dart, 0, 1));
+
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	domain = kunit_kzalloc(test, sizeof(*domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, domain);
+	mutex_init(&domain->init_lock);
+
+	KUNIT_EXPECT_EQ(test, apple_dart_finalize_domain(domain, &master), -EIO);
+	KUNIT_EXPECT_NULL(test, domain->pgtbl_ops);
+	KUNIT_EXPECT_NULL(test, dart->locked_ttbr[0][0]);
+	KUNIT_EXPECT_NULL(test, dart->locked_owned[0][0]);
+	KUNIT_EXPECT_NULL(test, dart->locked_fw[0][0]);
+	KUNIT_EXPECT_EQ(test, domain->fw_mapped_ttbrs[0], (u8)0);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, domain->fw_sidmap[0]));
+
+	/* Populate all 4 TTBRs: finalized-but-unattached domain_free() must unmap them. */
+	for (idx = 0; idx < DART_MAX_TTBR; idx++)
+		writel(((virt_to_phys(root) >> dart->hw->ttbr_shift) <<
+			dart->hw->ttbr_addr_field_shift) | dart->hw->ttbr_valid,
+		       dart->regs + DART_TTBR(dart, 0, idx));
+
+	paging = apple_dart_domain_alloc_paging(client);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(paging));
+	for (idx = 0; idx < DART_MAX_TTBR; idx++)
+		KUNIT_EXPECT_NOT_NULL(test, dart->locked_ttbr[0][idx]);
+
+	/* A second domain sharing pre-existing roots must not tear them down on free. */
+	other = apple_dart_domain_alloc_paging(client);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(other));
+	KUNIT_EXPECT_EQ(test, to_dart_domain(other)->fw_mapped_ttbrs[0], (u8)0);
+	apple_dart_domain_free(other);
+	for (idx = 0; idx < DART_MAX_TTBR; idx++)
+		KUNIT_EXPECT_NOT_NULL(test, dart->locked_ttbr[0][idx]);
+
+	/* Freeing the owning unattached domain releases all newly mapped roots. */
+	apple_dart_domain_free(paging);
+	for (idx = 0; idx < DART_MAX_TTBR; idx++) {
+		KUNIT_EXPECT_NULL(test, dart->locked_ttbr[0][idx]);
+		KUNIT_EXPECT_NULL(test, dart->locked_owned[0][idx]);
+		KUNIT_EXPECT_NULL(test, dart->locked_fw[0][idx]);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+
+	pm_runtime_disable(dart->dev);
+}
+
+static void apple_dart_test_unattached_free_keeps_attached_roots(struct kunit *test)
+{
+	struct apple_dart_master_cfg master = {};
+	struct dev_iommu iommu = { .priv = &master };
+	struct io_pgtable_cfg *attached_cfg;
+	struct iommu_domain *paging, *other;
+	struct apple_dart *dart;
+	struct device *client;
+	u64 *root;
+	int idx;
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-unattached-free-attached");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	dart->hw = &apple_dart_hw_t8103;
+	dart->pgsize = SZ_4K;
+	dart->ias = 32;
+	dart->oas = 36;
+	dart->dma_max = DMA_BIT_MASK(32);
+	dart->num_streams = 16;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+
+	client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->iommu = &iommu;
+
+	master.locked = 1;
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+	master.dma_min = 0;
+	master.dma_max = dart->dma_max;
+
+	root = apple_dart_test_reserved_table(test);
+	for (idx = 0; idx < DART_MAX_TTBR; idx++)
+		writel(((virt_to_phys(root) >> dart->hw->ttbr_shift) <<
+			dart->hw->ttbr_addr_field_shift) | dart->hw->ttbr_valid,
+		       dart->regs + DART_TTBR(dart, 0, idx));
+
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	/* Finalize paging unattached so it records fw_mapped_ttbrs for stream 0. */
+	paging = apple_dart_domain_alloc_paging(client);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(paging));
+	KUNIT_EXPECT_EQ(test, to_dart_domain(paging)->fw_mapped_ttbrs[0],
+			(u8)GENMASK(DART_MAX_TTBR - 1, 0));
+	KUNIT_EXPECT_NULL(test, dart->locked_cfg[0]);
+
+	/* Another domain attaches and publishes into the shared locked roots. */
+	other = apple_dart_domain_alloc_paging(client);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(other));
+	KUNIT_ASSERT_EQ(test, apple_dart_attach_dev_paging(other, client, NULL), 0);
+	attached_cfg = &io_pgtable_ops_to_pgtable(to_dart_domain(other)->pgtbl_ops)->cfg;
+	KUNIT_EXPECT_PTR_EQ(test, dart->locked_cfg[0], attached_cfg);
+
+	/* Freeing the unattached domain must not disturb the attached domain's roots. */
+	apple_dart_domain_free(paging);
+	KUNIT_EXPECT_PTR_EQ(test, dart->locked_cfg[0], attached_cfg);
+	for (idx = 0; idx < DART_MAX_TTBR; idx++) {
+		KUNIT_EXPECT_NOT_NULL(test, dart->locked_ttbr[0][idx]);
+		KUNIT_EXPECT_NOT_NULL(test, dart->locked_owned[0][idx]);
+	}
+
+	/* Freeing the attached owner retires and unmaps the roots cleanly. */
+	apple_dart_domain_free(other);
+	KUNIT_EXPECT_NULL(test, dart->locked_cfg[0]);
+	for (idx = 0; idx < DART_MAX_TTBR; idx++) {
+		KUNIT_EXPECT_NULL(test, dart->locked_ttbr[0][idx]);
+		KUNIT_EXPECT_NULL(test, dart->locked_owned[0][idx]);
+		KUNIT_EXPECT_NULL(test, dart->locked_fw[0][idx]);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+
+	pm_runtime_disable(dart->dev);
+}
+
 static struct apple_dart *apple_dart_test_keep_dart(struct kunit *test, const char *name)
 {
 	struct apple_dart *dart;
@@ -5219,6 +5448,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_fw_resv_regions_pm_guard),
 	KUNIT_CASE(apple_dart_test_four_level_live_import),
 	KUNIT_CASE(apple_dart_test_four_level_no_tree),
+	KUNIT_CASE(apple_dart_test_alloc_paging_locked_pm),
+	KUNIT_CASE(apple_dart_test_finalize_locked_rollback),
+	KUNIT_CASE(apple_dart_test_unattached_free_keeps_attached_roots),
 	KUNIT_CASE(apple_dart_test_display_keep),
 	KUNIT_CASE(apple_dart_test_v27_cycle_errors),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),

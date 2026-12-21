@@ -935,6 +935,8 @@ struct apple_dart_atomic_stream_map {
  * @fw_sidmap: streams whose locked firmware roots the domain imported at
  *             finalization, per entry of @stream_maps; unlike @stream_maps
  *             they are known before any device is attached
+ * @fw_mapped_ttbrs: bitmask of locked TTBR slots newly mapped by this domain
+ *                   during finalization, per entry of @stream_maps
  * @domain: core iommu domain pointer
  */
 struct apple_dart_domain {
@@ -952,6 +954,7 @@ struct apple_dart_domain {
 	struct mutex init_lock;
 	struct apple_dart_atomic_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 	DECLARE_BITMAP(fw_sidmap[MAX_DARTS_PER_DEVICE], DART_MAX_STREAMS);
+	u8 fw_mapped_ttbrs[MAX_DARTS_PER_DEVICE];
 
 	struct iommu_domain domain;
 };
@@ -1645,10 +1648,30 @@ static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 				    u64 lo, u64 hi);
 
 static int
+apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx);
+
+static void apple_dart_filter_unowned_sids(struct apple_dart_stream_map *stream)
+{
+	struct apple_dart *dart = stream->dart;
+	unsigned long flags;
+	int sid;
+
+	spin_lock_irqsave(&dart->lock, flags);
+	for_each_set_bit(sid, stream->sidmap, dart->num_streams) {
+		if (dart->locked_cfg[sid])
+			__clear_bit(sid, stream->sidmap);
+	}
+	spin_unlock_irqrestore(&dart->lock, flags);
+}
+
+static int
 apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 {
 	struct apple_dart *dart = stream_map->dart;
-	int sid;
+	DECLARE_BITMAP(mapped, DART_MAX_STREAMS);
+	int sid, ret = 0;
+
+	bitmap_zero(mapped, dart->num_streams);
 
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
 		struct apple_dart_fw_tree *tree = NULL;
@@ -1664,15 +1687,18 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		four = dart->hw->tcr_4level &&
 		       (apple_dart_readl(dart, DART_TCR(dart, sid)) & dart->hw->tcr_4level);
 		/* The matched firmware handoff exports three-level tables only. */
-		if (dart->fw_handoff && four)
-			return -EINVAL;
+		if (dart->fw_handoff && four) {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
 
 		ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, idx));
 
 		if (!(ttbr & dart->hw->ttbr_valid)) {
 			dev_err(dart->dev, "Invalid ttbr[%u] for locked dart\n",
 				idx);
-			return -EIO;
+			ret = -EIO;
+			goto err_unmap;
 		}
 
 		ttbr &= ~dart->hw->ttbr_valid;
@@ -1681,24 +1707,30 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 			ttbr >>= dart->hw->ttbr_addr_field_shift;
 		phys = ((phys_addr_t) ttbr) << dart->hw->ttbr_shift;
 
-		if (dart->fw_handoff && !apple_dart_fw_table_ram(dart, phys))
-			return -EINVAL;
+		if (dart->fw_handoff && !apple_dart_fw_table_ram(dart, phys)) {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
 
 		l1_tbl = devm_memremap(dart->dev, phys, dart->pgsize,
 				       MEMREMAP_WB);
-		if (IS_ERR(l1_tbl))
-			return PTR_ERR(l1_tbl);
+		if (IS_ERR(l1_tbl)) {
+			ret = PTR_ERR(l1_tbl);
+			goto err_unmap;
+		}
 
 		owned = devm_kzalloc(dart->dev, dart->pgsize, GFP_KERNEL);
 		if (!owned) {
 			devm_memunmap(dart->dev, l1_tbl);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto err_unmap;
 		}
 		fw = apple_dart_snapshot_fw_root(dart, sid, l1_tbl);
 		if (IS_ERR(fw)) {
 			devm_kfree(dart->dev, owned);
 			devm_memunmap(dart->dev, l1_tbl);
-			return PTR_ERR(fw);
+			ret = PTR_ERR(fw);
+			goto err_unmap;
 		}
 		if (!idx)
 			tree = apple_dart_snapshot_fw_tree(dart, sid, l1_tbl);
@@ -1712,9 +1744,21 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		if (!idx)
 			dart->locked_fw_tree[sid] = tree;
 		spin_unlock_irqrestore(&dart->lock, flags);
+		__set_bit(sid, mapped);
 	}
 
 	return 0;
+
+err_unmap:
+	if (!bitmap_empty(mapped, dart->num_streams)) {
+		struct apple_dart_stream_map undo = { .dart = dart };
+
+		bitmap_copy(undo.sidmap, mapped, dart->num_streams);
+		apple_dart_filter_unowned_sids(&undo);
+		if (!bitmap_empty(undo.sidmap, dart->num_streams))
+			apple_dart_hw_unmap_locked_ttbr(&undo, idx);
+	}
+	return ret;
 }
 
 /*
@@ -4185,6 +4229,46 @@ static int apple_dart_pciec_clamp_doorbell(dma_addr_t dma_min,
 	return 0;
 }
 
+static bool apple_dart_locked_ttbr_unmapped(struct apple_dart_stream_map *stream,
+					    u8 idx)
+{
+	struct apple_dart *dart = stream->dart;
+	int sid;
+
+	for_each_set_bit(sid, stream->sidmap, dart->num_streams) {
+		if (!dart->locked_ttbr[sid][idx])
+			return true;
+	}
+	return false;
+}
+
+static void apple_dart_unmap_finalize_ttbrs(struct apple_dart_domain *dart_domain,
+					    struct apple_dart_master_cfg *cfg,
+					    int last_stream, int last_index)
+{
+	int i, index;
+
+	for (i = last_stream; i >= 0; i--) {
+		struct apple_dart_stream_map stream = cfg->stream_maps[i];
+		u8 mask = dart_domain->fw_mapped_ttbrs[i];
+		int top = (i == last_stream) ? last_index : DART_MAX_TTBR;
+
+		if (mask) {
+			apple_dart_filter_unowned_sids(&stream);
+			if (!bitmap_empty(stream.sidmap,
+					  stream.dart->num_streams)) {
+				for (index = top - 1; index >= 0; index--) {
+					if (mask & BIT(index))
+						apple_dart_hw_unmap_locked_ttbr(&stream,
+										index);
+				}
+			}
+		}
+		bitmap_zero(dart_domain->fw_sidmap[i], DART_MAX_STREAMS);
+		dart_domain->fw_mapped_ttbrs[i] = 0;
+	}
+}
+
 static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				      struct apple_dart_master_cfg *cfg)
 {
@@ -4365,12 +4449,18 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				continue;
 			apple_dart_set_locked_window(dart_domain, stream);
 			for (index = 0; index < pgtbl_cfg.apple_dart_cfg.n_ttbrs; index++) {
+				bool mapped_here = apple_dart_locked_ttbr_unmapped(stream, index);
+
 				ret = apple_dart_hw_map_locked_ttbr(stream, index);
 				if (ret) {
+					apple_dart_unmap_finalize_ttbrs(dart_domain, cfg,
+									i, index);
 					free_io_pgtable_ops(dart_domain->pgtbl_ops);
 					dart_domain->pgtbl_ops = NULL;
 					goto done;
 				}
+				if (mapped_here)
+					dart_domain->fw_mapped_ttbrs[i] |= BIT(index);
 			}
 			bitmap_copy(dart_domain->fw_sidmap[i], stream->sidmap,
 				    stream->dart->num_streams);
@@ -4587,6 +4677,9 @@ static int apple_dart_attach_dev_paging_unguarded(struct iommu_domain *domain,
 				goto err;
 		}
 	}
+
+	for_each_stream_map(i, cfg, stream_map)
+		dart_domain->fw_mapped_ttbrs[i] = 0;
 
 err:
 	if (ret) {
@@ -4910,6 +5003,20 @@ static void apple_dart_release_device(struct device *dev)
 	apple_dart_free_master(cfg);
 }
 
+static bool apple_dart_cfg_has_locked(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	if (cfg->locked)
+		return true;
+	for_each_stream_map(i, cfg, stream_map) {
+		if (stream_map->dart->locked)
+			return true;
+	}
+	return false;
+}
+
 static struct iommu_domain *apple_dart_domain_alloc_paging(struct device *dev)
 {
 	struct apple_dart_domain *dart_domain;
@@ -4922,9 +5029,20 @@ static struct iommu_domain *apple_dart_domain_alloc_paging(struct device *dev)
 
 	if (dev) {
 		struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
+		bool pm_held = false;
 		int ret;
 
+		if (apple_dart_cfg_has_locked(cfg)) {
+			ret = apple_dart_cfg_pm_get(cfg);
+			if (ret) {
+				kfree(dart_domain);
+				return ERR_PTR(ret);
+			}
+			pm_held = true;
+		}
 		ret = apple_dart_finalize_domain(dart_domain, cfg);
+		if (pm_held)
+			apple_dart_cfg_pm_put(cfg);
 		if (ret) {
 			kfree(dart_domain);
 			return ERR_PTR(ret);
@@ -4956,6 +5074,8 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
 		return;
 	}
 	for_each_stream_map(i, dart_domain, map) {
+		u8 ttbr_mask;
+
 		if (map->dart->managed_sids || READ_ONCE(map->dart->sleep_record) ||
 		    map->dart->retained_mtp_translated ||
 		    map->dart->retained_mtp_narrowed)
@@ -4965,8 +5085,21 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
 		stream.dart = map->dart;
 		for (j = 0; j < BITS_TO_LONGS(stream.dart->num_streams); j++)
 			stream.sidmap[j] = atomic_long_read(&map->sidmap[j]);
-		if (bitmap_empty(stream.sidmap, stream.dart->num_streams))
+		if (!bitmap_empty(stream.sidmap, stream.dart->num_streams)) {
+			ttbr_mask = GENMASK(stream.dart->hw->ttbr_count - 1, 0);
+		} else if (dart_domain->fw_mapped_ttbrs[i] &&
+			   !bitmap_empty(dart_domain->fw_sidmap[i],
+					 stream.dart->num_streams)) {
+			bitmap_copy(stream.sidmap, dart_domain->fw_sidmap[i],
+				    stream.dart->num_streams);
+			apple_dart_filter_unowned_sids(&stream);
+			if (bitmap_empty(stream.sidmap,
+					 stream.dart->num_streams))
+				continue;
+			ttbr_mask = dart_domain->fw_mapped_ttbrs[i];
+		} else {
 			continue;
+		}
 		/* Its owner restores these roots from its copy: keep the tables they name. */
 		gate = apple_dart_sleep_writer_get(stream.dart);
 		if (gate < 0)
@@ -4984,6 +5117,8 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
 		}
 		ret = 0;
 		for (idx = 0; idx < stream.dart->hw->ttbr_count; idx++) {
+			if (!(ttbr_mask & BIT(idx)))
+				continue;
 			j = apple_dart_hw_unmap_locked_ttbr(&stream, idx);
 			ret = ret ?: j;
 		}
