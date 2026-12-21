@@ -1603,6 +1603,7 @@ struct apple_dcp {
     struct delayed_work external_stop_retry_wq;
     struct delayed_work hdmi_settle_wq;
     struct delayed_work hdmi_recheck_wq;
+    struct delayed_work hdmi_sync_wq;
     struct delayed_work link_recovery_wq;
     struct delayed_work hotplug_retrain_retry_wq;
     struct delayed_work hybrid_wq;
