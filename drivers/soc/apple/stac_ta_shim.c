@@ -72,11 +72,33 @@ static struct {
 /*
  * A placement brackets the image with two 10-byte reports (including
  * the report ID). See aurora-silicon/linux#4426, comment 7517364670.
- * Require both edges in this arm cycle. Never infer lift from elapsed time.
+ * Never infer lift from elapsed time.
+ *
+ * The image is 10817 bytes and reaches the host in about a hundred
+ * transport segments, while each finger report is one unfragmented
+ * sub-record. A finger report can therefore overtake the image it brackets:
+ *
+ * - A quick lift delivers the closing finger report before the image has
+ *   been reassembled. TA_EARLY_UP holds that lift until the image lands.
+ * - A light brush gives two finger reports and no image. The next finger
+ *   report in TA_EARLY_UP is the down edge of a new placement.
+ * - A finger that rested on the sensor across a re-arm gives no down edge
+ *   in this arm cycle. The image still needs its closing finger report
+ *   before the placement counts as lifted.
+ *
+ * With that last rule a down edge no longer ties an image to the arm cycle
+ * it completes in. sep_ta_report() does that instead: it drops an image whose
+ * first segment arrived before the reader was armed, since a capture that a
+ * cancelled prompt left in transit would otherwise answer the next prompt.
+ *
+ * The reports are counted: which edge one carries is not decoded. A lift that
+ * arrives only after a re-arm therefore reads as a touch, the touch after it
+ * as a quick lift, and the capture can end with that finger still down.
  */
 enum ta_touch {
 	TA_WAIT_DOWN,
 	TA_DOWN,
+	TA_EARLY_UP,
 	TA_WAIT_UP,
 	TA_UP,
 	TA_INVALID,
@@ -84,15 +106,31 @@ enum ta_touch {
 
 static enum ta_touch ta_touch_event(enum ta_touch state, u8 id, size_t len)
 {
-	if (id == TA_BIO_REPORT_IMAGE)
-		return state == TA_DOWN ? TA_WAIT_UP : TA_INVALID;
+	if (id == TA_BIO_REPORT_IMAGE) {
+		switch (state) {
+		case TA_WAIT_DOWN:
+		case TA_DOWN:
+			return TA_WAIT_UP;
+		case TA_EARLY_UP:
+			return TA_UP;
+		default:
+			return TA_INVALID;
+		}
+	}
 	if (id != TA_BIO_REPORT_FINGER || len != 9)
 		return state;
-	if (state == TA_WAIT_DOWN)
+	switch (state) {
+	case TA_WAIT_DOWN:
 		return TA_DOWN;
-	if (state == TA_WAIT_UP)
+	case TA_DOWN:
+		return TA_EARLY_UP;
+	case TA_EARLY_UP:
+		return TA_DOWN;
+	case TA_WAIT_UP:
 		return TA_UP;
-	return TA_INVALID;
+	default:
+		return TA_INVALID;
+	}
 }
 
 /* Biometric image capture state from the keyboard's Mesa sensor. */
@@ -103,6 +141,8 @@ static struct {
 	u8 pending_cmd;
 	bool deferred;
 	bool armed;
+	/* When armed was last set; an image that began earlier is not ours. */
+	ktime_t armed_at;
 	bool img_ready;
 	enum ta_touch touch;
 	bool detached;
@@ -127,7 +167,8 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 		bool bad_len = false;
 
 		spin_lock_irqsave(&sep_ta_bio.lock, flags);
-		if (sep_ta_bio.armed && !sep_ta_bio.img_ready && sep_ta_bio.img_buf) {
+		if (sep_ta_bio.armed && !sep_ta_bio.img_ready && sep_ta_bio.img_buf &&
+		    ktime_compare(first, sep_ta_bio.armed_at) >= 0) {
 			if (len == TA_BIO_IMAGE_BODY_LEN) {
 				sep_ta_bio.touch = ta_touch_event(sep_ta_bio.touch, id, len);
 				memcpy(sep_ta_bio.img_buf, data, len);
@@ -464,6 +505,7 @@ static void sep_ta_bio_send_pending_locked(void)
 		return;
 	}
 	sep_ta_bio.armed = cmd[0] != TA_BIO_CMD_IDLE;
+	sep_ta_bio.armed_at = ktime_get();
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 
 	if (apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd)) < 0 &&
@@ -539,6 +581,7 @@ int sep_ta_bio_arm_locked(u8 mode)
 	sep_ta_bio.detached = false;
 	sep_ta_bio.deferred = false;
 	sep_ta_bio.armed = true;
+	sep_ta_bio.armed_at = ktime_get();
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 
 	ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd));
@@ -634,7 +677,7 @@ ssize_t sep_ta_bio_take_image(u8 *out, size_t max)
 	return ret;
 }
 
-/* Once the image has been taken, a missing down edge cannot be recovered. */
+/* Reports that do not form one placement cannot be repaired after the fact. */
 bool sep_ta_bio_lift_failed(void)
 {
 	unsigned long flags;
