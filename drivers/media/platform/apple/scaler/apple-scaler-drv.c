@@ -1520,6 +1520,12 @@ struct msr23 {
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
+	/* reusable per-job register image and high-water-mark NC spill buffer */
+	u32 *img;
+	dma_addr_t img_iova;
+	void *spill;
+	dma_addr_t spill_iova;
+	size_t spill_len;
 	/* saved copy when S1 uploaded from disk (re-uploaded on cold resume if SRAM clears) */
 	u8 *fw_data;
 	size_t fw_size;
@@ -2003,6 +2009,21 @@ static u64 msr23_advance(u64 ptr, u32 n, u32 size)
 	return (ptr & BIT_ULL(31)) | idx;
 }
 
+static void msr23_free_job_bufs(void *data)
+{
+	struct msr23 *m = data;
+
+	if (m->spill) {
+		dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = NULL;
+		m->spill_len = 0;
+	}
+	if (m->img) {
+		dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+		m->img = NULL;
+	}
+}
+
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
 VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			       struct vb2_buffer *src, struct vb2_buffer *dst)
@@ -2013,8 +2034,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	struct msr23_job job;
 	struct msr23_built out;
 	dma_addr_t img_iova, spill_iova;
-	void *spill = NULL;
-	size_t spill_len = 0;
+	size_t spill_len;
 	u32 k, seq, err0, idx, nwords;
 	u64 wptr, sts;
 	int ret;
@@ -2029,24 +2049,50 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		dev_warn_ratelimited(m->dev, "MSR23 job %s: not supported\n", id);
 		return ret;
 	}
-	/* zeroed: the builder writes only the words a job sets */
-	img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &img_iova, GFP_KERNEL);
-	if (!img)
-		return -ENOMEM;
+	/* Reuse the coherent register image across jobs; zeroed so only set words remain. */
+	if (!m->img) {
+		m->img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &m->img_iova, GFP_KERNEL);
+		if (!m->img)
+			return -ENOMEM;
+		if (!msr23_in_window(m->img_iova, MSR23_IMG_LEN)) {
+			dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+			m->img = NULL;
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: image buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+	} else {
+		memset(m->img, 0, MSR23_IMG_LEN);
+	}
+	img = m->img;
+	img_iova = m->img_iova;
 	ret = msr23_build(&job, img, &out);
 	if (ret)
-		goto out;
+		return ret;
 	spill_len = (size_t)(out.nc0 + out.nc1) * MSR23_NC_PAGE;
-	spill = dma_alloc_coherent(m->dev, spill_len, &spill_iova, GFP_KERNEL);
-	ret = -ENOMEM;
-	if (!spill)
-		goto out;
-	ret = -ERANGE;
-	if (!msr23_in_window(img_iova, MSR23_IMG_LEN) ||
-	    !msr23_in_window(spill_iova, spill_len) ||
-	    !msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
+	if (!m->spill || m->spill_len < spill_len) {
+		dma_addr_t new_iova;
+		void *new_spill;
+
+		new_spill = dma_alloc_coherent(m->dev, spill_len, &new_iova, GFP_KERNEL);
+		if (!new_spill)
+			return -ENOMEM;
+		if (!msr23_in_window(new_iova, spill_len)) {
+			dma_free_coherent(m->dev, spill_len, new_spill, new_iova);
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: spill buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+		if (m->spill)
+			dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = new_spill;
+		m->spill_iova = new_iova;
+		m->spill_len = spill_len;
+	}
+	spill_iova = m->spill_iova;
+	if (!msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
 		dev_err_ratelimited(m->dev, "MSR23 job: a buffer is outside the 1 << 40 window\n");
-		goto out;
+		return -ERANGE;
 	}
 
 	/* NC0 at the start of the spill buffer, NC1 after it */
@@ -2128,11 +2174,12 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		 * it until a resume restarts it.
 		 */
 		m->started = false;
-		img = NULL;
-		spill = NULL;
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
 		dev_err(m->dev,
 			"MSR23: job timed out; core out of service, job buffers kept (leaked) until reboot\n");
-		goto out;
+		return ret;
 	}
 	for (k = 0; k < MSR23_STS_ENTRY; k++)
 		st[k] = readl(w5 + MSR23_STS_BASE +
@@ -2141,8 +2188,9 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	writeq(m->sts_rptr, w4 + MSR23_Q_STS_READ);
 	if (m->dart && readl(m->dart + 0x100) != err0) {
 		dev_err(m->dev, "MSR23 job %s: DART error %#x\n", id, readl(m->dart + 0x100));
-		ret = -EIO;
-	} else if ((st[1] & 0xffffff00) != (seq << 8)) {
+		return -EIO;
+	}
+	if ((st[1] & 0xffffff00) != (seq << 8)) {
 		/*
 		 * The firmware is out of step: after a job it aborted, every later
 		 * status entry was the previous one or zeros and the outputs were
@@ -2155,10 +2203,12 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			id, st[0], st[1], st[2], st[3], seq);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		img = NULL;
-		spill = NULL;
-		ret = -EIO;
-	} else if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
+		return -EIO;
+	}
+	if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
 		/*
 		 * Every completed job ends 00140007 <seq> 00000200. A job the
 		 * engine aborted ended 0015000f <seq> 00001201, and the firmware
@@ -2169,17 +2219,11 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			id, seq, st[0], st[1], st[2], st[3]);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		ret = -EIO;
-	} else {
-		dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
-			out.nc0, out.nc1);
+		return -EIO;
 	}
-out:
-	if (spill)
-		dma_free_coherent(m->dev, spill_len, spill, spill_iova);
-	if (img)
-		dma_free_coherent(m->dev, MSR23_IMG_LEN, img, img_iova);
-	return ret;
+	dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
+		out.nc0, out.nc1);
+	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
@@ -2315,6 +2359,10 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	m->asc = asc;
 	asc->msr = m;
 	INIT_WORK(&m->work, msr23_work);
+	/* LIFO devm order: cancel work first, then free cached job DMA buffers. */
+	ret = devm_add_action_or_reset(dev, msr23_free_job_bufs, m);
+	if (ret)
+		return ret;
 	ret = devm_add_action_or_reset(dev, msr23_cancel_work, m);
 	if (ret)
 		return ret;
