@@ -582,12 +582,18 @@ static void isp_vb2_release_buffers(struct apple_isp *isp,
 	unsigned long flags;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->bufs_returned.next) {
+		list_for_each_entry(buf, &isp->bufs_returned, link)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+		INIT_LIST_HEAD(&isp->bufs_returned);
+	}
 	list_for_each_entry(buf, &isp->bufs_submitted, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_submitted);
 	list_for_each_entry(buf, &isp->bufs_pending, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_pending);
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 }
 
@@ -669,6 +675,15 @@ static void isp_free_discard(struct apple_isp *isp)
 		return;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->recycle.next) {
+		struct isp_surf *surf;
+
+		while ((surf = list_first_entry_or_null(&isp->recycle,
+							struct isp_surf, head))) {
+			list_del(&surf->head);
+			surf->submitted = false;
+		}
+	}
 	memcpy(surfs, isp->discard, sizeof(surfs));
 	memset(isp->discard, 0, sizeof(isp->discard));
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
@@ -781,6 +796,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		isp->meta_surfs[i]->submitted = false;
 	for (int i = 0; i < isp_num_capmeta(isp); i++)
 		isp->capmeta_surfs[i]->submitted = false;
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 	err = isp_submit_buffers(isp, true);
@@ -926,6 +942,9 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 			/* Unreturned buffers can be resubmitted only after camera stop. */
 			spin_lock_irqsave(&isp->buf_lock, flags);
 			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			if (isp->bufs_returned.next)
+				list_splice_init(&isp->bufs_returned, &isp->bufs_pending);
+			isp->meta_returned = 0;
 			spin_unlock_irqrestore(&isp->buf_lock, flags);
 		}
 	}
@@ -1897,6 +1916,7 @@ void apple_isp_free_video(struct apple_isp *isp)
 	isp_free_meta_surfaces(isp);
 }
 
-#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST) && \
+	!defined(MODULE)
 #include "isp-v4l2-test.c"
 #endif
