@@ -192,10 +192,10 @@ pub(crate) struct Service {
     /// The speaker service's sense ring; `None` for the jack's services or a speaker stream
     /// without V/I sense.
     ring: Option<SenseRing>,
-    /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
+    /// The playback channel a stop left running on silence (see `defer_tx_stop`), until
     /// the serializer is down to `pw1 `.
     deferred_tx: AtomicPtr<bindings::dma_chan>,
-    /// The speaker playback channel was started (a START succeeded) and not stopped since.
+    /// The playback channel was started (a START succeeded) and not stopped since.
     tx_started: AtomicBool,
     #[pin]
     state: Mutex<ServiceState>,
@@ -339,7 +339,7 @@ impl Service {
         st.running = false;
     }
 
-    /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
+    /// Playback stop (atomic). On speakers the firmware can crash when its
     /// serializer runs (`pwrd`) with the playback DMA stopped for a while
     /// (aurora-silicon/linux#2188), and the serializer only goes down to `pw1 ` much later, after
     /// the amps muted (or at the next prepare, after an xrun). So the channel keeps running, on
@@ -353,7 +353,7 @@ impl Service {
     ///
     /// # Safety
     ///
-    /// `substream` is the live speaker playback front-end with a dmaengine runtime, under its
+    /// `substream` is the live playback front-end with a dmaengine runtime, under its
     /// stream lock.
     unsafe fn defer_tx_stop(&self, substream: *mut bindings::snd_pcm_substream) {
         // SAFETY: by the caller's contract.
@@ -560,7 +560,7 @@ impl Service {
 
     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
     ///
-    /// The speaker service starts a fresh serializer every time, whether or not a sense ring is
+    /// Each playback service starts a fresh serializer every time, whether or not a sense ring is
     /// present: a running one goes down to `pw1 ` first (if present, the sense ring sees a gap of
     /// the two firmware round trips; the playback DMA is stopped, or still runs on silence after a
     /// stop and stops after the `pw1 `), then the sense ring (if any) is armed and `pwrd` starts
@@ -654,10 +654,9 @@ impl Service {
 }
 
 /// Whether `Service::run` restarts a running serializer through `pw1 ` and finishes any deferred
-/// TX stop before `pwrd`. Only the speaker service defers TX stop and aligns playback slots on a
-/// fresh serializer, whether or not it carries a V/I sense ring.
+/// TX stop before `pwrd`. Both playback services keep feeding silence until the serializer stops.
 const fn service_restarts_on_run(dev_id: u32) -> bool {
-    dev_id == AUDIO_DEV_SPKR
+    matches!(dev_id, AUDIO_DEV_SPKR | AUDIO_DEV_COUT)
 }
 
 /// Executes `Service::run`'s serializer state transition under `st`.
@@ -1504,7 +1503,7 @@ unsafe extern "C" fn pcm_close(
     // A stop still deferred (no hw_free ran) ends before the channel is released, after the
     // serializer is down.
     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
-    if stream.svc == Svc::Spkr
+    if matches!(stream.svc, Svc::Spkr | Svc::Cout)
         && !stream.ring
         && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
     {
@@ -1555,12 +1554,12 @@ unsafe extern "C" fn pcm_hw_params(
     }
 }
 
-/// The speaker service behind the speaker playback front-end, `None` for every other stream.
+/// The service behind the playback front-end, `None` for every other stream.
 ///
 /// # Safety
 ///
 /// As for `fe_stream`, and `component` must be this module's registered component.
-unsafe fn speaker_tx<'a>(
+unsafe fn playback_tx<'a>(
     component: *mut bindings::snd_soc_component,
     substream: *mut bindings::snd_pcm_substream,
 ) -> Option<&'a Service> {
@@ -1572,7 +1571,7 @@ unsafe fn speaker_tx<'a>(
     }
     // SAFETY: as above.
     let (_, stream) = unsafe { fe_stream(rtd, substream) }?;
-    (stream.svc == Svc::Spkr && !stream.ring).then(|| ctx.service(Svc::Spkr))
+    (matches!(stream.svc, Svc::Spkr | Svc::Cout) && !stream.ring).then(|| ctx.service(stream.svc))
 }
 
 /// # Safety
@@ -1608,15 +1607,15 @@ unsafe extern "C" fn pcm_trigger(
         }
         return 0;
     }
-    // The speakers' playback channel stops only once the serializer is down (`defer_tx_stop`).
+    // The playback channel stops only once the serializer is down (`defer_tx_stop`).
     // SAFETY: as above.
-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+    if let Some(svc) = unsafe { playback_tx(component, substream) } {
         match cmd as u32 {
             bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
                 // Only a channel that runs is left running (a START refused further up the
                 // chain is undone with a STOP of a channel that never started).
                 if svc.tx_started.swap(false, Ordering::AcqRel) {
-                    // SAFETY: the speaker playback front-end, under its stream lock.
+                    // SAFETY: the playback front-end, under its stream lock.
                     unsafe { svc.defer_tx_stop(substream) };
                     return 0;
                 }
@@ -1651,7 +1650,7 @@ unsafe extern "C" fn pcm_prepare(
     substream: *mut bindings::snd_pcm_substream,
 ) -> i32 {
     // SAFETY: as for `pcm_open`.
-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+    if let Some(svc) = unsafe { playback_tx(component, substream) } {
         svc.finish_tx_stop_if_down();
     }
     0
@@ -1670,7 +1669,7 @@ unsafe extern "C" fn pcm_sync_stop(
     }
     // A deferred stop is still running its channel: the back-end's prepare or hw_free ends it.
     // SAFETY: as above.
-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+    if let Some(svc) = unsafe { playback_tx(component, substream) } {
         // SAFETY: the dmaengine runtime was set up by `pcm_open`.
         let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
         if svc.tx_stop_deferred(chan) {
@@ -2249,7 +2248,7 @@ mod tests {
         use core::cell::Cell;
 
         assert!(service_restarts_on_run(AUDIO_DEV_SPKR));
-        assert!(!service_restarts_on_run(AUDIO_DEV_COUT));
+        assert!(service_restarts_on_run(AUDIO_DEV_COUT));
         assert!(!service_restarts_on_run(AUDIO_DEV_CIN));
 
         let seq: [Cell<u8>; 8] = [
@@ -2306,44 +2305,46 @@ mod tests {
 
         // Stop without hw_free (e.g. XRUN or snd_pcm_drop) leaves st.running == true and
         // deferred_tx armed. Re-prepare must quiesce -> pw1 -> finish_tx_stop -> pwrd.
-        deferred_tx.set(true);
-        len.set(0);
-        let res = run_service_step(
-            &mut st,
-            service_restarts_on_run(AUDIO_DEV_SPKR),
-            || push(1),
-            |_| {
-                push(2);
-                Ok(())
-            },
-            || {
-                if deferred_tx.replace(false) {
-                    push(3);
-                }
-            },
-            |st| {
-                assert!(!st.running);
-                assert!(!deferred_tx.get());
-                push(4);
-                st.running = true;
-                Ok(())
-            },
-        );
-        assert!(res.is_ok());
-        assert!(st.running);
-        assert!(!deferred_tx.get());
-        assert!(st.stop_state == StopState::Clean);
-        assert_eq!(len.get(), 4);
-        assert_eq!(
-            [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
-            [1, 2, 3, 4]
-        );
+        for dev_id in [AUDIO_DEV_SPKR, AUDIO_DEV_COUT] {
+            deferred_tx.set(true);
+            len.set(0);
+            let res = run_service_step(
+                &mut st,
+                service_restarts_on_run(dev_id),
+                || push(1),
+                |_| {
+                    push(2);
+                    Ok(())
+                },
+                || {
+                    if deferred_tx.replace(false) {
+                        push(3);
+                    }
+                },
+                |st| {
+                    assert!(!st.running);
+                    assert!(!deferred_tx.get());
+                    push(4);
+                    st.running = true;
+                    Ok(())
+                },
+            );
+            assert!(res.is_ok());
+            assert!(st.running);
+            assert!(!deferred_tx.get());
+            assert!(st.stop_state == StopState::Clean);
+            assert_eq!(len.get(), 4);
+            assert_eq!(
+                [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
+                [1, 2, 3, 4]
+            );
+        }
 
-        // Jack services (cout/cin) keep a running serializer up without quiesce or restart.
+        // Jack capture keeps a running serializer up without quiesce or restart.
         len.set(0);
         let res = run_service_step(
             &mut st,
-            service_restarts_on_run(AUDIO_DEV_COUT),
+            service_restarts_on_run(AUDIO_DEV_CIN),
             || push(1),
             |_| {
                 push(2);
