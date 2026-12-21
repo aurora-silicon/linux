@@ -4051,12 +4051,26 @@ static bool apple_sleep_has_mailbox(void)
 	return present;
 }
 
+static bool apple_sleep_has_node(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, apple_sleep_of_match) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
 	if (!apple_sleep) {
-		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox() ||
+		    !apple_sleep_has_node())
 			return -EOPNOTSUPP;
 		return -ENODEV;
 	}
