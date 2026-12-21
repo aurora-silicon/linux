@@ -11862,7 +11862,10 @@ impl Queue {
             }
         };
         if d.next < d.cmds.len() {
-            self.fw.poke_clpc();
+            if Self::tier3_has_render_cmd(&d.cmds[d.next..]) {
+                self.vm.note_render();
+            }
+            self.fw.poke_clpc_for(!self.vm.has_render());
             self.vm.mark_binding_published();
         }
         let mut pending_db = 0u8;
@@ -12126,7 +12129,10 @@ impl Queue {
                 }
             }
             if !cmds.is_empty() {
-                self.fw.poke_clpc();
+                if has_render {
+                    self.vm.note_render();
+                }
+                self.fw.poke_clpc_for(!self.vm.has_render());
                 self.vm.mark_binding_published();
                 for (ci, cmd) in cmds.iter().enumerate() {
                     match self.submit_tier3_cmd(
@@ -13141,7 +13147,10 @@ impl Queue {
                         db.flush();
                         continue 'retry;
                     }
-                    self.fw.poke_clpc();
+                    if !is_compute {
+                        self.vm.note_render();
+                    }
+                    self.fw.poke_clpc_for(is_compute && !self.vm.has_render());
                     let has_replay = replay.is_some();
                     let fence = if is_compute {
                         if self.spec.is_classic() {

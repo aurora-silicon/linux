@@ -50,6 +50,10 @@ typedef bool (*aurora_clpc_in_flight_fn)(void *arg);
 void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_in_flight_cb(struct aurora_clpc_ctx *ctx,
 				       aurora_clpc_in_flight_fn fn, void *arg);
+void aurora_shim_clpc_set_light_effort(struct aurora_clpc_ctx *ctx, u32 light_effort);
+void aurora_shim_clpc_set_force_full(struct aurora_clpc_ctx *ctx, bool force_full);
+void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
+				    u32 permille, u32 exec_permille);
 void aurora_shim_clpc_repoke_effort(struct aurora_clpc_ctx *ctx);
 u64 aurora_shim_clpc_poke_seq(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 poke_seq);

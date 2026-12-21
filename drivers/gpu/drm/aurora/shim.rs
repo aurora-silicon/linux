@@ -459,7 +459,15 @@ shim_pass!(
         cb: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
         arg: *mut c_void,
     );
-    fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
+    fn clpc_set_light_effort => aurora_shim_clpc_set_light_effort(
+        ctx: *mut ClpcCtx, light_effort: u32,
+    );
+    fn clpc_set_force_full => aurora_shim_clpc_set_force_full(
+        ctx: *mut ClpcCtx, force_full: bool,
+    );
+    fn clpc_set_busy_exec => aurora_shim_clpc_set_busy_exec(
+        ctx: *mut ClpcCtx, permille: u32, exec_permille: u32,
+    );
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
     fn clpc_poke_seq => aurora_shim_clpc_poke_seq(ctx: *const ClpcCtx) -> u64;
     fn clpc_drained => aurora_shim_clpc_drained(ctx: *mut ClpcCtx, poke_seq: u64);

@@ -15746,6 +15746,113 @@ mod tests {
     }
 
     #[test]
+    fn test_clpc_light_effort_and_feed_force_full() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // T6041 OPP table: base 338 MHz (state 1), active 618 MHz (state 2), top 1578 MHz.
+        let t6041_opps = [
+            0, 338, 618, 796, 924, 952, 1056, 1062, 1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578,
+        ];
+        let t6041_states = [0u8, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        eqs!(power::clpc_light_effort(&t6041_opps, &t6041_states, 1) => 0x6443);
+
+        // Short, flat, or malformed tables disable light effort cleanly (return 0).
+        eqs!(
+            power::clpc_light_effort(&t6041_opps, &[0, 1, 2], 1) => 0,
+            power::clpc_light_effort(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_light_effort(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0
+        );
+
+        // Paced 120 Hz video (8.33 ms gaps > 2 ms max_refill) must not trigger force_full.
+        let paced = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..24 {
+            paced.note(1, t, t + 500 * US, now);
+            t += 8_333 * US;
+            now += 8_333_333;
+        }
+        assert!(!paced.force_full_effort(now - 8_333_333));
+
+        // Sustained per-context run triggers ctx_sustained() and force_full_effort().
+        let sustained = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            sustained.note(3, t, t + 400 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(sustained.ctx_sustained(last_now));
+        assert!(sustained.force_full_effort(last_now));
+        assert!(sustained.force_full_effort(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
+        assert!(!sustained.force_full_effort(last_now + fw::FeedDetector::BOUND_LINGER_NS));
+
+        // GPU-bound burst triggers bound() and force_full_effort().
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(bound.bound(last_now));
+        assert!(bound.force_full_effort(last_now));
+
+        // Closed-loop 240 submits/s stream: at full clock (1.62 ms wall, 0.5 ms exec ->
+        // 388 permille wall, 120 permille exec) ClpcBusyShare reports 120 for both; once
+        // scaled to light clock (2.395 ms wall, 1.275 ms exec -> 574 permille wall, 306
+        // permille exec), CLPC wall guard reports 574 while last_exec_permille() stays 306
+        // (< 450 exit) so light effort does not oscillate. An unmeasured pass falls back
+        // last_exec_permille() to 574 (>= 450 exit).
+        let mut s = power::ClpcBusyShare::new();
+        let w1_start = 4_000_000_000u64;
+        let step = 4_166_666u64; // 240 Hz -> 48 submits inside 200 ms window
+        let mut t = w1_start;
+        let mut act = None;
+        for _ in 0..48 {
+            if let Some(a) = s.on_publish(t) { act = Some(a); }
+            s.record_exec(500_000, false);
+            if let Some(a) = s.on_drain(t + 1_620_000) { act = Some(a); }
+            t += step;
+        }
+        let w2_start = w1_start + power::CLPC_BUSY_WINDOW_NS;
+        let act = act.or_else(|| s.on_service(w2_start, false));
+        eqs!(act => Some(power::ClpcBusyAction::Set(120)));
+        eqs!(s.last_exec_permille() => 120);
+
+        t = w2_start;
+        let mut act2 = None;
+        for _ in 0..48 {
+            if let Some(a) = s.on_publish(t) { act2 = Some(a); }
+            s.record_exec(1_275_000, false);
+            if let Some(a) = s.on_drain(t + 2_395_000) { act2 = Some(a); }
+            t += step;
+        }
+        let w3_start = w2_start + power::CLPC_BUSY_WINDOW_NS;
+        let act2 = act2.or_else(|| s.on_service(w3_start, false));
+        eqs!(act2 => Some(power::ClpcBusyAction::Set(574)));
+        eqs!(s.last_exec_permille() => 306);
+
+        t = w3_start;
+        let mut act3 = None;
+        for i in 0..48 {
+            if let Some(a) = s.on_publish(t) { act3 = Some(a); }
+            s.record_exec(1_275_000, i == 0);
+            if let Some(a) = s.on_drain(t + 2_395_000) { act3 = Some(a); }
+            t += step;
+        }
+        let act3 = act3.or_else(|| s.on_service(w3_start + power::CLPC_BUSY_WINDOW_NS, false));
+        eqs!(act3 => Some(power::ClpcBusyAction::Set(574)));
+        eqs!(s.last_exec_permille() => 574);
+    }
+
+    #[test]
     fn test_footprint_same_vm_aliases_and_overflow() {
         let att = |start: u64, end: u64| {
             let mut a = ring::Attachments { ranges: [(0, 0); ring::MAX_ATTACHMENTS], count: 1 };

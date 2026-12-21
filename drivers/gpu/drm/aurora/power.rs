@@ -444,6 +444,41 @@ const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
 /// Wall-time share at or above which `ClpcBusyShare` reports wall time directly,
 /// guarding heavy workloads against under-reporting from out-of-order pass retirements.
 const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
+/// Full CLPC firmware effort request (16.16 fixed-point 1.0).
+pub(crate) const CLPC_FULL_EFFORT: u32 = 0x10000;
+
+/// Derive the graded light-effort floor (16.16 fixed-point, rounded up) from a
+/// raw OPP MHz table and performance-state index map: the frequency of the first
+/// state strictly above `base_pstate` divided by the top state's frequency.
+///
+/// Returns 0 (disabled) when the table lacks at least two ascending states above
+/// `base_pstate` or has invalid frequencies.
+pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate: usize) -> u32 {
+    let active_state = base_pstate.saturating_add(1);
+    if states.len() <= active_state + 1 {
+        return 0;
+    }
+    let freq_at = |state: usize| -> Option<u64> {
+        let idx = usize::from(*states.get(state)?);
+        Some(u64::from(*opp_freq_mhz.get(idx)?))
+    };
+    let (Some(base), Some(active), Some(top)) = (
+        freq_at(base_pstate),
+        freq_at(active_state),
+        freq_at(states.len() - 1),
+    ) else {
+        return 0;
+    };
+    if active == 0 || active <= base || active >= top {
+        return 0;
+    }
+    let effort = active.saturating_mul(u64::from(CLPC_FULL_EFFORT)).div_ceil(top);
+    if effort == 0 || effort >= u64::from(CLPC_FULL_EFFORT) {
+        0
+    } else {
+        effort as u32
+    }
+}
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -592,6 +627,7 @@ pub(crate) struct ClpcBusyShare {
     idle_since: Option<u64>,
     busy_ns: u64,
     exec_ns: u64,
+    last_exec_permille: u32,
     has_measured_exec: bool,
     unmeasured_pass: bool,
     below_top: bool,
@@ -606,6 +642,7 @@ impl ClpcBusyShare {
             idle_since: None,
             busy_ns: 0,
             exec_ns: 0,
+            last_exec_permille: 1000,
             has_measured_exec: false,
             unmeasured_pass: false,
             below_top: false,
@@ -619,9 +656,16 @@ impl ClpcBusyShare {
         self.idle_since = None;
         self.busy_ns = 0;
         self.exec_ns = 0;
+        self.last_exec_permille = 1000;
         self.has_measured_exec = false;
         self.unmeasured_pass = false;
         self.below_top = false;
+    }
+
+    /// Execution-only busy share (0..=1000 permille) from the most recent window
+    /// or lift, falling back to wall time only on long runs or unmeasured windows.
+    pub(crate) fn last_exec_permille(&self) -> u32 {
+        self.last_exec_permille
     }
 
     /// Accumulate hardware-measured GPU execution time for the active window.
@@ -675,6 +719,7 @@ impl ClpcBusyShare {
         }
         if self.below_top && self.is_long_run(now) {
             self.below_top = false;
+            self.last_exec_permille = 1000;
             Some(1000)
         } else {
             None
@@ -706,6 +751,7 @@ impl ClpcBusyShare {
                     && permille_of(actual_busy, elapsed) >= CLPC_BUSY_LIFT_PERMILLE;
                 if long_run || high_duty {
                     self.below_top = false;
+                    self.last_exec_permille = 1000;
                     return Some(ClpcBusyAction::Set(1000));
                 }
             }
@@ -727,17 +773,26 @@ impl ClpcBusyShare {
         self.window_start = Some(now);
         if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
             self.below_top = false;
+            self.last_exec_permille = 1000;
             return Some(ClpcBusyAction::Clear);
         }
         let wall = permille_of(busy, elapsed);
         let exec = permille_of(exec_ns, elapsed);
-        let permille = if long_run {
+        let exec_share = if long_run {
             1000
-        } else if wall >= CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE || unmeasured || !has_measured {
+        } else if unmeasured || !has_measured {
             wall
         } else {
             wall.min(exec)
         };
+        let permille = if long_run {
+            1000
+        } else if wall >= CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE {
+            wall
+        } else {
+            exec_share
+        };
+        self.last_exec_permille = exec_share;
         self.below_top = permille < 1000;
         Some(ClpcBusyAction::Set(permille))
     }
