@@ -282,6 +282,39 @@ record stays refused, including any record another Linux install made.
 Another install's keybag, ref-key and fingerprints are files on its own
 root file system.
 
+### A Touch ID keyboard's record
+
+The enclave keeps what it knows about a paired keyboard with Touch ID in a
+kind-3 session record. On a J475d with `xart_guard=1` (2026-12-19), finishing
+a pairing (`PairingFinish`) or enabling a keyboard for Touch ID (`Authorize`)
+from Linux made the enclave rewrite an existing pre-Linux kind-3 session
+record, which is not on Linux's list.
+
+Refused, the rewrite stopped the pairing. The enclave had already written the
+shared root, which level 1 allows, so the root and the kind-3 record were out
+of step: the next boot's attach asked to delete the stale record, and that
+lasted until a pairing finished.
+
+So the driver opens a window (`AccessoryWindow` in `xart_guard.rs`) around
+`PairingFinish` and `Authorize` only:
+
+- only while one of those two requests is in flight, and never past its
+  timeout;
+- only below level 2: `xart_guard=2` still refuses rewrites of pre-Linux
+  kind-3 records, so pairing or authorizing a keyboard that requires such a
+  rewrite fails;
+- any existing kind-3 record can be rewritten in the window (never deleted);
+  kind-4 records and the roots are treated as before;
+- only once the record's previous value is durable in
+  `/var/lib/aurora-sep-xart-policy-previous.bin`;
+- at most 64 rewrites per boot, which bounds how far a boot can grow that
+  file;
+- the record is not added to Linux's list, and what another OS sees in that
+  record afterwards is not known.
+
+The kernel log names each one ("allowed one rewrite of kind-3 record ... for
+a Touch ID keyboard request").
+
 ### An unfinished keybag create
 
 The driver writes an intent to `/var/lib/aurora-sep-keybag.bin` before it

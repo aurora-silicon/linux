@@ -386,8 +386,14 @@ impl SepData {
     /// Runs one operation of the service: `request` as the body of one
     /// packet, and an answer of at most `reply_max` bytes. Only after the
     /// power-state report was taken: that registers the buffers.
-    pub(crate) fn stac_call(&self, opcode: u16, request: &[u8], reply_max: usize) -> Result<Reply> {
-        if opcode == OP_POWER_STATE || reply_max > BODY_MAX {
+    pub(crate) fn stac_call(
+        &self,
+        op: crate::stac_ops::Op,
+        request: &[u8],
+        reply_max: usize,
+    ) -> Result<Reply> {
+        let opcode = op.opcode();
+        if op == crate::stac_ops::Op::PowerState || reply_max > BODY_MAX {
             return Err(EINVAL);
         }
         if self.shutting_down.load(Relaxed) || !self.stac_offered() {
@@ -395,6 +401,12 @@ impl SepData {
         }
         let header = request_header(opcode, request.len())?;
         let _one = self.stac_op.lock();
+        // Only `PairingFinish` and `Authorize` make the enclave rewrite an
+        // existing kind-3 session record while it answers; see
+        // crate::xart_guard. The window closes with the exchange, at the
+        // latest when the answer is overdue.
+        let _window = crate::stac_ops::needs_accessory_window(op)
+            .then(|| crate::xart_guard::AccessoryWindow::open(STAC_TIMEOUT_MS));
         self.stac_rx.lock().begin(opcode);
         let sent = self
             .ool_write(&self.ool_stac, 0, &header)

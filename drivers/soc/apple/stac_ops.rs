@@ -83,6 +83,27 @@ impl Op {
     }
 }
 
+/// Whether this `stac` operation opens an xART
+/// [`crate::xart_guard::AccessoryWindow`]: only `PairingFinish` and
+/// `Authorize`, the two operations that rewrite an existing kind-3 session
+/// record.
+pub(crate) const fn needs_accessory_window(op: Op) -> bool {
+    match op {
+        Op::PairingFinish | Op::Authorize => true,
+        Op::HostAttestationObject
+        | Op::PairingState
+        | Op::PairingBegin
+        | Op::Unpair
+        | Op::Manifest
+        | Op::SessionBegin
+        | Op::SessionFinish
+        | Op::Finalize
+        | Op::ConnectionState
+        | Op::PairedList
+        | Op::PowerState => false,
+    }
+}
+
 /// The accessory's 16-byte identity. Opaque; never printed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AccessoryId(pub(crate) [u8; ACCESSORY_ID_LEN]);
@@ -646,5 +667,27 @@ mod tests {
     fn state_changes_answer_empty() {
         assert_eq!(expect_empty(&[]), Ok(()));
         assert_eq!(expect_empty(&[0]), Err(ParseError::Length));
+    }
+
+    #[test]
+    fn only_pairing_finish_and_authorize_open_the_accessory_window() {
+        let cases = [
+            (Op::HostAttestationObject, false),
+            (Op::PairingState, false),
+            (Op::PairingBegin, false),
+            (Op::Unpair, false),
+            (Op::Manifest, false),
+            (Op::SessionBegin, false),
+            (Op::SessionFinish, false),
+            (Op::Finalize, false),
+            (Op::ConnectionState, false),
+            (Op::PairedList, false),
+            (Op::PowerState, false),
+            (Op::Authorize, true),
+            (Op::PairingFinish, true),
+        ];
+        for (op, expected) in cases {
+            assert_eq!(needs_accessory_window(op), expected);
+        }
     }
 }

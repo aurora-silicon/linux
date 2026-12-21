@@ -71,6 +71,20 @@
 //! still writing could.
 //! An unfinished create is sent again only if Linux's list shows it left no
 //! record behind ([`may_retry_create`]).
+//!
+//! The trusted-accessory service keeps what it knows about a paired keyboard
+//! with Touch ID in a kind-3 session record. On a J475d, finishing a pairing
+//! (`PairingFinish`) or enabling a keyboard for Touch ID (`Authorize`) from
+//! Linux made the enclave rewrite an existing pre-Linux kind-3 session record.
+//! Refused, the pairing stopped, and because the enclave had written the
+//! shared root first, the two were out of step until a later pairing
+//! finished. While either of those two requests is in flight
+//! ([`AccessoryWindow`]) a guard below level 2 therefore lets the enclave
+//! rewrite any existing kind-3 record: rewrites only, never a delete, each
+//! after its previous value is saved, at most [`MAX_ACCESSORY_REWRITES`] per
+//! boot. Kind-4 records gain nothing from this window, the record is not
+//! added to Linux's list, and what another OS sees in that record afterwards
+//! is not known.
 
 use crate::shim::StoreFile;
 use crate::xart_store::{crc32_ieee, Key};
@@ -87,6 +101,9 @@ pub(crate) const PREVIOUS_PATH: &CStr = c"/var/lib/aurora-sep-xart-policy-previo
 const PREVIOUS_MAGIC: &[u8; 4] = b"AXGP";
 /// The kind of session record a window or allowance may rewrite.
 const POLICY_KIND: u8 = 4;
+/// The kind of session record the trusted-accessory service keeps for a
+/// paired keyboard, which only an [`AccessoryWindow`] may rewrite.
+const ACCESSORY_KIND: u8 = 3;
 
 /// Why the guard let the enclave rewrite an existing record Linux did not
 /// create.
@@ -100,6 +117,8 @@ pub(crate) enum Rewrite {
     BootPolicy = 3,
     /// First-time identity keybag setup (COPY_KEYBAG and initial activation).
     KeybagSetup = 4,
+    /// A request to the trusted-accessory service for a Touch ID keyboard.
+    Accessory = 5,
 }
 
 impl Rewrite {
@@ -109,6 +128,7 @@ impl Rewrite {
             2 => Some(Rewrite::KeybagCreate),
             3 => Some(Rewrite::BootPolicy),
             4 => Some(Rewrite::KeybagSetup),
+            5 => Some(Rewrite::Accessory),
             _ => None,
         }
     }
@@ -120,6 +140,7 @@ impl Rewrite {
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
             Rewrite::BootPolicy => "for a boot-policy request from root",
             Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
+            Rewrite::Accessory => "for a Touch ID keyboard request",
         }
     }
 }
@@ -259,6 +280,46 @@ impl BootPolicyWindow {
 impl Drop for BootPolicyWindow {
     fn drop(&mut self) {
         BOOT_POLICY_UNTIL.store(0, Relaxed);
+    }
+}
+
+/// Until when (boot time, ns) an accessory request's window is open; 0 when
+/// closed.
+static ACCESSORY_UNTIL: Atomic<u64> = Atomic::new(0);
+
+/// The most rewrites accessory windows let through in one boot: each saves a
+/// previous value in [`PREVIOUS_PATH`]. Finishing a pairing rewrites the
+/// keyboard's record once and enabling it for Touch ID once more, so this
+/// leaves room for several keyboards and repeated attempts while it bounds
+/// how far one boot can grow that file, as [`MAX_BOOT_POLICY_REWRITES`] does.
+pub(crate) const MAX_ACCESSORY_REWRITES: u32 = 64;
+
+fn accessory_open() -> bool {
+    crate::shim::boottime_ns() < ACCESSORY_UNTIL.load(Relaxed)
+}
+
+/// The window of one `PairingFinish` or `Authorize` request to the
+/// trusted-accessory service: while it is open, a guard below level 2 lets
+/// the enclave rewrite any existing kind-3 record after its previous value
+/// is saved. It closes when dropped, or at its deadline, whichever comes
+/// first. Like [`BootPolicyWindow`] it is not tied to the request that
+/// opened it: a kind-3 rewrite from anything else the enclave does meanwhile
+/// passes too, and what another OS sees in that record afterwards is not
+/// known.
+pub(crate) struct AccessoryWindow(());
+
+impl AccessoryWindow {
+    /// Opens the window for at most `ms`. The caller opens one at a time.
+    pub(crate) fn open(ms: u32) -> AccessoryWindow {
+        let until = crate::shim::boottime_ns().saturating_add(u64::from(ms) * 1_000_000);
+        ACCESSORY_UNTIL.store(until, Relaxed);
+        AccessoryWindow(())
+    }
+}
+
+impl Drop for AccessoryWindow {
+    fn drop(&mut self) {
+        ACCESSORY_UNTIL.store(0, Relaxed);
     }
 }
 
@@ -625,6 +686,11 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     boot_policy: fn() -> bool,
     /// Rewrites boot-policy windows let through so far.
     boot_policy_rewrites: u32,
+    /// Whether an accessory request's window is open now; the tests set
+    /// their own.
+    accessory: fn() -> bool,
+    /// Rewrites accessory windows let through so far.
+    accessory_rewrites: u32,
 }
 
 impl Guard {
@@ -664,6 +730,8 @@ impl<F: ListFile> Guard<F> {
             window: open_window,
             boot_policy: boot_policy_open,
             boot_policy_rewrites: 0,
+            accessory: accessory_open,
+            accessory_rewrites: 0,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -847,12 +915,23 @@ impl<F: ListFile> Guard<F> {
         EPERM
     }
 
-    /// Uses up the allowance if it covers `key`, else this boot's window
-    /// rewrite.
+    /// Uses up the allowance if it covers `key`, else an accessory window's
+    /// rewrite for a kind-3 record, else this boot's window rewrite.
     fn take_allowance_for(&mut self, key: &Key) -> Option<Rewrite> {
         if self.allowance.is_some_and(|allowance| allowance.covers(key)) {
             self.allowance = None;
             return Some(Rewrite::PolicyChange);
+        }
+        if key.kind == ACCESSORY_KIND {
+            // The strictest level keeps every record Linux did not create.
+            if self.level >= 2
+                || !(self.accessory)()
+                || self.accessory_rewrites >= MAX_ACCESSORY_REWRITES
+            {
+                return None;
+            }
+            self.accessory_rewrites += 1;
+            return Some(Rewrite::Accessory);
         }
         if key.kind != POLICY_KIND {
             return None;
@@ -883,7 +962,8 @@ impl<F: ListFile> Guard<F> {
                 self.setup_rewrites += 1;
                 Some(Rewrite::KeybagSetup)
             }
-            Rewrite::BootPolicy => None,
+            // Neither is ever this boot's one window.
+            Rewrite::BootPolicy | Rewrite::Accessory => None,
         }
     }
 
@@ -1514,6 +1594,99 @@ mod tests {
     }
 
     #[test]
+    fn an_accessory_request_rewrites_kind_3_records_only() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (keyboard, other) = (Key::new(3, [3; 16]), Key::new(3, [5; 16]));
+        let policy = session(1);
+        let mut guard = Guard::with_file(1, keys(&[keyboard, other, policy])?, Ok(mem(&bytes)));
+        // Closed: refused as before, a rewrite and a delete alike.
+        assert_eq!(guard.check(&keyboard, true), Err(EPERM));
+        assert_eq!(guard.check(&keyboard, false), Err(EPERM));
+        guard.accessory = || true;
+        // Open: every kind-3 rewrite, each saving its previous value first.
+        assert_eq!(guard.check(&keyboard, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::Accessory));
+        assert_eq!(guard.check(&keyboard, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::Accessory));
+        assert_eq!(guard.check(&other, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::Accessory));
+        // Never a delete, never a kind-4 record, nothing listed as Linux's.
+        assert_eq!(guard.check(&keyboard, false), Err(EPERM));
+        assert_eq!(guard.check(&policy, true), Err(EPERM));
+        assert_eq!(guard.check(&policy, false), Err(EPERM));
+        assert_eq!(guard.take_save_previous(), None);
+        assert!(listed(&bytes).is_empty());
+        // It uses up neither the boot's one window nor a boot-policy rewrite.
+        assert_eq!(guard.boot_policy_rewrites, 0);
+        guard.window = || Some(Rewrite::PolicyChange);
+        assert_eq!(guard.check(&policy, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::PolicyChange));
+        // Closed again: refused again.
+        guard.accessory = || false;
+        assert_eq!(guard.check(&keyboard, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn the_other_windows_do_not_cover_kind_3_records() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let keyboard = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(1, keys(&[keyboard, session(1)])?, Ok(mem(&bytes)));
+        guard.boot_policy = || true;
+        guard.window = || Some(Rewrite::KeybagSetup);
+        guard.note_read(&keyboard);
+        assert_eq!(guard.check(&keyboard, true), Err(EPERM));
+        assert_eq!(guard.take_save_previous(), None);
+        assert_eq!(guard.accessory_rewrites, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn level_2_keeps_kind_3_records_in_an_accessory_window() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let keyboard = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(2, keys(&[keyboard])?, Ok(mem(&bytes)));
+        guard.accessory = || true;
+        assert_eq!(guard.check(&keyboard, true), Err(EPERM));
+        assert_eq!(guard.check(&keyboard, false), Err(EPERM));
+        assert_eq!(guard.take_save_previous(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn accessory_rewrites_are_capped_per_boot() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let keyboard = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(1, keys(&[keyboard])?, Ok(mem(&bytes)));
+        guard.accessory = || true;
+        for _ in 0..MAX_ACCESSORY_REWRITES {
+            assert_eq!(guard.check(&keyboard, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::Accessory));
+        }
+        assert_eq!(guard.check(&keyboard, true), Err(EPERM));
+        assert_eq!(guard.take_save_previous(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_accessory_window_leaves_new_and_listed_records_alone() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (old, new) = (Key::new(3, [3; 16]), Key::new(3, [9; 16]));
+        let mut guard = Guard::with_file(1, keys(&[old])?, Ok(mem(&bytes)));
+        guard.accessory = || true;
+        // A record the enclave creates now is adopted as usual, and a later
+        // rewrite or delete of it needs no window.
+        assert_eq!(guard.check(&new, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+        assert_eq!(guard.accessory_rewrites, 0);
+        assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
+        guard.accessory = || false;
+        assert_eq!(guard.check(&new, true), Ok(()));
+        assert_eq!(guard.check(&new, false), Ok(()));
+        Ok(())
+    }
+
+    #[test]
     fn level_2_keeps_the_roots_in_the_create_window() -> Result<()> {
         let bytes = RefCell::new(KVec::new());
         let mut guard = Guard::with_file(2, keys(&[session(1)])?, Ok(mem(&bytes)));
@@ -1755,5 +1928,33 @@ mod tests {
         assert_eq!(guard.check(&d, true), Err(EPERM));
         assert!(listed(&bytes).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn accessory_window_opens_drops_and_expires() {
+        ACCESSORY_UNTIL.store(0, Relaxed);
+        assert!(!accessory_open());
+
+        {
+            let _w = AccessoryWindow::open(5_000);
+            assert!(accessory_open());
+            assert!(ACCESSORY_UNTIL.load(Relaxed) > 0);
+        }
+        assert_eq!(ACCESSORY_UNTIL.load(Relaxed), 0);
+        assert!(!accessory_open());
+
+        {
+            // A zero-ms window expires at or before now; a deadline in the
+            // past is closed even before Drop runs.
+            let _zero = AccessoryWindow::open(0);
+            assert!(!accessory_open());
+            let _expired = AccessoryWindow::open(5_000);
+            assert!(accessory_open());
+            let past = crate::shim::boottime_ns().saturating_sub(1);
+            ACCESSORY_UNTIL.store(past, Relaxed);
+            assert!(!accessory_open());
+        }
+        assert_eq!(ACCESSORY_UNTIL.load(Relaxed), 0);
+        assert!(!accessory_open());
     }
 }

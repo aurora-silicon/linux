@@ -673,7 +673,7 @@ impl SepData {
     }
 
     fn stac_body(&self, op: stac_ops::Op, req: &[u8], max: usize) -> core::result::Result<KVec<u8>, PairStop> {
-        match self.stac_call(op.opcode(), req, max) {
+        match self.stac_call(op, req, max) {
             Ok(crate::stac::Reply::Body(b)) => Ok(b),
             _ => Err(PairStop::Enclave(op.opcode())),
         }
@@ -829,7 +829,7 @@ impl SepData {
         req: &[u8],
         max: usize,
     ) -> core::result::Result<KVec<u8>, SessionStop> {
-        match self.stac_call(op.opcode(), req, max) {
+        match self.stac_call(op, req, max) {
             Ok(crate::stac::Reply::Body(b)) => Ok(b),
             _ => Err(SessionStop::Enclave(op.opcode())),
         }
@@ -934,7 +934,7 @@ impl SepData {
             auth.handle(),
             &[],
         )?;
-        let reply = self.stac_call(stac_ops::Op::Authorize.opcode(), &req, 0);
+        let reply = self.stac_call(stac_ops::Op::Authorize, &req, 0);
         crate::image::wipe(&mut req);
         drop(auth);
         match reply {
@@ -999,7 +999,7 @@ impl SepData {
     /// nothing.
     fn stac_run_connection_state(&self, id: &AccessoryId, up: bool) -> Option<Event> {
         let req = stac_ops::connection_state_request(id, up);
-        match self.stac_call(stac_ops::Op::ConnectionState.opcode(), &req, 0) {
+        match self.stac_call(stac_ops::Op::ConnectionState, &req, 0) {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {
                 up.then_some(Event::Connected)
             }
@@ -1019,7 +1019,7 @@ impl SepData {
     /// feeds no event back.
     fn stac_run_finalize(&self, id: &AccessoryId) {
         let req = stac_ops::finalize_request(id);
-        match self.stac_call(stac_ops::Op::Finalize.opcode(), &req, 0) {
+        match self.stac_call(stac_ops::Op::Finalize, &req, 0) {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {}
             other => dev_info_ratelimited!(
                 self.dev,
@@ -1188,7 +1188,7 @@ impl SepData {
     /// here. Reads only; the object itself is not logged.
     fn stac_host_object_fingerprint(&self) {
         let reply = self.stac_call(
-            stac_ops::Op::HostAttestationObject.opcode(),
+            stac_ops::Op::HostAttestationObject,
             &[],
             stac_ops::HOST_OBJECT_REPLY_LEN,
         );
@@ -1223,7 +1223,7 @@ impl SepData {
     fn stac_query_pairing(&self, id: &AccessoryId) -> Query {
         let req = stac_ops::pairing_state_request(id);
         match self.stac_call(
-            stac_ops::Op::PairingState.opcode(),
+            stac_ops::Op::PairingState,
             &req,
             stac_ops::PAIRING_STATE_REPLY_LEN,
         ) {
