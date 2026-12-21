@@ -87,6 +87,8 @@ cat > "$R/init" <<EOF
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# The distribution kernel has the port's bus driver as a module.
+modprobe virtio_pci 2>/dev/null
 # The virtio port is announced asynchronously. The host's boot watchdog
 # also bounds this wait. Keep the test stream off the printk console.
 while [ ! -c /dev/vport0p1 ]; do sleep 0.1; done
