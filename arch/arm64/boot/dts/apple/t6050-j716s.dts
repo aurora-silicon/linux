@@ -199,6 +199,8 @@
 /delete-node/ &smc_pcio;
 
 &smc {
+	apple,lid-wake-settle-ms = <2000>;
+
 	smc_pcio: gpio-pcio {
 		compatible = "apple,smc-pcio-gpio";
 		gpio-controller;

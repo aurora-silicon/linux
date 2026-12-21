@@ -19,13 +19,18 @@ def extract_func(path, declaration):
 
 def mutate(code, name):
     if name == "drop-ggtt-engine-inval":
-        old = "err = xe_tlb_inval_engines(&gt->tlb_inval);"
+        old = "err = xe_tlb_inval_ggtt_full(&gt->tlb_inval);"
         new = "err = 0;"
         assert old in code
         return code.replace(old, new, 1)
     if name == "engine-inval-guc-only":
         old = "MAKE_INVAL_OP(XE_GUC_TLB_INVAL_FULL),"
         new = "MAKE_INVAL_OP(XE_GUC_TLB_INVAL_GUC),"
+        assert old in code
+        return code.replace(old, new, 1)
+    if name == "drop-submission-guard":
+        old = "\tif (!guc->submission_state.enabled)\n\t\treturn -ECANCELED;\n"
+        new = ""
         assert old in code
         return code.replace(old, new, 1)
     raise ValueError(f"unknown mutation: {name}")
@@ -44,7 +49,7 @@ def main():
     ggtt = ROOT / "drivers/gpu/drm/xe/xe_ggtt.c"
 
     extracted = "\n".join([
-        extract_func(guc_tlb, "static int send_tlb_inval_engines("),
+        extract_func(guc_tlb, "static int send_tlb_inval_ggtt_full("),
         extract_func(ggtt, "static void ggtt_invalidate_gt_tlb("),
     ])
 

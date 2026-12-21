@@ -236,6 +236,15 @@
 &smc_hwmon {
 	status = "okay";
 
+	/*
+	 * SoC die limits from the J716c ADT's PMP nub (iop-pmp0-nub):
+	 * fast-die-ctrl-ts-avg-temp is 100 C (6553600 in Q16.16) and lts-config
+	 * carries the 110 C hot limit. Matches t6050-j714s.dts; the M5 GPU
+	 * thermal governor settles the hotspot at the passive trip.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+
 	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
@@ -492,6 +501,7 @@
 &clpc {
 	apple,high-power-mode;
 	apple,low-power-smc-notice;
+	apple,low-power-gpu-cap;
 };
 
 &aop_accel {

@@ -135,6 +135,7 @@ struct apple_scaler_ctx {
 	u32 sequence;
 
 	/* MSR23 geometry: the source region read, the destination region written. */
+	spinlock_t sel_lock;
 	struct v4l2_rect crop, compose;
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *rotate_ctrl;
@@ -546,11 +547,12 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
-	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
-		f = asc_find_format(default_fourcc == V4L2_PIX_FMT_ARGB32 ?
-				    V4L2_PIX_FMT_ABGR32 : V4L2_PIX_FMT_NV12);
-	else if (!asc_fmt_ok(asc, f))
-		f = asc_find_format(default_fourcc);
+	if (!asc_fmt_ok(asc, f)) {
+		if (asc->variant->fw_fronted && default_fourcc != V4L2_PIX_FMT_ABGR32)
+			f = asc_find_format(V4L2_PIX_FMT_NV12);
+		else
+			f = asc_find_format(default_fourcc);
+	}
 	if (asc->variant->fw_fronted) {
 		/* the builder's range: even sizes, 64 to 4096 */
 		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
@@ -742,7 +744,7 @@ static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
 		dst->width = ctx->dst_width_req ?: src->width;
 		dst->height = ctx->dst_height_req ?: src->height;
 	}
-	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -756,7 +758,7 @@ static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 
-	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 }
 
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -772,8 +774,10 @@ static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst);
+	spin_unlock(&ctx->sel_lock);
 	ctx->src = f->fmt.pix_mp;
 	ctx->dst = dst;
 	return 0;
@@ -787,27 +791,34 @@ static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	if (ret)
 		return ret;
 	ctx->dst_ycbcr_req = req.ycbcr_enc;
 	ctx->dst_quant_req = req.quantization;
 	ctx->dst_width_req = req.width;
 	ctx->dst_height_req = req.height;
+	spin_lock(&ctx->sel_lock);
 	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp);
+	spin_unlock(&ctx->sel_lock);
 	ctx->dst = f->fmt.pix_mp;
 	return 0;
 }
+
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose);
 
 /*
  * MSR23: crop on the OUTPUT queue is the part of the source read, compose on
  * the CAPTURE queue the part of the destination written. The engine leaves
  * the rest of the CAPTURE buffer as it is, so COMPOSE_PADDED is the compose
  * rectangle. Rectangles are even and at least 64 pixels, like the formats.
+ * Both may be updated between jobs while streaming; candidate rectangles are
+ * validated against the active formats and controls before taking effect.
  */
-static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 
 	if (!out && s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -816,7 +827,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_CROP:
 		if (!out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->crop;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
@@ -828,7 +841,9 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		if (out)
 			return -EINVAL;
+		spin_lock(&ctx->sel_lock);
 		s->r = ctx->compose;
+		spin_unlock(&ctx->sel_lock);
 		return 0;
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
 	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
@@ -840,20 +855,21 @@ static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	return -EINVAL;
 }
 
-static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+static int asc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
-	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
+	return asc_g_selection_ctx(asc_file_to_ctx(file), s);
+}
+
+static int asc_s_selection_ctx(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
 	bool out = s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	const struct v4l2_pix_format_mplane *pix = out ? &ctx->src : &ctx->dst;
 	struct v4l2_rect r;
-	bool le;
+	bool le, streaming;
 
 	if (out ? s->target != V4L2_SEL_TGT_CROP :
 		  (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || s->target != V4L2_SEL_TGT_COMPOSE))
 		return -EINVAL;
-	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
-	    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
-		return -EBUSY;
 	/* even: round outwards, or inwards when only V4L2_SEL_FLAG_LE is set */
 	le = (s->flags & (V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)) == V4L2_SEL_FLAG_LE;
 	r.width = clamp_t(u32, le ? ALIGN_DOWN(s->r.width, 2) : ALIGN(s->r.width, 2),
@@ -862,12 +878,29 @@ static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection 
 			   MSR23_MIN_SIZE, pix->height);
 	r.left = clamp_t(s32, le ? ALIGN(s->r.left, 2) : s->r.left & ~1, 0, pix->width - r.width);
 	r.top = clamp_t(s32, le ? ALIGN(s->r.top, 2) : s->r.top & ~1, 0, pix->height - r.height);
+	streaming = vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+	if (streaming) {
+		struct msr23_job job;
+		int ret;
+
+		ret = msr23_job_of_sel(ctx, &job, out ? &r : NULL, out ? NULL : &r);
+		if (ret)
+			return ret;
+	}
+	spin_lock(&ctx->sel_lock);
 	if (out)
 		ctx->crop = r;
 	else
 		ctx->compose = r;
+	spin_unlock(&ctx->sel_lock);
 	s->r = r;
 	return 0;
+}
+
+static int asc_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(asc_file_to_ctx(file), s);
 }
 
 static const struct v4l2_ioctl_ops asc_ioctl_ops = {
@@ -986,7 +1019,7 @@ static void asc_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 	}
 }
 
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job);
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job);
 
 static void asc_grab_ctrls(struct apple_scaler_ctx *ctx, bool grab)
 {
@@ -1131,14 +1164,15 @@ static int asc_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
 	ctx->src.width = 1920;
 	ctx->src.height = 1080;
 	ctx->src.pixelformat = V4L2_PIX_FMT_NV12M;
 	asc_fill(ctx->asc, &ctx->src, NULL, V4L2_PIX_FMT_NV12M);
 	ctx->dst.width = 1920;
 	ctx->dst.height = 1080;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
 	ctx->crop = asc_full_rect(&ctx->src);
 	ctx->compose = asc_full_rect(&ctx->dst);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -1486,6 +1520,12 @@ struct msr23 {
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
+	/* reusable per-job register image and high-water-mark NC spill buffer */
+	u32 *img;
+	dma_addr_t img_iova;
+	void *spill;
+	dma_addr_t spill_iova;
+	size_t spill_len;
 	/* saved copy when S1 uploaded from disk (re-uploaded on cold resume if SRAM clears) */
 	u8 *fw_data;
 	size_t fw_size;
@@ -1910,7 +1950,9 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
  * conversion the engine would do through R'G'B', which the builder does not
  * cover.
  */
-static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
+static int msr23_job_of_sel(struct apple_scaler_ctx *ctx, struct msr23_job *job,
+			    const struct v4l2_rect *crop,
+			    const struct v4l2_rect *compose)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
 	const struct asc_format *sf = asc_find_format(s->pixelformat);
@@ -1926,12 +1968,19 @@ static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *jo
 	msr23_pic(&job->dst, d);
 	job->enc = msr23_enc(y);
 	job->full = msr23_full(y);
-	job->crop = ctx->crop;
-	job->compose = ctx->compose;
+	spin_lock(&ctx->sel_lock);
+	job->crop = crop ? *crop : ctx->crop;
+	job->compose = compose ? *compose : ctx->compose;
+	spin_unlock(&ctx->sel_lock);
 	job->rotate = ctx->rotate;
 	job->hflip = ctx->hflip;
 	job->vflip = ctx->vflip;
 	return msr23_check(job);
+}
+
+static int msr23_job_of(struct apple_scaler_ctx *ctx, struct msr23_job *job)
+{
+	return msr23_job_of_sel(ctx, job, NULL, NULL);
 }
 
 static dma_addr_t msr23_plane(const struct v4l2_pix_format_mplane *pix, struct vb2_buffer *vb,
@@ -1960,6 +2009,21 @@ static u64 msr23_advance(u64 ptr, u32 n, u32 size)
 	return (ptr & BIT_ULL(31)) | idx;
 }
 
+static void msr23_free_job_bufs(void *data)
+{
+	struct msr23 *m = data;
+
+	if (m->spill) {
+		dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = NULL;
+		m->spill_len = 0;
+	}
+	if (m->img) {
+		dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+		m->img = NULL;
+	}
+}
+
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
 VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			       struct vb2_buffer *src, struct vb2_buffer *dst)
@@ -1970,8 +2034,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	struct msr23_job job;
 	struct msr23_built out;
 	dma_addr_t img_iova, spill_iova;
-	void *spill = NULL;
-	size_t spill_len = 0;
+	size_t spill_len;
 	u32 k, seq, err0, idx, nwords;
 	u64 wptr, sts;
 	int ret;
@@ -1986,24 +2049,50 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		dev_warn_ratelimited(m->dev, "MSR23 job %s: not supported\n", id);
 		return ret;
 	}
-	/* zeroed: the builder writes only the words a job sets */
-	img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &img_iova, GFP_KERNEL);
-	if (!img)
-		return -ENOMEM;
+	/* Reuse the coherent register image across jobs; zeroed so only set words remain. */
+	if (!m->img) {
+		m->img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &m->img_iova, GFP_KERNEL);
+		if (!m->img)
+			return -ENOMEM;
+		if (!msr23_in_window(m->img_iova, MSR23_IMG_LEN)) {
+			dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
+			m->img = NULL;
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: image buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+	} else {
+		memset(m->img, 0, MSR23_IMG_LEN);
+	}
+	img = m->img;
+	img_iova = m->img_iova;
 	ret = msr23_build(&job, img, &out);
 	if (ret)
-		goto out;
+		return ret;
 	spill_len = (size_t)(out.nc0 + out.nc1) * MSR23_NC_PAGE;
-	spill = dma_alloc_coherent(m->dev, spill_len, &spill_iova, GFP_KERNEL);
-	ret = -ENOMEM;
-	if (!spill)
-		goto out;
-	ret = -ERANGE;
-	if (!msr23_in_window(img_iova, MSR23_IMG_LEN) ||
-	    !msr23_in_window(spill_iova, spill_len) ||
-	    !msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
+	if (!m->spill || m->spill_len < spill_len) {
+		dma_addr_t new_iova;
+		void *new_spill;
+
+		new_spill = dma_alloc_coherent(m->dev, spill_len, &new_iova, GFP_KERNEL);
+		if (!new_spill)
+			return -ENOMEM;
+		if (!msr23_in_window(new_iova, spill_len)) {
+			dma_free_coherent(m->dev, spill_len, new_spill, new_iova);
+			dev_err_ratelimited(m->dev,
+					    "MSR23 job: spill buffer is outside the 1 << 40 window\n");
+			return -ERANGE;
+		}
+		if (m->spill)
+			dma_free_coherent(m->dev, m->spill_len, m->spill, m->spill_iova);
+		m->spill = new_spill;
+		m->spill_iova = new_iova;
+		m->spill_len = spill_len;
+	}
+	spill_iova = m->spill_iova;
+	if (!msr23_vb_in_window(src) || !msr23_vb_in_window(dst)) {
 		dev_err_ratelimited(m->dev, "MSR23 job: a buffer is outside the 1 << 40 window\n");
-		goto out;
+		return -ERANGE;
 	}
 
 	/* NC0 at the start of the spill buffer, NC1 after it */
@@ -2085,11 +2174,12 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		 * it until a resume restarts it.
 		 */
 		m->started = false;
-		img = NULL;
-		spill = NULL;
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
 		dev_err(m->dev,
 			"MSR23: job timed out; core out of service, job buffers kept (leaked) until reboot\n");
-		goto out;
+		return ret;
 	}
 	for (k = 0; k < MSR23_STS_ENTRY; k++)
 		st[k] = readl(w5 + MSR23_STS_BASE +
@@ -2098,8 +2188,9 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	writeq(m->sts_rptr, w4 + MSR23_Q_STS_READ);
 	if (m->dart && readl(m->dart + 0x100) != err0) {
 		dev_err(m->dev, "MSR23 job %s: DART error %#x\n", id, readl(m->dart + 0x100));
-		ret = -EIO;
-	} else if ((st[1] & 0xffffff00) != (seq << 8)) {
+		return -EIO;
+	}
+	if ((st[1] & 0xffffff00) != (seq << 8)) {
 		/*
 		 * The firmware is out of step: after a job it aborted, every later
 		 * status entry was the previous one or zeros and the outputs were
@@ -2112,10 +2203,12 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			id, st[0], st[1], st[2], st[3], seq);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		img = NULL;
-		spill = NULL;
-		ret = -EIO;
-	} else if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
+		m->img = NULL;
+		m->spill = NULL;
+		m->spill_len = 0;
+		return -EIO;
+	}
+	if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
 		/*
 		 * Every completed job ends 00140007 <seq> 00000200. A job the
 		 * engine aborted ended 0015000f <seq> 00001201, and the firmware
@@ -2126,17 +2219,11 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			id, seq, st[0], st[1], st[2], st[3]);
 		msr23_log_tail(m, "job");
 		m->started = false;
-		ret = -EIO;
-	} else {
-		dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
-			out.nc0, out.nc1);
+		return -EIO;
 	}
-out:
-	if (spill)
-		dma_free_coherent(m->dev, spill_len, spill, spill_iova);
-	if (img)
-		dma_free_coherent(m->dev, MSR23_IMG_LEN, img, img_iova);
-	return ret;
+	dev_dbg(m->dev, "MSR23 job %s seq %u done (NC %u + %u pages)\n", id, seq,
+		out.nc0, out.nc1);
+	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
@@ -2272,6 +2359,10 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	m->asc = asc;
 	asc->msr = m;
 	INIT_WORK(&m->work, msr23_work);
+	/* LIFO devm order: cancel work first, then free cached job DMA buffers. */
+	ret = devm_add_action_or_reset(dev, msr23_free_job_bufs, m);
+	if (ret)
+		return ret;
 	ret = devm_add_action_or_reset(dev, msr23_cancel_work, m);
 	if (ret)
 		return ret;
@@ -2782,18 +2873,33 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 	if (!ctx)
 		return NULL;
 	ctx->asc = asc;
+	spin_lock_init(&ctx->sel_lock);
 	ctx->fh.m2m_ctx = m2m_ctx;
 	ctx->src.width = 640;
 	ctx->src.height = 480;
-	ctx->src.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ARGB32);
+	ctx->src.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ABGR32);
 	ctx->dst.width = 640;
 	ctx->dst.height = 480;
-	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
-	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ABGR32;
+	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ABGR32);
+	ctx->crop = asc_full_rect(&ctx->src);
+	ctx->compose = asc_full_rect(&ctx->dst);
 	return ctx;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);
+
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_g_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_g_selection);
+
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s)
+{
+	return asc_s_selection_ctx(ctx, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_s_selection);
 
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type)
 {

@@ -9,6 +9,7 @@
  * off or the indicator can no longer be shown.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/capture_privacy.h>
 #include <linux/cleanup.h>
 #include <linux/device.h>
@@ -36,6 +37,7 @@ struct aop_vt_privacy {
 	struct work_struct notify_work;
 	bool active;
 	bool desktop;
+	bool cover_updated;
 	bool revoked;
 	bool closed;
 	bool sysfs_added;
@@ -100,6 +102,7 @@ static void vt_privacy_cover(void *data, enum capture_privacy_cover cover)
 	scoped_guard(spinlock_irqsave, &ctx->lock) {
 		changed = ctx->active && ctx->desktop != desktop;
 		ctx->desktop = desktop;
+		ctx->cover_updated = true;
 	}
 	if (changed)
 		schedule_work(&ctx->notify_work);
@@ -154,16 +157,41 @@ static ssize_t capture_active_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(capture_active);
 
-static void vt_set_state(struct aop_vt_privacy *ctx, bool active, bool desktop)
+static struct capture_privacy_handle *
+vt_cp_acquire(struct aop_vt_privacy *ctx)
+{
+	KUNIT_STATIC_STUB_REDIRECT(vt_cp_acquire, ctx);
+	return capture_privacy_acquire(ctx->dev, of_fwnode_handle(ctx->display),
+				       CAPTURE_PRIVACY_MIC_RAW,
+				       &vt_privacy_ops, ctx);
+}
+
+static void vt_cp_release(struct capture_privacy_handle *h)
+{
+	KUNIT_STATIC_STUB_REDIRECT(vt_cp_release, h);
+	capture_privacy_release(h);
+}
+
+static enum capture_privacy_cover vt_cp_cover(struct capture_privacy_handle *h)
+{
+	KUNIT_STATIC_STUB_REDIRECT(vt_cp_cover, h);
+	return capture_privacy_cover(h);
+}
+
+static void vt_set_state(struct aop_vt_privacy *ctx, bool active, bool desktop,
+			 bool preserve_cover)
 {
 	bool active_changed, owner_changed;
 
 	scoped_guard(spinlock_irqsave, &ctx->lock) {
+		bool next_desktop = (preserve_cover && ctx->cover_updated) ?
+			ctx->desktop : desktop;
+
 		active_changed = ctx->active != active;
 		owner_changed = ctx->display &&
-			((ctx->active && ctx->desktop) != (active && desktop));
+			((ctx->active && ctx->desktop) != (active && next_desktop));
 		ctx->active = active;
-		ctx->desktop = desktop;
+		ctx->desktop = next_desktop;
 	}
 	if (owner_changed)
 		sysfs_notify(&ctx->dev->kobj, NULL, "capture_privacy_indicator");
@@ -220,12 +248,12 @@ void apple_aop_vt_privacy_shutdown(void *p)
 	scoped_guard(mutex, &ctx->op_lock) {
 		ctx->closed = true;
 		if (ctx->h) {
-			capture_privacy_release(ctx->h);
+			vt_cp_release(ctx->h);
 			ctx->h = NULL;
 		}
 		WRITE_ONCE(ctx->revoked, false);
 	}
-	vt_set_state(ctx, false, false);
+	vt_set_state(ctx, false, false, false);
 	cancel_work_sync(&ctx->notify_work);
 	if (ctx->sysfs_added) {
 		device_remove_file(ctx->dev, &dev_attr_capture_active);
@@ -265,26 +293,37 @@ int apple_aop_vt_privacy_acquire(void *p)
 	if (ctx->h) {
 		if (!READ_ONCE(ctx->revoked))
 			return 0;
-		capture_privacy_release(ctx->h);
+		vt_cp_release(ctx->h);
 		ctx->h = NULL;
-		WRITE_ONCE(ctx->revoked, false);
 	}
 
 	if (!ctx->display) {
-		vt_set_state(ctx, true, false);
+		WRITE_ONCE(ctx->revoked, false);
+		vt_set_state(ctx, true, false, false);
 		return 0;
 	}
 
-	h = capture_privacy_acquire(ctx->dev, of_fwnode_handle(ctx->display),
-				    CAPTURE_PRIVACY_MIC_RAW, &vt_privacy_ops,
-				    ctx);
+	/*
+	 * Clear revoked and cover_updated before acquiring the new handle so
+	 * callbacks arriving once capture_privacy_acquire() unlocks panel->ctl
+	 * are never clobbered.
+	 */
+	WRITE_ONCE(ctx->revoked, false);
+	scoped_guard(spinlock_irqsave, &ctx->lock)
+		ctx->cover_updated = false;
+
+	h = vt_cp_acquire(ctx);
 	if (IS_ERR(h))
 		return PTR_ERR(h);
 
+	if (READ_ONCE(ctx->revoked)) {
+		vt_cp_release(h);
+		return -EPIPE;
+	}
+
 	ctx->h = h;
-	WRITE_ONCE(ctx->revoked, false);
-	desktop = capture_privacy_cover(h) != CAPTURE_PRIVACY_COVER_KERNEL;
-	vt_set_state(ctx, true, desktop);
+	desktop = vt_cp_cover(h) != CAPTURE_PRIVACY_COVER_KERNEL;
+	vt_set_state(ctx, true, desktop, true);
 	return 0;
 }
 
@@ -297,9 +336,159 @@ void apple_aop_vt_privacy_release(void *p)
 
 	guard(mutex)(&ctx->op_lock);
 	if (ctx->h) {
-		capture_privacy_release(ctx->h);
+		vt_cp_release(ctx->h);
 		ctx->h = NULL;
 	}
 	WRITE_ONCE(ctx->revoked, false);
-	vt_set_state(ctx, false, false);
+	vt_set_state(ctx, false, false, false);
 }
+
+#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct vt_privacy_test_state {
+	struct aop_vt_privacy *ctx;
+	struct capture_privacy_handle *next_handle;
+	enum capture_privacy_cover initial_cover;
+	bool revoke_during_acquire;
+	bool cover_race_to_desktop;
+	unsigned int acquire_calls;
+	unsigned int release_calls;
+	unsigned int revoke_cb_calls;
+};
+
+static void vt_privacy_test_revoke_cb(void *data)
+{
+	struct vt_privacy_test_state *st = data;
+
+	st->revoke_cb_calls++;
+}
+
+static struct capture_privacy_handle *
+vt_privacy_test_stub_acquire(struct aop_vt_privacy *ctx)
+{
+	struct vt_privacy_test_state *st = kunit_get_current_test()->priv;
+	struct capture_privacy_handle *h = st->next_handle;
+
+	st->acquire_calls++;
+	if (st->revoke_during_acquire)
+		vt_privacy_revoke(ctx);
+	return h;
+}
+
+static void vt_privacy_test_stub_release(struct capture_privacy_handle *h)
+{
+	struct vt_privacy_test_state *st = kunit_get_current_test()->priv;
+
+	st->release_calls++;
+}
+
+static enum capture_privacy_cover
+vt_privacy_test_stub_cover(struct capture_privacy_handle *h)
+{
+	struct vt_privacy_test_state *st = kunit_get_current_test()->priv;
+	enum capture_privacy_cover cover = st->initial_cover;
+
+	if (st->cover_race_to_desktop)
+		vt_privacy_cover(st->ctx, CAPTURE_PRIVACY_COVER_DESKTOP);
+	return cover;
+}
+
+static struct aop_vt_privacy *
+vt_privacy_test_alloc(struct kunit *test, struct vt_privacy_test_state *st)
+{
+	struct device *dev;
+	struct device_node *fake_np;
+	struct aop_vt_privacy *ctx;
+
+	dev = kunit_device_register(test, "aop-vt-privacy-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	fake_np = kunit_kzalloc(test, sizeof(*fake_np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_np);
+
+	ctx = apple_aop_vt_privacy_init(dev, vt_privacy_test_revoke_cb, st);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->display = fake_np;
+	st->ctx = ctx;
+
+	test->priv = st;
+	kunit_activate_static_stub(test, vt_cp_acquire,
+				   vt_privacy_test_stub_acquire);
+	kunit_activate_static_stub(test, vt_cp_release,
+				   vt_privacy_test_stub_release);
+	kunit_activate_static_stub(test, vt_cp_cover,
+				   vt_privacy_test_stub_cover);
+	return ctx;
+}
+
+static void vt_privacy_test_cleanup(struct aop_vt_privacy *ctx)
+{
+	/* Avoid of_node_put() on the KUnit-allocated dummy device_node. */
+	ctx->display = NULL;
+	apple_aop_vt_privacy_exit(ctx);
+}
+
+static void vt_privacy_test_revoke_during_acquire(struct kunit *test)
+{
+	struct vt_privacy_test_state st = {
+		.next_handle = (struct capture_privacy_handle *)0x1234,
+		.initial_cover = CAPTURE_PRIVACY_COVER_KERNEL,
+		.revoke_during_acquire = true,
+	};
+	struct aop_vt_privacy *ctx = vt_privacy_test_alloc(test, &st);
+
+	KUNIT_EXPECT_EQ(test, apple_aop_vt_privacy_acquire(ctx), -EPIPE);
+	KUNIT_EXPECT_EQ(test, st.acquire_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.release_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st.revoke_cb_calls, 1U);
+	KUNIT_EXPECT_NULL(test, ctx->h);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->revoked));
+	KUNIT_EXPECT_FALSE(test, ctx->active);
+
+	vt_privacy_test_cleanup(ctx);
+}
+
+static void vt_privacy_test_cover_race_preserves_latest(struct kunit *test)
+{
+	struct vt_privacy_test_state st = {
+		.next_handle = (struct capture_privacy_handle *)0x2345,
+		.initial_cover = CAPTURE_PRIVACY_COVER_KERNEL,
+		.cover_race_to_desktop = true,
+	};
+	struct aop_vt_privacy *ctx = vt_privacy_test_alloc(test, &st);
+
+	KUNIT_ASSERT_EQ(test, apple_aop_vt_privacy_acquire(ctx), 0);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->h, st.next_handle);
+	KUNIT_EXPECT_TRUE(test, ctx->active);
+	KUNIT_EXPECT_TRUE(test, ctx->desktop);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->revoked));
+
+	/* Re-acquiring after a later revoke replaces the stale handle cleanly. */
+	vt_privacy_revoke(ctx);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->revoked));
+	st.next_handle = (struct capture_privacy_handle *)0x3456;
+	st.cover_race_to_desktop = false;
+	KUNIT_ASSERT_EQ(test, apple_aop_vt_privacy_acquire(ctx), 0);
+	KUNIT_EXPECT_EQ(test, st.release_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->h, st.next_handle);
+	KUNIT_EXPECT_FALSE(test, ctx->desktop);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->revoked));
+
+	vt_privacy_test_cleanup(ctx);
+	KUNIT_EXPECT_EQ(test, st.release_calls, 2U);
+}
+
+static struct kunit_case vt_privacy_test_cases[] = {
+	KUNIT_CASE(vt_privacy_test_revoke_during_acquire),
+	KUNIT_CASE(vt_privacy_test_cover_race_preserves_latest),
+	{}
+};
+
+static struct kunit_suite vt_privacy_test_suite = {
+	.name = "apple-aop-vt-privacy",
+	.test_cases = vt_privacy_test_cases,
+};
+
+kunit_test_suite(vt_privacy_test_suite);
+#endif

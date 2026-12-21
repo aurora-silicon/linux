@@ -117,8 +117,14 @@ pub(crate) struct Config {
     /// 4-KiB pages of a VM's shared compute UMA pool, in whole 2-MiB rows
     /// ([`sizes::BASE_COMPUTE_SEEDS`], or [`sizes::T6031_COMPUTE_SEEDS`] on four clusters).
     pub(crate) compute_seeds: u32,
+    /// 4-KiB pages of a VM's base render UMA pools, in whole 2-MiB rows
+    /// ([`sizes::BASE_RENDER_SEEDS`], or [`sizes::T6031_RENDER_SEEDS`] on T6031).
+    pub(crate) render_seeds: u32,
     /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
+    /// Default multi-cluster vertex-clustering mode when `g16_vertex_clustering` is `-1` (auto):
+    /// `0` = off, `1` = 32x32 1x utiles. Still overridable by the module parameter.
+    pub(crate) default_vertex_clustering: u32,
 }
 
 /// SRAM in the "sgx" window that `.prepare` saves with the firmware running and the
@@ -165,6 +171,17 @@ impl Config {
             && matches!(abi, FwAbi::V26B123G15S | FwAbi::V26B123G15C)
             && cluster_meta_capacity(self.num_clusters) > 0
     }
+
+    /// Effective vertex-clustering mode: negative parameter values (`-1`, default) select this
+    /// GPU's qualified default (`default_vertex_clustering`), while non-negative values override
+    /// it at boot or runtime.
+    pub(crate) const fn vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            self.default_vertex_clustering
+        } else {
+            param as u32
+        }
+    }
 }
 
 /// Per-pass clustering metadata buffer capacity (bytes) for a multi-cluster GPU, or zero when
@@ -181,8 +198,15 @@ const _: () = {
     let configs = [&t8132::CONFIG, &t6030::CONFIG, &t6031::CONFIG, &t8122::CONFIG];
     let mut i = 0;
     while i < configs.len() {
-        let pipes = configs[i].vm_compute_pipes;
+        let cfg = configs[i];
+        let pipes = cfg.vm_compute_pipes;
         assert!(pipes >= 1 && pipes <= sizes::MAX_VM_COMPUTE_PIPES);
+        assert!(cfg.render_seeds >= sizes::BASE_RENDER_SEEDS);
+        assert!(cfg.render_seeds % 512 == 0);
+        if cfg.render_seeds > sizes::BASE_RENDER_SEEDS {
+            assert!(!cfg.supports_render_scs);
+            assert!(!cfg.wide_render_scs());
+        }
         i += 1;
     }
     assert!(t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
@@ -192,6 +216,12 @@ const _: () = {
     assert!(!t8122::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
     assert!(!t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
     assert!(!t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(t6030::CONFIG.vertex_clustering_mode(-1) == 1);
+    assert!(t6030::CONFIG.vertex_clustering_mode(0) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(1) == 1);
+    assert!(t8132::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t8122::CONFIG.vertex_clustering_mode(-1) == 0);
 };
 
 /// The J713/J773g T8132 configuration. Hardware admission also checks the exact TEXT image.
@@ -354,7 +384,9 @@ pub(crate) mod t8132 {
         // 0..28 KiB of shared memory.
         max_mesh_workgroups: 128,
         compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 0,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -552,9 +584,11 @@ pub(crate) mod t6030 {
         // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
         max_mesh_workgroups: 128,
         compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
         // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 1,
     };
 
     pub(crate) const LAYOUT: FwLayout = FwLayout {
@@ -703,14 +737,28 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         render_beside_long_compute: true,
-        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
+        // Multi-cluster G15 26B123 shares T6030's compute pipe scheduler: while one VM has
+        // compute on two pipes at once, a pipe stops completing and the firmware recovers the
+        // GPU about half a second later (linux#5416). Keep each VM on one compute pipe as on
+        // T6030; compute of different VMs still runs side by side on their own pipes.
+        vm_compute_pipes: 1,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
         // On J516c (26B123), commands of four or more unbarriered dispatches stall from the
         // second submission with a 32 MiB pool; builds with 128 MiB pools ran them.
         compute_seeds: super::sizes::T6031_COMPUTE_SEEDS,
+        // Measured on J516c (T6031 / G15C B2, firmware 26B123): clustered vertex tiling faults
+        // pair-0 TA (event 0x70) immediately at 8192 active seeds (32 MiB), while 32768 active
+        // seeds (128 MiB, placed in the standard render SCS windows) runs 60 s of vkmark vertex
+        // cleanly at 10219 fps with 0 faults, matching the 128 MiB compute UMA pool.
+        render_seeds: super::sizes::T6031_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        // Measured on J516c (T6031 / G15C B2, firmware 26B123): clustered vertex tiling hangs
+        // pair-0 TA in <3 s under vkmark --winsys headless, while clustering off passes all 12
+        // scenes cleanly for 120 s (score 9677, 0 errors). Keep off by default until 4-cluster
+        // tiling is fixed; still overridable via g16_vertex_clustering=1..3.
+        default_vertex_clustering: 0,
     };
 
     /// 26B123 G15C: G15S's segments, start and host block with its own InitData.
@@ -863,7 +911,9 @@ pub(crate) mod t8122 {
         // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
         max_mesh_workgroups: 128,
         compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        default_vertex_clustering: 0,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
@@ -1747,6 +1797,9 @@ pub(crate) mod sizes {
     /// Pages of a shared compute UMA pool: 32 MiB, and 128 MiB on the T6031.
     pub(crate) const BASE_COMPUTE_SEEDS: u32 = 8192;
     pub(crate) const T6031_COMPUTE_SEEDS: u32 = 32768;
+    /// Pages of a VM's base render UMA pools: 32 MiB, and 128 MiB on the T6031.
+    pub(crate) const BASE_RENDER_SEEDS: u32 = 8192;
+    pub(crate) const T6031_RENDER_SEEDS: u32 = 32768;
     /// Client VA windows of a VM's shared compute UMA pools of `seeds` pages, each used once:
     /// a quarantine moves the VM to the next.
     pub(crate) const fn compute_uma_windows(seeds: u32) -> usize {
@@ -1877,4 +1930,42 @@ pub(crate) mod tuning {
     pub(crate) const EARLY_WAKE: bool = true;
     /// Scheduler timeout per job, ms; the engine's deadlines own failure (always "no hang").
     pub(crate) const SCHED_TIMEOUT_MS: u32 = 3000;
+}
+
+#[cfg(CONFIG_KUNIT)]
+#[kernel::macros::kunit_tests(asahi_g16_hw_render_uma)]
+mod hw_render_uma_tests {
+    use super::*;
+    use crate::g16::{pools::base_render_placement, slots::Placement};
+
+    #[test]
+    fn t6031_uses_128m_render_uma_in_scs_windows_others_unchanged() {
+        assert_eq!(t6031::CONFIG.render_seeds, sizes::T6031_RENDER_SEEDS);
+        assert!(!t6031::CONFIG.supports_render_scs);
+        assert!(!t6031::CONFIG.wide_render_scs());
+        assert_eq!(
+            base_render_placement(
+                t6031::CONFIG.render_seeds,
+                t6031::CONFIG.supports_render_scs,
+                t6031::CONFIG.wide_render_scs(),
+            ),
+            Ok(Placement::Scs {
+                seeds: sizes::T6031_RENDER_SEEDS,
+            })
+        );
+        // Keep the #6733 default-off stopgap until full qualification completes.
+        assert_eq!(t6031::CONFIG.default_vertex_clustering, 0);
+
+        for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
+            assert_eq!(cfg.render_seeds, sizes::BASE_RENDER_SEEDS);
+            assert_eq!(
+                base_render_placement(
+                    cfg.render_seeds,
+                    cfg.supports_render_scs,
+                    cfg.wide_render_scs(),
+                ),
+                Ok(Placement::Base)
+            );
+        }
+    }
 }

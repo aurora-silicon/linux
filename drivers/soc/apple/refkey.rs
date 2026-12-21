@@ -848,14 +848,20 @@ impl SepData {
                 );
                 return Err(EIO);
             };
-            let unlocked = crate::xart_guard::policy_window(|| match self.profile.key_store {
+            let unlock = || match self.profile.key_store {
                 profile::KeyStore::Variant5 => {
                     self.sks_unlock_variant5(handle, stored.secret(), c"attest unlock")
                 }
                 profile::KeyStore::Sepos13 { .. } => {
                     self.sks_prepare_identity_refkey(handle, stored.secret())
                 }
-            });
+            };
+            // As in refkey_unseal_cached, reserve the policy window for real root.
+            let unlocked = if self.keystore_only.load(Relaxed) {
+                unlock()
+            } else {
+                crate::xart_guard::policy_window(unlock)
+            };
             let result = if unlocked {
                 self.sks_readonly_blob_op(
                     handle, "machine attest", ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED, &der,

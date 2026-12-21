@@ -1331,6 +1331,8 @@ int iomfb_h17p_deliver_swap_complete(struct apple_dcp *dcp, u32 swap_id)
 	if (!resp)
 		return -ENOMEM;
 	resp->swap_id = swap_id;
+	/* Displayed */
+	resp->unkbool = true;
 	cb_handlers[590](dcp, 590, NULL, resp);
 	kfree(resp);
 	return 0;

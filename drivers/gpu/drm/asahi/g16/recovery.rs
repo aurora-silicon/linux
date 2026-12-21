@@ -15,7 +15,7 @@ use kernel::{
     bindings, device,
     prelude::*,
     sync::Arc,
-    time::{ClockSource, Monotonic},
+    time::{ClockId, Monotonic},
 };
 
 use crate::g17::status::VmStatus;
@@ -31,7 +31,7 @@ const FLOOR_SELECTOR: u32 = 100;
 
 /// Monotonic time, ns.
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 fn poll_sleep() {

@@ -369,6 +369,7 @@ def main():
         'static void apple_clpc_ane_cluster(',
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
+        'static bool apple_clpc_adapter_limited(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
         'static void apple_clpc_cluster_step(',
@@ -459,6 +460,7 @@ struct apple_clpc_cluster {
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
+ unsigned int adapter_khz;
 };
 // cpufreq QoS stand-ins: one policy, the last requested minimum is recorded.
 #define FREQ_QOS_MIN 1
@@ -516,6 +518,7 @@ struct apple_clpc {
  bool has_all_core;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ unsigned int adapter_gpu_cap_mw;
  void *smc_np;
  unsigned int nr_energy_regs;
  atomic_t idle_armed;
@@ -1092,7 +1095,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
- assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
+ assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
