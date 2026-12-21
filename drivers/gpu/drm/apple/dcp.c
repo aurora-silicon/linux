@@ -11547,7 +11547,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.adopt_live_session = false;
 		dcp->hw.no_ext_idle = true;
 		ret = dcp_ext272_init_native(dcp);
-		if (ret)
+		if (ret == -EOPNOTSUPP)
+			dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+		else if (ret)
 			return ret;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
