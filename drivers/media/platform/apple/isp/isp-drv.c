@@ -1728,6 +1728,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.desk_view = true,
+	.tile_gdc = true,
 	.fps60 = true,
 };
 
@@ -1780,6 +1781,7 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T8140,
 	.meta_exposure = true,
+	.desk_view = true,
 	.fps60 = true,
 
 	.fw_iova_mask = GENMASK_ULL(35, 0),
