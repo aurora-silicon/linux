@@ -16418,6 +16418,62 @@ mod tests {
         );
         check_words!(rd64, &cd; 0xfac => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
         eqs!(cd[0xfb4] => 1, rd64(&cd, 0xfb5) => 0);
+
+        /* HAL400 compute ray-query SCS encoding + UMA pool planning. */
+        let rq_layout = 0x0080_0000_4001_00e8u64;
+        let rq_scratch = ok!(rt::Gen2Scratch::new(rq_layout));
+        eqs!(rt::Gen2Scratch::NONE.levels() => 0, rq_scratch.levels() => 1);
+        let rq_tables = ok!(rt::Tables::new(&uapi::drm_aurora_ray_query {
+            intersection_pool: 0x10_0000_0000,
+            intersection_pool_bytes: 0x4000,
+            intersection_first: 1,
+            intersection_count: 127,
+            intersection_default_program: 0x10_0001_0040,
+            intersection_default_control: 0x0000_0160_0000_0000,
+            ..Default::default()
+        }));
+        let mut cd_rt = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs_rt = cmd::SksmComputeArgs {
+            ray: rt::ComputeRay { tables: rq_tables, gen2: rq_scratch, auxiliary: 12, ..Default::default() },
+            ..cargs
+        };
+        let ckpt_rt = cmd::encode_sksm_compute_m5_for(&mut cd_rt, &cargs_rt, true, 6);
+        let n_rt = rd16(&cd_rt, 0x748) as usize;
+        eqs!(
+            ckpt_rt => 38,
+            rd16(&cd_rt, 0x018) => 38,
+            rd16(&cd_rt, 0x01a) => 40,
+            reg_val(&cd_rt, 0x40, n_rt, 0x81e9) => Some(1),
+            reg_val(&cd_rt, 0x40, n_rt, 0x81e1) => Some(1),
+            reg_val(&cd_rt, 0x40, n_rt, 0x101d1)
+                => Some((rq_scratch.size_word() & 0xffff_ffff_c00f_ffff) | (12u64 << 20)),
+            reg_val(&cd_rt, 0x40, n_rt, 0x1a0d9) => Some(rq_scratch.stack_word() & 0xffff_fff8),
+            reg_val(&cd_rt, 0x40, n_rt, 0x1a109) => Some(2),
+            reg_val(&cd_rt, 0x40, n_rt, 0x107a1) => Some(rq_scratch.window_word()),
+        );
+        check_words!(rd64, &cd_rt; 0x1006 => rq_scratch.window_word());
+
+        let base_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2, flags: 1, registers_16: 64, local_size: [32, 1, 1],
+            ..Default::default()
+        };
+        let mut rt_plan = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        let base_blocks = rt_plan.geometry.blocks;
+        ok!(hal400::add_compute_scs_to_plan(&mut rt_plan, 0, 0, 12, 22));
+        eqs!(rt_plan.geometry.blocks => base_blocks);
+        ok!(hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 12, 12, 22));
+        checks!(
+            rt_plan.geometry.blocks > base_blocks,
+            rt_plan.minimum_bytes >= u64::from(rq_scratch.pages()) * 4096 * 12,
+            hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 0x400, 12, 22).is_err(),
+            hal400::add_compute_scs_to_plan(&mut rt_plan, rq_scratch.pages(), 12, 0, 22).is_err(),
+        );
+        let mut scs_3840 = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        ok!(hal400::add_compute_scs_to_plan(&mut scs_3840, 3840, 12, 12, 22));
+        let mut scs_3841 = ok!(hal400::plan_compute_uapi(&base_res, 12, 22));
+        eqs!(
+            hal400::add_compute_scs_to_plan(&mut scs_3841, 3841, 12, 12, 22).err() => Some(EINVAL),
+        );
         let mut ke = [0u8; 0x200];
         cmd::encode_sksm_kick_entry_g18(
             &mut ke, 11, 2, 2, 1, &[], 0xffff_fc20_0010_0000, 0x80_0404_0000,
