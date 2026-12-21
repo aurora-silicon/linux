@@ -4119,7 +4119,7 @@ static void __init gate_j713_dcpext_routes(void)
 		gate_cs_free(cs);
 }
 
-static bool __init gate_t8132_v27_memory(struct device_node *dcp)
+static bool __init gate_t8132_pipe_memory(struct device_node *dcp)
 {
 	struct device_node *region;
 	int i, n;
@@ -4243,7 +4243,8 @@ static int __init gate_t8132_v27_display_iommus(struct of_changeset *cs,
  * its PIODMA and routes become usable only with the scanout domain.
  */
 static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *dcp,
-				  struct device_node **scanout, bool typec, const char **reason)
+				  struct device_node **scanout, bool typec, bool retained,
+				  const char **reason)
 {
 	enum { FW_DART, DISP_DART, MBOX, PHY, PIODMA, DCP, NR_NODES };
 	static const char *const missing_reasons[NR_NODES] = {
@@ -4261,11 +4262,11 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 	bool fixed_phy = !typec || phy >= 0;
 	int i, j, ret = -ENODEV;
 
-	if (!gate_t8132_v27_memory(dcp)) {
+	if (!gate_t8132_pipe_memory(dcp)) {
 		*reason = "no firmware memory";
 		return -ENODEV;
 	}
-	if (!of_property_present(dcp, "apple,clock-ids")) {
+	if (!retained && !of_property_present(dcp, "apple,clock-ids")) {
 		*reason = "no firmware clocks";
 		return -ENODEV;
 	}
@@ -4358,14 +4359,17 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		bool typec = gate_has_typec_routes(dcp);
 		bool fixed_phy = of_property_match_string(dcp, "phy-names", "dp-phy") >= 0;
 		bool enable_typec = typec && typec_driver;
+		bool retained = legacy && fixed_phy && typec_driver &&
+				!of_device_is_available(dcp) && apple_t8132_dcpext_m4_ready(dcp);
 		struct device_node *dart = NULL;
 		const char *reason = NULL;
+		bool clocked = apple_t8132_dcpext_v27_2(dcp) &&
+			       (!typec || fixed_phy || typec_driver) &&
+			       (!legacy || (typec && of_device_is_available(dcp)));
 
-		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) ||
-		    (typec && !fixed_phy && !typec_driver) ||
-		    (legacy && (!typec || !of_device_is_available(dcp))))
+		if (!modeset || (!retained && !clocked))
 			continue;
-		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, &reason);
+		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, retained, &reason);
 		if (ret == -ENODEV) {
 			pr_info("apple-t8132-display: incomplete handoff for %pOF (%s)\n",
 				dcp, reason ? reason : "unknown");

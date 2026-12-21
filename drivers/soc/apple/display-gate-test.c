@@ -2197,6 +2197,43 @@ static void __init gate_t8132_hybrid_no_typec_driver(struct kunit *test)
 	gt_t8132_check(test, M4_HYBRID | M4_EXT0 | M4_EXT1, false);
 }
 
+static void __init gt_t8132_retained_hybrid(struct kunit *test, bool ready)
+{
+	static const u32 compat[] = { 26, 6, 2 };
+	struct gate_test *t = test->priv;
+	struct device_node *display = gt_node(test, M4_TEST "display");
+	struct device_node *panel = gt_node(test, M4_TEST "panel");
+	struct of_changeset cs;
+
+	gt_remove(test, M4_TEST "hybrid", "apple,clock-ids");
+	gt_set_dcp_fw(test, M4_TEST "hybrid", APPLE_T8132_DCP_26B123_UUID, compat);
+	if (ready)
+		gt_add_u32(test, M4_TEST "hybrid", "apple,t8132-dcpext-firmware-ready", 1);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+
+	of_changeset_init(&cs);
+	KUNIT_ASSERT_EQ(test, gate_t8132_prepare(&cs, display, panel, true, true, true), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid"), ready);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid/piodma"), ready);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "hybrid/typec-routes/route"), ready);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, M4_TEST "fixed-phy"), ready);
+	KUNIT_EXPECT_EQ(test, of_count_phandle_with_args(display, "iommus", "#iommu-cells"),
+			ready ? 2 : 1);
+	of_changeset_revert(&cs);
+	of_changeset_destroy(&cs);
+}
+
+static void __init gate_t8132_retained_hybrid_ready(struct kunit *test)
+{
+	gt_t8132_retained_hybrid(test, true);
+}
+
+static void __init gate_t8132_retained_hybrid_unready(struct kunit *test)
+{
+	gt_t8132_retained_hybrid(test, false);
+}
+
 static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_usbc_only),
 	KUNIT_CASE(gate_t8132_headless),
@@ -2208,6 +2245,8 @@ static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_no_typec_driver),
 	KUNIT_CASE(gate_t8132_26b131_panel_and_two_usbc),
 	KUNIT_CASE(gate_t8132_hybrid_and_usbc),
+	KUNIT_CASE(gate_t8132_retained_hybrid_ready),
+	KUNIT_CASE(gate_t8132_retained_hybrid_unready),
 	KUNIT_CASE(gate_t8132_hybrid_no_typec_driver),
 	{}
 };
