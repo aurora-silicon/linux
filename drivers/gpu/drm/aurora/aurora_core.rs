@@ -16252,4 +16252,107 @@ mod tests {
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
         );
     }
+
+    #[test]
+    fn test_hal400_compute_pool_scrub_rebuilds_uma_block_list() {
+        for (uscs, qid, want_list_off) in [(12u32, 34u32, 0x102_4000usize), (20, 35, 0x104_4000)] {
+            let plan = ok!(hal400::UmaPlan::for_uscs(uscs));
+            eqs!(plan.block_list_off => want_list_off);
+            let lay = ok!(queue::SksmComputeLayout::new_for_spec(true, false, true, 2, uscs, qid));
+            let pool = lay.pool();
+            let (pool_gva, pool_bytes) = lay.range(queue::CompObj::Pool);
+            eqs!(
+                pool.table_bytes => plan.table_bytes,
+                pool.blocks => hal400::DEFAULT_COMPUTE_BLOCKS,
+                pool.blk_bytes => hal400::UMA_BLOCK_BYTES,
+                pool_bytes => pool.total as u64,
+            );
+            let mem = ok!(kernel::sync::Arc::new(
+                ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), pool.total)),
+                GFP_KERNEL,
+            ));
+            checks!(pool.seed_tables(&mem).is_ok());
+
+            let p = ok!(mem.cpu());
+            // SAFETY: `mem` is mapped whole at `p` for `pool.total` bytes while alive.
+            let rd_u32 = |off: usize| unsafe {
+                u32::from_le(core::ptr::read_volatile(p.add(off).cast::<u32>()))
+            };
+            // SAFETY: `mem` is mapped whole at `p` for `pool.total` bytes while alive.
+            let rd_u64 = |off: usize| unsafe {
+                u64::from_le(core::ptr::read_volatile(p.add(off).cast::<u64>()))
+            };
+
+            /* Dirty directory, M5-layout table offsets, UMA block list, and block data. */
+            let dirty = [0x5au8; 64];
+            for off in [
+                0,
+                plan.dir_gpu_off as usize,
+                0x20_0000,
+                0x80_0000,
+                want_list_off,
+                plan.table_bytes,
+                pool.total - 64,
+            ] {
+                checks!(mem.write(off, &dirty).is_ok());
+            }
+
+            let mut scrub = queue::BulkScrub::default();
+            scrub.mapped();
+            checks!(!scrub.usable(), scrub.pending());
+            let job = ok!(queue::BulkScrubJob::begin_compute(&mut scrub, mem.clone(), &lay));
+            checks!(!scrub.usable(), !scrub.pending(), job.run().is_ok());
+            scrub.finish(job.gen(), true);
+            checks!(scrub.usable());
+
+            /* Directory and M5 freelist offsets must remain zeroed (no M5 table rebuilt). */
+            for off in [
+                0,
+                8,
+                plan.dir_gpu_off as usize,
+                0x20_0000,
+                0x20_0040,
+                0x80_0000,
+                0x80_0040,
+                plan.dir_bytes as usize,
+                plan.table_bytes,
+                pool.total - 8,
+            ] {
+                eqs!(rd_u64(off) => 0);
+            }
+
+            /* Rebuilt HAL400 UMA block list at `block_list_off` must match every seeded slot. */
+            let blocks_gva = pool_gva + plan.table_bytes as u64;
+            for blk in 0..pool.blocks {
+                let va = blocks_gva + (blk as u64) * (hal400::UMA_BLOCK_BYTES as u64);
+                let want = ok!(hal400::encode_uma_block_slot(va, 0));
+                eqs!(rd_u32(want_list_off + blk * 4) => want);
+            }
+            eqs!(rd_u32(want_list_off + pool.blocks * 4) => 0);
+        }
+
+        /* Non-HAL400 M5 compute layout still rebuilds its M5 tables via the same scrub path. */
+        let m5_lay = ok!(queue::SksmComputeLayout::new_for_spec(true, false, false, 2, 20, 34));
+        let m5_pool = m5_lay.pool();
+        let m5_mem = ok!(kernel::sync::Arc::new(
+            ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), m5_pool.total)),
+            GFP_KERNEL,
+        ));
+        let mut scrub = queue::BulkScrub::default();
+        scrub.mapped();
+        let job = ok!(queue::BulkScrubJob::begin_compute(&mut scrub, m5_mem.clone(), &m5_lay));
+        checks!(job.run().is_ok());
+        scrub.finish(job.gen(), true);
+        checks!(scrub.usable());
+        let p = ok!(m5_mem.cpu());
+        // SAFETY: `m5_mem` is mapped whole at `p` for `m5_pool.total` bytes while alive.
+        let rd_u64 = |off: usize| unsafe {
+            u64::from_le(core::ptr::read_volatile(p.add(off).cast::<u64>()))
+        };
+        for (off, len) in m5_pool.table_spans() {
+            if len >= 8 {
+                eqs!(rd_u64(off) => m5_pool.table_qword(off / 8));
+            }
+        }
+    }
 }

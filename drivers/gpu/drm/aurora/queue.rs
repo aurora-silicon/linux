@@ -1526,6 +1526,7 @@ pub(crate) enum PoolWait<F> {
     Retire(F),
 }
 
+#[cfg(CONFIG_KUNIT)]
 pub(crate) const fn needs_sksm_pool_retire(is_classic: bool, covers: bool) -> bool {
     !is_classic && !covers
 }
@@ -1535,6 +1536,50 @@ pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
         (true, _) => PoolWait::KeepForWorker,
         (false, Some(f)) => PoolWait::Retire(f),
         (false, None) => PoolWait::Grow,
+    }
+}
+
+pub(crate) fn compute_pool_covers(
+    is_hal400: bool,
+    pool_blocks: usize,
+    g18_hwm: Option<hal400::ComputePoolHwm>,
+    cmd: &DecodedCmd,
+    need: usize,
+) -> bool {
+    if is_hal400 && cmd.has_resources {
+        let req = cmd.compute_plan.g18_hwm();
+        g18_hwm.is_some_and(|cur| cur.covers(&req) && pool_blocks >= cur.blocks)
+    } else {
+        pool_blocks >= need
+    }
+}
+
+/// Whether a compute dispatch must wait for its stamp slot to drain before growing or
+/// reconfiguring an SKSM compute pool. Classic queues have no SKSM compute graph or
+/// dynamic compute pool, so they never block on `KeepReason::Pool`.
+pub(crate) fn compute_pool_retire<F>(
+    spec: &ChipSpec,
+    need: impl FnOnce() -> Result<usize>,
+    covers: impl FnOnce(usize) -> Result<bool>,
+    latest_pending: impl FnOnce() -> Option<F>,
+) -> Result<Option<Option<F>>> {
+    if spec.is_classic() {
+        return Ok(None);
+    }
+    let need = need()?;
+    let covered = covers(need).is_ok_and(|ok| ok);
+    Ok((!covered).then(latest_pending))
+}
+
+pub(crate) fn pool_keep<F>(
+    from_kick: bool,
+    pool_retire: Option<Option<F>>,
+) -> Option<(Option<F>, KeepReason)> {
+    let retire = pool_retire?;
+    match pool_wait(from_kick, retire) {
+        PoolWait::Grow => None,
+        PoolWait::KeepForWorker => Some((None, KeepReason::Pool)),
+        PoolWait::Retire(f) => Some((Some(f), KeepReason::Pool)),
     }
 }
 
@@ -2018,7 +2063,7 @@ impl SksmComputeLayout {
         } else if self.is_v26b123 { 0x44000 } else { 0x14000 }
     }
     #[inline]
-    fn pool(&self) -> SksmPoolLayout { self.pool }
+    pub(crate) fn pool(&self) -> SksmPoolLayout { self.pool }
     pub(crate) fn range(&self, obj: CompObj) -> (u64, u64) {
         match obj {
             CompObj::KickRing => (self.ctrl_base, 0x20000),
@@ -2576,7 +2621,7 @@ impl SksmPoolLayout {
     }
     #[inline]
     const fn m5_dir_bytes(&self) -> usize { (self.dir_entries as usize) * 8 }
-    fn seed_tables(&self, mem: &PinnedPages) -> Result {
+    pub(crate) fn seed_tables(&self, mem: &PinnedPages) -> Result {
         if mem.size() < self.total { return Err(EINVAL); }
         if self.is_hal400 {
             let mut list: KVec<u8> = KVec::from_elem(0u8, 0x4000, GFP_KERNEL)?;
@@ -2878,7 +2923,6 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     bulk: Option<SksmComputeBulk>,
     bulk_scrub: BulkScrub,
-    pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
     g18_hwm: Option<hal400::ComputePoolHwm>,
@@ -3266,6 +3310,15 @@ pub(crate) struct BulkScrubJob {
 }
 
 impl BulkScrubJob {
+    pub(crate) fn begin_compute(
+        scrub: &mut BulkScrub,
+        mem: Arc<PinnedPages>,
+        lay: &SksmComputeLayout,
+    ) -> Option<Self> {
+        let gen = scrub.begin()?;
+        let pool = lay.pool();
+        Some(Self { gen, mem, pool, pool_bytes: pool.total })
+    }
     pub(crate) fn gen(&self) -> u32 { self.gen }
     pub(crate) fn run(&self) -> Result {
         let data = self.pool_bytes.saturating_sub(self.pool.table_bytes);
@@ -3597,11 +3650,7 @@ impl SksmComputeGraph {
     }
     fn begin_bulk_scrub(&mut self) -> Option<BulkScrubJob> {
         let mem = self.bulk.as_ref()?.pool.clone();
-        let gen = self.bulk_scrub.begin()?;
-        Some(BulkScrubJob {
-            gen, mem, pool: SksmPoolLayout::new(self.is_m5, false, self.pool_gva),
-            pool_bytes: self.pool_bytes,
-        })
+        BulkScrubJob::begin_compute(&mut self.bulk_scrub, mem, &self.lay)
     }
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
         if self.bulk.is_some() { return Ok(()); }
@@ -3911,7 +3960,6 @@ impl SksmComputeGraph {
                 usage_gva: lay.range(CompObj::Usage).0,
                 operand_gva: lay.range(CompObj::Operand).0,
                 bulk_scrub: BulkScrub::default(),
-                pool_gva: lay.pool().gva,
                 pool_bytes: lay.pool().total,
                 grown_pool: None, g18_hwm: None,
                 comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
@@ -4031,12 +4079,7 @@ impl SksmComputeGraph {
         self.grown_pool.as_ref().map_or(self.layout().pool().gva, |p| p.obj.gva)
     }
     fn pool_covers_compute(&self, cmd: &DecodedCmd, need: usize) -> bool {
-        if self.is_hal400 && cmd.has_resources {
-            let req = cmd.compute_plan.g18_hwm();
-            self.g18_hwm.is_some_and(|cur| cur.covers(&req) && self.pool_blocks() >= cur.blocks)
-        } else {
-            self.pool_blocks() >= need
-        }
+        compute_pool_covers(self.is_hal400, self.pool_blocks(), self.g18_hwm, cmd, need)
     }
     fn install_g18_pool_unlocked(
         &mut self, vm_id: u32, asid: u32, obj: &mut Option<GrownObj>,
@@ -11222,12 +11265,14 @@ impl Queue {
                     let pool_retire = if self.spec.is_classic() {
                         None
                     } else if is_compute {
-                        let need = self.compute_pool_need(cmd)?;
-                        let covers = g
-                            .comp_graph(comp_ch)
-                            .is_ok_and(|sc| sc.pool_covers_compute(cmd, need));
-                        needs_sksm_pool_retire(self.spec.is_classic(), covers)
-                            .then(|| comp_slot.latest_pending())
+                        compute_pool_retire(
+                            self.spec,
+                            || self.compute_pool_need(cmd),
+                            |need| {
+                                g.comp_graph(comp_ch).map(|sc| sc.pool_covers_compute(cmd, need))
+                            },
+                            || comp_slot.latest_pending(),
+                        )?
                     } else if self.spec.is_m5_family() {
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
@@ -11241,18 +11286,9 @@ impl Queue {
                             sr.plan_pool_used.then(|| rend_slot.latest_pending()).flatten()
                         })
                     } else { None };
-                    if let Some(retire) = pool_retire {
-                        match pool_wait(ring_prod.is_some(), retire) {
-                            PoolWait::Grow => {}
-                            PoolWait::KeepForWorker => {
-                                blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                continue 'cmds;
-                            }
-                            PoolWait::Retire(f) => {
-                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::Pool));
-                                continue 'cmds;
-                            }
-                        }
+                    if let Some((gate, reason)) = pool_keep(ring_prod.is_some(), pool_retire) {
+                        blocked = Some((ci, tmp_cons, gate, reason));
+                        continue 'cmds;
                     }
                     let query_access = compute_needs_ts_barrier(true, cmd.compute.compute_flags);
                     if compute_needs_ts_barrier(is_compute, cmd.compute.compute_flags) {
@@ -15119,6 +15155,145 @@ mod kick_output_tests {
         assert!(Queue::tier3_render_waits_prior_render(&cmd));
         cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         assert!(!Queue::tier3_render_waits_prior_render(&cmd));
+    }
+    #[test]
+    fn test_classic_compute_skips_sksm_pool_retire() {
+        // Classic queues have no SKSM compute graph (`comp_graph()` returns `Err(ENODEV)`),
+        // so back-to-back dispatches must pipeline to depth >= 2 without `KeepReason::Pool`.
+        for chip_id in [0x6030u32, 0x8132] {
+            let spec = crate::chip::lookup_by_id(chip_id).unwrap();
+            assert!(spec.is_classic());
+            let slot = Arc::pin_init(
+                StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap();
+            for from_kick in [true, true, false] {
+                let retire = compute_pool_retire(
+                    spec,
+                    || Ok(0),
+                    |_| Err(ENODEV),
+                    || slot.latest_pending(),
+                )
+                .unwrap();
+                assert!(pool_keep(from_kick, retire).is_none());
+                assert!(slot.push(false).is_ok());
+            }
+            assert!(slot.in_flight() >= 2);
+            slot.abort_all(ECANCELED);
+        }
+
+        // SKSM compute queues still gate on `KeepReason::Pool` whenever `pool_covers_compute`
+        // is false, and pipeline cleanly once covered.
+        let sksm_spec = crate::chip::lookup_by_id(0x6040).unwrap();
+        assert!(!sksm_spec.is_classic());
+        let sksm_slot = Arc::pin_init(
+            StampSlot::new_with_base(7, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+
+        // Covered pool pipelines back-to-back dispatches to depth 2.
+        let mut last_fence = None;
+        let mut last_stamp = 0u64;
+        for _ in 0..2 {
+            let retire = compute_pool_retire(
+                sksm_spec,
+                || Ok(64),
+                |need| Ok(compute_pool_covers(false, 64, None, &cmd, need)),
+                || sksm_slot.latest_pending(),
+            )
+            .unwrap();
+            assert!(pool_keep(true, retire).is_none());
+            let (f, s) = sksm_slot.push(false).unwrap();
+            last_fence = Some(f);
+            last_stamp = s;
+        }
+        assert_eq!(sksm_slot.in_flight(), 2);
+        let latest = last_fence.unwrap();
+
+        // Uncovered pool blocks kick for worker and blocks worker on the latest pending fence.
+        let retire_kick = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(pool_keep(true, retire_kick), Some((None, KeepReason::Pool))));
+
+        let retire_worker = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pool_keep(false, retire_worker),
+            Some((Some(f), KeepReason::Pool)) if f.raw() == latest.raw()
+        ));
+
+        // Once drained, worker proceeds to grow (`PoolWait::Grow` -> `None`).
+        assert_eq!(sksm_slot.retire_hardirq(last_stamp, 0), 2);
+        let retire_drained = compute_pool_retire(
+            sksm_spec,
+            || Ok(64),
+            |need| Ok(compute_pool_covers(false, 16, None, &cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(pool_keep(false, retire_drained).is_none());
+
+        // HAL400 compute resources require an installed covering HWM before pipelining.
+        let hal400_spec = crate::chip::lookup_by_id(0x8152).unwrap();
+        assert!(!hal400_spec.is_classic() && hal400_spec.is_hal400());
+        let raw_res = uapi::drm_aurora_g18_compute_resources {
+            version: 2,
+            flags: 1,
+            registers_16: 128,
+            scratch_bytes: 384,
+            spectpr_scratch_bytes: 384,
+            staging_16: 16,
+            constant_registers_16: 0,
+            constant_scratch_bytes: 0,
+            constant_staging_16: 0,
+            local_bytes: 0,
+            imageblock_stride: 0,
+            variable_shared_bytes: 0,
+            local_size: [64, 1, 1],
+            reserved: 0,
+        };
+        let mut res_cmd = DecodedCmd::zeroed();
+        res_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        res_cmd.has_resources = true;
+        res_cmd.compute_plan = hal400::plan_compute_uapi(&raw_res, 12).unwrap();
+        let hwm = res_cmd.compute_plan.g18_hwm();
+        let (f_g18, _) = sksm_slot.push(false).unwrap();
+
+        let g18_uncovered = compute_pool_retire(
+            hal400_spec,
+            || Ok(hwm.blocks),
+            |need| Ok(compute_pool_covers(true, hwm.blocks, None, &res_cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(matches!(
+            pool_keep(false, g18_uncovered),
+            Some((Some(f), KeepReason::Pool)) if f.raw() == f_g18.raw()
+        ));
+
+        let g18_covered = compute_pool_retire(
+            hal400_spec,
+            || Ok(hwm.blocks),
+            |need| Ok(compute_pool_covers(true, hwm.blocks, Some(hwm), &res_cmd, need)),
+            || sksm_slot.latest_pending(),
+        )
+        .unwrap();
+        assert!(pool_keep(true, g18_covered).is_none());
+        sksm_slot.abort_all(ECANCELED);
     }
 }
 
