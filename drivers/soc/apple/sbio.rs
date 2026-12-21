@@ -1398,7 +1398,7 @@ impl SepData {
         let records = crate::sbio::IdentityRecords::new(&reply)?;
         let mut out = KVec::new();
         let mut failed = false;
-        records.each_built_in_account(|identity| {
+        records.each_account_identity(|identity| {
             if out.push(*identity.uuid(), GFP_KERNEL).is_err() {
                 failed = true;
             }
@@ -1419,7 +1419,7 @@ impl SepData {
 
         let mut out = KVec::new();
         let mut failed = false;
-        records.each_built_in_for(user_id, |identity| {
+        records.each_identity_for(user_id, |identity| {
             if out.push(*identity.uuid(), GFP_KERNEL).is_err() {
                 failed = true;
             }
@@ -7045,9 +7045,10 @@ impl SepData {
         let request: bio::Delete = kernel::uaccess::UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(arg), core::mem::size_of::<bio::Delete>()
         ).reader().read()?;
-        // The exact SEP user and built-in selector are checked by the parser.
-        // The host index may still hold an orphan after fprintd lost its file,
-        // so that index cannot decide whether this exact-ID recovery is valid.
+        // The exact SEP user and device selector (built-in or accessory) are
+        // checked by the parser. The host index may still hold an orphan
+        // after fprintd lost its file, so that index cannot decide whether
+        // this exact-ID recovery is valid.
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
         admissible_orphan_target(&ids, &request.uuid)?;
         bio::orphan_delete(crate::sbio::IdentityV1::from_index(
@@ -8625,7 +8626,13 @@ const OP_SBIO_LOAD_CATACOMB: u16 = 0x6d;
 
 pub(crate) const IDENTITY_RECORD_LEN: usize = 40;
 const IR_SELECTOR: usize = 20;
+/// The sensor an identity was enrolled on: the Mac's own, or an accessory's
+/// (a keyboard with Touch ID). The values are the device kinds of
+/// `IPI_DEVICE_KIND`.
 const IR_SELECTOR_BUILTIN: u32 = 1;
+const IR_SELECTOR_ACCESSORY: u32 = 2;
+static_assert!(IR_SELECTOR_BUILTIN == IPI_DEVICE_BUILTIN);
+static_assert!(IR_SELECTOR_ACCESSORY == IPI_DEVICE_ACCESSORY);
 static_assert!(IR_SELECTOR == IDENTITY_V1_LEN);
 static_assert!(IR_SELECTOR + 4 <= IDENTITY_RECORD_LEN);
 
@@ -8653,6 +8660,11 @@ impl<'a> IdentityRecords<'a> {
         self.0.len() / IDENTITY_RECORD_LEN
     }
 
+    /// Record `i` and whether it is an identity of a sensor this driver
+    /// enrols on: the built-in one or an accessory's. A keyboard's
+    /// enrolments are listed under the accessory selector (seen on a J700
+    /// and a J475d); leaving them out made a finished enrolment look as if
+    /// the enclave had filed nothing.
     pub(crate) fn record(&self, i: usize) -> Option<(IdentityV1, bool)> {
         let at = i.checked_mul(IDENTITY_RECORD_LEN)?;
         let bytes = self.0.get(at..at + IDENTITY_RECORD_LEN)?;
@@ -8667,7 +8679,7 @@ impl<'a> IdentityRecords<'a> {
         ]);
         Some((
             IdentityV1 { user_id, uuid },
-            selector == IR_SELECTOR_BUILTIN,
+            selector == IR_SELECTOR_BUILTIN || selector == IR_SELECTOR_ACCESSORY,
         ))
     }
 
@@ -8677,24 +8689,24 @@ impl<'a> IdentityRecords<'a> {
             .any(|(identity, _)| identity.uuid == *uuid)
     }
 
-    /// Each built-in identity of a Unix account's own key bag.
-    pub(crate) fn each_built_in_account(&self, mut visit: impl FnMut(IdentityV1)) {
+    /// Each sensor identity of a Unix account's own key bag.
+    pub(crate) fn each_account_identity(&self, mut visit: impl FnMut(IdentityV1)) {
         let base = crate::userbag::USER_BAG_BASE as i32;
         for i in 0..self.count() {
-            if let Some((identity, built_in)) = self.record(i) {
-                if built_in && identity.user_id >= base {
+            if let Some((identity, enrolled)) = self.record(i) {
+                if enrolled && identity.user_id >= base {
                     visit(identity);
                 }
             }
         }
     }
 
-    /// The built-in identity `uuid` when a Unix account's own key bag holds
+    /// The sensor identity `uuid` when a Unix account's own key bag holds
     /// it, as the enclave lists it (that account's user id). The shared index
     /// never holds these, so a deletion takes the user id from here.
     pub(crate) fn account_identity(&self, uuid: &[u8; IDENTITY_UUID_LEN]) -> Option<IdentityV1> {
         let mut found = None;
-        self.each_built_in_account(|identity| {
+        self.each_account_identity(|identity| {
             if identity.uuid == *uuid && found.is_none() {
                 found = Some(identity);
             }
@@ -8702,10 +8714,11 @@ impl<'a> IdentityRecords<'a> {
         found
     }
 
-    pub(crate) fn each_built_in_for(&self, user_id: i32, mut visit: impl FnMut(IdentityV1)) {
+    /// Each sensor identity of `user_id`.
+    pub(crate) fn each_identity_for(&self, user_id: i32, mut visit: impl FnMut(IdentityV1)) {
         for i in 0..self.count() {
-            if let Some((identity, built_in)) = self.record(i) {
-                if built_in && identity.user_id == user_id {
+            if let Some((identity, enrolled)) = self.record(i) {
+                if enrolled && identity.user_id == user_id {
                     visit(identity);
                 }
             }
@@ -8761,25 +8774,68 @@ mod identity_scope_tests {
         assert!(matches!(bag_cold_load(None), RestoreOutcome::Failed));
     }
 
-    #[test]
-    fn list_excludes_other_users_and_selectors() {
-        let mut reply = [0u8; 3 * IDENTITY_RECORD_LEN];
-        for (i, (user, selector, byte)) in [
-            (SBIO_PROBE_USER_ID, IR_SELECTOR_BUILTIN, 1u8),
-            (501, IR_SELECTOR_BUILTIN, 2u8),
-            (SBIO_PROBE_USER_ID, 2, 3u8),
-        ].iter().enumerate() {
+    /// A LIST_IDENTITIES reply of (user, selector, UUID byte) records.
+    struct Listing([u8; 5 * IDENTITY_RECORD_LEN], usize);
+
+    impl Listing {
+        fn records(&self) -> IdentityRecords<'_> {
+            IdentityRecords::new(&self.0[..self.1]).unwrap()
+        }
+    }
+
+    fn listing(rows: &[(i32, u32, u8)]) -> Listing {
+        let mut reply = [0u8; 5 * IDENTITY_RECORD_LEN];
+        for (i, (user, selector, byte)) in rows.iter().enumerate() {
             let at = i * IDENTITY_RECORD_LEN;
             reply[at..at + 4].copy_from_slice(&user.to_le_bytes());
             reply[at + 4..at + IDENTITY_V1_LEN].fill(*byte);
             reply[at + IR_SELECTOR..at + IR_SELECTOR + 4]
                 .copy_from_slice(&selector.to_le_bytes());
         }
-        let records = IdentityRecords::new(&reply).unwrap();
+        Listing(reply, rows.len() * IDENTITY_RECORD_LEN)
+    }
+
+    #[test]
+    fn list_excludes_other_users_and_selectors() {
+        let reply = listing(&[
+            (SBIO_PROBE_USER_ID, IR_SELECTOR_BUILTIN, 1u8),
+            (501, IR_SELECTOR_BUILTIN, 2u8),
+            (SBIO_PROBE_USER_ID, 0, 3u8),
+            (SBIO_PROBE_USER_ID, 3, 4u8),
+            (501, IR_SELECTOR_ACCESSORY, 5u8),
+        ]);
+        let records = reply.records();
         let mut seen = 0;
-        records.each_built_in_for(SBIO_PROBE_USER_ID, |identity| {
+        records.each_identity_for(SBIO_PROBE_USER_ID, |identity| {
             seen += 1;
             assert!(*identity.uuid() == [1u8; IDENTITY_UUID_LEN]);
+        });
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn list_includes_identities_enrolled_on_a_keyboard() {
+        // What an enrolment on a keyboard leaves: one identity under the
+        // accessory selector, beside one from the built-in sensor.
+        let reply = listing(&[
+            (SBIO_PROBE_USER_ID, IR_SELECTOR_BUILTIN, 1u8),
+            (SBIO_PROBE_USER_ID, IR_SELECTOR_ACCESSORY, 2u8),
+        ]);
+        let records = reply.records();
+        assert_eq!(records.record(0).map(|(_, enrolled)| enrolled), Some(true));
+        assert_eq!(records.record(1).map(|(_, enrolled)| enrolled), Some(true));
+        let mut seen = [false; 2];
+        records.each_identity_for(SBIO_PROBE_USER_ID, |identity| {
+            seen[usize::from(identity.uuid()[0]) - 1] = true;
+        });
+        assert_eq!(seen, [true, true]);
+        // A Mac without a built-in sensor lists only the keyboard's.
+        let reply = listing(&[(SBIO_PROBE_USER_ID, IR_SELECTOR_ACCESSORY, 2u8)]);
+        let records = reply.records();
+        let mut seen = 0;
+        records.each_identity_for(SBIO_PROBE_USER_ID, |identity| {
+            seen += 1;
+            assert!(*identity.uuid() == [2u8; IDENTITY_UUID_LEN]);
         });
         assert_eq!(seen, 1);
     }
@@ -8802,20 +8858,17 @@ mod identity_scope_tests {
     #[test]
     fn an_account_identity_keeps_its_own_user() {
         let account = crate::userbag::USER_BAG_BASE as i32 + 1000;
-        let mut reply = [0u8; 3 * IDENTITY_RECORD_LEN];
-        for (i, (user, selector, byte)) in [
+        let reply = listing(&[
             (SBIO_PROBE_USER_ID, IR_SELECTOR_BUILTIN, 1u8),
             (account, IR_SELECTOR_BUILTIN, 2u8),
-            (account, 2, 3u8),
-        ].iter().enumerate() {
-            let at = i * IDENTITY_RECORD_LEN;
-            reply[at..at + 4].copy_from_slice(&user.to_le_bytes());
-            reply[at + 4..at + IDENTITY_V1_LEN].fill(*byte);
-            reply[at + IR_SELECTOR..at + IR_SELECTOR + 4]
-                .copy_from_slice(&selector.to_le_bytes());
-        }
-        let records = IdentityRecords::new(&reply).unwrap();
+            (account, 3, 3u8),
+            (account, IR_SELECTOR_ACCESSORY, 4u8),
+        ]);
+        let records = reply.records();
         let found = records.account_identity(&[2u8; IDENTITY_UUID_LEN]).unwrap();
+        assert_eq!(found.user_id(), account);
+        // One enrolled on a keyboard is the account's as well.
+        let found = records.account_identity(&[4u8; IDENTITY_UUID_LEN]).unwrap();
         assert_eq!(found.user_id(), account);
         // The configured user's identity is not an account's, and neither is
         // one under another selector.
