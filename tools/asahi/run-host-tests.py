@@ -620,6 +620,10 @@ ASAHI_TESTS = {
                                    'guc-hwconfig-smem-instead-of-vram',
                                    'drop-vf-smem-guard-hwconfig',
                                    'drop-guc-upload-wmb'), out()),
+    'xe-ggtt-tlb-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ggtt-engine-inval',
+                                   'engine-inval-guc-only',
+                                   'drop-submission-guard'), out()),
     'queue-priority-tests.py': [([], PASS)],
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
