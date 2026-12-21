@@ -785,17 +785,45 @@ impl AuroraFile {
         let kstart = vm.kernel_start;
         let kend = vm.kernel_end;
 
-        {
+        let mut unpublished_vm: Option<Arc<Vm>> = None;
+        let mut unpublished_user_vm: Option<UserVm> = None;
+        let push_res: Result = {
             let mut vms = inner.vms.lock();
             if vms.len() >= MAX_VMS_PER_FILE {
-                return Err(ENOSPC);
+                unpublished_vm = Some(vm);
+                Err(ENOSPC)
+            } else if vms.reserve(1, GFP_KERNEL).is_err() {
+                unpublished_vm = Some(vm);
+                Err(ENOMEM)
+            } else {
+                let pool = if reg.ledger.capacity != 0 {
+                    match reg
+                        .idle
+                        .candidates
+                        .lock()
+                        .push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)
+                    {
+                        Ok(()) => Some(reg.idle.candidates.clone()),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if reg.ledger.capacity != 0 && pool.is_none() {
+                    unpublished_vm = Some(vm);
+                    Err(ENOMEM)
+                } else if let Err(push_err) = vms.push_within_capacity(UserVm(vm, pool)) {
+                    unpublished_user_vm = Some(push_err.0);
+                    Err(ENOMEM)
+                } else {
+                    Ok(())
+                }
             }
-            let pool = if reg.ledger.capacity != 0 {
-                reg.idle.candidates.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
-                Some(reg.idle.candidates.clone())
-            } else { None };
-            vms.push(UserVm(vm, pool), GFP_KERNEL)?;
-        }
+        };
+        /* Drop unpublished VM outside `inner.vms` so `UserVm::drop` never runs under lock. */
+        drop(unpublished_user_vm);
+        drop(unpublished_vm);
+        push_res?;
 
         args.vm_id = vm_id;
         args.kernel_start = kstart;
@@ -1068,9 +1096,10 @@ impl AuroraFile {
         let valid_flags = uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE
             | uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO
             | uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE;
-        if (args.flags & !valid_flags) != 0 || args.size == 0 {
+        if (args.flags & !valid_flags) != 0 {
             return Err(EINVAL);
         }
+        let _ = gem::validate_userptr_range(args.userptr, args.size)?;
         let bind_on_create =
             (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE) != 0;
         let vm_private = (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
@@ -1092,16 +1121,25 @@ impl AuroraFile {
             None
         };
 
-        reg.idle.reclaim(reg, vm_opt.as_ref(), args.size);
+        /* Charge the memory reservation before triggering idle-VM reclaim so oversized
+         * or over-limit requests cannot evict other clients before failing with ENOMEM.
+         * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
+        let (size_usize, reservation) = gem::admit_userptr_and_reclaim(
+            args.userptr,
+            args.size,
+            &reg.ledger,
+            &file.inner().mem,
+            || reg.idle.reclaim(reg, vm_opt.as_ref(), 0),
+        )?;
         let bo = gem::create_userptr_bo(
             dev,
             reg.raw_dev,
             args.userptr,
             args.size,
+            size_usize,
             args.flags,
             owner_vm_id,
-            &reg.ledger,
-            &file.inner().mem,
+            reservation,
         )?;
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
@@ -1237,7 +1275,26 @@ impl AuroraFile {
         let prog_off = q.progress_mmap_offset;
         let ring_sz = q.ring_bytes;
 
-        file.inner().queues.0.lock().push(q, GFP_KERNEL)?;
+        let mut unpublished_q: Option<Arc<Queue>> = None;
+        let push_res: Result = {
+            let inner = file.inner();
+            let mut qs = inner.queues.0.lock();
+            if qs.reserve(1, GFP_KERNEL).is_err() {
+                unpublished_q = Some(q);
+                Err(ENOMEM)
+            } else if let Err(push_err) = qs.push_within_capacity(q) {
+                unpublished_q = Some(push_err.0);
+                Err(ENOMEM)
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(q_owned) = unpublished_q {
+            /* Tear down outside `queues` lock: `Queue::drop` flushes work and waits on firmware. */
+            q_owned.destroy();
+            drop(q_owned);
+        }
+        push_res?;
 
         args.queue_id = queue_id;
         args.ring_bytes = ring_sz;
