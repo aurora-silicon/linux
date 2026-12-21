@@ -8562,7 +8562,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
 	apple_sleep_reset_wake_state();
-	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
+	/* apple_sleep_s2idle_begin() needs no more than that. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
@@ -9623,10 +9623,18 @@ static void apple_sleep_s2idle_restore_early(void)
 	s->s2idle_active = false;
 }
 
+/* The PM core calls only the s2idle ops for s2idle, not the suspend ops' .begin and .end. */
+static int apple_sleep_s2idle_begin(void)
+{
+	return apple_sleep_begin(PM_SUSPEND_TO_IDLE);
+}
+
 static void apple_sleep_s2idle_end(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
+	/* It was for this sleep: the next one doesn't inherit it. */
+	WRITE_ONCE(sleep_deep_requested, false);
 	if (!s)
 		return;
 	WRITE_ONCE(s->s2idle_ans_armed, false);
@@ -9636,7 +9644,14 @@ static void apple_sleep_s2idle_end(void)
 	s->s2idle_ans_dev = NULL;
 }
 
+/* For a SoC that lowers nothing itself in s2idle */
+static const struct platform_s2idle_ops apple_sleep_s2idle_state_ops = {
+	.begin = apple_sleep_s2idle_begin,
+	.end = apple_sleep_s2idle_end,
+};
+
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
+	.begin = apple_sleep_s2idle_begin,
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
 	.end = apple_sleep_s2idle_end,
@@ -11114,6 +11129,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
 	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
+	else
+		s2idle_set_ops(&apple_sleep_s2idle_state_ops);
 	/* A binned part sleeps as the full one does: probe checked each of its cores. */
 	if (s->fewer_cpus)
 		dev_info(dev, "%u of the profile's %u CPUs (a binned part)\n",
