@@ -1286,7 +1286,8 @@ int xe_guc_pc_start(struct xe_guc_pc *pc)
 	}
 
 	xe_map_memset(xe, &pc->bo->vmap, 0, 0, size);
-	slpc_shared_data_write(pc, header.size, size);
+	/* Report the SLPC ABI size, excluding host page padding. */
+	slpc_shared_data_write(pc, header.size, sizeof(struct slpc_shared_data));
 
 	earlier = ktime_get();
 	ret = pc_action_reset(pc);
