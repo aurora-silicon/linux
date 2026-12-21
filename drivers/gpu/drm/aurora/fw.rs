@@ -9880,9 +9880,9 @@ impl Firmware {
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
-    fn m5_desired_effort(&self) -> u32 {
+    fn m5_desired_effort(&self) -> (u32, u64) {
         if !self.spec.is_m5_family() {
-            return power::FULL_EFFORT;
+            return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
         let bound = self.feed.bound(now);
@@ -9892,7 +9892,7 @@ impl Firmware {
         st.note_bound(bound);
         st.note_waiters(now, waiters);
         st.note_compute_waiters(now, compute_waiters);
-        power::m5_submission_effort(true, &st)
+        (power::m5_submission_effort(true, &st), waiters.1)
     }
 
     #[inline]
@@ -9902,8 +9902,8 @@ impl Firmware {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
-                let effort = self.m5_desired_effort();
-                shim::clpc_poke_effort(raw, effort);
+                let (effort, seen_waits) = self.m5_desired_effort();
+                shim::clpc_poke_effort(raw, effort, seen_waits);
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }

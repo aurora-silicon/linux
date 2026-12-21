@@ -205,6 +205,9 @@ extern "C" {
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
         chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
     );
+    fn aurora_shim_timeline_scope_prev(
+        timeline: *mut c_void, prev: *mut bindings::dma_fence,
+    ) -> *mut bindings::dma_fence;
     fn aurora_shim_backlog_pool_alloc() -> *mut c_void;
     fn aurora_shim_backlog_pool_destroy(pool: *mut c_void);
     fn aurora_shim_backlog_alloc_pooled(
@@ -557,7 +560,9 @@ shim_nonnull!(
     fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
-    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(ctx: *mut ClpcCtx, effort: u32);
+    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
+        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+    );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
@@ -1247,6 +1252,25 @@ impl ProgressTimeline {
                 point,
             )
         };
+    }
+
+    pub(crate) fn scope_prev(
+        &self, prev: &kernel::dma_fence::Fence,
+    ) -> Option<kernel::dma_fence::Fence> {
+        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if tl.is_null() {
+            return None;
+        }
+        // SAFETY: `tl` is live until `detach()` and `prev` is a valid `dma_fence`.
+        let raw = unsafe {
+            aurora_shim_timeline_scope_prev(tl, kernel::dma_fence::RawDmaFence::raw(prev))
+        };
+        if raw.is_null() {
+            None
+        } else {
+            // SAFETY: `aurora_shim_timeline_scope_prev` returns an owned `dma_fence` reference.
+            Some(unsafe { kernel::dma_fence::Fence::from_raw(raw) })
+        }
     }
 
     pub(crate) fn detach(&self) {

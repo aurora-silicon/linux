@@ -12074,7 +12074,7 @@ mod tests {
 
     #[test]
     fn test_m5_exported_out_fence_waiter_tracking() {
-        use kernel::dma_fence::RawDmaFence;
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
         let slot = stamp_slot!(24, 0);
         let (w0, c0) = shim::out_waiters();
         let (cw0, cc0) = shim::out_compute_waiters();
@@ -12112,7 +12112,9 @@ mod tests {
             shim::out_compute_waiters() => (cw0, cc0 + 1)
         );
 
-        // 3) Internal scope chaining over an exported fence does NOT count as a host waiter.
+        // 3) Internal scope chaining over an exported fence unwraps to inner non-exported
+        //    children: it does not count as a host waiter AND leaves out_prev un-signaled so a
+        //    subsequent host wait on out_prev still counts and lifts effort.
         let (f_prev, s_prev) = ok!(slot.push(true));
         let (f_next, s_next) = ok!(slot.push(true));
         let out_prev = ok!(shim::OutFence::new()).arm_exported(&[f_prev.raw()], None, true);
@@ -12123,20 +12125,65 @@ mod tests {
             shim::out_waiters() => (w0, c0 + 2),
             shim::out_compute_waiters() => (cw0, cc0 + 1)
         );
-        // Waiting on the chained fence itself DOES count.
-        // SAFETY: `out_chained` is a live `dma_fence` reference owned by this test.
-        unsafe { kernel::bindings::dma_fence_enable_signaling(out_chained.raw()) };
+        // Host wait on out_prev AFTER out_chained was armed over it still increments by 1.
+        // SAFETY: `out_prev` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_prev.raw()) };
         eqs!(
             shim::out_waiters() => (w0 + 1, c0 + 3),
             shim::out_compute_waiters() => (cw0 + 1, cc0 + 2)
         );
+        // Waiting on the chained fence itself also counts.
+        // SAFETY: `out_chained` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_chained.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 2, c0 + 4),
+            shim::out_compute_waiters() => (cw0 + 2, cc0 + 3)
+        );
         eqs!(slot.retire_hardirq(s_next, 1) => 2);
+        ok!(shim::fence_wait(out_prev.raw(), 1000));
         ok!(shim::fence_wait(out_chained.raw(), 1000));
         let _ = s_prev;
         eqs!(
-            shim::out_waiters() => (w0, c0 + 3),
-            shim::out_compute_waiters() => (cw0, cc0 + 2)
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
         );
+
+        // 4) Idle queue submits frame N (anchor_fence_N on cumulative timeline), then frame N+1
+        //    builds its scope via ProgressTimeline::scope_prev() (inner chain). A subsequent host
+        //    wait on frame N's anchor fence must still count and lift effort.
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let (fn0, sn0) = ok!(slot.push(false));
+        let anchor_n = ok!(shim::OutFence::new()).arm_exported(&[fn0.raw()], None, false);
+        so.add_point(ok!(FenceChain::new()), &anchor_n, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_n, &fn0, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fn1, sn1) = ok!(slot.push(false));
+        let scope_n1 = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fn1.raw()], None, false,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        // Host waits on frame N's anchor fence AFTER frame N+1 armed its scope.
+        // SAFETY: `anchor_n` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_n.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 5),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        eqs!(slot.retire_hardirq(sn0, 1) => 1);
+        ok!(shim::fence_wait(anchor_n.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 5), page.completed_timeline => 1);
+        eqs!(slot.retire_hardirq(sn1, 1) => 1);
+        ok!(shim::fence_wait(scope_n1.raw(), 1000));
+        tl.detach();
     }
 
     #[test]

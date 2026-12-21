@@ -8439,7 +8439,9 @@ impl Queue {
             }
         }
         if !resumed {
-            *outputs = Self::prepare_outputs(file, out_syncs, self.spec.is_m5_family())?;
+            *outputs = Self::prepare_outputs(
+                file, out_syncs, self.spec.is_m5_family(), &self.progress_timeline,
+            )?;
             *out = OutFenceLease::take(self);
         }
         let stopped = if out.fence.is_none() {
@@ -8491,7 +8493,7 @@ impl Queue {
     }
     fn prepare_outputs(
         file: &kernel::drm::File<AuroraFile>, out_syncs: &[uapi::drm_aurora_sync],
-        track_waiters: bool,
+        track_waiters: bool, timeline: &shim::ProgressTimeline,
     ) -> Result<KickOutputs> {
         let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
         let mut stack_out_len = 0usize;
@@ -8545,7 +8547,12 @@ impl Queue {
             if out_syncs.len() > 1 {
                 if let Some(prev) = anchor.fence_get().filter(|f| !shim::fence_is_signaled(f.raw()))
                 {
-                    scope = Some((prev, shim::OutFence::new().ok_or(ENOMEM)?));
+                    let scope_prev = if track_waiters {
+                        timeline.scope_prev(&prev).unwrap_or(prev)
+                    } else {
+                        prev
+                    };
+                    scope = Some((scope_prev, shim::OutFence::new().ok_or(ENOMEM)?));
                 }
             }
         }
