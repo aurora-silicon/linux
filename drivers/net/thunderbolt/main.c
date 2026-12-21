@@ -580,7 +580,7 @@ static unsigned int tbnet_available_buffers(const struct tbnet_ring *ring)
 static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 {
 	struct tbnet_ring *ring = &net->rx_ring;
-	int ret;
+	int ret = 0;
 
 	while (nbuffers--) {
 		unsigned int index = ring->prod & (TBNET_RING_SIZE - 1);
@@ -596,8 +596,10 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 		 * the DMA mapping alive across recycles.
 		 */
 		page = page_pool_dev_alloc_pages(ring->pool);
-		if (!page)
-			return -ENOMEM;
+		if (!page) {
+			ret = -ENOMEM;
+			break;
+		}
 
 		tf->page = page;
 		tf->frame.buffer_phy = page_pool_get_dma_addr(page);
@@ -611,14 +613,15 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 		if (ret) {
 			page_pool_put_full_page(ring->pool, tf->page, false);
 			tf->page = NULL;
-			return ret;
+			break;
 		}
 
 		ring->prod++;
 	}
 
+	/* Also after a failure: the frames queued before it are usable. */
 	tb_ring_notify(ring->ring);
-	return 0;
+	return ret;
 }
 
 static struct tbnet_frame *tbnet_get_tx_buffer(struct tbnet *net)
