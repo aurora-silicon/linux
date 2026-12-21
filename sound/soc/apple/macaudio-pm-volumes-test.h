@@ -656,6 +656,116 @@ static void macaudio_pm_volumes_restore_aborted_by_suspend(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
 }
 
+static atomic_t macaudio_pmt_sw_gain_stops;
+
+static void macaudio_pmt_sw_gain_stop_cb(struct work_struct *work)
+{
+	atomic_inc(&macaudio_pmt_sw_gain_stops);
+}
+
+/*
+ * On software-gain speakers (AMP_MAX98360A), a mid-ramp suspend abort re-locks
+ * the ceiling after elevated ramp steps were already written. It must also bump
+ * sw_gain_lock_epoch and schedule sw_gain_stop_work so samples converted at the
+ * higher gain cannot play.
+ */
+static void macaudio_pm_volumes_restore_aborted_sw_gain(struct kunit *test)
+{
+	struct macaudio_platform_cfg cfg = macaudio_j700_cfg;
+	struct macaudio_link_props *link_props;
+	struct snd_soc_dai_link *dai_link;
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_pcm_substream *substream;
+	struct macaudio_pmt_pm t;
+	struct macaudio_pmt_vol *v0;
+	const long safe = MAX98360A_DB(-20);
+	int epoch_before;
+	unsigned int i;
+
+	link_props = kunit_kzalloc(test, sizeof(*link_props), GFP_KERNEL);
+	dai_link = kunit_kzalloc(test, sizeof(*dai_link), GFP_KERNEL);
+	rtd = kunit_kzalloc(test, sizeof(*rtd), GFP_KERNEL);
+	substream = kunit_kzalloc(test, sizeof(*substream), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, link_props);
+	KUNIT_ASSERT_NOT_NULL(test, dai_link);
+	KUNIT_ASSERT_NOT_NULL(test, rtd);
+	KUNIT_ASSERT_NOT_NULL(test, substream);
+
+	macaudio_pmt_pm_card(test, &t);
+	t.ma->cfg = &cfg;
+	link_props->sw_gain = true;
+	dai_link->id = 0;
+	rtd->card = &t.ma->card;
+	rtd->dai_link = dai_link;
+	substream->stream = SNDRV_PCM_STREAM_PLAYBACK;
+	substream->private_data = rtd;
+	t.ma->link_props = link_props;
+	for (i = 0; i < MACAUDIO_PMT_NR_VOLS - 1; i++) {
+		struct macaudio_pmt_vol *vol = macaudio_pmt_vol(t.vols[i]);
+
+		vol->mc.max = MAX98360A_0DB;
+		vol->value = 120;
+	}
+
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+
+	macaudio_pmt_notify(&t, PM_SUSPEND_PREPARE);
+	macaudio_pmt_notify(&t, PM_POST_SUSPEND);
+	flush_work(&t.ma->sw_gain_stop_work);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[0])->value, safe);
+
+	atomic_set(&macaudio_pmt_sw_gain_stops, 0);
+	INIT_WORK(&t.ma->sw_gain_stop_work, macaudio_pmt_sw_gain_stop_cb);
+	epoch_before = atomic_read(&t.ma->sw_gain_lock_epoch);
+	atomic_set(&t.ma->sw_gain_prepared_epoch, epoch_before);
+	KUNIT_EXPECT_EQ(test,
+			macaudio_fe_check_trigger(substream,
+						  SNDRV_PCM_TRIGGER_START),
+			0);
+
+	/*
+	 * Trigger pm_quiesced on the 3rd put of vol[0] during the ping
+	 * (put 1 = unlock clip at safe, put 2 = step 1 > safe, put 3 = step 2).
+	 */
+	v0 = macaudio_pmt_vol(t.vols[0]);
+	v0->puts = 0;
+	v0->nr_hist = 0;
+	v0->record = true;
+	v0->quiesce_ma = t.ma;
+	v0->quiesce_at = 3;
+
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	flush_work(&t.ma->sw_gain_stop_work);
+
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_EQ(test, v0->value, safe);
+	KUNIT_ASSERT_GE(test, v0->nr_hist, 2U);
+	KUNIT_EXPECT_GT(test, v0->hist[1], safe);
+	KUNIT_EXPECT_GT(test, atomic_read(&t.ma->sw_gain_lock_epoch),
+			epoch_before);
+	KUNIT_EXPECT_EQ(test, atomic_read(&macaudio_pmt_sw_gain_stops), 1);
+	KUNIT_EXPECT_EQ(test,
+			macaudio_fe_check_trigger(substream,
+						  SNDRV_PCM_TRIGGER_START),
+			-EPIPE);
+
+	/* Complete the second sleep and verify full restore after resume. */
+	v0->quiesce_ma = NULL;
+	v0->record = false;
+	macaudio_pmt_notify(&t, PM_SUSPEND_PREPARE);
+	macaudio_pmt_notify(&t, PM_POST_SUSPEND);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	KUNIT_EXPECT_EQ(test, v0->value, 120L);
+	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
+
+	flush_work(&t.ma->sw_gain_stop_work);
+	t.ma->link_props = NULL;
+}
+
 /*
  * Fail-closed on read error before restore: the unreadable control stays at
  * the safe ceiling (never jumped up), and the daemon learns the restore was
@@ -882,6 +992,7 @@ static struct kunit_case macaudio_pm_volumes_cases[] = {
 	KUNIT_CASE(macaudio_pm_volumes_lower_write_while_locked),
 	KUNIT_CASE(macaudio_pm_volumes_restore_ramps_in_steps),
 	KUNIT_CASE(macaudio_pm_volumes_restore_aborted_by_suspend),
+	KUNIT_CASE(macaudio_pm_volumes_restore_aborted_sw_gain),
 	KUNIT_CASE(macaudio_pm_volumes_restore_read_fails),
 	KUNIT_CASE(macaudio_pm_volumes_restore_put_fails),
 	KUNIT_CASE(macaudio_pm_volumes_restore_respects_platform_max),
