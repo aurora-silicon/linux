@@ -89,9 +89,15 @@ pub(crate) const VERSION_BODY: [u8; 8] = *b"TACP\x01\x00\x00\x00";
 pub(crate) const FRAGMENT_LEN: usize = 532;
 pub(crate) const FRAGMENT_HEADER_LEN: usize = 5 * WORD;
 pub(crate) const FRAGMENT_CHUNK_MAX: usize = FRAGMENT_LEN - FRAGMENT_HEADER_LEN;
-/// The largest object the fragment carrier takes here: the larger of the two
-/// fragmented objects' bounds.
+/// The largest object the driver sends in fragments. The bound is the driver's:
+/// the report's length words would allow more.
 pub(crate) const FRAGMENTED_MAX: usize = 4096;
+/// The largest answer to a pairing start. The enclave's attestation in it goes
+/// to the keyboard in fragments, so it is not limited to the slot the
+/// keyboard's own attestation travels in: a J616s answers with 1509 bytes, a
+/// J713 with 1604.
+pub(crate) const PAIRING_BEGIN_REPLY_MAX: usize =
+    crate::stac_ops::PAIRING_BEGIN_REPLY_FIXED + FRAGMENTED_MAX;
 
 /// `[id][u32 step][u32 status]`, the start of every reply but one.
 pub(crate) const REPLY_HEADER_LEN: usize = 1 + 2 * WORD;
@@ -409,6 +415,38 @@ mod tests {
 
     fn word_at(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+
+    #[test]
+    fn a_longer_manifest_than_the_recorded_one_is_taken() -> Result {
+        const LEN: usize = 4096;
+        let mut r = KVec::new();
+        r.resize(1 + WORD + LEN, 0x6d, GFP_KERNEL)?;
+        r[0] = get::MANIFEST;
+        r[1..1 + WORD].copy_from_slice(&(LEN as u32).to_le_bytes());
+        assert!(r.len() <= MANIFEST_READ_LEN);
+        let manifest = parse_manifest(&r).map_err(|_| EINVAL)?;
+        let id = crate::stac_ops::AccessoryId([0x11; 16]);
+        assert_eq!(crate::stac_ops::manifest_request(&id, true, manifest)?.len(), 21 + LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn a_longer_host_attestation_is_taken_and_fragmented() -> Result {
+        // The length a J713 answers a pairing start with.
+        const LEN: usize = 1604;
+        let mut body = KVec::new();
+        body.resize(crate::stac_ops::PAIRING_BEGIN_REPLY_FIXED + LEN, 0xa5, GFP_KERNEL)?;
+        body[PUBLIC_POINT_LEN..PUBLIC_POINT_LEN + WORD]
+            .copy_from_slice(&(LEN as u32).to_le_bytes());
+        assert!(body.len() <= PAIRING_BEGIN_REPLY_MAX);
+        let r = crate::stac_ops::parse_pairing_begin(&body).map_err(|_| EINVAL)?;
+        let attestation = &body[r.host_attestation];
+        assert_eq!(attestation.len(), LEN);
+        assert_eq!(fragment_count(LEN), 4);
+        let last = fragment(9, kind::ATTESTATION, attestation, 3)?;
+        assert_eq!(last[1 + 4 * WORD..1 + 5 * WORD], 68u32.to_le_bytes());
+        Ok(())
     }
 
     #[test]

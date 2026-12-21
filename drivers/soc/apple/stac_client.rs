@@ -734,7 +734,7 @@ impl SepData {
         let begin = self.stac_body(
             Op::PairingBegin,
             &stac_ops::pairing_begin_request(&id, &identity, &eph),
-            stac_ops::PAIRING_BEGIN_REPLY_FIXED + stac_ops::ACCESSORY_ATTESTATION_SLOT,
+            wire::PAIRING_BEGIN_REPLY_MAX,
         )?;
         let b = stac_ops::parse_pairing_begin(&begin).map_err(|_| PairStop::Enclave(Op::PairingBegin.opcode()))?;
 

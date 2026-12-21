@@ -144,7 +144,9 @@ pub(crate) const ACCESSORY_CERTIFICATE_MAX: usize = 2048;
 pub(crate) const PAIRING_FINISH_FIXED: usize =
     ACCESSORY_ID_LEN + PUBLIC_POINT_LEN + WORD + ACCESSORY_ATTESTATION_SLOT + WORD;
 
-pub(crate) const MANIFEST_MAX: usize = 2560;
+/// The driver's bound for a manifest, which travels with its length and in no
+/// fixed slot. The recorded one has 2391 bytes.
+pub(crate) const MANIFEST_MAX: usize = 4096;
 pub(crate) const MANIFEST_FIXED: usize = ACCESSORY_ID_LEN + 1 + WORD;
 
 pub(crate) const CONNECTION_STATE_REQUEST_LEN: usize = ACCESSORY_ID_LEN + 1;
