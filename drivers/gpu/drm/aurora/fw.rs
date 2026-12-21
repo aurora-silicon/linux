@@ -5015,7 +5015,7 @@ pub(crate) struct Firmware {
     raw_dev: *mut bindings::device,
     spec: &'static ChipSpec,
     profile: &'static AbiProfile,
-    topo: Topology,
+    topo: KBox<Topology>,
     opp: KBox<OppTable>,
     uat: Arc<Uat>,
     ledger: Arc<crate::gem::Ledger>,
@@ -5577,12 +5577,18 @@ impl Firmware {
         Some(RtkGuard { fw: self, ptr })
     }
 
+    #[inline(never)]
+    fn box_topology(topo: &Topology) -> Result<KBox<Topology>> {
+        Ok(KBox::new(*topo, GFP_KERNEL)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
         raw_dev: *mut bindings::device, profile: &'static AbiProfile,
-        spec: &'static ChipSpec, topo: Topology, opp: KBox<OppTable>, uat: Arc<Uat>,
+        spec: &'static ChipSpec, topo: &Topology, opp: KBox<OppTable>, uat: Arc<Uat>,
         ledger: Arc<crate::gem::Ledger>, asc: IoRegion, sgx: IoRegion,
     ) -> Result<Arc<Self>> {
+        let topo_box = Self::box_topology(topo)?;
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
@@ -5761,7 +5767,7 @@ impl Firmware {
             };
         let fw = Arc::pin_init(
             pin_init!(Self {
-                raw_dev, spec, profile, topo, opp, uat, ledger,
+                raw_dev, spec, profile, topo: topo_box, opp, uat, ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
@@ -13779,6 +13785,22 @@ impl Firmware {
         for slot in self.sksm_queue_va.iter() { slot.store(0, Ordering::Release); }
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
+        reclaim_ready(
+            &self.quarantined_sksm_comp,
+            |_| true,
+            |g| {
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmComputeGraph::leave_quarantine(g, self, true)
+            },
+        );
+        reclaim_ready(
+            &self.quarantined_sksm_render,
+            |_| true,
+            |g| {
+                self.sksm_quarantine_waiting.left(g.held_until_stop);
+                crate::queue::SksmRenderGraph::leave_quarantine(g, self, true)
+            },
+        );
         self.killed_sched_pages.lock().pages.clear();
         drop(core::mem::take(&mut *self.held_kills.lock()));
         {

@@ -788,7 +788,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 raw_dev,
                 profile,
                 spec,
-                topo,
+                &topo,
                 opp,
                 uat.clone(),
                 ledger.clone(),

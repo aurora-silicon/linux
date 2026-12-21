@@ -5858,6 +5858,10 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
             // SAFETY: a queue in `g17p_comp_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
             let q = unsafe { &*owners[i].0 };
+            if q.is_cold_hib_stale() {
+                i += 1;
+                continue;
+            }
             let Some(mut g) = q.inner.try_lock() else {
                 if require_idle {
                     let retry_ns = 1_000_000_000u64;
@@ -6016,6 +6020,10 @@ pub(crate) fn vacate_open_g17p_render_pools(
             // SAFETY: a queue in `g17p_render_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
             let q = unsafe { &*qp };
+            if q.is_cold_hib_stale() {
+                i += 1;
+                continue;
+            }
             let Some(mut g) = q.inner.try_lock() else {
                 if require_idle { wait(1_000_000_000); }
                 i += 1;
@@ -6055,12 +6063,16 @@ pub(crate) fn vacate_open_g17p_render_pools(
             if let Some(i) = owners.iter().position(|o| core::ptr::eq(o.0, qp)) {
                 // SAFETY: as above; `qp` is still in the list under its lock.
                 let q = unsafe { &*qp };
-                if let Some(mut g) = q.inner.try_lock() {
-                    let due = g17p_render_pool_vacate_state(fw, q, &g).map(|(state, last_pub)| {
-                        g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
-                    });
-                    if due == Some(OpenPoolVacate::VacateNow) {
-                        take(&mut *owners, i, q, &mut *g);
+                if !q.is_cold_hib_stale() {
+                    if let Some(mut g) = q.inner.try_lock() {
+                        let due = g17p_render_pool_vacate_state(fw, q, &g).map(
+                            |(state, last_pub)| {
+                                g17p_open_compute_pool_vacate_due(state, now, last_pub, false)
+                            },
+                        );
+                        if due == Some(OpenPoolVacate::VacateNow) {
+                            take(&mut *owners, i, q, &mut *g);
+                        }
                     }
                 }
             }
@@ -6122,7 +6134,7 @@ pub(crate) enum Park {
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
 /// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
 fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
-    if q.vm.is_faulted() { return None; }
+    if q.vm.is_faulted() || q.is_cold_hib_stale() { return None; }
     let (slot, pending_ts) = match park {
         Park::Render => (&q.render_stamp_slot, g.pending_render_ts),
         Park::Qid => (&q.stamp_slot, g.pending_comp_ts),
@@ -14203,6 +14215,9 @@ impl Queue {
             self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
             return;
         };
+        if !self.spec.is_classic_or_tier3() {
+            self.reset_stale_cold_hib_graphs();
+        }
         let now = shim::coarse_now_ns();
         let mut comp_reclaimed: [Option<KBox<ReclaimedComputeBulk>>; COMPUTE_CHANNELS_MAX] =
             [const { None }; COMPUTE_CHANNELS_MAX];
@@ -14436,6 +14451,11 @@ impl Queue {
                     // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
                     // and the list's lock is held.
                     let q = unsafe { &*owners[i].0 };
+                    if q.is_cold_hib_stale() {
+                        q.arm_tvb_idle_work(0);
+                        i += 1;
+                        continue;
+                    }
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
@@ -14510,6 +14530,9 @@ impl Queue {
         }
     }
     fn sksm_ctx(&self) -> Result<&Arc<SksmContext>> { self.sksm_ctx.as_ref().ok_or(ENODEV) }
+    fn is_cold_hib_stale(&self) -> bool {
+        self.cold_hib_epoch.load(Ordering::Acquire) != self.fw.cold_hib_epoch()
+    }
     /// Discard pre-hibernation SKSM graphs and re-seed `SksmContext` once after a cold in-place
     /// hibernation restart. Runs without sending any firmware commands: the restarted firmware has
     /// no state for pre-hibernation graphs, so next submit builds fresh graphs on the same queue
@@ -14528,23 +14551,33 @@ impl Queue {
         if self.cold_hib_epoch.load(Ordering::Acquire) == cur {
             return;
         }
-        let (comp, siblings, rend, rend_sib, rend_claim) = {
+        let (comp, siblings, rend, rend_sib, rend_claim, unclaim_sib) = {
             let mut g = self.inner.lock();
             let comp = g.sksm_compute.take();
             let siblings = core::mem::take(&mut g.sksm_siblings);
             let rend = g.sksm_render.take();
             let rend_sib = g.take_render_sibling();
             let rend_claim = g.sksm_render_claim.take();
+            let unclaim_sib = g.render_sibling_claimed || rend_sib.is_some();
+            g.render_sibling_claimed = false;
             g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
             g.last_fs_kick = [None; RENDER_PAIRS_MAX];
+            g.comp_order = [0; COMPUTE_CHANNELS_MAX];
+            g.render_order = [0; RENDER_PAIRS_MAX];
+            for p in 0..RENDER_PAIRS_MAX {
+                g.render_log.clear_pair(p);
+            }
             if let Some(live) = g.render_live.as_mut() {
                 live.fill(None);
             }
             g.render_live_seq = 0;
             g.want_tvb_promote = false;
             self.sync_has_sibling_stamps(&g);
-            (comp, siblings, rend, rend_sib, rend_claim)
+            (comp, siblings, rend, rend_sib, rend_claim, unclaim_sib)
         };
+        if unclaim_sib {
+            self.unclaim_render_sibling();
+        }
         if let Some(mut sc) = comp {
             self.vm.release_sksm_wns_of(&self.stamp_slot);
             sc.unbind_vm(&self.vm);
@@ -14919,6 +14952,7 @@ impl Queue {
         let g17p = !self.spec.is_classic_or_tier3() && !self.spec.is_m5_family();
         let vm_failed = self.vm.is_faulted();
         if !g17p || !vm_failed { return None; }
+        self.reset_stale_cold_hib_graphs();
         let held = {
             let mut g = self.inner.lock();
             let open = !g.destroyed && g.worker.is_some() && g.closed == Closed::Open;
