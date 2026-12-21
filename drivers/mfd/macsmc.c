@@ -850,7 +850,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 	bool described;
 	int ret;
 
-	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
+	smc = devm_kzalloc_obj(dev, *smc);
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);

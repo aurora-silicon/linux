@@ -93,10 +93,10 @@ fn known_firmware(pdev: &platform::Device<Core<'_>>) -> Result<bool> {
     }
     let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
     let text = node.reserved_mem_region_to_resource_byname(c"fw-text")?;
-    if text.size() != TEXT_SIZE as u64 {
+    if text.size().into_raw() != TEXT_SIZE as u64 {
         return Ok(false);
     }
-    let end = text.start().checked_add(text.size()).ok_or(EINVAL)?;
+    let end = text.start().checked_add(text.size().into_raw()).ok_or(EINVAL)?;
     Ok(matches_25g76(&crate::fwid::copy_stable(text.start()..end)?))
 }
 

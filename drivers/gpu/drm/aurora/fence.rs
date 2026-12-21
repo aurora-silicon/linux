@@ -10,7 +10,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
-use kernel::time::{ClockSource, Monotonic};
+use kernel::time::{ClockId, Monotonic};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
@@ -20,7 +20,7 @@ use crate::shim;
 static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 /// Persistent `drm_gem_shmem_vmap` over a user timestamp BO, shared via `Arc` between a VM's

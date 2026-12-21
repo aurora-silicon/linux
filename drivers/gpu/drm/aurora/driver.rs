@@ -106,7 +106,7 @@ pub(crate) struct AuroraPlatformDriver;
 
 pub(crate) struct AuroraPlatformData<'bound> {
     _drm_dev: ARef<AuroraDrmDevice>,
-    reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
+    reg: Option<Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
     _cooling: Option<CoolingGuard>,
@@ -827,7 +827,7 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 5: Register DRM device */
             let reg_ledger = ledger.clone();
-            let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {
+            let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
@@ -848,7 +848,8 @@ impl platform::Driver for AuroraPlatformDriver {
                     _marker: core::marker::PhantomData,
                 });
                 // SAFETY: `reg` is stored in `AuroraPlatformData<'bound>` and dropped on unbind.
-                let reg = unsafe { drm::Registration::new(dev, drm_unreg, reg_init, 0) }?;
+                let reg = unsafe { drm::Registration::new(dev, drm_unreg, reg_init) };
+                let reg = KBox::pin_init(reg, GFP_KERNEL)?;
                 Ok((drm_aref, reg))
             })() {
                 Ok(pair) => pair,

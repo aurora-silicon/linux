@@ -302,7 +302,7 @@ impl rtkit::Operations for Operations {
         }
         let node = state.dev.as_ref().of_node().ok_or(ENODEV)?;
         let resource = crate::m3::m3_resources::reserved_resource(&node,c_str!("fw-data"))?;
-        if resource.start() != state.data.base || resource.size() != state.data.size {
+        if resource.start() != state.data.base || resource.size().into_raw() != state.data.size {
             return Err(EINVAL);
         }
         // SAFETY: The validated no-map data reservation belongs to this
@@ -337,7 +337,7 @@ impl rtkit::Operations for Operations {
             state.event_messages.fetch_add(1, Ordering::Release);
             if crate::debug::debug_enabled(crate::debug::DebugFlags::SubmitTiming) {
                 dev_info!(state.dev.as_ref(), "M3 G15S_TIMING event monotonic_ns={} messages={}\n",
-                    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get(),
+                    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get(),
                     state.event_messages.load(Ordering::Acquire));
             }
             crate::m3::m3_completion::queue(&state);

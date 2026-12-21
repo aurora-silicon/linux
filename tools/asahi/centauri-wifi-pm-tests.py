@@ -95,8 +95,8 @@ struct centauri_t6050_wifi {
 static const u16 ring_size[5] = {0, 64};
 static unsigned int doorbells, drains, notifications, consumer, tx_drain_rounds, info_logs;
 static unsigned int reads, index_reads, reports, applies, fault_reports;
-static bool rtnl_held, fail_firmware_report, consume_commands;
-#define ASSERT_RTNL() assert(rtnl_held)
+static bool wiphy_held, fail_firmware_report, consume_commands;
+#define lockdep_assert_wiphy(wiphy) assert(wiphy_held)
 static void dev_info(const void *dev, const char *fmt, ...)
 { (void)dev; (void)fmt; info_logs++; }
 static u16 firmware_status, last_cmd6_tlv280_len, mock_fw_transient_status;
@@ -204,14 +204,14 @@ static void netif_wake_queue(struct net_device *netdev) { (void)netdev; }
 static void schedule_work(int *work) { (void)work; }
 static void firmware_report(struct centauri_t6050_wifi *wifi, u32 id, u8 *buffer, int *blob)
 {
-    assert(wifi->lock && rtnl_held && id == 19);
+    assert(wifi->lock && wiphy_held && id == 19);
     assert(buffer == wifi->hw_channels && blob == &wifi->hw_channels_blob);
     reports++;
     if (fail_firmware_report)
         command_fault(wifi);
 }
 static void channels_apply(struct centauri_t6050_wifi *wifi)
-{ assert(wifi->lock && rtnl_held); applies++; }
+{ assert(wifi->lock && wiphy_held); applies++; }
 '''
 
 TESTS = r'''
@@ -233,7 +233,7 @@ static void reset(void)
     wiphy.wifi = &wifi;
     doorbells = drains = notifications = consumer = tx_drain_rounds = info_logs = 0;
     reads = index_reads = reports = applies = fault_reports = 0;
-    rtnl_held = fail_firmware_report = consume_commands = false;
+    wiphy_held = fail_firmware_report = consume_commands = false;
     firmware_status = last_cmd6_tlv280_len = mock_fw_transient_status = 0;
     mock_reply_command = 131073;
     mock_fw_max_events = last_cmd6_tlv280_count = 0;
@@ -300,7 +300,7 @@ static void test_deferred_regulatory(void)
     wifi.configured = true;
     wifi.host_sleep_sent = wifi.transport_sleep_sent = true;
     mock_reply_command = 0;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &world);
     wifi_regulatory(&wiphy, &ca);
     wifi_regulatory(&wiphy, &us);
@@ -347,13 +347,13 @@ static void test_deferred_regulatory(void)
     reset();
     wifi.configured = true;
     wifi.stopping = true;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &us);
     assert(!doorbells && !reports && applies == 1);
     reset();
     wifi.configured = true;
     transport_mode = LOST;
-    rtnl_held = true;
+    wiphy_held = true;
     wifi_regulatory(&wiphy, &us);
     assert(!doorbells && !reports && !wifi.command_failed && applies == 1);
 
