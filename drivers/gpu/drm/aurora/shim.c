@@ -25,6 +25,7 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -64,6 +65,9 @@
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
+#include <asm/cache.h>
+#include <asm/cpufeature.h>
+#include <asm/cputype.h>
 #endif
 
 #include <linux/soc/apple/pmp.h>
@@ -248,7 +252,6 @@ int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
 					u32 *out, size_t count);
 int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 					u64 *out, size_t count);
-bool aurora_shim_of_machine_is_compatible(const char *compat);
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
 				      size_t max_len);
 struct aurora_clpc_ctx;
@@ -279,6 +282,7 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
@@ -296,11 +300,13 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    unsigned long *nr_pages_out,
 			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out);
+			    struct mm_struct **mm_out,
+			    void **frags_out);
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages,
 			       unsigned long file_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm);
+			       bool readonly, struct mm_struct *mm,
+			       void *frags);
 int aurora_shim_userptr_headroom_selftest(void);
 struct aurora_sg_cursor;
 struct aurora_sg_seek_cache;
@@ -308,7 +314,7 @@ int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
 			       size_t start, size_t count);
 int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 				       struct aurora_sg_seek_cache *cache,
-				       struct sg_table *sgt,
+				       struct sg_table *sgt, u64 backing_gen,
 				       size_t start, size_t count);
 void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache);
 void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
@@ -354,11 +360,30 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 #ifdef CONFIG_ARM64
+static size_t aurora_dcache_stride_cached;
+
+static inline size_t aurora_dcache_line_size(void)
+{
+	size_t stride = READ_ONCE(aurora_dcache_stride_cached);
+
+	if (unlikely(!stride)) {
+		u64 ctr = read_sanitised_ftr_reg(SYS_CTR_EL0);
+
+		stride = 4UL << SYS_FIELD_GET(CTR_EL0, DminLine, ctr);
+		WRITE_ONCE(aurora_dcache_stride_cached, stride);
+	}
+	return stride;
+}
+
 static void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 }
 #else
@@ -1531,9 +1556,13 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 #ifdef CONFIG_ARM64
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
 {
-	uintptr_t p = (uintptr_t)addr & ~63UL, end = (uintptr_t)addr + len;
+	size_t stride = aurora_dcache_line_size();
+	uintptr_t p = (uintptr_t)addr & ~(stride - 1);
+	uintptr_t end = (uintptr_t)addr + len;
 
-	for (; p < end; p += 64)
+	if (!len)
+		return;
+	for (; p < end; p += stride)
 		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
 }
 
@@ -3069,11 +3098,6 @@ int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 	return of_property_read_u64_array(dev->of_node, prop, out, count);
 }
 
-bool aurora_shim_of_machine_is_compatible(const char *compat)
-{
-	return compat && of_machine_is_compatible(compat);
-}
-
 int aurora_shim_of_read_chosen_string(const char *prop, char *out,
 				      size_t max_len)
 {
@@ -4041,7 +4065,7 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
 	atomic_set(&ctx->active, 0);
 	/* Only track PMGR GPU busy directly on chips without a CLPC GPU input. */
-	if (!gpu && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
+	if (!apple_clpc_gpu_has_demand(gpu) && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
 		apple_pmgr_gpu_tracking_start();
 		ctx->pmgr_tracked = true;
 	}
@@ -4159,6 +4183,27 @@ u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
 		return 0;
 	return apple_clpc_gpu_power_cap(ctx->gpu);
+}
+
+#define AURORA_CLPC_PROFILE_BALANCED	0U
+#define AURORA_CLPC_PROFILE_LOW_POWER	1U
+#define AURORA_CLPC_PROFILE_PERFORMANCE	2U
+
+u32 aurora_shim_clpc_profile(const struct aurora_clpc_ctx *ctx)
+{
+	enum platform_profile_option prof;
+
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return AURORA_CLPC_PROFILE_BALANCED;
+	prof = apple_clpc_gpu_profile(ctx->gpu);
+	switch (prof) {
+	case PLATFORM_PROFILE_LOW_POWER:
+		return AURORA_CLPC_PROFILE_LOW_POWER;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		return AURORA_CLPC_PROFILE_PERFORMANCE;
+	default:
+		return AURORA_CLPC_PROFILE_BALANCED;
+	}
 }
 
 static struct device *aurora_macsmc_hwmon_lock(void)
@@ -4648,6 +4693,155 @@ static unsigned long aurora_userptr_count_file_lru(struct page **pages,
 	return file_pages;
 }
 
+#ifdef CONFIG_MM_SUBPAGE
+struct aurora_user_fragments {
+	unsigned long count;
+	unsigned long max_records;
+	unsigned long granule;
+	unsigned long per_page;
+	struct user_page_fragment records[];
+};
+
+static struct page *aurora_whole_native_page(const struct user_page_fragment *rec,
+					     unsigned long n,
+					     unsigned long granule)
+{
+	unsigned long i;
+
+	if (!IS_ALIGNED(rec->offset, PAGE_SIZE))
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (rec[i].folio != rec->folio || rec[i].length != granule ||
+		    rec[i].offset != rec->offset + i * granule)
+			return NULL;
+	}
+	return folio_page(rec->folio, rec->offset >> PAGE_SHIFT);
+}
+
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	unsigned long granule = mm_page_size(mm);
+	unsigned long per_page;
+	struct aurora_user_fragments *frags;
+
+	*frags_out = NULL;
+	if (granule >= PAGE_SIZE)
+		return 0;
+
+	per_page = PAGE_SIZE / granule;
+	if (nr_pages > (ULONG_MAX >> PAGE_SHIFT) / per_page)
+		return -ENOMEM;
+
+	frags = kvzalloc(struct_size(frags, records, nr_pages * per_page),
+			 GFP_KERNEL_ACCOUNT);
+	if (!frags)
+		return -ENOMEM;
+
+	frags->max_records = nr_pages * per_page;
+	frags->granule = granule;
+	frags->per_page = per_page;
+	*frags_out = frags;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	struct aurora_user_fragments *frags = frags_opaque;
+	unsigned long start_rec = frags->count;
+	unsigned long length = chunk_pages << PAGE_SHIFT;
+	unsigned long done = 0;
+	unsigned long i;
+
+	while (done < length) {
+		long n;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if (frags->count >= frags->max_records)
+			return -EFAULT;
+
+		n = pin_user_fragments_remote(mm, start + done, length - done,
+					      gup_flags,
+					      frags->records + frags->count,
+					      frags->max_records - frags->count);
+		if (n <= 0)
+			return n ? n : -EFAULT;
+		for (i = frags->count; i < frags->count + n; i++)
+			done += frags->records[i].length;
+		frags->count += n;
+	}
+
+	if (frags->count - start_rec != chunk_pages * frags->per_page)
+		return -EFAULT;
+
+	for (i = 0; i < chunk_pages; i++) {
+		const struct user_page_fragment *rec =
+			&frags->records[start_rec + i * frags->per_page];
+
+		pages[i] = aurora_whole_native_page(rec, frags->per_page,
+						    frags->granule);
+		if (!pages[i])
+			return -EFAULT;
+	}
+	return (long)chunk_pages;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (frags) {
+		struct aurora_user_fragments *sub = frags;
+
+		if (sub->count)
+			release_user_fragments(sub->records, sub->count, dirty);
+		kvfree(sub);
+	} else if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#else
+static int aurora_userptr_alloc_fragments(struct mm_struct *mm,
+					  unsigned long nr_pages,
+					  void **frags_out)
+{
+	*frags_out = NULL;
+	return 0;
+}
+
+static long aurora_pin_user_fragments_chunk(struct mm_struct *mm,
+					    unsigned long start,
+					    unsigned long chunk_pages,
+					    unsigned int gup_flags,
+					    struct page **pages,
+					    void *frags_opaque)
+{
+	return -EOPNOTSUPP;
+}
+
+static void aurora_release_pinned_pages(struct page **pages,
+					unsigned long nr_pages, void *frags,
+					bool dirty, bool dirty_lock)
+{
+	if (nr_pages) {
+		if (dirty_lock)
+			unpin_user_pages_dirty_lock(pages, nr_pages, dirty);
+		else
+			unpin_user_pages(pages, nr_pages);
+	}
+}
+#endif
+
 /*
  * Pins @size bytes at @userptr in the current process, long-term, and maps
  * them for @dev. All of the range is pinned or none of it. Fails with -ENOMEM
@@ -4661,7 +4855,8 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    unsigned long *nr_pages_out,
 			    unsigned long *file_pages_out,
 			    struct sg_table **sgt_out,
-			    struct mm_struct **mm_out)
+			    struct mm_struct **mm_out,
+			    void **frags_out)
 {
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
@@ -4671,6 +4866,7 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	unsigned long done = 0;
 	struct page **pages;
 	struct sg_table *sgt;
+	void *frags = NULL;
 	u64 reserve = 0;
 	int ret;
 
@@ -4699,6 +4895,12 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	if (!pages)
 		return -ENOMEM;
 
+	ret = aurora_userptr_alloc_fragments(mm, nr_pages, &frags);
+	if (ret) {
+		kvfree(pages);
+		return ret;
+	}
+
 	while (done < nr_pages) {
 		unsigned long chunk = min(nr_pages - done,
 					  AURORA_USERPTR_PIN_CHUNK);
@@ -4712,8 +4914,17 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 		}
 		if (enforce)
 			avail_before = aurora_userptr_mem_available();
-		pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
-					     chunk, gup_flags, pages + done);
+		if (frags)
+			pinned = aurora_pin_user_fragments_chunk(mm,
+								 userptr + (done << PAGE_SHIFT),
+								 chunk,
+								 gup_flags,
+								 pages + done,
+								 frags);
+		else
+			pinned = pin_user_pages_fast(userptr + (done << PAGE_SHIFT),
+						     chunk, gup_flags,
+						     pages + done);
 		if (pinned <= 0) {
 			ret = pinned ? (int)pinned : -EFAULT;
 			goto unpin;
@@ -4747,7 +4958,8 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 		goto free_sgt;
 
 	ret = dma_map_sgtable(dev, sgt,
-			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
+			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL,
+			      DMA_ATTR_SKIP_CPU_SYNC);
 	if (ret)
 		goto free_table;
 
@@ -4759,6 +4971,7 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	*file_pages_out = file_pages;
 	*sgt_out = sgt;
 	*mm_out = mm;
+	*frags_out = frags;
 	return 0;
 
 free_table:
@@ -4766,8 +4979,7 @@ free_table:
 free_sgt:
 	kfree(sgt);
 unpin:
-	if (done)
-		unpin_user_pages(pages, done);
+	aurora_release_pinned_pages(pages, done, frags, false, false);
 	if (file_pages)
 		si_mem_account_pinned_file_pages(-(long)file_pages);
 	kvfree(pages);
@@ -4777,19 +4989,21 @@ unpin:
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages,
 			       unsigned long file_pages, struct sg_table *sgt,
-			       bool readonly, struct mm_struct *mm)
+			       bool readonly, struct mm_struct *mm,
+			       void *frags)
 {
 	if (sgt) {
 		if (dev)
 			dma_unmap_sgtable(dev, sgt,
 					  readonly ? DMA_TO_DEVICE
 						   : DMA_BIDIRECTIONAL,
-					  0);
+					  DMA_ATTR_SKIP_CPU_SYNC);
 		sg_free_table(sgt);
 		kfree(sgt);
 	}
 	if (pages) {
-		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
+		aurora_release_pinned_pages(pages, nr_pages, frags, !readonly,
+					    true);
 		kvfree(pages);
 	}
 	if (file_pages)
@@ -4978,6 +5192,7 @@ struct aurora_sg_seek_cache {
 	u64 prefix_bytes;
 	u64 total_bytes;
 	u8 nonzero_seeks;
+	u64 backing_gen;
 };
 
 void aurora_shim_sg_seek_cache_free(struct aurora_sg_seek_cache *cache)
@@ -5043,7 +5258,7 @@ static void aurora_sg_seek_build(struct aurora_sg_seek_cache *cache,
 
 int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 				       struct aurora_sg_seek_cache *cache,
-				       struct sg_table *sgt,
+				       struct sg_table *sgt, u64 backing_gen,
 				       size_t start, size_t count)
 {
 	u64 skip, need;
@@ -5056,10 +5271,17 @@ int aurora_shim_sg_cursor_init_indexed(struct aurora_sg_cursor *c,
 	if (!cache || start == 0 || sgt->nents <= 1)
 		return aurora_shim_sg_cursor_init(c, sgt, start, count);
 
-	if (cache->sgt != sgt || cache->nents != sgt->nents) {
+	/*
+	 * A released shmem table is kfree()d and a later rebuild may reuse its
+	 * address and entry count, so the table pointer alone cannot tell a
+	 * stale index apart: the owner bumps @backing_gen before each release.
+	 */
+	if (cache->sgt != sgt || cache->nents != sgt->nents ||
+	    cache->backing_gen != backing_gen) {
 		aurora_shim_sg_seek_cache_free(cache);
 		cache->sgt = sgt;
 		cache->nents = sgt->nents;
+		cache->backing_gen = backing_gen;
 	}
 
 	/* Keep the first nonzero seek linear without index allocation. */
@@ -5127,24 +5349,24 @@ int aurora_shim_sg_seek_index_selftest(void)
 	sgt.nents = segs;
 
 	/* Zero-offset seek must NOT allocate index. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1) || cache.ends) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 0, 1) || cache.ends) {
 		ret = 1;
 		goto out;
 	}
 	/* First nonzero seek must stay linear (no index yet). */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, 1) || cache.ends) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 1, 1) || cache.ends) {
 		ret = 2;
 		goto out;
 	}
 	/* Second nonzero seek lazily builds the index covering all 32 segments. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 2, 1) ||
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, 2, 1) ||
 	    !cache.ends || cache.indexed != segs) {
 		ret = 3;
 		goto out;
 	}
 	/* Verify exact equivalence with linear cursor across every single page offset. */
 	for (i = 0; i < total_pages; i++) {
-		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, i, 1) ||
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0, i, 1) ||
 		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
 			ret = 10 + (int)i;
 			goto out;
@@ -5157,9 +5379,42 @@ int aurora_shim_sg_seek_index_selftest(void)
 		}
 	}
 	/* Out-of-range request must return -EINVAL. */
-	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, total_pages, 1) != -EINVAL) {
+	if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 0,
+					       total_pages, 1) != -EINVAL) {
 		ret = 4;
 		goto out;
+	}
+
+	/*
+	 * Release and rebuild the table at the same address with the same
+	 * number of entries but different segment lengths, as a shmem BO's
+	 * idle release and restore can. The index built over the old table
+	 * must not be used once the backing generation moves on.
+	 */
+	sg_free_table(&sgt);
+	if (sg_alloc_table(&sgt, segs, GFP_KERNEL)) {
+		aurora_shim_sg_seek_cache_free(&cache);
+		return -ENOMEM;
+	}
+	for_each_sg(sgt.sgl, sg, segs, i) {
+		unsigned int np = 4 - (i % 4);
+
+		sg_dma_address(sg) = (u64)(i + 101) * SZ_1G;
+		sg_dma_len(sg) = np * PAGE_SIZE;
+	}
+	sgt.nents = segs;
+	for (i = 1; i < total_pages; i++) {
+		if (aurora_shim_sg_cursor_init_indexed(&c_idx, &cache, &sgt, 1, i, 1) ||
+		    aurora_shim_sg_cursor_init(&c_lin, &sgt, i, 1)) {
+			ret = 5000 + (int)i;
+			goto out;
+		}
+		aurora_shim_sg_cursor_fill(&c_idx, &addr_idx, 1);
+		aurora_shim_sg_cursor_fill(&c_lin, &addr_lin, 1);
+		if (addr_idx != addr_lin) {
+			ret = 6000 + (int)i;
+			goto out;
+		}
 	}
 
 out:

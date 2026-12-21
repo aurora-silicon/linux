@@ -4,6 +4,7 @@
 //! compile-time-verified wire structures (zero proc-macro codegen).
 
 use crate::chip::{ChipSpec, ClassicHandoff};
+use crate::fw_compat::FIXED_PROFILE_MIN;
 use crate::shim;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -119,9 +120,9 @@ pub(crate) struct AbiProfile {
 
 static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
-    major: 27,
-    minor: 2,
-    patch: 0,
+    major: FIXED_PROFILE_MIN[0],
+    minor: FIXED_PROFILE_MIN[1],
+    patch: FIXED_PROFILE_MIN[2],
     initdata_root_size: 0x4000,
     compute_ti_spill_launch: false,
 };
@@ -144,9 +145,9 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
 
 static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
-    major: 27,
-    minor: 2,
-    patch: 0,
+    major: FIXED_PROFILE_MIN[0],
+    minor: FIXED_PROFILE_MIN[1],
+    patch: FIXED_PROFILE_MIN[2],
     initdata_root_size: 0xc000,
     compute_ti_spill_launch: false,
 };
@@ -177,30 +178,6 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
     compute_ti_spill_launch: false,
 };
-
-/// Parses a dotted ASCII OS firmware version string (`"major.minor"` or `"major.minor.patch"`,
-/// optionally NUL-terminated) from `/chosen` into `[major, minor, patch]`.
-pub(crate) fn parse_os_fw_version(raw: &[u8]) -> Option<[u32; 3]> {
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let text = &raw[..end];
-    if text.is_empty() {
-        return None;
-    }
-    let mut ver = [0u32; 3];
-    let mut count = 0usize;
-    for part in text.split(|&b| b == b'.') {
-        if count >= 3 || part.is_empty() || part.len() > 4 || !part.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let mut val = 0u32;
-        for &b in part {
-            val = val * 10 + u32::from(b - b'0');
-        }
-        ver[count] = val;
-        count += 1;
-    }
-    (count >= 2).then_some(ver)
-}
 
 /// Maps a parsed HAL300 `[major, minor, patch]` firmware version tuple to its ABI profile.
 pub(crate) const fn hal300_profile_for_version(ver: [u32; 3]) -> &'static AbiProfile {
@@ -233,32 +210,10 @@ fn chosen_g18g_firmware_profile() -> Option<&'static AbiProfile> {
     None
 }
 
-fn chosen_os_fw_version() -> Option<[u32; 3]> {
-    for prop in [c"aurora,os-fw-version", c"asahi,os-fw-version"] {
-        let mut buf = [0u8; 32];
-        if shim::of_read_chosen_string(prop, &mut buf) == 0 {
-            if let Some(ver) = parse_os_fw_version(&buf) {
-                return Some(ver);
-            }
-        }
-    }
-    None
-}
-
-/// Reads the booted OS firmware version from the GPU node's `apple,firmware-version`, falling back
-/// to `/chosen/{aurora,asahi},os-fw-version`.
-pub(crate) fn read_os_fw_version(dev: *mut bindings::device) -> Option<[u32; 3]> {
-    let mut ver = [0u32; 3];
-    if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
-        return Some(ver);
-    }
-    chosen_os_fw_version()
-}
-
 /// Profile of the booted firmware. Classic parts run 27.2; SKSM parts read the booted firmware
 /// release from `apple,firmware-version` or `/chosen/{aurora,asahi},os-fw-version` (defaulting to
 /// 27.0 on M5 when neither is present).
-pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
+pub(crate) fn select_profile(spec: &ChipSpec, version: Option<[u32; 3]>) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
             &PROFILE_CLASSIC_G15_27_2
@@ -275,7 +230,7 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
                     return prof;
                 }
             }
-            read_os_fw_version(dev).map_or(
+            version.map_or(
                 if spec.is_hal400() {
                     &PROFILE_HAL300_27_2
                 } else {
@@ -287,16 +242,16 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
     }
 }
 
-/// Whether `spec` runs only the single-ASC SKSM 26B123 protocol of its profile `prof` and the
-/// booted OS firmware `fw_ver` predates that profile's release. Such a spec has no profile for
-/// older firmware (the T6040 and T6041 have none for 25G83, macOS 26.x): starting the 27.2
-/// protocol against it would talk to firmware with other structures, so probe refuses instead.
+/// Only Classic and single-ASC SKSM have a fixed minimum release. Tier 3
+/// validates its own handoff, and the multi-release paths select the ABI
+/// from the booted version or a firmware receipt (which takes precedence).
 pub(crate) fn firmware_predates_profile(
     spec: &ChipSpec,
     prof: &AbiProfile,
     fw_ver: [u32; 3],
 ) -> bool {
-    spec.is_sksm_v26b123() && fw_ver < [prof.major, prof.minor, prof.patch]
+    (spec.is_classic() || spec.is_sksm_v26b123())
+        && fw_ver < [prof.major, prof.minor, prof.patch]
 }
 
 /// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).

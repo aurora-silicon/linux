@@ -25,7 +25,7 @@ use crate::fence::{FwTimes, StampSlot, TsDropNode};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
-use crate::shim::{self, IoRegion};
+use crate::shim::{self, IoRegion, PinnedPages};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW, PTE_GPU_FW_CACHED_RW,
     PTE_GPU_FW_SHARED_RW,
@@ -35,8 +35,8 @@ use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
     self, PbSlotAllocator, SceneScratchLayout, SlotToken, PB_AUX_FB_BYTES, PB_BLOCK_CTL_BYTES,
-    PB_BLOCK_LIST_BYTES, PB_BLOCK_SIZE, PB_COUNTER_BYTES, PB_KERNEL_BUF_BYTES, PB_PAGE_LIST_BYTES,
-    PB_STATS_BYTES,
+    PB_BLOCK_LIST_BYTES, PB_BLOCK_SIZE, PB_COUNTER_BYTES, PB_KERNEL_BUF_BYTES, PB_MAX_BLOCKS,
+    PB_MAX_BLOCKS_NOMEMLESS, PB_PAGE_LIST_BYTES, PB_STATS_BYTES,
 };
 use crate::v27_2_dt::V27_2DtConfig;
 use crate::v27_2_hw::{self, HwConfigV27_2, TTB1_BASE_39BIT};
@@ -85,6 +85,12 @@ pub(crate) const TIER3_RENDER_CLUSTER_TILEMAPS_VA: u64 = 0x71_0180_0000;
 pub(crate) const TIER3_RENDER_CLUSTER_META_VA: u64 = 0x71_01c0_0000;
 /// Lower TTB0 stride separating each pipelined render pass slot's client buffers (16 MiB).
 pub(crate) const TIER3_RENDER_SLOT_STRIDE: u64 = 0x0100_0000;
+/// On-demand per-VM lower TTB0 VAs for oversized render `tpc_buf` and `tilemap_buf`
+/// (e.g. 16384x16384 framebuffers exceeding the per-slot 1 MiB / 4 MiB fixed buffers).
+pub(crate) const TIER3_RENDER_LARGE_TPC_VA: u64 = 0x71_1000_0000;
+pub(crate) const TIER3_RENDER_LARGE_TILEMAP_VA: u64 = 0x71_2000_0000;
+pub(crate) const RENDER_LARGE_TPC_MAX_BYTES: usize = 0x1000_0000;
+pub(crate) const RENDER_LARGE_TILEMAP_MAX_BYTES: usize = 0x1000_0000;
 const RENDER_SCENE_HEAPMETA_OFF: usize = 0x1_4000;
 const RENDER_SCENE_PREEMPT_OFF: usize = 0x5_0000;
 pub(crate) const RENDER_SCENE_SCRATCH_BYTES: usize = 0x20_0000;
@@ -492,21 +498,22 @@ pub(crate) fn tier3_pick_comp_queue(
     }
     best
 }
-/// Render group / submission channels (group 0: TA=0, FS=1).
-const RENDER_GROUP: usize = 0;
-const TA_SUBMISSION_RING: usize = 0;
-const FS_SUBMISSION_RING: usize = 1;
-const TA_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL;
-const FS_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | 1;
+/// Render group / submission channels (group 2, matching compute's normal priority).
+pub(crate) const RENDER_GROUP: usize = 2;
+pub(crate) const TA_SUBMISSION_RING: usize = 3 * RENDER_GROUP;
+pub(crate) const FS_SUBMISSION_RING: usize = 3 * RENDER_GROUP + 1;
+pub(crate) const TA_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP) as u64;
+pub(crate) const FS_DOORBELL: u64 = V27_2_MSG_TX_DOORBELL | (4 * RENDER_GROUP + 1) as u64;
 /// Coalesced doorbell bits for Tier 3 async batching.
 pub(crate) const TIER3_DB_COMPUTE: u8 = 1 << 0;
 pub(crate) const TIER3_DB_FS: u8 = 1 << 1;
 pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 /// Initial and maximum TVB blocks held by one Tier 3 parameter buffer.
 /// 64 blocks (8 MiB) prevents TA/FS pipelining stalls across 4 concurrent 1080p
-/// geometry scenes before overflow stats trigger proactive growth.
+/// geometry scenes before overflow stats trigger proactive growth; maximum matches
+/// `PB_MAX_BLOCKS` (6579 blocks / ~822 MiB, sized by `PB_BLOCK_LIST_BYTES`).
 const INITIAL_TVB_BLOCKS: u32 = 64;
-const MAX_TVB_BLOCKS: u32 = 1024;
+const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
@@ -956,13 +963,28 @@ pub(crate) const fn tier3_render_slot_unlinked(
     pub_ta_reg == 0 && pub_fs_reg == 0 && spare_ta_reg == 0 && spare_fs_reg == 0
 }
 
+/// Returns true when a Tier 3 render must emit a prior-FS firmware barrier on `fs_queue`
+/// before its own `OWN_BARRIER(TA)` and fragment command.
+///
+/// Firmware 27.2 can overlap back-to-back fragment commands on `fs_queue` unless ordered by
+/// an explicit barrier record: when `frag_prior_render != 0` (e.g. `DRM_ASAHI_RENDER_FRAGMENT_BARRIERS`
+/// where TA pipelines ahead of the prior render's FS), the fragment half must wait on the prior
+/// in-flight fragment stamp before starting.
+pub(crate) const fn tier3_render_needs_fs_barrier(
+    frag_prior_render: u64,
+    active_scenes: usize,
+    last_fs_stamp: Option<u32>,
+) -> bool {
+    frag_prior_render != 0 && active_scenes > 0 && last_fs_stamp.is_some()
+}
+
 /// Device-scoped Tier 3 parameter buffer and 16-slot render command pool (per-VM render
 /// scratch lives in `Vm::ensure_tier3_render_scratch` so VM switches never scrub).
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
-    tvb_blocks: KVec<FwObj>,
+    tvb_blocks: KVec<PinnedPages>,
     cmd_pool: KBox<Tier3RenderCmdPool>,
     cmd_pub_side: [usize; RENDER_CMD_SLOTS],
     cmd_state: [RenderCmdSlotState; RENDER_CMD_SLOTS],
@@ -974,9 +996,11 @@ struct Tier3RenderState {
     allocated_blocks: u32,
     published_blocks: u32,
     counter_seq: u32,
+    last_fs_stamp: Option<u32>,
     last_vm_uid: u64,
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
+    records_late_since: Option<Instant<Monotonic>>,
 }
 
 impl Tier3RenderState {
@@ -989,7 +1013,11 @@ impl Tier3RenderState {
     }
 
     #[inline(never)]
-    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<KBox<Self>> {
+    fn new(
+        raw_dev: *mut bindings::device,
+        pool: &Arc<FwPool>,
+        layout: &Layout,
+    ) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
@@ -1000,7 +1028,7 @@ impl Tier3RenderState {
 
         let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
-            let blk = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+            let blk = PinnedPages::new(raw_dev, PB_BLOCK_SIZE)?;
             v27_2_buffer::encode_block_descriptor(
                 slice_mut(&pb.block_list),
                 blk_idx as usize,
@@ -1041,9 +1069,11 @@ impl Tier3RenderState {
                 allocated_blocks: INITIAL_TVB_BLOCKS,
                 published_blocks: INITIAL_TVB_BLOCKS,
                 counter_seq: 0,
+                last_fs_stamp: None,
                 last_vm_uid: 0,
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
+                records_late_since: None,
             },
             GFP_KERNEL,
         )?)
@@ -1064,7 +1094,7 @@ impl Tier3RenderState {
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
             batch.push(
-                (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_CACHED_RW),
+                (Self::tvb_block_va(blk_idx), blk.pages(), PTE_GPU_CACHED_RW),
                 GFP_KERNEL,
             )?;
         }
@@ -1080,14 +1110,19 @@ impl Tier3RenderState {
         Ok(())
     }
 
-    fn grow_blocks(&mut self, pool: &Arc<FwPool>, add: u32, update_published: bool) -> bool {
+    fn grow_blocks(
+        &mut self,
+        raw_dev: *mut bindings::device,
+        add: u32,
+        update_published: bool,
+    ) -> bool {
         let target = self.allocated_blocks.saturating_add(add);
         if target > MAX_TVB_BLOCKS {
             return false;
         }
         let prev = self.allocated_blocks;
         for blk_idx in prev..target {
-            let Ok(blk) = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true) else {
+            let Ok(blk) = PinnedPages::new(raw_dev, PB_BLOCK_SIZE) else {
                 self.tvb_blocks.truncate(prev as usize);
                 return false;
             };
@@ -1120,7 +1155,7 @@ impl Tier3RenderState {
                     };
                     if batch
                         .push(
-                            (Self::tvb_block_va(blk_idx), &blk.pages, PTE_GPU_CACHED_RW),
+                            (Self::tvb_block_va(blk_idx), blk.pages(), PTE_GPU_CACHED_RW),
                             GFP_KERNEL,
                         )
                         .is_err()
@@ -1173,6 +1208,7 @@ struct Tier3SubmitInner {
     last_comp_vm_uid: [u64; COMP_QUEUES],
     sequence: u64,
     auto_pm: v27_2_abi::AutoPmState,
+    comp_records_late_since: Option<Instant<Monotonic>>,
 }
 
 struct Tier3BootTables {
@@ -1190,7 +1226,9 @@ struct Tier3BootTables {
 
 impl Tier3SubmitInner {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn new_boxed(
+        raw_dev: *mut bindings::device,
         compute_queues: [KBox<Tier3DmQueue>; COMP_QUEUES],
         ta_queue: KBox<Tier3DmQueue>,
         fs_queue: KBox<Tier3DmQueue>,
@@ -1201,7 +1239,7 @@ impl Tier3SubmitInner {
     ) -> Result<(KBox<Self>, usize)> {
         let comp_pool = Tier3CompPool::new(pool, layout, preempt1)?;
         let comp_preempt_bytes = comp_pool.preempt_bytes;
-        let render = Tier3RenderState::new(pool, layout)?;
+        let render = Tier3RenderState::new(raw_dev, pool, layout)?;
         let slot = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         Ok((
             slot.write(Self {
@@ -1218,6 +1256,7 @@ impl Tier3SubmitInner {
                 last_comp_vm_uid: [0; COMP_QUEUES],
                 sequence: 1,
                 auto_pm,
+                comp_records_late_since: None,
             }),
             comp_preempt_bytes,
         ))
@@ -1418,12 +1457,31 @@ impl Tier3Runtime {
         let _ = gate.completed_compute_q(0, raw_pos, fw);
     }
 
+    /// Bitmask of Tier 3 stamp slots that currently have unretired fences: bits
+    /// `0..COMP_QUEUES` cover compute queues and bit `COMP_QUEUES` covers render.
+    #[inline]
+    pub(crate) fn in_flight_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (qi, slot) in self.comp_slots.iter().enumerate() {
+            if slot.in_flight() != 0 {
+                mask |= 1u8 << qi;
+            }
+        }
+        if self.render_slot.in_flight() != 0 {
+            mask |= 1u8 << COMP_QUEUES;
+        }
+        mask
+    }
+
     /// True when the last service pass left compute or render outstanding and that queue
     /// is still inside its progress window: the caller arms one delayed service pass.
     pub(crate) fn recheck_due(&self) -> bool {
         let (comp_out, render_out) = {
             let gate = self.cursor_gate.lock();
-            (gate.compute_outstanding(), gate.render_outstanding())
+            (
+                gate.compute_outstanding() || self.comp_slots.iter().any(|s| s.in_flight() != 0),
+                gate.render_outstanding() || self.render_slot.in_flight() != 0,
+            )
         };
         if !comp_out && !render_out {
             return false;
@@ -1762,6 +1820,7 @@ impl Tier3Runtime {
             s.render.slot_state[bidx] = RenderSlotState::Free;
             s.render.active_scenes = s.render.active_scenes.saturating_sub(1);
             if s.render.active_scenes == 0 {
+                s.render.last_fs_stamp = None;
                 s.render.active_render_vm = None;
                 if let Some(tok) = s.render.pb_token {
                     s.render.pb_slots.release(tok);
@@ -1864,6 +1923,8 @@ impl Tier3Runtime {
             }
             s.comp_in_flight = 0;
             s.comp_tx_pending_mask = 0;
+            s.comp_records_late_since = None;
+            s.render.records_late_since = None;
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
                     s.render.slot_state[bidx] = RenderSlotState::Free;
@@ -1876,6 +1937,7 @@ impl Tier3Runtime {
             }
             if s.render.active_scenes != 0 {
                 s.render.active_scenes = 0;
+                s.render.last_fs_stamp = None;
                 s.render.active_render_vm = None;
                 if let Some(tok) = s.render.pb_token {
                     s.render.pb_slots.release(tok);
@@ -2462,6 +2524,7 @@ impl Tier3Runtime {
         )?;
 
         let (submit_inner, comp_preempt_bytes) = Tier3SubmitInner::new_boxed(
+            raw_dev,
             compute_queues,
             ta_queue,
             fs_queue,
@@ -2718,49 +2781,112 @@ impl Tier3Runtime {
         if (((s.comp_tx_pending_mask & bit) == 0)
             && self.tx_ring_free(V27_2_CHAN_COMPUTE_PRIO2) < need_tx)
             || !s.compute_queues[qi].can_push(1)
-            || total_comp_in_flight >= v27_2_abi::POOL_SLOTS
+            || total_comp_in_flight >= v27_2_abi::POOL_SLOTS - 1
         {
             let wait_f = self.comp_slots[qi]
                 .oldest_pending()
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
             return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
-        let off = loop {
-            let Some(cand) = s.comp_pool.state.allocate() else {
-                let wait_f = self.comp_slots[qi]
-                    .oldest_pending()
-                    .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
-                if let Some(f) = wait_f {
-                    return Ok(Tier3Submit::Wait(f));
-                }
-                if s.compute_queues.iter().any(|q| q.announced) {
-                    let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
-                }
-                return Ok(Tier3Submit::Retry);
-            };
-            if let Some(pub_off) = s.comp_pool.state.published_offsets(cand.slot) {
+
+        const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
+        let busy_mask = s.comp_pool.state.busy_mask();
+        let unacked_mask = s.comp_pool.state.unacked_mask();
+        let blocked = busy_mask | unacked_mask;
+        let start = s.comp_pool.state.next_slot();
+        let mut chosen = None;
+        let mut free = 0usize;
+        shim::dsb_ld();
+        for k in 0..v27_2_abi::POOL_SLOTS {
+            let slot = (start + k) % v27_2_abi::POOL_SLOTS;
+            if (blocked & (1u64 << slot)) != 0 {
+                continue;
+            }
+            if let Some(pub_off) = s.comp_pool.state.published_offsets(slot) {
                 // SAFETY: `pub_off.tracking` and `pub_off.cursor` lie within pool allocations.
                 let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(pub_off.tracking) };
                 // SAFETY: as above.
                 let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(pub_off.cursor) };
-                shim::dsb_ld();
                 if rd32_vol(trk_cpu, 0x94) != 0 {
                     let _ = Self::try_reap_tracking_pair(trk_cpu, cur_cpu);
-                    s.comp_pool.state.retire(cand.slot, true);
                     continue;
                 }
             }
-            // SAFETY: `cand.tracking` and `cand.cursor` lie within pool allocations.
-            let spare_trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(cand.tracking) };
+            let Some(spare_off) =
+                v27_2_pool::slot_offsets(slot, s.comp_pool.state.spare_buffer(slot))
+            else {
+                continue;
+            };
+            // SAFETY: `spare_off.tracking` and `spare_off.cursor` lie within pool allocations.
+            let spare_trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(spare_off.tracking) };
             // SAFETY: as above.
-            let spare_cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(cand.cursor) };
-            shim::dsb_ld();
+            let spare_cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(spare_off.cursor) };
             if rd32_vol(spare_trk_cpu, 0x94) != 0 {
                 let _ = Self::try_reap_tracking_pair(spare_trk_cpu, spare_cur_cpu);
-                s.comp_pool.state.retire(cand.slot, true);
                 continue;
             }
-            break cand;
+            if chosen.is_none() {
+                chosen = Some(slot);
+            }
+            free += 1;
+            if free > 1 {
+                break;
+            }
+        }
+        let chosen_slot = match v27_2_abi::pool_admission(free, 1, blocked != 0) {
+            v27_2_abi::PoolAdmission::Take => {
+                s.comp_records_late_since = None;
+                chosen
+            }
+            v27_2_abi::PoolAdmission::Settle if busy_mask != 0 => {
+                s.comp_records_late_since = None;
+                let wait_f = self.comp_slots[qi]
+                    .oldest_pending()
+                    .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
+                return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
+            v27_2_abi::PoolAdmission::Settle => {
+                let expired = match s.comp_records_late_since {
+                    None => {
+                        s.comp_records_late_since = Some(Instant::<Monotonic>::now());
+                        false
+                    }
+                    Some(since) => {
+                        since.elapsed() >= Delta::from_millis(TIER3_RECORDS_LATE_TIMEOUT_MS)
+                    }
+                };
+                if !expired {
+                    return Ok(Tier3Submit::Retry);
+                }
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for the lifetime of `Tier3Runtime`.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_warn!(
+                        dev,
+                        "Tier 3 compute pool records late (unacked={:#x}); using last free slot\n",
+                        unacked_mask,
+                    );
+                }
+                s.comp_records_late_since = None;
+                chosen
+            }
+            v27_2_abi::PoolAdmission::Unlink => {
+                s.comp_records_late_since = None;
+                None
+            }
+        };
+        let Some(off) = chosen_slot.and_then(|slot| s.comp_pool.state.allocate_slot(slot)) else {
+            let wait_f = self.comp_slots[qi]
+                .oldest_pending()
+                .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
+            if let Some(f) = wait_f {
+                return Ok(Tier3Submit::Wait(f));
+            }
+            if s.compute_queues.iter().any(|q| q.announced) {
+                let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
+            }
+            return Ok(Tier3Submit::Retry);
         };
         s.last_comp_vm_uid[qi] = vm_uid;
 
@@ -2916,13 +3042,15 @@ impl Tier3Runtime {
         }
 
         let multi_cluster = self.topo.num_clusters_total > 1 && cluster_cfg.is_some();
+        let need_large_tpc = scratch_layout.tpc_bytes > RENDER_TPC_BYTES;
+        let need_large_tilemap = scratch_layout.tvb_tilemap_bytes > RENDER_TILEMAP_BYTES;
         if scratch_layout.user_buffer_bytes > RENDER_SCENE_HEAPMETA_OFF
             || RENDER_SCENE_HEAPMETA_OFF + scratch_layout.tvb_heapmeta_bytes
                 > RENDER_SCENE_PREEMPT_OFF
             || RENDER_SCENE_PREEMPT_OFF + scratch_layout.preempt_total_bytes
                 > RENDER_SCENE_SCRATCH_BYTES
-            || scratch_layout.tpc_bytes > RENDER_TPC_BYTES
-            || scratch_layout.tvb_tilemap_bytes > RENDER_TILEMAP_BYTES
+            || scratch_layout.tpc_bytes > RENDER_LARGE_TPC_MAX_BYTES
+            || scratch_layout.tvb_tilemap_bytes > RENDER_LARGE_TILEMAP_MAX_BYTES
             || (eff_clusters > 1
                 && (!multi_cluster
                     || scratch_layout.cluster_tilemaps_bytes > RENDER_CLUSTER_TILEMAPS_BYTES
@@ -2959,6 +3087,12 @@ impl Tier3Runtime {
                 .latest_pending()
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
+        if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
+            return Ok(self
+                .render_slot
+                .latest_pending()
+                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+        }
 
         let start = s.render.next_buf;
         let mut bidx = None;
@@ -2976,8 +3110,19 @@ impl Tier3Runtime {
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         };
 
+        const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
         let cmd_start = s.render.next_cmd_slot;
         let mut cidx = None;
+        let mut free_cmd = 0usize;
+        let mut render_busy = false;
+        let mut render_unacked = false;
+        for st in s.render.cmd_state.iter() {
+            match st {
+                RenderCmdSlotState::InFlight { .. } => render_busy = true,
+                RenderCmdSlotState::Unacked => render_unacked = true,
+                RenderCmdSlotState::Free => {}
+            }
+        }
         for i in 0..RENDER_CMD_SLOTS {
             let idx = (cmd_start + i) % RENDER_CMD_SLOTS;
             if s.render.cmd_state[idx] != RenderCmdSlotState::Free {
@@ -3034,9 +3179,56 @@ impl Tier3Runtime {
                 }
                 continue;
             }
-            cidx = Some(idx);
-            break;
+            if cidx.is_none() {
+                cidx = Some(idx);
+            }
+            free_cmd += 1;
+            if free_cmd > 1 {
+                break;
+            }
         }
+        let cidx = match v27_2_abi::pool_admission(free_cmd, 1, render_busy || render_unacked) {
+            v27_2_abi::PoolAdmission::Take => {
+                s.render.records_late_since = None;
+                cidx
+            }
+            v27_2_abi::PoolAdmission::Settle if render_busy => {
+                s.render.records_late_since = None;
+                return Ok(self
+                    .render_slot
+                    .oldest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
+            v27_2_abi::PoolAdmission::Settle => {
+                let expired = match s.render.records_late_since {
+                    None => {
+                        s.render.records_late_since = Some(Instant::<Monotonic>::now());
+                        false
+                    }
+                    Some(since) => {
+                        since.elapsed() >= Delta::from_millis(TIER3_RECORDS_LATE_TIMEOUT_MS)
+                    }
+                };
+                if !expired {
+                    return Ok(Tier3Submit::Retry);
+                }
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for the lifetime of `Tier3Runtime`.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_warn!(
+                        dev,
+                        "Tier 3 render pool records late; using last free command slot\n",
+                    );
+                }
+                s.render.records_late_since = None;
+                cidx
+            }
+            v27_2_abi::PoolAdmission::Unlink => {
+                s.render.records_late_since = None;
+                None
+            }
+        };
         let Some(cidx) = cidx else {
             if let Some(f) = self.render_slot.oldest_pending() {
                 return Ok(Tier3Submit::Wait(f));
@@ -3050,8 +3242,16 @@ impl Tier3Runtime {
             return Ok(Tier3Submit::Retry);
         };
 
+        let prev_fs_stamp = s.render.last_fs_stamp;
+        let need_fs_barrier = tier3_render_needs_fs_barrier(
+            r.frag_prior_render,
+            s.render.active_scenes,
+            prev_fs_stamp,
+        );
+        let fs_cmds_needed = if need_fs_barrier { 3 } else { 2 };
+
         if !self.tx_ring_has_space(FS_SUBMISSION_RING)
-            || !s.fs_queue.can_push(2)
+            || !s.fs_queue.can_push(fs_cmds_needed)
             || !self.tx_ring_has_space(TA_SUBMISSION_RING)
             || !s.ta_queue.can_push(2)
             || self.render_slot.in_flight() >= RENDER_PASS_SLOTS
@@ -3063,6 +3263,20 @@ impl Tier3Runtime {
         }
 
         s.render.ensure_tvb_mapped(vm)?;
+        if need_large_tpc || need_large_tilemap {
+            vm.ensure_tier3_large_render_scratch(
+                if need_large_tpc {
+                    scratch_layout.tpc_bytes
+                } else {
+                    0
+                },
+                if need_large_tilemap {
+                    scratch_layout.tvb_tilemap_bytes
+                } else {
+                    0
+                },
+            )?;
+        }
         let prev_active_vm = s.render.active_render_vm.is_some();
         if !prev_active_vm {
             s.render.active_render_vm = Some(vm.clone());
@@ -3073,13 +3287,13 @@ impl Tier3Runtime {
         let stats_want = v27_2_buffer::stats_target_blocks(
             max_pages_used,
             s.render.allocated_blocks as usize,
-            MAX_TVB_BLOCKS as usize,
+            PB_MAX_BLOCKS_NOMEMLESS,
         )
         .map_or(0, |w| w as u32);
         let need_blocks = (t_out.min_tvb_blocks as u32).max(stats_want);
         if need_blocks > s.render.allocated_blocks {
             let extra = need_blocks - s.render.allocated_blocks;
-            if s.render.grow_blocks(&self.pool, extra, false) {
+            if s.render.grow_blocks(self.raw_dev, extra, false) {
                 if stats_want > 0 {
                     let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
                     shim::dsb_sy();
@@ -3133,6 +3347,7 @@ impl Tier3Runtime {
             }
         };
 
+        let fs_stamp = (fs_stamp_val as u32) << 8;
         let submit_res: Result<()> = (|| {
             let prev_vm_uid = s.render.last_vm_uid;
             let vm_changed = prev_vm_uid != vm_uid;
@@ -3161,7 +3376,6 @@ impl Tier3Runtime {
             }
 
             let ta_stamp = s.ta_queue.next_stamp();
-            let fs_stamp = (fs_stamp_val as u32) << 8;
             let ta_cmd_va = s.render.cmd_pool.commands.gpu_va + off.ta_cmd as u64;
             let ta_stream_va = s.render.cmd_pool.streams.gpu_va + off.ta_stream as u64;
             let ta_trk_va = s.render.cmd_pool.tracking.gpu_va + off.ta_tracking as u64;
@@ -3192,6 +3406,13 @@ impl Tier3Runtime {
                 cmds[off.fs_cmd + v27_2_render::OWN_BARRIER_AT
                     ..off.fs_cmd + v27_2_render::OWN_BARRIER_AT + v27_2_render::OWN_BARRIER_SIZE]
                     .fill(0);
+                if need_fs_barrier {
+                    cmds[off.fs_cmd + v27_2_render::FS_BARRIER_AT
+                        ..off.fs_cmd
+                            + v27_2_render::FS_BARRIER_AT
+                            + v27_2_render::OWN_BARRIER_SIZE]
+                        .fill(0);
+                }
             }
             {
                 let streams = slice_mut(&s.render.cmd_pool.streams);
@@ -3230,13 +3451,23 @@ impl Tier3Runtime {
             } else {
                 (0, 0)
             };
+            let tilemap_va = if need_large_tilemap {
+                TIER3_RENDER_LARGE_TILEMAP_VA
+            } else {
+                Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx)
+            };
+            let tpc_va = if need_large_tpc {
+                TIER3_RENDER_LARGE_TPC_VA
+            } else {
+                Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx)
+            };
             let scene_refs = scratch_layout.build_scene_refs(
                 tok.slot,
                 scratch_base,
                 s.render.pb.stats.gpu_va,
                 s.render.pb.kernel_buf.gpu_va,
-                Tier3RenderState::slot_va(TIER3_RENDER_TILEMAP_VA, bidx),
-                Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx),
+                tilemap_va,
+                tpc_va,
                 heapmeta_va,
                 preempt_va,
                 cluster_tilemaps_va,
@@ -3417,6 +3648,15 @@ impl Tier3Runtime {
                 &empty_att,
             )
             .map_err(|_| EINVAL)?;
+            if let Some(prev_fs) = prev_fs_stamp.filter(|_| need_fs_barrier) {
+                v27_2_render::encode_own_barrier(
+                    &mut fs_cmd_sl[v27_2_render::FS_BARRIER_AT..],
+                    &fs_qinfo,
+                    prev_fs,
+                    fs_stamp,
+                )
+                .map_err(|_| EINVAL)?;
+            }
             v27_2_render::encode_own_barrier(
                 &mut fs_cmd_sl[v27_2_render::OWN_BARRIER_AT..],
                 &ta_qinfo,
@@ -3453,10 +3693,18 @@ impl Tier3Runtime {
                 s.ta_queue.push_command(ta_cmd_va)?
             };
             let fs_first = !s.fs_queue.announced;
-            let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
-                fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
-                fs_cmd_va,
-            ])?;
+            let (fs_head, fs_ord) = if need_fs_barrier {
+                s.fs_queue.push_commands(&[
+                    fs_cmd_va + v27_2_render::FS_BARRIER_AT as u64,
+                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+                    fs_cmd_va,
+                ])?
+            } else {
+                s.fs_queue.push_commands(&[
+                    fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+                    fs_cmd_va,
+                ])?
+            };
             self.cursor_gate
                 .lock()
                 .push_render(fs_stamp_val, ta_ord, fs_ord);
@@ -3512,6 +3760,7 @@ impl Tier3Runtime {
             _vm: vm.clone(),
         };
         s.render.active_scenes += 1;
+        s.render.last_fs_stamp = Some(fs_stamp);
         s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
         *pending_db |= TIER3_DB_FS | TIER3_DB_TA;
         Ok(Tier3Submit::Submitted(fence))
@@ -3571,10 +3820,8 @@ impl Tier3Runtime {
                         }
                         let granted = {
                             let mut s = self.submit.lock();
-                            let add = (MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks))
-                                .min(64)
-                                .max(16);
-                            let ok = s.render.grow_blocks(&self.pool, add, true);
+                            let rem = MAX_TVB_BLOCKS.saturating_sub(s.render.allocated_blocks);
+                            let ok = rem > 0 && s.render.grow_blocks(self.raw_dev, rem.min(64), true);
                             if ok {
                                 let _ = v27_2_buffer::init_pb_stats(slice_mut(&s.render.pb.stats));
                                 shim::dsb_sy();

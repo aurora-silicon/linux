@@ -1432,8 +1432,10 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
 ];
 
 /// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// and detailed TA/CL progress sampler (0x232 at +0x9ac).
-static J873_REGION_C_WORDS: [(usize, u32); 8] = [
+/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
+/// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
+static J873_REGION_C_WORDS: [(usize, u32); 9] = [
     (0x0030, 0),
     (0x0088, 0x8f16),
     (0x008c, 1300),
@@ -1441,6 +1443,7 @@ static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x009c, 1300),
     (0x07c8, 1500),
     (0x07e4, 0x3f4c_cccd),
+    (0x09a4, 1000),
     (0x09ac, 0x0232),
 ];
 
@@ -1686,7 +1689,10 @@ impl ChipSpec {
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     #[inline]
@@ -1850,20 +1856,20 @@ impl ChipSpec {
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
-    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards only,
-    /// g17/runtime/backend.rs:187-203).
+    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards and chips with
+    /// `CHIP_F_RENDER_CROSS_WAITS`, g17/runtime/backend.rs:187-203).
     pub(crate) fn firmware_render_cross_waits(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
             || self.has_flag(CHIP_F_RENDER_CROSS_WAITS)
     }
 
     /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
-    /// G17P HAL200 (compute-to-compute, without M5's visible-completion requirement) and the
-    /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// Classic G16G, G17P HAL200 (compute-to-compute, without M5's visible-completion requirement),
+    /// and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         if self.is_classic_or_tier3() {
-            return false;
+            return self.is_classic_g16();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
     }
@@ -2856,7 +2862,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
@@ -3085,7 +3092,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &AON_PTD_J813,
         Some(&M5_J813),
     ),
-    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    /* M5 (T8142, G17G, 13-state profile) selected when `operating-points-v2` has 14 entries. */
     sksm_spec(
         "Apple G17G (M5, J704)",
         0x8142,
@@ -3189,14 +3196,16 @@ pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &
     spec
 }
 
-/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
-/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
-pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
-    if is_j704 {
-        &CHIPS[T8142_J704_IDX]
-    } else {
-        &CHIPS[T8142_J813_IDX]
-    }
+/// Select the T8142 GPU spec whose M5 profile matches `opp_count` entries in the GPU node's
+/// `operating-points-v2` table (including the off state: 13 for the 12-state fanless profile,
+/// 14 for the 13-state higher-current profile). Unsupported tables return `None` so probe fails
+/// closed.
+pub(crate) fn select_t8142_for_opp_count(opp_count: usize) -> Option<&'static ChipSpec> {
+    [&CHIPS[T8142_J813_IDX], &CHIPS[T8142_J704_IDX]]
+        .into_iter()
+        .find(|c| {
+            c.m5.is_some_and(|b| b.perf_state_count as usize + 1 == opp_count)
+        })
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
@@ -3237,6 +3246,15 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+        let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+        if spec.private_heap() {
+            limits.with_private_heap(self.total_system_ram)
+        } else {
+            limits
+        }
+    }
+
     pub(crate) fn discover(
         spec: &ChipSpec,
         sgx_base: *mut u8,
