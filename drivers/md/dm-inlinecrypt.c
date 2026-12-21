@@ -246,6 +246,8 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 	unsigned int opt_params;
 	const char *opt_string;
 	bool iv_large_sectors = false;
+	bool have_key_type = false, have_sector_size = false;
+	unsigned int sector_size;
 	char dummy;
 	int err;
 
@@ -270,30 +272,37 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 		}
 		if (str_has_prefix(opt_string, "keytype:")) {
 			const char *val = opt_string + strlen("keytype:");
-
-			if (!*val) {
-				ti->error = "Invalid block key type";
-				return -EINVAL;
-			}
+			enum blk_crypto_key_type key_type;
 
 			if (!strcmp(val, "raw")) {
-				ctx->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
+				key_type = BLK_CRYPTO_KEY_TYPE_RAW;
 			} else if (!strcmp(val, "hw-wrapped")) {
-				ctx->key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
+				key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
 			} else {
 				ti->error = "Invalid block key type";
 				return -EINVAL;
 			}
+			if (have_key_type && key_type != ctx->key_type) {
+				ti->error = "Conflicting key types";
+				return -EINVAL;
+			}
+			ctx->key_type = key_type;
+			have_key_type = true;
 		} else if (!strcmp(opt_string, "allow_discards")) {
 			ti->num_discard_bios = 1;
 		} else if (sscanf(opt_string, "sector_size:%u%c",
-				  &ctx->sector_size, &dummy) == 1) {
-			if (ctx->sector_size < SECTOR_SIZE ||
-			    ctx->sector_size > 4096 ||
-			    !is_power_of_2(ctx->sector_size)) {
+				  &sector_size, &dummy) == 1) {
+			if (sector_size < SECTOR_SIZE || sector_size > 4096 ||
+			    !is_power_of_2(sector_size)) {
 				ti->error = "Invalid sector_size";
 				return -EINVAL;
 			}
+			if (have_sector_size && sector_size != ctx->sector_size) {
+				ti->error = "Conflicting sector sizes";
+				return -EINVAL;
+			}
+			ctx->sector_size = sector_size;
+			have_sector_size = true;
 		} else if (!strcmp(opt_string, "iv_large_sectors")) {
 			iv_large_sectors = true;
 		} else {
