@@ -709,16 +709,18 @@ static void iomfb_queue_work(struct work_struct *work)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
-static void iomfb_queue_timeout(struct work_struct *work)
+VISIBLE_IF_KUNIT void iomfb_queue_timeout(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					  struct apple_dcp, iomfb.timeout);
+	bool timed_out = false;
 
 	mutex_lock(&dcp->iomfb.lock);
 	if (dcp->iomfb.active && time_before(jiffies, dcp->iomfb.deadline)) {
 		mod_delayed_work(system_dfl_wq, &dcp->iomfb.timeout,
 				 dcp->iomfb.deadline - jiffies);
 	} else if (dcp->iomfb.active) {
+		timed_out = true;
 		WRITE_ONCE(dcp->crashed, true);
 		dev_err(dcp->dev,
 			"IOMFB transaction timed out: cmd=%u oob=%u present=%u accepted=%u swap=%u\n",
@@ -737,6 +739,18 @@ static void iomfb_queue_timeout(struct work_struct *work)
 		schedule_work(&dcp->vblank_wq);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
+
+	if (timed_out && !READ_ONCE(dcp->quiescing)) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		dcp_peer_drop(dcp);
+		if (con) {
+			if (!dcp->main_display)
+				WRITE_ONCE(con->connected, 0);
+			apple_connector_edid_set_live(con, false);
+			dcp_queue_hotplug(con);
+		}
+	}
 }
 
 /*
@@ -3692,6 +3706,15 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	struct platform_device *pdev = READ_ONCE(connector->dcp);
 	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
+	/*
+	 * A crashed DCP refuses every mode set (dcp_crtc_mode_fixup()):
+	 * reporting its connector connected leaves multi-output atomic
+	 * compositors failing every commit with -EINVAL across healthy
+	 * displays as well.
+	 */
+	if (dcp && READ_ONCE(dcp->crashed))
+		return false;
+
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
 		/*
 		 * A display behind a Thunderbolt tunnel whose catalog has no
@@ -4098,6 +4121,16 @@ void dcp_hotplug(struct work_struct *work)
 	if (!READ_ONCE(connector->connected)) {
 		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
 		dcp_hdcp_link_changed(dcp);
+	}
+
+	if (READ_ONCE(dcp->crashed)) {
+		if (!dcp->main_display)
+			WRITE_ONCE(connector->connected, false);
+		scoped_guard(mutex, &connector->base.dev->mode_config.mutex)
+			dcp_clear_connector_edid(connector);
+		connected = false;
+		gated = false;
+		goto notify;
 	}
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
@@ -5074,6 +5107,10 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
+	if (READ_ONCE(dcp->crashed)) {
+		dcp_clear_connector_edid(apple_connector);
+		return 0;
+	}
 	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed, free;
@@ -5154,6 +5191,7 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	/* Internal H17P still has no supported EDID command transport. */
 	if (nr_modes && !apple_connector->drm_edid &&
+	    !dcpavserv_edid_failed(dcp, dcp->dcpavserv.epoch) &&
 	    (!dcp_is_ext26(dcp) || !dcp->ext26_edid_tried ||
 	     dcp->ext26_edid_generation != edid_generation) &&
 	    (dcp->fw_compat != DCP_FIRMWARE_H17P ||
@@ -5219,6 +5257,14 @@ int dcp_get_modes(struct drm_connector *connector)
 				if (dpavserv_edid_retryable(PTR_ERR(edid)))
 					missing_edid_exhausted = true;
 				dev_warn(dcp->dev, "copy_edid failed: %pe\n", edid);
+				/*
+				 * The outer IS_ERR_OR_NULL(edid) also catches
+				 * NULL (no EDID returned without an error);
+				 * cap hard errors and exhausted -ENODATA
+				 * probes, but not transient -ESTALE races.
+				 */
+				if (IS_ERR(edid) && PTR_ERR(edid) != -ESTALE)
+					dcpavserv_edid_record_failure(dcp, service_epoch);
 			}
 		} else {
 			dcpavserv_edid_retry_reset(dcp);

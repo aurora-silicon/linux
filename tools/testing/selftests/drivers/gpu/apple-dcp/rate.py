@@ -713,7 +713,7 @@ struct apple_dcp {
     struct dptx_port dptxport[1];
     struct apple_connector *connector;
     void *dev, *phy, *active_typec_route;
-    bool dptx_tunnel, usb4, typec_cable_connected, quiescing, hpd_mutex;
+    bool dptx_tunnel, usb4, typec_cable_connected, quiescing, crashed, hpd_mutex;
     u64 typec_generation; unsigned int nr_modes;
     /* No notched panel here: the notch-free twins are the panel tests'. */
     unsigned int nr_notch_twins; u32 notch_rows, notch_panel_rows; u8 notch_policy; bool notch_owned, notch_free_offered;
@@ -978,6 +978,8 @@ static void av_audio_sink_changed(struct apple_dcp *d) { (void)d; }
 ''' + block((base/'epic/dpavserv-edid.h').read_text(), 'static inline bool dpavserv_edid_retryable(') + r'''
 static bool dcpavserv_edid_retry(struct apple_dcp *d,u64 e) { (void)d;(void)e;assert(0);return false; }
 static void dcpavserv_edid_retry_reset(struct apple_dcp *d) { assert(d->dcpavserv.lock); }
+static bool dcpavserv_edid_failed(struct apple_dcp *d,u64 e) { assert(d->dcpavserv.lock);(void)e;return false; }
+static void dcpavserv_edid_record_failure(struct apple_dcp *d,u64 e) { assert(d->dcpavserv.lock);(void)e; }
 static void dpavservep_detach(struct apple_dcp *d);
 static struct apple_dcp *probing;
 static struct drm_edid transport_edid;
