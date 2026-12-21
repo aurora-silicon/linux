@@ -202,6 +202,11 @@ def apply_mutation(body, t6050_helpers, mutation):
                '\treturn apple_wdt_resume(dev);\n'
                '}')
         return body.replace(old, new), t6050_helpers
+    if mutation == 'no-deadline-wd1-adopt':
+        old = '\t\t\t} else if ((wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) && !is_kdump_kernel()) {'
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, '\t\t\t} else if (0) {'), t6050_helpers
     raise SystemExit(f'unknown mutation: {mutation}')
 
 
@@ -363,6 +368,7 @@ static inline bool watchdog_hw_running(struct watchdog_device *wdd)
 #define MMIO_WORDS 16
 static u32 mmio_regs[MMIO_WORDS];
 static u32 wdt_aux_regs[MMIO_WORDS];
+#define deadline_reg (wdt_aux_regs[0x08 / 4])
 #define reconfig_reg (wdt_aux_regs[0x2c / 4])
 
 struct mmio_event {
@@ -376,10 +382,12 @@ static unsigned int write_log_len;
 
 static unsigned int mdelay_total_ms;
 static bool mock_has_reconfig;
+static bool mock_has_deadline;
 static bool mock_wd1_hib_backstop;
 static resource_size_t mock_reconfig_size = 4;
 static struct resource mock_wdt_res;
 static struct resource mock_reconfig_res;
+static struct resource mock_deadline_res;
 static struct clk mock_clk = { .rate = 24000000UL };
 static bool mock_kdump;
 static unsigned int mock_warns;
@@ -530,6 +538,11 @@ static struct resource *platform_get_resource_byname(struct platform_device *pde
 		mock_reconfig_res.start = (resource_size_t)(uintptr_t)&reconfig_reg;
 		mock_reconfig_res.end = mock_reconfig_res.start + mock_reconfig_size - 1;
 		return &mock_reconfig_res;
+	}
+	if (mock_has_deadline && strcmp(name, "deadline") == 0) {
+		mock_deadline_res.start = (resource_size_t)(uintptr_t)&deadline_reg;
+		mock_deadline_res.end = mock_deadline_res.start + 4 - 1;
+		return &mock_deadline_res;
 	}
 	return NULL;
 }
@@ -694,6 +707,7 @@ static void reset_hw(bool has_reconfig, unsigned long clk_rate, bool kdump)
 	write_log_len = 0;
 	mdelay_total_ms = 0;
 	mock_has_reconfig = has_reconfig;
+	mock_has_deadline = false;
 	mock_wd1_hib_backstop = false;
 	mock_reconfig_size = 4;
 	mock_clk.rate = clk_rate;
@@ -1240,9 +1254,85 @@ int main(void)
 		hibernation_restore_timeout = APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
 		teardown_pdev(&pdev);
 	}
+
+	/*
+	 * 12. SMC AP deadline platforms (t6040/t6041): adopt a pre-armed WD1
+	 * trial-boot watchdog onto the runtime WD1 route without setting hib_backstop,
+	 * preserve SMC deadline adoption for hibernation restore, clear non-RESET_EN
+	 * WD1, and skip adoption in a crash kernel.
+	 */
+	{
+		struct apple_wdt *wdt;
+
+		/* 12a. Pre-armed WD1 RESET_EN with deadline == 0 -> adopt WD1, not hib_backstop */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		mmio_regs[0x10 / 4] = 5u * 24000000u; /* running WD1 counter */
+		mmio_regs[0x14 / 4] = 178u * 24000000u; /* Aura trial-boot alarm */
+		mmio_regs[0x1c / 4] = BIT(2); /* WD1_CTRL = RESET_EN */
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(wdt->deadline != NULL);
+		assert(watchdog_hw_running(wdd));
+		assert(!wdt->hib_backstop);
+		assert(deadline_reg == 0);
+		assert(mmio_regs[0x10 / 4] == 0);
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		/* Kernel watchdog worker pings WD1 while open_timeout is active */
+		mmio_regs[0x10 / 4] = 10u * 24000000u;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(mmio_regs[0x10 / 4] == 0);
+		assert(deadline_reg == 0);
+		/* Stopping disarms WD1 cleanly */
+		assert(wdd->ops->stop(wdd) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		teardown_pdev(&pdev);
+
+		/* 12b. Live SMC deadline takes precedence over WD1 (hibernation restore) */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		deadline_reg = 12345u;
+		mmio_regs[0x1c / 4] = BIT(2);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(watchdog_hw_running(wdd));
+		assert(wdt->hib_backstop);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(deadline_reg != 0);
+		teardown_pdev(&pdev);
+
+		/* 12c. Non-RESET_EN WD1 (e.g. stray IRQ_EN) is cleared and NOT adopted */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		mmio_regs[0x1c / 4] = BIT(0);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(!watchdog_hw_running(wdd));
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(deadline_reg == 0);
+		teardown_pdev(&pdev);
+
+		/* 12d. Crash kernel skips WD1 adoption and arms WD1 at max_hw_heartbeat_ms */
+		reset_hw(true, 24000000UL, true);
+		mock_has_deadline = true;
+		mmio_regs[0x1c / 4] = BIT(2);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(!watchdog_hw_running(wdd));
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x14 / 4] == (U32_MAX / 24000000u) * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		teardown_pdev(&pdev);
+	}
 #endif
 
-	puts("PASS apple_wdt legacy WD1, WD1 and WD2 sleep handoff, simple-reconfig WD2, and T6050 wake");
+	puts("PASS apple_wdt legacy WD1, WD1 and WD2 sleep handoff, simple-reconfig WD2, SMC deadline WD1 adoption, and T6050 wake");
 	return 0;
 }
 '''
