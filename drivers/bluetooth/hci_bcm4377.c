@@ -481,6 +481,7 @@ struct bcm4377_transfer_ring {
  * payload_size: optional payload size after each entry
  * delay: unknown delay
  * n_entries: number of entries in this ring
+ * tail: host-owned consumer index mirrored to ring_state
  * enabled: true once the ring has been created and can be used
  * ring: ring buffer for entries (struct bcm4377_completion_ring_entry)
  * ring_dma: DMA address of ring buffer
@@ -491,6 +492,7 @@ struct bcm4377_completion_ring {
 	u16 payload_size;
 	u16 delay;
 	u16 n_entries;
+	u16 tail;
 	bool enabled;
 
 	void *ring;
@@ -919,7 +921,8 @@ static void bcm4377_handle_completion(struct bcm4377_data *bcm4377,
 	msg_id = le16_to_cpu(entry->msg_id);
 	transfer_ring = le16_to_cpu(entry->ring_id);
 
-	if ((ring->transfer_rings & BIT(transfer_ring)) == 0) {
+	if (transfer_ring >= BCM4377_N_TRANSFER_RINGS ||
+	    (ring->transfer_rings & BIT(transfer_ring)) == 0) {
 		dev_warn(
 			&bcm4377->pdev->dev,
 			"invalid entry at offset %d for transfer ring %d in completion ring %d\n",
@@ -989,7 +992,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		return;
 	}
 
-	tail = le16_to_cpu(tails[ring->ring_id]);
+	tail = ring->tail;
 	dev_dbg(&bcm4377->pdev->dev,
 		"completion ring #%d: head: %d, tail: %d\n", ring->ring_id,
 		head, tail);
@@ -1002,6 +1005,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		bcm4377_handle_completion(bcm4377, ring, tail);
 
 		tail = (tail + 1) % ring->n_entries;
+		ring->tail = tail;
 		tails[ring->ring_id] = cpu_to_le16(tail);
 	}
 }
@@ -1189,7 +1193,8 @@ out:
 			ret = -ETIMEDOUT;
 
 		spin_lock_irqsave(&ring->lock, flags);
-		ring->events[msgid] = NULL;
+		if (ring->events[msgid] == &event)
+			ring->events[msgid] = NULL;
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 
@@ -1211,6 +1216,9 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	memset(ring->ring, 0,
 	       ring->n_entries * (sizeof(struct bcm4377_completion_ring_entry) +
 				  ring->payload_size));
+	ring->tail = 0;
+	bcm4377->ring_state->completion_ring_head[ring->ring_id] = 0;
+	bcm4377->ring_state->completion_ring_tail[ring->ring_id] = 0;
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_type = BCM4377_CONTROL_MSG_CREATE_COMPLETION_RING;
 	msg.id = cpu_to_le16(ring->ring_id);
@@ -1641,6 +1649,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
 	bcm4377->control_h2d_ring.head = 0;
 	bcm4377->control_h2d_ring.generation = 0;
+	bcm4377->control_ack_ring.tail = 0;
 	WRITE_ONCE(bcm4377->control_ack_ring.enabled, false);
 	bitmap_zero(bcm4377->control_h2d_ring.msgids,
 		    bcm4377->control_h2d_ring.n_entries);
