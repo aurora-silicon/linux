@@ -1400,6 +1400,7 @@ struct aurora_hrtimer_ctx {
 	u64 (*fn)(void *);
 	void *ctx;
 	u64 rearm_ns;
+	bool in_cb;
 	bool disabled;
 };
 
@@ -1414,6 +1415,8 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	spin_lock_irqsave(&item->lock, flags);
 	disabled = item->disabled;
 	item->rearm_ns = 0;
+	if (!disabled)
+		item->in_cb = true;
 	spin_unlock_irqrestore(&item->lock, flags);
 	if (disabled)
 		return HRTIMER_NORESTART;
@@ -1421,6 +1424,7 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 	next_ns = item->fn(item->ctx);
 
 	spin_lock_irqsave(&item->lock, flags);
+	item->in_cb = false;
 	if (item->disabled) {
 		item->rearm_ns = 0;
 		spin_unlock_irqrestore(&item->lock, flags);
@@ -1434,7 +1438,20 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 		spin_unlock_irqrestore(&item->lock, flags);
 		return HRTIMER_NORESTART;
 	}
-	hrtimer_forward_now(t, ns_to_ktime(next_ns));
+	{
+		ktime_t rel = ns_to_ktime(next_ns);
+
+		/* A concurrent aurora_shim_hrtimer_arm() before trampoline entry
+		 * locked item->lock may have already queued this timer.
+		 */
+		if (hrtimer_is_queued(t)) {
+			if (ktime_compare(hrtimer_expires_remaining(t), rel) > 0)
+				hrtimer_start(t, rel, HRTIMER_MODE_REL_HARD);
+			spin_unlock_irqrestore(&item->lock, flags);
+			return HRTIMER_NORESTART;
+		}
+		hrtimer_forward_now(t, rel);
+	}
 	spin_unlock_irqrestore(&item->lock, flags);
 	return HRTIMER_RESTART;
 }
@@ -1466,17 +1483,46 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 		return false;
 	spin_lock_irqsave(&item->lock, flags);
 	if (!item->disabled) {
+		ktime_t rel = ns_to_ktime(delay_ns);
+
 		if (!hrtimer_active(&item->timer)) {
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, ns_to_ktime(delay_ns),
-				      HRTIMER_MODE_REL_HARD);
-		} else {
-			/* Timer is queued or callback is running: latch rearm_ns so a
-			 * concurrent callback returning NORESTART re-arms instead of
-			 * dropping the request.
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+		} else if (hrtimer_is_queued(&item->timer)) {
+			if (ktime_compare(hrtimer_expires_remaining(&item->timer), rel) > 0) {
+				if (hrtimer_try_to_cancel(&item->timer) >= 0) {
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				} else if (item->in_cb) {
+					/* Callback started racing with cancel: latch rearm_ns. */
+					item->rearm_ns = item->rearm_ns ?
+						min(item->rearm_ns, delay_ns) : delay_ns;
+				} else {
+					/* Callback is entering or exiting outside item->lock:
+					 * start directly so a NORESTART return cannot drop us.
+					 */
+					item->rearm_ns = 0;
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+				}
+			}
+			/* Else: already queued to fire within <= rel, strictly after the
+			 * caller's state publication; leave it untouched without latching
+			 * an unnecessary extra rearm_ns.
+			 */
+		} else if (item->in_cb) {
+			/* Callback is currently running and may have already snapshotted
+			 * before the caller published new work: latch rearm_ns so returning
+			 * NORESTART re-arms instead of dropping the request.
 			 */
 			item->rearm_ns = item->rearm_ns ?
 				min(item->rearm_ns, delay_ns) : delay_ns;
+		} else {
+			/* Timer is active but outside item->in_cb (either entering before
+			 * locking or returning NORESTART/RESTART after unlocking):
+			 * rearm_ns may already have been consumed, so start directly.
+			 */
+			item->rearm_ns = 0;
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
 		}
 		armed = true;
 	}
