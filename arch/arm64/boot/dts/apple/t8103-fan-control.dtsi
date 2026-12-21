@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Guard the fan with the same die keys as the T8103 SoC zone. */
+
+&smc_hwmon {
+	apple,fan-guard-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b", "Tp5b",
+			       "Tp7b", "Tp8b", "Tp9b";
+	apple,fan-guard-millicelsius = <94000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+};
