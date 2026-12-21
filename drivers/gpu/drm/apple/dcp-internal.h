@@ -2468,6 +2468,9 @@ bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    unsigned long top_surf);
 void iomfb_queue_timeout(struct work_struct *work);
 void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
+void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			struct drm_atomic_commit *state, u64 cursor_seq,
+			bool cursor_off);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

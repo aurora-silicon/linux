@@ -1230,16 +1230,19 @@ static void dcp_block_rpc_wake_start(struct apple_dcp *dcp,
 /* Whether @transaction may join the queue now, and add it if so. */
 static int iomfb_admit_locked(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 {
+	bool sleep_v27_closed = READ_ONCE(dcp->sleep_v27_closed);
+
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped)
 		return -EIO;
-	if (READ_ONCE(dcp->sleep_v27_closed) &&
+	if (transaction->presentation &&
+	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
+	     sleep_v27_closed))
+		return -EAGAIN;
+	if (sleep_v27_closed &&
 	    transaction->start != iomfb_v27_sleep_start &&
 	    transaction->start != dcp_block_rpc_wake_start)
 		return -EBUSY;
-	if (transaction->presentation &&
-	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused))
-		return -EAGAIN;
 	if (transaction->brightness_only && dcp->iomfb.backlight_queued)
 		return -EALREADY;
 	if (dcp->iomfb.queued >= 32)
@@ -10087,9 +10090,10 @@ static void iomfb_cursor_skipped_h17p(struct apple_dcp *dcp, u64 seq, bool off)
 	iomfb_cursor_record_h17p(dcp, seq, off, false);
 }
 
-static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			       struct drm_atomic_commit *state, u64 cursor_seq,
-			       bool cursor_off)
+VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+					 struct drm_crtc *crtc,
+					 struct drm_atomic_commit *state,
+					 u64 cursor_seq, bool cursor_off)
 {
 	struct iomfb_atomic_transaction *atomic;
 	struct drm_crtc_state *crtc_state;
