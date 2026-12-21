@@ -66,7 +66,8 @@ use core::{
     ffi::c_void,
     mem, ptr, slice,
     sync::atomic::{
-        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
+        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering,
     },
 };
 
@@ -99,6 +100,42 @@ const STATE_PWRD: u32 = from_fourcc(b"pwrd");
 const PWRD_OUTPUT: u32 = 2;
 /// The same for an input stream (the microphones' `pwrd` request uses 1).
 const PWRD_INPUT: u32 = 1;
+
+/// AOP audio device property 701 describes the serializer clocks, frame sync and serializers.
+/// The frame rate is MCLK / divider / (sync count + 1). For the jack the firmware reports
+/// `mck2` from `anco` at 3.072 MHz, divider 1 and sync count 63, giving 48 kHz.
+const PROP_MCA_CONFIG: u32 = 701;
+const MCA_CONFIG_LEN: usize = 109;
+const MCA_MCLK_FREQ: usize = 0x0c;
+const MCA_CLKGEN_DIV: usize = 0x1c;
+const MCA_SYNC_COUNT: usize = 0x2f;
+/// The jack's rates: the codec and the bit clock (64 per frame) take both.
+const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_48000 | bindings::SNDRV_PCM_RATE_96000;
+const JACK_RATE_MAX: u32 = 96000;
+
+/// Packed property-701 write: `MCA_CONFIG_LEN` (109) is not 4-byte aligned, so embedding it
+/// inside `#[repr(C)] AudioSetDeviceProp<T>` would add 3 uninitialized tail padding bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct AudioSetMcaConfig {
+    hdr: AudioSetDeviceProp<[u8; 0]>,
+    data: [u8; MCA_CONFIG_LEN],
+}
+static_assert!(mem::size_of::<AudioSetDeviceProp<[u8; 0]>>() == 52);
+static_assert!(mem::size_of::<AudioSetMcaConfig>() == 52 + MCA_CONFIG_LEN);
+
+impl AudioSetMcaConfig {
+    fn new(dev_id: u32, modifier: u32, data: [u8; MCA_CONFIG_LEN]) -> Self {
+        let mut hdr = AudioSetDeviceProp::<[u8; 0]>::new(dev_id, modifier, []);
+        hdr.len = MCA_CONFIG_LEN as u32 + 0x30;
+        hdr.len2 = MCA_CONFIG_LEN as u32;
+        Self { hdr, data }
+    }
+}
+
+fn le32_at(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
 
 /// Property read (0xc3000004): the same header as the property write, with a trailing 1.
 #[repr(C, packed(4))]
@@ -168,6 +205,15 @@ impl SetPowerError {
     }
 }
 
+/// Wrapper for the live playback DMA channel held while the front-end is open, synchronized
+/// under `Service::state`.
+struct TxChan(*mut bindings::dma_chan);
+
+// SAFETY: accessed only under `Service::state`; `pcm_open` installs the pointer after
+// `dma_request_chan` and `pcm_close` clears it under `Service::state` before releasing the
+// channel.
+unsafe impl Send for TxChan {}
+
 /// A firmware audio service: attachment, power-state users and whether the serializer runs.
 struct ServiceState {
     attached: bool,
@@ -179,6 +225,8 @@ struct ServiceState {
     /// Outcome of the last `pwrd` -> `pw1 ` stop.
     stop_state: StopState,
     sequence: u32,
+    /// The held playback DMA channel while the front-end is open.
+    tx_chan: TxChan,
 }
 
 #[pin_data]
@@ -197,6 +245,8 @@ pub(crate) struct Service {
     deferred_tx: AtomicPtr<bindings::dma_chan>,
     /// The playback channel was started (a START succeeded) and not stopped since.
     tx_started: AtomicBool,
+    /// The jack output's frame rate for its next start (from the stream, at prepare).
+    rate: AtomicU32,
     #[pin]
     state: Mutex<ServiceState>,
 }
@@ -218,6 +268,7 @@ impl Service {
                 ring: ring.then(SenseRing::new),
                 deferred_tx: AtomicPtr::new(ptr::null_mut()),
                 tx_started: AtomicBool::new(false),
+                rate: AtomicU32::new(48000),
                 state <- new_mutex!(ServiceState {
                     attached: false,
                     users: 0,
@@ -225,10 +276,22 @@ impl Service {
                     resume_run: false,
                     stop_state: StopState::Clean,
                     sequence: 0,
+                    tx_chan: TxChan(ptr::null_mut()),
                 }),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn set_tx_chan(&self, chan: *mut bindings::dma_chan) {
+        self.state.lock().tx_chan = TxChan(chan);
+    }
+
+    fn clear_tx_chan(&self, chan: *mut bindings::dma_chan) {
+        let mut st = self.state.lock();
+        if st.tx_chan.0 == chan {
+            st.tx_chan = TxChan(ptr::null_mut());
+        }
     }
 
     fn call_ret<T>(&self, msg: &T, ret_len: usize) -> Result<KVec<u8>> {
@@ -558,6 +621,96 @@ impl Service {
         }
     }
 
+    /// Sets the jack serializer's clock record (property 701) for `rate` unless it already is:
+    /// the MCLK frequency is the rate times the bit-clock divider and the frame length (the sync
+    /// count plus one). The firmware refuses the record while the serializer is up, `pw1 `
+    /// included, so it is written at idle; idle powers the shared ADMAC down and resets
+    /// `REG_CTL`, so the held channel and controller state are marked lost right away before
+    /// returning to `pw1 ` or propagating any error.
+    fn set_clock_rate(&self, st: &mut ServiceState, rate: u32) -> Result<()> {
+        let read = || -> Result<[u8; MCA_CONFIG_LEN]> {
+            let ret = self.call_ret(
+                &AudioGetDeviceProp::new(self.dev_id, PROP_MCA_CONFIG),
+                4 + MCA_CONFIG_LEN,
+            )?;
+            if le32_at(&ret, 0) != Some(MCA_CONFIG_LEN as u32) || ret.len() < 4 + MCA_CONFIG_LEN {
+                dev_err!(
+                    self.aop.dev,
+                    "{} malformed clock record ({} bytes)\n",
+                    self.tag,
+                    ret.len()
+                );
+                return Err(EIO);
+            }
+            let mut cfg = [0u8; MCA_CONFIG_LEN];
+            cfg.copy_from_slice(&ret[4..4 + MCA_CONFIG_LEN]);
+            Ok(cfg)
+        };
+        let mut cfg = read()?;
+        let div = u32::from(cfg[MCA_CLKGEN_DIV]);
+        let count = le32_at(&cfg, MCA_SYNC_COUNT).ok_or(EIO)?;
+        let freq = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(div))
+            .and_then(|n| n.checked_mul(rate))
+            .filter(|&f| f != 0)
+            .ok_or(EINVAL)?;
+        if le32_at(&cfg, MCA_MCLK_FREQ) == Some(freq) {
+            return Ok(());
+        }
+        cfg[MCA_MCLK_FREQ..MCA_MCLK_FREQ + 4].copy_from_slice(&freq.to_le_bytes());
+
+        let idle_res = self.set_power(st, STATE_IDLE, 0);
+        // Dropping `cout` to `idle` powers down the shared `base-ns` ADMAC and resets `REG_CTL`.
+        // Clear `ctl_programmed` and mark the channel lost immediately, before returning to `pw1 `
+        // or taking an error path, so neither a failed clock switch nor a concurrent `spkr`/`cin`
+        // channel allocation sees stale controller state.
+        if !st.tx_chan.0.is_null() {
+            // SAFETY: `st.tx_chan` is registered in `pcm_open` and cleared under `self.state`
+            // before `pcm_close` releases the channel; `set_clock_rate` runs with the channel
+            // stopped and `self.state` held.
+            unsafe { bindings::apple_admac_chan_lost(st.tx_chan.0) };
+        }
+        idle_res?;
+        let ret = self
+            .aop
+            .epic_wrapped_call(&AudioSetMcaConfig::new(self.dev_id, PROP_MCA_CONFIG, cfg));
+        // Back to `pw1 ` whatever the write did: the stream's startup left the serializer there.
+        self.set_power(st, STATE_PW1, 0)?;
+        match ret? {
+            0 => {}
+            rc => {
+                dev_err!(
+                    self.aop.dev,
+                    "{} clock record for {} Hz refused: {:#x}\n",
+                    self.tag,
+                    rate,
+                    rc
+                );
+                return Err(EINVAL);
+            }
+        }
+        let now = le32_at(&read()?, MCA_MCLK_FREQ);
+        if now != Some(freq) {
+            dev_err!(
+                self.aop.dev,
+                "{} clock record reads back {:?} Hz, not {} Hz\n",
+                self.tag,
+                now,
+                freq
+            );
+            return Err(EIO);
+        }
+        dev_dbg!(
+            self.aop.dev,
+            "{}: {} Hz frames, MCLK {} Hz\n",
+            self.tag,
+            rate,
+            freq
+        );
+        Ok(())
+    }
+
     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
     ///
     /// Each playback service starts a fresh serializer every time, whether or not a sense ring is
@@ -579,6 +732,9 @@ impl Service {
             |st| match &self.ring {
                 Some(ring) => self.start_with_ring(st, ring),
                 None => {
+                    if self.dev_id == AUDIO_DEV_COUT {
+                        self.set_clock_rate(st, self.rate.load(Ordering::Relaxed))?;
+                    }
                     self.set_power(st, STATE_PWRD, self.pwrd_param)?;
                     st.running = true;
                     Ok(())
@@ -1421,6 +1577,8 @@ unsafe extern "C" fn pcm_open(
         // SAFETY: the channel was requested above and is not attached to the substream.
         unsafe { bindings::dma_release_channel(chan) };
         svc.put();
+    } else if matches!(stream.svc, Svc::Spkr | Svc::Cout) && !stream.ring {
+        svc.set_tx_chan(chan);
     }
     ret
 }
@@ -1501,13 +1659,14 @@ unsafe extern "C" fn pcm_close(
         }
     }
     // A stop still deferred (no hw_free ran) ends before the channel is released, after the
-    // serializer is down.
-    // SAFETY: the dmaengine runtime was set up by `pcm_open`.
-    if matches!(stream.svc, Svc::Spkr | Svc::Cout)
-        && !stream.ring
-        && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
-    {
-        svc.stop();
+    // serializer is down. Clear `tx_chan` under `Service::state` before releasing the channel.
+    if matches!(stream.svc, Svc::Spkr | Svc::Cout) && !stream.ring {
+        // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+        let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+        if svc.tx_stop_deferred(chan) {
+            svc.stop();
+        }
+        svc.clear_tx_chan(chan);
     }
     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
     // the dmaengine runtime was set up by `pcm_open`.
@@ -1764,6 +1923,11 @@ unsafe extern "C" fn be_prepare(
     if !runs {
         return 0;
     }
+    if svc.dev_id == AUDIO_DEV_COUT {
+        // SAFETY: the substream's runtime holds the hw_params ASoC applied before prepare.
+        let rate = unsafe { (*(*substream).runtime).rate };
+        svc.rate.store(rate, Ordering::Relaxed);
+    }
     // SAFETY: the back-end runtime of this substream is live for the call.
     match svc.run(|| unsafe { mute_codecs(rtd_of(substream)) }) {
         Ok(()) => 0,
@@ -1850,6 +2014,15 @@ impl DaiOps {
     }
 }
 
+/// A jack playback stream: 48 or 96 kHz (`Service::set_clock_rate`).
+fn jack_out_stream(name: &'static CStr) -> bindings::snd_soc_pcm_stream {
+    bindings::snd_soc_pcm_stream {
+        rates: JACK_RATES,
+        rate_max: JACK_RATE_MAX,
+        ..stream(name, PLAYBACK_FORMATS, JACK_CHANNELS)
+    }
+}
+
 fn stream(name: &'static CStr, formats: u64, channels: u32) -> bindings::snd_soc_pcm_stream {
     bindings::snd_soc_pcm_stream {
         stream_name: name.as_char_ptr(),
@@ -1914,7 +2087,7 @@ fn jack_dais(ops: &DaiOps) -> [bindings::snd_soc_dai_driver; 3] {
             name: c_str!("j616-jack-pcm-0").as_char_ptr(),
             id: FE_DAI_ID_BASE + 3,
             ops: &ops.fe,
-            playback: stream(c_str!("PCM0 TX"), PLAYBACK_FORMATS, JACK_CHANNELS),
+            playback: jack_out_stream(c_str!("PCM0 TX")),
             capture: stream(c_str!("PCM0 RX"), PLAYBACK_FORMATS, HEADSET_CHANNELS),
             ..Default::default()
         },
@@ -1930,7 +2103,7 @@ fn jack_dais(ops: &DaiOps) -> [bindings::snd_soc_dai_driver; 3] {
             name: c_str!("jack").as_char_ptr(),
             id: BE_DAI_ID_JACK,
             ops: &ops.be,
-            playback: stream(c_str!("JACK TX"), PLAYBACK_FORMATS, JACK_CHANNELS),
+            playback: jack_out_stream(c_str!("JACK TX")),
             capture: stream(c_str!("JACK RX"), PLAYBACK_FORMATS, HEADSET_CHANNELS),
             ..Default::default()
         },
@@ -2276,6 +2449,7 @@ mod tests {
             resume_run: false,
             stop_state: StopState::Clean,
             sequence: 0,
+            tx_chan: TxChan(ptr::null_mut()),
         };
 
         // Initial prepare on a sense-less speaker starts the serializer directly.
@@ -2371,6 +2545,7 @@ mod tests {
             resume_run: false,
             stop_state: StopState::Clean,
             sequence: 0,
+            tx_chan: TxChan(ptr::null_mut()),
         };
         let mut deferred_tx = true;
         let mut quiesced = false;
