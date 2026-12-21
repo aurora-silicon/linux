@@ -84,6 +84,7 @@ enum nl80211_iftype {
 #define BRCMF_E_PSK_SUP 7
 #define BRCMF_EVENT_MSG_LINK 0x01
 #define BRCMF_E_STATUS_SUCCESS 0
+#define BRCMF_E_STATUS_FWSUP_COMPLETED 6
 enum {
 	BRCMF_VIF_STATUS_READY = 0,
 	BRCMF_VIF_STATUS_CONNECTING = 1,
@@ -294,6 +295,11 @@ static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *c, const struct brcmf
 	return notify_nonetwork;
 }
 static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ap; }
+/* No case here has the firmware run the PSK handshake. */
+static bool brcmf_fwsup_runs_psk(const struct brcmf_cfg80211_profile *p) { (void)p; return false; }
+static bool brcmf_fwsup_roam_keyed(struct brcmf_cfg80211_profile *p) { (void)p; return false; }
+static void brcmf_fwsup_link_up(struct brcmf_cfg80211_profile *p, const u8 *bssid) { (void)p; (void)bssid; }
+#define cfg80211_port_authorized(ndev, addr, td, td_len, gfp) do { (void)(ndev); } while (0)
 static bool brcmf_is_ibssmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ibss; }
 static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) { (void)v; return false; }
 static s32 brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *c, struct net_device *d,
