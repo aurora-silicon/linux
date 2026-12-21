@@ -415,6 +415,23 @@ static void dcp_handoff_headless_typec_and_panel_retire(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->boot_surface_pending));
 	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
 
+	/*
+	 * Adopted release completing after startup unplugged check still retires
+	 * without waiting for another hotplug event.
+	 */
+	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->hdmi_hpd = NULL;
+	dcp->rtkit_adopted = true;
+	atomic_set(&dcp->boot_scanout_state, DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED);
+	dcp_boot_scanout_startup(dcp, false, false);
+	dcp_boot_scanout_note_unplugged(dcp);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 0U);
+	dcp_boot_scanout_adopted_released(dcp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->boot_surface_pending));
+	KUNIT_EXPECT_EQ(test, ctx.retired_calls, 1U);
+
 	/* Type-C with cable connected: must stay pending. */
 	dcp = dcp_handoff_scanout_dcp(test, dev, &ctx);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;

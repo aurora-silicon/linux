@@ -6799,6 +6799,23 @@ void dcp_boot_scanout_fw_hotplug(struct apple_dcp *dcp, bool connected)
 		dev_dbg(dcp->dev, "boot scanout retired (display unplugged)\n");
 }
 
+static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
+{
+	int state;
+
+	state = atomic_fetch_andnot(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
+				    &dcp->boot_scanout_state) &
+		~DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED;
+	if (dcp->main_display || dcp_has_panel(dcp))
+		return;
+	if (!dcp_boot_scanout_unplugged_ready(dcp, state))
+		return;
+	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
+	if (dcp_retire_boot_scanout(dcp))
+		dev_dbg(dcp->dev,
+			"boot scanout retired (adopted display released)\n");
+}
+
 /*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
@@ -7329,8 +7346,7 @@ int dcp_start(struct platform_device *pdev)
 	if (dcp->rtkit_adopted && release_after_iomfb &&
 	    dptx_service_available(&dcp->dptxport[0]) &&
 	    !dcp_release_adopted_dptx(dcp))
-		atomic_andnot(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
-			      &dcp->boot_scanout_state);
+		dcp_boot_scanout_adopted_released(dcp);
 
 	/* On the board they have run on; elsewhere these endpoints are not started, as before. */
 	if (dcp->v27_j714s && !dcp->external && dcp_has_panel(dcp)) {
@@ -7614,8 +7630,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
 	    dptx_service_available(&dcp->dptxport[0]) &&
 	    !dcp_release_adopted_dptx(dcp))
-		atomic_andnot(DCP_BOOT_SCANOUT_ADOPTED_UNRELEASED,
-			      &dcp->boot_scanout_state);
+		dcp_boot_scanout_adopted_released(dcp);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
