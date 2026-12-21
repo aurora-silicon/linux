@@ -67,6 +67,7 @@ static void pf_gpu_reset(void)
 	apple_pmgr_gpu.busy_ns = 0;
 	apple_pmgr_gpu.sleeping = false;
 	apple_pmgr_gpu.wake = NULL;
+	apple_pmgr_gpu.owner = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 }
 
@@ -153,7 +154,8 @@ static void pf_test_exit(struct kunit *test)
 	}
 	scoped_guard(mutex, &f->misc.lock) {
 		f->misc.sleeping = true;
-		apple_pmgr_gpu_sleep_set(NULL, false);
+		f->misc.gpu_sleeping = false;
+		apple_pmgr_gpu_owner_clear();
 	}
 	cancel_delayed_work_sync(&f->misc.idle_work);
 	cancel_delayed_work_sync(&f->misc.idle_work_prompt);
@@ -235,6 +237,7 @@ static void pf_pmp_resume_new_choice_test(struct kunit *test)
 
 	misc->pmp_owned = true;
 	misc->pmp_sleep = true;
+	misc->pmp_fabric_lowered = true;
 	misc->pmp_fabric = 5;
 	/* PMP moved the fabric since suspend: its choice is kept. */
 	writel(0xa5000033, f->fabric);
@@ -1104,9 +1107,16 @@ static void pf_tiered_eval_order_and_timers_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
 
 	misc->gov_primed = true;
+	misc->gov_last_ns = 0;
 	apple_pmgr_misc_complete(misc->dev);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	/*
+	 * The resume worker can finish and queue idle_work_prompt before
+	 * the flush starts. Check that it actually sampled the load.
+	 */
+	flush_delayed_work(&misc->idle_work);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_NE(test, misc->gov_last_ns, 0ULL);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 }
@@ -1425,11 +1435,11 @@ static int pf_dt_floor_run(struct kunit *test, struct apple_pmgr_misc *misc,
 	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
 	misc->dev->of_node = np;
 	if (dev == DEV_FABRIC)
-		ret = apple_pmgr_fabric_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_FABRIC, prop, &misc->idle_fabric_default);
 	else if (dev == DEV_DCS)
-		ret = apple_pmgr_dcs_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DCS, prop, &misc->idle_dcs_pstate);
 	else
-		ret = apple_pmgr_disp_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DISP, prop, &misc->idle_disp_pstate);
 	misc->dev->of_node = saved;
 	pf_dt_revert(&cs);
 	return ret;
@@ -1882,11 +1892,191 @@ destroy:
 	return ret;
 }
 
+/*
+ * GPU busy admission must stay open through .prepare (while GPU drivers pause
+ * and drain in-flight jobs after freeze_processes()), reject with -EAGAIN across
+ * .suspend/.freeze/.poweroff .. .resume/.thaw/.restore, and re-open at .resume
+ * (including synchronous rail confirmation) before .complete runs regardless of
+ * dpm_list order.
+ */
+static void pf_gpu_sleep_dpm_order_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	void *disp_buf = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void __iomem *disp;
+
+	KUNIT_ASSERT_NOT_NULL(test, disp_buf);
+	disp = (__force void __iomem *)disp_buf;
+	writel(0x00000233, disp);
+	pf_step_cnt = 0;
+	pf_step_inject_busy = false;
+	pf_step_inject_bad_desired = false;
+	kunit_activate_static_stub(test, apple_pmgr_perf_step, pf_fake_perf_step);
+	misc->single_step = true;
+	misc->devices[DEV_FABRIC].active_state = 4;
+	misc->devices[DEV_FABRIC].suspend_state = 1;
+	misc->devices[DEV_DCS].active_state = 6;
+	misc->devices[DEV_DCS].suspend_state = 6;
+	misc->devices[DEV_DISP].base = disp;
+	misc->devices[DEV_DISP].active_state = 3;
+	misc->devices[DEV_DISP].suspend_state = 2;
+	misc->fabric_now = 1;
+	misc->dcs_now = 6;
+	misc->disp_now = 3;
+	writel(0x00000411, f->fabric);
+	writel(0x00000666, f->dcs);
+	pf_publish(f);
+	WRITE_ONCE(idle_fabric_pstate, 1);
+
+	/* .prepare raises rails and parks the governor, but keeps GPU admission open. */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_gpu_busy_put();
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+
+	/* .suspend (after all .prepare callbacks) closes GPU admission. */
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+
+	/*
+	 * .resume (before any .complete callback) re-opens GPU admission and
+	 * confirms unsettled rails even before .complete restarts the governor.
+	 */
+	writel(0x00000222, disp);
+	misc->disp_now = U32_MAX;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
+	KUNIT_EXPECT_EQ(test, readl(disp), 0x00000233U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+	apple_pmgr_gpu_busy_put();
+
+	/* .complete clears misc->sleeping and restarts the governor. */
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, misc->sleeping);
+	KUNIT_EXPECT_FALSE(test, misc->gpu_sleeping);
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.suspend, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.resume, &apple_pmgr_misc_resume);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.freeze, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.thaw, &apple_pmgr_misc_resume);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.poweroff, &apple_pmgr_misc_suspend);
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmgr_misc_pm_ops.restore, &apple_pmgr_misc_resume);
+#endif
+}
+
+static void pf_pmp_single_step_same_suspend_no_overwrite_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	/*
+	 * T8103 with PMP running has single_step=true and
+	 * suspend_state == active_state (4). suspend_noirq must not lower the
+	 * fabric, and resume_noirq must not mistake PMP's active state 4 for a
+	 * lowered suspend_state and clobber it with a stale pmp_fabric.
+	 */
+	pf_setup_t8103(test, f, false);
+	misc->pmp_owned = true;
+	misc->pmp_fabric_lowered = true;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+
+	misc->pmp_sleep = true;
+	misc->pmp_fabric = 1;
+	writel(0x00000422, f->fabric);
+	pf_step_cnt = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000422U);
+
+	/* PMP moves fabric to p-state 4 (== suspend_state) before resume. */
+	writel(0x00000444, f->fabric);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
+	apple_pmgr_misc_complete(misc->dev);
+}
+
+static void pf_pmp_single_step_lowered_restores_via_step_to_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	/*
+	 * When single_step=true, pmp_sleep=true, and suspend_state != active_state,
+	 * suspend lowers fabric step-by-step and resume must step back to
+	 * pmp_fabric via apple_pmgr_step_to() rather than a raw writel_relaxed().
+	 */
+	pf_setup_t8103(test, f, true);
+	misc->pmp_owned = true;
+	misc->pmp_sleep = true;
+	writel(0x00000433, f->fabric);
+	pf_step_cnt = 0;
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, misc->pmp_fabric, 3U);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 1U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000411U);
+	KUNIT_EXPECT_EQ(test, readl(f->dcs), 0x00000666U);
+
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_ASSERT_EQ(test, pf_step_cnt, 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 3U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000433U);
+
+	/* If PMP moved fabric during s2idle, resume keeps PMP's choice. */
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	writel(0x00000422, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000422U);
+
+	/* Stepping timeout on resume propagates error and clears lowered flag. */
+	writel(0x00000433, f->fabric);
+	pf_step_cnt = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_suspend_noirq_target(misc, PM_SUSPEND_TO_IDLE), 0);
+	KUNIT_EXPECT_TRUE(test, misc->pmp_fabric_lowered);
+	pf_step_inject_busy = true;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_TO_IDLE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, misc->pmp_fabric_lowered);
+	pf_step_inject_busy = false;
+}
+
 static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_suspend_resume_test),
 	KUNIT_CASE(pf_suspend_absent_control_test),
 	KUNIT_CASE(pf_pmp_suspend_test),
 	KUNIT_CASE(pf_pmp_resume_new_choice_test),
+	KUNIT_CASE(pf_pmp_single_step_same_suspend_no_overwrite_test),
+	KUNIT_CASE(pf_pmp_single_step_lowered_restores_via_step_to_test),
 	KUNIT_CASE(pf_raise_test),
 	KUNIT_CASE(pf_raise_timeout_test),
 	KUNIT_CASE(pf_raise_skip_test),
@@ -1913,6 +2103,7 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_dt_voters_missing_test),
 	KUNIT_CASE(pf_dt_voters_duplicate_test),
 	KUNIT_CASE(pf_dt_pmp_unbound_test),
+	KUNIT_CASE(pf_gpu_sleep_dpm_order_test),
 	{}
 };
 

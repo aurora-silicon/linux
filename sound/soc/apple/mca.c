@@ -38,7 +38,6 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
-#include <linux/suspend.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -1436,6 +1435,38 @@ static const struct snd_soc_component_driver mca_component = {
 	.pcm_new = mca_pcm_new,
 };
 
+static struct device *mca_pd_attach_by_id(struct device *dev, unsigned int id)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_attach_by_id, dev, id);
+#endif
+	return dev_pm_domain_attach_by_id(dev, id);
+}
+
+static void mca_pd_detach(struct device *dev, bool power_off)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_detach, dev, power_off);
+#endif
+	dev_pm_domain_detach(dev, power_off);
+}
+
+static int mca_reset_control_reset(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_reset, rstc);
+#endif
+	return reset_control_reset(rstc);
+}
+
+static int mca_reset_control_rearm(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_rearm, rstc);
+#endif
+	return reset_control_rearm(rstc);
+}
+
 static void apple_mca_release(struct mca_data *mca)
 {
 	int i;
@@ -1447,7 +1478,7 @@ static void apple_mca_release(struct mca_data *mca)
 			clk_put(cl->clk_parent);
 
 		if (!IS_ERR_OR_NULL(cl->pd_dev))
-			dev_pm_domain_detach(cl->pd_dev, true);
+			mca_pd_detach(cl->pd_dev, true);
 	}
 
 	if (mca->pd_link) {
@@ -1455,10 +1486,43 @@ static void apple_mca_release(struct mca_data *mca)
 		mca->pd_link = NULL;
 	}
 
-	if (!IS_ERR_OR_NULL(mca->pd_dev))
-		dev_pm_domain_detach(mca->pd_dev, true);
+	if (!IS_ERR_OR_NULL(mca->pd_dev)) {
+		mca_pd_detach(mca->pd_dev, true);
+		mca->pd_dev = NULL;
+	}
 
-	reset_control_rearm(mca->rstc);
+	mca_reset_control_rearm(mca->rstc);
+}
+
+static int apple_mca_attach_base_pd_and_reset(struct mca_data *mca)
+{
+	int ret;
+
+	mca->pd_dev = mca_pd_attach_by_id(mca->dev, 0);
+	if (IS_ERR(mca->pd_dev)) {
+		ret = PTR_ERR(mca->pd_dev);
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	mca->pd_link = device_link_add(mca->dev, mca->pd_dev,
+				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					       DL_FLAG_RPM_ACTIVE);
+	if (!mca->pd_link) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return -EINVAL;
+	}
+
+	ret = mca_reset_control_reset(mca->rstc);
+	if (ret) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	return 0;
 }
 
 static int apple_mca_probe(struct platform_device *pdev)
@@ -1514,25 +1578,9 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	mca->pd_dev = dev_pm_domain_attach_by_id(&pdev->dev, 0);
-	if (IS_ERR(mca->pd_dev)) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	if (ret)
 		goto err_release;
-	}
-
-	mca->pd_link = device_link_add(&pdev->dev, mca->pd_dev,
-				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					       DL_FLAG_RPM_ACTIVE);
-	if (!mca->pd_link) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
-		goto err_release;
-	}
-
-	reset_control_reset(mca->rstc);
 
 	for (i = 0; i < nclusters; i++) {
 		struct mca_cluster *cl = &clusters[i];
@@ -1629,6 +1677,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		goto err_release;
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 
@@ -1661,12 +1710,15 @@ MODULE_DEVICE_TABLE(of, apple_mca_of_match);
 /*
  * hw_params, startup and prepare are the only places a stream's cluster, serdes, port and
  * DMA adapter setup is written; an open stream (speakersafetyd keeps the sense capture open)
- * keeps it across a sleep. A sleep that cuts the power (suspend-to-RAM through the
- * platform's firmware path) takes the registers, so each cluster's are saved here, after
- * ASoC suspended every stream, and written back before anything resumes them: the
- * configuration first, then the port routing, the enables last. The NCO channels feeding the
- * clusters come back in their own resume_early, which runs first (probe order). A sleep that
- * kept the power writes the same values again.
+ * keeps it across a sleep. Switchable audio power domains (ps_audio_p and ps_mca*) may be
+ * powered down by genpd across s2idle, aborted S2R, hibernation freeze/thaw, and poweroff/
+ * restore, wiping the MCA registers, or kept powered when a parent domain stays on. Save
+ * every active cluster's registers after ASoC has suspended the streams and restore them
+ * before anything resumes them: disable serdes, syncgen, and MCLK first (writing
+ * REG_SYNCGEN_HI_PERIOD while SYNCGEN_STATUS_EN is still set stalls the MCA bus on T8103
+ * when power stayed on), then write the configuration and port routing, and re-enable last.
+ * The NCO channels feeding the clusters come back in their own resume_early, which runs
+ * first (probe order).
  */
 static const u16 mca_saved_regs[] = {
 	/* configuration */
@@ -1748,6 +1800,14 @@ static int apple_mca_save(struct device *dev)
 	return 0;
 }
 
+static void mca_restore_writel(u32 val, void __iomem *addr)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_restore_writel, val, addr);
+#endif
+	writel_relaxed(val, addr);
+}
+
 static int apple_mca_restore(struct device *dev)
 {
 	struct mca_data *mca = dev_get_drvdata(dev);
@@ -1766,18 +1826,32 @@ static int apple_mca_restore(struct device *dev)
 		n++;
 		if (kind == 1)
 			continue;	/* after every front end, below */
-		writel_relaxed(cl->saved_dma[0], mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
-		writel_relaxed(cl->saved_dma[1], mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
-		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
-			writel_relaxed(cl->saved[j], cl->base + mca_saved_regs[j]);
-		/* Serdes units held in reset or off as they were; their enables after the clock. */
+		/*
+		 * Hold serdes, syncgen, and MCLK disabled before writing
+		 * configuration registers; when power stayed on across sleep,
+		 * writing REG_SYNCGEN_HI_PERIOD with SYNCGEN_STATUS_EN set
+		 * stalls the bus on T8103.
+		 */
 		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
-			writel_relaxed(st[j] & ~SERDES_STATUS_EN, cl->base + mca_saved_status[j]);
-		writel_relaxed(st[1], cl->base + REG_SYNCGEN_STATUS);
-		writel_relaxed(st[0], cl->base + REG_STATUS);
+			mca_restore_writel(st[j] & ~SERDES_STATUS_EN,
+					   cl->base + mca_saved_status[j]);
+		mca_restore_writel(st[1] & ~SYNCGEN_STATUS_EN,
+				   cl->base + REG_SYNCGEN_STATUS);
+		mca_restore_writel(st[0] & ~STATUS_MCLK_EN,
+				   cl->base + REG_STATUS);
+		mca_restore_writel(cl->saved_dma[0],
+				   mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		mca_restore_writel(cl->saved_dma[1],
+				   mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			mca_restore_writel(cl->saved[j],
+					   cl->base + mca_saved_regs[j]);
+		mca_restore_writel(st[1], cl->base + REG_SYNCGEN_STATUS);
+		mca_restore_writel(st[0], cl->base + REG_STATUS);
 		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
 			if (st[j] & SERDES_STATUS_EN)
-				writel_relaxed(st[j], cl->base + mca_saved_status[j]);
+				mca_restore_writel(st[j],
+						   cl->base + mca_saved_status[j]);
 	}
 	/* The back ends' ports, once the front ends driving them are back. */
 	for (i = 0; i < mca->nclusters; i++) {
@@ -1785,7 +1859,8 @@ static int apple_mca_restore(struct device *dev)
 
 		if (cl->saved_kind == 1)
 			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
-				writel_relaxed(cl->saved_port[j], cl->base + mca_saved_port[j]);
+				mca_restore_writel(cl->saved_port[j],
+						   cl->base + mca_saved_port[j]);
 		cl->saved_kind = 0;
 	}
 	if (n)
@@ -1794,67 +1869,8 @@ static int apple_mca_restore(struct device *dev)
 	return 0;
 }
 
-static void apple_mca_discard_saved(struct device *dev)
-{
-	struct mca_data *mca = dev_get_drvdata(dev);
-	int i;
-
-	for (i = 0; i < mca->nclusters; i++)
-		mca->clusters[i].saved_kind = 0;
-}
-
-static int __maybe_unused apple_mca_suspend_late(struct device *dev)
-{
-	if (!pm_suspend_via_firmware())
-		return 0;
-
-	return apple_mca_save(dev);
-}
-
-static int __maybe_unused apple_mca_resume_early(struct device *dev)
-{
-	if (!pm_resume_via_firmware())
-		return 0;
-
-	return apple_mca_restore(dev);
-}
-
-#ifdef CONFIG_HIBERNATION
-static int apple_mca_freeze_late(struct device *dev)
-{
-	return apple_mca_save(dev);
-}
-
-static int apple_mca_thaw_early(struct device *dev)
-{
-	apple_mca_discard_saved(dev);
-	return 0;
-}
-
-static int apple_mca_restore_early(struct device *dev)
-{
-	if (!pm_hibernate_restored_cold()) {
-		apple_mca_discard_saved(dev);
-		return 0;
-	}
-	return apple_mca_restore(dev);
-}
-#endif
-
 static const struct dev_pm_ops apple_mca_pm_ops = {
-	.suspend_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.resume_early = pm_sleep_ptr(apple_mca_resume_early),
-#ifdef CONFIG_HIBERNATION
-	.freeze_late = apple_mca_freeze_late,
-	.thaw_early = apple_mca_thaw_early,
-	.poweroff_late = apple_mca_freeze_late,
-	.restore_early = apple_mca_restore_early,
-#else
-	.freeze_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.thaw_early = pm_sleep_ptr(apple_mca_resume_early),
-	.poweroff_late = pm_sleep_ptr(apple_mca_suspend_late),
-	.restore_early = pm_sleep_ptr(apple_mca_resume_early),
-#endif
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_save, apple_mca_restore)
 };
 
 static struct platform_driver apple_mca_driver = {

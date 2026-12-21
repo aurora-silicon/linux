@@ -16,30 +16,25 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/unaligned.h>
 
 #define MAX_GPIO 64
 
 /*
- * J700 resets its trackpad analog front end through the SMC "pcIO" key
- * rather than a gPxx GPIO key. The Apple device tree describes the reset as
- * the platform function pKW8("pcIO", 0x10000, 0x130000): an eight-byte write
- * with 0x10000 in the low word, 0x130000 in the high word and the requested
- * level in bits 15:0. Bits 23:16 of the high word hold the pin number.
+ * The trackpad analog front end reset and the radio power line use
+ * pKW8("pcIO", low word, high word). Bits 23:16 of the high word
+ * select the pin and the low 16 bits of the low word carry the level.
  */
-#define MACSMC_J700_AFE_RESET_GPIO	19
-#define MACSMC_J700_AFE_RESET_LO	0x10000
-#define MACSMC_J700_AFE_RESET_HI	0x130000
-
-/* J700 amfm-sunrise function-reg_on: pKW8("pcIO", 0x800000, 0x80000). */
-#define MACSMC_J700_RADIO_REG_ON_GPIO	8
-#define MACSMC_J700_RADIO_REG_ON_LO	0x800000
-#define MACSMC_J700_RADIO_REG_ON_HI	0x80000
+#define MACSMC_PCIO_AFE_RESET_GPIO	19
+#define MACSMC_PCIO_AFE_RESET_LO	0x10000
+#define MACSMC_PCIO_AFE_RESET_HI	0x130000
+#define MACSMC_PCIO_RADIO_REG_ON_GPIO	8
+#define MACSMC_PCIO_RADIO_REG_ON_LO	0x800000
+#define MACSMC_PCIO_RADIO_REG_ON_HI	0x80000
 
 /*
  * Fallback for device trees that predate apple,output-templates on gP13: on
- * the T8132 boards (apple_t8132_managed_radio()) and the J716s, gP13 is the
+ * the affected T8132 boards and the J716s, gP13 is the
  * radio's power line (ADT /amfm/function-reg_on, on the J716s the N1's
  * pci-bridge0 function-reset), written as this template with the level in its
  * low bits and with no readback. A tree that lists gP13 in
@@ -111,8 +106,7 @@ struct macsmc_gpio {
 	int first_index;
 	smc_key base_key;
 
-	bool j700_pcio;
-	DECLARE_BITMAP(j700_pcio_level, MAX_GPIO);
+	DECLARE_BITMAP(pcio_level, MAX_GPIO);
 	DECLARE_BITMAP(pcio_template_valid, MAX_GPIO);
 	u32 pcio_template_lo[MAX_GPIO];
 	u32 pcio_template_hi[MAX_GPIO];
@@ -132,13 +126,9 @@ struct macsmc_gpio {
 	struct mutex output_lock;
 };
 
-static bool macsmc_gpio_is_j700_pcio(struct macsmc_gpio *smcgp,
-				     unsigned int offset)
+static bool macsmc_gpio_is_pcio(struct macsmc_gpio *smcgp, unsigned int offset)
 {
-	return smcgp->j700_pcio &&
-	       (offset == MACSMC_J700_AFE_RESET_GPIO ||
-		offset == MACSMC_J700_RADIO_REG_ON_GPIO ||
-		test_bit(offset, smcgp->pcio_template_valid));
+	return test_bit(offset, smcgp->pcio_template_valid);
 }
 
 static bool macsmc_gpio_has_output_template(struct macsmc_gpio *smcgp,
@@ -223,7 +213,7 @@ static int macsmc_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
 	u32 val;
 	int ret;
 
-	if (macsmc_gpio_is_j700_pcio(smcgp, offset) ||
+	if (macsmc_gpio_is_pcio(smcgp, offset) ||
 	    macsmc_gpio_has_output_template(smcgp, offset))
 		return GPIO_LINE_DIRECTION_OUT;
 
@@ -266,8 +256,8 @@ static int macsmc_gpio_get(struct gpio_chip *gc, unsigned int offset)
 	}
 
 	/* pcIO cannot be read back; report the last level written. */
-	if (macsmc_gpio_is_j700_pcio(smcgp, offset))
-		return test_bit(offset, smcgp->j700_pcio_level);
+	if (macsmc_gpio_is_pcio(smcgp, offset))
+		return test_bit(offset, smcgp->pcio_level);
 
 	ret = macsmc_gpio_get_direction(gc, offset);
 	if (ret < 0)
@@ -314,21 +304,10 @@ static int macsmc_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 		return ret;
 	}
 
-	if (macsmc_gpio_is_j700_pcio(smcgp, offset)) {
-		u32 lo, hi;
-		u64 payload;
-
-		if (offset == MACSMC_J700_RADIO_REG_ON_GPIO) {
-			lo = MACSMC_J700_RADIO_REG_ON_LO;
-			hi = MACSMC_J700_RADIO_REG_ON_HI;
-		} else if (test_bit(offset, smcgp->pcio_template_valid)) {
-			lo = smcgp->pcio_template_lo[offset];
-			hi = smcgp->pcio_template_hi[offset];
-		} else {
-			lo = MACSMC_J700_AFE_RESET_LO;
-			hi = MACSMC_J700_AFE_RESET_HI;
-		}
-		payload = ((u64)hi << 32) | lo | (value ? 1 : 0);
+	if (macsmc_gpio_is_pcio(smcgp, offset)) {
+		u32 lo = smcgp->pcio_template_lo[offset];
+		u32 hi = smcgp->pcio_template_hi[offset];
+		u64 payload = ((u64)hi << 32) | lo | (value ? 1 : 0);
 
 		ret = apple_smc_write_u64(smcgp->smc, SMC_KEY(pcIO), payload);
 		if (ret < 0) {
@@ -337,7 +316,7 @@ static int macsmc_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 					    offset, !!value, ret);
 			return ret;
 		}
-		assign_bit(offset, smcgp->j700_pcio_level, value);
+		assign_bit(offset, smcgp->pcio_level, value);
 		return 0;
 	}
 
@@ -372,14 +351,7 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 		min_t(u32, smcgp->smc->key_count - smcgp->first_index,
 		      MAX_GPIO) : 0;
 
-	bitmap_zero(valid_mask, ngpios);
-	if (smcgp->j700_pcio) {
-		set_bit(MACSMC_J700_AFE_RESET_GPIO, valid_mask);
-		set_bit(MACSMC_J700_RADIO_REG_ON_GPIO, valid_mask);
-		bitmap_or(valid_mask, valid_mask, smcgp->pcio_template_valid,
-			  ngpios);
-	}
-	bitmap_or(valid_mask, valid_mask, smcgp->output_template_valid, ngpios);
+	bitmap_or(valid_mask, smcgp->pcio_template_valid, smcgp->output_template_valid, ngpios);
 
 	for (i = 0; i < count; i++) {
 		int ret, gpio_nr;
@@ -547,6 +519,92 @@ static int macsmc_gpio_parse_templates(struct macsmc_gpio *smcgp)
 	return 0;
 }
 
+/*
+ * These single-GPIO properties describe wiring even on a port the boot
+ * loader has left disabled. Match the provider as well as the line.
+ */
+static bool macsmc_gpio_has_consumer(struct device *dev, const char *prop, unsigned int pin)
+{
+	struct device_node *np;
+
+	for_each_node_with_property(np, prop) {
+		struct of_phandle_args args;
+		bool match;
+
+		if (of_property_count_u32_elems(np, prop) != 3 ||
+		    of_parse_phandle_with_args(np, prop, "#gpio-cells", 0, &args))
+			continue;
+
+		match = args.np == dev->of_node && args.args_count == 2 && args.args[0] == pin;
+		of_node_put(args.np);
+		if (match) {
+			of_node_put(np);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void macsmc_gpio_legacy_pcio(struct macsmc_gpio *smcgp, bool afe_reset, bool radio)
+{
+	unsigned int pin = MACSMC_PCIO_AFE_RESET_GPIO;
+
+	if (afe_reset && !macsmc_gpio_is_pcio(smcgp, pin)) {
+		smcgp->pcio_template_lo[pin] = MACSMC_PCIO_AFE_RESET_LO;
+		smcgp->pcio_template_hi[pin] = MACSMC_PCIO_AFE_RESET_HI;
+		set_bit(pin, smcgp->pcio_template_valid);
+	}
+
+	/* The fixed radio command historically took precedence over pcIO templates. */
+	pin = MACSMC_PCIO_RADIO_REG_ON_GPIO;
+	if (radio) {
+		smcgp->pcio_template_lo[pin] = MACSMC_PCIO_RADIO_REG_ON_LO;
+		smcgp->pcio_template_hi[pin] = MACSMC_PCIO_RADIO_REG_ON_HI;
+		set_bit(pin, smcgp->pcio_template_valid);
+	}
+}
+
+static void macsmc_gpio_legacy_radio(struct macsmc_gpio *smcgp)
+{
+	unsigned int pin = MACSMC_LEGACY_RADIO_REG_ON_GPIO;
+
+	smcgp->output_template[pin] = MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE;
+	set_bit(pin, smcgp->output_template_valid);
+	set_bit(pin, smcgp->output_write_only);
+}
+
+static void macsmc_gpio_setup_outputs(struct macsmc_gpio *smcgp)
+{
+	const unsigned int pin = MACSMC_LEGACY_RADIO_REG_ON_GPIO;
+	struct device *dev = smcgp->dev;
+	bool upper = device_is_compatible(dev, "apple,smc-gpio");
+
+	if (upper && device_is_compatible(dev->parent, "apple,t8140-smc")) {
+		bool afe_reset, radio;
+
+		afe_reset = macsmc_gpio_has_consumer(dev, "apple,afe-reset-gpios",
+						     MACSMC_PCIO_AFE_RESET_GPIO);
+		radio = macsmc_gpio_has_consumer(dev, "pwren-gpios", MACSMC_PCIO_RADIO_REG_ON_GPIO);
+		macsmc_gpio_legacy_pcio(smcgp, afe_reset, radio);
+		return;
+	}
+
+	/* Only the T8140 upper bank multiplexes pcIO onto gP lines. */
+	bitmap_zero(smcgp->pcio_template_valid, MAX_GPIO);
+
+	/* Other SMCs also wire PCIe power to gP13 but use CMD_OUTPUT. */
+	if (!upper || macsmc_gpio_has_output_template(smcgp, pin))
+		return;
+
+	if ((device_is_compatible(dev->parent, "apple,t8132-smc") ||
+	     device_is_compatible(dev->parent, "apple,t6050-smc")) &&
+	    macsmc_gpio_has_consumer(dev, "pwren-gpios", pin)) {
+		macsmc_gpio_legacy_radio(smcgp);
+		dev_info(dev, "gP13: no template in the device tree, using the built-in one\n");
+	}
+}
+
 static int macsmc_gpio_probe(struct platform_device *pdev)
 {
 	struct macsmc_gpio *smcgp;
@@ -564,23 +622,13 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	if (device_is_compatible(&pdev->dev, "apple,smc-pcio-gpio"))
 		return macsmc_pcio_probe(smcgp);
 	smcgp->base_key = data ? data->base_key : _SMC_KEY("gP\0\0");
-	smcgp->j700_pcio = of_machine_is_compatible("apple,j700") &&
-				device_is_compatible(&pdev->dev, "apple,smc-gpio");
 	mutex_init(&smcgp->output_lock);
 	ret = macsmc_gpio_parse_templates(smcgp);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "invalid GPIO command templates\n");
 
-	if (smcgp->base_key == (smc_key)_SMC_KEY("gP\0\0") &&
-	    !macsmc_gpio_has_output_template(smcgp, MACSMC_LEGACY_RADIO_REG_ON_GPIO) &&
-	    (apple_t8132_managed_radio() || of_machine_is_compatible("apple,j716s"))) {
-		smcgp->output_template[MACSMC_LEGACY_RADIO_REG_ON_GPIO] =
-			MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE;
-		set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_template_valid);
-		set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_write_only);
-		dev_info(&pdev->dev, "gP13: no template in the device tree, using the built-in one\n");
-	}
+	macsmc_gpio_setup_outputs(smcgp);
 
 	smcgp->first_index = macsmc_gpio_find_first_gpio_index(smcgp);
 	if (smcgp->first_index < 0)
@@ -609,7 +657,12 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	smcgp->gc.base = -1;
 	smcgp->gc.parent = &pdev->dev;
 
-	return devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+	ret = devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+	if (ret)
+		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct macsmc_gpio_of_match_data macsmc_gpio_up_data = {
@@ -641,7 +694,18 @@ static struct platform_driver macsmc_gpio_driver = {
 	},
 	.probe = macsmc_gpio_probe,
 };
-module_platform_driver(macsmc_gpio_driver);
+
+static int __init macsmc_gpio_driver_init(void)
+{
+	return platform_driver_register(&macsmc_gpio_driver);
+}
+fs_initcall(macsmc_gpio_driver_init);
+
+static void __exit macsmc_gpio_driver_exit(void)
+{
+	platform_driver_unregister(&macsmc_gpio_driver);
+}
+module_exit(macsmc_gpio_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_LICENSE("Dual MIT/GPL");

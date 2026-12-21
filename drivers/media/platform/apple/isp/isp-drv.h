@@ -32,6 +32,7 @@
 #define ISP_CAPTURE_META_SIZE_T8140 0x29fc0
 
 /* used to limit the user space buffers to the buffer_pool_config */
+#define ISP_MIN_FRAMES 2
 #define ISP_MAX_BUFFERS 16
 #define ISP_MAX_SENSOR_CONFIGS 64
 #define ISP_SENSOR_CONFIG_SIZE 0x120
@@ -391,6 +392,8 @@ struct isp_format {
 #define ISP_LSC_MAX_GRID_X		27
 #define ISP_LSC_MAX_GRID_Y		38
 #define ISP_LSC_MAX_DATA_SIZE		0x2010
+#define ISP_DISTORTION_DATA_SIZE	0x1118
+#define ISP_DISTORTION_DATA_VERSION_OFF	0x10
 
 struct isp_permodule_lsc {
 	bool valid;
@@ -407,13 +410,18 @@ struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
 	/*
-	 * The DCP presenting the software camera indicator (apple,camera-indicator):
-	 * its node from probe, its device once found when a stream starts.
+	 * The display next to the camera (apple,camera-indicator), whose
+	 * capture privacy indicator every stream needs, and the admission held
+	 * from before the firmware stream starts until it has drained.
 	 */
 	struct device_node *dcp_np;
-	struct device *dcp;
+	struct capture_privacy_handle *privacy;
 	bool capture_indicator_required;
+	/* The camera has its own hardware in-use light (apple,camera-privacy-led). */
+	bool camera_light;
 	bool capture_indicator_asserted;
+	/* The indicator can no longer be shown: no frame is delivered. */
+	bool privacy_revoked;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;
@@ -433,6 +441,7 @@ struct apple_isp {
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
 	struct isp_permodule_lsc lsc;
+	u8 *distortion_data;
 	unsigned int current_ch;
 
 	struct video_device vdev;
@@ -590,6 +599,7 @@ struct apple_isp {
 	bool ane_failed;
 	/* Face detection was enabled for this stream and starts with it. */
 	bool face_detection;
+	bool mlvnr_enabled;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;
@@ -613,6 +623,10 @@ struct apple_isp {
 	struct list_head bufs_pending;
 	struct list_head bufs_submitted;
 	struct list_head bufs_returned;
+	/* Driver-owned NV12 targets, separate from the vb2 lists. */
+	struct isp_surf *discard[ISP_MIN_FRAMES];
+	struct list_head recycle;
+	struct work_struct refill_work;
 	u64 buffer_tag;
 	unsigned long meta_returned;
 	/*

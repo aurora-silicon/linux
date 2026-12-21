@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
+#include <linux/bits.h>
 #include <linux/iommu.h>
+#include <linux/limits.h>
+#include <linux/overflow.h>
+#include <linux/refcount.h>
+#include <linux/scatterlist.h>
 #include <linux/vmalloc.h>
 
 #include "isp-iommu.h"
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
 
 static void isp_surf_free_pages(struct isp_surf *surf)
 {
@@ -120,14 +129,30 @@ static int isp_surf_iommu_map(struct apple_isp *isp, struct isp_surf *surf)
 	return 0;
 }
 
-static void __isp_surf_init(struct apple_isp *isp, struct isp_surf *surf,
-			    u64 size, bool gc)
+static int __isp_surf_init(struct apple_isp *isp, struct isp_surf *surf,
+			   u64 size, bool gc)
 {
+	u64 page_size, aligned, pages;
+
+	if (!size || isp->shift >= BITS_PER_TYPE(u64))
+		return -EINVAL;
+
+	page_size = 1ULL << isp->shift;
+	if (check_add_overflow(size, page_size - 1, &aligned))
+		return -EOVERFLOW;
+	aligned &= ~(page_size - 1);
+
+	pages = aligned >> isp->shift;
+	if (pages > U32_MAX)
+		return -EOVERFLOW;
+
+	INIT_LIST_HEAD(&surf->head);
 	surf->iova_reserved = false;
 	surf->virt = NULL;
-	surf->size = ALIGN(size, 1UL << isp->shift);
-	surf->num_pages = surf->size >> isp->shift;
+	surf->size = aligned;
+	surf->num_pages = pages;
 	surf->gc = gc;
+	return 0;
 }
 
 struct isp_surf *__isp_alloc_surface(struct apple_isp *isp, u64 size, bool gc)
@@ -150,7 +175,12 @@ struct isp_surf *__isp_alloc_surface(struct apple_isp *isp, u64 size, bool gc)
 	if (!surf)
 		return NULL;
 
-	__isp_surf_init(isp, surf, size, gc);
+	err = __isp_surf_init(isp, surf, size, gc);
+	if (err < 0 || surf->size > isp->iova_size) {
+		dev_err_ratelimited(isp->dev, "invalid surface size 0x%llx\n",
+				    size);
+		goto free_surf;
+	}
 
 	err = isp_surf_alloc_pages(surf);
 	if (err < 0) {
@@ -217,12 +247,18 @@ struct isp_surf *isp_alloc_surface_at(struct apple_isp *isp, dma_addr_t iova,
 				      u64 size)
 {
 	struct isp_surf *surf;
+	int err;
 
 	surf = kzalloc_obj(*surf);
 	if (!surf)
 		return NULL;
 
-	__isp_surf_init(isp, surf, size, false);
+	err = __isp_surf_init(isp, surf, size, false);
+	if (err < 0) {
+		dev_err_ratelimited(isp->dev, "invalid surface size 0x%llx\n",
+				    size);
+		goto free_surf;
+	}
 	surf->iova = iova;
 
 	if (isp_surf_alloc_pages(surf) < 0)
@@ -241,20 +277,31 @@ free_surf:
 	return NULL;
 }
 
+static void isp_surf_destroy(struct apple_isp *isp, struct isp_surf *surf)
+{
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(isp_surf_destroy, isp, surf);
+#endif
+	isp_surf_vunmap(isp, surf);
+	isp_surf_iommu_unmap(isp, surf);
+	isp_surf_unreserve_iova(isp, surf);
+	isp_surf_free_pages(surf);
+	kfree(surf);
+}
+
 void isp_free_surface(struct apple_isp *isp, struct isp_surf *surf)
 {
-	if (refcount_dec_and_test(&surf->refcount)) {
-		isp_surf_vunmap(isp, surf);
-		isp_surf_iommu_unmap(isp, surf);
-		isp_surf_unreserve_iova(isp, surf);
-		isp_surf_free_pages(surf);
-		if (surf->gc) {
-			mutex_lock(&isp->gc_lock);
-			list_del(&surf->head);
-			mutex_unlock(&isp->gc_lock);
-		}
-		kfree(surf);
+	if (surf->gc) {
+		if (!refcount_dec_and_mutex_lock(&surf->refcount,
+						 &isp->gc_lock))
+			return;
+		list_del_init(&surf->head);
+		mutex_unlock(&isp->gc_lock);
+	} else if (!refcount_dec_and_test(&surf->refcount)) {
+		return;
 	}
+
+	isp_surf_destroy(isp, surf);
 }
 
 /*
@@ -268,30 +315,51 @@ void isp_free_released_surfaces(struct apple_isp *isp)
 	LIST_HEAD(released);
 
 	mutex_lock(&isp->gc_lock);
-	list_splice_init(&isp->gc_released, &released);
 	/* A surface the ANE still maps stays until it lets go (isp-ane.c). */
-	list_for_each_entry_safe(surf, tmp, &released, head)
-		if (refcount_read(&surf->refcount) > 1)
-			list_move_tail(&surf->head, &isp->gc_released);
+	list_for_each_entry_safe(surf, tmp, &isp->gc_released, head) {
+		if (refcount_dec_if_one(&surf->refcount))
+			list_move_tail(&surf->head, &released);
+	}
 	mutex_unlock(&isp->gc_lock);
 
 	list_for_each_entry_safe(surf, tmp, &released, head) {
+		list_del_init(&surf->head);
 		isp_dbg(isp, "shared surface freed: iova %pad size 0x%llx\n",
 			&surf->iova, surf->size);
-		isp_free_surface(isp, surf);
+		isp_surf_destroy(isp, surf);
 	}
 }
 
 int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 			    struct sg_table *sgt, u64 size)
 {
-	int err;
+	const u64 page_size = 1ULL << isp->shift;
+	struct scatterlist *sg;
+	u64 map_size = 0;
 	ssize_t mapped;
+	unsigned int i;
+	int err;
 
-	// TODO userptr sends unaligned sizes
-	surf->iova_reserved = false;
-	surf->size = size;
+	if (!sgt || !sgt->orig_nents)
+		return -EINVAL;
 
+	/*
+	 * An imported attachment can cover more memory than the V4L2
+	 * plane length. Reserve enough IOVA for everything we will map.
+	 */
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (sg_dma_is_bus_address(sg) ||
+		    !IS_ALIGNED(sg_phys(sg), page_size) ||
+		    !sg->length || !IS_ALIGNED(sg->length, page_size))
+			return -EINVAL;
+		if (check_add_overflow(map_size, (u64)sg->length, &map_size))
+			return -EOVERFLOW;
+	}
+
+	if (!size || map_size < size)
+		return -EINVAL;
+
+	surf->size = map_size;
 	err = isp_surf_reserve_iova(isp, surf);
 	if (err < 0) {
 		dev_err(isp->dev, "failed to reserve 0x%llx of iova space\n",
@@ -301,7 +369,7 @@ int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 
 	mapped = iommu_map_sgtable(isp->domain, surf->iova, sgt,
 				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
-	if (mapped < 0 || (u64)mapped < surf->size) {
+	if (mapped < 0 || (u64)mapped != surf->size) {
 		dev_err(isp->dev, "failed to iommu_map sgt to iova %pad\n",
 			&surf->iova);
 		if (mapped > 0)
@@ -309,13 +377,18 @@ int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 		isp_surf_unreserve_iova(isp, surf);
 		return mapped < 0 ? mapped : -ENXIO;
 	}
-	surf->size = mapped;
-
 	return 0;
 }
 
 void apple_isp_iommu_unmap_sgt(struct apple_isp *isp, struct isp_surf *surf)
 {
+	if (!surf->iova_reserved)
+		return;
+
 	iommu_unmap(isp->domain, surf->iova, surf->size);
 	isp_surf_unreserve_iova(isp, surf);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+#include "isp-iommu-test.c"
+#endif

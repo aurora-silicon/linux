@@ -449,6 +449,18 @@ bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
 }
 
 /*
+ * Firmware 27 panel refresh compensation runtime property id. Runtime
+ * property numbering can shift between firmware builds, so only report an id
+ * for builds where 114 is verified to control refresh compensation (27.2).
+ */
+u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 114;
+	return 0;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come
@@ -579,6 +591,7 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #define iomfb_modeset_h17p iomfb_modeset_v27
 #define iomfb_flush_h17p iomfb_flush_v27
+#define iomfb_flush_input_h17p iomfb_flush_input_v27
 #define iomfb_poweron_h17p iomfb_poweron_v27
 #define iomfb_poweroff_h17p iomfb_poweroff_v27
 #define iomfb_sleep_h17p iomfb_sleep_v27
@@ -981,7 +994,7 @@ static bool dcpep_cb_idle_caching_state_v27(struct apple_dcp *dcp, int tag,
 
 	if (prev != state) {
 		if (state == DCP_V27_IDLE_STATE_ACTIVE && replays == 1)
-			dev_info(dcp->dev,
+			dev_dbg(dcp->dev,
 				 "v27 idle cache active (mem=%u host=%u)\n",
 				 mem, uses_host);
 		else

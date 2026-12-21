@@ -11,6 +11,9 @@ table exactly before any table is replaced. The tests run under
 `tools/asahi/run-host-tests.py` (suites `fwabi-*`). Each test has mutations
 that must fail.
 
+- `mt7932-join-gen.py` emits the station request lengths and RAM image
+  entries from `mt7932-join.json`. Its `--check` compares them with
+  `protocol.h` and `firmware.h`. Builds sharing an image must agree.
 - `ane-fw-gen.py`: `drivers/accel/ane/ane-fw-facts.json` to the ANE code pins
   and preload fields (`ane_fw_platform.c`).
 - `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
@@ -29,18 +32,25 @@ that must fail.
   proves every tag of each driver method table (`BINDINGS`) is a method of
   its interface.
 - `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
-  build and GPU: the 24-entry InitData allocation size table, the root
+  build and GPU: the InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet (27.2: G17P, the T8140 work). A build marked
+  driver table carries yet. Run `--check-aurora drivers/gpu/drm/aurora` to
+  verify that driver's InitData root words separately. It checks the shared
+  G17P and G16X words against both GPU profiles, including the second G16X
+  copy in the 27.2 root writer. Coverage here refers only to root words.
+  On 27.2 the G17P driver encodes the common
+  policy, so its 23-entry table takes the G18G policy extent from the same
+  build. The generator preserves the G17P region C size and omits the AON
+  PTD. Both checks reject a different policy extent. A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
   (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
   structures, not an allocation table (`"model": "struct"`), so their facts
-  are the root version word only; the check binds it to the `version` of the
-  G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
-  layout uses it yet.
+  contain only the root version word. The check compares that word with
+  the G15G, G15S, G15C and G16G layouts in `g16/fw/initdata.rs`. The G15C
+  check covers T6031. T6034 shares the image but needs its own topology.
 - `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
   images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
   header, both segments, the five `__rtk_patch` record addresses and the ASC
@@ -48,6 +58,9 @@ that must fail.
   `ane_fw_validate.h` (selene for T6020/T6021/T6022, bia for T8112), which
   the T602x staged loader validates and patches. The 27.x images carry none
   of those symbols, so they have no row: the staged loader is 13.5 only.
+- `mt7932-config-gen.py` emits the station configuration file check from
+  the original record counts in `mt7932-config.json`. Its `--check` compares
+  the guard in `mt_stock_config` before the driver adds PHY settings.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
@@ -76,6 +89,10 @@ that must fail.
   default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
+  For the G17P common graph, both GPU drivers must place the nine
+  SGX-relative windows at the same slots, offsets and sizes as the 27.2
+  facts. The zero-offset window is included. This check excludes fixed
+  physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
   `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
@@ -253,6 +270,16 @@ that must fail.
   images no driver block pins yet (13.x through 27.3 beta, G13 to G18), so a
   new board's sizes are read from it, not measured.
 
+  `nub_identities` pairs the 27.2 boot loader's UUID and TEXT size with the
+  normalized TEXT SHA-256 for G14D (T6022), G15D (T6032) and G15C (T6034
+  shares the T6031 image). The checker verifies primary member coverage
+  and sizes against the segments. To reproduce each digest locally with
+  `tools/asahi/agx-firmware-digest.py --zero`, use the G15C b000
+  `BOOT_FILLED_B000` ranges in `g16/hw.rs`. Keep the first two header
+  ranges fixed and shift the other 43 by the member's `gkts` minus the
+  G15C b000 GKTS offset. CI has no firmware inputs. These identities
+  describe the images only and do not enable GPU startup.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
@@ -310,8 +337,10 @@ a switch case, a comparison or a release a profile merely admits is CANNOT
 that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
 
 The PMP inventory gives each explicit SRAM backup range its own row.
-`pmp-window-check.py` compares the two M4 profiles with `pmp-windows.json`.
-Each pair gives the data offset and length in bytes. The 25G83 fallback
+`pmp-window-check.py` compares the two M4 profiles and the A18 Pro profile
+with `pmp-windows.json`. Each pair gives the data offset and length in bytes.
+The A18 Pro uses a fixed fallback. All three images must match its start
+and length. For both M4 profiles the 25G83 fallback
 length still covers 26B123 and 26B131. The data starts one page later
 on both releases, so the check requires the firmware offset path and
 rejects a fixed `apple,sram-keep` in those device trees. The loader may
@@ -524,13 +553,13 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 |---|---|---|---|
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
-| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
+| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 18 ok, 5 no-fact, 1 not-compiled |
 | `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
 | `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
 | `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
-| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
-| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
+| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 42 ok, 3 MISMATCH (the same three swap submissions), 1 not-in-table |
+| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 43 ok, 3 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
 - A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`,

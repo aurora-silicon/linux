@@ -12,6 +12,7 @@
 
 #include "core.h"
 #include "fwil_types.h"
+#include "join_wedge.h"
 #include "p2p.h"
 
 #define	DOT11_MGMT_HDR_LEN		24	/* d11 management header len */
@@ -482,6 +483,24 @@ struct brcmf_cfg80211_info {
 	/* Protected by vif_event.vif_event_lock. */
 	bool awdl_pending;
 	bool awdl_attaching;
+	/* Protected by wedge_lock. */
+	struct brcmf_join_wedge wedge;
+	spinlock_t wedge_lock; /* Protects @wedge and @join_giving_up. */
+	/*
+	 * The join watchdog is giving a join up: set before it reports the
+	 * join failed and cleared once the link is down.
+	 */
+	bool join_giving_up;
+	/*
+	 * scan_request was refused as busy while idle and is waiting for
+	 * escan_timeout to report it aborted; the firmware has no scan to abort.
+	 */
+	bool scan_busy_deferred;
+	/*
+	 * Gives up a join on the primary interface the firmware never answers.
+	 * Runs under the wiphy mutex, like the connect op that arms it.
+	 */
+	struct wiphy_delayed_work join_watchdog;
 	struct brcmf_cfg80211_vif *awdl_vif;
 	struct brcmf_if *awdl_failed_ifp;
 	struct wiphy_delayed_work awdl_timeout;
@@ -601,6 +620,8 @@ void brcmf_cfg80211_arm_vif_event(struct brcmf_cfg80211_info *cfg,
 				  struct brcmf_cfg80211_vif *vif);
 bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg);
 void brcmf_cfg80211_awdl_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_join_watchdog_stop(struct brcmf_cfg80211_info *cfg);
+void brcmf_cfg80211_escan_stop(struct brcmf_cfg80211_info *cfg);
 int brcmf_awdl_add_vif(struct wiphy *wiphy, const char *name);
 void brcmf_cfg80211_awdl_attach_pending(struct brcmf_if *ifp);
 int brcmf_awdl_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev);

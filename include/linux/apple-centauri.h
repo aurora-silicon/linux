@@ -32,6 +32,8 @@ int apple_centauri_sleep_register(struct pci_dev *fn,
  */
 void apple_centauri_sleep_unregister(struct pci_dev *fn);
 void apple_centauri_sleep_recovery_needed(struct pci_dev *fn, int error);
+/* Beta's firmware stopped outside sleep; restart the N1 as for a Wi-Fi firmware fault. */
+void apple_centauri_beta_fault(struct pci_dev *fn, const char *why);
 
 /* The caller must hold a managed device link to the Control supplier. */
 bool apple_centauri_control_ready(struct pci_dev *pdev);
