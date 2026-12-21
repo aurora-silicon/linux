@@ -1872,6 +1872,112 @@ static void apple_dart_test_cio_owner(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+struct apple_dart_test_cio_gapf_ctx {
+	u32 slice_val;
+	bool fail_clear;
+};
+
+static int apple_dart_test_cio_gapf_read(void *context, unsigned int reg,
+					 unsigned int *val)
+{
+	struct apple_dart_test_cio_gapf_ctx *ctx = context;
+
+	*val = ctx->slice_val;
+	return 0;
+}
+
+static int apple_dart_test_cio_gapf_write(void *context, unsigned int reg,
+					  unsigned int val)
+{
+	struct apple_dart_test_cio_gapf_ctx *ctx = context;
+
+	if (ctx->fail_clear && !(val & APPLE_PS_PROT_SLICE_ON))
+		return -EIO;
+	ctx->slice_val = val;
+	return 0;
+}
+
+static void apple_dart_test_cio_regmap_exit(void *map)
+{
+	regmap_exit(map);
+}
+
+static void apple_dart_test_cio_off_capture_rollback(struct kunit *test)
+{
+	static const struct regmap_config cfg = {
+		.reg_bits = 32,
+		.val_bits = 32,
+		.reg_stride = 4,
+		.max_register = APPLE_PS_PROT_SLICE(APPLE_PS_PROT_SLICES - 1),
+		.reg_read = apple_dart_test_cio_gapf_read,
+		.reg_write = apple_dart_test_cio_gapf_write,
+	};
+	struct apple_dart_test_cio_gapf_ctx ctx = { .slice_val = 0x2 };
+	struct apple_dart *dart = apple_dart_test_t8110(test, "apple-dart-cio-off");
+	struct apple_dart_cio *s;
+	struct regmap *gapf;
+	struct device *owner;
+
+	dev_set_drvdata(dart->dev, dart);
+	dart->num_streams = 2;
+	/* Admit a v2.3 DART with 1 port and 2 streams; error mask forces capture -EBUSY. */
+	writel(0, dart->regs + 0x0);
+	writel(1U << 16, dart->regs + 0x4);
+	writel(0x203, dart->regs + 0x8);
+	writel(2, dart->regs + 0xc);
+	writel(1, dart->regs + DART_POWER_ERROR_MASK);
+
+	gapf = regmap_init(NULL, NULL, &ctx, &cfg);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, gapf);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_cio_regmap_exit,
+							gapf), 0);
+
+	owner = kunit_device_register(test, "apple-dart-cio-off-owner");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, owner);
+
+	s = devm_kzalloc(dart->dev, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dart = dart;
+	s->gapf = gapf;
+	s->slice = 42;
+	dart->cio = s;
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_claim(owner, dart, &s), 0);
+
+	/*
+	 * PS_PROT starts off (0x2): off() raises BIT(4) before capture, and
+	 * must drop BIT(4) back to 0x2 when capture fails instead of leaking it.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_prepare_runtime(s), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_off(s), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx.slice_val, 0x2U);
+	KUNIT_EXPECT_FALSE(test, s->dead);
+	KUNIT_EXPECT_FALSE(test, s->changed);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->sleep_closed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->commands_gated));
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_finish(s), 0);
+
+	/* PS_PROT already on (0x12): capture failure leaves it untouched at 0x12. */
+	ctx.slice_val = 0x12;
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_prepare_runtime(s), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_off(s), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx.slice_val, 0x12U);
+	KUNIT_EXPECT_FALSE(test, s->dead);
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_finish(s), 0);
+
+	/* If releasing raised PS_PROT fails, keep the DART closed and mark dead. */
+	ctx.slice_val = 0x2;
+	ctx.fail_clear = true;
+	KUNIT_ASSERT_EQ(test, apple_dart_cio_prepare_runtime(s), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_off(s), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, s->dead);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->sleep_closed));
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_finish(s), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_cio_prepare_runtime(s), -EIO);
+
+	kunit_device_unregister(test, owner);
+	pm_runtime_disable(dart->dev);
+}
+
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 #define APPLE_DART_TEST_PS_SLICE 42
 
@@ -5139,6 +5245,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_balance),
 	KUNIT_CASE(apple_dart_test_sleep_passthrough_failure),
 	KUNIT_CASE(apple_dart_test_cio_owner),
+	KUNIT_CASE(apple_dart_test_cio_off_capture_rollback),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_cio_release),
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
