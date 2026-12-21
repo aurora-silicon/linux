@@ -12,9 +12,16 @@ use super::v27_2_abi::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DecodedEvent {
     Fault,
-    Timeout { slot: i32 },
+    Timeout {
+        slot: i32,
+    },
     Grow(GrowRequest),
-    ChannelError,
+    ChannelError {
+        error_type: u32,
+        pipe_type: u32,
+        event_slot: u32,
+        event_value: u32,
+    },
     Notification(u32),
 }
 
@@ -41,7 +48,12 @@ pub(crate) fn decode_event_record(record: &[u8]) -> Option<DecodedEvent> {
             get32(record, 0x14),
             get32(record, 0x18),
         ])),
-        EventKind::ChannelError => DecodedEvent::ChannelError,
+        EventKind::ChannelError => DecodedEvent::ChannelError {
+            error_type: get32(record, 0x04),
+            pipe_type: get32(record, 0x08),
+            event_slot: get32(record, 0x0c),
+            event_value: get32(record, 0x10),
+        },
         EventKind::Notification => DecodedEvent::Notification(kind),
     })
 }
@@ -324,6 +336,24 @@ mod tests {
                 halt_count: 0x55,
             }))
         );
+
+        rec.fill(0);
+        rec[0..4].copy_from_slice(&7u32.to_le_bytes());
+        rec[4..8].copy_from_slice(&1u32.to_le_bytes()); // DMKill
+        rec[8..12].copy_from_slice(&2u32.to_le_bytes()); // Compute
+        rec[12..16].copy_from_slice(&0u32.to_le_bytes()); // slot 0
+        rec[16..20].copy_from_slice(&0x1234_5600u32.to_le_bytes());
+        assert_eq!(
+            decode_event_record(&rec),
+            Some(DecodedEvent::ChannelError {
+                error_type: 1,
+                pipe_type: 2,
+                event_slot: 0,
+                event_value: 0x1234_5600,
+            })
+        );
+        let ack = abi::encode_recover_channel(2, 0xffff_ffa0_0038_0000, 0x1234_5600);
+        assert_eq!(ack[..6], [9, 2, 0x0038_0000, 0xffff_ffa0, 0x1234_5600, 0]);
     }
 
     #[test]

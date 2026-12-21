@@ -31,7 +31,10 @@ pub(crate) const FRAGMENT_JOB_PARAMETERS3: usize = 0x4b8;
 /// Sub-allocations inside a render command slot buffer.
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
+pub(crate) const FS_BARRIER_AT: usize = 0xf80;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+
+const _: () = assert!(FS_BARRIER_AT + OWN_BARRIER_SIZE <= abi::COMMAND_STRIDE);
 
 /// 13.5 offset of the sampler array (encoder_params), where the 27.2 +0x10 band starts.
 const FRAG_SAMPLERS13: usize = 0x8ac;
@@ -169,6 +172,7 @@ pub(crate) struct TileInfo {
     pub(crate) utiles_per_mtile_y: u32,
     pub(crate) tpc_size: usize,
     pub(crate) meta1_blocks: u32,
+    pub(crate) meta1_layer_stride: u32,
 }
 
 /// GPU virtual addresses owned by one render scene and its parameter buffer slot.
@@ -265,6 +269,11 @@ pub(crate) struct Attachments {
     pub(crate) count: u8,
 }
 
+pub(crate) static EMPTY_ATTACHMENTS: Attachments = Attachments {
+    bytes: [0; 0x100],
+    count: 0,
+};
+
 impl Default for Attachments {
     fn default() -> Self {
         Self {
@@ -297,6 +306,29 @@ const fn align_up(a: u32, b: u32) -> u32 {
     (a + b - 1) & !(b - 1)
 }
 
+/// Encodes a firmware opcode-4 stamp dependency barrier record (64 bytes).
+///
+/// The caller must zero `record[..OWN_BARRIER_SIZE]` before calling so reserved
+/// words remain zeroed across command-pool slot reuse.
+pub(crate) fn encode_barrier(
+    record: &mut [u8],
+    wait_fw_stamp: u64,
+    wait_target: u32,
+    wait_slot: u32,
+    own_target: u32,
+) -> Result<(), EncodeError> {
+    if record.len() < OWN_BARRIER_SIZE {
+        return Err(EncodeError::BufferTooSmall);
+    }
+    put32(record, 0x00, 4);
+    put64(record, 0x04, wait_fw_stamp);
+    put64(record, 0x0c, wait_fw_stamp);
+    put32(record, 0x14, wait_target);
+    put32(record, 0x20, wait_slot);
+    put32(record, 0x24, own_target);
+    Ok(())
+}
+
 /// Encodes the G14 stamp dependency queued on the fragment queue immediately before RunFragment.
 pub(crate) fn encode_own_barrier(
     record: &mut [u8],
@@ -304,19 +336,11 @@ pub(crate) fn encode_own_barrier(
     ta_target: u32,
     fs_target: u32,
 ) -> Result<(), EncodeError> {
-    if record.len() < OWN_BARRIER_SIZE {
-        return Err(EncodeError::BufferTooSmall);
-    }
-    put32(record, 0x00, 4);
-    put64(record, 0x04, ta.fw_stamp);
-    put64(record, 0x0c, ta.fw_stamp);
-    put32(record, 0x14, ta_target);
-    put32(record, 0x20, ta.slot);
-    put32(record, 0x24, fs_target);
-    Ok(())
+    encode_barrier(record, ta.fw_stamp, ta_target, ta.slot, fs_target)
 }
 
 /// Encodes a parameter-buffer Rebuild (op 6) or Grow (op 5) record.
+#[inline(never)]
 pub(crate) fn encode_buffer_op(
     rec: &mut [u8],
     c: &Common,
@@ -381,6 +405,7 @@ pub(crate) fn encode_scene27(
 
 /// Encodes the 27.2 parameter-buffer info record (`abi::RENDER_INFO_BYTES`), mapping every
 /// G14G offset through `layout.info_at`.
+#[inline(never)]
 pub(crate) fn encode_pb_info(
     record: &mut [u8],
     layout: &RenderLayout,
@@ -505,8 +530,14 @@ const VTX_JP1_G13: VertexJp1Offsets = VertexJp1Offsets {
     unk_118: 0x150,
 };
 
+const VTX_JP1_G13_CLUSTER_TILEMAPS: usize = 0x50;
+const VTX_JP1_G13_CLUSTER_META1: usize = 0x78;
+const VTX_JP1_G13_CLUSTER_LAYERMETA: usize = 0x98;
 const VTX_JP1_G13_CORE_MASK: usize = 0xa0;
+const VTX_JP1_G13_CLUSTER_META2: usize = 0xd0;
+const VTX_JP1_G13_CLUSTER_META3: usize = 0xd8;
 const VTX_JP1_G13_TILING_CONTROL: usize = 0xe0;
+const VTX_JP1_G13_CLUSTER_META4: usize = 0x120;
 const VTX_JP1_G13_UNK_F0: usize = 0x128;
 /// Vertex `JobParameters2.preempt_buf1` at 0x488 + 0x1c.
 const VTX_JP2_PREEMPT_BUF1: usize = 0x4a4;
@@ -564,6 +595,7 @@ fn write_tiling_params(cmd: &mut [u8], at: usize, t: &TilingParams) {
 /// The fragment completion stamp is the tiler's wakeup target. Command and Start record words
 /// are written at their G14G offsets and mapped through `p.layout.vertex`; a G14X command
 /// carries the register list in place of the G14G job parameters 1 and tiling parameters.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_vertex(
     cmd: &mut [u8],
@@ -604,10 +636,26 @@ pub(crate) fn encode_vertex(
 
     match l.registers {
         None if p.family == GpuFamily::G13 => {
+            let meta1 = if scene.meta1 != 0 {
+                scene.meta1 | (u64::from(p.tile.meta1_layer_stride) << 50)
+            } else {
+                0
+            };
+            let meta4 = if scene.meta4 != 0 {
+                scene.meta4 | 0x3000_0000_0000_0000
+            } else {
+                0
+            };
             write_vertex_jp1(cmd, &VTX_JP1_G13, r, p, utile_config);
+            put64(cmd, VTX_JP1_G13_CLUSTER_TILEMAPS, scene.cluster_tilemaps);
+            put64(cmd, VTX_JP1_G13_CLUSTER_META1, meta1);
+            put64(cmd, VTX_JP1_G13_CLUSTER_LAYERMETA, scene.cluster_layermeta);
             put32(cmd, VTX_JP1_G13_CORE_MASK, p.core_masks[0]);
             put32(cmd, VTX_JP1_G13_CORE_MASK + 4, p.core_masks[1]);
+            put64(cmd, VTX_JP1_G13_CLUSTER_META2, scene.meta2);
+            put64(cmd, VTX_JP1_G13_CLUSTER_META3, scene.meta3);
             put32(cmd, VTX_JP1_G13_TILING_CONTROL, p.tiling_control);
+            put64(cmd, VTX_JP1_G13_CLUSTER_META4, meta4);
             put64(
                 cmd,
                 VTX_JP1_G13_UNK_F0,
@@ -693,7 +741,11 @@ pub(crate) fn encode_vertex(
     put32(s, sv(0x180)?, u32::from(attachments.count));
     put64(s, sv(0x188)?, c.sequence);
     put32(s, sv(0x190)?, q.slot);
-    put32(s, sv(0x194)?, 1); // Single-cluster tiler layout.
+    put32(
+        s,
+        sv(0x194)?,
+        u32::from((p.tiling_control & TILECTL_DISABLE_CLUSTERING) != 0),
+    );
     let [first, wait, second, fin] = l.stream();
     timestamp_op(
         s,
@@ -790,7 +842,7 @@ fn encode_vertex_registers(
         cluster_layermeta,                      // 0x1c9e0
         meta4,                                  // 0x16c41
         meta4,                                  // 0x1ca40
-        0x1c,                                   // 0x1c9a8, 13.5 G14X vtx_unk_f0
+        0x1c + u64::from(align_up(p.tile.meta1_blocks, 4)), // 0x1c9a8, 13.5 G14X vtx_unk_f0
         scene.meta1,                            // 0x1c920
         0,                                      // 0x10151
         0,                                      // 0x1c199
@@ -957,6 +1009,7 @@ struct FragmentTile {
 /// Command words are written at their 13.5 offsets, translated to the G14G 27.2 command
 /// ([`frag_at`]) and mapped through `p.layout.fragment`; a G14X command carries the register
 /// list in place of the G14G job parameters 1 and 2.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_fragment(
     cmd: &mut [u8],
@@ -1554,6 +1607,7 @@ mod tests {
                 utiles_per_mtile_y: 4,
                 tpc_size: 0x4000,
                 meta1_blocks: 5,
+                meta1_layer_stride: 2,
             },
             scene27_va: 0xfa00_9000_0000,
             control_word_va: (family == GpuFamily::G14X).then_some(0xfa00_9100_0000),
@@ -1690,18 +1744,43 @@ mod tests {
         assert_eq!(get32(&cmd, 0x560), 0);
         assert_eq!(get32(&cmd, 0x564), 0);
 
-        // G13: core_mask, tiling_control, unk_f0 = 0x1c + align_up(5, 4) = 0x24.
-        let p13 = sample_prep(GpuFamily::G13);
+        // G13 single-cluster: core_mask, tiling_control, unk_f0 = 0x1c + align_up(5, 4) = 0x24.
+        let mut p13 = sample_prep(GpuFamily::G13);
         cmd.fill(0);
         stream.fill(0);
         encode_vertex(&mut cmd, &mut stream, &c, &q, vtx_state, &r, &p13, 0x400, 9, [0, 0], &att)
             .unwrap();
+        assert_eq!(get64(&cmd, 0x50), p13.scene.cluster_tilemaps);
         assert_eq!(get64(&cmd, 0x58), p13.scene.tpc);
+        assert_eq!(get64(&cmd, 0x78), p13.scene.meta1 | (2u64 << 50));
+        assert_eq!(get64(&cmd, 0x98), p13.scene.cluster_layermeta);
         assert_eq!(get32(&cmd, 0xa0), 0xffff);
         assert_eq!(get32(&cmd, 0xa4), 0x00ff);
+        assert_eq!(get64(&cmd, 0xd0), p13.scene.meta2);
+        assert_eq!(get64(&cmd, 0xd8), p13.scene.meta3);
         assert_eq!(get32(&cmd, 0xe0), p13.tiling_control);
+        assert_eq!(get64(&cmd, 0x120), p13.scene.meta4 | 0x3000_0000_0000_0000);
         assert_eq!(get64(&cmd, 0x128), 0x1c + 8);
         assert_eq!(get64(&cmd, 0x118), p13.usc_base);
+        assert_eq!(get32(&stream, 0x194), 1);
+
+        // G13 multi-cluster: TILECTL_DISABLE_CLUSTERING cleared -> StartVertex + 0x194 == 0.
+        p13.tiling_control = 0xa540;
+        cmd.fill(0);
+        stream.fill(0);
+        encode_vertex(&mut cmd, &mut stream, &c, &q, vtx_state, &r, &p13, 0x400, 9, [0, 0], &att)
+            .unwrap();
+        assert_eq!(get32(&cmd, 0xe0), 0xa540);
+        assert_eq!(get32(&stream, 0x194), 0);
+
+        // Zero cluster pointers stay zero without OR'd flag bits.
+        p13.scene.meta1 = 0;
+        p13.scene.meta4 = 0;
+        cmd.fill(0);
+        encode_vertex(&mut cmd, &mut stream, &c, &q, vtx_state, &r, &p13, 0x400, 9, [0, 0], &att)
+            .unwrap();
+        assert_eq!(get64(&cmd, 0x78), 0);
+        assert_eq!(get64(&cmd, 0x120), 0);
     }
 
     #[test]
@@ -1735,6 +1814,33 @@ mod tests {
         // PR #6079 invariants survive G14X tail relocation.
         assert_eq!(get32(&cmd, p.layout.vertex.at(0x544).unwrap()), u32::MAX);
         assert_eq!(get32(&cmd, p.layout.vertex.at(0x564).unwrap()), 6);
+        // G14X register list carries unk_f0 = 0x1c + align_up(meta1_blocks=5, 4) = 0x24
+        // and StartVertex +0x194 tracks TILECTL_DISABLE_CLUSTERING.
+        let unk_f0_idx = abi::G14X_VERTEX_REGISTERS
+            .iter()
+            .position(|&reg| reg == 0x1c9a8)
+            .unwrap();
+        assert_eq!(get64(&cmd, list + unk_f0_idx * 12 + 4), 0x1c + 8);
+        assert_eq!(get32(&stream, p.layout.vertex.start_at(0x194).unwrap()), 1);
+
+        let mut p_mc = p;
+        p_mc.tiling_control = 0x18_0340;
+        stream.fill(0);
+        encode_vertex(
+            &mut cmd,
+            &mut stream,
+            &c,
+            &q,
+            0xfa00_a000_0000,
+            &r,
+            &p_mc,
+            0x400,
+            9,
+            [0xaa, 0xbb],
+            &att,
+        )
+        .unwrap();
+        assert_eq!(get32(&stream, p_mc.layout.vertex.start_at(0x194).unwrap()), 0);
     }
 
     #[test]

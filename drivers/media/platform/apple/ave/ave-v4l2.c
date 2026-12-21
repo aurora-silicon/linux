@@ -60,7 +60,9 @@ static const u32 ave_coded_fmts[] = {
 
 static const u32 ave_raw_fmts[] = {
 	V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_NV12M,
 	V4L2_PIX_FMT_P010,
+	V4L2_PIX_FMT_P010M,
 };
 
 static const struct v4l2_event ave_eos_event = {
@@ -92,15 +94,26 @@ static bool ave_main10_supported(const struct ave_dev *ave)
 			       ave->layout->kind == AVE_LAYOUT_6070);
 }
 
+static bool ave_fmt_is_10bit(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_P010 || fourcc == V4L2_PIX_FMT_P010M;
+}
+
+static bool ave_fmt_is_mplane(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_NV12M || fourcc == V4L2_PIX_FMT_P010M;
+}
+
 /*
- * Whether raw @fourcc can be encoded to @coded on @ave. P010 is only the
- * input of HEVC Main 10: H.264 has no 10-bit profile here.
+ * Whether raw @fourcc can be encoded to @coded on @ave. 10-bit formats
+ * (P010/P010M) are only the input of HEVC Main 10: H.264 has no 10-bit
+ * profile here.
  */
 static bool ave_raw_fmt_ok(const struct ave_dev *ave, u32 coded, u32 fourcc)
 {
-	if (fourcc == V4L2_PIX_FMT_NV12)
+	if (fourcc == V4L2_PIX_FMT_NV12 || fourcc == V4L2_PIX_FMT_NV12M)
 		return true;
-	return fourcc == V4L2_PIX_FMT_P010 && coded == V4L2_PIX_FMT_HEVC &&
+	return ave_fmt_is_10bit(fourcc) && coded == V4L2_PIX_FMT_HEVC &&
 	       ave_main10_supported(ave);
 }
 
@@ -135,22 +148,37 @@ static void ave_clamp_size(u32 coded, u32 *w, u32 *h)
 static void ave_fill_raw(const struct ave_dev *ave,
 			 struct v4l2_pix_format_mplane *f, u32 coded)
 {
-	u32 stride, height, bytes;
+	u32 y_stride, uv_stride, height, bytes;
 
 	if (!ave_raw_fmt_ok(ave, coded, f->pixelformat))
 		f->pixelformat = V4L2_PIX_FMT_NV12;
-	bytes = f->pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+	bytes = ave_fmt_is_10bit(f->pixelformat) ? 2 : 1;
 	ave_clamp_size(coded, &f->width, &f->height);
 	/* Keep a client's stride, within reason, rounded to 64 bytes. */
-	stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
-			       2 * AVE_MAX_W * bytes),
-		       AVE_STRIDE_ALIGN);
+	y_stride = ALIGN(clamp_t(u32, f->plane_fmt[0].bytesperline, f->width * bytes,
+				 2 * AVE_MAX_W * bytes),
+			 AVE_STRIDE_ALIGN);
 	height = ALIGN(f->height, AVE_STEP);
-	f->num_planes = 1;
-	f->plane_fmt[0].bytesperline = stride;
-	f->plane_fmt[0].sizeimage = stride * height * 3 / 2;
+	if (ave_fmt_is_mplane(f->pixelformat)) {
+		uv_stride = f->plane_fmt[1].bytesperline ?
+			    ALIGN(clamp_t(u32, f->plane_fmt[1].bytesperline,
+					  f->width * bytes, 2 * AVE_MAX_W * bytes),
+				  AVE_STRIDE_ALIGN) :
+			    y_stride;
+		f->num_planes = 2;
+		f->plane_fmt[0].bytesperline = y_stride;
+		f->plane_fmt[0].sizeimage = y_stride * height;
+		f->plane_fmt[1].bytesperline = uv_stride;
+		f->plane_fmt[1].sizeimage = uv_stride * (height / 2);
+		memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
+		memset(f->plane_fmt[1].reserved, 0, sizeof(f->plane_fmt[1].reserved));
+	} else {
+		f->num_planes = 1;
+		f->plane_fmt[0].bytesperline = y_stride;
+		f->plane_fmt[0].sizeimage = y_stride * height * 3 / 2;
+		memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
+	}
 	f->field = V4L2_FIELD_NONE;
-	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	memset(f->reserved, 0, sizeof(f->reserved));
 }
 
@@ -307,7 +335,7 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 static void ave_sync_hevc_profile(struct ave_ctx *ctx)
 {
 	/* Only HEVC takes P010, so with H.264 this only undoes an automatic Main 10. */
-	bool ten = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010;
+	bool ten = ave_fmt_is_10bit(ctx->src_fmt.pixelformat);
 	s32 cur;
 
 	if (!ctx->hevc_profile_ctrl)
@@ -323,7 +351,7 @@ static void ave_sync_hevc_profile(struct ave_ctx *ctx)
 	}
 }
 
-/* Both queues use one plane. Colorimetry does not affect its layout. */
+/* Coded CAPTURE uses one plane. Colorimetry does not affect its layout. */
 static bool ave_same_layout(const struct v4l2_pix_format_mplane *a,
 			    const struct v4l2_pix_format_mplane *b)
 {
@@ -375,11 +403,11 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	dst.width = src->width;
 	dst.height = src->height;
 	ave_fill_coded(&dst);
-	/* TRY_FMT can hide a P010 request incompatible with the allocated codec. */
+	/* TRY_FMT can hide a 10-bit request incompatible with the allocated codec. */
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
 	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
-	     (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 &&
-	      src->pixelformat != V4L2_PIX_FMT_P010)))
+	     (ave_fmt_is_10bit(f->fmt.pix_mp.pixelformat) &&
+	      !ave_fmt_is_10bit(src->pixelformat))))
 		return -EBUSY;
 
 	ave_copy_colorimetry(&dst, src);
@@ -471,20 +499,32 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)))
 		return 0;
 
+	/*
+	 * ave_encode_one() takes the next OUTPUT buffer and checks it against
+	 * drain_src under hw_lock: pick the drain point under it too, or the
+	 * job can take the last buffer between the two and the drain never
+	 * ends.
+	 */
+	mutex_lock(&ctx->ave->hw_lock);
 	if (ec->cmd == V4L2_ENC_CMD_STOP) {
-		if (ctx->draining || ctx->stopped)
+		if (ctx->draining || ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return 0;
+		}
 		ctx->drain_src = v4l2_m2m_last_src_buf(m2m);
 		ctx->draining = true;
 		if (!ctx->drain_src)
 			WRITE_ONCE(ctx->flush_pending, true);
 	} else {
-		if (ctx->draining && !ctx->stopped)
+		if (ctx->draining && !ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return -EBUSY;
+		}
 		ctx->draining = false;
 		ctx->stopped = false;
 		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
 	}
+	mutex_unlock(&ctx->ave->hw_lock);
 	v4l2_m2m_try_schedule(m2m);
 	return 0;
 }
@@ -554,9 +594,15 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
-	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME: {
+		const struct ave_fw_layout *fw = ctx->ave->layout;
+		enum ave_codec codec = ave_ctx_codec(ctx);
+
+		if (!fw || !fw->process[codec - 1].force_key)
+			return -EOPNOTSUPP;
 		WRITE_ONCE(ctx->force_key_frame, true);
 		break;
+	}
 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
 		ctx->b_frames = ctrl->val;
 		break;
@@ -726,9 +772,13 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 	const struct v4l2_pix_format_mplane *f =
 		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_fmt : &ctx->dst_fmt;
 	unsigned int have = vb2_get_num_buffers(vq);
-	unsigned long slot = roundup_pow_of_two(PAGE_ALIGN(f->plane_fmt[0].sizeimage));
-	unsigned int max = (V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
-							    AVE_CAPTURE_BUDGET) / slot;
+	unsigned long slot = 0;
+	unsigned int max;
+
+	for (unsigned int i = 0; i < f->num_planes; i++)
+		slot += roundup_pow_of_two(PAGE_ALIGN(f->plane_fmt[i].sizeimage));
+	max = (V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_OUTPUT_BUDGET :
+					       AVE_CAPTURE_BUDGET) / slot;
 
 	max = clamp(max, V4L2_TYPE_IS_OUTPUT(vq->type) ? AVE_MAX_SLOTS + 1U : 2U,
 		    AVE_MAX_QUEUE_BUFS);
@@ -746,10 +796,17 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 		dev_dbg(ctx->ave->dev, "%s queue: %u buffers asked, %u given\n",
 			V4L2_TYPE_IS_OUTPUT(vq->type) ? "OUTPUT" : "CAPTURE", *nbufs, max - have);
 	*nbufs = min(*nbufs, max - have);
-	if (*nplanes)
-		return (*nplanes != 1 || sizes[0] < f->plane_fmt[0].sizeimage) ? -EINVAL : 0;
-	*nplanes = 1;
-	sizes[0] = f->plane_fmt[0].sizeimage;
+	if (*nplanes) {
+		if (*nplanes != f->num_planes)
+			return -EINVAL;
+		for (unsigned int i = 0; i < f->num_planes; i++)
+			if (sizes[i] < f->plane_fmt[i].sizeimage)
+				return -EINVAL;
+		return 0;
+	}
+	*nplanes = f->num_planes;
+	for (unsigned int i = 0; i < f->num_planes; i++)
+		sizes[i] = f->plane_fmt[i].sizeimage;
 	return 0;
 }
 
@@ -759,16 +816,22 @@ static int ave_buf_prepare(struct vb2_buffer *vb)
 	const struct v4l2_pix_format_mplane *f =
 		V4L2_TYPE_IS_OUTPUT(vb->type) ? &ctx->src_fmt : &ctx->dst_fmt;
 
-	if (vb2_plane_size(vb, 0) < f->plane_fmt[0].sizeimage)
-		return -EINVAL;
+	for (unsigned int i = 0; i < f->num_planes; i++) {
+		if (vb2_plane_size(vb, i) < f->plane_fmt[i].sizeimage)
+			return -EINVAL;
+		/* Keep what the client filled in, so its layout can be checked. */
+		if (V4L2_TYPE_IS_OUTPUT(vb->type) && !vb2_get_plane_payload(vb, i))
+			vb2_set_plane_payload(vb, i,
+					      min_t(unsigned long,
+						    vb2_plane_size(vb, i),
+						    (unsigned long)vb->planes[i].data_offset +
+						    f->plane_fmt[i].sizeimage));
+	}
 	/* MCTF copies a whole picture from data_offset on. */
 	if (ctx->mctf && V4L2_TYPE_IS_OUTPUT(vb->type) &&
 	    !ave_mctf_input_fits(vb2_plane_size(vb, 0), vb->planes[0].data_offset,
 				 ave_mctf_input_bytes(f)))
 		return -EINVAL;
-	/* Keep what the client filled in, so its layout can be checked. */
-	if (V4L2_TYPE_IS_OUTPUT(vb->type) && !vb2_get_plane_payload(vb, 0))
-		vb2_set_plane_payload(vb, 0, f->plane_fmt[0].sizeimage);
 	return 0;
 }
 
@@ -1253,8 +1316,10 @@ static bool ave_deliver(struct ave_ctx *ctx)
 			dst->flags |= V4L2_BUF_FLAG_LAST;
 			last = true;
 		}
-		ave_vb2_put(s->input_mem);
-		s->input_mem = NULL;
+		for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mem); i++) {
+			ave_vb2_put(s->input_mem[i]);
+			s->input_mem[i] = NULL;
+		}
 		v4l2_m2m_buf_done(s->src, state);
 		s->src = NULL;
 		v4l2_m2m_buf_done(dst, state);
@@ -1283,7 +1348,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	struct ave_session *sess = ctx->sess;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *src;
-	dma_addr_t input;
+	dma_addr_t input_y, input_uv;
 	bool last;
 	int slot, ret;
 
@@ -1305,9 +1370,10 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	last = src == ctx->drain_src;
 	src->sequence = ctx->src_sequence++;
 
-	ret = ave_sess_input(ctx, slot, src, &input);
+	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
-		ret = ave_cmd_process(ctx, slot, src, input, READ_ONCE(ctx->bitrate),
+		ret = ave_cmd_process(ctx, slot, src, input_y, input_uv,
+				      READ_ONCE(ctx->bitrate),
 				      xchg(&ctx->force_key_frame, false), last);
 	if (ret) {
 		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
@@ -1464,9 +1530,11 @@ static void ave_run_work(struct work_struct *work)
 		ave_job_fail(ctx, ret);
 	} else if (eos) {
 		ave_session_free(ctx);
+		mutex_lock(&ave->hw_lock);
 		ctx->draining = false;
 		WRITE_ONCE(ctx->flush_pending, false);
 		ctx->stopped = true;
+		mutex_unlock(&ave->hw_lock);
 		v4l2_event_queue_fh(&ctx->fh, &ave_eos_event);
 	} else if (poll) {
 		mod_delayed_work(ave->wq, &ctx->poll_work, msecs_to_jiffies(AVE_WATCH_MS));

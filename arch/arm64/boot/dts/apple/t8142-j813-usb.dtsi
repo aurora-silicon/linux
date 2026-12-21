@@ -166,6 +166,7 @@
 		#reset-cells = <0>;
 		orientation-switch;
 		mode-switch;
+		apple,idle-power-off;
 		power-domains = <&ps_atc0_usb>;
 
 		ports {
@@ -318,6 +319,7 @@
 		#reset-cells = <0>;
 		orientation-switch;
 		mode-switch;
+		apple,idle-power-off;
 		power-domains = <&ps_atc1_usb>;
 
 		ports {

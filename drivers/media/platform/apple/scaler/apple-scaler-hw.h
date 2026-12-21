@@ -237,6 +237,8 @@ struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
 struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);

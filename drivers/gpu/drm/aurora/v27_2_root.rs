@@ -4,9 +4,9 @@
 //! controller, Globals, Power, Control, and FwRoot wire builders for Tier 3
 //! Apple G13/G14 GPUs running firmware 27.2:
 //!   - G13G: T8103 (M1)
-//!   - G13X: T6000 (M1 Pro), T6001 (M1 Max)
+//!   - G13X: T6000 (M1 Pro), T6001 (M1 Max), T6002 (M1 Ultra)
 //!   - G14G: T8112 (M2)
-//!   - G14X: T6020 (M2 Pro), T6021 (M2 Max)
+//!   - G14X: T6020 (M2 Pro), T6021 (M2 Max), T6022 (M2 Ultra)
 //!
 //! Uses pure-integer software IEEE-754 f32 arithmetic so kernel code never
 //! touches FP/NEON registers.
@@ -19,6 +19,7 @@ use crate::abi::{put_u16, put_u32, put_u64, FwRoot, FwUatLevel};
 use crate::chip::{PAGE_SHIFT, PAGE_SIZE};
 use crate::uat::Uat;
 use crate::v27_2_abi::{self, Layout, LAYOUT_G14G, LAYOUT_G14X};
+use crate::v27_2_buffer::ClusteringConfig;
 use crate::v27_2_hw::{self, HwConfigV27_2, V27_2_TIMESTAMP_VA_BASE};
 
 /// Number of channel allocations in the 27.2 channel directory (13 TX state+ring
@@ -101,6 +102,7 @@ pub(crate) const GPU_CORE_G13C: u32 = 13;
 pub(crate) const GPU_CORE_G14G: u32 = 15;
 pub(crate) const GPU_CORE_G14S: u32 = 16;
 pub(crate) const GPU_CORE_G14C: u32 = 17;
+pub(crate) const GPU_CORE_G14D: u32 = 18;
 
 /// GpuRevisionID constants carried in HwDataB +0x10d8.
 pub(crate) const GPU_REV_B0: u32 = 3;
@@ -326,10 +328,14 @@ pub(crate) struct V27_2SocParams {
     pub(crate) chip_id: u32,
     pub(crate) is_g13: bool,
     pub(crate) gpu_core_id: u32,
+    pub(crate) num_dies: u32,
     pub(crate) max_num_clusters: u32,
     pub(crate) max_num_cores: u32,
     pub(crate) max_num_gps: u32,
     pub(crate) base_clock_hz: u32,
+    pub(crate) compute_preempt1: u64,
+    pub(crate) tiling_control: u32,
+    pub(crate) clustering: Option<ClusteringConfig>,
     pub(crate) sleep_restart: bool,
     pub(crate) da_unk_87c: i32,
     pub(crate) da_unk_8cc: u32,
@@ -437,6 +443,10 @@ const COEF_A_T602X: &[&[u32]] = &[
     &[0, 0, 0, F32_6_9, F32_6_9],
     &[0, F32_8_2, 0, F32_6_9, 0],
     &[0, 0, 0, F32_6_9, 0],
+    &[0, 0, 0, F32_6_9, 0],
+    &[0, F32_8_2, 0, F32_6_9, 0],
+    &[0, 0, 0, F32_6_9, F32_6_9],
+    &[0, F32_8_2, 0, F32_6_9, F32_6_9],
 ];
 
 const COEF_B_T602X: &[&[u32]] = &[
@@ -444,21 +454,45 @@ const COEF_B_T602X: &[&[u32]] = &[
     &[0, 0, 0, F32_8_0, F32_8_0],
     &[0, F32_9_0, 0, F32_8_0, 0],
     &[0, 0, 0, F32_8_0, 0],
+    &[0, 0, 0, F32_8_0, 0],
+    &[0, F32_9_0, 0, F32_8_0, 0],
+    &[0, 0, 0, F32_8_0, F32_8_0],
+    &[0, F32_9_0, 0, F32_8_0, F32_8_0],
 ];
+
+const CLUSTERING_G13X: ClusteringConfig = ClusteringConfig {
+    max_splits: 16,
+    meta1_blocksize: 0x44,
+    meta2_size: 0xc0 * 8,
+    meta3_size: 0x280 * 8,
+    meta4_size: 0x30 * 16,
+};
+
+const CLUSTERING_G14X: ClusteringConfig = ClusteringConfig {
+    max_splits: 64,
+    meta1_blocksize: 0x44,
+    meta2_size: 0xc0 * 16,
+    meta3_size: 0x280 * 16,
+    meta4_size: 0x10 * 128,
+};
 
 const GLOBAL_TAB_T602X: &[u8] = &[
     0, 2, 2, 1, 1, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 1, 90, 75, 1, 1,
 ];
 
-pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
+pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {
         chip_id: 0x8103,
         is_g13: true,
         gpu_core_id: GPU_CORE_G13G,
+        num_dies: 1,
         max_num_clusters: 1,
         max_num_cores: 8,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x7f80,
+        tiling_control: 0xa041,
+        clustering: None,
         sleep_restart: false,
         da_unk_87c: -220,
         da_unk_8cc: 9880,
@@ -488,10 +522,14 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         chip_id: 0x6000,
         is_g13: true,
         gpu_core_id: GPU_CORE_G13S,
+        num_dies: 1,
         max_num_clusters: 2,
         max_num_cores: 8,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x3bd00,
+        tiling_control: 0xa540,
+        clustering: Some(CLUSTERING_G13X),
         sleep_restart: true,
         da_unk_87c: 900,
         da_unk_8cc: 11000,
@@ -521,10 +559,14 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         chip_id: 0x6001,
         is_g13: true,
         gpu_core_id: GPU_CORE_G13C,
+        num_dies: 1,
         max_num_clusters: 4,
         max_num_cores: 8,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x3bd00,
+        tiling_control: 0xa540,
+        clustering: Some(CLUSTERING_G13X),
         sleep_restart: false,
         da_unk_87c: 900,
         da_unk_8cc: 11000,
@@ -551,13 +593,54 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         layout: &LAYOUT_G14G,
     },
     V27_2SocParams {
+        chip_id: 0x6002,
+        is_g13: true,
+        gpu_core_id: GPU_CORE_G13C,
+        num_dies: 2,
+        max_num_clusters: 8,
+        max_num_cores: 8,
+        max_num_gps: 4,
+        base_clock_hz: 24_000_000,
+        compute_preempt1: 0x3bd00,
+        tiling_control: 0xa540,
+        clustering: Some(CLUSTERING_G13X),
+        sleep_restart: false,
+        da_unk_87c: 900,
+        da_unk_8cc: 11000,
+        da_unk_e24: 125,
+        db_unk_454: 1,
+        db_unk_4e0: 4,
+        db_unk_534: 1,
+        shared1_tab: SHARED1_ALL_FFFF,
+        shared1_a4: 0xffff,
+        shared2_tab: SHARED2_T600X,
+        shared2_unk_508: 0xcc0_0001,
+        shared2_curves: None,
+        shared3_unk: 0,
+        shared3_tab: &[],
+        idle_off_standby_timer_default: 0,
+        global_unk_54: 0xffff,
+        sram_k: SoftF32::SRAM_K_1_02,
+        unk_coef_a: COEF_A_T600X,
+        unk_coef_b: COEF_B_T600X,
+        global_tab: None,
+        has_csafr: false,
+        fast_sensor_mask: [0x8080_8080_8080_8080, 0],
+        fast_sensor_mask_alt: [0x9090_9090_9090_9090, 0],
+        layout: &LAYOUT_G14G,
+    },
+    V27_2SocParams {
         chip_id: 0x8112,
         is_g13: false,
         gpu_core_id: GPU_CORE_G14G,
+        num_dies: 1,
         max_num_clusters: 1,
         max_num_cores: 10,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x10000,
+        tiling_control: 0xa041,
+        clustering: None,
         sleep_restart: false,
         da_unk_87c: 900,
         da_unk_8cc: 11000,
@@ -587,10 +670,14 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         chip_id: 0x6020,
         is_g13: false,
         gpu_core_id: GPU_CORE_G14S,
+        num_dies: 1,
         max_num_clusters: 2,
         max_num_cores: 10,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x25980,
+        tiling_control: 0x18_0340,
+        clustering: Some(CLUSTERING_G14X),
         sleep_restart: false,
         da_unk_87c: 500,
         da_unk_8cc: 11000,
@@ -620,10 +707,14 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         chip_id: 0x6021,
         is_g13: false,
         gpu_core_id: GPU_CORE_G14C,
+        num_dies: 1,
         max_num_clusters: 4,
         max_num_cores: 10,
         max_num_gps: 4,
         base_clock_hz: 24_000_000,
+        compute_preempt1: 0x25980,
+        tiling_control: 0x18_0340,
+        clustering: Some(CLUSTERING_G14X),
         sleep_restart: false,
         da_unk_87c: 500,
         da_unk_8cc: 11000,
@@ -647,6 +738,43 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         has_csafr: true,
         fast_sensor_mask: [0x0400_0500_0c00_0d00, 0],
         fast_sensor_mask_alt: [0x1400_1500_1d00_1d00, 0],
+        layout: &LAYOUT_G14X,
+    },
+    V27_2SocParams {
+        chip_id: 0x6022,
+        is_g13: false,
+        gpu_core_id: GPU_CORE_G14D,
+        num_dies: 2,
+        max_num_clusters: 8,
+        max_num_cores: 10,
+        max_num_gps: 4,
+        base_clock_hz: 24_000_000,
+        compute_preempt1: 0x25980 * 2,
+        tiling_control: 0x18_0340,
+        clustering: Some(CLUSTERING_G14X),
+        sleep_restart: false,
+        da_unk_87c: 500,
+        da_unk_8cc: 11000,
+        da_unk_e24: 125,
+        db_unk_454: 1,
+        db_unk_4e0: 4,
+        db_unk_534: 0,
+        shared1_tab: SHARED1_ALL_FFFF,
+        shared1_a4: 0,
+        shared2_tab: SHARED2_T602X,
+        shared2_unk_508: 0xc0_0007,
+        shared2_curves: Some(CURVES_T602X),
+        shared3_unk: 8,
+        shared3_tab: SHARED3_T602X,
+        idle_off_standby_timer_default: 700,
+        global_unk_54: 4000,
+        sram_k: SoftF32::SRAM_K_1_02,
+        unk_coef_a: COEF_A_T602X,
+        unk_coef_b: COEF_B_T602X,
+        global_tab: Some(GLOBAL_TAB_T602X),
+        has_csafr: true,
+        fast_sensor_mask: [0x0400_0500_0c00_0d00, 0x0d00_0c00_0500_0400],
+        fast_sensor_mask_alt: [0x1400_1500_1d00_1d00, 0x1d00_1c00_1500_1400],
         layout: &LAYOUT_G14X,
     },
 ];
@@ -878,6 +1006,7 @@ pub(crate) struct V27_2BoardInput<'a> {
     pub(crate) total_active_cores: u32,
     pub(crate) core_mask_wide: u128,
     pub(crate) id_unk18: u32,
+    pub(crate) id_clusters: u32,
     pub(crate) copy_bytes: u32,
     pub(crate) has_sram_table: bool,
     pub(crate) pwr: &'a V27_2PowerParams<'a>,
@@ -1079,6 +1208,7 @@ fn put_aux_pstates(
 /// MMIO register table, optional Fender SRAM mapping, chip/revision/topology
 /// fields, per-family inline words, kick masks, core masks, operating-point
 /// tables, and optional CS/AFR auxiliary tables.
+#[inline(never)]
 pub(crate) fn populate_v27_2_hwdata(
     board: &V27_2BoardInput<'_>,
     uat: Option<&Uat>,
@@ -1149,6 +1279,12 @@ pub(crate) fn populate_v27_2_hwdata(
     if soc.is_g13 {
         put_u64(hw, 0x1040, soc.db_unk_4e0);
         put_u32(hw, 0x109c, soc.db_unk_534);
+        let g13_masks = v27_2_abi::g13_kick_masks(board.id_unk18, board.id_clusters);
+        let [ta_mask, frag_mask, comp_mask] = if g13_masks.contains(&0) {
+            [3, 7, 7]
+        } else {
+            g13_masks
+        };
         for (at, v) in [
             (0xfc0usize, 1u32),
             (0xfc4, 1),
@@ -1168,9 +1304,9 @@ pub(crate) fn populate_v27_2_hwdata(
             (0x1088, 1),
             (0x10a4, board.num_frags * board.num_clusters),
             (0x2664, soc.max_num_gps),
-            (0x2668, 3),
-            (0x266c, 7),
-            (0x2670, 7),
+            (0x2668, ta_mask),
+            (0x266c, frag_mask),
+            (0x2670, comp_mask),
             (0x2684, board.total_active_cores),
             (0x268c, 1),
             (0x26a8, 0xe_0000),
@@ -1571,6 +1707,7 @@ fn populate_controller_g14g(
 /// Populate the power/thermal controller buffer (`layout.controller_bytes`)
 /// in the family's layout (relocating from G14G runs, installing `dpe_ppt`,
 /// per-sensor coefficients, and second-die masks where applicable).
+#[inline(never)]
 pub(crate) fn populate_v27_2_controller(
     board: &V27_2BoardInput<'_>,
     temp_gen_va: u64,
@@ -1583,11 +1720,12 @@ pub(crate) fn populate_v27_2_controller(
     }
     let sensors = soc.fast_sensor_mask;
     let inventory = soc.fast_sensor_mask_alt;
-    if sensors[0] == 0
-        || (0..2).any(|d| (sensors[d] & !inventory[d]) != 0)
-        || (layout.die1_words.is_none()
-            && ((sensors[1] | inventory[1]) != 0 || ((sensors[0] | inventory[0]) >> 32) != 0))
-    {
+    if !v27_2_abi::sensor_masks_valid(
+        sensors,
+        inventory,
+        layout.sensor_entries,
+        layout.die1_words.is_some(),
+    ) {
         return Err(EINVAL);
     }
 
@@ -1604,12 +1742,10 @@ pub(crate) fn populate_v27_2_controller(
     }
 
     if let Some((at, _)) = layout.dpe_ppt {
-        let mut ppt = [0u8; v27_2_abi::DPE_PPT_BYTES];
-        build_dpe_ppt(soc, board.pwr.perf_states, &mut ppt)?;
-        policy
-            .get_mut(at..at + ppt.len())
-            .ok_or(EINVAL)?
-            .copy_from_slice(&ppt);
+        let dst = policy
+            .get_mut(at..at + v27_2_abi::DPE_PPT_BYTES)
+            .ok_or(EINVAL)?;
+        build_dpe_ppt(soc, board.pwr.perf_states, dst)?;
     }
 
     if !soc.unk_coef_a.is_empty() && !soc.unk_coef_b.is_empty() {
@@ -1648,6 +1784,7 @@ pub(crate) fn populate_v27_2_controller(
 /// Populate the shared Globals buffer (`layout.globals_bytes`) including
 /// `#6047` `GLOBALS_PROGRESS` watchdog, shared power tables / G14X DPE mirror,
 /// and `fwutil_tunables`.
+#[inline(never)]
 pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8]) -> Result {
     let soc = board.soc;
     let layout = soc.layout;
@@ -1710,7 +1847,8 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, pwr.perf_states)?;
         }
         if let Some((_, mirror)) = layout.dpe_ppt {
-            let mut ppt = [0u8; v27_2_abi::DPE_PPT_BYTES];
+            let mut ppt: KVec<u8> = KVec::with_capacity(v27_2_abi::DPE_PPT_BYTES, GFP_KERNEL)?;
+            ppt.resize(v27_2_abi::DPE_PPT_BYTES, 0, GFP_KERNEL)?;
             build_dpe_ppt(soc, pwr.perf_states, &mut ppt)?;
             let start = v27_2_abi::DPE_PPT_SHARED1;
             data.get_mut(mirror + start..mirror + ppt.len())
@@ -1730,11 +1868,22 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             put_u32(data, target, val);
         }
     }
+    /* On G13 firmware 27.2, Globals +0x9c8 (cl_context_switch_timeout_ms) and +0x9cc
+     * (cl_kill_timeout_ms) count in 1 ms ticks rather than 4 ms ticks, so 750 kills
+     * legitimate 1.5 s compute dispatches under contention (`compute.starve` / `mix.wedge`). */
+    if soc.is_g13 {
+        for (off, val) in [(0x9c8usize, 2500u32), (0x9cc, 3000)] {
+            if let Some(target) = layout.globals_at(off) {
+                put_u32(data, target, val);
+            }
+        }
+    }
     Ok(())
 }
 
 /// Populate the shared Power record (`0x6a0` bytes). On G14, mirrors thermal
 /// words from the already-populated `controller` slice.
+#[inline(never)]
 pub(crate) fn populate_v27_2_power(
     board: &V27_2BoardInput<'_>,
     controller: &[u8],
@@ -1820,6 +1969,7 @@ pub(crate) fn populate_v27_2_power(
 
 /// Populate the shared Control region (`layout.control_bytes`): installs the
 /// cache-flush ring pointers and sets `install_request = 1`.
+#[inline(never)]
 pub(crate) fn populate_v27_2_control(
     layout: &Layout,
     flush_state_va: u64,

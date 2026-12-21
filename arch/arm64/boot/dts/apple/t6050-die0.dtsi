@@ -114,6 +114,9 @@
 			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
+			apple,fan-guard-keys = "TCMb";
+			apple,fan-guard-millicelsius = <100000>;
+			apple,fan-guard-hysteresis-millicelsius = <10000>;
 			/*
 			 * SoC die limits from the ADT /arm-io/pmp0/iop-pmp0-nub
 			 * (live J714s, J716c, K114s, K116s ADTs): fast-die-ctrl-ts-avg-temp
@@ -336,10 +339,10 @@
 			apple,smc = <&smc>;
 			/*
 			 * The ANE engine speed follows the P cluster (PACC_ANE),
-			 * plateauing from 3.648 GHz (higher OPPs add power with
+			 * plateauing from 4.188 GHz (higher OPPs add power with
 			 * no further ANE speedup).
 			 */
-			apple,ane-cpu-opp = <&t6050_p_opp_3648>;
+			apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 			/*
 			 * T6050 GPU busy-share memory-state ladder (common across
 			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric

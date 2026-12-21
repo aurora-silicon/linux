@@ -10,9 +10,8 @@
  * variant never boots, stops or powers the coprocessor down. In order:
  *
  *  probe  the firmware must be the board's qualified image, the boot loader
- *         must have handed the display over (apple,j613-25g83-mapping-handoff, or the
- *         board's own marker), and the PMP must be running and have
- *         acknowledged the display request;
+ *         must have handed the display over on all three nodes, and the PMP
+ *         must be running and have acknowledged the display request;
  *  bind   the DCP CPU must still be running; its RTKit session is woken;
  *  start  DCPLink is brought up, then the start signal (A401) and the first
  *         client open (A457) run with every callback answered in the
@@ -77,9 +76,6 @@
 #define A(n) APPLE_DCP_LINK_TAG('A', n)
 #define D(n) APPLE_DCP_LINK_TAG('D', n)
 
-/* Exact image from the same-boot proxy observation. No 14.x ABI alias. */
-#define DCP_V26_J613_FIRMWARE_UUID "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"
-
 #define DCP_V26_CPU_CONTROL	0x44
 #define DCP_V26_CPU_CONTROL_RUN	BIT(4)
 #define DCP_V26_CPU_STATUS	0x48
@@ -106,51 +102,29 @@
 /* How long a brightness request waits for a flip to carry it. */
 #define DCP_V26_BL_FLIP_WAIT	msecs_to_jiffies(25)
 
-/* Fail closed outside the single qualified board and firmware identity. */
 struct dcp_v26_board {
-	/* In log messages. */
 	const char *name;
-	const char *dcp_compatible;
-	/* The machine compatible; NULL for any machine with this DCP. */
-	const char *machine;
-	/* The firmware image whose layouts were checked for this board. */
-	const char *firmware_uuid;
-	/* Set to 1 by the boot loader on the DCP, display and PIODMA nodes. */
-	const char *handoff;
 	/* Backlight maximum in nits; the DT maximum is capped to it. */
 	u32 max_nits;
 	/* Native panel size, notch rows included; 0: any, from the boot framebuffer. */
 	u32 panel_width, panel_height;
 	/* The panel may have a 120 Hz variable-refresh (ProMotion) timing. */
 	bool promotion;
-	/* If set and true, start without apple,pmp-report (not measured). */
-	const bool *without_pmp;
 };
 
-static const struct dcp_v26_board dcp_v26_board_j613 = {
-	.name = "J613/25G83",
-	.dcp_compatible = "apple,t8122-dcp",
-	.machine = "apple,j613",
-	.firmware_uuid = DCP_V26_J613_FIRMWARE_UUID,
-	.handoff = "apple,j613-25g83-mapping-handoff",
-	.max_nits = 525,
-	.panel_width = 2560,
-	.panel_height = 1664,
-};
-/* Experimental J615 panel: own 2880x1864 geometry and DT brightness cap. */
-static const struct dcp_v26_board dcp_v26_board_j615 = {
-	.name = "J615/25G83 (experimental)",
-	.dcp_compatible = "apple,t8122-dcp",
-	.machine = "apple,j615",
-	.firmware_uuid = DCP_V26_J613_FIRMWARE_UUID,
-	.handoff = "apple,j613-25g83-mapping-handoff",
-	.max_nits = 525,
-	.panel_width = 2880,
-	.panel_height = 1864,
-};
-static const struct dcp_v26_board *const dcp_v26_boards[] = {
-	&dcp_v26_board_j613,
-	&dcp_v26_board_j615,
+static const struct dcp_v26_board dcp_v26_boards[] = {
+	[T8122_25G83_PANEL_13] = {
+		.name = "J613/25G83",
+		.max_nits = 525,
+		.panel_width = 2560,
+		.panel_height = 1664,
+	},
+	[T8122_25G83_PANEL_15] = {
+		.name = "J615/25G83 (experimental)",
+		.max_nits = 525,
+		.panel_width = 2880,
+		.panel_height = 1864,
+	},
 };
 
 /* One swap's timeline, CLOCK_MONOTONIC; 0 where it did not get that far. */
@@ -487,7 +461,7 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 		if (get_unaligned_le32(in + 8) != 1)
 			return -EINVAL;
 		ret = iomfb_client_map_piodma(v26->dev, &v26->pool,
-					      v26->board->handoff, buffer, &iova);
+					      J613_25G83_HANDOFF, buffer, &iova);
 		if (ret)
 			return ret;
 		put_unaligned_le32(buffer, out);
@@ -617,37 +591,6 @@ static int dcp_v26_cpu_running(struct device *dev, const char *name)
 }
 
 /*
- * The board of a 14.x IOMFB DCP node: NULL if the node is not one, an error
- * if it is but the machine is not a board this file knows.
- */
-const struct dcp_v26_board *iomfb_v26_6_board(struct device *dev)
-{
-	const struct dcp_v26_board *board, *known = NULL;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(dcp_v26_boards); i++) {
-		board = dcp_v26_boards[i];
-		if (!of_device_is_compatible(dev->of_node, board->dcp_compatible))
-			continue;
-		if (board->machine && !of_machine_is_compatible(board->machine)) {
-			known = board;
-			continue;
-		}
-		return board;
-	}
-	if (known) {
-		dev_err(dev, "25G83 display not started: this machine is none of the 25G83 boards\n");
-		return ERR_PTR(-ENODEV);
-	}
-	return NULL;
-}
-
-const char *iomfb_v26_6_board_name(const struct dcp_v26_board *board)
-{
-	return board->name;
-}
-
-/*
  * The PMP device-power entry points are optional at link time: until a
  * provider is built, behave as their !CONFIG_APPLE_PMP stubs do.
  */
@@ -710,28 +653,16 @@ int iomfb_v26_6_probe(struct apple_dcp *dcp)
 {
 	struct device *dev = dcp->dev;
 	struct device_node *np = dev->of_node;
-	const struct dcp_v26_board *board = iomfb_v26_6_board(dev);
-	struct apple_dcp_v26 *v26;
-	const char *uuid = NULL;
-	u32 profile, markers[3];
 	struct device_node *display, *piodma;
+	const struct dcp_v26_board *board;
+	enum t8122_25g83_panel panel;
+	struct apple_dcp_v26 *v26;
 	int ret;
-	u32 version[3];
 
-	if (of_property_count_u32_elems(np, "apple,j613-25g83-profile") != 1 ||
-	    of_property_read_u32(np, "apple,j613-25g83-profile", &profile) ||
-	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
-	    of_property_read_u32_array(np, "apple,firmware-compat", version, 3) ||
-	    of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
-	    !j613_25g83_identity(apple_t8122_25g83_board(), profile, version, 3, uuid))
+	if (apple_t8122_25g83_panel(np, &panel))
 		return -ENODEV;
-	if (IS_ERR_OR_NULL(board))
-		return -ENODEV;
-	if (of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
-	    strcmp(uuid, board->firmware_uuid))
-		return dev_err_probe(dev, -ENODEV,
-				     "%s display not started: DCP firmware %s is not supported\n",
-				     board->name, uuid ?: "(unknown)");
+	board = &dcp_v26_boards[panel];
+
 	/* The display subsystem sits at the root, outside the simple-bus. */
 	display = of_find_node_by_path("disp0");
 	if (display && !of_device_is_compatible(display, "apple,t8122-display-subsystem")) {
@@ -739,13 +670,8 @@ int iomfb_v26_6_probe(struct apple_dcp *dcp)
 		display = NULL;
 	}
 	piodma = of_get_child_by_name(np, "piodma");
-	ret = of_property_count_u32_elems(np, board->handoff) == 1 &&
-		!of_property_read_u32(np, board->handoff, &markers[0]) &&
-		display && of_property_count_u32_elems(display, board->handoff) == 1 &&
-		!of_property_read_u32(display, board->handoff, &markers[1]) &&
-		piodma && of_property_count_u32_elems(piodma, board->handoff) == 1 &&
-		!of_property_read_u32(piodma, board->handoff, &markers[2]) &&
-		j613_25g83_mappings(markers, 3) && apple_j613_25g83_clock_hz() ? 0 : -ENODEV;
+	ret = apple_t8122_25g83_mapped(display, piodma, np) &&
+	      apple_j613_25g83_clock_hz() ? 0 : -ENODEV;
 	of_node_put(display);
 	of_node_put(piodma);
 	if (ret)

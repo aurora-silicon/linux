@@ -15,6 +15,7 @@
 #include "t8132.dtsi"
 #include "t8132-desktop.dtsi"
 #include "t8132-atc23.dtsi"
+#include "t8132-hdmi-pcon.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
 
@@ -278,7 +279,6 @@
 &dcpext0 {
 	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,display-power = <&dcp_power>;
-	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,connector-type = "HDMI-A";
 	apple,hdmi-cec;
 	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
@@ -735,6 +735,7 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-mini.dtsi"
+#include "t8132-fan-control.dtsi"
 #include "t8132-j773g-hwmon-rails.dtsi"
 
 /*

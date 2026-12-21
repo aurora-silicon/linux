@@ -86,6 +86,28 @@ impl GrowRequest {
     }
 }
 
+/// DeviceControl opcode 9 (`RecoverChannel` / `ChannelErrorAck`): acknowledges a per-channel
+/// firmware event 7 (`EventKind::ChannelError`) so firmware clears the channel's error hold
+/// and resumes retiring queued commands.
+pub(crate) const DEVCTL_RECOVER_CHANNEL: u32 = 9;
+
+/// Encodes a 64-byte DeviceControl `RecoverChannel` record (opcode 9) for `pipe_type`
+/// (`0 = TA`, `1 = FS`, `2 = Compute`), firmware queue address `queue_va`, and wire stamp
+/// `event_value`.
+pub(crate) const fn encode_recover_channel(
+    pipe_type: u32,
+    queue_va: u64,
+    event_value: u32,
+) -> [u32; 16] {
+    let mut record = [0u32; 16];
+    record[0] = DEVCTL_RECOVER_CHANNEL;
+    record[1] = pipe_type;
+    record[2] = queue_va as u32;
+    record[3] = (queue_va >> 32) as u32;
+    record[4] = event_value;
+    record
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -321,7 +343,8 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: per-channel error (MemoryError / DMKill / Aborted); firmware holds the queue until
+    /// acknowledged with `DEVCTL_RECOVER_CHANNEL` (opcode 9).
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
@@ -504,15 +527,13 @@ pub(crate) enum ComputeSetup {
 /// slot and the work queue's index in the command's tracking record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ComputeSlots {
-    /// G14G, as its encoder has always written them: the event slot in JobMeta +0x18 and in
-    /// StartCompute +0x34; JobMeta +0x14 stays zero.
-    Combined,
-    /// G14X. JobMeta +0x10 holds the event's (stamp value, slot) pair, so the slot lands in
-    /// JobMeta +0x14, and JobMeta +0x18 holds the work queue's index ([`COMPUTE_QUEUE_INDEX`]).
-    /// StartCompute carries the index at +0x3c and the slot at `start_slot` (+0x170). The G14S
-    /// firmware indexes its per-slot table with that StartCompute byte and the tracking record
-    /// with the index (its post-processing sets a bit of tracking +0x70 and a pointer at
-    /// tracking +0x74 + 8 * index).
+    /// Both G14G/G13G and G14X on firmware 27.2: JobMeta +0x10 holds the event's
+    /// (stamp value, slot) pair, so the slot lands in JobMeta +0x14, and JobMeta +0x18 holds
+    /// the work queue's index ([`COMPUTE_QUEUE_INDEX`]). StartCompute carries the index at
+    /// +0x34 + `start_shift` (+0x34 on G14G, +0x3c on G14X) and the event slot at
+    /// `start_slot` (+0x168 on G14G, +0x170 on G14X). Firmware indexes its per-slot table
+    /// with that StartCompute byte and the tracking record with the index (its post-processing
+    /// sets a bit of tracking +0x70 and a pointer at tracking +0x74 + 8 * index).
     Split { start_slot: usize },
 }
 
@@ -614,8 +635,9 @@ const START_SLOT: usize = 0x34;
 const START_JOB_PARAMETERS2: usize = 0x3c;
 const START_FLAG: usize = 0x158;
 const START_SEQUENCE: usize = 0x160;
-/// The G14X StartCompute's last word, the event slot (the command's slot word at +0x824; the
-/// G14S firmware reads it as a byte).
+/// The G14G/G14X StartCompute's last word, the event slot (the command's slot word at
+/// `JobMeta + 0x14`; firmware reads it as a byte).
+const START_EVENT_SLOT_G14G: usize = 0x168;
 const START_EVENT_SLOT_G14X: usize = 0x170;
 
 /// The G14G 27.2 compute command (0x358 bytes): JobParameters1 at +0x68 (13.5 G14 values for
@@ -629,7 +651,7 @@ pub(crate) const COMPUTE_G14G: ComputeLayout = ComputeLayout {
     encoder_mask: 0x270,
     samplers: COMPUTE_SAMPLER_HEAP,
     job_meta: 0x298,
-    slots: ComputeSlots::Combined,
+    slots: ComputeSlots::Split { start_slot: START_EVENT_SLOT_G14G },
     flush_stamps: COMPUTE_FLUSH_STAMPS,
     command_time: 0x2c4,
     timestamps: 0x2cc,
@@ -819,18 +841,15 @@ const PARAMETERS_UNK_38: u64 = 0x8c60;
 const PARAMETERS_UNK_58: u64 = 1;
 
 /// Encodes a type-3 compute command and its start/finish stream in the family's layout. Both
-/// buffers must be zeroed. Returns `false`, writing nothing, if either is too small or if a
-/// G14X event slot is not below [`EVENT_SLOTS`].
+/// buffers must be zeroed. Returns `false`, writing nothing, if either is too small or if the
+/// event slot is not below [`EVENT_SLOTS`].
 pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8],
                              c: &ComputeCommand) -> bool {
     if cmd.len() < l.command_bytes || stream.len() < l.stream_bytes() {
         return false;
     }
-    let (meta_slot, start_slot) = match l.slots {
-        ComputeSlots::Combined => (None, None),
-        ComputeSlots::Split { start_slot } => (Some(c.slot), Some(start_slot)),
-    };
-    if meta_slot.is_some() && c.slot >= EVENT_SLOTS {
+    let ComputeSlots::Split { start_slot } = l.slots;
+    if c.slot >= EVENT_SLOTS {
         return false;
     }
     put32(cmd, 0, COMPUTE_COMMAND);
@@ -861,10 +880,8 @@ pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8
     put64(cmd, l.job_meta, c.stamp);
     put64(cmd, l.job_meta + 8, c.fw_stamp);
     put32(cmd, l.job_meta + 0x10, c.stamp_value);
-    if let Some(slot) = meta_slot {
-        put32(cmd, l.job_meta + 0x14, slot);
-    }
-    put32(cmd, l.job_meta + 0x18, meta_slot.map_or(c.slot, |_| COMPUTE_QUEUE_INDEX));
+    put32(cmd, l.job_meta + 0x14, c.slot);
+    put32(cmd, l.job_meta + 0x18, COMPUTE_QUEUE_INDEX);
     // flush_stamps, as the render commands and the M3 27.2 compute command set it.
     put32(cmd, l.flush_stamps, 1);
     put64(cmd, l.timestamps, c.timestamps);
@@ -896,10 +913,8 @@ pub(crate) fn encode_compute(l: &ComputeLayout, cmd: &mut [u8], stream: &mut [u8
     put64(stream, START_STATE + s, c.compute_state);
     put64(stream, START_QUEUE + s, c.queue);
     put32(stream, START_CONTEXT + s, c.context);
-    put32(stream, START_SLOT + s, start_slot.map_or(c.slot, |_| COMPUTE_QUEUE_INDEX));
-    if let Some(at) = start_slot {
-        put32(stream, at, c.slot);
-    }
+    put32(stream, START_SLOT + s, COMPUTE_QUEUE_INDEX);
+    put32(stream, start_slot, c.slot);
     put64(stream, START_JOB_PARAMETERS2 + s, c.cmd_va + l.job_parameters2 as u64);
     put64(stream, START_FLAG + s, c.cmd_va + l.start_flag as u64);
     let [first, wait, second, finish, end] = l.stream_ops();
@@ -1005,6 +1020,41 @@ pub(crate) const fn find_free_slot(busy: u64, unacked: u64, next_slot: usize) ->
         i += 1;
     }
     None
+}
+
+/// Host admission decision for a Tier 3 firmware 27.2 command pool given how many
+/// slots are currently `free` (neither busy nor unacked, and unlinked by firmware)
+/// and whether any other slot is `unsettled` (still in-flight or waiting for its
+/// post-processing record count so its cursor can advance).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PoolAdmission {
+    /// Publish into the free slots.
+    Take,
+    /// Hold back the last free slots until every other slot has settled.
+    Settle,
+    /// Too few free slots: wait for a retirement scan to unlink more.
+    Unlink,
+}
+
+/// Decides whether a submission needing `count` pool slots may take the pool's last
+/// free slots.
+///
+/// Firmware 27.2 unlinks a retired tracking record (`+0x94`) only during a retirement
+/// scan while processing queued work, and only after the host has advanced that slot's
+/// cursor to the firmware's post-processing record count (`+0x0c`). Taking the last
+/// free slot while other slots are still running or waiting for `+0x0c` lets that last
+/// command's scan finish before the other cursors advance, leaving every slot linked
+/// with nothing left to publish to trigger another scan (`linux#7122`). Holding back
+/// the last free slot until every other slot has settled guarantees that its scan sees
+/// all other cursors advanced and unlinks them.
+pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
+    if free < count {
+        PoolAdmission::Unlink
+    } else if free > count || !unsettled {
+        PoolAdmission::Take
+    } else {
+        PoolAdmission::Settle
+    }
 }
 
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
@@ -1768,6 +1818,117 @@ pub(crate) fn g14x_kick_masks(id_unk18: u32) -> [u32; 3] {
         engine_mask(nibble(20) * nibble(4)),
         engine_mask(nibble(24) * nibble(8)),
     ]
+}
+
+/// The G13 tiler, fragment and compute kick masks (hardware +0x2668/+0x266c/+0x2670), from
+/// ID registers +0xd04018 (nibbles 4/5/6) and +0xd0401c (nibbles 0/1/2).
+pub(crate) fn g13_kick_masks(id_unk18: u32, id_clusters: u32) -> [u32; 3] {
+    let n18 = |shift: u32| (id_unk18 >> shift) & 0xf;
+    let n1c = |shift: u32| (id_clusters >> shift) & 0xf;
+    [
+        engine_mask(n18(16) * n1c(0)),
+        engine_mask(n18(20) * n1c(4)),
+        engine_mask(n18(24) * n1c(8)),
+    ]
+}
+
+/// Validates a chip's fast-die sensor selection and inventory masks against the layout's
+/// sensor-entry capacity and die-1 support. Every selected sensor must lie in the chip's
+/// inventory, and any bit outside `[0, sensor_entries)` (or on die 1 when `!has_die1`) is refused.
+pub(crate) fn sensor_masks_valid(
+    sensors: [u64; 2],
+    inventory: [u64; 2],
+    sensor_entries: usize,
+    has_die1: bool,
+) -> bool {
+    if sensors[0] == 0 || sensor_entries == 0 || sensor_entries > 128 {
+        return false;
+    }
+    if (0..2).any(|die| (sensors[die] & !inventory[die]) != 0) {
+        return false;
+    }
+    if !has_die1 && (sensors[1] | inventory[1]) != 0 {
+        return false;
+    }
+    let die0_limit = sensor_entries.min(64);
+    let die0_allowed = if die0_limit == 64 {
+        u64::MAX
+    } else {
+        (1u64 << die0_limit) - 1
+    };
+    if ((sensors[0] | inventory[0]) & !die0_allowed) != 0 {
+        return false;
+    }
+    let die1_limit = sensor_entries.saturating_sub(64).min(64);
+    let die1_allowed = if die1_limit == 64 {
+        u64::MAX
+    } else {
+        (1u64 << die1_limit) - 1
+    };
+    if ((sensors[1] | inventory[1]) & !die1_allowed) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Physical/virtual layout of one 27.2 firmware register-table slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RegisterWindowLayout {
+    pub(crate) subpage: usize,
+    pub(crate) range_span: usize,
+    pub(crate) total_span: usize,
+    pub(crate) total_size: u32,
+    pub(crate) range_size: u32,
+    pub(crate) second_physical: Option<u64>,
+}
+
+/// Computes the mapping span and 40-byte record sizes for a register-table slot.
+///
+/// Single-range slots (`die_stride == 0`) allow sub-page physical offsets and map one rounded
+/// page span (`total_size == range_size == size`). Dual-die slots (`die_stride != 0`) require
+/// page-aligned `physical`, `size`, and `die_stride`, map `[physical, physical + size)` followed
+/// contiguously in firmware VA by `[physical + die_stride, physical + die_stride + size)`, and
+/// record `total_size = 2 * size`, `range_size = size`.
+pub(crate) fn register_window_layout(
+    physical: u64,
+    size: u32,
+    die_stride: u64,
+    page_mask: usize,
+) -> Option<RegisterWindowLayout> {
+    if size == 0 {
+        return None;
+    }
+    let subpage = (physical as usize) & page_mask;
+    if die_stride == 0 {
+        let range_span =
+            subpage.checked_add(size as usize)?.checked_add(page_mask)? & !page_mask;
+        return Some(RegisterWindowLayout {
+            subpage,
+            range_span,
+            total_span: range_span,
+            total_size: size,
+            range_size: size,
+            second_physical: None,
+        });
+    }
+    if subpage != 0
+        || ((size as usize) & page_mask) != 0
+        || ((die_stride as usize) & page_mask) != 0
+    {
+        return None;
+    }
+    let second_physical = physical.checked_add(die_stride)?;
+    let total_size = size.checked_mul(2)?;
+    let range_span = size as usize;
+    let total_span = range_span.checked_mul(2)?;
+    Some(RegisterWindowLayout {
+        subpage: 0,
+        range_span,
+        total_span,
+        total_size,
+        range_size: size,
+        second_physical: Some(second_physical),
+    })
 }
 
 /// The 13.5 per-cluster coefficient of fast-die sensor `sid`: the 27.2 tables are indexed by
@@ -2882,7 +3043,8 @@ mod tests {
         put64(cmd, 0x298, c.stamp);
         put64(cmd, 0x2a0, c.fw_stamp);
         put32(cmd, 0x2a8, c.stamp_value);
-        put32(cmd, 0x2b0, c.slot);
+        put32(cmd, 0x2ac, c.slot);
+        put32(cmd, 0x2b0, COMPUTE_QUEUE_INDEX);
         put32(cmd, 0x2b4, 1);
         put64(cmd, 0x2cc, c.timestamps);
         put64(cmd, 0x2d4, c.timestamps + 8);
@@ -2906,7 +3068,8 @@ mod tests {
         put64(stream, 0x14, c.compute_state);
         put64(stream, 0x1c, c.queue);
         put32(stream, 0x24, c.context);
-        put32(stream, 0x34, c.slot);
+        put32(stream, 0x34, COMPUTE_QUEUE_INDEX);
+        put32(stream, 0x168, c.slot);
         put64(stream, 0x3c, cmd_va + 0x1f4);
         put64(stream, 0x158, cmd_va + 0x340);
         for (at, op, selected) in [(0x16c, 0x8000_0003u32, 0x2ccu64), (0x1bc, 3, 0x2d4)] {
@@ -2977,7 +3140,8 @@ mod tests {
         assert_eq!(l.setup, ComputeSetup::Parameters { pointee: 0x18, parameters: 0x68 });
         assert_eq!((l.stream, l.job_parameters2, l.preempt, l.encoder_mask), (0x1e8, 0x1f4, 0x220, 0x270));
         assert_eq!((l.samplers, l.job_meta, l.flush_stamps), (0x284, 0x298, 0x2b4));
-        assert_eq!(l.slots, ComputeSlots::Combined);
+        assert_eq!(l.slots, ComputeSlots::Split { start_slot: START_EVENT_SLOT_G14G });
+        assert_eq!(START_EVENT_SLOT_G14G + 4, l.start_bytes());
         assert_eq!((l.command_time, l.timestamps, l.user_timestamps), (0x2c4, 0x2cc, 0x2dc));
         assert_eq!((l.timestamp_words, l.finish_word), ([0x314, 0x264], 0x304));
         assert_eq!((l.latch, l.start_flag, l.start_shift, l.wait_for_idle), (0x334, 0x340, 0, 0x0080_0000));
@@ -3159,6 +3323,28 @@ mod tests {
         // index where the post-processing indexes the tracking record (+0x828) with it.
         assert_eq!((word32(&cmd, 0x824), word32(&stream, 0x170)), (c.slot, c.slot));
         assert_eq!((word32(&cmd, 0x828), word32(&stream, 0x3c)), (0, 0));
+    }
+
+    /// G14G/G13G 27.2 firmware likewise stores the event slot in JobMeta +0x14 (+0x2ac) and
+    /// StartCompute +0x168 while keeping the work-queue tracking index 0 in JobMeta +0x18 (+0x2b0)
+    /// and StartCompute +0x34. Writing a non-zero event slot into JobMeta +0x18 / StartCompute
+    /// +0x34 faults ASC firmware on G13G.
+    #[test]
+    fn the_g14g_tracking_index_stays_in_the_record() {
+        for c in sample_commands() {
+            let (mut cmd, mut stream) = ([0u8; G14G_COMMAND], [0u8; STREAM]);
+            assert!(encode_compute(&COMPUTE_G14G, &mut cmd, &mut stream, &c));
+            let index = word32(&cmd, COMPUTE_G14G.job_meta + 0x18) as usize;
+            assert_eq!(index, COMPUTE_QUEUE_INDEX as usize);
+            assert!(0x74 + 8 * index + 8 <= 0xc8);
+            assert_eq!(word32(&cmd, COMPUTE_G14G.job_meta + 0x14), c.slot);
+            assert_eq!(word32(&stream, START_SLOT), COMPUTE_QUEUE_INDEX);
+            assert_eq!(word32(&stream, START_EVENT_SLOT_G14G), c.slot);
+        }
+        let (mut cmd, mut stream) = ([0u8; G14G_COMMAND], [0u8; STREAM]);
+        let bad = ComputeCommand { slot: EVENT_SLOTS, ..sample_commands()[0] };
+        assert!(!encode_compute(&COMPUTE_G14G, &mut cmd, &mut stream, &bad));
+        assert!(cmd.iter().all(|&b| b == 0) && stream.iter().all(|&b| b == 0));
     }
 
     /// The post-processing callback marks the queue's index in the command's 0xc8-byte
@@ -3584,5 +3770,86 @@ mod tests {
             assert_eq!(at % 4, 0);
             assert!(at + 4 <= POWER_RECORD_BYTES);
         }
+    }
+
+    #[test]
+    fn g13_kick_masks_decode_id_registers() {
+        assert_eq!(g13_kick_masks(0x0132_0200, 0x0020_2311), [0x3, 0x7, 0x7]);
+        assert_eq!(g13_kick_masks(0x0264_0200, 0x0020_2311), [0xf, 0x3f, 0x3f]);
+        assert_eq!(g13_kick_masks(0, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn sensor_masks_accept_t6002_and_t6022_and_reject_invalid() {
+        assert!(sensor_masks_valid(
+            [0x8080_8080_8080_8080, 0],
+            [0x9090_9090_9090_9090, 0],
+            LAYOUT_G14G.sensor_entries,
+            LAYOUT_G14G.die1_words.is_some(),
+        ));
+        assert!(sensor_masks_valid(
+            [0x0400_0500_0c00_0d00, 0x0d00_0c00_0500_0400],
+            [0x1400_1500_1d00_1d00, 0x1d00_1c00_1500_1400],
+            LAYOUT_G14X.sensor_entries,
+            LAYOUT_G14X.die1_words.is_some(),
+        ));
+        assert!(!sensor_masks_valid(
+            [0x8080, 0x8080],
+            [0x9090, 0x9090],
+            64,
+            false
+        ));
+        assert!(!sensor_masks_valid([0x8081, 0], [0x9090, 0], 64, false));
+        assert!(!sensor_masks_valid(
+            [0x0400, 0x0d01],
+            [0x1400, 0x1d00],
+            128,
+            true
+        ));
+        assert!(!sensor_masks_valid(
+            [1 << 32, 0],
+            [1 << 32, 0],
+            32,
+            false
+        ));
+    }
+
+    #[test]
+    fn register_window_layout_handles_single_and_dual_die_ranges() {
+        const PAGE_MASK: usize = 0x3fff;
+        let single = register_window_layout(0x2_643c_4000, 0x1000, 0, PAGE_MASK).unwrap();
+        assert_eq!(single.subpage, 0);
+        assert_eq!(single.range_span, 0x4000);
+        assert_eq!(single.total_span, 0x4000);
+        assert_eq!(single.total_size, 0x1000);
+        assert_eq!(single.range_size, 0x1000);
+        assert_eq!(single.second_physical, None);
+
+        let dual =
+            register_window_layout(0x2_8e47_8000, 0x4000, 0x20_0000_0000, PAGE_MASK).unwrap();
+        assert_eq!(dual.subpage, 0);
+        assert_eq!(dual.range_span, 0x4000);
+        assert_eq!(dual.total_span, 0x8000);
+        assert_eq!(dual.total_size, 0x8000);
+        assert_eq!(dual.range_size, 0x4000);
+        assert_eq!(dual.second_physical, Some(0x22_8e47_8000));
+
+        assert_eq!(
+            register_window_layout(0x2_8e47_9000, 0x4000, 0x20_0000_0000, PAGE_MASK),
+            None
+        );
+        assert_eq!(
+            register_window_layout(0x2_8e47_8000, 0x1000, 0x20_0000_0000, PAGE_MASK),
+            None
+        );
+        assert_eq!(
+            register_window_layout(0x2_8e47_8000, 0x4000, 0x1000, PAGE_MASK),
+            None
+        );
+        assert_eq!(
+            register_window_layout(u64::MAX - 0x3fff, 0x4000, 0x20_0000_0000, PAGE_MASK),
+            None
+        );
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0, 0, PAGE_MASK), None);
     }
 }
