@@ -177,7 +177,7 @@
 	 *   -4 to 4 C.
 	 * - Hot at 120 C only reports; critical is the ADT's 125 C sochot
 	 *   level, after three samples (critical-samples).
-	 * - The fans stay with the SMC, as on macOS: no active trips.
+	 * - Active fan cooling uses a separate zone on the same sensors.
 	 *
 	 * sustainable-power is the J616s's: a 720 s all-core load held TCMz
 	 * at 112-114 C with P0 25.3 W, P1 23.9 W and E 2.1 W on the SMC core
@@ -1545,4 +1545,11 @@
 		label = "GPU Tg1l";
 		apple,no-data-below-millicelsius = <10000>;
 	};
+};
+
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0S", "Tg0Y", "Tg0k",
+			       "Tg0z", "Tg1V", "Tg1l";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
 };
