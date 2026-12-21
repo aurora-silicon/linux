@@ -1929,7 +1929,7 @@ impl SksmComputeLayout {
         } else if self.is_v26b123 { 0x44000 } else { 0x14000 }
     }
     #[inline]
-    fn pool(&self) -> SksmPoolLayout { self.pool }
+    pub(crate) fn pool(&self) -> SksmPoolLayout { self.pool }
     pub(crate) fn range(&self, obj: CompObj) -> (u64, u64) {
         match obj {
             CompObj::KickRing => (self.ctrl_base, 0x20000),
@@ -2487,7 +2487,7 @@ impl SksmPoolLayout {
     }
     #[inline]
     const fn m5_dir_bytes(&self) -> usize { (self.dir_entries as usize) * 8 }
-    fn seed_tables(&self, mem: &PinnedPages) -> Result {
+    pub(crate) fn seed_tables(&self, mem: &PinnedPages) -> Result {
         if mem.size() < self.total { return Err(EINVAL); }
         if self.is_hal400 {
             let mut list: KVec<u8> = KVec::from_elem(0u8, 0x4000, GFP_KERNEL)?;
@@ -2789,7 +2789,6 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     bulk: Option<SksmComputeBulk>,
     bulk_scrub: BulkScrub,
-    pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
     g18_hwm: Option<hal400::ComputePoolHwm>,
@@ -3177,6 +3176,15 @@ pub(crate) struct BulkScrubJob {
 }
 
 impl BulkScrubJob {
+    pub(crate) fn begin_compute(
+        scrub: &mut BulkScrub,
+        mem: Arc<PinnedPages>,
+        lay: &SksmComputeLayout,
+    ) -> Option<Self> {
+        let gen = scrub.begin()?;
+        let pool = lay.pool();
+        Some(Self { gen, mem, pool, pool_bytes: pool.total })
+    }
     pub(crate) fn gen(&self) -> u32 { self.gen }
     pub(crate) fn run(&self) -> Result {
         let data = self.pool_bytes.saturating_sub(self.pool.table_bytes);
@@ -3508,11 +3516,7 @@ impl SksmComputeGraph {
     }
     fn begin_bulk_scrub(&mut self) -> Option<BulkScrubJob> {
         let mem = self.bulk.as_ref()?.pool.clone();
-        let gen = self.bulk_scrub.begin()?;
-        Some(BulkScrubJob {
-            gen, mem, pool: SksmPoolLayout::new(self.is_m5, false, self.pool_gva),
-            pool_bytes: self.pool_bytes,
-        })
+        BulkScrubJob::begin_compute(&mut self.bulk_scrub, mem, &self.lay)
     }
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
         if self.bulk.is_some() { return Ok(()); }
@@ -3822,7 +3826,6 @@ impl SksmComputeGraph {
                 usage_gva: lay.range(CompObj::Usage).0,
                 operand_gva: lay.range(CompObj::Operand).0,
                 bulk_scrub: BulkScrub::default(),
-                pool_gva: lay.pool().gva,
                 pool_bytes: lay.pool().total,
                 grown_pool: None, g18_hwm: None,
                 comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
