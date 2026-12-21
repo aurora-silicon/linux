@@ -3114,7 +3114,43 @@ fn m5_hotspot_temp_mc() -> Option<i32> {
         })
 }
 
-struct M5ThermalState {
+#[allow(dead_code)]
+const AURORA_CLPC_PROFILE_BALANCED: u32 = 0;
+const AURORA_CLPC_PROFILE_LOW_POWER: u32 = 1;
+const AURORA_CLPC_PROFILE_PERFORMANCE: u32 = 2;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum M5PowerProfile {
+    Balanced,
+    LowPower,
+    Performance,
+}
+
+impl M5PowerProfile {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        match raw {
+            AURORA_CLPC_PROFILE_LOW_POWER => Self::LowPower,
+            AURORA_CLPC_PROFILE_PERFORMANCE => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+
+    const fn cooling_rank(self) -> u8 {
+        match self {
+            Self::LowPower => 0,
+            Self::Balanced => 1,
+            Self::Performance => 2,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct M5FanRequest {
+    pub(crate) permille: u32,
+    pub(crate) immediate: bool,
+}
+
+pub(crate) struct M5ThermalState {
     max_mw: u32,
     budget_mw: u32,
     unpublished: bool,
@@ -3127,7 +3163,9 @@ struct M5ThermalState {
     target_offset_mc: i32,
     target_offset_ns: u64,
     was_clamped: bool,
-    fans_active: bool,
+    pub(crate) fans_active: bool,
+    pub(crate) fans_profile: Option<M5PowerProfile>,
+    last_profile: M5PowerProfile,
 }
 
 impl M5ThermalState {
@@ -3142,23 +3180,83 @@ impl M5ThermalState {
     const CLAMP_STEP_MC: i32 = 1_000;
     const CLAMP_MAX_MC: i32 = 6_000;
     const CLAMP_RECOVER_NS: u64 = 600_000_000_000;
-    const FAN_START_BELOW_MC: i32 = 8_000;
-    const FAN_MAX_ABOVE_MC: i32 = 2_000;
     const FAN_RELEASE_HYST_MC: i32 = 3_000;
+    // Balanced: quiet until target - 10 C, ramp to 80% at target (matching the prior steady-state
+    // airflow), and finish ramping to 100% by target + 2 C.
+    const FAN_BALANCED_START_BELOW_MC: i32 = 10_000;
+    const FAN_BALANCED_TARGET_PERMILLE: i64 = 800;
+    const FAN_BALANCED_MAX_ABOVE_MC: i32 = 2_000;
+    // Performance (High Power): ramp from target - 16 C to 100% at the PI engage threshold
+    // (target - ENGAGE_BELOW_MC), so full airflow is used before cutting GPU watts.
+    const FAN_PERF_START_BELOW_MC: i32 = 16_000;
+    // Low-power: stay on SMC auto up to and at target while CLPC caps draw; ramp only when the
+    // hotspot genuinely overshoots target (target + 2 C..target + 6 C).
+    const FAN_LOW_POWER_START_ABOVE_MC: i32 = 2_000;
+    const FAN_LOW_POWER_MAX_ABOVE_MC: i32 = 6_000;
 
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             max_mw: 0, budget_mw: 0, unpublished: false, active: false, ceiling_mw: 0,
             integral_mw: 0, converged_mw: 0, prev_temp_mc: None, last_step_ns: 0,
             target_offset_mc: 0, target_offset_ns: 0, was_clamped: false, fans_active: false,
+            fans_profile: None, last_profile: M5PowerProfile::Balanced,
         }
     }
 
+    fn fan_curve_permille(profile: M5PowerProfile, target_mc: i32, temp_mc: i32) -> Option<u32> {
+        let start_mc = Self::fan_start_mc(profile, target_mc);
+        if temp_mc < start_mc {
+            return None;
+        }
+        let permille = match profile {
+            M5PowerProfile::Performance => {
+                let top_mc = target_mc.saturating_sub(Self::ENGAGE_BELOW_MC);
+                let span = i64::from(top_mc.saturating_sub(start_mc)).max(1);
+                i64::from(temp_mc.saturating_sub(start_mc)) * 1000 / span
+            }
+            M5PowerProfile::Balanced => {
+                if temp_mc <= target_mc {
+                    let span = i64::from(target_mc.saturating_sub(start_mc)).max(1);
+                    i64::from(temp_mc.saturating_sub(start_mc))
+                        * Self::FAN_BALANCED_TARGET_PERMILLE / span
+                } else {
+                    let top_mc = target_mc.saturating_add(Self::FAN_BALANCED_MAX_ABOVE_MC);
+                    let span = i64::from(top_mc.saturating_sub(target_mc)).max(1);
+                    Self::FAN_BALANCED_TARGET_PERMILLE
+                        + i64::from(temp_mc.saturating_sub(target_mc))
+                            * (1000 - Self::FAN_BALANCED_TARGET_PERMILLE) / span
+                }
+            }
+            M5PowerProfile::LowPower => {
+                let top_mc = target_mc.saturating_add(Self::FAN_LOW_POWER_MAX_ABOVE_MC);
+                let span = i64::from(top_mc.saturating_sub(start_mc)).max(1);
+                i64::from(temp_mc.saturating_sub(start_mc)) * 1000 / span
+            }
+        };
+        Some(permille.clamp(1, 1000) as u32)
+    }
+
+    const fn fan_start_mc(profile: M5PowerProfile, target_mc: i32) -> i32 {
+        match profile {
+            M5PowerProfile::Performance => target_mc.saturating_sub(Self::FAN_PERF_START_BELOW_MC),
+            M5PowerProfile::Balanced => target_mc.saturating_sub(Self::FAN_BALANCED_START_BELOW_MC),
+            M5PowerProfile::LowPower => {
+                target_mc.saturating_add(Self::FAN_LOW_POWER_START_ABOVE_MC)
+            }
+        }
+    }
+
+    #[cfg(CONFIG_DRM_AURORA_KUNIT_TEST)]
+    pub(crate) const fn converged_mw(&self) -> i64 {
+        self.converged_mw
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn step(
+    pub(crate) fn step(
         &mut self, target_mc: Option<i32>, live_budget_mw: u32, fallback_max_mw: u32, power_mw: u32,
-        clamped: bool, cap_mw: u32, temp_mc: Option<i32>, idle: bool, now_ns: u64,
-    ) -> (Option<u32>, Option<u32>) {
+        clamped: bool, cap_mw: u32, profile: M5PowerProfile, temp_mc: Option<i32>, idle: bool,
+        now_ns: u64,
+    ) -> (Option<u32>, Option<M5FanRequest>) {
         let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
             self.last_step_ns = now_ns;
             self.was_clamped = false;
@@ -3172,9 +3270,14 @@ impl M5ThermalState {
                     self.max_mw
                 })
             } else { None };
-            let fan_req = self.fans_active.then_some(0);
+            let fan_req = self.fans_active.then_some(M5FanRequest { permille: 0, immediate: true });
             return (pub_budget, fan_req);
         };
+        if profile.cooling_rank() > self.last_profile.cooling_rank() {
+            self.converged_mw = 0;
+            self.active = false;
+        }
+        self.last_profile = profile;
         if self.max_mw == 0 {
             let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
                 live_budget_mw
@@ -3189,19 +3292,6 @@ impl M5ThermalState {
         } else { (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64 };
         self.last_step_ns = now_ns;
         let target_floor_mc = base_target_mc.saturating_sub(Self::CLAMP_MAX_MC);
-        let fan_start_mc = base_target_mc.saturating_sub(Self::FAN_START_BELOW_MC);
-        let fan_max_mc = base_target_mc.saturating_add(Self::FAN_MAX_ABOVE_MC);
-        let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
-        let fan_req = match temp_mc {
-            Some(temp) if temp >= fan_start_mc => {
-                let span = (fan_max_mc - fan_start_mc).max(1);
-                let permille = ((temp - fan_start_mc) * 1000 / span).clamp(1, 1000) as u32;
-                Some(permille)
-            }
-            Some(temp) if self.fans_active && temp < fan_release_mc => Some(0),
-            None if self.fans_active => Some(0),
-            _ => None,
-        };
         let max_off = (base_target_mc - target_floor_mc).max(0);
         if clamped && !self.was_clamped && self.active {
             self.target_offset_mc = (self.target_offset_mc + Self::CLAMP_STEP_MC).min(max_off);
@@ -3212,6 +3302,21 @@ impl M5ThermalState {
             self.target_offset_ns = now_ns;
         } else { self.target_offset_mc = self.target_offset_mc.min(max_off); }
         self.was_clamped = clamped;
+        let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
+        let fan_start_mc = Self::fan_start_mc(profile, target);
+        let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
+        let profile_changed = self.fans_active && self.fans_profile != Some(profile);
+        let fan_req = match temp_mc {
+            Some(temp) => match Self::fan_curve_permille(profile, target, temp) {
+                Some(permille) => Some(M5FanRequest { permille, immediate: profile_changed }),
+                None if self.fans_active && (temp < fan_release_mc || profile_changed) => {
+                    Some(M5FanRequest { permille: 0, immediate: true })
+                }
+                None => None,
+            },
+            None if self.fans_active => Some(M5FanRequest { permille: 0, immediate: true }),
+            None => None,
+        };
         if self.max_mw == 0 {
             self.active = false;
             self.prev_temp_mc = None;
@@ -3226,7 +3331,6 @@ impl M5ThermalState {
             }
             Some(temp) => {
                 let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
-                let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
                 let error_mc = i64::from(target - temp);
                 let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
                 let prop = Self::KP * error_mc / 1000;
@@ -8137,6 +8241,7 @@ impl Firmware {
         }
         if st.fans_active && shim::fans_request(core::ptr::null_mut(), 0, 0) >= 0 {
             st.fans_active = false;
+            st.fans_profile = None;
         }
         drop(st);
         let clpc = self.clpc_ctx.lock().clone();
@@ -8183,25 +8288,34 @@ impl Firmware {
         };
         let target_mc = if idle { None } else { shim::zone_passive(c"macsmc_soc_die") };
         let clpc = self.clpc_ctx.lock().clone();
-        let cap_mw = if let Some(ref clpc) = clpc {
+        let (cap_mw, profile) = if let Some(ref clpc) = clpc {
             shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
-            if target_mc.is_some() { shim::clpc_power_cap(clpc.raw()) } else { 0 }
-        } else { 0 };
+            let cap = if target_mc.is_some() { shim::clpc_power_cap(clpc.raw()) } else { 0 };
+            (cap, M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw())))
+        } else {
+            (0, M5PowerProfile::Balanced)
+        };
         let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
         let mut st = self.m5_thermal.lock();
         let (pub_budget, fan_req) = st.step(
-            target_mc, live_budget, self.spec.max_power_budget, power_mw, clamped, cap_mw, temp_mc,
-            idle, now_ns,
+            target_mc, live_budget, self.spec.max_power_budget, power_mw, clamped, cap_mw, profile,
+            temp_mc, idle, now_ns,
         );
         if let Some(budget_mw) = pub_budget { self.publish_m5_power_budget(budget_mw); }
-        if let Some(permille) = fan_req {
-            let step = if permille != 0 && st.fans_active { M5_FAN_STEP_RPM } else { 0 };
-            let ret = shim::fans_request(core::ptr::null_mut(), permille, step);
+        if let Some(req) = fan_req {
+            let step = if req.permille != 0 && req.permille < 1000 && st.fans_active
+                && !req.immediate
+            {
+                M5_FAN_STEP_RPM
+            } else { 0 };
+            let ret = shim::fans_request(core::ptr::null_mut(), req.permille, step);
             if ret >= 0 {
-                st.fans_active = permille != 0;
-            } else if permille != 0 {
+                st.fans_active = req.permille != 0;
+                st.fans_profile = st.fans_active.then_some(profile);
+            } else if req.permille != 0 {
                 let rb = shim::fans_request(core::ptr::null_mut(), 0, 0);
                 st.fans_active = rb < 0;
+                if !st.fans_active { st.fans_profile = None; }
             }
         }
         let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);

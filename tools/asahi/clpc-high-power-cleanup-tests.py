@@ -76,7 +76,7 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; enum platform_profile_option profile; };
 struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; bool max_qos_reset; unsigned max_khz, power_khz; bool all_core_held; };
 struct vote { unsigned state; };
@@ -230,6 +230,7 @@ static void reset(void) {
     c.nr_clusters = 2; c.clusters[0].max_qos.active = c.clusters[1].max_qos.active = true;
     c.ane_qos_khz = 1000; c.vote[0].state = c.vote[1].state = 3;
     c.high_power = true; c.profile = PLATFORM_PROFILE_BALANCED;
+    gpu.profile = PLATFORM_PROFILE_BALANCED;
     cancels = smc_writes = warnings = queued = qos_removed = last_delay = 0;
     detached = debug_removed = floor_restored = notifier_removed = post_unreg_cancel = false;
     node_put = freed = cleanup = false;
@@ -288,11 +289,26 @@ int main(void) {
     /* The record sequence is an eight-bit counter, including during cleanup. */
     reset(); c.high_power_sent = true; c.SEQ = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
-    /* The GPU's reference outlives the device: stop drops a held low-power cap. */
+    /* The GPU's reference outlives the device: stop drops a held low-power cap and profile. */
     reset(); c.low_power = true; gpu.cap_mw = 1250; gpu.cap_level = 6;
+    gpu.profile = PLATFORM_PROFILE_PERFORMANCE;
     stop(); assert(gpu.cap_mw == 0);
 #ifdef GPU_CAP_LEVEL
     assert(gpu.cap_level == 0);
+#endif
+#ifdef GPU_PROFILE
+    assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
+    /* Profile mirroring follows successful changes and stays balanced on SMC error. */
+    reset();
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(gpu.profile == PLATFORM_PROFILE_PERFORMANCE);
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(gpu.profile == PLATFORM_PROFILE_LOW_POWER);
+    stop(); assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
+    reset(); smc_result = -EIO;
+    assert(apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE) == -EIO);
+    assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
+    stop(); assert(gpu.profile == PLATFORM_PROFILE_BALANCED);
 #endif
 #ifdef LOW_POWER_NOTICE
     /* The Low Power notice: byte 76 in the same record, advisory, and cleared on removal. */
@@ -354,6 +370,8 @@ def main():
         defines += '\n#define SEQ high_power_seq'
     if 'apple_clpc_gpu_power_cap_level(' in source:
         defines += '\n#define GPU_CAP_LEVEL 1'
+    if 'apple_clpc_gpu_profile(' in source:
+        defines += '\n#define GPU_PROFILE 1'
     if 'Withdraw all QoS requests while policy_nb' in source:
         defines += '\n#define QOS_LOCKED_WITHDRAW 1'
     # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.

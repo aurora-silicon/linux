@@ -2351,6 +2351,59 @@ static void apple_clpc_resume_static_low_power_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_gpu_profile_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	mutex_init(&clpc->qos_lock);
+	mutex_init(&clpc->idle_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
+	spin_lock_init(&gpu->lock);
+	gpu->profile = PLATFORM_PROFILE_BALANCED;
+	INIT_LIST_HEAD(&clpc->list);
+	clpc->dev = &dev;
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->gpu = gpu;
+	clpc->stopped = true;
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
+	dev_set_drvdata(&dev, clpc);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(NULL), PLATFORM_PROFILE_BALANCED);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_LOW_POWER);
+
+	/* high_power is false so performance does not require a live SMC write here. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_PERFORMANCE);
+
+	/* Failed High Power SMC write must leave the mirrored profile unchanged. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
+	clpc->high_power = true;
+	KUNIT_EXPECT_LT(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+	clpc->high_power = false;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_PERFORMANCE);
+
+	/*
+	 * Unbind resets the mirrored profile back to balanced on the lingering handle.
+	 * apple_clpc_stop() frees clpc->covered via apple_clpc_free_clusters().
+	 */
+	apple_clpc_stop(clpc);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_profile(gpu), PLATFORM_PROFILE_BALANCED);
+}
+
 static bool apple_clpc_adapter_test_drop_buic;
 static bool apple_clpc_adapter_test_bad_pstr;
 static int apple_clpc_adapter_test_key_err;
@@ -2755,6 +2808,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_policy_lifecycle_test),
 	KUNIT_CASE(apple_clpc_float_to_mw_test),
 	KUNIT_CASE(apple_clpc_resume_static_low_power_test),
+	KUNIT_CASE(apple_clpc_gpu_profile_test),
 	KUNIT_CASE(apple_clpc_adapter_key_validation_test),
 	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
 	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
