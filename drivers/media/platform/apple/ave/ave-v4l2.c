@@ -1599,8 +1599,11 @@ err_fh:
 
 /*
  * Both video nodes (encoder and MCTF) close through here: release the m2m
- * context under vdev_lock, then cancel the context's work outside it, since
- * that work can take vdev_lock itself.
+ * context under vdev_lock (work handlers take hw_lock and must not take
+ * vdev_lock, since v4l2_m2m_ctx_release() waits on running jobs and stops
+ * streaming under vdev_lock), then drain any residual run_work tail after
+ * v4l2_m2m_job_finish() or any poll_work left active when queues were not
+ * streaming.
  */
 int ave_release(struct file *file)
 {
@@ -1867,6 +1870,7 @@ static int ave_release_test_init(struct kunit *test)
 	test->priv = t;
 	t->ave.layout = &ave_layout_9003_78_0;
 	mutex_init(&t->ave.vdev_lock);
+	mutex_init(&t->ave.hw_lock);
 	v4l2_prio_init(&t->prio);
 	t->vdev.prio = &t->prio;
 	INIT_LIST_HEAD(&t->vdev.fh_list);
@@ -1883,7 +1887,7 @@ static int ave_release_test_init(struct kunit *test)
 	return kunit_add_action_or_reset(test, ave_release_test_cleanup, t);
 }
 
-/* A late job that needs vdev_lock, like a result delivered after close. */
+/* Residual run_work tail taking hw_lock (never vdev_lock). */
 static void ave_release_test_work(struct work_struct *work)
 {
 	struct ave_ctx *ctx = container_of(work, struct ave_ctx, run_work);
@@ -1891,9 +1895,9 @@ static void ave_release_test_work(struct work_struct *work)
 
 	complete(&t->started);
 	msleep(20);
-	mutex_lock(&t->ave.vdev_lock);
+	mutex_lock(&t->ave.hw_lock);
 	t->work_ran = true;
-	mutex_unlock(&t->ave.vdev_lock);
+	mutex_unlock(&t->ave.hw_lock);
 }
 
 static struct ave_ctx *ave_release_test_open(struct kunit *test, struct file *file)
@@ -1988,9 +1992,9 @@ static void ave_release_waits_for_late_work_outside_lock_test(struct kunit *test
 	struct ave_ctx *ctx;
 
 	/*
-	 * The job is running when the file closes and will take vdev_lock.
-	 * Release must drop vdev_lock before it waits for the job, and must
-	 * not free the context before the job has finished.
+	 * Residual run_work (which takes hw_lock, never vdev_lock) is still
+	 * finishing when the file closes. Release must drop vdev_lock before
+	 * draining run_work and must not free the context before it finishes.
 	 */
 	ctx = ave_release_test_open(test, &file);
 	queue_work(t->wq, &ctx->run_work);
@@ -1998,6 +2002,7 @@ static void ave_release_waits_for_late_work_outside_lock_test(struct kunit *test
 	KUNIT_EXPECT_EQ(test, ave_release(&file), 0);
 	KUNIT_EXPECT_TRUE(test, t->work_ran);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.vdev_lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->ave.hw_lock));
 	KUNIT_EXPECT_EQ(test, ave_release_test_open_count(t), 0U);
 }
 
