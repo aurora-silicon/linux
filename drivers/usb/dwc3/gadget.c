@@ -4938,6 +4938,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 
 	init_completion(&dwc->ep0_in_setup);
 	INIT_WORK(&dwc->err_recovery_work, dwc3_err_recovery_work);
+	dwc->err_state = DWC3_ERR_NONE;
+	dwc->err_recovery_count = 0;
 	dwc->gadget_suspended = false;
 	dwc->gadget = kzalloc_obj(struct usb_gadget);
 	if (!dwc->gadget) {
@@ -5038,6 +5040,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	cancel_work_sync(&dwc->err_recovery_work);
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
+	/* Stopping the gadget can time out and queue recovery again; its IRQ is freed now. */
+	cancel_work_sync(&dwc->err_recovery_work);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,
