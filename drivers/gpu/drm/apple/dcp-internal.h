@@ -681,6 +681,12 @@ struct apple_dcp_hw_data {
 	 */
 	bool supports_interchange;
 	/*
+	 * The firmware refuses every swap whose surface is not linear, on any
+	 * firmware ABI: never advertise Interchange, see
+	 * dcp_supports_interchange().
+	 */
+	bool linear_scanout_only;
+	/*
 	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
 	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
@@ -2781,10 +2787,13 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
  * reserved capture indicator slot) over an Interchange primary surface
  * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
  * blanks most of the panel. Restrict H17P Interchange to single-surface
- * pipelines that opt in via hw.supports_interchange.
+ * pipelines that opt in via hw.supports_interchange. Profiles that set
+ * hw.linear_scanout_only never get it, whatever their firmware ABI.
  */
 static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
 {
+	if (dcp->hw.linear_scanout_only)
+		return false;
 	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
 		return true;
 	if (dcp->camera_ind.has_surf ||

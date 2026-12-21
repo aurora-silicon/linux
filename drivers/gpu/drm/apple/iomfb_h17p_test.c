@@ -355,6 +355,15 @@ static void h17p_interchange_policy_test(struct kunit *test)
 
 	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
 	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+
+	/* The T8140 external pipe runs the firmware 27 ABI but is linear-only. */
+	dcp->camera_ind.has_surf = false;
+	clear_bit(1, dcp->iomfb_surfaces);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.linear_scanout_only = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+	dcp->hw.supports_interchange = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
 }
 
 static struct kunit_case h17p_present_cases[] = {
