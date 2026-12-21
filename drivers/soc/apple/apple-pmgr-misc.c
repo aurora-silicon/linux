@@ -1662,6 +1662,26 @@ static bool apple_pmgr_update_disp(struct apple_pmgr_misc *misc, bool idle)
 
 static bool apple_pmgr_cpus_at_min_peek(const struct apple_pmgr_misc *misc);
 
+static bool apple_pmgr_rails_unconfirmed(const struct apple_pmgr_misc *misc)
+{
+	if (misc->pmp_owned)
+		return false;
+
+	return misc->fabric_now == U32_MAX ||
+	       (misc->devices[DEV_DCS].base && !misc->dcs_data &&
+		misc->dcs_now == U32_MAX) ||
+	       (misc->devices[DEV_DISP].base && misc->disp_now == U32_MAX);
+}
+
+static bool apple_pmgr_governor_can_scale(const struct apple_pmgr_misc *misc)
+{
+	if (misc->pmp_owned || !misc->voters_ok)
+		return false;
+
+	return READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
+	       misc->idle_disp_pstate;
+}
+
 static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 {
 	unsigned int idle_fab;
@@ -1675,31 +1695,28 @@ static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 	int ret;
 
 	guard(mutex)(&misc->lock);
-	if (misc->sleeping)
+	if (misc->sleeping || misc->pmp_owned)
 		return;
 	idle_fab = READ_ONCE(idle_fabric_pstate);
 	/* Leave the tiered load sampler's CPU snapshot untouched. */
-	disp_idle = misc->idle_disp_pstate && misc->voters_ok && !misc->pmp_owned &&
+	disp_idle = misc->idle_disp_pstate && misc->voters_ok &&
 		    !misc->holds && !misc->dcs_bw_active && !apple_pmgr_voters_active(misc) &&
 		    ((idle_fab || idle_dcs) ? apple_pmgr_cpus_at_min_peek(misc) :
 		     apple_pmgr_cpus_at_min());
 	low_disp = apple_pmgr_update_disp(misc, disp_idle);
 	if (!idle_fab && !idle_dcs) {
 		apple_pmgr_apply_targets(misc, active_fab, active_dcs);
-		if (!misc->pmp_owned)
-			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-		if (misc->idle_disp_pstate)
+		apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
+		if ((misc->idle_disp_pstate && misc->voters_ok) ||
+		    apple_pmgr_rails_unconfirmed(misc))
 			apple_pmgr_queue_work(misc, !low_disp, APPLE_PMGR_IDLE_POLL_MS);
-		return;
-	}
-	if (misc->pmp_owned) {
-		apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
 		return;
 	}
 	if (!misc->voters_ok) {
 		apple_pmgr_apply_targets(misc, active_fab, active_dcs);
 		apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-		apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
+		if (apple_pmgr_rails_unconfirmed(misc))
+			apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
 		return;
 	}
 
@@ -1740,7 +1757,6 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 {
 	unsigned int idle_fab;
 	unsigned int idle_dcs = misc->idle_dcs_pstate;
-	unsigned int idle_disp = misc->idle_disp_pstate;
 	u32 active_fab = misc->devices[DEV_FABRIC].active_state;
 	u32 active_dcs = misc->devices[DEV_DCS].active_state;
 	bool can_scale_fab, can_scale_dcs;
@@ -1757,7 +1773,7 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 	}
 
 	scoped_guard(mutex, &misc->lock) {
-		if (misc->sleeping)
+		if (misc->sleeping || misc->pmp_owned)
 			return;
 		idle_fab = READ_ONCE(idle_fabric_pstate);
 		can_scale_fab = idle_fab &&
@@ -1769,7 +1785,7 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 				misc->devices[DEV_DCS].base && !misc->dcs_data &&
 				(!misc->dcs_valid_states ||
 				 apple_pmgr_dcs_state_valid(misc, idle_dcs));
-		idle_ok = misc->voters_ok && !misc->pmp_owned &&
+		idle_ok = misc->voters_ok &&
 			  !misc->holds && !misc->dcs_bw_active &&
 			  !apple_pmgr_voters_active(misc) &&
 			  apple_pmgr_cpus_at_min();
@@ -1779,18 +1795,18 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 		target_dcs = low_dcs ? idle_dcs : active_dcs;
 		apple_pmgr_apply_targets(misc, target_fab, target_dcs);
 		low_disp = apple_pmgr_update_disp(misc, idle_ok);
-		if (!idle_fab && !idle_dcs && !idle_disp)
+		if (!apple_pmgr_governor_can_scale(misc) &&
+		    !apple_pmgr_rails_unconfirmed(misc))
 			return;
 		/*
 		 * Keep a non-deferrable poll while fabric or DCS is lowered so
 		 * hard voters and cross-core CPU load are raised within a
 		 * bounded window; stay deferrable when at active p-states.
 		 */
-		lowered = !misc->pmp_owned &&
-			  ((misc->fabric_now != U32_MAX &&
-			    misc->fabric_now < active_fab) ||
-			   (misc->dcs_now != U32_MAX &&
-			    misc->dcs_now < active_dcs));
+		lowered = (misc->fabric_now != U32_MAX &&
+			   misc->fabric_now < active_fab) ||
+			  (misc->dcs_now != U32_MAX &&
+			   misc->dcs_now < active_dcs);
 		apple_pmgr_queue_work(misc, !lowered && !low_disp, APPLE_PMGR_IDLE_POLL_MS);
 	}
 }
@@ -1857,7 +1873,8 @@ static int idle_fabric_pstate_set(const char *val, const struct kernel_param *kp
 		WRITE_ONCE(idle_fabric_pstate_explicit, true);
 		if (misc->sleeping)
 			return 0;
-		if (!ps && !misc->idle_dcs_pstate && !misc->idle_disp_pstate)
+		if (!apple_pmgr_governor_can_scale(misc) &&
+		    !apple_pmgr_rails_unconfirmed(misc))
 			stop_idle = true;
 		else
 			mod_delayed_work(system_freezable_power_efficient_wq,
@@ -1956,8 +1973,8 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 		scoped_guard(mutex, &misc->lock) {
 			misc->sleeping = false;
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-			if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-			    misc->idle_disp_pstate)
+			if (apple_pmgr_governor_can_scale(misc) ||
+			    apple_pmgr_rails_unconfirmed(misc))
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 &misc->idle_work, 0);
 		}
@@ -2004,11 +2021,8 @@ static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
 						  ktime_get_ns());
 		apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-		if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-		    misc->idle_disp_pstate || misc->fabric_now == U32_MAX ||
-		    (misc->devices[DEV_DCS].base && !misc->dcs_data &&
-		     misc->dcs_now == U32_MAX) ||
-		    (misc->devices[DEV_DISP].base && misc->disp_now == U32_MAX))
+		if (apple_pmgr_governor_can_scale(misc) ||
+		    apple_pmgr_rails_unconfirmed(misc))
 			mod_delayed_work(system_freezable_power_efficient_wq,
 					 &misc->idle_work, 0);
 	}
@@ -2444,8 +2458,8 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 					 misc->devices[DEV_FABRIC].active_state);
 				WRITE_ONCE(idle_fabric_pstate, 0);
 			}
-			start_idle = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-				     misc->idle_disp_pstate;
+			start_idle = apple_pmgr_governor_can_scale(misc) ||
+				     apple_pmgr_rails_unconfirmed(misc);
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
 		}
 		if (start_idle) {
