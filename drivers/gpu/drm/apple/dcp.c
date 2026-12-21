@@ -4434,6 +4434,7 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	}
 	dptx->connected = true;
 	dptx->release_timed_out = false;
+	dcp_boot_scanout_clear_unplugged(dcp);
 
 	/*
 	 * The firmware does not take HPD from the DP2HDMI converter on its
