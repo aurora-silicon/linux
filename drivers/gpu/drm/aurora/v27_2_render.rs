@@ -31,7 +31,10 @@ pub(crate) const FRAGMENT_JOB_PARAMETERS3: usize = 0x4b8;
 /// Sub-allocations inside a render command slot buffer.
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
+pub(crate) const FS_BARRIER_AT: usize = 0xf80;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+
+const _: () = assert!(FS_BARRIER_AT + OWN_BARRIER_SIZE <= abi::COMMAND_STRIDE);
 
 /// 13.5 offset of the sampler array (encoder_params), where the 27.2 +0x10 band starts.
 const FRAG_SAMPLERS13: usize = 0x8ac;
@@ -318,6 +321,7 @@ pub(crate) fn encode_own_barrier(
 }
 
 /// Encodes a parameter-buffer Rebuild (op 6) or Grow (op 5) record.
+#[inline(never)]
 pub(crate) fn encode_buffer_op(
     rec: &mut [u8],
     c: &Common,
@@ -382,6 +386,7 @@ pub(crate) fn encode_scene27(
 
 /// Encodes the 27.2 parameter-buffer info record (`abi::RENDER_INFO_BYTES`), mapping every
 /// G14G offset through `layout.info_at`.
+#[inline(never)]
 pub(crate) fn encode_pb_info(
     record: &mut [u8],
     layout: &RenderLayout,
@@ -571,6 +576,7 @@ fn write_tiling_params(cmd: &mut [u8], at: usize, t: &TilingParams) {
 /// The fragment completion stamp is the tiler's wakeup target. Command and Start record words
 /// are written at their G14G offsets and mapped through `p.layout.vertex`; a G14X command
 /// carries the register list in place of the G14G job parameters 1 and tiling parameters.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_vertex(
     cmd: &mut [u8],
@@ -984,6 +990,7 @@ struct FragmentTile {
 /// Command words are written at their 13.5 offsets, translated to the G14G 27.2 command
 /// ([`frag_at`]) and mapped through `p.layout.fragment`; a G14X command carries the register
 /// list in place of the G14G job parameters 1 and 2.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_fragment(
     cmd: &mut [u8],

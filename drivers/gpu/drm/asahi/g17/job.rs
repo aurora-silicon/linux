@@ -445,6 +445,19 @@ pub(crate) trait InlineDoorbellBackend {
     fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result;
 }
 
+/// Maximum number of consecutive ready same-slot render packets lent under
+/// one `shared.state.lock()` hold in `RtInner::drain()`.
+pub(crate) const MAX_LOAN_BATCH: usize = 4;
+
+/// Result of a non-blocking queued batch publication attempt.
+/// `count == 0` leaves every packet untouched for the single-packet path;
+/// otherwise `results[0..count]` holds the outcome of `packets[0..count]` in
+/// strict FIFO order and any remaining packets stay queued for the next turn.
+pub(crate) struct QueuedBatchOutcome {
+    pub(crate) results: [Result; MAX_LOAN_BATCH],
+    pub(crate) count: usize,
+}
+
 /// The backend retains visible packets through exact retirement or processor stop.
 /// It performs all completion signalling after releasing the device mutex.
 pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
@@ -548,6 +561,18 @@ pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
         _doorbells: &mut Self::InlineDoorbell,
         _defer_doorbell: bool,
     ) -> Option<Result> {
+        None
+    }
+    /// Non-blocking batch publication attempt for `2..=MAX_LOAN_BATCH` consecutive
+    /// ready queued packets. `None` (or `count == 0`) leaves all packets to
+    /// `try_publish_queued()` / `prepare()` / `publish()`.
+    fn try_publish_queued_batch(
+        &self,
+        _packets: &[&Arc<Packet>],
+        _doorbells: &mut Self::InlineDoorbell,
+        _drain_started: bool,
+        _has_more_after_batch: bool,
+    ) -> Option<QueuedBatchOutcome> {
         None
     }
     /// Use the low-latency FIFO `RtScheduler` instead of `drm_sched` for this backend.
@@ -936,10 +961,33 @@ impl<B: Backend> RtQueue<B> {
             }
         }
         let packet = entry.packet.clone();
-        let has_more_ready = self.active_live + 1 < self.credits
+        let mut extra: [Option<Arc<Packet>>; MAX_LOAN_BATCH - 1] =
+            [const { None }; MAX_LOAN_BATCH - 1];
+        let mut extra_len = 0usize;
+        while extra_len < MAX_LOAN_BATCH - 1
+            && self.active_live + 1 + extra_len < self.credits
+        {
+            let Some(next) = self
+                .entries
+                .get(head + 1 + extra_len)
+                .and_then(Option::as_ref)
+            else {
+                break;
+            };
+            if !next.dependencies[next.dep_index..]
+                .iter()
+                .all(|dep| fence_status(dep) != 0)
+            {
+                break;
+            }
+            extra[extra_len] = Some(next.packet.clone());
+            extra_len += 1;
+        }
+        let has_more_ready = extra_len > 0;
+        let has_more_after_batch = self.active_live + 1 + extra_len < self.credits
             && self
                 .entries
-                .get(head + 1)
+                .get(head + 1 + extra_len)
                 .and_then(Option::as_ref)
                 .is_some_and(|next| {
                     next.dependencies[next.dep_index..]
@@ -949,7 +997,10 @@ impl<B: Backend> RtQueue<B> {
         (
             DrainNext::Ready {
                 packet,
+                extra,
+                extra_len,
                 has_more_ready,
+                has_more_after_batch,
             },
             self.active_live,
             head_changed,
@@ -963,7 +1014,10 @@ enum DrainNext {
     Wait(Fence),
     Ready {
         packet: Arc<Packet>,
+        extra: [Option<Arc<Packet>>; MAX_LOAN_BATCH - 1],
+        extra_len: usize,
         has_more_ready: bool,
+        has_more_after_batch: bool,
     },
 }
 
@@ -1237,13 +1291,113 @@ impl<B: Backend> RtInner<B> {
                 }
                 DrainNext::Ready {
                     packet,
+                    extra,
+                    extra_len,
                     has_more_ready,
+                    has_more_after_batch,
                 } => {
+                    super::trace::schedule(&packet, 3, 0);
+                    if extra_len > 0 {
+                        let mut refs = [&packet; MAX_LOAN_BATCH];
+                        let mut batch_len = 1usize;
+                        for extra_pkt in extra.iter().take(extra_len) {
+                            let Some(pkt) = extra_pkt.as_ref() else {
+                                break;
+                            };
+                            refs[batch_len] = pkt;
+                            batch_len += 1;
+                        }
+                        if batch_len > 1 {
+                            if let Some(outcome) = self.backend.try_publish_queued_batch(
+                                &refs[..batch_len],
+                                doorbells.state_mut(),
+                                drain_started,
+                                has_more_after_batch,
+                            ) {
+                                let handled = outcome.count.min(batch_len);
+                                if handled > 0 {
+                                    let mut all_ok = true;
+                                    for i in 0..handled {
+                                        if i > 0 {
+                                            super::trace::schedule(refs[i], 3, 0);
+                                        }
+                                        super::trace::schedule(
+                                            refs[i],
+                                            4,
+                                            outcome.results[i]
+                                                .as_ref()
+                                                .err()
+                                                .map_or(0, |error| error.to_errno()),
+                                        );
+                                        if outcome.results[i].is_err() {
+                                            all_ok = false;
+                                        }
+                                    }
+                                    if !all_ok {
+                                        doorbells.flush_now();
+                                        drain_started = false;
+                                    } else {
+                                        drain_started = true;
+                                    }
+                                    let (
+                                        mut popped,
+                                        untracked_fences,
+                                        arm_wdog,
+                                        next_item,
+                                        live,
+                                        changed,
+                                    ) = {
+                                        let mut q = self.queue.lock();
+                                        let mut entries: [Option<RtEntry>; MAX_LOAN_BATCH] =
+                                            [const { None }; MAX_LOAN_BATCH];
+                                        let mut dropped_fences: [Option<Fence>; MAX_LOAN_BATCH] =
+                                            [const { None }; MAX_LOAN_BATCH];
+                                        let mut arm_any = false;
+                                        for i in 0..handled {
+                                            let keep_wdog = outcome.results[i].is_ok()
+                                                || refs[i].is_published();
+                                            let (p, dropped_fence, arm) = self
+                                                .pop_published_locked(
+                                                    &mut q,
+                                                    keep_wdog.then(|| {
+                                                        refs[i].completion.scheduler_fence()
+                                                    }),
+                                                );
+                                            entries[i] = p;
+                                            dropped_fences[i] = dropped_fence;
+                                            arm_any |= arm;
+                                        }
+                                        let (n, live, changed) = q.peek_next(&mut reaped, false);
+                                        (entries, dropped_fences, arm_any, n, live, changed)
+                                    };
+                                    drop(untracked_fences);
+                                    if !reaped.is_empty() {
+                                        reaped.clear();
+                                    }
+                                    if live == 0 {
+                                        self.update_wdog(sub, 0, changed);
+                                    } else if arm_wdog || changed {
+                                        // SAFETY: `sub` is live while `drain` executes.
+                                        unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+                                    }
+                                    for i in 0..handled {
+                                        if let Some(entry) = popped[i].take() {
+                                            if let Err(err) = outcome.results[i] {
+                                                entry.scheduled.set_error(err);
+                                            }
+                                            entry.scheduled.signal();
+                                        }
+                                    }
+                                    next = next_item;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // First ready packet in a drain burst rings immediately to wake
                     // firmware while the CPU encodes subsequent packets; middle
                     // ready packets defer and coalesce into the trailing ring.
                     let defer_doorbell = drain_started && has_more_ready;
-                    super::trace::schedule(&packet, 3, 0);
                     if let Some(res) = self.backend.try_publish_queued(
                         &packet,
                         doorbells.state_mut(),
@@ -1262,9 +1416,10 @@ impl<B: Backend> RtInner<B> {
                         }
                         let (entry, untracked_fence, arm_wdog, next_item, live, changed) = {
                             let mut q = self.queue.lock();
+                            let keep_wdog = res.is_ok() || packet.is_published();
                             let (popped, dropped_fence, arm) = self.pop_published_locked(
                                 &mut q,
-                                res.is_ok().then(|| packet.completion.scheduler_fence()),
+                                keep_wdog.then(|| packet.completion.scheduler_fence()),
                             );
                             let (n, live, changed) = q.peek_next(&mut reaped, false);
                             (popped, dropped_fence, arm, n, live, changed)

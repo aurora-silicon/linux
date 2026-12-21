@@ -388,6 +388,9 @@ impl<T> Tracker<T> {
     pub(crate) fn room(&self) -> bool {
         self.len < self.entries.len()
     }
+    pub(crate) fn remaining(&self) -> usize {
+        self.entries.len().saturating_sub(self.len)
+    }
     pub(crate) fn front(&self) -> Option<&T> {
         if self.len == 0 {
             None

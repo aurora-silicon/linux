@@ -21,6 +21,7 @@
 /*#define DEBUG*/
 
 #include <linux/pm_qos.h>
+#include <kunit/visibility.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -573,6 +574,7 @@ void freq_constraints_init(struct freq_constraints *qos)
 	c->notifiers = &qos->max_freq_notifiers;
 	BLOCKING_INIT_NOTIFIER_HEAD(c->notifiers);
 }
+EXPORT_SYMBOL_IF_KUNIT(freq_constraints_init);
 
 /**
  * freq_qos_read_value - Get frequency QoS constraint for a given list.

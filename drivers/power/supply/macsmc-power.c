@@ -377,6 +377,14 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	/* Check charging inhibitors */
 	ret = apple_smc_read_u64(power->smc, SMC_KEY(CHNC), &nocharge_flags);
 	if (!ret) {
+		/*
+		 * A PD contract is in place (CHCE, CHCC) but no power reaches the
+		 * charger input (CHIS 0): nothing inhibits charging, the battery
+		 * runs the system and drains. That is discharging, not an
+		 * inhibited charge, and it wins over a stale full flag too.
+		 */
+		if (nocharge_flags & CHNC_NO_CHARGER)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
 		if (nocharge_flags & CHNC_BATTERY_FULL)
 			return POWER_SUPPLY_STATUS_FULL;
 		/* BMS busy shows up as inhibit, but we treat it as charging */

@@ -250,8 +250,18 @@ void dcp_audio_unregister(void);
 
 int apple_j613_25g83_coldplug(void);
 unsigned int apple_j613_25g83_clock_hz(void);
-/* A J613, or a J615 whose boot loader carries the experimental opt-in. */
-bool apple_t8122_25g83_board(void);
+
+enum t8122_25g83_panel {
+	T8122_25G83_PANEL_13,
+	T8122_25G83_PANEL_15,
+};
+
+bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+				enum dcp_firmware_version *version);
+int apple_t8122_25g83_panel(struct device_node *np, enum t8122_25g83_panel *panel);
+bool apple_t8122_25g83_mapped(struct device_node *display, struct device_node *piodma,
+			      struct device_node *dcp);
+bool dcp_ext26_admitted(struct device_node *np);
 
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
