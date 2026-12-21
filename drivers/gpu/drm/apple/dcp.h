@@ -21,6 +21,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Of its CRTCs whose flush has not taken them (dcp_reserve_scanout()) */
+	struct list_head reservations;
 };
 
 #define to_apple_atomic_state(s) container_of(s, struct apple_atomic_state, base)
@@ -63,6 +65,9 @@ struct apple_encoder {
 
 #define to_apple_encoder(x) container_of(x, struct apple_encoder, base)
 
+/* The cursor plane's copy jobs (plane.c), flushed before an unbind. */
+struct workqueue_struct *apple_cursor_wq(void);
+
 /* The IOMFB queue's worker, of the commit tail's priority (apple_drv.c). */
 struct workqueue_struct *apple_iomfb_wq(void);
 
@@ -80,6 +85,8 @@ void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related);
 int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr);
 bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
+bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
+u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
@@ -132,7 +139,10 @@ void dcp_ext26_open_services(struct apple_dcp *dcp);
 int dcp_ext26_layout_stop(struct apple_dcp *dcp);
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout);
 void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+int dcp_reserve_scanout(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+void dcp_release_scanouts(struct drm_atomic_commit *commit);
 bool dcp_boot_surface_pending(struct platform_device *pdev);
+bool dcp_cursor_resync(struct platform_device *pdev);
 bool dcp_hdr_metadata_live(struct platform_device *pdev);
 bool dcp_edr_live(struct platform_device *pdev);
 void dcp_retain_framebuffer(struct platform_device *pdev,
@@ -192,6 +202,8 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
 void dcp_typec_attach_deferred(struct apple_dcp *dcp);
 void dcp_typec_attach_repeated(struct apple_dcp *dcp);
 bool dcp_t6030_ext_native(const struct device_node *np);
+bool dcp_ext_firmware_admitted(const struct device_node *np);
+struct device_node *dcp_ext_cpu_domain(const struct device_node *np);
 void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
@@ -216,6 +228,7 @@ int dcp_t6041_s2idle(bool start);
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_ext26_start(struct apple_dcp *dcp);
 void iomfb_shutdown(struct apple_dcp *dcp);
+void iomfb_free_shmem(struct apple_dcp *dcp);
 /* rtkit message handler for IOMFB messages */
 void iomfb_recv_msg(struct apple_dcp *dcp, u64 message);
 
@@ -237,8 +250,18 @@ void dcp_audio_unregister(void);
 
 int apple_j613_25g83_coldplug(void);
 unsigned int apple_j613_25g83_clock_hz(void);
-/* A J613, or a J615 whose boot loader carries the experimental opt-in. */
-bool apple_t8122_25g83_board(void);
+
+enum t8122_25g83_panel {
+	T8122_25G83_PANEL_13,
+	T8122_25G83_PANEL_15,
+};
+
+bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+				enum dcp_firmware_version *version);
+int apple_t8122_25g83_panel(struct device_node *np, enum t8122_25g83_panel *panel);
+bool apple_t8122_25g83_mapped(struct device_node *display, struct device_node *piodma,
+			      struct device_node *dcp);
+bool dcp_ext26_admitted(struct device_node *np);
 
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
@@ -268,6 +291,7 @@ bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 swap_id);
 int dcp_peer_stop_26_6(struct apple_dcp *dcp);
 void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
+void dcp_peer_drop(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 

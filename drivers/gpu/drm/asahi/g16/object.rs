@@ -405,10 +405,19 @@ pub(crate) struct Factory {
     compute_cmds: Arc<super::resources::ComputeCmds>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
+    compute_layout: &'static super::fw::work::compute::Layout,
+    pub(crate) supports_render_scs: bool,
     pub(crate) wide_render_scs: bool,
+    pub(crate) render_seeds: u32,
+    pub(crate) cluster_meta_size: usize,
 }
 
 impl Factory {
+    /// The compute work layout of the running firmware's ABI.
+    pub(crate) fn compute_layout(&self) -> &'static super::fw::work::compute::Layout {
+        self.compute_layout
+    }
+
     pub(crate) fn objects(&self, vm: &mmu::Vm) -> Objects {
         Objects {
             dev: self.dev.clone(),
@@ -612,13 +621,18 @@ impl Objects {
     }
 
     /// Freeze the session allocation boundary before making any private arenas.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn private_factory(
         &mut self,
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
+        compute_layout: &'static super::fw::work::compute::Layout,
+        supports_render_scs: bool,
         wide_render_scs: bool,
+        render_seeds: u32,
+        cluster_meta_size: usize,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -631,7 +645,11 @@ impl Objects {
             compute_cmds,
             render_uma_pool,
             pb_record_pool,
+            compute_layout,
+            supports_render_scs,
             wide_render_scs,
+            render_seeds,
+            cluster_meta_size,
         }
     }
 
@@ -1005,7 +1023,7 @@ impl Objects {
         let sgt = gem::held_sg_table(&backing.gem, bound)?;
         for range in sgt.iter() {
             let pa = range.dma_address();
-            let len = range.dma_len();
+            let len = u64::from(range.dma_len());
             // EPERM for a page the UAT cannot name.
             if pa == 0
                 || (pa | len) & (hw::PAGE - 1) != 0

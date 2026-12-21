@@ -25,7 +25,13 @@ header and replayed on these layouts:
   its primary on the hybrid or, with the hybrid busy, on a Type-C-only one;
 - the dock goes, another display takes the lower pipeline, the dock's first
   stream comes back on the upper one, the other display goes, and the second
-  stream is given the lower pipeline.
+  stream is given the lower pipeline;
+- a hybrid with the highest CRTC behind three Type-C-only pipelines, routes
+  following their CRTC: a dock attached under a compositor gets the layout the
+  pairing pass gives (first stream on the lowest CRTC, second on the next), and
+  the first stream still takes the hybrid when the second would be left none
+  (it is offered a single CRTC, or its others are busy) or routes do not follow;
+- a single-stream attach takes the lowest Type-C-only pipeline as before.
 
 Every assignment made is inside the connectors' masks as read at probe.
 While a connector is routed, its possible_crtcs
@@ -55,8 +61,9 @@ DRV = (ROOT / 'drivers/gpu/drm/apple/apple_drv.c').read_text()
 HEADER = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-core.h').read_text()
 NAMES = ['dcp_fabric_available', 'dcp_fabric_score', 'dcp_fabric_fits',
          'dcp_fabric_port_route', 'dcp_fabric_port_tunneled', 'dcp_fabric_lowest',
-         'dcp_fabric_second_yields', 'dcp_fabric_plan_pipeline',
-         'dcp_fabric_plan', 'dcp_fabric_tunnel_keeps_direct', 'dcp_fabric_tunnel_candidate',
+         'dcp_fabric_second_yields', 'dcp_fabric_first_yields', 'dcp_fabric_plan_pipeline',
+         'dcp_fabric_plan', 'dcp_fabric_tunnel_keeps_direct', 'dcp_fabric_first_spares',
+         'dcp_fabric_tunnel_candidate',
          'dcp_fabric_port_crtc_mask', 'dcp_fabric_routed_crtc_mask']
 MUTATIONS = {
     # The rule this replaces: one Type-C-only pipeline above the port's lowest.
@@ -77,6 +84,11 @@ MUTATIONS = {
     'plan-yields-for-good': ('port->plan->second_any = true;\n\t\t\t\tagain = true;', ';'),
     # A routed connector also offered the other Type-C pipeline, which it cannot move to.
     'routed-keeps-set': ('return BIT(index);', 'return BIT(index) | BIT(index ^ 3);'),
+    # The rule before this one: a first stream always ranks the hybrid first.
+    'first-takes-hybrid': ('!dcp_fabric_first_spares(port, pipeline, policy) &&\n\t\t    ', ''),
+    'spares-without-follow': ('if (!policy->follow)\n\t\treturn false;\n', ''),
+    'spares-ignores-busy': ('dcp_fabric_available(route->pipeline, policy))\n\t\t\treturn true;',
+                            'true)\n\t\t\treturn true;'),
 }
 
 
@@ -158,6 +170,7 @@ struct layout {
 	bool hybrid[NPIPE];		/* has a fixed (HDMI) output: not Type-C only */
 	bool no_dpin1[NPIPE];		/* its routes cannot clock DP IN 1 */
 	u32 port_pipes[NPORT];		/* pipelines (by index) a port reaches; 0: all */
+	bool follow;			/* routes follow the CRTC a modeset pairs them with */
 };
 
 struct fabric {
@@ -188,6 +201,7 @@ static void setup(struct fabric *f, const struct layout *l)
 	memset(f, 0, sizeof(*f));
 	f->pipes = l->pipes;
 	f->policy.dual_stream = true;
+	f->policy.follow = l->follow;
 	for (i = 0; i < l->pipes; i++) {
 		struct dcp_fabric_pipeline *pipe = &f->pipe[i];
 
@@ -413,6 +427,16 @@ int main(void)
 	/* Port 0 reaches the upper pipeline only. */
 	static const struct layout narrow = { .name = "other port on the upper pipeline only", .pipes = 2,
 					      .port_pipes = { BIT(1), 0 } };
+	/* A hybrid with the highest CRTC behind three Type-C-only pipelines. */
+	static const struct layout follow_last = { .name = "hybrid last, routes follow", .pipes = 4,
+						   .hybrid = { false, false, false, true },
+						   .follow = true };
+	static const struct layout nofollow_last = { .name = "hybrid last, routes pinned", .pipes = 4,
+						     .hybrid = { false, false, false, true } };
+	/* The same with one Type-C-only pipeline: the second stream has no other. */
+	static const struct layout follow_last_one = { .name = "hybrid last behind one, routes follow",
+						       .pipes = 2, .hybrid = { false, true },
+						       .follow = true };
 	struct fabric f;
 	unsigned int p;
 
@@ -487,6 +511,48 @@ int main(void)
 	CHECK(f.port[0].candidate_crtcs[1] == (BIT(2) | BIT(3)));
 	dock(&hybrid2, 0, true, false, 1, 2);
 	dock(&hybrid2, 0, false, false, 1, 2);
+
+	/*
+	 * Routes follow their CRTC, the hybrid has the highest one: a dock
+	 * attached under a compositor gets the pairing pass's layout, the one a
+	 * compositor pairing each connector with its lowest free CRTC asks for.
+	 */
+	setup(&f, &follow_last);
+	CHECK(f.port[0].candidate_crtcs[0] == (BIT(1) | BIT(2) | BIT(3) | BIT(4)));
+	CHECK(f.port[0].candidate_crtcs[1] == (BIT(1) | BIT(2) | BIT(3)));
+	for (p = 0; p < NPORT; p++) {
+		dock(&follow_last, p, false, false, 1, 2);
+		dock(&follow_last, p, false, true, 1, 2);
+		dock(&follow_last, p, true, false, 1, 2);
+		busy_then_free(&follow_last, p, 1, false);
+		busy_then_free(&follow_last, p, 1, true);
+		routed_again(&follow_last, p);
+	}
+	/* The second stream's other pipelines are busy: the first takes the hybrid. */
+	setup(&f, &follow_last);
+	f.pipe[1].owned = f.pipe[2].owned = true;
+	CHECK(tunnel(&f, 0, 0, false)->pipeline->crtc_index == 4);
+	CHECK(tunnel(&f, 0, 1, false)->pipeline->crtc_index == 1);
+	puts("ok hybrid last, routes follow: others busy: dpin0 CRTC 4, dpin1 CRTC 1");
+
+	/* Unchanged: the second stream is offered a single CRTC. */
+	setup(&f, &follow_last_one);
+	CHECK(f.port[0].candidate_crtcs[1] == BIT(1));
+	dock(&follow_last_one, 0, false, false, 2, 1);
+	dock(&follow_last_one, 0, false, true, 2, 1);
+	dock(&follow_last_one, 0, true, false, 2, 1);
+
+	/* Unchanged: routes that do not follow their CRTC keep the hybrid first. */
+	dock(&nofollow_last, 0, false, false, 4, 1);
+
+	/* Unchanged: a single-stream attach takes the lowest Type-C-only pipeline. */
+	setup(&f, &follow_last);
+	f.policy.dual_stream = false;
+	CHECK(tunnel(&f, 0, 0, false)->pipeline->crtc_index == 1);
+	setup(&f, &nofollow_last);
+	f.policy.dual_stream = false;
+	CHECK(tunnel(&f, 0, 0, false)->pipeline->crtc_index == 1);
+	puts("ok single stream: dpin0 CRTC 1 whether routes follow or not");
 
 	/* A lone Type-C-only pipeline stays the secondary's; it takes no second stream. */
 	setup(&f, &lone);

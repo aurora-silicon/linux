@@ -10,6 +10,8 @@ mod channel;
 mod cleanup;
 mod debug;
 mod driver;
+#[path = "../aurora/fw_compat.rs"]
+mod fw_compat;
 mod event;
 mod file;
 mod float;
@@ -30,6 +32,8 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_M5))]
+pub(crate) mod sksm;
 mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -48,6 +52,7 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
+mod pmgr;
 mod queue;
 mod queue_share;
 mod regs;
@@ -284,6 +289,14 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
+        },
+        g13_g14_support: i32 {
+            default: -1,
+            description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g15_plus_support: i32 {
+            default: -1,
+            description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
         },
     },
 }

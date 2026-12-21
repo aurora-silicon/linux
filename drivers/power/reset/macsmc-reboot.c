@@ -379,7 +379,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	if (!pdev->dev.of_node)
 		return -ENODEV;
 
-	reboot = devm_kzalloc(&pdev->dev, sizeof(*reboot), GFP_KERNEL);
+	reboot = devm_kzalloc_obj(&pdev->dev, *reboot);
 	if (!reboot)
 		return -ENOMEM;
 
@@ -396,8 +396,8 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 		if (IS_ERR(cell)) {
 			if (PTR_ERR(cell) == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
-			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%ld)\n",
-				 nvmem_names[i], PTR_ERR(cell));
+			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%pe)\n",
+				 nvmem_names[i], cell);
 			/* Non fatal, we'll deal with it */
 			cell = NULL;
 		}
@@ -468,6 +468,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	if (mess.valid && mess.raw_value)
 		dev_info(&pdev->dev, "Last shutdown cause (MESS): 0x%02x\n", mess.raw_value);
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 
 	return 0;

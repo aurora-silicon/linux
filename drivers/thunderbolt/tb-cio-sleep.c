@@ -129,6 +129,7 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
+	WRITE_ONCE(tcm->cio_wake_aborted, false);
 	/*
 	 * Displays do not survive the host router's power cycle: release them
 	 * now, while their owners still run, and pair them again afterwards as
@@ -211,9 +212,69 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
+ * during the same wake (including nested routers) so tb_sw_WARN() does not
+ * fire.
+ */
+static void tb_cio_mark_unplugged(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (sw->is_unplugged)
+		return;
+	sw->is_unplugged = true;
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+		else if (port->xdomain)
+			port->xdomain->is_unplugged = true;
+	}
+}
+
+/*
+ * Return the number of routers lost during replay, or a negative error if
+ * we could not check the topology. A failed local request says nothing
+ * about whether a peer is still connected.
+ */
+static int tb_cio_retire_gone(struct tb_switch *sw)
+{
+	struct tb_port *port;
+	int gone = 0;
+	u32 id;
+
+	tb_switch_for_each_port(sw, port) {
+		struct tb_switch *peer;
+		int ret;
+
+		if (!tb_port_has_remote(port))
+			continue;
+		peer = port->remote->sw;
+		if (peer->is_unplugged)
+			continue;
+
+		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
+		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
+			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
+			tb_cio_mark_unplugged(peer);
+			gone++;
+			continue;
+		}
+		if (ret)
+			return ret;
+
+		ret = tb_cio_retire_gone(peer);
+		if (ret < 0)
+			return ret;
+		gone += ret;
+	}
+	return gone;
+}
+
+/*
  * Only the host side has to come back. Routers that left or lost power during
  * the sleep are marked unplugged by the router resume, and their tunnels are
- * skipped here and retired at complete, as after a hot unplug.
+ * skipped here and retired at complete, as after a hot unplug. One that leaves
+ * between that resume and the end of the replay is no different.
  */
 static void tb_cio_test_usb3_back(struct tb *tb, struct tb_tunnel *tunnel, bool restarted);
 
@@ -224,6 +285,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 	const char *step;
 	bool restarted;
 	u64 uid = 0;
+	u32 id;
 	int ret;
 
 	lockdep_assert_held(&tb->lock);
@@ -284,6 +346,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		goto fail;
 	tb_restore_children(tb->root_switch);
 	step = "tunnel replay";
+replay:
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
 		if (tb_tunnel_is_invalid(tunnel)) {
 			tb_tunnel_info(tunnel, "lost during CIO sleep\n");
@@ -295,8 +358,15 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		/* After a refused sleep the hops left enabled are found, not written. */
 		tunnel->sleep_lost = restarted;
 		ret = tb_tunnel_wake(tunnel);
-		if (ret)
-			goto fail;
+		if (ret) {
+			/* Only a wake can lose a router, and only behind a host that answers. */
+			if (!host_pci_lost ||
+			    tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||
+			    tb_cio_retire_gone(tb->root_switch) <= 0)
+				goto fail;
+			tb_warn(tb, "CIO wake: a router left during the tunnel replay (%d)\n", ret);
+			goto replay;
+		}
 		tb_cio_test_usb3_back(tb, tunnel, restarted);	/* TEST */
 	}
 	tb_switch_enter_redrive(tb->root_switch);
@@ -524,6 +594,45 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
+/*
+ * Retire downstream routers and close the CIO sleep transaction after a failed
+ * tb_cio_wake() or controller restart so system resume can finish without
+ * panicking and the lost-link path can restart the port. When the NHI is
+ * already marked going_away (the controller did not come back), leave the
+ * control channel stopped so later teardown touches no NHI rings.
+ */
+void tb_cio_wake_abort_to_lost(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *port;
+
+	guard(mutex)(&tb->lock);
+	if (!tcm->cio_prepared)
+		return;
+	if (tcm->cio_ctl_stopped) {
+		if (!tb->nhi->going_away)
+			tb_ctl_start(tb->ctl);
+		tcm->cio_ctl_stopped = false;
+	}
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_is_null(port) && tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+	}
+	tcm->cio_router.valid = false;
+	tcm->cio_host_slept = false;
+	tcm->cio_changed = false;
+	WRITE_ONCE(tcm->cio_wake_aborted, true);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
+
+bool tb_cio_wake_aborted(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tb->cm_ops == &tb_cm_ops && READ_ONCE(tcm->cio_wake_aborted);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_aborted, "thunderbolt_apple");
+
 void tb_cio_sleep_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -538,12 +647,22 @@ void tb_cio_sleep_complete(struct tb *tb)
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
 		tb_tunnel_sleep_complete(tunnel);
 	tcm->cio_prepared = false;
+	if (tcm->cio_wake_aborted) {
+		tcm->cio_dp_released = false;
+		tcm->cio_bw_pending = 0;
+		tcm->resume_cleanup_pending = true;
+		return;
+	}
 	tcm->hotplug_active = true;
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
 		tb_restore_dp_resources(tb->root_switch);
-		tcm->dp_tunnel_pending = false;
-		tb_tunnel_dp(tb);
+		/*
+		 * Let tb_complete() or tb_cio_sleep_refused() queue DP pairing on
+		 * tb->wq after tb_resume_cleanup() and tb_scan_switch() instead of
+		 * stalling dpm_complete() on DP/USB3 bandwidth negotiation.
+		 */
+		tcm->dp_tunnel_pending = true;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (tcm->cio_bw_pending & BIT(i))
@@ -575,7 +694,10 @@ void tb_cio_sleep_refused(struct tb *tb)
 	tb_domain_unregister_unplugged_xdomains(tb);
 	guard(mutex)(&tb->lock);
 	/* Not while the connection manager stops, or before it scans at all. */
-	if (tcm->hotplug_active && !tcm->stopping)
+	if (tcm->hotplug_active && !tcm->stopping) {
 		tb_scan_switch(tb->root_switch);
+		if (tcm->dp_tunnel_pending)
+			tb_queue_dp_tunnels(tb);
+	}
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_refused, "thunderbolt_apple");

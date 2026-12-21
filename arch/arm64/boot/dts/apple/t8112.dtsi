@@ -1237,7 +1237,6 @@
 				label = "pmp-ane-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_ane_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_isp_sys: report@8 {
@@ -1276,7 +1275,6 @@
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_avd_sys: report@c {
@@ -1295,7 +1293,6 @@
 				label = "pmp-msr";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_msr>;
-				status = "disabled";
 			};
 
 			pmp_report_jpg: report@e {
@@ -1305,7 +1302,6 @@
 				label = "pmp-jpg";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_jpg>;
-				status = "disabled";
 			};
 
 			pmp_report_scodec: report@f {
@@ -1315,7 +1311,6 @@
 				label = "pmp-scodec";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_scodec>;
-				status = "disabled";
 			};
 
 			pmp_report_dispdfr: report@11 {
@@ -1663,6 +1658,14 @@
 				 */
 				apple,soc-die-keys = "Tg0f", "Tg0n", "Tg0r", "Te05",
 						     "Tp01", "Tp05", "Tp09", "Tp0D";
+				/*
+				 * SoC die limits from the ADT /arm-io/pmp/iop-pmp-nub
+				 * (live J413 and J473 ADTs): fast-die-ctrl-ts-avg-temp
+				 * is 100 C (0x640000 in Q16.16) and fast-die-ctrl-loop
+				 * targets 110 C (0x6e0000 in Q16.16).
+				 */
+				apple,soc-die-passive-millicelsius = <100000>;
+				apple,soc-die-hot-millicelsius = <110000>;
 
 				/* SoC die temperatures, first: thermal zones index them. */
 				temperature-TCMz {
@@ -1959,6 +1962,7 @@
 		 */
 		sep: sep@25e400000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x5e400000 0x0 0x6C000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";

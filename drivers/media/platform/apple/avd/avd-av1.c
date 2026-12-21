@@ -283,6 +283,10 @@ struct avd_av1_stream {
 		struct v4l2_ctrl_av1_frame frame;
 		struct v4l2_ctrl_av1_film_grain grain;
 	} params;
+
+	/* Reusable per-context copy of the tile-group control array. */
+	struct v4l2_ctrl_av1_tile_group_entry *tile_group;
+	unsigned int tile_group_cap;
 };
 
 /*
@@ -1561,19 +1565,47 @@ EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_tile_info);
  * frees the old one under the control lock, which the run does not otherwise
  * hold. Copy the entries under that lock; the run checks and uses the copy.
  */
-VISIBLE_IF_KUNIT struct v4l2_ctrl_av1_tile_group_entry *
-avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries)
+static int avd_av1_copy_tile_group_buf(struct v4l2_ctrl *ctrl,
+				       struct v4l2_ctrl_av1_tile_group_entry **buf,
+				       unsigned int *cap, unsigned int *entries)
 {
-	struct v4l2_ctrl_av1_tile_group_entry *copy;
+	unsigned int elems;
+	size_t bytes;
 
 	v4l2_ctrl_lock(ctrl);
-	*entries = ctrl->elems;
-	copy = kmemdup_array(ctrl->p_cur.p, ctrl->elems, ctrl->elem_size,
-			     GFP_KERNEL);
+	elems = ctrl->elems;
+	bytes = elems * ctrl->elem_size;
+	if (elems > *cap) {
+		struct v4l2_ctrl_av1_tile_group_entry *tmp;
+
+		tmp = krealloc_array(*buf, elems, ctrl->elem_size, GFP_KERNEL);
+		if (!tmp) {
+			v4l2_ctrl_unlock(ctrl);
+			return -ENOMEM;
+		}
+		*buf = tmp;
+		*cap = elems;
+	}
+	if (bytes)
+		memcpy(*buf, ctrl->p_cur.p, bytes);
+	*entries = elems;
 	v4l2_ctrl_unlock(ctrl);
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct v4l2_ctrl_av1_tile_group_entry *
+avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries)
+{
+	struct v4l2_ctrl_av1_tile_group_entry *copy = NULL;
+	unsigned int cap = 0;
+
+	if (avd_av1_copy_tile_group_buf(ctrl, &copy, &cap, entries))
+		return NULL;
 	return copy;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_copy_tile_group);
+#endif
 
 /*
  * Only the AV1 Main profile at 4:2:0 (8 and 10 bits) decodes. A High
@@ -1621,7 +1653,14 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
  * is upscaled to, which goes into the header as it is and divides the scale
  * factors: superres only widens the frame, from frame_width to upscaled_width
  * (AV1 7.16), and without it the two are equal (AV1 5.9.8, superres_params()).
+ *
+ * The coded format bounds the buffers, not the frames in them: AV1 codes
+ * frames down to 1x1 (frame size override, reference scaling). Frames under
+ * 16 pixels a side do not decode; 4x4, 8x8 and 16x8 hang the firmware until
+ * the frame times out and the decoder is reset. Refuse them here.
  */
+#define AVD_AV1_MIN_FRAME	16
+
 VISIBLE_IF_KUNIT int
 avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 			 u32 height)
@@ -1630,6 +1669,9 @@ avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 
 	if (frame->frame_width_minus_1 >= width ||
 	    frame->frame_height_minus_1 >= height)
+		return -EINVAL;
+	if (frame->frame_width_minus_1 + 1 < AVD_AV1_MIN_FRAME ||
+	    frame->frame_height_minus_1 + 1 < AVD_AV1_MIN_FRAME)
 		return -EINVAL;
 
 	frame_width = frame->frame_width_minus_1 + 1;
@@ -1679,6 +1721,72 @@ static int avd_av1_validate_frame(const struct v4l2_ctrl_av1_frame *frame)
 		if (lr->frame_restoration_type[i] >
 		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
 			return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * AV1 6.8.6 (valid_ref_frame_size) bounds reference scaling against the
+ * coded (pre-superres) FrameWidth and FrameHeight to [1/2, 16] on each
+ * axis. Keep the 16-bit Q14 x_scale guard as a defensive check matching
+ * set_refs()'s AV1_REF_SCALE_X encoding.
+ */
+VISIBLE_IF_KUNIT bool avd_av1_ref_scale_valid(u32 ref_w, u32 ref_h,
+					      u32 frame_w, u32 upscaled_w,
+					      u32 dst_h)
+{
+	if (!ref_w || !ref_h || !frame_w || upscaled_w < frame_w || !dst_h)
+		return false;
+
+	if (2 * (u64)frame_w < ref_w || (u64)frame_w > 16 * (u64)ref_w ||
+	    2 * (u64)dst_h < ref_h || (u64)dst_h > 16 * (u64)ref_h)
+		return false;
+
+	return ((u64)ref_w << AV1_REF_SCALE_SHIFT) + (frame_w / 2) <
+	       ((u64)frame_w << 16);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_ref_scale_valid);
+
+static int avd_av1_check_refs(struct avd_ctx *ctx,
+			      const struct avd_av1_run *run)
+{
+	const struct v4l2_ctrl_av1_frame *frame = run->frame;
+	struct avd_decoded_buffer *dst =
+		vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+	u32 frame_w = frame->frame_width_minus_1 + 1;
+	u32 dst_h = frame->frame_height_minus_1 + 1;
+
+	if (frame->frame_type == V4L2_AV1_KEY_FRAME ||
+	    frame->frame_type == V4L2_AV1_INTRA_ONLY_FRAME ||
+	    (frame->flags & V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC))
+		return 0;
+
+	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		u64 ts = avd_av1_ref_ts(frame, frame->ref_frame_idx[i]);
+		struct vb2_buffer *vb;
+		struct avd_decoded_buffer *ref;
+
+		if (ts == U64_MAX)
+			continue;
+		vb = avd_find_ref(ctx, ts);
+		if (!vb)
+			continue;
+		ref = vb2_to_avd_decoded_buf(vb);
+		/*
+		 * avd_run_preamble() already published dst with src->timestamp
+		 * before update_dec_buf_info() updates dst->av1. When
+		 * set_refs() runs, dst has the current frame's dimensions
+		 * (1:1 scale), just like a missing reference falling back to
+		 * dst.
+		 */
+		if (ref == dst)
+			continue;
+		if (!avd_av1_ref_scale_valid(ref->av1.upscaled_width,
+					     ref->av1.height + 1,
+					     frame_w, frame->upscaled_width,
+					     dst_h))
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -1748,6 +1856,10 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	if (ret)
 		return ret;
 
+	ret = avd_av1_check_refs(ctx, run);
+	if (ret)
+		return ret;
+
 	ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);
 	if (ret)
 		return ret;
@@ -1756,9 +1868,12 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 			      V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
 	if (WARN_ON(!ctrl))
 		return -EINVAL;
-	run->tile_group = avd_av1_copy_tile_group(ctrl, &run->tile_group_entries);
-	if (!run->tile_group)
-		return -ENOMEM;
+	ret = avd_av1_copy_tile_group_buf(ctrl, &av1_ctx->tile_group,
+					  &av1_ctx->tile_group_cap,
+					  &run->tile_group_entries);
+	if (ret)
+		return ret;
+	run->tile_group = av1_ctx->tile_group;
 	run->tile_rows = run->frame->tile_info.tile_rows;
 	run->tile_cols = run->frame->tile_info.tile_cols;
 	ret = avd_av1_check_tiles(ctx->dev->dev, run->tile_rows, run->tile_cols,
@@ -1781,11 +1896,9 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 /* run() has selected a free bank; retain its mappings when capacity suffices. */
 static int avd_av1_alloc_work_buf(struct avd_ctx *ctx, struct avd_buf *buf,
-				size_t size)
+				  size_t size)
 {
-	struct avd_av1_ctx *codec = ctx->priv;
-
-	if (codec->stream->nbanks > 1 && size && buf->cpu && buf->size >= size) {
+	if (size && buf->cpu && buf->size >= size) {
 		/* Preserve fresh-allocation contents, including hardware scratch. */
 		memset(buf->cpu, 0, size);
 		return 0;
@@ -2025,7 +2138,6 @@ static int avd_av1_run(struct avd_ctx *ctx)
 
 	ret = avd_submit_job(ctx);
 out:
-	kfree(run.tile_group);
 	return ret;
 }
 
@@ -2124,6 +2236,7 @@ static void avd_av1_free(struct avd_ctx *ctx, struct avd_av1_stream *av1_ctx)
 		avd_buf_free(avd, &bank->codec.bufs.saved_seg);
 		avd_buf_free(avd, &bank->codec.bufs.prev_seg);
 	}
+	kfree(av1_ctx->tile_group);
 	kfree(av1_ctx);
 }
 
@@ -2448,6 +2561,191 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_kunit_preamble_addrs);
+
+int avd_av1_kunit_preamble_ref_scale(u32 ref_w, u32 ref_h, u32 frame_w,
+				     u32 upscaled_w, u32 dst_h,
+				     enum v4l2_av1_frame_type frame_type,
+				     bool superres, u8 superres_denom,
+				     bool self_ref, bool missing_ref)
+{
+	static const struct v4l2_ctrl_config seq_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
+	};
+	static const struct v4l2_ctrl_config frame_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_FRAME,
+	};
+	static const struct v4l2_ctrl_config tile_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY,
+		.dims = { V4L2_AV1_MAX_TILE_COUNT },
+	};
+	static const struct v4l2_ctrl_config grain_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.quirks = AVD_QUIRK_LSR,
+		.capabilities = BIT(AVD_CODEC_AV1),
+	};
+	const u32 buf_w = max_t(u32, 1920, upscaled_w);
+	const u32 buf_h = max_t(u32, 1088, dst_h);
+	struct avd_av1_kunit_mem src_mem, dst_mem;
+	struct avd_decoded_buffer *dst = NULL, *ref = NULL;
+	struct v4l2_m2m_buffer *src = NULL;
+	struct v4l2_m2m_ctx *m2m = NULL;
+	struct avd_av1_stream *stream = NULL;
+	struct avd_av1_ctx *av1_ctx = NULL;
+	struct avd_dev *avd = NULL;
+	struct avd_ctx *ctx = NULL;
+	struct avd_frame *building = NULL;
+	struct avd_av1_run run = {};
+	struct v4l2_ctrl *sctrl, *fctrl, *tctrl, *gctrl;
+	struct v4l2_ctrl_av1_sequence *seq;
+	struct v4l2_ctrl_av1_frame *frame;
+	struct v4l2_ctrl_av1_tile_group_entry *tiles;
+	u8 payload[4] = {};
+	int ret;
+
+	avd = kzalloc_obj(*avd);
+	ctx = kzalloc_obj(*ctx);
+	m2m = kzalloc_obj(*m2m);
+	stream = kzalloc_obj(*stream);
+	av1_ctx = kzalloc_obj(*av1_ctx);
+	src = kzalloc_obj(*src);
+	dst = kzalloc_obj(*dst);
+	ref = kzalloc_obj(*ref);
+	building = kzalloc_obj(*building);
+	if (!avd || !ctx || !m2m || !stream || !av1_ctx || !src || !dst ||
+	    !ref || !building) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_AV1);
+	av1_ctx->stream = stream;
+	ctx->dev = avd;
+	ctx->priv = av1_ctx;
+	ctx->fh.m2m_ctx = m2m;
+	building->ctx = ctx;
+	avd->building = building;
+	ctx->coded_fmt_desc = avd_find_coded_fmt_desc(ctx,
+						      V4L2_PIX_FMT_AV1_FRAME);
+	if (!ctx->coded_fmt_desc) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ctx->coded_fmt.fmt.pix_mp.width = buf_w;
+	ctx->coded_fmt.fmt.pix_mp.height = buf_h;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = buf_w;
+	ctx->decoded_fmt.fmt.pix_mp.height = buf_h;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = buf_w;
+	ctx->image_fmt = AVD_IMG_FMT_420_8BIT;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, buf_w, buf_h);
+	ctx->fifo_size = avd_fifo_size(buf_w, buf_h);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_av1_kunit_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_av1_kunit_mem_ops;
+
+	src_mem = (struct avd_av1_kunit_mem){
+		.dma = 0x110000000ULL,
+		.vaddr = payload,
+	};
+	dst_mem = (struct avd_av1_kunit_mem){
+		.dma = 0x120000000ULL,
+		.vaddr = NULL,
+	};
+
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_mem;
+	src->vb.vb2_buf.planes[0].length = sizeof(payload);
+	src->vb.vb2_buf.planes[0].bytesused = sizeof(payload);
+	src->vb.vb2_buf.timestamp = 2000;
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_mem;
+	dst->base.vb.vb2_buf.planes[0].length = 8 * 1024 * 1024;
+
+	if (!missing_ref) {
+		ref->av1.upscaled_width = ref_w;
+		ref->av1.width = ref_w ? ref_w - 1 : 0;
+		ref->av1.height = ref_h ? ref_h - 1 : 0;
+		avd_ref_publish(ctx, ref, 1000);
+	}
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 4);
+	sctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &seq_cfg, NULL);
+	fctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &frame_cfg, NULL);
+	tctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &tile_cfg, NULL);
+	gctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &grain_cfg, NULL);
+	if (ctx->ctrl_hdl.error || !sctrl || !fctrl || !tctrl || !gctrl) {
+		ret = ctx->ctrl_hdl.error ?: -EINVAL;
+		goto out_ctrls;
+	}
+
+	seq = sctrl->p_cur.p_av1_sequence;
+	seq->bit_depth = 8;
+	seq->flags = V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X |
+		     V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y;
+
+	frame = fctrl->p_cur.p_av1_frame;
+	frame->frame_type = frame_type;
+	frame->frame_width_minus_1 = frame_w - 1;
+	frame->frame_height_minus_1 = dst_h - 1;
+	frame->upscaled_width = upscaled_w;
+	if (superres) {
+		frame->flags |= V4L2_AV1_FRAME_FLAG_USE_SUPERRES;
+		frame->superres_denom = superres_denom;
+	}
+	frame->primary_ref_frame = AV1_PRIMARY_REF_NONE;
+	frame->reference_frame_ts[0] = self_ref ? 2000 : 1000;
+	frame->tile_info.tile_cols = 1;
+	frame->tile_info.tile_rows = 1;
+	frame->tile_info.width_in_sbs_minus_1[0] = DIV_ROUND_UP(frame_w, 64) - 1;
+	frame->tile_info.height_in_sbs_minus_1[0] = DIV_ROUND_UP(dst_h, 64) - 1;
+
+	tiles = tctrl->p_cur.p_av1_tile_group_entry;
+	tiles[0].tile_offset = 0;
+	tiles[0].tile_size = sizeof(payload);
+	tiles[0].tile_row = 0;
+	tiles[0].tile_col = 0;
+
+	ret = avd_av1_run_preamble(ctx, &run);
+	kfree(run.tile_group);
+
+out_ctrls:
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+out:
+	if (building)
+		avd_frame_put_refs(building);
+	kfree(building);
+	kfree(ref);
+	kfree(dst);
+	kfree(src);
+	kfree(av1_ctx);
+	kfree(stream);
+	kfree(m2m);
+	kfree(ctx);
+	kfree(avd);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_kunit_preamble_ref_scale);
 
 static bool avd_av1_kunit_mem_is(const void *buf, u8 val, size_t len)
 {

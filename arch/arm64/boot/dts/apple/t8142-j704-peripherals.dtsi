@@ -179,67 +179,6 @@
 		#pwm-cells = <2>;
 	};
 
-	smc_mbox: mailbox@38c608000 {
-		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <3 0x8c608000 0 0x4000>;
-		interrupts = <AIC_IRQ 633 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 634 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 635 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 636 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
-	smc: smc@38c600000 {
-		compatible = "apple,t8142-smc", "apple,t8103-smc";
-		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
-		reg-names = "smc", "sram";
-		mboxes = <&smc_mbox>;
-		/*
-		 * Told of a deep sleep after the other coprocessors stopped: ANS
-		 * fails its IDLE handshake when the SMC hears first.
-		 */
-		apple,sleep-late-notice;
-
-		smc_hwmon: hwmon {
-			compatible = "apple,smc-hwmon";
-		};
-
-		smc_gpio: gpio {
-			compatible = "apple,smc-gpio";
-			gpio-controller;
-			#gpio-cells = <2>;
-		};
-
-		smc_gpio_low: gpio-low {
-			compatible = "apple,smc-low-gpio";
-			gpio-controller;
-			#gpio-cells = <2>;
-			apple,output-templates = <0xe 0x00800000>;
-		};
-	};
-
-	mtp: mtp@394600000 {
-		compatible = "apple,t8142-mtp", "apple,t8142-rtk-helper-asc4",
-			     "apple,mtp", "apple,rtk-helper-asc4";
-		/* The second region is firmware SRAM, not the ASC control window. */
-		reg = <3 0x94600000 0 0x4000>, <3 0x94c00000 0 0x100000>;
-		reg-names = "asc", "sram";
-		mboxes = <&mtp_mbox>;
-		iommus = <&mtp_dart 0>;
-	};
-
-	mtp_mbox: mailbox@394608000 {
-		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <3 0x94608000 0 0x4000>;
-		interrupts = <AIC_IRQ 1299 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1300 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1301 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1302 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
 	mtp_dockchannel: fifo@394b14000 {
 		compatible = "apple,t8142-dockchannel", "apple,dockchannel";
 		reg = <3 0x94b14000 0 0x1000>;
@@ -277,13 +216,7 @@
 				apple,power-method = <2>;
 				/* Touch states verified from J704 hid-recorder traces (#4850). */
 				apple,touch-states;
-				/*
-				 * Hand classes (6, 7, 8, 12) past 11 mm on two reports, any
-				 * contact past 22 mm at once: J704 fingers peak at 1033 (one
-				 * class-12 report at 950), flat thumbs peak at 1684 (class 1),
-				 * and resting palms report classes 6/7/12 at 828-2896.
-				 */
-				apple,palm-tool-area = <1100 2200>;
+				apple,tool-resolution = <100>;
 			};
 
 			/* Layout is filled by the loader using this machine's own data. */

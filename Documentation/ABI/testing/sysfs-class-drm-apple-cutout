@@ -193,6 +193,7 @@ Description:
 			dot     - solid/split dot
 			outline - cutout outline (notch U or PROLED pill)
 			bar     - top-edge bar (basic panel or cropped mode)
+			custom  - kernel-validated custom sprite (/dev/capture-privacy)
 
 		Every transition that changes state, rectangle or style calls
 		sysfs_notify() on this attribute (waking poll/epoll on

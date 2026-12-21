@@ -378,8 +378,10 @@ struct avd_job {
 	enum avd_codec codec;
 	/* index of the segment being written */
 	size_t num;
-	/* segments allocated */
+	/* active segments limit for the current job; 0 when idle */
 	size_t max;
+	/* allocated capacity of segments */
+	size_t cap;
 	/* an instruction did not fit; the job must not be submitted */
 	bool overflow;
 	struct avd_segment *segments;
@@ -433,6 +435,10 @@ struct avd_ctx {
 	wait_queue_head_t ref_wait;
 	/* Published CAPTURE pictures, under ref_lock */
 	struct list_head refs;
+
+	/* Per-stream DMA-BUF write fence timeline, serialized by queue_mutex. */
+	u64 fence_context;
+	u64 fence_seqno;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
@@ -481,11 +487,18 @@ struct v4l2_ctrl_av1_tile_group_entry *
 avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries);
 int avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame,
 			     u32 width, u32 height);
+bool avd_av1_ref_scale_valid(u32 ref_w, u32 ref_h, u32 frame_w,
+			     u32 upscaled_w, u32 dst_h);
 int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
 int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
 				 dma_addr_t *color);
+int avd_av1_kunit_preamble_ref_scale(u32 ref_w, u32 ref_h, u32 frame_w,
+				     u32 upscaled_w, u32 dst_h,
+				     enum v4l2_av1_frame_type frame_type,
+				     bool superres, u8 superres_denom,
+				     bool self_ref, bool missing_ref);
 struct avd_av1_kunit_state_result {
 	bool dst_cap_untouched;
 	bool probs_out_off_capture;
@@ -515,6 +528,18 @@ int avd_h264_validate_sps_ctrl(struct avd_ctx *ctx,
 int avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_hevc_sps *sps);
 size_t avd_h264_start_slices(const struct v4l2_ctrl_h264_sps *sps);
+struct avd_h264_kunit_bank_result {
+	bool pick_clears_old_dst;
+	bool done_preserves_live_bank;
+	bool done_clears_idle_stale;
+	bool done_retires_owner;
+	bool abort_checks_owner;
+	bool run_frame_clears_held_dst;
+	bool stop_clears_cap_banks;
+};
+
+int avd_h264_kunit_bank_ownership(struct device *dev,
+				  struct avd_h264_kunit_bank_result *res);
 int avd_try_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_s_capture_fmt(struct file *file, void *priv, struct v4l2_format *f);
 int avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame);
@@ -619,5 +644,21 @@ void t8112_configure_stream(struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
 void t8122_configure_stream (struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
+
+static inline enum avd_image_fmt
+avd_sps_image_fmt(u8 bit_depth_luma_minus8, u8 chroma_format_idc)
+{
+	if (bit_depth_luma_minus8 == 0) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_8BIT;
+		return AVD_IMG_FMT_420_8BIT;
+	} else if (bit_depth_luma_minus8 == 2) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_10BIT;
+		return AVD_IMG_FMT_420_10BIT;
+	}
+
+	return AVD_IMG_FMT_ANY;
+}
 
 #endif /* AVD_H_ */

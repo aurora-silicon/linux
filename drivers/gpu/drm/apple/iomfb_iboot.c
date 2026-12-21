@@ -13,6 +13,7 @@
  * the order the bootloader brings the display up.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/aperture.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -29,7 +30,9 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/chosen.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -207,21 +210,31 @@ static int dcp_iboot_check_wake(struct apple_dcp *dcp)
 	struct resource *res;
 	void __iomem *psd, *coproc;
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
-	if (!res)
-		return -EINVAL;
-	psd = devm_ioremap(dcp->dev, res->start, resource_size(res));
-	if (!psd)
-		return -ENOMEM;
+	psd = dcp->iboot ? dcp->iboot->coproc_psd : NULL;
+	if (!psd) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
+		if (!res)
+			return -EINVAL;
+		psd = devm_ioremap(dcp->dev, res->start, resource_size(res));
+		if (!psd)
+			return -ENOMEM;
+		if (dcp->iboot)
+			dcp->iboot->coproc_psd = psd;
+	}
 	/* A read from the coprocessor while gated hangs the machine. */
 	if (readl(psd + 0x80) & 7)
 		return -ENODEV;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
-	if (!res)
-		return -EINVAL;
-	coproc = devm_ioremap(dcp->dev, res->start, resource_size(res));
-	if (!coproc)
-		return -ENOMEM;
+	coproc = dcp->iboot ? dcp->iboot->coproc : NULL;
+	if (!coproc) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
+		if (!res)
+			return -EINVAL;
+		coproc = devm_ioremap(dcp->dev, res->start, resource_size(res));
+		if (!coproc)
+			return -ENOMEM;
+		if (dcp->iboot)
+			dcp->iboot->coproc = coproc;
+	}
 	dev_info(dcp->dev, "firmware handoff: CPU control %#x status %#x\n",
 		 readl(coproc + DCP_IBOOT_CPU_CONTROL),
 		 readl(coproc + DCP_IBOOT_CPU_STATUS));
@@ -534,9 +547,11 @@ static void dcp_iboot_av_work(struct work_struct *work)
 static void dcp_iboot_dpav_init(struct apple_epic_service *service,
 				const char *name, const char *class, s64 unit)
 {
-	struct dcp_iboot *ib = READ_ONCE(service->ep->dcp->iboot);
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
 
-	if (ib && name && strstr(name, "dcpav-video-interface"))
+	if (ib && !READ_ONCE(dcp->quiescing) && name &&
+	    strstr(name, "dcpav-video-interface"))
 		dcp_iboot_av_started(ib);
 }
 
@@ -621,10 +636,10 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	struct apple_dcp *dcp = ib->dcp;
 
 	WRITE_ONCE(ib->ready, false);
+	cancel_delayed_work_sync(&ib->av_work);
 	dcp_hdcp_quiesce(dcp);
 	dcp_hdcp_fini(dcp);
 	WRITE_ONCE(dcp->quiescing, true);
-	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
@@ -632,9 +647,73 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
+	disable_delayed_work_sync(&ib->av_work);
 	if (!IS_ERR_OR_NULL(dcp->rtk))
 		apple_rtkit_free_retaining_buffers(dcp->rtk);
 	WRITE_ONCE(dcp->rtk, NULL);
+}
+
+static bool dcp_iboot_dma_driver_enabled(struct device_node *dma)
+{
+	if (of_device_is_compatible(dma, "apple,t8152-display-admac") ||
+	    of_device_is_compatible(dma, "apple,t6050-display-admac") ||
+	    of_device_is_compatible(dma, "apple,admac"))
+		return IS_ENABLED(CONFIG_APPLE_ADMAC);
+	if (of_device_is_compatible(dma, "apple,sio"))
+		return IS_ENABLED(CONFIG_APPLE_SIO);
+	return true;
+}
+
+/*
+ * Defer probe until every available apple,dpaudio DMA controller connected to
+ * @dcp has bound. While an enabled ADMAC consumer remains unbound, its
+ * runtime-PM device link holds the isochronous DART supplier in RPM_ACTIVE,
+ * causing dcp_iboot_wait_audio_dma_idle() to time out with -EBUSY after the
+ * irreversible iBoot RTKit session has already been retained until reboot.
+ */
+static int dcp_iboot_check_audio_dma_ready(struct apple_dcp *dcp)
+{
+	struct device_node *ep, *audio, *dma;
+	struct platform_device *pdev;
+	bool ready;
+
+	if (!dcp || !dcp->dev || !dcp->dev->of_node)
+		return 0;
+
+	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
+		audio = of_graph_get_remote_port_parent(ep);
+		if (!audio)
+			continue;
+		dma = (of_device_is_available(audio) &&
+		       of_device_is_compatible(audio, "apple,dpaudio")) ?
+		      of_parse_phandle(audio, "dmas", 0) : NULL;
+		of_node_put(audio);
+		if (!dma)
+			continue;
+		if (!of_device_is_available(dma) ||
+		    !dcp_iboot_dma_driver_enabled(dma)) {
+			of_node_put(dma);
+			continue;
+		}
+
+		pdev = of_find_device_by_node(dma);
+		ready = pdev && device_is_bound(&pdev->dev);
+		if (pdev)
+			put_device(&pdev->dev);
+		if (!ready) {
+			int ret;
+
+			ret = dev_err_probe(dcp->dev, -EPROBE_DEFER,
+					    "waiting for DP audio DMA controller %pOF\n",
+					    dma);
+			of_node_put(dma);
+			of_node_put(ep);
+			return ret;
+		}
+		of_node_put(dma);
+	}
+
+	return 0;
 }
 
 /*
@@ -735,6 +814,15 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	ret = ibootep_set_power(dcp, false);
 	if (ret)
 		return dev_err_probe(dev, ret, "display power off failed\n");
+	/*
+	 * Attach the scanout DART only after the display pipe is powered off:
+	 * when the bootloader left an external display lit across U-Boot/GRUB
+	 * on an unlocked disp0 DART, attaching earlier drops its framebuffer
+	 * mapping while the pipe is still scanning out (IOMFB axi_rd_err).
+	 */
+	ret = dcp_iboot_scanout_init(ib);
+	if (ret)
+		return dev_err_probe(dev, ret, "no scanout DART stream\n");
 	ret = dcp_iboot_start_ep(dcp, DPTX_CONTROLLER_ENDPOINT,
 				 &dcp->dptx_controller_ep, &dcp_iboot_dpav_ops, 4);
 	if (ret)
@@ -836,12 +924,90 @@ register_kms:
 	if (ret)
 		return ret;
 	WRITE_ONCE(ib->ready, true);
-	if (disp->hpd_gpio || disp->usbc)
+	if (disp->hpd_gpio || disp->usbc || disp->hdmi)
 		drmm_kms_helper_poll_init(&ib->drm);
 	if (disp->usbc)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
 				   msecs_to_jiffies(250));
 	drm_client_setup(&ib->drm, NULL);
+	return 0;
+}
+
+/*
+ * A main DCP that iBoot left running without a display cannot power one, so
+ * the DCPEXTs own all outputs. Keep it bound without a DRM device and adopt
+ * its live RTKit session so deep sleep can stop it and drop its PSD votes.
+ */
+static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
+{
+	struct device *dev = dcp->dev;
+	struct platform_device *pdev = to_platform_device(dev);
+	struct dcp_iboot *ib;
+	struct resource *res;
+	struct apple_rtkit *rtk;
+	u32 live = 0;
+	int ret;
+
+	dcp_iboot_drop_boot_fbs();
+	ret = of_property_read_u32(dev->of_node, "apple,afk-active-endpoints", &live);
+	if (ret || (live & ~GENMASK(15, 0)))
+		live = 0;
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	if (ret)
+		return ret;
+
+	ib = devm_kzalloc(dev, sizeof(*ib), GFP_KERNEL);
+	if (!ib)
+		return -ENOMEM;
+	ib->dcp = dcp;
+	ib->dormant = true;
+	dcp->afk_live_endpoints = live;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
+	if (res)
+		ib->coproc = devm_ioremap(dev, res->start, resource_size(res));
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
+	if (res)
+		ib->coproc_psd = devm_ioremap(dev, res->start, resource_size(res));
+
+	if (!ib->coproc ||
+	    (ib->coproc_psd && (readl(ib->coproc_psd + 0x80) & 7)) ||
+	    !(readl(ib->coproc + DCP_IBOOT_CPU_CONTROL) & DCP_IBOOT_CPU_CONTROL_RUN)) {
+		ib->s2r_stopped = true;
+		WRITE_ONCE(dcp->iboot, ib);
+		dev_info(dev, "no display from the bootloader: main DCP already stopped\n");
+		return 0;
+	}
+
+	WRITE_ONCE(dcp->iboot, ib);
+	rtk = apple_rtkit_init_adopted(dev, dcp, NULL, 0, &dcp_iboot_rtkit_ops);
+	if (IS_ERR(rtk))
+		return dev_err_probe(dev, PTR_ERR(rtk),
+				     "cannot adopt dormant main DCP\n");
+	dcp->rtk = rtk;
+	ret = apple_rtkit_adopt_running(rtk);
+	if (ret) {
+		apple_rtkit_free_retaining_buffers(rtk);
+		dcp->rtk = NULL;
+		return dev_err_probe(dev, ret, "cannot adopt running main DCP\n");
+	}
+	if (dcp_retain_live_session(dcp)) {
+		dev_warn(dev, "live session not recorded; its DMA stays allocated\n");
+		WRITE_ONCE(dcp->retain_dma, true);
+	}
+	/*
+	 * Power off the unused main display pipe so firmware drops its
+	 * coprocessor-owned PSD votes (0x74..0x80) before deep sleep.
+	 */
+	ret = dcp_iboot_wait_audio_dma_idle(dcp);
+	if (!ret)
+		ret = dcp_iboot_start_iboot(dcp);
+	if (!ret)
+		ret = ibootep_set_power(dcp, false);
+	if (ret)
+		dev_warn(dev, "dormant main DCP power off failed: %d\n", ret);
+	else
+		dev_info(dev, "no display from the bootloader: main DCP dormant and powered off, the DCPEXTs drive the outputs\n");
 	return 0;
 }
 
@@ -873,6 +1039,10 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		return -ENODEV;
 	}
 
+	ret = dcp_iboot_check_audio_dma_ready(dcp);
+	if (ret)
+		return ret;
+
 	/*
 	 * A main DCP that the bootloader left without a display cannot power
 	 * one: its SET_POWER never completes, on HDMI or USB-C. It has one
@@ -883,11 +1053,8 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	 */
 	of_property_read_u32(dev->of_node, "apple,dp-source", &dp_source);
 	main_dcp = dev->of_node != hdmi_np && !dp_source;
-	if (main_dcp && source != 0 && boot_link == 0) {
-		dcp_iboot_drop_boot_fbs();
-		dev_info(dev, "no display from the bootloader: main DCP off, the DCPEXTs drive the outputs\n");
-		return -ENODEV;
-	}
+	if (main_dcp && source != 0 && boot_link == 0)
+		return dcp_iboot_probe_dormant(dcp);
 
 	/*
 	 * The bootloader's AFK endpoint hand-off: without it there is no
@@ -919,10 +1086,6 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	mutex_init(&ib->lock);
 	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
 
-	ret = dcp_iboot_scanout_init(ib);
-	if (ret)
-		return dev_err_probe(dev, ret, "no scanout DART stream\n");
-
 	disp->hdmi = source >= 0 && source == disp->dp_source;
 	if (disp->hdmi && dev->of_node != hdmi_np)
 		dev_info(dev, "HDMI from the main DCP (no USB-C display at boot)\n");
@@ -944,6 +1107,23 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		ret = t8152_hdmi_port_init(disp, hdmi_np);
 		if (ret)
 			return dev_err_probe(dev, ret, "no shared HDMI port\n");
+	}
+
+	/*
+	 * Map the coprocessor control and PSD windows without reading them:
+	 * deep sleep needs CPU_CONTROL and a PSD power check even when the
+	 * node has no apple,rtkit-wake.
+	 */
+	{
+		struct platform_device *pdev = to_platform_device(dev);
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
+		if (res)
+			ib->coproc = devm_ioremap(dev, res->start, resource_size(res));
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
+		if (res)
+			ib->coproc_psd = devm_ioremap(dev, res->start, resource_size(res));
 	}
 
 	WRITE_ONCE(dcp->t8152, disp);
@@ -990,6 +1170,14 @@ void dcp_iboot_remove(struct apple_dcp *dcp)
 
 	if (!ib)
 		return;
+	if (ib->dormant) {
+		WRITE_ONCE(dcp->quiescing, true);
+		afk_quiesce(dcp->ibootep);
+		if (!IS_ERR_OR_NULL(dcp->rtk))
+			apple_rtkit_free_retaining_buffers(dcp->rtk);
+		WRITE_ONCE(dcp->rtk, NULL);
+		return;
+	}
 	registered = READ_ONCE(ib->ready);
 	if (ib->drm.mode_config.poll_enabled)
 		drm_kms_helper_poll_disable(&ib->drm);
@@ -1001,3 +1189,524 @@ void dcp_iboot_remove(struct apple_dcp *dcp)
 		drm_atomic_helper_shutdown(&ib->drm);
 	}
 }
+
+static void dcp_iboot_darts_dark(struct dcp_iboot *ib, bool dark)
+{
+	struct device_node *scanout_np __free(device_node) =
+		ib->scanout ? NULL : of_get_child_by_name(ib->dcp->dev->of_node, "scanout");
+	struct device_node *nodes[2] = {
+		ib->dcp->dev->of_node,
+		ib->scanout ? ib->scanout->dev.of_node : scanout_np,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		struct device_node *dart_np;
+		struct platform_device *pdev;
+
+		if (!nodes[i])
+			continue;
+		dart_np = of_parse_phandle(nodes[i], "iommus", 0);
+		if (!dart_np)
+			continue;
+		pdev = of_find_device_by_node(dart_np);
+		of_node_put(dart_np);
+		if (pdev) {
+			apple_dart_power_dark(&pdev->dev, dark);
+			put_device(&pdev->dev);
+		}
+	}
+}
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#define IBOOT_S2R_TESTABLE
+#else
+#define IBOOT_S2R_TESTABLE static
+#endif
+
+IBOOT_S2R_TESTABLE bool dcp_iboot_s2r_suspend_via_firmware(void)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_suspend_via_firmware);
+#endif
+	return pm_suspend_via_firmware();
+}
+
+IBOOT_S2R_TESTABLE bool dcp_iboot_s2r_resume_via_firmware(void)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_resume_via_firmware);
+#endif
+	return pm_resume_via_firmware();
+}
+
+IBOOT_S2R_TESTABLE int dcp_iboot_s2r_audio_idle(struct apple_dcp *dcp)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_audio_idle, dcp);
+#endif
+	return dcp_iboot_wait_audio_dma_idle(dcp);
+}
+
+IBOOT_S2R_TESTABLE int dcp_iboot_s2r_dptx_disconnect(struct t8152_display *disp)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_dptx_disconnect, disp);
+#endif
+	return t8152_dptx_disconnect(disp, 0);
+}
+
+IBOOT_S2R_TESTABLE int dcp_iboot_s2r_set_power(struct apple_dcp *dcp, bool on)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_set_power, dcp, on);
+#endif
+	return ibootep_set_power(dcp, on);
+}
+
+IBOOT_S2R_TESTABLE void dcp_iboot_s2r_rtkit_quiesce(struct apple_rtkit *rtk)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_rtkit_quiesce, rtk);
+#endif
+	usleep_range(15000, 20000);
+	apple_rtkit_poll(rtk);
+	apple_rtkit_flush_rx(rtk);
+}
+
+IBOOT_S2R_TESTABLE void dcp_iboot_s2r_darts_dark(struct dcp_iboot *ib, bool dark)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_darts_dark, ib, dark);
+#endif
+	dcp_iboot_darts_dark(ib, dark);
+}
+
+IBOOT_S2R_TESTABLE int dcp_iboot_s2r_rtkit_stop(struct apple_rtkit *rtk,
+						void __iomem *ctrl)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_rtkit_stop, rtk, ctrl);
+#endif
+	return apple_rtkit_sleep_stop(rtk, ctrl);
+}
+
+IBOOT_S2R_TESTABLE int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk,
+						  void __iomem *ctrl)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2r_rtkit_return, rtk, ctrl);
+#endif
+	return apple_rtkit_sleep_return(rtk, ctrl);
+}
+
+int dcp_iboot_suspend(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = dcp->iboot;
+	struct t8152_display *disp;
+	void __iomem *ctrl;
+	int ret;
+
+	if (ib && ib->dormant) {
+		if (!dcp_iboot_s2r_suspend_via_firmware())
+			return 0;
+		if (ib->s2r_stopped) {
+			if (!ib->coproc_psd || !ib->coproc || IS_ERR_OR_NULL(dcp->rtk))
+				return 0;
+			if (readl(ib->coproc_psd + 0x80) & 7)
+				return 0;
+			if (!(readl(ib->coproc + DCP_IBOOT_CPU_CONTROL) &
+			      DCP_IBOOT_CPU_CONTROL_RUN))
+				return 0;
+			/*
+			 * Cycle 1 stopped RTKit and detached its mailbox. If
+			 * firmware restarted the dormant DCP on wake, re-attach
+			 * and boot RTKit before sending a new sleep_stop().
+			 */
+			dcp_iboot_darts_dark(ib, false);
+			ret = apple_rtkit_warm_restart(dcp->rtk);
+			if (!ret)
+				ret = apple_rtkit_mbox_restore(dcp->rtk);
+			if (!ret)
+				ret = apple_rtkit_boot(dcp->rtk);
+			if (ret) {
+				dev_warn(dcp->dev,
+					 "dormant iBoot DCP S2R: mailbox restart failed (%d)\n",
+					 ret);
+				apple_rtkit_mailbox_off(dcp->rtk);
+				dcp_iboot_darts_dark(ib, true);
+				return ret;
+			}
+			ib->s2r_stopped = false;
+		}
+		if (!ib->coproc || IS_ERR_OR_NULL(dcp->rtk)) {
+			dcp->sleep_fw_runs = true;
+			return 0;
+		}
+		ret = dcp_iboot_wait_audio_dma_idle(dcp);
+		if (ret) {
+			dev_warn(dcp->dev, "dormant iBoot DCP S2R: audio DMA busy (%d)\n", ret);
+			return ret;
+		}
+		apple_rtkit_poll(dcp->rtk);
+		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_iboot_darts_dark(ib, true);
+		ctrl = ib->coproc + DCP_IBOOT_CPU_CONTROL;
+		ret = apple_rtkit_sleep_stop(dcp->rtk, ctrl);
+		dev_info(dcp->dev, "dormant iBoot DCP S2R stop: ret=%d\n", ret);
+		if (ret) {
+			apple_rtkit_sleep_return(dcp->rtk, ctrl);
+			dcp_iboot_darts_dark(ib, false);
+			return ret > 0 ? -EBUSY : ret;
+		}
+		ib->s2r_stopped = true;
+		return 0;
+	}
+
+	if (!dcp_iboot_s2r_suspend_via_firmware() || !ib || !ib->coproc ||
+	    IS_ERR_OR_NULL(dcp->rtk)) {
+		dcp->sleep_fw_runs = true;
+		return 0;
+	}
+
+	if (ib->s2r_stopped)
+		return 0;
+
+	disp = &ib->disp;
+	if (ib->drm.mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(&ib->drm);
+	cancel_delayed_work_sync(&ib->av_work);
+	ib->s2r_was_ready = READ_ONCE(ib->ready);
+	dcp_iboot_kms_stop(ib);
+
+	ret = dcp_iboot_s2r_audio_idle(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "iBoot DCP S2R: audio DMA busy (%d)\n", ret);
+		goto err_poll;
+	}
+
+	mutex_lock(&ib->lock);
+	if (disp->hpd) {
+		ret = dcp_iboot_s2r_dptx_disconnect(disp);
+		if (ret)
+			dev_warn(dcp->dev, "iBoot DCP S2R: DPTX disconnect failed: %d\n", ret);
+		else
+			disp->hpd = 0;
+	}
+	if (ib->powered) {
+		ret = dcp_iboot_s2r_set_power(dcp, false);
+		if (ret)
+			dev_warn(dcp->dev, "iBoot DCP S2R: set_power(0) failed: %d\n", ret);
+		else
+			ib->powered = false;
+	}
+	ib->mode_set = false;
+	if (disp->phy && disp->phy->deactivate)
+		disp->phy->deactivate(disp);
+	/*
+	 * Link teardown has run; mark inherited HDMI for explicit recovery even
+	 * if DPTX disconnect failed partway (e.g., release succeeded, HPD-low
+	 * failed) so neither refused stop nor resume treats stale modes as live.
+	 */
+	if (disp->hdmi) {
+		ib->hdmi_link_needs_recovery = true;
+		ib->hdmi_reprobe_count = 0;
+		ib->nr_tmodes = 0;
+		ib->nr_cmodes = 0;
+	}
+	mutex_unlock(&ib->lock);
+
+	dcp_iboot_s2r_rtkit_quiesce(dcp->rtk);
+
+	/* Mark display DARTs dark while the coprocessor still holds power. */
+	dcp_iboot_s2r_darts_dark(ib, true);
+
+	ctrl = ib->coproc + DCP_IBOOT_CPU_CONTROL;
+	ret = dcp_iboot_s2r_rtkit_stop(dcp->rtk, ctrl);
+	dev_info(dcp->dev, "iBoot DCP S2R stop: ret=%d\n", ret);
+	if (ret) {
+		dcp_iboot_s2r_rtkit_return(dcp->rtk, ctrl);
+		dcp_iboot_s2r_darts_dark(ib, false);
+		if (ret > 0)
+			ret = -EBUSY;
+		goto err_poll;
+	}
+
+	cancel_delayed_work_sync(&ib->av_work);
+	ib->s2r_stopped = true;
+	return 0;
+
+err_poll:
+	if (ib->s2r_was_ready) {
+		WRITE_ONCE(ib->ready, true);
+		if (ib->disp.usbc || ib->disp.hdmi)
+			dcp_iboot_hpd_event(ib);
+	}
+	if (ib->drm.mode_config.poll_enabled)
+		drm_kms_helper_poll_enable(&ib->drm);
+	return ret;
+}
+
+int dcp_iboot_resume(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = dcp->iboot;
+	int ret;
+
+	if (!ib || !ib->s2r_stopped)
+		return 0;
+
+	if (ib->dormant) {
+		if (!pm_resume_via_firmware() || !ib->coproc_psd ||
+		    !ib->coproc || IS_ERR_OR_NULL(dcp->rtk))
+			return 0;
+		if ((readl(ib->coproc_psd + 0x80) & 7) ||
+		    !(readl(ib->coproc + DCP_IBOOT_CPU_CONTROL) &
+		      DCP_IBOOT_CPU_CONTROL_RUN))
+			return 0;
+		dcp_iboot_darts_dark(ib, false);
+		ret = apple_rtkit_sleep_return(dcp->rtk,
+					       ib->coproc + DCP_IBOOT_CPU_CONTROL);
+		dev_info(dcp->dev, "dormant iBoot DCP S2R resume: ret=%d\n", ret);
+		if (!ret)
+			ib->s2r_stopped = false;
+		else
+			dcp_iboot_darts_dark(ib, true);
+		return 0;
+	}
+
+	if (dcp_iboot_s2r_resume_via_firmware() && ib->coproc_psd) {
+		u32 psd = readl(ib->coproc_psd + 0x80);
+
+		if (psd & 7) {
+			dev_warn(dcp->dev, "iBoot DCP S2R resume: coproc PSD gated (%#x); keeping stopped\n",
+				 psd);
+			return 0;
+		}
+	}
+
+	if (dcp_iboot_s2r_resume_via_firmware()) {
+		dcp_iboot_s2r_darts_dark(ib, false);
+		t8152_hdmi_port_reset(&ib->disp);
+	}
+	ret = dcp_iboot_s2r_rtkit_return(dcp->rtk,
+					 ib->coproc + DCP_IBOOT_CPU_CONTROL);
+	dev_info(dcp->dev, "iBoot DCP S2R resume: ret=%d\n", ret);
+	if (!ret) {
+		ib->s2r_stopped = false;
+		if (ib->s2r_was_ready) {
+			WRITE_ONCE(ib->ready, true);
+			if (ib->disp.usbc || ib->disp.hdmi)
+				dcp_iboot_hpd_event(ib);
+		}
+		if (ib->drm.mode_config.poll_enabled)
+			drm_kms_helper_poll_enable(&ib->drm);
+	} else if (dcp_iboot_s2r_resume_via_firmware()) {
+		dcp_iboot_s2r_darts_dark(ib, true);
+	}
+	return 0;
+}
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct iomfb_iboot_detach_race {
+	struct work_struct work;
+	struct dcp_iboot *ib;
+	struct apple_dcp_afkep *ep;
+	struct completion started;
+};
+
+static void iomfb_iboot_detach_race_work(struct work_struct *work)
+{
+	struct iomfb_iboot_detach_race *race =
+		container_of(work, struct iomfb_iboot_detach_race, work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+	complete(&race->started);
+	/*
+	 * Wait until dcp_iboot_detach() enters afk_quiesce(dptx_controller_ep),
+	 * which sets ep->stopping before draining ep->wq.
+	 */
+	while (!READ_ONCE(race->ep->stopping) && time_before(jiffies, deadline))
+		usleep_range(500, 1000);
+	dcp_iboot_av_started(race->ib);
+}
+
+/*
+ * dcp_iboot_detach() must drain and disable ib->av_work after quiescing
+ * dcp->dptx_controller_ep so an in-flight DPAV callback on that endpoint's
+ * workqueue cannot re-arm ib->av_work to run after teardown frees ib.
+ */
+static void iomfb_iboot_detach_drains_and_disables_av_work_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	struct iomfb_iboot_detach_race race = {};
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	ctrl_ep->dcp = dcp;
+	afk_ep_init_state(ctrl_ep);
+	ctrl_ep->wq = alloc_ordered_workqueue("kunit-iboot-dpav", 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep->wq);
+	dcp->dptx_controller_ep = ctrl_ep;
+
+	race.ib = ib;
+	race.ep = ctrl_ep;
+	init_completion(&race.started);
+	INIT_WORK(&race.work, iomfb_iboot_detach_race_work);
+
+	KUNIT_ASSERT_TRUE(test, queue_work(ctrl_ep->wq, &race.work));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&race.started, 2 * HZ),
+			0UL);
+
+	dcp_iboot_detach(ib);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Post-detach calls must not re-arm av_work. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+/*
+ * Once dcp->quiescing is set, dcp_iboot_dpav_init() must not arm ib->av_work.
+ */
+static void iomfb_iboot_dpav_init_skips_when_quiescing_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+	ctrl_ep->dcp = dcp;
+	ctrl_ep->services[0].ep = ctrl_ep;
+
+	WRITE_ONCE(dcp->quiescing, true);
+	dcp_iboot_dpav_init(&ctrl_ep->services[0], "dcpav-video-interface",
+			    NULL, 0);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct dcp_iboot *iomfb_iboot_s2r_test_ib;
+
+static bool iomfb_iboot_s2r_via_fw_stub(void)
+{
+	return true;
+}
+
+static int iomfb_iboot_s2r_audio_idle_stub(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static void iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub(struct apple_rtkit *rtk)
+{
+	/* Simulate a late DPAV announcement flushed from RTKit RX. */
+	dcp_iboot_av_started(iomfb_iboot_s2r_test_ib);
+}
+
+static void iomfb_iboot_s2r_darts_dark_stub(struct dcp_iboot *ib, bool dark)
+{
+}
+
+static int iomfb_iboot_s2r_rtkit_stop_stub(struct apple_rtkit *rtk,
+					   void __iomem *ctrl)
+{
+	return 0;
+}
+
+/*
+ * dcp_iboot_suspend() must cancel any ib->av_work armed during RTKit RX
+ * quiesce, without permanently disabling av_work across resume.
+ */
+static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-s2r");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	dcp->dev = dev;
+	dcp->iboot = ib;
+	/* Non-NULL sentinels; all MMIO/RTKit calls are stubbed below. */
+	dcp->rtk = (struct apple_rtkit *)ib;
+	ib->dcp = dcp;
+	ib->coproc = (__force void __iomem *)ib;
+	mutex_init(&ib->lock);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	iomfb_iboot_s2r_test_ib = ib;
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iomfb_iboot_s2r_via_fw_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_audio_idle,
+				   iomfb_iboot_s2r_audio_idle_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_quiesce,
+				   iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_darts_dark,
+				   iomfb_iboot_s2r_darts_dark_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_stop,
+				   iomfb_iboot_s2r_rtkit_stop_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	iomfb_iboot_s2r_test_ib = NULL;
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Suspend must not permanently disable av_work for future resume. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_TRUE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct kunit_case iomfb_iboot_test_cases[] = {
+	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
+	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
+	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
+	{}
+};
+
+static struct kunit_suite iomfb_iboot_test_suite = {
+	.name = "apple-dcp-iomfb-iboot",
+	.test_cases = iomfb_iboot_test_cases,
+};
+
+kunit_test_suite(iomfb_iboot_test_suite);
+#endif
