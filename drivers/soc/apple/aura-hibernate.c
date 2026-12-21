@@ -32,6 +32,7 @@
 
 #define pr_fmt(fmt) "aura-hibernate: " fmt
 
+#include <linux/async.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/init.h>
@@ -617,6 +618,8 @@ static void aura_hibernate_reprobe_work(struct work_struct *work)
 	int ret;
 
 	ret = device_reprobe(rp->dev);
+	/* Wait for PROBE_PREFER_ASYNCHRONOUS suppliers before checking or probing consumers. */
+	async_synchronize_full();
 	/* A failed probe is not reported by device_reprobe() itself. */
 	if (ret || !READ_ONCE(rp->dev->driver))
 		dev_err(rp->dev, "probe after the resume from disk failed: %d\n", ret);
