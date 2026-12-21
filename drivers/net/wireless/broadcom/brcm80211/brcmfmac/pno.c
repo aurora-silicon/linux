@@ -42,12 +42,14 @@ struct brcmf_pno_info {
 static int brcmf_pno_store_request(struct brcmf_pno_info *pi,
 				   struct cfg80211_sched_scan_request *req)
 {
-	if (WARN(pi->n_reqs == BRCMF_PNO_MAX_BUCKETS,
-		 "pno request storage full\n"))
+	mutex_lock(&pi->req_lock);
+	if (WARN(pi->n_reqs >= BRCMF_PNO_MAX_BUCKETS,
+		 "pno request storage full\n")) {
+		mutex_unlock(&pi->req_lock);
 		return -ENOSPC;
+	}
 
 	brcmf_dbg(SCAN, "reqid=%llu\n", req->reqid);
-	mutex_lock(&pi->req_lock);
 	pi->reqs[pi->n_reqs++] = req;
 	mutex_unlock(&pi->req_lock);
 	return 0;
@@ -263,6 +265,10 @@ static int brcmf_pno_add_ssid(struct brcmf_if *ifp, struct cfg80211_ssid *ssid,
 	struct brcmf_pno_net_param_le pfn;
 	int err;
 
+	if (ssid->ssid_len > IEEE80211_MAX_SSID_LEN)
+		return -EINVAL;
+
+	memset(&pfn, 0, sizeof(pfn));
 	pfn.auth = cpu_to_le32(WLAN_AUTH_OPEN);
 	pfn.wpa_auth = cpu_to_le32(BRCMF_PNO_WPA_AUTH_ANY);
 	pfn.wsec = cpu_to_le32(0);
@@ -391,8 +397,8 @@ static int brcmf_pno_prep_fwconfig(struct brcmf_pno_info *pi,
 	for (i = 0; i < pi->n_reqs; i++) {
 		sr = pi->reqs[i];
 		chidx = brcmf_pno_get_bucket_channels(sr, pno_cfg);
-		if (chidx < 0) {
-			err = chidx;
+		if (chidx <= 0) {
+			err = chidx < 0 ? chidx : -EINVAL;
 			goto fail;
 		}
 		fw_buckets[i].bucket_end_index = chidx - 1;
@@ -594,6 +600,8 @@ void brcmf_pno_detach(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_dbg(TRACE, "enter\n");
 	pi = cfg->pno;
+	if (!pi)
+		return;
 	cfg->pno = NULL;
 
 	WARN_ON(pi->n_reqs);
@@ -634,9 +642,6 @@ brcmf_get_netinfo_array(void *pfn_v1_data)
 	struct brcmf_pno_net_info_le *netinfo = NULL;
 
 	switch (pfn_v1->version) {
-	default:
-		WARN_ON(1);
-		fallthrough;
 	case cpu_to_le32(1):
 		netinfo = (struct brcmf_pno_net_info_le *)(pfn_v1 + 1);
 		break;
@@ -646,6 +651,10 @@ brcmf_get_netinfo_array(void *pfn_v1_data)
 		break;
 	case cpu_to_le32(3):
 		brcmf_err("Need to use brcmf_get_netinfo_v3_array\n");
+		break;
+	default:
+		brcmf_err("unsupported pno scanresults version %u\n",
+			  le32_to_cpu(pfn_v1->version));
 		break;
 	}
 
@@ -662,14 +671,18 @@ brcmf_get_netinfo_v3_array(void*pfn_v3_data)
 
 static u32 brcmf_pno_get_bucket_map(void *data, int idx, struct brcmf_pno_info *pi)
 {
-
 	struct brcmf_pno_net_info_le *netinfo_start =
 		brcmf_get_netinfo_array(data);
-	struct brcmf_pno_net_info_le *ni = &netinfo_start[idx];
+	struct brcmf_pno_net_info_le *ni;
 	struct cfg80211_sched_scan_request *req;
 	struct cfg80211_match_set *ms;
 	u32 bucket_map = 0;
 	int i, j;
+
+	if (!netinfo_start)
+		return 0;
+
+	ni = &netinfo_start[idx];
 
 	mutex_lock(&pi->req_lock);
 	for (i = 0; i < pi->n_reqs; i++) {
@@ -744,16 +757,16 @@ static int brcmf_pno_validate_pfn_results_v3(void *data, u32 eventlen)
 {
 	struct brcmf_pno_scanresults_v3_le *scanresult =
 		(struct brcmf_pno_scanresults_v3_le *)data;
-	struct brcmf_pno_net_info_v3_le *netinfo_v3_start =
-		brcmf_get_netinfo_v3_array(scanresult);
+	size_t hdrlen = sizeof(*scanresult);
 	u32 datalen;
 
-	if (!netinfo_v3_start) {
-		brcmf_err("did not get netinfo_v3 data\n");
+	if (!data || eventlen < hdrlen) {
+		brcmf_err("insufficient event data\n");
 		return -EINVAL;
 	}
-	datalen = eventlen - ((void *)netinfo_v3_start - (void *)data);
-	if (datalen < le32_to_cpu(scanresult->count) * sizeof(struct brcmf_pno_net_info_v3_le)) {
+	datalen = eventlen - hdrlen;
+	if (datalen / sizeof(struct brcmf_pno_net_info_v3_le) <
+	    le32_to_cpu(scanresult->count)) {
 		brcmf_err("insufficient event data\n");
 		return -EINVAL;
 	}
@@ -764,16 +777,27 @@ static int brcmf_pno_validate_pfn_results(void *data, u32 eventlen)
 {
 	struct brcmf_pno_scanresults_le *scanresult =
 		(struct brcmf_pno_scanresults_le *)data;
-	struct brcmf_pno_net_info_le *netinfo_start =
-		brcmf_get_netinfo_array(scanresult);
+	struct brcmf_pno_net_info_le *netinfo_start;
+	size_t hdrlen;
 	u32 datalen;
 
+	if (!data || eventlen < sizeof(*scanresult)) {
+		brcmf_err("insufficient event data\n");
+		return -EINVAL;
+	}
+	netinfo_start = brcmf_get_netinfo_array(scanresult);
 	if (!netinfo_start) {
 		brcmf_err("did not get netinfo data\n");
 		return -EINVAL;
 	}
-	datalen = eventlen - ((void *)netinfo_start - (void *)data);
-	if (datalen < le32_to_cpu(scanresult->count) * sizeof(struct brcmf_pno_net_info_le)) {
+	hdrlen = (const u8 *)netinfo_start - (const u8 *)data;
+	if (eventlen < hdrlen) {
+		brcmf_err("insufficient event data\n");
+		return -EINVAL;
+	}
+	datalen = eventlen - hdrlen;
+	if (datalen / sizeof(struct brcmf_pno_net_info_le) <
+	    le32_to_cpu(scanresult->count)) {
 		brcmf_err("insufficient event data\n");
 		return -EINVAL;
 	}
@@ -789,7 +813,12 @@ static int brcmf_pno_get_result_info(void *data, int result_idx,
 		(struct brcmf_pno_scanresults_le *)data;
 	struct brcmf_pno_net_info_le *netinfo_start =
 		brcmf_get_netinfo_array(scanresult);
-	struct brcmf_pno_net_info_le *netinfo = &netinfo_start[result_idx];
+	struct brcmf_pno_net_info_le *netinfo;
+
+	if (!netinfo_start)
+		return -EINVAL;
+
+	netinfo = &netinfo_start[result_idx];
 
 	*channel = netinfo->channel;
 	*band = netinfo->channel <= CH_MAX_2G_CHANNEL ? NL80211_BAND_2GHZ :
@@ -873,3 +902,207 @@ int brcmf_pno_setup_for_version(struct brcmf_pub *drvr, u8 vers)
 	}
 	return 0;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+#include "bus.h"
+#include "proto.h"
+
+struct brcmf_pno_test_capture {
+	u8 buf[256];
+	u32 len;
+	unsigned int calls;
+};
+
+static int brcmf_pno_test_set_dcmd(struct brcmf_pub *drvr, int ifidx, uint cmd,
+				   void *buf, uint len, int *fwerr)
+{
+	struct brcmf_pno_test_capture *cap = drvr->proto->pd;
+
+	cap->calls++;
+	cap->len = min_t(u32, len, sizeof(cap->buf));
+	memcpy(cap->buf, buf, cap->len);
+	*fwerr = 0;
+	return 0;
+}
+
+static noinline void brcmf_pno_test_poison_stack(void)
+{
+	u8 poison[256];
+
+	memset(poison, 0x5a, sizeof(poison));
+	barrier_data(poison);
+}
+
+static noinline int brcmf_pno_test_call_add_ssid(struct brcmf_if *ifp,
+						 struct cfg80211_ssid *ssid)
+{
+	return brcmf_pno_add_ssid(ifp, ssid, false);
+}
+
+static void brcmf_pno_test_validate_truncated_underflow(struct kunit *test)
+{
+	struct brcmf_pno_scanresults_v2_le v2 = {
+		.version = cpu_to_le32(2),
+		.count = cpu_to_le32(100),
+	};
+	struct brcmf_pno_scanresults_v3_le v3 = {
+		.version = cpu_to_le32(3),
+		.count = cpu_to_le32(100),
+	};
+	struct brcmf_pno_scanresults_le bad_ver = {
+		.version = cpu_to_le32(99),
+		.count = cpu_to_le32(0),
+	};
+
+	/* Truncated v2/v3 events must not underflow u32 datalen. */
+	KUNIT_EXPECT_EQ(test, brcmf_pno_validate_pfn_results(&v2, 12), -EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_validate_pfn_results(&v2, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_validate_pfn_results_v3(&v3, 12),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, brcmf_pno_validate_pfn_results_v3(&v3, 0),
+			-EINVAL);
+
+	/* Unknown scanresults version must be rejected instead of using v1. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_validate_pfn_results(&bad_ver,
+						       sizeof(bad_ver)),
+			-EINVAL);
+}
+
+static void brcmf_pno_test_add_ssid_zeroes_padding(struct kunit *test)
+{
+	struct brcmf_pno_test_capture cap = {};
+	struct brcmf_proto proto = {
+		.set_dcmd = brcmf_pno_test_set_dcmd,
+		.pd = &cap,
+	};
+	struct brcmf_bus bus_if = { .state = BRCMF_BUS_UP };
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	struct cfg80211_ssid ssid = { .ssid = "abc", .ssid_len = 3 };
+	const struct brcmf_pno_net_param_le *sent;
+	size_t hdr = strlen("pfn_add") + 1;
+	unsigned int i;
+	bool leaked = false;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = &bus_if;
+	drvr->proto = &proto;
+	ifp.drvr = drvr;
+
+	brcmf_pno_test_poison_stack();
+	KUNIT_EXPECT_EQ(test, brcmf_pno_test_call_add_ssid(&ifp, &ssid), 0);
+	KUNIT_ASSERT_EQ(test, cap.calls, 1U);
+	KUNIT_ASSERT_GE(test, cap.len, hdr + sizeof(*sent));
+
+	sent = (const struct brcmf_pno_net_param_le *)(cap.buf + hdr);
+	for (i = ssid.ssid_len; i < sizeof(sent->ssid.SSID); i++) {
+		if (sent->ssid.SSID[i] != 0)
+			leaked = true;
+	}
+	KUNIT_EXPECT_FALSE(test, leaked);
+}
+
+static void brcmf_pno_test_prep_fwconfig_zero_channels(struct kunit *test)
+{
+	struct cfg80211_sched_scan_plan plan = { .interval = 30 };
+	struct cfg80211_sched_scan_request req = {
+		.n_channels = 0,
+		.scan_plans = &plan,
+		.n_scan_plans = 1,
+	};
+	struct brcmf_pno_info pi = {
+		.n_reqs = 1,
+		.reqs = { &req },
+	};
+	struct brcmf_pno_config_le pno_cfg;
+	struct brcmf_gscan_bucket_config *buckets = NULL;
+	u32 scan_freq = 0;
+	int ret;
+
+	mutex_init(&pi.req_lock);
+	ret = brcmf_pno_prep_fwconfig(&pi, &pno_cfg, &buckets, &scan_freq);
+	kfree(buckets);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+}
+
+static void brcmf_pno_test_defensive_guards(struct kunit *test)
+{
+	struct brcmf_pno_scanresults_le v3_hdr = {
+		.version = cpu_to_le32(3),
+	};
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct brcmf_if ifp = {};
+	struct cfg80211_ssid bad_ssid = {
+		.ssid_len = IEEE80211_MAX_SSID_LEN + 1,
+	};
+	struct brcmf_pno_info pi = {};
+	u8 ssid_out[IEEE80211_MAX_SSID_LEN];
+	enum nl80211_band band = NL80211_BAND_2GHZ;
+	u8 ssid_len = 0, chan = 0;
+
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	ifp.drvr = drvr;
+	mutex_init(&pi.req_lock);
+
+	/* Oversized SSID must be rejected before copying into pfn.ssid.SSID. */
+	KUNIT_EXPECT_EQ(test, brcmf_pno_add_ssid(&ifp, &bad_ssid, false),
+			-EINVAL);
+
+	/* NULL netinfo_start (v3 passed to v1/v2 helper) must not oops. */
+	KUNIT_EXPECT_EQ(test, brcmf_pno_get_bucket_map(&v3_hdr, 0, &pi), 0U);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_get_result_info(&v3_hdr, 0, &ssid_out,
+						  &ssid_len, &chan, &band),
+			-EINVAL);
+
+	/* Detach with NULL cfg->pno must be a clean no-op. */
+	cfg->pno = NULL;
+	brcmf_pno_detach(cfg);
+
+	/* Valid v2 result with 1 entry still passes validation. */
+	{
+		struct {
+			struct brcmf_pno_scanresults_v2_le hdr;
+			struct brcmf_pno_net_info_le entry;
+		} valid_v2 = {
+			.hdr = {
+				.version = cpu_to_le32(2),
+				.count = cpu_to_le32(1),
+			},
+		};
+
+		KUNIT_EXPECT_EQ(test,
+				brcmf_pno_validate_pfn_results(&valid_v2,
+							       sizeof(valid_v2)),
+				0);
+		KUNIT_EXPECT_EQ(test,
+				brcmf_pno_validate_pfn_results(&valid_v2,
+							       sizeof(valid_v2) - 1),
+				-EINVAL);
+	}
+}
+
+static struct kunit_case brcmf_pno_test_cases[] = {
+	KUNIT_CASE(brcmf_pno_test_validate_truncated_underflow),
+	KUNIT_CASE(brcmf_pno_test_add_ssid_zeroes_padding),
+	KUNIT_CASE(brcmf_pno_test_prep_fwconfig_zero_channels),
+	KUNIT_CASE(brcmf_pno_test_defensive_guards),
+	{}
+};
+
+static struct kunit_suite brcmf_pno_test_suite = {
+	.name = "brcmfmac-pno",
+	.test_cases = brcmf_pno_test_cases,
+};
+
+kunit_test_suite(brcmf_pno_test_suite);
+#endif
