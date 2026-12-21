@@ -13870,11 +13870,117 @@ mod tests {
 
         // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
         g.push_render(3, 4, 6);
-        g.reset_after_abort([1, 1, 0, 0], 4, 6, [3, 1, 0, 0], 3);
+        let mut raw_fs = [0u32; v27_2_rt::FS_QUEUES];
+        raw_fs[0] = 6;
+        g.reset_after_abort([1, 1, 0, 0], 4, raw_fs, [3, 1, 0, 0], 3);
         eqs!(g.completed_render(4, 6, 3) => (3, false));
         g.push_render(4, 5, 8);
         eqs!(g.completed_render(4, 6, 4) => (3, true));
         eqs!(g.completed_render(5, 8, 4) => (4, false));
+
+        // Multi-queue FS gating: each pass slot uses its own 3D DM queue at depth <= 1 and
+        // MUST NOT retire when fw_stamp + positions advance ahead of user_stamp.
+        let mut mg = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+        mg.push_render_q(1, 0, 1, 1, 2);
+        mg.push_render_q(2, 1, 1, 2, 3);
+        let mut rfs = [0u32; v27_2_rt::FS_QUEUES];
+        let mut ffw = [0u64; v27_2_rt::FS_QUEUES];
+        let mut fusr = [0u64; v27_2_rt::FS_QUEUES];
+        rfs[0] = 2;
+        ffw[0] = 1;
+        // fw_stamp + positions ready on queue 0, but user_stamp still 0: wait with epilogue=true.
+        let mut retired_q = [(0usize, 0u64); 4];
+        let mut nret = 0usize;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (0, true)
+        );
+        eqs!(nret => 0);
+        // Queue 1 finishes before queue 0's user_stamp: in-order retirement holds flight 2.
+        rfs[1] = 3;
+        ffw[1] = 1;
+        fusr[1] = 1;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (0, true)
+        );
+        eqs!(nret => 0);
+        // Queue 0's user_stamp arrives: both flights retire in order and report per-queue q_stamps.
+        fusr[0] = 1;
+        eqs!(
+            mg.completed_render_q(
+                2,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (2, false)
+        );
+        eqs!(nret => 2, retired_q[0] => (0, 1), retired_q[1] => (1, 1));
+
+        // ChannelError on a 3D queue marks only the matching flight failed and allows retirement
+        // on cursor advance even when firmware does not advance user_stamp/fw_stamp.
+        mg.push_render_q(3, 2, 1, 3, 2);
+        mg.push_render_q(4, 3, 1, 4, 2);
+        eqs!(mg.mark_render_flight_failed(2, 99) => None);
+        eqs!(mg.mark_render_flight_failed(2, 1) => Some(3));
+        rfs[2] = 2;
+        rfs[3] = 2;
+        ffw[3] = 1;
+        fusr[3] = 1;
+        nret = 0;
+        eqs!(
+            mg.completed_render_q(
+                4,
+                |qi| (rfs[qi], ffw[qi], fusr[qi]),
+                |qi, qs| {
+                    retired_q[nret] = (qi, qs);
+                    nret += 1;
+                },
+            ) => (4, false)
+        );
+        eqs!(nret => 2, retired_q[0] => (2, 1), retired_q[1] => (3, 1));
+
+        // Uncovered prior-FS barrier planning: pure dependent chains add 0 extra barriers;
+        // mixed independent + dependent streams cover every other active 3D queue.
+        let mut ext = [v27_2_rt::Tier3HwWait { event_slot: 0, stamp: 0 }; v27_2_rt::TIER3_MAX_EXT_BARRIERS];
+        let mut n_ext = 0usize;
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, true, &[(0, 5), (1, 6)], &mut ext, &mut n_ext).is_ok()
+        );
+        eqs!(n_ext => 0);
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(0, 5), (1, 6), (2, 3)], &mut ext, &mut n_ext).is_ok()
+        );
+        eqs!(
+            n_ext => 2,
+            ext[0] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[0], stamp: 5 },
+            ext[1] => v27_2_rt::Tier3HwWait { event_slot: v27_2_rt::FS_EVENT_SLOTS[2], stamp: 3 }
+        );
+        // Overflow (> TIER3_MAX_EXT_BARRIERS) returns Err so submit_render waits on oldest_pending.
+        let mut n_full = v27_2_rt::TIER3_MAX_EXT_BARRIERS;
+        checks!(
+            v27_2_rt::tier3_collect_uncovered_fs_waits(1, false, &[(4, 9)], &mut ext, &mut n_full).is_err()
+        );
+        // Per-queue aborted stamp check: retired stamps and post-abort stamps are not aborted.
+        checks!(
+            !v27_2_rt::tier3_fs_q_stamp_aborted(4, 4, 5),
+            v27_2_rt::tier3_fs_q_stamp_aborted(5, 4, 5),
+            !v27_2_rt::tier3_fs_q_stamp_aborted(6, 4, 5)
+        );
     }
 
     #[test]

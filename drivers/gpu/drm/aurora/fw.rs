@@ -6512,6 +6512,9 @@ impl Firmware {
                 None,
             );
         }
+        /* Register the single logical render StampSlot on FS_EVENT_SLOT for active_slots,
+         * PMP busy tracking, and shutdown cleanup; Tier 3 hardirq retires render stamps
+         * across all FS_QUEUES via `rt.completed_render_stamp()`, never `read_user_stamp()`. */
         self.register_slot(
             crate::v27_2_rt::FS_EVENT_SLOT,
             rt.render_slot(),
