@@ -287,7 +287,14 @@ static void dchid_report_size_clamp_test(struct kunit *test)
 
 static void dchid_test_destroy_hid(void *data)
 {
-	hid_destroy_device(data);
+	struct hid_device *hid = data;
+
+	/*
+	 * No driver is bound, so no unbind closes the report first. Drop the
+	 * alias of dev_rdesc, or the release frees the descriptor again.
+	 */
+	hid->rdesc = NULL;
+	hid_destroy_device(hid);
 }
 
 struct dchid_test_report {
