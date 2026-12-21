@@ -13,8 +13,10 @@ arm64, KUnit tooling) selects the smoke set. --full selects every suite, one
 matrix entry (job) each; otherwise each entry holds up to four suites.
 """
 import fnmatch
+import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -193,21 +195,27 @@ def match(path, pats):
     return any(path.startswith(p) if p.endswith('/') else fnmatch.fnmatchcase(path, p) for p in pats)
 
 
+@functools.cache
+def mentioned_headers():
+    """Suite -> every header name its own sources mention, read once per run."""
+    tree = subprocess.run(['git', 'ls-files', '*.[ch]', '*.rs'], check=True, capture_output=True,
+                          text=True).stdout.split()
+    names = {}
+    for s, _, _, paths, _ in SUITES:
+        own = [p for p in paths if not p.startswith(('include/', 'rust/'))]
+        found = set()
+        for f in (f for f in tree if match(f, own)):
+            with open(f, errors='replace') as fh:
+                found.update(re.findall(r'[\w./+-]+\.h', fh.read()))
+        names[s] = '\n'.join(sorted(found))
+    return names
+
+
 def includers(header):
     """Suites whose own sources #include this header."""
     name = header.split('/', 1)[1]
     name = name.split('/', 1)[1] if name.startswith('uapi/') else name
-    tree = subprocess.run(['git', 'ls-files', '*.[ch]', '*.rs'], check=True, capture_output=True,
-                          text=True).stdout.split()
-    hits = []
-    for s, _, _, paths, _ in SUITES:
-        own = [p for p in paths if not p.startswith(('include/', 'rust/'))]
-        for f in (f for f in tree if match(f, own)):
-            with open(f, errors='replace') as fh:
-                if name in fh.read():
-                    hits.append(s)
-                    break
-    return hits
+    return [s for s, text in mentioned_headers().items() if name in text]
 
 
 def plan(files, full=False):
