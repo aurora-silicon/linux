@@ -19237,6 +19237,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8140_ext,
+	/* "External display only supports linear formats" */
+	.linear_scanout_only = true,
 	.ext_failsafe = true,
 };
 
