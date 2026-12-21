@@ -11,6 +11,7 @@
 #include <linux/arch_topology.h>
 #include <linux/completion.h>
 #include <linux/err.h>
+#include <linux/highmem.h>
 #include <linux/module.h>
 #include <linux/hex.h>
 #include <linux/init.h>
@@ -168,6 +169,10 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
+#endif
+	bool fast_xts;
 	unsigned int bulk_read_util_min;
 
 	bool bulk_write_eligible;
@@ -1520,6 +1525,65 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
+					   struct convert_context *ctx,
+					   bool atomic)
+{
+	struct crypto_skcipher *tfm = cc->cipher_tfm.tfms[0];
+	unsigned int sector_size = cc->sector_size;
+	unsigned int sector_step = sector_size >> SECTOR_SHIFT;
+	bool large_iv = test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags);
+	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
+	u64 iv_step = large_iv ? 1 : sector_step;
+
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct arm64_xts_seg segs[16];
+		struct page *dst_pages[16];
+		unsigned int nr_segs = 0, i;
+		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+					  ctx->cc_sector;
+
+		while (nr_segs < ARRAY_SIZE(segs) &&
+		       ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+			struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+			struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+			unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+							sector_size);
+			unsigned int n_sectors;
+
+			if (unlikely(!chunk))
+				return BLK_STS_IOERR;
+
+			segs[nr_segs].src = (const u8 *)page_address(bv_in.bv_page) +
+					    bv_in.bv_offset;
+			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
+					    bv_out.bv_offset;
+			segs[nr_segs].len = chunk;
+			dst_pages[nr_segs] = bv_out.bv_page;
+			nr_segs++;
+
+			n_sectors = chunk / sector_size;
+			ctx->cc_sector += (u64)n_sectors * sector_step;
+			ctx->tag_offset += n_sectors;
+			bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+		}
+
+		cc->fast_xts_crypt_segs(tfm, segs, nr_segs, sector_size,
+					start_iv, iv_step, encrypt);
+		if (!encrypt) {
+			for (i = 0; i < nr_segs; i++)
+				flush_dcache_page(dst_pages[i]);
+		}
+		if (!atomic && preemptible())
+			cond_resched();
+	}
+
+	return BLK_STS_OK;
+}
+#endif
+
 /*
  * Encrypt / decrypt data from one bio to another one (can be the same one)
  */
@@ -1536,6 +1600,11 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	 */
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
+
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts && reset_pending)
+		return crypt_convert_fast_xts(cc, ctx, atomic);
+#endif
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 
@@ -2766,6 +2835,12 @@ static void crypt_dtr(struct dm_target *ti)
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts_crypt_segs) {
+		symbol_put_addr(cc->fast_xts_crypt_segs);
+		cc->fast_xts_crypt_segs = NULL;
+	}
+#endif
 	crypt_free_tfms(cc);
 
 	bioset_exit(&cc->bs);
@@ -3232,6 +3307,30 @@ static int crypt_report_zones(struct dm_target *ti,
 #define crypt_report_zones NULL
 #endif
 
+static bool crypt_can_fast_xts(struct crypt_config *cc)
+{
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	struct crypto_tfm *tfm;
+
+	if (crypt_integrity_aead(cc) || cc->tuple_size ||
+	    cc->tfms_count != 1 || cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    test_bit(CRYPT_ENCRYPT_PREPROCESS, &cc->cipher_flags) ||
+	    cc->iv_size != AES_BLOCK_SIZE ||
+	    (cc->sector_size & (AES_BLOCK_SIZE - 1)))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	if (crypto_tfm_is_async(tfm) ||
+	    strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce"))
+		return false;
+
+	cc->fast_xts_crypt_segs = symbol_get(arm64_ce_aes_xts_plain64_crypt_segs);
+	return !!cc->fast_xts_crypt_segs;
+#else
+	return false;
+#endif
+}
+
 /*
  * Synchronous ciphers perform the conversion on the worker itself. A
  * short decryption burst can finish before its utilization estimate rises
@@ -3483,6 +3582,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->bulk_read_util_min = crypt_bulk_read_util_min(cc);
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
