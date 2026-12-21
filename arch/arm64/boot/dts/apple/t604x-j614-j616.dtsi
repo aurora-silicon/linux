@@ -2774,6 +2774,7 @@
 };
 
 &dcp {
+	apple,fw27-vrr-live;
 	apple,camera-indicator-surface = <3>;
 
 	panel: panel {
