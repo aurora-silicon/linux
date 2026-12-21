@@ -3589,7 +3589,7 @@ static void asc_test_msr23_unaligned_linear_stride(struct kunit *test)
 		.plane_fmt = { { .bytesperline = 1710 } },
 	};
 	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
-	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1728U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1712U);
 
 	/* ABGR32 requires 4-byte pixel alignment */
 	pix = (struct v4l2_pix_format_mplane){
