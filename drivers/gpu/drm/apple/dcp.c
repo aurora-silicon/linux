@@ -10898,6 +10898,7 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 		typec_mux_put(dcp->typec_mux);
 	dcp->typec_mux = NULL;
 	dcp->fixed_phy_managed_by_typec = false;
+	dcp->fixed_phy_active = false;
 	/* A requested HPD interrupt stays disabled: nothing enables it now. */
 	dcp->hdmi_hpd_irq = 0;
 	dcp->hdmi_hpd = NULL;
@@ -11075,6 +11076,8 @@ static int dcp_t8132_ext_fixed_probe(struct apple_dcp *dcp)
 			dcp->typec_mux = NULL;
 			return dcp_fixed_output_error(dcp, ret, "typec-mux");
 		}
+		if (dcp->typec_mux)
+			dcp->fixed_phy_managed_by_typec = true;
 		ret = devm_add_action_or_reset(dev, dcp_release_fixed_route, dcp);
 		if (ret)
 			return dcp_fixed_output_error(dcp, ret, "fixed route cleanup");

@@ -271,7 +271,7 @@ struct apple_dcp {
 	struct mux_control *fixed_xbar;
 	int fixed_mux_index;
 	bool fixed_route_selected;
-	bool fixed_phy_managed_by_typec;
+	bool fixed_phy_active;
 	unsigned int dptx_phy;
 	int connector_type;
 	bool ext_backlight;

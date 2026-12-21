@@ -1889,6 +1889,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route *active_typec_route;
 	u32 nr_typec_routes;
 	bool fixed_phy_managed_by_typec;
+	bool fixed_phy_active;
 	bool typec_cable_connected;
 	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display

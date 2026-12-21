@@ -857,7 +857,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 		}
 		fixed_deselected = true;
 	}
-	if (dcp_is_t8132_ext(dcp) && dcp->fixed_phy_managed_by_typec)
+	if (dcp_is_t8132_ext(dcp) && dcp->fixed_phy_active)
 		dcp_t8132_hdmi_phy_set(dcp, false);
 
 	/*
@@ -6766,7 +6766,7 @@ static int dcp_t8132_hdmi_phy_set(struct apple_dcp *dcp, bool on)
 		dev_err(dcp->dev, "HDMI: PHY %s failed: %d\n", on ? "on" : "off", ret);
 		return ret;
 	}
-	dcp->fixed_phy_managed_by_typec = on;
+	dcp->fixed_phy_active = on;
 	return 0;
 }
 
@@ -6784,7 +6784,7 @@ static void dcp_t8132_hdmi_disconnect_locked(struct apple_dcp *dcp)
 		mux_control_deselect(dcp->fixed_xbar);
 		dcp->fixed_route_selected = false;
 	}
-	if (dcp->fixed_phy_managed_by_typec)
+	if (dcp->fixed_phy_active)
 		dcp_t8132_hdmi_phy_set(dcp, false);
 	iomfb_m4_ext_idle_release(dcp);
 }
@@ -6863,7 +6863,7 @@ static void dcp_t8132_hdmi_sync(struct apple_dcp *dcp)
 		dcp_t8132_hdmi_connect_locked(dcp);
 	} else if (!connected) {
 		if (READ_ONCE(dcp->dptxport[0].connected) ||
-		    dcp->fixed_route_selected || dcp->fixed_phy_managed_by_typec)
+		    dcp->fixed_route_selected || dcp->fixed_phy_active)
 			dcp_t8132_hdmi_disconnect_locked(dcp);
 		dcp_t8132_hdmi_relink_lost(dcp);
 	}
@@ -6901,7 +6901,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
 	if (!high && dcp_is_t8132_ext(dcp) && !dcp->active_typec_route) {
 		if (READ_ONCE(dcp->dptxport[0].connected) ||
-		    dcp->fixed_route_selected || dcp->fixed_phy_managed_by_typec)
+		    dcp->fixed_route_selected || dcp->fixed_phy_active)
 			dcp_t8132_hdmi_disconnect_locked(dcp);
 		dcp_t8132_hdmi_relink_lost(dcp);
 	}
