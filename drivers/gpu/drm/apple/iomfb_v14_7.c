@@ -236,6 +236,8 @@ static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.handoff = "apple,t6031-handoff",
 	.promotion = true,
 	.log_bringup = true,
+	.swap_timestamps = true,
+	.panel_nits = true,
 };
 
 static const struct dcp_v14_board *const dcp_v14_boards[] = {

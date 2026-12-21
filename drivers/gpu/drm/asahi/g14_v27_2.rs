@@ -194,43 +194,12 @@ impl FirmwareWait {
     }
 }
 
-#[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-unsafe extern "C" {
-    fn apple_pmgr_gpu_tracking_start();
-    fn apple_pmgr_gpu_tracking_stop();
-    fn apple_pmgr_gpu_busy_get() -> kernel::ffi::c_int;
-    fn apple_pmgr_gpu_busy_put();
-}
-
-fn pmgr_gpu_tracking_start() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Exported symbol from reachable apple-pmgr-misc with no pointer arguments.
-    unsafe { apple_pmgr_gpu_tracking_start() };
-}
-
-fn pmgr_gpu_tracking_stop() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_tracking_start`.
-    unsafe { apple_pmgr_gpu_tracking_stop() };
-}
-
-fn pmgr_gpu_busy_get() -> Result {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    {
-        // SAFETY: Exported symbol from reachable apple-pmgr-misc; lock order is state -> pmgr_misc.
-        let ret = unsafe { apple_pmgr_gpu_busy_get() };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-    }
-    Ok(())
-}
-
-fn pmgr_gpu_busy_put() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_busy_get`.
-    unsafe { apple_pmgr_gpu_busy_put() };
-}
+use crate::pmgr::{
+    pmgr_gpu_busy_get,
+    pmgr_gpu_busy_put,
+    pmgr_gpu_tracking_start,
+    pmgr_gpu_tracking_stop,
+};
 
 extern "C" {
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
@@ -705,7 +674,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -729,7 +698,7 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
         id_clusters: resources.id_clusters(),
     };
@@ -1358,9 +1327,16 @@ impl Runtime {
     }
 
     /// Finds unlinked slots without moving any publication cursor.
+    ///
+    /// The last free slots are taken only once every other slot has settled
+    /// (`g14_v27_2_abi::pool_admission`): otherwise the firmware's retirement scans can all run
+    /// before the other cursors advance, every slot stays linked, and with nothing left to
+    /// publish no scan ever unlinks them again.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
         let mut slots = [0; 2];
         let mut found = 0;
+        // Free slots seen: one more than needed is enough to know these are not the last.
+        let mut free = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
             if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
@@ -1373,12 +1349,45 @@ impl Runtime {
                 state.skipped += 1;
                 continue;
             }
-            slots[found] = slot;
-            found += 1;
-            if found == count {
+            if found < count {
+                slots[found] = slot;
+                found += 1;
+            }
+            free += 1;
+            if free > count {
+                break;
+            }
+        }
+        let unsettled = (state.busy | state.unacked) != 0;
+        match g14_v27_2_abi::pool_admission(free, count, unsettled) {
+            g14_v27_2_abi::PoolAdmission::Take => {
                 state.waiting_unlink = None;
                 return Ok(Some(slots));
             }
+            g14_v27_2_abi::PoolAdmission::Settle if state.busy != 0 => {
+                // Running work retires and notifies; its own command timeout bounds it.
+                state.waiting_unlink = None;
+                self.notify.retry();
+                return Ok(None);
+            }
+            g14_v27_2_abi::PoolAdmission::Settle => {
+                // Only records are missing: they come with the firmware's post-processing.
+                // Kick as for an unlink wait, and if the records never come, take the slots
+                // anyway rather than fail the device.
+                match FirmwareWait::kick_due(&mut state.waiting_unlink) {
+                    Ok(_) => {
+                        self.notify.retry();
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
+                                  state.unacked);
+                        state.waiting_unlink = None;
+                        return Ok(Some(slots));
+                    }
+                }
+            }
+            g14_v27_2_abi::PoolAdmission::Unlink => {}
         }
         if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
@@ -2101,7 +2110,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);

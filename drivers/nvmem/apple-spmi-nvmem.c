@@ -10,6 +10,7 @@
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/pm.h>
 #include <linux/spmi.h>
 #include <linux/regmap.h>
 
@@ -18,6 +19,52 @@ static const struct regmap_config apple_spmi_regmap_config = {
 	.val_bits	= 8,
 	.max_register	= 0xffff,
 };
+
+#define APPLE_SPMI_PMIC_ID_SIZE	10
+
+static bool apple_spmi_pmic_id_only(const struct device_node *np)
+{
+	return (of_device_is_compatible(np, "apple,maverick-pmic") ||
+		of_device_is_compatible(np, "apple,simetra-pmic")) &&
+	       of_property_read_bool(np, "read-only") && !of_get_child_count(np);
+}
+
+static int apple_spmi_pmic_id_read(void *priv, unsigned int offset,
+				   void *val, size_t bytes)
+{
+	/* Kernel callers can bypass the size of the sysfs file. */
+	if (!bytes || offset >= APPLE_SPMI_PMIC_ID_SIZE ||
+	    bytes > APPLE_SPMI_PMIC_ID_SIZE - offset)
+		return -EINVAL;
+
+	return spmi_ext_register_read(priv, offset, val, bytes);
+}
+
+/*
+ * Auxiliary Maverick and Simetra PMICs can report parity errors on a linear
+ * register dump. Expose only their 10-byte identity block (ADT info-id =
+ * <0x0 0xa>) in one extended SPMI read. Avoid creating a second, unrestricted
+ * view through regmap debugfs.
+ */
+static struct nvmem_device *apple_spmi_pmic_id_register(struct device *dev,
+							struct spmi_device *sdev)
+{
+	struct nvmem_config cfg = {
+		.dev = dev,
+		.name = "spmi_nvmem",
+		.id = NVMEM_DEVID_AUTO,
+		.word_size = 1,
+		.stride = 1,
+		.size = APPLE_SPMI_PMIC_ID_SIZE,
+		.root_only = true,
+		.read_only = true,
+		.sysfs_read_only = true,
+		.reg_read = apple_spmi_pmic_id_read,
+		.priv = sdev,
+	};
+
+	return devm_nvmem_register(dev, &cfg);
+}
 
 static int apple_spmi_nvmem_read(void *priv, unsigned int offset, void *val,
 				 size_t bytes)
@@ -61,8 +108,19 @@ static struct nvmem_device *apple_spmi_nvmem_register(struct device *dev, struct
 
 static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 {
+	struct device_node *np = sdev->dev.of_node;
 	struct regmap *regmap;
 	struct nvmem_device *provider;
+	int ret;
+
+	/* Primary PMICs have a cell layout and platform consumers. */
+	if (apple_spmi_pmic_id_only(np)) {
+		provider = apple_spmi_pmic_id_register(&sdev->dev, sdev);
+		if (IS_ERR(provider))
+			return PTR_ERR(provider);
+		device_enable_async_suspend(&sdev->dev);
+		return 0;
+	}
 
 	regmap = devm_regmap_init_spmi_ext(sdev, &apple_spmi_regmap_config);
 	if (IS_ERR(regmap))
@@ -77,10 +135,15 @@ static int apple_spmi_nvmem_probe(struct spmi_device *sdev)
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,maverick-pmic") &&
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,stowe-pmic") &&
 	    !of_device_is_compatible(sdev->dev.of_node, "apple,sera-pmic") &&
-	    !of_device_is_compatible(sdev->dev.of_node, "apple,woodcote-pmic"))
+	    !of_device_is_compatible(sdev->dev.of_node, "apple,woodcote-pmic")) {
+		device_enable_async_suspend(&sdev->dev);
 		return 0;
+	}
 
-	return devm_of_platform_populate(&sdev->dev);
+	ret = devm_of_platform_populate(&sdev->dev);
+	if (!ret)
+		device_enable_async_suspend(&sdev->dev);
+	return ret;
 }
 
 static const struct of_device_id apple_spmi_nvmem_id_table[] = {

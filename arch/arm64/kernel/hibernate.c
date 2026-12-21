@@ -10,6 +10,8 @@
  * Copyright (C) 2006 Rafael J. Wysocki <rjw@sisk.pl>
  */
 #define pr_fmt(x) "hibernate: " x
+
+#include <linux/arm-rmi-cmds.h>
 #include <linux/cpu.h>
 #include <linux/execmem.h>
 #include <linux/kvm_host.h>
@@ -181,10 +183,11 @@ static u64 hibernate_boot_layout(void)
 		h = hibernate_platform->layout(h, &lay);
 
 	for_each_of_cpu_node(np) {
-		if (of_property_read_u64(np, "cpu-release-addr", &rel))
+		if (of_property_read_u64(np, "cpu-release-addr", &rel) || !rel)
 			continue;
 		hwid = of_get_cpu_hwid(np, 0);
-		kept = hibernate_platform_pfn_nosave(PHYS_PFN(rel));
+		kept = !memblock_is_map_memory(rel) ||
+		       hibernate_platform_pfn_nosave(PHYS_PFN(rel));
 		if (lay.have_base)
 			rel -= lay.base;
 		h = arm64_hibernate_layout_mix(h, &hwid, sizeof(hwid));
@@ -235,6 +238,18 @@ void notrace save_processor_state(void)
 
 void notrace restore_processor_state(void)
 {
+}
+
+bool arch_hibernation_available(void)
+{
+	/*
+	 * If we have activated the RMM, there could be pages that are
+	 * delegated to the RMM. Trying to save them to the image will be fatal.
+	 * Also, we donate pages to the RMM at activation and restoring data
+	 * to those pages are going to be fatal.
+	 * Hence, disable the hibernation when the RMM is active
+	 */
+	return !is_rmm_active();
 }
 
 int arch_hibernation_header_save(void *addr, unsigned int max_size)

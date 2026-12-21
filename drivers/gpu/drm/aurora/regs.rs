@@ -11,12 +11,20 @@ pub(crate) const ASC_CPU_STATUS_DOWN: u32 = 1;
 /* SGX identification & topology registers */
 pub(crate) const SGX_ID_VERSION: usize = 0x00d0_4000;
 pub(crate) const SGX_ID_COUNTS_1: usize = 0x00d0_4010;
+pub(crate) const SGX_ID_UNK18: usize = 0x00d0_4018;
+pub(crate) const SGX_ID_CLUSTERS: usize = 0x00d0_401c;
+pub(crate) const SGX_CORE_MASK_0: usize = 0x00d0_1500;
+pub(crate) const SGX_CORE_MASK_1: usize = 0x00d0_1514;
 pub(crate) const SGX_CORE_MASK_G14X_0: usize = 0x00e0_1500;
 pub(crate) const SGX_CORE_MASK_G14X_1: usize = 0x00e0_1504;
 pub(crate) const SGX_CORE_MASK_G14X_2: usize = 0x00e0_1508;
+/// Always-on GPU performance state word: the low nibble is zero while the GPU is powered off.
+pub(crate) const SGX_CORE_PSTATE: usize = 0x00e0_1000;
+pub(crate) const SGX_CORE_PSTATE_MASK: u32 = 0xf;
 
 /* G17 fabric bridge, M5 prep, and dynamic power gating */
 pub(crate) const SGX_G17_GATING_CTRL: usize = 0x00d0_6030;
+pub(crate) const SGX_T8142_PS_GFX: usize = 0x00e8_0110;
 pub(crate) const SGX_G17_M5_PREP: usize = 0x00e9_0000;
 pub(crate) const SGX_G17_BRIDGE_CTRL_0: usize = 0x0100_0104;
 pub(crate) const SGX_G17_BRIDGE_CTRL_1: usize = 0x0100_0108;
@@ -40,6 +48,7 @@ pub(crate) const SGX_SCRATCH_READY: usize = 0x00d6_0060;
 pub(crate) const SGX_SCRATCH_STATUS: usize = 0x00d6_40c0;
 
 /* RTKit firmware endpoints & verified mailbox message framing */
+pub(crate) const EP_CRASHLOG: u8 = 0x01;
 pub(crate) const EP_FIRMWARE: u8 = 0x20;
 pub(crate) const EP_DOORBELL: u8 = 0x21;
 
@@ -54,4 +63,9 @@ pub(crate) const RTKIT_DB_G15S_RECV: u64 = 0x0087_0000_0000_0010;
 #[inline]
 pub(crate) const fn rtkit_msg_initdata(va: u64) -> u64 {
     (0x81 << 48) | (va & 0x0000_0fff_ffff_ffff)
+}
+
+#[inline]
+pub(crate) const fn rtkit_msg_log_buffer(va: u64, size: usize) -> u64 {
+    (0x9u64 << 52) | (((size >> 12) as u64) << 44) | (va & 0x0000_0fff_ffff_ffff)
 }

@@ -867,6 +867,18 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 	return cec;
 }
 
+/*
+ * The DCP firmware offers its CEC interface on every HDMI processor, also on
+ * Macs whose built-in HDMI port has no CEC (Apple lists the Macs that have it
+ * at support.apple.com/108928; no M1 or M2 Mac does). The DT marks the ports
+ * that have it; on any other port the driver starts no CEC service and
+ * registers no adapter.
+ */
+static bool dcp_cec_hw_wired(const struct apple_dcp *dcp)
+{
+	return dcp && dcp->hdmi_cec;
+}
+
 static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
 {
 	if (!dcp)
@@ -897,6 +909,8 @@ static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
  */
 static bool dcp_cec_has_endpoint(struct apple_dcp *dcp)
 {
+	if (!dcp_cec_hw_wired(dcp))
+		return false;
 	if (!IS_ERR_OR_NULL(dcp->avep) &&
 	    dcp_cec_endpoint_supported(dcp, dcp->avep->endpoint))
 		return true;
@@ -1143,7 +1157,8 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 	struct apple_epic_service *old = NULL;
 	struct dcp_cec *cec;
 
-	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+	if (!dcp_cec_hw_wired(dcp) ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    READ_ONCE(dcp->active_typec_route) ||
 	    !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return;
@@ -1496,7 +1511,8 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 	u32 endpoint;
 	int ret;
 
-	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+	if (!dcp_cec_hw_wired(dcp) ||
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    !IS_ERR_OR_NULL(dcp->avep))
 		return 0;
 

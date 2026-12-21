@@ -993,7 +993,6 @@ static int apple_pmp_report_wait_disp_14(struct device *supplier,
 static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
 {
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -2323,6 +2322,9 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	ret = apple_pmp_dram_parse(dev_fwnode(dev), &rep->dram);
 	if (ret && ret != -ENODATA)
 		return dev_err_probe(dev, ret, "invalid DRAM description\n");
+	if (ret == -ENODATA)
+		dev_warn_once(dev,
+			      "DT missing DRAM bandwidth description; DRAM sysfs reporting disabled\n");
 	if (!ret) {
 		ret = devm_device_add_group(dev, &apple_pmp_dram_group);
 		if (ret)
@@ -2409,6 +2411,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	PMP_PTD_OFFSETS(0x200, 0x208),
+	.update = PMP_FLOOR_UPDATE_BASE,
+	.dvfs_first = 0x210,
+	.dvfs_count = 0x30,
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
 };
@@ -2598,6 +2603,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 
@@ -3005,7 +3011,6 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 	int len = 0, ret = -ENODEV;
 
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -3262,6 +3267,36 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_request);
+
+/**
+ * apple_pmp_report_is_ready() - check whether a PMP report is bound and active
+ * @report_np: device tree node of the report region
+ *
+ * Return: true when the report is bound, not deferring requests (boot or system
+ * sleep), and the PMP is currently running; false otherwise.
+ */
+bool apple_pmp_report_is_ready(const struct device_node *report_np)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	bool ready = false;
+
+	if (!report_np)
+		return false;
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(report_np);
+	if (rep) {
+		spin_lock_irqsave(&rep->lock, flags);
+		ready = !rep->defer && (!rep->start || rep->start->ready);
+		spin_unlock_irqrestore(&rep->lock, flags);
+		if (ready)
+			ready = apple_pmp_report_running(rep);
+	}
+	rcu_read_unlock();
+
+	return ready;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_is_ready);
 
 static void apple_pmp_report_entry_restore(struct apple_pmp_report *rep,
 					   const struct apple_pmp_report_entry *ent,

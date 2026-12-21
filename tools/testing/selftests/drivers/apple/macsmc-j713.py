@@ -41,7 +41,22 @@ def main():
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint32_t smc_key;
-struct device { int unused; };
+struct device {
+    const char *compatible;
+    struct device *parent;
+    int pwren, afe;
+};
+static bool device_is_compatible(struct device *dev, const char *compat)
+{ return !strcmp(dev->compatible, compat); }
+static bool macsmc_gpio_has_consumer(struct device *dev, const char *prop, unsigned int pin)
+{
+    if (!strcmp(prop, "pwren-gpios"))
+        return dev->pwren == (int)pin;
+    assert(!strcmp(prop, "apple,afe-reset-gpios"));
+    return dev->afe == (int)pin;
+}
+#define dev_info(...) do { } while (0)
+#define bitmap_zero(b, bits) memset(b, 0, sizeof(b))
 struct apple_smc { int unused; };
 struct gpio_chip { void *data; };
 struct mutex { bool held; };
@@ -95,7 +110,8 @@ static int apple_smc_write_u64(struct apple_smc *smc, smc_key key, u64 value)
     return write_result;
 }
 ''']
-    for name in ("macsmc_gpio_is_j700_pcio", "macsmc_gpio_has_output_template",
+    for name in ("macsmc_gpio_is_pcio", "macsmc_gpio_has_output_template",
+                 "macsmc_gpio_legacy_pcio", "macsmc_gpio_legacy_radio", "macsmc_gpio_setup_outputs",
                  "macsmc_gpio_is_write_only", "macsmc_gpio_key",
                  "macsmc_gpio_get_direction", "macsmc_gpio_get", "macsmc_gpio_set"):
         marker = re.search(r"^static [^\n]+\b" + name + r"\(", source, re.M).group()
@@ -124,7 +140,39 @@ static void reset(struct macsmc_gpio *g, bool write_only, smc_key base)
 int main(void)
 {
     struct macsmc_gpio g;
-    reset(&g, true, _SMC_KEY("gP\0\0"));
+    struct device smc = { .compatible = "apple,t8132-smc" };
+    struct device gpio = { "apple,smc-gpio", &smc, 0x13, -1 };
+
+    /* A shared pin number alone must not turn an ordinary line into a radio output. */
+    reset(&g, false, _SMC_KEY("gP\0\0"));
+    g.dev = &gpio;
+    gpio.pwren = 18;
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(!macsmc_gpio_has_output_template(&g, WO_LINE));
+    gpio.pwren = 0x13;
+    smc.compatible = "apple,t6041-smc";
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(!macsmc_gpio_has_output_template(&g, WO_LINE));
+    smc.compatible = "apple,t6050-smc";
+    gpio.compatible = "apple,smc-low-gpio";
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(!macsmc_gpio_has_output_template(&g, WO_LINE));
+    gpio.compatible = "apple,smc-gpio";
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(g.output_template[WO_LINE] == WO_TEMPLATE && macsmc_gpio_is_write_only(&g, WO_LINE));
+
+    /* An explicit readable template wins over the old write-only default. */
+    reset(&g, false, _SMC_KEY("gP\0\0"));
+    g.dev = &gpio;
+    g.output_template[WO_LINE] = 0x40000;
+    set_bit(WO_LINE, g.output_template_valid);
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(g.output_template[WO_LINE] == 0x40000 && !macsmc_gpio_is_write_only(&g, WO_LINE));
+
+    reset(&g, false, _SMC_KEY("gP\0\0"));
+    g.dev = &gpio;
+    smc.compatible = "apple,t8132-smc";
+    macsmc_gpio_setup_outputs(&g);
     expect_native = true;
     CHECK(macsmc_gpio_get_direction(&g.gc, 0x13) == GPIO_LINE_DIRECTION_OUT);
     CHECK(macsmc_gpio_get(&g.gc, 0x13) == -EOPNOTSUPP);
@@ -185,15 +233,22 @@ int main(void)
     CHECK(macsmc_gpio_get(&g.gc, 0xe) == 1 && rw_count == 1 && last_cmd == CMD_OUTPUT);
     CHECK(!test_bit(0xe, g.output_level_known));
     /* J700's existing eight-byte pcIO contracts remain unchanged. */
-    reset(&g, false, _SMC_KEY("gP\0\0")); g.j700_pcio = true;
-    CHECK(macsmc_gpio_set(&g.gc, MACSMC_J700_RADIO_REG_ON_GPIO, 1) == 0);
+    reset(&g, false, _SMC_KEY("gP\0\0"));
+    smc.compatible = "apple,t8140-smc";
+    gpio.pwren = 8;
+    g.dev = &gpio;
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(macsmc_gpio_is_pcio(&g, 8) && !macsmc_gpio_is_pcio(&g, 19));
+    gpio.afe = 19;
+    macsmc_gpio_setup_outputs(&g);
+    CHECK(macsmc_gpio_set(&g.gc, MACSMC_PCIO_RADIO_REG_ON_GPIO, 1) == 0);
     CHECK(writes64 == 1 && writes32 == 0 && last_key == SMC_KEY(pcIO));
     CHECK(last64 == 0x0008000000800001ULL);
-    CHECK(macsmc_gpio_get(&g.gc, MACSMC_J700_RADIO_REG_ON_GPIO) == 1);
-    CHECK(macsmc_gpio_set(&g.gc, MACSMC_J700_AFE_RESET_GPIO, 1) == 0);
+    CHECK(macsmc_gpio_get(&g.gc, MACSMC_PCIO_RADIO_REG_ON_GPIO) == 1);
+    CHECK(macsmc_gpio_set(&g.gc, MACSMC_PCIO_AFE_RESET_GPIO, 1) == 0);
     CHECK(last64 == 0x0013000000010001ULL && writes64 == 2);
-    CHECK(macsmc_gpio_get_direction(&g.gc, MACSMC_J700_AFE_RESET_GPIO) == GPIO_LINE_DIRECTION_OUT);
-    CHECK(rw_count == 0 && !test_bit(MACSMC_J700_AFE_RESET_GPIO, g.output_level_known));
+    CHECK(macsmc_gpio_get_direction(&g.gc, MACSMC_PCIO_AFE_RESET_GPIO) == GPIO_LINE_DIRECTION_OUT);
+    CHECK(rw_count == 0 && !test_bit(MACSMC_PCIO_AFE_RESET_GPIO, g.output_level_known));
     printf("ok 1 - %u production SMC GPIO checks passed\n", checks);
     return 0;
 }

@@ -26,6 +26,17 @@ static struct glue_fixture *glue_new(struct kunit *test, bool with_hdcp)
 	return g;
 }
 
+/*
+ * prop_work runs on the system workqueue, so flushing h->wq does not wait for
+ * it. Stop it before the test frees h.
+ */
+static void glue_stop_work(struct dcp_hdcp *h)
+{
+	flush_workqueue(h->wq);
+	cancel_work_sync(&h->prop_work);
+	destroy_workqueue(h->wq);
+}
+
 static void glue_match_by_name(struct kunit *test)
 {
 	struct glue_fixture *g = glue_new(test, true);
@@ -114,8 +125,7 @@ static void glue_declined_open_forgets_slot(struct kunit *test)
 						    &in, sizeof(in), &out, sizeof(out)), 0);
 	KUNIT_EXPECT_EQ(test, g->h.ev_bits, 0);
 	KUNIT_EXPECT_EQ(test, g->h.q_head, 0);
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* Sessions announced for HDCP 1.x are recorded, never taken, and forgotten on teardown. */
@@ -222,8 +232,7 @@ static void glue_held_session_reused(struct kunit *test)
 	mutex_lock(&h->lock);
 	KUNIT_EXPECT_FALSE(test, dcp_hdcp_held(h));
 	mutex_unlock(&h->lock);
-	flush_workqueue(h->wq);
-	destroy_workqueue(h->wq);
+	glue_stop_work(h);
 }
 
 /* Unbind stops all work and unpublishes the state. */
@@ -244,7 +253,7 @@ static void glue_fini_unpublishes(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, READ_ONCE(g->dcp.hdcp));
 	KUNIT_EXPECT_TRUE(test, g->h.cancel);
 	/* Work queued after unbind never runs. */
-	KUNIT_EXPECT_FALSE(test, queue_work(system_wq, &g->h.teardown_work));
+	KUNIT_EXPECT_FALSE(test, queue_work(system_dfl_wq, &g->h.teardown_work));
 	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false));
 }
 
@@ -349,8 +358,7 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
 		}
 	}
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /*
@@ -418,8 +426,7 @@ static void glue_compact_session_pair_kept(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
 	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[4]);
 
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* iBoot connector state drives dcp_hdcp_want() when dcp->connector is NULL. */
@@ -946,6 +953,96 @@ static void glue_hib_reset_quiesces_owned_endpoints_without_shutdown(struct kuni
 	dcp_hdcp_hib_reset(&g->dcp);
 }
 
+static const struct drm_connector *glue_t8132_ext_conn;
+
+static bool glue_is_t8132_ext_stub(const struct drm_connector *conn)
+{
+	return conn == glue_t8132_ext_conn;
+}
+
+/*
+ * T8132 external outputs embed drm_connector in struct t8132_ext_out rather
+ * than struct apple_connector. dcp_hdcp_commit() and dcp_hdcp_atomic_check()
+ * must skip them before to_apple_connector(), while still updating real
+ * apple_connector instances in the same atomic commit.
+ */
+static void glue_commit_and_check_skip_t8132_ext(struct kunit *test)
+{
+	struct apple_connector *fake_ext = kunit_kzalloc(test, sizeof(*fake_ext), GFP_KERNEL);
+	struct apple_connector *real_conn = kunit_kzalloc(test, sizeof(*real_conn), GFP_KERNEL);
+	struct drm_atomic_commit *state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	struct __drm_connnectors_state *entries = kunit_kcalloc(test, 2, sizeof(*entries),
+								GFP_KERNEL);
+	struct drm_connector_state *ext_old = kunit_kzalloc(test, sizeof(*ext_old), GFP_KERNEL);
+	struct drm_connector_state *ext_new = kunit_kzalloc(test, sizeof(*ext_new), GFP_KERNEL);
+	struct drm_connector_state *real_old = kunit_kzalloc(test, sizeof(*real_old), GFP_KERNEL);
+	struct drm_connector_state *real_new = kunit_kzalloc(test, sizeof(*real_new), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fake_ext);
+	KUNIT_ASSERT_NOT_NULL(test, real_conn);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_NOT_NULL(test, entries);
+	KUNIT_ASSERT_NOT_NULL(test, ext_old);
+	KUNIT_ASSERT_NOT_NULL(test, ext_new);
+	KUNIT_ASSERT_NOT_NULL(test, real_old);
+	KUNIT_ASSERT_NOT_NULL(test, real_new);
+
+	/*
+	 * Poison fake_ext at apple_connector offsets: if dcp_hdcp_commit()
+	 * failed to skip a T8132 external connector, it would overwrite
+	 * hdcp_want/hdcp_type and dereference the poisoned dcp pointer.
+	 */
+	fake_ext->base.index = 0;
+	fake_ext->dcp = ERR_PTR(-EINVAL);
+	fake_ext->hdcp_attached = true;
+	fake_ext->hdcp_want = false;
+	fake_ext->hdcp_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+
+	real_conn->base.index = 1;
+	real_conn->dcp = NULL;
+	real_conn->hdcp_attached = true;
+	real_conn->hdcp_want = false;
+	real_conn->hdcp_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+
+	ext_old->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	ext_new->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	ext_new->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	ext_new->crtc = NULL;
+
+	real_old->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	real_new->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	real_new->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	real_new->crtc = NULL;
+
+	entries[0].ptr = &fake_ext->base;
+	entries[0].old_state = ext_old;
+	entries[0].new_state = ext_new;
+	entries[1].ptr = &real_conn->base;
+	entries[1].old_state = real_old;
+	entries[1].new_state = real_new;
+	state->num_connector = 2;
+	state->connectors = entries;
+
+	glue_t8132_ext_conn = &fake_ext->base;
+	kunit_activate_static_stub(test, dcp_hdcp_is_t8132_ext, glue_is_t8132_ext_stub);
+
+	dcp_hdcp_atomic_check(&fake_ext->base, state);
+	KUNIT_EXPECT_EQ(test, ext_new->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_ENABLED);
+
+	dcp_hdcp_atomic_check(&real_conn->base, state);
+	KUNIT_EXPECT_EQ(test, real_new->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_DESIRED);
+
+	dcp_hdcp_commit(state);
+	glue_t8132_ext_conn = NULL;
+
+	KUNIT_EXPECT_FALSE(test, fake_ext->hdcp_want);
+	KUNIT_EXPECT_EQ(test, fake_ext->hdcp_type, DRM_MODE_HDCP_CONTENT_TYPE0);
+	KUNIT_EXPECT_TRUE(test, real_conn->hdcp_want);
+	KUNIT_EXPECT_EQ(test, real_conn->hdcp_type, DRM_MODE_HDCP_CONTENT_TYPE1);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_dpdev_endpoint),
 	KUNIT_CASE(glue_if_endpoint),
@@ -962,6 +1059,7 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_flush_endpoints_drains_wq),
 	KUNIT_CASE(glue_hib_reset_clears_stale_services_and_reaccepts_ifaces),
 	KUNIT_CASE(glue_hib_reset_quiesces_owned_endpoints_without_shutdown),
+	KUNIT_CASE(glue_commit_and_check_skip_t8132_ext),
 	KUNIT_CASE(glue_run_without_relay_skips_stale_session),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),

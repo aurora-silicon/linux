@@ -877,9 +877,11 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6041_25G83 ||
 	    crc == AVE_FW_TEXT_CRC_T8132_25G83)
 		return &ave_layout_9003_78_0;
-	if (crc == 0x460c7a7c || crc == AVE_FW_TEXT_CRC_T6001_6070 ||
-	    crc == 0x25bfd039 || crc == AVE_FW_TEXT_CRC_T6020_6070 ||
-	    crc == AVE_FW_TEXT_CRC_T6021_6070 || crc == AVE_FW_TEXT_CRC_T6022_6070)
+	if (crc == AVE_FW_TEXT_CRC_T8103_22G74 || crc == 0x460c7a7c ||
+	    crc == AVE_FW_TEXT_CRC_T6001_6070 || crc == 0x25bfd039 ||
+	    crc == AVE_FW_TEXT_CRC_T6020_6070 ||
+	    crc == AVE_FW_TEXT_CRC_T6021_6070 ||
+	    crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
 	/*
 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
@@ -906,6 +908,7 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6040_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6030_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6031_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6000_26B123 ||
@@ -914,12 +917,11 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8152_26B7124)
 		return &ave_layout_26b123;
 	/*
-	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3
-	 * beta, speaks 26A428's layout: on the J815's 27.2 stub, H.264
-	 * Baseline (ffmpeg), H.264 and HEVC with B-frames (v4l2-ctl) encode
-	 * with it.
+	 * The M5's macOS 27.2 build (9013.55.1) uses the 26A428 command sizes
+	 * with per-frame rate control and forced keyframes, matching the T6050
+	 * 26B123 layout.
 	 */
 	if (crc == AVE_FW_TEXT_CRC_T8142_26B123)
-		return &ave_layout_26a428;
+		return &ave_layout_t6050_26b123;
 	return NULL;
 }

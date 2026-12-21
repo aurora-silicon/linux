@@ -71,6 +71,11 @@ those nodes. A probe with a valid handoff reports the verified CRCs without
 starting the coprocessor. An unknown layout refuses stream start before
 allocating session buffers or acquiring runtime power.
 
+T8103 (M1) with the macOS 13.5 (22G74) firmware (TEXT 0xcc000, DATA 0x128000,
+normalized TEXT CRC ``a82dae1d`` with the DATA link cell at TEXT 0x423c zeroed)
+speaks the 6070.11.1 command layout, maps ``reg[3]`` (``pmgr``, 0x24 bytes) as
+``extra0`` and validates TEXT and the DATA alias against the CPU DART filter.
+
 T8103 (M1) with the macOS 27.2 firmware (TEXT 0x114000, DATA 0x128000)
 encodes H.264 and HEVC. The bootloader fills the 64-bit cell at TEXT 0x423c
 with the firmware's alias of DATA, as it does for the 6070 builds; with the cell
@@ -97,13 +102,29 @@ T8122 (M3) with the macOS 27.2 firmware (TEXT 0x134000, DATA 0x128000, TEXT
 CRC ``918d70d3``) encodes H.264 and HEVC: the firmware boots on the boot
 configuration handshake as device 17 with handshake type 17 and speaks the
 26B123 command layout, while the coprocessor registers and their start are the
-T8112 ones. The rest of the M3 generation (T6030, T6031 and both dies of T6032)
-is probe-only. Its encoders have the T8112 register windows, interrupt order and
-power states, but their firmware builds have not been seen yet, so no build
-size is pinned: any
-loader-verified handoff binds, the probe logs both segment sizes and CRCs,
-and the coprocessor is never started. The nodes stay disabled until the
-loader hands their firmware over.
+T8112 ones.
+
+T6030 (M3 Pro) with the macOS 27.2 firmware (26B123) supports H.264 and
+HEVC encoding. It uses device 18 and handshake type 18 and restores DATA
+from the boot snapshot before each start.
+
+T6031 (M3 Max, J514c/J516c) with the macOS 27.2 firmware (26B123; 27.2.1
+26B131 ships it unchanged; TEXT 0x154000, DATA 0x134000, TEXT CRC
+``d9f7ebdf``) encodes H.264 and HEVC on both encoders, ave0 and ave1, as
+device 19 with handshake type 19 on the 6070 coprocessor registers using
+the 26B123 command layout. Each encoder needs its own node-local loader CRCs
+and exactly the two DARTs of its engine, and refuses to start unless both
+DARTs translate through the same Linux page table with TEXT mapped read-only
+and DATA writable. The earlier T6031 builds (14.7 and 25G83) and T6034 stay
+probe-only.
+
+Before the first T6031 firmware boot, the read-only ``dart_audit`` check
+reports an incomplete audit if the IPC buffer has yet to be allocated.
+Stream and firmware mapping errors still take precedence. Starting the
+encoder always requires a valid IPC mapping.
+
+Both dies of T6032 remain probe-only. The driver reports segment sizes
+and CRCs for a loader-verified handoff and leaves the coprocessor stopped.
 
 Command sizes, offsets, descriptor groups, constants, Process subtype and
 buffer sizes are selected by the verified TEXT CRC, independently of the

@@ -15,8 +15,14 @@
 
 #define __maybe_unused
 #define __force
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define MAX_ERRNO 4095
+static inline bool IS_ERR(const void *ptr)
+{
+	return (uintptr_t)ptr >= (uintptr_t)-MAX_ERRNO;
+}
 #define BIT(nr) (1UL << (nr))
 #define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
 #define FIELD_PREP(mask, val) (((uint64_t)(val) << __builtin_ctzll(mask)) & (mask))
@@ -448,6 +454,7 @@ static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits)
 #define MSG_ISSUE 0x6
 #define MSG_TERMINATE 0x8
 #define SIO_MAX_NINFLIGHT 4
+#define SIO_SHMEM_SIZE 0x1000
 #define SIO_NTAGS 16
 #define SIO_MAX_ERROR_COOKIES 16
 #define SIO_TERMINATE_TRIES 2
@@ -540,6 +547,7 @@ struct sio_data {
 	bool rpm_stopped;
 	bool rtk_unavailable;
 	bool hib_off;
+	bool hib_fw_running;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
@@ -550,7 +558,8 @@ struct sio_data {
 	const struct sio_dma_arrays *arrays;
 	u32 fifo_threshold;
 	u32 cfg_word4;
-	struct sio_shmem_chan_config shmem[2];
+	struct sio_shmem_chan_config shmem_storage[2];
+	void *shmem;
 	dma_addr_t shmem_iova;
 	void *responses;
 	dma_addr_t responses_iova;
@@ -958,6 +967,8 @@ static void run_autosuspend(struct device *dev)
 	dev->rpm_status = ret ? RPM_ACTIVE : RPM_SUSPENDED;
 }
 
+static int g_dummy_rtk;
+
 static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_data *hw)
 {
 	struct sio_chan *ch = &sio->channels[0];
@@ -971,9 +982,11 @@ static void reset_env(struct sio_data *sio, struct device *dev, struct sio_hw_da
 	dev->rpm_status = RPM_ACTIVE;
 	sio->hw = hw;
 	sio->dev = dev;
+	sio->rtk = &g_dummy_rtk;
 	sio->nchannels = 1;
 	sio->fifo_threshold = hw->fifo_threshold;
 	sio->cfg_word4 = hw->cfg_word4;
+	sio->shmem = sio->shmem_storage;
 
 	ch->host = sio;
 	ch->no = 0;
@@ -1557,17 +1570,59 @@ int main(void)
 		assert(!sio.rtk_shutdown_failed);
 
 		/* devres teardown must skip RTKit shutdown and still free v9 shmem. */
+		sio.shmem = sio.shmem_storage;
+		sio.responses = sio.shmem_storage;
+#ifdef SIO_FREE_SHMEM
+		sio_free_shmem(&sio);
+#else
 		sio_free_v9_shmem(&sio);
+#endif
 		assert(g_shutdown_calls == 0);
 		assert(g_dma_free_calls == 2);
 
 		/* If the SIO CPU failed to halt, DMA buffers must be retained. */
 		g_dma_free_calls = 0;
+		sio.shmem = sio.shmem_storage;
+		sio.responses = sio.shmem_storage;
 		sio.rtk_shutdown_failed = true;
+#ifdef SIO_FREE_SHMEM
+		sio_free_shmem(&sio);
+#else
 		sio_free_v9_shmem(&sio);
+#endif
 		assert(g_shutdown_calls == 0);
 		assert(g_dma_free_calls == 0);
 	}
+
+#ifdef SIO_FREE_SHMEM
+	/*
+	 * 11b. Non-array (!sio->arrays) active remove shuts down RTKit before
+	 *      mailbox_off and devres teardown frees the single SIO_SHMEM_SIZE buffer.
+	 */
+	reset_env(&sio, &dev, &hw);
+	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
+	{
+		struct platform_device pdev = { .dev = dev };
+
+		sio.arrays = NULL;
+		sio.shmem = sio.shmem_storage;
+		sio.shmem_iova = 0x4000;
+		pdev.dev.drvdata = &sio;
+		sio.dev = &pdev.dev;
+		sio_remove(&pdev);
+		assert(sio.removing);
+		assert(sio.rtk_stopped);
+		assert(g_shutdown_calls == 1);
+		assert(g_mailbox_off_calls == 1);
+		assert(g_shutdown_at_mailbox_off == 1);
+
+		sio_free_shmem(&sio);
+		assert(g_shutdown_calls == 1);
+		assert(g_dma_free_calls == 1);
+		assert(!sio.shmem);
+		assert(sio.shmem_iova == 0);
+	}
+#endif
 #endif
 
 	printf("all 11 SIO runtime PM issue lifecycle scenarios passed\n");

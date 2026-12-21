@@ -396,13 +396,13 @@ pub(crate) fn admit(pdev: &platform::Device<Core<'_>>, soc: &Soc) -> Result<Reso
         let res = pdev
             .resource_by_name(name)
             .ok_or_else(|| refuse("missing register window", EINVAL))?;
-        if res.start() != base || res.size() < min_size {
+        if res.start() != base || res.size().into_raw() < min_size {
             dev_info!(
                 dev,
                 "M3: not admitted: {:?} window {:#x}+{:#x}, need {:#x}+{:#x} or larger\n",
                 name,
                 res.start(),
-                res.size(),
+                res.size().into_raw(),
                 base,
                 min_size
             );
@@ -439,7 +439,7 @@ pub(crate) fn admit(pdev: &platform::Device<Core<'_>>, soc: &Soc) -> Result<Reso
         })?;
         regions[i] = Region {
             base: res.start(),
-            size: res.size(),
+            size: res.size().into_raw(),
         };
     }
     dev_info!(dev, "M3: reserved resources {:?}\n", regions);
@@ -494,6 +494,7 @@ pub(crate) fn identify(
     dev: &device::Device,
     text: &[u8],
     stkg_sha256: &[u8; 32],
+    resources: &Resources,
     images: &'static [KnownImage],
 ) -> Option<&'static KnownImage> {
     let info = image_info(text);
@@ -520,10 +521,23 @@ pub(crate) fn identify(
     );
     let image = images.iter().find(|image| image.accepts_runtime(uuid, stkg_sha256));
     match image {
-        Some(image) => dev_info!(dev, "M3: GPU firmware identified as {}\n", image.name),
-        None => dev_err!(dev, "M3: loaded GPU firmware is not a known image\n"),
+        Some(image) => {
+            dev_info!(dev, "M3: GPU firmware identified as {}\n", image.name);
+            Some(image)
+        }
+        None => {
+            let fallback = crate::m3::m3_firmware::fallback_image(images, text.len(), resources);
+            match fallback {
+                Some(image) => dev_warn!(
+                    dev,
+                    "M3: loaded GPU firmware not in hash table; falling back to {}\n",
+                    image.name
+                ),
+                None => dev_err!(dev, "M3: loaded GPU firmware is not a known image\n"),
+            }
+            fallback
+        }
     }
-    image
 }
 
 /// Whether the reserved-memory node behind the GPU memory region `name` is no-map.
