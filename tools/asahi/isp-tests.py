@@ -150,7 +150,7 @@ def main():
             bodies['ipc_chan_handle'] = bodies['ipc_chan_handle'].replace(
                 'for (u32 i = 0; i < chan->num; i++)', 'while (1)')
     if args.suite in ['buffers', 'returns', 'queue']:
-        helpers = ['isp_rendered_in_flight', 'isp_alloc_discard', 'isp_free_discard']
+        helpers = ['isp_rendered_in_flight', 'isp_alloc_discard', 'isp_free_discard', 'isp_alloc_meta_surfaces']
         bodies = {**{n: function(inputs['isp-v4l2.c'], n) for n in helpers}, **bodies}
     if 'isp_append_meta(' in bodies.get('isp_submit_buffers', ''):
         bodies = {'isp_append_meta': function(
