@@ -239,7 +239,8 @@ static int avd_apple_submit(struct avd_dev *avd, struct avd_frame *f)
 	u32 selector;
 	int ret;
 
-	if (!ops || !ops->pack_cmd || !f->fp->cpu || f->ctx->client_id >= 1024)
+	if (!ops || !ops->pack_cmd || !f->fp || !f->fp->cpu ||
+	    f->fp->size < 8 || f->ctx->client_id >= 1024)
 		return -EOPNOTSUPP;
 	/* SPEC 5.2 prefix precedes the codec-specific builder. */
 	selector = get_unaligned_le32(f->fp->cpu + 4) & 0xf;
@@ -252,11 +253,35 @@ static int avd_apple_submit(struct avd_dev *avd, struct avd_frame *f)
 	return avd_apple_send(avd, f->cmd);
 }
 
+bool avd_apple_complete_reply(struct avd_dev *avd,
+			      const struct avd_apple_reply *reply)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool accepted = false;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		struct avd_frame *f = &avd->frames[i];
+
+		if (f->state == AVD_FRAME_SUBMITTED && f->ctx &&
+		    f->frame_num == reply->frame &&
+		    f->ctx->client_id == reply->client) {
+			dma_rmb();
+			accepted = avd_slot_complete(f, f->tag, reply->status);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return accepted;
+}
+
 static irqreturn_t avd_apple_irq(struct avd_dev *avd)
 {
 	struct avd_apple *apple = avd->backend_priv;
 	const struct avd_apple_hw *hw = apple->hw;
 	unsigned int budget = AVD_APPLE_SHADOW_SIZE;
+	bool completed = false;
 
 	while (budget-- && (readl(apple->regs + hw->receive_status) & hw->receive_pending)) {
 		unsigned int next = (apple->shadow_write + 1) & 63;
@@ -285,18 +310,11 @@ static irqreturn_t avd_apple_irq(struct avd_dev *avd)
 		ret = avd_apple_parse_reply(record, ARRAY_SIZE(record), &hw->reply, &reply);
 		if (ret)
 			continue;
-		for (i = 0; i < AVD_MAX_FRAMES; i++) {
-			struct avd_frame *f = &avd->frames[i];
-
-			if (f->state == AVD_FRAME_SUBMITTED && f->frame_num == reply.frame &&
-			    f->ctx->client_id == reply.client) {
-				dma_rmb();
-				avd_frame_complete(avd, f->tag, reply.status);
-				break;
-			}
-		}
+		if (avd_apple_complete_reply(avd, &reply))
+			completed = true;
 	}
-	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+	if (completed)
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	return IRQ_HANDLED;
 }
 
