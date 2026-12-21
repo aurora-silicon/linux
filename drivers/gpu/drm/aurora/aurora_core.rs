@@ -7213,7 +7213,8 @@ mod tests {
         let before = fence::now_ns();
         let (_f1, s1) = ok!(slot.push(true));
         let mut pass = None;
-        eqs!(slot.retire_hardirq_with_feed(s1, 1000 * shim::timer_freq(), |start, end| {
+        eqs!(slot.retire_hardirq_with_feed(s1, 1000 * shim::timer_freq(), |start, end, measured| {
+            checks!(!measured);
             pass = Some((start, end));
         }) => 1);
         let elapsed = shim::ns_to_counter(fence::now_ns() - before, HZ).max(1);
@@ -13917,6 +13918,194 @@ mod tests {
         assert!(det.wanted(last_now));
         assert!(det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
         assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+    }
+
+    #[test]
+    fn test_clpc_busy_share_honest_exec() {
+        use fence::{FwTimes, COMMAND_TIMESTAMP_HZ as HZ};
+        use power::{
+            ClpcBusyAction as A, ClpcBusyShare, CLPC_BUSY_IDLE_RESET_NS as IDLE_RST,
+            CLPC_BUSY_LONG_NS as LONG_NS, CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 4_000_000_000;
+        const US_TICKS: u64 = HZ / 1_000_000;
+
+        // (a) Paced light video: 24 frames over 200 ms, each paying 2x wake+queue overhead
+        // (1620 us wall busy per 8333 us frame -> ~194 permille wall) with 500 us real GPU
+        // execution per frame (12 ms / 200 ms -> 60 permille exec). Honest share must report
+        // ~60 permille rather than inflated ~200 permille wall time.
+        let det = fw::FeedDetector::new_gated(HZ);
+        let mut s = ClpcBusyShare::new();
+        let mut t = T0;
+        let mut hw = 10_000_000u64;
+        let mut got = None;
+        for _ in 0..24 {
+            if let Some(act) = s.on_publish(t) { got = Some(act); }
+            det.note_pass(1, hw, hw + 500 * US_TICKS, t + 1_620_000, true);
+            let (exec_ns, unmeasured) = det.take_clpc_exec();
+            s.record_exec(exec_ns, unmeasured);
+            if let Some(act) = s.on_drain(t + 1_620_000) { got = Some(act); }
+            hw += 8_333 * US_TICKS;
+            t += 8_333_333;
+        }
+        let act = got.or_else(|| s.on_service(T0 + WIN, false));
+        eqs!(act => Some(A::Set(60)));
+
+        // Overlapping in-order passes accumulate union (end - eff_start) without double-counting.
+        let det_ov = fw::FeedDetector::new_gated(HZ);
+        det_ov.note_pass(1, 1000 * US_TICKS, 1600 * US_TICKS, T0, true); // +600 us
+        det_ov.note_pass(2, 1300 * US_TICKS, 1900 * US_TICKS, T0 + 1, true); // +300 us
+        eqs!(det_ov.take_clpc_exec() => (900_000, false));
+        eqs!(det_ov.take_clpc_exec() => (0, false));
+
+        // Out-of-order retirements (render [3.0, 3.3] ms before compute [0.5, 3.2] ms with
+        // end <= global_prev, and render [3.0, 3.3] ms before compute [0.5, 3.4] ms with
+        // end > global_prev && start < prev_start) must flag unmeasured_pass so the window
+        // falls back cleanly to wall time instead of under-counting execution time.
+        let det_ooo_end = fw::FeedDetector::new_gated(HZ);
+        det_ooo_end.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
+        det_ooo_end.note_pass(2, 500 * US_TICKS, 3200 * US_TICKS, T0 + 1, true);
+        let (exec_end, unm_end) = det_ooo_end.take_clpc_exec();
+        assert!(unm_end);
+        let mut s_ooo_end = ClpcBusyShare::new();
+        eqs!(s_ooo_end.on_publish(T0) => None);
+        s_ooo_end.record_exec(exec_end, unm_end);
+        eqs!(s_ooo_end.on_drain(T0 + 40_000_000) => None);
+        eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_ooo_end.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
+        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(400)));
+
+        let det_ooo_start = fw::FeedDetector::new_gated(HZ);
+        det_ooo_start.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
+        det_ooo_start.note_pass(2, 500 * US_TICKS, 3400 * US_TICKS, T0 + 1, true);
+        let (exec_start, unm_start) = det_ooo_start.take_clpc_exec();
+        assert!(unm_start);
+        let mut s_ooo_start = ClpcBusyShare::new();
+        eqs!(s_ooo_start.on_publish(T0) => None);
+        s_ooo_start.record_exec(exec_start, unm_start);
+        eqs!(s_ooo_start.on_drain(T0 + 40_000_000) => None);
+        eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
+        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(400)));
+
+        // (b) StampSlot::retire_hardirq_with_feed flags measured=true with HW timestamps
+        // and measured=false when HW timestamps are missing (synthetic, zero gpu_ts, or failed).
+        let (_usage, slot) = c4_usage_slot!();
+        let det_slot = fw::FeedDetector::new_gated(HZ);
+        let hw_ticks = [2000 * US_TICKS, 2500 * US_TICKS];
+        let (_, st_hw) = ok!(c4_slot_push(&slot, false, FwTimes::G17pRender(hw_ticks.as_ptr())));
+        eqs!(slot.retire_hardirq_with_feed(st_hw, 3000 * US_TICKS, |a, b, m| {
+            det_slot.note_pass(1, a, b, T0, m);
+        }) => 1);
+        eqs!(det_slot.take_clpc_exec() => (500_000, false));
+
+        let (_, st_syn) = ok!(c4_slot_push(&slot, false, FwTimes::None));
+        eqs!(slot.retire_hardirq_with_feed(st_syn, 4000 * US_TICKS, |a, b, m| {
+            det_slot.note_pass(1, a, b, T0 + 1_000_000, m);
+        }) => 1);
+        eqs!(det_slot.take_clpc_exec() => (0, true));
+
+        let (_, st_zero) = ok!(c4_slot_push(&slot, false, FwTimes::None));
+        eqs!(slot.retire_hardirq_with_feed(st_zero, 0, |a, b, m| {
+            det_slot.note_pass(1, a, b, T0 + 2_000_000, m);
+        }) => 1);
+        eqs!(det_slot.take_clpc_exec() => (0, true));
+
+        let fail_ticks = [2000 * US_TICKS, 2000 * US_TICKS];
+        let (_, st_fail) =
+            ok!(c4_slot_push(&slot, false, FwTimes::G17pRender(fail_ticks.as_ptr())));
+        eqs!(slot.retire_hardirq_with_feed(st_fail, 5000 * US_TICKS, |a, b, m| {
+            det_slot.note_pass(1, a, b, T0 + 3_000_000, m);
+        }) => 1);
+        eqs!(det_slot.take_clpc_exec() => (0, true));
+
+        // Unmeasured pass forces wall fallback for that window, then next measured window
+        // returns to honest exec share.
+        let mut s_unm = ClpcBusyShare::new();
+        eqs!(s_unm.on_publish(T0) => None);
+        s_unm.record_exec(5_000_000, false);
+        eqs!(s_unm.on_drain(T0 + 20_000_000) => None);
+        eqs!(s_unm.on_publish(T0 + 110_000_000) => None);
+        s_unm.record_exec(5_000_000, false); // total 10 ms -> 50 permille exec
+        s_unm.record_exec(0, true); // synthetic/unmeasured pass in same window
+        eqs!(s_unm.on_drain(T0 + 130_000_000) => None); // total 40 ms -> 200 permille wall
+        eqs!(s_unm.on_service(T0 + WIN, false) => Some(A::Set(200)));
+        // Next window has only measured passes -> reports honest exec (50 permille).
+        let t2 = T0 + WIN + 10_000_000;
+        eqs!(s_unm.on_publish(t2) => None);
+        s_unm.record_exec(5_000_000, false);
+        eqs!(s_unm.on_drain(t2 + 20_000_000) => None);
+        eqs!(s_unm.on_publish(t2 + 110_000_000) => None);
+        s_unm.record_exec(5_000_000, false);
+        eqs!(s_unm.on_drain(t2 + 130_000_000) => None);
+        eqs!(s_unm.on_service(T0 + 2 * WIN, false) => Some(A::Set(50)));
+
+        // (c) Wall >= 500 permille guard: 499 permille wall uses exec, 500 permille uses wall.
+        let mut s_499 = ClpcBusyShare::new();
+        eqs!(s_499.on_publish(T0) => None);
+        eqs!(s_499.on_drain(T0 + 33_266_667) => None);
+        eqs!(s_499.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_499.on_drain(T0 + 93_266_667) => None);
+        eqs!(s_499.on_publish(T0 + 120_000_000) => None);
+        s_499.record_exec(20_000_000, false); // 100 permille exec
+        // total wall = 99_800_000 ns -> 499 permille
+        eqs!(s_499.on_drain(T0 + 153_266_666) => None);
+        eqs!(s_499.on_service(T0 + WIN, false) => Some(A::Set(100)));
+
+        let mut s_500 = ClpcBusyShare::new();
+        eqs!(s_500.on_publish(T0) => None);
+        eqs!(s_500.on_drain(T0 + 35_000_000) => None);
+        eqs!(s_500.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_500.on_drain(T0 + 95_000_000) => None);
+        eqs!(s_500.on_publish(T0 + 120_000_000) => None);
+        s_500.record_exec(20_000_000, false); // 100 permille exec
+        // total wall = 100_000_000 ns -> 500 permille
+        eqs!(s_500.on_drain(T0 + 150_000_000) => None);
+        eqs!(s_500.on_service(T0 + WIN, false) => Some(A::Set(500)));
+
+        // Long run (>= 50 ms) always reports 1000 even if measured exec was small, and
+        // high-duty partial window (>= 800 permille wall over >= 50 ms) still fast-lifts to 1000.
+        let mut s_long = ClpcBusyShare::new();
+        eqs!(s_long.on_publish(T0) => None);
+        s_long.record_exec(2_000_000, false);
+        eqs!(s_long.on_service(T0 + WIN, true) => Some(A::Set(1000)));
+
+        let mut s_lift = ClpcBusyShare::new();
+        eqs!(s_lift.on_publish(T0) => None);
+        s_lift.record_exec(5_000_000, false);
+        eqs!(s_lift.on_drain(T0 + 10_000_000) => None);
+        eqs!(s_lift.on_publish(T0 + 105_000_000) => None);
+        s_lift.record_exec(5_000_000, false);
+        eqs!(s_lift.on_drain(T0 + 115_000_000) => None);
+        eqs!(s_lift.on_service(T0 + WIN, false) => Some(A::Set(50)));
+        let tl = T0 + WIN + 1_000_000;
+        eqs!(s_lift.on_publish(tl) => None);
+        s_lift.record_exec(5_000_000, false);
+        eqs!(s_lift.on_drain(tl + 25_000_000) => None);
+        eqs!(s_lift.on_publish(tl + 27_000_000) => None);
+        eqs!(s_lift.on_service(tl + LONG_NS, true) => Some(A::Set(1000)));
+
+        // Straddling in-flight pass at window close is counted so active work is not
+        // under-reported, and stale idle reset clears prior exec/unmeasured state.
+        let mut s_inf = ClpcBusyShare::new();
+        eqs!(s_inf.on_publish(T0) => None);
+        s_inf.record_exec(1_000_000, false);
+        eqs!(s_inf.on_drain(T0 + 2_000_000) => None);
+        eqs!(s_inf.on_publish(T0 + 90_000_000) => None);
+        eqs!(s_inf.on_drain(T0 + 91_000_000) => None);
+        eqs!(s_inf.on_publish(T0 + 165_000_000) => None);
+        // 35 ms still in flight at window close: exec_ns = 1 + 35 = 36 ms -> 180 permille.
+        eqs!(s_inf.on_service(T0 + WIN, true) => Some(A::Set(180)));
+        eqs!(s_inf.on_drain(T0 + WIN + 5_000_000) => None);
+        s_inf.record_exec(1_000_000, true);
+        let t_post = T0 + WIN + 5_000_000 + IDLE_RST;
+        eqs!(s_inf.on_publish(t_post) => Some(A::Clear));
+        s_inf.record_exec(2_000_000, false);
+        eqs!(s_inf.on_drain(t_post + 10_000_000) => None);
+        eqs!(s_inf.on_publish(t_post + 105_000_000) => None);
+        s_inf.record_exec(2_000_000, false);
+        eqs!(s_inf.on_drain(t_post + 115_000_000) => None);
+        eqs!(s_inf.on_service(t_post + WIN, false) => Some(A::Set(20)));
     }
 
     #[test]
