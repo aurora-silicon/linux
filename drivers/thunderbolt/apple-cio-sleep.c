@@ -146,6 +146,12 @@ static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 	phy = devm_of_phy_get(anhi->dev, anhi->acio->np, "cio");
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
+	if (!apple_atcphy_cio_sleep_supported(phy))
+		return -EOPNOTSUPP;
+	/* Publish the DART binding to PCIe-C only once all other setup succeeded. */
+	ret = devm_add_action_or_reset(anhi->dev, apple_nhi_cio_s2idle_drop, anhi);
+	if (ret)
+		return ret;
 	ret = of_parse_phandle_with_args(anhi->np, "iommus", "#iommu-cells", 0, &args);
 	if (ret)
 		return ret;
@@ -155,10 +161,6 @@ static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 		return -EPROBE_DEFER;
 	ret = apple_dart_cio_bind(anhi->dev, &dart->dev, &anhi->cio_dart);
 	put_device(&dart->dev);
-	if (ret)
-		return ret;
-	/* No plan yet: nothing to drop if this fails. */
-	ret = devm_add_action_or_reset(anhi->dev, apple_nhi_cio_s2idle_drop, anhi);
 	if (ret)
 		return ret;
 	anhi->cio_phy = phy;
@@ -531,8 +533,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 				 ret);
 		return 0;
 	}
-	if (anhi->acio->hw != &apple_cio_t8132_hw ||
-	    !apple_t8132_cio_sleep())
+	if (anhi->acio->hw != &apple_cio_t8132_hw)
 		return 0;
 	ret = apple_nhi_cio_bind_owner(anhi);
 	if (ret == -EPROBE_DEFER)

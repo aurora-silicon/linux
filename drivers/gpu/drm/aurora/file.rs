@@ -19,7 +19,7 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
-use crate::chip::{ChipSpec, MAX_QUEUE_POOL};
+use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
 use crate::fw::Firmware;
@@ -123,7 +123,7 @@ impl FileQuota {
             pin_init!(Self {
                 pools: [
                     spec.user_asid_count() as u32,
-                    MAX_QUEUE_POOL,
+                    spec.queue_pool(),
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
@@ -209,12 +209,297 @@ impl Drop for QuotaClaim {
     }
 }
 
+type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
+type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
+
+/// A scan borrows the list, but closing the file must still destroy its
+/// queues on the closing task, outside the list lock.
+struct FileQueues(Queues);
+
+impl Drop for FileQueues {
+    fn drop(&mut self) {
+        let queues = core::mem::take(&mut *self.0.lock());
+        drop(queues);
+    }
+}
+
+/// Linux `SHRINK_STOP` (`~0UL`): tell `mm/shrinker.c` this pass cannot make progress.
+const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
+/// Stack snapshot cap for direct-reclaim shrinker scans (zero heap allocation in shrinker).
+const SHRINK_SNAPSHOT_MAX: usize = 64;
+
+fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -> bool {
+    // A VM between queues has no queue to check firmware state.
+    if attached == 0 && (!fw.is_healthy() || fw.stopped()) {
+        return false;
+    }
+    if fw.spec().is_tier3() && !fw.tier3_vm_idle_trylock(vm.uid()) {
+        return false;
+    }
+    let Some(qs) = queues.try_lock() else {
+        return false;
+    };
+    let mut count = 0;
+    for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, vm)) {
+        if !q.idle_for_reclaim() {
+            return false;
+        }
+        count += 1;
+    }
+    // Includes queues between attachment and publication, and queues
+    // removed from the file but still draining in their destructor.
+    count == attached
+}
+
+/// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
+struct IdleShrinker {
+    candidates: Candidates,
+    fw: Arc<Firmware>,
+    ledger: Arc<gem::Ledger>,
+    raw: *mut bindings::shrinker,
+}
+
+// SAFETY: Shrinker core serializes callback lifetimes until `shrinker_free` returns;
+// all inner fields are `Arc`-backed and internally synchronized.
+unsafe impl Send for IdleShrinker {}
+// SAFETY: Callbacks use only atomic loads and non-blocking `try_lock` operations.
+unsafe impl Sync for IdleShrinker {}
+
+impl IdleShrinker {
+    fn new(
+        candidates: Candidates,
+        fw: Arc<Firmware>,
+        ledger: Arc<gem::Ledger>,
+    ) -> Result<KBox<Self>> {
+        let mut owner = KBox::new(
+            Self {
+                candidates,
+                fw,
+                ledger,
+                raw: core::ptr::null_mut(),
+            },
+            GFP_KERNEL,
+        )?;
+        // SAFETY: Static NUL-terminated name with no format specifiers.
+        let raw = unsafe { bindings::shrinker_alloc(0, c"aurora-idle-vm".as_char_ptr()) };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        owner.raw = raw;
+        // SAFETY: Newly allocated shrinker is exclusively owned prior to registration;
+        // `owner` lives in a stable `KBox` until `Drop` calls `shrinker_free(raw)`.
+        unsafe {
+            (*raw).count_objects = Some(Self::count);
+            (*raw).scan_objects = Some(Self::scan);
+            (*raw).private_data = core::ptr::from_ref(&*owner).cast_mut().cast();
+            (*raw).seeks = 2;
+            (*raw).batch = 256;
+            bindings::shrinker_register(raw);
+        }
+        Ok(owner)
+    }
+
+    /// Count reclaimable pages across idle private GPU VMs.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be this owner's live registered shrinker with valid `private_data`.
+    unsafe extern "C" fn count(
+        raw: *mut bindings::shrinker,
+        _sc: *mut bindings::shrink_control,
+    ) -> kernel::ffi::c_ulong {
+        // SAFETY: Registered shrinker keeps `owner` alive until `shrinker_free` drains callbacks.
+        let owner = unsafe { &*((*raw).private_data as *const Self) };
+        if owner.ledger.held_bytes() == 0 || !owner.fw.is_healthy() || owner.fw.stopped() {
+            return 0;
+        }
+        let Some(list) = owner.candidates.try_lock() else {
+            return 0;
+        };
+        let mut pages = 0u64;
+        for (vm, queues) in list.iter() {
+            pages = pages.saturating_add(vm.reclaim_idle_count(
+                gem::SHRINK_BO_BYTES,
+                |attached| queues_drained(&owner.fw, vm, queues, attached),
+            ));
+        }
+        kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
+    }
+
+    /// Reclaim idle private GPU VM pages under kernel memory pressure.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be this owner's live registered shrinker and `sc` must be valid.
+    unsafe extern "C" fn scan(
+        raw: *mut bindings::shrinker,
+        sc: *mut bindings::shrink_control,
+    ) -> kernel::ffi::c_ulong {
+        // SAFETY: Registered shrinker keeps `owner` alive until `shrinker_free` drains callbacks.
+        let owner = unsafe { &*((*raw).private_data as *const Self) };
+        if owner.ledger.held_bytes() == 0 || !owner.fw.is_healthy() || owner.fw.stopped() {
+            return SHRINK_STOP;
+        }
+        // SAFETY: Shrinker core passes a valid `shrink_control`.
+        let nr_to_scan = unsafe { (*sc).nr_to_scan };
+        let mut target = u64::try_from(nr_to_scan)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(PAGE_SIZE as u64);
+        if target == 0 {
+            return 0;
+        }
+        // Snapshot onto the stack so direct reclaim never recurses into `GFP_KERNEL`.
+        let mut snapshot: [Option<(Arc<Vm>, Queues)>; SHRINK_SNAPSHOT_MAX] =
+            [const { None }; SHRINK_SNAPSHOT_MAX];
+        let mut snap_n = 0usize;
+        {
+            let Some(list) = owner.candidates.try_lock() else {
+                return SHRINK_STOP;
+            };
+            for (vm, queues) in list.iter() {
+                if snap_n >= SHRINK_SNAPSHOT_MAX {
+                    break;
+                }
+                snapshot[snap_n] = Some((vm.clone(), queues.clone()));
+                snap_n += 1;
+            }
+        }
+        let mut total_freed = 0u64;
+        /* Pass 1: purge DONTNEED objects from all VMs, including active VMs. */
+        for slot in snapshot.iter().take(snap_n) {
+            let Some((vm, _)) = slot.as_ref() else { continue };
+            let freed = vm.purge_advised_pages(target);
+            total_freed = total_freed.saturating_add(freed);
+            if freed >= target {
+                target = 0;
+                break;
+            }
+            target -= freed;
+        }
+        /* Pass 2: evict idle VMs if target is still unmet. */
+        if target > 0 {
+            for slot in snapshot.iter_mut().take(snap_n) {
+                let Some((vm, queues)) = slot.take() else { continue };
+                /* Release retired TsVmap pins on idle queues before inspecting BOs. */
+                if owner.fw.spec().is_classic() {
+                    vm.drain_classic_render_timestamps_trylock();
+                } else if owner.fw.spec().is_tier3() {
+                    owner.fw.drain_tier3_timestamps_trylock();
+                }
+                if let Some(qs) = queues.try_lock() {
+                    for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
+                        q.drain_retired_timestamps_trylock();
+                    }
+                }
+                let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
+                    queues_drained(&owner.fw, &vm, &queues, attached)
+                });
+                total_freed = total_freed.saturating_add(freed);
+                if freed >= target {
+                    target = 0;
+                    break;
+                }
+                target -= freed;
+            }
+        }
+        if target > 0 {
+            owner.fw.request_pressure_shrink();
+        }
+        let pages = total_freed / PAGE_SIZE as u64;
+        if pages == 0 {
+            SHRINK_STOP
+        } else {
+            kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
+        }
+    }
+}
+
+impl Drop for IdleShrinker {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: Sole owner of registration; drains all callbacks before drop finishes.
+            unsafe { bindings::shrinker_free(self.raw) };
+        }
+    }
+}
+
+/// Snapshot references so page release never holds the registry lock.
+pub(crate) struct IdleVms {
+    candidates: Candidates,
+    _shrinker: Option<KBox<IdleShrinker>>,
+}
+
+impl IdleVms {
+    pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
+        let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        let shrinker = if ledger.capacity != 0 {
+            Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            candidates,
+            _shrinker: shrinker,
+        })
+    }
+
+    fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
+        if reg.ledger.pressed() {
+            reg.fw.request_pressure_shrink();
+        }
+        let mut target = reg.ledger.scan_target(incoming);
+        if target == 0 { return; }
+        let mut snapshot = KVec::new();
+        {
+            let Some(list) = self.candidates.try_lock() else { return };
+            for (vm, queues) in list.iter() {
+                if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
+            }
+        }
+        /* Pass 1: purge DONTNEED objects from all VMs, including active/requester VMs. */
+        for (vm, _) in snapshot.iter() {
+            let freed = vm.purge_advised_pages(target);
+            if freed >= target { return; }
+            target -= freed;
+        }
+        /* Pass 2: evict idle non-requester VMs if target is still unmet. */
+        for (vm, queues) in snapshot {
+            if requester.is_some_and(|own| Arc::ptr_eq(own, &vm)) { continue; }
+            /* Release retired TsVmap pins on idle queues before inspecting BOs. */
+            if reg.spec.is_classic() {
+                vm.drain_classic_render_timestamps_trylock();
+            } else if reg.spec.is_tier3() {
+                reg.fw.drain_tier3_timestamps_trylock();
+            }
+            if let Some(qs) = queues.try_lock() {
+                for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
+                    q.drain_retired_timestamps_trylock();
+                }
+            }
+            let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
+                queues_drained(&reg.fw, &vm, &queues, attached)
+            });
+            if freed >= target { return; }
+            target -= freed;
+        }
+        if target > 0 {
+            reg.fw.request_pressure_shrink();
+        }
+    }
+}
+
 /// A VM in a file's VM list. Dropping it (`VM_DESTROY` or closing the file) tells the VM that
 /// userspace can no longer reach it.
-struct UserVm(Arc<Vm>);
+struct UserVm(Arc<Vm>, Option<Candidates>);
 
 impl Drop for UserVm {
     fn drop(&mut self) {
+        if let Some(pool) = &self.1 {
+            let mut list = pool.lock();
+            if let Some(i) = list.iter().position(|(vm, _)| Arc::ptr_eq(vm, &self.0)) {
+                list.swap_remove(i);
+            }
+        }
         Vm::note_user_released(&self.0);
     }
 }
@@ -223,8 +508,7 @@ impl Drop for UserVm {
 pub(crate) struct AuroraFile {
     #[pin]
     vms: Mutex<KVec<UserVm>>,
-    #[pin]
-    queues: Mutex<KVec<Arc<Queue>>>,
+    queues: FileQueues,
     quota: Arc<FileQuota>,
     /// Busy time of this file's commands, from firmware ticks.
     usage: Arc<EngineTime>,
@@ -259,10 +543,11 @@ impl drm::file::DriverFile for AuroraFile {
         };
         let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
         let mem = Arc::new(gem::FileMem::new(), GFP_KERNEL)?;
+        let queues = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
-                queues <- new_mutex!(KVec::new()),
+                queues: FileQueues(queues),
                 quota,
                 usage,
                 mem,
@@ -283,6 +568,7 @@ impl drm::file::DriverFile for AuroraFile {
         Some(drm::file::MemoryStats {
             private: total,
             resident: Some(resident),
+            purgeable: Some(self.mem.purgeable()),
             ..Default::default()
         })
     }
@@ -309,7 +595,7 @@ impl AuroraFile {
     }
 
     fn find_queue(&self, queue_id: u32) -> Result<Arc<Queue>> {
-        let g = self.queues.lock();
+        let g = self.queues.0.lock();
         g.iter().find(|q| q.id == queue_id).cloned().ok_or(ENOENT)
     }
 
@@ -327,10 +613,18 @@ impl AuroraFile {
         }
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        if reg.ledger.capacity != 0 {
+            args.memory_limit = reg.ledger.capacity;
+            args.client_memory_limit = reg.ledger.client_capacity();
+        }
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
-        if reg.spec.compute_visible_completion() {
+        if reg.spec.is_tier3() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SCRATCH_HELPERS);
+        }
+        if !reg.spec.is_classic() && reg.spec.compute_visible_completion() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         }
@@ -341,6 +635,24 @@ impl AuroraFile {
         if reg.compute_policy.is_some() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
+        }
+        if reg.spec.is_hal400()
+            && crate::hal400::UmaPlan::for_topology(
+                reg.topo.num_cores_total,
+                reg.fw.g18_dir_lanes(),
+            )
+            .is_ok()
+        {
+            args.feat_compat |= u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES,
+            ) | u64::from(
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
+            );
+            if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+                args.feat_compat |= u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
+                );
+            }
         }
         if reg.fw.compute_ti_spill_launch() {
             args.feat_compat |= u64::from(
@@ -373,7 +685,8 @@ impl AuroraFile {
                     );
         }
         /* Split passes can depend on attachments even on a single M5 render pair. */
-        let render_limits = crate::ring::RenderLimits::of(reg.spec);
+        let pairs = reg.spec.queue_render_pairs(reg.topo.num_clusters_total, reg.topo.num_cores_total);
+        let render_limits = crate::ring::RenderLimits::for_queue(reg.spec, pairs);
         if render_limits.attachments {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
@@ -406,9 +719,8 @@ impl AuroraFile {
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
-        /* Only a queue with two render pairs can skip a later dependency.
-         * Tiling still waits for the latest fragment on its own pair. */
-        if reg.spec.render_pairs() > 1 {
+        /* Only a queue with two render pairs can skip a later dependency. */
+        if render_limits.render_prior {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }
@@ -419,7 +731,8 @@ impl AuroraFile {
                 )
                 | u64::from(
                     uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
-                );
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_GEM_MADVISE);
         Ok(0)
     }
 
@@ -477,7 +790,11 @@ impl AuroraFile {
             if vms.len() >= MAX_VMS_PER_FILE {
                 return Err(ENOSPC);
             }
-            vms.push(UserVm(vm), GFP_KERNEL)?;
+            let pool = if reg.ledger.capacity != 0 {
+                reg.idle.candidates.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
+                Some(reg.idle.candidates.clone())
+            } else { None };
+            vms.push(UserVm(vm, pool), GFP_KERNEL)?;
         }
 
         args.vm_id = vm_id;
@@ -511,7 +828,7 @@ impl AuroraFile {
     /* 5. DRM_IOCTL_AURORA_VM_BIND (synchronous: single per-VM lock, single coalesced TLBI) */
     pub(crate) fn vm_bind(
         dev: &AuroraDrmDevice<drm::Registered>,
-        _reg: &AuroraRegData<'_>,
+        reg: &AuroraRegData<'_>,
         args: &mut uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
     ) -> Result<u32> {
@@ -519,7 +836,7 @@ impl AuroraFile {
         if trace {
             crate::shim::trace_vm_bind(0, args.num_ops, 0, 0, 0);
         }
-        let res = Self::vm_bind_inner(dev, args, file, trace);
+        let res = Self::vm_bind_inner(dev, reg, args, file, trace);
         if trace {
             let err = res.as_ref().err().map_or(0, |e| e.to_errno());
             crate::shim::trace_vm_bind(9, args.num_ops, 0, 0, err);
@@ -529,6 +846,7 @@ impl AuroraFile {
 
     fn vm_bind_inner(
         dev: &AuroraDrmDevice<drm::Registered>,
+        reg: &AuroraRegData<'_>,
         args: &uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
         trace: bool,
@@ -548,9 +866,10 @@ impl AuroraFile {
         let vm = file.inner().find_vm(args.vm_id)?;
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
         let n = args.num_ops as usize;
+        let total_bytes = n.checked_mul(stride as usize).ok_or(EINVAL)?;
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.ops_ptr as usize),
-            n * (stride as usize),
+            total_bytes,
         )
         .reader();
 
@@ -559,17 +878,26 @@ impl AuroraFile {
         if n <= STACK_OPS {
             // SAFETY: `drm_aurora_vm_bind_op` is a plain-old-data UAPI struct.
             let mut raw: [uapi::drm_aurora_vm_bind_op; STACK_OPS] = unsafe { core::mem::zeroed() };
-            // SAFETY: `raw` is contiguous POD memory covering `n * stride` bytes (`stride` is
-            // the struct's size).
+            // SAFETY: `raw` is contiguous POD memory covering `total_bytes` (`n * stride`, where
+            // `stride` is the struct's size).
             let bytes = unsafe {
-                core::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n * stride as usize)
+                core::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), total_bytes)
             };
             reader.read_slice(bytes)?;
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
                 core::array::from_fn(|i| (raw[i], None));
             let ops = ops.get_mut(..n).ok_or(EINVAL)?;
+            let mut unresident = 0u64;
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
+                if let Some(ref b) = bo {
+                    if b.resident_bytes() == 0 {
+                        unresident = unresident.saturating_add(b.size() as u64);
+                    }
+                }
+            }
+            if unresident != 0 && reg.ledger.capacity != 0 {
+                reg.idle.reclaim(reg, Some(&vm), unresident);
             }
             if trace {
                 crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -578,16 +906,30 @@ impl AuroraFile {
             return Ok(0);
         }
 
+        // SAFETY: `drm_aurora_vm_bind_op` is a plain-old-data UAPI struct with no implicit padding.
+        let mut raw_ops: KVec<uapi::drm_aurora_vm_bind_op> =
+            KVec::from_elem(unsafe { core::mem::zeroed() }, n, GFP_KERNEL)?;
+        // SAFETY: `raw_ops` is contiguous POD memory covering `total_bytes` (`n * stride`, where
+        // `stride` is the struct's size).
+        let raw_bytes = unsafe {
+            core::slice::from_raw_parts_mut(raw_ops.as_mut_ptr().cast::<u8>(), total_bytes)
+        };
+        reader.read_slice(raw_bytes)?;
+
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
-        for _ in 0..n {
-            let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_vm_bind_op>()];
-            reader.read_slice(&mut raw)?;
-            // SAFETY: `drm_aurora_vm_bind_op` is a UAPI POD struct; all bit patterns are valid.
-            let op: uapi::drm_aurora_vm_bind_op =
-                unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
+        let mut unresident = 0u64;
+        for op in raw_ops {
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
+            if let Some(ref b) = bo_opt {
+                if b.resident_bytes() == 0 {
+                    unresident = unresident.saturating_add(b.size() as u64);
+                }
+            }
             ops.push((op, bo_opt), GFP_KERNEL)?;
+        }
+        if unresident != 0 && reg.ledger.capacity != 0 {
+            reg.idle.reclaim(reg, Some(&vm), unresident);
         }
         if trace {
             crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -609,7 +951,7 @@ impl AuroraFile {
             uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
             | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                 let bo = AuroraBo::lookup_handle(file, op.handle)?;
-                if bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id {
+                if (bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id) || !bo.permits_vm(vm.uid()) {
                     return Err(EACCES);
                 }
                 if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0
@@ -651,15 +993,30 @@ impl AuroraFile {
             None
         };
 
+        let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
+            .map(|vm| vm.uid());
         let bo = gem::create_user_bo(
             dev,
             args.size as usize,
             args.flags,
             owner_vm_id,
+            private_uid,
             &reg.ledger,
             &file.inner().mem,
         )?;
         let aligned_size = bo.size() as u64;
+        // The new shmem object is charged but has no pages yet. Give
+        // other VMs a chance to shed backing before sampling headroom,
+        // including for clients that bind in a separate ioctl.
+        if private_uid.is_some() {
+            reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
+            if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
+                return Err(ENOMEM);
+            }
+        } else if bind_on_create {
+            // Fixed charges already contribute to device_used().
+            reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
+        }
 
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
@@ -735,6 +1092,7 @@ impl AuroraFile {
             None
         };
 
+        reg.idle.reclaim(reg, vm_opt.as_ref(), args.size);
         let bo = gem::create_userptr_bo(
             dev,
             reg.raw_dev,
@@ -800,6 +1158,26 @@ impl AuroraFile {
         Ok(0)
     }
 
+    /* 8b. DRM_IOCTL_AURORA_GEM_MADVISE */
+    pub(crate) fn gem_madvise(
+        _dev: &AuroraDrmDevice<drm::Registered>,
+        _reg: &AuroraRegData<'_>,
+        args: &mut uapi::drm_aurora_gem_madvise,
+        file: &drm::File<Self>,
+    ) -> Result<u32> {
+        if args.pad != 0
+            || args.madv > uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED
+        {
+            return Err(EINVAL);
+        }
+        let bo = AuroraBo::lookup_handle(file, args.handle)?;
+        args.retained = gem::madvise(
+            &bo,
+            args.madv == uapi::drm_aurora_gem_madv_DRM_AURORA_GEM_MADV_DONTNEED,
+        )?;
+        Ok(0)
+    }
+
     /* 9. DRM_IOCTL_AURORA_QUEUE_CREATE */
     pub(crate) fn queue_create(
         dev: &AuroraDrmDevice<drm::Registered>,
@@ -859,7 +1237,7 @@ impl AuroraFile {
         let prog_off = q.progress_mmap_offset;
         let ring_sz = q.ring_bytes;
 
-        file.inner().queues.lock().push(q, GFP_KERNEL)?;
+        file.inner().queues.0.lock().push(q, GFP_KERNEL)?;
 
         args.queue_id = queue_id;
         args.ring_bytes = ring_sz;
@@ -880,7 +1258,7 @@ impl AuroraFile {
         }
         let removed = {
             let inner = file.inner();
-            let mut g = inner.queues.lock();
+            let mut g = inner.queues.0.lock();
             let pos = g.iter().position(|q| q.id == args.queue_id).ok_or(ENOENT)?;
             g.swap_remove(pos)
         };
@@ -941,9 +1319,10 @@ impl AuroraFile {
             return Err(EINVAL);
         }
         let sz = core::mem::size_of::<uapi::drm_aurora_sync>();
+        let total_bytes = total.checked_mul(sz).ok_or(EINVAL)?;
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.syncs_ptr as usize),
-            total * sz,
+            total_bytes,
         )
         .reader();
 
@@ -951,23 +1330,22 @@ impl AuroraFile {
             // SAFETY: `drm_aurora_sync` is a plain-old-data UAPI struct.
             let mut stack_syncs: [uapi::drm_aurora_sync; STACK_SYNCS] =
                 unsafe { core::mem::zeroed() };
-            // SAFETY: `stack_syncs` is contiguous POD memory covering `total * sz` bytes.
+            // SAFETY: `stack_syncs` is contiguous POD memory covering `total_bytes` (`total * sz`).
             let raw_bytes = unsafe {
-                core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total * sz)
+                core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total_bytes)
             };
             reader.read_slice(raw_bytes)?;
             return run(&stack_syncs[..in_count], &stack_syncs[in_count..total]);
         }
 
-        let mut syncs: KVec<uapi::drm_aurora_sync> = KVec::with_capacity(total, GFP_KERNEL)?;
-        for _ in 0..total {
-            let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_sync>()];
-            reader.read_slice(&mut raw)?;
-            // SAFETY: `drm_aurora_sync` is a UAPI POD struct.
-            let s: uapi::drm_aurora_sync =
-                unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
-            syncs.push(s, GFP_KERNEL)?;
-        }
+        // SAFETY: `drm_aurora_sync` is a plain-old-data UAPI struct with no implicit padding.
+        let mut syncs: KVec<uapi::drm_aurora_sync> =
+            KVec::from_elem(unsafe { core::mem::zeroed() }, total, GFP_KERNEL)?;
+        // SAFETY: `syncs` is contiguous POD memory covering `total_bytes` (`total * sz`).
+        let raw_bytes = unsafe {
+            core::slice::from_raw_parts_mut(syncs.as_mut_ptr().cast::<u8>(), total_bytes)
+        };
+        reader.read_slice(raw_bytes)?;
 
         run(&syncs[..in_count], &syncs[in_count..])
     }

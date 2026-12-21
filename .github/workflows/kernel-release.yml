@@ -166,7 +166,12 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: >-
-      ${{ github.repository == 'aurora-silicon/linux' &&
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
@@ -253,14 +258,21 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
-          restore-keys: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+          key: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-${{ needs.plan.outputs.sha }}
+          restore-keys: |
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
 
       - name: Build
         env:
-          KBUILD_CC: ccache clang
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
-          CCACHE_MAXSIZE: 2G
+          CCACHE_MAXSIZE: 5G
+          CCACHE_COMPRESSION: 'true'
+          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,random_seed
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
         run: |
@@ -269,6 +281,14 @@ jobs:
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
+          ccache_bin="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$ccache_bin"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang" "$@"\n' "$tc" > "$ccache_bin/clang"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang++" "$@"\n' "$tc" > "$ccache_bin/clang++"
+          chmod +x "$ccache_bin/clang" "$ccache_bin/clang++"
+          export KBUILD_CC="$ccache_bin/clang"
+          export KBUILD_HOSTCC="$ccache_bin/clang"
+          export KBUILD_HOSTCXX="$ccache_bin/clang++"
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats
@@ -309,7 +329,13 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
-    runs-on: ubuntu-26.04-arm
+    # Ubuntu 24.04's QEMU 8.2.2 hangs before userspace on this kernel. Twelve
+    # hosted jobs per run would fill the org's shared GitHub-hosted slots.
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'nscloud-ubuntu-26.04-arm64-4x8' || 'ubuntu-26.04-arm' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4

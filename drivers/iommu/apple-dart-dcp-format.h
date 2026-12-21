@@ -2,6 +2,7 @@
 #ifndef APPLE_DART_DCP_FORMAT_H
 #define APPLE_DART_DCP_FORMAT_H
 
+#include <linux/ctype.h>
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -149,6 +150,25 @@ static inline bool dcp_dart_contains(u64 base, u64 end, u64 start, u64 size)
 	return base < end && size && start >= base && start < end && size <= end - start;
 }
 
+/*
+ * The owning DCP and its firmware select the retained layout. Check that
+ * the ADT belongs to this machine: its target uses an uppercase J and the
+ * rest must match the first root compatible exactly, including the NUL.
+ */
+static inline bool dcp_adt_target_matches(const char *board, const u8 *value, u32 length)
+{
+	size_t prefix = str_has_prefix(board, "apple,j");
+
+	if (!prefix || (length != 5 && length != 6) || value[0] != 'J')
+		return false;
+	if (!isdigit(value[1]) || !isdigit(value[2]) || !isdigit(value[3]) ||
+	    (length == 6 && !islower(value[4])))
+		return false;
+
+	return strlen(board + prefix) == length - 2 &&
+	       !memcmp(board + prefix, value + 1, length - 1);
+}
+
 static inline int dcp_adt_value(struct dcp_adt_tables *out,
 				const struct dcp_adt_instance *inst, unsigned int kind,
 				const char *name, const u8 *value, u32 length)
@@ -157,13 +177,7 @@ static inline int dcp_adt_value(struct dcp_adt_tables *out,
 
 	if (kind == 1 && !strcmp(name, "target-type")) {
 		bit = 1;
-		/* Every M4 Mac shares the retained display handoff. */
-		if (!(length == 5 && (!memcmp(value, "J713", 5) ||
-				      !memcmp(value, "J715", 5) ||
-				      !memcmp(value, "J604", 5) ||
-				      !memcmp(value, "J623", 5) ||
-				      !memcmp(value, "J624", 5))) &&
-		    !(length == 6 && !memcmp(value, "J773g", 6)))
+		if (!dcp_adt_target_matches(apple_dart_board(), value, length))
 			return -ENODEV;
 	} else if (kind == 3 && !strcmp(name, "compatible")) {
 		bit = 2;

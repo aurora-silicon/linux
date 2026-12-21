@@ -14,7 +14,9 @@ need the hardware are listed as such). A new test that is not registered fails
 the run, so it cannot be silently skipped.
 
 Negative controls read older revisions with `git show`, so the checkout needs
-the commits (a full or treeless clone, not a depth-1 one).
+the commits (a full or treeless clone, not a depth-1 one). In a partial clone
+git fetches the old trees and blobs on demand; the tests find a `git` wrapper
+first on PATH that runs a read-only git command again after a transport error.
 
 A test that reads device trees gets '{dtc}', this tree's scripts/dtc/dtc, built
 with the kconfig tool unless --dtc names one.
@@ -50,6 +52,70 @@ KILL = 'kill'
 KILL_SIGN = re.compile(r'FAIL line [0-9]+|Assertion|": -6\b|"exit": 101\b|panicked at')
 BROKEN_SIGN = re.compile(r'Traceback \(most recent call last\)')
 
+# A partial (treeless or blobless) clone fetches the trees and blobs of an old revision from the remote on demand, one
+# connection per test. Many tests at once can lose such a fetch to the network ("SSL connection timeout", then "could
+# not fetch <oid> from promisor remote" after ~5 minutes), which failed the test rather than the code. The tests run
+# with this wrapper first on PATH: a read-only command that fails with a transport error runs again after a pause, one
+# retry at a time. Anything else runs the real git directly.
+GIT_RETRY = r'''#!{python} -I
+import fcntl, os, subprocess, sys, time
+
+REAL = {real!r}
+LOCK = {lock!r}
+READ_ONLY = {{'archive', 'blame', 'cat-file', 'describe', 'diff', 'diff-tree', 'for-each-ref', 'grep', 'log',
+             'ls-files', 'ls-tree', 'merge-base', 'name-rev', 'rev-list', 'rev-parse', 'show'}}
+TRANSIENT = (b'from promisor remote', b'unable to access', b'RPC failed', b'early EOF', b'remote end hung up',
+             b'Could not resolve host', b'Connection timed out', b'Connection reset', b'SSL connection timeout')
+DELAYS = (10, 30, 60)
+
+
+def command(args):
+    i = 0
+    while i < len(args):
+        if args[i] in ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path'):
+            i += 2
+        elif args[i].startswith('-'):
+            i += 1
+        else:
+            return args[i]
+    return None
+
+
+args = sys.argv[1:]
+if command(args) not in READ_ONLY or any(a == '--stdin' or a.startswith('--batch') for a in args):
+    os.execv(REAL, [REAL] + args)
+for attempt in range(len(DELAYS) + 1):
+    if attempt:
+        with open(LOCK, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.run([REAL] + args, stdin=subprocess.DEVNULL, capture_output=True)
+    else:
+        p = subprocess.run([REAL] + args, stdin=subprocess.DEVNULL, capture_output=True)
+    if p.returncode == 0 or attempt == len(DELAYS) or not any(t in p.stderr for t in TRANSIENT):
+        break
+    sys.stderr.write(f'git-retry: git {{command(args)}} failed on a transport error (attempt {{attempt + 1}}): '
+                     f'{{p.stderr.decode(errors="replace").strip().splitlines()[-1]}}; '
+                     f'again in {{DELAYS[attempt]}} s\n')
+    sys.stderr.flush()
+    time.sleep(DELAYS[attempt])
+sys.stdout.buffer.write(p.stdout)
+sys.stderr.buffer.write(p.stderr)
+sys.exit(p.returncode)
+'''
+
+
+def git_retry(work, real=None):
+    """Write the git wrapper into work/git-retry and return that directory (None without a git on PATH)."""
+    real = real or shutil.which('git')
+    if not real:
+        return None
+    d = work / 'git-retry'
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / 'git'
+    path.write_text(GIT_RETRY.format(python=sys.executable, real=str(Path(real).resolve()), lock=str(d / 'lock')))
+    path.chmod(0o755)
+    return d
+
 
 def out(flag='--out'):
     return [flag, '{out}']
@@ -61,6 +127,7 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    'agx-coexistence-tests.py': [([], PASS)],
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-counter-tests.py': [(out(), PASS)],
@@ -378,10 +445,35 @@ ASAHI_TESTS = {
                                    'drop-gem-mmap-unplug-guard',
                                    'eager-mode-config-cleanup',
                                    'drop-ioctl-unplug-guard'), out()),
+    'pci-rebar-bridge-bar-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-bridge-bar-release',
+                                   'drop-active-sibling-guard',
+                                   'drop-driver-name-guard',
+                                   'drop-restore-bridge-win-guard',
+                                   'drop-success-bridge-win-guard',
+                                   'drop-bridge-msix-guard',
+                                   'drop-downstream-msix-guard',
+                                   'drop-bridge-trylock',
+                                   'drop-downstream-trylock',
+                                   'drop-saved-assigned-check',
+                                   'drop-resize-dev-cmd-check',
+                                   'drop-resize-dev-subordinate-walk'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
-                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate'), out()),
+                                   'drop-xe-nonposted-io', 'drop-xe-fault-migrate',
+                                   'drop-xe-prefer-smem', 'drop-xe-fault-rebalance',
+                                   'mutate-bo-flags-cpu-access',
+                                   'scan-placements-can-migrate'), out()),
+    'xe-guc-resubmit-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-pending-ring-head',
+                                   'skip-first-job-preamble',
+                                   'ignore-ring-head-for-preamble',
+                                   'ignore-seqno-for-preamble',
+                                   'drop-idle-ring-head',
+                                   'advance-fresh-idle-preamble',
+                                   'drop-idle-null-lrc-guard',
+                                   'drop-idle-lrc-put'), out()),
     'dcpext26-crossbar-union-tests.py': [([], PASS), (['--drop-native26'], KILL), (['--drop-t8132'], KILL),
                                          (['--drop-on-link'], KILL)],
     'dcpext26-suspend-route-tests.py': [([], PASS), (['--native-parks'], KILL), (['--drop-h17p-park'], KILL)],
@@ -389,6 +481,12 @@ ASAHI_TESTS = {
                                  (['--ignore-nomodeset'], KILL), (['--drop-failed-completion'], KILL),
                                  (['--ignore-external-node'], KILL), (['--drop-board-scope'], KILL)],
     'display-sleep-merge-tests.py': [(out(), PASS)],
+    'xe-unplug-ioctl-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ioctl-unplug-entry',
+                                   'drop-compat-unplug-entry',
+                                   'drop-ioctl-unplug-race',
+                                   'drop-compat-unplug-race',
+                                   'revert-pm-get-sync'), out()),
     'dual-stream-pairing-tests.py': [(out(), PASS)],
     'dcpext26-slot-unregister-tests.py': [(out(), PASS)],
     'dcpext26-budget-tests.py': [([], PASS)],
@@ -402,6 +500,13 @@ ASAHI_TESTS = {
                                   (['--release-at-prepare'], KILL), (['--keep-after-sleep'], KILL),
                                   (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL)],
     'dcpext26-queue-tests.py': [([], PASS), (['--drop-v27-close'], KILL)],
+    'xe-dg2-hold-ccs-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ccs-gate',
+                                   'drop-ring-call',
+                                   'wrong-pphwsp-offset',
+                                   'drop-atomic-cs-stall',
+                                   'wrong-sem-compare-val',
+                                   'small-max-job-size'), out()),
     'rtkit-v27-late-tests.py': [(out(), PASS), (out() + ['--consume-committed'], KILL),
                                 (out() + ['--fail-foreign'], KILL)],
     'dcpext26-retrain-tests.py': [([], PASS), (['--negative-control'], KILL)],
@@ -414,6 +519,9 @@ ASAHI_TESTS = {
     'dcpext26-edid-tests.py': [([], PASS)],
     'dcpext26-changeset-tests.py': [([], PASS)],
     'dcpext26-admission-tests.py': [([], PASS)],
+    'xe-migrate-ccs-chunk-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('use-sz-4k', 'drop-ccs-branch',
+                                   'wrong-nonccs-fallback', 'drop-roundup'), out()),
 
     'dcpext26-startup-tests.py': [([], PASS)],
     'iomfb-startup-tests.py': [([], PASS)],
@@ -431,6 +539,10 @@ ASAHI_TESTS = {
     'm3-empty-packet-order-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
+    'xe-dgfx-smem-pat-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-dgfx-guard', 'drop-null-guard',
+                                   'drop-vram-guard', 'drop-bo-guard',
+                                   'drop-coh-guard', 'bypass-effective-pat'), out()),
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
         + mutations('--mutate', (
@@ -446,6 +558,11 @@ ASAHI_TESTS = {
     'm3-batch-select-tests.py': [(out(), PASS),
                                   (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
+    'xe-dgfx-flr-fini-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-present-guard', 'drop-dgfx-flr-policy',
+                                   'allow-igpu-flr-policy', 'allow-vf-flr-policy',
+                                   'drop-bios-flr-disable',
+                                   'flr-registered-after-ggtt'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -459,7 +576,9 @@ ASAHI_TESTS = {
                                    'partial-take-in-run',
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
-                                   'record-intra-ioctl-barrier'), []),
+                                   'record-intra-ioctl-barrier',
+                                   'highwater-barrier-mask',
+                                   'nonmonotonic-lost-init'), []),
     'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
         + mutations('--mutation', ('double-stop-tracking',
                                    'busy-in-submit',
@@ -482,6 +601,25 @@ ASAHI_TESTS = {
     'mtp-tx-frame-tests.py': [(out(), PASS),
                               (out() + ['--old-transport', '11eccbedc3ed'], PASS)],
     'pmgr-ppt-tests.py': [([], PASS)],
+    'xe-early-guc-tlb-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('uc-fw-smem-instead-of-vram',
+                                   'uc-fw-gsc-vram-instead-of-smem',
+                                   'drop-uc-fw-post-copy-inval',
+                                   'drop-reinit-vram-early-return',
+                                   'drop-lmem-ready-wait',
+                                   'drop-gt-early-mcr-defaults',
+                                   'drop-tlb-fw-guard',
+                                   'drop-tlb-cr-poll',
+                                   'drop-tlb-timeout-warn',
+                                   'drop-uc-init-guc-reset',
+                                   'guc-log-smem-instead-of-vram',
+                                   'guc-ads-smem-instead-of-vram',
+                                   'guc-ct-h2g-smem-instead-of-vram',
+                                   'guc-ct-g2h-vram-instead-of-smem',
+                                   'drop-vf-smem-guard-ct',
+                                   'guc-hwconfig-smem-instead-of-vram',
+                                   'drop-vf-smem-guard-hwconfig',
+                                   'drop-guc-upload-wmb'), out()),
     'queue-priority-tests.py': [([], PASS)],
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
@@ -512,6 +650,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
                                    'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
+    'aop-voicetrigger-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
                              (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS)]
@@ -531,6 +670,20 @@ ASAHI_TESTS = {
     't8103-fpwm0-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('wrong-compat', 'drop-clocks', 'drop-pwm-cells',
                                    'disable-fpwm0', 'disable-ps-fpwm0', 'collide-fpwm1'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-isp-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
+                                   'wrong-compat', 'short-counter-reg',
+                                   'drop-battery-monitor'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8103-nub-spmi1-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-bus', 'disable-simetra',
+                                   'drop-read-only', 'wrong-response-vector',
+                                   'add-simetra-child', 'wrong-simetra-compat'),
                     out('--output') + ['--dtc', '{dtc}']),
     # 70a00e583b032 underflows get_timeleft() on cur > bite and ignores the reconfig reg.
     # a0e5cf151159 stops WD1 at .suspend while a WD1 sleep owns it (#4247).
@@ -569,6 +722,7 @@ ASAHI_TESTS = {
                                    'ignore-no-window-r0', 'ignore-no-window-ctrl',
                                    'reject-mapping-only',
                                    'skip-ctrl-length', 'ignore-ctrl', 'wrong-default-ctrl'), out()),
+    'apple-dart-dcp-dtb-tests.py': [(['--dtc', '{dtc}'], PASS)],
     'apple-dart-dcp-placeholder-tests.py': [([], PASS), (['--keep-placeholders'], KILL)],
     'apple-dart-fw-tests.py': [(out(), PASS)],
     'apple-dart-fw-harness-tests.py': [([], PASS)],
@@ -688,10 +842,14 @@ ASAHI_TESTS = {
     'brcmf-join-cancel-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-recheck', 'skip-retry-disassoc', 'retry-wedge', 'no-barrier-arm',
                                    'admit-unfenced', 'no-reset'), out()),
+    'brcmf-join-watchdog-roam-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-giving-up', 'no-connected-check', 'giving-up-any-vif',
+                                   'leak-giving-up', 'stop-before-unregister'), out()),
     'brcmf-disconnect-flowring-tests.py': [(out(), PASS)] + mutations(
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
-            'drop-worker-carrier-guard'), out()),
+            'drop-worker-carrier-guard',
+            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
@@ -774,7 +932,7 @@ ASAHI_TESTS = {
     'sio-engine-reset-tests.py': [([], PASS)],
     'pmp-t8103-sram-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
-                                   'ignore-sram-keep', 'drop-hi-check'), []),
+                                   'ignore-sram-keep', 'read-u64'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -802,7 +960,9 @@ ASAHI_TESTS = {
                                      'suspend-ignore-borrowed', 'no-fabric',
                                      'no-native-unplug-fabric', 'native-unplug-gpio-error',
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
-                                     'no-resume-check', 'no-suspend-check',
+                                     'no-resume-check', 'release-without-fw',
+                                     'no-release-after-restart', 'ignore-fw-start',
+                                     'no-suspend-check',
                                      'no-stale-dptx-release'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
@@ -816,7 +976,8 @@ ASAHI_TESTS = {
                                      'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
+        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep',
+                       'ignore-sio-domain', 'wait-for-shared-sio'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
@@ -1284,6 +1445,17 @@ ASAHI_TESTS = {
                                    'skip-render-direct-nondefer-flush',
                                    'skip-host-only-doorbell-flush',
                                    'skip-prereserve-before-fence'), []),
+    'g17-direct-render-batch-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-missed-event-break',
+                                   'skip-unused-rollback',
+                                   'merge-different-slots',
+                                   'skip-clear-missed-mirror',
+                                   'skip-note-missed-mirror',
+                                   'allow-sources-in-batch',
+                                   'skip-batch-doorbell-flush',
+                                   'skip-fast-observe-clear',
+                                   'early-return-discard-prepared',
+                                   'drop-published-wdog-on-err'), []),
     'g17-submit-alloc-lock-slim-tests.py': [([], PASS)]
         + mutations('--mutation', ('file-double-mutex-lock',
                                    'file-zero-size-locks',
@@ -1458,7 +1630,9 @@ ASAHI_TESTS = {
                                    'block-non-pipe-rst',
                                    'noirq-skip-rc-check',
                                    'noirq-port-failed-no-disconnect',
-                                   'noirq-rc-stopped-keep-hib-saved'), []),
+                                   'noirq-rc-stopped-keep-hib-saved',
+                                   'skip-save-port-cfg',
+                                   'resume-port-up-noirq'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1480,7 +1654,10 @@ ASAHI_TESTS = {
                                    'wrong-s2r-pme-turn-off-offset',
                                    'wrong-t8152-pme-turn-off-offset',
                                    'wrong-pme-turn-off-offset',
-                                   'drop-t8103-s2r-noirq'), []),
+                                   'drop-t8103-s2r-noirq',
+                                   'drop-t8112-s2r-noirq',
+                                   'quiesce-intmskset-only',
+                                   'quiesce-mask-aer-only'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1504,7 +1681,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
                                    'init-sentinel', 'init-wall-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
@@ -1534,6 +1711,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-dpin-controls', 'drop-dpin1', 'wrong-dpin-cell'),
                     out('--output') + ['--dtc', '{dtc}']),
     't6030-clock-tests.py': [(out(), PASS)],
+    't6030-dcpext-optional-s2r-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-has-node', 'ignore-node-available',
+                                   'drop-eopnotsupp-fallback', 'swallow-defer'), []),
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],
     't6030-pmp-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
@@ -1574,7 +1754,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-cooling-cells', 'drop-sensor-cells',
                                    'wrong-sensor-index', 'drop-sustainable-power',
                                    'drop-integral-tc', 'wrong-e-cap',
-                                   'spill-other-board'),
+                                   'spill-other-board', 'drop-soc-die-passive',
+                                   'drop-soc-die-hot', 'wrong-soc-die-limits',
+                                   'inverted-soc-die-limits'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
@@ -1584,7 +1766,8 @@ ASAHI_TESTS = {
                                    'fallback-any-error', 'drop-precheck-priority'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
-        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
+                                   'mbox-lost-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
@@ -1617,6 +1800,9 @@ ASAHI_TESTS = {
                                    'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
                                    'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
                                    'trust-name', 'no-reseal', 'standalone-fscl'), out()),
+    'xe-egpu-16k-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('remapped-align-page-size', 'mem-pool-short-alloc',
+                                   'drop-dumb-nonposted-sys', 'dg2-force-probe-always'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
@@ -2280,7 +2466,7 @@ SUITES = [
 APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-sleep-pd.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
-               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pci-resume.py',
+               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pci-resume.py', 'pinctrl-apple-gpio.py',
                'pmgr-inherited.py', 'sn201202x-transport.py']
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
@@ -2346,10 +2532,12 @@ def kill_group(p):
         pass
 
 
-def run(job, timeout):
+def run(job, timeout, git_dir=None):
     label, cmd, cwd, expect, d, extra = job
     (d / 'tmp').mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TMPDIR=str(d / 'tmp'), **extra)
+    if git_dir:
+        env['PATH'] = str(git_dir) + os.pathsep + env.get('PATH', os.defpath)
     start = time.monotonic()
     # Each test runs in its own session: a timeout (or an interrupted run) stops the test and everything it started, such
     # as a compiler or a `git show` of an old revision, which would otherwise outlive it, re-parented to init.
@@ -2463,11 +2651,12 @@ def run_all(args, work):
     todo = jobs(work, conf.resolve(), dtc.resolve())
     if args.only:
         todo = [j for j in todo if args.only in j[0]]
+    git_dir = git_retry(work)
     print(f'{len(todo)} runs, {args.jobs} at a time, logs in {work}', flush=True)
     failed = []
     start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for label, ok, why, took, log in pool.map(lambda j: run(j, args.timeout), todo):
+        for label, ok, why, took, log in pool.map(lambda j: run(j, args.timeout, git_dir), todo):
             print(f'{"ok" if ok else "FAIL"} {label} ({took:.1f}s){"" if ok else ": " + why}', flush=True)
             if not ok:
                 failed.append((label, log))

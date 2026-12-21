@@ -82,7 +82,7 @@ pub(crate) fn rmb() {
 
 /// `ktime_get_ns()`.
 pub(crate) fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 /// Prefixes of the tail's VM published in a row behind a flight while the least-recently-served

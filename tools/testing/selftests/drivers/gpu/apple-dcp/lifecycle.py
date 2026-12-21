@@ -314,6 +314,7 @@ struct apple_dcp {
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
  int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
+ unsigned char missing_edid_retries;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
  u64 external_generation, external_rx_generation, external_crtc_generation;
@@ -840,6 +841,7 @@ static unsigned long wait_for_completion_timeout(int *c, unsigned long t)
 static unsigned jiffies_to_msecs(unsigned long t) { return t; }
 static void usleep_range(int a, int b) { (void)a; (void)b; }
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
+static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
 static int validate_error, connect_error, request_error;
 static int dptxport_validate_connection(void *s, int core, int atc, int die)
 { (void)s; (void)core; (void)atc; (void)die; return validate_error; }
@@ -1914,7 +1916,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;

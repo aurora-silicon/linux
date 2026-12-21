@@ -539,6 +539,13 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		hpd = iboot_hpd_gpio_value(disp->hpd_gpio);
 	} else if (disp->phy->detect) {
 		hpd = disp->phy->detect(disp, &flipped);
+	} else if (disp->hdmi && ib->hdmi_link_needs_recovery) {
+		/*
+		 * Inherited HDMI without hpd-gpios or PHY HPD sensing still
+		 * clears nr_tmodes across sleep/refused stop; assume HPD high
+		 * during recovery so the bounded HDMI reprobe path can run.
+		 */
+		hpd = 1;
 	} else {
 		status = ib->nr_tmodes ? connector_status_connected :
 					 connector_status_disconnected;
@@ -1280,7 +1287,7 @@ static const struct drm_crtc_helper_funcs iboot_crtc_helper = {
 };
 
 static const struct drm_crtc_funcs iboot_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1522,11 +1529,11 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&ib->connector, &iboot_connector_helper);
-	if (ib->disp.hpd_gpio || ib->disp.usbc)
+	if (ib->disp.hpd_gpio)
 		ib->connector.polled = DRM_CONNECTOR_POLL_CONNECT |
 				       DRM_CONNECTOR_POLL_DISCONNECT |
 				       (ib->disp.hdmi ? DRM_CONNECTOR_POLL_HPD : 0);
-	if (ib->disp.usbc)
+	else if (ib->disp.hdmi || ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_HPD;
 	ret = drm_connector_attach_encoder(&ib->connector, &ib->encoder);
 	if (ret)
@@ -2032,6 +2039,8 @@ static void iboot_test_hdcp_atomic_check(struct kunit *test)
 
 	/* 2. Changing HDCP Content Type while active drops ENABLED -> DESIRED. */
 	drm_atomic_commit_clear(state);
+	/* A state with a CRTC holds a reference, dropped with the state. */
+	drm_connector_get(&ib->connector);
 	ib->connector.state->crtc = &ib->crtc;
 	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
 	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
@@ -2622,6 +2631,88 @@ static void iboot_test_hdmi_partial_disconnect_s2r(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 2U);
 }
 
+static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-hdmi-no-hpd", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	struct apple_dcp *dcp = &tctx->dcp;
+	unsigned int i;
+
+	dcp->iboot = ib;
+	/* Non-NULL sentinels; all MMIO/RTKit calls are stubbed above. */
+	dcp->rtk = (struct apple_rtkit *)st;
+	ib->coproc = (__force void __iomem *)st;
+
+	/* No hpd-gpios and no PHY detect callback, matching inherited-HDMI fallback. */
+	ib->disp.hpd_gpio = NULL;
+	ib->disp.hpd = 1;
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->nr_tmodes = 1;
+	ib->nr_cmodes = 1;
+
+	/* Boot-lit without recovery still returns connected with zero reprobes. */
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 0U);
+
+	/* Refused RTKit stop clears modes and marks recovery; detect must recover. */
+	st->rtkit_stop_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), -EBUSY);
+	cancel_delayed_work_sync(&ib->hpd_work);
+	KUNIT_EXPECT_FALSE(test, ib->s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 0U);
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 1U);
+	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 1U);
+
+	/* Full suspend & resume also recovers modes without hpd-gpios. */
+	ib->powered = true;
+	ib->mode_set = true;
+	st->rtkit_stop_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ib->s2r_stopped);
+	KUNIT_EXPECT_TRUE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	cancel_delayed_work_sync(&ib->hpd_work);
+	KUNIT_EXPECT_FALSE(test, ib->s2r_stopped);
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->hdmi_link_needs_recovery);
+	KUNIT_EXPECT_EQ(test, ib->hdmi_reprobe_count, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 2U);
+	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ib->nr_tmodes, 1U);
+
+	/* Subsequent detect stays connected with no further reprobe. */
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 2U);
+
+	/* Absent sink during recovery stays bounded by IBOOT_HDMI_REPROBE_MAX. */
+	st->wait_hpd_ret = -ETIMEDOUT;
+	ib->nr_tmodes = 0;
+	ib->nr_cmodes = 0;
+	ib->hdmi_link_needs_recovery = true;
+	ib->hdmi_reprobe_count = 0;
+	for (i = 0; i < IBOOT_HDMI_REPROBE_MAX + 2; i++) {
+		ib->hdmi_reprobe_time = jiffies - IBOOT_HDMI_REPROBE_DELAY - 1;
+		KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+				connector_status_disconnected);
+	}
+	KUNIT_EXPECT_EQ(test, ib->hdmi_reprobe_count, IBOOT_HDMI_REPROBE_MAX);
+	KUNIT_EXPECT_EQ(test, st->phy_activates, 2U + IBOOT_HDMI_REPROBE_MAX);
+}
+
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
@@ -2633,6 +2724,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
+	KUNIT_CASE(iboot_test_hdmi_recovery_without_hpd_gpio),
 	{}
 };
 

@@ -217,6 +217,7 @@ struct apple_pmgr_misc {
 	bool voters_ok;
 	bool pmp_owned; /* PMP is described: no governor, holds don't raise */
 	bool pmp_sleep; /* PMP runs: this sleep leaves DCS to it (see prepare) */
+	bool pmp_fabric_lowered; /* suspend_noirq lowered fabric under PMP */
 	u32 pmp_fabric; /* PMP's desired fabric p-state, saved across suspend */
 	struct icc_provider dcs_provider;
 	struct icc_onecell_data *dcs_data;
@@ -1034,10 +1035,44 @@ static int apple_pmgr_apply_targets(struct apple_pmgr_misc *misc,
 	if (misc->pmp_owned)
 		return 0;
 
-	fab_raising = (misc->fabric_now == U32_MAX && target_fab == active_fab) ||
-		      (misc->fabric_now != U32_MAX && target_fab > misc->fabric_now);
-	fab_lowering = (misc->fabric_now == U32_MAX && target_fab < active_fab) ||
-		       (misc->fabric_now != U32_MAX && target_fab < misc->fabric_now);
+	if (misc->fabric_now == U32_MAX) {
+		if (!misc->devices[DEV_FABRIC].base) {
+			fab_raising = false;
+			fab_lowering = false;
+		} else {
+			u32 val = readl_relaxed(misc->devices[DEV_FABRIC].base +
+						APPLE_CLKGEN_PSTATE);
+			u32 actual = FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val);
+			u32 desired = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val);
+			u32 fab_min = min(actual, desired);
+			u32 fab_max = max(actual, desired);
+
+			/*
+			 * Inspect both actual and desired when fabric_now is
+			 * unknown: promote before DCS if targeting active or
+			 * raising above fab_min, demote after DCS if either
+			 * field is still above target_fab, and skip writes
+			 * when hardware is already confirmed at target_fab.
+			 */
+			if (target_fab == active_fab || target_fab > fab_min) {
+				fab_raising = true;
+				fab_lowering = false;
+			} else if (target_fab < fab_min || fab_max > target_fab) {
+				fab_raising = false;
+				fab_lowering = true;
+			} else if (apple_pmgr_rail_confirmed(misc, val, target_fab)) {
+				misc->fabric_now = target_fab;
+				fab_raising = false;
+				fab_lowering = false;
+			} else {
+				fab_raising = true;
+				fab_lowering = false;
+			}
+		}
+	} else {
+		fab_raising = target_fab > misc->fabric_now;
+		fab_lowering = target_fab < misc->fabric_now;
+	}
 	dcs_raising = has_dcs &&
 		      ((misc->dcs_now == U32_MAX && target_dcs == active_dcs) ||
 		       (misc->dcs_now != U32_MAX && target_dcs > misc->dcs_now));
@@ -1911,6 +1946,7 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 		}
 	}
 	misc->pmp_sleep = misc->pmp_owned && apple_pmgr_pmp_running();
+	misc->pmp_fabric_lowered = false;
 	if (misc->pmp_owned && !misc->pmp_sleep)
 		dev_warn_once(dev, "PMP is described but not running: sleeping without it\n");
 	if (!misc->devices[DEV_FABRIC].base)
@@ -2010,25 +2046,47 @@ static int apple_pmgr_misc_suspend_noirq_target(struct apple_pmgr_misc *misc,
 		 * fabric alone is safe and saves ~0.35 W in s2idle on t6000.
 		 * Keep PMP's choice to hand back on resume.
 		 */
-		void __iomem *base = misc->devices[DEV_FABRIC].base;
+		struct apple_pmgr_sys_device *fab = &misc->devices[DEV_FABRIC];
 
-		if (base) {
+		misc->pmp_fabric_lowered = false;
+		if (fab->base && fab->suspend_state != fab->active_state) {
+			void __iomem *reg = fab->base + APPLE_CLKGEN_PSTATE;
+			int ret;
+
 			misc->pmp_fabric = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED,
-						     readl_relaxed(base + APPLE_CLKGEN_PSTATE));
-			return apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+						     readl_relaxed(reg));
+			ret = apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+			if (ret)
+				return ret;
+			misc->pmp_fabric_lowered = true;
 		}
 		return 0;
 	}
-	for (i = 0; i < DEV_MAX; i++) {
+	/* Demote DISP, then DCS, then fabric. */
+	for (i = DEV_MAX - 1; i >= 0; i--) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, false);
 
 		if (ret) {
-			/* PM core skips resume_noirq on the failing device; roll back now. */
-			for (int j = i; j >= 0; j--) {
-				int r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
+			bool fabric_ok = true;
+
+			/*
+			 * PM core skips resume_noirq on the failing device; roll
+			 * back in promotion order (fabric, then DCS, then DISP).
+			 * Never raise DCS/DISP if fabric is not confirmed active.
+			 */
+			for (int j = 0; j < DEV_MAX; j++) {
+				int r = 0;
+
+				if (j >= i && fabric_ok)
+					r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
 
 				*apple_pmgr_rail_now(misc, j) =
 					r ? U32_MAX : apple_pmgr_verify_active(misc, j);
+
+				if (j == DEV_FABRIC &&
+				    (r || misc->fabric_now !=
+				     misc->devices[DEV_FABRIC].active_state))
+					fabric_ok = false;
 			}
 			return ret;
 		}
@@ -2055,22 +2113,36 @@ static int apple_pmgr_misc_resume_noirq_target(struct apple_pmgr_misc *misc,
 		return 0;
 	}
 	if (misc->pmp_sleep) {
+		bool lowered = misc->pmp_fabric_lowered;
+
+		misc->pmp_fabric_lowered = false;
 		misc->fabric_now = misc->devices[DEV_FABRIC].active_state;
 		misc->dcs_now = misc->devices[DEV_DCS].active_state;
 		misc->disp_now = misc->devices[DEV_DISP].active_state;
-		if (misc->devices[DEV_FABRIC].base) {
+		if (lowered && misc->devices[DEV_FABRIC].base) {
 			void __iomem *reg = misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE;
 			u32 val = readl_relaxed(reg);
 
 			/* PMP keeps running: never overwrite a choice it made since. */
 			if (FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val) ==
 			    misc->devices[DEV_FABRIC].suspend_state) {
-				val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
-				val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, misc->pmp_fabric);
-				writel_relaxed(val, reg);
+				if (misc->single_step) {
+					u32 last = 0;
+
+					err = apple_pmgr_step_to(reg, misc->pmp_fabric, 0, &last);
+					if (err)
+						dev_err(misc->dev,
+							"restore fabric ps to %u failed: %d (%#x)\n",
+							misc->pmp_fabric, err, last);
+				} else {
+					val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
+					val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED,
+							  misc->pmp_fabric);
+					writel_relaxed(val, reg);
+				}
 			}
 		}
-		return 0;
+		return err;
 	}
 	for (i = 0; i < DEV_MAX; i++) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, true);
@@ -2274,7 +2346,7 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 	struct device_node *np;
 	int ret;
 
-	misc = devm_kzalloc(dev, sizeof(*misc), GFP_KERNEL);
+	misc = devm_kzalloc_obj(dev, *misc);
 	if (!misc)
 		return -ENOMEM;
 

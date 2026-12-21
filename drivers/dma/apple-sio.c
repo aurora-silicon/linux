@@ -2681,6 +2681,7 @@ static int sio_set_param(struct sio_data *sio, u32 key, u32 val)
 {
 	int err;
 
+	KUNIT_STATIC_STUB_REDIRECT(sio_set_param, sio, key, val);
 	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_SETUP) |
 			    FIELD_PREP(SIOMSG_PARAM, key & 0xff) |
 			    FIELD_PREP(SIOMSG_EP, key >> 8) |
@@ -2754,9 +2755,33 @@ static int sio_send_v9_dt_params(struct sio_data *sio, const __be32 *params,
 	return 0;
 }
 
-static void sio_free_v9_shmem(void *data)
+static int sio_rtkit_shutdown(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_shutdown, sio);
+	return apple_rtkit_shutdown(sio->rtk);
+}
+
+static void sio_rtkit_free(struct apple_rtkit *rtk, bool retain)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_free, rtk, retain);
+	if (retain)
+		apple_rtkit_free_retaining_buffers(rtk);
+	else
+		apple_rtkit_free(rtk);
+}
+
+static void sio_release_rtkit(void *data)
 {
 	struct sio_data *sio = data;
+
+	sio_rtkit_free(sio->rtk, sio->rtk_shutdown_failed);
+	sio->rtk = NULL;
+}
+
+static void sio_free_shmem(void *data)
+{
+	struct sio_data *sio = data;
+	size_t shmem_size;
 	int err;
 
 	if (sio->rtk_shutdown_failed)
@@ -2764,16 +2789,29 @@ static void sio_free_v9_shmem(void *data)
 	if (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped &&
 	    !READ_ONCE(sio->hib_off)) {
 		/* An acknowledged shutdown must precede releasing firmware DMA targets. */
-		err = apple_rtkit_shutdown(sio->rtk);
+		err = sio_rtkit_shutdown(sio);
 		if (err) {
 			dev_err(sio->dev, "SIO shutdown failed: %d; retaining DMA buffers\n", err);
+			sio->rtk_shutdown_failed = true;
 			return;
 		}
+		sio->rtk_stopped = true;
 	}
-	dma_free_coherent(sio->dev, sio->arrays->responses * sio->arrays->response_size,
-			  sio->responses, sio->responses_iova);
-	dma_free_coherent(sio->dev, sio->arrays->segments * sio->arrays->segment_size,
-			  sio->shmem, sio->shmem_iova);
+	if (sio->responses) {
+		dma_free_coherent(sio->dev,
+				  (size_t)sio->arrays->responses * sio->arrays->response_size,
+				  sio->responses, sio->responses_iova);
+		sio->responses = NULL;
+		sio->responses_iova = 0;
+	}
+	if (sio->shmem) {
+		shmem_size = sio->arrays ?
+			(size_t)sio->arrays->segments * sio->arrays->segment_size :
+			SIO_SHMEM_SIZE;
+		dma_free_coherent(sio->dev, shmem_size, sio->shmem, sio->shmem_iova);
+		sio->shmem = NULL;
+		sio->shmem_iova = 0;
+	}
 }
 
 static int sio_send_v9_shmem(struct sio_data *sio,
@@ -2836,12 +2874,15 @@ static int sio_alloc_shmem(struct sio_data *sio)
 			err = -ENOMEM;
 			goto free_shmem;
 		}
-		/* Registered before publication, released before the RTKit handle. */
-		err = devm_add_action_or_reset(sio->dev, sio_free_v9_shmem, sio);
-		if (err)
-			return err;
-		return sio_send_v9_shmem(sio, sio_set_param);
 	}
+
+	/* Registered before publication, released before the RTKit handle. */
+	err = devm_add_action_or_reset(sio->dev, sio_free_shmem, sio);
+	if (err)
+		return err;
+
+	if (arrays)
+		return sio_send_v9_shmem(sio, sio_set_param);
 
 	err = sio_set_param(sio, 1, sio->shmem_iova >> 12);
 	if (err)
@@ -2851,6 +2892,8 @@ static int sio_alloc_shmem(struct sio_data *sio)
 free_shmem:
 	/* No address has been published yet. */
 	dma_free_coherent(sio->dev, size, sio->shmem, sio->shmem_iova);
+	sio->shmem = NULL;
+	sio->shmem_iova = 0;
 	return err;
 }
 
@@ -3040,12 +3083,15 @@ static int sio_probe(struct platform_device *pdev)
 	if (IS_ERR(sio->base))
 		return PTR_ERR(sio->base);
 
-	sio->rtk = devm_apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
+	sio->rtk = apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
 	if (IS_ERR(sio->rtk)) {
 		err = PTR_ERR(sio->rtk);
 		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
 		return err;
 	}
+	err = devm_add_action_or_reset(&pdev->dev, sio_release_rtkit, sio);
+	if (err)
+		return err;
 	if (hw->oslog_echo)
 		apple_rtkit_set_oslog_echo(sio->rtk, true);
 
@@ -3111,7 +3157,7 @@ static int sio_probe(struct platform_device *pdev)
 	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
 	if (err) {
 		dev_err_probe(&pdev->dev, err, "starting SIO endpoint\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 
 	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
@@ -3119,19 +3165,19 @@ static int sio_probe(struct platform_device *pdev)
 		if (err == 0)
 			err = -ENXIO;
 		dev_err_probe(&pdev->dev, err, "starting SIO service\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 	if (hw->protocol && sio->protocol != hw->protocol) {
 		err = dev_err_probe(&pdev->dev, -ENODEV,
 				    "SIO firmware protocol %u, this SoC's is %u\n",
 				    sio->protocol, hw->protocol);
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 
 	err = sio_send_dt_params(sio);
 	if (err < 0) {
 		dev_err_probe(&pdev->dev, err, "failed to send boot-up parameters\n");
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 	}
 	if (sio->tables_mismatch) {
 		sio->firmware_only = true;
@@ -3140,13 +3186,13 @@ static int sio_probe(struct platform_device *pdev)
 
 	err = sio_alloc_shmem(sio);
 	if (err < 0)
-		goto err_rpm_put;
+		goto err_rtkit_shutdown;
 
 	if (hw->commit_stop) {
 		err = sio_register_commit_stop(&pdev->dev, sio);
 		if (err) {
 			dev_err_probe(&pdev->dev, err, "registering the sleep's stop\n");
-			goto err_rpm_put;
+			goto err_rtkit_shutdown;
 		}
 	}
 
@@ -3191,6 +3237,21 @@ rpm_put:
 err_unregister_coproc:
 	if (sio->commit_stop_registered)
 		apple_sleep_coproc_unregister(&pdev->dev);
+err_rtkit_shutdown:
+	WRITE_ONCE(sio->removing, true);
+	if (!sio->rtk_stopped && !sio->rtk_shutdown_failed) {
+		int shutdown_err = sio_rtkit_shutdown(sio);
+
+		if (shutdown_err) {
+			dev_err(sio->dev,
+				"SIO shutdown failed: %d; retaining DMA buffers\n",
+				shutdown_err);
+			sio->rtk_shutdown_failed = true;
+		} else {
+			sio->rtk_stopped = true;
+		}
+		apple_rtkit_mailbox_off(sio->rtk);
+	}
 err_rpm_put:
 	WRITE_ONCE(sio->removing, true);
 	pm_runtime_put_noidle(&pdev->dev);
@@ -3238,17 +3299,15 @@ static void sio_remove(struct platform_device *pdev)
 	/* Quiesce RTKit report producers before the final drain and tasklet kill. */
 	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&
 	    !READ_ONCE(sio->hib_off)) {
-		if (sio->arrays) {
-			int err = apple_rtkit_shutdown(sio->rtk);
+		int err = sio_rtkit_shutdown(sio);
 
-			if (err) {
-				dev_err(sio->dev,
-					"SIO shutdown failed: %d; retaining DMA buffers\n",
-					err);
-				sio->rtk_shutdown_failed = true;
-			} else {
-				sio->rtk_stopped = true;
-			}
+		if (err) {
+			dev_err(sio->dev,
+				"SIO shutdown failed: %d; retaining DMA buffers\n",
+				err);
+			sio->rtk_shutdown_failed = true;
+		} else {
+			sio->rtk_stopped = true;
 		}
 		apple_rtkit_mailbox_off(sio->rtk);
 	}

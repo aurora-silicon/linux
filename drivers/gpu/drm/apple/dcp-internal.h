@@ -160,6 +160,7 @@ void dcp_swap_watchdog_complete(struct apple_dcp *dcp);
 bool dcp_swap_lost(struct apple_dcp *dcp, u32 swap_id);
 void dcp_retry_placeholder_edid(struct apple_dcp *dcp,
 				const struct drm_edid *drm_edid);
+void dcp_retry_missing_edid(struct apple_dcp *dcp);
 bool dcp_typec_relink(struct apple_dcp *dcp);
 bool dcp_typec_sink_relink(struct apple_dcp *dcp);
 void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected);
@@ -562,8 +563,9 @@ struct apple_dcp_hw_data {
 	bool s2r;
 	bool s2r_ext;
 	/*
-	 * Firmware 13.5: a firmware-driven sleep takes the internal processor's power. It is
-	 * stopped before the sleep and booted from scratch after it, see dcp_sleep_13_5_stop().
+	 * Firmware 13.5: a firmware-driven sleep takes the processor's power (on T6000 the
+	 * external ones' too). It is stopped before the sleep and booted from scratch after
+	 * it, see dcp_sleep_13_5_stop().
 	 */
 	bool sleep_13_5;
 	/* The DP-to-HDMI converter of this output is powered down for a firmware-driven sleep. */
@@ -678,6 +680,12 @@ struct apple_dcp_hw_data {
 	 * until qualified on hardware.
 	 */
 	bool supports_interchange;
+	/*
+	 * The firmware refuses every swap whose surface is not linear, on any
+	 * firmware ABI: never advertise Interchange, see
+	 * dcp_supports_interchange().
+	 */
+	bool linear_scanout_only;
 	/*
 	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
 	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
@@ -866,6 +874,31 @@ struct dcp_s2r_test_ops;
 #define DCP_HDMI_OFF_UNPLUG_MS	3000
 /* After a failed HPD read in dcp_hdmi_off_unplug_work() */
 #define DCP_HDMI_OFF_RETRY_MS	500
+
+/* Clock pair for the one outstanding single-engine firmware 27 swap. */
+struct dcp_flip_clock {
+	ktime_t mono;
+	u64 ticks;
+	u32 id;
+	/* The latest uninterrupted pair, from either end of a swap. */
+	ktime_t last_mono;
+	u64 last_ticks;
+	/* The swap's flip_period_ns and flip_gen (dcp_flip_latch_v27()). */
+	s64 period_ns;
+	u32 gen;
+};
+
+/*
+ * What the swaps of a fixed-rate external firmware 27 display showed of the
+ * firmware's swap latch (dcp_flip_latch_v27()), at one frame time.
+ */
+struct dcp_flip_latch {
+	/* The frame time and flip_gen the lead was learned at. */
+	s64 period_ns;
+	u32 gen;
+	/* The longest lead before a vblank a swap missed that vblank with. */
+	s64 missed_ns;
+};
 
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
@@ -1283,6 +1316,16 @@ struct apple_dcp {
 	bool swap_lost;
 	ktime_t swap_start;
 	u64 swap_submit_timestamp;
+	struct dcp_flip_clock flip_clock;
+	struct dcp_flip_latch flip_latch;
+	/*
+	 * The physical frame time of the latest active commit (set by
+	 * iomfb_flush_input() for the swaps it sends), 0 after a power-off,
+	 * and a count of its changes and of the power-offs (_dcp_poweroff()).
+	 * Under iomfb.lock.
+	 */
+	s64 flip_period_ns;
+	u32 flip_gen;
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
@@ -1292,6 +1335,8 @@ struct apple_dcp {
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
 	bool placeholder_retried;
+	/* Bounded HPD pulses after copy_edid exhausts -ENODATA retries, per physical connection. */
+	u8 missing_edid_retries;
 	u64 typec_generation;	/* hpd_mutex: identifies the current connection */
 	/* hpd_mutex: Type-C display sessions released; see dcp_poweroff() */
 	u64 typec_unplugs;
@@ -1341,7 +1386,11 @@ struct apple_dcp {
 		struct apple_epic_service *service;
 		u64 generation;
 		u8 sent[24];
+		u8 rejected[24];
 		bool sent_valid;
+		bool rejected_valid;
+		bool stop_rejected;
+		/* A previous set may still need a stop even if its bytes are unknown. */
 		bool infoframe;
 	} hdr;
 	/* The selected IOMFB backend programs catalogue colour IDs and PQ surfaces. */
@@ -1603,6 +1652,8 @@ struct apple_dcp {
 	bool sleep_cold_stopped;
 	/* The internal 13.5 firmware idled and stopped for a deep sleep: warm-restarted at resume. */
 	bool s2r_13_5_stopped;
+	/* hw.sleep_13_5 on an external processor: its link was released and its route parked. */
+	bool sleep_13_5_ext_released;
 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
 	struct completion s2r_13_5_a500_done;
 	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
@@ -1826,7 +1877,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route typec_routes[DCP_MAX_TYPEC_ROUTES];
 	struct apple_dcp_typec_route *active_typec_route;
 	u32 nr_typec_routes;
-	bool phy_managed_by_typec;
+	bool fixed_phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
 	 * hpd_mutex for writes: the firmware refused the release of a display
@@ -1938,7 +1989,9 @@ struct apple_dcp {
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
 #endif
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) || \
+	IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif
@@ -2317,7 +2370,12 @@ int iomfb_external_power_h17p(struct apple_dcp *dcp, bool on);
 int iomfb_queue(struct apple_dcp *dcp, struct iomfb_transaction *transaction);
 void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+void dcp_drm_crtc_page_flip_at(struct apple_dcp *dcp, ktime_t now, ktime_t presented);
+static inline void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+{
+	dcp_drm_crtc_page_flip_at(dcp, now, KTIME_MIN);
+}
+
 void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);
@@ -2729,10 +2787,13 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
  * reserved capture indicator slot) over an Interchange primary surface
  * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
  * blanks most of the panel. Restrict H17P Interchange to single-surface
- * pipelines that opt in via hw.supports_interchange.
+ * pipelines that opt in via hw.supports_interchange. Profiles that set
+ * hw.linear_scanout_only never get it, whatever their firmware ABI.
  */
 static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
 {
+	if (dcp->hw.linear_scanout_only)
+		return false;
 	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
 		return true;
 	if (dcp->camera_ind.has_surf ||
@@ -2820,12 +2881,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
- * rectangles on the swap path. Strict 1:1 backends (M4, ext26, v14_7, v26_6,
- * iBoot) stay unscaled.
+ * rectangles on the swap path. The H17P external method profile, M4, ext26,
+ * v14_7, v26_6 and iBoot require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

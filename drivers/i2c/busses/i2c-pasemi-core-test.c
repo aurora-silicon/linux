@@ -48,6 +48,7 @@ static int pasemi_pm_test_init(struct kunit *test)
 	ctx->smbus.dev = dev;
 	ctx->smbus.runtime_pm = true;
 	ctx->smbus.adapter.algo_data = &ctx->smbus;
+	spin_lock_init(&ctx->smbus.irq_lock);
 	init_completion(&ctx->smbus.irq_completion);
 	/* A baseline reference of one prevents autosuspend racing assertions. */
 	pm_runtime_set_autosuspend_delay(dev, -1);
@@ -358,27 +359,42 @@ static void pasemi_irq_handler_spurious_test(struct kunit *test)
 
 	pasemi_test_mmio(test, 0);
 
-	/* Idle controller (IMASK == 0, SMSTA == 0): must return IRQ_NONE. */
+	/* Idle controller (irq_active == false, IMASK == 0, SMSTA == 0): IRQ_NONE. */
+	ctx->smbus.irq_active = false;
 	reinit_completion(&ctx->smbus.irq_completion);
 	iowrite32(0, ctx->smbus.ioaddr + REG_IMASK);
 	iowrite32(0, ctx->smbus.ioaddr + REG_SMSTA);
 	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_NONE);
 	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->smbus.irq_completion));
 
-	/* Active wait with only XIP set: must not mask IMASK or wake waiter. */
-	reinit_completion(&ctx->smbus.irq_completion);
+	/* Late/stray IRQ after waiter disarmed (irq_active == false): must not wake. */
 	iowrite32(SMSTA_XEN | SMSTA_MTN, ctx->smbus.ioaddr + REG_IMASK);
-	iowrite32(SMSTA_XIP, ctx->smbus.ioaddr + REG_SMSTA);
+	iowrite32(SMSTA_XEN, ctx->smbus.ioaddr + REG_SMSTA);
 	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK),
 			(u32)(SMSTA_XEN | SMSTA_MTN));
 	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->smbus.irq_completion));
 
-	/* Matching XEN event: mask IMASK, complete waiter, return IRQ_HANDLED. */
+	/* Active wait with only XIP set: must not mask IMASK or wake waiter. */
+	ctx->smbus.irq_active = true;
+	reinit_completion(&ctx->smbus.irq_completion);
+	iowrite32(SMSTA_XEN | SMSTA_MTN, ctx->smbus.ioaddr + REG_IMASK);
+	iowrite32(SMSTA_XIP, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_NONE);
+	KUNIT_EXPECT_TRUE(test, ctx->smbus.irq_active);
+	KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK),
+			(u32)(SMSTA_XEN | SMSTA_MTN));
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->smbus.irq_completion));
+
+	/* Matching XEN event: mask IMASK, disarm, complete waiter, return IRQ_HANDLED. */
 	iowrite32(SMSTA_XEN, ctx->smbus.ioaddr + REG_SMSTA);
 	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, ctx->smbus.irq_active);
 	KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK), 0U);
 	KUNIT_EXPECT_TRUE(test, completion_done(&ctx->smbus.irq_completion));
+
+	/* Second arrival after handling must be ignored. */
+	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_NONE);
 }
 
 struct pasemi_irq_race_worker {
@@ -718,6 +734,178 @@ static void pasemi_irq_timeout_completed_status_test(struct kunit *test)
 			-ETIME);
 }
 
+struct pasemi_imask_trace {
+	struct pasemi_smbus *smbus;
+	bool saw_imask_clear;
+	bool saw_imask_readback;
+};
+
+static struct pasemi_imask_trace *pasemi_active_trace;
+
+static void pasemi_trace_cleanup(void *data)
+{
+	pasemi_active_trace = NULL;
+}
+
+static void pasemi_trace_write(struct pasemi_smbus *smbus, int reg, int val)
+{
+	struct pasemi_imask_trace *t = pasemi_active_trace;
+
+	iowrite32(val, smbus->ioaddr + reg);
+	if (t && t->smbus == smbus && reg == REG_IMASK && val == 0)
+		t->saw_imask_clear = true;
+}
+
+static int pasemi_trace_read(struct pasemi_smbus *smbus, int reg)
+{
+	struct pasemi_imask_trace *t = pasemi_active_trace;
+
+	if (t && t->smbus == smbus && reg == REG_IMASK && t->saw_imask_clear)
+		t->saw_imask_readback = true;
+	return ioread32(smbus->ioaddr + reg);
+}
+
+static void pasemi_irq_handler_imask_flush_test(struct kunit *test)
+{
+	struct pasemi_pm_test *ctx = test->priv;
+	struct pasemi_imask_trace *t;
+
+	pasemi_test_mmio(test, SMSTA_XEN);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->smbus = &ctx->smbus;
+	pasemi_active_trace = t;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pasemi_trace_cleanup, t),
+			0);
+	kunit_activate_static_stub(test, reg_write, pasemi_trace_write);
+	kunit_activate_static_stub(test, reg_read, pasemi_trace_read);
+
+	ctx->smbus.irq_active = true;
+	reinit_completion(&ctx->smbus.irq_completion);
+	iowrite32(SMSTA_XEN | SMSTA_MTN, ctx->smbus.ioaddr + REG_IMASK);
+
+	KUNIT_EXPECT_EQ(test, pasemi_irq_handler(0, &ctx->smbus), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, t->saw_imask_clear);
+	KUNIT_EXPECT_TRUE(test, t->saw_imask_readback);
+	KUNIT_EXPECT_FALSE(test, ctx->smbus.irq_active);
+	KUNIT_EXPECT_TRUE(test, completion_done(&ctx->smbus.irq_completion));
+}
+
+struct pasemi_sync_probe {
+	struct pasemi_smbus *smbus;
+	unsigned int sync_calls;
+	bool inject_late_irq;
+	irqreturn_t late_irq_ret;
+	bool late_irq_completed;
+};
+
+static struct pasemi_sync_probe *pasemi_active_sync;
+
+static void pasemi_sync_cleanup(void *data)
+{
+	pasemi_active_sync = NULL;
+}
+
+static void pasemi_test_sync_irq(struct pasemi_smbus *smbus)
+{
+	struct pasemi_sync_probe *p = pasemi_active_sync;
+
+	if (!p || p->smbus != smbus)
+		return;
+
+	p->sync_calls++;
+	if (p->inject_late_irq) {
+		p->late_irq_ret = pasemi_irq_handler(smbus->irq, smbus);
+		p->late_irq_completed = completion_done(&smbus->irq_completion);
+	}
+}
+
+static void pasemi_irq_timeout_sync_and_late_isolation_test(struct kunit *test)
+{
+	struct pasemi_pm_test *ctx = test->priv;
+	struct pasemi_sync_probe *p;
+	struct pasemi_irq_race_worker *w;
+	u8 payload = 0x33;
+	struct i2c_msg msg = {
+		.addr = 0x10,
+		.flags = 0,
+		.len = 1,
+		.buf = &payload,
+	};
+
+	pasemi_test_mmio(test, SMSTA_MTE);
+	ctx->smbus.use_irq = 1;
+	ctx->smbus.irq = 42;
+
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->smbus = &ctx->smbus;
+	p->inject_late_irq = true;
+	p->late_irq_ret = IRQ_HANDLED;
+	p->late_irq_completed = true;
+	pasemi_active_sync = p;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pasemi_sync_cleanup, p),
+			0);
+	kunit_activate_static_stub(test, pasemi_sync_irq, pasemi_test_sync_irq);
+
+	/*
+	 * Transfer 1 times out: waitready must disarm, mask IMASK, and sync the
+	 * IRQ before returning; a late IRQ arriving during drain must not wake
+	 * or corrupt the next transfer.
+	 */
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1),
+			-ETIME);
+	KUNIT_EXPECT_EQ(test, p->sync_calls, 1U);
+	KUNIT_EXPECT_EQ(test, p->late_irq_ret, IRQ_NONE);
+	KUNIT_EXPECT_FALSE(test, p->late_irq_completed);
+	KUNIT_EXPECT_FALSE(test, ctx->smbus.irq_active);
+	KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK), 0U);
+
+	/* Transfer 2 must wait for its own completion without spurious wake. */
+	p->inject_late_irq = false;
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	w->smbus = &ctx->smbus;
+	w->spurious_ret = IRQ_HANDLED;
+	w->real_ret = IRQ_NONE;
+	init_completion(&w->started);
+	w->task = kthread_create(pasemi_irq_race_fn, w, "pasemi-irq-t2");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, w->task);
+	get_task_struct(w->task);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pasemi_irq_race_cleanup,
+						  w),
+			0);
+	wake_up_process(w->task);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&w->started,
+						    msecs_to_jiffies(500)),
+			0UL);
+
+	iowrite32(SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	kunit_release_action(test, pasemi_irq_race_cleanup, w);
+	KUNIT_EXPECT_EQ(test, w->spurious_ret, IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, w->real_ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, p->sync_calls, 1U);
+
+	/*
+	 * Timeout with XEN already set (delayed IRQ) must still drain any
+	 * in-flight IRQ before accepting completion.
+	 */
+	iowrite32(SMSTA_XEN | SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	KUNIT_EXPECT_EQ(test, p->sync_calls, 2U);
+
+	/* Polling mode must not call pasemi_sync_irq(). */
+	ctx->smbus.use_irq = 0;
+	iowrite32(SMSTA_XEN | SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	KUNIT_EXPECT_EQ(test, p->sync_calls, 2U);
+}
+
 static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_i2c_resume_failure_test),
 	KUNIT_CASE(pasemi_smb_resume_failure_test),
@@ -729,8 +917,10 @@ static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_i2c_max_read_len_test),
 	KUNIT_CASE(pasemi_i2c_adapter_quirks_test),
 	KUNIT_CASE(pasemi_irq_handler_spurious_test),
+	KUNIT_CASE(pasemi_irq_handler_imask_flush_test),
 	KUNIT_CASE(pasemi_irq_concurrent_spurious_waitready_test),
 	KUNIT_CASE(pasemi_irq_timeout_completed_status_test),
+	KUNIT_CASE(pasemi_irq_timeout_sync_and_late_isolation_test),
 	KUNIT_CASE(pasemi_smb_block_write_zero_len_test),
 	KUNIT_CASE(pasemi_smb_block_read_empty_fifo_test),
 	KUNIT_CASE(pasemi_smb_block_read_invalid_and_valid_len_test),

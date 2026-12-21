@@ -62,6 +62,8 @@ enum dl_dev_state {
 #define CPUHP_AP_ONLINE_DYN 1
 #define CONFIG_ACPI_PLATFORM_PROFILE 1
 #define IS_REACHABLE(option) (platform_profile_reachable && (option))
+#define CONFIG_MFD_MACSMC 1
+#define IS_ENABLED(option) (macsmc_enabled && (option))
 
 struct list_head {
     struct list_head *next, *prev;
@@ -89,6 +91,7 @@ struct device_node {
     const char *compats[4];
     bool available;
     bool has_clpc_prop;
+    bool has_smc_prop;
     struct device_node *clpc_target;
     bool low_power_gpu_cap;
     bool has_low_power_mhz;
@@ -138,6 +141,7 @@ static int stub_cpuhp_ret = 42;
 static int stub_pdrv_reg_ret;
 static unsigned cpuhp_removed;
 static bool platform_profile_reachable = true;
+static bool macsmc_enabled = true;
 static struct platform_device *found_provider;
 static struct device_node *compat_fallback_node;
 static bool fail_link_add;
@@ -221,6 +225,8 @@ static const void *of_find_property(const struct device_node *np, const char *na
 {
     (void)lenp;
     if (np && strcmp(name, "apple,clpc") == 0 && np->has_clpc_prop)
+        return name;
+    if (np && strcmp(name, "apple,smc") == 0 && np->has_smc_prop)
         return name;
     return NULL;
 }
@@ -350,6 +356,7 @@ static void reset(void)
     found_provider = &clpc_pdev;
     compat_fallback_node = NULL;
     platform_profile_reachable = true;
+    macsmc_enabled = true;
     apple_clpc_driver_probed = true;
     apple_clpc_cpuhp_state = 0;
     stub_cpuhp_ret = 42;
@@ -448,6 +455,77 @@ int main(void)
     clpc_np.low_power_mhz = 1960;
     found_provider = NULL;
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == NULL && links_added == 0);
+
+    /* 5b. Standalone node with apple,smc (no apple,low-power-gpu-cap) for adapter GPU cap:
+     * binds when ready, stays optional when unbound or CONFIG_MFD_MACSMC/profile disabled. */
+    reset();
+    clpc_np.compats[0] = "apple,t8103-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.has_smc_prop = true;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
+    assert(out == &gpu_handle && gpu_handle.ref.refcount == 2);
+    assert(links_added == 1 && last_link_flags == DL_FLAG_AUTOREMOVE_CONSUMER && links_deleted == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8103-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.has_smc_prop = true;
+    apple_clpc_driver_probed = false;
+    clpc_pdev.dev.bound = false;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && out == NULL && links_added == 0);
+    apple_clpc_driver_probed = true;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == NULL && links_added == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8103-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.has_smc_prop = true;
+    macsmc_enabled = false;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == NULL && links_added == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8103-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.has_smc_prop = true;
+    platform_profile_reachable = false;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == NULL && links_added == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8103-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.has_smc_prop = true;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+    clpc_obj.gpu = NULL;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == NULL && links_added == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t8122-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.low_power_gpu_cap = true;
+    clpc_np.has_low_power_mhz = true;
+    clpc_np.low_power_mhz = 1960;
+    clpc_np.has_smc_prop = true;
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    list_add_tail(&clpc_obj.list, &apple_clpc_providers);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0 && out == &gpu_handle);
+    assert(gpu_handle.ref.refcount == 2 && links_added == 1 && links_deleted == 0);
 
     /* 6. PMC-backed CLPC keeps existing -EPROBE_DEFER supplier ordering when unbound. */
     reset();
