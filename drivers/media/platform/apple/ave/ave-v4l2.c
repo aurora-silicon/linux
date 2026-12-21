@@ -499,20 +499,32 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)))
 		return 0;
 
+	/*
+	 * ave_encode_one() takes the next OUTPUT buffer and checks it against
+	 * drain_src under hw_lock: pick the drain point under it too, or the
+	 * job can take the last buffer between the two and the drain never
+	 * ends.
+	 */
+	mutex_lock(&ctx->ave->hw_lock);
 	if (ec->cmd == V4L2_ENC_CMD_STOP) {
-		if (ctx->draining || ctx->stopped)
+		if (ctx->draining || ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return 0;
+		}
 		ctx->drain_src = v4l2_m2m_last_src_buf(m2m);
 		ctx->draining = true;
 		if (!ctx->drain_src)
 			WRITE_ONCE(ctx->flush_pending, true);
 	} else {
-		if (ctx->draining && !ctx->stopped)
+		if (ctx->draining && !ctx->stopped) {
+			mutex_unlock(&ctx->ave->hw_lock);
 			return -EBUSY;
+		}
 		ctx->draining = false;
 		ctx->stopped = false;
 		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
 	}
+	mutex_unlock(&ctx->ave->hw_lock);
 	v4l2_m2m_try_schedule(m2m);
 	return 0;
 }
@@ -1518,9 +1530,11 @@ static void ave_run_work(struct work_struct *work)
 		ave_job_fail(ctx, ret);
 	} else if (eos) {
 		ave_session_free(ctx);
+		mutex_lock(&ave->hw_lock);
 		ctx->draining = false;
 		WRITE_ONCE(ctx->flush_pending, false);
 		ctx->stopped = true;
+		mutex_unlock(&ave->hw_lock);
 		v4l2_event_queue_fh(&ctx->fh, &ave_eos_event);
 	} else if (poll) {
 		mod_delayed_work(ave->wq, &ctx->poll_work, msecs_to_jiffies(AVE_WATCH_MS));

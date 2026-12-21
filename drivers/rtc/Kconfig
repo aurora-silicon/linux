@@ -2111,6 +2111,16 @@ config RTC_DRV_APPLE_PMU
 
 	  This driver can be built as the module rtc-apple-pmu.
 
+config RTC_DRV_APPLE_PMU_KUNIT_TEST
+	bool "KUnit tests for the Apple PMU RTC" if !KUNIT_ALL_TESTS
+	depends on RTC_DRV_APPLE_PMU=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple PMU RTC lifecycle and interrupt
+	  teardown: devres LIFO ordering relative to RTC device registration,
+	  probe rollback before enabling the IRQ, and single-disable balance
+	  when an SPMI interrupt error races with or precedes device removal.
+
 config RTC_DRV_MACSMC
 	tristate "Apple Mac System Management Controller RTC"
 	depends on MFD_MACSMC

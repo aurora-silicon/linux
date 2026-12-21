@@ -856,6 +856,8 @@ static int apple_smc_probe(struct platform_device *pdev)
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
 	smc->wake_reasons_described = !!smc->wake_reasons;
 	if (!smc->wake_reasons) {
+		dev_warn_once(dev,
+			      "DT missing apple,wake-reasons; using legacy fallback wake table\n");
 		if (of_device_is_compatible(dev->of_node, "apple,t6000-smc"))
 			smc->wake_reasons = apple_smc_t6000_wake_reasons;
 		else if (of_device_is_compatible(dev->of_node, "apple,t8132-smc"))
@@ -2639,7 +2641,18 @@ static struct platform_driver apple_smc_driver = {
 	.probe = apple_smc_probe,
 	.remove = apple_smc_remove,
 };
-module_platform_driver(apple_smc_driver);
+
+static int __init apple_smc_driver_init(void)
+{
+	return platform_driver_register(&apple_smc_driver);
+}
+fs_initcall_sync(apple_smc_driver_init);
+
+static void __exit apple_smc_driver_exit(void)
+{
+	platform_driver_unregister(&apple_smc_driver);
+}
+module_exit(apple_smc_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");

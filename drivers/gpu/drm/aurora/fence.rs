@@ -462,6 +462,8 @@ struct StampEntry {
     fw_times: FwTimes,
     kick: u64,
     published: u64,
+    /// Monotonic timestamp (`now_ns`) when the entry was committed to the slot.
+    published_ns: u64,
     unstarted_at_restart: bool,
     restart_suspect: bool,
     qos: [QosOwner; 2],
@@ -473,6 +475,7 @@ struct StampEntry {
     watch_carried: bool,
     firmware_consumer: bool,
     producers: [Option<Fence>; 2],
+    classic_pins: [Option<crate::fw::ClassicPipePinGuard>; 2],
     initbm: bool,
     long: bool,
     traversal: bool,
@@ -498,6 +501,7 @@ impl StampEntry {
             fw_times: FwTimes::None,
             kick: 0,
             published: 0,
+            published_ns: 0,
             unstarted_at_restart: false,
             restart_suspect: false,
             qos: [QosOwner::NONE; 2],
@@ -509,6 +513,7 @@ impl StampEntry {
             watch_carried: false,
             firmware_consumer: false,
             producers: [None, None],
+            classic_pins: [None, None],
             initbm: false,
             long: false,
             traversal: false,
@@ -836,6 +841,26 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
+    /// EWMA of recent retired compute execution duration in microseconds (50% step,
+    /// stock `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
+    compute_ewma_us: AtomicU32,
+}
+
+/// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
+/// step clamped to `1..=100_000` us (`QueueState::note_compute_us`, g16/queue.rs).
+pub(crate) const fn note_compute_ewma_us(prev: u32, us: u32) -> u32 {
+    let clamped = if us < 1 {
+        1
+    } else if us > 100_000 {
+        100_000
+    } else {
+        us
+    };
+    if prev == 0 {
+        clamped
+    } else {
+        prev.saturating_add(clamped) / 2
+    }
 }
 
 const SIBLING_EXECUTION_TICKS: u64 = 100_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
@@ -867,6 +892,15 @@ unsafe impl Sync for StampSlot {}
 unsafe impl Send for StampSlot {}
 
 impl StampSlot {
+    #[inline(never)]
+    pub(crate) fn new_arc_with_base(
+        qid: u32,
+        base_stamp: u64,
+        vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(Self::new_with_base(qid, base_stamp, vm_status_ptr), GFP_KERNEL)
+    }
+
     pub(crate) fn new(
         qid: u32,
         vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
@@ -917,7 +951,18 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            compute_ewma_us: AtomicU32::new(0),
         })
+    }
+
+    /// Recent retired compute execution duration EWMA in microseconds (0 before any completion).
+    pub(crate) fn compute_ewma_us(&self) -> u32 {
+        self.compute_ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic timestamp (`now_ns`) when this slot last retired a command (0 before any).
+    pub(crate) fn retired_at_ns(&self) -> u64 {
+        self.retired_at_ns.load(Ordering::Relaxed)
     }
 
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
@@ -1055,6 +1100,7 @@ impl StampSlot {
                 fw_times,
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
+                published_ns: now_ns(),
                 unstarted_at_restart: false,
                 restart_suspect: false,
                 qos: [QosOwner::NONE; 2],
@@ -1066,6 +1112,7 @@ impl StampSlot {
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
                 producers: [None, None],
+                classic_pins: [None, None],
                 initbm: false,
                 long: false,
                 traversal: false,
@@ -1081,7 +1128,7 @@ impl StampSlot {
     }
 
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, replayed) = {
+        let (fence, replayed, pins) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -1091,6 +1138,10 @@ impl StampSlot {
                 return false;
             }
             let fence = g.ring[idx].fence.take();
+            let pins = [
+                g.ring[idx].classic_pins[0].take(),
+                g.ring[idx].classic_pins[1].take(),
+            ];
             if let Some(ts) = g.ring[idx].timestamps.take() {
                 g.retired_ts.push(ts);
             }
@@ -1101,8 +1152,9 @@ impl StampSlot {
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, replayed)
+            (fence, replayed, pins)
         };
+        drop(pins);
         if let Some(f) = fence.filter(|_| !replayed) {
             f.set_error(err);
             f.signal();
@@ -1117,6 +1169,15 @@ impl StampSlot {
     pub(crate) fn drain_retired_timestamps(&self) {
         let drops = self.inner.lock().retired_ts.take_all();
         drop(drops);
+    }
+
+    pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {
+        let (drops, pending) = {
+            let mut g = self.inner.lock();
+            (g.retired_ts.take_all(), g.host_ts_through > g.retired_stamp)
+        };
+        drop(drops);
+        pending
     }
 
     pub(crate) fn pending_fence(&self, stamp: u64) -> Option<Fence> {
@@ -1762,6 +1823,26 @@ impl StampSlot {
         }
     }
 
+    pub(crate) fn set_classic_pin(&self, stamp: u64, pin: crate::fw::ClassicPipePinGuard) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == stamp {
+                for dst in g.ring[idx].classic_pins.iter_mut() {
+                    if dst.is_none() {
+                        *dst = Some(pin);
+                        return;
+                    }
+                }
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+        drop(g);
+        drop(pin);
+    }
+
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
@@ -1844,177 +1925,241 @@ impl StampSlot {
     fn retire_to(
         &self, hw_stamp: Option<u64>, gpu_ts: u64, on_pass: &mut dyn FnMut(u64, u64),
     ) -> u32 {
-        let mut retired = 0u32;
-        let mut newest = 0u64;
-        let mut executed = 0u64;
-        let retired_hw: u64;
+        const RETIRE_BATCH: usize = 8;
         let trace_on = shim::trace_complete_enabled();
-        let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        let mut to_trace: [(u64, u64, u64); STAMP_RING_SIZE] = [(0, 0, 0); STAMP_RING_SIZE];
+        let mut total_retired = 0u32;
+        let mut apply_hw = hw_stamp;
 
-        {
-            let mut g = self.inner.lock();
-            if let Some(hw) = hw_stamp {
-                let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                if delta != 0 && delta < 0x0080_0000 {
-                    g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
-                }
-            }
+        loop {
+            let mut retired = 0u32;
+            let mut newest = 0u64;
+            let mut executed = 0u64;
+            let retired_hw: u64;
+            let mut more = false;
+            let mut to_signal: [Option<Fence>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; RETIRE_BATCH * 2] =
+                [const { None }; RETIRE_BATCH * 2];
+            let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
 
-            while g.tail != g.head {
-                let idx = g.tail & STAMP_RING_MASK;
-                let stamp = g.ring[idx].stamp_value;
-                let e = &g.ring[idx];
-                if e.failed.is_none() && stamp > g.retired_stamp {
-                    break;
-                }
-                if e.failed.is_none()
-                    && e.unstarted_at_restart
-                    && !e.released
-                    && !g.worker.is_null()
-                {
-                    // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
-                    unsafe { shim::backlog_kick_raw(g.worker) };
-                    break;
-                }
-                let mut failed = g.ring[idx].failed.take();
-                let fw_times = g.ring[idx].fw_times;
-                let words = if failed.is_none() { fw_times.words() } else { None };
-                let mut ticks = words.filter(|t| fw_times.valid(t));
-                if fw_times.unexecuted(ticks.as_ref())
-                    || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
-                {
-                    failed = Some(ENODATA);
-                    ticks = None;
-                }
-                if failed.is_none() && ticks.is_none() && g.ring[idx].restart_suspect {
-                    failed = Some(ECANCELED);
-                }
-                if failed.is_none()
-                    && g.ring[idx]
-                        .producers
-                        .iter()
-                        .flatten()
-                        .any(|p| shim::fence_error(p.raw()) < 0)
-                {
-                    failed = Some(ECANCELED);
-                    ticks = None;
-                }
-                if stamp > g.retired_stamp {
-                    g.retired_stamp = stamp;
-                }
-                if failed.is_some() {
-                    g.failed_unsettled = stamp;
-                } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
-                    self.settled_unfinished.fetch_max(g.failed_unsettled, Ordering::AcqRel);
-                    g.failed_unsettled = 0;
-                }
-                let is_compute = g.ring[idx].is_compute;
-                let run = self.heavy_run.load(Ordering::Relaxed);
-                let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
-                    (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
-                    (false, _, Some(t)) if failed.is_none() => {
-                        Some(render_heavy_run(run, t[0], t[3]))
-                    }
-                    _ => None,
-                };
-                if let Some(run) = run {
-                    self.heavy_run.store(run, Ordering::Relaxed);
-                }
-                let inner = &mut *g;
-                if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
-                    if failed.is_none() {
-                        usage.charge(is_compute, t, &mut inner.covered);
+            {
+                let mut g = self.inner.lock();
+                let prev_retired_ns = self.retired_at_ns.load(Ordering::Relaxed);
+                if let Some(hw) = apply_hw.take() {
+                    let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+                    if delta != 0 && delta < 0x0080_0000 {
+                        g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
                     }
                 }
-                if failed.is_none() {
-                    let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
-                        (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
-                        (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
-                        (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
+
+                while g.tail != g.head {
+                    if retired as usize == RETIRE_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let idx = g.tail & STAMP_RING_MASK;
+                    let stamp = g.ring[idx].stamp_value;
+                    let e = &g.ring[idx];
+                    if e.failed.is_none() && stamp > g.retired_stamp {
+                        break;
+                    }
+                    if e.failed.is_none()
+                        && e.unstarted_at_restart
+                        && !e.released
+                        && !g.worker.is_null()
+                    {
+                        // SAFETY: a set `worker` is its queue's live backlog, cleared under
+                        // this lock.
+                        unsafe { shim::backlog_kick_raw(g.worker) };
+                        break;
+                    }
+                    let mut failed = g.ring[idx].failed.take();
+                    let fw_times = g.ring[idx].fw_times;
+                    let words = if failed.is_none() { fw_times.words() } else { None };
+                    let mut ticks = words.filter(|t| fw_times.valid(t));
+                    if fw_times.unexecuted(ticks.as_ref())
+                        || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
+                    {
+                        failed = Some(ENODATA);
+                        ticks = None;
+                    }
+                    if failed.is_none() && ticks.is_none() && g.ring[idx].restart_suspect {
+                        failed = Some(ECANCELED);
+                    }
+                    if failed.is_none()
+                        && g.ring[idx]
+                            .producers
+                            .iter()
+                            .flatten()
+                            .any(|p| shim::fence_error(p.raw()) < 0)
+                    {
+                        failed = Some(ECANCELED);
+                        ticks = None;
+                    }
+                    if stamp > g.retired_stamp {
+                        g.retired_stamp = stamp;
+                    }
+                    if failed.is_some() {
+                        g.failed_unsettled = stamp;
+                    } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
+                        self.settled_unfinished.fetch_max(g.failed_unsettled, Ordering::AcqRel);
+                        g.failed_unsettled = 0;
+                    }
+                    let is_compute = g.ring[idx].is_compute;
+                    let run = self.heavy_run.load(Ordering::Relaxed);
+                    let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                        (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
+                        (false, _, Some(t)) if failed.is_none() => {
+                            Some(render_heavy_run(run, t[0], t[3]))
+                        }
                         _ => None,
                     };
-                    if let Some((start, end)) = pass {
-                        on_pass(start, end);
+                    if let Some(run) = run {
+                        self.heavy_run.store(run, Ordering::Relaxed);
                     }
-                }
-                if failed.is_none()
-                    && inner.ring[idx].kick != 0
-                    && matches!(
-                        inner.ring[idx].fw_times,
-                        FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
-                    )
-                {
-                    let at = inner.late_next % LATE_KICKS;
-                    inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
-                    inner.late_next = inner.late_next.wrapping_add(1);
-                }
-                if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    if failed.is_none() {
-                        let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
-                        let ns = fw_times.user_ns(words.as_ref(), ts_val);
-                        for tw in ts_node.writes.iter() {
-                            tw.write_hardirq(ns[tw.which]);
+                    let inner = &mut *g;
+                    if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
+                        if failed.is_none() {
+                            usage.charge(is_compute, t, &mut inner.covered);
                         }
                     }
-                    g.retired_ts.push(ts_node);
-                }
-                let fence = g.ring[idx].fence.take();
-                if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
-                    f.set_error(err);
-                }
-                if trace_on {
-                    let (gs, ge) = match (is_compute, words.as_ref()) {
-                        (true, Some(t)) => (t[0], t[1]),
-                        (false, Some(t)) => (t[0], t[3]),
-                        _ => (0, 0),
-                    };
-                    if let Some(slot) = to_trace.get_mut(retired as usize) {
-                        *slot = (stamp, gs, ge);
+                    if failed.is_none() {
+                        let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                            (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
+                            (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
+                            (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
+                            _ => None,
+                        };
+                        let cur_now_ns = if pass.is_none() && (gpu_ts != 0 || is_compute) {
+                            now_ns()
+                        } else {
+                            0
+                        };
+                        if let Some((start, end)) = pass {
+                            on_pass(start, end);
+                        } else if gpu_ts != 0 {
+                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
+                            let freq = shim::timer_freq();
+                            if started != 0 && freq != 0 {
+                                let dur_ns = cur_now_ns.saturating_sub(started).max(1);
+                                let delta_ticks = shim::ns_to_counter(dur_ns, freq).max(1);
+                                let end = gpu_ts;
+                                let start = gpu_ts.saturating_sub(delta_ticks);
+                                if start != 0 && end > start {
+                                    on_pass(start, end);
+                                }
+                            }
+                        }
+                        if is_compute {
+                            let dur_us = match pass {
+                                Some((start, end)) => {
+                                    (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                        .max(1)
+                                        .min(u64::from(u32::MAX)) as u32
+                                }
+                                None => {
+                                    let started = inner.ring[idx]
+                                        .published_ns
+                                        .max(prev_retired_ns);
+                                    if started != 0 {
+                                        (cur_now_ns.saturating_sub(started) / 1000)
+                                            .min(u64::from(u32::MAX)) as u32
+                                    } else {
+                                        0
+                                    }
+                                }
+                            };
+                            if dur_us != 0 {
+                                let prev = self.compute_ewma_us.load(Ordering::Relaxed);
+                                self.compute_ewma_us
+                                    .store(note_compute_ewma_us(prev, dur_us), Ordering::Relaxed);
+                            }
+                        }
                     }
+                    if failed.is_none()
+                        && inner.ring[idx].kick != 0
+                        && matches!(
+                            inner.ring[idx].fw_times,
+                            FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
+                        )
+                    {
+                        let at = inner.late_next % LATE_KICKS;
+                        inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
+                        inner.late_next = inner.late_next.wrapping_add(1);
+                    }
+                    if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                        if failed.is_none() {
+                            let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
+                            let ns = fw_times.user_ns(words.as_ref(), ts_val);
+                            for tw in ts_node.writes.iter() {
+                                tw.write_hardirq(ns[tw.which]);
+                            }
+                        }
+                        g.retired_ts.push(ts_node);
+                    }
+                    let fence = g.ring[idx].fence.take();
+                    if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
+                        f.set_error(err);
+                    }
+                    if trace_on {
+                        let (gs, ge) = match (is_compute, words.as_ref()) {
+                            (true, Some(t)) => (t[0], t[1]),
+                            (false, Some(t)) => (t[0], t[3]),
+                            _ => (0, 0),
+                        };
+                        if let Some(slot) = to_trace.get_mut(retired as usize) {
+                            *slot = (stamp, gs, ge);
+                        }
+                    }
+                    to_signal[retired as usize] = fence;
+                    let pb = (retired as usize) * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
+                    newest = newest.max(g.ring[idx].published);
+                    if failed.is_none() {
+                        executed = executed.max(g.ring[idx].published);
+                    }
+                    g.ring[idx].unstarted_at_restart = false;
+                    g.leaves(idx);
+                    g.tail = g.tail.wrapping_add(1);
+                    retired += 1;
                 }
-                to_signal[retired as usize] = fence;
-                newest = newest.max(g.ring[idx].published);
-                if failed.is_none() {
-                    executed = executed.max(g.ring[idx].published);
+                if !more && g.held_qos_len != 0 {
+                    let retired = g.retired_stamp;
+                    g.complete_held_qos(Some(retired));
                 }
-                g.ring[idx].unstarted_at_restart = false;
-                g.leaves(idx);
-                g.tail = g.tail.wrapping_add(1);
-                retired += 1;
+                retired_hw = g.retired_stamp;
+                if !more && g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
+                    g.held_traversal = 0;
+                }
+                self.retired_mirror.store(g.retired_stamp, Ordering::Release);
+                if (total_retired + retired) != 0 && !more && g.watch && !g.worker.is_null() {
+                    // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
+                    unsafe { shim::backlog_kick_raw(g.worker) };
+                }
+                if retired != 0 {
+                    let now = now_ns();
+                    let since = if g.head == g.tail { 0 } else { now };
+                    self.progress_ns.store(since, Ordering::Relaxed);
+                    self.newest_retired.fetch_max(newest, Ordering::Relaxed);
+                    self.newest_executed.fetch_max(executed, Ordering::Release);
+                    self.retired_at_ns.store(now, Ordering::Relaxed);
+                }
             }
-            if g.held_qos_len != 0 {
-                let upto = g.retired_stamp;
-                g.complete_held_qos(Some(upto));
+
+            if trace_on && retired != 0 {
+                let n = retired as usize;
+                for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
+                    shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
+                }
             }
-            retired_hw = g.retired_stamp;
-            if g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
-                g.held_traversal = 0;
-            }
-            self.retired_mirror.store(g.retired_stamp, Ordering::Release);
-            if retired != 0 && g.watch && !g.worker.is_null() {
-                // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
-                unsafe { shim::backlog_kick_raw(g.worker) };
-            }
-            if retired != 0 {
-                let now = now_ns();
-                let since = if g.head == g.tail { 0 } else { now };
-                self.progress_ns.store(since, Ordering::Relaxed);
-                self.newest_retired.fetch_max(newest, Ordering::Relaxed);
-                self.newest_executed.fetch_max(executed, Ordering::Release);
-                self.retired_at_ns.store(now, Ordering::Relaxed);
+
+            shim::signal_draining(&mut to_signal[..retired as usize]);
+            total_retired += retired;
+            if !more {
+                break;
             }
         }
-
-        if trace_on && retired != 0 {
-            let n = retired as usize;
-            for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
-                shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
-            }
-        }
-
-        shim::signal_draining(&mut to_signal[..retired as usize]);
-        retired
+        total_retired
     }
 
     pub(crate) fn abort_all(&self, err: Error) {
@@ -2030,36 +2175,55 @@ impl StampSlot {
     }
 
     fn abort(&self, err: Error, hold_qos: bool) {
-        let mut count = 0usize;
-        let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        {
-            let mut g = self.inner.lock();
-            while g.tail != g.head {
-                let idx = g.tail & STAMP_RING_MASK;
-                if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    g.retired_ts.push(ts_node);
+        const ABORT_BATCH: usize = 8;
+        loop {
+            let mut count = 0usize;
+            let mut to_signal: [Option<Fence>; ABORT_BATCH] = [const { None }; ABORT_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; ABORT_BATCH * 2] =
+                [const { None }; ABORT_BATCH * 2];
+            let mut more = false;
+            {
+                let mut g = self.inner.lock();
+                while g.tail != g.head {
+                    if count == ABORT_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let idx = g.tail & STAMP_RING_MASK;
+                    if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                        g.retired_ts.push(ts_node);
+                    }
+                    if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                        g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                    }
+                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
+                    if let Some(f) = g.ring[idx].fence.take() {
+                        f.set_error(e);
+                        to_signal[count] = Some(f);
+                    }
+                    let pb = count * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
+                    if hold_qos {
+                        g.hold_qos(idx);
+                    }
+                    g.leaves(idx);
+                    g.tail = g.tail.wrapping_add(1);
+                    count += 1;
                 }
-                if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
-                    g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                if !more {
+                    self.progress_ns.store(0, Ordering::Relaxed);
                 }
-                let e = g.ring[idx].failed.take().unwrap_or(err);
-                self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
-                if let Some(f) = g.ring[idx].fence.take() {
-                    f.set_error(e);
-                    to_signal[count] = Some(f);
-                }
-                if hold_qos {
-                    g.hold_qos(idx);
-                }
-                g.leaves(idx);
-                g.tail = g.tail.wrapping_add(1);
-                count += 1;
             }
-            self.progress_ns.store(0, Ordering::Relaxed);
-        }
-        for f in to_signal[..count].iter_mut() {
-            if let Some(fence) = f.take() {
-                fence.signal();
+            drop(to_drop_pins);
+            for f in to_signal[..count].iter_mut() {
+                if let Some(fence) = f.take() {
+                    fence.signal();
+                }
+            }
+            if !more {
+                break;
             }
         }
     }

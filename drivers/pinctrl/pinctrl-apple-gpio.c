@@ -159,13 +159,18 @@ static int apple_gpio_dt_node_to_map(struct pinctrl_dev *pctldev,
 		pin = APPLE_PIN(pinfunc);
 		func = APPLE_FUNC(pinfunc);
 
-		if (func >= pinmux_generic_get_function_count(pctldev)) {
+		if (pin >= pinctrl_generic_get_group_count(pctldev) ||
+		    func >= pinmux_generic_get_function_count(pctldev)) {
 			ret = -EINVAL;
 			goto free_map;
 		}
 
 		group_name = pinctrl_generic_get_group_name(pctldev, pin);
 		function_name = pinmux_generic_get_function_name(pctl->pctldev, func);
+		if (!group_name || !function_name) {
+			ret = -EINVAL;
+			goto free_map;
+		}
 		ret = pinctrl_utils_add_map_mux(pctl->pctldev, map,
 						&reserved_maps, num_maps,
 						group_name, function_name);
@@ -174,8 +179,11 @@ static int apple_gpio_dt_node_to_map(struct pinctrl_dev *pctldev,
 	}
 
 free_map:
-	if (ret < 0)
+	if (ret < 0) {
 		pinctrl_utils_free_map(pctldev, *map, *num_maps);
+		*map = NULL;
+		*num_maps = 0;
+	}
 
 	return ret;
 }
@@ -804,7 +812,18 @@ static struct platform_driver apple_gpio_pinctrl_driver = {
 	},
 	.probe = apple_gpio_pinctrl_probe,
 };
-module_platform_driver(apple_gpio_pinctrl_driver);
+
+static int __init apple_gpio_pinctrl_driver_init(void)
+{
+	return platform_driver_register(&apple_gpio_pinctrl_driver);
+}
+fs_initcall(apple_gpio_pinctrl_driver_init);
+
+static void __exit apple_gpio_pinctrl_driver_exit(void)
+{
+	platform_driver_unregister(&apple_gpio_pinctrl_driver);
+}
+module_exit(apple_gpio_pinctrl_driver_exit);
 
 MODULE_DESCRIPTION("Apple pinctrl/GPIO driver");
 MODULE_AUTHOR("Stan Skowronek <stan@corellium.com>");

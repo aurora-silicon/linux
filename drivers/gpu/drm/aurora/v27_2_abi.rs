@@ -1022,6 +1022,41 @@ pub(crate) const fn find_free_slot(busy: u64, unacked: u64, next_slot: usize) ->
     None
 }
 
+/// Host admission decision for a Tier 3 firmware 27.2 command pool given how many
+/// slots are currently `free` (neither busy nor unacked, and unlinked by firmware)
+/// and whether any other slot is `unsettled` (still in-flight or waiting for its
+/// post-processing record count so its cursor can advance).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PoolAdmission {
+    /// Publish into the free slots.
+    Take,
+    /// Hold back the last free slots until every other slot has settled.
+    Settle,
+    /// Too few free slots: wait for a retirement scan to unlink more.
+    Unlink,
+}
+
+/// Decides whether a submission needing `count` pool slots may take the pool's last
+/// free slots.
+///
+/// Firmware 27.2 unlinks a retired tracking record (`+0x94`) only during a retirement
+/// scan while processing queued work, and only after the host has advanced that slot's
+/// cursor to the firmware's post-processing record count (`+0x0c`). Taking the last
+/// free slot while other slots are still running or waiting for `+0x0c` lets that last
+/// command's scan finish before the other cursors advance, leaving every slot linked
+/// with nothing left to publish to trigger another scan (`linux#7122`). Holding back
+/// the last free slot until every other slot has settled guarantees that its scan sees
+/// all other cursors advanced and unlinks them.
+pub(crate) const fn pool_admission(free: usize, count: usize, unsettled: bool) -> PoolAdmission {
+    if free < count {
+        PoolAdmission::Unlink
+    } else if free > count || !unsettled {
+        PoolAdmission::Take
+    } else {
+        PoolAdmission::Settle
+    }
+}
+
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
 /// the boot job already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

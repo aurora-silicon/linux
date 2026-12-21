@@ -945,6 +945,14 @@ static void spihid_process_message(struct spihid_apple *spihid, u8 *data,
 #endif
 }
 
+static void spihid_reset_report(struct spihid_input_report *rep)
+{
+	rep->device = 0;
+	rep->flags = 0;
+	rep->offset = 0;
+	rep->length = 0;
+}
+
 static void spihid_assemble_message(struct spihid_apple *spihid,
 				    struct spihid_transfer_packet *pkt)
 {
@@ -964,48 +972,43 @@ static void spihid_assemble_message(struct spihid_apple *spihid,
 		dev_warn_ratelimited(dev,
 				     "dropping oversized report off:%zu len:%zu remain:%zu\n",
 				     offset, length, remain);
+		spihid_reset_report(rep);
 		return;
 	}
 
-	if (pkt->device != rep->device || pkt->flags != rep->flags ||
-	    offset != rep->offset) {
-		rep->device = 0;
-		rep->flags = 0;
-		rep->offset = 0;
-		rep->length = 0;
-	}
-
 	if (offset == 0) {
-		if (rep->offset != 0) {
+		if (rep->offset != 0)
 			dev_warn(dev, "incomplete report off:%u len:%u",
 				 rep->offset, rep->length);
-		}
 		memcpy(rep->buf, pkt->data, length);
 		rep->offset = length;
 		rep->length = length + remain;
 		rep->device = pkt->device;
 		rep->flags = pkt->flags;
-	} else if (offset == rep->offset) {
-		if (offset + length + remain != rep->length) {
-			dev_warn(dev, "incomplete report off:%u len:%u",
-				 rep->offset, rep->length);
-			rep->device = 0;
-			rep->flags = 0;
-			rep->offset = 0;
-			rep->length = 0;
-			return;
-		}
-		memcpy(rep->buf + offset, pkt->data, length);
-		rep->offset += length;
-
 		if (rep->offset == rep->length) {
 			spihid_process_message(spihid, rep->buf, rep->length,
 					       rep->device, rep->flags);
-			rep->device = 0;
-			rep->flags = 0;
-			rep->offset = 0;
-			rep->length = 0;
+			spihid_reset_report(rep);
 		}
+		return;
+	}
+
+	if (pkt->device != rep->device || pkt->flags != rep->flags ||
+	    offset != rep->offset || offset + length + remain != rep->length) {
+		if (rep->offset != 0)
+			dev_warn(dev, "incomplete report off:%u len:%u",
+				 rep->offset, rep->length);
+		spihid_reset_report(rep);
+		return;
+	}
+
+	memcpy(rep->buf + offset, pkt->data, length);
+	rep->offset += length;
+
+	if (rep->offset == rep->length) {
+		spihid_process_message(spihid, rep->buf, rep->length,
+				       rep->device, rep->flags);
+		spihid_reset_report(rep);
 	}
 }
 
@@ -1338,19 +1341,31 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 	/* request interface information */
 	for (i = 0; i < spihid->num_devices; i++) {
 		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request interface info 0x%02x", i);
-		spihid_apple_request(spihid, 0xd0, 0x20, 0x02, i,
-				     SPIHID_DESC_MAX, NULL, 0, NULL);
-		err = wait_event_interruptible_timeout(
-			spihid->wait, iface->max_input_report_len,
-			SPIHID_DEF_WAIT);
+		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x02, i,
+					   SPIHID_DESC_MAX, NULL, 0, NULL);
+		if (err < 0)
+			goto err_stop;
+		err = wait_event_interruptible_timeout(spihid->wait,
+						       iface->max_input_report_len,
+						       SPIHID_DEF_WAIT);
+		if (err == 0)
+			err = -ETIMEDOUT;
+		if (err < 0) {
+			dev_err(dev,
+				"waiting for interface 0x%02x info failed: %d",
+				i, err);
+			goto err_stop;
+		}
 	}
 
 	/* request HID report descriptors */
 	for (i = 1; i < spihid->num_devices; i++) {
 		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request hid report desc 0x%02x", i);
@@ -1361,8 +1376,14 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		err = wait_event_interruptible_timeout(spihid->wait,
 						       spihid_hid_desc_len(iface),
 						       SPIHID_DEF_WAIT);
-		if (err < 0)
+		if (err == 0)
+			err = -ETIMEDOUT;
+		if (err < 0) {
+			dev_err(dev,
+				"waiting for HID report desc 0x%02x failed: %d",
+				i, err);
 			goto err_stop;
+		}
 	}
 
 	/*
@@ -1415,7 +1436,13 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 					    bool allow_wake)
 {
 	int ret;
+	unsigned int i;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+	struct hid_device *hids[] = {
+		spihid->tp.hid,
+		spihid->kbd.hid,
+		spihid->aux.hid,
+	};
 	/*
 	 * A firmware sleep wakes through the SMC, and an armed interrupt would be
 	 * counted as a wakeup event after every wake. Hibernation transitions
@@ -1429,17 +1456,15 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 	if (!spihid->irq_enabled)
 		return 0;
 
-	if (spihid->tp.hid) {
-		ret = hid_driver_suspend(spihid->tp.hid, message);
-		if (ret < 0)
-			return ret;
-	}
-
-	if (spihid->kbd.hid) {
-		ret = hid_driver_suspend(spihid->kbd.hid, message);
+	for (i = 0; i < ARRAY_SIZE(hids); i++) {
+		if (!hids[i])
+			continue;
+		ret = hid_driver_suspend(hids[i], message);
 		if (ret < 0) {
-			if (spihid->tp.hid)
-				hid_driver_resume(spihid->tp.hid);
+			while (i--) {
+				if (hids[i])
+					hid_driver_resume(hids[i]);
+			}
 			return ret;
 		}
 	}
@@ -1524,9 +1549,14 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 
 static int spihid_apple_core_resume(struct device *dev)
 {
-	int ret_tp = 0, ret_kbd = 0;
-	int err = 0;
+	int ret = 0, err = 0;
+	unsigned int i;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+	struct hid_device *hids[] = {
+		spihid->tp.hid,
+		spihid->kbd.hid,
+		spihid->aux.hid,
+	};
 
 	if (spihid->irq_wake_enabled) {
 		err = spihid->ops->disable_irq_wake(spihid->ops);
@@ -1545,15 +1575,17 @@ static int spihid_apple_core_resume(struct device *dev)
 			return err;
 	}
 
-	if (spihid->tp.hid)
-		ret_tp = hid_driver_reset_resume(spihid->tp.hid);
-	if (spihid->kbd.hid)
-		ret_kbd = hid_driver_reset_resume(spihid->kbd.hid);
+	for (i = 0; i < ARRAY_SIZE(hids); i++) {
+		int hret;
 
-	if (ret_tp < 0)
-		return ret_tp;
+		if (!hids[i])
+			continue;
+		hret = hid_driver_reset_resume(hids[i]);
+		if (hret < 0 && !ret)
+			ret = hret;
+	}
 
-	return ret_kbd;
+	return ret;
 }
 #endif
 

@@ -50,47 +50,112 @@ impl Drop for KeybagCreateIntent<'_> {
     }
 }
 
-impl SepData {
-    pub(crate) fn on_sks(&self, msg: Message) {
-        let r = crate::sks::decode_sks(&msg);
-        let mut probe = self.sks_probe.lock();
-        if probe.active {
-            if probe.captured.len() < SKS_MAX_CAPTURE {
-                let _ = probe.captured.push(msg, GFP_KERNEL);
-            }
-            drop(probe);
-            self.sks_wq.notify_all();
-        } else {
-            let matched = probe
-                .abandoned
-                .iter()
+enum SksRxAction {
+    Wake,
+    LateAnswer { abandoned: Abandoned, lifted: bool },
+    Ignored,
+}
+
+impl SksProbe {
+    fn take_abandoned(&mut self, selector: u8, seq: u8) -> Option<Abandoned> {
+        self.abandoned.iter_mut().find_map(|slot| {
+            let a = (*slot)?;
+            (a.selector == selector && a.seq == seq)
+                .then(|| slot.take())
                 .flatten()
-                .find(|a| a.selector == r.selector && a.seq == r.seq)
-                .copied();
-            drop(probe);
-            if let Some(a) = matched {
-                let _ = self.sks_zero_buffers();
-                self.sks_wedged.store(0, Relaxed);
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "sks: late answer to {} after {} ms; wedge lifted\n",
-                    a.label,
-                    a.waited_ms
-                );
-            }
-        }
+        })
     }
 
-    fn sks_note_abandoned(&self, selector: u8, seq: u8, label: &'static CStr, waited_ms: u64) {
-        let mut probe = self.sks_probe.lock();
-        let slot = probe.abandoned_next;
-        probe.abandoned[slot] = Some(Abandoned {
-            selector,
-            seq,
+    fn handle_rx(
+        &mut self,
+        msg: Message,
+        wedged: &Atomic<u32>,
+        zero_buffers: impl FnOnce(),
+    ) -> SksRxAction {
+        if self.active {
+            if self.captured.len() < SKS_MAX_CAPTURE {
+                let _ = self.captured.push(msg, GFP_KERNEL);
+            }
+            return SksRxAction::Wake;
+        }
+
+        let r = crate::sks::decode_sks(&msg);
+        let Some(abandoned) = self.take_abandoned(r.selector, r.seq) else {
+            return SksRxAction::Ignored;
+        };
+
+        let lifted = if wedged.load(Acquire) != 0 {
+            zero_buffers();
+            wedged.store(0, Release);
+            true
+        } else {
+            false
+        };
+        SksRxAction::LateAnswer { abandoned, lifted }
+    }
+
+    fn disarm_or_abandon(
+        &mut self,
+        examined: usize,
+        sent: &SksReply,
+        label: &'static CStr,
+        waited_ms: u64,
+        condemn: bool,
+        wedged: &Atomic<u32>,
+    ) -> Option<Message> {
+        self.active = false;
+        let leftover = core::mem::take(&mut self.captured);
+        if let Some(m) = leftover.iter().skip(examined).copied().find(|m| {
+            let d = crate::sks::decode_sks(m);
+            d.seq == sent.seq && d.selector == sent.selector
+        }) {
+            return Some(m);
+        }
+
+        let slot = self.abandoned_next;
+        self.abandoned[slot] = Some(Abandoned {
+            selector: sent.selector,
+            seq: sent.seq,
             label,
             waited_ms,
         });
-        probe.abandoned_next = (slot + 1) % SKS_MAX_ABANDONED;
+        self.abandoned_next = (slot + 1) % SKS_MAX_ABANDONED;
+        if condemn {
+            wedged.store(1, Release);
+        }
+        None
+    }
+}
+
+impl SepData {
+    pub(crate) fn on_sks(&self, msg: Message) {
+        let action = {
+            let mut probe = self.sks_probe.lock();
+            probe.handle_rx(msg, &self.sks_wedged, || {
+                let _ = self.sks_zero_buffers();
+            })
+        };
+        match action {
+            SksRxAction::Wake => self.sks_wq.notify_all(),
+            SksRxAction::LateAnswer { abandoned, lifted } => {
+                if lifted {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: late answer to {} after {} ms; wedge lifted\n",
+                        abandoned.label,
+                        abandoned.waited_ms
+                    );
+                } else {
+                    dev_warn_ratelimited!(
+                        self.dev,
+                        "sks: late answer to {} after {} ms\n",
+                        abandoned.label,
+                        abandoned.waited_ms
+                    );
+                }
+            }
+            SksRxAction::Ignored => {}
+        }
     }
 
     fn sks_read_buffer(&self, inbound: bool, len: usize) -> Result<KVec<u8>> {
@@ -163,7 +228,7 @@ impl SepData {
             return None;
         }
 
-        if self.sks_wedged.load(Relaxed) != 0 {
+        if self.sks_wedged.load(Acquire) != 0 {
             return None;
         }
 
@@ -227,28 +292,32 @@ impl SepData {
             }
         };
 
-        let leftover = self.sks_disarm();
-        let correlating = match correlating {
-            Some(m) => Some(m),
-            None => leftover.iter().skip(examined).copied().find(|m| {
-                let d = crate::sks::decode_sks(m);
-                d.seq == sent.seq && d.selector == sent.selector
-            }),
-        };
-
-        let Some(raw) = correlating else {
+        let raw = if let Some(m) = correlating {
+            self.sks_disarm();
+            m
+        } else {
             let waited_ms = crate::shim::boottime_ns().saturating_sub(started_ns) / 1_000_000;
-            self.sks_note_abandoned(sent.selector, sent.seq, label, waited_ms);
-            if condemn {
-                self.sks_wedged.store(1, Relaxed);
-            }
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: {} got no reply after {} ms\n",
-                label,
-                waited_ms
-            );
-            return None;
+            let found = {
+                let mut probe = self.sks_probe.lock();
+                probe.disarm_or_abandon(
+                    examined,
+                    &sent,
+                    label,
+                    waited_ms,
+                    condemn,
+                    &self.sks_wedged,
+                )
+            };
+            let Some(m) = found else {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sks: {} got no reply after {} ms\n",
+                    label,
+                    waited_ms
+                );
+                return None;
+            };
+            m
         };
 
         let reply = crate::sks::decode_sks(&raw);
@@ -1242,10 +1311,10 @@ impl SepData {
         probe.active = true;
     }
 
-    fn sks_disarm(&self) -> KVec<Message> {
+    fn sks_disarm(&self) {
         let mut probe = self.sks_probe.lock();
         probe.active = false;
-        core::mem::take(&mut probe.captured)
+        probe.captured.clear();
     }
 
     fn sks_wait(&self, ms: time::Msecs, until: usize) {
@@ -1649,5 +1718,155 @@ pub(crate) fn decode_sks(msg: &Message) -> SksReply {
         seq: b[2],
         status: b[3] as i8,
         response_size: u16::from_le_bytes([b[6], b[7]]),
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_sks)]
+mod tests {
+    use super::*;
+
+    fn reply_msg(selector: u8, seq: Sequence) -> Message {
+        encode_sks_raw(selector | SKS_REPLY_BIT, seq.value(), 0)
+    }
+
+    #[test]
+    fn disarm_finds_late_reply_without_wedging() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(3);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+        let other = reply_msg(OP_SKS_CREATE_KEYBAG, Sequence::from_counter(2));
+        let matching = reply_msg(OP_SKS_LOAD_KEYBAG, seq);
+
+        probe.active = true;
+        let mut zeroed = 0u32;
+        assert!(matches!(
+            probe.handle_rx(other, &wedged, || zeroed += 1),
+            SksRxAction::Wake
+        ));
+        assert!(matches!(
+            probe.handle_rx(matching, &wedged, || zeroed += 1),
+            SksRxAction::Wake
+        ));
+
+        let found = probe.disarm_or_abandon(1, &sent, c"LOAD_KEYBAG", 2000, true, &wedged);
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().msg0, matching.msg0);
+        assert!(!probe.active);
+        assert_eq!(wedged.load(Acquire), 0);
+        assert_eq!(zeroed, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn abandoned_slot_is_consumed_once_and_does_not_alias_after_wrap() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq0 = Sequence::from_counter(0);
+        let seq32 = Sequence::from_counter(32);
+        assert_eq!(seq0.value(), seq32.value());
+
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq0.value(), 0));
+        probe.active = true;
+        assert!(probe
+            .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 6000, true, &wedged)
+            .is_none());
+        assert!(!probe.active);
+        assert_eq!(wedged.load(Acquire), 1);
+
+        // First matching late reply removes the abandoned entry, zeroes OOL
+        // buffers while wedged, and lifts the wedge.
+        let mut zeroed = 0u32;
+        let action = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq0), &wedged, || {
+            assert_eq!(wedged.load(Acquire), 1);
+            zeroed += 1;
+        });
+        assert!(matches!(
+            action,
+            SksRxAction::LateAnswer { lifted: true, .. }
+        ));
+        assert_eq!(zeroed, 1);
+        assert_eq!(wedged.load(Acquire), 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+
+        // 32 exchanges later, a message reusing the wrapped sequence while the
+        // probe is inactive must not match the consumed slot or zero live OOL.
+        let again = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq32), &wedged, || {
+            zeroed += 1;
+        });
+        assert!(matches!(again, SksRxAction::Ignored));
+        assert_eq!(zeroed, 1);
+    }
+
+    #[test]
+    fn non_condemned_late_answer_consumes_slot_without_zeroing() {
+        let mut probe = SksProbe::new();
+        let wedged = Atomic::new(0u32);
+        let seq = Sequence::from_counter(7);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_UNLOAD_KEYBAG, seq.value(), 0));
+
+        probe.active = true;
+        assert!(probe
+            .disarm_or_abandon(0, &sent, c"UNLOAD_KEYBAG", 1000, false, &wedged)
+            .is_none());
+        assert_eq!(wedged.load(Acquire), 0);
+
+        let mut zeroed = 0u32;
+        let action = probe.handle_rx(reply_msg(OP_SKS_UNLOAD_KEYBAG, seq), &wedged, || {
+            zeroed += 1;
+        });
+        assert!(matches!(
+            action,
+            SksRxAction::LateAnswer { lifted: false, .. }
+        ));
+        assert_eq!(zeroed, 0);
+        assert!(probe.abandoned.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn probe_to_ool_lock_order_is_clean() -> Result<()> {
+        #[pin_data]
+        struct Harness {
+            #[pin]
+            probe: Mutex<SksProbe>,
+            #[pin]
+            ool: Mutex<[u8; 16]>,
+            wedged: Atomic<u32>,
+        }
+
+        let h = KBox::pin_init(
+            try_pin_init!(Harness {
+                probe <- new_mutex!(SksProbe::new()),
+                ool <- new_mutex!([0x5a; 16]),
+                wedged: Atomic::new(0),
+            }),
+            GFP_KERNEL,
+        )?;
+
+        let seq = Sequence::from_counter(11);
+        let sent = decode_sks(&encode_sks_raw(OP_SKS_LOAD_KEYBAG, seq.value(), 0));
+        {
+            let mut probe = h.probe.lock();
+            probe.active = true;
+            assert!(probe
+                .disarm_or_abandon(0, &sent, c"LOAD_KEYBAG", 2000, true, &h.wedged)
+                .is_none());
+        }
+        assert_eq!(h.wedged.load(Acquire), 1);
+
+        {
+            let mut probe = h.probe.lock();
+            let action = probe.handle_rx(reply_msg(OP_SKS_LOAD_KEYBAG, seq), &h.wedged, || {
+                h.ool.lock().fill(0);
+            });
+            assert!(matches!(
+                action,
+                SksRxAction::LateAnswer { lifted: true, .. }
+            ));
+        }
+        assert_eq!(h.wedged.load(Acquire), 0);
+        assert_eq!(*h.ool.lock(), [0u8; 16]);
+        Ok(())
     }
 }

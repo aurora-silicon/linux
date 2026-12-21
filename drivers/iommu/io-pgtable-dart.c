@@ -673,16 +673,22 @@ apple_dart_alloc_pgtable_fmt(struct io_pgtable_cfg *cfg, void *cookie,
 	if (!cfg->coherent_walk)
 		return NULL;
 
-	if (cfg->oas != 36 && cfg->oas != 42)
-		return NULL;
+	if (fmt == APPLE_DART) {
+		if (cfg->oas != 36)
+			return NULL;
+		if (cfg->pgsize_bitmap != SZ_4K && cfg->pgsize_bitmap != SZ_16K)
+			return NULL;
+	} else {
+		if (cfg->oas != 36 && cfg->oas != 42)
+			return NULL;
+		if (cfg->pgsize_bitmap != SZ_16K)
+			return NULL;
+	}
 
 	if (cfg->quirks & ~IO_PGTABLE_QUIRK_MEDIATED_TABLES)
 		return NULL;
 
 	if (cfg->ias > cfg->oas)
-		return NULL;
-
-	if (!(cfg->pgsize_bitmap == SZ_4K || cfg->pgsize_bitmap == SZ_16K))
 		return NULL;
 
 	data = dart_alloc_pgtable(cfg);
