@@ -15434,8 +15434,8 @@ mod tests {
                 => Some(((cargs.operand_gva + 2 * 0x18400) & 0x7ff_ffff_ffc0) | (1u64 << 60)),
             reg_val(&cd, 0x40, n_main, 0x107a1) => Some(0x00ff_0000),
         );
-        check_words!(rd64, &cd; 0xfb5 => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
-        eqs!(cd[0xfb4] => 1);
+        check_words!(rd64, &cd; 0xfac => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
+        eqs!(cd[0xfb4] => 1, rd64(&cd, 0xfb5) => 0);
         let mut ke = [0u8; 0x200];
         cmd::encode_sksm_kick_entry_g18(
             &mut ke, 11, 2, 2, 1, &[], 0xffff_fc20_0010_0000, 0x80_0404_0000,

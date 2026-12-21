@@ -624,8 +624,8 @@ pub(crate) fn encode_sksm_compute_m5_for(
 
     if hal400 {
         wr!(d;
+            q 0xfac => a.free_list_control_va,
             b 0xfb4 => u8::from(a.free_list_control_va != 0),
-            q 0xfb5 => a.free_list_control_va,
             q 0x1006 => window_disp,
         );
     } else {
