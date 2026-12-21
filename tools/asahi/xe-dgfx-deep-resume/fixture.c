@@ -389,6 +389,11 @@ static void xe_pxp_pm_resume(void *pxp) { (void)pxp; }
 static void xe_sriov_vf_ccs_register_context(struct xe_device *xe) { (void)xe; }
 static void xe_late_bind_fw_load(int *lb) { (void)lb; }
 static void xe_pm_write_callback_task(struct xe_device *xe, void *t) { (void)xe; (void)t; }
+static void xe_pm_update_pme_enabled(struct xe_device *xe, bool enabled)
+{
+	(void)xe;
+	(void)enabled;
+}
 static void xe_rpm_lockmap_acquire(struct xe_device *xe) { (void)xe; }
 static void xe_rpm_lockmap_release(struct xe_device *xe) { (void)xe; }
 static int xe_gt_runtime_resume(struct xe_gt *gt) { (void)gt; return 0; }
@@ -415,6 +420,7 @@ static void xe_ggtt_invalidate_tlb(struct xe_ggtt *ggtt)
 
 static int g_xe_pm_resume_override;
 static int xe_pm_resume(struct xe_device *xe);
+static int xe_pm_runtime_resume(struct xe_device *xe);
 
 #include "extracted_guc_log.h"
 #include "extracted_gt.h"
@@ -425,6 +431,14 @@ static int xe_pm_resume(struct xe_device *xe)
 	if (g_xe_pm_resume_override)
 		return 0;
 	return xe_pm_resume_real(xe);
+}
+
+static int xe_pm_runtime_resume_real(struct xe_device *xe);
+static int xe_pm_runtime_resume(struct xe_device *xe)
+{
+	if (g_xe_pm_resume_override)
+		return 0;
+	return xe_pm_runtime_resume_real(xe);
 }
 
 #include "extracted_pci.h"
@@ -467,6 +481,19 @@ int main(void)
 	pdev.state_saved = true;
 	reset_trace();
 	assert(xe_pci_resume(&pdev.dev) == 0);
+	assert(g_pci_restore_calls == 1);
+	assert(!pdev.state_saved);
+
+	/* 2b. xe_pci_runtime_resume skips redundant pci_restore_state when state_saved == false */
+	pdev.state_saved = false;
+	reset_trace();
+	assert(xe_pci_runtime_resume(&pdev.dev) == 0);
+	assert(g_pci_restore_calls == 0);
+
+	/* 2c. xe_pci_runtime_resume still restores when state_saved == true */
+	pdev.state_saved = true;
+	reset_trace();
+	assert(xe_pci_runtime_resume(&pdev.dev) == 0);
 	assert(g_pci_restore_calls == 1);
 	assert(!pdev.state_saved);
 	g_xe_pm_resume_override = 0;

@@ -23,6 +23,11 @@ def mutate(parts, name):
         new = "\tpci_restore_state(pdev);\n"
         assert old in parts["pci"]
         parts["pci"] = parts["pci"].replace(old, new, 1)
+    elif name == "drop-rpm-state-saved-guard":
+        old = "\tif (pdev->state_saved)\n\t\tpci_restore_state(pdev);\n"
+        new = "\tpci_restore_state(pdev);\n"
+        assert old in parts["pci_rpm"]
+        parts["pci_rpm"] = parts["pci_rpm"].replace(old, new, 1)
     elif name == "skip-log-memset":
         old = "\txe_map_memset(xe, &log->bo->vmap, 0, 0, xe_bo_size(log->bo));\n"
         new = "\t(void)xe;\n"
@@ -97,6 +102,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mutation", choices=(
         "drop-state-saved-guard",
+        "drop-rpm-state-saved-guard",
         "skip-log-memset",
         "skip-log-stats-reset",
         "drop-gt-resume-log-reset",
@@ -121,9 +127,11 @@ def main():
                + "\n"
                + extract_func(xe / "xe_gt.c", "int xe_gt_resume(")),
         "pci": extract_func(xe / "xe_pci.c", "static int xe_pci_resume("),
+        "pci_rpm": extract_func(xe / "xe_pci.c", "static int xe_pci_runtime_resume("),
         "pm_sys": extract_func(xe / "xe_pm.c", "int xe_pm_resume(").replace(
             "int xe_pm_resume(", "static int xe_pm_resume_real(", 1),
-        "pm_rpm": extract_func(xe / "xe_pm.c", "int xe_pm_runtime_resume("),
+        "pm_rpm": extract_func(xe / "xe_pm.c", "int xe_pm_runtime_resume(").replace(
+            "int xe_pm_runtime_resume(", "static int xe_pm_runtime_resume_real(", 1),
     }
 
     if args.mutation:
@@ -131,7 +139,9 @@ def main():
 
     (args.out / "extracted_guc_log.h").write_text(parts["guc_log"] + "\n")
     (args.out / "extracted_gt.h").write_text(parts["gt"] + "\n")
-    (args.out / "extracted_pci.h").write_text(parts["pci"] + "\n")
+    (args.out / "extracted_pci.h").write_text(
+        parts["pci"] + "\n\n" + parts["pci_rpm"] + "\n"
+    )
     (args.out / "extracted_pm.h").write_text(
         parts["pm_sys"] + "\n\n" + parts["pm_rpm"] + "\n"
     )

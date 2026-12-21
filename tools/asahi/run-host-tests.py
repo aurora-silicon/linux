@@ -564,7 +564,9 @@ ASAHI_TESTS = {
                                    'drop-bios-flr-disable',
                                    'flr-registered-after-ggtt'), out()),
     'xe-dgfx-deep-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-state-saved-guard', 'skip-log-memset',
+        + mutations('--mutation', ('drop-state-saved-guard',
+                                   'drop-rpm-state-saved-guard',
+                                   'skip-log-memset',
                                    'skip-log-stats-reset',
                                    'drop-gt-resume-log-reset',
                                    'swap-mcr-pat-order', 'mocs-after-guc-load',
