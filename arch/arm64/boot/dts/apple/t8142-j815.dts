@@ -134,7 +134,13 @@
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+#include "t8142-j813-hwmon-rails.dtsi"
 
+/*
+ * J815 ADT (/arm-io/pmp/iop-pmp-nub): fast-die-ctrl-ts-avg-temp = 0x640000
+ * (100 C passive) and temp-sensor / lts-config target = 0x6e (110 C hot),
+ * matching J813.
+ */
 &smc_hwmon {
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
