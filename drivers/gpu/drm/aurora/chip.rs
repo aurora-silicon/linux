@@ -32,6 +32,10 @@ pub(crate) const MAX_QUEUE_POOL: u32 =
     } else {
         crate::fw::SKSM_COMP_GRAPH_SLOTS
     } as u32;
+/// Tier 3 (G13/G14 firmware 27.2) multiplexes all open queues over shared firmware rings
+/// rather than holding a per-queue hardware compute QID, so it is bounded by host ring memory
+/// rather than `MAX_QUEUE_POOL`.
+pub(crate) const TIER3_QUEUE_LIMIT: u32 = 256;
 pub(crate) const MAX_IN_FLIGHT: u32 = 64;
 pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
@@ -1683,6 +1687,16 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_tier3(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
+    }
+
+    /// Device-wide queue pool size for `FileQuota` and `GET_INFO.max_queues`.
+    #[inline]
+    pub(crate) const fn queue_pool(&self) -> u32 {
+        if self.is_tier3() {
+            TIER3_QUEUE_LIMIT
+        } else {
+            MAX_QUEUE_POOL
+        }
     }
 
     /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
@@ -3420,7 +3434,7 @@ impl Topology {
             vm_kernel_min_size: spec.vm_kernel_min_size,
             sparse_ro_offset: spec.sparse_ro_offset,
             /* What one process can always hold (`file::may_take`). */
-            max_queues: MAX_QUEUE_POOL / 2,
+            max_queues: spec.queue_pool() / 2,
             max_in_flight: MAX_IN_FLIGHT,
             max_mesh_workgroups: spec.max_mesh_workgroups,
             min_submit_ring_bytes: MIN_RING_BYTES,
