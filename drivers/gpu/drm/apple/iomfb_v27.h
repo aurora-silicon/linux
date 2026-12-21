@@ -159,6 +159,8 @@ void iomfb_firmware_state_cleanup_v27(void *data);
 int iomfb_modeset_v27(struct apple_dcp *dcp, struct drm_crtc_state *state);
 void iomfb_flush_v27(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		     struct drm_atomic_commit *commit);
+struct iomfb_atomic_input;
+void iomfb_flush_input_v27(struct apple_dcp *dcp, const struct iomfb_atomic_input *in);
 void iomfb_start_v27(struct apple_dcp *dcp);
 void iomfb_shutdown_v27(struct apple_dcp *dcp);
 void iomfb_poweron_v27(struct apple_dcp *dcp);
@@ -198,6 +200,10 @@ apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
 
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb);
+bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
+					 const struct drm_display_mode *phys,
+					 const struct dcp_rect *src_rect,
+					 const struct dcp_rect *dst_rect);
 bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
 					const struct dcp_rect *src_rect,
 					const struct dcp_rect *dst_rect);

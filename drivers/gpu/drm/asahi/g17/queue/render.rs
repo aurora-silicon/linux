@@ -238,7 +238,7 @@ struct Active {
     packet: Arc<Packet>,
     /// Retains the group's work-state lease until completion stamps cover it
     /// (including across stampless `stamps_owed` retirement, matching compute).
-    _work: Arc<crate::g17::context::WorkStateLease>,
+    _work: crate::g17::fence::WorkStateRef,
     ticket: Ticket,
     kicks: [KickTimestamp; 2],
     context_update: bool,
@@ -718,6 +718,13 @@ impl Pair {
     }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
+    }
+    pub(crate) fn room_count(&self) -> usize {
+        if self.quarantined || self.owner.is_none() || self.prepared.is_some() {
+            0
+        } else {
+            self.active.remaining()
+        }
     }
     pub(crate) fn take_terminal(&mut self) -> Option<(Arc<VmStatus>, Error)> {
         self.terminal.take()

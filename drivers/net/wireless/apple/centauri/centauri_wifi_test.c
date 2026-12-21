@@ -372,6 +372,49 @@ static void centauri_wowlan_pending_event_test(struct kunit *test)
 	desc[15] = 4;
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_wowlan_event_pending(f->c));
 }
+
+/* Consumed slots are posted up to the firmware's tail, never past it. */
+static void centauri_refill_tail_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+	const unsigned int ring = 3;
+	u16 last = ring_size[ring] - 1;
+	u8 *window;
+
+	window = vzalloc(rx_buffer[ring] + ring_size[ring] * BUFFER_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, window);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  centauri_pm_fixture_vfree,
+						  window), 0);
+	wifi->a.window = window;
+	wifi->a.index[1] = 0;
+	wifi->a.index[3] = 32;
+	index_write(wifi, 1, ring, 0);
+
+	/* Rings that were never used post nothing. */
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+
+	/* Three slots consumed, none released yet: all wait. */
+	wifi->rx_head[ring] = last;
+	wifi->rx_next[ring] = 3;
+	wifi->rx_seen[ring] = 3;
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], last);
+
+	/* Two released: the head wraps and stops one short of the tail. */
+	index_write(wifi, 1, ring, 2);
+	KUNIT_EXPECT_TRUE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], 1);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, ring), 1);
+
+	/* A tail ahead of the host: every consumed slot is posted. */
+	index_write(wifi, 1, ring, 5);
+	KUNIT_EXPECT_TRUE(test, refill_receive(wifi, ring));
+	KUNIT_EXPECT_EQ(test, wifi->rx_head[ring], 2);
+	KUNIT_EXPECT_FALSE(test, refill_receive(wifi, ring));
+}
 #endif
 
 static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
@@ -795,6 +838,145 @@ static void centauri_mic_failure_key_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mic_failure_key(0, 0), -1);
 }
 
+static void centauri_eht_caps_test(struct kunit *test)
+{
+	struct ieee80211_he_cap_elem he = {};
+	struct ieee80211_sta_eht_cap base = {};
+	struct ieee80211_sband_iftype_data data = {};
+	u8 elem[3 + sizeof(struct ieee80211_eht_cap_elem_fixed) + 9] = {};
+	struct ieee80211_eht_cap_elem_fixed *fixed = (void *)(elem + 3);
+	u8 *map = elem + 3 + sizeof(*fixed);
+
+	/* 80 + 160 MHz HE with 320 MHz EHT element -> 9-byte MCS map. */
+	he.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+	elem[0] = WLAN_EID_EXTENSION;
+	elem[1] = 1 + sizeof(*fixed) + 9;
+	elem[2] = WLAN_EID_EXT_EHT_CAPABILITY;
+	fixed->mac_cap_info[0] = IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK;
+	fixed->phy_cap_info[0] = IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ;
+	fixed->phy_cap_info[6] = IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP |
+				 IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ |
+				 IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_320MHZ;
+	memset(map, 0x22, 9);
+
+	KUNIT_EXPECT_EQ(test, centauri_eht_caps_from_elem(&he, elem, &base), 9U);
+	KUNIT_EXPECT_TRUE(test, base.has_eht);
+
+	/* 6 GHz band keeps 160 MHz and 6 GHz dup, strips 320 MHz and max MPDU. */
+	data.he_cap.he_cap_elem = he;
+	data.he_cap.he_cap_elem.phy_cap_info[0] &=
+		~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+	centauri_eht_band_caps(&data, &base, 9, 2);
+	KUNIT_EXPECT_TRUE(test, data.eht_cap.has_eht);
+	KUNIT_EXPECT_EQ(test,
+			data.eht_cap.eht_cap_elem.phy_cap_info[0] &
+				IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ,
+			0);
+	KUNIT_EXPECT_NE(test,
+			data.eht_cap.eht_cap_elem.phy_cap_info[6] &
+				IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP,
+			0);
+	KUNIT_EXPECT_EQ(test,
+			data.eht_cap.eht_cap_elem.mac_cap_info[0] &
+				IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK,
+			0);
+	/* 320 MHz MCS bytes (offset 6..8) cleared after stripping 320 MHz. */
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_mcs_nss_supp.bw._320.rx_tx_mcs9_max_nss, 0);
+
+	/* 2.4 GHz keeps max MPDU, strips 6 GHz dup and 160 MHz. */
+	memset(&data, 0, sizeof(data));
+	data.he_cap.he_cap_elem.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+	centauri_eht_band_caps(&data, &base, 9, 0);
+	KUNIT_EXPECT_TRUE(test, data.eht_cap.has_eht);
+	KUNIT_EXPECT_NE(test,
+			data.eht_cap.eht_cap_elem.mac_cap_info[0] &
+				IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK,
+			0);
+	KUNIT_EXPECT_EQ(test,
+			data.eht_cap.eht_cap_elem.phy_cap_info[6] &
+				(IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP |
+				 IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ),
+			0);
+
+	/* Truncated element is rejected. */
+	elem[1]--;
+	KUNIT_EXPECT_EQ(test, centauri_eht_caps_from_elem(&he, elem, &base), 0U);
+}
+
+static void centauri_eht_band_caps_test(struct kunit *test)
+{
+	const u8 bits160[4] = {
+		[1] = IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_160MHZ_MASK,
+		[2] = IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_160MHZ_MASK,
+		[3] = IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_160MHZ |
+		      IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_160MHZ,
+	};
+	struct ieee80211_sband_iftype_data data = {};
+	struct ieee80211_sta_eht_cap base = {};
+	u8 *phy = data.eht_cap.eht_cap_elem.phy_cap_info;
+
+	/* A 160 MHz-capable base with its 80 and 160 MHz maps (6 bytes). */
+	base.has_eht = true;
+	base.eht_cap_elem.mac_cap_info[0] = IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK;
+	base.eht_cap_elem.phy_cap_info[1] = bits160[1];
+	base.eht_cap_elem.phy_cap_info[2] = bits160[2];
+	base.eht_cap_elem.phy_cap_info[6] = IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP |
+					    IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ;
+	base.eht_cap_elem.phy_cap_info[7] = bits160[3];
+	memset(&base.eht_mcs_nss_supp, 0x22, 6);
+
+	/* 5 GHz with 160 MHz: keeps the 160 MHz bits, drops 6 GHz dup and max MPDU. */
+	data.he_cap.he_cap_elem.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+	centauri_eht_band_caps(&data, &base, 6, 1);
+	KUNIT_EXPECT_TRUE(test, data.eht_cap.has_eht);
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_cap_elem.mac_cap_info[0], 0);
+	KUNIT_EXPECT_EQ(test, phy[1], bits160[1]);
+	KUNIT_EXPECT_EQ(test, phy[2], bits160[2]);
+	KUNIT_EXPECT_EQ(test, phy[6], IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_160MHZ);
+	KUNIT_EXPECT_EQ(test, phy[7], bits160[3]);
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_mcs_nss_supp.bw._160.rx_tx_mcs9_max_nss, 0x22);
+
+	/* 5 GHz without 160 MHz: the 160 MHz bits and map go, the 80 MHz map stays. */
+	memset(&data, 0, sizeof(data));
+	data.he_cap.he_cap_elem.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+	centauri_eht_band_caps(&data, &base, 6, 1);
+	KUNIT_EXPECT_TRUE(test, data.eht_cap.has_eht);
+	KUNIT_EXPECT_EQ(test, phy[1], 0);
+	KUNIT_EXPECT_EQ(test, phy[2], 0);
+	KUNIT_EXPECT_EQ(test, phy[6], 0);
+	KUNIT_EXPECT_EQ(test, phy[7], 0);
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_mcs_nss_supp.bw._80.rx_tx_mcs9_max_nss, 0x22);
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_mcs_nss_supp.bw._160.rx_tx_mcs9_max_nss, 0);
+
+	/* A map as wide as the base's is kept whole. */
+	memset(&data, 0, sizeof(data));
+	data.he_cap.he_cap_elem.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+	centauri_eht_band_caps(&data, &base, 3, 1);
+	KUNIT_EXPECT_TRUE(test, data.eht_cap.has_eht);
+	KUNIT_EXPECT_EQ(test, data.eht_cap.eht_mcs_nss_supp.bw._80.rx_tx_mcs13_max_nss, 0x22);
+
+	/* A 20 MHz-only band against a wider map's layout gets no EHT. */
+	memset(&data, 0, sizeof(data));
+	centauri_eht_band_caps(&data, &base, 6, 0);
+	KUNIT_EXPECT_FALSE(test, data.eht_cap.has_eht);
+
+	/* A band wider than the element's map gets no EHT. */
+	memset(&data, 0, sizeof(data));
+	data.he_cap.he_cap_elem.phy_cap_info[0] =
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
+		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+	centauri_eht_band_caps(&data, &base, 3, 1);
+	KUNIT_EXPECT_FALSE(test, data.eht_cap.has_eht);
+}
+
 static atomic_t centauri_test_kick_runs;
 
 static void centauri_test_link_worker(struct work_struct *work)
@@ -846,6 +1028,27 @@ static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
 }
 
+static void centauri_link_poll_delay_test(struct kunit *test)
+{
+	/* Polled boards without Alpha MSIs always keep the 20 ms ring poll. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(false, false, false, true),
+			LINK_POLL_INTERVAL);
+
+	/* Queued TX or active AWDL traffic stays on the 20 ms cadence even with MSI. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, true, false, false),
+			LINK_POLL_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, true, false),
+			LINK_POLL_INTERVAL);
+
+	/* Idle MSI links back off to CQM interval (when armed) or the slow watchdog. */
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, true),
+			CQM_RSSI_INTERVAL);
+	KUNIT_EXPECT_EQ(test, link_poll_delay(true, false, false, false),
+			LINK_MSI_WATCHDOG_INTERVAL);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -860,6 +1063,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_wowlan_s2idle_msi_gate_test),
 	KUNIT_CASE(centauri_wowlan_trigger_events_test),
 	KUNIT_CASE(centauri_wowlan_pending_event_test),
+	KUNIT_CASE(centauri_refill_tail_test),
 #endif
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
@@ -868,7 +1072,10 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_cqm_rssi_test),
 	KUNIT_CASE(centauri_tkip_test),
 	KUNIT_CASE(centauri_mic_failure_key_test),
+	KUNIT_CASE(centauri_eht_caps_test),
+	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
+	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
 };
 

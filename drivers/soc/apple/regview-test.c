@@ -390,6 +390,7 @@ static void regview_test_tables_counts(struct kunit *test)
 		/* ten bus fault and seven queue fault counters */
 		{ "apple,t8112-spmi-sideband", 17, 1 },
 		/* sixteen fault counters of the primary bus */
+		{ "apple,t8103-spmi-monitor", 16, 2 },
 		{ "apple,t6000-spmi-monitor", 16, 2 },
 	};
 	unsigned int i;
@@ -411,14 +412,48 @@ static void regview_test_tables_counts(struct kunit *test)
  */
 static void regview_test_spmi_monitor_no_queue(struct kunit *test)
 {
-	const struct apple_regview_hw *hw =
-		regview_test_hw("apple,t6000-spmi-monitor");
-	unsigned int i;
+	static const char *const compats[] = {
+		"apple,t8103-spmi-monitor",
+		"apple,t6000-spmi-monitor",
+	};
+	unsigned int c, i;
 
-	KUNIT_ASSERT_NOT_NULL(test, hw);
-	for (i = 0; i < hw->nr_ranges; i++)
-		KUNIT_EXPECT_EQ_MSG(test, hw->ranges[i].reg, SPMI_MON_COUNTERS,
-				    "%s", hw->ranges[i].name);
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		const struct apple_regview_hw *hw = regview_test_hw(compats[c]);
+		struct regview_test_ctx *ctx;
+		const char *want;
+
+		KUNIT_ASSERT_NOT_NULL_MSG(test, hw, "%s", compats[c]);
+		for (i = 0; i < hw->nr_ranges; i++)
+			KUNIT_EXPECT_EQ_MSG(test, hw->ranges[i].reg, SPMI_MON_COUNTERS,
+					    "%s %s", compats[c], hw->ranges[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_extent(hw, 0), 0ULL,
+				    "%s reg 0", compats[c]);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_extent(hw, SPMI_MON_COUNTERS),
+				    0x78ULL, "%s reg 1", compats[c]);
+
+		ctx = regview_test_setup(test, hw, 0);
+		regview_test_fill(ctx);
+		regview_test_show(test, ctx);
+		KUNIT_EXPECT_EQ_MSG(test, regview_test_lines(ctx->seq_buf), 16U,
+				    "%s", compats[c]);
+		want = "1+0x0000000 bus-fault-count[0]: 0xa1000000\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_starts(ctx, want),
+				      "%s", compats[c]);
+		want = "\n1+0x0000010 protocol-fault-count[0]: 0xa1000010\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_has(ctx, want),
+				      "%s", compats[c]);
+		want = "\n1+0x0000074 queue-fault-count[6]: 0xa1000074\n";
+		KUNIT_EXPECT_TRUE_MSG(test, regview_test_has(ctx, want),
+				      "%s", compats[c]);
+		/* Fault queue (reg 0) and undocumented counter gaps are never read. */
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0+0x"),
+				      "%s", compats[c]);
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0x000000c"),
+				      "%s", compats[c]);
+		KUNIT_EXPECT_NULL_MSG(test, strstr(ctx->seq_buf, "0x0000028"),
+				      "%s", compats[c]);
+	}
 }
 
 /* The T8112 MCC planes live in reg[1]; reg[0] is never read. */

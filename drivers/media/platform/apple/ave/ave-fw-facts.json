@@ -201,6 +201,13 @@
    "text_size": "0xf0000",
    "data_size": "0x134000",
    "text_crc": "0xc74f7bcc"
+  },
+  {
+   "soc": "t8103",
+   "build": "22G74",
+   "text_size": "0xcc000",
+   "data_size": "0x128000",
+   "text_crc": "0xa82dae1d"
   }
  ]
 }

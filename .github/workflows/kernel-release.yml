@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Kernel release channels (see RELEASES.md):
-#   aurora-edge     prerelease, rebuilt on every push to main
+#   aurora-edge     built on every main push, published only for a tested commit
+#                   containing the #6400 revert floor (74ef1cca) with both
+#                   AURORA_EDGE_J473_BOOT_SHA and AURORA_EDGE_J413_GPU_SHA
+#                   matching the planned commit SHA (missing/mismatched skips publish)
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
@@ -41,6 +44,7 @@ on:
       - '.github/workflows/kernel-release.yml'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
+      - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
@@ -77,7 +81,11 @@ jobs:
           github.ref == 'refs/heads/main' &&
           !endsWith(github.actor, '[bot]') &&
           (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-          fromJSON('["self-hosted","aurora-buildbox-api","x64"]') || 'ubuntu-slim' }}
+          fromJSON('["self-hosted","aurora-buildbox-api","x64"]') ||
+          (github.repository == 'aurora-silicon/linux' &&
+           (github.event_name != 'pull_request' ||
+            github.event.pull_request.head.repo.full_name == github.repository) &&
+           'namespace-profile-default') || 'ubuntu-slim' }}
     concurrency:
       group: kernel-release-plan-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -158,10 +166,14 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: >-
-      ${{ github.repository == 'aurora-silicon/linux' &&
-          github.event_name != 'pull_request' &&
-          (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly' ||
-           needs.plan.outputs.channel == 'stable') &&
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 345
     concurrency:
@@ -246,14 +258,21 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
-          restore-keys: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+          key: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-${{ needs.plan.outputs.sha }}
+          restore-keys: |
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-
+            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
 
       - name: Build
         env:
-          KBUILD_CC: ccache clang
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
-          CCACHE_MAXSIZE: 2G
+          CCACHE_MAXSIZE: 5G
+          CCACHE_COMPRESSION: 'true'
+          CCACHE_COMPRESSIONLEVEL: '6'
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,random_seed
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
         run: |
@@ -262,6 +281,14 @@ jobs:
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
+          ccache_bin="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$ccache_bin"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang" "$@"\n' "$tc" > "$ccache_bin/clang"
+          printf '#!/bin/sh\nexec ccache "%s/llvm/bin/clang++" "$@"\n' "$tc" > "$ccache_bin/clang++"
+          chmod +x "$ccache_bin/clang" "$ccache_bin/clang++"
+          export KBUILD_CC="$ccache_bin/clang"
+          export KBUILD_HOSTCC="$ccache_bin/clang"
+          export KBUILD_HOSTCXX="$ccache_bin/clang++"
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats
@@ -370,7 +397,11 @@ jobs:
   smoke:
     needs: [plan, build, smoke-shard]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
     permissions:
       actions: read
       contents: read
@@ -445,7 +476,11 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
       needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
-      needs.plan.outputs.build == 'true' }}
+      needs.plan.outputs.build == 'true' &&
+      (needs.plan.outputs.channel != 'edge' ||
+       (needs.plan.outputs.sha != '' &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J473_BOOT_SHA &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J413_GPU_SHA)) }}
     runs-on: ubuntu-24.04-arm
     # The release environment only deploys from main and v* tags and holds
     # RELEASE_DEPLOY_KEY, so no other branch's run can read the key.
@@ -488,6 +523,8 @@ jobs:
 
           Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
 
+          With EFI zboot and Zstandard, \`zboot-$krel.efi\` is the unsigned kernel input for UKI builders.
+
           Build: $RUN_URL
           EOF
           cat notes.md
@@ -500,6 +537,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="aurora-$CHANNEL"
+          # Refuse any rolling edge/nightly publication that does not contain
+          # the #6400 revert (74ef1ccab97a4d984d6e19297a44cb625c20045a), so a
+          # pre-revert commit carrying #6324 can never be published even if
+          # channel ancestry alone permits moving the tag forward.
+          floor="74ef1ccab97a4d984d6e19297a44cb625c20045a"
+          floor_status=$(gh api "repos/$GH_REPO/compare/$floor...$SHA" -q .status)
+          case "$floor_status" in
+          ahead|identical) ;;
+          *)
+            echo "::error::$SHA does not contain required floor $floor (#6400 revert): $floor_status"
+            exit 1 ;;
+          esac
           # Channel tags are always addressed as refs/tags/<name>, never by the
           # bare name, which may also be a branch. They only move forward: the
           # new commit must contain the tagged one (a rewritten main stops here).

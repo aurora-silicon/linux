@@ -2635,7 +2635,7 @@ impl platform::Driver for T8152AopAudioDriver {
         // SAFETY: the descriptor and the DAI table are heap allocations owned
         // by `asoc`, which the driver data keeps until after unregister.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 dev.as_raw(),
                 &asoc.component,
                 asoc.dais.get().cast(),

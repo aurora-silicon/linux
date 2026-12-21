@@ -37,16 +37,20 @@ that must fail.
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet. On 27.2 the G17P driver encodes the common
+  driver table carries yet. Run `--check-aurora drivers/gpu/drm/aurora` to
+  verify that driver's InitData root words separately. It checks the shared
+  G17P and G16X words against both GPU profiles, including the second G16X
+  copy in the 27.2 root writer. Coverage here refers only to root words.
+  On 27.2 the G17P driver encodes the common
   policy, so its 23-entry table takes the G18G policy extent from the same
   build. The generator preserves the G17P region C size and omits the AON
   PTD. Both checks reject a different policy extent. A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
   (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
   structures, not an allocation table (`"model": "struct"`), so their facts
-  are the root version word only; the check binds it to the `version` of the
-  G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
-  layout uses it yet.
+  contain only the root version word. The check compares that word with
+  the G15G, G15S, G15C and G16G layouts in `g16/fw/initdata.rs`. The G15C
+  check covers T6031. T6034 shares the image but needs its own topology.
 - `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
   images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
   header, both segments, the five `__rtk_patch` record addresses and the ASC
@@ -85,6 +89,10 @@ that must fail.
   default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
+  For the G17P common graph, both GPU drivers must place the nine
+  SGX-relative windows at the same slots, offsets and sizes as the 27.2
+  facts. The zero-offset window is included. This check excludes fixed
+  physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
   `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
