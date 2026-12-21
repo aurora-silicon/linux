@@ -322,7 +322,7 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     if 'apple_plane_scanout_fb(' in plane:
         prefix += 'static struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state) { return state->fb; }\n'
     if 'apple_cursor_update_rects(' in plane:
-        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_display_mode *mode) { (void)as; (void)mode; return true; }\n'
+        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_crtc_state *crtc_state, struct drm_atomic_commit *commit) { (void)as; (void)crtc_state; (void)commit; return true; }\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
     # A historical --ref must reproduce a layout failure on its own.
     if ref and 'dcp_is_external_h17p(target)' not in plane:
