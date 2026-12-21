@@ -314,7 +314,11 @@ static int dcp_iboot_dma_alloc(struct dcp_iboot *ib, struct dcp_iboot_dma *dma,
 	dma->size = PAGE_ALIGN(size);
 	dma->cpu = dma_alloc_coherent(ib->dcp->dev, dma->size, &dma->iova,
 				      GFP_KERNEL);
-	return dma->cpu ? 0 : -ENOMEM;
+	if (!dma->cpu) {
+		dma->size = 0;
+		return -ENOMEM;
+	}
+	return 0;
 }
 
 static void *dcp_iboot_vmap_wc(struct sg_table *sgt)
@@ -364,6 +368,27 @@ static dma_addr_t dcp_iboot_scan_free_dva(struct dcp_iboot *ib, dma_addr_t dva,
 	return 0;
 }
 
+/* Release a scanout buffer that has not yet been handed to firmware. */
+static void dcp_iboot_scan_free(struct dcp_iboot *ib, int i)
+{
+	struct dcp_iboot_dma *fb = &ib->scan[i];
+
+	if (ib->scan_dva[i]) {
+		iommu_unmap(ib->scanout_dom, ib->scan_dva[i], fb->size);
+		ib->scan_dva[i] = 0;
+	}
+	if (ib->scan_wc[i]) {
+		vunmap(ib->scan_wc[i]);
+		ib->scan_wc[i] = NULL;
+	}
+	if (fb->cpu) {
+		dma_free_coherent(ib->dcp->dev, fb->size, fb->cpu, fb->iova);
+		fb->cpu = NULL;
+		fb->iova = 0;
+		fb->size = 0;
+	}
+}
+
 /* One scanout buffer: allocated, cleared, mapped for the CPU and the pipe. */
 static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 {
@@ -378,7 +403,7 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 		return ret;
 	ret = dma_get_sgtable(ib->dcp->dev, &sgt, fb->cpu, fb->iova, fb->size);
 	if (ret)
-		return ret;
+		goto err_free;
 	/*
 	 * The DCP is coherent, the display pipe is not: it reads memory past
 	 * the CPU caches, and frames written through the cacheable mapping
@@ -389,7 +414,8 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 	ib->scan_wc[i] = dcp_iboot_vmap_wc(&sgt);
 	if (!ib->scan_wc[i]) {
 		sg_free_table(&sgt);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free;
 	}
 	memset(ib->scan_wc[i], 0, fb->size);
 	/*
@@ -399,16 +425,77 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 	dva = dcp_iboot_scan_free_dva(ib, fb->iova, fb->size);
 	if (!dva) {
 		sg_free_table(&sgt);
-		return -ENOSPC;
+		ret = -ENOSPC;
+		goto err_free;
 	}
 	mapped = iommu_map_sgtable(ib->scanout_dom, dva, &sgt,
 				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
 	sg_free_table(&sgt);
-	if (mapped < (ssize_t)fb->size)
-		return mapped < 0 ? mapped : -ENOMEM;
+	if (mapped < (ssize_t)fb->size) {
+		if (mapped > 0)
+			iommu_unmap(ib->scanout_dom, dva, mapped);
+		ret = mapped < 0 ? mapped : -ENOMEM;
+		goto err_free;
+	}
 	ib->scan_dva[i] = dva;
 	dev_info(ib->dcp->dev, "scanout buffer %d: %zu bytes at %pad\n", i,
 		 fb->size, &dva);
+	return 0;
+
+err_free:
+	dcp_iboot_scan_free(ib, i);
+	return ret;
+}
+
+static int dcp_iboot_scan_size(const struct dcp_iboot *ib, u32 width,
+			       u32 height, u32 stride, size_t *out_size)
+{
+	const size_t align = max_t(size_t, PAGE_SIZE, SZ_16K);
+	const u64 max_size = (u64)SSIZE_MAX - (align - 1);
+	u64 boot_pitch, boot_size, aligned_boot_size, size;
+
+	if (!width || !height)
+		return -EINVAL;
+	boot_pitch = ALIGN((u64)width * 4, 64);
+	if (boot_pitch > U32_MAX || stride < (u64)width * 4 ||
+	    check_mul_overflow((u64)stride, (u64)height, &boot_size) ||
+	    boot_size > max_size)
+		return -EINVAL;
+	size = max_t(u64, boot_size, (u64)3840 * 2160 * 4);
+	if (!check_mul_overflow(boot_pitch, (u64)height, &aligned_boot_size) &&
+	    aligned_boot_size <= max_size)
+		size = max_t(u64, size, aligned_boot_size);
+	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
+		const struct iboot_timing_mode *t = &ib->tmodes[i];
+		u32 tw = le32_to_cpu(t->width);
+		u32 th = le32_to_cpu(t->height);
+		u64 pitch, mode_size;
+
+		if (!t->valid || !tw || !th)
+			continue;
+		pitch = ALIGN((u64)tw * 4, 64);
+		if (pitch > U32_MAX ||
+		    check_mul_overflow(pitch, (u64)th, &mode_size) ||
+		    mode_size > max_size)
+			continue;
+		size = max_t(u64, size, mode_size);
+	}
+	*out_size = ALIGN((size_t)size, align);
+	return 0;
+}
+
+static int dcp_iboot_scan_alloc_all(struct dcp_iboot *ib, size_t size)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(ib->scan); i++) {
+		ret = dcp_iboot_scan_alloc(ib, i, size);
+		if (ret) {
+			while (--i >= 0)
+				dcp_iboot_scan_free(ib, i);
+			return ret;
+		}
+	}
 	return 0;
 }
 
@@ -461,18 +548,15 @@ static int dcp_iboot_boot_surface(struct dcp_iboot *ib)
 	 * pipe briefly scans the current surface with the new mode's size.
 	 * A monitor may first appear after probe, with a larger mode list.
 	 */
-	size = max_t(size_t, (size_t)stride * height, 3840 * 2160 * 4);
-	for (unsigned int i = 0; i < ib->nr_tmodes; i++)
-		size = max_t(size_t, size, (size_t)le32_to_cpu(ib->tmodes[i].width) *
-				   le32_to_cpu(ib->tmodes[i].height) * 4);
+	ret = dcp_iboot_scan_size(ib, width, height, stride, &size);
+	if (ret)
+		return ret;
 	ib->boot_w = width;
 	ib->boot_h = height;
 	ib->boot_stride = stride;
-	for (int i = 0; i < ARRAY_SIZE(ib->scan); i++) {
-		ret = dcp_iboot_scan_alloc(ib, i, size);
-		if (ret)
-			return ret;
-	}
+	ret = dcp_iboot_scan_alloc_all(ib, size);
+	if (ret)
+		return ret;
 	ib->front = 0;
 	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride);
 	dev_info(ib->dcp->dev, "boot surface %ux%u at %pad: %d\n", width, height,
@@ -1709,4 +1793,224 @@ static struct kunit_suite iomfb_iboot_test_suite = {
 };
 
 kunit_test_suite(iomfb_iboot_test_suite);
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_IOMMU_API) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/dma-mapping.h>
+
+struct iomfb_iboot_fake_iommu {
+	struct iommu_domain dom;
+	bool all_busy;
+	unsigned int map_calls;
+	unsigned int fail_after_maps;
+	size_t mapped_bytes;
+	size_t unmapped_bytes;
+};
+
+static phys_addr_t iomfb_iboot_fake_iova_to_phys(struct iommu_domain *dom,
+						 dma_addr_t iova)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+
+	return f->all_busy ? (phys_addr_t)SZ_16K : 0;
+}
+
+static int iomfb_iboot_fake_map_pages(struct iommu_domain *dom,
+				      unsigned long iova, phys_addr_t paddr,
+				      size_t pgsize, size_t pgcount, int prot,
+				      gfp_t gfp, size_t *mapped)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+
+	f->map_calls++;
+	if (f->fail_after_maps && f->map_calls > f->fail_after_maps)
+		return -ENOMEM;
+	*mapped = pgsize * pgcount;
+	f->mapped_bytes += *mapped;
+	return 0;
+}
+
+static size_t iomfb_iboot_fake_unmap_pages(struct iommu_domain *dom,
+					   unsigned long iova, size_t pgsize,
+					   size_t pgcount,
+					   struct iommu_iotlb_gather *gather)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+	size_t len = pgsize * pgcount;
+
+	f->unmapped_bytes += len;
+	return len;
+}
+
+static const struct iommu_domain_ops iomfb_iboot_fake_iommu_ops = {
+	.iova_to_phys = iomfb_iboot_fake_iova_to_phys,
+	.map_pages = iomfb_iboot_fake_map_pages,
+	.unmap_pages = iomfb_iboot_fake_unmap_pages,
+};
+
+static void iomfb_iboot_scan_size_test(struct kunit *test)
+{
+	struct iboot_timing_mode valid_only[1] = {
+		{
+			/* Non-16-pixel-aligned >4K mode needs 64-byte pitch. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(4098),
+			.height = cpu_to_le32(2160),
+		},
+	};
+	struct iboot_timing_mode tmodes[4] = {
+		{
+			/* Invalid entry with huge dimensions must be ignored. */
+			.valid = cpu_to_le32(0),
+			.width = cpu_to_le32(16384),
+			.height = cpu_to_le32(16384),
+		},
+		{
+			/* Non-16-pixel-aligned >4K mode needs 64-byte pitch. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(4098),
+			.height = cpu_to_le32(2160),
+		},
+		{
+			/* Overflowing pitch must be skipped safely. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(0x80000000U),
+			.height = cpu_to_le32(0x80000000U),
+		},
+		{
+			/* Pitch <= U32_MAX but size > SSIZE_MAX must be skipped. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(0x3fffffffU),
+			.height = cpu_to_le32(U32_MAX),
+		},
+	};
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	size_t expected_min = (size_t)ALIGN(4098ULL * 4, 64) * 2160;
+	size_t size = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	/* Valid non-16-aligned >4K mode must include 64-byte pitch padding. */
+	ib->tmodes = valid_only;
+	ib->nr_tmodes = ARRAY_SIZE(valid_only);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4, &size),
+			0);
+	KUNIT_EXPECT_GE(test, size, expected_min);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(size, max_t(size_t, PAGE_SIZE, SZ_16K)));
+
+	ib->tmodes = tmodes;
+	ib->nr_tmodes = ARRAY_SIZE(tmodes);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4, &size),
+			0);
+	KUNIT_EXPECT_GE(test, size, expected_min);
+	KUNIT_EXPECT_LT(test, size, (size_t)SZ_64M);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(size, max_t(size_t, PAGE_SIZE, SZ_16K)));
+
+	/* Invalid boot framebuffer geometry must be rejected. */
+	KUNIT_EXPECT_EQ(test, dcp_iboot_scan_size(ib, 0, 720, 1280 * 4, &size), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4 - 4, &size),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, U32_MAX, U32_MAX, &size),
+			-EINVAL);
+}
+
+static void iomfb_iboot_scan_alloc_cleanup_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-scan");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct iomfb_iboot_fake_iommu *iommu =
+		kunit_kzalloc(test, sizeof(*iommu), GFP_KERNEL);
+	int ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, iommu);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+
+	dcp->dev = dev;
+	ib->dcp = dcp;
+	iommu->dom.type = IOMMU_DOMAIN_UNMANAGED;
+	iommu->dom.ops = &iomfb_iboot_fake_iommu_ops;
+	iommu->dom.pgsize_bitmap = PAGE_SIZE | SZ_16K;
+	iommu->dom.geometry.aperture_end = ~0ULL;
+	ib->scanout_dom = &iommu->dom;
+
+	/* Failure finding a free DVA must unwind vmap and coherent DMA. */
+	iommu->all_busy = true;
+	ret = dcp_iboot_scan_alloc(ib, 0, SZ_16K);
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_NULL(test, ib->scan_wc[0]);
+	KUNIT_EXPECT_NULL(test, ib->scan[0].cpu);
+	KUNIT_EXPECT_EQ(test, ib->scan[0].size, (size_t)0);
+	KUNIT_EXPECT_EQ(test, ib->scan_dva[0], (dma_addr_t)0);
+
+	/* Clean up any leaked state from an unpatched failure before case 2. */
+	if (ib->scan_wc[0]) {
+		vunmap(ib->scan_wc[0]);
+		ib->scan_wc[0] = NULL;
+	}
+	if (ib->scan[0].cpu) {
+		dma_free_coherent(dev, ib->scan[0].size, ib->scan[0].cpu,
+				  ib->scan[0].iova);
+		memset(&ib->scan[0], 0, sizeof(ib->scan[0]));
+	}
+
+	/* Failure allocating buffer 1 must roll back buffer 0 completely. */
+	iommu->all_busy = false;
+	iommu->map_calls = 0;
+	iommu->mapped_bytes = 0;
+	iommu->unmapped_bytes = 0;
+	iommu->fail_after_maps = 1;
+	ret = dcp_iboot_scan_alloc_all(ib, SZ_16K);
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ib->scan_dva[0], (dma_addr_t)0);
+	KUNIT_EXPECT_NULL(test, ib->scan_wc[0]);
+	KUNIT_EXPECT_NULL(test, ib->scan[0].cpu);
+	KUNIT_EXPECT_EQ(test, ib->scan[0].size, (size_t)0);
+	KUNIT_EXPECT_EQ(test, iommu->unmapped_bytes, iommu->mapped_bytes);
+
+	/* Clean up any leaked state from an unpatched failure. */
+	for (int i = 0; i < ARRAY_SIZE(ib->scan); i++) {
+		if (ib->scan_dva[i]) {
+			iommu_unmap(ib->scanout_dom, ib->scan_dva[i],
+				    ib->scan[i].size);
+			ib->scan_dva[i] = 0;
+		}
+		if (ib->scan_wc[i]) {
+			vunmap(ib->scan_wc[i]);
+			ib->scan_wc[i] = NULL;
+		}
+		if (ib->scan[i].cpu) {
+			dma_free_coherent(dev, ib->scan[i].size,
+					  ib->scan[i].cpu, ib->scan[i].iova);
+			memset(&ib->scan[i], 0, sizeof(ib->scan[i]));
+		}
+	}
+}
+
+static struct kunit_case iomfb_iboot_scan_test_cases[] = {
+	KUNIT_CASE(iomfb_iboot_scan_size_test),
+	KUNIT_CASE(iomfb_iboot_scan_alloc_cleanup_test),
+	{}
+};
+
+static struct kunit_suite iomfb_iboot_scan_test_suite = {
+	.name = "apple-dcp-iomfb-iboot-scan",
+	.test_cases = iomfb_iboot_scan_test_cases,
+};
+
+kunit_test_suite(iomfb_iboot_scan_test_suite);
 #endif
