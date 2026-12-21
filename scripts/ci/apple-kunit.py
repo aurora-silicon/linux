@@ -179,6 +179,11 @@ SUITES = [
     ('aop-capture-gate', 'sound/soc/apple/aop_audio.kunitconfig', True,
      ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
       'rust/'], ['snd_soc_apple_aop_capture_gate']),
+    ('core', 'tools/testing/kunit/configs/apple_core.config', False,
+     ['tools/testing/kunit/configs/apple_core.config', 'arch/arm64/kernel/cpuinfo*', 'arch/arm64/kernel/process.c',
+      'arch/arm64/kernel/tpidrro*', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
+      'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
+      'drivers/usb/host/xhci*', 'drivers/usb/typec/*mux*', 'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Code every KUnit kernel builds: the smoke set covers it.
