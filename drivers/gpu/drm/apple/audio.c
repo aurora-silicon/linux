@@ -3042,6 +3042,7 @@ void dcp_audio_unregister(void)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "../../../dma/dmaengine.h"
 #include "audio-card-test.c"
 #include "audio-no-sio-test.c"
 #include "audio-legacy-test.c"

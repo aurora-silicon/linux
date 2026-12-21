@@ -8945,7 +8945,7 @@ static void user4k_bio_fragments_test(struct kunit *test)
 	kthread_unuse_mm(vma->vm_mm);
 	KUNIT_EXPECT_EQ(test, ret, (int)TEST_SLOTS);
 	kthread_use_mm(vma->vm_mm);
-	ret = bio_iov_iter_get_pages(state->bio, &iter, 0, 511);
+	ret = bio_iov_iter_get_pages(state->bio, &iter, BIO_MAX_SIZE, 0, 511);
 	kthread_unuse_mm(vma->vm_mm);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, state->bio->bi_iter.bi_size, bytes);
@@ -8996,7 +8996,7 @@ static void user4k_bio_trim_test(struct kunit *test)
 	for (i = 0; i < 1024; i++) {
 		iov_iter_ubuf(&iter, ITER_DEST, (void __user *)(TEST_VA + SZ_4K - 256), 512);
 		kthread_use_mm(vma->vm_mm);
-		ret = bio_iov_iter_get_pages(state->bio, &iter, 0, 511);
+		ret = bio_iov_iter_get_pages(state->bio, &iter, BIO_MAX_SIZE, 0, 511);
 		kthread_unuse_mm(vma->vm_mm);
 		KUNIT_ASSERT_EQ(test, ret, -EFAULT);
 		KUNIT_EXPECT_EQ(test, iov_iter_count(&iter), 512UL);
@@ -12972,7 +12972,7 @@ static void user64k_anon_swap_test(struct kunit *test)
 			part = entry;
 			part.val += i;
 			si = get_swap_device(part);
-			if (si) {
+			if (!IS_ERR_OR_NULL(si)) {
 				KUNIT_EXPECT_FALSE(test, swap_entry_swapped(si, part));
 				put_swap_device(si);
 			} else {
@@ -13289,7 +13289,7 @@ static void user64k_anon_swap_race_test(struct kunit *test)
 			started &= !!wait_for_completion_timeout(&workers[i].entered, HZ);
 		for (tries = 0; tries < 3 * HZ; tries++) {
 			si = get_swap_device(entry);
-			if (si) {
+			if (!IS_ERR_OR_NULL(si)) {
 				off_started = !(READ_ONCE(si->flags) & SWP_WRITEOK);
 				put_swap_device(si);
 			}

@@ -402,7 +402,7 @@ impl EventQueue {
 struct Engine {
     /// The buffer the engine was configured with. It stays until the engine is reset, or for
     /// good when a reset fails: the firmware may still read it.
-    model: Option<Coherent<[u8]>>,
+    model: Option<Coherent<'static, [u8]>>,
     listening: bool,
     /// The engine's input was asked to power on, and not since to power off.
     input_on: bool,
@@ -524,7 +524,7 @@ impl VoiceTrigger {
 
     /// Hands the engine `buf`. `Ok(false)`: the engine refused the model, and has no hold on
     /// the buffer. An error: the request may still reach the engine, which may then use it.
-    fn configure(&self, buf: &Coherent<[u8]>) -> Result<bool> {
+    fn configure(&self, buf: &Coherent<'static, [u8]>) -> Result<bool> {
         let args = ConfigureArgs {
             tx_addr: buf.dma_address(),
             tx_len: buf.size() as u32,
@@ -628,8 +628,10 @@ impl VoiceTrigger {
     }
 
     /// The new model's buffer, with the engine stopped and ready to be configured.
-    fn prepare_configure(&self, contents: &[u8]) -> Result<Coherent<[u8]>> {
-        let buf = self.aop.shared_buffer(contents)?;
+    fn prepare_configure(&self, contents: &[u8]) -> Result<Coherent<'static, [u8]>> {
+        // SAFETY: `stop()` frees or leaks the buffer, and `VtResources::drop()`
+        // runs it a last time before this device, a child of the AOP, unbinds.
+        let buf = unsafe { self.aop.shared_buffer(contents) }?;
         let state = self.state()?;
         if state == STATE_RUNNING {
             self.control(SUBTYPE_RESET)?;
@@ -790,16 +792,18 @@ struct VtFile {
     vt: Arc<VoiceTrigger>,
 }
 
-#[vtable]
-impl MiscDevice for VtFile {
-    type Ptr = KBox<Self>;
+/// `/dev/aop-voicetrigger`.
+#[pin_data]
+struct VtMisc {
+    vt: Arc<VoiceTrigger>,
+}
 
-    fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<KBox<Self>> {
-        // SAFETY: Every registration of this type is the `misc` field of a `VtDriver`.
-        // `res` is initialized before `misc` is registered and dropped only after
-        // `misc_deregister()` returns.
-        let drv = unsafe { &*kernel::container_of!(core::ptr::from_ref(misc), VtDriver, misc) };
-        let file = KBox::new(VtFile { vt: drv.res.vt.clone() }, GFP_KERNEL)?;
+#[vtable]
+impl MiscDevice for VtMisc {
+    type File = KBox<VtFile>;
+
+    fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<KBox<VtFile>> {
+        let file = KBox::new(VtFile { vt: misc.vt.clone() }, GFP_KERNEL)?;
         let vt = &file.vt;
         if vt.open.cmpxchg(false, true, Acquire).is_err() {
             return Err(EBUSY);
@@ -815,7 +819,7 @@ impl MiscDevice for VtFile {
         Ok(file)
     }
 
-    fn release(this: KBox<Self>, _file: &File) {
+    fn release(this: KBox<VtFile>, _file: &File) {
         let vt = &this.vt;
         {
             let mut eng = vt.engine.lock();
@@ -824,7 +828,7 @@ impl MiscDevice for VtFile {
         vt.open.store(false, Release);
     }
 
-    fn read_iter(kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterDest<'_>) -> Result<usize> {
+    fn read_iter(kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterDest<'_>) -> Result<usize> {
         let vt = &kiocb.file().vt;
         if iov.len() < size_of::<Event>() {
             return Err(EINVAL);
@@ -896,7 +900,7 @@ impl MiscDevice for VtFile {
         }
     }
 
-    fn write_iter(kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
+    fn write_iter(kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterSource<'_>) -> Result<usize> {
         let vt = &kiocb.file().vt;
         let len = iov.len();
         let model = (|| {
@@ -957,7 +961,7 @@ struct VtDriver {
     /// Declared first with no outer `Drop`/`PinnedDrop`, so Rust drops `misc`
     /// (`misc_deregister()`) before `VtResources::drop()` runs.
     #[pin]
-    misc: MiscDeviceRegistration<VtFile>,
+    misc: MiscDeviceRegistration<VtMisc>,
     res: VtResources,
 }
 
@@ -1082,11 +1086,19 @@ impl platform::Driver for VtDriver {
         // Initialize `res` first so `/dev/aop-voicetrigger` is only exposed once
         // privacy, report listener, and wakeup are ready; if `misc` registration
         // fails, `try_pin_init!` drops `res` cleanly.
+        let vt = res.as_ref().map(|res| res.vt.clone()).map_err(|e| *e);
         try_pin_init!(VtDriver {
             res: res?,
-            misc <- MiscDeviceRegistration::register(MiscDeviceOptions {
-                name: c_str!("aop-voicetrigger"),
-            }),
+            // SAFETY: The driver core drops the driver data, and with it the registration,
+            // when the device unbinds.
+            misc <- unsafe {
+                MiscDeviceRegistration::register(
+                    MiscDeviceOptions {
+                        name: c_str!("aop-voicetrigger"),
+                    },
+                    try_pin_init!(VtMisc { vt: vt? }),
+                )
+            },
         })
     }
 }

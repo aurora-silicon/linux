@@ -2232,7 +2232,7 @@ apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
 	 */
 	if (is_kernel_in_hyp_mode()) {
 		hcr = read_sysreg(hcr_el2);
-		write_sysreg(hcr & ~HCR_TGE, hcr_el2);
+		write_sysreg(hcr & ~HCR_EL2_TGE, hcr_el2);
 		isb();
 	}
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
@@ -7879,7 +7879,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (!apple_dart_is_available(dev->of_node))
 		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for its client\n");
 
-	dart = kzalloc(sizeof(*dart), GFP_KERNEL);
+	dart = kzalloc_obj(*dart);
 	if (!dart)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(dev, apple_dart_release, dart);

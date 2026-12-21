@@ -3498,13 +3498,11 @@ static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 	if (pd_count <= 1)
 		return 0;
 
-	anv->pd_dev = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_dev),
-				   GFP_KERNEL);
+	anv->pd_dev = devm_kzalloc_objs(dev, *anv->pd_dev, pd_count);
 	if (!anv->pd_dev)
 		return -ENOMEM;
 
-	anv->pd_link = devm_kcalloc(dev, pd_count, sizeof(*anv->pd_link),
-				    GFP_KERNEL);
+	anv->pd_link = devm_kzalloc_objs(dev, *anv->pd_link, pd_count);
 	if (!anv->pd_link)
 		return -ENOMEM;
 
@@ -3825,7 +3823,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	anv->ctrl.ns_features = anv->hw->ns_features;
 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
-			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_BROKEN_FUA |
+			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_NO_FUA |
 			     anv->hw->quirks);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to initialize nvme_ctrl");
@@ -3889,6 +3887,8 @@ static int apple_nvme_sleep_last_stop(void *data)
 
 static void apple_nvme_keep_link_powered(struct apple_nvme *anv);
 
+/* The sleep code still uses the quirk's name from before upstream's NO_FUA. */
+#define NVME_QUIRK_BROKEN_FUA NVME_QUIRK_NO_FUA
 #include "apple-m5-sleep.h"
 
 /*

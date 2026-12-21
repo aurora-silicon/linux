@@ -607,7 +607,7 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 					   tf->frame.buffer_phy,
 					   DMA_FROM_DEVICE);
 
-		ret = tb_ring_rx(ring->ring, &tf->frame);
+		ret = tb_ring_rx_more(ring->ring, &tf->frame);
 		if (ret) {
 			page_pool_put_full_page(ring->pool, tf->page, false);
 			tf->page = NULL;
@@ -617,6 +617,7 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 		ring->prod++;
 	}
 
+	tb_ring_notify(ring->ring);
 	return 0;
 }
 
@@ -1510,7 +1511,8 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 		goto err_drop;
 
 	for (i = 0; i < frame_index + 1; i++)
-		tb_ring_tx(net->tx_ring.ring, &frames[i]->frame);
+		tb_ring_tx_more(net->tx_ring.ring, &frames[i]->frame);
+	tb_ring_notify(net->tx_ring.ring);
 
 	if (net->svc->prtcstns & TBNET_MATCH_FRAGS_ID)
 		atomic_inc(&net->frame_id);

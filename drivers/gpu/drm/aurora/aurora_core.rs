@@ -89,7 +89,7 @@ mod tests {
                 Some(v) => v,
                 None => {
                     let has_value = false;
-                    kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, has_value);
+                    kernel::kunit_assert!("aurora_gpu", has_value);
                     return Default::default();
                 }
             }
@@ -99,21 +99,21 @@ mod tests {
     #[allow(unused)]
     macro_rules! check_words {
         ($rd:ident, $b:expr; $($o:expr => $v:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, $rd($b, $o), $v);)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", $rd($b, $o), $v);)+
         };
     }
 
     #[allow(unused)]
     macro_rules! eqs {
         ($($lhs:expr => $rhs:expr),+ $(,)?) => {
-            $(kernel::kunit_assert_eq!("aurora_gpu", c"aurora_core.rs", 0, ($lhs), ($rhs));)+
+            $(kernel::kunit_assert_eq!("aurora_gpu", ($lhs), ($rhs));)+
         };
     }
 
     #[allow(unused)]
     macro_rules! checks {
         ($($cond:expr),+ $(,)?) => {
-            $(kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, $cond);)+
+            $(kernel::kunit_assert!("aurora_gpu", $cond);)+
         };
     }
 
@@ -11680,7 +11680,7 @@ mod tests {
         let b2 = ok!(queue::QueueBudget::with_limit(1));
         let c2 = b2.charge(1);
         assert!(b2.full());
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             drop(c2);
         }));
@@ -11694,7 +11694,7 @@ mod tests {
         let _held = b3.charge(1);
         assert!(b3.full());
         let b3_wake = b3.clone();
-        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+        ok!(kernel::workqueue::system_percpu().try_spawn(GFP_KERNEL, move || {
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
             b3_wake.close();
         }));

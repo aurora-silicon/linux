@@ -145,7 +145,7 @@ use object::{
 /// One monotonic domain for recovery grace, idle effort, pool retention and
 /// control-ring retirement.
 pub(crate) fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 pub(crate) struct Identity {
@@ -2846,8 +2846,8 @@ impl Gpu {
             let text = node.reserved_mem_region_to_resource_byname(c_str!("fw-text"))?;
             let data = node.reserved_mem_region_to_resource_byname(c_str!("fw-data"))?;
             let start = text.start();
-            let end = start.checked_add(text.size()).ok_or(EINVAL)?;
-            crate::fwid::measure(start..end, data.size())
+            let end = start.checked_add(text.size().into_raw()).ok_or(EINVAL)?;
+            crate::fwid::measure(start..end, data.size().into_raw())
         };
         measure().inspect_err(|e| {
             if *e == EAGAIN {

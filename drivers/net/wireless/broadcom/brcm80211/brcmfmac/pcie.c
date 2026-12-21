@@ -3030,7 +3030,7 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 			  sromctl | BCMA_CC_SROM_CONTROL_OTPSEL);
 	}
 
-	otp = kcalloc(words, sizeof(u16), GFP_KERNEL);
+	otp = kzalloc_objs(u16, words);
 	if (!otp)
 		return -ENOMEM;
 
@@ -3923,7 +3923,16 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 
 	wait_event_timeout(devinfo->mbdata_resp_wait, devinfo->mbdata_completed,
 			   BRCMF_PCIE_MBDATA_TIMEOUT);
-	if (!devinfo->mbdata_completed) {
+	/*
+	 * Some firmwares (e.g. BCM43752) do not ACK D3_INFORM when idle. Without
+	 * WoWL the device is powered off and reprobed on resume, so carry on.
+	 * WoWL and a platform-owned (retained) radio sleep need the firmware
+	 * state intact, so the timeout stays fatal there.
+	 */
+	if (!devinfo->mbdata_completed && !devinfo->wowl_enabled &&
+	    !apple_radio_sleep_owned(dev)) {
+		brcmf_dbg(PCIE, "No D3 ACK, continuing to power the device off\n");
+	} else if (!devinfo->mbdata_completed) {
 		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
