@@ -2956,6 +2956,7 @@ F:	tools/asahi/m3-uapi-*
 F:	tools/asahi/macsmc-session-tests.py
 F:	drivers/soc/apple/clpc.kunitconfig
 F:	tools/asahi/pmp-bootargs-tests.rs
+F:	tools/asahi/t8132-air-pmp-dt-tests.py
 F:	drivers/spi/spi-apple-test.c
 F:	tools/asahi/test-m3-uapi.py
 F:	drivers/spi/spi-apple.c
