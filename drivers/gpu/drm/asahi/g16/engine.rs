@@ -3355,11 +3355,20 @@ impl Firmware {
                 let used = prefix.c_head.wrapping_sub(c_read) % sizes::QUEUE_CAP;
                 let ring_more = (sizes::QUEUE_CAP.saturating_sub(2 + sizes::COMPUTE_PIPES as u32))
                     .saturating_sub(used) as usize;
+                let ooo_more = last_seq.map_or(usize::MAX, |seq| {
+                    let completed =
+                        job.queue.completed[super::command::COMPUTE].load(Ordering::Acquire);
+                    let remaining = completed
+                        .saturating_add(super::command::Order::COMPUTE_OOO_MAX_SPAN)
+                        .saturating_sub(seq);
+                    usize::try_from(remaining).unwrap_or(usize::MAX)
+                });
                 let mut more_slots = free_c
                     .min(params::compute_flights().saturating_sub(active_computes + 1))
                     .min(sizes::COMPUTE_SLOTS.saturating_sub(1))
                     .min(ring_more)
-                    .min(pipe_fold_cap);
+                    .min(pipe_fold_cap)
+                    .min(ooo_more);
                 let rt_head = job.resources.compute_scs() || c.is_rt();
                 let head_waited_compute = job
                     .command_order(index)
