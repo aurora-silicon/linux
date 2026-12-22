@@ -458,6 +458,7 @@ struct t6040_usb2_phy {
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
 	bool sleep_armed;	/* taken on by the prepare, until the finish */
 	bool sleep_after_dp;	/* DP was up at the enter: left to this PHY's own suspend */
+	bool dp_leaves;		/* the display's suspend powers this DP link's phy off */
 	bool sleep_down;	/* USB2 off and USB3 asleep for it, behind their consumers */
 	bool sleep_reset;	/* the controller held in reset for it, behind its consumer */
 	bool sleep_usb3;	/* USB3 ran at a sleep of this host, and comes back with USB2 */
@@ -2187,6 +2188,7 @@ static int t6040_dp_power_off(struct phy *phy)
 		dev_info(tphy->dev, "DP PHY down, PHY asleep\n");
 	}
 	tphy->dp_up = false;
+	tphy->dp_leaves = false;
 	if (tphy->dp_mode_two_lanes && !tphy->usb3_on)
 		t6040_usb3_down_locked(tphy);
 	tphy->dp_mode_two_lanes = false;
@@ -3844,16 +3846,17 @@ static struct t6040_usb2_phy *t6040_from_usb2_phy(struct phy *phy)
  * dock with no display on it. USB3 runs on its pair as on any other port,
  * nothing is programmed for the other pair before the DCP powers the DP phy
  * on, and the mode is only latched here for that. A link that is up on the
- * pair goes down with the display's own suspend: until then @dp_leaves takes
- * the port as the one it will be.
+ * pair stops the host too, unless the display has said that its own suspend
+ * takes it down (apple_t6040_atcphy_dp_leaves()): with @early, before that,
+ * the port is taken as the one it will be.
  */
-static bool __t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy, bool dp_leaves)
+static bool __t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy, bool early)
 {
 	return tphy->pipehandler && tphy->powered && tphy->dwc3_running &&
 	       tphy->mode == PHY_MODE_USB_HOST && !tphy->shutdown_failed &&
 	       !tphy->sleep_no_keep && !tphy->sleep_down && !tphy->sleep_reset &&
 	       !tphy->cio_up && !tphy->pipe_tunneled && !tphy->router_running &&
-	       (!tphy->dp_up || (dp_leaves && tphy->dp_mode_two_lanes)) &&
+	       (!tphy->dp_up || (early && tphy->dp_leaves && tphy->dp_mode_two_lanes)) &&
 	       (!tphy->dp_alt || tphy->dp_two_lanes) &&
 	       !tphy->usb3_lent && tphy->usb3_up == tphy->pipe_switched;
 }
@@ -3991,6 +3994,18 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_enter);
 
+void apple_t6040_atcphy_dp_leaves(struct phy *dp_phy)
+{
+	struct t6040_usb2_phy *tphy;
+
+	if (!dp_phy || dp_phy->ops != &t6040_dp_phy_ops)
+		return;
+	tphy = phy_get_drvdata(dp_phy);
+	guard(mutex)(&tphy->lock);
+	tphy->dp_leaves = tphy->dp_up;
+}
+EXPORT_SYMBOL_GPL(apple_t6040_atcphy_dp_leaves);
+
 /* The enter of a port whose DP link was up at the controller's suspend, now that it is down. */
 static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
 {
@@ -4011,11 +4026,12 @@ static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
 	ret = t6040_sleep_enter_locked(tphy);
 	/*
 	 * Refused with nothing taken down: the controller, suspended by now, just
-	 * goes on. The host stops for the next try, so that it isn't refused too.
+	 * goes on. This link didn't leave as announced, a display processor that
+	 * has crashed for one: the host stops for further sleeps beside it.
 	 */
 	if (ret) {
 		tphy->sleep_ret = 0;
-		tphy->sleep_no_keep = true;
+		tphy->dp_leaves = false;
 	}
 	return ret;
 }

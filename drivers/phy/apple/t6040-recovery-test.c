@@ -242,9 +242,9 @@ static void t6040_sleep_other_modes_test(struct kunit *test)
 }
 
 /*
- * A DisplayPort link on pin assignment D's pair goes down with the display's
- * suspend: the prepare keeps the host for it, the PHY itself goes down only
- * without the link. A link on all four lanes stops the host.
+ * A DisplayPort link on pin assignment D's pair that goes down with the
+ * display's suspend: the prepare keeps the host for it, the PHY itself goes
+ * down only without the link. A link on all four lanes stops the host.
  */
 static void t6040_sleep_dp_leaves_test(struct kunit *test)
 {
@@ -256,6 +256,9 @@ static void t6040_sleep_dp_leaves_test(struct kunit *test)
 	tphy->pipe_switched = true;
 	tphy->dp_up = true;
 	tphy->dp_mode_two_lanes = true;
+	/* Not announced: one that the display keeps stops the host */
+	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, true));
+	tphy->dp_leaves = true;
 	KUNIT_EXPECT_TRUE(test, __t6040_can_sleep_in_place(tphy, true));
 	KUNIT_EXPECT_FALSE(test, __t6040_can_sleep_in_place(tphy, false));
 	/* As the DP phy's power-off leaves it */
