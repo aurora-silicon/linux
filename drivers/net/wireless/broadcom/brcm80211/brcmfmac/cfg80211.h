@@ -404,6 +404,8 @@ struct brcmf_cfg80211_wowl {
  * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
  * @applied_dtim: last bcn_li_dtim value written to firmware.
  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+ * @dtim_idle_ticks: consecutive quiet samples at or below
+ *	BRCMF_PS_NAP_DTIM_IDLE_FPS.
  * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
  * @dtim_prd_valid: AP DTIM period was queried for the current association.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
@@ -419,6 +421,7 @@ struct brcmf_ps_nap {
 	u32 applied_bcn_ret_ms;
 	u8 applied_dtim;
 	u8 idle_ticks;
+	u8 dtim_idle_ticks;
 	bool dtim_unsupported;
 	bool dtim_prd_valid;
 	bool armed;

@@ -110,8 +110,8 @@ struct net_device { struct net_device_stats stats; void *priv; struct wireless_d
 struct brcmf_if { struct brcmf_pub *drvr; struct brcmf_cfg80211_vif *vif; struct net_device *ndev; int bsscfgidx; };
 struct brcmf_ps_nap { struct delayed_work work; struct mutex lock; unsigned long frames;
 		      unsigned long stamp; u32 applied_ret_ms; u32 applied_bcn_ret_ms;
-		      u8 applied_dtim; u8 idle_ticks; bool dtim_unsupported;
-		      bool dtim_prd_valid; bool armed; bool up; };
+		      u8 applied_dtim; u8 idle_ticks; u8 dtim_idle_ticks;
+		      bool dtim_unsupported; bool dtim_prd_valid; bool armed; bool up; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
 struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
@@ -539,7 +539,8 @@ def main():
         'BRCMF_PS_MAX_TIMEOUT_MS', 'BRCMF_PS_NAP_TIMEOUT_MS',
         'BRCMF_PS_NAP_BUSY_FPS', 'BRCMF_PS_NAP_BULK_FPS',
         'BRCMF_PS_NAP_IDLE_TICKS', 'BRCMF_PS_NAP_IDLE_DTIM',
-        'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
+        'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_DTIM_IDLE_FPS',
+        'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
         'BRCMF_PS_NAP_DEEP_TIMEOUT_MS', 'BRCMF_PS_NAP_BCN_RET_MS',
         'BRCMF_PS_NAP_BCN_RET_DEFAULT_MS', 'BRCMF_PS_NAP_SAMPLE_MS'))
     names = ['brcmf_ps_nap_set_dtim', 'brcmf_ps_nap_roamed', 'brcmf_ps_nap_start',

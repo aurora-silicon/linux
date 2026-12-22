@@ -126,7 +126,8 @@
 #define BRCMF_PS_NAP_BULK_FPS		250
 #define BRCMF_PS_NAP_IDLE_TICKS		3
 #define BRCMF_PS_NAP_IDLE_DTIM		3
-#define BRCMF_PS_NAP_IDLE_FPS		2
+#define BRCMF_PS_NAP_DTIM_IDLE_FPS	2
+#define BRCMF_PS_NAP_IDLE_FPS		8
 #define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
 #define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
 #define BRCMF_PS_NAP_BCN_RET_MS		10
@@ -4067,6 +4068,7 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
 		return;
 
 	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_idle_ticks = 0;
 	cfg->ps_nap.dtim_prd_valid = false;
 	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
@@ -4099,6 +4101,7 @@ static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
 	else
 		cfg->ps_nap.up = false;
 	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_idle_ticks = 0;
 	cfg->ps_nap.dtim_prd_valid = false;
 	mutex_unlock(&cfg->ps_nap.lock);
 	/* The work rechecks armed and up under the lock and does not requeue. */
@@ -4149,11 +4152,19 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		cfg->ps_nap.idle_ticks = 0;
 	}
 
+	if (fps <= BRCMF_PS_NAP_DTIM_IDLE_FPS) {
+		if (cfg->ps_nap.dtim_idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
+			cfg->ps_nap.dtim_idle_ticks++;
+	} else {
+		cfg->ps_nap.dtim_idle_ticks = 0;
+	}
+
 	bool queried_dtim = false;
 
 	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
 		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
-		if (!cfg->ps_nap.dtim_unsupported &&
+		if (cfg->ps_nap.dtim_idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS &&
+		    !cfg->ps_nap.dtim_unsupported &&
 		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
 			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
 			if (cfg->ps_nap.dtim_prd_valid &&
@@ -4226,7 +4237,7 @@ static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
 		return;
 
 	if (enable) {
-		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 3);
 		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
 	}
 	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
@@ -4266,6 +4277,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			if (!cfg->ps_nap.applied_dtim)
 				cfg->ps_nap.applied_dtim = 1;
 			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_idle_ticks = 0;
 			cfg->ps_nap.dtim_prd_valid = false;
 			mutex_unlock(&cfg->ps_nap.lock);
 		}
@@ -4308,6 +4320,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		if (!cfg->ps_nap.applied_dtim)
 			cfg->ps_nap.applied_dtim = 1;
 		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.dtim_idle_ticks = 0;
 		cfg->ps_nap.dtim_prd_valid = false;
 		cfg->ps_nap.armed = true;
 		/* Going down already stopped the sampler: leave it to up. */
@@ -10736,6 +10749,7 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
 			cfg->ps_nap.applied_dtim = 1;
 			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_idle_ticks = 0;
 			cfg->ps_nap.armed = true;
 			mutex_unlock(&cfg->ps_nap.lock);
 		}
@@ -12124,4 +12138,209 @@ static struct kunit_suite brcmf_ie_parse_suite = {
 
 kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
 		  &brcmf_fwsup_roam_suite);
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/test.h>
+
+struct brcmf_ps_nap_test_ctx {
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct brcmf_bus bus_if;
+	struct brcmf_proto proto;
+	struct brcmf_if *ifp;
+	struct brcmf_cfg80211_vif *vif;
+	struct net_device *ndev;
+	u32 dtim_prd;
+	u32 last_dtim;
+	u32 last_bcn_ret;
+	u32 last_pm2_ret;
+};
+
+static int brcmf_ps_nap_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+					uint cmd, void *buf, uint len,
+					int *fwerr)
+{
+	struct brcmf_ps_nap_test_ctx *ctx = drvr->proto->pd;
+
+	if (fwerr)
+		*fwerr = 0;
+	if (cmd == BRCMF_C_GET_DTIMPRD && len >= sizeof(__le32)) {
+		*(__le32 *)buf = cpu_to_le32(ctx->dtim_prd);
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static int brcmf_ps_nap_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+				      uint cmd, void *buf, uint len, int *fwerr)
+{
+	struct brcmf_ps_nap_test_ctx *ctx = drvr->proto->pd;
+	const char *name = buf;
+	size_t nlen;
+	u32 val = 0;
+
+	if (fwerr)
+		*fwerr = 0;
+	if (cmd != BRCMF_C_SET_VAR || !buf)
+		return 0;
+
+	nlen = strnlen(name, len);
+	if (nlen + 1 + sizeof(__le32) <= len)
+		val = le32_to_cpup((const __le32 *)(name + nlen + 1));
+
+	if (!strcmp(name, "bcn_li_dtim")) {
+		ctx->last_dtim = val;
+		return 0;
+	}
+	if (!strcmp(name, "pm2_bcn_sleep_ret")) {
+		ctx->last_bcn_ret = val;
+		return 0;
+	}
+	if (!strcmp(name, "pm2_sleep_ret")) {
+		ctx->last_pm2_ret = val;
+		return 0;
+	}
+	return 0;
+}
+
+static void brcmf_ps_nap_test_cancel(void *data)
+{
+	struct brcmf_cfg80211_info *cfg = data;
+
+	cancel_delayed_work_sync(&cfg->ps_nap.work);
+}
+
+static struct brcmf_ps_nap_test_ctx *
+brcmf_ps_nap_test_alloc(struct kunit *test)
+{
+	struct brcmf_ps_nap_test_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->cfg = kunit_kzalloc(test, sizeof(*ctx->cfg), GFP_KERNEL);
+	ctx->drvr = kunit_kzalloc(test, sizeof(*ctx->drvr), GFP_KERNEL);
+	ctx->ifp = kunit_kzalloc(test, sizeof(*ctx->ifp), GFP_KERNEL);
+	ctx->vif = kunit_kzalloc(test, sizeof(*ctx->vif), GFP_KERNEL);
+	ctx->ndev = kunit_kzalloc(test, sizeof(*ctx->ndev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->drvr);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->ifp);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->vif);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->ndev);
+
+	mutex_init(&ctx->drvr->proto_block);
+	ctx->bus_if.state = BRCMF_BUS_UP;
+	ctx->drvr->bus_if = &ctx->bus_if;
+	ctx->proto.query_dcmd = brcmf_ps_nap_test_query_dcmd;
+	ctx->proto.set_dcmd = brcmf_ps_nap_test_set_dcmd;
+	ctx->proto.pd = ctx;
+	ctx->drvr->proto = &ctx->proto;
+	ctx->drvr->if2bss[0] = 0;
+	ctx->drvr->iflist[0] = ctx->ifp;
+
+	ctx->ifp->drvr = ctx->drvr;
+	ctx->ifp->vif = ctx->vif;
+	ctx->ifp->ndev = ctx->ndev;
+	ctx->ifp->bsscfgidx = 0;
+
+	set_bit(BRCMF_VIF_STATUS_READY, &ctx->vif->sme_state);
+	set_bit(BRCMF_VIF_STATUS_CONNECTED, &ctx->vif->sme_state);
+
+	ctx->cfg->pub = ctx->drvr;
+	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_work);
+	mutex_init(&ctx->cfg->ps_nap.lock);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_ps_nap_test_cancel,
+						  ctx->cfg),
+			0);
+
+	ctx->cfg->ps_nap.armed = true;
+	ctx->cfg->ps_nap.up = true;
+	ctx->cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+	ctx->cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	ctx->cfg->ps_nap.applied_dtim = 1;
+	ctx->cfg->ps_nap.stamp = jiffies - HZ;
+	ctx->dtim_prd = 1;
+	return ctx;
+}
+
+static void brcmf_ps_nap_test_tick(struct brcmf_ps_nap_test_ctx *ctx,
+				   unsigned long add_frames)
+{
+	ctx->ndev->stats.rx_packets += add_frames;
+	ctx->cfg->ps_nap.stamp = jiffies - HZ;
+	brcmf_ps_nap_work(&ctx->cfg->ps_nap.work.work);
+	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
+}
+
+static void brcmf_ps_nap_keepalive_idle_threshold_test(struct kunit *test)
+{
+	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
+
+	/*
+	 * Background keepalive chatter or slow interactive traffic in the
+	 * 3-8 fps band engages the 10 ms pm2_sleep_ret deep nap, while
+	 * keeping DTIM=1 and default bcn_ret so interactive latency never
+	 * suffers DTIM skipping.
+	 */
+	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_IDLE_FPS);
+
+	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
+			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
+			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
+
+	/*
+	 * Truly quiet links (<= BRCMF_PS_NAP_DTIM_IDLE_FPS for
+	 * BRCMF_PS_NAP_IDLE_TICKS consecutive samples) also enable DTIM skip
+	 * and short beacon return.
+	 */
+	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_DTIM_IDLE_FPS);
+
+	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
+			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim,
+			(u8)BRCMF_PS_NAP_IDLE_DTIM);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
+			(u32)BRCMF_PS_NAP_BCN_RET_MS);
+
+	/*
+	 * Slow SSH/interactive traffic (3-8 fps) immediately exits DTIM skip
+	 * while staying on the 10 ms pm2_sleep_ret.
+	 */
+	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_DTIM_IDLE_FPS + 3);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
+			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
+			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
+
+	/* Traffic above BRCMF_PS_NAP_IDLE_FPS leaves deep idle immediately. */
+	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_IDLE_FPS + 2);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.idle_ticks, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_NAP_TIMEOUT_MS);
+}
+
+static struct kunit_case brcmf_ps_nap_cases[] = {
+	KUNIT_CASE(brcmf_ps_nap_keepalive_idle_threshold_test),
+	{}
+};
+
+static struct kunit_suite brcmf_ps_nap_suite = {
+	.name = "brcmfmac-ps-nap",
+	.test_cases = brcmf_ps_nap_cases,
+};
+
+kunit_test_suite(brcmf_ps_nap_suite);
 #endif
