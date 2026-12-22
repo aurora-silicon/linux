@@ -107,6 +107,9 @@ while read -r path; do
 	m=\${path##*/}; m=\${m%%.ko*}
 	if grep -qxF "\$m" /etc/smoke-skip; then echo "SMOKE-SKIP \$m"; continue; fi
 	echo "smoke-load \$m" > /dev/kmsg
+	# Its page table tests take 150 to 300 seconds under emulation.
+	limit=$MOD_TIMEOUT
+	if [ "\$m" = iommu_pt_kunit_test ]; then limit=$((MOD_TIMEOUT * 3)); fi
 	# Keep the completion channel private to this modprobe. A timed-out
 	# loader can never supply a result for a later module.
 	rm -f /tmp/out
@@ -121,7 +124,7 @@ while read -r path; do
 		printf '%s\n' "\$?" >&3
 	) &
 	pid=\$!
-	if ! IFS= read -r -t "$MOD_TIMEOUT" status <&3; then
+	if ! IFS= read -r -t "\$limit" status <&3; then
 		kill -TERM "\$pid" 2>/dev/null
 		exec 3>&-
 		echo "SMOKE-HANG \$m"
