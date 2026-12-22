@@ -99,29 +99,30 @@ static inline const struct centauri_soc *centauri_soc(void)
 	return NULL;
 }
 
-/* Per-board descriptors: FTAB firmware path, ROM board word
- * ((board-id << 16) | chip-id written to BAR+0x807c) and firmware
- * protocol feature flags (link_tlv for startInterface link-address TLV).
+/*
+ * Per-board descriptors: FTAB firmware path and ROM board word
+ * ((board-id << 16) | chip-id written to BAR+0x807c).
+ *
+ * old_requests: the board still sends two older values. TLV 385 for the link addresses is from
+ * the macOS 26 firmware it was brought up with; the macOS 27 firmware takes them in TLV 386.
+ * Join mode 0 is what the driver sent on every board before it got mode 5 on the other three.
+ * This is no hardware difference: the J813 and J815 load the same image. It stays until a J813
+ * has joined with mode 5.
  */
 struct centauri_board {
 	const char *compatible;
 	const char *firmware;
 	u32 board_word;
-	u16 link_tlv;
-	u8 join_mode;
+	bool old_requests;
 };
 
 static inline const struct centauri_board *centauri_board(void)
 {
 	static const struct centauri_board boards[] = {
-		{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142,
-		  385, 0 },
-		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142,
-		  386, 5 },
-		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152,
-		  386, 5 },
-		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152,
-		  386, 5 },
+		{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142, true },
+		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142 },
+		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152 },
+		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152 },
 	};
 	int i;
 
@@ -129,6 +130,13 @@ static inline const struct centauri_board *centauri_board(void)
 		if (of_machine_is_compatible(boards[i].compatible))
 			return &boards[i];
 	return NULL;
+}
+
+static inline bool centauri_old_requests(void)
+{
+	const struct centauri_board *board = centauri_board();
+
+	return board && board->old_requests;
 }
 
 int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret);

@@ -1872,9 +1872,7 @@ static int station_configure(struct centauri_wifi *wifi, const u8 *address)
 
 	/* Optional diagnostic: bind all three firmware link slots to the station address. */
 	if (station_link_addresses) {
-		const struct centauri_board *board = centauri_board();
-
-		put_unaligned_le16(board ? board->link_tlv : 385, start + 5);
+		put_unaligned_le16(centauri_old_requests() ? 385 : 386, start + 5);
 		put_unaligned_le16(3 * ETH_ALEN, start + 7);
 		for (slot = 0; slot < 3; slot++)
 			ether_addr_copy(start + 9 + slot * ETH_ALEN, address);
@@ -2789,7 +2787,6 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	};
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
 	struct device *dev = wifi->control ? &wifi->control->pdev->dev : NULL;
-	const struct centauri_board *board = centauri_board();
 	const u8 *bssid = params->bssid ?: params->bssid_hint;
 	struct ieee80211_channel *channel = params->channel ?: params->channel_hint;
 	struct cfg80211_bss *bss = NULL;
@@ -2797,7 +2794,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
-	u8 join_mode = board ? board->join_mode : 0;
+	u8 join_mode = centauri_old_requests() ? 0 : 5;
 	u8 roaming = 0;
 	u8 password[2 + SAE_PASSWORD_MAX_LEN];
 	int ret = 0, offset, band, fw_cipher = CONNECT_CIPHER_NONE;
