@@ -87,6 +87,10 @@ static int link_up_timeout = 500;
 module_param(link_up_timeout, int, 0644);
 MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 
+static int s2r_fail_tries;
+module_param(s2r_fail_tries, int, 0644);
+MODULE_PARM_DESC(s2r_fail_tries, "TEST ONLY: count this many tries at a cold port as failed");
+
 /*
  * A T6050 port Linux powers and trains (the J714s SD card reader's, port 1) after a firmware
  * sleep: the reader's power, the port's reset table and enable, the lane clocks, PERST#
@@ -11521,6 +11525,11 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 		if (ret)
 			continue;
 		ret = apple_pcie_hib_port_trained(pcie, port);
+		if (!ret && attempt < READ_ONCE(s2r_fail_tries)) {
+			dev_info(pcie->dev, "S2R: %pOF TEST: try %d counted as failed\n",
+				 port->np, attempt + 1);
+			ret = -ETIMEDOUT;
+		}
 		if (!ret)
 			return 0;
 	}
