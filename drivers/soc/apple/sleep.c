@@ -1312,9 +1312,7 @@ struct apple_sleep {
 	bool ps_wr_dis_read;
 	u32 aon_wdt_saved;
 	bool aon_wdt_marked;
-	/* T8142: each complex's ACC word 0xe440f8 (optional), and what its steps returned */
-	void __iomem *acc_e;
-	void __iomem *acc_p;
+	/* T8142: what the P complex's power-on returned */
 	int cluster_p_ret;
 	/* With radio_retrain: the radio's PCIe host, and its port's blocks and tables */
 	struct device_node *radio_host_np;
@@ -9793,12 +9791,6 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 	if (s->soc->spmi_gen4 && !s->soc->regions)
 		sleep_map_pmu_bus(s);
 
-	/* T8142: each complex's ACC word, used only with apple_sleep.acc_wake */
-	s->acc_e = apple_sleep_map(s->dev, "acc-e");
-	s->acc_p = apple_sleep_map(s->dev, "acc-p");
-	if (IS_ERR(s->acc_e) || IS_ERR(s->acc_p))
-		s->acc_e = s->acc_p = NULL;
-
 	ret = apple_sleep_map_numbered(s, "mcc", s->mcc, s->soc->nmcc);
 	if (ret)
 		return ret;
@@ -11548,17 +11540,6 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 #define T8142_PMC_VOTER_AP		(3 * PMC_VOTER_STRIDE)
 #define T8142_CLUSTER_BUSY		BIT(4)
 
-/*
- * Every Linux access to the complexes' ACC word 0xe440f8 has hung J815 so far: a read at
- * probe, an on-demand read, and the one wake that wrote it (the only T8142 sleep that went
- * down, then hung on its way back). macOS writes 1 after each complex powers on and at the
- * end of restoreHW; here that is only done when asked for.
- */
-static bool sleep_acc_wake;
-module_param_named(acc_wake, sleep_acc_wake, bool, 0644);
-MODULE_PARM_DESC(acc_wake,
-		 "T8142: write ACC 0xe440f8 = 1 per complex at a wake, as restoreHW does (default 0)");
-
 /* AppleT8142PMGR vtable 0xfa0: each complex's CPM gate word, read-modify-write. */
 static void t8142_cpm_on(struct apple_sleep *s)
 {
@@ -12351,20 +12332,18 @@ static void t8142_post_commit_probe(struct apple_sleep *s, unsigned int ms)
 
 /*
  * AppleT8142PMGR's complex power-on: ApplePMGR's cluster method writes (word & ~0xf) | 0xf and
- * waits for bit 4 to clear; T8142's override then writes 1 to the complex's ACC word.
+ * waits for bit 4 to clear. T8142's override then writes 1 to the complex's ACC word 0xe440f8,
+ * and restoreHW writes both once more at its end. Linux doesn't: every access it made to that
+ * word hung J815, a read at probe, an on-demand read and the one wake that wrote it.
  */
-static int t8142_cluster_on(struct apple_sleep *s, u32 word, void __iomem *acc)
+static int t8142_cluster_on(struct apple_sleep *s, u32 word)
 {
 	void __iomem *reg = s->cluster + word;
 	u32 val;
-	int ret;
 
 	writel(readl(reg) | CLUSTER_ON, reg);
-	ret = readl_poll_timeout_atomic(reg, val, !(val & T8142_CLUSTER_BUSY), 1,
-					CLUSTER_TIMEOUT_US);
-	if (!ret && acc && READ_ONCE(sleep_acc_wake))
-		writel(1, acc);
-	return ret;
+	return readl_poll_timeout_atomic(reg, val, !(val & T8142_CLUSTER_BUSY), 1,
+					 CLUSTER_TIMEOUT_US);
 }
 
 /* The other cores started at once, three words each (see sleep_cpus_burst). */
@@ -12398,9 +12377,9 @@ static void t8142_cpu_burst(struct apple_sleep *s)
 
 /*
  * AppleT8142PMGR::restoreHW: each complex on, pwrgate +0x0 and +0x60 read-modify-written, the
- * words back, the CPM gates, the ACC words once more. Its two "early wake hacks" (SEP's ps
- * word, map 0x4e's ten words) are gated by flags its constructor clears and nothing sets.
- * Then T8132's: ATC0's words, SEP, WD2, ANS's PCIe block and the radio's link.
+ * words back, the CPM gates; not the ACC words, see t8142_cluster_on(). Its two "early wake
+ * hacks" (SEP's ps word, map 0x4e's ten words) are gated by flags its constructor clears and
+ * nothing sets. Then T8132's: ATC0's words, SEP, WD2, ANS's PCIe block and the radio's link.
  */
 static void t8142_wake(struct apple_sleep *s)
 {
@@ -12412,8 +12391,8 @@ static void t8142_wake(struct apple_sleep *s)
 	u32 val;
 	int i;
 
-	s->cluster_e_ret = t8142_cluster_on(s, soc->cluster_cpu[0], s->acc_e);
-	s->cluster_p_ret = t8142_cluster_on(s, soc->cluster_cpu[1], s->acc_p);
+	s->cluster_e_ret = t8142_cluster_on(s, soc->cluster_cpu[0]);
+	s->cluster_p_ret = t8142_cluster_on(s, soc->cluster_cpu[1]);
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
@@ -12447,10 +12426,6 @@ static void t8142_wake(struct apple_sleep *s)
 	t8142_clk_restore(s);
 	t8142_cpm_on(s);
 	s->mem_restore_ret = t8142_mem_restore(s, t8142_amcc_order, ARRAY_SIZE(t8142_amcc_order));
-	if (READ_ONCE(sleep_acc_wake) && s->acc_e && s->acc_p) {
-		writel(1, s->acc_e);
-		writel(1, s->acc_p);
-	}
 
 	/* macOS's wake is not traced: back to what the entry read, before WD2's re-arm. */
 	if (s->aon_wdt_marked) {
