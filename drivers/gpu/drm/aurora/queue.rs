@@ -14036,8 +14036,9 @@ impl Queue {
             let plan = sr.targets
                 .plan_growth_unlocked(&self.fw, &self.vm, layout).map_err(|r| r.err)?;
             if let Some(plan) = plan {
-                let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
+                // First: a grown object that is dropped, not discarded, stays mapped in the VM.
                 let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
+                let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
                 sr.targets.install_growth(alloc, None, &mut discard_out);
                 for obj in discard_out { obj.discard(&self.vm); }
             }
@@ -14454,6 +14455,8 @@ impl Queue {
                 return Err(r.err);
             }
         };
+        // First: a grown object that is dropped, not discarded, stays mapped in the VM.
+        let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
         let alloc = match plan.allocate(ddev, &self.fw, &self.vm) {
             Ok(a) => a,
             Err(r) => {
@@ -14468,7 +14471,6 @@ impl Queue {
                 return Err(r.err);
             }
         };
-        let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
         let leftover = {
             let mut g = self.inner.lock();
             let sr = match pair {
