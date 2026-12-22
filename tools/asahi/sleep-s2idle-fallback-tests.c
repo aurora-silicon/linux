@@ -10,7 +10,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define BIT(n) (1U << (n))
@@ -434,11 +433,11 @@ static void check_dark_wake_end(const char *what, const struct enter_result *scr
 	pm_event_count = 0;
 	pm_events[0] = '\0';
 	ret = enter_state(PM_SUSPEND_MEM);
-	if (ret != error || strcmp(pm_events, events)) {
+	if (ret != error || strcmp(pm_events, events))
 		fprintf(stderr, "%s: ret %d, events %s; expected %d, %s\n",
 			what, ret, pm_events, error, events);
-		abort();
-	}
+	assert(ret == error);
+	assert(!strcmp(pm_events, events));
 	enter_script = NULL;
 	enter_step = enter_steps = 0;
 }
