@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 
+#include <drm/display/drm_dp.h>
 #include <drm/drm_edid.h>
 
 #include "t8152_display.h"
@@ -52,7 +53,6 @@
 #define AUX_I2C_MOT	0x40
 #define DDC_ADDR	0x50
 #define DPCD_SET_POWER	0x600
-#define DP_SET_POWER_D0	1
 
 static void aux_update(void __iomem *reg, u32 mask, u32 value)
 {
@@ -120,7 +120,12 @@ static int aux_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 		}
 		if (write)
 			return len;
-		n = min(readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT, len);
+		n = readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT;
+		if (n > len) {
+			if (cmd == (DP_AUX_NATIVE_READ << 4))
+				return -EPROTO;
+			n = len;
+		}
 		for (i = 0; i < n; i++)
 			buf[i] = readl(aux->regs + AUX_DATA + 4 * i);
 		return n;
@@ -177,6 +182,20 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		return ret < 0 ? ret : -EIO;
 	ext = min_t(size_t, buf[0x7e], size / EDID_LENGTH - 1);
 	return ext ? aux_ddc_read(aux, buf, (1 + ext) * EDID_LENGTH) : ret;
+}
+
+/* @ctx is the struct t8152_aux, for apple_mst_probe_run(). */
+int t8152_aux_dpcd_readb(void *ctx, u32 addr, u8 *val)
+{
+	struct t8152_aux *aux = ctx;
+	int ret;
+
+	if (!aux || !aux->regs || !val)
+		return -EINVAL;
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, addr, val, 1, false);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
 }
 
 /*

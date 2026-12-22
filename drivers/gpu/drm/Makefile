@@ -233,6 +233,7 @@ obj-$(CONFIG_DRM_TYR) += tyr/
 obj-$(CONFIG_DRM_APPLE_FABRIC_CORE) += apple/dcp-fabric-core.o
 obj-$(CONFIG_DRM_APPLE_FABRIC_KUNIT_TEST) += apple/dcp-fabric-test.o
 obj-$(CONFIG_DRM_APPLE_M4_IOREPORT_KUNIT_TEST) += apple/dcp-m4-ioreport-test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple/dcp-mst-probe-test.o
 obj-$(CONFIG_DRM_APPLE_DPTX_AUX_CORE) += apple/dptx-aux-core.o
 obj-$(CONFIG_DRM_APPLE_DPTX_AUX_KUNIT_TEST) += apple/dptx-aux-test.o
 obj-$(CONFIG_DRM_APPLE) += apple/

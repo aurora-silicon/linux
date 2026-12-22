@@ -65,6 +65,7 @@ struct apple_dcp_typec_route {
 };
 
 int dcp_typec_phy_on(struct apple_dcp *dcp);
+void dcp_typec_mst_probe(struct apple_dcp *dcp, u8 dfp_port);
 bool dcp_typec_phy_release(struct apple_dcp *dcp);
 bool dcp_is_typec_output(struct apple_dcp *dcp);
 bool dcp_is_usb4_output(struct apple_dcp *dcp);
