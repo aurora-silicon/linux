@@ -2048,7 +2048,7 @@ static void __init gate_t6041_max_stage_from_tree(struct kunit *test)
 
 	gt_max_create(test, of_root, "phy@51c200000");
 	gt_max_create(test, gt_node(test, "/dcp@606e00000/typec-routes"), "route@3");
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(0), &t6041_max_variants[0].stage);
 	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(1), &t6041_max_stages[1]);
 	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(2), &t6041_max_variants[2].stage);
