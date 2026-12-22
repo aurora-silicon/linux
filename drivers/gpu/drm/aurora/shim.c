@@ -1807,16 +1807,32 @@ static const struct dma_fence_ops aurora_out_published_ops = {
 	.release = aurora_out_published_release,
 };
 
-/* Signal @out, whose children all ended, and put the reference completing it held. */
+/*
+ * Signal @out, whose children all ended, and put the reference completing it held.
+ *
+ * A signalled output fence needs its children no more. Put them here and not when it is
+ * released: a child can be an output fence too, and releasing one inside the release of
+ * another nests on the stack. Each output fence completes after its children, so none of
+ * them has children of its own left here.
+ */
 static void aurora_out_complete(struct aurora_out *out)
 {
+	struct dma_fence *children[AURORA_OUT_CHILDREN];
 	unsigned long flags;
+	unsigned int i;
 
 	cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, 0);
 	dma_fence_signal(&out->base);
+	/* aurora_out_expand() takes its references under the lock. */
 	spin_lock_irqsave(&out->lock, flags);
 	aurora_out_unwait_locked(out);
+	for (i = 0; i < ARRAY_SIZE(children); i++) {
+		children[i] = out->children[i];
+		out->children[i] = NULL;
+	}
 	spin_unlock_irqrestore(&out->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(children); i++)
+		dma_fence_put(children[i]);
 	dma_fence_put(&out->base);
 }
 
@@ -2916,7 +2932,7 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 	*seq = 0;
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
-	/* Set once (aurora_shim_out_resolve), put only at its release. */
+	/* Set once (aurora_shim_out_resolve), cleared once it signalled (aurora_out_complete). */
 	out = container_of(fence, struct aurora_out, base);
 	spin_lock_irqsave(&out->lock, flags);
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
