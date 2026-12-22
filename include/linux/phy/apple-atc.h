@@ -233,9 +233,9 @@ int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy);
 
 /*
  * After the sleep, with the controller's power domain on again and before anything touches
- * its core. 0: the PHY was never taken down (the sleep was abandoned first), and all is as
- * it was. APPLE_ATCPHY_SLEEP_RESET: the controller is out of reset again, which the first
- * call after the sleep sees to. -ENODEV: the reset didn't release, so the core must not
+ * its core. 0: the PHY was never taken down (the sleep was abandoned or refused first), and
+ * all is as it was. APPLE_ATCPHY_SLEEP_RESET: the controller is out of reset again, which the
+ * first call after the sleep sees to. -ENODEV: the reset didn't release, so the core must not
  * be touched. Any other error: the controller is out of reset, but USB2 didn't come back.
  */
 int apple_t6040_atcphy_sleep_result(struct phy *usb2_phy);

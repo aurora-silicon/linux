@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+"""Check that a USB disk outlives the sleep of a T6040 Type-C port, with and without a monitor.
+
+Builds the production code that decides over the disk against host mocks and runs whole sleeps
+through it: the deep-sleep veto, prepare, suspend and resume of dwc3-apple, the T6040 PHY's side
+of them, the release of the DP PHY by the display driver, and the USB core's comparison of the
+devices it has reset after the wake. A disk in use must never be lost, and the sleep must be a
+deep one wherever the port can keep its USB host.
+"""
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+
+
+def function(source, name):
+    # The definition, not a forward declaration. None if the source has no such function.
+    match = re.search(r"^(?:VISIBLE_IF_KUNIT |static |int |void |bool )[^;(\n]*\b" + name +
+                      r"\([^;{]*\)\n\{", source, re.M)
+    if not match:
+        return None
+    brace = source.index("{", match.start())
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return match.start(), source[match.start():end] + "\n"
+
+
+def functions(source, names, optional=()):
+    """@names in the order of @source. A tree without one of @optional is built without it."""
+    found = {name: function(source, name) for name in [*names, *optional]}
+    for name in names:
+        assert found[name], name
+    return "".join(text for _, text in sorted(f for f in found.values() if f))
+
+
+def block(source, start):
+    text = source[source.index(start):]
+    return text[:text.index("};") + 2] + "\n"
+
+
+PREAMBLE = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef u16 __le16;
+#define cpu_to_le16(x) (x)
+#define le16_to_cpu(x) (x)
+#define __iomem
+#define VISIBLE_IF_KUNIT static
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define lockdep_assert_held(l) assert(*(l))
+#define dev_dbg(d, ...) ((void)(d))
+#define dev_info(d, ...) ((void)(d))
+#define dev_warn(d, ...) ((void)(d))
+#define dev_err(d, ...) ((void)(d))
+#define msleep(ms) ((void)0)
+#define kmalloc(n, f) malloc(n)
+#define kfree(p) free(p)
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define symbol_get(fn) (fn)
+#define symbol_put(fn) ((void)0)
+#define PM_RUNTIME_ACQUIRE(dev, var) int var = ((void)(dev), 0)
+#define PM_RUNTIME_ACQUIRE_ERR(var) (*(var))
+/* A mutex: held is 1, and taking it twice or dropping it unheld asserts. */
+static int *mutex_take(int *l) { assert(!*l); *l = 1; return l; }
+static void mutex_drop(int **l) { assert(**l); **l = 0; }
+#define CAT2(a, b) a##b
+#define CAT(a, b) CAT2(a, b)
+#define guard(t) guard_##t
+#define guard_mutex(l) int *__attribute__((cleanup(mutex_drop))) CAT(_g, __LINE__) = mutex_take(l)
+#define scoped_guard(t, l) \
+    for (int *__attribute__((cleanup(mutex_drop))) _sg = mutex_take(l), *_once = _sg; _once; _once = NULL)
+struct device { void *drvdata; bool wakeup; };
+struct platform_device { struct device dev; };
+struct phy_ops { int unused; };
+struct phy { const struct phy_ops *ops; void *drvdata; int count; };
+static void *dev_get_drvdata(struct device *d) { return d->drvdata; }
+static void *phy_get_drvdata(struct phy *p) { return p->drvdata; }
+static bool pm_suspend_no_platform(void) { return false; }
+
+/* What is behind the registers. */
+static struct { bool core_reset, usb2; u32 guid; } hw;
+'''
+
+PHY_MOCKS = r'''
+enum phy_mode { PHY_MODE_INVALID, PHY_MODE_USB_HOST };
+#define APPLE_ATCPHY_SLEEP_RESET 2
+#define T6040_SLEEP_MISSES_LEN 192
+struct t6040_usb2_phy {
+    struct device *dev;
+    void *pipehandler, *usb2;
+    int lock, sleep_wq, dp_rate, sleep_ret;
+    enum phy_mode mode;
+    struct { bool cycle_pending; } recovery;
+    bool powered, shutdown_failed, dwc3_running, usb3_ok, usb3_up, usb3_on, usb3_pipe, usb3_lent,
+         pipe_switched, dp_ok, dp_up, dp_alt, dp_two_lanes, dp_mode_two_lanes, dp_mode_flip,
+         dp_flip, cio_up, cio_elsewhere, pipe_tunneled, router_running, usb2_cold,
+         sleep_armed, sleep_after_dp, dp_leaves, sleep_down, sleep_reset, sleep_usb3,
+         sleep_waking, sleep_back, sleep_no_keep;
+};
+static const struct phy_ops t6040_usb2_phy_ops, t6040_dp_phy_ops;
+static struct device phy_dev;
+static struct t6040_usb2_phy T;
+static struct phy usb2_phy = { &t6040_usb2_phy_ops, &T }, dp_phy = { &t6040_dp_phy_ops, &T };
+static void wake_up_all(int *wq) { (void)wq; }
+static void t6040_sleep_in_place_misses(const struct t6040_usb2_phy *t, char *why, size_t n)
+{ (void)t; (void)n; why[0] = 0; }
+static void t6040_usb3_down_locked(struct t6040_usb2_phy *t)
+{
+    t->pipe_switched = false;
+    if (!(t->dp_up && t->dp_mode_two_lanes))
+        t->usb3_up = false;
+}
+static void t6040_usb3_up_locked(struct t6040_usb2_phy *t)
+{ if (!t->dp_up && !t->sleep_down) t->usb3_up = true; }
+static void t6040_usb3_pipe_switch(struct t6040_usb2_phy *t) { (void)t; }
+static int t6040_usb2_off_locked(struct t6040_usb2_phy *t) { (void)t; hw.usb2 = false; return 0; }
+static int t6040_usb2_on_locked(struct t6040_usb2_phy *t) { (void)t; hw.usb2 = true; return 0; }
+static void t6040_dwc3_reset_hold_locked(struct t6040_usb2_phy *t) { (void)t; hw.core_reset = true; }
+static int t6040_dwc3_reset_release_locked(struct t6040_usb2_phy *t)
+{ (void)t; if (hw.core_reset) hw.guid = 0; hw.core_reset = false; return 0; }
+static void t6040_dp_wait_host(struct t6040_usb2_phy *t) { assert(!t->sleep_down); }
+static void t6040_dp_aux_init(struct t6040_usb2_phy *t) { (void)t; }
+static bool t6040_dp_only(struct t6040_usb2_phy *t) { (void)t; return false; }
+static int t6040_dp_phy_init(struct t6040_usb2_phy *t, bool flip) { (void)t; (void)flip; return 0; }
+static void t6040_dp_mode_setup(struct t6040_usb2_phy *t, bool flip) { (void)t; (void)flip; }
+static void t6040_dp_shutdown(struct t6040_usb2_phy *t) { (void)t; }
+static int t6040_dp_set_rate(struct t6040_usb2_phy *t, int idx) { t->dp_rate = idx; return 0; }
+static int t6040_usb2_sleep(struct device *d, const char *what) { (void)d; (void)what; return 0; }
+static void t6040_keep_running_cpu_awake(struct t6040_usb2_phy *t, bool noirq) { (void)t; (void)noirq; }
+'''
+
+GLUE_MOCKS = r'''
+struct dwc3 {
+    struct platform_device *xhci;
+    bool dis_u2_susphy_quirk, dis_u3_susphy_quirk;
+};
+struct work_struct { int unused; };
+struct dwc3_apple {
+    struct dwc3 dwc;
+    struct device *dev;
+    struct phy *usb2_phy;
+    const struct { bool usb2_no_susphy; } *hw;
+    enum dwc3_apple_state state, sleep_state, sleep_role;
+    int lock;
+    bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
+    bool sleep_in_place, sleep_restart, sleep_t6050, sleep_t6050_post_resume, sleep_reinit;
+    bool sleep_stopped, sleep_wakeup, sleep_xhci_wakeup, sleep_role_pending, ss_retry, ss_diag_only;
+    bool dt_dis_u2_susphy, dt_dis_u3_susphy;
+    u32 sleep_guid;
+    struct work_struct sleep_tunnel_work;
+};
+#define DWC3_GUID 0
+#define DWC3_APPLE_SLEEP_GUID 0x534c5045
+#define APPLE_ATCPHY_SLEEP_POWER_LOST 1
+enum { APPLE_T6050_USB_SLEEP_PREPARE, APPLE_T6050_USB_SLEEP_ENTER, APPLE_T6050_USB_SLEEP_RESULT,
+       APPLE_T6050_USB_SLEEP_FINISH };
+static const typeof(*((struct dwc3_apple *)0)->hw) t6040_hw;
+static struct platform_device xhci;
+static struct device glue_dev;
+static struct dwc3_apple A;
+static bool s2idle_stop, disk_open;
+static unsigned lost;
+static struct dwc3_apple *to_dwc3_apple(void *d) { return d; }
+static int dwc3_apple_disk_in_use(struct device *d, void *data) { (void)d; (void)data; return disk_open; }
+static void flush_work(struct work_struct *w) { (void)w; }
+static bool device_may_wakeup(struct device *d) { return d->wakeup; }
+static void device_set_wakeup_enable(struct device *d, bool on) { d->wakeup = on; }
+static void device_set_out_band_wakeup(struct device *d) { (void)d; }
+/* The core answers only out of reset. */
+static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.core_reset); return hw.guid; }
+static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
+static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
+static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
+static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return true; }
+static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
+static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
+static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (void)step; assert(0); return 0; }
+static int dwc3_apple_t6050_reinit(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
+static bool apple_atcphy_can_sleep_in_place(struct phy *p) { (void)p; return false; }
+static int apple_atcphy_sleep_prepare(struct phy *p) { (void)p; return -EOPNOTSUPP; }
+static int apple_atcphy_sleep_result(struct phy *p) { (void)p; assert(0); return 0; }
+static void apple_atcphy_sleep_finish_async(struct phy *p, bool kept) { (void)p; (void)kept; assert(0); }
+static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
+static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *a) { (void)a; return 0; }
+static void apple_sleep_usb_set_wake_ports(unsigned long m) { (void)m; }
+static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
+static void dwc3_apple_syscore(struct dwc3_apple *a, bool on) { (void)a; (void)on; }
+static int dwc3_apple_recover(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
+static int dwc3_apple_core_stop(struct dwc3_apple *a) { (void)a; return 0; }
+/* xHCI and every device behind it go. */
+static int dwc3_apple_exit(struct dwc3_apple *a)
+{
+    lost++;
+    t6040_usb3_down_locked(&T);
+    T.powered = T.usb3_on = T.usb3_pipe = T.dwc3_running = false;
+    hw.usb2 = false; hw.core_reset = true;
+    a->dwc.xhci = NULL; a->state = DWC3_APPLE_NO_CABLE;
+    return 0;
+}
+static int dwc3_apple_start_after_sleep(struct dwc3_apple *a, enum dwc3_apple_state s)
+{
+    hw.usb2 = true; hw.core_reset = false; hw.guid = 0;
+    T.powered = T.usb3_on = T.usb3_pipe = T.dwc3_running = true;
+    if (!T.dp_up && !(T.dp_alt && !T.dp_two_lanes))
+        T.usb3_up = true;
+    T.pipe_switched = T.usb3_up;
+    a->dwc.xhci = &xhci; a->state = s;
+    return 0;
+}
+static int dwc3_apple_core_reinit(struct dwc3_apple *a, bool phy_down)
+{
+    int ret;
+
+    assert(phy_down && !hw.core_reset);
+    ret = apple_t6040_atcphy_sleep_power_up(a->usb2_phy);
+    if (!ret)
+        T.pipe_switched = T.usb3_up;
+    return ret;
+}
+'''
+
+DISPLAY_MOCKS = r'''
+enum { DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
+struct apple_dcp;
+struct apple_dcp_typec_route { struct apple_dcp *dcp; struct phy *phy; bool phy_powered; };
+struct apple_dcp {
+    struct device *dev;
+    void *avep, *dp2hdmi_pwren;
+    struct phy *fixed_phy;
+    struct apple_dcp_typec_route *active_typec_route;
+    struct { bool active; } split;
+    int fw_compat, hdmi_hpd_irq, tb_lock;
+    bool ext_relinking, fixed_phy_off, sleep_host_stop, crashed;
+};
+static struct apple_dcp D;
+static struct apple_dcp_typec_route R = { &D, &dp_phy };
+static int phy_init(struct phy *p) { (void)p; return 0; }
+static void phy_exit(struct phy *p) { (void)p; }
+static int phy_power_on(struct phy *p)
+{ int ret = p->count ? 0 : t6040_dp_power_on(p); if (!ret) p->count++; return ret; }
+static int phy_power_off(struct phy *p)
+{ int ret = p->count == 1 ? t6040_dp_power_off(p) : 0; if (!ret) p->count--; return ret; }
+static bool dcp_ext_relinks(struct apple_dcp *d) { (void)d; return true; }
+static bool dcp_t6041_ext_v27(const struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_is_typec_output(struct apple_dcp *d) { return d->active_typec_route; }
+static bool dcp_fixed_hdmi(struct apple_dcp *d) { return d->fixed_phy && !d->active_typec_route; }
+static void dcp_disable_typec_work(struct apple_dcp *d, bool x) { (void)d; (void)x; }
+static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
+static void disable_irq(int irq) { (void)irq; }
+static void dcp_ext_drop_hpd(struct apple_dcp *d, u32 port) { (void)d; (void)port; }
+static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port) { (void)d; (void)port; return 0; }
+static void gpiod_set_value_cansleep(void *g, int v) { (void)g; (void)v; }
+'''
+
+USB_MOCKS = r'''
+#define USB_CLASS_HUB 9
+#define USB_DT_CONFIG 2
+#define GFP_NOIO 0
+struct usb_device_descriptor { u8 bDeviceClass; __le16 idVendor, idProduct, bcdDevice; u8 iSerialNumber, bNumConfigurations; } __attribute__((packed));
+struct usb_config_descriptor { __le16 wTotalLength; u8 bConfigurationValue; } __attribute__((packed));
+struct usb_bos_descriptor { __le16 wTotalLength; };
+struct usb_host_bos { struct usb_bos_descriptor *desc; };
+struct usb_device {
+    struct device dev;
+    struct usb_device_descriptor descriptor;
+    struct usb_host_bos *bos;
+    const char *serial;
+    struct { struct usb_config_descriptor desc; } config[1];
+    char *rawdescriptors[1];
+    /* What the device answers now. */
+    struct usb_device_descriptor now;
+    struct usb_config_descriptor now_config;
+    const char *now_serial;
+};
+static int usb_get_descriptor(struct usb_device *u, u8 type, u8 index, void *buf, int size)
+{ assert(type == USB_DT_CONFIG && !index); memcpy(buf, &u->now_config, size); return size; }
+static int usb_string(struct usb_device *u, int index, char *buf, size_t size)
+{ (void)index; snprintf(buf, size, "%s", u->now_serial); return strlen(buf); }
+'''
+
+TESTS = r'''
+enum outcome { LIGHT, DEEP, REFUSED };
+static const char *const outcomes[] = { "light", "deep", "refused" };
+static struct usb_device hub, disk;
+static void (*after_prepare)(void);
+static bool failed, any_failed;
+
+static void device_init(struct usb_device *u, u8 class, u16 vendor, u16 product, const char *serial)
+{
+    memset(u, 0, sizeof(*u));
+    u->descriptor = (struct usb_device_descriptor){ class, vendor, product, 0x104, serial ? 3 : 0, 1 };
+    u->config[0].desc = (struct usb_config_descriptor){ sizeof(struct usb_config_descriptor), 1 };
+    u->rawdescriptors[0] = (char *)&u->config[0].desc;
+    u->serial = serial;
+    u->now = u->descriptor; u->now_config = u->config[0].desc; u->now_serial = serial;
+}
+
+/* The port of the 16-inch M4 Pro in the report: a USB3 hub with a disk, no monitor yet. */
+static void plug_hub(bool open)
+{
+    memset(&T, 0, sizeof(T)); memset(&A, 0, sizeof(A)); memset(&D, 0, sizeof(D));
+    T.dev = &phy_dev; phy_dev.drvdata = &T;
+    T.pipehandler = T.usb2 = &hw;
+    T.mode = PHY_MODE_USB_HOST; T.usb3_ok = T.dp_ok = true; T.dp_rate = -1;
+    A.dev = &glue_dev; glue_dev.drvdata = &A;
+    A.usb2_phy = &usb2_phy; A.hw = (const void *)&t6040_hw;
+    D.dev = &glue_dev; D.active_typec_route = &R; R.phy_powered = false; dp_phy.count = 0;
+    device_init(&hub, USB_CLASS_HUB, 0x0bda, 0x5423, NULL);
+    device_init(&disk, 0, 0x04e8, 0x61f5, "S5SY");
+    dwc3_apple_start_after_sleep(&A, DWC3_APPLE_HOST);
+    disk_open = open; lost = 0; after_prepare = NULL;
+}
+
+/* A monitor on the hub: pin assignment D, or C with DisplayPort on all four lanes. */
+static void plug_monitor(bool two_lanes, bool hdmi_dcp)
+{
+    T.dp_alt = true; T.dp_two_lanes = two_lanes;
+    if (hdmi_dcp)
+        D.hdmi_hpd_irq = 1;
+    assert(!dcp_typec_route_phy_on(&R) && T.dp_up);
+}
+
+/* The DCP's stop: a firmware that doesn't run any more never gets to the link. */
+static void display_suspend(void)
+{
+    if (!D.crashed)
+        dcp_ext_link_down(&D);
+}
+
+/* A hub that comes up again gives the devices behind it their own comparison. */
+static void usb_reset_resume(void)
+{
+    if (descriptors_changed(&hub, &hub.now, NULL) || descriptors_changed(&disk, &disk.now, NULL))
+        lost++;
+}
+
+static enum outcome mac_sleep(bool display_first)
+{
+    bool kept = false;
+    int ret;
+
+    /* The PM core asks before anything else, and takes suspend-to-idle then: the host stays. */
+    if (dwc3_apple_vetoes_deep(&glue_dev))
+        return LIGHT;
+    A.sleep_deep = true;
+    assert(!dwc3_apple_sleep_prepare_work(&A));
+    if (after_prepare)
+        after_prepare();
+    /* The two aren't ordered against each other, but both suspend before the PHY. */
+    if (display_first)
+        display_suspend();
+    ret = dwc3_apple_suspend(&glue_dev);
+    if (!ret && !display_first)
+        display_suspend();
+    if (!ret)
+        ret = t6040_usb2_suspend(&phy_dev);
+    /* The SoC loses power with a host kept: nothing on the PHY may run any more. */
+    if (!ret && A.sleep_in_place)
+        assert(hw.core_reset && !hw.usb2 && !T.usb3_up && !T.dp_up);
+
+    /* The PM core resumes only what has suspended; xHCI had, before any of the two. */
+    if (!ret)
+        assert(!t6040_usb2_resume(&phy_dev));
+    if (A.sleep_in_place) {
+        int resume = dwc3_apple_restart_resume(&A);
+
+        /* After an error xHCI isn't resumed, and its devices are gone. */
+        if (resume < 0)
+            lost++;
+        else if (resume > 0)
+            usb_reset_resume();
+        else
+            assert(ret);
+        scoped_guard(mutex, &A.lock) {
+            assert(!dwc3_apple_sleep_kept(&A, &kept));
+            dwc3_apple_sleep_finish(&A, kept);
+        }
+    } else {
+        scoped_guard(mutex, &A.lock)
+            assert(!dwc3_apple_sleep_start(&A));
+    }
+    assert(hw.usb2 && !hw.core_reset && T.powered && !T.sleep_down && !T.sleep_armed);
+    /* The link work after the wake. */
+    if (T.dp_alt && !D.crashed)
+        assert(!dcp_typec_route_phy_on(&R) && T.dp_up);
+    return ret ? REFUSED : DEEP;
+}
+
+static void check(const char *what, enum outcome got, enum outcome want, unsigned want_lost)
+{
+    if (got == want && lost == want_lost)
+        return;
+    failed = true;
+    printf("# %s: %s sleep, disk lost %u times; expected %s, %u\n", what, outcomes[got], lost,
+           outcomes[want], want_lost);
+}
+
+static void result(int nr, const char *name)
+{
+    printf("%sok %d - %s\n", failed ? "not " : "", nr, name);
+    any_failed |= failed;
+    failed = false;
+}
+
+static void monitor_comes(void) { plug_monitor(true, false); }
+static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
+
+int main(void)
+{
+    puts("TAP version 13\n1..8");
+    for (int display_first = 0; display_first < 2; display_first++) {
+        plug_hub(true); plug_monitor(true, false);
+        for (int i = 0; i < 3; i++) {
+            /* The hub of the report has another vendor ID from its first wake on. */
+            hub.now.idVendor = 0x0b00;
+            check("hub with a monitor, disk mounted", mac_sleep(display_first), DEEP, 0);
+        }
+    }
+    result(1, "a mounted disk beside a monitor stays, and the sleep is deep");
+
+    for (int display_first = 0; display_first < 2; display_first++) {
+        plug_hub(false); plug_monitor(true, false);
+        for (int i = 0; i < 3; i++)
+            check("hub with a monitor, disk not in use", mac_sleep(display_first), DEEP, 0);
+    }
+    result(2, "so do devices that nothing uses");
+
+    plug_hub(true);
+    check("hub without a monitor", mac_sleep(false), DEEP, 0);
+    /* The display driver says nothing about a monitor that isn't there. */
+    T.dp_alt = T.dp_two_lanes = true; D.active_typec_route = NULL;
+    assert(!T.dp_up);
+    check("dock without a display", mac_sleep(true), DEEP, 0);
+    result(3, "a hub without a monitor sleeps deep as before");
+
+    for (int hdmi = 0; hdmi < 2; hdmi++) {
+        plug_hub(true); plug_monitor(hdmi, hdmi);
+        for (int i = 0; i < 2; i++)
+            check(hdmi ? "monitor on the HDMI port's DCP" : "monitor on four lanes",
+                  mac_sleep(i), LIGHT, 0);
+        plug_hub(false); plug_monitor(hdmi, hdmi);
+        check(hdmi ? "the same, disk not in use" : "four lanes, disk not in use",
+              mac_sleep(false), DEEP, 1);
+    }
+    plug_hub(true); plug_monitor(true, false);
+    dcp_typec_route_phy_off(&R);
+    assert(!T.dp_up);
+    plug_monitor(true, true);
+    check("monitor moved to the HDMI port's DCP", mac_sleep(false), LIGHT, 0);
+    result(4, "a link the port can't sleep beside turns the sleep light for a mounted disk");
+
+    for (int display_first = 0; display_first < 2; display_first++) {
+        plug_hub(true); after_prepare = monitor_comes;
+        check("monitor after the prepare", mac_sleep(display_first), DEEP, 0);
+        plug_hub(true); after_prepare = hdmi_monitor_comes;
+        check("monitor on the HDMI port's DCP after the prepare", mac_sleep(display_first), REFUSED, 0);
+        after_prepare = NULL;
+        check("the sleep after that", mac_sleep(display_first), LIGHT, 0);
+    }
+    result(5, "a monitor that comes after the prepare costs no disk");
+
+    plug_hub(true); plug_monitor(true, false); D.crashed = true;
+    check("crashed display processor", mac_sleep(false), REFUSED, 0);
+    check("the sleep after that", mac_sleep(false), LIGHT, 0);
+    plug_hub(false); plug_monitor(true, false); D.crashed = true;
+    check("crashed display processor, disk not in use", mac_sleep(true), REFUSED, 0);
+    check("the sleep after that, disk not in use", mac_sleep(true), DEEP, 1);
+    result(6, "a crashed display processor costs one refused sleep and no disk");
+
+    plug_hub(true); plug_monitor(true, false);
+    hub.now.idVendor = 0x0b00; disk.now_serial = "S5SZ";
+    check("another disk of the same model", mac_sleep(false), DEEP, 1);
+    plug_hub(true); plug_monitor(true, false);
+    disk.descriptor.idVendor = 0x0bda; disk.now.idVendor = 0x0b00;
+    check("another vendor's disk", mac_sleep(false), DEEP, 1);
+    result(7, "a disk that was swapped during the sleep is not taken for the old one");
+
+    plug_hub(true); plug_monitor(true, false);
+    hub.now.idVendor = 0x0b00; hub.now.idProduct = 0x0424;
+    check("another hub", mac_sleep(false), DEEP, 1);
+    plug_hub(true); plug_monitor(true, false);
+    hub.now.idVendor = 0x05e3;
+    check("another vendor's hub", mac_sleep(false), DEEP, 1);
+    plug_hub(true); plug_monitor(true, false);
+    hub.descriptor.idVendor = 0x05e3; hub.now.idVendor = 0x0b00;
+    check("another vendor's hub before the sleep", mac_sleep(false), DEEP, 1);
+    plug_hub(true); plug_monitor(true, false);
+    hub.now.idVendor = 0x0b00; hub.now_config.bConfigurationValue = 2;
+    check("another configuration of the hub", mac_sleep(false), DEEP, 1);
+    result(8, "nor is another hub");
+    return any_failed;
+}
+'''
+
+
+def run(directory, name, program, expected=None):
+    path = directory / (name + ".c")
+    binary = directory / name
+    path.write_text(program)
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                    "-Wno-unused-variable", str(path), "-o", str(binary)], check=True)
+    result = subprocess.run([str(binary)], capture_output=True, text=True)
+    if expected:
+        # The defect must show where it is expected, not break the program elsewhere.
+        assert result.returncode and expected in result.stdout + result.stderr, \
+            name + " negative control passed\n" + result.stdout + result.stderr
+        print("# " + name + ": rejected as expected")
+        return 0
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return result.returncode
+
+
+def main():
+    root = Path(__file__).resolve().parents[5]
+    if not (root / "drivers/phy/apple/t6040-usb2.c").exists():
+        print("# SKIP: requires matching kernel source tree")
+        return 4
+    phy = (root / "drivers/phy/apple/t6040-usb2.c").read_text()
+    glue = (root / "drivers/usb/dwc3/dwc3-apple.c").read_text()
+    states = (root / "drivers/usb/dwc3/dwc3-apple-state.h").read_text()
+    dcp = (root / "drivers/gpu/drm/apple/dcp.c").read_text()
+    fabric = (root / "drivers/gpu/drm/apple/dcp-fabric.c").read_text()
+    hub = (root / "drivers/usb/core/hub.c").read_text()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    program = PREAMBLE + PHY_MOCKS + functions(phy, [
+        "t6040_sleep_back_done", "t6040_usb3_reclaim_locked", "t6040_dp_power_on", "t6040_dp_power_off",
+        "t6040_from_usb2_phy", "t6040_can_sleep_in_place", "apple_t6040_atcphy_can_sleep_in_place",
+        "apple_t6040_atcphy_sleep_prepare", "apple_t6040_atcphy_sleep_enter",
+        "t6040_sleep_release_locked", "apple_t6040_atcphy_sleep_result", "t6040_sleep_wake_usb3",
+        "apple_t6040_atcphy_sleep_power_up", "apple_t6040_atcphy_sleep_recover",
+        "t6040_sleep_keep_failed", "apple_t6040_atcphy_sleep_finish", "t6040_usb2_suspend",
+        "t6040_usb2_resume",
+    ], ["__t6040_can_sleep_in_place", "t6040_sleep_enter_locked",
+        "apple_t6040_atcphy_dp_leaves", "t6040_sleep_enter_after_dp"])
+    program += block(states, "enum dwc3_apple_state {") + GLUE_MOCKS + functions(glue, [
+        "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
+        "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
+        "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
+        "dwc3_apple_sleep_prepare_work", "dwc3_apple_suspend",
+    ])
+    program += DISPLAY_MOCKS
+    program += functions(fabric, ["dcp_typec_route_phy_on", "dcp_typec_route_phy_off",
+                                  "dcp_typec_phy_release"],
+                         ["dcp_typec_phy_leaves", "dcp_typec_phy_tell_leaves"])
+    program += functions(dcp, ["dcp_ext_link_down"])
+    program += USB_MOCKS + "".join(
+        re.findall(r"^#define USB_VENDOR_REALTEK\w*\s+0x[0-9a-f]{4}\n", hub, re.M))
+    program += functions(hub, ["descriptors_changed"],
+                         ["usb_vendor_is_realtek_hub", "usb_device_descriptor_changed"])
+    program += TESTS
+
+    mutants = {
+        # The veto asks whether the PHY could go down now, with the monitor still on.
+        "veto-asks-too-early": ("\treturn __t6040_can_sleep_in_place(tphy, true);\n}\n",
+                                "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
+                                "not ok 1 "),
+        "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "any-device": ("\tif (old->bDeviceClass == USB_CLASS_HUB && ", "\tif (", "not ok 7 "),
+        "any-new-vendor": (" &&\n\t    usb_vendor_is_realtek_hub(new->idVendor))", ")", "not ok 8 "),
+        "any-old-vendor": (" && usb_vendor_is_realtek_hub(old->idVendor) &&", " &&", "not ok 8 "),
+        "phy-stays-up": ("\t\tret = t6040_sleep_enter_after_dp(dev_get_drvdata(dev));", "\t\tret = 0;",
+                         "hw.core_reset && !hw.usb2"),
+        "hdmi-dcp-leaves": ("dcp_ext_relinks(dcp) && !dcp->hdmi_hpd_irq && ", "dcp_ext_relinks(dcp) && ",
+                            "not ok 4 "),
+        "refusal-is-an-error": ("\t\t\ttphy->cio_up, why);\n\t\treturn -EBUSY;",
+                                "\t\t\ttphy->cio_up, why);\n\t\ttphy->sleep_ret = -EBUSY;\n\t\treturn -EBUSY;",
+                                "not ok 5 "),
+        "crashed-link-trusted": ("\tif (ret)\n\t\ttphy->dp_leaves = false;\n", "", "not ok 6 "),
+        "link-stays-announced": ("\ttphy->dp_up = false;\n\ttphy->dp_leaves = false;\n",
+                                 "\ttphy->dp_up = false;\n", "not ok 4 "),
+    }
+    with tempfile.TemporaryDirectory(prefix="t6040-usb-sleep-") as directory:
+        directory = Path(directory)
+        ret = run(directory, "t6040-usb-sleep", program)
+        if ret:
+            return 1
+        for name, (old, new, where) in mutants.items():
+            assert program.count(old) == 1, name
+            run(directory, "negative-" + name, program.replace(old, new), where)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -52,6 +52,8 @@
 #define USB_PRODUCT_USB5534B			0x5534
 #define USB_VENDOR_CYPRESS			0x04b4
 #define USB_PRODUCT_CY7C65632			0x6570
+#define USB_VENDOR_REALTEK			0x0bda
+#define USB_VENDOR_REALTEK_AFTER_RESET		0x0b00
 #define USB_VENDOR_VIA_LABS			0x2109
 #define USB_PRODUCT_VL122			0x2122
 #define USB_VENDOR_TEXAS_INSTRUMENTS		0x0451
@@ -5734,6 +5736,33 @@ hub_power_remaining(struct usb_hub *hub)
 }
 
 
+static bool usb_vendor_is_realtek_hub(__le16 vendor)
+{
+	return vendor == cpu_to_le16(USB_VENDOR_REALTEK) ||
+	       vendor == cpu_to_le16(USB_VENDOR_REALTEK_AFTER_RESET);
+}
+
+/*
+ * The Realtek hubs in a UD-ULTC4K dock answer as 0b00:5423 and 0b00:0423 once
+ * they have been reset after a system sleep, and as 0bda:5423 and 0bda:0423
+ * before that, with everything else as it was. That is still the hub that was
+ * there, and a disk behind it need not go: what sits on its ports is reset and
+ * compared on its own, serial number included. Only a hub that goes from one of
+ * these two vendor IDs to the other is let through. Any other vendor ID that
+ * differs is another device's.
+ */
+VISIBLE_IF_KUNIT bool usb_device_descriptor_changed(const struct usb_device_descriptor *old,
+						    const struct usb_device_descriptor *new)
+{
+	struct usb_device_descriptor same = *old;
+
+	if (old->bDeviceClass == USB_CLASS_HUB && usb_vendor_is_realtek_hub(old->idVendor) &&
+	    usb_vendor_is_realtek_hub(new->idVendor))
+		same.idVendor = new->idVendor;
+	return memcmp(&same, new, sizeof(same));
+}
+EXPORT_SYMBOL_IF_KUNIT(usb_device_descriptor_changed);
+
 static int descriptors_changed(struct usb_device *udev,
 		struct usb_device_descriptor *new_device_descriptor,
 		struct usb_host_bos *old_bos)
@@ -5746,9 +5775,12 @@ static int descriptors_changed(struct usb_device *udev,
 	int		length;
 	char		*buf;
 
-	if (memcmp(&udev->descriptor, new_device_descriptor,
-			sizeof(*new_device_descriptor)) != 0)
+	if (usb_device_descriptor_changed(&udev->descriptor, new_device_descriptor))
 		return 1;
+	if (udev->descriptor.idVendor != new_device_descriptor->idVendor)
+		dev_dbg(&udev->dev, "same hub, its vendor ID is %04x now, was %04x\n",
+			le16_to_cpu(new_device_descriptor->idVendor),
+			le16_to_cpu(udev->descriptor.idVendor));
 
 	if ((old_bos && !udev->bos) || (!old_bos && udev->bos))
 		return 1;

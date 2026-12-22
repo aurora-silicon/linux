@@ -3903,7 +3903,7 @@ bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
 		return false;
 
 	guard(mutex)(&tphy->lock);
-	return t6040_can_sleep_in_place(tphy);
+	return __t6040_can_sleep_in_place(tphy, true);
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
 
@@ -3933,6 +3933,10 @@ int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_prepare);
 
+/*
+ * -EBUSY with nothing touched. sleep_ret stays as it is then: the controller
+ * was not taken into reset, and its resume goes on with the core it left.
+ */
 static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 {
 	bool usb3;
@@ -3948,7 +3952,6 @@ static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 			"USB changed for the sleep (USB3 %d, PIPE %d, DP %d/%d, CIO %d, because:%s): refusing it\n",
 			tphy->usb3_up, tphy->pipe_switched, tphy->dp_alt, tphy->dp_up,
 			tphy->cio_up, why);
-		tphy->sleep_ret = -EBUSY;
 		return -EBUSY;
 	}
 
@@ -4041,10 +4044,8 @@ static int t6040_sleep_enter_after_dp(struct t6040_usb2_phy *tphy)
 	 * goes on. This link didn't leave as announced, a display processor that
 	 * has crashed for one: the host stops for further sleeps beside it.
 	 */
-	if (ret) {
-		tphy->sleep_ret = 0;
+	if (ret)
 		tphy->dp_leaves = false;
-	}
 	return ret;
 }
 
@@ -4296,6 +4297,7 @@ static int t6040_usb2_restore_early(struct device *dev)
 	tphy->pipe_switched = false;
 	tphy->usb3_lent = false;
 	tphy->dp_up = false;
+	tphy->dp_leaves = false;
 	tphy->dp_mode_two_lanes = false;
 	tphy->dp_mode_flip = false;
 	tphy->dp_rate = -1;
