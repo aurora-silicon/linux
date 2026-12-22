@@ -131,8 +131,14 @@ MUTATIONS = {
     'no-recheck-after-wait': ('dcp', '\tif (!dcp_connect_admitted(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {',
                               '\tif (!dcp_connect_session_valid(dcp, session, cable, recovery))\n\t\treturn -ESTALE;\n\tif (dcp->external) {'),
     # The detach leaves the link wait to run out.
-    'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel)\n\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
+    'detach-no-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n'
+                            '\t\t\tcomplete(&dcp->dptxport[0].linkcfg_completion);\n',
                             ''),
+    # The detach ends the link wait of a tunnel only.
+    'detach-no-altmode-link-wake': ('dcp', '\t\tif (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))\n',
+                                    '\t\tif (dcp->dptx_tunnel)\n'),
+    # A DP Alt Mode connect from the reconnect work keeps the short link wait.
+    'altmode-short-link-wait': ('dcp', '\t\ttimeout = DPTX_ALTMODE_CONNECT_TIMEOUT;', '\t\ttimeout = DPTX_CONNECT_TIMEOUT;'),
     # The deferred connect may wake a CRTC turned off.
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
@@ -392,6 +398,9 @@ static void enable_delayed_work(struct delayed_work *w) { enable_work(&w->work);
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 static void *system_freezable_wq;
 static bool delayed_work_pending(struct delayed_work *w) { return w->pending; }
+/* The work this thread runs, as the workqueue tracks it. */
+static struct work_struct *running_work;
+static struct work_struct *current_work(void) { return running_work; }
 static bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long delay)
 {
 	(void)wq; (void)delay; w->pending = true; w->queued++; return false;
@@ -843,7 +852,9 @@ static void run_work(void)
 {
 	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
 	dcp->typec_reconnect_wq.pending = false;
+	running_work = &dcp->typec_reconnect_wq.work;
 	dcp_typec_reconnect_work(&dcp->typec_reconnect_wq.work);
+	running_work = NULL;
 	assert(!dcp->hpd_mutex.held && !dcp->tb_lock.held);
 }
 
@@ -934,6 +945,24 @@ static void connect_cases(void)
 	assert(!dcp->dptxport[0].connected && rpc_seen("release"));
 	assert(!dcp->typec_reconnect_wq.pending && presents_lost == 1);
 	puts("ok connect: revoked during the link wait: the detach does not wait it out");
+
+	/* DP Alt Mode: the work waits longer for the link, and the detach ends that wait too. */
+	setup(&j713_27);
+	dcp->dptx_tunnel = false;
+	dcp_typec_attach_deferred(dcp);
+	link_comes = false;
+	run_work();
+	assert(link_waits == 1 && link_wait_spent == DPTX_ALTMODE_CONNECT_TIMEOUT);
+	assert(!dcp->dptxport[0].connected);
+	setup(&j713_27);
+	dcp->dptx_tunnel = false;
+	dcp_typec_attach_deferred(dcp);
+	link_comes = false;
+	at_link_wait = detach;
+	run_work();
+	assert(link_wait_spent == 0);
+	assert(!dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending);
+	puts("ok connect: DP Alt Mode: a longer link wait in the work, ended at once by the detach");
 
 	/* DPMS off before the work starts, between calls, during the wait. */
 	setup(&j713_27);
@@ -1752,6 +1781,7 @@ def build(tmp, name, sources):
     unit = PRE.replace('/* AFK_TICKET */', TICKET) + define(sources['dcp'], 'DCP_T8132_ORPHAN_WAIT')
     unit += define(sources['dcp'], 'DPTX_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_TUNNEL_CONNECT_TIMEOUT')
+    unit += define(sources['dcp'], 'DPTX_ALTMODE_CONNECT_TIMEOUT')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_DELAY')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_RETRIES')
     unit += define(sources['dcp'], 'DCP_LINKCFG_POLL_MS')
