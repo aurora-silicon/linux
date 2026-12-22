@@ -6063,6 +6063,56 @@ bool aurora_shim_pm_resume_via_firmware(void)
 	return pm_resume_via_firmware();
 }
 
+struct aurora_pm_post {
+	struct notifier_block nb;
+	void (*post_suspend)(void *data);
+	void *data;
+};
+
+/*
+ * PM_POST_SUSPEND, once per system suspend and after user space is thawed. A dark wake leaves the
+ * GPU stopped for the sleep that follows it. When that sleep fails before the PM core reaches the
+ * GPU's .prepare, its .complete does not run either, and only this tells the driver that no
+ * further resume is coming.
+ */
+static int aurora_pm_post_cb(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	struct aurora_pm_post *post = container_of(nb, struct aurora_pm_post, nb);
+
+	if (action == PM_POST_SUSPEND)
+		post->post_suspend(post->data);
+	return NOTIFY_DONE;
+}
+
+void *aurora_shim_pm_post_register(void (*post_suspend)(void *data), void *data);
+void *aurora_shim_pm_post_register(void (*post_suspend)(void *data), void *data)
+{
+	struct aurora_pm_post *post = kzalloc(sizeof(*post), GFP_KERNEL);
+	int ret;
+
+	if (!post)
+		return ERR_PTR(-ENOMEM);
+	post->nb.notifier_call = aurora_pm_post_cb;
+	post->post_suspend = post_suspend;
+	post->data = data;
+	ret = register_pm_notifier(&post->nb);
+	if (ret) {
+		kfree(post);
+		return ERR_PTR(ret);
+	}
+	return post;
+}
+
+/* Returns once no callback runs any more. */
+void aurora_shim_pm_post_unregister(void *ptr);
+void aurora_shim_pm_post_unregister(void *ptr)
+{
+	struct aurora_pm_post *post = ptr;
+
+	unregister_pm_notifier(&post->nb);
+	kfree(post);
+}
+
 bool aurora_shim_pm_dark_wake(void)
 {
 	return pm_dark_wake();
