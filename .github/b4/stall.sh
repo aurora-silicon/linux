@@ -33,6 +33,6 @@ for r in range(4):
         print('   '+'\n   '.join(o),flush=True)
     cmd('cont'); time.sleep(4)
 P
-B="console=ttyAMA0 nokaslr kunit.autorun=0 panic=-1 loglevel=8 b4.suite=apple-rtkit b4.max=5 b4.req=0x1-0x2 b4.rej=0x1-0x2"
+B="console=ttyAMA0 earlycon=pl011,0x9000000 keep_bootcon nokaslr kunit.autorun=0 panic=-1 loglevel=8 b4.suite=apple-rtkit b4.max=5 b4.req=0x1-0x2 b4.rej=0x1-0x2"
 timeout -k 5 150 qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 1536 -nographic -no-reboot -nodefaults -serial "file:$OUT/log" -monitor "tcp:127.0.0.1:7001,server,nowait" -kernel "$IMG" -initrd "$OUT/initrd" -append "$B" &
-sleep 90; python3 "$OUT/bt.py" 7001 "$MAP"; kill %1; tail -3 "$OUT/log"
+sleep 90; python3 "$OUT/bt.py" 7001 "$MAP" | head -20; kill %1; echo "=== log"; grep -nE -m1 -A75 "Unable to handle|Internal error|BUG:|Freeing unused" "$OUT/log"; echo "=== tail"; tail -5 "$OUT/log"
