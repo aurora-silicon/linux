@@ -818,6 +818,15 @@ static void dcpaud_sieve_takes_params_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sieve.rates, snd_pcm_rate_to_rate_bit(48000));
 	KUNIT_EXPECT_EQ(test, sieve.nchans, BIT(2));
 	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S24_LE);
+
+	/* HW_REFINE of another parameter alone leaves the channels open. */
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	snd_interval_any(i);
+	dcpaud_fill_fmt_sieve(params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.nchans, U32_MAX);
+	i->min = 32;
+	dcpaud_fill_fmt_sieve(params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.nchans, 0U);
 }
 
 static void dcpaud_link_format_bounds(struct kunit *test)

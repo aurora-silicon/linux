@@ -356,6 +356,50 @@ static void tas2770_suspend_returns_zero(struct kunit *test)
 	ret = tas2770_codec_suspend(ctx->component);
 	KUNIT_EXPECT_EQ(test, ret, -EIO);
 }
+
+static const struct regmap_config tas2770_test_cached_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = TAS2770_TEST_NREGS - 1,
+	.reg_read = tas2770_test_reg_read,
+	.reg_write = tas2770_test_reg_write,
+	.cache_type = REGCACHE_RBTREE,
+};
+
+/*
+ * After a restore that failed the amp holds its reset gain. The unmute that
+ * ASoC sends all the same must not reach it; the next resume restores it.
+ */
+static void tas2770_failed_restore(struct kunit *test)
+{
+	struct tas2770_test_ctx *ctx = tas2770_test_ctx_alloc(test);
+	struct tas2770_priv *tas2770 = ctx->tas2770;
+	struct regmap *map;
+
+	map = devm_regmap_init(tas2770->dev, NULL, ctx->regs, &tas2770_test_cached_config);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(map));
+	tas2770->regmap = map;
+	ctx->component->regmap = map;
+	KUNIT_ASSERT_EQ(test, regmap_write(map, TAS2770_PLAY_CFG_REG0, 0x02), 0);
+	KUNIT_ASSERT_EQ(test, tas2770_codec_suspend(ctx->component), 0);
+	ctx->regs->val[TAS2770_PLAY_CFG_REG0] = 0x10;
+	ctx->regs->val[TAS2770_PWR_CTRL] = TAS2770_PWR_CTRL_SHUTDOWN;
+
+	ctx->regs->write_err = -EIO;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), -EIO);
+	ctx->regs->write_err = 0;
+
+	tas2770->dac_powered = true;
+	tas2770->unmuted = true;
+	tas2770_update_pwr_ctrl(tas2770);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PWR_CTRL] & TAS2770_PWR_CTRL_MASK,
+			TAS2770_PWR_CTRL_SHUTDOWN);
+
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PLAY_CFG_REG0], 0x02);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PWR_CTRL] & TAS2770_PWR_CTRL_MASK,
+			TAS2770_PWR_CTRL_ACTIVE);
+}
 #endif
 
 static struct kunit_case tas2770_tdm_idle_test_cases[] = {
@@ -369,6 +413,7 @@ static struct kunit_case tas2770_tdm_idle_test_cases[] = {
 	KUNIT_CASE(tas2770_pdm_transmit_returns_zero),
 #ifdef CONFIG_PM
 	KUNIT_CASE(tas2770_suspend_returns_zero),
+	KUNIT_CASE(tas2770_failed_restore),
 #endif
 	{}
 };

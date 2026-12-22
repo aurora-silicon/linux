@@ -1302,8 +1302,18 @@ static const struct drm_encoder_funcs iboot_encoder_funcs = {
 
 static void iboot_atomic_commit_tail(struct drm_atomic_commit *state)
 {
-	drm_atomic_helper_commit_tail_rpm(state);
+	struct drm_device *dev = state->dev;
+
+	/* drm_atomic_helper_commit_tail_rpm() with one step more */
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	/* Once the hardware is done, the next commit may free this state. */
 	dcp_hdcp_iboot_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
 /* Modeset before the plane update, which copies at the new geometry. */
@@ -2008,6 +2018,41 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+static bool iboot_test_hdcp_after_hw_done;
+static unsigned int iboot_test_hdcp_commits;
+
+static void iboot_test_hdcp_commit(struct drm_atomic_commit *state)
+{
+	iboot_test_hdcp_commits++;
+	iboot_test_hdcp_after_hw_done = completion_done(&state->fake_commit->hw_done);
+}
+
+/* The next commit may free the state once this one says the hardware is done. */
+static void iboot_test_hdcp_commit_before_hw_done(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp-order");
+	struct drm_crtc_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct drm_atomic_commit *state;
+
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	init_completion(&commit->hw_done);
+	init_completion(&commit->flip_done);
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(tctx->ib), 0);
+	state = drm_atomic_commit_alloc(&tctx->ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->fake_commit = commit;
+
+	iboot_test_hdcp_commits = 0;
+	kunit_activate_static_stub(test, dcp_hdcp_iboot_commit, iboot_test_hdcp_commit);
+	iboot_atomic_commit_tail(state);
+	KUNIT_EXPECT_EQ(test, iboot_test_hdcp_commits, 1);
+	KUNIT_EXPECT_FALSE(test, iboot_test_hdcp_after_hw_done);
+	KUNIT_EXPECT_TRUE(test, completion_done(&commit->hw_done));
+
+	state->fake_commit = NULL;
+	drm_atomic_commit_put(state);
+}
+
 static void iboot_test_hdcp_atomic_check(struct kunit *test)
 {
 	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp");
@@ -2718,6 +2763,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
+	KUNIT_CASE(iboot_test_hdcp_commit_before_hw_done),
 #endif
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
