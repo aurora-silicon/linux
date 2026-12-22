@@ -2543,7 +2543,7 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 	 */
 	init_completion(&blocker.started);
 	init_completion(&blocker.release);
-	INIT_WORK(&blocker.work, brcmf_msgbuf_kunit_blocker_fn);
+	INIT_WORK_ONSTACK(&blocker.work, brcmf_msgbuf_kunit_blocker_fn);
 	queue_work(msgbuf->txflow_wq, &blocker.work);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&blocker.started,
@@ -2559,6 +2559,7 @@ static void brcmf_msgbuf_detach_stops_queued_txflow_before_free_test(struct kuni
 	schedule_work(&msgbuf->flowring_work);
 
 	brcmf_proto_msgbuf_detach(drvr);
+	destroy_work_on_stack(&blocker.work);
 
 	KUNIT_EXPECT_NULL(test, proto.pd);
 }
