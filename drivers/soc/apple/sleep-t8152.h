@@ -619,10 +619,6 @@ static void t8152_wake(struct apple_sleep *s)
 				t8142_amcc_set(s->amcc[i], s->amcc_saved[i] & 0xffULL);
 	}
 	s->mem_restore_ret = t8142_mem_restore(s, t8142_amcc_order, ARRAY_SIZE(t8142_amcc_order));
-	if (READ_ONCE(sleep_acc_wake) && s->acc_e && s->acc_p) {
-		writel(1, s->acc_e);
-		writel(1, s->acc_p);
-	}
 	sleep_note(s, 0x72);
 
 	if (s->aon_wdt_marked) {
