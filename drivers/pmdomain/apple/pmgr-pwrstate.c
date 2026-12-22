@@ -1113,11 +1113,47 @@ static bool apple_pmgr_t6030_atc3_usb_needs_always_on(struct device_node *node,
 	return parent_consumer;
 }
 
+/*
+ * When Aura Stage 2 already attached to the SEP before Linux booted, the
+ * enclave is live from boot even before apple_sep loads (including in a
+ * hibernation-resume initramfs). Keep every power domain listed on apple,sep
+ * (such as ps_gpio) powered across quiesce/freeze and driver rebind so the
+ * enclave never stops reading its mailbox.
+ */
+static bool apple_pmgr_sep_handoff_domain(struct device_node *node)
+{
+	struct device_node *handoff, *sep, *pd;
+	int count, i;
+	bool match = false;
+
+	handoff = of_find_node_by_path("/chosen/aurora,sep-handoff");
+	if (!handoff)
+		return false;
+	of_node_put(handoff);
+
+	sep = of_find_compatible_node(NULL, NULL, "apple,sep");
+	if (!sep)
+		return false;
+
+	count = of_count_phandle_with_args(sep, "power-domains", "#power-domain-cells");
+	for (i = 0; i < count; i++) {
+		pd = of_parse_phandle(sep, "power-domains", i);
+		if (pd == node)
+			match = true;
+		of_node_put(pd);
+		if (match)
+			break;
+	}
+	of_node_put(sep);
+	return match;
+}
+
 /* Explicit DT policy wins; keep legacy fallbacks for older device trees. */
 static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
 				    const char *name)
 {
 	return of_property_read_bool(node, "apple,always-on") ||
+	       apple_pmgr_sep_handoff_domain(node) ||
 	       (of_device_is_compatible(node, "apple,t8122-pmgr-pwrstate") &&
 		offset == APPLE_PMGR_T8122_PMS_C1PPT &&
 		!strcmp(name, "pms_c1ppt")) ||
