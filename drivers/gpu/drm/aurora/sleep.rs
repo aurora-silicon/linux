@@ -22,6 +22,7 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
 // Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
 pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
 
@@ -44,6 +45,10 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
             flags |= SLEEP_F_FABRIC_BRIDGE;
         } else if spec.is_m5_family() {
             flags |= SLEEP_F_COMMIT_RAISES;
+        }
+        // The PMGR may still gate this GPU on its own: hold it on until its ASC has stopped.
+        if spec.is_sksm_v26b123() {
+            flags |= SLEEP_F_PREPARE_DISABLE_AUTO;
         }
     }
     flags
@@ -75,6 +80,12 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
                 || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
+    } else if spec.is_sksm_v26b123() {
+        // Same firmware protocol on T6041: off there until one has slept with this code.
+        spec.chip_id == 0x6040
+            && spec.hal_gen == 200
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && !spec.has_flag(CHIP_F_DUAL_ASC)
     } else {
         spec.is_m5_family()
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
@@ -141,6 +152,8 @@ pub(crate) enum WakeStep {
 pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
     let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+    let dual = spec.has_flag(CHIP_F_DUAL_ASC);
+    let power_on_done = !spec.is_sksm_v26b123();
 
     run(Raise)?;
     if bridge {
@@ -152,10 +165,17 @@ pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result
     if bridge {
         run(Rings)?;
     }
-    run(Restart(Asc::Gfx1))?;
+    if dual {
+        run(Restart(Asc::Gfx1))?;
+    }
     run(Restart(Asc::Gfx))?;
-    run(PowerOnDone(Asc::Gfx))?;
-    run(PowerOnDone(Asc::Gfx1))
+    if power_on_done {
+        run(PowerOnDone(Asc::Gfx))?;
+        if dual {
+            run(PowerOnDone(Asc::Gfx1))?;
+        }
+    }
+    Ok(())
 }
 
 const FABRIC_BASE: usize = 0x0100_0000;
