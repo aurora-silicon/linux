@@ -77,8 +77,14 @@ static int tas2770_codec_suspend(struct snd_soc_component *component)
 	ret = snd_soc_component_update_bits(component, TAS2770_PWR_CTRL,
 					    TAS2770_PWR_CTRL_MASK,
 					    TAS2770_PWR_CTRL_SHUTDOWN);
+	/*
+	 * The system sleeps even so. Go on, and mark the cache dirty: the amp
+	 * may lose its registers all the same, and the resume must see that.
+	 */
 	if (ret < 0)
-		return ret;
+		dev_err(tas2770->dev, "software shutdown before a sleep failed: %d\n", ret);
+	else
+		ret = 0;
 
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
@@ -91,7 +97,7 @@ static int tas2770_codec_suspend(struct snd_soc_component *component)
 
 	usleep_range(6000, 7000);
 
-	return 0;
+	return ret;
 }
 
 static int tas2770_codec_resume(struct snd_soc_component *component)
@@ -103,6 +109,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 
 	if (ret) {
 		dev_err(tas2770->dev, "Failed to enable regulator\n");
+		WRITE_ONCE(tas2770->restore_failed, true);
 		return ret;
 	}
 
@@ -115,6 +122,9 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 	regcache_cache_only(tas2770->regmap, false);
 
 	ret = regcache_sync(tas2770->regmap);
+	if (ret >= 0)
+		ret = tas2770_update_pwr_ctrl(tas2770);
+	WRITE_ONCE(tas2770->restore_failed, ret < 0);
 	if (ret < 0) {
 		/*
 		 * The amp has its reset defaults (gain, sense slots) where the
@@ -126,10 +136,9 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 			gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 		regcache_cache_only(tas2770->regmap, true);
 		regcache_mark_dirty(tas2770->regmap);
-		return ret;
 	}
 
-	return tas2770_update_pwr_ctrl(tas2770);
+	return ret;
 }
 #else
 #define tas2770_codec_suspend NULL
@@ -621,7 +630,22 @@ static int tas2770_set_dai_tdm_idle(struct snd_soc_dai *dai,
 	return 0;
 }
 
+static int tas2770_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(dai->component);
+
+	return READ_ONCE(tas2770->restore_failed) ? -EIO : 0;
+}
+
+/* A stream that was open during a sleep comes here, and not to startup. */
+static int tas2770_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	return tas2770_startup(substream, dai);
+}
+
 static const struct snd_soc_dai_ops tas2770_dai_ops = {
+	.startup = tas2770_startup,
+	.prepare = tas2770_prepare,
 	.mute_stream = tas2770_mute,
 	.hw_params  = tas2770_hw_params,
 	.set_fmt    = tas2770_set_fmt,
