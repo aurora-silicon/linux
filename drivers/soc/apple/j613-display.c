@@ -54,10 +54,20 @@ static void j613_display_timeout(struct work_struct *work)
 
 static DECLARE_DELAYED_WORK(j613_display_timeout_work, j613_display_timeout);
 
+static bool t8122_display_mux_arbitration(void)
+{
+	struct device_node *dcp = of_find_node_by_path("dcp");
+	bool enabled = dcp && of_device_is_compatible(dcp, "apple,t8122-dcp") &&
+		       of_property_present(dcp, "apple,display-mux-arbitration");
+
+	of_node_put(dcp);
+	return enabled;
+}
+
 /* Held through the changeset: a late module must not reopen fallback routes. */
 bool apple_j613_display_begin(void)
 {
-	if (!of_machine_is_compatible("apple,j613"))
+	if (!t8122_display_mux_arbitration())
 		return true;
 
 	mutex_lock(&j613_display_lock);
@@ -71,7 +81,7 @@ EXPORT_SYMBOL_GPL(apple_j613_display_begin);
 
 void apple_j613_display_end(int ret)
 {
-	if (!of_machine_is_compatible("apple,j613"))
+	if (!t8122_display_mux_arbitration())
 		return;
 
 	j613_display_state = ret ? J613_DISPLAY_FALLBACK : J613_DISPLAY_HANDOFF;
@@ -81,7 +91,7 @@ EXPORT_SYMBOL_GPL(apple_j613_display_end);
 
 void apple_j613_display_fail(void)
 {
-	if (!of_machine_is_compatible("apple,j613"))
+	if (!t8122_display_mux_arbitration())
 		return;
 
 	mutex_lock(&j613_display_lock);
@@ -92,16 +102,10 @@ EXPORT_SYMBOL_GPL(apple_j613_display_fail);
 
 bool apple_j613_display_pending(struct device *dev)
 {
-	struct device_node *dcp;
 	bool pending;
 	unsigned int i;
 
-	if (!of_machine_is_compatible("apple,j613"))
-		return false;
-	dcp = of_find_node_by_path("dcp");
-	pending = dcp && of_property_present(dcp, "apple,j613-25g83-profile");
-	of_node_put(dcp);
-	if (!pending)
+	if (!t8122_display_mux_arbitration())
 		return false;
 
 	mutex_lock(&j613_display_lock);
@@ -137,7 +141,7 @@ bool apple_j613_display_skip(const struct fwnode_handle *node, bool missing)
 	struct fwnode_handle *parent;
 	bool fallback, skip = false;
 
-	if (!of_machine_is_compatible("apple,j613"))
+	if (!t8122_display_mux_arbitration())
 		return false;
 	mutex_lock(&j613_display_lock);
 	fallback = j613_display_state == J613_DISPLAY_FALLBACK ||
@@ -148,7 +152,7 @@ bool apple_j613_display_skip(const struct fwnode_handle *node, bool missing)
 
 	dcp = of_find_node_by_path("dcp");
 	if (!dcp || !of_device_is_compatible(dcp, "apple,t8122-dcp") ||
-	    !of_property_present(dcp, "apple,j613-25g83-profile")) {
+	    !of_property_present(dcp, "apple,display-mux-arbitration")) {
 		of_node_put(dcp);
 		return false;
 	}
