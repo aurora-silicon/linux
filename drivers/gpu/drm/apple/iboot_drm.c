@@ -785,6 +785,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 iboot_has_usable_modes(ib) && !ib->hdmi_link_needs_recovery :
 			 !!ib->nr_tmodes) ?
 			connector_status_connected : connector_status_disconnected;
+
+	/*
+	 * A reconnect between polls can replace the mode lists and EDID
+	 * without a status transition. Have the HPD helper notify clients
+	 * so get_modes can publish the new sink data.
+	 */
+	if (link_changed && status == connector_status_connected &&
+	    connector->status == connector_status_connected)
+		connector->epoch_counter++;
 out:
 	mutex_unlock(&ib->lock);
 	if (link_changed)
@@ -2100,6 +2109,7 @@ out:
 struct iboot_hdmi_test_state {
 	unsigned int hpd_reads;
 	bool hpd_pulse;
+	bool edid_available;
 	int hpd_gpio_val;
 	int wait_hpd_ret;
 	int get_modes_ret;
@@ -2222,7 +2232,17 @@ static int iboot_hdmi_stub_audio_idle(struct apple_dcp *dcp)
 	return st->audio_idle_ret;
 }
 
-static void iboot_hdmi_stub_update_edid(struct dcp_iboot *ib) { }
+static void iboot_hdmi_stub_update_edid(struct dcp_iboot *ib)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+	u8 raw[EDID_LENGTH];
+
+	if (st->edid_available) {
+		iboot_test_build_valid_edid(raw, 0x22);
+		drm_edid_free(ib->edid);
+		ib->edid = drm_edid_alloc(raw, sizeof(raw));
+	}
+}
 static void iboot_hdmi_stub_cec_poll(struct apple_dcp *dcp) { }
 static void iboot_hdmi_stub_hdcp_changed(struct apple_dcp *dcp) { }
 static void iboot_hdmi_stub_av_disconnect(struct apple_dcp *dcp) { }
@@ -2355,6 +2375,52 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
 				   iboot_hdmi_stub_rtkit_return);
 	return tctx;
+}
+
+static void iboot_test_connected_reprobe(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx;
+	struct dcp_iboot *ib;
+	struct drm_connector *conn;
+	u64 epoch;
+
+	ctx = iboot_hdmi_test_setup(test, "iboot-reprobe", &st);
+	ib = ctx->ib;
+	KUNIT_ASSERT_EQ(test, drmm_mode_config_init(&ib->drm), 0);
+	conn = &ib->connector;
+	conn->funcs = &iboot_connector_funcs;
+	drm_connector_helper_add(conn, &iboot_connector_helper);
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	st->hpd_gpio_val = 1;
+
+	/* A normal plug already advances the epoch in the DRM helper. */
+	conn->status = connector_status_disconnected;
+	epoch = conn->epoch_counter;
+	conn->status = drm_helper_probe_detect(conn, NULL, false);
+	KUNIT_ASSERT_EQ(test, conn->status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, conn->epoch_counter, epoch + 1);
+	KUNIT_EXPECT_NULL(test, ib->edid);
+
+	/* A reconnect can supply a new EDID without a visible disconnect. */
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->disp.hpd_bounced = true;
+	st->edid_available = true;
+	epoch = conn->epoch_counter;
+	KUNIT_EXPECT_EQ(test, drm_helper_probe_detect(conn, NULL, false),
+			connector_status_connected);
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, st->get_modes_calls, 2U);
+	KUNIT_EXPECT_EQ(test, conn->epoch_counter, epoch + 1);
+
+	/* A steady poll must not send another notification. */
+	epoch = conn->epoch_counter;
+	KUNIT_EXPECT_EQ(test, drm_helper_probe_detect(conn, NULL, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->get_modes_calls, 2U);
+	KUNIT_EXPECT_EQ(test, conn->epoch_counter, epoch);
 }
 
 static void iboot_test_hdmi_shared_sample(struct kunit *test)
@@ -2786,6 +2852,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
 #endif
+	KUNIT_CASE(iboot_test_connected_reprobe),
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
