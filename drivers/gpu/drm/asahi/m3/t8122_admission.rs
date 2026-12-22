@@ -69,11 +69,11 @@ pub(crate) fn loaded_profile(
     use kernel::{c_str, prelude::*};
     let node = pdev.as_ref().of_node().ok_or(ENODEV)?;
     let compat: KVec<u32> = node.get_property(c_str!("apple,firmware-compat"))?;
-    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    #[cfg(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26))]
     let t8122_gpu = node
         .get_property::<KVec<u8>>(c_str!("compatible"))
         .is_ok_and(|list| list.split(|b| *b == 0).any(|s| s == b"apple,agx-t8122"));
-    #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
+    #[cfg(not(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26)))]
     let t8122_gpu = false;
     profile_for(&compat, t8122_gpu).ok_or(ENODEV)
 }

@@ -32,6 +32,7 @@
 #define ISP_CAPTURE_META_SIZE_T8140 0x29fc0
 
 /* used to limit the user space buffers to the buffer_pool_config */
+#define ISP_MIN_FRAMES 2
 #define ISP_MAX_BUFFERS 16
 #define ISP_MAX_SENSOR_CONFIGS 64
 #define ISP_SENSOR_CONFIG_SIZE 0x120
@@ -305,8 +306,11 @@ struct apple_isp_hw {
 	 */
 	unsigned int fw_idle_ms;
 
-	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	/* Expose Desk View (1920x1440 NV12, config 6) as a second video device. */
 	bool desk_view;
+
+	/* Firmware has BesProc tile GDC hardware for Desk View dewarping. */
+	bool tile_gdc;
 
 	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
 	bool fps60;
@@ -598,6 +602,7 @@ struct apple_isp {
 	bool ane_failed;
 	/* Face detection was enabled for this stream and starts with it. */
 	bool face_detection;
+	bool mlvnr_enabled;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;
@@ -621,6 +626,10 @@ struct apple_isp {
 	struct list_head bufs_pending;
 	struct list_head bufs_submitted;
 	struct list_head bufs_returned;
+	/* Driver-owned NV12 targets, separate from the vb2 lists. */
+	struct isp_surf *discard[ISP_MIN_FRAMES];
+	struct list_head recycle;
+	struct work_struct refill_work;
 	u64 buffer_tag;
 	unsigned long meta_returned;
 	/*

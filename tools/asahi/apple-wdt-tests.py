@@ -502,6 +502,7 @@ static void *devm_kzalloc(struct device *dev, size_t size, int gfp)
 	mock_devm_alloc = calloc(1, size);
 	return mock_devm_alloc;
 }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 
 static void __iomem *devm_platform_ioremap_resource(struct platform_device *pdev,
 						    unsigned int index)

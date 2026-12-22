@@ -106,7 +106,7 @@ pub(crate) struct AuroraPlatformDriver;
 
 pub(crate) struct AuroraPlatformData<'bound> {
     _drm_dev: ARef<AuroraDrmDevice>,
-    reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
+    reg: Option<Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
     _cooling: Option<CoolingGuard>,
@@ -469,26 +469,48 @@ impl platform::Driver for AuroraPlatformDriver {
             if unsafe { bindings::pm_hibernate_resume_pending() } {
                 return Err(EPROBE_DEFER);
             }
-            let spec = if chip_id == 0x8142 {
-                chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
-            } else {
-                base_spec
-            };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
             #[inline(never)]
-            fn select_and_validate_fw(
-                dev: &kernel::device::Device,
-                raw_dev: *mut bindings::device,
-                mut spec: &'static chip::ChipSpec,
-            ) -> Result<&'static chip::ChipSpec> {
-                if let Some(fw_ver) = crate::abi::read_os_fw_version(raw_dev) {
-                    spec = chip::select_sksm_for_fw(spec, fw_ver);
-                    let prof = crate::abi::select_profile(spec, raw_dev);
-                    if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+            fn select_t8142_spec(dev: &kernel::device::Device) -> Result<&'static chip::ChipSpec> {
+                let opp_count = dev
+                    .of_node()
+                    .and_then(|n| n.parse_phandle(c"operating-points-v2", 0))
+                    .map(|tbl| tbl.children().count());
+                opp_count
+                    .and_then(chip::select_t8142_for_opp_count)
+                    .ok_or_else(|| {
                         dev_err!(
                             dev,
-                            "Aurora GPU: {} runs only {}.{}.{} (26B123) GPU firmware, but macOS {}.{}.{} firmware is booted; not starting the GPU\n",
+                            "Aurora GPU: no T8142 configuration matches operating-points-v2 table ({:?} entries)\n",
+                            opp_count,
+                        );
+                        ENODEV
+                    })
+            }
+            let spec = if chip_id == 0x8142 {
+                if crate::fw_compat::needs_m5_backend(dev) {
+                    return Err(ENODEV);
+                }
+                select_t8142_spec(dev)?
+            } else {
+                base_spec
+            };
+            #[inline(never)]
+            fn select_and_validate_fw(
+                dev: &kernel::device::Device,
+                mut spec: &'static chip::ChipSpec,
+            ) -> Result<(&'static chip::ChipSpec, &'static crate::abi::AbiProfile)> {
+                let version = crate::fw_compat::read_os_fw_version(dev);
+                if let Some(ver) = version {
+                    spec = chip::select_sksm_for_fw(spec, ver);
+                }
+                let prof = crate::abi::select_profile(spec, version);
+                if let Some(fw_ver) = version {
+                    if crate::abi::firmware_predates_profile(spec, prof, fw_ver) {
+                        dev_info!(
+                            dev,
+                            "Aurora GPU: {} needs firmware >= {}.{}.{}, booted {}.{}.{}\n",
                             spec.name,
                             prof.major,
                             prof.minor,
@@ -500,10 +522,13 @@ impl platform::Driver for AuroraPlatformDriver {
                         return Err(ENODEV);
                     }
                 }
-                crate::abi::validate_device_handoff(spec, raw_dev)?;
-                Ok(spec)
+                crate::abi::validate_device_handoff(spec, dev)?;
+                Ok((spec, prof))
             }
-            let spec = select_and_validate_fw(dev, raw_dev, spec)?;
+            let (spec, profile) = select_and_validate_fw(dev, spec)?;
+            if let Some(display) = spec.classic.and_then(|layout| layout.display_compatible) {
+                crate::shim::display_prepare(raw_dev, display.as_ptr())?;
+            }
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -759,14 +784,10 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
             dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let mut limits = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
-            if spec.private_heap() {
-                limits = limits.with_private_heap(topo.total_system_ram);
-            }
-            let ledger = Arc::new(limits, GFP_KERNEL)?;
+            let ledger = Arc::new(topo.memory_ledger(spec), GFP_KERNEL)?;
             let fw = Firmware::boot(
                 raw_dev,
-                raw_pdev,
+                profile,
                 spec,
                 &topo,
                 &opp,
@@ -806,7 +827,7 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 5: Register DRM device */
             let reg_ledger = ledger.clone();
-            let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {
+            let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
@@ -827,7 +848,8 @@ impl platform::Driver for AuroraPlatformDriver {
                     _marker: core::marker::PhantomData,
                 });
                 // SAFETY: `reg` is stored in `AuroraPlatformData<'bound>` and dropped on unbind.
-                let reg = unsafe { drm::Registration::new(dev, drm_unreg, reg_init, 0) }?;
+                let reg = unsafe { drm::Registration::new(dev, drm_unreg, reg_init) };
+                let reg = KBox::pin_init(reg, GFP_KERNEL)?;
                 Ok((drm_aref, reg))
             })() {
                 Ok(pair) => pair,

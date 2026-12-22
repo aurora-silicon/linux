@@ -16,7 +16,9 @@ def reply_bounds(root):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint16_t u16;
+typedef uint64_t u64;
 typedef uint64_t __le64;
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define READ_ONCE(x) (x)
 #undef static_assert
@@ -66,6 +68,7 @@ static int afk_service_call(struct apple_epic_service *srv,u16 group,u32 cmd,
 }
 '''
     return prefix + block(source, 'static int av_audiosrv_call(') + '\n' + block(
+        source, 'static int av_osobject_transport_call(') + '\n' + block(
         source, 'static int\ndcp_audiosrv_osobject_call(') + r'''
 int main(void)
 {

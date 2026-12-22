@@ -980,8 +980,6 @@ struct atcphy_cio_sleep {
  * @usb2_repeater: Optional external eUSB2 to USB 2.0 repeater
  * @phy_provider: PHY provider instance
  * @rcdev: Reset controller device
- * @sw: Type-C switch instance
- * @mux: Type-C mux instance
  * @lock: Mutex for synchronizing register access across PHY, Type-C switch/mux and reset controller
  */
 struct apple_atcphy {
@@ -2629,7 +2627,7 @@ static int j700_pma_idle(struct apple_atcphy *atcphy, unsigned int lane)
 
 static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
 
-#include "atc-j700-dp.h"
+#include "atc-t8140-dp.h"
 
 static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
@@ -9611,7 +9609,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	bool followed;
 	int ret;
 
-	atcphy = devm_kzalloc(&pdev->dev, sizeof(*atcphy), GFP_KERNEL);
+	atcphy = devm_kzalloc_obj(&pdev->dev, *atcphy);
 	if (!atcphy)
 		return -ENOMEM;
 

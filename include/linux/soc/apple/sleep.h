@@ -160,6 +160,8 @@ bool apple_sleep_smc_defer_notice(void);
 bool apple_sleep_smc_gen1_keys(void);
 /* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
 unsigned int apple_sleep_smc_settle_ms(void);
+/* What the SMC's sleep messages make this sleep's entry wait before its commit */
+unsigned int apple_sleep_smc_entry_ms(void);
 /* The enclave's power word sets DEV_DISABLE once it is down, and only that counts */
 bool apple_sleep_sep_dev_disable(void);
 int apple_sleep_smc_register_saved(struct device *dev,
@@ -497,6 +499,7 @@ static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) 
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
 static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
+static inline unsigned int apple_sleep_smc_entry_ms(void) { return 0; }
 static inline bool apple_sleep_sep_dev_disable(void) { return false; }
 static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }

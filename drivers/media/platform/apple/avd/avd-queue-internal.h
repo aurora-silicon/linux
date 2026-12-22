@@ -88,9 +88,13 @@ static inline bool avd_inbox_full(unsigned int producer, unsigned int consumer)
 }
 
 #ifdef __KERNEL__
+struct avd_apple_reply;
+struct avd_dev;
 struct device;
 struct dma_buf;
 
+bool avd_apple_complete_reply(struct avd_dev *avd,
+			      const struct avd_apple_reply *reply);
 unsigned int avd_frame_collect_dst_dbufs(struct avd_frame *f,
 					 struct dma_buf **dbufs);
 struct dma_fence *avd_create_dst_fence(struct device *dev,

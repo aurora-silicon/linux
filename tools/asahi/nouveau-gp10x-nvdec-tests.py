@@ -204,6 +204,9 @@ enum nvkm_subdev_type {
 	NVKM_ENGINE_GR = 1,
 	NVKM_ENGINE_CE = 2,
 	NVKM_ENGINE_NVDEC = 3,
+	NVKM_ENGINE_MSPDEC = 4,
+	NVKM_ENGINE_MSPPP = 5,
+	NVKM_ENGINE_MSVLD = 6,
 };
 
 enum nvkm_acr_lsf_id {
@@ -894,6 +897,20 @@ static void test_nvdec_cclass_and_ectx_priv(void)
 	assert(gk104_ectx_ctor(&engn_nvdec, &vctx) == 0);
 	assert(g_vmm_map_calls == 1);
 	assert(g_vmm_map_priv == 0);
+
+	/* So are the contexts of the older video engines */
+	static const enum nvkm_subdev_type video[] = {
+		NVKM_ENGINE_MSPDEC, NVKM_ENGINE_MSPPP, NVKM_ENGINE_MSVLD,
+	};
+	for (unsigned int i = 0; i < sizeof(video) / sizeof(video[0]); i++) {
+		struct nvkm_engine eng_video = { .subdev = { .device = &dev, .type = video[i] } };
+		struct nvkm_engn engn_video = { .engine = &eng_video };
+
+		reset_mocks();
+		assert(gk104_ectx_ctor(&engn_video, &vctx) == 0);
+		assert(g_vmm_map_calls == 1);
+		assert(g_vmm_map_priv == 0);
+	}
 
 	/* GR engine context remains privileged */
 	struct nvkm_engn engn_gr = { .engine = &eng_gr };

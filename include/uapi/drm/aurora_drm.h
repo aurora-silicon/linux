@@ -119,6 +119,18 @@ enum drm_aurora_cap_flags {
  * and QUEUE_CREATE accepts render_scs_layout. Only reported with
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
  *
+ * DRM_AURORA_FEAT_RAY_QUERY_RESOURCES: HAL300 firmware on a GPU with Gen1 ray
+ * query registers (A18 Pro on 27.2): compute and render packets run Gen1 ray
+ * queries whose scratch the kernel sizes from the packet's own program list, as
+ * stock's DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES. DRM_AURORA_PKT_RENDER packets
+ * accept the two-entry DRM_AURORA_SUB_RAY_QUERY sub-block of
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY beside a DRM_AURORA_SUB_RESOURCES or
+ * DRM_AURORA_SUB_RENDER_PROGRAMS_V2 one. QUEUE_CREATE takes no reservation:
+ * render_scs_layout must be zero. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, DRM_AURORA_FEAT_COMPUTE_RESOURCES and
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
+ *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
  * thread-invariant spill reservation in word 1.
@@ -166,7 +178,7 @@ enum drm_aurora_cap_flags {
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
  *
- * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G15/G16 render packets accept ZLS_CTRL
  * bit 0 for single-sample depth loads and/or stores with no colour or stencil
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
  * colour output; userspace must exclude logical colour attachments and shader
@@ -215,6 +227,15 @@ enum drm_aurora_feat_compat_flags {
 	 * with EOPNOTSUPP.
 	 */
 	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH		= 1ULL << 25,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets carrying both
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES and Gen2 ray-query SCS storage
+	 * are planned and encoded natively on HAL400 compute queues. Without
+	 * this bit, such packets are refused with EINVAL.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
+	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
+	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 };
 
 enum drm_aurora_sched_tier {
@@ -354,6 +375,11 @@ enum drm_aurora_sync_type {
 	DRM_AURORA_SYNC_TIMELINE_CUMULATIVE	= 2,
 };
 
+/*
+ * An in-sync names work that was already submitted: a syncobj without a fence,
+ * or a timeline point beyond the last one submitted, is refused with EINVAL.
+ * Point 0 of a timeline is always reached and waits for nothing.
+ */
 struct drm_aurora_sync {
 	__u32 sync_type;		/* enum drm_aurora_sync_type */
 	__u32 handle;			/* drm_syncobj handle */
@@ -858,10 +884,14 @@ struct drm_aurora_attachment {
  * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
  * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
  * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
- * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
- * packet only. An all-zero entry runs no ray queries. Malformed values are
- * refused with EINVAL; the sub-block on any other packet type or device is
- * refused with EOPNOTSUPP.
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY or DRM_AURORA_FEAT_RAY_QUERY_RESOURCES. At
+ * most one per packet; it describes that packet only. An all-zero entry runs no
+ * ray queries. Malformed values are refused with EINVAL; the sub-block on any
+ * other packet type or device is refused with EOPNOTSUPP.
+ *
+ * With DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, scratch on a packet without a
+ * program list is refused with EINVAL, as are a nonzero auxiliary and a
+ * scs_layout with cliques but neither user nor driver bytes.
  */
 
 /**
@@ -877,7 +907,8 @@ struct drm_aurora_ray_query {
 	__u64 scs_layout;
 	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
 	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
-	 * Zero otherwise. */
+	 * Zero otherwise, and with DRM_AURORA_FEAT_RAY_QUERY_RESOURCES.
+	 */
 	__u32 auxiliary;
 	__u32 pad;			/* MBZ */
 	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */

@@ -3605,7 +3605,42 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+static void apple_sleep_test_restore_flag(void *flag)
+{
+	WRITE_ONCE(*(bool *)flag, false);
+}
+
+/* An s2idle starts without the last sleep's cut and takes its own deep request with it. */
+static void apple_sleep_test_s2idle_state(struct kunit *test)
+{
+	static const struct platform_s2idle_ops *const tables[] = {
+		&apple_sleep_s2idle_ops, &apple_sleep_s2idle_state_ops,
+	};
+	int i;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_flag,
+							&sleep_debug_link_cut), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_restore_flag,
+							&sleep_deep_requested), 0);
+
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		KUNIT_ASSERT_NOT_NULL(test, tables[i]->begin);
+		KUNIT_ASSERT_NOT_NULL(test, tables[i]->end);
+
+		WRITE_ONCE(sleep_debug_link_cut, true);
+		apple_sleep_lid_at_wake(true);
+		KUNIT_EXPECT_EQ(test, tables[i]->begin(), 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(sleep_debug_link_cut));
+		KUNIT_EXPECT_EQ(test, apple_sleep_lid_closed_at_wake(), -ENODATA);
+
+		WRITE_ONCE(sleep_deep_requested, true);
+		tables[i]->end();
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(sleep_deep_requested));
+	}
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),

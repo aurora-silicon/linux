@@ -407,13 +407,15 @@ impl PsdBlock {
     fn map(pdev: &platform::Device<Core<'_>>, service: regs::T8152PsdService) -> Result<Self> {
         let name = psd_resource_name(service);
         let resource = pdev.resource_by_name(name).ok_or(ENODEV)?;
-        if resource.start() != service.physical_base() || resource.size() != PSD_BLOCK_SIZE {
+        if resource.start() != service.physical_base()
+            || resource.size().into_raw() != PSD_BLOCK_SIZE
+        {
             dev_err!(
                 pdev.as_ref(),
                 "G18_PSD service {} resource {:#x}+{:#x} is not {:#x}+{:#x}\n",
                 service.service_id(),
                 resource.start(),
-                resource.size(),
+                resource.size().into_raw(),
                 service.physical_base(),
                 PSD_BLOCK_SIZE
             );
@@ -2278,15 +2280,15 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
     let mut data = [(0u64, 0u64); 2];
     for role in G18Role::ALL {
         let region = node.reserved_mem_region_to_resource_byname(role.data_region_name())?;
-        if region.size() != role.data_size() || region.start() & (crate::pgtable::UAT_PGMSK as u64) != 0 {
+        if region.size().into_raw() != role.data_size() || region.start() & (crate::pgtable::UAT_PGMSK as u64) != 0 {
             return Err(EINVAL);
         }
-        data[role.index()] = (region.start(), region.size());
+        data[role.index()] = (region.start(), region.size().into_raw());
     }
     let mut shared_ro = [(0u64, 0u64); 2];
     for role in G18Role::ALL {
         if let Ok(region) = node.reserved_mem_region_to_resource_byname(role.shared_ro_region_name()) {
-            shared_ro[role.index()] = (region.start(), region.size());
+            shared_ro[role.index()] = (region.start(), region.size().into_raw());
         }
     }
 
