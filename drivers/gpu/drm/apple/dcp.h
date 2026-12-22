@@ -100,6 +100,8 @@ bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
 u32 dcp_peer_id_v27(const struct apple_dcp *dcp);
+int dcp_peer_sleep_stop_v27(struct apple_dcp *dcp);
+void dcp_peer_sleep_end_v27(struct apple_dcp *dcp, bool down);
 bool dcp_peer_recall_v27(struct apple_dcp *peer);
 void dcp_peer_taken_v27(struct apple_dcp *peer, bool routed);
 void dcp_peer_freed_v27(struct apple_dcp *peer);

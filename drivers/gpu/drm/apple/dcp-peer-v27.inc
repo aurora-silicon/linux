@@ -141,8 +141,8 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 
 			dcp_peer_idle_put_locked(wake[i]);
 			if (ret && owner) {
+				/* Not lent again: its idle state refuses it from now on. */
 				owner->peer_recalled = owner->peer_limited = true;
-				owner->peer_granted = false;
 				dcp_peer_release_locked(owner);
 			}
 		}
@@ -617,6 +617,13 @@ static bool dcp_peer_lend_again_locked(struct apple_dcp *dcp)
 /* Half the time dptxport_set_hpd() gives the firmware: hints can come during it. */
 #define DCP_PEER_START_MS	500
 
+/* Stopped for a deep sleep and not back yet, as opposed to idle. */
+static bool dcp_peer_restarting(struct apple_dcp *p)
+{
+	return READ_ONCE(p->s2r_fw_down) &&
+	       READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_ON;
+}
+
 /* Whether the free engine that could be @dcp's peer is still starting. */
 static bool dcp_peer_starting(struct apple_dcp *dcp)
 {
@@ -630,8 +637,10 @@ static bool dcp_peer_starting(struct apple_dcp *dcp)
 
 		if (p && p->hw.v27_peer_role == DCP_PEER_SHARED &&
 		    dcp_peer_index_allowed(dcp_peer_id_v27(dcp), dcp_peer_id_v27(p)) &&
-		    !p->crashed && !p->peer_unbinding && dcp_peer_outputs_free(dcp, p) &&
-		    (!READ_ONCE(p->active) || !dptx_service_available(&p->dptxport[0])))
+		    (!p->crashed || dcp_peer_restarting(p)) &&
+		    !p->peer_unbinding && dcp_peer_outputs_free(dcp, p) &&
+		    (dcp_peer_restarting(p) || !READ_ONCE(p->active) ||
+		     !dptx_service_available(&p->dptxport[0])))
 			return true;
 	}
 	return false;

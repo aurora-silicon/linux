@@ -21684,13 +21684,29 @@ static int dcp_t6041_ext_idle_prepare_one(struct device *dev, void *data)
 	return dcp_ext_idle_suspend(dcp);
 }
 
+static int dcp_t6041_pair_stop_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	return dcp ? dcp_peer_sleep_stop_v27(dcp) : 0;
+}
+
+static int dcp_t6041_pair_end_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (dcp)
+		dcp_peer_sleep_end_v27(dcp, *(bool *)data);
+	return 0;
+}
+
 /* Each step once per sleep. */
 static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
-	bool external = true;
+	bool external = true, down;
 	unsigned int i;
-	int ret;
+	int ret, pairs;
 
 	if (!host)
 		return -ENODEV;
@@ -21738,11 +21754,18 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 		if (ret)
 			return ret;
 	}
-	dcp_t6041_boot_ps_io(host, false);
-	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
-				     dcp_t6041_stop_one);
-	if (ret)
-		return ret;
+	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+				     dcp_t6041_pair_stop_one);
+	if (!ret) {
+		dcp_t6041_boot_ps_io(host, false);
+		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
+					     dcp_t6041_stop_one);
+	}
+	down = !ret;
+	pairs = driver_for_each_device(&apple_platform_driver.driver, NULL, &down,
+				       dcp_t6041_pair_end_one);
+	if (ret || pairs)
+		return ret ?: pairs;
 	{
 		bool internal_down;
 

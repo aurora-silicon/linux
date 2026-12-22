@@ -1012,6 +1012,8 @@ struct apple_dcp {
 	bool pair_failed;
 	bool peer_dark;
 	u8 peer_failures;
+	/* The pair was stopped for a deep sleep that has not come yet. */
+	bool peer_slept;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */

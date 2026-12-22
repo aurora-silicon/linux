@@ -602,6 +602,8 @@ static void dcp_peer_fixture_exit(struct kunit *test)
 	dcp_test_release_retained_session(f->peer->dev);
 }
 
+static void dcp_peer_test_hotplug(struct work_struct *work) { }
+
 static unsigned int dcp_peer_test_returns;
 
 static void dcp_peer_test_returned(struct apple_dcp *dcp)
@@ -953,6 +955,47 @@ static void dcp_peer_shared_t604x_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->peer->peer_idle_users, 0);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
 	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+	/* As dcp_ext_idle_wake_locked() leaves it. The next hotplug changes nothing. */
+	WRITE_ONCE(f->peer->ext_idle_state, DCP_EXT_IDLE_FAILED);
+	dcp_peer_limit_update_v27(drm);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+}
+
+/* A deep sleep: the pair stops before either engine, and is not kept over it. */
+static void dcp_peer_shared_sleep_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_pair(test);
+	unsigned int stopped = f->stopped;
+
+	INIT_WORK(&f->connector.hotplug_wq, dcp_peer_test_hotplug);
+	f->connector.connected = true;
+	dcp->connector = &f->connector;
+	KUNIT_EXPECT_EQ(test, dcp_peer_sleep_stop_v27(f->peer), 0);
+	KUNIT_EXPECT_EQ(test, f->stopped, stopped);
+	KUNIT_EXPECT_EQ(test, dcp_peer_sleep_stop_v27(dcp), 0);
+	KUNIT_EXPECT_EQ(test, f->stopped, stopped + 2);
+	KUNIT_EXPECT_FALSE(test, dcp->peer_frames.active);
+
+	/* Refused after that: the pair may come up again, and the display is told. */
+	atomic_set(&f->connector.hotplug_reasons, 0);
+	dcp_peer_sleep_end_v27(dcp, false);
+	KUNIT_EXPECT_NE(test, atomic_read(&f->connector.hotplug_reasons), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	flush_work(&f->connector.hotplug_wq);
+
+	/* Asleep: a lent engine that never comes back can't hold the display. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_sleep_stop_v27(dcp), 0);
+	dcp_peer_sleep_end_v27(dcp, true);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	/* One that is still restarting is waited for, briefly. */
+	f->peer->crashed = f->peer->s2r_fw_down = true;
+	KUNIT_EXPECT_TRUE(test, dcp_peer_starting(dcp));
+	f->peer->s2r_fw_down = false;
+	KUNIT_EXPECT_FALSE(test, dcp_peer_starting(dcp));
+	dcp->connector = NULL;
 }
 
 /* The display sits on the upper engine, which no pair can start from. */
@@ -1044,8 +1087,6 @@ static void dcp_peer_test_report(struct apple_connector *con, bool bad)
 	dcp_peer_test_reports++;
 	dcp_peer_test_bad += bad;
 }
-
-static void dcp_peer_test_hotplug(struct work_struct *work) { }
 
 /* A refused pair must not leave a black screen: the desktop gets a slower mode. */
 static void dcp_peer_shared_refused_mode_test(struct kunit *test)
@@ -1143,6 +1184,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_idle_crash_test),
 	KUNIT_CASE(dcp_peer_shared_peer_lost_test),
 	KUNIT_CASE(dcp_peer_shared_t604x_test),
+	KUNIT_CASE(dcp_peer_shared_sleep_test),
 	KUNIT_CASE(dcp_peer_shared_upper_test),
 	KUNIT_CASE(dcp_peer_shared_transition_recall_test),
 	KUNIT_CASE(dcp_peer_shared_stranded_test),

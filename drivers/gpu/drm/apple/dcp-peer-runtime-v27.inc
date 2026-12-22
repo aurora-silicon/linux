@@ -770,6 +770,56 @@ static int dcp_peer_unplug_v27(struct apple_dcp *dcp)
 	return dcp_peer_stop_wait_v27(dcp, 1000);
 }
 
+/*
+ * T604x stops its engines one by one for a deep sleep, before the DRM suspend
+ * that would stop a pair. Neither engine of a running pair can go alone.
+ */
+int dcp_peer_sleep_stop_v27(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED)
+		return 0;
+	/* A lent engine stops with the one that leads. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		if (dcp->peer_owner)
+			return 0;
+	ret = dcp_peer_unplug_v27(dcp);
+	if (ret < 0) {
+		dev_err(dcp->dev, "pair not stopped, the sleep is refused: %d\n", ret);
+		return ret;
+	}
+	if (ret)
+		dcp->peer_slept = true;
+	return 0;
+}
+
+/*
+ * @down: the engines are stopped. The firmware asks for a peer anew after the
+ * wake, so that a lent engine that does not come back can't hold the display.
+ * Otherwise the sleep failed: have the display lit again.
+ */
+void dcp_peer_sleep_end_v27(struct apple_dcp *dcp, bool down)
+{
+	struct apple_connector *con;
+	bool slept = dcp->peer_slept;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED)
+		return;
+	dcp->peer_slept = false;
+	if (down) {
+		guard(mutex)(&dcp_peer_lock);
+		dcp_peer_release_locked(dcp);
+		dcp->peer_granted = false;
+		return;
+	}
+	con = READ_ONCE(dcp->connector);
+	if (slept && con) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		dcp_queue_hotplug(con);
+	}
+}
+
 /* The reservation stays pinned for Start replies and the two completions. */
 bool dcp_peer_present_allowed_v27(struct apple_dcp *dcp)
 {
