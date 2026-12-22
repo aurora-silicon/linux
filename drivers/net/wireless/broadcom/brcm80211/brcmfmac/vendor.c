@@ -10,6 +10,7 @@
 #include <brcmu_wifi.h>
 #include "fwil_types.h"
 #include "core.h"
+#include "common.h"
 #include "p2p.h"
 #include "debug.h"
 #include "cfg80211.h"
@@ -121,6 +122,8 @@ static int brcmf_cfg80211_vndr_cmds_awdl_handler(struct wiphy *wiphy,
 
 	switch (op) {
 	case BRCMF_VNDR_AWDL_OP_CREATE:
+		if (!READ_ONCE(brcmf_awdl_enable))
+			return -EOPNOTSUPP;
 		ndev = dev_get_by_name(wiphy_net(wiphy), BRCMF_AWDL_IFNAME);
 		if (ndev) {
 			dev_put(ndev);
