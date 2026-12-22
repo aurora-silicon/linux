@@ -1414,12 +1414,23 @@ static bool dcp_typec_move_starved_locked(void)
 		dcp = owner->dcp;
 		dev_info(dcp->dev, "display too large or fast for one pipe moves to the free %s\n",
 			 dev_name(to->dcp->dev));
-		if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0))
+		if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0)) {
+			/* Not let go of: bring it up again where it is. */
+			if (dcp->hw.v27_peer_role == DCP_PEER_SHARED) {
+				WRITE_ONCE(dcp->peer_starved, false);
+				dcp_typec_port_attach(port);
+			}
 			continue;
+		}
 		port->preferred_route = to;
 		port->hpd = false;
-		if (dcp_typec_route_deactivate(owner))
+		if (dcp_typec_route_deactivate(owner)) {
+			if (dcp->hw.v27_peer_role == DCP_PEER_SHARED) {
+				port->preferred_route = owner;
+				dcp_typec_port_attach(port);
+			}
 			continue;
+		}
 		port->owner = NULL;
 		if (dcp_typec_route_activate(to, to->xbar)) {
 			dev_warn(dcp->dev, "hybrid not taken, the display stays on its pipeline\n");

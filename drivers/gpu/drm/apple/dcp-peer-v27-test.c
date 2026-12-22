@@ -1006,6 +1006,20 @@ static void dcp_peer_shared_transition_recall_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
 }
 
+/* A half-made pair left by a timeout: its display's unplug still ends it. */
+static void dcp_peer_shared_stranded_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_pair(test);
+
+	dcp->peer_frames.active = false;
+	KUNIT_EXPECT_NULL(test, dcp_peer_scanout_v27(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+}
+
 /* The paired mode set fails half-way: the lent engine is free to recall. */
 static void dcp_peer_shared_failed_mode_test(struct kunit *test)
 {
@@ -1043,6 +1057,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_t604x_test),
 	KUNIT_CASE(dcp_peer_shared_upper_test),
 	KUNIT_CASE(dcp_peer_shared_transition_recall_test),
+	KUNIT_CASE(dcp_peer_shared_stranded_test),
 	KUNIT_CASE(dcp_peer_shared_failed_mode_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
 	KUNIT_CASE(dcp_peer_refusal_test),
