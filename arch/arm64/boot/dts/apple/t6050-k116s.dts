@@ -71,6 +71,11 @@
 					   0x0019000000000000>;
 };
 
+/* The PMU counts a watchdog reset as a panic: restart through the SMC first. */
+&smc_reboot {
+	priority = <192>;
+};
+
 &mtp_hid {
 	apple,afe-reset-gpios = <&smc_gpio_low 28 GPIO_ACTIVE_LOW>;
 
