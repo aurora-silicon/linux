@@ -1915,6 +1915,54 @@ static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
 }
 
+static void apr_test_expect_same_colorimetry(struct kunit *test,
+					     const struct v4l2_pix_format_mplane *a,
+					     const struct v4l2_pix_format_mplane *b)
+{
+	KUNIT_EXPECT_EQ(test, a->colorspace, b->colorspace);
+	KUNIT_EXPECT_EQ(test, a->xfer_func, b->xfer_func);
+	KUNIT_EXPECT_EQ(test, a->ycbcr_enc, b->ycbcr_enc);
+	KUNIT_EXPECT_EQ(test, a->quantization, b->quantization);
+}
+
+/* CAPTURE follows the colours of OUTPUT, whatever the client asks of it. */
+static void apr_test_decode_colorimetry(struct kunit *test)
+{
+	struct v4l2_pix_format_mplane coded = {
+		.width = 1920, .height = 1080,
+		.pixelformat = V4L2_PIX_FMT_PRORES,
+	};
+	struct v4l2_pix_format_mplane raw = {
+		.width = 1920, .height = 1080,
+		.colorspace = V4L2_COLORSPACE_SMPTE170M,
+		.xfer_func = V4L2_XFER_FUNC_709,
+		.ycbcr_enc = V4L2_YCBCR_ENC_601,
+		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+	};
+
+	/* Nothing set: Rec. 709 on both, with no "default" left in either. */
+	apr_decode_fmts_kunit(&coded, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_REC709);
+	KUNIT_EXPECT_EQ(test, coded.ycbcr_enc, V4L2_YCBCR_ENC_709);
+	KUNIT_EXPECT_EQ(test, coded.quantization, V4L2_QUANTIZATION_LIM_RANGE);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* An HDR stream after that. */
+	coded.colorspace = V4L2_COLORSPACE_BT2020;
+	coded.xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+	coded.ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+	apr_decode_fmts_kunit(&coded, &raw);
+	KUNIT_EXPECT_EQ(test, raw.colorspace, V4L2_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, raw.xfer_func, V4L2_XFER_FUNC_SMPTE2084);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* ProRes RAW is sensor data on both sides. */
+	coded.pixelformat = V4L2_PIX_FMT_PRORES_RAW;
+	apr_decode_fmts_kunit(&coded, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_RAW);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+}
+
 struct apr_test_hw_state {
 	unsigned int reads;
 	unsigned int writes;
@@ -2624,6 +2672,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_slice_count_u32_overflow),
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
+	KUNIT_CASE(apr_test_decode_colorimetry),
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
 	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
 	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),

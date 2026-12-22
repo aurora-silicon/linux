@@ -2807,6 +2807,26 @@ static const struct apr_fmt *apr_find_raw(u32 fourcc)
 	return NULL;
 }
 
+static void apr_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
+		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
+		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+}
+
+static void apr_fill_bayer_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
 /*
  * One contiguous plane: Y rows, then interleaved CbCr rows. The engine
  * reads whole 16-row macroblocks, so space for the rows that round the
@@ -2844,14 +2864,7 @@ static void apr_fill_raw(struct v4l2_pix_format_mplane *pix, const struct apr_fm
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = (stride + cstride) * ALIGN(height, 16);
-	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
-		pix->colorspace = V4L2_COLORSPACE_REC709;
-	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
-		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
-	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
-		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
-	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
-		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	apr_fill_colorimetry(pix);
 }
 
 static void apr_fill_coded(struct v4l2_pix_format_mplane *dst,
@@ -2888,10 +2901,7 @@ static void apr_fill_raw_bayer(struct v4l2_pix_format_mplane *pix)
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = apr_raw_bayer_plane_size(stride, height) * 4;
-	pix->colorspace = V4L2_COLORSPACE_RAW;
-	pix->xfer_func = V4L2_XFER_FUNC_NONE;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	apr_fill_bayer_colorimetry(pix);
 }
 
 static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
@@ -2918,7 +2928,37 @@ static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].sizeimage = clamp_t(u32, size, SZ_4K, SZ_256M);
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_bayer_colorimetry(pix);
+	else
+		apr_fill_colorimetry(pix);
 }
+
+/* The decoder does not convert colours: CAPTURE has those of the stream. */
+static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
+			     const struct v4l2_pix_format_mplane *src,
+			     const struct apr_fmt *fmt)
+{
+	dst->colorspace = src->colorspace;
+	dst->xfer_func = src->xfer_func;
+	dst->ycbcr_enc = src->ycbcr_enc;
+	dst->quantization = src->quantization;
+	apr_fill_raw(dst, fmt);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* What a decoder makes of an OUTPUT format, and then of a CAPTURE format. */
+void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   struct v4l2_pix_format_mplane *raw)
+{
+	apr_fill_decode_coded(coded);
+	if (coded->pixelformat == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_raw_bayer(raw);
+	else
+		apr_fill_decoded(raw, coded, &apr_raw_fmts[1]);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_decode_fmts_kunit);
+#endif
 
 static void apr_reset_fmts(struct apr_ctx *ctx)
 {
@@ -3061,6 +3101,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	const struct apr_fmt *fmt;
 
 	if (ctx->decode) {
+		struct v4l2_pix_format_mplane src;
 		unsigned long flags;
 		bool valid, is444, is_raw;
 
@@ -3068,9 +3109,10 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		valid = ctx->source_valid;
 		is444 = ctx->decode_444;
 		is_raw = ctx->raw_decode;
-		f->fmt.pix_mp.width = ctx->src_fmt.width;
-		f->fmt.pix_mp.height = ctx->src_fmt.height;
+		src = ctx->src_fmt;
 		spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+		f->fmt.pix_mp.width = src.width;
+		f->fmt.pix_mp.height = src.height;
 		if (is_raw) {
 			apr_fill_raw_bayer(&f->fmt.pix_mp);
 			return 0;
@@ -3078,7 +3120,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		fmt = apr_find_raw(f->fmt.pix_mp.pixelformat);
 		if (!fmt || (valid && fmt->is444 != is444))
 			fmt = &apr_raw_fmts[is444 ? 3 : 1];
-		apr_fill_raw(&f->fmt.pix_mp, fmt);
+		apr_fill_decoded(&f->fmt.pix_mp, &src, fmt);
 		return 0;
 	}
 	apr_fill_coded(&f->fmt.pix_mp, &ctx->src_fmt, ctx->raw->is444);
@@ -3105,7 +3147,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		if (ctx->raw_decode)
 			apr_fill_raw_bayer(&ctx->dst_fmt);
 		else
-			apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+			apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
 		return 0;
 	}
 	ctx->raw = apr_find_raw(ctx->src_fmt.pixelformat);
