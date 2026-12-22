@@ -7703,16 +7703,6 @@ Kernel parameters
 			tunnel. Set to 0 to leave displays behind a dock dark.
 			Default: true
 
-	thunderbolt_apple.dpin_aux=
-			[HW,ARM64]
-			Format: <bool>
-			Pulse the experimental DP IN analog start control on
-			the Apple M2 Pro and M2 Max laptops at the next DP
-			tunnel activation. Writes to
-			the module parameter do not access a live controller.
-			Default: false (leave analog registers alone until
-			DPRX negotiation finishes or times out).
-
 	thunderbolt_apple.dpin_mode_value=
 			[HW,ARM64]
 			Format: <uint> (0-15)

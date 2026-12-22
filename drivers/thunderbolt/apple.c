@@ -1639,7 +1639,6 @@ struct apple_nhi {
 	/* DP IN analog/AUX: poll adapter CS after the tunnel is up. */
 	struct delayed_work dp_aux_work;
 	u8 dp_in_port;
-	u32 analog_base;
 	u32 dp_in_cs[14];
 	bool dp_aux_armed;
 	unsigned int dp_aux_polls;
@@ -2347,23 +2346,13 @@ static void apple_cio_reopen_pcie_tunnel(struct apple_cio *acio, bool requested)
 #define APPLE_CIO_DPIN0_ANALOG		0x4000
 #define APPLE_CIO_DPIN1_ANALOG		0x8000
 #define APPLE_CIO_DPIN_ANALOG_SIZE	0x80
-#define APPLE_CIO_DPIN_ANALOG_FSM	0x18
-#define APPLE_CIO_DPIN_ANALOG_HOLE	0x20
-#define APPLE_CIO_DPIN_ANALOG_EMPTY	0x80000000
-#define APPLE_CIO_DPIN_ANALOG_HOLE_VAL	0x40
 
 /*
  * Analog MMIO writes are closed: +0x00 / +0x18 / +0x20 do not stick.
- * +0x18 is first-read status 0x1017 (read-to-clear).
- *
- * 0 = do not touch analog at tunnel-up; dump it only after DPRX timeout
- *     (default). Tests whether consuming +0x18 aborted a handshake.
- * 1 = old pulse +0x00 / fill +0x20 (rollback)
+ * +0x18 is first-read status 0x1017 (read-to-clear), 0x80000000 when empty.
+ * So nothing touches the analog block at tunnel-up: reading +0x18 there may
+ * abort a handshake. It is dumped once, after DPRX is done or timed out.
  */
-static bool apple_dpin_aux;
-module_param_named(dpin_aux, apple_dpin_aux, bool, 0644);
-MODULE_PARM_DESC(dpin_aux,
-		 "Apple DP IN analog: pulse +0x00 at the next tunnel activation (default: false)");
 
 static void apple_dp_dump_hop(struct tb_port *port, unsigned int hopid)
 {
@@ -2503,67 +2492,6 @@ static void apple_dp_dump_analog(struct apple_cio *acio, const char *tag)
 			      APPLE_CIO_DPIN_ANALOG_SIZE, "dpin1 analog", false);
 }
 
-static u32 apple_dp_in_analog_base(struct apple_nhi *anhi, struct tb_port *in)
-{
-	unsigned int idx = 0;
-	struct tb_port *port;
-
-	if (!anhi->tb || !anhi->tb->root_switch)
-		return APPLE_CIO_DPIN0_ANALOG;
-
-	tb_switch_for_each_port(anhi->tb->root_switch, port) {
-		if (!tb_port_is_dpin(port))
-			continue;
-		if (port == in)
-			return idx ? APPLE_CIO_DPIN1_ANALOG :
-				     APPLE_CIO_DPIN0_ANALOG;
-		idx++;
-	}
-	return APPLE_CIO_DPIN0_ANALOG;
-}
-
-static void apple_dp_start_analog(struct apple_nhi *anhi, bool pulse)
-{
-	struct apple_cio *acio;
-	u32 block, ctrl, hole, fsm;
-
-	if (!anhi || !anhi->acio || !anhi->acio->rc_base)
-		return;
-	acio = anhi->acio;
-	block = anhi->analog_base ?: APPLE_CIO_DPIN0_ANALOG;
-	if (block + APPLE_CIO_DPIN_ANALOG_HOLE + 4 > resource_size(acio->rc_res))
-		return;
-
-	ctrl = readl(acio->rc_base + block);
-	hole = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-	fsm = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_FSM);
-	dev_info(acio->dev,
-		 "DP IN analog +0x00=%08x +0x18=%08x +0x20=%08x pulse=%d\n",
-		 ctrl, fsm, hole, pulse);
-
-	if (!pulse)
-		return;
-
-	/* +0x00 readback is empty status; still pulse start like PCIe-C. */
-	writel(ctrl | BIT(0), acio->rc_base + block);
-	mb();
-	ctrl = readl(acio->rc_base + block);
-
-	if (hole == 0) {
-		writel(APPLE_CIO_DPIN_ANALOG_HOLE_VAL,
-		       acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-		mb();
-		hole = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_HOLE);
-	}
-
-	fsm = readl(acio->rc_base + block + APPLE_CIO_DPIN_ANALOG_FSM);
-	dev_info(acio->dev,
-		 "DP IN analog after start +0x00=%08x +0x18=%08x +0x20=%08x\n",
-		 ctrl, fsm, hole);
-	apple_dp_dump_rc_range(acio, block, APPLE_CIO_DPIN_ANALOG_SIZE,
-			      "dpin analog after start", false);
-}
-
 static int apple_dp_dptx_discover(struct tb_port *in)
 {
 	u32 cs0 = 0;
@@ -2623,16 +2551,13 @@ static void apple_dp_aux_work(struct work_struct *work)
 	/*
 	 * Deliberately not dumping or reading the analog block on every
 	 * poll here. +0x18 is an ordinary one-shot, read-to-clear status
-	 * register -- already documented above (APPLE_CIO_DPIN_ANALOG_EMPTY,
-	 * and the comment a few lines up: "+0x18 is first-read status
-	 * 0x1017 (read-to-clear)"), not a stuck error FSM, so polling it
-	 * repeatedly has no diagnostic value and risks consuming a status
-	 * this project's own dpin_aux default-off comment already warns
-	 * could abort a handshake if read too early. A write-1-to-clear
-	 * ack against it has no effect either: 0x80000000 is the
-	 * register's own idle/empty sentinel, not a latched error that
-	 * needs acknowledging. Stick to a single post-mortem dump below,
-	 * after the fact, once polling ends.
+	 * register (see APPLE_CIO_DPIN0_ANALOG above), not a stuck error
+	 * FSM, so polling it repeatedly has no diagnostic value and risks
+	 * consuming a status that could abort a handshake if read too
+	 * early. A write-1-to-clear ack against it has no effect either:
+	 * 0x80000000 is the register's own idle/empty sentinel, not a
+	 * latched error that needs acknowledging. Stick to a single
+	 * post-mortem dump below, after the fact, once polling ends.
 	 */
 	if (!dprx && anhi->dp_aux_polls < APPLE_DP_AUX_POLL_MAX) {
 		mod_delayed_work(system_dfl_wq, &anhi->dp_aux_work,
@@ -2649,8 +2574,8 @@ out_unlock:
 
 /*
  * Which DP IN adapter (0..3) on the host router this port is -- same
- * counting order as apple_dp_in_analog_base() above and the port-to-dpin
- * mapping in apple_nhi_dp_tunnel_changed().
+ * counting order as the port-to-dpin mapping in
+ * apple_nhi_dp_tunnel_changed().
  */
 static int apple_dpin_index_for_port(struct apple_nhi *anhi, struct tb_port *in)
 {
@@ -2711,12 +2636,8 @@ static int apple_nhi_dp_tunnel_post_activate(struct tb_nhi *nhi,
 		 out ? out->port : 0);
 
 	anhi->dp_in_port = in->port;
-	anhi->analog_base = apple_dp_in_analog_base(anhi, in);
 	anhi->dp_aux_polls = 0;
 	anhi->dp_aux_armed = true;
-	/* The domain lock keeps this optional MMIO access ahead of teardown. */
-	if (READ_ONCE(apple_dpin_aux))
-		apple_dp_start_analog(anhi, true);
 
 	apple_dp_dump_rc(anhi->acio);
 	apple_dp_dump_vse(in->sw);
