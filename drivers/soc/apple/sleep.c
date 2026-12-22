@@ -703,16 +703,16 @@ struct apple_sleep_soc {
 	 */
 	bool apcie_ports_host;
 	/*
-	 * apple_sleep.dispext: the external displays (index 1 and up) are lowered only with it on,
-	 * and a missing phandle for one is no error. Each one's PS write-disable bit (offset, bit;
-	 * offset 0 = none) is cleared before its lowering, as macOS's SPTM leaves it.
+	 * A missing phandle for an external display (index 1 and up) is no error: that one is not
+	 * lowered. Each one's PS write-disable bit (offset, bit; offset 0 = none) is cleared before
+	 * its lowering, as macOS's SPTM leaves it.
 	 */
 	bool dispext_optional;
 	u32 disp_wr_dis[SLEEP_DISPLAYS_MAX][2];
 	/*
-	 * apple_sleep.extra_off: each display's ADMA word (a child of its SYS word; 0 = none),
-	 * lowered before the display's own, and the words lower_io lowers first, children before
-	 * parents, each restored at the wake only once its parent (0 = root) is on.
+	 * Each display's ADMA word (a child of its SYS word; 0 = none), lowered before the
+	 * display's own, and the words lower_io lowers first, children before parents, each
+	 * restored at the wake only once its parent (0 = root) is on.
 	 */
 	u32 disp_adma[SLEEP_DISPLAYS_MAX];
 	const struct apple_sleep_extra_off *extra_off;
@@ -1037,26 +1037,24 @@ struct apple_sleep {
 	u32 *ps_aon_auto_saved;
 	/* apple_sleep.ps_keep as the match took it, for its undo and lower_io */
 	unsigned int ps_keep_mask;
-	/* apple_sleep.boot_auto: the words it put on AUTO_ENABLE (ps first, then ps-aon) */
+	/* The words sleep_boot_auto() put on AUTO_ENABLE (ps first, then ps-aon) */
 	u64 boot_auto_set;
 	u32 boot_auto_saved[64];
-	/* Of those, how many read AUTO_ENABLE back right after the write */
-	unsigned int boot_auto_nset, boot_auto_stuck;
 	/* apple_sleep.mem_boot: the pages, the fingerprint's mismatches, whether it ran */
 	void __iomem *mem_boot_page[40];
 	unsigned int mem_boot_mismatch;
 	bool mem_boot_done, mem_floor_done;
 	/* The SMC's notice comes after SEP and the other coprocessors stopped */
 	bool smc_late_notice;
-	/* apple_sleep.pmp_off: PMP's word as lower_io found it, and whether it went off */
+	/* PMP's word as lower_io found it, and whether it went off */
 	u32 pmp_saved;
 	bool pmp_lowered;
 	int pmp_off_ret;
-	/* apple_sleep.dispext: each external display's CPU, FE, SYS words before the lowering */
+	/* Each external display's CPU, FE, SYS words before the lowering */
 	u32 dispext_saved[SLEEP_DISPLAYS_MAX][3];
 	u8 dispext_lowered;
 	u8 dispext_note;
-	/* apple_sleep.extra_off */
+	/* The displays' ADMA words and extra_off's, before the lowering */
 	u32 disp_adma_saved[SLEEP_DISPLAYS_MAX];
 	u8 disp_adma_lowered;
 	u32 extra_saved[SLEEP_EXTRA_OFF_MAX];
@@ -3462,17 +3460,6 @@ MODULE_PARM_DESC(post_commit_ed, "T8142 DIAGNOSTIC: with post_commit_ms, also no
  * behind them yet and are off by default.
  */
 /*
- * T8142: XNU's PMGR start puts 54 power words under AUTO_ENABLE at boot (J813 trace g01: read,
- * the value with its flags cleared, then the same | AUTO_ENABLE), the same 22 + 4 as at each
- * wake and 28 more. iBoot leaves them on with AUTO_ENABLE clear, and on J815 Linux leaves them
- * so (dry run: PMS_C1PPT 0x2ff, I2C0 0xff): T6050's seq-boot does the same for its own words
- * ("so none can gate"). This does it at the deep entry, right after the dry-run gate, for the
- * words that are on without it; a refusal before the commit takes it back.
- */
-static bool sleep_boot_auto_on = true;
-module_param_named(boot_auto, sleep_boot_auto_on, bool, 0644);
-MODULE_PARM_DESC(boot_auto, "T8142: put XNU's boot list of power words under AUTO_ENABLE at the deep entry (default Y)");
-/*
  * T8142: XNU's AppleT8142MCC start (J813 trace g01: ~1120 accesses in the first ms of XNU, 677
  * writes): DCS channels' +0x580/+0x584 enables bit by bit, their lanes (+0x588 strobe/enable with
  * +0x680/+0x58c), the group words, every channel's +0x24 bit 12, the AMCC planes' sleep bits 1..8
@@ -3489,57 +3476,13 @@ MODULE_PARM_DESC(mem_boot, "T8142 EXPERIMENT: replay XNU's memory-controller sta
  * T8142: T6050's memory performance floor (its voter 1: 2, 1 at 9 ms, then 0 before the memory
  * stop; "the value read back stays 0"). No T8142 evidence: J813's trace didn't hook the voters.
  */
-/*
- * T8142: PMP's power domain off after its firmware's final stop (Thomas Glanzmann,
- * m0d16l14n1/linux#4 e754b17c, 2026-11-16): the PMP is idled and RUN cleared, but its domain
- * stayed at target f; macOS lowers it (J813 g01: 0x598 0x0f0f00ff -> 0x0f0f03f0 at -12.2 ms),
- * and PMS_SRAM then gates by itself. On J813 the first real sleep and return came with it.
- */
-static bool sleep_pmp_off = true;
-module_param_named(pmp_off, sleep_pmp_off, bool, 0644);
-MODULE_PARM_DESC(pmp_off, "T8142: power the PMP's domain off after its final stop, as macOS (default Y)");
-
-/*
- * J815 macOS 26B131 (notes/sleep-trace/t8142-j815-26B131-entry.md): DISPEXT0, then DISPEXT1,
- * then DISP, each SYS/FE up, the CPU word down in four steps, SYS/FE down, 159-137 ms before
- * the S2R timer; all six DISPEXT words are off at macOS's commit. Linux's T8142 profile only
- * lowered the internal DCP, while both external DCPs are bound here and their FE/SYS words read
- * 0x20ff in the dry run.
- */
-static bool sleep_dispext = true;
-module_param_named(dispext, sleep_dispext, bool, 0644);
-MODULE_PARM_DESC(dispext, "T8142: lower the external DCPs' domains with the display, as macOS (default Y)");
-
-/*
- * The OS-managed words (not no_ps in the J815 ADT) that macOS has off at its commit (J813 g01
- * end state) and no other step of Linux's sleep lowers: SIO_CPU (on from iBoot, no driver on
- * J815; macOS lowers it 53 ms before the timer, Thomas's "inactive SIO CPU domain"), FPWM0 (the
- * keyboard backlight), GLOBAL_AUX_CTRL0/1, the PCIe OCLAs (children of APCIE_SYS_GP/ST, which
- * lower_io lowers) and the displays' ADMA words (children of their SYS words). Each only if on.
- */
-static bool sleep_extra_off = true;
-module_param_named(extra_off, sleep_extra_off, bool, 0644);
-MODULE_PARM_DESC(extra_off, "T8142: lower the words macOS has off at its commit that nothing else lowers (default Y)");
-
 static bool sleep_mem_floor;
 module_param_named(mem_floor, sleep_mem_floor, bool, 0644);
 MODULE_PARM_DESC(mem_floor, "T8142 EXPERIMENT: step PMC voter 1 down (2, 1, 0) as T6050 does (default N)");
 
-static bool sleep_boot_auto_dry = true;
-module_param_named(boot_auto_dry, sleep_boot_auto_dry, bool, 0644);
-MODULE_PARM_DESC(boot_auto_dry, "T8142: a dry run also does boot_auto's writes, reads them back and undoes them (default Y)");
-
 static unsigned int sleep_ps_keep = 0x3;
 module_param_named(ps_keep, sleep_ps_keep, uint, 0644);
 MODULE_PARM_DESC(ps_keep, "T8142: power words left as they are at the match, by group (bit 0 PMS_C1PPT/SOC_RC, 1 I2C/SPI, 2 ATC1, 3 ATC0 at lower_io; default 0x3)");
-
-/* The T8142 wake's own restores (J813 trace), each switchable for an A/B. */
-static bool sleep_mem_restore = true;
-module_param_named(mem_restore, sleep_mem_restore, bool, 0644);
-MODULE_PARM_DESC(mem_restore, "T8142: put the memory side (AMCC, SoC NI, DCS) back at the wake as XNU does");
-static bool sleep_clk_restore = true;
-module_param_named(clk_restore, sleep_clk_restore, bool, 0644);
-MODULE_PARM_DESC(clk_restore, "T8142: put the 126 PMGR clkgen slots and the memory clock word back at the wake as XNU does");
 
 static bool sleep_cluster_power_down = true;
 module_param_named(cluster_power_down, sleep_cluster_power_down, bool, 0644);
@@ -4986,15 +4929,15 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 
 		/*
 		 * T8142's external DCPs have no sleep stop in their driver (no s2r_ext, not
-		 * T6050's late stop): with apple_sleep.dispext the display's lowering stops each
-		 * one's CPU cold, as for an unbound DCP, so a running one is no refusal.
+		 * T6050's late stop): the display's lowering stops each one's CPU cold, as for an
+		 * unbound DCP, so a running one is no refusal.
 		 */
 		if (i != 0 && s->soc->dispext_optional) {
 			/*
 			 * Undescribed (no phandle), it can't be stopped here, and iBoot leaves its
 			 * firmware running with the domain up: the engine would wait on it.
 			 */
-			if (READ_ONCE(sleep_dispext) && !s->display[i].np && sleep_ps_on(s, ps)) {
+			if (!s->display[i].np && sleep_ps_on(s, ps)) {
 				dev_err(s->dev,
 					"refused: external display coprocessor %d is on (%#x: %#x) and not in apple,display-coprocessors\n",
 					i - 1, ps, readl(sleep_power_reg(s, ps)));
@@ -5070,14 +5013,13 @@ static void sleep_wake_restore(struct apple_sleep *s)
  */
 static bool sleep_dispext_skip(struct apple_sleep *s, int i)
 {
-	return i != 0 && s->soc->dispext_optional &&
-	       (!READ_ONCE(sleep_dispext) || !s->display[i].np);
+	return i != 0 && s->soc->dispext_optional && !s->display[i].np;
 }
 
 /*
- * apple_sleep.dispext: an external display's words back as the lowering found them, parents
- * first (SYS, FE, CPU), after a refusal or at the wake (the commit saw them off, so the rewake
- * leaves them). Its firmware was stopped cold; its driver's resume starts it again.
+ * An external display's words back as the lowering found them, parents first (SYS, FE, CPU),
+ * after a refusal or at the wake (the commit saw them off, so the rewake leaves them). Its
+ * firmware was stopped cold; its driver's resume starts it again.
  */
 static void sleep_dispext_restore(struct apple_sleep *s)
 {
@@ -5115,7 +5057,7 @@ static int sleep_display_off(struct apple_sleep *s)
 	s->dispext_lowered = 0;
 	s->disp_adma_lowered = 0;
 	s->extra_stuck = 0;
-	s->dispext_note = soc->dispext_optional && READ_ONCE(sleep_dispext) ? 1 : 0;
+	s->dispext_note = soc->dispext_optional ? 1 : 0;
 	for (j = 0; j < n; j++) {
 		void __iomem *asc;
 
@@ -5168,8 +5110,8 @@ static int sleep_display_off(struct apple_sleep *s)
 			}
 		}
 
-		/* apple_sleep.extra_off: the display's ADMA, a child of its SYS word, first */
-		if (soc->disp_adma[i] && READ_ONCE(sleep_extra_off)) {
+		/* The display's ADMA, a child of its SYS word, first */
+		if (soc->disp_adma[i]) {
 			u32 a = soc->disp_adma[i], v = readl(sleep_power_reg(s, a));
 
 			s->disp_adma_saved[i] = v;
@@ -7028,16 +6970,20 @@ static unsigned int sleep_boot_auto_count(struct apple_sleep *s)
 		     ARRAY_SIZE(s->boot_auto_saved));
 }
 
-/* As XNU's PMGR start: the value with its flags cleared, then AUTO_ENABLE. On words that are on. */
+/*
+ * T8142: XNU's PMGR start puts 54 power words under AUTO_ENABLE at boot (J813 trace g01: read,
+ * the value with its flags cleared, then the same | AUTO_ENABLE), the same 22 + 4 as at each
+ * wake and 28 more. iBoot leaves them on with AUTO_ENABLE clear, and on J815 Linux leaves them
+ * so (dry run: PMS_C1PPT 0x2ff, I2C0 0xff): T6050's seq-boot does the same for its own words
+ * ("so none can gate"). This does it at the deep entry, right after the dry-run gate, for the
+ * words that are on without it; a refusal before the commit takes it back.
+ */
 static int sleep_boot_auto(struct apple_sleep *s)
 {
 	unsigned int i, n = sleep_boot_auto_count(s);
 	int set = 0;
 
 	s->boot_auto_set = 0;
-	s->boot_auto_nset = s->boot_auto_stuck = 0;
-	if (!READ_ONCE(sleep_boot_auto_on))
-		return 0;
 	for (i = 0; i < n; i++) {
 		void __iomem *reg = sleep_boot_auto_reg(s, i);
 		u32 v = readl(reg);
@@ -7050,10 +6996,8 @@ static int sleep_boot_auto(struct apple_sleep *s)
 		readl(reg);
 		writel((v & ~PS_FLAGS) | PS_AUTO_ENABLE, reg);
 		set++;
-		if (readl(reg) & PS_AUTO_ENABLE)
-			s->boot_auto_stuck++;
+		readl(reg);
 	}
-	s->boot_auto_nset = set;
 	return set;
 }
 
@@ -8307,7 +8251,7 @@ static int apple_sleep_enter(suspend_state_t state)
 			dev_info(s->dev, "dry run: ps_keep %#x, the words:%s\n",
 				 READ_ONCE(sleep_ps_keep), line);
 		}
-		/* Read-only: XNU's boot AUTO_ENABLE list as Linux has it (apple_sleep.boot_auto) */
+		/* Read-only: XNU's boot AUTO_ENABLE list as Linux has it (sleep_boot_auto()) */
 		if (sleep_boot_auto_count(s)) {
 			char line[700];
 			unsigned int i, n = 0, missing = 0, autoed = 0, off_words = 0;
@@ -8329,36 +8273,8 @@ static int apple_sleep_enter(suspend_state_t state)
 					off_words++;
 				}
 			}
-			dev_info(s->dev, "dry run: boot_auto %d: of XNU's %u AUTO_ENABLE words %u already have it, %u are off, %u on without it:%s\n",
-				 READ_ONCE(sleep_boot_auto_on), sleep_boot_auto_count(s), autoed,
-				 off_words, missing, line);
-			/*
-			 * The one power-word write a dry run makes (apple_sleep.boot_auto_dry): XNU's
-			 * boot write on those words, each read back at once and 1 ms later, then undone.
-			 */
-			if (READ_ONCE(sleep_boot_auto_on) && READ_ONCE(sleep_boot_auto_dry)) {
-				u32 now[64];
-				unsigned int set;
-
-				sleep_note(s, 0x3d);
-				set = sleep_boot_auto(s);
-				mdelay(1);
-				n = 0;
-				for (i = 0; i < sleep_boot_auto_count(s); i++) {
-					bool aon = i >= s->soc->ps_boot_auto.count;
-					u32 off = aon ? s->soc->ps_aon_boot_auto.offset[i - s->soc->ps_boot_auto.count] :
-							s->soc->ps_boot_auto.offset[i];
-
-					if (!(s->boot_auto_set & BIT_ULL(i)))
-						continue;
-					now[i] = readl(sleep_boot_auto_reg(s, i));
-					n += scnprintf(line + n, sizeof(line) - n, " %s%x=%x", aon ? "a" : "",
-						       off, now[i]);
-				}
-				sleep_boot_auto_undo(s);
-				dev_info(s->dev, "dry run: boot_auto write test: %u set, %u read AUTO_ENABLE back at once; 1 ms later:%s (undone)\n",
-					 set, s->boot_auto_stuck, line);
-			}
+			dev_info(s->dev, "dry run: boot_auto: of XNU's %u AUTO_ENABLE words %u already have it, %u are off, %u on without it:%s\n",
+				 sleep_boot_auto_count(s), autoed, off_words, missing, line);
 		}
 		/* Read-only: the memory-controller start's fingerprint and the PMC's four voters */
 		if (s->soc->mem_boot) {
@@ -8399,7 +8315,7 @@ static int apple_sleep_enter(suspend_state_t state)
 			dev_info(s->dev, "dry run: macos_off words on now (the match lowers them unless kept):%s\n",
 				 line);
 		}
-		/* Read-only: what apple_sleep.dispext lowers (T8142's external DCPs). */
+		/* Read-only: the external displays' words, lowered with the display. */
 		if (s->soc->dispext_optional) {
 			char line[400];
 			int i, k, n = 0;
@@ -8420,9 +8336,9 @@ static int apple_sleep_enter(suspend_state_t state)
 						       !!(readl(s->ps + s->soc->disp_wr_dis[i][0]) &
 							  BIT(s->soc->disp_wr_dis[i][1])));
 			}
-			dev_info(s->dev, "dry run: dispext %d:%s\n", READ_ONCE(sleep_dispext), line);
+			dev_info(s->dev, "dry run: dispext:%s\n", line);
 		}
-		/* Read-only: what apple_sleep.extra_off would lower (only those on). */
+		/* Read-only: the extra_off words, which lower_io would lower (only those on). */
 		if (s->soc->nextra_off) {
 			static char line[900];
 			int i, n = 0;
@@ -8436,7 +8352,7 @@ static int apple_sleep_enter(suspend_state_t state)
 					n += scnprintf(line + n, sizeof(line) - n, " adma%d %x=%x", i,
 						       s->soc->disp_adma[i],
 						       readl(sleep_power_reg(s, s->soc->disp_adma[i])));
-			dev_info(s->dev, "dry run: extra_off %d:%s\n", READ_ONCE(sleep_extra_off), line);
+			dev_info(s->dev, "dry run: extra_off:%s\n", line);
 		}
 		/*
 		 * Read-only, before the display, coprocessor and match steps: every ps word on
@@ -11689,8 +11605,8 @@ static void t8142_cpm_on(struct apple_sleep *s)
 }
 
 /*
- * apple_sleep.extra_off, after every coprocessor's last stop and before ATC0/PCIe/PMP: each listed
- * word that is on, in the list's order (children first), waited off; one that stays on is noted,
+ * extra_off, after every coprocessor's last stop and before ATC0/PCIe/PMP: each listed word
+ * that is on, in the list's order (children first), waited off; one that stays on is noted,
  * not refused (past the last refusal point).
  */
 static void t8142_extra_lower(struct apple_sleep *s)
@@ -11699,8 +11615,6 @@ static void t8142_extra_lower(struct apple_sleep *s)
 	unsigned int i;
 
 	s->extra_lowered = 0;
-	if (!READ_ONCE(sleep_extra_off))
-		return;
 	for (i = 0; i < min_t(unsigned int, soc->nextra_off, SLEEP_EXTRA_OFF_MAX); i++) {
 		u32 off = soc->extra_off[i].offset, v = readl(sleep_power_reg(s, off));
 
@@ -11753,10 +11667,16 @@ static void t8142_lower_io(struct apple_sleep *s)
 		apple_sleep_lower_apcie(s);
 		s->ans_off_ret = sleep_ps_wait_off(s, s->soc->ps.ans);
 	}
-	/* PMP's final stop has idled its firmware and saved its SRAM; RUN is clear (#4). */
+	/*
+	 * PMP's power domain off after its firmware's final stop (Thomas Glanzmann,
+	 * m0d16l14n1/linux#4 e754b17c, 2026-11-16): the PMP is idled, its SRAM saved and RUN
+	 * cleared, but its domain stayed at target f; macOS lowers it (J813 g01: 0x598 0x0f0f00ff
+	 * -> 0x0f0f03f0 at -12.2 ms), and PMS_SRAM then gates by itself. On J813 the first real
+	 * sleep and return came with it.
+	 */
 	s->pmp_lowered = false;
 	s->pmp_off_ret = 0;
-	if (READ_ONCE(sleep_pmp_off) && sleep_ps_on(s, T8142_PS_PMP)) {
+	if (sleep_ps_on(s, T8142_PS_PMP)) {
 		s->pmp_saved = readl(s->ps + T8142_PS_PMP);
 		sleep_ps_lower(s, T8142_PS_PMP);
 		s->pmp_lowered = true;
@@ -11783,9 +11703,6 @@ static void t8142_lower_io(struct apple_sleep *s)
  * compare wakes it.
  * J813 still resets with it (PMU took all four commands), so this is parity, not the fix.
  */
-static bool sleep_pmu_alarm = true;
-module_param_named(pmu_alarm, sleep_pmu_alarm, bool, 0644);
-MODULE_PARM_DESC(pmu_alarm, "T8142: send the PMU's RTC alarm after the S2R timer, as macOS does (default Y)");
 static u8 t8142_alarm[4];
 static bool t8142_alarm_ok;
 static int t8142_post_ret = -ENODATA;
@@ -11804,7 +11721,7 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
-	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
+	if (!s->spmi)
 		return;
 	t6050_sleep_pmu_drain(s);
 	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
@@ -11817,8 +11734,8 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 	 * A compare at or before the counter is an alarm that already went off (a timed wake
 	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
 	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
-	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
-	 * the trackpad, the lid or the power button still wake it.
+	 * compare 21932395). Leave the RTC as it is for this sleep: a key, the trackpad, the lid
+	 * or the power button still wake it.
 	 */
 	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
 		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
@@ -12010,13 +11927,17 @@ static void t8142_commit_note(struct apple_sleep *s)
 		flags |= 0x20;
 	t8142_commit_digest(s);
 	t8142_alarm_prepare(s);
-	/* +20: the alarm read (1 = ready, 0 = off or failed) */
+	/* +20: the alarm read (1 = ready, 0 = already passed or failed) */
 	sleep_note_at(s, 20, t8142_alarm_ok);
-	/* +21: mem_boot (bit 0 asked, bit 1 replayed, bit 2 floor stepped), +22 fingerprint mismatches */
+	/*
+	 * +21: mem_boot (bit 0 asked, bit 1 replayed, bit 2 floor stepped), bit 3 PMP lowered,
+	 * bit 4 it stayed on, bit 5 always set (extra_off runs), bit 6 a word of it lowered, bit 7
+	 * one stayed on
+	 */
 	sleep_note_at(s, 21, (READ_ONCE(sleep_mem_boot) ? 1 : 0) | (s->mem_boot_done ? 2 : 0) |
 			     (s->mem_floor_done ? 4 : 0) | (s->pmp_lowered ? 8 : 0) |
 			     (s->pmp_off_ret ? 0x10 : 0) |
-			     (READ_ONCE(sleep_extra_off) ? 0x20 : 0) |
+			     0x20 |
 			     (s->extra_lowered || s->disp_adma_lowered ? 0x40 : 0) |
 			     (s->extra_stuck ? 0x80 : 0));
 	/* +22: dispext (sleep_display_off) */
@@ -12080,8 +12001,6 @@ static void t8142_mem_save(struct apple_sleep *s)
 	int i, n;
 
 	s->mem_saved = false;
-	if (!READ_ONCE(sleep_mem_restore))
-		return;
 	for (i = 0; i < soc->namcc; i++) {
 		s->amcc_saved[i] = readq(s->amcc[i]);
 		if (!s->amcc_cfg[i])
@@ -12104,7 +12023,7 @@ static void t8142_clk_save(struct apple_sleep *s)
 	int i;
 
 	s->clk_saved = false;
-	if (!s->clk_slots || !READ_ONCE(sleep_clk_restore))
+	if (!s->clk_slots)
 		return;
 	for (i = 0; i < T8142_CLK_SLOTS; i++) {
 		void __iomem *slot = s->clk_slots + T8142_CLK_SLOT(i);
@@ -12138,7 +12057,7 @@ static void t8142_clk_restore(struct apple_sleep *s)
 		}
 		s->clk_saved = false;
 	}
-	if (s->mem_clk && s->mem_clk_saved && READ_ONCE(sleep_clk_restore))
+	if (s->mem_clk && s->mem_clk_saved)
 		writel(s->mem_clk_saved, s->mem_clk);
 }
 
@@ -12536,12 +12455,12 @@ static void t8142_wake(struct apple_sleep *s)
 	}
 
 	sleep_ps_rewake(s);
-	/* Off at the commit by pmp_off, so the rewake left it: back as lower_io found it. */
+	/* Off at the commit, so the rewake left it: back as lower_io found it. */
 	if (s->pmp_lowered) {
 		s->pmp_lowered = false;
 		sleep_ps_restore(s->ps + T8142_PS_PMP, s->pmp_saved);
 	}
-	/* Off at the commit by dispext, likewise: back before the display drivers resume. */
+	/* The external displays likewise: back before the display drivers resume. */
 	sleep_dispext_restore(s);
 	t8142_extra_restore(s);
 	/* The commit saved ATC0's words already lowered: reverse of the lowering. */
@@ -12796,7 +12715,13 @@ static const char *const t8142_regs_absent[] = {
 	"pmc-dcp", "clk-mux", "ptd", "cluster-dcs", "dvfm-e", "dvfm-p", NULL,
 };
 
-/* Children before parents (J815 ADT pmgr devices: parent ids) */
+/*
+ * The OS-managed words (not no_ps in the J815 ADT) that macOS has off at its commit (J813 g01
+ * end state) and no other step of Linux's sleep lowers: SIO_CPU (on from iBoot, no driver on
+ * J815; macOS lowers it 53 ms before the timer, Thomas's "inactive SIO CPU domain"), FPWM0 (the
+ * keyboard backlight), GLOBAL_AUX_CTRL0/1, the PCIe OCLAs (children of APCIE_SYS_GP/ST, which
+ * lower_io lowers). Each only if on. Children before parents (J815 ADT pmgr devices: parent ids).
+ */
 static const struct apple_sleep_extra_off t8142_extra_off[] = {
 	{ "SYS_GP_OCLA", 0x518, 0x408 },	/* parent APCIE_SYS_GP */
 	{ "SYS_ST_OCLA", 0x568, 0x520 },	/* parent APCIE_SYS_ST */
@@ -12830,10 +12755,11 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.wake_optional = true,
 	/*
 	 * DCP, DISPEXT0 (0x428/0x418/0x308), DISPEXT1 (0x3b8/0x3a8/0x2b8), lowered in macOS's order
-	 * (J815 26B131: DISPEXT0, DISPEXT1, DISP). Both external DCPs are bound on J813/J815 now;
-	 * apple_sleep.dispext=0 leaves them as before. macOS writes no pwrgate word for them. Their
-	 * DARTs' PS write-disable bits (trace pmgr-soc-ps+0x3fe8 bit 15, +0x3fec bit 31) are clear
-	 * at macOS's commit.
+	 * (J815 26B131, notes/sleep-trace/t8142-j815-26B131-entry.md: DISPEXT0, DISPEXT1, DISP,
+	 * each SYS/FE up, the CPU word down in four steps, SYS/FE down, 159-137 ms before the S2R
+	 * timer; all six DISPEXT words are off at macOS's commit). Both external DCPs are bound on
+	 * J813/J815 now. macOS writes no pwrgate word for them. Their DARTs' PS write-disable bits
+	 * (trace pmgr-soc-ps+0x3fe8 bit 15, +0x3fec bit 31) are clear at macOS's commit.
 	 */
 	.ndisp = 3,
 	.display_order = { 1, 2, 0 },
