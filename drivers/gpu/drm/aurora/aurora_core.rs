@@ -3313,12 +3313,27 @@ mod tests {
             !shares(false, [(RENDER, false), (COMPUTE, false)]), !shares(false, []));
         /* A long head shares with long compute only, as before. */
         checks!(shares(true, [(COMPUTE, true)]), !shares(true, [(RENDER, true)]));
-        /* The renewals stay bounded: a short command that really hangs still times out. */
-        let (mut h, shared) = (HeadWatch::default(), shares(false, [(RENDER, true)]));
-        for n in 1..=14u64 {
-            assert_eq!(renew(&mut h, n * 2000, 2000, false, shared, None), Some(Renewal::Shared));
+        /* Both directions, as seen on J700: short compute beside a render that traces rays, and a
+         * short render beside compute that does. The first poll renews the short head, and one
+         * that really hangs still times out. */
+        for (short_qid, long_qid, engine) in [(42, 15, RENDER), (21, 43, COMPUTE)] {
+            let (short, busy) = (stamp_slot!(short_qid), stamp_slot!(long_qid));
+            let (_s, _) = ok!(short.push(engine == RENDER));
+            let (_b, stamp) = ok!(busy.push(engine == COMPUTE));
+            checks!(!shares(short.head_long(), [(engine, busy.head_long())]));
+            busy.set_ray(stamp, true, false);
+            let (long, shared) =
+                (short.head_long(), shares(short.head_long(), [(engine, busy.head_long())]));
+            checks!(!long, shared);
+            let mut h = HeadWatch::default();
+            for n in 1..=14u64 {
+                let why = renew(&mut h, n * 2000, 2000, long, shared, None);
+                assert_eq!(why, Some(Renewal::Shared));
+            }
+            eqs!(renew(&mut h, 30_000, 2000, long, shared, None) => None);
+            short.abort_all(ENODATA);
+            busy.abort_all(ENODATA);
         }
-        eqs!(renew(&mut h, 30_000, 2000, false, shared, None) => None);
     }
 
     #[test] fn test_g17p_progress_rule_j700_row() {
