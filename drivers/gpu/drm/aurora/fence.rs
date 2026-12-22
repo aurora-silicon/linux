@@ -548,6 +548,9 @@ struct StampEntry {
     watch_carried: bool,
     firmware_consumer: bool,
     producers: [Option<Fence>; 2],
+    /// The newest command on another ring of its own queue it waits for in its firmware ring. It
+    /// only says when this command could start: unlike one of `producers`, it does not fail it.
+    ring_wait: Option<Fence>,
     classic_pins: [Option<crate::fw::ClassicPipePinGuard>; 2],
     initbm: bool,
     long: bool,
@@ -564,6 +567,18 @@ pub(crate) struct WatchAccount {
 }
 
 impl StampEntry {
+    /// When the engine could start the command: its slot let it at `from`, and the commands it
+    /// waits for in its firmware ring were done. While one of them is not, that is `now` at the
+    /// earliest. The one of its own queue counts only with `own_queue`.
+    fn runnable_ns(&self, from: u64, now: u64, own_queue: bool) -> u64 {
+        Iterator::chain(self.producers.iter(), own_queue.then_some(&self.ring_wait))
+            .flatten()
+            .fold(from, |at, f| match shim::fence_signaled_ns(f.raw()) {
+                0 => at.max(now),
+                done => at.max(done),
+            })
+    }
+
     const fn empty() -> Self {
         Self {
             stamp_value: 0,
@@ -586,6 +601,7 @@ impl StampEntry {
             watch_carried: false,
             firmware_consumer: false,
             producers: [None, None],
+            ring_wait: None,
             classic_pins: [None, None],
             initbm: false,
             long: false,
@@ -1185,6 +1201,7 @@ impl StampSlot {
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
                 producers: [None, None],
+                ring_wait: None,
                 classic_pins: [None, None],
                 initbm: false,
                 long: false,
@@ -1257,6 +1274,20 @@ impl StampSlot {
         };
         drop(drops);
         pending
+    }
+
+    /// The fence of the in-flight Classic command that writes the stamp `target`.
+    pub(crate) fn classic_pending_at(&self, target: u32) -> Option<Fence> {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if (e.stamp_value as u32).wrapping_mul(0x100) == target {
+                return e.fence.clone();
+            }
+            i = i.wrapping_add(1);
+        }
+        None
     }
 
     pub(crate) fn pending_fence(&self, stamp: u64) -> Option<Fence> {
@@ -1602,6 +1633,29 @@ impl StampSlot {
         (g.head != g.tail && since != 0).then_some(since)
     }
 
+    /// Since when the engine could run the oldest command, as of `now`: the slot's last progress,
+    /// or the end of the last command it waited for in its firmware ring ([`Self::set_producer`],
+    /// [`Self::set_ring_wait`]). It is `now` while it still waits; the slot of the command it waits
+    /// for answers for that time.
+    pub(crate) fn runnable_since(&self, now: u64) -> Option<u64> {
+        let g = self.inner.lock();
+        let since = self.progress_ns.load(Ordering::Relaxed);
+        (g.head != g.tail && since != 0)
+            .then(|| g.ring[g.tail & STAMP_RING_MASK].runnable_ns(since, now, true))
+    }
+
+    /// Since when the oldest command counts as running, as of `now`, for the rules that keep long
+    /// compute apart from renders. Time behind a command of another queue in its firmware ring does
+    /// not count, as that wait used to be on the CPU. Time behind one of its own queue does, as it
+    /// always has: a render beside long compute of its VM can cost the GPU, so what a program with
+    /// one queue may run side by side does not change.
+    pub(crate) fn running_since(&self, now: u64) -> u64 {
+        let g = self.inner.lock();
+        let from = self.retired_at_ns.load(Ordering::Relaxed);
+        if g.head == g.tail { return from; }
+        g.ring[g.tail & STAMP_RING_MASK].runnable_ns(from, now, false)
+    }
+
     pub(crate) fn head_published(&self) -> Option<u64> {
         let g = self.inner.lock();
         (g.head != g.tail).then(|| g.ring[g.tail & STAMP_RING_MASK].published)
@@ -1922,6 +1976,20 @@ impl StampSlot {
         drop(pin);
     }
 
+    /// Records that `stamp` waits in its firmware ring for `on`, a command of its own queue.
+    pub(crate) fn set_ring_wait(&self, stamp: u64, on: Fence) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value == stamp {
+                e.ring_wait = Some(on);
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
@@ -2116,7 +2184,9 @@ impl StampSlot {
                         if let Some((start, end)) = pass {
                             on_pass(start, end);
                         } else if gpu_ts != 0 {
-                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
+                            let e = &inner.ring[idx];
+                            let from = e.published_ns.max(prev_retired_ns);
+                            let started = e.runnable_ns(from, cur_now_ns, false);
                             let freq = shim::timer_freq();
                             if started != 0 && freq != 0 {
                                 let dur_ns = cur_now_ns.saturating_sub(started).max(1);
@@ -2136,9 +2206,9 @@ impl StampSlot {
                                         .min(u64::from(u32::MAX)) as u32
                                 }
                                 None => {
-                                    let started = inner.ring[idx]
-                                        .published_ns
-                                        .max(prev_retired_ns);
+                                    let e = &inner.ring[idx];
+                                    let from = e.published_ns.max(prev_retired_ns);
+                                    let started = e.runnable_ns(from, cur_now_ns, false);
                                     if started != 0 {
                                         (cur_now_ns.saturating_sub(started) / 1000)
                                             .min(u64::from(u32::MAX)) as u32

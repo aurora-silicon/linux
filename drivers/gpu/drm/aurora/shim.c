@@ -185,6 +185,7 @@ void aurora_shim_flush_inval_range(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
 void aurora_shim_dsb_ld(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
+u64 aurora_shim_fence_signaled_ns(struct dma_fence *fence);
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
 void *aurora_shim_out_alloc(void);
@@ -1661,6 +1662,15 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 	/* Pair with setting SIGNALED_BIT before the caller reads fence->error. */
 	smp_rmb();
 	return true;
+}
+
+/* When @fence signaled, on the ktime_get() clock; 0 while it has not. */
+u64 aurora_shim_fence_signaled_ns(struct dma_fence *fence)
+{
+	/* Pairs with smp_mb__before_atomic() in dma_fence_signal_timestamp_locked(). */
+	if (!fence || !test_bit_acquire(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags))
+		return 0;
+	return ktime_to_ns(fence->timestamp);
 }
 
 #define AURORA_OUT_CHILDREN 8
