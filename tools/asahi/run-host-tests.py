@@ -821,6 +821,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-quirk',), []),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
+    'brcmf-awdl-toggle-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-create-gate', 'gate-destroy', 'readonly-param', 'boot-hide-cmd'), out()),
     'brcmf-bss-tests.py': [(out(), PASS)],
     'brcmf-cipher-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
