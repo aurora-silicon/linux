@@ -1687,6 +1687,8 @@ struct apple_dcp {
 	bool s2r_pmc_restore;
 	/* A failed start left domains up undrained: no restart until the driver binds again. */
 	bool s2r_start_stuck;
+	/* The restart cleared @crashed: the connector's return is still to be announced. */
+	bool s2r_crash_forgotten;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 #endif
@@ -2452,6 +2454,7 @@ bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
 void iomfb_queue_timeout(struct work_struct *work);
+void dcp_s2r_forget_crash(struct apple_dcp *dcp);
 void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 #endif
 
