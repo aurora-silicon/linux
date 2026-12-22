@@ -581,8 +581,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * H17P's external pipe rejects scaling and requires the primary
 	 * to cover the frame. Check both here so a TEST_ONLY commit can
 	 * fall back to composition. A 1:1 crop covering the CRTC is fine.
+	 * The rule is the same on firmware 27 (hw.single_full_frame).
 	 */
-	if (target && dcp_is_external_h17p(target))
+	if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))
 		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
 							  DRM_PLANE_NO_SCALING,
 							  DRM_PLANE_NO_SCALING,

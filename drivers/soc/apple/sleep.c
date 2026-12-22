@@ -2859,6 +2859,17 @@ unsigned int apple_sleep_smc_settle_ms(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_settle_ms);
 
+unsigned int apple_sleep_smc_entry_ms(void)
+{
+	const struct apple_sleep_smc_policy *p = apple_sleep_smc_policy();
+
+	if (!p)
+		return apple_sleep_smc_settle_ms();
+	return DIV_ROUND_UP(p->warn_to_pmvc_us + p->pmvc_to_slpa_us + p->slpa_to_idle_us +
+			    p->idle_to_timer_us, USEC_PER_MSEC);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_smc_entry_ms);
+
 bool apple_sleep_sep_dev_disable(void)
 {
 	return apple_sleep && apple_sleep->soc->sep_dev_disable;
