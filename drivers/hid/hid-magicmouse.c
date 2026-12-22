@@ -1722,6 +1722,10 @@ static int magicmouse_raw_event(struct hid_device *hdev,
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 
+	/* A USB device kept only for its battery has no input device. */
+	if (!msc->input)
+		return 0;
+
 	return msc->input_ops.raw_event(hdev, report, data, size);
 }
 
