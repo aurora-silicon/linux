@@ -10694,6 +10694,15 @@ mod tests {
                  ce.begin_prepare(true, quiet, 11) => Err(EBUSY));
             checks!(!ce.allows_open());
         }
+        // Parked by a dark wake, and the sleep after it failed before `.prepare`: restarted once
+        // the suspend is over, although that attempt saw no firmware resume of its own.
+        let mut dw = armed_prep(10);
+        checks!(!dw.is_parked());
+        eqs!(dw.on_complete(true, true, true, 11, true) => CA::DeferDarkWake);
+        checks!(dw.is_parked(), matches!(dw.on_complete(false, false, false, 11, false),
+                                         CA::WarmRestart { .. }), !dw.is_parked());
+        dw.finish_restart(true);
+        eqs!(dw.state() => St::Running);
         let mut wf = armed_prep(10);
         checks!(matches!(wf.on_complete(true, true, true, 11, false), CA::WarmRestart { .. }));
         wf.finish_restart(false);

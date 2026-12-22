@@ -14431,6 +14431,17 @@ impl Firmware {
         }
     }
 
+    /// The system suspend is over and user space runs again. `.complete` has restarted the GPU
+    /// unless a dark wake parked it and the sleep after that failed before this device's
+    /// `.prepare`: then `.complete` did not run again, and every submission waits for the restart.
+    pub(crate) fn stage_a_post_suspend(&self) {
+        if !self.stage_a.lock().is_parked() { return; }
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev, "dark wake over without a resume: restarting the GPU now\n");
+        }
+        self.stage_a_complete();
+    }
+
     pub(crate) fn stage_a_complete(&self) {
         let commit: *mut c_void = swap_ptr(&self.stage_a_commit);
         let auto_live = self.stage_a.lock().is_auto_live();
