@@ -6266,6 +6266,13 @@ pub(crate) fn vacate_open_g17p_render_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Whether a queue's second render graph has to stay for now ([`Queue::reclaim_render_siblings`]).
+/// Without its bulk memory (`has_bulk`), a submit may be mapping the graph's fixed ranges, or the
+/// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
+pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
+    !has_bulk && claimed
+}
+
 /// [`Queue::qid`] of a queue that holds no compute QID.
 pub(crate) const NO_QID: u32 = u32::MAX;
 
@@ -15039,6 +15046,11 @@ impl Queue {
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                                && !g.render_sibling.as_ref().is_some_and(|sib| {
+                                    render_sibling_pinned(
+                                        sib.graph.bulk.is_some(), q.g17p_claimed(true),
+                                    )
+                                })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
@@ -15667,6 +15679,15 @@ mod render_overlap_tests {
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
         assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_render_sibling_pinned() {
+        /* The idle shrink took the bulk memory, or a submit brings it back: the graph stays. */
+        assert!(render_sibling_pinned(false, true));
+        /* Nothing is being mapped: an idle graph goes back, also from a queue that submits. */
+        assert!(!render_sibling_pinned(false, false));
+        assert!(!render_sibling_pinned(true, true));
+        assert!(!render_sibling_pinned(true, false));
     }
     #[test]
     fn test_parked_queue_carries_its_stamp() {
