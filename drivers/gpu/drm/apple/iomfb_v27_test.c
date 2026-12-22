@@ -3429,6 +3429,17 @@ static void v27_dfb_register_reply_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_bit1_only));
 }
 
+static void v27_notification_callbacks_test(struct kunit *test)
+{
+	/* D593: 8-byte HDCP encryption-status notification, 0-byte reply. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(593, 0x8, 0x0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(593, 0x4, 0x0));
+
+	/* D600: 4-byte gated console-mode notification, 0-byte reply. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(600, 0x4, 0x0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -3479,6 +3490,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
 	KUNIT_CASE(v27_dfb_register_reply_test),
+	KUNIT_CASE(v27_notification_callbacks_test),
 	{}
 };
 
