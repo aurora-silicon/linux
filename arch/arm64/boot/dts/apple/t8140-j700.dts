@@ -816,17 +816,13 @@
 };
 
 /*
- * The always-on GPIO bank, as on the J616s: the AP takes none of its
- * interrupts. Line 20 is the secure-repair enable and is never requested;
- * the other reserved lines are configured by the firmware before Linux
- * boots (line 27 is driven high) and have no known user.
+ * The always-on GPIO bank. Line 20 is the secure-repair enable and is never
+ * requested; the other reserved lines are configured by the firmware before
+ * Linux boots (line 27 is driven high) and have no known user.
  */
 &pinctrl_nub {
 	gpio-reserved-ranges = <5 1>, <10 1>, <20 1>, <23 1>, <27 3>;
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &smc_gpio {
