@@ -1016,6 +1016,12 @@ static int apple_pmp_report_wait_t8122_14(struct device *supplier, unsigned int 
 					     timeout_ms);
 }
 
+static const struct of_device_id apple_pmp_t8122_25g83_report_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report" },
+	{ .compatible = "apple,j613-25g83-pmp-report" },
+	{}
+};
+
 /* The native 25G83 PMP starts through its supplier topology, after requests
  * are seeded. Its report is pinned against removal while readiness is read.
  */
@@ -1034,8 +1040,8 @@ int apple_pmp_report_wait_supplier_ready(struct device *supplier, unsigned int t
 			return apple_pmp_report_wait_t8122_14(supplier, timeout_ms);
 		return apple_pmp_report_wait_t6030_14(supplier, timeout_ms);
 	}
-	if (!np || !of_device_is_compatible(np, t8132 ?
-		"apple,t8132-pmp-v2-report" : "apple,j613-25g83-pmp-report")) {
+	if (!np || !(t8132 ? of_device_is_compatible(np, "apple,t8132-pmp-v2-report") :
+		     !!of_match_node(apple_pmp_t8122_25g83_report_match, np))) {
 		of_node_put(np);
 		return -ENODEV;
 	}
@@ -1305,14 +1311,11 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 
 		selected = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
 			!strcmp(opt, "1") &&
-			of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report");
+			of_match_node(apple_pmp_t8122_25g83_report_match, rep->dev->of_node);
 		of_node_put(chosen);
 		if (!selected)
 			return 0;
 	}
-	if (!of_machine_is_compatible("apple,j613") ||
-	    !of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report"))
-		return -ENODEV;
 	for_each_compatible_node(pmp, NULL, "apple,t8122-pmp-v2") {
 		link = of_parse_phandle(pmp, "apple,pmp-report", 0);
 		if (link != rep->dev->of_node || !of_device_is_available(pmp)) {
@@ -2579,6 +2582,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,j613-25g83-pmp-report", .data = &apple_pmp_offsets_j613_25g83 },
 	{ .compatible = "apple,t6000-pmp-v2-report", .data = &apple_pmp_offsets_t600x },
 	{ .compatible = "apple,t6020-pmp-v2-report", .data = &apple_pmp_offsets_t602x },
