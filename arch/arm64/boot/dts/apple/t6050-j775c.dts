@@ -2288,6 +2288,7 @@
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "ane_sys";
+				power-domains = <&ps_fab8_soc>, <&ps_fab9_soc>;
 				status = "okay";
 			};
 
@@ -2626,7 +2627,7 @@
 				status = "disabled";
 			};
 
-			power-controller@288 {
+			ps_fab8_soc: power-controller@288 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x288 0x04>;
@@ -2816,7 +2817,7 @@
 				status = "disabled";
 			};
 
-			power-controller@398 {
+			ps_fab9_soc: power-controller@398 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x398 0x04>;
@@ -2824,7 +2825,8 @@
 				#reset-cells = <0x00>;
 				label = "fab9-soc";
 				power-domains = <&{/soc/power-management@280600000/power-controller@1d8}>;
-				status = "disabled";
+				apple,firmware-owned;
+				status = "okay";
 			};
 
 			power-controller@3a0 {
@@ -3568,6 +3570,8 @@
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
 			reg = <0x05 0x9800000 0x00 0xc000 0x05 0x9810000 0x00 0x4000>;
 			#iommu-cells = <0x01>;
+			apple,dma-range = <0x00 0x00 0x400 0x00>;
+			apple,bypass-sids = <10 13>;
 			interrupts = <0x00 0x00 0x3bb 0x04>;
 			power-domains = <&ps_ane_sys>;
 			status = "okay";
@@ -3578,6 +3582,8 @@
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
 			reg = <0x05 0x9820000 0x00 0xc000>;
 			#iommu-cells = <0x01>;
+			apple,dma-range = <0x00 0x00 0x400 0x00>;
+			apple,bypass-sids = <10 13>;
 			interrupts = <0x00 0x00 0x3bb 0x04>;
 			power-domains = <&ps_ane_sys>;
 			status = "okay";
@@ -3587,6 +3593,8 @@
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
 			reg = <0x05 0x9840000 0x00 0xc000>;
 			#iommu-cells = <0x01>;
+			apple,dma-range = <0x00 0x00 0x400 0x00>;
+			apple,bypass-sids = <10 13>;
 			interrupts = <0x00 0x00 0x3bb 0x04>;
 			power-domains = <&ps_ane_sys>;
 			status = "okay";
