@@ -9511,6 +9511,7 @@ impl Firmware {
                 power::ClpcBusyAction::Set(permille) => {
                     shim::clpc_set_busy_exec(raw, permille, exec_permille);
                 }
+                power::ClpcBusyAction::IdleReset => shim::clpc_idle_reset(raw),
                 power::ClpcBusyAction::Clear => shim::clpc_clear_busy(raw),
             }
         }
@@ -11071,21 +11072,17 @@ impl Firmware {
     const CLPC_COMPUTE_ONLY_LINGER_NS: u64 = 50_000_000;
 
     #[inline]
-    fn clpc_force_full(&self, now_ns: u64) -> bool {
-        self.feed.force_full_effort(now_ns)
-            || now_ns < self.clpc_compute_only_until.load(Ordering::Acquire)
-    }
-
-    #[inline]
     fn sync_clpc_force_full(&self, now_ns: u64) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let force_full = self.clpc_force_full(now_ns);
+        let feed_boost = self.feed.force_full_effort(now_ns);
+        let force_full =
+            feed_boost || now_ns < self.clpc_compute_only_until.load(Ordering::Acquire);
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
         let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
         if !raw.is_null() {
-            shim::clpc_set_force_full(raw, force_full);
+            shim::clpc_set_force_full(raw, force_full, feed_boost);
         }
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }

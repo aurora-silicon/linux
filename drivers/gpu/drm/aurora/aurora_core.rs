@@ -2727,11 +2727,11 @@ mod tests {
         eqs!(act => Some(A::Set(100)));
         // After drain, idle-clear timer is armed even if governor is at FLOOR.
         checks!(s.next_check(T0 + WIN).is_some());
-        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from last drain, emits Clear and stops timer.
+        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from drain, emits IdleReset and stops timer.
         let last_drain = T0 + 9 * 20_000_000 + 2_000_000;
         eqs!(
             s.on_service(last_drain + IDLE_RST - 1, false) => None,
-            s.on_service(last_drain + IDLE_RST, false) => Some(A::Clear),
+            s.on_service(last_drain + IDLE_RST, false) => Some(A::IdleReset),
             s.next_check(last_drain + IDLE_RST) => None
         );
 
@@ -2749,11 +2749,27 @@ mod tests {
         eqs!(s2.on_service(t_burst + LONG_NS, true) => Some(A::Set(1000)));
         checks!(s2.steady_until().is_some());
 
-        // Resume after >= IDLE_RST clears stale busy share so cold bursts start at top column.
+        // Resume after >= IDLE_RST emits IdleReset while keeping below_top armed so cold
+        // light frames wake at level 0 and genuine sustained/high-duty bursts still lift.
         let mut s3 = ClpcBusyShare::new();
         let _ = s3.on_publish(T0);
         let _ = s3.on_drain(T0 + 5_000_000);
-        eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+        let t_cold = T0 + 5_000_000 + IDLE_RST;
+        eqs!(s3.on_publish(t_cold) => Some(A::IdleReset));
+        eqs!(s3.on_service(t_cold + LONG_NS, true) => Some(A::Set(1000)));
+        checks!(s3.steady_until().is_some());
+
+        // Idle reset via on_service also keeps below_top armed for cold high-duty lift.
+        let mut s3b = ClpcBusyShare::new();
+        let _ = s3b.on_publish(T0);
+        let _ = s3b.on_drain(T0 + 5_000_000);
+        let t_idle = T0 + 5_000_000 + IDLE_RST;
+        eqs!(s3b.on_service(t_idle, false) => Some(A::IdleReset));
+        let t_hi = t_idle + 50_000_000;
+        eqs!(s3b.on_publish(t_hi) => None);
+        eqs!(s3b.on_drain(t_hi + 25_000_000) => None);
+        eqs!(s3b.on_publish(t_hi + 27_000_000) => None);
+        eqs!(s3b.on_service(t_hi + LONG_NS, true) => Some(A::Set(1000)));
 
         // High-duty partial window (>= 800 permille over >= LONG_NS) lifts immediately to 1000
         // even with brief drain gaps that prevent a single unbroken LONG_NS run (SKSM/G18 #5366).
@@ -15429,7 +15445,7 @@ mod tests {
         eqs!(s_inf.on_drain(T0 + WIN + 5_000_000) => None);
         s_inf.record_exec(1_000_000, true);
         let t_post = T0 + WIN + 5_000_000 + IDLE_RST;
-        eqs!(s_inf.on_publish(t_post) => Some(A::Clear));
+        eqs!(s_inf.on_publish(t_post) => Some(A::IdleReset));
         s_inf.record_exec(2_000_000, false);
         eqs!(s_inf.on_drain(t_post + 10_000_000) => None);
         eqs!(s_inf.on_publish(t_post + 105_000_000) => None);
@@ -15694,7 +15710,7 @@ mod tests {
         // Drain at 80 ms, then idle service past IDLE_RST drops to None (0 Hz).
         eqs!(s_ka.on_drain(T0 + 80 * MS) => None);
         let idle_clear = T0 + 80 * MS + IDLE_RST;
-        eqs!(s_ka.on_service(idle_clear, false) => Some(A::Clear));
+        eqs!(s_ka.on_service(idle_clear, false) => Some(A::IdleReset));
         eqs!(
             sksm_clpc_schedule(
                 ka_armed, idle_clear, sksm_clpc_next_check(s_ka.next_check(idle_clear), false),
