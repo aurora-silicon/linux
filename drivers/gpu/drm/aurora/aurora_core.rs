@@ -5027,6 +5027,12 @@ mod tests {
         ] { eqs!(wait(done, kick, elapsed, B) => exp); }
     }
 
+    /// Whether lockdep still checks locks. Its first report turns it off until reboot.
+    fn lockdep_on() -> bool {
+        // SAFETY: `debug_locks` is a static int that every configuration has.
+        unsafe { core::ptr::read_volatile(&raw const kernel::bindings::debug_locks) != 0 }
+    }
+
     #[test] fn test_m5_install_retry_on_event_pass() {
         use core::sync::atomic::{AtomicU32, Ordering};
         use kernel::dma_fence::RawDmaFence;
@@ -5072,8 +5078,11 @@ mod tests {
             wait_runs(2);
         }
         shim::work_disable(pw); shim::work_destroy(pw);
+        // The timer signals this one, in a context that allows the fence's locks.
+        let lockdep = lockdep_on();
         let h = ok!(ok!(p.wait(p.observe(), 1_000_000)));
         checks!(shim::fence_wait(h.raw(), 1000).is_ok());
+        eqs!(lockdep_on() => lockdep);
     }
 
     #[test] fn test_classic_lease_on_worker() {

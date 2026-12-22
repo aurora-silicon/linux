@@ -2715,8 +2715,9 @@ void *aurora_shim_progress_alloc(void)
 	if (p) {
 		spin_lock_init(&p->lock);
 		p->context = dma_fence_context_alloc(1);
+		/* Not _HARD: the callback signals a fence under spinlock_t locks. */
 		hrtimer_setup(&p->timer, aurora_progress_timer, CLOCK_MONOTONIC,
-			      HRTIMER_MODE_REL_HARD);
+			      HRTIMER_MODE_REL);
 	}
 	return p;
 }
@@ -2753,7 +2754,7 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 			WRITE_ONCE(p->fence, fence);
 			nf = NULL;
 			hrtimer_start(&p->timer, ns_to_ktime(slice_ns),
-				      HRTIMER_MODE_REL_HARD);
+				      HRTIMER_MODE_REL);
 		}
 		if (fence)
 			dma_fence_get(fence);
