@@ -1,7 +1,0 @@
-[
-  {"name": "debian", "repository": "aurora-silicon/debian-aurora", "ref": "feat/linux-aurora-shared-build-20261221", "arch": "amd64"},
-  {"name": "ubuntu", "repository": "aurora-silicon/ubuntu-aurora", "ref": "feat/linux-aurora-shared-build-20261221", "arch": "amd64"},
-  {"name": "arch", "repository": "aurora-silicon/alarm-aurora", "ref": "feat/linux-aurora-74-after-beta3-20261222", "arch": "arm64"},
-  {"name": "fedora", "repository": "aurora-silicon/fedora-aurora", "ref": "feat/kernel-aurora-shared-build-20261221", "arch": "arm64"},
-  {"name": "nixos", "repository": "aurora-silicon/nixos-aurora", "ref": "feat/kernel-shared-build-20261221", "arch": "arm64"}
-]

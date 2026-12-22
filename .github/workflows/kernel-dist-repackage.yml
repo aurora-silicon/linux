@@ -28,7 +28,6 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/kernel-dist-repackage.yml'
-      - '.github/kernel-dist/distros.json'
       - '.github/kernel-dist/repackage.sh'
       - '.github/kernel-dist/retarget.py'
 
@@ -36,49 +35,30 @@ permissions:
   contents: read
 
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      distros: ${{ steps.plan.outputs.distros }}
-      release: ${{ steps.plan.outputs.release }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-          sparse-checkout: .github/kernel-dist
-      - id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ inputs.commit }}
-          RELEASE: ${{ inputs.release }}
-        run: |
-          set -euo pipefail
-          if [[ -z $COMMIT && -z $RELEASE ]]; then
-            RELEASE=$(gh release list --limit 100 --json tagName,publishedAt \
-              -q '[.[] | select(.tagName | startswith("dist-"))] | sort_by(.publishedAt) | last | .tagName | ltrimstr("dist-")')
-          fi
-          [[ -n $COMMIT || $RELEASE =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?-aurora[0-9]+$ ]] ||
-            { echo "::error::no such published kernel: $RELEASE"; exit 1; }
-          printf 'release=%s\ndistros=%s\n' "$RELEASE" "$(jq -c . .github/kernel-dist/distros.json)" | tee -a "$GITHUB_OUTPUT"
-
   repackage:
-    name: ${{ matrix.distro.name }}
-    needs: plan
+    name: ${{ matrix.name }}
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          (matrix.distro.arch == 'arm64' && 'namespace-profile-linux-arm64-8x16' ||
+          (matrix.arch == 'arm64' && 'namespace-profile-linux-arm64-8x16' ||
            'namespace-profile-linux-amd64-build') ||
-          (matrix.distro.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+          (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        distro: ${{ fromJSON(needs.plan.outputs.distros) }}
+        include:
+          - {name: debian, repository: aurora-silicon/debian-aurora, arch: amd64,
+             ref: feat/linux-aurora-shared-build-20261221}
+          - {name: ubuntu, repository: aurora-silicon/ubuntu-aurora, arch: amd64,
+             ref: feat/linux-aurora-shared-build-20261221}
+          - {name: arch, repository: aurora-silicon/alarm-aurora, arch: arm64,
+             ref: feat/linux-aurora-74-after-beta3-20261222}
+          - {name: fedora, repository: aurora-silicon/fedora-aurora, arch: arm64,
+             ref: feat/kernel-aurora-shared-build-20261221}
+          - {name: nixos, repository: aurora-silicon/nixos-aurora, arch: arm64,
+             ref: feat/kernel-shared-build-20261221}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,10 +68,10 @@ jobs:
           path: linux
       - uses: actions/checkout@v4
         with:
-          repository: ${{ matrix.distro.repository }}
-          ref: ${{ matrix.distro.ref }}
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
           # Debian and Ubuntu date the changelog from the recipe's last commit.
-          fetch-depth: ${{ matrix.distro.arch == 'amd64' && '0' || '1' }}
+          fetch-depth: ${{ matrix.arch == 'amd64' && '0' || '1' }}
           persist-credentials: false
           path: distro
       - uses: actions/download-artifact@v4
@@ -100,21 +80,27 @@ jobs:
           name: kernel-dist-${{ inputs.commit }}
           path: dist
       - name: Download the published kernel
-        if: needs.plan.outputs.release != ''
+        if: inputs.commit == ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE: ${{ needs.plan.outputs.release }}
+          RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          gh release download "dist-$RELEASE" --pattern "kernel-dist-$RELEASE.tar.xz" --dir dist
+          # Builds of a release/ branch have the tag dist-release-<release>.
+          tags=$(gh release list --limit 100 --json tagName,publishedAt \
+            -q '[.[] | select(.tagName | test("^dist-(release-)?[0-9]"))] | sort_by(.publishedAt) | reverse | .[].tagName')
+          tag=$(grep -xE "dist-(release-)?${RELEASE:-.*}" <<<"$tags" | head -1) || true
+          [[ -n $tag ]] || { echo "::error::no published kernel ${RELEASE:-at all}"; exit 1; }
+          RELEASE=${tag#dist-} RELEASE=${RELEASE#release-}
+          gh release download "$tag" --pattern "kernel-dist-$RELEASE.tar.xz" --dir dist
           gh attestation verify "dist/kernel-dist-$RELEASE.tar.xz" --repo "$GH_REPO" --source-ref refs/heads/main \
             --signer-workflow "$GH_REPO/.github/workflows/kernel-dist.yml" --deny-self-hosted-runners
           for file in kernel.release source.commit; do
             tar -xJOf "dist/kernel-dist-$RELEASE.tar.xz" "kernel-dist-$RELEASE/$file" > "dist/$file"
           done
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
-        if: matrix.distro.name == 'nixos'
+        if: matrix.name == 'nixos'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -122,7 +108,7 @@ jobs:
             extra-trusted-public-keys = aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14=
       - name: Build the package
         env:
-          DISTRO: ${{ matrix.distro.name }}
+          DISTRO: ${{ matrix.name }}
         run: |
           set -euo pipefail
           krel=$(cat dist/kernel.release)
@@ -130,7 +116,7 @@ jobs:
             "dist/kernel-dist-$krel.tar.xz" "$(cat dist/source.commit)" "$krel" packages
       - uses: actions/upload-artifact@v4
         with:
-          name: kernel-package-${{ matrix.distro.name }}
+          name: kernel-package-${{ matrix.name }}
           path: packages/
           retention-days: 7
           compression-level: 0

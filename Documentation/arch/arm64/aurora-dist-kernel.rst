@@ -70,8 +70,7 @@ and publishes ``kernel-dist-<release>.tar.xz`` in the prerelease
 URL and SHA-256 to pin. A commit is published only once.
 
 The ``kernel-dist-repackage`` workflow builds the package of every distribution
-in ``.github/kernel-dist/distros.json`` from one archive and keeps them as
-artifacts of the run. That shows that the packaging accepts a kernel before it
+from one archive and keeps them as artifacts of the run. That shows that the packaging accepts a kernel before it
 is pinned. Started by hand it takes a published kernel, by default the newest.
 The packages are not signed: each distribution builds, signs and publishes its
 own in its own repository.
