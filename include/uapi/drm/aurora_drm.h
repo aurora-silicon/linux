@@ -119,6 +119,18 @@ enum drm_aurora_cap_flags {
  * and QUEUE_CREATE accepts render_scs_layout. Only reported with
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
  *
+ * DRM_AURORA_FEAT_RAY_QUERY_RESOURCES: HAL300 firmware on a GPU with Gen1 ray
+ * query registers (A18 Pro on 27.2): compute and render packets run Gen1 ray
+ * queries whose scratch the kernel sizes from the packet's own program list, as
+ * stock's DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES. DRM_AURORA_PKT_RENDER packets
+ * accept the two-entry DRM_AURORA_SUB_RAY_QUERY sub-block of
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY beside a DRM_AURORA_SUB_RESOURCES or
+ * DRM_AURORA_SUB_RENDER_PROGRAMS_V2 one. QUEUE_CREATE takes no reservation:
+ * render_scs_layout must be zero. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, DRM_AURORA_FEAT_COMPUTE_RESOURCES and
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
+ *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
  * thread-invariant spill reservation in word 1.
@@ -222,6 +234,8 @@ enum drm_aurora_feat_compat_flags {
 	 * this bit, such packets are refused with EINVAL.
 	 */
 	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
+	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
+	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 };
 
 enum drm_aurora_sched_tier {
@@ -870,10 +884,14 @@ struct drm_aurora_attachment {
  * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
  * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
  * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
- * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
- * packet only. An all-zero entry runs no ray queries. Malformed values are
- * refused with EINVAL; the sub-block on any other packet type or device is
- * refused with EOPNOTSUPP.
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY or DRM_AURORA_FEAT_RAY_QUERY_RESOURCES. At
+ * most one per packet; it describes that packet only. An all-zero entry runs no
+ * ray queries. Malformed values are refused with EINVAL; the sub-block on any
+ * other packet type or device is refused with EOPNOTSUPP.
+ *
+ * With DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, scratch on a packet without a
+ * program list is refused with EINVAL, as are a nonzero auxiliary and a
+ * scs_layout with cliques but neither user nor driver bytes.
  */
 
 /**
@@ -889,7 +907,8 @@ struct drm_aurora_ray_query {
 	__u64 scs_layout;
 	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
 	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
-	 * Zero otherwise. */
+	 * Zero otherwise, and with DRM_AURORA_FEAT_RAY_QUERY_RESOURCES.
+	 */
 	__u32 auxiliary;
 	__u32 pad;			/* MBZ */
 	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */
