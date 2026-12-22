@@ -2710,6 +2710,84 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 }
 EXPORT_SYMBOL_GPL(cd321x_sleep_events);
 
+/* The events that wake the system: a cable came or went. */
+#define CD321X_SLEEP_WAKE_EVENTS	APPLE_CD_REG_INT_PLUG_EVENT
+
+/**
+ * cd321x_sleep_mask - Leave only cable events to wake the system
+ * @tps: The controller, awake, with its event interrupt armed as a wakeup
+ *
+ * The port goes on reporting status, power and data changes while the system
+ * enters sleep, and most of them follow from the entry itself: the display and
+ * the USB host behind the port stop. Any of them would abort the sleep. The
+ * events latched so far are acknowledged here; the resume reads the whole port
+ * state again, so none is lost.
+ *
+ * Return: true if a cable came or went since the prepare.
+ */
+bool cd321x_sleep_mask(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u64 event = 0;
+	u32 status;
+	int ret;
+
+	guard(mutex)(&tps->lock);
+	tps->sleep_masked = true;
+	ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, CD321X_SLEEP_WAKE_EVENTS);
+	if (!ret)
+		ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
+	if (!ret && event)
+		ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	if (!ret && (event & CD321X_SLEEP_WAKE_EVENTS))
+		ret = tps6598x_read32(tps, TPS_REG_STATUS, &status);
+	if (ret) {
+		dev_warn(tps->dev, "events not masked for the sleep: %d\n", ret);
+		return false;
+	}
+	dev_dbg(tps->dev, "sleep: events %#llx acknowledged\n", event);
+	/* A controller that was reset is set up again on resume */
+	cd321x_check_setup(cd321x, event);
+	if (!(event & CD321X_SLEEP_WAKE_EVENTS) ||
+	    !(status & TPS_STATUS_PLUG_PRESENT) == !cd321x->sleep_plug)
+		return false;
+	cd321x->sleep_plug = false;
+	return true;
+}
+EXPORT_SYMBOL_GPL(cd321x_sleep_mask);
+
+/**
+ * cd321x_sleep_unmask - Report all events again after cd321x_sleep_mask()
+ * @tps: The controller
+ * @awake: Whether it can be read
+ *
+ * The events latched meanwhile stay for the resume's revalidation. A mask that
+ * is not the sleep's means that the controller was reset: it is left for the
+ * setup check, which tells a reset by it, as is a controller that failed here.
+ */
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u64 event = 0, mask;
+	int ret = -EIO;
+
+	guard(mutex)(&tps->lock);
+	if (!tps->sleep_masked)
+		return;
+	tps->sleep_masked = false;
+	if (awake)
+		ret = tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask);
+	if (!ret && mask != CD321X_SLEEP_WAKE_EVENTS)
+		ret = -ENODEV;
+	if (!ret && !tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event))
+		dev_dbg(tps->dev, "sleep: events %#llx while asleep\n", event);
+	if (!ret)
+		ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_irq_mask(tps));
+	if (ret)
+		cd321x_setup_restart(&cd321x->pm);
+}
+EXPORT_SYMBOL_GPL(cd321x_sleep_unmask);
+
 /**
  * cd321x_wake_events - The first reads at the wake, as macOS makes them (J714s)
  * @tps: The controller, just woken with its bus's wake command, still in S3
