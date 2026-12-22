@@ -10,6 +10,7 @@
 #include <kunit/test.h>
 #include <linux/kmsg_dump.h>
 #include <linux/minmax.h>
+#include <linux/prandom.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
@@ -418,6 +419,7 @@ static void cl_test_dump_small_sections(struct kunit *test)
 		APPLE_RTKIT_CRASHLOG_STR, APPLE_RTKIT_CRASHLOG_VERSION,
 		APPLE_RTKIT_CRASHLOG_MBOX, APPLE_RTKIT_CRASHLOG_REGS,
 		APPLE_RTKIT_CRASHLOG_REGS_CL4, APPLE_RTKIT_CRASHLOG_TIME,
+		APPLE_RTKIT_CRASHLOG_AARCH32,
 	};
 	struct cl_test_ctx *ctx = test->priv;
 	size_t len = 0x20 + 0x10 + CL_TEST_SECTION;
@@ -750,6 +752,49 @@ static void cl_test_dump_long_strings(struct kunit *test)
 	KUNIT_SUCCEED(test);
 }
 
+/*
+ * What a crashing or wrapped log can leave behind: noise under valid fourccs,
+ * with sizes that fit, are cut off or run past the end. A read out of bounds
+ * runs into the guard page. The seed is fixed, so a failure repeats.
+ */
+static void cl_test_dump_garbage(struct kunit *test)
+{
+	static const u32 fourccs[] = {
+		APPLE_RTKIT_CRASHLOG_STR, APPLE_RTKIT_CRASHLOG_VERSION,
+		APPLE_RTKIT_CRASHLOG_MBOX, APPLE_RTKIT_CRASHLOG_TIME,
+		APPLE_RTKIT_CRASHLOG_AARCH32, APPLE_RTKIT_CRASHLOG_AARCH64,
+		APPLE_RTKIT_CRASHLOG_REGS_CL4, FOURCC('C', 'c', 's', 't'),
+	};
+	struct cl_test_ctx *ctx = test->priv;
+	struct rnd_state rnd;
+	size_t len, left;
+	u8 *bfr, *p;
+	u32 size;
+	int i;
+
+	prandom_seed_state(&rnd, 0x434c4845);
+	for (i = 0; i < 64; i++) {
+		len = 0x40 + prandom_u32_state(&rnd) % 0x7c0;
+		bfr = cl_test_tail(test, len);
+		prandom_bytes_state(&rnd, bfr, len);
+		cl_test_log(bfr, len, 0);
+		p = bfr + 0x20;
+		while ((left = bfr + len - p) >= CL_TEST_SECTION) {
+			size = CL_TEST_SECTION + prandom_u32_state(&rnd) % 0x400;
+			/* Mostly the last section: end it at, or just past, the log's end. */
+			if (size > left)
+				size = left + (i & 1);
+			cl_test_section(p, fourccs[prandom_u32_state(&rnd) %
+						   ARRAY_SIZE(fourccs)], size);
+			if (size > left)
+				break;
+			p += size;
+		}
+		apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+	}
+	KUNIT_SUCCEED(test);
+}
+
 static struct kunit_case apple_rtkit_crashlog_test_cases[] = {
 	KUNIT_CASE(cl_test_locate_bare),
 	KUNIT_CASE(cl_test_locate_bare_invalid),
@@ -768,6 +813,7 @@ static struct kunit_case apple_rtkit_crashlog_test_cases[] = {
 	KUNIT_CASE(cl_test_dump_short_payloads),
 	KUNIT_CASE(cl_test_dump_footerless_decodes),
 	KUNIT_CASE(cl_test_dump_long_strings),
+	KUNIT_CASE(cl_test_dump_garbage),
 	{}
 };
 
