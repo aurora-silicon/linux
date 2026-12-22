@@ -2415,12 +2415,12 @@ impl Tier3Runtime {
         self.render_slot.drain_retired_timestamps();
     }
 
-    /// `drain_retired_ts` for memory reclaim ([`StampSlot::drain_retired_timestamps_nowait`]).
-    pub(crate) fn drain_retired_ts_nowait(&self) {
+    /// [`StampSlot::take_retired_timestamps`] for every ring.
+    pub(crate) fn take_retired_ts(&self, into: &mut fence::TsDropList) {
         for slot in self.comp_slots.iter() {
-            slot.drain_retired_timestamps_nowait();
+            slot.take_retired_timestamps(into);
         }
-        self.render_slot.drain_retired_timestamps_nowait();
+        self.render_slot.take_retired_timestamps(into);
     }
 
     fn abort_in_flight(&self, err: Error) {

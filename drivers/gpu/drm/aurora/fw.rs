@@ -6698,10 +6698,10 @@ impl Firmware {
         rt.vm_idle_trylock(vm_uid)
     }
 
-    pub(crate) fn drain_tier3_timestamps_trylock(&self) {
+    pub(crate) fn take_tier3_timestamps_trylock(&self, into: &mut crate::fence::TsDropList) {
         let rt = self.tier3.try_lock().and_then(|g| g.clone());
         if let Some(rt) = rt {
-            rt.drain_retired_ts_nowait();
+            rt.take_retired_ts(into);
         }
     }
 

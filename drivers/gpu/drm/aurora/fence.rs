@@ -60,19 +60,6 @@ impl TsVmap {
     pub(crate) fn bo_raw(&self) -> *mut bindings::drm_gem_object {
         self.bo.as_raw()
     }
-
-    /// Drops `vmap` without sleeping on its object's reservation, for memory reclaim: a page
-    /// fault holds that lock while it allocates. Returns `vmap` if this was the last reference
-    /// and the object cannot be unmapped now.
-    fn release_nowait(vmap: Arc<Self>) -> Option<Arc<Self>> {
-        let mut last = Arc::into_unique_or_drop(vmap)?;
-        let this = last.as_mut().get_mut();
-        if !shim::gem_try_vunmap(this.bo.as_raw(), this.cookie) {
-            return Some(Arc::from(last));
-        }
-        this.cookie = core::ptr::null_mut();
-        None
-    }
 }
 
 impl Drop for TsVmap {
@@ -161,24 +148,9 @@ impl TsDropList {
         }
     }
 
-    /// Frees the nodes it can without sleeping and returns the rest ([`TsVmap::release_nowait`]).
-    fn release_nowait(mut self) -> Self {
-        let mut busy = Self::new();
-        while let Some(mut node) = self.head.take() {
-            self.head = node.next.take();
-            for i in (0..node.writes.len()).rev() {
-                let TimestampWrite { vmap, offset, which } = node.writes.swap_remove(i);
-                if let Some(vmap) = TsVmap::release_nowait(vmap) {
-                    /* Always fits: a write was just removed. */
-                    let write = TimestampWrite { vmap, offset, which };
-                    let _ = node.writes.push_within_capacity(write);
-                }
-            }
-            if !node.writes.is_empty() {
-                busy.push(node);
-            }
-        }
-        busy
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn len(&self) -> usize {
+        core::iter::successors(self.head.as_ref(), |node| node.next.as_ref()).count()
     }
 }
 
@@ -190,6 +162,67 @@ impl Drop for TsDropList {
             drop(node);
         }
     }
+}
+
+/// Frees retired timestamp mappings from a work item, for memory reclaim. Unmapping one and
+/// dropping the last reference to its object both take the object's reservation, which the task in
+/// reclaim, or one waiting for memory, may hold.
+#[pin_data(PinnedDrop)]
+pub(crate) struct TsReaper {
+    #[pin]
+    retired: SpinLockIrq<TsDropList>,
+    work: AtomicPtr<shim::WorkCtx>,
+}
+
+impl TsReaper {
+    pub(crate) fn new() -> Result<Pin<KBox<Self>>> {
+        let reaper = KBox::pin_init(
+            pin_init!(Self {
+                retired <- new_spinlock_irq!(TsDropList::new()),
+                work: AtomicPtr::new(core::ptr::null_mut()),
+            }),
+            GFP_KERNEL,
+        )?;
+        let ctx = core::ptr::from_ref(&*reaper).cast_mut().cast();
+        let work = shim::work_alloc(ts_reaper_cb, ctx);
+        if work.is_null() {
+            return Err(ENOMEM);
+        }
+        reaper.work.store(work, Ordering::Release);
+        Ok(reaper)
+    }
+
+    /// Leaves `retired` to the work item. Neither sleeps nor allocates.
+    pub(crate) fn defer(&self, retired: TsDropList) {
+        if retired.head.is_none() {
+            return;
+        }
+        self.retired.lock().append(retired);
+        shim::work_queue(self.work.load(Ordering::Acquire));
+    }
+
+    /// Waits for the work item and returns the number of mappings it left.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn flush(&self) -> usize {
+        shim::work_flush(self.work.load(Ordering::Acquire));
+        self.retired.lock().len()
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for TsReaper {
+    fn drop(self: Pin<&mut Self>) {
+        /* Waits for a running pass. Mappings still queued are freed with `retired`. */
+        shim::work_destroy(self.work.load(Ordering::Acquire));
+    }
+}
+
+extern "C" fn ts_reaper_cb(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is the pinned `TsReaper` that owns this work item and destroys it, waiting for
+    // this callback, before it goes away.
+    let reaper = unsafe { &*ctx.cast::<TsReaper>() };
+    let retired = reaper.retired.lock().take_all();
+    drop(retired);
 }
 
 #[derive(Clone, Copy)]
@@ -1211,16 +1244,10 @@ impl StampSlot {
         drop(drops);
     }
 
-    /// `drain_retired_timestamps` for memory reclaim: never sleeps on a GEM reservation. Returns
-    /// whether a mapping of a locked object stays queued for a later drain.
-    pub(crate) fn drain_retired_timestamps_nowait(&self) -> bool {
-        let drops = self.inner.lock().retired_ts.take_all();
-        let busy = drops.release_nowait();
-        if busy.head.is_none() {
-            return false;
-        }
-        self.inner.lock().retired_ts.append(busy);
-        true
+    /// Moves the retired timestamp mappings to `into` without freeing any, for memory reclaim.
+    pub(crate) fn take_retired_timestamps(&self, into: &mut TsDropList) {
+        let retired = self.inner.lock().retired_ts.take_all();
+        into.append(retired);
     }
 
     pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {
