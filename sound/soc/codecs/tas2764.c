@@ -79,6 +79,8 @@ struct tas2764_priv {
 	bool unmuted;
 	bool sdz_reg_disabled;
 	bool cold_restore;
+	/* The last resume did not restore the amp: no stream until one does */
+	bool restore_failed;
 	struct tas2764_sdz_group *sdz_group;
 	struct list_head group_node;
 
@@ -148,6 +150,12 @@ struct tas2764_priv {
 static bool tas2764_group_failed(struct tas2764_priv *tas2764)
 {
 	return tas2764->sdz_group && READ_ONCE(tas2764->sdz_group->failed);
+}
+
+/* Kept off after a fault or a failed restore: it takes no stream. */
+static bool tas2764_amp_off(struct tas2764_priv *tas2764)
+{
+	return tas2764_group_failed(tas2764) || READ_ONCE(tas2764->restore_failed);
 }
 
 /* Force the shared SDZ supply off for the whole group; idempotent. */
@@ -438,7 +446,7 @@ static bool tas2764_sleep_keep_sdz(struct tas2764_priv *tas2764)
 static int tas2764_codec_suspend(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
-	int ret;
+	int ret = 0;
 
 	/*
 	 * Until resume the handler can neither read nor clear the latches: the
@@ -463,9 +471,14 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	ret = snd_soc_component_update_bits(component, TAS2764_PWR_CTRL,
 					    TAS2764_PWR_CTRL_MASK,
 					    TAS2764_PWR_CTRL_SHUTDOWN);
-
+	/*
+	 * The system sleeps even so. Go on, and mark the cache dirty: the amp
+	 * may lose its registers all the same, and the resume must see that.
+	 */
 	if (ret < 0)
-		return ret;
+		dev_err(tas2764->dev, "software shutdown before a sleep failed: %d\n", ret);
+	else
+		ret = 0;
 
 	if (!tas2764->sdz_group) {
 		if (tas2764->sdz_gpio)
@@ -483,7 +496,7 @@ cache_only:
 
 	usleep_range(6000, 7000);
 
-	return 0;
+	return ret;
 }
 
 /*
@@ -607,15 +620,20 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	if (ret >= 0 && (!tas2764->sdz_group || power_on) &&
 	    tas2764->devid == DEVID_SN012776)
 		ret = tas2764_apply_init_quirks(tas2764);
+	if (ret >= 0)
+		ret = tas2764_update_pwr_ctrl(tas2764);
 	/* Outside a group, any sleep may have reset the amp: SDZ went low. */
 	if (ret < 0 && (power_on || !tas2764->sdz_group)) {
 		dev_err(tas2764->dev, "restore after a sleep failed: %d\n", ret);
 		tas2764_restore_failed(tas2764);
 	}
-	if (ret >= 0)
-		ret = tas2764_update_pwr_ctrl(tas2764);
 
 out_irq:
+	if (tas2764->restore_failed != (ret < 0)) {
+		WRITE_ONCE(tas2764->restore_failed, ret < 0);
+		if (component->card)
+			snd_soc_component_notify_control(component, "Amp Fault Status");
+	}
 	/* Balance the suspend; a fault latched in sleep is handled now. */
 	if (tas2764->irq_requested)
 		enable_irq(tas2764->irq);
@@ -671,9 +689,15 @@ static int tas2764_startup(struct snd_pcm_substream *substream, struct snd_soc_d
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(dai->component);
 
-	if (tas2764_group_failed(tas2764))
+	if (tas2764_amp_off(tas2764))
 		return -EIO;
 	return 0;
+}
+
+/* A stream that was open during a sleep comes here, and not to startup. */
+static int tas2764_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	return tas2764_startup(substream, dai);
 }
 
 /* Sleep until @deadline has elapsed; a no-op if it already has. */
@@ -1233,6 +1257,7 @@ static int tas2764_set_bclk_ratio(struct snd_soc_dai *dai, unsigned int ratio)
 
 static const struct snd_soc_dai_ops tas2764_dai_ops = {
 	.startup = tas2764_startup,
+	.prepare = tas2764_prepare,
 	.mute_stream = tas2764_mute,
 	.hw_params  = tas2764_hw_params,
 	.set_fmt    = tas2764_set_fmt,
@@ -1633,7 +1658,8 @@ static SOC_ENUM_SINGLE_DECL(
  * clock, 3 limiter active, 4 PVDD below the limiter inflection point, 5
  * limiter at maximum attenuation, 6 BOP infinite hold, 7 BOP mute), [1] the
  * number of those interrupts, saturating, [2] 1 once this amp's SDZ group
- * was forced off. A change is notified.
+ * was forced off, or while the amp is kept off because a resume could not
+ * restore it. A change is notified.
  */
 static int tas2764_fault_info(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_info *uinfo)
 {
@@ -1651,7 +1677,7 @@ static int tas2764_fault_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 
 	uvalue->value.integer.value[0] = READ_ONCE(tas2764->fault_bits);
 	uvalue->value.integer.value[1] = READ_ONCE(tas2764->fault_events);
-	uvalue->value.integer.value[2] = tas2764_group_failed(tas2764);
+	uvalue->value.integer.value[2] = tas2764_amp_off(tas2764);
 	return 0;
 }
 

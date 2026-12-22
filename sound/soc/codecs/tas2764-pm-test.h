@@ -15,6 +15,7 @@ struct tas2764_pm_test_regs {
 	unsigned int quirk_writes;
 	unsigned int chnl_0;
 	bool fail_chnl_0;
+	bool fail_pwr_ctrl;
 };
 
 static int tas2764_pm_test_reg_read(void *context, unsigned int reg,
@@ -39,6 +40,8 @@ static int tas2764_pm_test_reg_write(void *context, unsigned int reg,
 			return -EIO;
 		regs->chnl_0 = val;
 	}
+	if (reg == TAS2764_PWR_CTRL && regs->fail_pwr_ctrl)
+		return -EIO;
 	if (reg == TAS2764_SW_RST && (val & TAS2764_RST))
 		regs->sw_rst_writes++;
 	else if (reg == TAS2764_PWR_CTRL)
@@ -124,6 +127,10 @@ static void tas2764_pm_reset_counts(struct tas2764_pm_test_ctx *ctx)
 	regcache_cache_only(ctx->tas2764.regmap, true);
 }
 
+static void tas2764_pm_test_no_shutdown(struct work_struct *work)
+{
+}
+
 static void tas2764_pm_cold_restore_test(struct kunit *test)
 {
 	struct tas2764_pm_test_ctx *ctx = tas2764_pm_test_setup(test);
@@ -203,6 +210,7 @@ static void tas2764_pm_failed_restore_test(struct kunit *test)
 {
 	struct tas2764_pm_test_ctx *ctx = tas2764_pm_test_setup(test);
 	struct tas2764_priv *tas2764 = &ctx->tas2764;
+	struct snd_soc_dai dai = { .component = &ctx->component };
 
 	tas2764->sdz_group = NULL;
 	KUNIT_ASSERT_EQ(test, regmap_write(tas2764->regmap, TAS2764_CHNL_0, 0x14), 0);
@@ -215,6 +223,10 @@ static void tas2764_pm_failed_restore_test(struct kunit *test)
 	ctx->regs.pwr_ctrl = TAS2764_PWR_CTRL_SHUTDOWN;
 	ctx->regs.fail_chnl_0 = true;
 	KUNIT_EXPECT_EQ(test, tas2764_codec_resume(&ctx->component), -EIO);
+	/* No new stream, and none that was open during the sleep. */
+	KUNIT_EXPECT_EQ(test, tas2764_dai_ops.startup(NULL, &dai), -EIO);
+	KUNIT_EXPECT_EQ(test, tas2764_dai_ops.prepare(NULL, &dai), -EIO);
+	KUNIT_EXPECT_TRUE(test, tas2764_amp_off(tas2764));
 
 	tas2764->dac_powered = true;
 	tas2764->unmuted = true;
@@ -227,8 +239,42 @@ static void tas2764_pm_failed_restore_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->regs.chnl_0, 0x14);
 	KUNIT_EXPECT_EQ(test, ctx->regs.pwr_ctrl & TAS2764_PWR_CTRL_MASK,
 			TAS2764_PWR_CTRL_ACTIVE);
+	KUNIT_EXPECT_EQ(test, tas2764_dai_ops.startup(NULL, &dai), 0);
+	KUNIT_EXPECT_EQ(test, tas2764_dai_ops.prepare(NULL, &dai), 0);
+	KUNIT_EXPECT_FALSE(test, tas2764_amp_off(tas2764));
+}
+
+/*
+ * The write before the sleep fails and the system sleeps all the same. An amp
+ * of an SDZ group that lost its registers in it still gets its gain back.
+ */
+static void tas2764_pm_failed_suspend_test(struct kunit *test)
+{
+	struct tas2764_pm_test_ctx *ctx = tas2764_pm_test_setup(test);
+	struct tas2764_priv *tas2764 = &ctx->tas2764;
+
+	mutex_init(&ctx->group.lock);
+	INIT_DELAYED_WORK(&tas2764->shutdown_work, tas2764_pm_test_no_shutdown);
+	KUNIT_ASSERT_EQ(test, regmap_write(tas2764->regmap, TAS2764_CHNL_0, 0x14), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(tas2764->regmap, TAS2764_PWR_CTRL,
+					   TAS2764_PWR_CTRL_BOP_SRC), 0);
+
+	ctx->regs.fail_pwr_ctrl = true;
+	KUNIT_EXPECT_EQ(test, tas2764_codec_suspend(&ctx->component), -EIO);
+	ctx->regs.fail_pwr_ctrl = false;
+
+	ctx->regs.chnl_0 = 0x28;
+	ctx->regs.pwr_ctrl = TAS2764_PWR_CTRL_SHUTDOWN;
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_RESUME;
+	KUNIT_EXPECT_EQ(test, tas2764_codec_resume(&ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs.chnl_0, 0x14);
 }
 #else
+static void tas2764_pm_failed_suspend_test(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_PM and CONFIG_SUSPEND");
+}
+
 static void tas2764_pm_failed_restore_test(struct kunit *test)
 {
 	kunit_skip(test, "needs CONFIG_PM and CONFIG_SUSPEND");
@@ -249,6 +295,7 @@ static struct kunit_case tas2764_pm_test_cases[] = {
 	KUNIT_CASE(tas2764_pm_cold_restore_test),
 	KUNIT_CASE(tas2764_pm_sticky_s2idle_test),
 	KUNIT_CASE(tas2764_pm_failed_restore_test),
+	KUNIT_CASE(tas2764_pm_failed_suspend_test),
 	{}
 };
 
