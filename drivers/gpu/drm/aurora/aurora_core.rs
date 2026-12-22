@@ -528,7 +528,7 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
+            let cross = matches!(spec.chip_id, 0x6040 | 0x6041);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic();
             eqs!(compute(spec) => (1, comp, false, cross));
         }
@@ -5758,7 +5758,7 @@ mod tests {
             let lim = ring::RenderLimits::for_queue(&wide, pairs);
             eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
         }
-        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
+        wide.flags &= !chip::CHIP_F_SKSM_V26B123;
         eqs!(wide.queue_render_pairs(4, 32) => 1);
         for id in [0x8122, 0x8132, 0x6040, 0x8140] {
             eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
