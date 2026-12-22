@@ -2013,14 +2013,6 @@
 
 #include "t604x-extdisp.dtsi"
 
-/*
- * ATC3 is the fourth back Type-C port, not the J616c's HDMI PHY: drop that
- * description, and t6041-j575c-atc3.dtsi describes the port instead. Its
- * display crossbar (atcphy3_xbar) is the port's and stays.
- */
-/delete-node/ &atcphy3;
-/delete-node/ &atcphy3_mbox;
-
 #include "t6041-j575c-atc3.dtsi"
 #include "t6041-j575c-usb3.dtsi"
 #include "t6041-j575c-usbc.dtsi"

@@ -2325,6 +2325,7 @@
 };
 
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 
 #include "t6041-j616c-hdmi.dtsi"
 #include "t6041-j616c-usbc.dtsi"

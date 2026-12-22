@@ -3198,6 +3198,7 @@
 
 /* External display chain, all disabled: the gate in drivers/soc/apple/display-gate.c enables it. */
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 #include "t6040-j616s-extdisp.dtsi"
 #include "t6040-j616s-extdisp-mem-loader.dtsi"
 #include "t6040-j616s-extdisp-hdmi.dtsi"
