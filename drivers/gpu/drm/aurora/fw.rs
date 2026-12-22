@@ -7086,7 +7086,7 @@ impl Firmware {
     pub(crate) fn drain_tier3_timestamps_trylock(&self) {
         let rt = self.tier3.try_lock().and_then(|g| g.clone());
         if let Some(rt) = rt {
-            rt.drain_retired_ts();
+            rt.drain_retired_ts_nowait();
         }
     }
 
