@@ -417,7 +417,10 @@ static int timer_rearms;
 static void mod_timer(struct timer_list *t, unsigned long e) { t->expires = e; timer_rearms++; }
 #define APPLE_CLPC_LEVELS 4
 #define APPLE_CLPC_HOLD_MS 32
+#define APPLE_CLPC_HOLD_INITIAL_MS 12
+#define APPLE_CLPC_HOLD_STEP_MS 8
 #define APPLE_CLPC_SAMPLE_MS 4
+#define APPLE_CLPC_HEAVY_STREAK (APPLE_CLPC_HOLD_MS / APPLE_CLPC_SAMPLE_MS)
 #define APPLE_CLPC_GPU_BACKOFF_MS 100
 #define HZ 1000
 #define max(a,b) ((a) > (b) ? (a) : (b))
@@ -467,7 +470,8 @@ struct apple_clpc_ane { int lock; bool active, pending; };
 struct apple_clpc_cluster {
  unsigned long cpus[1];
  u32 capacity_dmips;
- unsigned int busy, streak, level;
+ unsigned int busy, streak, heavy_streak, level;
+ bool sustained, full_hold;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
  unsigned int adapter_khz;
@@ -589,7 +593,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 // optional ladder warns and falls back to the compatible's static table.
 static struct apple_clpc_hw t6041_dt_hw;
 static void t6041_from_dt(void) {
- static const u8 cpu[2][4] = {{1, 2, 4, 5}, {0, 1, 2, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{1, 2, 3, 5}, {0, 0, 2, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
  struct apple_clpc_hw out, bad = apple_clpc_hw_t6040;
  u32 over_4bit[8] = {1, 2, 4, 5, 0, 0, 0, 16};
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
@@ -1107,8 +1111,8 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
  assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
  assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
-        c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
- assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
+        c.hw->map[APPLE_CLPC_DCS][2]==3 && c.hw->map[APPLE_CLPC_DCS][3]==5);
+ assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==0 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
  assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
@@ -1128,6 +1132,71 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
  assert(published==0x35 && c.last_reason==32);
  ane.active=false; jiffies=3080; apple_clpc_sample(&c);
  assert(published==0 && queued_idle);
+}
+
+// T6041 stepped hold decay: brief q=2 CPU burst alongside level-0 GPU (0/0)
+// holds flat for 12 ms (> 120 Hz frame), then steps down 0x23 -> 0x12 -> 0x01
+// -> 0x00 every 8 ms; q=3 holds 0x35 flat for 32 ms; T6040 (stepped_hold=false)
+// stays flat for 32 ms even on q=2; sustained T6041 q=2 promotes DCS 3 -> 4.
+static void check_t6041_stepped_hold(void) {
+ struct apple_clpc_gpu gpu = {.active = true, .busy_valid = true, .busy = 100};
+ struct apple_clpc c = {
+  .hw = &t6041_dt_hw, .has_pmc = true, .agent = 1, .mask = 3,
+  .gpu = &gpu, .nr_clusters = 1, .max_capacity_dmips = 1024,
+ };
+ struct apple_clpc c6040 = {
+  .hw = &apple_clpc_hw_t6040, .has_pmc = true, .agent = 1, .mask = 3,
+  .nr_clusters = 1, .max_capacity_dmips = 1024,
+ };
+ int i;
+ read_error = vote_error = 0; pmgr_status = 0xf0; pmp_floor = 0; published = ~0u;
+ c.clusters[0].capacity_dmips = 1024;
+ // Establish level-0 GPU busy (0x00) first.
+ jiffies = 5000; apple_clpc_sample(&c); assert(published == 0x00 && gpu.level == 0);
+ // Brief q=2 CPU burst alongside active level-0 GPU: DCS 3 / SOC 2, full_hold=false.
+ apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT, 55);
+ assert(!c.clusters[0].full_hold && c.clusters[0].request[APPLE_CLPC_DCS] == 3 &&
+        c.clusters[0].request[APPLE_CLPC_SOC] == 2);
+ jiffies = 5004; apple_clpc_sample(&c); assert(published == 0x23);
+ // CPU goes quiet while level-0 GPU stays active: GPU 0/0 must not upgrade hold.
+ // Flat for 12 ms (through 5015), then 0x12 at +12, 0x01 at +20, 0x00 at +28.
+ apple_clpc_cluster_step(&c, &c.clusters[0], 0, 55);
+ jiffies = 5015; apple_clpc_sample(&c); assert(published == 0x23 && (c.last_reason & APPLE_CLPC_REASON_HOLD));
+ jiffies = 5016; apple_clpc_sample(&c); assert(published == 0x12 && (c.last_reason & APPLE_CLPC_REASON_HOLD));
+ jiffies = 5024; apple_clpc_sample(&c); assert(published == 0x01 && (c.last_reason & APPLE_CLPC_REASON_HOLD));
+ jiffies = 5032; apple_clpc_sample(&c); assert(published == 0x00 && !(c.last_reason & APPLE_CLPC_REASON_HOLD));
+ // Contrasting q=3 CPU burst: DCS 5 / SOC 3 holds flat for full 32 ms.
+ apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT, 80);
+ assert(c.clusters[0].full_hold);
+ jiffies = 5100; apple_clpc_sample(&c); assert(published == 0x35);
+ apple_clpc_cluster_step(&c, &c.clusters[0], 0, 80);
+ jiffies = 5116; apple_clpc_sample(&c); assert(published == 0x35);
+ jiffies = 5131; apple_clpc_sample(&c); assert(published == 0x35);
+ jiffies = 5132; apple_clpc_sample(&c); assert(published == 0x00);
+ // Sustained q=2 (8 busy samples) promotes DCS 3 -> 4 and survives one idle dip.
+ memset(&c.clusters[0], 0, sizeof(c.clusters[0]));
+ c.clusters[0].capacity_dmips = 1024;
+ for (i = 0; i < APPLE_CLPC_HEAVY_STREAK; i++)
+  apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT, 60);
+ assert(c.clusters[0].full_hold && c.clusters[0].request[APPLE_CLPC_DCS] == 4);
+ jiffies = 5200; apple_clpc_sample(&c); assert(published == 0x24);
+ apple_clpc_cluster_step(&c, &c.clusters[0], 0, 60);
+ jiffies = 5204; apple_clpc_sample(&c); assert(published == 0x24);
+ apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT, 60);
+ assert(c.clusters[0].full_hold && c.clusters[0].request[APPLE_CLPC_DCS] == 4);
+ jiffies = 5208; apple_clpc_sample(&c); assert(published == 0x24);
+ apple_clpc_cluster_step(&c, &c.clusters[0], 0, 60);
+ jiffies = 5239; apple_clpc_sample(&c); assert(published == 0x24);
+ jiffies = 5240; apple_clpc_sample(&c); assert(published == 0x00);
+ // T6040 (stepped_hold=false): q=2 holds flat for the full 32 ms.
+ c6040.clusters[0].capacity_dmips = 1024;
+ apple_clpc_cluster_step(&c6040, &c6040.clusters[0], APPLE_CLPC_BUSY_PCT, 55);
+ assert(c6040.clusters[0].full_hold && c6040.clusters[0].request[APPLE_CLPC_DCS] == 5);
+ jiffies = 5300; apple_clpc_sample(&c6040); assert(published == 0x25);
+ apple_clpc_cluster_step(&c6040, &c6040.clusters[0], 0, 55);
+ jiffies = 5316; apple_clpc_sample(&c6040); assert(published == 0x25);
+ jiffies = 5331; apple_clpc_sample(&c6040); assert(published == 0x25);
+ jiffies = 5332; apple_clpc_sample(&c6040); assert(published == 0x00);
 }
 
 // A failed power-state read still protects an active graphics consumer.
@@ -1527,6 +1596,7 @@ int main(void) {
  check_t8142();
  check_t6041(&apple_clpc_hw_t6041);
  check_t6041(&t6041_dt_hw);
+ check_t6041_stepped_hold();
  check_read_error();
  check_t8140_sustain();
  check_t8140();
@@ -1628,6 +1698,12 @@ int main(void) {
                                                              'if (false && was_noop && !apple_clpc_gpu_wake_noop(gpu))')),
             ('gpu-noop-wake-ignores-clear-busy', code.replace('\tif (was_noop)\n\t\tmod_delayed_work(',
                                                               '\tif (false && was_noop)\n\t\tmod_delayed_work(')),
+            ('stepped-hold-disabled', code.replace('if (!vote->full_hold && vote->peak &&',
+                                                   'if (false && !vote->full_hold && vote->peak &&')),
+            ('level0-gpu-upgrades-hold', code.replace('if (demand[rail] && demand[rail] >= cpu_demand[rail])',
+                                                      'if (reason & APPLE_CLPC_REASON_HOST_GPU)')),
+            ('stepped-hold-leaks-to-t6040', code.replace('!clpc->hw->stepped_hold', 'false')),
+            ('q2-sustained-no-dcs4', code.replace('.sustained_q2_dcs = 4,', '.sustained_q2_dcs = 0,')),
         ]:
             # A mutation that no longer matches the driver tests nothing.
             assert name == 'fixed' or text != code, 'stale mutation: ' + name
