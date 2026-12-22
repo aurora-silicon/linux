@@ -15142,6 +15142,7 @@ mod tests {
         for (id, overlap) in [
             (0x6030, true),
             (0x6031, true),
+            (0x6032, true),
             (0x6034, true),
             (0x8122, false),
             (0x8132, false),
