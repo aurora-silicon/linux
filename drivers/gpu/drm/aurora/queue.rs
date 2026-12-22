@@ -4370,6 +4370,7 @@ impl SksmComputeGraph {
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 drop(g.ctx.consumed());
+                g.ctx.qids.give_back(qid);
                 fw.return_sksm_comp_graph(g);
                 fw.release_killed_sched_page(qid);
                 fw.free_qid(qid);
