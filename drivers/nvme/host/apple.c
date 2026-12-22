@@ -2440,6 +2440,8 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 
 static int apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_disable, anv, shutdown);
+
 	if (!anv->hw->needs_ioq_registers) {
 		/* A quarantined controller keeps everything, as post-M4. */
 		if (apple_nvme_m5_retained(anv))
@@ -4465,15 +4467,20 @@ static int apple_nvme_suspend(struct device *dev)
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 	bool s2idle_pwroff = false;
 	bool do_shn = false;
+	enum nvme_ctrl_state state;
 	int ret;
 
 	if (anv->hw->m5_sleep && pm_suspend_target_state == PM_SUSPEND_MEM &&
 	    pm_suspend_via_firmware())
 		return apple_nvme_m5_prepare(anv);
 
+	/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
+	flush_work(&anv->ctrl.reset_work);
+	state = nvme_ctrl_state(&anv->ctrl);
+	if (state == NVME_CTRL_RESETTING || state == NVME_CTRL_CONNECTING)
+		return -EBUSY;
+
 	if (anv->hw->needs_ioq_registers) {
-		/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
-		flush_work(&anv->ctrl.reset_work);
 		anv->sleep_stop = apple_nvme_sleep_wanted(anv);
 		anv->s2idle_power_off = false;
 		s2idle_pwroff = !anv->sleep_stop && apple_nvme_s2idle_power_off_wanted(anv);
