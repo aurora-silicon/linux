@@ -222,6 +222,13 @@ enum drm_aurora_feat_compat_flags {
 	 * this bit, such packets are refused with EINVAL.
 	 */
 	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
+	/*
+	 * When GPU memory runs past half of RAM, the kernel frees memory of
+	 * idle VMs before it backs new buffers, so userspace need not check
+	 * free memory itself. This is best effort: an allocation can still
+	 * fail with ENOMEM.
+	 */
+	DRM_AURORA_FEAT_IDLE_VM_RECLAIM			= 1ULL << 27,
 };
 
 enum drm_aurora_sched_tier {
