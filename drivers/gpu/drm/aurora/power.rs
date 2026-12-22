@@ -442,8 +442,9 @@ pub(crate) const CLPC_BUSY_LONG_NS: u64 = 50_000_000;
 /// Measured busy share required over at least `CLPC_BUSY_LONG_NS` for an early lift.
 const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
 /// Wall-time share at or above which `ClpcBusyShare` reports wall time directly,
-/// guarding heavy workloads against under-reporting from out-of-order pass retirements.
-const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
+/// guarding genuinely GPU-heavy workloads while keeping 120 Hz multi-kick streams
+/// on measured hardware execution time.
+const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 750;
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

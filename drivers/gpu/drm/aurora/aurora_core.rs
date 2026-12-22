@@ -15136,7 +15136,7 @@ mod tests {
         // (1620 us wall busy per 8333 us frame -> ~194 permille wall) with 500 us real GPU
         // execution per frame (12 ms / 200 ms -> 60 permille exec). Honest share must report
         // ~60 permille rather than inflated ~200 permille wall time.
-        let det = fw::FeedDetector::new_gated(HZ);
+        let det = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut s = ClpcBusyShare::new();
         let mut t = T0;
         let mut hw = 10_000_000u64;
@@ -15154,46 +15154,59 @@ mod tests {
         eqs!(act => Some(A::Set(60)));
 
         // Overlapping in-order passes accumulate union (end - eff_start) without double-counting.
-        let det_ov = fw::FeedDetector::new_gated(HZ);
+        let det_ov = ok!(fw::FeedDetector::new_boxed(HZ));
         det_ov.note_pass(1, 1000 * US_TICKS, 1600 * US_TICKS, T0, true); // +600 us
         det_ov.note_pass(2, 1300 * US_TICKS, 1900 * US_TICKS, T0 + 1, true); // +300 us
         eqs!(det_ov.take_clpc_exec() => (900_000, false));
         eqs!(det_ov.take_clpc_exec() => (0, false));
 
-        // Out-of-order retirements (render [3.0, 3.3] ms before compute [0.5, 3.2] ms with
-        // end <= global_prev, and render [3.0, 3.3] ms before compute [0.5, 3.4] ms with
-        // end > global_prev && start < prev_start) must flag unmeasured_pass so the window
-        // falls back cleanly to wall time instead of under-counting execution time.
-        let det_ooo_end = fw::FeedDetector::new_gated(HZ);
+        // Out-of-order retirements across QIDs (QID 1 newer [3.0, 3.3] ms before QID 2 older
+        // [0.5, 3.2] ms with end <= global_prev, QID 1 [3.0, 3.3] ms before QID 2 [0.5, 3.4] ms
+        // with end > global_prev && start < prev_start, and disjoint QID 1 [2.0, 2.2] ms before
+        // QID 2 [1.0, 1.2] ms) must NOT poison unmeasured_pass and must conservatively accumulate
+        // measured execution time (never under-counting; ClpcBusyShare clamps to wall).
+        let det_ooo_end = ok!(fw::FeedDetector::new_boxed(HZ));
         det_ooo_end.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_end.note_pass(2, 500 * US_TICKS, 3200 * US_TICKS, T0 + 1, true);
         let (exec_end, unm_end) = det_ooo_end.take_clpc_exec();
-        assert!(unm_end);
+        eqs!(exec_end => 3_000_000, unm_end => false);
         let mut s_ooo_end = ClpcBusyShare::new();
         eqs!(s_ooo_end.on_publish(T0) => None);
         s_ooo_end.record_exec(exec_end, unm_end);
         eqs!(s_ooo_end.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_end.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
-        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(400)));
+        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(15)));
 
-        let det_ooo_start = fw::FeedDetector::new_gated(HZ);
+        let det_ooo_start = ok!(fw::FeedDetector::new_boxed(HZ));
         det_ooo_start.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_start.note_pass(2, 500 * US_TICKS, 3400 * US_TICKS, T0 + 1, true);
         let (exec_start, unm_start) = det_ooo_start.take_clpc_exec();
-        assert!(unm_start);
+        eqs!(exec_start => 3_200_000, unm_start => false);
         let mut s_ooo_start = ClpcBusyShare::new();
         eqs!(s_ooo_start.on_publish(T0) => None);
         s_ooo_start.record_exec(exec_start, unm_start);
         eqs!(s_ooo_start.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
-        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(400)));
+        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(16)));
+
+        // Multi-client disjoint QID-order out-of-order retirement (QID 1 newer before QID 2 older),
+        // exact overlap (conservative sum clamped to wall), and end <= start edge cases.
+        let det_qid = ok!(fw::FeedDetector::new_boxed(HZ));
+        det_qid.note_pass(1, 2000 * US_TICKS, 2200 * US_TICKS, T0, true); // +200 us
+        det_qid.note_pass(2, 1000 * US_TICKS, 1200 * US_TICKS, T0 + 1, true); // +200 us
+        eqs!(det_qid.take_clpc_exec() => (400_000, false));
+        det_qid.note_pass(1, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 2, true); // +200 us
+        det_qid.note_pass(2, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 3, true); // exact overlap
+        det_qid.note_pass(1, 4000 * US_TICKS, 4000 * US_TICKS, T0 + 4, true); // end == start
+        det_qid.note_pass(1, 4500 * US_TICKS, 4200 * US_TICKS, T0 + 5, true); // end < start
+        eqs!(det_qid.take_clpc_exec() => (400_000, false));
 
         // (b) StampSlot::retire_hardirq_with_feed flags measured=true with HW timestamps
         // and measured=false when HW timestamps are missing (synthetic, zero gpu_ts, or failed).
         let (_usage, slot) = c4_usage_slot!();
-        let det_slot = fw::FeedDetector::new_gated(HZ);
+        let det_slot = ok!(fw::FeedDetector::new_boxed(HZ));
         let hw_ticks = [2000 * US_TICKS, 2500 * US_TICKS];
         let (_, st_hw) = ok!(c4_slot_push(&slot, false, FwTimes::G17pRender(hw_ticks.as_ptr())));
         eqs!(slot.retire_hardirq_with_feed(st_hw, 3000 * US_TICKS, |a, b, m| {
@@ -15242,28 +15255,55 @@ mod tests {
         eqs!(s_unm.on_drain(t2 + 130_000_000) => None);
         eqs!(s_unm.on_service(T0 + 2 * WIN, false) => Some(A::Set(50)));
 
-        // (c) Wall >= 500 permille guard: 499 permille wall uses exec, 500 permille uses wall.
-        let mut s_499 = ClpcBusyShare::new();
-        eqs!(s_499.on_publish(T0) => None);
-        eqs!(s_499.on_drain(T0 + 33_266_667) => None);
-        eqs!(s_499.on_publish(T0 + 60_000_000) => None);
-        eqs!(s_499.on_drain(T0 + 93_266_667) => None);
-        eqs!(s_499.on_publish(T0 + 120_000_000) => None);
-        s_499.record_exec(20_000_000, false); // 100 permille exec
-        // total wall = 99_800_000 ns -> 499 permille
-        eqs!(s_499.on_drain(T0 + 153_266_666) => None);
-        eqs!(s_499.on_service(T0 + WIN, false) => Some(A::Set(100)));
+        // (c) Wall >= 750 permille guard: 550 and 749 permille wall keep honest exec, while
+        // 750 and 800 permille wall fall back to wall.
+        let mut s_550 = ClpcBusyShare::new();
+        eqs!(s_550.on_publish(T0) => None);
+        eqs!(s_550.on_drain(T0 + 35_000_000) => None);
+        eqs!(s_550.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_550.on_drain(T0 + 95_000_000) => None);
+        eqs!(s_550.on_publish(T0 + 120_000_000) => None);
+        s_550.record_exec(10_000_000, false); // 50 permille exec
+        // total wall = 110_000_000 ns -> 550 permille (< 750 guard)
+        eqs!(s_550.on_drain(T0 + 160_000_000) => None);
+        eqs!(s_550.on_service(T0 + WIN, false) => Some(A::Set(50)));
 
-        let mut s_500 = ClpcBusyShare::new();
-        eqs!(s_500.on_publish(T0) => None);
-        eqs!(s_500.on_drain(T0 + 35_000_000) => None);
-        eqs!(s_500.on_publish(T0 + 60_000_000) => None);
-        eqs!(s_500.on_drain(T0 + 95_000_000) => None);
-        eqs!(s_500.on_publish(T0 + 120_000_000) => None);
-        s_500.record_exec(20_000_000, false); // 100 permille exec
-        // total wall = 100_000_000 ns -> 500 permille
-        eqs!(s_500.on_drain(T0 + 150_000_000) => None);
-        eqs!(s_500.on_service(T0 + WIN, false) => Some(A::Set(500)));
+        let mut s_749 = ClpcBusyShare::new();
+        eqs!(s_749.on_publish(T0) => None);
+        eqs!(s_749.on_drain(T0 + 49_933_333) => None);
+        eqs!(s_749.on_publish(T0 + 60_000_000) => None);
+        eqs!(s_749.on_drain(T0 + 109_933_333) => None);
+        eqs!(s_749.on_publish(T0 + 120_000_000) => None);
+        s_749.record_exec(20_000_000, false); // 100 permille exec
+        // total wall = 149_800_000 ns -> 749 permille
+        eqs!(s_749.on_drain(T0 + 169_933_334) => None);
+        eqs!(s_749.on_service(T0 + WIN, false) => Some(A::Set(100)));
+
+        let mut s_750 = ClpcBusyShare::new();
+        eqs!(s_750.on_publish(T0) => None);
+        eqs!(s_750.on_drain(T0 + 45_000_000) => None);
+        eqs!(s_750.on_publish(T0 + 50_000_000) => None);
+        eqs!(s_750.on_drain(T0 + 95_000_000) => None);
+        eqs!(s_750.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_750.on_drain(T0 + 145_000_000) => None);
+        eqs!(s_750.on_publish(T0 + 150_000_000) => None);
+        s_750.record_exec(20_000_000, false); // 100 permille exec
+        // total wall = 150_000_000 ns -> 750 permille (each run < 50 ms LONG_NS)
+        eqs!(s_750.on_drain(T0 + 165_000_000) => None);
+        eqs!(s_750.on_service(T0 + WIN, false) => Some(A::Set(750)));
+
+        let mut s_800 = ClpcBusyShare::new();
+        eqs!(s_800.on_publish(T0) => None);
+        eqs!(s_800.on_drain(T0 + 40_000_000) => None);
+        eqs!(s_800.on_publish(T0 + 50_000_000) => None);
+        eqs!(s_800.on_drain(T0 + 90_000_000) => None);
+        eqs!(s_800.on_publish(T0 + 100_000_000) => None);
+        eqs!(s_800.on_drain(T0 + 140_000_000) => None);
+        eqs!(s_800.on_publish(T0 + 150_000_000) => None);
+        s_800.record_exec(10_000_000, false); // 50 permille exec
+        // total wall = 160_000_000 ns -> 800 permille (each run 40 ms < 50 ms LONG_NS)
+        eqs!(s_800.on_drain(T0 + 190_000_000) => None);
+        eqs!(s_800.on_service(T0 + WIN, false) => Some(A::Set(800)));
 
         // Long run (>= 50 ms) always reports 1000 even if measured exec was small, and
         // high-duty partial window (>= 800 permille wall over >= 50 ms) still fast-lifts to 1000.
