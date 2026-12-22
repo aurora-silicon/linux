@@ -1439,13 +1439,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		 * macOS reports no manufacture date for the battery: leave the
 		 * date out there rather than report a wrong one.
 		 *
-		 * This is the battery's data format, not a driver policy. On
-		 * the J700 BMDT still reads as six ASCII digits, the same form
-		 * as on other Macs, so the value does not tell the layouts
-		 * apart, and no difference in the key's reported type or size
-		 * has been recorded: the J700 stays matched by machine. If the
-		 * SMC key inventory (hwmon debugfs "keys") shows BMDT with a
-		 * different type or size there, key it on that instead.
+		 * The J700 is matched by machine because the key does not tell
+		 * the layouts apart: it reads as six ASCII digits there too,
+		 * and its type, size and flags are the same as on a J516s and
+		 * a J714s.
 		 */
 		if (!of_machine_is_compatible("apple,j700")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;

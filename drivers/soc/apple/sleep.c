@@ -6006,7 +6006,7 @@ static void sleep_apcie_phy_ip_apply(struct apple_sleep *s)
 
 /*
  * T8142's, as AppleT8142PCIe brings the block up and as aura does at boot, where it trains
- * the radio's link after it (j813_n1.c): the domains with the AXI enables the lowering
+ * the radio's link after it (pcie_t8142.c): the domains with the AXI enables the lowering
  * cleared, the PHY table and its reference PLL, the PHY's clocks out of reset, its run
  * enables around the PLL and lane tables, the AXI tables, then the root complex. No clock
  * generator or CIO3 PLL tables. Never run after a sleep.
@@ -6075,7 +6075,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 					 APCIE_POLL_US);
 }
 
-/* T8142's radio port, as aura trains it at boot (j813_n1.c: APCIECoreRCGen4Port) */
+/* T8142's radio port, as aura trains it at boot (pcie_t8142.c: APCIECoreRCGen4Port) */
 #define RADIO_PORT_LTSSMCTL	0x80
 #define RADIO_PORT_PIPE_STS	0xa8
 #define RADIO_PORT_LINKSTS	0x208
