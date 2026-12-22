@@ -946,7 +946,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 );
             }
 
-            let post_suspend = Some(PostSuspend::new(&fw)?);
+            let post_suspend = PostSuspend::new(&fw)
+                .inspect_err(|e| {
+                    dev_warn!(
+                        dev, "no suspend notifier ({:?}): a failed re-sleep can stop the GPU\n", e
+                    )
+                })
+                .ok();
             Ok(AuroraPlatformData {
                 post_suspend,
                 _drm_dev: drm_aref,
