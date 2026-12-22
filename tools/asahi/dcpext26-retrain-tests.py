@@ -22,7 +22,7 @@ pre = r'''
 #include <stdbool.h>
 #include <errno.h>
 #define READ_ONCE(x) (x)
-struct mode { int id; unsigned int clock; };
+struct mode { int id; unsigned int hdisplay, clock; };
 struct drm_device { int unused; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc_state { bool active; struct mode mode; };
@@ -51,7 +51,7 @@ static bool dcp_has_mode(struct apple_dcp *d, const struct mode *m) { return d->
 static bool dcp_ext_relinks(struct apple_dcp *d) { return t604x; }
 static bool dcp_mode_settable(struct apple_dcp *d, const struct mode *m) { return !unlisted; }
 static bool dropped;
-static bool dcp_peer_mode_dropped_v27(struct apple_dcp *d, unsigned int clock) { return dropped; }
+static bool dcp_peer_mode_dropped_v27(struct apple_dcp *d, unsigned int width, unsigned int clock) { return dropped; }
 static const struct mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) { return &cs->mode; }
 static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return follows; }
 static bool dcp_crtc_lost_route(struct drm_crtc *c, struct apple_connector *p) { return lost; }
