@@ -133,9 +133,7 @@ struct ane_h16_device {
 	bool rtk_failed;
 	u64 shared_next;
 	/* Program sections and surfaces: [program_start, program_end). */
-	struct drm_mm program_window;
-	/* Where the next search for a range starts. Under window_lock. */
-	u64 program_next;
+	struct ane_fw_window program_window;
 	u64 program_start;
 	u64 program_end;
 	struct dentry *debugfs;
@@ -1762,8 +1760,7 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 		goto free;
 	mutex_lock(&h->window_lock);
 	if (dva == ANE_H16_PROGRAM_ANY) {
-		ret = ane_fw_window_insert(&h->program_window, &m->range, size, 0,
-					   ANE_H16_PROGRAM_WINDOW, &h->program_next);
+		ret = ane_fw_window_insert(&h->program_window, &m->range, size);
 		if (ret) {
 			mutex_unlock(&h->window_lock);
 			sg_free_table(&sgt);
@@ -1857,7 +1854,7 @@ static void ane_h16_program_unmap(void *ctx, const struct ane_fw_surface *s)
 	}
 	dev_dbg(h->dev, "H16 program unmapped %llx bytes %zx\n", m->dva, m->size);
 	mutex_lock(&h->window_lock);
-	drm_mm_remove_node(&m->range);
+	ane_fw_window_give_back(&h->program_window, &m->range);
 	mutex_unlock(&h->window_lock);
 	ane_h16_mapping_free(m);
 }
@@ -2288,8 +2285,7 @@ static int ane_h16_peer_map_pages(struct ane_h16_device *h, u32 id, struct sg_ta
 	m->id = id;
 	m->size = size;
 	mutex_lock(&h->window_lock);
-	ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size, SZ_16K, 0, 0,
-					  ANE_H16_PROGRAM_WINDOW, DRM_MM_INSERT_LOW);
+	ret = ane_fw_window_insert(&h->program_window, &m->range, size);
 	if (!ret) {
 		m->dva = h->program_start + m->range.start;
 		list_add_tail(&m->node, &h->peer_maps);
@@ -3341,7 +3337,7 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 	INIT_LIST_HEAD(&h->peer_maps);
 	INIT_WORK(&h->peer_work, ane_h16_peer_work);
 	/* Offsets from program_start, which the preload's build decides. */
-	drm_mm_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
+	ane_fw_window_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
 	h->boot.soc = soc;
 	/* The build, and with it the DVA layout, is chosen from the preload. */
 	h->boot.build = NULL;
@@ -3417,12 +3413,12 @@ err_notifier:
 	list_del(&h->node);
 	mutex_unlock(&ane_h16_lock);
 	platform_set_drvdata(pdev, NULL);
-	drm_mm_takedown(&h->program_window);
+	ane_fw_window_fini(&h->program_window);
 	kfree(h);
 	return ret;
 free:
 	dev_err(h->dev, "H16 DT description refused, error %d\n", ret);
-	drm_mm_takedown(&h->program_window);
+	ane_fw_window_fini(&h->program_window);
 	kfree(h);
 unlock:
 	mutex_unlock(&ane_h16_lock);
@@ -3491,7 +3487,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 		dev_warn(h->dev, "H16 remove held; reboot reclaims firmware DMA\n");
 	} else {
 		ane_h16_release(h);
-		drm_mm_takedown(&h->program_window);
+		ane_fw_window_fini(&h->program_window);
 		platform_set_drvdata(pdev, NULL);
 		kfree(h);
 	}
