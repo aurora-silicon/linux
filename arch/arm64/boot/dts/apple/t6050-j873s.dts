@@ -142,21 +142,13 @@
  */
 
 /*
- * SMC sensors, as on the other Mac minis: the shared power, voltage and current
- * keys and the single fan, plus every readable float T* key through
- * apple,discover-temperatures in t6050-die0.dtsi. A key this SMC lacks only
- * drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway), as on J714s/J716s.
+ * SMC sensors: the shared keys and, as on the other Mac minis, a single fan. A key this SMC lacks
+ * only drops its channel.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-mini.dtsi"
+#include "t6050-hwmon.dtsi"
+#include "hwmon-fan.dtsi"
 
 &smc_hwmon {
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tw0p;
-
 	/*
 	 * The T6050 SMC spells the fan mode key F0md, as on J714s, J716s, K116s
 	 * and J775d.
@@ -190,16 +182,6 @@
 
 &atc0_typec {
 	label = "USB-C Back-middle";
-};
-
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
 /* LSTX on AOP GPIOs 77, 79 and 81 for acio0..2. */

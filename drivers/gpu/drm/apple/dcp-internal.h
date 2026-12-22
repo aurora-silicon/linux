@@ -689,6 +689,13 @@ struct apple_dcp_hw_data {
 	 */
 	bool linear_scanout_only;
 	/*
+	 * The firmware takes exactly one surface per swap, unscaled and
+	 * covering the whole frame, and refuses the swap otherwise: it cannot
+	 * blend a cursor or overlay on top. Expose surface 0 only, see
+	 * dcp_limit_iomfb_surfaces().
+	 */
+	bool single_full_frame;
+	/*
 	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
 	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
@@ -1790,6 +1797,8 @@ struct apple_dcp {
 	u32 notch_panel_rows;
 	/* enum dcp_notch_policy: the geometry asked for while a client owns the panel. */
 	u8 notch_policy;
+	/* What a new client starts from: the boot loader's choice, or the last sysfs write. */
+	u8 notch_default;
 	/* A DRM master owns the device (apple_drm_master_set/drop()). */
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
@@ -2712,7 +2721,8 @@ static inline bool dcp_fw_is_14_7(const struct apple_dcp *dcp)
 
 static inline bool dcp_is_ext26(const struct apple_dcp *dcp)
 {
-	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_J613_EXT26;
+	return IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_J613_EXT26;
 }
 
 /*
@@ -2809,6 +2819,18 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 	       dcp->hw.surface_element_geometry;
+}
+
+/*
+ * Whatever surfaces the device tree lists, a pipe whose firmware cannot blend
+ * gets its primary plane only. Compositors then draw the cursor themselves.
+ */
+static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
+{
+	if (!dcp->hw.single_full_frame)
+		return;
+	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
+	set_bit(0, dcp->iomfb_surfaces);
 }
 
 /*
@@ -2914,11 +2936,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
  * rectangles on the swap path. The H17P external method profile, M4, ext26,
- * v14_7, v26_6 and iBoot require 1:1 scanout.
+ * v14_7, v26_6, iBoot and pipes marked single_full_frame require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp) ||
+	    dcp->hw.single_full_frame)
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

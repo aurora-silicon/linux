@@ -90,7 +90,7 @@ if '--ignore-external-node' in sys.argv:
 if '--drop-board-scope' in sys.argv:
     for name, value in [('apple_j613_display_begin', 'true'), ('apple_j613_display_end', ''), ('apple_j613_display_fail', '')]:
         body = fn(name, sync)
-        scope_guard = '\tif (!of_machine_is_compatible("apple,j613"))\n\t\treturn' + (' ' + value if value else '') + ';\n'
+        scope_guard = '\tif (!t8122_display_mux_arbitration())\n\t\treturn' + (' ' + value if value else '') + ';\n'
         sync = sync.replace(body, body.replace(scope_guard, ''))
 if '--ignore-nomodeset' in sys.argv:
     sync = sync.replace('video_firmware_drivers_only()', 'false')
@@ -106,9 +106,9 @@ pre += r'''
 #define DEFINE_MUTEX(n) int n
 #define mutex_lock(n) do { assert(*(n)==0); *(n)=1; } while (0)
 #define mutex_unlock(n) do { assert(*(n)==1); *(n)=0; } while (0)
-struct device_node { bool profile, done; const char *compatible; struct fwnode_handle *fwnode; };
+struct device_node { bool profile, arbitration, done; const char *compatible; struct fwnode_handle *fwnode; };
 struct tps6598x { struct device *dev; };
-static struct device_node dcp_node = {.compatible="apple,t8122-dcp"};
+static struct device_node dcp_node = {.compatible="apple,t8122-dcp", .arbitration=true};
 static struct device_node ext_node = {.compatible="apple,t8122-dcpext"};
 static bool ext_alias_missing;
 static bool j613 = true, j615, drm_built = true, firmware_only;
@@ -120,8 +120,11 @@ static struct device_node *of_find_node_by_path(const char *s) {
  return &dcp_node;
 }
 static struct fwnode_handle *of_fwnode_handle(struct device_node *n) { return n ? n->fwnode : NULL; }
-static bool of_device_is_compatible(struct device_node *n,const char *s) { return n && n->compatible && !strcmp(n->compatible,s); }
-static bool of_property_present(struct device_node *n,const char *s) { return n->profile; }
+static bool of_device_is_compatible(const struct device_node *n,const char *s) { return n && n->compatible && !strcmp(n->compatible,s); }
+static bool of_property_present(const struct device_node *n,const char *s) {
+ if (!strcmp(s,"apple,display-mux-arbitration")) return n->arbitration;
+ return n->profile;
+}
 static void of_node_put(struct device_node *n) {}
 static bool video_firmware_drivers_only(void) { return firmware_only; }
 static int driver_deferred_probe_check_state(struct device *d) { return core_state; }
@@ -140,7 +143,7 @@ static int device_attach(struct device *d){attached++;return 0;}
 #define dev_dbg(...) ((void)0)
 static void schedule_delayed_work(int *w,unsigned ticks){assert(ticks==10*HZ);scheduled++;}
 '''
-pre += '\n'.join(fn(n, sync) for n in ['j613_display_timeout', 'apple_j613_display_begin', 'apple_j613_display_end', 'apple_j613_display_fail', 'apple_j613_display_pending', 'apple_j613_display_skip'])
+pre += '\n'.join(fn(n, sync) for n in ['j613_display_timeout', 't8122_display_mux_dcp_match', 't8122_display_mux_arbitration', 'apple_j613_display_begin', 'apple_j613_display_end', 'apple_j613_display_fail', 'apple_j613_display_pending', 'apple_j613_display_skip'])
 pre += helper + '\nstatic int probe(struct fwnode_handle *f) {\n struct tps6598x tps_value = {}; struct tps6598x *tps = &tps_value;\n' + guard + r'''
  struct typec_mux *m = fwnode_typec_mux_get(f);
  if (IS_ERR(m)) return PTR_ERR(m);
@@ -172,7 +175,7 @@ header = (apple / 'j613-25g83.h').read_text()
 dcp = (apple / 'dcp.h').read_text()
 iomfb = (apple / 'iomfb_v26_6.c').read_text()
 chosen = (root / 'include/linux/soc/apple/chosen.h').read_text()
-pre += dcp[dcp.index('enum t8122_25g83_panel {'):dcp.index('bool apple_t8122_25g83_firmware(')]
+pre += dcp[dcp.index('enum t8122_25g83_panel {'):dcp.index('int apple_t8122_25g83_panel(')]
 pre += iomfb[iomfb.index('struct dcp_v26_board {'):iomfb.index('/* One swap')]
 pre += header[header.index('#define J613_25G83_DCP_UUID'):header.index('static inline bool j613_25g83_clock')]
 pre += fn('j613_25g83_mappings', header)
@@ -275,13 +278,13 @@ static void test_sibling_external_fallback(void)
  ext_node.fwnode=&phy_parent;ext_node.compatible="test,not-dcp";
  assert(probe(&connector)==-EPROBE_DEFER); /* malformed alias cannot hide a PHY */
  phy.provider=&atc;route.provider=NULL;ext_node.fwnode=&processor;
- ext_node.compatible="apple,t8122-dcpext";dcp_node.profile=false;
- assert(probe(&connector)==-EPROBE_DEFER); /* unprofiled J613 stays generic */
+ ext_node.compatible="apple,t8122-dcpext";dcp_node.profile=false;dcp_node.arbitration=false;
+ assert(probe(&connector)==-EPROBE_DEFER); /* unprofiled tree without arbitration stays generic */
 }
 static void test_j615_pre_activation_retry(void)
 {
  unsigned before_scheduled=scheduled;
- j613=false;j615=true;drm_built=true;firmware_only=false;dcp_node.profile=true;
+ j613=false;j615=true;drm_built=true;firmware_only=false;dcp_node.profile=true;dcp_node.arbitration=false;
  j613_display_state=J613_DISPLAY_PENDING;external_gate_applied=false;
  display_clock_hz=0;refuse=false;allocation_error=-ENOMEM;application_error=0;
  assert(apple_j613_25g83_coldplug()==-ENOMEM);
@@ -401,11 +404,15 @@ int main(void){
  route.provider=&dcp; assert(probe(&connector)==2);
  route.provider=NULL; route.available=false; processor.available=false;
  assert(probe(&connector)==1); /* gate refusal still permits USB */
- j613_display_state=J613_DISPLAY_PENDING; dcp_node.profile=false;
- assert(probe(&connector)==1); /* ordinary J613 without the changeset */
- dcp_node.profile=true; j613=false;
- assert(probe(&connector)==1); /* another board never waits */
- j613=true; dcp_node.profile=true; processor.profile=false; /* actual sibling dcpext has no internal profile */
+ j613_display_state=J613_DISPLAY_PENDING; dcp_node.profile=false; dcp_node.arbitration=false;
+ assert(probe(&connector)==1); /* ordinary tree without the changeset */
+ dcp_node.profile=true; dcp_node.arbitration=false; j613=true;
+ assert(probe(&connector)==-EPROBE_DEFER); /* older J613 25G83 DTB without new property still defers */
+ dcp_node.profile=false; dcp_node.arbitration=true; j613=false;
+ assert(probe(&connector)==-EPROBE_DEFER); /* DT capability enables arbitration without board check */
+ dcp_node.profile=true; dcp_node.arbitration=false; j613=false;
+ assert(probe(&connector)==1); /* J615/other tree without arbitration never waits */
+ j613=true; dcp_node.profile=true; dcp_node.arbitration=true; processor.profile=false; /* actual sibling dcpext has no internal profile */
  firmware_only=true; assert(video_firmware_drivers_only()); j613_display_state=J613_DISPLAY_PENDING;
  assert(probe(&connector)==1); assert(j613_display_state==J613_DISPLAY_FALLBACK);
  assert(!apple_j613_display_begin()); /* module loaded later cannot reopen */

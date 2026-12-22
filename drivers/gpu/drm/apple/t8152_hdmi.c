@@ -602,22 +602,26 @@ void t8152_hdmi_port_reset(struct t8152_display *disp)
 	}
 }
 
-void t8152_hdmi_port_poll(struct t8152_display *disp)
+/*
+ * Return the shared HPD sample used for arbitration. Only the DCP that
+ * owns the port after this poll may use it for connector detection.
+ */
+int t8152_hdmi_port_poll(struct t8152_display *disp)
 {
 	struct t8152_hdmi *hdmi = disp->hdmi_port;
 	struct t8152_hdmi_port_state *port;
 	int hpd;
 
 	if (!hdmi)
-		return;
+		return -ENODEV;
 	port = hdmi_port_state(hdmi);
 	hpd = hdmi_port_hpd_value(hdmi->hpd);
 	if (hpd < 0)
-		return;
+		return hpd;
 	guard(mutex)(&port->lock);
 	if (disp->on_hdmi) {
 		if (hpd || disp->hpd)
-			return;
+			return hpd;
 		disp->phy = disp->usbc_phy;
 		disp->phy_priv = disp->usbc_phy_priv;
 		disp->dcp_output = disp->usbc_output;
@@ -625,10 +629,10 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 		disp->on_hdmi = false;
 		port->owner = NULL;
 		dev_info(disp->dev, "HDMI: port given back\n");
-		return;
+		return hpd;
 	}
 	if (!hpd || disp->hpd || port->owner || !hdmi_port_atc_release(disp))
-		return;
+		return hpd;
 	port->owner = disp->dev;
 	disp->usbc_phy = disp->phy;
 	disp->usbc_phy_priv = disp->phy_priv;
@@ -640,6 +644,7 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 	disp->hpd_gpio = hdmi->hpd;
 	disp->on_hdmi = true;
 	dev_info(disp->dev, "HDMI: sink plugged, taking the HDMI port\n");
+	return hpd;
 }
 
 /* The DCP node that describes the HDMI PHY (DCPEXT0's). */
@@ -767,6 +772,24 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 #include <kunit/device.h>
 #include <kunit/test.h>
 
+/* Run connector detection with a private shared port and a fake HPD line. */
+void t8152_hdmi_test_bind_owner(struct kunit *test, struct t8152_display *disp,
+				int (*read_hpd)(struct gpio_desc *))
+{
+	struct t8152_hdmi *hdmi;
+
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	hdmi->port = kunit_kzalloc(test, sizeof(*hdmi->port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi->port);
+	mutex_init(&hdmi->port->lock);
+	hdmi->port->owner = disp->dev;
+	hdmi->hpd = disp->hpd_gpio;
+	disp->hdmi_port = hdmi;
+	disp->on_hdmi = true;
+	kunit_activate_static_stub(test, hdmi_port_hpd_value, *read_hpd);
+}
+
 struct t8152_hdmi_test_ctx {
 	struct t8152_hdmi_port_state port;
 	struct gpio_desc *fake_hpd;
@@ -881,12 +904,23 @@ static void t8152_hdmi_owner_unbind_releases_port_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, disp0->on_hdmi);
 	KUNIT_ASSERT_PTR_EQ(test, ctx->port.owner, dev0);
 
+	/* A second DCP cannot steal a busy port. */
+	t8152_hdmi_port_poll(disp1);
+	KUNIT_EXPECT_FALSE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+
 	/* Unbinding the owner must release ownership so another DCP can claim it. */
 	kunit_device_unregister(test, dev0);
 	KUNIT_EXPECT_NULL(test, ctx->port.owner);
 	KUNIT_EXPECT_EQ(test, ctx->port.users, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
 
+	/* A busy USB-C route blocks takeover until it can be released. */
+	ctx->atc_released = false;
+	t8152_hdmi_port_poll(disp1);
+	KUNIT_EXPECT_FALSE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_NULL(test, ctx->port.owner);
+	ctx->atc_released = true;
 	t8152_hdmi_port_poll(disp1);
 	KUNIT_EXPECT_TRUE(test, disp1->on_hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev1);
@@ -946,9 +980,27 @@ static void t8152_hdmi_non_owner_unbind_keeps_owner_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->port.users, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
 
+	/* Report errors to the owner without giving away its port. */
+	disp0->hpd = 1;
+	ctx->hpd_level = -EIO;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+
+	/* The owner sees the low that initiated disconnect. A pulse that
+	 * has ended by the next poll must not hand the port to another DCP.
+	 */
+	ctx->hpd_level = 0;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 0);
+	KUNIT_EXPECT_TRUE(test, disp0->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+	disp0->hpd = 0;
+	ctx->hpd_level = 1;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 1);
+	KUNIT_EXPECT_TRUE(test, disp0->on_hdmi);
+
 	/* Sink unplug hands the port back normally. */
 	ctx->hpd_level = 0;
-	t8152_hdmi_port_poll(disp0);
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 0);
 	KUNIT_EXPECT_FALSE(test, disp0->on_hdmi);
 	KUNIT_EXPECT_NULL(test, ctx->port.owner);
 

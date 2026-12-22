@@ -1568,7 +1568,7 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, wq);
 	init_completion(&blocker.started);
 	init_completion(&blocker.release);
-	INIT_WORK(&blocker.work, cft_wq_blocker_fn);
+	INIT_WORK_ONSTACK(&blocker.work, cft_wq_blocker_fn);
 	queue_work(wq, &blocker.work);
 	wait_for_completion(&blocker.started);
 
@@ -1583,6 +1583,7 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), 0);
 	complete(&blocker.release);
 	destroy_workqueue(wq);
+	destroy_work_on_stack(&blocker.work);
 
 	spin_lock_bh(&fd->lock);
 	KUNIT_EXPECT_EQ(test, fd->limit, 0U);
@@ -3462,6 +3463,9 @@ static void cft_test_get_parked(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, policy);
 	prev_fast_switch = policy->fast_switch_enabled;
+	/* A governor's fast switch would end the park and write a request. */
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_stop_governor(policy);
 	policy->fast_switch_enabled = true;
 
 	cft_live_priv->expected_pstate = 10;
@@ -3475,6 +3479,8 @@ static void cft_test_get_parked(struct kunit *test)
 	}
 
 	policy->fast_switch_enabled = prev_fast_switch;
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_start_governor(policy);
 	cpufreq_cpu_put(policy);
 }
 

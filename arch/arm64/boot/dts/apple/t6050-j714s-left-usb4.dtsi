@@ -7,7 +7,8 @@
  * the right port's (t6050-max-atc2.dtsi), it is powered per connection and nothing is touched at
  * boot. The router, DART and tunnel tunables are this board's, from its ADT; they equal ATC2's.
  * The K114s ADT has the same router nodes: t6050-k114-usb.dtsi includes this for the K114s
- * and K114c.
+ * and K114c. The PHY's CIO RX_TOP tunables differ between chassis: the board files set them where
+ * they are known.
  */
 
 &ps_atc1_cio {
@@ -235,15 +236,6 @@
 			};
 		};
 	};
-};
-
-/*
- * The PHY's CIO80 RX_TOP tunables (ADT atc-phy1 tunable_LN0/LN1_RX_TOP_CIO_DFLT). Unlike
- * ATC2's, this port's set the field to 0x200.
- */
-&atc1_phy {
-	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
-	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 };
 
 &typec1 {

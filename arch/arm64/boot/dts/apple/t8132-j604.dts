@@ -13,6 +13,8 @@
 
 #include "t8132.dtsi"
 #include "t8132-laptop.dtsi"
+#include "t8132-dp855.dtsi"
+#include "t8132-managed-radio.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-hdmi-pcon.dtsi"
 #include "t8132-apcie-port2.dtsi"
@@ -124,14 +126,6 @@
 
 &disp0_dart {
 	apple,clock-protection = <&ps_prot 8>;
-};
-
-/*
- * The M4 PMGR policy disables ps_dptx_phy, which the shared boot
- * framebuffer lists; as on the J713, the loader keeps the display on.
- */
-&framebuffer0 {
-	/delete-property/ power-domains;
 };
 
 &i2c0 {
@@ -498,13 +492,12 @@
 
 /*
  * Touch ID: the ADT names the J604's Mesa sensor "R3", J613's generation, so
- * it runs in J613's SPI mode 1 (spi-cpha), not the mode 2 (spi-cpol) the
- * T8132 node defaults to for J713's V3 sensor. In mode 3 (both) every wake
- * read returns sixteen zero bytes and apple_sep gates the sensor.
+ * it runs in J613's SPI mode 1 (spi-cpha), not the mode 2 (spi-cpol) of the
+ * J713's V3 sensor. In mode 3 (both) every wake read returns sixteen zero
+ * bytes and apple_sep gates the sensor.
  */
 &mesa {
 	compatible = "apple,mesa-r3-fingerprint", "apple,mesa-fingerprint";
-	/delete-property/ spi-cpol;
 	spi-cpha;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j604.bin";

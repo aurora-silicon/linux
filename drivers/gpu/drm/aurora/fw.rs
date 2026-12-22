@@ -4223,7 +4223,7 @@ impl FeedDetector {
     pub(crate) fn begin_shutdown(&self) { self.stopping.store(true, Ordering::Release); }
 }
 
-extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
+extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, size: usize) {
     if cookie.is_null() { return; }
     // SAFETY: `cookie` is a heap-allocated `RtkitCookie` valid until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
@@ -4239,6 +4239,16 @@ extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _s
         }
         fw.abort_all_slots(EIO);
     }
+    if let Some(dev) = fw.dev() {
+        let role = if c.is_secondary { "secondary" } else { "primary" };
+        if crashlog.is_null() || size == 0 {
+            dev_err!(dev, "GPU firmware ({}) left no readable crash log\n", role);
+        } else {
+            dev_err!(dev, "GPU firmware ({}) crash log: {} bytes\n", role, size);
+        }
+    }
+    /* Only once every fence is signalled: this allocates, and reclaim may wait for a fence. */
+    shim::save_crash_log(fw.raw_dev, crashlog, size);
 }
 
 extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
@@ -7083,10 +7093,10 @@ impl Firmware {
         rt.vm_idle_trylock(vm_uid)
     }
 
-    pub(crate) fn drain_tier3_timestamps_trylock(&self) {
+    pub(crate) fn take_tier3_timestamps_trylock(&self, into: &mut crate::fence::TsDropList) {
         let rt = self.tier3.try_lock().and_then(|g| g.clone());
         if let Some(rt) = rt {
-            rt.drain_retired_ts();
+            rt.take_retired_ts(into);
         }
     }
 
@@ -13848,6 +13858,13 @@ impl Firmware {
         self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one.
+    pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
+        let can_stop =
+            crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        self.stage_a.lock().vetoes_deep(can_stop)
+    }
+
     pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
         fn count_some<T, S, const N: usize>(m: &Mutex<S>) -> u32
         where
@@ -13972,12 +13989,14 @@ impl Firmware {
         if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
             return Err(ENODEV);
         }
-        // SAFETY: `phase_off + 4 <= priv_cluster.size` and both event states live for
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
+        // SAFETY: `phase_off + 4 <= priv_cluster.size` and active event states live for
         // the device lifetime. Neither event consumer runs while parked.
         unsafe {
             let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
-            for st in [data.event_state, data.sec_event_state] {
+            let ev_count = if dual { 2 } else { 1 };
+            for st in [data.event_state, data.sec_event_state].into_iter().take(ev_count) {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
                         != core::ptr::read_volatile(&raw const (*st).producer) {
                     return Err(EBUSY);
@@ -13990,8 +14009,9 @@ impl Firmware {
         let tx = self.sksm_tx.lock();
         if tx.work_reserved != [0; 12] { return Err(EBUSY); }
         let work = tx.work_states.iter().copied().zip(tx.work_prod);
-        let control = [(primary, tx.devctl_prod), (secondary, 1)];
-        for (st, prod) in Iterator::chain(control.into_iter(), work) {
+        let ctrl_count = if dual { 2 } else { 1 };
+        let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
+        for (st, prod) in Iterator::chain(control, work) {
             if st.is_null() { return Err(ENODEV); }
             // SAFETY: init_store owns these WC states throughout the warm session.
             let (cons, done, published) = unsafe {
@@ -14135,10 +14155,14 @@ impl Firmware {
     }
 
     fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
-        for mbox in [self.mbox_sec, self.mbox_pri] {
-            // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
-            to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
+        if self.spec.has_flag(CHIP_F_DUAL_ASC) {
+            // SAFETY: the provider owns this live secondary mailbox and commit stopped its CPU.
+            to_result(unsafe {
+                bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_sec.cast())
+            })?;
         }
+        // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
+        to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
         self.clear_idle_fl_slots();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
@@ -14154,8 +14178,9 @@ impl Firmware {
         use crate::sleep::WakeStep;
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let _guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
-        if peers.iter().any(|peer| peer.rtk.is_null()) { return Err(ENODEV); }
+        if peers[0].rtk.is_null() || (dual && peers[1].rtk.is_null()) { return Err(ENODEV); }
         let peer_for = |role| match role {
             crate::sleep::Asc::Gfx => peers[0],
             crate::sleep::Asc::Gfx1 => peers[1],
@@ -14404,6 +14429,17 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    /// The system suspend is over and user space runs again. `.complete` has restarted the GPU
+    /// unless a dark wake parked it and the sleep after that failed before this device's
+    /// `.prepare`: then `.complete` did not run again, and every submission waits for the restart.
+    pub(crate) fn stage_a_post_suspend(&self) {
+        if !self.stage_a.lock().is_parked() { return; }
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev, "dark wake over without a resume: restarting the GPU now\n");
+        }
+        self.stage_a_complete();
     }
 
     pub(crate) fn stage_a_complete(&self) {

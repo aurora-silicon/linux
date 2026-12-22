@@ -2416,6 +2416,14 @@ impl Tier3Runtime {
         self.render_slot.drain_retired_timestamps();
     }
 
+    /// [`StampSlot::take_retired_timestamps`] for every ring.
+    pub(crate) fn take_retired_ts(&self, into: &mut fence::TsDropList) {
+        for slot in self.comp_slots.iter() {
+            slot.take_retired_timestamps(into);
+        }
+        self.render_slot.take_retired_timestamps(into);
+    }
+
     fn abort_in_flight(&self, err: Error) {
         self.retire_slots_if_ready();
         // Invalidate pre-recovery FwSource generations before aborting slots so

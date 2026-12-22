@@ -607,7 +607,10 @@
 	/*
 	 * The DebugUSB DockChannel serial channel. Binding it disturbs the
 	 * speaker amplifiers (I2C timeouts, TDM clock faults), so it stays
-	 * disabled outside the tether variant.
+	 * disabled. For a debug console, set it to "okay" in the board's .dts
+	 * and disable the nodes of USB-C port 0, which the debug host then
+	 * owns: hpm0, atcphy0, atcphy0_mbox, dwc3_0, dwc3_0_dart_0 and
+	 * dwc3_0_dart_1.
 	 */
 	dcuart: serial@50883c000 {
 		compatible = "apple,dockchannel-uart";

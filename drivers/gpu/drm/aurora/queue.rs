@@ -7682,7 +7682,7 @@ pub(crate) fn render_scs_pages(
     spec: &ChipSpec, cores: u32, clusters: u32, layouts: [u64; 2],
 ) -> Result<[u16; 2]> {
     if layouts == [0; 2] { return Ok([0; 2]); }
-    if !ring::render_ray(spec) { return Err(EOPNOTSUPP); }
+    if !ring::render_scs_reserved(spec) { return Err(EOPNOTSUPP); }
     let pages = [
         crate::rt::Gen1Scratch::new(layouts[0])?.pages(),
         crate::rt::Gen1Scratch::new(layouts[1])?.pages(),
@@ -8096,7 +8096,9 @@ impl Queue {
             && cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
             crate::rt::classic::Seeds::compute(self.num_cores, cmd.compute_ray.gen1.pages())?;
         }
-        if cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
+        /* Where queues reserve no render scratch, the render's plan above holds it. */
+        if ring::render_scs_reserved(self.spec)
+            && cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
             let pages = cmd.render_ray.map(|s| s.scratch.pages());
             if self.spec.is_classic() {
                 crate::rt::classic::Seeds::render(
@@ -8145,7 +8147,7 @@ impl Queue {
         }
         let plan = if cmd.has_resources { cmd.render_plan } else {
             self.compute_policy.as_ref()
-                .ok_or(EINVAL)?.plan_render(core::iter::empty(), self.policy.prio)?
+                .ok_or(EINVAL)?.plan_render(core::iter::empty(), self.policy.prio, 0)?
         };
         if plan.minimum_bytes == 0 || plan.minimum_bytes > plan.ideal_bytes { return Err(EINVAL); }
         let board = crate::chip::m5_board();
@@ -8490,32 +8492,20 @@ impl Queue {
             Ordering::Release,
         );
     }
-    /// Non-blocking drain of retired timestamp vmap nodes so idle timestamp BOs
-    /// drop their SG/vmap pins before idle VM page reclaim inspects them.
-    pub(crate) fn drain_retired_timestamps_trylock(&self) {
-        self.stamp_slot.drain_retired_timestamps();
-        self.render_stamp_slot.drain_retired_timestamps();
+    /// Moves this queue's retired timestamp mappings to `into` for memory reclaim, which cannot
+    /// free them itself. Until they are freed, they pin the pages of their objects.
+    pub(crate) fn take_retired_timestamps_trylock(&self, into: &mut fence::TsDropList) {
+        self.stamp_slot.take_retired_timestamps(into);
+        self.render_stamp_slot.take_retired_timestamps(into);
         if !self.has_sibling_stamps.load(Ordering::Acquire) {
             return;
         }
-        let mut sib_slots: [Option<Arc<StampSlot>>; COMPUTE_CHANNELS_MAX + 1] =
-            [const { None }; COMPUTE_CHANNELS_MAX + 1];
-        if let Some(g) = self.inner.try_lock() {
-            let mut idx = 0usize;
-            for sib in g.sksm_siblings.iter() {
-                if let Some(dst) = sib_slots.get_mut(idx) {
-                    *dst = Some(sib.slot.clone());
-                    idx += 1;
-                }
-            }
-            if let Some(sib) = g.render_sibling.as_ref() {
-                if let Some(dst) = sib_slots.get_mut(idx) {
-                    *dst = Some(sib.slot.clone());
-                }
-            }
+        let Some(g) = self.inner.try_lock() else { return };
+        for sib in g.sksm_siblings.iter() {
+            sib.slot.take_retired_timestamps(into);
         }
-        for slot in sib_slots.into_iter().flatten() {
-            slot.drain_retired_timestamps();
+        if let Some(sib) = g.render_sibling.as_ref() {
+            sib.slot.take_retired_timestamps(into);
         }
     }
 
@@ -10318,12 +10308,13 @@ impl Queue {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
-                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false,
+                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
+                cmd.render_ray[0].scratch.enabled(),
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, false,
+                ancestor, cmd.render_ray[1].scratch.enabled(),
             );
         } else {
             encode_sksm_render_fs_kick(
@@ -11693,6 +11684,7 @@ impl Queue {
                 }
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
+                    let prep_sleep_epoch = self.fw.sleep_epoch();
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
                     let is_compute =
@@ -12297,7 +12289,13 @@ impl Queue {
                     };
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
-                    if self.fw.reset_generation() != prep_rgen {
+                    /*
+                     * A restart after a system sleep advances only the sleep epoch. A submission
+                     * that waited at the gate through one has to register its queue again.
+                     */
+                    if self.fw.reset_generation() != prep_rgen
+                        || self.fw.sleep_epoch() != prep_sleep_epoch
+                    {
                         db.flush();
                         continue 'retry;
                     }

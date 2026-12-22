@@ -33,12 +33,36 @@ static void avd_slots_and_tags(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[i], pool[i].tag, -EIO));
 	}
 	pool[0].state = AVD_FRAME_FREE;
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EOVERFLOW);
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, (u64)(U32_MAX >> 4) + 1),
-			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EINVAL);
 	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, 100), 0);
 	pool[0].state = AVD_FRAME_SUBMITTED;
 	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[0], 16, 0));
+}
+
+/* The decoder keeps taking frames, in order, once the tag's counter wraps. */
+static void avd_tag_wrap(struct kunit *test)
+{
+	struct avd_ctx *ctx = (void *)test;
+	struct avd_frame *pool;
+	u64 seq = (U32_MAX >> 4) - 1;
+
+	pool = kunit_kcalloc(test, AVD_MAX_FRAMES, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	pool[1].idx = 1;
+
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[0].tag, 0xfffffff0U);
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[1], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[1].tag, 0x11U);
+
+	/* Order follows the full number, not the tag. */
+	KUNIT_EXPECT_TRUE(test, avd_slot_first(pool, &pool[0]));
+	KUNIT_EXPECT_FALSE(test, avd_slot_first(pool, &pool[1]));
+	pool[0].state = AVD_FRAME_SUBMITTED;
+	pool[1].state = AVD_FRAME_SUBMITTED;
+	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[1], 0xfffffff1U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[1], 0x11U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[0], 0xfffffff0U, 0));
 }
 
 static void avd_retirement_order(struct kunit *test)
@@ -825,6 +849,7 @@ static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
 
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
+	KUNIT_CASE(avd_tag_wrap),
 	KUNIT_CASE(avd_retirement_order),
 	KUNIT_CASE(avd_watchdog_and_retry),
 	KUNIT_CASE(avd_completion_parser),
