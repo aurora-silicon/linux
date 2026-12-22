@@ -752,6 +752,8 @@ static struct apple_dcp *dcp_fixed_phy_dcp(struct kunit *test, const char *name,
  * A boot loader that does not hand the HDMI output over leaves its PHY
  * disabled. A processor that also has Type-C routes goes on without that
  * output instead of deferring its probe; one with nothing else still waits.
+ * An enabled PHY whose driver is late is waited for, or a slow boot would
+ * lose HDMI.
  */
 static void dcp_fixed_phy_disabled_probe(struct kunit *test)
 {
@@ -766,6 +768,10 @@ static void dcp_fixed_phy_disabled_probe(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->connector_type, DRM_MODE_CONNECTOR_USB);
 
 	dcp = dcp_fixed_phy_dcp(test, "dcp-fixed", "/dcp-fixed-phy-test/fixed-only");
+	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
+
+	dcp = dcp_fixed_phy_dcp(test, "dcp-late", "/dcp-fixed-phy-test/hybrid-late");
 	KUNIT_EXPECT_EQ(test, dcp_fixed_phy_get(dcp), -EPROBE_DEFER);
 	KUNIT_EXPECT_EQ(test, dcp->fixed_connector_type, DRM_MODE_CONNECTOR_HDMIA);
 }

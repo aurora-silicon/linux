@@ -3,8 +3,9 @@
 /plugin/;
 
 /*
- * Two display processors whose fixed HDMI output names a PHY that the boot
- * loader left disabled: one with a Type-C route beside it, one without.
+ * Three display processors with a fixed HDMI output. Two name a PHY that the
+ * boot loader left disabled: one with a Type-C route beside it, one without.
+ * The third has a Type-C route and an enabled PHY whose driver is not there.
  * Nothing binds to these nodes; the test looks the PHY up for each.
  */
 &{/} {
@@ -12,6 +13,10 @@
 		phy_off: phy-off {
 			#phy-cells = <0>;
 			status = "disabled";
+		};
+
+		phy_late: phy-late {
+			#phy-cells = <0>;
 		};
 
 		hybrid {
@@ -33,6 +38,21 @@
 			apple,connector-type = "HDMI-A";
 			phys = <&phy_off>;
 			phy-names = "dp-phy";
+		};
+
+		hybrid-late {
+			apple,connector-type = "HDMI-A";
+			phys = <&phy_late>;
+			phy-names = "dp-phy";
+
+			typec-routes {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				route@0 {
+					reg = <0>;
+				};
+			};
 		};
 	};
 };
