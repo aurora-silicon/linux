@@ -816,17 +816,13 @@
 };
 
 /*
- * The always-on GPIO bank, as on the J616s: the AP takes none of its
- * interrupts. Line 20 is the secure-repair enable and is never requested;
- * the other reserved lines are configured by the firmware before Linux
- * boots (line 27 is driven high) and have no known user.
+ * The always-on GPIO bank. Line 20 is the secure-repair enable and is never
+ * requested; the other reserved lines are configured by the firmware before
+ * Linux boots (line 27 is driven high) and have no known user.
  */
 &pinctrl_nub {
 	gpio-reserved-ranges = <5 1>, <10 1>, <20 1>, <23 1>, <27 3>;
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &smc_gpio {
@@ -2117,21 +2113,44 @@
 	status = "okay";
 };
 
-#include "hwmon-common.dtsi"
-#include "hwmon-laptop.dtsi"
-
 /*
- * The J700 SMC has no keys for these shared laptop sensors. On T8140 the
- * temperature channels are indexed for the thermal zones, so a missing
- * temperature key keeps an empty, hidden channel and is reported at every
- * boot. The NAND temperature is described above as Storage (NAND).
+ * The sensors of hwmon-common.dtsi and hwmon-laptop.dtsi that this SMC has.
+ * It has no PMVR, PHPC, TH0x, TCHP or TW0P key, so those files are not
+ * included: on T8140 the temperature channels are indexed for the thermal
+ * zones, and a missing temperature key keeps an empty, hidden channel and is
+ * reported at every boot. The NAND temperature is described above as Storage
+ * (NAND).
  */
 &smc_hwmon {
-	/delete-node/ power-pmvr;
-	/delete-node/ power-phpc;
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tchp;
-	/delete-node/ temperature-tw0p;
+	power-pstr {
+		apple,key-id = "PSTR";
+		label = "Total System Power";
+	};
+
+	power-pdtr {
+		apple,key-id = "PDTR";
+		label = "AC Input Power";
+	};
+
+	voltage-vd0r {
+		apple,key-id = "VD0R";
+		label = "Charger Input Voltage";
+	};
+
+	current-id0r {
+		apple,key-id = "ID0R";
+		label = "AC Input Current";
+	};
+
+	temperature-tb0t {
+		apple,key-id = "TB0T";
+		label = "Battery Hotspot";
+	};
+
+	voltage-sbav {
+		apple,key-id = "SBAV";
+		label = "Battery Voltage";
+	};
 };
 
 &pcie0 {
