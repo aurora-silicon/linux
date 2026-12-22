@@ -148,15 +148,12 @@ static const char *const pmp_ps_labels[PMP_PS_NR] __initconst = {
 #define PMGR_PS_ACTIVE	15
 
 /*
- * Built-in overlays with the PMP, its DART and mailbox, and its report. The
- * T6030 one has no per-Mac values: the gate copies them from the node the
- * boot loader fills from this Mac's ADT. The J516S one carries the values
- * of one J516S, for a boot loader that passes none.
+ * Built-in overlay with the PMP, its DART and mailbox, and its report. The
+ * T6030 overlay has no per-Mac values: the gate copies them from the node the
+ * boot loader fills from this Mac's ADT.
  */
 extern const u8 __dtbo_t6030_pmp_begin[];
 extern const u8 __dtbo_t6030_pmp_end[];
-extern const u8 __dtbo_t6030_j516s_pmp_begin[];
-extern const u8 __dtbo_t6030_j516s_pmp_end[];
 
 /* This Mac's PMP values, from the boot loader, or NULL. */
 static struct device_node *gate_pmp_values __initdata;
@@ -230,8 +227,6 @@ struct gate_soc {
 	const char *ans_entry;
 	const char *dispext_entry;
 	bool records;			/* PTD bits are soc-device records (T8122) */
-	const char *fallback_board;	/* gets the fallback overlay without boot loader values */
-	const u8 *fallback_dtbo, *fallback_dtbo_end;
 	/* The DCP's power state and its parents, nearest first, as PMP_PS_*. */
 	u8 ps_chain[3];
 	bool pmp_ps_any_pmgr;		/* PMP and PMS_SRAM are not beside the DCP's power state */
@@ -262,9 +257,6 @@ static const struct gate_soc gate_t6030 __initconst = {
 	.disp_entry = "report@7",
 	.pmp_dtbo = __dtbo_t6030_pmp_begin,
 	.pmp_dtbo_end = __dtbo_t6030_pmp_end,
-	.fallback_board = "apple,j516s",
-	.fallback_dtbo = __dtbo_t6030_j516s_pmp_begin,
-	.fallback_dtbo_end = __dtbo_t6030_j516s_pmp_end,
 	.ps_chain = { PMP_PS_DISP_CPU, PMP_PS_DISP_FE, PMP_PS_DISP_SYS },
 	.dcpext = true,
 };
@@ -792,8 +784,7 @@ static int __init gate_pmp_resolve(struct device_node **np, struct device_node *
 			return -EINVAL;
 		}
 	}
-	if (!gate_pmp_values && (!gate_soc->fallback_board ||
-				 !of_machine_is_compatible(gate_soc->fallback_board))) {
+	if (!gate_pmp_values) {
 		gate_warn("PMP not added: the boot loader passed no PMP values for this Mac\n");
 		return -ENODEV;
 	}
@@ -1280,10 +1271,8 @@ static int __init gate_reuse_apply(struct device_node **ps)
 static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **ps,
 				 struct device_node *aic)
 {
-	const u8 *dtbo = gate_pmp_values ? gate_soc->pmp_dtbo : gate_soc->fallback_dtbo;
-	const size_t size = gate_pmp_values ?
-		gate_soc->pmp_dtbo_end - gate_soc->pmp_dtbo :
-		gate_soc->fallback_dtbo_end - gate_soc->fallback_dtbo;
+	const u8 *dtbo = gate_soc->pmp_dtbo;
+	const size_t size = gate_soc->pmp_dtbo_end - gate_soc->pmp_dtbo;
 	struct device_node *report, *disp = NULL, *pmp = NULL, *dart = NULL, *mbox = NULL;
 	int ovcs_id = 0, ret, i, values = 0;
 
@@ -1365,10 +1354,7 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 	}
 	gate_pmp_ovcs = ovcs_id;
 
-	if (gate_pmp_values)
-		gate_info("PMP: this Mac's %d values from %pOF\n", values, gate_pmp_values);
-	else
-		gate_info("PMP: the built-in J516S values; the boot loader passed none\n");
+	gate_info("PMP: this Mac's %d values from %pOF\n", values, gate_pmp_values);
 	gate_info("added the PMP and its display and storage report; minimum power state of %s, %s and %s raised to active; %s and %s kept on\n",
 		pmp_ps_labels[PMP_PS_DISP_SYS], pmp_ps_labels[PMP_PS_DISP_FE],
 		pmp_ps_labels[PMP_PS_DISP_CPU], pmp_ps_labels[PMP_PS_PMP],
