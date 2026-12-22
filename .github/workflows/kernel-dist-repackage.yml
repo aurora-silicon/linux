@@ -13,25 +13,11 @@
 name: kernel-dist-repackage
 
 on:
-  workflow_call:
-    inputs:
-      commit:
-        description: Commit that this run's kernel-dist artifact was built from
-        type: string
-        required: true
-  workflow_dispatch:
-    inputs:
-      release:
-        description: Published kernel, such as 7.4.0-aurora1 (empty = newest)
-        type: string
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/kernel-dist-repackage.yml'
-      - '.github/kernel-dist/repackage.sh'
-      - '.github/kernel-dist/retarget.py'
+  push:
+    branches: ['scratch/kernel-repackage-*']
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -39,8 +25,7 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/linux' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
+          (github.event_name == 'push') &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
@@ -48,15 +33,9 @@ jobs:
       matrix:
         include:
           - {name: debian, repository: aurora-silicon/debian-aurora,
-             ref: feat/linux-aurora-shared-build-20261221}
+             ref: scratch/kernel-73-rehearsal-20261222}
           - {name: ubuntu, repository: aurora-silicon/ubuntu-aurora,
-             ref: feat/linux-aurora-shared-build-20261221}
-          - {name: arch, repository: aurora-silicon/alarm-aurora,
-             ref: feat/linux-aurora-74-after-beta3-20261222}
-          - {name: fedora, repository: aurora-silicon/fedora-aurora,
-             ref: feat/kernel-aurora-shared-build-20261221}
-          - {name: nixos, repository: aurora-silicon/nixos-aurora,
-             ref: feat/kernel-shared-build-20261221}
+             ref: scratch/kernel-73-rehearsal-20261222}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,30 +52,11 @@ jobs:
           persist-credentials: false
           path: distro
       - uses: actions/download-artifact@v4
-        if: inputs.commit != ''
         with:
-          name: kernel-dist-${{ inputs.commit }}
+          name: kernel-dist-94f58732cb79117754645fb77f3030b9629fbf6b
+          run-id: 50971611901
+          github-token: ${{ github.token }}
           path: dist
-      - name: Download the published kernel
-        if: inputs.commit == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE: ${{ inputs.release }}
-        run: |
-          set -euo pipefail
-          # Builds of a release/ branch have the tag dist-release-<release>.
-          tags=$(gh release list --limit 100 --json tagName,publishedAt \
-            -q '[.[] | select(.tagName | test("^dist-(release-)?[0-9]"))] | sort_by(.publishedAt) | reverse | .[].tagName')
-          tag=$(grep -xE "dist-(release-)?${RELEASE:-.*}" <<<"$tags" | head -1) || true
-          [[ -n $tag ]] || { echo "::error::no published kernel ${RELEASE:-at all}"; exit 1; }
-          RELEASE=${tag#dist-} RELEASE=${RELEASE#release-}
-          gh release download "$tag" --pattern "kernel-dist-$RELEASE.tar.xz" --dir dist
-          gh attestation verify "dist/kernel-dist-$RELEASE.tar.xz" --repo "$GH_REPO" --source-ref refs/heads/main \
-            --signer-workflow "$GH_REPO/.github/workflows/kernel-dist.yml" --deny-self-hosted-runners
-          for file in kernel.release source.commit; do
-            tar -xJOf "dist/kernel-dist-$RELEASE.tar.xz" "kernel-dist-$RELEASE/$file" > "dist/$file"
-          done
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
         if: matrix.name == 'nixos'
         with:
