@@ -792,6 +792,8 @@ int dcp_peer_sleep_stop_v27(struct apple_dcp *dcp)
 	ret = dcp_peer_unplug_v27(dcp);
 	if (ret < 0) {
 		dev_err(dcp->dev, "pair not stopped, the sleep is refused: %d\n", ret);
+		/* Stopped half-way, it shows nothing. */
+		dcp->peer_slept = !READ_ONCE(dcp->mode_state.valid);
 		return ret;
 	}
 	if (ret)

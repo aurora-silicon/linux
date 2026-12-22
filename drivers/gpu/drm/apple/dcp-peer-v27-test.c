@@ -984,6 +984,22 @@ static void dcp_peer_shared_sleep_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
 	flush_work(&f->connector.hotplug_wq);
 
+	/* Refused as the pair stopped only half-way: told as well. */
+	dcp->mode_state.valid = true;
+	dcp->peer_frames.active = true;
+	device_lock(dcp->dev);
+	KUNIT_EXPECT_NE(test, dcp_peer_sleep_stop_v27(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->peer_slept);
+	dcp->mode_state.valid = false;
+	KUNIT_EXPECT_NE(test, dcp_peer_sleep_stop_v27(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->peer_slept);
+	device_unlock(dcp->dev);
+	atomic_set(&f->connector.hotplug_reasons, 0);
+	dcp_peer_sleep_end_v27(dcp, false);
+	KUNIT_EXPECT_NE(test, atomic_read(&f->connector.hotplug_reasons), 0);
+	flush_work(&f->connector.hotplug_wq);
+	dcp->peer_frames.active = false;
+
 	/* Asleep: a lent engine that never comes back can't hold the display. */
 	KUNIT_EXPECT_EQ(test, dcp_peer_sleep_stop_v27(dcp), 0);
 	dcp_peer_sleep_end_v27(dcp, true);
