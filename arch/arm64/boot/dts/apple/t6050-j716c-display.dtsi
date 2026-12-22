@@ -83,6 +83,8 @@
 &dcpext0 {
 	apple,firmware-version = <27 0 0>;
 	apple,firmware-compat = <27 0 0>;
+	apple,connector-type = "USB-C";
+	apple,dptx-die = <0>;
 	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>,
 		       <&atc2_xbar 3>, <&atc2_xbar 4>;
 	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1",
@@ -90,7 +92,14 @@
 	status = "okay";
 
 	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
 		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "okay";
+
 			port {
 				dcpext0_typec: endpoint {
 					remote-endpoint = <&hpm2_dp>;
@@ -166,11 +175,8 @@
 };
 
 
-&dcpext0 { typec-routes { route@0 { status = "okay"; }; }; };
-
 &hpm2 { connector { ports { port@2 {
  #address-cells = <1>; #size-cells = <0>;
- /delete-node/ endpoint;
  hpm2_dp: endpoint@0 { reg = <0>; remote-endpoint = <&dcpext0_typec>; };
  hpm2_dp1: endpoint@1 { reg = <1>; remote-endpoint = <&dcpext2_typec>; };
 }; }; }; };

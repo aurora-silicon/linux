@@ -236,9 +236,7 @@
 
 /*
  * The USB-C ports ATC1 and ATC2, the USB4 routers and the HDMI port (ATC3 on dcpext0), as on
- * the other K boards. Included after t6050-k114-k116-display.dtsi so its cleanup of
- * t6050-die0.dtsi's static Type-C route runs before t6050-atc3-hdmi.dtsi attaches the fixed
- * HDMI PHY and crossbar to dcpext0.
+ * the other K boards.
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
