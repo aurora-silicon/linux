@@ -193,11 +193,11 @@
  * after fan_lease_s seconds without a rewrite. Because a manual fan is not
  * under the SMC's thermal loop, watch TCMb and the live TVD* die sensors on
  * K114s (TVDC is uppercase on this SMC; TVDc is absent) and run both fans at
- * maximum from 90 C (10 C below passive throttling at 100 C) until 80 C.
+ * maximum from 100 C, where passive throttling starts, until 90 C.
  */
 &smc_hwmon {
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDC", "TVDG", "TVDM", "TVDP";
-	apple,fan-guard-millicelsius = <90000>;
+	apple,fan-guard-millicelsius = <100000>;
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
 	fan-f0ac {
