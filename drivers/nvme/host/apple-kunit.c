@@ -447,7 +447,9 @@ static void apple_nvme_test_bad_sgl_prp_cleanup(struct kunit *test)
 	req->nr_phys_segments = 2;
 	req->__data_len = 3 * NVME_CTRL_PAGE_SIZE;
 
-	ret = apple_nvme_setup_prps(anv, req, &cmnd);
+	/* The driver warns about the first bad list only. */
+	kunit_warning_suppress(test)
+		ret = apple_nvme_setup_prps(anv, req, &cmnd);
 	req->nr_phys_segments = 0;
 	req->__data_len = 0;
 	KUNIT_EXPECT_EQ(test, ret, BLK_STS_IOERR);

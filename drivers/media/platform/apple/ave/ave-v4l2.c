@@ -1885,11 +1885,12 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	tw.m2m_alive = false;
 	tw.mctf_alive = false;
 	init_completion(&tw.started);
-	INIT_WORK(&tw.work, ave_teardown_test_work_fn);
+	INIT_WORK_ONSTACK(&tw.work, ave_teardown_test_work_fn);
 	queue_work(ave->wq, &tw.work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&tw.started, HZ) > 0);
 
 	ave_v4l2_quiesce_and_release(ave, false);
+	destroy_work_on_stack(&tw.work);
 
 	KUNIT_EXPECT_TRUE(test, tw.m2m_alive);
 	KUNIT_EXPECT_TRUE(test, tw.mctf_alive);
