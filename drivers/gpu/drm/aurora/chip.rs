@@ -52,70 +52,72 @@ const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
 const SPARSE_RO_OFFSET_G17: u64 = 0x0000_0040_0000_0000;
 
 /* Chip behavior flags (architectural capabilities & firmware protocols) */
-pub(crate) const CHIP_F_DUAL_ASC: u32 = 1 << 0;
-pub(crate) const CHIP_F_RAY_TRAVERSAL: u32 = 1 << 1;
-pub(crate) const CHIP_F_CLEAN_TABLES: u32 = 1 << 2;
-pub(crate) const CHIP_F_FABRIC_BRIDGE: u32 = 1 << 3;
-pub(crate) const CHIP_F_M5_FW_PREP: u32 = 1 << 4;
-pub(crate) const CHIP_F_AXI2AF: u32 = 1 << 5;
-pub(crate) const CHIP_F_PMP_GPU_PREP: u32 = 1 << 6;
-pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 7;
+pub(crate) const CHIP_F_DUAL_ASC: u64 = 1 << 0;
+pub(crate) const CHIP_F_RAY_TRAVERSAL: u64 = 1 << 1;
+pub(crate) const CHIP_F_CLEAN_TABLES: u64 = 1 << 2;
+pub(crate) const CHIP_F_FABRIC_BRIDGE: u64 = 1 << 3;
+pub(crate) const CHIP_F_M5_FW_PREP: u64 = 1 << 4;
+pub(crate) const CHIP_F_AXI2AF: u64 = 1 << 5;
+pub(crate) const CHIP_F_PMP_GPU_PREP: u64 = 1 << 6;
+pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u64 = 1 << 7;
 /// M5 compute packets plan their private-memory pool and resource words from the listed
 /// dispatch storage (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`). Set where the compute pool's
 /// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
 /// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
-pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
+pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u64 = 1 << 8;
 /// The Classic boot power policy lets the firmware power the GPU off while idle: GLOBALS `0x30`
 /// and `DEVCTL_IDLE_POWER_OFF` allow it, the idle-off delays are set, and PMGR automatic PM is
 /// turned on once the firmware is ready (stock g16/hw.rs `FwLayout::idle_power_off`). How the
 /// host then reads GPU registers safely is [`ChipSpec::powered_access`].
-pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
+pub(crate) const CHIP_F_IDLE_POWER_OFF: u64 = 1 << 9;
 /// Invalidate UAT ranges one page at a time (`tlbi vae1os`, stock `UatQuirks::page_tlbi`).
-pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 10;
+pub(crate) const CHIP_F_PAGE_TLBI: u64 = 1 << 10;
 /// Store GPU-only client/lower-table leaves as AP 0 with PXN=read / UXN=write (stock
 /// `UatQuirks::native_gpu_permissions`).
-pub(crate) const CHIP_F_NATIVE_GPU_PERMS: u32 = 1 << 11;
+pub(crate) const CHIP_F_NATIVE_GPU_PERMS: u64 = 1 << 11;
 /// Single-ASC SKSM 26B123 merged-root protocol with V25F84 compute and V25G83 render.
-pub(crate) const CHIP_F_SKSM_V26B123: u32 = 1 << 12;
+pub(crate) const CHIP_F_SKSM_V26B123: u64 = 1 << 12;
 /// Multiple boards share `chip_id` and are refined from SGX ID registers (`select_t6050`).
-pub(crate) const CHIP_F_ID_SELECT: u32 = 1 << 13;
+pub(crate) const CHIP_F_ID_SELECT: u64 = 1 << 13;
 /// Firmware reports separate tiling-stage GPU time ticks (`fdinfo` `tiling` engine).
-pub(crate) const CHIP_F_TA_TICKS: u32 = 1 << 14;
+pub(crate) const CHIP_F_TA_TICKS: u64 = 1 << 14;
 /// Renders accept compressed multisample depth/stencil (`DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION`).
-pub(crate) const CHIP_F_MSAA_ZLS_COMP: u32 = 1 << 15;
+pub(crate) const CHIP_F_MSAA_ZLS_COMP: u64 = 1 << 15;
 /// Renders accept 8x MSAA (`samples == 8`).
-pub(crate) const CHIP_F_SAMPLES8: u32 = 1 << 16;
+pub(crate) const CHIP_F_SAMPLES8: u64 = 1 << 16;
 /// Renders accept attachment lists (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`).
-pub(crate) const CHIP_F_RENDER_ATTACHMENTS: u32 = 1 << 17;
+pub(crate) const CHIP_F_RENDER_ATTACHMENTS: u64 = 1 << 17;
 /// Compute packets accept MCache attachment lists (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`).
-pub(crate) const CHIP_F_COMPUTE_MCACHE: u32 = 1 << 18;
+pub(crate) const CHIP_F_COMPUTE_MCACHE: u64 = 1 << 18;
 /// Classic pre-G16 vertex-clustering disable render flag (`NO_VERTEX_CLUSTERING`).
-pub(crate) const CHIP_F_NO_VERTEX_CLUSTERING: u32 = 1 << 19;
+pub(crate) const CHIP_F_NO_VERTEX_CLUSTERING: u64 = 1 << 19;
 /// Merged kernel/lower UAT roots: preserve bootloader L1 entries past index 3.
-pub(crate) const CHIP_F_UAT_MERGED_ROOTS: u32 = 1 << 20;
+pub(crate) const CHIP_F_UAT_MERGED_ROOTS: u64 = 1 << 20;
 /// PPL handoff v3 magic default (AGX gen 15+).
-pub(crate) const CHIP_F_PPL_MAGIC_V3: u32 = 1 << 21;
+pub(crate) const CHIP_F_PPL_MAGIC_V3: u64 = 1 << 21;
 /// ASID reuse generation is carried in context tokens and wraps 255 -> 1 (never 0).
-pub(crate) const CHIP_F_NONZERO_ASID_GEN: u32 = 1 << 22;
+pub(crate) const CHIP_F_NONZERO_ASID_GEN: u64 = 1 << 22;
 /// Classic G16 per-binding UAT root incarnation bump on VM rebind.
-pub(crate) const CHIP_F_INC_PER_BINDING: u32 = 1 << 23;
+pub(crate) const CHIP_F_INC_PER_BINDING: u64 = 1 << 23;
 /// Classic power-domain / PMP runtime PM attachment policy.
-pub(crate) const CHIP_F_CLASSIC_PM: u32 = 1 << 24;
+pub(crate) const CHIP_F_CLASSIC_PM: u64 = 1 << 24;
 /// Enable GPU soft faults by default (`soft_faults=2`).
-pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
+pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u64 = 1 << 25;
 /// Prefer preserved bootloader ADT `/arm-io/sgx` OPP table.
-pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
+pub(crate) const CHIP_F_ADT_OPPS: u64 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
-pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
+pub(crate) const CHIP_F_T6040_CAL: u64 = 1 << 27;
 /// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
-pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
+pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u64 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
-pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
+pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u64 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
-pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
+pub(crate) const CHIP_F_PSD_POWER: u64 = 1 << 30;
 /// Enable Classic multi-cluster vertex clustering (mode 1: 32x32 1x utiles) by default when
 /// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster only).
-pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u32 = 1 << 31;
+pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u64 = 1 << 31;
+/// Disable PMGR auto-PM and wait for active power during sleep `.prepare()` (`T6041`).
+pub(crate) const CHIP_F_SLEEP_PREPARE_NO_AUTO: u64 = 1 << 32;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
 /// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -505,7 +507,7 @@ pub(crate) struct ChipSpec {
     pub(crate) host_block: HostBlockMode,
     pub(crate) sleep_stop: SleepStop,
     pub(crate) sleep_sram: Option<SleepSram>,
-    pub(crate) flags: u32,
+    pub(crate) flags: u64,
     /// CPU cluster `FREQ_QOS_MIN` floor percent during refill-bound streams (100 on Classic,
     /// T6040 and M5; 50 on G17P).
     pub(crate) feed_floor_pct: u8,
@@ -1671,7 +1673,7 @@ impl ChipSpec {
     }
 
     #[inline]
-    pub(crate) const fn has_flag(&self, f: u32) -> bool {
+    pub(crate) const fn has_flag(&self, f: u64) -> bool {
         (self.flags & f) != 0
     }
 
@@ -2511,7 +2513,7 @@ const fn classic_42(
     classic_abi: ClassicWireAbi,
     host_block: HostBlockMode,
     max_tile: u32,
-    extra_flags: u32,
+    extra_flags: u64,
     vm_compute_pipes: u8,
     fault_banks: u8,
     default_sgx_phys: u64,
@@ -2581,7 +2583,7 @@ const fn sksm_spec(
     sched_tier: u32,
     cmd_abi: CmdAbi,
     rt_tier: crate::rt::Tier,
-    flags: u32,
+    flags: u64,
     feed_floor_pct: u8,
     gpu_bound_rx_util_min: Option<i32>,
     klpt_prealloc_l2: &'static [usize],
@@ -2717,7 +2719,7 @@ const fn tier3_39(
 const KLPT_PREALLOC_MERGED: [usize; 2] = [1, 7];
 const KLPT_PREALLOC_M5: [usize; 3] = [1, 7, 8];
 
-const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
+const CHIP_F_M5_COMMON: u64 = CHIP_F_DUAL_ASC
     | CHIP_F_RAY_TRAVERSAL
     | CHIP_F_CLEAN_TABLES
     | CHIP_F_M5_FW_PREP
@@ -2903,7 +2905,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
             | CHIP_F_T6040_CAL
-            | CHIP_F_RENDER_CROSS_WAITS,
+            | CHIP_F_RENDER_CROSS_WAITS
+            | CHIP_F_SLEEP_PREPARE_NO_AUTO,
         100,
         None,
         &KLPT_PREALLOC_MERGED,
