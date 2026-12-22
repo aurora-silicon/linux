@@ -234,6 +234,8 @@ enum apple_clpc_rail {
  *	apple,low-power-gpu-cap, the GPU) to; 0 for none
  * @stepped_hold: step non-peak CPU votes down after APPLE_CLPC_HOLD_INITIAL_MS
  *	instead of holding flat for APPLE_CLPC_HOLD_MS
+ * @min_freq_q0: treat a cluster running at or below its hardware minimum
+ *	frequency as quartile 0 when not capped to that minimum by policy->max
  * @sustained_q2_dcs: optional DCS floor promoted for sustained quartile-2
  *	P-cluster load once @heavy_streak reaches APPLE_CLPC_HEAVY_STREAK
  *	(0 for none)
@@ -263,6 +265,7 @@ struct apple_clpc_hw {
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
 	bool stepped_hold;
+	bool min_freq_q0;
 	u8 sustained_q2_dcs;
 };
 
@@ -1349,6 +1352,20 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	}
 }
 
+static unsigned int apple_clpc_cluster_level(const struct apple_clpc_hw *hw,
+					     unsigned int cur,
+					     unsigned int min_freq,
+					     unsigned int policy_max,
+					     unsigned int max_freq)
+{
+	if (!max_freq)
+		return 0;
+	if (hw->min_freq_q0 && cur <= min_freq &&
+	    min_freq < policy_max && min_freq < max_freq)
+		return 0;
+	return cur * 100 / max_freq;
+}
+
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 				      struct apple_clpc_cluster *cl)
 {
@@ -1360,8 +1377,12 @@ static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
 	policy = apple_clpc_cluster_policy_get(cl);
 	if (policy) {
 		down_read(&policy->rwsem);
-		if (!policy_is_inactive(policy) && policy->cpuinfo.max_freq)
-			level = READ_ONCE(policy->cur) * 100 / policy->cpuinfo.max_freq;
+		if (!policy_is_inactive(policy))
+			level = apple_clpc_cluster_level(clpc->hw,
+							 READ_ONCE(policy->cur),
+							 policy->cpuinfo.min_freq,
+							 policy->max,
+							 policy->cpuinfo.max_freq);
 		up_read(&policy->rwsem);
 		cpufreq_cpu_put(policy);
 	}
@@ -5117,10 +5138,11 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * require three busy samples in a row (12 ms) below half of a cluster's
  * range, matching T6040/T8132/T8142, so brief background wakeups and
  * low-clocked E-core bursts do not lift DCS/SOC to their top states; keep
- * quartile 1 at fabric 0 and step brief quartile 2 bursts through DCS 3
- * instead of skipping directly to DCS 4 so 120 Hz scrolling and mid-clock
- * interactive load avoid high 24-channel LPDDR5X/fabric overhead, while
- * promoting sustained quartile 2 P-cluster load (e.g. Low Power mode or
+ * quartile 0 (including idle/min_freq clusters) at DCS 0 / fabric 0 and
+ * quartile 1 at DCS 1 / fabric 0, and step brief quartile 2 bursts through
+ * DCS 3 instead of skipping directly to DCS 4 so 120 Hz scrolling and
+ * mid-clock interactive load avoid high 24-channel LPDDR5X/fabric overhead,
+ * while promoting sustained quartile 2 P-cluster load (e.g. Low Power mode or
  * thermally limited all-core work) to DCS 4 and preserving DCS 5 / fabric 3
  * for top-quartile CPU work. Enable stepped_hold so brief q <= 2 and E-cluster
  * votes hold flat for 12 ms (> one 120 Hz frame) before stepping down by one
@@ -5142,7 +5164,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 1, 2, 3, 5 },
+		[APPLE_CLPC_DCS] = { 0, 1, 3, 5 },
 		[APPLE_CLPC_SOC] = { 0, 0, 2, 3 },
 	},
 	.e_cluster_max_capacity = 700,
@@ -5153,6 +5175,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 	.stepped_hold = true,
+	.min_freq_q0 = true,
 	.sustained_q2_dcs = 4,
 };
 
