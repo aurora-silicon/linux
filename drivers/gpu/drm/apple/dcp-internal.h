@@ -2515,6 +2515,7 @@ bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new);
 extern int fw27_panel_boot_mode;
+extern bool fw27_panel_p3_passthrough;
 extern int notify_clients_form;
 
 /*

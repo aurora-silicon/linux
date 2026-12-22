@@ -860,6 +860,19 @@ MODULE_PARM_DESC(fw27_panel_boot_mode,
 		 "FW27 internal panel: -1 keep the boot mode for a single fixed timing (default), 0 always mode-set, 1 always keep the boot mode");
 
 /*
+ * Firmware 27 (H17G) internal panel SDR colorspace override.
+ * By default untagged internal SDR surfaces keep the BT.709 tag, as macOS
+ * does, so the display coprocessor maps sRGB content into the panel gamut.
+ * Setting this option tags untagged firmware-27 internal SDR surfaces as
+ * P3-D65, as older firmware does, so a compositor rendering directly in
+ * Display P3 is not compressed through sRGB first. Off by default.
+ */
+bool fw27_panel_p3_passthrough;
+module_param(fw27_panel_p3_passthrough, bool, 0644);
+MODULE_PARM_DESC(fw27_panel_p3_passthrough,
+		 "FW27 internal panel: pass untagged SDR through as P3-D65 for native P3 desktops (default: off)");
+
+/*
  * update_notify_clients_dcp (A031 on H17P, A033 on H17G) form in the H17
  * client-open sequence:
  *    0 client numbers in the first slots, 9 states (default)

@@ -5729,7 +5729,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
 			fb->format->is_yuv,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 
 		/*
 		 * On an HDR output the compositor has already encoded RGB
@@ -5845,7 +5846,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0, false,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 		has_surface = 1;
 		dcp_indicator_frame_put(ind);
 	} else if (ind_clear) {
