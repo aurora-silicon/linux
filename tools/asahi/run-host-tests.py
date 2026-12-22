@@ -1784,7 +1784,8 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
-                                   'mbox-lost-ignored', 'acio-silent'), []),
+                                   'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
