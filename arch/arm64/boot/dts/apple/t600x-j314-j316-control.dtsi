@@ -14,10 +14,17 @@
 	};
 };
 
+/*
+ * Keep SPI4 and its DP855 child disabled on rtb-1 until apple,pmgr-clocks
+ * (drivers/clk/apple/clk-apple-pmgr.c, aurora-silicon/linux#6741) is
+ * backported and peripheral_clocks is enabled: probing without clock 380
+ * fails with -ENOENT, leaves apple,t6000-spi unclaimed, and holds ps_spi4
+ * sync_state() pending.
+ */
 &spi4 {
 	clocks = <&peripheral_clocks 380>;
 	cs-gpios = <&pinctrl_ap 59 GPIO_ACTIVE_LOW>;
-	status = "okay";
+	status = "disabled";
 
 	panel_controller: panel-timing-controller@0 {
 		compatible = "parade,dp855";
@@ -25,6 +32,7 @@
 		spi-max-frequency = <1000000>;
 		spi-cs-setup-delay-ns = <20>;
 		spi-cs-hold-delay-ns = <20>;
+		status = "disabled";
 
 		/*
 		 * The panel source driver's write-protect endpoint occupies
