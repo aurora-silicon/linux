@@ -698,6 +698,52 @@ static void sn201202x_sleep_mask_plug_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 }
 
+static unsigned int sn201202x_test_refreshes;
+static enum typec_contaminant sn201202x_test_contaminant;
+
+static void sn201202x_test_refresh(struct tps6598x *tps)
+{
+	sn201202x_test_refreshes++;
+	tps->contaminant = sn201202x_test_contaminant;
+}
+
+/* With liquid detection, a result wakes the system, and one from the entry is applied. */
+static void sn201202x_sleep_mask_liquid_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	sn201202x_test_refreshes = 0;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask),
+			APPLE_CD_REG_INT_PLUG_EVENT | SN201202X_INT_LDCM_UPDATE);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_refreshes, 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+
+	/* It turned out wet during the entry: applied, and no reason to stay awake */
+	sn201202x_test_contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_refreshes, 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* The plug still in a port known as wet is no new cable */
+	t->sn.cd.sleep_plug = false;
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
+}
+
 /* A controller that was reset in sleep keeps its default mask, by which the setup check sees it. */
 static void sn201202x_sleep_mask_reset_test(struct kunit *test)
 {
@@ -2229,6 +2275,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_watched_sleep_from_idle_test),
 	KUNIT_CASE(sn201202x_sleep_mask_test),
 	KUNIT_CASE(sn201202x_sleep_mask_plug_test),
+	KUNIT_CASE(sn201202x_sleep_mask_liquid_test),
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
