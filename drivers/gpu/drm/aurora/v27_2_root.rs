@@ -96,7 +96,7 @@ pub(crate) const V27_2_PRIORITY_ROWS: [(u32, u32, u64, u32, u32); 5] = [
     (0, 2, 0xffff_0000_0000_0000, 0, 0),
 ];
 /// Priority 2 with the first word of priority 0, which keeps the firmware from switching a
-/// queue's compute out for another queue (drm/asahi's compute policy on G13).
+/// queue's compute out for another queue. Render work then also waits for running compute.
 pub(crate) const V27_2_ROW_NO_PREEMPT: usize = 4;
 
 /// GpuCore IDs carried in HwDataB +0x10d4.
