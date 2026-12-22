@@ -2289,6 +2289,10 @@ pub(crate) struct BulkReclaimState {
     pub(crate) m5_install_pending: bool,
 }
 
+pub(crate) const fn sksm_idle_shrink_deferred(sleep_paused: bool, sksm_parked: bool) -> bool {
+    sleep_paused || sksm_parked
+}
+
 pub(crate) const fn sksm_bulk_reclaim_due(
     s: BulkReclaimState,
     now_ns: u64,
@@ -3673,6 +3677,7 @@ impl SksmComputeGraph {
     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedComputeBulk>> {
         if self.bulk.is_none() || !self.is_drained() || !self.pool_settled()
             || !self.fw.is_healthy() || self.fw.stopped() || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
         {
             return None;
         }
@@ -4618,6 +4623,7 @@ impl SksmRenderGraph {
     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedRenderBulk>> {
         if self.bulk.is_none() || !self.is_drained() || !self.fw.is_healthy()
             || self.fw.stopped() || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
         {
             return None;
         }
@@ -14532,6 +14538,17 @@ impl Queue {
         self.tvb_idle_armed.store(false, Ordering::Release);
         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
             || self.ledger_pressed();
+        // Per-queue delayed work runs on the non-freezable system workqueue and
+        // can fire on deep-sleep wake before `stage_a_complete()` restarts RTKit.
+        // Back off while sleep is paused or SKSM is parked so we never touch the
+        // device-control ring or ring EP_DOORBELL (0x21) against a stopped ASC.
+        if self.fw.is_sleep_paused_or_parked() {
+            if pressed {
+                self.tvb_pressure_shrink.store(true, Ordering::Release);
+            }
+            self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+            return;
+        }
         // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
         // unmapping outside `self.inner` can never race a concurrent restore of the same fixed VA.
         let Some(_kick_guard) = self.pending_kick.try_lock() else {
@@ -14557,6 +14574,13 @@ impl Queue {
                 self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
                 return;
             };
+            if self.fw.is_sleep_paused_or_parked() {
+                if pressed {
+                    self.tvb_pressure_shrink.store(true, Ordering::Release);
+                }
+                self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+                return;
+            }
             let inner = &mut *g;
             let open = inner.closed == Closed::Open && !inner.destroyed;
             if !open {
@@ -14656,6 +14680,9 @@ impl Queue {
                         if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
                             *bulk_out = Some(reclaimed);
                             any_shrunk = true;
+                            return;
+                        } else if sr.bulk.is_some() {
+                            bump_next(TVB_SHRINK_RETRY_MS);
                             return;
                         }
                     }
@@ -16210,5 +16237,9 @@ mod sksm_base_mem_tests {
                 BulkReclaimDecision::Skip,
             );
         }
+        assert!(!sksm_idle_shrink_deferred(false, false));
+        assert!(sksm_idle_shrink_deferred(true, false));
+        assert!(sksm_idle_shrink_deferred(false, true));
+        assert!(sksm_idle_shrink_deferred(true, true));
     }
 }
