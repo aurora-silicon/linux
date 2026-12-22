@@ -21,7 +21,7 @@ static int run_vmid_tlbi(struct kvm_s2_mmu *mmu, struct kvm_hyp_tlb_req *req)
 
 	req->vtcr = mmu->vtcr;
 	req->vttbr = kvm_get_vttbr(mmu);
-	if (vcpu && mmu != vcpu->arch.hw_mmu) {
+	if (vcpu && vcpu->arch.hw_mmu && mmu != vcpu->arch.hw_mmu) {
 		req->restore_s2 = true;
 		req->restore_vtcr = vcpu->arch.hw_mmu->vtcr;
 		req->restore_vttbr = kvm_get_vttbr(vcpu->arch.hw_mmu);

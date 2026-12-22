@@ -58,7 +58,7 @@ fn latch_guilty(packet: &crate::m3::m3_submit::Packet, error: Error) {
 }
 
 fn now_ns() -> u64 {
-    <Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 struct Inner {
     transport: rtkit::RtKit<m3_rtkit::Operations>,
@@ -1354,7 +1354,7 @@ impl Inner {
             crate::debug::debug_enabled(crate::debug::DebugFlags::M3SubmitSummary) {
             let early=match &self.jobs[index] {NativeJob::Render(j)=>j.early_count(),_=>0};
             dev_info!(self.drm.as_ref(),"M3_ORDERED_BATCHES depths={:?} early={} packets={} coalesced_stamps={}\n", self.render_batches,early,self.coalesced_packets,self.coalesced_render_stamps);
-            let now=<Monotonic as kernel::time::ClockSource>::ktime_get();
+            let now=<Monotonic as kernel::time::ClockId>::ktime_get();
             dev_info!(self.drm.as_ref(),"M3_GEOMETRY_BATCH ns={} render_count={} overflow={}\n",
                 now,t[0],self.geometry_overflow);
             self.geometry_overflow=0;
@@ -1497,7 +1497,7 @@ impl Runtime {
     pub(crate) fn freq_table(&self) -> crate::stats_m3::FreqTable { self.inner.config.freq_table() }
     pub(crate) fn read_qualified_stats(&mut self) -> crate::g17::telemetry::Readout {
         let inner: &mut Inner = &mut *self.inner;
-        let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        let now_ns = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
         if inner.asleep {
             return inner.config.read_asleep_stats(now_ns);
         }
@@ -1511,7 +1511,7 @@ impl Runtime {
         let suspended = suspended || inner.sleep_held;
         let live = !inner.fault_captured && inner.state.healthy() && !inner.asleep;
         if live {
-            let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now_ns = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             inner.config.stats_boundary(suspended, now_ns);
         } else {
             inner.config.suspend_stats(suspended);

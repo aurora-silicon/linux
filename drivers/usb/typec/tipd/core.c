@@ -2565,6 +2565,21 @@ static void cd321x_complete(struct tps6598x *tps)
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
+	/*
+	 * A port controller can come back from deep sleep or cold resume with
+	 * INT_MASK1 cleared while still answering SSPS S0. With INT_MASK1 zero
+	 * no plug or reset interrupt can ever fire, so check the mask on full
+	 * wakes and schedule setup recovery whenever it differs or cannot be
+	 * read.
+	 */
+	if (cd321x->pm.phase == CD321X_PM_PREPARED && tps->regmap &&
+	    !cd321x->pm.setup_pending && !pm_dark_wake()) {
+		u64 mask;
+
+		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+		    mask != cd321x_irq_mask(tps))
+			cd321x->pm.setup_pending = true;
+	}
 	cd321x->ssps_s3_sent = false;
 	/*
 	 * A link still down from an earlier sleep isn't cut again, so it stays pending. A dark
@@ -3249,6 +3264,7 @@ tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.ops = &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.contaminant_detection = !!tps->contaminant_ops;
+	typec_cap.no_mode_control = tps->data->no_mode_control;
 
 	switch (TPS_SYSCONF_PORTINFO(conf)) {
 	case TPS_PORTINFO_SINK_ACCESSORY:
@@ -5502,6 +5518,7 @@ static const struct tipd_data tipd_cd321x_data = {
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5585,6 +5602,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,

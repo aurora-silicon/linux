@@ -437,6 +437,7 @@ struct apple_dcp {
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
+	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
@@ -488,6 +489,7 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static inline void dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];

@@ -126,7 +126,7 @@ struct kvm_hyp_at_req {
  * @load_stage2:    Install stage-2 translation context (@vtcr, @vttbr).
  *                  Returns 0 on success or a negative errno if refused.
  * @enter_guest:    Enter guest EL2 control state (@hcr, and @hcrx when
- *                  @set_hcrx is true). KVM installs HCR_E2H=1, HCR_TGE=0,
+ *                  @set_hcrx is true). KVM installs HCR_E2H=1, HCR_EL2_TGE=0,
  *                  HCR_VM=1, and HCR_TIDCP=1 for all guest modes (non-nested,
  *                  nested vEL2 with or without E2H, and nested L2 EL1); note
  *                  that HCR_TACR is cleared when ACTLR virtualization is
@@ -614,7 +614,7 @@ static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *re
 
 	kvm_hyp_mon_load_stage2(req->vtcr, req->vttbr);
 	val = read_sysreg(hcr_el2);
-	val &= ~HCR_TGE;
+	val &= ~HCR_EL2_TGE;
 	write_sysreg_hcr(val);
 	isb();
 

@@ -314,7 +314,11 @@ static int dcp_iboot_dma_alloc(struct dcp_iboot *ib, struct dcp_iboot_dma *dma,
 	dma->size = PAGE_ALIGN(size);
 	dma->cpu = dma_alloc_coherent(ib->dcp->dev, dma->size, &dma->iova,
 				      GFP_KERNEL);
-	return dma->cpu ? 0 : -ENOMEM;
+	if (!dma->cpu) {
+		dma->size = 0;
+		return -ENOMEM;
+	}
+	return 0;
 }
 
 static void *dcp_iboot_vmap_wc(struct sg_table *sgt)
@@ -364,6 +368,27 @@ static dma_addr_t dcp_iboot_scan_free_dva(struct dcp_iboot *ib, dma_addr_t dva,
 	return 0;
 }
 
+/* Release a scanout buffer that has not yet been handed to firmware. */
+static void dcp_iboot_scan_free(struct dcp_iboot *ib, int i)
+{
+	struct dcp_iboot_dma *fb = &ib->scan[i];
+
+	if (ib->scan_dva[i]) {
+		iommu_unmap(ib->scanout_dom, ib->scan_dva[i], fb->size);
+		ib->scan_dva[i] = 0;
+	}
+	if (ib->scan_wc[i]) {
+		vunmap(ib->scan_wc[i]);
+		ib->scan_wc[i] = NULL;
+	}
+	if (fb->cpu) {
+		dma_free_coherent(ib->dcp->dev, fb->size, fb->cpu, fb->iova);
+		fb->cpu = NULL;
+		fb->iova = 0;
+		fb->size = 0;
+	}
+}
+
 /* One scanout buffer: allocated, cleared, mapped for the CPU and the pipe. */
 static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 {
@@ -378,7 +403,7 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 		return ret;
 	ret = dma_get_sgtable(ib->dcp->dev, &sgt, fb->cpu, fb->iova, fb->size);
 	if (ret)
-		return ret;
+		goto err_free;
 	/*
 	 * The DCP is coherent, the display pipe is not: it reads memory past
 	 * the CPU caches, and frames written through the cacheable mapping
@@ -389,7 +414,8 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 	ib->scan_wc[i] = dcp_iboot_vmap_wc(&sgt);
 	if (!ib->scan_wc[i]) {
 		sg_free_table(&sgt);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free;
 	}
 	memset(ib->scan_wc[i], 0, fb->size);
 	/*
@@ -399,16 +425,77 @@ static int dcp_iboot_scan_alloc(struct dcp_iboot *ib, int i, size_t size)
 	dva = dcp_iboot_scan_free_dva(ib, fb->iova, fb->size);
 	if (!dva) {
 		sg_free_table(&sgt);
-		return -ENOSPC;
+		ret = -ENOSPC;
+		goto err_free;
 	}
 	mapped = iommu_map_sgtable(ib->scanout_dom, dva, &sgt,
 				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
 	sg_free_table(&sgt);
-	if (mapped < (ssize_t)fb->size)
-		return mapped < 0 ? mapped : -ENOMEM;
+	if (mapped < (ssize_t)fb->size) {
+		if (mapped > 0)
+			iommu_unmap(ib->scanout_dom, dva, mapped);
+		ret = mapped < 0 ? mapped : -ENOMEM;
+		goto err_free;
+	}
 	ib->scan_dva[i] = dva;
 	dev_info(ib->dcp->dev, "scanout buffer %d: %zu bytes at %pad\n", i,
 		 fb->size, &dva);
+	return 0;
+
+err_free:
+	dcp_iboot_scan_free(ib, i);
+	return ret;
+}
+
+static int dcp_iboot_scan_size(const struct dcp_iboot *ib, u32 width,
+			       u32 height, u32 stride, size_t *out_size)
+{
+	const size_t align = max_t(size_t, PAGE_SIZE, SZ_16K);
+	const u64 max_size = (u64)SSIZE_MAX - (align - 1);
+	u64 boot_pitch, boot_size, aligned_boot_size, size;
+
+	if (!width || !height)
+		return -EINVAL;
+	boot_pitch = ALIGN((u64)width * 4, 64);
+	if (boot_pitch > U32_MAX || stride < (u64)width * 4 ||
+	    check_mul_overflow((u64)stride, (u64)height, &boot_size) ||
+	    boot_size > max_size)
+		return -EINVAL;
+	size = max_t(u64, boot_size, (u64)3840 * 2160 * 4);
+	if (!check_mul_overflow(boot_pitch, (u64)height, &aligned_boot_size) &&
+	    aligned_boot_size <= max_size)
+		size = max_t(u64, size, aligned_boot_size);
+	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
+		const struct iboot_timing_mode *t = &ib->tmodes[i];
+		u32 tw = le32_to_cpu(t->width);
+		u32 th = le32_to_cpu(t->height);
+		u64 pitch, mode_size;
+
+		if (!t->valid || !tw || !th)
+			continue;
+		pitch = ALIGN((u64)tw * 4, 64);
+		if (pitch > U32_MAX ||
+		    check_mul_overflow(pitch, (u64)th, &mode_size) ||
+		    mode_size > max_size)
+			continue;
+		size = max_t(u64, size, mode_size);
+	}
+	*out_size = ALIGN((size_t)size, align);
+	return 0;
+}
+
+static int dcp_iboot_scan_alloc_all(struct dcp_iboot *ib, size_t size)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(ib->scan); i++) {
+		ret = dcp_iboot_scan_alloc(ib, i, size);
+		if (ret) {
+			while (--i >= 0)
+				dcp_iboot_scan_free(ib, i);
+			return ret;
+		}
+	}
 	return 0;
 }
 
@@ -461,18 +548,15 @@ static int dcp_iboot_boot_surface(struct dcp_iboot *ib)
 	 * pipe briefly scans the current surface with the new mode's size.
 	 * A monitor may first appear after probe, with a larger mode list.
 	 */
-	size = max_t(size_t, (size_t)stride * height, 3840 * 2160 * 4);
-	for (unsigned int i = 0; i < ib->nr_tmodes; i++)
-		size = max_t(size_t, size, (size_t)le32_to_cpu(ib->tmodes[i].width) *
-				   le32_to_cpu(ib->tmodes[i].height) * 4);
+	ret = dcp_iboot_scan_size(ib, width, height, stride, &size);
+	if (ret)
+		return ret;
 	ib->boot_w = width;
 	ib->boot_h = height;
 	ib->boot_stride = stride;
-	for (int i = 0; i < ARRAY_SIZE(ib->scan); i++) {
-		ret = dcp_iboot_scan_alloc(ib, i, size);
-		if (ret)
-			return ret;
-	}
+	ret = dcp_iboot_scan_alloc_all(ib, size);
+	if (ret)
+		return ret;
 	ib->front = 0;
 	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride);
 	dev_info(ib->dcp->dev, "boot surface %ux%u at %pad: %d\n", width, height,
@@ -547,9 +631,11 @@ static void dcp_iboot_av_work(struct work_struct *work)
 static void dcp_iboot_dpav_init(struct apple_epic_service *service,
 				const char *name, const char *class, s64 unit)
 {
-	struct dcp_iboot *ib = READ_ONCE(service->ep->dcp->iboot);
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
 
-	if (ib && name && strstr(name, "dcpav-video-interface"))
+	if (ib && !READ_ONCE(dcp->quiescing) && name &&
+	    strstr(name, "dcpav-video-interface"))
 		dcp_iboot_av_started(ib);
 }
 
@@ -634,10 +720,10 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	struct apple_dcp *dcp = ib->dcp;
 
 	WRITE_ONCE(ib->ready, false);
+	cancel_delayed_work_sync(&ib->av_work);
 	dcp_hdcp_quiesce(dcp);
 	dcp_hdcp_fini(dcp);
 	WRITE_ONCE(dcp->quiescing, true);
-	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
@@ -645,6 +731,7 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
+	disable_delayed_work_sync(&ib->av_work);
 	if (!IS_ERR_OR_NULL(dcp->rtk))
 		apple_rtkit_free_retaining_buffers(dcp->rtk);
 	WRITE_ONCE(dcp->rtk, NULL);
@@ -1429,6 +1516,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		goto err_poll;
 	}
 
+	cancel_delayed_work_sync(&ib->av_work);
 	ib->s2r_stopped = true;
 	return 0;
 
@@ -1501,3 +1589,428 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	}
 	return 0;
 }
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct iomfb_iboot_detach_race {
+	struct work_struct work;
+	struct dcp_iboot *ib;
+	struct apple_dcp_afkep *ep;
+	struct completion started;
+};
+
+static void iomfb_iboot_detach_race_work(struct work_struct *work)
+{
+	struct iomfb_iboot_detach_race *race =
+		container_of(work, struct iomfb_iboot_detach_race, work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+	complete(&race->started);
+	/*
+	 * Wait until dcp_iboot_detach() enters afk_quiesce(dptx_controller_ep),
+	 * which sets ep->stopping before draining ep->wq.
+	 */
+	while (!READ_ONCE(race->ep->stopping) && time_before(jiffies, deadline))
+		usleep_range(500, 1000);
+	dcp_iboot_av_started(race->ib);
+}
+
+/*
+ * dcp_iboot_detach() must drain and disable ib->av_work after quiescing
+ * dcp->dptx_controller_ep so an in-flight DPAV callback on that endpoint's
+ * workqueue cannot re-arm ib->av_work to run after teardown frees ib.
+ */
+static void iomfb_iboot_detach_drains_and_disables_av_work_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	struct iomfb_iboot_detach_race race = {};
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	ctrl_ep->dcp = dcp;
+	afk_ep_init_state(ctrl_ep);
+	ctrl_ep->wq = alloc_ordered_workqueue("kunit-iboot-dpav", 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep->wq);
+	dcp->dptx_controller_ep = ctrl_ep;
+
+	race.ib = ib;
+	race.ep = ctrl_ep;
+	init_completion(&race.started);
+	INIT_WORK(&race.work, iomfb_iboot_detach_race_work);
+
+	KUNIT_ASSERT_TRUE(test, queue_work(ctrl_ep->wq, &race.work));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&race.started, 2 * HZ),
+			0UL);
+
+	dcp_iboot_detach(ib);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Post-detach calls must not re-arm av_work. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+/*
+ * Once dcp->quiescing is set, dcp_iboot_dpav_init() must not arm ib->av_work.
+ */
+static void iomfb_iboot_dpav_init_skips_when_quiescing_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct apple_dcp_afkep *ctrl_ep =
+		kunit_kzalloc(test, sizeof(*ctrl_ep), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl_ep);
+
+	ib->dcp = dcp;
+	WRITE_ONCE(dcp->iboot, ib);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+	ctrl_ep->dcp = dcp;
+	ctrl_ep->services[0].ep = ctrl_ep;
+
+	WRITE_ONCE(dcp->quiescing, true);
+	dcp_iboot_dpav_init(&ctrl_ep->services[0], "dcpav-video-interface",
+			    NULL, 0);
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct dcp_iboot *iomfb_iboot_s2r_test_ib;
+
+static bool iomfb_iboot_s2r_via_fw_stub(void)
+{
+	return true;
+}
+
+static int iomfb_iboot_s2r_audio_idle_stub(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static void iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub(struct apple_rtkit *rtk)
+{
+	/* Simulate a late DPAV announcement flushed from RTKit RX. */
+	dcp_iboot_av_started(iomfb_iboot_s2r_test_ib);
+}
+
+static void iomfb_iboot_s2r_darts_dark_stub(struct dcp_iboot *ib, bool dark)
+{
+}
+
+static int iomfb_iboot_s2r_rtkit_stop_stub(struct apple_rtkit *rtk,
+					   void __iomem *ctrl)
+{
+	return 0;
+}
+
+/*
+ * dcp_iboot_suspend() must cancel any ib->av_work armed during RTKit RX
+ * quiesce, without permanently disabling av_work across resume.
+ */
+static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-s2r");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	bool pending;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	dcp->dev = dev;
+	dcp->iboot = ib;
+	/* Non-NULL sentinels; all MMIO/RTKit calls are stubbed below. */
+	dcp->rtk = (struct apple_rtkit *)ib;
+	ib->dcp = dcp;
+	ib->coproc = (__force void __iomem *)ib;
+	mutex_init(&ib->lock);
+	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+
+	iomfb_iboot_s2r_test_ib = ib;
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iomfb_iboot_s2r_via_fw_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_audio_idle,
+				   iomfb_iboot_s2r_audio_idle_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_quiesce,
+				   iomfb_iboot_s2r_rtkit_quiesce_arm_av_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_darts_dark,
+				   iomfb_iboot_s2r_darts_dark_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_stop,
+				   iomfb_iboot_s2r_rtkit_stop_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	iomfb_iboot_s2r_test_ib = NULL;
+
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_FALSE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+
+	/* Suspend must not permanently disable av_work for future resume. */
+	dcp_iboot_av_started(ib);
+	pending = delayed_work_pending(&ib->av_work);
+	KUNIT_EXPECT_TRUE(test, pending);
+	if (pending)
+		cancel_delayed_work_sync(&ib->av_work);
+}
+
+static struct kunit_case iomfb_iboot_test_cases[] = {
+	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
+	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
+	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
+	{}
+};
+
+static struct kunit_suite iomfb_iboot_test_suite = {
+	.name = "apple-dcp-iomfb-iboot",
+	.test_cases = iomfb_iboot_test_cases,
+};
+
+kunit_test_suite(iomfb_iboot_test_suite);
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_IOMMU_API) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/dma-mapping.h>
+
+struct iomfb_iboot_fake_iommu {
+	struct iommu_domain dom;
+	bool all_busy;
+	unsigned int map_calls;
+	unsigned int fail_after_maps;
+	size_t mapped_bytes;
+	size_t unmapped_bytes;
+};
+
+static phys_addr_t iomfb_iboot_fake_iova_to_phys(struct iommu_domain *dom,
+						 dma_addr_t iova)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+
+	return f->all_busy ? (phys_addr_t)SZ_16K : 0;
+}
+
+static int iomfb_iboot_fake_map_pages(struct iommu_domain *dom,
+				      unsigned long iova, phys_addr_t paddr,
+				      size_t pgsize, size_t pgcount, int prot,
+				      gfp_t gfp, size_t *mapped)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+
+	f->map_calls++;
+	if (f->fail_after_maps && f->map_calls > f->fail_after_maps)
+		return -ENOMEM;
+	*mapped = pgsize * pgcount;
+	f->mapped_bytes += *mapped;
+	return 0;
+}
+
+static size_t iomfb_iboot_fake_unmap_pages(struct iommu_domain *dom,
+					   unsigned long iova, size_t pgsize,
+					   size_t pgcount,
+					   struct iommu_iotlb_gather *gather)
+{
+	struct iomfb_iboot_fake_iommu *f =
+		container_of(dom, struct iomfb_iboot_fake_iommu, dom);
+	size_t len = pgsize * pgcount;
+
+	f->unmapped_bytes += len;
+	return len;
+}
+
+static const struct iommu_domain_ops iomfb_iboot_fake_iommu_ops = {
+	.iova_to_phys = iomfb_iboot_fake_iova_to_phys,
+	.map_pages = iomfb_iboot_fake_map_pages,
+	.unmap_pages = iomfb_iboot_fake_unmap_pages,
+};
+
+static void iomfb_iboot_scan_size_test(struct kunit *test)
+{
+	struct iboot_timing_mode valid_only[1] = {
+		{
+			/* Non-16-pixel-aligned >4K mode needs 64-byte pitch. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(4098),
+			.height = cpu_to_le32(2160),
+		},
+	};
+	struct iboot_timing_mode tmodes[4] = {
+		{
+			/* Invalid entry with huge dimensions must be ignored. */
+			.valid = cpu_to_le32(0),
+			.width = cpu_to_le32(16384),
+			.height = cpu_to_le32(16384),
+		},
+		{
+			/* Non-16-pixel-aligned >4K mode needs 64-byte pitch. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(4098),
+			.height = cpu_to_le32(2160),
+		},
+		{
+			/* Overflowing pitch must be skipped safely. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(0x80000000U),
+			.height = cpu_to_le32(0x80000000U),
+		},
+		{
+			/* Pitch <= U32_MAX but size > SSIZE_MAX must be skipped. */
+			.valid = cpu_to_le32(1),
+			.width = cpu_to_le32(0x3fffffffU),
+			.height = cpu_to_le32(U32_MAX),
+		},
+	};
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	size_t expected_min = (size_t)ALIGN(4098ULL * 4, 64) * 2160;
+	size_t size = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	/* Valid non-16-aligned >4K mode must include 64-byte pitch padding. */
+	ib->tmodes = valid_only;
+	ib->nr_tmodes = ARRAY_SIZE(valid_only);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4, &size),
+			0);
+	KUNIT_EXPECT_GE(test, size, expected_min);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(size, max_t(size_t, PAGE_SIZE, SZ_16K)));
+
+	ib->tmodes = tmodes;
+	ib->nr_tmodes = ARRAY_SIZE(tmodes);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4, &size),
+			0);
+	KUNIT_EXPECT_GE(test, size, expected_min);
+	KUNIT_EXPECT_LT(test, size, (size_t)SZ_64M);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(size, max_t(size_t, PAGE_SIZE, SZ_16K)));
+
+	/* Invalid boot framebuffer geometry must be rejected. */
+	KUNIT_EXPECT_EQ(test, dcp_iboot_scan_size(ib, 0, 720, 1280 * 4, &size), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, 720, 1280 * 4 - 4, &size),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_iboot_scan_size(ib, 1280, U32_MAX, U32_MAX, &size),
+			-EINVAL);
+}
+
+static void iomfb_iboot_scan_alloc_cleanup_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-scan");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	struct iomfb_iboot_fake_iommu *iommu =
+		kunit_kzalloc(test, sizeof(*iommu), GFP_KERNEL);
+	int ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	KUNIT_ASSERT_NOT_NULL(test, iommu);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+
+	dcp->dev = dev;
+	ib->dcp = dcp;
+	iommu->dom.type = IOMMU_DOMAIN_UNMANAGED;
+	iommu->dom.ops = &iomfb_iboot_fake_iommu_ops;
+	iommu->dom.pgsize_bitmap = PAGE_SIZE | SZ_16K;
+	iommu->dom.geometry.aperture_end = ~0ULL;
+	ib->scanout_dom = &iommu->dom;
+
+	/* Failure finding a free DVA must unwind vmap and coherent DMA. */
+	iommu->all_busy = true;
+	ret = dcp_iboot_scan_alloc(ib, 0, SZ_16K);
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_NULL(test, ib->scan_wc[0]);
+	KUNIT_EXPECT_NULL(test, ib->scan[0].cpu);
+	KUNIT_EXPECT_EQ(test, ib->scan[0].size, (size_t)0);
+	KUNIT_EXPECT_EQ(test, ib->scan_dva[0], (dma_addr_t)0);
+
+	/* Clean up any leaked state from an unpatched failure before case 2. */
+	if (ib->scan_wc[0]) {
+		vunmap(ib->scan_wc[0]);
+		ib->scan_wc[0] = NULL;
+	}
+	if (ib->scan[0].cpu) {
+		dma_free_coherent(dev, ib->scan[0].size, ib->scan[0].cpu,
+				  ib->scan[0].iova);
+		memset(&ib->scan[0], 0, sizeof(ib->scan[0]));
+	}
+
+	/* Failure allocating buffer 1 must roll back buffer 0 completely. */
+	iommu->all_busy = false;
+	iommu->map_calls = 0;
+	iommu->mapped_bytes = 0;
+	iommu->unmapped_bytes = 0;
+	iommu->fail_after_maps = 1;
+	ret = dcp_iboot_scan_alloc_all(ib, SZ_16K);
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ib->scan_dva[0], (dma_addr_t)0);
+	KUNIT_EXPECT_NULL(test, ib->scan_wc[0]);
+	KUNIT_EXPECT_NULL(test, ib->scan[0].cpu);
+	KUNIT_EXPECT_EQ(test, ib->scan[0].size, (size_t)0);
+	KUNIT_EXPECT_EQ(test, iommu->unmapped_bytes, iommu->mapped_bytes);
+
+	/* Clean up any leaked state from an unpatched failure. */
+	for (int i = 0; i < ARRAY_SIZE(ib->scan); i++) {
+		if (ib->scan_dva[i]) {
+			iommu_unmap(ib->scanout_dom, ib->scan_dva[i],
+				    ib->scan[i].size);
+			ib->scan_dva[i] = 0;
+		}
+		if (ib->scan_wc[i]) {
+			vunmap(ib->scan_wc[i]);
+			ib->scan_wc[i] = NULL;
+		}
+		if (ib->scan[i].cpu) {
+			dma_free_coherent(dev, ib->scan[i].size,
+					  ib->scan[i].cpu, ib->scan[i].iova);
+			memset(&ib->scan[i], 0, sizeof(ib->scan[i]));
+		}
+	}
+}
+
+static struct kunit_case iomfb_iboot_scan_test_cases[] = {
+	KUNIT_CASE(iomfb_iboot_scan_size_test),
+	KUNIT_CASE(iomfb_iboot_scan_alloc_cleanup_test),
+	{}
+};
+
+static struct kunit_suite iomfb_iboot_scan_test_suite = {
+	.name = "apple-dcp-iomfb-iboot-scan",
+	.test_cases = iomfb_iboot_scan_test_cases,
+};
+
+kunit_test_suite(iomfb_iboot_scan_test_suite);
+#endif

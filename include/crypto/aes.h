@@ -102,6 +102,15 @@ struct aes_enckey {
 };
 
 /**
+ * aes_zeroize_enckey() - Zeroize an aes_enckey structure
+ * @key: The aes_enckey to zeroize
+ */
+static inline void aes_zeroize_enckey(struct aes_enckey *key)
+{
+	memzero_explicit(key, sizeof(*key));
+}
+
+/**
  * struct aes_key - An AES key prepared for encryption and decryption
  * @aes_enckey: Common fields and the key prepared for encryption
  * @inv_k: This generally contains the round keys for the AES Equivalent
@@ -114,6 +123,15 @@ struct aes_key {
 	struct aes_enckey; /* Include all fields of aes_enckey. */
 	union aes_invkey_arch inv_k;
 };
+
+/**
+ * aes_zeroize_key() - Zeroize an aes_key structure
+ * @key: The aes_key to zeroize
+ */
+static inline void aes_zeroize_key(struct aes_key *key)
+{
+	memzero_explicit(key, sizeof(*key));
+}
 
 /*
  * Please ensure that the first two fields are 16-byte aligned
@@ -158,6 +176,19 @@ static inline int aes_check_keylen(size_t keylen)
  */
 int aes_expandkey(struct crypto_aes_ctx *ctx, const u8 *in_key,
 		  unsigned int key_len);
+
+/**
+ * aes_zeroize_ctx - Clear a crypto_aes_ctx structure
+ * @ctx:	The location of the context that should be zeroized
+ *
+ * Explicitly fills the crypto_aes_ctx with zeroes. This should be done
+ * once the context is not required anymore to avoid that its contents
+ * are leaked on the stack or heap (if not using kfree_sensitive()).
+ */
+static inline void aes_zeroize_ctx(struct crypto_aes_ctx *ctx)
+{
+	memzero_explicit(ctx, sizeof(*ctx));
+}
 
 /*
  * The following functions are temporarily exported for use by the AES mode
@@ -224,6 +255,14 @@ asmlinkage void ce_aes_xts_encrypt(u8 out[], u8 const in[], u32 const rk1[],
 asmlinkage void ce_aes_xts_decrypt(u8 out[], u8 const in[], u32 const rk1[],
 				   int rounds, int bytes, u32 const rk2[],
 				   u8 iv[], int first);
+asmlinkage void ce_aes_xts_encrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
+asmlinkage void ce_aes_xts_decrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
 asmlinkage void ce_aes_essiv_cbc_encrypt(u8 out[], u8 const in[],
 					 u32 const rk1[], int rounds,
 					 int blocks, u8 iv[], u32 const rk2[]);
@@ -397,5 +436,27 @@ void aescfb_encrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 		    int len, const u8 iv[AES_BLOCK_SIZE]);
 void aescfb_decrypt(const struct aes_enckey *key, u8 *dst, const u8 *src,
 		    int len, const u8 iv[AES_BLOCK_SIZE]);
+
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+struct crypto_skcipher;
+struct arm64_xts_seg {
+	u8 *dst;
+	const u8 *src;
+	unsigned int len;
+};
+
+typedef void (*arm64_ce_aes_xts_plain64_segs_fn)(struct crypto_skcipher *tfm,
+						 const struct arm64_xts_seg *segs,
+						 unsigned int nr_segs,
+						 unsigned int sector_size,
+						 u64 iv_sector, u64 iv_step,
+						 bool encrypt);
+void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
+					 const struct arm64_xts_seg *segs,
+					 unsigned int nr_segs,
+					 unsigned int sector_size,
+					 u64 iv_sector, u64 iv_step,
+					 bool encrypt);
+#endif
 
 #endif

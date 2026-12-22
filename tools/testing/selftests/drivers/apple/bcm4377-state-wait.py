@@ -36,7 +36,7 @@ struct bcm4377_data {
     struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
-    struct { bool enabled; } control_ack_ring;
+    struct { unsigned tail; bool enabled; } control_ack_ring;
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots, bar2_bootstage;

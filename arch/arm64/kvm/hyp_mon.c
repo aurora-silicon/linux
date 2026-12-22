@@ -333,7 +333,7 @@ int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 
 	__direct_load_stage2(req->vtcr, req->vttbr);
 	val = read_sysreg(hcr_el2);
-	val &= ~HCR_TGE;
+	val &= ~HCR_EL2_TGE;
 	write_sysreg_hcr(val);
 	isb();
 

@@ -692,12 +692,13 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
 
 	isp->fw_desk_dirty = true;
 	err = isp_cmd_ch_deskview_mode_set(isp, ch, 1);
-	if (!err)
+	if (!err && isp->hw->tile_gdc) {
 		err = isp_cmd_ch_tile_gdc_enable(isp, ch, 1);
-	if (!err)
-		err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
-	if (!err)
-		err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+		if (!err)
+			err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
+		if (!err)
+			err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+	}
 	if (err)
 		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
 }

@@ -3571,11 +3571,42 @@ static int apr_init_ctrls(struct apr_ctx *ctx)
 	return 0;
 }
 
+static int apr_alloc_dma(struct apr_dev *apr)
+{
+	dma_addr_t ring_dma, stats_dma;
+	void *ring, *stats;
+
+	lockdep_assert_held(&apr->vdev_lock);
+	if (apr->ring)
+		return 0;
+
+	ring = dma_alloc_coherent(apr->dev, apr->variant->ring_bytes, &ring_dma,
+				  GFP_KERNEL);
+	if (!ring)
+		return -ENOMEM;
+
+	stats = dma_alloc_coherent(apr->dev, apr->stats_size, &stats_dma, GFP_KERNEL);
+	if (!stats) {
+		dma_free_coherent(apr->dev, apr->variant->ring_bytes, ring, ring_dma);
+		return -ENOMEM;
+	}
+
+	apr->ring = ring;
+	apr->ring_dma = ring_dma;
+	apr->stats = stats;
+	apr->stats_dma = stats_dma;
+	return 0;
+}
+
 static int apr_open(struct file *file)
 {
 	struct apr_dev *apr = video_drvdata(file);
 	struct apr_ctx *ctx;
 	int ret;
+
+	guard(mutex)(&apr->vdev_lock);
+	if (!video_is_registered(video_devdata(file)))
+		return -ENODEV;
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
@@ -3593,11 +3624,19 @@ static int apr_open(struct file *file)
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		goto err_ctrls;
 	}
+	ret = apr_alloc_dma(apr);
+	if (ret)
+		goto err_m2m;
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
 
+err_m2m:
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
@@ -3612,9 +3651,9 @@ static int apr_release(struct file *file)
 	mutex_lock(&apr->vdev_lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&apr->vdev_lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -3773,7 +3812,7 @@ VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
 {
 	video_unregister_device(&apr->dec_vdev);
 	video_unregister_device(&apr->enc_vdev);
-	/* Ioctls check registration under the lock, so this fences them. */
+	/* Open and ioctls check registration under the lock, so this fences them. */
 	mutex_lock(&apr->vdev_lock);
 	mutex_unlock(&apr->vdev_lock);
 	v4l2_m2m_suspend(apr->m2m_dev);
@@ -3943,15 +3982,7 @@ static int apr_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apr_dma_cleanup, apr);
 	if (ret)
 		return ret;
-	apr->ring = dma_alloc_coherent(dev, apr->variant->ring_bytes,
-				       &apr->ring_dma, GFP_KERNEL);
-	if (!apr->ring)
-		return -ENOMEM;
 	apr->stats_size = APR_STATS_BYTES;
-	apr->stats = dma_alloc_coherent(dev, apr->stats_size, &apr->stats_dma,
-					GFP_KERNEL);
-	if (!apr->stats)
-		return -ENOMEM;
 
 	for (i = 0; i < apr->variant->num_irqs; i++) {
 		apr->irq[i] = platform_get_irq_optional(pdev, i);
@@ -4309,6 +4340,55 @@ unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
+
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+{
+	struct apr_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
+	};
+	int ret;
+
+	spin_lock_init(&apr->enc_vdev.fh_lock);
+	INIT_LIST_HEAD(&apr->enc_vdev.fh_list);
+	v4l2_prio_init(&apr->v4l2_dev.prio);
+	apr->enc_vdev.prio = &apr->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->apr = apr;
+	ctx->file = &file;
+	apr_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &apr->enc_vdev);
+
+	ret = apr_init_ctrls(ctx);
+	if (ret) {
+		v4l2_fh_exit(&ctx->fh);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(apr->m2m_dev, ctx, apr_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = apr_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		apr_release(&file);
+		return ret;
+	}
+
+	return apr_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id apr_of_match[] = {

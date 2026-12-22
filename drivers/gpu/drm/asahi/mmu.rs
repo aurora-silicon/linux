@@ -55,10 +55,7 @@ use kernel::{
         Registered, //
     },
     error::Result,
-    io::{
-        self,
-        ResourceSize, //
-    },
+    io,
     new_mutex,
     prelude::*,
     // scatterlist::SGTable,
@@ -691,17 +688,17 @@ struct VmBoData {
 /// Copied DMA addresses and the lease covering every alias of this VM/BO association.
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
-    segments: KVVec<(DmaAddress, ResourceSize)>,
+    segments: KVVec<(DmaAddress, u32)>,
     seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
-    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
+    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, u32)> {
         self.segments.iter()
     }
 
-    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, u32)], usize) {
         let (start, local) =
             self.seek_index
                 .locate(&self.segments, offset, |&(dma_address, dma_len)| {

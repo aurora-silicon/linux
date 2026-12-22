@@ -217,7 +217,7 @@ struct isp_format {
 
 struct hardware {
 	bool scl1, resident_fw;
-	unsigned int capture_meta_size;
+	unsigned int meta_size, capture_meta_size;
 };
 
 struct apple_isp {
@@ -376,11 +376,14 @@ static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 static void apple_isp_stop_capture(struct apple_isp *isp);
 
 /* These fixtures exercise the non-P010/J613 path. P010 has kernel KUnit coverage. */
+#define ISP_FW_OFF 1
 #define ISP_FW_DEAD 3
 /* The zero-initialized fixtures run the firmware (#1445's stop checks for it). */
 #define ISP_FW_RUNNING 0
 #define __set_bit set_bit
+#define lockdep_assert_held(lock) ((void)(lock))
 static bool isp_is_p010(struct apple_isp *isp) { return false; }
+static bool isp_has_p010(struct apple_isp *isp) { return false; }
 static bool isp_supports_p010(struct apple_isp *isp) { return false; }
 static unsigned int isp_num_meta(struct apple_isp *isp) { return ISP_MAX_BUFFERS; }
 static unsigned int isp_num_rendered(struct apple_isp *isp) { return ISP_MAX_BUFFERS; }
@@ -402,6 +405,11 @@ static struct isp_surf *isp_alloc_surface(struct apple_isp *isp, size_t size)
 	CHECK(surf);
 	surf->iova = 0x40000000 + ++live_surfaces * 8192;
 	return surf;
+}
+
+static struct isp_surf *isp_alloc_surface_vmap(struct apple_isp *isp, size_t size)
+{
+	return isp_alloc_surface(isp, size);
 }
 
 static void isp_free_surface(struct apple_isp *isp, struct isp_surf *surf)

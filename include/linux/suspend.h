@@ -490,6 +490,7 @@ int hibernate_quiet_exec(int (*func)(void *data), void *data);
 int hibernate_resume_nonboot_cpu_disable(void);
 int arch_hibernation_header_save(void *addr, unsigned int max_size);
 int arch_hibernation_header_restore(void *addr);
+bool arch_hibernation_available(void);
 int arch_hibernation_header_ext_save(void *ext, unsigned int max_size);
 int arch_hibernation_header_ext_restore(const void *ext, unsigned int max_size);
 int arch_hibernate_snapshot_begin(void);

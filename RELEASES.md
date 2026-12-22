@@ -52,6 +52,15 @@ allows a boot trial to keep the saved build available for rollback. Consumers
 read the release string from `kernel.release`. The Arch package version keeps
 the channel name and uses the source commit time for its package release.
 
+## The distribution kernel
+
+Fedora, Arch, Debian, Ubuntu and NixOS package a kernel that
+`kernel-dist.yml` builds once per commit, with their shared configuration.
+It is published as a `dist-<release>` prerelease, which is an input for
+packages and not a channel. The release is `<version>-aurora<N>`, where `N`
+counts the published builds of a version. See
+[aurora-dist-kernel.rst](Documentation/arch/arm64/aurora-dist-kernel.rst).
+
 ## Cutting a stable release
 
 Stable releases are time-boxed. On the release cadence:

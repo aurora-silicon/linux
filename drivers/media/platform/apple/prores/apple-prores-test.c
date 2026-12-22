@@ -2537,6 +2537,44 @@ static void apr_test_suspend_cancels_watchdog_and_unwinds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apr_suspend(dev), -EBUSY);
 }
 
+static void apr_test_release_ctrl_event_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apr_test_release_ctrl_event_dummy_run(void *priv)
+{
+}
+
+static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct kunit *test)
+{
+	static const struct v4l2_m2m_ops dummy_ops = {
+		.device_run = apr_test_release_ctrl_event_dummy_run,
+	};
+	struct device *dev = kunit_device_register(test, "apple-prores-rel-test");
+	struct v4l2_m2m_dev *m2m_dev;
+	struct apr_dev *apr;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m_dev = v4l2_m2m_init(&dummy_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apr_test_release_ctrl_event_cleanup,
+						  m2m_dev),
+			0);
+
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, (void (*)(void *))apr_kunit_free_dev, apr),
+			0);
+
+	KUNIT_EXPECT_EQ(test, apr_kunit_release_with_ctrl_event(apr), 0);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -2593,6 +2631,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_watchdog_failed_reset_parks_open_jobs),
 	KUNIT_CASE(apr_test_unbind_drains_ring),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
+	KUNIT_CASE(apr_test_release_unsubscribes_ctrl_events_before_ctrl_free),
 	{}
 };
 

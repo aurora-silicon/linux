@@ -1646,6 +1646,26 @@ static void avd_h264_bank_ownership_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, res.stop_clears_cap_banks);
 }
 
+static void avd_h264_slice_validation_test(struct kunit *test)
+{
+	struct avd_h264_kunit_validation_result res;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "avd-h264-val-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, avd_h264_kunit_slice_validation(dev, &res), 0);
+	KUNIT_EXPECT_TRUE(test, res.reject_p_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_b_l1_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_slice_ctrl_over_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.allow_16_refs);
+	KUNIT_EXPECT_TRUE(test, res.reject_idr_p_slice);
+	KUNIT_EXPECT_TRUE(test, res.reject_idr_b_slice);
+	KUNIT_EXPECT_TRUE(test, res.reject_held_intra_then_inter);
+	KUNIT_EXPECT_TRUE(test, res.allow_non_idr_i_then_p);
+	KUNIT_EXPECT_TRUE(test, res.reject_cabac_header_u32_wrap);
+	KUNIT_EXPECT_TRUE(test, res.allow_normal_cabac_header);
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1666,6 +1686,7 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_slice_hdr_marking_test),
 	KUNIT_CASE(avd_slice_hdr_real_annexb_test),
 	KUNIT_CASE(avd_h264_bank_ownership_test),
+	KUNIT_CASE(avd_h264_slice_validation_test),
 	{}
 };
 

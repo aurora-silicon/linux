@@ -34,12 +34,12 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_client_event.h>
 #include <drm/clients/drm_client_setup.h>
+#include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
-#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_file.h>
@@ -827,7 +827,7 @@ static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.destroy		= apple_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.set_config             = drm_atomic_helper_set_config,
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
@@ -2831,14 +2831,29 @@ err_free:
  * tree must give surfaces 0 and APPLE_CURSOR_SURF as the userspace surfaces,
  * with none above the cursor's but the camera indicator, so that the cursor
  * sits between the primary plane and the indicator.
+ *
+ * Putting a second surface into a firmware 27 swap makes DCP blend an 8-bit
+ * XRGB/XBGR primary's fourth byte as straight alpha (linux#7089), which turns
+ * low-red pixels black under the cursor when the GPU leaves X = R. Only expose
+ * the cursor plane when the primary either omits XRGB formats
+ * (dcp->xrgb_alpha_only) or sends the verified opaque-X property
+ * (iomfb_v27_opaque_x_offers_xrgb()). Refusing cursor commits at atomic-check
+ * time instead is not safe: compositors such as Hyprland/aquamarine keep
+ * submitting the advertised cursor plane and freeze rather than falling back
+ * to a software cursor.
  */
-static bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
-				   const unsigned long *iomfb_surfaces,
-				   unsigned long top_surf)
+VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
+					     struct apple_dcp *dcp,
+					     const unsigned long *iomfb_surfaces,
+					     unsigned long top_surf)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !iomfb_uses_queue(dcp) ||
 	    iomfb_is_m4(dcp) || dcp_is_ext26(dcp))
 		return false;
+	if (!dcp->xrgb_alpha_only && !iomfb_v27_opaque_x_offers_xrgb(dcp)) {
+		dev_dbg(dev, "no cursor plane: primary offers XRGB without verified opaque-X\n");
+		return false;
+	}
 	/* Only a layout the device tree gives: surface 1 must be listed there. */
 	if (dcp->iomfb_surfaces_synth) {
 		dev_dbg(dev, "no cursor plane: no surface layout in the device tree\n");
