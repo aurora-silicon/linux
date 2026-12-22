@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * What the T6050 desktops (Mac Studio J775d, Mac mini J873s) share on die 0: the onboard
+ * What the T6050 desktops (Mac Studios J775c and J775d, Mac mini J873s) share on die 0: the onboard
  * Ethernet on PCIe port 2, and rear USB-C ports 1-3 (ATC0-2, their PD controllers on
  * nub-spmi-a0 at SPMI addresses 0xc, 0xa and 0x8). Each board's ADT gives the same port,
  * bridge, PHY and HPM layout for these; only the connectors' places differ.
