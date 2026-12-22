@@ -103,9 +103,16 @@ static __cpuidle int apple_enter_wfi_park(struct cpuidle_device *dev,
 	instrumentation_begin();
 	/* Pairs with the release in apple_cpuidle_set_park_ops(). */
 	ops = smp_load_acquire(&apple_park_ops);
-	if (ops)
-		cookie = ops->enter(dev->cpu, READ_ONCE(dev->next_hrtimer),
-				    cpuidle_governor_latency_req(dev->cpu));
+	if (ops) {
+		if (!dev->states_usage[STATE_PWRDOWN].disable) {
+			cookie = ops->enter(dev->cpu, READ_ONCE(dev->next_hrtimer),
+					    cpuidle_governor_latency_req(dev->cpu));
+		} else if (__this_cpu_read(apple_park_pending)) {
+			__this_cpu_write(apple_park_pending, false);
+			if (ops->unpark)
+				ops->unpark(dev->cpu);
+		}
+	}
 	if (cookie)
 		__this_cpu_write(apple_park_pending, false);
 	instrumentation_end();
@@ -301,18 +308,22 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	 * the generic s2idle selector skips fallback index 0, otherwise
 	 * tick_freeze() and timekeeping suspension are never reached.
 	 *
-	 * Index 1 calls the cluster parking hooks, which need RCU watching:
-	 * it leaves RCU itself. Its numbers stay those of WFI, so the governors
-	 * and the s2idle selector pick what they did, and its s2idle entry is
-	 * plain WFI.
+	 * Both states call the cluster parking hooks (gated on state 1 being
+	 * enabled), which need RCU watching, so they leave RCU themselves.
+	 * Both keep WFI's 1 us exit latency and target residency so the
+	 * governors and s2idle selector keep their existing behaviour while a
+	 * single core picking state 0 does not block sibling cores from
+	 * parking the cluster; s2idle stays plain WFI.
 	 */
 	if (!of_machine_compatible_match(apple_cyc_ovrd_machines)) {
-		struct cpuidle_state *state = &apple_idle_driver.states[STATE_PWRDOWN];
+		struct cpuidle_state *wfi = &apple_idle_driver.states[STATE_WFI];
+		struct cpuidle_state *park = &apple_idle_driver.states[STATE_PWRDOWN];
 
-		*state = apple_idle_driver.states[STATE_WFI];
-		state->enter = apple_enter_wfi_park;
-		state->enter_s2idle = apple_enter_wfi_rcu;
-		state->flags = CPUIDLE_FLAG_RCU_IDLE;
+		wfi->enter = apple_enter_wfi_park;
+		wfi->enter_s2idle = apple_enter_wfi_rcu;
+		wfi->flags = CPUIDLE_FLAG_RCU_IDLE;
+
+		*park = *wfi;
 	}
 
 	return cpuidle_register(&apple_idle_driver, NULL);
