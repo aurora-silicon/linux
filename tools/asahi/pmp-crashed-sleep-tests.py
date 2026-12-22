@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """A crashed PMP turns a deep sleep into a light one, or refuses it when it's too late.
 
-The crash hook, the veto, its registration and the late suspend callback are
-extracted from pmp-export.c; the sleep driver, the firmware and the locks are
-stubs. Each mutation must fail the same checks.
+The crash hook, the veto, its registration, the late suspend callback and the
+last check are extracted from pmp-export.c; the sleep driver, the firmware and
+the locks are stubs. Each mutation must fail the same checks.
 """
 from pathlib import Path
 import subprocess
@@ -81,9 +81,14 @@ int main(void)
 	assert(apple_pmp_suspend_late(&pmp) == 0 && idled == 1 && pmp_asleep);
 	pmp_asleep = false;
 
+	/* Healthy at the last check too. */
+	assert(apple_pmp_commit_check(NULL) == 0);
+
 	/* Crashed in the dark wake: the veto isn't asked again, the late callback refuses. */
 	apple_pmp_firmware_crashed();
 	assert(apple_pmp_suspend_late(&pmp) == -EIO && idled == 1 && !pmp_asleep);
+	/* Or after suspend_late: the last check refuses. */
+	assert(apple_pmp_commit_check(NULL) == -EIO);
 
 	/* Every later deep sleep is vetoed, and the light one in its place goes through. */
 	assert(vetoes(&pmp) && vetoes(&pmp));
@@ -99,11 +104,13 @@ int main(void)
 
 MUTATIONS = {
     "crash not recorded": ("WRITE_ONCE(pmp_crashed, true)", "(void)0"),
-    "veto never given": ("return READ_ONCE(pmp_crashed)", "return false"),
-    "veto always given": ("return READ_ONCE(pmp_crashed)", "return true"),
+    "veto never given": ("return READ_ONCE(pmp_crashed);", "return false;"),
+    "veto always given": ("return READ_ONCE(pmp_crashed);", "return true;"),
     "veto not registered": ("devm_apple_sleep_deep_veto(dev, apple_pmp_vetoes_deep)", "0"),
     "failed registration left behind": ("pmp_data = NULL;", ""),
     "crash forgotten at registration": ("pmp_data = data;", "pmp_data = data; pmp_crashed = false;"),
+    "last check passes a crash": ("return READ_ONCE(pmp_crashed) ? -EIO : 0", "return 0"),
+    "last check refuses a healthy PMP": ("return READ_ONCE(pmp_crashed) ? -EIO : 0", "return -EIO"),
     "late callback doesn't check": ("if (READ_ONCE(pmp_crashed))", "if (0)"),
     "light sleep refused too": ("if (!pm_suspend_via_firmware())\n\t\treturn 0;", ""),
 }
@@ -119,6 +126,7 @@ def passes(code, tmp):
 def main():
     code = (function("void apple_pmp_firmware_crashed(") +
             function("static bool apple_pmp_vetoes_deep(") +
+            function("static int apple_pmp_commit_check(") +
             function("int apple_pmp_register(") +
             function("static int apple_pmp_suspend_late("))
     with tempfile.TemporaryDirectory(prefix="pmp-crashed-") as directory:
