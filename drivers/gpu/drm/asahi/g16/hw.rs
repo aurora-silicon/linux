@@ -1547,11 +1547,15 @@ pub(crate) mod client {
     // Host-chosen client VA layout for render pass resources within 0x7020000000..0x7040000000
     // (512 MiB). Firmware takes explicit 64-bit VAs for each pass object rather than indexing
     // by stride:
-    // - Base slots `0..BASE_RENDER_SLOTS` keep 32 MiB intervals with full 16 MiB TPC / 8 MiB
-    //   tilemap capacity for worst-case geometries.
+    // - Every slot's interval starts with 8 MiB for its slot-size storage
+    //   ([`PassStorage::Slot`]: 2 MiB TPC / 1 MiB tilemap).
+    // - Base slots `0..BASE_RENDER_SLOTS` keep 32 MiB intervals. The rest of each has room for
+    //   full-size storage ([`PassStorage::Full`]: 16 MiB TPC / 8 MiB tilemap) for worst-case
+    //   geometries, which a VM backs with its first render that needs it. Both can be mapped at
+    //   once: a slot's last render keeps its storage until another render displaces it.
     // - Extension slots `BASE_RENDER_SLOTS..RENDER_SLOTS` pack into 8 MiB intervals starting at
-    //   `EXT_PASS_BASE` (`0x7024000000`) with 2 MiB TPC / 1 MiB tilemap capacity, fitting 48
-    //   total pass slots (`0x7020000000..0x703b000000`, leaving 80 MiB free below 0x7040000000).
+    //   `EXT_PASS_BASE` (`0x7024000000`), fitting 48 total pass slots
+    //   (`0x7020000000..0x703b000000`, leaving 80 MiB free below 0x7040000000).
     pub(crate) const FS_WORK_PAGE: u64 = 0x7020000000;
     pub(crate) const FS_WORK_OFF: u64 = 0;
     pub(crate) const TA_WORK_PAGE: u64 = 0x7020004000;
@@ -1577,15 +1581,63 @@ pub(crate) mod client {
     pub(crate) const CT_META_4C_SIZE: u64 = 0x10000;
     pub(crate) const CT_META_MAX_SIZE: u64 = CT_META_4C_SIZE;
     pub(crate) const TPC: u64 = 0x7020400000;
+    /// Full-size TPC/tilemap (16 MiB / 8 MiB): the largest geometry a submission may have.
     pub(crate) const TPC_SIZE: u64 = 0x1000000;
-    pub(crate) const TILEMAP: u64 = 0x7021400000;
     pub(crate) const TILEMAP_SIZE: u64 = 0x800000;
-    /// Extension pass slot TPC/tilemap sizes (2 MiB / 1 MiB, covering 4K multi-layer and 8K
-    /// passes); base slots keep full `TPC_SIZE` / `TILEMAP_SIZE` for worst-case geometries.
+    /// Slot-size TPC/tilemap (2 MiB / 1 MiB). A 4K single-layer pass takes at most 1.25 MiB and
+    /// 200 KiB (four clusters, 16x16 utiles).
     pub(crate) const TPC_SLOT_SIZE: u64 = 0x200000;
     pub(crate) const TILEMAP_SLOT_SIZE: u64 = 0x100000;
     pub(crate) const TPC_SLOT_STRIDE: u64 = WORK_STRIDE;
-    pub(crate) const EXT_TILEMAP_OFF: u64 = (TPC - FS_WORK_PAGE) + TPC_SLOT_SIZE;
+    pub(crate) const TILEMAP_SLOT_OFF: u64 = (TPC - FS_WORK_PAGE) + TPC_SLOT_SIZE;
+    /// Full-size storage within a base slot's interval: how far its metadata objects
+    /// (`PRE0_PAGE..CT_META`) are above the slot-size ones, and its TPC and tilemap.
+    pub(crate) const FULL_META_OFF: u64 = 0x200000;
+    pub(crate) const FULL_TPC_OFF: u64 = 0x800000;
+    pub(crate) const FULL_TILEMAP_OFF: u64 = FULL_TPC_OFF + TPC_SIZE;
+
+    /// What a render pass slot's storage holds.
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    pub(crate) enum PassStorage {
+        /// Geometries up to `TPC_SLOT_SIZE` / `TILEMAP_SLOT_SIZE`.
+        Slot,
+        /// Every geometry a submission may have. Base slots only.
+        Full,
+    }
+
+    impl PassStorage {
+        pub(crate) const fn tpc_size(self) -> u64 {
+            match self {
+                Self::Slot => TPC_SLOT_SIZE,
+                Self::Full => TPC_SIZE,
+            }
+        }
+        pub(crate) const fn tilemap_size(self) -> u64 {
+            match self {
+                Self::Slot => TILEMAP_SLOT_SIZE,
+                Self::Full => TILEMAP_SIZE,
+            }
+        }
+        /// Pass slot `i`'s offset from the addresses of slot 0's slot-size metadata objects.
+        pub(crate) const fn meta_off(self, i: u64) -> u64 {
+            match self {
+                Self::Slot => pass_off(i),
+                Self::Full => pass_off(i) + FULL_META_OFF,
+            }
+        }
+        pub(crate) const fn tpc(self, i: u64) -> u64 {
+            match self {
+                Self::Slot => TPC + pass_off(i),
+                Self::Full => pass_base(i) + FULL_TPC_OFF,
+            }
+        }
+        pub(crate) const fn tilemap(self, i: u64) -> u64 {
+            match self {
+                Self::Slot => pass_base(i) + TILEMAP_SLOT_OFF,
+                Self::Full => pass_base(i) + FULL_TILEMAP_OFF,
+            }
+        }
+    }
 
     pub(crate) const fn pass_base(i: u64) -> u64 {
         if i < super::sizes::BASE_RENDER_SLOTS as u64 {
@@ -1599,13 +1651,6 @@ pub(crate) mod client {
         pass_base(i) - FS_WORK_PAGE
     }
 
-    pub(crate) const fn pass_tilemap(i: u64) -> u64 {
-        if i < super::sizes::BASE_RENDER_SLOTS as u64 {
-            TILEMAP + i * PASS_STRIDE
-        } else {
-            pass_base(i) + EXT_TILEMAP_OFF
-        }
-    }
     /// Per-VM 64-segment clustered tilemap buffer (`0x1c041`/`0x1c9d0`), placed in the 16 MiB
     /// window between the render SCS pools (`..0x70f0000000`) and the context-0 lower work
     /// aperture (`0x70f1000000..`). Holds geometries up to 4K 16x16 utiles.
@@ -1700,7 +1745,8 @@ pub(crate) mod sizes {
     /// Worst-case firmware work-ring entries per compute command (`fs2c` barrier + cross-pipe
     /// `c2c` barrier + `work`).
     pub(crate) const MAX_COMPUTE_RING_ENTRIES: usize = 3;
-    /// Base render pass slots allocated on first render (full TPC/tilemap capacity).
+    /// Base render pass slots allocated on first render, the only ones that can get full-size
+    /// TPC/tilemap storage.
     pub(crate) const BASE_RENDER_SLOTS: usize = 2;
     /// Retained render pass slots per VM at most. A slot is reused only after a later render
     /// retired (displacing it), so `n` slots keep up to `n - 1` renders in flight.
@@ -1718,15 +1764,17 @@ pub(crate) mod sizes {
     const _: () = assert!((RENDER_SLOTS - 1) * MAX_RENDER_RING_ENTRIES < QUEUE_CAP as usize);
     const _: () = assert!(super::client::AUX + 0x20000 <= super::client::SCENE_LIST);
     const _: () = assert!(super::client::SCENE_LIST + 0x4000 <= super::client::TPC);
-    const _: () = assert!(super::client::TPC + super::client::TPC_SIZE <= super::client::TILEMAP);
-    const _: () = assert!(
-        super::client::TILEMAP + super::client::TILEMAP_SIZE
-            <= super::client::FS_WORK_PAGE + super::client::PASS_STRIDE
-    );
-    const _: () = assert!(
-        super::client::EXT_TILEMAP_OFF + super::client::TILEMAP_SLOT_SIZE
-            <= super::client::EXT_PASS_STRIDE
-    );
+    const _: () = {
+        use super::client as c;
+        // Slot-size storage fits an extension slot's interval.
+        assert!(c::TILEMAP_SLOT_OFF + c::TILEMAP_SLOT_SIZE <= c::EXT_PASS_STRIDE);
+        // Full-size storage fits the rest of a base slot's: its metadata between the slot-size
+        // metadata and TPC, its TPC and tilemap above the slot-size tilemap.
+        assert!(c::CT_META + c::CT_META_MAX_SIZE <= c::PRE0_PAGE + c::FULL_META_OFF);
+        assert!(c::CT_META + c::FULL_META_OFF + c::CT_META_MAX_SIZE <= c::TPC);
+        assert!(c::TILEMAP_SLOT_OFF + c::TILEMAP_SLOT_SIZE <= c::FULL_TPC_OFF);
+        assert!(c::FULL_TILEMAP_OFF + c::TILEMAP_SIZE <= c::PASS_STRIDE);
+    };
     const _: () = assert!(super::client::pass_base(RENDER_SLOTS as u64) <= 0x7040000000);
     pub(crate) const CT_BUFS: usize = 0;
     pub(crate) const CLUSTER_PB_PAGES: u32 = 0x3c;
