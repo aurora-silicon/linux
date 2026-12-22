@@ -169,6 +169,11 @@ extern "C" {
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
     ) -> *mut c_void;
     fn aurora_shim_gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie);
+    fn aurora_shim_gem_try_vunmap(
+        obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie,
+    ) -> bool;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_gem_try_vunmap_selftest() -> c_int;
     fn aurora_shim_fence_leaves(
         head: *mut bindings::dma_fence, out: *mut *mut bindings::dma_fence, capacity: i32,
     ) -> i32;
@@ -1003,6 +1008,23 @@ pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVma
         // SAFETY: `cookie` was returned by `gem_vmap` for `obj`.
         unsafe { aurora_shim_gem_vunmap(obj, cookie) };
     }
+}
+
+/// `gem_vunmap` for memory reclaim: returns `false`, leaving `cookie` valid, instead of sleeping
+/// on the object's reservation.
+#[inline]
+pub(crate) fn gem_try_vunmap(
+    obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie,
+) -> bool {
+    // SAFETY: a non-null `cookie` was returned by `gem_vmap` for `obj`.
+    cookie.is_null() || unsafe { aurora_shim_gem_try_vunmap(obj, cookie) }
+}
+
+/// Returns 0, or the number of the first failed check.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn gem_try_vunmap_selftest() -> i32 {
+    // SAFETY: takes no arguments and uses only objects of its own.
+    unsafe { aurora_shim_gem_try_vunmap_selftest() }
 }
 
 pub(crate) fn fence_leaves(

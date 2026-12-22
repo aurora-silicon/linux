@@ -60,6 +60,19 @@ impl TsVmap {
     pub(crate) fn bo_raw(&self) -> *mut bindings::drm_gem_object {
         self.bo.as_raw()
     }
+
+    /// Drops `vmap` without sleeping on its object's reservation, for memory reclaim: a page
+    /// fault holds that lock while it allocates. Returns `vmap` if this was the last reference
+    /// and the object cannot be unmapped now.
+    fn release_nowait(vmap: Arc<Self>) -> Option<Arc<Self>> {
+        let mut last = Arc::into_unique_or_drop(vmap)?;
+        let this = last.as_mut().get_mut();
+        if !shim::gem_try_vunmap(this.bo.as_raw(), this.cookie) {
+            return Some(Arc::from(last));
+        }
+        this.cookie = core::ptr::null_mut();
+        None
+    }
 }
 
 impl Drop for TsVmap {
@@ -139,6 +152,33 @@ impl TsDropList {
         Self {
             head: self.head.take(),
         }
+    }
+
+    fn append(&mut self, mut other: Self) {
+        while let Some(mut node) = other.head.take() {
+            other.head = node.next.take();
+            self.push(node);
+        }
+    }
+
+    /// Frees the nodes it can without sleeping and returns the rest ([`TsVmap::release_nowait`]).
+    fn release_nowait(mut self) -> Self {
+        let mut busy = Self::new();
+        while let Some(mut node) = self.head.take() {
+            self.head = node.next.take();
+            for i in (0..node.writes.len()).rev() {
+                let TimestampWrite { vmap, offset, which } = node.writes.swap_remove(i);
+                if let Some(vmap) = TsVmap::release_nowait(vmap) {
+                    /* Always fits: a write was just removed. */
+                    let write = TimestampWrite { vmap, offset, which };
+                    let _ = node.writes.push_within_capacity(write);
+                }
+            }
+            if !node.writes.is_empty() {
+                busy.push(node);
+            }
+        }
+        busy
     }
 }
 
@@ -1169,6 +1209,18 @@ impl StampSlot {
     pub(crate) fn drain_retired_timestamps(&self) {
         let drops = self.inner.lock().retired_ts.take_all();
         drop(drops);
+    }
+
+    /// `drain_retired_timestamps` for memory reclaim: never sleeps on a GEM reservation. Returns
+    /// whether a mapping of a locked object stays queued for a later drain.
+    pub(crate) fn drain_retired_timestamps_nowait(&self) -> bool {
+        let drops = self.inner.lock().retired_ts.take_all();
+        let busy = drops.release_nowait();
+        if busy.head.is_none() {
+            return false;
+        }
+        self.inner.lock().retired_ts.append(busy);
+        true
     }
 
     pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {

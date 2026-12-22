@@ -2415,6 +2415,14 @@ impl Tier3Runtime {
         self.render_slot.drain_retired_timestamps();
     }
 
+    /// `drain_retired_ts` for memory reclaim ([`StampSlot::drain_retired_timestamps_nowait`]).
+    pub(crate) fn drain_retired_ts_nowait(&self) {
+        for slot in self.comp_slots.iter() {
+            slot.drain_retired_timestamps_nowait();
+        }
+        self.render_slot.drain_retired_timestamps_nowait();
+    }
+
     fn abort_in_flight(&self, err: Error) {
         self.retire_slots_if_ready();
         // Invalidate pre-recovery FwSource generations before aborting slots so

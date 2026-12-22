@@ -9,6 +9,7 @@
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
@@ -177,6 +178,8 @@ void aurora_shim_hrtimer_disable(void *timer_ctx);
 void aurora_shim_hrtimer_destroy(void *timer_ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
+bool aurora_shim_gem_try_vunmap(struct drm_gem_object *obj, void *cookie);
+int aurora_shim_gem_try_vunmap_selftest(void);
 void aurora_shim_clean_range(const void *addr, size_t len);
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
 void aurora_shim_flush_inval_range(const void *addr, size_t len);
@@ -1600,6 +1603,88 @@ void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
 		drm_gem_vunmap(obj, map);
 	kfree(map);
 }
+
+/*
+ * For memory reclaim, which a page fault enters with the object's reservation
+ * held. An imported object also takes its exporter's locks when it is freed,
+ * and its pages are not ours to reclaim, so it is left alone.
+ */
+bool aurora_shim_gem_try_vunmap(struct drm_gem_object *obj, void *cookie)
+{
+	struct iosys_map *map = cookie;
+
+	if (drm_gem_is_imported(obj) || !dma_resv_trylock(obj->resv))
+		return false;
+	obj->funcs->vunmap(obj, map);
+	dma_resv_unlock(obj->resv);
+	kfree(map);
+	return true;
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+static void aurora_selftest_vunmap(struct drm_gem_object *obj,
+				   struct iosys_map *map)
+{
+	(*(unsigned int *)map->vaddr)++;
+}
+
+/* Returns 0, or the number of the first failed check. */
+int aurora_shim_gem_try_vunmap_selftest(void)
+{
+	static const struct drm_gem_object_funcs funcs = {
+		.vunmap = aurora_selftest_vunmap,
+	};
+	struct dma_buf_attachment attach = {};
+	struct drm_gem_object *obj;
+	unsigned int unmapped = 0;
+	struct iosys_map *map;
+	int ret = 0;
+	bool done;
+
+	obj = kzalloc_obj(*obj);
+	map = kzalloc_obj(*map);
+	if (!obj || !map) {
+		kfree(map);
+		kfree(obj);
+		return -ENOMEM;
+	}
+	obj->funcs = &funcs;
+	obj->resv = &obj->_resv;
+	dma_resv_init(obj->resv);
+	iosys_map_set_vaddr(map, &unmapped);
+
+	/* As a page fault on the object that has to reclaim memory. */
+	dma_resv_lock(obj->resv, NULL);
+	fs_reclaim_acquire(GFP_KERNEL);
+	done = aurora_shim_gem_try_vunmap(obj, map);
+	fs_reclaim_release(GFP_KERNEL);
+	dma_resv_unlock(obj->resv);
+	if (done || unmapped) {
+		ret = 1;
+		goto out;
+	}
+
+	obj->import_attach = &attach;
+	done = aurora_shim_gem_try_vunmap(obj, map);
+	obj->import_attach = NULL;
+	if (done || unmapped) {
+		ret = 2;
+		goto out;
+	}
+
+	fs_reclaim_acquire(GFP_KERNEL);
+	done = aurora_shim_gem_try_vunmap(obj, map);
+	fs_reclaim_release(GFP_KERNEL);
+	if (!done || unmapped != 1 || dma_resv_is_locked(obj->resv))
+		ret = 3;
+out:
+	if (!done)
+		kfree(map);
+	dma_resv_fini(obj->resv);
+	kfree(obj);
+	return ret;
+}
+#endif
 
 #ifdef CONFIG_ARM64
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
