@@ -168,4 +168,32 @@
 	apple,display-power = <&dcp_power>;
 };
 
+/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
+&smc_hwmon {
+	temperature-TDCR {
+		apple,key-id = "TDCR";
+		label = "SMC TDCR";
+	};
+
+	temperature-TDEC {
+		apple,key-id = "TDEC";
+		label = "SMC TDEC";
+	};
+
+	temperature-TF2S {
+		apple,key-id = "TF2S";
+		label = "SMC TF2S";
+	};
+
+	temperature-TPH3 {
+		apple,key-id = "TPH3";
+		label = "SMC TPH3";
+	};
+
+	temperature-TVm0 {
+		apple,key-id = "TVm0";
+		label = "SMC TVm0";
+	};
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
