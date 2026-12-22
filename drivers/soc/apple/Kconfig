@@ -12,7 +12,7 @@ menu "Apple SoC drivers"
 #  - the objects, device trees and Kconfig entries that depend on it;
 #  - code under dcp_is_ext26() and DCP_FIRMWARE_V_26_6 in drivers/gpu/drm/apple
 #    (not DCP_FIRMWARE_V_26_6_DESKTOP, which is M4), the ext26 fields,
-#    dcpext26-wire.h, dcpext26-lifecycle.h and j613-25g83.h;
+#    iomfb_ext26.inc, dcpext26-wire.h, dcpext26-lifecycle.h and j613-25g83.h;
 #  - linux/soc/apple/j613-display.h and its callers in drivers/usb/typec (mux.c
 #    and tipd/core.c) and apple_drv.c: its stubs keep them building unnoticed;
 #  - the apple,j613-25g83-pmp-report support in pmp-report.c, and Profile::Extended
