@@ -187,6 +187,7 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     # Test builds are cross-compiled on x86 while AURORA_TEST_KERNELS_X64 is on.
+    # Their headers package holds x86 programs, so it can't build modules on a Mac.
     # Every other build, and every build while it is off, runs on arm64:
     # Ubicloud with AURORA_UBICLOUD_ARM64 on, else Namespace.
     runs-on: >-
@@ -225,7 +226,8 @@ jobs:
             ccache cpio kmod rsync zstd xz-utils python3 \
             fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
           if [ "$RUNNER_ARCH" = X64 ]; then
-            # The arm64 C library lets the headers package get arm64 build tools.
+            # The arm64 C library keeps CONFIG_CC_CAN_LINK, and so the
+            # configuration, as in a native build.
             sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
               build-essential curl git libxml2 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           fi
