@@ -4269,37 +4269,6 @@ static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 	}
 }
 
-/*
- * Standalone T6031 (M3 Max) Low Power Mode defaults from the 26B123 ADT
- * tables (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
- * DCS and fabric floors on T6031 are managed by PMP, so these tables carry no
- * PMC floor map. T6034 boards (J514m/J516m) share apple,t6031-clpc via
- * t6031.dtsi and stay on apple_clpc_hw_generic unless the boot loader injects
- * DT properties.
- */
-static const struct apple_clpc_hw apple_clpc_hw_j514c = {
-	.low_power_khz = 2616000,
-	.low_power_mw = 23000,
-};
-
-static const struct apple_clpc_hw apple_clpc_hw_t6031 = {
-	.low_power_khz = 2808000,
-	.low_power_mw = 30000,
-};
-
-static const struct apple_clpc_hw *
-apple_clpc_resolve_t6031_hw(const struct apple_clpc_hw *soc,
-			    bool is_t6031, bool is_j514c, bool is_j516c)
-{
-	if (!is_t6031)
-		return soc;
-	if (is_j514c)
-		return &apple_clpc_hw_j514c;
-	if (is_j516c)
-		return &apple_clpc_hw_t6031;
-	return soc;
-}
-
 static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 {
 	struct device *dev = clpc->dev;
@@ -4536,11 +4505,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&clpc->list);
 	clpc->dev = dev;
 	clpc->pmc = dev->parent;
-	soc = apple_clpc_resolve_t6031_hw(soc,
-					  of_device_is_compatible(dev->of_node,
-								  "apple,t6031-clpc"),
-					  of_machine_is_compatible("apple,j514c"),
-					  of_machine_is_compatible("apple,j516c"));
 	clpc->hw = apple_clpc_dt_hw(dev, soc);
 	if (IS_ERR(clpc->hw))
 		return PTR_ERR(clpc->hw);
@@ -5098,7 +5062,6 @@ static const struct of_device_id apple_clpc_of_match[] = {
 	{ .compatible = "apple,t8152-clpc", .data = &apple_clpc_hw_t8152 },
 	{ .compatible = "apple,t6041-max-clpc", .data = &apple_clpc_hw_t6041 },
 	{ .compatible = "apple,t6041-clpc", .data = &apple_clpc_hw_t6040 },
-	{ .compatible = "apple,t6031-clpc", .data = &apple_clpc_hw_generic },
 	{ .compatible = "apple,clpc", .data = &apple_clpc_hw_generic },
 	{}
 };
