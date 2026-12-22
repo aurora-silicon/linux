@@ -25,6 +25,7 @@
 #include <linux/ftrace.h>
 #include <linux/smp.h>
 #include <linux/smpboot.h>
+#include <linux/soc/apple/cpuidle.h>
 #include <linux/tick.h>
 #include <linux/irq.h>
 #include <linux/wait_bit.h>
@@ -686,8 +687,11 @@ restart:
 	pending = local_softirq_pending();
 	if (pending) {
 		if (time_before(jiffies, end) && !need_resched() &&
-		    --max_restart)
+		    --max_restart) {
+			if (!ksirqd)
+				apple_cpuidle_idle_exit();
 			goto restart;
+		}
 
 		wakeup_softirqd();
 	}

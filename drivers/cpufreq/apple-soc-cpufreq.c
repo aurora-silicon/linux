@@ -1389,25 +1389,31 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
  * A cluster whose CPUs are all idle is moved to its slowest state instead,
  * and back to cpufreq's request when the first of them wakes.
  *
- * The deepest idle state calls apple_soc_cpufreq_park_enter() before its CPU
- * idles and apple_soc_cpufreq_park_exit() once it wakes, see
- * <linux/soc/apple/cpuidle.h>. A CPU takes part only if its CPU latency
- * limit allows a transition of the cluster: it runs at the slowest state
- * until the restore is done. The last CPU of the cluster to take part parks
- * it, unless one of them has a timer due within APPLE_PARK_MIN_IDLE_NS. An
- * offline CPU never takes part, so a cluster with an offline CPU does not
- * park, and a CPU coming online never finds its cluster parked.
+ * The idle state calls apple_soc_cpufreq_park_enter() before its CPU idles
+ * and apple_soc_cpufreq_park_exit() once WFI returns (still with interrupts
+ * off), see <linux/soc/apple/cpuidle.h>. A CPU takes part only if its CPU
+ * latency limit allows a transition of the cluster: it runs at the slowest
+ * state until the restore is done, and if a tighter latency limit arrives
+ * while parked it restores immediately. The last CPU of the cluster to take
+ * part parks it, unless one of them has a timer due within
+ * APPLE_PARK_MIN_IDLE_NS. An offline CPU never takes part, so a cluster with
+ * an offline CPU does not park, and a CPU coming online never finds its
+ * cluster parked.
  *
  * park_idle counts the CPUs taking part, and the wakeups among them; the
  * cluster's parked flag is set under its lock. The last CPU in sets the flag
  * and reads park_idle again before it writes the park request; a waking CPU
  * counts itself out before it reads the flag; both with full barriers. So
- * either the park is called off, or every CPU that wakes after it sees it,
- * and takes the lock to restore the cluster before it runs anything. The
- * park is also called off if any CPU has woken since the last CPU counted
- * itself in, so the timers it read are those of the CPUs' current idle. Only
- * the last CPU in and the waking CPUs that find the cluster parked take the
- * lock, and no holder of the lock waits for the cluster.
+ * either the park is called off, or every CPU that wakes after it sees the
+ * flag set. Waking from WFI counts the CPU out so no concurrent CPU starts a
+ * new park, but defers the DVFS restore until apple_soc_cpufreq_park_unpark()
+ * runs on idle-loop exit for runnable work (or a cpufreq request/limit
+ * supersedes parking). Short interrupt-only wakes that return to idle without
+ * rescheduling therefore leave the cluster parked with no DVFS writes and no
+ * verify timer arms. The park is also called off if any CPU has woken since
+ * the last CPU counted itself in, so the timers it read are those of the CPUs'
+ * current idle. Only the last CPU in and CPUs that actually restore a parked
+ * cluster take the lock, and no holder of the lock waits for the cluster.
  *
  * Nothing in the idle path waits for the cluster. A park request takes as
  * long as any transition; a CPU that wakes before it is done leaves the
@@ -1663,6 +1669,20 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 	return 0;
 }
 
+/* Restores @priv's cluster if it is still parked. */
+static void apple_soc_cpufreq_park_restore(struct apple_cpu_priv *priv)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(priv->parked))
+		return;
+
+	raw_spin_lock_irqsave(&priv->lock, flags);
+	if (priv->parked)
+		apple_soc_cpufreq_unpark(priv, false);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
+}
+
 /* A CPU of @priv's cluster idles, see "Idle parking". */
 static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
 					unsigned int cpu, ktime_t next_wake,
@@ -1671,8 +1691,10 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
 	unsigned long flags;
 	u64 idle;
 
-	if (latency_limit_ns < priv->policy->cpuinfo.transition_latency)
+	if (latency_limit_ns < priv->policy->cpuinfo.transition_latency) {
+		apple_soc_cpufreq_park_restore(priv);
 		return false;
+	}
 
 	WRITE_ONCE(*per_cpu_ptr(priv->park_next, cpu), next_wake);
 	/* Fully ordered, see apple_soc_cpufreq_park(). */
@@ -1685,21 +1707,18 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
 	return true;
 }
 
-/* A CPU that took part in parking @priv's cluster has woken. */
-static void apple_soc_cpufreq_park_wake(struct apple_cpu_priv *priv)
+/*
+ * A CPU that took part in parking @priv's cluster has left WFI, with
+ * interrupts still disabled. Count it out so no concurrent CPU starts a new
+ * park, and return whether the cluster was parked so the caller can restore it
+ * if this wake exits the idle loop to run a task.
+ */
+static bool apple_soc_cpufreq_park_leave(struct apple_cpu_priv *priv)
 {
-	unsigned long flags;
-
 	atomic64_add(APPLE_PARK_LEAVE, &priv->park_idle);
-	/* Pairs with the barrier in apple_soc_cpufreq_park(). */
+	/* Pairs with the barrier in apple_soc_cpufreq_park_now(). */
 	smp_mb__after_atomic();
-	if (!READ_ONCE(priv->parked))
-		return;
-
-	raw_spin_lock_irqsave(&priv->lock, flags);
-	if (priv->parked)
-		apple_soc_cpufreq_unpark(priv, false);
-	raw_spin_unlock_irqrestore(&priv->lock, flags);
+	return READ_ONCE(priv->parked);
 }
 
 static void *apple_soc_cpufreq_park_enter(unsigned int cpu, ktime_t next_wake,
@@ -1715,14 +1734,24 @@ static void *apple_soc_cpufreq_park_enter(unsigned int cpu, ktime_t next_wake,
 }
 
 /* @cookie is the cluster that the enter hook returned. */
-static void apple_soc_cpufreq_park_exit(void *cookie)
+static bool apple_soc_cpufreq_park_exit(void *cookie)
 {
-	apple_soc_cpufreq_park_wake(cookie);
+	return apple_soc_cpufreq_park_leave(cookie);
+}
+
+static void apple_soc_cpufreq_park_unpark(unsigned int cpu)
+{
+	/* Pairs with the release in apple_soc_cpufreq_park_publish(). */
+	struct apple_cpu_priv *priv = smp_load_acquire(per_cpu_ptr(&apple_park_priv, cpu));
+
+	if (priv)
+		apple_soc_cpufreq_park_restore(priv);
 }
 
 static const struct apple_cpuidle_park_ops apple_soc_cpufreq_park_ops = {
 	.enter = apple_soc_cpufreq_park_enter,
 	.exit = apple_soc_cpufreq_park_exit,
+	.unpark = apple_soc_cpufreq_park_unpark,
 };
 
 /* Sets the cluster up to park, at the slowest state of its frequency table. */
@@ -1853,11 +1882,26 @@ static void apple_soc_cpufreq_park_register(void)
 /* Removes the hooks; returns once no CPU is between them. */
 static void apple_soc_cpufreq_park_unregister(void)
 {
+	unsigned int cpu;
+
 	if (!apple_park_hooked)
 		return;
 	debugfs_remove(apple_park_debugfs);
+	apple_park_debugfs = NULL;
 	apple_cpuidle_clear_park_ops(&apple_soc_cpufreq_park_ops);
 	apple_park_hooked = false;
+
+	/*
+	 * Restore any cluster left parked while a CPU had a deferred unpark
+	 * pending when the hooks were cleared.
+	 */
+	guard(mutex)(&apple_park_lock);
+	for_each_possible_cpu(cpu) {
+		struct apple_cpu_priv *priv = per_cpu(apple_park_priv, cpu);
+
+		if (priv && cpu == cpumask_first(&priv->park_cpus))
+			apple_soc_cpufreq_park_restore(priv);
+	}
 }
 
 static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
