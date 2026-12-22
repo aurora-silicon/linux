@@ -246,6 +246,8 @@
 	status = "okay";
 };
 
+#include "t603x-t604x-laptop-wake-reasons.dtsi"
+
 &smc {
 	status = "okay";
 };
