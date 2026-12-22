@@ -250,6 +250,7 @@ def build_harness(src: dict) -> str:
     oldest_fn = item(job_src, '    fn oldest_active_fence(&self) -> Option<Fence>')
     peek_fn = item(job_src, '    fn peek_next(')
     pop_fn = item(job_src, '    fn pop_published_locked(')
+    drain_batch_fn = item(job_src, '    fn drain_batch(')
     drain_fn = item(job_src, '    fn drain(&self, nonblocking: bool) -> bool')
     begin_batch_fn = item(job_src, '    pub(crate) fn begin_rt_batch(&mut self, count: usize) -> Result')
     flush_batch_fn = item(job_src, '    pub(crate) fn flush_rt_batch(&mut self)')
@@ -812,6 +813,7 @@ impl<B: Backend> RtInner<B> {{
     }}
 
     {adapt(pop_fn)}
+    {adapt(drain_batch_fn)}
     {adapt(drain_fn)}
 }}
 
