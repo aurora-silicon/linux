@@ -196,7 +196,9 @@ permissions:
 
 concurrency:
   group: apple-build-kunit-${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
-  cancel-in-progress: true
+  # Merges come faster than a full run takes. Let a run on main finish; GitHub
+  # keeps only the newest push waiting behind it.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   RUST_VERSION: '1.96.0'
