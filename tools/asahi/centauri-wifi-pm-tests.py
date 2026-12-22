@@ -565,11 +565,15 @@ static void test_armed_s2idle(void)
     assert(centauri_t6050_suspend(&pdev.dev) == -EBUSY);
     assert(!armed_irqs && host_state_sent() == 0 && !wifi.transport_paused);
 
-    /* A refused host sleep arms nothing and leaves the link in use. */
+    /* A refused host sleep costs the wake, not the sleep, and leaves the link in use. */
     s2idle(true);
     firmware_status = 1;
-    assert(centauri_t6050_suspend(&pdev.dev) == -EREMOTEIO);
-    assert(!armed_irqs && !wifi.host_sleep_sent && !wifi.tx_paused && !wifi.data_paused);
+    assert(centauri_t6050_suspend(&pdev.dev) == 0);
+    assert(!armed_irqs && !awake_path && !wifi.host_sleep_sent);
+    assert(!wifi.tx_paused && !wifi.data_paused);
+    firmware_status = 0;
+    assert(centauri_t6050_resume(&pdev.dev) == 0);
+    assert(!recoveries && !wifi.pm_wowlan_armed && wifi.connected);
 
     /* A failed host wake restarts the N1. */
     s2idle(true);
@@ -887,13 +891,16 @@ static int call_registered_resume(struct wiphy *wiphy)
         ("ordinary-command-given-up", "if (wifi->command_probe &&\n\t\t    time_after(",
          "if (time_after("),
         ("s2idle-host-awake",
-         "ret = centauri_t6050_wifi_suspend(c);\n\tif (ret)\n\t\treturn ret;\n", ""),
+         "ret = centauri_t6050_wifi_suspend(c);\n\tif (ret) {", "ret = 0;\n\tif (ret) {"),
         ("s2idle-transport-sleep", "if (pm_suspend_via_firmware()) {",
          "if (!pm_suspend_via_firmware()) {"),
         ("s2idle-paused-event-lost",
          "if (READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event",
          "if (!wifi->transport_paused && READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event"),
         ("s2idle-early-event-lost", "!ret && centauri_t6050_wifi_event_pending(c)", "false"),
+        ("s2idle-refused-host-sleep",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn 0;",
+         "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn ret;"),
         ("s2idle-failed-wake-kept", "apple_centauri_sleep_recovery_needed(c->pdev, ret);\n", ""),
     ]
     failures = {
@@ -913,6 +920,7 @@ static int call_registered_resume(struct wiphy *wiphy)
         's2idle-transport-sleep': 'wifi->lock && !asleep',
         's2idle-paused-event-lost': 'wake_events == 1',
         's2idle-early-event-lost': 'centauri_t6050_suspend(&pdev.dev) == -EBUSY',
+        's2idle-refused-host-sleep': 'centauri_t6050_suspend(&pdev.dev) == 0',
         's2idle-failed-wake-kept': 'recoveries == 1',
     }
     for name, before, after in negative_controls if args.negative_controls else []:
