@@ -1489,8 +1489,10 @@ static int software_resume(void)
 	pr_info("resume from hibernation\n");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE);
-	if (error)
+	if (error) {
+		swsusp_close();
 		goto Restore;
+	}
 
 	filesystems_freeze(filesystem_freeze_enabled);
 

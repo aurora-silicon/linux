@@ -83,6 +83,16 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+		/*
+		 * With keystore_only set, the next boot's initrd takes the SEP
+		 * session before resume runs, so PM_RESTORE_PREPARE would fail
+		 * after swsusp_check() erases the swap signature. Refuse before
+		 * writing an image that cannot be restored.
+		 */
+		if (sep_keystore_only()) {
+			pr_err("apple_sep: keystore_only is set; refusing hibernation before writing an unresumable image\n");
+			return notifier_from_errno(-EBUSY);
+		}
 		sep_diag_sleep(true);
 		event(true);
 		if (hib)
