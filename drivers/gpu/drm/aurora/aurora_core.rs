@@ -12397,6 +12397,54 @@ mod tests {
     }
 
     #[test]
+    fn test_out_fence_signalled_drops_children() {
+        use kernel::dma_fence::RawDmaFence;
+        // SAFETY: the caller passes a live `dma_fence` reference.
+        let refs = |f: *mut kernel::bindings::dma_fence| unsafe {
+            (*f).refcount.refcount.refs.counter
+        };
+        let lock = ok!(kernel::sync::Arc::pin_init(
+            kernel::sync::new_spinlock_irq!(()), GFP_KERNEL,
+        ));
+        let slot = stamp_slot!(25, 0);
+        let (f, s) = ok!(slot.push(false));
+        let inner = ok!(shim::OutFence::new()).arm(&[f.raw()], None);
+        let outer = ok!(shim::OutFence::new()).arm(&[inner.raw()], None);
+        {
+            /* Stamps retire with interrupts off under the firmware's slot table lock. */
+            let _guard = lock.lock();
+            eqs!(slot.retire_hardirq(s, 1) => 1);
+        }
+        ok!(shim::fence_wait(outer.raw(), 1000));
+        /* Without a retiring stamp on this CPU the completion runs from irq_work: let it end. */
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+        eqs!(refs(inner.raw()) => 1, refs(f.raw()) => 1);
+    }
+
+    #[test]
+    fn test_out_fence_nested_release() {
+        use kernel::dma_fence::RawDmaFence;
+        const DEPTH: usize = 4096;
+        for exported in [false, true] {
+            let first = ok!(shim::OutFence::new()).defer();
+            let mut last = first.clone();
+            for _ in 0..DEPTH {
+                let out = ok!(shim::OutFence::new());
+                last = if exported {
+                    out.arm_exported(&[last.raw()], None, false)
+                } else {
+                    out.arm(&[last.raw()], None)
+                };
+            }
+            assert!(!shim::fence_is_signaled(last.raw()));
+            shim::out_resolve(&first, &[], None);
+            ok!(shim::fence_wait(last.raw(), 30_000));
+            drop(first);
+            drop(last);
+        }
+    }
+
+    #[test]
     fn test_j700_26b123_profile_initdata_pools_and_commands() {
         fn rd32(b: &[u8], off: usize) -> u32 {
             u32::from_le_bytes(ok!((*ok!(b.get(off..off + 4))).try_into()))
