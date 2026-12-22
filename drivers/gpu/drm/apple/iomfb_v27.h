@@ -174,8 +174,9 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
 #define DCP_V27_IDLE_STATE_OFF			0
 #define DCP_V27_IDLE_STATE_ACTIVE		4
 #define DCP_V27_IDLE_FENCE_REFRESH		6
-#define DCP_V27_BLM_SUBZONE_DAMAGE_PX		2048U
-#define DCP_V27_BLM_SUBZONE_CLIP_MAX_DIM	64U
+#define DCP_V27_BLM_SUBZONE_DAMAGE_PX		3072U
+#define DCP_V27_BLM_SUBZONE_CLIP_MAX_W		128U
+#define DCP_V27_BLM_SUBZONE_CLIP_MAX_H		64U
 
 void iomfb_v27_idle_cache_work(struct work_struct *work);
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);

@@ -2810,13 +2810,13 @@ static void v27_blm_set_damage_blob(struct kunit *test, struct drm_device *drm,
 }
 
 /*
- * Sub-zone FB_DAMAGE_CLIPS (each clip <= 64x64 and total <= 2048 px) on an
+ * Sub-zone FB_DAMAGE_CLIPS (each clip <= 128x64 and total <= 3072 px) on an
  * already-converged single-surface mini-LED frame must keep v27_blm_rem == 0
  * (0 synthetic swaps) while refreshing v27_blm_fb, whereas full-width thin
- * lines, cumulative tiny clips exceeding 2048 px, dropped/-EAGAIN commits,
- * missing clips, large clips, multi-clip sums > 2048 px, color management
- * changes, scrolling/src changes, and unconverged BLM states must run the
- * full 9-swap settle.
+ * lines (> 128 px wide), cumulative tiny clips exceeding 3072 px, dropped/-EAGAIN
+ * commits, missing clips, large clips, multi-clip sums > 3072 px, color
+ * management changes, scrolling/src changes, and unconverged BLM states must
+ * run the full 9-swap settle.
  */
 static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 {
@@ -2831,17 +2831,20 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	const struct drm_mode_rect caret_clip[] = {
 		{ .x1 = 100, .y1 = 200, .x2 = 102, .y2 = 220 },
 	};
+	const struct drm_mode_rect widget_clip[] = {
+		{ .x1 = 2400, .y1 = 4, .x2 = 2500, .y2 = 24 },
+	};
 	const struct drm_mode_rect full_width_line_clip[] = {
 		{ .x1 = 0, .y1 = 400, .x2 = 2560, .y2 = 404 },
 	};
-	const struct drm_mode_rect wide_65_clip[] = {
-		{ .x1 = 0, .y1 = 0, .x2 = 65, .y2 = 1 },
+	const struct drm_mode_rect wide_129_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 129, .y2 = 1 },
 	};
 	const struct drm_mode_rect tall_65_clip[] = {
 		{ .x1 = 0, .y1 = 0, .x2 = 1, .y2 = 65 },
 	};
-	const struct drm_mode_rect exact_2048_clip[] = {
-		{ .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 64 },
+	const struct drm_mode_rect exact_3072_clip[] = {
+		{ .x1 = 0, .y1 = 0, .x2 = 128, .y2 = 24 },
 	};
 	const struct drm_mode_rect step_512_clip[] = {
 		{ .x1 = 10, .y1 = 10, .x2 = 42, .y2 = 26 },
@@ -2852,7 +2855,8 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	const struct drm_mode_rect multi_over_clips[] = {
 		{ .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 32 },
 		{ .x1 = 100, .y1 = 0, .x2 = 132, .y2 = 32 },
-		{ .x1 = 200, .y1 = 0, .x2 = 201, .y2 = 1 },
+		{ .x1 = 200, .y1 = 0, .x2 = 232, .y2 = 32 },
+		{ .x1 = 300, .y1 = 0, .x2 = 301, .y2 = 1 },
 	};
 	const struct drm_mode_rect clamped_small_clip[] = {
 		{ .x1 = -100, .y1 = -100, .x2 = 10, .y2 = 10 },
@@ -2860,7 +2864,9 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	const struct drm_mode_rect huge_clip[] = {
 		{ .x1 = 0, .y1 = 0, .x2 = INT_MAX, .y2 = INT_MAX },
 	};
+	struct drm_property *damage_prop;
 	unsigned long flags;
+	u64 prop_val = 0;
 	u32 damage_px;
 	unsigned int i;
 	bool subzone;
@@ -2872,10 +2878,18 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, fb2);
 
 	dcp->hw.v27_idle_cache = false;
-	plane = drm_kunit_helper_create_primary_plane(test, &t->drm, NULL, NULL,
-						      NULL, 0, NULL);
+	plane = apple_plane_init(&t->drm, 1U, 0, true, true, false, false,
+				 DRM_PLANE_TYPE_PRIMARY, false, true, false,
+				 false);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
-	drm_plane_enable_fb_damage_clips(plane);
+	damage_prop = t->drm.mode_config.prop_fb_damage_clips;
+	KUNIT_ASSERT_NOT_NULL(test, damage_prop);
+	KUNIT_EXPECT_EQ(test,
+			drm_object_property_get_default_value(&plane->base,
+							      damage_prop,
+							      &prop_val),
+			0);
+	KUNIT_EXPECT_EQ(test, prop_val, 0ULL);
 
 	t->replay_fb.width = 2560;
 	t->replay_fb.height = 1664;
@@ -2996,9 +3010,15 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	}
 
-	/* Shape & boundary checks: <= 64x64 and <= 2048 px only; 4-px full-width rejected. */
-	v27_blm_set_damage_blob(test, &t->drm, &new_ps, exact_2048_clip,
-				ARRAY_SIZE(exact_2048_clip));
+	/* Shape & boundary checks: <= 128x64 and <= 3072 px; > 128 px wide rejected. */
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, widget_clip,
+				ARRAY_SIZE(widget_clip));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
+							    &damage_px));
+	KUNIT_EXPECT_EQ(test, damage_px, 2000U);
+
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, exact_3072_clip,
+				ARRAY_SIZE(exact_3072_clip));
 	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
 							    &damage_px));
 	KUNIT_EXPECT_EQ(test, damage_px, DCP_V27_BLM_SUBZONE_DAMAGE_PX);
@@ -3007,8 +3027,8 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 				ARRAY_SIZE(full_width_line_clip));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
 							     &damage_px));
-	v27_blm_set_damage_blob(test, &t->drm, &new_ps, wide_65_clip,
-				ARRAY_SIZE(wide_65_clip));
+	v27_blm_set_damage_blob(test, &t->drm, &new_ps, wide_129_clip,
+				ARRAY_SIZE(wide_129_clip));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
 							     &damage_px));
 	v27_blm_set_damage_blob(test, &t->drm, &new_ps, tall_65_clip,
@@ -3038,13 +3058,13 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	new_ps.src_y = 0;
 	new_ps.src = old_ps.src;
 
-	/* Cumulative tiny clips: 4 x 512 px stays skipped, 5th clip forces full settle. */
+	/* Cumulative tiny clips: 6 x 512 px (3072 px) stays skipped, 7th forces full settle. */
 	v27_blm_set_damage_blob(test, &t->drm, &new_ps, step_512_clip,
 				ARRAY_SIZE(step_512_clip));
 	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
 	KUNIT_ASSERT_TRUE(test, subzone);
 	KUNIT_ASSERT_EQ(test, damage_px, 512U);
-	for (i = 1; i <= 4; i++) {
+	for (i = 1; i <= 6; i++) {
 		iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
 					 false, subzone, damage_px, fb2, req);
 		iomfb_v27_blm_on_displayed(dcp);
@@ -3108,7 +3128,7 @@ static void v27_blm_subzone_damage_skip_test(struct kunit *test)
 	dcp->v27_blm_rem = 0;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 
-	/* (d) Multiple small clips summing to 2049 px (> 2048) arms full 9-swap settle. */
+	/* (d) Multiple small clips summing to 3073 px (> 3072) arms full 9-swap settle. */
 	v27_blm_set_damage_blob(test, &t->drm, &new_ps, multi_over_clips,
 				ARRAY_SIZE(multi_over_clips));
 	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);

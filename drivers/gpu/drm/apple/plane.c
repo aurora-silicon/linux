@@ -2807,10 +2807,12 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 					  DRM_COLOR_YCBCR_BT709,
 					  DRM_COLOR_YCBCR_LIMITED_RANGE);
 
-	if (type == DRM_PLANE_TYPE_PRIMARY)
+	if (type == DRM_PLANE_TYPE_PRIMARY) {
+		drm_plane_enable_fb_damage_clips(&plane->base);
 		drm_plane_helper_add(&plane->base, &apple_primary_plane_helper_funcs);
-	else
+	} else {
 		drm_plane_helper_add(&plane->base, &apple_plane_helper_funcs);
+	}
 
 	plane->iomfb_surf = iomfb_surf;
 

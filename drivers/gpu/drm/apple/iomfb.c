@@ -1959,8 +1959,8 @@ bool iomfb_v27_damage_is_subzone(const struct drm_crtc_state *crtc_state,
 		u64 w = (s64)clip.x2 - clip.x1;
 		u64 h = (s64)clip.y2 - clip.y1;
 
-		if (w > DCP_V27_BLM_SUBZONE_CLIP_MAX_DIM ||
-		    h > DCP_V27_BLM_SUBZONE_CLIP_MAX_DIM)
+		if (w > DCP_V27_BLM_SUBZONE_CLIP_MAX_W ||
+		    h > DCP_V27_BLM_SUBZONE_CLIP_MAX_H)
 			return false;
 		total_px += w * h;
 		if (total_px > DCP_V27_BLM_SUBZONE_DAMAGE_PX)
