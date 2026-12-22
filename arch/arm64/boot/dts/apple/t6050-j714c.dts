@@ -572,6 +572,7 @@
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"
 #include "t6050-atc0-enable.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /* HDMI HPD on pin 14, and router LSTX on 77 (acio0), 79 (acio1), 81 (acio2). */
 &pinctrl_aop {

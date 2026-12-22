@@ -393,6 +393,7 @@
 
 /* Left-back port (ATC0) */
 #include "t6050-j714s-left-back.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
 &pinctrl_aop {
