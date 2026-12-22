@@ -6,7 +6,7 @@ aarch64-linux-gnu-gcc -O2 -Wall -static -o "$OUT/i/init" "$(dirname "$0")/faulti
 sym() { awk -v s="$1" '$3==s{print "0x"$1; exit}' "$MAP"; }
 next() { sort "$MAP" | awk -v s="$1" 'f&&$1!=a{print "0x"$1; exit} $3==s{f=1;a=$1}'; }
 # Everything but the tests' own kunit_kzalloc() calls.
-REQ="$(sym _stext)-$(sym _etext)"; REJ="$(sym kunit_kmalloc_array_gfp)-$(next kunit_kmalloc_array_gfp)"
+REQ="$(sym _stext)-$(sym _etext)"; REJ="$(sym kunit_kmalloc_array)-$(next kunit_kmalloc_array)"
 echo "req $REQ rej $REJ"; [[ "$REQ$REJ" =~ ^0x[0-9a-f]+-0x[0-9a-f]+0x[0-9a-f]+-0x[0-9a-f]+$ ]] || exit 1
 export IMG OUT REQ REJ
 xargs -P "$J" -I{} bash -c 'timeout -k 5 400 qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 1536 -nographic -no-reboot -nodefaults -serial stdio -kernel "$IMG" -initrd "$OUT/initrd" -append "console=ttyAMA0 nokaslr kunit.autorun=0 panic=-1 loglevel=7 b4.suite={} b4.max=60 b4.req=$REQ b4.rej=$REJ" </dev/null 2>&1 | tr -d "\r" > "$OUT/{}.log"
