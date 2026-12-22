@@ -723,6 +723,14 @@ static int t8103_pmp_probe(struct platform_device *pdev)
 	u32 ctl;
 	int ret;
 
+	/*
+	 * Do not start PMP firmware in a restore kernel while a resume-from-disk
+	 * attempt is pending: live PMP DMA across swsusp_arch_resume() corrupts
+	 * the restored image and leaves the coprocessor running.
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
+
 	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
