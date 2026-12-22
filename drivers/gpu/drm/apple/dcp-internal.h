@@ -1015,7 +1015,7 @@ struct apple_dcp {
 	bool peer_dark;
 	u8 peer_failures;
 	u8 peer_lost_modes;
-	unsigned long peer_failed_at;
+	unsigned long peer_failed_at, peer_lost_at;
 	/* The pair was stopped for a deep sleep that has not come yet. */
 	bool peer_slept;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
