@@ -601,8 +601,8 @@
  * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
  * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
  * ports, so the J714s file applies for the Type-C routes (dcpext1..3). dcpext0 drives
- * the fixed HDMI port instead (below), which replaces its Type-C route. The engines stay
- * disabled until the boot loader hands them over.
+ * the fixed HDMI port instead (below). The engines stay disabled until the boot loader
+ * hands them over.
  */
 #include "t6050-j714s-display.dtsi"
 
@@ -641,17 +641,10 @@
 #define T6050_DP2HDMI_PWREN_LINE		1
 #include "t6050-atc3-hdmi.dtsi"
 
-/* With no Type-C routes on this engine, aura hands off the fixed output. */
+/* With no Type-C routes on this engine, aura hands off the fixed output, on die 0's PHY. */
 &dcpext0 {
-	/delete-property/ apple,typec-dptx-phys;
-	/delete-property/ apple,typec-mux-indices;
-	/delete-node/ typec-routes;
+	apple,dptx-die = <0>;
 };
-
-/* These endpoints only connected to the removed dcpext0 routes. */
-/delete-node/ &hpm2_dp;
-/delete-node/ &typec1_dp0;
-/delete-node/ &typec2_dp0;
 
 /* The sleep overlays refer to the port controllers defined above. */
 #include "t6050-j714c-sleep.dtsi"
