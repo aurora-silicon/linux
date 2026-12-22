@@ -140,7 +140,7 @@ struct mt7932 {
 	bool interface_registered, interface_up;
 	u32 reg_generation, reg_attempted;
 	struct mt7932_reg_snapshot reg_desired;
-	/* A relaxation kept from the firmware while associated; applied by the
+	/* A relaxation kept from the firmware while joining or associated; applied by the
 	 * next pass once the connection has ended. Under response_lock.
 	 */
 	struct mt7932_reg_snapshot reg_deferred;
