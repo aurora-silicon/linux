@@ -1241,7 +1241,11 @@ VISIBLE_IF_KUNIT int
 avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 			  const struct v4l2_ctrl_hevc_sps *sps)
 {
-	if (!sps->pic_width_in_luma_samples || !sps->pic_height_in_luma_samples)
+	/*
+	 * 0x0 is the value the control starts with. A client may write it
+	 * back; avd_hevc_check_sps_geometry() refuses to decode with it.
+	 */
+	if (!sps->pic_width_in_luma_samples != !sps->pic_height_in_luma_samples)
 		return -EINVAL;
 	if (sps->pic_width_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.width ||
 	    sps->pic_height_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.height)

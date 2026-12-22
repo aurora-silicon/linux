@@ -109,6 +109,14 @@ static void avd_hevc_sps_fmt_init_test(struct kunit *test)
 	sps.bit_depth_luma_minus8 = 2;
 	sps.bit_depth_chroma_minus8 = 0;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+
+	/* No picture size yet is a value to store, not one to decode with. */
+	sps.bit_depth_luma_minus8 = 0;
+	sps.pic_width_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
+	sps.pic_height_in_luma_samples = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_sps_geometry(&sps), -EINVAL);
 }
 
 struct avd_hevc_tiles_case {
