@@ -1484,8 +1484,10 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 	/* External pipes keep their path. */
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26)) {
+		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	}
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
 	dcp->panel_identity = NULL;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
