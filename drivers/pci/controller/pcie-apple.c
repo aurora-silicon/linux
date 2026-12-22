@@ -10248,6 +10248,7 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	struct pci_dev *parent = saved->parent;
 	struct pci_dev *child = saved->child;
 	struct apple_pcie_l1ss_hw_ctx hw;
+	bool live, pend;
 	unsigned int i;
 	int ret;
 
@@ -10261,6 +10262,10 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 				      &saved->cl_ctl1);
 	if (ret)
 		return ret;
+
+	/* Whether the link has L1SS on now, whatever a pending record puts back later. */
+	live = (saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK;
+	pend = dhw->pend_has_timing || dhw->pend_has_pcipm;
 
 	if (dhw->pend_has_timing) {
 		saved->pl_ctl2 = dhw->pend.pl_ctl2;
@@ -10276,10 +10281,11 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	 * Link Control is put back only after an L1SS teardown or an ASPM
 	 * rollback; without either there is nothing to save. After its warm
 	 * reset the T6050 radio can answer only on function 0 until its other
-	 * functions are probed again after thaw.
+	 * functions are probed again after thaw. A dark wake suspends again
+	 * before that, with the restore of the first sleep still pending, so
+	 * the bits merged from that record must not count as a teardown.
 	 */
-	if (((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK) ||
-	    dhw->pend_rollback) {
+	if (live || dhw->pend_rollback) {
 		ret = apple_pcie_hib_save_lnkctl(parent, saved);
 		if (ret)
 			return ret;
@@ -10299,9 +10305,10 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 		saved->rollback_pending = true;
 	}
 
-	if (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {
-		saved->active = dhw->core_managed || dhw->pend_rollback;
-		saved->hw_cleared = dhw->pend_rollback;
+	if (!live) {
+		/* Already off: only take over what the pending record puts back. */
+		saved->active = dhw->core_managed || dhw->pend_rollback || pend;
+		saved->hw_cleared = dhw->pend_rollback || pend;
 		return 0;
 	}
 
