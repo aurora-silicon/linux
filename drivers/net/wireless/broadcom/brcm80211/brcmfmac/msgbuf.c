@@ -323,6 +323,7 @@ struct brcmf_msgbuf {
 	u16 data_seq_no;
 	u16 ioctl_seq_no;
 	u32 reqid;
+	u16 answered_reqid;	/* the last request that got its reply */
 	wait_queue_head_t ioctl_resp_wait;
 	bool ctl_completed;
 	u32 ctl_stalls;
@@ -828,7 +829,14 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 		return -ENOMEM;
 	}
 
+	/*
+	 * The reply handler checks both under this lock. No request has id 0:
+	 * in a reply it means that the firmware does not return the id.
+	 */
 	msgbuf->reqid++;
+	if (!(u16)msgbuf->reqid)
+		msgbuf->reqid++;
+	msgbuf->ctl_completed = false;
 
 	request = (struct msgbuf_ioctl_req_hdr *)ret_ptr;
 	request->msg.msgtype = MSGBUF_TYPE_IOCTLPTR_REQ;
@@ -885,7 +893,6 @@ static int brcmf_msgbuf_query_dcmd_len(struct brcmf_pub *drvr, int ifidx,
 		*ret_len = 0;
 	/* A response that came after its request timed out is not this one. */
 	brcmu_pkt_buf_free_skb(xchg(&msgbuf->ioctl_resp, NULL));
-	msgbuf->ctl_completed = false;
 	err = brcmf_msgbuf_tx_ioctl(drvr, ifidx, cmd, buf, len);
 	if (err) {
 		/* A full control ring means the dongle stopped consuming it. */
@@ -1415,24 +1422,60 @@ brcmf_msgbuf_add_tdls_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
 }
 
 
+/*
+ * Requests go out one at a time. A reply is late when it names a request sent
+ * after the last answered one and before the current one: its waiter timed out.
+ * Any other id is accepted, for a firmware that does not return the id of the
+ * request. One that always returns 0 never loses a reply. One that always
+ * returns another id loses all replies once the request with that id timed
+ * out, until the chip is reset.
+ */
+static bool brcmf_msgbuf_ioctl_resp_late(struct brcmf_msgbuf *msgbuf,
+					 u16 trans_id)
+{
+	u16 unanswered = msgbuf->reqid - msgbuf->answered_reqid;
+	u16 age = msgbuf->reqid - trans_id;
+
+	return trans_id && age && age < unanswered;
+}
+
 static void
 brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 {
 	struct msgbuf_ioctl_resp_hdr *ioctl_resp;
+	struct brcmf_commonring *commonring;
 	struct sk_buff *skb;
+	u16 trans_id;
+	u16 len;
+	bool late;
 
 	ioctl_resp = (struct msgbuf_ioctl_resp_hdr *)buf;
+	trans_id = le16_to_cpu(ioctl_resp->trans_id);
+	len = le16_to_cpu(ioctl_resp->resp_len);
 
-	msgbuf->ioctl_resp_status =
-			(s16)le16_to_cpu(ioctl_resp->compl_hdr.status);
-	msgbuf->ioctl_resp_ret_len = le16_to_cpu(ioctl_resp->resp_len);
 	/* Take the buffer back now: a waiter that timed out never will. */
 	skb = brcmf_msgbuf_get_rx_pktid(msgbuf->rx_pktids,
 					le32_to_cpu(ioctl_resp->msg.request_id),
-					0, msgbuf->ioctl_resp_ret_len);
-	brcmu_pkt_buf_free_skb(xchg(&msgbuf->ioctl_resp, skb));
+					0, len);
 
-	brcmf_msgbuf_ioctl_resp_wake(msgbuf);
+	/* The next request must not start between the check and the wakeup. */
+	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_commonring_lock(commonring);
+	late = brcmf_msgbuf_ioctl_resp_late(msgbuf, trans_id);
+	if (!late) {
+		msgbuf->answered_reqid = msgbuf->reqid;
+		msgbuf->ioctl_resp_status =
+			(s16)le16_to_cpu(ioctl_resp->compl_hdr.status);
+		msgbuf->ioctl_resp_ret_len = len;
+		skb = xchg(&msgbuf->ioctl_resp, skb);
+		brcmf_msgbuf_ioctl_resp_wake(msgbuf);
+	}
+	brcmf_commonring_unlock(commonring);
+
+	if (late)
+		brcmf_dbg(MSGBUF, "dropped the late reply to request %u\n",
+			  trans_id);
+	brcmu_pkt_buf_free_skb(skb);
 
 	if (msgbuf->cur_ioctlrespbuf)
 		msgbuf->cur_ioctlrespbuf--;
@@ -2993,6 +3036,140 @@ static void brcmf_msgbuf_delete_flowring_after_ring_gone_test(struct kunit *test
 	brcmf_flowring_detach(flow);
 }
 
+/* Complete an ioctl the way the firmware does, into any posted buffer. */
+static void brcmf_msgbuf_kunit_ioctl_reply(struct kunit *test,
+					   struct brcmf_msgbuf *msgbuf,
+					   u16 trans_id, s16 status)
+{
+	struct msgbuf_ioctl_resp_hdr resp = {
+		.msg.msgtype = MSGBUF_TYPE_IOCTL_CMPLT,
+		.compl_hdr.status = cpu_to_le16(status),
+		.resp_len = cpu_to_le16(4),
+		.trans_id = cpu_to_le16(trans_id),
+	};
+	u32 i;
+
+	for (i = 0; i < msgbuf->rx_pktids->array_size; i++)
+		if (atomic_read(&msgbuf->rx_pktids->array[i].allocated) ==
+		    BRCMF_MSGBUF_PKTID_READY)
+			break;
+	KUNIT_ASSERT_LT(test, i, msgbuf->rx_pktids->array_size);
+	resp.msg.request_id = cpu_to_le32(i);
+	brcmf_msgbuf_process_msgtype(msgbuf, &resp);
+}
+
+/* Send an ioctl and return the transaction id it carries. */
+static u16 brcmf_msgbuf_kunit_ioctl_send(struct kunit *test,
+					 struct brcmf_msgbuf_flowring_kunit_env *env)
+{
+	struct msgbuf_ioctl_req_hdr *req;
+
+	/* The firmware has consumed everything sent so far. */
+	env->ctrl_ring.r_ptr = env->ctrl_ring.w_ptr;
+	req = env->ctrl_ring.buf_addr +
+	      env->ctrl_ring.w_ptr * env->ctrl_ring.item_len;
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_tx_ioctl(&env->drvr, 0, 1, NULL, 4), 0);
+	return le16_to_cpu(req->trans_id);
+}
+
+static struct brcmf_msgbuf_flowring_kunit_env *
+brcmf_msgbuf_ioctl_kunit_setup(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 1);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+
+	brcmf_commonring_register_cb(&env->ctrl_ring,
+				     brcmf_msgbuf_kunit_ring_bell,
+				     NULL, NULL, NULL, NULL, env);
+	init_waitqueue_head(&msgbuf->ioctl_resp_wait);
+	msgbuf->ioctbuf = kunit_kzalloc(test, 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->ioctbuf);
+	msgbuf->rx_pktids = brcmf_msgbuf_init_pktids(8, DMA_FROM_DEVICE);
+	KUNIT_ASSERT_NOT_NULL(test, msgbuf->rx_pktids);
+	KUNIT_ASSERT_EQ(test,
+			brcmf_msgbuf_pool_init(&env->pdev->dev,
+					       &msgbuf->rx_ctl_pool, 2,
+					       BRCMF_MSGBUF_MAX_CTL_PKT_SIZE,
+					       DMA_FROM_DEVICE),
+			0);
+	msgbuf->max_ioctlrespbuf = 2;
+	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+	KUNIT_ASSERT_EQ(test, msgbuf->cur_ioctlrespbuf, 2U);
+	return env;
+}
+
+static void brcmf_msgbuf_ioctl_kunit_release(struct brcmf_msgbuf_flowring_kunit_env *env)
+{
+	brcmf_msgbuf_release_pktids(env->msgbuf);
+	brcmf_flowring_detach(env->msgbuf->flow);
+}
+
+static void brcmf_msgbuf_ioctl_late_reply_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_ioctl_kunit_setup(test);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	u16 late[2], id;
+	int i;
+
+	/* The id wraps between the two late requests and skips 0. */
+	msgbuf->reqid = 0xfffd;
+	id = brcmf_msgbuf_kunit_ioctl_send(test, env);
+	KUNIT_EXPECT_EQ(test, id, (u16)0xfffe);
+	brcmf_msgbuf_kunit_ioctl_reply(test, msgbuf, id, -1);
+	KUNIT_EXPECT_TRUE(test, msgbuf->ctl_completed);
+
+	/* Two requests time out; their replies come during the third. */
+	for (i = 0; i < ARRAY_SIZE(late); i++)
+		late[i] = brcmf_msgbuf_kunit_ioctl_send(test, env);
+	KUNIT_EXPECT_EQ(test, late[0], (u16)0xffff);
+	KUNIT_EXPECT_EQ(test, late[1], (u16)1);
+	brcmu_pkt_buf_free_skb(xchg(&msgbuf->ioctl_resp, NULL));
+	id = brcmf_msgbuf_kunit_ioctl_send(test, env);
+
+	for (i = 0; i < ARRAY_SIZE(late); i++) {
+		brcmf_msgbuf_kunit_ioctl_reply(test, msgbuf, late[i], -2);
+		KUNIT_EXPECT_FALSE(test, msgbuf->ctl_completed);
+		KUNIT_EXPECT_NULL(test, msgbuf->ioctl_resp);
+		/* The buffer it came in is posted again. */
+		KUNIT_EXPECT_EQ(test, msgbuf->cur_ioctlrespbuf, 2U);
+		KUNIT_EXPECT_EQ(test, msgbuf->rx_ctl_pool.nr_free, 0U);
+	}
+
+	brcmf_msgbuf_kunit_ioctl_reply(test, msgbuf, id, -3);
+	KUNIT_EXPECT_TRUE(test, msgbuf->ctl_completed);
+	KUNIT_EXPECT_NOT_NULL(test, msgbuf->ioctl_resp);
+	KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_status, -3);
+
+	brcmf_msgbuf_ioctl_kunit_release(env);
+}
+
+/* A firmware that always returns id 0 must keep working. */
+static void brcmf_msgbuf_ioctl_reply_without_id_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_ioctl_kunit_setup(test);
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	int i;
+
+	for (i = 1; i <= 9; i++) {
+		/* The seventh request is the first one after the id wraps. */
+		if (i == 5)
+			msgbuf->reqid = 0xfffd;
+		brcmf_msgbuf_kunit_ioctl_send(test, env);
+		/* Two requests time out, one of them at the wrap. */
+		if (i == 2 || i == 7)
+			continue;
+		brcmf_msgbuf_kunit_ioctl_reply(test, msgbuf, 0, -i);
+		KUNIT_EXPECT_TRUE(test, msgbuf->ctl_completed);
+		KUNIT_EXPECT_EQ(test, msgbuf->ioctl_resp_status, -i);
+	}
+
+	brcmf_msgbuf_ioctl_kunit_release(env);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
@@ -3012,5 +3189,16 @@ static struct kunit_suite brcmf_msgbuf_detach_suite = {
 	.test_cases = brcmf_msgbuf_detach_cases,
 };
 
-kunit_test_suite(brcmf_msgbuf_detach_suite);
+static struct kunit_case brcmf_msgbuf_ioctl_cases[] = {
+	KUNIT_CASE(brcmf_msgbuf_ioctl_late_reply_test),
+	KUNIT_CASE(brcmf_msgbuf_ioctl_reply_without_id_test),
+	{}
+};
+
+static struct kunit_suite brcmf_msgbuf_ioctl_suite = {
+	.name = "brcmfmac-msgbuf-ioctl",
+	.test_cases = brcmf_msgbuf_ioctl_cases,
+};
+
+kunit_test_suites(&brcmf_msgbuf_detach_suite, &brcmf_msgbuf_ioctl_suite);
 #endif
