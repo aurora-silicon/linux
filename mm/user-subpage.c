@@ -464,7 +464,8 @@ struct mm_subpage_pool *mm_subpage_cow_pool_get_charged(struct mm_struct *mm,
 	void *result;
 	int nid;
 
-	if ((vma->vm_flags & (VM_LOCKED | VM_DROPPABLE | VM_SPECIAL)) ||
+	if ((vma->vm_flags & (VM_LOCKED | VM_DROPPABLE | VM_IO |
+			      VM_DONTEXPAND | VM_PFNMAP | VM_MIXEDMAP)) ||
 	    num_online_nodes() != 1 || num_node_state(N_MEMORY) != 1)
 		return NULL;
 #ifdef CONFIG_NUMA

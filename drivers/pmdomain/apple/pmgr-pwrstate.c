@@ -1429,7 +1429,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		strict_state = of_device_is_compatible(tvm, "apple,t8132-gfx-tvm");
 	of_node_put(tvm);
 
-	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
+	ps = devm_kzalloc_obj(dev, *ps);
 	if (!ps)
 		return -ENOMEM;
 

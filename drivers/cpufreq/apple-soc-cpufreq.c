@@ -172,6 +172,7 @@
  * @warned: the fast limit has been reported unavailable
  * @per_cpu: the per-CPU deferrable timers sample while the limit is at @max
  * @stopping: ->exit() is tearing the limit down; do not arm @poll again
+ * @suspended: system sleep paused sampling; do not sample or arm @poll
  * @max: frequency of the fastest state, in kHz
  * @fallback: limit while the PMP is not running, in kHz
  * @start: jiffies when the limit was set up
@@ -195,6 +196,7 @@ struct apple_fast_die {
 	bool warned;
 	bool per_cpu;
 	bool stopping;
+	bool suspended;
 	unsigned int max;
 	unsigned int fallback;
 	unsigned long start;
@@ -264,6 +266,7 @@ struct apple_cpu_priv {
 	struct apple_fast_die *fast_die;
 	struct device *cpu_dev;
 	void __iomem *reg_base;
+	struct cpumask opp_cpus;
 	const struct apple_soc_cpufreq_info *info;
 	bool transition_failed;
 	unsigned int expected_pstate;
@@ -1816,6 +1819,9 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 	return apple_soc_cpufreq_request(policy, index);
 }
 
+static void apple_fast_die_suspend(struct apple_fast_die *fd);
+static void apple_fast_die_resume(struct apple_fast_die *fd);
+
 /*
  * On a verify_transition SoC policy->cur is the last fast-switch request,
  * which the cluster may not hold: it may still be pending, be lost to a
@@ -1829,6 +1835,9 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 	struct apple_fast_die *fd = priv->fast_die;
+	int ret;
+
+	apple_fast_die_suspend(fd);
 
 	/*
 	 * A firmware-driven sleep stops the PMP, and its driver starts it again only after the
@@ -1846,7 +1855,6 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		int pstate = apple_soc_cpufreq_drain(priv);
 		unsigned int old_freq, freq;
 		unsigned long flags;
-		int ret;
 
 		if (policy->suspend_freq && policy->freq_table) {
 			int idx = cpufreq_table_find_index_h(policy,
@@ -1874,6 +1882,7 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 							      false);
 				raw_spin_unlock_irqrestore(&priv->lock, flags);
 			}
+			apple_fast_die_resume(fd);
 			return ret;
 		}
 		freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
@@ -1891,7 +1900,10 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 		return 0;
 	}
 
-	return cpufreq_generic_suspend(policy);
+	ret = cpufreq_generic_suspend(policy);
+	if (ret)
+		apple_fast_die_resume(fd);
+	return ret;
 }
 
 /* True between PM_HIBERNATION_PREPARE and PM_POST_HIBERNATION. */
@@ -1947,23 +1959,25 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 		spin_unlock_irqrestore(&fd->lock, flags);
 	}
 
-	if (!priv->info->verify_transition ||
-	    (!pm_resume_via_firmware() &&
-	     !(hibernation && apple_soc_cpufreq_hibernate_restored_cold())))
-		return 0;
+	if (priv->info->verify_transition &&
+	    (pm_resume_via_firmware() ||
+	     (hibernation && apple_soc_cpufreq_hibernate_restored_cold()))) {
+		raw_spin_lock_irqsave(&priv->lock, flags);
+		reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+		if (!(reg & APPLE_DVFS_CMD_BUSY)) {
+			unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
 
-	raw_spin_lock_irqsave(&priv->lock, flags);
-	reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
-	if (!(reg & APPLE_DVFS_CMD_BUSY)) {
-		unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
-
-		if (now != priv->expected_pstate)
-			dev_info(priv->cpu_dev, "DVFS state %u after the sleep, %u before\n",
-				 now, priv->expected_pstate);
-		priv->expected_pstate = now;
-		priv->transition_failed = false;
+			if (now != priv->expected_pstate)
+				dev_info(priv->cpu_dev,
+					 "DVFS state %u after the sleep, %u before\n",
+					 now, priv->expected_pstate);
+			priv->expected_pstate = now;
+			priv->transition_failed = false;
+		}
+		raw_spin_unlock_irqrestore(&priv->lock, flags);
 	}
-	raw_spin_unlock_irqrestore(&priv->lock, flags);
+
+	apple_fast_die_resume(priv->fast_die);
 
 	return 0;
 }
@@ -2070,7 +2084,7 @@ static ktime_t apple_fast_die_interval(const struct apple_fast_die *fd)
 /* Arm the non-deferrable timer if the limit needs it.  Call with @lock held. */
 static void apple_fast_die_arm(struct apple_fast_die *fd)
 {
-	if (fd->stopping || fd->polling ||
+	if (fd->stopping || fd->suspended || fd->polling ||
 	    (fd->per_cpu && fd->limit >= fd->max))
 		return;
 
@@ -2190,8 +2204,14 @@ static enum hrtimer_restart apple_fast_die_poll(struct hrtimer *t)
 	enum hrtimer_restart restart = HRTIMER_NORESTART;
 
 	spin_lock(&fd->lock);
+	if (fd->stopping || fd->suspended) {
+		fd->polling = false;
+		spin_unlock(&fd->lock);
+		return HRTIMER_NORESTART;
+	}
 	apple_fast_die_sample(fd);
-	if (!fd->stopping && (!fd->per_cpu || fd->limit < fd->max)) {
+	if (!fd->stopping && !fd->suspended &&
+	    (!fd->per_cpu || fd->limit < fd->max)) {
 		hrtimer_forward_now(t, apple_fast_die_interval(fd));
 		restart = HRTIMER_RESTART;
 	} else {
@@ -2234,7 +2254,7 @@ static void apple_fast_die_tick(struct timer_list *t)
 	 * the sample, unless the non-deferrable timer is sampling.
 	 */
 	if (claimed && spin_trylock(&fd->lock)) {
-		if (!fd->polling) {
+		if (!fd->polling && !fd->stopping && !fd->suspended) {
 			apple_fast_die_sample(fd);
 			apple_fast_die_arm(fd);
 		}
@@ -2413,6 +2433,46 @@ err_put:
 	return ret;
 }
 
+/* Pause the non-deferrable sampling timer and pending QoS work across sleep. */
+static void apple_fast_die_suspend(struct apple_fast_die *fd)
+{
+	if (!fd)
+		return;
+
+	spin_lock_bh(&fd->lock);
+	fd->suspended = true;
+	fd->polling = false;
+	spin_unlock_bh(&fd->lock);
+
+	hrtimer_cancel(&fd->poll);
+	if (cancel_work_sync(&fd->work)) {
+		/*
+		 * Resync fd->req on the next sample after resume (or failed
+		 * suspend rollback) so a cancelled QoS update cannot leave
+		 * fd->limit ahead of fd->req.
+		 */
+		spin_lock_bh(&fd->lock);
+		fd->limit = 0;
+		spin_unlock_bh(&fd->lock);
+	}
+}
+
+/* Resume fast die-temperature sampling after sleep or a failed suspend. */
+static void apple_fast_die_resume(struct apple_fast_die *fd)
+{
+	if (!fd)
+		return;
+
+	spin_lock_bh(&fd->lock);
+	if (!fd->suspended) {
+		spin_unlock_bh(&fd->lock);
+		return;
+	}
+	fd->suspended = false;
+	apple_fast_die_arm(fd);
+	spin_unlock_bh(&fd->lock);
+}
+
 static void apple_fast_die_exit(struct apple_cpu_priv *priv)
 {
 	struct apple_fast_die *fd = priv->fast_die;
@@ -2550,6 +2610,12 @@ static int apple_soc_cpufreq_init_state(const struct apple_soc_cpufreq_info *inf
 	return 0;
 }
 
+static void apple_soc_cpufreq_remove_opp_table(const struct cpumask *cpumask)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_cpufreq_remove_opp_table, cpumask);
+	dev_pm_opp_of_cpumask_remove_table(cpumask);
+}
+
 static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *p;
@@ -2591,6 +2657,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		dev_err(cpu_dev, "%s: failed to add OPP table: %d\n", __func__, ret);
 		goto out_iounmap;
 	}
+	cpumask_copy(&priv->opp_cpus, policy->cpus);
 
 	ret = dev_pm_opp_get_opp_count(cpu_dev);
 	if (ret <= 0) {
@@ -2711,7 +2778,7 @@ out_clear_policy:
 out_free_cpufreq_table:
 	dev_pm_opp_free_cpufreq_table(cpu_dev, &freq_table);
 out_free_table:
-	dev_pm_opp_of_cpumask_remove_table(policy->cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 out_iounmap:
 	iounmap(reg_base);
 	of_node_put(cluster);
@@ -2742,10 +2809,12 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	mutex_unlock(&apple_soc_thermal_owner_lock);
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
 	/*
-	 * The core clears the last CPU from policy->cpus before calling
-	 * ->exit(), so remove the tables of every CPU the policy covered.
+	 * Remove the OPP tables of every CPU they were added to during ->init().
+	 * Early core teardown (before cpumask_copy(related_cpus, cpus)) leaves
+	 * policy->related_cpus empty, while last-CPU offline clears policy->cpus
+	 * before calling ->exit().
 	 */
-	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+	apple_soc_cpufreq_remove_opp_table(&priv->opp_cpus);
 	iounmap(priv->reg_base);
 	kfree(priv);
 }
@@ -2758,6 +2827,10 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
  */
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
+	struct apple_cpu_priv *priv = policy->driver_data;
+
+	if (priv)
+		apple_fast_die_resume(priv->fast_die);
 	return 0;
 }
 

@@ -877,6 +877,16 @@ impl<'a> InitDataBuilder::ver<'a> {
                         }
                     }
 
+                    // Raise firmware DM2 (compute) context-switch and kill watchdogs above
+                    // the macOS defaults (40 / 50) after the hw_globals baseline check,
+                    // matching g16 (commit c29c4656c213), so legitimate long compute
+                    // dispatches complete under preemption without premature DMKill.
+                    raw.cl_context_switch_timeout_ms = 750;
+                    #[ver(V >= V13_0B4)]
+                    {
+                        raw.cl_kill_timeout_ms = 800;
+                    }
+
                     Ok(())
                 })
     }

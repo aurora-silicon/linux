@@ -4,6 +4,7 @@
  */
 
 
+#include <linux/bitmap.h>
 #include <linux/types.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
@@ -20,7 +21,6 @@
 
 #define BRCMF_FLOWRING_HIGH		1024
 #define BRCMF_FLOWRING_LOW		(BRCMF_FLOWRING_HIGH - 256)
-#define BRCMF_FLOWRING_INVALID_IFIDX	0xff
 
 #define BRCMF_FLOWRING_HASH_AP(da, fifo, ifidx) (da[5] * 2 + fifo + ifidx * 16)
 #define BRCMF_FLOWRING_HASH_STA(fifo, ifidx) (fifo + ifidx * 16)
@@ -44,6 +44,7 @@ brcmf_flowring_is_tdls_mac(struct brcmf_flowring *flow, u8 mac[ETH_ALEN])
 {
 	struct brcmf_flowring_tdls_entry *search;
 
+	lockdep_assert_held(&flow->block_lock);
 	search = flow->tdls_entry;
 
 	while (search) {
@@ -55,128 +56,167 @@ brcmf_flowring_is_tdls_mac(struct brcmf_flowring *flow, u8 mac[ETH_ALEN])
 	return false;
 }
 
+static u8 brcmf_flowring_ifidx_get_locked(struct brcmf_flowring *flow,
+					  u16 flowid)
+{
+	struct brcmf_flowring_ring *ring;
+
+	lockdep_assert_held(&flow->block_lock);
+	if (flowid >= flow->nrofrings)
+		return BRCMF_FLOWRING_INVALID_IFIDX;
+
+	ring = flow->rings[flowid];
+	if (!ring)
+		return BRCMF_FLOWRING_INVALID_IFIDX;
+
+	return flow->hash[ring->hash_id].ifidx;
+}
 
 u32 brcmf_flowring_lookup(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 			  u8 prio, u8 ifidx)
 {
 	struct brcmf_flowring_hash *hash;
+	unsigned long flags;
 	u16 hash_idx;
+	u32 flowid = BRCMF_FLOWRING_INVALID_ID;
 	u32 i;
-	bool found;
 	bool sta;
 	u8 fifo;
 	u8 *mac;
 
+	if (ifidx >= BRCMF_MAX_IFS || prio >= ARRAY_SIZE(brcmf_flowring_prio2fifo))
+		return BRCMF_FLOWRING_INVALID_ID;
+
 	fifo = brcmf_flowring_prio2fifo[prio];
-	sta = (flow->addr_mode[ifidx] == ADDR_INDIRECT);
+	spin_lock_irqsave(&flow->block_lock, flags);
+	sta = flow->addr_mode[ifidx] == ADDR_INDIRECT;
 	mac = da;
-	if ((!sta) && (is_multicast_ether_addr(da))) {
+	if (!sta && is_multicast_ether_addr(da)) {
 		mac = (u8 *)ALLFFMAC;
 		fifo = 0;
 	}
-	if ((sta) && (flow->tdls_active) &&
-	    (brcmf_flowring_is_tdls_mac(flow, da))) {
+	if (sta && flow->tdls_active && brcmf_flowring_is_tdls_mac(flow, da))
 		sta = false;
-	}
-	hash_idx =  sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
-			  BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
-	hash_idx &= (BRCMF_FLOWRING_HASHSIZE - 1);
-	found = false;
+
+	hash_idx = sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
+			 BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
+	hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	hash = flow->hash;
 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
-		if ((sta || (memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0)) &&
-		    (hash[hash_idx].fifo == fifo) &&
-		    (hash[hash_idx].ifidx == ifidx)) {
-			found = true;
+		if ((sta || memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0) &&
+		    hash[hash_idx].fifo == fifo &&
+		    hash[hash_idx].ifidx == ifidx) {
+			if (hash[hash_idx].flowid < flow->nrofrings &&
+			    flow->rings[hash[hash_idx].flowid])
+				flowid = hash[hash_idx].flowid;
 			break;
 		}
 		hash_idx++;
-		hash_idx &= (BRCMF_FLOWRING_HASHSIZE - 1);
+		hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	}
-	if (found)
-		return hash[hash_idx].flowid;
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	return BRCMF_FLOWRING_INVALID_ID;
+	return flowid;
 }
-
 
 u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 			  u8 prio, u8 ifidx)
 {
 	struct brcmf_flowring_ring *ring;
 	struct brcmf_flowring_hash *hash;
+	unsigned long flags;
 	u16 hash_idx;
+	u16 free_idx = 0;
 	u32 i;
-	bool found;
+	bool found = false;
 	u8 fifo;
 	bool sta;
 	u8 *mac;
 
+	if (ifidx >= BRCMF_MAX_IFS || prio >= ARRAY_SIZE(brcmf_flowring_prio2fifo))
+		return BRCMF_FLOWRING_INVALID_ID;
+
+	ring = kzalloc_obj(*ring, GFP_ATOMIC);
+	if (!ring)
+		return BRCMF_FLOWRING_INVALID_ID;
+
 	fifo = brcmf_flowring_prio2fifo[prio];
-	sta = (flow->addr_mode[ifidx] == ADDR_INDIRECT);
+	spin_lock_irqsave(&flow->block_lock, flags);
+	sta = flow->addr_mode[ifidx] == ADDR_INDIRECT;
 	mac = da;
-	if ((!sta) && (is_multicast_ether_addr(da))) {
+	if (!sta && is_multicast_ether_addr(da)) {
 		mac = (u8 *)ALLFFMAC;
 		fifo = 0;
 	}
-	if ((sta) && (flow->tdls_active) &&
-	    (brcmf_flowring_is_tdls_mac(flow, da))) {
+	if (sta && flow->tdls_active && brcmf_flowring_is_tdls_mac(flow, da))
 		sta = false;
-	}
-	hash_idx =  sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
-			  BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
-	hash_idx &= (BRCMF_FLOWRING_HASHSIZE - 1);
-	found = false;
+
+	hash_idx = sta ? BRCMF_FLOWRING_HASH_STA(fifo, ifidx) :
+			 BRCMF_FLOWRING_HASH_AP(mac, fifo, ifidx);
+	hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	hash = flow->hash;
 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
-		if ((hash[hash_idx].ifidx == BRCMF_FLOWRING_INVALID_IFIDX) &&
-		    (is_zero_ether_addr(hash[hash_idx].mac))) {
+		if ((sta || memcmp(hash[hash_idx].mac, mac, ETH_ALEN) == 0) &&
+		    hash[hash_idx].fifo == fifo &&
+		    hash[hash_idx].ifidx == ifidx) {
+			spin_unlock_irqrestore(&flow->block_lock, flags);
+			kfree(ring);
+			return BRCMF_FLOWRING_INVALID_ID;
+		}
+		if (!found &&
+		    hash[hash_idx].ifidx == BRCMF_FLOWRING_INVALID_IFIDX &&
+		    is_zero_ether_addr(hash[hash_idx].mac)) {
+			free_idx = hash_idx;
 			found = true;
-			break;
 		}
 		hash_idx++;
-		hash_idx &= (BRCMF_FLOWRING_HASHSIZE - 1);
+		hash_idx &= BRCMF_FLOWRING_HASHSIZE - 1;
 	}
 	if (found) {
 		for (i = 0; i < flow->nrofrings; i++) {
-			if (flow->rings[i] == NULL)
+			if (!flow->rings[i])
 				break;
 		}
-		if (i == flow->nrofrings)
-			return BRCMF_FLOWRING_INVALID_ID;
+		if (i < flow->nrofrings) {
+			ring->hash_id = free_idx;
+			ring->status = RING_CLOSED;
+			skb_queue_head_init(&ring->skblist);
+			flow->rings[i] = ring;
 
-		ring = kzalloc_obj(*ring, GFP_ATOMIC);
-		if (!ring)
-			return BRCMF_FLOWRING_INVALID_ID;
+			memcpy(hash[free_idx].mac, mac, ETH_ALEN);
+			hash[free_idx].fifo = fifo;
+			hash[free_idx].ifidx = ifidx;
+			hash[free_idx].flowid = i;
 
-		memcpy(hash[hash_idx].mac, mac, ETH_ALEN);
-		hash[hash_idx].fifo = fifo;
-		hash[hash_idx].ifidx = ifidx;
-		hash[hash_idx].flowid = i;
-
-		ring->hash_id = hash_idx;
-		ring->status = RING_CLOSED;
-		skb_queue_head_init(&ring->skblist);
-		flow->rings[i] = ring;
-
-		return i;
+			spin_unlock_irqrestore(&flow->block_lock, flags);
+			return i;
+		}
 	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
+	kfree(ring);
+
 	return BRCMF_FLOWRING_INVALID_ID;
 }
-
 
 u8 brcmf_flowring_tid(struct brcmf_flowring *flow, u16 flowid)
 {
 	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	u8 tid = BRCMF_FLOWRING_INVALID_TID;
 
-	ring = flow->rings[flowid];
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings) {
+		ring = flow->rings[flowid];
+		if (ring)
+			tid = flow->hash[ring->hash_id].fifo;
+	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	return flow->hash[ring->hash_id].fifo;
+	return tid;
 }
 
-
-static void brcmf_flowring_block(struct brcmf_flowring *flow, u16 flowid,
-				 bool blocked)
+static void brcmf_flowring_block_locked(struct brcmf_flowring *flow, u16 flowid,
+					bool blocked)
 {
 	struct brcmf_flowring_ring *ring;
 	struct brcmf_bus *bus_if;
@@ -185,23 +225,23 @@ static void brcmf_flowring_block(struct brcmf_flowring *flow, u16 flowid,
 	bool currently_blocked;
 	int i;
 	u8 ifidx;
-	unsigned long flags;
 
-	spin_lock_irqsave(&flow->block_lock, flags);
+	lockdep_assert_held(&flow->block_lock);
+	if (flowid >= flow->nrofrings)
+		return;
 
 	ring = flow->rings[flowid];
-	if (ring->blocked == blocked) {
-		spin_unlock_irqrestore(&flow->block_lock, flags);
+	if (!ring || ring->blocked == blocked)
 		return;
-	}
-	ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+
+	ifidx = brcmf_flowring_ifidx_get_locked(flow, flowid);
 
 	currently_blocked = false;
 	for (i = 0; i < flow->nrofrings; i++) {
-		if ((flow->rings[i]) && (i != flowid)) {
+		if (flow->rings[i] && i != flowid) {
 			ring = flow->rings[i];
-			if ((ring->status == RING_OPEN) &&
-			    (brcmf_flowring_ifidx_get(flow, i) == ifidx)) {
+			if (ring->status == RING_OPEN &&
+			    brcmf_flowring_ifidx_get_locked(flow, i) == ifidx) {
 				if (ring->blocked) {
 					currently_blocked = true;
 					break;
@@ -210,151 +250,203 @@ static void brcmf_flowring_block(struct brcmf_flowring *flow, u16 flowid,
 		}
 	}
 	flow->rings[flowid]->blocked = blocked;
-	if (currently_blocked) {
-		spin_unlock_irqrestore(&flow->block_lock, flags);
+	if (currently_blocked)
 		return;
-	}
 
 	bus_if = dev_get_drvdata(flow->dev);
 	drvr = bus_if->drvr;
 	ifp = brcmf_get_ifp(drvr, ifidx);
 	brcmf_txflowblock_if(ifp, BRCMF_NETIF_STOP_REASON_FLOW, blocked);
-
-	spin_unlock_irqrestore(&flow->block_lock, flags);
 }
-
 
 void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
 	struct brcmf_flowring_ring *ring;
 	struct brcmf_if *ifp;
+	struct sk_buff_head skblist;
+	struct sk_buff *skb;
+	unsigned long flags;
 	u16 hash_idx;
 	u8 ifidx;
-	struct sk_buff *skb;
 
-	if (flowid >= flow->nrofrings)
+	__skb_queue_head_init(&skblist);
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid >= flow->nrofrings) {
+		spin_unlock_irqrestore(&flow->block_lock, flags);
 		return;
+	}
 
 	ring = flow->rings[flowid];
-	if (!ring)
+	if (!ring) {
+		spin_unlock_irqrestore(&flow->block_lock, flags);
 		return;
+	}
 
-	ifidx = brcmf_flowring_ifidx_get(flow, flowid);
-	ifp = brcmf_get_ifp(bus_if->drvr, ifidx);
-
-	brcmf_flowring_block(flow, flowid, false);
+	ifidx = brcmf_flowring_ifidx_get_locked(flow, flowid);
+	brcmf_flowring_block_locked(flow, flowid, false);
 	hash_idx = ring->hash_id;
 	flow->hash[hash_idx].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
 	eth_zero_addr(flow->hash[hash_idx].mac);
 	flow->rings[flowid] = NULL;
+	spin_lock(&ring->skblist.lock);
+	skb_queue_splice_init(&ring->skblist, &skblist);
+	spin_unlock(&ring->skblist.lock);
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	skb = skb_dequeue(&ring->skblist);
-	while (skb) {
+	ifp = brcmf_get_ifp(bus_if->drvr, ifidx);
+	while ((skb = __skb_dequeue(&skblist)))
 		brcmf_txfinalize(ifp, skb, false);
-		skb = skb_dequeue(&ring->skblist);
-	}
 
 	kfree(ring);
 }
-
 
 u32 brcmf_flowring_enqueue(struct brcmf_flowring *flow, u16 flowid,
 			   struct sk_buff *skb)
 {
 	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	u32 qlen;
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid >= flow->nrofrings) {
+		spin_unlock_irqrestore(&flow->block_lock, flags);
+		return 0;
+	}
 
 	ring = flow->rings[flowid];
+	if (!ring || ring->status == RING_CLOSING) {
+		spin_unlock_irqrestore(&flow->block_lock, flags);
+		return 0;
+	}
 
 	skb_queue_tail(&ring->skblist, skb);
+	qlen = skb_queue_len(&ring->skblist);
 
-	if (!ring->blocked &&
-	    (skb_queue_len(&ring->skblist) > BRCMF_FLOWRING_HIGH)) {
-		brcmf_flowring_block(flow, flowid, true);
+	if (!ring->blocked && qlen > BRCMF_FLOWRING_HIGH) {
+		brcmf_flowring_block_locked(flow, flowid, true);
 		brcmf_dbg(MSGBUF, "Flowcontrol: BLOCK for ring %d\n", flowid);
-		/* To prevent (work around) possible race condition, check
-		 * queue len again. It is also possible to use locking to
-		 * protect, but that is undesirable for every enqueue and
-		 * dequeue. This simple check will solve a possible race
-		 * condition if it occurs.
-		 */
-		if (skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_LOW)
-			brcmf_flowring_block(flow, flowid, false);
 	}
-	return skb_queue_len(&ring->skblist);
-}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
+	return qlen;
+}
 
 struct sk_buff *brcmf_flowring_dequeue(struct brcmf_flowring *flow, u16 flowid)
 {
 	struct brcmf_flowring_ring *ring;
-	struct sk_buff *skb;
+	struct sk_buff *skb = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid >= flow->nrofrings)
+		goto unlock;
 
 	ring = flow->rings[flowid];
-	if (ring->status != RING_OPEN)
-		return NULL;
+	if (!ring || ring->status != RING_OPEN)
+		goto unlock;
 
 	skb = skb_dequeue(&ring->skblist);
 
-	if (ring->blocked &&
-	    (skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_LOW)) {
-		brcmf_flowring_block(flow, flowid, false);
+	if (ring->blocked && skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_LOW) {
+		brcmf_flowring_block_locked(flow, flowid, false);
 		brcmf_dbg(MSGBUF, "Flowcontrol: OPEN for ring %d\n", flowid);
 	}
 
+unlock:
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 	return skb;
 }
-
 
 void brcmf_flowring_reinsert(struct brcmf_flowring *flow, u16 flowid,
 			     struct sk_buff *skb)
 {
 	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	bool reinserted = false;
 
-	ring = flow->rings[flowid];
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings) {
+		ring = flow->rings[flowid];
+		if (ring) {
+			skb_queue_head(&ring->skblist, skb);
+			reinserted = true;
+		}
+	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	skb_queue_head(&ring->skblist, skb);
+	if (!reinserted)
+		brcmf_txfinalize(NULL, skb, false);
 }
-
 
 u32 brcmf_flowring_qlen(struct brcmf_flowring *flow, u16 flowid)
 {
 	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	u32 qlen = 0;
 
-	ring = flow->rings[flowid];
-	if (!ring)
-		return 0;
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings) {
+		ring = flow->rings[flowid];
+		if (ring && ring->status == RING_OPEN)
+			qlen = skb_queue_len(&ring->skblist);
+	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	if (ring->status != RING_OPEN)
-		return 0;
-
-	return skb_queue_len(&ring->skblist);
+	return qlen;
 }
-
 
 void brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid)
 {
 	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	bool found = false;
 
-	ring = flow->rings[flowid];
-	if (!ring) {
-		brcmf_err("Ring NULL, for flowid %d\n", flowid);
-		return;
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings) {
+		ring = flow->rings[flowid];
+		if (ring) {
+			found = true;
+			if (ring->status == RING_CLOSED)
+				ring->status = RING_OPEN;
+		}
 	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	ring->status = RING_OPEN;
+	if (!found)
+		brcmf_err("Ring NULL, for flowid %d\n", flowid);
 }
 
+bool brcmf_flowring_set_closing(struct brcmf_flowring *flow, u16 flowid)
+{
+	struct brcmf_flowring_ring *ring;
+	unsigned long flags;
+	bool present = false;
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings) {
+		ring = flow->rings[flowid];
+		if (ring) {
+			ring->status = RING_CLOSING;
+			present = true;
+		}
+	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
+
+	return present;
+}
 
 u8 brcmf_flowring_ifidx_get(struct brcmf_flowring *flow, u16 flowid)
 {
-	struct brcmf_flowring_ring *ring;
-	u16 hash_idx;
+	unsigned long flags;
+	u8 ifidx;
 
-	ring = flow->rings[flowid];
-	hash_idx = ring->hash_id;
+	spin_lock_irqsave(&flow->block_lock, flags);
+	ifidx = brcmf_flowring_ifidx_get_locked(flow, flowid);
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
-	return flow->hash[hash_idx].ifidx;
+	return ifidx;
 }
 
 
@@ -384,14 +476,23 @@ void brcmf_flowring_detach(struct brcmf_flowring *flow)
 	struct brcmf_pub *drvr = bus_if->drvr;
 	struct brcmf_flowring_tdls_entry *search;
 	struct brcmf_flowring_tdls_entry *remove;
+	unsigned long flags;
+	bool present;
 	u16 flowid;
 
 	for (flowid = 0; flowid < flow->nrofrings; flowid++) {
-		if (flow->rings[flowid])
+		spin_lock_irqsave(&flow->block_lock, flags);
+		present = flow->rings[flowid];
+		spin_unlock_irqrestore(&flow->block_lock, flags);
+		if (present)
 			brcmf_msgbuf_delete_flowring(drvr, flowid);
 	}
 
+	spin_lock_irqsave(&flow->block_lock, flags);
 	search = flow->tdls_entry;
+	flow->tdls_entry = NULL;
+	flow->tdls_active = false;
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 	while (search) {
 		remove = search;
 		search = search->next;
@@ -400,28 +501,45 @@ void brcmf_flowring_detach(struct brcmf_flowring *flow)
 	kfree(flow);
 }
 
-
 void brcmf_flowring_configure_addr_mode(struct brcmf_flowring *flow, int ifidx,
 					enum proto_addr_mode addr_mode)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
 	struct brcmf_pub *drvr = bus_if->drvr;
+	DECLARE_BITMAP(to_delete, BRCMF_FLOWRING_HASHSIZE);
+	unsigned long flags;
+	unsigned int limit;
 	u32 i;
 	u16 flowid;
 
-	if (flow->addr_mode[ifidx] != addr_mode) {
-		for (i = 0; i < ARRAY_SIZE(flow->hash); i++) {
-			if (flow->hash[i].ifidx == ifidx) {
-				flowid = flow->hash[i].flowid;
-				if (flow->rings[flowid]->status != RING_OPEN)
-					continue;
-				brcmf_msgbuf_delete_flowring(drvr, flowid);
-			}
-		}
-		flow->addr_mode[ifidx] = addr_mode;
-	}
-}
+	if (ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
+		return;
 
+	bitmap_zero(to_delete, BRCMF_FLOWRING_HASHSIZE);
+	limit = min_t(unsigned int, flow->nrofrings, BRCMF_FLOWRING_HASHSIZE);
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flow->addr_mode[ifidx] == addr_mode) {
+		spin_unlock_irqrestore(&flow->block_lock, flags);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(flow->hash); i++) {
+		if (flow->hash[i].ifidx == ifidx) {
+			flowid = flow->hash[i].flowid;
+			if (flowid < limit && flow->rings[flowid] &&
+			    flow->rings[flowid]->status == RING_OPEN)
+				__set_bit(flowid, to_delete);
+		}
+	}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
+
+	for_each_set_bit(i, to_delete, limit)
+		brcmf_msgbuf_delete_flowring(drvr, i);
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	flow->addr_mode[ifidx] = addr_mode;
+	spin_unlock_irqrestore(&flow->block_lock, flags);
+}
 
 void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 				u8 peer[ETH_ALEN])
@@ -431,11 +549,21 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 	struct brcmf_flowring_hash *hash;
 	struct brcmf_flowring_tdls_entry *prev;
 	struct brcmf_flowring_tdls_entry *search;
+	DECLARE_BITMAP(to_delete, BRCMF_FLOWRING_HASHSIZE);
+	unsigned long flags;
+	unsigned int limit;
 	u32 i;
 	u16 flowid;
 	bool sta;
 
-	sta = (flow->addr_mode[ifidx] == ADDR_INDIRECT);
+	if (ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
+		return;
+
+	bitmap_zero(to_delete, BRCMF_FLOWRING_HASHSIZE);
+	limit = min_t(unsigned int, flow->nrofrings, BRCMF_FLOWRING_HASHSIZE);
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	sta = flow->addr_mode[ifidx] == ADDR_INDIRECT;
 
 	search = flow->tdls_entry;
 	prev = NULL;
@@ -450,11 +578,12 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 
 	hash = flow->hash;
 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
-		if ((sta || (memcmp(hash[i].mac, peer, ETH_ALEN) == 0)) &&
-		    (hash[i].ifidx == ifidx)) {
-			flowid = flow->hash[i].flowid;
-			if (flow->rings[flowid]->status == RING_OPEN)
-				brcmf_msgbuf_delete_flowring(drvr, flowid);
+		if ((sta || memcmp(hash[i].mac, peer, ETH_ALEN) == 0) &&
+		    hash[i].ifidx == ifidx) {
+			flowid = hash[i].flowid;
+			if (flowid < limit && flow->rings[flowid] &&
+			    flow->rings[flowid]->status == RING_OPEN)
+				__set_bit(flowid, to_delete);
 		}
 	}
 
@@ -463,26 +592,33 @@ void brcmf_flowring_delete_peer(struct brcmf_flowring *flow, int ifidx,
 			prev->next = search->next;
 		else
 			flow->tdls_entry = search->next;
-		kfree(search);
-		if (flow->tdls_entry == NULL)
+		if (!flow->tdls_entry)
 			flow->tdls_active = false;
 	}
-}
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 
+	kfree(search);
+
+	for_each_set_bit(i, to_delete, limit)
+		brcmf_msgbuf_delete_flowring(drvr, i);
+}
 
 void brcmf_flowring_add_tdls_peer(struct brcmf_flowring *flow, int ifidx,
 				  u8 peer[ETH_ALEN])
 {
 	struct brcmf_flowring_tdls_entry *tdls_entry;
 	struct brcmf_flowring_tdls_entry *search;
+	unsigned long flags;
 
 	tdls_entry = kzalloc_obj(*tdls_entry, GFP_ATOMIC);
-	if (tdls_entry == NULL)
+	if (!tdls_entry)
 		return;
 
 	memcpy(tdls_entry->mac, peer, ETH_ALEN);
 	tdls_entry->next = NULL;
-	if (flow->tdls_entry == NULL) {
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (!flow->tdls_entry) {
 		flow->tdls_entry = tdls_entry;
 	} else {
 		search = flow->tdls_entry;
@@ -497,8 +633,10 @@ void brcmf_flowring_add_tdls_peer(struct brcmf_flowring *flow, int ifidx,
 	}
 
 	flow->tdls_active = true;
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 	return;
 
 free_entry:
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 	kfree(tdls_entry);
 }

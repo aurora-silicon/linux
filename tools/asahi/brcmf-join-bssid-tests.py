@@ -38,20 +38,22 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t 
 #define ETH_ALEN 6
 #define GFP_KERNEL 0
 #define brcmf_dbg(...) ((void)0)
+#define bphy_err(drvr, ...) ((void)(drvr), (void)printf(__VA_ARGS__))
 enum { WLAN_STATUS_SUCCESS = 0, WLAN_STATUS_AUTH_TIMEOUT = 16 };
 enum { BRCMF_E_SET_SSID = 0, BRCMF_E_PSK_SUP = 46 };
 enum { BRCMF_E_STATUS_SUCCESS = 0, BRCMF_E_STATUS_TIMEOUT = 2, BRCMF_E_STATUS_FWSUP_COMPLETED = 6 };
 enum { BRCMF_VIF_STATUS_CONNECTING, BRCMF_VIF_STATUS_CONNECTED,
        BRCMF_VIF_STATUS_EAP_SUCCESS, BRCMF_VIF_STATUS_ASSOC_SUCCESS };
 enum { BRCMF_PROFILE_FWSUP_NONE, BRCMF_PROFILE_FWSUP_PSK, BRCMF_PROFILE_FWSUP_1X,
-       BRCMF_PROFILE_FWSUP_SAE };
+       BRCMF_PROFILE_FWSUP_SAE, BRCMF_PROFILE_FWSUP_ROAM };
+enum { BRCMF_FEAT_FBT, BRCMF_FEAT_OKC };
 struct brcmf_cfg80211_profile { u8 bssid[ETH_ALEN]; int use_fwsup; };
 struct brcmf_cfg80211_vif { struct brcmf_cfg80211_profile profile; unsigned long sme_state; };
-struct brcmf_if { struct brcmf_cfg80211_vif *vif; };
+struct brcmf_if { struct brcmf_cfg80211_vif *vif; void *drvr; };
 struct net_device { struct brcmf_if *ifp; };
 struct brcmf_cfg80211_connect_info { u8 *req_ie, *resp_ie; u32 req_ie_len, resp_ie_len; };
 struct brcmf_cfg80211_info { struct brcmf_cfg80211_connect_info conn; };
-struct brcmf_event_msg { u32 event_code, status; u8 addr[ETH_ALEN]; };
+struct brcmf_event_msg { u32 event_code, status; u8 addr[ETH_ALEN]; u32 reason; };
 struct cfg80211_connect_resp_params {
  int status; const u8 *req_ie, *resp_ie; size_t req_ie_len, resp_ie_len;
  struct { const u8 *bssid; } links[1];
@@ -64,6 +66,8 @@ static bool test_bit(int b, unsigned long *w) { return *w & (1UL << b); }
 static bool test_and_clear_bit(int b, unsigned long *w) { bool r = test_bit(b, w); clear_bit(b, w); return r; }
 static bool is_zero_ether_addr(const u8 *a) { static const u8 z[ETH_ALEN]; return !memcmp(a, z, ETH_ALEN); }
 static void eth_zero_addr(u8 *a) { memset(a, 0, ETH_ALEN); }
+static bool brcmf_feat_is_enabled(struct brcmf_if *i, int f) { (void)i; (void)f; return false; }
+static bool brcmf_has_pmkid(const u8 *ie, size_t len) { (void)ie; (void)len; return false; }
 static int reports, authorized;
 static int reported_status;
 static u8 reported_bssid[ETH_ALEN];
@@ -120,11 +124,12 @@ static void start(const u8 *target, int fwsup)
 int main(void)
 {
  int controls = 0;
+ const struct brcmf_event_msg timeout = { BRCMF_E_SET_SSID, BRCMF_E_STATUS_TIMEOUT };
 
  /* The firmware timed out joining TRY24: name TRY24, never OLD5. */
  for (int fwsup = 0; fwsup <= BRCMF_PROFILE_FWSUP_SAE; fwsup++) {
   start(TRY24, fwsup);
-  brcmf_bss_connect_done(&cfg, &ndev, NULL, false);
+  brcmf_bss_connect_done(&cfg, &ndev, &timeout, false);
   assert(reports == 1 && reported_status == WLAN_STATUS_AUTH_TIMEOUT);
   assert(!reported_none && !memcmp(reported_bssid, TRY24, ETH_ALEN));
   assert(!authorized && !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif.sme_state));
@@ -133,7 +138,7 @@ int main(void)
 
  /* A join that asked for no BSS and failed names none. */
  start(NULL, BRCMF_PROFILE_FWSUP_PSK);
- brcmf_bss_connect_done(&cfg, &ndev, NULL, false);
+ brcmf_bss_connect_done(&cfg, &ndev, &timeout, false);
  assert(reports == 1 && reported_status == WLAN_STATUS_AUTH_TIMEOUT && reported_none);
  controls++;
 
@@ -181,7 +186,7 @@ int main(void)
  controls++;
 
  /* Only one report per join. */
- brcmf_bss_connect_done(&cfg, &ndev, NULL, false);
+ brcmf_bss_connect_done(&cfg, &ndev, &timeout, false);
  assert(reports == 1);
  controls++;
 
@@ -240,7 +245,8 @@ def main():
         return 1
 
     bodies = [function(source, name) for name in
-              ('brcmf_connect_set_target', 'brcmf_is_linkup', 'brcmf_bss_connect_done')]
+              ('brcmf_connect_set_target', 'brcmf_is_linkup', 'brcmf_fwsup_is_authorized',
+               'brcmf_bss_connect_done')]
     code = PREFIX.replace('/* WEDGE_ENUM */', wedge_kind()) + ''.join(bodies) + MAIN
 
     def run(out):

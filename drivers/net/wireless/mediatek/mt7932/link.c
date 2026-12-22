@@ -952,8 +952,9 @@ report:
 	mutex_unlock(&m->command_mutex);
 }
 
-/* Narrow ordinary OPEN policy. Firmware generates association capabilities;
- * only the documented iwd common-capability declaration is accepted here.
+/* Narrow ordinary OPEN policy. Firmware generates association capabilities,
+ * so the supplicant's capability IEs are ignored; mt7932_open_ies() refuses
+ * IEs that ask for security or an authentication this arm can't provide.
  * The standard supplicant's Ethernet EAPOL control-port declaration is allowed;
  * nl80211 control-port transport and key/802.1X offloads are not implemented.
  */

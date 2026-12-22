@@ -13,8 +13,10 @@ arm64, KUnit tooling) selects the smoke set. --full selects every suite, one
 matrix entry (job) each; otherwise each entry holds up to four suites.
 """
 import fnmatch
+import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -177,6 +179,12 @@ SUITES = [
     ('aop-capture-gate', 'sound/soc/apple/aop_audio.kunitconfig', True,
      ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
       'rust/'], ['snd_soc_apple_aop_capture_gate']),
+    ('core', 'tools/testing/kunit/configs/apple_core.config', False,
+     ['tools/testing/kunit/configs/apple_core.config', 'arch/arm64/kernel/cpuinfo*', 'arch/arm64/kernel/process.c',
+      'arch/arm64/kernel/tpidrro*', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
+      'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
+      'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
+      'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Code every KUnit kernel builds: the smoke set covers it.
@@ -193,21 +201,27 @@ def match(path, pats):
     return any(path.startswith(p) if p.endswith('/') else fnmatch.fnmatchcase(path, p) for p in pats)
 
 
-def includers(header):
-    """Suites whose own sources #include this header."""
-    name = header.split('/', 1)[1]
-    name = name.split('/', 1)[1] if name.startswith('uapi/') else name
+@functools.cache
+def mentioned_headers():
+    """Suite -> every header name its own sources mention, read once per run."""
     tree = subprocess.run(['git', 'ls-files', '*.[ch]', '*.rs'], check=True, capture_output=True,
                           text=True).stdout.split()
-    hits = []
+    names = {}
     for s, _, _, paths, _ in SUITES:
         own = [p for p in paths if not p.startswith(('include/', 'rust/'))]
+        found = set()
         for f in (f for f in tree if match(f, own)):
             with open(f, errors='replace') as fh:
-                if name in fh.read():
-                    hits.append(s)
-                    break
-    return hits
+                found.update(re.findall(r'[\w./+-]+\.h', fh.read()))
+        names[s] = '\n'.join(sorted(found))
+    return names
+
+
+def includers(header):
+    """Suites whose own sources #include this header. Not core: its files are generic and include almost anything."""
+    name = header.split('/', 1)[1]
+    name = name.split('/', 1)[1] if name.startswith('uapi/') else name
+    return [s for s, text in mentioned_headers().items() if name in text and s != 'core']
 
 
 def plan(files, full=False):
@@ -229,6 +243,20 @@ def plan(files, full=False):
     if full:
         picked = set(BY_NAME)
     return [s[0] for s in SUITES if s[0] in picked], why
+
+
+def untriggered():
+    """Files and configs of a suite that the workflow's pull_request paths miss."""
+    with open(SELF[0]) as fh:
+        block = fh.read().split('  pull_request:', 1)[1].split('  push:', 1)[0]
+    globs = re.findall(r"^      - '([^']+)'$", block, re.M)
+    paths = re.compile('|'.join('.*'.join(re.escape(part).replace(r'\*', '[^/]*') for part in g.split('**'))
+                                for g in globs))
+    tree = subprocess.run(['git', 'ls-files'], check=True, capture_output=True, text=True).stdout.split('\n')
+    configs = {s[1] for s in SUITES}
+    pats = [p for s in SUITES for p in s[3]]
+    return [f for f in tree if f and not paths.fullmatch(f)
+            and (f in configs or match(f, pats) and not match(f, IGNORE))]
 
 
 def matrix(names, full):
@@ -285,6 +313,10 @@ def main(argv):
     else:
         files = subprocess.run(['git', 'diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'],
                                check=True, capture_output=True, text=True).stdout.split()
+    if any(match(f, SELF) for f in files):
+        missed = untriggered()
+        if missed:
+            sys.exit(f'{SELF[0]}: add these files to the pull_request paths:\n' + '\n'.join(missed))
     names, why = plan(files, full)
     for f, hit in why.items():
         print(f'{f}: {" ".join(hit) or "-"}', file=sys.stderr)

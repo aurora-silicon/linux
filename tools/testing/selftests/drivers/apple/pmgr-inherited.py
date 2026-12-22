@@ -168,6 +168,7 @@ static void of_node_put(struct device_node *n) { (void)n; }
 static struct regmap *syscon_node_to_regmap(struct device_node *n) { (void)n; return &map; }
 static void *devm_kzalloc(struct device *d, size_t s, int flags)
 { (void)d; (void)flags; return calloc(1,s); }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 static void *driver_data;
 static void platform_set_drvdata(struct platform_device *p, void *v) { (void)p; driver_data=v; }
 static int regmap_read(struct regmap *m, u32 offset, u32 *v)

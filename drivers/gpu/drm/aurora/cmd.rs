@@ -486,10 +486,16 @@ pub(crate) fn encode_sksm_compute_m5_for(
     let window_disp = (if hal400 && !scs { 0x00ff_0000 } else { scratch.window_word() })
         | (u64::from(a.matrix_ops) << 25);
     let driver_val = if hal400 {
-        let next = scratch.driver_word().wrapping_add(1);
-        if next < 32 { next } else { 0 }
+        let next = scratch.levels().wrapping_add(1);
+        u64::from(if next < 32 { next } else { 0 })
     } else {
         scratch.driver_word()
+    };
+    let size_val = if hal400 {
+        (scratch.size_word() & 0xffff_ffff_c00f_ffff)
+            | (u64::from(a.ray.auxiliary & 0x3ff) << 20)
+    } else {
+        scratch.size_word()
     };
     let stack_val = if hal400 { scratch.stack_word() & 0xffff_fff8 } else { scratch.stack_word() };
     let fl_slot_val = if hal400 {
@@ -559,7 +565,7 @@ pub(crate) fn encode_sksm_compute_m5_for(
         regs!(rw;
             hr.ift[0] => ift[0], hr.ift[1] => ift[1], hr.ift[2] => ift[2],
             hr.ift[3] => ift[3], hr.ift[4] => ift[4], hr.ift[5] => ift[5],
-            0x101d1 => scratch.size_word(),
+            0x101d1 => size_val,
         );
         if !hal400 { rw.push(0x0d479, u64::from(a.ray.auxiliary)); }
         regs!(rw;
@@ -624,8 +630,8 @@ pub(crate) fn encode_sksm_compute_m5_for(
 
     if hal400 {
         wr!(d;
+            q 0xfac => a.free_list_control_va,
             b 0xfb4 => u8::from(a.free_list_control_va != 0),
-            q 0xfb5 => a.free_list_control_va,
             q 0x1006 => window_disp,
         );
     } else {
@@ -1212,7 +1218,7 @@ pub(crate) fn isp_bgobjvals(pkt: &uapi::drm_aurora_pkt_render) -> u32 {
     }
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicRenderRefs {
     pub(crate) ta_notifier: u64,
     pub(crate) fs_notifier: u64,
@@ -1234,7 +1240,7 @@ pub(crate) struct ClassicRenderRefs {
     pub(crate) binding_generation: u8,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicPassRefs {
     pub(crate) ta_work: u64,
     pub(crate) ta_work_gva: u64,
@@ -1254,7 +1260,7 @@ pub(crate) struct ClassicPassRefs {
     pub(crate) aux_gva: u64,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicGeometry {
     pub(crate) pixels: u32,
     pub(crate) screen: u32,

@@ -1063,6 +1063,9 @@ int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state)
 		return -EINVAL;
 
 	xbar = mux_chip_priv(mux->chip);
+	guard(mutex)(&xbar->rpm_lock);
+	if (xbar->removed)
+		return -ENODEV;
 	if (xbar->hw->runtime_pm && !xbar->t6030_dpin) {
 		ret = pm_runtime_resume_and_get(xbar->dev);
 		if (ret)
@@ -1253,7 +1256,7 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	struct apple_dpxbar *xbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
 	unsigned long flags;
-	bool put_rpm;
+	bool put_rpm, reacquired = false;
 	int ret = 0;
 
 	if (state != MUX_IDLE_DISCONNECT &&
@@ -1264,11 +1267,14 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 	if (xbar->removed)
 		return state == MUX_IDLE_DISCONNECT ? 0 : -ENODEV;
 
-	if (xbar->common_pd && state >= 0 && !test_bit(index, &xbar->rpm_held)) {
+	if (xbar->common_pd && state >= 0 &&
+	    (!test_bit(index, &xbar->rpm_held) ||
+	     test_bit(index, &xbar->sleep_rpm_released))) {
 		ret = pm_runtime_resume_and_get(xbar->common_pd);
 		if (ret < 0)
 			return ret;
 		set_bit(index, &xbar->rpm_held);
+		reacquired = test_and_clear_bit(index, &xbar->sleep_rpm_released);
 	}
 
 	spin_lock_irqsave(&xbar->lock, flags);
@@ -1297,7 +1303,7 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 		}
 	}
 
-	if (xbar->selected_dispext[index] == state)
+	if (xbar->selected_dispext[index] == state && !reacquired)
 		goto out;
 	if (xbar->selected_dispext[index] >= 0) {
 		ret = t8142_link_down(xbar, index);
@@ -1313,8 +1319,12 @@ static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
 out:
 	put_rpm = xbar->selected_dispext[index] < 0;
 	spin_unlock_irqrestore(&xbar->lock, flags);
-	if (xbar->common_pd && put_rpm && test_and_clear_bit(index, &xbar->rpm_held))
-		pm_runtime_put_sync_suspend(xbar->common_pd);
+	if (xbar->common_pd && put_rpm) {
+		bool sleep_released = test_and_clear_bit(index, &xbar->sleep_rpm_released);
+
+		if (test_and_clear_bit(index, &xbar->rpm_held) && !sleep_released)
+			pm_runtime_put_sync_suspend(xbar->common_pd);
+	}
 	return ret;
 }
 
@@ -1793,6 +1803,8 @@ static void apple_dpxbar_t8142_quiesce(void *data)
 	spin_lock_irqsave(&xbar->lock, flags);
 	xbar->removed = true;
 	for (i = 0; i < T8142_MUX_MAX; i++) {
+		bool sleep_released;
+
 		if (xbar->aux_active[i]) {
 			if (!xbar->faulted)
 				t8142_route_disable(xbar, i,
@@ -1803,7 +1815,8 @@ static void apple_dpxbar_t8142_quiesce(void *data)
 			xbar->aux_clk_state[i] = -1;
 			xbar->aux_pclk[i] = 0;
 		}
-		if (test_and_clear_bit(i, &xbar->rpm_held))
+		sleep_released = test_and_clear_bit(i, &xbar->sleep_rpm_released);
+		if (test_and_clear_bit(i, &xbar->rpm_held) && !sleep_released)
 			rpm_puts++;
 		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
 			rpm_puts++;
@@ -1828,7 +1841,9 @@ static void apple_dpxbar_common_domain_release(void *data)
 	spin_lock_irqsave(&xbar->lock, flags);
 	xbar->removed = true;
 	for (i = 0; i < T8142_MUX_MAX; i++) {
-		if (test_and_clear_bit(i, &xbar->rpm_held))
+		bool sleep_released = test_and_clear_bit(i, &xbar->sleep_rpm_released);
+
+		if (test_and_clear_bit(i, &xbar->rpm_held) && !sleep_released)
 			rpm_puts++;
 		if (test_and_clear_bit(i, &xbar->aux_rpm_held))
 			rpm_puts++;
@@ -2049,20 +2064,22 @@ static int apple_dpxbar_suspend(struct device *dev)
 		return 0;
 	}
 	for (i = 0; i < T8142_MUX_MAX; i++) {
-		if (!test_bit(i, &xbar->rpm_held))
+		if (!test_bit(i, &xbar->rpm_held) ||
+		    test_bit(i, &xbar->sleep_rpm_released))
 			continue;
 		if (xbar->enabled[i]) {
 			ret = t8142_link_down(xbar, i);
-			xbar->enabled[i] = false;
-			set_bit(i, &disabled);
 			if (ret)
 				break;
+			set_bit(i, &disabled);
 		}
 		set_bit(i, &released);
 	}
 	if (ret) {
-		for_each_set_bit(i, &disabled, T8142_MUX_MAX)
-			t8142_link_up(xbar, i);
+		if (!xbar->faulted) {
+			for_each_set_bit(i, &disabled, T8142_MUX_MAX)
+				t8142_link_up(xbar, i);
+		}
 		spin_unlock_irqrestore(&xbar->lock, flags);
 		return ret;
 	}
@@ -2841,10 +2858,124 @@ static void apple_dpxbar_t8142_rpm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
 }
 
+static void apple_dpxbar_tunnel_select_removed_test(struct kunit *test)
+{
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6020-rm",
+				       &apple_dpxbar_hw_t6020, &regs);
+
+	/* After unbind marks removed and disables runtime PM, reject with -ENODEV. */
+	apple_dpxbar_rpm_release(xbar);
+	pm_runtime_disable(xbar->dev);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_dpxbar_tunnel_select_source(&xbar->chip->mux[MUX_DPIN0], 2),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + T602X_REG_030), 0U);
+
+	pm_runtime_enable(xbar->dev);
+}
+
+static void apple_dpxbar_t8142_suspend_fail_rollback_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true };
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
+				   apple_dpxbar_test_suspend_via_firmware);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8142-susp-fail",
+				       &apple_dpxbar_hw_t8142, &regs);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(xbar->dev), 0);
+	xbar->common_pd = xbar->dev;
+
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[1], 3), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[0], 1, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_configure(&xbar->chip->mux[1], 2, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_up(&xbar->chip->mux[0]), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_link_up(&xbar->chip->mux[1]), 0);
+	KUNIT_ASSERT_TRUE(test, xbar->enabled[0]);
+	KUNIT_ASSERT_TRUE(test, xbar->enabled[1]);
+
+	/* Keep output 1's status bit stuck so its link-down times out and faults xbar. */
+	writel(BIT(3), xbar->regs + 0x800);
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_suspend(xbar->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, xbar->faulted);
+	KUNIT_EXPECT_FALSE(test, xbar->enabled[0]);
+	KUNIT_EXPECT_TRUE(test, xbar->enabled[1]);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 2);
+
+	apple_dpxbar_t8142_quiesce(xbar);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+}
+
+static void apple_dpxbar_t8142_sleep_rpm_underflow_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = { .fw_suspend = true };
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_suspend_via_firmware,
+				   apple_dpxbar_test_suspend_via_firmware);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8142-sleep-rpm",
+				       &apple_dpxbar_hw_t8142, &regs);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_enable(xbar->dev), 0);
+	xbar->common_pd = xbar->dev;
+
+	/* Deselecting while sleep_rpm_released is set must not underflow usage_count. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	KUNIT_ASSERT_TRUE(test, test_bit(0, &xbar->sleep_rpm_released));
+
+	KUNIT_EXPECT_EQ(test,
+			apple_dpxbar_set_t8142(&xbar->chip->mux[0], MUX_IDLE_DISCONNECT), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->rpm_held));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
+
+	/* Re-selecting while sleep_rpm_released is set must resume common_pd and route. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 2), 0);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	memset(regs, 0, 0x1000);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 4), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00400400U);
+
+	/* Re-selecting the same state after sleep release must also re-program hardware. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	memset(regs, 0, 0x1000);
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_set_t8142(&xbar->chip->mux[0], 4), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(xbar->dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + 0x44), 0x00400400U);
+
+	/* Quiescing while sleep_rpm_released is set must not underflow usage_count. */
+	KUNIT_ASSERT_EQ(test, apple_dpxbar_suspend(xbar->dev), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	apple_dpxbar_t8142_quiesce(xbar);
+	KUNIT_EXPECT_EQ(test, atomic_read(&xbar->dev->power.usage_count), 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->rpm_held));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &xbar->sleep_rpm_released));
+}
+
 static struct kunit_case apple_dpxbar_test_cases[] = {
 	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
 	KUNIT_CASE(apple_dpxbar_t8142_aux_acquire_test),
 	KUNIT_CASE(apple_dpxbar_t8142_rpm_test),
+	KUNIT_CASE(apple_dpxbar_tunnel_select_removed_test),
+	KUNIT_CASE(apple_dpxbar_t8142_suspend_fail_rollback_test),
+	KUNIT_CASE(apple_dpxbar_t8142_sleep_rpm_underflow_test),
 	{}
 };
 

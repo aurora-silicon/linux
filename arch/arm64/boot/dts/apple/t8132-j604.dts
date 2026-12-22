@@ -14,6 +14,7 @@
 #include "t8132.dtsi"
 #include "t8132-laptop.dtsi"
 #include "t8132-atc23.dtsi"
+#include "t8132-hdmi-pcon.dtsi"
 #include "t8132-apcie-port2.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -512,6 +513,7 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
+#include "t8132-fan-control.dtsi"
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*

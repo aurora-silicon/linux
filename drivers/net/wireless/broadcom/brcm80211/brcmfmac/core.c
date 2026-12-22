@@ -254,12 +254,78 @@ static void _brcmf_set_multicast_list(struct work_struct *work)
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
+static u8 brcmf_ndtable_snapshot(struct brcmf_if *ifp, struct in6_addr *addrs)
+{
+	unsigned long flags;
+	u8 count;
+
+	spin_lock_irqsave(&ifp->ndoffload_lock, flags);
+	count = min_t(u8, ifp->ipv6addr_idx, NDOL_MAX_ENTRIES);
+	memcpy(addrs, ifp->ipv6_addr_tbl, count * sizeof(*addrs));
+	spin_unlock_irqrestore(&ifp->ndoffload_lock, flags);
+
+	return count;
+}
+
+static bool brcmf_ndtable_update_addr(struct brcmf_if *ifp,
+				      const struct in6_addr *addr,
+				      unsigned long action)
+{
+	struct in6_addr *table = ifp->ipv6_addr_tbl;
+	unsigned long flags;
+	bool changed = false;
+	u8 count, i;
+
+	if (ipv6_addr_any(addr))
+		return false;
+
+	spin_lock_irqsave(&ifp->ndoffload_lock, flags);
+	count = min_t(u8, ifp->ipv6addr_idx, NDOL_MAX_ENTRIES);
+	for (i = 0; i < count; i++)
+		if (ipv6_addr_equal(addr, &table[i]))
+			break;
+
+	switch (action) {
+	case NETDEV_UP:
+		if (i == count) {
+			if (count < NDOL_MAX_ENTRIES) {
+				table[count] = *addr;
+				ifp->ipv6addr_idx = count + 1;
+			} else {
+				memmove(&table[0], &table[1],
+					(NDOL_MAX_ENTRIES - 1) * sizeof(*table));
+				table[NDOL_MAX_ENTRIES - 1] = *addr;
+				ifp->ipv6addr_idx = NDOL_MAX_ENTRIES;
+			}
+			changed = true;
+		}
+		break;
+	case NETDEV_DOWN:
+		if (i < count) {
+			if (i < count - 1)
+				memmove(&table[i], &table[i + 1],
+					(count - 1 - i) * sizeof(*table));
+			memset(&table[count - 1], 0, sizeof(table[count - 1]));
+			ifp->ipv6addr_idx = count - 1;
+			changed = true;
+		}
+		break;
+	default:
+		break;
+	}
+	spin_unlock_irqrestore(&ifp->ndoffload_lock, flags);
+
+	return changed;
+}
+
 static void _brcmf_update_ndtable(struct work_struct *work)
 {
 	struct brcmf_if *ifp = container_of(work, struct brcmf_if,
 					    ndoffload_work);
 	struct brcmf_pub *drvr = ifp->drvr;
-	int i, ret;
+	struct in6_addr addrs[NDOL_MAX_ENTRIES];
+	u8 count, i;
+	int ret;
 
 	/* clear the table in firmware */
 	ret = brcmf_fil_iovar_data_set(ifp, "nd_hostip_clear", NULL, 0);
@@ -268,9 +334,10 @@ static void _brcmf_update_ndtable(struct work_struct *work)
 		return;
 	}
 
-	for (i = 0; i < ifp->ipv6addr_idx; i++) {
+	count = brcmf_ndtable_snapshot(ifp, addrs);
+	for (i = 0; i < count; i++) {
 		ret = brcmf_fil_iovar_data_set(ifp, "nd_hostip",
-					       &ifp->ipv6_addr_tbl[i],
+					       &addrs[i],
 					       sizeof(struct in6_addr));
 		if (ret)
 			bphy_err(drvr, "add nd ip err %d\n", ret);
@@ -1128,6 +1195,7 @@ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
 
 	init_waitqueue_head(&ifp->pend_8021x_wait);
 	spin_lock_init(&ifp->netif_stop_lock);
+	spin_lock_init(&ifp->ndoffload_lock);
 
 	if (mac_addr != NULL)
 		memcpy(ifp->mac_addr, mac_addr, ETH_ALEN);
@@ -1312,8 +1380,6 @@ static int brcmf_inet6addr_changed(struct notifier_block *nb,
 					      inet6addr_notifier);
 	struct inet6_ifaddr *ifa = data;
 	struct brcmf_if *ifp;
-	int i;
-	struct in6_addr *table;
 
 	/* Only handle primary interface */
 	ifp = drvr->iflist[0];
@@ -1322,36 +1388,8 @@ static int brcmf_inet6addr_changed(struct notifier_block *nb,
 	if (ifp->ndev != ifa->idev->dev)
 		return NOTIFY_DONE;
 
-	table = ifp->ipv6_addr_tbl;
-	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
-		if (ipv6_addr_equal(&ifa->addr, &table[i]))
-			break;
-
-	switch (action) {
-	case NETDEV_UP:
-		if (i == NDOL_MAX_ENTRIES) {
-			if (ifp->ipv6addr_idx < NDOL_MAX_ENTRIES) {
-				table[ifp->ipv6addr_idx++] = ifa->addr;
-			} else {
-				for (i = 0; i < NDOL_MAX_ENTRIES - 1; i++)
-					table[i] = table[i + 1];
-				table[NDOL_MAX_ENTRIES - 1] = ifa->addr;
-			}
-		}
-		break;
-	case NETDEV_DOWN:
-		if (i < NDOL_MAX_ENTRIES) {
-			for (; i < ifp->ipv6addr_idx - 1; i++)
-				table[i] = table[i + 1];
-			memset(&table[i], 0, sizeof(table[i]));
-			ifp->ipv6addr_idx--;
-		}
-		break;
-	default:
-		break;
-	}
-
-	schedule_work(&ifp->ndoffload_work);
+	if (brcmf_ndtable_update_addr(ifp, &ifa->addr, action))
+		schedule_work(&ifp->ndoffload_work);
 
 	return NOTIFY_OK;
 }
@@ -1933,9 +1971,197 @@ static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 	free_netdev(ndev);
 }
 
+#if IS_ENABLED(CONFIG_IPV6)
+static struct in6_addr brcmf_test_make_in6(u8 id)
+{
+	struct in6_addr addr = {};
+
+	addr.s6_addr[0] = 0xfd;
+	addr.s6_addr[1] = 0x99;
+	addr.s6_addr[15] = id;
+	return addr;
+}
+
+static void brcmf_ndtable_down_any_no_underflow_test(struct kunit *test)
+{
+	struct brcmf_if *ifp;
+	struct in6_addr addr1 = brcmf_test_make_in6(1);
+	struct in6_addr missing = brcmf_test_make_in6(99);
+
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	spin_lock_init(&ifp->ndoffload_lock);
+
+	/* NETDEV_DOWN for :: on empty table must not underflow u8 idx to 255. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+
+	/* NETDEV_UP for :: must be ignored as well. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+
+	/* NETDEV_DOWN for :: with idx==1 must not match unused zero slot 1. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr1, NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &in6addr_any,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&ifp->ipv6_addr_tbl[0], &addr1));
+
+	/* NETDEV_DOWN for an absent address must leave the table intact. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &missing,
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&ifp->ipv6_addr_tbl[0], &addr1));
+}
+
+static void brcmf_ndtable_fifo_and_duplicates_test(struct kunit *test)
+{
+	struct brcmf_if *ifp;
+	struct in6_addr addrs[NDOL_MAX_ENTRIES + 2];
+	int i;
+
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	spin_lock_init(&ifp->ndoffload_lock);
+
+	for (i = 0; i < ARRAY_SIZE(addrs); i++)
+		addrs[i] = brcmf_test_make_in6(i + 1);
+
+	/* Duplicate NETDEV_UP is a no-op. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addrs[0], NETDEV_UP));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[0], NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)1);
+
+	/* Insert remaining addresses past NDOL_MAX_ENTRIES to exercise FIFO eviction. */
+	for (i = 1; i < ARRAY_SIZE(addrs); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  brcmf_ndtable_update_addr(ifp, &addrs[i],
+							    NETDEV_UP));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)NDOL_MAX_ENTRIES);
+	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
+		KUNIT_EXPECT_TRUE(test,
+				  ipv6_addr_equal(&ifp->ipv6_addr_tbl[i],
+						  &addrs[i + 2]));
+
+	/* Unknown event is ignored. */
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[2],
+						     NETDEV_CHANGE));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)NDOL_MAX_ENTRIES);
+
+	/* Remove middle entry; trailing slot is zeroed and duplicate DOWN is a no-op. */
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addrs[5],
+						    NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)(NDOL_MAX_ENTRIES - 1));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_any(&ifp->ipv6_addr_tbl[NDOL_MAX_ENTRIES - 1]));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[5],
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)(NDOL_MAX_ENTRIES - 1));
+
+	/* Drain remaining entries and confirm no underflow on extra DOWN. */
+	for (i = 2; i < ARRAY_SIZE(addrs); i++) {
+		if (i == 5)
+			continue;
+		KUNIT_EXPECT_TRUE(test,
+				  brcmf_ndtable_update_addr(ifp, &addrs[i],
+							    NETDEV_DOWN));
+	}
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+	for (i = 0; i < NDOL_MAX_ENTRIES; i++)
+		KUNIT_EXPECT_TRUE(test, ipv6_addr_any(&ifp->ipv6_addr_tbl[i]));
+	KUNIT_EXPECT_FALSE(test,
+			   brcmf_ndtable_update_addr(ifp, &addrs[2],
+						     NETDEV_DOWN));
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+}
+
+static void brcmf_ndtable_snapshot_and_notifier_test(struct kunit *test)
+{
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct inet6_dev idev = {};
+	struct inet6_ifaddr ifa = {};
+	struct in6_addr snap[NDOL_MAX_ENTRIES];
+	struct in6_addr addr1 = brcmf_test_make_in6(10);
+	struct in6_addr addr2 = brcmf_test_make_in6(11);
+	struct in6_addr addr3 = brcmf_test_make_in6(12);
+	u8 count;
+
+	ndev = alloc_netdev(sizeof(struct brcmf_if), "brcmf_nd%d",
+			    NET_NAME_UNKNOWN, ether_setup);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+
+	ifp = netdev_priv(ndev);
+	ifp->ndev = ndev;
+	ifp->drvr = drvr;
+	drvr->iflist[0] = ifp;
+	spin_lock_init(&ifp->ndoffload_lock);
+	INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
+
+	idev.dev = ndev;
+	ifa.idev = &idev;
+
+	/* Notifier with :: DOWN must not underflow or schedule work. */
+	ifa.addr = in6addr_any;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_inet6addr_changed(&drvr->inet6addr_notifier,
+						NETDEV_DOWN, &ifa),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ifp->ipv6addr_idx, (u8)0);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ifp->ndoffload_work));
+
+	/* Real address UP populates table and snapshots cleanly. */
+	ifa.addr = addr1;
+	KUNIT_EXPECT_EQ(test,
+			brcmf_inet6addr_changed(&drvr->inet6addr_notifier,
+						NETDEV_UP, &ifa),
+			NOTIFY_OK);
+	cancel_work_sync(&ifp->ndoffload_work);
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr2, NETDEV_UP));
+	KUNIT_EXPECT_TRUE(test,
+			  brcmf_ndtable_update_addr(ifp, &addr3, NETDEV_UP));
+
+	memset(snap, 0, sizeof(snap));
+	count = brcmf_ndtable_snapshot(ifp, snap);
+	KUNIT_EXPECT_EQ(test, count, (u8)3);
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[0], &addr1));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[1], &addr2));
+	KUNIT_EXPECT_TRUE(test, ipv6_addr_equal(&snap[2], &addr3));
+
+	/* Snapshot must clamp out-of-range idx strictly to NDOL_MAX_ENTRIES. */
+	ifp->ipv6addr_idx = U8_MAX;
+	count = brcmf_ndtable_snapshot(ifp, snap);
+	KUNIT_EXPECT_EQ(test, count, (u8)NDOL_MAX_ENTRIES);
+
+	cancel_work_sync(&ifp->ndoffload_work);
+	free_netdev(ndev);
+}
+#endif
+
 static struct kunit_case brcmf_multicast_teardown_cases[] = {
 	KUNIT_CASE(brcmf_multicast_snapshot_test),
 	KUNIT_CASE(brcmf_netdev_uninit_cancels_works_test),
+#if IS_ENABLED(CONFIG_IPV6)
+	KUNIT_CASE(brcmf_ndtable_down_any_no_underflow_test),
+	KUNIT_CASE(brcmf_ndtable_fifo_and_duplicates_test),
+	KUNIT_CASE(brcmf_ndtable_snapshot_and_notifier_test),
+#endif
 	{}
 };
 

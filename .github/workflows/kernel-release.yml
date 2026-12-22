@@ -166,7 +166,12 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: >-
-      ${{ github.repository == 'aurora-silicon/linux' &&
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'ubicloud-standard-30-arm' ||
+          github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
@@ -324,6 +329,8 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
+    # Stay on GitHub's machines: the emulated guests run 2-3x slower on
+    # Namespace's arm64, which makes timing-sensitive KUnit suites fail or hang.
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     steps:

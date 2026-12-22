@@ -28,6 +28,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_modeset_lock.h>
+#include <drm/drm_panic_helper.h>
 #include <drm/drm_plane.h>
 
 #include <kunit/visibility.h>
@@ -54,16 +55,6 @@ MODULE_IMPORT_NS("DMA_BUF");
 /* AVD aligns each region of a P030 (V4L2 AX03) Interchange image to this. */
 #define APPLE_IX_P030_ALIGN	128
 #define FRAC_16_16(mult, div)    (((mult) << 16) / (div))
-
-struct apple_plane_layout {
-	struct dcp_image_layout image;
-	u32 width;
-	u32 height;
-	u32 offset;
-	u32 stride;
-	u32 size;
-	u32 tile_size;
-};
 
 /*
  * Bits per pixel of a plane in its Interchange tiles, which hold their
@@ -497,18 +488,20 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
 	struct drm_plane_state *new_plane_state;
+	struct apple_plane_state *apple_state;
 	struct drm_crtc_state *crtc_state;
 	struct platform_device *pdev;
 	struct apple_dcp *target;
 	struct drm_framebuffer *fb;
 	struct drm_rect *dst, src;
-	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
-	u32 buf_size, src_w, src_h, dst_w, dst_h;
-	bool scaled;
+	u32 src_w, src_h, dst_w, dst_h;
+	bool scaled, element_geometry;
 	int ret;
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
-	to_apple_plane_state(new_plane_state)->has_scaled_dst = false;
+	apple_state = to_apple_plane_state(new_plane_state);
+	apple_state->has_scaled_dst = false;
+	apple_state->layout_valid = false;
 
 	if (!new_plane_state->crtc)
 		return 0;
@@ -548,22 +541,33 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * which is required for correct operation. Partially off-screen
 	 * surfaces may appear corrupted.
 	 *
-	 * DCP does not distinguish plane types in the hardware, so we set
-	 * can_position. If the primary plane does not fill the screen, the
-	 * hardware will fill in zeroes (black).
+	 * H17P's external pipe rejects scaling and requires the primary
+	 * to cover the frame. Check both here so a TEST_ONLY commit can
+	 * fall back to composition. A 1:1 crop covering the CRTC is fine.
 	 */
-	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  scaled ? 1 : FRAC_16_16(1, 4),
-						  scaled ? INT_MAX : FRAC_16_16(2, 1),
-						  true, true);
+	if (target && dcp_is_external_h17p(target))
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  DRM_PLANE_NO_SCALING,
+							  DRM_PLANE_NO_SCALING,
+							  plane->type != DRM_PLANE_TYPE_PRIMARY,
+							  true);
+	else
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  scaled ? 1 : FRAC_16_16(1, 4),
+							  scaled ? INT_MAX : FRAC_16_16(2, 1),
+							  true, true);
 	if (ret < 0)
 		return ret;
 
-	ret = apple_plane_get_fb_layout(new_plane_state->fb,
-					apple_plane_element_geometry(new_plane_state->crtc),
-					layouts, &buf_size);
+	element_geometry = apple_plane_element_geometry(new_plane_state->crtc);
+	ret = apple_plane_get_fb_layout(new_plane_state->fb, element_geometry,
+					apple_state->layouts,
+					&apple_state->buf_size);
 	if (ret)
 		return ret;
+	apple_state->layout_fb = new_plane_state->fb;
+	apple_state->layout_element_geometry = element_geometry;
+	apple_state->layout_valid = true;
 
 	if (!new_plane_state->visible)
 		return 0;
@@ -853,26 +857,17 @@ static enum dcp_colorspace get_colorspace(bool is_yuv,
 	}
 }
 
-/*
- * Describe @fb as a DCP surface. Planes and the kernel's own indicator surface
- * (dcp-indicator.c) both go through this, so DCP is told about a buffer the
- * same way whoever filled the swap slot.
- */
-int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
-			   enum drm_color_encoding encoding, enum drm_color_range range,
-			   u32 surface_id, bool element_geometry,
-			   struct dcp_surface *surf, u64 *iova)
+/* Describe @fb, whose layout apple_plane_get_fb_layout() gave, as a DCP surface. */
+static void apple_surface_describe_layout(struct drm_framebuffer *fb, bool premultiplied,
+					  enum drm_color_encoding encoding,
+					  enum drm_color_range range, u32 surface_id,
+					  bool element_geometry,
+					  const struct apple_plane_layout *layouts,
+					  u32 buf_size, struct dcp_surface *surf, u64 *iova)
 {
 	const struct drm_format_info *fmt = fb->format;
-	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
 	struct drm_gem_dma_object *obj;
 	bool is_premultiplied = premultiplied;
-	u32 buf_size;
-	int ret;
-
-	ret = apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size);
-	if (ret)
-		return ret;
 
 	/*
 	 * DCP doesn't support XBGR8 / XRGB8 / XRGB2101010 natively. Blending as
@@ -971,6 +966,28 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (obj)
 		*iova = obj->dma_addr + fb->offsets[0];
+}
+
+/*
+ * Describe @fb as a DCP surface. Planes and the kernel's own indicator surface
+ * (dcp-indicator.c) both go through this, so DCP is told about a buffer the
+ * same way whoever filled the swap slot.
+ */
+int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
+			   enum drm_color_encoding encoding, enum drm_color_range range,
+			   u32 surface_id, bool element_geometry,
+			   struct dcp_surface *surf, u64 *iova)
+{
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	u32 buf_size;
+	int ret;
+
+	ret = apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size);
+	if (ret)
+		return ret;
+
+	apple_surface_describe_layout(fb, premultiplied, encoding, range, surface_id,
+				      element_geometry, layouts, buf_size, surf, iova);
 	return 0;
 }
 
@@ -979,6 +996,7 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 {
 	struct drm_plane_state *base = drm_atomic_get_new_plane_state(commit, plane);
 	struct apple_plane_state *new_state;
+	bool premultiplied, element_geometry;
 	struct drm_framebuffer *fb;
 
 	if (!base)
@@ -1002,11 +1020,23 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 		return;
 	}
 
-	if (WARN_ON_ONCE(apple_surface_describe(fb,
-						base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI,
+	premultiplied = base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI;
+	element_geometry = apple_plane_element_geometry(base->crtc);
+
+	/* atomic_check() already laid out this framebuffer for this CRTC. */
+	if (new_state->layout_valid && new_state->layout_fb == fb &&
+	    new_state->layout_element_geometry == element_geometry) {
+		apple_surface_describe_layout(fb, premultiplied,
+					      base->color_encoding, base->color_range,
+					      plane->base.id, element_geometry,
+					      new_state->layouts, new_state->buf_size,
+					      &new_state->surf, &new_state->iova);
+		return;
+	}
+
+	if (WARN_ON_ONCE(apple_surface_describe(fb, premultiplied,
 						base->color_encoding, base->color_range,
-						plane->base.id,
-						apple_plane_element_geometry(base->crtc),
+						plane->base.id, element_geometry,
 						&new_state->surf, &new_state->iova)))
 		memset(&new_state->surf, 0, sizeof(new_state->surf));
 }
@@ -1029,6 +1059,7 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 				  struct drm_plane_state *state)
 {
 	struct drm_plane_state *old;
+	struct apple_dcp *dcp;
 	struct dcp_fb_reference *entry;
 	int ret;
 
@@ -1040,8 +1071,14 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	if (!old || !old->crtc || !old->fb || old->fb == state->fb)
 		return 0;
 
-	/* The M4 backend retains accepted and uncertain scanout itself. */
-	if (iomfb_is_m4(platform_get_drvdata(to_apple_crtc(old->crtc)->dcp)))
+	/*
+	 * M4 and the H17P external queue pin their own scanout. On H17P
+	 * the completed, pending and dropped snapshots cover every surface
+	 * firmware may still read. DRM's old state can instead be a rejected
+	 * present. Retaining each of those until a completion is unbounded.
+	 */
+	dcp = platform_get_drvdata(to_apple_crtc(old->crtc)->dcp);
+	if (iomfb_is_m4(dcp) || (dcp_hw_is_h17p_external(&dcp->hw) && iomfb_uses_queue(dcp)))
 		return 0;
 
 	entry = kzalloc_obj(*entry);
@@ -2267,7 +2304,7 @@ static const struct drm_plane_helper_funcs apple_cursor_plane_helper_funcs = {
 	.atomic_update	= apple_plane_atomic_update,
 };
 
-static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
+VISIBLE_IF_KUNIT const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
 	.prepare_fb	= apple_plane_prepare_fb,
 	.cleanup_fb	= apple_plane_cleanup_fb,
 	.atomic_check	= apple_plane_atomic_check,
@@ -2282,23 +2319,17 @@ static const struct drm_plane_helper_funcs apple_plane_helper_funcs = {
 	.atomic_update	= apple_plane_atomic_update,
 };
 
-// Duplicate drm_atomic_helper_plane_reset but allocate struct apple_plane_state
-static void apple_plane_reset(struct drm_plane *plane)
+/* drm_atomic_helper_plane_create_state() for struct apple_plane_state */
+static struct drm_plane_state *apple_plane_create_state(struct drm_plane *plane)
 {
-	struct apple_plane_state *state = to_apple_plane_state(plane->state);
-	if (state) {
-		apple_plane_cleanup_fb(plane, &state->base);
-		apple_cursor_release_commit(state);
-		apple_plane_drop_shadow(state);
-		apple_cursor_set_producer(state, NULL, NULL);
-		__drm_atomic_helper_plane_destroy_state(&state->base);
-	}
+	struct apple_plane_state *state = kzalloc_obj(*state);
 
-	kfree(state);
-	plane->state = NULL;
-	state = kzalloc(sizeof(*state), GFP_KERNEL);
-	if (state)
-		__drm_atomic_helper_plane_reset(plane, &state->base);
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_plane_state_init(&state->base, plane);
+
+	return &state->base;
 }
 
 static struct drm_plane_state *
@@ -2348,19 +2379,21 @@ static void apple_plane_destroy_state(struct drm_plane *plane,
 static const struct drm_plane_funcs apple_plane_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 static const struct drm_plane_funcs apple_plane_funcs_eg = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
-	.reset			= apple_plane_reset,
+	.atomic_create_state	= apple_plane_create_state,
 	.atomic_duplicate_state = apple_plane_duplicate_state,
 	.atomic_destroy_state	= apple_plane_destroy_state,
 	.format_mod_supported = apple_plane_format_mod_supported_eg,
+	DRM_PANIC_PLANE_FUNCS,
 };
 
 /*
