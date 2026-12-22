@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The display on rear USB-C port 3 of the T6050 desktops whose dcpext0 drives it: the Mac
- * Studio J775d and the Mac mini J873s. (The J775c's dcpext0 drives its HDMI port.) Aura hands
- * dcpext0 off with this route. A board includes this after t6050-desktop.dtsi.
+ * The display on rear USB-C port 3 of the T6050 desktops where only dcpext0 drives it: the Mac
+ * mini J873s. Aura hands dcpext0 off with this route, and adds none to a port that already has a
+ * fixed one, so a board whose other engines should reach this port too (the Mac Studio J775d)
+ * leaves this out and gives dcpext0 an empty typec-routes. (The J775c's dcpext0 drives its HDMI
+ * port.) A board includes this after t6050-desktop.dtsi.
  *
  * Copyright The Asahi Linux Contributors
  */

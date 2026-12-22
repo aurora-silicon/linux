@@ -701,9 +701,10 @@ static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
 	ret = iface->resp_size;
 	fw_retcode = iface->retcode;
 	if (fw_retcode) {
-		dev_err(iface->dchid->dev,
-			"output report 0x%x to iface %d (%s) failed with err 0x%x\n",
-			report_id, iface->index, iface->name, fw_retcode);
+		/* A caller that takes the firmware's code decides if it is an error. */
+		dev_printk(retcode_out ? KERN_DEBUG : KERN_ERR, iface->dchid->dev,
+			   "output report 0x%x to iface %d (%s) failed with err 0x%x\n",
+			   report_id, iface->index, iface->name, fw_retcode);
 		ret = -EIO;
 	}
 
@@ -1235,9 +1236,14 @@ static int dchid_start_interface(struct dchid_iface *iface)
 				ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_ON);
 				if (ret < 0)
 					goto err;
-			} else if (ret >= 0 || !iface->dchid->afe_smc || iface->index != 1) {
+			} else {
+				if (fw_retcode)
+					dev_err(iface->dchid->dev,
+						"%s: power-off rejected (0x%x)\n",
+						iface->name, fw_retcode);
 				/* After a failed AFE power-off the trackpad stays off: no retry. */
-				dchid_reset_interface(iface, DCHID_POWER_STATE_ON);
+				if (ret >= 0 || !iface->dchid->afe_smc || iface->index != 1)
+					dchid_reset_interface(iface, DCHID_POWER_STATE_ON);
 			}
 		}
 	}

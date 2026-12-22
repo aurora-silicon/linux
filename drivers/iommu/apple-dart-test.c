@@ -4297,6 +4297,37 @@ static void apple_dart_test_display_only(struct kunit *test)
 	}
 }
 
+/*
+ * The DARTs a display subsystem scans out through. A probing DART also counts
+ * a subsystem the staged display gate still holds back as disabled; the
+ * hibernation restore counts only an available one.
+ */
+static void apple_dart_test_display_scanout(struct kunit *test)
+{
+	static const struct {
+		const char *path;
+		bool probe;
+		bool available;
+	} darts[] = {
+		{ "/kunit-dart-scanout/disp-iommu", true, true },
+		{ "/kunit-dart-scanout/ext-disp-iommu", true, true },
+		{ "/kunit-dart-scanout/held-disp-iommu", true, false },
+		{ "/kunit-dart-scanout/fw-iommu", false, false },
+		{ "/kunit-dart-scanout/storage-iommu", false, false },
+	};
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_scanout_test), 0);
+	for (unsigned int i = 0; i < ARRAY_SIZE(darts); i++) {
+		struct device_node *np __free(device_node) = of_find_node_by_path(darts[i].path);
+
+		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", darts[i].path);
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, false), darts[i].probe,
+				    "%s", darts[i].path);
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_scanout(np, true),
+				    darts[i].available, "%s", darts[i].path);
+	}
+}
+
 /* Exercise the firmware-reservation callback, including the OF default prot. */
 static void apple_dart_test_ave_text_prot(struct kunit *test)
 {
@@ -5448,6 +5479,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
 	KUNIT_CASE(apple_dart_test_display_only),
+	KUNIT_CASE(apple_dart_test_display_scanout),
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),

@@ -27,6 +27,7 @@ import argparse
 import concurrent.futures
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -642,6 +643,8 @@ ASAHI_TESTS = {
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
     'ane-dart-cycle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-last', 'ignore-error', 'skip-restore', 'ignore-cycle'), []),
+    'ane-h16-preload-match-tests.py': [([], PASS)]
+        + mutations('--mutation', ('log-on-first-mismatch', 'skip-failure-diag'), []),
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
@@ -1742,6 +1745,9 @@ ASAHI_TESTS = {
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
+    't6040-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dpin-irqs', 'swap-dpin-irqs'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),
                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
@@ -2635,6 +2641,8 @@ def main():
     ap.add_argument('--only', help='run only jobs whose name contains this text')
     ap.add_argument('--timeout', type=int, default=900)
     args = ap.parse_args()
+    # A killed mutant aborts. Its core dump would land in the source tree and holds this environment, secrets included.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     if args.work:
         work = args.work.resolve()

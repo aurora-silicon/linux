@@ -13,9 +13,9 @@
 #define T6050_ATC2_USB4_ROUTER
 #include "t6050-atc2-usb4.dtsi"
 #include "t6050-j775d-front.dtsi"
+#include "t6050-j775d-front-display.dtsi"
 #define T6050_J775D
 #include "t6050-j775.dtsi"
-#include "t6050-desktop-dcpext0.dtsi"
 #include "t6050-gpu.dtsi"
 
 / {
@@ -236,11 +236,40 @@
 	dp2hdmi-pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
 };
 
+/* Rear USB-C port 4 (HPM3): the rest of ATC3 is in t6050-j775.dtsi */
+&atc3_phy {
+	/* t6050-die0.dtsi's windows, and the DP IN pixel clock sources for the USB4 tunnels */
+	reg = <0x3 0x8b000000 0x0 0x2c000>,
+	      <0x3 0x8aa90000 0x0 0x4000>,
+	      <0x3 0x8a800000 0x0 0x4000>,
+	      <0x3 0x8b200000 0x0 0x4000>,
+	      <0x3 0x8b244000 0x0 0x4000>,
+	      <0x3 0x88000000 0x0 0x8000>,
+	      <0x3 0x88020000 0x0 0x4000>,
+	      <0x3 0x8b250000 0x0 0x4000>,
+	      <0x3 0x8b140000 0x0 0x4000>,
+	      <0x3 0x8b0c0000 0x0 0x10000>,
+	      <0x3 0x8aa84000 0x0 0x4000>,
+	      <0x2 0x80000078 0x0 0x10>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
+		    "dp-clock-source";
+};
+
 /*
- * The other three die-0 external display engines (dcpext1..3). The shared
- * properties live in t6050-peripherals.dtsi; each empty typec-routes container
- * asks the boot loader to write the engine's USB-C display routes from the ADT.
+ * The four die-0 external display engines (dcpext0..3), which reach the four rear USB-C ports. The
+ * shared properties live in t6050-peripherals.dtsi; each empty typec-routes container asks the
+ * boot loader to write the engine's USB-C display routes from the ADT.
  */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
 &dcpext1 {
 	apple,connector-type = "USB-C";
 

@@ -157,8 +157,8 @@
 };
 
 /*
- * Rear USB-C port 3 (HPM2): USB and USB4. Its display route is the board's
- * (t6050-desktop-dcpext0.dtsi where dcpext0 drives it).
+ * Rear USB-C port 3 (HPM2): USB and USB4. Its display routes are the board's: fixed
+ * (t6050-desktop-dcpext0.dtsi) or written by the boot loader (an empty typec-routes).
  */
 &atc2_phy {
 	status = "okay";

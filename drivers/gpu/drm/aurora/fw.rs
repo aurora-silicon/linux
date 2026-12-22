@@ -2464,7 +2464,7 @@ impl Drop for KickGateGuard<'_> {
 pub(crate) struct FwObj {
     handle: *mut shim::FwMemHandle,
     pub(crate) cpu: *mut u8,
-    pub(crate) pages: KVec<u64>,
+    pub(crate) pages: KVVec<u64>,
     pub(crate) gpu_va: u64,
     pub(crate) lower_va: u64,
     pub(crate) size: usize,
@@ -2483,7 +2483,7 @@ unsafe impl Sync for FwObj {}
 impl FwObj {
     pub(crate) fn empty() -> Self {
         Self {
-            handle: core::ptr::null_mut(), cpu: core::ptr::null_mut(), pages: KVec::new(),
+            handle: core::ptr::null_mut(), cpu: core::ptr::null_mut(), pages: KVVec::new(),
             gpu_va: 0, lower_va: 0, size: 0, pool: None, wc: false, cached: None, reuse_fence: 0,
             poisoned: false,
         }
@@ -2549,7 +2549,7 @@ impl FwObj {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn kunit_view(cpu: *mut u8, size: usize, wc: bool) -> Self {
         Self {
-            handle: core::ptr::null_mut(), cpu, pages: KVec::new(), gpu_va: 0, lower_va: 0, size,
+            handle: core::ptr::null_mut(), cpu, pages: KVVec::new(), gpu_va: 0, lower_va: 0, size,
             pool: None, wc, cached: None, reuse_fence: 0, poisoned: false,
         }
     }
@@ -2698,7 +2698,7 @@ impl FwCachedStats {
 
 pub(crate) struct RetainedFwObj {
     cpu: *mut u8,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     family: CachedFamily,
     reuse_fence: u64,
     poisoned: bool,
