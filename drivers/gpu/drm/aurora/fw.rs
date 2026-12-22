@@ -5809,8 +5809,8 @@ pub(crate) struct Firmware {
     m5_effort: SpinLockIrq<power::M5Effort>,
     clpc_raw: AtomicU64,
     clpc_poking: AtomicU32,
-    clpc_light_effort: AtomicU32,
-    clpc_ultra_light_effort: AtomicU32,
+    clpc_effort_table: [AtomicU32; power::CLPC_EFFORT_TABLE_MAX],
+    clpc_effort_count: AtomicU32,
     clpc_compute_only_until: AtomicU64,
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
@@ -6580,8 +6580,8 @@ impl Firmware {
                 clpc_set_lock <- new_mutex!(()),
                 m5_effort <- new_spinlock_irq!(power::M5Effort::new()),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
-                clpc_light_effort: AtomicU32::new(0),
-                clpc_ultra_light_effort: AtomicU32::new(0),
+                clpc_effort_table: [const { AtomicU32::new(0) }; power::CLPC_EFFORT_TABLE_MAX],
+                clpc_effort_count: AtomicU32::new(0),
                 clpc_compute_only_until: AtomicU64::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 // Avoid staging the per-ASID arrays on the stack before pinning.
@@ -6920,26 +6920,23 @@ impl Firmware {
         self.store_opp_mhz(v26::V26B123_PERF_STATES, |i| {
             if i == 0 { 0 } else { cal_chip.opp_freq_mhz[usize::from(cal_chip.states_a[i])] }
         });
-        // Gate graded and ultra-light effort tiers to T6041 (M4 Max, SKSM 26B123):
+        // Gate the continuous CLPC effort table to T6041 (M4 Max, SKSM 26B123):
         // T6040 (M4 Pro) and T8140 (M4) have different OPP spacing (e.g. a 492 MHz
         // intermediate rung above base) and have not yet been hardware-measured for
         // concurrent-load stability, 5 ms lift ramp latency, or 120 Hz frame times
         // under sub-full effort floors; keep other chips at full effort until measured.
-        let (light_effort, ultra_light_effort) =
-            if self.spec.is_sksm_v26b123() && self.spec.chip_id == 0x6041 {
-                (
-                    power::clpc_light_effort(
-                        &cal_chip.opp_freq_mhz, &cal_chip.states_a, 1,
-                    ),
-                    power::clpc_ultra_light_effort(
-                        &cal_chip.opp_freq_mhz, &cal_chip.states_a, 1,
-                    ),
-                )
-            } else {
-                (0, 0)
-            };
-        self.clpc_light_effort.store(light_effort, Ordering::Release);
-        self.clpc_ultra_light_effort.store(ultra_light_effort, Ordering::Release);
+        let mut effort_table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+        let effort_count = if self.spec.is_sksm_v26b123() && self.spec.chip_id == 0x6041 {
+            power::clpc_effort_table(
+                &cal_chip.opp_freq_mhz, &cal_chip.states_a, 1, &mut effort_table,
+            )
+        } else {
+            0
+        };
+        for (slot, &val) in self.clpc_effort_table.iter().zip(effort_table.iter()) {
+            slot.store(val, Ordering::Relaxed);
+        }
+        self.clpc_effort_count.store(effort_count as u32, Ordering::Release);
         let fill_aux = |out: &mut [v26::V26b123Opp], freq: &[u32], volt: &[u32]| {
             for (i, slot) in out.iter_mut().enumerate() {
                 slot.freq_hz = u64::from(freq[i]) * 1_000_000;
@@ -10955,11 +10952,15 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
-                    shim::clpc_set_light_effort(
-                        cur.raw(),
-                        self.clpc_light_effort.load(Ordering::Acquire),
-                        self.clpc_ultra_light_effort.load(Ordering::Acquire),
-                    );
+                    let mut effort_table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+                    let effort_count = self
+                        .clpc_effort_count
+                        .load(Ordering::Acquire)
+                        .min(power::CLPC_EFFORT_TABLE_MAX as u32);
+                    for i in 0..(effort_count as usize) {
+                        effort_table[i] = self.clpc_effort_table[i].load(Ordering::Relaxed);
+                    }
+                    shim::clpc_set_effort_table(cur.raw(), effort_table.as_ptr(), effort_count);
                     shim::clpc_set_effort(
                         cur.raw(),
                         effort_ptr,

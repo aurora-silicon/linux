@@ -447,13 +447,29 @@ const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
 /// Full CLPC firmware effort request (16.16 fixed-point 1.0).
 pub(crate) const CLPC_FULL_EFFORT: u32 = 0x10000;
 
-/// Derive the graded light-effort floor (16.16 fixed-point, rounded up) from a
-/// raw OPP MHz table and performance-state index map: the frequency of the first
-/// state strictly above `base_pstate` divided by the top state's frequency.
+/// Maximum number of active OPP effort entries passed to the CLPC effort controller.
+pub(crate) const CLPC_EFFORT_TABLE_MAX: usize = 16;
+
+/// Derive the sorted active OPP effort table (16.16 fixed-point, ending at
+/// [`CLPC_FULL_EFFORT`]) from a raw OPP MHz table and performance-state index
+/// map.
 ///
-/// Returns 0 (disabled) when the table lacks at least two ascending states above
-/// `base_pstate` or has invalid frequencies.
-pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate: usize) -> u32 {
+/// The `base_pstate` entry is included (rounded down via `base * 0x10000 / top`
+/// so `(top * effort) >> 16 <= base` and firmware never rounds up into the next
+/// state) only when the base-to-active frequency jump is at least 50% (e.g.
+/// T6041's 338 -> 618 MHz gap). Intermediate active states round up
+/// (`freq * 0x10000 / top`) so `(top * effort) >> 16 == freq`, and the top
+/// state is [`CLPC_FULL_EFFORT`] (`0x10000`).
+///
+/// Returns the number of entries written to `out` (`>= 2`), or `0` (disabled)
+/// when the table is malformed, non-monotonic, or lacks at least two ascending
+/// active states.
+pub(crate) fn clpc_effort_table(
+    opp_freq_mhz: &[u32],
+    states: &[u8],
+    base_pstate: usize,
+    out: &mut [u32; CLPC_EFFORT_TABLE_MAX],
+) -> usize {
     let active_state = base_pstate.saturating_add(1);
     if states.len() <= active_state + 1 {
         return 0;
@@ -469,58 +485,53 @@ pub(crate) fn clpc_light_effort(opp_freq_mhz: &[u32], states: &[u8], base_pstate
     ) else {
         return 0;
     };
-    if active == 0 || active <= base || active >= top {
+    if base == 0 || active <= base || active >= top {
         return 0;
     }
-    let effort = active.saturating_mul(u64::from(CLPC_FULL_EFFORT)).div_ceil(top);
-    if effort == 0 || effort >= u64::from(CLPC_FULL_EFFORT) {
-        0
-    } else {
-        effort as u32
+    let include_base = active.saturating_sub(base) >= base.div_ceil(2);
+    let start_state = if include_base { base_pstate } else { active_state };
+    let count = states.len() - start_state;
+    if count < 2 || count > CLPC_EFFORT_TABLE_MAX {
+        return 0;
     }
-}
 
-/// Derive the ultra-light base-state effort floor (16.16 fixed-point, rounded
-/// down) from a raw OPP MHz table and performance-state index map: the
-/// `base_pstate` frequency divided by the top state's frequency.
-///
-/// Rounding down (`base * 0x10000 / top`) ensures `top * effort / 0x10000 <= base`
-/// so firmware selects `base_pstate` (`opp01`, 338 MHz on T6041 -> `0x36d5`)
-/// without rounding up into the next state (`opp02`), while staying non-zero
-/// while active so `effort_value == 0` unambiguously marks idle-cleared effort.
-///
-/// Returns 0 (disabled) when `clpc_light_effort()` is disabled or the
-/// base-to-active frequency jump is below 50%.
-pub(crate) fn clpc_ultra_light_effort(
-    opp_freq_mhz: &[u32],
-    states: &[u8],
-    base_pstate: usize,
-) -> u32 {
-    let light = clpc_light_effort(opp_freq_mhz, states, base_pstate);
-    if light == 0 {
+    let mut prev_freq = 0u64;
+    let mut prev_effort = 0u32;
+    let mut n = 0usize;
+    for state in start_state..states.len() {
+        let Some(freq) = freq_at(state) else {
+            return 0;
+        };
+        if freq <= prev_freq || freq > top {
+            return 0;
+        }
+        let effort = if state == states.len() - 1 {
+            CLPC_FULL_EFFORT
+        } else if state == base_pstate {
+            let e = freq.saturating_mul(u64::from(CLPC_FULL_EFFORT)) / top;
+            if e == 0 || e >= u64::from(CLPC_FULL_EFFORT) {
+                return 0;
+            }
+            e as u32
+        } else {
+            let e = freq.saturating_mul(u64::from(CLPC_FULL_EFFORT)).div_ceil(top);
+            if e == 0 || e >= u64::from(CLPC_FULL_EFFORT) {
+                return 0;
+            }
+            e as u32
+        };
+        if effort <= prev_effort {
+            return 0;
+        }
+        out[n] = effort;
+        n += 1;
+        prev_freq = freq;
+        prev_effort = effort;
+    }
+    if n < 2 || out[n - 1] != CLPC_FULL_EFFORT {
         return 0;
     }
-    let active_state = base_pstate.saturating_add(1);
-    let freq_at = |state: usize| -> Option<u64> {
-        let idx = usize::from(*states.get(state)?);
-        Some(u64::from(*opp_freq_mhz.get(idx)?))
-    };
-    let (Some(base), Some(active), Some(top)) = (
-        freq_at(base_pstate),
-        freq_at(active_state),
-        freq_at(states.len() - 1),
-    ) else {
-        return 0;
-    };
-    if base == 0 || active.saturating_sub(base) < base.div_ceil(2) {
-        return 0;
-    }
-    let effort = base.saturating_mul(u64::from(CLPC_FULL_EFFORT)) / top;
-    if effort == 0 || effort >= u64::from(light) {
-        0
-    } else {
-        effort as u32
-    }
+    n
 }
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.

@@ -459,8 +459,8 @@ shim_pass!(
         cb: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
         arg: *mut c_void,
     );
-    fn clpc_set_light_effort => aurora_shim_clpc_set_light_effort(
-        ctx: *mut ClpcCtx, light_effort: u32, ultra_light_effort: u32,
+    fn clpc_set_effort_table => aurora_shim_clpc_set_effort_table(
+        ctx: *mut ClpcCtx, efforts: *const u32, count: u32,
     );
     fn clpc_set_force_full => aurora_shim_clpc_set_force_full(
         ctx: *mut ClpcCtx, force_full: bool, boost_busy: bool,
