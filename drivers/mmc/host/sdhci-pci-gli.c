@@ -136,11 +136,16 @@
 #define   PCI_GLI_9755_CFG2_L1DLY    GENMASK(28, 24)
 #define   GLI_9755_CFG2_L1DLY_VALUE  0x1F
 
+#define PCI_GLI_9755_DRIVING        0x60
+#define   PCI_GLI_9755_ALL_RST        BIT(24)
+
 #define PCI_GLI_9755_PLL            0x64
 #define   PCI_GLI_9755_PLL_LDIV       GENMASK(9, 0)
+#define   PCI_GLI_9755_PLL_RST_11     BIT(11)
 #define   PCI_GLI_9755_PLL_PDIV       GENMASK(14, 12)
 #define   PCI_GLI_9755_PLL_DIR        BIT(15)
 #define   PCI_GLI_9755_PLLSSC_STEP    GENMASK(28, 24)
+#define   PCI_GLI_9755_PLL_RST_30     BIT(30)
 #define   PCI_GLI_9755_PLLSSC_EN      BIT(31)
 
 #define PCI_GLI_9755_PLLSSC        0x68
@@ -1082,6 +1087,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
 	struct gl9755_host *gl9755 = gl9755_priv(host);
+	bool uhs2 = mmc_card_uhs2(host->mmc);
+	u8 prev_pwr = host->pwr;
 	u8 pwr = 0;
 
 	/*
@@ -1098,7 +1105,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 		pwr = sdhci_get_vdd_value(vdd);
 		if (!pwr)
 			WARN(1, "%s: Invalid vdd %#x\n", mmc_hostname(host->mmc), vdd);
-		pwr |= SDHCI_VDD2_POWER_180;
+		if (uhs2)
+			pwr |= SDHCI_VDD2_POWER_180;
 	}
 
 	if (host->pwr == pwr)
@@ -1109,6 +1117,13 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 	if (pwr == 0) {
 		sdhci_gli_overcurrent_event_enable(host, false);
 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
+		/*
+		 * After a failed UHS-II detection attempt, let VDD1/VDD2
+		 * discharge before legacy SD initialisation powers the card
+		 * back up immediately.
+		 */
+		if (prev_pwr & SDHCI_VDD2_POWER_180)
+			msleep(150);
 		gl9755_rpm_bus_off(host);
 	} else {
 		/*
@@ -1120,14 +1135,21 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 		sdhci_gli_overcurrent_event_enable(host, false);
 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
 
-		pwr |= (SDHCI_POWER_ON | SDHCI_VDD2_POWER_ON);
+		if (uhs2) {
+			pwr |= SDHCI_POWER_ON | SDHCI_VDD2_POWER_ON;
 
-		sdhci_writeb(host, pwr & 0xf, SDHCI_POWER_CONTROL);
-		/* wait stable */
-		mdelay(5);
-		sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
-		/* wait stable */
-		mdelay(5);
+			sdhci_writeb(host, pwr & 0xf, SDHCI_POWER_CONTROL);
+			/* wait VDD1 stable before enabling VDD2 */
+			usleep_range(15000, 16000);
+			sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
+			/* wait VDD2 stable for UHS-II PHY detect */
+			msleep(100);
+		} else {
+			pwr |= SDHCI_POWER_ON;
+			sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
+			/* wait stable */
+			usleep_range(5000, 6000);
+		}
 		sdhci_gli_overcurrent_event_enable(host, true);
 	}
 }
@@ -1190,8 +1212,34 @@ static void sdhci_gli_uhs2_reset_sd_tran(struct sdhci_host *host)
 	}
 }
 
+static void gl9755_reset_all_pulse(struct pci_dev *pdev)
+{
+	u32 val;
+
+	gl9755_wt_on(pdev);
+
+	pci_read_config_dword(pdev, PCI_GLI_9755_DRIVING, &val);
+	if (val != U32_MAX) {
+		pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING,
+				       val | PCI_GLI_9755_ALL_RST);
+		mdelay(1);
+		pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING,
+				       val & ~PCI_GLI_9755_ALL_RST);
+
+		pci_read_config_dword(pdev, PCI_GLI_9755_PLL, &val);
+		if (val != U32_MAX) {
+			val |= PCI_GLI_9755_PLL_RST_11 | PCI_GLI_9755_PLL_RST_30;
+			pci_write_config_dword(pdev, PCI_GLI_9755_PLL, val);
+		}
+	}
+
+	gl9755_wt_off(pdev);
+}
+
 static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
 {
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+
 	/* need internal clock */
 	if (mask & SDHCI_RESET_ALL)
 		sdhci_gli_enable_internal_clock(host);
@@ -1209,6 +1257,9 @@ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
 	}
 
 	sdhci_gli_wait_software_reset_done(host, mask);
+
+	if (mask & SDHCI_RESET_ALL)
+		gl9755_reset_all_pulse(slot->chip->pdev);
 }
 
 static inline void gl9767_vhs_read(struct pci_dev *pdev)
