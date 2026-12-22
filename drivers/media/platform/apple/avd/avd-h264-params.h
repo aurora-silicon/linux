@@ -91,4 +91,22 @@ static inline bool avd_h264_slice_order_supported(unsigned int held,
 	return held ? first_mb > last_mb : first_mb == 0;
 }
 
+struct device;
+
+struct avd_h264_kunit_validation_result {
+	bool reject_p_over_16_refs;
+	bool reject_b_l1_over_16_refs;
+	bool reject_slice_ctrl_over_16_refs;
+	bool allow_16_refs;
+	bool reject_idr_p_slice;
+	bool reject_idr_b_slice;
+	bool reject_held_intra_then_inter;
+	bool allow_non_idr_i_then_p;
+	bool reject_cabac_header_u32_wrap;
+	bool allow_normal_cabac_header;
+};
+
+int avd_h264_kunit_slice_validation(struct device *dev,
+				    struct avd_h264_kunit_validation_result *res);
+
 #endif /* AVD_H264_PARAMS_H */

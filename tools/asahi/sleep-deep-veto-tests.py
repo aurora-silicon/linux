@@ -20,6 +20,10 @@ MUTATIONS = {
     "drivers-ignored": ("apple_sleep_driver_vetoes_deep", "veto->vetoes(veto->dev)", "false"),
     # Lost S2R mailbox after cold hibernate restore is not vetoed before .begin.
     "mbox-lost-ignored": ("apple_sleep_deep_vetoed", "READ_ONCE(s->mbox_lost)", "false"),
+    # SoCs that require apple_sep skip the pre-freeze deep veto while unbound.
+    "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
+    # Cold hibernation restore leaves stale enclave_bound set until async rebind.
+    "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -31,6 +35,8 @@ args = parser.parse_args()
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
+sleep_t6040 = (root / "drivers/soc/apple/sleep-t6040.h").read_text()
+pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
@@ -40,10 +46,21 @@ functions |= {
     for name in (
         "sleep_apcie_ports_orphaned",
         "apple_sleep_apcie_ports_owned",
+        "sleep_enclave_missing_for",
+        "sleep_enclave_missing",
+        "apple_sleep_enclave_bound",
         "apple_sleep_deep_veto_drop",
         "devm_apple_sleep_deep_veto",
         "apple_sleep_driver_vetoes_deep",
         "apple_sleep_deep_vetoed",
+    )
+}
+functions |= {
+    name: function(pm_shim, name)
+    for name in (
+        "sep_pm_notify",
+        "sep_pm_register",
+        "sep_pm_unregister",
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
@@ -76,6 +93,14 @@ assert re.search(
     r"ret = devm_apple_sleep_deep_veto\(dev, apple_cio_deep_vetoed\);",
     function(acio, "apple_cio_probe"),
 )
+
+# T6040 requires apple_sep for deep sleep.
+t6040_soc = re.search(
+    r"^static const struct apple_sleep_soc t6040_sleep_soc = \{(.*?)^\};",
+    sleep_t6040,
+    re.M | re.S,
+)
+assert t6040_soc and ".require_enclave = true," in t6040_soc[1], "t6040_sleep_soc"
 
 fixture = Path(__file__).with_suffix(".c").read_text()
 actual = structure(sleep, "apple_sleep_deep_veto") + "".join(functions.values())
