@@ -41,7 +41,8 @@ follows hotplug events needs no further support.
 A compositor's choice lasts as long as the compositor. The next DRM master
 starts from the default, whether the last one exited or only handed the
 device over. One that drops master for a VT switch gets its own choice back
-when it takes the device again.
+when it takes the device again, even if the sysfs file below was written
+while it was away.
 
 Whenever no DRM master owns the device (a text-only system, a switch to a
 text VT, a compositor that dropped master or exited), only the notch-free
