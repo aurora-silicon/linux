@@ -35,6 +35,10 @@ struct apple_dart_dcp {
 	DECLARE_BITMAP(window, DCP_DART_ENTRIES);
 	/* Number of contiguous slices (1..2) owned by a window starting at root. */
 	u8 window_slices[DCP_DART_ENTRIES];
+	/* SID0 arena slices reserved for deferred external copy surfaces. */
+	DECLARE_BITMAP(reserved, DCP_DART_ENTRIES);
+	/* Number of contiguous slices (1..2) reserved starting at root. */
+	u8 reserved_slices[DCP_DART_ENTRIES];
 	unsigned long retained; /* SID0 pages pinned after an uncertain unmap. */
 	u32 ttbr;
 	unsigned int sid;

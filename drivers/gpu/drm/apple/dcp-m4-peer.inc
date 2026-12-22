@@ -813,10 +813,10 @@ static int dcp_m4_peer_install_video(struct dcp_m4_runtime *r, struct dcp_m4_run
 	return 0;
 }
 
-/* Map primary's retained SID0 copy surfaces into peer's SID0 DART (zero extra RAM). */
-static int dcp_m4_peer_drm_buffers(struct dcp_m4_runtime *r, struct dcp_m4_runtime *peer_r)
+/* Reserve peer SID0 arena slices for primary's copy surfaces without mapping pages yet. */
+static int dcp_m4_peer_drm_reserve(struct dcp_m4_runtime *r, struct dcp_m4_runtime *peer_r)
 {
-	struct iomfb_m4 *dcp = r->dcp, *peer = peer_r->dcp;
+	struct iomfb_m4 *peer = peer_r->dcp;
 	int ret;
 
 	ret = dcp_m4_ext_scanout_ok(peer, "peer DRM buffers");
@@ -824,22 +824,65 @@ static int dcp_m4_peer_drm_buffers(struct dcp_m4_runtime *r, struct dcp_m4_runti
 		return ret;
 	for (unsigned int i = 0; i < 2; i++) {
 		u64 src_dva = r->ext_buf[i].dva;
+		size_t size = r->ext_buf[i].backing_size;
 		u64 peer_dva = 0;
 
-		if (!r->ext_buf_cpu[i] || !src_dva)
+		if (!src_dva || !size)
 			return -ENODEV;
-		if (r->ext_peer_buf_src[i] == src_dva && r->ext_peer_buf_dva[i])
+		if (r->ext_peer_buf_dva[i] && r->ext_peer_buf_size[i] == size &&
+		    (!r->ext_peer_buf_src[i] || r->ext_peer_buf_src[i] == src_dva))
 			continue;
-		ret = apple_dart_dcp_dispext_scanout_map_peer(&dcp->piodma->dev, src_dva,
-							      &peer->piodma->dev, &peer_dva);
+		peer_r->ext_peer_buf_ready = false;
+		if (r->ext_peer_buf_dva[i] && !r->ext_peer_buf_src[i]) {
+			apple_dart_dcp_dispext_scanout_unreserve(&peer->piodma->dev,
+								 r->ext_peer_buf_dva[i]);
+			r->ext_peer_buf_dva[i] = 0;
+			r->ext_peer_buf_size[i] = 0;
+		}
+		ret = apple_dart_dcp_dispext_scanout_reserve(&peer->piodma->dev, size, &peer_dva);
+		dev_dbg(peer->dev, "peer copy slot %u: %zu bytes in peer SID0 at %#llx: %d\n",
+			i, size, peer_dva, ret);
+		if (ret)
+			return ret;
+		r->ext_peer_buf_dva[i] = peer_dva;
+		r->ext_peer_buf_size[i] = size;
+		r->ext_peer_buf_src[i] = 0;
+	}
+	peer_r->ext_peer_buf_ready = true;
+	return 0;
+}
+
+/* Map primary's populated SID0 copy surfaces into peer's reserved SID0 slots (zero extra RAM). */
+static int dcp_m4_peer_drm_buffers(struct dcp_m4_runtime *r, struct dcp_m4_runtime *peer_r)
+{
+	struct iomfb_m4 *dcp = r->dcp, *peer = peer_r->dcp;
+	int ret;
+
+	if (r->ext_buf[0].dva && r->ext_buf[1].dva &&
+	    r->ext_peer_buf_dva[0] && r->ext_peer_buf_dva[1] &&
+	    r->ext_peer_buf_src[0] == r->ext_buf[0].dva &&
+	    r->ext_peer_buf_src[1] == r->ext_buf[1].dva)
+		return 0;
+	ret = dcp_m4_ext_scanout_ok(peer, "peer DRM copy buffers");
+	if (ret)
+		return ret;
+	for (unsigned int i = 0; i < 2; i++) {
+		u64 src_dva = r->ext_buf[i].dva;
+		u64 peer_dva = r->ext_peer_buf_dva[i];
+
+		if (!r->ext_buf_cpu[i] || !src_dva || !peer_dva)
+			return -ENODEV;
+		if (r->ext_peer_buf_src[i] == src_dva)
+			continue;
+		ret = apple_dart_dcp_dispext_scanout_map_peer_reserved(&dcp->piodma->dev, src_dva,
+								       &peer->piodma->dev,
+								       peer_dva);
 		dev_dbg(peer->dev, "peer copy surface %u: src %#llx -> peer SID0 %#llx: %d\n",
 			i, src_dva, peer_dva, ret);
 		if (ret)
 			return ret;
-		r->ext_peer_buf_dva[i] = peer_dva;
 		r->ext_peer_buf_src[i] = src_dva;
 	}
-	peer_r->ext_peer_buf_ready = true;
 	return 0;
 }
 
