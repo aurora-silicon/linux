@@ -1354,6 +1354,16 @@ static int macsmc_read_identity(struct apple_smc *smc, smc_key key,
 	return 0;
 }
 
+static bool macsmc_power_smc_quirk(const struct device_node *smc_np,
+				   const char *prop)
+{
+	if (!smc_np)
+		return false;
+
+	return of_property_read_bool(smc_np, prop) ||
+	       of_device_is_compatible(smc_np, "apple,t8140-smc");
+}
+
 static int macsmc_power_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1434,17 +1444,15 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		props[nprops++] = POWER_SUPPLY_PROP_MODEL_NAME;
 		props[nprops++] = POWER_SUPPLY_PROP_SERIAL_NUMBER;
 		/*
-		 * BMDT is the manufacture date as YYMMDD from 1992. On the
-		 * J700 it does not follow that layout (it decodes to 2082) and
-		 * macOS reports no manufacture date for the battery: leave the
-		 * date out there rather than report a wrong one.
-		 *
-		 * The J700 is matched by machine because the key does not tell
-		 * the layouts apart: it reads as six ASCII digits there too,
-		 * and its type, size and flags are the same as on a J516s and
-		 * a J714s.
+		 * BMDT is normally the manufacture date as YYMMDD from 1992.
+		 * Where the SMC does not follow that layout (described by
+		 * apple,no-battery-mfg-date on the SMC node, or legacy
+		 * apple,t8140-smc DTBs), leave the date out rather than report
+		 * a wrong one: the key reads as six ASCII digits with the same
+		 * type, size and flags as on standard machines.
 		 */
-		if (!of_machine_is_compatible("apple,j700")) {
+		if (!macsmc_power_smc_quirk(dev->parent->of_node,
+					    "apple,no-battery-mfg-date")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_MONTH;
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_DAY;
@@ -1501,7 +1509,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		}
 
 		power->b0rm_native = power->fw_ge_27 ||
-				     of_machine_is_compatible("apple,j700");
+				     macsmc_power_smc_quirk(dev->parent->of_node,
+							    "apple,b0rm-native");
 		/*
 		 * CURRENT_NOW reports B0AC as a signed 16-bit mA value, negative
 		 * while the battery discharges. Let its sign decide the

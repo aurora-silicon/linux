@@ -1092,6 +1092,8 @@
 			      <0x3 0x0de00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			apple,no-battery-mfg-date;
+			apple,b0rm-native;
 			status = "disabled";
 
 			smc_gpio: gpio {

@@ -2165,9 +2165,53 @@ static void macsmc_status_inhibit_reasons_test(struct kunit *test)
 			POWER_SUPPLY_STATUS_CHARGING);
 }
 
+static void macsmc_smc_quirk_test(struct kunit *test)
+{
+	struct device_node *node;
+	struct property *compat, *prop;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(NULL, "apple,b0rm-native"));
+
+	/* Standard SMC node without quirk properties */
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	compat = kunit_kzalloc(test, sizeof(*compat), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, node);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, compat);
+	compat->name = "compatible";
+	compat->value = "apple,t8132-smc\0apple,t8103-smc";
+	compat->length = sizeof("apple,t8132-smc\0apple,t8103-smc");
+	node->properties = compat;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	/* Explicit DT property enables only that quirk on any SMC */
+	prop = kunit_kzalloc(test, sizeof(*prop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, prop);
+	prop->name = "apple,no-battery-mfg-date";
+	prop->next = compat;
+	node->properties = prop;
+
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	prop->name = "apple,b0rm-native";
+	KUNIT_EXPECT_FALSE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+
+	/* Legacy T8140 SMC DTB without explicit properties still falls back */
+	node->properties = compat;
+	compat->value = "apple,t8140-smc\0apple,t8103-smc";
+	compat->length = sizeof("apple,t8140-smc\0apple,t8103-smc");
+
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,no-battery-mfg-date"));
+	KUNIT_EXPECT_TRUE(test, macsmc_power_smc_quirk(node, "apple,b0rm-native"));
+}
+
 static struct kunit_case macsmc_status_test_cases[] = {
 	KUNIT_CASE(macsmc_status_no_charger_test),
 	KUNIT_CASE(macsmc_status_inhibit_reasons_test),
+	KUNIT_CASE(macsmc_smc_quirk_test),
 	{}
 };
 
