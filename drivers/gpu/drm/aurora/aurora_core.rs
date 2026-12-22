@@ -12222,6 +12222,21 @@ mod tests {
         assert_eq!(m5_submission_effort(true, &e), 0);
     }
 
+    /// The A18 Pro runs the M5 firmware protocol from 27.2 on, but its GPU stalls at effort 0.
+    #[test]
+    fn test_demand_effort_chips() {
+        let base = ok!(chip::lookup_by_id(0x8140));
+        for ver in [[26, 6, 2], [27, 2, 0]] {
+            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+        }
+        for id in [0x6050, 0x8142] {
+            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
+        for id in [0x6040, 0x6041, 0x8132] {
+            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
+    }
+
     #[test]
     fn test_m5_exported_out_fence_waiter_tracking() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};

@@ -10366,7 +10366,7 @@ impl Firmware {
                         } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.is_m5_family());
+                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
         }
@@ -10472,7 +10472,7 @@ impl Firmware {
     }
 
     fn m5_desired_effort(&self) -> (u32, u64) {
-        if !self.spec.is_m5_family() {
+        if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
