@@ -42,6 +42,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
+#include "iomfb-dfb.h"
 #include "iomfb_h17p.h"
 #include "iomfb_internal.h"
 #include "iomfb_v27.h"
@@ -3408,6 +3409,26 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
 }
 
+/*
+ * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
+ * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
+ */
+static void v27_dfb_register_reply_test(struct kunit *test)
+{
+	static const u8 ok_clean[4] = { 0x01, 0x00, 0x00, 0x00 };
+	static const u8 ok_dirty_pad[4] = { 0x01, 0xaa, 0xaa, 0xaa };
+	static const u8 fail_clean[4] = { 0x00, 0x00, 0x00, 0x00 };
+	static const u8 fail_dirty_pad[4] = { 0x00, 0xaa, 0xaa, 0xaa };
+	static const u8 fail_bit1_only[4] = { 0x02, 0x00, 0x00, 0x00 };
+
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(NULL));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_clean));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_dirty_pad));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_clean));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_dirty_pad));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_bit1_only));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -3457,6 +3478,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
 	KUNIT_CASE(v27_overlay_over_xrgb_test),
+	KUNIT_CASE(v27_dfb_register_reply_test),
 	{}
 };
 
