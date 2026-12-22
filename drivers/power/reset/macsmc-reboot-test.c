@@ -474,7 +474,7 @@ KUNIT_ARRAY_PARAM_DESC(macsmc_mess, macsmc_mess_cases, name);
 
 struct macsmc_shutdown_test {
 	struct device_node *root;
-	bool want_smc_first;
+	int want_priority;
 	struct apple_smc smc;
 	struct device_node node;
 	const struct macsmc_mess_case *mess_case;
@@ -587,10 +587,14 @@ static int macsmc_test_register_handler(struct device *dev, enum sys_off_mode mo
 
 	KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(expected));
 	KUNIT_EXPECT_EQ(test, mode, expected[i].mode);
-	if (mode == SYS_OFF_MODE_RESTART && ctx->want_smc_first)
-		KUNIT_EXPECT_EQ(test, priority, SYS_OFF_PRIO_HIGH);
-	else
+	if (mode == SYS_OFF_MODE_RESTART) {
+		KUNIT_EXPECT_EQ(test, priority, ctx->want_priority);
+		/* The wait for an accepted restart follows the same decision. */
+		KUNIT_EXPECT_EQ(test, reboot->smc_restart_first,
+				ctx->want_priority > MACSMC_WATCHDOG_PRIO);
+	} else {
 		KUNIT_EXPECT_EQ(test, priority, expected[i].priority);
+	}
 	KUNIT_EXPECT_PTR_EQ(test, callback, expected[i].callback);
 	KUNIT_EXPECT_PTR_EQ(test, data, reboot);
 	return i == ctx->fail_handler ? -ENOMEM : 0;
@@ -730,24 +734,36 @@ static void macsmc_reboot_test_probe(struct kunit *test)
 struct macsmc_restart_order_case {
 	const char *name;
 	const char *compatible;
-	bool smc_first;
+	int want;
+	bool has_priority;
+	u32 priority;
 };
 
 static const struct macsmc_restart_order_case macsmc_restart_order_cases[] = {
-	{ "j614s", "apple,j614s", true },
-	{ "j616s", "apple,j616s", true },
-	{ "j714s", "apple,j714s", true },
-	{ "j716s", "apple,j716s", true },
-	{ "k114s", "apple,k114s", true },
-	{ "k116s", "apple,k116s", true },
-	{ "j773s", "apple,j773s", false },
-	{ "j873s", "apple,j873s", false },
-	{ "j614c", "apple,j614c", false },
-	{ "j616c", "apple,j616c", false },
-	{ "j714c", "apple,j714c", false },
-	{ "k114c", "apple,k114c", false },
-	{ "j775d", "apple,j775d", false },
-	{ "j473", "apple,j473", false },
+	{ "j614s", "apple,j614s", SYS_OFF_PRIO_HIGH },
+	{ "j616s", "apple,j616s", SYS_OFF_PRIO_HIGH },
+	{ "j714s", "apple,j714s", SYS_OFF_PRIO_HIGH },
+	{ "j716s", "apple,j716s", SYS_OFF_PRIO_HIGH },
+	{ "k114s", "apple,k114s", SYS_OFF_PRIO_HIGH },
+	{ "k116s", "apple,k116s", SYS_OFF_PRIO_HIGH },
+	{ "j773s", "apple,j773s", SYS_OFF_PRIO_DEFAULT },
+	{ "j873s", "apple,j873s", SYS_OFF_PRIO_DEFAULT },
+	{ "j614c", "apple,j614c", SYS_OFF_PRIO_DEFAULT },
+	{ "j616c", "apple,j616c", SYS_OFF_PRIO_DEFAULT },
+	{ "j714c", "apple,j714c", SYS_OFF_PRIO_DEFAULT },
+	{ "k114c", "apple,k114c", SYS_OFF_PRIO_DEFAULT },
+	{ "j775d", "apple,j775d", SYS_OFF_PRIO_DEFAULT },
+	{ "j473", "apple,j473", SYS_OFF_PRIO_DEFAULT },
+	/* The property decides alone, whatever the machine. */
+	{ "property", "apple,j473", SYS_OFF_PRIO_HIGH, true, SYS_OFF_PRIO_HIGH },
+	{ "property_on_listed", "apple,k114s", SYS_OFF_PRIO_HIGH, true, SYS_OFF_PRIO_HIGH },
+	{ "property_lowers", "apple,k114s", 0, true, 0 },
+	{ "property_below_watchdog", "apple,k114s", 127, true, 127 },
+	{ "property_above_watchdog", "apple,j473", 130, true, 130 },
+	{ "property_max", "apple,j473", 255, true, 255 },
+	/* Out of range: as without it. */
+	{ "invalid", "apple,j473", SYS_OFF_PRIO_DEFAULT, true, 256 },
+	{ "invalid_on_listed", "apple,k114s", SYS_OFF_PRIO_HIGH, true, 256 },
 };
 
 KUNIT_ARRAY_PARAM_DESC(macsmc_restart_order, macsmc_restart_order_cases, name);
@@ -766,7 +782,19 @@ static void macsmc_reboot_test_restart_order(struct kunit *test)
 	compat->length = strlen(param->compatible) + 1;
 	node->properties = compat;
 	ctx->root = node;
-	ctx->want_smc_first = param->smc_first;
+	ctx->want_priority = param->want;
+	if (param->has_priority) {
+		struct property *prio = kunit_kzalloc(test, sizeof(*prio), GFP_KERNEL);
+		__be32 *val = kunit_kzalloc(test, sizeof(*val), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, prio);
+		KUNIT_ASSERT_NOT_NULL(test, val);
+		*val = cpu_to_be32(param->priority);
+		prio->name = "priority";
+		prio->value = val;
+		prio->length = sizeof(*val);
+		ctx->node.properties = prio;
+	}
 
 	KUNIT_EXPECT_EQ(test, macsmc_shutdown_probe(test, ctx), 0);
 	KUNIT_EXPECT_EQ(test, ctx->handlers, 4);
