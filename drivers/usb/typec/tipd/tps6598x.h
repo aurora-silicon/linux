@@ -463,7 +463,7 @@ struct tps6598x {
 
 	int wakeup;
 	bool irq_wake_armed;
-	/* INT_MASK1 lets only a cable coming or going through, see cd321x_sleep_mask() */
+	/* INT_MASK1 lets only the wake events through, see cd321x_sleep_mask() */
 	bool sleep_masked;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
