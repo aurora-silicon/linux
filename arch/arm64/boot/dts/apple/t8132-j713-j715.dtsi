@@ -10,6 +10,7 @@
  */
 
 #include "t8132-laptop.dtsi"
+#include "t8132-dp855.dtsi"
 #include "t8132-managed-radio.dtsi"
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>

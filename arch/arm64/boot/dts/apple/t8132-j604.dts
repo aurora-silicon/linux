@@ -13,6 +13,7 @@
 
 #include "t8132.dtsi"
 #include "t8132-laptop.dtsi"
+#include "t8132-dp855.dtsi"
 #include "t8132-managed-radio.dtsi"
 #include "t8132-atc23.dtsi"
 #include "t8132-hdmi-pcon.dtsi"
