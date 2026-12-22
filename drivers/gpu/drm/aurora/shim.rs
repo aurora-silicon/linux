@@ -828,12 +828,12 @@ pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
     opts: MemOpts,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
-    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    let mut pages = KVVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
@@ -866,7 +866,7 @@ pub(crate) fn mem_alloc(
 pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteBack,
         max_order: 0,
@@ -878,7 +878,7 @@ pub(crate) fn fw_alloc(
 pub(crate) fn fw_alloc_wc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteCombined,
         max_order: 0,
@@ -891,7 +891,7 @@ pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
 
 pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     cpu: *mut u8,
 }
 
