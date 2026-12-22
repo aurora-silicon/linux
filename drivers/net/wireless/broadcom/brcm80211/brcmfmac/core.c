@@ -1431,11 +1431,15 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
  * drains the work, so a racing armer is either drained or skips it.
  * The reset runs on a freezable workqueue so that it never overlaps a system
  * sleep transition: one armed while devices suspend runs after the resume.
+ * A bus whose reset only starts an asynchronous firmware load and setup marks
+ * that time with brcmf_bus_setup_begin() and brcmf_bus_setup_end(): a second
+ * reset would tear down what the setup is still building.
  */
 void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
-	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func &&
+	    !bus_if->removing && !bus_if->setup_running)
 		queue_work(system_freezable_wq, &bus_if->drvr->bus_reset);
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
@@ -1464,6 +1468,23 @@ void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
 {
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = false;
+	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+void brcmf_bus_setup_begin(struct brcmf_bus *bus_if)
+{
+	mutex_lock(&bus_if->bus_reset_lock);
+	bus_if->setup_running = true;
+	/* The reset that is starting also covers one armed since it was queued. */
+	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
+		cancel_work(&bus_if->drvr->bus_reset);
+	mutex_unlock(&bus_if->bus_reset_lock);
+}
+
+void brcmf_bus_setup_end(struct brcmf_bus *bus_if)
+{
+	mutex_lock(&bus_if->bus_reset_lock);
+	bus_if->setup_running = false;
 	mutex_unlock(&bus_if->bus_reset_lock);
 }
 
@@ -2169,6 +2190,7 @@ struct brcmf_test_reset {
 	struct brcmf_bus bus;
 	struct completion started;
 	bool got_lock;
+	int runs;
 };
 
 static struct brcmf_test_reset *brcmf_test_reset_init(struct kunit *test,
@@ -2219,8 +2241,50 @@ static void brcmf_bus_cancel_reset_drops_lock_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, work_pending(&ctx->drvr.bus_reset));
 }
 
+/* Runs into a second reset request before it marks the setup as running. */
+static void brcmf_test_reset_begins_setup(struct work_struct *work)
+{
+	struct brcmf_test_reset *ctx =
+		container_of(work, struct brcmf_test_reset, drvr.bus_reset);
+
+	/* The limit ends the test when the requests do queue the work. */
+	if (++ctx->runs < 5) {
+		brcmf_bus_schedule_reset(&ctx->bus);
+		brcmf_bus_setup_begin(&ctx->bus);
+		brcmf_bus_schedule_reset(&ctx->bus);
+	}
+	complete(&ctx->started);
+}
+
+static void brcmf_bus_reset_waits_for_setup_test(struct kunit *test)
+{
+	struct brcmf_test_reset *ctx =
+		brcmf_test_reset_init(test, brcmf_test_reset_begins_setup);
+
+	/* One reset runs; requests until its setup has ended queue nothing. */
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	msleep(100);
+	flush_work(&ctx->drvr.bus_reset);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 1);
+	brcmf_bus_schedule_reset(&ctx->bus);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 1);
+
+	/* A crash after the setup resets the bus again. */
+	brcmf_bus_setup_end(&ctx->bus);
+	reinit_completion(&ctx->started);
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	flush_work(&ctx->drvr.bus_reset);
+	KUNIT_EXPECT_EQ(test, ctx->runs, 2);
+
+	brcmf_bus_cancel_reset_work(&ctx->bus);
+}
+
 static struct kunit_case brcmf_bus_reset_cases[] = {
 	KUNIT_CASE(brcmf_bus_cancel_reset_drops_lock_test),
+	KUNIT_CASE(brcmf_bus_reset_waits_for_setup_test),
 	{}
 };
 
