@@ -463,6 +463,8 @@ struct tps6598x {
 
 	int wakeup;
 	bool irq_wake_armed;
+	/* INT_MASK1 lets only a cable coming or going through, see cd321x_sleep_mask() */
+	bool sleep_masked;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */
@@ -683,6 +685,8 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+bool cd321x_sleep_mask(struct tps6598x *tps);
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
 /* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
 #define CD321X_WAKE_EVENT_LEN	13
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
