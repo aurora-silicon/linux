@@ -2501,7 +2501,232 @@ static struct kunit_suite atcphy_mux_test_suite = {
 
 kunit_test_suite(atcphy_mux_test_suite);
 
+/* A Type-C port whose host runs, with its lanes in @mode and the PIPE on the dummy backend. */
+static struct phy *atcphy_test_usb_sleep_port(struct kunit *test, struct apple_atcphy *atcphy,
+					      enum atcphy_mode mode)
+{
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->ops = &apple_atc_usb2_phy_ops;
+	phy_set_drvdata(phy, atcphy);
+	atcphy->phys.usb2 = phy;
+	atcphy->phys.usb3 = phy;
+	atcphy->pd_was_off = false;
+	atcphy->ss_tunables = true;
+	atcphy->mode = mode;
+	atcphy->typec_mode = mode;
+	atcphy->host_active = true;
+	atcphy->dwc3_running = true;
+	writel(PIPEHANDLER_AON_GEN_DWC3_RESET_N, atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN);
+	writel(USB2PHY_USBCTL_RUN, atcphy->regs.usb2phy + USB2PHY_USBCTL);
+
+	return phy;
+}
+
+static bool atcphy_test_core_in_reset(struct apple_atcphy *atcphy)
+{
+	u32 aon = readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN);
+
+	return !(aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) &&
+	       (aon & PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+}
+
+/* CHECK's answer. The query for it, asked first, has to give the same one. */
+static int atcphy_test_usb_sleep_ask(struct kunit *test, struct phy *phy)
+{
+	bool can_sleep = apple_atcphy_usb_can_sleep(phy);
+	int ret = apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_CHECK);
+
+	KUNIT_EXPECT_EQ(test, can_sleep, !ret);
+	return ret;
+}
+
+/* Only a running Type-C host on USB or DisplayPort lanes is kept, and asking changes nothing. */
+static void atcphy_test_usb_sleep_check(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8132_pd_off(test, APPLE_ATCPHY_MODE_OFF);
+	struct phy *phy = atcphy_test_usb_sleep_port(test, atcphy, APPLE_ATCPHY_MODE_USB3);
+	static const enum atcphy_mode kept[] = {
+		APPLE_ATCPHY_MODE_USB2, APPLE_ATCPHY_MODE_USB3, APPLE_ATCPHY_MODE_USB3_DP,
+		APPLE_ATCPHY_MODE_DP,
+	};
+	static const enum atcphy_mode stopped[] = {
+		APPLE_ATCPHY_MODE_OFF, APPLE_ATCPHY_MODE_TBT, APPLE_ATCPHY_MODE_USB4,
+	};
+	bool *const misses[] = {
+		&atcphy->fixed_usb2, &atcphy->fixed_usb3, &atcphy->fixed_ss, &atcphy->cio_only,
+		&atcphy->dp_only, &atcphy->usb2_device, &atcphy->mode_dirty,
+		&atcphy->cio_sleep.prepared, &atcphy->pipe_pending, &atcphy->t8103_dummy_pending,
+		&atcphy->usb_off_pending, &atcphy->t8132_failed, &atcphy->pd_was_off,
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(kept); i++) {
+		atcphy->mode = kept[i];
+		atcphy->typec_mode = kept[i];
+		KUNIT_EXPECT_EQ_MSG(test, atcphy_test_usb_sleep_ask(test, phy), 0, "mode %d",
+				    kept[i]);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(stopped); i++) {
+		atcphy->mode = stopped[i];
+		KUNIT_EXPECT_EQ_MSG(test, atcphy_test_usb_sleep_ask(test, phy), -EBUSY, "mode %d",
+				    stopped[i]);
+		atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+		atcphy->typec_mode = stopped[i];
+		KUNIT_EXPECT_EQ_MSG(test, atcphy_test_usb_sleep_ask(test, phy), -EBUSY, "mux %d",
+				    stopped[i]);
+	}
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(misses); i++) {
+		*misses[i] = true;
+		KUNIT_EXPECT_EQ_MSG(test, atcphy_test_usb_sleep_ask(test, phy), -EBUSY, "miss %u",
+				    i);
+		*misses[i] = false;
+	}
+	atcphy->dwc3_running = false;
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb_sleep_ask(test, phy), -EBUSY);
+	atcphy->dwc3_running = true;
+
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb_sleep_ask(test, phy), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_TRUE(test, atcphy->host_active);
+	/* No sleep was entered, so there is nothing to bring back. */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), 0);
+	/* Another driver's PHY */
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb_sleep_ask(test, NULL), -EOPNOTSUPP);
+}
+
+/* The controller goes into reset for the sleep and comes back in the mode the mux asks for. */
+static void atcphy_test_usb_sleep_cycle(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8132_pd_off(test, APPLE_ATCPHY_MODE_OFF);
+	struct phy *phy = atcphy_test_usb_sleep_port(test, atcphy, APPLE_ATCPHY_MODE_USB3);
+	struct atcphy_test_configure config = {};
+
+	test->priv = &config;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
+
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_CHECK), 0);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_ENTER), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_FALSE(test, atcphy->dwc3_running);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_TRUE(test, readl(atcphy->regs.usb2phy + USB2PHY_CTL) & USB2PHY_CTL_SIDDQ);
+	/* Not twice, and nothing to keep while it is in reset */
+	KUNIT_EXPECT_EQ(test, atcphy_test_usb_sleep_ask(test, phy), -EBUSY);
+
+	/* The power domain went off, and the resume set the baseline up again. */
+	writel(0, atcphy->regs.usb2phy + USB2PHY_SIG);
+	atcphy->pd_was_off = true;
+	scoped_guard(mutex, &atcphy->lock)
+		KUNIT_ASSERT_EQ(test, atcphy_restore_after_pd_off(atcphy), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_core_in_reset(atcphy));
+	config.lane_requests = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT),
+			APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_TRUE(test, atcphy->dwc3_running);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOST_T8132,
+			USB2PHY_SIG_HOST_T8132);
+
+	/* Taken once: a later sleep given up before it entered changes nothing. */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), 0);
+	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
+	/* A dark wake sleeps again without another prepare. */
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_CHECK), 0);
+}
+
+/* USB2 runs again when a DisplayPort link kept its mode, and the role goes in after it. */
+static void atcphy_test_usb_sleep_dp_mode(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t6030_pd_off(test, APPLE_ATCPHY_MODE_OFF,
+								     false);
+	struct phy *phy = atcphy_test_usb_sleep_port(test, atcphy, APPLE_ATCPHY_MODE_DP);
+	struct atcphy_test_configure config = {};
+	void *core = kunit_kzalloc(test, max(ATCPHY_EVT_USB2_CTL, ATCPHY_MISC) + 4, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	atcphy->regs.core = (__force void __iomem *)core;
+	test->priv = &config;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
+
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_CHECK), 0);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_ENTER), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT),
+			APPLE_ATCPHY_SLEEP_RESET);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, config.calls, 0U);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.usb2phy + USB2PHY_USBCTL), USB2PHY_USBCTL_RUN);
+	KUNIT_EXPECT_EQ(test, readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOST,
+			USB2PHY_SIG_HOST);
+}
+
+/* A PHY that does not come back says whether the controller may be touched. */
+static void atcphy_test_usb_sleep_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t6030_pd_off(test, APPLE_ATCPHY_MODE_OFF,
+								     false);
+	struct phy *phy = atcphy_test_usb_sleep_port(test, atcphy, APPLE_ATCPHY_MODE_USB3);
+	struct atcphy_test_configure config = {};
+
+	test->priv = &config;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_ENTER), 0);
+
+	/* The PIPE can't be parked again after the power loss: the reset stays, for a retry. */
+	atcphy->pd_was_off = true;
+	writel(PIPEHANDLER_LOCK_EN, atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_core_in_reset(atcphy));
+
+	/* The lanes don't: out of reset, with an error that stays until the next sleep. */
+	writel(0, atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK);
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_timeout);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), -EIO);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), -EIO);
+
+	/* A PIPE that isn't handed back refuses the sleep with the controller out of reset. */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	writel(PIPEHANDLER_LOCK_EN, atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK);
+	KUNIT_EXPECT_NE(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_ENTER), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), -EIO);
+}
+
+/* A PHY that can't be powered to go down leaves the controller running, but xHCI was reset. */
+static void atcphy_test_usb_sleep_rpm_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8132_pd_off(test, APPLE_ATCPHY_MODE_OFF);
+	struct phy *phy = atcphy_test_usb_sleep_port(test, atcphy, APPLE_ATCPHY_MODE_USB3);
+
+	/* Runtime PM is disabled for the test's device. */
+	atcphy->idle_rpm = true;
+	KUNIT_ASSERT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_CHECK), 0);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_ENTER), -EACCES);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_core_in_reset(atcphy));
+	/* Unlike CHECK, the query doesn't take the error away. */
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_usb_can_sleep(phy));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_usb_sleep(phy, APPLE_ATCPHY_USB_SLEEP_RESULT), -EIO);
+}
+
 static struct kunit_case atcphy_t8132_pm_test_cases[] = {
+	KUNIT_CASE(atcphy_test_usb_sleep_check),
+	KUNIT_CASE(atcphy_test_usb_sleep_cycle),
+	KUNIT_CASE(atcphy_test_usb_sleep_dp_mode),
+	KUNIT_CASE(atcphy_test_usb_sleep_fail),
+	KUNIT_CASE(atcphy_test_usb_sleep_rpm_fail),
 	KUNIT_CASE(atcphy_test_t8132_rpm_busy),
 	KUNIT_CASE(atcphy_test_t8132_rpm_hold),
 	KUNIT_CASE(atcphy_test_t8132_restore_idle),
