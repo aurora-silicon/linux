@@ -4096,15 +4096,16 @@ impl Vm {
         }
     }
 
-    pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+    pub(crate) fn take_classic_render_timestamps_trylock(
+        &self,
+        into: &mut crate::fence::TsDropList,
+    ) {
         if !self.has_classic_render_ts.load(Ordering::Acquire) {
             return;
         }
         let Some(pipe) = self.classic_render_pipe.try_lock() else { return };
-        let Some(st) = pipe.as_ref() else { return };
-        if st.stamp_slot.drain_retired_timestamps_nowait() {
-            /* A KICK may have cleared this while the mappings were off the list. */
-            self.has_classic_render_ts.store(true, Ordering::Release);
+        if let Some(st) = pipe.as_ref() {
+            st.stamp_slot.take_retired_timestamps(into);
         }
     }
 

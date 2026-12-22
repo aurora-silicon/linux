@@ -8472,20 +8472,20 @@ impl Queue {
             Ordering::Release,
         );
     }
-    /// Non-blocking drain of retired timestamp vmap nodes so idle timestamp BOs
-    /// drop their SG/vmap pins before idle VM page reclaim inspects them.
-    pub(crate) fn drain_retired_timestamps_trylock(&self) {
-        self.stamp_slot.drain_retired_timestamps_nowait();
-        self.render_stamp_slot.drain_retired_timestamps_nowait();
+    /// Moves this queue's retired timestamp mappings to `into` for memory reclaim, which cannot
+    /// free them itself. Until they are freed, they pin the pages of their objects.
+    pub(crate) fn take_retired_timestamps_trylock(&self, into: &mut fence::TsDropList) {
+        self.stamp_slot.take_retired_timestamps(into);
+        self.render_stamp_slot.take_retired_timestamps(into);
         if !self.has_sibling_stamps.load(Ordering::Acquire) {
             return;
         }
         let Some(g) = self.inner.try_lock() else { return };
         for sib in g.sksm_siblings.iter() {
-            sib.slot.drain_retired_timestamps_nowait();
+            sib.slot.take_retired_timestamps(into);
         }
         if let Some(sib) = g.render_sibling.as_ref() {
-            sib.slot.drain_retired_timestamps_nowait();
+            sib.slot.take_retired_timestamps(into);
         }
     }
 
