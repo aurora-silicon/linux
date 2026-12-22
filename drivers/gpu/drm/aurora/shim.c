@@ -6269,7 +6269,11 @@ int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved)
 
 int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu)
 {
-	return apple_rtkit_sleep_return(rtk, cpu);
+	/*
+	 * Only reached with the wake proven by the resume counter. pm_resume_via_firmware() may
+	 * be clear by now: a failed sleep after a dark wake resets it.
+	 */
+	return apple_rtkit_slept_return(rtk, cpu);
 }
 
 int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu)
