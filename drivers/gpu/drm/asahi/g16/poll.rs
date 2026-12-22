@@ -130,16 +130,17 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
-    /// memory/fabric floor expires cleanly after all flights drain.
+    /// Finish reporting the drain, then let utilization and cooling decay on their own cadences.
     fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
         if firmware.recovery.failed().is_some() {
             return;
         }
-        let delay_ns = if firmware.power.clpc_holding() {
+        let delay_ns = if firmware.power.needs_drain_poll() {
             super::power::policy::CLPC_IDLE_HOLD_NS
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
+        } else if firmware.power.backstop_releasing() {
+            super::power::policy::ZONE_RELEASE_NS
         } else {
             let ms = firmware.power.startup_poll_ms();
             if ms == 0 {
@@ -1047,7 +1048,19 @@ impl Firmware {
         while let Ok(Some((index, receipt))) = ret {
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
+            if let Some(error) = self.recovery.failed() {
+                return Err(error);
+            }
             retired_any = true;
+            if self.engine.flights.is_empty() {
+                break;
+            }
+            // Re-check recovery before retiring further flights so a recovery
+            // entered mid-loop runs Phase 1 before another receipt is consumed.
+            if self.recovery.receipt_fault || self.recovery_pending()? {
+                self.check_hangs(done)?;
+                break;
+            }
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();
@@ -1666,9 +1679,11 @@ impl Firmware {
     /// immediately when a base or PB allocator slot has been permanently quarantined.
     pub(crate) fn sync_quarantine_hints(&self) {
         if let Some(shared) = &self.engine.shared {
-            shared
-                .base_compute_quarantined
-                .store(self.slots.base_compute_quarantined(), Ordering::Release);
+            shared.base_compute_quarantined.store(
+                self.slots.base_compute_quarantined()
+                    || (self.slots.abandoned_compute_pipes() & !1u32) != 0,
+                Ordering::Release,
+            );
             shared
                 .quarantined_compute_mask
                 .store(self.slots.quarantined_compute_mask(), Ordering::Release);
@@ -1729,8 +1744,22 @@ impl Firmware {
             }
         }
         if receipt.owner_retired() {
-            let releases = (self.slots.stats.pass_releases, self.pools.stats.released);
+            let releases = (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
+                self.pools.stats.released,
+            );
             if let Err(error) = self.slots.retire(&mut f.claims) {
+                dev_err!(
+                    self.graph.dev.as_ref(),
+                    "G16: retirement slot-ledger failure ({:?}, computes={}, renders={}, pipe={}, pair={})\n",
+                    error,
+                    f.computes,
+                    f.renders,
+                    f.compute_pipe,
+                    f.render_pair
+                );
                 self.slots.quarantine(&mut f.claims);
                 self.sync_quarantine_hints();
                 self.retain(&f.job);
@@ -1783,6 +1812,14 @@ impl Firmware {
                     )
                 });
                 if let Err(error) = committed {
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement PB-ledger failure ({:?}, pb_slot={}, renders={}, pair={})\n",
+                        error,
+                        f.pb_slot,
+                        f.renders,
+                        f.render_pair
+                    );
                     self.retain(&f.job);
                     complete(done, &f.job, Err(error));
                     for j2 in f.group.iter() {
@@ -1794,26 +1831,14 @@ impl Firmware {
                     return;
                 }
             }
-            let retired_ok = (|| -> Result {
-                f.job.note_full_retirement(f.first as u32, f.count as u32)?;
-                for j2 in f.group.iter() {
-                    j2.note_full_retirement(0, j2.progress.count())?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = retired_ok {
-                self.retain(&f.job);
-                complete(done, &f.job, Err(error));
-                for j2 in f.group.iter() {
-                    self.retain(j2);
-                    complete(done, j2, Err(error));
-                }
-                self.fail_stop(error, done);
-                core::mem::forget(f);
-                return;
-            }
-            if (self.slots.stats.pass_releases, self.pools.stats.released) != releases {
-                // Pass or allocator slots a passed abort left came back.
+            if (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
+                self.pools.stats.released,
+            ) != releases
+            {
+                // Compute units, compute UMA slots, pass slots or allocator slots came back.
                 self.sync_quarantine_hints();
             }
             if result.is_err() {
@@ -1832,11 +1857,37 @@ impl Firmware {
             }
             self.slots.abandon(&mut f.claims);
             self.sync_quarantine_hints();
+            // The queues and stages passed these commands. Slots and pools hold their
+            // private backing and VM bindings. Retaining the jobs as well would pin all
+            // user mappings through VmJobGuard, even after the client closes.
+            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+        }
+        let retired_ok = (|| -> Result {
+            f.job
+                .note_retirement(f.first as u32, f.count as u32, receipt)?;
+            for j2 in f.group.iter() {
+                j2.note_retirement(0, j2.progress.count(), receipt)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = retired_ok {
+            dev_err!(
+                self.graph.dev.as_ref(),
+                "G16: retirement receipt-accounting failure ({:?}, first={}, count={}, group={})\n",
+                error,
+                f.first,
+                f.count,
+                f.group.len()
+            );
             self.retain(&f.job);
+            complete(done, &f.job, Err(error));
             for j2 in f.group.iter() {
                 self.retain(j2);
+                complete(done, j2, Err(error));
             }
-            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+            self.fail_stop(error, done);
+            core::mem::forget(f);
+            return;
         }
         if self.slots.compute_exhausted() {
             self.mark_class_unavailable(super::command::COMPUTE, EIO);
@@ -1846,6 +1897,13 @@ impl Firmware {
         }
         if result.is_ok() {
             if let Err(error) = self.publish_timestamps(&f, &timestamp_claims) {
+                dev_err!(
+                    self.graph.dev.as_ref(),
+                    "G16: retirement timestamp-publish failure ({:?}, computes={}, renders={})\n",
+                    error,
+                    f.computes,
+                    f.renders
+                );
                 self.retain(&f.job);
                 complete(done, &f.job, Err(error));
                 for j2 in f.group.iter() {
@@ -1860,6 +1918,34 @@ impl Firmware {
             // receipt and owner-ledger retirement succeeded. No callbacks or allocations.
             for index in f.first..f.first + f.count {
                 if let Err(error) = f.job.command_retired(index as u32) {
+                    let (engine, seq) = f
+                        .job
+                        .command_order(index as u32)
+                        .map_or((usize::MAX, 0), |o| (o.engine, o.sequence));
+                    let completed = f
+                        .job
+                        .queue
+                        .completed
+                        .get(engine)
+                        .map_or(0, |v| v.load(Ordering::Acquire));
+                    let published = f
+                        .job
+                        .queue
+                        .published
+                        .get(engine)
+                        .map_or(0, |v| v.load(Ordering::Acquire));
+                    let ooo = f.job.queue.compute_ooo.load(Ordering::Acquire);
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement command-ordinal failure ({:?}, engine={}, seq={}, completed={}, published={}, compute_ooo={:#x}, pipe={})\n",
+                        error,
+                        engine,
+                        seq,
+                        completed,
+                        published,
+                        ooo,
+                        f.compute_pipe
+                    );
                     self.retain(&f.job);
                     complete(done, &f.job, Err(error));
                     for j2 in f.group.iter() {
@@ -1874,6 +1960,31 @@ impl Firmware {
             for j2 in f.group.iter() {
                 for index in 0..j2.progress.count() {
                     if let Err(error) = j2.command_retired(index) {
+                        let (engine, seq) = j2
+                            .command_order(index)
+                            .map_or((usize::MAX, 0), |o| (o.engine, o.sequence));
+                        let completed = j2
+                            .queue
+                            .completed
+                            .get(engine)
+                            .map_or(0, |v| v.load(Ordering::Acquire));
+                        let published = j2
+                            .queue
+                            .published
+                            .get(engine)
+                            .map_or(0, |v| v.load(Ordering::Acquire));
+                        let ooo = j2.queue.compute_ooo.load(Ordering::Acquire);
+                        dev_err!(
+                            self.graph.dev.as_ref(),
+                            "G16: retirement horizon command-ordinal failure ({:?}, engine={}, seq={}, completed={}, published={}, compute_ooo={:#x}, pipe={})\n",
+                            error,
+                            engine,
+                            seq,
+                            completed,
+                            published,
+                            ooo,
+                            f.compute_pipe
+                        );
                         self.retain(&f.job);
                         complete(done, &f.job, Err(error));
                         for j3 in f.group.iter() {
@@ -1948,16 +2059,18 @@ impl Firmware {
                 p.count.store(p.sent(), Ordering::Relaxed);
                 job.resources.discard_unpublished_renders();
             }
-            if receipt.owner_retired()
-                && self.engine.flights.iter().all(|other| {
-                    !Arc::ptr_eq(&other.job, &job)
-                        && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
-                })
-            {
-                // This terminal error has no future publication, no other flight, and
-                // exact Full receipts for every published command. Preserve the sticky
-                // VM error without retaining mappings that the GPU can no longer access.
+            if self.engine.flights.iter().all(|other| {
+                !Arc::ptr_eq(&other.job, &job)
+                    && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
+            }) {
                 if let Err(proof_error) = job.mark_terminal_retired() {
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement terminal-proof failure ({:?}, sent={}, next={})\n",
+                        proof_error,
+                        job.progress.sent(),
+                        job.progress.next()
+                    );
                     self.retain(&job);
                     complete(done, &job, Err(proof_error));
                     for j2 in f.group.iter() {
@@ -1988,13 +2101,18 @@ impl Firmware {
             p2.next.store(p2.count(), Ordering::Relaxed);
             match result {
                 Err(error) => {
-                    if receipt.owner_retired()
-                        && self.engine.flights.iter().all(|other| {
-                            !Arc::ptr_eq(&other.job, j2)
-                                && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
-                        })
-                    {
+                    if self.engine.flights.iter().all(|other| {
+                        !Arc::ptr_eq(&other.job, j2)
+                            && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
+                    }) {
                         if let Err(proof_error) = j2.mark_terminal_retired() {
+                            dev_err!(
+                                self.graph.dev.as_ref(),
+                                "G16: retirement horizon terminal-proof failure ({:?}, sent={}, next={})\n",
+                                proof_error,
+                                j2.progress.sent(),
+                                j2.progress.next()
+                            );
                             self.retain(j2);
                             complete(done, j2, Err(proof_error));
                             self.fail_stop(proof_error, done);
@@ -2501,16 +2619,20 @@ impl StatsSnapshot {
         )?;
         writeln!(
             f,
-            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {}",
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {} releases {}",
             slots.uma_rebuilds,
             slots.uma_invalidations,
             s.uma_idle_invalidations,
-            slots.uma_reseeds
+            slots.uma_reseeds,
+            slots.compute_uma_releases
         )?;
         writeln!(
             f,
-            "recovery_receipts: affected_full {} aborted {} pass_releases {}",
-            self.affected_full_receipts, self.aborted_receipts, slots.pass_releases
+            "recovery_receipts: affected_full {} aborted {} pass_releases {} compute_releases {}",
+            self.affected_full_receipts,
+            self.aborted_receipts,
+            slots.pass_releases,
+            slots.compute_releases
         )?;
         for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(

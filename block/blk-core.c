@@ -40,6 +40,8 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
+#include <linux/error-injection.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/block.h>
@@ -225,21 +227,19 @@ const char *blk_status_to_tag(blk_status_t status)
 	return blk_errors[idx].tag;
 }
 
-blk_status_t tag_to_blk_status(const char *tag)
+bool tag_to_blk_status(const char *tag, blk_status_t *status)
 {
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(blk_errors); i++) {
 		if (blk_errors[i].tag &&
-		    !strcmp(blk_errors[i].tag, tag))
-			return (__force blk_status_t)i;
+		    !strcmp(blk_errors[i].tag, tag)) {
+			*status = (__force blk_status_t)i;
+			return true;
+		}
 	}
 
-	/*
-	 * Return BLK_STS_OK for mismatches as this function is intended to
-	 * parse error status values.
-	 */
-	return BLK_STS_OK;
+	return false;
 }
 
 /**
@@ -901,8 +901,11 @@ void submit_bio_noacct(struct bio *bio)
 	case REQ_OP_ZONE_CLOSE:
 	case REQ_OP_ZONE_RESET:
 	case REQ_OP_ZONE_FINISH:
-		/* Zone management operations require sequential zones. */
-		if (!bdev_zone_is_seq(bio->bi_bdev, bio->bi_iter.bi_sector))
+		/*
+		 * Zone management operations require sequential zones that are
+		 * not offline nor read-only.
+		 */
+		if (!bdev_zone_mgmt_allowed(bdev, bio->bi_iter.bi_sector))
 			goto end_io;
 		break;
 	case REQ_OP_ZONE_RESET_ALL:
@@ -1020,6 +1023,92 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bio_poll);
+
+static bool blk_mq_can_poll_shared_cq(struct request_queue *q)
+{
+	struct blk_mq_tag_set *set = q->tag_set;
+
+	return (q->limits.features & BLK_FEAT_POLL) && set &&
+	       (set->flags & BLK_MQ_F_SHARED_POLL_CQ) &&
+	       set->nr_maps > HCTX_TYPE_POLL &&
+	       set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
+	       q->mq_ops && q->mq_ops->poll;
+}
+
+bool blk_bdev_can_poll_direct(struct block_device *bdev)
+{
+	struct request_queue *q;
+	bool ret = false;
+
+	if (!bdev)
+		return false;
+	q = bdev_get_queue(bdev);
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
+		return false;
+
+	if (queue_is_mq(q))
+		ret = blk_mq_can_poll_shared_cq(q);
+	else if (bdev->bd_disk && bdev->bd_disk->fops->can_poll_direct)
+		ret = bdev->bd_disk->fops->can_poll_direct(bdev);
+
+	blk_queue_exit(q);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
+
+void blk_bdev_poll_wait(struct block_device *bdev,
+			struct task_struct *const *waiter,
+			ktime_t deadline)
+{
+	struct request_queue *q;
+	unsigned int spins = 0;
+
+	if (!bdev)
+		return;
+	q = bdev_get_queue(bdev);
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
+		return;
+
+	if (!queue_is_mq(q)) {
+		if (bdev->bd_disk && bdev->bd_disk->fops->poll_bdev_wait)
+			bdev->bd_disk->fops->poll_bdev_wait(bdev, waiter, deadline);
+		blk_queue_exit(q);
+		return;
+	}
+
+	if (blk_mq_can_poll_shared_cq(q)) {
+		struct blk_mq_tag_set *set = q->tag_set;
+		unsigned int qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		unsigned int i;
+
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			DEFINE_IO_COMP_BATCH(iob);
+			int found = 0;
+
+			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+				struct blk_mq_hw_ctx *hctx = queue_hctx(q, qoff + i);
+				int r;
+
+				if (!hctx)
+					continue;
+				r = q->mq_ops->poll(hctx, &iob);
+				if (r > 0)
+					found += r;
+			}
+			if (!rq_list_empty(&iob.req_list))
+				iob.complete(&iob);
+			if (!found)
+				cpu_relax();
+			if ((++spins & 15) == 0 &&
+			    !ktime_before(ktime_get(), deadline))
+				break;
+		}
+	}
+
+	blk_queue_exit(q);
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_wait);
 
 /*
  * Helper to implement file_operations.iopoll.  Requires the bio to be stored

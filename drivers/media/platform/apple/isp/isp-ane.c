@@ -44,6 +44,9 @@ static struct isp_surf *isp_ane_find(struct apple_isp *isp, struct list_head *li
 {
 	struct isp_surf *surf;
 
+	if (!id)
+		return NULL;
+
 	list_for_each_entry(surf, list, head)
 		if (surf->id == id)
 			return surf;
@@ -80,8 +83,13 @@ static void isp_ane_put_surface(void *ctx, u32 id)
 
 	guard(mutex)(&isp->gc_lock);
 	surf = isp_ane_find(isp, &isp->gc, id) ?: isp_ane_find(isp, &isp->gc_released, id);
-	if (!WARN_ON(!surf))
-		refcount_dec(&surf->refcount);
+	if (!surf || refcount_read(&surf->refcount) <= 1) {
+		dev_warn_ratelimited(isp->dev,
+				     "ANE put_surface for unmapped surface id %u\n",
+				     id);
+		return;
+	}
+	refcount_dec(&surf->refcount);
 }
 
 static const struct apple_ane_peer_ops isp_ane_ops = {
@@ -186,6 +194,9 @@ void isp_ane_attach(struct apple_isp *isp)
 		if (IS_ERR_OR_NULL(ane)) {
 			if (ane)
 				dev_info(isp->dev, "ANE not up yet: no MLVNR this time\n");
+			else
+				dev_warn_once(isp->dev,
+					      "DT missing apple,ane; ANE-accelerated MLVNR disabled\n");
 			return;
 		}
 		WRITE_ONCE(isp->ane, ane);

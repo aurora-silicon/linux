@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-source = (ROOT / 'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()
+source = ''.join((ROOT / 'drivers/gpu/drm/apple' / f).read_text() for f in ('iomfb_ext26.inc', 'iomfb_h17p.c'))
 header = (ROOT / 'drivers/gpu/drm/apple/iomfb.h').read_text()
 
 

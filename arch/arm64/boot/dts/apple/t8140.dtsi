@@ -281,7 +281,7 @@
 			opp-level = <14>;
 			opp-microwatt = <3064600>;
 		};
-		opp15 {
+		t8140_p_opp_3924: opp15 {
 			opp-hz = /bits/ 64 <3924000000>;
 			opp-level = <15>;
 			opp-microwatt = <3223300>;
@@ -799,7 +799,8 @@
 		};
 
 		dpxbar0: display-crossbar@40b04c000 {
-			compatible = "apple,t6020-display-crossbar";
+			compatible = "apple,t8140-display-crossbar",
+				     "apple,t6020-display-crossbar";
 			reg = <0x4 0x0b04c000 0x0 0x4000>;
 			#mux-control-cells = <1>;
 			status = "disabled";
@@ -858,6 +859,7 @@
 
 		sep: sep@282600000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x82600000 0x0 0x88000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
@@ -1676,6 +1678,7 @@
 				compatible = "apple,t8140-clpc";
 				reg = <1>;
 				apple,gpu-power-state = <&ps_gfx>;
+				apple,ane-cpu-opp = <&t8140_p_opp_3924>;
 			};
 		};
 

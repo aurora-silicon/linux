@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The sleep controller of a one-die T6050 (M5 Pro and M5 Max): deep sleep's registers, the
+ * ADT's pmgr, cluster, watchdog, SPMI, PMC, PTD, clock generator and memory controller pages,
+ * and the devices the sleep stops itself. Included by t6050-pro-sleep.dtsi and
+ * t6050-j716c-sleep.dtsi.
+ */
+
+/ {
+	sleep: sleep-controller@280600000 {
+		compatible = "apple,t6050-sleep";
+		reg = <0x2 0x80600000 0x0 0x4000>,
+		      <0x2 0x80900000 0x0 0x4000>,
+		      <0x2 0x88300000 0x0 0xc000>,
+		      <0x23 0x00e80000 0x0 0x4000>,
+		      <0x23 0x80600000 0x0 0xc000>,
+		      <0x23 0x88300000 0x0 0x4000>,
+		      <0x2 0x80760000 0x0 0x10000>,
+		      <0x2 0x807d4000 0x0 0x4000>,
+		      <0x2 0x80930000 0x0 0x4000>,
+		      <0x23 0x00e90000 0x0 0x4000>,
+		      <0x23 0x80760000 0x0 0x10000>,
+		      <0x2 0x80700000 0x0 0x20000>,
+		      <0x23 0x80700000 0x0 0x14000>,
+		      <0x2 0x807ec000 0x0 0x4000>,
+		      <0x2 0x80950000 0x0 0x4000>,
+		      <0x23 0x807dc000 0x0 0x4000>,
+		      <0x2 0x80620000 0x0 0x4000>,
+		      <0x2 0x8062c000 0x0 0x4000>,
+		      <0x2 0x80688000 0x0 0x4000>,
+		      <0x2 0x88f04000 0x0 0x4000>,
+		      <0x2 0x8836c000 0x0 0x4000>,
+		      <0x2 0x88330000 0x0 0x4000>,
+		      <0x2 0x80920000 0x0 0x4000>,
+		      <0x2 0x8a014000 0x0 0x4000>,
+		      <0x2 0x86700000 0x0 0x14000>,
+		      <0x2 0x86806000 0x0 0x3000>,
+		      <0x2 0x84240000 0x0 0x20000>,
+		      <0x2 0x803f0000 0x0 0x4000>,
+		      <0x2 0x88370000 0x0 0x4000>,
+		      <0x23 0x88370000 0x0 0x4000>,
+		      <0x2 0x10e40000 0x0 0x10000>,
+		      <0x2 0x11e40000 0x0 0x10000>,
+		      <0x2 0x12e40000 0x0 0x10000>,
+		      <0x4 0x17020000 0x0 0x4000>,
+		      <0x4 0x17980000 0x0 0x4000>,
+		      <0x2 0x80000000 0x0 0x4000>,
+		      <0x2 0x80078000 0x0 0x4000>,
+		      <0x23 0x80078000 0x0 0x4000>,
+		      <0x22 0x20200000 0x0 0x8000>,
+		      <0x22 0x20400000 0x0 0x8000>,
+		      <0x22 0x20600000 0x0 0x8000>,
+		      <0x22 0x20800000 0x0 0x8000>,
+		      <0x22 0x22200000 0x0 0x8000>,
+		      <0x2 0x88004000 0x0 0x4000>,
+		      <0x23 0x88004000 0x0 0x4000>,
+		      <0x23 0x80400000 0x0 0x4000>;
+		reg-names = "ps0", "ps1", "ps-aon", "ps-gpx", "ps-media", "ps-gfx-aon",
+			    "clk", "clk-soc", "clk1", "afr-clk", "media-clk",
+			    "perf", "media-perf", "table0", "table1", "media-table",
+			    "cluster", "pwrgate", "cpu-start", "commit", "wdt", "wdt-aux",
+			    "disp-gate", "spmi", "pmc-voters", "pmc-rails", "ptd", "gapf",
+			    "aon-clk", "media-aon-clk", "cpm0", "cpm1", "cpm2",
+			    "storage-phy", "storage-phy-ip",
+			    "clkgen", "clkgen-78", "media-clkgen-78",
+			    "mcc22", "mcc23", "mcc24", "mcc25", "mcc26",
+			    "wake", "wake-gfx", "aic-gfx";
+		apple,display-coprocessors = <&dcp>, <&dcpext0>, <&dcpext1>, <&dcpext2>, <&dcpext3>;
+		apple,spmi-buses = <&nub_spmi_a0>, <&nub_spmi2>, <&nub_spmi_a1>, <&nub_spmi3>,
+				   <&aop_spmi0>;
+		/* SEP's, PMP0's, SIO's and the DCP's DART, stopped in the sleep's last steps */
+		apple,sleep-darts = <&sep_dart>, <&pmp0_dart>, <&sio_dart>, <&dcp_dart>;
+		/* The N1's host: its link is shut down for the sleep and brought back after it */
+		apple,radio-pcie = <&pcie0>;
+		apple,pinctrl = <&pinctrl_ap>;
+		/*
+		 * The SoC data the boot loader is to add (see the binding): the commit schedule
+		 * and the SMC sleep spacings (without them there is no deep sleep), the register
+		 * sequences, word lists and values the entry and the wake take, the AP pins to
+		 * leave alone and the pins driven low, the AP wake sources, the clock and CPM
+		 * set-up, the radio link and shared PCIe PHY sequences, and the DARTs' GAPF
+		 * slices.
+		 */
+	};
+};

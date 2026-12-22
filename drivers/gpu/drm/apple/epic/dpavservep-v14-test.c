@@ -10,6 +10,11 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_kunit_helpers.h>
+#include <linux/platform_device.h>
+
+#include "../connector.h"
 
 #define AV14_OPEN	4
 #define AV14_CLOSE	5
@@ -37,6 +42,7 @@ struct av14_test {
 	enum av14_meanwhile during_open;
 	unsigned int reads;
 	bool read_valid;
+	int read_err;
 };
 
 static struct av14_test *av14_current;
@@ -100,6 +106,8 @@ static const struct drm_edid *av14_read(struct apple_epic_service *service)
 	u8 sum = 0;
 
 	av14_current->reads++;
+	if (av14_current->read_err)
+		return ERR_PTR(av14_current->read_err);
 	block[18] = 1;	/* EDID 1.3 */
 	block[19] = 3;
 	for (i = 0; i < EDID_LENGTH - 1; i++)
@@ -112,6 +120,7 @@ static void av14_stop(void *data)
 {
 	struct apple_dcp *dcp = data;
 
+	cancel_delayed_work_sync(&dcp->dcpavserv.edid_retry_wq);
 	cancel_work_sync(&dcp->dcpavserv.close_wq);
 }
 
@@ -154,8 +163,10 @@ static struct av14_test *av14_setup(struct kunit *test, bool native)
 	mutex_init(&t->dcp->dcpavserv.lock);
 	spin_lock_init(&t->dcp->hdr.lock);
 	INIT_WORK(&t->dcp->dcpavserv.close_wq, dcpavserv_close_work);
+	INIT_DELAYED_WORK(&t->dcp->dcpavserv.edid_retry_wq, dcpavserv_edid_retry_work);
 	/* Queued work runs here, in test context: av14_run_close_work() */
 	disable_work(&t->dcp->dcpavserv.close_wq);
+	disable_delayed_work(&t->dcp->dcpavserv.edid_retry_wq);
 	t->ep.dcp = t->dcp;
 	spin_lock_init(&t->svc.lock);
 	t->svc.ep = &t->ep;
@@ -484,6 +495,111 @@ static void av14_detach(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->svc.torndown);
 }
 
+/* A crashed DCP skips AFK EDID reads immediately with -ENODEV. */
+static void av14_crashed_skips_edid_copy(struct kunit *test)
+{
+	struct av14_test *t = av14_setup(test, true);
+	u64 epoch = 0;
+	const struct drm_edid *edid;
+
+	WRITE_ONCE(t->dcp->crashed, true);
+	edid = dcpavserv_copy_edid(t->dcp, 0, &epoch);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(edid));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(edid), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->ncalls, 0U);
+	KUNIT_EXPECT_EQ(test, t->reads, 0U);
+}
+
+static const struct drm_connector_funcs av14_connector_funcs = {
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+/* dcp_get_modes() caps repeated hard EDID failures per epoch without capping -ESTALE/-ENODEV. */
+static void av14_edid_failure_cap(struct kunit *test)
+{
+	struct av14_test *t = av14_setup(test, true);
+	struct drm_device *drm;
+	struct apple_connector *con;
+	struct platform_device *pdev;
+	struct dcp_display_mode mode = {
+		.mode = {
+			.clock = 148500,
+			.hdisplay = 1920,
+			.hsync_start = 2008,
+			.hsync_end = 2052,
+			.htotal = 2200,
+			.vdisplay = 1080,
+			.vsync_start = 1084,
+			.vsync_end = 1089,
+			.vtotal = 1125,
+			.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		},
+	};
+	unsigned int i, base_reads;
+	int ret;
+
+	drm = __drm_kunit_helper_alloc_drm_device(test, t->dcp->dev, sizeof(*drm), 0,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	ret = drmm_connector_init(drm, &con->base, &av14_connector_funcs,
+				  DRM_MODE_CONNECTOR_DisplayPort, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	apple_connector_edid_init(con);
+	mutex_init(&t->dcp->modes_lock);
+	spin_lock_init(&t->dcp->metadata.lock);
+	t->dcp->connector = con;
+	t->dcp->modes = &mode;
+	t->dcp->nr_modes = 1;
+	t->dcp->modes_admitted = true;
+	con->dcp = pdev;
+	con->edid_live = true;
+	platform_set_drvdata(pdev, t->dcp);
+
+	/* -ESTALE and -ENODEV must not trigger the per-epoch failure cap. */
+	t->read_err = -ESTALE;
+	mutex_lock(&drm->mode_config.mutex);
+	for (i = 0; i < DCPAVSERV_EDID_RETRIES + 2; i++)
+		dcp_get_modes(&con->base);
+	KUNIT_EXPECT_EQ(test, t->reads, (unsigned int)(DCPAVSERV_EDID_RETRIES + 2));
+
+	t->read_err = -ENODEV;
+	base_reads = t->reads;
+	for (i = 0; i < DCPAVSERV_EDID_RETRIES + 2; i++)
+		dcp_get_modes(&con->base);
+	KUNIT_EXPECT_EQ(test, t->reads - base_reads, (unsigned int)(DCPAVSERV_EDID_RETRIES + 2));
+
+	/* Hard -EIO failures stop probing after DCPAVSERV_EDID_RETRIES in one epoch. */
+	t->read_err = -EIO;
+	base_reads = t->reads;
+	for (i = 0; i < DCPAVSERV_EDID_RETRIES + 3; i++)
+		dcp_get_modes(&con->base);
+	KUNIT_EXPECT_EQ(test, t->reads - base_reads, (unsigned int)DCPAVSERV_EDID_RETRIES);
+
+	/* A new service epoch lifts the cap; exhausted -ENODATA probes also cap. */
+	av14_replace(t);
+	t->read_err = -ENODATA;
+	base_reads = t->reads;
+	for (i = 0; i < 2 * DCPAVSERV_EDID_RETRIES + 3; i++)
+		dcp_get_modes(&con->base);
+	KUNIT_EXPECT_EQ(test, t->reads - base_reads, (unsigned int)(2 * DCPAVSERV_EDID_RETRIES));
+	mutex_unlock(&drm->mode_config.mutex);
+
+	/* Crashed DCP stops dcp_get_modes() immediately without touching EDID. */
+	av14_replace(t);
+	WRITE_ONCE(t->dcp->crashed, true);
+	base_reads = t->reads;
+	mutex_lock(&drm->mode_config.mutex);
+	KUNIT_EXPECT_EQ(test, dcp_get_modes(&con->base), 0);
+	mutex_unlock(&drm->mode_config.mutex);
+	KUNIT_EXPECT_EQ(test, t->reads, base_reads);
+}
+
 static struct kunit_case av14_cases[] = {
 	KUNIT_CASE(av14_open_once),
 	KUNIT_CASE(av14_open_refused),
@@ -498,6 +614,8 @@ static struct kunit_case av14_cases[] = {
 	KUNIT_CASE(av14_old_close_work_vs_successor),
 	KUNIT_CASE(av14_open_vs_copy),
 	KUNIT_CASE(av14_detach),
+	KUNIT_CASE(av14_crashed_skips_edid_copy),
+	KUNIT_CASE(av14_edid_failure_cap),
 	{}
 };
 

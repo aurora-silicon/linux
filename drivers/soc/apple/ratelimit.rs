@@ -8,9 +8,10 @@
 //! reach the log unbounded. Each call site of these macros has its own state
 //! and reports how many messages it dropped when it prints again.
 //!
-//! - `dev_*_ratelimited!` / `pr_*_ratelimited!` behave like the C
-//!   `dev_warn_ratelimited()` family: [`BURST`] messages per [`INTERVAL_NS`].
-//!   Use them for driver, firmware and transport failures.
+//! - `dev_*_ratelimited!` behave like the C `dev_warn_ratelimited()` family:
+//!   [`BURST`] messages per [`INTERVAL_NS`]. Use them for driver, firmware and
+//!   transport failures. Without a device, use the `kernel` crate's
+//!   `pr_*_ratelimited!`.
 //! - `dev_info_refusal!` prints one message per [`REFUSAL_INTERVAL_NS`] at
 //!   info level. Use it for an expected refusal of something the caller
 //!   supplied (a record, a sealed blob, a password, a locked bag).
@@ -120,18 +121,6 @@ macro_rules! dev_notice_ratelimited {
 }
 macro_rules! dev_info_ratelimited {
     ($dev:expr, $($arg:tt)+) => { sep_default_ratelimited!(dev_info, ($dev), $($arg)+) };
-}
-macro_rules! pr_err_ratelimited {
-    ($($arg:tt)+) => { sep_default_ratelimited!(pr_err, (), $($arg)+) };
-}
-macro_rules! pr_warn_ratelimited {
-    ($($arg:tt)+) => { sep_default_ratelimited!(pr_warn, (), $($arg)+) };
-}
-macro_rules! pr_notice_ratelimited {
-    ($($arg:tt)+) => { sep_default_ratelimited!(pr_notice, (), $($arg)+) };
-}
-macro_rules! pr_info_ratelimited {
-    ($($arg:tt)+) => { sep_default_ratelimited!(pr_info, (), $($arg)+) };
 }
 macro_rules! dev_info_refusal {
     ($dev:expr, $($arg:tt)+) => {

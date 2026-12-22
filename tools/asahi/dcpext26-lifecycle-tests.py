@@ -98,6 +98,7 @@ static void dcp_modes_begin_attachment(struct apple_dcp *d) { (void)d;note('M');
 static void av_service_disconnect(struct apple_dcp *d) { (void)d;note('A'); }
 static int system_dfl_wq;
 static void mod_delayed_work(int q,int *w,int t) { (void)q;(void)w;(void)t;note('D'); }
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 #define DCPEXT26_SUBMIT_BYTES 0x1bd8
 struct ext26_control { struct dcpext26_exchange exchange; struct completion done; u8 wire[DCPEXT26_SUBMIT_BYTES]; };
 '''
@@ -167,8 +168,8 @@ pre = pre.replace('struct ext26_control { struct dcpext26_exchange',life+'\nstru
 code = pre + '\n' + '\n'.join([
  body('drivers/gpu/drm/apple/afk.c','afk_host_idle'),
  body('drivers/gpu/drm/apple/iomfb.c','iomfb_ext26_backing_fresh'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','ext26_control_signal'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','iomfb_ext26_control_complete'),
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','ext26_control_signal'),
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','iomfb_ext26_control_complete'),
  body('drivers/gpu/drm/apple/dcp.c','dcp_external_stop_locked')]) + checks
 # dcp.c has a forward declaration; select the actual definition.
 s=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text();pos=s.index('static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)\n{');actual=s[pos:s.index('\n}',pos)+2]

@@ -512,6 +512,80 @@ static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
 }
 
+static void dchid_firmware_kept_after_first_load_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	static u8 image[] = { 0x10, 0x20, 0x30 };
+	void *fw = NULL;
+	size_t size = 0;
+
+	/* No node to look a name up in: only the kept image can answer. */
+	iface->of_node = NULL;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+
+	KUNIT_EXPECT_EQ(test, dchid_get_firmware(iface, &fw, &size), 0);
+	KUNIT_EXPECT_PTR_EQ(test, fw, (void *)image);
+	KUNIT_EXPECT_EQ(test, size, sizeof(image));
+}
+
+static void dchid_restart_after_sleep_selection_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+
+	/* Kiwi: own reset line, firmware sent, ready. */
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_own_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_sleep(iface));
+
+	/* Never started: an open after the wake starts it as at boot. */
+	reinit_completion(&iface->ready);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	complete_all(&iface->ready);
+
+	/* No firmware: nothing is lost with the power. */
+	iface->fw_data = NULL;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->fw_data = image;
+
+	/* Multi-touch on the shared AFE reset keeps its own sleep handling. */
+	iface->reset = fake_afe_reset;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->reset = fake_own_reset;
+
+	/* The firmware owns the reset line. */
+	iface->firmware_managed_reset = true;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->firmware_managed_reset = false;
+
+	/* Power method 1 is switched by the firmware alone. */
+	iface->power_method = DCHID_POWER_METHOD_1;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+}
+
+static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	/* A teardown can drain the queue with a restart in it. */
+	init_completion(&iface->ready);
+	iface->off_for_sleep = true;
+	iface->dchid->stopping = true;
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+}
+
 static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -598,6 +672,136 @@ static void dchid_scm_ring_write_wrap_test(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, data, src + 4, 4);
 }
 
+static struct {
+	bool fail_header;
+	unsigned int recv_calls;
+	unsigned int await_calls;
+} dchid_rx_stub;
+
+static int dchid_stub_dc_recv(struct dockchannel *dc, void *buf, size_t count)
+{
+	dchid_rx_stub.recv_calls++;
+	if (dchid_rx_stub.fail_header)
+		return 0;
+
+	if (count == sizeof(struct dchid_hdr)) {
+		struct dchid_hdr hdr = {
+			.hdr_len = sizeof(struct dchid_hdr),
+			.length = 0,
+		};
+
+		memcpy(buf, &hdr, sizeof(hdr));
+		return sizeof(hdr);
+	}
+
+	if (count == 4) {
+		put_unaligned_le32(U32_MAX - sizeof(struct dchid_hdr), buf);
+		return 4;
+	}
+
+	return 0;
+}
+
+static int dchid_stub_dc_await(struct dockchannel *dc,
+			       void (*cb)(void *cookie, size_t avail),
+			       void *cookie, size_t count)
+{
+	dchid_rx_stub.await_calls++;
+	return 0;
+}
+
+static void dchid_handle_packet_restore_resync_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	unsigned int i;
+
+	dev_set_drvdata(dchid->dev, dchid);
+	memset(&dchid_rx_stub, 0, sizeof(dchid_rx_stub));
+	kunit_activate_static_stub(test, dchid_dc_recv, dchid_stub_dc_recv);
+	kunit_activate_static_stub(test, dchid_dc_await, dchid_stub_dc_await);
+
+	/* Normal boot (no restore): short wake attempts recv and failure stops. */
+	dchid_rx_stub.fail_header = true;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Freeze arms rx_resync for the saved image; thaw clears it. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)DCHID_RESTORE_RX_RETRIES);
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_clear_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/*
+	 * Restore window (armed by freeze_noirq/restore_noirq): short wake
+	 * re-arms without calling recv, header failure re-arms, and the first
+	 * valid header clears rx_resync.
+	 */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)(DCHID_RESTORE_RX_RETRIES - 1));
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync),
+			(unsigned int)(DCHID_RESTORE_RX_RETRIES - 2));
+
+	dchid_rx_stub.fail_header = false;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+
+	/* After resync completes, failures no longer re-arm. */
+	dchid_rx_stub.fail_header = true;
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, 0);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	dchid_rx_stub.recv_calls = 0;
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.recv_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Subsequent non-hibernation resume_noirq clears an unused rx_resync. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_clear_rx_resync(dchid->dev), 0);
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+
+	/* Persistent post-restore header failures are bounded by retry budget. */
+	KUNIT_EXPECT_EQ(test, dockchannel_hid_arm_rx_resync(dchid->dev), 0);
+	for (i = 0; i < DCHID_RESTORE_RX_RETRIES; i++) {
+		dchid_rx_stub.await_calls = 0;
+		dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+		KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 1U);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dchid->rx_resync), 0U);
+	dchid_rx_stub.await_calls = 0;
+	dchid_handle_packet(dchid, sizeof(struct dchid_hdr));
+	KUNIT_EXPECT_EQ(test, dchid_rx_stub.await_calls, 0U);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -616,10 +820,14 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
+	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
+	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
+	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
 	{}
 };
 

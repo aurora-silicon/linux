@@ -41,7 +41,7 @@ T8132 (both lists) and T8122 (its "ps-aon" list) carry no list: their driver
 reads every word the running board's own ADT marks in /arm-io/pmgr "ps-regs" at
 the probe (.ps_adt), and iBoot's tree leaves out what a board doesn't have.
 ADT_PROFILES names those: their header must not carry the list, and every board
-of that PMGR here must have a nonempty one.
+built for the profile must have a nonempty list without duplicate words.
 
 sleep-adt.json holds those per-board lists (and, for boards of a NAMED
 binding, the reg and word of each name the headers ask for) with the build
@@ -75,6 +75,7 @@ _spec = importlib.util.spec_from_file_location('sleep_dt_check', Path(__file__).
 _dt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_dt)
 array = _dt.array
+DTBS = Path(_dt.DTS) / 'Makefile'
 
 # (header under drivers/soc/apple, u32 array, ADT pmgr compatible, reg index / block, boards)
 BINDINGS = [
@@ -312,6 +313,138 @@ def board_name(adt):
     return root[0]['target-type'].split(b'\0')[0].decode().lower()
 
 
+# The T604x wake controller has eight full registers and 14 valid bits in
+# the last one (WAKE_MAX_ID and WAKE_LAST_MASK in t6041-sleep.c). The ADT
+# names enabled sources only, so its highest ID does not give the width.
+T604X_WAKE_BITS = 8 * 32 + 14
+T604X_WAKE_WORDS = (T604X_WAKE_BITS + 31) // 32
+
+
+def t6040_wake_mask(ids):
+    """Start with all implemented sources masked and clear each enabled bit."""
+    if not isinstance(ids, list) or not ids:
+        raise ValueError('missing AP wake IDs')
+    mask = (1 << T604X_WAKE_BITS) - 1
+    for i in ids:
+        if type(i) is not int or not 0 <= i < T604X_WAKE_BITS or not (mask & (1 << i)):
+            raise ValueError(f'invalid or repeated AP wake ID {i!r}')
+        mask &= ~(1 << i)
+    return [(mask >> (32 * w)) & 0xffffffff for w in range(T604X_WAKE_WORDS)]
+
+
+def check_t6040_wake(root, boards):
+    text = _dt.strip_comments((root / SOC / 'sleep-t6040.h').read_text())
+    counts = re.findall(r'^#define[ \t]+AOP_WAKE_WORDS[ \t]+(.+?)\s*$', text, re.M)
+    if counts != [str(T604X_WAKE_WORDS)]:
+        return ['sleep-t6040.h: unexpected wake mask width (AOP_WAKE_WORDS)']
+    try:
+        have = array(text, 't6040_wake_mask', 'AOP_WAKE_WORDS')
+    except ValueError as e:
+        return [str(e)]
+    errors = []
+    for board in T6040_BOARDS:
+        entry = boards.get(board, {})
+        try:
+            want = t6040_wake_mask(entry.get('wake_ids'))
+        except ValueError as e:
+            errors.append(f'{board}: {e}')
+            continue
+        if entry.get('pmgr') != 'pmgr1,t6041' or have != want:
+            errors.append(f't6040_wake_mask differs from {board} ADT')
+    return errors
+
+
+# The hardware supplies locations. The driver chooses this column order
+# to shut down children before their parents.
+ATC_COLUMNS = ('CIO_USB', 'CIO_PCIE', 'CIO', 'PCIE', 'COMMON')
+CPU_TABLES = ('t6040_cluster_first_bit', 't6040_cpu_start_first_bit', 't6040_cluster_slots', 'slots')
+
+
+def cpu_slots(tree):
+    """Full restore layout. A harvested live tree may leave holes in cpu-id."""
+    cpus = adt_child(tree, 'cpus')
+    if not cpus or not cpus[1]:
+        raise ValueError('no CPU slots')
+    records = []
+    for props, _ in cpus[1]:
+        cluster, core, cpu, reg = (struct.unpack('<I', props[k])[0] for k in
+                                   ('cluster-id', 'cluster-core-id', 'cpu-id', 'reg'))
+        mask = struct.unpack('<III', props['function-enable_core'])[2]
+        if cpu >= 32 or mask != 1 << cpu or reg != (cluster << 8 | core):
+            raise ValueError(f'inconsistent CPU start bit or register for CPU {cpu}')
+        records.append((cluster, core, cpu))
+    slots = []
+    for index, (cluster, core, cpu) in enumerate(sorted(records)):
+        if cluster == len(slots):
+            slots.append(0)
+        if cluster >= len(slots) or slots[cluster] != core or cpu != index:
+            raise ValueError(f'non-contiguous restore CPU slots at CPU {cpu}')
+        slots[cluster] += 1
+    return slots
+
+
+def atc_words(pmgr):
+    """Each port has five managed words in the SOC bank. Ignore MiniPMGR."""
+    ports = {}
+    seen = set()
+    for flags, block, offset, _, name in devices2(pmgr):
+        m = re.fullmatch(r'ATC(\d+)_(\w+)', name)
+        if not m or m[2] not in ATC_COLUMNS:
+            continue
+        row = ports.setdefault(int(m[1]), {})
+        if flags & 0x10 or block or offset > 0xffff or offset in seen or m[2] in row:
+            raise ValueError(f'invalid SOC word for {name}')
+        seen.add(offset)
+        row[m[2]] = offset
+    if not ports or set(ports) != set(range(len(ports))):
+        raise ValueError('missing SOC ATC ports')
+    if any(set(row) != set(ATC_COLUMNS) for row in ports.values()):
+        raise ValueError('incomplete SOC ATC port')
+    return [[ports[i][col] for col in ATC_COLUMNS] for i in range(len(ports))]
+
+
+def check_t6040_topology(root, boards):
+    text = _dt.strip_comments((root / SOC / 'sleep-t6040.h').read_text())
+    try:
+        # The validity check has its own function-local slots array.
+        valid = re.search(r'static bool t6040_sleep_cpu_valid\(u64 mpidr\)\s*\{', text)
+        if not valid:
+            return ['missing t6040_sleep_cpu_valid']
+        body = _dt.block(text, valid.end() - 1)
+        cpu = {k: array(body if k == 'slots' else text, k, ctype='u8') for k in CPU_TABLES}
+        table = re.findall(
+            r'static const u16 t6040_atc_words\[(\d+)\]\[(\d+)\]\s*=\s*\{(.*?)\};', text, re.S)
+        if len(table) != 1:
+            return ['expected one t6040_atc_words initializer']
+        rows, cols, body = table[0]
+        row = r'\s*\{([^{}]+)\}\s*,'
+        if re.sub(row, '', body).strip() or cols != str(len(ATC_COLUMNS)):
+            return ['invalid t6040_atc_words initializer or width']
+        words = [_dt.literal_values(s, 't6040_atc_words') for s in re.findall(row, body)]
+        if rows != str(len(words)) or any(len(r) != len(ATC_COLUMNS) for r in words):
+            return ['unexpected t6040_atc_words row count']
+        common = array(text, 't6040_atc_common', rows, ctype='u16')
+    except ValueError as e:
+        return [f'invalid T6040 CPU or ATC table: {e}']
+    errors = []
+    for board in T6040_BOARDS:
+        entry = boards.get(board, {})
+        slots, atc = entry.get('cpu_slots'), entry.get('atc_words')
+        if (entry.get('pmgr') != 'pmgr1,t6041' or not isinstance(slots, list) or not slots or
+                any(type(n) is not int or n <= 0 for n in slots) or not atc):
+            errors.append(f'{board}: invalid CPU or ATC topology')
+            continue
+        starts = [sum(slots[:n]) for n in range(len(slots))]
+        for name, have in cpu.items():
+            if have != (starts if name.endswith('_first_bit') else slots):
+                errors.append(f'{name} differs from {board} CPU slots')
+        if words != atc or any(type(x) is not int for row in atc for x in row):
+            errors.append(f't6040_atc_words differs from {board} ADT')
+        elif common != [r[ATC_COLUMNS.index('COMMON')] for r in atc]:
+            errors.append(f't6040_atc_common differs from {board} ADT')
+    return errors
+
+
 def from_adt(paths, build, root):
     """Write each board's lists from these DeviceTree payloads into DATA, tagged with build.
     Boards not in this run keep their entry, so a board new in a later build can be added.
@@ -339,7 +472,9 @@ def from_adt(paths, build, root):
         try:
             split = ps_words(adt)
             if split:
-                compat = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]['compatible'].split(b'\0')[0].decode()
+                tree, _ = adt_parse(adt)
+                pmgr = adt_child(tree, 'arm-io', 'pmgr')[0]
+                compat = pmgr['compatible'].split(b'\0')[0].decode()
             else:
                 compat, lists = ps_lists(adt)
             requested = named.get((compat, board if split else None))
@@ -367,6 +502,24 @@ def from_adt(paths, build, root):
             entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
         if names is not None:
             entry['names'] = names
+        if board in T6040_BOARDS:
+            try:
+                if not split or not requested:
+                    raise ValueError('missing grouped PMGR for wake sources')
+                ids = sorted(i for i, _ in struct.iter_unpack('<I32s', pmgr['ap-wake-sources']))
+                t6040_wake_mask(ids)
+                entry['wake_ids'] = ids
+                entry['cpu_slots'] = cpu_slots(tree)
+                entry['atc_words'] = atc_words(pmgr)
+            except (KeyError, ValueError, struct.error) as e:
+                stale.append(f'{p}: {board}: {e}')
+                continue
+        if board in T6020_BOARDS + T6021_BOARDS:
+            try:
+                entry['sleep_words'] = t6020_locations(adt)
+            except (ValueError, KeyError, struct.error) as e:
+                stale.append(f'{p}: {board}: {e}')
+                continue
         boards[board] = entry
         n += 1
     if stale:
@@ -378,6 +531,69 @@ def from_adt(paths, build, root):
     path.write_text('{"boards": {\n%s\n}}\n' % ',\n'.join(lines))
     print(f'{n} boards from build {build} -> {DATA}')
     return 0
+
+
+T6020_TABLES = 'sleep-t6020-tables.h'
+T6020_REGS = {'T6020_PS': 0, 'T6020_PS_AON': 1, 'T6020_PS_EAST': 2, 'T6020_PS_GFX': 44}
+
+
+def t6020_locations(adt):
+    """Device locations in the four banks the T6020 sleep table saves."""
+    pmgr = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')
+    if not pmgr:
+        raise ValueError('no T602x PMGR')
+    devices, regs = pmgr[0]['devices'], pmgr[0]['ps-regs']
+    if len(devices) % 48 or len(regs) % 12 or any(i >= len(regs) // 12 for i in devices[11::48]):
+        raise ValueError('invalid T602x PMGR device or register index')
+    names = {devices[i + 32:i + 48].split(b'\0')[0].decode() for i in range(0, len(devices), 48)}
+    banks = {reg: set() for reg in T6020_REGS.values()}
+    # This profile covers the first page of each bank. It excludes CPU
+    # and CPM words, the PWM group and the AON zero placeholder.
+    for name, locations in ps_names(adt, names).items():
+        for reg, offset in locations:
+            if reg not in banks or offset >= 0x4000:
+                continue
+            if reg == 0 and (offset < 0x100 or name.startswith('PMS_FPWM')):
+                continue
+            if reg == 1 and offset == 0:
+                continue
+            banks[reg].add(offset)
+    if not all(banks.values()):
+        raise ValueError('missing T602x sleep bank')
+    return {str(k): [hex(x) for x in sorted(v)] for k, v in sorted(banks.items())}
+
+
+def t6020_table(text):
+    """Return bank offsets only. The off flag and operation order are runtime policy."""
+    text = _dt.strip_comments(text)
+    body, = re.findall(r'static\s+const\s+struct\s+t6020_ps_word\s+t6020_ps_words\[\]\s*=\s*\{(.*?)\};', text, re.S)
+    words = {str(reg): [] for reg in T6020_REGS.values()}
+    row = re.compile(r'\s*\{\s*(\w+)\s*,\s*(?:true|false)\s*,\s*(0x[0-9a-fA-F]+)\s*\}\s*,')
+    pos = 0
+    while body[pos:].strip():
+        m = row.match(body, pos)
+        if not m or m[1] not in T6020_REGS:
+            raise ValueError(f'invalid bank or nonliteral row at {body[pos:].strip()[:60]!r}')
+        words[str(T6020_REGS[m[1]])].append(int(m[2], 16))
+        pos = m.end()
+    for reg, offsets in words.items():
+        if not offsets or len(set(offsets)) != len(offsets):
+            raise ValueError(f'empty or repeated sleep words in register {reg}')
+    return {k: [hex(x) for x in sorted(v)] for k, v in words.items()}
+
+
+def check_t6020_table(root, boards):
+    try:
+        have = t6020_table((root / SOC / T6020_TABLES).read_text())
+    except ValueError as e:
+        return [f'{T6020_TABLES}: {e}']
+    errors = []
+    for board in T6020_BOARDS + T6021_BOARDS:
+        entry = boards.get(board, {})
+        expected = 'pmgr1,t6020' if board in T6020_BOARDS else 'pmgr1,t6021'
+        if entry.get('pmgr') != expected or entry.get('sleep_words') != have:
+            errors.append(f'{T6020_TABLES}: t6020_ps_words differs from {board} ADT')
+    return errors
 
 
 def check(root):
@@ -420,6 +636,9 @@ def check(root):
     errors += check_adt_words(root, boards, failed)
     errors += named(root, boards)[0]
     errors += check_adt_profiles(root, boards)
+    errors += check_t6020_table(root, boards)
+    errors += check_t6040_wake(root, boards)
+    errors += check_t6040_topology(root, boards)
     return errors, notes, failed
 
 
@@ -529,6 +748,9 @@ def profile(text, name):
 def check_adt_profiles(root, boards):
     """Each ADT_PROFILES profile reads its lists from the ADT, and every board has them."""
     errors = []
+    # Use an independent board list so dropping a restore record cannot
+    # silently drop its check. Firmware variants build the same board twice.
+    targets = re.sub(r'#.*', '', (root / DTBS).read_text()).split()
     for header, name, compat, regs in ADT_PROFILES:
         body = profile((root / SOC / header).read_text(), name)
         if body is None:
@@ -539,13 +761,27 @@ def check_adt_profiles(root, boards):
         for reg in regs:
             if re.search(rf'\.{FIELDS[reg]}\s*=', body):
                 errors.append(f'{header}: {name} carries .{FIELDS[reg]}, which the probe reads from the ADT')
-        owners = sorted(b for b, v in boards.items() if v['pmgr'] == compat)
-        if not owners:
-            errors.append(f'{name}: no {compat} board in {DATA}')
-        for board in owners:
+        soc = compat.partition(',')[2]
+        expected = {t.removesuffix('.dtb').split('-')[1] for t in targets
+                    if t.startswith(soc + '-') and t.endswith('.dtb')}
+        if not expected:
+            errors.append(f'{name}: no {soc} board in {DTBS}')
+        owners = {b for b, v in boards.items() if v.get('pmgr') == compat}
+        for board in sorted(expected - owners):
+            errors.append(f'{name}: board {board} has no {compat} record in {DATA}')
+        # Keep checking restore boards even before their DTBs land.
+        for board in sorted(owners):
             for reg in regs:
-                if not boards[board]['ps'].get(str(reg)):
-                    errors.append(f'{name}: board {board} ADT {compat} marks no word in list {reg}')
+                where = f'{name}: board {board} ADT {compat} list {reg}'
+                words = boards[board].get('ps', {}).get(str(reg))
+                if not isinstance(words, list) or not words:
+                    errors.append(f'{where} has no words')
+                    continue
+                if any(not isinstance(w, str) or not re.fullmatch(r'0[xX][0-9a-fA-F]+', w) for w in words):
+                    errors.append(f'{where} has an invalid offset')
+                    continue
+                if len({int(w, 16) for w in words}) != len(words):
+                    errors.append(f'{where} repeats a word')
     return errors
 
 

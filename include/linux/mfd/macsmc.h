@@ -85,6 +85,7 @@ struct apple_smc_wake_reason;
 /**
  * struct apple_smc
  * @dev: Underlying device struct for the physical backend device
+ * @bind_gen: Generation of the initialized SMC session, zero before startup
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
@@ -161,6 +162,8 @@ struct apple_smc {
 	/* apple,sleep-pmvc: when set, the pmVC value written at the sleep commit. */
 	bool sleep_pmvc_set;
 	u32 sleep_pmvc;
+	/* pmVC was written at sleep commit without sleep_policy and must be restored on refusal. */
+	bool sleep_pmvc_written;
 	/* apple,sleep-low-pins: SMC GPIOs low from the sleep notice to after waka. */
 	u32 sleep_low_pins[4];
 	unsigned int sleep_low_pin_count;
@@ -168,8 +171,8 @@ struct apple_smc {
 	unsigned long sleep_low_pins_lowered;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
-	/* In a noirq phase: replies are polled for. */
-	bool polled;
+	/* Active noirq polled-mode callers; protected by @mutex. */
+	unsigned int polled_count;
 	/* MBSW at the last wake: what the SMC had woken the AP for. */
 	u64 wake_record;
 	/*

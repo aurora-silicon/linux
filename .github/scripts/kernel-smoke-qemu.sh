@@ -26,7 +26,9 @@ BUSYBOX=$(realpath "$3")
 OUT=$(realpath -m "$4")
 HERE=$(dirname "$(realpath "$0")")
 EXPECTED=$HERE/kernel-smoke-expected.txt
-QEMU_TIMEOUT=${QEMU_TIMEOUT:-9000}
+# A guest that finishes takes 3 minutes on the hosted ARM runners, 11 at most.
+# One that is still running after 30 has stalled; fail then, not hours later.
+QEMU_TIMEOUT=${QEMU_TIMEOUT:-1800}
 # Per-module watchdog. Compute-heavy KUnit suites (raid6) need more than two
 # minutes under emulation on the hosted ARM runners.
 MOD_TIMEOUT=${MOD_TIMEOUT:-300}
@@ -87,9 +89,12 @@ cat > "$R/init" <<EOF
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-# The virtio port is announced asynchronously. The host's boot watchdog
-# also bounds this wait. Keep the test stream off the printk console.
-while [ ! -c /dev/vport0p1 ]; do sleep 0.1; done
+# The distribution kernel has the port's bus driver as a module.
+modprobe virtio_pci 2>/dev/null
+# The virtio port is announced asynchronously, and its node exists shortly
+# before it can be opened; a failing exec would end init. The host's boot
+# watchdog also bounds this wait. Keep the test stream off the printk console.
+until [ -c /dev/vport0p1 ] && (: > /dev/vport0p1) 2>/dev/null; do sleep 0.1; done
 exec > /dev/vport0p1
 shard=0
 for arg in \$(cat /proc/cmdline); do

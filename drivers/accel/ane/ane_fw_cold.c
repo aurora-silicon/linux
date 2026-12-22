@@ -38,6 +38,7 @@
 #include "ane_fw_protocol.h"
 #include "ane_fw_sleep.h"
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 
 #define ANE_FW_POOL_DVA 0x10000384000ULL
 #define ANE_FW_IPC_DVA 0x100003d0000ULL
@@ -2126,6 +2127,8 @@ static int ane_fw_alloc_pages(struct ane_fw_backend *b, size_t size, struct ane_
 	min_order = ane_fw_pages_granule_order(b->domain->pgsize_bitmap);
 	if (min_order < 0)
 		return min_order;
+	if (!ane_mem_has_headroom(size))
+		return -ENOMEM;
 	m->pages = ane_fw_pages_alloc(size, min_order, get_order(SZ_2M),
 				      GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
 	if (IS_ERR(m->pages)) {
@@ -4048,6 +4051,9 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 {
 	unsigned int i;
 
+	if (b->irq >= 0)
+		free_irq(b->irq, b);
+	cancel_work_sync(&b->peer_work);
 	for (i = 0; i < ANE_FW_DARTS_MAX; i++)
 		if (b->dart[i])
 			iounmap(b->dart[i]);
@@ -4055,8 +4061,6 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		iounmap(b->engine);
 	if (b->pmgr)
 		iounmap(b->pmgr);
-	if (b->irq >= 0)
-		free_irq(b->irq, b);
 	if (b->gate)
 		iounmap(b->gate);
 	if (b->mbox)
@@ -4120,6 +4124,8 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	INIT_LIST_HEAD(&b->peer_maps);
 	INIT_LIST_HEAD(&b->peer_stale);
 	INIT_WORK(&b->peer_work, ane_fw_peer_work);
+	INIT_WORK(&b->start, ane_fw_start_work);
+	INIT_DELAYED_WORK(&b->recover, ane_fw_recover_work);
 	/* The required windows, and on some SoCs an optional "xl" one after them. */
 	regs = of_property_count_strings(np, "reg-names");
 	if ((regs != soc->reg_count && !(soc->xl_reg_size && regs == soc->reg_count + 1)) ||
@@ -4249,8 +4255,6 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		goto fail;
 	}
 	dev_info(&pdev->dev, "H17 ANE: loader hand-off verified; starting the engine\n");
-	INIT_WORK(&b->start, ane_fw_start_work);
-	INIT_DELAYED_WORK(&b->recover, ane_fw_recover_work);
 	return 0;
 fail:
 	ane_fw_observer_free(b);
@@ -4362,20 +4366,19 @@ void ane_fw_staged_start(void)
 		schedule_work(&ane_backend->start);
 }
 
-bool ane_fw_staged_exit(void)
+void ane_fw_staged_exit(void)
 {
 	struct ane_fw_backend *b = ane_backend;
 
 	if (!b)
-		return false;
+		return;
+	device_remove_file(&b->pdev->dev, &dev_attr_firmware_stage);
 	cancel_work_sync(&b->start);
 	cancel_delayed_work_sync(&b->recover);
 	/* A retained backend pins the module. No unload or in-place retry. */
 	if (WARN_ON(b->retained))
-		return true;
+		return;
 	unregister_pm_notifier(&b->pm_notifier);
-	device_remove_file(&b->pdev->dev, &dev_attr_firmware_stage);
 	ane_backend = NULL;
 	ane_fw_observer_free(b);
-	return true;
 }

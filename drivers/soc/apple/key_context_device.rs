@@ -457,50 +457,68 @@ unsafe extern "C" fn context_ioctl(pointer: *mut c_void, cmd: c_uint, arg: c_ulo
     }
 }
 
-fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
-    context.check_domain()?;
-    if context.sep.key_context_failed.load(Relaxed) {
-        return Err(EIO);
+trait PasswordAuthOps {
+    type Request;
+
+    fn bag(&self) -> Option<u32>;
+    fn new_request(&self, id: u64, deadline_ns: u64) -> Result<Self::Request>;
+    fn authenticate(&self, request: &Self::Request) -> Result;
+    fn execute_auth(
+        &self,
+        bag: crate::sks::DesignateUser,
+        pw: &[u8],
+        request: &Self::Request,
+    ) -> Result;
+    fn revoke(&self, reason: Error);
+}
+
+impl PasswordAuthOps for Arc<Context> {
+    type Request = Arc<Request>;
+
+    fn bag(&self) -> Option<u32> {
+        self.bag
     }
-    let size = core::mem::size_of::<AuthPassword>();
-    // `req` wipes the password when it drops, on every path.
-    let mut req: AuthPassword = UserSlice::new(user, size).reader().read()?;
-    if req.id == 0 || req.outcome != 0 {
-        return Err(EINVAL);
-    }
-    let uid = context.bag.ok_or(EOPNOTSUPP)?;
-    let deadline_ns = deadline(req.timeout_ms)?;
-    let status = (|| {
-        let pw = keys::check_password(&req.password)?;
-        let request = Request::new(
-            req.id,
+
+    fn new_request(&self, id: u64, deadline_ns: u64) -> Result<Self::Request> {
+        Request::new(
+            id,
             crate::key_request::KeyRequest {
                 blob: KVec::new(),
-                input: crate::key_request::Input::Authenticate(context.clone()),
+                input: crate::key_request::Input::Authenticate(self.clone()),
                 deadline_ns,
             },
-        )?;
-        context.authenticate(request.id, &request.completion)?;
+        )
+    }
+
+    fn authenticate(&self, request: &Self::Request) -> Result {
+        Context::authenticate(self, request.id, &request.completion)
+    }
+
+    fn execute_auth(
+        &self,
+        bag: crate::sks::DesignateUser,
+        pw: &[u8],
+        request: &Self::Request,
+    ) -> Result {
         let made = (|| {
-            let bag = keys::bag_user(uid)?;
             // Before the password goes to the enclave: a lock after this
             // drops the Touch ID preparation made below.
-            let gen = context.sep.userbag_generation(bag);
-            let (handle, verify) = context.sep.key_context_for(
+            let gen = self.sep.userbag_generation(bag);
+            let (handle, verify) = self.sep.key_context_for(
                 -bag.special_handle().value(),
                 Some((bag.special_handle(), pw)),
             )?;
             // Dropped on refusal: the credential deletes its context.
-            let credential = crate::key_context::Credential::new(context.sep.clone(), handle);
+            let credential = crate::key_context::Credential::new(self.sep.clone(), handle);
             if verify != 0 {
                 return Err(EACCES);
             }
             // The password also renews this user's Touch ID, as a bag
             // unlock does.
-            context.sep.userbag_refresh_touch_13(bag, pw, gen);
+            self.sep.userbag_refresh_touch_13(bag, pw, gen);
             Ok(credential)
         })();
-        context.finish_auth(
+        self.finish_auth(
             &request.completion,
             made.map(|credential| (credential, Ok(()))),
         );
@@ -509,16 +527,43 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
         let result = request
             .completion
             .wait_ready()
-            .and_then(|()| context.claim(&request.completion));
-        context.forget(&request.completion);
+            .and_then(|()| self.claim(&request.completion));
+        self.forget(&request.completion);
         match result {
             Ok(crate::key_request::Output::Authenticated) => Ok(()),
             Ok(_) => Err(EIO),
             Err(error) => Err(error),
         }
+    }
+
+    fn revoke(&self, reason: Error) {
+        Context::revoke(self, reason);
+    }
+}
+
+fn auth_password_req<O: PasswordAuthOps>(
+    ops: &O,
+    req: &mut AuthPassword,
+    mut write_out: impl FnMut(&AuthPassword) -> Result,
+) -> Result {
+    let mut admitted = false;
+    let status = (|| {
+        if req.id == 0 || req.outcome != 0 {
+            return Err(EINVAL);
+        }
+        let uid = ops.bag().ok_or(EOPNOTSUPP)?;
+        let bag = keys::bag_user(uid)?;
+        let deadline_ns = deadline(req.timeout_ms)?;
+        let pw = keys::check_password(&req.password)?;
+        let request = ops.new_request(req.id, deadline_ns)?;
+        ops.authenticate(&request)?;
+        admitted = true;
+        ops.execute_auth(bag, pw, &request)
     })();
-    if let Err(error) = status {
-        context.revoke(error);
+    if admitted {
+        if let Err(error) = status {
+            ops.revoke(error);
+        }
     }
     req.outcome = match status {
         Ok(()) => OUTCOME_OK,
@@ -527,11 +572,26 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
     };
     crate::image::wipe(&mut req.password.bytes);
     req.password.len = 0;
-    if let Err(error) = UserSlice::new(user, size).writer().write(&req) {
-        context.revoke(error);
+    if let Err(error) = write_out(req) {
+        if admitted && status.is_ok() {
+            ops.revoke(error);
+        }
         return Err(error);
     }
     status
+}
+
+fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
+    context.check_domain()?;
+    if context.sep.key_context_failed.load(Relaxed) {
+        return Err(EIO);
+    }
+    let size = core::mem::size_of::<AuthPassword>();
+    // `req` wipes the password when it drops, on every path.
+    let mut req: AuthPassword = UserSlice::new(user, size).reader().read()?;
+    auth_password_req(context, &mut req, |out| {
+        UserSlice::new(user, size).writer().write(out)
+    })
 }
 
 /// A context file's release.
@@ -543,4 +603,429 @@ unsafe extern "C" fn release_context(pointer: *mut c_void) {
     // SAFETY: the foreign Arc the file held, given back exactly once.
     let context = unsafe { <Arc<Context> as ForeignOwnable>::from_foreign(pointer) };
     context.close();
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_key_context_auth_password)]
+mod tests {
+    use super::*;
+    use crate::key_context_state::{Phase, State};
+    use crate::key_request::RequestIds;
+    use core::cell::RefCell;
+
+    struct FakeInner {
+        bag: Option<u32>,
+        life: State,
+        ids: RequestIds,
+        new_request_err: Option<Error>,
+        execute_result: Result,
+        execute_calls: u32,
+        revoke_calls: u32,
+    }
+
+    struct FakeAuthContext(RefCell<FakeInner>);
+
+    impl FakeAuthContext {
+        fn new(bag: Option<u32>) -> Self {
+            Self(RefCell::new(FakeInner {
+                bag,
+                life: State::new(),
+                ids: RequestIds::new(),
+                new_request_err: None,
+                execute_result: Ok(()),
+                execute_calls: 0,
+                revoke_calls: 0,
+            }))
+        }
+    }
+
+    impl PasswordAuthOps for FakeAuthContext {
+        type Request = u64;
+
+        fn bag(&self) -> Option<u32> {
+            self.0.borrow().bag
+        }
+
+        fn new_request(&self, id: u64, _deadline_ns: u64) -> Result<Self::Request> {
+            if let Some(error) = self.0.borrow_mut().new_request_err.take() {
+                return Err(error);
+            }
+            Ok(id)
+        }
+
+        fn authenticate(&self, request: &Self::Request) -> Result {
+            let mut inner = self.0.borrow_mut();
+            inner.ids.check(*request)?;
+            inner.life.authenticate()?;
+            inner.ids.admit(*request)
+        }
+
+        fn execute_auth(
+            &self,
+            _bag: crate::sks::DesignateUser,
+            _pw: &[u8],
+            _request: &Self::Request,
+        ) -> Result {
+            let mut inner = self.0.borrow_mut();
+            inner.execute_calls += 1;
+            let result = inner.execute_result;
+            let _ = inner.life.authenticated(result);
+            result
+        }
+
+        fn revoke(&self, reason: Error) {
+            let mut inner = self.0.borrow_mut();
+            inner.revoke_calls += 1;
+            inner.life.revoke(reason);
+        }
+    }
+
+    fn make_req(id: u64, pw: &[u8]) -> AuthPassword {
+        let mut bytes = [0u8; keys::PASSWORD_MAX];
+        let copy = pw.len().min(keys::PASSWORD_MAX);
+        bytes[..copy].copy_from_slice(&pw[..copy]);
+        AuthPassword {
+            id,
+            timeout_ms: 1000,
+            outcome: 0,
+            password: keys::Password {
+                len: pw.len() as u32,
+                reserved: 0,
+                bytes,
+            },
+        }
+    }
+
+    fn assert_wiped(out: &AuthPassword, expected_outcome: u32) {
+        assert_eq!(out.outcome, expected_outcome);
+        assert_eq!(out.password.len, 0);
+        assert!(out.password.bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn invalid_password_leaves_new_context_usable() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        let mut writes = 0u32;
+
+        // Empty password: EINVAL, wipes caller buffer, context stays New.
+        let mut empty = make_req(1, b"");
+        empty.password.bytes[0] = b'z';
+        assert_eq!(
+            auth_password_req(&ctx, &mut empty, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        // Oversized password length.
+        let mut too_long = make_req(2, b"x");
+        too_long.password.len = (keys::PASSWORD_MAX + 1) as u32;
+        assert_eq!(
+            auth_password_req(&ctx, &mut too_long, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        // Non-zero password reserved field.
+        let mut bad_res = make_req(3, b"secret");
+        bad_res.password.reserved = 1;
+        assert_eq!(
+            auth_password_req(&ctx, &mut bad_res, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::New);
+            assert_eq!(inner.life.reason, None);
+            assert_eq!(inner.execute_calls, 0);
+            assert_eq!(inner.revoke_calls, 0);
+        }
+        assert_eq!(writes, 3);
+
+        // Subsequent valid password succeeds on the same context and wipes its copy.
+        let mut valid = make_req(4, b"correct-horse");
+        assert_eq!(
+            auth_password_req(&ctx, &mut valid, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_OK);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(writes, 4);
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Authorized);
+        assert_eq!(inner.life.reason, None);
+        assert_eq!(inner.execute_calls, 1);
+        assert_eq!(inner.revoke_calls, 0);
+    }
+
+    #[test]
+    fn request_alloc_and_cancel_ahead_errors_do_not_revoke_new_context() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        let mut writes = 0u32;
+
+        ctx.0.borrow_mut().new_request_err = Some(ENOMEM);
+        let mut oom_req = make_req(1, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut oom_req, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(ENOMEM)
+        );
+        assert!(ctx.0.borrow().life.phase == Phase::New);
+        assert_eq!(ctx.0.borrow().revoke_calls, 0);
+
+        assert_eq!(ctx.0.borrow_mut().ids.cancel_ahead(5), Ok(true));
+        let mut canceled_req = make_req(5, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut canceled_req, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(ECANCELED)
+        );
+        assert!(ctx.0.borrow().life.phase == Phase::New);
+        assert_eq!(ctx.0.borrow().revoke_calls, 0);
+        assert_eq!(writes, 2);
+
+        let mut next_req = make_req(6, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut next_req, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_OK);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(writes, 3);
+        assert!(ctx.0.borrow().life.phase == Phase::Authorized);
+    }
+
+    #[test]
+    fn repeat_auth_password_does_not_revoke_authorized_context() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        let mut first = make_req(1, b"pass");
+        assert_eq!(auth_password_req(&ctx, &mut first, |_| Ok(())), Ok(()));
+        assert!(ctx.0.borrow().life.phase == Phase::Authorized);
+
+        let mut writes = 0u32;
+        // Repeat with rising id and valid password -> EKEYREVOKED, wipes buffer, stays Authorized.
+        let mut second = make_req(2, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut second, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EKEYREVOKED)
+        );
+        // Repeat with reused id -> EINVAL, wipes buffer, stays Authorized.
+        let mut dup_id = make_req(1, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut dup_id, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        // Repeat with empty password -> EINVAL, wipes buffer, stays Authorized.
+        let mut bad_pw = make_req(3, b"");
+        assert_eq!(
+            auth_password_req(&ctx, &mut bad_pw, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Authorized);
+        assert_eq!(inner.life.reason, None);
+        assert_eq!(inner.execute_calls, 1);
+        assert_eq!(inner.revoke_calls, 0);
+        assert_eq!(writes, 3);
+    }
+
+    #[test]
+    fn concurrent_auth_password_does_not_revoke_authenticating_context() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        {
+            let mut inner = ctx.0.borrow_mut();
+            assert_eq!(inner.ids.admit(1), Ok(()));
+            assert_eq!(inner.life.authenticate(), Ok(()));
+        }
+
+        let mut writes = 0u32;
+        let mut second = make_req(2, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx, &mut second, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EKEYREVOKED)
+        );
+
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Authenticating);
+        assert_eq!(inner.life.reason, None);
+        assert_eq!(inner.execute_calls, 0);
+        assert_eq!(inner.revoke_calls, 0);
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn pre_admission_copyout_error_does_not_revoke_context() {
+        // Copyout failure on a pre-admission error keeps a New context usable.
+        let ctx = FakeAuthContext::new(Some(1000));
+        assert_eq!(ctx.0.borrow_mut().ids.cancel_ahead(5), Ok(true));
+        let mut canceled_req = make_req(5, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut canceled_req, |out| {
+                assert_wiped(out, OUTCOME_FAILED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::New);
+            assert_eq!(inner.life.reason, None);
+            assert_eq!(inner.revoke_calls, 0);
+        }
+
+        // Early header/bag/timeout errors also wipe and copyout without revoking.
+        let mut bad_id = make_req(0, b"secret");
+        let mut writes = 0u32;
+        assert_eq!(
+            auth_password_req(&ctx, &mut bad_id, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EINVAL)
+        );
+        assert_eq!(writes, 1);
+        assert!(ctx.0.borrow().life.phase == Phase::New);
+        assert_eq!(ctx.0.borrow().revoke_calls, 0);
+
+        let no_bag = FakeAuthContext::new(None);
+        let mut no_bag_req = make_req(1, b"secret");
+        assert_eq!(
+            auth_password_req(&no_bag, &mut no_bag_req, |out| {
+                writes += 1;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EOPNOTSUPP)
+        );
+        assert_eq!(writes, 2);
+        assert!(no_bag.0.borrow().life.phase == Phase::New);
+        assert_eq!(no_bag.0.borrow().revoke_calls, 0);
+
+        // Authorize the New context, then verify pre-admission copyout failure leaves it intact.
+        let mut valid = make_req(6, b"pass");
+        assert_eq!(auth_password_req(&ctx, &mut valid, |_| Ok(())), Ok(()));
+        assert!(ctx.0.borrow().life.phase == Phase::Authorized);
+
+        let mut repeat = make_req(7, b"secret");
+        assert_eq!(
+            auth_password_req(&ctx, &mut repeat, |out| {
+                assert_wiped(out, OUTCOME_FAILED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Authorized);
+        assert_eq!(inner.life.reason, None);
+        assert_eq!(inner.revoke_calls, 0);
+    }
+
+    #[test]
+    fn enclave_rejection_revokes_and_reports_outcome() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        ctx.0.borrow_mut().execute_result = Err(EACCES);
+        let mut req = make_req(1, b"wrong");
+        let mut out_outcome = u32::MAX;
+
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                out_outcome = out.outcome;
+                assert_wiped(out, OUTCOME_NOT_MATCHED);
+                Ok(())
+            }),
+            Err(EACCES)
+        );
+        assert_eq!(out_outcome, OUTCOME_NOT_MATCHED);
+        {
+            let inner = ctx.0.borrow();
+            assert!(inner.life.phase == Phase::Revoking);
+            assert_eq!(inner.life.reason, Some(EACCES));
+            assert_eq!(inner.revoke_calls, 1);
+        }
+
+        let ctx_io = FakeAuthContext::new(Some(1000));
+        ctx_io.0.borrow_mut().execute_result = Err(EIO);
+        let mut req_io = make_req(1, b"pass");
+        assert_eq!(
+            auth_password_req(&ctx_io, &mut req_io, |out| {
+                out_outcome = out.outcome;
+                assert_wiped(out, OUTCOME_FAILED);
+                Ok(())
+            }),
+            Err(EIO)
+        );
+        assert_eq!(out_outcome, OUTCOME_FAILED);
+        assert!(ctx_io.0.borrow().life.phase == Phase::Revoking);
+        assert_eq!(ctx_io.0.borrow().life.reason, Some(EIO));
+
+        // Copyout failure after an enclave error does not double-revoke or clobber reason.
+        let ctx_fault = FakeAuthContext::new(Some(1000));
+        ctx_fault.0.borrow_mut().execute_result = Err(EACCES);
+        let mut req_fault = make_req(1, b"wrong");
+        assert_eq!(
+            auth_password_req(&ctx_fault, &mut req_fault, |out| {
+                assert_wiped(out, OUTCOME_NOT_MATCHED);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        let inner = ctx_fault.0.borrow();
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(EACCES));
+        assert_eq!(inner.revoke_calls, 1);
+    }
+
+    #[test]
+    fn copyout_error_revokes_after_authenticated() {
+        let ctx = FakeAuthContext::new(Some(1000));
+        let mut req = make_req(1, b"pass");
+
+        assert_eq!(
+            auth_password_req(&ctx, &mut req, |out| {
+                assert_wiped(out, OUTCOME_OK);
+                Err(EFAULT)
+            }),
+            Err(EFAULT)
+        );
+        let inner = ctx.0.borrow();
+        assert!(inner.life.phase == Phase::Revoking);
+        assert_eq!(inner.life.reason, Some(EFAULT));
+        assert_eq!(inner.revoke_calls, 1);
+    }
 }

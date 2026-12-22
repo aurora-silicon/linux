@@ -153,8 +153,26 @@ integrity_key_size:<bytes>
 
 sector_size:<bytes>
     Use <bytes> as the encryption unit instead of 512 bytes sectors.
-    This option can be in range 512 - 4096 bytes and must be power of two.
+    This option can be in range 512 - PAGE_SIZE bytes, further limited by
+    the block layer's maximum block size, and must be power of two.
     Virtual device will announce this size as a minimal IO and logical sector.
+
+    An encryption unit larger than 4096 bytes can only be used on a system
+    whose PAGE_SIZE is at least that large, so such a mapping is not
+    portable across architectures and is unsuitable for portable on-disk
+    formats such as LUKS.
+
+    An encryption sector larger than the unit the underlying device writes
+    atomically can be torn by a power failure, leaving part of the sector
+    written and part not. A device that advertises no atomic write unit
+    gives no such guarantee beyond a single logical block, so this is
+    already possible at 4096 bytes; a larger sector widens the window.
+    With XTS and ECB the torn sector decrypts to a mixture of old and new
+    data, as a torn write does on an unencrypted device. With chaining
+    modes the block at the tear also decrypts to garbage, with AEAD the
+    whole sector fails authentication, and with the wide-block diffusers
+    the whole sector decrypts to garbage. Use a large sector only where
+    losing a sector to a power failure is acceptable.
 
 iv_large_sectors
    IV generators will use sector number counted in <sector_size> units
@@ -185,6 +203,21 @@ Module parameters::
       cores), but it also causes overhead. The user should tune this parameters to
       fit the actual workload.
 
+
+   inline_bulk_writes
+      Disabled by default. Inline encryption can improve sequential write
+      throughput at the cost of higher latency for competing reads. To opt
+      in, pass dm_crypt.inline_bulk_writes=Y on the kernel command line.
+      At runtime, write Y or N to
+      /sys/module/dm_crypt/parameters/inline_bulk_writes to enable or
+      disable the policy for subsequent I/O on all eligible mappings.
+
+      When enabled, ordinary writes of 64 KiB or more can be encrypted in the
+      submitting task when the backing queue requests it. The T8103-class
+      Apple ANS2 transport sets this hint. It applies to synchronous AES-XTS
+      with plain64 IVs and 512-byte sectors smaller than the native logical
+      block size. Small writes use the workqueue. An explicit
+      no_write_workqueue mapping retains its configured behaviour.
 
 Example scripts
 ===============
