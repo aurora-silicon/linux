@@ -162,6 +162,8 @@ static int dcp_peer_limited_stop_v27(struct apple_dcp *dcp, struct apple_dcp *pe
 
 static void dcp_peer_transition_end(struct apple_dcp *dcp)
 {
+	bool returned = false;
+
 	scoped_guard(mutex, &dcp_peer_lock) {
 		WRITE_ONCE(dcp->peer_transition_seq,
 			   dcp->peer_transition_seq + 1);
@@ -170,8 +172,13 @@ static void dcp_peer_transition_end(struct apple_dcp *dcp)
 		smp_store_release(&dcp->peer_transition_active, false);
 		if (dcp->peer_release_pending)
 			dcp_peer_release_locked(dcp);
+		/* Recalled meanwhile, and no pair came of it that would stop. */
+		if (dcp->hw.v27_peer_role == DCP_PEER_SHARED && !dcp_peer_pair_live_locked(dcp))
+			returned = dcp_peer_give_back_locked(dcp);
 	}
 	wake_up_all(&dcp_peer_stop_wq);
+	if (returned)
+		dcp_fabric_peer_returned(dcp);
 }
 
 int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr,
@@ -352,6 +359,17 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		};
 		dev_info(dcp->dev, "paired DRM mode ready: timing=%u color=%u min_vrr=%#x\n",
 			 timing, color, min_vrr);
+	}
+	/* No picture came up: a half-made pair would keep the lent engine. */
+	if (ret && ret != -ETIMEDOUT && dcp->hw.v27_peer_role == DCP_PEER_SHARED &&
+	    READ_ONCE(dcp->peer_tiling.vftg)) {
+		int err = dcp_peer_probe_quiesce(dcp, peer, false);
+
+		if (!err)
+			err = dcp_peer_restore_primary(dcp);
+		/* -EOPNOTSUPP: this engine is on again. The mode still failed. */
+		if (err != -EOPNOTSUPP)
+			ret = err;
 	}
 peer_unlock:
 	/* Only a clean handback can fall through to single-pipe programming. */

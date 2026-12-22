@@ -235,6 +235,10 @@ static void dcp_peer_shared_lost_locked(struct apple_dcp *owner)
 		WRITE_ONCE(peer->crashed, true);
 	else
 		dcp_fabric_peer_returned(peer);
+	/* Its display is left with the modes one engine drives. */
+	owner->peer_recalled = true;
+	if (!owner->crashed && !owner->peer_unbinding && READ_ONCE(owner->connector))
+		dcp_queue_hotplug(READ_ONCE(owner->connector));
 }
 
 /* A detached transport cannot witness retirement. Never restart either half. */

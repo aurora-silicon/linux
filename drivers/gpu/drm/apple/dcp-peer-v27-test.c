@@ -713,6 +713,14 @@ static void dcp_peer_test_returned(struct apple_dcp *dcp)
 	dcp_peer_test_returns++;
 }
 
+static unsigned long dcp_peer_test_delay;
+
+static void dcp_peer_test_returned_after(struct apple_dcp *dcp, unsigned long delay)
+{
+	dcp_peer_test_returns++;
+	dcp_peer_test_delay = delay;
+}
+
 /* Take the pair up at the paired mode, as the desktop does. */
 static struct apple_dcp *dcp_peer_shared_pair(struct kunit *test)
 {
@@ -803,9 +811,17 @@ static void dcp_peer_shared_unused_recall_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
 	/* Its route failed: the first display is looked at again. */
 	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned_after,
+				   dcp_peer_test_returned_after);
 	dcp_peer_test_returns = 0;
-	dcp_peer_taken_v27(f->peer, false);
-	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+	/* Tried again a few times, never at once, then left alone. */
+	for (unsigned int i = 0; i < DCP_PEER_REFUSALS + 2; i++) {
+		KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+		dcp_peer_taken_v27(f->peer, false);
+		KUNIT_EXPECT_EQ(test, !!f->peer->peer_promised, i < DCP_PEER_REFUSALS);
+	}
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, DCP_PEER_REFUSALS);
+	KUNIT_EXPECT_GE(test, dcp_peer_test_delay, HZ);
 	/* Without display IDs a pair needs a new link to be offered again. */
 	scoped_guard(mutex, &dcp_peer_lock)
 		dcp_peer_lend_again_locked(dcp);
@@ -867,6 +883,59 @@ static void dcp_peer_shared_idle_crash_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
 	KUNIT_EXPECT_FALSE(test, f->peer->crashed);
 	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_unusable_v27(f->peer));
+}
+
+/* The lent engine does not come back from a sleep: the other one goes on alone. */
+static void dcp_peer_shared_peer_lost_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	f->peer->crashed = true;
+	dcp_peer_drop(f->peer);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_unusable_v27(f->peer));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_unusable_v27(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+}
+
+/* Recalled during a mode set that ends without a pair: nothing would stop. */
+static void dcp_peer_shared_transition_recall_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	dcp_peer_test_returns = 0;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp->peer_transition_active = true;
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	dcp_peer_transition_end(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+}
+
+/* The paired mode set fails half-way: the lent engine is free to recall. */
+static void dcp_peer_shared_failed_mode_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->merge = true;
+	f->reject_insert = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+	KUNIT_EXPECT_FALSE(test, dcp->peer_tiling.vftg || f->peer->peer_tiling.vftg);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 }
 
 static struct kunit_case dcp_peer_v27_cases[] = {
@@ -885,6 +954,9 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_off_recall_test),
 	KUNIT_CASE(dcp_peer_shared_crash_test),
 	KUNIT_CASE(dcp_peer_shared_idle_crash_test),
+	KUNIT_CASE(dcp_peer_shared_peer_lost_test),
+	KUNIT_CASE(dcp_peer_shared_transition_recall_test),
+	KUNIT_CASE(dcp_peer_shared_failed_mode_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
 	KUNIT_CASE(dcp_peer_refusal_test),
 	KUNIT_CASE(dcp_peer_partial_stop_test),

@@ -404,7 +404,7 @@ static bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
 
-	return dcp_typec_route_fixed_output_busy(route) ||
+	return dcp_typec_route_fixed_output_busy(route) || dcp_peer_unusable_v27(dcp) ||
 	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
 }
 
@@ -7086,10 +7086,16 @@ void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms)
 }
 
 /* @dcp's pair gave its second engine back: route the display that waits. */
+void dcp_fabric_peer_returned_after(struct apple_dcp *dcp, unsigned long delay)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_peer_returned_after, dcp, delay);
+	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, delay);
+}
+
 void dcp_fabric_peer_returned(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_peer_returned, dcp);
-	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, 0);
+	dcp_fabric_peer_returned_after(dcp, 0);
 }
 
 /* typec_hybrid_first was written: apply it now, past any cooldown. */

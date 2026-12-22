@@ -101,6 +101,8 @@ void dcp_peer_taken_v27(struct apple_dcp *peer, bool routed);
 void dcp_peer_freed_v27(struct apple_dcp *peer);
 unsigned long dcp_peer_lend_check_v27(struct apple_dcp *dcp);
 void dcp_fabric_peer_returned(struct apple_dcp *dcp);
+void dcp_fabric_peer_returned_after(struct apple_dcp *dcp, unsigned long delay);
+bool dcp_peer_unusable_v27(struct apple_dcp *dcp);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);

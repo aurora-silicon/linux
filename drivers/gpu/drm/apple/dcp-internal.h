@@ -1001,6 +1001,7 @@ struct apple_dcp {
 	u32 peer_saved_ids[2];
 	unsigned long peer_promised;
 	bool peer_taken;
+	u8 peer_refusals;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */

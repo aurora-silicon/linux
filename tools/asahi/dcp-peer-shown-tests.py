@@ -37,7 +37,7 @@ def extract_fn(src: str, name: str) -> str:
 
 
 h17p_slice = H17P[H17P.index('#define IOMFB_DROPPED_MAX'):H17P.index('\n/* The H17P swap boundary')]
-forget_fn = "static void dcp_fabric_peer_returned(struct apple_dcp *dcp) { (void)dcp; }\n" + '\n'.join((extract_fn(V26, 'dcp_peer_shared_lost_locked'),
+forget_fn = "static void dcp_fabric_peer_returned(struct apple_dcp *dcp) { (void)dcp; }\nstatic void dcp_queue_hotplug(void *connector) { (void)connector; }\nstatic bool dcp_peer_pair_live_locked(struct apple_dcp *dcp) { (void)dcp; return true; }\nstatic bool dcp_peer_give_back_locked(struct apple_dcp *dcp) { (void)dcp; return false; }\n" + '\n'.join((extract_fn(V26, 'dcp_peer_shared_lost_locked'),
                        extract_fn(V26, 'dcp_peer_quarantine_locked'),
                        extract_fn(RUNTIME, 'dcp_peer_timeout_v27'),
                        extract_fn(V26, 'dcp_peer_forget')))
@@ -251,6 +251,8 @@ struct apple_dcp {
 	struct dcp_peer_tiling peer_tiling;
 	struct dcp_peer_frames_v27 peer_frames;
 	bool peer_unbinding, peer_stop_owed, peer_quarantined, peer_release_pending, crashed;
+	bool peer_recalled;
+	void *connector;
 	struct { int v27_peer_role; } hw;
 	bool mode_state;
 	void *peer_session;

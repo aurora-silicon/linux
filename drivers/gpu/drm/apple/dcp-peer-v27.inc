@@ -398,15 +398,38 @@ bool dcp_peer_recall_v27(struct apple_dcp *peer)
 	return busy;
 }
 
-/* The route that took @peer is up, or has failed. */
+#define DCP_PEER_REFUSALS	3
+
+/*
+ * The route that took @peer is up, or has failed. A display that waits tries
+ * again when the promise ends, a few times. Then the pair may have @peer back.
+ */
 void dcp_peer_taken_v27(struct apple_dcp *peer, bool routed)
 {
-	if (peer->hw.v27_peer_role != DCP_PEER_SHARED)
+	struct drm_crtc *crtc;
+
+	if (peer->hw.v27_peer_role != DCP_PEER_SHARED || !peer->crtc)
 		return;
-	scoped_guard(mutex, &dcp_peer_lock)
-		peer->peer_taken = false;
-	if (!routed)
-		dcp_peer_freed_v27(peer);
+	guard(mutex)(&dcp_peer_lock);
+	peer->peer_taken = false;
+	if (routed) {
+		peer->peer_refusals = 0;
+		return;
+	}
+	drm_for_each_crtc(crtc, peer->crtc->base.dev) {
+		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+		if (!p || p == peer || !p->peer_recalled || p->peer_unbinding)
+			continue;
+		if (peer->peer_refusals < DCP_PEER_REFUSALS) {
+			peer->peer_refusals++;
+			peer->peer_promised = (jiffies + msecs_to_jiffies(DCP_PEER_PROMISE_MS)) ?: 1;
+			dcp_fabric_peer_returned_after(p, msecs_to_jiffies(DCP_PEER_PROMISE_MS));
+		} else if (READ_ONCE(p->connector)) {
+			dcp_queue_hotplug(READ_ONCE(p->connector));
+		}
+		return;
+	}
 }
 
 /*
@@ -420,6 +443,7 @@ void dcp_peer_freed_v27(struct apple_dcp *peer)
 	if (peer->hw.v27_peer_role != DCP_PEER_SHARED || !peer->crtc)
 		return;
 	guard(mutex)(&dcp_peer_lock);
+	peer->peer_refusals = 0;
 	drm_for_each_crtc(crtc, peer->crtc->base.dev) {
 		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
@@ -457,6 +481,12 @@ unsigned long dcp_peer_lend_check_v27(struct apple_dcp *dcp)
 	if (con)
 		dcp_queue_hotplug(con);
 	return 0;
+}
+
+/* A lent engine that is lost may still scan out: no display gets it. */
+bool dcp_peer_unusable_v27(struct apple_dcp *dcp)
+{
+	return dcp->hw.v27_peer_role == DCP_PEER_SHARED && READ_ONCE(dcp->crashed);
 }
 
 /* The display that took @dcp's peer left: reserve it again for the pair. */
