@@ -1845,7 +1845,11 @@
 			status = "disabled";
 		};
 
-		/* No devices on this bus on the J700. */
+		/*
+		 * Keep this disabled on the J700: the first register write of the SPI
+		 * driver hangs the machine until the watchdog resets it. The IPSW ADT
+		 * lists a DP855 panel controller here, but the live ADT does not.
+		 */
 		spi3: spi@38510c000 {
 			compatible = "apple,t8140-spi", "apple,t8103-spi";
 			reg = <0x3 0x8510c000 0x0 0x4000>;
