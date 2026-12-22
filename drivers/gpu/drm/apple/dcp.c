@@ -3608,7 +3608,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	/* a tiled display's second half comes in on the port's dpin1 */
 	dfp_port = port && READ_ONCE(dcp->split.active) ? 2 : dcp->dptx_dfp_port;
-	if (apple_mst_probe_enabled() && !port && !dcp->dptx_tunnel)
+	if (apple_mst_probe_enabled() && !port)
 		dcp_typec_mst_probe(dcp, dfp_port);
 	if (dcp_is_ext26(dcp)) {
 		ret = dcp_direct_crossbar_link(dcp, false);
