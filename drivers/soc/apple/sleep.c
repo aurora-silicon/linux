@@ -167,7 +167,7 @@ struct aura_s2r_mailbox {
 #define WDT_WD2_CTL_IRQ_STATUS	BIT(1)
 #define WDT_TICKS_PER_S		24000000
 /* The sleep's own safety net: ADT /arm-io/wdt simple-reconfig-wdog-icc-time. */
-#define WDT_SLEEP_SECS		12	/* TEST B25: 5 */
+#define WDT_SLEEP_SECS		5
 /* Device suspend and resume can take a while, and nothing else recovers a hang in them. */
 #define WDT_SUSPEND_SECS	120
 
@@ -8191,6 +8191,10 @@ static void sleep_b25_status(struct apple_sleep *s, const char *where)
 	dev_info(s->dev, "TEST B25 %s: wake status/mask%s\n", where, line);
 }
 
+static bool sleep_b25_hold = true;
+module_param_named(b25_hold, sleep_b25_hold, bool, 0644);
+MODULE_PARM_DESC(b25_hold, "TEST B25: wait 4 s at the last point to turn back, then refuse the sleep");
+
 static int apple_sleep_enter(suspend_state_t state)
 {
 	struct apple_sleep *s = apple_sleep;
@@ -8492,6 +8496,18 @@ static int apple_sleep_enter(suspend_state_t state)
 	if (!ret) {
 		if (!s->soc->own_wake)
 			sleep_b25_status(s, "last point to turn back");
+		if (!s->soc->own_wake && READ_ONCE(sleep_b25_hold)) {
+			int i;
+
+			for (i = 0; i < 16; i++) {
+				mdelay(250);
+				sleep_b25_status(s, "holding");
+			}
+			dev_info(s->dev, "TEST B25: held 4 s, refusing the sleep\n");
+			ret = -EBUSY;
+		}
+	}
+	if (!ret) {
 		sleep_note(s, 0x43);
 		ret = apple_sleep_enclave_stop(s);
 	}
