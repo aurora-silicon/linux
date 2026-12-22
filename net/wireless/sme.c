@@ -18,6 +18,7 @@
 #include <net/iw_handler.h>
 #include <net/cfg80211.h>
 #include <net/rtnetlink.h>
+#include <kunit/visibility.h>
 #include "nl80211.h"
 #include "reg.h"
 #include "rdev-ops.h"
@@ -1561,6 +1562,7 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_CFG80211_KUNIT(cfg80211_connect);
 
 int cfg80211_disconnect(struct cfg80211_registered_device *rdev,
 			struct net_device *dev, u16 reason, bool wextev)
