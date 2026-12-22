@@ -939,7 +939,7 @@ struct apple_sleep_soc {
 	bool pen_deep;
 	/*
 	 * The stopped cores take their deep WFI before the boot core's last mile, not after
-	 * the commit (apple_sleep.early_wfi): XNU's order (T8142, J813 ten-core trace).
+	 * the commit: XNU's order (T8142, J813 ten-core trace).
 	 */
 	bool early_cpu_wfi;
 	/* Skip CoreSight external debug (0x210010000) reads/writes (SErrors on T8152). */
@@ -3257,13 +3257,9 @@ static void t8140_deep_wfi_arm(void)
  * WD2 resets the SoC ~5 s after the commit: the J815's signature on every committing sleep (note
  * 0x65, P complex BUSY). Set right before each core's last deep WFI, never for idle (a core that
  * powered off in Linux's idle would not come back); a reset follows, so nothing restores it.
- * apple_sleep.m5_pwrdn=0 leaves it alone (A/B).
  */
 #define SLEEP_M5_C1_6		sys_reg(3, 5, 15, 1, 6)
 #define SLEEP_M5_C1_6_PWRDN	GENMASK_ULL(28, 26)
-static bool sleep_m5_pwrdn = true;
-module_param_named(m5_pwrdn, sleep_m5_pwrdn, bool, 0644);
-MODULE_PARM_DESC(m5_pwrdn, "T8142: set S3_5_C15_C1_6[28:26] before each core's last deep WFI");
 
 /* Probe: each core's value as the boot left it (E cores powered off in b45, the boot core's P complex did not). */
 static void t8142_c1_6_read(void *info)
@@ -3283,8 +3279,8 @@ static void t8142_c1_6_report(struct device *dev)
 	for_each_online_cpu(cpu) {
 		n += scnprintf(line + n, sizeof(line) - n, " %d:%llx", cpu, v[cpu]);
 	}
-	dev_info(dev, "probe: S3_5_C15_C1_6 per cpu (boot cpu%d; bits 28:26 = 0x1c000000 set before each last WFI: %s):%s\n",
-		 raw_smp_processor_id(), READ_ONCE(sleep_m5_pwrdn) ? "yes" : "no, m5_pwrdn=0", line);
+	dev_info(dev, "probe: S3_5_C15_C1_6 per cpu (boot cpu%d; bits 28:26 = 0x1c000000 set before each last WFI):%s\n",
+		 raw_smp_processor_id(), line);
 	kfree(v);
 }
 
@@ -3293,7 +3289,7 @@ static void t8142_c1_6_report(struct device *dev)
  * cluster * 0x1000000 + core * 0x100000, the T6040 layout). XNU's ml_arm_sleep (26B131 kc
  * +0x4ed7470) unlocks it (EDLAR := 0xc5acce55) and writes EDPRCR := 0 on every core, boot and
  * secondary, right before arm64_prepare_for_sleep(1); with EDPRCR.CORENPDRQ left set a core only
- * emulates its power-down. apple_sleep.ed_release=0 leaves it alone (A/B).
+ * emulates its power-down.
  */
 #define T8142_ED_BASE_PA	0x210010000ULL
 #define T8142_ED_CLUSTER_STRIDE	0x1000000ULL
@@ -3306,9 +3302,6 @@ static void t8142_c1_6_report(struct device *dev)
 #define T8142_ED_CORES		6
 static void __iomem *t8142_ed[T8142_ED_CLUSTERS][T8142_ED_CORES];
 static unsigned int t8142_ed_affinity = 2;
-static bool sleep_ed_release = true;
-module_param_named(ed_release, sleep_ed_release, bool, 0644);
-MODULE_PARM_DESC(ed_release, "T8142: EDLAR unlock + EDPRCR := 0 before each core's last deep WFI");
 
 static void t8142_ed_unmap(void *p)
 {
@@ -3335,8 +3328,8 @@ static void t8142_ed_map(struct device *dev, unsigned int cluster_affinity)
 		t8142_ed[c][k] = ed;
 		n++;
 	}
-	dev_info(dev, "probe: %u external debug windows mapped (EDPRCR := 0 before each last WFI: %s)\n",
-		 n, READ_ONCE(sleep_ed_release) ? "yes" : "no, ed_release=0");
+	dev_info(dev, "probe: %u external debug windows mapped (EDPRCR := 0 before each last WFI)\n",
+		 n);
 }
 
 /* The dry run: every core's EDPRCR/EDPRSR, read from the boot core while all are up and held */
@@ -3366,7 +3359,7 @@ static void t8142_ed_release(void)
 	unsigned int k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 	void __iomem *ed;
 
-	if (!READ_ONCE(sleep_ed_release) || c >= T8142_ED_CLUSTERS || k >= T8142_ED_CORES)
+	if (c >= T8142_ED_CLUSTERS || k >= T8142_ED_CORES)
 		return;
 	ed = t8142_ed[c][k];
 	if (!ed)
@@ -3380,16 +3373,12 @@ static void t8142_ed_release(void)
  * not). With VHE, sleep_deep_wfi_arm's cntp/cntv_ctl_el0 reach the EL2 timers only; the EL1
  * pair (_EL02) is what macOS masks (per-core init: cntp_ctl = 2). XNU's core-offline path
  * (26B131 kc +0x4ed69d4) also stops the core PMU (PMCR0 := 0) before its deep WFI.
- * apple_sleep.m5_quiet=0 leaves them alone (A/B).
  */
 #define T8142_PMCR0		sys_reg(3, 1, 15, 0, 0)
 #define T8142_UPMCR0		sys_reg(3, 7, 15, 0, 4)
 #define T8142_UPMSR		sys_reg(3, 7, 15, 6, 4)
 #define T8142_VM_TMR_FIQ_ENA	sys_reg(3, 5, 15, 1, 3)
 #define T8142_CLPC_C5_0		sys_reg(3, 7, 15, 5, 0)
-static bool sleep_m5_quiet = true;
-module_param_named(m5_quiet, sleep_m5_quiet, bool, 0644);
-MODULE_PARM_DESC(m5_quiet, "T8142: mask the EL1 timers and stop the core PMU before each core's last deep WFI");
 
 /*
  * The last WFI at EL1, not EL2. Under aura on J815 (kit v10, 2026-11-16), macOS's own sleep
@@ -3423,13 +3412,9 @@ MODULE_PARM_DESC(el1_wfi, "T8142: take the last WFI at EL1: 0 no, 1 boot core, 2
  * flag and only then runs the platform quiesce actions, the PMGR's last mile and the S2R
  * timer among them. Thomas's J813 trace (all ten cores, 27.2, 2026-11-16) has it so: the nine
  * stop bits at -6.7..-6.06 ms, the boot core's first PCIe word at -5.79 ms, the timer at 0.
- * Linux held them in WFE through the memory stop and the clusters' off words and released
- * them after the timer (#1963's T6050 order). 1 (default): XNU's order, the cores in their
- * deep WFI before the last mile; 0: after the commit, as before.
+ * A SoC with early_cpu_wfi does as XNU; the others hold the cores in WFE through the memory
+ * stop and the clusters' off words and release them after the timer (#1963's T6050 order).
  */
-static bool sleep_early_wfi = true;
-module_param_named(early_wfi, sleep_early_wfi, bool, 0644);
-MODULE_PARM_DESC(early_wfi, "T8142: stopped cores take their deep WFI before the last mile (XNU's order), not after the commit");
 #define SLEEP_EARLY_WFI_SETTLE_US	300
 
 /*
@@ -3610,16 +3595,13 @@ static bool t8142_el1_wfi_here(void)
 
 static void t8142_deep_wfi_arm(void)
 {
-	if (READ_ONCE(sleep_m5_pwrdn) && is_kernel_in_hyp_mode())
+	if (is_kernel_in_hyp_mode()) {
 		sysreg_clear_set_s(SLEEP_M5_C1_6, 0, SLEEP_M5_C1_6_PWRDN);
-	if (READ_ONCE(sleep_m5_quiet)) {
-		if (is_kernel_in_hyp_mode()) {
-			write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTP_CTL_EL02);
-			write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTV_CTL_EL02);
-		}
-		write_sysreg_s(0, T8142_PMCR0);
-		isb();
+		write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTP_CTL_EL02);
+		write_sysreg_s(ARCH_TIMER_CTRL_IT_MASK, SYS_CNTV_CTL_EL02);
 	}
+	write_sysreg_s(0, T8142_PMCR0);
+	isb();
 	t8142_ed_release();
 	t8140_deep_wfi_arm();
 	if (t8142_el1_wfi_here()) {
@@ -7440,7 +7422,7 @@ static void t8142_post_commit_probe(struct apple_sleep *s, unsigned int ms);
 static int apple_sleep_commit(unsigned long unused)
 {
 	struct apple_sleep *s = apple_sleep;
-	bool early;
+	bool early = s->soc->early_cpu_wfi;
 
 	if (s->soc->ops->commit_begin)
 		s->soc->ops->commit_begin(s);
@@ -7454,7 +7436,6 @@ static int apple_sleep_commit(unsigned long unused)
 	sleep_note(s, 0x60);
 	WRITE_ONCE(t8142_obs_boot_wfi, 0);
 	WRITE_ONCE(t8142_obs_wfi_back, 0);
-	early = s->soc->early_cpu_wfi && READ_ONCE(sleep_early_wfi);
 	if (early) {
 		/* Released before the stop: each core goes from its stop bit to its deep WFI. */
 		spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
@@ -8305,7 +8286,7 @@ static int apple_sleep_enter(suspend_state_t state)
 				 s->mcc_saved[0][0], s->mcc_saved[0][MCC_ENABLES / 4],
 				 s->mcc_saved[0][MCC_LANES / 4], s->clk_saved,
 				 s->clk_slot_saved[0][1], s->clk_slot_saved[0][0],
-				 s->soc->early_cpu_wfi && READ_ONCE(sleep_early_wfi));
+				 s->soc->early_cpu_wfi);
 			s->mem_saved = s->clk_saved = false;
 		}
 		/* Read-only: what the match would find in the words macOS leaves on (ps_keep). */
