@@ -35,10 +35,13 @@ jobs:
           test -x tools/aurora-bindgen/build/bin/bindgen || python3 tools/aurora-bindgen/build.py
           mkdir -p out; cp .github/b4/${{ matrix.k }}.config .config
           make LLVM=1 ARCH=arm64 olddefconfig
-          make -j"$(nproc)" LLVM=1 ARCH=arm64 Image 2>&1 | tail -400 > out/build.log || { tail -80 out/build.log; exit 1; }
+          set -o pipefail
+          make -k -j"$(nproc)" LLVM=1 ARCH=arm64 Image > out/build.log 2>&1 || {
+            grep -nE -A6 'error(:|\[)|undefined (symbol|reference)|\*\*\*' out/build.log | head -300; exit 1; }
           cp arch/arm64/boot/Image System.map .config out/; mv out/.config out/config
           zstd -q -T0 -6 vmlinux -o out/vmlinux.zst; ls -la out
       - uses: actions/upload-artifact@v4
+        if: always()
         with: {name: "kernel-${{ matrix.k }}", path: out, retention-days: 7}
       - name: One boot per suite
         run: bash .github/b4/boot-all.sh out/Image logs 5
