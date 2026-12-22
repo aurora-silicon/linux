@@ -314,17 +314,21 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (apple_wdt_sleep_owned(wdd->parent))
-		return 0;
-
-	if (wdt->hib_backstop && apple_wdt_use_smc_deadline(wdt))
-		return 0;
-
+	/*
+	 * Next to an SMC deadline the everyday watchdog is WD1 and a sleep's
+	 * safety net is WD2: a sleep does not own WD1, so keep feeding it until
+	 * apple_wdt_suspend() stops it.
+	 */
 	if (apple_wdt_use_smc_deadline(wdt)) {
-		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
-		(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		if (!wdt->hib_backstop) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		}
 		return 0;
 	}
+
+	if (apple_wdt_sleep_owned(wdd->parent))
+		return 0;
 
 	if (wdt->reconfig) {
 		u32 ctrl = readl(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -862,8 +866,19 @@ static int apple_wdt_suspend(struct device *dev)
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
 	/* The sleep's safety net: a hang in a later .suspend still resets. */
-	if (apple_wdt_sleep_owned(dev))
+	if (apple_wdt_sleep_owned(dev)) {
+		/*
+		 * Next to an SMC deadline that net is WD2, and nothing feeds a
+		 * running WD1 through the sleep. Stop WD1 alone: apple_wdt_stop()
+		 * does nothing during a sleep, and it clears the reconfig word
+		 * that routes WD2. apple_wdt_sleep_restore() starts WD1 again.
+		 */
+		if (apple_wdt_use_smc_deadline(wdt)) {
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);
+			(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);
+		}
 		return 0;
+	}
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);

@@ -32,6 +32,10 @@ against an in-memory MMIO register model with write-order and barrier tracking.
     safety net intact only for the device owning the sleep slot; non-matching
     devices keep operating normally.
   - kdump probe skips takeover (both WD1 and WD2) and arms WD2 at max_hw_heartbeat_ms.
+  - Next to an SMC "deadline" (T6040, T6041) the running watchdog is WD1. Where the
+    sleep owns WD2 (T6040), ping feeds WD1 until suspend stops it, resume leaves it
+    off and the sleep's .end starts it again; WD2, reconfig and the deadline are
+    left to the sleep. Where it does not (T6041), suspend and resume drive WD1.
   - T6050 sleep commit/wake WDT helpers save wdt-aux + AON_WDT_SLEEP before
     t6050_seq(T6050_SEQ_WDT) and restore it on wake after CTL=0, W1C IRQ_STATUS
     clear, and a readl() barrier, followed by a readl() barrier before re-arming.
@@ -86,13 +90,12 @@ def apply_mutation(body, t6050_helpers, mutation):
         return body.replace(needle, 'if (0)\n\t\treturn 0;'), t6050_helpers
     if mutation == 'wd1-suspend-stops':
         susp_needle = ('\t/* The sleep\'s safety net: a hang in a later .suspend still resets. */\n'
-                       '\tif (apple_wdt_sleep_owned(dev))\n\t\treturn 0;')
+                       '\tif (apple_wdt_sleep_owned(dev)) {\n')
         stop_needle = ('\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
                        '\tif (apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
         if susp_needle not in body or stop_needle not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        mut = body.replace(susp_needle, '\tif (wdt->reconfig && apple_wdt_sleep_owned(dev))\n'
-                                        '\t\treturn 0;')
+        mut = body.replace(susp_needle, '\tif (wdt->reconfig && apple_wdt_sleep_owned(dev)) {\n')
         mut = mut.replace(stop_needle,
                           '\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
                           '\tif (wdt->reconfig && apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
@@ -207,6 +210,26 @@ def apply_mutation(body, t6050_helpers, mutation):
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(old, '\t\t\t} else if (0) {'), t6050_helpers
+    if mutation == 'deadline-sleep-keeps-wd1':
+        old = ('\t\tif (apple_wdt_use_smc_deadline(wdt)) {\n'
+               '\t\t\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);\n'
+               '\t\t\t(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);\n'
+               '\t\t}\n')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, ''), t6050_helpers
+    if mutation == 'deadline-sleep-full-stop':
+        old = ('\t\t\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CTRL);\n'
+               '\t\t\t(void)readl(wdt->regs + APPLE_WDT_WD1_CTRL);\n')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, '\t\t\tapple_wdt_write_ap_config(wdt, 0);\n' + old), t6050_helpers
+    if mutation == 'deadline-sleep-no-ping':
+        old = '\t\tif (!wdt->hib_backstop) {\n\t\t\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);'
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, old.replace('!wdt->hib_backstop',
+                                             '!wdt->hib_backstop && !apple_wdt_sleep_owned(wdd->parent)')), t6050_helpers
     raise SystemExit(f'unknown mutation: {mutation}')
 
 
@@ -754,6 +777,31 @@ static void teardown_pdev(struct platform_device *pdev)
 	free(mock_devm_alloc);
 	mock_devm_alloc = NULL;
 	pdev->dev.drvdata = NULL;
+}
+
+/* apple_sleep_begin(): the sleep takes the watchdog over and arms WD2 for 120 s */
+static void sleep_begin_wd2(void)
+{
+	mock_sleep_active = true;
+	mmio_regs[0x20 / 4] = 1000u;
+	mmio_regs[0x28 / 4] = 120u * 24000000u;
+	mmio_regs[0x2c / 4] = BIT(0);
+}
+
+static void assert_sleep_wd2_kept(void)
+{
+	assert(mmio_regs[0x20 / 4] == 1000u);
+	assert(mmio_regs[0x28 / 4] == 120u * 24000000u);
+	assert(mmio_regs[0x2c / 4] == BIT(0));
+}
+
+/* apple_sleep_wdt_end(): WD2 off, then the restore callback with the sleep still the owner */
+static void sleep_end_wd2(void)
+{
+	write_log_len = 0;
+	mmio_regs[0x2c / 4] = 0;
+	mock_sleep_restore(mock_sleep_data);
+	mock_sleep_active = false;
 }
 
 int main(void)
@@ -1329,10 +1377,131 @@ int main(void)
 		assert(mmio_regs[0x14 / 4] == (U32_MAX / 24000000u) * 24000000u);
 		assert(mmio_regs[0x1c / 4] == BIT(2));
 		teardown_pdev(&pdev);
+
+		/*
+		 * 12e. T6040 deep sleep with an adopted WD1: the sleep owns WD2
+		 * and never writes WD1. Ping feeds WD1 until suspend stops it,
+		 * and .end starts it again.
+		 */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		reconfig_reg = 0x00020018u; /* bit 17, !AWL and the WD2 cold-reset route */
+		mmio_regs[0x1c / 4] = BIT(2);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(mock_sleep_owner == &pdev.dev);
+		assert(watchdog_hw_running(wdd) && !watchdog_active(wdd));
+		/* apple_sleep_begin(): WD2 for 120 s, with WD1 15 s into its 30 s */
+		sleep_begin_wd2();
+		mmio_regs[0x10 / 4] = 15u * 24000000u;
+		/* The core's keepalive before apple_wdt's .suspend feeds WD1 only */
+		write_log_len = 0;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(write_log_len == 1 && find_write(false, 0x10, 0, 0) == 0);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert_sleep_wd2_kept();
+		/* .suspend writes WD1_CTRL and nothing else: no reconfig, no WD2 */
+		write_log_len = 0;
+		assert(apple_wdt_suspend(&pdev.dev) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(write_log_len == 1 && find_write(false, 0x1c, 0, 0) == 0);
+		assert_sleep_wd2_kept();
+		assert(reconfig_reg == 0x00020018u);
+		assert(watchdog_hw_running(wdd));
+		/* A keepalive after .suspend must not start WD1 again */
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert_sleep_wd2_kept();
+		/* Asleep for longer than WD1's timeout; .resume leaves WD1 to .end */
+		mmio_regs[0x10 / 4] = 60u * 24000000u;
+		write_log_len = 0;
+		assert(apple_wdt_resume(&pdev.dev) == 0);
+		assert(write_log_len == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		/* .end: WD2 off, then WD1 at the full timeout, its count rewound first */
+		sleep_end_wd2();
+		assert(mmio_regs[0x10 / 4] == 0);
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		{
+			int i_cur = find_write(false, 0x10, 0, 0);
+			int i_bite = find_write(false, 0x14, 30u * 24000000u, i_cur);
+			int i_en = find_write(false, 0x1c, BIT(2), i_bite);
+			assert(i_cur >= 0 && i_bite > i_cur && i_en > i_bite);
+		}
+		assert(mmio_regs[0x2c / 4] == 0);
+		assert(reconfig_reg == 0x00020018u);
+		assert(deadline_reg == 0);
+		assert(!wdt->hib_backstop);
+		assert(wdd->ops->get_timeleft(wdd) == 30u);
+
+		/* 12f. The same sleep with WD1 held open by systemd at 60 s */
+		set_bit(WDOG_ACTIVE, &wdd->status);
+		assert(wdd->ops->set_timeout(wdd, 60) == 0);
+		assert(wdd->ops->start(wdd) == 0);
+		sleep_begin_wd2();
+		assert(apple_wdt_suspend(&pdev.dev) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert_sleep_wd2_kept();
+		assert(apple_wdt_resume(&pdev.dev) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		sleep_end_wd2();
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(wdd->ops->get_timeleft(wdd) == 60u);
+
+		/* 12g. Nothing running: neither the sleep nor .end starts WD1 */
+		wdd->status = 0;
+		assert(wdd->ops->stop(wdd) == 0);
+		sleep_begin_wd2();
+		assert(apple_wdt_suspend(&pdev.dev) == 0);
+		assert(apple_wdt_resume(&pdev.dev) == 0);
+		sleep_end_wd2();
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(mmio_regs[0x2c / 4] == 0);
+		teardown_pdev(&pdev);
+
+		/* 12h. A live SMC deadline: the sleep's ping and .suspend leave it as it is */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		deadline_reg = 12345u;
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = to_apple_wdt(wdd);
+		assert(wdt->hib_backstop);
+		deadline_reg = 12345u;
+		sleep_begin_wd2();
+		write_log_len = 0;
+		assert(wdd->ops->ping(wdd) == 0);
+		assert(write_log_len == 0);
+		assert(apple_wdt_suspend(&pdev.dev) == 0);
+		assert(apple_wdt_resume(&pdev.dev) == 0);
+		assert_sleep_wd2_kept();
+		sleep_end_wd2();
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(deadline_reg == 12345u);
+		assert(wdt->hib_backstop);
+		teardown_pdev(&pdev);
+
+		/* 12i. T6041: its sleep does not take the watchdog, so suspend and resume drive WD1 */
+		reset_hw(true, 24000000UL, false);
+		mock_has_deadline = true;
+		mock_sleep_match = false;
+		mmio_regs[0x1c / 4] = BIT(2);
+		assert(apple_wdt_probe(&pdev) == 0);
+		assert(mock_sleep_owner == NULL);
+		mock_sleep_active = true;
+		assert(apple_wdt_suspend(&pdev.dev) == 0);
+		assert(mmio_regs[0x1c / 4] == 0);
+		assert(apple_wdt_resume(&pdev.dev) == 0);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		mock_sleep_active = false;
+		teardown_pdev(&pdev);
 	}
 #endif
 
-	puts("PASS apple_wdt legacy WD1, WD1 and WD2 sleep handoff, simple-reconfig WD2, SMC deadline WD1 adoption, and T6050 wake");
+	puts("PASS apple_wdt legacy WD1, WD1 and WD2 sleep handoff, simple-reconfig WD2, SMC deadline WD1 adoption and sleep, and T6050 wake");
 	return 0;
 }
 '''
