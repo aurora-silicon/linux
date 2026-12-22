@@ -68,10 +68,9 @@
 / {
 	reserved-memory {
 		/*
-		 * iBoot loads the ISP firmware below the kernel's memory. Its
-		 * segments are the ADT's isp0 segment-ranges (macOS 26.6.2,
-		 * iBoot mBoot-18000.161.10), mapped where the firmware runs them:
-		 * 0x100_0000_0000 onwards, its 32 MiB main memory. The driver
+		 * iBoot moves the ISP firmware each boot: the loader replaces
+		 * these addresses with the ones in the ADT. The firmware runs at
+		 * 0x100_0000_0000 onwards, in its 32 MiB main memory. The driver
 		 * checks that the coprocessor's reset vector is this text before
 		 * it starts the firmware.
 		 */
