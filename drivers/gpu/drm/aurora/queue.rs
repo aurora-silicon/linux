@@ -3420,6 +3420,28 @@ impl BulkScrubJob {
 }
 
 pub(crate) fn release_after_unmap<B>(unmap: impl FnOnce(), bulk: B) { unmap(); drop(bulk); }
+/// Brings a queue's `slot` and the idle graph it takes to one stamp: the graph's (`base`), or the
+/// queue's where that is ahead, as it is once a parked queue ([`park_idle_queue`]) takes another
+/// graph. The graph's stamp cells, in `supports`, then hold the stamp before the next command's, as
+/// they do after a queue close. Left behind, they read as a command still running and, from 2^23
+/// stamps on, as every later command done. Returns whether the cells moved.
+pub(crate) fn carry_stamp(slot: &StampSlot, base: u64, supports: &[&FwObj]) -> bool {
+    slot.set_base(base);
+    let stamp = slot.current_stamp();
+    if stamp == base { return false; }
+    for support in supports {
+        // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`, and no command writes the cell of an
+        // idle graph.
+        unsafe {
+            core::ptr::write_volatile(
+                support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                (stamp as u32).wrapping_mul(0x100).to_le(),
+            );
+        }
+        support.clean_range(SKSM_SUPPORT_STAMP_OFF, 64);
+    }
+    true
+}
 fn zero_fw_obj(obj: &FwObj) { zero_fw_obj_except(obj, 0, 0); }
 fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
     if obj.cpu.is_null() || obj.size == 0 { return; }
@@ -3928,7 +3950,9 @@ impl SksmComputeGraph {
             sc.set_policy(policy);
             sc.set_owner(owner_pid);
             sc.set_context(ctx);
-            stamp_slot.set_base(sc.stamp_base);
+            if carry_stamp(stamp_slot, sc.stamp_base, &[&sc.support]) {
+                sc.last_target_stamp = None;
+            }
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(), u32::MAX, Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
@@ -4118,6 +4142,7 @@ impl SksmComputeGraph {
         ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
+        carry_stamp(stamp_slot, g.stamp_base, &[&g.support]);
         g.fw.register_slot(
             qid, stamp_slot.clone(), (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(),
             u32::MAX, Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
@@ -5235,7 +5260,9 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_cluster_affinity(affinity);
-            render_stamp_slot.set_base(sr.stamp_base);
+            if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
+                sr.last_target_stamp = None;
+            }
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -5576,6 +5603,7 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
+        carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),
@@ -15588,6 +15616,47 @@ mod render_overlap_tests {
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
         assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
         for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_parked_queue_carries_its_stamp() {
+        let slot = |base| {
+            Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap()
+        };
+        let word = SKSM_SUPPORT_STAMP_OFF / 4;
+        let graph = |stamp: u32| {
+            let mut cells = KVec::from_elem(0u32, word + 16, GFP_KERNEL).unwrap();
+            cells[word] = (stamp << 8).to_le();
+            cells
+        };
+        let carry = |s: &StampSlot, base: u32, ta: &mut KVec<u32>, fs: &mut KVec<u32>| {
+            let view = |c: &mut KVec<u32>| {
+                FwObj::kunit_view(c.as_mut_ptr().cast(), c.len() * 4, true)
+            };
+            carry_stamp(s, u64::from(base), &[&view(ta), &view(fs)])
+        };
+        let read = |c: &KVec<u32>| u32::from_le(c[word]);
+        /* A new queue takes over the graph's stamp and leaves its cells alone. */
+        let (new, mut ta, mut fs) = (slot(0), graph(7), graph(7));
+        assert!(!carry(&new, 7, &mut ta, &mut fs));
+        assert_eq!((new.current_stamp(), read(&ta), read(&fs)), (7, 0x700, 0x700));
+        /* A parked queue is ahead of the graph it takes next: its last render must not read as
+         * still running there (`fragment_busy`), and its next one not as done. */
+        for (at, base) in [(40u32, 7u32), (40, 0), (0x90_0000, 7), (0xff_ffff, 0)] {
+            let (parked, mut ta, mut fs) = (slot(u64::from(at)), graph(base), graph(base));
+            assert!(carry(&parked, base, &mut ta, &mut fs));
+            assert_eq!(parked.current_stamp(), u64::from(at));
+            for cell in [read(&ta), read(&fs)] {
+                assert!(crate::target::stamp_passed(cell, at << 8, true));
+                assert!(crate::target::stamp_passed(cell, at << 8, false));
+            }
+            let (fence, _) = parked.push(false).unwrap();
+            let done = fence::m5_render_stamp(read(&ta), read(&fs), u64::from(at));
+            assert_eq!(parked.retire_hardirq(done, 0), 0);
+            assert_eq!(parked.retire_hardirq(u64::from(read(&fs) >> 8), 0), 0);
+            assert!(!shim::fence_is_signaled(fence.raw()));
+            assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
+        }
     }
     #[test]
     fn test_g17p_parking_gate() {
