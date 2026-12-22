@@ -70,7 +70,6 @@
 / {
 	aliases {
 		dcpext0 = &dcpext0;
-		/delete-property/ dcp;
 	};
 };
 

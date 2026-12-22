@@ -17,8 +17,10 @@
 	model = "Apple Mac Studio (M1 Max, 2022)";
 
 	aliases {
+		dcp = &dcp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		sio = &sio;
 	};
 };
 
