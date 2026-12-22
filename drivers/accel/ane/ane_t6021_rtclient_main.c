@@ -379,6 +379,7 @@ struct ane_t6021_bo {
 	void *cpu;			/* coherent mapping */
 	dma_addr_t dma;
 	size_t size;
+	size_t alloc_size;		/* PAGE_ALIGN'd DMA allocation size */
 	u64 fw_epoch;
 	bool fw_ref;			/* the firmware received this IOVA */
 	struct device *dev;
@@ -435,10 +436,45 @@ static DEFINE_SPINLOCK(ane_t6021_bo_pool_lock);
  * other BO frees here, so the BO cap bounds only the memory the firmware
  * may touch.
  */
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+static void *(*ane_t6021_test_bo_dma_alloc_hook)(struct device *dev,
+						 size_t size,
+						 dma_addr_t *dma, gfp_t gfp);
+static void (*ane_t6021_test_bo_dma_free_hook)(struct device *dev, size_t size,
+					       void *cpu, dma_addr_t dma);
+#endif
+
+static void *ane_t6021_bo_dma_alloc(struct device *dev, size_t size,
+				    dma_addr_t *dma, gfp_t gfp)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+	if (ane_t6021_test_bo_dma_alloc_hook)
+		return ane_t6021_test_bo_dma_alloc_hook(dev, size, dma, gfp);
+#endif
+	return dma_alloc_coherent(dev, size, dma, gfp);
+}
+
+static void ane_t6021_bo_dma_free(struct device *dev, size_t size, void *cpu,
+				  dma_addr_t dma)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+	if (ane_t6021_test_bo_dma_free_hook) {
+		ane_t6021_test_bo_dma_free_hook(dev, size, cpu, dma);
+		return;
+	}
+#endif
+	dma_free_coherent(dev, size, cpu, dma);
+}
+
 static void ane_t6021_bo_destroy(struct ane_t6021_bo *bo)
 {
-	atomic64_sub(PAGE_ALIGN(bo->size), &ane_t6021_bo_total_bytes);
-	dma_free_coherent(bo->dev, bo->size, bo->cpu, bo->dma);
+	size_t alloc_size = bo->alloc_size ?: PAGE_ALIGN(bo->size);
+
+	atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
+	ane_t6021_bo_dma_free(bo->dev, alloc_size, bo->cpu, bo->dma);
 	kfree(bo);
 }
 
@@ -490,13 +526,14 @@ static void ane_t6021_bo_publish(struct ane_t6021_bo *bo)
 /* A parked io BO of SIZE's page-aligned size, or NULL. */
 static struct ane_t6021_bo *ane_t6021_bo_pool_take(size_t size)
 {
+	size_t alloc_size = PAGE_ALIGN(size);
 	struct ane_t6021_bo *bo;
 
 	if (atomic_read(&ane_t6021_quarantined))
 		return NULL;
 	spin_lock(&ane_t6021_bo_pool_lock);
 	list_for_each_entry(bo, &ane_t6021_bo_pool, node) {
-		if (PAGE_ALIGN(bo->size) == PAGE_ALIGN(size)) {
+		if ((bo->alloc_size ?: PAGE_ALIGN(bo->size)) == alloc_size) {
 			list_del(&bo->node);
 			spin_unlock(&ane_t6021_bo_pool_lock);
 			return bo;
@@ -2355,6 +2392,7 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct ane_t6021_bo *bo;
 	struct ane_rtclient *ane = to_ane_t6021_drm(drm)->ane;
+	size_t alloc_size;
 
 	if (ane_rtclient_admit(ane))
 		return -EHOSTDOWN;
@@ -2363,12 +2401,13 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 	if (args->pad || args->size == 0 || args->size > ANE_T6021_BO_MAX ||
 	    !fd)
 		return -EINVAL;
+	alloc_size = PAGE_ALIGN(args->size);
 	/* A parked io BO is already mapped and counted; its old contents
 	 * belong to another process, so it is zeroed like a new one.
 	 */
-	bo = ane_t6021_bo_pool_take(args->size);
+	bo = ane_t6021_bo_pool_take(alloc_size);
 	if (bo) {
-		memset(bo->cpu, 0, PAGE_ALIGN(args->size));
+		memset(bo->cpu, 0, alloc_size);
 		goto publish;
 	}
 	/* Global coherent-memory accounting. Each BO is 16 KiB-aligned;
@@ -2376,24 +2415,24 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 	 * pooled), so this bound caps the memory that outlives its
 	 * users.
 	 */
-	if (atomic64_add_return(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes) >
+	if (atomic64_add_return(alloc_size, &ane_t6021_bo_total_bytes) >
 	    (s64)bo_total_max_mb << 20) {
-		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
 		return -ENOSPC;
 	}
-	if (!ane_mem_has_headroom(PAGE_ALIGN(args->size))) {
-		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+	if (!ane_mem_has_headroom(alloc_size)) {
+		atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
 		return -ENOMEM;
 	}
 	bo = kzalloc_obj(*bo);
 	if (!bo) {
-		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
 		return -ENOMEM;
 	}
-	bo->cpu = dma_alloc_coherent(drm->dev, args->size, &bo->dma,
-				     GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+	bo->cpu = ane_t6021_bo_dma_alloc(drm->dev, alloc_size, &bo->dma,
+					 GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!bo->cpu) {
-		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
 		kfree(bo);
 		return -ENOMEM;
 	}
@@ -2403,12 +2442,13 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 	 */
 	if (!IS_ALIGNED(bo->dma, SZ_16K) ||
 	    (ane->fw && !ane_t6021_fw_alias_iova_ok(ane->fw, bo->dma,
-						    args->size))) {
-		dma_free_coherent(drm->dev, args->size, bo->cpu, bo->dma);
-		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+						    alloc_size))) {
+		ane_t6021_bo_dma_free(drm->dev, alloc_size, bo->cpu, bo->dma);
+		atomic64_sub(alloc_size, &ane_t6021_bo_total_bytes);
 		kfree(bo);
 		return -ERANGE;
 	}
+	bo->alloc_size = alloc_size;
 publish:
 	bo->size = args->size;
 	bo->owner = fd;
@@ -4602,8 +4642,29 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 		dev_warn(&pdev->dev,
 			 "remove HELD: no teardown — reboot reclaims\n");
 	} else {
+		struct ane_rtclient_restart *rs;
+
+		mutex_lock(&ane_t6021_fw_lock);
+		rs = ane->sleep_restart;
+		ane->sleep_restart = NULL;
+		ane->sleep_cycle = false;
+		WRITE_ONCE(ane->sleep_deferred, false);
+		mutex_unlock(&ane_t6021_fw_lock);
+		if (rs) {
+			if (rs->fresh && ane->dev)
+				devm_kfree(ane->dev, rs->fresh);
+			kfree(rs->retired);
+			kfree(rs);
+		}
 		ane_t6021_unmap_engine(ane);
 	}
+
+	mutex_lock(&ane_rtclient_probe_guard_lock);
+	if (ane_rtclient_active == ane)
+		ane_rtclient_active = NULL;
+	if (ane->held)
+		ane_rtclient_probe_failed_dirty = true;
+	mutex_unlock(&ane_rtclient_probe_guard_lock);
 }
 
 static const struct ane_t602x_soc ane_t8122_soc = {
@@ -4836,7 +4897,9 @@ MODULE_DESCRIPTION("Apple Neural Engine firmware driver with H16/H17 preflight")
 
 struct ane_t6021_rtclient_test_state {
 	struct ane_rtclient *saved_perf_ane;
+	struct ane_rtclient *saved_active;
 	bool saved_fw_perf_mode;
+	bool saved_probe_failed_dirty;
 	int saved_quarantined;
 };
 
@@ -4849,6 +4912,11 @@ static void ane_t6021_rtclient_test_restore(void *data)
 	fw_perf_mode = st->saved_fw_perf_mode;
 	atomic_set(&ane_t6021_quarantined, st->saved_quarantined);
 	mutex_unlock(&ane_t6021_fw_lock);
+
+	mutex_lock(&ane_rtclient_probe_guard_lock);
+	ane_rtclient_active = st->saved_active;
+	ane_rtclient_probe_failed_dirty = st->saved_probe_failed_dirty;
+	mutex_unlock(&ane_rtclient_probe_guard_lock);
 }
 
 static void ane_t6021_rtclient_test_save_globals(struct kunit *test)
@@ -4863,6 +4931,11 @@ static void ane_t6021_rtclient_test_save_globals(struct kunit *test)
 	st->saved_fw_perf_mode = fw_perf_mode;
 	st->saved_quarantined = atomic_read(&ane_t6021_quarantined);
 	mutex_unlock(&ane_t6021_fw_lock);
+
+	mutex_lock(&ane_rtclient_probe_guard_lock);
+	st->saved_active = ane_rtclient_active;
+	st->saved_probe_failed_dirty = ane_rtclient_probe_failed_dirty;
+	mutex_unlock(&ane_rtclient_probe_guard_lock);
 
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
@@ -5155,11 +5228,200 @@ static void ane_t6021_mmap_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&ctx->bo.refcount), 2U);
 }
 
+static size_t ane_t6021_test_last_alloc_size;
+static size_t ane_t6021_test_last_free_size;
+static unsigned int ane_t6021_test_alloc_count;
+static unsigned int ane_t6021_test_free_count;
+static u8 ane_t6021_test_bo_backing[PAGE_SIZE] __aligned(PAGE_SIZE);
+
+static void *ane_t6021_test_bo_dma_alloc(struct device *dev, size_t size,
+					 dma_addr_t *dma, gfp_t gfp)
+{
+	if (size > sizeof(ane_t6021_test_bo_backing))
+		return NULL;
+	ane_t6021_test_last_alloc_size = size;
+	ane_t6021_test_alloc_count++;
+	*dma = 0x100000;
+	return ane_t6021_test_bo_backing;
+}
+
+static void ane_t6021_test_bo_dma_free(struct device *dev, size_t size,
+				       void *cpu, dma_addr_t dma)
+{
+	ane_t6021_test_last_free_size = size;
+	ane_t6021_test_free_count++;
+}
+
+static void ane_t6021_test_clear_bo_dma_hooks(void *data)
+{
+	ane_t6021_bo_new_epoch();
+	ane_t6021_test_bo_dma_alloc_hook = NULL;
+	ane_t6021_test_bo_dma_free_hook = NULL;
+	ane_t6021_test_last_alloc_size = 0;
+	ane_t6021_test_last_free_size = 0;
+	ane_t6021_test_alloc_count = 0;
+	ane_t6021_test_free_count = 0;
+}
+
+static void ane_t6021_bo_pool_dma_size_test(struct kunit *test)
+{
+	struct ane_t6021_drm *adrm = kunit_kzalloc(test, sizeof(*adrm), GFP_KERNEL);
+	struct ane_rtclient *ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	struct ane_t6021 *fw = kunit_kzalloc(test, sizeof(*fw), GFP_KERNEL);
+	struct ane_t6021_fd *fd = kunit_kzalloc(test, sizeof(*fd), GFP_KERNEL);
+	struct drm_file *dfile = kunit_kzalloc(test, sizeof(*dfile), GFP_KERNEL);
+	struct drm_ane_bo_init args = {};
+	struct ane_t6021_bo *bo;
+	s64 bytes_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, adrm);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	KUNIT_ASSERT_NOT_NULL(test, fw);
+	KUNIT_ASSERT_NOT_NULL(test, fd);
+	KUNIT_ASSERT_NOT_NULL(test, dfile);
+
+	ane_t6021_rtclient_test_save_globals(test);
+	ane_t6021_test_last_alloc_size = 0;
+	ane_t6021_test_last_free_size = 0;
+	ane_t6021_test_alloc_count = 0;
+	ane_t6021_test_free_count = 0;
+	ane_t6021_test_bo_dma_alloc_hook = ane_t6021_test_bo_dma_alloc;
+	ane_t6021_test_bo_dma_free_hook = ane_t6021_test_bo_dma_free;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_t6021_test_clear_bo_dma_hooks,
+						  NULL),
+			0);
+
+	INIT_LIST_HEAD(&fd->bos);
+	dfile->driver_priv = fd;
+	adrm->ane = ane;
+	ane->sleep_pm.state = ANE_T6021_PM_ACTIVE;
+	atomic_set(&ane_t6021_quarantined, 0);
+	bytes_before = atomic64_read(&ane_t6021_bo_total_bytes);
+
+	/*
+	 * Sub-page BO must allocate, alias-check, and free using PAGE_ALIGN
+	 * so pool reuse across different sub-page sizes never mismatches
+	 * dma_alloc_coherent / dma_free_coherent sizes.
+	 */
+	mutex_lock(&ane_t6021_fw_lock);
+	args.size = 64;
+	KUNIT_ASSERT_EQ(test, ane_t6021_bo_init_locked(&adrm->drm, &args, dfile), 0);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_alloc_count, 1U);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_last_alloc_size, (size_t)PAGE_SIZE);
+
+	bo = list_first_entry(&fd->bos, struct ane_t6021_bo, node);
+	ane_t6021_bo_publish(bo);
+	ane_t6021_bo_drop(bo);
+
+	/* Reuse pooled BO with a larger size in the same page bucket. */
+	memset(&args, 0, sizeof(args));
+	args.size = PAGE_SIZE;
+	KUNIT_ASSERT_EQ(test, ane_t6021_bo_init_locked(&adrm->drm, &args, dfile), 0);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_alloc_count, 1U);
+
+	bo = list_first_entry(&fd->bos, struct ane_t6021_bo, node);
+	ane_t6021_bo_drop(bo);
+	ane_t6021_bo_new_epoch();
+
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_free_count, 1U);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_last_free_size,
+			ane_t6021_test_last_alloc_size);
+	KUNIT_EXPECT_EQ(test, ane_t6021_test_last_free_size, (size_t)PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane_t6021_bo_total_bytes), bytes_before);
+
+	/*
+	 * Firmware alias overlapping the sub-page tail [dma + 1024, dma + 2048)
+	 * must reject a 64-byte BO because the full PAGE_SIZE backing is mapped
+	 * and reused by the pool.
+	 */
+	fw->fw_alias_extn = 1;
+	fw->fw_alias_ext_iova[0] = 0x100400;
+	fw->fw_alias_ext_len[0] = 0x400;
+	ane->fw = fw;
+	memset(&args, 0, sizeof(args));
+	args.size = 64;
+	KUNIT_EXPECT_EQ(test, ane_t6021_bo_init_locked(&adrm->drm, &args, dfile),
+			-ERANGE);
+	if (!list_empty(&fd->bos)) {
+		bo = list_first_entry(&fd->bos, struct ane_t6021_bo, node);
+		ane_t6021_bo_drop(bo);
+	}
+	KUNIT_EXPECT_EQ(test, atomic64_read(&ane_t6021_bo_total_bytes), bytes_before);
+	mutex_unlock(&ane_t6021_fw_lock);
+}
+
+static void ane_t6021_remove_clears_active_and_sleep_restart_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct ane_rtclient *ane;
+	struct ane_rtclient_restart *rs;
+
+	ane_t6021_rtclient_test_save_globals(test);
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	INIT_DELAYED_WORK(&ane->poll_work, ane_t6021_test_noop_work);
+	INIT_WORK(&ane->sleep_work, ane_t6021_test_noop_work);
+	pdev->dev.driver = &ane_rtclient_driver.driver;
+	platform_set_drvdata(pdev, ane);
+
+	/* Non-held remove must clear ane_rtclient_active and free sleep_restart. */
+	rs = kzalloc_obj(*rs);
+	KUNIT_ASSERT_NOT_NULL(test, rs);
+	rs->retired = kzalloc_obj(*rs->retired);
+	if (!rs->retired) {
+		kfree(rs);
+		KUNIT_FAIL(test, "failed to allocate retired");
+		return;
+	}
+	ane->held = false;
+	ane->sleep_restart = rs;
+	ane->sleep_deferred = true;
+	ane->sleep_cycle = true;
+	mutex_lock(&ane_rtclient_probe_guard_lock);
+	ane_rtclient_active = ane;
+	ane_rtclient_probe_failed_dirty = false;
+	mutex_unlock(&ane_rtclient_probe_guard_lock);
+
+	ane_rtclient_remove(pdev);
+
+	KUNIT_EXPECT_NULL(test, ane_rtclient_active);
+	KUNIT_EXPECT_FALSE(test, ane_rtclient_probe_failed_dirty);
+	KUNIT_EXPECT_NULL(test, ane->sleep_restart);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ane->sleep_deferred));
+
+	/* Clean up leaked rs on unpatched negative-control runs. */
+	if (ane->sleep_restart) {
+		kfree(ane->sleep_restart->retired);
+		kfree(ane->sleep_restart);
+		ane->sleep_restart = NULL;
+	}
+
+	/* HELD remove must clear dangling ane_rtclient_active and latch dirty. */
+	ane->held = true;
+	mutex_lock(&ane_rtclient_probe_guard_lock);
+	ane_rtclient_active = ane;
+	ane_rtclient_probe_failed_dirty = false;
+	mutex_unlock(&ane_rtclient_probe_guard_lock);
+
+	ane_rtclient_remove(pdev);
+
+	KUNIT_EXPECT_NULL(test, ane_rtclient_active);
+	KUNIT_EXPECT_TRUE(test, ane_rtclient_probe_failed_dirty);
+}
+
 static struct kunit_case ane_t6021_rtclient_test_cases[] = {
 	KUNIT_CASE(ane_t6021_perf_mode_rereads_under_lock_test),
 	KUNIT_CASE(ane_t6021_remove_serializes_perf_test),
 	KUNIT_CASE(ane_t6021_remove_unmaps_nonheld_engine_test),
 	KUNIT_CASE(ane_t6021_mmap_bounds_test),
+	KUNIT_CASE(ane_t6021_bo_pool_dma_size_test),
+	KUNIT_CASE(ane_t6021_remove_clears_active_and_sleep_restart_test),
 	{}
 };
 

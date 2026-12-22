@@ -361,6 +361,11 @@ enum drm_aurora_sync_type {
 	DRM_AURORA_SYNC_TIMELINE_CUMULATIVE	= 2,
 };
 
+/*
+ * An in-sync names work that was already submitted: a syncobj without a fence,
+ * or a timeline point beyond the last one submitted, is refused with EINVAL.
+ * Point 0 of a timeline is always reached and waits for nothing.
+ */
 struct drm_aurora_sync {
 	__u32 sync_type;		/* enum drm_aurora_sync_type */
 	__u32 handle;			/* drm_syncobj handle */
