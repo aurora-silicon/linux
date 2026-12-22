@@ -4,6 +4,7 @@
  * The Centauri Control driver boots the shared firmware first. This driver
  * owns only the Beta (Bluetooth) PCI function and its ACIPC rings.
  */
+#include <linux/apple-centauri.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -103,6 +104,8 @@ struct cen_bt {
 	dma_addr_t dma;
 	struct mutex lock;
 	struct delayed_work poll;
+	struct delayed_work fault_work;
+	bool faulted, removing;
 	struct sk_buff_head txq;
 	struct sk_buff_head acl_txq, le_txq, sco_txq, iso_txq;
 	u16 acl_tx_head, le_tx_head, sco_tx_head, iso_tx_head;
@@ -879,17 +882,19 @@ static void cen_poll(struct work_struct *work)
 	struct sk_buff *skb;
 	u16 tail;
 	u8 *descriptor;
-	u32 length;
+	u32 length, exec = 2, ipc = 2;
 	int budget = CEN_RX_SLOTS;
 
 	mutex_lock(&bt->lock);
 	if (!bt->running || READ_ONCE(bt->transport_paused))
 		goto unlock;
-	if (readl(bt->bar + 0x18) != 2 || readl(bt->bar) != 2) {
+	exec = readl(bt->bar + 0x18);
+	ipc = readl(bt->bar);
+	if (exec != 2 || ipc != 2) {
 		/* Count already completed frames after abort, without posting
 		 * any more buffers or ringing doorbells to the failed firmware.
 		 */
-		if (readl(bt->bar) == 2)
+		if (ipc == 2)
 			cen_aux_drain(bt, false);
 		goto protocol_error;
 	}
@@ -1036,12 +1041,43 @@ static void cen_poll(struct work_struct *work)
 			 cen_work_pending(bt) ? 0 : msecs_to_jiffies(1));
 	goto unlock;
 protocol_error:
+	if (exec == 2 && ipc == 2) {
+		exec = readl(bt->bar + 0x18);
+		ipc = readl(bt->bar);
+	}
 	bt->running = false;
 	hdev->stat.err_rx++;
 	dev_err(&bt->pdev->dev, "Beta transport stopped (exec=%u ipc=%u)\n",
-		readl(bt->bar + 0x18), readl(bt->bar));
+		exec, ipc);
+	/*
+	 * ipc != 2 alone means the host gave up IPC ownership, which teardown
+	 * handles. A firmware that left execution state 2 never recovers on
+	 * its own, so wait 2 s, drop links, and ask function 0 to warm-reset.
+	 */
+	if (exec != 2 && !bt->removing && !bt->faulted &&
+	    !READ_ONCE(bt->transport_paused)) {
+		bt->faulted = true;
+		queue_delayed_work(system_freezable_wq, &bt->fault_work, 2 * HZ);
+	}
 unlock:
 	mutex_unlock(&bt->lock);
+}
+
+static void cen_fault_work(struct work_struct *work)
+{
+	struct cen_bt *bt = container_of(to_delayed_work(work), struct cen_bt,
+					 fault_work);
+
+	mutex_lock(&bt->lock);
+	if (bt->removing || READ_ONCE(bt->transport_paused)) {
+		mutex_unlock(&bt->lock);
+		return;
+	}
+	mutex_unlock(&bt->lock);
+	dev_err(&bt->pdev->dev,
+		"Beta transport stopped 2 s ago; requesting an N1 restart\n");
+	hci_reset_dev(bt->hdev);
+	apple_centauri_n1_beta_fault(bt->pdev, "Bluetooth transport stopped");
 }
 
 static int cen_hci_open(struct hci_dev *hdev)
@@ -1049,6 +1085,10 @@ static int cen_hci_open(struct hci_dev *hdev)
 	struct cen_bt *bt = hci_get_drvdata(hdev);
 
 	mutex_lock(&bt->lock);
+	if (bt->removing || bt->faulted) {
+		mutex_unlock(&bt->lock);
+		return -ENETDOWN;
+	}
 	bt->running = true;
 	if (!READ_ONCE(bt->transport_paused))
 		mod_delayed_work(system_percpu_wq, &bt->poll, 0);
@@ -1471,6 +1511,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	skb_queue_head_init(&bt->sco_txq);
 	skb_queue_head_init(&bt->iso_txq);
 	INIT_DELAYED_WORK(&bt->poll, cen_poll);
+	INIT_DELAYED_WORK(&bt->fault_work, cen_fault_work);
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;
@@ -1554,6 +1595,10 @@ static void cen_remove(struct pci_dev *pdev)
 {
 	struct cen_bt *bt = pci_get_drvdata(pdev);
 
+	mutex_lock(&bt->lock);
+	bt->removing = true;
+	mutex_unlock(&bt->lock);
+	cancel_delayed_work_sync(&bt->fault_work);
 	debugfs_remove_recursive(bt->debug);
 	hci_unregister_dev(bt->hdev);
 	cen_hci_close(bt->hdev);
