@@ -3379,15 +3379,6 @@ static void t8142_ed_release(void)
 #define T8142_CLPC_C5_0		sys_reg(3, 7, 15, 5, 0)
 
 /*
- * The last WFI at EL1, not EL2. Under aura on J815 (kit v10, 2026-11-16), macOS's own sleep
- * completed when its cores took their last WFI natively at EL1 (sleep-go-keep) and reset on WD2
- * when aura took the same WFI at EL2 for them (sleep-go-el2): Linux's signature (note 0x65,
- * E complex off, P complex asked off but BUSY, the boot core's WFI held: b45 observer 0x98).
- * Linux runs at EL2 (VHE), so each core drops to EL1h, MMU off, every exception masked, stage 2
- * off, no traps, and loops on WFI there. Nothing returns: a reset or the wake (RVBAR) follows.
- * apple_sleep.el1_wfi: 0 = at EL2 (default), 1 = the boot core only, 2 = every core.
- */
-/*
  * The dry run's register readouts (IMPDEF sysregs, every core's ED block, the C1_6 write test):
  * never booted before 2026-11-16, and a dry-run report has reset the Mac before (b32), so they
  * only run when asked: echo 1 > /sys/module/apple_sleep/parameters/dry_regs.
@@ -3395,14 +3386,6 @@ static void t8142_ed_release(void)
 static bool sleep_dry_regs;
 module_param_named(dry_regs, sleep_dry_regs, bool, 0644);
 MODULE_PARM_DESC(dry_regs, "T8142: print the core register readouts at each dry run (off by default)");
-
-/*
- * Default 0 again since 2026-11-16 14:4x: with 2, the E complex stayed BUSY 2 s after the commit
- * (note 0x67, boot 475520fe); with 0 it powered off, in either release order (fe1573cb, 2335a7e7).
- */
-static unsigned int sleep_el1_wfi;
-module_param_named(el1_wfi, sleep_el1_wfi, uint, 0644);
-MODULE_PARM_DESC(el1_wfi, "T8142: take the last WFI at EL1: 0 no, 1 boot core, 2 every core");
 
 /*
  * Where the stopped cores take their deep WFI. XNU (ml_arm_sleep): each other core writes its
@@ -3498,7 +3481,6 @@ MODULE_PARM_DESC(cluster_power_down, "Power down eligible secondary CPU clusters
 static struct cpumask sleep_cpus_burst;
 /* The CPUs online at .begin: the ones the PM core brings back after the wake. */
 static struct cpumask sleep_cpus_awake;
-static u64 t8142_boot_mpidr = ~0ULL;
 
 extern char t8142_el1_wfi_stub[], t8142_el1_wfi_stub_end[];
 asm(".pushsection .text, \"ax\"\n"
@@ -3513,6 +3495,15 @@ asm(".pushsection .text, \"ax\"\n"
 	"t8142_el1_wfi_stub_end:\n"
 	".popsection\n");
 
+/*
+ * The last WFI at EL1, not EL2, for a SoC with el1_wfi. The reason: under Aura on J815
+ * (2026-11-16), macOS's own sleep completed when its cores took this WFI at EL1, and reset on
+ * WD2 when Aura took it at EL2 for them. Linux runs at EL2 (VHE), so each core drops to EL1h,
+ * MMU off, every exception masked, stage 2 off, no traps, and loops on WFI there. Nothing
+ * returns: a reset or the wake (RVBAR) follows. Not for T8142, where Linux first tried it:
+ * its E complex stayed BUSY 2 s after the commit with every core at EL1 (boot 475520fe), and
+ * powered off with the WFI at EL2, in either release order (fe1573cb, 2335a7e7).
+ */
 static void __noreturn t8142_el1_wfi(void)
 {
 	write_sysreg_s(INIT_SCTLR_EL1_MMU_OFF, SYS_SCTLR_EL12);
@@ -3527,15 +3518,6 @@ static void __noreturn t8142_el1_wfi(void)
 	unreachable();
 }
 
-static bool t8142_el1_wfi_here(void)
-{
-	unsigned int mode = READ_ONCE(sleep_el1_wfi);
-
-	if (!is_kernel_in_hyp_mode() || !mode)
-		return false;
-	return mode >= 2 || (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) == READ_ONCE(t8142_boot_mpidr);
-}
-
 static void t8142_deep_wfi_arm(void)
 {
 	if (is_kernel_in_hyp_mode()) {
@@ -3547,10 +3529,6 @@ static void t8142_deep_wfi_arm(void)
 	isb();
 	t8142_ed_release();
 	t8140_deep_wfi_arm();
-	if (t8142_el1_wfi_here()) {
-		dsb(sy);
-		t8142_el1_wfi();
-	}
 }
 
 static u8 t8142_fiq_sources(void)
@@ -7376,14 +7354,13 @@ static int apple_sleep_commit(unsigned long unused)
 	 * stay coherent until the commit.
 	 */
 	s->siq_cfg = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
-	WRITE_ONCE(t8142_boot_mpidr, read_cpuid_mpidr() & MPIDR_HWID_BITMASK);
 	sleep_note(s, 0x60);
 	WRITE_ONCE(t8142_obs_boot_wfi, 0);
 	WRITE_ONCE(t8142_obs_wfi_back, 0);
 	if (early) {
 		/* Released before the stop: each core goes from its stop bit to its deep WFI. */
 		spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
-					(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
+					s->soc->el1_wfi);
 		spin_table_release_stopped();
 	}
 	if (!s->soc->commit_stops_cpus)
@@ -7429,7 +7406,7 @@ static int apple_sleep_commit(unsigned long unused)
 	/* Each core's deep WFI comes after the commit, this one last. No SPMI from here on. */
 	if (!early) {
 		spin_table_pen_deep_el1(s->soc->pen_deep && is_kernel_in_hyp_mode() &&
-					(s->soc->el1_wfi || READ_ONCE(sleep_el1_wfi) >= 2));
+					s->soc->el1_wfi);
 		spin_table_release_stopped();
 	}
 	if (s->soc->boot_wfi_delay_ms)
@@ -11088,16 +11065,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		sleep_pmu_dump_notes(s);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
 			t8142_c1_6_report(dev);
-		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
-			if (!s->soc->no_ed_debug)
-				t8142_ed_map(dev, s->soc->cpu_cluster_affinity);
-			dcache_clean_poc((unsigned long)t8142_el1_wfi_stub,
-					 (unsigned long)t8142_el1_wfi_stub_end);
-			dev_info(dev, "probe: last WFI at %s (stub at PA %pa)\n",
-				 !is_kernel_in_hyp_mode() || !READ_ONCE(sleep_el1_wfi) ? "the kernel's EL" :
-				 READ_ONCE(sleep_el1_wfi) >= 2 ? "EL1 on every core" : "EL1 on the boot core",
-				 &(phys_addr_t){ __pa_symbol(t8142_el1_wfi_stub) });
-		}
+		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && !s->soc->no_ed_debug)
+			t8142_ed_map(dev, s->soc->cpu_cluster_affinity);
 		/* The common layout's words: a SoC with its own map names none of them. */
 		if (!s->soc->ops->map_regs && s->pwrgate)
 			dev_info(dev, "probe: pwrgate wake %#x %#x cpm %#x %#x, commit %#x, clusters %#x %#x\n",
