@@ -9795,6 +9795,27 @@ mod tests {
     }
 
     #[test]
+    fn classic_deadline_waits_for_older_same_vm_work() {
+        use fw::{classic_wait_since as since, ClassicWait};
+        const S: u64 = 1_000_000_000;
+        // A render published at 1 s behind a compute chain that ends at 13 s.
+        let mut w = ClassicWait::default();
+        eqs!(since(&mut w, 7, S, 6 * S, true, 5 * S) => 6 * S,
+             since(&mut w, 7, 6 * S, 11 * S, true, 10 * S) => 11 * S,
+             since(&mut w, 7, 11 * S, 16 * S, false, 13 * S) => 13 * S);
+        // It then hangs: younger work that retires beside it does not renew it again.
+        eqs!(since(&mut w, 7, 13 * S, 19 * S, false, 18 * S) => 13 * S);
+        // A chain that ended before the first check still restarts the deadline, once.
+        let mut w = ClassicWait::default();
+        eqs!(since(&mut w, 9, S, 6 * S, false, 5 * S) => 5 * S,
+             since(&mut w, 9, 5 * S, 11 * S, false, 10 * S) => 5 * S);
+        // Alone, or with nothing retired since, the deadline is unchanged.
+        let mut w = ClassicWait::default();
+        eqs!(since(&mut w, 11, 3 * S, 9 * S, false, 0) => 3 * S,
+             since(&mut w, 11, 3 * S, 9 * S, false, 2 * S) => 3 * S);
+    }
+
+    #[test]
     fn test_classic_rt_compute_rules() {
         use kernel::dma_fence::RawDmaFence;
         let (a, b) = (stamp_slot!(8), stamp_slot!(9));
