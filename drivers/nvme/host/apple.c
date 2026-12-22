@@ -3245,7 +3245,11 @@ rtkit_ready:
 		}
 		nvme_wait_freeze(&anv->ctrl);
 	}
-	blk_mq_update_nr_hw_queues(&anv->tagset, anv->tagset.nr_hw_queues);
+	/*
+	 * The tagset queue count and map are fixed at probe (one default and
+	 * one poll context); skip blk_mq_update_nr_hw_queues() so resume/reset
+	 * does not tear down the I/O scheduler and reset queue/nr_requests.
+	 */
 	if (!READ_ONCE(anv->m5.rebuild_active)) {
 		nvme_unfreeze(&anv->ctrl);
 		if (anv->hw->m5_sleep)
