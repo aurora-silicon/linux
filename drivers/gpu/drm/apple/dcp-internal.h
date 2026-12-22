@@ -1002,6 +1002,7 @@ struct apple_dcp {
 	unsigned long peer_promised;
 	bool peer_taken;
 	u8 peer_refusals;
+	u32 peer_granted_id;
 	u8 peer_moves;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;

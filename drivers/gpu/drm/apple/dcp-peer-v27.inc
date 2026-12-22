@@ -81,6 +81,7 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 {
 	struct apple_connector *probe[DCP_PEER_LIMIT_DISPLAYS];
 	struct apple_dcp *wake[DCP_PEER_LIMIT_DISPLAYS];
+	struct device *wake_dev[DCP_PEER_LIMIT_DISPLAYS];
 	bool bad[DCP_PEER_LIMIT_DISPLAYS];
 	unsigned int n = 0, wakes = 0, i;
 	struct drm_crtc *crtc;
@@ -100,7 +101,7 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 			if (dcp_peer_lend_again_locked(p) && wakes < ARRAY_SIZE(wake) &&
 			    READ_ONCE(p->peer_reserved->ext_idle_state) != DCP_EXT_IDLE_ON) {
 				wake[wakes++] = p->peer_reserved;
-				dcp_peer_idle_get_locked(p->peer_reserved);
+				wake_dev[wakes - 1] = dcp_peer_idle_get_locked(p->peer_reserved);
 			}
 			limited = dcp_peer_limited_locked(p, &displays, &engines);
 			if (limited == p->peer_limited)
@@ -134,7 +135,7 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 				dcp_peer_release_locked(owner);
 			}
 		}
-		put_device(wake[i]->dev);
+		put_device(wake_dev[i]);
 	}
 	/* Outside dcp_peer_lock: atomic check takes it under the modeset locks. */
 	for (i = 0; i < n; i++) {
@@ -554,7 +555,8 @@ static bool dcp_peer_lend_again_locked(struct apple_dcp *dcp)
 	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
 		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
-		if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner)
+		if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner ||
+		    dcp_peer_id_v27(p) != dcp->peer_granted_id)
 			continue;
 		dcp->peer_reserved = p;
 		p->peer_owner = dcp;
@@ -757,6 +759,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 */
 	dcp->peer_release_pending = false;
 	dcp->peer_granted = true;
+	dcp->peer_granted_id = dcp_peer_id_v27(peer);
 	r->primary_id = cpu_to_le32(dcp_peer_id_v27(dcp));
 	r->peer_id = cpu_to_le32(dcp_peer_id_v27(peer));
 	r->extra_pipes = extra;

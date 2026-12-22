@@ -135,7 +135,7 @@ unsigned int dcp_fabric_score(const struct dcp_fabric_pipeline *pipeline,
 	 * compositor pairs a new display with the lowest free CRTC, and its
 	 * route would only follow it there.
 	 */
-	return pipeline->crtc_index +
+	return pipeline->crtc_index + (pipeline->lent ? 1000 : 0) +
 	       (!policy->dual_stream && !policy->follow && !policy->hybrid_first &&
 		pipeline->has_fixed ? 100 : 0);
 }
@@ -203,6 +203,9 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 		}
 	}
 	if (!last || !dcp_fabric_direct_available(last, policy))
+		return best;
+	/* Taking a lent one costs its display the pair: only if none else is free. */
+	if (last->pipeline->lent && best && !best->pipeline->lent)
 		return best;
 	if (!policy->dual_stream && best &&
 	    best_score < dcp_fabric_score(last->pipeline, policy))

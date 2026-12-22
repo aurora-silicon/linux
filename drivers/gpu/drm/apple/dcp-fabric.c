@@ -2255,6 +2255,8 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
 						    !iomfb_m4_ext_failed(dcp);
 		pipeline->external = dcp->external;
+		pipeline->lent = dcp->hw.v27_peer_role == DCP_PEER_SHARED &&
+				 READ_ONCE(dcp->peer_owner);
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
 		route->core.dpin = route->tunnel_dpin;
