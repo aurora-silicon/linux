@@ -136,7 +136,7 @@ SUITES = [
     ('dwc3-apple', 'drivers/usb/dwc3/dwc3-apple.kunitconfig', False,
      ['drivers/usb/dwc3/dwc3-apple*', 'drivers/usb/dwc3/dwc3-host-test.c', 'drivers/usb/dwc3/host.c'], []),
     ('tipd', 'drivers/usb/typec/tipd/tipd.kunitconfig', False, ['drivers/usb/typec/tipd/'], []),
-    ('apple-dpin', 'drivers/thunderbolt/.kunitconfig.apple-dpin', False, ['drivers/thunderbolt/apple-dpin*'], []),
+    ('apple-dpin', 'drivers/thunderbolt/.kunitconfig.apple-dpin', False, ['drivers/thunderbolt/'], []),
     ('apple-dockchannel-uart', 'drivers/tty/serial/apple_dockchannel_uart.kunitconfig', False,
      ['drivers/tty/serial/apple_dockchannel_uart*'], []),
     ('apple-dwi-bl', 'drivers/video/backlight/apple_dwi_bl.kunitconfig', False,
