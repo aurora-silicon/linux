@@ -4103,13 +4103,19 @@ cleanup:
 static int brcmf_pcie_pm_restore(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
-	struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
-	struct pci_dev *pdev = devinfo->pdev;
+	struct brcmf_pciedev_info *devinfo;
+	struct pci_dev *pdev;
 	int err;
 
 	err = apple_radio_sleep_endpoint_resume(dev);
 	if (err)
 		return err;
+
+	/* The probe after an earlier resume failed; nothing is left to restore. */
+	if (!bus)
+		return 0;
+	devinfo = bus->bus_priv.pcie->devinfo;
+	pdev = devinfo->pdev;
 
 	if (apple_radio_sleep_owned(dev)) {
 		/* Lost firmware/rings violate retention; reset/reprobe is not recovery. */
@@ -4381,6 +4387,8 @@ static void brcmf_pcie_pm_poweroff_wired(struct kunit *test)
 
 	/* Unbound device returns 0 without touching hardware. */
 	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.restore(&dev), 0);
+	brcmf_pciedrvr.driver.coredump(&dev);
 
 	devinfo = kunit_kzalloc(test, sizeof(*devinfo), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, devinfo);
