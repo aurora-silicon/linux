@@ -384,18 +384,29 @@ int main(int argc, char **argv)
 			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
 				continue;
 			darts++;
-			if (apple_dart_display_scanout(&dt_nodes[i]))
+			if (apple_dart_display_scanout(&dt_nodes[i], true))
 				printf("scanout %s\n", dt_nodes[i].path);
+			/* The same DARTs, whether or not availability is asked for. */
+			assert(apple_dart_display_scanout(&dt_nodes[i], false) ==
+			       apple_dart_display_scanout(&dt_nodes[i], true));
 			assert(!dt_refs);
 		}
 		printf("darts %d\n", darts);
-		/* A display subsystem that is disabled scans out through none. */
+		/*
+		 * A display subsystem that is disabled scans out through none
+		 * when only an available one counts. A probing DART still finds
+		 * the one a display gate holds back: the same DARTs as above.
+		 */
 		for (int i = 0; i < dt_count; i++)
 			if (dt_compatible(&dt_nodes[i], "apple,display-subsystem"))
 				dt_nodes[i].available = false;
-		for (int i = 0; i < dt_count; i++)
-			assert(!dt_compatible(&dt_nodes[i], "apple,t8110-dart") ||
-			       !apple_dart_display_scanout(&dt_nodes[i]));
+		for (int i = 0; i < dt_count; i++) {
+			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
+				continue;
+			assert(!apple_dart_display_scanout(&dt_nodes[i], true));
+			if (apple_dart_display_scanout(&dt_nodes[i], false))
+				printf("held-back %s\n", dt_nodes[i].path);
+		}
 		assert(!dt_refs);
 #else
 		fprintf(stderr, "no apple_dart_display_scanout()\n");
@@ -580,6 +591,9 @@ def check_scanout(tree, output):
     darts = int(re.search(r'^darts (\d+)$', output, re.M).group(1))
     assert darts >= 20, f'only {darts} DART nodes in {J700}'
     assert picked == SCANOUT, f'scan-out DARTs {sorted(picked)}, expected {sorted(SCANOUT)}'
+    held = set(re.findall(r'^held-back (\S+)$', output, re.M))
+    assert held == SCANOUT, (f'scan-out DARTs of a held-back display subsystem {sorted(held)}, '
+                             f'expected {sorted(SCANOUT)}')
     nodes = range(len(tree.paths))
     dcps = {tree.paths[p] for n in nodes if 'apple,dcp' in tree.compatible(n)
             for p, _ in tree.iommus(n)}

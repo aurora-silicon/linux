@@ -1156,22 +1156,28 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
 }
 
 /*
- * Whether an available display subsystem, the component master the DRM driver
- * binds and the loader walks for the scan-out DARTs it hands off, lists a
- * stream of @np in its iommus: the display pipe scans out through this DART.
+ * Whether a display subsystem, the component master the DRM driver binds and
+ * the loader walks for the scan-out DARTs it hands off, lists a stream of @np
+ * in its iommus: the display pipe scans out through this DART.
  * On J700 that is disp0 and dispext0, on J815 disp0, dispext0 and dispext1.
  * The DCP and DCPEXT firmware DARTs are named only by their coprocessors, and
  * a PCIe device such as the Wi-Fi reaches its DART through its host bridge's
  * iommu-map.
+ *
+ * With @available, only a display subsystem that is available counts. The
+ * probe asks without it: the staged T6041 display gate holds the subsystem
+ * back as "disabled" until the DARTs its iommus name are bound and sets it to
+ * "okay" only then, so every scan-out DART of such a Mac probes while the
+ * subsystem is still disabled.
  */
-static bool apple_dart_display_scanout(struct device_node *np)
+static bool apple_dart_display_scanout(struct device_node *np, bool available)
 {
 	struct of_phandle_args args;
 	bool match;
 	int i;
 
 	for_each_compatible_node_scoped(display, NULL, "apple,display-subsystem") {
-		if (!of_device_is_available(display))
+		if (available && !of_device_is_available(display))
 			continue;
 		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
 							i, &args); i++) {
@@ -1195,7 +1201,7 @@ static bool apple_dart_hib_defer_reimport(struct device_node *np)
 	struct of_phandle_args args;
 	int i;
 
-	if (apple_dart_display_scanout(np))
+	if (apple_dart_display_scanout(np, true))
 		return true;
 
 	for_each_compatible_node_scoped(pmp, NULL, "apple,t6000-pmp-v2") {
@@ -8494,8 +8500,11 @@ params_done:
 				    &dart->sleep_restore_late);
 	/* Reserved table-page lifetime requires the matched three-level loader. */
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
-	/* Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait() waits out. */
-	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node);
+	/*
+	 * Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait()
+	 * waits out. The display subsystem may still be held back as disabled here.
+	 */
+	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node, false);
 	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
 	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
 		unsigned int sid;
