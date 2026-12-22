@@ -460,13 +460,13 @@ shim_pass!(
         arg: *mut c_void,
     );
     fn clpc_set_light_effort => aurora_shim_clpc_set_light_effort(
-        ctx: *mut ClpcCtx, light_effort: u32,
+        ctx: *mut ClpcCtx, light_effort: u32, ultra_light_effort: u32,
     );
     fn clpc_set_force_full => aurora_shim_clpc_set_force_full(
         ctx: *mut ClpcCtx, force_full: bool, boost_busy: bool,
     );
     fn clpc_set_busy_exec => aurora_shim_clpc_set_busy_exec(
-        ctx: *mut ClpcCtx, permille: u32, exec_permille: u32,
+        ctx: *mut ClpcCtx, permille: u32, exec_permille: u32, max_run_us: u32,
     );
     fn clpc_idle_reset => aurora_shim_clpc_idle_reset(ctx: *mut ClpcCtx);
     fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);

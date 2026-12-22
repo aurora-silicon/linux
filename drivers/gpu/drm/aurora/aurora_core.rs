@@ -15771,14 +15771,33 @@ mod tests {
             0, 338, 618, 796, 924, 952, 1056, 1062, 1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578,
         ];
         let t6041_states = [0u8, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
-        eqs!(power::clpc_light_effort(&t6041_opps, &t6041_states, 1) => 0x6443);
+        eqs!(
+            power::clpc_light_effort(&t6041_opps, &t6041_states, 1) => 0x6443,
+            power::clpc_ultra_light_effort(&t6041_opps, &t6041_states, 1) => 0x36d5
+        );
+        // Ultra-light effort rounds down so firmware never rounds up into opp02 (618 MHz).
+        assert!((1578u64 * 0x36d5) >> 16 <= 338);
 
-        // Short, flat, or malformed tables disable light effort cleanly (return 0).
+        // Fine-rung table (338 -> 492 MHz, < 50% jump) disables ultra-light cleanly.
+        let t8140_opps = [
+            0, 338, 492, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470,
+        ];
+        eqs!(
+            power::clpc_light_effort(&t8140_opps, &t6041_states, 1) => 0x55af,
+            power::clpc_ultra_light_effort(&t8140_opps, &t6041_states, 1) => 0
+        );
+
+        // Short, flat, or malformed tables disable light and ultra-light effort cleanly (return 0).
         eqs!(
             power::clpc_light_effort(&t6041_opps, &[0, 1, 2], 1) => 0,
             power::clpc_light_effort(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1) => 0,
             power::clpc_light_effort(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1) => 0,
-            power::clpc_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0
+            power::clpc_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_ultra_light_effort(&t6041_opps, &[0, 1, 2], 1) => 0,
+            power::clpc_ultra_light_effort(&[0, 0, 618, 1578], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_ultra_light_effort(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_ultra_light_effort(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1) => 0,
+            power::clpc_ultra_light_effort(&[0, 338, 618], &[0, 1, 2, 3], 1) => 0
         );
 
         // Paced 120 Hz video (8.33 ms gaps > 2 ms max_refill) must not trigger force_full.
@@ -15866,6 +15885,93 @@ mod tests {
         let act3 = act3.or_else(|| s.on_service(w3_start + power::CLPC_BUSY_WINDOW_NS, false));
         eqs!(act3 => Some(power::ClpcBusyAction::Set(574)));
         eqs!(s.last_exec_permille() => 574);
+        eqs!(s.last_max_run_us() => 2_395);
+
+        // Peak single continuous run tracking in ClpcBusyShare (S1 vsync guard):
+        // 1) Bursty 10 ms single frame + 11 light 0.15 ms 60 Hz compositor frames
+        //    averages only 58 permille (< 60), yet reports last_max_run_us() == 10_000.
+        let mut s_burst = power::ClpcBusyShare::new();
+        let b_start = 8_000_000_000u64;
+        assert_eq!(s_burst.on_publish(b_start), None);
+        s_burst.record_exec(10_000_000, false);
+        assert_eq!(s_burst.on_drain(b_start + 10_200_000), None);
+        for i in 1..12u64 {
+            let ft = b_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(150_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b_act = s_burst.on_service(b_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b_act => Some(power::ClpcBusyAction::Set(58)),
+            s_burst.last_exec_permille() => 58,
+            s_burst.last_max_run_us() => 10_000
+        );
+
+        // 2) Multi-pass 10 ms continuous frame (4x 2.5 ms passes before drain)
+        //    plus light compositor frames accumulates into a single 10_000 us peak run.
+        let b2_start = b_start + power::CLPC_BUSY_WINDOW_NS;
+        for p in 0..4u64 {
+            assert_eq!(s_burst.on_publish(b2_start + p * 2_600_000), None);
+            s_burst.record_exec(2_500_000, false);
+        }
+        assert_eq!(s_burst.on_drain(b2_start + 10_400_000), None);
+        for i in 1..12u64 {
+            let ft = b2_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(150_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b2_act = s_burst.on_service(b2_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b2_act => Some(power::ClpcBusyAction::Set(58)),
+            s_burst.last_exec_permille() => 58,
+            s_burst.last_max_run_us() => 10_000
+        );
+
+        // 3) Steady light 60 Hz video (0.5 ms exec / 1.0 ms wall) reports 500 us max run,
+        //    and a 10 ms run spanning a window boundary reports partial >= 5_000 us in
+        //    window 1 and full 10_000 us when it drains in window 2.
+        let b3_start = b2_start + power::CLPC_BUSY_WINDOW_NS;
+        for i in 0..12u64 {
+            let ft = b3_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(500_000, false);
+            assert_eq!(s_burst.on_drain(ft + 1_000_000), None);
+        }
+        let b3_act = s_burst.on_service(b3_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b3_act => Some(power::ClpcBusyAction::Set(30)),
+            s_burst.last_exec_permille() => 30,
+            s_burst.last_max_run_us() => 500
+        );
+
+        let b4_start = b3_start + power::CLPC_BUSY_WINDOW_NS;
+        for i in 0..11u64 {
+            let ft = b4_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(200_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        assert_eq!(s_burst.on_publish(b4_start + 195_000_000), None);
+        let b4_act = s_burst.on_service(b4_start + power::CLPC_BUSY_WINDOW_NS, true);
+        eqs!(
+            b4_act => Some(power::ClpcBusyAction::Set(36)),
+            s_burst.last_max_run_us() => 5_000
+        );
+        s_burst.record_exec(10_000_000, false);
+        assert_eq!(s_burst.on_drain(b4_start + power::CLPC_BUSY_WINDOW_NS + 5_000_000), None);
+        for i in 1..12u64 {
+            let ft = b4_start + power::CLPC_BUSY_WINDOW_NS + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(200_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b5_act = s_burst.on_service(b4_start + 2 * power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b5_act => Some(power::ClpcBusyAction::Set(47)),
+            s_burst.last_max_run_us() => 10_000
+        );
     }
 
     #[test]

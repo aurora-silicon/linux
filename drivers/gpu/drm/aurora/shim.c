@@ -4396,9 +4396,23 @@ int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
 #define AURORA_CLPC_EFFORT_LIGHT_ENTER 160U
 #define AURORA_CLPC_EFFORT_LIGHT_EXIT 180U
 #define AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED 450U
+#define AURORA_CLPC_EFFORT_ULTRA_LIGHT_ENTER 60U
+#define AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT 120U
+#define AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_ENTER_US 2000U
+#define AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US 4000U
+#define AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_FULL_US 8000U
+#define AURORA_CLPC_ULTRA_LIGHT_LIFT_MS 5U
+#define AURORA_CLPC_ULTRA_LIGHT_LIFT_NS \
+	((u64)AURORA_CLPC_ULTRA_LIGHT_LIFT_MS * NSEC_PER_MSEC)
 #define AURORA_CLPC_PROFILE_BALANCED	0U
 #define AURORA_CLPC_PROFILE_LOW_POWER	1U
 #define AURORA_CLPC_PROFILE_PERFORMANCE	2U
+
+enum aurora_clpc_effort_tier {
+	AURORA_CLPC_TIER_FULL = 0,
+	AURORA_CLPC_TIER_LIGHT = 1,
+	AURORA_CLPC_TIER_ULTRA_LIGHT = 2,
+};
 
 struct aurora_clpc_ctx {
 	struct apple_clpc_gpu *gpu;
@@ -4412,16 +4426,20 @@ struct aurora_clpc_ctx {
 	struct work_struct wake_work;
 	struct delayed_work idle_work;
 	struct hrtimer effort_timer;
+	struct hrtimer ultra_lift_timer;
 	atomic_t active;
 	atomic_t effort_held;
 	atomic_t effort_value;
 	atomic_t dying;
 	u64 drain_seq;
+	u64 busy_start_ns;
 	u32 light_effort;
+	u32 ultra_light_effort;
 	bool gpu_busy;
 	bool busy_valid;
-	bool effort_light;
+	enum aurora_clpc_effort_tier effort_tier;
 	bool force_full;
+	bool window_forced_full;
 	bool boost_busy;
 	bool clpc_busy_scaled;
 	u32 busy_permille;
@@ -4516,7 +4534,7 @@ static bool aurora_clpc_is_perf_profile(const struct aurora_clpc_ctx *ctx)
 
 static bool aurora_clpc_effort_light_locked(const struct aurora_clpc_ctx *ctx)
 {
-	if (!ctx->busy_valid || !ctx->effort_light)
+	if (!ctx->busy_valid || ctx->effort_tier == AURORA_CLPC_TIER_FULL)
 		return false;
 	if (ctx->light_effort &&
 	    (ctx->force_full || aurora_clpc_is_perf_profile(ctx)))
@@ -4530,6 +4548,9 @@ static u32 aurora_clpc_effort_target_locked(const struct aurora_clpc_ctx *ctx)
 		return ctx->demand_target;
 	if (!ctx->light_effort || !aurora_clpc_effort_light_locked(ctx))
 		return AURORA_CLPC_EFFORT_FULL;
+	if (ctx->effort_tier == AURORA_CLPC_TIER_ULTRA_LIGHT &&
+	    ctx->ultra_light_effort)
+		return ctx->ultra_light_effort;
 	return ctx->light_effort;
 }
 
@@ -4543,14 +4564,17 @@ static u32 aurora_clpc_scale_busy(u32 permille, u32 light_effort)
 static u32 aurora_clpc_reported_busy_locked(const struct aurora_clpc_ctx *ctx,
 					    u32 exec_permille, bool *scaled)
 {
+	u32 target;
+
 	if (ctx->light_effort && !ctx->demand_effort && ctx->boost_busy) {
 		*scaled = false;
 		return 1000U;
 	}
+	target = aurora_clpc_effort_target_locked(ctx);
 	if (ctx->light_effort && !ctx->demand_effort &&
-	    aurora_clpc_effort_light_locked(ctx)) {
+	    target < AURORA_CLPC_EFFORT_FULL) {
 		*scaled = true;
-		return aurora_clpc_scale_busy(exec_permille, ctx->light_effort);
+		return aurora_clpc_scale_busy(exec_permille, target);
 	}
 	*scaled = false;
 	return ctx->busy_permille;
@@ -4646,6 +4670,73 @@ static enum hrtimer_restart aurora_clpc_effort_timer_fn(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static void aurora_clpc_sync_ultra_lift_locked(struct aurora_clpc_ctx *ctx)
+{
+	u64 now_ns, elapsed_ns, rem_ns;
+
+	lockdep_assert_held(&ctx->state_lock);
+	if (atomic_read(&ctx->dying) || !ctx->gpu_busy ||
+	    !atomic_read(&ctx->active) || ctx->demand_effort ||
+	    !ctx->ultra_light_effort ||
+	    aurora_clpc_effort_target_locked(ctx) != ctx->ultra_light_effort) {
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
+		return;
+	}
+	now_ns = ktime_get_ns();
+	if (!ctx->busy_start_ns || now_ns < ctx->busy_start_ns)
+		ctx->busy_start_ns = now_ns;
+	elapsed_ns = now_ns - ctx->busy_start_ns;
+	if (elapsed_ns >= AURORA_CLPC_ULTRA_LIGHT_LIFT_NS) {
+		WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
+		return;
+	}
+	rem_ns = AURORA_CLPC_ULTRA_LIGHT_LIFT_NS - elapsed_ns;
+	hrtimer_start(&ctx->ultra_lift_timer, ns_to_ktime(rem_ns),
+		      HRTIMER_MODE_REL_SOFT);
+}
+
+static bool aurora_clpc_ultra_lift_try_locked(struct aurora_clpc_ctx *ctx)
+{
+	u64 now_ns;
+
+	lockdep_assert_held(&ctx->state_lock);
+	if (atomic_read(&ctx->dying) || !ctx->gpu_busy ||
+	    !atomic_read(&ctx->active) || ctx->demand_effort ||
+	    !ctx->ultra_light_effort ||
+	    aurora_clpc_effort_target_locked(ctx) != ctx->ultra_light_effort)
+		return false;
+	if (!ctx->busy_start_ns)
+		return false;
+	now_ns = ktime_get_ns();
+	if (now_ns < ctx->busy_start_ns ||
+	    now_ns - ctx->busy_start_ns < AURORA_CLPC_ULTRA_LIGHT_LIFT_NS)
+		return false;
+	WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+	if (ctx->effort_ptr &&
+	    (u32)atomic_read(&ctx->effort_value) != AURORA_CLPC_EFFORT_FULL) {
+		atomic_set(&ctx->effort_held, 1);
+		atomic_set(&ctx->effort_value, AURORA_CLPC_EFFORT_FULL);
+		aurora_clpc_write_effort(ctx->effort_ptr,
+					 AURORA_CLPC_EFFORT_FULL);
+	}
+	aurora_clpc_restore_unscaled_busy_locked(ctx);
+	return true;
+}
+
+static enum hrtimer_restart
+aurora_clpc_ultra_lift_timer_fn(struct hrtimer *timer)
+{
+	struct aurora_clpc_ctx *ctx =
+		container_of(timer, struct aurora_clpc_ctx, ultra_lift_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	aurora_clpc_ultra_lift_try_locked(ctx);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	return HRTIMER_NORESTART;
+}
+
 static void aurora_clpc_wake_fn(struct work_struct *work)
 {
 	struct aurora_clpc_ctx *ctx =
@@ -4677,9 +4768,11 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	atomic_set(&ctx->effort_held, 0);
 	atomic_set(&ctx->effort_value, 0);
 	WRITE_ONCE(ctx->gpu_busy, false);
-	ctx->busy_valid = false;
-	ctx->effort_light = false;
+	ctx->busy_start_ns = 0;
+	WRITE_ONCE(ctx->busy_valid, false);
+	WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
 	WRITE_ONCE(ctx->force_full, false);
+	ctx->window_forced_full = false;
 	WRITE_ONCE(ctx->boost_busy, false);
 	ctx->busy_permille = 0;
 	ctx->busy_exec_permille = 0;
@@ -4691,6 +4784,7 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	hrtimer_cancel(&ctx->effort_timer);
+	hrtimer_cancel(&ctx->ultra_lift_timer);
 	aurora_clpc_gpu_set_inactive(ctx);
 	if (put_pmgr)
 		apple_pmgr_gpu_busy_put();
@@ -4744,7 +4838,10 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 
 		atomic_set(&ctx->active, 1);
 		WRITE_ONCE(ctx->gpu_busy, true);
+		if (!ctx->busy_start_ns)
+			ctx->busy_start_ns = ktime_get_ns();
 		hrtimer_try_to_cancel(&ctx->effort_timer);
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
 		atomic_set(&ctx->effort_held, 1);
 		atomic_set(&ctx->effort_value, eff);
 		aurora_clpc_write_effort(ctx->effort_ptr, eff);
@@ -4762,18 +4859,21 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	atomic_set(&ctx->effort_held, 0);
 	atomic_set(&ctx->effort_value, 0);
 	WRITE_ONCE(ctx->gpu_busy, false);
-	ctx->effort_light = false;
+	ctx->busy_start_ns = 0;
+	WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
 	WRITE_ONCE(ctx->force_full, false);
+	ctx->window_forced_full = false;
 	WRITE_ONCE(ctx->boost_busy, false);
 	ctx->busy_permille = 0;
 	ctx->busy_exec_permille = 0;
 	ctx->demand_target = 0;
 	hrtimer_try_to_cancel(&ctx->effort_timer);
+	hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
 	aurora_clpc_write_effort(ctx->effort_ptr, 0);
 	aurora_m5_sync_below_full(ctx);
 	if (!ctx->light_effort || ctx->demand_effort ||
 	    aurora_clpc_is_perf_profile(ctx) || !ctx->busy_valid) {
-		ctx->busy_valid = false;
+		WRITE_ONCE(ctx->busy_valid, false);
 		WRITE_ONCE(ctx->clpc_busy_scaled, false);
 		/*
 		 * Leave the CLPC busy share alone here: power::ClpcBusyShare
@@ -4785,7 +4885,7 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 		 * Keep busy_valid=true at 0 permille across Balanced/Low-Power
 		 * lulls on graded-effort chips so the next light frame wakes at
 		 * level 0 instead of slamming CLPC's unknown/top DCS 5 column
-		 * for 400 ms, while effort_light=false keeps cold heavy bursts
+		 * for 400 ms, while effort_tier=FULL keeps cold heavy bursts
 		 * at full 0x10000 effort until a fresh window is measured.
 		 */
 		aurora_clpc_push_busy_locked(ctx, 0, false);
@@ -4809,6 +4909,8 @@ static void aurora_clpc_ctx_init(struct aurora_clpc_ctx *ctx,
 	INIT_WORK(&ctx->wake_work, aurora_clpc_wake_fn);
 	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
 	hrtimer_setup(&ctx->effort_timer, aurora_clpc_effort_timer_fn,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+	hrtimer_setup(&ctx->ultra_lift_timer, aurora_clpc_ultra_lift_timer_fn,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 	atomic_set(&ctx->active, 0);
 	atomic_set(&ctx->effort_held, 0);
@@ -4880,19 +4982,28 @@ void aurora_shim_clpc_set_in_flight_cb(struct aurora_clpc_ctx *ctx,
 }
 
 void aurora_shim_clpc_set_light_effort(struct aurora_clpc_ctx *ctx,
-				       u32 light_effort)
+				       u32 light_effort,
+				       u32 ultra_light_effort)
 {
 	unsigned long flags;
-	u32 clamped;
+	u32 clamped, clamped_ultra;
 
 	if (!ctx)
 		return;
 	clamped = light_effort < AURORA_CLPC_EFFORT_FULL ? light_effort : 0;
+	clamped_ultra = (clamped && ultra_light_effort < clamped) ?
+			ultra_light_effort : 0;
 	mutex_lock(&ctx->lock);
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	ctx->light_effort = clamped;
+	WRITE_ONCE(ctx->ultra_light_effort, clamped_ultra);
+	if (!clamped_ultra && ctx->effort_tier == AURORA_CLPC_TIER_ULTRA_LIGHT)
+		WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_LIGHT);
 	if (!atomic_read(&ctx->dying) && !ctx->demand_effort) {
-		u32 target = aurora_clpc_effort_target_locked(ctx);
+		u32 target;
+
+		aurora_clpc_sync_ultra_lift_locked(ctx);
+		target = aurora_clpc_effort_target_locked(ctx);
 
 		if (ctx->effort_ptr && atomic_read(&ctx->active) &&
 		    atomic_read(&ctx->effort_held) &&
@@ -4900,8 +5011,17 @@ void aurora_shim_clpc_set_light_effort(struct aurora_clpc_ctx *ctx,
 			atomic_set(&ctx->effort_value, target);
 			aurora_clpc_write_effort(ctx->effort_ptr, target);
 		}
-		if (target == AURORA_CLPC_EFFORT_FULL)
+		if (target == AURORA_CLPC_EFFORT_FULL) {
 			aurora_clpc_restore_unscaled_busy_locked(ctx);
+		} else if (ctx->busy_valid && ctx->clpc_busy_scaled) {
+			bool scaled = false;
+			u32 reported =
+				aurora_clpc_reported_busy_locked(ctx,
+								 ctx->busy_exec_permille,
+								 &scaled);
+
+			aurora_clpc_push_busy_locked(ctx, reported, scaled);
+		}
 	}
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	mutex_unlock(&ctx->lock);
@@ -4923,9 +5043,12 @@ void aurora_shim_clpc_set_force_full(struct aurora_clpc_ctx *ctx,
 		bool force_changed = ctx->force_full != force_full;
 		bool boost_changed = ctx->boost_busy != boost_busy;
 
+		if (ctx->force_full || force_full)
+			ctx->window_forced_full = true;
 		WRITE_ONCE(ctx->force_full, force_full);
 		WRITE_ONCE(ctx->boost_busy, boost_busy);
 		if (ctx->light_effort && !ctx->demand_effort && force_changed) {
+			aurora_clpc_sync_ultra_lift_locked(ctx);
 			if (force_full) {
 				hrtimer_try_to_cancel(&ctx->effort_timer);
 				if (ctx->effort_ptr && atomic_read(&ctx->active) &&
@@ -4986,8 +5109,11 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 		atomic_set(&ctx->effort_held, 0);
 		atomic_set(&ctx->effort_value, 0);
 	} else if (atomic_read(&ctx->effort_held) && !atomic_read(&ctx->dying)) {
-		u32 target = aurora_clpc_effort_target_locked(ctx);
+		u32 target;
 
+		if (!ctx->demand_effort)
+			aurora_clpc_sync_ultra_lift_locked(ctx);
+		target = aurora_clpc_effort_target_locked(ctx);
 		atomic_set(&ctx->effort_value, target);
 		aurora_clpc_write_effort(effort_ptr, target);
 	}
@@ -4996,6 +5122,8 @@ void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
 	spin_unlock_irqrestore(&aurora_m5_effort_lock, flags);
 	if (!effort_ptr || !split_effort)
 		hrtimer_cancel(&ctx->effort_timer);
+	if (!effort_ptr)
+		hrtimer_cancel(&ctx->ultra_lift_timer);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -5025,8 +5153,17 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 			bool was_held = atomic_read(&ctx->effort_held) != 0;
 			u32 target;
 
-			WRITE_ONCE(ctx->gpu_busy, true);
+			if (ctx->force_full || aurora_clpc_is_perf_profile(ctx))
+				ctx->window_forced_full = true;
+			if (!ctx->gpu_busy) {
+				WRITE_ONCE(ctx->gpu_busy, true);
+				ctx->busy_start_ns = ktime_get_ns();
+			}
 			hrtimer_try_to_cancel(&ctx->effort_timer);
+			if (!was_active) {
+				atomic_set(&ctx->active, 1);
+				need_wake = true;
+			}
 			if (ctx->demand_effort) {
 				if (effort < AURORA_CLPC_EFFORT_FULL &&
 				    ctx->effort_ptr) {
@@ -5043,11 +5180,8 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				ctx->demand_target = effort;
 				target = effort;
 			} else {
+				aurora_clpc_sync_ultra_lift_locked(ctx);
 				target = aurora_clpc_effort_target_locked(ctx);
-			}
-			if (!was_active) {
-				atomic_set(&ctx->active, 1);
-				need_wake = true;
 			}
 			if (!was_active || !was_held ||
 			    (u32)atomic_read(&ctx->effort_value) != target) {
@@ -5107,14 +5241,22 @@ void aurora_shim_clpc_repoke_effort(struct aurora_clpc_ctx *ctx)
 		if (!atomic_read(&ctx->dying)) {
 			bool was_active = atomic_read(&ctx->active) != 0;
 			bool was_held = atomic_read(&ctx->effort_held) != 0;
-			u32 target = aurora_clpc_effort_target_locked(ctx);
+			u32 target;
 
-			WRITE_ONCE(ctx->gpu_busy, true);
+			if (ctx->force_full || aurora_clpc_is_perf_profile(ctx))
+				ctx->window_forced_full = true;
+			if (!ctx->gpu_busy) {
+				WRITE_ONCE(ctx->gpu_busy, true);
+				ctx->busy_start_ns = ktime_get_ns();
+			}
 			hrtimer_try_to_cancel(&ctx->effort_timer);
 			if (!was_active) {
 				atomic_set(&ctx->active, 1);
 				need_wake = true;
 			}
+			if (!ctx->demand_effort)
+				aurora_clpc_sync_ultra_lift_locked(ctx);
+			target = aurora_clpc_effort_target_locked(ctx);
 			if (!was_active || !was_held ||
 			    (u32)atomic_read(&ctx->effort_value) != target) {
 				atomic_set(&ctx->effort_held, 1);
@@ -5138,6 +5280,18 @@ void aurora_shim_clpc_repoke_effort(struct aurora_clpc_ctx *ctx)
 	}
 }
 
+bool aurora_shim_clpc_is_ultra_light(const struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || atomic_read(&ctx->dying))
+		return false;
+	return !READ_ONCE(ctx->demand_effort) &&
+	       READ_ONCE(ctx->ultra_light_effort) &&
+	       READ_ONCE(ctx->busy_valid) &&
+	       READ_ONCE(ctx->effort_tier) == AURORA_CLPC_TIER_ULTRA_LIGHT &&
+	       !READ_ONCE(ctx->force_full) &&
+	       !aurora_clpc_is_perf_profile(ctx);
+}
+
 u64 aurora_shim_clpc_poke_seq(const struct aurora_clpc_ctx *ctx)
 {
 	u64 seq;
@@ -5158,6 +5312,8 @@ void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 poke_seq)
 		return;
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	if (!atomic_read(&ctx->dying) && ctx->gpu_busy) {
+		if (ctx->force_full || aurora_clpc_is_perf_profile(ctx))
+			ctx->window_forced_full = true;
 		WRITE_ONCE(ctx->gpu_busy, false);
 		/* Pair with poke()'s barrier after incrementing poke_seq. */
 		smp_mb();
@@ -5166,6 +5322,8 @@ void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 poke_seq)
 			spin_unlock_irqrestore(&ctx->state_lock, flags);
 			return;
 		}
+		ctx->busy_start_ns = 0;
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
 		ctx->drain_seq = poke_seq;
 		if (ctx->effort_ptr && ctx->split_effort &&
 		    atomic_read(&ctx->active) &&
@@ -5187,7 +5345,8 @@ void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)
 }
 
 void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
-				    u32 permille, u32 exec_permille)
+				    u32 permille, u32 exec_permille,
+				    u32 max_run_us)
 {
 	unsigned long flags;
 	u32 clamped, clamped_exec;
@@ -5198,23 +5357,57 @@ void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
 	clamped_exec = min(exec_permille, 1000U);
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	if (!atomic_read(&ctx->dying)) {
-		u32 light_sample, exit_thresh, target, cur, reported;
+		u32 light_sample, target, cur, reported;
 		bool scaled = false;
 
 		ctx->busy_permille = clamped;
 		ctx->busy_exec_permille = clamped_exec;
-		ctx->busy_valid = true;
+		WRITE_ONCE(ctx->busy_valid, true);
 		if (ctx->light_effort) {
+			bool forced_now = ctx->force_full ||
+					  aurora_clpc_is_perf_profile(ctx);
+			bool graded_active = !forced_now &&
+					     !ctx->window_forced_full;
+
 			light_sample = clamped_exec;
-			exit_thresh = AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED;
+			if (light_sample >= AURORA_CLPC_EFFORT_LIGHT_EXIT_GRADED) {
+				WRITE_ONCE(ctx->effort_tier,
+					   AURORA_CLPC_TIER_FULL);
+			} else if (!graded_active) {
+				if (ctx->effort_tier == AURORA_CLPC_TIER_ULTRA_LIGHT ||
+				    light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER)
+					WRITE_ONCE(ctx->effort_tier,
+						   AURORA_CLPC_TIER_LIGHT);
+			} else if (ctx->effort_tier == AURORA_CLPC_TIER_ULTRA_LIGHT) {
+				if (max_run_us >= AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_FULL_US)
+					WRITE_ONCE(ctx->effort_tier,
+						   AURORA_CLPC_TIER_FULL);
+				else if (light_sample >= AURORA_CLPC_EFFORT_ULTRA_LIGHT_EXIT ||
+					 max_run_us >= AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_EXIT_US)
+					WRITE_ONCE(ctx->effort_tier,
+						   AURORA_CLPC_TIER_LIGHT);
+			} else if (ctx->effort_tier == AURORA_CLPC_TIER_LIGHT) {
+				if (ctx->ultra_light_effort &&
+				    light_sample < AURORA_CLPC_EFFORT_ULTRA_LIGHT_ENTER &&
+				    max_run_us < AURORA_CLPC_ULTRA_LIGHT_MAX_RUN_ENTER_US)
+					WRITE_ONCE(ctx->effort_tier,
+						   AURORA_CLPC_TIER_ULTRA_LIGHT);
+			} else if (light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER) {
+				WRITE_ONCE(ctx->effort_tier,
+					   AURORA_CLPC_TIER_LIGHT);
+			}
+			ctx->window_forced_full = forced_now;
 		} else {
 			light_sample = clamped;
-			exit_thresh = AURORA_CLPC_EFFORT_LIGHT_EXIT;
+			if (light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER)
+				WRITE_ONCE(ctx->effort_tier,
+					   AURORA_CLPC_TIER_LIGHT);
+			else if (light_sample >= AURORA_CLPC_EFFORT_LIGHT_EXIT)
+				WRITE_ONCE(ctx->effort_tier,
+					   AURORA_CLPC_TIER_FULL);
+			ctx->window_forced_full = false;
 		}
-		if (light_sample < AURORA_CLPC_EFFORT_LIGHT_ENTER)
-			ctx->effort_light = true;
-		else if (light_sample >= exit_thresh)
-			ctx->effort_light = false;
+		aurora_clpc_sync_ultra_lift_locked(ctx);
 		target = aurora_clpc_effort_target_locked(ctx);
 		cur = (u32)atomic_read(&ctx->effort_value);
 		if (!aurora_clpc_effort_light_locked(ctx)) {
@@ -5244,7 +5437,7 @@ void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
 void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille);
 void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille)
 {
-	aurora_shim_clpc_set_busy_exec(ctx, permille, permille);
+	aurora_shim_clpc_set_busy_exec(ctx, permille, permille, 0);
 }
 
 void aurora_shim_clpc_idle_reset(struct aurora_clpc_ctx *ctx)
@@ -5258,10 +5451,13 @@ void aurora_shim_clpc_idle_reset(struct aurora_clpc_ctx *ctx)
 		u32 cur = (u32)atomic_read(&ctx->effort_value);
 		u32 target;
 
-		ctx->effort_light = false;
+		WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+		ctx->window_forced_full = ctx->force_full ||
+					  aurora_clpc_is_perf_profile(ctx);
 		ctx->busy_permille = 0;
 		ctx->busy_exec_permille = 0;
 		hrtimer_try_to_cancel(&ctx->effort_timer);
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
 		target = aurora_clpc_effort_target_locked(ctx);
 		if (ctx->effort_ptr && atomic_read(&ctx->active) &&
 		    (READ_ONCE(ctx->gpu_busy) ||
@@ -5274,13 +5470,13 @@ void aurora_shim_clpc_idle_reset(struct aurora_clpc_ctx *ctx)
 		}
 		if (!ctx->light_effort || ctx->demand_effort ||
 		    aurora_clpc_is_perf_profile(ctx)) {
-			ctx->busy_valid = false;
+			WRITE_ONCE(ctx->busy_valid, false);
 			aurora_clpc_clear_busy_locked(ctx);
 		} else {
 			bool scaled = false;
 			u32 reported;
 
-			ctx->busy_valid = true;
+			WRITE_ONCE(ctx->busy_valid, true);
 			reported = aurora_clpc_reported_busy_locked(ctx, 0,
 								    &scaled);
 			aurora_clpc_push_busy_locked(ctx, reported, scaled);
@@ -5301,11 +5497,14 @@ void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx)
 		u32 cur = (u32)atomic_read(&ctx->effort_value);
 		u32 target;
 
-		ctx->busy_valid = false;
-		ctx->effort_light = false;
+		WRITE_ONCE(ctx->busy_valid, false);
+		WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+		ctx->window_forced_full = ctx->force_full ||
+					  aurora_clpc_is_perf_profile(ctx);
 		ctx->busy_permille = 0;
 		ctx->busy_exec_permille = 0;
 		hrtimer_try_to_cancel(&ctx->effort_timer);
+		hrtimer_try_to_cancel(&ctx->ultra_lift_timer);
 		target = aurora_clpc_effort_target_locked(ctx);
 		if (ctx->effort_ptr && atomic_read(&ctx->active) &&
 		    (READ_ONCE(ctx->gpu_busy) ||
@@ -5454,9 +5653,11 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 	atomic_set(&ctx->effort_held, 0);
 	atomic_set(&ctx->effort_value, 0);
 	WRITE_ONCE(ctx->gpu_busy, false);
-	ctx->busy_valid = false;
-	ctx->effort_light = false;
+	ctx->busy_start_ns = 0;
+	WRITE_ONCE(ctx->busy_valid, false);
+	WRITE_ONCE(ctx->effort_tier, AURORA_CLPC_TIER_FULL);
 	WRITE_ONCE(ctx->force_full, false);
+	ctx->window_forced_full = false;
 	WRITE_ONCE(ctx->boost_busy, false);
 	WRITE_ONCE(ctx->clpc_busy_scaled, false);
 	ctx->busy_permille = 0;
@@ -5469,6 +5670,7 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 	spin_unlock(&ctx->state_lock);
 	spin_unlock_irqrestore(&aurora_m5_effort_lock, flags);
 	hrtimer_cancel(&ctx->effort_timer);
+	hrtimer_cancel(&ctx->ultra_lift_timer);
 	/* Disable idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
 	disable_delayed_work_sync(&ctx->idle_work);
 	disable_work_sync(&ctx->wake_work);
@@ -5711,7 +5913,7 @@ static void aurora_clpc_effort_graded_floor_and_gates_test(struct kunit *test)
 	struct aurora_clpc_ctx *ctx = aurora_clpc_kunit_new_ctx(test, &effort);
 	const u32 light_floor = 0x6443U;
 
-	aurora_shim_clpc_set_light_effort(ctx, light_floor);
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, 0);
 	aurora_shim_clpc_set_effort(ctx, effort, false, true);
 
 	/* No valid busy share yet -> must poke full 0x10000. */
@@ -5753,15 +5955,15 @@ static void aurora_clpc_effort_graded_floor_and_gates_test(struct kunit *test)
 	 * stay there without 200 ms hysteresis oscillation, while an unmeasured
 	 * window falling back to wall (575 permille) exits immediately.
 	 */
-	aurora_shim_clpc_set_busy_exec(ctx, 120, 120);
+	aurora_shim_clpc_set_busy_exec(ctx, 120, 120, 0);
 	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 47U);
 	for (int w = 0; w < 5; w++) {
-		aurora_shim_clpc_set_busy_exec(ctx, 575, 306);
+		aurora_shim_clpc_set_busy_exec(ctx, 575, 306, 0);
 		KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
 		KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 120U);
 	}
-	aurora_shim_clpc_set_busy_exec(ctx, 575, 575);
+	aurora_shim_clpc_set_busy_exec(ctx, 575, 575, 0);
 	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
 			AURORA_CLPC_EFFORT_FULL);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 575U);
@@ -5983,7 +6185,7 @@ static void aurora_clpc_effort_long_run_and_repoke_idle_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
 
 	/* Graded light-effort job running >50 ms also stays non-zero while in flight. */
-	aurora_shim_clpc_set_light_effort(ctx, 0x6443U);
+	aurora_shim_clpc_set_light_effort(ctx, 0x6443U, 0);
 	aurora_shim_clpc_set_busy(ctx, 80);
 	atomic_set(&flight.busy, 1);
 	atomic_set(&flight.calls, 0);
@@ -6004,7 +6206,7 @@ static void aurora_clpc_effort_long_run_and_repoke_idle_test(struct kunit *test)
 	 * repoke_effort must restore active and re-arm idle_work so effort
 	 * does not stay stuck non-zero when idle.
 	 */
-	aurora_shim_clpc_set_light_effort(ctx, 0);
+	aurora_shim_clpc_set_light_effort(ctx, 0, 0);
 	aurora_shim_clpc_repoke_effort(ctx);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->active), 1);
 	KUNIT_EXPECT_EQ(test, (u32)atomic_read(&ctx->effort_value),
@@ -6027,7 +6229,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	const u32 light_floor = 0x6443U;
 	int clears_before, inactive_before;
 
-	aurora_shim_clpc_set_light_effort(ctx, light_floor);
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, 0);
 	aurora_shim_clpc_set_effort(ctx, effort, false, true);
 	aurora_shim_clpc_set_effort(plain, plain_effort, false, true);
 
@@ -6048,7 +6250,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	/*
 	 * 50 ms idle_fn releases CLPC active once, preserves busy_valid=true
 	 * at 0 permille (no 400 ms DCS 5 slam on the next desktop frame), and
-	 * resets effort_light=false so a cold burst starts at full 0x10000.
+	 * resets effort_tier=FULL so a cold burst starts at full 0x10000.
 	 */
 	clears_before = atomic_read(&ctx->kunit_clear_busy_calls);
 	inactive_before = atomic_read(&ctx->kunit_inactive_calls);
@@ -6063,7 +6265,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->busy_valid);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->kunit_clpc_busy_valid));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 0U);
-	KUNIT_EXPECT_FALSE(test, ctx->effort_light);
+	KUNIT_EXPECT_EQ(test, ctx->effort_tier, AURORA_CLPC_TIER_FULL);
 
 	/* Cold burst after 50 ms idle wakes at full 0x10000 + DCS 0 (0 permille). */
 	aurora_clpc_kunit_poke(ctx);
@@ -6076,7 +6278,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 
 	/*
 	 * ClpcBusyAction::IdleReset (100 ms idle or stale on_publish) also
-	 * keeps busy_valid=true at 0 permille while resetting effort_light=false
+	 * keeps busy_valid=true at 0 permille while resetting effort_tier=FULL
 	 * and lifting active effort back to full 0x10000.
 	 */
 	aurora_shim_clpc_set_busy(ctx, 80);
@@ -6090,7 +6292,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->busy_valid);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->kunit_clpc_busy_valid));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 0U);
-	KUNIT_EXPECT_FALSE(test, ctx->effort_light);
+	KUNIT_EXPECT_EQ(test, ctx->effort_tier, AURORA_CLPC_TIER_FULL);
 	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
 			AURORA_CLPC_EFFORT_FULL);
 
@@ -6127,7 +6329,7 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 8U);
 
 	/* FeedDetector boost/release preserves graded exec scaling on wall-guarded streams. */
-	aurora_shim_clpc_set_busy_exec(ctx, 575, 306);
+	aurora_shim_clpc_set_busy_exec(ctx, 575, 306, 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 120U);
 	aurora_shim_clpc_set_force_full(ctx, true, true);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 1000U);
@@ -6189,12 +6391,518 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&plain->kunit_clear_busy_calls), 2);
 
 	/* Graded chip on Balanced enters DCS 0 on IdleReset while keeping full effort. */
-	aurora_shim_clpc_set_light_effort(plain, light_floor);
+	aurora_shim_clpc_set_light_effort(plain, light_floor, 0);
 	aurora_shim_clpc_idle_reset(plain);
 	KUNIT_EXPECT_TRUE(test, plain->busy_valid);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(plain->kunit_clpc_busy_valid));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(plain->kunit_last_clpc_busy), 0U);
-	KUNIT_EXPECT_FALSE(test, plain->effort_light);
+	KUNIT_EXPECT_EQ(test, plain->effort_tier, AURORA_CLPC_TIER_FULL);
+}
+
+static u32 aurora_clpc_kunit_model_step(struct aurora_clpc_ctx *ctx,
+					const u32 *effort,
+					u32 light_floor, u32 ultra_floor,
+					u32 work_at_618, u32 peak_us_at_618)
+{
+	u32 cur = aurora_clpc_read_effort(effort);
+	u32 freq_mhz, exec_permille, max_run_us;
+
+	if (cur && cur <= ultra_floor)
+		freq_mhz = 338U;
+	else if (cur && cur <= light_floor)
+		freq_mhz = 618U;
+	else
+		freq_mhz = 1578U;
+	exec_permille = min(1000U, DIV_ROUND_CLOSEST(work_at_618 * 618U, freq_mhz));
+	max_run_us = DIV_ROUND_CLOSEST(peak_us_at_618 * 618U, freq_mhz);
+	aurora_shim_clpc_set_busy_exec(ctx, exec_permille, exec_permille, max_run_us);
+	return aurora_clpc_read_effort(effort);
+}
+
+static void aurora_clpc_kunit_detach_timers(struct aurora_clpc_ctx *ctx)
+{
+	cancel_delayed_work_sync(&ctx->idle_work);
+	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
+	hrtimer_cancel(&ctx->effort_timer);
+	hrtimer_cancel(&ctx->ultra_lift_timer);
+}
+
+static void aurora_clpc_effort_ultra_light_tier_test(struct kunit *test)
+{
+	u32 *effort, *plain_effort;
+	struct aurora_clpc_ctx *ctx = aurora_clpc_kunit_new_ctx(test, &effort);
+	struct aurora_clpc_ctx *plain = aurora_clpc_kunit_new_ctx(test, &plain_effort);
+	const u32 light_floor = 0x6443U;
+	const u32 ultra_floor = 0x36d5U;
+	int calls_before;
+	u64 seq_before;
+
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, ultra_floor);
+	aurora_shim_clpc_set_effort(ctx, effort, false, true);
+
+	/* Cold start with no valid busy share must poke full 0x10000. */
+	aurora_clpc_kunit_poke(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+
+	/*
+	 * First light window (< 160 permille) steps FULL -> LIGHT (0x6443) first
+	 * so moderate 25..59 permille full-clock workloads never undershoot to
+	 * opp01. Exact 59/60 permille and 1999/2000 us boundaries gate entry
+	 * into ULTRA_LIGHT (0x36d5); 119/120 permille and 3999/4000/7999/8000 us
+	 * boundaries gate exit.
+	 */
+	aurora_shim_clpc_set_busy_exec(ctx, 7, 7, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 3U);
+
+	aurora_shim_clpc_set_busy_exec(ctx, 60, 60, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 59, 59, 2000);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 59, 59, 1999);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_TRUE(test, aurora_shim_clpc_is_ultra_light(ctx));
+	KUNIT_EXPECT_EQ(test, (u32)atomic_read(&ctx->effort_value), ultra_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 13U);
+
+	aurora_shim_clpc_set_busy_exec(ctx, 119, 119, 3999);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 25U);
+	aurora_shim_clpc_set_busy_exec(ctx, 120, 120, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	KUNIT_EXPECT_FALSE(test, aurora_shim_clpc_is_ultra_light(ctx));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 47U);
+
+	/* Re-enter ULTRA_LIGHT, then test 4000/7999 -> LIGHT and 8000 -> FULL. */
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 7U);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 4000);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 7999);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 8000);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+
+	/*
+	 * Steady 60 fps video loop (33 permille at opp01 -> 7 permille scaled):
+	 * 2 ms drain clears to 0; next poke and repoke_effort restore 0x36d5
+	 * (never 0x10000, never 0x6443) with single active-call accounting.
+	 * idle_work is cancelled so a slow VM cannot trip the 50 ms idle timer.
+	 */
+	aurora_shim_clpc_set_busy_exec(ctx, 18, 18, 300);
+	aurora_shim_clpc_set_busy_exec(ctx, 33, 33, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_clpc_kunit_poke(ctx);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
+	usleep_range(6000, 8000);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	calls_before = atomic_read(&ctx->kunit_active_calls);
+	seq_before = aurora_shim_clpc_poke_seq(ctx);
+	aurora_clpc_kunit_poke(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
+	usleep_range(6000, 8000);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	aurora_shim_clpc_repoke_effort(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->kunit_active_calls),
+			calls_before + 1);
+	KUNIT_EXPECT_EQ(test, aurora_shim_clpc_poke_seq(ctx), seq_before + 2);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+
+	/* >= 450 permille jumps directly from ULTRA_LIGHT to FULL. */
+	aurora_shim_clpc_set_busy_exec(ctx, 450, 450, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 450U);
+
+	/*
+	 * Cold-burst protection: IdleReset resets ULTRA_LIGHT to FULL (0x10000)
+	 * while keeping busy_valid=true at 0 permille (DCS 0).
+	 */
+	aurora_shim_clpc_set_busy_exec(ctx, 10, 10, 300);
+	aurora_shim_clpc_set_busy_exec(ctx, 10, 10, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_idle_reset(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 0U);
+	aurora_clpc_kunit_poke(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+
+	/* Low-Power profile keeps ULTRA_LIGHT active; live disable clamps to LIGHT. */
+	WRITE_ONCE(ctx->kunit_profile_override, AURORA_CLPC_PROFILE_LOW_POWER);
+	WRITE_ONCE(ctx->kunit_has_profile_override, true);
+	aurora_shim_clpc_set_busy_exec(ctx, 20, 20, 300);
+	aurora_shim_clpc_set_busy_exec(ctx, 20, 20, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, 0);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 8U);
+
+	/*
+	 * Invalid ultra_light_effort >= light_effort (both == and >) is rejected
+	 * while keeping light_floor active; non-T6041 (0, x) stays full no-op.
+	 */
+	aurora_shim_clpc_set_effort(plain, plain_effort, false, true);
+	aurora_clpc_kunit_poke(plain);
+	aurora_clpc_kunit_detach_timers(plain);
+	aurora_shim_clpc_set_light_effort(plain, light_floor, light_floor);
+	KUNIT_EXPECT_EQ(test, plain->light_effort, light_floor);
+	KUNIT_EXPECT_EQ(test, plain->ultra_light_effort, 0U);
+	aurora_shim_clpc_set_busy_exec(plain, 10, 10, 300);
+	aurora_shim_clpc_set_busy_exec(plain, 10, 10, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(plain_effort), light_floor);
+
+	aurora_shim_clpc_set_light_effort(plain, light_floor, light_floor + 1);
+	KUNIT_EXPECT_EQ(test, plain->ultra_light_effort, 0U);
+	aurora_shim_clpc_set_busy_exec(plain, 10, 10, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(plain_effort), light_floor);
+
+	aurora_shim_clpc_set_light_effort(plain, 0, ultra_floor);
+	aurora_shim_clpc_set_busy_exec(plain, 10, 10, 300);
+	aurora_shim_clpc_set_busy_exec(plain, 10, 10, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(plain_effort),
+			AURORA_CLPC_EFFORT_FULL);
+}
+
+static void aurora_clpc_effort_ultra_light_guards_test(struct kunit *test)
+{
+	u32 *effort;
+	struct aurora_clpc_ctx *ctx = aurora_clpc_kunit_new_ctx(test, &effort);
+	const u32 light_floor = 0x6443U;
+	const u32 ultra_floor = 0x36d5U;
+	unsigned long flags;
+	bool lifted;
+
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, ultra_floor);
+	aurora_shim_clpc_set_effort(ctx, effort, false, true);
+	aurora_clpc_kunit_poke(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+
+	/*
+	 * Closed-loop clock-scaled model (1578 / 618 / 338 MHz):
+	 * 1) Steady 58 permille / 1200 us at 618 MHz steps FULL -> LIGHT ->
+	 *    ULTRA_LIGHT (106 permille / 2194 us at 338 MHz) and never oscillates.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			aurora_clpc_kunit_model_step(ctx, effort, light_floor,
+						     ultra_floor, 58, 1200),
+			light_floor);
+	for (int w = 0; w < 10; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 58,
+							     1200),
+				ultra_floor);
+	}
+
+	/*
+	 * 2) Steady 66 permille / 1200 us at 618 MHz (121 permille at 338 MHz)
+	 *    promotes ULTRA_LIGHT -> LIGHT and stays stably in LIGHT.
+	 */
+	for (int w = 0; w < 10; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 66,
+							     1200),
+				light_floor);
+	}
+
+	/*
+	 * 3) Peak-run closed-loop hysteresis: 1900 us at 618 MHz expands to
+	 *    3474 us (< 4000) at 338 MHz and holds ULTRA_LIGHT without oscillating;
+	 *    2200 us at 618 MHz expands to 4022 us (>= 4000) at 338 MHz, exits
+	 *    to LIGHT, and holds LIGHT (>= 2000) without oscillating.
+	 */
+	for (int w = 0; w < 10; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 30,
+							     1900),
+				ultra_floor);
+	}
+	for (int w = 0; w < 10; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 30,
+							     2200),
+				light_floor);
+	}
+
+	/*
+	 * 4) S1 bursty 10 ms single-frame vsync guard (negative -> positive):
+	 *    a 59 permille stream with one 10 ms frame every 200 ms at 618 MHz
+	 *    must NEVER enter ULTRA_LIGHT (would stretch to 18.3 ms and miss
+	 *    16.67 ms vsync). Switching to 500 us frames enters ULTRA_LIGHT.
+	 */
+	aurora_shim_clpc_idle_reset(ctx);
+	for (int w = 0; w < 10; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 59,
+							     10000),
+				light_floor);
+	}
+	KUNIT_EXPECT_EQ(test,
+			aurora_clpc_kunit_model_step(ctx, effort, light_floor,
+						     ultra_floor, 58, 500),
+			ultra_floor);
+
+	/*
+	 * 5) Heavy load (200 permille at 1578 MHz = 511 permille at 618 MHz)
+	 *    jumps straight to FULL and stays in FULL.
+	 */
+	for (int w = 0; w < 5; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 511,
+							     3000),
+				AURORA_CLPC_EFFORT_FULL);
+	}
+
+	/*
+	 * 6) M1 sticky window_forced_full guard: force_full or Performance active
+	 *    earlier in the window and cleared right before window close must
+	 *    prevent a full-clock 59 permille sample from jumping into ULTRA_LIGHT.
+	 */
+	aurora_shim_clpc_set_busy_exec(ctx, 30, 30, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_force_full(ctx, true, false);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	aurora_shim_clpc_set_force_full(ctx, false, false);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	/* First window close after force_full dropped must stay in LIGHT. */
+	aurora_shim_clpc_set_busy_exec(ctx, 59, 59, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	/* Next genuine LIGHT-clock window enters ULTRA_LIGHT cleanly. */
+	aurora_shim_clpc_set_busy_exec(ctx, 59, 59, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+
+	/* Toggling force_full inside ULTRA_LIGHT clamps window close to LIGHT. */
+	aurora_shim_clpc_set_force_full(ctx, true, true);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 1000U);
+	aurora_shim_clpc_set_force_full(ctx, false, false);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 59, 59, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+
+	/* Performance -> Balanced right before window close also stays in LIGHT. */
+	aurora_shim_clpc_set_busy_exec(ctx, 20, 20, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	WRITE_ONCE(ctx->kunit_profile_override, AURORA_CLPC_PROFILE_PERFORMANCE);
+	WRITE_ONCE(ctx->kunit_has_profile_override, true);
+	aurora_clpc_kunit_poke(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	WRITE_ONCE(ctx->kunit_profile_override, AURORA_CLPC_PROFILE_BALANCED);
+	aurora_shim_clpc_set_busy_exec(ctx, 20, 20, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), light_floor);
+	aurora_shim_clpc_set_busy_exec(ctx, 20, 20, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	WRITE_ONCE(ctx->kunit_has_profile_override, false);
+
+	/*
+	 * 7) S1 prompt 5 ms in-flight lift in ULTRA_LIGHT:
+	 *    - poke arms ultra_lift_timer; early callback (< 5 ms) is ignored;
+	 *      drain cancels ultra_lift_timer cleanly.
+	 *    - continuous in-flight run > 5 ms lifts immediately to FULL and
+	 *      restores unscaled CLPC busy share (protecting both 120 Hz
+	 *      8.33 ms and 60 Hz 16.67 ms vsync deadlines).
+	 */
+	aurora_shim_clpc_set_busy_exec(ctx, 30, 30, 300);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 6U);
+	aurora_clpc_kunit_poke(ctx);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&ctx->ultra_lift_timer));
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	ctx->busy_start_ns = ktime_get_ns();
+	lifted = aurora_clpc_ultra_lift_try_locked(ctx);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	KUNIT_EXPECT_FALSE(test, lifted);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
+	hrtimer_cancel(&ctx->effort_timer);
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&ctx->ultra_lift_timer));
+
+	aurora_clpc_kunit_poke(ctx);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&ctx->ultra_lift_timer));
+	msleep(AURORA_CLPC_ULTRA_LIGHT_LIFT_MS + 10);
+	KUNIT_EXPECT_EQ(test, ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, (u32)atomic_read(&ctx->effort_value),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 30U);
+}
+
+static void aurora_clpc_effort_ultra_light_120hz_lift_test(struct kunit *test)
+{
+	u32 *effort;
+	struct aurora_clpc_ctx *ctx = aurora_clpc_kunit_new_ctx(test, &effort);
+	const u32 light_floor = 0x6443U;
+	const u32 ultra_floor = 0x36d5U;
+	u32 worst_120hz_us;
+	unsigned long flags;
+	bool lifted;
+
+	KUNIT_EXPECT_EQ(test, AURORA_CLPC_ULTRA_LIGHT_LIFT_MS, 5U);
+
+	/*
+	 * Worst-case 120 Hz frame (8333 us at 618 MHz) runs LIFT_MS at 338 MHz
+	 * and finishes at 1578 MHz: total must remain strictly under 8333 us.
+	 */
+	worst_120hz_us = AURORA_CLPC_ULTRA_LIGHT_LIFT_MS * 1000U +
+			 DIV_ROUND_UP(8333U * 618U -
+				      AURORA_CLPC_ULTRA_LIGHT_LIFT_MS * 1000U * 338U,
+				      1578U);
+	KUNIT_EXPECT_LT(test, worst_120hz_us, 8333U);
+
+	aurora_shim_clpc_set_light_effort(ctx, light_floor, ultra_floor);
+	aurora_shim_clpc_set_effort(ctx, effort, false, true);
+	aurora_clpc_kunit_poke(ctx);
+	aurora_clpc_kunit_detach_timers(ctx);
+
+	/* Step FULL -> LIGHT -> ULTRA_LIGHT. */
+	aurora_shim_clpc_set_busy_exec(ctx, 25, 25, 400);
+	aurora_shim_clpc_set_busy_exec(ctx, 25, 25, 400);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_TRUE(test, aurora_shim_clpc_is_ultra_light(ctx));
+
+	/*
+	 * A steady 1.9 ms @ 618 MHz run stretches to ~3.5 ms at 338 MHz (< 5 ms)
+	 * and must NOT trigger an in-flight lift.
+	 */
+	aurora_clpc_kunit_poke(ctx);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	ctx->busy_start_ns = ktime_get_ns() - 3500U * NSEC_PER_USEC;
+	lifted = aurora_clpc_ultra_lift_try_locked(ctx);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	KUNIT_EXPECT_FALSE(test, lifted);
+	KUNIT_EXPECT_EQ(test, ctx->effort_tier, AURORA_CLPC_TIER_ULTRA_LIGHT);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), ultra_floor);
+	KUNIT_EXPECT_TRUE(test, aurora_shim_clpc_is_ultra_light(ctx));
+
+	/*
+	 * Once a 120 Hz spike reaches 5 ms in flight (e.g. a 7-8.3 ms @ 618 MHz
+	 * frame), lift immediately to FULL and restore unscaled CLPC busy share.
+	 */
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	ctx->busy_start_ns = ktime_get_ns() - AURORA_CLPC_ULTRA_LIGHT_LIFT_NS;
+	lifted = aurora_clpc_ultra_lift_try_locked(ctx);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	KUNIT_EXPECT_TRUE(test, lifted);
+	KUNIT_EXPECT_EQ(test, ctx->effort_tier, AURORA_CLPC_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_FALSE(test, aurora_shim_clpc_is_ultra_light(ctx));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 25U);
+	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
+	hrtimer_cancel(&ctx->effort_timer);
+	hrtimer_cancel(&ctx->ultra_lift_timer);
+
+	/*
+	 * Periodic 7 ms @ 618 MHz frames (120 Hz spikes) must stay out of
+	 * ULTRA_LIGHT once measured (>= 2000 us blocks entry; >= 4000 us exits).
+	 */
+	for (int w = 0; w < 6; w++) {
+		KUNIT_EXPECT_EQ(test,
+				aurora_clpc_kunit_model_step(ctx, effort,
+							     light_floor,
+							     ultra_floor, 55,
+							     7000),
+				light_floor);
+	}
+	KUNIT_EXPECT_FALSE(test, aurora_shim_clpc_is_ultra_light(ctx));
+}
+
+static void aurora_clpc_effort_m5_demand_effort_test(struct kunit *test)
+{
+	u32 *effort;
+	struct aurora_clpc_ctx *ctx = aurora_clpc_kunit_new_ctx(test, &effort);
+	u64 waits = (u64)atomic64_read(&aurora_out_waits);
+
+	KUNIT_ASSERT_EQ(test, atomic_read(&aurora_out_waiters), 0);
+
+	/*
+	 * M5 family (demand_effort == true, light_effort == 0): poking with
+	 * effort 0 and no waiters must keep Region C effort at 0 (never forced
+	 * to 0x10000) and arm aurora_m5_below_full for immediate waiter lift.
+	 */
+	aurora_shim_clpc_set_effort(ctx, effort, true, true);
+	aurora_shim_clpc_poke_effort(ctx, 0U, waits);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->effort_held), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->effort_value), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 1);
+	KUNIT_EXPECT_FALSE(test, aurora_shim_clpc_is_ultra_light(ctx));
+
+	/* Second poke at 0, repoke, busy updates, idle_reset, and clear_busy keep 0. */
+	aurora_shim_clpc_poke_effort(ctx, 0U, waits);
+	aurora_shim_clpc_repoke_effort(ctx);
+	aurora_shim_clpc_set_busy(ctx, 40);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 40U);
+	aurora_shim_clpc_set_force_full(ctx, true, true);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 40U);
+	aurora_shim_clpc_set_force_full(ctx, false, false);
+	aurora_shim_clpc_set_busy(ctx, 500);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 1);
+
+	aurora_shim_clpc_idle_reset(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->kunit_clpc_busy_valid));
+	aurora_shim_clpc_clear_busy(ctx);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	aurora_shim_clpc_set_effort(ctx, effort, true, true);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+
+	/* Host waiter lift raises effort to 0x10000 immediately and clears below_full. */
+	aurora_clpc_boost_for_waiter();
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 0);
+
+	/*
+	 * Attempting to drop from 0x10000 to 0 with stale seen_waits stays at
+	 * 0x10000 via the Dekker waiter check; matching waits drops cleanly to 0.
+	 */
+	aurora_shim_clpc_poke_effort(ctx, 0U, waits - 1);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
+			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 0);
+	aurora_shim_clpc_poke_effort(ctx, 0U, waits);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 1);
+
+	/* Detaching M5 effort_ptr clears global waiter-boost hook cleanly. */
+	aurora_shim_clpc_set_effort(ctx, NULL, false, false);
+	KUNIT_EXPECT_EQ(test, atomic_read(&aurora_m5_below_full), 0);
 }
 
 static struct kunit_case aurora_clpc_effort_cases[] = {
@@ -6202,6 +6910,10 @@ static struct kunit_case aurora_clpc_effort_cases[] = {
 	KUNIT_CASE(aurora_clpc_effort_heavy_and_unknown_hold_test),
 	KUNIT_CASE(aurora_clpc_effort_hysteresis_and_restore_test),
 	KUNIT_CASE(aurora_clpc_effort_graded_floor_and_gates_test),
+	KUNIT_CASE(aurora_clpc_effort_ultra_light_tier_test),
+	KUNIT_CASE(aurora_clpc_effort_ultra_light_guards_test),
+	KUNIT_CASE(aurora_clpc_effort_ultra_light_120hz_lift_test),
+	KUNIT_CASE(aurora_clpc_effort_m5_demand_effort_test),
 	KUNIT_CASE(aurora_clpc_effort_poke_race_and_teardown_test),
 	KUNIT_CASE(aurora_clpc_effort_long_run_and_repoke_idle_test),
 	KUNIT_CASE(aurora_clpc_idle_reset_and_boost_separation_test),
