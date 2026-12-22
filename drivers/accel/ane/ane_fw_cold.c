@@ -182,6 +182,8 @@ struct ane_fw_backend {
 	 * with the session closed.
 	 */
 	struct drm_mm dva_window;
+	/* Where the next search for a range starts. Under window_lock. */
+	u64 dva_next;
 	struct mutex window_lock;
 	enum ane_fw_stage stage;
 	bool retained;
@@ -2198,10 +2200,8 @@ static int ane_fw_alloc_mem(struct ane_fw_backend *b, u64 dva, size_t size,
 	}
 	mutex_lock(&b->window_lock);
 	if (dva == ANE_FW_WINDOW_ANY) {
-		ret = drm_mm_insert_node_in_range(&b->dva_window, &m->node, size, SZ_16K, 0,
-						  ANE_FW_ALLOC_DVA,
-						  ANE_FW_ALLOC_DVA + ANE_FW_WINDOW,
-						  DRM_MM_INSERT_LOW);
+		ret = ane_fw_window_insert(&b->dva_window, &m->node, size, ANE_FW_ALLOC_DVA,
+					   ANE_FW_ALLOC_DVA + ANE_FW_WINDOW, &b->dva_next);
 		if (ret) {
 			mutex_unlock(&b->window_lock);
 			if (cached)
@@ -4117,6 +4117,7 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	spin_lock_init(&b->irq_lock);
 	init_waitqueue_head(&b->irq_wq);
 	drm_mm_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
+	b->dva_next = ANE_FW_ALLOC_DVA;
 	mutex_init(&b->window_lock);
 	mutex_init(&b->peer_stale_lock);
 	mutex_init(&b->lock);
