@@ -2993,6 +2993,116 @@ static void brcmf_msgbuf_delete_flowring_after_ring_gone_test(struct kunit *test
 	brcmf_flowring_detach(flow);
 }
 
+static unsigned int
+brcmf_msgbuf_kunit_count_deletes(struct brcmf_msgbuf_flowring_kunit_env *env,
+				 u16 flowid)
+{
+	unsigned int i, count = 0;
+
+	for (i = 0; i < env->ctrl_ring.w_ptr; i++) {
+		struct msgbuf_tx_flowring_delete_req *req =
+			(void *)&env->ctrl_buf[i * env->ctrl_ring.item_len];
+
+		if (req->msg.msgtype == MSGBUF_TYPE_FLOW_RING_DELETE &&
+		    le16_to_cpu(req->flow_ring_id) ==
+		    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART)
+			count++;
+	}
+	return count;
+}
+
+/*
+ * Open two rings of interface 0 and delete them as a link down does. @bell runs
+ * when the delete of ring 0 is submitted. It stands for what another thread did
+ * while that delete waited for outstanding frames.
+ */
+static struct brcmf_msgbuf_flowring_kunit_env *
+brcmf_msgbuf_kunit_delete_two(struct kunit *test, int (*bell)(void *ctx))
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_flowring_kunit_setup(test, 2);
+	u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	struct brcmf_msgbuf *msgbuf = env->msgbuf;
+	struct brcmf_flowring *flow = msgbuf->flow;
+	u8 peer[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x50 };
+	static const u8 prio[2] = { 0, 6 };
+	void *buf;
+	u32 i;
+
+	env->bus_if.state = BRCMF_BUS_UP;
+	brcmf_commonring_register_cb(&env->ctrl_ring, bell, NULL, NULL, NULL,
+				     NULL, env);
+	flow->addr_mode[0] = ADDR_INDIRECT;
+	flow->addr_mode[1] = ADDR_DIRECT;
+	for (i = 0; i < 2; i++) {
+		KUNIT_ASSERT_EQ(test, brcmf_flowring_create(flow, peer, prio[i], 0), i);
+		buf = dma_alloc_coherent(&env->pdev->dev, dma_sz,
+					 &msgbuf->flowring_dma_handle[i],
+					 GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		brcmf_commonring_config(msgbuf->flowrings[i],
+					BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+					BRCMF_H2D_TXFLOWRING_ITEMSIZE, buf);
+		brcmf_flowring_open(flow, i);
+	}
+
+	brcmf_flowring_delete_peer(flow, 0, peer);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 0), 1U);
+	return env;
+}
+
+static int brcmf_msgbuf_kunit_bell_close_ring1(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+
+	if (!env->ring_bell_calls++)
+		brcmf_flowring_set_closing(env->msgbuf->flow, 1);
+	return 0;
+}
+
+/* A ring that another thread is deleting must not be deleted twice. */
+static void brcmf_flowring_concurrent_delete_once_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_kunit_delete_two(test,
+					      brcmf_msgbuf_kunit_bell_close_ring1);
+
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 1), 0U);
+
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	brcmf_flowring_detach(env->msgbuf->flow);
+}
+
+static int brcmf_msgbuf_kunit_bell_reuse_ring1(void *ctx)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env = ctx;
+	struct brcmf_flowring *flow = env->msgbuf->flow;
+	u8 other[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x51 };
+
+	if (!env->ring_bell_calls++) {
+		brcmf_flowring_delete(flow, 1);
+		brcmf_flowring_open(flow, brcmf_flowring_create(flow, other, 0, 1));
+	}
+	return 0;
+}
+
+/* A ring id that another interface has reused must keep its ring. */
+static void brcmf_flowring_delete_spares_reused_id_test(struct kunit *test)
+{
+	struct brcmf_msgbuf_flowring_kunit_env *env =
+		brcmf_msgbuf_kunit_delete_two(test,
+					      brcmf_msgbuf_kunit_bell_reuse_ring1);
+	struct brcmf_flowring *flow = env->msgbuf->flow;
+
+	KUNIT_EXPECT_EQ(test, brcmf_flowring_ifidx_get(flow, 1), 1);
+	KUNIT_EXPECT_EQ(test, brcmf_msgbuf_kunit_count_deletes(env, 1), 0U);
+	KUNIT_ASSERT_NOT_NULL(test, flow->rings[1]);
+	KUNIT_EXPECT_EQ(test, flow->rings[1]->status, RING_OPEN);
+
+	env->bus_if.state = BRCMF_BUS_DOWN;
+	brcmf_flowring_detach(flow);
+}
+
 static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_msgbuf_detach_stops_queued_txflow_before_free_test),
 	KUNIT_CASE(brcmf_msgbuf_txflow_worker_skips_when_suspended_test),
@@ -3004,6 +3114,8 @@ static struct kunit_case brcmf_msgbuf_detach_cases[] = {
 	KUNIT_CASE(brcmf_flowring_create_enqueues_before_worker_delete_test),
 	KUNIT_CASE(brcmf_flowring_closing_dedup_and_deleted_worker_test),
 	KUNIT_CASE(brcmf_msgbuf_delete_flowring_after_ring_gone_test),
+	KUNIT_CASE(brcmf_flowring_concurrent_delete_once_test),
+	KUNIT_CASE(brcmf_flowring_delete_spares_reused_id_test),
 	{}
 };
 
