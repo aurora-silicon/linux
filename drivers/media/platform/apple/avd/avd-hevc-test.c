@@ -336,6 +336,61 @@ static void avd_hevc_slices_test(struct kunit *test)
 			c->ret);
 }
 
+struct avd_hevc_weights_case {
+	const char *desc;
+	u8 type;
+	u64 pps_flags;
+	u8 luma;
+	s8 delta_chroma;
+	int ret;
+};
+
+static const struct avd_hevc_weights_case avd_hevc_weights_cases[] = {
+	{ "P slice, largest denominators", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 0, 0 },
+	{ "P slice, chroma denominator below luma", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, -7, 0 },
+	{ "P slice, luma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 8, -8, -EINVAL },
+	{ "P slice, luma shift past 31", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 1, -EINVAL },
+	{ "P slice, chroma denominator past 7", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 7, 1, -EINVAL },
+	{ "B slice, negative chroma denominator", V4L2_HEVC_SLICE_TYPE_B,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 0, -1, -EINVAL },
+	{ "P slice without weighted prediction", V4L2_HEVC_SLICE_TYPE_P,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED, 255, 0, 0 },
+	{ "I slice", V4L2_HEVC_SLICE_TYPE_I,
+	  V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED, 255, 0, 0 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_weights, avd_hevc_weights_cases, desc);
+
+/* The V4L2 core does not check the weight denominators of a slice. */
+static void avd_hevc_weights_test(struct kunit *test)
+{
+	const struct avd_hevc_weights_case *c = test->param_value;
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_pps pps = { .flags = c->pps_flags };
+	struct v4l2_ctrl_hevc_sps sps;
+	u32 ep = 0;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kzalloc(test, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	avd_hevc_test_sps(&sps);
+	sl->slice_type = c->type;
+	sl->bit_size = 100 * 8;
+	sl->pred_weight_table.luma_log2_weight_denom = c->luma;
+	sl->pred_weight_table.delta_chroma_log2_weight_denom = c->delta_chroma;
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
+						    &ep, 1, 100), c->ret);
+}
+
 /* A slice only fits after the ones before it. */
 static void avd_hevc_two_slices_test(struct kunit *test)
 {
@@ -633,6 +688,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE(avd_hevc_tiles_array_test),
 	KUNIT_CASE(avd_hevc_no_tiles_test),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
+	KUNIT_CASE_PARAM(avd_hevc_weights_test, avd_hevc_weights_gen_params),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
