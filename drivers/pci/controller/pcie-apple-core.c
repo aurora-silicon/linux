@@ -221,6 +221,7 @@ static const struct hw_info t6041_hw = {
 	 */
 	.host_resumes_dart	= true,
 	.s2r_rc_setup		= true,
+	.arm_axi2af_on_probe	= true,
 };
 
 /* T8132: the T602x layout, with ports set up again in the noirq resume after a deep sleep. */
@@ -7963,6 +7964,40 @@ static bool apple_pcie_needs_pci_notify(const struct apple_pcie *pcie)
 
 static void apple_pcie_managed_probe(struct apple_pcie *pcie);
 
+/*
+ * Arm AXI2AF idle gating (+0x104/+0x108 bit 0) while the host exclusively owns
+ * the bridge before apple_pcie_host_init() enumerates any endpoint. Gate on
+ * both t6041_hw and apple,t6041 machine compatible so T6040 (which shares
+ * "apple,t6041-pcie") is never armed even if the boot loader injects an axi2af
+ * window. Post-sleep wake in t6041-sleep.c also re-applies tunables; cold boot
+ * relies on boot-loader tunables and arms the enable bits here.
+ */
+static bool apple_pcie_should_arm_axi2af(const struct hw_info *hw)
+{
+	return hw->arm_axi2af_on_probe && of_machine_is_compatible("apple,t6041");
+}
+
+static bool apple_pcie_arm_axi2af_gating(void __iomem *axi2af,
+					 resource_size_t size)
+{
+	u32 v0, v1;
+
+	if (!axi2af || size < APPLE_PCIE_AXI2AF_MIN_SIZE)
+		return false;
+
+	v0 = readl(axi2af + APPLE_PCIE_AXI2AF_EN0);
+	if (!(v0 & APPLE_PCIE_AXI2AF_EN_BIT))
+		writel(v0 | APPLE_PCIE_AXI2AF_EN_BIT,
+		       axi2af + APPLE_PCIE_AXI2AF_EN0);
+
+	v1 = readl(axi2af + APPLE_PCIE_AXI2AF_EN1);
+	if (!(v1 & APPLE_PCIE_AXI2AF_EN_BIT))
+		writel(v1 | APPLE_PCIE_AXI2AF_EN_BIT,
+		       axi2af + APPLE_PCIE_AXI2AF_EN1);
+
+	return true;
+}
+
 static int apple_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -8083,6 +8118,9 @@ static int apple_pcie_probe(struct platform_device *pdev)
 			pcie->axi2af = devm_ioremap_resource(dev, axi_res);
 			if (IS_ERR(pcie->axi2af))
 				return PTR_ERR(pcie->axi2af);
+			if (apple_pcie_should_arm_axi2af(pcie->hw))
+				apple_pcie_arm_axi2af_gating(pcie->axi2af,
+							     resource_size(axi_res));
 		}
 	}
 	if (pcie->hw->tunneled) {
