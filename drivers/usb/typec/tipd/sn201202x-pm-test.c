@@ -48,8 +48,11 @@ struct sn201202x_test {
 	bool events;
 	__le64 event, mask;
 	__le32 status;
+	/* The controller refuses every command */
+	bool cmd_refused;
 };
 
+#define SN201202X_TEST_CMD1		0x08
 #define SN201202X_TEST_INT_EVENT1	0x14
 #define SN201202X_TEST_INT_MASK1	0x16
 #define SN201202X_TEST_INT_CLEAR1	0x18
@@ -113,6 +116,8 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 			memcpy(buf, &t->mask, min(len, sizeof(t->mask)));
 		else if (t->selected == SN201202X_TEST_STATUS)
 			memcpy(buf, &t->status, min(len, sizeof(t->status)));
+		else if (t->selected == SN201202X_TEST_CMD1 && t->cmd_refused)
+			memcpy(buf, "!CMD", min(len, 4));
 	}
 
 	return 0;
@@ -691,6 +696,10 @@ static void sn201202x_sleep_mask_plug_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
 	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
 
+	/* Another cable may be in: the wake doesn't take the port as quiet */
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.sleep_plug);
+
+	t->sn.cd.sleep_plug = true;
 	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
 	t->status = 0;
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
@@ -705,6 +714,8 @@ static void sn201202x_test_refresh(struct tps6598x *tps)
 {
 	sn201202x_test_refreshes++;
 	tps->contaminant = sn201202x_test_contaminant;
+	if (tps->contaminant != TYPEC_CONTAMINANT_NONE)
+		sn201202x_ldcm_set_mitigation(tps, true);
 }
 
 /* With liquid detection, a result wakes the system, and one from the entry is applied. */
@@ -733,6 +744,7 @@ static void sn201202x_sleep_mask_liquid_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_refreshes, 1);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
 	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
 
 	/* The plug still in a port known as wet is no new cable */
@@ -740,6 +752,16 @@ static void sn201202x_sleep_mask_liquid_test(struct kunit *test)
 	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* Wet, and the controller refuses to mitigate it: no sleep */
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	t->sn.ldcm_mitigated = false;
+	t->cmd_refused = true;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
 	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
 	tps->contaminant_ops = NULL;
 }

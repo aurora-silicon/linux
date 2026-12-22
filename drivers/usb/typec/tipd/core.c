@@ -2751,6 +2751,7 @@ static u64 cd321x_sleep_wake_events(const struct tps6598x *tps)
 bool cd321x_sleep_mask(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	bool moved;
 	u64 event = 0;
 	u32 status;
 	int ret;
@@ -2778,10 +2779,10 @@ bool cd321x_sleep_mask(struct tps6598x *tps)
 	/* A wet port's plug counts as gone, as in cd321x_connect(), which @sleep_plug is from */
 	if (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)
 		status &= ~TPS_STATUS_PLUG_PRESENT;
-	if (!(status & TPS_STATUS_PLUG_PRESENT) == !cd321x->sleep_plug)
-		return false;
+	moved = !(status & TPS_STATUS_PLUG_PRESENT) != !cd321x->sleep_plug;
+	/* Also for a cable swapped for another: the wake's read gets the debounce */
 	cd321x->sleep_plug = false;
-	return true;
+	return moved;
 }
 EXPORT_SYMBOL_GPL(cd321x_sleep_mask);
 
