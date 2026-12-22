@@ -22,10 +22,12 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
+#include <drm/clients/drm_fbdev_helper.h>
 #include <drm/display/drm_dp_helper.h>
 #include <drm/display/drm_hdcp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
@@ -39,6 +41,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
@@ -47,8 +50,10 @@
 #include "cec.h"
 #include "dcp-hdcp-drv.h"
 #include "dcp-internal.h"
+#include "dcp-hdr-metadata.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
+#include "iomfb_internal.h"
 #include "t8152_display.h"
 
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
@@ -85,6 +90,7 @@ const char *dcp_iboot_driver_name(void)
 static const u32 dcp_iboot_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XRGB2101010,
 };
 
 static int iboot_refresh(const struct iboot_timing_mode *t)
@@ -398,9 +404,103 @@ iboot_connector_mode_valid(struct drm_connector *connector,
 	return found ? MODE_OK : MODE_NOMODE;
 }
 
+static bool iboot_hdr_request(u32 space, const struct drm_property_blob *blob)
+{
+	const struct hdr_output_metadata *m;
+
+	if (!blob)
+		return space == DRM_MODE_COLORIMETRY_DEFAULT;
+	if (space != DRM_MODE_COLORIMETRY_BT2020_RGB || !blob->data ||
+	    blob->length != sizeof(*m))
+		return false;
+
+	m = blob->data;
+	return dcp_hdr_is_type1(m) && m->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084;
+}
+
+static bool iboot_hdr_sink(const struct drm_display_info *info)
+{
+	const struct hdr_static_metadata *s = &info->hdr_sink_metadata.hdmi_type1;
+
+	return info->bpc >= 10 && (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444)) &&
+	       (s->eotf & BIT(HDMI_EOTF_SMPTE_ST2084)) &&
+	       (s->metadata_type & BIT(HDMI_STATIC_METADATA_TYPE1));
+}
+
+static const struct iboot_color_mode *iboot_hdr_color(struct dcp_iboot *ib)
+{
+	for (unsigned int i = 0; i < ib->nr_cmodes; i++) {
+		const struct iboot_color_mode *c = &ib->cmodes[i];
+
+		/* The firmware counts four components. RGB on the wire uses three. */
+		if (c->valid == cpu_to_le32(1) && c->colorimetry == cpu_to_le32(3) &&
+		    c->eotf == cpu_to_le32(2) && c->encoding == cpu_to_le32(1) &&
+		    c->bpp == cpu_to_le32(40))
+			return c;
+	}
+	return NULL;
+}
+
+static bool iboot_hdr_link(struct dcp_iboot *ib, const struct drm_display_mode *mode,
+			   const struct iboot_timing_mode *t)
+{
+	if (!ib->dp_hdr || !t || !ib->edid || !iboot_hdr_sink(&ib->connector.display_info) ||
+	    drm_mode_is_420_only(&ib->connector.display_info, mode) ||
+	    (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
+			    DRM_MODE_FLAG_DBLCLK | DRM_MODE_FLAG_CLKDIV2 |
+			    DRM_MODE_FLAG_3D_MASK)) ||
+	    mode->vscan > 1 || mode->clock <= 0 ||
+	    !iboot_scanout_fits(ib, mode->hdisplay, mode->vdisplay))
+		return false;
+
+	return !iboot_dp_check(&ib->disp, mode, 30 * 16);
+}
+
+static bool iboot_deep_fb(const struct drm_framebuffer *fb)
+{
+	return fb && fb->format->format == DRM_FORMAT_XRGB2101010;
+}
+
+static int iboot_hdr_check(struct drm_connector *connector, struct drm_atomic_commit *state)
+{
+	struct dcp_iboot *ib = to_dcp_iboot(connector->dev);
+	struct drm_connector_state *old = drm_atomic_get_old_connector_state(state, connector);
+	struct drm_connector_state *new = drm_atomic_get_new_connector_state(state, connector);
+	const struct drm_property_blob *blob = new->hdr_output_metadata;
+	const struct iboot_timing_mode *t;
+	struct drm_crtc_state *crtc;
+	bool ok;
+
+	if (!new->crtc)
+		return 0;
+	crtc = drm_atomic_get_new_crtc_state(state, new->crtc);
+	if (!crtc || !iboot_hdr_request(new->colorspace, blob))
+		return -EINVAL;
+	if (!drm_connector_atomic_hdr_metadata_equal(old, new))
+		crtc->mode_changed = true;
+	if (!crtc->active)
+		return 0;
+	if (!blob)
+		return 0;
+	if (!READ_ONCE(ib->dcp->hdr.service))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&ib->lock);
+	t = iboot_find_mode(ib, &crtc->mode);
+	ok = iboot_hdr_link(ib, &crtc->mode, t) && iboot_hdr_color(ib);
+	mutex_unlock(&ib->lock);
+	return ok ? 0 : -EINVAL;
+}
+
 static int iboot_connector_atomic_check(struct drm_connector *connector,
 					struct drm_atomic_commit *state)
 {
+	if (to_dcp_iboot(connector->dev)->dp_hdr) {
+		int ret = iboot_hdr_check(connector, state);
+
+		if (ret)
+			return ret;
+	}
 	dcp_hdcp_iboot_atomic_check(connector, state);
 	return 0;
 }
@@ -413,7 +513,7 @@ static const struct drm_connector_helper_funcs iboot_connector_helper = {
 
 static int iboot_set_mode_locked(struct dcp_iboot *ib,
 				 const struct iboot_timing_mode *t,
-				 const struct iboot_color_mode *c);
+				 const struct iboot_color_mode *c, bool hdr);
 
 /* With ib->lock held; queued work will observe the cleared pending slot. */
 static void iboot_cancel_swap_locked(struct dcp_iboot *ib)
@@ -668,6 +768,13 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	if (hpd != disp->hpd || hdmi_recover) {
 		t8152_hbr3_reset(disp, !hpd);
 		memset(disp->dpcd, 0, sizeof(disp->dpcd));
+		if (ib->dp_hdr) {
+			dcp_hdr_metadata_forget(dcp);
+			if (hpd && ib->hdr_active && ib->enabled) {
+				WRITE_ONCE(ib->hdr_notify, true);
+				dcp_iboot_hpd_event(ib);
+			}
+		}
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
 		link_changed = true;
@@ -821,7 +928,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * A fast reconnect can finish before userspace disables the CRTC.
 		 * Restore its requested state even though unplug powered it off.
 		 */
-		if (hpd && ib->enabled && ib->cur_mode.valid) {
+		if (hpd && ib->enabled && ib->cur_mode.valid && !ib->hdr_active) {
 			const struct iboot_timing_mode *t = NULL;
 			const struct iboot_color_mode *c = iboot_find_color(ib);
 			int ret = 0;
@@ -842,13 +949,14 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				ret = ibootep_set_surface(dcp, ib->scan_dva[ib->front],
 							  le32_to_cpu(t->width),
 							  le32_to_cpu(t->height),
-							  ALIGN(le32_to_cpu(t->width) * 4, 64));
+							  ALIGN(le32_to_cpu(t->width) * 4, 64),
+							  false);
 				if (!ret)
 					ret = iboot_set_power(dcp, true);
 				ib->powered = !ret;
 			}
 			if (t && c && !ret)
-				iboot_set_mode_locked(ib, t, c);
+				iboot_set_mode_locked(ib, t, c, false);
 		}
 	}
 	status = hpd && (disp->hdmi ?
@@ -864,7 +972,25 @@ out:
 	return status;
 }
 
+/* Snapshot for link diagnostics. A rate request is not proof of sink lock. */
+static void iboot_connector_print_state(struct drm_printer *p,
+					const struct drm_connector_state *state)
+{
+	struct dcp_iboot *ib = to_dcp_iboot(state->connector->dev);
+	struct t8152_display *d = &ib->disp;
+
+	if (!d->usbc || READ_ONCE(d->on_hdmi))
+		return;
+	drm_printf(p, "\tdptx: rate=%#x lanes=%u hbr3_blocked=%u\n",
+		   READ_ONCE(d->port[0].link_rate), READ_ONCE(d->port[0].lanes),
+		   READ_ONCE(d->hbr3) == T8152_HBR3_FAILED);
+	drm_printf(p, "\tdp_hdr: endpoint=%u service=%u pq=%u metadata_ack=%u\n",
+		   ib->dp_hdr, !!READ_ONCE(ib->dcp->hdr.service),
+		   READ_ONCE(ib->hdr_active), READ_ONCE(ib->dcp->hdr.sent_valid));
+}
+
 static const struct drm_connector_funcs iboot_connector_funcs = {
+	.atomic_print_state = iboot_connector_print_state,
 	.detect = iboot_connector_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.destroy = drm_connector_cleanup,
@@ -927,6 +1053,7 @@ static bool iboot_scanning_locked(struct dcp_iboot *ib)
 	struct apple_rtkit *rtk = READ_ONCE(ib->dcp->rtk);
 
 	return ib->powered && ib->mode_set && ib->disp.hpd && rtk &&
+	       (!ib->hdr_active || READ_ONCE(ib->dcp->hdr.service)) &&
 	       !apple_rtkit_is_crashed(rtk);
 }
 
@@ -941,7 +1068,7 @@ static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 
 	/* The pipe must see the whole frame before it is swapped in. */
 	wmb();
-	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch);
+	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch, ib->hdr_active);
 	if (ret) {
 		/* Still on the old buffer, which misses this frame. */
 		dev_err_ratelimited(ib->dcp->dev, "swap failed: %d\n", ret);
@@ -972,6 +1099,141 @@ static enum hrtimer_restart iboot_swap_timer(struct hrtimer *t)
 
 	queue_work(system_highpri_wq, &ib->swap_work);
 	return HRTIMER_NORESTART;
+}
+
+/*
+ * T8152 iBoot converts a PQ P3-D65 w30r layer to linear BT.2020 even
+ * when SET_MODE selects a PQ link. The link needs the original HDR10
+ * codes. Undo the layer conversion in code space during the shadow copy.
+ *
+ * Inverse ST 2084 EOTF, rounded to 10 bits at each input bin centre.
+ * Keep zero exact. For i > 0, x = ((i + 0.5) / 1024) ^ (2610 / 16384).
+ * Round 1023 * ((3424 + 77216 * x) / (4096 + 76544 * x)) ^ (2523 / 32).
+ */
+static const u16 iboot_pq_encode[1024] = {
+	0, 338, 383, 414, 438, 457, 474, 488, 501, 512, 522, 532, 540, 548,
+	556, 563, 569, 576, 582, 587, 593, 598, 603, 607, 612, 616, 620, 624,
+	628, 632, 635, 639, 642, 646, 649, 652, 655, 658, 661, 664, 666, 669,
+	672, 674, 677, 679, 682, 684, 686, 688, 691, 693, 695, 697, 699, 701,
+	703, 705, 707, 709, 711, 712, 714, 716, 718, 719, 721, 723, 724, 726,
+	728, 729, 731, 732, 734, 735, 737, 738, 740, 741, 742, 744, 745, 746,
+	748, 749, 750, 752, 753, 754, 755, 757, 758, 759, 760, 761, 763, 764,
+	765, 766, 767, 768, 769, 770, 771, 772, 773, 775, 776, 777, 778, 779,
+	780, 781, 782, 783, 784, 784, 785, 786, 787, 788, 789, 790, 791, 792,
+	793, 794, 794, 795, 796, 797, 798, 799, 800, 800, 801, 802, 803, 804,
+	804, 805, 806, 807, 808, 808, 809, 810, 811, 811, 812, 813, 814, 814,
+	815, 816, 816, 817, 818, 819, 819, 820, 821, 821, 822, 823, 823, 824,
+	825, 825, 826, 827, 827, 828, 829, 829, 830, 831, 831, 832, 832, 833,
+	834, 834, 835, 835, 836, 837, 837, 838, 838, 839, 840, 840, 841, 841,
+	842, 842, 843, 844, 844, 845, 845, 846, 846, 847, 847, 848, 848, 849,
+	850, 850, 851, 851, 852, 852, 853, 853, 854, 854, 855, 855, 856, 856,
+	857, 857, 858, 858, 859, 859, 860, 860, 861, 861, 862, 862, 862, 863,
+	863, 864, 864, 865, 865, 866, 866, 867, 867, 868, 868, 868, 869, 869,
+	870, 870, 871, 871, 872, 872, 872, 873, 873, 874, 874, 875, 875, 875,
+	876, 876, 877, 877, 877, 878, 878, 879, 879, 879, 880, 880, 881, 881,
+	881, 882, 882, 883, 883, 883, 884, 884, 885, 885, 885, 886, 886, 886,
+	887, 887, 888, 888, 888, 889, 889, 889, 890, 890, 891, 891, 891, 892,
+	892, 892, 893, 893, 893, 894, 894, 894, 895, 895, 896, 896, 896, 897,
+	897, 897, 898, 898, 898, 899, 899, 899, 900, 900, 900, 901, 901, 901,
+	902, 902, 902, 903, 903, 903, 904, 904, 904, 905, 905, 905, 905, 906,
+	906, 906, 907, 907, 907, 908, 908, 908, 909, 909, 909, 910, 910, 910,
+	910, 911, 911, 911, 912, 912, 912, 913, 913, 913, 913, 914, 914, 914,
+	915, 915, 915, 915, 916, 916, 916, 917, 917, 917, 917, 918, 918, 918,
+	919, 919, 919, 919, 920, 920, 920, 921, 921, 921, 921, 922, 922, 922,
+	922, 923, 923, 923, 924, 924, 924, 924, 925, 925, 925, 925, 926, 926,
+	926, 926, 927, 927, 927, 928, 928, 928, 928, 929, 929, 929, 929, 930,
+	930, 930, 930, 931, 931, 931, 931, 932, 932, 932, 932, 933, 933, 933,
+	933, 934, 934, 934, 934, 935, 935, 935, 935, 936, 936, 936, 936, 936,
+	937, 937, 937, 937, 938, 938, 938, 938, 939, 939, 939, 939, 940, 940,
+	940, 940, 940, 941, 941, 941, 941, 942, 942, 942, 942, 942, 943, 943,
+	943, 943, 944, 944, 944, 944, 944, 945, 945, 945, 945, 946, 946, 946,
+	946, 946, 947, 947, 947, 947, 948, 948, 948, 948, 948, 949, 949, 949,
+	949, 949, 950, 950, 950, 950, 950, 951, 951, 951, 951, 952, 952, 952,
+	952, 952, 953, 953, 953, 953, 953, 954, 954, 954, 954, 954, 955, 955,
+	955, 955, 955, 956, 956, 956, 956, 956, 957, 957, 957, 957, 957, 958,
+	958, 958, 958, 958, 959, 959, 959, 959, 959, 960, 960, 960, 960, 960,
+	960, 961, 961, 961, 961, 961, 962, 962, 962, 962, 962, 963, 963, 963,
+	963, 963, 963, 964, 964, 964, 964, 964, 965, 965, 965, 965, 965, 965,
+	966, 966, 966, 966, 966, 967, 967, 967, 967, 967, 967, 968, 968, 968,
+	968, 968, 969, 969, 969, 969, 969, 969, 970, 970, 970, 970, 970, 970,
+	971, 971, 971, 971, 971, 971, 972, 972, 972, 972, 972, 972, 973, 973,
+	973, 973, 973, 974, 974, 974, 974, 974, 974, 975, 975, 975, 975, 975,
+	975, 976, 976, 976, 976, 976, 976, 976, 977, 977, 977, 977, 977, 977,
+	978, 978, 978, 978, 978, 978, 979, 979, 979, 979, 979, 979, 980, 980,
+	980, 980, 980, 980, 980, 981, 981, 981, 981, 981, 981, 982, 982, 982,
+	982, 982, 982, 983, 983, 983, 983, 983, 983, 983, 984, 984, 984, 984,
+	984, 984, 985, 985, 985, 985, 985, 985, 985, 986, 986, 986, 986, 986,
+	986, 986, 987, 987, 987, 987, 987, 987, 987, 988, 988, 988, 988, 988,
+	988, 989, 989, 989, 989, 989, 989, 989, 990, 990, 990, 990, 990, 990,
+	990, 991, 991, 991, 991, 991, 991, 991, 992, 992, 992, 992, 992, 992,
+	992, 993, 993, 993, 993, 993, 993, 993, 993, 994, 994, 994, 994, 994,
+	994, 994, 995, 995, 995, 995, 995, 995, 995, 996, 996, 996, 996, 996,
+	996, 996, 997, 997, 997, 997, 997, 997, 997, 997, 998, 998, 998, 998,
+	998, 998, 998, 999, 999, 999, 999, 999, 999, 999, 999, 1000, 1000, 1000,
+	1000, 1000, 1000, 1000, 1000, 1001, 1001, 1001, 1001, 1001, 1001, 1001, 1002, 1002,
+	1002, 1002, 1002, 1002, 1002, 1002, 1003, 1003, 1003, 1003, 1003, 1003, 1003, 1003,
+	1004, 1004, 1004, 1004, 1004, 1004, 1004, 1004, 1005, 1005, 1005, 1005, 1005, 1005,
+	1005, 1005, 1006, 1006, 1006, 1006, 1006, 1006, 1006, 1006, 1007, 1007, 1007, 1007,
+	1007, 1007, 1007, 1007, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1009,
+	1009, 1009, 1009, 1009, 1009, 1009, 1009, 1010, 1010, 1010, 1010, 1010, 1010, 1010,
+	1010, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1012, 1012, 1012, 1012,
+	1012, 1012, 1012, 1012, 1012, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1014,
+	1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014, 1015, 1015, 1015, 1015, 1015, 1015,
+	1015, 1015, 1015, 1016, 1016, 1016, 1016, 1016, 1016, 1016, 1016, 1016, 1017, 1017,
+	1017, 1017, 1017, 1017, 1017, 1017, 1017, 1018, 1018, 1018, 1018, 1018, 1018, 1018,
+	1018, 1018, 1019, 1019, 1019, 1019, 1019, 1019, 1019, 1019, 1019, 1020, 1020, 1020,
+	1020, 1020, 1020, 1020, 1020, 1020, 1021, 1021, 1021, 1021, 1021, 1021, 1021, 1021,
+	1021, 1021, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1023, 1023, 1023,
+	1023, 1023,
+};
+
+static u32 iboot_hdr_pixel(u32 xr30)
+{
+	int r = (xr30 >> 20) & 1023;
+	int g = (xr30 >> 10) & 1023;
+	int b = xr30 & 1023;
+	int dr = r - g, db = b - g;
+	int x, y, z;
+
+	/*
+	 * BT.2020 to P3-D65, Q14. Express the row sums as unity to keep
+	 * neutrals exact. Even the largest sum fits in a signed int.
+	 */
+	x = r + ((5629 * dr - 1006 * db + 8192) >> 14);
+	y = g + ((-1070 * dr - 172 * db + 8192) >> 14);
+	z = b + ((46 * dr + 275 * db + 8192) >> 14);
+
+	/* XR30's two padding bits are undefined. Supply an opaque layer. */
+	return 0xc0000000U | ((u32)iboot_pq_encode[clamp(x, 0, 1023)] << 20) |
+	       (iboot_pq_encode[clamp(y, 0, 1023)] << 10) |
+	       iboot_pq_encode[clamp(z, 0, 1023)];
+}
+
+/*
+ * The destination already starts at the clipped damage. Only the source
+ * includes the framebuffer crop. Stage a short span so an imported I/O
+ * mapping is read once and the write-combined scanout is never read.
+ */
+static void iboot_hdr_copy(void *dst, unsigned int pitch, const struct iosys_map *src,
+			   unsigned int stride, const struct drm_rect *rect)
+{
+	unsigned int width = drm_rect_width(rect);
+	__le32 span[64];
+
+	for (int y = rect->y1; y < rect->y2; y++) {
+		size_t start = (size_t)y * stride + rect->x1 * sizeof(*span);
+		unsigned int n;
+
+		for (unsigned int x = 0; x < width; x += n) {
+			n = min_t(unsigned int, width - x, ARRAY_SIZE(span));
+			iosys_map_memcpy_from(span, src, start + x * sizeof(*span),
+					      n * sizeof(*span));
+			for (unsigned int i = 0; i < n; i++)
+				span[i] = cpu_to_le32(iboot_hdr_pixel(le32_to_cpu(span[i])));
+			memcpy(dst + x * sizeof(*span), span, n * sizeof(*span));
+		}
+		dst += pitch;
+	}
 }
 
 /*
@@ -1018,7 +1280,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 		return;
 
 	mutex_lock(&ib->lock);
-	if (!iboot_scanning_locked(ib))
+	if (!iboot_scanning_locked(ib) || iboot_deep_fb(fb) != ib->hdr_active)
 		goto out;
 	period = iboot_period_ns(ib);
 	if (ib->pending >= 0) {
@@ -1043,7 +1305,11 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 		iosys_map_incr(&dst, drm_fb_clip_offset(pitch, fb->format, &clip));
 		source_clip = clip;
 		drm_rect_translate(&source_clip, src.x1, src.y1);
-		drm_fb_memcpy(&dst, &pitch, shadow->data, fb, &source_clip);
+		if (ib->hdr_active)
+			iboot_hdr_copy(dst.vaddr, pitch, shadow->data, fb->pitches[0],
+				       &source_clip);
+		else
+			drm_fb_memcpy(&dst, &pitch, shadow->data, fb, &source_clip);
 	}
 	ib->stale[back] = (struct drm_rect){ 0, 0, 0, 0 };
 	for (unsigned int i = 0; i < DCP_IBOOT_SCANOUT_BUFS; i++)
@@ -1110,10 +1376,32 @@ static int iboot_crtc_atomic_check(struct drm_crtc *crtc,
 	return 0;
 }
 
+/* Do not interpret an SDR frame as PQ or a ten-bit frame as BGRA. */
+static void iboot_blank_transition(struct dcp_iboot *ib)
+{
+	iboot_cancel_swap_locked(ib);
+	/* A simultaneous downsize must also cover the old scanout geometry. */
+	memset(ib->scan_wc[ib->front], 0, ib->scan[ib->front].size);
+	/* Complete the black frame before the firmware changes its interpretation. */
+	wmb();
+}
+
+/* Ask userspace for a fresh modeset once, outside the atomic commit. */
+static void iboot_mode_error(struct dcp_iboot *ib)
+{
+	ib->mode_set = false;
+	iboot_cancel_swap_locked(ib);
+	if (!ib->hdr_failed) {
+		ib->hdr_failed = true;
+		WRITE_ONCE(ib->hdr_notify, true);
+		dcp_iboot_hpd_event(ib);
+	}
+}
+
 /* SET_MODE, then the scanout buffer with the new mode's geometry. */
 static int iboot_set_mode_locked(struct dcp_iboot *ib,
 				 const struct iboot_timing_mode *t,
-				 const struct iboot_color_mode *c)
+				 const struct iboot_color_mode *c, bool hdr)
 {
 	int ret;
 
@@ -1128,6 +1416,15 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	 * cover a second training, and five tries give up after about two
 	 * seconds. On USB-C the DP alt mode reentry below takes over then.
 	 */
+	if (ib->hdr_active && !hdr) {
+		ret = dcp_hdr_infoframe_stop(ib->dcp, true);
+		if (ret) {
+			iboot_mode_error(ib);
+			return ret;
+		}
+	}
+	if (ib->hdr_active != hdr)
+		iboot_blank_transition(ib);
 	for (int i = 0; i < 5; i++) {
 		ret = ibootep_set_mode(ib->dcp, t, c);
 		if (ret != -EIO)
@@ -1137,6 +1434,10 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	if (ret) {
 		t8152_block_hbr3(&ib->disp, "mode failed");
 		dev_err(ib->dcp->dev, "set_mode failed: %d\n", ret);
+		if (ib->hdr_active || hdr) {
+			iboot_mode_error(ib);
+			return ret;
+		}
 		/*
 		 * USB-C: a sink that no longer answers AUX (seen after the
 		 * monitor's deep sleep) is connected anew: its link is
@@ -1154,6 +1455,15 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		return ret;
 	}
 	ib->cur_mode = *t;
+	WRITE_ONCE(ib->hdr_active, hdr);
+	if (hdr) {
+		dcp_hdr_metadata_replay(ib->dcp);
+		ret = dcp_hdr_metadata_set(ib->dcp, &ib->hdr_metadata, true);
+		if (ret) {
+			iboot_mode_error(ib);
+			return ret;
+		}
+	}
 	ib->mode_set = true;
 	ib->mode_failed = false;
 	/* The buffers hold the old geometry: the next frame is copied whole. */
@@ -1164,9 +1474,15 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 	/* As the bootloader swaps after a modeset. */
 	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[ib->front],
 				  le32_to_cpu(t->width), le32_to_cpu(t->height),
-				  ALIGN(le32_to_cpu(t->width) * 4, 64));
-	if (ret)
+				  ALIGN(le32_to_cpu(t->width) * 4, 64), ib->hdr_active);
+	if (ret) {
+		if (ib->dp_hdr)
+			iboot_mode_error(ib);
 		dev_err(ib->dcp->dev, "set_surface failed: %d\n", ret);
+	} else {
+		ib->hdr_failed = false;
+		WRITE_ONCE(ib->hdr_notify, false);
+	}
 	return ret;
 }
 
@@ -1193,7 +1509,7 @@ int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
 	}
 	c = iboot_find_color(ib);
 	if (best && c)
-		ret = iboot_set_mode_locked(ib, best, c);
+		ret = iboot_set_mode_locked(ib, best, c, false);
 	mutex_unlock(&ib->lock);
 	return ret;
 }
@@ -1209,9 +1525,9 @@ void dcp_iboot_reset_mode(struct dcp_iboot *ib)
 	const struct iboot_color_mode *c;
 
 	mutex_lock(&ib->lock);
-	c = iboot_find_color(ib);
+	c = ib->hdr_active ? iboot_hdr_color(ib) : iboot_find_color(ib);
 	if (c && ib->powered && ib->mode_set)
-		iboot_set_mode_locked(ib, &ib->cur_mode, c);
+		iboot_set_mode_locked(ib, &ib->cur_mode, c, ib->hdr_active);
 	mutex_unlock(&ib->lock);
 }
 
@@ -1233,13 +1549,18 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct apple_dcp *dcp = ib->dcp;
 	const struct iboot_timing_mode *t;
 	const struct iboot_color_mode *c;
-	bool connect_audio = false;
+	struct drm_connector_state *conn;
+	bool hdr, connect_audio = false;
 	int ret;
 
+	conn = drm_atomic_get_new_connector_state(state, &ib->connector);
+	hdr = ib->dp_hdr && conn && conn->hdr_output_metadata;
 	mutex_lock(&ib->lock);
+	if (hdr && !READ_ONCE(dcp->hdr.service))
+		goto out;
 	t = iboot_find_mode(ib, &new->mode);
-	c = iboot_find_color(ib);
-	if (!t || !c)
+	c = hdr ? iboot_hdr_color(ib) : iboot_find_color(ib);
+	if (!t || !c || (hdr && !iboot_hdr_link(ib, &new->mode, t)))
 		goto out;
 	ib->enabled = true;
 	if (!ib->powered) {
@@ -1252,7 +1573,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		/* A pipe powered on without a surface fetches from a null base. */
 		ret = ibootep_set_surface(dcp, ib->scan_dva[ib->front],
 					  le32_to_cpu(t->width), le32_to_cpu(t->height),
-					  ALIGN(le32_to_cpu(t->width) * 4, 64));
+					  ALIGN(le32_to_cpu(t->width) * 4, 64), ib->hdr_active);
 		if (ret) {
 			dev_err(dcp->dev, "set_surface failed: %d\n", ret);
 			goto out;
@@ -1264,7 +1585,12 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		}
 		ib->powered = true;
 	}
-	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t))) {
+	if (hdr)
+		memcpy(&ib->hdr_metadata, conn->hdr_output_metadata->data,
+		       sizeof(ib->hdr_metadata));
+	if (ib->mode_set && ib->hdr_active == hdr && !memcmp(t, &ib->cur_mode, sizeof(*t))) {
+		if (hdr && dcp_hdr_metadata_set(dcp, &ib->hdr_metadata, true))
+			goto out;
 		connect_audio = true;
 		goto out;
 	}
@@ -1284,14 +1610,18 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (ret)
 		dev_err(dcp->dev, "refreshing the modes failed: %d\n", ret);
 	t = iboot_find_mode(ib, &new->mode);
-	c = iboot_find_color(ib);
-	if (!t || !c)
+	c = hdr ? iboot_hdr_color(ib) : iboot_find_color(ib);
+	if (!t || !c || (hdr && !iboot_hdr_link(ib, &new->mode, t)))
 		goto out;
-	if (!iboot_set_mode_locked(ib, t, c)) {
+	if (hdr && ret)
+		goto out;
+	if (!iboot_set_mode_locked(ib, t, c, hdr)) {
 		ib->hpd_bounce_count = 0;
 		connect_audio = true;
 	}
 out:
+	if (!connect_audio && (hdr || ib->hdr_active))
+		iboot_mode_error(ib);
 	mutex_unlock(&ib->lock);
 	if (connect_audio)
 		av_service_connect(dcp);
@@ -1326,12 +1656,16 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	ib->enabled = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
+		if (ib->hdr_active)
+			dcp_hdr_infoframe_stop(ib->dcp, true);
 		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 		if (!ret)
 			ret = ibootep_set_power(ib->dcp, false);
 		if (ret) {
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
+			if (ib->dp_hdr)
+				dcp_hdr_metadata_forget(ib->dcp);
 			dev_info(ib->dcp->dev, "display off\n");
 			/* Nothing scans out: power the PHY down as well. */
 			{
@@ -1385,10 +1719,46 @@ static const struct drm_mode_config_helper_funcs iboot_mode_config_helpers = {
 	.atomic_commit_tail = iboot_atomic_commit_tail,
 };
 
+/* Include both objects on format changes, including connector-only requests. */
+static int iboot_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+{
+	struct dcp_iboot *ib = to_dcp_iboot(dev);
+	struct drm_plane_state *old, *new;
+	struct drm_connector_state *conn;
+
+	if (!ib->dp_hdr)
+		return drm_atomic_helper_check(dev, state);
+
+	new = drm_atomic_get_new_plane_state(state, &ib->plane);
+	old = drm_atomic_get_old_plane_state(state, &ib->plane);
+	conn = drm_atomic_get_new_connector_state(state, &ib->connector);
+	if (new && new->fb && new->crtc &&
+	    (!old || !old->fb || iboot_deep_fb(new->fb) != iboot_deep_fb(old->fb))) {
+		conn = drm_atomic_get_connector_state(state, &ib->connector);
+		if (IS_ERR(conn))
+			return PTR_ERR(conn);
+#ifdef CONFIG_DRM_FBDEV_EMULATION
+		if (dev->fb_helper && new->fb == dev->fb_helper->fb) {
+			drm_property_replace_blob(&conn->hdr_output_metadata, NULL);
+			conn->colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+		}
+#endif
+	}
+	if (conn && conn->crtc) {
+		new = drm_atomic_get_plane_state(state, &ib->plane);
+		if (IS_ERR(new))
+			return PTR_ERR(new);
+		if (new->fb && iboot_deep_fb(new->fb) != !!conn->hdr_output_metadata)
+			return -EINVAL;
+	}
+
+	return drm_atomic_helper_check(dev, state);
+}
+
 static const struct drm_mode_config_funcs iboot_mode_config_funcs = {
 	/* fbdev writes reach the scanout buffer through the dirty damage */
 	.fb_create = drm_gem_fb_create_with_dirty,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = iboot_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
@@ -1488,6 +1858,12 @@ static void iboot_hpd_work(struct work_struct *work)
 
 	if (!READ_ONCE(ib->ready))
 		return;
+	if (xchg(&ib->hdr_notify, false)) {
+		drm_connector_set_link_status_property(&ib->connector, DRM_MODE_LINK_STATUS_BAD);
+		drm_kms_helper_connector_hotplug_event(&ib->connector);
+	} else if (xchg(&ib->hdr_reprobe, false)) {
+		drm_kms_helper_connector_hotplug_event(&ib->connector);
+	}
 	drm_helper_hpd_irq_event(&ib->drm);
 	/*
 	 * USB-C changes come from the ports' display switches. The HDMI port's
@@ -1569,7 +1945,8 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	drm->mode_config.helper_private = &iboot_mode_config_helpers;
 
 	ret = drm_universal_plane_init(drm, &ib->plane, 0, &iboot_plane_funcs,
-				       dcp_iboot_formats, ARRAY_SIZE(dcp_iboot_formats),
+				       dcp_iboot_formats,
+				       ib->dp_hdr ? ARRAY_SIZE(dcp_iboot_formats) : 2,
 				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
@@ -1602,6 +1979,16 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 						 DRM_MODE_CONNECTOR_DisplayPort);
 	if (ret)
 		return ret;
+	if (ib->dp_hdr) {
+		ret = drm_mode_create_dp_colorspace_property(&ib->connector,
+							     BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
+		if (ret)
+			return ret;
+		ret = drm_connector_attach_colorspace_property(&ib->connector);
+		if (ret)
+			return ret;
+		drm_connector_attach_hdr_output_metadata_property(&ib->connector);
+	}
 	drm_connector_helper_add(&ib->connector, &iboot_connector_helper);
 	if (ib->disp.hpd_gpio)
 		ib->connector.polled = DRM_CONNECTOR_POLL_CONNECT |
@@ -1723,6 +2110,241 @@ static struct iboot_test_ctx *iboot_test_alloc_ctx(struct kunit *test,
 static u32 iboot_test_route_lanes(struct t8152_display *disp)
 {
 	return *(u32 *)disp->phy_priv;
+}
+
+struct iboot_test_metadata {
+	unsigned int sets;
+	unsigned int stops;
+	u8 body[DCP_HDR_DATA_SIZE];
+	int error;
+	bool stale;
+	bool truncated;
+	bool rejected;
+};
+
+static int iboot_test_hdr_send(struct apple_epic_service *service,
+			       const void *msg, size_t msg_len,
+			       void *reply, size_t reply_len,
+			       u32 *retcode, size_t *received)
+{
+	struct iboot_test_metadata *capture = service->cookie;
+	const u8 *bytes = msg;
+
+	if (msg_len != reply_len || msg_len < DCP_HDR_STOP_SIZE)
+		return -EINVAL;
+	switch (get_unaligned_le32(bytes + 4)) {
+	case DCP_HDR_SELECTOR_SET_STATIC:
+		if (msg_len != DCP_HDR_MSG_SIZE)
+			return -EINVAL;
+		capture->sets++;
+		memcpy(capture->body, bytes + DCP_HDR_MSG_HEADER + DCP_HDR_OFF_DATA,
+		       sizeof(capture->body));
+		break;
+	case DCP_HDR_SELECTOR_STOP_INFOFRAME:
+		if (msg_len != DCP_HDR_STOP_SIZE ||
+		    bytes[DCP_HDR_STOP_INFOFRAME] != DCP_HDR_INFOFRAME_DRM)
+			return -EINVAL;
+		capture->stops++;
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (capture->stale)
+		dcp_hdr_metadata_forget(service->ep->dcp);
+	*received = capture->truncated ? 1 : reply_len;
+	*retcode = capture->rejected;
+	return capture->error;
+}
+
+static void iboot_test_hdr_transport(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-hdr-service")->ib;
+	struct apple_dcp *dcp = ib->dcp;
+	struct apple_dcp_afkep *ep;
+	struct apple_epic_service *service;
+	struct iboot_test_metadata capture = {};
+	struct hdr_output_metadata hdr = {
+		.hdmi_metadata_type1 = {
+			.eotf = HDMI_EOTF_SMPTE_ST2084,
+			.display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
+			.white_point = { 15635, 16450 },
+			.max_display_mastering_luminance = 604,
+			.max_cll = 604, .max_fall = 480,
+		},
+	};
+
+	spin_lock_init(&dcp->hdr.lock);
+	ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	ep->dcp = dcp;
+	service = &ep->services[0];
+	service->ep = ep;
+	service->enabled = true;
+	service->cookie = &capture;
+	spin_lock_init(&service->lock);
+	kunit_activate_static_stub(test, dcp_hdr_send, iboot_test_hdr_send);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -ENODEV);
+
+	dcp_hdr_service_bind(service);
+	KUNIT_ASSERT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body), 35400);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body + 12), 15635);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body + 16), 604);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body + 20), 604);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body + 22), 480);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), 0);
+	KUNIT_EXPECT_EQ(test, capture.sets, 1U);
+	hdr.hdmi_metadata_type1.max_fall = 300;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), 0);
+	KUNIT_EXPECT_EQ(test, capture.sets, 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(capture.body + 22), 300);
+	dcp_hdr_metadata_replay(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), 0);
+	KUNIT_EXPECT_EQ(test, capture.sets, 3U);
+
+	capture.rejected = true;
+	hdr.hdmi_metadata_type1.max_cll = 500;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -EIO);
+	KUNIT_EXPECT_EQ(test, capture.sets, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_infoframe_stop(dcp, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->hdr.infoframe);
+	capture.rejected = false;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_infoframe_stop(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->hdr.infoframe);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_infoframe_stop(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, capture.stops, 2U);
+
+	capture.truncated = true;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -EPROTO);
+	capture.truncated = false;
+	capture.error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dcp->hdr.infoframe);
+	capture.error = 0;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_infoframe_stop(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, capture.stops, 3U);
+	capture.stale = true;
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -ESTALE);
+	KUNIT_EXPECT_FALSE(test, dcp->hdr.sent_valid);
+	dcp_hdr_service_unbind(service);
+	KUNIT_EXPECT_EQ(test, service->users, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_hdr_metadata_set(dcp, &hdr, true), -ENODEV);
+}
+
+static void iboot_test_hdr_request(struct kunit *test)
+{
+	struct hdr_output_metadata m = {
+		.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084,
+	};
+	struct drm_property_blob blob = { .data = &m, .length = sizeof(m) };
+	u32 space = DRM_MODE_COLORIMETRY_BT2020_RGB;
+	struct drm_framebuffer fb = { .format = drm_format_info(DRM_FORMAT_XRGB8888) };
+
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_request(DRM_MODE_COLORIMETRY_DEFAULT, NULL));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, NULL));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(DRM_MODE_COLORIMETRY_DEFAULT, &blob));
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_request(space, &blob));
+	blob.length--;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, &blob));
+	blob.length++;
+	m.hdmi_metadata_type1.eotf = HDMI_EOTF_BT_2100_HLG;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, &blob));
+	m.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084;
+	m.metadata_type = 1;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, &blob));
+	m.metadata_type = 0;
+	m.hdmi_metadata_type1.metadata_type = 1;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, &blob));
+	m.hdmi_metadata_type1.metadata_type = 0;
+	m.hdmi_metadata_type1 = (struct hdr_metadata_infoframe) {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
+		.white_point = { 15635, 16450 },
+		.max_display_mastering_luminance = 604,
+		.max_cll = 604, .max_fall = 480,
+	};
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_request(space, &blob));
+	blob.data = NULL;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_request(space, &blob));
+	KUNIT_EXPECT_FALSE(test, iboot_deep_fb(NULL));
+	KUNIT_EXPECT_FALSE(test, iboot_deep_fb(&fb));
+	fb.format = drm_format_info(DRM_FORMAT_XRGB2101010);
+	KUNIT_EXPECT_TRUE(test, iboot_deep_fb(&fb));
+	fb.format = drm_format_info(DRM_FORMAT_XBGR2101010);
+	KUNIT_EXPECT_FALSE(test, iboot_deep_fb(&fb));
+}
+
+static void iboot_test_hdr_pixels(struct kunit *test)
+{
+	u32 previous = 0;
+
+	/* A 200-nit neutral is code 592. It must survive layer decoding. */
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(0), 0xc0000000U);
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(0x3fffffff), 0xffffffffU);
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(592 * 0x100401U), 0xfc4f13c4U);
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(0x3ff00000), 0xfff0019eU);
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(0x000ffc00), 0xc00ffc00U);
+	KUNIT_EXPECT_EQ(test, iboot_hdr_pixel(0x000003ff), 0xc00003ffU);
+
+	for (u32 i = 0; i < 1024; i++) {
+		u32 neutral = i * 0x100401U;
+		u32 p = iboot_hdr_pixel(neutral);
+
+		KUNIT_ASSERT_GE(test, p, previous);
+		KUNIT_ASSERT_EQ(test, p >> 30, 3U);
+		KUNIT_ASSERT_EQ(test, p & 1023, (p >> 10) & 1023);
+		KUNIT_ASSERT_EQ(test, p & 1023, (p >> 20) & 1023);
+		for (u32 x = 1; x <= 3; x++)
+			KUNIT_ASSERT_EQ(test, iboot_hdr_pixel(neutral | (x << 30)), p);
+		previous = p;
+	}
+}
+
+static void iboot_test_hdr_crop(struct kunit *test)
+{
+	struct drm_rect crop = DRM_RECT_INIT(2, 1, 65, 2);
+	__le32 src[3][68] = {}, dst[2][70];
+	struct iosys_map map = IOSYS_MAP_INIT_VADDR(src);
+
+	memset(dst, 0x55, sizeof(dst));
+	src[1][2] = cpu_to_le32(0x3ff00000);
+	src[2][66] = cpu_to_le32(0x000003ff);
+	iboot_hdr_copy(&dst[0][1], sizeof(dst[0]), &map, sizeof(src[0]), &crop);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0][1]), 0xfff0019eU);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[0][65]), 0xc0000000U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[1][1]), 0xc0000000U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[1][65]), 0xc00003ffU);
+	for (int i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[i][0]), 0x55555555U);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(dst[i][66]), 0x55555555U);
+	}
+}
+
+static void iboot_test_hdr_transition(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-hdr-black")->ib;
+	u8 memory[192];
+
+	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	memset(memory, 0xab, sizeof(memory));
+	ib->scan_wc[0] = memory;
+	ib->pending = 1;
+	ib->scan[0].size = 128;
+	iboot_blank_transition(ib);
+	KUNIT_EXPECT_EQ(test, ib->pending, -1);
+	KUNIT_EXPECT_NULL(test, memchr_inv(memory, 0, 128));
+	KUNIT_EXPECT_EQ(test, memory[128], (u8)0xab);
+	ib->mode_set = true;
+	ib->pending = 2;
+	iboot_mode_error(ib);
+	KUNIT_EXPECT_FALSE(test, ib->mode_set);
+	KUNIT_EXPECT_TRUE(test, ib->hdr_failed);
+	KUNIT_EXPECT_TRUE(test, ib->hdr_notify);
+	ib->hdr_notify = false;
+	iboot_mode_error(ib);
+	KUNIT_EXPECT_FALSE(test, ib->hdr_notify);
+	KUNIT_EXPECT_EQ(test, ib->pending, -1);
 }
 
 static void iboot_test_dp_mode_filter(struct kunit *test)
@@ -2052,6 +2674,28 @@ static bool iboot_test_has_mode(struct drm_connector *connector, u16 width, u16 
 	return false;
 }
 
+static void iboot_test_cta_edid(struct kunit *test, struct dcp_iboot *ib)
+{
+	/* CTA video data block, VICs 16, 97 and 118. PQ, static metadata type 1. */
+	static const u8 cta[] = { 0x02, 0x03, 12, 0, 0x43, 16, 97, 118, 0xe3, 6, 4, 1 };
+	u8 edid[EDID_LENGTH * 2] = {};
+
+	iboot_test_build_valid_edid(edid, 1);
+	edid[19] = 4;
+	edid[20] = 0xb5; /* Digital DisplayPort, 10 bpc. */
+	edid[126] = 1;
+	memcpy(edid + EDID_LENGTH, cta, sizeof(cta));
+	for (int i = 0; i < ARRAY_SIZE(edid); i += EDID_LENGTH) {
+		u8 sum = 0;
+
+		for (int j = 0; j < EDID_LENGTH - 1; j++)
+			sum += edid[i + j];
+		edid[i + EDID_LENGTH - 1] = -sum;
+	}
+	ib->edid = drm_edid_alloc(edid, sizeof(edid));
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+}
+
 /* A hotplug probe may use fbdev's current bounds. A full probe must recover. */
 static void iboot_test_bounded_probe(struct kunit *test)
 {
@@ -2067,9 +2711,6 @@ static void iboot_test_bounded_probe(struct kunit *test)
 		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
 		  .height = cpu_to_le32(2160), .fps = cpu_to_le32(60 << 16) },
 	};
-	/* A CTA video data block with VIC 16 and 97, both 60 Hz. */
-	static const u8 cta[] = { 0x02, 0x03, 7, 0, 0x42, 16, 97 };
-	u8 edid[EDID_LENGTH * 2] = {};
 	u32 lanes = 4;
 
 	ib->scan[0].size = 3840 * 2160 * 4;
@@ -2082,20 +2723,7 @@ static void iboot_test_bounded_probe(struct kunit *test)
 	ib->disp.dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
 	ib->disp.dpcd[DP_MAX_LANE_COUNT] = 4;
 	ib->disp.dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
-	iboot_test_build_valid_edid(edid, 1);
-	edid[19] = 4;
-	edid[20] = 0xb5; /* Digital DisplayPort, 10 bpc. */
-	edid[126] = 1;
-	memcpy(edid + EDID_LENGTH, cta, sizeof(cta));
-	for (int i = 0; i < ARRAY_SIZE(edid); i += EDID_LENGTH) {
-		u8 sum = 0;
-
-		for (int j = 0; j < EDID_LENGTH - 1; j++)
-			sum += edid[i + j];
-		edid[i + EDID_LENGTH - 1] = -sum;
-	}
-	ib->edid = drm_edid_alloc(edid, sizeof(edid));
-	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	iboot_test_cta_edid(test, ib);
 	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
 	guard(mutex)(&ib->drm.mode_config.mutex);
 	connector->force = DRM_FORCE_ON;
@@ -2111,6 +2739,230 @@ static void iboot_test_bounded_probe(struct kunit *test)
 	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
 	KUNIT_EXPECT_FALSE(test, iboot_test_has_mode(connector, 3840, 2160));
 	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
+}
+
+static const struct drm_framebuffer_funcs iboot_test_fb_funcs = {
+	.destroy = drm_framebuffer_cleanup,
+};
+
+/* Exercise the same atomic validation as TEST_ONLY, without programming a pipe. */
+static int iboot_test_atomic(struct dcp_iboot *ib, struct drm_display_mode *mode,
+			     u32 format, const struct hdr_output_metadata *hdr)
+{
+	struct drm_framebuffer fb = {
+		.dev = &ib->drm, .format = drm_format_info(format),
+		.width = mode->hdisplay, .height = mode->vdisplay,
+		.pitches[0] = mode->hdisplay * 4,
+	};
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector_state *conn;
+	struct drm_atomic_commit *state;
+	struct drm_property_blob *blob;
+	struct drm_plane_state *plane;
+	struct drm_crtc_state *crtc;
+	int ret;
+
+	ret = drm_framebuffer_init(&ib->drm, &fb, &iboot_test_fb_funcs);
+	if (ret)
+		return ret;
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	state = drm_atomic_commit_alloc(&ib->drm);
+	if (!state) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	state->acquire_ctx = &ctx;
+	crtc = drm_atomic_get_crtc_state(state, &ib->crtc);
+	if (IS_ERR(crtc)) {
+		ret = PTR_ERR(crtc);
+		goto put;
+	}
+	conn = drm_atomic_get_connector_state(state, &ib->connector);
+	if (IS_ERR(conn)) {
+		ret = PTR_ERR(conn);
+		goto put;
+	}
+	plane = drm_atomic_get_plane_state(state, &ib->plane);
+	if (IS_ERR(plane)) {
+		ret = PTR_ERR(plane);
+		goto put;
+	}
+	crtc->active = true;
+	ret = drm_atomic_set_crtc_for_connector(conn, &ib->crtc) ?:
+	      drm_atomic_set_mode_for_crtc(crtc, mode) ?:
+	      drm_atomic_set_crtc_for_plane(plane, &ib->crtc);
+	if (ret)
+		goto put;
+	if (hdr) {
+		blob = drm_property_create_blob(&ib->drm, sizeof(*hdr), hdr);
+		if (IS_ERR(blob)) {
+			ret = PTR_ERR(blob);
+			goto put;
+		}
+		conn->colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+		drm_property_replace_blob(&conn->hdr_output_metadata, blob);
+		drm_property_blob_put(blob);
+	}
+	drm_atomic_set_fb_for_plane(plane, &fb);
+	plane->crtc_w = fb.width;
+	plane->crtc_h = fb.height;
+	plane->src_w = fb.width << 16;
+	plane->src_h = fb.height << 16;
+	ret = drm_atomic_check_only(state);
+put:
+	drm_atomic_commit_put(state);
+	if (ret == -EDEADLK) {
+		ret = drm_modeset_backoff(&ctx);
+		if (!ret)
+			goto retry;
+	}
+out:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	drm_framebuffer_put(&fb);
+	return ret;
+}
+
+static void iboot_test_hdr_atomic(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-hdr-atomic")->ib;
+	struct t8152_display *d = &ib->disp;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode timings[] = {
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
+		  .height = cpu_to_le32(2160), .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
+		  .height = cpu_to_le32(2160), .fps = cpu_to_le32(120 << 16) },
+	};
+	struct iboot_color_mode colors[] = {
+		{ .valid = cpu_to_le32(1), .bpp = cpu_to_le32(32) },
+		{ .valid = cpu_to_le32(1), .colorimetry = cpu_to_le32(3),
+		  .eotf = cpu_to_le32(2), .encoding = cpu_to_le32(1), .bpp = cpu_to_le32(40) },
+	};
+	struct hdr_output_metadata hdr = {
+		.hdmi_metadata_type1 = {
+			.eotf = HDMI_EOTF_SMPTE_ST2084,
+			.max_display_mastering_luminance = 604,
+			.max_cll = 604, .max_fall = 480,
+		},
+	};
+	const u32 deep = DRM_FORMAT_XRGB2101010, sdr = DRM_FORMAT_XRGB8888;
+	struct apple_epic_service *service;
+	struct drm_display_mode *mode;
+	u32 lanes = 4;
+
+	ib->tmodes = timings;
+	ib->nr_tmodes = ARRAY_SIZE(timings);
+	ib->cmodes = colors;
+	ib->nr_cmodes = ARRAY_SIZE(colors);
+	ib->dp_hdr = true;
+	ib->scan[0].size = 3840 * 2160 * 4;
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	iboot_test_cta_edid(test, ib);
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	scoped_guard(mutex, &ib->drm.mode_config.mutex) {
+		struct drm_connector *connector = &ib->connector;
+
+		connector->force = DRM_FORCE_ON;
+		connector->status = connector_status_connected;
+		KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
+	}
+	KUNIT_ASSERT_TRUE(test, iboot_hdr_sink(&ib->connector.display_info));
+	mode = drm_display_mode_from_cea_vic(&ib->drm, 97);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, sdr, NULL), 0);
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, sdr, &hdr), 0);
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, NULL), 0);
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	service = kunit_kzalloc(test, sizeof(*service), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	ib->dcp->hdr.service = service;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->hbr3 = T8152_HBR3_SET;
+	d->port[0].link_rate = DP_LINK_BW_8_1;
+	d->port[0].lanes = 4;
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	ib->dcp->hdr.service = NULL;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	drm_mode_destroy(&ib->drm, mode);
+}
+
+static void iboot_test_hdr_link(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-dp-hdr")->ib;
+	struct drm_display_info *info = &ib->connector.display_info;
+	struct hdr_static_metadata *hdr = &info->hdr_sink_metadata.hdmi_type1;
+	struct t8152_display *d = &ib->disp;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode t = {
+		.valid = cpu_to_le32(1), .width = cpu_to_le32(2560),
+		.height = cpu_to_le32(1440), .fps = cpu_to_le32(120 << 16),
+	};
+	struct iboot_color_mode color = {
+		.valid = cpu_to_le32(1), .colorimetry = cpu_to_le32(3),
+		.eotf = cpu_to_le32(2), .encoding = cpu_to_le32(1),
+		.bpp = cpu_to_le32(40), .pad = { 0x7f },
+	};
+	struct drm_display_mode mode = {
+		.hdisplay = 2560, .vdisplay = 1440, .clock = 497750,
+		.htotal = 2720, .vtotal = 1525,
+	};
+	u8 edid[EDID_LENGTH];
+	u32 lanes = 4;
+
+	ib->scan[0].size = 2560 * 1440 * 4;
+	ib->tmodes = &t;
+	ib->nr_tmodes = 1;
+	ib->cmodes = &color;
+	ib->nr_cmodes = 1;
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	hdr->eotf = BIT(HDMI_EOTF_SMPTE_ST2084);
+	hdr->metadata_type = BIT(HDMI_STATIC_METADATA_TYPE1);
+	info->bpc = 10;
+	info->color_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444);
+	KUNIT_ASSERT_PTR_EQ(test, iboot_find_mode(ib, &mode), &t);
+	KUNIT_EXPECT_PTR_EQ(test, iboot_hdr_color(ib), &color);
+	color.encoding = cpu_to_le32(4);
+	KUNIT_EXPECT_NULL(test, iboot_hdr_color(ib));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	ib->dp_hdr = true;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	iboot_test_build_valid_edid(edid, 0x32);
+	ib->edid = drm_edid_alloc(edid, sizeof(edid));
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_link(ib, &mode, &t));
+	lanes = 2;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	lanes = 4;
+	d->on_hdmi = true;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	d->on_hdmi = false;
+	info->bpc = 8;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	info->bpc = 10;
+	hdr->eotf = 0;
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
+	hdr->eotf = BIT(HDMI_EOTF_SMPTE_ST2084);
+	info->color_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422);
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_link(ib, &mode, &t));
 }
 
 static void iboot_test_connector_and_crtc_locking(struct kunit *test)
@@ -3049,8 +3901,15 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 }
 
 static struct kunit_case iboot_drm_test_cases[] = {
-	KUNIT_CASE(iboot_test_dp_mode_filter),
 	KUNIT_CASE(iboot_test_bounded_probe),
+	KUNIT_CASE(iboot_test_hdr_atomic),
+	KUNIT_CASE(iboot_test_hdr_request),
+	KUNIT_CASE(iboot_test_hdr_transport),
+	KUNIT_CASE(iboot_test_hdr_link),
+	KUNIT_CASE(iboot_test_hdr_pixels),
+	KUNIT_CASE(iboot_test_hdr_crop),
+	KUNIT_CASE(iboot_test_hdr_transition),
+	KUNIT_CASE(iboot_test_dp_mode_filter),
 	KUNIT_CASE(iboot_test_hbr3_budget),
 	KUNIT_CASE(iboot_test_dp_budget),
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),

@@ -46,8 +46,8 @@ int ibootep_get_color_modes(struct apple_dcp *dcp,
 			    struct iboot_color_mode **modes, unsigned int *count);
 int ibootep_set_mode(struct apple_dcp *dcp, const struct iboot_timing_mode *timing,
 		     const struct iboot_color_mode *color);
-/* SET_SURFACE: scan out one linear BGRA plane at @iova. */
+/* SET_SURFACE uses one linear BGRA or w30r layer. */
 int ibootep_set_surface(struct apple_dcp *dcp, u64 iova, u32 width, u32 height,
-			u32 stride);
+			u32 stride, bool hdr);
 
 #endif

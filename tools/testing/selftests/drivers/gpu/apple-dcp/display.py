@@ -1776,7 +1776,14 @@ static int afk_send_command_with_reply_len(struct apple_epic_service *service, u
     legacy_sends++;
     return mock_hdr_command(service, type, msg, msg_len, reply, capacity, retcode, received);
 }
-""" + block(iomfb, 'static int dcp_hdr_send(') + block(iomfb, 'static void dcp_hdr_infoframe_stop(') + block(iomfb, 'static void dcp_hdr_metadata_sync(') + r"""
+#define VISIBLE_IF_KUNIT static
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+""" + ''.join(block(iomfb, marker) for marker in (
+        'VISIBLE_IF_KUNIT int dcp_hdr_send(',
+        'int dcp_hdr_infoframe_stop(',
+        'int dcp_hdr_metadata_set(',
+        'static void dcp_hdr_metadata_sync(',
+    )) + r"""
 static void test_metadata_cache(struct hdr_output_metadata hdr)
 {
     struct apple_dcp_afkep ep = { .wire_v2 = false };
@@ -1908,6 +1915,15 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     assert(sends == 18 && test_dcp.hdr.infoframe);
     dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY);
     assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe && !service.refs);
+
+    /* A caller which cannot rule out a lost reply must stop before SDR. */
+    transport_result = -ETIMEDOUT;
+    assert(dcp_hdr_metadata_set(&test_dcp, &hdr, true) == -ETIMEDOUT);
+    assert(!test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
+    transport_result = 0;
+    reply_length = DCP_HDR_STOP_SIZE;
+    assert(!dcp_hdr_infoframe_stop(&test_dcp, true));
+    assert(!test_dcp.hdr.infoframe && !service.refs);
     puts("PASS: rejected updates, replay, hotplug and SDR restore");
     puts("PASS: retry transport and short replies, discard stale replies, deduplicate completed commands, AFKv2 0x15/0x14");
 }
