@@ -315,7 +315,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.smoke_shards) }}
+        # Three guests of four CPUs per machine. Together these are the guests
+        # of smoke_shards; the smoke gate fails if one is missing.
+        guests: ['0 1 2', '3 4 5', '6 7 8', '9 10 11']
     outputs:
       part_0: ${{ steps.receipt.outputs.part_0 }}
       part_1: ${{ steps.receipt.outputs.part_1 }}
@@ -329,10 +331,11 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
-    # Stay on GitHub's machines: the emulated guests run 2-3x slower on
-    # Namespace's arm64, which makes timing-sensitive KUnit suites fail or hang.
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 180
+    # The guests are emulated, so they need no arm64 host. GitHub's arm64
+    # runners are shared by every repository; these jobs took 40% of their time.
+    # Not Namespace's arm64: guests run 2-3x slower there and tests time out.
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -356,45 +359,101 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
-      - name: Install QEMU
+      - name: Install packages
         run: |
-          if [ -d /etc/apt/sources.list.d ]; then
-            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
-          fi
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio
-          qemu-system-aarch64 --version
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            zstd cpio curl xz-utils build-essential ninja-build pkg-config python3-venv \
+            flex bison libglib2.0-dev libpixman-1-dev
 
-      - name: Boot under QEMU and load this partition
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/smoke-tools
+          key: kernel-smoke-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/kernel-smoke-tools.sh') }}
+
+      - name: Build QEMU unless it is cached
+        run: .github/scripts/kernel-smoke-tools.sh ~/smoke-tools
+
+      - id: guests
         env:
-          SMOKE_SHARDS: ${{ strategy.job-total }}
-          SMOKE_SHARD_INDEX: ${{ matrix.shard }}
+          GUESTS: ${{ matrix.guests }}
+        run: |
+          read -r g0 g1 g2 <<<"$GUESTS"
+          printf 'g0=%s\ng1=%s\ng2=%s\n' "$g0" "$g1" "$g2" >> "$GITHUB_OUTPUT"
+
+      - name: Boot under QEMU and load these partitions
+        env:
+          MATRIX: ${{ needs.plan.outputs.smoke_shards }}
+          GUESTS: ${{ matrix.guests }}
           REVISION: ${{ needs.plan.outputs.sha }}
         run: |
           test "$(cat dist/source.commit)" = "$REVISION"
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
-          .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" /bin/busybox smoke
+          SMOKE_SHARDS=$(jq -e 'length' <<<"$MATRIX")
+          export SMOKE_SHARDS PATH="$HOME/smoke-tools/bin:$PATH"
+          mkdir -p smoke/shards
+          declare -A guest
+          for i in $GUESTS; do
+            SMOKE_SHARD_INDEX=$i .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" \
+              ~/smoke-tools/busybox "smoke/$i" > "smoke/$i.log" 2>&1 &
+            guest[$i]=$!
+          done
+          failed=0
+          for i in $GUESTS; do
+            wait "${guest[$i]}" || failed=1
+            cat "smoke/$i.log"
+            cp "smoke/$i/shards/console.$i.log" "smoke/$i/shards/results.$i.log" smoke/shards/ || failed=1
+          done
+          exit "$failed"
 
-      - id: raw
+      - id: raw0
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g0 }}-${{ github.run_attempt }}
           path: |
-            smoke/shards/console.${{ matrix.shard }}.log
-            smoke/shards/results.${{ matrix.shard }}.log
+            smoke/shards/console.${{ steps.guests.outputs.g0 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g0 }}.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: raw1
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g1 }}-${{ github.run_attempt }}
+          path: |
+            smoke/shards/console.${{ steps.guests.outputs.g1 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g1 }}.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: raw2
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g2 }}-${{ github.run_attempt }}
+          path: |
+            smoke/shards/console.${{ steps.guests.outputs.g2 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g2 }}.log
           if-no-files-found: error
           retention-days: 7
 
       - id: receipt
-        if: ${{ !cancelled() && steps.raw.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         env:
-          INDEX: ${{ matrix.shard }}
           BUILD: ${{ needs.build.outputs.artifact }}
-          ARTIFACT: ${{ steps.raw.outputs.artifact-id }}
-          DIGEST: ${{ steps.raw.outputs.artifact-digest }}
-        run: printf 'part_%s=%s:%s:%s\n' "$INDEX" "$BUILD" "$ARTIFACT" "$DIGEST" >> "$GITHUB_OUTPUT"
+          PARTS: |
+            ${{ steps.guests.outputs.g0 }}:${{ steps.raw0.outputs.artifact-id }}:${{ steps.raw0.outputs.artifact-digest }}
+            ${{ steps.guests.outputs.g1 }}:${{ steps.raw1.outputs.artifact-id }}:${{ steps.raw1.outputs.artifact-digest }}
+            ${{ steps.guests.outputs.g2 }}:${{ steps.raw2.outputs.artifact-id }}:${{ steps.raw2.outputs.artifact-digest }}
+        run: |
+          # A guest whose logs were not uploaded gets no receipt, and the gate fails.
+          while IFS=: read -r index artifact digest; do
+            [[ -n $index && -n $artifact && -n $digest ]] || continue
+            printf 'part_%s=%s:%s:%s\n' "$index" "$BUILD" "$artifact" "$digest" >> "$GITHUB_OUTPUT"
+          done <<<"$PARTS"
 
   smoke:
     needs: [plan, build, smoke-shard]

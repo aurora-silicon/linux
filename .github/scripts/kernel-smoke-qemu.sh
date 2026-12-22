@@ -26,7 +26,9 @@ BUSYBOX=$(realpath "$3")
 OUT=$(realpath -m "$4")
 HERE=$(dirname "$(realpath "$0")")
 EXPECTED=$HERE/kernel-smoke-expected.txt
-QEMU_TIMEOUT=${QEMU_TIMEOUT:-9000}
+# A guest that finishes takes 3 minutes on the hosted ARM runners, 11 at most.
+# One that is still running after 30 has stalled; fail then, not hours later.
+QEMU_TIMEOUT=${QEMU_TIMEOUT:-1800}
 # Per-module watchdog. Compute-heavy KUnit suites (raid6) need more than two
 # minutes under emulation on the hosted ARM runners.
 MOD_TIMEOUT=${MOD_TIMEOUT:-300}
