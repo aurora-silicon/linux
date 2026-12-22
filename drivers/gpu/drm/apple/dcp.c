@@ -18297,6 +18297,13 @@ static void dcp_hib_release_dma(struct apple_dcp *dcp)
  */
 static void dcp_hib_stop_ext_link_work(struct apple_dcp *dcp)
 {
+	if (READ_ONCE(dcp->ext_relinking)) {
+		dcp->hib_typec_disabled = true;
+		if (dcp->hdmi_hpd_irq)
+			dcp->hib_irq_disabled = true;
+		cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+		return;
+	}
 	if (!dcp->hib_typec_disabled) {
 		dcp_disable_typec_work(dcp, false);
 		dcp->hib_typec_disabled = true;
@@ -19944,12 +19951,6 @@ static void dcp_ext_link_down(struct apple_dcp *dcp)
 	if (dcp->hdmi_hpd_irq)
 		disable_irq(dcp->hdmi_hpd_irq);
 	/*
-	 * A Type-C output's link too: only one released before the sleep is connected again
-	 * after it. The HDMI DCP keeps the link of a Type-C display it drives.
-	 */
-	if (dcp->hdmi_hpd_irq && dcp->active_typec_route)
-		return;
-	/*
 	 * Fixed HDMI outputs always drop HPD as at a sink unplug; firmware-27 Type-C outputs
 	 * also drop HPD before releasing the display so the firmware shuts down the DP link and
 	 * external pipe cleanly before A500/idle.
@@ -19972,13 +19973,13 @@ static void dcp_ext_link_down(struct apple_dcp *dcp)
 	 * rate failed clock recovery into the converter. The +5 V rail stays on: without it
 	 * HPD stays low.
 	 *
-	 * A Type-C route's PHY goes the same way, for the same reason: left on, the link
-	 * after the wake failed at four lanes, fell back to fewer lanes with DSC, and the
-	 * sink dropped HPD. The connect after the wake powers it again (dcp_typec_phy_on()).
+	 * A Type-C route's PHY goes the same way, for the same reason (including when a
+	 * hybrid HDMI+Type-C pipe drives a Type-C display): left on, the link after the wake
+	 * or cold S4 restore failed at four lanes. Give back the probe-powered fixed PHY too.
 	 */
 	if (dcp_is_typec_output(dcp) && dcp_typec_phy_release(dcp))
 		dev_dbg(dcp->dev, "Type-C DP PHY off for the sleep\n");
-	if (dcp_fixed_hdmi(dcp) && !dcp->fixed_phy_off) {
+	if (dcp_desktop_external(dcp) && dcp->fixed_phy && !dcp->fixed_phy_off) {
 		phy_power_off(dcp->fixed_phy);
 		phy_exit(dcp->fixed_phy);
 		dcp->fixed_phy_off = true;
@@ -21245,10 +21246,12 @@ static int dcp_ext_start_one(struct device *dev, void *data)
 	dcp->t6041_ext_seen = false;
 	/* The restarted firmware has no mode and its pipe is off. */
 	WRITE_ONCE(dcp->mode_state.valid, false);
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
 		dcp->desktop->ext_pipe_off = true;
-	else if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
+		dcp->desktop->mode_live = false;
+	} else if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external) {
 		WRITE_ONCE(dcp->ext272_pipe_off, true);
+	}
 	iomfb_pause_presentation(dcp, false);
 	/* Its link takes a second or more: not in the resume. */
 	queue_work(system_dfl_wq, &dcp->ext_link_work);
@@ -21552,6 +21555,58 @@ static int dcp_t6041_ext_idle_prepare_one(struct device *dev, void *data)
 	return dcp_ext_idle_suspend(dcp);
 }
 
+/*
+ * Stop any active 26.6 dual-pipe merged pair through its owner while both
+ * firmwares, the DPTX link, and the DP PHY are still live. Stopping the peer
+ * pipe first via single-pipe setPowerState(0) times out and faults display DART
+ * reads when scanout streams are disabled.
+ */
+static int dcp_t6041_stop_26_6_pair_one(struct device *dev, void *data)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct apple_dcp *peer;
+	int ret;
+
+	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || dcp->sleep_host_stop ||
+	    dcp->t6041_ext_seen || !apple_rtkit_is_running(dcp->rtk) ||
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP)
+		return 0;
+
+	scoped_guard(mutex, &dcp_peer_lock) {
+		peer = dcp->peer_reserved;
+		if (!peer || peer->peer_owner != dcp ||
+		    (!dcp->peer_tiling.vftg && !dcp->peer_tiling.member &&
+		     !dcp->peer_active))
+			return 0;
+	}
+
+	if (dcp_ext_relinks(dcp)) {
+		flush_work(&dcp->ext_link_work);
+		cancel_delayed_work_sync(&dcp->ext_plug_wq);
+		WRITE_ONCE(dcp->ext_plug_wait, false);
+	}
+	if (dcp_ext_relinks(peer)) {
+		flush_work(&peer->ext_link_work);
+		cancel_delayed_work_sync(&peer->ext_plug_wq);
+		WRITE_ONCE(peer->ext_plug_wait, false);
+	}
+
+	dcp_drain_for_sleep_opts(dcp, true);
+	iomfb_pause_presentation(dcp, true);
+	iomfb_pause_presentation(peer, true);
+	iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+	iomfb_queue_settle(peer, msecs_to_jiffies(500));
+
+	ret = dcp_peer_stop_26_6(dcp);
+	if (ret < 0) {
+		dev_err(dcp->dev, "dual-pipe pair stop for the sleep failed: %d\n", ret);
+		iomfb_pause_presentation(peer, false);
+		iomfb_pause_presentation(dcp, false);
+		return ret;
+	}
+	return 0;
+}
+
 /* Each step once per sleep. */
 static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 {
@@ -21606,6 +21661,10 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 		if (ret)
 			return ret;
 	}
+	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
+				     dcp_t6041_stop_26_6_pair_one);
+	if (ret)
+		return ret;
 	dcp_t6041_boot_ps_io(host, false);
 	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
 				     dcp_t6041_stop_one);
