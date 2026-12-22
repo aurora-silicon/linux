@@ -51,7 +51,20 @@ static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *display
 	return !dcp_fabric_merged_fits(present, 1, count);
 }
 
-static void dcp_peer_lend_again_locked(struct apple_dcp *dcp);
+/* The number the firmware knows an engine by: T604x name it apple,dcp-endpoint. */
+u32 dcp_peer_id_v27(const struct apple_dcp *dcp)
+{
+	return dcp->index ?: dcp->peer_endpoint;
+}
+
+static int dcp_peer_wake_v27(struct apple_dcp *peer)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_wake_v27, peer);
+	return dcp_ext_idle_wake(peer);
+}
+
+static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp);
+static bool dcp_peer_lend_again_locked(struct apple_dcp *dcp);
 
 /* More than the display processors of any board with the limit. */
 #define DCP_PEER_LIMIT_DISPLAYS	8
@@ -67,8 +80,9 @@ static void dcp_peer_lend_again_locked(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm)
 {
 	struct apple_connector *probe[DCP_PEER_LIMIT_DISPLAYS];
+	struct apple_dcp *wake[DCP_PEER_LIMIT_DISPLAYS];
 	bool bad[DCP_PEER_LIMIT_DISPLAYS];
-	unsigned int n = 0, i;
+	unsigned int n = 0, wakes = 0, i;
 	struct drm_crtc *crtc;
 
 	if (!drm->mode_config.num_crtc)
@@ -82,7 +96,12 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 
 			if (!p || !dcp_peer_limit_applies(p))
 				continue;
-			dcp_peer_lend_again_locked(p);
+			/* It may have gone idle since its own display left. */
+			if (dcp_peer_lend_again_locked(p) && wakes < ARRAY_SIZE(wake) &&
+			    READ_ONCE(p->peer_reserved->ext_idle_state) != DCP_EXT_IDLE_ON) {
+				wake[wakes++] = p->peer_reserved;
+				dcp_peer_idle_get_locked(p->peer_reserved);
+			}
 			limited = dcp_peer_limited_locked(p, &displays, &engines);
 			if (limited == p->peer_limited)
 				continue;
@@ -100,6 +119,22 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 			probe[n] = con;
 			bad[n++] = limited && (p->peer_frames.active || p->peer_tiling.vftg);
 		}
+	}
+	/* Before its display is offered the modes that need it. */
+	for (i = 0; i < wakes; i++) {
+		int ret = dcp_peer_wake_v27(wake[i]);
+
+		scoped_guard(mutex, &dcp_peer_lock) {
+			struct apple_dcp *owner = wake[i]->peer_owner;
+
+			dcp_peer_idle_put_locked(wake[i]);
+			if (ret && owner) {
+				owner->peer_recalled = owner->peer_limited = true;
+				owner->peer_granted = false;
+				dcp_peer_release_locked(owner);
+			}
+		}
+		put_device(wake[i]->dev);
 	}
 	/* Outside dcp_peer_lock: atomic check takes it under the modeset locks. */
 	for (i = 0; i < n; i++) {
@@ -151,8 +186,6 @@ static void dcp_peer_queue_withdraw_locked(struct apple_dcp *dcp)
 	if (!dcp->peer_unbinding && !dcp->crashed)
 		mod_delayed_work(system_dfl_wq, &dcp->peer_withdraw_work, 0);
 }
-
-static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp);
 
 void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related)
 {
@@ -262,7 +295,7 @@ static bool dcp_peer_matches_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 	    peer->peer_reserved || !dcp_peer_outputs_free(dcp, peer) ||
 	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
 	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
-	    !dcp_peer_index_allowed(dcp->index, peer->index) ||
+	    !dcp_peer_index_allowed(dcp_peer_id_v27(dcp), dcp_peer_id_v27(peer)) ||
 	    peer->dptx_die != dcp->dptx_die ||
 	    !peer->crtc || peer->crtc->base.dev != dcp->crtc->base.dev ||
 	    peer->fw_compat != DCP_FIRMWARE_V_27_0 ||
@@ -490,17 +523,17 @@ bool dcp_peer_unusable_v27(struct apple_dcp *dcp)
 }
 
 /* The display that took @dcp's peer left: reserve it again for the pair. */
-static void dcp_peer_lend_again_locked(struct apple_dcp *dcp)
+static bool dcp_peer_lend_again_locked(struct apple_dcp *dcp)
 {
 	struct drm_crtc *crtc;
 
 	lockdep_assert_held(&dcp_peer_lock);
 	if (!dcp->peer_recalled || dcp->peer_reserved || dcp->peer_owner ||
 	    dcp->peer_unbinding || dcp->crashed)
-		return;
+		return false;
 	if (!dcp->peer_granted) {
 		dcp->peer_recalled = false;
-		return;
+		return false;
 	}
 	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
 		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
@@ -513,8 +546,9 @@ static void dcp_peer_lend_again_locked(struct apple_dcp *dcp)
 		p->peer_tiling.display_id = dcp->peer_saved_ids[1];
 		dcp->peer_tiling.display_id_valid = p->peer_tiling.display_id_valid = true;
 		dcp->peer_recalled = false;
-		return;
+		return true;
 	}
+	return false;
 }
 
 /* Half the time dptxport_set_hpd() gives the firmware: hints can come during it. */
@@ -532,7 +566,7 @@ static bool dcp_peer_starting(struct apple_dcp *dcp)
 		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
 		if (p && p->hw.v27_peer_role == DCP_PEER_SHARED &&
-		    dcp_peer_index_allowed(dcp->index, p->index) &&
+		    dcp_peer_index_allowed(dcp_peer_id_v27(dcp), dcp_peer_id_v27(p)) &&
 		    !p->crashed && !p->peer_unbinding && dcp_peer_outputs_free(dcp, p) &&
 		    (!READ_ONCE(p->active) || !dptx_service_available(&p->dptxport[0])))
 			return true;
@@ -633,7 +667,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 
 			if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner)
 				continue;
-			if (!peer || p->index < peer->index)
+			if (!peer || dcp_peer_id_v27(p) < dcp_peer_id_v27(peer))
 				peer = p;
 		}
 		if (!peer) {
@@ -648,7 +682,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		dcp->peer_reserved = peer;
 		peer->peer_owner = dcp;
 		dev_info(dcp->dev, "reserved peer DCP%u for %ux%u, total %u active %u\n",
-			 peer->index, get_unaligned_le32(r->hints + 0x38),
+			 dcp_peer_id_v27(peer), get_unaligned_le32(r->hints + 0x38),
 			 get_unaligned_le32(r->hints + 0x3c),
 			 get_unaligned_le32(r->hints + 0x40),
 			 get_unaligned_le32(r->hints + 0x44));
@@ -701,8 +735,8 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 */
 	dcp->peer_release_pending = false;
 	dcp->peer_granted = true;
-	r->primary_id = cpu_to_le32(dcp->index);
-	r->peer_id = cpu_to_le32(peer->index);
+	r->primary_id = cpu_to_le32(dcp_peer_id_v27(dcp));
+	r->peer_id = cpu_to_le32(dcp_peer_id_v27(peer));
 	r->extra_pipes = extra;
 	r->flags &= ~3;
 	mutex_unlock(&dcp_peer_lock);

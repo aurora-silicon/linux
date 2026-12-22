@@ -8315,9 +8315,9 @@ static bool iomfb_dropped_holds_h17p(struct apple_dcp *dcp, unsigned int slot)
 /* @peer as a bit of iomfb_scanout_h17p.peer_held, 0 for none. */
 static u8 iomfb_peer_bit_h17p(const struct apple_dcp *peer)
 {
-	if (!peer || WARN_ON_ONCE(peer->index >= BITS_PER_TYPE(u8)))
+	if (!peer || WARN_ON_ONCE(dcp_peer_id_v27(peer) >= BITS_PER_TYPE(u8)))
 		return 0;
-	return BIT(peer->index);
+	return BIT(dcp_peer_id_v27(peer));
 }
 
 /*

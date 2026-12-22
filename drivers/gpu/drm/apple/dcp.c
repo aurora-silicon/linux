@@ -11912,6 +11912,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
+		/* Its engines all have outputs, as on T6030. */
+		dcp->hw.v27_peer_role = DCP_PEER_SHARED;
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;

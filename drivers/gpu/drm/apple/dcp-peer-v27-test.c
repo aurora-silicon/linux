@@ -904,6 +904,55 @@ static void dcp_peer_shared_peer_lost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
 }
 
+static int dcp_peer_test_wake_ret;
+
+static int dcp_peer_test_wake(struct apple_dcp *peer)
+{
+	if (!dcp_peer_test_wake_ret)
+		WRITE_ONCE(peer->ext_idle_state, DCP_EXT_IDLE_ON);
+	return dcp_peer_test_wake_ret;
+}
+
+/* T604x: engines known by apple,dcp-endpoint, off while nothing uses them. */
+static void dcp_peer_shared_t604x_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+	struct drm_device *drm = dcp->crtc->base.dev;
+
+	kunit_activate_static_stub(test, dcp_peer_wake_v27, dcp_peer_test_wake);
+	drm->mode_config.num_crtc = 2;
+	dcp->index = f->peer->index = 0;
+	dcp->peer_endpoint = 1;
+	f->peer->peer_endpoint = 2;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->reply.primary_id), 1U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->reply.peer_id), 2U);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+
+	/* The second display left and the engine went idle: on before it is lent. */
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	dcp_peer_taken_v27(f->peer, true);
+	WRITE_ONCE(f->peer->ext_idle_state, DCP_EXT_IDLE_OFF);
+	dcp_peer_test_wake_ret = 0;
+	dcp_peer_limit_update_v27(drm);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	KUNIT_EXPECT_EQ(test, (int)f->peer->ext_idle_state, (int)DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+
+	/* It doesn't start: one engine's modes, and no reservation left. */
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	dcp_peer_taken_v27(f->peer, true);
+	WRITE_ONCE(f->peer->ext_idle_state, DCP_EXT_IDLE_OFF);
+	dcp_peer_test_wake_ret = -EIO;
+	dcp_peer_limit_update_v27(drm);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_EQ(test, f->peer->peer_idle_users, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+}
+
 /* Recalled during a mode set that ends without a pair: nothing would stop. */
 static void dcp_peer_shared_transition_recall_test(struct kunit *test)
 {
@@ -955,6 +1004,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_crash_test),
 	KUNIT_CASE(dcp_peer_shared_idle_crash_test),
 	KUNIT_CASE(dcp_peer_shared_peer_lost_test),
+	KUNIT_CASE(dcp_peer_shared_t604x_test),
 	KUNIT_CASE(dcp_peer_shared_transition_recall_test),
 	KUNIT_CASE(dcp_peer_shared_failed_mode_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
