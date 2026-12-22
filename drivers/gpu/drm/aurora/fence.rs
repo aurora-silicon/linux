@@ -3,7 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceMemory, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -1016,6 +1016,7 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
+    render_hysteresis: AtomicBool,
 }
 
 /// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
@@ -1050,18 +1051,24 @@ pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
 
 const RENDER_SIBLING_EXECUTION_TICKS: u64 = 20_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
 
-/// Folds a retired render's execution `[start, end]` into its pair's run of heavy renders with
-/// the hysteresis of [`heavy_run`]: a heavy render (>= 20 us) counts up to
-/// `SIBLING_SUSTAINED_KICKS * 2`, a short one counts down by one, so that an isolated clear or
-/// blit between heavy renders keeps a two-pair queue fanning out; a missing or backwards
-/// timestamp resets the run.
-pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64) -> u8 {
+/// Folds a retired render's execution `[start, end]` into its pair's run of heavy renders.
+/// When `hysteresis` is enabled (G17P two-pair queues), matches [`heavy_run`]: a heavy render
+/// (>= 20 us) counts up to `SIBLING_SUSTAINED_KICKS * 2` and a short one counts down by one so
+/// an isolated clear or blit between heavy renders keeps fanning out; otherwise (M5) any short
+/// render resets the run to 0. A missing or backwards timestamp always resets the run.
+pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64, hysteresis: bool) -> u8 {
     if start == 0 || end < start {
         0
     } else if end - start >= RENDER_SIBLING_EXECUTION_TICKS {
-        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
-    } else {
+        if hysteresis {
+            run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
+        } else {
+            run.saturating_add(1)
+        }
+    } else if hysteresis {
         run.saturating_sub(1)
+    } else {
+        0
     }
 }
 
@@ -1130,9 +1137,13 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            render_hysteresis: AtomicBool::new(false),
         })
     }
 
+    pub(crate) fn set_render_hysteresis(&self, enabled: bool) {
+        self.render_hysteresis.store(enabled, Ordering::Relaxed);
+    }
     /// Monotonic timestamp (`now_ns`) when this slot last retired a command (0 before any).
     pub(crate) fn retired_at_ns(&self) -> u64 {
         self.retired_at_ns.load(Ordering::Relaxed)
@@ -2203,9 +2214,12 @@ impl StampSlot {
                     let run = self.heavy_run.load(Ordering::Relaxed);
                     let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
                         (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
-                        (false, _, Some(t)) if failed.is_none() => {
-                            Some(render_heavy_run(run, t[0], t[3]))
-                        }
+                        (false, _, Some(t)) if failed.is_none() => Some(render_heavy_run(
+                            run,
+                            t[0],
+                            t[3],
+                            self.render_hysteresis.load(Ordering::Relaxed),
+                        )),
                         _ => None,
                     };
                     if let Some(run) = run {
