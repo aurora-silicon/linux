@@ -1581,6 +1581,12 @@ impl Residency {
 
     pub(crate) fn reopen(&self) { self.0.fetch_and(!RESTORE, Ordering::Release); }
 
+    /// End an idle scan. The gate stays shut when any PTE was displaced, even if
+    /// no page was freed: only the next submitter's restore repairs those PTEs.
+    pub(crate) fn finish_idle(&self, newly_closed: bool, displaced: bool) {
+        if newly_closed && !displaced { self.reopen(); }
+    }
+
     pub(crate) fn enter(&self, slow: impl FnOnce() -> Result) -> Result<GpuLease<'_>> {
         // There can be at most one holder per running task, below PID_MAX_LIMIT.
         let old = self.0.fetch_add(1, Ordering::Acquire);
@@ -2074,6 +2080,7 @@ impl Vm {
         let mut skipped = [0usize; 8];
         let mut skipped_n = 0usize;
         let mut bo_freed = 0u64;
+        let mut displaced = false;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
             if bo_freed.saturating_add(spare_freed) >= target {
@@ -2101,6 +2108,7 @@ impl Vm {
                 }
                 break;
             }
+            displaced = true;
             mappings.displace(pt, self.scratch_page_dma,
                 |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
                 || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
@@ -2119,9 +2127,7 @@ impl Vm {
                 }
             }
         }
-        if bo_freed == 0 && newly_closed {
-            self.residency.reopen();
-        }
+        self.residency.finish_idle(newly_closed, displaced);
         bo_freed.saturating_add(spare_freed)
     }
 
