@@ -393,6 +393,7 @@
 
 /* Left-back port (ATC0) */
 #include "t6050-j714s-left-back.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
 &pinctrl_aop {
@@ -465,45 +466,36 @@
 
 #include "t6050-media.dtsi"
 
-#include "t6050-j714s-pmp-tunables.dtsi"
+#include "t6050-pro-pmp-tunables.dtsi"
+
+/* This board's own PMP properties, from the J714sAP 27.0 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 5d 02 00 00 7b 02 00 00 8f 02 00 00
+		c1 02 00 00 cb 02 00 00 e9 02 00 00 02 03 00 00
+		20 03 00 00 48 03 00 00 70 03 00 00 9d 03 00 00
+		e8 03 00 00 10 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 80 05 00 03 00 00 00
+		00 80 55 84 02 00 00 00 00 80 05 01 00 00 00 00
+		00 80 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 80 d0 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 00 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		45 39 31 38 44 44 31 39 2d 37 41 42 46 2d 33 46
+		41 39 2d 41 38 45 45 2d 45 33 35 42 36 37 39 46
+		30 44 46 45 00
+	];
+};
 
 /*
- * SMC sensors, as on J716s except that userspace may set the fans (below): the
- * shared fan, power, voltage and current keys, plus every readable float T* key
- * through apple,discover-temperatures in t6050-die0.dtsi, labelled with the key
- * name. A key this SMC lacks only drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway). apple,soc-die-keys
- * ("TCMb") stays from t6050-die0.dtsi: the discovered TCMb channel supplies the
- * macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
+ * SMC sensors. apple,soc-die-keys ("TCMb") comes from t6050-die0.dtsi: the discovered TCMb channel
+ * supplies the macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
-
-&smc_hwmon {
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tb0t;
-	/delete-node/ temperature-tchp;
-	/delete-node/ temperature-tw0p;
-
-	/*
-	 * The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the
-	 * fans (the M5 GPU governor sets them through macsmc_hwmon_fans_request()
-	 * as well); it also accepts a manual speed for both from userspace and
-	 * returns them to firmware control when the request is dropped.
-	 */
-	fan-f0ac {
-		apple,fan-mode = "F0md";
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-mode = "F1md";
-		apple,fan-manual-control;
-	};
-};
+#include "t6050-hwmon-laptop.dtsi"
 
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
@@ -595,6 +587,114 @@
 
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j714s-gpu-panel.dtsi"
+
+/*
+ * dcpext0's Type-C routes, on all three ports. Before the other engines' (below), whose PD
+ * controller endpoints follow these.
+ */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+	apple,dptx-die = <0>;
+	apple,typec-dptx-phys = <2 1 0>;
+	apple,typec-mux-indices = <0 0 0>;
+	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
+		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
+		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
+		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
+	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
+			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
+			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
+			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "okay";
+
+			port {
+				dcpext0_typec: endpoint {
+					remote-endpoint = <&hpm2_dp>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+
+			port {
+				dcpext0_left: endpoint {
+					remote-endpoint = <&typec1_dp0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			apple,connector-group = <1>;
+
+			port {
+				dcpext0_left_back: endpoint {
+					remote-endpoint = <&typec2_dp0>;
+				};
+			};
+		};
+	};
+};
+
+&hpm2 {
+	connector {
+		ports {
+			port@2 {
+				reg = <2>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				hpm2_dp: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&dcpext0_typec>;
+				};
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec1_dp0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_left>;
+			};
+		};
+	};
+};
+
+&atc0_typec {
+	ports {
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec2_dp0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_left_back>;
+			};
+		};
+	};
+};
 
 /* External displays, on the left-front and right ports */
 #include "t6050-j714s-display.dtsi"

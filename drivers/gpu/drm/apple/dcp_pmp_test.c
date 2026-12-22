@@ -189,6 +189,9 @@ static void dcp_retained_external_suspend_error_unwinds_test(struct kunit *test)
 	struct apple_dcp *dcp = &ctx->dcp;
 	u32 *coproc_regs;
 
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
+
 	coproc_regs = kunit_kcalloc(test, (APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)) + 1,
 				    sizeof(u32), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, coproc_regs);

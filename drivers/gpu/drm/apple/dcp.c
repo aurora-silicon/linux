@@ -11815,7 +11815,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	/* The display such a processor finds at boot is its first sink. */
 	if (dcp_sink_metadata(dcp))
 		dcp_desktop_metadata_new_sink(dcp);
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	    of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
 	    fw_compat == DCP_FIRMWARE_H17P) {
 		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
 		dcp->hw.adopt_live_session = true;
@@ -12058,6 +12059,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
 	}
+	dcp_limit_iomfb_surfaces(dcp);
 
 	/*
 	 * A loader that names surface zero rather than enabling it: one surface,
@@ -19453,6 +19455,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.s2r_layout = &dcp_s2r_t8140_ext,
 	/* "External display only supports linear formats" */
 	.linear_scanout_only = true,
+	/* "no blend support on external display", "full frame is required" */
+	.single_full_frame = true,
 	.ext_failsafe = true,
 };
 

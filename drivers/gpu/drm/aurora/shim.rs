@@ -393,6 +393,9 @@ shim_pass!(
     fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
     fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
     fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
+    fn save_crash_log => aurora_shim_save_crash_log(
+        dev: *mut bindings::device, log: *const c_void, size: usize,
+    );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;

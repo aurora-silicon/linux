@@ -44,6 +44,7 @@ if args.drop_on_link:
     link = link.replace(old, '', 1)
 
 pre = r'''
+#define IS_ENABLED(x) 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>

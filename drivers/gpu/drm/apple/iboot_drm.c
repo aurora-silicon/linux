@@ -531,12 +531,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool link_changed = false;
 	bool hdmi_recover = false;
 	int prev_hpd;
+	int shared_hpd;
 	int hpd;
 
 	mutex_lock(&ib->lock);
-	t8152_hdmi_port_poll(disp);
+	shared_hpd = t8152_hdmi_port_poll(disp);
 	if (disp->hpd_gpio) {
-		hpd = iboot_hpd_gpio_value(disp->hpd_gpio);
+		/* A second read could see a different level after arbitration. */
+		hpd = disp->on_hdmi ? shared_hpd :
+			iboot_hpd_gpio_value(disp->hpd_gpio);
 	} else if (disp->phy->detect) {
 		hpd = disp->phy->detect(disp, &flipped);
 	} else if (disp->hdmi && ib->hdmi_link_needs_recovery) {
@@ -2095,6 +2098,8 @@ out:
 #endif
 
 struct iboot_hdmi_test_state {
+	unsigned int hpd_reads;
+	bool hpd_pulse;
 	int hpd_gpio_val;
 	int wait_hpd_ret;
 	int get_modes_ret;
@@ -2147,6 +2152,10 @@ static int iboot_hdmi_stub_gpio(struct gpio_desc *hpd_gpio)
 {
 	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
 
+	/* A pulse can end between arbitration and a redundant read. */
+	st->hpd_reads++;
+	if (st->hpd_pulse && st->hpd_reads > 1)
+		return 1;
 	return st->hpd_gpio_val;
 }
 
@@ -2346,6 +2355,42 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
 				   iboot_hdmi_stub_rtkit_return);
 	return tctx;
+}
+
+static void iboot_test_hdmi_shared_sample(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx;
+	struct dcp_iboot *ib;
+
+	ctx = iboot_hdmi_test_setup(test, "iboot-shared-hpd", &st);
+	ib = ctx->ib;
+	ib->disp.dev = ib->dcp->dev;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->nr_tmodes = 1;
+	st->hpd_pulse = true;
+	t8152_hdmi_test_bind_owner(test, &ib->disp, iboot_hdmi_stub_gpio);
+
+	/* A read error must not turn into a successful detect on retry. */
+	st->hpd_gpio_val = -EIO;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_unknown);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+
+	/* A brief low still reaches the disconnect path of the owner. */
+	st->hpd_reads = 0;
+	st->hpd_gpio_val = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 0);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
 }
 
 static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
@@ -2741,6 +2786,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
 #endif
+	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),

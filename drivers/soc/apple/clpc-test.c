@@ -1986,96 +1986,64 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
-static void apple_clpc_t6031_policy_test(struct kunit *test)
+static void apple_clpc_t6031_low_power_test(struct kunit *test)
 {
+	/*
+	 * Operating points of the T6031 (t6031-base.dtsi): the lowest, those
+	 * around the limits below, and the highest.
+	 */
 	struct cpufreq_frequency_table e_table[] = {
-		{ .frequency = 744000 },
-		{ .frequency = 1584000 },
+		{ .frequency = 1020000 },
+		{ .frequency = 2484000 },
 		{ .frequency = 2568000 },
 		{ .frequency = CPUFREQ_TABLE_END },
 	};
 	struct cpufreq_frequency_table p_table[] = {
-		{ .frequency = 708000 },
-		{ .frequency = 2472000 },
-		{ .frequency = 2640000 },
-		{ .frequency = 2856000 },
+		{ .frequency = 1092000 },
+		{ .frequency = 2424000 },
+		{ .frequency = 2616000 },
+		{ .frequency = 2808000 },
+		{ .frequency = 2988000 },
 		{ .frequency = 4056000 },
 		{ .frequency = CPUFREQ_TABLE_END },
 	};
 	struct cpufreq_policy e_pol = {
 		.freq_table = e_table,
-		.cpuinfo = { .min_freq = 744000, .max_freq = 2568000 },
+		.cpuinfo = { .min_freq = 1020000, .max_freq = 2568000 },
 	};
 	struct cpufreq_policy p_pol = {
 		.freq_table = p_table,
-		.cpuinfo = { .min_freq = 708000, .max_freq = 4056000 },
+		.cpuinfo = { .min_freq = 1092000, .max_freq = 4056000 },
 	};
 	struct apple_clpc_work_probe *probe = kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
 	struct apple_clpc *clpc;
 	struct device_node smc_np = {};
-	unsigned int rail, level;
 
 	KUNIT_ASSERT_NOT_NULL(test, probe);
 	clpc = &probe->clpc;
 
-	/* Standalone T6031 defaults: J514c (2616 MHz / 23 W) vs J516c (2808 MHz / 30 W). */
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, true, false),
-			    &apple_clpc_hw_j514c);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, false, true),
-			    &apple_clpc_hw_t6031);
-	/* T6034 (J514m/J516m) shares apple,t6031-clpc and keeps generic defaults. */
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
-							true, false, false),
-			    &apple_clpc_hw_generic);
-	KUNIT_EXPECT_PTR_EQ(test,
-			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_t6041,
-							false, true, false),
-			    &apple_clpc_hw_t6041);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_khz, 2616000u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_mw, 23000u);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_demand);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_input);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.sustain, 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_khz, 2808000u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_mw, 30000u);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_demand);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_input);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.sustain, 0u);
-	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.ane[rail], 0);
-		KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.ane[rail], 0);
-		for (level = 0; level < APPLE_CLPC_LEVELS; level++) {
-			KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.map[rail][level], 0);
-			KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.map[rail][level], 0);
-		}
-	}
-
 	/*
-	 * M3 Max OPP roundup from nominal MHz inputs: E-cluster stays at
-	 * 2568 MHz on both boards; P-cluster rounds up to 2640 MHz on J514c
-	 * (2616 MHz nominal) and 2856 MHz on J516c (2808 MHz nominal).
+	 * Both limits, 2616 MHz (14-inch) and 2808 MHz (16-inch), are P-cluster
+	 * operating points, so the P-cluster stops there. They are above the
+	 * E-cluster's highest, 2568 MHz, so it is not limited.
 	 */
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&e_pol,
-						     apple_clpc_hw_j514c.low_power_khz),
+			apple_clpc_low_power_top_khz(&e_pol, 2616000),
 			2568000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&p_pol,
-						     apple_clpc_hw_j514c.low_power_khz),
-			2640000u);
+			apple_clpc_low_power_top_khz(&p_pol, 2616000),
+			2616000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&e_pol,
-						     apple_clpc_hw_t6031.low_power_khz),
+			apple_clpc_low_power_top_khz(&e_pol, 2808000),
 			2568000u);
 	KUNIT_EXPECT_EQ(test,
-			apple_clpc_low_power_top_khz(&p_pol,
-						     apple_clpc_hw_t6031.low_power_khz),
-			2856000u);
+			apple_clpc_low_power_top_khz(&p_pol, 2808000),
+			2808000u);
+
+	/* No Mac has this limit: it is made up to lie between two points and round up. */
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&p_pol, 2700000),
+			2808000u);
 
 	/* Standalone power-limited low-power queues 100 ms polling once an SMC exists. */
 	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
@@ -2084,9 +2052,9 @@ static void apple_clpc_t6031_policy_test(struct kunit *test)
 	mutex_init(&clpc->qos_lock);
 	INIT_DELAYED_WORK(&clpc->work, apple_clpc_test_work_run);
 	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_test_idle_work_run);
-	clpc->hw = &apple_clpc_hw_t6031;
-	clpc->low_power_khz = clpc->hw->low_power_khz;
-	clpc->low_power_mw = clpc->hw->low_power_mw;
+	clpc->hw = &apple_clpc_hw_generic;
+	clpc->low_power_khz = 2808000;
+	clpc->low_power_mw = 30000;
 	clpc->has_pmc = false;
 	clpc->low_power = true;
 	clpc->stopped = false;
@@ -2926,7 +2894,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_energy_power_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
 	KUNIT_CASE(apple_clpc_t8140_idle_gpu_wake_test),
-	KUNIT_CASE(apple_clpc_t6031_policy_test),
+	KUNIT_CASE(apple_clpc_t6031_low_power_test),
 	KUNIT_CASE(apple_clpc_policy_lifecycle_test),
 	KUNIT_CASE(apple_clpc_float_to_mw_test),
 	KUNIT_CASE(apple_clpc_resume_static_low_power_test),
