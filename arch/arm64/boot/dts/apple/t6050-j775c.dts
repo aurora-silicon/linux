@@ -1474,164 +1474,164 @@
 				status = "disabled";
 			};
 
-			power-controller@98 {
+			ps_atc0_common_dp_0: power-controller@98 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x98 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc0-common-dp-0";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@a0 {
+			ps_atc0_common_dp_1: power-controller@a0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xa0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc0-common-dp-1";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@a8 {
+			ps_atc0_common_dp_2: power-controller@a8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xa8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc0-common-dp-2";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@b0 {
+			ps_atc0_common_dp_3: power-controller@b0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xb0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc0-common-dp-3";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@b8 {
+			ps_atc1_common_dp_0: power-controller@b8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xb8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc1-common-dp-0";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@c0 {
+			ps_atc1_common_dp_1: power-controller@c0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xc0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc1-common-dp-1";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@c8 {
+			ps_atc1_common_dp_2: power-controller@c8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xc8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc1-common-dp-2";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@d0 {
+			ps_atc1_common_dp_3: power-controller@d0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xd0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc1-common-dp-3";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@d8 {
+			ps_atc2_common_dp_0: power-controller@d8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xd8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc2-common-dp-0";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@e0 {
+			ps_atc2_common_dp_1: power-controller@e0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xe0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc2-common-dp-1";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@e8 {
+			ps_atc2_common_dp_2: power-controller@e8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xe8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc2-common-dp-2";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@f0 {
+			ps_atc2_common_dp_3: power-controller@f0 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xf0 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc2-common-dp-3";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@f8 {
+			ps_atc3_common_dp_0: power-controller@f8 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0xf8 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc3-common-dp-0";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@100 {
+			ps_atc3_common_dp_1: power-controller@100 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x100 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc3-common-dp-1";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@108 {
+			ps_atc3_common_dp_2: power-controller@108 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x108 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc3-common-dp-2";
-				status = "disabled";
+				status = "okay";
 			};
 
-			power-controller@110 {
+			ps_atc3_common_dp_3: power-controller@110 {
 				compatible = "apple,t6050-pmgr-pwrstate" ,
 					"apple,t8103-pmgr-pwrstate" ;
 				reg = <0x110 0x04>;
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				label = "atc3-common-dp-3";
-				status = "disabled";
+				status = "okay";
 			};
 		};
 
@@ -1653,10 +1653,11 @@
 				0x83244000 0x00 0x4000>, <0x03 0x80000000 0x00 0x8000>, <0x03
 				0x80020000 0x00 0x4000>, <0x03 0x83250000 0x00 0x4000>, <0x03
 				0x83140000 0x00 0x4000>, <0x03 0x830c0000 0x00 0x10000>, <0x03
-				0x82a84000 0x00 0x4000>;
+				0x82a84000 0x00 0x4000>,
+				<0x02 0x80000068 0x00 0x10>;
 			reg-names = "core" , "usb2phy" , "usb2-digital" , "reset" , "fabric" ,
 				"axi2af" , "lioa" , "common-cfg" , "usb-control" , "firmware-data" ,
-				"pipehandler" ;
+				"pipehandler", "dp-clock-source";
 			#phy-cells = <0x01>;
 			#reset-cells = <0x01>;
 			apple,port-index = <0x02>;
@@ -1667,8 +1668,13 @@
 			power-domains = <&ps_atc2_usb_aon
 				&ps_atc2_common
 				&ps_atc2_phymxwrap
-				&ps_atc2_usb>;
-			power-domain-names = "usb-aon", "common", "wrapper", "usb";
+				&ps_atc2_usb
+				&ps_atc2_common_dp_0
+				&ps_atc2_common_dp_1
+				&ps_atc2_common_dp_2
+				&ps_atc2_common_dp_3>;
+			power-domain-names = "usb-aon", "common", "wrapper", "usb",
+				"dp0", "dp1", "dp2", "dp3";
 			status = "okay";
 			apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
 			apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
@@ -1913,10 +1919,11 @@
 				0xa3244000 0x00 0x4000>, <0x02 0xa0000000 0x00 0x8000>, <0x02
 				0xa0020000 0x00 0x4000>, <0x02 0xa3250000 0x00 0x4000>, <0x02
 				0xa3140000 0x00 0x4000>, <0x02 0xa30c0000 0x00 0x10000>, <0x02
-				0xa2a84000 0x00 0x4000>;
+				0xa2a84000 0x00 0x4000>,
+				<0x02 0x80000048 0x00 0x10>;
 			reg-names = "core" , "usb2phy" , "usb2-digital" , "reset" , "fabric" ,
 				"axi2af" , "lioa" , "common-cfg" , "usb-control" , "firmware-data" ,
-				"pipehandler" ;
+				"pipehandler", "dp-clock-source";
 			#phy-cells = <0x01>;
 			#reset-cells = <0x01>;
 			apple,port-index = <0x00>;
@@ -1927,8 +1934,13 @@
 			power-domains = <&ps_atc0_usb_aon
 				&ps_atc0_common
 				&ps_atc0_phymxwrap
-				&ps_atc0_usb>;
-			power-domain-names = "usb-aon", "common", "wrapper", "usb";
+				&ps_atc0_usb
+				&ps_atc0_common_dp_0
+				&ps_atc0_common_dp_1
+				&ps_atc0_common_dp_2
+				&ps_atc0_common_dp_3>;
+			power-domain-names = "usb-aon", "common", "wrapper", "usb",
+				"dp0", "dp1", "dp2", "dp3";
 			apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
 			apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 
@@ -1958,10 +1970,11 @@
 				0xab244000 0x00 0x4000>, <0x02 0xa8000000 0x00 0x8000>, <0x02
 				0xa8020000 0x00 0x4000>, <0x02 0xab250000 0x00 0x4000>, <0x02
 				0xab140000 0x00 0x4000>, <0x02 0xab0c0000 0x00 0x10000>, <0x02
-				0xaaa84000 0x00 0x4000>;
+				0xaaa84000 0x00 0x4000>,
+				<0x02 0x80000058 0x00 0x10>;
 			reg-names = "core" , "usb2phy" , "usb2-digital" , "reset" , "fabric" ,
 				"axi2af" , "lioa" , "common-cfg" , "usb-control" , "firmware-data" ,
-				"pipehandler" ;
+				"pipehandler", "dp-clock-source";
 			#phy-cells = <0x01>;
 			#reset-cells = <0x01>;
 			apple,port-index = <0x01>;
@@ -1972,8 +1985,13 @@
 			power-domains = <&ps_atc1_usb_aon
 				&ps_atc1_common
 				&ps_atc1_phymxwrap
-				&ps_atc1_usb>;
-			power-domain-names = "usb-aon", "common", "wrapper", "usb";
+				&ps_atc1_usb
+				&ps_atc1_common_dp_0
+				&ps_atc1_common_dp_1
+				&ps_atc1_common_dp_2
+				&ps_atc1_common_dp_3>;
+			power-domain-names = "usb-aon", "common", "wrapper", "usb",
+				"dp0", "dp1", "dp2", "dp3";
 			apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
 			apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 			status = "okay";
@@ -2130,8 +2148,13 @@
 			power-domains = <&ps_atc3_usb_aon
 				&ps_atc3_common
 				&ps_atc3_phymxwrap
-				&ps_atc3_usb>;
-			power-domain-names = "usb-aon", "common", "wrapper", "usb";
+				&ps_atc3_usb
+				&ps_atc3_common_dp_0
+				&ps_atc3_common_dp_1
+				&ps_atc3_common_dp_2
+				&ps_atc3_common_dp_3>;
+			power-domain-names = "usb-aon", "common", "wrapper", "usb",
+				"dp0", "dp1", "dp2", "dp3";
 			apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
 			apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 			status = "okay";
@@ -3270,6 +3293,9 @@
 			compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 			reg = <0x02 0xa324c000 0x00 0x4000>;
 			#mux-control-cells = <0x01>;
+			power-domains = <&ps_atc0_usb_aon
+				&ps_atc0_common>;
+			power-domain-names = "usb-aon", "common";
 			status = "okay";
 		};
 
@@ -3277,6 +3303,9 @@
 			compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 			reg = <0x02 0xab24c000 0x00 0x4000>;
 			#mux-control-cells = <0x01>;
+			power-domains = <&ps_atc1_usb_aon
+				&ps_atc1_common>;
+			power-domain-names = "usb-aon", "common";
 			status = "okay";
 		};
 
@@ -3284,6 +3313,9 @@
 			compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 			reg = <0x03 0x8b24c000 0x00 0x4000>;
 			#mux-control-cells = <0x01>;
+			power-domains = <&ps_atc3_usb_aon
+				&ps_atc3_common>;
+			power-domain-names = "usb-aon", "common";
 			status = "okay";
 		};
 
@@ -3617,6 +3649,9 @@
 				&ps_atc2_cio_auss
 				&ps_atc2_pcie>;
 			apple,pcie-tunnel = <&acio2_pcie_tunnel>;
+			interrupts = <0x00 0x00 0x683 0x04>, <0x00 0x00 0x684 0x04>,
+				<0x00 0x00 0x689 0x04>, <0x00 0x00 0x68a 0x04>;
+			interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
 			thunderbolt-switch;
 			status = "okay";
 			pinctrl-0 = <&acio2_lstx_pins>;
@@ -3728,6 +3763,9 @@
 				&ps_atc0_cio_auss
 				&ps_atc0_pcie>;
 			apple,pcie-tunnel = <&acio0_pcie_tunnel>;
+			interrupts = <0x00 0x00 0x643 0x04>, <0x00 0x00 0x644 0x04>,
+				<0x00 0x00 0x649 0x04>, <0x00 0x00 0x64a 0x04>;
+			interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
 			thunderbolt-switch;
 			status = "okay";
 			pinctrl-0 = <&acio0_lstx_pins>;
@@ -3839,6 +3877,9 @@
 				&ps_atc1_cio_auss
 				&ps_atc1_pcie>;
 			apple,pcie-tunnel = <&acio1_pcie_tunnel>;
+			interrupts = <0x00 0x00 0x663 0x04>, <0x00 0x00 0x664 0x04>,
+				<0x00 0x00 0x669 0x04>, <0x00 0x00 0x66a 0x04>;
+			interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
 			thunderbolt-switch;
 			status = "okay";
 			pinctrl-0 = <&acio1_lstx_pins>;
@@ -3950,6 +3991,9 @@
 				&ps_atc3_cio_auss
 				&ps_atc3_pcie>;
 			apple,pcie-tunnel = <&acio3_pcie_tunnel>;
+			interrupts = <0x00 0x00 0x6a3 0x04>, <0x00 0x00 0x6a4 0x04>,
+				<0x00 0x00 0x6a9 0x04>, <0x00 0x00 0x6aa 0x04>;
+			interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
 			thunderbolt-switch;
 			status = "okay";
 			pinctrl-0 = <&acio3_lstx_pins>;
