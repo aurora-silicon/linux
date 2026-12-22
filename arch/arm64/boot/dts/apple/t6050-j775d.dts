@@ -440,6 +440,22 @@
 
 /* Rear USB-C port 4 (HPM3, "back-left"): ATC3, and its USB4/Thunderbolt router */
 &atc3_phy {
+	/* t6050-die0.dtsi's windows, and the DP IN pixel clock sources for the USB4 tunnels */
+	reg = <0x3 0x8b000000 0x0 0x2c000>,
+	      <0x3 0x8aa90000 0x0 0x4000>,
+	      <0x3 0x8a800000 0x0 0x4000>,
+	      <0x3 0x8b200000 0x0 0x4000>,
+	      <0x3 0x8b244000 0x0 0x4000>,
+	      <0x3 0x88000000 0x0 0x8000>,
+	      <0x3 0x88020000 0x0 0x4000>,
+	      <0x3 0x8b250000 0x0 0x4000>,
+	      <0x3 0x8b140000 0x0 0x4000>,
+	      <0x3 0x8b0c0000 0x0 0x10000>,
+	      <0x3 0x8aa84000 0x0 0x4000>,
+	      <0x2 0x80000078 0x0 0x10>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
+		    "dp-clock-source";
 	power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>, <&ps_atc3_phymxwrap>,
 			<&ps_atc3_usb>, <&ps_atc3_common_dp_0>, <&ps_atc3_common_dp_1>,
 			<&ps_atc3_common_dp_2>, <&ps_atc3_common_dp_3>;
