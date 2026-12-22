@@ -14,6 +14,7 @@
 #include "t6050-atc2-usb4.dtsi"
 #include "t6050-studio-audio.dtsi"
 #include "t6050-j775d-front.dtsi"
+#include "t6050-j775d-front-display.dtsi"
 
 / {
 	compatible = "apple,j775d", "apple,t6050", "apple,arm-platform";
