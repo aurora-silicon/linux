@@ -11283,6 +11283,9 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Whether the kick gate is closed because the device goes to sleep.
+    pub(crate) fn sleep_paused(&self) -> bool { self.sleep_paused.load(Ordering::Acquire) }
+
     fn classic_recovery_phase(&self) -> u32 {
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() || !self.spec.is_classic() { return 0; }

@@ -6281,11 +6281,11 @@ pub(crate) const NO_QID: u32 = u32::MAX;
 pub(crate) enum ParkStep {
     /// Check out again at once.
     Retry,
-    /// Give up: the failure is not slot exhaustion.
+    /// Give up: the failure is not slot exhaustion, or the device goes to sleep.
     Fail,
     /// Park an idle queue of another client, then check out again.
     Park,
-    /// Wait for the park turn or an idle queue, then check out again.
+    /// Wait for the park turn, an idle queue or the end of a GPU restart, then check out again.
     Wait,
 }
 
@@ -6294,10 +6294,20 @@ pub(crate) enum ParkStep {
 /// close, another park, a peer giving one back): check out again. Only `not_full` such failures
 /// in a row while holding the turn, so that no other parking client took the slot, are not
 /// slot exhaustion; without the turn they wait, and a full pool starts the count again.
-pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> ParkStep {
+///
+/// Parking asks the firmware to release a graph's free list. That cannot be done while the
+/// device goes to `sleep`, and has to wait while the GPU `restarts`, which ends by itself.
+pub(crate) fn park_retry_step(
+    full: bool, turn: bool, sleep: bool, restarts: bool, not_full: &mut u32,
+) -> ParkStep {
     if full {
         *not_full = 0;
-        return if turn { ParkStep::Park } else { ParkStep::Wait };
+        return match (turn, sleep, restarts) {
+            (false, _, _) => ParkStep::Wait,
+            (true, true, _) => ParkStep::Fail,
+            (true, false, true) => ParkStep::Wait,
+            (true, false, false) => ParkStep::Park,
+        };
     }
     if !turn { return ParkStep::Wait; }
     *not_full += 1;
@@ -14416,7 +14426,11 @@ impl Queue {
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
-            let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
+            let step = park_retry_step(
+                full(), turn.is_some(), self.fw.sleep_paused(), self.fw.is_classic_recovering(),
+                &mut not_full,
+            );
+            let parked = match step {
                 ParkStep::Retry => continue,
                 ParkStep::Fail => return Err(e),
                 ParkStep::Wait => false,
@@ -14427,9 +14441,10 @@ impl Queue {
                         self.reclaim_render_siblings();
                         if !full() { continue; }
                     }
-                    /* Parking releases a graph: a firmware request, never while it sleeps. */
-                    let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* Closed since the step was chosen: the next step looks again. */
+                    self.fw.try_enter_kick_gate().is_some_and(|_gate| {
+                        park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    })
                 }
             };
             if !parked {
@@ -15664,21 +15679,33 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_park_retry_step() {
+        let step = |full, turn, n: &mut u32| park_retry_step(full, turn, false, false, n);
         let mut n = 0;
         /* Slots full: park under the turn, wait without it. */
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        assert_eq!(park_retry_step(true, false, &mut n), ParkStep::Wait);
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        assert_eq!(step(true, false, &mut n), ParkStep::Wait);
         /* Transient frees seen without the turn never fail, however many. */
-        for _ in 0..16 { assert_eq!(park_retry_step(false, false, &mut n), ParkStep::Wait); }
+        for _ in 0..16 { assert_eq!(step(false, false, &mut n), ParkStep::Wait); }
         assert_eq!(n, 0);
         /* Under the turn: three retries, then not slot exhaustion. */
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Fail);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(false, true, &mut n), ParkStep::Fail);
         /* A full pool in between starts the count again. */
         n = 0;
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_park_waits_out_a_restart() {
+        let mut n = 0;
+        /* Another client's GPU restart: wait for its end, as for an idle queue. */
+        assert_eq!(park_retry_step(true, true, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, false, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, true, false, false, &mut n), ParkStep::Park);
+        /* Going to sleep: give up at once, also while a restart runs. */
+        assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
+        assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
     }
     #[test]
     fn test_render_sibling_pinned() {
