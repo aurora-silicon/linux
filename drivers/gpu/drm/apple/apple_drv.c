@@ -455,6 +455,8 @@ static void apple_drm_notch_leave(struct drm_device *drm, struct drm_file *file)
 	struct drm_connector_list_iter iter;
 	struct drm_connector *conn;
 
+	/* notch_policy can lag behind: the tail of a nonblocking commit sets it. */
+	drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
 	drm_connector_list_iter_begin(drm, &iter);
 	drm_for_each_connector_iter(conn, &iter) {
 		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
@@ -462,11 +464,12 @@ static void apple_drm_notch_leave(struct drm_device *drm, struct drm_file *file)
 
 		if (!dcp)
 			continue;
-		notch = READ_ONCE(dcp->notch_policy);
+		notch = to_apple_connector_state(conn->state)->notch;
 		file->driver_priv = notch != READ_ONCE(dcp->notch_default) ?
 				    xa_mk_value(notch) : NULL;
 	}
 	drm_connector_list_iter_end(&iter);
+	drm_modeset_unlock(&drm->mode_config.connection_mutex);
 }
 
 static void apple_drm_master_set(struct drm_device *drm, struct drm_file *file,

@@ -128,6 +128,24 @@ static void notch_choice_kept_over_vt_switch(struct kunit *test)
 	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "other session again");
 }
 
+/* A client can drop master before the tail of its last commit has run. */
+static void notch_choice_kept_before_commit_tail(struct kunit *test)
+{
+	struct notch_client_test *t = notch_client_test_new(test);
+
+	notch_client_test_set(t, &t->a, true);
+	/* What a nonblocking commit leaves until then: the new state, the old policy. */
+	to_apple_connector_state(t->conn->state)->notch = DCP_NOTCH_SHOWN;
+	notch_client_test_drop(t, &t->a);
+	t->dcp.notch_policy = DCP_NOTCH_SHOWN;
+
+	notch_client_test_set(t, &t->b, true);
+	notch_client_test_expect(test, t, DCP_NOTCH_HIDDEN, "other session");
+	notch_client_test_drop(t, &t->b);
+	notch_client_test_set(t, &t->a, false);
+	notch_client_test_expect(test, t, DCP_NOTCH_SHOWN, "back from the other session");
+}
+
 /* A sysfs write is the user's choice, not a client's: it stays, either way. */
 static void notch_sysfs_choice_outlives_client(struct kunit *test)
 {
@@ -157,6 +175,7 @@ static void notch_sysfs_choice_outlives_client(struct kunit *test)
 static struct kunit_case notch_client_test_cases[] = {
 	KUNIT_CASE(notch_choice_ends_with_client),
 	KUNIT_CASE(notch_choice_kept_over_vt_switch),
+	KUNIT_CASE(notch_choice_kept_before_commit_tail),
 	KUNIT_CASE(notch_sysfs_choice_outlives_client),
 	{}
 };
