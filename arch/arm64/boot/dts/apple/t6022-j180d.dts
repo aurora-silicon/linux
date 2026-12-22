@@ -9,6 +9,9 @@
 
 /dts-v1/;
 
+/* Eight Type-C ports: ATC2 and ATC3 are connected on die 1 as well */
+#define APPLE_T6022_DIE1_ATC23
+
 #include "t6022.dtsi"
 #include "t6022-jxxxd.dtsi"
 #include "t6022-pcie-ge.dtsi"
