@@ -687,6 +687,13 @@ struct apple_dcp_hw_data {
 	 */
 	bool linear_scanout_only;
 	/*
+	 * The firmware takes exactly one surface per swap, unscaled and
+	 * covering the whole frame, and refuses the swap otherwise: it cannot
+	 * blend a cursor or overlay on top. Expose surface 0 only, see
+	 * dcp_limit_iomfb_surfaces().
+	 */
+	bool single_full_frame;
+	/*
 	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
 	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
@@ -2780,6 +2787,18 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 }
 
 /*
+ * Whatever surfaces the device tree lists, a pipe whose firmware cannot blend
+ * gets its primary plane only. Compositors then draw the cursor themselves.
+ */
+static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
+{
+	if (!dcp->hw.single_full_frame)
+		return;
+	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
+	set_bit(0, dcp->iomfb_surfaces);
+}
+
+/*
  * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
  * scanout planes. Non-H17P profiles support Interchange across multi-surface
  * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
@@ -2882,11 +2901,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
  * rectangles on the swap path. The H17P external method profile, M4, ext26,
- * v14_7, v26_6 and iBoot require 1:1 scanout.
+ * v14_7, v26_6, iBoot and pipes marked single_full_frame require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp) ||
+	    dcp->hw.single_full_frame)
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
