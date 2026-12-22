@@ -94,6 +94,8 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
+ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
+ *	so an absent apple,cpu-memory-floor property is expected
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
 	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
+	bool clpc_memory_floor;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 };
@@ -2521,6 +2524,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
 	.dvfs_count = 16,
 	.fast_die = PMP_FLOOR_READ(0x1c1),
 	.fast_die_lanes = 2,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2539,6 +2543,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.fast_die_lanes = 3,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2561,6 +2566,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2579,6 +2585,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
