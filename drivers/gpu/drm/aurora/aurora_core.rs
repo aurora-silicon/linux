@@ -14381,18 +14381,36 @@ mod tests {
     fn test_tier3_comp_queue_selection() {
         // Sticky queue affinity preserves strict per-queue FIFO ordering while in flight.
         eqs!(
-            v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0]) => 2,
-            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0]) => v27_2_rt::COMP_QUEUES - 1
+            v27_2_rt::tier3_pick_comp_queue(1, Some(2), &[0, 0, 4, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(7, Some(99), &[0, 0, 0, 0], false) =>
+                v27_2_rt::COMP_QUEUES - 1
         );
         // Idle queue 0 is always picked first for single-queue locality.
-        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0]) => 0);
+        eqs!(v27_2_rt::tier3_pick_comp_queue(5, None, &[0, 0, 0, 0], false) => 0);
         // When queue 0 is busy, concurrent queues spread to the least-loaded queue in 1..4.
         eqs!(
-            v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0]) => 1,
-            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0]) => 2,
-            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0]) => 3,
-            v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2]) => 2
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[1, 0, 0, 0], false) => 1,
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[1, 0, 0, 0], false) => 2,
+            v27_2_rt::tier3_pick_comp_queue(2, None, &[1, 0, 0, 0], false) => 3,
+            v27_2_rt::tier3_pick_comp_queue(0, None, &[2, 3, 1, 2], false) => 2
         );
+        // M1 Pro uses queue 0 whatever is in flight.
+        eqs!(
+            v27_2_rt::tier3_pick_comp_queue(1, None, &[9, 0, 0, 0], true) => 0,
+            v27_2_rt::tier3_pick_comp_queue(1, Some(3), &[0, 0, 0, 1], true) => 0
+        );
+        for (id, single) in [
+            (0x8103u32, false),
+            (0x6000, true),
+            (0x6001, false),
+            (0x6002, false),
+            (0x8112, false),
+            (0x6020, false),
+            (0x6021, false),
+            (0x6022, false),
+        ] {
+            assert_eq!(ok!(v27_2_root::lookup_v27_2_soc(id)).single_compute_queue(), single);
+        }
     }
 
     #[test]
