@@ -32,8 +32,11 @@ struct apple_crtc {
 		unsigned int index;
 	} base;
 };
+enum { DCP_PEER_NONE, DCP_PEER_SHARED, DCP_PEER_SECONDARY };
 struct apple_dcp {
 	struct dcp_fabric_pipeline fabric;
+	struct { int v27_peer_role; } hw;
+	struct apple_dcp *peer_owner;
 	struct apple_crtc *crtc;
 	bool tb_retiring, external, clamshell, clamshell_free;
 	void *fixed_phy, *active_typec_route;
@@ -218,6 +221,18 @@ int main(void)
 	ext_failed = true;
 	dcp_fabric_snapshot_port(&port, false);
 	assert(!dcp.fabric.services_ready);
+	/* Lent to another display's pair, as opposed to a helper of its own. */
+	assert(!dcp.fabric.lent);
+	dcp.peer_owner = &dcp;
+	for (int role = DCP_PEER_NONE; role <= DCP_PEER_SECONDARY; role++) {
+		dcp.hw.v27_peer_role = role;
+		dcp_fabric_snapshot_port(&port, false);
+		assert(dcp.fabric.lent == (role == DCP_PEER_SHARED));
+	}
+	dcp.peer_owner = NULL;
+	dcp.hw.v27_peer_role = DCP_PEER_SHARED;
+	dcp_fabric_snapshot_port(&port, false);
+	assert(!dcp.fabric.lent);
 	ext_failed = false;
 	/* The snapshot carries every owner slot, DP IN 2 and 3's own included. */
 	for (unsigned int slot = 0; slot < DCP_FABRIC_DPIN_MAX; slot++) {
