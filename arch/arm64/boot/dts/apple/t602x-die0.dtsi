@@ -799,6 +799,12 @@
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
 		reg = <0x3 0x94ac0000 0x0 0x4000>;
 		#iommu-cells = <1>;
+		/*
+		 * The SEP takes 32-bit addresses; its DART translates them at
+		 * 1 TiB. A boot loader that attaches to the SEP reads this too.
+		 */
+		apple,dma-range = /bits/ 64 <0x4000 0xffff0000>;
+		apple,dma-offset = /bits/ 64 <0x10000000000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 582 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
