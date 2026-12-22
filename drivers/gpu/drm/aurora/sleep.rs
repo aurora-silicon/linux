@@ -537,6 +537,12 @@ impl StageAController {
         self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
     }
 
+    /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
+    /// `can_stop` is its `allow_auto_live`.
+    pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
+        self.allows_open() && !can_stop
+    }
+
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
     /// firmware-driven sleep, allow live clients/VMs once active work has drained.
     pub(crate) fn begin_prepare_live(
