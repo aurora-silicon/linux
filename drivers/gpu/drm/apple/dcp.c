@@ -14956,6 +14956,8 @@ static void dcp_s2r_forget_crash(struct apple_dcp *dcp)
 	if (!READ_ONCE(dcp->crashed))
 		return;
 	iomfb_reset_transport(dcp);
+	/* The connector was reported disconnected: dcp_s2r_restart_done() reports it back. */
+	dcp->crash_restarted = true;
 	WRITE_ONCE(dcp->crashed, false);
 }
 
@@ -15388,7 +15390,8 @@ static int dcp_s2r_refused_domains_off(struct apple_dcp *dcp)
 VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 {
 	bool ext = dcp_s2r_ext_capable(dcp);
-	bool was_crashed = READ_ONCE(dcp->crashed);
+	/* A restart that worked has cleared crashed by now (dcp_s2r_forget_crash()). */
+	bool was_crashed = READ_ONCE(dcp->crashed) || dcp->crash_restarted;
 
 	dcp_s2r_put_darts(dcp);
 	/* An attached display's crossbar output; its link reconnects from the Type-C work. */
@@ -15402,6 +15405,7 @@ VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	}
 	/* Back from a full restart, even after a failed start had marked it crashed. */
 	WRITE_ONCE(dcp->crashed, false);
+	dcp->crash_restarted = false;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	iomfb_pause_presentation(dcp, false);
 	if (was_crashed) {

@@ -1182,6 +1182,8 @@ struct apple_dcp {
 
 	/* DCP has crashed */
 	bool crashed;
+	/* A sleep's restart cleared @crashed; dcp_s2r_restart_done() has yet to report it. */
+	bool crash_restarted;
 	/* Native26 control/property epochs, serialized by the IOMFB owner. */
 	struct completion ext26_link_ready;
 	bool ext26_services_open;
