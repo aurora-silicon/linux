@@ -10667,14 +10667,14 @@ static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (READ_ONCE(dart->port_reset_held)) {
-		dev_err(dev, "refusing suspend: PCIe port still held in reset after failed restore\n");
-		return -EBUSY;
-	}
 	if (READ_ONCE(dart->sleep_passthrough_failed) &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
 		return -EIO;
+	}
+	if (READ_ONCE(dart->port_reset_held)) {
+		dev_err(dev, "refusing suspend: PCIe port still held in reset after failed restore\n");
+		return -EBUSY;
 	}
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
