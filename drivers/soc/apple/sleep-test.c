@@ -1309,6 +1309,50 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
 }
 
+/* The M4 Pro arms its own mask: its names have to follow it, or no wake is ever the SMC's alone. */
+static void apple_sleep_test_t6040_wake_sources(struct kunit *test)
+{
+	static const struct {
+		u32 ids[2];
+		unsigned int count;
+		bool smc, lid;
+	} wakes[] = {
+		{ { 101 }, 1, true, true },		/* SMC.CPUWakeupAP */
+		{ { 101, 106 }, 2, true, true },	/* and SMC.OutboxNotEmpty */
+		{ { 55 }, 1, false, false },		/* NUB.SPMI0Sw3IRQ: the PMU's alarm */
+		{ { 106, 55 }, 2, false, false },
+		{ { 106, 130 }, 2, false, false },	/* and ATC0.PMGRUSBWakeup */
+		{ { 106, 155 }, 2, false, true },	/* and MTP.DOCK.CHANNELS.AP0.IRQ */
+		{ { 0 }, 1, false, false },		/* a masked source */
+		{ {}, 0, false, false },
+	};
+	struct apple_sleep *s;
+	u32 armed[AOP_WAKE_WORDS] = {};
+	unsigned int i, j;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6040_sleep_soc;
+	KUNIT_ASSERT_EQ(test, s->soc->wake_words, (unsigned int)AOP_WAKE_WORDS);
+	for (i = 0; i < s->soc->nwake_names; i++)
+		armed[s->soc->wake_names[i].id / 32] |= BIT(s->soc->wake_names[i].id % 32);
+	for (i = 0; i < AOP_WAKE_WORDS; i++) {
+		u32 valid = i == AOP_WAKE_WORDS - 1 ? s->soc->wake_last_word : U32_MAX;
+
+		s->wake_armed[i] = ~t6040_wake_mask[i];
+		KUNIT_EXPECT_EQ_MSG(test, armed[i], s->wake_armed[i] & valid, "word %u", i);
+	}
+	for (i = 0; i < ARRAY_SIZE(wakes); i++) {
+		memset(s->wake_status, 0, sizeof(s->wake_status));
+		for (j = 0; j < wakes[i].count; j++)
+			s->wake_status[wakes[i].ids[j] / 32] |= BIT(wakes[i].ids[j] % 32);
+		KUNIT_EXPECT_EQ_MSG(test, apple_sleep_smc_woke_alone(s), wakes[i].smc,
+				    "wake %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, apple_sleep_smc_lid_wake_alone(s), wakes[i].lid,
+				    "wake %u", i);
+	}
+}
+
 static void apple_sleep_test_lid_closed_mtp_dock_dark_wake(struct kunit *test)
 {
 	struct apple_sleep_test_ext_wake_saved *saved;
@@ -3691,6 +3735,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_t6040_wake_sources),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
