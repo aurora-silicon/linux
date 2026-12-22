@@ -13,9 +13,8 @@
 # for the same commit stop at the plan job, because a second build has another
 # signing key and would not match the pins. The build signs the modules with a
 # key it deletes, boots the kernel under QEMU, loads every module, and attests
-# the payload. Beside that test, the repackage jobs build every distribution's
-# unsigned package from the same archive. Pull requests that touch this machinery
-# build <version>-aurora0 without publishing.
+# the payload. Pull requests that touch this machinery build <version>-aurora0
+# without publishing.
 
 name: kernel-dist
 
@@ -61,7 +60,6 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
       revision: ${{ steps.plan.outputs.revision }}
-      distros: ${{ steps.plan.outputs.distros }}
     steps:
       - id: plan
         env:
@@ -93,9 +91,6 @@ jobs:
             revision=$(( ${last:-0} + 1 ))
           fi
           printf 'sha=%s\nbuild=%s\npublish=%s\nrevision=%s\n' "$SHA" "$build" "$publish" "$revision" | tee -a "$GITHUB_OUTPUT"
-          # A commit from before the repackage jobs has no list.
-          distros=$(gh api "repos/$GH_REPO/contents/.github/kernel-dist/distros.json?ref=$SHA" -H 'Accept: application/vnd.github.raw') || distros='[]'
-          echo "distros=$(jq -c . <<<"$distros")" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -272,68 +267,6 @@ jobs:
             smoke/smoke-summary.json
             smoke/smoke-results.tsv
           retention-days: 14
-
-  # Every distribution's package from this one build, beside the boot test.
-  # The packages are unsigned and nothing here can publish them: a distribution
-  # signs and publishes in its own repository. A failure doesn't stop the
-  # payload, because the cause can be in the packaging.
-  repackage:
-    name: repackage (${{ matrix.distro.name }})
-    needs: [plan, build]
-    if: needs.plan.outputs.distros != '[]'
-    runs-on: >-
-      ${{ github.repository == 'aurora-silicon/linux' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
-          (matrix.distro.arch == 'arm64' && 'namespace-profile-linux-arm64-8x16' ||
-           'namespace-profile-linux-amd64-build') ||
-          (matrix.distro.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        distro: ${{ fromJSON(needs.plan.outputs.distros) }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-          sparse-checkout: .github/kernel-dist
-          path: linux
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ matrix.distro.repository }}
-          ref: ${{ matrix.distro.ref }}
-          # Debian and Ubuntu date the changelog from the recipe's last commit.
-          fetch-depth: ${{ matrix.distro.arch == 'amd64' && '0' || '1' }}
-          persist-credentials: false
-          path: distro
-      - uses: actions/download-artifact@v4
-        with:
-          name: kernel-dist-${{ needs.plan.outputs.sha }}
-          path: dist
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
-        if: matrix.distro.name == 'nixos'
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            extra-substituters = https://pkgs.aurorasilicon.org/nixos-aurora/cache
-            extra-trusted-public-keys = aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14=
-      - name: Build the package
-        env:
-          DISTRO: ${{ matrix.distro.name }}
-          SHA: ${{ needs.plan.outputs.sha }}
-        run: |
-          set -euo pipefail
-          krel=$(cat dist/kernel.release)
-          linux/.github/kernel-dist/repackage.sh "$DISTRO" distro "dist/kernel-dist-$krel.tar.xz" "$SHA" "$krel" packages
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kernel-dist-${{ matrix.distro.name }}-${{ needs.plan.outputs.sha }}
-          path: packages/
-          retention-days: 7
-          compression-level: 0
 
   publish:
     needs: [plan, build, smoke]

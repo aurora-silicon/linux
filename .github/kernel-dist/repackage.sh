@@ -56,15 +56,23 @@ debian | ubuntu)
 	cp out/packages/*.deb "$out/"
 	;;
 arch)
-	"${run[@]}" --privileged registry.fedoraproject.org/fedora:44 bash -euo pipefail -c '
-		dnf install -y -q python3 gnupg2 tar gzip util-linux coreutils
+	# This container only unpacks and enters the Arch Linux ARM root. The
+	# distribution uses Fedora's image here, whose mirrors can take minutes.
+	"${run[@]}" --privileged ubuntu:26.04 bash -euo pipefail -c '
+		apt-get update -qq
+		DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+			ca-certificates gnupg libarchive-tools python3 >/dev/null
 		bash scripts/ci-build-package linux-aurora
 	'
 	cp out/packages/*.pkg.tar.* "$out/"
 	;;
 fedora)
 	"${run[@]}" -e AURORA_FEDORA_RELEASE=45 registry.fedoraproject.org/fedora:45 bash -euo pipefail -c '
-		dnf install -y -q rpm-build dnf5-plugins python3 git tar gzip coreutils findutils
+		# Leave a mirror that stays below 3 MB/s for 10 seconds. One such mirror
+		# made this step take more than 8 minutes.
+		mkdir -p /etc/dnf/libdnf5.conf.d
+		printf "[main]\nminrate=3M\ntimeout=10\nmax_parallel_downloads=20\n" > /etc/dnf/libdnf5.conf.d/90-mirrors.conf
+		dnf install -y rpm-build dnf5-plugins python3 git tar gzip coreutils findutils
 		AURORA_INSTALL_BUILDDEPS=1 AURORA_BUILD_JOBS="$(nproc)" bash scripts/build-rpm kernel-aurora
 	'
 	cp out/rpms/*.rpm "$out/"
