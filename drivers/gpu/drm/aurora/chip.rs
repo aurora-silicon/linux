@@ -1827,6 +1827,12 @@ impl ChipSpec {
         self.sched_tier == TIER_HAL300
     }
 
+    /// Whether the driver lowers the firmware's performance effort for work nobody waits for.
+    #[inline]
+    pub(crate) const fn has_demand_effort(&self) -> bool {
+        self.is_m5_family()
+    }
+
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
     #[inline]
     pub(crate) const fn is_g17p_silicon(&self) -> bool {
