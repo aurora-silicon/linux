@@ -3924,7 +3924,7 @@ bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
 		return false;
 
 	guard(mutex)(&tphy->lock);
-	return t6040_can_sleep_in_place(tphy);
+	return __t6040_can_sleep_in_place(tphy, true);
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
 
@@ -3954,6 +3954,10 @@ int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_sleep_prepare);
 
+/*
+ * -EBUSY with nothing touched. sleep_ret stays as it is then: the controller
+ * was not taken into reset, and its resume goes on with the core it left.
+ */
 static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 {
 	bool usb3;
