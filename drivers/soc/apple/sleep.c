@@ -13177,6 +13177,8 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8152-sleep", .data = &t8152_sleep_soc },
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
+	{ .compatible = "apple,t6050-max-sleep", .data = &t6050_j716c_sleep_soc },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },
