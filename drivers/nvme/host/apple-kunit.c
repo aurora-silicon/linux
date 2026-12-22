@@ -1931,6 +1931,64 @@ static void apple_nvme_test_remove_ioq_no_tag(struct kunit *test)
 	flush_work(&r->work);
 }
 
+static void apple_nvme_test_t6041_axi2af_gating(struct kunit *test)
+{
+	u32 *regs;
+	void __iomem *base;
+
+	KUNIT_EXPECT_NE(test, apple_nvme_t6041_hw.quirks & NVME_QUIRK_NO_APST,
+			0UL);
+	KUNIT_EXPECT_NE(test, apple_nvme_t6040_hw.quirks & NVME_QUIRK_NO_APST,
+			0UL);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_t6041_hw.arm_axi2af_on_probe);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_t6040_hw.arm_axi2af_on_probe);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_t6050_hw.arm_axi2af_on_probe);
+
+	/* Non-T6041 machines (e.g. T6040 sharing apple,t6041-nvme-ans2) stay on T6040. */
+	if (of_machine_is_compatible("apple,t6041"))
+		KUNIT_EXPECT_PTR_EQ(test,
+				    apple_nvme_resolve_hw(&apple_nvme_t6041_hw),
+				    &apple_nvme_t6041_hw);
+	else
+		KUNIT_EXPECT_PTR_EQ(test,
+				    apple_nvme_resolve_hw(&apple_nvme_t6041_hw),
+				    &apple_nvme_t6040_hw);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_resolve_hw(&apple_nvme_t6040_hw),
+			    &apple_nvme_t6040_hw);
+	KUNIT_EXPECT_PTR_EQ(test, apple_nvme_resolve_hw(&apple_nvme_t6050_hw),
+			    &apple_nvme_t6050_hw);
+
+	regs = kunit_kcalloc(test, APPLE_NVME_AXI2AF_MIN_SIZE / sizeof(u32),
+			     sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	base = (__force void __iomem *)regs;
+
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nvme_arm_axi2af_gating(NULL,
+							APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nvme_arm_axi2af_gating(base,
+							APPLE_NVME_AXI2AF_MIN_SIZE - 4));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0U);
+
+	/* Arm bit 0 while preserving existing upper bits. */
+	regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)] = 0xa5a50000;
+	regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)] = 0x5a5a0002;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nvme_arm_axi2af_gating(base,
+						       APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0xa5a50001U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0x5a5a0003U);
+
+	/* Repeated call is idempotent. */
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nvme_arm_axi2af_gating(base,
+						       APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0xa5a50001U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0x5a5a0003U);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -1961,6 +2019,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
 	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
 	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
+	KUNIT_CASE(apple_nvme_test_t6041_axi2af_gating),
 	{}
 };
 

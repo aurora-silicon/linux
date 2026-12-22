@@ -146,6 +146,12 @@ struct apple_nvme_hw {
 	unsigned int poweroff_budget_ms;
 	/* A reset with the controller enabled wedges ANS: disable it at a panic. */
 	bool panic_quiesce;
+	/*
+	 * Arm AXI2AF idle fabric gating (+0x4/+0x8 bit 0) at probe so
+	 * hardware auto-PM on ps_ans can clock-gate on cold boot before the
+	 * first deep sleep.
+	 */
+	bool arm_axi2af_on_probe;
 	u32 max_queue_depth;
 	unsigned long quirks;
 };
@@ -219,6 +225,8 @@ struct apple_nvme {
 	void __iomem *mmio_coproc;
 	void __iomem *mmio_nvme;
 	void __iomem *mmio_nvmmu;
+	void __iomem *mmio_axi2af;
+	resource_size_t mmio_axi2af_size;
 	const struct apple_nvme_hw *hw;
 
 	struct device **pd_dev;

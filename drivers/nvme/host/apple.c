@@ -89,6 +89,10 @@
 #define APPLE_ANS_SECURE_QREG_SHIFT	 0x4000
 #define APPLE_ANS_SECURE_LINEAR_SQ_CTRL	 0x2813c
 
+#define APPLE_NVME_AXI2AF_EN0		0x04
+#define APPLE_NVME_AXI2AF_EN1		0x08
+#define   APPLE_NVME_AXI2AF_EN_BIT	BIT(0)
+#define APPLE_NVME_AXI2AF_MIN_SIZE	(APPLE_NVME_AXI2AF_EN1 + sizeof(u32))
 /*
  * This controller is a bit weird in the way command tags works: Both the
  * admin and the IO queue share the same tag space. Additionally, tags
@@ -182,6 +186,9 @@ struct apple_nvme_iod {
 	bool tcb_stale;
 	unsigned int tcb_stale_stops;
 };
+
+static const struct apple_nvme_hw apple_nvme_t6040_hw;
+static const struct apple_nvme_hw apple_nvme_t6041_hw;
 
 /*
  * Controllers that failed to stop. Unknown DMA ownership survives driver
@@ -3592,6 +3599,42 @@ static void apple_nvme_flush_work(struct work_struct *work)
 	}
 }
 
+/*
+ * T6040 shares the "apple,t6041-nvme-ans2" compatible in t604x.dtsi. Keep
+ * T6040 on apple_nvme_t6040_hw (leaving AXI2AF untouched) unless the machine
+ * is explicitly T6041.
+ */
+static const struct apple_nvme_hw *
+apple_nvme_resolve_hw(const struct apple_nvme_hw *hw)
+{
+	if (hw == &apple_nvme_t6041_hw &&
+	    !of_machine_is_compatible("apple,t6041"))
+		return &apple_nvme_t6040_hw;
+
+	return hw;
+}
+
+static bool apple_nvme_arm_axi2af_gating(void __iomem *axi2af,
+					 resource_size_t size)
+{
+	u32 v0, v1;
+
+	if (!axi2af || size < APPLE_NVME_AXI2AF_MIN_SIZE)
+		return false;
+
+	v0 = readl(axi2af + APPLE_NVME_AXI2AF_EN0);
+	if (!(v0 & APPLE_NVME_AXI2AF_EN_BIT))
+		writel(v0 | APPLE_NVME_AXI2AF_EN_BIT,
+		       axi2af + APPLE_NVME_AXI2AF_EN0);
+
+	v1 = readl(axi2af + APPLE_NVME_AXI2AF_EN1);
+	if (!(v1 & APPLE_NVME_AXI2AF_EN_BIT))
+		writel(v1 | APPLE_NVME_AXI2AF_EN_BIT,
+		       axi2af + APPLE_NVME_AXI2AF_EN1);
+
+	return true;
+}
+
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3633,7 +3676,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	/* Its resume waits on the coprocessor (0.2 to 0.9 s after a real sleep): not in the others' way. */
 	device_enable_async_suspend(&pdev->dev);
 
-	anv->hw = of_device_get_match_data(&pdev->dev);
+	anv->hw = apple_nvme_resolve_hw(of_device_get_match_data(&pdev->dev));
 	if (!anv->hw)
 		return ERR_PTR(-ENODEV);
 
@@ -3809,6 +3852,21 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apple_nvme_free_rtkit, anv);
 	if (ret)
 		goto out_detach_genpd;
+
+	if (anv->hw->arm_axi2af_on_probe) {
+		struct resource *axi_res;
+
+		axi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						       "axi2af");
+		if (axi_res) {
+			anv->mmio_axi2af = devm_ioremap_resource(dev, axi_res);
+			if (IS_ERR(anv->mmio_axi2af)) {
+				ret = PTR_ERR(anv->mmio_axi2af);
+				goto out_detach_genpd;
+			}
+			anv->mmio_axi2af_size = resource_size(axi_res);
+		}
+	}
 
 	if (anv->hw->has_lsq_nvmmu) {
 		ret = devm_blk_crypto_profile_init(dev, &anv->crypto_profile, 0);
@@ -4001,6 +4059,10 @@ static int apple_nvme_probe(struct platform_device *pdev)
 		}
 		apple_rtkit_set_warm_epmap_mask(anv->rtk, anv->hw->sleep_epmap_last_mask);
 	}
+
+	if (anv->hw->arm_axi2af_on_probe && anv->mmio_axi2af)
+		apple_nvme_arm_axi2af_gating(anv->mmio_axi2af,
+					     anv->mmio_axi2af_size);
 
 	apple_nvme_set_reset_ready(anv, true);
 	nvme_reset_ctrl(&anv->ctrl);
@@ -4777,6 +4839,25 @@ static const struct apple_nvme_hw apple_nvme_t6040_hw = {
 };
 
 /*
+ * T6041 (M4 Max) with the 26.x ANS firmware: same split NVMMU layout and
+ * quirks as T6040, with cold-boot AXI2AF idle fabric gating armed at probe.
+ */
+static const struct apple_nvme_hw apple_nvme_t6041_hw = {
+	.has_lsq_nvmmu = true,
+	.has_separate_nvmmu = true,
+	.needs_ioq_registers = true,
+	.lsq_in_nvmmu = true,
+	.max_queue_depth = 64,
+	/* ANS takes part in a firmware sleep, whole endpoint map echoed. */
+	.sleep_traced = true,
+	.sleep_flush_max_nsid = 1,
+	.sleep_shn = NVME_CC_SHN_MASK,
+	.panic_quiesce = true,
+	.arm_axi2af_on_probe = true,
+	.quirks = NVME_QUIRK_NO_APST,
+};
+
+/*
  * T6050 (M5 family, including J714s M5 Pro) ANS on bare metal: T6040's split layout (a 64 KiB "nvme"
  * block, a separate NVMMU, linear submission queues), 64 queue entries. Like
  * every post-M4 ANS without cold_reset it is never reset through PMGR, so no
@@ -4818,7 +4899,7 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t6030-nvme-ans3", .data = &apple_nvme_t8122_hw },
 	{ .compatible = "apple,t6031-nvme-ans2", .data = &apple_nvme_t8122_hw },
-	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6040_hw },
+	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6041_hw },
 	{ .compatible = "apple,t6050-nvme-ans2", .data = &apple_nvme_t6050_hw },
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },
 	{ .compatible = "apple,t8103-nvme-ans2", .data = &apple_nvme_t8103_hw },
