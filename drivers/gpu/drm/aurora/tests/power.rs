@@ -1647,7 +1647,7 @@ mod suite {
 
         // Sustained single-context stream in the turnaround/refill-exposed regime sets
         // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
-        let exposed = fw::FeedDetector::new_gated(HZ);
+        let exposed = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 2_000_000_000u64;
         for _ in 0..16 {
@@ -1667,7 +1667,7 @@ mod suite {
         assert_eq!(m5_submission_effort(true, &e), 0);
 
         // Sustained GPU-bound stream sets bound() while leaving wanted() false.
-        let bound = fw::FeedDetector::new_gated(HZ);
+        let bound = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 3_000_000_000u64;
         for _ in 0..16 {
@@ -1684,7 +1684,7 @@ mod suite {
         assert!(e.note_bound(false));
 
         // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
-        let paced = fw::FeedDetector::new_gated(HZ);
+        let paced = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 4_000_000_000u64;
         for _ in 0..16 {
@@ -1698,7 +1698,7 @@ mod suite {
         assert_eq!(m5_submission_effort(true, &e), 0);
 
         // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
-        let burst = fw::FeedDetector::new_gated(HZ);
+        let burst = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 5_000_000_000u64;
         for _ in 0..8 {
@@ -2202,6 +2202,815 @@ mod suite {
                 true,
             ) => (S::None, None)
         );
+    }
+
+    #[test]
+    fn test_feed_detector_ultra_light_duty_and_hysteresis() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) Ultra-light 8%, 9.1%, and 11.8% 120 Hz scrolling (LIGHT) plus 15.5% and 19.6%
+        // stretched 338 MHz scrolling (ULTRA_LIGHT) stay completely unboosted on every pass,
+        // both from a fresh detector and immediately after paced 120 Hz frames (which must not
+        // pollute the run-scoped global duty gate with stale paced busy history).
+        for &precede_paced in &[false, true] {
+            for &(pass_us, gap_us, ultra_light) in &[
+                (130u64, 1_495u64, false),
+                (150, 1_500, false),
+                (200, 1_500, false),
+                (274, 1_500, true),
+                (366, 1_500, true),
+            ] {
+                let det = ok!(fw::FeedDetector::new_boxed(HZ));
+                let mut t = 1_000_000u64;
+                let mut now = 1_000_000_000u64;
+                if precede_paced {
+                    for _ in 0..30 {
+                        let end_ns = now + pass_us * 1_000;
+                        det.note_with_tier(1, t, t + pass_us * US, end_ns, ultra_light);
+                        checks!(!det.force_full_effort(end_ns));
+                        t += 8_333 * US;
+                        now += 8_333_000;
+                    }
+                }
+                for _ in 0..100 {
+                    let end_ns = now + pass_us * 1_000;
+                    det.note_with_tier(1, t, t + pass_us * US, end_ns, ultra_light);
+                    checks!(
+                        !det.wanted(end_ns),
+                        !det.bound(end_ns),
+                        !det.sustained(end_ns),
+                        !det.force_full_effort(end_ns)
+                    );
+                    t += (pass_us + gap_us) * US;
+                    now += (pass_us + gap_us) * 1_000;
+                }
+            }
+        }
+
+        // (b) CPU-starved depth-1 streams at 15%, 20% (50/200 us), 23.5% (200/650 us),
+        // 24.8% (300/910 us), and 40% (400/600 us) keep 100% boost.
+        for &(pass_us, gap_us) in &[
+            (150u64, 850u64),
+            (50, 200),
+            (200, 650),
+            (300, 910),
+            (400, 600),
+        ] {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut t = 1_000_000u64;
+            let mut now = 2_000_000_000u64;
+            let mut wanted_hits = 0u32;
+            let mut full_hits = 0u32;
+            let mut samples = 0u32;
+            for k in 0..160u32 {
+                let end_ns = now + pass_us * 1_000;
+                det.note(2, t, t + pass_us * US, end_ns);
+                if k >= 40 {
+                    if det.wanted(end_ns) { wanted_hits += 1; }
+                    if det.force_full_effort(end_ns) { full_hits += 1; }
+                    samples += 1;
+                }
+                t += (pass_us + gap_us) * US;
+                now += (pass_us + gap_us) * 1_000;
+            }
+            eqs!(wanted_hits => samples, full_hits => samples);
+        }
+
+        // (c) Closed-loop 3-clock T6041 feedback (338 MHz ULTRA_LIGHT, 618 MHz LIGHT, 1578 MHz
+        // FULL; 200 ms CLPC exec window with <160/<60 enter and >=120/>=450 exit) must have
+        // 0 oscillations after settle and 0 spurious boosts on 150/1500 and 200/1500 us scrolls
+        // even when starting in ULTRA_LIGHT.
+        for &start_tier in &[0u8, 1, 2] {
+            for &(pass_full_us, gap_us, expect_full, expect_tier) in &[
+                (30u64, 1_500u64, false, 2u8),
+                (55, 1_500, false, 1),
+                (59, 1_500, false, 1),
+                (78, 1_500, false, 1),
+                (110, 890, true, 0),
+                (130, 870, true, 0),
+                (150, 850, true, 0),
+                (200, 800, true, 0),
+                (240, 760, true, 0),
+            ] {
+                let det = ok!(fw::FeedDetector::new_boxed(HZ));
+                let mut t_us = 1_000u64;
+                let mut tier = start_tier;
+                let mut win_start_us = t_us;
+                let mut win_exec_us = 0u64;
+                let mut win_max_run_us = 0u64;
+                let mut win_forced_full = false;
+                let mut last_full: Option<bool> = None;
+                let mut last_tier: Option<u8> = None;
+                let mut transitions_after_settle = 0u32;
+                let mut scroll_boosts = 0u32;
+                let settle_us = 700_000u64;
+                let end_us = 3_000_000u64;
+                while t_us < end_us {
+                    let now_ns = t_us * 1_000;
+                    let ff = det.force_full_effort(now_ns);
+                    if ff {
+                        win_forced_full = true;
+                        if !expect_full {
+                            scroll_boosts += 1;
+                        }
+                    }
+                    let eff_tier = if ff { 0u8 } else { tier };
+                    let full = eff_tier == 0;
+                    if t_us >= settle_us
+                        && (last_full.is_some_and(|prev| prev != full)
+                            || last_tier.is_some_and(|prev| prev != eff_tier))
+                    {
+                        transitions_after_settle += 1;
+                    }
+                    last_full = Some(full);
+                    last_tier = Some(eff_tier);
+                    let freq = match eff_tier {
+                        0 => 1578u64,
+                        1 => 618,
+                        _ => 338,
+                    };
+                    let q_us = (pass_full_us * 1578).div_ceil(freq);
+                    let start = t_us * US;
+                    let end = (t_us + q_us) * US;
+                    det.note_with_tier(3, start, end, (t_us + q_us) * 1_000, eff_tier == 2);
+                    win_exec_us += q_us;
+                    win_max_run_us = win_max_run_us.max(q_us);
+                    t_us += q_us + gap_us;
+                    if t_us - win_start_us >= 200_000 {
+                        let share = win_exec_us * 1_000 / (t_us - win_start_us);
+                        let graded = !ff && !win_forced_full;
+                        if share >= 450 {
+                            tier = 0;
+                        } else if !graded {
+                            if tier == 2 || share < 160 {
+                                tier = 1;
+                            }
+                        } else if tier == 2 {
+                            if win_max_run_us >= 8_000 {
+                                tier = 0;
+                            } else if share >= 120 || win_max_run_us >= 4_000 {
+                                tier = 1;
+                            }
+                        } else if tier == 1 {
+                            if share < 60 && win_max_run_us < 2_000 {
+                                tier = 2;
+                            }
+                        } else if share < 160 {
+                            tier = 1;
+                        }
+                        win_forced_full = ff;
+                        win_start_us = t_us;
+                        win_exec_us = 0;
+                        win_max_run_us = 0;
+                    }
+                }
+                eqs!(
+                    transitions_after_settle => 0,
+                    scroll_boosts => 0,
+                    last_full => Some(expect_full),
+                    last_tier => Some(expect_tier)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_feed_detector_duty_ooo_multictx_and_transitions() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // (d) Out-of-order compute + render retirement keeps duty credit on both
+        // end <= global_prev and start < prev_start paths.
+        for &(r_start, r_end, c_start, c_end) in &[
+            (450u64, 610u64, 0u64, 600u64),
+            (590, 610, 0, 600),
+            (450, 600, 0, 610),
+            (550, 600, 0, 610),
+        ] {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut t_us = 1_000u64;
+            let mut wanted_hits = 0u32;
+            let mut full_hits = 0u32;
+            let mut samples = 0u32;
+            for k in 0..80u32 {
+                let now_ns = (t_us + 620) * 1_000;
+                det.note(1, (t_us + r_start) * US, (t_us + r_end) * US, now_ns);
+                det.note(1, (t_us + c_start) * US, (t_us + c_end) * US, now_ns);
+                if k >= 20 {
+                    if det.wanted(now_ns) { wanted_hits += 1; }
+                    if det.force_full_effort(now_ns) { full_hits += 1; }
+                    samples += 1;
+                }
+                t_us += 1_000;
+            }
+            eqs!(wanted_hits => samples, full_hits => samples);
+        }
+
+        // (e) Shared GPU: 3 interleaved contexts at 16.7% each (50% global) and 8.3% each
+        // (25% global) both keep 100% boost via global-or-context duty acceptance.
+        for &(nctx, pass_us, period_us) in &[(3u32, 300u64, 600u64), (3, 150, 600)] {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut t_us = 1_000u64;
+            let mut wanted_hits = 0u32;
+            let mut full_hits = 0u32;
+            let mut samples = 0u32;
+            for k in 0..160u32 {
+                let end_ns = (t_us + pass_us) * 1_000;
+                det.note(k % nctx, t_us * US, (t_us + pass_us) * US, end_ns);
+                if k >= 40 {
+                    if det.wanted(end_ns) { wanted_hits += 1; }
+                    if det.force_full_effort(end_ns) { full_hits += 1; }
+                    samples += 1;
+                }
+                t_us += period_us;
+            }
+            eqs!(wanted_hits => samples, full_hits => samples);
+        }
+
+        // (f) Scroll (9.1%) -> game transition engages within <= 10 ms across start phases.
+        for &game_pass_us in &[150u64, 200, 250, 400] {
+            for scroll_passes in [20u32, 23, 27, 31, 35] {
+                let det = ok!(fw::FeedDetector::new_boxed(HZ));
+                let mut t_us = 1_000u64;
+                for _ in 0..scroll_passes {
+                    det.note(6, t_us * US, (t_us + 150) * US, (t_us + 150) * 1_000);
+                    t_us += 1_650;
+                }
+                checks!(!det.force_full_effort((t_us - 1_500) * 1_000));
+                let t0_ns = t_us * 1_000;
+                let mut wanted_lat_ns = None;
+                let mut full_lat_ns = None;
+                for _ in 0..20 {
+                    let end_ns = (t_us + game_pass_us) * 1_000;
+                    det.note(6, t_us * US, (t_us + game_pass_us) * US, end_ns);
+                    if full_lat_ns.is_none() && det.force_full_effort(end_ns) {
+                        full_lat_ns = Some(end_ns - t0_ns);
+                    }
+                    if wanted_lat_ns.is_none() && det.wanted(end_ns) {
+                        wanted_lat_ns = Some(end_ns - t0_ns);
+                        break;
+                    }
+                    t_us += 1_000;
+                }
+                checks!(
+                    full_lat_ns.is_some_and(|ns| ns <= 10_000_000),
+                    wanted_lat_ns.is_some_and(|ns| ns <= 10_000_000)
+                );
+            }
+        }
+
+        // Heavy-to-light decay: 200 ms of 50% duty followed continuously by clock-scaled
+        // scroll (58/1500 us @ full clock -> 150/1500 us @ light clock) releases cleanly,
+        // and a brief >= 2 ms paced gap clears duty_hold so a subsequent 9.1% scroll cannot latch.
+        let dec = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut t_us = 1_000u64;
+        for _ in 0..200 {
+            dec.note(7, t_us * US, (t_us + 500) * US, (t_us + 500) * 1_000);
+            t_us += 1_000;
+        }
+        checks!(dec.wanted((t_us - 500) * 1_000), dec.force_full_effort((t_us - 500) * 1_000));
+        for _ in 0..160 {
+            let full = dec.force_full_effort(t_us * 1_000);
+            let q_us = if full { 58 } else { 150 };
+            dec.note(7, t_us * US, (t_us + q_us) * US, (t_us + q_us) * 1_000);
+            t_us += q_us + 1_500;
+        }
+        let end_ns = (t_us - 1_500) * 1_000;
+        checks!(!dec.wanted(end_ns), !dec.sustained(end_ns), !dec.force_full_effort(end_ns));
+
+        // Brief 3 ms paced pause after boosted run clears duty_hold before a 9.1% scroll.
+        let gap_dec = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut gt_us = 1_000u64;
+        for _ in 0..40 {
+            gap_dec.note(7, gt_us * US, (gt_us + 400) * US, (gt_us + 400) * 1_000);
+            gt_us += 1_000;
+        }
+        checks!(gap_dec.force_full_effort((gt_us - 600) * 1_000));
+        gt_us += 3_000;
+        for _ in 0..40 {
+            gap_dec.note(7, gt_us * US, (gt_us + 150) * US, (gt_us + 150) * 1_000);
+            gt_us += 1_650;
+        }
+        let gend_ns = (gt_us - 1_500) * 1_000;
+        checks!(
+            !gap_dec.wanted(gend_ns),
+            !gap_dec.sustained(gend_ns),
+            !gap_dec.force_full_effort(gend_ns)
+        );
+
+        // (g) Nested out-of-order passes must not double-count duty or inflate EWMA busy:
+        // outer-retires-first 9.1% union (outer 150 us + nested 120 us every 1650 us) and
+        // inner-retires-first two-context 9.1% union (context B 135..147 us retires first,
+        // then context A 0..150 us retires second) both stay unboosted on every pass.
+        let nest_light = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut nt_us = 1_000u64;
+        for _ in 0..80 {
+            let end_ns = (nt_us + 150) * 1_000;
+            nest_light.note(1, nt_us * US, (nt_us + 150) * US, end_ns);
+            nest_light.note(2, (nt_us + 15) * US, (nt_us + 135) * US, end_ns);
+            checks!(!nest_light.force_full_effort(end_ns));
+            nt_us += 1_650;
+        }
+
+        let inner_first = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut it_us = 1_000u64;
+        for _ in 0..100 {
+            inner_first.note(2, (it_us + 135) * US, (it_us + 147) * US, (it_us + 147) * 1_000);
+            let end_ns = (it_us + 150) * 1_000;
+            inner_first.note(1, it_us * US, (it_us + 150) * US, end_ns);
+            checks!(
+                !inner_first.wanted(end_ns),
+                !inner_first.sustained(end_ns),
+                !inner_first.force_full_effort(end_ns)
+            );
+            it_us += 1_650;
+        }
+
+        // Nested out-of-order pass on a 4 ms + 25% idle (1333 us gap) stream must not inflate
+        // EWMA busy and falsely flip wanted() into gpu_bound().
+        let nest_bound = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut bt_us = 1_000u64;
+        for _ in 0..40 {
+            let end_ns = (bt_us + 4_000) * 1_000;
+            nest_bound.note(1, bt_us * US, (bt_us + 4_000) * US, end_ns);
+            nest_bound.note(2, (bt_us + 200) * US, (bt_us + 3_800) * US, end_ns);
+            bt_us += 5_333;
+        }
+        let bend_ns = (bt_us - 1_333) * 1_000;
+        checks!(nest_bound.wanted(bend_ns), !nest_bound.gpu_bound(bend_ns));
+
+        // Paced 120 Hz frames followed by 3-context shared GPU (25% global) still boosts 100%.
+        let p_shared = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut ps_us = 1_000u64;
+        for _ in 0..20 {
+            p_shared.note(0, ps_us * US, (ps_us + 150) * US, (ps_us + 150) * 1_000);
+            ps_us += 8_333;
+        }
+        for k in 0..80u32 {
+            let end_ns = (ps_us + 150) * 1_000;
+            p_shared.note(k % 3, ps_us * US, (ps_us + 150) * US, end_ns);
+            ps_us += 600;
+        }
+        let ps_end = (ps_us - 450) * 1_000;
+        checks!(p_shared.wanted(ps_end), p_shared.force_full_effort(ps_end));
+    }
+
+    #[test]
+    fn test_feed_detector_120hz_burst_and_ultra_exit_inner_first() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) Real 120 Hz multi-pass compositor/browser frame burst: 10 overlapping passes
+        // across two contexts spanning 562 us inside each 8333 us frame (~6.7% true union
+        // duty, 7771 us idle gap). Even though intra-burst streak crosses STREAK_ON (8) with
+        // 100% intra-burst duty and zero intra-burst idle, the sub-8 ms burst span must never
+        // arm bound(), wanted(), sustained(), or force_full_effort() on any pass of any frame.
+        const BURST_PASSES: [(u32, u64, u64); 10] = [
+            (33, 0, 180),
+            (33, 20, 210),
+            (33, 45, 250),
+            (33, 75, 295),
+            (33, 110, 340),
+            (33, 150, 385),
+            (33, 195, 430),
+            (33, 240, 475),
+            (35, 290, 520),
+            (35, 340, 562),
+        ];
+        let burst = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut f_us = 10_000u64;
+        for _ in 0..24 {
+            for &(ctx, s_off, e_off) in &BURST_PASSES {
+                let end_ns = (f_us + e_off) * 1_000;
+                burst.note(ctx, (f_us + s_off) * US, (f_us + e_off) * US, end_ns);
+                checks!(
+                    !burst.wanted(end_ns),
+                    !burst.bound(end_ns),
+                    !burst.sustained(end_ns),
+                    !burst.force_full_effort(end_ns)
+                );
+            }
+            f_us += 8_333;
+        }
+
+        // Contrast: genuine GPU-bound 120 Hz workload with >= 8 ms continuous run arms
+        // bound() and force_full_effort() immediately on the first pass crossing 8 ms +
+        // STREAK_ON, both for overlapping passes and for 120 Hz frames with < 2 ms gaps.
+        let gpu_ov = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut ov_us = 10_000u64;
+        for k in 0..10u32 {
+            let end_ns = (ov_us + 1_100) * 1_000;
+            gpu_ov.note(33 + (k & 1), ov_us * US, (ov_us + 1_100) * US, end_ns);
+            if k == 8 {
+                checks!(gpu_ov.bound(end_ns), gpu_ov.force_full_effort(end_ns));
+            }
+            ov_us += 900;
+        }
+
+        let gpu_120 = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut g_us = 10_000u64;
+        for frame in 0..4u32 {
+            for p in 0..8u64 {
+                let s_us = g_us + p * 1_025;
+                let e_us = s_us + 1_020;
+                let end_ns = e_us * 1_000;
+                gpu_120.note(33, s_us * US, e_us * US, end_ns);
+            }
+            let fend_ns = (g_us + 8_195) * 1_000;
+            if frame >= 1 {
+                checks!(gpu_120.bound(fend_ns), gpu_120.force_full_effort(fend_ns));
+            }
+            g_us += 8_333;
+        }
+
+        // (b) Inner-retires-first two-context ULTRA_LIGHT -> LIGHT exit: context B retires
+        // first inside context A's span for 100 stretched 338 MHz cycles (ultra_light = true),
+        // then switches immediately to 618 MHz timings (ultra_light = false) for both
+        // 150/1500 us and 190/1500 us. Context A starts before B's ultra_exit timestamp and
+        // must still reset its stretched history so no pass boosts on or after exit.
+        for &(pass_light_us, gap_us) in &[(150u64, 1_500u64), (190, 1_500)] {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let pass_ultra_us = (pass_light_us * 618).div_ceil(338);
+            let mut t_us = 10_000u64;
+            for _ in 0..100 {
+                let b_start = t_us + pass_ultra_us - 28;
+                let b_end = t_us + pass_ultra_us - 6;
+                det.note_with_tier(2, b_start * US, b_end * US, b_end * 1_000, true);
+                checks!(
+                    !det.wanted(b_end * 1_000),
+                    !det.bound(b_end * 1_000),
+                    !det.sustained(b_end * 1_000),
+                    !det.force_full_effort(b_end * 1_000)
+                );
+                let a_end = t_us + pass_ultra_us;
+                det.note_with_tier(1, t_us * US, a_end * US, a_end * 1_000, true);
+                checks!(
+                    !det.wanted(a_end * 1_000),
+                    !det.bound(a_end * 1_000),
+                    !det.sustained(a_end * 1_000),
+                    !det.force_full_effort(a_end * 1_000)
+                );
+                t_us += pass_ultra_us + gap_us;
+            }
+            for _ in 0..100 {
+                let b_start = t_us + pass_light_us - 15;
+                let b_end = t_us + pass_light_us - 3;
+                det.note_with_tier(2, b_start * US, b_end * US, b_end * 1_000, false);
+                checks!(
+                    !det.wanted(b_end * 1_000),
+                    !det.bound(b_end * 1_000),
+                    !det.sustained(b_end * 1_000),
+                    !det.force_full_effort(b_end * 1_000)
+                );
+                let a_end = t_us + pass_light_us;
+                det.note_with_tier(1, t_us * US, a_end * US, a_end * 1_000, false);
+                checks!(
+                    !det.wanted(a_end * 1_000),
+                    !det.bound(a_end * 1_000),
+                    !det.sustained(a_end * 1_000),
+                    !det.force_full_effort(a_end * 1_000)
+                );
+                t_us += pass_light_us + gap_us;
+            }
+        }
+    }
+
+    #[test]
+    fn test_feed_detector_same_context_overlap_cycle_alignment() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // Same-context overlapping scroll cases that previously over-counted N+1 busy bursts
+        // over N periods in the per-context sliding window:
+        // (1) [0, 100] + [50, 190] every 1690 us in LIGHT (11.2% true duty < 12%),
+        // (2) inner-first [175, 187] then [0, 190] every 1690 us in LIGHT (11.2% < 12%),
+        // (3) [0, 200] + [100, 366] every 1866 us in ULTRA_LIGHT (19.6% < 20%).
+        let cases: &[([(u64, u64); 2], u64, bool)] = &[
+            ([(0, 100), (50, 190)], 1_690, false),
+            ([(175, 187), (0, 190)], 1_690, false),
+            ([(0, 200), (100, 366)], 1_866, true),
+        ];
+        for &(passes, period_us, ultra_light) in cases {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut t_us = 10_000u64;
+            for _ in 0..100 {
+                for &(s_off, e_off) in &passes {
+                    let end_ns = (t_us + e_off) * 1_000;
+                    det.note_with_tier(
+                        33,
+                        (t_us + s_off) * US,
+                        (t_us + e_off) * US,
+                        end_ns,
+                        ultra_light,
+                    );
+                    checks!(
+                        !det.wanted(end_ns),
+                        !det.bound(end_ns),
+                        !det.sustained(end_ns),
+                        !det.force_full_effort(end_ns)
+                    );
+                }
+                t_us += period_us;
+            }
+        }
+
+        // Positive control: continuous self-overlapping GPU-bound work on a single context
+        // keeps ctx_lo <= rs and arms immediately once >= 8 ms and STREAK_ON are reached.
+        let gpu_self_ov = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut ov_us = 10_000u64;
+        for k in 0..24u32 {
+            let end_ns = (ov_us + 1_100) * 1_000;
+            gpu_self_ov.note(33, ov_us * US, (ov_us + 1_100) * US, end_ns);
+            if k >= 8 {
+                checks!(
+                    gpu_self_ov.bound(end_ns),
+                    gpu_self_ov.sustained(end_ns),
+                    gpu_self_ov.force_full_effort(end_ns)
+                );
+            }
+            ov_us += 900;
+        }
+    }
+
+    #[test]
+    fn test_feed_detector_halving_and_paced_gpu_bound_frames() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) 100% continuous overlapping GPU load past 16 ms halving after a ~9 ms low-duty
+        // prefix (so cur_lo > new_rs after halving). Running 60 ms past BOUND_LINGER_NS (20 ms)
+        // proves boost keeps refreshing across every halving without dropping mid-frame.
+        let cont = ok!(fw::FeedDetector::new_boxed(HZ));
+        let base = 10_000u64;
+        for i in 0..5u64 {
+            let s = base + i * 1_800;
+            cont.note(1, s * US, (s + 150) * US, (s + 150) * 1_000);
+        }
+        let burst_s = base + 9_000;
+        for k in 0..120u32 {
+            let s = burst_s + u64::from(k) * 500;
+            let e = s + 1_000;
+            let end_ns = e * 1_000;
+            cont.note(1, s * US, e * US, end_ns);
+            if k >= 10 {
+                checks!(cont.sustained(end_ns), cont.force_full_effort(end_ns));
+            }
+            if k >= 40 {
+                checks!(cont.bound(end_ns));
+            }
+        }
+
+        // (b) Heavy 60 fps frames: brief pre-pass + < 2 ms CPU gap + 13 ms continuous overlapping
+        // GPU render (~79% GPU busy, paced VSync gap) must boost all 25/25 frames.
+        for &(pre_us, gap_us, step_us, nctx) in &[
+            (100u64, 1_100u64, 500u64, 1u32),
+            (100, 1_500, 400, 2),
+        ] {
+            let det = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut f_us = 10_000u64;
+            let mut boosted = 0u32;
+            let n_passes = (12_000 / step_us) + 1;
+            for _ in 0..25u32 {
+                det.note(1, f_us * US, (f_us + pre_us) * US, (f_us + pre_us) * 1_000);
+                let r0 = f_us + pre_us + gap_us;
+                let mut last_e = r0;
+                for p in 0..n_passes {
+                    let s = r0 + p * step_us;
+                    let e = s + 1_000;
+                    det.note(1 + (p as u32 % nctx), s * US, e * US, e * 1_000);
+                    last_e = e;
+                }
+                let fend_ns = last_e * 1_000;
+                if det.bound(fend_ns) && det.sustained(fend_ns) && det.force_full_effort(fend_ns) {
+                    boosted += 1;
+                }
+                f_us += 16_667;
+            }
+            eqs!(boosted => 25);
+        }
+
+        // (c) 4.0-7.9 ms 60/120 fps GPU-bound frames with >= 2 ms VSync gaps keep 25/25 boosted
+        // frames in both LIGHT and ULTRA_LIGHT tiers, and an 8.2 ms multi-context frame keeps
+        // 25/25 boosted frames even though its final pass starts before 8000 us.
+        for &(busy_us, period_us, passes) in &[
+            (4_000u64, 8_333u64, 10u64),
+            (5_000, 8_333, 10),
+            (6_300, 8_333, 12),
+            (4_000, 16_667, 10),
+            (5_000, 16_667, 10),
+            (7_900, 16_667, 16),
+        ] {
+            for &ultra_light in &[false, true] {
+                let det = ok!(fw::FeedDetector::new_boxed(HZ));
+                let mut f_us = 10_000u64;
+                let mut boosted = 0u32;
+                let pass_us = busy_us / passes;
+                for _ in 0..25u32 {
+                    let mut t = f_us;
+                    for _ in 0..passes {
+                        det.note_with_tier(
+                            1, t * US, (t + pass_us) * US, (t + pass_us) * 1_000, ultra_light,
+                        );
+                        t += pass_us;
+                    }
+                    let fend_ns = t * 1_000;
+                    if det.bound(fend_ns) && det.sustained(fend_ns) && det.gpu_bound(fend_ns) {
+                        boosted += 1;
+                    }
+                    f_us += period_us;
+                }
+                eqs!(boosted => 25);
+            }
+        }
+
+        let det_mc = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut mc_us = 10_000u64;
+        let mut boosted_mc = 0u32;
+        for _ in 0..25u32 {
+            let mut t = mc_us;
+            for p in 0..10u32 {
+                det_mc.note(1 + (p & 1), t * US, (t + 820) * US, (t + 820) * 1_000);
+                t += 820;
+            }
+            let fend_ns = t * 1_000;
+            if det_mc.bound(fend_ns) && det_mc.sustained(fend_ns) && det_mc.gpu_bound(fend_ns) {
+                boosted_mc += 1;
+            }
+            mc_us += 16_667;
+        }
+        eqs!(boosted_mc => 25);
+
+        // Contrast: sparse 1.5 ms 10-pass desktop bursts at 60/120 Hz remain unboosted (0/25).
+        for &(burst_us, period_us) in &[(562u64, 8_333u64), (1_500, 16_667)] {
+            let sparse = ok!(fw::FeedDetector::new_boxed(HZ));
+            let mut s_us = 10_000u64;
+            for _ in 0..25u32 {
+                let step = burst_us / 12;
+                let dur = step * 3;
+                for p in 0..10u64 {
+                    let s = s_us + p * step;
+                    let e = (s + dur).min(s_us + burst_us);
+                    sparse.note(33 + (p as u32 & 1), s * US, e * US, e * 1_000);
+                    checks!(
+                        !sparse.wanted(e * 1_000),
+                        !sparse.bound(e * 1_000),
+                        !sparse.sustained(e * 1_000),
+                        !sparse.force_full_effort(e * 1_000)
+                    );
+                }
+                s_us += period_us;
+            }
+        }
+    }
+
+    #[test]
+    fn test_feed_detector_ooo_interval_union_and_context_end() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) Late pre-idle OOO pass retiring after a >= 2 ms paced gap must not poison the busy
+        // EWMA and falsely flip a subsequent refill-bound stream from wanted() into gpu_bound().
+        let late = ok!(fw::FeedDetector::new_boxed(HZ));
+        late.note(1, 1_000 * US, 1_200 * US, 1_200_000);
+        // 130 ms paced gap, then a 25% refill-bound stream (250 us pass / 750 us gap).
+        // Inject a 120 ms pre-idle OOO pass [1500, 121500] right after the first post-idle
+        // pass so poisoning self.busy exceeds refill_bound and turnaround_exposed at STREAK_ON.
+        let mut lt_us = 131_200u64;
+        late.note(1, lt_us * US, (lt_us + 250) * US, (lt_us + 250) * 1_000);
+        late.note(2, 1_500 * US, 121_500 * US, (lt_us + 260) * 1_000);
+        lt_us += 1_000;
+        for _ in 0..9u32 {
+            late.note(1, lt_us * US, (lt_us + 250) * US, (lt_us + 250) * 1_000);
+            lt_us += 1_000;
+        }
+        let lend_ns = (lt_us - 750) * 1_000;
+        checks!(late.wanted(lend_ns), !late.gpu_bound(lend_ns));
+
+        // (b) Disjoint OOO pass ([1000, 1200], [2000, 2200], then OOO [1300, 1400]) must preserve
+        // the [1400, 2000] idle gap so subsequent work inside [1400, 2000] still gets duty credit.
+        // Without gap preservation, [300, 900] would be dropped, leaving duty at 150/1750 (8.6%)
+        // and failing to boost; with gap preservation, duty is 750/1750 (42.9%) and boosts.
+        let disj = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut dt_us = 10_000u64;
+        for _ in 0..24u32 {
+            disj.note(1, dt_us * US, (dt_us + 50) * US, (dt_us + 50) * 1_000);
+            let hi_end_ns = (dt_us + 1_650) * 1_000;
+            disj.note(1, (dt_us + 1_600) * US, (dt_us + 1_650) * US, hi_end_ns);
+            disj.note(1, (dt_us + 100) * US, (dt_us + 150) * US, hi_end_ns + 1_000);
+            disj.note(1, (dt_us + 300) * US, (dt_us + 900) * US, hi_end_ns + 2_000);
+            dt_us += 1_750;
+        }
+        let dend_ns = (dt_us - 100) * 1_000;
+        checks!(disj.wanted(dend_ns), disj.force_full_effort(dend_ns));
+
+        // Contrasting sparse disjoint OOO stream (50 + 50 + 50 = 150 us per 1750 us = 8.6% < 12%)
+        // must stay unboosted.
+        let disj_sparse = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut st_us = 10_000u64;
+        for _ in 0..40u32 {
+            disj_sparse.note(1, st_us * US, (st_us + 50) * US, (st_us + 50) * 1_000);
+            let hi_end_ns = (st_us + 1_650) * 1_000;
+            disj_sparse.note(1, (st_us + 1_600) * US, (st_us + 1_650) * US, hi_end_ns);
+            disj_sparse.note(1, (st_us + 100) * US, (st_us + 150) * US, hi_end_ns + 1_000);
+            checks!(
+                !disj_sparse.wanted(hi_end_ns + 1_000),
+                !disj_sparse.bound(hi_end_ns + 1_000),
+                !disj_sparse.force_full_effort(hi_end_ns + 1_000)
+            );
+            st_us += 1_750;
+        }
+
+        // (c) prefix == 0 with start < old_covered_lo across an earlier idle gap ([1100, 2000])
+        // must not pull covered_lo backward and zero global duty across BOUND_LINGER_NS (20 ms).
+        // Rotating across 10 contexts keeps per-context streak < STREAK_ON so global duty decides.
+        let pzero = ok!(fw::FeedDetector::new_boxed(HZ));
+        pzero.note(1, 1_000 * US, 1_100 * US, 1_100_000);
+        pzero.note(2, 2_000 * US, 3_000 * US, 3_000_000);
+        pzero.note(3, 3_000 * US, 4_000 * US, 4_000_000);
+        for k in 1..=50u64 {
+            let e = 4_000 + k * 500;
+            pzero.note(1 + (k as u32 % 10), 1_050 * US, e * US, e * 1_000);
+            if k >= 12 {
+                checks!(pzero.bound(e * 1_000), pzero.sustained(e * 1_000));
+            }
+        }
+
+        // (d) On end <= global_prev, context_end[slot] must advance so a context running under a
+        // longer concurrent context does not see stale gaps (>= 2 ms) and false ctx_paced resets.
+        // Context 2 runs 200 us once every 3600 us (paced >= 2 ms, never arms alone) timed right
+        // after ctx 1's k%3==1 pass so that pass retires with end <= global_prev. Context 1 runs
+        // 400 us every 1200 us (800 us gap < 2 ms); a stale context_end[1] creates a 2000 us gap.
+        let ctx_adv = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut ct_us = 10_000u64;
+        for k in 0..30u32 {
+            if k % 3 == 1 {
+                ctx_adv.note(2, (ct_us + 400) * US, (ct_us + 600) * US, (ct_us + 600) * 1_000);
+            }
+            let s = ct_us;
+            let e = s + 400;
+            let now_ns = if k % 3 == 1 { (ct_us + 600) * 1_000 } else { e * 1_000 };
+            ctx_adv.note(1, s * US, e * US, now_ns);
+            ct_us += 1_200;
+        }
+        let cend_ns = (ct_us - 800) * 1_000;
+        checks!(ctx_adv.wanted(cend_ns), ctx_adv.sustained(cend_ns));
+
+        // (e) Overlapping pass starting >= 2 ms earlier than a short pass that retired first
+        // must still credit the contiguous [u_lo, covered_lo] busy prefix in both retire orders
+        // (including when the long pass ends at or before global_prev).
+        for &(period_us, short_s, short_e, long_e, tail_s) in &[
+            (8_333u64, 3_200u64, 3_300u64, 3_500u64, 3_500u64), // 120 fps 4.5 ms
+            (16_667u64, 6_400u64, 6_500u64, 6_800u64, 6_800u64), // 60 fps 7.8 ms
+            (8_333u64, 3_200u64, 3_500u64, 3_470u64, 3_500u64), // 120 fps end <= global_prev
+        ] {
+            for &short_first in &[true, false] {
+                let ov = ok!(fw::FeedDetector::new_boxed(HZ));
+                let mut boosted = 0u32;
+                let mut base_us = 20_000u64;
+                for _ in 0..30u32 {
+                    if short_first {
+                        ov.note(
+                            2,
+                            (base_us + short_s) * US,
+                            (base_us + short_e) * US,
+                            (base_us + short_e) * 1_000,
+                        );
+                        ov.note(
+                            1,
+                            base_us * US,
+                            (base_us + long_e) * US,
+                            (base_us + short_e.max(long_e)) * 1_000,
+                        );
+                    } else {
+                        ov.note(
+                            1,
+                            base_us * US,
+                            (base_us + long_e) * US,
+                            (base_us + long_e) * 1_000,
+                        );
+                        ov.note(
+                            2,
+                            (base_us + short_s) * US,
+                            (base_us + short_e) * US,
+                            (base_us + short_e.max(long_e)) * 1_000,
+                        );
+                    }
+                    let mut last_ns = (base_us + short_e.max(long_e)) * 1_000;
+                    for k in 0..10u64 {
+                        let ts = base_us + tail_s + k * 100;
+                        let te = ts + 100;
+                        last_ns = te * 1_000;
+                        ov.note(1, ts * US, te * US, last_ns);
+                    }
+                    if ov.bound(last_ns) && ov.sustained(last_ns) && ov.gpu_bound(last_ns) {
+                        boosted += 1;
+                    }
+                    base_us += period_us;
+                }
+                eqs!(boosted => 30);
+            }
+        }
     }
 
     #[test]

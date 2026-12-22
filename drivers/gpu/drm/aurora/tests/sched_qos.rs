@@ -1100,14 +1100,14 @@ mod suite {
         const HZ: u64 = 24_000_000;
         const US: u64 = HZ / 1_000_000;
 
-        let zero = fw::FeedDetector::new_gated(0);
+        let zero = ok!(fw::FeedDetector::new_boxed(0));
         for i in 0..20u64 {
             zero.note(1, 1000 + i * 2000, 1000 + i * 2000 + 1000, 1_000_000 + i * 1_000_000);
         }
         assert!(!zero.wanted(1_000_000));
         assert!(!zero.bound(1_000_000));
 
-        let short = fw::FeedDetector::new_gated(HZ);
+        let short = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 1_000_000_000u64;
         for _ in 0..12 {
@@ -1117,7 +1117,7 @@ mod suite {
         }
         assert!(!short.wanted(now));
 
-        let staggered = fw::FeedDetector::new_gated(HZ);
+        let staggered = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 1_000_000_000u64;
         for i in 0..24u32 {
@@ -1127,7 +1127,7 @@ mod suite {
         }
         assert!(!staggered.wanted(now));
 
-        let sustained = fw::FeedDetector::new_gated(HZ);
+        let sustained = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 1_000_000_000u64;
         for _ in 0..16 {
@@ -1140,7 +1140,7 @@ mod suite {
         assert!(sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS - 1));
         assert!(!sustained.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
 
-        let bound = fw::FeedDetector::new_gated(HZ);
+        let bound = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 1_000_000_000u64;
         for _ in 0..16 {
@@ -1157,7 +1157,7 @@ mod suite {
     #[test]
     fn test_feed_detector_no_mod16_eviction() {
         let hz = 24_000_000u64;
-        let det = fw::FeedDetector::new_gated(hz);
+        let det = ok!(fw::FeedDetector::new_boxed(hz));
         let pass_ticks = 4_800u64;
         let gap_ticks = 2_400u64;
         let mut t = 1_000_000u64;
@@ -1183,7 +1183,7 @@ mod suite {
          * 1. Light 60 Hz scrolling/compositor bursts (~270 and ~540 permille):
          * must stay off without falsely marking the GPU as bound.
          */
-        let light = fw::FeedDetector::new_gated(HZ);
+        let light = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 1_000_000_000u64;
         for _ in 0..30 {
@@ -1198,7 +1198,7 @@ mod suite {
             now += 11_700_000;
         }
 
-        let scroll = fw::FeedDetector::new_gated(HZ);
+        let scroll = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 1_500_000_000u64;
         for _ in 0..30 {
@@ -1217,7 +1217,7 @@ mod suite {
          * 2. Heavy continuous turnaround-exposed workload (~900 permille):
          * engages once busy share reaches 600 permille and holds across rollovers.
          */
-        let heavy = fw::FeedDetector::new_gated(HZ);
+        let heavy = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 2_000_000_000u64;
         for step in 0..600u32 {
@@ -1246,7 +1246,7 @@ mod suite {
          * 3. Genuine refill_bound (50% busy, idle*4 >= busy) still engages
          * immediately after 8 ms without waiting for a 200 ms busy window.
          */
-        let refill = fw::FeedDetector::new_gated(HZ);
+        let refill = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 3_000_000_000u64;
         for _ in 0..20 {
@@ -1261,7 +1261,7 @@ mod suite {
          * spacing + 2.4 ms CPU gap, ~750 permille) still engages turnaround
          * boost and lingers across the CPU gap.
          */
-        let cpu_limited = fw::FeedDetector::new_gated(HZ);
+        let cpu_limited = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 4_000_000_000u64;
         for frame in 0..25u32 {
@@ -1283,7 +1283,7 @@ mod suite {
          * 5. 25 ms shader-compile hitch at 85% duty must re-engage promptly
          * once work resumes instead of staying off for 100-300 ms.
          */
-        let hitch = fw::FeedDetector::new_gated(HZ);
+        let hitch = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 5_000_000_000u64;
         for step in 0..400u32 {
@@ -1308,7 +1308,7 @@ mod suite {
          * ~500 permille holds boost cleanly through turnaround passes without
          * thrashing (cold ~540 permille suppression is covered in case 1).
          */
-        let hold = fw::FeedDetector::new_gated(HZ);
+        let hold = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 1_000_000u64;
         let mut now = 6_000_000_000u64;
         for _ in 0..200 {

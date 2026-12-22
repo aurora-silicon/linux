@@ -377,6 +377,7 @@ impl Firmware {
         let g18_dir_lanes = crate::hal400::sma_dir_lanes(g18_sma_masks);
         let g18_cores_per_cluster = topo.num_cores_per_cluster;
         let pool_windows = crate::queue::sksm_pool_windows(spec, topo.num_clusters_total);
+        let feed = FeedDetector::new_boxed(crate::fence::COMMAND_TIMESTAMP_HZ)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -417,8 +418,7 @@ impl Firmware {
                 m5_effort_fast: power::M5EffortFastpath::new(),
                 clpc_raw: AtomicU64::new(0), clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy <- new_spinlock_irq!(false),
-                // Avoid staging the per-ASID arrays on the stack before pinning.
-                feed: const { FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ) },
+                feed,
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
                 rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,

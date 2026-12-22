@@ -616,7 +616,7 @@ pub(crate) struct Firmware {
     /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
     #[pin]
     pmp_floor_busy: SpinLockIrq<bool>,
-    feed: FeedDetector,
+    feed: KBox<FeedDetector>,
     feed_qos: AtomicU64,
     feed_work: AtomicU64,
     rx_util_applied: AtomicI32,

@@ -236,6 +236,26 @@ pub(crate) const fn syncobj_wait_hint_ms(feed_wanted: bool, feed_bound: bool) ->
     }
 }
 
+#[derive(Clone, Copy)]
+struct IntervalUpdate {
+    old_prev_end: u64,
+    old_covered_lo: u64,
+    old_last_end: u64,
+    u_lo: u64,
+    u_hi: u64,
+    prefix: u64,
+    suffix: u64,
+    overlaps_cur: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RunEval {
+    run_span: u64,
+    pre_span: u64,
+    pre_busy: u64,
+    post_busy: u64,
+}
+
 pub(crate) struct FeedDetector {
     counter_hz: u64,
     max_refill_ticks: u64,
@@ -246,19 +266,30 @@ pub(crate) struct FeedDetector {
     busy_win_start: AtomicU64,
     busy_win_prev: AtomicU64,
     busy_win_cur: AtomicU64,
+    prev_end: AtomicU64,
+    covered_lo: AtomicU64,
     last_start: AtomicU64,
+    global_run_start: AtomicU64,
+    global_run_busy: AtomicU64,
     exec_ticks: AtomicU64,
     unmeasured_pass: AtomicBool,
     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
     context_end: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_prev_end: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_covered_lo: [AtomicU64; crate::chip::MAX_ASIDS],
     context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
     context_run_start: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_run_busy: [AtomicU64; crate::chip::MAX_ASIDS],
     overlap_until: AtomicU64,
     pub(super) idle: AtomicU64,
     pub(super) busy: AtomicU64,
     streak: AtomicU32,
     pub(super) until: AtomicU64,
     bound_until: AtomicU64,
+    sustained_until: AtomicU64,
+    duty_hold: AtomicBool,
+    was_ultra_light: AtomicBool,
+    ultra_light_exit_ts: AtomicU64,
     pub(super) active: AtomicBool,
     pub(super) pending: AtomicBool,
     stopping: AtomicBool,
@@ -279,38 +310,10 @@ impl FeedDetector {
     const TURNAROUND_ENTER_DIV: u64 = 16;
     const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
     const OVERLAP_CONCURRENT_DIV: u64 = 4;
+    const DUTY_ENTER_PERMILLE: u64 = 120;
+    const DUTY_ENTER_ULTRA_LIGHT_PERMILLE: u64 = 200;
+    const DUTY_HOLD_PERMILLE: u64 = 40;
 
-    const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
-        Self {
-            counter_hz,
-            max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
-            turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
-                * Self::EWMA_WINDOW,
-            busy_window_ticks: counter_hz / Self::BUSY_WINDOW_PER_SEC,
-            last_end: AtomicU64::new(0),
-            busy_win_start: AtomicU64::new(0),
-            busy_win_prev: AtomicU64::new(0),
-            busy_win_cur: AtomicU64::new(0),
-            last_start: AtomicU64::new(0),
-            exec_ticks: AtomicU64::new(0),
-            unmeasured_pass: AtomicBool::new(false),
-            context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
-            context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
-            context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
-            context_run_start: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
-            overlap_until: AtomicU64::new(0),
-            idle: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-            streak: AtomicU32::new(0),
-            until: AtomicU64::new(0),
-            bound_until: AtomicU64::new(0),
-            active: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-        }
-    }
-
-    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn new_boxed(counter_hz: u64) -> Result<KBox<Self>> {
         let max_refill_ticks = counter_hz / Self::MAX_REFILL_PER_SEC;
         let min_run_ticks = counter_hz / Self::FEED_MIN_RUN_PER_SEC;
@@ -328,29 +331,36 @@ impl FeedDetector {
                 busy_win_start: AtomicU64::new(0),
                 busy_win_prev: AtomicU64::new(0),
                 busy_win_cur: AtomicU64::new(0),
+                prev_end: AtomicU64::new(0),
+                covered_lo: AtomicU64::new(0),
                 last_start: AtomicU64::new(0),
+                global_run_start: AtomicU64::new(0),
+                global_run_busy: AtomicU64::new(0),
                 exec_ticks: AtomicU64::new(0),
                 unmeasured_pass: AtomicBool::new(false),
                 context_tag <- pin_init::init_array_from_fn(|_| AtomicU32::new(u32::MAX)),
                 context_end <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_prev_end <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_covered_lo <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
                 context_streak <- pin_init::init_array_from_fn(|_| AtomicU32::new(0)),
                 context_run_start <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_run_busy <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
                 overlap_until: AtomicU64::new(0),
                 idle: AtomicU64::new(0),
                 busy: AtomicU64::new(0),
                 streak: AtomicU32::new(0),
                 until: AtomicU64::new(0),
                 bound_until: AtomicU64::new(0),
+                sustained_until: AtomicU64::new(0),
+                duty_hold: AtomicBool::new(false),
+                was_ultra_light: AtomicBool::new(false),
+                ultra_light_exit_ts: AtomicU64::new(0),
                 active: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )
-    }
-
-    pub(crate) const fn new_gated(counter_hz: u64) -> Self {
-        Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
 
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
@@ -453,13 +463,242 @@ impl FeedDetector {
         Self::busy_share_permille(prev, cur, end.saturating_sub(cur_start), w)
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
-        self.note_pass(context, start, end, now_ns, true);
+    /// Track the latest contiguous covered interval `[covered_lo, last_end]` with frozen
+    /// lower bound `prev_end`. Only passes overlapping or touching `[covered_lo, last_end]`
+    /// may lower `covered_lo`; disjoint out-of-order passes advance `prev_end` instead so
+    /// intervening idle gaps are never collapsed into the covered range.
+    fn update_interval(
+        prev_end: &AtomicU64,
+        covered_lo: &AtomicU64,
+        last_end: &AtomicU64,
+        start: u64,
+        end: u64,
+    ) -> IntervalUpdate {
+        let old_prev_end = prev_end.load(Ordering::Acquire);
+        let old_covered_lo = covered_lo.load(Ordering::Acquire);
+        let old_last_end = last_end.fetch_max(end, Ordering::AcqRel);
+        let pass = end - start;
+        if old_last_end == 0 {
+            prev_end.store(0, Ordering::Release);
+            covered_lo.store(start, Ordering::Release);
+            IntervalUpdate {
+                old_prev_end: 0,
+                old_covered_lo: start,
+                old_last_end: 0,
+                u_lo: 0,
+                u_hi: 0,
+                prefix: 0,
+                suffix: pass,
+                overlaps_cur: false,
+            }
+        } else if start >= old_last_end {
+            prev_end.store(old_last_end, Ordering::Release);
+            covered_lo.store(start, Ordering::Release);
+            IntervalUpdate {
+                old_prev_end: old_last_end,
+                old_covered_lo: start,
+                old_last_end,
+                u_lo: 0,
+                u_hi: 0,
+                prefix: 0,
+                suffix: pass,
+                overlaps_cur: false,
+            }
+        } else {
+            let overlaps_cur = end >= old_covered_lo;
+            let u_lo = start.max(old_prev_end);
+            let u_hi = end.min(old_covered_lo);
+            let prefix = u_hi.saturating_sub(u_lo);
+            if prefix > 0 {
+                if overlaps_cur {
+                    covered_lo.fetch_min(u_lo, Ordering::AcqRel);
+                } else {
+                    prev_end.fetch_max(u_hi, Ordering::AcqRel);
+                }
+            }
+            let suffix = end.saturating_sub(old_last_end);
+            IntervalUpdate {
+                old_prev_end,
+                old_covered_lo,
+                old_last_end,
+                u_lo,
+                u_hi,
+                prefix,
+                suffix,
+                overlaps_cur,
+            }
+        }
     }
 
+    fn update_run_window(
+        &self,
+        run_start: &AtomicU64,
+        run_busy: &AtomicU64,
+        iv: &IntervalUpdate,
+        start: u64,
+        end: u64,
+        paced: bool,
+        allow_reanchor: bool,
+        ultra_exit: u64,
+    ) -> (RunEval, u64) {
+        let union_add = iv.prefix.saturating_add(iv.suffix);
+        if paced {
+            run_start.store(start, Ordering::Release);
+            run_busy.store(union_add, Ordering::Release);
+            return (
+                RunEval {
+                    run_span: end - start,
+                    pre_span: 0,
+                    pre_busy: 0,
+                    post_busy: union_add,
+                },
+                union_add,
+            );
+        }
+        let mut rs = run_start.load(Ordering::Acquire);
+        if rs == 0 || (allow_reanchor && rs < ultra_exit) {
+            run_start.store(start, Ordering::Release);
+            run_busy.store(union_add, Ordering::Release);
+            return (
+                RunEval {
+                    run_span: end - start,
+                    pre_span: 0,
+                    pre_busy: 0,
+                    post_busy: union_add,
+                },
+                union_add,
+            );
+        }
+        if start >= iv.old_last_end && start > rs {
+            let pre_span = start - rs;
+            let pre_busy = run_busy.load(Ordering::Acquire).min(pre_span);
+            let next_busy = if self.min_run_ticks != 0
+                && pre_span >= self.min_run_ticks.saturating_mul(2)
+            {
+                let half = pre_span / 2;
+                rs = rs.saturating_add(half);
+                let nb = (pre_busy / 2).saturating_add(union_add);
+                run_start.store(rs, Ordering::Release);
+                run_busy.store(nb, Ordering::Release);
+                nb
+            } else {
+                let nb = pre_busy.saturating_add(union_add);
+                run_busy.store(nb, Ordering::Release);
+                nb
+            };
+            let run_span = end.saturating_sub(rs);
+            return (
+                RunEval {
+                    run_span,
+                    pre_span,
+                    pre_busy,
+                    post_busy: next_busy.min(run_span),
+                },
+                union_add,
+            );
+        }
+        let gap_before_cur = iv.old_covered_lo.saturating_sub(iv.old_prev_end);
+        let non_paced_gap = iv.old_prev_end != 0 && gap_before_cur < self.max_refill_ticks;
+        if !iv.overlaps_cur && !non_paced_gap && iv.suffix == 0 {
+            return (
+                RunEval { run_span: 0, pre_span: 0, pre_busy: 0, post_busy: 0 },
+                0,
+            );
+        }
+        if iv.prefix > 0 && iv.overlaps_cur && rs == iv.old_covered_lo && iv.u_lo < rs {
+            rs = iv.u_lo;
+            run_start.store(rs, Ordering::Release);
+        }
+        let in_win_prefix = if iv.prefix > 0 && iv.u_hi > rs {
+            iv.u_hi.saturating_sub(iv.u_lo.max(rs))
+        } else {
+            0
+        };
+        let add = in_win_prefix.saturating_add(iv.suffix);
+        let new_end = end.max(iv.old_last_end);
+        let run_span = new_end.saturating_sub(rs);
+        let mut next_busy = 0;
+        let _ = run_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            next_busy = v.saturating_add(add).min(run_span);
+            Some(next_busy)
+        });
+        if self.min_run_ticks != 0 && run_span >= self.min_run_ticks.saturating_mul(2) {
+            let half = run_span / 2;
+            run_start.store(rs.saturating_add(half), Ordering::Release);
+            run_busy.store(next_busy / 2, Ordering::Release);
+        }
+        (
+            RunEval {
+                run_span,
+                pre_span: 0,
+                pre_busy: 0,
+                post_busy: next_busy,
+            },
+            add,
+        )
+    }
+
+    #[inline]
+    fn duty_passes(busy: u64, span: u64, threshold: u64) -> bool {
+        span != 0
+            && busy != 0
+            && busy.saturating_mul(1000) >= span.saturating_mul(threshold)
+    }
+
+    /// Evaluate whether a run window satisfies `threshold` permille duty:
+    /// - Cycle-aligned pre-pass ratio `[rs, start]` for steady `>= min_run_ticks` streams
+    ///   (zero fencepost bias, zero trailing-gap lag).
+    /// - Post-pass ratio with a worst-case `max_refill_ticks` trailing-gap guard for
+    ///   `>= min_run_ticks` runs (eliminates trailing-burst fencepost bias across overlaps
+    ///   and halvings without excluding ongoing continuous bursts).
+    /// - When `allow_sub_min_run` is set, sub-`min_run_ticks` bursts are evaluated against a
+    ///   `2 * min_run_ticks` (16 ms) frame budget so 4-7.9 ms 60/120 fps GPU-bound frames
+    ///   stay boosted while sub-millisecond compositor/scroll bursts stay filtered.
+    #[inline]
+    fn eval_duty_ok(&self, ev: &RunEval, threshold: u64, allow_sub_min_run: bool) -> bool {
+        if ev.pre_span >= self.min_run_ticks
+            && Self::duty_passes(ev.pre_busy, ev.pre_span, threshold)
+        {
+            return true;
+        }
+        if ev.run_span >= self.min_run_ticks {
+            let guarded_span = ev.run_span.saturating_add(self.max_refill_ticks);
+            Self::duty_passes(ev.post_busy, guarded_span, threshold)
+        } else if allow_sub_min_run {
+            let frame_span = self.min_run_ticks.saturating_mul(2);
+            Self::duty_passes(ev.post_busy, frame_span, threshold)
+        } else {
+            false
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+        self.note_pass_tier(context, start, end, now_ns, true, false);
+    }
+
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note_pass(
         &self, context: u32, start: u64, end: u64, now_ns: u64, measured: bool,
+    ) {
+        self.note_pass_tier(context, start, end, now_ns, measured, false);
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn note_with_tier(
+        &self, context: u32, start: u64, end: u64, now_ns: u64, ultra_light: bool,
+    ) {
+        self.note_pass_tier(context, start, end, now_ns, true, ultra_light);
+    }
+
+    pub(crate) fn note_pass_tier(
+        &self,
+        context: u32,
+        start: u64,
+        end: u64,
+        now_ns: u64,
+        measured: bool,
+        ultra_light: bool,
     ) {
         if !measured {
             self.unmeasured_pass.store(true, Ordering::Release);
@@ -471,57 +710,179 @@ impl FeedDetector {
         } else {
             0
         };
-        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+        let global_iv = Self::update_interval(
+            &self.prev_end,
+            &self.covered_lo,
+            &self.last_end,
+            start,
+            end,
+        );
+        let global_prev = global_iv.old_last_end;
+        let union_add = global_iv.prefix.saturating_add(global_iv.suffix);
+        let gap_before_cur = global_iv.old_covered_lo.saturating_sub(global_iv.old_prev_end);
+        let non_paced_gap =
+            global_iv.old_prev_end != 0 && gap_before_cur < self.max_refill_ticks;
         if global_prev != 0 && end <= global_prev {
             if measured {
                 self.exec_ticks.fetch_add(pass, Ordering::Relaxed);
+            }
+            let (_, g_add) = if global_iv.prefix > 0 {
+                self.update_run_window(
+                    &self.global_run_start,
+                    &self.global_run_busy,
+                    &global_iv,
+                    start,
+                    end,
+                    false,
+                    false,
+                    0,
+                )
+            } else {
+                (RunEval { run_span: 0, pre_span: 0, pre_busy: 0, post_busy: 0 }, 0)
+            };
+            let tag = self.context_tag[slot].load(Ordering::Acquire);
+            if tag == context {
+                let ctx_iv = Self::update_interval(
+                    &self.context_prev_end[slot],
+                    &self.context_covered_lo[slot],
+                    &self.context_end[slot],
+                    start,
+                    end,
+                );
+                let ctx_paced = ctx_iv.old_last_end == 0
+                    || (start >= ctx_iv.old_last_end
+                        && start - ctx_iv.old_last_end >= self.max_refill_ticks);
+                if ctx_paced {
+                    self.context_streak[slot].store(1, Ordering::Release);
+                } else if start >= ctx_iv.old_last_end {
+                    let _ = self.context_streak[slot].try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some((v + 1).min(Self::STREAK_MAX)),
+                    );
+                }
+                let _ = self.update_run_window(
+                    &self.context_run_start[slot],
+                    &self.context_run_busy[slot],
+                    &ctx_iv,
+                    start,
+                    end,
+                    ctx_paced,
+                    false,
+                    0,
+                );
+            } else if tag == u32::MAX
+                && self.context_tag[slot]
+                    .compare_exchange(u32::MAX, context, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.context_prev_end[slot].store(0, Ordering::Release);
+                self.context_covered_lo[slot].store(start, Ordering::Release);
+                self.context_end[slot].store(end, Ordering::Release);
+                self.context_streak[slot].store(1, Ordering::Release);
+                self.context_run_start[slot].store(start, Ordering::Release);
+                self.context_run_busy[slot].store(pass, Ordering::Release);
+            }
+            if g_add > 0 {
+                if non_paced_gap {
+                    let ewma_add = g_add.min(gap_before_cur);
+                    let _ = self.idle.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_sub(ewma_add))
+                    });
+                    let _ = self.busy.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_add(ewma_add))
+                    });
+                } else if global_iv.overlaps_cur {
+                    let _ = self.busy.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_add(g_add))
+                    });
+                }
             }
             return;
         }
         let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
         let busy_permille = self.note_busy_window(eff_start, end);
+        let ooo_start = prev_start != 0 && start < prev_start;
         if measured {
-            let add = if prev_start != 0 && start < prev_start {
+            let add = if ooo_start {
                 pass
             } else {
                 end - eff_start
             };
             self.exec_ticks.fetch_add(add, Ordering::Relaxed);
         }
-        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+        let was_ultra = self.was_ultra_light.swap(ultra_light, Ordering::AcqRel);
+        let hold_now = self.duty_hold.load(Ordering::Acquire);
+        if was_ultra && !ultra_light && !hold_now {
+            self.ultra_light_exit_ts.store(start, Ordering::Release);
+        }
+        let ultra_exit = self.ultra_light_exit_ts.load(Ordering::Acquire);
+        let allow_reanchor = !ultra_light && !hold_now;
         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
-        let ctx_prev = if prev_tag == context {
-            self.context_end[slot].fetch_max(end, Ordering::AcqRel)
+        let ctx_iv = if prev_tag == context {
+            Self::update_interval(
+                &self.context_prev_end[slot],
+                &self.context_covered_lo[slot],
+                &self.context_end[slot],
+                start,
+                end,
+            )
         } else {
+            self.context_prev_end[slot].store(0, Ordering::Release);
+            self.context_covered_lo[slot].store(start, Ordering::Release);
             self.context_end[slot].store(end, Ordering::Release);
-            0
+            IntervalUpdate {
+                old_prev_end: 0,
+                old_covered_lo: start,
+                old_last_end: 0,
+                u_lo: 0,
+                u_hi: 0,
+                prefix: 0,
+                suffix: pass,
+                overlaps_cur: false,
+            }
         };
+        let ctx_prev = ctx_iv.old_last_end;
         let ctx_paced = ctx_prev == 0
             || (start >= ctx_prev && start - ctx_prev >= self.max_refill_ticks);
-        let (ctx_streak, ctx_run_start) = if ctx_paced {
+        let ctx_streak = if ctx_paced {
             self.context_streak[slot].store(1, Ordering::Release);
-            self.context_run_start[slot].store(start, Ordering::Release);
-            (1u32, start)
+            1u32
         } else {
-            let s = match self.context_streak[slot].try_update(
+            match self.context_streak[slot].try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 |v| Some((v + 1).min(Self::STREAK_MAX)),
             ) {
                 Ok(v) => (v + 1).min(Self::STREAK_MAX),
                 Err(_) => 1,
-            };
-            let rs = self.context_run_start[slot].load(Ordering::Acquire);
-            let rs = if rs == 0 {
-                self.context_run_start[slot].store(start, Ordering::Release);
-                start
-            } else { rs };
-            (s, rs)
+            }
         };
+        let (ctx_eval, _) = self.update_run_window(
+            &self.context_run_start[slot],
+            &self.context_run_busy[slot],
+            &ctx_iv,
+            start,
+            end,
+            ctx_paced,
+            allow_reanchor,
+            ultra_exit,
+        );
         let ctx_sustained =
-            ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
+            ctx_streak >= Self::STREAK_ON && ctx_eval.run_span >= self.min_run_ticks;
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let (global_eval, _) = self.update_run_window(
+            &self.global_run_start,
+            &self.global_run_busy,
+            &global_iv,
+            start,
+            end,
+            paced,
+            allow_reanchor,
+            ultra_exit,
+        );
         let overlap = if global_prev > ctx_prev && start < global_prev {
             end.min(global_prev) - start
         } else { 0 };
@@ -537,10 +898,47 @@ impl FeedDetector {
         } else if start >= prev {
             let gap = start - prev;
             if gap < self.max_refill_ticks { (gap, pass) } else { (0, pass) }
+        } else if global_iv.prefix > 0 {
+            (0, union_add)
         } else if end > prev { (0, end - prev) } else { (0, 0) };
         let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
             (self.idle.load(Ordering::Acquire), self.busy.load(Ordering::Acquire))
-        } else { (Self::decay_add(&self.idle, idle), Self::decay_add(&self.busy, busy)) };
+        } else {
+            if global_iv.prefix > 0 && non_paced_gap {
+                let idle_sub = global_iv.prefix.min(gap_before_cur);
+                let _ = self.idle.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(idle_sub))
+                });
+            }
+            (Self::decay_add(&self.idle, idle), Self::decay_add(&self.busy, busy))
+        };
+        if paced || !self.force_full_effort(now_ns) {
+            self.duty_hold.store(false, Ordering::Release);
+        }
+        let duty_threshold = if self.duty_hold.load(Ordering::Acquire) {
+            Self::DUTY_HOLD_PERMILLE
+        } else if ultra_light {
+            Self::DUTY_ENTER_ULTRA_LIGHT_PERMILLE
+        } else {
+            Self::DUTY_ENTER_PERMILLE
+        };
+        let ctx_duty_ok = ctx_sustained && self.eval_duty_ok(&ctx_eval, duty_threshold, false);
+        let burst_duty_ok = self.eval_duty_ok(&global_eval, duty_threshold, true);
+        /*
+         * Duty gates:
+         * - ctx_duty_ok: per-context sliding window (8-16 ms) passes the enter/hold duty floor.
+         * - burst_duty_ok: run-scoped global burst window passes the enter/hold floor (using a
+         *   16 ms frame budget for sub-8 ms bursts so 4-7.9 ms 60/120 fps GPU-bound frames stay
+         *   boosted while sub-millisecond compositor bursts stay filtered).
+         * - streak: consecutive non-paced passes across all contexts (>= STREAK_ON) required
+         *   alongside duty_ok before arming wanted() or bound_until.
+         */
+        let duty_ok = burst_duty_ok || ctx_duty_ok;
+        if ctx_sustained && duty_ok {
+            self.sustained_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+            self.duty_hold.store(true, Ordering::Release);
+        }
         let streak = if paced {
             self.streak.store(0, Ordering::Release);
             0
@@ -552,7 +950,7 @@ impl FeedDetector {
                 Err(_) => 0,
             }
         };
-        if streak < Self::STREAK_ON { return; }
+        if streak < Self::STREAK_ON || !duty_ok { return; }
         let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
         let hold = self.active.load(Ordering::Acquire)
             && now_ns < self.until.load(Ordering::Acquire);
@@ -567,6 +965,7 @@ impl FeedDetector {
         if refill_bound || turnaround_exposed {
             if ctx_sustained {
                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+                self.duty_hold.store(true, Ordering::Release);
                 if !self.active.swap(true, Ordering::AcqRel) {
                     self.pending.store(true, Ordering::Release);
                 }
@@ -574,6 +973,7 @@ impl FeedDetector {
         } else if !turnaround_candidate {
             self.bound_until
                 .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+            self.duty_hold.store(true, Ordering::Release);
         }
     }
 
@@ -593,6 +993,17 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn sustained(&self, now_ns: u64) -> bool {
         self.bound(now_ns) || self.wanted(now_ns)
+    }
+
+    #[inline]
+    fn sustained_duty(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && now_ns < self.sustained_until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn force_full_effort(&self, now_ns: u64) -> bool {
+        self.wanted(now_ns) || self.bound(now_ns) || self.sustained_duty(now_ns)
     }
 
     #[inline]
@@ -1036,9 +1447,12 @@ impl Firmware {
                         continue;
                     }
                     let asid = ent.asid;
+                    let ultra_light = self.clpc_is_ultra_light();
                     let (r, more) = ent.slot.retire_hardirq_into(
                         hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
-                            self.feed.note_pass(asid, start, end, now_ns, measured);
+                            self.feed.note_pass_tier(
+                                asid, start, end, now_ns, measured, ultra_light,
+                            );
                         },
                     );
                     retired = retired.saturating_add(r);
@@ -1543,9 +1957,12 @@ impl Firmware {
                     if let Some(ent) = slots[ev as usize].as_ref() {
                         let hw_stamp = Self::completion_stamp(ent);
                         let asid = ent.asid;
+                        let ultra_light = self.clpc_is_ultra_light();
                         let (retired, slot_more) = ent.slot.retire_hardirq_into(
                             hw_stamp, gpu_ts, &mut batch, |start, end, measured| {
-                                self.feed.note_pass(asid, start, end, now_ns, measured);
+                                self.feed.note_pass_tier(
+                                    asid, start, end, now_ns, measured, ultra_light,
+                                );
                             },
                         );
                         more = slot_more;
