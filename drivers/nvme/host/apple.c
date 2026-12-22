@@ -2110,11 +2110,23 @@ static void apple_nvme_reset_fenced(struct apple_nvme *anv)
 	apple_nvme_cancel_tagsets(anv);
 }
 
-static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
+/*
+ * Freeze the I/O queues for a disable. The reset that follows unfreezes them
+ * once, so a second disable before that must not freeze them again.
+ */
+static void apple_nvme_start_freeze(struct apple_nvme *anv)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
+
+	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
+	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
+		nvme_start_freeze(&anv->ctrl);
+}
+
+static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
+{
 	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	bool dead = false, freeze = false, stopped = false;
+	bool dead = false, stopped = false;
 	unsigned long flags;
 
 	if (apple_rtkit_is_crashed(anv->rtk))
@@ -2124,17 +2136,13 @@ static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
 	if (csts & NVME_CSTS_CFS)
 		dead = true;
 
-	if (state == NVME_CTRL_LIVE ||
-	    state == NVME_CTRL_RESETTING) {
-		freeze = true;
-		nvme_start_freeze(&anv->ctrl);
-	}
+	apple_nvme_start_freeze(anv);
 
 	/*
 	 * Give the controller a chance to complete all entered requests if
 	 * doing a safe shutdown.
 	 */
-	if (!dead && shutdown && freeze)
+	if (!dead && shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
 		nvme_wait_freeze_timeout(&anv->ctrl);
 
 	nvme_quiesce_io_queues(&anv->ctrl);
@@ -2325,7 +2333,6 @@ static int apple_nvme_send_shn(struct apple_nvme *anv, unsigned int timeout_ms)
 
 static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 {
-	enum nvme_ctrl_state state;
 	unsigned int timeout_ms;
 	unsigned long flags;
 	int ret;
@@ -2334,10 +2341,7 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	if (apple_nvme_m5_retained(anv) || apple_nvme_m5_fenced(anv))
 		return -EIO;
 
-	state = nvme_ctrl_state(&anv->ctrl);
-	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
-	    !test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags))
-		nvme_start_freeze(&anv->ctrl);
+	apple_nvme_start_freeze(anv);
 	if (shutdown && test_bit(NVME_CTRL_FROZEN, &anv->ctrl.flags) &&
 	    !apple_rtkit_is_crashed(anv->rtk))
 		nvme_wait_freeze_timeout(&anv->ctrl);
