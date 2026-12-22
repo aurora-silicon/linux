@@ -126,14 +126,6 @@
 	apple,clock-protection = <&ps_prot 8>;
 };
 
-/*
- * The M4 PMGR policy disables ps_dptx_phy, which the shared boot
- * framebuffer lists; as on the J713, the loader keeps the display on.
- */
-&framebuffer0 {
-	/delete-property/ power-domains;
-};
-
 &i2c0 {
 	status = "okay";
 };

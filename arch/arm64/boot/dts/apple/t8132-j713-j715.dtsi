@@ -13,10 +13,6 @@
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>
 
-&framebuffer0 {
-	/delete-property/ power-domains;
-};
-
 &typec0 {
 	label = "USB-C native client";
 };

@@ -50,6 +50,7 @@
 };
 
 &framebuffer0 {
+	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 	panel = <&fb_panel>;
 };
 
