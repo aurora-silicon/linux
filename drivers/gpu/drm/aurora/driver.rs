@@ -218,6 +218,16 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
 }
 
+/// A deep sleep that [`sleep_prepare`] would refuse goes to s2idle instead.
+///
+/// # Safety
+///
+/// `dev` must be the bound `AuroraPlatformDriver` device this was registered for.
+unsafe extern "C" fn sleep_vetoes_deep(dev: *mut bindings::device) -> bool {
+    // SAFETY: the sleep core asks only until the driver unbinds.
+    unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_vetoes_deep())
+}
+
 /// # Safety
 ///
 /// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
@@ -885,6 +895,9 @@ impl platform::Driver for AuroraPlatformDriver {
                 ) {
                     dev_warn!(dev, "Stage A controls unavailable: {:?}\n", e);
                 }
+            }
+            if let Err(e) = crate::shim::sleep_deep_veto(raw_dev, sleep_vetoes_deep) {
+                dev_warn!(dev, "deep sleep has no s2idle fallback for this GPU: {:?}\n", e);
             }
             let fw_ver = fw.fw_version();
             let mut dt_ver = [0u32; 3];
