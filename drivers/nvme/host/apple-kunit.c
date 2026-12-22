@@ -2306,6 +2306,45 @@ static void apple_nvme_test_m5_check_media_drops_srcu(struct kunit *test)
 	cleanup_srcu_struct(&anv->ctrl.srcu);
 }
 
+static void apple_nvme_test_t6041_axi2af_gating(struct kunit *test)
+{
+	u32 *regs;
+	void __iomem *base;
+
+	KUNIT_EXPECT_NE(test, apple_nvme_t6040_hw.quirks & NVME_QUIRK_NO_APST,
+			0UL);
+
+	regs = kunit_kcalloc(test, APPLE_NVME_AXI2AF_MIN_SIZE / sizeof(u32),
+			     sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	base = (__force void __iomem *)regs;
+
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nvme_arm_axi2af_gating(NULL,
+							APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_FALSE(test,
+			   apple_nvme_arm_axi2af_gating(base,
+							APPLE_NVME_AXI2AF_MIN_SIZE - 4));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0U);
+
+	/* Arm bit 0 while preserving existing upper bits. */
+	regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)] = 0xa5a50000;
+	regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)] = 0x5a5a0002;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nvme_arm_axi2af_gating(base,
+						       APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0xa5a50001U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0x5a5a0003U);
+
+	/* Repeated call is idempotent. */
+	KUNIT_EXPECT_TRUE(test,
+			  apple_nvme_arm_axi2af_gating(base,
+						       APPLE_NVME_AXI2AF_MIN_SIZE));
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN0 / sizeof(u32)], 0xa5a50001U);
+	KUNIT_EXPECT_EQ(test, regs[APPLE_NVME_AXI2AF_EN1 / sizeof(u32)], 0x5a5a0003U);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -2340,6 +2379,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_m5_admin_freeze_non_owner),
 	KUNIT_CASE(apple_nvme_test_m5_prepare_checks_before_media),
 	KUNIT_CASE(apple_nvme_test_m5_check_media_drops_srcu),
+	KUNIT_CASE(apple_nvme_test_t6041_axi2af_gating),
 	{}
 };
 

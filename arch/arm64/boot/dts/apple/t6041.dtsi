@@ -870,6 +870,14 @@
 #include "t604x-usb4-mbox.dtsi"
 };
 
+&nvme {
+	reg = <0x4 0x4dcc0000 0x0 0x10000>,
+	      <0x4 0x09600000 0x0 0x4000>,
+	      <0x4 0x0dcc0000 0x0 0x60000>,
+	      <0x4 0x0b000100 0x0 0x10>;
+	reg-names = "nvme", "ans", "nvmmu", "axi2af";
+};
+
 &pmgr {
 	ps_aes: power-controller@1b0 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
