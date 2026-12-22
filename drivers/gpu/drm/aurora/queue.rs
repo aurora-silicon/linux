@@ -633,6 +633,100 @@ pub(crate) fn same_pair_log_through(
     if prior > 1 && prior < rseq { log.through(rseq - prior, pair) } else { Through::Newest }
 }
 
+/// The fragment waits in a render pair's tiling ring. The ring runs in order, so tiling is also
+/// behind every wait that earlier tiling made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TilingWaits {
+    /// The last fragment kick a wait names.
+    waited: u64,
+    /// The pair's newest fragment kick, and its stamp, when tiling last named a render.
+    full: (u64, u64),
+}
+
+impl TilingWaits {
+    /// The fragment kick the next tiling waits for, if any. `target` is the kick of the later of
+    /// the renders its two stages name, `newest` the kick and stamp of the pair's previous render
+    /// and `retired` the last stamp the pair retired.
+    ///
+    /// Tiling that names a render (`named`) waits for `target`. Other tiling relies on the ring: a
+    /// wait for `newest` ahead of it would also keep its partial renders behind the fragment pass
+    /// it depends on. An exact wait may leave that pass out, so such tiling waits for `target`
+    /// itself, up to the newest pass a wait ahead of it could have named.
+    pub(crate) fn next(
+        &mut self, named: bool, target: Option<u64>, newest: (u64, u64), retired: u64,
+    ) -> Option<u64> {
+        if named { self.full = newest; }
+        let mut kick = target?;
+        if !named {
+            let (full, stamp) = self.full;
+            kick = kick.min(full);
+            if stamp <= retired || kick <= self.waited { return None; }
+        }
+        self.waited = self.waited.max(kick);
+        Some(kick)
+    }
+}
+
+/// The fragment stamp a Classic render's tiling waits for, if any. When the tiler heap overflows,
+/// a partial render runs this render's fragment work while it still tiles, so tiling that names a
+/// render waits for the later of the two stages' renders. A pair's fragment ring runs in order, so
+/// one stamp covers that render and those before it. InitBM takes the place of the wait of the
+/// render that carries it. `own` is this render and `retired` the last kick the pair retired.
+pub(crate) fn classic_ta_fs_wait(
+    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, tiling: &mut TilingWaits, retired: u64,
+    initbm_live: bool,
+) -> Option<u32> {
+    let newest = own.kick.saturating_sub(1);
+    let target = if !render_covered(cmd) {
+        None
+    } else if initbm_live {
+        Some(newest)
+    } else {
+        let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
+        match same_pair_log_through(log, cmd.rseq, back, 0) {
+            Through::Nothing => None,
+            // A mark of an earlier pipe names no stamp this one has to reach.
+            Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
+                Some(newest)
+            }
+            Through::At(m) => (m.kick > retired).then_some(m.kick),
+            Through::Newest => Some(newest),
+        }
+    };
+    let named = cmd.render.ta_prior_render != 0 && !own.initbm;
+    tiling.next(named, target, (newest, newest), retired)
+        .map(|kick| RenderMark { kick, ..own }.classic_target())
+}
+
+/// The tiling stamp a clustered Classic render waits for before it reuses an earlier render's
+/// tilemap range: none when the fragment wait already covers that render.
+pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Option<u32> {
+    owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
+}
+
+/// The later of the renders the two stages of a HAL200 render name, unless it has retired.
+pub(crate) fn hal200_ta_through(
+    log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,
+) -> Through {
+    if !render_covered(cmd) { return Through::Nothing; }
+    let back = cmd.rseq.saturating_sub(render_prefix_target(cmd));
+    match same_pair_log_through(log, cmd.rseq, back, pair) {
+        Through::At(m) if m.stamp <= retired => Through::Nothing,
+        through => through,
+    }
+}
+
+/// The fragment kick the tiling of a HAL200 render waits for on a queue's only pair, if any, as
+/// [`classic_ta_fs_wait`]. No dependency class of its kicks holds fragment work for the completion
+/// of the pair's previous fragment, so tiling carries that wait. `through` is what
+/// [`hal200_ta_through`] found and `newest` the kick and stamp of the pair's previous render.
+pub(crate) fn hal200_ta_fs_wait(
+    cmd: &DecodedCmd, through: Through, tiling: &mut TilingWaits, newest: (u64, u64), retired: u64,
+) -> Option<u64> {
+    let target = fs_kick_through(Some((0, newest.0)), through).map(|(_, ts)| ts);
+    tiling.next(cmd.render.ta_prior_render != 0, target, newest, retired)
+}
+
 #[allow(clippy::too_many_arguments)]
 // M5 TA-over-3D hazard: dependent passes must gate TA on prior 3D (class 2) even on same pair.
 pub(crate) fn m5_same_pair_order(
@@ -4495,6 +4589,7 @@ pub(crate) struct SksmRenderGraph {
     fs_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
     last_target_stamp: Option<u32>,
     submitted: u64,
+    tiling: TilingWaits,
     wn_since: Option<u64>,
     room_since: Option<u64>,
     obj_pred: u32,
@@ -5489,7 +5584,8 @@ impl SksmRenderGraph {
                 ta_rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 fs_rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 last_target_stamp: None,
-                submitted: 0, wn_since: None, room_since: None, obj_pred, cluster_affinity: 0,
+                submitted: 0, tiling: TilingWaits::default(), wn_since: None, room_since: None,
+                obj_pred, cluster_affinity: 0,
                 m5_installed: false, m5_install_end: None, consume_since: None,
                 policy: *policy, owner_pid, started: 0, registered: None,
                 registered_sleep_epoch,
@@ -9448,7 +9544,6 @@ impl Queue {
         let target_stamp = mark.classic_target();
         let is_first_r = !pipe.registered;
         let prev_submitted = pipe.submitted;
-        let prev_fs_target = pipe.last_target;
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.next_slot = (rslot + 1) % active_slots;
@@ -9530,6 +9625,21 @@ impl Queue {
         });
         let ta_head_before = pipe.ta_head;
         let mut ta_head = ta_head_before;
+        let fs_wait = if render_in_flight && prev_submitted > 0 {
+            classic_ta_fs_wait(
+                &g.render_log, cmd, mark, &mut pipe.tiling, st.stamp_slot.retired_lockless(),
+                initbm_live,
+            )
+        } else { None };
+        if let Some(target) = fs_wait {
+            // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    rw, ta_bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
+                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp, initbm_live,
+                );
+            }
+        }
         let mut ta_waited_kick = 0u64;
         if acq.init_buffer && (ta_comp_bar.is_some() || is_g15_abi) {
             let init_bar = if is_g15_abi {
@@ -9554,21 +9664,9 @@ impl Queue {
                 push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
             }
         }
-        let mut ta_waited_prior_fs = false;
-        if !acq.init_buffer && render_in_flight
-            && cmd.render.ta_prior_render != 0 && prev_submitted > 0 {
-            // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-            unsafe {
-                push_classic_barrier(
-                    rw, ta_bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    rrefs.fw_stamp[1], prev_fs_target, pipe.fs_event_id, target_stamp, initbm_live,
-                );
-            }
-            ta_waited_prior_fs = true;
-        }
-        // InitBM and a wait for the immediately preceding FS already order
-        // prior TAs. Otherwise only scratch reuse introduces a TA dependency.
-        if let Some(target) = ct_wait.filter(|_| !acq.init_buffer && !ta_waited_prior_fs) {
+        // InitBM orders all prior TAs and a wait for an FS those up to its render.
+        // Otherwise only scratch reuse introduces a TA dependency.
+        if let Some(target) = classic_ct_wait(ct_wait, fs_wait).filter(|_| !acq.init_buffer) {
             // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
@@ -9831,7 +9929,13 @@ impl Queue {
                     &g.render_log, cmd.rseq, cmd.render.frag_prior_render, rend_pair,
                 ),
             )
-        } else { (Through::Newest, Through::Newest) };
+        } else if paired_hal200 {
+            // `hazards` holds the waits of both stages.
+            (Through::Nothing, Through::Newest)
+        } else {
+            let retired = rend_slot.retired_lockless();
+            (hal200_ta_through(&g.render_log, cmd, rend_pair, retired), Through::Newest)
+        };
         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
         let wn_turn = match (wn, wn_share) {
             (Some(claim), _) => WnTurn::Own(claim),
@@ -9933,8 +10037,12 @@ impl Queue {
             )
         } else {
             M5SamePairOrder {
-                ta_wait_ts: (!paired_hal200 && ordinal > 0 && cmd.render.ta_prior_render != 0)
-                    .then_some(prev_ts),
+                ta_wait_ts: if paired_hal200 || ordinal == 0 { None } else {
+                    hal200_ta_fs_wait(
+                        cmd, ta_log_through, &mut sr.tiling,
+                        (prev_ts, stamp_val.saturating_sub(1)), rend_slot.retired_lockless(),
+                    )
+                },
                 skip_same_pair_hazard_ta: false, fs_parent_class: 3, fs_aux_control: 3,
             }
         };

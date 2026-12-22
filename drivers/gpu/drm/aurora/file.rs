@@ -708,7 +708,7 @@ impl AuroraFile {
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
-        /* Only a queue with two render pairs can skip a later dependency. */
+        /* Tiling can start beside a later fragment pass the render does not need. */
         if render_limits.render_prior {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
