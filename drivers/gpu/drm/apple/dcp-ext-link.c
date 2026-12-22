@@ -407,11 +407,11 @@ release_link:
 		unsigned int i;
 
 		step = "draining the retained epoch";
-		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_rtkit_flush_rx(dcp);
 		for (i = 0; i < ARRAY_SIZE(endpoints); i++)
 			if (!IS_ERR_OR_NULL(endpoints[i]))
 				flush_workqueue(endpoints[i]->wq);
-		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_rtkit_flush_rx(dcp);
 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(5000));
 		for (i = 0; !ret && i < ARRAY_SIZE(endpoints); i++)
 			if (!IS_ERR_OR_NULL(endpoints[i]) && !afk_host_idle(endpoints[i]))
