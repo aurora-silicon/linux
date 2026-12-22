@@ -163,7 +163,7 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_MODE_ROTATE_0 1
 struct platform_device { int unused; };
-struct apple_dcp { bool external_h17p; };
+struct apple_dcp { bool external_h17p; struct { bool single_full_frame; } hw; };
 struct apple_crtc { struct platform_device *dcp; };
 static struct platform_device host_dcp_pdev;
 static struct apple_dcp host_dcp_inst;
@@ -536,6 +536,14 @@ int main(int argc,char **argv) {
   assert(check()==0 && !last_can_position);
   plane.type=0; /* non-primary */
   assert(check()==0 && last_can_position);
+  /* Firmware 27 on the same pipe: marked by the hardware data instead. */
+  host_dcp_inst.external_h17p=false;
+  host_dcp_inst.hw.single_full_frame=true;
+  plane.type=DRM_PLANE_TYPE_PRIMARY;
+  assert(check()==0 && !last_can_position);
+  state.base.src=(struct drm_rect){0,0,2477<<16,1394<<16};
+  assert(check()==-ERANGE);
+  assert(last_min_scale==DRM_PLANE_NO_SCALING && last_max_scale==DRM_PLANE_NO_SCALING);
   puts("PASS H17P external scale bounds and primary positioning policy");
 #endif
   return 0;
@@ -735,7 +743,8 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
-    'h17p-external-scale-allowed': ('if (target && dcp_is_external_h17p(target))', 'if (false)'),
+    'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
+    'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),
     'inverted-scale-bounds': ('scaled ? 1 : FRAC_16_16(1, 4),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(2, 1),',
                               'scaled ? 1 : FRAC_16_16(1, 2),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(4, 1),'),

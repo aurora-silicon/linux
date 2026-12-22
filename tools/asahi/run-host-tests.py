@@ -1698,7 +1698,8 @@ ASAHI_TESTS = {
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
                                    'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
-                                   'init-sentinel', 'init-wall-sentinel'), out()),
+                                   'init-sentinel', 'init-wall-sentinel',
+                                   'due-without-smc'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],
@@ -2487,6 +2488,13 @@ APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
 
+# The runs that take 25 s or more on the 16-thread CI runner, slowest first. They start first: a slow run that starts
+# late keeps one job going after all the others are done. A name that no longer exists changes nothing.
+SLOWEST = ['apple-dcp', 'atc-usb3-tests --mutations', 'pciec-policy-tests', 'g15-pb-growth-tests --mutations',
+           'tb-dp-relink-hold-tests', 'qspi-nvram-tests', 'apple-dcp-plane-layout', 't6030-pmp-graph-tests --mutations',
+           'asahi-m4', 't6030-pmp-supplier-tests --mutations', 't8132-v27-connect-tests', 'tb-cio-sleep-tests']
+
+
 def registered(found, known, where):
     missing = sorted(found - known)
     gone = sorted(name for name in known if not (where / name).is_file())
@@ -2510,7 +2518,6 @@ def jobs(work, conf, dtc):
     if not ok:
         sys.exit(2)
     result = []
-    # The suites take longest, so start them first.
     for name, cwd, cmd, *expect in SUITES:
         d = work / name
         # Only ASan catches an unbounded legacy reply copy, so keep it on.
@@ -2538,7 +2545,7 @@ def jobs(work, conf, dtc):
     for name in ASAHI_SHELL:
         d = work / name
         result.append((name.removesuffix('.sh'), ['sh', str(ASAHI / name), str(d / 'out')], ROOT, PASS, d, {}))
-    return result
+    return sorted(result, key=lambda job: SLOWEST.index(job[0]) if job[0] in SLOWEST else len(SLOWEST))
 
 
 def kill_group(p):
