@@ -280,7 +280,12 @@ int main(int argc,char**argv){
   /* A move to another AP carries the connection on: still deferred. */
   m.connected=false;m.roam_moving=true;m.reg_deferral=false;reg_notify(&w,&request);
   assert(m.reg_generation==applied&&!m.reg_pending&&m.reg_deferral&&get_unaligned_le32(m.reg_desired.domain+16)==IEEE80211_CHAN_NO_IR);
-  m.roam_moving=false;
+  /* So does a join that has started, but not one that is being cancelled. */
+  m.roam_moving=false;m.connecting=true;m.reg_deferral=false;reg_notify(&w,&request);
+  assert(m.reg_generation==applied&&!m.reg_pending&&m.reg_deferral);
+  m.disconnecting=true;m.reg_deferral=false;reg_notify(&w,&request);
+  assert(m.reg_generation==applied+1&&m.reg_pending&&!m.reg_deferral);
+  m.connecting=m.disconnecting=m.reg_pending=false;
   m.stopping=true;unsigned n=m.reg_generation;request.alpha2[0]='U';reg_notify(&w,&request);assert(m.reg_generation==n);
  }
  puts("PASS");return 0;

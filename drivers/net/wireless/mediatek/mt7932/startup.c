@@ -745,11 +745,13 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 		return;
 	}
 	if (!m->reg_pending &&
-	    ((m->connected && !m->disconnecting) || m->roam_moving) &&
+	    (((m->connected || (m->connecting && !m->connect_held)) &&
+	      !m->disconnecting) || m->roam_moving) &&
 	    mt7932_reg_only_relaxes(&m->reg_desired, &reg) &&
 	    memcmp(&reg, &m->reg_desired, sizeof(reg))) {
-		/* A pass would end the connection, or the move to another AP
-		 * under way, only to permit more than the firmware now allows.
+		/* A pass would end the connection, or the join or move to
+		 * another AP under way, only to permit more than the firmware
+		 * now allows. iwd doesn't repeat a join that failed.
 		 * Keep the stricter applied domain and run the pass once the
 		 * connection has ended.
 		 */
