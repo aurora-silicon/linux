@@ -3801,6 +3801,7 @@ struct magicmouse_lifecycle_state {
 	int raw_request_ret;
 	unsigned int raw_request_calls;
 	bool fake_waveform;
+	bool fake_mouse2_report;
 	unsigned int waveform_reads;
 	size_t output_len;
 	unsigned int stop_calls;
@@ -3848,6 +3849,27 @@ static const __u8 magicmouse_test_mouse_rdesc[] = {
 	0x95, 0x02,	/*     Report Count (2) */
 	0x81, 0x06,	/*     Input (Data,Var,Rel) */
 	0xc0,		/*   End Collection */
+	0xc0,		/* End Collection */
+};
+
+/*
+ * A Mouse application with nothing but constant input, so hidinput_connect()
+ * maps no input, and a battery in feature report MOUSE2_REPORT_ID.
+ */
+static const __u8 magicmouse_test_no_input_rdesc[] = {
+	0x05, 0x01,	/* Usage Page (Generic Desktop) */
+	0x09, 0x02,	/* Usage (Mouse) */
+	0xa1, 0x01,	/* Collection (Application) */
+	0x85, MOUSE2_REPORT_ID,	/* Report ID */
+	0x15, 0x00,	/*   Logical Minimum (0) */
+	0x25, 0x64,	/*   Logical Maximum (100) */
+	0x75, 0x08,	/*   Report Size (8) */
+	0x95, 0x07,	/*   Report Count (7) */
+	0x09, 0x30,	/*   Usage (X) */
+	0x81, 0x03,	/*   Input (Const,Var,Abs) */
+	0x05, 0x06,	/*   Usage Page (Generic Device Controls) */
+	0x09, 0x20,	/*   Usage (Battery Strength) */
+	0xb1, 0x02,	/*   Feature (Data,Var,Abs) */
 	0xc0,		/* End Collection */
 };
 
@@ -3905,6 +3927,13 @@ static int magicmouse_test_ll_raw_request(struct hid_device *hdev,
 		return -ENODEV;
 
 	st->raw_request_calls++;
+	if (st->fake_mouse2_report && reqtype == HID_REQ_GET_REPORT) {
+		if (len < 8)
+			return -EMSGSIZE;
+		memset(buf, 0, 8);
+		buf[0] = MOUSE2_REPORT_ID;
+		return 8;
+	}
 	if (st->fake_waveform && reqtype == HID_REQ_GET_REPORT) {
 		st->waveform_reads++;
 		if (st->raw_request_ret)
@@ -4007,8 +4036,9 @@ static void magicmouse_lifecycle_cleanup(void *data)
 }
 
 static struct magicmouse_lifecycle_state *
-magicmouse_lifecycle_setup(struct kunit *test, __u16 bus, __u32 vendor,
-			   __u32 product, enum hid_type type)
+magicmouse_lifecycle_setup_rdesc(struct kunit *test, __u16 bus, __u32 vendor,
+				 __u32 product, enum hid_type type,
+				 const __u8 *rdesc, unsigned int rsize)
 {
 	struct magicmouse_lifecycle_state *st;
 	struct device *parent;
@@ -4035,8 +4065,7 @@ magicmouse_lifecycle_setup(struct kunit *test, __u16 bus, __u32 vendor,
 	st->hdev->type = type;
 	strscpy(st->hdev->name, "Apple Magic Test", sizeof(st->hdev->name));
 
-	ret = hid_parse_report(st->hdev, magicmouse_test_mouse_rdesc,
-			       sizeof(magicmouse_test_mouse_rdesc));
+	ret = hid_parse_report(st->hdev, rdesc, rsize);
 	if (ret) {
 		hid_destroy_device(st->hdev);
 		st->hdev = NULL;
@@ -4070,6 +4099,42 @@ magicmouse_lifecycle_setup(struct kunit *test, __u16 bus, __u32 vendor,
 						  st),
 			0);
 	return st;
+}
+
+static struct magicmouse_lifecycle_state *
+magicmouse_lifecycle_setup(struct kunit *test, __u16 bus, __u32 vendor,
+			   __u32 product, enum hid_type type)
+{
+	return magicmouse_lifecycle_setup_rdesc(test, bus, vendor, product, type,
+						magicmouse_test_mouse_rdesc,
+						sizeof(magicmouse_test_mouse_rdesc));
+}
+
+/*
+ * A USB Magic Mouse 2 binds without an input device, for its battery. The
+ * reply to the battery request made in probe is then the first raw event.
+ */
+static void test_usb_report_without_input(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	const struct hid_device_id id = {
+		HID_USB_DEVICE(USB_VENDOR_ID_APPLE,
+			       USB_DEVICE_ID_APPLE_MAGICMOUSE2),
+	};
+
+	st = magicmouse_lifecycle_setup_rdesc(test, BUS_USB, USB_VENDOR_ID_APPLE,
+					      USB_DEVICE_ID_APPLE_MAGICMOUSE2,
+					      HID_TYPE_USBMOUSE,
+					      magicmouse_test_no_input_rdesc,
+					      sizeof(magicmouse_test_no_input_rdesc));
+	st->fake_mouse2_report = true;
+
+	KUNIT_ASSERT_EQ(test, magicmouse_lifecycle_probe(st, &id), 0);
+	msc = hid_get_drvdata(st->hdev);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	KUNIT_EXPECT_NULL(test, msc->input);
+	KUNIT_EXPECT_EQ(test, st->raw_request_calls, 1U);
 }
 
 static void test_remove_blocks_concurrent_open_work_rearm(struct kunit *test)
@@ -4634,6 +4699,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_double_click_behind_busy_worker),
 	KUNIT_CASE(test_waveform_cache_after_failed_read),
 #endif
+	KUNIT_CASE(test_usb_report_without_input),
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
