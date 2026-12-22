@@ -182,11 +182,11 @@ static void dcp_peer_transition_end(struct apple_dcp *dcp)
 }
 
 static int dcp_peer_modeset_once_v27(struct apple_dcp *dcp, u32 timing, u32 color,
-				     u32 min_vrr, u32 clock_khz)
+				     u32 min_vrr, u32 width, u32 clock_khz)
 {
 	struct apple_dcp *peer;
 	bool dedicated = dcp->hw.v27_peer_role == DCP_PEER_PRIMARY;
-	bool single = dedicated && !dcp_peer_needs_pair_v27(dcp, clock_khz);
+	bool single = dedicated && !dcp_peer_needs_pair_v27(dcp, width, clock_khz);
 	bool limited, prepared, vrr_only, restore = false;
 	int ret = -EOPNOTSUPP;
 
@@ -396,11 +396,11 @@ clear_transition:
 }
 
 int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr,
-			 u32 clock_khz)
+			 u32 width, u32 clock_khz)
 {
-	int ret = dcp_peer_modeset_once_v27(dcp, timing, color, min_vrr, clock_khz);
+	int ret = dcp_peer_modeset_once_v27(dcp, timing, color, min_vrr, width, clock_khz);
 
-	bool pair = dcp_peer_needs_pair_v27(dcp, clock_khz);
+	bool pair = dcp_peer_needs_pair_v27(dcp, width, clock_khz);
 
 	/* -EOPNOTSUPP: one engine is to drive it, which it can't at a pair's clock. */
 	if (ret && (pair || ret != -EOPNOTSUPP))
@@ -408,8 +408,8 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 	return ret;
 }
 
-/* A timing faster than one engine's pixel rate: only a pair drives it. */
-bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz)
+/* A timing faster or wider than one engine drives: it takes a pair. */
+bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 width, u32 clock_khz)
 {
 	u64 rate = READ_ONCE(dcp->dptxport[0].caps.total_rate);
 
@@ -419,7 +419,8 @@ bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz)
 	if (!rate)
 		return dcp->hw.v27_fallback_clock_khz &&
 		       clock_khz > dcp->hw.v27_fallback_clock_khz;
-	return (u64)clock_khz * 1000 > rate;
+	return (u64)clock_khz * 1000 > rate ||
+	       (dcp->dptxport[0].caps.width && width > dcp->dptxport[0].caps.width);
 }
 
 /*
@@ -432,6 +433,10 @@ static bool dcp_peer_unavailable_v27(struct apple_dcp *dcp, u32 clock_khz)
 	struct apple_dcp *peer = dcp->peer_reserved;
 
 	lockdep_assert_held(&dcp_peer_lock);
+	/* Not even a pair drives it. */
+	if (dcp->hw.v27_peer_role == DCP_PEER_SHARED && dcp->dptxport[0].caps.total_rate &&
+	    (u64)clock_khz * 1000 > 2ULL * dcp->dptxport[0].caps.total_rate)
+		return true;
 	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
 		return dcp->hw.v27_peer_role == DCP_PEER_NONE &&
 		       dcp->hw.v27_fallback_clock_khz;
@@ -473,9 +478,9 @@ u32 dcp_peer_split_width_v27(struct apple_dcp *dcp)
 }
 
 /* A timing only a pair drives, while the platform limit leaves no pair. */
-bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
+bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 width, u32 clock_khz)
 {
-	if (!dcp_peer_needs_pair_v27(dcp, clock_khz))
+	if (!dcp_peer_needs_pair_v27(dcp, width, clock_khz))
 		return false;
 	guard(mutex)(&dcp_peer_lock);
 	return dcp_peer_unavailable_v27(dcp, clock_khz) ||
@@ -508,7 +513,7 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
 	    (!rate && !dcp->hw.v27_fallback_clock_khz))
 		return 0;
-	pair = dcp_peer_needs_pair_v27(dcp, phys->clock);
+	pair = dcp_peer_needs_pair_v27(dcp, phys->hdisplay, phys->clock);
 	dev_info(dcp->dev, "mode %ux%u@%u: %u kHz against one engine's %llu Hz: %s\n",
 		 phys->hdisplay, phys->vdisplay,
 		 drm_mode_vrefresh(phys), phys->clock, rate,

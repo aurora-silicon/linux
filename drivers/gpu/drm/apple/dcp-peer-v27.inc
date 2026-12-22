@@ -201,9 +201,9 @@ void dcp_peer_mode_lost_v27(struct apple_dcp *dcp)
 }
 
 /* Whether the pair failed for the display, and @clock_khz needs it. */
-bool dcp_peer_mode_dropped_v27(struct apple_dcp *dcp, u32 clock_khz)
+bool dcp_peer_mode_dropped_v27(struct apple_dcp *dcp, u32 width, u32 clock_khz)
 {
-	return READ_ONCE(dcp->pair_failed) && dcp_peer_needs_pair_v27(dcp, clock_khz);
+	return READ_ONCE(dcp->pair_failed) && dcp_peer_needs_pair_v27(dcp, width, clock_khz);
 }
 
 bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
@@ -685,6 +685,12 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
+	/*
+	 * A display whose fastest mode wants more engines still gets the one
+	 * there is to lend, for the modes two can drive.
+	 */
+	if (dcp->hw.v27_peer_role == DCP_PEER_SHARED)
+		extra = min(extra, 1);
 	memset(&r->allocation, 0, sizeof(r->allocation));
 	if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
 		return 0;
