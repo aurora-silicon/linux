@@ -1199,10 +1199,53 @@ static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
 }
 
+static void macsmc_sleep_polled_test(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct device *dev = kunit_device_register(test, "macsmc-sleep-polled");
+	struct macsmc_test_context *ctx = test->priv;
+	unsigned int saved_flags = pm_suspend_global_flags;
+	u8 val = 1;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev_set_drvdata(dev, &ctx->smc);
+	ctx->smc.dev = dev;
+	ctx->result = sizeof(val);
+	atomic_set(&ctx->polled_missing, 0);
+
+	/* A firmware sleep: an ordinary write between the two callbacks is polled */
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	KUNIT_EXPECT_EQ(test, apple_smc_suspend_late(dev), 0);
+	ctx->require_polled = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_write(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	/* The nested noirq helper leaves it on */
+	KUNIT_EXPECT_EQ(test, apple_smc_write_noirq(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+	/* The platform clears the flags on some wakes: the early resume still ends it, once */
+	pm_suspend_global_flags = 0;
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_early(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_early(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+
+	/* Suspend-to-idle keeps the interrupt-driven path */
+	KUNIT_EXPECT_EQ(test, apple_smc_suspend_late(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_early(dev), 0);
+
+	pm_suspend_global_flags = saved_flags;
+#else
+	kunit_skip(test, "needs CONFIG_SUSPEND");
+#endif
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
+	KUNIT_CASE(macsmc_sleep_polled_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),

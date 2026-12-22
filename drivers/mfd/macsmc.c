@@ -2619,9 +2619,41 @@ static int apple_smc_thaw(struct device *dev)
 }
 #endif
 
+/*
+ * A driver that switches an SMC GPIO in its noirq callbacks (the PCIe host, for the power of
+ * the T6050's SD card reader) goes through the ordinary write path: gpiolib has no noirq
+ * variant. The mailbox's interrupt is off there, so such a write would time out, leave its
+ * reply pending and keep the AP power notices from going out. From this device's late suspend
+ * to its early resume every reply is therefore polled for in a firmware sleep. A device link
+ * from that device to this one orders its noirq callbacks inside this span.
+ */
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (pm_suspend_via_firmware() && !smc->polled_for_sleep) {
+		smc->polled_for_sleep = true;
+		apple_smc_set_polled(smc, true);
+	}
+	return 0;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc->polled_for_sleep) {
+		smc->polled_for_sleep = false;
+		apple_smc_set_polled(smc, false);
+	}
+	return 0;
+}
+
 static const struct dev_pm_ops apple_smc_pm_ops = {
 	.prepare = pm_sleep_ptr(apple_smc_prepare),
 	.suspend = pm_sleep_ptr(apple_smc_suspend),
+	.suspend_late = pm_sleep_ptr(apple_smc_suspend_late),
+	.resume_early = pm_sleep_ptr(apple_smc_resume_early),
 	.complete = pm_sleep_ptr(apple_smc_complete),
 #ifdef CONFIG_HIBERNATION
 	.freeze = apple_smc_freeze,

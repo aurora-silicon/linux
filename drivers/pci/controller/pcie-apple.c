@@ -6776,6 +6776,8 @@ static bool apple_pcie_t6050_kept_unreachable(unsigned long keep, unsigned long 
  * The noirq order a kept port needs, made once, before the first sleep that keeps it (a device
  * link added during a suspend would reorder this host in the PM lists in the middle of it):
  * this host a consumer of the port's DART and of the device behind the endpoint's power GPIO.
+ * That GPIO is an SMC output. The SMC polls for its replies from its late suspend to its early
+ * resume, so a write from this host's noirq callbacks completes with device interrupts off.
  */
 static bool apple_pcie_t6050_cold_order(struct apple_pcie_port *port)
 {
