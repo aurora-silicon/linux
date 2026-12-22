@@ -280,16 +280,8 @@
 	};
 };
 
-/*
- * The AP takes none of the always-on bank's interrupts: the AOP firmware
- * owns some of its pins and interrupt registers, and a chained handler here
- * would see their pending bits without a handler of ours.
- */
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &fpwm0 {
