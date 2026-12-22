@@ -1648,6 +1648,19 @@ static const struct msr23_wr msr26_t8152_powerup[] = {
 #define MSR23_Q_SUB_DONE	0x30040
 #define MSR23_JOB_TIMEOUT_US	1000000
 #define MSR23_AUTOSUSPEND_MS	1000
+#define MSR23_JOB_INIT_DEFAULT_US	150
+#define MSR23_JOB_INIT_MIN_US		80
+#define MSR23_JOB_INIT_MAX_US		1500
+#define MSR23_JOB_INIT_LEAD_US		50
+#define MSR23_JOB_INIT_SLACK_US		25
+#define MSR23_JOB_EARLY_STEP_US		20
+#define MSR23_JOB_TAIL_STEP_US		5
+#define MSR23_JOB_TAIL_LOOPS		10
+#define MSR23_JOB_POLL_MIN_US		80
+#define MSR23_JOB_POLL_MAX_US		140
+#define MSR23_JOB_SLOW_AFTER_US		4000
+#define MSR23_JOB_SLOW_MIN_US		200
+#define MSR23_JOB_SLOW_MAX_US		400
 
 struct msr23 {
 	struct device *dev;
@@ -1675,6 +1688,7 @@ struct msr23 {
 	bool started;		/* core is powered up and S3 saw LIVE/STAR */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
+	u32 last_hw_us;
 	struct work_struct work;
 	struct apple_scaler_ctx *ctx;
 };
@@ -2223,6 +2237,89 @@ static void msr23_free_job_bufs(void *data)
 	m->fg_scratch = NULL;
 }
 
+/*
+ * Wait for a submitted job to write its status ring entry. Sleep once for the
+ * smoothed hardware duration minus a small lead with tight hrtimer slack, then
+ * run a brief bounded 5 us tail poll (at most 50 us) to catch on-time
+ * completions without a second timer wakeup before falling back to 80-140 us
+ * (and 200-400 us after 4 ms) sleeps for slower jobs.
+ */
+static int msr23_wait_job(struct msr23 *m)
+{
+	void __iomem *sts_reg = m->w[4] + MSR23_Q_STS_WRITE;
+	ktime_t submit_ts = ktime_get();
+	ktime_t deadline = ktime_add_us(submit_ts, MSR23_JOB_TIMEOUT_US);
+	u32 init_us;
+	unsigned int i;
+	s64 hw_us;
+
+	if (readq(sts_reg) != m->sts_rptr)
+		return 0;
+
+	if (m->last_hw_us)
+		init_us = clamp_t(u32,
+				  m->last_hw_us > MSR23_JOB_INIT_LEAD_US ?
+				  m->last_hw_us - MSR23_JOB_INIT_LEAD_US :
+				  MSR23_JOB_INIT_MIN_US,
+				  MSR23_JOB_INIT_MIN_US, MSR23_JOB_INIT_MAX_US);
+	else
+		init_us = MSR23_JOB_INIT_DEFAULT_US;
+
+	usleep_range(init_us, init_us + MSR23_JOB_INIT_SLACK_US);
+	if (readq(sts_reg) != m->sts_rptr) {
+		/*
+		 * Completed during initial sleep: seed last_hw_us on cold
+		 * start or nudge it down gently to avoid upward drift.
+		 */
+		if (!m->last_hw_us)
+			m->last_hw_us = clamp_t(u32,
+						ktime_us_delta(ktime_get(),
+							       submit_ts),
+						MSR23_JOB_INIT_MIN_US,
+						MSR23_JOB_INIT_MAX_US);
+		else if (m->last_hw_us > MSR23_JOB_INIT_MIN_US)
+			m->last_hw_us = max_t(u32,
+					      m->last_hw_us -
+					      MSR23_JOB_EARLY_STEP_US,
+					      MSR23_JOB_INIT_MIN_US);
+		return 0;
+	}
+
+	if (m->last_hw_us) {
+		for (i = 0; i < MSR23_JOB_TAIL_LOOPS; i++) {
+			udelay(MSR23_JOB_TAIL_STEP_US);
+			if (readq(sts_reg) != m->sts_rptr)
+				goto done;
+		}
+	}
+
+	for (;;) {
+		ktime_t now = ktime_get();
+
+		if (ktime_after(now, deadline))
+			return readq(sts_reg) != m->sts_rptr ? 0 : -ETIMEDOUT;
+
+		if (ktime_us_delta(now, submit_ts) < MSR23_JOB_SLOW_AFTER_US)
+			usleep_range(MSR23_JOB_POLL_MIN_US, MSR23_JOB_POLL_MAX_US);
+		else
+			usleep_range(MSR23_JOB_SLOW_MIN_US, MSR23_JOB_SLOW_MAX_US);
+
+		if (readq(sts_reg) != m->sts_rptr)
+			break;
+	}
+
+done:
+	hw_us = clamp_t(s64, ktime_us_delta(ktime_get(), submit_ts),
+			MSR23_JOB_INIT_MIN_US,
+			MSR23_JOB_INIT_MAX_US + MSR23_JOB_INIT_LEAD_US);
+	if (m->last_hw_us)
+		m->last_hw_us = (m->last_hw_us * 3 + (u32)hw_us) / 4;
+	else
+		m->last_hw_us = (u32)hw_us;
+
+	return 0;
+}
+
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
 VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			       const struct msr23_job *job,
@@ -2236,7 +2333,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	dma_addr_t img_iova, spill_iova;
 	size_t spill_len;
 	u32 k, seq, err0, idx, nwords;
-	u64 wptr, sts;
+	u64 wptr;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(msr23_run, m, ctx, job, src, dst);
@@ -2382,8 +2479,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	writel(1, w5 + 0x100178);
 	writel(0x80000000, w5 + 0x100178);
 
-	ret = readq_poll_timeout(w4 + MSR23_Q_STS_WRITE, sts, sts != m->sts_rptr, 200,
-				 MSR23_JOB_TIMEOUT_US);
+	ret = msr23_wait_job(m);
 	if (ret) {
 		dev_err(m->dev,
 			"MSR23 job %s seq %u: no status in 1 s (submit %#llx, firmware took %#llx, status %#llx/%#llx, dart error %#x, magic %#x)\n",
@@ -2400,6 +2496,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		m->img = NULL;
 		m->spill = NULL;
 		m->spill_len = 0;
+		m->last_hw_us = 0;
 		dev_err(m->dev,
 			"MSR23: job timed out; core out of service, job buffers kept (leaked) until reboot\n");
 		return ret;
@@ -2429,6 +2526,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		m->img = NULL;
 		m->spill = NULL;
 		m->spill_len = 0;
+		m->last_hw_us = 0;
 		return -EIO;
 	}
 	if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
@@ -2560,6 +2658,7 @@ VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 	m->ring_wptr = readq(m->w[4] + MSR23_Q_SUBMIT);
 	m->sts_rptr = readq(m->w[4] + MSR23_Q_STS_READ);
 	m->seq = 0;
+	m->last_hw_us = 0;
 	dev_dbg(m->dev, "MSR23: restarted after resume (submit %#llx, status %#llx)\n",
 		m->ring_wptr, m->sts_rptr);
 }
