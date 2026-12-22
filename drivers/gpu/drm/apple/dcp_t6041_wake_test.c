@@ -799,12 +799,14 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 	kunit_activate_static_stub(test, dcp_s2r_find_darts,
 				   dcp_t6041_opaque_x_noop_find_darts);
 
-	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
+	/* Firmware 27.2 panel: restart clears READY back to WAITING and resets curve check. */
 	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
 	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	WRITE_ONCE(host->panel_curve_checked, true);
 	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
 			IOMFB_OPAQUE_X_WAITING);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->panel_curve_checked));
 
 	/* Without a panel identity: state is left untouched. */
 	host->panel_identity = NULL;

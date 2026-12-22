@@ -2534,13 +2534,25 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	/*
 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
 	 * with the next swap, so a compositor turning HDR on at startup does
-	 * not blank it.  Other EOTFs still go through the mode set's check.
+	 * not blank it.  Pull affected planes in when EOTF or colorspace
+	 * changes on an active CRTC so a connector-only commit re-tags the
+	 * standing surfaces and starts or winds down EDR headroom immediately.
+	 * Other EOTFs still go through the mode set's check.
 	 */
 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
 	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
 	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084))
+	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
+		if (crtc_state->enable && crtc_state->active &&
+		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
+		     old->colorspace != new->colorspace)) {
+			ret = drm_atomic_add_affected_planes(state, new->crtc);
+			if (ret)
+				return ret;
+			crtc_state->planes_changed = true;
+		}
 		return 0;
+	}
 	crtc_state->mode_changed = true;
 	return 0;
 }
