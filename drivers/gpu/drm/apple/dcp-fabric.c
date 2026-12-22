@@ -1412,7 +1412,7 @@ static bool dcp_typec_move_starved_locked(void)
 			continue;
 
 		dcp = owner->dcp;
-		dev_info(dcp->dev, "display wider than one pipe moves to the free %s\n",
+		dev_info(dcp->dev, "display too large or fast for one pipe moves to the free %s\n",
 			 dev_name(to->dcp->dev));
 		if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0))
 			continue;
@@ -7098,6 +7098,25 @@ void dcp_fabric_peer_returned(struct apple_dcp *dcp)
 	dcp_fabric_peer_returned_after(dcp, 0);
 }
 
+#define DCP_PEER_MOVES	3
+
+/*
+ * A Type-C display too fast for one engine sits on one that can't lead a pair.
+ * Move it to the free hybrid, as on 26.x. That is an unplug and replug, so not
+ * again and again if the hybrid doesn't take it.
+ */
+static void dcp_typec_move_to_lead_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!READ_ONCE(dcp->peer_starved) || dcp->peer_moves >= DCP_PEER_MOVES)
+		return;
+	if (dcp_typec_move_starved_locked())
+		dcp->peer_moves = 0;
+	else if (!READ_ONCE(dcp->peer_starved))	/* tried: its route was let go of */
+		dcp->peer_moves++;
+	WRITE_ONCE(dcp->peer_starved, false);
+}
+
 /* typec_hybrid_first was written: apply it now, past any cooldown. */
 static void dcp_fabric_hybrid_policy_changed(void)
 {
@@ -7149,6 +7168,7 @@ static void dcp_hybrid_work(struct work_struct *work)
 		unsigned long delay;
 
 		dcp_typec_pipeline_freed();
+		dcp_typec_move_to_lead_locked(self);
 		delay = dcp_peer_lend_check_v27(self);
 		if (delay)
 			mod_delayed_work(system_freezable_wq, &self->hybrid_wq, delay);
