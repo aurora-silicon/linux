@@ -501,7 +501,8 @@ static struct apple_dart *apple_dart_test_t8110(struct kunit *test, const char *
 	KUNIT_ASSERT_NOT_NULL(test, dart);
 	dart->dev = kunit_device_register(test, name);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
-	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	/* From version 2.2 the error registers are at 0x4000. */
+	dart->regs = (__force void __iomem *)kunit_kzalloc(test, SZ_32K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dart->regs);
 	dart->hw = &apple_dart_hw_t8110;
 	dart->version = 0x0202;
