@@ -310,6 +310,45 @@ impl FeedDetector {
         }
     }
 
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn new_boxed(counter_hz: u64) -> Result<KBox<Self>> {
+        let max_refill_ticks = counter_hz / Self::MAX_REFILL_PER_SEC;
+        let min_run_ticks = counter_hz / Self::FEED_MIN_RUN_PER_SEC;
+        let turnaround_busy_sum_ticks =
+            (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC) * Self::EWMA_WINDOW;
+        let busy_window_ticks = counter_hz / Self::BUSY_WINDOW_PER_SEC;
+        KBox::init(
+            init!(Self {
+                counter_hz,
+                max_refill_ticks,
+                min_run_ticks,
+                turnaround_busy_sum_ticks,
+                busy_window_ticks,
+                last_end: AtomicU64::new(0),
+                busy_win_start: AtomicU64::new(0),
+                busy_win_prev: AtomicU64::new(0),
+                busy_win_cur: AtomicU64::new(0),
+                last_start: AtomicU64::new(0),
+                exec_ticks: AtomicU64::new(0),
+                unmeasured_pass: AtomicBool::new(false),
+                context_tag <- pin_init::init_array_from_fn(|_| AtomicU32::new(u32::MAX)),
+                context_end <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                context_streak <- pin_init::init_array_from_fn(|_| AtomicU32::new(0)),
+                context_run_start <- pin_init::init_array_from_fn(|_| AtomicU64::new(0)),
+                overlap_until: AtomicU64::new(0),
+                idle: AtomicU64::new(0),
+                busy: AtomicU64::new(0),
+                streak: AtomicU32::new(0),
+                until: AtomicU64::new(0),
+                bound_until: AtomicU64::new(0),
+                active: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
     pub(crate) const fn new_gated(counter_hz: u64) -> Self {
         Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
@@ -426,24 +465,30 @@ impl FeedDetector {
             self.unmeasured_pass.store(true, Ordering::Release);
         }
         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
-        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+        let pass = end - start;
+        let prev_start = if measured {
+            self.last_start.fetch_max(start, Ordering::AcqRel)
+        } else {
+            0
+        };
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
         if global_prev != 0 && end <= global_prev {
             if measured {
-                self.unmeasured_pass.store(true, Ordering::Release);
+                self.exec_ticks.fetch_add(pass, Ordering::Relaxed);
             }
             return;
         }
         let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
         let busy_permille = self.note_busy_window(eff_start, end);
         if measured {
-            let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
-            if prev_start != 0 && start < prev_start {
-                self.unmeasured_pass.store(true, Ordering::Release);
+            let add = if prev_start != 0 && start < prev_start {
+                pass
             } else {
-                self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
-            }
+                end - eff_start
+            };
+            self.exec_ticks.fetch_add(add, Ordering::Relaxed);
         }
+        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
         let ctx_prev = if prev_tag == context {
             self.context_end[slot].fetch_max(end, Ordering::AcqRel)
@@ -477,7 +522,6 @@ impl FeedDetector {
             ctx_streak >= Self::STREAK_ON && end.saturating_sub(ctx_run_start) >= self.min_run_ticks;
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
-        let pass = end - start;
         let overlap = if global_prev > ctx_prev && start < global_prev {
             end.min(global_prev) - start
         } else { 0 };
