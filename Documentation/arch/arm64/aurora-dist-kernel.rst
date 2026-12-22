@@ -77,8 +77,10 @@ instead, so that the trackers, which take the newest ``dist-<release>``, stay on
 the script and configuration on ``main``.
 
 The ``kernel-dist-repackage`` workflow builds the package of every distribution
-from one archive and keeps them as artifacts of the run. That shows that the packaging accepts a kernel before it
-is pinned. Started by hand it takes a published kernel, by default the newest.
+from one archive and keeps them as artifacts of the run. That shows that the
+packaging accepts a kernel before it is pinned. Every ``kernel-dist`` run calls it
+with its own archive. Started by hand it takes a published kernel, by default the
+newest.
 The packages are not signed: each distribution builds, signs and publishes its
 own in its own repository.
 

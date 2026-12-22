@@ -3,7 +3,7 @@
 # Every distribution's kernel package from one kernel-dist build
 # (Documentation/arch/arm64/aurora-dist-kernel.rst).
 #
-# kernel-dist.yml can call this beside its boot test, with the archive of the same
+# kernel-dist.yml calls this beside its boot test, with the archive of the same
 # run. Pull requests that touch the scripts, and manual runs, take the newest
 # published kernel instead, so nothing is compiled for them.
 #
