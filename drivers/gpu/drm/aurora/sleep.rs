@@ -81,9 +81,7 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
                 || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
     } else if spec.is_sksm_v26b123() {
-        // T6041 has the same firmware protocol, but has not slept with it yet.
-        spec.chip_id == 0x6040
-            && spec.hal_gen == 200
+        spec.hal_gen == 200
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
             && !spec.has_flag(CHIP_F_DUAL_ASC)
     } else {
