@@ -13,6 +13,7 @@
 
 #include "t6022.dtsi"
 #include "t602x-j474-j475.dtsi"
+#include "mac-studio-sd.dtsi"
 #include "t6022-jxxxd.dtsi"
 
 / {
@@ -26,9 +27,6 @@
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
 		usb4-5-nhi = &usb4_1_nhi_die1;
-
-		/delete-property/ dcp;
-		/delete-property/ sio;
 
 		sep = &sep;
 

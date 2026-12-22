@@ -11,6 +11,7 @@
 
 #include "t6002.dtsi"
 #include "t600x-j375.dtsi"
+#include "mac-studio-sd.dtsi"
 
 / {
 	compatible = "apple,j375d", "apple,t6002", "apple,arm-platform";
@@ -18,8 +19,10 @@
 	aliases {
 		atcphy4 = &atcphy0_die1;
 		atcphy5 = &atcphy1_die1;
+		dcp = &dcp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		sio = &sio;
 		usb4-4-acio = &usb4_0_acio_die1;
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
