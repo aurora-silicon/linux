@@ -357,7 +357,6 @@ struct tb_clx_test_step {
 	bool read, sent;
 	ktime_t at, done;
 	unsigned int line;	/* the firmware line taken for it, counted from the boot; 0: none */
-	ktime_t line_at;
 };
 
 static DEFINE_SPINLOCK(tb_clx_test_lock);
@@ -365,11 +364,8 @@ static struct {
 	void *next_caller, *caller;
 	unsigned int count;	/* cycles since boot */
 	u8 down_port, up_port;
-	int ret;
 	struct tb_clx_test_step step[TB_CLX_TEST_STEPS];
-	unsigned int lines, unmatched;
-	unsigned int last_from, last_to;
-	ktime_t last_at;
+	unsigned int lines;
 } tb_clx_test;
 
 /* TEST (sv6u4): who asks for the next cycle (tb_switch_cio_pm_roles()'s caller). */
@@ -390,7 +386,6 @@ static void tb_clx_test_begin(struct tb_switch *sw)
 	tb_clx_test.count++;
 	tb_clx_test.down_port = tb_switch_downstream_port(sw)->port;
 	tb_clx_test.up_port = tb_upstream_port(sw)->port;
-	tb_clx_test.ret = 0;
 	memset(tb_clx_test.step, 0, sizeof(tb_clx_test.step));
 	for (i = 0; i < TB_CLX_TEST_STEPS; i++)
 		tb_clx_test.step[i].ret = -ENODATA;
@@ -447,9 +442,6 @@ void tb_clx_test_fw_log(unsigned int from, unsigned int to)
 	spin_lock_irqsave(&tb_clx_test_lock, flags);
 	line = ++tb_clx_test.lines;
 	count = tb_clx_test.count;
-	tb_clx_test.last_from = from;
-	tb_clx_test.last_to = to;
-	tb_clx_test.last_at = now;
 	for (i = 0; i < TB_CLX_TEST_STEPS; i++) {
 		struct tb_clx_test_step *s = &tb_clx_test.step[i];
 
@@ -457,13 +449,10 @@ void tb_clx_test_fw_log(unsigned int from, unsigned int to)
 		    s->line || TB_CLX_TEST_FW(s->was) != from || TB_CLX_TEST_FW(s->now) != to)
 			continue;
 		s->line = line;
-		s->line_at = now;
 		st = *s;
 		match = i;
 		break;
 	}
-	if (match < 0)
-		tb_clx_test.unmatched++;
 	spin_unlock_irqrestore(&tb_clx_test_lock, flags);
 
 	if (match < 0) {
@@ -511,7 +500,6 @@ static void tb_clx_test_done(struct tb_switch *sw, int ret, unsigned int stop)
 	void *caller;
 
 	spin_lock_irqsave(&tb_clx_test_lock, flags);
-	tb_clx_test.ret = ret;
 	memcpy(step, tb_clx_test.step, sizeof(step));
 	caller = tb_clx_test.caller;
 	count = tb_clx_test.count;
@@ -543,65 +531,6 @@ static void tb_clx_test_done(struct tb_switch *sw, int ret, unsigned int stop)
 static void tb_clx_test_skip(struct tb_switch *sw, const char *why)
 {
 	tb_sw_info(sw, "TEST sv6u4: its link's CL states not cycled: %s\n", why);
-}
-
-/**
- * tb_clx_test_sleep_report() - TEST (sv6u4): the last cycle, behind the host's sleep request
- * @tb: Domain
- * @entry: When the routers' sleep frames began
- *
- * By then every firmware line of the sleep's prepare has been logged.
- */
-void tb_clx_test_sleep_report(struct tb *tb, ktime_t entry)
-{
-	struct tb_clx_test_step step[TB_CLX_TEST_STEPS];
-	unsigned int i, count, lines, unmatched, last_from, last_to;
-	ktime_t last_at, end = 0;
-	char fw[256], last[128];
-	unsigned long flags;
-	size_t at = 0;
-	void *caller;
-	int ret;
-
-	spin_lock_irqsave(&tb_clx_test_lock, flags);
-	memcpy(step, tb_clx_test.step, sizeof(step));
-	caller = tb_clx_test.caller;
-	count = tb_clx_test.count;
-	ret = tb_clx_test.ret;
-	lines = tb_clx_test.lines;
-	unmatched = tb_clx_test.unmatched;
-	last_from = tb_clx_test.last_from;
-	last_to = tb_clx_test.last_to;
-	last_at = tb_clx_test.last_at;
-	spin_unlock_irqrestore(&tb_clx_test_lock, flags);
-
-	if (!count) {
-		tb_info(tb, "TEST sv6u4: the link's CL states were never cycled before the routers' sleep bits; %u firmware \"clx_en changed\" lines since boot (sv6u3: none)\n",
-			lines);
-		return;
-	}
-	for (i = 0; i < TB_CLX_TEST_STEPS; i++) {
-		if (step[i].sent)
-			end = step[i].done;
-		if (!tb_clx_macos_steps[i].host || tb_clx_macos_steps[i].roles)
-			continue;
-		if (step[i].line)
-			at += scnprintf(fw + at, sizeof(fw) - at, "%swrite %u %#lx --> %#lx (+%lld us)",
-					at ? ", " : "", i + 1, FIELD_GET(TB_CLX_MACOS_ENABLES, step[i].was),
-					FIELD_GET(TB_CLX_MACOS_ENABLES, step[i].now),
-					ktime_us_delta(step[i].line_at, step[i].at));
-		else
-			at += scnprintf(fw + at, sizeof(fw) - at, "%swrite %u NONE", at ? ", " : "",
-					i + 1);
-	}
-	if (lines)
-		scnprintf(last, sizeof(last), "%#x --> %#x, %lld ms before the sleep entry", last_from,
-			  last_to, ktime_ms_delta(entry, last_at));
-	else
-		scnprintf(last, sizeof(last), "none since boot");
-	tb_info(tb, "TEST sv6u4: the link's CL states before the routers' sleep bits: last cycle #%u by %pS (%d), its last write done %lld ms before the sleep entry; router firmware lines taken for its host CL writes: %s; the firmware's last \"clx_en changed\": %s; %u such lines since boot, %u matching no write (macOS mxt6, mxt6b, four sleeps: its sleep entry's 0x7 --> 0x1 and 0x1 --> 0x0, the last 359 to 363 ms before the dock's sleep bit; sv6u3: no such line since boot)\n",
-		count, caller, ret, end ? ktime_ms_delta(entry, end) : -1LL, fw, last, lines,
-		unmatched);
 }
 
 /**
