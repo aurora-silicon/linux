@@ -815,6 +815,9 @@ impl Queue {
             None => (qid, new_slot()?),
         };
         let render_stamp_slot = new_slot()?;
+        if !spec.is_m5_family() && render_pairs > 1 {
+            render_stamp_slot.set_render_hysteresis(true);
+        }
         let failed = stamp_slot.ended_fence(EIO)?;
         let q = Arc::pin_init(
             pin_init!(Self {

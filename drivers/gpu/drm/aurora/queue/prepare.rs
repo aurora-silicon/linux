@@ -370,6 +370,9 @@ impl Queue {
             Arc::pin_init(StampSlot::new(self.qid(), self.vm.status_page_ptr()), GFP_KERNEL)?;
         slot.set_usage(self.usage.clone());
         slot.set_allowance(self.render_stamp_slot.allowance_ms());
+        if !self.spec.is_m5_family() && self.render_pairs > 1 {
+            slot.set_render_hysteresis(true);
+        }
         let graph = SksmRenderGraph::checkout_or_create(
             ddev, self.fw.clone(), &self.vm, self.spec, &self.policy, self.owner_pid,
             self.sksm_ctx()?, &slot, 1,
