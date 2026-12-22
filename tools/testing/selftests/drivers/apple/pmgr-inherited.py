@@ -88,6 +88,7 @@ struct generic_pm_domain {
     const char *name;
     unsigned flags, status, slock;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
+    int (*attach_dev)(struct generic_pm_domain *, struct device *);
 };
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
 struct of_phandle_iterator { struct device_node *node; };
@@ -149,6 +150,9 @@ static int of_parse_phandle_with_fixed_args(struct device_node *n, const char *p
 { (void)n; (void)p; (void)c; (void)i; (void)a; return -EINVAL; }
 static int of_address_to_resource(struct device_node *n, int i, struct resource *r)
 { (void)n; (void)i; (void)r; return -EINVAL; }
+/* No board here is on the boot-CLKGATE cleanup list. */
+static bool apple_pmgr_boot_clkgate_cleanup_supported(void) { return false; }
+static bool apple_pmgr_ps_boot_clkgate_allowed(const char *name) { (void)name; return false; }
 struct apple_pmgr_ps;
 /* These nodes carry no consumer-switched policy: no retention words, no bridge. */
 static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pmgr_ps *ps,
@@ -209,7 +213,8 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto
 '''
     names = ["apple_pmgr_ps_linux_owned", "apple_pmgr_ps_set",
              "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
-             "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
+             "apple_pmgr_ps_power_off", "apple_pmgr_ps_attach_dev",
+             "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
              "apple_pmgr_ps_check_parents", "apple_pmgr_t6030_atc3_usb_needs_always_on",
