@@ -56,7 +56,7 @@ def check(root, output):
     unit=unit.replace('bool lock,stopping;',
                       'bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;')
     unit=unit.replace('bool dcpext;',
-                      'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed,crashed;')
+                      'bool dcpext,afk_tx_lock,afk_tx_closed,afk_rx_failed;')
     unit=unit.replace('static unsigned int dma_frees,opens;',r'''
     static unsigned int dma_frees,opens;
     #define ESHUTDOWN 108
@@ -272,15 +272,15 @@ def check(root, output):
         cleanup();printf("PASS actual production sender/receive: %s\n",argv[1]);
     }
     '''
-    unit=unit.replace('bool hpd_mutex,quiescing,typec_cable_connected;',
-                      'bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;')
+    unit=unit.replace('bool hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                      'bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;')
     if 'afk_reply_size_valid(' in sender:
         # The legacy reply-length path checks its size with the real helper; the
         # T6030 dcpext (dcp->external) timeout diagnostic never runs for H17P.
         unit=unit.replace('struct apple_dcp_afkep { u8 *command_tags;',
                           'struct apple_dcp_afkep { struct { bool ready;u32 *rptr,*wptr; } txbfr,rxbfr;u8 *command_tags;',1)
-        unit=unit.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',
-                          'bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;bool external;void *rtk;',1)
+        unit=unit.replace('bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                          'bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;bool external;void *rtk;',1)
         sender='''#include "afk_reply.h"
     #define U32_MAX UINT32_MAX
     #ifndef EOVERFLOW
@@ -370,8 +370,8 @@ def check(root, output):
     queued=queued.replace('struct apple_dcp_afkep { u8 *command_tags;bool lock,'+tx_lock+'stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;',
                           'typedef u32 __le32;\n'+extract(afh,'struct afk_ringbuffer {')+';\n'
                           'struct apple_dcp_afkep { u8 *command_tags;int started,stopped;struct afk_ringbuffer txbfr,rxbfr;void *debugfs_entry;bool lock,stopping,tx_paused,rx_paused,rx_failed;unsigned int tx_active;u32 rx_head,rx_count,rx_admitted;')
-    queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;',
-                          'bool retain_dma,external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;')
+    queued=queued.replace('bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;',
+                          'bool retain_dma,external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;')
     queued=queued.replace('static void run_retries(void) { assert(!ep.lock);if(ep.service_work.pending) { ep.service_work.pending=false;afk_service_worker(&ep.service_work); } }',
                           'static void run_retries(void) { assert(!ep.lock);while(fifo_head) run_one_work(); }')
     queued=queued.replace('    if(type==EPIC_TYPE_COMMAND) {',
@@ -422,13 +422,40 @@ def check(root, output):
             queued=queued.replace('void *dev;int fw_compat;','void *dev;int fw_compat;void *afk_alloc;',1)
             queued=queued.replace('    #define FIELD_PREP(mask,val)',
                                   '    #ifndef DCP_FIRMWARE_M4\n    #define DCP_FIRMWARE_M4 (DCP_FIRMWARE_H17P + 4)\n    #endif\n    #define FIELD_PREP(mask,val)',1)
+    if 'afkep->quiesce(' in af:
+        anchor='void *debugfs_entry;'
+        assert queued.count(anchor)==1
+        queued=queued.replace(anchor,anchor+'void (*quiesce)(struct apple_dcp_afkep *);void *quiesce_data;',1)
+    if 'afk_free_bfr(' in af:
+        anchor='void *debugfs_entry;'
+        assert queued.count(anchor)==1
+        queued=queued.replace(anchor,'void *bfr;dma_addr_t bfr_dma;size_t bfr_size;bool bfr_owned;void *rx_scratch;'+anchor,1)
     for signature in ['static inline unsigned int afk_ring_drain_budget(', 'static inline unsigned int afk_ring_drain(']:
         queued+=extract(afh,signature)+'\n'
+    extra_afk = []
+    if 'static void afk_free_bfr(' in af:
+        extra_afk.extend(['static void afk_free_bfr(', 'static void afk_reclaim_orphaned_cmds('])
     for signature in ['static bool afk_recv_entry(', 'static void afk_recv_drain(',
                       'static void afk_handle_rx_word(',
-                      'static void afk_receive_message_worker(', 'int afk_receive_message(', 'void afk_quiesce(', 'static void afk_release_context(']:
+                      'static void afk_receive_message_worker(', 'int afk_receive_message(', 'void afk_quiesce('] + extra_afk + ['static void afk_release_context(']:
         queued+=extract(af,signature)+'\n'
-    queued+=r'''
+    quiesce_hook_decl=''
+    quiesce_hook_arm=''
+    quiesce_hook_first=''
+    quiesce_hook_second=''
+    if 'afkep->quiesce(' in af:
+        quiesce_hook_decl=(
+            '    static unsigned int quiesce_calls;\n'
+            '    static void record_quiesce(struct apple_dcp_afkep *e) {\n'
+            '        assert(e==&ep && destroyed && !e->wq && e->stopping && !fifo_head);\n'
+            '        for(unsigned int i=0;i<e->num_channels;i++) assert(!e->services[i].pending_open);\n'
+            '        quiesce_calls++;\n'
+            '    }\n'
+        )
+        quiesce_hook_arm='ep.quiesce=record_quiesce;'
+        quiesce_hook_first='assert(quiesce_calls==1);'
+        quiesce_hook_second='assert(quiesce_calls==2);'
+    queued+=quiesce_hook_decl+r'''
     int main(int argc,char **argv) {
         assert(argc==2);setup();reuse_dma=true;INIT_WORK(&ep.service_work,afk_service_worker);
         ep.rxbfr=(struct afk_ringbuffer){.ready=true,.rptr=&rx_rptr,.wptr=&rx_wptr,.bufsz=0x1000,.stride=0x40};
@@ -447,14 +474,14 @@ def check(root, output):
             assert(!strcmp(argv[1],"quiesce-pending"));assert(afk_service_get(old)==old);
             closed(13,0x6a01,0);announce(13,name,native_class,13);
             afk_v2_receive(&ep,0,0,saved_reply,saved_size);assert(ep.service_work.pending);
-            afk_quiesce(&ep);assert(destroyed && !ep.wq && ep.stopping && !fifo_head);
+            '''+quiesce_hook_arm+r'''afk_quiesce(&ep);assert(destroyed && !ep.wq && ep.stopping && !fifo_head);'''+quiesce_hook_first+r'''
             assert(opens==before && !d.dcpavserv.service && old->users==1);
             for(unsigned int i=0;i<ep.num_channels;i++) {
                 assert(!ep.services[i].pending_open && !ep.services[i].pending_name && !ep.services[i].pending_class);
             }
             afk_service_put(old);assert(!fifo_head && !old->users);
             assert(afk_receive_message(&ep,RBEP_RECV)==-ESHUTDOWN);assert(!fifo_head);
-            afk_quiesce(&ep);assert(!fifo_head);
+            afk_quiesce(&ep);assert(!fifo_head);'''+quiesce_hook_second+r'''
             struct apple_dcp_afkep *empty=calloc(1,sizeof(*empty));assert(empty);
             struct apple_dcp_afkep *replacement=calloc(1,sizeof(*replacement));assert(replacement);
             empty->dcp=replacement->dcp=&d;

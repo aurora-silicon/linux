@@ -79,6 +79,8 @@ struct asc_csc {
  * @wide: samples are 16 bits in memory (more than 8 significant bits)
  * @lossless: Apple lossless compressed 4:2:0 in one buffer (asc_lossless_geom())
  * @msr23_only: offered only by the firmware-fronted MSR23 engine
+ * @interchange: Apple Interchange compressed 4:2:0 in one buffer, read side
+ *	only (asc_interchange_geom())
  */
 struct asc_format {
 	u32 fourcc;
@@ -95,6 +97,7 @@ struct asc_format {
 	bool wide;
 	bool lossless;
 	bool msr23_only;
+	bool interchange;
 };
 
 /**
@@ -115,6 +118,27 @@ struct asc_lossless_geom {
 };
 
 void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g);
+
+/**
+ * struct asc_interchange_geom - byte layout of one Apple Interchange picture
+ * @y_pitch: bytes of one row of luma tiles
+ * @y_meta: luma metadata offset
+ * @c: CbCr bodies offset
+ * @c_pitch: bytes of one row of CbCr tiles
+ * @c_meta: CbCr metadata offset
+ * @bytes: whole picture
+ *
+ * The layout AVD writes (fill_ix_comp()): 32x32 luma tiles of 1024 bytes
+ * (1280 at 10 bits) and 16x16 CbCr pair tiles of 512 (640), each plane's
+ * metadata right after its bodies on a power-of-two grid of tile slots (32
+ * and 8 bytes), every region 128-byte aligned.
+ */
+struct asc_interchange_geom {
+	u32 y_pitch, y_meta, c, c_pitch, c_meta, bytes;
+};
+
+void asc_interchange_geom(u32 width, u32 height, bool tenbit,
+			  struct asc_interchange_geom *g);
 
 /* One register write: byte offset in the MSR aperture and value. */
 struct asc_reg {
@@ -196,7 +220,11 @@ struct apple_scaler;
 struct apple_scaler_ctx;
 struct delayed_work;
 struct device;
+struct media_request;
+struct msr23;
+struct msr23_job;
 struct mutex;
+struct v4l2_ctrl_handler;
 struct v4l2_device;
 struct v4l2_m2m_ctx;
 struct v4l2_m2m_dev;
@@ -218,8 +246,15 @@ void asc_submit_regs(struct apple_scaler *asc, int n);
 void asc_free(struct v4l2_device *v4l2_dev);
 void asc_cleanup(void *data);
 void asc_unbind(struct apple_scaler *asc);
+int asc_runtime_suspend(struct device *dev);
+int asc_runtime_resume(struct device *dev);
 int asc_force_suspend(struct device *dev);
 int asc_suspend(struct device *dev);
+int asc_resume(struct device *dev);
+int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+	      const struct msr23_job *job,
+	      struct vb2_buffer *src, struct vb2_buffer *dst);
+void msr23_restart(struct msr23 *m);
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,
@@ -230,6 +265,8 @@ struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
 struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
+int asc_kunit_g_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
+int asc_kunit_s_selection(struct apple_scaler_ctx *ctx, struct v4l2_selection *s);
 struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
@@ -238,6 +275,14 @@ struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
 void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
 irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
 void asc_kunit_run_watchdog(struct apple_scaler *asc);
+struct v4l2_ctrl_handler *asc_kunit_init_msr23_ctx(struct apple_scaler_ctx *ctx);
+void asc_kunit_free_ctrls(struct apple_scaler_ctx *ctx);
+int asc_kunit_msr23_prepare_job(struct apple_scaler_ctx *ctx,
+				struct media_request *req,
+				struct msr23_job *job);
+void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started);
+bool asc_kunit_msr23_started(struct apple_scaler *asc);
+void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 #endif
 
 #endif /* APPLE_SCALER_HW_H */

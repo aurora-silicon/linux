@@ -512,6 +512,80 @@ static void dchid_pm2_fallback_binds_afe_reset_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, iface->reset, fake_afe_reset);
 }
 
+static void dchid_firmware_kept_after_first_load_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	static u8 image[] = { 0x10, 0x20, 0x30 };
+	void *fw = NULL;
+	size_t size = 0;
+
+	/* No node to look a name up in: only the kept image can answer. */
+	iface->of_node = NULL;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+
+	KUNIT_EXPECT_EQ(test, dchid_get_firmware(iface, &fw, &size), 0);
+	KUNIT_EXPECT_PTR_EQ(test, fw, (void *)image);
+	KUNIT_EXPECT_EQ(test, size, sizeof(image));
+}
+
+static void dchid_restart_after_sleep_selection_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct gpio_desc *fake_afe_reset = (struct gpio_desc *)0x1;
+	struct gpio_desc *fake_own_reset = (struct gpio_desc *)0x2;
+	static u8 image[] = { 0x10 };
+
+	/* Kiwi: own reset line, firmware sent, ready. */
+	iface->dchid->afe_reset = fake_afe_reset;
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->firmware_managed_reset = false;
+	iface->reset = fake_own_reset;
+	iface->fw_data = image;
+	iface->fw_size = sizeof(image);
+	init_completion(&iface->ready);
+	complete_all(&iface->ready);
+	KUNIT_EXPECT_TRUE(test, dchid_needs_restart_after_sleep(iface));
+
+	/* Never started: an open after the wake starts it as at boot. */
+	reinit_completion(&iface->ready);
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	complete_all(&iface->ready);
+
+	/* No firmware: nothing is lost with the power. */
+	iface->fw_data = NULL;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->fw_data = image;
+
+	/* Multi-touch on the shared AFE reset keeps its own sleep handling. */
+	iface->reset = fake_afe_reset;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->reset = fake_own_reset;
+
+	/* The firmware owns the reset line. */
+	iface->firmware_managed_reset = true;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+	iface->firmware_managed_reset = false;
+
+	/* Power method 1 is switched by the firmware alone. */
+	iface->power_method = DCHID_POWER_METHOD_1;
+	KUNIT_EXPECT_FALSE(test, dchid_needs_restart_after_sleep(iface));
+}
+
+static void dchid_restart_work_skips_when_stopping_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+
+	/* A teardown can drain the queue with a restart in it. */
+	init_completion(&iface->ready);
+	iface->off_for_sleep = true;
+	iface->dchid->stopping = true;
+	dchid_restart_work(&iface->restart_work);
+	KUNIT_EXPECT_FALSE(test, iface->off_for_sleep);
+	KUNIT_EXPECT_FALSE(test, iface->starting);
+	KUNIT_EXPECT_FALSE(test, completion_done(&iface->ready));
+}
+
 static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -746,6 +820,9 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_wrap_test),
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
+	KUNIT_CASE(dchid_firmware_kept_after_first_load_test),
+	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
+	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),

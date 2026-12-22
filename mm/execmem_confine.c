@@ -351,7 +351,7 @@ bool execmem_confine_free(void *ptr)
 	unsigned int nr;
 	int nx, rw;
 
-	if (!confine_ready || !ptr)
+	if (!confine_ready || !ptr || !PAGE_ALIGNED(vaddr))
 		return false;
 
 	mutex_lock(&confine_lock);

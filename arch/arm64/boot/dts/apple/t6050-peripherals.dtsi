@@ -403,7 +403,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-0";
-		status = "disabled";
 	};
 	ps_global_aux_hpd_1: power-controller@110 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -411,7 +410,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "global-aux-hpd-1";
-		status = "disabled";
 	};
 	ps_apcie_gp: power-controller@118 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -673,8 +671,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c0";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c3: power-controller@2d8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -691,8 +687,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c4";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c5: power-controller@2e8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -700,8 +694,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c5";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c6: power-controller@2f0 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -709,8 +701,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c6";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c7: power-controller@2f8 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -718,8 +708,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c7";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_i2c8: power-controller@300 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -727,8 +715,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "i2c8";
-		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 	ps_uart_p: power-controller@310 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -1345,7 +1331,7 @@
 		      <0x23 0x88000000 0x0 0x8000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -1388,10 +1374,9 @@
 		reg = <0x5 0x5024000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1380 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c5>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1401,10 +1386,9 @@
 		reg = <0x5 0x502c000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1382 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c7>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1413,10 +1397,9 @@
 		reg = <0x5 0x5010000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1375 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c0>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1438,10 +1421,9 @@
 		reg = <0x5 0x5020000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1379 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c4>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 #endif
 
@@ -1450,10 +1432,9 @@
 		reg = <0x5 0x5028000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1381 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c6>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@505030000 {
@@ -1461,10 +1442,9 @@
 		reg = <0x5 0x5030000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1383 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_i2c8>;
-		clocks = <&peripheral_clocks 4>;
+		clocks = <&clkref>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -1710,7 +1690,7 @@
 	aic_timebase: aic-timebase@280580000 {
 		compatible = "apple,t6050-aic-timebase", "apple,aic-timebase";
 		reg = <0x2 0x80580000 0x0 0x1000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	error_handler: error-handler@2220000000 {
@@ -2624,16 +2604,20 @@
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c260000 0x0 0x4000>,
 		      <0x2 0x9c260000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2336 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_0>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_0>;
+		apple,ufp-endpoint = <5>;
 	};
 
 	dptx1_aux: aux@29c264000 {
 		compatible = "apple,t6050-dptx-aux", "apple,dptx-aux";
 		reg = <0x2 0x9c264000 0x0 0x4000>,
 		      <0x2 0x9c264000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 0 2337 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_global_aux_hpd_1>;
-		status = "disabled";
+		resets = <&ps_global_aux_hpd_1>;
+		apple,ufp-endpoint = <6>;
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_J775C) || defined(T6050_J873S) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -2704,6 +2688,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
 		apple,hdcp-channels = <5>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		status = "disabled";
 
 		piodma {
@@ -2841,6 +2826,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
 		apple,hdcp-channels = <9 10>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x30000>;
 		apple,dcp-index = <2>;
 		apple,clock-ids;
@@ -2943,6 +2929,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
 		apple,hdcp-channels = <11 12>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x34000>;
 		apple,dcp-index = <3>;
 		apple,clock-ids;
@@ -3045,6 +3032,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
 		apple,hdcp-channels = <13 14>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x38000>;
 		apple,dcp-index = <4>;
 		apple,clock-ids;
@@ -3684,6 +3672,7 @@
 	/* iBoot hands over a running SEP; apple_sep enables it and its DART when it loads. */
 	sep: sep@502600000 {
 		compatible = "apple,t6050-sep", "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x5 0x2600000 0x0 0x88000>,
 		      <0x5 0x2050000 0x0 0x4000>;
 		mboxes = <&sep_mbox>;
@@ -3781,7 +3770,8 @@
  * cluster in its FAST-DIE-CE range (pmp0_report, three lanes), in the order of the ADT's
  * fast-die-ctrl-ce-map: MACC0, MACC1 and PACC_ANE (the P cluster). The ADT's CLPC node lists
  * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
- * (see the CPU OPP tables in t6050-base.dtsi): the OS enforces the effort as a frequency limit.
+ * (see the CPU OPP tables in t6050-cpu-opp.dtsi): the OS enforces the effort as a frequency
+ * limit.
  * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
  * on a two-die part have no lane in this range and stay unmapped.
  *

@@ -1148,6 +1148,47 @@ static void rtkh_teardown_halted_underneath_skips_quiesce(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->asc[APPLE_ASC_CPU_CONTROL / 4], 0);
 }
 
+static void rtkh_syslog_policy(struct kunit *test)
+{
+	static const struct {
+		const char *context;
+		const char *message;
+	} routine[] = {
+		{ "main.c:199", "MTP Says Hello" },
+		{ "main.c:199", "Version: AppleMTPFirmwareMac-6310.85.7~38" },
+		{ "kb_transport.c:270", "IPD HIDSPI attached" },
+		{ "touch_pwr_mgr.c:208",
+		  "[TPM] Mac Power Manager State Machine Initialized ret(0) status(0)" },
+		{ "comm.c:200", "Initializing comm interface <2- \"keyboard\">" },
+		{ "stm.c:75", "ST IF complete enumeration: SENT (0x0)" },
+		{ "keyboard.c:77", "Keyboard ready" },
+		{ "actuator_cr.c:133", "Intercepted 0x21 click handoff: 00" },
+	};
+	static const struct {
+		const char *context;
+		const char *message;
+	} keep_info[] = {
+		{ "touch_pwr_mgr.c:208",
+		  "[TPM] Mac Power Manager State Machine Initialized ret(-1) status(1)" },
+		{ "stm.c:75", "ST IF complete enumeration: SENT (0x1)" },
+		{ "other.c:199", "MTP Says Hello" },
+		{ "comm.c:200", "Initializing comm interface <2> failed" },
+		{ "keyboard.c:77", "Keyboard fault" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(routine); i++)
+		KUNIT_EXPECT_TRUE(test,
+				  apple_rtkit_helper_syslog_is_debug(NULL,
+								     routine[i].context,
+								     routine[i].message));
+	for (i = 0; i < ARRAY_SIZE(keep_info); i++)
+		KUNIT_EXPECT_FALSE(test,
+				   apple_rtkit_helper_syslog_is_debug(NULL,
+								      keep_info[i].context,
+								      keep_info[i].message));
+}
+
 static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_ops),
 	KUNIT_CASE(rtkh_shmem_dma_alloc),
@@ -1192,6 +1233,7 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_teardown_unregisters_pm_before_quiesce),
 	KUNIT_CASE(rtkh_teardown_adopted_unregisters_pm_without_quiesce),
 	KUNIT_CASE(rtkh_teardown_halted_underneath_skips_quiesce),
+	KUNIT_CASE(rtkh_syslog_policy),
 	{}
 };
 

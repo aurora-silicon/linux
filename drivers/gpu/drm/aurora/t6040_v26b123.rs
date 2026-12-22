@@ -16,8 +16,11 @@ pub(crate) const STATUS_A_OFF: usize = 0x1_f180;
 pub(crate) const CONFIG_OFF: usize = 0xd_3440;
 pub(crate) const MAIN_HEADER_OFF: usize = 0x8000;
 
-pub(crate) const STATUS_B_FWCTL_STATE_OFF: usize = 0x48e0;
-pub(crate) const STATUS_B_FWCTL_RING_OFF: usize = 0x48e8;
+pub(crate) const STATUS_B_RECOVERY_INFO_OFF: usize = 0x4298;
+pub(crate) const STATUS_B_FWCTL_STATE_OFF: usize = 0x4ac0;
+pub(crate) const STATUS_B_FWCTL_RING_OFF: usize = 0x4ac8;
+pub(crate) const STATUS_B_RECOVERY_EPOCH_OFF: usize = 0x4ad0;
+pub(crate) const STATUS_B_RECOVERY_PHASE_OFF: usize = 0x4ae0;
 pub(crate) const FWCTL_RING_OFF: u64 = 0x40;
 
 pub(crate) const V26B123_BUNDLE_SIZE: usize = 0x34000;

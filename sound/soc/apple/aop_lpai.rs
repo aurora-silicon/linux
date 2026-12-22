@@ -58,10 +58,12 @@ use kernel::{
     sync::{
         aref::ARef,
         atomic::{Acquire, Atomic, AtomicFlag, Relaxed, Release},
+        new_spinlock_irq,
         Arc,
         ArcBorrow,
         Mutex,
-        SpinLock, //
+        SpinLock,
+        SpinLockIrq, //
     },
     types::ForeignOwnable,
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
@@ -611,6 +613,66 @@ enum Source {
     Ring { ring: Arc<SourceRing>, ring_bytes: usize, report_bytes: usize },
 }
 
+/// Firmware power and display-indicator state of a low-power microphone capture.
+///
+/// Transitions are serialized by [`LpaiCapture::power`]; `stop_pending` is also
+/// set under [`LpaiCapture::stop_enabled`] from ALSA's `trigger` callback.
+struct CapturePowerState {
+    /// The PCM holds `runn`.
+    powered: AtomicFlag,
+    indicator_held: AtomicFlag,
+    stop_pending: AtomicFlag,
+}
+
+impl CapturePowerState {
+    fn new() -> Self {
+        Self {
+            powered: AtomicFlag::new(false),
+            indicator_held: AtomicFlag::new(false),
+            stop_pending: AtomicFlag::new(false),
+        }
+    }
+
+    // Caller holds power. A refused idle keeps ownership and blocks restarts.
+    fn stop_gated(
+        &self,
+        drain_reports: impl FnOnce(),
+        set_idle: impl FnOnce() -> Result<()>,
+        release_indicator: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !self.indicator_held.load(Relaxed) {
+            self.stop_pending.store(false, Release);
+            return Ok(());
+        }
+        self.powered.store(false, Release);
+        drain_reports();
+        set_idle()?;
+        release_indicator()?;
+        self.indicator_held.store(false, Release);
+        self.stop_pending.store(false, Release);
+        Ok(())
+    }
+
+    // Caller holds power. Stops both gated captures (whether running or only
+    // prepared) and ungated powered captures before sleep, close, or detach.
+    fn stop_active(
+        &self,
+        drain_reports: impl FnOnce(),
+        set_idle: impl FnOnce() -> Result<()>,
+        release_indicator: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.indicator_held.load(Relaxed) {
+            return self.stop_gated(drain_reports, set_idle, release_indicator);
+        }
+        self.stop_pending.store(false, Release);
+        if self.powered.xchg(false, Release) {
+            drain_reports();
+            set_idle()?;
+        }
+        Ok(())
+    }
+}
+
 /// The low-power microphone capture of one AOP audio device.
 #[pin_data]
 pub(crate) struct LpaiCapture {
@@ -626,15 +688,14 @@ pub(crate) struct LpaiCapture {
     /// The power request's device field: `lpai` on the inline firmware, 0 on T6041.
     power_dev_id: u32,
     sequence: Atomic<u32>,
-    /// The PCM holds `runn`.
-    powered: AtomicFlag,
-    indicator_held: AtomicFlag,
-    stop_pending: AtomicFlag,
+    capture: CapturePowerState,
     #[pin]
     stop_work: Work<Self>,
     /// Closes work submission before detach flushes it.
+    /// Taken under ALSA's IRQ-disabled stream lock in `pcm_trigger()`, so it
+    /// must be IRQ-safe against process-context callers (`detach`, `prepare`).
     #[pin]
-    stop_enabled: SpinLock<bool>,
+    stop_enabled: SpinLockIrq<bool>,
     /// The stream is triggered (set and cleared under the ALSA stream lock,
     /// read by the report path).
     running: AtomicFlag,
@@ -658,7 +719,7 @@ impl WorkItem for LpaiCapture {
 
     fn run(this: Arc<Self>) {
         let _power = this.power.lock();
-        if this.stop_pending.load(Acquire) {
+        if this.capture.stop_pending.load(Acquire) {
             if let Err(err) = this.stop_gated_capture() {
                 dev_err!(this.dev, "lpai: indicator held after stop failed: {:?}\n", err);
             }
@@ -945,11 +1006,9 @@ impl LpaiCapture {
                 subtype,
                 power_dev_id,
                 sequence: Atomic::new(0),
-                powered: AtomicFlag::new(false),
-                indicator_held: AtomicFlag::new(false),
-                stop_pending: AtomicFlag::new(false),
+                capture: CapturePowerState::new(),
                 stop_work <- new_work!("LpaiCapture::stop_work"),
-                stop_enabled <- new_spinlock!(true),
+                stop_enabled <- new_spinlock_irq!(true),
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 warnings: [const { AtomicFlag::new(false) }; WARN_COUNT],
@@ -978,29 +1037,38 @@ impl LpaiCapture {
         // SAFETY: self owns the work item. New submissions are disabled.
         unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
         let _power = self.power.lock();
-        if let Err(err) = self.stop_gated_capture() {
-            dev_err!(self.dev, "lpai: indicator held after detach stop failed: {:?}\n", err);
+        if let Err(err) = self.stop_capture() {
+            dev_err!(self.dev, "lpai: stop after detach failed: {:?}\n", err);
         }
     }
 
-    // Caller holds power. A refused idle keeps ownership and blocks restarts.
-    fn stop_gated_capture(&self) -> Result<()> {
-        if !self.indicator_held.load(Relaxed) {
-            self.stop_pending.store(false, Release);
-            return Ok(());
-        }
-        self.powered.store(false, Release);
-        // A final reader of the old running flag may still be copying a report.
-        drop(self.stream.lock());
-        self.set_power(POWER_STATE_IDLE)?;
+    fn release_indicator(&self) -> Result<()> {
         // SAFETY: self owns the device reference, and power serializes the lease.
         let ret = unsafe { lpai_indicator_set(self.dev.as_raw().cast(), false) };
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
-        self.indicator_held.store(false, Release);
-        self.stop_pending.store(false, Release);
         Ok(())
+    }
+
+    // Caller holds power. A refused idle keeps ownership and blocks restarts.
+    fn stop_gated_capture(&self) -> Result<()> {
+        self.capture.stop_gated(
+            // A final reader of the old running flag may still be copying a report.
+            || drop(self.stream.lock()),
+            || self.set_power(POWER_STATE_IDLE),
+            || self.release_indicator(),
+        )
+    }
+
+    // Caller holds power. Stops both gated and ungated active captures.
+    fn stop_capture(&self) -> Result<()> {
+        self.capture.stop_active(
+            // A final reader of the old running flag may still be copying a report.
+            || drop(self.stream.lock()),
+            || self.set_power(POWER_STATE_IDLE),
+            || self.release_indicator(),
+        )
     }
 
     fn set_power(&self, state: u32) -> Result<()> {
@@ -1035,13 +1103,18 @@ impl LpaiCapture {
         !self.warnings[class].xchg(true, Relaxed)
     }
 
-    /// A system sleep, once the PCM is suspended: waits for the stop its
-    /// suspend queued, so the firmware has idled the microphone and the
-    /// indicator is released before the sleep.
-    #[cfg_attr(not(aop_lpai_shared), allow(dead_code))]
+    /// A system sleep, once the PCM is suspended: waits for any stop its
+    /// suspend queued and stops any remaining prepared or ungated capture, so
+    /// the firmware has idled the microphone and the indicator is released
+    /// before the sleep.
     pub(crate) fn sleep_stop(&self) {
+        self.running.store(false, Relaxed);
         // SAFETY: self owns the work item, which holds a reference while queued.
         unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
+        let _power = self.power.lock();
+        if let Err(err) = self.stop_capture() {
+            dev_err!(self.dev, "lpai: stop before sleep failed: {:?}\n", err);
+        }
     }
 
     /// Creates the capture PCM `device` of `card` for this microphone and
@@ -1309,15 +1382,7 @@ unsafe extern "C" fn pcm_close(substream: *mut bindings::snd_pcm_substream) -> i
     data.running.store(false, Relaxed);
     data.stream.lock().substream = ptr::null_mut();
     let _power = data.power.lock();
-    if data.indicator_held.load(Relaxed) {
-        return data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0);
-    }
-    if data.powered.xchg(false, Relaxed) {
-        if let Err(e) = data.set_power(POWER_STATE_IDLE) {
-            return e.to_errno();
-        }
-    }
-    0
+    data.stop_capture().map_or_else(|err| err.to_errno(), |()| 0)
 }
 
 unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
@@ -1339,7 +1404,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
     if !*data.stop_enabled.lock() {
         return ENODEV.to_errno();
     }
-    if data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+    if data.capture.stop_pending.load(Acquire) || !data.capture.powered.load(Acquire) {
         if let Err(err) = data.stop_gated_capture() {
             return err.to_errno();
         }
@@ -1353,7 +1418,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
             dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
             return 0;
         }
-        data.indicator_held.store(gate == 0, Release);
+        data.capture.indicator_held.store(gate == 0, Release);
 
         if let Err(err) = data.set_power(POWER_STATE_RUN) {
             if gate == 0 {
@@ -1363,7 +1428,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
             }
             return err.to_errno();
         }
-        data.powered.store(true, Release);
+        data.capture.powered.store(true, Release);
     }
     0
 }
@@ -1375,7 +1440,10 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
             let enabled = data.stop_enabled.lock();
-            if !*enabled || data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+            if !*enabled
+                || data.capture.stop_pending.load(Acquire)
+                || !data.capture.powered.load(Acquire)
+            {
                 return EPERM.to_errno();
             }
             data.running.store(true, Relaxed);
@@ -1384,8 +1452,8 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
         bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
             data.running.store(false, Relaxed);
             let enabled = data.stop_enabled.lock();
-            if *enabled && data.indicator_held.load(Acquire) {
-                data.stop_pending.store(true, Release);
+            if *enabled && data.capture.indicator_held.load(Acquire) {
+                data.capture.stop_pending.store(true, Release);
                 let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
             }
             0
@@ -1673,5 +1741,129 @@ mod tests {
         assert_eq!(aop_counter_ticks(24_000_000, 24_000_000), Ok(24_000_000));
         assert_eq!(aop_counter_ticks(1_000_000_000, 1_000_000_000), Ok(24_000_000));
         assert!(aop_counter_ticks(1, 0).is_err());
+    }
+
+    #[test]
+    fn sleep_stop_idles_prepared_gated_capture_and_releases_indicator() {
+        let st = CapturePowerState::new();
+        // Simulate a stream in SNDRV_PCM_STATE_PREPARED: indicator held and
+        // firmware powered, without TRIGGER_SUSPEND setting stop_pending.
+        st.indicator_held.store(true, Release);
+        st.powered.store(true, Release);
+
+        let seq = Atomic::new(0u32);
+        let mut drain_ord = 0;
+        let mut idle_ord = 0;
+        let mut ind_ord = 0;
+        let res = st.stop_active(
+            || drain_ord = seq.fetch_add(1, Relaxed) + 1,
+            || {
+                idle_ord = seq.fetch_add(1, Relaxed) + 1;
+                Ok(())
+            },
+            || {
+                ind_ord = seq.fetch_add(1, Relaxed) + 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!((drain_ord, idle_ord, ind_ord), (1, 2, 3));
+        assert!(!st.powered.load(Acquire));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+
+        // Second stop is a no-op once already stopped.
+        let calls = Atomic::new(0u32);
+        let res = st.stop_active(
+            || {
+                calls.fetch_add(1, Relaxed);
+            },
+            || {
+                calls.fetch_add(1, Relaxed);
+                Ok(())
+            },
+            || {
+                calls.fetch_add(1, Relaxed);
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(calls.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn sleep_stop_idles_ungated_capture_without_touching_indicator() {
+        let st = CapturePowerState::new();
+        st.powered.store(true, Release);
+
+        let mut drained = false;
+        let mut idled = false;
+        let mut indicator_called = false;
+        let res = st.stop_active(
+            || drained = true,
+            || {
+                idled = true;
+                Ok(())
+            },
+            || {
+                indicator_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(drained);
+        assert!(idled);
+        assert!(!indicator_called);
+        assert!(!st.powered.load(Acquire));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+    }
+
+    #[test]
+    fn sleep_stop_keeps_indicator_when_idle_or_release_fails() {
+        let st = CapturePowerState::new();
+        st.indicator_held.store(true, Release);
+        st.powered.store(true, Release);
+
+        let mut released = false;
+        let res = st.stop_active(
+            || {},
+            || Err(EIO),
+            || {
+                released = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(!released);
+        // Powered is cleared to block restarts while indicator remains held.
+        assert!(!st.powered.load(Acquire));
+        assert!(st.indicator_held.load(Acquire));
+
+        // Retry where firmware idles cleanly but indicator release fails.
+        let res = st.stop_active(|| {}, || Ok(()), || Err(ETIMEDOUT));
+        assert_eq!(res, Err(ETIMEDOUT));
+        assert!(st.indicator_held.load(Acquire));
+
+        // Subsequent retry releases indicator and clears ownership.
+        let res = st.stop_active(|| {}, || Ok(()), || Ok(()));
+        assert_eq!(res, Ok(()));
+        assert!(!st.indicator_held.load(Acquire));
+        assert!(!st.stop_pending.load(Acquire));
+    }
+
+    #[test]
+    fn stop_enabled_spinlock_irq_nests_under_disabled_irqs() {
+        let lock = KBox::pin_init(new_spinlock_irq!(true), GFP_KERNEL).unwrap();
+        // Process-context acquisition (as in detach / pcm_prepare).
+        assert!(*lock.lock());
+        // Acquisition with IRQs already disabled (as in ALSA pcm_trigger).
+        let _irq = kernel::interrupt::local_interrupt_disable();
+        {
+            let mut guard = lock.lock();
+            assert!(*guard);
+            *guard = false;
+        }
+        assert!(!*lock.lock());
     }
 }

@@ -198,6 +198,7 @@ struct apple_dart {
 	DECLARE_BITMAP(remapped, 256);
 	u8 remap_target[256];
 	void *sleep_record;
+	bool state_saved;
 };
 
 static int errors_logged;

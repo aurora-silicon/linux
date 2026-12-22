@@ -280,6 +280,7 @@ static int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict)
 	}
 	iomfb_v27_idle_cache_reset(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	return strict ? apple_rtkit_warm_restart_strict(dcp->rtk) :
 			apple_rtkit_warm_restart_stopped(dcp->rtk);
 }
@@ -925,6 +926,13 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
 	if (s)
 		s->ext_hdmi = hdmi;
+	/*
+	 * The replug powers the HDMI converter up, display or not, and the sleep
+	 * dropped a pending power-down with the Type-C work it disabled: down again
+	 * if no display is attached. A processor that stays down is left as it is.
+	 */
+	if (!s || s->phase != V27_FAILED)
+		dcp_fabric_hdmi_converter_idle(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1271,12 +1279,12 @@ static void dcp_v27_sleep_unpublish(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 
+	iomfb_pause_presentation(dcp, true);
+	s->paused = true;
 	/* Set with queue admission's mutex; callbacks/replies remain deliverable. */
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
-	iomfb_pause_presentation(dcp, true);
-	s->paused = true;
 	dcp_disable_typec_work(dcp, false);
 	s->workers_disabled = true;
 	/* Only H17P external DCPs have the 180 Hz retry work (dcp_180hz_init()). */
@@ -3510,11 +3518,11 @@ static void dcp_v27_early_inventory(struct apple_dcp *dcp)
 static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
 	WRITE_ONCE(dcp->v27_keep_mode, false);
+	iomfb_pause_presentation(dcp, true);
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
 	e->closed = true;
-	iomfb_pause_presentation(dcp, true);
 	dcp_disable_typec_work(dcp, false);
 	if (dcp->rate_retry_initialized)
 		disable_delayed_work_sync(&dcp->rate_retry_wq);
@@ -3922,6 +3930,7 @@ static int dcp_v27_early_rtkit_cycle(struct apple_dcp *dcp, struct dcp_v27_early
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_PANEL_OPEN);
 	dcp_s2r_forget_crash(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	ret = dcp_v27_early_step(e, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
 	if (ret)
 		return ret;
@@ -4025,6 +4034,7 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		dcp_s2r_forget_crash(dcp);
 		iomfb_v27_idle_cache_reset(dcp);
 		iomfb_opaque_x_restarted(dcp);
+		iomfb_v27_prc_restarted(dcp);
 		ret = apple_rtkit_warm_restart(dcp->rtk);
 		if (ret)
 			goto lost;
@@ -4043,10 +4053,10 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret)
 		goto stop;
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_v27_early_reopen(dcp, e);
-	if (READ_ONCE(dcp->pipe_enabled_h17p))
+	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
 		iomfb_v27_wake_present(dcp);
 	dcp_s2r_put_darts(dcp);
 	dev_info(dcp->dev, "V27 wake: firmware %s:%s\n",
@@ -4222,7 +4232,7 @@ undo:
 		dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 reopen:
 	dcp_v27_early_reopen(dcp, e);
 	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))

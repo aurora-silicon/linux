@@ -165,6 +165,7 @@ assert publish_prefix_body_fn.index('self.engine.stats.fs_order =') > _ta_pub
 assert 'msaa' not in publish_prefix_body_fn and 'msaa' not in can_queue_behind_fn
 assert 'earliest_unfinished_ta_draw' not in source and 'rearm_ta_threshold' not in source
 assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE_PIPES]' in publish_prefix_body_fn, 'pipe_fold_cap must only apply to heavy barrier-free compute'
+assert 'Order::COMPUTE_OOO_MAX_SPAN' in publish_prefix_body_fn and '.min(ooo_more)' in publish_prefix_body_fn, 'compute horizon folding must stay within compute_ooo span'
 assert 'let mut compute_ts_floor = self.compute_horizon_timestamp_floor(&job.queue);' in publish_prefix_body_fn
 assert publish_prefix_body_fn.count('if f.has_timestamps {') >= 3, 'publish_prefix_body must track intra-flight f.has_timestamps after head, base-job fold, and pending-job fold'
 assert 'job.can_fold_horizon_cmd(end, next_seq, compute_wait_cap, compute_ts_floor)' in publish_prefix_body_fn

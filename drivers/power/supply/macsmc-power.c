@@ -377,6 +377,14 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	/* Check charging inhibitors */
 	ret = apple_smc_read_u64(power->smc, SMC_KEY(CHNC), &nocharge_flags);
 	if (!ret) {
+		/*
+		 * A PD contract is in place (CHCE, CHCC) but no power reaches the
+		 * charger input (CHIS 0): nothing inhibits charging, the battery
+		 * runs the system and drains. That is discharging, not an
+		 * inhibited charge, and it wins over a stale full flag too.
+		 */
+		if (nocharge_flags & CHNC_NO_CHARGER)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
 		if (nocharge_flags & CHNC_BATTERY_FULL)
 			return POWER_SUPPLY_STATUS_FULL;
 		/* BMS busy shows up as inhibit, but we treat it as charging */
@@ -780,6 +788,22 @@ static int macsmc_power_scale(s64 value, int scale)
 	return clamp_t(s64, value * scale, INT_MIN, INT_MAX);
 }
 
+/*
+ * Read an unsigned 16-bit milli-unit SMC key (mV, mA, mAh) into the micro-unit
+ * power supply ABI. *val is left unchanged when the read fails.
+ */
+static int macsmc_read_u16_milli(struct apple_smc *smc, smc_key key, int *val)
+{
+	u16 v;
+	int ret;
+
+	ret = apple_smc_read_u16(smc, key, &v);
+	if (ret < 0)
+		return ret;
+	*val = v * 1000;
+	return 0;
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -847,10 +871,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0AV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &vs16);
@@ -865,10 +886,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = macsmc_power_scale(vs32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(BITV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		/* Calculate total max design voltage from per-cell maximum voltage */
@@ -892,34 +910,19 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = vs16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RI), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RI), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RV), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0RV), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0DC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(B0FC), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
@@ -1161,7 +1164,6 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 {
 	struct macsmc_power *power = power_supply_get_drvdata(psy);
 	int ret = 0;
-	u16 vu16;
 	u32 vu32;
 
 	switch (psp) {
@@ -1172,16 +1174,10 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		val->intval = !!vu32;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(AC-n), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &vu16);
-		if (ret < 0)
-			break;
-		val->intval = vu16 * 1000;
+		ret = macsmc_read_u16_milli(power->smc, SMC_KEY(AC-i), &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
@@ -1380,7 +1376,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	if (!smc)
 		return -ENODEV;
 
-	power = devm_kzalloc(dev, sizeof(*power), GFP_KERNEL);
+	power = devm_kzalloc_obj(dev, *power);
 	if (!power)
 		return -ENOMEM;
 
@@ -1416,9 +1412,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 	if (has_battery) {
 		power->batt_desc = macsmc_battery_desc_template;
-		props = devm_kcalloc(dev, MACSMC_MAX_BATT_PROPS,
-				     sizeof(enum power_supply_property),
-				     GFP_KERNEL);
+		props = devm_kzalloc_objs(dev, enum power_supply_property,
+					  MACSMC_MAX_BATT_PROPS);
 		if (!props)
 			return -ENOMEM;
 
@@ -1444,13 +1439,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		 * macOS reports no manufacture date for the battery: leave the
 		 * date out there rather than report a wrong one.
 		 *
-		 * This is the battery's data format, not a driver policy. On
-		 * the J700 BMDT still reads as six ASCII digits, the same form
-		 * as on other Macs, so the value does not tell the layouts
-		 * apart, and no difference in the key's reported type or size
-		 * has been recorded: the J700 stays matched by machine. If the
-		 * SMC key inventory (hwmon debugfs "keys") shows BMDT with a
-		 * different type or size there, key it on that instead.
+		 * The J700 is matched by machine because the key does not tell
+		 * the layouts apart: it reads as six ASCII digits there too,
+		 * and its type, size and flags are the same as on a J516s and
+		 * a J714s.
 		 */
 		if (!of_machine_is_compatible("apple,j700")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;
@@ -1594,9 +1586,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 	if (has_ac_adapter) {
 		power->ac_desc = macsmc_ac_desc_template;
-		props = devm_kcalloc(dev, MACSMC_MAX_AC_PROPS,
-				     sizeof(enum power_supply_property),
-				     GFP_KERNEL);
+		props = devm_kzalloc_objs(dev, enum power_supply_property,
+					  MACSMC_MAX_AC_PROPS);
 		if (!props)
 			return -ENOMEM;
 

@@ -118,8 +118,9 @@ static inline int apple_dp_tunnel_t8132_rate_ok(u8 rate, u8 other)
 }
 
 /*
- * T6030 and T8132: keep the source owning the pixel clock across rate changes
- * and stop.
+ * T6030 and T8132: identify the source across rate changes and stop.
+ * On T8132, a rate conflict during link retraining releases the caller's
+ * previous clock and leaves the peer running.
  */
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate);
@@ -153,6 +154,19 @@ int apple_dp_phy_link_config(struct phy *phy, unsigned int *pclk, bool *uhbr);
 int apple_dpxbar_link_configure(struct mux_control *mux, unsigned int pclk, bool uhbr);
 int apple_dpxbar_link_down(struct mux_control *mux);
 int apple_dpxbar_link_up(struct mux_control *mux);
+
+/*
+ * Display crossbar AUX-only routing (T8142/T6050 layout): temporarily point
+ * an unselected output at an AP AUX source (9 = AUX0, 10 = AUX1) and enable
+ * its route clocks for AUX transfers, then tear them down on release.
+ * Returns -EBUSY if a DCP source is selected on the output, its video link
+ * is active, or AUX is already held; -EINVAL for unsupported selectors;
+ * -ENODEV if the crossbar is unbound; and -EOPNOTSUPP on other layouts.
+ */
+#define APPLE_DPXBAR_SRC_AUX0	9U
+#define APPLE_DPXBAR_SRC_AUX1	10U
+int apple_dpxbar_aux_acquire(struct mux_control *mux, unsigned int aux_src);
+void apple_dpxbar_aux_release(struct mux_control *mux);
 /* The output routes on select and runs its clocks only between link up and down. */
 bool apple_dpxbar_clocks_on_link(struct mux_control *mux);
 /* A never-selected output is already idle (no preselect register write needed). */

@@ -17,10 +17,9 @@
 //! is not recalled. [`Admission`] is stock's state over job handles (its `traversal` is
 //! [`Admission::exclusive`] here); [`Job`] is a command from its admission until it ends.
 
-use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::prelude::*;
-use kernel::sync::{new_spinlock, Arc, SpinLock};
+use kernel::sync::{Arc, SetOnce};
 
 use crate::shim;
 
@@ -137,18 +136,15 @@ impl<H: Clone + PartialEq> Admission<H> {
     }
 }
 
-#[pin_data]
-struct JobState {
-    /// The command's fence once it was committed.
-    #[pin]
-    fence: SpinLock<Option<Fence>>,
-    /// The command was never committed.
-    dropped: AtomicBool,
+enum Outcome {
+    Committed(Fence),
+    Cancelled,
 }
 
-/// A command from its admission until it ends: its fence signals, or it is never committed.
+/// A command from its admission until it ends. Its sole ticket publishes the outcome
+/// on commit or drop. Readers can borrow the fence until the last job handle goes away.
 #[derive(Clone)]
-pub(crate) struct Job(Arc<JobState>);
+pub(crate) struct Job(Arc<SetOnce<Outcome>>);
 
 impl PartialEq for Job {
     fn eq(&self, other: &Self) -> bool {
@@ -158,28 +154,27 @@ impl PartialEq for Job {
 
 impl Job {
     pub(crate) fn new() -> Result<Self> {
-        Ok(Self(Arc::pin_init(
-            pin_init!(JobState {
-                fence <- new_spinlock!(None),
-                dropped: AtomicBool::new(false),
-            }),
-            GFP_NOWAIT,
-        )?))
+        Ok(Self(Arc::new(SetOnce::new(), GFP_NOWAIT)?))
+    }
+
+    fn outcome(&self) -> Option<&Outcome> {
+        SetOnce::as_ref(&self.0)
     }
 
     pub(crate) fn ended(&self) -> bool {
-        self.0.dropped.load(Ordering::Acquire)
-            || self
-                .0
-                .fence
-                .lock()
-                .as_ref()
-                .is_some_and(|f| shim::fence_is_signaled(f.raw()))
+        match self.outcome() {
+            None => false,
+            Some(Outcome::Cancelled) => true,
+            Some(Outcome::Committed(fence)) => shim::fence_is_signaled(fence.raw()),
+        }
     }
 
     /// The command's fence, once it was committed: what a command this job keeps out waits for.
     pub(crate) fn fence(&self) -> Option<Fence> {
-        self.0.fence.lock().clone()
+        match self.outcome()? {
+            Outcome::Committed(fence) => Some(fence.clone()),
+            Outcome::Cancelled => None,
+        }
     }
 
     /// Wait, at most `wait_ms`, until the job is committed (it then has a fence, `fence`) or
@@ -189,7 +184,7 @@ impl Job {
         let max_us = wait_ms.saturating_mul(1000);
         let mut slept_us = 0u32;
         loop {
-            if self.0.dropped.load(Ordering::Acquire) || self.0.fence.lock().is_some() {
+            if self.outcome().is_some() {
                 return Ok(());
             }
             if slept_us >= max_us {
@@ -220,7 +215,7 @@ impl Ticket {
 
     pub(crate) fn commit(mut self, fence: &Fence) {
         if let Some(job) = self.0.take() {
-            *job.0.fence.lock() = Some(fence.clone());
+            job.0.populate(Outcome::Committed(fence.clone()));
         }
     }
 }
@@ -228,7 +223,44 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(job) = self.0.take() {
-            job.0.dropped.store(true, Ordering::Release);
+            job.0.populate(Outcome::Cancelled);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_admission)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocker_keeps_outcome_after_sweep() -> Result {
+        for commit in [false, true] {
+            let mut admission = Admission::new();
+            let owner = Job::new()?;
+            let waiter = Job::new()?;
+            let ticket = Ticket::new(owner.clone());
+            assert!(admission.exclusive(1, &owner, Job::ended).is_none());
+            let blocker = admission.exclusive(2, &waiter, Job::ended).ok_or(EINVAL)?;
+            drop(owner);
+            assert_eq!(blocker.wait_committed(0), Err(ETIMEDOUT));
+            assert!(blocker.fence().is_none());
+
+            let fence = shim::fence_stub();
+            if commit {
+                ticket.commit(&fence);
+            } else {
+                drop(ticket);
+            }
+
+            // The retry evicts the old owner. Only the blocker still holds its job.
+            assert!(admission.exclusive(2, &waiter, Job::ended).is_none());
+            blocker.wait_committed(0)?;
+            assert!(blocker.ended());
+            assert_eq!(
+                blocker.fence().map(|f| f.raw()),
+                commit.then_some(fence.raw())
+            );
+        }
+        Ok(())
     }
 }

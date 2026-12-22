@@ -712,12 +712,22 @@ impl Pair {
     pub(crate) fn published_in_flight(&self) -> bool {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
+    }
     /// Moves with every render this pair publishes.
     pub(crate) fn published_ordinal(&self) -> u64 {
         self.ordinal
     }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
+    }
+    pub(crate) fn room_count(&self) -> usize {
+        if self.quarantined || self.owner.is_none() || self.prepared.is_some() {
+            0
+        } else {
+            self.active.remaining()
+        }
     }
     pub(crate) fn take_terminal(&mut self) -> Option<(Arc<VmStatus>, Error)> {
         self.terminal.take()

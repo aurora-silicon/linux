@@ -713,7 +713,7 @@ struct apple_dcp {
     struct dptx_port dptxport[1];
     struct apple_connector *connector;
     void *dev, *phy, *active_typec_route;
-    bool dptx_tunnel, usb4, typec_cable_connected, quiescing, hpd_mutex;
+    bool dptx_tunnel, usb4, typec_cable_connected, quiescing, crashed, hpd_mutex;
     u64 typec_generation; unsigned int nr_modes;
     /* No notched panel here: the notch-free twins are the panel tests'. */
     unsigned int nr_notch_twins; u32 notch_rows, notch_panel_rows; u8 notch_policy; bool notch_owned, notch_free_offered;
@@ -975,8 +975,11 @@ static bool cancel_work_sync(struct work_struct *w) { assert(!w->scheduled); ret
 static void dcp_external_audio_start(struct apple_dcp *d) { assert(!d->external_native); }
 static void av_audio_sink_changed(struct apple_dcp *d) { (void)d; }
 /* The stubbed read always carries an EDID: nothing asks for a re-probe. */
+''' + block((base/'epic/dpavserv-edid.h').read_text(), 'static inline bool dpavserv_edid_retryable(') + r'''
 static bool dcpavserv_edid_retry(struct apple_dcp *d,u64 e) { (void)d;(void)e;assert(0);return false; }
 static void dcpavserv_edid_retry_reset(struct apple_dcp *d) { assert(d->dcpavserv.lock); }
+static bool dcpavserv_edid_failed(struct apple_dcp *d,u64 e) { assert(d->dcpavserv.lock);(void)e;return false; }
+static void dcpavserv_edid_record_failure(struct apple_dcp *d,u64 e) { assert(d->dcpavserv.lock);(void)e; }
 static void dpavservep_detach(struct apple_dcp *d);
 static struct apple_dcp *probing;
 static struct drm_edid transport_edid;
@@ -1019,6 +1022,7 @@ static bool drm_mode_match(const struct drm_display_mode *a,const struct drm_dis
 }
 static void drm_connector_set_vrr_capable_property(struct drm_connector *c,bool capable) { (void)c; (void)capable; }
 static void dcp_retry_placeholder_edid(struct apple_dcp *d,const struct drm_edid *e) { (void)d; (void)e; }
+static void dcp_retry_missing_edid(struct apple_dcp *d) { (void)d; }
 static unsigned pending_probes;
 void dcp_180hz_retry(struct apple_dcp *d) { (void)d;pending_probes++; }
 static void dcp_firmware_metadata_begin(struct apple_dcp *d) {
@@ -1425,7 +1429,7 @@ def hotplug(root):
     block = n['block']
     base = root / 'drivers/gpu/drm/apple'
     dptx = (base / 'dptxep.c').read_text()
-    training = (base / 'dptx-j700-training.h').read_text()
+    training = (base / 'dptx-training.h').read_text()
     unit = unit.replace('struct dptx_port { u32 lane_count, link_rate;', '''
 union phy_configure_opts { struct { unsigned lanes,link_rate; bool set_lanes,set_rate,set_voltages; } dp; };
 struct dptx_port { union phy_configure_opts phy_ops; int linkcfg_completion; u32 pending_link_rate, unit;
@@ -1500,6 +1504,7 @@ static void dcp_handle_hotplug_actions(struct apple_dcp *d,unsigned action) { (v
 static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
 /* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
 static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
+static void dcp_boot_scanout_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
 /* No built-in HDMI port: no power-up blink holds an unplug. */
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }

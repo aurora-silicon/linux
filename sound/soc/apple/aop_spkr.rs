@@ -1138,8 +1138,10 @@ const HEADSET_CHANNELS: u32 = 1;
 /// one).
 const PLAYBACK_FORMATS: u64 = 1 << 6;
 const SENSE_FORMATS: u64 = 1 << 2;
+/// Buffer limits of the dmaengine PCMs (speaker and T8140).  A period is bounded by the ADMAC's
+/// segment size (the channel's capabilities refine it further).
 const PCM_BUFFER_MAX: usize = 1024 * 1024;
-const PCM_PERIOD_BYTES_MIN: usize = 256;
+pub(super) const PCM_PERIOD_BYTES_MIN: usize = 256;
 const PCM_PERIOD_BYTES_MAX: usize = 0x10000;
 /// One ADMAC frame (FRAME_4_WORDS): the jack's 8- and 4-byte frames need whole bursts per period.
 const ADMAC_BURST_BYTES: u32 = 16;
@@ -1324,7 +1326,10 @@ fn sense_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
     0
 }
 
-fn dmaengine_hw() -> bindings::snd_pcm_hardware {
+/// The dmaengine PCMs' common description: mmap-able, interleaved, a 1 MiB buffer in periods from
+/// 256 bytes to the ADMAC's segment size.  Rates, channels and formats are left to the caller (or,
+/// for a DPCM front-end, to the DAI streams: ASoC fills in what is still zero here).
+pub(super) fn dmaengine_hw() -> bindings::snd_pcm_hardware {
     bindings::snd_pcm_hardware {
         info: bindings::SNDRV_PCM_INFO_MMAP
             | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -1990,7 +1995,7 @@ impl Registration {
         // SAFETY: the descriptor and the DAI table are heap allocations owned by `ctx`, which
         // `Self` keeps until after unregistration.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 aop.dev.as_raw(),
                 &ctx.component,
                 Opaque::cast_into(ctx.dais.as_ptr()),
@@ -2031,11 +2036,8 @@ fn to_kvec<const N: usize>(
 const BE_PCM_BASE: i32 = 16;
 
 fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
-    bindings::snd_soc_component_driver {
+    let mut driver = bindings::snd_soc_component_driver {
         name: name.as_char_ptr(),
-        // A front-end's PCM device is its link number, so a front-end that macaudio leaves
-        // unbound (one that only completes the fixed routes) does not renumber the others.
-        use_dai_pcm_id: true,
         be_pcm_base: BE_PCM_BASE,
         open: Some(pcm_open),
         close: Some(pcm_close),
@@ -2045,7 +2047,11 @@ fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
         sync_stop: Some(pcm_sync_stop),
         pointer: Some(pcm_pointer),
         ..Default::default()
-    }
+    };
+    // A front-end's PCM device is its link number, so a front-end that macaudio leaves
+    // unbound (one that only completes the fixed routes) does not renumber the others.
+    driver.set_use_dai_pcm_id(1);
+    driver
 }
 
 /// System sleep for the speaker service (see `Service::suspend`).

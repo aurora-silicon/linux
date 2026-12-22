@@ -27,6 +27,11 @@
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	IS_BUILTIN(CONFIG_OF_DYNAMIC) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
+
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_modes.h>
@@ -42,6 +47,15 @@
 #define IOMFB_CLIENT_MAX_BUFFER		SZ_16M
 #define IOMFB_CLIENT_MAX_BUFFER_BYTES	SZ_64M
 
+static struct iommu_domain *iomfb_client_get_domain(struct device *dev)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	IS_BUILTIN(CONFIG_OF_DYNAMIC) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_client_get_domain, dev);
+#endif
+	return iommu_get_domain_for_dev(dev);
+}
+
 /*
  * Buffers the firmware already owns must lie in a reserved region the boot
  * loader described, and be mapped linearly there. The OS log is a physical
@@ -49,8 +63,8 @@
  */
 int iomfb_client_shmem_setup(struct device *dev, struct apple_rtkit_shmem *bfr)
 {
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	phys_addr_t phys;
+	struct iommu_domain *domain = iomfb_client_get_domain(dev);
+	phys_addr_t iova_phys;
 	int i;
 
 	if (!bfr->size || bfr->size > SZ_16M || !domain)
@@ -63,10 +77,11 @@ int iomfb_client_shmem_setup(struct device *dev, struct apple_rtkit_shmem *bfr)
 		dma_wmb();
 		return 0;
 	}
-	phys = iommu_iova_to_phys(domain, bfr->iova);
+	iova_phys = iommu_iova_to_phys(domain, bfr->iova);
 	for (i = 0; ; i++) {
 		struct device_node *node = of_parse_phandle(dev->of_node, "memory-region", i);
 		struct resource res;
+		phys_addr_t phys;
 		size_t off;
 		bool oslog, valid;
 
@@ -77,8 +92,15 @@ int iomfb_client_shmem_setup(struct device *dev, struct apple_rtkit_shmem *bfr)
 		of_node_put(node);
 		if (!valid)
 			continue;
-		if (oslog && bfr->iova == res.start)
+		if (oslog) {
+			if (bfr->iova != res.start)
+				continue;
 			phys = res.start;
+		} else {
+			if (!iova_phys)
+				continue;
+			phys = iova_phys;
+		}
 		if (phys < res.start || phys > res.end || bfr->size - 1 > res.end - phys)
 			continue;
 		if (!oslog) {
@@ -303,7 +325,12 @@ int iomfb_client_select_timing(struct apple_dcp *dcp,
 	struct iomfb_raw_property *raw;
 	struct dcp_parse_ctx ctx;
 	unsigned int count, i;
+	u32 visible_height;
 	int ret;
+
+	if (dcp->notch_height >= panel_height)
+		return -EINVAL;
+	visible_height = panel_height - dcp->notch_height;
 
 	raw = iomfb_property_find(props, 0, "PreferredTimingElements");
 	if (!raw)
@@ -330,7 +357,7 @@ int iomfb_client_select_timing(struct apple_dcp *dcp,
 				DRM_MODE_ARG(m),
 				m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
 		if (m->hdisplay != panel_width ||
-		    m->vdisplay != panel_height - dcp->notch_height ||
+		    m->vdisplay != visible_height ||
 		    (hz != 60 && (hz != 120 || !promotion)))
 			continue;
 		if (!best || (m->type & DRM_MODE_TYPE_PREFERRED))
@@ -338,7 +365,7 @@ int iomfb_client_select_timing(struct apple_dcp *dcp,
 	}
 	if (!best) {
 		dev_err(dcp->dev, "no %ux%u timing at 60%s Hz among %u\n", panel_width,
-			panel_height - dcp->notch_height,
+			visible_height,
 			promotion ? " or 120" : "", count);
 		kfree(modes);
 		return -EINVAL;
@@ -347,3 +374,379 @@ int iomfb_client_select_timing(struct apple_dcp *dcp,
 	kfree(modes);
 	return 0;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	IS_BUILTIN(CONFIG_OF_DYNAMIC) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/gfp.h>
+#include <linux/mm.h>
+
+struct iomfb_client_test_map {
+	dma_addr_t iova;
+	phys_addr_t phys;
+	size_t size;
+};
+
+struct iomfb_client_test_iommu {
+	struct iommu_domain domain;
+	struct iomfb_client_test_map maps[4];
+	unsigned int num_maps;
+};
+
+static struct iommu_domain *iomfb_client_test_active_domain;
+
+static struct iommu_domain *iomfb_client_test_get_domain_stub(struct device *dev)
+{
+	return iomfb_client_test_active_domain;
+}
+
+static phys_addr_t iomfb_client_test_iova_to_phys(struct iommu_domain *domain,
+						  dma_addr_t iova)
+{
+	struct iomfb_client_test_iommu *fake =
+		container_of(domain, struct iomfb_client_test_iommu, domain);
+
+	for (unsigned int i = 0; i < fake->num_maps; i++) {
+		dma_addr_t start = fake->maps[i].iova;
+		size_t size = fake->maps[i].size;
+
+		if (iova >= start && iova - start < size)
+			return fake->maps[i].phys + (iova - start);
+	}
+	return 0;
+}
+
+static const struct iommu_domain_ops iomfb_client_test_iommu_ops = {
+	.iova_to_phys = iomfb_client_test_iova_to_phys,
+};
+
+struct iomfb_client_test_pages {
+	struct page *page;
+	unsigned int order;
+};
+
+static void iomfb_client_test_free_pages(void *data)
+{
+	struct iomfb_client_test_pages *p = data;
+
+	__free_pages(p->page, p->order);
+}
+
+static phys_addr_t iomfb_client_test_alloc_ram(struct kunit *test, size_t size)
+{
+	struct iomfb_client_test_pages *rec;
+	unsigned int order = get_order(size);
+	struct page *page;
+
+	rec = kunit_kzalloc(test, sizeof(*rec), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rec);
+
+	page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+
+	rec->page = page;
+	rec->order = order;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  iomfb_client_test_free_pages,
+						  rec),
+			0);
+	return page_to_phys(page);
+}
+
+struct iomfb_client_test_of {
+	struct of_changeset cs;
+	struct device *dev;
+};
+
+static void iomfb_client_test_revert_of(void *data)
+{
+	struct iomfb_client_test_of *ctx = data;
+
+	if (ctx->dev)
+		ctx->dev->of_node = NULL;
+	of_changeset_revert(&ctx->cs);
+	of_changeset_destroy(&ctx->cs);
+}
+
+static struct device_node *
+iomfb_client_test_add_region(struct kunit *test, struct of_changeset *cs,
+			     struct device_node *parent, const char *name,
+			     u32 phandle, phys_addr_t base, size_t size,
+			     bool oslog)
+{
+	u32 reg[4] = {
+		upper_32_bits(base), lower_32_bits(base),
+		upper_32_bits(size), lower_32_bits(size),
+	};
+	struct device_node *np;
+
+	np = of_changeset_create_node(cs, parent, name);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	np->phandle = phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, np, "phandle",
+							phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, np, "reg",
+							      reg,
+							      ARRAY_SIZE(reg)),
+			0);
+	if (oslog)
+		KUNIT_ASSERT_EQ(test,
+				of_changeset_add_prop_bool(cs, np,
+							   "apple,dcp-os-log"),
+				0);
+	return np;
+}
+
+static struct device *
+iomfb_client_test_setup_dev(struct kunit *test,
+			    struct iomfb_client_test_iommu *fake,
+			    phys_addr_t log_phys, size_t log_size,
+			    phys_addr_t reg_phys, size_t reg_size)
+{
+	const u32 phandles[2] = { 0x7f001001, 0x7f001002 };
+	struct iomfb_client_test_of *of_ctx;
+	struct device_node *root, *container, *dev_np, *r0, *r1, *chk;
+	struct resource res;
+	struct device *dev;
+
+	fake->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	fake->domain.ops = &iomfb_client_test_iommu_ops;
+	fake->domain.pgsize_bitmap = PAGE_SIZE | SZ_16K;
+	fake->domain.geometry.aperture_end = ~0ULL;
+	iomfb_client_test_active_domain = &fake->domain;
+	kunit_activate_static_stub(test, iomfb_client_get_domain,
+				   iomfb_client_test_get_domain_stub);
+
+	dev = kunit_device_register(test, "apple-iomfb-client-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	root = of_find_node_by_path("/");
+	KUNIT_ASSERT_NOT_NULL(test, root);
+
+	of_ctx = kunit_kzalloc(test, sizeof(*of_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, of_ctx);
+	of_changeset_init(&of_ctx->cs);
+
+	container = of_changeset_create_node(&of_ctx->cs, root,
+					     "iomfb-client-kunit");
+	KUNIT_ASSERT_NOT_NULL(test, container);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&of_ctx->cs, container,
+							"#address-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&of_ctx->cs, container,
+							"#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&of_ctx->cs, container,
+							 "ranges"), 0);
+
+	r0 = iomfb_client_test_add_region(test, &of_ctx->cs, container,
+					  "dcp-oslog-region", phandles[0],
+					  log_phys, log_size, true);
+	r1 = iomfb_client_test_add_region(test, &of_ctx->cs, container,
+					  "dcp-shmem-region", phandles[1],
+					  reg_phys, reg_size, false);
+
+	dev_np = of_changeset_create_node(&of_ctx->cs, container, "dcp-dev");
+	KUNIT_ASSERT_NOT_NULL(test, dev_np);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&of_ctx->cs, dev_np,
+							"memory-region",
+							phandles,
+							ARRAY_SIZE(phandles)),
+			0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&of_ctx->cs), 0);
+	of_node_put(root);
+
+	/*
+	 * of_changeset_create_node() attaches before properties are added,
+	 * so __of_attach_node() clears np->phandle; restore them once attached.
+	 */
+	r0->phandle = phandles[0];
+	r1->phandle = phandles[1];
+
+	of_ctx->dev = dev;
+	dev->of_node = dev_np;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  iomfb_client_test_revert_of,
+						  of_ctx),
+			0);
+
+	/* Sanity-check phandle resolution and address translation. */
+	chk = of_parse_phandle(dev->of_node, "memory-region", 0);
+	KUNIT_ASSERT_NOT_NULL(test, chk);
+	KUNIT_ASSERT_EQ(test, of_address_to_resource(chk, 0, &res), 0);
+	KUNIT_ASSERT_EQ(test, res.start, log_phys);
+	of_node_put(chk);
+
+	chk = of_parse_phandle(dev->of_node, "memory-region", 1);
+	KUNIT_ASSERT_NOT_NULL(test, chk);
+	KUNIT_ASSERT_EQ(test, of_address_to_resource(chk, 0, &res), 0);
+	KUNIT_ASSERT_EQ(test, res.start, reg_phys);
+	of_node_put(chk);
+
+	return dev;
+}
+
+static void iomfb_client_test_oslog_miss_preserves_iova_phys(struct kunit *test)
+{
+	struct iomfb_client_test_iommu *fake;
+	struct apple_rtkit_shmem bfr = {};
+	phys_addr_t log_phys, reg_phys;
+	struct device *dev;
+	int ret;
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+
+	log_phys = iomfb_client_test_alloc_ram(test, SZ_16K);
+	reg_phys = iomfb_client_test_alloc_ram(test, SZ_64K);
+
+	/*
+	 * DART maps an IOVA that numerically equals the 16 KiB os-log base to
+	 * a 32 KiB buffer in the second reserved region. Failing the size check
+	 * on the os-log region must not clobber the DART-translated address.
+	 */
+	fake->maps[0] = (struct iomfb_client_test_map){
+		.iova = log_phys,
+		.phys = reg_phys,
+		.size = SZ_32K,
+	};
+	fake->num_maps = 1;
+
+	dev = iomfb_client_test_setup_dev(test, fake, log_phys, SZ_16K,
+					  reg_phys, SZ_64K);
+
+	bfr.iova = log_phys;
+	bfr.size = SZ_32K;
+	ret = iomfb_client_shmem_setup(dev, &bfr);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (!ret) {
+		KUNIT_EXPECT_TRUE(test, bfr.is_mapped);
+		KUNIT_EXPECT_NOT_NULL(test, bfr.buffer);
+		iomfb_client_shmem_destroy(dev, &bfr);
+	}
+}
+
+static void iomfb_client_test_oslog_rejects_non_matching_iova(struct kunit *test)
+{
+	struct iomfb_client_test_iommu *fake;
+	struct apple_rtkit_shmem bfr = {};
+	phys_addr_t log_phys, reg_phys;
+	const dma_addr_t iova = 0x20000000;
+	struct device *dev;
+	int ret;
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+
+	log_phys = iomfb_client_test_alloc_ram(test, SZ_64K);
+	reg_phys = iomfb_client_test_alloc_ram(test, SZ_64K);
+
+	/*
+	 * Non-contiguous DART mapping whose first 16 KiB page lands inside the
+	 * os-log region while its second 16 KiB page lands elsewhere. Because
+	 * bfr.iova != log_phys, the os-log region must not match or bypass the
+	 * contiguity check.
+	 */
+	fake->maps[0] = (struct iomfb_client_test_map){
+		.iova = iova,
+		.phys = log_phys,
+		.size = SZ_16K,
+	};
+	fake->maps[1] = (struct iomfb_client_test_map){
+		.iova = iova + SZ_16K,
+		.phys = reg_phys,
+		.size = SZ_16K,
+	};
+	fake->num_maps = 2;
+
+	dev = iomfb_client_test_setup_dev(test, fake, log_phys, SZ_64K,
+					  reg_phys, SZ_64K);
+
+	bfr.iova = iova;
+	bfr.size = SZ_32K;
+	ret = iomfb_client_shmem_setup(dev, &bfr);
+	if (!ret)
+		iomfb_client_shmem_destroy(dev, &bfr);
+	KUNIT_EXPECT_EQ(test, ret, -ERANGE);
+}
+
+static void iomfb_client_test_oslog_valid_and_unmapped(struct kunit *test)
+{
+	struct iomfb_client_test_iommu *fake;
+	struct apple_rtkit_shmem bfr = {};
+	phys_addr_t log_phys, reg_phys;
+	struct device *dev;
+	int ret;
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+
+	log_phys = iomfb_client_test_alloc_ram(test, SZ_16K);
+	reg_phys = iomfb_client_test_alloc_ram(test, SZ_64K);
+
+	dev = iomfb_client_test_setup_dev(test, fake, log_phys, SZ_16K,
+					  reg_phys, SZ_64K);
+
+	/* Valid physical-address OS-log buffer succeeds without DART mapping. */
+	bfr.iova = log_phys;
+	bfr.size = SZ_16K;
+	ret = iomfb_client_shmem_setup(dev, &bfr);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (!ret) {
+		KUNIT_EXPECT_TRUE(test, bfr.is_mapped);
+		KUNIT_EXPECT_NOT_NULL(test, bfr.buffer);
+		iomfb_client_shmem_destroy(dev, &bfr);
+	}
+
+	/* Unmapped DART IOVA is rejected cleanly. */
+	memset(&bfr, 0, sizeof(bfr));
+	bfr.iova = 0x30000000;
+	bfr.size = SZ_16K;
+	ret = iomfb_client_shmem_setup(dev, &bfr);
+	if (!ret)
+		iomfb_client_shmem_destroy(dev, &bfr);
+	KUNIT_EXPECT_EQ(test, ret, -ERANGE);
+}
+
+static void iomfb_client_test_select_timing_oversized_notch(struct kunit *test)
+{
+	struct iomfb_properties *props;
+	struct dcp_display_mode mode = {};
+	struct apple_dcp *dcp;
+
+	props = kunit_kzalloc(test, sizeof(*props), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, props);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = kunit_device_register(test, "apple-iomfb-timing-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+
+	dcp->notch_height = 80;
+	KUNIT_EXPECT_EQ(test,
+			iomfb_client_select_timing(dcp, props, 1920, 64,
+						   false, false, false, &mode),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			iomfb_client_select_timing(dcp, props, 1920, 80,
+						   false, false, false, &mode),
+			-EINVAL);
+}
+
+static struct kunit_case iomfb_client_test_cases[] = {
+	KUNIT_CASE(iomfb_client_test_oslog_miss_preserves_iova_phys),
+	KUNIT_CASE(iomfb_client_test_oslog_rejects_non_matching_iova),
+	KUNIT_CASE(iomfb_client_test_oslog_valid_and_unmapped),
+	KUNIT_CASE(iomfb_client_test_select_timing_oversized_notch),
+	{}
+};
+
+static struct kunit_suite iomfb_client_test_suite = {
+	.name = "apple-iomfb-client",
+	.test_cases = iomfb_client_test_cases,
+};
+
+kunit_test_suite(iomfb_client_test_suite);
+#endif

@@ -1092,6 +1092,34 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 #endif
 }
 
+/*
+ * T6000's external DCPs lose their power in a deep sleep as the internal one does: both
+ * are stopped for it (hw.sleep_13_5), and only the external one, which has no panel,
+ * gives its DPTX link back first.
+ */
+static void dcp_s2r_t6000_dcpext_sleep_13_5(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+
+	dcp->hw = apple_dcp_hw_t6000_dcpext;
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_13_5);
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_dp2hdmi_off);
+	/* Not the 13.5 restart path, which has no T6000 layout. */
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_ext(dcp));
+	/* A refused sleep power-cycles it and starts it with an IOP init, as the panel's. */
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_cold(dcp));
+
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->panel.width_mm = 302;
+	KUNIT_EXPECT_TRUE(test, dcp->hw.sleep_13_5);
+	KUNIT_EXPECT_FALSE(test, dcp_sleep_13_5_ext(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_sleep_13_5_cold(dcp));
+}
+
 /* T6000 firmware-27 layout selection and indexed external layouts. */
 static void dcp_s2r_t6000_layout(struct kunit *test)
 {
@@ -1268,16 +1296,14 @@ static void dcp_hib_test_noop_work(struct work_struct *work)
 {
 }
 
-static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+static void dcp_hib_13_5_test_hws(struct kunit *test,
+				  const struct apple_dcp_hw_data *const *hws,
+				  size_t count)
 {
-	static const struct apple_dcp_hw_data *const hws[] = {
-		&apple_dcp_hw_t8103,
-		&apple_dcp_hw_t8103_dcpext,
-	};
 	u32 dummy_shmem;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+	for (i = 0; i < count; i++) {
 		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
 		struct apple_dcp *dcp = ctx->dcp;
 		struct device *dev = dcp->dev;
@@ -1369,6 +1395,26 @@ static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
 		KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
 	}
+}
+
+static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+
+	dcp_hib_13_5_test_hws(test, hws, ARRAY_SIZE(hws));
+}
+
+static void dcp_hib_t8112_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8112,
+		&apple_dcp_hw_t8112_dcpext,
+	};
+
+	dcp_hib_13_5_test_hws(test, hws, ARRAY_SIZE(hws));
 }
 
 #define DCP_HIB_PIODMA_TEST_SLOTS	4
@@ -1525,6 +1571,7 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
+	KUNIT_CASE(dcp_s2r_t6000_dcpext_sleep_13_5),
 	KUNIT_CASE(dcp_s2r_t6000_layout),
 	KUNIT_CASE(dcp_s2r_pipe_off_since_start),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
@@ -1549,6 +1596,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
+	KUNIT_CASE(dcp_hib_t8112_13_5_can_restart_and_freeze),
 	KUNIT_CASE(dcp_hib_release_memdescs_unmaps_piodma),
 #endif
 	{}

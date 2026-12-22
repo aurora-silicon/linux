@@ -265,12 +265,21 @@
 };
 
 /*
- * T8103 SoC die temperature keys (E-cluster Te3b; P-cluster Tp2b..Tp9b) and
- * SMC thermal pressure level key shared across all T8103 boards.
+ * T8103 SoC die temperature keys (E-cluster Te3b; P-cluster Tp2b..Tp9b),
+ * ADT die thermal limits, and SMC thermal pressure level key shared across
+ * all T8103 boards.
+ *
+ * Unlike PMPv2 SoCs (T6000/T8112+), T8103's /arm-io/pmp/iop-pmp-nub has no
+ * fast-die-ctrl-* or lts-config tables. Every T8103 board ADT (J274, J293,
+ * J313, J456, J457) carries the same die limits on /arm-io/sgx:
+ * gpu-fast-die0-target and gpu-fast-die0-alarm-threshold at 94 C (0x5e) and
+ * gpu-sochot-temp at 111 C (0x6f).
  */
 &smc_hwmon {
 	apple,soc-die-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b",
 			     "Tp5b", "Tp7b", "Tp8b", "Tp9b";
+	apple,soc-die-passive-millicelsius = <94000>;
+	apple,soc-die-hot-millicelsius = <111000>;
 	apple,thermal-pressure-key = "mTPL";
 };
 
