@@ -8,6 +8,7 @@
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/devcoredump.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-unwrap.h>
@@ -78,6 +79,7 @@
 #include <linux/soc/apple/pmp-report.h>
 
 #if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+#include <kunit/device.h>
 #include <kunit/test.h>
 #endif
 
@@ -307,6 +309,8 @@ bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
 void aurora_shim_feed_qos_begin_stop(void *ctx);
 void aurora_shim_feed_qos_destroy(void *ctx);
 int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
+void aurora_shim_save_crash_log(struct device *dev, const void *log,
+				size_t size);
 void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out);
 bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
@@ -4970,6 +4974,75 @@ int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min)
 		return -ENODEV;
 	return apple_rtkit_set_rx_util_min(rtk, util_min);
 }
+
+/*
+ * Publish a firmware crash log as a device coredump. RTKit frees its copy of
+ * the log when the crashed callback returns, so the coredump gets its own.
+ * devcoredump holds one coredump per device: while the first is held, the log
+ * of a second coprocessor is dropped.
+ */
+void aurora_shim_save_crash_log(struct device *dev, const void *log,
+				size_t size)
+{
+	void *copy;
+
+	if (!dev || !log || !size)
+		return;
+	copy = vmalloc(size);
+	if (!copy)
+		return;
+	memcpy(copy, log, size);
+	dev_coredumpv(dev, copy, size, GFP_KERNEL);
+}
+
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static void aurora_crash_log_save_test(struct kunit *test)
+{
+	static const u8 log[] = { 'E', 'H', 'L', 'C', 0, 0xa5, 0x5a, 0xff };
+	const struct bin_attribute *data;
+	struct kernfs_node *link;
+	struct device *dev, *dump;
+	u8 src[sizeof(log)], out[sizeof(log)] = {};
+
+	if (!IS_ENABLED(CONFIG_DEV_COREDUMP))
+		kunit_skip(test, "needs CONFIG_DEV_COREDUMP");
+	dev = kunit_device_register(test, "aurora-crash-log");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	/* RTKit passes no log when it could not map or read the buffer. */
+	aurora_shim_save_crash_log(dev, NULL, 0);
+	aurora_shim_save_crash_log(dev, log, 0);
+	aurora_shim_save_crash_log(NULL, log, sizeof(log));
+	KUNIT_ASSERT_NULL(test, sysfs_get_dirent(dev->kobj.sd, "devcoredump"));
+
+	/* The coredump outlives the caller's buffer. */
+	memcpy(src, log, sizeof(log));
+	aurora_shim_save_crash_log(dev, src, sizeof(src));
+	memset(src, 0, sizeof(src));
+
+	link = sysfs_get_dirent(dev->kobj.sd, "devcoredump");
+	KUNIT_ASSERT_NOT_NULL(test, link);
+	dump = kobj_to_dev(link->symlink.target_kn->priv);
+	data = dump->class->dev_groups[0]->bin_attrs[0];
+	KUNIT_EXPECT_EQ(test, data->read(NULL, &dump->kobj, data, out, 0,
+					 sizeof(out)), sizeof(log));
+	KUNIT_EXPECT_MEMEQ(test, out, log, sizeof(log));
+	sysfs_put(link);
+	dev_coredump_put(dev);
+}
+
+static struct kunit_case aurora_crash_log_cases[] = {
+	KUNIT_CASE(aurora_crash_log_save_test),
+	{}
+};
+
+static struct kunit_suite aurora_crash_log_suite = {
+	.name = "aurora_crash_log",
+	.test_cases = aurora_crash_log_cases,
+};
+
+kunit_test_suite(aurora_crash_log_suite);
+#endif
 
 void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out)
 {
