@@ -1088,6 +1088,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	iomfb_discard_pending(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
 	hrtimer_cancel(&dcp->iomfb.pace_timer);
+	dcp_iomfb_rx_flush(dcp);
 	cancel_work_sync(&dcp->iomfb.work);
 	cancel_work_sync(&dcp->iomfb.callback_work);
 	while ((item = iomfb_pop_callback(dcp)))
@@ -10594,6 +10595,47 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 		iomfb_recv_message(dcp, message);
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
+	mutex_unlock(&dcp->iomfb.lock);
+}
+
+void iomfb_recv_msg_batch(struct apple_dcp *dcp,
+			  const struct dcp_iomfb_rx_entry *entries,
+			  unsigned int count)
+{
+	unsigned int i;
+
+	if (!count)
+		return;
+
+	if (!iomfb_uses_queue(dcp)) {
+		for (i = 0; i < count; i++) {
+			if (READ_ONCE(dcp->quiescing) || dcp_hib_tx_gated(dcp))
+				continue;
+			trace_dcp_recv_msg(dcp, IOMFB_ENDPOINT, entries[i].msg);
+			if (READ_ONCE(dcp->ext_dead))
+				continue;
+			if (dcp_is_ext26(dcp) && entries[i].rx_ns)
+				dcp->ext26_rx_ns = entries[i].rx_ns;
+			iomfb_recv_message(dcp, entries[i].msg);
+		}
+		return;
+	}
+
+	mutex_lock(&dcp->iomfb.lock);
+	for (i = 0; i < count; i++) {
+		if (READ_ONCE(dcp->quiescing) || dcp_hib_tx_gated(dcp))
+			continue;
+		trace_dcp_recv_msg(dcp, IOMFB_ENDPOINT, entries[i].msg);
+		if (READ_ONCE(dcp->ext_dead))
+			continue;
+		if (dcp_is_ext26(dcp) && entries[i].rx_ns)
+			dcp->ext26_rx_ns = entries[i].rx_ns;
+		WRITE_ONCE(dcp->iomfb.owner, current);
+		if (!dcp->iomfb.stopped)
+			iomfb_recv_message(dcp, entries[i].msg);
+		WRITE_ONCE(dcp->iomfb.owner, NULL);
+		iomfb_queue_advance(dcp);
+	}
 	mutex_unlock(&dcp->iomfb.lock);
 }
 

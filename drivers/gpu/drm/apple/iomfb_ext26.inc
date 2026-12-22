@@ -545,8 +545,10 @@ int iomfb_ext26_blank(struct apple_dcp *dcp)
 		 start, ext26_null_started, control);
 	ret = wait_for_completion_timeout(&control->done, msecs_to_jiffies(5000));
 	/* RX no longer owns a successful control before its storage is reclaimed. */
-	if (ret)
+	if (ret) {
 		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_iomfb_rx_flush(dcp);
+	}
 	mutex_lock(&dcp->iomfb.lock);
 	if (!ret || control->exchange.failed || dcp->crashed) {
 		WRITE_ONCE(dcp->crashed, true);

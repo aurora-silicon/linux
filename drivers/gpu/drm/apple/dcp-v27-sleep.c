@@ -615,6 +615,12 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	return 1;
 }
 
+static bool dcp_v27_rx_drained(struct apple_dcp *dcp)
+{
+	return apple_rtkit_v27_rx_drained(dcp->rtk) &&
+	       dcp_iomfb_rx_drained(dcp);
+}
+
 /*
  * What the release leaves behind: the connectors' hotplug work, which makes its own calls to
  * the processor (the audio service, the port's release), the firmware's unplug notices and
@@ -637,7 +643,7 @@ static bool dcp_v27_ext_busy(struct apple_dcp *dcp, char *what, size_t len)
 		return true;
 	}
 #endif
-	if (!apple_rtkit_v27_rx_drained(dcp->rtk)) {
+	if (!dcp_v27_rx_drained(dcp)) {
 		strscpy(what, "messages from the processor", len);
 		return true;
 	}
@@ -1037,8 +1043,8 @@ static int dcp_v27_sleep_settle(struct apple_dcp *dcp)
 		ret = dcp_v27_sleep_inventory(dcp);
 		if (ret)
 			return ret;
-		ret = read_poll_timeout(apple_rtkit_v27_rx_drained, drained, drained,
-			1000, 250000, false, dcp->rtk);
+		ret = read_poll_timeout(dcp_v27_rx_drained, drained, drained,
+			1000, 250000, false, dcp);
 		if (ret)
 			goto timed_out;
 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
@@ -1057,7 +1063,7 @@ static int dcp_v27_sleep_settle(struct apple_dcp *dcp)
 		/* Before IDLE this is a snapshot; after mailbox_off RX is detached and
 		 * synchronized. The same check then closes the accepted-callback lifetime.
 		 */
-		if (apple_rtkit_v27_rx_drained(dcp->rtk)) {
+		if (dcp_v27_rx_drained(dcp)) {
 			/* What the last messages' handlers left unhandled, read after they returned. */
 			ret = dcp_v27_sleep_inventory(dcp);
 			if (ret)
@@ -1493,6 +1499,44 @@ static bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s)
 	return s && (s->ext_failed_dark || s->ext_idle_dark);
 }
 
+VISIBLE_IF_KUNIT int dcp_v27_late_power_ready(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_power_ready, dev);
+	return apple_sleep_display_v27_power_ready(dev);
+}
+
+VISIBLE_IF_KUNIT int dcp_v27_late_dart_claim(struct device *dev,
+					     struct device *owner,
+					     struct device *scanout,
+					     bool display, bool retain,
+					     struct apple_dart_v27_lease **result)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_dart_claim, dev, owner, scanout,
+				   display, retain, result);
+	return apple_dart_v27_claim(dev, owner, scanout, display, retain, result);
+}
+
+VISIBLE_IF_KUNIT int dcp_v27_late_dart_finish(struct apple_dart_v27_lease *lease,
+					      bool stopped)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_dart_finish, lease, stopped);
+	return apple_dart_v27_finish(lease, stopped);
+}
+
+VISIBLE_IF_KUNIT int dcp_v27_late_rtkit_arm(struct apple_rtkit *rtk,
+					    struct apple_rtkit_v27_scope **rx)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_rtkit_arm, rtk, rx);
+	return apple_rtkit_v27_arm(rtk, rx);
+}
+
+VISIBLE_IF_KUNIT int dcp_v27_late_rtkit_disarm(struct apple_rtkit_v27_scope *rx,
+					       bool stopped)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_rtkit_disarm, rx, stopped);
+	return apple_rtkit_v27_disarm(rx, stopped);
+}
+
 VISIBLE_IF_KUNIT int dcp_v27_late_arm(void *data)
 {
 	struct dcp_v27_sleep *s = data;
@@ -1507,36 +1551,45 @@ VISIBLE_IF_KUNIT int dcp_v27_late_arm(void *data)
 		s->phase = V27_ARMED;
 		return 0;
 	}
-	ret = apple_sleep_display_v27_power_ready(dcp->dev);
+	ret = dcp_v27_late_power_ready(dcp->dev);
 	if (ret) {
 		dev_info(dcp->dev, "V27 arm: power ready %d\n", ret);
 		return ret;
 	}
-	ret = apple_dart_v27_claim(dcp->s2r_dcp_dart, dcp->dev, NULL, false, false, &s->firmware);
+	ret = dcp_v27_late_dart_claim(dcp->s2r_dcp_dart, dcp->dev, NULL, false,
+				      false, &s->firmware);
 	if (ret) {
 		dev_info(dcp->dev, "V27 arm: firmware DART %d\n", ret);
 		return ret;
 	}
 	if (!s->display_early)
-		ret = apple_dart_v27_claim(dcp->s2r_disp_dart, dcp->dev, s->scanout, true,
+		ret = dcp_v27_late_dart_claim(dcp->s2r_disp_dart, dcp->dev, s->scanout, true,
 			dcp_v27_external(dcp), &s->display);
 	if (ret)
 		dev_info(dcp->dev, "V27 arm: display DART %d\n", ret);
 	if (!ret) {
-		ret = apple_rtkit_v27_arm(dcp->rtk, &s->rx);
-		if (ret)
+		ret = dcp_v27_late_rtkit_arm(dcp->rtk, &s->rx);
+		if (ret) {
 			dev_info(dcp->dev, "V27 arm: RTKit %d\n", ret);
-		else
+		} else if (!dcp_iomfb_rx_drained(dcp)) {
+			dev_info(dcp->dev, "V27 arm: IOMFB RX busy\n");
+			undo = dcp_v27_late_rtkit_disarm(s->rx, false);
+			s->rx = NULL;
+			if (undo)
+				return dcp_v27_fail(s, undo);
+			ret = -EBUSY;
+		} else {
 			apple_rtkit_v27_set_after_ap(s->rx, dcp_v27_secure_idle_atomic, dcp);
+		}
 	}
 	if (ret) {
 		if (s->display && !s->display_early) {
-			undo = apple_dart_v27_finish(s->display, false);
+			undo = dcp_v27_late_dart_finish(s->display, false);
 			if (undo)
 				return dcp_v27_fail(s, undo);
 			s->display = NULL;
 		}
-		undo = apple_dart_v27_finish(s->firmware, false);
+		undo = dcp_v27_late_dart_finish(s->firmware, false);
 		if (undo)
 			return dcp_v27_fail(s, undo);
 		s->firmware = NULL;
@@ -1579,6 +1632,7 @@ VISIBLE_IF_KUNIT int dcp_v27_late_check(void *data, bool committed)
 	if (s->phase != V27_ARMED || !s->power_off ||
 	    s->closed != GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0) ||
 	    !READ_ONCE(dcp->sleep_v27_closed) || READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    !dcp_iomfb_rx_drained(dcp) ||
 	    !(readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))
 		return -EBUSY;
 	ret = dcp_v27_sleep_inventory(dcp);
@@ -2224,7 +2278,7 @@ static void dcp_v27_ext_idle_mailbox_stop(struct apple_dcp *dcp)
 		dcp_secure_poll_stop(dcp);
 		apple_rtkit_mailbox_off(dcp->secure_rtk);
 	}
-	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_rtkit_mailbox_off(dcp);
 }
 
 static void dcp_v27_ext_idle_drain_endpoints(struct apple_dcp *dcp)
@@ -2361,7 +2415,7 @@ int dcp_v27_ext_idle_off(struct apple_dcp *dcp)
 	 * IOMFB callback ACK or AFK reply completes before strict idle closes
 	 * application TX.
 	 */
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	ret = dcp_v27_sleep_settle(dcp);
 	if (ret) {
 		dev_warn(dcp->dev, "dcpext idle: V27 pre-idle settle failed: %d\n", ret);
@@ -2397,7 +2451,7 @@ int dcp_v27_ext_idle_off(struct apple_dcp *dcp)
 	 */
 	apple_rtkit_set_recv_enabled(dcp->rtk, false);
 	apple_rtkit_hold_rx(dcp->rtk);
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	ret = dcp_v27_sleep_settle(dcp);
 	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
 		ret = -EIO;
@@ -2593,7 +2647,7 @@ VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
 		s->closed |= BIT(i);
 	}
 
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	ret = dcp_v27_sleep_settle(dcp);
 	if (ret) {
 		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle pre-idle settle failed: %d\n", ret);
@@ -2621,7 +2675,7 @@ VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
 
 	apple_rtkit_set_recv_enabled(dcp->rtk, false);
 	apple_rtkit_hold_rx(dcp->rtk);
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	ret = dcp_v27_sleep_settle(dcp);
 	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
 		ret = -EIO;
@@ -3354,7 +3408,7 @@ static void dcp_v27_early_services_flush(struct apple_dcp *dcp)
 {
 	unsigned int i;
 
-	apple_rtkit_flush_rx(dcp->rtk);
+	dcp_rtkit_flush_rx(dcp);
 	for (i = 0; i < ARRAY_SIZE(dcp->v27_early_svc_ep); i++) {
 		struct apple_dcp_afkep *ep = READ_ONCE(dcp->v27_early_svc_ep[i]);
 
@@ -3459,9 +3513,9 @@ static unsigned int dcp_v27_early_endpoints_busy(struct apple_dcp *dcp, unsigned
 	unsigned int n = dcp_v27_early_endpoints(dcp, eps, ARRAY_SIZE(eps)), i;
 
 	for (;;) {
-		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_rtkit_flush_rx(dcp);
 		dcp_v27_early_endpoints_flush(dcp);
-		apple_rtkit_flush_rx(dcp->rtk);
+		dcp_rtkit_flush_rx(dcp);
 		for (i = 0; i < n && afk_host_idle(eps[i]); i++)
 			;
 		if (i == n)
@@ -3847,7 +3901,7 @@ static int dcp_v27_early_stop(struct apple_dcp *dcp, struct dcp_v27_early *e)
 			status);
 		return ret;
 	}
-	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_rtkit_mailbox_off(dcp);
 	dcp_v27_early_endpoints_flush(dcp);
 	dcp_s2r_cpu_stop(dcp);
 	e->stopped = true;
