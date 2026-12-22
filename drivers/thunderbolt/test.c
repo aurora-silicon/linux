@@ -6072,6 +6072,46 @@ static void tb_test_cfg_seq_roll(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rec->seqs[4], 0U);
 }
 
+static void tb_test_xdomain_state_work(struct work_struct *work)
+{
+	container_of(work, struct tb_xdomain, state_work.work)->state_retries++;
+}
+
+/* A host removed by the noirq resume must not get its handshake restarted. */
+static void tb_test_xdomain_resume_removed(struct kunit *test)
+{
+	int (*resume)(struct device *dev) = tb_xdomain_type.pm->resume;
+	struct tb_xdomain *xd;
+	struct tb *tb;
+
+	if (!resume)
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	xd = kunit_kzalloc(test, sizeof(*xd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, xd);
+	tb->wq = alloc_ordered_workqueue("tb-xdomain-resume-test", WQ_FREEZABLE);
+	KUNIT_ASSERT_NOT_NULL(test, tb->wq);
+
+	xd->tb = tb;
+	xd->dev.type = &tb_xdomain_type;
+	mutex_init(&xd->lock);
+	INIT_DELAYED_WORK(&xd->state_work, tb_test_xdomain_state_work);
+
+	xd->removing = true;
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+	flush_delayed_work(&xd->state_work);
+	KUNIT_EXPECT_EQ(test, xd->state_retries, 0);
+
+	xd->removing = false;
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+	flush_delayed_work(&xd->state_work);
+	KUNIT_EXPECT_EQ(test, xd->state_retries, 1);
+
+	destroy_workqueue(tb->wq);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -6108,6 +6148,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_noirq_retain_decision),
 	KUNIT_CASE(tb_test_noirq_suspend_resume_retained),
 	KUNIT_CASE(tb_test_noirq_xdomain_filter),
+	KUNIT_CASE(tb_test_xdomain_resume_removed),
 	KUNIT_CASE(tb_test_pci_host_teardown),
 	KUNIT_CASE(tb_test_pci_host_daisy_chain),
 	KUNIT_CASE(tb_test_usb3_host_daisy_chain),
