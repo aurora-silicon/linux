@@ -122,6 +122,8 @@ pub(crate) struct RenderLimits {
     /// G17P HAL200 compute packets take `DRM_AURORA_SUB_ATTACHMENTS` for the hardware MCache
     /// write table (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`, up to 16 ranges).
     pub(crate) compute_attachments: bool,
+    /// Render packets count back to an exact render (`DRM_AURORA_FEAT_EXACT_RENDER_PRIOR`). The
+    /// kernel may wait for later renders too. From HAL300 on, one render pair takes 0 and 1 only.
     pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
@@ -186,7 +188,7 @@ impl RenderLimits {
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
-            render_prior: spec.render_pairs() > 1,
+            render_prior: spec.m5.is_none() || spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
             g18_compute_uscs: if spec.is_hal400() {
@@ -205,8 +207,8 @@ impl RenderLimits {
     pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
         let mut limits = Self::of(spec);
         if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
-            limits.render_prior = pairs > 1;
-            limits.attachments &= limits.render_prior;
+            /* Without a second pair nothing tracks a HAL200 render's attachment ranges. */
+            limits.attachments &= pairs > 1;
         }
         limits
     }
