@@ -72,7 +72,6 @@
 /* Hold the charge at the CHLS limit instead of charging through to full */
 #define CHLS_HOLD			0x200
 #define CHLS_LIMIT_MASK			0xff
-#define CHLS_MAX_HOLD_LIMIT		99
 /* CH0J: 1 cuts external power inflow, the system runs from the battery */
 #define CH0J_INFLOW_OFF			1
 /* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
@@ -113,8 +112,8 @@ struct macsmc_power {
 	bool has_ch0j; /* Inflow off: force discharge where CH0I is absent */
 	bool has_chie; /* External inflow enable/disable key (0x08 cuts inflow) */
 	/*
-	 * Where neither CHTE nor CH0C exists, inhibit-charge holds the charge
-	 * at the current level with CHLS_HOLD; the user's own CHLS limit is
+	 * Where neither CHTE nor CH0C exists, inhibit-charge stops charging
+	 * with CHLS_HOLD and a low limit; the user's own CHLS limit is
 	 * kept here meanwhile and restored when the hold ends. It is kept in
 	 * RAM only: the SMC has no spare key for it. If the driver binds while
 	 * a hold from an earlier boot or binding is still set, the earlier
@@ -559,14 +558,15 @@ static bool macsmc_b0nc_key_usable(const struct apple_smc_key_info *info)
 }
 
 /*
- * Stop charging where the SMC has no plain inhibit key: hold the charge at
- * its current level (CHLS limit = the reported charge, CHLS_HOLD set, no
- * drain). The user's own limit is kept and restored when the hold ends.
+ * Stop charging where the SMC has no plain inhibit key: set CHLS_HOLD with the
+ * lowest CHLS limit. A battery above the limit is neither charged nor drained.
+ * The reported charge (BUIC) is no limit to use here: it can stay several
+ * percent above the charge that the SMC compares, which then goes on charging.
+ * The user's own limit is kept and restored when the hold ends.
  */
 static int macsmc_battery_hold_charge(struct macsmc_power *power)
 {
 	u16 chls;
-	u8 level;
 	int ret;
 
 	lockdep_assert_held(&power->charge_lock);
@@ -574,16 +574,12 @@ static int macsmc_battery_hold_charge(struct macsmc_power *power)
 	ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &chls);
 	if (ret)
 		return ret;
-	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &level);
-	if (ret)
-		return ret;
 	ret = macsmc_battery_inflow_on(power);
 	if (ret < 0)
 		return ret;
 	if (!(chls & CHLS_HOLD))
 		power->chls_user_limit = chls & CHLS_LIMIT_MASK;
-	level = clamp_t(u8, level, CHLS_MIN_END_THRESHOLD, CHLS_MAX_HOLD_LIMIT);
-	return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), CHLS_HOLD | level);
+	return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), CHLS_HOLD | CHLS_MIN_END_THRESHOLD);
 }
 
 static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int val)
