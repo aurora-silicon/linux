@@ -32,6 +32,14 @@
 	brcm,board-type = "apple,hostomel";
 };
 
+&dcp {
+	/*
+	 * primary (0, zpos 1), cursor (1, zpos 2), linear underlay (2, zpos 0);
+	 * slot 3 is the camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 1 0>;
+};
+
 &panel {
 	compatible = "apple,panel-j616", "apple,panel-mini-led", "apple,panel";
 	width-mm = <346>;
