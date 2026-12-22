@@ -15,8 +15,9 @@
 # (skip) or are known not to load or to fail under QEMU (fail), and KUnit suites
 # known to fail (kunit), each with a reason. A module whose init returns -ENODEV
 # or -ENXIO (no such device: it probed for hardware QEMU does not have) counts as
-# loaded correctly. Anything else that fails to load, hangs, oopses, warns or
-# panics fails the run.
+# loaded correctly. Anything else that fails to load, oopses, warns or panics
+# fails the run. So does every module stopped at its time limit, listed or not:
+# its tests did not finish.
 
 set -euo pipefail
 
@@ -107,9 +108,13 @@ while read -r path; do
 	m=\${path##*/}; m=\${m%%.ko*}
 	if grep -qxF "\$m" /etc/smoke-skip; then echo "SMOKE-SKIP \$m"; continue; fi
 	echo "smoke-load \$m" > /dev/kmsg
-	# Its page table tests take 150 to 300 seconds under emulation.
+	# These take one to four minutes under emulation, and a busy runner has
+	# been three to four times slower than another.
 	limit=$MOD_TIMEOUT
-	if [ "\$m" = iommu_pt_kunit_test ]; then limit=$((MOD_TIMEOUT * 3)); fi
+	case "\$m" in
+	afk-service-test|drm-sched-tests|iommu_pt_kunit_test|raid6_kunit|tcrypt)
+		limit=$((MOD_TIMEOUT * 3)) ;;
+	esac
 	# Keep the completion channel private to this modprobe. A timed-out
 	# loader can never supply a result for a later module.
 	rm -f /tmp/out
