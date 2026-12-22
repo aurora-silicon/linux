@@ -87,13 +87,17 @@ pub(crate) const HW_PERF_LANES: usize = 16;
 pub(crate) const HW_CHIP_ID_OFF: usize = 0xfb0;
 pub(crate) const HW_COREDUMP_COPY_BYTES_OFF: usize = 0xfa8;
 
-/// Firmware workqueue priority rows (indices 0..=3).
-pub(crate) const V27_2_PRIORITY_ROWS: [(u32, u32, u64, u32, u32); 4] = [
+/// Firmware workqueue priority rows: priorities 0..=3, then [`V27_2_ROW_NO_PREEMPT`].
+pub(crate) const V27_2_PRIORITY_ROWS: [(u32, u32, u64, u32, u32); 5] = [
     (0, 0, 0xffff_ffff_ffff_0000, 1, 0),
     (1, 1, 0xffff_ffff_0000_0000, 0, 0),
     (2, 2, 0xffff_0000_0000_0000, 0, 0),
     (3, 3, 0x0000_0000_0000_0000, 0, 0),
+    (0, 2, 0xffff_0000_0000_0000, 0, 0),
 ];
+/// Priority 2 with the first word of priority 0, which keeps the firmware from switching a
+/// queue's compute out for another queue (drm/asahi's compute policy on G13).
+pub(crate) const V27_2_ROW_NO_PREEMPT: usize = 4;
 
 /// GpuCore IDs carried in HwDataB +0x10d4.
 pub(crate) const GPU_CORE_G13G: u32 = 11;
@@ -479,6 +483,19 @@ const CLUSTERING_G14X: ClusteringConfig = ClusteringConfig {
 const GLOBAL_TAB_T602X: &[u8] = &[
     0, 2, 2, 1, 1, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 2, 90, 75, 1, 1, 1, 1, 90, 75, 1, 1,
 ];
+
+impl V27_2SocParams {
+    /// Priority row of the compute queues. On M1 Pro (G13, two GPU clusters), when the firmware
+    /// switches between busy compute queues a command can stop making progress until the compute
+    /// watchdog kills it, so the multi-cluster G13 chips run compute without preemption.
+    pub(crate) const fn compute_priority_row(&self) -> usize {
+        if self.is_g13 && self.max_num_clusters > 1 {
+            V27_2_ROW_NO_PREEMPT
+        } else {
+            2
+        }
+    }
+}
 
 pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 8] = [
     V27_2SocParams {

@@ -2955,7 +2955,7 @@ impl Tier3Runtime {
             has_pwr_controller,
         } = KBox::into_inner(tables);
 
-        let compute_queues = Self::new_comp_queues(&pool, layout)?;
+        let compute_queues = Self::new_comp_queues(&pool, layout, soc.compute_priority_row())?;
         let ta_queue = Tier3DmQueue::new(
             &pool,
             layout,
@@ -3213,12 +3213,13 @@ impl Tier3Runtime {
     fn new_comp_queues(
         pool: &Arc<FwPool>,
         layout: &Layout,
+        row: usize,
     ) -> Result<[KBox<Tier3DmQueue>; COMP_QUEUES]> {
         Ok([
-            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, 2, COMP_EVENT_SLOTS[0])?,
-            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, 2, COMP_EVENT_SLOTS[1])?,
-            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, 2, COMP_EVENT_SLOTS[2])?,
-            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, 2, COMP_EVENT_SLOTS[3])?,
+            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, row, COMP_EVENT_SLOTS[0])?,
+            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, row, COMP_EVENT_SLOTS[1])?,
+            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, row, COMP_EVENT_SLOTS[2])?,
+            Tier3DmQueue::new(pool, layout, 2, V27_2_CHAN_COMPUTE_PRIO2, row, COMP_EVENT_SLOTS[3])?,
         ])
     }
 

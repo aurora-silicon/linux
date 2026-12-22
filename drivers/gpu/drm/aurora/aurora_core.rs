@@ -13439,6 +13439,30 @@ mod tests {
         .is_ok());
         assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
         assert_eq!(rd32(&qhdr, 0x30), 2);
+        /* The no-preemption row changes only the first priority word. */
+        let mut pinned = [0u8; 0x90];
+        assert!(put_v27_2_queue_header(
+            &mut pinned,
+            &v27_2_abi::LAYOUT_G14X,
+            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+            v27_2_root::V27_2_ROW_NO_PREEMPT
+        )
+        .is_ok());
+        assert_eq!(rd32(&pinned, 0x30), 0);
+        assert!(pinned[0x34..0x48] == qhdr[0x34..0x48]);
+        /* Only the multi-cluster M1 chips (M1 Pro/Max/Ultra) use it for compute. */
+        for (id, row) in [
+            (0x8103u32, 2),
+            (0x6000, v27_2_root::V27_2_ROW_NO_PREEMPT),
+            (0x6001, v27_2_root::V27_2_ROW_NO_PREEMPT),
+            (0x6002, v27_2_root::V27_2_ROW_NO_PREEMPT),
+            (0x8112, 2),
+            (0x6020, 2),
+            (0x6021, 2),
+            (0x6022, 2),
+        ] {
+            assert_eq!(ok!(v27_2_root::lookup_v27_2_soc(id)).compute_priority_row(), row);
+        }
     }
 
     #[test]
