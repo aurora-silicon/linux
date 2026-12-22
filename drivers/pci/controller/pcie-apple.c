@@ -90,6 +90,10 @@ MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 static int s2r_fail_tries;
 module_param(s2r_fail_tries, int, 0644);
 MODULE_PARM_DESC(s2r_fail_tries, "TEST ONLY: count this many tries at a cold port as failed");
+static int s2r_fail_stage;
+module_param(s2r_fail_stage, int, 0644);
+MODULE_PARM_DESC(s2r_fail_stage, "TEST ONLY: where: at the clock request (0) or after the link has trained (1)");
+static int s2r_attempt;
 
 /*
  * A T6050 port Linux powers and trains (the J714s SD card reader's, port 1) after a firmware
@@ -2333,6 +2337,14 @@ static int apple_pcie_setup_refclk(struct apple_pcie *pcie,
 					 100, 50000);
 	if (res < 0)
 		return res;
+
+	if (port->hib_cold && READ_ONCE(s2r_fail_stage) == 0 &&
+	    s2r_attempt < READ_ONCE(s2r_fail_tries)) {
+		msleep(50);
+		dev_info(pcie->dev, "S2R: %pOF TEST: try %d counted as failed at the clock\n",
+			 port->np, s2r_attempt + 1);
+		return -ETIMEDOUT;
+	}
 
 	rmw_set(PHY_LANE_CFG_REFCLK1REQ, port->phy + PHY_LANE_CFG);
 	res = readl_relaxed_poll_timeout(port->phy + PHY_LANE_CFG,
@@ -11451,6 +11463,7 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 	u32 stat;
 
 	for (attempt = 0; attempt < tries; attempt++) {
+		s2r_attempt = attempt;
 		if (attempt > 0) {
 			void __iomem *perst = port->base + pcie->hw->port_perst;
 
@@ -11525,7 +11538,8 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 		if (ret)
 			continue;
 		ret = apple_pcie_hib_port_trained(pcie, port);
-		if (!ret && attempt < READ_ONCE(s2r_fail_tries)) {
+		if (!ret && READ_ONCE(s2r_fail_stage) == 1 &&
+		    attempt < READ_ONCE(s2r_fail_tries)) {
 			dev_info(pcie->dev, "S2R: %pOF TEST: try %d counted as failed\n",
 				 port->np, attempt + 1);
 			ret = -ETIMEDOUT;
