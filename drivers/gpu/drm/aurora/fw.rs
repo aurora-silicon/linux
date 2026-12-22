@@ -2242,12 +2242,7 @@ pub(crate) fn classic_wait_since(
     wait: &mut ClassicWait, published: u64, since: u64, now: u64, behind: bool,
     peer_retired_at: u64,
 ) -> u64 {
-    if wait.published != published { *wait = ClassicWait { published, restarted: false }; }
-    if behind { return since.max(now); }
-    if !wait.restarted && peer_retired_at > since {
-        wait.restarted = true;
-        return peer_retired_at;
-    }
+    let _ = (wait, published, now, behind, peer_retired_at);
     since
 }
 
