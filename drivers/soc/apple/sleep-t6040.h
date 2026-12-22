@@ -338,7 +338,6 @@ struct t6040_sleep {
 	u32 cluster_saved[CLUSTER_CTL_NR];
 	u32 wake_mask_saved[AOP_WAKE_WORDS];
 	bool wake_mask_saved_valid;
-	u32 wake_status[AOP_WAKE_WORDS];
 	bool returned;
 	/* ANS's storage ST lanes: windows + whether a commit stopped ANS. */
 	struct t6040_apcie_st apcie_st;
@@ -611,6 +610,35 @@ static const u32 t6040_wake_mask[AOP_WAKE_WORDS] = {
 	0xffffff7f, 0xffffffff, 0xffffffff, 0x00003fff,
 };
 
+/* The sources the mask leaves enabled: the ADT's ap-wake-sources */
+static const struct apple_sleep_wake_name t6040_wake_names[] = {
+	{ 13,  "AOP.GPIO.IRQ4" },
+	{ 15,  "AOP.GPIO.IRQ6" },
+	{ 25,  "AOP.Outbox0_NotEmpty" },
+	{ 27,  "AOP.Outbox1_NotEmpty" },
+	{ 28,  "AOP.CPUWakeupAP" },
+	{ 41,  "NUB.WakeupAP" },
+	{ 44,  "NUB.GPIO.IRQ2" },
+	{ 48,  "NUB.GPIO.IRQ6" },
+	{ 50,  "NUB.APWatchdog" },
+	{ 51,  "NUB.APWakeupTime" },
+	{ 52,  "NUB.SPMI0Sw0IRQ" },
+	{ 53,  "NUB.SPMI0Sw1IRQ" },
+	{ 55,  "NUB.SPMI0Sw3IRQ" },
+	{ 101, "SMC.CPUWakeupAP" },
+	{ 106, "SMC.OutboxNotEmpty" },
+	{ 126, "ATC0.PMGRCIOWakeup" },
+	{ 127, "ATC1.PMGRCIOWakeup" },
+	{ 128, "ATC2.PMGRCIOWakeup" },
+	{ 129, "ATC3.PMGRCIOWakeup" },
+	{ 130, "ATC0.PMGRUSBWakeup" },
+	{ 131, "ATC1.PMGRUSBWakeup" },
+	{ 132, "ATC2.PMGRUSBWakeup" },
+	{ 133, "ATC3.PMGRUSBWakeup" },
+	{ 155, "MTP.DOCK.CHANNELS.AP0.IRQ" },
+	{ 167, "MTP.OutboxNotEmpty" },
+};
+
 /*
  * The hardware S2R-lo entry counter: bits 31:3 of MiniPMGR + 0x70970. It tells "the SoC
  * entered S2R" from "the engine never finished". Read-only, with the AOP-global S2R
@@ -876,6 +904,7 @@ static void t6040_wake_arm(struct t6040_sleep *s)
 	for (i = 0; i < AOP_WAKE_WORDS; i++) {
 		s->wake_mask_saved[i] = readl(s->aop_global + AOP_WAKE_MASK(i));
 		writel(t6040_wake_mask[i], s->aop_global + AOP_WAKE_MASK(i));
+		s->core->wake_armed[i] = ~t6040_wake_mask[i];
 	}
 	s->wake_mask_saved_valid = true;
 }
@@ -2387,7 +2416,7 @@ static void t6040_sleep_wake(struct apple_sleep *c)
 	t6040_wake_sync();
 
 	for (i = 0; i < AOP_WAKE_WORDS; i++)
-		s->wake_status[i] = readl(s->aop_global + AOP_WAKE_STATUS(i));
+		c->wake_status[i] = readl(s->aop_global + AOP_WAKE_STATUS(i));
 	s->returned = true;
 }
 
@@ -2437,6 +2466,10 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	},
 	.early_context = true,
 	.own_wake = true,
+	.wake_words = AOP_WAKE_WORDS,
+	.wake_last_word = GENMASK(13, 0),
+	.wake_names = t6040_wake_names,
+	.nwake_names = ARRAY_SIZE(t6040_wake_names),
 	.ops = &t6040_sleep_ops,
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,
