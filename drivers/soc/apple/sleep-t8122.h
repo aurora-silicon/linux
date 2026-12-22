@@ -1508,6 +1508,11 @@ static void t8122_port_start(void __iomem *port)
 	writel(3, port + T8122_APCIE_PORT_INTR2AXI);
 }
 
+static int t8122_test_fail_tries;
+module_param_named(apcie_fail_tries, t8122_test_fail_tries, int, 0644);
+MODULE_PARM_DESC(apcie_fail_tries, "TEST ONLY: this many tries lose the shared PHY clock before the port asks");
+static int t8122_test_try;
+
 static int t8122_port0_wake(struct apple_sleep *s)
 {
 	static const struct { u32 off, val; } port0_init[] = {
@@ -1532,6 +1537,19 @@ static int t8122_port0_wake(struct apple_sleep *s)
 	writel(readl(t8122.apcie_axi + 0x600) | BIT(16), t8122.apcie_axi + 0x600);
 
 	t8122.apcie_step = "port 0 clock";
+	if (t8122_test_try < READ_ONCE(t8122_test_fail_tries)) {
+		void __iomem *phy = t8122.apcie_port[0].phy, *ctrl = t8122.apcie_phy + APCIE_PHY_CTRL;
+		int ret;
+
+		t8122_test_try++;
+		writel(readl(ctrl) & ~APCIE_PHY_CTRL_CLK1REQ, ctrl);
+		writel(readl(ctrl) & ~APCIE_PHY_CTRL_CLK0REQ, ctrl);
+		udelay(100);
+		ret = sleep_apcie_phy_clock(phy);
+		dev_info(s->dev, "TEST: try %d without the shared clock: lane returned %d, ctrl %#x lane %#x\n",
+			 t8122_test_try, ret, readl(ctrl), readl(phy));
+		return ret ?: -ETIMEDOUT;
+	}
 	return sleep_apcie_port_clock(port, t8122.apcie_port[0].phy);
 }
 
@@ -1568,6 +1586,7 @@ static int t8122_apcie_wake(struct apple_sleep *s)
 {
 	int shared, ret, try;
 
+	t8122_test_try = 0;
 	for (try = 1; ; try++) {
 		shared = t8122_raise_apcie(s);
 		ret = shared;
