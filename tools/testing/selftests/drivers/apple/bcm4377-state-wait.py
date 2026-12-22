@@ -21,6 +21,7 @@ struct pci_dev { unsigned refs; bool locked; };
 struct work_struct { bool pending; };
 struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
 struct ring_state { unsigned value; };
+struct bcm4377_peripheral_info { unsigned words[8]; };
 struct hci_dev;
 struct bcm4377_reset_work { struct work_struct work; struct pci_dev *pdev; };
 struct bcm4377_data {
@@ -29,6 +30,7 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
+    struct bcm4377_peripheral_info *peripheral_info;
     bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
@@ -92,6 +94,7 @@ static void pci_set_master(struct pci_dev *p) { assert(p); }
 static int bcm4377_init_cfg(struct bcm4377_data *b) { (void)b;return 0; }
 static int bcm4377_boot(struct bcm4377_data *b) { (void)b;boots++;return 0; }
 static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
+static void bcm4377_sleep_reset_state(struct bcm4377_data *b) { (void)b; }
 '''
     body = definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')

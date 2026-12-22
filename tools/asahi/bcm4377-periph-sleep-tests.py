@@ -56,6 +56,8 @@ typedef int irqreturn_t;
 
 #define BCM4377_TIMEOUT 1000
 #define BCM4377_PERIPH_WAKE_TIMEOUT 50
+static unsigned long jiffies;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 #define BCM4377_N_TRANSFER_RINGS 9
 #define BCM4377_N_COMPLETION_RINGS 6
 #define BCM4377_MAX_RING_SIZE 256
@@ -164,6 +166,8 @@ struct bcm4377_data {
 	spinlock_t sleep_lock;
 	u32 sleep_state;
 	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
 	u8 pending_doorbells;
 	u16 pending_doorbell_val[BCM4377_MAX_DOORBELLS];
 	struct bcm4377_peripheral_info *peripheral_info;
@@ -253,12 +257,12 @@ int main(void)
 	struct bcm4377_peripheral_info pinfo = {};
 	struct bcm4377_ring_state rstate = {};
 	u8 bar0[0x200] = {}, bar2[0x10] = {};
-	u8 ring_buf[8 * (sizeof(struct bcm4377_xfer_ring_entry) + 16)] = {};
+	u8 ring_buf[16 * (sizeof(struct bcm4377_xfer_ring_entry) + 16)] = {};
 	struct bcm4377_transfer_ring ring = {
 		.ring_id = 1,
 		.doorbell = 1,
 		.payload_size = 16,
-		.n_entries = 8,
+		.n_entries = 16,
 		.ring = ring_buf,
 	};
 	struct bcm4377_data d = {
@@ -283,13 +287,11 @@ int main(void)
 	assert(doorbell_write_cnt == 1);
 	assert(FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, doorbell_writes[0]) == 1);
 
-	/* 2. Firmware requests peripheral sleep (1): IRQ acks with 1, no wakeup event. */
-	d.wake_armed = true;
+	/* 2. Firmware requests peripheral sleep (1): IRQ acks with 1. */
 	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP;
 	bcm4377_irq(0, &d);
 	assert(d.sleep_state == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
 	assert(sleep_write_cnt == 1 && sleep_writes[0] == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
-	assert(pm_wake_events == 0);
 
 	/* 3. Two enqueues while asleep defer doorbell and emit exactly one AWAKE (2). */
 	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
@@ -300,32 +302,82 @@ int main(void)
 	assert(d.pending_doorbells == BIT(1));
 	assert(d.pending_doorbell_val[1] == 3);
 
-	/* 4. Firmware wakes to ACTIVE (0): IRQ writes 0, flushes latest doorbell (3), triggers wake event. */
+	/* 3b. After wake timeout, another enqueue retries AWAKE if firmware is still asleep. */
+	jiffies += BCM4377_PERIPH_WAKE_TIMEOUT + 1;
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+	assert(doorbell_write_cnt == 1);
+	assert(sleep_write_cnt == 3 && sleep_writes[2] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	assert(d.pending_doorbell_val[1] == 4);
+
+	/* 4. Firmware wakes to ACTIVE (0): IRQ writes 0 and flushes latest doorbell (4). */
 	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE;
 	bcm4377_irq(0, &d);
 	assert(d.sleep_state == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 	assert(!d.periph_wake_pending);
 	assert(d.pending_doorbells == 0);
-	assert(sleep_write_cnt == 3 && sleep_writes[2] == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	assert(sleep_write_cnt == 4 && sleep_writes[3] == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 	assert(doorbell_write_cnt == 2);
-	assert(FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, doorbell_writes[1]) == 3);
-	assert(pm_wake_events == 1);
+	assert(FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, doorbell_writes[1]) == 4);
 	assert(wake_up_calls == 1);
 
-	/* 5. Quiesce while in PERIPH_SLEEP wakes with AWAKE (2) before writing QUIESCE (3). */
+	/* 4b. Lost wake MSI recovery: firmware wrote ACTIVE (0) without IRQ, timeout flushes. */
+	sleep_write_cnt = 0;
+	doorbell_write_cnt = 0;
+	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP;
+	bcm4377_irq(0, &d);
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+	assert(d.periph_wake_pending && doorbell_write_cnt == 0);
+	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE;
+	jiffies += BCM4377_PERIPH_WAKE_TIMEOUT + 1;
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+	assert(d.sleep_state == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	assert(!d.periph_wake_pending && d.pending_doorbells == 0);
+	assert(doorbell_write_cnt == 1);
+	assert(FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, doorbell_writes[0]) == 6);
+	assert(wake_up_calls == 2);
+
+	/* 4c. Command timeout re-pokes AWAKE when still waiting for peripheral wake. */
+	sleep_write_cnt = 0;
+	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP;
+	bcm4377_irq(0, &d);
+	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
+	assert(sleep_write_cnt == 2 && sleep_writes[1] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	bcm4377_sleep_poke_awake(&d);
+	assert(sleep_write_cnt == 3 && sleep_writes[2] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE;
+	bcm4377_irq(0, &d);
+
+	/* 5. Remote wake s2idle pin: writes AWAKE, rejects sleep requests, keeps IRQ wakeup, unpins on resume. */
+	sleep_write_cnt = 0;
+	pm_wake_events = 0;
+	bcm4377_sleep_pin_awake(&d);
+	assert(d.periph_sleep_pinned);
+	assert(sleep_write_cnt == 1 && sleep_writes[0] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	d.wake_armed = true;
+	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP;
+	bcm4377_irq(0, &d);
+	assert(d.sleep_state == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	assert(sleep_write_cnt == 2 && sleep_writes[1] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	assert(pm_wake_events == 1);
 	d.wake_armed = false;
+	bcm4377_sleep_unpin_awake(&d);
+	assert(!d.periph_sleep_pinned);
+	assert(sleep_write_cnt == 3 && sleep_writes[2] == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+
+	/* 6. Quiesce while in PERIPH_SLEEP wakes with AWAKE (2) before writing QUIESCE (3). */
+	sleep_write_cnt = 0;
 	pinfo.sleep_state = BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP;
 	bcm4377_irq(0, &d);
 	assert(d.sleep_state == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
-	assert(sleep_write_cnt == 4 && sleep_writes[3] == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	assert(sleep_write_cnt == 1 && sleep_writes[0] == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
 	auto_wake_on_awake = true;
 	bcm4377_sleep_quiesce(&d, &d.quiesced);
 	assert(d.quiesced);
-	assert(sleep_write_cnt == 6);
-	assert(sleep_writes[4] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
-	assert(sleep_writes[5] == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE);
+	assert(sleep_write_cnt == 3);
+	assert(sleep_writes[1] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	assert(sleep_writes[2] == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE);
 
-	/* 6. Legacy chip (supports_periph_sleep = false) keeps per-enqueue AWAKE poke. */
+	/* 7. Legacy chip (supports_periph_sleep = false) keeps per-enqueue AWAKE poke. */
 	d.quiesced = false;
 	d.hw = &legacy_hw;
 	auto_wake_on_awake = false;
@@ -333,7 +385,7 @@ int main(void)
 	assert(bcm4377_enqueue(&d, &ring, payload, sizeof(payload), false) == 0);
 	assert(sleep_write_cnt == 1 && sleep_writes[0] == BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
 
-	puts("PASS: bcm4377 peripheral sleep handshake, shadow doorbells, quiesce wake, legacy fallback");
+	puts("PASS: bcm4377 peripheral sleep handshake, wake timeout recovery, s2idle AWAKE pin, quiesce wake, legacy fallback");
 	return 0;
 }
 """
@@ -358,8 +410,12 @@ def main() -> None:
         "bcm4377_write_doorbell",
         "bcm4377_flush_doorbells_locked",
         "bcm4377_wake_peripheral_locked",
+        "bcm4377_sleep_recover_active_locked",
+        "bcm4377_sleep_poke_awake",
         "bcm4377_ring_doorbell",
         "bcm4377_sleep_reset_state",
+        "bcm4377_sleep_pin_awake",
+        "bcm4377_sleep_unpin_awake",
         "bcm4377_sleep_quiesce",
         "bcm4377_handle_sleep_state",
         "bcm4377_irq",

@@ -39,6 +39,8 @@ static unsigned int warnings;
 #define BCM4377_BAR0_SLEEP_CONTROL_AWAKE 2
 #define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 3
 #define BCM4377_PERIPH_WAKE_TIMEOUT 50
+static unsigned long jiffies;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 #define wait_event_timeout(wq, cond, timeout) ({ (void)(wq); (void)(timeout); (cond) ? 1UL : 0UL; })
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
@@ -86,6 +88,8 @@ struct bcm4377_data {
 	pthread_mutex_t resume_lock, sleep_lock;
 	u32 sleep_state;
 	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
 	unsigned char pending_doorbells;
 	void *peripheral_info;
 	int event;

@@ -691,6 +691,8 @@ struct bcm4377_data {
 	spinlock_t sleep_lock;
 	u32 sleep_state;
 	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
 	u8 pending_doorbells;
 	u16 pending_doorbell_val[BCM4377_MAX_DOORBELLS];
 
@@ -816,21 +818,73 @@ static void bcm4377_flush_doorbells_locked(struct bcm4377_data *bcm4377)
 	bcm4377->pending_doorbells = 0;
 }
 
-static void bcm4377_wake_peripheral_locked(struct bcm4377_data *bcm4377)
+static void bcm4377_wake_peripheral_locked(struct bcm4377_data *bcm4377,
+					   bool force)
 {
-	if (bcm4377->periph_wake_pending ||
-	    READ_ONCE(bcm4377->unquiesce_pending))
+	if (READ_ONCE(bcm4377->unquiesce_pending))
+		return;
+	if (bcm4377->periph_wake_pending && !force &&
+	    !time_after(jiffies,
+			bcm4377->periph_wake_jiffies +
+			BCM4377_PERIPH_WAKE_TIMEOUT))
 		return;
 
 	bcm4377->periph_wake_pending = true;
+	bcm4377->periph_wake_jiffies = jiffies;
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+}
+
+static bool bcm4377_sleep_recover_active_locked(struct bcm4377_data *bcm4377,
+						bool force)
+{
+	if (!bcm4377->periph_wake_pending)
+		return false;
+	if (!force &&
+	    !time_after(jiffies,
+			bcm4377->periph_wake_jiffies +
+			BCM4377_PERIPH_WAKE_TIMEOUT))
+		return false;
+
+	dma_rmb();
+	if (le32_to_cpu(READ_ONCE(bcm4377->peripheral_info->sleep_state)) !=
+	    BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE)
+		return false;
+
+	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377->periph_wake_pending = false;
+	if (!bcm4377->periph_sleep_pinned)
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	bcm4377_flush_doorbells_locked(bcm4377);
+	return true;
+}
+
+static void bcm4377_sleep_poke_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+	bool woke = false;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (bcm4377->sleep_state == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+		woke = bcm4377_sleep_recover_active_locked(bcm4377, true);
+		if (!woke)
+			bcm4377_wake_peripheral_locked(bcm4377, true);
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+	if (woke)
+		wake_up_all(&bcm4377->event);
 }
 
 static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
 				  u16 val)
 {
 	unsigned long flags;
+	bool woke = false;
 
 	if (!bcm4377_periph_sleep_enabled(bcm4377)) {
 		bcm4377_write_doorbell(bcm4377, doorbell, val);
@@ -843,8 +897,12 @@ static void bcm4377_ring_doorbell(struct bcm4377_data *bcm4377, u8 doorbell,
 			bcm4377->pending_doorbell_val[doorbell] = val;
 			bcm4377->pending_doorbells |= BIT(doorbell);
 		}
-		bcm4377_wake_peripheral_locked(bcm4377);
+		woke = bcm4377_sleep_recover_active_locked(bcm4377, false);
+		if (!woke)
+			bcm4377_wake_peripheral_locked(bcm4377, false);
 		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		if (woke)
+			wake_up_all(&bcm4377->event);
 		return;
 	}
 	bcm4377_write_doorbell(bcm4377, doorbell, val);
@@ -858,7 +916,71 @@ static void bcm4377_sleep_reset_state(struct bcm4377_data *bcm4377)
 	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
 	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 	bcm4377->periph_wake_pending = false;
+	bcm4377->periph_sleep_pinned = false;
 	bcm4377->pending_doorbells = 0;
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+}
+
+/*
+ * Keep the controller out of autonomous peripheral sleep while remote wakeup
+ * is armed for s2idle so a firmware sleep-request MSI cannot trigger an
+ * immediate spurious wakeup before bcm4377_irq() runs.
+ */
+static void bcm4377_sleep_pin_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+	bool need_wake = false;
+
+	if (!bcm4377_periph_sleep_enabled(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (bcm4377->quiesced || bcm4377->hci_quiesced) {
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		return;
+	}
+	bcm4377->periph_sleep_pinned = true;
+	if (bcm4377->sleep_state ==
+	    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
+		need_wake = true;
+		bcm4377_wake_peripheral_locked(bcm4377, true);
+	} else {
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
+	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+
+	if (need_wake) {
+		wait_event_timeout(bcm4377->event,
+				   READ_ONCE(bcm4377->sleep_state) !=
+				   BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP,
+				   BCM4377_PERIPH_WAKE_TIMEOUT);
+		spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+	}
+}
+
+static void bcm4377_sleep_unpin_awake(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
+	if (!bcm4377->periph_sleep_pinned) {
+		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
+		return;
+	}
+	bcm4377->periph_sleep_pinned = false;
+	if (bcm4377_periph_sleep_enabled(bcm4377) &&
+	    !bcm4377->quiesced && !bcm4377->hci_quiesced &&
+	    !READ_ONCE(bcm4377->unquiesce_pending)) {
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
 	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
 }
 
@@ -872,7 +994,7 @@ static void bcm4377_sleep_quiesce(struct bcm4377_data *bcm4377, bool *flag)
 		if (bcm4377->sleep_state ==
 		    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP) {
 			need_wake = true;
-			bcm4377_wake_peripheral_locked(bcm4377);
+			bcm4377_wake_peripheral_locked(bcm4377, true);
 		}
 		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
 
@@ -887,6 +1009,7 @@ static void bcm4377_sleep_quiesce(struct bcm4377_data *bcm4377, bool *flag)
 	WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	WRITE_ONCE(bcm4377->sleep_state, BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 	bcm4377->periph_wake_pending = false;
+	bcm4377->periph_sleep_pinned = false;
 	bcm4377->pending_doorbells = 0;
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
@@ -898,17 +1021,15 @@ static void bcm4377_sleep_quiesce(struct bcm4377_data *bcm4377, bool *flag)
 
 /*
  * Handle firmware peripheral sleep notifications in the shared status block.
- * Returns true if the controller just transitioned into peripheral sleep.
  */
-static bool bcm4377_handle_sleep_state(struct bcm4377_data *bcm4377)
+static void bcm4377_handle_sleep_state(struct bcm4377_data *bcm4377)
 {
 	unsigned long flags;
-	bool entered_sleep = false;
 	bool woke = false;
 	u32 notif;
 
 	if (!bcm4377_periph_sleep_enabled(bcm4377))
-		return false;
+		return;
 
 	dma_rmb();
 	notif = le32_to_cpu(READ_ONCE(bcm4377->peripheral_info->sleep_state));
@@ -916,7 +1037,7 @@ static bool bcm4377_handle_sleep_state(struct bcm4377_data *bcm4377)
 	spin_lock_irqsave(&bcm4377->sleep_lock, flags);
 	if (READ_ONCE(bcm4377->quiesced) || READ_ONCE(bcm4377->hci_quiesced)) {
 		spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
-		return false;
+		return;
 	}
 
 	if (notif == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
@@ -927,30 +1048,31 @@ static bool bcm4377_handle_sleep_state(struct bcm4377_data *bcm4377)
 			WRITE_ONCE(bcm4377->sleep_state,
 				   BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 			bcm4377->periph_wake_pending = false;
-			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
-				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+			if (!bcm4377->periph_sleep_pinned)
+				iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+					  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 			bcm4377_flush_doorbells_locked(bcm4377);
 			woke = true;
 		}
 	} else if (notif == BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP &&
 		   !READ_ONCE(bcm4377->unquiesce_pending)) {
-		if (bcm4377->sleep_state ==
-		    BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
+		if (bcm4377->periph_sleep_pinned) {
+			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		} else if (bcm4377->sleep_state ==
+			   BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
 			bcm4377_flush_doorbells_locked(bcm4377);
 			WRITE_ONCE(bcm4377->sleep_state,
 				   BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
 			bcm4377->periph_wake_pending = false;
 			iowrite32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP,
 				  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-			entered_sleep = true;
 		}
 	}
 	spin_unlock_irqrestore(&bcm4377->sleep_lock, flags);
 
 	if (woke)
 		wake_up_all(&bcm4377->event);
-
-	return entered_sleep;
 }
 
 /*
@@ -1248,11 +1370,13 @@ static void bcm4377_report_state_failure(struct bcm4377_data *bcm4377,
 static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
-	bool entered_sleep = false;
 	u32 bootstage, rti_status;
 
 	if (READ_ONCE(bcm4377->irq_blocked))
 		return IRQ_HANDLED;
+
+	if (READ_ONCE(bcm4377->wake_armed))
+		pm_wakeup_dev_event(&bcm4377->pdev->dev, 0, true);
 
 	atomic_inc(&bcm4377->irq_count);
 	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
@@ -1260,12 +1384,9 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 	bcm4377_update_state(bcm4377, bootstage, rti_status);
 
 	if (rti_status == 2)
-		entered_sleep = bcm4377_handle_sleep_state(bcm4377);
+		bcm4377_handle_sleep_state(bcm4377);
 	else if (rti_status > 2)
 		dev_err(&bcm4377->pdev->dev, "RTI status is %d\n", rti_status);
-
-	if (READ_ONCE(bcm4377->wake_armed) && !entered_sleep)
-		pm_wakeup_dev_event(&bcm4377->pdev->dev, 0, true);
 
 	bcm4377_poll_completion_ring(bcm4377, &bcm4377->control_ack_ring);
 	bcm4377_poll_completion_ring(bcm4377, &bcm4377->hci_acl_event_ring);
@@ -1366,7 +1487,7 @@ static int bcm4377_enqueue(struct bcm4377_data *bcm4377,
 			spin_lock_irqsave(&bcm4377->sleep_lock, sflags);
 			if (bcm4377->sleep_state ==
 			    BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP)
-				bcm4377_wake_peripheral_locked(bcm4377);
+				bcm4377_wake_peripheral_locked(bcm4377, false);
 			spin_unlock_irqrestore(&bcm4377->sleep_lock, sflags);
 		}
 	} else if (!READ_ONCE(bcm4377->unquiesce_pending)) {
@@ -1387,8 +1508,10 @@ out:
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	if (ret == 0 && wait) {
-		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT))
+		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT)) {
 			ret = -ETIMEDOUT;
+			bcm4377_sleep_poke_awake(bcm4377);
+		}
 
 		spin_lock_irqsave(&ring->lock, flags);
 		if (ring->events[msgid] == &event)
@@ -3861,6 +3984,8 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	}
 
 	if (wake && bcm4377_may_wakeup(dev)) {
+		if (bcm4377_mmio_ready(pdev))
+			bcm4377_sleep_pin_awake(bcm4377);
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
@@ -4191,6 +4316,8 @@ static int bcm4377_resume(struct device *dev)
 			ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 		}
 		bcm4377->quiesced = false;
+	} else {
+		bcm4377_sleep_unpin_awake(bcm4377);
 	}
 	hci_req_sync_unlock(bcm4377->hdev);
 	if (bcm4377_resume_recovery_supported(bcm4377)) {

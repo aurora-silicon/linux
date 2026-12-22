@@ -1823,7 +1823,7 @@ static void bcm4377_periph_sleep_handshake_test(struct kunit *test)
 
 	/* Firmware requests peripheral sleep -> host acks with PERIPH_SLEEP (1). */
 	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
-	KUNIT_EXPECT_TRUE(test, bcm4377_handle_sleep_state(bcm4377));
+	bcm4377_handle_sleep_state(bcm4377);
 	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
 			(u32)BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
 	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
@@ -1847,7 +1847,7 @@ static void bcm4377_periph_sleep_handshake_test(struct kunit *test)
 
 	/* Firmware wakes to ACTIVE (0) -> host writes 0 and flushes deferred doorbell. */
 	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
-	KUNIT_EXPECT_FALSE(test, bcm4377_handle_sleep_state(bcm4377));
+	bcm4377_handle_sleep_state(bcm4377);
 	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
 			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 	KUNIT_EXPECT_FALSE(test, bcm4377->periph_wake_pending);
@@ -1858,6 +1858,22 @@ static void bcm4377_periph_sleep_handshake_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_IDX, reg),
 			(u32)BCM4377_DOORBELL_HCI_H2D);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, reg), 3U);
+
+	/* Pinning AWAKE for s2idle remote wake blocks peripheral sleep until unpinned. */
+	bcm4377_sleep_pin_awake(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	bcm4377_sleep_unpin_awake(bcm4377);
+	KUNIT_EXPECT_FALSE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 }
 
 /*
@@ -1893,7 +1909,7 @@ static void bcm4377_legacy_chip_keeps_awake_poke_test(struct kunit *test)
 			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
 
 	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
-	KUNIT_EXPECT_FALSE(test, bcm4377_handle_sleep_state(bcm4377));
+	bcm4377_handle_sleep_state(bcm4377);
 	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
 			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
 }
