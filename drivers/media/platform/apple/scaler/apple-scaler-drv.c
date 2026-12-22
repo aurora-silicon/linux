@@ -149,6 +149,7 @@ struct apple_scaler_ctx {
 	bool hflip, vflip;
 	bool film_grain_set;
 	struct v4l2_ctrl_av1_film_grain film_grain;
+	struct msr23_fg_cache *fg_cache;
 };
 
 static struct apple_scaler_ctx *asc_file_to_ctx(struct file *file)
@@ -1345,6 +1346,7 @@ static int asc_release(struct file *file)
 	mutex_unlock(&asc->lock);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx->fg_cache);
 	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
@@ -1657,8 +1659,10 @@ struct msr23 {
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
-	/* reusable per-job register image and high-water-mark NC spill buffer */
+	/* reusable per-job register image, cacheable shadow, spill buffer, and FG scratchpad */
 	u32 *img;
+	u32 *img_shadow;
+	struct msr23_fg_scratch *fg_scratch;
 	dma_addr_t img_iova;
 	void *spill;
 	dma_addr_t spill_iova;
@@ -2213,6 +2217,10 @@ static void msr23_free_job_bufs(void *data)
 		dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
 		m->img = NULL;
 	}
+	kfree(m->img_shadow);
+	m->img_shadow = NULL;
+	kfree(m->fg_scratch);
+	m->fg_scratch = NULL;
 }
 
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
@@ -2236,7 +2244,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	snprintf(id, sizeof(id), "%.4s %ux%u -> %.4s %ux%u", (char *)&ctx->src.pixelformat,
 		 ctx->src.width, ctx->src.height, (char *)&ctx->dst.pixelformat, ctx->dst.width,
 		 ctx->dst.height);
-	/* Reuse the coherent register image across jobs; zeroed so only set words remain. */
+	/* Reuse the coherent register image and cacheable shadow across jobs. */
 	if (!m->img) {
 		m->img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &m->img_iova, GFP_KERNEL);
 		if (!m->img)
@@ -2248,12 +2256,29 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 					    "MSR23 job: image buffer is outside the 1 << 40 window\n");
 			return -ERANGE;
 		}
-	} else {
-		memset(m->img, 0, MSR23_IMG_LEN);
 	}
-	img = m->img;
+	if (!m->img_shadow) {
+		m->img_shadow = kmalloc(MSR23_IMG_LEN, GFP_KERNEL);
+		if (!m->img_shadow)
+			return -ENOMEM;
+	}
+	if (job->film_grain_en &&
+	    (job->film_grain.flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN)) {
+		if (!m->fg_scratch) {
+			m->fg_scratch = kmalloc_obj(*m->fg_scratch);
+			if (!m->fg_scratch)
+				return -ENOMEM;
+		}
+		if (!ctx->fg_cache) {
+			ctx->fg_cache = kzalloc_obj(*ctx->fg_cache);
+			if (!ctx->fg_cache)
+				return -ENOMEM;
+		}
+	}
 	img_iova = m->img_iova;
-	ret = msr23_build(job, img, &out);
+	img = m->img_shadow;
+	memset(img, 0, MSR23_IMG_LEN);
+	ret = msr23_build_cached(job, img, &out, ctx->fg_cache, m->fg_scratch);
 	if (ret)
 		return ret;
 	spill_len = (size_t)(out.nc0 + out.nc1) * MSR23_NC_PAGE;
@@ -2345,6 +2370,8 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	for (k = 0; k < nwords; k++)
 		ring[(idx + k) % MSR23_RING_WORDS] = rec[k];
 
+	/* Single sequential copy from cacheable shadow RAM into WC DMA image. */
+	memcpy(m->img, img, MSR23_IMG_LEN);
 	err0 = m->dart ? readl(m->dart + 0x100) : 0;
 	dma_wmb();
 	m->ring_wptr = msr23_advance(wptr, nwords, MSR23_RING_WORDS);

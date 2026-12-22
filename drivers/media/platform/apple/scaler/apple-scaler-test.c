@@ -2028,6 +2028,94 @@ static void asc_test_msr23_interchange(struct kunit *test)
 #define T_MSR23_B4	0x1e80
 
 /*
+ * Per-context AV1 film grain cache: msr23_build_cached() matches
+ * msr23_build() bit-for-bit across cold miss, cache hit, LUT-only change
+ * (template reused), and seed change (LUT reused).
+ */
+static void asc_test_msr23_fg_cache(struct kunit *test)
+{
+	u32 *img_ref = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	u32 *img_cached = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct msr23_fg_cache *cache = kunit_kzalloc(test, sizeof(*cache), GFP_KERNEL);
+	struct msr23_fg_scratch *scratch = kunit_kzalloc(test, sizeof(*scratch), GFP_KERNEL);
+	u32 *saved_tpl = kunit_kmalloc(test, sizeof(cache->tpl), GFP_KERNEL);
+	u32 *saved_lut = kunit_kmalloc(test, sizeof(cache->lut), GFP_KERNEL);
+	struct v4l2_ctrl_av1_film_grain *fg;
+	struct msr23_job job = {};
+	struct msr23_built out_ref, out_cached;
+
+	KUNIT_ASSERT_NOT_NULL(test, img_ref);
+	KUNIT_ASSERT_NOT_NULL(test, img_cached);
+	KUNIT_ASSERT_NOT_NULL(test, cache);
+	KUNIT_ASSERT_NOT_NULL(test, scratch);
+	KUNIT_ASSERT_NOT_NULL(test, saved_tpl);
+	KUNIT_ASSERT_NOT_NULL(test, saved_lut);
+
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	job.film_grain_en = true;
+	fg = &job.film_grain;
+	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN | V4L2_AV1_FILM_GRAIN_FLAG_OVERLAP;
+	fg->grain_seed = 0x1234;
+	fg->num_y_points = 2;
+	fg->point_y_value[0] = 0;
+	fg->point_y_value[1] = 255;
+	fg->point_y_scaling[0] = 32;
+	fg->point_y_scaling[1] = 64;
+	fg->num_cb_points = 2;
+	fg->point_cb_value[0] = 0;
+	fg->point_cb_value[1] = 255;
+	fg->point_cb_scaling[0] = 24;
+	fg->point_cb_scaling[1] = 48;
+	fg->num_cr_points = 2;
+	fg->point_cr_value[0] = 0;
+	fg->point_cr_value[1] = 255;
+	fg->point_cr_scaling[0] = 16;
+	fg->point_cr_scaling[1] = 40;
+	fg->ar_coeff_lag = 1;
+	fg->ar_coeffs_y_plus_128[0] = 140;
+	fg->ar_coeffs_cb_plus_128[0] = 120;
+	fg->ar_coeffs_cr_plus_128[0] = 136;
+	fg->cb_offset = 256;
+	fg->cr_offset = 256;
+
+	/* 1. Cold cache miss populates both template and LUT caches. */
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img_ref, &out_ref), 0);
+	KUNIT_ASSERT_EQ(test, msr23_build_cached(&job, img_cached, &out_cached, cache, scratch), 0);
+	KUNIT_EXPECT_TRUE(test, cache->tpl_valid);
+	KUNIT_EXPECT_TRUE(test, cache->lut_valid);
+	KUNIT_EXPECT_EQ(test, memcmp(img_ref, img_cached, MSR23_IMG_LEN), 0);
+	memcpy(saved_tpl, cache->tpl, sizeof(cache->tpl));
+	memcpy(saved_lut, cache->lut, sizeof(cache->lut));
+
+	/* 2. Full cache hit on identical job. */
+	memset(img_cached, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build_cached(&job, img_cached, &out_cached, cache, scratch), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(img_ref, img_cached, MSR23_IMG_LEN), 0);
+
+	/* 3. LUT-only change rebuilds LUT while keeping cached templates. */
+	fg->point_y_scaling[1] = 96;
+	memset(img_ref, 0, MSR23_IMG_LEN);
+	memset(img_cached, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img_ref, &out_ref), 0);
+	KUNIT_ASSERT_EQ(test, msr23_build_cached(&job, img_cached, &out_cached, cache, scratch), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(img_ref, img_cached, MSR23_IMG_LEN), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(saved_tpl, cache->tpl, sizeof(cache->tpl)), 0);
+	KUNIT_EXPECT_NE(test, memcmp(saved_lut, cache->lut, sizeof(cache->lut)), 0);
+	memcpy(saved_lut, cache->lut, sizeof(cache->lut));
+
+	/* 4. Seed change rebuilds templates while keeping cached LUTs. */
+	fg->grain_seed = 0x5678;
+	memset(img_ref, 0, MSR23_IMG_LEN);
+	memset(img_cached, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img_ref, &out_ref), 0);
+	KUNIT_ASSERT_EQ(test, msr23_build_cached(&job, img_cached, &out_cached, cache, scratch), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(img_ref, img_cached, MSR23_IMG_LEN), 0);
+	KUNIT_EXPECT_NE(test, memcmp(saved_tpl, cache->tpl, sizeof(cache->tpl)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(saved_lut, cache->lut, sizeof(cache->lut)), 0);
+}
+
+/*
  * AV1 film grain on an NV12 job: the bypass bits every job had before, the
  * parameter words, the luma scaling LUT, a luma-only grain leaving the
  * chroma templates empty, and the AV1 ranges msr23_check() enforces.
@@ -4182,6 +4270,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_msr23_lossless),
 	KUNIT_CASE(asc_test_msr23_interchange),
 	KUNIT_CASE(asc_test_msr23_film_grain),
+	KUNIT_CASE(asc_test_msr23_fg_cache),
 	KUNIT_CASE(asc_test_msr23_film_grain_per_frame),
 	KUNIT_CASE(asc_test_msr23_film_grain_scaling_lut),
 	KUNIT_CASE(asc_test_msr23_unaligned_linear_stride),
