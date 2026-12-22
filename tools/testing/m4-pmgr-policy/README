@@ -31,7 +31,8 @@ production mapping helper. A negative control restores the original bad
 component-as-path lookup and must fail by disabling all domains.
 
 Checks include native policy remaining unchanged; enabled storage/GPIO domains;
-firmware ownership; unknown-child isolation; missing-parent errors before apply;
+firmware ownership; the policy status replacing a conflicting live one on owned
+domains only; unknown-child isolation; missing-parent errors before apply;
 all property-queue failure positions leaving the live tree unchanged; unit
 addresses; and node references. OF property access and changeset staging/apply
 are mocked. This does not test kernel notifier failure, post-apply rollback,

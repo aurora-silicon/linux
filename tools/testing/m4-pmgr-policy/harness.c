@@ -566,6 +566,60 @@ static void run_acio(const char *path, bool explicit_status)
 	       explicit_status ? "explicit" : "missing");
 }
 
+/* Give every domain the status its policy does not: only owned ones may change. */
+static void run_owned_status(const char *native)
+{
+	struct of_changeset cs = { 0 };
+	unsigned int changed = 0, firmware = 0, inherited = 0, kept = 0;
+	const char *wanted[MAX_NODES] = { 0 };
+
+	load_fixture(native);
+	for (unsigned int i = 0; i < live.count; i++) {
+		struct device_node *n = live.nodes[i];
+		char path[512];
+
+		if (!of_device_is_compatible(n, "apple,t8132-pmgr-pwrstate"))
+			continue;
+		CHECK(fdt_get_path(live.blob, n->offset, path, sizeof(path)) == 0);
+		int off = fdt_path_offset(policy, path);
+
+		CHECK(off >= 0);
+		const char *status = fdt_getprop(policy, off, "status", NULL);
+
+		CHECK(status);
+		const char *other = strcmp(status, "okay") ? "okay" : "disabled";
+
+		if (fdt_getprop(policy, off, "apple,firmware-owned", NULL)) {
+			wanted[i] = status;
+			firmware++;
+		} else if (fdt_getprop(policy, off, "apple,inherited-on", NULL)) {
+			wanted[i] = status;
+			inherited++;
+		} else {
+			wanted[i] = other;
+			kept++;
+		}
+		set_property(n, "status", other, strlen(other) + 1);
+	}
+	CHECK(firmware && inherited && kept);
+
+	CHECK(t8132_pmgr_policy(&cs, &changed) == 0);
+	CHECK(changed == firmware + inherited && changed == cs.count);
+	apply(&cs);
+	for (unsigned int i = 0; i < live.count; i++) {
+		const char *got;
+
+		if (!wanted[i])
+			continue;
+		CHECK(!of_property_read_string(live.nodes[i], "status", &got));
+		CHECK(!strcmp(got, wanted[i]));
+	}
+	discard(&cs);
+	free_fixture();
+	printf("conflicting status: replaced on %u firmware-owned and %u inherited-on, kept %u\n",
+	       firmware, inherited, kept);
+}
+
 static void run_errors(const char *legacy)
 {
 	unsigned int total;
@@ -654,6 +708,7 @@ int main(int argc, char **argv)
 #ifdef CORRECTED
 	run_acio(argv[3], false);
 	run_acio(argv[3], true);
+	run_owned_status(argv[3]);
 	run_errors(argv[2]);
 #endif
 	free(policy);
