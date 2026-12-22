@@ -13,6 +13,7 @@
 
 #include "t6022.dtsi"
 #include "t602x-j474-j475.dtsi"
+#include "mac-studio-sd.dtsi"
 #include "t6022-jxxxd.dtsi"
 
 / {

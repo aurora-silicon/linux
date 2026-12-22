@@ -11,6 +11,7 @@
 
 #include "t6002.dtsi"
 #include "t600x-j375.dtsi"
+#include "mac-studio-sd.dtsi"
 
 / {
 	compatible = "apple,j375d", "apple,t6002", "apple,arm-platform";
