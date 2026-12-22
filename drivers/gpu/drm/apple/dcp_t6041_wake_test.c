@@ -2,6 +2,9 @@
 
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#ifdef CONFIG_APPLE_SOC_SLEEP
+#include "dcp-sleep-internal.h"
+#endif
 
 /* The plane-only commit after a T6041 wake counts only the shown completion of its own swap. */
 static void dcp_t6041_wake_shown_swap(struct kunit *test)
@@ -828,18 +831,20 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 }
 
 /*
- * Runtime idle gating of the DP2HDMI converter rail requires the fixed HDMI
- * PHY to be off, no active Type-C route on the pipe, HPD definitively low,
- * and a working wake interrupt.
+ * Runtime idle gating of the DP2HDMI converter rail requires the opt-in
+ * t6041_ext_idle_hdmi_rail parameter, the fixed HDMI PHY to be off, no active
+ * Type-C route on the pipe, HPD definitively low, and a working wake interrupt.
  */
 static void dcp_t6041_dp2hdmi_idle_guards(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	bool saved_hdmi_rail = t6041_ext_idle_hdmi_rail;
 	void *sentinel = dcp;
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 
 	/* Missing fixed HDMI prerequisites. */
+	t6041_ext_idle_hdmi_rail = true;
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
 
 	dcp->desktop_external = true;
@@ -862,10 +867,17 @@ static void dcp_t6041_dp2hdmi_idle_guards(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
 	dcp->active_typec_route = NULL;
 
-	/* All preconditions satisfied with HPD low. */
+	/* Keep the converter rail powered by default even when all guards pass. */
+	t6041_ext_idle_hdmi_rail = false;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	/* All preconditions satisfied with HPD low and opt-in rail gating enabled. */
+	t6041_ext_idle_hdmi_rail = true;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
 	dcp->hdmi_hpd_irq = 0;
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	t6041_ext_idle_hdmi_rail = saved_hdmi_rail;
 }
 
 static void dcp_t6041_ext_idle_refusal(struct kunit *test)
@@ -885,10 +897,12 @@ static void dcp_t6041_ext_idle_refusal(struct kunit *test)
 static void dcp_t6041_ext_idle_host_stop(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp *saved_host = READ_ONCE(dcp_t6041_host);
 	struct device dev = {};
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	dev_set_drvdata(&dev, dcp);
+	dcp->dev = &dev;
 	mutex_init(&dcp->ext_idle_lock);
 	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
 	dcp->ext_idle_initialized = true;
@@ -900,11 +914,27 @@ static void dcp_t6041_ext_idle_host_stop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), 0);
 	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
 
-	/* Unlike an independently managed pipe, a failed pipe cannot stay dark. */
+	/*
+	 * A failed pipe confirmed dark stays dark across host stop without
+	 * vetoing suspend or touching powered-off registers; any non-dark
+	 * failed T6041 pipe or uncertain power state still propagates its error.
+	 */
 	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
 	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
 	dcp->ext_idle_domains_off = true;
 	dcp->ext_idle_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), 0);
+	dcp->rtk = (void *)1;
+	WRITE_ONCE(dcp_t6041_host, NULL);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_dev(dcp, true, true, false), 0);
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	KUNIT_EXPECT_FALSE(test, dcp->t6041_ext_seen);
+
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_domains_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -ETIMEDOUT);
+
+	dcp->ext_idle_domains_off = true;
 	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -ETIMEDOUT);
 	dcp->ext_idle_err = 0;
 	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
@@ -1215,10 +1245,316 @@ static void dcp_t6041_refused_sleep_starts_externals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.step_starts, 0);
 }
 
+struct dcp_t6041_stop_dev_stub_ctx {
+	bool rtkit_running;
+	unsigned int mailbox_off_calls;
+};
+
+static struct dcp_t6041_stop_dev_stub_ctx *dcp_t6041_stop_dev_stub_cur;
+
+static bool dcp_t6041_stop_dev_rtkit_running_stub(struct apple_dcp *dcp)
+{
+	return dcp_t6041_stop_dev_stub_cur->rtkit_running;
+}
+
+static void dcp_t6041_stop_dev_mailbox_off_stub(struct apple_dcp *dcp)
+{
+	dcp_t6041_stop_dev_stub_cur->mailbox_off_calls++;
+}
+
+static void dcp_t6041_stop_dev_noop_find_darts(struct apple_dcp *dcp)
+{
+}
+
+static void dcp_t6041_stop_dev_noop_put_darts(struct apple_dcp *dcp)
+{
+}
+
+/*
+ * With both t6041_ext_idle and t6041_ext_idle_hdmi_rail at 0 (default):
+ * - An external pipe that never ran (!rtkit_running) takes the cold-stop
+ *   branch, marks t6041_ext_seen, leaves s2r_fw_down clear, and is NOT
+ *   restarted on wake by dcp_ext_start_one().
+ * - A crashed external pipe whose RTKit still counts as running takes the
+ *   cold-stop branch, turns off its mailbox, clears CPU RUN, marks
+ *   t6041_ext_seen, leaves s2r_fw_down clear, and is NOT restarted on wake.
+ */
+static void dcp_t6041_stop_dev_crashed_and_unstarted(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_t6041_stop_dev_stub_ctx stub_ctx = {};
+	struct device dev = {};
+	u32 coproc_regs[0x20] = {};
+	bool saved_ext_idle = t6041_ext_idle;
+	bool saved_hdmi_rail = t6041_ext_idle_hdmi_rail;
+	struct apple_dcp *saved_host = READ_ONCE(dcp_t6041_host);
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	t6041_ext_idle = false;
+	t6041_ext_idle_hdmi_rail = false;
+	WRITE_ONCE(dcp_t6041_host, host);
+
+	dev_set_drvdata(&dev, dcp);
+	dcp->dev = &dev;
+	dcp->rtk = (struct apple_rtkit *)0x1;
+	dcp->coproc_reg = (void __iomem __force *)coproc_regs;
+	INIT_WORK(&dcp->ext_link_work, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_t6041_wake_test_noop_work);
+
+	dcp_t6041_stop_dev_stub_cur = &stub_ctx;
+	kunit_activate_static_stub(test, dcp_s2r_rtkit_running,
+				   dcp_t6041_stop_dev_rtkit_running_stub);
+	kunit_activate_static_stub(test, dcp_s2r_mailbox_off,
+				   dcp_t6041_stop_dev_mailbox_off_stub);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+				   dcp_t6041_stop_dev_noop_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts,
+				   dcp_t6041_stop_dev_noop_put_darts);
+
+	/* 1. External pipe that never ran, with both parameters at 0. */
+	stub_ctx.rtkit_running = false;
+	stub_ctx.mailbox_off_calls = 0;
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	dcp->t6041_ext_seen = false;
+	coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_dev(dcp, true, false, false), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.mailbox_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->t6041_ext_seen);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Wake leaves the unstarted pipe off (does not restart without DARTs). */
+	KUNIT_EXPECT_EQ(test, dcp_ext_start_one(&dev, NULL), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->t6041_ext_seen);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* 2. Crashed external pipe whose RTKit still counts as running, params 0. */
+	stub_ctx.rtkit_running = true;
+	stub_ctx.mailbox_off_calls = 0;
+	WRITE_ONCE(dcp->crashed, true);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	dcp->t6041_ext_seen = false;
+	coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_dev(dcp, true, false, false), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.mailbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test,
+			coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] &
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+			0U);
+	KUNIT_EXPECT_TRUE(test, dcp->t6041_ext_seen);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* Wake leaves the crashed pipe off (does not restart without DARTs). */
+	KUNIT_EXPECT_EQ(test, dcp_ext_start_one(&dev, NULL), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp->t6041_ext_seen);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	/* 3. Crashed external pipe carrying stale s2r_fw_down=true clears it on cold stop. */
+	stub_ctx.rtkit_running = false;
+	stub_ctx.mailbox_off_calls = 0;
+	WRITE_ONCE(dcp->crashed, true);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp->t6041_ext_seen = false;
+	coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_dev(dcp, true, false, false), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.mailbox_off_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->t6041_ext_seen);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_EQ(test, dcp_ext_start_one(&dev, NULL), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+
+	dcp_t6041_stop_dev_stub_cur = NULL;
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	t6041_ext_idle = saved_ext_idle;
+	t6041_ext_idle_hdmi_rail = saved_hdmi_rail;
+}
+
+#ifdef CONFIG_HIBERNATION
+struct dcp_t6041_hib_darts_stub_ctx {
+	unsigned int defer_calls;
+	unsigned int restore_calls;
+};
+
+static struct dcp_t6041_hib_darts_stub_ctx *dcp_t6041_hib_darts_stub_cur;
+
+static void dcp_t6041_hib_darts_stub(struct apple_dcp *dcp, bool defer)
+{
+	if (defer)
+		dcp_t6041_hib_darts_stub_cur->defer_calls++;
+	else
+		dcp_t6041_hib_darts_stub_cur->restore_calls++;
+}
+#endif
+
+#ifdef CONFIG_APPLE_SOC_SLEEP
+static bool dcp_t6041_v27_sleep_selected_true(struct apple_dcp *dcp)
+{
+	return true;
+}
+
+static int dcp_t6041_v27_sleep_register_ok(struct apple_dcp *dcp,
+					   struct dcp_v27_sleep *s)
+{
+	return 0;
+}
+#endif
+
+/*
+ * During T6041 s2idle (dcp_t6041_down == false), external pipes run
+ * dcp_platform_suspend() / dcp_platform_resume(). A confirmed-dark failed-idle
+ * pipe must return 0 cleanly from both without falling through to live-firmware
+ * suspend/resume, while sleep-path-owned handlers (such as V27 firmware sleep
+ * and s2r_stopped) still run on resume and a non-dark failed pipe still fails
+ * suspend.
+ */
+static void dcp_t6041_failed_dark_platform_pm(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	bool saved_down = READ_ONCE(dcp_t6041_down);
+	bool saved_int_down = READ_ONCE(dcp_t6041_internal_down);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dev_set_drvdata(&dev, dcp);
+	dcp->dev = &dev;
+	dcp->external = true;
+	dcp->hw.external_processor = true;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->t6041_ext_idle = true;
+	dcp->ext_idle_initialized = true;
+	/* Non-NULL sentinel: live-firmware suspend/resume would dereference avep. */
+	dcp->avep = (void *)0x1;
+
+	mutex_init(&dcp->ext_idle_lock);
+	spin_lock_init(&dcp->hdr.lock);
+	iomfb_queue_init(dcp);
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+
+	WRITE_ONCE(dcp_t6041_down, false);
+	WRITE_ONCE(dcp_t6041_internal_down, false);
+
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_err = -ETIMEDOUT;
+
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_fw_runs);
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_fw_runs);
+
+	/*
+	 * Non-T6041 s2r_ext_capable deep sleep sets s2r_stopped=true; resume
+	 * must still reach dcp_s2r_resume() so s2r_stopped is cleared.
+	 */
+	dcp->s2r_stopped = true;
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_stopped);
+
+#ifdef CONFIG_APPLE_SOC_SLEEP
+	/*
+	 * On V27 firmware-sleep platforms, dcp_v27_sleep_prepare() handles a
+	 * failed-dark external pipe by transitioning it to V27_PREPARED.
+	 * dcp_platform_resume() must still dispatch to dcp_v27_sleep_resume()
+	 * rather than short-circuiting early, so phase returns to V27_LIVE and
+	 * a subsequent V27 deep sleep does not fail with -EUCLEAN.
+	 */
+	dcp->sleep_v27 = kunit_kzalloc(test, sizeof(*dcp->sleep_v27), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->sleep_v27);
+	kunit_activate_static_stub(test, dcp_v27_sleep_selected,
+				   dcp_t6041_v27_sleep_selected_true);
+	kunit_activate_static_stub(test, dcp_v27_sleep_register,
+				   dcp_t6041_v27_sleep_register_ok);
+
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_sleep_active(dcp));
+	KUNIT_EXPECT_EQ(test, (int)dcp->sleep_v27->phase, (int)V27_PREPARED);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_v27->ext_failed_dark);
+
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(dcp));
+	KUNIT_EXPECT_EQ(test, (int)dcp->sleep_v27->phase, (int)V27_LIVE);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27->ext_failed_dark);
+
+	/* Second V27 deep sleep must succeed instead of failing with -EUCLEAN. */
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_v27_sleep_active(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&dev), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(dcp));
+
+	kunit_deactivate_static_stub(test, dcp_v27_sleep_register);
+	kunit_deactivate_static_stub(test, dcp_v27_sleep_selected);
+	dcp->sleep_v27 = NULL;
+
+	/* s2idle still short-circuits cleanly without touching live firmware. */
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&dev), 0);
+	KUNIT_EXPECT_EQ(test, dcp_platform_resume(&dev), 0);
+#endif
+
+#ifdef CONFIG_HIBERNATION
+	{
+		struct dcp_t6041_hib_darts_stub_ctx hib_ctx = {};
+
+		dcp_t6041_hib_darts_stub_cur = &hib_ctx;
+		kunit_activate_static_stub(test, dcp_hib_darts,
+					   dcp_t6041_hib_darts_stub);
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(&dev), 0);
+		KUNIT_EXPECT_EQ(test, hib_ctx.defer_calls, 1U);
+		KUNIT_EXPECT_EQ(test, hib_ctx.restore_calls, 0U);
+		KUNIT_EXPECT_EQ(test, dcp_platform_thaw(&dev), 0);
+		KUNIT_EXPECT_EQ(test, hib_ctx.defer_calls, 1U);
+		KUNIT_EXPECT_EQ(test, hib_ctx.restore_calls, 1U);
+
+		/*
+		 * .restore (both cold/in-place and failed-.poweroff fallback)
+		 * must leave deferred DART restore pending on a dark pipe
+		 * instead of calling dcp_platform_thaw() -> dcp_hib_darts(false)
+		 * or marking the pipe crashed/ext_dead.
+		 */
+		KUNIT_EXPECT_EQ(test, dcp_platform_poweroff(&dev), 0);
+		KUNIT_EXPECT_TRUE(test, dcp->hib_poweroff_entered);
+		KUNIT_EXPECT_EQ(test, hib_ctx.defer_calls, 2U);
+		KUNIT_EXPECT_EQ(test, dcp_platform_restore(&dev), 0);
+		KUNIT_EXPECT_FALSE(test, dcp->hib_poweroff_entered);
+		KUNIT_EXPECT_EQ(test, hib_ctx.restore_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_dead));
+
+		KUNIT_EXPECT_EQ(test, dcp_platform_restore(&dev), 0);
+		KUNIT_EXPECT_EQ(test, hib_ctx.restore_calls, 1U);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_dead));
+
+		kunit_deactivate_static_stub(test, dcp_hib_darts);
+		dcp_t6041_hib_darts_stub_cur = NULL;
+	}
+#endif
+
+	/* Non-dark failed T6041 pipe must still fail suspend instead of falling through. */
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_domains_off = false;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(&dev), -ETIMEDOUT);
+
+	WRITE_ONCE(dcp_t6041_down, saved_down);
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
 	KUNIT_CASE(dcp_t6041_ext_idle_host_stop),
+	KUNIT_CASE(dcp_t6041_stop_dev_crashed_and_unstarted),
+	KUNIT_CASE(dcp_t6041_failed_dark_platform_pm),
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_26_6_pair_stop_order),
