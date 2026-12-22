@@ -12,35 +12,73 @@ jobs:
       - name: Compare every Apple DTB before and after each merge
         shell: bash
         run: |
-          set -u
-          command -v dtc >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q device-tree-compiler; }
-          dtc --version
+          set +e -u
+          sudo apt-get install -y -q flex bison gcc >/dev/null 2>&1 || { sudo apt-get update -q; sudo apt-get install -y -q flex bison gcc; } >/dev/null
           git init -q src && cd src
           git remote add origin https://github.com/${{ github.repository }}.git
           git config remote.origin.promisor true
           git config remote.origin.partialclonefilter blob:none
-          git sparse-checkout set --no-cone /arch/arm64/boot/dts/apple/ /include/dt-bindings/ /include/uapi/linux/
+          git sparse-checkout set --no-cone /arch/arm64/boot/dts/apple/ /include/dt-bindings/ /include/uapi/linux/ /scripts/dtc/
+          cat > /tmp/canon.py <<'P'
+          import struct, sys
+          def load(f):
+              b = open(f, 'rb').read(); u = lambda o: struct.unpack_from('>I', b, o)[0]
+              st, ss = u(8), u(12); o = st; path = []; nodes = {}
+              while True:
+                  t = u(o); o += 4
+                  if t == 1:
+                      e = b.index(0, o); path.append(b[o:e].decode()); o = (e + 4) & ~3
+                      nodes['/'.join(path) or '/'] = {}
+                  elif t == 2: path.pop()
+                  elif t == 3:
+                      n, so = u(o), u(o + 4); e = b.index(0, ss + so)
+                      nodes['/'.join(path) or '/'][b[ss + so:e].decode()] = b[o + 8:o + 8 + n]; o = (o + 8 + n + 3) & ~3
+                  elif t == 9: return nodes
+          def canon(f):
+              n = load(f); ph = {}
+              for k, v in n.items():
+                  if 'phandle' in v: ph[v['phandle']] = k
+              out = {}
+              for k, v in n.items():
+                  if k.startswith(('/__symbols__', '/__fixups__', '/__local_fixups__')): continue
+                  fx = n.get('/__local_fixups__' + (k if k != '/' else ''), {})
+                  for p, d in v.items():
+                      if p == 'phandle': continue
+                      refs = tuple((o, ph[d[o:o+4]]) for (o,) in struct.iter_unpack('>I', fx[p])) if p in fx else ()
+                      d = bytearray(d)
+                      for o, _ in refs: d[o:o+4] = bytes(4)
+                      out[k, p] = (bytes(d), refs)
+                  out[k, ''] = ()
+              return out
+          pr, a, b = sys.argv[1:4]; same = 0
+          names = sys.stdin.read().split()
+          for x in names:
+              A, B = canon(f'{a}/{x}.dtb'), canon(f'{b}/{x}.dtb')
+              d = [k for k in sorted(A.keys() | B.keys()) if A.get(k) != B.get(k)]
+              if not d: same += 1; continue
+              print('DIFFERS', pr, x, len(d))
+              for k in d[:25]: print('   ', k, A.get(k), '->', B.get(k))
+          print(f'=== #{pr}: {same} of {len(names)} boards have the same content')
+          P
           build() { # REV OUT
             git fetch -q --depth=1 --filter=blob:none origin "$1" && git checkout -q --detach FETCH_HEAD || return 1
+            # The in-tree dtc: the trees use fractional numbers that the distribution's dtc refuses.
+            ( cd scripts/dtc && flex -o dtc-lexer.lex.c dtc-lexer.l && bison -d -o dtc-parser.tab.c dtc-parser.y &&
+              gcc -O1 -w -DNO_YAML -Ilibfdt -I. -o /tmp/dtc dtc.c flattree.c fstree.c data.c livetree.c treesource.c srcpos.c checks.c util.c dtc-lexer.lex.c dtc-parser.tab.c -lm ) || return 1
             mkdir -p "$2"; export OUT=$2
             ls arch/arm64/boot/dts/apple/*.dts | xargs -P 16 -I{} bash -c '
               b=$(basename {} .dts)
               gcc -E -nostdinc -Iinclude -Iarch/arm64/boot/dts/apple -undef -D__DTS__ -x assembler-with-cpp {} -o $OUT/$b.i 2>>$OUT/err &&
-              dtc -q -i arch/arm64/boot/dts/apple -I dts -O dtb -o $OUT/$b.dtb $OUT/$b.i 2>>$OUT/err || echo "FAILED $b"'
-            tail -3 "$2/err"; echo "$1: $(ls $2/*.dtb | wc -l) DTBs"
+              /tmp/dtc -@ -q -i arch/arm64/boot/dts/apple -I dts -O dtb -o $OUT/$b.dtb $OUT/$b.i 2>>$OUT/err || echo "FAILED $b"'
+            tail -3 "$2/err"; echo "$1: $(ls $2/*.dtb | wc -l) DTBs of $(ls arch/arm64/boot/dts/apple/*.dts | wc -l) sources"
+            git clean -qfdx scripts/dtc
           }
           cmp_pair() { # PR BEFORE AFTER
-            echo "=== #$1"; build "$2" /tmp/$1/a; build "$3" /tmp/$1/b
-            same=0
-            for f in /tmp/$1/b/*.dtb; do n=$(basename $f)
-              if cmp -s $f /tmp/$1/a/$n; then same=$((same+1)); continue; fi
-              echo "--- differs: $n"
-              for s in a b; do dtc -q -s -I dtb -O dts -o /tmp/$1/$s/$n.txt /tmp/$1/$s/$n; done
-              diff -U0 /tmp/$1/a/$n.txt /tmp/$1/b/$n.txt | head -60
-            done
-            echo "=== #$1 identical: $same"
+            build "$2" /tmp/$1/a; build "$3" /tmp/$1/b
+            ls /tmp/$1/b/*.dtb | xargs -n1 basename -s .dtb | python3 /tmp/canon.py $1 /tmp/$1/a /tmp/$1/b
           }
           cmp_pair 7468 722ec8f72ccceb7566bab0ffc80452804382b698 00a751b85ef53b22387bfdffc1f38e335d9196b4
           cmp_pair 7491 4b4d67f7e996e8edcfb35cabb5868daaae98773a f584bb31e466acbe250e297eba243b1191f162f0
           cmp_pair 7489 f584bb31e466acbe250e297eba243b1191f162f0 8734dbf7edc3dc837355f5ddf32b0032486e796e
           cmp_pair 7454 015437223b653513a44899273fd996dc41cc67fd a69fbe3d403432a992716b2dc8b2c10e485e40ed
+          exit 0
