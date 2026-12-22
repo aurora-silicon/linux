@@ -1851,6 +1851,24 @@ struct KickState {
 
 fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
+/// The fence a KICK in-sync waits for, or `None` if its timeline point has been reached. A syncobj
+/// that has no fence yet is refused, as by `drm_syncobj_find_fence()` and drm/asahi: running the
+/// packets without the wait would silently drop the dependency. Timelines start at point 0, so
+/// that one needs no fence.
+fn in_sync_fence(obj: &SyncObj, s: &uapi::drm_aurora_sync) -> Result<Option<Fence>> {
+    match s.sync_type {
+        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ => {
+            if s.timeline_value != 0 { return Err(EINVAL); }
+            Ok(Some(obj.fence_get().ok_or(EINVAL)?))
+        }
+        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ => {
+            if s.timeline_value == 0 { return Ok(None); }
+            obj.fence_get().ok_or(EINVAL)?.chain_find_seqno(s.timeline_value)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 struct StampRollback<'a> {
     fw: &'a Firmware,
     ev: u32,
@@ -8378,21 +8396,7 @@ impl Queue {
         }
         for s in in_syncs {
             let obj = SyncObj::lookup_handle(file, s.handle)?;
-            let fence_opt = match s.sync_type {
-                uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ => {
-                    if s.timeline_value != 0 { return Err(EINVAL); }
-                    obj.fence_get()
-                }
-                uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ => {
-                    if s.timeline_value != 0 {
-                        if let Some(f) = obj.fence_get() {
-                            f.chain_find_seqno(s.timeline_value)?
-                        } else { None }
-                    } else { None }
-                }
-                _ => return Err(EINVAL),
-            };
-            if let Some(f) = fence_opt {
+            if let Some(f) = in_sync_fence(&obj, s)? {
                 if stack_wait_len < stack_wait.len() {
                     stack_wait[stack_wait_len] = Some(f);
                     stack_wait_len += 1;
@@ -15440,6 +15444,54 @@ mod render_overlap_tests {
         assert!(should_defer_tvb(&Ok(()), 10, 20));
         assert!(should_defer_tvb(&Err(ENOMEM), 20, 20));
         assert!(should_defer_tvb(&Err(ENOSPC), 20, 20));
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_kick_inputs)]
+mod kick_input_tests {
+    use super::*;
+
+    const BINARY: u32 = uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ;
+    const TIMELINE: u32 = uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ;
+    const CUMULATIVE: u32 = uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_CUMULATIVE;
+
+    /// Whether the KICK waits for a fence, or the error that refuses it.
+    fn waits(obj: &SyncObj, sync_type: u32, timeline_value: u64) -> Result<bool> {
+        let sync = uapi::drm_aurora_sync { sync_type, timeline_value, ..Default::default() };
+        in_sync_fence(obj, &sync).map(|f| f.is_some())
+    }
+
+    #[test]
+    fn test_in_sync_without_a_fence_is_refused() {
+        let obj = SyncObj::new_kunit().unwrap();
+        assert_eq!(waits(&obj, BINARY, 0), Err(EINVAL));
+        assert_eq!(waits(&obj, TIMELINE, 1), Err(EINVAL));
+        /* A timeline starts at 0, so that point has always been reached. */
+        assert_eq!(waits(&obj, TIMELINE, 0), Ok(false));
+
+        /* The same syncobj is accepted once it has a fence, and refused again after a reset. */
+        obj.replace_fence(Some(&shim::fence_stub()));
+        assert_eq!(waits(&obj, BINARY, 0), Ok(true));
+        obj.replace_fence(None);
+        assert_eq!(waits(&obj, BINARY, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_in_sync_points_and_types() {
+        let slot = Arc::pin_init(
+            StampSlot::new_with_base(0, 0, core::ptr::null_mut()), GFP_KERNEL,
+        ).unwrap();
+        let (fence, stamp) = slot.push(true).unwrap();
+        let obj = SyncObj::new_kunit().unwrap();
+        obj.add_point(FenceChain::new().unwrap(), &fence, 5);
+        /* A pending point covers the ones before it; one never submitted has nothing to wait
+         * for. */
+        assert_eq!(waits(&obj, TIMELINE, 5), Ok(true));
+        assert_eq!(waits(&obj, TIMELINE, 3), Ok(true));
+        assert_eq!(waits(&obj, TIMELINE, 6), Err(EINVAL));
+        assert_eq!(waits(&obj, BINARY, 5), Err(EINVAL));
+        assert_eq!(waits(&obj, CUMULATIVE, 5), Err(EINVAL));
+        slot.retire_hardirq(stamp, 1);
     }
 }
 
