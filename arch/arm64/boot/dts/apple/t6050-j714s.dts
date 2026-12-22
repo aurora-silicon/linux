@@ -491,42 +491,10 @@
 };
 
 /*
- * SMC sensors, as on J716s except that userspace may set the fans (below): the
- * shared fan, power, voltage and current keys, plus every readable float T* key
- * through apple,discover-temperatures in t6050-die0.dtsi, labelled with the key
- * name. A key this SMC lacks only drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway). apple,soc-die-keys
- * ("TCMb") stays from t6050-die0.dtsi: the discovered TCMb channel supplies the
- * macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
+ * SMC sensors. apple,soc-die-keys ("TCMb") comes from t6050-die0.dtsi: the discovered TCMb channel
+ * supplies the macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
-
-&smc_hwmon {
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tb0t;
-	/delete-node/ temperature-tchp;
-	/delete-node/ temperature-tw0p;
-
-	/*
-	 * The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the
-	 * fans (the M5 GPU governor sets them through macsmc_hwmon_fans_request()
-	 * as well); it also accepts a manual speed for both from userspace and
-	 * returns them to firmware control when the request is dropped.
-	 */
-	fan-f0ac {
-		apple,fan-mode = "F0md";
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-mode = "F1md";
-		apple,fan-manual-control;
-	};
-};
+#include "t6050-hwmon-laptop.dtsi"
 
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
