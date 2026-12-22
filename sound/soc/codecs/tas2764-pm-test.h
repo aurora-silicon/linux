@@ -13,6 +13,8 @@ struct tas2764_pm_test_regs {
 	unsigned int pwr_ctrl;
 	unsigned int sw_rst_writes;
 	unsigned int quirk_writes;
+	unsigned int chnl_0;
+	bool fail_chnl_0;
 };
 
 static int tas2764_pm_test_reg_read(void *context, unsigned int reg,
@@ -32,6 +34,11 @@ static int tas2764_pm_test_reg_write(void *context, unsigned int reg,
 {
 	struct tas2764_pm_test_regs *regs = context;
 
+	if (reg == TAS2764_CHNL_0) {
+		if (regs->fail_chnl_0)
+			return -EIO;
+		regs->chnl_0 = val;
+	}
 	if (reg == TAS2764_SW_RST && (val & TAS2764_RST))
 		regs->sw_rst_writes++;
 	else if (reg == TAS2764_PWR_CTRL)
@@ -186,7 +193,47 @@ static void tas2764_pm_sticky_s2idle_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->regs.sw_rst_writes, 1);
 	KUNIT_EXPECT_EQ(test, ctx->regs.quirk_writes, 1);
 }
+
+/*
+ * An amp outside a group whose restore fails after a light sleep holds its
+ * reset gain. The unmute that ASoC sends all the same must not reach it; the
+ * next resume that works restores it.
+ */
+static void tas2764_pm_failed_restore_test(struct kunit *test)
+{
+	struct tas2764_pm_test_ctx *ctx = tas2764_pm_test_setup(test);
+	struct tas2764_priv *tas2764 = &ctx->tas2764;
+
+	tas2764->sdz_group = NULL;
+	KUNIT_ASSERT_EQ(test, regmap_write(tas2764->regmap, TAS2764_CHNL_0, 0x14), 0);
+	KUNIT_ASSERT_EQ(test, ctx->regs.chnl_0, 0x14);
+
+	/* The sleep: SDZ low, so the amp is back at its defaults. */
+	tas2764_pm_reset_counts(ctx);
+	regcache_mark_dirty(tas2764->regmap);
+	ctx->regs.chnl_0 = 0x28;
+	ctx->regs.pwr_ctrl = TAS2764_PWR_CTRL_SHUTDOWN;
+	ctx->regs.fail_chnl_0 = true;
+	KUNIT_EXPECT_EQ(test, tas2764_codec_resume(&ctx->component), -EIO);
+
+	tas2764->dac_powered = true;
+	tas2764->unmuted = true;
+	tas2764_update_pwr_ctrl(tas2764);
+	KUNIT_EXPECT_EQ(test, ctx->regs.pwr_ctrl & TAS2764_PWR_CTRL_MASK,
+			TAS2764_PWR_CTRL_SHUTDOWN);
+
+	ctx->regs.fail_chnl_0 = false;
+	KUNIT_EXPECT_EQ(test, tas2764_codec_resume(&ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs.chnl_0, 0x14);
+	KUNIT_EXPECT_EQ(test, ctx->regs.pwr_ctrl & TAS2764_PWR_CTRL_MASK,
+			TAS2764_PWR_CTRL_ACTIVE);
+}
 #else
+static void tas2764_pm_failed_restore_test(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_PM and CONFIG_SUSPEND");
+}
+
 static void tas2764_pm_cold_restore_test(struct kunit *test)
 {
 	kunit_skip(test, "needs CONFIG_PM and CONFIG_SUSPEND");
@@ -201,6 +248,7 @@ static void tas2764_pm_sticky_s2idle_test(struct kunit *test)
 static struct kunit_case tas2764_pm_test_cases[] = {
 	KUNIT_CASE(tas2764_pm_cold_restore_test),
 	KUNIT_CASE(tas2764_pm_sticky_s2idle_test),
+	KUNIT_CASE(tas2764_pm_failed_restore_test),
 	{}
 };
 
