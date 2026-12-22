@@ -6309,7 +6309,8 @@ pub(crate) enum Park {
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_g17p_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
-/// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
+/// no pending install, kill, channel ack, timestamp query or restart, and no sibling of that
+/// engine.
 fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
     if q.vm.is_faulted() { return None; }
     let (slot, pending_ts) = match park {
@@ -6321,15 +6322,18 @@ fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Optio
         Park::Render => {
             if g.render_sibling.is_some() || g.render_sibling_claimed { return None; }
             let sr = g.sksm_render.as_deref()?;
-            (idle && sr.is_drained(), sr.ctx.killed(), fw.channel_ack_pending(&sr.qids(), true))
+            (
+                idle && sr.m5_install_end.is_none() && sr.is_drained(), sr.ctx.killed(),
+                fw.channel_ack_pending(&sr.qids(), true),
+            )
         }
         Park::Qid => {
             if q.qid() == NO_QID || !g.sksm_siblings.is_empty() { return None; }
             match g.sksm_compute.as_deref() {
                 None => (idle, false, false),
                 Some(sc) => (
-                    idle && sc.is_drained() && sc.pool_settled(), sc.ctx.killed(),
-                    fw.channel_ack_pending(&[sc.qid], true),
+                    idle && sc.m5_install_end.is_none() && sc.is_drained() && sc.pool_settled(),
+                    sc.ctx.killed(), fw.channel_ack_pending(&[sc.qid], true),
                 ),
             }
         }
@@ -6365,7 +6369,9 @@ fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Optio
 /// and its kick.
 /// The caller holds the kick gate. Returns whether a render graph slot or QID came free.
 pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) -> bool {
-    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() { return false; }
+    if !fw.spec().parks_idle_queues() || !fw.is_healthy() || fw.is_classic_recovering() {
+        return false;
+    }
     let owners = fw.sksm_park_owners().lock();
     let mut pick: Option<(u64, *const Queue)> = None;
     for o in owners.iter() {
@@ -7935,14 +7941,14 @@ impl Queue {
                 .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
-        /* A G17P queue opened while every compute QID is taken gets one at its first compute
+        /* A parkable queue opened while every compute QID is taken gets one at its first compute
          * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
         let tier3_lease = if spec.is_tier3() {
             Some(Tier3QueueLease::acquire(fw.clone())?)
         } else {
             None
         };
-        let parkable = fw.is_g17p();
+        let parkable = spec.parks_idle_queues();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
         let qid = if spec.is_tier3() {
             NO_QID
@@ -8108,7 +8114,7 @@ impl Queue {
             }
         }
         q.inner.lock().worker = Some(worker);
-        if q.fw.is_g17p() {
+        if q.spec.parks_idle_queues() {
             /* The park list holds `SKSM_QUEUE_LIMIT` queues: it is the hard limit, as the count
              * checked above may let concurrent opens past it. A queue not on it could never
              * be parked. */
@@ -14349,8 +14355,8 @@ impl Queue {
             let _ = owners.push_within_capacity(SiblingOwner(me));
         }
     }
-    /// The compute QID this queue holds, or (G17P) one taken now: a free one, or one an idle
-    /// client parks for it. Called under the queue's submit claim, which keeps
+    /// The compute QID this queue holds, or one taken now: a free one, or one an idle client
+    /// parks for it. Called under the queue's submit claim, which keeps
     /// [`park_idle_queue`] away from it until the QID's graph is installed and kicked.
     ///
     /// The QID is published only under the queue lock and only on an open queue whose VM has not
@@ -14397,7 +14403,7 @@ impl Queue {
         let mut not_full = 0u32;
         loop {
             let e = match take() {
-                Err(e) if e == ENOSPC && self.fw.is_g17p() => e,
+                Err(e) if e == ENOSPC && self.spec.parks_idle_queues() => e,
                 res => return res,
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
@@ -14407,6 +14413,12 @@ impl Queue {
                 ParkStep::Fail => return Err(e),
                 ParkStep::Wait => false,
                 ParkStep::Park => {
+                    if park == Park::Render && self.render_pairs > 1 {
+                        /* Idle second pairs go back first: they may be enough, and a queue that
+                         * holds one is not parked. */
+                        self.reclaim_render_siblings();
+                        if !full() { continue; }
+                    }
                     /* Parking releases a graph: a firmware request, never while it sleeps. */
                     let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
                     park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
@@ -15704,6 +15716,17 @@ mod render_overlap_tests {
         assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
         qids.note(65);
         assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
+    }
+    #[test]
+    fn test_parking_boards() {
+        /* HAL200 and the M5 Max park; no other M5 or later part, no Classic and no Tier 3 one. */
+        for spec in crate::chip::CHIPS.iter() {
+            let m5_max = spec.m5.is_some_and(|b| core::ptr::eq(b, &crate::chip::M5_J716C));
+            assert_eq!(
+                spec.parks_idle_queues(), crate::fw::Firmware::spec_is_g17p(spec) || m5_max
+            );
+        }
+        assert!(crate::chip::CHIPS.iter().any(|s| s.is_m5_family() && s.parks_idle_queues()));
     }
     #[test]
     fn test_g17p_parking_gate() {
