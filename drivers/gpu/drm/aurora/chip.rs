@@ -2629,6 +2629,13 @@ const fn sksm_spec(
     aon_ptd_records: &'static [[u32; 3]],
     m5: Option<&'static M5Board>,
 ) -> ChipSpec {
+    /* The scratch model follows the register file: G17P registers under the HAL300 command layout
+     * take the Gen1 resource-list tier, and nothing else does. */
+    let g17p_regs = match m5 {
+        Some(board) => board.g17p_regs,
+        None => false,
+    };
+    assert!(matches!(rt_tier, crate::rt::Tier::Gen1Resources) == g17p_regs);
     ChipSpec {
         name,
         chip_id,
@@ -2990,7 +2997,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         200,
         TIER_HAL300,
         CmdAbi::SksmHal300,
-        crate::rt::Tier::M5,
+        crate::rt::Tier::Gen1Resources,
         CHIP_F_DUAL_ASC
             | CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES

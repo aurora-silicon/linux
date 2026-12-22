@@ -3318,9 +3318,18 @@ fn encode_sksm_render_m5_ta(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
     let emit_gtp = !a.j813 || hal400;
+    /* The vertex stage's ray queries: only the Gen1 register file runs them in renders (stock
+     * `build_ta_registers_len_into` and `tiling_with_scratch_into`,
+     * g17/fw/m5/render_registers.rs:219-310, 457-508). */
+    let ray = if a.g17p_regs { a.ray[0] } else { Default::default() };
+    let scs = ray.scratch.enabled();
+    let ift = ray.tables.gen1_words();
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
+        if scs {
+            rw.push(0x17e1, 1);
+        }
         if a.j813 && !hal400 {
             rw.push(0x1748, 1);
         }
@@ -3395,9 +3404,11 @@ fn encode_sksm_render_m5_ta(
             );
         } else {
             regs!(rw;
-                0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0, 0x1a071 => 0, 0x1a0c9 => 0,
-                0x1a0d1 => 0, 0x101c9 => 0, 0x0d471 => 0, 0x1a0f1 => 8, 0x1a149 => 0,
-                0x10799 => 0x00ff_0000,
+                0x1a099 => ift[0], 0x1a0a1 => ift[1], 0x1a069 => ift[2], 0x1a071 => ift[3],
+                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.scratch.size_word(),
+                0x0d471 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
+                0x1a0f1 => ray.scratch.stack_word(), 0x1a149 => 0,
+                0x10799 => ray.scratch.window_word(),
             );
         }
         if a.mesh_storage != 0 {
@@ -3416,6 +3427,9 @@ fn encode_sksm_render_m5_ta(
             regs!(rw;
                 0x14320 => key, 0x14308 => u64::from(a.fl_slot), 0x14318 => a.ta_status_va | 1,
             );
+            if scs {
+                rw.push(0x17d9, 1);
+            }
             if a.j813 {
                 rw.push(0x1740, 1);
             }
@@ -3537,12 +3551,21 @@ fn encode_sksm_render_m5_fs(
     };
     let emit_gtp = !a.j813 || hal400;
     let stencil_word = v.stencil_word;
+    /* The fragment stage's ray queries, as the vertex stage's (stock
+     * `build_fragment_registers_into` and `fragment_main_silicon_into`,
+     * g17/fw/m5/render_registers.rs:304-400, 523-556). */
+    let ray = if a.g17p_regs { a.ray[1] } else { Default::default() };
+    let scs = ray.scratch.enabled();
+    let ift = ray.tables.gen1_words();
 
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
+        rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
+        if scs {
+            rw.push(0x17e1, 1);
+        }
         regs!(rw;
-            if hal400 { 0x8139 } else { 0x01739 } => 1, 0x10009 => d.utile_config,
-            0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
+            0x10009 => d.utile_config, 0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
         );
         if !a.g17p_regs {
             regs!(rw; 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va);
@@ -3562,7 +3585,8 @@ fn encode_sksm_render_m5_fs(
                 0x10791 => 0x2000_00ff_03ef,
             );
         } else {
-            rw.push(0x10791, if a.g17p_regs { 0x00ff_0200 } else { 0x2000_00ff_0200 });
+            let raster = if a.g17p_regs { 0x200 } else { 0x2000_0000_0200 };
+            rw.push(0x10791, raster | ray.scratch.window_word());
         }
         rw.push(0x16098, a.heapmeta_va);
         if a.g17p_regs {
@@ -3618,8 +3642,10 @@ fn encode_sksm_render_m5_fs(
             );
         } else {
             regs!(rw;
-                0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0, 0x1a081 => 0, 0x1a0d9 => 0,
-                0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8, 0x1a151 => 0,
+                0x1a0a9 => ift[0], 0x1a0b1 => ift[1], 0x1a079 => ift[2], 0x1a081 => ift[3],
+                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.scratch.size_word(),
+                0x0d469 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
+                0x1a0f9 => ray.scratch.stack_word(), 0x1a151 => 0,
             );
         }
         let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
@@ -3635,6 +3661,9 @@ fn encode_sksm_render_m5_fs(
             regs!(rw;
                 0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
             );
+            if scs {
+                rw.push(0x17d9, 1);
+            }
         }
         regs!(rw; 0x0a741 => 0, 0x16020 => 1);
         if emit_gtp {
