@@ -8,6 +8,9 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <linux/anon_inodes.h>
 #include <linux/bitfield.h>
 #include <linux/file.h>
@@ -2575,6 +2578,122 @@ static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct ku
 #endif
 }
 
+
+#define FUZZ_SECONDS	60
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+/* A copy of exactly @len bytes with a few bytes changed. */
+static u8 *fuzz_mutate(struct rnd_state *r, const u8 *seed, u32 len, u32 hot)
+{
+	u8 *b = kmemdup(seed, len, GFP_KERNEL);
+	u32 i, at;
+
+	if (!b)
+		return NULL;
+	for (i = fuzz_below(r, 6); i; i--) {
+		at = fuzz_below(r, fuzz_below(r, 4) ? min(hot, len) : len);
+		switch (fuzz_below(r, 4)) {
+		case 0:
+			b[at] = prandom_u32_state(r);
+			break;
+		case 1:
+			b[at] ^= 1 << fuzz_below(r, 8);
+			break;
+		case 2:
+			b[at] = fuzz_below(r, 2) ? 0xff : 0;
+			break;
+		default:
+			b[at] += fuzz_below(r, 2) ? 1 : -1;
+		}
+	}
+	return b;
+}
+
+static void fuzz_prores_test(struct kunit *test)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	unsigned long runs = 0, ok = 0, raw_ok = 0;
+	u32 hdr = 72 + 64 + 16, tiles = 6, tlen = 12, i;
+	u32 total = 8 + hdr + tiles * 2 + tiles * tlen;
+	size_t bytes[2];
+	struct rnd_state r;
+	u8 *seed[2], *raw;
+
+	seed[0] = apr_test_bitstream(test, false, &bytes[0]);
+	seed[1] = apr_test_bitstream(test, true, &bytes[1]);
+	raw = kunit_kzalloc(test, total, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, seed[0]);
+	KUNIT_ASSERT_NOT_NULL(test, seed[1]);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	put_unaligned_be32(total, raw);
+	memcpy(raw + 4, "prrf", 4);
+	put_unaligned_be16(hdr, raw + 8);
+	put_unaligned_be16(64, raw + 16);
+	put_unaligned_be16(48, raw + 18);
+	put_unaligned_be16(0xfeff, raw + 26);
+	put_unaligned_be16((1 << 1) | 0x01 | 0x10, raw + 8 + 70);
+	for (i = 0; i < 64; i++)
+		raw[8 + 72 + i] = 4;
+	for (i = 0; i < 8; i++)
+		put_unaligned_be16(i * 4096, raw + 8 + 72 + 64 + 2 * i);
+	for (i = 0; i < tiles; i++) {
+		u8 *t = raw + 8 + hdr + tiles * 2 + i * tlen;
+
+		put_unaligned_be16(tlen, raw + 8 + hdr + 2 * i);
+		t[0] = 8 << 3;
+		t[1] = 4;
+		put_unaligned_be16(1, t + 2);
+		put_unaligned_be16(1, t + 4);
+		put_unaligned_be16(1, t + 6);
+	}
+
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		u32 k = fuzz_below(&r, 2), len = bytes[k];
+		struct apr_prores_info info;
+		struct apr_raw_info ri;
+		u8 *b;
+
+		if (!fuzz_below(&r, 4))
+			len = 1 + fuzz_below(&r, len);
+		b = fuzz_mutate(&r, seed[k], len, 160);
+		KUNIT_ASSERT_NOT_NULL(test, b);
+		/* Shorter copies claim their own length, or the check ends there. */
+		if (len >= 4 && fuzz_below(&r, 2))
+			put_unaligned_be32(len, b);
+		if (!apr_parse_frame(b, len, &info)) {
+			ok++;
+			KUNIT_EXPECT_LE(test, info.frame_size, len);
+			for (i = 0; i < info.pictures; i++)
+				KUNIT_EXPECT_LE(test, (u64)info.picture_offset[i] +
+						info.picture_size[i], (u64)len);
+		}
+		kfree(b);
+
+		len = fuzz_below(&r, 4) ? total : 1 + fuzz_below(&r, total);
+		b = fuzz_mutate(&r, raw, len, 8 + 72);
+		KUNIT_ASSERT_NOT_NULL(test, b);
+		if (len >= 4 && fuzz_below(&r, 2))
+			put_unaligned_be32(len, b);
+		if (!apr_parse_raw_frame(b, len, &ri)) {
+			raw_ok++;
+			KUNIT_EXPECT_LE(test, ri.tiles_end, len);
+		}
+		kfree(b);
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ prores runs %lu accepted %lu raw accepted %lu",
+		   runs, ok, raw_ok);
+	KUNIT_EXPECT_GT(test, ok, 0UL);
+	KUNIT_EXPECT_GT(test, raw_ok, 0UL);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -2632,6 +2751,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_unbind_drains_ring),
 	KUNIT_CASE(apr_test_suspend_cancels_watchdog_and_unwinds),
 	KUNIT_CASE(apr_test_release_unsubscribes_ctrl_events_before_ctrl_free),
+	KUNIT_CASE_SLOW(fuzz_prores_test),
 	{}
 };
 

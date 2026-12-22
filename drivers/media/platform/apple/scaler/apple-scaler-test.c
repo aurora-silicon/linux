@@ -9,6 +9,9 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <linux/array_size.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -4153,6 +4156,139 @@ static void asc_test_msr23_live_selection(struct kunit *test)
 	src_vq->streaming = 0;
 }
 
+
+#define FUZZ_SECONDS	60
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+static u32 fuzz_dim(struct rnd_state *r)
+{
+	return fuzz_below(r, 16) ? 2 * (1 + fuzz_below(r, 1024)) : prandom_u32_state(r);
+}
+
+static void fuzz_pic(struct rnd_state *r, struct msr23_pic *p)
+{
+	static const u32 fmts[] = {
+		V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV16,
+		V4L2_PIX_FMT_NV24, V4L2_PIX_FMT_P010, V4L2_PIX_FMT_GREY,
+		V4L2_PIX_FMT_APPLE_L8V0, V4L2_PIX_FMT_APPLE_AX12, V4L2_PIX_FMT_APPLE_AX03,
+	};
+	struct asc_interchange_geom g;
+	u32 bpp;
+
+	p->fourcc = fmts[fuzz_below(r, ARRAY_SIZE(fmts))];
+	p->width = fuzz_dim(r);
+	p->height = fuzz_dim(r);
+	bpp = p->fourcc == V4L2_PIX_FMT_ABGR32 ? 4 : p->fourcc == V4L2_PIX_FMT_P010 ? 2 : 1;
+	p->stride[0] = ALIGN(p->width * bpp, 64);
+	p->stride[1] = p->fourcc == V4L2_PIX_FMT_NV24 ? 2 * p->stride[0] : p->stride[0];
+	if (p->fourcc == V4L2_PIX_FMT_ABGR32 || p->fourcc == V4L2_PIX_FMT_GREY)
+		p->stride[1] = 0;
+	if (p->fourcc == V4L2_PIX_FMT_APPLE_AX12 || p->fourcc == V4L2_PIX_FMT_APPLE_AX03) {
+		if (p->width > 16384 || p->height > 16384)
+			return;
+		asc_interchange_geom(p->width, p->height,
+				     p->fourcc == V4L2_PIX_FMT_APPLE_AX03, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+	}
+	if (!fuzz_below(r, 16))
+		p->stride[fuzz_below(r, 2)] = prandom_u32_state(r);
+}
+
+static void fuzz_rect(struct rnd_state *r, struct v4l2_rect *c, const struct msr23_pic *p)
+{
+	memset(c, 0, sizeof(*c));
+	switch (fuzz_below(r, 4)) {
+	case 0:
+		prandom_bytes_state(r, c, sizeof(*c));
+		break;
+	case 1:
+		if (!p->width || !p->height)
+			break;
+		c->left = fuzz_below(r, p->width) & ~1;
+		c->top = fuzz_below(r, p->height) & ~1;
+		c->width = p->width - c->left;
+		c->height = p->height - c->top;
+		break;
+	}
+}
+
+static void fuzz_points(struct rnd_state *r, u8 *v, u8 n)
+{
+	u32 i, x = fuzz_below(r, 32);
+
+	for (i = 0; i < n; i++) {
+		v[i] = x;
+		x += 1 + fuzz_below(r, 14);
+	}
+}
+
+static void fuzz_msr23_test(struct kunit *test)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	unsigned long runs = 0, built = 0, grain = 0;
+	struct msr23_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct rnd_state r;
+
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		struct v4l2_ctrl_av1_film_grain *fg = &job->film_grain;
+		struct msr23_built out;
+
+		fuzz_pic(&r, &job->src);
+		fuzz_pic(&r, &job->dst);
+		if (fuzz_below(&r, 4)) {
+			job->dst.width = job->src.width;
+			job->dst.height = job->src.height;
+			job->dst.fourcc = V4L2_PIX_FMT_NV12;
+			job->dst.stride[0] = ALIGN(job->src.width, 64);
+			job->dst.stride[1] = job->dst.stride[0];
+		}
+		fuzz_rect(&r, &job->crop, &job->src);
+		fuzz_rect(&r, &job->compose, &job->dst);
+		job->rotate = fuzz_below(&r, 8) ? 90 * fuzz_below(&r, 4) :
+						  prandom_u32_state(&r);
+		job->hflip = fuzz_below(&r, 2);
+		job->vflip = fuzz_below(&r, 2);
+		job->enc = fuzz_below(&r, 10);
+		job->full = fuzz_below(&r, 2);
+		job->film_grain_en = fuzz_below(&r, 2);
+		prandom_bytes_state(&r, fg, sizeof(*fg));
+		if (fuzz_below(&r, 8)) {
+			fg->ar_coeff_lag %= 4;
+			fg->grain_scaling_minus_8 %= 4;
+			fg->ar_coeff_shift_minus_6 %= 4;
+			fg->grain_scale_shift %= 4;
+			fg->cb_offset %= 512;
+			fg->cr_offset %= 512;
+			fg->num_y_points %= V4L2_AV1_MAX_NUM_Y_POINTS + 1;
+			fg->num_cb_points %= V4L2_AV1_MAX_NUM_CB_POINTS + 1;
+			fg->num_cr_points %= V4L2_AV1_MAX_NUM_CR_POINTS + 1;
+			fuzz_points(&r, fg->point_y_value, fg->num_y_points);
+			fuzz_points(&r, fg->point_cb_value, fg->num_cb_points);
+			fuzz_points(&r, fg->point_cr_value, fg->num_cr_points);
+		}
+		if (!msr23_build(job, img, &out)) {
+			built++;
+			grain += job->film_grain_en &&
+				 (fg->flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN);
+		}
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ msr23 runs %lu built %lu with grain %lu", runs, built, grain);
+	KUNIT_EXPECT_GT(test, built, 0UL);
+	KUNIT_EXPECT_GT(test, grain, 0UL);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -4198,6 +4334,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
 	KUNIT_CASE(asc_test_msr23_live_selection),
+	KUNIT_CASE_SLOW(fuzz_msr23_test),
 	{}
 };
 

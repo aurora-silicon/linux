@@ -3,6 +3,9 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <linux/anon_inodes.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -2459,6 +2462,140 @@ static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(st
 #endif
 }
 
+
+#define FUZZ_SECONDS	60
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+/* A copy of exactly @len bytes with a few bytes changed. */
+static u8 *fuzz_mutate(struct rnd_state *r, const u8 *seed, u32 len, u32 hot)
+{
+	u8 *b = kmemdup(seed, len, GFP_KERNEL);
+	u32 i, at;
+
+	if (!b)
+		return NULL;
+	for (i = fuzz_below(r, 6); i; i--) {
+		at = fuzz_below(r, fuzz_below(r, 4) ? min(hot, len) : len);
+		switch (fuzz_below(r, 4)) {
+		case 0:
+			b[at] = prandom_u32_state(r);
+			break;
+		case 1:
+			b[at] ^= 1 << fuzz_below(r, 8);
+			break;
+		case 2:
+			b[at] = fuzz_below(r, 2) ? 0xff : 0;
+			break;
+		default:
+			b[at] += fuzz_below(r, 2) ? 1 : -1;
+		}
+	}
+	return b;
+}
+
+static void fuzz_jpeg_test(struct kunit *test)
+{
+	static const struct apple_jpeg_variant * const variants[] = {
+		&apple_jpeg_t6000, &apple_jpeg_t6020, &apple_jpeg_t6041,
+		&apple_jpeg_t6050, &apple_jpeg_t8112, &apple_jpeg_t8122,
+		&apple_jpeg_t8140, &apple_jpeg_t8152,
+	};
+	static const u8 comp[4][3][2] = {
+		{ { 1, 0x22 }, { 2, 0x11 }, { 3, 0x11 } },
+		{ { 1, 0x21 }, { 2, 0x11 }, { 3, 0x11 } },
+		{ { 1, 0x11 }, { 2, 0x11 }, { 3, 0x11 } },
+		{ { 1, 0x11 }, { 2, 0x11 }, { 3, 0x11 } },
+	};
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	unsigned long runs = 0, parsed = 0, dec = 0, enc = 0;
+	u8 *seed = kunit_kzalloc(test, 256, GFP_KERNEL);
+	struct rnd_state r;
+
+	KUNIT_ASSERT_NOT_NULL(test, seed);
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		const struct apple_jpeg_variant *v = variants[fuzz_below(&r, 8)];
+		u32 max = fuzz_below(&r, 4) ? APPLE_JPEG_MAX_WRITES :
+					      1 + fuzz_below(&r, APPLE_JPEG_MAX_WRITES);
+		u32 k = fuzz_below(&r, 4), nf = k == 3 ? 1 : 3;
+		struct apple_jpeg_dec_header hdr;
+		struct apple_jpeg_write *w;
+		size_t len;
+		int n;
+		u8 *b;
+
+		len = apple_jpeg_test_hdr(seed, 0xc0, 8, 1 + fuzz_below(&r, 16384),
+					  1 + fuzz_below(&r, 16384), nf, comp[k], nf, 0x11);
+		if (!fuzz_below(&r, 4))
+			len = 1 + fuzz_below(&r, len);
+		b = fuzz_mutate(&r, seed, len, len);
+		w = kmalloc_array(max, sizeof(*w), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, b);
+		KUNIT_ASSERT_NOT_NULL(test, w);
+		if (!apple_jpeg_parse_header(b, len, &hdr)) {
+			enum apple_jpeg_subsampling out = fuzz_below(&r, 4);
+			struct apple_jpeg_dec_layout l;
+			struct apple_jpeg_dec_job job;
+
+			parsed++;
+			apple_jpeg_dec_layout(hdr.width, hdr.height, hdr.coded, out, &l);
+			job = (struct apple_jpeg_dec_job){
+				.width = hdr.width, .height = hdr.height,
+				.coded = hdr.coded, .out = out,
+				.input = 0x100000000ULL, .input_size = 0x100000,
+				.luma = 0x200000000ULL,
+				.chroma = 0x200000000ULL + l.chroma_offset,
+				.luma_stride = l.bytesperline,
+				.chroma_stride = l.chroma_stride,
+				.output_end = 0x200000000ULL + l.sizeimage - 1,
+			};
+			if (!fuzz_below(&r, 4))
+				job.luma_stride = prandom_u32_state(&r);
+			if (!fuzz_below(&r, 4))
+				job.chroma_stride = prandom_u32_state(&r);
+			n = apple_jpeg_build_decode(v, &job, w, max);
+			KUNIT_EXPECT_LE(test, n, (int)max);
+			dec += n > 0;
+		}
+		{
+			struct apple_jpeg_job job = {
+				.width = fuzz_below(&r, 20000),
+				.height = fuzz_below(&r, 20000),
+				.subsampling = fuzz_below(&r, 4),
+				.luma = 0x200000000ULL,
+				.output = 0x300000000ULL,
+				.output_size = prandom_u32_state(&r),
+				.quality = fuzz_below(&r, 102),
+				.restart_interval = prandom_u32_state(&r) >>
+						    fuzz_below(&r, 32),
+			};
+			struct apple_jpeg_layout l;
+
+			apple_jpeg_raw_layout(job.width, job.height, job.subsampling, &l);
+			job.luma_stride = l.bytesperline;
+			job.chroma_stride = l.chroma_stride;
+			job.chroma = job.luma + l.chroma_offset;
+			job.input_end = job.luma + l.sizeimage - 1;
+			n = apple_jpeg_build_job(v->layout, &job, w, max);
+			KUNIT_EXPECT_LE(test, n, (int)max);
+			enc += n > 0;
+		}
+		kfree(b);
+		kfree(w);
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ jpeg runs %lu parsed %lu decode jobs %lu encode jobs %lu",
+		   runs, parsed, dec, enc);
+	KUNIT_EXPECT_GT(test, dec, 0UL);
+	KUNIT_EXPECT_GT(test, enc, 0UL);
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -2497,6 +2634,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),
+	KUNIT_CASE_SLOW(fuzz_jpeg_test),
 	{ }
 };
 

@@ -6,6 +6,9 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <linux/sizes.h>
 #include <media/v4l2-common.h>
 #include <media/v4l2-h264.h>
@@ -1666,6 +1669,128 @@ static void avd_h264_slice_validation_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, res.allow_normal_cabac_header);
 }
 
+
+#define FUZZ_SECONDS	60
+
+/* Mostly ones, mostly zeros or uniform: Exp-Golomb codes stay short. */
+static u8 fuzz_byte(struct rnd_state *r)
+{
+	u32 v = prandom_u32_state(r);
+
+	switch (v >> 30) {
+	case 0:
+		return v;
+	case 1:
+		return v & (v >> 8);
+	default:
+		return v | (v >> 8);
+	}
+}
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+static void fuzz_h264_test(struct kunit *test)
+{
+	struct avd_parse_test_ctx *t = avd_parse_test_alloc(test);
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	unsigned long runs = 0, nalus = 0, parsed = 0;
+	struct rnd_state r;
+
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		u32 len = 1 + fuzz_below(&r, 160), cursor = 0, i, prev = 0;
+		s32 sc = fuzz_below(&r, 2);
+		struct avd_h264_nalu n;
+		u8 *b = kmalloc(len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, b);
+		for (i = 0; i < len; i++)
+			b[i] = fuzz_byte(&r);
+		for (i = fuzz_below(&r, 4); i; i--) {
+			u32 at = fuzz_below(&r, len);
+
+			if (i == 1 && fuzz_below(&r, 4))
+				at = 0;
+			if (at + 4 <= len) {
+				b[at] = 0;
+				b[at + 1] = 0;
+				b[at + 2] = 1;
+				b[at + 3] = fuzz_below(&r, 2) ? 0x65 : 0x41;
+			}
+		}
+		if (sc == V4L2_STATELESS_H264_START_CODE_NONE)
+			b[0] = fuzz_below(&r, 2) ? 0x65 : 0x41;
+
+		/* Controls within what the V4L2 core lets through. */
+		prandom_bytes_state(&r, &t->sps, sizeof(t->sps));
+		prandom_bytes_state(&r, &t->pps, sizeof(t->pps));
+		prandom_bytes_state(&r, &t->decode, sizeof(t->decode));
+		t->sps.chroma_format_idc %= 4;
+		t->sps.log2_max_frame_num_minus4 %= 13;
+		t->sps.log2_max_pic_order_cnt_lsb_minus4 %= 13;
+		t->sps.pic_order_cnt_type %= 3;
+		t->sps.max_num_ref_frames %= 17;
+		t->pps.num_slice_groups_minus1 = 0;
+		t->pps.num_ref_idx_l0_default_active_minus1 %= 32;
+		t->pps.num_ref_idx_l1_default_active_minus1 %= 32;
+		t->pps.weighted_bipred_idc %= 3;
+		if (fuzz_below(&r, 4)) {
+			t->sps.flags |= V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY;
+			t->pps.pic_parameter_set_id = 0;
+			t->pps.flags &= ~V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT;
+			t->decode.flags &= ~(V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC |
+					     V4L2_H264_DECODE_PARAM_FLAG_BOTTOM_FIELD);
+		}
+		for (i = 0; i < V4L2_H264_REF_LIST_LEN; i++) {
+			t->init_p[i].index = fuzz_below(&r, 16);
+			t->init_b0[i].index = fuzz_below(&r, 16);
+			t->init_b1[i].index = fuzz_below(&r, 16);
+		}
+
+		while (avd_h264_next_frame_nalu(b, len, sc, &cursor, &n) > 0) {
+			u32 off = 0;
+			u8 bit = 0;
+			u8 *nal;
+
+			nalus++;
+			if (n.off >= len || n.len > len - n.off || cursor > len ||
+			    cursor < prev) {
+				KUNIT_FAIL(test, "nalu %u+%u cursor %u of %u",
+					   n.off, n.len, cursor, len);
+				break;
+			}
+			prev = cursor;
+			/* A copy of its own length, so KASAN sees any overrun. */
+			nal = kmemdup(b + n.off, n.len, GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, nal);
+			if (!avd_h264_parse_slice_header(nal, n.len, n.nal_ref_idc,
+							 n.nal_unit_type, &t->sps,
+							 &t->pps, &t->decode,
+							 fuzz_below(&r, 17), t->init_p,
+							 t->init_b0, t->init_b1, &t->sl,
+							 &t->weights, &off, &bit)) {
+				parsed++;
+				KUNIT_EXPECT_LT(test, off, n.len);
+				KUNIT_EXPECT_LT(test, bit, 8);
+				KUNIT_EXPECT_LT(test, t->sl.num_ref_idx_l0_active_minus1, 32);
+				KUNIT_EXPECT_LT(test, t->sl.num_ref_idx_l1_active_minus1, 32);
+				KUNIT_EXPECT_LE(test, t->weights.luma_log2_weight_denom, 7);
+				KUNIT_EXPECT_LE(test, t->weights.chroma_log2_weight_denom, 7);
+			}
+			kfree(nal);
+		}
+		kfree(b);
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ h264 runs %lu nalus %lu parsed %lu", runs, nalus, parsed);
+	KUNIT_EXPECT_GT(test, parsed, 0UL);
+}
+
 static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_scaling_flat_test),
 	KUNIT_CASE_PARAM(avd_slice_data_test, avd_slice_data_gen_params),
@@ -1687,6 +1812,7 @@ static struct kunit_case avd_h264_test_cases[] = {
 	KUNIT_CASE(avd_slice_hdr_real_annexb_test),
 	KUNIT_CASE(avd_h264_bank_ownership_test),
 	KUNIT_CASE(avd_h264_slice_validation_test),
+	KUNIT_CASE_SLOW(fuzz_h264_test),
 	{}
 };
 

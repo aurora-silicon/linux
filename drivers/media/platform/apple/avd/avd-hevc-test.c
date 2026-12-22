@@ -5,6 +5,9 @@
  */
 
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-core.h>
@@ -626,6 +629,83 @@ static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+
+#define FUZZ_SECONDS	60
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+static void fuzz_hevc_slices_test(struct kunit *test)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_pps *pps;
+	struct v4l2_ctrl_hevc_sps *sps;
+	unsigned long runs = 0, ok = 0;
+	struct rnd_state r;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	pps = kunit_kzalloc(test, sizeof(*pps), GFP_KERNEL);
+	sps = kunit_kzalloc(test, sizeof(*sps), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, pps);
+	KUNIT_ASSERT_NOT_NULL(test, sps);
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		u32 ns = 1 + fuzz_below(&r, 4), ne = 1 + fuzz_below(&r, 6), i;
+		u32 payload = fuzz_below(&r, 2) ? 4096 : prandom_u32_state(&r);
+		struct v4l2_ctrl_hevc_slice_params *sl;
+		u32 *ep;
+
+		prandom_bytes_state(&r, sps, sizeof(*sps));
+		prandom_bytes_state(&r, pps, sizeof(*pps));
+		if (fuzz_below(&r, 8)) {
+			sps->pic_width_in_luma_samples = 16 + fuzz_below(&r, 512);
+			sps->pic_height_in_luma_samples = 16 + fuzz_below(&r, 512);
+			sps->log2_min_luma_coding_block_size_minus3 = 0;
+			sps->log2_diff_max_min_luma_coding_block_size =
+				1 + fuzz_below(&r, 3);
+			pps->num_tile_columns_minus1 = fuzz_below(&r, 4);
+			pps->num_tile_rows_minus1 = fuzz_below(&r, 4);
+		}
+		if (avd_hevc_check_sps_geometry(sps))
+			continue;
+		avd_hevc_check_tiles(sps, pps);
+		sl = kmalloc_array(ns, sizeof(*sl), GFP_KERNEL);
+		ep = kmalloc_array(ne, sizeof(*ep), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, sl);
+		KUNIT_ASSERT_NOT_NULL(test, ep);
+		prandom_bytes_state(&r, sl, ns * sizeof(*sl));
+		prandom_bytes_state(&r, ep, ne * sizeof(*ep));
+		for (i = 0; i < ne; i++)
+			if (fuzz_below(&r, 16))
+				ep[i] %= 64;
+		for (i = 0; i < ns; i++) {
+			sl[i].slice_type %= 3;
+			sl[i].num_ref_idx_l0_active_minus1 %= 16;
+			sl[i].num_ref_idx_l1_active_minus1 %= 16;
+			if (!fuzz_below(&r, 16))
+				continue;
+			sl[i].bit_size = 8 * fuzz_below(&r, 1024);
+			sl[i].data_byte_offset = fuzz_below(&r, 32);
+			sl[i].num_entry_point_offsets = fuzz_below(&r, 4);
+			sl[i].slice_segment_addr = fuzz_below(&r, 16);
+			sl[i].collocated_ref_idx %= 17;
+		}
+		if (!avd_hevc_check_slices(sps, pps, decode, sl, ns, ep, ne, payload))
+			ok++;
+		kfree(sl);
+		kfree(ep);
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ hevc runs %lu accepted %lu", runs, ok);
+	KUNIT_EXPECT_GT(test, ok, 0UL);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -638,6 +718,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
 	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
+	KUNIT_CASE_SLOW(fuzz_hevc_slices_test),
 	{}
 };
 

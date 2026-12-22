@@ -5,6 +5,9 @@
  */
 
 #include <kunit/test.h>
+#include <linux/ktime.h>
+#include <linux/prandom.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -877,6 +880,84 @@ static void avd_av1_preamble_ref_scale_test(struct kunit *test)
 			0);
 }
 
+
+#define FUZZ_SECONDS	60
+
+static u32 fuzz_below(struct rnd_state *r, u32 n)
+{
+	return prandom_u32_state(r) % n;
+}
+
+static void fuzz_av1_vp9_test(struct kunit *test)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), FUZZ_SECONDS * 1000);
+	unsigned long runs = 0, tiles_ok = 0, vp9_ok = 0;
+	struct rnd_state r;
+
+	prandom_seed_state(&r, 0xb4);
+	for (; ktime_before(ktime_get(), end); runs++) {
+		u32 n = 1 + fuzz_below(&r, 8), len = 1 + fuzz_below(&r, 64), i;
+		u32 rows = fuzz_below(&r, 5), cols = fuzz_below(&r, 5);
+		struct v4l2_ctrl_av1_tile_group_entry *e;
+		u32 off = fuzz_below(&r, len + 2), size = 0;
+		s64 a, b, c, d;
+		s32 mat[6];
+		u8 *data;
+
+		for (i = 0; i < 6; i++)
+			mat[i] = (s32)prandom_u32_state(&r) >> fuzz_below(&r, 32);
+		avd_av1_dec_get_shear_params(mat, &a, &b, &c, &d);
+		if (a < -65536 || a > 65536 || d < -65536 || d > 65536)
+			KUNIT_FAIL(test, "shear %lld %lld", a, d);
+
+		e = kmalloc_array(n, sizeof(*e), GFP_KERNEL);
+		data = kmalloc(len, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, e);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		prandom_bytes_state(&r, e, n * sizeof(*e));
+		prandom_bytes_state(&r, data, len);
+		for (i = 0; i < n; i++) {
+			if (!fuzz_below(&r, 16))
+				continue;
+			e[i].tile_offset %= 512;
+			e[i].tile_size %= 512;
+			e[i].tile_row = rows ? e[i].tile_row % rows : 0;
+			e[i].tile_col = cols ? e[i].tile_col % cols : 0;
+		}
+		if (!avd_av1_check_tiles(NULL, rows, cols, e, n, 1024)) {
+			tiles_ok++;
+			KUNIT_EXPECT_LE(test, rows * cols, n);
+		}
+
+		/* VP9: big-endian tile sizes in the payload itself */
+		for (i = 0; i + 4 <= len; i += 1 + fuzz_below(&r, 16)) {
+			data[i] = 0;
+			data[i + 1] = 0;
+			data[i + 2] = 0;
+			data[i + 3] %= 32;
+		}
+		for (i = 0; i < 8; i++) {
+			if (avd_vp9_next_tile(data, len, i == 7, &off, &size))
+				break;
+			vp9_ok++;
+			if (off > len || size > len - off) {
+				KUNIT_FAIL(test, "vp9 tile %u+%u of %u", off, size, len);
+				break;
+			}
+			off += size;
+		}
+		kfree(e);
+		kfree(data);
+		cond_resched();
+		if (test->status == KUNIT_FAILURE)
+			break;
+	}
+	kunit_info(test, "FUZZ av1/vp9 runs %lu av1 tile sets %lu vp9 tiles %lu",
+		   runs, tiles_ok, vp9_ok);
+	KUNIT_EXPECT_GT(test, tiles_ok, 0UL);
+	KUNIT_EXPECT_GT(test, vp9_ok, 0UL);
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -899,6 +980,7 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_adjust_decoded_fmt_tail_test),
 	KUNIT_CASE(avd_av1_ref_scale_valid_test),
 	KUNIT_CASE(avd_av1_preamble_ref_scale_test),
+	KUNIT_CASE_SLOW(fuzz_av1_vp9_test),
 	{}
 };
 
