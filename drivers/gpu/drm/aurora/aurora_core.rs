@@ -10795,10 +10795,18 @@ mod tests {
         checks!(matches!(ctl.state(), St::FailedPinned { reason: "park_failed" }),
                 !ctl.allows_open());
         eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY),
-             fw::kick_gate_sleep_step(false, false) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(false, true) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(true, false) => fw::KickGateStep::Keep,
-             fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
+             fw::kick_gate_sleep_step(false, fw::KickSleep::Keep) => fw::KickGateStep::Enter,
+             fw::kick_gate_sleep_step(false, fw::KickSleep::Wait) => fw::KickGateStep::Enter,
+             fw::kick_gate_sleep_step(true, fw::KickSleep::Keep) => fw::KickGateStep::Keep,
+             fw::kick_gate_sleep_step(true, fw::KickSleep::Wait) => fw::KickGateStep::Wait);
+    }
+
+    /// The sleep drain waits for the render that waits for this reply.
+    #[test]
+    fn test_tvb_reply_passes_the_sleep_drain() {
+        use fw::{kick_gate_sleep_step as s, KickGateStep as K, KickSleep};
+        eqs!(s(false, KickSleep::Ignore) => K::Enter,
+             s(true, KickSleep::Ignore) => K::Enter);
     }
 
     #[test]
