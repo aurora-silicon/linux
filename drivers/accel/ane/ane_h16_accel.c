@@ -106,6 +106,15 @@ static void ane_h16_wake_work(struct work_struct *work)
 	drm_dev_exit(idx);
 }
 
+static void ane_h16_schedule_close_wake(struct ane_h16_session *s)
+{
+	struct ane_h16_accel *a = s->accel;
+
+	if (a && s->ops->wake && READ_ONCE(a->wake_work_ready))
+		schedule_delayed_work(&a->close_wake_work,
+				      msecs_to_jiffies(ANE_H16_CLOSE_WAKE_MS));
+}
+
 static void ane_h16_close_wake_work(struct work_struct *work)
 {
 	struct ane_h16_accel *a = container_of(to_delayed_work(work),
@@ -120,7 +129,9 @@ static void ane_h16_close_wake_work(struct work_struct *work)
 	    READ_ONCE(a->session->parked) &&
 	    !READ_ONCE(a->session->wake_blocked)) {
 		mutex_lock(a->session->lock);
-		has_deferred = !list_empty(&a->session->deferred);
+		has_deferred = !list_empty(&a->session->deferred) ||
+			       !list_empty(&a->session->deferred_exports) ||
+			       a->session->spare_bytes > ANE_H16_SPARE_BYTES;
 		mutex_unlock(a->session->lock);
 		if (has_deferred)
 			a->session->ops->wake(a->session->ctx, NULL);
@@ -292,6 +303,8 @@ static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 		.exec_io_size = sizeof(struct drm_ane_h16_buffer),
 		.h16_max_surfaces = surfaces,
 		.h16_max_outputs = outputs,
+		.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT |
+			     DRM_ANE_CAP_H16_EXTERNAL_SURFACES,
 	};
 	drm_dev_exit(idx);
 	return 0;
@@ -438,6 +451,127 @@ static int ane_h16_load_legacy(const struct ane_h16_hwx *hwx)
 	return outputs == ANE_H16_LEGACY_OUTPUTS ? 0 : -ENOEXEC;
 }
 
+struct ane_h16_dmabuf {
+	struct ane_h16_export *export;
+	size_t size;
+	bool writable;
+};
+
+static const struct dma_buf_ops ane_h16_dmabuf_rw_ops;
+static const struct dma_buf_ops ane_h16_dmabuf_ro_ops;
+
+static void ane_h16_release_external_surfaces(struct ane_h16_external_surface *ext,
+					      unsigned int count)
+{
+	unsigned int i;
+
+	if (!ext)
+		return;
+	for (i = 0; i < count; i++)
+		ane_h16_export_put(ext[i].export);
+	kfree(ext);
+}
+
+static int ane_h16_import_external_surfaces(struct ane_h16_accel *a,
+					    const struct drm_ane_h16_load *args,
+					    const struct ane_h16_hwx *hwx,
+					    unsigned int bank_count,
+					    struct ane_h16_external_surface **out,
+					    unsigned int *out_count)
+{
+	const unsigned int expected = bank_count * hwx->surface_count;
+	struct ane_h16_external_surface *ext;
+	s32 *fds;
+	unsigned int i, j;
+	int ret = 0;
+
+	if (!(args->flags & DRM_ANE_H16_LOAD_EXTERNAL_SURFACES))
+		return 0;
+	if (args->external_surface_count != expected)
+		return -EINVAL;
+	fds = memdup_array_user(u64_to_user_ptr(args->external_surfaces_ptr),
+				expected, sizeof(*fds));
+	if (IS_ERR(fds))
+		return PTR_ERR(fds);
+	ext = kcalloc(expected, sizeof(*ext), GFP_KERNEL);
+	if (!ext) {
+		kfree(fds);
+		return -ENOMEM;
+	}
+	for (i = 0; i < expected; i++) {
+		const struct ane_h16_hwx_surface *surf;
+		struct ane_h16_dmabuf *d;
+		struct ane_h16_export *e;
+		struct dma_buf *dmabuf;
+		bool fd_writable;
+
+		if (fds[i] == -1)
+			continue;
+		if (fds[i] < -1) {
+			ret = -EINVAL;
+			break;
+		}
+		dmabuf = dma_buf_get(fds[i]);
+		if (IS_ERR(dmabuf)) {
+			ret = PTR_ERR(dmabuf);
+			break;
+		}
+		if (dmabuf->ops != &ane_h16_dmabuf_rw_ops &&
+		    dmabuf->ops != &ane_h16_dmabuf_ro_ops) {
+			dma_buf_put(dmabuf);
+			ret = -EINVAL;
+			break;
+		}
+		d = dmabuf->priv;
+		e = d ? d->export : NULL;
+		if (!e || e->session != a->session ||
+		    !ane_fw_surface_valid(&e->surface) ||
+		    !IS_ALIGNED(e->surface.dva, SZ_16K) ||
+		    !IS_ALIGNED(e->surface.size, SZ_16K)) {
+			dma_buf_put(dmabuf);
+			ret = -EINVAL;
+			break;
+		}
+		surf = &hwx->surfaces[i % hwx->surface_count];
+		fd_writable = d->writable && !!(dmabuf->file->f_mode & FMODE_WRITE);
+		if (surf->direction == 2 && (!e->write || !fd_writable)) {
+			dma_buf_put(dmabuf);
+			ret = -EACCES;
+			break;
+		}
+		if (e->surface.size < surf->allocation ||
+		    d->size < surf->allocation) {
+			dma_buf_put(dmabuf);
+			ret = -EINVAL;
+			break;
+		}
+		for (j = 0; j < i; j++) {
+			if (ext[j].export == e) {
+				ret = -EINVAL;
+				break;
+			}
+		}
+		if (ret) {
+			dma_buf_put(dmabuf);
+			break;
+		}
+		ane_h16_export_get(e);
+		ext[i] = (struct ane_h16_external_surface) {
+			.export = e,
+			.writable = fd_writable,
+		};
+		dma_buf_put(dmabuf);
+	}
+	kfree(fds);
+	if (ret) {
+		ane_h16_release_external_surfaces(ext, expected);
+		return ret;
+	}
+	*out = ext;
+	*out_count = expected;
+	return 0;
+}
+
 /* LOAD refusals come from userspace input: log a burst, then stay quiet. */
 static DEFINE_RATELIMIT_STATE(h16_load_ioctl_reject_rs, 5 * HZ, 8);
 
@@ -449,8 +583,11 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_hwx_snapshot *snapshot;
 	void *aux[ANE_H16_AUX_COUNT] = {};
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
+	struct ane_h16_external_surface *ext_surfaces = NULL;
+	unsigned int ext_count = 0;
 	struct ane_h16_program *program = NULL;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
+	const bool has_ext = !!(args->flags & DRM_ANE_H16_LOAD_EXTERNAL_SURFACES);
 	bool rpm_held = false, wake_held = false, woken = false, entered = false;
 	unsigned int i, bank_count;
 	int idx, ret;
@@ -460,13 +597,26 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	BUILD_BUG_ON(DRM_ANE_H16_MAX_BANKS != ANE_H16_MAX_BANKS);
 	if (!drm_dev_enter(drm, &idx))
 		return -ENODEV;
-	if ((args->flags & ~DRM_ANE_H16_LOAD_SURFACES) ||
+	if ((args->flags & ~(DRM_ANE_H16_LOAD_SURFACES |
+			     DRM_ANE_H16_LOAD_EXTERNAL_SURFACES)) ||
 	    memchr_inv(args->reserved, 0, sizeof(args->reserved)) ||
-	    args->bank_count > DRM_ANE_H16_MAX_BANKS) {
+	    args->bank_count > DRM_ANE_H16_MAX_BANKS ||
+	    args->external_pad) {
 		drm_dev_exit(idx);
 		return -EINVAL;
 	}
 	bank_count = args->bank_count ? args->bank_count : 1;
+	if (has_ext) {
+		if (!args->external_surfaces_ptr ||
+		    !args->external_surface_count ||
+		    args->external_surface_count > bank_count * ane_h16_max_surfaces(a)) {
+			drm_dev_exit(idx);
+			return -EINVAL;
+		}
+	} else if (args->external_surfaces_ptr || args->external_surface_count) {
+		drm_dev_exit(idx);
+		return -EINVAL;
+	}
 	ret = ane_h16_load_admit(a, f, nonblock);
 	drm_dev_exit(idx);
 	if (ret)
@@ -499,6 +649,10 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	}
 	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
 		ret = ane_h16_load_legacy(&snapshot->info);
+	if (!ret && has_ext)
+		ret = ane_h16_import_external_surfaces(a, args, &snapshot->info,
+						       bank_count, &ext_surfaces,
+						       &ext_count);
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;
@@ -549,10 +703,11 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	}
 	rpm_held = ret > 0;
 	/* Only this LOAD sets the program while the file is loading. */
-	ret = ane_h16_session_load_banks_unlocked(a->session, snapshot,
-						  (const void *const *)aux,
-						  aux_size, bank_count,
-						  &program);
+	ret = ane_h16_session_load_external_unlocked(a->session, snapshot,
+						     (const void *const *)aux,
+						     aux_size, bank_count,
+						     ext_surfaces, ext_count,
+						     &program);
 	if (!ret) {
 		const struct ane_h16_hwx *hwx = &program->hwx;
 
@@ -584,7 +739,8 @@ unlock:
 	}
 	if (entered)
 		drm_dev_exit(idx);
-	/* A consumed snapshot was moved into the program and reads as empty. */
+	ane_h16_release_external_surfaces(ext_surfaces, ext_count);
+	/* Release the imported HWX snapshot outside all driver locks. */
 	if (snapshot && snapshot->bytes)
 		ane_h16_hwx_snapshot_destroy(snapshot);
 	kfree(snapshot);
@@ -775,6 +931,8 @@ static int ane_h16_exec_fits(struct ane_h16_accel_file *f, u32 count, bool in_pl
 
 		if (buffers[i].size != p->resources[i].buffer.size || user[i].write != write)
 			return -EINVAL;
+		if (!write && (p->ext_ro & BIT(i)))
+			return -EACCES;
 	}
 	return 0;
 }
@@ -793,6 +951,29 @@ static struct dma_fence *ane_h16_get_bank_pending(struct ane_h16_accel_file *f,
 		return NULL;
 	}
 	return prev;
+}
+
+/* Caller holds s->lock. Returns the first unsignaled shared-surface fence, if any. */
+static struct dma_fence *ane_h16_get_surface_pending(struct ane_h16_program *p,
+						     unsigned int bank)
+{
+	unsigned int i;
+
+	for (i = 0; i < p->resource_count; i++) {
+		struct ane_h16_export *e = ane_h16_program_export(p, bank, i);
+		struct dma_fence *ef;
+
+		if (!e || !e->last_fence)
+			continue;
+		ef = e->last_fence;
+		if (dma_fence_is_signaled(ef)) {
+			e->last_fence = NULL;
+			dma_fence_put(ef);
+			continue;
+		}
+		return dma_fence_get(ef);
+	}
+	return NULL;
 }
 
 static int ane_h16_wait_bank_fence(struct dma_fence *prev, bool nonblock)
@@ -874,6 +1055,8 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	for (i = 0; i < args->count && !in_place && !ret; i++) {
 		if (buffers[i].size != p->resources[i].buffer.size)
 			ret = -EINVAL;
+		else if (p->resources[i].permissions == 1 && (p->ext_ro & BIT(i)))
+			ret = -EACCES;
 		user[i].write = p->resources[i].permissions == 2;
 	}
 	mutex_unlock(&f->lock);
@@ -916,6 +1099,8 @@ retry_dev:
 			goto unlock;
 		}
 		prev = ane_h16_get_bank_pending(f, 0);
+		if (!prev)
+			prev = ane_h16_get_surface_pending(p, 0);
 		if (prev) {
 			mutex_unlock(a->session->lock);
 			mutex_unlock(&f->lock);
@@ -1061,7 +1246,8 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 	    !p->surfaces[index] || !p->surfaces[index]->cpu ||
 	    pages > DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) ||
 	    pages > p->surfaces[index]->size >> PAGE_SHIFT ||
-	    ((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
+	    ((vma->vm_flags & VM_WRITE) &&
+	     (p->resources[index].permissions != 1 || (p->ext_ro & BIT(index))))) {
 		mutex_unlock(&f->lock);
 		kfree(pre);
 		return -EINVAL;
@@ -1072,7 +1258,7 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 		kfree(pre);
 		return ret;
 	}
-	input = p->resources[index].permissions == 1;
+	input = p->resources[index].permissions == 1 && !(p->ext_ro & BIT(index));
 	ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
 	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
@@ -1176,6 +1362,8 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 			goto unlock;
 		}
 		prev = ane_h16_get_bank_pending(f, bank);
+		if (!prev)
+			prev = ane_h16_get_surface_pending(p, bank);
 		if (prev) {
 			if (!nonblock && wait_fence)
 				*wait_fence = prev;
@@ -1216,12 +1404,6 @@ out:
 	ane_h16_session_wake_put(a->session, &wake_held);
 	return ret;
 }
-
-struct ane_h16_dmabuf {
-	struct ane_h16_export *export;
-	size_t size;
-	bool writable;
-};
 
 static struct sg_table *ane_h16_dmabuf_build_sgt(struct ane_h16_dmabuf *d)
 {
@@ -1369,9 +1551,35 @@ static void ane_h16_dmabuf_vunmap(struct dma_buf *dmabuf, struct iosys_map *map)
 	iosys_map_clear(map);
 }
 
+static int ane_h16_dmabuf_begin_cpu_access(struct dma_buf *dmabuf,
+					   enum dma_data_direction dir)
+{
+	struct ane_h16_dmabuf *d = dmabuf->priv;
+
+	if (dir == DMA_NONE)
+		return -EINVAL;
+	if (dir != DMA_TO_DEVICE)
+		ane_h16_export_sync(d->export, false);
+	return 0;
+}
+
+static int ane_h16_dmabuf_end_cpu_access(struct dma_buf *dmabuf,
+					 enum dma_data_direction dir)
+{
+	struct ane_h16_dmabuf *d = dmabuf->priv;
+
+	if (dir == DMA_NONE)
+		return -EINVAL;
+	if (d->writable && dir != DMA_FROM_DEVICE)
+		ane_h16_export_sync(d->export, true);
+	return 0;
+}
+
 static const struct dma_buf_ops ane_h16_dmabuf_rw_ops = {
 	.map_dma_buf = ane_h16_dmabuf_map_dma_buf,
 	.unmap_dma_buf = ane_h16_dmabuf_unmap_dma_buf,
+	.begin_cpu_access = ane_h16_dmabuf_begin_cpu_access,
+	.end_cpu_access = ane_h16_dmabuf_end_cpu_access,
 	.release = ane_h16_dmabuf_release,
 	.mmap = ane_h16_dmabuf_mmap,
 	.vmap = ane_h16_dmabuf_vmap,
@@ -1386,9 +1594,39 @@ static const struct dma_buf_ops ane_h16_dmabuf_rw_ops = {
 static const struct dma_buf_ops ane_h16_dmabuf_ro_ops = {
 	.map_dma_buf = ane_h16_dmabuf_map_dma_buf,
 	.unmap_dma_buf = ane_h16_dmabuf_unmap_dma_buf,
+	.begin_cpu_access = ane_h16_dmabuf_begin_cpu_access,
+	.end_cpu_access = ane_h16_dmabuf_end_cpu_access,
 	.release = ane_h16_dmabuf_release,
 	.mmap = ane_h16_dmabuf_mmap,
 };
+
+static struct dma_buf *
+ane_h16_dmabuf_wrap_export(struct ane_h16_export *e, size_t size, u32 flags,
+			   bool writable)
+{
+	struct dma_buf_export_info exp_info = {};
+	struct ane_h16_dmabuf *d;
+	struct dma_buf *dmabuf;
+
+	d = kzalloc_obj(*d);
+	if (!d)
+		return ERR_PTR(-ENOMEM);
+	d->export = e;
+	d->size = size;
+	d->writable = writable;
+
+	exp_info.exp_name = KBUILD_MODNAME;
+	exp_info.owner = THIS_MODULE;
+	exp_info.ops = writable ? &ane_h16_dmabuf_rw_ops : &ane_h16_dmabuf_ro_ops;
+	exp_info.size = size;
+	exp_info.flags = (flags & DRM_CLOEXEC) | (writable ? O_RDWR : O_RDONLY);
+	exp_info.priv = d;
+
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR(dmabuf))
+		kfree(d);
+	return dmabuf;
+}
 
 static struct dma_buf *
 ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
@@ -1396,9 +1634,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 			      bool nonblock, unsigned int bank,
 			      u32 index, u32 flags)
 {
-	struct dma_buf_export_info exp_info = {};
 	struct ane_h16_export *e = NULL, *pre;
-	struct ane_h16_dmabuf *d;
 	struct ane_h16_program *p;
 	struct ane_fw_surface *surf;
 	struct dma_buf *dmabuf;
@@ -1431,7 +1667,10 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	    index >= p->resource_count || !surf || !surf->cpu) {
 		ret = -EINVAL;
 	} else {
-		input = p->resources[index].permissions == 1;
+		bool ext_ro = bank ? !!(p->extra_banks[bank - 1].ext_ro & BIT(index))
+				   : !!(p->ext_ro & BIT(index));
+
+		input = p->resources[index].permissions == 1 && !ext_ro;
 		if (!input && (flags & DRM_RDWR)) {
 			ret = -EACCES;
 		} else {
@@ -1444,6 +1683,12 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 				ret = ane_h16_session_export_bank_with(a->session, p,
 								       bank, index,
 								       &pre, &e);
+			if (!ret && !e->last_fence) {
+				struct dma_fence *prev = ane_h16_get_bank_pending(f, bank);
+
+				if (prev)
+					e->last_fence = prev;
+			}
 		}
 	}
 	mutex_unlock(a->session->lock);
@@ -1453,27 +1698,10 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	if (ret)
 		return ERR_PTR(ret);
 
-	d = kzalloc_obj(*d);
-	if (!d) {
+	dmabuf = ane_h16_dmabuf_wrap_export(e, size, flags,
+					    input && (flags & DRM_RDWR));
+	if (IS_ERR(dmabuf))
 		ane_h16_export_put(e);
-		return ERR_PTR(-ENOMEM);
-	}
-	d->export = e;
-	d->size = size;
-	d->writable = input && (flags & DRM_RDWR);
-
-	exp_info.exp_name = KBUILD_MODNAME;
-	exp_info.owner = THIS_MODULE;
-	exp_info.ops = d->writable ? &ane_h16_dmabuf_rw_ops : &ane_h16_dmabuf_ro_ops;
-	exp_info.size = size;
-	exp_info.flags = (flags & DRM_CLOEXEC) | (d->writable ? O_RDWR : O_RDONLY);
-	exp_info.priv = d;
-
-	dmabuf = dma_buf_export(&exp_info);
-	if (IS_ERR(dmabuf)) {
-		ane_h16_export_put(e);
-		kfree(d);
-	}
 	return dmabuf;
 }
 
@@ -1510,6 +1738,108 @@ static int ane_h16_export_dmabuf_ioctl(struct drm_device *drm, void *data,
 	return 0;
 }
 
+static struct dma_buf *
+ane_h16_surface_create_dmabuf(struct ane_h16_accel *a, u64 size, u32 flags,
+			      bool nonblock)
+{
+	struct ane_h16_export *e = NULL;
+	struct dma_buf *dmabuf;
+	u64 aligned_size;
+	bool writable, rpm_held = false, wake_held = false, woken = false;
+	int ret;
+
+	if (!a->session)
+		return ERR_PTR(-ENODEV);
+	if (!size || size > ANE_H16_SURFACE_BYTES_MAX ||
+	    (flags & ~(DRM_CLOEXEC | DRM_RDWR)))
+		return ERR_PTR(-EINVAL);
+	aligned_size = round_up(size, SZ_16K);
+	writable = !!(flags & DRM_RDWR);
+	if (!READ_ONCE(a->session->spare_count) &&
+	    !ane_mem_has_headroom(aligned_size))
+		return ERR_PTR(-ENOMEM);
+
+	for (;;) {
+		ret = ane_h16_enter(a, nonblock, woken);
+		if (ret == -EINPROGRESS) {
+			ret = ane_h16_wait_awake(a, &wake_held);
+			if (ret)
+				goto out_put;
+			woken = true;
+			continue;
+		}
+		if (ret)
+			goto out_put;
+		ret = ane_h16_rpm_pin(a, nonblock);
+		if (ret != -EINPROGRESS)
+			break;
+		mutex_unlock(a->session->lock);
+		ane_h16_session_wake_put(a->session, &wake_held);
+		ret = ane_h16_rpm_settle(a);
+		if (ret)
+			goto out_put;
+	}
+	if (ret < 0) {
+		mutex_unlock(a->session->lock);
+		goto out_put;
+	}
+	rpm_held = ret > 0;
+	ret = ane_h16_session_surface_create_unlocked(a->session, aligned_size,
+						      writable, &e);
+	mutex_unlock(a->session->lock);
+out_put:
+	ane_h16_session_wake_put(a->session, &wake_held);
+	if (rpm_held) {
+		pm_runtime_mark_last_busy(a->drm.dev);
+		pm_runtime_put_autosuspend(a->drm.dev);
+	}
+	if (ret)
+		return ERR_PTR(ret);
+
+	dmabuf = ane_h16_dmabuf_wrap_export(e, e->surface.size, flags, writable);
+	if (IS_ERR(dmabuf))
+		ane_h16_export_put(e);
+	return dmabuf;
+}
+
+static int ane_h16_surface_create_ioctl(struct drm_device *drm, void *data,
+					struct drm_file *file)
+{
+	struct ane_h16_accel *a = to_h16_accel(drm);
+	struct drm_ane_h16_surface_create *args = data;
+	struct dma_buf *dmabuf;
+	size_t actual_size;
+	int idx, fd;
+
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	dmabuf = ane_h16_surface_create_dmabuf(a, args->size, args->flags,
+					       file->filp->f_flags & O_NONBLOCK);
+	drm_dev_exit(idx);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	actual_size = dmabuf->size;
+	fd = dma_buf_fd(dmabuf, args->flags & DRM_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(dmabuf);
+		return fd;
+	}
+	args->size = actual_size;
+	args->fd = fd;
+	return 0;
+}
+
+#define ANE_H16_SYNC_MAX_PREVS (1 + ANE_H16_SURFACES_MAX)
+
+struct ane_h16_sync_job;
+
+struct ane_h16_sync_dep {
+	struct ane_h16_sync_job *job;
+	struct dma_fence *fence;
+	struct dma_fence_cb cb;
+};
+
 struct ane_h16_sync_job {
 	struct dma_fence fence;
 	spinlock_t fence_lock;
@@ -1517,9 +1847,11 @@ struct ane_h16_sync_job {
 	struct ane_h16_accel_file *file;
 	struct ane_h16_program *program;
 	struct dma_fence *in_fence;
-	struct dma_fence *prev_fence;
 	struct dma_fence_cb cb;
-	struct dma_fence_cb prev_cb;
+	struct ane_h16_sync_dep prevs[ANE_H16_SYNC_MAX_PREVS];
+	unsigned int prev_count;
+	struct ane_h16_export *exports[ANE_H16_SURFACES_MAX];
+	unsigned int export_count;
 	struct work_struct work;
 	struct list_head wait_node;
 	atomic_t deps;
@@ -1564,10 +1896,29 @@ static void ane_h16_sync_fence_cb(struct dma_fence *fence,
 static void ane_h16_sync_prev_cb(struct dma_fence *fence,
 				 struct dma_fence_cb *cb)
 {
-	struct ane_h16_sync_job *job = container_of(cb, struct ane_h16_sync_job, prev_cb);
+	struct ane_h16_sync_dep *dep = container_of(cb, struct ane_h16_sync_dep, cb);
+	struct ane_h16_sync_job *job = dep->job;
 
 	ane_h16_sync_dep_done(job);
 	dma_fence_put(&job->fence);
+}
+
+/* Add @prev to @job->prevs if unsignaled and not already present. */
+static void ane_h16_sync_add_prev(struct ane_h16_sync_job *job,
+				  struct dma_fence *prev)
+{
+	unsigned int i;
+
+	if (!prev || dma_fence_is_signaled(prev))
+		return;
+	for (i = 0; i < job->prev_count; i++)
+		if (job->prevs[i].fence == prev)
+			return;
+	if (WARN_ON_ONCE(job->prev_count >= ANE_H16_SYNC_MAX_PREVS))
+		return;
+	job->prevs[job->prev_count].job = job;
+	job->prevs[job->prev_count].fence = dma_fence_get(prev);
+	job->prev_count++;
 }
 
 /*
@@ -1655,8 +2006,44 @@ static void ane_h16_sync_work(struct work_struct *work)
 		pm_runtime_mark_last_busy(a->drm.dev);
 		pm_runtime_put_autosuspend(a->drm.dev);
 	}
-	dma_fence_put(job->prev_fence);
+	for (unsigned int i = 0; i < job->prev_count; i++)
+		dma_fence_put(job->prevs[i].fence);
 	dma_fence_put(job->in_fence);
+	if (a->session && a->session->lock &&
+	    (job->export_count || job->program)) {
+		struct dma_fence *cleared[2 * ANE_H16_SURFACES_MAX];
+		unsigned int i, n_cleared = 0;
+
+		mutex_lock(a->session->lock);
+		for (i = 0; i < job->export_count; i++) {
+			struct ane_h16_export *e = job->exports[i];
+
+			if (e->last_fence && dma_fence_is_signaled(e->last_fence) &&
+			    n_cleared < ARRAY_SIZE(cleared)) {
+				cleared[n_cleared++] = e->last_fence;
+				e->last_fence = NULL;
+			}
+		}
+		if (job->program) {
+			for (i = 0; i < job->program->resource_count; i++) {
+				struct ane_h16_export *e =
+					ane_h16_program_export(job->program,
+							       job->bank, i);
+
+				if (e && e->last_fence &&
+				    dma_fence_is_signaled(e->last_fence) &&
+				    n_cleared < ARRAY_SIZE(cleared)) {
+					cleared[n_cleared++] = e->last_fence;
+					e->last_fence = NULL;
+				}
+			}
+		}
+		mutex_unlock(a->session->lock);
+		for (i = 0; i < n_cleared; i++)
+			dma_fence_put(cleared[i]);
+		for (i = 0; i < job->export_count; i++)
+			ane_h16_export_put(job->exports[i]);
+	}
 	spin_lock_irqsave(&f->sync_lock, flags);
 	if (f->bank_last_fence[job->bank] == &job->fence) {
 		last = f->bank_last_fence[job->bank];
@@ -1687,22 +2074,26 @@ static void ane_h16_file_cancel_sync(struct ane_h16_accel *a,
 		struct ane_h16_sync_job *job =
 			list_first_entry(&f->sync_jobs, struct ane_h16_sync_job,
 					 wait_node);
-		struct dma_fence *in, *prev;
+		struct dma_fence *prevs[ANE_H16_SYNC_MAX_PREVS];
+		struct dma_fence *in;
+		unsigned int i, prev_count;
 		bool removed = false;
 
 		list_del_init(&job->wait_node);
 		job->on_wait_list = false;
 		dma_fence_get(&job->fence);
 		in = job->in_fence ? dma_fence_get(job->in_fence) : NULL;
-		prev = job->prev_fence ? dma_fence_get(job->prev_fence) : NULL;
+		prev_count = job->prev_count;
+		for (i = 0; i < prev_count; i++)
+			prevs[i] = dma_fence_get(job->prevs[i].fence);
 		spin_unlock_irqrestore(&f->sync_lock, flags);
 
-		if (prev) {
-			if (dma_fence_remove_callback(prev, &job->prev_cb)) {
+		for (i = 0; i < prev_count; i++) {
+			if (dma_fence_remove_callback(prevs[i], &job->prevs[i].cb)) {
 				removed = true;
 				dma_fence_put(&job->fence);
 			}
-			dma_fence_put(prev);
+			dma_fence_put(prevs[i]);
 		}
 		if (in) {
 			if (dma_fence_remove_callback(in, &job->cb)) {
@@ -1744,7 +2135,10 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 {
 	struct ane_h16_sync_job *job;
 	struct sync_file *sync_file = NULL;
-	struct dma_fence *old_last = NULL;
+	struct dma_fence *old_fences[ANE_H16_SYNC_MAX_PREVS];
+	struct dma_fence_chain *chains[ANE_H16_SURFACES_MAX] = {};
+	unsigned int n_chains = min_t(u32, count, ANE_H16_SURFACES_MAX);
+	unsigned int i, old_count = 0, chain_used = 0;
 	unsigned long flags;
 	bool wake_held = false, woken = false;
 	int ret;
@@ -1773,6 +2167,19 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		if (!sync_file) {
 			dma_fence_put(&job->fence);
 			return -ENOMEM;
+		}
+	}
+
+	/*
+	 * Pre-allocate fence chain nodes outside s->lock so chaining
+	 * e->last_fence never performs reclaim-capable allocations under
+	 * s->lock. Unused nodes are freed after unlocking.
+	 */
+	for (i = 0; i < n_chains; i++) {
+		chains[i] = dma_fence_chain_alloc();
+		if (!chains[i]) {
+			ret = -ENOMEM;
+			goto fail;
 		}
 	}
 
@@ -1834,25 +2241,60 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 			goto fail;
 	}
 	if (ret >= 0) {
+		struct ane_h16_program *p = f->program;
+		struct dma_fence *old_last;
 		int deps = 1;
 
 		job->rpm_held = ret > 0;
 		ret = 0;
-		job->program = f->program;
+		job->program = p;
+		/*
+		 * Read and replace all shared-surface last_fence entries
+		 * atomically under s->lock so every submission across all
+		 * files in the session obeys one total order (no fence cycles
+		 * and no per-surface lock nesting). Chain unsignaled prior
+		 * fences via dma_fence_chain so canceling one file's job
+		 * signals its own fence immediately without letting later
+		 * files bypass an earlier still-pending job.
+		 */
+		for (i = 0; i < p->resource_count; i++) {
+			struct ane_h16_export *e = ane_h16_program_export(p, bank, i);
+			struct dma_fence *prev;
+
+			if (!e)
+				continue;
+			prev = e->last_fence;
+			if (prev && !dma_fence_is_signaled(prev)) {
+				struct dma_fence_chain *chain = chains[chain_used++];
+
+				ane_h16_sync_add_prev(job, prev);
+				dma_fence_chain_init(chain, prev,
+						     dma_fence_get(&job->fence),
+						     ++e->fence_seqno);
+				e->last_fence = &chain->base;
+			} else {
+				if (prev)
+					old_fences[old_count++] = prev;
+				e->last_fence = dma_fence_get(&job->fence);
+			}
+			ane_h16_export_get(e);
+			job->exports[job->export_count++] = e;
+		}
 		spin_lock_irqsave(&f->sync_lock, flags);
 		f->sync_inflight++;
 		old_last = f->bank_last_fence[bank];
-		if (old_last && !dma_fence_is_signaled(old_last)) {
-			job->prev_fence = dma_fence_get(old_last);
-			deps++;
+		if (old_last) {
+			old_fences[old_count++] = old_last;
+			ane_h16_sync_add_prev(job, old_last);
 		}
 		f->bank_last_fence[bank] = dma_fence_get(&job->fence);
+		deps += job->prev_count;
 		if (in_fence) {
 			job->in_fence = dma_fence_get(in_fence);
 			deps++;
 		}
 		atomic_set(&job->deps, deps);
-		if (job->prev_fence || job->in_fence) {
+		if (job->prev_count || job->in_fence) {
 			list_add_tail(&job->wait_node, &f->sync_jobs);
 			job->on_wait_list = true;
 		}
@@ -1861,20 +2303,24 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	mutex_unlock(a->session->lock);
 unlock:
 	mutex_unlock(&f->lock);
-	dma_fence_put(old_last);
+	for (i = 0; i < old_count; i++)
+		dma_fence_put(old_fences[i]);
 	if (ret) {
 		up_read(&f->sync_rwsem);
 		goto fail;
 	}
+	for (i = chain_used; i < n_chains; i++)
+		dma_fence_chain_free(chains[i]);
 
 	if (out_fence)
 		*out_fence = dma_fence_get(&job->fence);
 	if (out_sync_file)
 		*out_sync_file = sync_file;
 
-	if (job->prev_fence) {
+	for (i = 0; i < job->prev_count; i++) {
 		dma_fence_get(&job->fence);
-		if (dma_fence_add_callback(job->prev_fence, &job->prev_cb,
+		if (dma_fence_add_callback(job->prevs[i].fence,
+					   &job->prevs[i].cb,
 					   ane_h16_sync_prev_cb) == -ENOENT) {
 			dma_fence_put(&job->fence);
 			ane_h16_sync_dep_done(job);
@@ -1894,6 +2340,8 @@ unlock:
 	return 0;
 
 fail:
+	for (i = chain_used; i < n_chains; i++)
+		dma_fence_chain_free(chains[i]);
 	ane_h16_session_wake_put(a->session, &wake_held);
 	if (sync_file)
 		fput(sync_file->file);
@@ -2259,6 +2707,7 @@ static const struct drm_ioctl_desc ane_h16_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXPORT_DMABUF, ane_h16_export_dmabuf_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXEC_SYNC, ane_h16_exec_sync_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXEC_TIMELINE, ane_h16_exec_timeline_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ANE_H16_SURFACE_CREATE, ane_h16_surface_create_ioctl, DRM_RENDER_ALLOW),
 };
 
 /*
@@ -2368,7 +2817,15 @@ void ane_h16_accel_unplug(struct ane_h16_session *session)
 
 	if (!session)
 		return;
-	a = xchg(&session->accel, NULL);
+	if (session->lock) {
+		mutex_lock(session->lock);
+		session->schedule_close_wake = NULL;
+		a = session->accel;
+		session->accel = NULL;
+		mutex_unlock(session->lock);
+	} else {
+		a = xchg(&session->accel, NULL);
+	}
 	if (a)
 		ane_h16_accel_do_unplug(a);
 }
@@ -2417,7 +2874,10 @@ ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 	ret = drm_dev_register(&a->drm, 0);
 	if (ret)
 		return ERR_PTR(ret);
+	mutex_lock(session->lock);
+	session->schedule_close_wake = ane_h16_schedule_close_wake;
 	WRITE_ONCE(session->accel, a);
+	mutex_unlock(session->lock);
 	ret = devm_add_action_or_reset(dev, ane_h16_accel_unplug_action, a);
 	if (ret)
 		return ERR_PTR(ret);

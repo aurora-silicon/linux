@@ -980,8 +980,6 @@ struct atcphy_cio_sleep {
  * @usb2_repeater: Optional external eUSB2 to USB 2.0 repeater
  * @phy_provider: PHY provider instance
  * @rcdev: Reset controller device
- * @sw: Type-C switch instance
- * @mux: Type-C mux instance
  * @lock: Mutex for synchronizing register access across PHY, Type-C switch/mux and reset controller
  */
 struct apple_atcphy {
@@ -2629,7 +2627,7 @@ static int j700_pma_idle(struct apple_atcphy *atcphy, unsigned int lane)
 
 static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
 
-#include "atc-j700-dp.h"
+#include "atc-t8140-dp.h"
 
 static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
@@ -6268,11 +6266,27 @@ static bool apple_atc_tunnel_is_t8103_style(const struct apple_atcphy *atcphy)
 	       !apple_atc_t602x_phy(atcphy->np);
 }
 
+/* Drop one of two users, keeping the other stream's PLL and gates. */
+static void atc_t8122_tunnel_release_stream(struct apple_atcphy *atcphy, unsigned int dpin)
+{
+	unsigned int gates;
+
+	lockdep_assert_held(&atcphy->lock);
+	gates = apple_dp_tunnel_pclks(atcphy->tunnel_users & ~BIT(dpin));
+	if (!(gates & APPLE_DP_TUNNEL_PCLK2))
+		core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+			     DPTX_PCLK2_ENABLE);
+	if (!(gates & APPLE_DP_TUNNEL_PCLK1))
+		core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+			     DPTX_PCLK1_ENABLE);
+	atcphy->tunnel_users &= ~BIT(dpin);
+	atcphy->tunnel_dpin_rate[dpin] = 0;
+}
+
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				    unsigned int dpin, u8 rate)
 {
 	struct apple_atcphy *atcphy;
-	unsigned int gates;
 	int pclk, ret;
 
 	if (!phy || phy->ops != &apple_atc_dp_phy_ops || dpin > 1)
@@ -6329,19 +6343,7 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 				source, dpin, ret);
 			return ret;
 		}
-		/*
-		 * Release only this stream; the other stream keeps its PLL and the
-		 * gates it needs: a DP IN 1 stream keeps PCLK1 too.
-		 */
-		gates = apple_dp_tunnel_pclks(atcphy->tunnel_users & ~BIT(dpin));
-		if (!(gates & APPLE_DP_TUNNEL_PCLK2))
-			core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
-				     DPTX_PCLK2_ENABLE);
-		if (!(gates & APPLE_DP_TUNNEL_PCLK1))
-			core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
-				     DPTX_PCLK1_ENABLE);
-		atcphy->tunnel_users &= ~BIT(dpin);
-		atcphy->tunnel_dpin_rate[dpin] = 0;
+		atc_t8122_tunnel_release_stream(atcphy, dpin);
 		return 0;
 	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
@@ -6378,16 +6380,25 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	/*
 	 * The DP IN 1 stream of a T8132 PHY only shows with both pixel clocks
 	 * at its own rate: refuse a stream at another rate than the one
-	 * running, before anything is programmed.
+	 * running. A valid rate change replaces the caller's old link, even
+	 * if the new rate cannot run yet. Otherwise two links falling back
+	 * together each pin the other at their old rate indefinitely.
 	 */
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
 		u8 other = atcphy->tunnel_users & BIT(1 - dpin) ?
 			   atcphy->tunnel_dpin_rate[1 - dpin] : 0;
 
+		if (atc_tunnel_rate_selector(rate) < 0)
+			return -EINVAL;
 		ret = apple_dp_tunnel_t8132_rate_ok(rate, other);
 		if (ret) {
-			dev_warn(atcphy->dev, "DP tunnel dpin%u at rate 0x%x refused: dpin%u runs at 0x%x\n",
-				 dpin, rate, 1 - dpin, other);
+			bool held = atcphy->tunnel_users & BIT(dpin);
+
+			if (held)
+				atc_t8122_tunnel_release_stream(atcphy, dpin);
+			dev_warn(atcphy->dev,
+				 "DP tunnel dpin%u at rate 0x%x refused: dpin%u runs at 0x%x%s\n",
+				 dpin, rate, 1 - dpin, other, held ? ", old rate released" : "");
 			return ret;
 		}
 	}
@@ -9598,7 +9609,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	bool followed;
 	int ret;
 
-	atcphy = devm_kzalloc(&pdev->dev, sizeof(*atcphy), GFP_KERNEL);
+	atcphy = devm_kzalloc_obj(&pdev->dev, *atcphy);
 	if (!atcphy)
 		return -ENOMEM;
 
@@ -10083,7 +10094,7 @@ static int atcphy_suspend_noirq(struct device *dev)
 
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->cio_sleep.prepared)
-		return atcphy->cio_sleep.off ? 0 : -EBUSY;
+		return (atcphy->cio_sleep.off || atcphy->pd_hold_sleep) ? 0 : -EBUSY;
 	/* Suspend-to-idle keeps every domain on: nothing to do. */
 	if (!atcphy->sleep_in_place || !pm_suspend_via_firmware())
 		return 0;
@@ -10144,8 +10155,7 @@ static bool atcphy_hibernate_restored_cold(void)
 static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy, bool power_lost)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
-	     !atcphy->hw->sleep_drops_common &&
-	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
+	     !atcphy->hw->sleep_drops_common) ||
 	    !atcphy->hw->restore_after_pd_off || !power_lost)
 		return;
 	WRITE_ONCE(atcphy->pd_state_forgotten, false);
@@ -10415,10 +10425,20 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
 }
 
+/* The PHY needs its CIO calibration to restore the lanes after power loss. */
+bool apple_atcphy_cio_sleep_supported(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+
+	return atcphy && atcphy->cio_tunables;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_supported);
+
 /*
  * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
  * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
- * a deep sleep does, so the PHY is powered down for it. The controller asks at the same event
+ * a deep sleep does. The PHY is powered down for a deep sleep and, where it can hold its power
+ * domain, kept powered for a suspend-to-idle. The controller asks at the same event
  * (apple_atcphy_cio_sleep_planned()) and stops its host first, as for a deep sleep: the CIO
  * sleep refuses to power the PHY off under a running host.
  */
@@ -10518,6 +10538,13 @@ int apple_atcphy_cio_off(struct phy *phy)
 	s->crossbar = core_read32(atcphy, ACIOPHY_CROSSBAR_T8122);
 	if (!(s->misc & ATCPHY_MISC_RESET_N))
 		return -EUCLEAN;
+	/*
+	 * Suspend-to-idle with a CIO sleep holds the PHY domain powered: leave
+	 * the PHY and its lanes on so the host router restarts against a live
+	 * PHY at wake. Deep sleep still powers the PHY off below.
+	 */
+	if (atcphy->pd_hold_sleep)
+		return 0;
 	s->clock_users = atcphy->tunnel_users;
 	for (unsigned int i = 0; i < 2; i++) {
 		s->clock_rate[i] = atcphy->tunnel_dpin_rate[i];
@@ -10635,6 +10662,7 @@ int apple_atcphy_cio_finish(struct phy *phy)
 	if (!s->prepared || (s->changed && !s->restored))
 		return -EUCLEAN;
 	*s = (struct atcphy_cio_sleep){};
+	atcphy->pd_hold_sleep = false;
 	atcphy->t8132_suspended = false;
 	return 0;
 }
@@ -10658,6 +10686,8 @@ static int atcphy_suspend(struct device *dev)
 	if (atcphy->mode_dirty)
 		return -EBUSY;
 	if (atcphy->cio_sleep.prepared) {
+		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+					atcphy_cio_can_hold(atcphy);
 		atcphy->t8132_suspended = true;
 		return 0;
 	}
@@ -10939,6 +10969,8 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.dp_banked_tunables = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
+	.idle_power_off = true,
 	.clear_boot_hold = true,
 };
 
@@ -10999,6 +11031,7 @@ static struct platform_driver atcphy_driver = {
 		.name = "phy-apple-atc",
 		.of_match_table = atcphy_match,
 		.pm = pm_sleep_ptr(&atcphy_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = atcphy_probe,
 	.shutdown = atcphy_shutdown,

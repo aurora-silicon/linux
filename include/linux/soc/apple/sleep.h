@@ -160,6 +160,8 @@ bool apple_sleep_smc_defer_notice(void);
 bool apple_sleep_smc_gen1_keys(void);
 /* How long the SMC works on slpa after its answer, or 0 for the driver's own wait */
 unsigned int apple_sleep_smc_settle_ms(void);
+/* What the SMC's sleep messages make this sleep's entry wait before its commit */
+unsigned int apple_sleep_smc_entry_ms(void);
 /* The enclave's power word sets DEV_DISABLE once it is down, and only that counts */
 bool apple_sleep_sep_dev_disable(void);
 int apple_sleep_smc_register_saved(struct device *dev,
@@ -196,6 +198,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
  * with interrupts off.
  */
 void apple_sleep_set_commit_stops_coprocs(bool enable);
+void apple_sleep_set_external_resume_mailbox(void *mbox);
 void apple_sleep_set_smc_woke_alone(bool alone);
 bool apple_sleep_wake_smc_only(void);
 void apple_sleep_reset_wake_state(void);
@@ -245,6 +248,12 @@ int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void
  */
 int apple_sleep_enclave_register(struct device *dev, int (*stop)(void *data), void *data);
 void apple_sleep_enclave_unregister(struct device *dev);
+
+/*
+ * Whether apple_sep has a live PM registration for this boot: a SoC with
+ * require_enclave vetoes deep sleep to s2idle while no enclave driver is bound.
+ */
+void apple_sleep_enclave_bound(bool bound);
 
 /* Its driver has quiesced it for that last step, or has taken it back. */
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
@@ -496,6 +505,7 @@ static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) 
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
 static inline bool apple_sleep_smc_gen1_keys(void) { return false; }
 static inline unsigned int apple_sleep_smc_settle_ms(void) { return 0; }
+static inline unsigned int apple_sleep_smc_entry_ms(void) { return 0; }
 static inline bool apple_sleep_sep_dev_disable(void) { return false; }
 static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }
@@ -604,6 +614,10 @@ static inline void apple_sleep_set_commit_stops_coprocs(bool enable)
 {
 }
 
+static inline void apple_sleep_set_external_resume_mailbox(void *mbox)
+{
+}
+
 static inline void apple_sleep_set_smc_woke_alone(bool alone)
 {
 }
@@ -630,6 +644,10 @@ static inline int apple_sleep_enclave_stop_all(void)
 static inline bool apple_sleep_enclave_registered(void)
 {
 	return false;
+}
+
+static inline void apple_sleep_enclave_bound(bool bound)
+{
 }
 
 static inline int apple_sleep_coprocs_stop_all(void)

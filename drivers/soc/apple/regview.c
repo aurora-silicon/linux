@@ -13,8 +13,8 @@
  *  - SPMI sideband (T8112): the bus and queue fault counters. These are
  *    plain 32-bit counters; the interrupt status and acknowledge words of
  *    the window are left out, since clearing them takes a write.
- *  - SPMI monitor (T6000, T6001, T6002): the sixteen fault counters of the
- *    primary bus. The fault queue window next to them is mapped but never
+ *  - SPMI monitor (T8103, T6000, T6001, T6002): the sixteen fault counters of
+ *    the primary bus. The fault queue window next to them is mapped but never
  *    read, because reading its data port consumes a queued entry.
  *
  * Copyright The Asahi Linux Contributors
@@ -261,6 +261,8 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_regview_of_match[] = {
 	{ .compatible = "apple,t6000-mcc", .data = &apple_regview_t6000_mcc_hw },
 	{ .compatible = "apple,t8112-spmi-sideband",
 	  .data = &apple_regview_t8112_spmi_sb_hw },
+	{ .compatible = "apple,t8103-spmi-monitor",
+	  .data = &apple_regview_t6000_spmi_mon_hw },
 	{ .compatible = "apple,t6000-spmi-monitor",
 	  .data = &apple_regview_t6000_spmi_mon_hw },
 	{}

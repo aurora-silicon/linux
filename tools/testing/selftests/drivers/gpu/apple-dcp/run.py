@@ -123,6 +123,7 @@ def main():
         ('edid', 'provider-admission', edid.admission, ((),), ()),
         ('edid', 'ordered-rx', edid.rx_progress, ((),), ('-pthread',)),
         ('edid', 'hdmi-forum-edid', edid.hdmi_extensions, ((),), ()),
+        ('edid', 'missing-edid-hpd-retry', edid.missing_edid_hpd_retry, ((),), ()),
         ('rate', 'parser-policy', lambda r: rate.policy(r)['unit'], ((),), ()),
         ('rate', 'publication-hpd', rate.hotplug, ((),), ()),
         ('rate', 'panel-dimensions', rate.panel_dimensions, ((),), ()),
@@ -160,6 +161,7 @@ def main():
         ('lifecycle', 'vrr-rejection', lifecycle.vrr, ((),), ()),
         ('lifecycle', 'power-reply', lifecycle.power_reply, ((),), ()),
         ('lifecycle', 'dispatcher-scope', lifecycle.dispatcher, ((),), ()),
+        ('lifecycle', 'hdmi-converter-power', lifecycle.converter, ((),), ()),
     ]
     transaction_tests = transaction.controls(root) + accounting.controls(root)
     tests.extend(('lifecycle', name, lambda r, u=unit: u, cases, flags)

@@ -201,9 +201,25 @@
 	};
 };
 
+/* DisplayPort out through ATC2: dcpext0's route (crossbar index 0, typec-dptx-phys 2) */
 &dcpext0 {
+	apple,connector-type = "USB-C";
+	apple,dptx-die = <0>;
+	apple,typec-dptx-phys = <2>;
+	apple,typec-mux-indices = <0>;
+	phys = <&atc2_phy 6>;
+	phy-names = "typec0";
+	mux-controls = <&atc2_xbar 0>;
+	mux-control-names = "typec0";
+
 	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
 		route@0 {
+			reg = <0>;
+			mode-switch;
+
 			port {
 				dcpext0_typec: endpoint {
 					remote-endpoint = <&hpm2_dp>;

@@ -3,7 +3,7 @@
 """Execute the PMU RTC callbacks against a byte-addressed W1C regmap model.
 
 C bodies and match data are extracted from the driver. The hardware model has
-independent Baku, Abbey, Stowe, Sera (DT-rebased Stowe) and Maverick addresses. This checks arithmetic, alarm transactions,
+independent Baku, Abbey, Sera, Stowe and Maverick addresses. This checks arithmetic, alarm transactions,
 shared control preservation, stale events and I/O failures, not physical wake.
 """
 import argparse
@@ -30,6 +30,8 @@ MUTATIONS = {
                    '.offset_in_seconds = true,\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'abbey-limit': ('.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: macOS\'s own deep-sleep wakes use it. */\n\t.max_delay = U32_MAX,',
                     '.event_bit = BIT(1),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
+    'sera-limit': ('.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */\n\t.max_delay = U32_MAX,',
+                   '.event_bit = BIT(0),\n\t.monitor_bit = BIT(0),\n\t.max_delay = APPLE_PMU_RTC_MAX_DELAY,'),
     'set-no-round': ('(counter + BIT(APPLE_PMU_RTC_HZ_SHIFT - 1))', '(counter)'),
     'set-negative': ('if (offset < 0 || offset', 'if (offset'),
     'validate-no-carry': ('now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;',
@@ -40,6 +42,7 @@ MUTATIONS = {
                       'if (0) {'),
     'init-wall-sentinel': ('if (alarm_sec >= APPLE_PMU_RTC_WALL_SENTINEL_MIN &&\n\t\t\t    alarm_sec <= APPLE_PMU_RTC_WALL_SENTINEL_MAX)',
                            'if (0)'),
+    'due-without-smc': ('(APPLE_PMU_RTC_ENTRY_MS + smc_ms)', '(APPLE_PMU_RTC_ENTRY_MS + 0 * smc_ms)'),
 }
 
 PRELUDE = r'''
@@ -64,11 +67,14 @@ typedef uint64_t __le64;
 #define le32_to_cpu(x) (x)
 #define le64_to_cpu(x) (x)
 #define cpu_to_le64(x) (x)
+#define IS_ENABLED(x) 0
 #define IS_ERR(x) ((intptr_t)(x) < 0)
 #define PTR_ERR(x) ((int)(intptr_t)(x))
 #define kfree free
 #define guard(x) (void)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define MSEC_PER_SEC 1000
 #define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
 #define RTC_IRQF 0x80
@@ -87,19 +93,85 @@ struct regmap {
     unsigned ctrl, counter, compare, mask, event, bit, control_event;
     int ops, fail;
 };
-static int disabled, pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+static int enabled, disabled, synced, irq_depth, wake_irq_cleared;
+static int add_action_error, rtc_register_error;
+static bool rtc_registered;
+static char lifecycle_log[128];
+static size_t lifecycle_log_len;
+static void (*devres_fns[8])(void *);
+static void *devres_args[8];
+static int devres_count;
+static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 static bool firmware_suspend;
 static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
+static unsigned int smc_entry_ms;
+static unsigned int apple_sleep_smc_entry_ms(void) { return smc_entry_ms; }
 static inline __attribute__((unused)) s64 sign_extend64(u64 v, int bit) { return (s64)(v << (63 - bit)) >> (63 - bit); }
 static u64 get_unaligned_le64(const void *p) { u64 v; memcpy(&v, p, 8); return v; }
 static void mutex_lock(struct mutex *m) { (void)m; }
 static void mutex_unlock(struct mutex *m) { (void)m; }
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool device_may_wakeup(struct device *d) { return d->wake; }
+static void lifecycle_append(const char *s) {
+    lifecycle_log_len += (size_t)snprintf(lifecycle_log + lifecycle_log_len,
+                                          sizeof(lifecycle_log) - lifecycle_log_len,
+                                          "%s ", s);
+}
 static void pm_wakeup_dev_event(struct device *d, int n, bool hard) {
     assert(n == 0 && hard); d->wake_events++;
 }
-static void disable_irq_nosync(int irq) { assert(irq == 7); disabled++; }
+static void enable_irq(int irq) {
+    assert(irq == 7); enabled++; irq_depth++; lifecycle_append("irq_en");
+}
+static void disable_irq(int irq) {
+    assert(irq == 7); disabled++; irq_depth--; assert(irq_depth >= 0);
+    lifecycle_append("irq_dis");
+}
+static void disable_irq_nosync(int irq) {
+    assert(irq == 7); disabled++; irq_depth--; assert(irq_depth >= 0);
+    lifecycle_append("irq_dis_nosync");
+}
+static void synchronize_irq(int irq) {
+    assert(irq == 7); synced++; lifecycle_append("irq_sync");
+}
+static void dev_pm_clear_wake_irq(struct device *d) {
+    (void)d; wake_irq_cleared++;
+}
+static int device_init_wakeup(struct device *d, bool enable) {
+    d->wake = enable; return 0;
+}
+static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *arg) {
+    (void)d;
+    if (add_action_error) {
+        fn(arg);
+        return add_action_error;
+    }
+    assert(devres_count < 8);
+    devres_fns[devres_count] = fn;
+    devres_args[devres_count] = arg;
+    devres_count++;
+    return 0;
+}
+static void rtc_unregister_action(void *arg) {
+    (void)arg; rtc_registered = false; lifecycle_append("rtc_unreg");
+}
+static int devm_rtc_register_device(struct rtc_device *r) {
+    if (rtc_register_error)
+        return rtc_register_error;
+    assert(devres_count < 8);
+    devres_fns[devres_count] = rtc_unregister_action;
+    devres_args[devres_count] = r;
+    devres_count++;
+    rtc_registered = true;
+    lifecycle_append("rtc_reg");
+    return 0;
+}
+static void devres_unwind(void) {
+    while (devres_count > 0) {
+        devres_count--;
+        devres_fns[devres_count](devres_args[devres_count]);
+    }
+}
 static void rtc_update_irq(struct rtc_device *r, int n, int flags) {
     assert(n == 1 && flags == (RTC_IRQF | RTC_AF)); r->events++;
 }
@@ -189,15 +261,19 @@ static void reset(int v) {
     };
     static const struct apple_pmu_rtc_hw *hw[] = {
         [BAKU] = &apple_pmu_rtc_baku, [ABBEY] = &apple_pmu_rtc_abbey,
-        [STOWE] = &apple_pmu_rtc_stowe, [SERA] = &apple_pmu_rtc_stowe,
+        [STOWE] = &apple_pmu_rtc_stowe, [SERA] = &apple_pmu_rtc_sera,
         [MAVERICK] = &apple_pmu_rtc_maverick,
     };
     bool a = v != BAKU;
     variant = v; abbey = a; map = layout[v];
     offset = (struct nvmem_cell){0}; clock_model = (struct rtc_device){0};
-    rtc = (struct apple_pmu_rtc){.hw = hw[v], .base = v == SERA ? 0xd000 : hw[v]->base,
-        .map = &map, .offset = &offset, .clock = &clock_model};
-    dev = (struct device){.data = &rtc, .wake = true}; disabled = 0;
+    rtc = (struct apple_pmu_rtc){.hw = hw[v], .base = hw[v]->base,
+        .map = &map, .offset = &offset, .clock = &clock_model,
+        .interrupt = 7, .irq_enabled = true};
+    dev = (struct device){.data = &rtc, .wake = true};
+    enabled = 0; disabled = 0; synced = 0; irq_depth = 1; wake_irq_cleared = 0;
+    add_action_error = 0; rtc_register_error = 0; rtc_registered = false;
+    devres_count = 0; lifecycle_log_len = 0; lifecycle_log[0] = '\0';
     /* Keep an unrelated writable bit, and each variant's monitor bit. */
     map.bytes[map.ctrl] = a ? 0x81 : 0x80;
     if (v == MAVERICK) map.bytes[map.ctrl] = 0x03;
@@ -205,6 +281,7 @@ static void reset(int v) {
     set_offset(a ? 1000LL * 32768 + 16384 : 1000);
 }
 static u32 comparator(void) { u32 v; memcpy(&v, map.bytes + map.compare, 4); return v; }
+static void set_comparator(u32 v) { memcpy(map.bytes + map.compare, &v, 4); }
 static void run_variant(int v) {
     bool a = v != BAKU;
     struct rtc_time time;
@@ -258,7 +335,7 @@ static void run_variant(int v) {
     alarm.time.seconds = 1100;
     assert(apple_pmu_rtc_set_alarm(&dev, &alarm) == -ETIME);
     alarm.time.seconds = 4701;
-    if (v != BAKU && v != ABBEY) {
+    if (v != BAKU && v != ABBEY && v != SERA) {
         /*
          * With counter=100.75 s and offset=1000.5 s, read_time() reports 1101 s,
          * so 4701 s is exactly max_delay (3600 s) ahead and must succeed (and
@@ -289,7 +366,7 @@ static void run_variant(int v) {
         assert(!apple_pmu_rtc_alarm_enable(&dev, 0));
         set_counter((100ULL << 16) + 49152);
     } else {
-        /* Baku and Abbey: as far as the 32-bit comparator reaches outside the sentinel windows. */
+        /* Baku, Abbey and Sera: as far as the 32-bit comparator reaches outside the sentinel windows. */
         const s64 modern_off = 1773764409LL; /* 2026-03-17T15:00:09Z */
         const u32 below_wall_cmp = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
         assert(!apple_pmu_rtc_validate_alarm(&rtc, 3701, &ticks));
@@ -381,8 +458,8 @@ static void run_variant(int v) {
     assert(!apple_pmu_rtc_init_alarm(&rtc));
     assert(!(map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.event] & map.bit));
     assert(map.bytes[map.mask] & 1);
-    /* Valid > 3600 s alarms on Baku and Abbey are preserved across probe/reprobe. */
-    if (v == BAKU || v == ABBEY) {
+    /* Valid > 3600 s alarms on Baku, Abbey and Sera are preserved across probe/reprobe. */
+    if (v == BAKU || v == ABBEY || v == SERA) {
         struct rtc_wkalrm long_alarm = { .enabled = true };
         const s64 modern_off = 1773764409LL;
         u32 below_wall_sentinel = (u32)(APPLE_PMU_RTC_WALL_SENTINEL_MIN - 1000 - 1);
@@ -484,7 +561,7 @@ static void run_variant(int v) {
             map.bytes[map.event] |= map.bit;
             map.bytes[map.mask] = 0;
             memcpy(map.bytes + map.compare, &j700_cmp, 4);
-            if (v == BAKU || v == ABBEY) {
+            if (v == BAKU || v == ABBEY || v == SERA) {
                 offset.error = -EIO;
                 assert(apple_pmu_rtc_init_alarm(&rtc) == -EIO);
                 assert((map.bytes[map.ctrl] & 0x40) && !(map.bytes[map.mask] & 1));
@@ -577,8 +654,8 @@ static void run_variant(int v) {
             edge_alarm.time.seconds = 1000 + (s64)U32_MAX;
             assert(apple_pmu_rtc_set_alarm(&dev, &edge_alarm) == -ERANGE);
             assert(!(map.bytes[map.ctrl] & 0x40));
-            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey. */
-            if (v == BAKU || v == ABBEY) {
+            /* Same +3601 s delay from U32_MAX - 7202 lands below sentinel window on Baku/Abbey/Sera. */
+            if (v == BAKU || v == ABBEY || v == SERA) {
                 const s64 modern_off = 1773764409LL;
                 reset(v);
                 set_wall_offset(modern_off);
@@ -679,7 +756,15 @@ static void run_variant(int v) {
     /* A firmware-driven suspend programs the wake itself. */
     firmware_suspend = true;
     assert(!apple_pmu_rtc_prepare(&dev));
+    /* The commit loses an alarm that fires during the entry: the counter is at 100 s. */
+    set_comparator(101); map.bytes[map.mask] &= ~1; map.bytes[map.ctrl] |= 0x40;
+    assert(apple_pmu_rtc_suspend(&dev) == -EBUSY);
+    set_comparator(102); assert(!apple_pmu_rtc_suspend(&dev));
+    smc_entry_ms = 500; assert(apple_pmu_rtc_suspend(&dev) == -EBUSY);
+    set_comparator(103); assert(!apple_pmu_rtc_suspend(&dev));
+    smc_entry_ms = 0;
     firmware_suspend = false;
+    set_comparator(101); assert(!apple_pmu_rtc_suspend(&dev));
     /* Hibernation has no suspend target: a cold boot wakes it. */
     pm_suspend_target_state = PM_SUSPEND_ON;
     assert(!apple_pmu_rtc_prepare(&dev));
@@ -688,6 +773,75 @@ static void run_variant(int v) {
 int main(void) {
     run_variant(BAKU); run_variant(ABBEY); run_variant(STOWE); run_variant(SERA);
     run_variant(MAVERICK);
+    /* Verify DT apple,rtc-base override takes precedence over hw->base. */
+    {
+        struct rtc_time time;
+        reset(STOWE);
+        rtc.base = 0xd400;
+        map = (struct regmap){.ctrl = 0xd400, .counter = 0xd402, .compare = 0xd408,
+                              .mask = 0xd40e, .event = 0xd40c, .bit = 1};
+        set_counter(100ULL << 16);
+        assert(!apple_pmu_rtc_read_time(&dev, &time) && time.seconds == 1100);
+    }
+    /* Devres LIFO order, probe rollback before enable_irq, and single IRQ disable. */
+    {
+        /* 1. Normal activate and LIFO teardown: RTC unregisters before release. */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        map.bytes[map.ctrl] |= APPLE_PMU_RTC_ARM;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        assert(rtc_registered && rtc.irq_enabled && enabled == 1 && irq_depth == 1);
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg irq_en rtc_unreg irq_dis "));
+        assert(!rtc_registered && !rtc.irq_enabled && disabled == 1 && synced == 0);
+        assert(irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+        assert(!(map.bytes[map.ctrl] & APPLE_PMU_RTC_ARM));
+
+        /* 2. devm_add_action_or_reset failure: release must not call disable_irq(). */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        add_action_error = -ENOMEM;
+        assert(apple_pmu_rtc_activate(&dev, &rtc) == -ENOMEM);
+        assert(!rtc_registered && !rtc.irq_enabled && enabled == 0 && disabled == 0);
+        assert(synced == 1 && irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+
+        /* 3. devm_rtc_register_device failure: unwind release must not call disable_irq(). */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        rtc_register_error = -ENOMEM;
+        assert(apple_pmu_rtc_activate(&dev, &rtc) == -ENOMEM);
+        devres_unwind();
+        assert(!rtc_registered && !rtc.irq_enabled && enabled == 0 && disabled == 0);
+        assert(synced == 1 && irq_depth == 0 && wake_irq_cleared == 1 && !dev.wake);
+
+        /* 4. SPMI error in IRQ handler then LIFO release: exactly one disable. */
+        reset(SERA);
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        map.fail = 1;
+        assert(apple_pmu_rtc_interrupt(7, &dev) == IRQ_HANDLED);
+        assert(rtc.io_failed && !rtc.irq_enabled && disabled == 1 && irq_depth == 0);
+        map.fail = 0;
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg irq_en irq_dis_nosync rtc_unreg irq_sync "));
+        assert(disabled == 1 && synced == 1 && irq_depth == 0 && wake_irq_cleared == 1);
+
+        /* 5. No-IRQ variant: no IRQ ops, RTC still unregisters before release. */
+        reset(SERA);
+        rtc.interrupt = -ENXIO;
+        rtc.irq_enabled = false;
+        irq_depth = 0;
+        map.bytes[map.ctrl] |= APPLE_PMU_RTC_ARM;
+        assert(!apple_pmu_rtc_activate(&dev, &rtc));
+        devres_unwind();
+        assert(!strcmp(lifecycle_log, "rtc_reg rtc_unreg "));
+        assert(enabled == 0 && disabled == 0 && synced == 0 && wake_irq_cleared == 0);
+        assert(!dev.wake && !(map.bytes[map.ctrl] & APPLE_PMU_RTC_ARM));
+    }
     puts("PMU RTC: Baku, Abbey, Stowe, Sera and Maverick arithmetic, W1C transactions, Baku clock setting and fault injection passed");
     return 0;
 }
@@ -704,6 +858,8 @@ def main():
                   source.index('static const struct rtc_class_ops')]
     code += source[source.index('static int apple_pmu_rtc_prepare('):
                    source.index('static const struct dev_pm_ops')]
+    code += source[source.index('static void apple_pmu_rtc_irq_enable('):
+                   source.index('static u16 apple_pmu_rtc_span(')]
     if args.mutation:
         old, new = MUTATIONS[args.mutation]
         assert old in code, f'missing mutation site: {old}'

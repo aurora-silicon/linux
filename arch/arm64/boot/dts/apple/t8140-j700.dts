@@ -575,6 +575,7 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <2>;
 		vcc-supply = <&nor_flash_vcc>;
 
 		partitions {
@@ -670,6 +671,7 @@
 
 &sep {
 	status = "okay";
+	apple,firmware-gated-biometric-sensor;
 };
 
 /*
@@ -789,7 +791,12 @@
 	status = "okay";
 };
 
+/* The SMC PMU's event names (J700 ADT, smc-pmu event_name-bitN). */
 &smc {
+	apple,wake-reasons = <0 9 10 16 18 23 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "ipd_touch", "lid", "ipd_kbd", "charger",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 	status = "okay";
 };
 
@@ -1919,7 +1926,7 @@
 	apple,afe-reset-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
 
 	multi-touch {
-		compatible = "apple,j700-multitouch";
+		compatible = "apple,c1fe-multitouch", "apple,j700-multitouch";
 		firmware-name = "apple/tpmtfw-j700.bin";
 		apple,power-method = <2>;
 		apple,touch-states;
@@ -2238,7 +2245,11 @@
 	status = "okay";
 };
 
-/* Allocate scanout buffers in the window used by the inherited firmware. */
+/* PIODMA on DISPEXT0 SID16 maps buffers at their DCPEXT0 SID23 IOVAs. */
+&dispext0_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
 &dcpext0_dart {
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
 };

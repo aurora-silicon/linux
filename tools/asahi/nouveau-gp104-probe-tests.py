@@ -31,7 +31,6 @@ struct nouveau_drm {
 };
 struct pci_dev;
 struct pci_device_id;
-static struct { int driver_features; } driver_pci;
 static struct nouveau_drm card;
 static enum { OK, PCI, WORKQUEUE, CLIENT, TTM, BIOS, CREATE, DISPLAY } fail;
 static bool clock_pending, fan_pending, pci_disabled;
