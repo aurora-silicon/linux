@@ -670,13 +670,8 @@
 
 			smc_rtc: rtc {
 				compatible = "apple,smc-rtc";
-				nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_alarm>,
-					      <&rtc_alarm_mask>;
-				nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_alarm",
-						   "rtc_alarm_mask";
-				/* The PMU's alarm: its peripheral interrupt 2 on nub-spmi0 (edge, rising). */
-				interrupts-extended = <&nub_spmi0 0x02 0x01>;
-				wakeup-source;
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
 			};
 
 			gpio-low {
@@ -752,25 +747,23 @@
 				compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
 				reg = <0x0e 0x00>;
 
+				/* The alarm: the PMU's peripheral interrupt 2 */
+				pmu_rtc: rtc {
+					compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
+					interrupt-parent = <&nub_spmi0>;
+					interrupts = <0x02 0x01>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+					wakeup-source;
+				};
+
 				nvmem-layout {
 					compatible = "fixed-layout";
 					#address-cells = <0x01>;
 					#size-cells = <0x01>;
 
-					rtc_ctrl: rtc-ctrl@2000 {
-						reg = <0x2000 0x01>;
-					};
-
 					pm_setting: pm-setting@2001 {
 						reg = <0x2001 0x01>;
-					};
-
-					rtc_alarm: rtc-alarm@2008 {
-						reg = <0x2008 0x04>;
-					};
-
-					rtc_alarm_mask: rtc-alarm-mask@200e {
-						reg = <0x200e 0x01>;
 					};
 
 					rtc_offset: rtc-offset@2100 {
@@ -5633,6 +5626,8 @@
 	};
 
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		serial0 = &dockchannel;
 		ethernet0 = &ethernet0;
 		wifi0 = &n1_alpha;
