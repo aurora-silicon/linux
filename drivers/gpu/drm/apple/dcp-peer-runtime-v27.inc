@@ -181,8 +181,8 @@ static void dcp_peer_transition_end(struct apple_dcp *dcp)
 		dcp_fabric_peer_returned(dcp);
 }
 
-int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr,
-			 u32 clock_khz)
+static int dcp_peer_modeset_once_v27(struct apple_dcp *dcp, u32 timing, u32 color,
+				     u32 min_vrr, u32 clock_khz)
 {
 	struct apple_dcp *peer;
 	bool dedicated = dcp->hw.v27_peer_role == DCP_PEER_PRIMARY;
@@ -357,6 +357,7 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 			.output_hdr = dcp->output_hdr,
 			.active = true,
 		};
+		dcp->peer_failures = 0;
 		dev_info(dcp->dev, "paired DRM mode ready: timing=%u color=%u min_vrr=%#x\n",
 			 timing, color, min_vrr);
 	}
@@ -388,6 +389,17 @@ unpause:
 	device_unlock(dcp->dev);
 clear_transition:
 	dcp_peer_transition_end(dcp);
+	return ret;
+}
+
+int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr,
+			 u32 clock_khz)
+{
+	int ret = dcp_peer_modeset_once_v27(dcp, timing, color, min_vrr, clock_khz);
+
+	/* -EOPNOTSUPP: one engine is to drive it, which it can't at this clock. */
+	if (ret && dcp_peer_needs_pair_v27(dcp, clock_khz))
+		dcp_peer_mode_failed_v27(dcp);
 	return ret;
 }
 

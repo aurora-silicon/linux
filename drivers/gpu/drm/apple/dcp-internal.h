@@ -1003,6 +1003,14 @@ struct apple_dcp {
 	bool peer_taken;
 	u8 peer_refusals;
 	u8 peer_moves;
+	/*
+	 * The pair did not come up for this display: it is left with the modes
+	 * one engine drives until its next allocation, for good after a few.
+	 * @peer_dark: its CRTC has no picture, which is still to be reported.
+	 */
+	bool pair_failed;
+	bool peer_dark;
+	u8 peer_failures;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */

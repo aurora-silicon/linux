@@ -3571,6 +3571,11 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		 * own display with this CRTC.
 		 */
 		ret = dcp_release_crtc(crtc, &ctx);
+	} else if (crtc && crtc->state && crtc->state->active &&
+		   dcp_peer_mode_dropped_v27(dcp, dcp_crtc_phys_mode(crtc->state)->clock)) {
+		/* Its pair failed and the mode is withdrawn: user space sets another. */
+		connector->base.state->link_status = DRM_LINK_STATUS_BAD;
+		ret = 0;
 	} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {

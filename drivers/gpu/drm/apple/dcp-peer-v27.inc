@@ -46,7 +46,7 @@ static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *display
 		*engines = count;
 	/* A lent engine goes to the display that asked for it, no spare is kept. */
 	if (dcp->hw.v27_peer_role == DCP_PEER_SHARED)
-		return dcp->peer_recalled;
+		return dcp->peer_recalled || dcp->pair_failed;
 	/* The pair this driver sets up takes one engine more. */
 	return !dcp_fabric_merged_fits(present, 1, count);
 }
@@ -56,13 +56,22 @@ static void dcp_peer_lend_again_locked(struct apple_dcp *dcp);
 /* More than the display processors of any board with the limit. */
 #define DCP_PEER_LIMIT_DISPLAYS	8
 
+/* Have @con probed again; @bad: its CRTC needs another mode for a picture. */
+static void dcp_peer_report_v27(struct apple_connector *con, bool bad)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_report_v27, con, bad);
+	if (bad)
+		drm_connector_set_link_status_property(&con->base, DRM_MODE_LINK_STATUS_BAD);
+	dcp_queue_hotplug(con);
+}
+
 /*
  * An external display of @drm came or went: the platform limit may now give
  * another display its pair, or take it away. Have the connector of each
  * display whose limit changed probed again, so that its merged modes are
  * offered only while a pair fits (dcp_mode_valid()). A display that runs a
- * pair when the limit takes it away is also reported with a bad link, for the
- * compositor to set one of the modes it is left with.
+ * pair when the limit takes it away, or whose pair failed, is also reported
+ * with a bad link, for the compositor to set one of the modes it is left with.
  */
 void dcp_peer_limit_update_v27(struct drm_device *drm)
 {
@@ -84,13 +93,13 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 				continue;
 			dcp_peer_lend_again_locked(p);
 			limited = dcp_peer_limited_locked(p, &displays, &engines);
-			if (limited == p->peer_limited)
+			if (limited == p->peer_limited && !p->peer_dark)
 				continue;
 			p->peer_limited = limited;
 			/* Only a display with merged modes has a peer reserved. */
 			con = READ_ONCE(p->connector);
 			if (!con || !READ_ONCE(con->connected) ||
-			    (!p->peer_reserved && !p->peer_granted) ||
+			    (!p->peer_reserved && !p->peer_granted && !p->peer_dark) ||
 			    n == ARRAY_SIZE(probe))
 				continue;
 			dev_info(p->dev, "platform limit: %u external displays on %u engines: %s\n",
@@ -98,16 +107,52 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 				 "no pair, modes beyond one engine withdrawn" :
 				 "a pair fits, modes beyond one engine offered again");
 			probe[n] = con;
-			bad[n++] = limited && (p->peer_frames.active || p->peer_tiling.vftg);
+			bad[n++] = limited && (p->peer_frames.active || p->peer_tiling.vftg ||
+					       p->peer_dark);
+			p->peer_dark = false;
 		}
 	}
 	/* Outside dcp_peer_lock: atomic check takes it under the modeset locks. */
-	for (i = 0; i < n; i++) {
-		if (bad[i])
-			drm_connector_set_link_status_property(&probe[i]->base,
-							       DRM_MODE_LINK_STATUS_BAD);
-		dcp_queue_hotplug(probe[i]);
+	for (i = 0; i < n; i++)
+		dcp_peer_report_v27(probe[i], bad[i]);
+}
+
+/* A pair that fails this often in a row is not tried again. */
+#define DCP_PEER_FAILURES	3
+
+/*
+ * A mode set that needs the pair failed after its atomic check: the CRTC has
+ * no picture and user space was not told. Withdraw the modes that need the
+ * pair and have dcp_peer_limit_update_v27() report the display, from its
+ * hotplug work: this runs under the modeset locks.
+ */
+static void dcp_peer_mode_failed_v27(struct apple_dcp *dcp)
+{
+	struct apple_connector *con;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED)
+		return;
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (dcp->crashed || dcp->peer_unbinding)
+			return;
+		/* A second display took the peer meanwhile: not the pair's fault. */
+		if (!dcp->peer_recalled) {
+			dcp->pair_failed = true;
+			if (dcp->peer_failures < DCP_PEER_FAILURES)
+				dcp->peer_failures++;
+		}
+		dcp->peer_dark = true;
+		con = READ_ONCE(dcp->connector);
 	}
+	dev_warn(dcp->dev, "no pair for this mode, left with the modes one engine drives\n");
+	if (con)
+		dcp_queue_hotplug(con);
+}
+
+/* Whether the pair failed for the display, and @clock_khz needs it. */
+bool dcp_peer_mode_dropped_v27(struct apple_dcp *dcp, u32 clock_khz)
+{
+	return READ_ONCE(dcp->pair_failed) && dcp_peer_needs_pair_v27(dcp, clock_khz);
 }
 
 bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
@@ -605,6 +650,8 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 	}
 	dcp->peer_granted = false;
+	if (dcp->peer_failures < DCP_PEER_FAILURES)
+		dcp->pair_failed = false;
 	/* A new display takes whichever engine is free now. */
 	if (!dcp->peer_reserved)
 		dcp->peer_recalled = false;
