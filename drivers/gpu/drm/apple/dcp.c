@@ -3003,6 +3003,16 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 
 		if (ret)
 			return ret;
+		/*
+		 * Without the opaque-X property the overlay would make the
+		 * primary's X byte its alpha. Compositors try an overlay with
+		 * TEST_ONLY and compose when it is refused. Not so a cursor
+		 * plane, which such a pipe does not have for that reason
+		 * (apple_dcp_cursor_plane()).
+		 */
+		if (!iomfb_v27_opaque_x_offers_xrgb(dcp) &&
+		    apple_crtc_overlays_xrgb8888(crtc_state))
+			return -EINVAL;
 	}
 
 	/* DRM core only caps the blob size; the gamma update copies a full table. */

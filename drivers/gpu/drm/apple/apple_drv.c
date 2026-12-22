@@ -2840,7 +2840,8 @@ err_free:
  * (iomfb_v27_opaque_x_offers_xrgb()). Refusing cursor commits at atomic-check
  * time instead is not safe: compositors such as Hyprland/aquamarine keep
  * submitting the advertised cursor plane and freeze rather than falling back
- * to a software cursor.
+ * to a software cursor. Surface 1 is an overlay plane then, which compositors
+ * do test: dcp_crtc_atomic_check() refuses it over an XRGB primary only.
  */
 VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
 					     struct apple_dcp *dcp,
