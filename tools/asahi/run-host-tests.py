@@ -695,7 +695,9 @@ ASAHI_TESTS = {
                                    'hwrunning-after-arm', 'no-wd1-adopt',
                                    'no-t6050-wake-restore', 'wd1-hib-no-arm',
                                    'thaw-clobbers-backstop',
-                                   'no-deadline-wd1-adopt'), out()),
+                                   'no-deadline-wd1-adopt', 'deadline-sleep-keeps-wd1',
+                                   'deadline-sleep-full-stop',
+                                   'deadline-sleep-no-ping'), out()),
     # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
     'usb-bus-notify-order-tests.py': [(out(), PASS),
                                       (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
