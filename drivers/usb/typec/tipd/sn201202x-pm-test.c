@@ -778,6 +778,23 @@ static void sn201202x_sleep_mask_reset_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
 }
 
+/* One reset between the prepare and the mask is seen by the sleep's mask, which stays. */
+static void sn201202x_sleep_mask_entry_reset_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	/* Its default mask, and an event that the driver never enables */
+	t->mask = 0;
+	t->event = cpu_to_le64(BIT_ULL(63));
+	KUNIT_ASSERT_EQ(test, SN201202X_TEST_MASK & BIT_ULL(63), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_NE(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+}
+
 /* The mask is put back after a failed suspend, and after a wake that failed it is set up again. */
 static void sn201202x_sleep_mask_failure_test(struct kunit *test)
 {
@@ -2299,6 +2316,7 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_plug_test),
 	KUNIT_CASE(sn201202x_sleep_mask_liquid_test),
 	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),

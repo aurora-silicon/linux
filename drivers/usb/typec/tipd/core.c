@@ -2794,6 +2794,8 @@ EXPORT_SYMBOL_GPL(cd321x_sleep_mask);
  * The events latched meanwhile stay for the resume's revalidation. A mask that
  * is not the sleep's means that the controller was reset: it is left for the
  * setup check, which tells a reset by it, as is a controller that failed here.
+ * One that was reset before cd321x_sleep_mask() has the sleep's mask, but its
+ * setup is pending: that mask stays, for the same check to find.
  */
 void cd321x_sleep_unmask(struct tps6598x *tps, bool awake)
 {
@@ -2811,6 +2813,8 @@ void cd321x_sleep_unmask(struct tps6598x *tps, bool awake)
 		ret = -ENODEV;
 	if (!ret && !tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event))
 		dev_dbg(tps->dev, "sleep: events %#llx while asleep\n", event);
+	if (!ret && cd321x->pm.setup_pending)
+		return;
 	if (!ret)
 		ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_irq_mask(tps));
 	if (ret)
