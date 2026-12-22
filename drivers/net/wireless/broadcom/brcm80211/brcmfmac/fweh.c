@@ -754,12 +754,6 @@ brcmf_fweh_test_setup(struct kunit *test, uint num_codes, uint extra_slots)
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  brcmf_fweh_test_teardown,
-						  ctx),
-			0);
-
 	fweh_size = struct_size(ctx->fweh, evt_handler,
 				num_codes + extra_slots);
 	ctx->fweh = kunit_kzalloc(test, fweh_size, GFP_KERNEL);
@@ -774,6 +768,12 @@ brcmf_fweh_test_setup(struct kunit *test, uint num_codes, uint extra_slots)
 	INIT_WORK(&ctx->fweh->event_work, brcmf_fweh_test_noop_work);
 	spin_lock_init(&ctx->fweh->evt_q_lock);
 	INIT_LIST_HEAD(&ctx->fweh->event_q);
+	/* Last: it runs first, while the memory it drains is still there. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  brcmf_fweh_test_teardown,
+						  ctx),
+			0);
 
 	ctx->drvr.wiphy = &ctx->wiphy;
 	ctx->drvr.fweh = ctx->fweh;
