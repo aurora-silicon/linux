@@ -6112,6 +6112,83 @@ static void tb_test_xdomain_resume_removed(struct kunit *test)
 	destroy_workqueue(tb->wq);
 }
 
+/*
+ * The same with the driver's own functions and lifetime: the noirq resume
+ * removes the host, its resume callback runs, and tb_complete() unregisters
+ * it. The last reference must not go with the handshake's timer pending.
+ */
+static void tb_test_xdomain_resume_unregister(struct kunit *test)
+{
+	static const uuid_t uuid = UUID_INIT(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+	int (*resume)(struct device *dev) = tb_xdomain_type.pm->resume;
+	struct tb_xdomain *xd;
+	struct tb_switch *host;
+	struct tb *tb;
+	int ret;
+
+	if (!resume)
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	mutex_init(&tb->lock);
+	host = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	host->tb = tb;
+	/* A single lane, so that no lane has to be put back in hardware */
+	host->ports[1].dual_link_port = NULL;
+
+	ret = dev_set_name(&host->dev, "tb-test-xdomain-host");
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = device_add(&host->dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	host->dev.type = &tb_switch_type;
+
+	tb->wq = alloc_ordered_workqueue("tb-xdomain-unregister-test", WQ_FREEZABLE);
+	if (!tb->wq) {
+		KUNIT_FAIL(test, "no workqueue");
+		goto out_host;
+	}
+	xd = tb_xdomain_alloc(tb, &host->dev, 1, &uuid, &uuid);
+	if (!xd) {
+		KUNIT_FAIL(test, "no XDomain");
+		goto out_wq;
+	}
+	ret = device_add(&xd->dev);
+	if (ret) {
+		KUNIT_FAIL(test, "device_add: %d", ret);
+		mutex_lock(&tb->lock);
+		tb_xdomain_remove(xd);
+		mutex_unlock(&tb->lock);
+		goto out_wq;
+	}
+
+	/* A host that is still there: the handshake starts again */
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&xd->state_work));
+
+	mutex_lock(&tb->lock);
+	tb_xdomain_remove(xd);
+	mutex_unlock(&tb->lock);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&xd->state_work));
+
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+
+	/* Held here, so that a failure is reported and not a use after free */
+	get_device(&xd->dev);
+	tb_xdomain_unregister(xd);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&xd->state_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&xd->properties_changed_work));
+	cancel_delayed_work_sync(&xd->state_work);
+	put_device(&xd->dev);
+
+out_wq:
+	destroy_workqueue(tb->wq);
+out_host:
+	host->dev.type = NULL;
+	device_del(&host->dev);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -6149,6 +6226,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_noirq_suspend_resume_retained),
 	KUNIT_CASE(tb_test_noirq_xdomain_filter),
 	KUNIT_CASE(tb_test_xdomain_resume_removed),
+	KUNIT_CASE(tb_test_xdomain_resume_unregister),
 	KUNIT_CASE(tb_test_pci_host_teardown),
 	KUNIT_CASE(tb_test_pci_host_daisy_chain),
 	KUNIT_CASE(tb_test_usb3_host_daisy_chain),
