@@ -388,6 +388,9 @@ static void tas2770_failed_restore(struct kunit *test)
 	ctx->regs->write_err = -EIO;
 	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), -EIO);
 	ctx->regs->write_err = 0;
+	/* No new stream, and none that was open during the sleep. */
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.startup(NULL, ctx->dai), -EIO);
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.prepare(NULL, ctx->dai), -EIO);
 
 	tas2770->dac_powered = true;
 	tas2770->unmuted = true;
@@ -399,6 +402,16 @@ static void tas2770_failed_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PLAY_CFG_REG0], 0x02);
 	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PWR_CTRL] & TAS2770_PWR_CTRL_MASK,
 			TAS2770_PWR_CTRL_ACTIVE);
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.startup(NULL, ctx->dai), 0);
+	KUNIT_EXPECT_EQ(test, tas2770_dai_ops.prepare(NULL, ctx->dai), 0);
+
+	/* The write before a sleep fails: the resume restores the amp even so. */
+	ctx->regs->write_err = -EIO;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_suspend(ctx->component), -EIO);
+	ctx->regs->write_err = 0;
+	ctx->regs->val[TAS2770_PLAY_CFG_REG0] = 0x10;
+	KUNIT_EXPECT_EQ(test, tas2770_codec_resume(ctx->component), 0);
+	KUNIT_EXPECT_EQ(test, ctx->regs->val[TAS2770_PLAY_CFG_REG0], 0x02);
 }
 #endif
 
