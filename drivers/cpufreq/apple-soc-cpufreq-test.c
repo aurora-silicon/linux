@@ -3462,6 +3462,9 @@ static void cft_test_get_parked(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, policy);
 	prev_fast_switch = policy->fast_switch_enabled;
+	/* A governor's fast switch would end the park and write a request. */
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_stop_governor(policy);
 	policy->fast_switch_enabled = true;
 
 	cft_live_priv->expected_pstate = 10;
@@ -3475,6 +3478,8 @@ static void cft_test_get_parked(struct kunit *test)
 	}
 
 	policy->fast_switch_enabled = prev_fast_switch;
+	scoped_guard(cpufreq_policy_write, policy)
+		cpufreq_start_governor(policy);
 	cpufreq_cpu_put(policy);
 }
 
