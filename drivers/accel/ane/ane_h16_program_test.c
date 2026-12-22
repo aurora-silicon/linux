@@ -3420,6 +3420,92 @@ static void program_changed_code_moves_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/* The Mach-O segment command of @region in @hwx. */
+static u8 *hwx_segment(u8 *hwx, const struct ane_h16_hwx_region *region)
+{
+	u32 i, commands = get_unaligned_le32(hwx + 16);
+	u8 *c = hwx + 32;
+
+	for (i = 0; i < commands; i++, c += get_unaligned_le32(c + 4))
+		if (get_unaligned_le32(c) == 0x19 && get_unaligned_le64(c + 24) == region->vm &&
+		    get_unaligned_le64(c + 40) == region->file_offset)
+			return c;
+	return NULL;
+}
+
+/*
+ * One changed byte in a section, or weights that end where the last program
+ * had more: only that region gets new memory, the rest is reused.
+ */
+static void program_spare_exact_bytes_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 17);
+	struct ane_h16_hwx_snapshot *first, *longer, *shorter;
+	const struct ane_h16_hwx_region *r = NULL;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	struct ane_h16_program *p = NULL;
+	u8 *bytes, *generic, *segment;
+	unsigned int i, maps;
+	u64 fresh, end;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	mobilenet_sections(test, aux, aux_size);
+	first = mobilenet_snapshot(test);
+	longer = kunit_kzalloc(test, sizeof(*longer), GFP_KERNEL);
+	shorter = kunit_kzalloc(test, sizeof(*shorter), GFP_KERNEL);
+	generic = kunit_kmalloc(test, aux_size[ANE_H16_AUX_GENERIC], GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, first && longer && shorter && generic);
+	memcpy(generic, aux[ANE_H16_AUX_GENERIC], aux_size[ANE_H16_AUX_GENERIC]);
+
+	/* The same weights, with a last byte that only the longer program has. */
+	for (i = 0; i < first->info.region_count; i++)
+		if (first->info.regions[i].kind == ANE_H16_REGION_KERNEL)
+			r = &first->info.regions[i];
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	end = first->info.kernel.offset - r->file_offset + first->info.kernel.size;
+	KUNIT_ASSERT_LT(test, end, r->file_size);
+	bytes = kvmemdup(first->bytes, first->size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bytes);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, fw_kvfree, bytes), 0);
+	segment = hwx_segment(bytes, r);
+	KUNIT_ASSERT_NOT_NULL(test, segment);
+	bytes[r->file_offset + r->file_size - 1] = 0xff;
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(bytes, first->size, longer), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, longer), 0);
+	put_unaligned_le64(end, segment + 48);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(bytes, first->size, shorter), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, shorter), 0);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, longer, aux, aux_size, &p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+
+	/* An older version of the section is valid too. */
+	generic[4]--;
+	aux[ANE_H16_AUX_GENERIC] = generic;
+	maps = f->maps;
+	fresh = f->next_dva;
+	p = NULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, longer, aux, aux_size, &p), 0);
+	KUNIT_EXPECT_EQ(test, f->maps, maps + 1);
+	KUNIT_EXPECT_GE(test, p->aux[ANE_H16_AUX_GENERIC].dva, fresh);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+
+	maps = f->maps;
+	fresh = f->next_dva;
+	p = NULL;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, shorter, aux, aux_size, &p), 0);
+	KUNIT_EXPECT_EQ(test, f->maps, maps + 1);
+	for (i = 0; i < p->plan.count; i++)
+		if (p->plan.regions[i].kind == ANE_H16_REGION_KERNEL)
+			KUNIT_EXPECT_GE(test, p->regions[i].dva, fresh);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
 /* A program whose teardown failed keeps its memory and is never freed. */
 static void program_failed_close_keeps_test(struct kunit *test)
 {
@@ -6840,6 +6926,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_cycle_test),
 	KUNIT_CASE(program_h17_cycle_test),
 	KUNIT_CASE(program_changed_code_moves_test),
+	KUNIT_CASE(program_spare_exact_bytes_test),
 	KUNIT_CASE(program_failed_close_keeps_test),
 	KUNIT_CASE(program_busy_test),
 	KUNIT_CASE(program_cached_sync_test),
