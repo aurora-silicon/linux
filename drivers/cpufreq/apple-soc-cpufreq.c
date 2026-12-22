@@ -1423,7 +1423,11 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
  * so a parked cluster's timer runs only for an owed restore; if the last
  * transition has already settled in hardware with no follow-up switch pending,
  * the parking path verifies it inline and cancels the queued verify timer
- * (bailing out if its callback is already running or if another cluster CPU
+ * (even when the cluster is already at park_pstate, so an already-settled
+ * drop to the lowest state does not arm a wakeup, and before the
+ * APPLE_PARK_MIN_IDLE_NS gate when verify_timer itself is the calling CPU's
+ * earliest timer, refreshing the CPU's reprogrammed next timer afterwards;
+ * bailing out if its callback is already running or if another cluster CPU
  * already has a wakeup due by the timer's expiry, since cancelling a remote
  * hrtimer does not reprogram that CPU's clockevent) so a short burst after a
  * fast-switch write can park at once instead of waiting for the lazy verify
@@ -1475,6 +1479,12 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
 	readq(priv->reg_base + APPLE_DVFS_CMD);
 }
 
+static ktime_t apple_soc_cpufreq_next_hrtimer(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_soc_cpufreq_next_hrtimer);
+	return apple_cpuidle_next_hrtimer();
+}
+
 /*
  * Parks the cluster if it can, for the last CPU in, whose count made
  * priv->park_idle @idle. Called with priv->lock held.
@@ -1482,20 +1492,56 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
 static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 				       bool from_verify)
 {
-	ktime_t now, next = KTIME_MAX, other_next = KTIME_MAX;
+	ktime_t now, min_idle, next, self_next = KTIME_MAX, other_next = KTIME_MAX;
 	unsigned int cpu, self = smp_processor_id();
+	bool self_in_cluster = false;
+	bool verify_active;
 	u64 reg;
 
 	if (priv->parked || priv->park_failed || priv->transition_failed ||
 	    priv->waited || !priv->policy ||
 	    !READ_ONCE(priv->policy->fast_switch_enabled) ||
 	    priv->pending_pstate >= 0 ||
-	    priv->expected_pstate == priv->park_pstate ||
-	    !apple_soc_cpufreq_park_allowed(priv) ||
 	    (from_verify && hrtimer_is_queued(&priv->verify_timer)))
 		return;
 
+	verify_active = !from_verify && hrtimer_active(&priv->verify_timer);
+
+	/*
+	 * If cpufreq already targeted park_pstate, there is nothing to park,
+	 * but a settled lazy verify_timer would otherwise stay armed and wake
+	 * an idle CPU just to observe the accepted state. Verify it inline
+	 * and cancel the timer before returning.
+	 */
+	if (priv->expected_pstate == priv->park_pstate) {
+		ktime_t verify_expires;
+		int canceled;
+
+		if (!verify_active || priv->park_unreported ||
+		    priv->failure_unreported)
+			return;
+		reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+		if ((reg & APPLE_DVFS_CMD_BUSY) ||
+		    FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
+			return;
+		verify_expires = hrtimer_get_expires(&priv->verify_timer);
+		canceled = hrtimer_try_to_cancel(&priv->verify_timer);
+		if (canceled < 0)
+			return;
+		priv->verify_from_restore = false;
+		if (canceled > 0 && cpumask_test_cpu(self, &priv->park_cpus) &&
+		    ktime_compare(READ_ONCE(*per_cpu_ptr(priv->park_next, self)),
+				  verify_expires) == 0)
+			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+				   apple_soc_cpufreq_next_hrtimer());
+		return;
+	}
+
+	if (!apple_soc_cpufreq_park_allowed(priv))
+		return;
+
 	now = ktime_get();
+	min_idle = ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS);
 
 	/*
 	 * Each CPU wrote its next timer before its fully ordered count, which
@@ -1505,11 +1551,26 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 	for_each_cpu(cpu, &priv->park_cpus) {
 		ktime_t cpu_next = READ_ONCE(*per_cpu_ptr(priv->park_next, cpu));
 
-		next = min(next, cpu_next);
-		if (cpu != self)
+		if (cpu == self) {
+			self_next = cpu_next;
+			self_in_cluster = true;
+		} else {
 			other_next = min(other_next, cpu_next);
+		}
 	}
-	if (ktime_before(next, ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS)))
+
+	/*
+	 * Another cluster CPU waking within APPLE_PARK_MIN_IDLE_NS cannot be
+	 * extended by cancelling a local timer. If this CPU's next timer is
+	 * within APPLE_PARK_MIN_IDLE_NS and is not verify_timer itself, another
+	 * local timer will wake it too soon to park.
+	 */
+	if (ktime_before(other_next, min_idle))
+		return;
+	if (ktime_before(self_next, min_idle) &&
+	    (!verify_active || !self_in_cluster ||
+	     ktime_compare(self_next,
+			   hrtimer_get_expires(&priv->verify_timer)) != 0))
 		return;
 
 	/* The last request still running or refused: the verify timer's. */
@@ -1518,7 +1579,10 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 	    FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
 		return;
 
-	if (!from_verify && hrtimer_active(&priv->verify_timer)) {
+	if (verify_active) {
+		ktime_t verify_expires = hrtimer_get_expires(&priv->verify_timer);
+		int canceled;
+
 		/*
 		 * Keep the lazy verify timer as a minimum dwell after an unpark
 		 * restore so rapid IRQ/IPI/futex wakes every 100-300 us cannot
@@ -1540,8 +1604,7 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 		 * CPU), leave verify_timer queued rather than parking only to
 		 * be unparked by the stale clockevent wakeup.
 		 */
-		if (ktime_compare(other_next,
-				  hrtimer_get_expires(&priv->verify_timer)) <= 0)
+		if (ktime_compare(other_next, verify_expires) <= 0)
 			return;
 
 		/*
@@ -1556,21 +1619,29 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
 		 * until the next wake (same window as the old hrtimer_active
 		 * check).
 		 */
-		int ret = hrtimer_try_to_cancel(&priv->verify_timer);
-
-		if (ret < 0)
+		canceled = hrtimer_try_to_cancel(&priv->verify_timer);
+		if (canceled < 0)
 			return;
-		/*
-		 * The calling CPU's recorded park_next may have been the timer
-		 * just cancelled. Renew it to KTIME_MAX so a stale past expiry
-		 * does not block later parks when another cluster CPU wakes and
-		 * idles while this CPU stays asleep.
-		 */
-		if (ret > 0 && cpumask_test_cpu(self, &priv->park_cpus))
-			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
-				   KTIME_MAX);
 		priv->verify_from_restore = false;
+
+		/*
+		 * When verify_timer itself was this CPU's earliest timer,
+		 * cancelling it reprogrammed the local clockevent to the true
+		 * next timer. Refresh self_next and park_next so the
+		 * APPLE_PARK_MIN_IDLE_NS gate and later checks see the real
+		 * remaining idle duration.
+		 */
+		if (canceled > 0 && self_in_cluster &&
+		    ktime_compare(self_next, verify_expires) == 0) {
+			self_next = apple_soc_cpufreq_next_hrtimer();
+			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+				   self_next);
+		}
 	}
+
+	next = min(self_next, other_next);
+	if (ktime_before(next, min_idle))
+		return;
 
 	WRITE_ONCE(priv->parked, true);
 	/* Either a CPU waking now sees the flag, or this sees it wake. */
@@ -1661,11 +1732,15 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
 	WRITE_ONCE(priv->parked, false);
 	/*
 	 * Verify a written restore or report a refused park; skip the timer
-	 * when the cluster already holds the target state after a clean park.
+	 * (and cancel any stale busy-park retry timer) when the cluster
+	 * already holds the target state after a clean park.
 	 */
-	if ((restored || priv->park_unreported) &&
-	    !hrtimer_is_queued(&priv->verify_timer))
-		apple_soc_cpufreq_verify_later(priv);
+	if (restored || priv->park_unreported) {
+		if (!hrtimer_is_queued(&priv->verify_timer))
+			apple_soc_cpufreq_verify_later(priv);
+	} else if (hrtimer_is_queued(&priv->verify_timer)) {
+		hrtimer_try_to_cancel(&priv->verify_timer);
+	}
 	return 0;
 }
 

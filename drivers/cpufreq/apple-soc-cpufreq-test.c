@@ -3042,6 +3042,13 @@ static int cft_arm_verify_remote_cpu1(void *data)
 	return 0;
 }
 
+static ktime_t cft_next_hrtimer_stub_val;
+
+static ktime_t cft_stub_next_hrtimer(void)
+{
+	return cft_next_hrtimer_stub_val;
+}
+
 /*
  * Cancelling a remote hrtimer does not reprogram the remote CPU's clockevent.
  * When another cluster CPU already has a wakeup due at or before verify_timer's
@@ -3060,6 +3067,9 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	ktime_t expires;
 
 	cft_pin_cpu0(test);
+	cft_next_hrtimer_stub_val = KTIME_MAX;
+	kunit_activate_static_stub(test, apple_soc_cpufreq_next_hrtimer,
+				   cft_stub_next_hrtimer);
 
 	/*
 	 * 1. verify_timer queued on CPU 1 with CPU 1's park_next == verify
@@ -3185,6 +3195,172 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, active);
 	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
 	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+	cft_park_wake(ctx);
+}
+
+/*
+ * Cancelling verify_timer at park_pstate and before the APPLE_PARK_MIN_IDLE_NS
+ * gate:
+ * - When expected_pstate is already park_pstate and hardware has settled, idle
+ *   entry verifies inline and cancels verify_timer instead of leaving it armed
+ *   to wake an idle CPU. Busy or refused states still keep verify_timer armed.
+ * - When verify_timer itself is the calling CPU's earliest timer and expires
+ *   within APPLE_PARK_MIN_IDLE_NS, idle entry cancels it first and re-checks
+ *   APPLE_PARK_MIN_IDLE_NS against the reprogrammed next timer so verify_timer
+ *   does not self-sabotage parking.
+ * - If another local timer still expires within APPLE_PARK_MIN_IDLE_NS after
+ *   cancelling verify_timer, or if an earlier local timer beats verify_timer,
+ *   or if verify_from_restore dwell is active, the cluster does not park.
+ * - A no-op unpark into park_pstate cancels a stale busy-park retry timer.
+ */
+static void cft_test_park_verify_timer_cancel(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_park_setup(test);
+	struct apple_cpu_priv *priv = ctx->priv;
+	unsigned long flags;
+	unsigned int freq;
+	bool parked, active;
+	ktime_t expires, next_after;
+
+	cft_pin_cpu0(test);
+	kunit_activate_static_stub(test, apple_soc_cpufreq_next_hrtimer,
+				   cft_stub_next_hrtimer);
+
+	/* 1. Already at park_pstate (settled): cancel verify_timer on idle. */
+	local_irq_save(flags);
+	freq = apple_soc_cpufreq_lazy_request(ctx->policy, 0);
+	KUNIT_EXPECT_EQ(test, freq, 600000);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, priv->park_pstate);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	cft_next_hrtimer_stub_val = KTIME_MAX;
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	next_after = READ_ONCE(*per_cpu_ptr(priv->park_next, 0));
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_FALSE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->parks, 0);
+	KUNIT_EXPECT_EQ(test, ktime_compare(next_after, KTIME_MAX), 0);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	/* 2. At park_pstate but still BUSY: keep verify_timer queued. */
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	local_irq_save(flags);
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(500 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	active = hrtimer_is_queued(&priv->verify_timer);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_TRUE(test, active);
+	cft_set_cmd(ctx->regs, 1);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	/* 3. verify_timer < APPLE_PARK_MIN_IDLE_NS on self; next timer far -> park. */
+	ctx = cft_park_setup(test);
+	priv = ctx->priv;
+	local_irq_save(flags);
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(500 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	cft_next_hrtimer_stub_val = KTIME_MAX;
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	next_after = READ_ONCE(*per_cpu_ptr(priv->park_next, 0));
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+	KUNIT_EXPECT_EQ(test, ktime_compare(next_after, KTIME_MAX), 0);
+	cft_park_wake(ctx);
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	cft_park_wake(ctx);
+
+	/* 4. Another timer on self is still < 1 ms after cancel -> cancel, no park. */
+	local_irq_save(flags);
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(400 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	cft_next_hrtimer_stub_val = ktime_add_us(ktime_get(), 700);
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_FALSE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	/* 5. Restore dwell (< 1 ms after unpark) still blocks pre-gate cancel/park. */
+	local_irq_save(flags);
+	priv->verify_from_restore = true;
+	priv->unpark_time = ktime_get();
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(500 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	cft_next_hrtimer_stub_val = KTIME_MAX;
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_is_queued(&priv->verify_timer);
+	priv->verify_from_restore = false;
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_FALSE(test, parked);
+	KUNIT_EXPECT_TRUE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
+	cft_park_wake(ctx);
+	cft_park_wake(ctx);
+
+	/* 6. verify_timer >= APPLE_PARK_MIN_IDLE_NS on self still refreshes park_next. */
+	local_irq_save(flags);
+	hrtimer_start(&priv->verify_timer, ns_to_ktime(1400 * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	expires = hrtimer_get_expires(&priv->verify_timer);
+	cft_next_hrtimer_stub_val = KTIME_MAX;
+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	next_after = READ_ONCE(*per_cpu_ptr(priv->park_next, 0));
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->parks, 2);
+	KUNIT_EXPECT_EQ(test, ktime_compare(next_after, KTIME_MAX), 0);
+	cft_park_wake(ctx);
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	cft_park_wake(ctx);
+
+	/* 7. No-op unpark into park_pstate cancels a stale busy-park retry timer. */
+	ctx = cft_park_setup(test);
+	priv = ctx->priv;
+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+	local_irq_save(flags);
+	if (apple_soc_cpufreq_park_leave(priv))
+		apple_soc_cpufreq_park_restore(priv);
+	KUNIT_EXPECT_TRUE(test, priv->parked);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
+	cft_set_cmd(ctx->regs, 1);
+	freq = apple_soc_cpufreq_lazy_request(ctx->policy, 0);
+	parked = priv->parked;
+	active = hrtimer_active(&priv->verify_timer);
+	cft_thaw(ctx, flags);
+	KUNIT_EXPECT_EQ(test, freq, 600000);
+	KUNIT_EXPECT_FALSE(test, parked);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
 	cft_park_wake(ctx);
 }
 
@@ -4241,6 +4417,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_park_inline_verify),
 	KUNIT_CASE(cft_test_park_restore_dwell),
 	KUNIT_CASE(cft_test_park_inline_remote_timer),
+	KUNIT_CASE(cft_test_park_verify_timer_cancel),
 	KUNIT_CASE(cft_test_park_refused),
 	KUNIT_CASE(cft_test_park_busy),
 	KUNIT_CASE(cft_test_park_timeout),

@@ -44,6 +44,7 @@ DECLARE_STATIC_KEY_FALSE(apple_cpuidle_park_active);
 int apple_cpuidle_set_park_ops(const struct apple_cpuidle_park_ops *ops);
 void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_ops *ops);
 void apple_cpuidle_park_sync(const struct cpumask *cpus);
+ktime_t apple_cpuidle_next_hrtimer(void);
 void __apple_cpuidle_idle_exit(void);
 
 static inline void apple_cpuidle_idle_exit(void)
@@ -67,6 +68,11 @@ static inline void apple_cpuidle_clear_park_ops(const struct apple_cpuidle_park_
 
 static inline void apple_cpuidle_park_sync(const struct cpumask *cpus)
 {
+}
+
+static inline ktime_t apple_cpuidle_next_hrtimer(void)
+{
+	return 0;
 }
 
 static inline void apple_cpuidle_idle_exit(void)
