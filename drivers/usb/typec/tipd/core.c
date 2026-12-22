@@ -2338,25 +2338,29 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
-	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
-		ktime_t start = ktime_get();
+	if (pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		if (!device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+			dev_warn_once(tps->dev,
+				      "DT missing apple,sleep-ssps; skipping PD S3 power-state switch\n");
+		} else {
+			ktime_t start = ktime_get();
 
-		guard(mutex)(&tps->lock);
-		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
-		if (!ret)
-			cd321x->ssps_s3_sent = true;
-		/* Without the rules: the lines and their levels as they were */
-		if (!tipd_sleep_ssps_rules(tps) && ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
-		else if (!tipd_sleep_ssps_rules(tps))
-			dev_dbg(tps->dev, "system power state S3\n");
-		else if (ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
-				 ret, ktime_ms_delta(ktime_get(), start));
-		else
-			dev_info(tps->dev, "system power state S3 in %lld ms\n",
-				 ktime_ms_delta(ktime_get(), start));
+			guard(mutex)(&tps->lock);
+			ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+			if (!ret)
+				cd321x->ssps_s3_sent = true;
+			/* Without the rules: the lines and their levels as they were */
+			if (!tipd_sleep_ssps_rules(tps) && ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
+			else if (!tipd_sleep_ssps_rules(tps))
+				dev_dbg(tps->dev, "system power state S3\n");
+			else if (ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
+					 ret, ktime_ms_delta(ktime_get(), start));
+			else
+				dev_info(tps->dev, "system power state S3 in %lld ms\n",
+					 ktime_ms_delta(ktime_get(), start));
+		}
 	}
 	/*
 	 * A port controller that did not take S3 refuses the sleep. The one sleep entered after
@@ -2561,6 +2565,21 @@ static void cd321x_complete(struct tps6598x *tps)
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
+	/*
+	 * A port controller can come back from deep sleep or cold resume with
+	 * INT_MASK1 cleared while still answering SSPS S0. With INT_MASK1 zero
+	 * no plug or reset interrupt can ever fire, so check the mask on full
+	 * wakes and schedule setup recovery whenever it differs or cannot be
+	 * read.
+	 */
+	if (cd321x->pm.phase == CD321X_PM_PREPARED && tps->regmap &&
+	    !cd321x->pm.setup_pending && !pm_dark_wake()) {
+		u64 mask;
+
+		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+		    mask != cd321x_irq_mask(tps))
+			cd321x->pm.setup_pending = true;
+	}
 	cd321x->ssps_s3_sent = false;
 	/*
 	 * A link still down from an earlier sleep isn't cut again, so it stays pending. A dark
@@ -2705,6 +2724,103 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(cd321x_sleep_events);
+
+/*
+ * The events that wake the system: a cable came or went, and with liquid detection a
+ * measurement ended, whose result may ask for the port to be mitigated.
+ */
+static u64 cd321x_sleep_wake_events(const struct tps6598x *tps)
+{
+	return APPLE_CD_REG_INT_PLUG_EVENT |
+	       (tps->contaminant_ops ? SN201202X_INT_LDCM_UPDATE : 0);
+}
+
+/**
+ * cd321x_sleep_mask - Leave only cable and liquid detection events to wake the system
+ * @tps: The controller, awake, with its event interrupt armed as a wakeup
+ *
+ * The port goes on reporting status, power and data changes while the system
+ * enters sleep, and most of them follow from the entry itself: the display and
+ * the USB host behind the port stop. Any of them would abort the sleep. The
+ * events latched so far are acknowledged here; the resume reads the whole port
+ * state again, so none is lost. The result of a measurement that ended since the
+ * prepare is read and applied here, before the port sleeps with it.
+ *
+ * Return: true if a cable came or went since the prepare.
+ */
+bool cd321x_sleep_mask(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	bool moved;
+	u64 event = 0;
+	u32 status;
+	int ret;
+
+	guard(mutex)(&tps->lock);
+	tps->sleep_masked = true;
+	ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_sleep_wake_events(tps));
+	if (!ret)
+		ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
+	if (!ret && event)
+		ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	if (!ret && (event & APPLE_CD_REG_INT_PLUG_EVENT))
+		ret = tps6598x_read32(tps, TPS_REG_STATUS, &status);
+	if (ret) {
+		dev_warn(tps->dev, "events not masked for the sleep: %d\n", ret);
+		return false;
+	}
+	dev_dbg(tps->dev, "sleep: events %#llx acknowledged\n", event);
+	/* A controller that was reset is set up again on resume */
+	cd321x_check_setup(cd321x, event);
+	if ((event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
+		tps->contaminant_ops->refresh(tps);
+	if (!(event & APPLE_CD_REG_INT_PLUG_EVENT))
+		return false;
+	/* A wet port's plug counts as gone, as in cd321x_connect(), which @sleep_plug is from */
+	if (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)
+		status &= ~TPS_STATUS_PLUG_PRESENT;
+	moved = !(status & TPS_STATUS_PLUG_PRESENT) != !cd321x->sleep_plug;
+	/* Also for a cable swapped for another: the wake's read gets the debounce */
+	cd321x->sleep_plug = false;
+	return moved;
+}
+EXPORT_SYMBOL_GPL(cd321x_sleep_mask);
+
+/**
+ * cd321x_sleep_unmask - Report all events again after cd321x_sleep_mask()
+ * @tps: The controller
+ * @awake: Whether it can be read
+ *
+ * The events latched meanwhile stay for the resume's revalidation. A mask that
+ * is not the sleep's means that the controller was reset: it is left for the
+ * setup check, which tells a reset by it, as is a controller that failed here.
+ * One that was reset before cd321x_sleep_mask() has the sleep's mask, but its
+ * setup is pending: that mask stays, for the same check to find.
+ */
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u64 event = 0, mask;
+	int ret = -EIO;
+
+	guard(mutex)(&tps->lock);
+	if (!tps->sleep_masked)
+		return;
+	tps->sleep_masked = false;
+	if (awake)
+		ret = tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask);
+	if (!ret && mask != cd321x_sleep_wake_events(tps))
+		ret = -ENODEV;
+	if (!ret && !tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event))
+		dev_dbg(tps->dev, "sleep: events %#llx while asleep\n", event);
+	if (!ret && cd321x->pm.setup_pending)
+		return;
+	if (!ret)
+		ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_irq_mask(tps));
+	if (ret)
+		cd321x_setup_restart(&cd321x->pm);
+}
+EXPORT_SYMBOL_GPL(cd321x_sleep_unmask);
 
 /**
  * cd321x_wake_events - The first reads at the wake, as macOS makes them (J714s)
@@ -3245,6 +3361,7 @@ tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.ops = &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.contaminant_detection = !!tps->contaminant_ops;
+	typec_cap.no_mode_control = tps->data->no_mode_control;
 
 	switch (TPS_SYSCONF_PORTINFO(conf)) {
 	case TPS_PORTINFO_SINK_ACCESSORY:
@@ -5498,6 +5615,7 @@ static const struct tipd_data tipd_cd321x_data = {
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5581,6 +5699,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,

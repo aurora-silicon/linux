@@ -21,6 +21,7 @@ enum avd_frame_state {
 	AVD_FRAME_RESERVED,	/* 1: codec is filling it on the CPU */
 	AVD_FRAME_SUBMITTED,	/* 3: owned by firmware */
 	AVD_FRAME_DONE,		/* completion seen, waiting for in-order retire */
+	AVD_FRAME_PREPARING,	/* attaching CAPTURE dma_resv fence outside queue_mutex */
 };
 
 /* Codec says what must finish before this frame may be submitted. */

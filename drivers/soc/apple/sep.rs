@@ -1437,7 +1437,9 @@ impl SepData {
             xars::OOL_SIZE_XARS,
             (xars::OOL_SIZE_XARS, xars::OOL_SIZE_XARS),
         )?;
-        let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
+        // SAFETY: a failed probe drops the ring, and `remove()` drops or leaks it.
+        let dma_dev = unsafe { shmem::bound_static(dev) };
+        let dma_ring = dma::Coherent::<u8>::zeroed_slice(dma_dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
         let keystore_only = attach::requested();
         let keystore_user_bags = keystore_only && attach::user_bags_requested();
@@ -1861,7 +1863,7 @@ impl SepData {
                 self.dev.as_raw(),
                 phys,
                 size,
-                bindings::dma_data_direction_DMA_TO_DEVICE,
+                bindings::dma_data_direction::DMA_TO_DEVICE,
                 0,
             );
             if bindings::dma_mapping_error(self.dev.as_raw(), mapped) != 0 {
@@ -1910,7 +1912,7 @@ impl SepData {
                     self.dev.as_raw(),
                     mapped.iova,
                     mapped.size,
-                    bindings::dma_data_direction_DMA_TO_DEVICE,
+                    bindings::dma_data_direction::DMA_TO_DEVICE,
                     0,
                 );
             }
@@ -2056,6 +2058,13 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) || !self.registered.load(Relaxed) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sleep refused: the enclave session is no longer active\n"
+            );
+            return Err(ENODEV);
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
@@ -2730,8 +2739,11 @@ impl SepData {
             return Err(EINVAL);
         }
 
-        let inbound = dma::Coherent::<u8>::zeroed_slice(dev, allocated, GFP_KERNEL)?;
-        let outbound = dma::Coherent::<u8>::zeroed_slice(dev, allocated, GFP_KERNEL)?;
+        // SAFETY: a failed probe drops the buffers, and `remove()` drops or
+        // leaks them.
+        let dma_dev = unsafe { shmem::bound_static(dev) };
+        let inbound = dma::Coherent::<u8>::zeroed_slice(dma_dev, allocated, GFP_KERNEL)?;
+        let outbound = dma::Coherent::<u8>::zeroed_slice(dma_dev, allocated, GFP_KERNEL)?;
 
         // SAFETY: nothing is registered yet, so the SEP does not know these
         // buffers exist and cannot be touching them.

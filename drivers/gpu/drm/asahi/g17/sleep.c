@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
@@ -752,14 +753,17 @@ static int asahi_g17_m5_commit_stop(void *data)
 }
 
 static void __iomem *asahi_g17_map(struct device_node *np, const char *name, int index,
-				   u32 offset, u32 size)
+				   u64 offset, size_t size)
 {
 	struct resource res;
+	u64 end;
 
+	if (!size || check_add_overflow(offset, (u64)size, &end))
+		return NULL;
 	if (name)
 		index = of_property_match_string(np, "reg-names", name);
 	if (index < 0 || of_address_to_resource(np, index, &res) ||
-	    offset + size > resource_size(&res))
+	    end > resource_size(&res))
 		return NULL;
 
 	/* A posted write to a nonposted-mmio bus is not acknowledged as the bus requires. */
@@ -768,8 +772,8 @@ static void __iomem *asahi_g17_map(struct device_node *np, const char *name, int
 	return ioremap(res.start + offset, size);
 }
 
-static size_t asahi_g16_sram_restore_len;
 static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, size_t restore_len);
+static void asahi_g16_sram_discard(void);
 
 static DEFINE_MUTEX(asahi_g16_fabric_lock);
 static struct {
@@ -907,7 +911,7 @@ static void asahi_g17_commit_free(struct asahi_g17_commit *c)
 		       (c->saved & PS_AUTO_ENABLE), c->ps);
 	}
 	if (c->g16_sram_saved && !c->ran)
-		asahi_g16_sram_restore_len = 0;
+		asahi_g16_sram_discard();
 	if (c->request) {
 		if (c->request_owned)
 			apple_pmp_report_entry_commit_owned(c->request, false);
@@ -1267,35 +1271,111 @@ struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct app
  * The SRAM a G15S stop saves while its firmware still runs and its restart writes back before the
  * run bit, as macOS does (lane A, mac-gpustop-1): one buffer, the GPU being one device.
  */
-static u64 *asahi_g16_sram;
-static void __iomem *asahi_g16_sram_io;
-static size_t asahi_g16_sram_save_len;
+static DEFINE_MUTEX(asahi_g16_sram_lock);
+static struct {
+	struct device *dev;
+	u64 offset;
+	u64 *buf;
+	void __iomem *io;
+	size_t save_len;
+	size_t restore_len;
+} asahi_g16_sram;
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+static void __iomem *(*asahi_g16_sram_test_map_hook)(struct device *dev,
+						     u64 offset, size_t size);
+static void (*asahi_g16_sram_test_unmap_hook)(void __iomem *io);
+#endif
+
+static void __iomem *asahi_g16_sram_map(struct device *dev, u64 offset, size_t size)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	if (asahi_g16_sram_test_map_hook)
+		return asahi_g16_sram_test_map_hook(dev, offset, size);
+#endif
+	return asahi_g17_map(dev->of_node, "sgx", 0, offset, size);
+}
+
+static void asahi_g16_sram_unmap(void __iomem *io)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	if (asahi_g16_sram_test_unmap_hook) {
+		asahi_g16_sram_test_unmap_hook(io);
+		return;
+	}
+#endif
+	iounmap(io);
+}
+
+static void asahi_g16_sram_release(void *data)
+{
+	struct device *dev = data;
+
+	mutex_lock(&asahi_g16_sram_lock);
+	if (asahi_g16_sram.dev == dev) {
+		kvfree(asahi_g16_sram.buf);
+		if (asahi_g16_sram.io)
+			asahi_g16_sram_unmap(asahi_g16_sram.io);
+		memset(&asahi_g16_sram, 0, sizeof(asahi_g16_sram));
+	}
+	mutex_unlock(&asahi_g16_sram_lock);
+}
+
+static void asahi_g16_sram_discard(void)
+{
+	mutex_lock(&asahi_g16_sram_lock);
+	asahi_g16_sram.restore_len = 0;
+	mutex_unlock(&asahi_g16_sram_lock);
+}
 
 static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, size_t restore_len)
 {
 	size_t i;
+	int ret;
 
 	if (!save_len || restore_len > save_len || (save_len | restore_len | offset) & 7)
 		return -EINVAL;
-	if (!asahi_g16_sram) {
-		asahi_g16_sram = kvmalloc(save_len, GFP_KERNEL);
-		asahi_g16_sram_io = asahi_g17_map(dev->of_node, "sgx", 0, offset, save_len);
-		if (!asahi_g16_sram || !asahi_g16_sram_io) {
-			kvfree(asahi_g16_sram);
-			if (asahi_g16_sram_io)
-				iounmap(asahi_g16_sram_io);
-			asahi_g16_sram = NULL;
-			asahi_g16_sram_io = NULL;
+
+	mutex_lock(&asahi_g16_sram_lock);
+	if (asahi_g16_sram.dev && asahi_g16_sram.dev != dev) {
+		kvfree(asahi_g16_sram.buf);
+		if (asahi_g16_sram.io)
+			asahi_g16_sram_unmap(asahi_g16_sram.io);
+		memset(&asahi_g16_sram, 0, sizeof(asahi_g16_sram));
+	}
+	if (!asahi_g16_sram.buf) {
+		u64 *buf = kvmalloc(save_len, GFP_KERNEL);
+		void __iomem *io = asahi_g16_sram_map(dev, offset, save_len);
+
+		if (!buf || !io) {
+			kvfree(buf);
+			if (io)
+				asahi_g16_sram_unmap(io);
+			mutex_unlock(&asahi_g16_sram_lock);
 			return -ENOMEM;
 		}
-		asahi_g16_sram_save_len = save_len;
-	}
-	if (save_len != asahi_g16_sram_save_len)
+		ret = devm_add_action(dev, asahi_g16_sram_release, dev);
+		if (ret) {
+			kvfree(buf);
+			asahi_g16_sram_unmap(io);
+			mutex_unlock(&asahi_g16_sram_lock);
+			return ret;
+		}
+		asahi_g16_sram.dev = dev;
+		asahi_g16_sram.offset = offset;
+		asahi_g16_sram.buf = buf;
+		asahi_g16_sram.io = io;
+		asahi_g16_sram.save_len = save_len;
+	} else if (save_len != asahi_g16_sram.save_len ||
+		   offset != asahi_g16_sram.offset) {
+		mutex_unlock(&asahi_g16_sram_lock);
 		return -EINVAL;
+	}
 	/* In order, 64 bits at a time, as macOS reads it */
 	for (i = 0; i < save_len / 8; i++)
-		asahi_g16_sram[i] = readq(asahi_g16_sram_io + 8 * i);
-	asahi_g16_sram_restore_len = restore_len;
+		asahi_g16_sram.buf[i] = readq(asahi_g16_sram.io + 8 * i);
+	asahi_g16_sram.restore_len = restore_len;
+	mutex_unlock(&asahi_g16_sram_lock);
 	return 0;
 }
 
@@ -1304,11 +1384,15 @@ int asahi_g16_sram_restore(void)
 {
 	size_t i;
 
-	if (!asahi_g16_sram || !asahi_g16_sram_restore_len)
+	mutex_lock(&asahi_g16_sram_lock);
+	if (!asahi_g16_sram.buf || !asahi_g16_sram.io || !asahi_g16_sram.restore_len) {
+		mutex_unlock(&asahi_g16_sram_lock);
 		return -ENODATA;
-	for (i = 0; i < asahi_g16_sram_restore_len / 8; i++)
-		writeq(asahi_g16_sram[i], asahi_g16_sram_io + 8 * i);
-	asahi_g16_sram_restore_len = 0;
+	}
+	for (i = 0; i < asahi_g16_sram.restore_len / 8; i++)
+		writeq(asahi_g16_sram.buf[i], asahi_g16_sram.io + 8 * i);
+	asahi_g16_sram.restore_len = 0;
+	mutex_unlock(&asahi_g16_sram_lock);
 	return 0;
 }
 
@@ -1453,3 +1537,144 @@ int asahi_g16_register_pm_notify(struct device *dev,
 		return ret;
 	return devm_add_action_or_reset(dev, asahi_g16_pm_unregister, n);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+static struct device_node *asahi_g17_find_test_mmio_node(struct resource *res)
+{
+	struct device_node *np;
+
+	for_each_node_with_property(np, "reg") {
+		if (!of_address_to_resource(np, 0, res) &&
+		    (res->flags & IORESOURCE_MEM) &&
+		    resource_size(res) >= 0x100 &&
+		    resource_size(res) < (resource_size_t)SZ_1G)
+			return np;
+	}
+	return NULL;
+}
+
+static void asahi_g17_map_bounds_test(struct kunit *test)
+{
+	struct resource res = {};
+	struct device_node *np;
+	void __iomem *io;
+
+	np = asahi_g17_find_test_mmio_node(&res);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+
+	/* 32-bit offset + size wraparound (0xfffffffc + 4 == 0) must fail. */
+	io = asahi_g17_map(np, NULL, 0, 0xfffffffcULL, 4);
+	KUNIT_EXPECT_NULL(test, io);
+	if (io)
+		iounmap(io);
+
+	/* 64-bit offset above 4 GiB must not truncate to 0 and map base MMIO. */
+	io = asahi_g17_map(np, NULL, 0, BIT_ULL(32), 8);
+	KUNIT_EXPECT_NULL(test, io);
+	if (io)
+		iounmap(io);
+
+	/* Zero-length mapping must be rejected. */
+	io = asahi_g17_map(np, NULL, 0, 0, 0);
+	KUNIT_EXPECT_NULL(test, io);
+	if (io)
+		iounmap(io);
+
+	/* Range crossing the end of the resource must be rejected. */
+	io = asahi_g17_map(np, NULL, 0, resource_size(&res) - 4, 8);
+	KUNIT_EXPECT_NULL(test, io);
+	if (io)
+		iounmap(io);
+
+	of_node_put(np);
+}
+
+static u64 asahi_g16_sram_test_backing[8];
+static unsigned int asahi_g16_sram_test_maps;
+static unsigned int asahi_g16_sram_test_unmaps;
+
+static void __iomem *asahi_g16_sram_fake_map(struct device *dev,
+					     u64 offset, size_t size)
+{
+	if (size > sizeof(asahi_g16_sram_test_backing))
+		return NULL;
+	asahi_g16_sram_test_maps++;
+	return (__force void __iomem *)asahi_g16_sram_test_backing;
+}
+
+static void asahi_g16_sram_fake_unmap(void __iomem *io)
+{
+	asahi_g16_sram_test_unmaps++;
+}
+
+static void asahi_g16_sram_test_cleanup(void *data)
+{
+	asahi_g16_sram_test_map_hook = NULL;
+	asahi_g16_sram_test_unmap_hook = NULL;
+	asahi_g16_sram_test_maps = 0;
+	asahi_g16_sram_test_unmaps = 0;
+}
+
+static void asahi_g16_sram_lifecycle_test(struct kunit *test)
+{
+	struct device *dev1, *dev2;
+
+	memset(asahi_g16_sram_test_backing, 0, sizeof(asahi_g16_sram_test_backing));
+	asahi_g16_sram_test_backing[0] = 0x1122334455667788ULL;
+	asahi_g16_sram_test_backing[1] = 0x99aabbccddeeff00ULL;
+	asahi_g16_sram_test_maps = 0;
+	asahi_g16_sram_test_unmaps = 0;
+	asahi_g16_sram_test_map_hook = asahi_g16_sram_fake_map;
+	asahi_g16_sram_test_unmap_hook = asahi_g16_sram_fake_unmap;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  asahi_g16_sram_test_cleanup,
+						  NULL),
+			0);
+
+	dev1 = kunit_device_register(test, "asahi-g16-sram-1");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
+
+	KUNIT_ASSERT_EQ(test, asahi_g16_sram_save(dev1, 0x100, 16, 8), 0);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_test_maps, 1U);
+
+	/* Restore writes back only restore_len (8 bytes) and consumes state. */
+	memset(asahi_g16_sram_test_backing, 0, sizeof(asahi_g16_sram_test_backing));
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_restore(), 0);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_test_backing[0], 0x1122334455667788ULL);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_test_backing[1], 0ULL);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_restore(), -ENODATA);
+
+	/* Save again, then unbind dev1: buffer and MMIO mapping must be released. */
+	KUNIT_ASSERT_EQ(test, asahi_g16_sram_save(dev1, 0x100, 16, 8), 0);
+	kunit_device_unregister(test, dev1);
+
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_test_unmaps, 1U);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_restore(), -ENODATA);
+
+	/* Rebind dev2 with a different save_len must succeed cleanly. */
+	dev2 = kunit_device_register(test, "asahi-g16-sram-2");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev2);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_save(dev2, 0x200, 32, 16), 0);
+	/* Mismatched offset on the active device must be rejected. */
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_save(dev2, 0x300, 32, 16), -EINVAL);
+	kunit_device_unregister(test, dev2);
+	KUNIT_EXPECT_EQ(test, asahi_g16_sram_test_unmaps, 2U);
+}
+
+static struct kunit_case asahi_g17_sleep_test_cases[] = {
+	KUNIT_CASE(asahi_g17_map_bounds_test),
+	KUNIT_CASE(asahi_g16_sram_lifecycle_test),
+	{}
+};
+
+static struct kunit_suite asahi_g17_sleep_test_suite = {
+	.name = "asahi-g17-sleep",
+	.test_cases = asahi_g17_sleep_test_cases,
+};
+
+kunit_test_suite(asahi_g17_sleep_test_suite);
+#endif

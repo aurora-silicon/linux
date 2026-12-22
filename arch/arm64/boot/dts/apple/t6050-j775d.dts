@@ -667,7 +667,12 @@
 	};
 };
 
-#include "t6050-j775d-gpu.dtsi"
+#include "t6050-gpu.dtsi"
+
+/* The M5 Ultra's GPU is the G17D (J775DAP 27.0 ADT). */
+&sgx {
+	compatible = "apple,agx-g17d", "apple,agx-g17s";
+};
 
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
@@ -681,16 +686,6 @@
 
 &atc0_typec {
 	label = "USB-C Back-right";
-};
-
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
 &ps_atc3_cio {

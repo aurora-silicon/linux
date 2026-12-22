@@ -246,6 +246,7 @@ struct apple_dart_domain {
     struct iommu_domain domain;
     struct io_pgtable *pgtbl_ops;
     struct apple_dart_atomic_stream_map stream_maps[2];
+    u8 fw_mapped_ttbrs[2];
     void *dcp;
     u64 dma_offset;
     bool finalized;

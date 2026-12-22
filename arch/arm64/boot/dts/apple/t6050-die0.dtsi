@@ -114,6 +114,9 @@
 			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
+			apple,fan-guard-keys = "TCMb";
+			apple,fan-guard-millicelsius = <100000>;
+			apple,fan-guard-hysteresis-millicelsius = <10000>;
 			/*
 			 * SoC die limits from the ADT /arm-io/pmp0/iop-pmp0-nub
 			 * (live J714s, J716c, K114s, K116s ADTs): fast-die-ctrl-ts-avg-temp
@@ -1004,31 +1007,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
-	};
-};
-
-/*
- * DisplayPort out through ATC2: die 0's dcpext0 route (crossbar index 0, typec-dptx-phys 2).
- * The board links the route to its connector.
- */
-&dcpext0 {
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	apple,typec-dptx-phys = <2>;
-	apple,typec-mux-indices = <0>;
-	phys = <&atc2_phy 6>;
-	phy-names = "typec0";
-	mux-controls = <&atc2_xbar 0>;
-	mux-control-names = "typec0";
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-		};
 	};
 };
 

@@ -59,6 +59,7 @@ typedef unsigned long ulong;
 
 #define BRCMF_MAX_IFS 4
 #define BRCMF_FLOWRING_INVALID_ID 0xffffffffU
+#define BRCMF_FLOWRING_INVALID_TID 0xff
 #define BRCMF_H2D_TXFLOWRING_MAX_ITEM 512
 #define BRCMF_H2D_TXFLOWRING_ITEMSIZE 48
 #define BRCMF_H2D_MSGRING_CONTROL_SUBMIT 0
@@ -84,6 +85,7 @@ enum nl80211_iftype {
 #define BRCMF_E_PSK_SUP 7
 #define BRCMF_EVENT_MSG_LINK 0x01
 #define BRCMF_E_STATUS_SUCCESS 0
+#define BRCMF_E_STATUS_FWSUP_COMPLETED 6
 enum {
 	BRCMF_VIF_STATUS_READY = 0,
 	BRCMF_VIF_STATUS_CONNECTING = 1,
@@ -198,6 +200,7 @@ struct brcmf_msgbuf {
 	struct brcmf_commonring *commonrings[1];
 	struct brcmf_commonring *flowrings[4];
 	dma_addr_t flowring_dma_handle[4];
+	u16 max_flowrings;
 	void *flow;
 };
 
@@ -293,6 +296,11 @@ static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *c, const struct brcmf
 	return notify_nonetwork;
 }
 static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ap; }
+/* No case here has the firmware run the PSK handshake. */
+static bool brcmf_fwsup_runs_psk(const struct brcmf_cfg80211_profile *p) { (void)p; return false; }
+static bool brcmf_fwsup_roam_keyed(struct brcmf_cfg80211_profile *p) { (void)p; return false; }
+static void brcmf_fwsup_link_up(struct brcmf_cfg80211_profile *p, const u8 *bssid) { (void)p; (void)bssid; }
+#define cfg80211_port_authorized(ndev, addr, td, td_len, gfp) do { (void)(ndev); } while (0)
 static bool brcmf_is_ibssmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ibss; }
 static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) { (void)v; return false; }
 static s32 brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *c, struct net_device *d,
@@ -355,6 +363,10 @@ static void *dma_alloc_coherent(void *dev, size_t sz, dma_addr_t *h, int gfp)
 	*h = 0xbf688000ULL;
 	return (void *)0x1000;
 }
+static void dma_free_coherent(void *dev, size_t sz, void *buf, dma_addr_t h)
+{
+	(void)dev; (void)sz; (void)buf; (void)h;
+}
 static void brcmf_commonring_config(struct brcmf_commonring *r, u16 max, u16 sz, void *buf)
 {
 	(void)max; (void)sz;
@@ -409,6 +421,7 @@ static void reset_state(void)
 	wiphy.cfg = &cfg;
 	brcmf_cfg_to_ndev = &ndev[0];
 	msgbuf.drvr = &pub;
+	msgbuf.max_flowrings = 4;
 	msgbuf.commonrings[0] = &ctrl_ring;
 	for (int i = 0; i < 4; i++)
 		msgbuf.flowrings[i] = &flow_rings[i];

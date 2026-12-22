@@ -260,6 +260,19 @@ impl TpcGeometry {
     pub(crate) fn holds(&self, layout: &SksmTargetLayout, is_m5: bool) -> bool {
         layout.tpc <= self.tpc && (!is_m5 || layout.segment <= self.segment)
     }
+
+    /// Whether `self` strictly grows `current` without shrinking any active dimension.
+    /// Checking both `tpc` and `segment` when `has_gtp` is set keeps `self.geometry`
+    /// component-wise monotonic even if a caller ever passes a non-dominating plan.
+    pub(crate) const fn strictly_covers(&self, current: &Self, has_gtp: bool) -> bool {
+        if has_gtp {
+            self.tpc >= current.tpc
+                && self.segment >= current.segment
+                && (self.tpc > current.tpc || self.segment > current.segment)
+        } else {
+            self.tpc > current.tpc
+        }
+    }
 }
 
 /// M5 compute graphs' default pools, in the canonical range every M5 VM keeps from user binds
@@ -609,7 +622,14 @@ impl GrownObj {
         vm: &Vm,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, WHOLE)
+        let place = if fw.spec().is_hal400() {
+            Place::Whole {
+                align: crate::hal400::UMA_BLOCK_BYTES as u64,
+            }
+        } else {
+            WHOLE
+        };
+        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, place)
     }
 
     /// G17P: a compute or render pool grown for ray queries, at VA from the G17P pool window.
@@ -692,7 +712,7 @@ impl GrownObj {
         }
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
-            VaFrom::Pools => fw.alloc_pool_va(span)?,
+            VaFrom::Pools => fw.alloc_pool_va(span, align)?,
             VaFrom::Window => vm.alloc_window_va(span, align)?,
             VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
             VaFrom::G17pPools => g17p_va.ok_or(EINVAL)?,
@@ -1080,24 +1100,27 @@ impl SksmTargets {
         busy: Option<u32>,
         discard_out: &mut KVec<GrownObj>,
     ) {
+        kernel::warn_on!(busy.is_some() && alloc.retired_buf.capacity() < self.retired.len() + 2);
+        kernel::warn_on!(discard_out.capacity().saturating_sub(discard_out.len()) < 3);
+
         if busy.is_some() && alloc.retired_buf.capacity() >= self.retired.len() + 2 {
             let mut new_retired = core::mem::take(&mut alloc.retired_buf);
             for item in self.retired.drain_all() {
                 if let Err(PushError(item)) = new_retired.push_within_capacity(item) {
+                    kernel::warn_on!(true);
                     core::mem::forget(item.0);
                 }
             }
             self.retired = new_retired;
         }
         if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
-            let need_tpc = geometry.bytes(self.has_gtp) > self.geometry.bytes(self.has_gtp);
-            if need_tpc {
+            if geometry.strictly_covers(&self.geometry, self.has_gtp) {
                 if let Some(old) = self.tpc.replace(obj) {
                     self.retire_noalloc(old, busy, discard_out);
                 }
                 self.geometry = geometry;
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
         }
         if let (Some(stride), Some(obj)) = (alloc.stride, alloc.records.take()) {
@@ -1107,15 +1130,25 @@ impl SksmTargets {
                 }
                 self.stride = stride;
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
         }
         if let Some(obj) = alloc.meta.take() {
             if self.per_render_meta && self.meta.is_none() {
                 self.meta = Some(obj);
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
+        }
+    }
+
+    /// Push an unconsumed or retired `GrownObj` onto `discard_out` for off-lock `discard(vm)`.
+    /// If `discard_out` ever lacks capacity, WARN and leak instead of running `GrownObj`'s drop
+    /// while its GPU UAT PTEs are still mapped.
+    fn push_discard_or_forget(discard_out: &mut KVec<GrownObj>, obj: GrownObj) {
+        if let Err(PushError(obj)) = discard_out.push_within_capacity(obj) {
+            kernel::warn_on!(true);
+            core::mem::forget(obj);
         }
     }
 
@@ -1128,14 +1161,11 @@ impl SksmTargets {
         match busy {
             Some(st) => {
                 if let Err(PushError((obj, _))) = self.retired.push_within_capacity((old, st)) {
+                    kernel::warn_on!(true);
                     core::mem::forget(obj);
                 }
             }
-            None => {
-                if let Err(PushError(obj)) = discard_out.push_within_capacity(old) {
-                    core::mem::forget(obj);
-                }
-            }
+            None => Self::push_discard_or_forget(discard_out, old),
         }
     }
 
@@ -1171,12 +1201,15 @@ pub(crate) struct TakenTargets {
 }
 
 impl TakenTargets {
-    pub(crate) fn discard(self, vm: &Vm) {
-        let grown = Iterator::chain(self.records.into_iter(), self.tpc);
-        for obj in Iterator::chain(grown, self.meta) {
+    pub(crate) fn discard(mut self, vm: &Vm) {
+        self.discard_in_place(vm);
+    }
+
+    pub(crate) fn discard_in_place(&mut self, vm: &Vm) {
+        for obj in [self.records.take(), self.tpc.take(), self.meta.take()].into_iter().flatten() {
             obj.discard(vm);
         }
-        for (obj, _) in self.retired {
+        while let Some((obj, _)) = self.retired.pop() {
             obj.discard(vm);
         }
     }
@@ -1520,5 +1553,45 @@ pub(crate) mod tvb {
             assert_eq!(commit_action(48, 48), CommitAction::Install);
             assert_eq!(commit_action(40, 48), CommitAction::Stale);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_target_growth)]
+mod target_growth_tests {
+    use super::*;
+
+    #[test]
+    fn test_tpc_geometry_strictly_covers_no_shrink() {
+        let base = TpcGeometry {
+            tpc: 0x8_0000,
+            segment: 0x1_0000,
+        };
+        let wider_tpc = TpcGeometry {
+            tpc: 0x20_0000,
+            segment: 0x1_0000,
+        };
+        let wider_seg = TpcGeometry {
+            tpc: 0x8_0000,
+            segment: 0x2_0000,
+        };
+        let both = TpcGeometry {
+            tpc: 0x20_0000,
+            segment: 0x2_0000,
+        };
+
+        assert!(wider_tpc.strictly_covers(&base, true));
+        assert!(wider_seg.strictly_covers(&base, true));
+        assert!(!base.strictly_covers(&base, true));
+        // Total bytes of `wider_seg` exceed `wider_tpc`, but installing `wider_seg` over
+        // `wider_tpc` would shrink `tpc` from 2 MiB to 512 KiB.
+        assert!(wider_seg.bytes(true) > wider_tpc.bytes(true));
+        assert!(!wider_seg.strictly_covers(&wider_tpc, true));
+        assert!(!wider_tpc.strictly_covers(&wider_seg, true));
+        assert!(both.strictly_covers(&wider_tpc, true));
+        assert!(both.strictly_covers(&wider_seg, true));
+
+        // Without GTP (G17P), only `tpc` matters.
+        assert!(wider_tpc.strictly_covers(&base, false));
+        assert!(!wider_seg.strictly_covers(&base, false));
     }
 }

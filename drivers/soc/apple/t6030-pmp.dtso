@@ -4,17 +4,16 @@
  * it enables the internal display, on any T6030 board whose boot loader
  * passes that Mac's PMP values in /chosen/aurora,t6030-pmp.
  *
- * The layout is the J516S overlay's (t6030-j516s-pmp.dtso): the PMP, its
- * DART, its mailbox and its report, at the T6030's addresses and
- * interrupts, which are the same on every T6030 board. It carries none of
- * the per-Mac values. The gate copies those from /chosen/aurora,t6030-pmp
- * onto the PMP node: apple,board-id and apple,dram-vendor-id from the ADT
- * /chosen node, apple,dram-capacity and every apple,tunable-* value from
- * the ADT iop-pmp-nub node, including apple,tunable-uuid.
+ * The overlay defines the PMP, its DART, its mailbox and its report, at
+ * the T6030's addresses and interrupts, which are the same on every T6030
+ * board. It carries none of the per-Mac values. The gate copies those from
+ * /chosen/aurora,t6030-pmp onto the PMP node: apple,board-id and
+ * apple,dram-vendor-id from the ADT /chosen node, apple,dram-capacity and
+ * every apple,tunable-* value from the ADT iop-pmp-nub node, including
+ * apple,tunable-uuid.
  *
- * As in the J516S overlay, the PMP, its DART and its mailbox stay disabled
- * here; the PMP report driver starts the PMP when the display driver first
- * asks for it.
+ * The PMP, its DART and its mailbox stay disabled here; the PMP report
+ * driver starts the PMP when the display driver first asks for it.
  */
 
 /dts-v1/;
@@ -100,8 +99,8 @@
 				 * adds each to its engine's power domains (gate_t6030_engines),
 				 * so the engine's driver makes the request while it runs, and
 				 * withdraws it when it stops and before a sleep. Each reg is the
-				 * engine's soc-device record in the J516S ADT iop-pmp-nub
-				 * (apple,tunable-soc-device in t6030-j516s-pmp.dtso; record i is
+				 * engine's soc-device record in the T6030 ADT iop-pmp-nub
+				 * (apple,tunable-soc-device; record i is
 				 * device i + 1). Only ANE0 has the ACK flag (bit 1 of the record's
 				 * flags); the others are not acknowledged.
 				 *
