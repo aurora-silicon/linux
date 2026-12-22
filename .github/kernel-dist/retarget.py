@@ -67,7 +67,8 @@ def retarget(root, archive, commit, release, source=None):
             result = re.sub(r'(?m)^_auroraver=.*$', f'_auroraver={new[1].replace("-rc", "rc")}', result)
             result = re.sub(r'(?m)^_aurorarel=\d+$', f'_aurorarel={new[2]}', result)
         elif path.name == 'kernel-aurora.spec':
-            result = re.sub(r'(?m)^Release: aurora\d+\.', f'Release: aurora{new[2]}.', result)
+            result = re.sub(r'(?m)^Version: \S+$', f'Version: {new[1].replace("-", "~")}', result)
+            result = re.sub(r'(?m)^(Release: (?:\d+\.)?)aurora\d+\.', rf'\g<1>aurora{new[2]}.', result)
         if result != text:
             path.write_text(result)
             changed.append(str(path.relative_to(root)))
