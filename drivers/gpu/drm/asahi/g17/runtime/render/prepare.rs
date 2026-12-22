@@ -556,6 +556,7 @@ impl super::super::Backend {
                 resources.config.descriptor_flags,
                 self.shared.variant,
                 self.shared.m5_board,
+                self.shared.firmware_render_barriers,
             )
         })();
         let (mut built, error) = match built {
@@ -733,7 +734,9 @@ impl super::super::Backend {
             entry.preparing = None;
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
-            if firmware.queues.render.take_missed_event(slot) {
+            let missed = firmware.queues.render.take_missed_event(slot);
+            self.shared.clear_render_missed_event(slot);
+            if missed {
                 self.shared.queue_events();
             }
             firmware.render_grow_ready()
@@ -864,12 +867,15 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
+            super::note_returned_quarantine(entry.pair.as_deref());
             entry.clear_dependencies();
             entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();
-            if firmware.queues.render.take_missed_event(slot) {
+            let missed = firmware.queues.render.take_missed_event(slot);
+            self.shared.clear_render_missed_event(slot);
+            if missed {
                 self.shared.queue_events();
             }
             (result, firmware.render_grow_ready())
@@ -1100,7 +1106,9 @@ impl super::super::Backend {
         let mut state = self.shared.state.lock();
         let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
         firmware.queues.render.return_pair(slot, &mut returned)?;
-        if firmware.queues.render.take_missed_event(slot) {
+        let missed = firmware.queues.render.take_missed_event(slot);
+        self.shared.clear_render_missed_event(slot);
+        if missed {
             self.shared.queue_events();
         }
         if firmware.queues.render.entry(slot)?.closed {

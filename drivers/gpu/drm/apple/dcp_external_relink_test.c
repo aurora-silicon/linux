@@ -173,7 +173,7 @@ static void relink_test_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_co
 }
 
 static const struct drm_crtc_funcs relink_test_crtc_funcs = {
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
 };
@@ -409,6 +409,8 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	dcp_modes_init(dcp);
 	spin_lock_init(&dcp->metadata.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->mode_state.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
 	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, relink_test_noop);

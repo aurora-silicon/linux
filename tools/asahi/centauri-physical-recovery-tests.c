@@ -63,6 +63,9 @@ struct centauri_t6050_rewake {
  unsigned int slot, generation, work_generation, fault_gen, fault_count;
  unsigned long fault_at[3];
  bool active, rerun, force_recycle, fault_only, fault_gave_up, teardown_active, control_lease, beta_lease;
+	bool beta_fault, fault_beta;
+	unsigned int beta_unbinds;
+	int fault_work;
  int error;
  struct centauri_t6050_ipc *ipc;
  void *firmware, *descriptor, *arena, *data;
@@ -142,6 +145,7 @@ static bool pci_wait_for_pending_transaction(struct pci_dev *p)
 { return can_config(p) && !p->pending && !force_pending; }
 static int work_busy(int *p) { return *p; }
 static void cancel_delayed_work_sync(int *p) { *p = 0; boot_users = 0; }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 { assert(c->removing); wifi_users = 0; }
 static int pci_irq_vector(struct pci_dev *p, int n) { (void)p; return n; }
@@ -169,6 +173,7 @@ static void dma_free_coherent(struct device *d, size_t size, void *p, dma_addr_t
 static void centauri_t6050_release_ipc(struct centauri_t6050_ipc *p)
 { if (p && p->buffer) { dma_free_coherent(&p->function[0]->dev, 1, p->buffer, 0); p->buffer = NULL; } }
 static void centauri_t6050_detach_ipc(struct centauri_t6050_ipc *p) { (void)p; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
 static int model_beta_quiesce(void *p)
 {
  struct cen_bt *b = p;
@@ -179,6 +184,11 @@ static int model_beta_quiesce(void *p)
 }
 static int cen_quiesce(void *p) { return model_beta_quiesce(p); }
 static void centauri_t6050_owner_free(struct kref *r) { (void)r; assert(false); }
+static void kref_get(struct kref *r) { r->count++; }
+static bool mod_delayed_work(int wq, int *w, unsigned long d)
+{
+	return false;
+}
 static void kref_put(struct kref *r, void (*f)(struct kref *))
 { assert(r->count > 1); if (!--r->count) f(r); }
 static void apple_centauri_sleep_recovery_needed(struct pci_dev *p, int e)

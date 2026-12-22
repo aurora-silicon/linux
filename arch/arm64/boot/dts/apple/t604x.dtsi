@@ -369,6 +369,11 @@
 	 * seconds; the E values are the idle cluster plus a quarter of the
 	 * four-core increase, since one E core does not register below
 	 * 2352 MHz.
+	 *
+	 * clock-latency-ns on opp_e uses a uniform 56 us conservative bound
+	 * matching the T6041 P-cluster maximum (56,000 ns) and M3-family
+	 * E-cluster maxima (46-57 us), avoiding the driver's 4 ms timeout
+	 * fallback (6 ms schedutil rate_limit_us).
 	 */
 	opp_e: opp-table-e {
 		compatible = "operating-points-v2";
@@ -377,30 +382,37 @@
 		opp01 {
 			opp-hz = /bits/ 64 <1020000000>;
 			opp-level = <1>;
+			clock-latency-ns = <56000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <1404000000>;
 			opp-level = <2>;
+			clock-latency-ns = <56000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1788000000>;
 			opp-level = <3>;
+			clock-latency-ns = <56000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <2112000000>;
 			opp-level = <4>;
+			clock-latency-ns = <56000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2352000000>;
 			opp-level = <5>;
+			clock-latency-ns = <56000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2532000000>;
 			opp-level = <6>;
+			clock-latency-ns = <56000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2592000000>;
 			opp-level = <7>;
+			clock-latency-ns = <56000>;
 		};
 	};
 
@@ -753,6 +765,7 @@
 
 	sep: sep@406600000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x4 0x06600000 0x0 0x88000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -1426,7 +1439,7 @@
 		status = "disabled";
 
 		mtp_hid: input@0 {
-			compatible = "apple,t6041-dockchannel-hid", "apple,dockchannel-hid";
+			compatible = "apple,dockchannel-hid";
 			reg = <0x0000 0x1000>,
 			      <0x4000 0x1000>,
 			      <0x8000 0x1000>,
@@ -1680,6 +1693,7 @@
 		resets = <&atcphy0>;
 		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1764,6 +1778,7 @@
 		resets = <&atcphy1>;
 		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1848,6 +1863,7 @@
 		resets = <&atcphy2>;
 		phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 

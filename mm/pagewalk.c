@@ -145,6 +145,8 @@ again:
 		 * This implies that each ->pmd_entry() handler
 		 * needs to know about pmd_trans_huge() pmds
 		 */
+		if (walk->vma && !ops->handles_subpage_pmd)
+			split_subpage_pmd(walk->vma, pmd, addr);
 		if (ops->pmd_entry)
 			err = ops->pmd_entry(pmd, addr, next, walk);
 		if (err)
@@ -410,7 +412,7 @@ static int __walk_page_range(unsigned long start, unsigned long end,
 	int err = 0;
 	struct vm_area_struct *vma = walk->vma;
 	const struct mm_walk_ops *ops = walk->ops;
-	bool is_hugetlb = is_vm_hugetlb_page(vma);
+	bool is_hugetlb = vma_is_hugetlb(vma);
 
 	/* We do not support hugetlb PTE installation. */
 	if (ops->install_pte && is_hugetlb)
@@ -446,7 +448,6 @@ static inline void process_mm_walk_lock(struct mm_struct *mm,
 static inline void process_vma_walk_lock(struct vm_area_struct *vma,
 					 enum page_walk_lock walk_lock)
 {
-#ifdef CONFIG_PER_VMA_LOCK
 	switch (walk_lock) {
 	case PGWALK_WRLOCK:
 		vma_start_write(vma);
@@ -461,7 +462,6 @@ static inline void process_vma_walk_lock(struct vm_area_struct *vma,
 		/* PGWALK_RDLOCK is handled by process_mm_walk_lock */
 		break;
 	}
-#endif
 }
 
 /*
@@ -989,6 +989,10 @@ pmd_table:
 	VM_WARN_ON_ONCE(!pud_present(pud) || pud_leaf(pud));
 	pmdp = pmd_offset_mm(vma->vm_mm, pudp, addr);
 	pmd = pmdp_get_lockless(pmdp);
+	if (subpage_pmd_mm(vma->vm_mm) && pmd_trans_huge(pmd)) {
+		split_subpage_pmd(vma, pmdp, addr);
+		goto pmd_table;
+	}
 	if (pmd_none(pmd))
 		goto not_found;
 	if (IS_ENABLED(CONFIG_PGTABLE_HAS_HUGE_LEAVES) &&

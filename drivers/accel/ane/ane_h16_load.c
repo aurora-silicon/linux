@@ -82,10 +82,13 @@ int ane_h16_load_resources_build(const struct ane_h16_hwx *hwx,
 		return -EINVAL;
 	for (i = 0; i < mapping_count; i++) {
 		const struct ane_h16_load_mapping *m = &mappings[i];
+		bool is_surface = plan->regions[i].kind == ANE_H16_REGION_SURFACE;
 		u64 end;
 
 		if (!m->dva || !IS_ALIGNED(m->dva, SZ_16K) ||
-		    m->size != plan->allocation[i] ||
+		    !IS_ALIGNED(m->size, SZ_16K) ||
+		    (is_surface ? m->size < plan->allocation[i] :
+				  m->size != plan->allocation[i]) ||
 		    m->permissions != plan->regions[i].permissions ||
 		    check_add_overflow(m->dva, m->size, &end) ||
 		    (m->dva < 0x1000036c000ULL && end > 0x10000000000ULL))

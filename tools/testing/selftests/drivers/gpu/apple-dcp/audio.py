@@ -16,7 +16,9 @@ def reply_bounds(root):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint16_t u16;
+typedef uint64_t u64;
 typedef uint64_t __le64;
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define READ_ONCE(x) (x)
 #undef static_assert
@@ -66,6 +68,7 @@ static int afk_service_call(struct apple_epic_service *srv,u16 group,u32 cmd,
 }
 '''
     return prefix + block(source, 'static int av_audiosrv_call(') + '\n' + block(
+        source, 'static int av_osobject_transport_call(') + '\n' + block(
         source, 'static int\ndcp_audiosrv_osobject_call(') + r'''
 int main(void)
 {
@@ -140,7 +143,7 @@ typedef uint64_t u64;
 static unsigned errs, armed;
 #define dev_err(d, ...) ((void)(d), errs++)
 #define AV_AUDIOSRV_REPLACE_MS 1000
-static int system_wq;
+static int system_dfl_wq;
 static unsigned long msecs_to_jiffies(unsigned m) {return m;}
 struct work_struct {bool pending;};
 #define to_delayed_work(w) (w)
@@ -158,9 +161,13 @@ static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
     for (bool once = true; once; once = false) \
         for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l); \
              once; once = false)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+typedef struct {int unused;} wait_queue_head_t;
+static void wake_up_all(wait_queue_head_t *q) {(void)q;}
 struct apple_epic_service {bool torndown; unsigned pins; u32 channel;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
+    wait_queue_head_t gen_wq;
     struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
@@ -215,7 +222,10 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
     return call_ret;
 }
 '''
-    return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
+    classic = ''
+    if 'static int av_audiosrv_classic_call(' in source:
+        classic = block(source, 'static int av_audiosrv_classic_call(') + '\n'
+    return prefix + classic + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
         source, 'static bool av_native_sink_present(') + '\n' + block(
         source, 'void av_service_connect(') + '\n' + block(
         source, 'static void __av_service_disconnect(') + '\n' + block(
@@ -376,7 +386,10 @@ def held_close(root):
         'struct apple_epic_service *afk_service_pin', 'void afk_service_disable',
         'void afk_service_retire_channel', 'void afk_service_abort_waiters_locked',
         'void afk_service_abort_waiters', 'bool afk_service_supersede', 'bool afk_service_held'))
-    owner = '\n'.join(block(av, signature) for signature in (
+    classic = ''
+    if 'static int av_audiosrv_classic_call(' in av:
+        classic = block(av, 'static int av_audiosrv_classic_call(') + '\n'
+    owner = classic + '\n'.join(block(av, signature) for signature in (
         'static bool av_audiosrv_held(', 'static void av_audiosrv_init(',
         'static bool av_audiosrv_published(', 'static void __av_service_disconnect(',
         'void av_service_disconnect(', 'void av_service_unplug(',
@@ -395,6 +408,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
 #define IS_ENABLED(x) 0
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define MAX_PENDING_CMDS 16
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -695,3 +709,55 @@ int main(void)
 }
 '''
     return prefix
+
+
+def hdmi_audio_rates(root):
+    """Check the firmware's signed 64-bit StreamSampleRate against ALSA."""
+    import rate
+
+    source = (root / 'drivers/gpu/drm/apple/parser.c').read_text()
+    header = (root / 'drivers/gpu/drm/apple/parser.h').read_text()
+    native = (root / 'sound/core/pcm_native.c').read_text()
+    misc = (root / 'sound/core/pcm_misc.c').read_text()
+    fixture = rate.parser_fixture(root)
+    unit = fixture['prefix'].split('struct drm_display_mode {', 1)[0] + r"""
+#define SNDRV_PCM_RATE_KNOT (1U << 31)
+struct snd_pcm_hw_constraint_list { unsigned int count; const unsigned int *list; };
+"""
+    unit += block(native, 'static const unsigned int rates[] =') + ';\n'
+    unit += block(native, 'const struct snd_pcm_hw_constraint_list snd_pcm_known_rates =') + ';\n'
+    unit += block(misc, 'unsigned int snd_pcm_rate_to_rate_bit(') + '\n'
+    unit += block(header, 'struct dcp_parse_ctx {') + ';\n'
+    unit += source[source.index('enum dcp_parse_type {'):source.index('static const void *parse_bytes')]
+    for marker in ('static const void *parse_bytes(', 'static const struct dcp_parse_tag *parse_tag(',
+                   'static const struct dcp_parse_tag *parse_tag_of_type(', 'static int parse_int_bound(',
+                   'static int parse_int(', 'static int parse_sample_rate_bit('):
+        unit += block(source, marker) + '\n'
+    return unit + r"""
+int main(void)
+{
+    const s64 hdmi[] = { 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+    const s64 offsets[] = { 0, 1LL << 32, -(1LL << 32) };
+    u32 wire[3] = { (4U << 24) | 8 };
+    unsigned int bit;
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(hdmi); i++) {
+        for (unsigned int j = 0; j < ARRAY_SIZE(offsets); j++) {
+            struct dcp_parse_ctx ctx = { .blob = wire, .len = sizeof(wire) };
+            s64 rate = hdmi[i] + offsets[j];
+            memcpy(wire + 1, &rate, sizeof(rate));
+            bit = ~0U;
+            assert(!parse_sample_rate_bit(&ctx, &bit) && ctx.pos == sizeof(wire));
+            assert(bit == (j ? 0 : snd_pcm_rate_to_rate_bit(hdmi[i])));
+        }
+    }
+    struct dcp_parse_ctx ctx = { .blob = wire, .len = sizeof(wire) };
+    s64 unknown = 12345;
+    memcpy(wire + 1, &unknown, sizeof(unknown));
+    assert(!parse_sample_rate_bit(&ctx, &bit) && !bit);
+    ctx.pos = 0;
+    ctx.len--;
+    assert(parse_sample_rate_bit(&ctx, &bit) == -EINVAL);
+    return 0;
+}
+"""

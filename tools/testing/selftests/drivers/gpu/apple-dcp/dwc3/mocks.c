@@ -30,7 +30,7 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
+	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, pipe_dirty, ss_tunables,
 		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;
@@ -260,28 +260,6 @@ static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 {
 	assert(!p->hw->dp_t8122);
 	return 0;
-}
-
-static bool of_machine_is_compatible(const char *name)
-{
-	return !strcmp(name, "apple,t8140");
-}
-/* As in <linux/soc/apple/t8132.h>. */
-static inline bool apple_t8132_air(void)
-{
-	return of_machine_is_compatible("apple,j713") ||
-	       of_machine_is_compatible("apple,j715");
-}
-static inline bool apple_t8132_pro_mini_imac(void)
-{
-	return of_machine_is_compatible("apple,j604") ||
-	       of_machine_is_compatible("apple,j623") ||
-	       of_machine_is_compatible("apple,j624") ||
-	       of_machine_is_compatible("apple,j773g");
-}
-static inline bool apple_t8132_usb_host_first(void)
-{
-	return apple_t8132_air() || apple_t8132_pro_mini_imac();
 }
 
 #define READ_ONCE(x) (x)

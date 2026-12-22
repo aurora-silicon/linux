@@ -1906,6 +1906,38 @@ static void pmgr_ps_power_off_auto_two_step_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
 	KUNIT_ASSERT_EQ(test, r->nwrites, 1U);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[0]), APPLE_PMGR_PS_PWRGATE);
+
+	/* Stage-1 write failure must abort before lowering target. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"auto_write_fail", &r);
+	r->auto_gated = true;
+	r->write_error = true;
+	ps->auto_pm_opt_in = true;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -EIO);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	/* Stage-1 poll timeout must abort before writing the lower target. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
+					APPLE_PMGR_AUTO_ENABLE |
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
+					"auto_poll_fail", &r);
+	r->auto_gated = true;
+	r->stuck = true;
+	ps->auto_pm_opt_in = true;
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), -ETIMEDOUT);
+	/* Stage 1 clears AUTO_ENABLE and power-off rollback writes ACTIVE; never PWRGATE. */
+	KUNIT_ASSERT_EQ(test, r->nwrites, 2U);
+	for (unsigned int i = 0; i < r->nwrites; i++)
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->writes[i]),
+				APPLE_PMGR_PS_ACTIVE);
 }
 
 /*

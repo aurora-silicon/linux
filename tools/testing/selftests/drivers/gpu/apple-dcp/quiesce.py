@@ -58,7 +58,7 @@ struct typec_mux { struct typec_mux_context *context; struct typec_mux_state tra
 struct connector { bool connected; };
 struct apple_dcp { int external_lock,external_error; bool external_cable,external_stopped; struct { bool connected; } dptxport[1]; void *hdmi_hpd; bool active; bool external,typec_cable_connected; void *dev; struct connector *typec_connector; bool ext_backlight; };
 struct apple_dcp_typec_route;
-struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted;
+struct apple_dcp_typec_port { int link; void *connector_np; struct apple_dcp_typec_route *owner,*target,*secondary_target,*preferred_route; void *applied_alt; unsigned long applied_mode; unsigned applied_status,applied_conf; bool applied_valid,safe_pending,safe_finish_ready,dp_wanted,dp_hpd,hpd,busy_noted,drm_wait_noted;
     /* Held for a J714s firmware 27 sleep (dcp_fabric_sleep_release()): never here. */
     bool sleep_held,sleep_withdrawn; };
 struct apple_dcp_typec_route { struct apple_dcp_typec_port *port; struct apple_dcp *dcp; void *xbar; bool deactivate_xbar_done; int deactivate_error; bool selected,tunnel; };
@@ -116,6 +116,7 @@ static void typec_unregister_partner(void *p) { (void)p;event('P'); }
 /* These fixtures never enter DP on the partner, so its altmode stays NULL. */
 static void typec_altmode_update_active(void *a,bool v) { (void)a;(void)v;assert(!"no partner DP altmode here"); }
 static void typec_unregister_altmode(void *a) { (void)a;assert(!"no partner DP altmode here"); }
+static void tps6598x_unregister_partner_pd(struct tps6598x *t) { (void)t; }
 #define typec_set_pwr_opmode(...) ((void)0)
 #define typec_set_pwr_role(...) ((void)0)
 #define typec_set_vconn_role(...) ((void)0)
@@ -165,7 +166,7 @@ struct apple_atcphy {
  void *dev; int lock;
  const struct atcphy_hw *hw;
  struct { void *usb2phy, *pipehandler; } regs;
- bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
+ bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
  bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off,pd_state_forgotten,t8132_common_owned,t8132_failed;
  bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;

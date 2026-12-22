@@ -11,6 +11,7 @@
 #include <linux/arch_topology.h>
 #include <linux/completion.h>
 #include <linux/err.h>
+#include <linux/highmem.h>
 #include <linux/module.h>
 #include <linux/hex.h>
 #include <linux/init.h>
@@ -18,6 +19,7 @@
 #include <linux/key.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/sizes.h>
 #include <linux/blk-integrity.h>
 #include <linux/crc32.h>
 #include <linux/mempool.h>
@@ -84,6 +86,7 @@ struct dm_crypt_io {
 	struct bio *base_bio;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
+	bool bypass_write_queue:1;
 
 	struct work_struct work;
 
@@ -166,8 +169,13 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
+#endif
+	bool fast_xts;
 	unsigned int bulk_read_util_min;
 
+	bool bulk_write_eligible;
 	spinlock_t write_thread_lock;
 	struct task_struct *write_thread;
 	struct rb_root write_tree;
@@ -185,7 +193,7 @@ struct crypt_config {
 	} iv_gen_private;
 	u64 iv_offset;
 	unsigned int iv_size;
-	unsigned short sector_size;
+	unsigned int sector_size;
 	unsigned char sector_shift;
 
 	union {
@@ -244,6 +252,24 @@ struct crypt_config {
 #define MAX_TAG_SIZE	480
 #define POOL_ENTRY_SIZE	512
 
+/*
+ * Largest encryption sector size that can be requested with the
+ * "sector_size:<bytes>" option.
+ *
+ * A sector is handed to the crypto API as a single scatterlist entry, so it
+ * has to be covered by one bio_vec.  bio_iter_iovec() never returns more than
+ * PAGE_SIZE bytes, and crypt_alloc_buffer() may fall back to order-0 pages
+ * for the write bounce buffer, so PAGE_SIZE is the ceiling.
+ *
+ * crypt_io_hints() announces the sector size as the logical block size, which
+ * the block layer caps at BLK_MAX_BLOCK_SIZE.  That cap is never below
+ * PAGE_SIZE in any configuration today, so it does not lower the limit; take
+ * the minimum anyway so that this target cannot announce a block size
+ * blk_validate_limits() would reject.
+ */
+#define DM_CRYPT_MAX_SECTOR_SIZE	MIN_T(unsigned int, PAGE_SIZE, \
+					      BLK_MAX_BLOCK_SIZE)
+
 static DEFINE_SPINLOCK(dm_crypt_clients_lock);
 static unsigned int dm_crypt_clients_n;
 static volatile unsigned long dm_crypt_pages_per_client;
@@ -258,6 +284,11 @@ MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
 static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
+
+static bool inline_bulk_writes;
+module_param(inline_bulk_writes, bool, 0644);
+MODULE_PARM_DESC(inline_bulk_writes,
+		 "Encrypt eligible bulk writes inline (default: off)");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -516,7 +547,7 @@ static void crypt_iv_lmk_wipe(struct crypt_config *cc)
 	struct iv_lmk_private *lmk = &cc->iv_gen_private.lmk;
 
 	if (lmk->seed)
-		memset(lmk->seed, 0, LMK_SEED_SIZE);
+		memzero_explicit(lmk->seed, LMK_SEED_SIZE);
 }
 
 static void crypt_iv_lmk_one(struct crypt_config *cc, u8 *iv,
@@ -633,8 +664,8 @@ static void crypt_iv_tcw_wipe(struct crypt_config *cc)
 {
 	struct iv_tcw_private *tcw = &cc->iv_gen_private.tcw;
 
-	memset(tcw->iv_seed, 0, cc->iv_size);
-	memset(tcw->whitening, 0, TCW_WHITENING_SIZE);
+	memzero_explicit(tcw->iv_seed, cc->iv_size);
+	memzero_explicit(tcw->whitening, TCW_WHITENING_SIZE);
 }
 
 static void crypt_iv_tcw_whitening(struct crypt_config *cc,
@@ -1512,6 +1543,65 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
+					   struct convert_context *ctx,
+					   bool atomic)
+{
+	struct crypto_skcipher *tfm = cc->cipher_tfm.tfms[0];
+	unsigned int sector_size = cc->sector_size;
+	unsigned int sector_step = sector_size >> SECTOR_SHIFT;
+	bool large_iv = test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags);
+	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
+	u64 iv_step = large_iv ? 1 : sector_step;
+
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct arm64_xts_seg segs[16];
+		struct page *dst_pages[16];
+		unsigned int nr_segs = 0, i;
+		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+					  ctx->cc_sector;
+
+		while (nr_segs < ARRAY_SIZE(segs) &&
+		       ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+			struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+			struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+			unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+							sector_size);
+			unsigned int n_sectors;
+
+			if (unlikely(!chunk))
+				return BLK_STS_IOERR;
+
+			segs[nr_segs].src = (const u8 *)page_address(bv_in.bv_page) +
+					    bv_in.bv_offset;
+			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
+					    bv_out.bv_offset;
+			segs[nr_segs].len = chunk;
+			dst_pages[nr_segs] = bv_out.bv_page;
+			nr_segs++;
+
+			n_sectors = chunk / sector_size;
+			ctx->cc_sector += (u64)n_sectors * sector_step;
+			ctx->tag_offset += n_sectors;
+			bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+		}
+
+		cc->fast_xts_crypt_segs(tfm, segs, nr_segs, sector_size,
+					start_iv, iv_step, encrypt);
+		if (!encrypt) {
+			for (i = 0; i < nr_segs; i++)
+				flush_dcache_page(dst_pages[i]);
+		}
+		if (!atomic && preemptible())
+			cond_resched();
+	}
+
+	return BLK_STS_OK;
+}
+#endif
+
 /*
  * Encrypt / decrypt data from one bio to another one (can be the same one)
  */
@@ -1528,6 +1618,11 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	 */
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
+
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts && reset_pending)
+		return crypt_convert_fast_xts(cc, ctx, atomic);
+#endif
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 
@@ -1718,6 +1813,36 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
 	}
 }
 
+/* The queue hint applies to synchronous, sub-block XTS conversions. */
+static bool crypt_can_inline_bulk_writes(struct crypt_config *cc)
+{
+	struct block_device *bdev = cc->dev->bdev;
+	struct crypto_tfm *tfm;
+
+	if (!(bdev_get_queue(bdev)->limits.features & BLK_FEAT_INLINE_CRYPT_WRITES) ||
+	    cc->sector_size != SECTOR_SIZE || cc->sector_size >= bdev_logical_block_size(bdev) ||
+	    cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    crypt_integrity_aead(cc) || cc->tuple_size || cc->tfms_count != 1 ||
+	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
+	    test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	return !crypto_tfm_is_async(tfm) && !strcmp(crypto_tfm_alg_name(tfm), "xts(aes)");
+}
+
+static bool crypt_bypass_write_queue(struct crypt_config *cc, struct bio *bio)
+{
+	if (test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))
+		return true;
+	return cc->bulk_write_eligible && READ_ONCE(inline_bulk_writes) &&
+		bio_op(bio) == REQ_OP_WRITE && bio->bi_iter.bi_size >= SZ_64K &&
+		!(bio->bi_opf & (REQ_FUA | REQ_PREFLUSH | REQ_ATOMIC | REQ_META |
+				 REQ_NOWAIT | REQ_SWAP)) &&
+		in_task() && !irqs_disabled() &&
+		!(current->flags & (PF_MEMALLOC | PF_WQ_WORKER));
+}
+
 static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 			  struct bio *bio, sector_t sector)
 {
@@ -1730,6 +1855,7 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 	io->ctx.r.req = NULL;
 	io->integrity_metadata = NULL;
 	io->integrity_metadata_from_pool = false;
+	io->bypass_write_queue = false;
 	atomic_set(&io->io_pending, 0);
 }
 
@@ -1967,8 +2093,14 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	/* crypt_convert should have filled the clone bio */
 	BUG_ON(io->ctx.iter_out.bi_size);
 
-	if ((likely(!async) && test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags)) ||
-	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
+	/*
+	 * Submit inline only from a sync completion: an async cipher may call
+	 * back in softirq context, where submit_bio_noacct() must not run
+	 * (upstream 6fed9e26810f). bypass_write_queue covers no_write_workqueue.
+	 */
+	if (likely(!async) &&
+	    (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
+	     io->bypass_write_queue)) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
 	}
@@ -2247,7 +2379,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	struct crypt_config *cc = io->cc;
 
 	if ((bio_data_dir(io->base_bio) == READ && test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
-	    (bio_data_dir(io->base_bio) == WRITE && test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
+	    (bio_data_dir(io->base_bio) == WRITE && io->bypass_write_queue)) {
 		/*
 		 * in_hardirq(): Crypto API's skcipher_walk_first() refuses to work in hard IRQ context.
 		 * irqs_disabled(): the kernel may run some IO completion from the idle thread, but
@@ -2382,7 +2514,7 @@ static unsigned int crypt_authenckey_size(struct crypt_config *cc)
 /*
  * If AEAD is composed like authenc(hmac(sha256),xts(aes)),
  * the key must be for some reason in special format.
- * This funcion converts cc->key to this special format.
+ * This function converts cc->key to this special format.
  */
 static void crypt_copy_authenckey(char *p, const void *key,
 				  unsigned int enckeylen, unsigned int authkeylen)
@@ -2612,7 +2744,7 @@ static int get_key_size(char **key_string)
 static int crypt_set_key(struct crypt_config *cc, char *key)
 {
 	int r = -EINVAL;
-	int key_string_len = strlen(key);
+	size_t key_string_len = strlen(key);
 
 	/* Hyphen (which gives a key_size of zero) means there is no key. */
 	if (!cc->key_size && strcmp(key, "-"))
@@ -2631,6 +2763,9 @@ static int crypt_set_key(struct crypt_config *cc, char *key)
 	kfree_sensitive(cc->key_string);
 	cc->key_string = NULL;
 
+	if (cc->key_size && key_string_len != cc->key_size * 2)
+		goto out;
+
 	/* Decode key from its hex representation. */
 	if (cc->key_size && hex2bin(cc->key, key, cc->key_size) < 0)
 		goto out;
@@ -2641,7 +2776,7 @@ static int crypt_set_key(struct crypt_config *cc, char *key)
 
 out:
 	/* Hex key string not needed after here, so wipe it. */
-	memset(key, '0', key_string_len);
+	memzero_explicit(key, key_string_len);
 
 	return r;
 }
@@ -2660,7 +2795,7 @@ static int crypt_wipe_key(struct crypt_config *cc)
 	kfree_sensitive(cc->key_string);
 	cc->key_string = NULL;
 	r = crypt_setkey(cc);
-	memset(&cc->key, 0, cc->key_size * sizeof(u8));
+	memzero_explicit(cc->key, cc->key_size);
 
 	return r;
 }
@@ -2727,6 +2862,12 @@ static void crypt_dtr(struct dm_target *ti)
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
 
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts_crypt_segs) {
+		symbol_put_addr(cc->fast_xts_crypt_segs);
+		cc->fast_xts_crypt_segs = NULL;
+	}
+#endif
 	crypt_free_tfms(cc);
 
 	bioset_exit(&cc->bs);
@@ -2843,8 +2984,11 @@ static int crypt_ctr_auth_cipher(struct crypt_config *cc, char *cipher_api)
 	char *start, *end, *mac_alg = NULL;
 	struct crypto_ahash *mac;
 
-	if (!strstarts(cipher_api, "authenc("))
+	if (!strstarts(cipher_api, "authenc(")) {
+		if (test_bit(CRYPT_KEY_MAC_SIZE_SET, &cc->cipher_flags))
+			return -EINVAL;
 		return 0;
+	}
 
 	start = strchr(cipher_api, '(');
 	end = strchr(cipher_api, ',');
@@ -3086,7 +3230,7 @@ static int crypt_ctr_cipher(struct dm_target *ti, char *cipher_in, char *key)
 
 	/* wipe the kernel key payload copy */
 	if (cc->key_string)
-		memset(cc->key, 0, cc->key_size * sizeof(u8));
+		memzero_explicit(cc->key, cc->key_size);
 
 	return ret;
 }
@@ -3156,9 +3300,9 @@ static int crypt_ctr_optional(struct dm_target *ti, unsigned int argc, char **ar
 			}
 			cc->key_mac_size = val;
 			set_bit(CRYPT_KEY_MAC_SIZE_SET, &cc->cipher_flags);
-		} else if (sscanf(opt_string, "sector_size:%hu%c", &cc->sector_size, &dummy) == 1) {
+		} else if (sscanf(opt_string, "sector_size:%u%c", &cc->sector_size, &dummy) == 1) {
 			if (cc->sector_size < (1 << SECTOR_SHIFT) ||
-			    cc->sector_size > 4096 ||
+			    cc->sector_size > DM_CRYPT_MAX_SECTOR_SIZE ||
 			    (cc->sector_size & (cc->sector_size - 1))) {
 				ti->error = "Invalid feature value for sector_size";
 				return -EINVAL;
@@ -3192,6 +3336,30 @@ static int crypt_report_zones(struct dm_target *ti,
 #else
 #define crypt_report_zones NULL
 #endif
+
+static bool crypt_can_fast_xts(struct crypt_config *cc)
+{
+#if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	struct crypto_tfm *tfm;
+
+	if (crypt_integrity_aead(cc) || cc->tuple_size ||
+	    cc->tfms_count != 1 || cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    test_bit(CRYPT_ENCRYPT_PREPROCESS, &cc->cipher_flags) ||
+	    cc->iv_size != AES_BLOCK_SIZE ||
+	    (cc->sector_size & (AES_BLOCK_SIZE - 1)))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	if (crypto_tfm_is_async(tfm) ||
+	    strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce"))
+		return false;
+
+	cc->fast_xts_crypt_segs = symbol_get(arm64_ce_aes_xts_plain64_crypt_segs);
+	return !!cc->fast_xts_crypt_segs;
+#else
+	return false;
+#endif
+}
 
 /*
  * Synchronous ciphers perform the conversion on the worker itself. A
@@ -3258,6 +3426,14 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		ti->error = "Cannot allocate encryption context";
 		return -ENOMEM;
 	}
+
+	ret = percpu_counter_init(&cc->n_allocated_pages, 0, GFP_KERNEL);
+	if (ret < 0) {
+		ti->error = "Cannot initialize page counter";
+		kfree_sensitive(cc);
+		return ret;
+	}
+
 	cc->key_size = key_size;
 	cc->sector_size = (1 << SECTOR_SHIFT);
 	cc->sector_shift = 0;
@@ -3268,10 +3444,6 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	dm_crypt_clients_n++;
 	crypt_calculate_pages_per_client();
 	spin_unlock(&dm_crypt_clients_lock);
-
-	ret = percpu_counter_init(&cc->n_allocated_pages, 0, GFP_KERNEL);
-	if (ret < 0)
-		goto bad;
 
 	/* Optional parameters need to be read before cipher constructor */
 	if (argc > 5) {
@@ -3403,6 +3575,8 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		cc->tag_pool_max_sectors <<= cc->sector_shift;
 	}
 
+	cc->bulk_write_eligible = crypt_can_inline_bulk_writes(cc);
+
 	wq_id = ida_alloc_min(&workqueue_ida, 1, GFP_KERNEL);
 	if (wq_id < 0) {
 		ti->error = "Couldn't get workqueue id";
@@ -3442,6 +3616,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->bulk_read_util_min = crypt_bulk_read_util_min(cc);
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
@@ -3556,8 +3731,11 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 	if (bio_data_dir(io->base_bio) == READ) {
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
-	} else
+	} else {
+		/* Retain this decision through conversion and completion. */
+		io->bypass_write_queue = crypt_bypass_write_queue(cc, bio);
 		kcryptd_queue_crypt(io);
+	}
 
 	return DM_MAPIO_SUBMITTED;
 }
@@ -3624,7 +3802,7 @@ static void crypt_status(struct dm_target *ti, status_type_t type,
 			if (cc->used_tag_size)
 				DMEMIT(" integrity:%u:%s", cc->used_tag_size, cc->cipher_auth);
 			if (cc->sector_size != (1 << SECTOR_SHIFT))
-				DMEMIT(" sector_size:%d", cc->sector_size);
+				DMEMIT(" sector_size:%u", cc->sector_size);
 			if (test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags))
 				DMEMIT(" iv_large_sectors");
 			if (test_bit(CRYPT_KEY_MAC_SIZE_SET, &cc->cipher_flags))
@@ -3650,7 +3828,7 @@ static void crypt_status(struct dm_target *ti, status_type_t type,
 			DMEMIT(",integrity_tag_size=%u,cipher_auth=%s",
 			       cc->used_tag_size, cc->cipher_auth);
 		if (cc->sector_size != (1 << SECTOR_SHIFT))
-			DMEMIT(",sector_size=%d", cc->sector_size);
+			DMEMIT(",sector_size=%u", cc->sector_size);
 		if (cc->cipher_string)
 			DMEMIT(",cipher_string=%s", cc->cipher_string);
 
@@ -3711,7 +3889,7 @@ static int crypt_message(struct dm_target *ti, unsigned int argc, char **argv,
 			/* The key size may not be changed. */
 			key_size = get_key_size(&argv[2]);
 			if (key_size < 0 || cc->key_size != key_size) {
-				memset(argv[2], '0', strlen(argv[2]));
+				memzero_explicit(argv[2], strlen(argv[2]));
 				return -EINVAL;
 			}
 
@@ -3722,7 +3900,7 @@ static int crypt_message(struct dm_target *ti, unsigned int argc, char **argv,
 				ret = cc->iv_gen_ops->init(cc);
 			/* wipe the kernel key payload copy */
 			if (cc->key_string)
-				memset(cc->key, 0, cc->key_size * sizeof(u8));
+				memzero_explicit(cc->key, cc->key_size);
 			return ret;
 		}
 		if (argc == 2 && !strcasecmp(argv[1], "wipe"))
@@ -3768,7 +3946,7 @@ static void crypt_io_hints(struct dm_target *ti, struct queue_limits *limits)
 
 static struct target_type crypt_target = {
 	.name   = "crypt",
-	.version = {1, 29, 0},
+	.version = {1, 30, 0},
 	.module = THIS_MODULE,
 	.ctr    = crypt_ctr,
 	.dtr    = crypt_dtr,

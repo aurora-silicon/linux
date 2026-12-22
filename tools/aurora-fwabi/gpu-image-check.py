@@ -95,6 +95,7 @@ BINDINGS = [
     ('hw/t6041.rs', '"Apple GFX 25F84 for T6041 (normalized loaded image)"', '25F84', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 32-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C)"', '25G83', G16C_B),
+    ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J575C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C, iBoot 27.2)"', '25G83',
      G16C_B),
@@ -116,7 +117,7 @@ BINDINGS = [
 # Blocks with a text_size that describe no firmware image (measurements, test fixtures).
 IGNORE = {
     ('fwid.rs', '"pinned"'),
-    ('g15/identity/lookup.rs', 'line 223'),
+    ('g15/identity/lookup.rs', 'line 248'),
 }
 
 

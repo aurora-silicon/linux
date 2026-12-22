@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_AURORA
+	tristate "Aurora Silicon AGX GPU driver in Rust (G13, G14, G15, G16, G17, G18)"
+	depends on RUST
+	depends on DRM=y
+	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
+	depends on ARM64_16K_PAGES || !ARM64
+	depends on MMU
+	depends on APPLE_RTKIT
+	depends on DRM_APPLE || !DRM_APPLE
+	depends on APPLE_PMGR_MISC || !APPLE_PMGR_MISC
+	depends on APPLE_PMP || !APPLE_PMP
+	select DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select APPLE_PMP_REPORT if OF && PM
+	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	select WANT_DEV_COREDUMP
+	help
+	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M1 and
+	  M2 families on firmware 27.2 (G13 / t8103, t6000, t6001 and G14 /
+	  t8112, t6020, t6021), M3 (G15G / t8122), M3 Pro (G15S / t6030), M3
+	  Max (G15C / t6031 and t6034), M3 Ultra (G15D / t6032, two dies), M4
+	  (G16G / t8132), A18 Pro (G17P / t8140), M5 (G17G / t8142, J813/J815
+	  & J704), the T6050's M5 Pro (G17S), M5 Max (G17C) and M5 Ultra
+	  (G17D, two dies), told apart by the GPU's ID registers, and M6
+	  (G18G / t8152, J873g/J804/J833ct).
+
+	  DRM_AURORA and DRM_ASAHI may both be enabled in the same kernel.
+	  When both are enabled, drm_aurora is the default driver on M3 and
+	  later (G15/G16/G17/G18). The aurora driver (drm/asahi) remains
+	  the default on M1/M2 and handles older M3/M4 firmware
+	  and the M5 25G76 firmware when those backends are enabled.
+	  Standalone builds require compatible firmware for each GPU.
+	  The drm_aurora.g13_g14_support and
+	  drm_aurora.g15_plus_support module parameters override the default
+	  per-generation binding at boot.
+
+	  Implements a single data-driven, lock-minimal architecture with
+	  versioned firmware ABI profiles, shared-memory submission rings,
+	  batched VM_BIND with coalesced TLB invalidation, and raw hard-IRQ
+	  fence retirement.
+
+	  If compiled as a module, it will be called drm_aurora.
+
+config DRM_AURORA_KUNIT_TEST
+	bool "KUnit tests for Aurora GPU sleep" if !KUNIT_ALL_TESTS
+	depends on DRM_AURORA && KUNIT=y && APPLE_SOC_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Check GPU domain and mailbox counts without accessing hardware.
+	  Verify that failures in either firmware instance, the PMP request
+	  or the power-domain transition preserve the first negative errno.
+	  The tests run as part of the Aurora driver. If unsure, say N.

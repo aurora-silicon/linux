@@ -369,6 +369,7 @@ def main():
         'static void apple_clpc_ane_cluster(',
         'static bool apple_clpc_power_limited(',
         'static bool apple_clpc_board_limited(',
+        'static bool apple_clpc_adapter_limited(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
         'static void apple_clpc_cluster_step(',
@@ -456,9 +457,11 @@ struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 struct apple_clpc_cluster {
  unsigned long cpus[1];
+ u32 capacity_dmips;
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
+ unsigned int adapter_khz;
 };
 // cpufreq QoS stand-ins: one policy, the last requested minimum is recorded.
 #define FREQ_QOS_MIN 1
@@ -468,7 +471,17 @@ struct cpufreq_policy { int constraints; };
 static struct cpufreq_policy policy;
 static int qos_min = -1, qos_adds;
 static bool freq_qos_request_active(struct freq_qos_request *r) { return r->active; }
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define scoped_guard(kind, lock) for (int _once = (mutex_lock(lock), 1); _once; _once = (mutex_unlock(lock), 0))
+static bool cpumask_test_cpu(unsigned int cpu, const unsigned long *mask) {
+ return cpu < 64 && ((*mask >> cpu) & 1UL);
+}
 static struct cpufreq_policy *cpufreq_cpu_get(int cpu) { (void)cpu; return &policy; }
+static struct cpufreq_policy *apple_clpc_cluster_policy_get(const struct apple_clpc_cluster *cl) {
+ (void)cl; return &policy;
+}
 static void cpufreq_cpu_put(struct cpufreq_policy *p) { (void)p; }
 static int freq_qos_add_request(int *c, struct freq_qos_request *r, int type, int v) {
  (void)c; assert(type==FREQ_QOS_MIN && !r->active); r->active=true; r->value=v; qos_min=v; qos_adds++; return 1;
@@ -495,6 +508,8 @@ struct apple_clpc {
  unsigned int ane_states[APPLE_CLPC_RAILS];
  u32 ane_cluster_khz;
  int ane_cpu;
+ struct mutex qos_lock;
+ bool policy_nb_added;
  struct freq_qos_request ane_qos;
  unsigned int ane_qos_khz;
  unsigned long ane_until;
@@ -504,6 +519,7 @@ struct apple_clpc {
  bool has_all_core;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
+ unsigned int adapter_gpu_cap_mw;
  void *smc_np;
  unsigned int nr_energy_regs;
  atomic_t idle_armed;
@@ -513,6 +529,7 @@ struct apple_clpc {
  u64 *idle, *wall;
  u8 cpu_top[APPLE_CLPC_RAILS];
  bool cpu_top_set;
+ u32 max_capacity_dmips;
 };
 static unsigned long jiffies;
 static u64 ktime_get_mono_fast_ns(void) { return jiffies * 1000000ull; }
@@ -845,7 +862,7 @@ static void check_t8152_ane(void) {
 // added on first use, for the vote hold after the last request, then drops it.
 static void check_t6040_ane(void) {
  struct apple_clpc_ane ane={0};
- struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.has_pmc=true,.policy_nb_added=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
  c.ane_cpu=9; c.ane_cluster_khz=c.hw->ane_cluster_khz;
@@ -1080,7 +1097,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
- assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
+ assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
