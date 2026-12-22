@@ -1,0 +1,29 @@
+name: B4 KASAN remaining suites
+on:
+  push:
+    branches: ['b4-adversary/kasan-rest']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rest:
+    runs-on: do-aurora-x64-16x32
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 1, sparse-checkout: ".github/b4\nscripts/ci"}
+      - run: |
+          bash scripts/ci/apple-apt-update.sh
+          sudo apt-get install -y -o Acquire::Retries=3 qemu-system-arm
+      - uses: actions/download-artifact@v4
+        with: {name: kernel-kasan, path: out, run-id: 51052574029, github-token: '${{ github.token }}'}
+      - name: Boot each suite once
+        run: |
+          set -o pipefail
+          mkdir -p rest; export IMG=out/Image
+          q() { timeout -k 5 "$1" qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 2048 -nographic -no-reboot -nodefaults -serial stdio -kernel "$IMG" -append "console=ttyAMA0 earlycon=pl011,0x9000000 kunit_shutdown=poweroff kunit.stats_enabled=2 panic=-1 loglevel=7 $2" </dev/null 2>&1 | tr -d '\r'; }
+          export -f q
+          xargs -P 4 -I{} bash -c 'q 600 "kunit.filter_glob={}" > "rest/{}.log"; echo "{} rc=$? plan=$(grep -cE "^1\.\.[1-9]" "rest/{}.log") bad=$(grep -cE "^ *not ok|BUG:|WARNING:|UBSAN|INFO: |Oops|unreferenced" "rest/{}.log")"' < .github/b4/rest.txt | sort | tee rest/_summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: rest, path: rest, retention-days: 7}
