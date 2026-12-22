@@ -26,6 +26,7 @@
 #include <sound/pcm.h>
 #include <sound/soc.h>
 
+#include "../soc-internal.h"
 #include "cs42l42.h"
 
 #define CS42L42_TEST_MAX_WRITES		64
@@ -413,6 +414,7 @@ static struct cs42l42_test_pcm *cs42l42_test_pcm_init(struct kunit *test)
 	struct cs42l42_test_pcm *pcm;
 	struct snd_pcm_substream *substream;
 	struct snd_card *card;
+	int ret;
 
 	pcm = kunit_kzalloc(test, sizeof(*pcm), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pcm);
@@ -440,7 +442,11 @@ static struct cs42l42_test_pcm *cs42l42_test_pcm_init(struct kunit *test)
 	pcm->cpu.component = &priv->component;
 	pcm->dais[0] = &pcm->cpu;
 	pcm->dais[1] = &priv->dai;
-	KUNIT_ASSERT_EQ(test, soc_new_pcm(&pcm->rtd), 0);
+	/* As when a card is bound */
+	mutex_lock(&client_mutex);
+	ret = soc_new_pcm(&pcm->rtd);
+	mutex_unlock(&client_mutex);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 	pcm->rtd.ops.prepare = cs42l42_test_pcm_prepare;
 	pcm->rtd.ops.ioctl = cs42l42_test_pcm_ioctl;
 	substream = pcm->rtd.pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
