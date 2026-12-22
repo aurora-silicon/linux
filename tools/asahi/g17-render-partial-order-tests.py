@@ -99,11 +99,12 @@ type Result<T = ()> = std::result::Result<T, i32>;
 
 struct Pass { fragment_barriers: bool, stage_prefixes: bool }
 struct Variant { fragment_busy: bool }
-struct Pair { variant: Variant, board: Option<&'static Board> }
+struct Pair { variant: Variant, board: Option<&'static Board>, same_pair_class1: bool }
 impl Pair {
     /// The barriers of a published render: `qids` are its pair's tiling and fragment queues.
     fn publish(&self, pass: &Pass, dependencies: &RenderDependencies, own_tiling: KickDependency,
         qids: [u8; 2]) -> RenderBarriers {
+        let same_pair_class1 = self.same_pair_class1;
         ''' + call + r'''
     }
 }
@@ -149,8 +150,8 @@ fn main() {
         let several = clusters.is_some_and(|clusters| clusters >= 4);
         assert_eq!(g17::pairs::per_owner() > 1, several, "{clusters:?} clusters");
         let class = if board.is_some() { 3 } else { 2 };
-        let pair = Pair { variant: Variant { fragment_busy: true }, board };
-        let undrained = Pair { variant: Variant { fragment_busy: false }, board };
+        let pair = Pair { variant: Variant { fragment_busy: true }, board, same_pair_class1: false };
+        let undrained = Pair { variant: Variant { fragment_busy: false }, board, same_pair_class1: false };
         for pass in [&staged, &barriered] {
             // A fragment-only compute wait.
             let mut dependencies = indirect();
@@ -187,6 +188,15 @@ fn main() {
             dependencies.sibling_in_flight = false;
             assert_eq!(waits(&pair, pass, &dependencies).0, [(FRAGMENT, 2), (OTHER_FRAGMENT, 2), (COMPUTE, class)],
                 "another pair's render beside idle other pairs, {clusters:?} clusters");
+            // With j813_forms (0x0a741 = 0 + class-1 3D waits/self-parent), own-pair fragment
+            // waits stay off tiling while other-pair fragment waits still hold tiling.
+            if board.is_some() {
+                let j813_pair = Pair { variant: Variant { fragment_busy: true }, board, same_pair_class1: true };
+                let (j813_tiling, j813_frag) = waits(&j813_pair, pass, &dependencies);
+                assert_eq!(j813_tiling, [(OTHER_FRAGMENT, 2), (COMPUTE, class)],
+                    "j813 same-pair class-1 skips own-pair TA wait, {clusters:?} clusters");
+                assert_eq!(j813_frag, [TILING, FRAGMENT, OTHER_FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
+            }
         }
     }
     println!("PASS g17-render-partial-order: tiling waits for every render a fragment wait names; one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
@@ -195,7 +205,7 @@ fn main() {
 
 
 # The promotion of a render a fragment wait names, by its position in `render_barriers()`.
-RENDER_PROMOTION = 'if ordered_partial {'
+RENDER_PROMOTION = 'if ordered_partial && !(same_pair_class1 && dependency.qid() == own_fragment_qid) {'
 
 # name -> [(old, new)], each applied exactly once.
 MUTATIONS = {
@@ -204,7 +214,7 @@ MUTATIONS = {
     'sibling-only': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;',
                       'ordered_partial && dependencies.sibling_in_flight;')],
     'compute-every-count': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if ordered_partial {')],
-    'hazard-every-count': [('        fragment_count += 1;\n        if ordered_indirect {',
+    'hazard-every-count': [('        fragment_count += 1;\n        if ordered_indirect && !(same_pair_class1 && hazard.qid() == own_fragment_qid) {',
                             '        fragment_count += 1;\n        if ordered_partial {')],
     'count-ignored': [('crate::g17::pairs::per_owner(),', '2,')],
     # Two-pair queues are promoted while their other pairs are idle.
@@ -212,12 +222,13 @@ MUTATIONS = {
     # A promotion two-pair queues need is gone.
     'no-count': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'false;')],
     'compute-dropped': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if false {')],
-    'hazard-dropped': [('        fragment_count += 1;\n        if ordered_indirect {',
+    'hazard-dropped': [('        fragment_count += 1;\n        if ordered_indirect && !(same_pair_class1 && hazard.qid() == own_fragment_qid) {',
                         '        fragment_count += 1;\n        if false {')],
     'render-dropped': [(RENDER_PROMOTION, 'if false {')],
     'render-several-only': [(RENDER_PROMOTION, 'if ordered_indirect {')],
     # The pair's own renders no longer hold tiling, or boards whose firmware does not drain promote.
     'own-pair-dropped': [(RENDER_PROMOTION, 'if ordered_partial && dependency.qid() != FRAGMENT {')],
+    'j813-still-promoted': [(RENDER_PROMOTION, 'if ordered_partial {')],
     'undrained-promoted': [('            self.variant.fragment_busy,', '            true,')],
 }
 
