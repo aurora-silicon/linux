@@ -10891,8 +10891,9 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
 		if (err == -EPROBE_DEFER)
 			return err;
 	}
-	dev_err(dcp->dev, "HDMI output unusable (%s: %d); USB-C displays are not affected\n",
-		what, err);
+	/* -ENODEV: the boot loader left the output off, which is no fault. */
+	dev_printk(err == -ENODEV ? KERN_INFO : KERN_ERR, dcp->dev,
+		   "HDMI output unusable (%s: %d); USB-C displays are not affected\n", what, err);
 	if (dcp->fixed_route_selected)
 		mux_control_deselect(dcp->fixed_xbar);
 	dcp->fixed_route_selected = false;
