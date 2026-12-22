@@ -68,9 +68,9 @@ pub(crate) fn loaded_profile(pdev:&kernel::platform::Device<kernel::device::Core
     use kernel::{c_str,prelude::*};
     let node=pdev.as_ref().of_node().ok_or(ENODEV)?;
     let compat:KVec<u32>=node.get_property(c_str!("apple,firmware-compat"))?;
-    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    #[cfg(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26))]
     let j613 = super::m3_board::board_is(b"apple,j613");
-    #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
+    #[cfg(not(all(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_APPLE_T8122_FW26)))]
     let j613 = false;
     profile_for(&compat, j613).ok_or(ENODEV)
 }

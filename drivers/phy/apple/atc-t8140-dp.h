@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /* Copyright 2026 Aurora Silicon */
-#ifndef APPLE_ATC_J700_DP_H
-#define APPLE_ATC_J700_DP_H
+#ifndef APPLE_ATC_T8140_DP_H
+#define APPLE_ATC_T8140_DP_H
 
 /* Masks are the union of writes in the public J700 DP start/voltage/stop paths. */
 struct j700_usb_field {

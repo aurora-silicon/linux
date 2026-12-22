@@ -2627,7 +2627,7 @@ static int j700_pma_idle(struct apple_atcphy *atcphy, unsigned int lane)
 
 static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
 
-#include "atc-j700-dp.h"
+#include "atc-t8140-dp.h"
 
 static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
