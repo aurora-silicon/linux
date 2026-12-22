@@ -1632,6 +1632,9 @@ ASAHI_TESTS = {
                                    'noirq-rc-stopped-keep-hib-saved',
                                    'skip-save-port-cfg',
                                    'resume-port-up-noirq'), []),
+    'pcie-apple-link-retry-tests.py': [([], PASS)]
+        + mutations('--mutation', ('one-try', 'keep-clock-request',
+                                   'keep-power'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
