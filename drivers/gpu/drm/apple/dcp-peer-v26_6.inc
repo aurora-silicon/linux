@@ -218,6 +218,25 @@ static void dcp_peer_dma_end_locked(struct apple_dcp *owner, bool retain)
 	}
 }
 
+/*
+ * One engine of a shared pair is lost. The lent one goes to the display that
+ * waits for it, unless the pair ran: it may still scan out its half, with
+ * nothing left to stop it.
+ */
+static void dcp_peer_shared_lost_locked(struct apple_dcp *owner)
+{
+	struct apple_dcp *peer = owner->peer_reserved;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (owner->hw.v27_peer_role != DCP_PEER_SHARED || !peer)
+		return;
+	if (owner->peer_frames.active || owner->peer_transition_active ||
+	    owner->peer_tiling.vftg || peer->peer_tiling.vftg)
+		WRITE_ONCE(peer->crashed, true);
+	else
+		dcp_fabric_peer_returned(peer);
+}
+
 /* A detached transport cannot witness retirement. Never restart either half. */
 static void dcp_peer_quarantine_locked(struct apple_dcp *owner)
 {
@@ -242,6 +261,7 @@ void dcp_peer_drop(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	/* The owner's timeout does not confirm that DMA stopped. */
 	dcp_peer_quarantine_locked(dcp->peer_owner ?: dcp);
+	dcp_peer_shared_lost_locked(dcp->peer_owner ?: dcp);
 	if (dcp->peer_reserved) {
 		struct apple_dcp *peer = dcp->peer_reserved;
 
@@ -272,6 +292,7 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 	dcp->peer_unbinding = true;
 	/* Neither unbind nor an RTKit crash confirms that DMA stopped. */
 	dcp_peer_quarantine_locked(dcp->peer_owner ?: dcp);
+	dcp_peer_shared_lost_locked(dcp->peer_owner ?: dcp);
 	if (dcp->peer_reserved) {
 		struct apple_dcp *peer = dcp->peer_reserved;
 

@@ -139,11 +139,25 @@ static bool dcp_peer_limited_pair_locked(struct apple_dcp *dcp, bool *prepared)
 	return true;
 }
 
+/* Both engines are off: a recalled peer goes to the display that waits. */
+static void dcp_peer_stopped_v27(struct apple_dcp *dcp)
+{
+	bool returned;
+
+	scoped_guard(mutex, &dcp_peer_lock)
+		returned = dcp_peer_give_back_locked(dcp);
+	if (returned)
+		dcp_fabric_peer_returned(dcp);
+}
+
 static int dcp_peer_limited_stop_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 {
 	int ret = dcp_peer_probe_quiesce(dcp, peer, false);
 
-	return ret ?: dcp_peer_restore_primary(dcp);
+	if (ret)
+		return ret;
+	dcp_peer_stopped_v27(dcp);
+	return dcp_peer_restore_primary(dcp);
 }
 
 static void dcp_peer_transition_end(struct apple_dcp *dcp)
@@ -239,8 +253,8 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		    READ_ONCE(peer->ext_idle_state) != DCP_EXT_IDLE_ON ||
 		    READ_ONCE(peer->sleep_v27_closed) ||
 		    !dcp_peer_transport_idle(dcp) ||
-		    !dcp_peer_transport_idle(peer) || peer->fixed_phy ||
-		    peer->nr_typec_routes || !peer->crtc ||
+		    !dcp_peer_transport_idle(peer) ||
+		    (!limited && !dcp_peer_outputs_free(dcp, peer)) || !peer->crtc ||
 		    !peer->crtc->base.state || peer->crtc->base.state->active ||
 		    !device_trylock(peer->dev)) {
 			ret = -EBUSY;
@@ -406,6 +420,7 @@ bool dcp_peer_may_pair_v27(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       (dcp->hw.v27_peer_role == DCP_PEER_AUTO ||
+		dcp->hw.v27_peer_role == DCP_PEER_SHARED ||
 		dcp->hw.v27_peer_role == DCP_PEER_PRIMARY);
 }
 
@@ -484,8 +499,8 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 			return -EINVAL;
 		if (!peer && crtc_state->active_changed)
 			return 0;
-		if (!peer || peer->peer_owner != dcp || peer->fixed_phy ||
-		    peer->nr_typec_routes || !peer->crtc || dcp->crashed || peer->crashed)
+		if (!peer || peer->peer_owner != dcp || !dcp_peer_outputs_free(dcp, peer) ||
+		    !peer->crtc || dcp->crashed || peer->crashed)
 			return -EINVAL;
 		peer_crtc = &peer->crtc->base;
 	}
@@ -586,6 +601,8 @@ static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
 	}
 	if (!ret)
 		ret = dcp_peer_probe_quiesce(dcp, peer, true);
+	if (!ret)
+		dcp_peer_stopped_v27(dcp);
 	if (ret == -ETIMEDOUT)
 		dcp_peer_timeout_v27(dcp);
 	device_unlock(peer->dev);

@@ -96,6 +96,11 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_may_pair_v27(struct apple_dcp *dcp);
 u32 dcp_peer_split_width_v27(struct apple_dcp *dcp);
 void dcp_peer_limit_update_v27(struct drm_device *drm);
+bool dcp_peer_recall_v27(struct apple_dcp *peer);
+void dcp_peer_taken_v27(struct apple_dcp *peer, bool routed);
+void dcp_peer_freed_v27(struct apple_dcp *peer);
+unsigned long dcp_peer_lend_check_v27(struct apple_dcp *dcp);
+void dcp_fabric_peer_returned(struct apple_dcp *dcp);
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state);
 int dcp_peer_color_v27(struct apple_dcp *dcp, struct iomfb_set_matrix_req *matrix);

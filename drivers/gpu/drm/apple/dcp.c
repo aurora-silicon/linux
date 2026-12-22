@@ -11880,6 +11880,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
 		dcp->hw.no_ext_idle = true;
+		/* Both engines have outputs of their own; pairs merge upwards only. */
+		dcp->hw.v27_peer_role = DCP_PEER_SHARED;
 		ret = dcp_ext272_init_native(dcp);
 		if (ret == -EOPNOTSUPP)
 			dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");

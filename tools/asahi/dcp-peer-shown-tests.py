@@ -37,7 +37,8 @@ def extract_fn(src: str, name: str) -> str:
 
 
 h17p_slice = H17P[H17P.index('#define IOMFB_DROPPED_MAX'):H17P.index('\n/* The H17P swap boundary')]
-forget_fn = '\n'.join((extract_fn(V26, 'dcp_peer_quarantine_locked'),
+forget_fn = "static void dcp_fabric_peer_returned(struct apple_dcp *dcp) { (void)dcp; }\n" + '\n'.join((extract_fn(V26, 'dcp_peer_shared_lost_locked'),
+                       extract_fn(V26, 'dcp_peer_quarantine_locked'),
                        extract_fn(RUNTIME, 'dcp_peer_timeout_v27'),
                        extract_fn(V26, 'dcp_peer_forget')))
 sync_fn = extract_fn(V26, 'dcp_peer_retire_sync')
@@ -237,7 +238,7 @@ static void mutex_unlock_guard(struct mutex_guard *g)
 
 ''' + HEADER.replace('#include <linux/types.h>', '') + '\n' + h17p_slice + r'''
 
-enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_SHARED, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
 struct dcp_peer_tiling {
 	bool active, vftg;
 };
@@ -303,6 +304,7 @@ static bool dcp_peer_transport_idle(struct apple_dcp *dcp)
 	return !READ_ONCE(dcp->peer_unbinding);
 }
 
+static void dcp_peer_stopped_v27(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 				  bool invalidate_mode)
 {

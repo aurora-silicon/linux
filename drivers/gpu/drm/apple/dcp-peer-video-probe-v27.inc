@@ -51,7 +51,8 @@ static int dcp_peer_video_push(struct apple_dcp *dcp, bool independent,
 	if (ret) {
 		kref_put(&wait->refs, dcp_peer_video_free);
 		/* Preserve dcp_push() failure semantics on the automatic pool. */
-		if (!independent && dcp->hw.v27_peer_role == DCP_PEER_AUTO) {
+		if (!independent && (dcp->hw.v27_peer_role == DCP_PEER_AUTO ||
+				     dcp->hw.v27_peer_role == DCP_PEER_SHARED)) {
 			WRITE_ONCE(dcp->crashed, true);
 			return -ETIMEDOUT;
 		}

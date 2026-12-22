@@ -80,7 +80,10 @@ struct dcp_ext272 {
 	void __iomem *ps[EXT272_NPS];
 };
 
+enum { DCP_PEER_NONE, DCP_PEER_SHARED };
+
 struct apple_dcp_hw {
+	int v27_peer_role;
 	unsigned int firmware_dma_bits;
 	unsigned int num_dptx_ports;
 	bool afk_name_fallback;

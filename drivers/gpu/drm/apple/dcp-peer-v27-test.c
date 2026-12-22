@@ -19,6 +19,7 @@ struct dcp_peer_fixture {
 	unsigned int inserted, stopped, selected, powered, dsc_calls;
 	bool withdraw_video, withdraw_insert, withdraw_power, dsc;
 	bool fail_prepare, fail_finish, fail_manage;
+	struct delayed_work start;
 };
 
 /* Tests advance the worker explicitly, after injecting the next callback. */
@@ -601,6 +602,273 @@ static void dcp_peer_fixture_exit(struct kunit *test)
 	dcp_test_release_retained_session(f->peer->dev);
 }
 
+/* M3 Pro: both engines have outputs of their own, and a 4K display at 240 Hz. */
+static struct apple_dcp *dcp_peer_shared_setup(struct dcp_peer_fixture *f)
+{
+	for (int i = 0; i < 2; i++) {
+		struct apple_dcp *dcp = platform_get_drvdata(&f->pdev[i]);
+
+		dcp->hw.v27_peer_role = DCP_PEER_SHARED;
+		dcp->hw.v27_fallback_clock_khz = 0;
+		dcp->nr_typec_routes = 3;
+	}
+	put_unaligned_le32(3840, f->request.hints + 0x38);
+	put_unaligned_le32(2160, f->request.hints + 0x3c);
+	put_unaligned_le32(2300000000U, f->request.hints + 0x40);
+	put_unaligned_le32(1990656000, f->request.hints + 0x44);
+	f->state[0].mode.hdisplay = 3840;
+	f->state[0].mode.clock = 2300000;
+	return f->primary;
+}
+
+static void dcp_peer_shared_lend_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+	struct apple_dcp *p = f->peer;
+
+#define REFUSE(field, value) do {						\
+	typeof(p->field) saved = p->field;					\
+	p->field = value;							\
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);				\
+	KUNIT_EXPECT_EQ_MSG(test, f->reply.extra_pipes, 0, #field);		\
+	KUNIT_ASSERT_NULL(test, dcp->peer_reserved);				\
+	p->field = saved;							\
+} while (0)
+	/* Any use of its outputs keeps an engine for its own display. */
+	REFUSE(active_typec_route, &p->typec_routes[0]);
+	REFUSE(typec_cable_connected, true);
+	REFUSE(fixed_phy, (struct phy *)f);
+	f->connector.connected = true;
+	REFUSE(connector, &f->connector);
+	REFUSE(peer_promised, jiffies + HZ);
+	REFUSE(hw.v27_peer_role, DCP_PEER_AUTO);
+#undef REFUSE
+	/* Only the lower engine leads. */
+	dcp->index = 2;
+	p->index = 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+	dcp->index = 1;
+	p->index = 2;
+
+	/* One engine drives 4K at 144 Hz. */
+	put_unaligned_le32(1327000000, f->request.hints + 0x40);
+	put_unaligned_le32(1194393600, f->request.hints + 0x44);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+
+	dcp_peer_shared_setup(f);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, p);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
+}
+
+static void dcp_peer_test_start(struct work_struct *work)
+{
+	struct dcp_peer_fixture *f = container_of(to_delayed_work(work), struct dcp_peer_fixture,
+						  start);
+
+	WRITE_ONCE(f->peer->active, true);
+}
+
+static void dcp_peer_shared_start_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+	unsigned long begin;
+
+	/* The display is described before its peer is up. */
+	f->peer->active = false;
+	INIT_DELAYED_WORK(&f->start, dcp_peer_test_start);
+	schedule_delayed_work(&f->start, msecs_to_jiffies(100));
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	cancel_delayed_work_sync(&f->start);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+
+	/* One that never starts costs a bounded wait, then one engine's modes. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_release_locked(dcp);
+	f->peer->active = false;
+	begin = jiffies;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+	KUNIT_EXPECT_TRUE(test, time_before(jiffies, begin + 5 * HZ));
+
+	/* No wait for an engine that crashed or drives a display. */
+	f->peer->crashed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_peer_starting(dcp));
+	f->peer->crashed = false;
+	f->peer->active_typec_route = &f->peer->typec_routes[0];
+	KUNIT_EXPECT_FALSE(test, dcp_peer_starting(dcp));
+}
+
+static unsigned int dcp_peer_test_returns;
+
+static void dcp_peer_test_returned(struct apple_dcp *dcp)
+{
+	dcp_peer_test_returns++;
+}
+
+/* Take the pair up at the paired mode, as the desktop does. */
+static struct apple_dcp *dcp_peer_shared_pair(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	dcp_peer_test_returns = 0;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->merge = true;
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_ASSERT_TRUE(test, dcp->peer_frames.active);
+	return dcp;
+}
+
+static void dcp_peer_shared_recall_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_pair(test);
+	struct apple_dcp *p = f->peer;
+	unsigned int stopped = f->stopped;
+
+	/* A second display never gets an engine that still scans out. */
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(p));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(p));
+	KUNIT_EXPECT_TRUE(test, dcp->peer_frames.active);
+	KUNIT_EXPECT_EQ(test, f->stopped, stopped);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
+
+	/* The desktop sets a mode one engine drives: the pair stops for it. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, f->stopped, stopped + 2);
+	KUNIT_EXPECT_FALSE(test, dcp->peer_frames.active);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed || p->crashed);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_NULL(test, p->peer_owner);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+
+	/* It stays with the display that waits, also before that is routed. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_GT(test, dcp_peer_lend_check_v27(dcp), 0UL);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(p));
+	/* Nor may the pair have it back while its route comes up. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	p->active_typec_route = &p->typec_routes[0];
+	dcp_peer_taken_v27(p, true);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+
+	/* That display left: the pair is offered again and comes up. */
+	p->active_typec_route = NULL;
+	dcp_peer_freed_v27(p);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 2U);
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, p);
+	KUNIT_EXPECT_EQ(test, dcp->peer_tiling.display_id, 11U);
+	KUNIT_EXPECT_EQ(test, p->peer_tiling.display_id, 12U);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->peer_frames.active);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+}
+
+static void dcp_peer_shared_unused_recall_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	/* The fast display runs a slower mode: its peer goes at once. */
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	/* Its route failed: the first display is looked at again. */
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	dcp_peer_test_returns = 0;
+	dcp_peer_taken_v27(f->peer, false);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+	/* Without display IDs a pair needs a new link to be offered again. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	dcp->peer_tiling.display_id_valid = false;
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+}
+
+static void dcp_peer_shared_off_recall_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_pair(test);
+
+	/* The fast display goes off or away while its peer is recalled. */
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+
+	/* The display it was recalled for never comes: not kept for good. */
+	KUNIT_EXPECT_GT(test, dcp_peer_lend_check_v27(dcp), 0UL);
+	f->peer->peer_promised = (jiffies - 1) ?: 1;
+	KUNIT_EXPECT_EQ(test, dcp_peer_lend_check_v27(dcp), 0UL);
+
+	/* A stop without a recall keeps the reservation for the next mode set. */
+	scoped_guard(mutex, &dcp_peer_lock)
+		dcp_peer_lend_again_locked(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+}
+
+static void dcp_peer_shared_crash_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_pair(test);
+
+	/* The peer may still scan out its half: no display gets it. */
+	dcp_peer_drop(dcp);
+	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
+	KUNIT_EXPECT_TRUE(test, f->peer->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 0U);
+}
+
+static void dcp_peer_shared_idle_crash_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	/* Reserved but unused: it goes to a display that waits. */
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	dcp_peer_test_returns = 0;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_drop(dcp);
+	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
+	KUNIT_EXPECT_FALSE(test, f->peer->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
+}
+
 static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_dispatch_test),
 	KUNIT_CASE(dcp_peer_preparation_failure_test),
@@ -610,6 +878,13 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_auto_test),
 	KUNIT_CASE(dcp_peer_split_test),
 	KUNIT_CASE(dcp_peer_budget_test),
+	KUNIT_CASE(dcp_peer_shared_lend_test),
+	KUNIT_CASE(dcp_peer_shared_start_test),
+	KUNIT_CASE(dcp_peer_shared_recall_test),
+	KUNIT_CASE(dcp_peer_shared_unused_recall_test),
+	KUNIT_CASE(dcp_peer_shared_off_recall_test),
+	KUNIT_CASE(dcp_peer_shared_crash_test),
+	KUNIT_CASE(dcp_peer_shared_idle_crash_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
 	KUNIT_CASE(dcp_peer_refusal_test),
 	KUNIT_CASE(dcp_peer_partial_stop_test),

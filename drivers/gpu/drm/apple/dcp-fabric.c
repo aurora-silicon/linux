@@ -801,8 +801,8 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
+				struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -972,6 +972,19 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	/* Lent to another display's pair: this one waits until the pair stopped. */
+	if (dcp_peer_recall_v27(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_take(route, xbar);
+	dcp_peer_taken_v27(route->dcp, !ret);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -1072,6 +1085,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	if (dcp->active_typec_route == route)
 		WRITE_ONCE(dcp->active_typec_route, NULL);
 	dcp_ext_idle_kick(dcp);
+	dcp_peer_freed_v27(dcp);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
 		/*
@@ -3274,6 +3288,9 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			return dcp_typec_port_busy(port, route->dcp);
 
 		ret = dcp_typec_route_activate(best, best->xbar);
+		/* Recalled from another display's pair: routed when that stopped. */
+		if (ret == -EBUSY && READ_ONCE(best->dcp->peer_owner))
+			return dcp_typec_port_busy(port, best->dcp);
 		if (ret)
 			return ret;
 		port->owner = best;
@@ -7068,6 +7085,13 @@ void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms)
 	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, msecs_to_jiffies(delay_ms));
 }
 
+/* @dcp's pair gave its second engine back: route the display that waits. */
+void dcp_fabric_peer_returned(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_peer_returned, dcp);
+	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, 0);
+}
+
 /* typec_hybrid_first was written: apply it now, past any cooldown. */
 static void dcp_fabric_hybrid_policy_changed(void)
 {
@@ -7115,6 +7139,15 @@ static void dcp_hybrid_work(struct work_struct *work)
 	bool unyielded = false;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (self->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		unsigned long delay;
+
+		dcp_typec_pipeline_freed();
+		delay = dcp_peer_lend_check_v27(self);
+		if (delay)
+			mod_delayed_work(system_freezable_wq, &self->hybrid_wq, delay);
+		return;
+	}
 	if (dcp_hybrid_moved && time_before(jiffies, dcp_hybrid_moved + cooldown)) {
 		mod_delayed_work(system_freezable_wq, &self->hybrid_wq,
 				 dcp_hybrid_moved + cooldown - jiffies);

@@ -10,7 +10,8 @@
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
+	       (dcp->hw.v27_peer_role == DCP_PEER_SHARED ||
+		of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit"));
 }
 
 /*
@@ -43,9 +44,14 @@ static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *display
 		*displays = present;
 	if (engines)
 		*engines = count;
+	/* A lent engine goes to the display that asked for it, no spare is kept. */
+	if (dcp->hw.v27_peer_role == DCP_PEER_SHARED)
+		return dcp->peer_recalled;
 	/* The pair this driver sets up takes one engine more. */
 	return !dcp_fabric_merged_fits(present, 1, count);
 }
+
+static void dcp_peer_lend_again_locked(struct apple_dcp *dcp);
 
 /* More than the display processors of any board with the limit. */
 #define DCP_PEER_LIMIT_DISPLAYS	8
@@ -76,13 +82,15 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 
 			if (!p || !dcp_peer_limit_applies(p))
 				continue;
+			dcp_peer_lend_again_locked(p);
 			limited = dcp_peer_limited_locked(p, &displays, &engines);
 			if (limited == p->peer_limited)
 				continue;
 			p->peer_limited = limited;
 			/* Only a display with merged modes has a peer reserved. */
 			con = READ_ONCE(p->connector);
-			if (!con || !READ_ONCE(con->connected) || !p->peer_reserved ||
+			if (!con || !READ_ONCE(con->connected) ||
+			    (!p->peer_reserved && !p->peer_granted) ||
 			    n == ARRAY_SIZE(probe))
 				continue;
 			dev_info(p->dev, "platform limit: %u external displays on %u engines: %s\n",
@@ -227,6 +235,19 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 	return released;
 }
 
+/* Whether no display uses @peer's outputs, nor waits for them. */
+static bool dcp_peer_outputs_free(struct apple_dcp *dcp, struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	if (peer->fixed_phy || peer->active_typec_route ||
+	    (peer->connector && READ_ONCE(peer->connector->connected)))
+		return false;
+	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED)
+		return !peer->nr_typec_routes;
+	return !peer->peer_taken && !READ_ONCE(peer->typec_cable_connected) &&
+	       (!peer->peer_promised || time_after(jiffies, peer->peer_promised));
+}
+
 /*
  * The hybrid's fixed PHY and Type-C routes stay on the primary. Its peer
  * has no connector and never takes a route. Unlike the automatic pool it
@@ -238,8 +259,7 @@ static bool dcp_peer_matches_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 
 	lockdep_assert_held(&dcp_peer_lock);
 	if (!peer || !READ_ONCE(peer->active) || peer->crashed || peer->peer_unbinding ||
-	    peer->peer_reserved || peer->fixed_phy || peer->nr_typec_routes ||
-	    peer->active_typec_route || (peer->connector && peer->connector->connected) ||
+	    peer->peer_reserved || !dcp_peer_outputs_free(dcp, peer) ||
 	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
 	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
 	    !dcp_peer_index_allowed(dcp->index, peer->index) ||
@@ -253,8 +273,9 @@ static bool dcp_peer_matches_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 	    peer->dptxport[0].connected || peer->dptxport[1].connected)
 		return false;
 
-	if (dcp->hw.v27_peer_role == DCP_PEER_AUTO)
-		return peer->hw.v27_peer_role == DCP_PEER_AUTO;
+	if (dcp->hw.v27_peer_role == DCP_PEER_AUTO ||
+	    dcp->hw.v27_peer_role == DCP_PEER_SHARED)
+		return peer->hw.v27_peer_role == dcp->hw.v27_peer_role;
 
 	return dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
 	       peer->hw.v27_peer_role == DCP_PEER_SECONDARY &&
@@ -306,6 +327,202 @@ void dcp_peer_service_lost_v27(struct apple_dcp *dcp)
 	dcp_peer_release_locked(owner);
 }
 
+#define DCP_PEER_PROMISE_MS	5000
+
+static bool dcp_peer_pair_live_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp *peer = dcp->peer_reserved;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	return dcp->peer_transition_active || dcp->peer_frames.active ||
+	       dcp->peer_tiling.vftg || dcp->peer_tiling.member ||
+	       (peer && (peer->peer_tiling.vftg || peer->peer_tiling.member));
+}
+
+/* Give the recalled peer of a stopped pair back, for the display that waits. */
+static bool dcp_peer_give_back_locked(struct apple_dcp *dcp)
+{
+	struct apple_dcp *peer = dcp->peer_reserved;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!peer || !dcp->peer_recalled)
+		return false;
+	if (dcp->peer_tiling.display_id_valid && peer->peer_tiling.display_id_valid) {
+		dcp->peer_saved_ids[0] = dcp->peer_tiling.display_id;
+		dcp->peer_saved_ids[1] = peer->peer_tiling.display_id;
+	} else {
+		dcp->peer_granted = false;
+	}
+	if (!dcp_peer_release_locked(dcp))
+		return false;
+	peer->peer_promised = (jiffies + msecs_to_jiffies(DCP_PEER_PROMISE_MS)) ?: 1;
+	dev_info(dcp->dev, "%s given back for a second display\n", dev_name(peer->dev));
+	return true;
+}
+
+/*
+ * A display takes @peer, which may be lent as the second engine of another
+ * display's pair. Until dcp_peer_taken_v27() no pair may reserve it again.
+ * An unused reservation ends here. A running pair is
+ * recalled: its connector's hotplug has dcp_peer_limit_update_v27() withdraw
+ * the modes that need it, and the mode set that follows stops the pair
+ * (dcp_peer_give_back_locked()). Returns whether @peer is still in use; the
+ * waiting display is then routed by dcp_fabric_peer_returned().
+ */
+bool dcp_peer_recall_v27(struct apple_dcp *peer)
+{
+	struct apple_connector *con;
+	struct apple_dcp *owner;
+	bool asked, busy;
+
+	if (peer->hw.v27_peer_role != DCP_PEER_SHARED)
+		return false;
+	scoped_guard(mutex, &dcp_peer_lock) {
+		peer->peer_promised = 0;
+		owner = peer->peer_owner;
+		if (!owner) {
+			peer->peer_taken = true;
+			return false;
+		}
+		asked = owner->peer_recalled;
+		owner->peer_recalled = true;
+		busy = dcp_peer_pair_live_locked(owner) || !dcp_peer_give_back_locked(owner);
+		if (!busy) {
+			peer->peer_promised = 0;
+			peer->peer_taken = true;
+		}
+		con = READ_ONCE(owner->connector);
+	}
+	if (con && !asked)
+		dcp_queue_hotplug(con);
+	return busy;
+}
+
+/* The route that took @peer is up, or has failed. */
+void dcp_peer_taken_v27(struct apple_dcp *peer, bool routed)
+{
+	if (peer->hw.v27_peer_role != DCP_PEER_SHARED)
+		return;
+	scoped_guard(mutex, &dcp_peer_lock)
+		peer->peer_taken = false;
+	if (!routed)
+		dcp_peer_freed_v27(peer);
+}
+
+/*
+ * No display uses @peer any more. Have each display it was recalled from
+ * looked at again, once the fabric is done with the route that ended.
+ */
+void dcp_peer_freed_v27(struct apple_dcp *peer)
+{
+	struct drm_crtc *crtc;
+
+	if (peer->hw.v27_peer_role != DCP_PEER_SHARED || !peer->crtc)
+		return;
+	guard(mutex)(&dcp_peer_lock);
+	drm_for_each_crtc(crtc, peer->crtc->base.dev) {
+		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+		if (p && p != peer && p->peer_recalled && !p->peer_unbinding)
+			dcp_fabric_peer_returned(p);
+	}
+}
+
+/*
+ * The waiting displays were routed: @dcp's own may have its pair back if its
+ * peer is still free. Returns the time to look again while the peer is
+ * promised to a display that has not come for it, or 0.
+ */
+unsigned long dcp_peer_lend_check_v27(struct apple_dcp *dcp)
+{
+	struct apple_connector *con;
+	struct drm_crtc *crtc;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED || !dcp->crtc)
+		return 0;
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (!dcp->peer_recalled || dcp->peer_reserved || dcp->peer_unbinding)
+			return 0;
+		drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
+			struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+			unsigned long now = jiffies;
+
+			if (p && p != dcp && p->peer_promised &&
+			    !time_after(now, p->peer_promised))
+				return p->peer_promised - now + 1;
+		}
+		con = READ_ONCE(dcp->connector);
+	}
+	/* Its hotplug work reserves the peer: dcp_peer_limit_update_v27(). */
+	if (con)
+		dcp_queue_hotplug(con);
+	return 0;
+}
+
+/* The display that took @dcp's peer left: reserve it again for the pair. */
+static void dcp_peer_lend_again_locked(struct apple_dcp *dcp)
+{
+	struct drm_crtc *crtc;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!dcp->peer_recalled || dcp->peer_reserved || dcp->peer_owner ||
+	    dcp->peer_unbinding || dcp->crashed)
+		return;
+	if (!dcp->peer_granted) {
+		dcp->peer_recalled = false;
+		return;
+	}
+	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
+		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+		if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner)
+			continue;
+		dcp->peer_reserved = p;
+		p->peer_owner = dcp;
+		dcp->peer_tiling.display_id = dcp->peer_saved_ids[0];
+		p->peer_tiling.display_id = dcp->peer_saved_ids[1];
+		dcp->peer_tiling.display_id_valid = p->peer_tiling.display_id_valid = true;
+		dcp->peer_recalled = false;
+		return;
+	}
+}
+
+/* Half the time dptxport_set_hpd() gives the firmware: hints can come during it. */
+#define DCP_PEER_START_MS	500
+
+/* Whether the free engine that could be @dcp's peer is still starting. */
+static bool dcp_peer_starting(struct apple_dcp *dcp)
+{
+	struct drm_crtc *crtc;
+
+	guard(mutex)(&dcp_peer_lock);
+	if (dcp->peer_reserved || dcp->peer_unbinding || dcp->crashed)
+		return false;
+	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
+		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+		if (p && p->hw.v27_peer_role == DCP_PEER_SHARED &&
+		    dcp_peer_index_allowed(dcp->index, p->index) &&
+		    !p->crashed && !p->peer_unbinding && dcp_peer_outputs_free(dcp, p) &&
+		    (!READ_ONCE(p->active) || !dptx_service_available(&p->dptxport[0])))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The engines start side by side, at boot and after a sleep. A display that is
+ * there from the start may be described first: without its peer it would keep
+ * one engine's modes until it is plugged in again.
+ */
+static void dcp_peer_wait_start(struct apple_dcp *dcp)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(DCP_PEER_START_MS);
+
+	while (dcp_peer_starting(dcp) && time_before(jiffies, end))
+		msleep(20);
+}
+
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size)
 {
@@ -329,6 +546,8 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	memset(&r->allocation, 0, sizeof(r->allocation));
 	if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
 		return 0;
+	if (extra == 1 && dcp->hw.v27_peer_role == DCP_PEER_SHARED)
+		dcp_peer_wait_start(dcp);
 
 	mutex_lock(&dcp_peer_lock);
 	if (dcp->peer_unbinding || dcp->crashed) {
@@ -339,12 +558,16 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		mutex_unlock(&dcp_peer_lock);
 		return 0;
 	}
+	dcp->peer_granted = false;
+	/* A new display takes whichever engine is free now. */
+	if (!dcp->peer_reserved)
+		dcp->peer_recalled = false;
 	if (!extra || (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
 		       (extra != 1 || (r->hints[0] & 2)))) {
 		struct device *peer_dev = NULL;
 
 		released = dcp_peer_release_locked(dcp);
-		if (released && released->hw.v27_peer_role == DCP_PEER_AUTO &&
+		if (released && released->hw.v27_peer_role != DCP_PEER_SECONDARY &&
 		    !released->peer_unbinding &&
 		    READ_ONCE(released->ext_idle_state) != DCP_EXT_IDLE_CLOSED)
 			peer_dev = dcp_peer_idle_get_locked(released);
@@ -447,6 +670,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * T6050 limited-dual-pipe flag (byte9 bit1) remains clear.
 	 */
 	dcp->peer_release_pending = false;
+	dcp->peer_granted = true;
 	r->primary_id = cpu_to_le32(dcp->index);
 	r->peer_id = cpu_to_le32(peer->index);
 	r->extra_pipes = extra;

@@ -493,6 +493,7 @@ struct dcp_expected_reg {
 enum dcp_peer_role_v27 {
 	DCP_PEER_NONE,
 	DCP_PEER_AUTO,		/* Reserve any eligible higher endpoint. */
+	DCP_PEER_SHARED,	/* As auto; a peer has outputs, lent while unused. */
 	DCP_PEER_PRIMARY,	/* May reserve only the dedicated secondary. */
 	DCP_PEER_SECONDARY,	/* No physical output of its own. */
 };
@@ -988,6 +989,18 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/*
+	 * DCP_PEER_SHARED, under dcp_peer_lock. A display needs this one's peer
+	 * for itself: no pair until it leaves. The firmware's allocation for
+	 * this display includes a peer, and its display IDs outlive the
+	 * reservation. A peer given back is kept for that display until then,
+	 * and taken while that display's route comes up.
+	 */
+	bool peer_recalled;
+	bool peer_granted;
+	u32 peer_saved_ids[2];
+	unsigned long peer_promised;
+	bool peer_taken;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */
