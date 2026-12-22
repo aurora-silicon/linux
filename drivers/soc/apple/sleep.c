@@ -168,7 +168,7 @@ struct aura_s2r_mailbox {
 #define WDT_WD2_CTL_IRQ_STATUS	BIT(1)
 #define WDT_TICKS_PER_S		24000000
 /* The sleep's own safety net: ADT /arm-io/wdt simple-reconfig-wdog-icc-time. */
-#define WDT_SLEEP_SECS		5
+#define WDT_SLEEP_SECS		12	/* TEST B25: 5 */
 /* Device suspend and resume can take a while, and nothing else recovers a hang in them. */
 #define WDT_SUSPEND_SECS	120
 
@@ -8185,6 +8185,19 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 static void t8142_mem_save(struct apple_sleep *s);
 static void t8142_clk_save(struct apple_sleep *s);
 
+/* TEST B25: the wake sources latched at @where. Reads only, from the block sleep_wake_arm() uses. */
+static void sleep_b25_status(struct apple_sleep *s, const char *where)
+{
+	char line[160];
+	int i, n = 0;
+
+	for (i = 0; i < s->soc->wake_words && i < WAKE_WORDS; i++)
+		n += scnprintf(line + n, sizeof(line) - n, " %08x/%08x",
+			       readl(s->wake + s->soc->wake_status + i * 4),
+			       readl(s->wake + s->soc->wake_mask + i * 4));
+	dev_info(s->dev, "TEST B25 %s: wake status/mask%s\n", where, line);
+}
+
 static int apple_sleep_enter(suspend_state_t state)
 {
 	struct apple_sleep *s = apple_sleep;
@@ -8478,10 +8491,14 @@ static int apple_sleep_enter(suspend_state_t state)
 		ret = -EBUSY;
 	/* As on macOS, the display goes off before the GPU. */
 	if (!ret) {
+		if (!s->soc->own_wake)
+			sleep_b25_status(s, "before the display");
 		sleep_note(s, 0x41);
 		ret = sleep_display_off(s);
 	}
 	if (!ret) {
+		if (!s->soc->own_wake)
+			sleep_b25_status(s, "last point to turn back");
 		sleep_note(s, 0x43);
 		ret = apple_sleep_enclave_stop(s);
 	}
@@ -8544,6 +8561,8 @@ static int apple_sleep_enter(suspend_state_t state)
 
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	pm_set_resume_via_firmware();
+	if (!s->soc->own_wake)
+		sleep_b25_status(s, "just before the commit");
 	sleep_note(s, 0x4a);
 	ret = cpu_suspend(0, apple_sleep_commit);
 	if (ret)
