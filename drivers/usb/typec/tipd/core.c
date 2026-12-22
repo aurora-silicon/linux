@@ -1625,7 +1625,7 @@ static void cd321x_update_work(struct work_struct *work)
 	bool new_connected = st.status & TPS_STATUS_PLUG_PRESENT;
 	u32 reset = 0;
 
-	if (cd321x->pm.force_reconnect)
+	if (cd321x->pm.force_reconnect || cd321x->safe_due)
 		reset |= CD321X_DP_RESET_FORCED;
 	if (st.status_changed & TPS_STATUS_PLUG_PRESENT)
 		reset |= CD321X_DP_RESET_PLUG;
@@ -1698,6 +1698,12 @@ static void cd321x_update_work(struct work_struct *work)
 		reset |= CD321X_DP_RESET_PARTNER;
 	if (!new_connected)
 		reset |= CD321X_DP_RESET_UNPLUG;
+	/*
+	 * A retry reads the port afresh and finds no change any more. If this one ends before
+	 * SAFE went through, the retry has to take the connection down all the same: the display
+	 * route takes no other state until then.
+	 */
+	cd321x->safe_due = !new_connected || was_disconnected;
 
 	/* DisplayPort pin D joining the running USB 3 link keeps the role. */
 	bool dp_joins = dp_mode_changed && !was_disconnected && new_role == old_role &&
@@ -1790,6 +1796,7 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x->state = old_state;
 			goto retry;
 		}
+		cd321x->safe_due = false;
 		cd321x->dp_status = 0;
 		cd321x->dp_conf = 0;
 		cd321x->display_route_active = false;
@@ -1966,6 +1973,7 @@ retry:
 		cd321x->pm.force_reconnect = false;
 		cd321x->pm.provider_busy = false;
 		cd321x->state_valid = false;
+		cd321x->safe_due = false;
 		dev_err(tps->dev, "Type-C provider shut down; automatic retries stopped\n");
 		tipd_boot_order_done(tps);
 		return;
