@@ -1124,7 +1124,7 @@ struct dwc3 {
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
-struct props { bool xhci_run_in_s2idle; };
+struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
 struct dwc3_probe_data { struct dwc3 *dwc; void *res; bool ignore_clocks_and_resets,skip_core_init_mode;
     int initial_role;struct props properties; };
 struct atcphy_hw { int gen; };

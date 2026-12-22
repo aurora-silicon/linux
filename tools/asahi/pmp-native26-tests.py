@@ -9,8 +9,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / 'drivers/pmdomain/apple/pmp-report.c').read_text()
+match_table = re.search(
+    r'static const struct of_device_id apple_pmp_t8122_25g83_report_match\[\] = \{.*?\n\};',
+    source, re.S)
+assert match_table
 start = source.index('static int apple_pmp_native_records(')
-body = source[start:source.index('\n}', start)+2]
+body = match_table.group() + '\n' + source[start:source.index('\n}', start)+2]
 floor_gov = re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-floor-gov.h').read_text(), flags=re.M)
 validation = floor_gov + '\n' + re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-report-validation.h').read_text(), flags=re.M)
 pre = r'''
@@ -28,11 +32,12 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 static u32 get_unaligned_le32(const void *p) { const u8 *b=p; return (u32)b[0]|(u32)b[1]<<8|(u32)b[2]<<16|(u32)b[3]<<24; }
 static u64 get_unaligned_le64(const void *p) { return get_unaligned_le32(p)|(u64)get_unaligned_le32((const u8 *)p+4)<<32; }
 static void put32(u32 v,void *p) { u8 *b=p; for(unsigned i=0;i<4;i++) b[i]=v>>(8*i); }
-struct device_node { bool available; struct device_node *report; };
+struct device_node { bool available; struct device_node *report; const char *compatible; };
+struct of_device_id { const char *compatible; };
 struct device { struct device_node *of_node; };
 struct apple_pmp_report { struct device *dev; struct device_node *native_pmp; };
 static struct device_node chosen, report, suppliers[2];
-static bool board=true, native=true, optin=true, baduuid;
+static bool native=true, optin=true, baduuid;
 static int nodes=1, nt=20*0x7c, ng=8, nr=64;
 static u8 table[20*0x7c], group[8], ranges[64];
 #define dev_info(...) ((void)0)
@@ -41,8 +46,13 @@ static u8 table[20*0x7c], group[8], ranges[64];
 static struct device_node *of_find_node_by_path(const char *p) { (void)p; return &chosen; }
 static void of_node_put(struct device_node *p) { (void)p; }
 static struct device_node *of_node_get(struct device_node *p) { return p; }
-static bool of_machine_is_compatible(const char *c) { (void)c; return board; }
-static bool of_device_is_compatible(struct device_node *p,const char *c) { (void)p;(void)c;return native; }
+static const struct of_device_id *of_match_node(const struct of_device_id *m,
+						const struct device_node *p) {
+ if (!native || !p || !p->compatible) return NULL;
+ for (; m && m->compatible && m->compatible[0]; m++)
+  if (!strcmp(m->compatible, p->compatible)) return m;
+ return NULL;
+}
 static bool of_device_is_available(struct device_node *p) { return p->available; }
 static struct device_node *of_parse_phandle(struct device_node *p,const char *k,int i) { (void)k;(void)i;return p->report; }
 static const char *opt_aurora, *opt_asahi;
@@ -79,7 +89,8 @@ static int aurora_chosen_read_string(struct device_node *p,const char *k,const c
 '''
 main = r'''
 static void reset(void) {
- board=native=optin=true;baduuid=false;nodes=1;nt=sizeof(table);ng=8;nr=64;
+ native=optin=true;baduuid=false;nodes=1;nt=sizeof(table);ng=8;nr=64;
+ report.compatible="apple,t8122-pmp-25g83-report";
  opt_aurora=NULL;opt_aurora_len=0;opt_asahi="1";opt_asahi_len=2;
  memset(table,0,sizeof(table));memset(group,0,sizeof(group));memset(ranges,0,sizeof(ranges));
  for(unsigned i=0;i<20;i++) put32(100+i,table+i*0x7c);
@@ -94,15 +105,17 @@ static void reset(void) {
 static int admit(void) { struct device d={.of_node=&report};struct apple_pmp_report r={.dev=&d};return apple_pmp_native_records(&r); }
 int main(void) {
  reset();assert(!admit());
- reset();optin=false;opt_asahi=NULL;board=false;assert(!admit()); /* Off leaves the old path intact. */
+ reset();report.compatible="apple,j613-25g83-pmp-report";assert(!admit()); /* Legacy compatible accepted. */
+ reset();optin=false;opt_asahi=NULL;assert(!admit()); /* Off leaves the old path intact. */
  /* aurora,j613-25g83-dcpext alone admits; empty/NUL/unterminated aurora falls back to asahi; "0" overrides. */
- reset();opt_aurora="1";opt_aurora_len=2;opt_asahi=NULL;board=false;assert(admit());
- reset();opt_aurora="";opt_aurora_len=0;board=false;assert(admit());
- reset();opt_aurora="";opt_aurora_len=1;board=false;assert(admit());
- reset();opt_aurora="0";opt_aurora_len=1;board=false;assert(admit());
- reset();opt_aurora="0";opt_aurora_len=2;board=false;assert(!admit());
+ reset();opt_aurora="1";opt_aurora_len=2;opt_asahi=NULL;assert(!admit());
+ reset();opt_aurora="1";opt_aurora_len=2;opt_asahi=NULL;baduuid=true;assert(admit());
+ reset();opt_aurora="";opt_aurora_len=0;baduuid=true;assert(admit());
+ reset();opt_aurora="";opt_aurora_len=1;baduuid=true;assert(admit());
+ reset();opt_aurora="0";opt_aurora_len=1;baduuid=true;assert(admit());
+ reset();opt_aurora="0";opt_aurora_len=2;baduuid=true;assert(!admit());
  reset();native=false;assert(!admit());
- reset();board=false;assert(admit());
+ reset();report.compatible="apple,t8122-pmp-v2-report";assert(!admit());
  reset();nodes=0;assert(admit());
  reset();nodes=2;assert(admit());
  reset();baduuid=true;assert(admit());

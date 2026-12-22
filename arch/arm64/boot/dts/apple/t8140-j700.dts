@@ -1926,7 +1926,7 @@
 	apple,afe-reset-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
 
 	multi-touch {
-		compatible = "apple,j700-multitouch";
+		compatible = "apple,c1fe-multitouch", "apple,j700-multitouch";
 		firmware-name = "apple/tpmtfw-j700.bin";
 		apple,power-method = <2>;
 		apple,touch-states;

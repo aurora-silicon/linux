@@ -2043,20 +2043,9 @@ typedef uint32_t __le32;
 #define dev_err(...) ((void)0)
 #define dev_warn_once(...) ((void)0)
 #define dev_info_once(...) ((void)0)
-struct device_node { bool internal, external, present; int length; };
+struct device_node { bool present; int length; };
 struct device { struct device_node *of_node; };
 struct apple_dcp { struct { int iomfb_method_profile; } hw; struct device *dev; bool crashed; };
-static bool j700 = true;
-static bool of_machine_is_compatible(const char *name)
-{
-	assert(!strcmp(name, "apple,j700"));
-	return j700;
-}
-static bool of_device_is_compatible(struct device_node *n, const char *name)
-{
-	return (!strcmp(name, "apple,t8140-dcp") && n->internal) ||
-	       (!strcmp(name, "apple,t8140-dcpext") && n->external);
-}
 static bool of_property_present(struct device_node *n, const char *name)
 {
 	(void)name;
@@ -2085,7 +2074,7 @@ static const void *memchr_inv(const void *p, int value, size_t size)
     suffix = r'''
 int main(void)
 {
-	struct device_node node = { .external = true };
+	struct device_node node = { 0 };
 	struct device dev = { .of_node = &node };
 	struct apple_dcp dcp = { .dev = &dev, .hw.iomfb_method_profile = 2 };
 	struct dcp_h17p_provider_request req = { .scope = { 'V', 'O', 'R', 'P' }, .capacity = 0xc00 };
@@ -2094,28 +2083,42 @@ int main(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(provider_properties); i++) {
 		memset(&reply, 0xff, sizeof(reply));
 		strcpy(req.name, provider_properties[i].name);
-		assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
-		assert(!dcp.crashed && reply.length == provider_properties[i].length);
-		if (reply.length)
-			assert(!memcmp(reply.data, provider_properties[i].legacy_data, reply.length));
+		dcp.crashed = false;
+		if (provider_properties[i].length) {
+			/* Absent required DT property must fail closed. */
+			node.present = false;
+			node.length = 0;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+
+			/* Present DT property with wrong length must fail closed. */
+			dcp.crashed = false;
+			node.present = true;
+			node.length = (int)provider_properties[i].length - 1;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+
+			/* Present DT property with exact length succeeds. */
+			dcp.crashed = false;
+			node.length = (int)provider_properties[i].length;
+			assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
+			assert(!dcp.crashed && reply.length == provider_properties[i].length);
+			assert(reply.data[0] == 0x5a && reply.data[reply.length - 1] == 0x5a);
+		} else {
+			/* Known-absent empty property succeeds when absent and fails if present. */
+			node.present = false;
+			node.length = 0;
+			assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
+			assert(!dcp.crashed && reply.length == 0);
+
+			node.present = true;
+			node.length = 4;
+			assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+		}
 		cases++;
 	}
-	strcpy(req.name, "power-lut-data-x");
-	j700 = false;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	j700 = true; dcp.crashed = false; dcp.hw.iomfb_method_profile = 3;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	node.external = false; node.internal = true; dcp.crashed = false;
-	assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && !dcp.crashed);
-	node.internal = false; node.external = true; node.present = true; node.length = 3;
-	dcp.hw.iomfb_method_profile = 2; dcp.crashed = false;
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
-	node.length = 4; dcp.crashed = false;
-	assert(trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && !dcp.crashed);
-	assert(reply.length == 4 && reply.data[0] == 0x5a);
+	dcp.crashed = false;
 	strcpy(req.name, "unqualified-property");
-	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req));
-	printf("PASS %u provider payloads and scope/length rejection cases\n", cases);
+	assert(!trampoline_provider_property_h17p(&dcp, 400, &reply, &req) && dcp.crashed);
+	printf("PASS %u provider payloads and missing/length rejection cases\n", cases);
 	return 0;
 }
 '''
@@ -2620,6 +2623,12 @@ static unsigned int peer_checks;
 static int dcp_peer_check_v27(struct apple_dcp *d, struct drm_atomic_commit *s,
     struct drm_crtc_state *c)
 { (void)s; (void)c; assert(d->fw_compat == DCP_FIRMWARE_V_27_0); peer_checks++; return d->peer_check; }
+/* An overlay over an XRGB primary, refused where its X byte becomes alpha. */
+static bool opaque_x, overlays_xrgb;
+static bool iomfb_v27_opaque_x_offers_xrgb(struct apple_dcp *d)
+{ assert(d->fw_compat == DCP_FIRMWARE_V_27_0); return opaque_x; }
+static bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *c)
+{ (void)c; return overlays_xrgb; }
 static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return -ENODEV; }
 static bool iomfb_m4_has_ctm(struct apple_dcp *d) { (void)d; assert(false); return false; }
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
@@ -2819,6 +2828,21 @@ FW27_VRR    dcp.crashed = true;
     dcp.vrr_enabled = false;
     dcp.vrr_failed = false;
     dcp.peer_check = 0;
+    /* An overlay over XRGB: only firmware 27 without opaque-X refuses it. */
+    state.crtc.enable = true;
+    state.crtc.vrr_enabled = false;
+    state.old_crtc.vrr_enabled = false;
+    for (unsigned int fw27 = 0; fw27 < 2; fw27++)
+    for (unsigned int opaque = 0; opaque < 2; opaque++)
+    for (unsigned int over = 0; over < 2; over++) {
+        dcp.fw_compat = fw27 ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+        opaque_x = opaque;
+        overlays_xrgb = over;
+        assert(dcp_crtc_atomic_check(&crtc, &state) ==
+               (fw27 && !opaque && over ? -EINVAL : 0));
+        cases++;
+    }
+    opaque_x = overlays_xrgb = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
     /* Template-driven 12.3/13.5/14.7_tpl DCPs program VRR inside iomfb_modeset(). */
     const enum dcp_firmware_version tpl_fws[] = {

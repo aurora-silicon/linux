@@ -216,10 +216,27 @@ static void of_node_put(struct device_node *node)
 		node->refs--;
 	}
 }
+
+struct of_device_id {
+	const char *compatible;
+};
+
 static bool of_device_is_compatible(const struct device_node *node,
 				    const char *name)
 {
 	return node && node->compatible && !strcmp(node->compatible, name);
+}
+
+static const struct of_device_id *
+of_match_node(const struct of_device_id *matches,
+	      const struct device_node *node)
+{
+	if (!matches || !node)
+		return NULL;
+	for (; matches->compatible && matches->compatible[0]; matches++)
+		if (of_device_is_compatible(node, matches->compatible))
+			return matches;
+	return NULL;
 }
 static bool of_device_is_available(const struct device_node *node)
 {
@@ -546,7 +563,7 @@ static void reset(void)
 				      .child = &entry17 };
 	extra_report = (struct device_node){ 0 };
 	report25 = (struct device_node){
-		.compatible = "apple,j613-25g83-pmp-report", .available = true
+		.compatible = "apple,t8122-pmp-25g83-report", .available = true
 	};
 	entry7 =
 		(struct device_node){ .compatible =
@@ -790,6 +807,11 @@ int main(void)
 	    supplier_node.report = &report14, -ENODEV, 0, 0);
 	/* Native25 dispatch is untouched, even on another machine/config. */
 	RUN(supplier_node.has_report = true; supplier_node.report_cells = 1;
+	    supplier_node.report = &report25; machine = "apple,t8122", 0, 0, 1);
+	assert(poll_calls == 1);
+	/* Legacy j613-25g83 compatible remains accepted. */
+	RUN(supplier_node.has_report = true; supplier_node.report_cells = 1;
+	    report25.compatible = "apple,j613-25g83-pmp-report";
 	    supplier_node.report = &report25; machine = "apple,t8122", 0, 0, 1);
 	assert(poll_calls == 1);
 	/* Preserve the existing native25 first-phandle behaviour as well. */
