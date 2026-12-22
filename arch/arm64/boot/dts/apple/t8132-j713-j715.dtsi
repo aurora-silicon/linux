@@ -13,6 +13,11 @@
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>
 
+/* The Touch ID sensor here runs in SPI mode 2 (the J604's in mode 1). */
+&mesa {
+	spi-cpol;
+};
+
 &typec0 {
 	label = "USB-C native client";
 };
