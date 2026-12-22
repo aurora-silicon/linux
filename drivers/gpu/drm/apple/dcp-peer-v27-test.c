@@ -1022,7 +1022,16 @@ static void dcp_peer_shared_refused_mode_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 0U);
 
 		f->reject_insert = true;
+		/* Once more by the hotplug work, which an invalid mode set queues. */
+		dcp->mode_state.changing = true;
+		dcp->mode_state.invalidated = false;
 		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+		dcp->mode_state.changing = false;
+		KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+		KUNIT_EXPECT_EQ(test, dcp->peer_failures, i - 1);
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+		KUNIT_EXPECT_EQ(test, dcp->peer_failures, i);
 		f->reject_insert = false;
 		KUNIT_EXPECT_TRUE(test, flush_work(&f->connector.hotplug_wq) ||
 				  atomic_read(&f->connector.hotplug_reasons));
@@ -1041,9 +1050,73 @@ static void dcp_peer_shared_refused_mode_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
 		KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	}
-	/* Not tried without end. */
+	/* Not tried without end, but again some time later, as with a new cable. */
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	dcp->peer_failed_at = jiffies - msecs_to_jiffies(DCP_PEER_FAILED_MS) - 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+
+	/* The work doesn't retry during an enable: withdrawn at once. */
+	dcp->typec_enable_pending = true;
+	f->reject_insert = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	flush_work(&f->connector.hotplug_wq);
+	dcp->connector = NULL;
+}
+
+/* What only got in the way costs a retry, not the fast mode. */
+static void dcp_peer_shared_busy_mode_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->merge = true;
+	dcp->mode_state.changing = true;
+	device_lock(f->peer->dev);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EBUSY);
+	device_unlock(f->peer->dev);
+	KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	dcp->mode_state.changing = false;
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pair_retried || dcp->peer_dark);
+
+	/* The slower mode has to stop the pair first and can't: set it again. */
+	dcp->mode_state.changing = true;
+	dcp->mode_state.invalidated = false;
+	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(f->peer));
+	device_lock(f->peer->dev);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EBUSY);
+	device_unlock(f->peer->dev);
+	KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
+	dcp->mode_state.changing = false;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+}
+
+/* The link of an enable lists no fast mode after all. */
+static void dcp_peer_shared_lost_mode_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_report_v27, dcp_peer_test_report);
+	INIT_WORK(&f->connector.hotplug_wq, dcp_peer_test_hotplug);
+	f->connector.connected = true;
+	dcp->connector = &f->connector;
+	f->drm.mode_config.num_crtc = 2;
+	dcp_peer_test_reports = dcp_peer_test_bad = 0;
+	for (unsigned int i = 0; i < 2 * DCP_PEER_LOST_MODES; i++) {
+		dcp_peer_mode_lost_v27(dcp);
+		dcp_peer_limit_update_v27(&f->drm);
+	}
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, DCP_PEER_LOST_MODES);
+	flush_work(&f->connector.hotplug_wq);
 	dcp->connector = NULL;
 }
 
@@ -1099,6 +1172,8 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_failed_mode_test),
 	KUNIT_CASE(dcp_peer_shared_refused_mode_test),
 	KUNIT_CASE(dcp_peer_shared_late_recall_test),
+	KUNIT_CASE(dcp_peer_shared_busy_mode_test),
+	KUNIT_CASE(dcp_peer_shared_lost_mode_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
 	KUNIT_CASE(dcp_peer_refusal_test),
 	KUNIT_CASE(dcp_peer_partial_stop_test),

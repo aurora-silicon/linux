@@ -358,6 +358,9 @@ static int dcp_peer_modeset_once_v27(struct apple_dcp *dcp, u32 timing, u32 colo
 			.active = true,
 		};
 		dcp->peer_failures = 0;
+		dcp->peer_lost_modes = 0;
+		dcp->pair_retried = false;
+		dcp->peer_dark = false;
 		dev_info(dcp->dev, "paired DRM mode ready: timing=%u color=%u min_vrr=%#x\n",
 			 timing, color, min_vrr);
 	}
@@ -397,9 +400,11 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 {
 	int ret = dcp_peer_modeset_once_v27(dcp, timing, color, min_vrr, clock_khz);
 
-	/* -EOPNOTSUPP: one engine is to drive it, which it can't at this clock. */
-	if (ret && dcp_peer_needs_pair_v27(dcp, clock_khz))
-		dcp_peer_mode_failed_v27(dcp);
+	bool pair = dcp_peer_needs_pair_v27(dcp, clock_khz);
+
+	/* -EOPNOTSUPP: one engine is to drive it, which it can't at a pair's clock. */
+	if (ret && (pair || ret != -EOPNOTSUPP))
+		dcp_peer_mode_failed_v27(dcp, pair);
 	return ret;
 }
 
