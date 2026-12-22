@@ -11869,7 +11869,9 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		if (!port->hib_link_up) {
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-			apple_pcie_port_enable_irq(port);
+			/* Not on a port given up on, in this resume or an earlier one. */
+			if (!READ_ONCE(port->hib_config_blocked))
+				apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		if (!port->hib_cold) {
@@ -11891,7 +11893,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			WRITE_ONCE(port->hib_config_blocked, true);
 			apple_pcie_hib_disconnect_port(pcie, port);
 			port->hib_cold = false;
-			apple_pcie_port_enable_irq(port);
+			/* Its interrupt can stay asserted with nothing pending: leave it off. */
 			continue;
 		}
 		apple_pcie_port_enable_irq(port);
