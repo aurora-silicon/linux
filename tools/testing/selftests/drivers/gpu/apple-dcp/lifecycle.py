@@ -1735,7 +1735,7 @@ def teardown(root):
 
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
-        'dp': 'drivers/phy/apple/atc-j700-dp.h',
+        'dp': 'drivers/phy/apple/atc-t8140-dp.h',
         'tunnel': 'drivers/phy/apple/atc-tunnel.h',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
@@ -1917,7 +1917,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -2239,8 +2239,6 @@ static int __attribute__((unused)) iomfb_v14_7_external_prepare(struct apple_dcp
 static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 { assert(!"T6041 dcpext in a J700 scenario"); return false; }
 /* Nor a T8132 processor of either backend. */
-static bool __attribute__((unused)) apple_t8132_firmware_path(void)
-{ assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcp_m4_ready(const struct device_node *n)
 { (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcpext_m4_ready(const struct device_node *n)

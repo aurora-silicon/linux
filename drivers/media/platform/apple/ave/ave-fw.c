@@ -501,9 +501,7 @@ int ave_fw_probe(struct ave_dev *ave)
 					    of_device_is_compatible(dev->of_node,
 								    "apple,t6031-ave"),
 					    of_machine_is_compatible("apple,t6031") &&
-					    !of_machine_is_compatible("apple,t6032") &&
-					    (of_machine_is_compatible("apple,j514c") ||
-					     of_machine_is_compatible("apple,j516c")),
+					    !of_machine_is_compatible("apple,t6032"),
 					    of_machine_is_compatible("apple,t6034"));
 	if (ave->variant == &ave_t6031) {
 		struct platform_device *pdev = to_platform_device(dev);

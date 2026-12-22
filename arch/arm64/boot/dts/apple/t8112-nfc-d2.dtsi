@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Additional T8112 hardware resources. Keep unqualified blocks disabled. */
+/*
+ * AOP SPMI devices of the T8112 boards with the Stockholm NFC controller of ADT
+ * nfccModel 0xd2, at USID 0x8 (J415, J473). J413 and J493 have theirs at USID 0xc.
+ */
 
 &aop_spmi0 {
 	status = "okay";
@@ -11,7 +14,7 @@
 	};
 };
 
-/* NFC controller (Stockholm): identified once, then kept off, as on J413. */
+/* NFC controller (Stockholm): identified once, then kept off. */
 &aop_spmi1 {
 	status = "okay";
 

@@ -2570,6 +2570,7 @@ const fn classic_42(
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
+            | CHIP_F_ZLS_DEPTH_ONLY
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
@@ -2629,6 +2630,13 @@ const fn sksm_spec(
     aon_ptd_records: &'static [[u32; 3]],
     m5: Option<&'static M5Board>,
 ) -> ChipSpec {
+    /* The scratch model follows the register file: G17P registers under the HAL300 command layout
+     * take the Gen1 resource-list tier, and nothing else does. */
+    let g17p_regs = match m5 {
+        Some(board) => board.g17p_regs,
+        None => false,
+    };
+    assert!(matches!(rt_tier, crate::rt::Tier::Gen1Resources) == g17p_regs);
     ChipSpec {
         name,
         chip_id,
@@ -2797,7 +2805,6 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         49152,
         CHIP_F_NO_VERTEX_CLUSTERING
             | CHIP_F_SOFT_FAULTS_DEFAULT
-            | CHIP_F_ZLS_DEPTH_ONLY
             | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         2,
@@ -2821,7 +2828,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2838,7 +2845,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2854,7 +2861,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2876,8 +2883,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_PMP_GPU_PREP
             | CHIP_F_IDLE_POWER_OFF
             | CHIP_F_INC_PER_BINDING
-            | CHIP_F_SOFT_FAULTS_DEFAULT
-            | CHIP_F_ZLS_DEPTH_ONLY,
+            | CHIP_F_SOFT_FAULTS_DEFAULT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         8,
         0x03_0000_0000,
@@ -2993,7 +2999,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         200,
         TIER_HAL300,
         CmdAbi::SksmHal300,
-        crate::rt::Tier::M5,
+        crate::rt::Tier::Gen1Resources,
         CHIP_F_DUAL_ASC
             | CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES

@@ -3837,8 +3837,7 @@ static const char *const t6041_max_usbc2_nodes[] = {
 
 /*
  * The third USB-C processor of the M4 Max boards, dcpext3, as dcpext2's chain.
- * Its routes are the ones the device tree gives it, one per Type-C port: three
- * on the J614c/J616c, four on the J575c.
+ * Its routes are the ones the device tree gives it, one per Type-C port.
  */
 static const char *const t6041_max_usbc3_nodes[] = {
 	"/iommu@306340000",
@@ -3855,12 +3854,13 @@ static const struct gate_staged t6041_max_stages[] = {
 };
 
 /*
- * The J575c's USB-C chain: the crossbars of its four back Type-C ports
- * (ATC0-3), DARTs, mailbox, a route per port, dcpext1. The ports are also
- * USB3 ports, so the device tree enables the ATC PHYs' coprocessor
- * mailboxes, as the M4 Pro boards do: they are not part of the chain here.
+ * The USB-C chain of a board whose ATC3 is a fourth Type-C port: the crossbars
+ * of the four ports (ATC0-3), DARTs, mailbox, a route per port, dcpext1. The
+ * ports are also USB3 ports, so the device tree enables the ATC PHYs'
+ * coprocessor mailboxes, as the M4 Pro boards do: they are not part of the
+ * chain here.
  */
-static const char *const t6041_j575c_usbc_nodes[] = {
+static const char *const t6041_max_usbc_4port_nodes[] = {
 	"/mux@38324c000",
 	"/mux@38b24c000",
 	"/mux@39324c000",
@@ -3875,15 +3875,11 @@ static const char *const t6041_j575c_usbc_nodes[] = {
 	"/dcp@602e00000",
 };
 
-static const struct gate_staged t6041_j575c_usbc = {
-	"/iommu@602300000", t6041_j575c_usbc_nodes, ARRAY_SIZE(t6041_j575c_usbc_nodes),
-};
-
 /*
- * The J575c's second USB-C processor, as the J614c/J616c's, with a route to
- * the fourth port too. It shares the crossbars with dcpext1's chain.
+ * The second USB-C processor of such a board, with a route to the fourth port
+ * too. It shares the crossbars with dcpext1's chain.
  */
-static const char *const t6041_j575c_usbc2_nodes[] = {
+static const char *const t6041_max_usbc2_4port_nodes[] = {
 	"/iommu@606340000",
 	"/iommu@606300000",
 	"/mailbox@606e08000",
@@ -3894,37 +3890,47 @@ static const char *const t6041_j575c_usbc2_nodes[] = {
 	"/dcp@606e00000",
 };
 
-static const struct gate_staged t6041_j575c_usbc2 = {
-	"/iommu@606300000", t6041_j575c_usbc2_nodes, ARRAY_SIZE(t6041_j575c_usbc2_nodes),
-};
-
 /*
- * The J575c's HDMI chain. Its ATC3 is a USB-C port, and its HDMI port runs
- * through the LPDPTX PHY instead (t604x-j575-j773-hdmi.dtsi): that PHY's power,
- * the PHY, then dcpext0's chain.
+ * HDMI through the LPDPTX PHY instead of ATC3 (t604x-j575-j773-hdmi.dtsi): that
+ * PHY's power, the PHY, then dcpext0's chain.
  */
-static const char *const t6041_j575c_hdmi_nodes[] = {
+static const char *const t6041_max_lpdptx_hdmi_nodes[] = {
 	"/power-management@502280000/power-controller@360",
-	"/phy@51c200000",
+	T6041_LPDPTX_PHY,
 	"/iommu@3a2340000",
 	"/iommu@3a2300000",
 	"/mailbox@3a2e08000",
 	"/dcp@3a2e00000",
 };
 
-static const struct gate_staged t6041_j575c_hdmi = {
-	"/iommu@3a2300000", t6041_j575c_hdmi_nodes, ARRAY_SIZE(t6041_j575c_hdmi_nodes),
+/*
+ * The chains that differ with what the board does with ATC3, each with the node
+ * that only a tree with that chain has. The rest are as in t6041_max_stages.
+ */
+static const struct {
+	const char *node;
+	struct gate_staged stage;
+} t6041_max_variants[] = {
+	{ T6041_LPDPTX_PHY,
+	  { "/iommu@3a2300000", t6041_max_lpdptx_hdmi_nodes,
+	    ARRAY_SIZE(t6041_max_lpdptx_hdmi_nodes) } },
+	{ "/dcp@602e00000/typec-routes/route@3",
+	  { "/iommu@602300000", t6041_max_usbc_4port_nodes,
+	    ARRAY_SIZE(t6041_max_usbc_4port_nodes) } },
+	{ "/dcp@606e00000/typec-routes/route@3",
+	  { "/iommu@606300000", t6041_max_usbc2_4port_nodes,
+	    ARRAY_SIZE(t6041_max_usbc2_4port_nodes) } },
 };
 
 static const struct gate_staged *t6041_max_stage(unsigned int i)
 {
-	if (i == 0 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_hdmi;
-	if (i == 1 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_usbc;
-	if (i == 2 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_usbc2;
-	return &t6041_max_stages[i];
+	struct device_node *np;
+
+	if (i >= ARRAY_SIZE(t6041_max_variants))
+		return &t6041_max_stages[i];
+	np = of_find_node_by_path(t6041_max_variants[i].node);
+	of_node_put(np);
+	return np ? &t6041_max_variants[i].stage : &t6041_max_stages[i];
 }
 
 /* Applied, they stay: the live tree refers to them. Only the KUnit test reverts them. */
@@ -4494,6 +4500,8 @@ static void __init gate_t8132_run(void)
 
 static void __init apple_display_gate_soc(void)
 {
+	struct device_node *dcp;
+	bool native;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(gate_socs) && !gate_soc; i++)
@@ -4502,15 +4510,12 @@ static void __init apple_display_gate_soc(void)
 	if (!gate_soc)
 		return;
 
-	/* The exact 25G83 tree (J613; J615 experimental) has its own firmware and PMP admission gate. */
-	if (of_machine_is_compatible("apple,j613") || of_machine_is_compatible("apple,j615")) {
-		struct device_node *dcp = of_find_node_by_path("/soc/dcp@28ec00000");
-		bool native = dcp && of_property_present(dcp, "apple,j613-25g83-profile");
-
-		of_node_put(dcp);
-		if (native)
-			return;
-	}
+	/* The T8122 25G83 profile has its own firmware and PMP admission gate. */
+	dcp = of_find_node_by_path("/soc/dcp@28ec00000");
+	native = of_property_present(dcp, "apple,j613-25g83-profile");
+	of_node_put(dcp);
+	if (native)
+		return;
 
 	if (gate_soc->run)
 		gate_soc->run();

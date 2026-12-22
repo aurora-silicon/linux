@@ -12,7 +12,13 @@
 #define NO_DCP
 
 #include "t6022.dtsi"
+
+#define SOC_NODE die0
+#include "t602x-pcie.dtsi"
+#undef SOC_NODE
+
 #include "t602x-j474-j475.dtsi"
+#include "mac-studio-sd.dtsi"
 #include "t6022-jxxxd.dtsi"
 
 / {
@@ -26,9 +32,6 @@
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
 		usb4-5-nhi = &usb4_1_nhi_die1;
-
-		/delete-property/ dcp;
-		/delete-property/ sio;
 
 		sep = &sep;
 
@@ -424,32 +427,6 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
-
-/* delete unused USB nodes on die 1 */
-/delete-node/ &dwc3_2_dart_0_die1;
-/delete-node/ &dwc3_2_dart_1_die1;
-/delete-node/ &dwc3_2_die1;
-/delete-node/ &atcphy2_die1;
-/delete-node/ &atcphy2_xbar_die1;
-
-/delete-node/ &dwc3_3_dart_0_die1;
-/delete-node/ &dwc3_3_dart_1_die1;
-/delete-node/ &dwc3_3_die1;
-/delete-node/ &atcphy3_die1;
-/delete-node/ &atcphy3_xbar_die1;
-
-/delete-node/ &usb4_2_acio_die1;
-/delete-node/ &usb4_2_mbox_die1;
-
-/delete-node/ &usb4_3_acio_die1;
-/delete-node/ &usb4_3_mbox_die1;
-
-/* delete unused always-on power-domains on die 1 */
-/delete-node/ &ps_atc2_usb_aon_die1;
-/delete-node/ &ps_atc2_usb_die1;
-
-/delete-node/ &ps_atc3_usb_aon_die1;
-/delete-node/ &ps_atc3_usb_die1;
 
 /*
  * Die 0 is the M2 Max die, with four external DCPs. dcpext0/1 above carry the
