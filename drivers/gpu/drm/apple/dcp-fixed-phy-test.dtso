@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+/plugin/;
+
+/*
+ * Two display processors whose fixed HDMI output names a PHY that the boot
+ * loader left disabled: one with a Type-C route beside it, one without.
+ * Nothing binds to these nodes; the test looks the PHY up for each.
+ */
+&{/} {
+	dcp-fixed-phy-test {
+		phy_off: phy-off {
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		hybrid {
+			apple,connector-type = "HDMI-A";
+			phys = <&phy_off>;
+			phy-names = "dp-phy";
+
+			typec-routes {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				route@0 {
+					reg = <0>;
+				};
+			};
+		};
+
+		fixed-only {
+			apple,connector-type = "HDMI-A";
+			phys = <&phy_off>;
+			phy-names = "dp-phy";
+		};
+	};
+};
