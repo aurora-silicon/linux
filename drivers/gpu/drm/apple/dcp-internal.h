@@ -2758,7 +2758,8 @@ static inline bool dcp_fw_is_14_7(const struct apple_dcp *dcp)
 
 static inline bool dcp_is_ext26(const struct apple_dcp *dcp)
 {
-	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_J613_EXT26;
+	return IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_J613_EXT26;
 }
 
 /*

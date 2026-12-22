@@ -11953,7 +11953,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	/* The display such a processor finds at boot is its first sink. */
 	if (dcp_sink_metadata(dcp))
 		dcp_desktop_metadata_new_sink(dcp);
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	    of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
 	    fw_compat == DCP_FIRMWARE_H17P) {
 		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
 		dcp->hw.adopt_live_session = true;

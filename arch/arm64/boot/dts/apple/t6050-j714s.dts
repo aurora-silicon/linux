@@ -747,7 +747,21 @@
 	apple,reset-on-failed-probe;
 };
 
-#include "t6050-j714s-sleep.dtsi"
+#include "t6050-pro-sleep.dtsi"
+
+/* The USB-C ports' controllers also get macOS's power state sequence at a cable change. */
+&hpm0 {
+	apple,cable-change-ssps;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+};
+
 #include "t6050-j714s-sleep-soc.dtsi"
 #include "t6050-j714s-sleep-adt.dtsi"
 

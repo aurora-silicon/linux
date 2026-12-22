@@ -226,7 +226,7 @@ int main(void){
 run('native AFK announcements through deferred OPEN',identity)
 # Compile the actual command allocator and ACK dispatch with the production D121
 # callback. A peer can write one Boolean byte or all four bytes, then nest D003.
-iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
+iom=(A/'iomfb.c').read_text();native=(A/'iomfb_h17p.c').read_text()+(A/'iomfb_ext26.inc').read_text();ih=(A/'iomfb.h').read_text();internal=(A/'dcp-internal.h').read_text()
 transport=pre+r'''
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 27

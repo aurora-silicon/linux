@@ -1709,14 +1709,21 @@ mod event_drain_test {
 
 mod resnap_sync_test {
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     };
 
     const BACKUP_REARM_NS: u64 = 1_000_000;
     static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static CLOCK_OWNER: Mutex<()> = Mutex::new(());
     fn now_ns() -> u64 {
         CLOCK.load(Ordering::Acquire)
+    }
+    // Tests run in parallel and share CLOCK: a test that sets it keeps the guard to its end.
+    fn own_clock(ns: u64) -> MutexGuard<'static, ()> {
+        let owner = CLOCK_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        CLOCK.store(ns, Ordering::Release);
+        owner
     }
 
     mod params {
@@ -1809,7 +1816,7 @@ mod resnap_sync_test {
 
     #[test]
     fn idle_resnap_avoids_churn_for_short_armed_timer_while_cancelling_long_or_stale() {
-        CLOCK.store(100_000, Ordering::Release);
+        let _clock = own_clock(100_000);
         let shared = Shared::new();
         // Unarmed idle: no-op without dropping anything.
         shared.idle_resnap();
@@ -1872,7 +1879,7 @@ mod resnap_sync_test {
 
     #[test]
     fn resnap_rearm_coalesces_and_cancel_disarms_unconditionally() {
-        CLOCK.store(100_000, Ordering::Release);
+        let _clock = own_clock(100_000);
         let shared = Shared::new();
         shared.rearm(false);
         assert_eq!(shared.starts.load(Ordering::Acquire), 1);
@@ -1910,7 +1917,7 @@ mod resnap_sync_test {
 
     #[test]
     fn sleep_cancel_resnap_never_leaves_handle_armed_under_concurrent_rearm() {
-        CLOCK.store(1_000_000, Ordering::Release);
+        let _clock = own_clock(1_000_000);
         for _ in 0..200 {
             let shared = Shared::new();
             shared.rearm(false);

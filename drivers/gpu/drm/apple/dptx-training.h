@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /* Copyright 2026 Aurora Silicon */
-#ifndef APPLE_DPTX_J700_TRAINING_H
-#define APPLE_DPTX_J700_TRAINING_H
+#ifndef APPLE_DPTX_TRAINING_H
+#define APPLE_DPTX_TRAINING_H
 
 /* Active lanes may be zero during the firmware's training reset. */
 static int dptx_j700_validate_lanes(struct dptx_port *port, u64 requested)

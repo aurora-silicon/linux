@@ -32,6 +32,25 @@ pub(crate) enum Tier {
     /// HAL300 (M5): Gen2 scratch with its auxiliary allocation, compute only (stock
     /// `render_ray_query: false`, g17/fw/variant.rs:255-280).
     M5,
+    /// G17P's Gen1 register file under the HAL300 command layout (board `g17p_regs`, the A18 Pro
+    /// on 27.2): Gen1 scratch, compute and render stages. Every pool is planned from the
+    /// command's resource list, with the larger Gen2 envelope of the same layout, so its queues
+    /// take no scratch reservation (`DRM_AURORA_FEAT_RAY_QUERY_RESOURCES`, stock's
+    /// `RAY_QUERY_RESOURCES`).
+    Gen1Resources,
+}
+
+/// The Gen1 scratch of `layout` for [`Tier::Gen1Resources`] registers, beside the `gen2` one that
+/// sizes the pool, as stock checks it before queue admission (`m5` `ScratchRequest::gen1`,
+/// g17/fw/m5/compute.rs:246-259; g17/runtime/backend.rs `prepare_command`): both must agree on
+/// enablement (a clique count alone enables Gen2 storage but no Gen1 scratch), and Gen1 owns its
+/// tail reservation, so an auxiliary allocation is refused.
+fn gen1_of_gen2(layout: u64, gen2: Gen2Scratch, auxiliary: u32) -> Result<Gen1Scratch> {
+    let gen1 = Gen1Scratch::new(layout)?;
+    if gen1.enabled() != gen2.enabled() || auxiliary != 0 {
+        return Err(EINVAL);
+    }
+    Ok(gen1)
 }
 
 /// Gen1 shader-context scratch: stock `ScratchRequest` (g17/fw/compute.rs:44-159,
@@ -146,6 +165,11 @@ impl Gen1Scratch {
 
 /// The tail reservation of a G17P stage with scratch (stock `TAIL_ENABLED`).
 pub(crate) const G17P_TAIL: u64 = 8;
+/// The pages by which the Gen2 envelope of a layout exceeds its Gen1 region at least: their fixed
+/// sections. A pool planned for the envelope holds the Gen1 tail too.
+pub(crate) const GEN2_ENVELOPE_PAGES: u64 =
+    (Gen2Scratch::FIXED_BYTES - Gen1Scratch::FIXED_BYTES) >> Gen1Scratch::PAGE_SHIFT;
+const _: () = assert!(GEN2_ENVELOPE_PAGES >= G17P_TAIL);
 /// The tail reservation of a Classic compute or render stage with scratch, as macOS 27.2 on the
 /// J773g writes it (stock rt_scs.rs `TAIL_ENABLED`, `COMPUTE_TAIL_ENABLED`, 39-48).
 pub(crate) const CLASSIC_TAIL: u64 = 0x2c;
@@ -160,6 +184,9 @@ pub(crate) struct Gen2Scratch {
 }
 
 impl Gen2Scratch {
+    /// The four fixed sections.
+    const FIXED_BYTES: u64 = 0x68000;
+
     pub(crate) const NONE: Self = Self {
         layout: 0,
         driver_end: 0,
@@ -176,7 +203,7 @@ impl Gen2Scratch {
         let user = (layout >> 32) & 0xffff;
         let driver = layout >> 48;
         let threads = cliques * 32;
-        let driver_end = 0x68000 + threads * (depth * 8 + driver);
+        let driver_end = Self::FIXED_BYTES + threads * (depth * 8 + driver);
         if driver_end > 0xff_ffff {
             return Err(EINVAL);
         }
@@ -366,7 +393,8 @@ fn auxiliary(q: &uapi::drm_aurora_ray_query, tables: Tables) -> Result<u32> {
 pub(crate) struct ComputeRay {
     pub(crate) tables: Tables,
     pub(crate) gen1: Gen1Scratch,
-    /// M5.
+    /// M5. On [`Tier::Gen1Resources`], [`Self::gen1`] holds the scratch the registers encode and
+    /// this one the pool envelope.
     pub(crate) gen2: Gen2Scratch,
     /// M5: the per-USC pages of the scratch's auxiliary storage (`0x0d479`), which its pool is
     /// sized for (stock `cdm_auxiliary_allocation`).
@@ -406,6 +434,18 @@ impl ComputeRay {
                     ..Self::default()
                 })
             }
+            Tier::Gen1Resources => {
+                let gen2 = Gen2Scratch::new(q.scs_layout)?;
+                if q.pad != 0 {
+                    return Err(EINVAL);
+                }
+                Ok(Self {
+                    tables,
+                    gen1: gen1_of_gen2(q.scs_layout, gen2, q.auxiliary)?,
+                    gen2,
+                    ..Self::default()
+                })
+            }
         }
     }
 
@@ -428,17 +468,34 @@ impl ComputeRay {
 pub(crate) struct StageRay {
     pub(crate) tables: Tables,
     pub(crate) scratch: Gen1Scratch,
+    /// [`Tier::Gen1Resources`]: the per-core pages the render's pool is planned for, the Gen2
+    /// envelope of the scratch's layout. Zero elsewhere: those pools take the Gen1 pages.
+    pub(crate) pool_pages: u16,
 }
 
 impl StageRay {
-    pub(crate) fn new(q: &uapi::drm_aurora_ray_query) -> Result<Self> {
+    pub(crate) fn new(q: &uapi::drm_aurora_ray_query, tier: Tier) -> Result<Self> {
         let tables = Tables::new(q)?;
-        auxiliary(q, tables)?;
-        let scratch = Gen1Scratch::new(q.scs_layout)?;
+        let aux = auxiliary(q, tables)?;
+        let (scratch, pool_pages) = if tier == Tier::Gen1Resources {
+            /* As stock's version-2 render programs (`Programs::parse_v2`,
+             * g17/render_resources.rs:169-176): a layout without scratch is malformed. */
+            let gen2 = Gen2Scratch::new(q.scs_layout)?;
+            if !gen2.enabled() && q.scs_layout != 0 {
+                return Err(EINVAL);
+            }
+            (gen1_of_gen2(q.scs_layout, gen2, aux)?, gen2.pages())
+        } else {
+            (Gen1Scratch::new(q.scs_layout)?, 0)
+        };
         if scratch.enabled() != tables.enabled() {
             return Err(EINVAL);
         }
-        Ok(Self { tables, scratch })
+        Ok(Self {
+            tables,
+            scratch,
+            pool_pages,
+        })
     }
 
     pub(crate) fn enabled(&self) -> bool {

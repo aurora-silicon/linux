@@ -10450,6 +10450,7 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 void iomfb_ext26_start(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->iomfb.lock);
@@ -10458,6 +10459,7 @@ void iomfb_ext26_start(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 }
+#endif
 
 /*
  * Resume from disk: the image restore wrote the arena's pages through the
@@ -10644,6 +10646,7 @@ static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout)
 	return bytes;
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 /* A release/transport boundary is not a backing-retirement witness. */
 int iomfb_ext26_retain_epoch(struct apple_dcp *dcp)
 {
@@ -10693,6 +10696,7 @@ bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb
 				return false;
 	return true;
 }
+#endif
 
 /*
  * Release one allocated firmware memory descriptor slot. Tear down any

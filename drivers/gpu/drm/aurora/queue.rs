@@ -7682,7 +7682,7 @@ pub(crate) fn render_scs_pages(
     spec: &ChipSpec, cores: u32, clusters: u32, layouts: [u64; 2],
 ) -> Result<[u16; 2]> {
     if layouts == [0; 2] { return Ok([0; 2]); }
-    if !ring::render_ray(spec) { return Err(EOPNOTSUPP); }
+    if !ring::render_scs_reserved(spec) { return Err(EOPNOTSUPP); }
     let pages = [
         crate::rt::Gen1Scratch::new(layouts[0])?.pages(),
         crate::rt::Gen1Scratch::new(layouts[1])?.pages(),
@@ -8096,7 +8096,9 @@ impl Queue {
             && cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
             crate::rt::classic::Seeds::compute(self.num_cores, cmd.compute_ray.gen1.pages())?;
         }
-        if cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
+        /* Where queues reserve no render scratch, the render's plan above holds it. */
+        if ring::render_scs_reserved(self.spec)
+            && cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
             let pages = cmd.render_ray.map(|s| s.scratch.pages());
             if self.spec.is_classic() {
                 crate::rt::classic::Seeds::render(
@@ -8145,7 +8147,7 @@ impl Queue {
         }
         let plan = if cmd.has_resources { cmd.render_plan } else {
             self.compute_policy.as_ref()
-                .ok_or(EINVAL)?.plan_render(core::iter::empty(), self.policy.prio)?
+                .ok_or(EINVAL)?.plan_render(core::iter::empty(), self.policy.prio, 0)?
         };
         if plan.minimum_bytes == 0 || plan.minimum_bytes > plan.ideal_bytes { return Err(EINVAL); }
         let board = crate::chip::m5_board();
@@ -10306,12 +10308,13 @@ impl Queue {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
-                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false,
+                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
+                cmd.render_ray[0].scratch.enabled(),
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
                 m5_order.fs_parent_class, ke_off, fs_desc_fw_va, fs_desc_low_va, qos_slot, fs_rce,
-                ancestor, false,
+                ancestor, cmd.render_ray[1].scratch.enabled(),
             );
         } else {
             encode_sksm_render_fs_kick(
