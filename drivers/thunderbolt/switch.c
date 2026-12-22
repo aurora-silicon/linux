@@ -3874,24 +3874,6 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 }
 
 /*
- * TEST (sv6u2): what tb_switch_cio_macos_host_state() found and left: the first link's two
- * LANE_ADP_CS_1 words read before and after its roles are given, and each DP IN adapter's
- * ADP_DP_CS_3 read before and after. Nothing is printed before the routers' frames: the
- * connection manager prints it behind the host's request, once its outcome is known.
- */
-static struct {
-	struct tb_port *down, *up;
-	u32 down_was, down_now, up_was, up_now;
-	int lane_reads;
-	unsigned int n_dpin;
-	u8 dpin[4];
-	u32 dpin_was[4], dpin_now[4];
-	int ret;
-	bool set;
-	ktime_t at;
-} tb_cio_test_host;
-
-/*
  * TEST (sv6u3): the last tb_switch_cio_pm_roles() that applied: the link's two LANE_ADP_CS_1
  * words before and after. Each one prints its own line.
  */
@@ -3941,43 +3923,6 @@ static void tb_cio_test_roles_done(struct tb_switch *sw, int ret, void *caller)
 		   dt[0], dt[1], dt[2], ut[0], ut[1], ut[2]);
 }
 
-static void tb_cio_test_host_lane(struct tb_port *down, struct tb_switch *sw, bool after)
-{
-	struct tb_port *up = tb_upstream_port(sw);
-	u32 d = 0, u = 0;
-
-	/* The first link only: J714s has one per port. */
-	if (tb_cio_test_host.down && tb_cio_test_host.down != down)
-		return;
-	tb_cio_test_host.down = down;
-	tb_cio_test_host.up = up;
-	tb_cio_test_host.lane_reads |=
-		tb_port_read(down, &d, TB_CFG_PORT, down->cap_phy + LANE_ADP_CS_1, 1) |
-		tb_port_read(up, &u, TB_CFG_PORT, up->cap_phy + LANE_ADP_CS_1, 1);
-	if (after) {
-		tb_cio_test_host.down_now = d;
-		tb_cio_test_host.up_now = u;
-	} else {
-		tb_cio_test_host.down_was = d;
-		tb_cio_test_host.up_was = u;
-	}
-}
-
-static void tb_cio_test_host_dpin(struct tb_port *port, u32 was)
-{
-	unsigned int n = tb_cio_test_host.n_dpin;
-	u32 now = was;
-
-	if (n >= ARRAY_SIZE(tb_cio_test_host.dpin))
-		return;
-	if (was & ADP_DP_CS_3_HPDC)
-		tb_port_read(port, &now, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-	tb_cio_test_host.dpin[n] = port->port;
-	tb_cio_test_host.dpin_was[n] = was;
-	tb_cio_test_host.dpin_now[n] = now;
-	tb_cio_test_host.n_dpin = n + 1;
-}
-
 /*
  * TEST (J714s): the host router's own adapters as macOS has them when the routers are told
  * to sleep (runs mxt6 and mxt6b, four sleeps). Sent before the device routers' frames, in
@@ -3998,18 +3943,13 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 {
 	struct tb_port *port;
 	unsigned int i;
-	u32 val, was;
+	u32 val;
 	int ret;
 
-	memset(&tb_cio_test_host, 0, sizeof(tb_cio_test_host));	/* TEST */
-	tb_cio_test_host.set = true;	/* TEST */
-	tb_cio_test_host.at = ktime_get();	/* TEST (sv6u3) */
 	tb_switch_for_each_port(sw, port) {
 		if (!tb_port_has_remote(port))
 			continue;
-		tb_cio_test_host_lane(port, port->remote->sw, false);	/* TEST */
 		ret = tb_switch_clx_pm_roles(port->remote->sw);
-		tb_cio_test_host_lane(port, port->remote->sw, true);	/* TEST */
 		if (ret)
 			return ret;
 	}
@@ -4020,14 +3960,10 @@ static int tb_switch_cio_macos_host_state(struct tb_switch *sw)
 		ret = tb_port_read(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
 		if (ret)
 			return ret;
-		was = val;	/* TEST */
-		if (!(val & ADP_DP_CS_3_HPDC)) {
-			tb_cio_test_host_dpin(port, was);	/* TEST */
+		if (!(val & ADP_DP_CS_3_HPDC))
 			continue;
-		}
 		val &= ~ADP_DP_CS_3_HPDC;
 		ret = tb_port_write(port, &val, TB_CFG_PORT, port->cap_adap + ADP_DP_CS_3, 1);
-		tb_cio_test_host_dpin(port, was);	/* TEST */
 		if (ret)
 			return ret;
 	}
@@ -4119,7 +4055,6 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
 	    !tb_route(sw) && apple_t6050_sleep_described()) {
 		ret = tb_switch_cio_macos_host_state(sw);
-		tb_cio_test_host.ret = ret;	/* TEST */
 		if (ret)
 			return ret;
 	}
