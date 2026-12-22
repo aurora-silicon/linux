@@ -368,7 +368,7 @@ static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const cha
 int main(void)
 {
 	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
-	static const struct apple_sleep_soc t6040 = { .require_enclave = true };
+	static const struct apple_sleep_soc requires_sep = { .require_enclave = true };
 	static const struct apple_sleep_soc other = { 0 };
 	struct device sleep_dev = { .name = "23d2b0000.sleep" };
 	struct device pmp = { .name = "2a0000000.pmp" };
@@ -433,8 +433,8 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
 	s.soc = &other;
 
-	/* T6040/T6000 requiring apple_sep: fall back to s2idle while PM is unregistered. */
-	s.soc = &t6040;
+	/* T6040/T6000/T8103 require apple_sep: use s2idle while PM is unregistered. */
+	s.soc = &requires_sep;
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound enclave: s2idle");
 	assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));
 

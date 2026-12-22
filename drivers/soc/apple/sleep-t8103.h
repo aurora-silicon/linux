@@ -2298,6 +2298,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.require_enclave = true,
 	.strict_gate_inventory = true,
 	.gate_coprocs = t8103_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),

@@ -866,6 +866,8 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	bool saw_sep = false, saw_aop = false;
 	unsigned int i;
 
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(soc, true));
 	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
 	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
 	for (i = 0; i < soc->ngate_coprocs; i++) {
