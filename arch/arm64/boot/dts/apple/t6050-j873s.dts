@@ -184,16 +184,6 @@
 	label = "USB-C Back-middle";
 };
 
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
 /* LSTX on AOP GPIOs 77, 79 and 81 for acio0..2. */
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;

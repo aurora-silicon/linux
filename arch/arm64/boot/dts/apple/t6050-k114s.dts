@@ -64,6 +64,7 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /*
  * The touchscreen (kiwi), as on the K114c: the ADT kiwi node names the same
