@@ -101,15 +101,13 @@ static inline const struct centauri_soc *centauri_soc(void)
 
 /* Per-board descriptors: FTAB firmware path, ROM board word
  * ((board-id << 16) | chip-id written to BAR+0x807c) and firmware
- * protocol feature flags (link_tlv for startInterface link-address TLV
- * and scan_tlvs for explicit channel-list/OCE scan TLVs).
+ * protocol feature flags (link_tlv for startInterface link-address TLV).
  */
 struct centauri_board {
 	const char *compatible;
 	const char *firmware;
 	u32 board_word;
 	u16 link_tlv;
-	bool scan_tlvs;
 	u8 join_mode;
 };
 
@@ -117,13 +115,13 @@ static inline const struct centauri_board *centauri_board(void)
 {
 	static const struct centauri_board boards[] = {
 		{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142,
-		  385, true, 0 },
+		  385, 0 },
 		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142,
-		  386, true, 5 },
+		  386, 5 },
 		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152,
-		  386, true, 5 },
+		  386, 5 },
 		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152,
-		  386, true, 5 },
+		  386, 5 },
 	};
 	int i;
 

@@ -2265,22 +2265,6 @@ static int scan_stop_chunk_id(struct centauri_wifi *wifi, u8 scan_id, u32 done)
 	return scan_wait_stop(wifi, done);
 }
 
-static int scan_stop_chunk(struct centauri_wifi *wifi, u32 done)
-{
-	int ret;
-
-	if (scan_transport_stopped(wifi))
-		return -EIO;
-	ret = command(wifi, 65537, NULL, 0);
-	if (wifi->scans_done != done)
-		return 0;
-	if (ret == -EREMOTEIO && wifi->reply_status == SCAN_STATUS_INVALID_HANDLE)
-		return 0;
-	if (ret)
-		return ret;
-	return scan_wait_stop(wifi, done);
-}
-
 static int run_scan_tlvs(struct centauri_wifi *wifi,
 			 struct cfg80211_scan_request *request)
 {
@@ -2401,96 +2385,9 @@ static int run_scan_tlvs(struct centauri_wifi *wifi,
 	return 0;
 }
 
-static int run_scan_legacy(struct centauri_wifi *wifi)
-{
-	u8 scan[14] = { 0, 0, 0, 0x80, 0, 2, 0, 0x10 };
-	unsigned int chunk;
-	int ret = 0;
-
-	put_unaligned_le16(SCAN_LISTEN_MS, scan + 8);
-	put_unaligned_le16(SCAN_LISTEN_MS, scan + 10);
-	put_unaligned_le16(SCAN_LISTEN_MS, scan + 12);
-	for (chunk = 0; chunk < 3 && !ret; chunk++) {
-		u32 channels = wifi->channels_seen, done = wifi->scans_done;
-		u32 seen = channels;
-		unsigned long deadline, progress;
-		bool stopped = false, refused = false;
-		u8 scan_id;
-
-		if (scan_transport_stopped(wifi)) {
-			ret = -EIO;
-			break;
-		}
-		if (READ_ONCE(wifi->scan_abort)) {
-			ret = -ECANCELED;
-			break;
-		}
-		wifi->scan_sequence = (wifi->scan_sequence % 31) + 1;
-		scan_id = wifi->scan_sequence;
-		scan[0] = scan_id;
-		ret = command(wifi, 65551, scan, sizeof(scan));
-		if (ret)
-			break;
-		deadline = jiffies + msecs_to_jiffies(8000);
-		progress = jiffies;
-		do {
-			if (scan_transport_stopped(wifi)) {
-				if (!READ_ONCE(wifi->stopping) &&
-				    !READ_ONCE(wifi->transport_paused) &&
-				    readl(wifi->a.bar + 8) != 2)
-					centauri_recovery_request(wifi->control,
-								  "scan: Alpha stage");
-				ret = -EIO;
-				break;
-			}
-			drain(wifi);
-			if (wifi->scans_done != done)
-				break;
-			if (READ_ONCE(wifi->scan_abort)) {
-				int stop_ret = stopped ? scan_wait_stop(wifi, done) :
-					       scan_stop_chunk(wifi, done);
-
-				ret = stop_ret == -EIO ? -EIO : -ECANCELED;
-				break;
-			}
-			if (wifi->channels_seen != seen) {
-				seen = wifi->channels_seen;
-				progress = jiffies;
-			}
-			if (!stopped &&
-			    (seen - channels >= 13 ||
-			     (seen != channels &&
-			      time_after(jiffies, progress + msecs_to_jiffies(1000))))) {
-				stopped = true;
-				if (command(wifi, 65537, NULL, 0)) {
-					refused = true;
-					break;
-				}
-				deadline = jiffies + msecs_to_jiffies(1000);
-			}
-			mutex_unlock(&wifi->lock);
-			usleep_range(1000, 2000);
-			mutex_lock(&wifi->lock);
-		} while (time_before(jiffies, deadline));
-		if (!ret && !refused && wifi->scans_done == done) {
-			if (scan_transport_stopped(wifi)) {
-				ret = -EIO;
-			} else {
-				drain(wifi);
-				if (wifi->scans_done == done) {
-					ret = stopped ? -ETIMEDOUT :
-					      scan_stop_chunk(wifi, done);
-				}
-			}
-		}
-	}
-	return ret;
-}
-
 static void scan_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(work, struct centauri_wifi, scan_work);
-	const struct centauri_board *board = centauri_board();
 	struct cfg80211_scan_info info = {};
 	struct cfg80211_scan_request *request;
 	u32 channels_start, beacons_start;
@@ -2504,10 +2401,8 @@ static void scan_worker(struct work_struct *work)
 		ret = -EIO;
 	else if (READ_ONCE(wifi->scan_abort))
 		ret = -ECANCELED;
-	else if (board && board->scan_tlvs)
-		ret = run_scan_tlvs(wifi, wifi->scan_request);
 	else
-		ret = run_scan_legacy(wifi);
+		ret = run_scan_tlvs(wifi, wifi->scan_request);
 	alpha_halted = !READ_ONCE(wifi->stopping) && !wifi->transport_paused &&
 		       readl(wifi->a.bar + 8) != 2;
 	info.aborted = !!ret || READ_ONCE(wifi->scan_abort) ||

@@ -492,15 +492,32 @@ typedef uint32_t u32;
 	((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 static inline void put_unaligned_le16(u16 v, void *p) { memcpy(p, &v, 2); }
 static void dev_dbg(void *d, const char *fmt, ...) { (void)d; (void)fmt; }
+static void dev_warn(void *d, const char *fmt, ...) { (void)d; (void)fmt; }
 
-struct centauri_board { bool scan_tlvs; };
-static const struct centauri_board *centauri_board(void) { return NULL; }
+#define BIT(n) (1U << (n))
+#define CHANNEL_PASSIVE BIT(4)
+#define CHANNEL_RADAR BIT(6)
+#define SCAN_ACTIVE_MIN_MS 40
+#define CEN_SCAN_CHANNELS_MAX 59
+#define CEN_SCAN_SSIDS_MAX 4
+#define IEEE80211_MAX_SSID_LEN 32
+#define IEEE80211_CHAN_DISABLED BIT(0)
+#define IEEE80211_CHAN_NO_IR BIT(1)
+#define IEEE80211_CHAN_RADAR BIT(3)
+enum nl80211_band { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_60GHZ, NL80211_BAND_6GHZ };
 
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
 struct centauri { struct pci_dev *pdev; };
 struct work_struct { int dummy; };
-struct cfg80211_scan_request { int dummy; };
+struct ieee80211_channel { enum nl80211_band band; u32 flags, center_freq; };
+struct cfg80211_ssid { u8 ssid_len, ssid[IEEE80211_MAX_SSID_LEN]; };
+struct cfg80211_scan_request {
+	struct cfg80211_ssid *ssids;
+	unsigned int n_ssids;
+	u32 n_channels;
+	struct ieee80211_channel *channels[60];
+};
 struct cfg80211_scan_info { bool aborted; };
 struct centauri_wifi {
 	struct centauri *control;
@@ -514,16 +531,14 @@ struct centauri_wifi {
 	u32 channels_seen, scans_done, beacons_seen;
 	bool stopping, transport_paused;
 };
-static int run_scan_tlvs(struct centauri_wifi *w, struct cfg80211_scan_request *r)
-{
-	(void)w; (void)r;
-	return 0;
-}
+/* The test's channels carry their number here. */
+static int ieee80211_frequency_to_channel(int freq) { return freq; }
 
 static unsigned long jiffies;
 static unsigned int scan_commands, stop_commands, sleep_calls, drains_seen;
 static unsigned int sleep_step_ms, sleep_sets_paused_at, sleep_sets_abort_at;
-static unsigned int complete_on_stop_drain, channels_per_drain;
+static unsigned int complete_on_stop_drain, complete_after_drains;
+static unsigned int scan_channels[4], scan_handles[4], stop_handle;
 static bool stop_never_completes, last_scan_aborted, scan_done_called;
 static bool pause_between_chunks;
 static u32 bar_state;
@@ -548,13 +563,20 @@ static void cfg80211_scan_done(struct cfg80211_scan_request *r,
 static int command(struct centauri_wifi *wifi, u32 id,
 		   const void *payload, size_t size)
 {
-	(void)payload; (void)size;
+	const u8 *body = payload;
+
 	assert(wifi->lock);
 	if (id == 65551) {
-		scan_commands++;
+		/* 14 fixed bytes, then TLV 260: a count and 4 bytes per channel. */
+		assert(size >= 19 && body[14] == (260 & 0xff) && body[15] == 260 >> 8);
+		assert(scan_commands < ARRAY_SIZE(scan_handles));
+		scan_handles[scan_commands] = body[0];
+		scan_channels[scan_commands++] = body[18];
 		return 0;
 	}
 	if (id == 65537) {
+		assert(size == 1);
+		stop_handle = body[0];
 		stop_commands++;
 		wifi->reply_status = 0;
 		return 0;
@@ -565,15 +587,15 @@ static void drain(struct centauri_wifi *wifi)
 {
 	assert(wifi->lock);
 	drains_seen++;
-	if (channels_per_drain)
-		wifi->channels_seen += channels_per_drain;
+	if (complete_after_drains && !(drains_seen % complete_after_drains)) {
+		wifi->scans_done++;
+		if (pause_between_chunks)
+			wifi->transport_paused = true;
+	}
 	if (stop_commands && !stop_never_completes && complete_on_stop_drain) {
 		complete_on_stop_drain--;
-		if (!complete_on_stop_drain) {
+		if (!complete_on_stop_drain)
 			wifi->scans_done++;
-			if (pause_between_chunks)
-				wifi->transport_paused = true;
-		}
 	}
 }
 static void usleep_range(unsigned long a, unsigned long b)
@@ -592,12 +614,22 @@ static void usleep_range(unsigned long a, unsigned long b)
 SHARED_WIFI_TESTS = r'''
 static struct pci_dev spdev;
 static struct centauri sctrl = { .pdev = &spdev };
+static struct ieee80211_channel schannels[60];
 static struct cfg80211_scan_request sreq;
 static struct centauri_wifi swifi;
 
 static void reset_swifi(void)
 {
+	unsigned int i;
+
 	memset(&swifi, 0, sizeof(swifi));
+	/* One channel more than a firmware scan command takes: two chunks. */
+	sreq.n_channels = ARRAY_SIZE(schannels);
+	for (i = 0; i < ARRAY_SIZE(schannels); i++) {
+		schannels[i].band = NL80211_BAND_5GHZ;
+		schannels[i].center_freq = i + 1;
+		sreq.channels[i] = &schannels[i];
+	}
 	swifi.control = &sctrl;
 	swifi.a.bar = fake_bar;
 	swifi.scan_request = &sreq;
@@ -606,24 +638,24 @@ static void reset_swifi(void)
 	bar_state = 2;
 	scan_commands = stop_commands = sleep_calls = drains_seen = 0;
 	sleep_step_ms = sleep_sets_paused_at = sleep_sets_abort_at = 0;
-	complete_on_stop_drain = channels_per_drain = 0;
+	complete_on_stop_drain = complete_after_drains = stop_handle = 0;
 	stop_never_completes = last_scan_aborted = scan_done_called = false;
 	pause_between_chunks = false;
 }
 
 int main(void)
 {
-	/* 1. Entry guard in scan_stop_chunk() skips command(65537) when paused. */
+	/* 1. Entry guard in scan_stop_chunk_id() skips command(65537) when paused. */
 	reset_swifi();
 	swifi.transport_paused = true;
 	mutex_lock(&swifi.lock);
-	assert(scan_stop_chunk(&swifi, 0) == -EIO);
+	assert(scan_stop_chunk_id(&swifi, 1, 0) == -EIO);
 	mutex_unlock(&swifi.lock);
 	assert(stop_commands == 0);
 
 	/* 2. Transport paused during final sleep at deadline skips 65537 and next chunk. */
 	reset_swifi();
-	sleep_step_ms = 9000;
+	sleep_step_ms = 16000;
 	sleep_sets_paused_at = 1;
 	scan_worker(&swifi.scan_work);
 	assert(scan_done_called && last_scan_aborted);
@@ -631,7 +663,7 @@ int main(void)
 
 	/* 3. Timeout whose stop times out propagates error and does NOT start chunk 1. */
 	reset_swifi();
-	sleep_step_ms = 9000;
+	sleep_step_ms = 16000;
 	stop_never_completes = true;
 	scan_worker(&swifi.scan_work);
 	assert(scan_commands == 1 && stop_commands == 1);
@@ -639,21 +671,29 @@ int main(void)
 
 	/* 4. Transport paused between chunks stops before starting chunk 1. */
 	reset_swifi();
-	sleep_step_ms = 9000;
-	complete_on_stop_drain = 1;
+	complete_after_drains = 3;
 	pause_between_chunks = true;
 	scan_worker(&swifi.scan_work);
 	assert(scan_done_called && last_scan_aborted);
-	assert(scan_commands == 1 && stop_commands == 1);
+	assert(scan_commands == 1 && stop_commands == 0);
 
-	/* 5. Abort arriving after 65537 already sent (stopped=true) still waits for 0x05. */
+	/* 5. An abort stops the running scan by its handle and waits for 0x05. */
 	reset_swifi();
-	channels_per_drain = 13;
 	sleep_sets_abort_at = 1;
 	complete_on_stop_drain = 3;
 	scan_worker(&swifi.scan_work);
 	assert(scan_done_called && last_scan_aborted);
 	assert(scan_commands == 1 && stop_commands == 1 && swifi.scans_done == 1);
+	assert(scan_handles[0] == 1 && stop_handle == 1);
+
+	/* 6. Every requested channel is scanned, in as many commands as that takes. */
+	reset_swifi();
+	complete_after_drains = 3;
+	scan_worker(&swifi.scan_work);
+	assert(scan_done_called && !last_scan_aborted);
+	assert(scan_commands == 2 && stop_commands == 0);
+	assert(scan_channels[0] == CEN_SCAN_CHANNELS_MAX && scan_channels[1] == 1);
+	assert(scan_handles[0] == 1 && scan_handles[1] == 2);
 
 	puts("PASS: Centauri shared Wi-Fi scan stop/abort/chunk state checks");
 	return 0;
@@ -912,10 +952,12 @@ def main():
     shared_prod = "\n\n".join(
         extract_fn(shared_src, name)
         for name in (
+            "firmware_band",
+            "append_tlv",
             "scan_transport_stopped",
             "scan_wait_stop",
-            "scan_stop_chunk",
-            "run_scan_legacy",
+            "scan_stop_chunk_id",
+            "run_scan_tlvs",
             "scan_worker",
         )
     )
@@ -987,14 +1029,14 @@ def main():
         shared_controls = [
             (
                 "shared-timeout-drops-stop-ret",
-                "\t\t\t\t\tret = stopped ? -ETIMEDOUT :\n\t\t\t\t\t      scan_stop_chunk(wifi, done);",
-                "\t\t\t\t\tif (!stopped)\n\t\t\t\t\t\tscan_stop_chunk(wifi, done);",
+                "return stop_ret == -EIO ? -EIO : -ETIMEDOUT;",
+                "(void)stop_ret;",
                 "scan_commands == 1",
             ),
             (
                 "shared-abort-skips-inflight-stop-wait",
-                "\t\t\t\tint stop_ret = stopped ? scan_wait_stop(wifi, done) :\n\t\t\t\t\t       scan_stop_chunk(wifi, done);",
-                "\t\t\t\tint stop_ret = stopped ? 0 :\n\t\t\t\t\t       scan_stop_chunk(wifi, done);",
+                "int stop_ret = scan_stop_chunk_id(wifi, scan_id, done);\n\n",
+                "int stop_ret = command(wifi, 65537, &scan_id, sizeof(scan_id));\n\n",
                 "swifi.scans_done == 1",
             ),
         ]
