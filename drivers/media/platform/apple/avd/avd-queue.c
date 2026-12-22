@@ -624,7 +624,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		goto unlock;
 	}
-	ret = avd_slot_reserve(f, ctx, ++avd->frame_seq);
+	ret = avd_slot_reserve(f, ctx, avd_seq_next(&avd->frame_seq));
 	if (!ret)
 		avd->inflight++;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);

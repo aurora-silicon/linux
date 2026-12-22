@@ -1791,64 +1791,48 @@ ane_t6021_sec_bo_locked(struct ane_t6021_fd *fd,
 	return NULL;
 }
 
-/* Build a LOAD_PROGRAM (0x200) message in a kernel-owned buffer. The
- * section bytes are copied out of the BOs the user supplied (section_ptr)
- * into kernel memory the program owns; the generic binds are accepted
- * and unused (see below). Returns 0 with *prog_id set on success.
+/* Copy PROG_LOAD's section table out of user memory and check it, and check
+ * the generic binds, which are accepted for ABI compatibility and unused.
+ * Called without ane_t6021_fw_lock: a fault on user memory can wait for as
+ * long as the file system behind it likes (FUSE), and every other client's
+ * ioctls and close would wait with it. Returns the table, to be freed by the
+ * caller, or an ERR_PTR.
  */
-static int ane_rtclient_load_program(struct ane_rtclient *ane,
-				     struct drm_file *file,
-				     const struct drm_ane_prog_load *user,
-				     __u32 *prog_id)
+static struct drm_ane_section *
+ane_t6021_prog_load_copy(struct ane_rtclient *ane,
+			 const struct drm_ane_prog_load *user)
 {
 	struct drm_ane_section *sections;
 	struct drm_ane_generic_bind *binds;
-	struct ane_t6021_fd *fd = file->driver_priv;
-	struct ane_t6021_prog *cached, *prog = NULL;
-	struct ane_t6021_secs secs = {};
-	bool sent = false;
-	int td_flags = 0;
-	u32 key, gen;
-	u8 digest[SHA256_DIGEST_SIZE];
-	size_t binds_size;
-	int ret, i, j;
+	int i, j;
 
 	BUILD_BUG_ON(DRM_ANE_MAX_SECTIONS != ANE_T6021_LOAD_SEC_COUNT);
 	/* H16 requires the original HWX, not caller-asserted section identity. */
 	if (ane->soc->platform)
-		return -EOPNOTSUPP;
+		return ERR_PTR(-EOPNOTSUPP);
 	if (user->pad || user->section_count < 1 ||
 	    user->section_count > ANE_T6021_LOAD_SEC_COUNT ||
-	    user->generic_count > DRM_ANE_MAX_BINDS || !fd)
-		return -EINVAL;
+	    user->generic_count > DRM_ANE_MAX_BINDS)
+		return ERR_PTR(-EINVAL);
 
-	sections = kmalloc_array(user->section_count, sizeof(*sections),
-				 GFP_KERNEL);
-	binds = kmalloc_array(user->generic_count, sizeof(*binds),
-			      GFP_KERNEL);
-	if (!sections || !binds) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	if (copy_from_user(sections,
-			   u64_to_user_ptr(user->sections_ptr),
-			   user->section_count * sizeof(*sections))) {
-		ret = -EFAULT;
-		goto out;
-	}
-	binds_size = user->generic_count * sizeof(*binds);
-	if (binds_size && copy_from_user(binds,
-					 u64_to_user_ptr(user->generic_ptr),
-					binds_size)) {
-		ret = -EFAULT;
-		goto out;
-	}
-	for (i = 0; i < user->generic_count; i++) {
-		if (binds[i].pad) {
-			ret = -EINVAL;
-			goto out;
+	if (user->generic_count) {
+		binds = memdup_array_user(u64_to_user_ptr(user->generic_ptr),
+					  user->generic_count, sizeof(*binds));
+		if (IS_ERR(binds))
+			return ERR_CAST(binds);
+		for (i = 0; i < user->generic_count; i++) {
+			if (binds[i].pad) {
+				kfree(binds);
+				return ERR_PTR(-EINVAL);
+			}
 		}
+		kfree(binds);
 	}
+
+	sections = memdup_array_user(u64_to_user_ptr(user->sections_ptr),
+				     user->section_count, sizeof(*sections));
+	if (IS_ERR(sections))
+		return sections;
 
 	/* The record slot IS the section identity (slot =
 	 * id - 1; tdprop id 7 lands at slot 6 and slot 5 stays empty
@@ -1857,17 +1841,42 @@ static int ane_rtclient_load_program(struct ane_rtclient *ane,
 	 */
 	for (i = 0; i < user->section_count; i++) {
 		if (sections[i].id < 1 ||
-		    sections[i].id > ANE_T6021_LOAD_SEC_COUNT) {
-			ret = -EINVAL;
-			goto out;
-		}
-		for (j = i + 1; j < user->section_count; j++) {
-			if (sections[i].id == sections[j].id) {
-				ret = -EINVAL;
-				goto out;
-			}
-		}
+		    sections[i].id > ANE_T6021_LOAD_SEC_COUNT)
+			goto invalid;
+		for (j = i + 1; j < user->section_count; j++)
+			if (sections[i].id == sections[j].id)
+				goto invalid;
 	}
+	return sections;
+
+invalid:
+	kfree(sections);
+	return ERR_PTR(-EINVAL);
+}
+
+/* Build a LOAD_PROGRAM (0x200) message in a kernel-owned buffer. The
+ * section bytes are copied out of the BOs that SECTIONS, the caller's checked
+ * table (ane_t6021_prog_load_copy()), names into kernel memory the program
+ * owns. Returns 0 with *prog_id set on success.
+ */
+static int ane_rtclient_load_program(struct ane_rtclient *ane,
+				     struct drm_file *file,
+				     const struct drm_ane_prog_load *user,
+				     const struct drm_ane_section *sections,
+				     __u32 *prog_id)
+{
+	struct ane_t6021_fd *fd = file->driver_priv;
+	struct ane_t6021_prog *cached, *prog = NULL;
+	struct ane_t6021_secs secs = {};
+	bool sent = false;
+	int td_flags = 0;
+	u32 key, gen;
+	u8 digest[SHA256_DIGEST_SIZE];
+	int ret, i;
+
+	lockdep_assert_held(&ane_t6021_fw_lock);
+	if (!fd)
+		return -EINVAL;
 
 	/* Copy every section out of the caller's buffer into kernel memory no
 	 * client can map, then key and check the copies: identical sections
@@ -2018,8 +2027,6 @@ out:
 	for (i = 0; i < ANE_T6021_PROG_SECS; i++)
 		if (secs.mem[i])
 			ane_t6021_sec_copy_free(secs.mem[i]);
-	kfree(sections);
-	kfree(binds);
 	return ret;
 }
 
@@ -2612,20 +2619,23 @@ static int ane_t6021_prog_load_ioctl(struct drm_device *drm, void *data,
 {
 	struct ane_t6021_drm *adrm = to_ane_t6021_drm(drm);
 	struct drm_ane_prog_load *args = data;
+	struct drm_ane_section *sections;
 	int ret;
 
+	sections = ane_t6021_prog_load_copy(adrm->ane, args);
+	if (IS_ERR(sections))
+		return PTR_ERR(sections);
+
 	mutex_lock(&ane_t6021_fw_lock);
-	if (ane_rtclient_admit(adrm->ane)) {
-		mutex_unlock(&ane_t6021_fw_lock);
-		return -EHOSTDOWN;
-	}
-	if (atomic_read(&ane_t6021_quarantined)) {
-		mutex_unlock(&ane_t6021_fw_lock);
-		return -ETIMEDOUT;
-	}
-	ret = ane_rtclient_load_program(adrm->ane, file, args,
-					&args->prog_id_out);
+	if (ane_rtclient_admit(adrm->ane))
+		ret = -EHOSTDOWN;
+	else if (atomic_read(&ane_t6021_quarantined))
+		ret = -ETIMEDOUT;
+	else
+		ret = ane_rtclient_load_program(adrm->ane, file, args, sections,
+						&args->prog_id_out);
 	mutex_unlock(&ane_t6021_fw_lock);
+	kfree(sections);
 	return ret;
 }
 
