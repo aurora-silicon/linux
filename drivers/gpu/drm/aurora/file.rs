@@ -154,7 +154,8 @@ impl FileQuota {
     }
 
     /// Take one entry of `kind` for the current process, or fail with `ENOSPC` when `may_take`
-    /// refuses it. The entry is given back when the returned claim is dropped.
+    /// refuses it or `MAX_DEVICE_VMS` VM objects exist. The entry is given back when the
+    /// returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
         let (key, mm) = current_key();
         let k = kind as usize;
@@ -162,7 +163,11 @@ impl FileQuota {
         let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
         let idx = procs.iter().position(|p| p.key == key);
         let held = idx.map_or(0, |i| procs[i].held[k]);
-        if !may_take(held, total, self.pools[k], kind.kept()) {
+        /* `may_take` only shares a pool out: the ASID, QID, graph or pair a claim is for still
+         * comes from an allocator that knows when it is empty. A VM object has none. */
+        if (kind == QuotaKind::VmObject && total >= self.pools[k])
+            || !may_take(held, total, self.pools[k], kind.kept())
+        {
             return Err(ENOSPC);
         }
         match idx {
@@ -1454,5 +1459,33 @@ mod tests {
         slot.take_retired_timestamps(&mut retired);
         reaper.defer(retired);
         drop(reaper);
+    }
+
+    #[test]
+    fn test_vm_objects_stop_at_the_device_limit() {
+        use QuotaKind::{ClassicRenderPair, Queue, SksmRenderGraph, VmObject};
+        let quota = FileQuota::new(crate::chip::lookup_by_id(0x8132).unwrap()).unwrap();
+        // Two other processes hold half of every pool each; no `mm` has these keys.
+        for key in 1..=2 {
+            let held = quota.pools.map(|pool| pool / 2);
+            let share = ProcessShare {
+                key,
+                _mm: None,
+                held,
+            };
+            quota.processes.lock().push(share, GFP_KERNEL).unwrap();
+        }
+        assert_eq!(quota.claim(VmObject).err(), Some(ENOSPC));
+        // The other kinds go on to their own allocator, which refuses, waits or parks an idle client.
+        for kind in [Queue, SksmRenderGraph, ClassicRenderPair] {
+            assert!(quota.claim(kind).is_ok());
+        }
+
+        // A VM object given back can be taken again, but no more than that one.
+        quota.processes.lock()[0].held[VmObject as usize] -= 1;
+        let last = quota.claim(VmObject).unwrap();
+        assert_eq!(quota.claim(VmObject).err(), Some(ENOSPC));
+        drop(last);
+        assert!(quota.claim(VmObject).is_ok());
     }
 }
