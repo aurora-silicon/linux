@@ -1349,6 +1349,13 @@ static bool t8103_should_keep_ddr(bool aop_bound, bool pmp_bound, u8 pmp_result,
 	return true;
 }
 
+/* Check RUN through the same mapping that apple_sleep_coproc_run_off() used. */
+static bool t8103_pmp_stopped(const struct apple_sleep_coproc *pmp)
+{
+	return pmp->stopped && !pmp->stop_ret && pmp->asc &&
+	       !(readl(pmp->asc + T8103_ASC_CPU_CONTROL) & T8103_ASC_CPU_RUN);
+}
+
 static void t8103_pmp_stop(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -1358,9 +1365,7 @@ static void t8103_pmp_stop(struct apple_sleep *s)
 		t->pmp_bound = true;
 		if (pmp && pmp->ready) {
 			apple_sleep_coproc_stop(s, pmp);
-			t->pmp_result = (!pmp->stop_ret && pmp->stopped &&
-					 !(readl(t->pmp_asc + T8103_ASC_CPU_CONTROL) &
-					   T8103_ASC_CPU_RUN)) ? 7 : 0;
+			t->pmp_result = t8103_pmp_stopped(pmp) ? 7 : 0;
 		} else {
 			t->pmp_result = 0;
 		}
