@@ -6791,6 +6791,25 @@ static int aurora_sleep_commit_stop(void *data)
 }
 #endif
 
+/* The SGX SRAM window answers only while ps_gfx is held manually at full power. */
+int aurora_shim_sleep_sram_ready(struct device *dev)
+{
+#if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
+	struct regmap *regmap;
+	u32 offset, val;
+	int ret;
+
+	ret = aurora_sleep_ps_regmap(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	return regmap_read_poll_timeout(regmap, offset, val,
+					aurora_sleep_ps_manual_active(val),
+					AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
 void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
 				       const struct aurora_sleep_peer *peers,
 				       void __iomem *bridge, void __iomem *gating)
@@ -6845,19 +6864,14 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
 		c->cpu[0] = aurora_sleep_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);
 		if (!c->cpu[0])
 			goto err;
-		if (flags & AURORA_SLEEP_F_COMMIT_SRAM) {
-			ret = aurora_sleep_commit_sram_check(c);
+		if (!(flags & AURORA_SLEEP_F_COMMIT_SRAM)) {
+			of_node_put(req);
+			req = NULL;
+		} else if (req) {
+			ret = apple_pmp_report_entry_commit_owned(req, true);
 			if (ret)
 				goto err;
-			if (req) {
-				ret = apple_pmp_report_entry_commit_owned(req, true);
-				if (ret)
-					goto err;
-				c->request = req;
-				req = NULL;
-			}
-		} else {
-			of_node_put(req);
+			c->request = req;
 			req = NULL;
 		}
 	}

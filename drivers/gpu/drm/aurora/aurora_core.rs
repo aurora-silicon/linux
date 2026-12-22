@@ -10329,6 +10329,13 @@ mod tests {
         let mut t6031_no_sram = *t6031;
         t6031_no_sram.sleep_sram = None;
         checks!(!sleep::supported(&t6030_no_sram), !sleep::supported(&t6031_no_sram));
+        // The other multi-cluster G15 parts have no SleepSram window. T6032 is dual-die and its
+        // DT has neither a sleep controller nor a GPU PMP report entry.
+        for id in [0x6032, 0x6034] {
+            let spec = ok!(chip::lookup_by_id(id));
+            checks!(!sleep::supported(spec), !sleep::live_clients_supported(spec),
+                    sleep::policy_flags(spec) & sleep::SLEEP_F_COMMIT_SRAM == 0);
+        }
         classic.flags |= CHIP_F_DUAL_ASC; checks!(!sleep::supported(&classic));
         classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF); checks!(!sleep::supported(&classic));
         for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {

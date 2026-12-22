@@ -13913,9 +13913,14 @@ impl Firmware {
             if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
+            let flags = crate::sleep::policy_flags(self.spec);
             if let Some(sram) = self.spec.sleep_sram {
                 if self.sgx_base.is_null() {
                     return Err(ENODEV);
+                }
+                // As in drm/asahi, confirm ps_gfx is on before touching the SRAM window.
+                if flags & crate::sleep::SLEEP_F_COMMIT_SRAM != 0 {
+                    shim::sleep_sram_ready(self.raw_dev)?;
                 }
                 let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
                     // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
@@ -13934,11 +13939,9 @@ impl Firmware {
                 Some(rt)
             } else { None };
             let result = if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-                shim::sleep_stop_now(self.raw_dev, crate::sleep::policy_flags(self.spec), peers)
+                shim::sleep_stop_now(self.raw_dev, flags, peers)
             } else {
-                shim::sleep_commit_prepare(
-                    self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
-                )
+                shim::sleep_commit_prepare(self.raw_dev, flags, peers, null, null)
             };
             if result.is_err() {
                 *self.stage_a_sram.lock() = None;
