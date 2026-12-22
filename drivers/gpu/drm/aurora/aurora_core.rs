@@ -10198,6 +10198,11 @@ mod tests {
         }
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
+        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6040))), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6041))), quiet, 0), Err(EOPNOTSUPP)
+        );
         for spec in chip::CHIPS
             .iter()
             .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
@@ -10243,11 +10248,14 @@ mod tests {
             ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6030)),
             ok!(chip::lookup_by_id(0x6031)),
         );
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
                 sleep::supported(t8122), sleep::supported(t6031),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
+                sleep::supported(t6040), !sleep::supported(t6041),
                 sleep::supported(t6030));
+        let mut t6040_dual = *t6040;
+        t6040_dual.flags |= CHIP_F_DUAL_ASC;
+        checks!(!sleep::supported(&t6040_dual));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
         let mut t6031_no_sram = *t6031;
@@ -10294,6 +10302,8 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(14))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(t6040) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
+            sleep::policy_flags(t6041) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
         );
     }
 
@@ -10321,6 +10331,7 @@ mod tests {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let (t8122, t6031) = (ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6031)));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
@@ -10330,6 +10341,8 @@ mod tests {
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
                 sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
+                sleep::mmio_supported(t6040, 0, gate), !sleep::mmio_supported(t6040, 0, gate - 1),
+                sleep::mmio_supported(t6041, 0, gate), !sleep::mmio_supported(t6041, 0, gate - 1),
                 sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab),
                 sleep::mmio_supported(t6031, asc, 0xd8_0000),
                 !sleep::mmio_supported(t6031, asc, 0xd7_fff8),
@@ -10393,6 +10406,17 @@ mod tests {
                 Ok(())
             }));
             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        }
+        let v26_expected = [Raise, Auto, Pmp, Gating, Restart(Gfx)];
+        for id in [0x6040, 0x6041] {
+            let (mut v26_seen, mut v26_count) = ([None; 10], 0);
+            ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(id)), |step| {
+                if let Some(slot) = v26_seen.get_mut(v26_count) { *slot = Some(step); }
+                v26_count += 1;
+                Ok(())
+            }));
+            eqs!(v26_count => v26_expected.len(),
+                 &v26_seen[..v26_count] => &v26_expected.map(Some)[..]);
         }
     }
 
@@ -10612,7 +10636,9 @@ mod tests {
         }
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
                 sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(13))),
-                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))));
+                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6040))),
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
@@ -12032,6 +12058,47 @@ mod tests {
             zb.sample(now + power::ZONE_CONFIRM_NS, seq + 1, 105_000, Some(limits), false),
             power::COOLING_MAX
         );
+    }
+
+    #[test]
+    fn test_out_fence_signalled_drops_children() {
+        use kernel::dma_fence::RawDmaFence;
+        // SAFETY: the caller passes a live `dma_fence` reference.
+        let refs = |f: *mut kernel::bindings::dma_fence| unsafe {
+            (*f).refcount.refcount.refs.counter
+        };
+        let lock = ok!(kernel::sync::Arc::pin_init(
+            kernel::sync::new_spinlock_irq!(()), GFP_KERNEL,
+        ));
+        let slot = stamp_slot!(25, 0);
+        let (f, s) = ok!(slot.push(false));
+        let inner = ok!(shim::OutFence::new()).arm(&[f.raw()], None);
+        let outer = ok!(shim::OutFence::new()).arm(&[inner.raw()], None);
+        {
+            /* Stamps retire with interrupts off under the firmware's slot table lock. */
+            let _guard = lock.lock();
+            eqs!(slot.retire_hardirq(s, 1) => 1);
+        }
+        ok!(shim::fence_wait(outer.raw(), 1000));
+        /* Without a retiring stamp on this CPU the completion runs from irq_work: let it end. */
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+        eqs!(refs(inner.raw()) => 1, refs(f.raw()) => 1);
+    }
+
+    #[test]
+    fn test_out_fence_nested_release() {
+        use kernel::dma_fence::RawDmaFence;
+        const DEPTH: usize = 4096;
+        let first = ok!(shim::OutFence::new()).defer();
+        let mut last = first.clone();
+        for _ in 0..DEPTH {
+            last = ok!(shim::OutFence::new()).arm(&[last.raw()], None);
+        }
+        assert!(!shim::fence_is_signaled(last.raw()));
+        shim::out_resolve(&first, &[], None);
+        ok!(shim::fence_wait(last.raw(), 30_000));
+        drop(first);
+        drop(last);
     }
 
     #[test]
@@ -17110,5 +17177,224 @@ mod tests {
                 eqs!(rd_u64(off) => m5_pool.table_qword(off / 8));
             }
         }
+    }
+
+
+    #[test]
+    fn test_ksm_slot_descriptor_matches_masks_hw_state() {
+        eqs!(
+            fw::KSM_SLOT_STATE_MASK => 0x1f,
+            fw::KSM_SLOT_ADDRESS_MASK & fw::KSM_SLOT_STATE_MASK => 0,
+            fw::KSM_SLOT_ADDRESS_MASK | fw::KSM_SLOT_STATE_MASK => 0x0000_07ff_ffff_ffff,
+        );
+
+        /* Exact live J616C post-recovery readback on TA qid=6 (dm=0, prio=2). */
+        let live_expected = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+        let live_readback = 0x1100_0070_6060_000c;
+        eqs!(live_expected => 0x1100_0070_6060_0000);
+        /* Negative control: raw equality fails on hardware-owned low-5-bit state 0x0c. */
+        checks!(
+            live_readback != live_expected,
+            fw::ksm_slot_descriptor_matches(live_expected, live_readback),
+        );
+
+        /* All low-5-bit hardware slot state values match across all valid (dm, prio, gva). */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                for gva in [0x20u64, 0x70_6060_0000, fw::KSM_SLOT_ADDRESS_MASK] {
+                    let expected = fw::ksm_slot_descriptor(gva, dm, prio);
+                    eqs!(expected & fw::KSM_SLOT_STATE_MASK => 0);
+                    for state in 0u64..=fw::KSM_SLOT_STATE_MASK {
+                        checks!(fw::ksm_slot_descriptor_matches(expected, expected | state));
+                    }
+                }
+            }
+        }
+
+        /* Every software-defined bit [63:5] (kick_gva, reserved, prio, dm) must match. */
+        for state in [0u64, 0x0c, fw::KSM_SLOT_STATE_MASK] {
+            for bit in 5u32..64 {
+                let flipped = (live_expected | state) ^ (1u64 << bit);
+                checks!(!fw::ksm_slot_descriptor_matches(live_expected, flipped));
+            }
+        }
+
+        /* Cross-dm and cross-prio mismatches must still fail even with low-5-bit state. */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                let other = fw::ksm_slot_descriptor(0x70_6060_0000, dm, prio) | 0x0c;
+                eqs!(
+                    fw::ksm_slot_descriptor_matches(live_expected, other) => (dm == 0 && prio == 2),
+                );
+            }
+        }
+
+        /* Bus-fault, zero, and misaligned expected values must be rejected. */
+        checks!(
+            !fw::ksm_slot_descriptor_matches(live_expected, 0),
+            !fw::ksm_slot_descriptor_matches(live_expected, 0x0c),
+            !fw::ksm_slot_descriptor_matches(live_expected, u64::MAX),
+            !fw::ksm_slot_descriptor_matches(live_expected | 1, live_expected | 1),
+            !fw::ksm_slot_descriptor_matches(live_expected | 0x0c, live_expected | 0x0c),
+        );
+    }
+
+
+    #[test]
+    fn test_ksm_program_slot_descriptor_poll_and_fallback() {
+        use core::cell::Cell;
+
+        struct MockKsm {
+            running: [Cell<u64>; 2],
+            clear_hi: Cell<u64>,
+            clear_polls_left: Cell<u32>,
+            stuck_running: bool,
+            mbox_tag: Cell<u64>,
+            mbox_takes: bool,
+            direct_takes: bool,
+            hw_state: u64,
+            slot_desc: Cell<u64>,
+            select: Cell<u64>,
+            direct_writes: Cell<u32>,
+            run_sets: Cell<u32>,
+            barriers: Cell<u32>,
+            delays: Cell<u32>,
+            clear_before_mbox: Cell<bool>,
+            saw_mbox_write: Cell<bool>,
+        }
+
+        impl MockKsm {
+            fn new(
+                running: [u64; 2], clear_polls_left: u32, stuck_running: bool, mbox_takes: bool,
+                direct_takes: bool, hw_state: u64, initial_desc: u64,
+            ) -> Self {
+                Self {
+                    running: [Cell::new(running[0]), Cell::new(running[1])],
+                    clear_hi: Cell::new(0),
+                    clear_polls_left: Cell::new(clear_polls_left),
+                    stuck_running,
+                    mbox_tag: Cell::new(0),
+                    mbox_takes,
+                    direct_takes,
+                    hw_state,
+                    slot_desc: Cell::new(initial_desc),
+                    select: Cell::new(u64::MAX),
+                    direct_writes: Cell::new(0),
+                    run_sets: Cell::new(0),
+                    barriers: Cell::new(0),
+                    delays: Cell::new(0),
+                    clear_before_mbox: Cell::new(false),
+                    saw_mbox_write: Cell::new(false),
+                }
+            }
+
+            fn run(&self, qid: u32, desc: u64) -> core::result::Result<(), u64> {
+                let desc_tag = regs::KSM_SLOT_DESCRIPTOR | regs::KSM_MAILBOX_FLAGS
+                    | (u64::from(qid) << 43);
+                fw::ksm_program_slot_descriptor(
+                    qid,
+                    desc,
+                    |off| {
+                        if off == regs::KSM_RUNNING[0] {
+                            self.running[0].get()
+                        } else if off == regs::KSM_RUNNING[1] {
+                            self.running[1].get()
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            if self.mbox_tag.get() == desc_tag {
+                                self.slot_desc.get()
+                            } else {
+                                0
+                            }
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.slot_desc.get()
+                        } else {
+                            0
+                        }
+                    },
+                    |off, val| {
+                        if off == regs::KSM_RUN_CLEAR + 8 {
+                            self.clear_hi.set(val);
+                        } else if off == regs::KSM_RUN_CLEAR {
+                            if !self.saw_mbox_write.get() {
+                                self.clear_before_mbox.set(true);
+                            }
+                            if !self.stuck_running && self.clear_polls_left.get() == 0 {
+                                self.running[0].set(self.running[0].get() & !val);
+                                self.running[1].set(self.running[1].get() & !self.clear_hi.get());
+                            }
+                        } else if off == regs::KSM_MAILBOX_TAG {
+                            self.mbox_tag.set(val);
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            self.saw_mbox_write.set(true);
+                            if self.mbox_tag.get() == desc_tag && self.mbox_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_SELECT {
+                            self.select.set(val);
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.direct_writes.set(self.direct_writes.get() + 1);
+                            if self.direct_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_RUN_SET + 8 {
+                            self.running[1].set(self.running[1].get() | val);
+                        } else if off == regs::KSM_RUN_SET {
+                            self.run_sets.set(self.run_sets.get() + 1);
+                            self.running[0].set(self.running[0].get() | val);
+                        }
+                    },
+                    || self.barriers.set(self.barriers.get() + 1),
+                    || {
+                        self.delays.set(self.delays.get() + 1);
+                        let left = self.clear_polls_left.get();
+                        if !self.stuck_running && left > 0 {
+                            self.clear_polls_left.set(left - 1);
+                            if left == 1 {
+                                self.running[0].set(0);
+                                self.running[1].set(0);
+                            }
+                        }
+                    },
+                )
+            }
+        }
+
+        let desc = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+
+        /* 1. Running slot stops after 3 us poll; mailbox readback retains 0x0c and succeeds. */
+        let m1 = MockKsm::new([1u64 << 6, 0], 3, false, true, true, 0x0c, desc | 0x0c);
+        checks!(m1.run(6, desc).is_ok(), m1.clear_before_mbox.get());
+        eqs!(
+            m1.delays.get() => 3,
+            m1.barriers.get() => 2,
+            m1.direct_writes.get() => 0,
+            m1.run_sets.get() => 1,
+            m1.running[0].get() => 1u64 << 6,
+        );
+
+        /* 2. Mailbox ignored -> direct KSM_SELECT fallback accepts descriptor | 0x0c. */
+        let m2 = MockKsm::new([0, 0], 0, false, false, true, 0x0c, 0);
+        checks!(m2.run(6, desc).is_ok());
+        eqs!(
+            m2.select.get() => 6,
+            m2.direct_writes.get() => 1,
+            m2.run_sets.get() => 1,
+            m2.running[0].get() => 1u64 << 6,
+        );
+
+        /* 3. Genuine refusal (upper bits wrong) returns Err(readback) without KSM_RUN_SET. */
+        let wrong = (desc ^ (1u64 << 5)) | 0x0c;
+        let m3 = MockKsm::new([0, 0], 0, false, false, false, 0x0c, wrong);
+        eqs!(m3.run(6, desc) => Err(wrong), m3.direct_writes.get() => 1, m3.run_sets.get() => 0);
+
+        /* 4. High qid >= 64 with stuck KSM_RUNNING bounds poll to KSM_RUN_CLEAR_POLL_US. */
+        let m4 = MockKsm::new([0, 1u64 << 6], 0, true, true, true, 0x0c, 0);
+        checks!(m4.run(70, desc).is_ok());
+        eqs!(
+            m4.clear_hi.get() => 1u64 << 6,
+            m4.delays.get() => fw::KSM_RUN_CLEAR_POLL_US,
+            m4.barriers.get() => 2,
+            m4.run_sets.get() => 0,
+        );
     }
 }

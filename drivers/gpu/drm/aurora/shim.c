@@ -1743,11 +1743,31 @@ static const struct dma_fence_ops aurora_out_published_ops = {
 	.release = aurora_out_published_release,
 };
 
-/* Signal @out, whose children all ended, and put the reference completing it held. */
+/*
+ * Signal @out, whose children all ended, and put the reference completing it held.
+ *
+ * A signalled output fence needs its children no more. Put them here and not when it is
+ * released: a child can be an output fence too, and releasing one inside the release of
+ * another nests on the stack. Each output fence completes after its children, so none of
+ * them has children of its own left here.
+ */
 static void aurora_out_complete(struct aurora_out *out)
 {
+	struct dma_fence *children[AURORA_OUT_CHILDREN];
+	unsigned long flags;
+	unsigned int i;
+
 	cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, 0);
 	dma_fence_signal(&out->base);
+	/* aurora_out_expand() takes its references under the lock. */
+	spin_lock_irqsave(&out->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(children); i++) {
+		children[i] = out->children[i];
+		out->children[i] = NULL;
+	}
+	spin_unlock_irqrestore(&out->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(children); i++)
+		dma_fence_put(children[i]);
 	dma_fence_put(&out->base);
 }
 
@@ -2649,7 +2669,7 @@ static unsigned int aurora_out_expand(struct dma_fence *fence,
 	*seq = 0;
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
-	/* Set once (aurora_shim_out_resolve), put only at its release. */
+	/* Set once (aurora_shim_out_resolve), cleared once it signalled (aurora_out_complete). */
 	out = container_of(fence, struct aurora_out, base);
 	spin_lock_irqsave(&out->lock, flags);
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
@@ -5966,11 +5986,13 @@ static bool aurora_sleep_g17_resources(struct device_node *ps, struct device_nod
 		return false;
 	}
 
-	return (flags & AURORA_SLEEP_F_DUAL_ASC) && peers[1].rtk &&
-	       peers[0].rtk != peers[1].rtk && peers[0].mbox && peers[1].mbox &&
-	       peers[0].mbox != peers[1].mbox &&
-	       apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox) &&
-	       apple_mbox_ascwrap_v6_cpu_control(peers[1].mbox);
+	if (!peers[0].mbox || !apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox))
+		return false;
+	if (flags & AURORA_SLEEP_F_DUAL_ASC)
+		return peers[1].rtk && peers[0].rtk != peers[1].rtk &&
+		       peers[1].mbox && peers[0].mbox != peers[1].mbox &&
+		       apple_mbox_ascwrap_v6_cpu_control(peers[1].mbox);
+	return !peers[1].rtk && !peers[1].mbox;
 }
 
 bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
@@ -6035,11 +6057,19 @@ struct aurora_sleep_commit {
 	int request_ret;
 	int lower_ret;
 	bool lower_busy_latched;
+	bool auto_disabled;
 	bool early_pmp_withdrawn;
 };
 
 static void aurora_sleep_commit_free(struct aurora_sleep_commit *c)
 {
+	if (c->auto_disabled && !c->ran && c->ps) {
+		u32 val = readl(c->ps);
+
+		if (val != U32_MAX)
+			writel(aurora_sleep_ps_on(c->dev, val, c->saved) |
+			       (c->saved & AURORA_PS_AUTO_ENABLE), c->ps);
+	}
 	if (c->early_pmp_withdrawn && !c->ran && c->request)
 		apple_pmp_report_entry_request(c->request, true);
 	if (c->request) {
@@ -6129,6 +6159,8 @@ static void aurora_sleep_commit_error_test(struct kunit *test)
 static void aurora_sleep_topology_test(struct kunit *test)
 {
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(true, false, 1, 1));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(false, false, 1, 1));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(false, false, 1, 2));
 	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(false, true, 1, 2));
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(true, true, 1, 2));
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(true, false, 1, 2));
@@ -6386,7 +6418,8 @@ static int aurora_sleep_commit_stop(void *data)
 		val = c->saved;
 	} else {
 		val = readl(c->ps);
-		c->saved = val;
+		if (!c->auto_disabled)
+			c->saved = val;
 	}
 	if (!aurora_sleep_mmio_valid(val)) {
 		c->lower_ret = -EIO;
@@ -6478,20 +6511,49 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
 	of_node_put(ps);
 	if (!c->ps)
 		goto err;
-	if (flags & AURORA_SLEEP_F_DUAL_ASC) {
-		c->count = 2;
+	if (!(flags & AURORA_SLEEP_F_CLASSIC)) {
+		c->count = (flags & AURORA_SLEEP_F_DUAL_ASC) ? 2 : 1;
 		if (flags & AURORA_SLEEP_F_FABRIC_BRIDGE) {
 			if (!bridge || !gating || !req)
 				goto err;
 			c->bridge = bridge;
 			c->gating = gating;
 		}
-		if (!peers[1].rtk)
+		if (c->count > 1 && !peers[1].rtk)
 			goto err;
 		for (i = 0; i < c->count; i++) {
 			c->cpu[i] = apple_mbox_ascwrap_v6_cpu_control(peers[i].mbox);
 			if (!c->cpu[i])
 				goto err;
+		}
+		if (flags & AURORA_SLEEP_F_PREPARE_DISABLE_AUTO) {
+			u32 val = readl(c->ps), cur;
+
+			if (!aurora_sleep_mmio_valid(val)) {
+				ret = -EIO;
+				goto err;
+			}
+			c->saved = val;
+			if ((val & AURORA_PS_AUTO_ENABLE) ||
+			    FIELD_GET(AURORA_PS_ACTUAL, val) != AURORA_PS_ACTIVE) {
+				writel(aurora_sleep_ps_on(dev, val, val), c->ps);
+				ret = readl_poll_timeout(c->ps, cur,
+							 !aurora_sleep_mmio_valid(cur) ||
+							 (FIELD_GET(AURORA_PS_ACTUAL, cur) ==
+							  AURORA_PS_ACTIVE &&
+							  !(cur & AURORA_PS_BUSY)),
+							 AURORA_PS_POLL_US,
+							 AURORA_PS_TIMEOUT_US);
+				if (ret || !aurora_sleep_mmio_valid(cur)) {
+					if (aurora_sleep_mmio_valid(cur) &&
+					    (val & AURORA_PS_AUTO_ENABLE))
+						writel(aurora_sleep_ps_on(dev, cur, val) |
+						       AURORA_PS_AUTO_ENABLE, c->ps);
+					ret = ret ?: -EIO;
+					goto err;
+				}
+				c->auto_disabled = true;
+			}
 		}
 		if (req) {
 			ret = apple_pmp_report_entry_commit_owned(req, true);
