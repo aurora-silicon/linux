@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/cpuidle.h>
+#include <linux/tick.h>
 #include <asm/cpuidle.h>
 
 enum idle_state {
@@ -200,6 +201,19 @@ void apple_cpuidle_park_sync(const struct cpumask *cpus)
 	on_each_cpu_mask(cpus, apple_cpuidle_park_nop, NULL, true);
 }
 EXPORT_SYMBOL_GPL(apple_cpuidle_park_sync);
+
+/**
+ * apple_cpuidle_next_hrtimer - return the local CPU's next timer expiry
+ *
+ * Called with interrupts disabled from the cluster parking enter hook after
+ * cancelling a local hrtimer so the hook can observe the reprogrammed
+ * clockevent expiry.
+ */
+ktime_t apple_cpuidle_next_hrtimer(void)
+{
+	return tick_nohz_get_next_hrtimer();
+}
+EXPORT_SYMBOL_GPL(apple_cpuidle_next_hrtimer);
 
 /**
  * apple_cpuidle_clear_park_ops - clear the cluster parking hooks
