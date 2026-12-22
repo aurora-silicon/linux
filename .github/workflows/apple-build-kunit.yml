@@ -294,10 +294,15 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
     steps:
+      # The plan needs the names of all files but the contents of only these. For
+      # a changed header it gets the sources of the suites itself.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 2
+          sparse-checkout: |
+            .github/workflows
+            scripts/ci
       - name: Pick the KUnit suites
         id: plan
         env:

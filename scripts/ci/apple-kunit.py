@@ -207,8 +207,13 @@ def mentioned_headers():
     tree = subprocess.run(['git', 'ls-files', '*.[ch]', '*.rs'], check=True, capture_output=True,
                           text=True).stdout.split()
     names = {}
-    for s, _, _, paths, _ in SUITES:
-        own = [p for p in paths if not p.startswith(('include/', 'rust/'))]
+    suites = {s[0]: [p for p in s[3] if not p.startswith(('include/', 'rust/'))] for s in SUITES}
+    # The workflow checks out no sources: add those of the suites, in one fetch.
+    sparse = subprocess.run(['git', 'config', '--type=bool', 'core.sparseCheckout'], capture_output=True, text=True)
+    if sparse.stdout.strip() == 'true':
+        dirs = {p.rpartition('/')[0] for own in suites.values() for p in own}
+        subprocess.run(['git', 'sparse-checkout', 'add', *sorted(dirs)], check=True, stdout=sys.stderr)
+    for s, own in suites.items():
         found = set()
         for f in (f for f in tree if match(f, own)):
             with open(f, errors='replace') as fh:
