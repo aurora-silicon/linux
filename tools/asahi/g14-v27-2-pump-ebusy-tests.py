@@ -89,6 +89,8 @@ def build_harness(mutation=None):
         'fn pmgr_gpu_tracking_stop() {}',
         'fn pmgr_gpu_busy_get() -> Result { Ok(()) }',
         'fn pmgr_gpu_busy_put() {}',
+        'static PMP_FLOOR: StdMutex<Vec<bool>> = StdMutex::new(Vec::new());',
+        'fn pmp_floor_gpu_activity(busy: bool) { PMP_FLOOR.lock().unwrap().push(busy); }',
     ])
     state_impl = extract_item(g14_src, 'impl State {\n    /// Stop publishing')
     rt_impl = extract_item(g14_src, 'impl Runtime {')
@@ -202,6 +204,10 @@ def build_harness(mutation=None):
         old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
         assert old in rt_methods['submit']
         rt_methods['submit'] = rt_methods['submit'].replace(old, '', 1)
+    elif mutation == 'keep-pmp-floor-on-failure':
+        old = '        pmp_floor_gpu_activity(false);\n'
+        assert old in rt_methods['fail_all']
+        rt_methods['fail_all'] = rt_methods['fail_all'].replace(old, '', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -2148,6 +2154,46 @@ fn test_clpc_cap_holds_the_performance_ceiling() {{
     }}
 }}
 
+fn test_pmp_floor_follows_work_in_flight() {{
+    // The PMP memory-floor governor sees one busy edge while anything is in flight.
+    let edges = || PMP_FLOOR.lock().unwrap().clone();
+    reset_clock();
+    PMP_FLOOR.lock().unwrap().clear();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(1);
+    assert_eq!(rt.submit(Packet::compute(vm.clone(), 2)), Ok(()));
+    assert_eq!(edges(), [true]);
+    let (retired, stamp) = {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
+    }};
+    stamp.store(0x200, Ordering::SeqCst);
+    retired.store(1, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true], "one command is still in flight");
+    retired.store(2, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false]);
+
+    let queue = render::QueueRender::new();
+    assert_eq!(rt.submit(Packet::render(vm.clone(), queue)), Ok(()));
+    assert_eq!(edges(), [true, false, true]);
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+    render_done[TILER].store(true, Ordering::SeqCst);
+    render_done[FRAGMENT].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(edges(), [true, false, true, false]);
+
+    // Work the firmware never finishes stays owned, but is no demand once the GPU failed.
+    let hung = Packet::compute(vm, 1);
+    assert_eq!(rt.submit(hung.clone()), Ok(()));
+    assert_eq!(edges().last(), Some(&true));
+    rt.stop();
+    assert_eq!(hung.outcome(), Some(Err(ENODEV)));
+    assert_eq!(edges().last(), Some(&false));
+}}
+
 fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
     // linux#7122: every slot but one is still linked by the firmware and another slot is
     // running. Taking the last free slot now could leave all 48 linked for good; the pump
@@ -2190,6 +2236,7 @@ fn test_last_free_pool_slot_waits_for_the_rest_to_settle() {{
 }}
 
 fn main() {{
+    test_pmp_floor_follows_work_in_flight();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
@@ -2211,7 +2258,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 21 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 22 cases passed");
 }}
 '''
 
