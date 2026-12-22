@@ -2623,6 +2623,12 @@ static unsigned int peer_checks;
 static int dcp_peer_check_v27(struct apple_dcp *d, struct drm_atomic_commit *s,
     struct drm_crtc_state *c)
 { (void)s; (void)c; assert(d->fw_compat == DCP_FIRMWARE_V_27_0); peer_checks++; return d->peer_check; }
+/* An overlay over an XRGB primary, refused where its X byte becomes alpha. */
+static bool opaque_x, overlays_xrgb;
+static bool iomfb_v27_opaque_x_offers_xrgb(struct apple_dcp *d)
+{ assert(d->fw_compat == DCP_FIRMWARE_V_27_0); return opaque_x; }
+static bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *c)
+{ (void)c; return overlays_xrgb; }
 static int iomfb_m4_error(struct apple_dcp *d) { (void)d; assert(false); return -ENODEV; }
 static bool iomfb_m4_has_ctm(struct apple_dcp *d) { (void)d; assert(false); return false; }
 static int iomfb_m4_get_mode(struct apple_dcp *d,struct drm_display_mode *m)
@@ -2822,6 +2828,21 @@ FW27_VRR    dcp.crashed = true;
     dcp.vrr_enabled = false;
     dcp.vrr_failed = false;
     dcp.peer_check = 0;
+    /* An overlay over XRGB: only firmware 27 without opaque-X refuses it. */
+    state.crtc.enable = true;
+    state.crtc.vrr_enabled = false;
+    state.old_crtc.vrr_enabled = false;
+    for (unsigned int fw27 = 0; fw27 < 2; fw27++)
+    for (unsigned int opaque = 0; opaque < 2; opaque++)
+    for (unsigned int over = 0; over < 2; over++) {
+        dcp.fw_compat = fw27 ? DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_V_13_5;
+        opaque_x = opaque;
+        overlays_xrgb = over;
+        assert(dcp_crtc_atomic_check(&crtc, &state) ==
+               (fw27 && !opaque && over ? -EINVAL : 0));
+        cases++;
+    }
+    opaque_x = overlays_xrgb = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
     /* Template-driven 12.3/13.5/14.7_tpl DCPs program VRR inside iomfb_modeset(). */
     const enum dcp_firmware_version tpl_fws[] = {
