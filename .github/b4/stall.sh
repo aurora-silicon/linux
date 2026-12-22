@@ -1,16 +1,38 @@
 #!/bin/bash
-# stall.sh IMAGE SYSTEM.MAP OUT: boot four variants for 110 s each, side by side, and print where each CPU stands.
+# stall.sh IMAGE SYSTEM.MAP OUT: boot, then print each CPU's call chain from the frame pointers, four times.
 IMG=$1 MAP=$2 OUT=$3; mkdir -p "$OUT/i"
 aarch64-linux-gnu-gcc -O2 -static -o "$OUT/i/init" .github/b4/faultinit.c; (cd "$OUT/i" && echo init | cpio -o -H newc --quiet) > "$OUT/initrd"
-sort "$MAP" > "$OUT/map"
-one() { n=$1 port=$2; shift 2
-timeout -k 5 130 qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 1536 -nographic -no-reboot -nodefaults -serial "file:$OUT/$n.log" -monitor "tcp:127.0.0.1:$port,server,nowait" -kernel "$IMG" "$@" & sleep 105
-exec 3<>/dev/tcp/127.0.0.1/$port; for i in 1 2 3; do echo "info registers -a" >&3; sleep 2; done; timeout 2 cat <&3 | tr -d '\r' > "$OUT/$n.regs"; wait
-echo "=== $n: $(grep -c . "$OUT/$n.log") lines, last: $(tail -1 "$OUT/$n.log")"; grep -E 'B4 |Freeing unused|Run /init|blocked for|lockup|stall' "$OUT/$n.log" | head -12
-grep -oE '(PC|X30)=[0-9a-f]+' "$OUT/$n.regs" | while IFS== read r a; do echo "$r $(awk -v a="$a" '$1>a{print p; exit} {p=$3}' "$OUT/map")"; done | uniq -c; }
-B="console=ttyAMA0 kunit.autorun=0 panic=-1 loglevel=8 hung_task_timeout_secs=30 b4.suite=apple-rtkit b4.max=5 b4.req=0x1-0x2 b4.rej=0x1-0x2"
-one same 7001 -initrd "$OUT/initrd" -append "$B nokaslr" > "$OUT/1" 2>&1 &
-one earlycon 7002 -initrd "$OUT/initrd" -append "$B earlycon=pl011,0x9000000 nokaslr" > "$OUT/2" 2>&1 &
-one glob 7003 -initrd "$OUT/initrd" -append "$B nokaslr kunit.filter_glob=apple-rtkit" > "$OUT/3" 2>&1 &
-one noinitrd 7004 -append "$B nokaslr" > "$OUT/4" 2>&1 &
-wait; cat "$OUT"/[1-4]
+cat > "$OUT/bt.py" <<'P'
+import bisect,re,socket,sys,time
+port,mp=int(sys.argv[1]),sys.argv[2]
+S=sorted((int(a,16),n) for a,_,n in (l.split() for l in open(mp)) if not n.startswith('$')); A=[a for a,_ in S]
+def sym(a):
+    i=bisect.bisect_right(A,a)-1; return '%s+0x%x'%(S[i][1],a-S[i][0]) if i>=0 and a-S[i][0]<1<<20 else hex(a)
+s=socket.create_connection(('127.0.0.1',port)); s.settimeout(3)
+def cmd(c):
+    s.sendall(c.encode()+b'\n'); b=b''
+    while b.count(b'(qemu) ')<1:
+        try: b+=s.recv(65536)
+        except socket.timeout: break
+    return b.decode(errors='replace')
+cmd('')
+for r in range(4):
+    cmd('stop')
+    for c in (0,1):
+        cmd('cpu %d'%c); t=cmd('info registers')
+        g=lambda k:int(re.search(k+r'=([0-9a-f]+)',t)[1],16)
+        pc,lr,fp=g('PC'),g('X30'),g('X29'); ps=re.search(r'PSTATE=(\w+)',t)
+        print('--- round',r,'cpu',c,'pstate',ps and ps[1],'x0',hex(g('X00')),'x19',hex(g('X19')),'x20',hex(g('X20')))
+        o=[sym(pc),'lr '+sym(lr)]
+        for _ in range(26):
+            m=re.findall(r'0x([0-9a-f]{16})',cmd('x/2gx 0x%x'%fp).split(':',1)[-1])
+            if len(m)<2: break
+            fp,ra=int(m[0],16),int(m[1],16)
+            if not fp or not ra: break
+            o.append(sym(ra|0xffff<<48 if ra>>47&1 else ra))
+        print('   '+'\n   '.join(o),flush=True)
+    cmd('cont'); time.sleep(4)
+P
+B="console=ttyAMA0 nokaslr kunit.autorun=0 panic=-1 loglevel=8 b4.suite=apple-rtkit b4.max=5 b4.req=0x1-0x2 b4.rej=0x1-0x2"
+timeout -k 5 150 qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 1536 -nographic -no-reboot -nodefaults -serial "file:$OUT/log" -monitor "tcp:127.0.0.1:7001,server,nowait" -kernel "$IMG" -initrd "$OUT/initrd" -append "$B" &
+sleep 90; python3 "$OUT/bt.py" 7001 "$MAP"; kill %1; tail -3 "$OUT/log"
