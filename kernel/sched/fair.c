@@ -9711,6 +9711,67 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
 	return energy;
 }
 
+static int find_zero_util_efficient_cpu(struct task_struct *p, int prev_cpu,
+					struct sched_domain *sd,
+					struct perf_domain *pd,
+					struct cpumask *cpus,
+					unsigned long p_util_max)
+{
+	unsigned long prev_cap = arch_scale_cpu_capacity(prev_cpu);
+	unsigned long best_cap = prev_cap;
+	unsigned long best_spare_cap = 0;
+	int target = prev_cpu;
+
+	/*
+	 * Only steer away from an idle higher-capacity CPU so zero-util
+	 * background wakeups avoid waking a sleeping big core/cluster without
+	 * disturbing already active CPUs or cache-hot non-idle placements.
+	 */
+	if (!available_idle_cpu(prev_cpu))
+		return prev_cpu;
+
+	for (; pd; pd = pd->next) {
+		unsigned long cap;
+		int cpu;
+
+		if (!cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask))
+			continue;
+
+		cpu = cpumask_first(cpus);
+		cap = arch_scale_cpu_capacity(cpu);
+		if (cap >= prev_cap || cap > best_cap)
+			continue;
+
+		for_each_cpu(cpu, cpus) {
+			unsigned long cpu_cap, util;
+
+			if (!cpumask_test_cpu(cpu, sched_domain_span(sd)))
+				continue;
+
+			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+				continue;
+
+			if (!available_idle_cpu(cpu))
+				continue;
+
+			util = cpu_util(cpu, p, cpu, 0);
+			if (!util_fits_cpu(util, 0, p_util_max, cpu))
+				continue;
+
+			cpu_cap = capacity_of(cpu);
+			lsub_positive(&cpu_cap, util);
+
+			if (cap < best_cap || cpu_cap > best_spare_cap) {
+				best_cap = cap;
+				best_spare_cap = cpu_cap;
+				target = cpu;
+			}
+		}
+	}
+
+	return target;
+}
+
 /*
  * find_energy_efficient_cpu(): Find most energy-efficient target CPU for the
  * waking task. find_energy_efficient_cpu() looks for the CPU with maximum
@@ -9783,7 +9844,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 
 	sync_entity_load_avg(&p->se);
 	if (!task_util_est(p) && p_util_min == 0)
-		return target;
+		return find_zero_util_efficient_cpu(p, prev_cpu, sd, pd,
+						    cpus, p_util_max);
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
 
