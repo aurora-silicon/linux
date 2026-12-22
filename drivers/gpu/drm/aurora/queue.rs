@@ -5848,6 +5848,20 @@ impl Drop for G17pCompPoolClaim<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
 
+/// Calls `visit` for each of `owners`, which returns whether the entry stays in the list; it takes
+/// one that goes out with `swap_remove`. Stops once `recovering`: a visit may wait 200 ms for the
+/// firmware to take a free list release, and a recovery waits only `KICK_GATE_DRAIN_MS` for the
+/// kick gate that the caller holds. The recovery runs the idle pass again when it ends.
+pub(crate) fn for_each_pool_owner<T>(
+    owners: &mut KVec<T>, recovering: impl Fn() -> bool,
+    mut visit: impl FnMut(&mut KVec<T>, usize) -> bool,
+) {
+    let mut i = 0usize;
+    while i < owners.len() && !recovering() {
+        if visit(owners, i) { i += 1; }
+    }
+}
+
 pub(crate) fn vacate_idle_open_g17p_compute_pools(
     fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
 ) -> (usize, Option<Delta>) {
@@ -5862,11 +5876,9 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
     let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_comp_pool_owners().lock();
-        let mut i = 0usize;
-        while i < owners.len() {
+        for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
             if exclude.is_some_and(|ex| core::ptr::eq(owners[i].0, ex)) {
-                i += 1;
-                continue;
+                return true;
             }
             // SAFETY: a queue in `g17p_comp_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
@@ -5876,20 +5888,19 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                     let retry_ns = 1_000_000_000u64;
                     next_wait_ns = Some(next_wait_ns.map_or(retry_ns, |w| w.min(retry_ns)));
                 }
-                i += 1;
-                continue;
+                return true;
             };
             let open = g.closed == Closed::Open && !g.destroyed;
             let has_backlog = g.kept_any();
             let Some(sc) = g.sksm_compute.as_mut() else {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             };
             if sc.grown_pool.is_none() {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             }
             let state = OpenComputePoolVacateState {
                 has_grown_pool: true,
@@ -5917,15 +5928,11 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                             drop(old);
                         }
                         vacated_len += 1;
-                    } else {
-                        drop(g);
-                        i += 1;
+                        return false;
                     }
                 }
                 OpenPoolVacate::Wait(rem_ns) => {
                     next_wait_ns = Some(next_wait_ns.map_or(rem_ns, |w| w.min(rem_ns)));
-                    drop(g);
-                    i += 1;
                 }
                 OpenPoolVacate::Skip => {
                     if require_idle {
@@ -5934,11 +5941,10 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                                 .map_or(COMPUTE_OPEN_IDLE_NS, |w| w.min(COMPUTE_OPEN_IDLE_NS)),
                         );
                     }
-                    drop(g);
-                    i += 1;
                 }
             }
-        }
+            true
+        });
     }
     for (old, vm) in vacated {
         vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
@@ -6019,29 +6025,26 @@ pub(crate) fn vacate_open_g17p_render_pools(
             true
         };
         let mut pressure: Option<(u64, *const Queue)> = None;
-        let mut i = 0usize;
-        while i < owners.len() {
+        for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
             let qp = owners[i].0;
             if exclude.is_some_and(|ex| core::ptr::eq(qp, ex)) {
-                i += 1;
-                continue;
+                return true;
             }
             // SAFETY: a queue in `g17p_render_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
             let q = unsafe { &*qp };
             let Some(mut g) = q.inner.try_lock() else {
                 if require_idle { wait(1_000_000_000); }
-                i += 1;
-                continue;
+                return true;
             };
             let Some((state, last_pub)) = g17p_render_pool_vacate_state(fw, q, &g) else {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             };
             match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
                 OpenPoolVacate::VacateNow if require_idle => {
-                    if !take(&mut *owners, i, q, &mut *g) { i += 1; }
+                    return !take(owners, i, q, &mut *g);
                 }
                 OpenPoolVacate::VacateNow => {
                     pressure = g17p_render_pool_pressure_pick(
@@ -6050,19 +6053,16 @@ pub(crate) fn vacate_open_g17p_render_pools(
                             [(last_pub, (last_pub, qp))],
                         ),
                     );
-                    i += 1;
                 }
                 OpenPoolVacate::Wait(rem_ns) => {
                     wait(rem_ns);
-                    i += 1;
                 }
                 OpenPoolVacate::Skip => {
                     if require_idle { wait(COMPUTE_OPEN_IDLE_NS); }
-                    i += 1;
                 }
             }
-            drop(g);
-        }
+            true
+        });
         /* Pressure: look at the least recently used candidate again, under its lock. */
         if let Some((_, qp)) = pressure {
             if let Some(i) = owners.iter().position(|o| core::ptr::eq(o.0, qp)) {
