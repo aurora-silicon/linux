@@ -1095,6 +1095,11 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	return 0;
 }
 
+static void dcp_iboot_typec_changed(struct t8152_display *disp)
+{
+	dcp_iboot_hpd_event(container_of(disp, struct dcp_iboot, disp));
+}
+
 /*
  * hdmi_np: DCPEXT0's node, which describes the HDMI PHY; its source select
  * names the DCP driving HDMI (0 the main DCP, 1 DCPEXT0). On the J873g,
@@ -1226,7 +1231,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->retain_dma, true);
 	}
 	/* The device stays bound from here on: follow the USB-C ports. */
-	if (t8152_typec_init(disp))
+	if (t8152_typec_init(disp, dcp_iboot_typec_changed))
 		dev_err(dev, "USB-C ports not followed, no USB-C display\n");
 	if (ret)
 		dev_err(dev, "cannot adopt the DCP: %d\n", ret);
