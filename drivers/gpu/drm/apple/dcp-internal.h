@@ -1005,13 +1005,17 @@ struct apple_dcp {
 	u32 peer_granted_id;
 	u8 peer_moves;
 	/*
-	 * The pair did not come up for this display: it is left with the modes
-	 * one engine drives until its next allocation, for good after a few.
+	 * The pair did not come up for this display, nor at a second try: it is
+	 * left with the modes one engine drives until its next allocation, and
+	 * for a while after a few of these in a row.
 	 * @peer_dark: its CRTC has no picture, which is still to be reported.
 	 */
 	bool pair_failed;
+	bool pair_retried;
 	bool peer_dark;
 	u8 peer_failures;
+	u8 peer_lost_modes;
+	unsigned long peer_failed_at;
 	/* The pair was stopped for a deep sleep that has not come yet. */
 	bool peer_slept;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */

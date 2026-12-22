@@ -5209,6 +5209,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (!lookup_mode(dcp, phys, mode)) {
 		dev_err(dcp->dev, "no match for " DRM_MODE_FMT "\n",
 			DRM_MODE_ARG(phys));
+		dcp_peer_mode_lost_v27(dcp);
 		return -EIO;
 	}
 

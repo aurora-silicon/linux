@@ -127,8 +127,8 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 				 "no pair, modes beyond one engine withdrawn" :
 				 "a pair fits, modes beyond one engine offered again");
 			probe[n] = con;
-			bad[n++] = limited && (p->peer_frames.active || p->peer_tiling.vftg ||
-					       p->peer_dark);
+			bad[n++] = p->peer_dark ||
+				   (limited && (p->peer_frames.active || p->peer_tiling.vftg));
 			p->peer_dark = false;
 		}
 	}
@@ -153,34 +153,77 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 		dcp_peer_report_v27(probe[i], bad[i]);
 }
 
-/* A pair that fails this often in a row is not tried again. */
+/* A pair that fails this often in a row is not tried again for a while. */
 #define DCP_PEER_FAILURES	3
+#define DCP_PEER_FAILED_MS	30000
 
 /*
- * A mode set that needs the pair failed after its atomic check: the CRTC has
- * no picture and user space was not told. Withdraw the modes that need the
- * pair and have dcp_peer_limit_update_v27() report the display, from its
- * hotplug work: this runs under the modeset locks.
+ * A mode set failed after its atomic check: the CRTC has no picture and user
+ * space was not told. This runs under the modeset locks, so the hotplug work
+ * does the rest. It sets the same mode again (dcp_mode_finish() queues it for
+ * an invalidated one), which mends what only got in the way, such as a call in
+ * flight. A mode that needs the pair and fails twice is withdrawn with all
+ * others that need it, and dcp_peer_limit_update_v27() reports the display.
  */
-static void dcp_peer_mode_failed_v27(struct apple_dcp *dcp)
+static void dcp_peer_mode_failed_v27(struct apple_dcp *dcp, bool pair)
 {
 	struct apple_connector *con;
+	bool retry;
 
 	if (dcp->hw.v27_peer_role != DCP_PEER_SHARED)
 		return;
 	scoped_guard(mutex, &dcp_peer_lock) {
 		if (dcp->crashed || dcp->peer_unbinding)
 			return;
-		/* A second display took the peer meanwhile: not the pair's fault. */
-		if (!dcp->peer_recalled) {
-			dcp->pair_failed = true;
-			if (dcp->peer_failures < DCP_PEER_FAILURES)
-				dcp->peer_failures++;
+		/* No pair to try: a second display has the peer, or it was given up. */
+		retry = !pair || !(dcp->peer_recalled || dcp->pair_failed);
+		if (pair && retry) {
+			/* The work retries neither during an enable nor after too many. */
+			retry = !dcp->pair_retried && !READ_ONCE(dcp->typec_enable_pending) &&
+				!READ_ONCE(dcp->hotplug_retrain_stopped);
+			dcp->pair_retried = retry;
+			if (!retry) {
+				dcp->pair_failed = true;
+				dcp->peer_failed_at = jiffies;
+				if (dcp->peer_failures < DCP_PEER_FAILURES)
+					dcp->peer_failures++;
+			}
 		}
+		if (!retry)
+			dcp->peer_dark = true;
+		con = READ_ONCE(dcp->connector);
+	}
+	if (retry) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		return;
+	}
+	dev_warn(dcp->dev, "no pair for this mode, left with the modes one engine drives\n");
+	if (con)
+		dcp_queue_hotplug(con);
+}
+
+/* A few in a row: more would mean that the mode list never changes. */
+#define DCP_PEER_LOST_MODES	3
+
+/*
+ * The mode passed its check, but the link that came up for it lists only what
+ * one engine drives, as no peer was free. Report that to user space.
+ */
+void dcp_peer_mode_lost_v27(struct apple_dcp *dcp)
+{
+	struct apple_connector *con;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    dcp->hw.v27_peer_role != DCP_PEER_SHARED)
+		return;
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (dcp->crashed || dcp->peer_unbinding ||
+		    dcp->peer_lost_modes >= DCP_PEER_LOST_MODES)
+			return;
+		dcp->peer_lost_modes++;
 		dcp->peer_dark = true;
 		con = READ_ONCE(dcp->connector);
 	}
-	dev_warn(dcp->dev, "no pair for this mode, left with the modes one engine drives\n");
 	if (con)
 		dcp_queue_hotplug(con);
 }
@@ -695,6 +738,10 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 	}
 	dcp->peer_granted = false;
+	dcp->pair_retried = false;
+	if (dcp->peer_failures >= DCP_PEER_FAILURES &&
+	    time_after(jiffies, dcp->peer_failed_at + msecs_to_jiffies(DCP_PEER_FAILED_MS)))
+		dcp->peer_failures = 0;
 	if (dcp->peer_failures < DCP_PEER_FAILURES)
 		dcp->pair_failed = false;
 	/* A new display takes whichever engine is free now. */
@@ -815,6 +862,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 */
 	dcp->peer_release_pending = false;
 	dcp->peer_granted = true;
+	dcp->peer_lost_modes = 0;
 	dcp->peer_granted_id = dcp_peer_id_v27(peer);
 	r->primary_id = cpu_to_le32(dcp_peer_id_v27(dcp));
 	r->peer_id = cpu_to_le32(dcp_peer_id_v27(peer));
