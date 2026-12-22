@@ -3302,6 +3302,25 @@ mod tests {
         checks!(r(&mut h4, 60_000, 2000, false, false, Some(false)));
     }
 
+    /// A short command is not hung while another queue's long work holds the cores.
+    #[test] fn test_sksm_short_head_beside_long_work() {
+        use fw::{sksm_head_shares as shares, sksm_renewal as renew, HeadWatch, Renewal};
+        const RENDER: bool = true;
+        const COMPUTE: bool = false;
+        /* A short head shares with long work of either engine, never with short work. */
+        checks!(shares(false, [(RENDER, true)]), shares(false, [(COMPUTE, true)]),
+            shares(false, [(COMPUTE, false), (RENDER, true)]),
+            !shares(false, [(RENDER, false), (COMPUTE, false)]), !shares(false, []));
+        /* A long head shares with long compute only, as before. */
+        checks!(shares(true, [(COMPUTE, true)]), !shares(true, [(RENDER, true)]));
+        /* The renewals stay bounded: a short command that really hangs still times out. */
+        let (mut h, shared) = (HeadWatch::default(), shares(false, [(RENDER, true)]));
+        for n in 1..=14u64 {
+            assert_eq!(renew(&mut h, n * 2000, 2000, false, shared, None), Some(Renewal::Shared));
+        }
+        eqs!(renew(&mut h, 30_000, 2000, false, shared, None) => None);
+    }
+
     #[test] fn test_g17p_progress_rule_j700_row() {
         use fw::{g17p_progress_verdict as verdict, Progress};
         let (inn, hang, both) = (stamp_slot!(1), stamp_slot!(3), (1u64 << 5) | (1u64 << 6));

@@ -4863,6 +4863,15 @@ pub(crate) enum Renewal {
     Waiting,
 }
 
+/// Whether a head command shares the GPU with the `(render, long)` heads of the `others` queues
+/// although nothing retired lately. Long work (ray traversal, acceleration structure builds) can
+/// hold the cores for seconds, so a short command beside it is slow, not hung, whichever engine
+/// the long work is on. A long command has its own execution renewals and shares only with long
+/// compute, so a hung ray-tracing render is not kept alive by another one.
+pub(crate) fn sksm_head_shares(long: bool, others: impl IntoIterator<Item = (bool, bool)>) -> bool {
+    others.into_iter().any(|(render, other_long)| other_long && !(long && render))
+}
+
 pub(crate) fn sksm_renewal(
     head: &mut HeadWatch, at_head_ms: u64, allowance_ms: u32, long: bool, shared: bool,
     blocker: Option<bool>,
@@ -13568,13 +13577,14 @@ impl Firmware {
             let shared = if self.spec.is_m5_family() {
                 own != 0 && facts.newest > own && live(facts.newest_at)
             } else {
-                live(facts.retired_at) || (long && slots.iter().enumerate().any(|(j, o)| {
-                            j != i && o.as_ref().is_some_and(|o| {
-                                    o.watch.as_ref()
-                                        .is_some_and(|w| w.sksm.as_ref().is_some_and(|w| !w.render))
-                                        && o.slot.head_long()
-                                })
-                        }))
+                live(facts.retired_at) || sksm_head_shares(
+                    long,
+                    slots.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(_, o)| {
+                        let o = o.as_ref()?;
+                        let w = o.watch.as_ref()?.sksm.as_ref()?;
+                        Some((w.render, o.slot.head_long()))
+                    }),
+                )
             };
             let blocker = slots.iter().enumerate().filter(|&(j, _)| j != i)
                 .filter_map(|(_, o)| o.as_ref())
