@@ -14,8 +14,8 @@
 # signing key and would not match the pins. The build signs the modules with a
 # key it deletes, boots the kernel under QEMU, loads every module, and attests
 # the payload. Beside that test, the repackage jobs build every distribution's
-# unsigned package from the same archive. Pull requests that touch this machinery build <version>-aurora0
-# without publishing.
+# unsigned package from the same archive. Pull requests that touch this machinery
+# build <version>-aurora0 without publishing.
 
 name: kernel-dist
 
