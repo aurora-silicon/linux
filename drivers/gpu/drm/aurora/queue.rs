@@ -3185,6 +3185,40 @@ impl CtxReturnMark {
     }
 }
 
+/// The QIDs whose queue records ever named a context's scheduler page, and those of them it gave
+/// back. An open queue gives a QID back when it is parked ([`park_idle_queue`]) or loses its second
+/// render pair; another context may run on that QID from then on.
+pub(crate) struct CtxQids {
+    named: [AtomicU64; 2],
+    returned: [AtomicU64; 2],
+}
+
+impl CtxQids {
+    pub(crate) fn new() -> Self {
+        Self {
+            named: [const { AtomicU64::new(0) }; 2], returned: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+    pub(crate) fn note(&self, qid: u32) {
+        if qid < 128 {
+            let (word, bit) = ((qid / 64) as usize, 1u64 << (qid % 64));
+            self.returned[word].fetch_and(!bit, Ordering::Relaxed);
+            self.named[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn give_back(&self, qid: u32) {
+        if qid < 128 {
+            self.returned[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
+        }
+    }
+    fn mask(words: &[AtomicU64; 2]) -> u128 {
+        u128::from(words[0].load(Ordering::Relaxed))
+            | (u128::from(words[1].load(Ordering::Relaxed)) << 64)
+    }
+    pub(crate) fn named(&self) -> u128 { Self::mask(&self.named) }
+    pub(crate) fn held(&self) -> u128 { self.named() & !Self::mask(&self.returned) }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct SksmContext {
     fw: Arc<Firmware>,
@@ -3192,7 +3226,7 @@ pub(crate) struct SksmContext {
     mark: CtxReturnMark,
     poisoned: AtomicBool,
     _charge: gem::MemReservation,
-    qids: [core::sync::atomic::AtomicU64; 2],
+    qids: CtxQids,
     qos_id: u8,
     #[pin]
     kill_lock: Mutex<()>,
@@ -3226,9 +3260,7 @@ impl SksmContext {
                 poisoned: AtomicBool::new(false),
                 _charge: charge,
                 qos_id,
-                qids: [
-                    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-                ],
+                qids: CtxQids::new(),
                 kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 released: AtomicBool::new(false),
@@ -3246,14 +3278,11 @@ impl SksmContext {
     fn cpu(&self) -> *mut u8 { self.page.cpu }
     fn note_qid(&self, qid: u32) {
         self.mark.expose();
-        if qid < 128 {
-            self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
-        }
+        self.qids.note(qid);
     }
-    pub(crate) fn qid_mask(&self) -> u128 {
-        u128::from(self.qids[0].load(Ordering::Relaxed))
-            | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
-    }
+    pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
+    /// The QIDs whose pending work is this context's own.
+    pub(crate) fn held_qids(&self) -> u128 { self.qids.held() }
     fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
@@ -5283,6 +5312,7 @@ impl SksmRenderGraph {
     ) -> Result {
         let context_changed = !Arc::ptr_eq(self.ctx.current(), ctx);
         if self.policy == *policy && self.owner_pid == owner_pid && !context_changed {
+            for qid in self.qids() { ctx.note_qid(qid); }
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -15110,6 +15140,7 @@ impl Queue {
                 self.fw.finish_slot(qid);
                 sc.restore_default_pool();
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 self.fw.return_sksm_comp_graph(sc);
                 return false;
             }
@@ -15120,6 +15151,7 @@ impl Queue {
                     sc.reset_for_pool();
                     sc.unbind_vm(&self.vm);
                     drop(sc.ctx.consumed());
+                    sc.ctx.qids.give_back(qid);
                     self.fw.return_sksm_comp_graph(sc);
                     self.fw.release_killed_sched_page(qid);
                     return false;
@@ -15173,6 +15205,7 @@ impl Queue {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return false;
             }
@@ -15184,6 +15217,7 @@ impl Queue {
                     sr.unbind_vm(vm);
                     drop(sr.ctx.consumed());
                     let qids = sr.qids();
+                    for qid in qids { sr.ctx.qids.give_back(qid); }
                     fw.return_sksm_render_graph(slot_id, Some(sr));
                     for qid in qids { fw.release_killed_sched_page(qid); }
                     return false;
@@ -15657,6 +15691,19 @@ mod render_overlap_tests {
             assert!(!shim::fence_is_signaled(fence.raw()));
             assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
         }
+    }
+    #[test]
+    fn test_context_gives_back_qids() {
+        let qids = CtxQids::new();
+        for qid in [40, 64, 65, u32::MAX] { qids.note(qid); }
+        let all = (1u128 << 40) | (1 << 64) | (1 << 65);
+        assert_eq!((qids.named(), qids.held()), (all, all));
+        /* Another context's work on a QID given back is not this context's own, but the QID's
+         * record may still name its page. */
+        for qid in [64, 65, u32::MAX] { qids.give_back(qid); }
+        assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
+        qids.note(65);
+        assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
     }
     #[test]
     fn test_g17p_parking_gate() {

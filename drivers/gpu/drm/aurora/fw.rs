@@ -12710,7 +12710,7 @@ impl Firmware {
     ) {
         ctx.poison();
         let now = crate::fence::now_ns();
-        if self.kill_decision(ctx.qid_mask(), failed, 0, now) == KillNow::Hold {
+        if self.kill_decision(ctx.held_qids(), failed, 0, now) == KillNow::Hold {
             let kill = HeldKill { ctx: ctx.clone(), cookie, failed, since: now };
             if self.held_kills.lock().push(kill, GFP_KERNEL).is_ok() { return; }
         }
@@ -12726,7 +12726,7 @@ impl Firmware {
                 let mut pick = None;
                 for (i, k) in held.iter().enumerate() {
                     let held_ns = now.saturating_sub(k.since);
-                    let why = self.kill_decision(k.ctx.qid_mask(), k.failed, held_ns, now);
+                    let why = self.kill_decision(k.ctx.held_qids(), k.failed, held_ns, now);
                     if why != KillNow::Hold {
                         pick = Some((i, why, held_ns));
                         break;
