@@ -2900,8 +2900,8 @@ pub(crate) fn region_c_effort_offset(spec: &ChipSpec) -> usize {
 }
 
 /// Offset in Region C of the effort word the debugfs `power` file shows.
-pub(crate) fn debugfs_effort_offset(_spec: &ChipSpec) -> usize {
-    0x90
+pub(crate) fn debugfs_effort_offset(spec: &ChipSpec) -> usize {
+    region_c_effort_offset(spec)
 }
 
 /// Length of the non-zero prefix of a firmware buffer (trailing zero bytes omitted).
@@ -3059,7 +3059,8 @@ impl kernel::debugfs::Writer for PowerDebugView {
             // SAFETY: `g` holds `inner` preventing detach while `policy_ptr` covers `policy_len`.
             let (budget_mw, effort) = unsafe {
                 if g.policy_cacheable {
-                    shim::flush_inval_range(g.policy_ptr.add(0x80), 64);
+                    // The budget (0x88) and the effort (0xe8) are in two cache lines.
+                    shim::flush_inval_range(g.policy_ptr.add(0x80), 128);
                 }
                 let budget_mw = u32::from_le(
                     g.policy_ptr.add(M5_REGION_C_POWER_BUDGET).cast::<u32>().read_volatile(),
