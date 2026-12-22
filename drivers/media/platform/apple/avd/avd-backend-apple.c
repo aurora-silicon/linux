@@ -9,6 +9,7 @@
 
 #include "avd.h"
 #include "avd-apple-protocol.h"
+#include "avd-apple-t6040.h"
 #include "avd-queue-internal.h"
 
 /* Borage 128-bit mailbox channel configuration table. */
@@ -73,6 +74,7 @@ const struct avd_apple_hw avd_t6040_apple_hw = {
 	.receive_ack = 0x010a804c,
 	.receive_ack_value = BIT(3),
 	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
+	.dma_addr_bits = AVD_T6040_IOVA_BITS,
 	.verified = false,
 };
 
@@ -117,6 +119,7 @@ const struct avd_apple_hw avd_borage_hw = {
 	.receive_status = 0x01558020,
 	.receive_mask = 0xf,
 	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
+	.dma_addr_bits = AVD_T6040_IOVA_BITS,
 	.verified = false,
 };
 
@@ -295,6 +298,19 @@ static int avd_apple_boot(struct avd_dev *avd)
 			if (ret)
 				return ret;
 		}
+	}
+	if (hw->transport == AVD_APPLE_TRANSPORT_M3) {
+		u32 dma_cfg[AVD_T6040_DMEM_DMA_CFG_WORDS];
+		unsigned int i;
+
+		avd_t6040_fill_dma_config(dma_cfg, 0);
+		for (i = 0; i < ARRAY_SIZE(dma_cfg); i++)
+			writel(dma_cfg[i],
+			       avd_apple_reg(apple,
+					     AVD_T6040_DMEM_DMA_CFG_BASE +
+					     i * 4));
+		/* Ensure the DMEM DMA config table is visible before ring use. */
+		wmb();
 	}
 	apple->producer = 0;
 	apple->consumer = 0;

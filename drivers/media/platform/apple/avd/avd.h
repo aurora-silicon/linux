@@ -572,6 +572,14 @@ extern const struct avd_coded_fmt_ops avd_hevc_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_vp9_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_av1_fmt_ops;
 
+extern const struct avd_codec_frame_ops avd_h264_frame_ops;
+extern const struct avd_codec_frame_ops avd_hevc_frame_ops;
+extern const struct avd_codec_frame_ops avd_vp9_frame_ops;
+extern const struct avd_codec_frame_ops avd_av1_frame_ops;
+
+void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
+			struct avd_run *run);
+
 extern const struct v4l2_ctrl_ops avd_ctrl_ops;
 extern const struct v4l2_ioctl_ops avd_ioctl_ops;
 extern const struct vb2_ops avd_queue_ops;
