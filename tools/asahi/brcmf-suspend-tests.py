@@ -321,9 +321,12 @@ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->irq_re
 static void brcmf_chip_detach(void *c) {(void)c;}
 static unsigned chip_resets;
 static void pci_clear_master(struct pci_dev *p) {p->no_master=true;}
-/* Only a chip that is still there may be reset, and before its rings are freed. */
+static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *d) {d->irq_allocated=d->have_msi=false;}
+/* Only a chip that is still there may be reset, before its rings are freed, and
+ * with MSI off: on BCM4388 the reset can take the host down otherwise. */
 static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *d) {
- assert(device_present && d->ci && d->pdev->no_master && !removes);chip_resets++;
+ assert(device_present && d->ci && d->pdev->no_master && !removes);
+ assert(!d->irq_allocated && !d->have_msi);chip_resets++;
 }
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
 static int brcmf_pcie_probe(struct pci_dev *p,void *id) {(void)p;(void)id;probes++;return probe_error;}
@@ -1124,7 +1127,8 @@ def main():
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
                                               'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
                                               'd3-timeout-refuse', 'd3-timeout-wowl', 'd3-timeout-dma',
-                                              'd3-timeout-hot', 'd3-timeout-reset'])
+                                              'd3-timeout-hot', 'd3-timeout-reset',
+                                              'd3-timeout-irq'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -1259,6 +1263,8 @@ def main():
         body = body.replace('if (devinfo->d3_unacked) {', 'if (false) {')
     elif args.mutation == 'd3-timeout-reset':
         body = body.replace('\t\t\tbrcmf_pcie_reset_device(devinfo);\n', '\t\t\t;\n')
+    elif args.mutation == 'd3-timeout-irq':
+        body = body.replace('\t\t\tbrcmf_pcie_release_irq(devinfo);\n', '')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
 
     def run(out):

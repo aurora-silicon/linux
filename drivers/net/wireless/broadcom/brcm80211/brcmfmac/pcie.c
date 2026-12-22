@@ -4059,8 +4059,11 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		 * do it here if the chip kept its power.
 		 */
 		devinfo->d3_unacked = false;
-		if (intmask && intmask != 0xffffffff)
+		if (intmask && intmask != 0xffffffff) {
+			/* IRQ and MSI go first, see brcmf_pcie_reset(). */
+			brcmf_pcie_release_irq(devinfo);
 			brcmf_pcie_reset_device(devinfo);
+		}
 		goto cleanup;
 	}
 	if (intmask != 0) {
