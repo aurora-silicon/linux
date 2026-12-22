@@ -120,6 +120,10 @@ extern "C" {
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
+    fn aurora_shim_pm_post_register(
+        post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+    ) -> *mut c_void;
+    fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
@@ -517,6 +521,10 @@ shim_result!(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
+    fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
+        dev: *mut bindings::device,
+        vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,
+    ): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
@@ -828,12 +836,12 @@ pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
     opts: MemOpts,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
-    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    let mut pages = KVVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
@@ -866,7 +874,7 @@ pub(crate) fn mem_alloc(
 pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteBack,
         max_order: 0,
@@ -878,7 +886,7 @@ pub(crate) fn fw_alloc(
 pub(crate) fn fw_alloc_wc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteCombined,
         max_order: 0,
@@ -891,7 +899,7 @@ pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
 
 pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     cpu: *mut u8,
 }
 
@@ -2361,6 +2369,24 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
     // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
     let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
     (stopped, ok)
+}
+
+/// # Safety
+///
+/// `data` must stay valid for `post_suspend` until `pm_post_unregister` has returned.
+pub(crate) unsafe fn pm_post_register(
+    post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+) -> Result<*mut c_void> {
+    // SAFETY: the caller keeps `data` valid for as long as the notifier is registered.
+    kernel::error::from_err_ptr(unsafe { aurora_shim_pm_post_register(post_suspend, data) })
+}
+
+/// # Safety
+///
+/// `ptr` must come from `pm_post_register` and be unregistered once.
+pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
+    // SAFETY: as above.
+    unsafe { aurora_shim_pm_post_unregister(ptr) }
 }
 
 #[inline]

@@ -2703,24 +2703,28 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	m->probed = true;
+	ret = asc_init_m2m(asc);
+	if (ret)
+		goto put;
+	ret = asc_register_video(asc);
+	if (ret)
+		goto put;
+	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
 	/*
 	 * Drop probe's runtime-PM reference so the scaler and ASE core power
 	 * domains gate off at idle; asc_runtime_resume() restarts the core on
-	 * demand for the next job.
+	 * demand for the next job. Not before the nodes are registered: adding
+	 * the media node resumes this device, its parent, and an ASE core that
+	 * went off less than about 0.2 ms ago does not come up again.
 	 */
-	m->probed = true;
-	pm_runtime_put_sync_suspend(dev);
-	ret = asc_init_m2m(asc);
-	if (ret)
-		return ret;
-	ret = asc_register_video(asc);
-	if (ret)
-		return ret;
-	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
 
 out_put:
 	release_firmware(fw);
+put:
 	pm_runtime_put_sync_suspend(dev);
 	return ret;
 }

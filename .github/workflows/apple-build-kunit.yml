@@ -91,6 +91,7 @@ on:
       - 'drivers/usb/typec/*mux*'
       - 'kernel/kexec*'
       - 'kernel/power/**'
+      - 'kernel/sched/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -166,6 +167,7 @@ on:
       - 'drivers/usb/typec/*mux*'
       - 'kernel/kexec*'
       - 'kernel/power/**'
+      - 'kernel/sched/**'
       - 'include/**'
       - 'kernel/sys.c'
       - 'mm/**'
@@ -244,6 +246,8 @@ jobs:
           make LLVM=1 ARCH=arm64 rustavailable
           make LLVM=1 ARCH=arm64 defconfig
           scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/asahi.config
+          # Our release kernels set PSI; without it kernel/sched/psi.c is not compiled.
+          scripts/config -e PSI
           make LLVM=1 ARCH=arm64 olddefconfig
           # A driver that drops out of the configuration would build nothing and pass.
           for opt in RUST=y DRM_ASAHI=m DRM_AURORA=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
@@ -254,7 +258,7 @@ jobs:
                      HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
                      HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m \
                      SENSORS_MACSMC_HWMON=m SENSORS_APPLE_AON_PTD=m TYPEC_TPS6598X=m \
-                     BRCMFMAC=m; do
+                     BRCMFMAC=m PSI=y ENERGY_MODEL=y; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -287,6 +291,7 @@ jobs:
             drivers/thunderbolt/ \
             drivers/usb/typec/tipd/ \
             sound/soc/apple/ \
+            kernel/sched/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
       - name: Check the Rust stack frames of drm/aurora
         run: |

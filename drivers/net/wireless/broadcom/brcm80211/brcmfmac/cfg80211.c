@@ -5011,6 +5011,7 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	u8 ssid_len;
 	u32 result_count;
+	s32 err;
 
 	brcmf_dbg(SCAN, "Enter\n");
 
@@ -5033,9 +5034,15 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 			 result_count);
 		return -EINVAL;
 	}
-
-	drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len, &channel,
-					 &band);
+	/* Without a layout for its version, get_result_info() fills nothing in. */
+	err = drvr->pno_handler.validate_pfn_results(data, e->datalen);
+	if (!err)
+		err = drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len,
+							&channel, &band);
+	if (err) {
+		bphy_err(drvr, "Invalid net detect results (%d)\n", err);
+		return err;
+	}
 	memcpy(cfg->wowl.nd->ssid.ssid, ssid, ssid_len);
 	cfg->wowl.nd->ssid.ssid_len = ssid_len;
 	cfg->wowl.nd->n_channels = 1;
@@ -11701,11 +11708,70 @@ static struct kunit_suite brcmf_fwsup_roam_suite = {
 	.test_cases = brcmf_fwsup_roam_cases,
 };
 
+/* A net detect event whose layout is not known names no network. */
+static void brcmf_wowl_nd_results_version_test(struct kunit *test)
+{
+	struct {
+		struct brcmf_pno_scanresults_v2_le hdr;
+		struct brcmf_pno_net_info_le net;
+	} __packed event = {
+		.hdr.count = cpu_to_le32(1),
+		.net.channel = 6,
+		.net.SSID_len = 4,
+		.net.SSID = "home",
+	};
+	struct brcmf_event_msg e = {
+		.event_code = BRCMF_E_PFN_NET_FOUND,
+		.datalen = sizeof(event),
+	};
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	drvr->wiphy = kunit_kzalloc(test, sizeof(*drvr->wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr->wiphy);
+	cfg->wowl.nd = kunit_kzalloc(test, sizeof(*cfg->wowl.nd) + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->wowl.nd);
+	cfg->wowl.nd_info = kunit_kzalloc(test, sizeof(*cfg->wowl.nd_info) +
+					  sizeof(cfg->wowl.nd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->wowl.nd_info);
+	init_waitqueue_head(&cfg->wowl.nd_data_wait);
+	drvr->config = cfg;
+	ifp->drvr = drvr;
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 2), 0);
+
+	/* The version 3 layout while the version 2 handlers are in use. */
+	event.hdr.version = cpu_to_le32(3);
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.nd_data_completed);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd_info->n_matches, 0);
+
+	/* One entry, less its last byte. */
+	event.hdr.version = cpu_to_le32(2);
+	e.datalen = sizeof(event) - 1;
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.nd_data_completed);
+
+	e.datalen = sizeof(event);
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), 0);
+	KUNIT_EXPECT_TRUE(test, cfg->wowl.nd_data_completed);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd->ssid.ssid_len, 4);
+	KUNIT_EXPECT_MEMEQ(test, cfg->wowl.nd->ssid.ssid, "home", 4);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd->channels[0], 2437);
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
 	KUNIT_CASE(brcmf_parse_wpaie_bounds_test),
 	KUNIT_CASE(brcmf_mgmt_tx_short_frame_test),
+	KUNIT_CASE(brcmf_wowl_nd_results_version_test),
 	{}
 };
 

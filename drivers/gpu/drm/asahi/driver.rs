@@ -875,7 +875,14 @@ impl platform::Driver for AsahiPlatformDriver {
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
             ProbeConfig::M5 if legacy_m5 => return AsahiPlatformDriver::probe_m5(pdev),
             ProbeConfig::M5 => {
-                return AsahiPlatformDriver::probe_g17(pdev, Some(hw::t8142::config()))
+                let cfg = hw::t8142::config(pdev.as_ref()).ok_or_else(|| {
+                    dev_err!(
+                        pdev.as_ref(),
+                        "No T8142 GPU configuration matches the operating-points-v2 table\n"
+                    );
+                    ENODEV
+                })?;
+                return AsahiPlatformDriver::probe_g17(pdev, Some(cfg));
             }
         };
 

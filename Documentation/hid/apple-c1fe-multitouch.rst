@@ -1,15 +1,16 @@
 .. SPDX-License-Identifier: GPL-2.0-or-later
 
-=================================
-Apple J700 C1FE multitouch report
-=================================
+============================
+Apple C1FE multitouch report
+============================
 
 The trackpad of the Apple J700 (MacBook Neo) is driven by Apple's C1FE
 controller. Its MTP firmware delivers touch data as HID report 0x75 over
 the DockChannel HID transport, in a layout that differs from the one the
 earlier Apple Silicon laptops use. hid-magicmouse selects this layout when
 the transport's ``multi-touch`` device tree node is compatible with
-``apple,j700-multitouch``.
+``apple,c1fe-multitouch``, or with ``apple,j700-multitouch``, the name older
+device trees use.
 
 Report layout
 =============

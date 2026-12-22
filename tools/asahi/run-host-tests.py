@@ -27,6 +27,7 @@ import argparse
 import concurrent.futures
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -642,6 +643,8 @@ ASAHI_TESTS = {
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
     'ane-dart-cycle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-last', 'ignore-error', 'skip-restore', 'ignore-cycle'), []),
+    'ane-h16-preload-match-tests.py': [([], PASS)]
+        + mutations('--mutation', ('log-on-first-mismatch', 'skip-failure-diag'), []),
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
@@ -877,7 +880,10 @@ ASAHI_TESTS = {
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                    's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'), out()),
+                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
+                                   'd3-timeout-refuse', 'd3-timeout-wowl',
+                                   'd3-timeout-dma', 'd3-timeout-hot',
+                                   'd3-timeout-reset', 'd3-timeout-irq'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -1742,6 +1748,9 @@ ASAHI_TESTS = {
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
+    't6040-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dpin-irqs', 'swap-dpin-irqs'),
+                    out('--output') + ['--dtc', '{dtc}']),
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),
                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
@@ -1775,6 +1784,9 @@ ASAHI_TESTS = {
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
+                    ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
@@ -1784,7 +1796,8 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
-                                   'mbox-lost-ignored', 'acio-silent'), []),
+                                   'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
@@ -2631,6 +2644,8 @@ def main():
     ap.add_argument('--only', help='run only jobs whose name contains this text')
     ap.add_argument('--timeout', type=int, default=900)
     args = ap.parse_args()
+    # A killed mutant aborts. Its core dump would land in the source tree and holds this environment, secrets included.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
     if args.work:
         work = args.work.resolve()
