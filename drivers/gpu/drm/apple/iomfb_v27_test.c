@@ -2512,6 +2512,95 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
 }
 
+struct v27_matrix_wire {
+	struct apple_dcp dcp;
+	unsigned int calls;
+	bool bad_wire;
+	struct iomfb_set_matrix_req last_req;
+};
+
+static int v27_matrix_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	struct v27_matrix_wire *w = container_of(dcp, struct v27_matrix_wire, dcp);
+	enum dcp_context_id ctx = FIELD_GET(IOMFB_MSG_CONTEXT, message);
+	u16 offset = FIELD_GET(IOMFB_MSG_OFFSET, message);
+	struct dcp_packet_header *hdr;
+
+	if (endpoint != IOMFB_ENDPOINT || ctx != DCP_CONTEXT_CMD)
+		return 0;
+	hdr = (struct dcp_packet_header *)(dcp->shmem + offset);
+	if (!v27_idle_test_tag_eq(hdr->tag, dcp->v27_methods[iomfbep_set_matrix].tag) ||
+	    hdr->in_len != sizeof(struct iomfb_set_matrix_req) ||
+	    hdr->out_len != sizeof(struct iomfb_set_matrix_resp)) {
+		w->bad_wire = true;
+		return -EINVAL;
+	}
+	memcpy(&w->last_req, hdr + 1, sizeof(w->last_req));
+	w->calls++;
+	return 0;
+}
+
+static void v27_present_matrix_restores_cached_ctm_test(struct kunit *test)
+{
+	struct v27_matrix_wire *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct apple_dcp *dcp;
+	struct device *dev;
+	struct drm_color_ctm warm = {
+		.matrix = {
+			1ULL << 32, 0, 0,
+			0, 0xc0000000ULL, 0,
+			BIT_ULL(63) | 0x10000000ULL, 0, 0x80000000ULL,
+		},
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dcp = &w->dcp;
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
+	dcp->test_send = v27_matrix_test_send;
+
+	/* Without a cached CTM, wake present sends the identity matrix at location 9. */
+	iomfb_present_matrix_v27(dcp);
+	KUNIT_ASSERT_FALSE(test, w->bad_wire);
+	KUNIT_EXPECT_EQ(test, w->calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix_null, 0);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
+
+	/* With a cached CTM, wake present restores it in two's-complement Q32.32. */
+	dcp->ch_cmd.depth = 0;
+	dcp->ctm_active = true;
+	dcp->ctm_cached = warm;
+	iomfb_present_matrix_v27(dcp);
+	KUNIT_ASSERT_FALSE(test, w->bad_wire);
+	KUNIT_EXPECT_EQ(test, w->calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 0xc0000000ULL);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], (u64)(-0x10000000LL));
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 0x80000000ULL);
+
+	/* Clearing the cached CTM returns wake present to identity. */
+	dcp->ch_cmd.depth = 0;
+	dcp->ctm_active = false;
+	iomfb_present_matrix_v27(dcp);
+	KUNIT_ASSERT_FALSE(test, w->bad_wire);
+	KUNIT_EXPECT_EQ(test, w->calls, 3U);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
+	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
+}
+
 static void v27_apply_backlight_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -3450,6 +3539,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
+	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
 	KUNIT_CASE(v27_apply_backlight_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),

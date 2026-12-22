@@ -4571,7 +4571,7 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
 		.location = 9,
 	};
 
-	dcp_ctm_to_fw(mat.matrix, NULL);
+	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
 }
 #endif
@@ -5998,6 +5998,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			.location = 9,
 		};
 
+		dcp->ctm_active = !!ctm;
+		if (ctm)
+			dcp->ctm_cached = *ctm;
 		dcp_ctm_to_fw(mat.matrix, ctm);
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
