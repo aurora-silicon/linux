@@ -487,64 +487,6 @@ module_param(t6050_sleep_pcie, int, 0644);
 MODULE_PARM_DESC(t6050_sleep_pcie,
 		 "T6050: PCIe devices tunnelled through a dock at a firmware sleep: 0 keep the port up (sleep refused), 1 remove unused NVMe storage in order (default), 2 also storage in use");
 
-/*
- * TEST, from a macOS sleep and wake with a dock on the right port (two tunnelled displays, a
- * PCIe and a USB tunnel). Two things macOS has that the port's power-off above did not:
- * the router's LSTX line is low across the sleep (it logs the level it leaves, 0), where the
- * stop keeps the level the router last drove while the cable is in; and the router is
- * started again at once after the wake (its processor is up 0.21 s after it), where the
- * restart waited for the port controller's own revalidation and otherwise ten seconds.
- */
-/*
- * sv6r3, the first sleep and wake with this (Y): the router started from cold after the wake
- * and its lane initialisation got no answer from the retimer ("Timeout for at_rt command
- * response", register 12, every 100 ms; at the boot the same read is answered at once), and
- * the dock never came back. macOS's low LSTX follows its router's own sleep (lane
- * initialisation action 4, "ACIO SLEEP process completed"), and its wake is that firmware's
- * (action 5, "Waking up from sleep!"), not a cold start; the port's power-off here has
- * neither, so a low line for the whole sleep is a pulled cable to the retimer and the dock.
- * Default N again: the level the router last drove, as every other stop of a port with its
- * cable in. The router's sleep in place is where the low line belongs.
- */
-static bool t6050_sleep_lstx_low;
-module_param(t6050_sleep_lstx_low, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_lstx_low,
-		 "T6050: hold LSTX low while a port is powered off for a firmware sleep (default N: the level the router last drove; Y lost the dock after the wake, sv6r3)");
-
-static unsigned int t6050_sleep_restart_ms;
-module_param(t6050_sleep_restart_ms, uint, 0644);
-MODULE_PARM_DESC(t6050_sleep_restart_ms,
-		 "T6050: delay from the end of a firmware sleep's resume to the restart of a port powered off for it (default 0, as macOS; 10000 was the fallback)");
-
-/*
- * TEST, macOS's order in the same trace: the processors of the dock's displays are idle 0.23 s
- * before the router's paths for those displays are destroyed and the router is put to sleep.
- * The port's power-off took the router's domain down first, and the displays were released
- * from its teardown, while their paths went. With this the displays behind the port are
- * released first, by the request a tunnel's own end makes, and the router goes once the
- * display side has answered. A release that does not end in time leaves the port up and
- * refuses the sleep.
- */
-static bool t6050_sleep_dp_first = true;
-module_param(t6050_sleep_dp_first, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_dp_first,
-		 "T6050: release the displays behind a port before its router is powered off for a firmware sleep, as macOS does (default Y; N: from the router's teardown)");
-
-/*
- * TEST, the same order across ports: macOS has every display processor idle before the first
- * port loses anything (the dock's displays and the one on the other port alike). The release
- * above ran from each port's own power-off, so a display behind a second dock went after the
- * first port was off. With this every port releases its displays from a notifier that runs
- * before all the power-offs (and before the USB hosts' stops and the PCIe ports' parks), and
- * no tunnel offered from then on is handed to a display processor until the sleep is over or
- * given up. A sleep given up with displays released and the port still up restarts the port,
- * which brings them back as after a sleep.
- */
-static bool t6050_sleep_dp_all_first = true;
-module_param(t6050_sleep_dp_all_first, bool, 0644);
-MODULE_PARM_DESC(t6050_sleep_dp_all_first,
-		 "T6050: release the displays behind every port before any port is powered off for a firmware sleep, and hand no new tunnel to a display until it is over (default Y; N: each port's displays at its own power-off)");
-
 #define APPLE_CIO_START_RETRIES 5
 #define APPLE_CIO_START_RETRY_DELAY_MS 100
 
@@ -5224,8 +5166,14 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation)
 	if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 
-	if (acio->hw->sleep_displays_first ||
-	    (apple_cio_t6050_sleep(acio) && READ_ONCE(t6050_sleep_dp_first))) {
+	/*
+	 * T6050, from a macOS sleep with a dock (two tunnelled displays): the processors of the
+	 * dock's displays are idle 0.23 s before the router's paths for them are destroyed and
+	 * the router is put to sleep. So the displays go first, by the request a tunnel's own
+	 * end makes, and the router once the display side has answered. A release that does not
+	 * end in time leaves the port up and refuses the sleep.
+	 */
+	if (acio->hw->sleep_displays_first || apple_cio_t6050_sleep(acio)) {
 		released = apple_cio_sleep_release_displays(acio, false);
 		if (released < 0)
 			return released;
@@ -5316,14 +5264,15 @@ static int apple_cio_sleep_teardown(struct apple_cio *acio, bool hibernation)
 	acio->sleep_dp_released = 0;
 	if (!t6050)
 		return 0;
-	/* The stop left the pin at the router's last level, held by the AP. */
-	if (READ_ONCE(t6050_sleep_lstx_low) && acio->lstx_gpio && acio->lstx_high) {
-		gpiod_set_value_cansleep(acio->lstx_gpio, 0);
-		acio->lstx_high = false;
-		lstx = "lowered";
-	} else if (acio->lstx_gpio) {
+	/*
+	 * The stop left the pin at the router's last level, held by the AP. macOS's LSTX is low
+	 * across the sleep, but that follows its router's own sleep (lane initialisation action
+	 * 4), and its wake is that firmware's (action 5), not a cold start. With this power-off a
+	 * low line is a pulled cable to the retimer: the router then got no answer from it after
+	 * the wake ("Timeout for at_rt command response"), and the dock never came back.
+	 */
+	if (acio->lstx_gpio)
 		lstx = acio->lstx_high ? "left high" : "low";
-	}
 	acio->sleep_t6050 = true;
 	dev_info(acio->dev, "T6050 sleep: port off: PCIe functions %lld ms, tunnels, router and domains %lld ms, LSTX %s\n",
 		 ktime_ms_delta(stop, start), ktime_ms_delta(ktime_get(), stop), lstx);
@@ -5558,13 +5507,16 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 			early = acio->sleep_aborted_early;
 			if (acio->hw->restart_on_wake)
 				delay = 0;
-			/* TEST: macOS starts the router again straight after the wake. */
+			/*
+			 * macOS starts the router again straight after the wake: its processor is
+			 * up 0.21 s after it.
+			 */
 			if (acio->sleep_t6050) {
 				acio->sleep_t6050 = false;
-				delay = READ_ONCE(t6050_sleep_restart_ms);
+				delay = 0;
 				if (owed)
-					dev_info(acio->dev, "T6050 sleep: port restart asked %u ms after the resume%s\n",
-						 early ? 0 : delay, early ? " (the suspend was given up early)" : "");
+					dev_info(acio->dev, "T6050 sleep: port restart asked after the resume%s\n",
+						 early ? " (the suspend was given up early)" : "");
 			}
 		}
 		/* Start from a worker: probing children inside this chain can deadlock. */
@@ -5700,8 +5652,7 @@ static int apple_cio_sleep_dp_entry(struct apple_cio *acio, bool *paused)
 		return -EBUSY;
 	acio->sleep_dp_undo = false;
 	acio->sleep_dp_released = 0;
-	if (!READ_ONCE(t6050_sleep_dp_all_first) || !READ_ONCE(t6050_sleep_dp_first) ||
-	    !apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
+	if (!apple_cio_t6050_sleep(acio) || pm_suspend_no_platform() ||
 	    acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
 		return 0;
 	if (!apple_cio_sleep_tears_down(acio)) {
@@ -5745,7 +5696,8 @@ static bool apple_cio_sleep_dp_exit(struct apple_cio *acio, bool *paused)
 /*
  * Ahead of every other step of a T6050 firmware sleep's entry (the USB hosts' stops, the
  * PCIe ports' parks, the ports' power-offs, all at the default priority): the displays
- * behind this port are released and the DP IN admission closed. Refuses the sleep if the
+ * behind this port are released and the DP IN admission closed. As on macOS, which has every
+ * display processor idle before the first port loses anything. Refuses the sleep if the
  * display side does not answer in time.
  */
 static int apple_cio_dp_pm_notify(struct notifier_block *nb, unsigned long event,
