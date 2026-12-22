@@ -2227,7 +2227,7 @@ F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
-F:	drivers/phy/apple/atc-j700-dp.h
+F:	drivers/phy/apple/atc-t8140-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
 F:	drivers/soc/apple/aop_voicetrigger*

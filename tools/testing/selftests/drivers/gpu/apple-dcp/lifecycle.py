@@ -1735,7 +1735,7 @@ def teardown(root):
 
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
-        'dp': 'drivers/phy/apple/atc-j700-dp.h',
+        'dp': 'drivers/phy/apple/atc-t8140-dp.h',
         'tunnel': 'drivers/phy/apple/atc-tunnel.h',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
