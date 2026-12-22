@@ -80,6 +80,7 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
+	bool running, rpm_enabled, rpm_suspended, hci_rpm_held;
 	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting, removing;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
@@ -254,6 +255,10 @@ static void iowrite32(int val, void *addr)
 }
 static bool fixture_wakeup;
 static bool device_may_wakeup(struct device *d) { return fixture_wakeup; }
+static bool pm_runtime_suspended(struct device *d) { return false; }
+static int pm_runtime_resume_and_get(struct device *d) { return 0; }
+static void pm_runtime_mark_last_busy(struct device *d) {}
+static void pm_runtime_put_autosuspend(struct device *d) {}
 /* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
 static bool apple_radio_sleep_owned(struct device *d) { return false; }
 static int apple_radio_sleep_endpoint_prepare(struct device *d,
