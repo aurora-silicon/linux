@@ -1,0 +1,18 @@
+name: B4 stall
+on:
+  push:
+    branches: ['b4-adversary/stall']
+permissions: {contents: read, actions: read}
+jobs:
+  stall:
+    runs-on: do-aurora-x64-16x32
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 1, sparse-checkout: ".github/b4\nscripts/ci"}
+      - run: |
+          bash scripts/ci/apple-apt-update.sh
+          sudo apt-get install -y -o Acquire::Retries=3 cpio gcc-aarch64-linux-gnu qemu-system-arm
+      - uses: actions/download-artifact@v4
+        with: {name: kernel-kasan, path: out, run-id: 51052574029, github-token: '${{ github.token }}'}
+      - run: bash .github/b4/stall.sh out/Image out/System.map st
