@@ -854,7 +854,24 @@ static int brcmf_netdev_stop_awdl(struct net_device *ndev)
 	return 0;
 }
 
+/*
+ * The interface is freed once its netdev is unregistered. The notifiers for the
+ * unregistration still look it up by its index, nobody may do so after them.
+ */
+static void brcmf_netdev_uninit_unlist(struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = ifp->drvr;
+
+	if (drvr->iflist[ifp->bsscfgidx] != ifp)
+		return;
+	if (drvr->if2bss[ifp->ifidx] == ifp->bsscfgidx)
+		drvr->if2bss[ifp->ifidx] = BRCMF_BSSIDX_INVALID;
+	drvr->iflist[ifp->bsscfgidx] = NULL;
+}
+
 static const struct net_device_ops brcmf_netdev_ops_awdl = {
+	.ndo_uninit = brcmf_netdev_uninit_unlist,
 	.ndo_open = brcmf_netdev_open_awdl,
 	.ndo_stop = brcmf_netdev_stop_awdl,
 	.ndo_start_xmit = brcmf_netdev_start_xmit,
@@ -867,6 +884,7 @@ static void brcmf_netdev_uninit(struct net_device *ndev)
 
 	cancel_work_sync(&ifp->multicast_work);
 	cancel_work_sync(&ifp->ndoffload_work);
+	brcmf_netdev_uninit_unlist(ndev);
 }
 
 static const struct net_device_ops brcmf_netdev_ops_pri = {
@@ -1105,6 +1123,7 @@ static netdev_tx_t brcmf_net_p2p_start_xmit(struct sk_buff *skb,
 }
 
 static const struct net_device_ops brcmf_netdev_ops_p2p = {
+	.ndo_uninit = brcmf_netdev_uninit_unlist,
 	.ndo_open = brcmf_net_p2p_open,
 	.ndo_stop = brcmf_net_p2p_stop,
 	.ndo_start_xmit = brcmf_net_p2p_start_xmit
@@ -1985,6 +2004,7 @@ static void brcmf_multicast_snapshot_test(struct kunit *test)
 static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 {
 	struct net_device *ndev;
+	struct brcmf_pub *drvr;
 	struct brcmf_if *ifp;
 
 	KUNIT_EXPECT_PTR_EQ(test, brcmf_netdev_ops_pri.ndo_uninit,
@@ -1993,7 +2013,10 @@ static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 	ndev = alloc_netdev(sizeof(struct brcmf_if), "brcmf_uninit%d",
 			    NET_NAME_UNKNOWN, ether_setup);
 	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
 	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
 	INIT_WORK(&ifp->multicast_work, brcmf_test_noop_work);
 	INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
 	schedule_work(&ifp->multicast_work);
@@ -2004,6 +2027,84 @@ static void brcmf_netdev_uninit_cancels_works_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, work_pending(&ifp->ndoffload_work));
 
 	free_netdev(ndev);
+}
+
+struct brcmf_test_unlist {
+	struct notifier_block nb;
+	struct brcmf_pub drvr;
+	struct net_device *ndev;
+	bool listed_in_notifier;
+	bool listed_at_free;
+};
+
+static struct brcmf_test_unlist *brcmf_test_unlist_cur;
+
+static int brcmf_test_unlist_event(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct brcmf_test_unlist *ctx =
+		container_of(nb, struct brcmf_test_unlist, nb);
+
+	if (event == NETDEV_UNREGISTER &&
+	    netdev_notifier_info_to_dev(ptr) == ctx->ndev)
+		ctx->listed_in_notifier = brcmf_get_ifp(&ctx->drvr, 1);
+	return NOTIFY_DONE;
+}
+
+static void brcmf_test_unlist_free(struct net_device *ndev)
+{
+	struct brcmf_test_unlist *ctx = brcmf_test_unlist_cur;
+
+	ctx->listed_at_free = ctx->drvr.iflist[2] || brcmf_get_ifp(&ctx->drvr, 1);
+}
+
+/* An interface can be looked up until its notifiers ran, not when it is freed. */
+static void brcmf_netdev_unlisted_before_free_test(struct kunit *test)
+{
+	static const struct net_device_ops *const ops[] = {
+		&brcmf_netdev_ops_pri,
+		&brcmf_netdev_ops_awdl,
+		&brcmf_netdev_ops_p2p,
+	};
+	struct brcmf_test_unlist *ctx;
+	struct net_device *ndev;
+	struct brcmf_if *ifp;
+	int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	brcmf_test_unlist_cur = ctx;
+	ctx->nb.notifier_call = brcmf_test_unlist_event;
+
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		ndev = alloc_netdev(sizeof(*ifp), "brcmf_unl%d", NET_NAME_UNKNOWN,
+				    ether_setup);
+		KUNIT_ASSERT_NOT_NULL(test, ndev);
+		ifp = netdev_priv(ndev);
+		ifp->ndev = ndev;
+		ifp->drvr = &ctx->drvr;
+		ifp->ifidx = 1;
+		ifp->bsscfgidx = 2;
+		INIT_WORK(&ifp->multicast_work, brcmf_test_noop_work);
+		INIT_WORK(&ifp->ndoffload_work, brcmf_test_noop_work);
+		ctx->ndev = ndev;
+		ctx->drvr.if2bss[1] = 2;
+		ctx->drvr.iflist[2] = ifp;
+		ctx->listed_in_notifier = false;
+		ctx->listed_at_free = true;
+		ndev->netdev_ops = ops[i];
+		ndev->needs_free_netdev = true;
+		ndev->priv_destructor = brcmf_test_unlist_free;
+		eth_hw_addr_random(ndev);
+		KUNIT_ASSERT_EQ(test, register_netdev(ndev), 0);
+		KUNIT_ASSERT_EQ(test, register_netdevice_notifier(&ctx->nb), 0);
+
+		brcmf_net_detach(ndev, false);
+		ctx->ndev = NULL;
+		unregister_netdevice_notifier(&ctx->nb);
+		KUNIT_EXPECT_TRUE_MSG(test, ctx->listed_in_notifier, "ops %d", i);
+		KUNIT_EXPECT_FALSE_MSG(test, ctx->listed_at_free, "ops %d", i);
+	}
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
@@ -2300,6 +2401,7 @@ static struct kunit_suite brcmf_bus_reset_suite = {
 static struct kunit_case brcmf_multicast_teardown_cases[] = {
 	KUNIT_CASE(brcmf_multicast_snapshot_test),
 	KUNIT_CASE(brcmf_netdev_uninit_cancels_works_test),
+	KUNIT_CASE(brcmf_netdev_unlisted_before_free_test),
 #if IS_ENABLED(CONFIG_IPV6)
 	KUNIT_CASE(brcmf_ndtable_down_any_no_underflow_test),
 	KUNIT_CASE(brcmf_ndtable_fifo_and_duplicates_test),
