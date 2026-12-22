@@ -266,20 +266,22 @@ static void macsmc_input_test_lid_open_msld_closed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 1);
 }
 
+#define MACSMC_TEST_LID_SETTLE_MS	2000
+
 /* With a settle time, an open within it is held; after it, it wakes. */
 static void macsmc_input_test_lid_open_settle(struct kunit *test)
 {
 	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
 
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(1, 0));
-	macsmc_input_test_sleep(ctx, LID_WAKE_SETTLE_MS_J716S, 0);
+	macsmc_input_test_sleep(ctx, MACSMC_TEST_LID_SETTLE_MS, 0);
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(0, 1));
 	KUNIT_EXPECT_TRUE(test, ctx->smcin.lid_held);
 	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
 
 	ctx->smcin.lid_held = false;
 	ctx->smcin.sleep_start = ktime_sub_ms(ktime_get_boottime(),
-					      LID_WAKE_SETTLE_MS_J716S + 500);
+					      MACSMC_TEST_LID_SETTLE_MS + 500);
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(0, 1));
 	KUNIT_EXPECT_FALSE(test, ctx->smcin.lid_held);
 	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
@@ -413,6 +415,98 @@ static void macsmc_input_test_pm_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smcin->dark);
 	KUNIT_EXPECT_EQ(test, ctx->msld_reads, 3);
 	KUNIT_EXPECT_TRUE(test, smcin->wakeup_mode);
+}
+
+static int macsmc_input_test_get_key_info(struct apple_smc *smc, smc_key key,
+					  struct apple_smc_key_info *info)
+{
+	if (key != SMC_KEY(MSLD))
+		return -ENOENT;
+	if (info) {
+		info->size = 1;
+		info->type_code = 0;
+		info->flags = 0;
+	}
+	return 0;
+}
+
+/*
+ * When .prepare() refuses a dark re-sleep because MSLD reads open, dpm_prepare()
+ * does not run .complete() and userspace thaws before PM_POST_SUSPEND. The
+ * refused .prepare() must close the wake window and report SW_LID open at once.
+ */
+static void macsmc_input_test_dark_wake_prepare_lid_open(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+	struct macsmc_input *smcin = &ctx->smcin;
+	u64 pre_prepare_ns, after_ns;
+
+	kunit_activate_static_stub(test, apple_smc_get_key_info,
+				   macsmc_input_test_get_key_info);
+
+	/* Start awake with the lid closed. */
+	macsmc_input_test_event(ctx, INPUT_TEST_LID(1, 0));
+	KUNIT_ASSERT_TRUE(test, macsmc_input_test_lid(ctx));
+
+	/* Enter suspend, then wake into a dark wake with MSLD still closed. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_prepare(smcin->dev), 0);
+	smcin->lid_held = true;
+	pm_set_dark_wake();
+	ctx->msld = 1;
+	macsmc_input_pm_complete(smcin->dev);
+	KUNIT_ASSERT_TRUE(test, smcin->wakeup_mode);
+	KUNIT_ASSERT_TRUE(test, smcin->dark);
+	KUNIT_ASSERT_TRUE(test, smcin->lid_held);
+	KUNIT_ASSERT_TRUE(test, macsmc_input_test_lid(ctx));
+
+	/* If MSLD is still closed on re-sleep, .prepare() proceeds normally. */
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_prepare(smcin->dev), 0);
+	KUNIT_EXPECT_FALSE(test, smcin->dark);
+	KUNIT_EXPECT_TRUE(test, smcin->wakeup_mode);
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_lid(ctx));
+
+	/* Another dark wake, then the lid opens before re-sleep .prepare(). */
+	smcin->lid_held = true;
+	pm_set_dark_wake();
+	ctx->msld = 1;
+	macsmc_input_pm_complete(smcin->dev);
+	KUNIT_ASSERT_TRUE(test, smcin->dark);
+
+	ctx->msld = 0;
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	pre_prepare_ns = ktime_get_ns();
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_prepare(smcin->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, smcin->dark);
+	KUNIT_EXPECT_FALSE(test, smcin->wakeup_mode);
+	KUNIT_EXPECT_FALSE(test, smcin->lid_held);
+	KUNIT_EXPECT_NE(test, smcin->wake_end_ns, 0);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_lid(ctx));
+
+	/* A delayed wake press from before -EBUSY is still classified as a wake. */
+	after_ns = smcin->wake_end_ns + 1;
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), pre_prepare_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_TRUE(test, smcin->power_wake_held);
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), after_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, smcin->power_wake_held);
+
+	/* A fresh press after -EBUSY (before PM_POST_SUSPEND) reports KEY_POWER. */
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 1), after_ns + 1);
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 0), after_ns + 2);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+
+	/* Trailing PM_POST_SUSPEND is idempotent and preserves wake_end_ns. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_POST_SUSPEND, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, smcin->wakeup_mode);
+	KUNIT_EXPECT_EQ(test, smcin->wake_end_ns, after_ns - 1);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_lid(ctx));
 }
 
 /*
@@ -616,6 +710,29 @@ static int macsmc_input_test_init(struct kunit *test)
 	return 0;
 }
 
+static void macsmc_input_test_lid_settle_dt(struct kunit *test)
+{
+	__be32 dt_ms = cpu_to_be32(MACSMC_TEST_LID_SETTLE_MS);
+	struct property prop = {
+		.name = "apple,lid-wake-settle-ms",
+		.length = sizeof(dt_ms),
+		.value = &dt_ms,
+	};
+	struct device_node with_prop = {
+		.properties = &prop,
+	};
+	struct device_node without_prop = {};
+
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, &with_prop),
+			MACSMC_TEST_LID_SETTLE_MS);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, &without_prop), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, NULL), 0U);
+	/* Explicit module parameter overrides DT, including 0 to disable. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(0, &with_prop), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(750, &with_prop), 750U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(750, NULL), 750U);
+}
+
 static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_dispatch),
 	KUNIT_CASE(macsmc_input_test_power_button),
@@ -626,10 +743,12 @@ static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_lid_open_msld_closed),
 	KUNIT_CASE(macsmc_input_test_lid_open_settle),
 	KUNIT_CASE(macsmc_input_test_lid_open_wakes),
+	KUNIT_CASE(macsmc_input_test_lid_settle_dt),
 	KUNIT_CASE(macsmc_input_test_pm_notify),
 	KUNIT_CASE(macsmc_input_test_early_abort_release),
 	KUNIT_CASE(macsmc_input_test_pm_prepare_complete),
 	KUNIT_CASE(macsmc_input_test_pm_dark_wake),
+	KUNIT_CASE(macsmc_input_test_dark_wake_prepare_lid_open),
 	KUNIT_CASE(macsmc_input_test_wake_press_release_across_resume),
 	KUNIT_CASE(macsmc_input_test_delayed_wake_press_after_resume),
 	KUNIT_CASE(macsmc_input_test_touchid_drops_press),

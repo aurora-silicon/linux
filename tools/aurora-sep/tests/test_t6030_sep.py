@@ -19,6 +19,7 @@ PROFILE = (ROOT / "drivers/soc/apple/profile.rs").read_text()
 
 SEP_DART = "/soc/iommu@29cac0000"
 SEP = "/soc/sep@29e400000"
+SPI1 = "/soc/spi@289104000"
 BUS = "/soc/spi@289108000"
 SPI4 = "/soc/spi@289110000"
 CLKREF = "/clock-ref"
@@ -72,9 +73,8 @@ class T6030SepTest(unittest.TestCase):
 
     def test_j514s_describes_sep_and_sensor(self):
         dtb = self.compile_board("j514s")
-        # apple_sep enables the SEP and its DART at module load.
-        self.assertEqual(self.prop(dtb, SEP_DART, "status", "s"), ["disabled"])
-        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["disabled"])
+        self.assertEqual(self.prop(dtb, SEP_DART, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["okay"])
         self.assertEqual(self.prop(dtb, MBOX, "status", "s"), ["okay"])
         # ADT vm-base 0x10000004000, vm-size 0xffff0000, as on t8122.
         self.assertEqual(self.cells(dtb, SEP_DART, "apple,dma-range"),
@@ -118,6 +118,7 @@ class T6030SepTest(unittest.TestCase):
         self.assertEqual(self.irqs(dtb, BUS), [876])
         clkref = int(self.prop(dtb, CLKREF, "phandle")[0], 16)
         self.assertEqual(self.prop(dtb, CLKREF, "clock-frequency", "u"), ["24000000"])
+        self.assertEqual(self.cells(dtb, SPI1, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, BUS, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SPI4, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SENSOR, "reg"), [0])

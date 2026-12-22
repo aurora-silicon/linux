@@ -576,6 +576,7 @@
 
 		sep: sep@29e400000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x9e400000 0x0 0x6c000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
@@ -834,7 +835,6 @@
 				label = "pmp-ane-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_ane_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_isp_sys: report@6 {
@@ -844,7 +844,6 @@
 				label = "pmp-isp-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_isp_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_disp: report@7 {
@@ -873,7 +872,6 @@
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_avd_sys: report@a {
@@ -883,7 +881,6 @@
 				label = "pmp-avd-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_avd_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_msr: report@b {
@@ -893,7 +890,6 @@
 				label = "pmp-msr";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_msr>;
-				status = "disabled";
 			};
 
 			pmp_report_jpg: report@c {
@@ -903,7 +899,6 @@
 				label = "pmp-jpg";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_jpg>;
-				status = "disabled";
 			};
 
 			pmp_report_scodec: report@d {
@@ -913,7 +908,6 @@
 				label = "pmp-scodec";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_scodec>;
-				status = "disabled";
 			};
 
 			pmp_report_ans: report@11 {
@@ -977,7 +971,8 @@
 				    "apcie-axi", "apcie-rc", "apcie-clkgen",
 				    "apcie-phy", "apcie-phy-ip", "apcie-port0",
 				    "clk-mux";
-			apple,wake-enable = <155>;
+			/* NUB.SPMI0Sw3IRQ (PMU RTC), ATC0/1.USBWakeup, SMC.OutboxNotEmpty */
+			apple,wake-enable = <155 88 90 208>;
 			apple,display-coprocessors = <&dcp>;
 			apple,nco = <&nco>;
 			apple,pinctrl = <&pinctrl_ap>;

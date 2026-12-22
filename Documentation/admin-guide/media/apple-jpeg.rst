@@ -9,9 +9,9 @@ The driver exposes one V4L2 memory-to-memory encoder per JPEG engine, plus a
 second V4L2 memory-to-memory decoder node on engines whose decode layout is
 enabled.
 
-The encoder takes full-range single-buffer NV12 (4:2:0) or NV16 (4:2:2) input
-and produces baseline JPEG with the standard Huffman tables. Quality and
-restart interval are V4L2 controls.
+The encoder takes full-range single-buffer NV12 (4:2:0), NV16 (4:2:2), NV24
+(4:4:4), or GREY (greyscale) input and produces baseline JPEG with the standard
+Huffman tables. Quality and restart interval are V4L2 controls.
 
 The decoder accepts baseline (SOF0) 8-bit single-interleaved-scan YCbCr
 4:2:0 (``2x2 / 1x1 / 1x1``), horizontal 4:2:2 (``2x1 / 1x1 / 1x1``), 4:4:4
@@ -38,19 +38,23 @@ apple,t6032-jpeg      wide64     0x0f0008                  yes
 apple,t6041-jpeg      wide64     0x100008                  yes
 apple,t8132-jpeg      wide64     0x100008                  yes
 apple,t8140-jpeg      wide64     0x110000                  yes
-apple,t6050-jpeg      wide64     0x110010                  no
-apple,t8142-jpeg      wide64     0x110010                  no
+apple,t6050-jpeg      wide64     0x110010                  yes
+apple,t8142-jpeg      wide64     0x110010                  yes
+apple,t8152-jpeg      wide64     0x120008                  no
 ===================  =========  ========================  ========
 
 On the wide64 engines the HWREV readback equals the hardware description's
 ``hw-type`` with the stepping nibble masked (read back on T8112, T6020, T8122,
 T6030, T6041, T8140, T8142, and T6050). T6020's engines read ``0x0e0010``, not
 T8112's ``0x0e0008``; T6021 and T6022 bind the T6020 data without a readback.
-T8132 has the T6041 identity and shares its data. T8142 (read back on a J815)
-has the T6050 identity and shares its data:
-macOS 27.2.1 programs its engines with T6050's reset image and job sequence,
-write for write. T6050 and T8142 use the T6050 job layout and remain
-encode-only until their decode layout is qualified. T8103 binds the T6000
+T8132 has the T6041 identity and shares its data. T8142 (read back on a J815 and J813) has the T6050 identity and shares its
+data: macOS 27.2.1 programs its engines with T6050's reset image and job
+sequence, write for write. T6050 and T8142 decode jobs use the T6050 job
+layout, programming output dimensions at ``0x360``/``0x364`` instead of the
+removed ``0x064``/``0x068``/``0x078``/``0x07c`` plane-size registers, keeping
+the reset/DMA-ID pipe limits intact, and setting ``AJ_IO_FLAGS_T6050``. T8152
+shares the T6050 layout and remains encode-only until its hardware decode row
+is qualified. T8103 binds the T6000
 ``legacy32`` variant; engines whose hardware reports an unexpected HWREV
 (including the legacy selector ``0x0a0103``) are refused at probe.
 
@@ -77,10 +81,10 @@ KUnit
 -----
 
 ``VIDEO_APPLE_JPEG_KUNIT_TEST`` checks layout sharing, register offsets,
-HWREV admission, quantisation tables, 4:2:0 and 4:2:2 encode job programming,
-decode header parsing and job programming (legacy32 and wide64), and
-address/capacity rejection. No JPEG hardware is needed. An arm64 QEMU run can
-use the configuration fragment next to the driver::
+HWREV admission, quantisation tables, 4:2:0, 4:2:2, 4:4:4 and greyscale encode
+job programming, decode header parsing and job programming (legacy32 and
+wide64), and address/capacity rejection. No JPEG hardware is needed. An arm64
+QEMU run can use the configuration fragment next to the driver::
 
   tools/testing/kunit/kunit.py run --arch=arm64 --make_options LLVM=1 \
     --kunitconfig=drivers/media/platform/apple/jpeg/.kunitconfig \

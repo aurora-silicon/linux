@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+#include <kunit/static_stub.h>
+#endif
 #include <kunit/visibility.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
@@ -173,6 +176,14 @@ static bool consume_string(struct dcp_parse_ctx *ctx, const char *specimen)
 }
 #endif
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_parser_alloc_string, size);
+	return kmalloc(size, GFP_KERNEL);
+}
+#endif
+
 /* Caller must free the result */
 static char *parse_string(struct dcp_parse_ctx *handle)
 {
@@ -187,7 +198,11 @@ static char *parse_string(struct dcp_parse_ctx *handle)
 	if (IS_ERR(in))
 		return (void *)in;
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+	out = dcp_parser_alloc_string(tag->size + 1);
+#else
 	out = kmalloc(tag->size + 1, GFP_KERNEL);
+#endif
 	if (!out)
 		return ERR_PTR(-ENOMEM);
 
@@ -740,6 +755,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	s64 *color_scores;
 	unsigned int best_sdr_rank = 0, best_unsafe_rank = 0, best_pq_rank = 0;
 	unsigned int best_unsafe_pq_rank = 0, best_rgb_rank = 0;
+	bool sdr_seen = false, sdr_safe_seen = false;
 	int ret = 0;
 
 	out->sdr_444.score = -1;
@@ -752,6 +768,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	out->sdr_usable = false;
 	out->sdr_dsc_safe = false;
 	out->sdr_unsafe = false;
+	out->sdr_link_unsafe = false;
 	out->has_bootstrap = false;
 
 	ret = iterator_begin(handle, &outer_it, false);
@@ -851,6 +868,13 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		record_color_entry(out, color_scores, &cmode, limits,
 				   limits_known, downstream_420);
 
+		if (cmode.eotf == DCP_EOTF_SDR_GAMMA) {
+			sdr_seen = true;
+			if (!limits_known ||
+			    !timing_color_contains(&limits->unsafe, cmode.id))
+				sdr_safe_seen = true;
+		}
+
 		if (limits_known)
 			collect_pq_mode(&out->pq, &best_pq_rank, &cmode, limits,
 					handle->pq_dsc, downstream_420);
@@ -928,6 +952,12 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	}
 
 	/*
+	 * The external SDR path never takes an unsafe element: a timing with
+	 * only those has no colour mode there and is dropped already.
+	 */
+	out->sdr_link_unsafe = !external_sdr && sdr_seen && !sdr_safe_seen;
+
+	/*
 	 * Timings above HDMI 1.4's 340 MHz clock behind DP-to-HDMI 2.0 bridges
 	 * list every element in UnsafeColorElementIDs even though SDR already
 	 * drives them through those unsafe elements.  DCP firmware omits
@@ -997,21 +1027,22 @@ static u64 calculate_clock(struct dimension *horiz, struct dimension *vert)
 }
 
 /* Is this timing the full size of the tiled display the sink reported? */
-static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
+static int timing_is_tiled_size(const struct dcp_parse_ctx *handle, bool *is_tiled)
 {
 	struct dcp_parse_ctx scan = *handle;
 	struct iterator it;
 	s64 width = -1, height = -1;
 
+	*is_tiled = false;
 	if (iterator_begin(&scan, &it, true))
-		return false;
+		return 0;
 	for (; it.idx < it.len; it.idx++) {
 		struct dimension dim;
 		char *key = parse_string(&scan);
 		int ret;
 
 		if (IS_ERR(key))
-			return false;
+			return PTR_ERR(key) == -ENOMEM ? -ENOMEM : 0;
 		if (!strcmp(key, "HorizontalAttributes")) {
 			ret = parse_dimension(&scan, &dim, false);
 			if (!ret)
@@ -1025,9 +1056,34 @@ static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
 		}
 		kfree(key);
 		if (ret)
-			return false;
+			return ret == -ENOMEM ? -ENOMEM : 0;
 	}
-	return width == handle->tiled_width && height == handle->tiled_height;
+	*is_tiled = width == handle->tiled_width && height == handle->tiled_height;
+	return 0;
+}
+
+/*
+ * An M3 Max external processor (firmware 14.7) publishes every timing with an
+ * empty ColorModes: the color modes are the display's ColorElements, less the
+ * IDs the timing lists as unsafe or DSC-only. @timing is the timing's
+ * dictionary. Only full-range SDR RGB is taken, as for H17P external SDR.
+ */
+static int parse_shared_colors(const struct dcp_parse_ctx *handle,
+			       const struct dcp_parse_ctx *timing,
+			       struct dcp_display_mode *out)
+{
+	struct timing_color_restrictions limits = {};
+	struct dcp_parse_ctx scan = *timing, colors;
+	int ret;
+
+	ret = parse_timing_color_restrictions(&scan, &limits);
+	if (ret)
+		return ret;
+	ret = parse(handle->shared_colors, handle->shared_colors_len, &colors);
+	if (ret)
+		return ret;
+	colors.dcp = handle->dcp;
+	return parse_color_modes(&colors, out, true, &limits, true, NULL);
 }
 
 static int parse_mode(struct dcp_parse_ctx *handle,
@@ -1056,6 +1112,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	bool is_preferred = false;
 	bool timing_keys = external_sdr || handle->metadata_timing;
 	bool limits_known;
+	const struct dcp_parse_ctx timing = *handle;
 	struct drm_display_mode *mode = &out->mode;
 
 	memset(out, 0, sizeof(*out));
@@ -1072,14 +1129,21 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		struct dcp_parse_ctx scan = *handle;
 
 		ret = parse_timing_color_restrictions(&scan, &limits);
-		if (external_sdr && ret)
+		if (ret == -ENOMEM || (external_sdr && ret))
 			return ret;
 		/* Elsewhere only the PQ element needs them: none without. */
 		limits_known = !ret;
 		ret = 0;
 	}
-	if (!internal && handle->tiled_width && timing_is_tiled_size(handle))
-		limits.dsc_required.count = 0;
+	if (!internal && handle->tiled_width) {
+		bool is_tiled;
+
+		ret = timing_is_tiled_size(handle, &is_tiled);
+		if (ret)
+			return ret;
+		if (is_tiled)
+			limits.dsc_required.count = 0;
+	}
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
 		return ret;
@@ -1176,6 +1240,13 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	    horiz.sync_polarity >= 0 && vert.sync_polarity >= 0) {
 		out->sdr_rgb = unsafe_rgb8;
 		out->automatic_rgb8_quirk = handle->automatic_1080p180_rgb8;
+	}
+
+	if (!internal && !is_virtual && handle->shared_colors && out->best.score < 0 &&
+	    out->sdr.score < 0 && out->sdr_rgb.score < 0 && out->sdr_444.score < 0) {
+		ret = parse_shared_colors(handle, &timing, out);
+		if (ret)
+			return ret;
 	}
 
 	if (out->sdr_rgb.score >= 0)
@@ -1453,7 +1524,7 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
- * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * When @dsc_default is set (DSC-capable external pipes), safe
  * DSC-required SDR timings count as usable so native high-refresh timings
  * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
@@ -1551,6 +1622,10 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
 				 notch_height, internal, external_sdr);
 
+		if (ret == -ENOMEM) {
+			kfree(modes);
+			return ERR_PTR(ret);
+		}
 		/* Errors for a single mode are recoverable -- just skip it. */
 		if (ret) {
 			/* A failed parse can stop in the middle of the dictionary. */
@@ -1701,6 +1776,21 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	*height_mm = 10 * height_cm;
 
 	return 0;
+}
+
+/*
+ * The backlight range of parse_display_attributes() (16.16 cd/m², 0 when not
+ * reported) in whole nits, rounded inwards. None without control of the
+ * backlight, or without a range of at least one whole nit above zero.
+ */
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max)
+{
+	u32 min = ((u64)bl_min + 0xffff) >> 16, max = bl_max >> 16;
+
+	if (!backlight_control || !min || min >= max)
+		return (struct dcp_display_backlight){};
+	return (struct dcp_display_backlight){ .min_nits = min, .max_nits = max };
 }
 
 /* Metadata strings must fit an EDID text descriptor without hidden suffixes. */
@@ -2898,6 +2988,10 @@ int dcp_parse_timing_colors(const void *blob, size_t len, u32 timing_id,
 			}
 			kfree(key);
 		}
+		if (err == -ENOMEM) {
+			ret = err;
+			goto out;
+		}
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;
@@ -2976,6 +3070,8 @@ int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out
 				err = skip(&ctx);
 			kfree(key);
 		}
+		if (err == -ENOMEM)
+			return err;
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;

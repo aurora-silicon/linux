@@ -232,6 +232,9 @@ pub(crate) trait Allocator {
     }
     /// Collect garbage for this allocator, up to the given object count. Optional.
     fn collect_garbage(&mut self, _count: usize) {}
+    /// Disable garbage stashing and release all stashed nodes immediately so
+    /// teardown breaks the `HeapAllocatorInner::garbage` self-reference cycle.
+    fn disable_garbage(&mut self) {}
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -478,6 +481,7 @@ pub(crate) struct SimpleAllocator {
     vm: mmu::Vm,
     min_align: usize,
     cpu_maps: bool,
+    map_wc: bool,
 }
 
 impl SimpleAllocator {
@@ -505,7 +509,15 @@ impl SimpleAllocator {
             prot,
             min_align,
             cpu_maps,
+            map_wc: false,
         })
+    }
+
+    /// Map backing objects write-combined on the CPU (`MT_NORMAL_NC`).
+    #[allow(dead_code)]
+    pub(crate) fn with_wc(mut self, map_wc: bool) -> Self {
+        self.map_wc = map_wc;
+        self
     }
 }
 
@@ -535,7 +547,18 @@ impl Allocator for SimpleAllocator {
             offset
         );
 
-        let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
+        let mut obj = if self.map_wc {
+            crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
+        } else {
+            crate::gem::new_kernel_object(&self.dev, size_aligned)?
+        };
+        let mapping = obj.map_into_range(
+            &self.vm,
+            self.range.clone(),
+            self.min_align.max(mmu::UAT_PGSZ) as u64,
+            self.prot,
+            true,
+        )?;
         let p = obj.vmap()?.addr.cast::<u8>();
         if debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
@@ -545,13 +568,6 @@ impl Allocator for SimpleAllocator {
                 }
             }
         }
-        let mapping = obj.map_into_range(
-            &self.vm,
-            self.range.clone(),
-            self.min_align.max(mmu::UAT_PGSZ) as u64,
-            self.prot,
-            true,
-        )?;
 
         let iova = mapping.iova();
 
@@ -773,6 +789,7 @@ pub(crate) struct HeapAllocator {
     min_align: usize,
     block_size: usize,
     cpu_maps: bool,
+    map_wc: bool,
     guard_nodes: KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>,
     mm: mm::Allocator<HeapAllocatorInner, HeapAllocationInner>,
     name: CString,
@@ -828,6 +845,7 @@ impl HeapAllocator {
             min_align,
             block_size: block_size.max(min_align),
             cpu_maps,
+            map_wc: false,
             guard_nodes: KVec::new(),
             mm,
             name,
@@ -841,6 +859,15 @@ impl HeapAllocator {
                 None
             },
         })
+    }
+
+    /// Map kernel-VM backing blocks write-combined on the CPU (`MT_NORMAL_NC`) so
+    /// host writes never allocate WB cache lines or RFO-clobber adjacent firmware
+    /// words sharing a 64B/128B cache line.
+    #[allow(dead_code)]
+    pub(crate) fn with_wc(mut self, map_wc: bool) -> Self {
+        self.map_wc = map_wc;
+        self
     }
 
     /// Add a new backing block of the given size to this heap.
@@ -884,7 +911,14 @@ impl HeapAllocator {
                 charge.set_held(true);
                 (obj, Some(charge))
             }
-            None => (crate::gem::new_kernel_object(&self.dev, size_aligned)?, None),
+            None => (
+                if self.map_wc {
+                    crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
+                } else {
+                    crate::gem::new_kernel_object(&self.dev, size_aligned)?
+                },
+                None,
+            ),
         };
 
         let gpu_ptr = self.top;
@@ -1178,6 +1212,26 @@ impl Allocator for HeapAllocator {
             }
         }
     }
+
+    fn disable_garbage(&mut self) {
+        // Take stashed nodes out before dropping: each `mm::Node` holds an
+        // `Arc` back to `HeapAllocatorInner` and re-locks it in `Node::drop()`,
+        // so dropping inside `with_inner()` would deadlock while leaving nodes
+        // in `inner.garbage` forms a cycle that leaks the allocator and its
+        // UAT backing mappings.
+        let stashed = self.mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        self.garbage = None;
+    }
+}
+
+impl Drop for HeapAllocator {
+    fn drop(&mut self) {
+        self.disable_garbage();
+    }
 }
 
 impl Drop for HeapAllocatorInner {
@@ -1463,6 +1517,61 @@ mod tests {
             assert_eq!(a.dropped_objects, 1);
         });
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_disable_garbage_breaks_allocator_inner_cycle() -> Result {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use kernel::sync::Arc;
+
+        struct CycleInner {
+            dropped: Arc<AtomicBool>,
+            garbage: Option<KVec<mm::Node<CycleInner, ()>>>,
+            total_garbage: usize,
+        }
+
+        impl mm::AllocInner<()> for CycleInner {}
+
+        impl Drop for CycleInner {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL)?;
+        let mut mm = mm::Allocator::new(
+            0,
+            0x1_0000,
+            CycleInner {
+                dropped: dropped.clone(),
+                garbage: Some(KVec::new()),
+                total_garbage: 0,
+            },
+        )?;
+
+        let node = mm.insert_node((), 0x4000)?;
+        let size = node.size() as usize;
+        let alloc = node.alloc_ref();
+        alloc.with(|a| {
+            if let Some(g) = a.garbage.as_mut() {
+                g.push(node, GFP_KERNEL).unwrap();
+                a.total_garbage += size;
+            }
+        });
+        drop(alloc);
+
+        // Taking `inner.garbage` outside the lock breaks the self-reference so
+        // dropping `mm` drops `CycleInner` immediately without deadlocking.
+        let stashed = mm.with_inner(|inner| {
+            inner.total_garbage = 0;
+            inner.garbage.take()
+        });
+        drop(stashed);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(mm);
+        assert!(dropped.load(Ordering::Acquire));
         Ok(())
     }
 }

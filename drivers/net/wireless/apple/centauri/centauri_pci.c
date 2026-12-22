@@ -241,6 +241,11 @@ static int centauri_recover(struct centauri *c)
 	if (!centauri_free_boot(c))
 		return -EBUSY;
 	/*
+	 * Take the link out of ASPM L1/L1SS before removing sibling functions
+	 * and cycling the root port.
+	 */
+	pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	/*
 	 * The warm reset puts the chip back in its single-function ROM personality and wipes
 	 * functions 1 and 2. Remove them now; the IPC start's rescan adds them again, as at
 	 * probe. A stale function's BAR read after the reset hangs the fabric.
@@ -325,7 +330,7 @@ static bool centauri_queue_recovery(struct centauri *c, unsigned long delay)
 }
 
 static bool centauri_recover_begin(struct centauri *c, bool defer_on_sleep,
-				   unsigned long defer_delay)
+				   unsigned long defer_delay, bool defer_boot)
 {
 	bool ok = false;
 
@@ -335,6 +340,8 @@ static bool centauri_recover_begin(struct centauri *c, bool defer_on_sleep,
 	} else if (c->pm_sleeping) {
 		if (defer_on_sleep)
 			centauri_defer_recovery_locked(c, defer_delay);
+		if (defer_boot)
+			c->boot_deferred = true;
 	} else {
 		c->recover_active++;
 		ok = true;
@@ -348,6 +355,26 @@ static void centauri_recover_end(struct centauri *c)
 	spin_lock(&c->recover_lock);
 	c->recover_active--;
 	spin_unlock(&c->recover_lock);
+}
+
+static void centauri_aspm_suspend(struct centauri *c)
+{
+	int ret;
+
+	if (!c || !c->pdev || READ_ONCE(c->aspm_sleep_held))
+		return;
+	ret = pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (ret)
+		dev_warn(&c->pdev->dev, "failed to suppress ASPM for sleep: %d\n", ret);
+	else
+		WRITE_ONCE(c->aspm_sleep_held, true);
+}
+
+static void centauri_aspm_resume(struct centauri *c)
+{
+	if (!c || !c->pdev || !xchg(&c->aspm_sleep_held, false))
+		return;
+	pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
 }
 
 /*
@@ -395,10 +422,26 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
 			centauri_defer_recovery_locked(c, remaining);
 			spin_unlock(&c->recover_lock);
 		}
+		/* A pending one-shot boot must survive the transition too. */
+		if (cancel_delayed_work(&c->boot_work)) {
+			spin_lock(&c->recover_lock);
+			c->boot_deferred = true;
+			spin_unlock(&c->recover_lock);
+		}
+		/*
+		 * Suppress ASPM L1/L1SS before device suspend saves config
+		 * state and apple-sleep tears down the radio port.
+		 */
+		centauri_aspm_suspend(c);
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
+		/*
+		 * Restore ASPM after all functions have resumed and while
+		 * pm_sleeping still blocks boot/recovery workers from racing.
+		 */
+		centauri_aspm_resume(c);
 		spin_lock(&c->recover_lock);
 		c->pm_sleeping = false;
 		requeue = c->recover_deferred && !READ_ONCE(c->removing);
@@ -408,6 +451,10 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
 		if (requeue && centauri_wq &&
 		    queue_delayed_work(centauri_wq, &c->recover_work, delay))
 			c->recover_deadline = jiffies + delay;
+		requeue = c->boot_deferred && !READ_ONCE(c->removing);
+		c->boot_deferred = false;
+		if (requeue && centauri_wq)
+			queue_delayed_work(centauri_wq, &c->boot_work, 0);
 		spin_unlock(&c->recover_lock);
 		break;
 	}
@@ -463,6 +510,24 @@ static int centauri_attach_beta(struct centauri *c)
 	return ret;
 }
 
+/*
+ * Sibling functions 1 and 2 are enumerated by pci_rescan_bus() after the
+ * upstream link's pcie_link_state was already created for the single-function
+ * ROM personality, leaving them with ASPM disabled while link->aspm_enabled
+ * still caches the pre-rescan state. Per PCIe r6.2 sec 7.5.3.7, a
+ * multi-function upstream port cannot enter ASPM L1/L1SS while any function
+ * keeps ASPM disabled. Suppress and restore ASPM outside boot_lock so
+ * pcie_config_aspm_link_locked() reprograms L1/L1SS across all functions on
+ * the bus according to the active policy.
+ */
+static void centauri_aspm_sync(struct centauri *c)
+{
+	if (!c || !c->pdev)
+		return;
+	if (!pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1))
+		pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+}
+
 static void centauri_recover_worker(struct work_struct *work)
 {
 	struct centauri *c = container_of(to_delayed_work(work), struct centauri, recover_work);
@@ -470,7 +535,7 @@ static void centauri_recover_worker(struct work_struct *work)
 	unsigned long now = jiffies;
 	int ret;
 
-	if (!centauri_recover_begin(c, true, 0))
+	if (!centauri_recover_begin(c, true, 0, false))
 		return;
 	dev = &c->pdev->dev;
 	mutex_lock(&c->boot_lock);
@@ -510,6 +575,8 @@ static void centauri_recover_worker(struct work_struct *work)
 		goto out;
 	}
 	dev_info(dev, "restarted; Bluetooth function attach: %d\n", centauri_attach_beta(c));
+	if (!READ_ONCE(c->removing))
+		centauri_aspm_sync(c);
 out:
 	centauri_recover_end(c);
 }
@@ -526,7 +593,7 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 		centauri_recovery_request(c, value == 5 ? "debugfs: stopped" : "debugfs: spurious");
 		return 0;
 	}
-	if (!centauri_recover_begin(c, false, 0))
+	if (!centauri_recover_begin(c, false, 0, false))
 		return READ_ONCE(c->removing) ? -ENODEV : -EBUSY;
 	mutex_lock(&c->boot_lock);
 	if (READ_ONCE(c->removing)) {
@@ -557,6 +624,8 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 			dev_info(&c->pdev->dev, "Bluetooth function attached\n");
 		else
 			dev_warn(&c->pdev->dev, "Bluetooth function not attached: %d\n", attached);
+		if (!READ_ONCE(c->removing))
+			centauri_aspm_sync(c);
 	}
 	centauri_recover_end(c);
 	return ret;
@@ -581,6 +650,105 @@ static const struct file_operations centauri_boot_fops = {
 	.write = centauri_boot_write,
 };
 
+/*
+ * The N1's bring-up is three debugfs writes unless it is driven automatically:
+ * ROM boot (load the FTAB image), a port cycle (stage 4 -> 1), then the IPC
+ * start that enumerates functions 1 and 2 and registers the Wi-Fi netdev.
+ * Run that sequence once from probe so the radio comes up without a
+ * user-space helper. Failures leave the debugfs steps usable, as before, and
+ * the status file keeps reporting the firmware state the Wi-Fi code reads.
+ */
+static void centauri_boot_worker(struct work_struct *work)
+{
+	struct centauri *c = container_of(to_delayed_work(work), struct centauri,
+					  boot_work);
+	struct device *dev = NULL;
+	u32 stage;
+	int ret = 0, attached;
+
+	if (READ_ONCE(c->removing))
+		return;
+
+	/*
+	 * A deferred recovery cannot stand in for the one-shot boot (it exits
+	 * early while no IPC exists), so keep the boot for PM_POST_* instead.
+	 * defer_boot records boot_deferred under recover_lock so an aborted
+	 * suspend's PM_POST_* cannot slip into the gap and lose the boot.
+	 */
+	if (!centauri_recover_begin(c, false, 0, true))
+		return;
+
+	mutex_lock(&c->boot_lock);
+	if (READ_ONCE(c->removing))
+		goto out;
+	dev = &c->pdev->dev;
+	ret = centauri_rom_boot(c);
+	if (ret)
+		goto out;
+	if (READ_ONCE(c->removing))
+		goto out;
+
+	/*
+	 * The port cycle takes the image from stage 4 to stage 1 (as step 2
+	 * does); a firmware already running at stage 1 needs neither the
+	 * cycle nor the wait.
+	 */
+	stage = readl(c->bar + 0x8000);
+	if (stage != 1) {
+		c->link_ready = false;
+		ret = centauri_port_cycle(c->pdev, NULL);
+		if (ret) {
+			dev_err(dev, "autoboot: boot port cycle failed: %d\n", ret);
+			goto out;
+		}
+		c->link_ready = true;
+		/* The link can return before the firmware reaches stage 1. */
+		ret = readl_poll_timeout(c->bar + 0x8000, stage, stage == 1,
+					 20 * USEC_PER_MSEC,
+					 5 * USEC_PER_SEC);
+		if (ret) {
+			dev_err(dev, "autoboot: stage 1 wait failed: %d (stage %#x)\n",
+				ret, stage);
+			goto out;
+		}
+	}
+	if (READ_ONCE(c->removing))
+		goto out;
+
+	ret = centauri_start_ipc(c);
+	if (ret) {
+		dev_err(dev, "autoboot: IPC start failed: %d\n", ret);
+		goto out;
+	}
+	mutex_unlock(&c->boot_lock);
+
+	/* Without the boot lock, as the recovery and debugfs paths attach. */
+	attached = centauri_attach_beta(c);
+	if (attached == 1)
+		dev_info(dev, "autoboot: Bluetooth function attached\n");
+	else
+		dev_warn(dev, "autoboot: Bluetooth function not attached: %d\n",
+			 attached);
+	if (!READ_ONCE(c->removing))
+		centauri_aspm_sync(c);
+	goto end;
+
+out:
+	mutex_unlock(&c->boot_lock);
+	/*
+	 * Only the firmware request can recover on its own: a built-in
+	 * driver or an initramfs without the FTAB reaches this before the
+	 * image is installed, so retry a bounded number of times.
+	 */
+	if (!READ_ONCE(c->removing) && ret == -ENOENT &&
+	    c->boot_retries++ < 30 && centauri_wq) {
+		dev_warn(dev, "autoboot: firmware not present yet; retrying in 2 s\n");
+		queue_delayed_work(centauri_wq, &c->boot_work, 2 * HZ);
+	}
+end:
+	centauri_recover_end(c);
+}
+
 static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct centauri *c;
@@ -602,6 +770,7 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mutex_init(&c->boot_lock);
 	spin_lock_init(&c->recover_lock);
 	INIT_DELAYED_WORK(&c->recover_work, centauri_recover_worker);
+	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
 	c->warm_reset = centauri_warm_reset_described(pdev);
 	c->stage_offset = id->driver_data;
 	ret = pcim_enable_device(pdev);
@@ -639,6 +808,13 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	c->debug = debugfs_create_dir(pci_name(pdev), centauri_debug);
 	debugfs_create_file("status", 0400, c->debug, c, &centauri_status_fops);
 	c->boot_file = debugfs_create_file("rom_boot", 0200, c->debug, c, &centauri_boot_fops);
+	if (!PCI_FUNC(pdev->devfn)) {
+		/* The radio's bring-up runs once, automatically (see
+		 * centauri_boot_worker), on the ordered workqueue so it
+		 * serializes with recovery and system sleep.
+		 */
+		queue_delayed_work(centauri_wq, &c->boot_work, 0);
+	}
 	return 0;
 }
 
@@ -652,6 +828,7 @@ static void centauri_remove(struct pci_dev *pdev)
 		unregister_pm_notifier(&c->pm_nb);
 		c->pm_nb_registered = false;
 	}
+	centauri_aspm_resume(c);
 	/*
 	 * Remove rom_boot before tearing down Wi-Fi and IPC so no concurrent
 	 * debugfs boot/recovery step can race centauri_wifi_unregister() or
@@ -660,6 +837,7 @@ static void centauri_remove(struct pci_dev *pdev)
 	 */
 	debugfs_remove(c->boot_file);
 	c->boot_file = NULL;
+	disable_delayed_work_sync(&c->boot_work);
 	disable_delayed_work_sync(&c->recover_work);
 	centauri_wifi_unregister(c);
 	debugfs_remove_recursive(c->debug);
@@ -683,6 +861,12 @@ static int centauri_suspend(struct device *dev)
 	struct centauri *c = pci_get_drvdata(pdev);
 	int ret;
 
+	/* Keep a pending one-shot boot for PM_POST_*, as the notifier does. */
+	if (cancel_delayed_work_sync(&c->boot_work)) {
+		spin_lock(&c->recover_lock);
+		c->boot_deferred = true;
+		spin_unlock(&c->recover_lock);
+	}
 	cancel_delayed_work_sync(&c->recover_work);
 	ret = centauri_wifi_suspend(c);
 	if (ret)

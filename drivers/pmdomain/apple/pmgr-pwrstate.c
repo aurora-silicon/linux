@@ -119,6 +119,9 @@ struct apple_pmgr_ps {
 	} retention[APPLE_PMGR_PS_MAX_RETENTION];
 	/* Two bridge link words of the block behind this state, usable while it is on. */
 	void __iomem *bridge;
+	/* First live word seen by the driver managing this domain across unbind. */
+	u32 handoff;
+	bool handoff_failed;
 	/* Read-only boot census: probe's own read of the state word, and its result */
 	u32 census_reg;
 	int census_ret;
@@ -147,6 +150,55 @@ static struct apple_pmgr_ps *apple_pmgr_ps_bound(struct platform_device *pdev)
 	device_unlock(&pdev->dev);
 	return ps;
 }
+
+static struct apple_pmgr_ps *apple_pmgr_ps_from_node(struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+	struct apple_pmgr_ps *ps;
+
+	if (!pdev)
+		return NULL;
+	ps = apple_pmgr_ps_bound(pdev);
+	put_device(&pdev->dev);
+	return ps;
+}
+
+/**
+ * apple_pmgr_ps_handoff() - retain a consumer's initial power policy across unbind
+ * @np: power state managed by the consumer
+ * @live: live state word, or zero to look up an earlier handoff only
+ * @saved: first live word observed by the consumer
+ *
+ * The probe census precedes genpd setup and automatic power management.
+ * Save the word the consumer actually inherits, in the built-in provider.
+ *
+ * Return: 0 on success, -ENODATA if no live word has been supplied yet,
+ * -EIO after a failed transition, or -EPROBE_DEFER if the provider is not bound.
+ */
+int apple_pmgr_ps_handoff(struct device_node *np, u32 live, u32 *saved)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (!ps)
+		return -EPROBE_DEFER;
+	if (READ_ONCE(ps->handoff_failed))
+		return -EIO;
+	if (live)
+		cmpxchg(&ps->handoff, 0, live);
+	*saved = READ_ONCE(ps->handoff);
+	return *saved ? 0 : -ENODATA;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_handoff);
+
+/* A partial transition is not a fresh handoff, even if the domain reads on. */
+void apple_pmgr_ps_invalidate_handoff(struct device_node *np)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (ps)
+		WRITE_ONCE(ps->handoff_failed, true);
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_invalidate_handoff);
 
 static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 {
@@ -298,10 +350,13 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			timeout);
 	}
 	if (ps->strict_state) {
-		dev_info(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
-			 pstate, reg, cur, ret);
-		if (ret)
+		if (ret) {
+			dev_err(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+				pstate, reg, cur, ret);
 			return ret;
+		}
+		dev_dbg(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+			pstate, reg, cur, ret);
 	}
 
 	/*
@@ -437,6 +492,12 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 		return 0;
 	if (ps->inherited_on)
 		return apple_pmgr_ps_check_inherited(ps);
+	/*
+	 * A domain whose driver lowered it (or its upstream parent) for sleep
+	 * is raised by that driver in its own order, not by genpd noirq resume.
+	 */
+	if (ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node))
+		return 0;
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);
@@ -1356,10 +1417,10 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	 * access. The platform handoff supplies the explicit status and
 	 * ownership of every one before population, on any firmware: fail
 	 * closed on a state it did not mark. Keep the same protection for
-	 * qualified firmware and the Airs even without the handoff.
+	 * qualified firmware even without the handoff.
 	 */
 	if (t8132 && (IS_ENABLED(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) ||
-		      apple_t8132_firmware_path()) &&
+		      apple_t8132_qualified_firmware()) &&
 	    !of_property_present(node, "status"))
 		return dev_err_probe(dev, -ENODEV, "missing M4 power-domain policy\n");
 
@@ -1368,7 +1429,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		strict_state = of_device_is_compatible(tvm, "apple,t8132-gfx-tvm");
 	of_node_put(tvm);
 
-	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
+	ps = devm_kzalloc_obj(dev, *ps);
 	if (!ps)
 		return -ENOMEM;
 
@@ -2236,7 +2297,11 @@ static struct platform_driver apple_pmgr_ps_driver = {
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-builtin_platform_driver(apple_pmgr_ps_driver);
+static int __init apple_pmgr_ps_driver_init(void)
+{
+	return platform_driver_register(&apple_pmgr_ps_driver);
+}
+subsys_initcall_sync(apple_pmgr_ps_driver_init);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"

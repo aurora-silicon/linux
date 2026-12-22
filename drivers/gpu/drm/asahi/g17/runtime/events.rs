@@ -142,6 +142,14 @@ impl event::Queues for Service<'_> {
         // Inline timeout and drain callers may discard the worker hints. The
         // queue owner retains stamps until its borrowed pair returns to scan.
         let matched = self.firmware.queues.retain_render_completions(masks);
+        if matched != [0; 2] {
+            let missed = self.firmware.queues.render_missed_event_mask();
+            self.firmware
+                .primary
+                .state
+                .shared
+                .note_render_missed_events(missed);
+        }
         self.render_masks[0] |= matched[0];
         self.render_masks[1] |= matched[1];
     }
@@ -571,10 +579,19 @@ impl crate::g17::Shared {
         };
         crate::g17::trace::event(0);
         let result = self.runtime_event_turn(&mut deferred);
+        let freed_lower = !deferred.render.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed_lower {
+            self.channels.notify();
+            self.renders.notify();
+        }
         crate::g17::trace::event(2);
         self.queue_feed();
         *self.worker_deferred.lock() = Some(deferred);
+        // A quarantine after this pass's idle check (or out of a completion it signalled).
+        self.queue_events_for_quarantine();
         if let Err(error) = result {
             dev_err!(self.dev.as_ref(), "GPU event service failed: {:?}\n", error);
             self.lose_device_quietly();

@@ -120,7 +120,7 @@ struct apple_atcphy {
     const struct atcphy_hw *hw;
     struct device *dev;
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
-    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
+    bool ss_tunables, mode_dirty, pipe_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
     bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
@@ -254,6 +254,7 @@ static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
+static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
 static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
@@ -271,7 +272,7 @@ static void apple_tunable_apply(void *regs, struct apple_tunable *t)
              "atcphy_cfg", "atcphy_usb2_power_off", "atcphy_power_off", "atcphy_usb2_power_on",
              "atcphy_t8132_cold", "atcphy_t8132_common_start", "atcphy_t8132_phy_stop",
              "atcphy_t8132_full_stop",
-             "atcphy_configure_t8132", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
+             "atcphy_configure_t8132", "atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
              "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132",
              "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_resume",
              "atcphy_pd_hold_release", "atcphy_pd_hold_reclaim"]
@@ -528,12 +529,12 @@ struct platform_device { struct device dev; };
     (DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
      (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_type;
-    bool dis_u3_susphy_quirk, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
+    bool dis_u3_susphy_quirk, dis_u2_susphy_quirk, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
     struct platform_device *xhci;
     enum usb_device_speed maximum_speed; };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple { struct dwc3 dwc; struct device *dev;
     const struct dwc3_apple_hw *hw; void *usb2_phy, *usb3_phy, *role_sw; int lock, state;
-    bool dt_dis_u3_susphy, host_only, sleep_ddr, fixed_hub, sleep_phy_wait, sleep_phy_pending;
+    bool dt_dis_u3_susphy, dt_dis_u2_susphy, host_only, sleep_ddr, fixed_hub, sleep_phy_wait, sleep_phy_pending;
     struct task_struct *host_start_task; bool usb3_host_owed; int usb3_host_ret;
     enum usb_device_speed maximum_speed; };
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -655,7 +656,7 @@ static void dwc3_host_exit(struct dwc3 *d)
     d->xhci = NULL;
 }
 ''' + "".join(function(dwc, name) for name in (
-            "dwc3_apple_route_usb3", "dwc3_apple_set_role", "dwc3_apple_usb3_host_route",
+            "dwc3_apple_host_exit", "dwc3_apple_route_usb3", "dwc3_apple_set_role", "dwc3_apple_usb3_host_route",
             "dwc3_apple_host_start", "dwc3_apple_init", "dwc3_apple_start_after_sleep")) + r'''
 /* The match data of_device_get_match_data() gives the glue for each node. */
 static const struct dwc3_apple_hw *hw_of(const char *node)
@@ -1068,7 +1069,7 @@ int main(void)
         for name in ["atcphy_generation", "atcphy_mode", "atcphy_pipehandler_state", "atcphy_t8132_bank"]:
             mode4_program += enum(source,name)
         mode4_names = [name for name in names if name not in
-                       {"atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
+                       {"atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
                         "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132"}]
         mode4_program += declarations + "\n".join(function(source,name) for name in mode4_names)
         mode4_program += function(source,"atcphy_usb3_exit") + mode4_tests
@@ -1112,18 +1113,18 @@ struct dwc3 {
     struct device *dev;unsigned num_usb3_ports,num_usb2_ports;
     struct phy *usb3_generic_phy[1],*usb2_generic_phy[1];void *usb3_phy,*usb2_phy;
     const void *glue_ops; unsigned int ip, revision, version_type;
-    bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;
+    bool dis_u3_susphy_quirk, dis_u2_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;
     void *mmio_resource,*reset,*usb2_phy;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
-    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
+    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy, dt_dis_u2_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))
-struct props { bool xhci_run_in_s2idle; };
+struct props { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
 struct dwc3_probe_data { struct dwc3 *dwc; void *res; bool ignore_clocks_and_resets,skip_core_init_mode;
     int initial_role;struct props properties; };
 struct atcphy_hw { int gen; };
@@ -1183,7 +1184,7 @@ static int dwc3_core_probe(struct dwc3_probe_data *d) {
     if(failed_probe) { d->dwc->dev->data=NULL;return -EIO; }
     return 0;
 }
-''' + function(dwc,"dwc3_apple_core_probe") + function(dwc,"dwc3_apple_core_stop") + function(dwc,"dwc3_apple_exit") + function(dwc,"dwc3_apple_pm_quiesce") + function(dwc,"dwc3_apple_shutdown") + function(source,"atcphy_shutdown")
+''' + function(dwc,"dwc3_apple_core_probe") + function(dwc,"dwc3_apple_host_exit") + function(dwc,"dwc3_apple_core_stop") + function(dwc,"dwc3_apple_exit") + function(dwc,"dwc3_apple_pm_quiesce") + function(dwc,"dwc3_apple_shutdown") + function(source,"atcphy_shutdown")
         # Execute the actual early glue-probe prefix through stable owner publication.
         probe = function(dwc,"dwc3_apple_probe")
         prefix = probe[probe.index("\tappledwc->dev ="):probe.index("\n\tappledwc->reset =")]

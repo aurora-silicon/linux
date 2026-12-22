@@ -44,6 +44,9 @@
 #include "otg_productlist.h"
 #include "trace.h"
 
+#define USB_VENDOR_APPLE			0x05ac
+#define USB_PRODUCT_APPLE_USB2_HUB		0x800f
+#define USB_PRODUCT_APPLE_USB3_HUB		0x8010
 #define USB_VENDOR_GENESYS_LOGIC		0x05e3
 #define USB_VENDOR_SMSC				0x0424
 #define USB_PRODUCT_USB5534B			0x5534
@@ -2649,7 +2652,7 @@ static void announce_device_ids(struct usb_device *udev)
 	u16 bcdDevice = le16_to_cpu(udev->descriptor.bcdDevice);
 
 	dev_info(&udev->dev,
-		"New USB device found, idVendor=%04x, idProduct=%04x, bcdDevice=%2x.%02x\n",
+		"New USB device found: idVendor=%04x, idProduct=%04x, bcdDevice=%x.%02x\n",
 		le16_to_cpu(udev->descriptor.idVendor),
 		le16_to_cpu(udev->descriptor.idProduct),
 		bcdDevice >> 8, bcdDevice & 0xff);
@@ -4909,6 +4912,18 @@ int usb_unlocked_disable_lpm(struct usb_device *udev)
 EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
 
 /*
+ * A link that may use U1 and U2 moves from U1 to U2 on a timer that both ends
+ * run without telling each other. Some hubs do not follow while a device behind
+ * them may use U1 only, and that link does not wake again. U2 alone is asked
+ * for, and such a hub can refuse it.
+ */
+static bool usb_link_may_use_u1(struct usb_hcd *hcd, struct usb_device *udev)
+{
+	return !hcd->usb3_hub_no_u1 ||
+	       udev->descriptor.bDeviceClass != USB_CLASS_HUB;
+}
+
+/*
  * Attempt to enable device-initiated and hub-initiated U1 and U2 entry.  The
  * xHCI host policy may prevent U1 or U2 from being enabled.
  *
@@ -4946,7 +4961,7 @@ void usb_enable_lpm(struct usb_device *udev)
 
 	port_dev = hub->ports[udev->portnum - 1];
 
-	if (port_dev->usb3_lpm_u1_permit)
+	if (port_dev->usb3_lpm_u1_permit && usb_link_may_use_u1(hcd, udev))
 		if (usb_enable_link_state(hcd, udev, USB3_LPM_U1))
 			return;
 
@@ -6502,6 +6517,16 @@ static const struct usb_device_id hub_id_table[] = {
 			| USB_DEVICE_ID_MATCH_PRODUCT,
       .idVendor = USB_VENDOR_TEXAS_INSTRUMENTS,
       .idProduct = USB_PRODUCT_TUSB8041_USB3,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB2_HUB,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB3_HUB,
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
     { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,

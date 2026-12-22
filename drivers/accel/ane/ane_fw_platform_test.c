@@ -63,6 +63,35 @@ static void ane_preload_physical_order_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(&platform, phys, size, dva));
 }
 
+static void ane_preload_layout_matches_test(struct kunit *test)
+{
+	static const struct ane_fw_platform alt = {
+		.preload_dva = { SZ_1M, SZ_1M + SZ_32K },
+		.preload_size = { SZ_32K, SZ_64K },
+	};
+	static const struct ane_fw_platform primary = {
+		.preload_dva = { SZ_2M, SZ_2M + SZ_16K },
+		.preload_size = { SZ_16K, SZ_32K },
+		.next_build = &alt,
+	};
+	u64 phys[] = { SZ_4M, SZ_8M };
+	u64 unmatched_size[] = { SZ_16K, SZ_64K };
+
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_layout_matches(&primary, phys,
+							      primary.preload_size,
+							      primary.preload_dva));
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_layout_matches(&primary, phys,
+							      alt.preload_size,
+							      alt.preload_dva));
+	/* A stub layout not listed in the platform chain must not match. */
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_layout_matches(&primary, phys,
+							       unmatched_size,
+							       alt.preload_dva));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_layout_matches(NULL, phys,
+							       primary.preload_size,
+							       primary.preload_dva));
+}
+
 /*
  * H16 and H17 devices (any firmware platform) take the backend's sleep path,
  * never the rtclient one; only the H13/H14 rtclient (no platform) does.
@@ -154,6 +183,7 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity,
 			   "H15 T6030 27.2 26B123 (iBoot-filled ranges zeroed)");
+	KUNIT_ASSERT_NOT_NULL(test, p->h16_profiles[0].preload);
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6030 27.2 26B123 J516s");
 	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
@@ -191,6 +221,7 @@ static void ane_t6031_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 2U);
+	KUNIT_ASSERT_NOT_NULL(test, p->h16_profiles[0].preload);
 	KUNIT_EXPECT_EQ(test, p->h16_profiles[0].preload->patchbay_start, 0x65e8U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 26B123/26B131");
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[1].identity, "H15 T6031 27.2 26B123");
@@ -252,8 +283,9 @@ static void ane_t8112_platform_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(p, phys,
 							     ane_t8122_platform.preload_size,
 							     ane_t8122_platform.preload_dva));
-	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(NULL));
-	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(NULL, p));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node, p));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_handoff(pdev->dev.of_node, NULL));
 	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -EINVAL);
 	platform_device_put(pdev);
 }
@@ -537,6 +569,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 	KUNIT_CASE(ane_platform_sleep_path_test),
 	KUNIT_CASE(ane_preload_ranges_test),
 	KUNIT_CASE(ane_preload_physical_order_test),
+	KUNIT_CASE(ane_preload_layout_matches_test),
 	{}
 };
 

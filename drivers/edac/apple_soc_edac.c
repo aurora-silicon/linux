@@ -314,6 +314,11 @@ static const struct apple_soc_edac_hw t6031_event_hw = {
 	.event_log = true,
 };
 
+static const struct apple_soc_edac_hw t8103_event_hw = {
+	.num_irqs = 16,
+	.event_log = true,
+};
+
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
 	.event_log = true,
@@ -490,24 +495,26 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 	for (i = 0; i < irq_data->nevent_logs; i++) {
 		const struct apple_soc_edac_event_log *log =
 			&irq_data->event_logs[i];
-		void __iomem *reg = log->base + log->offset;
-		u32 status, left;
+		void __iomem *block = log->base + log->offset;
+		void __iomem *reg = block + APPLE_SOC_EDAC_EVENT_LOG_STATUS;
+		u32 status, info, left;
 
 		status = apple_soc_edac_read(reg);
 		if (!status)
 			continue;
+		info = apple_soc_edac_read(block + APPLE_SOC_EDAC_EVENT_LOG_INFO);
 		apple_soc_edac_write(reg, status);
 		left = apple_soc_edac_read(reg);
 		if (expected)
 			dev_dbg(edac->dev,
-				"%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+				"%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 				irq_data->source, irq_data->index,
-				status, log->reg, log->offset, left);
+				status, info, log->reg, log->offset, left);
 		else
 			dev_err_ratelimited(edac->dev,
-					    "%s source %u: status %#x at reg %u +%#x, %#x after the acknowledge\n",
+					    "%s source %u: status %#x (info %#x) at reg %u +%#x, %#x after the acknowledge\n",
 					    irq_data->source, irq_data->index,
-					    status, log->reg, log->offset, left);
+					    status, info, log->reg, log->offset, left);
 		found = true;
 		if (left)
 			*cleared = false;
@@ -517,13 +524,18 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_event_log_status);
 
-static void apple_soc_edac_irq_enable(struct apple_soc_edac_irq *irq_data)
+static void apple_soc_edac_irq_enable_locked(struct apple_soc_edac_irq *irq_data)
 {
-	mutex_lock(&irq_data->irq_lock);
 	if (!irq_data->irq_enabled) {
 		irq_data->irq_enabled = true;
 		enable_irq(irq_data->irq);
 	}
+}
+
+static void apple_soc_edac_irq_enable(struct apple_soc_edac_irq *irq_data)
+{
+	mutex_lock(&irq_data->irq_lock);
+	apple_soc_edac_irq_enable_locked(irq_data);
 	mutex_unlock(&irq_data->irq_lock);
 }
 
@@ -543,8 +555,18 @@ VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 		container_of(to_delayed_work(work), struct apple_soc_edac_irq,
 			     rearm);
 
+	mutex_lock(&irq_data->irq_lock);
+	if (irq_data->suspended) {
+		if (!irq_data->irq_enabled && !irq_data->deferred_backoff_ms)
+			irq_data->deferred_backoff_ms =
+				irq_data->pending_backoff_ms ?: irq_data->backoff_ms;
+		mutex_unlock(&irq_data->irq_lock);
+		return;
+	}
+	irq_data->pending_backoff_ms = 0;
 	WRITE_ONCE(irq_data->armed_jiffies, jiffies);
-	apple_soc_edac_irq_enable(irq_data);
+	apple_soc_edac_irq_enable_locked(irq_data);
+	mutex_unlock(&irq_data->irq_lock);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
 
@@ -566,11 +588,15 @@ VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *ed
 		if (!irq_data->source || !irq_data->wake_latched)
 			continue;
 		cancel_delayed_work_sync(&irq_data->rearm);
+		mutex_lock(&irq_data->irq_lock);
+		irq_data->deferred_backoff_ms = 0;
+		irq_data->pending_backoff_ms = 0;
 		irq_data->retries = 0;
 		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
 		WRITE_ONCE(irq_data->armed_jiffies, jiffies);
 		WRITE_ONCE(irq_data->wake_window, true);
-		apple_soc_edac_irq_enable(irq_data);
+		apple_soc_edac_irq_enable_locked(irq_data);
+		mutex_unlock(&irq_data->irq_lock);
 	}
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_open_wake_windows);
@@ -672,6 +698,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	 * cleared: start the backoff again. One that fires straight after the
 	 * unmask is still asserted and keeps counting towards the limit.
 	 */
+	mutex_lock(&irq_data->irq_lock);
 	if (time_after(jiffies, READ_ONCE(irq_data->armed_jiffies) +
 				msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
 		irq_data->retries = 0;
@@ -679,15 +706,26 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	}
 
 	if (irq_data->retries++ >= APPLE_SOC_EDAC_MAX_RETRIES) {
+		mutex_unlock(&irq_data->irq_lock);
 		dev_info(edac->dev, "%s stays asserted, leaving IRQ %d masked\n",
 			 msg, irq);
 		return IRQ_HANDLED;
 	}
 
-	schedule_delayed_work(&irq_data->rearm,
-			      msecs_to_jiffies(irq_data->backoff_ms));
-	irq_data->backoff_ms = min(irq_data->backoff_ms * 2,
-				   APPLE_SOC_EDAC_BACKOFF_MAX_MS);
+	{
+		unsigned int delay_ms = irq_data->backoff_ms;
+
+		irq_data->backoff_ms = min(delay_ms * 2,
+					   APPLE_SOC_EDAC_BACKOFF_MAX_MS);
+		if (irq_data->suspended) {
+			irq_data->deferred_backoff_ms = delay_ms;
+		} else {
+			irq_data->pending_backoff_ms = delay_ms;
+			schedule_delayed_work(&irq_data->rearm,
+					      msecs_to_jiffies(delay_ms));
+		}
+	}
+	mutex_unlock(&irq_data->irq_lock);
 
 	return IRQ_HANDLED;
 }
@@ -791,7 +829,8 @@ static int apple_soc_edac_parse_event_logs(struct platform_device *pdev,
 			goto out;
 		}
 		res_size = resource_size(res);
-		if (res_size < sizeof(u32) || offset > res_size - sizeof(u32)) {
+		if (res_size < APPLE_SOC_EDAC_EVENT_LOG_SIZE ||
+		    offset > res_size - APPLE_SOC_EDAC_EVENT_LOG_SIZE) {
 			ret = dev_err_probe(&pdev->dev, -EINVAL,
 					    "apple,event-logs entry %u: offset %#x past reg %u size %pa\n",
 					    i, offset, reg_idx, &res_size);
@@ -1015,6 +1054,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
 
 	return 0;
@@ -1073,6 +1113,7 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
 	{ .compatible = "apple,t6031-event-log", .data = &t6031_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
+	{ .compatible = "apple,t8103-event-log", .data = &t8103_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
 	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
@@ -1084,6 +1125,62 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_of_match);
 MODULE_DEVICE_TABLE(of, apple_soc_edac_of_match);
 
+static int apple_soc_edac_suspend(struct device *dev)
+{
+	struct apple_soc_edac *edac = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < edac->hw->num_irqs; i++) {
+		struct apple_soc_edac_irq *irq_data = &edac->irqs[i];
+
+		if (!irq_data->source)
+			continue;
+		mutex_lock(&irq_data->irq_lock);
+		irq_data->suspended = true;
+		mutex_unlock(&irq_data->irq_lock);
+		if (disable_delayed_work_sync(&irq_data->rearm)) {
+			mutex_lock(&irq_data->irq_lock);
+			if (!irq_data->deferred_backoff_ms)
+				irq_data->deferred_backoff_ms =
+					irq_data->pending_backoff_ms ?:
+					irq_data->backoff_ms;
+			irq_data->pending_backoff_ms = 0;
+			mutex_unlock(&irq_data->irq_lock);
+		}
+	}
+
+	return 0;
+}
+
+static int apple_soc_edac_resume(struct device *dev)
+{
+	struct apple_soc_edac *edac = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < edac->hw->num_irqs; i++) {
+		struct apple_soc_edac_irq *irq_data = &edac->irqs[i];
+
+		if (!irq_data->source)
+			continue;
+		enable_delayed_work(&irq_data->rearm);
+		mutex_lock(&irq_data->irq_lock);
+		irq_data->suspended = false;
+		if (irq_data->deferred_backoff_ms) {
+			unsigned int delay_ms = irq_data->deferred_backoff_ms;
+
+			irq_data->deferred_backoff_ms = 0;
+			if (!irq_data->irq_enabled) {
+				irq_data->pending_backoff_ms = delay_ms;
+				schedule_delayed_work(&irq_data->rearm,
+						      msecs_to_jiffies(delay_ms));
+			}
+		}
+		mutex_unlock(&irq_data->irq_lock);
+	}
+
+	return 0;
+}
+
 /* Before the lines are unmasked again at the wake, so the wake's own assertion lands inside. */
 static int apple_soc_edac_resume_noirq(struct device *dev)
 {
@@ -1091,9 +1188,11 @@ static int apple_soc_edac_resume_noirq(struct device *dev)
 	return 0;
 }
 
-static const struct dev_pm_ops apple_soc_edac_pm_ops = {
+VISIBLE_IF_KUNIT const struct dev_pm_ops apple_soc_edac_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_soc_edac_suspend, apple_soc_edac_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_soc_edac_resume_noirq)
 };
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_pm_ops);
 
 static struct platform_driver apple_soc_edac_driver = {
 	.probe = apple_soc_edac_probe,

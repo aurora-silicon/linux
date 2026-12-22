@@ -9,6 +9,8 @@
 #include <string.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t;
 typedef int suspend_state_t;
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
@@ -35,14 +37,15 @@ struct apple_sleep_ops {
 
 struct apple_sleep_soc {
 	const struct apple_sleep_ops *ops;
-	bool apcie_ports_host, wdt_wd1, no_wd2;
+	bool apcie_ports_host, require_enclave, wdt_wd1, no_wd2;
 };
 
 struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
 	bool untested, dry_run, apcie_ports_unowned;
-	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, wd1_saved, mbox_lost;
+	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, smc_lid_wake_alone;
+	bool wd1_saved, mbox_lost;
 	u32 wd1_saved_ctl, wd1_saved_bite;
 	char *wdt;
 };
@@ -63,7 +66,7 @@ struct apple_pcie {
 
 static suspend_state_t mem_sleep_current;
 static struct apple_sleep *apple_sleep;
-static bool apcie_ports_host_owned;
+static bool apcie_ports_host_owned, enclave_bound;
 static bool sleep_debug_link_cut, sleep_deep_requested, sleep_untested_commit;
 static int sleep_lid_closed, sleep_radio_woke;
 static bool sleep_smc_woke_alone;
@@ -71,6 +74,7 @@ static int sleep_cpus_awake;
 static const int *cpu_online_mask;
 static int apple_sleep_wdt_lock;
 static bool apple_sleep_wd2_owned, via_firmware, ans_open;
+static ktime_t apple_sleep_wd2_deadline;
 static int armed, disarmed, pins_saved, ops_begun, ops_ended, errors;
 static struct apple_sleep the_sleep;
 
@@ -78,6 +82,9 @@ static struct apple_sleep the_sleep;
 #define WDT_WD1_COUNT 4
 #define WDT_WD1_BITE 8
 #define WDT_SUSPEND_SECS 120
+#define MSEC_PER_SEC 1000L
+#define ktime_get() ((ktime_t)1000000000)
+#define ktime_add_ms(t, ms) ((t) + (ktime_t)(ms) * 1000000)
 
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
@@ -115,6 +122,7 @@ static void apple_sleep_wdt_end(char *wdt)
 {
 	(void)wdt;
 	apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	disarmed++;
 }
 
@@ -229,6 +237,7 @@ static void t_finish(struct apple_sleep *s)
 static const struct apple_sleep_ops ops = { t_begin, t_finish, NULL };
 /* With every T8132 board's tree, and a SoC whose wake leaves no ports to a host */
 static const struct apple_sleep_soc t8132 = { .ops = &ops, .apcie_ports_host = true };
+static const struct apple_sleep_soc t6040 = { .ops = &ops, .require_enclave = true };
 static const struct apple_sleep_soc other = { .ops = &ops };
 static const struct hw_info t8132_hw = { .t8132_sleep = true };
 static const struct hw_info other_hw;
@@ -241,9 +250,11 @@ static void boot(void)
 	mem_sleep_current = PM_SUSPEND_MEM;
 	apple_sleep = NULL;
 	apcie_ports_host_owned = false;
+	enclave_bound = false;
 	fail_prepare = fail_dart = fail_group = fail_action = prepared = darts = 0;
 	action = NULL;
 	via_firmware = ans_open = apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	armed = disarmed = pins_saved = ops_begun = ops_ended = errors = 0;
 	memset(&host, 0, sizeof(host));
 	host.hw = &t8132_hw;
@@ -290,7 +301,7 @@ static void refused(void)
 	assert(enter(PM_SUSPEND_MEM) == -EBUSY);
 	/* Nothing to undo: no watchdog, no saved pin, no SoC step, no firmware sleep. */
 	assert(ops_begun == begun && ops_ended == ended && armed == arms && pins_saved == pins);
-	assert(!via_firmware && !ans_open && !apple_sleep_wd2_owned);
+	assert(!via_firmware && !ans_open && !apple_sleep_wd2_owned && !apple_sleep_wd2_deadline);
 	assert(errors == said + 1);
 	/* It isn't a one-off, and leaves s2idle as it was. */
 	assert(enter(PM_SUSPEND_MEM) == -EBUSY);
@@ -407,6 +418,14 @@ static void test_untouched(void)
 	boot();
 	pcie_probe();
 	assert(host.t8132_sleep);
+
+	/* A SoC that requires apple_sep refuses deep in .begin while unregistered, not s2idle. */
+	boot();
+	sleep_probe(&t6040, false);
+	assert(enter(PM_SUSPEND_MEM) == -ENODEV);
+	assert(!enter(PM_SUSPEND_TO_IDLE));
+	enclave_bound = true;
+	admitted();
 }
 
 int main(void)

@@ -57,6 +57,17 @@ void mt_report_disconnected(struct mt7932 *m, u16 reason, bool local, gfp_t gfp)
 			      gfp);
 }
 
+/* Preserve teardown ownership and its reason while workers are fenced. */
+void mt_queue_disconnect_locked(struct mt7932 *m)
+{
+	lockdep_assert_held(&m->response_lock);
+	m->idle.match_enabled = false;
+	if (m->idle.requested)
+		m->idle_disconnect = true;
+	else
+		schedule_work(&m->disconnect_work);
+}
+
 void mt_rf_fail_locked(struct mt7932 *m, int error)
 {
 	bool first = !m->link_failed;
@@ -67,6 +78,7 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		return;
 	if (error >= 0)
 		error = -EIO;
+	m->idle.match_enabled = false;
 	WRITE_ONCE(m->rf_ready, false);
 	m->six_ap_valid = false;
 	WRITE_ONCE(m->link_failed, true);
@@ -100,6 +112,10 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		complete_all(&m->assoc_start);
 		complete_all(&m->assoc_done);
 		complete_all(&m->discovery_done);
+		if (m->connect_held) {
+			m->connect_held = false;
+			schedule_work(&m->connect_work);
+		}
 	} else if (m->connected) {
 		/* Hardware ownership is uncertain: report failure, retain the peer.
 		 * A connect worker still publishing the connection reports this
@@ -112,9 +128,12 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		m->disconnecting = true;
 		if (m->connect_publishing && !m->roam_moving)
 			m->connect_lost = true;
+		else if (m->idle.requested)
+			m->idle_rf_loss = true;
 		else if (!m->roam_moving)
 			mt_report_disconnected(m, WLAN_REASON_UNSPECIFIED, true, GFP_ATOMIC);
 	}
+	mt_scan_start_held_locked(m, true);
 	if (m->scan_request) {
 		m->scan_aborted = true;
 		schedule_work(&m->scan_finish_work);
@@ -191,7 +210,7 @@ void mt_link_event(struct mt7932 *m, const struct mt7932_event *event)
 			m->disconnect_reason = WLAN_REASON_UNSPECIFIED;
 			netif_carrier_off(m->netdev);
 			netif_stop_queue(m->netdev);
-			schedule_work(&m->disconnect_work);
+			mt_queue_disconnect_locked(m);
 		}
 		if (m->connecting) {
 			m->disconnecting = true;
@@ -352,7 +371,8 @@ static void mt_peer_release(struct mt7932 *m)
 	if (m->six_class_dirty && !m->reg_pending && !m->stopping) {
 		m->reg_generation++;
 		WRITE_ONCE(m->reg_pending, true);
-		schedule_work(&m->startup_work);
+		if (!m->idle.requested)
+			schedule_work(&m->startup_work);
 	}
 }
 
@@ -446,7 +466,7 @@ static int mt_retire_connection(struct mt7932 *m)
 		mt_peer_release(m);
 	} else {
 		m->link_failed = true; /* uncertain ownership: recovery required */
-		mt_request_recovery(m, "the firmware didn't confirm the connection's end");
+		mt_request_recovery_locked(m, "the firmware didn't confirm the connection's end");
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mutex_unlock(&m->command_mutex);
@@ -893,7 +913,8 @@ report:
 	}
 	m->connect_publishing = true;
 	if (!ret) {
-		schedule_work(&m->power_work);
+		if (!m->idle.requested)
+			schedule_work(&m->power_work);
 		if (READ_ONCE(m->data_ready)) {
 			netif_carrier_on(m->netdev);
 			netif_wake_queue(m->netdev);
@@ -936,8 +957,9 @@ report:
 	mutex_unlock(&m->command_mutex);
 }
 
-/* Narrow ordinary OPEN policy. Firmware generates association capabilities;
- * only the documented iwd common-capability declaration is accepted here.
+/* Narrow ordinary OPEN policy. Firmware generates association capabilities,
+ * so the supplicant's capability IEs are ignored; mt7932_open_ies() refuses
+ * IEs that ask for security or an authentication this arm can't provide.
  * The standard supplicant's Ethernet EAPOL control-port declaration is allowed;
  * nl80211 control-port transport and key/802.1X offloads are not implemented.
  */
@@ -962,14 +984,25 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 {
 	struct mt7932 *m = mt_from_wiphy(wiphy);
 	unsigned long flags;
-	bool open = mt_open_request(params), roam;
+	bool open = mt_open_request(params), roam, hold;
 	int auth, ret = 0;
 
 	if (netdev == m->netdev)
 		mt_retry_missing_policy(m);
-	if (!mt_rf_allowed(m) || !m->bss_active || netdev != m->netdev) {
+	/* A beacon of the scan that found this AP may have changed the channel
+	 * rules. The pass that applies them takes a second or two, and iwd gives
+	 * up after one refused connect: take it now and start it after the pass.
+	 * The worker checks again, so nothing is sent under the old rules. A move
+	 * to another AP isn't held; the pass ends the old connection anyway.
+	 */
+	spin_lock_irqsave(&m->response_lock, flags);
+	hold = !params->prev_bssid && mt_rf_settling(m);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if ((!hold && (!mt_rf_allowed(m) || !m->bss_active)) || netdev != m->netdev) {
 		if (netdev == m->netdev && params->prev_bssid)
 			mt_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
+		dev_info_ratelimited(&m->pdev->dev, "CONNECT_REFUSED: %d; rf=%u bss=%u\n",
+				     -EAGAIN, mt_rf_allowed(m), m->bss_active);
 		return -EAGAIN;
 	}
 	dev_dbg(&m->pdev->dev,
@@ -990,6 +1023,10 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	 * would disagree about it.
 	 */
 	spin_lock_irqsave(&m->response_lock, flags);
+	if (m->idle.requested) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return -EBUSY;
+	}
 	roam = params->prev_bssid && m->connected;
 	if (roam && !ret)
 		WRITE_ONCE(m->roam_moving, true);
@@ -1011,10 +1048,15 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	}
 	if (ret)
 		return ret;
-	mt_scan_settle_retired(m);
+	if (!hold)
+		mt_scan_settle_retired(m);
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
-	if (!mt_rf_allowed(m) || m->link_failed || m->connecting || m->connected || m->disconnecting || m->scan_request || m->retired_scan_seq) {
+	/* The pass may have started, or ended, since. */
+	hold = !params->prev_bssid && mt_rf_settling(m);
+	if (m->idle.requested || (!hold && !mt_rf_allowed(m)) || m->link_failed ||
+	    m->connecting || m->connected || m->disconnecting || m->scan_held ||
+	    m->scan_request || (!hold && m->retired_scan_seq)) {
 		ret = m->link_failed ? -EIO : -EBUSY;
 		dev_info_ratelimited(&m->pdev->dev,
 				     "CONNECT_REFUSED: %d; rf=%u connecting=%u connected=%u disconnecting=%u scan=%u retired=%u\n",
@@ -1070,6 +1112,7 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	m->peer_valid = false;
 	m->connect_heard_since = ktime_get_boottime_ns();
 	m->connecting = true;
+	m->connect_held = hold;
 unlock:
 	if (ret && roam) {
 		/* mt_disconnect() does nothing once the host is stopping, so the
@@ -1084,9 +1127,11 @@ unlock:
 		mt_reg_apply_deferred_locked(m);
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
-	if (!ret) {
+	if (!ret && !hold) {
 		m->connect_bss = mt_connect_find_bss(m);
 		schedule_work(&m->connect_work);
+	} else if (!ret) {
+		dev_dbg(&m->pdev->dev, "CONNECT_HELD: until the regulatory pass ends\n");
 	}
 	mutex_unlock(&m->command_mutex);
 	return ret;
@@ -1141,7 +1186,7 @@ static void mt_end_connection_locked(struct mt7932 *m, u16 reason, bool local)
 		netif_carrier_off(m->netdev);
 	netif_stop_queue(m->netdev);
 	reinit_completion(&m->disconnect_done);
-	schedule_work(&m->disconnect_work);
+	mt_queue_disconnect_locked(m);
 }
 
 /*
@@ -1183,15 +1228,13 @@ void mt_beacon_timeout_event(struct mt7932 *m, const struct mt7932_event *event)
 	mt_end_connection_locked(m, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false);
 }
 
-int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
+static int mt_leave(struct mt7932 *m, u16 reason, bool pass)
 {
-	struct mt7932 *m = mt_from_wiphy(wiphy);
 	unsigned long flags;
 
-	if (netdev != m->netdev)
-		return -ENODEV;
 	spin_lock_irqsave(&m->response_lock, flags);
-	if (m->stopping) {
+	/* A held connect waits for this very pass. */
+	if (m->stopping || (pass && m->connect_held)) {
 		spin_unlock_irqrestore(&m->response_lock, flags);
 		return 0;
 	}
@@ -1204,6 +1247,10 @@ int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
 		complete(&m->assoc_start);
 		complete(&m->assoc_done);
 		complete(&m->discovery_done);
+		if (m->connect_held) {
+			m->connect_held = false;
+			schedule_work(&m->connect_work);
+		}
 	} else if (m->connected) {
 		mt_end_connection_locked(m, reason, true);
 	}
@@ -1216,6 +1263,21 @@ int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
 	flush_work(&m->connect_work);
 	flush_work(&m->disconnect_work);
 	return 0;
+}
+
+int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
+{
+	struct mt7932 *m = mt_from_wiphy(wiphy);
+
+	if (netdev != m->netdev)
+		return -ENODEV;
+	return mt_leave(m, reason, false);
+}
+
+/* The regulatory pass ends a connection, or an attempt already under way. */
+void mt_disconnect_for_pass(struct mt7932 *m)
+{
+	mt_leave(m, WLAN_REASON_DEAUTH_LEAVING, true);
 }
 
 /* iwd uses DEAUTHENTICATE to cancel an accepted fullmac connect before its
