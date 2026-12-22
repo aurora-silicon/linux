@@ -6319,20 +6319,22 @@ pub(crate) fn park_retry_step(
 pub(crate) enum Park {
     /// Its render graph (pair 0): a render graph slot.
     Render,
-    /// Its compute QID, with its compute graph if it has one.
+    /// Its compute QID, with its compute graph if it has one, or first those of the extra
+    /// channels it spread its compute over, one at a time.
     Qid,
 }
 
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_g17p_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
-/// no pending install, kill, channel ack, timestamp query or restart, and no sibling of that
-/// engine.
+/// no pending install, kill, channel ack, timestamp query or restart, and no second render graph.
+/// Of a queue with extra compute channels, [`Park::Qid`] names the last one.
 fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
     if q.vm.is_faulted() { return None; }
+    let extra = g.sksm_siblings.last();
     let (slot, pending_ts) = match park {
         Park::Render => (&q.render_stamp_slot, g.pending_render_ts),
-        Park::Qid => (&q.stamp_slot, g.pending_comp_ts),
+        Park::Qid => (extra.map_or(&q.stamp_slot, |sib| &sib.slot), g.pending_comp_ts),
     };
     let idle = slot.in_flight() == 0 && !pending_ts;
     let (drained, killed, acks) = match park {
@@ -6345,8 +6347,8 @@ fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Optio
             )
         }
         Park::Qid => {
-            if q.qid() == NO_QID || !g.sksm_siblings.is_empty() { return None; }
-            match g.sksm_compute.as_deref() {
+            if q.qid() == NO_QID { return None; }
+            match extra.map(|sib| &*sib.graph).or(g.sksm_compute.as_deref()) {
                 None => (idle, false, false),
                 Some(sc) => (
                     idle && sc.m5_install_end.is_none() && sc.is_drained() && sc.pool_settled(),
@@ -6406,6 +6408,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     let q = unsafe { &*qp };
     let Some(mut g) = q.inner.try_lock() else { return false; };
     if park_candidate(fw, q, &g, park).is_none() { return false; }
+    let mut extra_slot = None;
     let quarantined = match park {
         Park::Render => {
             if !g.sksm_render.as_deref_mut().is_some_and(|sr| sr.settle_for_park()) {
@@ -6423,6 +6426,21 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             );
             drop(claim);
             kept
+        }
+        Park::Qid if !g.sksm_siblings.is_empty() => {
+            if !g.sksm_siblings.last_mut().is_some_and(|sib| sib.graph.settle_for_park()) {
+                return false;
+            }
+            let Some(sib) = g.sksm_siblings.pop() else { return false; };
+            /* The queue may add this channel again, with another QID and stamps of its own. */
+            let ch = g.sksm_siblings.len() + 1;
+            g.last_comp_kick[ch] = None;
+            g.comp_order[ch] = 0;
+            g.comp_visibility[ch] = ComputeVisibility::default();
+            g.comp_log.clear_channel(ch);
+            q.sync_has_sibling_stamps(&g);
+            extra_slot = Some(sib.slot.clone());
+            q.unbuild_compute_sibling(sib)
         }
         Park::Qid => {
             if !g.sksm_compute.as_deref_mut().is_none_or(|sc| sc.settle_for_park()) {
@@ -6445,6 +6463,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     if quarantined { q.vm.note_quarantine(); }
     drop(g);
     drop(owners);
+    if let Some(slot) = extra_slot { slot.drain_retired_timestamps(); }
     fw.note_queue_parked(park == Park::Render);
     /* A quarantined graph keeps its slot (and its QID) until it leaves the quarantine: nothing
      * came free for the caller. */
@@ -7291,6 +7310,13 @@ impl ComputeLog {
             *e = m;
         }
         self.newest = self.newest.max(m.seq);
+    }
+    /// Forgets a channel that gave its QID back: kick numbers count per QID and stamps per
+    /// channel, so an old mark could hide a command of the channel's next QID.
+    pub(crate) fn clear_channel(&mut self, ch: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.ch) == ch { *m = ComputeMark::EMPTY; }
+        }
     }
     pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
         if back == 1 { return CompThrough::Newest; }
@@ -15130,11 +15156,13 @@ impl Queue {
         };
         Ok(ComputeSibling { graph, slot, claim: Some(claim) })
     }
-    fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
+    /// Gives back a compute channel. Returns whether its graph went to the quarantine, which keeps
+    /// the QID until the graph leaves it.
+    fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) -> bool {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
-            self.fw.free_qid(qid);
-        }
+        let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false);
+        if !kept { self.fw.free_qid(qid); }
+        kept
     }
     fn sksm_ctx(&self) -> Result<&Arc<SksmContext>> { self.sksm_ctx.as_ref().ok_or(ENODEV) }
     fn release_context(
@@ -15706,6 +15734,20 @@ mod render_overlap_tests {
         /* Going to sleep: give up at once, also while a restart runs. */
         assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
         assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
+    }
+    #[test]
+    fn test_parked_channel_is_forgotten() {
+        let mut log = ComputeLog::new().unwrap();
+        let mark = |seq, kick, stamp, ch| ComputeMark { seq, kick, stamp, ch };
+        /* Channel 1 ran computes 1 and 3 on a QID with high kick numbers. */
+        for m in [mark(1, 5001, 11, 1), mark(2, 70, 40, 0), mark(3, 5002, 12, 1)] { log.note(m); }
+        log.clear_channel(1);
+        assert_eq!(log.through(3, 1), CompThrough::Nothing);
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(2, 70, 40, 0)));
+        /* Added again on a QID with low ones: a wait for compute 5 has to find compute 5, not
+         * compute 3, whose stamp reads as retired. */
+        log.note(mark(5, 45, 90, 1));
+        assert_eq!(log.through(5, 1), CompThrough::At(mark(5, 45, 90, 1)));
     }
     #[test]
     fn test_render_sibling_pinned() {
