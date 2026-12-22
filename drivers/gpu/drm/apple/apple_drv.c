@@ -4211,13 +4211,29 @@ static int apple_platform_restore(struct device *dev)
 }
 #endif
 
+/*
+ * A dark wake is over without a resume. The DCPs take their ports back before
+ * the outputs are restored and before user space thaws: a port controller
+ * applies its state once right after the thaw, and a port still held for the
+ * sleep would drop it and leave the display off.
+ */
+static void apple_drm_dark_wake_restore(struct apple_drm_private *apple)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, &apple->drm)
+		if (!t8132_ext_crtc(crtc))
+			dcp_dark_wake_end(to_apple_crtc(crtc)->dcp);
+	apple_drm_resume_outputs(apple);
+}
+
 /* The suspend after a dark wake failed before it suspended this device. */
 static void apple_platform_complete(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	if (apple && apple->dark_held && !pm_dark_wake())
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 }
 
 /*
@@ -4238,13 +4254,8 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 	}
 #endif
 	if (apple->dark_held) {
-		struct drm_crtc *crtc;
-
 		dev_warn(apple->drm.dev, "dark wake over without a resume: outputs back now\n");
-		drm_for_each_crtc(crtc, &apple->drm)
-			if (!t8132_ext_crtc(crtc))
-				dcp_dark_wake_end(to_apple_crtc(crtc)->dcp);
-		apple_drm_resume_outputs(apple);
+		apple_drm_dark_wake_restore(apple);
 	}
 }
 
