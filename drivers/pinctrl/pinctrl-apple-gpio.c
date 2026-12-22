@@ -854,8 +854,20 @@ static const struct regmap_config apple_gpio_test_regmap_config = {
 	.use_raw_spinlock = true,
 };
 
-static struct apple_gpio_pinctrl *apple_gpio_test_setup(struct kunit *test,
-							u32 **regs_out)
+/* The same registers behind a cache, as on the SoCs that use regmap_config above. */
+static const struct regmap_config apple_gpio_test_cached_regmap_config = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.cache_type = REGCACHE_FLAT,
+	.max_register = REG_GPIO(31),
+	.num_reg_defaults_raw = 32,
+	.use_relaxed_mmio = true,
+	.use_raw_spinlock = true,
+};
+
+static struct apple_gpio_pinctrl *
+apple_gpio_test_setup(struct kunit *test, const struct regmap_config *config, u32 **regs_out)
 {
 	struct device *dev;
 	struct apple_gpio_pinctrl *pctl;
@@ -876,8 +888,7 @@ static struct apple_gpio_pinctrl *apple_gpio_test_setup(struct kunit *test,
 	pctl->base = (__force void __iomem *)regs;
 	pctl->irq_group_base = 2;
 
-	pctl->map = devm_regmap_init_mmio(dev, pctl->base,
-					  &apple_gpio_test_regmap_config);
+	pctl->map = devm_regmap_init_mmio(dev, pctl->base, config);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pctl->map));
 
 	pctl->gpio_chip.label = "apple-gpio-kunit";
@@ -919,7 +930,7 @@ static void apple_gpio_irq_no_autoen_stays_masked_test(struct kunit *test)
 	u32 *regs;
 	int irq, ret;
 
-	pctl = apple_gpio_test_setup(test, &regs);
+	pctl = apple_gpio_test_setup(test, &apple_gpio_test_regmap_config, &regs);
 	regs[pin] = FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF) |
 		    REG_GPIOx_INPUT_ENABLE;
 
@@ -954,7 +965,7 @@ static void apple_gpio_irq_set_type_masked_and_active_test(struct kunit *test)
 	u32 *regs;
 	int irq, ret;
 
-	pctl = apple_gpio_test_setup(test, &regs);
+	pctl = apple_gpio_test_setup(test, &apple_gpio_test_regmap_config, &regs);
 	regs[pin] = FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF) |
 		    REG_GPIOx_INPUT_ENABLE;
 
@@ -997,9 +1008,51 @@ static void apple_gpio_irq_set_type_masked_and_active_test(struct kunit *test)
 	free_irq(irq, NULL);
 }
 
+/* A sleep puts the saved pins back behind the cache: a masked level IRQ is live again. */
+static void apple_gpio_irq_mask_after_restore_test(struct kunit *test)
+{
+	const unsigned int pin = 9;
+	struct apple_gpio_pinctrl *pctl;
+	unsigned long flags;
+	u32 *regs, saved;
+	int irq, ret;
+
+	pctl = apple_gpio_test_setup(test, &apple_gpio_test_cached_regmap_config, &regs);
+
+	irq = irq_create_mapping(pctl->gpio_chip.irq.domain, pin);
+	KUNIT_ASSERT_GT(test, irq, 0);
+
+	ret = request_irq(irq, apple_gpio_test_irq_handler, IRQF_TRIGGER_LOW,
+			  "apple-gpio-restore", NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin), (u32)REG_GPIOx_IN_IRQ_LO);
+	saved = regs[pin];
+
+	/* disable_irq() is lazy: only the next event masks the pin. */
+	disable_irq(irq);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin), (u32)REG_GPIOx_IN_IRQ_LO);
+	local_irq_save(flags);
+	generic_handle_irq(irq);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin), (u32)REG_GPIOx_IN_IRQ_OFF);
+
+	/* The sleep code restores the pin with a plain write. The next event must mask it again. */
+	regs[pin] = saved;
+	local_irq_save(flags);
+	generic_handle_irq(irq);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin), (u32)REG_GPIOx_IN_IRQ_OFF);
+
+	enable_irq(irq);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin), (u32)REG_GPIOx_IN_IRQ_LO);
+
+	free_irq(irq, NULL);
+}
+
 static struct kunit_case apple_gpio_irq_test_cases[] = {
 	KUNIT_CASE(apple_gpio_irq_no_autoen_stays_masked_test),
 	KUNIT_CASE(apple_gpio_irq_set_type_masked_and_active_test),
+	KUNIT_CASE(apple_gpio_irq_mask_after_restore_test),
 	{}
 };
 
