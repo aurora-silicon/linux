@@ -508,6 +508,7 @@ shim_result!(
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
     ): i32;
+    fn sleep_sram_ready => aurora_shim_sleep_sram_ready(dev: *mut bindings::device): i32;
     fn sleep_power_lower => aurora_shim_sleep_power_lower(
         dev: *mut bindings::device, flags: u32,
     ): i32;
