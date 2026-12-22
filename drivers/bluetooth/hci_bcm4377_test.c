@@ -1648,6 +1648,84 @@ static void bcm4377_poll_completion_uses_host_tail_test(struct kunit *test)
 			2);
 }
 
+/*
+ * Running firmware keeps its producer index when HCI is closed and opened
+ * again, so its next completion lands behind the last one, not in slot 0.
+ */
+static void bcm4377_reopen_keeps_completion_tail_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_transfer_ring *h2d = &bcm4377->hci_h2d_ring;
+	struct bcm4377_completion_ring *cring = &bcm4377->hci_acl_ack_ring;
+	__le16 *head = &bcm4377->ring_state->completion_ring_head[BCM4377_ACK_RING_HCI_ACL];
+	__le16 *tail = &bcm4377->ring_state->completion_ring_tail[BCM4377_ACK_RING_HCI_ACL];
+	struct bcm4377_completion_ring_entry *entries;
+	struct bcm4377_kunit_ctrl_responder *resp;
+	struct task_struct *task;
+	int i;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->doorbell = BCM4377_DOORBELL_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 32;
+	spin_lock_init(&ctrl->lock);
+	ctrl->ring = kunit_kzalloc(test, ctrl->n_entries *
+				   (sizeof(struct bcm4377_xfer_ring_entry) +
+				    ctrl->payload_size), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->ring);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries, sizeof(*ctrl->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	h2d->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	h2d->n_entries = 4;
+	spin_lock_init(&h2d->lock);
+	bcm4377_test_init_cring(test, cring, BCM4377_ACK_RING_HCI_ACL);
+	cring->transfer_rings = BIT(BCM4377_XFER_RING_HCI_H2D);
+	entries = cring->ring;
+
+	resp->bcm4377 = bcm4377;
+	resp->fail_create_xfer_ring_id = U16_MAX;
+	task = kthread_run(bcm4377_kunit_ctrl_responder_fn, resp,
+			   "bcm4377-kunit-ctrl");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_stop_kthread,
+						  task),
+			0);
+
+	KUNIT_ASSERT_EQ(test, bcm4377_create_completion_ring(bcm4377, cring), 0);
+	for (i = 0; i < 3; i++) {
+		set_bit(i, h2d->msgids);
+		entries[i].ring_id = cpu_to_le16(BCM4377_XFER_RING_HCI_H2D);
+		entries[i].msg_id = cpu_to_le16(i);
+	}
+	*head = cpu_to_le16(3);
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_ASSERT_TRUE(test, bitmap_empty(h2d->msgids, h2d->n_entries));
+
+	/* Close and open without a reset. */
+	KUNIT_ASSERT_EQ(test, bcm4377_destroy_completion_ring(bcm4377, cring), 0);
+	KUNIT_ASSERT_EQ(test, bcm4377_create_completion_ring(bcm4377, cring), 0);
+	kunit_release_action(test, bcm4377_kunit_stop_kthread, task);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(*tail), 3);
+
+	/* The first completion after the open fills the last slot and wraps. */
+	set_bit(0, h2d->msgids);
+	entries[3].ring_id = cpu_to_le16(BCM4377_XFER_RING_HCI_H2D);
+	entries[3].msg_id = cpu_to_le16(0);
+	*head = 0;
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, h2d->msgids));
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(*tail), 0);
+}
+
 struct bcm4377_enqueue_race_ctx {
 	struct bcm4377_data *bcm4377;
 	struct bcm4377_transfer_ring *ring;
@@ -1811,6 +1889,7 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_devres_clear_master_remove_order_test),
 	KUNIT_CASE(bcm4377_devres_clear_master_probe_rollback_test),
 	KUNIT_CASE(bcm4377_poll_completion_uses_host_tail_test),
+	KUNIT_CASE(bcm4377_reopen_keeps_completion_tail_test),
 	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
 	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
 	{}
