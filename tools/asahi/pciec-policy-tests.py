@@ -2752,7 +2752,6 @@ static void apple_rtkit_mailbox_off(void *rtk) { (void)rtk; }
 static void apple_rtkit_free(void *rtk) { (void)rtk; freed++; }
 static void apple_cio_cpu_halt(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_lstx_hold(struct apple_cio *acio, bool high) { (void)acio; (void)high; }
-static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_release_domains(struct apple_cio *acio) { (void)acio; released++; }
 static void apple_cio_power_down(struct apple_cio *acio) { apple_cio_release_domains(acio); }
 /* The PHY hears of the stop only once the domains are released. */

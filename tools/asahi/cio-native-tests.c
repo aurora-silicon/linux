@@ -47,14 +47,8 @@ typedef struct {
 	int counter;
 } atomic_t;
 #define atomic_read(v) ((v)->counter)
-/* TEST logging is still J714s-only; T6050 sleep selection follows apple,t6050-sleep. */
-static bool j714s, t6050_sleep;
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return j714s;
-}
-
+/* T6050 sleep selection follows apple,t6050-sleep. */
+static bool t6050_sleep;
 static bool apple_t6050_sleep_described(void)
 {
 	return t6050_sleep;
@@ -449,34 +443,6 @@ static void writel(u32 v, void *p)
 	assert(t6050_sleep);
 	*(u32 *)p = v;
 }
-struct pci_bus;
-struct pci_host_bridge {
-	struct pci_bus *bus;
-};
-struct pci_dev {
-	int current_state;
-};
-static void *dev_get_drvdata(struct device *d)
-{
-	assert(t6050_sleep);
-	return NULL;
-}
-static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *), void *data)
-{
-	assert(false);
-}
-static const char *pci_name(struct pci_dev *p)
-{
-	return "";
-}
-static const char *pci_power_name(int state)
-{
-	return "";
-}
-static int scnprintf(char *buf, size_t size, const char *fmt, ...)
-{
-	return 0;
-}
 static unsigned int dart_checks;
 static int dart_check_error;
 static int apple_dart_cio_check(struct apple_dart_cio *d, bool quiesced)
@@ -728,7 +694,6 @@ static void setup(void)
 	log_state_calls = 0;
 	phy_finish_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
-	j714s = false;
 	t6050_sleep = false;
 	dart_checks = dart_check_error = 0;
 	port_setup = aperture = true;
