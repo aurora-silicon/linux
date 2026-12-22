@@ -40,9 +40,24 @@ properties:
       - const: panic_count
       - const: pm_setting
 
+  priority:
+    default: 0
+    description:
+      Priority of a restart through the SMC. By default the SMC is only the
+      fallback for the SoC watchdog, whose restart handler has priority 128.
+      Machines whose PMU counts a watchdog reset as a panic need a higher
+      value here, because a restart through the SMC is not counted. After a
+      few counted resets within minutes, the boot firmware may stop at a
+      recovery screen. A value other than 0 must not be in use by another
+      restart handler, or this one fails to register. 128 is the watchdog's,
+      and 129 is PSCI's where it is present.
+
 required:
   - compatible
   - nvmem-cells
   - nvmem-cell-names
+
+allOf:
+  - $ref: restart-handler.yaml#
 
 additionalProperties: false
