@@ -7013,14 +7013,14 @@ impl Firmware {
         let _ = self.retire_tier3_slots_hardirq(&rt);
         let qi = rt.pick_comp_queue(queue_id, *sticky_qi);
         let ev = crate::v27_2_rt::COMP_EVENT_SLOTS[qi];
-        /* Mark the event slot and PMP memory-floor busy before publishing so a fast
-         * IRQ can neither miss active_slots nor race ahead of the busy edge. */
+        /* Mark the event slot before publishing so a fast IRQ cannot miss active_slots.
+         * Report PMP busy only after: until then an idle clear does not see the work. */
         self.note_slot_active(ev);
-        self.note_pmp_gpu_busy();
         let res = rt.submit_compute(qi, vm, usc_exec_base, decoded, ts_node, pending_db, hw_waits);
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             *sticky_qi = Some(qi);
             self.note_slot_active(ev);
+            self.note_pmp_gpu_busy();
         } else {
             self.clear_slot_if_idle(ev, &rt.comp_slot(qi));
             self.maybe_clear_pmp_gpu_busy();
@@ -7042,7 +7042,6 @@ impl Firmware {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         let _ = self.retire_tier3_slots_hardirq(&rt);
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
-        self.note_pmp_gpu_busy();
         let res = rt.submit_render(
             vm,
             usc_exec_base,
@@ -7055,6 +7054,7 @@ impl Firmware {
         );
         if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
+            self.note_pmp_gpu_busy();
         } else {
             self.clear_slot_if_idle(crate::v27_2_rt::FS_EVENT_SLOT, &rt.render_slot());
             self.maybe_clear_pmp_gpu_busy();
@@ -10391,9 +10391,11 @@ impl Firmware {
         }
     }
 
+    /// Call once the work is in flight. Work that has already retired reports nothing, as no
+    /// later clear would drop the edge. Lock order: as in `maybe_clear_pmp_gpu_busy()`.
     pub(crate) fn note_pmp_gpu_busy(&self) {
         let mut busy = self.pmp_floor_busy.lock();
-        if !*busy && self.is_healthy() {
+        if !*busy && self.is_healthy() && self.any_work_in_flight() {
             *busy = true;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
             // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
