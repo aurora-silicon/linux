@@ -280,6 +280,15 @@ static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; a
 static bool iomfb_present_complete_h17p(struct apple_dcp *d, u32 id, bool shown) { (void)d; (void)id; (void)shown; abort(); }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
+static bool dcp_retire_boot_scanout(struct apple_dcp *d)
+{
+    if (!d->boot_surface_pending)
+        return false;
+    d->boot_surface_pending = false;
+    if (d->boot_scanout_reserved)
+        apple_mcc_boot_scanout_retired(d->dev->of_node);
+    return true;
+}
 static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
@@ -1664,6 +1673,11 @@ typedef uint64_t u64;
 #define HDMI_EOTF_SMPTE_ST2084 2
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
 #define READ_ONCE(x) (x)
+#define guard(kind) (void)
+#define DCP_HOTPLUG_VBLANK 1
+#define DCP_HOTPLUG_NOTIFY 2
+#define schedule_work(...) ((void)0)
+#define dcp_queue_hotplug(...) ((void)0)
 #define scoped_guard(kind, lock) for (bool held = true; held; held = false)
 #define lockdep_assert_held(lock) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
@@ -1678,18 +1692,20 @@ struct drm_connector_state {
 };
 struct apple_dcp {
     bool output_pq, output_hdr, crashed;
+    void *connector;
     struct {
         struct apple_epic_service *service;
         u64 generation;
-        u8 sent[DCP_HDR_DATA_SIZE];
-        bool sent_valid, infoframe;
+        int lock;
+        u8 sent[DCP_HDR_DATA_SIZE], rejected[DCP_HDR_DATA_SIZE];
+        bool sent_valid, rejected_valid, stop_rejected, infoframe;
     } hdr;
 };
 #define to_apple_crtc(crtc) (crtc)
 #define dcp_hdr_metadata_live(pdev) true
 static const struct drm_connector_state *test_connector;
 static int transport_result;
-static u32 dcp_status;
+static u32 dcp_status, afk_status;
 static size_t reply_length;
 static unsigned int sends, v2_sends, legacy_sends, stop_sends;
 static bool reset_during_send;
@@ -1711,7 +1727,12 @@ static void afk_service_put(struct apple_epic_service *service)
     assert(service->refs == 1);
     service->refs--;
 }
-""" + block(iomfb, 'static void dcp_hdr_reset_locked(') + r"""
+""" + ''.join(block(iomfb, fn) for fn in (
+        'static void dcp_hdr_invalidate_locked(',
+        'void dcp_hdr_metadata_replay(',
+        'static void dcp_hdr_reset_locked(',
+        'void dcp_hdr_metadata_forget(',
+        'void dcp_handle_hotplug_actions(')) + r"""
 static int mock_hdr_command(struct apple_epic_service *service, u8 type,
     const void *msg, size_t msg_len, void *reply, size_t capacity, u32 *retcode, size_t *received)
 {
@@ -1730,7 +1751,7 @@ static int mock_hdr_command(struct apple_epic_service *service, u8 type,
         dcp_hdr_reset_locked(&test_dcp);
     if (transport_result)
         return transport_result;
-    *retcode = 0;
+    *retcode = afk_status;
     *received = reply_length;
     if (selector == DCP_HDR_SELECTOR_SET_STATIC)
         put_unaligned_le32(dcp_status, (u8 *)reply + DCP_HDR_MSG_STATUS);
@@ -1789,11 +1810,13 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     dcp_status = 1;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
-    assert(sends == 5 && test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    assert(sends == 5 && !test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe);
+    assert(test_dcp.hdr.rejected_valid);
     hdr.hdmi_metadata_type1.max_cll--;
     dcp_status = 0;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     assert(sends == 6 && test_dcp.hdr.infoframe && !service.refs);
+    assert(test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
     hdr.hdmi_metadata_type1.max_cll++;
     transport_result = -ETIMEDOUT;
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
@@ -1809,8 +1832,80 @@ static void test_metadata_cache(struct hdr_output_metadata hdr)
     dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
     assert(sends == 9 && v2_sends == 1 && test_dcp.hdr.sent_valid && test_dcp.hdr.infoframe);
     reply_length = DCP_HDR_STOP_SIZE;
-    dcp_hdr_infoframe_stop(&test_dcp);
+    dcp_hdr_infoframe_stop(&test_dcp, true);
     assert(stop_sends == 1 && v2_sends == 2 && !test_dcp.hdr.infoframe && !service.refs);
+    assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
+
+    /* Neither a stale rejection nor an explicit clear should suppress a retry. */
+    dcp_status = 1;
+    reply_length = DCP_HDR_MSG_SIZE;
+    reset_during_send = true;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(!test_dcp.hdr.rejected_valid);
+    reset_during_send = false;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 11 && test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = NULL;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 1 && !test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = &blob;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 12 && test_dcp.hdr.rejected_valid);
+
+    /* A new mode or wake retries the same bytes. A failed update keeps them. */
+    dcp_hdr_metadata_replay(&test_dcp);
+    dcp_status = 0;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 13 && test_dcp.hdr.sent_valid && !test_dcp.hdr.rejected_valid);
+    hdr.hdmi_metadata_type1.max_cll++;
+    afk_status = 1;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 14 && test_dcp.hdr.sent_valid && test_dcp.hdr.rejected_valid);
+    assert(get_unaligned_le16(test_dcp.hdr.sent + 20) == 999);
+    assert(get_unaligned_le16(test_dcp.hdr.rejected + 20) == 1000);
+
+    /* Returning to the applied value ends suppression without sending it. */
+    hdr.hdmi_metadata_type1.max_cll--;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 14 && !test_dcp.hdr.rejected_valid);
+    hdr.hdmi_metadata_type1.max_cll++;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 15 && test_dcp.hdr.rejected_valid);
+    dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_NOTIFY);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 16 && test_dcp.hdr.rejected_valid && !test_dcp.hdr.sent_valid);
+
+    /* The original InfoFrame still needs a stop after the rejected replay. */
+    afk_status = 0;
+    reply_length = DCP_HDR_STOP_SIZE;
+    conn.hdr_output_metadata = NULL;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 2 && !test_dcp.hdr.infoframe && !test_dcp.hdr.rejected_valid);
+    conn.hdr_output_metadata = &blob;
+    reply_length = DCP_HDR_MSG_SIZE;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 17 && test_dcp.hdr.sent_valid);
+
+    /* Refused stops are also suppressed until a modeset or a new request. */
+    reply_length = DCP_HDR_STOP_SIZE;
+    dcp_status = 1;
+    hdr.hdmi_metadata_type1.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(stop_sends == 3 && test_dcp.hdr.infoframe && test_dcp.hdr.stop_rejected);
+    dcp_status = 0;
+    dcp_hdr_infoframe_stop(&test_dcp, true);
+    assert(stop_sends == 4 && !test_dcp.hdr.infoframe && !test_dcp.hdr.stop_rejected);
+
+    hdr.hdmi_metadata_type1.eotf = HDMI_EOTF_SMPTE_ST2084;
+    reply_length = DCP_HDR_MSG_SIZE;
+    dcp_hdr_metadata_sync(&test_dcp, &crtc, &commit);
+    assert(sends == 18 && test_dcp.hdr.infoframe);
+    dcp_handle_hotplug_actions(&test_dcp, DCP_HOTPLUG_VBLANK | DCP_HOTPLUG_NOTIFY);
+    assert(!test_dcp.hdr.sent_valid && !test_dcp.hdr.infoframe && !service.refs);
+    puts("PASS: rejected updates, replay, hotplug and SDR restore");
     puts("PASS: retry transport and short replies, discard stale replies, deduplicate completed commands, AFKv2 0x15/0x14");
 }
 
@@ -2033,6 +2128,106 @@ int main(void)
     /* Explicit PQ 4:2:2 on MSI 1440p60 picks plain 4:2:2 (105) over DP tunnel (107) */
     req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
     assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105);
+    /* MSI 1440p60 PQ 4:2:2 (105) is admitted as PQ fallback at max_bpc=10, rejected at max_bpc=8 */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&msi, &req, &out) && out.id == 105 && out.depth == 12);
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    /* DP-tunnel-only 12-bit 4:2:2 (107) stays strictly capped at max_bpc=10; 10-bit RGB PQ still wins on acer */
+    msi.colors[0].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&msi, &req, &out) == -EINVAL);
+    msi.colors[0].flags = 0;
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&acer, &req, &out) && out.id == 113 && out.depth == 10);
+    /* HDMI 2.0 310 MHz sink (LG 2560x1440@75 on J416s PS190): safe PQ is 12-bit YCBCR422 (85) + YCBCR422_DP (86) */
+    struct dcp_display_mode lg1440p75 = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg1440p75, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&lg1440p75, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 86, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 115, DCP_EOTF_BT_2100, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 116, DCP_EOTF_HDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&lg1440p75, 119, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 16, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422 && out.depth == 12);
+    /* YCBCR422_HDMI (format 7) is also admitted by the PQ fallback */
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422_HDMI;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.format == DCP_COLOR_FORMAT_YCBCR422_HDMI && out.depth == 12);
+    lg1440p75.colors[1].format = DCP_COLOR_FORMAT_YCBCR422;
+    req.max_bpc = 11;
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    req.max_bpc = 10;
+    /* Explicit BT2020_YCC + YCbCr 4:2:2 at max_bpc=10 succeeds for YCBCR422 PQ */
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC,
+        .color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422, .max_bpc = 10, .allow_hdr = true };
+    assert(!dcp_select_color_mode(&lg1440p75, &req, &out) && out.id == 85 && out.depth == 12);
+    /* HLG and HDR_GAMMA stay strictly capped at max_bpc=10 */
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB;
+    req.eotf = HDMI_EOTF_BT_2100_HLG;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_HDR;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* Below 10 bpc, even YCBCR422 12-bit PQ is rejected */
+    req.eotf = HDMI_EOTF_SMPTE_ST2084;
+    req.max_bpc = 8;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    req.max_bpc = 6;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    /* DSC-flagged 12-bit YCBCR422 stays rejected when allow_dsc=false (YCBCR422_DP 86 and 16-bit 119 also rejected) */
+    lg1440p75.colors[1].flags = DCP_COLOR_FLAG_DSC;
+    req.max_bpc = 10;
+    assert(dcp_select_color_mode(&lg1440p75, &req, &out) == -EINVAL);
+    lg1440p75.colors[1].flags = 0;
+    /* Safe 12-bit 4:2:2 fallback (pass 0) beats unsafe <= max_bpc PQ (pass 1) */
+    struct dcp_display_mode lg_safe_over_unsafe = lg1440p75;
+    lg_safe_over_unsafe.sdr_usable = false; lg_safe_over_unsafe.sdr_unsafe = true;
+    add_entry(&lg_safe_over_unsafe, 120, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_UNSAFE);
+    req.allow_unsafe_sdr = true;
+    assert(!dcp_select_color_mode(&lg_safe_over_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    req.allow_unsafe_sdr = false;
+    /* Fallback never overrides a compliant 10-bit 4:2:0 or 10-bit 4:2:2 entry */
+    struct dcp_display_mode lg_with_10b = lg1440p75;
+    add_entry(&lg_with_10b, 88, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR420, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 88 && out.depth == 10);
+    add_entry(&lg_with_10b, 89, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422; req.colorspace = DRM_MODE_COLORIMETRY_BT2020_YCC;
+    assert(!dcp_select_color_mode(&lg_with_10b, &req, &out) && out.id == 89 && out.depth == 10);
+    /* Unsafe-only timing respects sdr_unsafe_max_bpp on the 4:2:2 PQ fallback */
+    struct dcp_display_mode lg_unsafe = { .sdr_rgb = acer.sdr_rgb, .color_mode_id = 74,
+        .sdr_usable = false, .sdr_unsafe = true, .sdr_unsafe_max_bpp = 24,
+        .pq = { .score = 10, .id = 85, .eotf = DCP_EOTF_ST_2084,
+        .format = DCP_COLOR_FORMAT_YCBCR422, .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 12 } };
+    add_entry(&lg_unsafe, 74, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, DCP_COLOR_FLAG_UNSAFE);
+    add_entry(&lg_unsafe, 85, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, DCP_COLOR_FLAG_UNSAFE);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084, .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+        .max_bpc = 10, .allow_hdr = true, .allow_unsafe_sdr = true };
+    assert(!dcp_select_color_mode(&lg_unsafe, &req, &out) && out.id == 85 && out.depth == 12);
+    lg_unsafe.sdr_unsafe_max_bpp = 20;
+    assert(dcp_select_color_mode(&lg_unsafe, &req, &out) == -EINVAL);
+    /* SDR regression: 8-bit DOWNSTREAM_420 must outrank 12-bit 4:2:2 (native/DP/HDMI) under max_bpc=8 and 10 */
+    struct dcp_display_mode sdr_cap = { .color_mode_id = 201,
+        .sdr_rgb = { .score = -1 }, .sdr_444 = { .score = -1 }, .best = { .score = -1 },
+        .sdr = { .score = 1, .id = 201, .eotf = DCP_EOTF_SDR_GAMMA,
+        .format = DCP_COLOR_FORMAT_YCBCR420, .colorimetry = DCP_COLORIMETRY_BT709,
+        .range = DCP_COLOR_YCBCR_RANGE_LIMITED, .depth = 8 } };
+    add_entry(&sdr_cap, 201, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR444, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 8, DCP_COLOR_FLAG_DOWNSTREAM_420);
+    add_entry(&sdr_cap, 202, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_DP, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 203, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422_HDMI, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    add_entry(&sdr_cap, 204, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT709, DCP_COLOR_YCBCR_RANGE_LIMITED, 12, 0);
+    for (u8 bpc = 8; bpc <= 10; bpc += 2) {
+        req = (struct dcp_color_request){ .eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+            .colorspace = DRM_MODE_COLORIMETRY_DEFAULT, .max_bpc = bpc };
+        assert(!dcp_select_color_mode(&sdr_cap, &req, &out) && out.id == 201 && out.depth == 8);
+        req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR422;
+        assert(dcp_select_color_mode(&sdr_cap, &req, &out) == -EINVAL);
+    }
 
     /* Unsafe-only >340 MHz HDMI 2.0 timing (e.g. 1080p180 / 1440p144): SDR already uses unsafe
      * elements (sdr_usable=false, sdr_unsafe=true), so non-DSC unsafe PQ within sdr_unsafe_max_bpp

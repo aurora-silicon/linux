@@ -15,8 +15,8 @@ static void t8132_test_legacy_descriptions(struct kunit *test)
 	u32 reg[8], agent;
 	const char *status;
 
-	if (!apple_t8132_air()) {
-		kunit_skip(test, "requires the J713/J715 legacy-loader fixture");
+	if (!of_machine_is_compatible("apple,t8132")) {
+		kunit_skip(test, "requires a T8132 device tree");
 		return;
 	}
 	mcc = of_find_compatible_node(NULL, NULL, "apple,t8132-mcc");

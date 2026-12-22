@@ -334,11 +334,17 @@ static bool hibernation_platform_blocked(void)
 	return of_machine_is_compatible("apple,arm-platform");
 }
 
+__weak bool arch_hibernation_available(void)
+{
+	return true;
+}
+
 static bool hibernation_generic_available(void)
 {
 	return nohibernate == 0 &&
 		!security_locked_down(LOCKDOWN_HIBERNATION) &&
-		!secretmem_active() && !cxl_mem_active();
+		!secretmem_active() && !cxl_mem_active() &&
+		arch_hibernation_available();
 }
 
 bool hibernation_available(void)

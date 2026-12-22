@@ -4140,9 +4140,11 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\t\t\t\trequeue_d0 = true;',
             ''),
         'drop-zero-l1ss-sleep-suppress': (
-            '\tif (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {\n'
-            '\t\tsaved->active = dhw->core_managed || dhw->pend_rollback;',
-            '\tif (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {\n'
+            '\tif (!live) {\n'
+            '\t\t/* Already off: only take over what the pending record puts back. */\n'
+            '\t\tsaved->active = dhw->core_managed || dhw->pend_rollback || pend;',
+            '\tif (!live) {\n'
+            '\t\t/* Already off: only take over what the pending record puts back. */\n'
             '\t\tsaved->active = false;'),
     }
     s2idle_cases = {'s2idle-production': s2idle_code}

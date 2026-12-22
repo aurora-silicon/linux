@@ -250,7 +250,7 @@ fn new_uat(dev: &AsahiDrmDevice) -> Result<(Arc<mmu::Uat>, [mmu::KernelMapping; 
     let mut crash_logs = [0u64; 2];
     for (index, name) in [c"gfx-data", c"gfx1-data"].into_iter().enumerate() {
         let region = node.reserved_mem_region_to_resource_byname(name)?;
-        if region.size() != DATA_SIZES[index] || region.start() & (mmu::UAT_PGSZ as u64 - 1) != 0
+        if region.size().into_raw() != DATA_SIZES[index] || region.start() & (mmu::UAT_PGSZ as u64 - 1) != 0
         {
             return Err(EINVAL);
         }

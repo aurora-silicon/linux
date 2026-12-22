@@ -750,7 +750,7 @@ unsafe extern "C" fn motion_trigger_handler(
     // SAFETY: `p` is the poll function of a registered device that has a
     // current trigger while its buffer runs.
     unsafe { bindings::iio_trigger_notify_done((*(*pf).indio_dev).trig) };
-    bindings::irqreturn_IRQ_HANDLED as bindings::irqreturn_t
+    bindings::irqreturn::IRQ_HANDLED
 }
 
 /// The only scan the device offers: X, Y and Z.

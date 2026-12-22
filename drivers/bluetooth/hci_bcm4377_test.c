@@ -1438,6 +1438,348 @@ static void bcm4377_stop_boot_dma_clears_master_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->pdev->is_busmaster);
 }
 
+struct bcm4377_devres_trace {
+	struct bcm4377_kunit_cfg *cfg;
+	struct pci_dev *pdev;
+	unsigned int count;
+	const char *events[8];
+	bool master_at_event[8];
+};
+
+struct bcm4377_devres_step {
+	struct bcm4377_devres_trace *trace;
+	const char *name;
+};
+
+static void bcm4377_devres_record(void *data)
+{
+	struct bcm4377_devres_step *step = data;
+	struct bcm4377_devres_trace *trace = step->trace;
+
+	if (trace->count < ARRAY_SIZE(trace->events)) {
+		trace->events[trace->count] = step->name;
+		trace->master_at_event[trace->count] =
+			!!(trace->cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER);
+		trace->count++;
+	}
+}
+
+static void bcm4377_devres_add_step(struct kunit *test, struct device *dev,
+				    struct bcm4377_devres_trace *trace,
+				    const char *name)
+{
+	struct bcm4377_devres_step *step;
+
+	step = kunit_kzalloc(test, sizeof(*step), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, step);
+	step->trace = trace;
+	step->name = name;
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_devres_record, step),
+			0);
+}
+
+/*
+ * During remove/unbind, LIFO devres must unregister HCI while bus mastering is
+ * still live, then clear PCI_COMMAND_MASTER via bcm4377_pci_clear_master()
+ * before free_irq (which writes MSI zero_msg) and pci_free_irq_vectors().
+ */
+static void bcm4377_devres_clear_master_remove_order_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct device *dev = &ctx->pdev->dev;
+	struct bcm4377_devres_trace trace = {
+		.cfg = cfg,
+		.pdev = ctx->pdev,
+	};
+	void *group;
+
+	device_initialize(dev);
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	bcm4377_devres_add_step(test, dev, &trace, "pcim_disable_device");
+	bcm4377_devres_add_step(test, dev, &trace, "pci_free_irq_vectors");
+	bcm4377_devres_add_step(test, dev, &trace, "hci_free_dev");
+	bcm4377_devres_add_step(test, dev, &trace, "free_irq");
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_pci_clear_master,
+						 ctx->pdev),
+			0);
+	bcm4377_devres_add_step(test, dev, &trace, "hci_unregister_dev");
+
+	devres_release_group(dev, group);
+
+	KUNIT_ASSERT_EQ(test, trace.count, 5U);
+	KUNIT_EXPECT_STREQ(test, trace.events[0], "hci_unregister_dev");
+	KUNIT_EXPECT_TRUE(test, trace.master_at_event[0]);
+	KUNIT_EXPECT_STREQ(test, trace.events[1], "free_irq");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[1]);
+	KUNIT_EXPECT_STREQ(test, trace.events[2], "hci_free_dev");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[2]);
+	KUNIT_EXPECT_STREQ(test, trace.events[3], "pci_free_irq_vectors");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[3]);
+	KUNIT_EXPECT_STREQ(test, trace.events[4], "pcim_disable_device");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[4]);
+	KUNIT_EXPECT_EQ(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_NE(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->pdev->is_busmaster);
+}
+
+/*
+ * On probe failure after bcm4377_boot() or bcm4377_setup_rti() (before
+ * hci_unregister_dev is registered), LIFO devres must clear PCI_COMMAND_MASTER
+ * first, ahead of free_irq and pci_free_irq_vectors.
+ */
+static void bcm4377_devres_clear_master_probe_rollback_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct device *dev = &ctx->pdev->dev;
+	struct bcm4377_devres_trace trace = {
+		.cfg = cfg,
+		.pdev = ctx->pdev,
+	};
+	void *group;
+
+	device_initialize(dev);
+	ctx->pdev->is_busmaster = 1;
+	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	bcm4377_devres_add_step(test, dev, &trace, "pcim_disable_device");
+	bcm4377_devres_add_step(test, dev, &trace, "pci_free_irq_vectors");
+	bcm4377_devres_add_step(test, dev, &trace, "hci_free_dev");
+	bcm4377_devres_add_step(test, dev, &trace, "free_irq");
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(dev, bcm4377_pci_clear_master,
+						 ctx->pdev),
+			0);
+
+	devres_release_group(dev, group);
+
+	KUNIT_ASSERT_EQ(test, trace.count, 4U);
+	KUNIT_EXPECT_STREQ(test, trace.events[0], "free_irq");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[0]);
+	KUNIT_EXPECT_STREQ(test, trace.events[1], "hci_free_dev");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[1]);
+	KUNIT_EXPECT_STREQ(test, trace.events[2], "pci_free_irq_vectors");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[2]);
+	KUNIT_EXPECT_STREQ(test, trace.events[3], "pcim_disable_device");
+	KUNIT_EXPECT_FALSE(test, trace.master_at_event[3]);
+	KUNIT_EXPECT_EQ(test, cfg->regs[PCI_COMMAND / 4] & PCI_COMMAND_MASTER, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->pdev->is_busmaster);
+}
+
+/*
+ * The consumer index of a completion ring is kept by the host: device writes
+ * to the shared tail in ring_state must neither skip published completions nor
+ * trigger spurious polls from an out-of-range slot.
+ */
+static void bcm4377_poll_completion_uses_host_tail_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_completion_ring *cring = &bcm4377->control_ack_ring;
+	struct bcm4377_completion_ring_entry *entries;
+	DECLARE_COMPLETION_ONSTACK(event0);
+	DECLARE_COMPLETION_ONSTACK(event1);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->n_entries = 4;
+	ctrl->allow_wait = true;
+	spin_lock_init(&ctrl->lock);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries,
+				     sizeof(*ctrl->events), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	set_bit(0, ctrl->msgids);
+	set_bit(1, ctrl->msgids);
+	ctrl->events[0] = &event0;
+	ctrl->events[1] = &event1;
+
+	cring->ring_id = BCM4377_ACK_RING_CONTROL;
+	cring->n_entries = 4;
+	cring->enabled = true;
+	cring->transfer_rings = BIT(BCM4377_XFER_RING_CONTROL);
+	entries = kunit_kcalloc(test, cring->n_entries, sizeof(*entries),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, entries);
+	cring->ring = entries;
+
+	entries[0].ring_id = cpu_to_le16(BCM4377_XFER_RING_CONTROL);
+	entries[0].msg_id = cpu_to_le16(0);
+	entries[1].ring_id = cpu_to_le16(BCM4377_XFER_RING_CONTROL);
+	entries[1].msg_id = cpu_to_le16(1);
+
+	/* Corrupt shared tail to match head: host tail (0) must still consume slot 0. */
+	bcm4377->ring_state->completion_ring_head[cring->ring_id] = cpu_to_le16(1);
+	bcm4377->ring_state->completion_ring_tail[cring->ring_id] = cpu_to_le16(1);
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_EXPECT_TRUE(test, completion_done(&event0));
+	KUNIT_EXPECT_FALSE(test, completion_done(&event1));
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->completion_ring_tail[cring->ring_id]),
+			1);
+
+	/* Corrupt shared tail out of range with head == host tail: must stay idle. */
+	bcm4377->ring_state->completion_ring_tail[cring->ring_id] = cpu_to_le16(U16_MAX);
+	WRITE_ONCE(bcm4377->unquiesce_pending, true);
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->unquiesce_pending));
+	KUNIT_EXPECT_FALSE(test, completion_done(&event1));
+
+	/* Advance head to 2 with shared tail still corrupt: must consume slot 1 only. */
+	bcm4377->ring_state->completion_ring_head[cring->ring_id] = cpu_to_le16(2);
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_EXPECT_TRUE(test, completion_done(&event1));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->unquiesce_pending));
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->completion_ring_tail[cring->ring_id]),
+			2);
+}
+
+struct bcm4377_enqueue_race_ctx {
+	struct bcm4377_data *bcm4377;
+	struct bcm4377_transfer_ring *ring;
+	int ret;
+	struct completion done;
+};
+
+static int bcm4377_enqueue_race_worker(void *arg)
+{
+	struct bcm4377_enqueue_race_ctx *rctx = arg;
+	u8 payload[8] = { 0x11, 0x22, 0x33, 0x44 };
+
+	rctx->ret = bcm4377_enqueue(rctx->bcm4377, rctx->ring, payload,
+				    sizeof(payload), true);
+	complete(&rctx->done);
+	return 0;
+}
+
+/*
+ * Once bcm4377_handle_ack() completes a waiter and releases its msgid, another
+ * waiter may reuse that slot before the first waiter re-acquires ring->lock.
+ * The waking waiter must not clear the new waiter's completion pointer.
+ */
+static void bcm4377_enqueue_preserves_reused_msgid_event_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->control_h2d_ring;
+	struct bcm4377_enqueue_race_ctx rctx = {
+		.bcm4377 = bcm4377,
+		.ring = ring,
+	};
+	DECLARE_COMPLETION_ONSTACK(reused_event);
+	struct task_struct *worker;
+	unsigned long flags;
+	bool armed = false;
+	int i;
+
+	ring->ring_id = BCM4377_XFER_RING_CONTROL;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	ring->allow_wait = true;
+	ring->sync = true;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries * (sizeof(struct bcm4377_xfer_ring_entry) +
+						      ring->payload_size),
+				   GFP_KERNEL);
+	ring->events = kunit_kcalloc(test, ring->n_entries,
+				     sizeof(*ring->events), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+	KUNIT_ASSERT_NOT_NULL(test, ring->events);
+
+	init_completion(&rctx.done);
+	worker = kthread_run(bcm4377_enqueue_race_worker, &rctx,
+			     "bcm4377-enq-race");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(worker));
+
+	for (i = 0; i < 1000; i++) {
+		spin_lock_irqsave(&ring->lock, flags);
+		if (ring->events[0]) {
+			/* Complete waiter A and hand msgid 0 to waiter B atomically. */
+			complete(ring->events[0]);
+			ring->events[0] = NULL;
+			bitmap_release_region(ring->msgids, 0, 0);
+			KUNIT_ASSERT_EQ(test,
+					bitmap_find_free_region(ring->msgids,
+								ring->n_entries, 0),
+					0);
+			ring->events[0] = &reused_event;
+			armed = true;
+			spin_unlock_irqrestore(&ring->lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&ring->lock, flags);
+		usleep_range(200, 400);
+	}
+
+	KUNIT_ASSERT_TRUE(test, armed);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&rctx.done, 5 * HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, rctx.ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, ring->events[0], &reused_event);
+}
+
+/*
+ * Device-supplied ring_id values at or above BCM4377_N_TRANSFER_RINGS (in
+ * particular >= BITS_PER_LONG) must be rejected before shifting BIT(ring_id).
+ */
+static void bcm4377_completion_oob_transfer_ring_test(struct kunit *test)
+{
+	static const u16 bad_ids[] = {
+		BCM4377_N_TRANSFER_RINGS,
+		BITS_PER_LONG + BCM4377_XFER_RING_CONTROL,
+		U16_MAX,
+	};
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_completion_ring cring = {
+		.ring_id = BCM4377_ACK_RING_CONTROL,
+		.n_entries = 2,
+		.enabled = true,
+		.transfer_rings = BIT(BCM4377_XFER_RING_CONTROL),
+	};
+	struct bcm4377_completion_ring_entry *entry;
+	DECLARE_COMPLETION_ONSTACK(event0);
+	size_t i;
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->n_entries = 4;
+	ctrl->allow_wait = true;
+	spin_lock_init(&ctrl->lock);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries,
+				     sizeof(*ctrl->events), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+	set_bit(0, ctrl->msgids);
+	ctrl->events[0] = &event0;
+
+	entry = kunit_kcalloc(test, cring.n_entries, sizeof(*entry), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, entry);
+	cring.ring = entry;
+
+	for (i = 0; i < ARRAY_SIZE(bad_ids); i++) {
+		entry[0].ring_id = cpu_to_le16(bad_ids[i]);
+		entry[0].msg_id = cpu_to_le16(0);
+		bcm4377_handle_completion(bcm4377, &cring, 0);
+		KUNIT_EXPECT_FALSE(test, completion_done(&event0));
+		KUNIT_EXPECT_TRUE(test, test_bit(0, ctrl->msgids));
+	}
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1466,6 +1808,11 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_wait_for_state_ignores_signal_test),
 	KUNIT_CASE(bcm4377_enqueue_wait_ignores_signal_test),
 	KUNIT_CASE(bcm4377_stop_boot_dma_clears_master_test),
+	KUNIT_CASE(bcm4377_devres_clear_master_remove_order_test),
+	KUNIT_CASE(bcm4377_devres_clear_master_probe_rollback_test),
+	KUNIT_CASE(bcm4377_poll_completion_uses_host_tail_test),
+	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
+	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
 	{}
 };
 

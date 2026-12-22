@@ -9,13 +9,18 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_device.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_vblank.h>
 
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb_internal.h"
+#include "plane.h"
 
 /*
  * A dock leaves during the first mode set of an external H17P display.  The
@@ -226,6 +231,91 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 static struct dropped_test *dropped_test_external(struct kunit *test)
 {
 	return dropped_test_init(test, DCP_FIRMWARE_H17P, DCP_IOMFB_METHODS_H17P_EXTERNAL);
+}
+
+/* A 4K external primary on H17P. No DMA or firmware calls in either hook. */
+static void h17p_external_primary_test(struct kunit *test)
+{
+	const struct drm_plane_helper_funcs *ops = &apple_primary_plane_helper_funcs;
+	struct dropped_test *t = dropped_test_external(test);
+	struct drm_framebuffer *fb = &t->fb[1];
+	struct {
+		struct apple_plane plane;
+		struct apple_plane_state old, new;
+		struct drm_crtc_state cs;
+		struct drm_modeset_acquire_ctx ctx;
+		struct drm_gem_dma_object obj;
+	} *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct __drm_planes_state planes = {};
+	struct __drm_crtcs_state crtcs = {};
+	struct drm_atomic_commit commit = { .dev = &t->drm, .planes = &planes, .crtcs = &crtcs };
+	struct drm_plane_state *s;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	t->drm.dev = &t->pdev->dev;
+	t->crtc.dcp = t->pdev;
+	commit.acquire_ctx = &f->ctx;
+	crtcs.new_state = &f->cs;
+	f->cs.crtc = &t->crtc.base;
+	f->cs.enable = true;
+	f->cs.mode.hdisplay = 3840;
+	f->cs.mode.vdisplay = 2160;
+	f->plane.base.dev = &t->drm;
+	f->plane.base.type = DRM_PLANE_TYPE_PRIMARY;
+	planes.old_state = &f->old.base;
+	planes.new_state = s = &f->new.base;
+	s->state = &commit;
+	s->plane = &f->plane.base;
+	s->crtc = f->cs.crtc;
+	s->fb = fb;
+	s->rotation = DRM_MODE_ROTATE_0;
+	fb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	fb->width = 3840;
+	fb->height = 2160;
+	fb->pitches[0] = fb->width * 4;
+	f->obj.base.size = fb->pitches[0] * fb->height;
+	fb->obj[0] = &f->obj.base;
+
+	/* J700: scaled and a pixel short after clipping. Test each constraint too. */
+	KUNIT_EXPECT_FALSE(test, dcp_scaling_supported(&t->dcp));
+	s->src_w = 2477 << 16;
+	s->src_h = 1394 << 16;
+	s->crtc_w = 3839;
+	s->crtc_h = 2161;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+	s->crtc_w = 3840;
+	s->crtc_h = 2160;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+	s->crtc_w = 3839;
+	s->src_w = s->crtc_w << 16;
+	s->src_h = s->crtc_h << 16;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -EINVAL);
+	s->crtc_w = 3840;
+	s->src_w = s->crtc_w << 16;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), 0);
+
+	/* DRM displaced fb[1] after a rejection. Only fb[0] is on screen. */
+	f->old.base.crtc = s->crtc;
+	f->old.base.fb = fb;
+	s->crtc = NULL;
+	s->fb = NULL;
+	KUNIT_ASSERT_EQ(test, ops->prepare_fb(s->plane, s), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->new.retirement, NULL);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
+	ops->cleanup_fb(s->plane, s);
+
+	/* T8140 on 27.2 selects the variant, without the 26.x method profile. */
+	t->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.hw.external_processor = true;
+	t->dcp.hw.v27_variant = DCP_V27_VARIANT_H17P;
+	KUNIT_EXPECT_TRUE(test, dcp_scaling_supported(&t->dcp));
+	KUNIT_ASSERT_EQ(test, ops->prepare_fb(s->plane, s), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->new.retirement, NULL);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
+	ops->cleanup_fb(s->plane, s);
 }
 
 /* Queue present @i and let the queue send it; the firmware accepts it. */
@@ -1399,6 +1489,82 @@ static void unplugged_combined_retire_guards_test(struct kunit *test)
 	unplug_test_expect_settled(test, t);
 }
 
+struct atomic_admit_fixture {
+	struct apple_atomic_state state;
+	struct __drm_crtcs_state crtcs;
+	struct drm_crtc_state crtc_state;
+};
+
+static atomic_t atomic_admit_vblanks;
+
+static void atomic_admit_vblank(struct work_struct *work)
+{
+	atomic_inc(&atomic_admit_vblanks);
+}
+
+static struct atomic_admit_fixture *
+atomic_admit_fixture_init(struct kunit *test, struct dropped_test *t)
+{
+	struct atomic_admit_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	atomic_set(&atomic_admit_vblanks, 0);
+	INIT_WORK(&t->dcp.vblank_wq, atomic_admit_vblank);
+	INIT_LIST_HEAD(&f->state.reservations);
+	kref_init(&f->state.base.ref);
+	f->state.base.dev = &t->drm;
+	f->state.base.crtcs = &f->crtcs;
+	f->crtcs.ptr = &t->crtc.base;
+	f->crtcs.new_state = &f->crtc_state;
+	f->crtc_state.crtc = &t->crtc.base;
+	f->crtc_state.enable = true;
+	f->crtc_state.active = true;
+	t->drm.mode_config.num_crtc = 1;
+	t->drm.mode_config.num_total_plane = 0;
+	t->crtc.base.index = 0;
+	return f;
+}
+
+static void atomic_sleep_v27_closed_race_no_crash_test(struct kunit *test)
+{
+	struct dropped_test *t = unplug_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	struct atomic_admit_fixture *f = atomic_admit_fixture_init(test, t);
+	struct iomfb_transaction pres = {
+		.presentation = true,
+	};
+	struct iomfb_transaction ctrl = {};
+
+	/*
+	 * Simulate a commit that passed the lockless presentation_paused check
+	 * just as v27 sleep or external idle closed TX.
+	 */
+	scoped_guard(mutex, &dcp->iomfb.lock)
+		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
+
+	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &pres), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, iomfb_queue(dcp, &ctrl), -EBUSY);
+
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	flush_work(&dcp->vblank_wq);
+
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&atomic_admit_vblanks), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
+
+	/* Fatal -EIO (stopped queue) must still latch dcp->crashed. */
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_LIVE);
+		dcp->iomfb.stopped = true;
+	}
+	iomfb_queue_atomic(dcp, &t->crtc.base, &f->state.base, 0, false);
+	flush_work(&dcp->vblank_wq);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_EQ(test, atomic_read(&atomic_admit_vblanks), 2);
+	KUNIT_EXPECT_EQ(test, kref_read(&f->state.base.ref), 1U);
+}
+
 static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(desktop_present_completion_test),
 	KUNIT_CASE(takeover_adopt_watched_test),
@@ -1420,6 +1586,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
+	KUNIT_CASE(h17p_external_primary_test),
 	KUNIT_CASE(dropped_present_buffers_test),
 	KUNIT_CASE(completed_present_kept_test),
 	KUNIT_CASE(stop_deferred_test),
@@ -1432,6 +1599,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(stalled_present_retired_test),
 	KUNIT_CASE(stalled_present_full_late_completion_test),
 	KUNIT_CASE(unplugged_combined_retire_guards_test),
+	KUNIT_CASE(atomic_sleep_v27_closed_race_no_crash_test),
 	{}
 };
 

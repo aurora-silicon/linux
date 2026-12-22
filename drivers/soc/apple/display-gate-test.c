@@ -1815,6 +1815,47 @@ static void __init gate_t6041_max_dt_routes(struct kunit *test)
 	gt_max_expect_display(test, BIT(3));
 }
 
+/* A node of the changeset: disabled, so nothing is populated from it. */
+static void __init gt_max_create(struct kunit *test, struct device_node *parent, const char *name)
+{
+	struct gate_test *t = test->priv;
+	struct device_node *np = of_changeset_create_node(&t->cs, parent, name);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&t->cs, np, "status", "disabled"), 0);
+}
+
+/*
+ * The tree picks each chain: a fourth route on dcpext1 or dcpext2 its four-port
+ * USB-C chain, the LPDPTX PHY the HDMI chain without ATC3. One does not imply
+ * another, and dcpext3 has a single chain.
+ */
+static void __init gate_t6041_max_stage_from_tree(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6041_max_stages); i++)
+		KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(i), &t6041_max_stages[i]);
+
+	gt_max_create(test, gt_node(test, "/dcp@602e00000/typec-routes"), "route@3");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(0), &t6041_max_stages[0]);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(1), &t6041_max_variants[1].stage);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(2), &t6041_max_stages[2]);
+	KUNIT_ASSERT_EQ(test, of_changeset_revert(&t->cs), 0);
+	of_changeset_destroy(&t->cs);
+	of_changeset_init(&t->cs);
+
+	gt_max_create(test, of_root, "phy@51c200000");
+	gt_max_create(test, gt_node(test, "/dcp@606e00000/typec-routes"), "route@3");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(0), &t6041_max_variants[0].stage);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(1), &t6041_max_stages[1]);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(2), &t6041_max_variants[2].stage);
+	KUNIT_EXPECT_PTR_EQ(test, t6041_max_stage(3), &t6041_max_stages[3]);
+}
+
 static void __init gt_max_expect_dt_routes_refused(struct kunit *test)
 {
 	const struct gate_staged *st = &t6041_max_stages[3];
@@ -2105,6 +2146,7 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_second_usbc),
 	KUNIT_CASE(gate_t6041_max_all_externals),
 	KUNIT_CASE(gate_t6041_max_dt_routes),
+	KUNIT_CASE(gate_t6041_max_stage_from_tree),
 	KUNIT_CASE(gate_t6041_max_dt_routes_missing),
 	KUNIT_CASE(gate_t6041_max_dt_routes_empty),
 	KUNIT_CASE(gate_t6041_max_one_processor),

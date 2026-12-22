@@ -111,7 +111,9 @@ pub(crate) enum Restore {
     Empty = 2,
     /// It lists some, but the restore could not be proven.
     Unproven = 3,
-    /// The enclave refused the stored enrolment; it has to be enrolled again.
+    /// The enclave refused the stored enrolment. With an explicit OS
+    /// identity or a Stage 2 handoff this is usually an identity lane
+    /// mismatch (see `sbio::refused_enrolment_advice`), not a lost enrolment.
     Refused = 4,
 }
 

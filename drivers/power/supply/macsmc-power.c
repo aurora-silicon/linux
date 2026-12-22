@@ -377,6 +377,14 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	/* Check charging inhibitors */
 	ret = apple_smc_read_u64(power->smc, SMC_KEY(CHNC), &nocharge_flags);
 	if (!ret) {
+		/*
+		 * A PD contract is in place (CHCE, CHCC) but no power reaches the
+		 * charger input (CHIS 0): nothing inhibits charging, the battery
+		 * runs the system and drains. That is discharging, not an
+		 * inhibited charge, and it wins over a stale full flag too.
+		 */
+		if (nocharge_flags & CHNC_NO_CHARGER)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
 		if (nocharge_flags & CHNC_BATTERY_FULL)
 			return POWER_SUPPLY_STATUS_FULL;
 		/* BMS busy shows up as inhibit, but we treat it as charging */
@@ -1368,7 +1376,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	if (!smc)
 		return -ENODEV;
 
-	power = devm_kzalloc(dev, sizeof(*power), GFP_KERNEL);
+	power = devm_kzalloc_obj(dev, *power);
 	if (!power)
 		return -ENOMEM;
 
@@ -1404,9 +1412,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 	if (has_battery) {
 		power->batt_desc = macsmc_battery_desc_template;
-		props = devm_kcalloc(dev, MACSMC_MAX_BATT_PROPS,
-				     sizeof(enum power_supply_property),
-				     GFP_KERNEL);
+		props = devm_kzalloc_objs(dev, enum power_supply_property,
+					  MACSMC_MAX_BATT_PROPS);
 		if (!props)
 			return -ENOMEM;
 
@@ -1432,13 +1439,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		 * macOS reports no manufacture date for the battery: leave the
 		 * date out there rather than report a wrong one.
 		 *
-		 * This is the battery's data format, not a driver policy. On
-		 * the J700 BMDT still reads as six ASCII digits, the same form
-		 * as on other Macs, so the value does not tell the layouts
-		 * apart, and no difference in the key's reported type or size
-		 * has been recorded: the J700 stays matched by machine. If the
-		 * SMC key inventory (hwmon debugfs "keys") shows BMDT with a
-		 * different type or size there, key it on that instead.
+		 * The J700 is matched by machine because the key does not tell
+		 * the layouts apart: it reads as six ASCII digits there too,
+		 * and its type, size and flags are the same as on a J516s and
+		 * a J714s.
 		 */
 		if (!of_machine_is_compatible("apple,j700")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;
@@ -1582,9 +1586,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 	if (has_ac_adapter) {
 		power->ac_desc = macsmc_ac_desc_template;
-		props = devm_kcalloc(dev, MACSMC_MAX_AC_PROPS,
-				     sizeof(enum power_supply_property),
-				     GFP_KERNEL);
+		props = devm_kzalloc_objs(dev, enum power_supply_property,
+					  MACSMC_MAX_AC_PROPS);
 		if (!props)
 			return -ENOMEM;
 

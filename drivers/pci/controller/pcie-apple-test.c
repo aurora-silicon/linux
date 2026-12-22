@@ -329,6 +329,211 @@ static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8103_pciec->s2idle_hold_domain);
 }
 
+static void apple_pcie_hib_l1ss_locking_test(struct kunit *test)
+{
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct apple_pcie_port *port;
+	struct pci_bus *root_bus;
+	struct pci_dev *parent, *child;
+	struct apple_pcie_hib_l1ss *saved, *link_saved;
+	struct apple_pcie_l1ss_restore_ctx ctx = {};
+	struct hw_info hw = { .host_resumes_dart = true };
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	INIT_LIST_HEAD(&pcie->hib_l1ss);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
+	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
+	mutex_init(&pcie->hib_l1ss_lock);
+	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_test_noop_work);
+	pcie->hw = &hw;
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	parent = kunit_kzalloc(test, sizeof(*parent), GFP_KERNEL);
+	child = kunit_kzalloc(test, sizeof(*child), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, parent);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	device_initialize(&parent->dev);
+	device_initialize(&child->dev);
+	parent->bus = root_bus;
+	parent->devfn = PCI_DEVFN(2, 0);
+	parent->current_state = PCI_D3cold;
+	child->current_state = PCI_D3cold;
+
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	port->idx = 2;
+	port->hib_retrained = true;
+	list_add_tail(&port->entry, &pcie->ports);
+
+	/*
+	 * apple_pcie_hib_links_no_l1_2() clears L1.2 bits on retrained root
+	 * port snapshots while holding hib_l1ss_lock.
+	 */
+	link_saved = kzalloc_obj(*link_saved);
+	KUNIT_ASSERT_NOT_NULL(test, link_saved);
+	link_saved->pcie = pcie;
+	link_saved->parent = pci_dev_get(parent);
+	link_saved->child = pci_dev_get(child);
+	link_saved->pl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	link_saved->cl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	list_add_tail(&link_saved->entry, &pcie->hib_l1ss);
+
+	apple_pcie_hib_links_no_l1_2(pcie);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&pcie->hib_l1ss_lock));
+	KUNIT_EXPECT_EQ(test, link_saved->pl_ctl1 & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, link_saved->cl_ctl1 & PCI_L1SS_CTL1_L1_2_MASK, 0U);
+	KUNIT_EXPECT_EQ(test, link_saved->pl_ctl1,
+			(u32)(PCI_L1SS_CTL1_PCIPM_L1_1 | PCI_L1SS_CTL1_ASPM_L1_1));
+	KUNIT_EXPECT_EQ(test, link_saved->cl_ctl1,
+			(u32)(PCI_L1SS_CTL1_PCIPM_L1_1 | PCI_L1SS_CTL1_ASPM_L1_1));
+	KUNIT_EXPECT_TRUE(test, port->l1_2_off);
+	KUNIT_EXPECT_FALSE(test, port->hib_retrained);
+
+	/*
+	 * apple_pcie_hib_retain_failed() publishes @saved onto hib_l1ss_pending
+	 * and never dereferences @saved after releasing hib_l1ss_lock.
+	 */
+	saved = kzalloc_obj(*saved);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->pcie = pcie;
+	saved->parent = pci_dev_get(parent);
+	saved->child = pci_dev_get(child);
+	ctx.saved = saved;
+	ctx.rollback = true;
+
+	apple_pcie_hib_retain_failed(pcie, saved, &ctx, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&pcie->hib_l1ss_lock));
+	KUNIT_EXPECT_TRUE(test, ctx.keep_pending);
+	KUNIT_EXPECT_TRUE(test, saved->timing_pending);
+	KUNIT_EXPECT_TRUE(test, saved->rollback_pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pcie->hib_l1ss_pending_cnt), 1);
+
+	/* Clean up both records via BUS_NOTIFY_DEL_DEVICE; refs drop back to 1. */
+	apple_pcie_hib_l1ss_pci_notify(&pcie->hib_l1ss_pci_nb,
+				       BUS_NOTIFY_DEL_DEVICE, &child->dev);
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie->hib_l1ss));
+	KUNIT_EXPECT_TRUE(test, list_empty(&pcie->hib_l1ss_pending));
+	KUNIT_EXPECT_EQ(test, atomic_read(&pcie->hib_l1ss_pending_cnt), 0);
+}
+
+#define TEST_L1SS_CAP	0x200
+#define TEST_PCIE_CAP	0x80
+
+struct apple_pcie_test_cfg {
+	u32 ctl1;
+	u16 lnkctl;
+	unsigned int writes;
+};
+
+/* A two-function endpoint after its warm reset: only function 0 answers. */
+static int apple_pcie_test_cfg_read(struct pci_bus *bus, unsigned int devfn,
+				    int where, int size, u32 *val)
+{
+	struct apple_pcie_test_cfg *cfg = bus->sysdata;
+
+	if (PCI_FUNC(devfn))
+		*val = size == 2 ? U16_MAX : U32_MAX;
+	else if (where == TEST_L1SS_CAP + PCI_L1SS_CTL1)
+		*val = cfg->ctl1;
+	else if (where == TEST_PCIE_CAP + PCI_EXP_LNKCTL)
+		*val = cfg->lnkctl;
+	else
+		*val = 0;
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static int apple_pcie_test_cfg_write(struct pci_bus *bus, unsigned int devfn,
+				     int where, int size, u32 val)
+{
+	struct apple_pcie_test_cfg *cfg = bus->sysdata;
+
+	cfg->writes++;
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static struct pci_ops apple_pcie_test_cfg_ops = {
+	.read = apple_pcie_test_cfg_read,
+	.write = apple_pcie_test_cfg_write,
+};
+
+static struct pci_dev *apple_pcie_test_fn(struct kunit *test, struct pci_bus *bus,
+					  unsigned int devfn, int type)
+{
+	struct pci_dev *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->bus = bus;
+	pdev->devfn = devfn;
+	pdev->l1ss = TEST_L1SS_CAP;
+	pdev->pcie_cap = TEST_PCIE_CAP;
+	pdev->pcie_flags_reg = FIELD_PREP(PCI_EXP_FLAGS_TYPE, type) | 2;
+	pdev->error_state = pci_channel_io_normal;
+	list_add_tail(&pdev->bus_list, &bus->devices);
+	return pdev;
+}
+
+/*
+ * A dark wake suspends again with the first sleep's L1SS restore still pending
+ * and the endpoint's other functions not answering. L1SS is already off then,
+ * so the second teardown takes the record over without reading them.
+ */
+static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
+{
+	struct apple_pcie_test_cfg cfg = { .lnkctl = PCI_EXP_LNKCTL_ASPM_L1 };
+	struct apple_pcie_l1ss_disable_hw_ctx *dhw;
+	struct apple_pcie_hib_l1ss *saved;
+	struct pci_bus *root_bus, *bus;
+
+	root_bus = kunit_kzalloc(test, sizeof(*root_bus), GFP_KERNEL);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	dhw = kunit_kzalloc(test, sizeof(*dhw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, root_bus);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_NOT_NULL(test, dhw);
+	INIT_LIST_HEAD(&root_bus->devices);
+	INIT_LIST_HEAD(&bus->devices);
+	root_bus->ops = &apple_pcie_test_cfg_ops;
+	bus->ops = &apple_pcie_test_cfg_ops;
+	root_bus->sysdata = &cfg;
+	bus->sysdata = &cfg;
+
+	saved->parent = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(0, 0),
+					   PCI_EXP_TYPE_ROOT_PORT);
+	saved->parent->subordinate = bus;
+	saved->child = apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 0),
+					  PCI_EXP_TYPE_ENDPOINT);
+	apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 1), PCI_EXP_TYPE_ENDPOINT);
+	dhw->saved = saved;
+
+	/* L1SS on: a teardown needs Link Control of every function. */
+	cfg.ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_disable_l1ss_hw(dhw), -EIO);
+	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
+
+	/* Off already, with the first sleep's record pending. */
+	cfg.ctl1 = 0;
+	dhw->pend_has_timing = true;
+	dhw->pend.pl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	dhw->pend.cl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	dhw->pend.pl_ctl2 = 0x28;
+	dhw->pend.cl_ctl2 = 0x29;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_disable_l1ss_hw(dhw), 0);
+	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
+	KUNIT_EXPECT_TRUE(test, saved->active);
+	KUNIT_EXPECT_TRUE(test, saved->hw_cleared);
+	KUNIT_EXPECT_EQ(test, saved->pl_ctl1, (u32)PCI_L1SS_CTL1_L1SS_MASK);
+	KUNIT_EXPECT_EQ(test, saved->cl_ctl1, (u32)PCI_L1SS_CTL1_L1SS_MASK);
+	KUNIT_EXPECT_EQ(test, saved->pl_ctl2, 0x28U);
+	KUNIT_EXPECT_EQ(test, saved->cl_ctl2, 0x29U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -340,6 +545,8 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
+	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
+	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	{}
 };
 

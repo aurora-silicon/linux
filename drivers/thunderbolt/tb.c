@@ -13,7 +13,7 @@
 #include <linux/export.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
-#include <linux/platform_data/x86/apple.h>
+#include <linux/stringify.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <kunit/visibility.h>
@@ -55,7 +55,7 @@ static unsigned int asym_threshold = TB_ASYM_THRESHOLD;
 module_param_named(asym_threshold, asym_threshold, uint, 0444);
 MODULE_PARM_DESC(asym_threshold,
 		"threshold (Mb/s) when to Gen 4 switch link symmetry. 0 disables. (default: "
-		__MODULE_STRING(TB_ASYM_THRESHOLD) ")");
+		__stringify(TB_ASYM_THRESHOLD) ")");
 
 /**
  * struct tb_cm - Simple Thunderbolt connection manager
@@ -2062,12 +2062,20 @@ static bool tb_dp_out_cap_hbr3(struct tb_port *port, u32 *lanes)
 	return true;
 }
 
+/* The host's DP IN streams may share HBR3 (TB_HOST_DP_SHARED_HBR3). */
+static bool tb_dp_host_shares_hbr3(const struct tb *tb)
+{
+	const unsigned long both = TB_HOST_DP_SHARED_RATE | TB_HOST_DP_SHARED_HBR3;
+
+	return tb->nhi && (tb->nhi->host_dp_policy & both) == both;
+}
+
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
 	struct tb_port *host_port, *port, *fallback = NULL;
 	struct tb_cm *tcm = tb_priv(tb);
-	bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
-			     (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
+	bool prefer_narrow = tb_port_is_apple_host_dpin(in) &&
+			     tb_dp_host_shares_hbr3(tb);
 
 	host_port = tb_route(in->sw) ?
 		tb_port_at(tb_route(in->sw), tb->root_switch) : NULL;
@@ -2719,7 +2727,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
 }
 
 /*
- * TB_HOST_DP_SHARED_RATE: when two or more DP tunnels share a host router
+ * TB_HOST_DP_SHARED_HBR3: when two or more DP tunnels share a host router
  * and at least one participating DP OUT adapter is capped at <= 2 lanes while
  * every participating DP OUT adapter supports HBR3 (8100 Mb/s), sharing HBR3
  * lets both streams run HBR3 x2 (12.96 Gb/s payload each) instead of starving
@@ -2727,6 +2735,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
  * HBR3 tunnel holds > 2 lanes (for example a 4-lane sink that plugged in
  * before a 2-lane sink on a dock replug), set @need_relink so the caller tears
  * it down and re-pairs both displays at HBR3 with the <= 2-lane sink first.
+ * A host without it keeps HBR2 for more than one tunnel.
  */
 static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 				   bool *need_relink)
@@ -2739,7 +2748,7 @@ static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 
 	if (need_relink)
 		*need_relink = false;
-	if (want < 2)
+	if (want < 2 || !tb_dp_host_shares_hbr3(tb))
 		return false;
 
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
@@ -5093,81 +5102,6 @@ static const struct tb_cm_ops tb_cm_ops = {
 	.disconnect_xdomain_paths = tb_disconnect_xdomain_paths,
 };
 
-/*
- * During suspend the Thunderbolt controller is reset and all PCIe
- * tunnels are lost. The NHI driver will try to reestablish all tunnels
- * during resume. This adds device links between the tunneled PCIe
- * downstream ports and the NHI so that the device core will make sure
- * NHI is resumed first before the rest.
- */
-static bool tb_apple_add_links(struct tb_nhi *nhi)
-{
-	struct pci_dev *nhi_pdev = to_pci_dev(nhi->dev);
-	struct pci_dev *upstream, *pdev;
-	bool ret;
-
-	if (!x86_apple_machine)
-		return false;
-
-	switch (nhi_pdev->device) {
-	case PCI_DEVICE_ID_INTEL_LIGHT_RIDGE:
-	case PCI_DEVICE_ID_INTEL_CACTUS_RIDGE_4C:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_2C_NHI:
-	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_4C_NHI:
-		break;
-	default:
-		return false;
-	}
-
-	upstream = pci_upstream_bridge(nhi_pdev);
-	while (upstream) {
-		if (!pci_is_pcie(upstream))
-			return false;
-		if (pci_pcie_type(upstream) == PCI_EXP_TYPE_UPSTREAM)
-			break;
-		upstream = pci_upstream_bridge(upstream);
-	}
-
-	if (!upstream)
-		return false;
-
-	/*
-	 * For each hotplug downstream port, create add device link
-	 * back to NHI so that PCIe tunnels can be re-established after
-	 * sleep.
-	 */
-	ret = false;
-	for_each_pci_bridge(pdev, upstream->subordinate) {
-		const struct device_link *link;
-
-		if (!pci_is_pcie(pdev))
-			continue;
-		if (pci_pcie_type(pdev) != PCI_EXP_TYPE_DOWNSTREAM ||
-		    !pdev->is_pciehp)
-			continue;
-
-		link = device_link_add(&pdev->dev, nhi->dev,
-				       DL_FLAG_AUTOREMOVE_SUPPLIER |
-				       DL_FLAG_PM_RUNTIME);
-		if (link) {
-			dev_dbg(nhi->dev, "created link from %s\n",
-				dev_name(&pdev->dev));
-			ret = true;
-		} else {
-			dev_warn(nhi->dev, "device link creation from %s failed\n",
-				 dev_name(&pdev->dev));
-		}
-	}
-
-	return ret;
-}
-
-/* Hosts without ACPI tables may order their tunneled native ports themselves. */
-static bool tb_nhi_add_links(struct tb_nhi *nhi)
-{
-	return nhi->ops && nhi->ops->add_links && nhi->ops->add_links(nhi);
-}
-
 static void tb_cm_init(struct tb_cm *tcm)
 {
 	INIT_LIST_HEAD(&tcm->tunnel_list);
@@ -5199,15 +5133,6 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	tb_cm_init(tb_priv(tb));
 
 	tb_dbg(tb, "using software connection manager\n");
-
-	/*
-	 * Device links are needed to make sure we establish tunnels
-	 * before the PCIe/USB stack is resumed so complain here if we
-	 * found them missing.
-	 */
-	if (!tb_nhi_add_links(nhi) && !tb_apple_add_links(nhi) &&
-	    !tb_acpi_add_links(nhi))
-		tb_warn(tb, "device links to tunneled native ports are missing!\n");
 
 	return tb;
 }

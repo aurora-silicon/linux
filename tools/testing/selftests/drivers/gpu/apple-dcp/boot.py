@@ -339,7 +339,8 @@ static int __attribute__((unused)) of_property_count_strings(const struct device
     assert(!strcmp(name, "apple,firmware-uuid"));
     return np ? np->uuid_count : -1;
 }
-static int of_property_read_string(const struct device_node *np, const char *name, const char **out)
+static int __attribute__((unused)) of_property_read_string(const struct device_node *np,
+                                                            const char *name, const char **out)
 {
     assert(!strcmp(name, "apple,firmware-uuid"));
     if (!np || np->uuid_count < 1 || !np->uuid)
@@ -407,7 +408,12 @@ static bool of_property_present(const struct device_node *np, const char *name)
     assert(!strcmp(name, "apple,j613-25g83-profile"));
     return false;
 }
-static bool apple_t8122_25g83_board(void) { return false; }
+static bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+                                       enum dcp_firmware_version *version)
+{
+    assert(!of_property_present(np, "apple,j613-25g83-profile"));
+    return false;
+}
 static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
     if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {

@@ -314,6 +314,7 @@ struct apple_dcp {
  bool external_cable, typec_cable_connected, typec_crtc_off, pipe_enabled_h17p;
  int typec_iomfb_hpd_ready;
  bool external_physically_absent, external_prepared, placeholder_retried;
+ unsigned char missing_edid_retries;
  int typec_reconnect_tries;
  bool external_hotplug_pending, external_hotplug_connected, quiescing;
  u64 external_generation, external_rx_generation, external_crtc_generation;
@@ -809,6 +810,7 @@ def bounce(root):
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
+         'static void __attribute__((unused)) dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }\n'
          'static bool fw_hpd, fw_display, link_trains;\n'
          'static int hpd_drops, connects, release_error_once, assert_error;\n'
          '/* A request that times out may still be carried out; a refused one is not. */\n'
@@ -840,6 +842,7 @@ static unsigned long wait_for_completion_timeout(int *c, unsigned long t)
 static unsigned jiffies_to_msecs(unsigned long t) { return t; }
 static void usleep_range(int a, int b) { (void)a; (void)b; }
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
+static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
 static int validate_error, connect_error, request_error;
 static int dptxport_validate_connection(void *s, int core, int atc, int die)
 { (void)s; (void)core; (void)atc; (void)die; return validate_error; }
@@ -1732,7 +1735,7 @@ def teardown(root):
 
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
-        'dp': 'drivers/phy/apple/atc-j700-dp.h',
+        'dp': 'drivers/phy/apple/atc-t8140-dp.h',
         'tunnel': 'drivers/phy/apple/atc-tunnel.h',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
@@ -1914,7 +1917,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,surface_element_geometry;
+    bool s2r,s2r_ext,s2r_no_secure_port,sink_metadata_edid,fw27_no_clock_ids,ext_failsafe,external_processor,supports_interchange,linear_scanout_only,single_full_frame,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -2236,8 +2239,6 @@ static int __attribute__((unused)) iomfb_v14_7_external_prepare(struct apple_dcp
 static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 { assert(!"T6041 dcpext in a J700 scenario"); return false; }
 /* Nor a T8132 processor of either backend. */
-static bool __attribute__((unused)) apple_t8132_firmware_path(void)
-{ assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcp_m4_ready(const struct device_node *n)
 { (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcpext_m4_ready(const struct device_node *n)

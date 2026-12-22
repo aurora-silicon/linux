@@ -32,6 +32,10 @@ pub(crate) const MAX_QUEUE_POOL: u32 =
     } else {
         crate::fw::SKSM_COMP_GRAPH_SLOTS
     } as u32;
+/// Tier 3 (G13/G14 firmware 27.2) multiplexes all open queues over shared firmware rings
+/// rather than holding a per-queue hardware compute QID, so it is bounded by host ring memory
+/// rather than `MAX_QUEUE_POOL`.
+pub(crate) const TIER3_QUEUE_LIMIT: u32 = 256;
 pub(crate) const MAX_IN_FLIGHT: u32 = 64;
 pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
@@ -250,7 +254,7 @@ pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 8;
 pub(crate) struct ClassicHandoff {
     pub(crate) property: &'static CStr,
     pub(crate) version: u32,
-    pub(crate) compat: [u32; 2],
+    pub(crate) compat: Option<[u32; 2]>,
     pub(crate) seg_flags: [u32; 3],
 }
 
@@ -261,6 +265,8 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Native display supplier, if described by this family of device trees.
+    pub(crate) display_compatible: Option<&'static CStr>,
     /// Where on the PPL handoff page a firmware that powers the GPU off while idle records
     /// whether it is powered; `None` where it publishes no such byte (stock g16/hw.rs
     /// `FwLayout::powered`).
@@ -320,9 +326,21 @@ pub(crate) struct ClassicLayout {
     pub(crate) fs_uma_ptc: u64,
 }
 
+const G16_HANDOFF: ClassicHandoff = ClassicHandoff {
+    property: c"apple,g16-handoff-version",
+    version: 2,
+    compat: Some([27, 2]),
+    seg_flags: [0x1, 0x10, 0x0],
+};
+
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
-    handoff: None,
+    // Aura's M4 loader publishes the segment layout without apple,firmware-compat.
+    handoff: Some(ClassicHandoff {
+        compat: None,
+        ..G16_HANDOFF
+    }),
+    display_compatible: Some(c"apple,t8132-display-subsystem"),
     handoff_powered: Some(CLASSIC_HANDOFF_POWERED),
     tx_ring_header: false,
     main_core_slots: None,
@@ -361,10 +379,9 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: Some(ClassicHandoff {
         property: c"apple,m3-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
+        ..G16_HANDOFF
     }),
+    display_compatible: Some(c"apple,t8122-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: false,
     main_core_slots: None,
@@ -395,7 +412,8 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
 
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
-    handoff: None,
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6030-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(20),
@@ -430,12 +448,8 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
 /// +0x3020 total power object size), and four-cluster compute/FS scaling words.
 pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15C_27_2,
-    handoff: Some(ClassicHandoff {
-        property: c"apple,g16-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
-    }),
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6031-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(40),
@@ -469,6 +483,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
 /// Eight cluster voltage lanes, two-die CS/AFR tables, 8-cluster preemption tail
 /// (0xd80 + 8 * 0x700 = 0x4580, 32 KiB buffer) and 1 MiB compute context store.
 pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
+    display_compatible: None,
     main_core_slots: Some(80),
     voltage_lanes: 8,
     aux_dies: 2,
@@ -510,10 +525,14 @@ pub(crate) struct ChipSpec {
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
     /// Classic: compute pipes one VM may have compute in flight on at once, stock's
-    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on the T6030, where a VM's compute
-    /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
-    /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
+    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on multi-cluster Classic G15
+    /// GPUs (T6030/T6031/T6032/T6034), where a VM's compute on two pipes at once stalls one of
+    /// them and firmware recovers the GPU about half a second later (linux#5416); stock's
+    /// `MAX_VM_COMPUTE_PIPES`, 2, on single-cluster Classic GPUs (T8122, T8132). 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Whether a render can overlap a long compute dispatch in the same VM.
+    /// Matches the Classic scheduler policy in drm/asahi/g16/hw.rs.
+    pub(crate) render_beside_long_compute: bool,
     /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
     pub(crate) fault_banks: u8,
     pub(crate) max_power_budget: u32,
@@ -1428,8 +1447,10 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
 ];
 
 /// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// and detailed TA/CL progress sampler (0x232 at +0x9ac).
-static J873_REGION_C_WORDS: [(usize, u32); 8] = [
+/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
+/// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
+static J873_REGION_C_WORDS: [(usize, u32); 9] = [
     (0x0030, 0),
     (0x0088, 0x8f16),
     (0x008c, 1300),
@@ -1437,6 +1458,7 @@ static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x009c, 1300),
     (0x07c8, 1500),
     (0x07e4, 0x3f4c_cccd),
+    (0x09a4, 1000),
     (0x09ac, 0x0232),
 ];
 
@@ -1610,6 +1632,11 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    const fn with_render_beside_long_compute(mut self) -> Self {
+        self.render_beside_long_compute = true;
+        self
+    }
+
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
         self.sleep_sram = Some(sram);
@@ -1662,6 +1689,16 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
     }
 
+    /// Device-wide queue pool size for `FileQuota` and `GET_INFO.max_queues`.
+    #[inline]
+    pub(crate) const fn queue_pool(&self) -> u32 {
+        if self.is_tier3() {
+            TIER3_QUEUE_LIMIT
+        } else {
+            MAX_QUEUE_POOL
+        }
+    }
+
     /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
     /// for the Parameter Manager to reach the kernel GPU page and block lists.
     #[inline]
@@ -1677,7 +1714,10 @@ impl ChipSpec {
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     #[inline]
@@ -1796,6 +1836,22 @@ impl ChipSpec {
         }
     }
 
+    /// Whether the GPU exposes the M5 Region C host power budget and shared power-policy
+    /// primary limiter for the host thermal governor (real M5/G18G silicon, excluding G17P
+    /// silicon running the common 26B123 graph).
+    #[inline]
+    pub(crate) const fn has_m5_thermal_governor(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
+    /// Whether the M5 shared power-policy block carries the GPU power draw word at
+    /// `M5_POLICY_GPU_POWER` (`0xad4`, multi-cluster M5 Pro/Max/Ultra only; single-cluster
+    /// common26 policy layouts omit it).
+    #[inline]
+    pub(crate) const fn has_m5_policy_gpu_power(&self) -> bool {
+        self.has_m5_thermal_governor() && !self.is_j813_forms()
+    }
+
     /// Whether the GPU uses the J813 / Common 26B123 mailbox-only SKSM wire forms.
     #[inline]
     pub(crate) const fn is_j813_forms(&self) -> bool {
@@ -1841,20 +1897,20 @@ impl ChipSpec {
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
-    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards only,
-    /// g17/runtime/backend.rs:187-203).
+    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards and chips with
+    /// `CHIP_F_RENDER_CROSS_WAITS`, g17/runtime/backend.rs:187-203).
     pub(crate) fn firmware_render_cross_waits(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
             || self.has_flag(CHIP_F_RENDER_CROSS_WAITS)
     }
 
     /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
-    /// G17P HAL200 (compute-to-compute, without M5's visible-completion requirement) and the
-    /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// Classic 27.2 (G15/G16), G17P HAL200 (compute-to-compute, without M5's visible-completion
+    /// requirement), and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         if self.is_classic_or_tier3() {
-            return false;
+            return self.is_classic();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
     }
@@ -1864,6 +1920,23 @@ impl ChipSpec {
     /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
     pub(crate) fn compute_channels(&self) -> usize {
         self.m5.map_or(1, |board| usize::from(board.compute_channels))
+    }
+
+    /// Select the large parameter buffer profile shared by the four-cluster graphs.
+    pub(crate) fn wide_pb(&self, clusters: u32, cores: u32) -> bool {
+        self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
+    }
+
+    /// A physical second pair needs both the firmware wait path and attachment
+    /// tracking. Keep the capability off until the complete graph is qualified.
+    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
+        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
+            && cores == 32 && clusters == 4 {
+            2
+        } else {
+            self.render_pairs()
+        }
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's
@@ -2508,6 +2581,7 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
+        render_beside_long_compute: false,
         fault_banks,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -2580,6 +2654,7 @@ const fn sksm_spec(
         max_tile_buffer_bytes,
         max_mesh_workgroups,
         vm_compute_pipes: 0,
+        render_beside_long_compute: false,
         fault_banks: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
@@ -2649,6 +2724,7 @@ const fn tier3_39(
         max_tile_buffer_bytes: 32768,
         max_mesh_workgroups: 0,
         vm_compute_pipes: 1,
+        render_beside_long_compute: false,
         fault_banks: 0,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -2726,6 +2802,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &MMIO_PROFILE_G15X,
         &CLASSIC_LAYOUT_G15S,
     )
+    .with_render_beside_long_compute()
     .with_sleep_prepare(SleepSram {
         offset: 0xd6_0000,
         save_len: 0x2_0000,
@@ -2742,12 +2819,13 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,
@@ -2758,7 +2836,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15D,
@@ -2774,12 +2852,13 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G16G (M4)",
         0x8132,
@@ -2824,7 +2903,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
@@ -3053,7 +3133,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &AON_PTD_J813,
         Some(&M5_J813),
     ),
-    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    /* M5 (T8142, G17G, 13-state profile) selected when `operating-points-v2` has 14 entries. */
     sksm_spec(
         "Apple G17G (M5, J704)",
         0x8142,
@@ -3100,7 +3180,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_M5,
         0xffff,
         1,
-        65536,
+        131072,
         0,
         5,
         62,
@@ -3157,14 +3237,16 @@ pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &
     spec
 }
 
-/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
-/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
-pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
-    if is_j704 {
-        &CHIPS[T8142_J704_IDX]
-    } else {
-        &CHIPS[T8142_J813_IDX]
-    }
+/// Select the T8142 GPU spec whose M5 profile matches `opp_count` entries in the GPU node's
+/// `operating-points-v2` table (including the off state: 13 for the 12-state fanless profile,
+/// 14 for the 13-state higher-current profile). Unsupported tables return `None` so probe fails
+/// closed.
+pub(crate) fn select_t8142_for_opp_count(opp_count: usize) -> Option<&'static ChipSpec> {
+    [&CHIPS[T8142_J813_IDX], &CHIPS[T8142_J704_IDX]]
+        .into_iter()
+        .find(|c| {
+            c.m5.is_some_and(|b| b.perf_state_count as usize + 1 == opp_count)
+        })
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
@@ -3205,6 +3287,15 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+        let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+        if spec.private_heap() {
+            limits.with_private_heap(self.total_system_ram)
+        } else {
+            limits
+        }
+    }
+
     pub(crate) fn discover(
         spec: &ChipSpec,
         sgx_base: *mut u8,
@@ -3359,7 +3450,7 @@ impl Topology {
             vm_kernel_min_size: spec.vm_kernel_min_size,
             sparse_ro_offset: spec.sparse_ro_offset,
             /* What one process can always hold (`file::may_take`). */
-            max_queues: MAX_QUEUE_POOL / 2,
+            max_queues: spec.queue_pool() / 2,
             max_in_flight: MAX_IN_FLIGHT,
             max_mesh_workgroups: spec.max_mesh_workgroups,
             min_submit_ring_bytes: MIN_RING_BYTES,

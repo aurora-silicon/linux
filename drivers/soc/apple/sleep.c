@@ -44,7 +44,6 @@
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/completion.h>
-#include <linux/cpuidle.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -1924,7 +1923,6 @@ EXPORT_SYMBOL_GPL(apple_sleep_pcie_pwren_arm);
 #define SLEEP_PCIE_L2_SETTLE_US		1300
 #define SLEEP_PCIE_AXI2AF_CTRL		0x400
 #define SLEEP_PCIE_AXI2AF_GUARD		BIT(16)
-#define SLEEP_PCIE_PORT_INTMSKSET	0x108
 #define SLEEP_PCIE_PORT_LINKSTS_L2	BIT(6)
 #define SLEEP_PCIE_PORT_STATUS		0x804
 #define SLEEP_PCIE_PORT_STATUS_BUSY	BIT(1)
@@ -1957,8 +1955,16 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 		if (!(readl(q->port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN))
 			continue;
 
-		writel(APCIE_PORT_INT_LINK, q->port + SLEEP_PCIE_PORT_INTMSKSET);
-		writel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTSTAT);
+		/*
+		 * Mask all maskable port interrupts via PORT_INTMSK (+0x104)
+		 * before tearing down the link: PORT_INTMSKSET (+0x108) is
+		 * ignored on T8152, and leaving PORT_INT_LINK_DOWN (bit 14)
+		 * unmasked lets PERST# / PIPE_RST assert the parent AIC line
+		 * right before deep-sleep commit, which can stay latched high
+		 * across wake even after PORT_INTSTAT resets to 0.
+		 */
+		writel(~0U, q->port + APCIE_PORT_INTMSK);
+		writel(~0U, q->port + APCIE_PORT_INTSTAT);
 		if (q->port_refclk)
 			writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
 			       q->port + q->port_refclk);
@@ -2006,8 +2012,7 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			writel(q->pipe_rst ? BIT(16) : 0, q->port + q->port_perst);
 			writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
 			       q->port + APCIE_PORT_PERST_GUARD);
-			val = readl(q->port + APCIE_PORT_INTSTAT);
-			writel(val, q->port + APCIE_PORT_INTSTAT);
+			writel(~0U, q->port + APCIE_PORT_INTSTAT);
 			continue;
 		}
 
@@ -2039,8 +2044,7 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
 			       SLEEP_PCIE_AXI2AF_GUARD,
 			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
-		val = readl(q->port + APCIE_PORT_INTSTAT);
-		writel(val, q->port + APCIE_PORT_INTSTAT);
+		writel(~0U, q->port + APCIE_PORT_INTSTAT);
 	}
 	udelay(200);
 }
@@ -2880,6 +2884,17 @@ unsigned int apple_sleep_smc_settle_ms(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_settle_ms);
 
+unsigned int apple_sleep_smc_entry_ms(void)
+{
+	const struct apple_sleep_smc_policy *p = apple_sleep_smc_policy();
+
+	if (!p)
+		return apple_sleep_smc_settle_ms();
+	return DIV_ROUND_UP(p->warn_to_pmvc_us + p->pmvc_to_slpa_us + p->slpa_to_idle_us +
+			    p->idle_to_timer_us, USEC_PER_MSEC);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_smc_entry_ms);
+
 bool apple_sleep_sep_dev_disable(void)
 {
 	return apple_sleep && apple_sleep->soc->sep_dev_disable;
@@ -3567,7 +3582,7 @@ static void __noreturn t8142_el1_wfi(void)
 {
 	write_sysreg_s(INIT_SCTLR_EL1_MMU_OFF, SYS_SCTLR_EL12);
 	isb();
-	write_sysreg(HCR_RW | HCR_E2H, hcr_el2);
+	write_sysreg(HCR_EL2_RW | HCR_EL2_E2H, hcr_el2);
 	write_sysreg(PSR_MODE_EL1h | PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT, spsr_el2);
 	write_sysreg(__pa_symbol(t8142_el1_wfi_stub), elr_el2);
 	/* The EL1 loop acks nothing: no fast IPI may be left pending to end its WFI. */
@@ -4071,12 +4086,26 @@ static bool apple_sleep_has_mailbox(void)
 	return present;
 }
 
+static bool apple_sleep_has_node(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, apple_sleep_of_match) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
 	if (!apple_sleep) {
-		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox() ||
+		    !apple_sleep_has_node())
 			return -EOPNOTSUPP;
 		return -ENODEV;
 	}
@@ -6002,7 +6031,7 @@ static void sleep_apcie_phy_ip_apply(struct apple_sleep *s)
 
 /*
  * T8142's, as AppleT8142PCIe brings the block up and as aura does at boot, where it trains
- * the radio's link after it (j813_n1.c): the domains with the AXI enables the lowering
+ * the radio's link after it (pcie_t8142.c): the domains with the AXI enables the lowering
  * cleared, the PHY table and its reference PLL, the PHY's clocks out of reset, its run
  * enables around the PLL and lane tables, the AXI tables, then the root complex. No clock
  * generator or CIO3 PLL tables. Never run after a sleep.
@@ -6071,7 +6100,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 					 APCIE_POLL_US);
 }
 
-/* T8142's radio port, as aura trains it at boot (j813_n1.c: APCIECoreRCGen4Port) */
+/* T8142's radio port, as aura trains it at boot (pcie_t8142.c: APCIECoreRCGen4Port) */
 #define RADIO_PORT_LTSSMCTL	0x80
 #define RADIO_PORT_PIPE_STS	0xa8
 #define RADIO_PORT_LINKSTS	0x208
@@ -8147,17 +8176,11 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	struct apple_sleep *s = apple_sleep;
 	int ret;
 
-	/*
-	 * cpu_suspend() calls its finisher with RCU not watching. Up to the commit this one
-	 * takes locks, logs and looks at work items: RCU watches until then.
-	 */
-	ct_cpuidle_exit();
 	ret = s->soc->ops->cpu_prepare(s->mbox->boot_mpidr);
 	if (!ret)
 		ret = apple_sleep_enter_prepare(s);
 	if (!ret)
 		pm_set_resume_via_firmware();
-	ct_cpuidle_enter();
 	if (ret)
 		return ret;
 	/* cpu_suspend has already saved boot context. Commit never returns. */
@@ -8575,7 +8598,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
 	apple_sleep_reset_wake_state();
-	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
+	/* apple_sleep_s2idle_begin() needs no more than that. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
@@ -9642,10 +9665,18 @@ static void apple_sleep_s2idle_restore_early(void)
 	s->s2idle_active = false;
 }
 
+/* The PM core calls only the s2idle ops for s2idle, not the suspend ops' .begin and .end. */
+static int apple_sleep_s2idle_begin(void)
+{
+	return apple_sleep_begin(PM_SUSPEND_TO_IDLE);
+}
+
 static void apple_sleep_s2idle_end(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
+	/* It was for this sleep: the next one doesn't inherit it. */
+	WRITE_ONCE(sleep_deep_requested, false);
 	if (!s)
 		return;
 	WRITE_ONCE(s->s2idle_ans_armed, false);
@@ -9655,7 +9686,14 @@ static void apple_sleep_s2idle_end(void)
 	s->s2idle_ans_dev = NULL;
 }
 
+/* For a SoC that lowers nothing itself in s2idle */
+static const struct platform_s2idle_ops apple_sleep_s2idle_state_ops = {
+	.begin = apple_sleep_s2idle_begin,
+	.end = apple_sleep_s2idle_end,
+};
+
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
+	.begin = apple_sleep_s2idle_begin,
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
 	.end = apple_sleep_s2idle_end,
@@ -11133,6 +11171,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
 	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
+	else
+		s2idle_set_ops(&apple_sleep_s2idle_state_ops);
 	/* A binned part sleeps as the full one does: probe checked each of its cores. */
 	if (s->fewer_cpus)
 		dev_info(dev, "%u of the profile's %u CPUs (a binned part)\n",
@@ -11653,8 +11693,10 @@ static void t8142_cpm_on(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(s->soc->pwrgate_cpm); i++) {
 		void __iomem *reg = s->pwrgate + s->soc->pwrgate_cpm[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 }
 
@@ -12499,8 +12541,10 @@ static void t8142_wake(struct apple_sleep *s)
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
+		u32 val = readl(reg);
 
-		writel(readl(reg) | PWRGATE_ON, reg);
+		if (!(val & PWRGATE_ON))
+			writel(val | PWRGATE_ON, reg);
 	}
 
 	sleep_ps_rewake(s);

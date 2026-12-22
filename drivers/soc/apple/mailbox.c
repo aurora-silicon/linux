@@ -197,6 +197,20 @@ static_assert(APPLE_ASCWRAP_V6_MBOX_OFFSET + APPLE_ASC_MBOX_I2A_RECV0 ==
  */
 #define APPLE_MBOX_TX_RECHECK_MS 2
 #define APPLE_G17_MBOX_RX_BUDGET 64
+/*
+ * Consecutive saturated RX batches (each APPLE_G17_MBOX_RX_BUDGET messages
+ * with the FIFO still non-empty) before the G17 threaded IRQ starts backing
+ * off. High-pass-rate GPU bursts can exceed one 64-message hardirq pass;
+ * draining up to APPLE_G17_MBOX_RX_BURST_BATCHES batches without sleeping
+ * avoids stalling GPU completions while still bounding hardirq latency and
+ * ramping into off-lock sleeps if wedged firmware floods the FIFO.
+ */
+#define APPLE_G17_MBOX_RX_BURST_BATCHES 4
+#define APPLE_G17_MBOX_RX_LIGHT_BACKOFF_STREAK 8
+#define APPLE_G17_MBOX_RX_LIGHT_SLEEP_MIN_US 50
+#define APPLE_G17_MBOX_RX_LIGHT_SLEEP_MAX_US 100
+#define APPLE_G17_MBOX_RX_FLOOD_SLEEP_MIN_US 1000
+#define APPLE_G17_MBOX_RX_FLOOD_SLEEP_MAX_US 2000
 #define APPLE_G17_MBOX_ATOMIC_TX_US 1000
 
 /* One firmware role of an ASCWrap v6 provider, at its fixed CPU-physical windows. */
@@ -964,15 +978,70 @@ int apple_mbox_set_rx_util_min(struct apple_mbox *mbox, int util_min)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_rx_util_min);
 
+enum apple_mbox_fast_drain_result {
+	APPLE_MBOX_FAST_DRAIN_DONE,
+	APPLE_MBOX_FAST_DRAIN_DEFERRED,
+	APPLE_MBOX_FAST_DRAIN_SATURATED,
+};
+
+static u8 apple_mbox_inc_flood_streak_locked(struct apple_mbox *mbox)
+{
+	lockdep_assert_held(&mbox->rx_hw_lock);
+
+	if (mbox->rx_flood_streak < U8_MAX)
+		mbox->rx_flood_streak++;
+	return mbox->rx_flood_streak;
+}
+
+static void apple_mbox_g17_flood_backoff(u8 streak)
+{
+	if (streak < APPLE_G17_MBOX_RX_BURST_BATCHES)
+		return;
+	if (streak < APPLE_G17_MBOX_RX_LIGHT_BACKOFF_STREAK)
+		usleep_range(APPLE_G17_MBOX_RX_LIGHT_SLEEP_MIN_US,
+			     APPLE_G17_MBOX_RX_LIGHT_SLEEP_MAX_US);
+	else
+		usleep_range(APPLE_G17_MBOX_RX_FLOOD_SLEEP_MIN_US,
+			     APPLE_G17_MBOX_RX_FLOOD_SLEEP_MAX_US);
+}
+
+static enum apple_mbox_fast_drain_result
+apple_mbox_drain_fast_locked(struct apple_mbox *mbox, int *consumed_out)
+{
+	struct apple_mbox_msg msg;
+	u32 budget = APPLE_G17_MBOX_RX_BUDGET;
+	u32 mbox_ctrl;
+	int consumed = 0;
+
+	lockdep_assert_held(&mbox->rx_hw_lock);
+
+	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
+		msg = apple_mbox_read_msg(mbox);
+		if (!mbox->rx_fast(mbox, msg, mbox->cookie)) {
+			mbox->rx_deferred = msg;
+			mbox->rx_deferred_valid = true;
+			*consumed_out = consumed;
+			return APPLE_MBOX_FAST_DRAIN_DEFERRED;
+		}
+		consumed++;
+		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	}
+
+	*consumed_out = consumed;
+	if (consumed == APPLE_G17_MBOX_RX_BUDGET &&
+	    !apple_mbox_rx_empty(mbox, mbox_ctrl))
+		return APPLE_MBOX_FAST_DRAIN_SATURATED;
+
+	return APPLE_MBOX_FAST_DRAIN_DONE;
+}
+
 static irqreturn_t apple_mbox_recv_hardirq(int irq, void *data)
 {
 	struct apple_mbox *mbox = data;
-	struct apple_mbox_msg msg;
+	enum apple_mbox_fast_drain_result res;
 	unsigned long flags;
-	u32 mbox_ctrl;
-	u32 budget = APPLE_G17_MBOX_RX_BUDGET;
 	int consumed = 0;
-	bool need_thread = false;
 
 	if (READ_ONCE(mbox->rx_util_min) != mbox->rx_util_min_applied)
 		return IRQ_WAKE_THREAD;
@@ -984,30 +1053,20 @@ static irqreturn_t apple_mbox_recv_hardirq(int irq, void *data)
 		return IRQ_WAKE_THREAD;
 	}
 
-	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
-		msg = apple_mbox_read_msg(mbox);
-		if (!mbox->rx_fast(mbox, msg, mbox->cookie)) {
-			mbox->rx_deferred = msg;
-			mbox->rx_deferred_valid = true;
-			need_thread = true;
-			break;
-		}
-		consumed++;
-		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-	}
-
-	if (need_thread) {
+	res = apple_mbox_drain_fast_locked(mbox, &consumed);
+	if (res == APPLE_MBOX_FAST_DRAIN_DEFERRED) {
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
 		return IRQ_WAKE_THREAD;
 	}
 
-	if (consumed == APPLE_G17_MBOX_RX_BUDGET) {
+	if (res == APPLE_MBOX_FAST_DRAIN_SATURATED) {
+		apple_mbox_inc_flood_streak_locked(mbox);
 		mbox->rx_flooded = true;
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
 		return IRQ_WAKE_THREAD;
 	}
 
+	mbox->rx_flood_streak = 0;
 	if (mbox->hw->has_irq_controls)
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
@@ -1025,8 +1084,10 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	struct apple_mbox *mbox = data;
 	unsigned long flags;
 	int consumed = 0;
+	int total_consumed = 0;
 	bool flooded = false;
 	bool applied = false;
+	u8 streak = 0;
 
 	/* Only the G17 receive handler is threaded (see apple_mbox_probe()). */
 	if (mbox->rx_threaded) {
@@ -1037,31 +1098,114 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 		raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
 		if (mbox->rx_flooded && !mbox->rx_deferred_valid) {
 			mbox->rx_flooded = false;
+			streak = mbox->rx_flood_streak;
 			flooded = true;
 		}
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
 		if (flooded) {
+			bool fallback = false;
+
 			/*
-			 * The primary handler already drained a full budget:
-			 * back off immediately so the per-cycle flood bound is
-			 * not doubled. The level IRQ stays masked during sleep.
+			 * The primary handler already drained one full budget
+			 * with messages still pending. Within the burst grace
+			 * window, continue draining in threaded context while
+			 * releasing rx_hw_lock between batches so hardirqs can
+			 * run. Beyond the grace window, back off off-lock with
+			 * the oneshot IRQ masked without doubling the per-cycle
+			 * flood bound.
 			 */
-			usleep_range(1000, 2000);
-			return IRQ_HANDLED;
+			while (streak < APPLE_G17_MBOX_RX_BURST_BATCHES) {
+				enum apple_mbox_fast_drain_result res;
+				int batch = 0;
+
+				raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+				if (unlikely(READ_ONCE(mbox->removing))) {
+					raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+					return IRQ_HANDLED;
+				}
+				if (!mbox->rx_fast || mbox->rx_deferred_valid) {
+					fallback = true;
+					raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+					break;
+				}
+				res = apple_mbox_drain_fast_locked(mbox, &batch);
+				total_consumed += batch;
+				if (res == APPLE_MBOX_FAST_DRAIN_DEFERRED) {
+					fallback = true;
+					raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+					break;
+				}
+				if (res == APPLE_MBOX_FAST_DRAIN_DONE) {
+					mbox->rx_flood_streak = 0;
+					if (mbox->hw->has_irq_controls)
+						writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
+							       mbox->regs + mbox->hw->irq_ack);
+					raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+					return IRQ_HANDLED;
+				}
+				streak = apple_mbox_inc_flood_streak_locked(mbox);
+				raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+				if (streak < APPLE_G17_MBOX_RX_BURST_BATCHES)
+					cond_resched();
+			}
+			if (!fallback) {
+				if (!READ_ONCE(mbox->removing))
+					apple_mbox_g17_flood_backoff(streak);
+				return IRQ_HANDLED;
+			}
 		}
 	}
 
-	spin_lock_irqsave(&mbox->rx_lock, flags);
-	if (likely(!READ_ONCE(mbox->removing)))
-		consumed = apple_mbox_poll_locked(mbox);
-	spin_unlock_irqrestore(&mbox->rx_lock, flags);
+	for (;;) {
+		bool still_pending = false;
 
-	/* G17 uses a oneshot threaded IRQ. Leave it masked during this sleep
-	 * so a firmware flood cannot monopolize a CPU at IRQ-thread priority.
-	 * The level condition retriggers after return; no message is discarded.
-	 */
-	if (apple_mbox_is_g17(mbox) && consumed == APPLE_G17_MBOX_RX_BUDGET)
-		usleep_range(1000, 2000);
+		spin_lock_irqsave(&mbox->rx_lock, flags);
+		if (likely(!READ_ONCE(mbox->removing)))
+			consumed = apple_mbox_poll_locked(mbox);
+		else
+			consumed = 0;
+		spin_unlock_irqrestore(&mbox->rx_lock, flags);
+
+		if (consumed > 0)
+			total_consumed += consumed;
+
+		if (!mbox->rx_threaded || !apple_mbox_is_g17(mbox))
+			break;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+		if (unlikely(READ_ONCE(mbox->removing))) {
+			mbox->rx_flood_streak = 0;
+			raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+			break;
+		}
+		if (consumed == APPLE_G17_MBOX_RX_BUDGET &&
+		    (mbox->rx_deferred_valid ||
+		     !apple_mbox_rx_empty(mbox,
+			readl_relaxed(mbox->regs + mbox->hw->i2a_control)))) {
+			streak = apple_mbox_inc_flood_streak_locked(mbox);
+			still_pending = true;
+		} else {
+			mbox->rx_flood_streak = 0;
+		}
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+
+		if (!still_pending)
+			break;
+
+		if (streak < APPLE_G17_MBOX_RX_BURST_BATCHES) {
+			cond_resched();
+			continue;
+		}
+
+		/*
+		 * G17 uses a oneshot threaded IRQ. Leave it masked during this
+		 * sleep so a firmware flood cannot monopolize a CPU at
+		 * IRQ-thread priority. The level condition retriggers after
+		 * return; no message is discarded.
+		 */
+		apple_mbox_g17_flood_backoff(streak);
+		break;
+	}
 
 	/*
 	 * An ASCWrap mailbox without IRQ controls cannot acknowledge a
@@ -1071,7 +1215,8 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	 * keeps doing that.
 	 */
 	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
-	    !mbox->hw->has_irq_controls && consumed <= 0 && !applied)
+	    !mbox->hw->has_irq_controls && total_consumed <= 0 &&
+	    !applied && !flooded)
 		return IRQ_NONE;
 
 	return IRQ_HANDLED;
@@ -1222,6 +1367,14 @@ static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 	WRITE_ONCE(mbox->active, false);
 	if (mbox->irq_recv_not_empty >= 0)
 		disable_irq(mbox->irq_recv_not_empty);
+	if (mbox->rx_threaded) {
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+		mbox->rx_flooded = false;
+		mbox->rx_flood_streak = 0;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+	}
 	pm_runtime_mark_last_busy(mbox->dev);
 	pm_runtime_put_autosuspend(mbox->dev);
 }
@@ -1408,6 +1561,7 @@ static void apple_mbox_quiesce(void *data)
 		mbox->rx_fast = NULL;
 		mbox->rx_deferred_valid = false;
 		mbox->rx_flooded = false;
+		mbox->rx_flood_streak = 0;
 		mbox->cookie = NULL;
 		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
@@ -1597,7 +1751,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *res, *iop_vbar_res;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 	mbox = &priv->mbox;
@@ -1716,9 +1870,9 @@ static int apple_mbox_probe(struct platform_device *pdev)
 
 		/*
 		 * The G17 GPU coprocessors can flood the receive FIFO; their
-		 * receive handler runs in a oneshot IRQ thread and sleeps after
-		 * a saturated batch (see apple_mbox_recv_irq()), the thread a
-		 * clamp applies to.
+		 * receive handler runs in a oneshot IRQ thread and backs off
+		 * after consecutive saturated batches (see apple_mbox_recv_irq()),
+		 * the thread a clamp applies to.
 		 */
 		mbox->rx_threaded = apple_mbox_is_g17(mbox);
 		if (mbox->rx_threaded) {

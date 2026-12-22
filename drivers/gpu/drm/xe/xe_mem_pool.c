@@ -144,7 +144,7 @@ struct xe_mem_pool *xe_mem_pool_init(struct xe_tile *tile, u32 size,
 	pool->is_iomem = bo->vmap.is_iomem;
 
 	if (pool->is_iomem) {
-		pool->cpu_addr = kvzalloc(size, GFP_KERNEL);
+		pool->cpu_addr = kvzalloc(xe_bo_size(bo), GFP_KERNEL);
 		if (!pool->cpu_addr)
 			return ERR_PTR(-ENOMEM);
 	} else {

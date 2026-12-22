@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -3088,12 +3089,13 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	struct centauri_t6050_wifi *wifi = smp_load_acquire(&c->wifi);
 	bool data_only;
 
+	/* The transport is paused while Alpha sleeps, but its event must end the sleep. */
+	if (READ_ONCE(c->alpha_irq_wake))
+		pm_wakeup_hard_event(&c->pdev->dev);
 	/* Pairs with the release in register: data_irq[] is set before. */
 	if (!wifi || !smp_load_acquire(&wifi->irq_ready) ||
 	    READ_ONCE(wifi->stopping) || READ_ONCE(wifi->transport_paused))
 		return IRQ_HANDLED;
-	if (READ_ONCE(c->alpha_irq_wake))
-		pm_wakeup_hard_event(&c->pdev->dev);
 	/*
 	 * The data vectors go straight to rx_napi, whose poll takes both the
 	 * TX completions and the RX ring. The link worker runs for every
@@ -3520,6 +3522,12 @@ bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
 	return armed;
 }
 
+/* Whether Alpha left an event for a sleeping host, whose link worker is stopped. */
+bool centauri_t6050_wifi_event_pending(struct centauri_t6050 *c)
+{
+	return c->wifi && control_pending(c->wifi);
+}
+
 bool centauri_t6050_wifi_stalled(struct centauri_t6050 *c)
 {
 	struct centauri_t6050_wifi *wifi = c->wifi;
@@ -3673,7 +3681,8 @@ static int alpha_resume_locked(struct centauri_t6050_wifi *wifi)
 {
 	int ret;
 
-	ASSERT_RTNL();
+	/* channels_apply() below; the regulatory notifier runs under it too. */
+	lockdep_assert_wiphy(wifi->wiphy);
 	lockdep_assert_held(&wifi->lock);
 	if (wifi->transport_sleep_sent) {
 		ret = alpha_transport_state(wifi, false);
@@ -3851,7 +3860,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	    READ_ONCE(wifi->stopping) || readl(wifi->a.bar + 8) != 2) {
 		ret = data_tx_in_flight(wifi) ? -EBUSY : -EIO;
 		dev_warn(&c->pdev->dev,
-			 "Alpha TX drain did not settle before sleep (%d); falling back to warm-reset sleep\n",
+			 "Alpha TX drain did not settle before sleep (%d)\n",
 			 ret);
 		goto out_unpause;
 	}
@@ -3874,7 +3883,6 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	cancel_delayed_work_sync(&wifi->ps_work);
 	atomic_set(&wifi->ps_pending, 0);
 
-	/* Match the regulatory notifier's lock order for suspend unwind. */
 	rtnl_lock();
 	/*
 	 * The interrupts are quiet, so nothing schedules rx_napi any more:
@@ -3884,14 +3892,23 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	 */
 	if (READ_ONCE(wifi->rx_napi_on))
 		napi_synchronize(&wifi->rx_napi);
+	/* Match the regulatory notifier's lock order for suspend unwind. */
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
-	ret = alpha_transport_state(wifi, true);
+	/*
+	 * Across s2idle the link stays up and Alpha must be able to raise its
+	 * wake MSIs, which a sleeping transport does not.
+	 */
+	if (pm_suspend_via_firmware()) {
+		ret = alpha_transport_state(wifi, true);
+		wifi->transport_sleep_sent = !ret;
+	}
 	if (!ret) {
 		/* Both rings are quiesced. Jiffies do not count time asleep. */
 		wifi->ps_rx.last_unicast = 0;
 		wifi->ps_tx.last_unicast = 0;
-		wifi->transport_sleep_sent = true;
 		mutex_unlock(&wifi->lock);
+		wiphy_unlock(wifi->wiphy);
 		rtnl_unlock();
 		return 0;
 	}
@@ -3902,6 +3919,7 @@ static int alpha_suspend(struct centauri_t6050 *c,
 		wifi->command_failed = true;
 	}
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	return ret;
 
@@ -3936,9 +3954,11 @@ int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 	if (!wifi)
 		return 0;
 	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
 	mutex_unlock(&wifi->lock);
+	wiphy_unlock(wifi->wiphy);
 	rtnl_unlock();
 	if (!ret)
 		ps_restart(wifi);
@@ -5359,9 +5379,9 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
-	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	channels_apply(wifi);
-	rtnl_unlock();
+	wiphy_unlock(wifi->wiphy);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;
 	wifi->wdev.netdev = wifi->netdev;

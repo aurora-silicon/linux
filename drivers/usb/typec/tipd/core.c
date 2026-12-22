@@ -2338,25 +2338,29 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
-	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
-		ktime_t start = ktime_get();
+	if (pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		if (!device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+			dev_warn_once(tps->dev,
+				      "DT missing apple,sleep-ssps; skipping PD S3 power-state switch\n");
+		} else {
+			ktime_t start = ktime_get();
 
-		guard(mutex)(&tps->lock);
-		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
-		if (!ret)
-			cd321x->ssps_s3_sent = true;
-		/* Without the rules: the lines and their levels as they were */
-		if (!tipd_sleep_ssps_rules(tps) && ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
-		else if (!tipd_sleep_ssps_rules(tps))
-			dev_dbg(tps->dev, "system power state S3\n");
-		else if (ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
-				 ret, ktime_ms_delta(ktime_get(), start));
-		else
-			dev_info(tps->dev, "system power state S3 in %lld ms\n",
-				 ktime_ms_delta(ktime_get(), start));
+			guard(mutex)(&tps->lock);
+			ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+			if (!ret)
+				cd321x->ssps_s3_sent = true;
+			/* Without the rules: the lines and their levels as they were */
+			if (!tipd_sleep_ssps_rules(tps) && ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
+			else if (!tipd_sleep_ssps_rules(tps))
+				dev_dbg(tps->dev, "system power state S3\n");
+			else if (ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
+					 ret, ktime_ms_delta(ktime_get(), start));
+			else
+				dev_info(tps->dev, "system power state S3 in %lld ms\n",
+					 ktime_ms_delta(ktime_get(), start));
+		}
 	}
 	/*
 	 * A port controller that did not take S3 refuses the sleep. The one sleep entered after
@@ -2559,6 +2563,21 @@ static void cd321x_complete(struct tps6598x *tps)
 			dev_info(tps->dev, "system power state S0 in %lld ms\n",
 				 ktime_ms_delta(ktime_get(), start));
 		if (ret)
+			cd321x->pm.setup_pending = true;
+	}
+	/*
+	 * A port controller can come back from deep sleep or cold resume with
+	 * INT_MASK1 cleared while still answering SSPS S0. With INT_MASK1 zero
+	 * no plug or reset interrupt can ever fire, so check the mask on full
+	 * wakes and schedule setup recovery whenever it differs or cannot be
+	 * read.
+	 */
+	if (cd321x->pm.phase == CD321X_PM_PREPARED && tps->regmap &&
+	    !cd321x->pm.setup_pending && !pm_dark_wake()) {
+		u64 mask;
+
+		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+		    mask != cd321x_irq_mask(tps))
 			cd321x->pm.setup_pending = true;
 	}
 	cd321x->ssps_s3_sent = false;
@@ -3245,6 +3264,7 @@ tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	typec_cap.ops = &tps6598x_ops;
 	typec_cap.fwnode = fwnode;
 	typec_cap.contaminant_detection = !!tps->contaminant_ops;
+	typec_cap.no_mode_control = tps->data->no_mode_control;
 
 	switch (TPS_SYSCONF_PORTINFO(conf)) {
 	case TPS_PORTINFO_SINK_ACCESSORY:
@@ -5498,6 +5518,7 @@ static const struct tipd_data tipd_cd321x_data = {
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5581,6 +5602,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
 	.apple_pd_contract = true,
+	.no_mode_control = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,

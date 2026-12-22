@@ -55,6 +55,7 @@ struct cs42l84_test_clk_param {
 	unsigned int bclk;
 	unsigned int rate;
 	unsigned int ccm_ctl1;
+	u8 refclk_div;
 };
 
 /* BCLK rates that run the codec from the PLL */
@@ -63,11 +64,25 @@ static const struct cs42l84_test_clk_param cs42l84_test_pll_clks[] = {
 		.bclk = 3072000, .rate = 48000,
 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 0,
 	},
 	{
 		.bclk = 2822400, .rate = 44100,
 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 0,
+	},
+	{
+		.bclk = 6144000, .rate = 96000,
+		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 1,
+	},
+	{
+		.bclk = 5644800, .rate = 88200,
+		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
+		.refclk_div = 1,
 	},
 };
 
@@ -188,6 +203,13 @@ static void cs42l84_test_set_clk(struct kunit *test, const struct cs42l84_test_c
 						     SND_SOC_CLOCK_IN), 0);
 	priv->cs42l84.srate = clk->rate;
 	KUNIT_ASSERT_EQ(test, cs42l84_pll_config(&priv->component), 0);
+	if (FIELD_GET(CS42L84_CCM_CTL1_MCLK_SRC, clk->ccm_ctl1) ==
+	    CS42L84_CCM_CTL1_MCLK_SRC_PLL) {
+		KUNIT_EXPECT_EQ(test,
+				FIELD_GET(CS42L84_CCM_CTL3_REFCLK_DIV,
+					  priv->regs[CS42L84_CCM_CTL3]),
+				clk->refclk_div);
+	}
 	cs42l84_test_clear_log(priv);
 }
 
