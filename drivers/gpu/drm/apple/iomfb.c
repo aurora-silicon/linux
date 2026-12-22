@@ -3572,7 +3572,8 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		 */
 		ret = dcp_release_crtc(crtc, &ctx);
 	} else if (crtc && crtc->state && crtc->state->active &&
-		   dcp_peer_mode_dropped_v27(dcp, dcp_crtc_phys_mode(crtc->state)->clock)) {
+		   dcp_peer_mode_dropped_v27(dcp, dcp_crtc_phys_mode(crtc->state)->hdisplay,
+					     dcp_crtc_phys_mode(crtc->state)->clock)) {
 		/* Its pair failed and the mode is withdrawn: user space sets another. */
 		connector->base.state->link_status = DRM_LINK_STATUS_BAD;
 		ret = 0;
@@ -7421,7 +7422,7 @@ static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
 	    drm_mode_vrefresh(&cand->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
-	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock))
+	if (dcp_peer_mode_limited_v27(dcp, cand->mode.hdisplay, cand->mode.clock))
 		return false;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
@@ -7675,7 +7676,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
 		 * connector probed again when that changes.
 		 */
-		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+		if (dcp_peer_mode_limited_v27(dcp, mode->hdisplay, mode->clock))
 			return MODE_CLOCK_HIGH;
 		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
 		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode) ||
