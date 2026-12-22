@@ -167,7 +167,30 @@
 	apple,pmp-voter = <0>;
 };
 
-#include "t6050-k114s-pmp-tunables.dtsi"
+#include "t6050-pro-pmp-tunables.dtsi"
+
+/* This board's own PMP properties, from the K114sAP 27.2 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 4e 02 00 00 7b 02 00 00 9e 02 00 00
+		d0 02 00 00 e4 02 00 00 02 03 00 00 1b 03 00 00
+		2a 03 00 00 52 03 00 00 7a 03 00 00 a7 03 00 00
+		e8 03 00 00 01 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 60 05 00 03 00 00 00
+		00 60 55 84 02 00 00 00 00 60 05 01 00 00 00 00
+		00 60 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 c0 d2 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 20 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		37 46 38 41 43 45 44 35 2d 33 36 39 32 2d 33 33
+		32 38 2d 39 31 33 32 2d 44 31 30 41 32 41 45 46
+		35 36 41 33 00
+	];
+};
 
 /*
  * As on t6050-j714s.dts and t6050-k116s.dts: put the GPU on the PMP's GFX
