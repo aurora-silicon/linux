@@ -401,6 +401,7 @@ static struct apple_gl2_ptmon_sleep_stats ptmon_sleep_stats[GL2_PT_MAX_CPUS];
 #ifdef CONFIG_HOTPLUG_CPU
 static const struct spin_table_power_ops *ptmon_power_ops __read_mostly;
 static struct cpumask ptmon_cpus_parked;
+static struct cpumask ptmon_cpus_hib_parked;
 static struct cpumask ptmon_cpus_held;
 static struct cpumask ptmon_cpus_unpark;
 static struct cpumask ptmon_cpus_off;
@@ -411,6 +412,7 @@ static u32 ptmon_hold_generation, ptmon_held_generation[GL2_PT_MAX_CPUS];
 static bool ptmon_hold_requested;
 static bool ptmon_stop_requested;
 static bool ptmon_stop_released;
+static bool ptmon_hib_park_requested;
 #define PTMON_WAIT_US	100000
 
 static inline u64 ptmon_us_to_ticks(u32 us)
@@ -528,6 +530,8 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 		return "HIBERNATE_FINALIZE";
 	case GL2_PT_OP_HIBERNATE_RESTORE:
 		return "HIBERNATE_RESTORE";
+	case GL2_PT_OP_HIBERNATE_PARK:
+		return "HIBERNATE_PARK";
 	default:
 		return NULL;
 	}
@@ -2139,6 +2143,23 @@ static void ptmon_cpu_ops_die(unsigned int cpu)
 	sev();
 
 	while (!cpumask_test_cpu(cpu, &ptmon_cpus_unpark)) {
+		if (READ_ONCE(ptmon_hib_park_requested)) {
+			cpumask_set_cpu(cpu, &ptmon_cpus_hib_parked);
+			/* Publish hib-parked before leaving the kernel pen. */
+			smp_wmb();
+			cpumask_clear_cpu(cpu, &ptmon_cpus_parked);
+			dsb(ish);
+			sev();
+			apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_PARK, 0, 0, 0, 0, 0);
+			/* Only reached if the monitor refused HIBERNATE_PARK. */
+			cpumask_clear_cpu(cpu, &ptmon_cpus_hib_parked);
+			cpumask_set_cpu(cpu, &ptmon_cpus_parked);
+			dsb(ish);
+			sev();
+			while (READ_ONCE(ptmon_hib_park_requested))
+				wfe();
+			continue;
+		}
 		/* Pairs with the request publishing the power ops. */
 		if (smp_load_acquire(&ptmon_cluster_phase[cpu]) == PTMON_HOLD) {
 			ptmon_cluster_hold(cpu, mpidr);
@@ -2521,8 +2542,9 @@ static int ptmon_hibernate_cpu_disable(int sleep_cpu)
 {
 #ifdef CONFIG_HOTPLUG_CPU
 	struct cpumask parked;
-	u64 t0, deadline;
-	int ret;
+	struct apple_gl2_ret ret;
+	u64 expected_mask = 0, t0, deadline;
+	unsigned int cpu;
 
 	if (sleep_cpu != 0) {
 		pr_err("hibernate: mediated restore requires CPU 0 (got CPU %d)\n",
@@ -2534,33 +2556,52 @@ static int ptmon_hibernate_cpu_disable(int sleep_cpu)
 	if (cpumask_empty(&parked))
 		return 0;
 
-	cpumask_clear(&ptmon_cpus_off_entering);
-	/* Order clear before releasing secondaries to set their ack bit. */
-	smp_wmb();
-
-	ret = ptmon_power_off_cpus_locked(&parked);
-	if (ret) {
-		pr_err("hibernate: failed to power off parked CPUs (%d)\n", ret);
-		return ret;
+	for_each_cpu(cpu, &parked) {
+		if (cpu >= GL2_PT_MAX_CPUS)
+			return -ERANGE;
+		expected_mask |= BIT_ULL(cpu);
 	}
 
 	/*
-	 * Wait for every released secondary core to signal entry into
-	 * ops->cpu_off() via SEV/WFE, then allow a brief WFI settle window
-	 * before HIBERNATE_RESTORE overwrites RAM.
+	 * Move every parked secondary CPU out of kernel RAM into the immutable
+	 * GL2 monitor hibernation pen (mon_hib_ttbr1) before HIBERNATE_RESTORE
+	 * overwrites RAM. Avoids SoC cluster power-down outside S2R and makes
+	 * both restore and abort recovery instant and coherent.
 	 */
+	WRITE_ONCE(ptmon_hib_park_requested, true);
+	dsb(ish);
+	sev();
+
 	t0 = arch_timer_read_counter();
 	deadline = ptmon_us_to_ticks(PTMON_WAIT_US);
-	while (!cpumask_subset(&parked, &ptmon_cpus_off_entering)) {
+	for (;;) {
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
+					   GL2_PT_CAP_HIB_PARKED_MASK,
+					   0, 0, 0, 0);
+		if (ret.rc < 0) {
+			WRITE_ONCE(ptmon_hib_park_requested, false);
+			dsb(ish);
+			sev();
+			pr_err("hibernate: GET_CAPS(HIB_PARKED_MASK) failed (%lld)\n",
+			       ret.rc);
+			return (int)ret.rc;
+		}
+		if ((ret.val & expected_mask) == expected_mask)
+			break;
 		if (arch_timer_read_counter() - t0 >= deadline) {
-			pr_err("hibernate: CPUs %*pbl did not ack power-off (acked %*pbl)\n",
-			       cpumask_pr_args(&parked),
-			       cpumask_pr_args(&ptmon_cpus_off_entering));
+			WRITE_ONCE(ptmon_hib_park_requested, false);
+			dsb(ish);
+			sev();
+			pr_err("hibernate: CPUs %*pbl did not enter GL2 HIBERNATE_PARK (mask=%#llx want=%#llx)\n",
+			       cpumask_pr_args(&parked), ret.val, expected_mask);
 			return -ETIMEDOUT;
 		}
 		ptmon_wait_event();
 	}
-	udelay(200);
+
+	WRITE_ONCE(ptmon_hib_park_requested, false);
+	/* Order clearing the request before restore or abort recovery wakes CPUs. */
+	smp_wmb();
 	return 0;
 #else
 	return sleep_cpu == 0 ? 0 : -EOPNOTSUPP;
@@ -2688,17 +2729,35 @@ static int ptmon_hibernate_restore(const void *hdr_buf, u32 hdr_len,
 static void ptmon_hibernate_restored(void)
 {
 #ifdef CONFIG_HOTPLUG_CPU
+	struct apple_gl2_ret ret;
+	u64 hib_parked = 0;
 	unsigned int i;
 
+	WRITE_ONCE(ptmon_hib_park_requested, false);
 	WRITE_ONCE(ptmon_hold_requested, false);
 	WRITE_ONCE(ptmon_stop_requested, false);
 	WRITE_ONCE(ptmon_stop_released, false);
 	cpumask_clear(&ptmon_cpus_early);
 	cpumask_clear(&ptmon_cpus_off_entering);
-	cpumask_or(&ptmon_cpus_off, &ptmon_cpus_off, &ptmon_cpus_parked);
-	cpumask_clear(&ptmon_cpus_parked);
+	cpumask_clear(&ptmon_cpus_hib_parked);
 	cpumask_clear(&ptmon_cpus_held);
 	cpumask_clear(&ptmon_cpus_unpark);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
+				   GL2_PT_CAP_HIB_PARKED_MASK,
+				   0, 0, 0, 0);
+	if (!ret.rc)
+		hib_parked = ret.val;
+
+	for_each_present_cpu(i) {
+		if (i == 0 || i >= GL2_PT_MAX_CPUS)
+			continue;
+		if (hib_parked & BIT_ULL(i))
+			cpumask_set_cpu(i, &ptmon_cpus_hib_parked);
+		else if (cpumask_test_cpu(i, &ptmon_cpus_parked))
+			cpumask_set_cpu(i, &ptmon_cpus_off);
+	}
+	cpumask_clear(&ptmon_cpus_parked);
 	for (i = 0; i < GL2_PT_MAX_CPUS; i++)
 		WRITE_ONCE(ptmon_cluster_phase[i], PTMON_IDLE);
 #endif
@@ -2769,6 +2828,15 @@ static int ptmon_cpu_ops_boot(unsigned int cpu)
 		return 0;
 	}
 
+	if (cpumask_test_cpu(cpu, &ptmon_cpus_hib_parked)) {
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+					   __pa_symbol(&ptmon_start_reqs[cpu]),
+					   0, 0, 0);
+		if (unlikely(ret.rc < 0))
+			ptmon_log_cpu_reset_diag(cpu, "hib-park SET_CPU_START failed");
+		return (int)ret.rc;
+	}
+
 	if (cpumask_test_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 		u64 mpidr = cpu_logical_map(cpu);
@@ -2813,6 +2881,16 @@ static void ptmon_cpu_ops_postboot(void)
 	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
 
 #ifdef CONFIG_HOTPLUG_CPU
+	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_hib_parked)) {
+		struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
+							   0, 0, 0, 0, 0);
+		u64 gxf_cfg = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
+
+		if (ping.rc != GL2_FTPM_PING_MAGIC || !(gxf_cfg & BIT_ULL(3)))
+			pr_err("CPU%u: hib-park wake verification failed (gxf_cfg=%#llx ping=%#llx)\n",
+			       cpu, gxf_cfg, ping.rc);
+		return;
+	}
 	if (cpumask_test_and_clear_cpu(cpu, &ptmon_cpus_off)) {
 		const struct spin_table_power_ops *ops = READ_ONCE(ptmon_power_ops);
 
