@@ -6907,6 +6907,29 @@ mod tests {
             c4_fence_err(&f4) => 0);
     }
     #[test]
+    fn test_retire_times_in_firmware_ticks() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        let slot = stamp_slot!(9);
+
+        /* No firmware times: the pass ends at the host counter, here at 1000 s. */
+        let before = fence::now_ns();
+        let (_f1, s1) = ok!(slot.push(true));
+        let mut pass = None;
+        eqs!(slot.retire_hardirq_with_feed(s1, 1000 * shim::timer_freq(), |start, end| {
+            pass = Some((start, end));
+        }) => 1);
+        let elapsed = shim::ns_to_counter(fence::now_ns() - before, HZ).max(1);
+        let (start, end) = ok!(pass);
+        eqs!(end => 1000 * HZ);
+        checks!(start < end, end - start <= elapsed);
+
+        /* Firmware times: a 60 ms compute. */
+        let slot = stamp_slot!(10);
+        let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
+        let (_f2, s2) = ok!(c4_slot_push(&slot, true, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, slot.compute_ewma_us() => 60_000);
+    }
+    #[test]
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
         let slot = stamp_slot!(9, 0x10);
