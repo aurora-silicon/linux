@@ -237,7 +237,7 @@ jobs:
           scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/asahi.config
           make LLVM=1 ARCH=arm64 olddefconfig
           # A driver that drops out of the configuration would build nothing and pass.
-          for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
+          for opt in RUST=y DRM_ASAHI=m DRM_AURORA=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
                      APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
@@ -256,6 +256,7 @@ jobs:
             drivers/dma/apple-sio.o \
             drivers/gpu/drm/apple/ \
             drivers/gpu/drm/asahi/ \
+            drivers/gpu/drm/aurora/drm_aurora.o \
             drivers/hid/spi-hid/ \
             drivers/hid/dockchannel-hid/ \
             drivers/hid/hid-apple.o drivers/hid/hid-apple-mtp-haptic.o \
@@ -278,10 +279,8 @@ jobs:
             drivers/usb/typec/tipd/ \
             sound/soc/apple/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
-      - name: Compile drm/aurora and check Rust stack frames
+      - name: Check the Rust stack frames of drm/aurora
         run: |
-          grep -qx "CONFIG_DRM_AURORA=m" .config || { echo "::error::CONFIG_DRM_AURORA=m is not set"; exit 1; }
-          make -j"$(nproc)" LLVM=1 ARCH=arm64 drivers/gpu/drm/aurora/drm_aurora.o
           python3 -I scripts/ci/check-rust-frame-size.py --max-bytes 2048 drivers/gpu/drm/aurora/drm_aurora.o
 
   plan:
