@@ -14162,25 +14162,29 @@ impl Queue {
                      * no other waiting placement takes the hole first. While every other pool
                      * is mid render (claimed or not drained yet), wait for one to come free, as
                      * long as a graph checkout waits (`Queue::park_retry`): with more clients
-                     * rendering at once than the window holds pools, they take turns. Only
-                     * parts with wide render pools have any to give back: elsewhere the window
-                     * is genuinely full. */
+                     * rendering at once than the window holds pools, they take turns. Parts
+                     * without wide render pools retry the idle compute pools instead: 15 pools
+                     * of 62 MiB fill the window, and a closing queue gives its pools back. */
                     let wide = g17p_wide_render_pools(self.spec, self.num_clusters);
                     let wait_ns = (u64::from(self.wait_timeout_ms()) * 1_000_000)
                         .max(G17P_PRESSURE_WAIT_NS);
                     let deadline = fence::now_ns().saturating_add(wait_ns);
                     let mut turn = None;
-                    while wide && matches!(obj, Err(ref e) if *e == ENOSPC) {
+                    while matches!(obj, Err(ref e) if *e == ENOSPC) {
                         if !self.fw.is_healthy() || self.vm.is_faulted() { break; }
                         if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
                         let freed = if turn.is_some() {
                             /* The release is a firmware request: never while it sleeps. */
                             let Some(_gate) = self.fw.try_enter_kick_gate() else { break; };
-                            vacate_open_g17p_render_pools(&self.fw, me, false).0
+                            if wide {
+                                vacate_open_g17p_render_pools(&self.fw, me, false).0
+                            } else {
+                                vacate_idle_open_g17p_compute_pools(&self.fw, me, false).0
+                            }
                         } else { 0 };
                         if freed == 0 {
                             if fence::now_ns() >= deadline {
-                                self.fw.note_render_pool_pressure_timeout();
+                                if wide { self.fw.note_render_pool_pressure_timeout(); }
                                 break;
                             }
                             if shim::cond_resched_or_fatal() { break; }
