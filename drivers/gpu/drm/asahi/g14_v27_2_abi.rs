@@ -208,6 +208,14 @@ pub(crate) const fn command_timeout_action(phase: u32) -> TimeoutAction {
     }
 }
 
+/// How long to wait before looking again at a compute command that has run for `elapsed` ns.
+///
+/// A quarter of the time it has run so far, so its completion is seen at most about a quarter
+/// late and a long command is not looked at often.
+pub(crate) fn compute_recheck_ns(elapsed: i64) -> i64 {
+    (elapsed / 4).clamp(50_000, 10_000_000)
+}
+
 /// A further recovery round while stopped work drains must carry a new generation; the same
 /// generation again means the host misread the handshake.
 pub(crate) const fn new_round(previous: Option<u64>, generation: u64) -> bool {
@@ -2547,6 +2555,24 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn compute_rechecks_follow_the_commands_run_time() {
+        // Bounded below for short commands and above for long ones.
+        assert_eq!(compute_recheck_ns(-1), 50_000);
+        assert_eq!(compute_recheck_ns(0), 50_000);
+        assert_eq!(compute_recheck_ns(200_000), 50_000);
+        assert_eq!(compute_recheck_ns(1_000_000), 250_000);
+        assert_eq!(compute_recheck_ns(i64::MAX), 10_000_000);
+        // A 1 ms command is looked at 12 times and seen done within a quarter of its run time.
+        let (mut now, mut looks) = (0, 0);
+        while now < 1_000_000 {
+            now += compute_recheck_ns(now);
+            looks += 1;
+        }
+        assert!(now <= 1_250_000);
+        assert_eq!(looks, 12);
     }
 
     #[test]
