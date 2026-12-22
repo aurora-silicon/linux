@@ -723,7 +723,7 @@ static int enter_state(suspend_state_t state)
 		WRITE_ONCE(pm_dark_reentry, true);
 		error = suspend_devices_and_enter(state);
 		WRITE_ONCE(pm_dark_reentry, false);
-		if (!pm_dark_wake())
+		if (error)
 			blocking_notifier_call_chain(&pm_dark_wake_end_chain, 0, NULL);
 	}
 
