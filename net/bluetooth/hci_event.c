@@ -7213,9 +7213,21 @@ static void hci_le_cis_established_evt(struct hci_dev *hdev, void *data,
 
 	conn = hci_conn_hash_lookup_handle(hdev, handle);
 	if (!conn) {
-		bt_dev_err(hdev,
-			   "Unable to find connection with handle 0x%4.4x",
-			   handle);
+		if (!ev->status) {
+			struct hci_cp_disconnect cp = {
+				.handle = cpu_to_le16(handle),
+				.reason = HCI_ERROR_REMOTE_USER_TERM,
+			};
+
+			bt_dev_warn(hdev,
+				    "Disconnecting orphan CIS with handle 0x%4.4x",
+				    handle);
+			hci_send_cmd(hdev, HCI_OP_DISCONNECT, sizeof(cp), &cp);
+		} else {
+			bt_dev_err(hdev,
+				   "Unable to find connection with handle 0x%4.4x",
+				   handle);
+		}
 		goto unlock;
 	}
 

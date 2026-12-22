@@ -19,9 +19,11 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
-use crate::chip::{ChipSpec, MAX_QUEUE_POOL, PAGE_SIZE};
+use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
-use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+use crate::fence::{
+    EngineTime, TsDropList, TsReaper, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING,
+};
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
@@ -123,7 +125,7 @@ impl FileQuota {
             pin_init!(Self {
                 pools: [
                     spec.user_asid_count() as u32,
-                    MAX_QUEUE_POOL,
+                    spec.queue_pool(),
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
@@ -225,8 +227,6 @@ impl Drop for FileQueues {
 
 /// Linux `SHRINK_STOP` (`~0UL`): tell `mm/shrinker.c` this pass cannot make progress.
 const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
-/// Stack snapshot cap for direct-reclaim shrinker scans (zero heap allocation in shrinker).
-const SHRINK_SNAPSHOT_MAX: usize = 64;
 
 fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -> bool {
     // A VM between queues has no queue to check firmware state.
@@ -251,11 +251,77 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     count == attached
 }
 
+/// Calls `free` on each item, with the bytes still wanted, until `target` bytes are freed.
+/// Returns the bytes freed.
+fn free_from<T>(
+    items: impl Iterator<Item = T>,
+    target: u64,
+    mut free: impl FnMut(T, u64) -> u64,
+) -> u64 {
+    let mut freed = 0u64;
+    for item in items {
+        if freed >= target {
+            break;
+        }
+        freed = freed.saturating_add(free(item, target - freed));
+    }
+    freed
+}
+
+/// Takes the retired timestamp mappings of `vms`, which pin the pages of their objects.
+fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropList {
+    let mut retired = TsDropList::new();
+    if fw.spec().is_tier3() {
+        fw.take_tier3_timestamps_trylock(&mut retired);
+    }
+    for (vm, queues) in vms {
+        if fw.spec().is_classic() {
+            vm.take_classic_render_timestamps_trylock(&mut retired);
+        }
+        if let Some(qs) = queues.try_lock() {
+            for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, vm)) {
+                q.take_retired_timestamps_trylock(&mut retired);
+            }
+        }
+    }
+    retired
+}
+
+/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
+/// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
+/// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
+/// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
+/// before the second pass, and must leave them to a work item if it runs in reclaim.
+fn reclaim_vms(
+    fw: &Firmware,
+    vms: &[(Arc<Vm>, Queues)],
+    requester: Option<&Arc<Vm>>,
+    target: u64,
+    release: impl FnOnce(TsDropList),
+) -> u64 {
+    let purged = free_from(vms.iter(), target, |(vm, _), want| vm.purge_advised_pages(want));
+    if purged >= target {
+        return purged;
+    }
+    release(take_retired_timestamps(fw, vms));
+    let others = vms
+        .iter()
+        .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
+    let evicted = free_from(others, target - purged, |(vm, queues), want| {
+        vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
+            queues_drained(fw, vm, queues, attached)
+        })
+    });
+    purged.saturating_add(evicted)
+}
+
 /// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
 struct IdleShrinker {
     candidates: Candidates,
     fw: Arc<Firmware>,
     ledger: Arc<gem::Ledger>,
+    /// Dropped after `shrinker_free`, so no scan can still add to it.
+    reaper: Pin<KBox<TsReaper>>,
     raw: *mut bindings::shrinker,
 }
 
@@ -276,6 +342,7 @@ impl IdleShrinker {
                 candidates,
                 fw,
                 ledger,
+                reaper: TsReaper::new()?,
                 raw: core::ptr::null_mut(),
             },
             GFP_KERNEL,
@@ -342,67 +409,22 @@ impl IdleShrinker {
         }
         // SAFETY: Shrinker core passes a valid `shrink_control`.
         let nr_to_scan = unsafe { (*sc).nr_to_scan };
-        let mut target = u64::try_from(nr_to_scan)
+        let target = u64::try_from(nr_to_scan)
             .unwrap_or(u64::MAX)
             .saturating_mul(PAGE_SIZE as u64);
         if target == 0 {
             return 0;
         }
-        // Snapshot onto the stack so direct reclaim never recurses into `GFP_KERNEL`.
-        let mut snapshot: [Option<(Arc<Vm>, Queues)>; SHRINK_SNAPSHOT_MAX] =
-            [const { None }; SHRINK_SNAPSHOT_MAX];
-        let mut snap_n = 0usize;
-        {
+        /* Walk the list in place, as `count` does. A VM is only destroyed after `UserVm::drop`
+         * has taken it off the list, so none can go away here. With references of its own, this
+         * could be left to free one, which takes locks that the allocation in reclaim may hold. */
+        let total_freed = {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            for (vm, queues) in list.iter() {
-                if snap_n >= SHRINK_SNAPSHOT_MAX {
-                    break;
-                }
-                snapshot[snap_n] = Some((vm.clone(), queues.clone()));
-                snap_n += 1;
-            }
-        }
-        let mut total_freed = 0u64;
-        /* Pass 1: purge DONTNEED objects from all VMs, including active VMs. */
-        for slot in snapshot.iter().take(snap_n) {
-            let Some((vm, _)) = slot.as_ref() else { continue };
-            let freed = vm.purge_advised_pages(target);
-            total_freed = total_freed.saturating_add(freed);
-            if freed >= target {
-                target = 0;
-                break;
-            }
-            target -= freed;
-        }
-        /* Pass 2: evict idle VMs if target is still unmet. */
-        if target > 0 {
-            for slot in snapshot.iter_mut().take(snap_n) {
-                let Some((vm, queues)) = slot.take() else { continue };
-                /* Release retired TsVmap pins on idle queues before inspecting BOs. */
-                if owner.fw.spec().is_classic() {
-                    vm.drain_classic_render_timestamps_trylock();
-                } else if owner.fw.spec().is_tier3() {
-                    owner.fw.drain_tier3_timestamps_trylock();
-                }
-                if let Some(qs) = queues.try_lock() {
-                    for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
-                        q.drain_retired_timestamps_trylock();
-                    }
-                }
-                let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
-                    queues_drained(&owner.fw, &vm, &queues, attached)
-                });
-                total_freed = total_freed.saturating_add(freed);
-                if freed >= target {
-                    target = 0;
-                    break;
-                }
-                target -= freed;
-            }
-        }
-        if target > 0 {
+            reclaim_vms(&owner.fw, &list, None, target, |retired| owner.reaper.defer(retired))
+        };
+        if total_freed < target {
             owner.fw.request_pressure_shrink();
         }
         let pages = total_freed / PAGE_SIZE as u64;
@@ -423,7 +445,7 @@ impl Drop for IdleShrinker {
     }
 }
 
-/// Snapshot references so page release never holds the registry lock.
+/// The device's VMs whose memory can be reclaimed, by the OS shrinker or before an allocation.
 pub(crate) struct IdleVms {
     candidates: Candidates,
     _shrinker: Option<KBox<IdleShrinker>>,
@@ -447,42 +469,19 @@ impl IdleVms {
         if reg.ledger.pressed() {
             reg.fw.request_pressure_shrink();
         }
-        let mut target = reg.ledger.scan_target(incoming);
+        let target = reg.ledger.scan_target(incoming);
         if target == 0 { return; }
+        /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
+         * for a shrinker scan that has the list: skipping the pass could refuse an allocation
+         * that idle memory still covers. */
         let mut snapshot = KVec::new();
         {
-            let Some(list) = self.candidates.try_lock() else { return };
+            let list = self.candidates.lock();
             for (vm, queues) in list.iter() {
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
-        /* Pass 1: purge DONTNEED objects from all VMs, including active/requester VMs. */
-        for (vm, _) in snapshot.iter() {
-            let freed = vm.purge_advised_pages(target);
-            if freed >= target { return; }
-            target -= freed;
-        }
-        /* Pass 2: evict idle non-requester VMs if target is still unmet. */
-        for (vm, queues) in snapshot {
-            if requester.is_some_and(|own| Arc::ptr_eq(own, &vm)) { continue; }
-            /* Release retired TsVmap pins on idle queues before inspecting BOs. */
-            if reg.spec.is_classic() {
-                vm.drain_classic_render_timestamps_trylock();
-            } else if reg.spec.is_tier3() {
-                reg.fw.drain_tier3_timestamps_trylock();
-            }
-            if let Some(qs) = queues.try_lock() {
-                for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, &vm)) {
-                    q.drain_retired_timestamps_trylock();
-                }
-            }
-            let freed = vm.reclaim_idle(target, gem::SHRINK_BO_BYTES, |attached| {
-                queues_drained(&reg.fw, &vm, &queues, attached)
-            });
-            if freed >= target { return; }
-            target -= freed;
-        }
-        if target > 0 {
+        if reclaim_vms(&reg.fw, &snapshot, requester, target, drop) < target {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -648,24 +647,19 @@ impl AuroraFile {
             ) | u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
             );
+            if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+                args.feat_compat |= u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
+                );
+            }
         }
         if reg.fw.compute_ti_spill_launch() {
             args.feat_compat |= u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
             );
         }
-        /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
-         * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
-         * their scratch and tables, and render packets their stages where stock takes
-         * `RENDER_RAY_QUERY`. */
-        if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
-            if crate::ring::render_ray(reg.spec) {
-                args.feat_compat |=
-                    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY);
-            }
-        }
+        args.feat_compat |=
+            crate::ring::ray_query_features(reg.spec, reg.compute_policy.is_some());
         /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
          * binds the mesh rendering buffer to task stages, its render pools built to their plans
          * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
@@ -780,17 +774,45 @@ impl AuroraFile {
         let kstart = vm.kernel_start;
         let kend = vm.kernel_end;
 
-        {
+        let mut unpublished_vm: Option<Arc<Vm>> = None;
+        let mut unpublished_user_vm: Option<UserVm> = None;
+        let push_res: Result = {
             let mut vms = inner.vms.lock();
             if vms.len() >= MAX_VMS_PER_FILE {
-                return Err(ENOSPC);
+                unpublished_vm = Some(vm);
+                Err(ENOSPC)
+            } else if vms.reserve(1, GFP_KERNEL).is_err() {
+                unpublished_vm = Some(vm);
+                Err(ENOMEM)
+            } else {
+                let pool = if reg.ledger.capacity != 0 {
+                    match reg
+                        .idle
+                        .candidates
+                        .lock()
+                        .push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)
+                    {
+                        Ok(()) => Some(reg.idle.candidates.clone()),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if reg.ledger.capacity != 0 && pool.is_none() {
+                    unpublished_vm = Some(vm);
+                    Err(ENOMEM)
+                } else if let Err(push_err) = vms.push_within_capacity(UserVm(vm, pool)) {
+                    unpublished_user_vm = Some(push_err.0);
+                    Err(ENOMEM)
+                } else {
+                    Ok(())
+                }
             }
-            let pool = if reg.ledger.capacity != 0 {
-                reg.idle.candidates.lock().push((vm.clone(), inner.queues.0.clone()), GFP_KERNEL)?;
-                Some(reg.idle.candidates.clone())
-            } else { None };
-            vms.push(UserVm(vm, pool), GFP_KERNEL)?;
-        }
+        };
+        /* Drop unpublished VM outside `inner.vms` so `UserVm::drop` never runs under lock. */
+        drop(unpublished_user_vm);
+        drop(unpublished_vm);
+        push_res?;
 
         args.vm_id = vm_id;
         args.kernel_start = kstart;
@@ -1063,9 +1085,10 @@ impl AuroraFile {
         let valid_flags = uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE
             | uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO
             | uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE;
-        if (args.flags & !valid_flags) != 0 || args.size == 0 {
+        if (args.flags & !valid_flags) != 0 {
             return Err(EINVAL);
         }
+        let _ = gem::validate_userptr_range(args.userptr, args.size)?;
         let bind_on_create =
             (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE) != 0;
         let vm_private = (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
@@ -1087,16 +1110,25 @@ impl AuroraFile {
             None
         };
 
-        reg.idle.reclaim(reg, vm_opt.as_ref(), args.size);
+        /* Charge the memory reservation before triggering idle-VM reclaim so oversized
+         * or over-limit requests cannot evict other clients before failing with ENOMEM.
+         * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
+        let (size_usize, reservation) = gem::admit_userptr_and_reclaim(
+            args.userptr,
+            args.size,
+            &reg.ledger,
+            &file.inner().mem,
+            || reg.idle.reclaim(reg, vm_opt.as_ref(), 0),
+        )?;
         let bo = gem::create_userptr_bo(
             dev,
             reg.raw_dev,
             args.userptr,
             args.size,
+            size_usize,
             args.flags,
             owner_vm_id,
-            &reg.ledger,
-            &file.inner().mem,
+            reservation,
         )?;
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
@@ -1232,7 +1264,26 @@ impl AuroraFile {
         let prog_off = q.progress_mmap_offset;
         let ring_sz = q.ring_bytes;
 
-        file.inner().queues.0.lock().push(q, GFP_KERNEL)?;
+        let mut unpublished_q: Option<Arc<Queue>> = None;
+        let push_res: Result = {
+            let inner = file.inner();
+            let mut qs = inner.queues.0.lock();
+            if qs.reserve(1, GFP_KERNEL).is_err() {
+                unpublished_q = Some(q);
+                Err(ENOMEM)
+            } else if let Err(push_err) = qs.push_within_capacity(q) {
+                unpublished_q = Some(push_err.0);
+                Err(ENOMEM)
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(q_owned) = unpublished_q {
+            /* Tear down outside `queues` lock: `Queue::drop` flushes work and waits on firmware. */
+            q_owned.destroy();
+            drop(q_owned);
+        }
+        push_res?;
 
         args.queue_id = queue_id;
         args.ring_bytes = ring_sz;
@@ -1343,5 +1394,65 @@ impl AuroraFile {
         reader.read_slice(raw_bytes)?;
 
         run(&syncs[..in_count], &syncs[in_count..])
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_reclaim)]
+mod tests {
+    use super::*;
+    use crate::fence::{StampSlot, TsDropNode};
+
+    #[test]
+    fn test_free_from_reaches_every_item() {
+        // One byte from each: no item is out of reach, and none is asked once the target is met.
+        let mut asked = 0u64;
+        let freed = free_from(0..MAX_DEVICE_VMS, 500, |i, want| {
+            assert_eq!(want, 500 - u64::from(i));
+            asked += 1;
+            1
+        });
+        assert_eq!((freed, asked), (500, 500));
+
+        // Items with nothing to give do not end the walk; an item may free more than asked.
+        let gives = [0u64, 3, 0, 9, 1];
+        assert_eq!(free_from(gives.iter(), 10, |give, _| *give), 12);
+        assert_eq!(free_from(gives.iter(), 100, |give, _| *give), 13);
+        assert_eq!(free_from(gives.iter(), 0, |_, _| 1), 0);
+    }
+
+    #[test]
+    fn test_scan_leaves_retired_timestamps_to_the_worker() {
+        let slot = Arc::pin_init(
+            StampSlot::new_with_base(0, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let retire = |n: usize| {
+            for _ in 0..n {
+                slot.defer_timestamps(TsDropNode::new(KVec::new()).unwrap());
+            }
+        };
+
+        // Taking them frees none, adds to what is there, and leaves the slot empty.
+        let mut retired = TsDropList::new();
+        retire(3);
+        slot.take_retired_timestamps(&mut retired);
+        assert_eq!(retired.len(), 3);
+        retire(2);
+        slot.take_retired_timestamps(&mut retired);
+        slot.take_retired_timestamps(&mut retired);
+        assert_eq!(retired.len(), 5);
+
+        let reaper = TsReaper::new().unwrap();
+        reaper.defer(TsDropList::new());
+        reaper.defer(retired);
+        assert_eq!(reaper.flush(), 0);
+
+        // Dropping the reaper is safe with mappings still queued.
+        let mut retired = TsDropList::new();
+        retire(1);
+        slot.take_retired_timestamps(&mut retired);
+        reaper.defer(retired);
+        drop(reaper);
     }
 }

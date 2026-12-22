@@ -89,6 +89,10 @@
 };
 
 &dcp {
+	/*
+	 * Released boot loaders turn the panel's display on only if these are set: Aura up
+	 * to v1.0.0b17 needs both, up to v1.0.0b23.1 the second one. Keep them for those.
+	 */
 	apple,j713-native-piodma;
 	apple,j713-native-scanout;
 	status = "okay";

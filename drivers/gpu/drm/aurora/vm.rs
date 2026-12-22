@@ -1698,10 +1698,11 @@ impl Vm {
             (req_kstart, req_kend)
         };
 
+        /* Scratch page + root L1 page table; `status_bo` carries its own reservation. */
         let reservation =
-            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
+            gem::MemReservation::user_pinned(ledger, (2 * PAGE_SIZE) as u64, file_mem)?;
 
-        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
+        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, ledger, file_mem)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
         let status_vmap = status_bo.owned_vmap::<PAGE_SIZE>()?;
 
@@ -4095,16 +4096,16 @@ impl Vm {
         }
     }
 
-    pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+    pub(crate) fn take_classic_render_timestamps_trylock(
+        &self,
+        into: &mut crate::fence::TsDropList,
+    ) {
         if !self.has_classic_render_ts.load(Ordering::Acquire) {
             return;
         }
-        let slot = self
-            .classic_render_pipe
-            .try_lock()
-            .and_then(|g| g.as_ref().map(|st| st.stamp_slot.clone()));
-        if let Some(slot) = slot {
-            slot.drain_retired_timestamps();
+        let Some(pipe) = self.classic_render_pipe.try_lock() else { return };
+        if let Some(st) = pipe.as_ref() {
+            st.stamp_slot.take_retired_timestamps(into);
         }
     }
 

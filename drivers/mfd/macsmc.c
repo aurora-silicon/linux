@@ -212,7 +212,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return ret;
 	}
 
-	if (smc->polled) {
+	if (smc->polled_count) {
 		bool done;
 
 		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
@@ -1029,11 +1029,17 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
 
 static int apple_smc_ap_power(struct apple_smc *smc, bool on)
 {
+	bool polled;
+
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
 		KUNIT_STATIC_STUB_REDIRECT(apple_smc_ap_power, smc, on);
 
-	return smc->polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
-			     apple_rtkit_ap_power(smc->rtk, on);
+	mutex_lock(&smc->mutex);
+	polled = smc->polled_count > 0;
+	mutex_unlock(&smc->mutex);
+
+	return polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
+			apple_rtkit_ap_power(smc->rtk, on);
 }
 
 static void apple_smc_set_ap_notified(struct apple_smc *smc, bool notified)
@@ -1047,7 +1053,10 @@ static void apple_smc_set_polled(struct apple_smc *smc, bool polled)
 {
 	guard(mutex)(&smc->mutex);
 
-	smc->polled = polled;
+	if (polled)
+		smc->polled_count++;
+	else if (!WARN_ON_ONCE(!smc->polled_count))
+		smc->polled_count--;
 }
 
 /*

@@ -10,7 +10,7 @@ from common import (block, source_defines, atc_mux_without_pm, atc_set_mode_prot
 def parking(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def function(source, name):
@@ -1977,7 +1977,7 @@ static void record_debug(const char *format, ...)
 def pipe(root):
 
     source = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def block(marker):
@@ -2402,7 +2402,7 @@ int main(int argc, char **argv)
 def unwind(root):
 
     atc = (root / 'drivers/phy/apple/atc.c').read_text()
-    dp = (root / 'drivers/phy/apple/atc-j700-dp.h').read_text()
+    dp = (root / 'drivers/phy/apple/atc-t8140-dp.h').read_text()
 
 
     def function(source, name):

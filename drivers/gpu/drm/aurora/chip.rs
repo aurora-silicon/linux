@@ -32,6 +32,10 @@ pub(crate) const MAX_QUEUE_POOL: u32 =
     } else {
         crate::fw::SKSM_COMP_GRAPH_SLOTS
     } as u32;
+/// Tier 3 (G13/G14 firmware 27.2) multiplexes all open queues over shared firmware rings
+/// rather than holding a per-queue hardware compute QID, so it is bounded by host ring memory
+/// rather than `MAX_QUEUE_POOL`.
+pub(crate) const TIER3_QUEUE_LIMIT: u32 = 256;
 pub(crate) const MAX_IN_FLIGHT: u32 = 64;
 pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
@@ -1685,6 +1689,16 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
     }
 
+    /// Device-wide queue pool size for `FileQuota` and `GET_INFO.max_queues`.
+    #[inline]
+    pub(crate) const fn queue_pool(&self) -> u32 {
+        if self.is_tier3() {
+            TIER3_QUEUE_LIMIT
+        } else {
+            MAX_QUEUE_POOL
+        }
+    }
+
     /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
     /// for the Parameter Manager to reach the kernel GPU page and block lists.
     #[inline]
@@ -1820,6 +1834,22 @@ impl ChipSpec {
             Some(board) => board.g17p_regs,
             None => false,
         }
+    }
+
+    /// Whether the GPU exposes the M5 Region C host power budget and shared power-policy
+    /// primary limiter for the host thermal governor (real M5/G18G silicon, excluding G17P
+    /// silicon running the common 26B123 graph).
+    #[inline]
+    pub(crate) const fn has_m5_thermal_governor(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
+    /// Whether the M5 shared power-policy block carries the GPU power draw word at
+    /// `M5_POLICY_GPU_POWER` (`0xad4`, multi-cluster M5 Pro/Max/Ultra only; single-cluster
+    /// common26 policy layouts omit it).
+    #[inline]
+    pub(crate) const fn has_m5_policy_gpu_power(&self) -> bool {
+        self.has_m5_thermal_governor() && !self.is_j813_forms()
     }
 
     /// Whether the GPU uses the J813 / Common 26B123 mailbox-only SKSM wire forms.
@@ -2540,6 +2570,7 @@ const fn classic_42(
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
+            | CHIP_F_ZLS_DEPTH_ONLY
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
@@ -2599,6 +2630,13 @@ const fn sksm_spec(
     aon_ptd_records: &'static [[u32; 3]],
     m5: Option<&'static M5Board>,
 ) -> ChipSpec {
+    /* The scratch model follows the register file: G17P registers under the HAL300 command layout
+     * take the Gen1 resource-list tier, and nothing else does. */
+    let g17p_regs = match m5 {
+        Some(board) => board.g17p_regs,
+        None => false,
+    };
+    assert!(matches!(rt_tier, crate::rt::Tier::Gen1Resources) == g17p_regs);
     ChipSpec {
         name,
         chip_id,
@@ -2765,7 +2803,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         2,
         0x02_9000_0000,
@@ -2788,7 +2826,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2805,7 +2843,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2821,7 +2859,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2843,8 +2881,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_PMP_GPU_PREP
             | CHIP_F_IDLE_POWER_OFF
             | CHIP_F_INC_PER_BINDING
-            | CHIP_F_SOFT_FAULTS_DEFAULT
-            | CHIP_F_ZLS_DEPTH_ONLY,
+            | CHIP_F_SOFT_FAULTS_DEFAULT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         8,
         0x03_0000_0000,
@@ -2960,7 +2997,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         200,
         TIER_HAL300,
         CmdAbi::SksmHal300,
-        crate::rt::Tier::M5,
+        crate::rt::Tier::Gen1Resources,
         CHIP_F_DUAL_ASC
             | CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES
@@ -3420,7 +3457,7 @@ impl Topology {
             vm_kernel_min_size: spec.vm_kernel_min_size,
             sparse_ro_offset: spec.sparse_ro_offset,
             /* What one process can always hold (`file::may_take`). */
-            max_queues: MAX_QUEUE_POOL / 2,
+            max_queues: spec.queue_pool() / 2,
             max_in_flight: MAX_IN_FLIGHT,
             max_mesh_workgroups: spec.max_mesh_workgroups,
             min_submit_ring_bytes: MIN_RING_BYTES,

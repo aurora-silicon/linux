@@ -74,6 +74,7 @@ struct apple_dart_domain {
 	void *dcp;
 	bool finalized;
 	struct apple_dart_atomic_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
+	unsigned char fw_mapped_ttbrs[MAX_DARTS_PER_DEVICE];
 	struct iommu_domain domain;
 };
 #define for_each_stream_map(i, base, stream_map)                               \

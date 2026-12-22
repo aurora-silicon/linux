@@ -646,6 +646,63 @@ pub(crate) fn plan_compute_uapi(
     })
 }
 
+/// Add per-USC Gen2 ray-query SCS storage to an already-planned HAL400 compute plan.
+#[inline(never)]
+pub(crate) fn add_compute_scs_to_plan(
+    plan: &mut crate::resources::ComputePlan,
+    scs_pages: u16,
+    auxiliary_pages: u32,
+    uscs: u32,
+    dir_lanes: u32,
+) -> Result {
+    if scs_pages == 0 {
+        return Ok(());
+    }
+    if uscs == 0 || uscs > UMA_MAX_USCS || dir_lanes < uscs || dir_lanes > UMA_MAX_DIR_LANES
+        || auxiliary_pages > 0x3ff || scs_pages.div_ceil(256) > 0xf
+    {
+        return Err(EINVAL);
+    }
+    let small = u64::from(scs_pages);
+    let per_core_pages = small
+        .checked_add(small.div_ceil(256))
+        .and_then(|v| v.checked_add(u64::from(auxiliary_pages.max(8))))
+        .ok_or(ENOSPC)?;
+    let scs_kib = per_core_pages.checked_mul(4).ok_or(ENOSPC)?;
+    let uscs64 = u64::from(uscs);
+    let max_chunks = (UMA_MAX_BYTES / 0x1_0000 / uscs64) * 64;
+    let chunk_demand = u64::from(plan.g18.chunk_demand)
+        .checked_add(scs_kib)
+        .ok_or(ENOSPC)?;
+    let reserved = u64::from(plan.g18.sma_units);
+    let header = u64::from(plan.g18.register_pair[1]);
+    let chunks = chunk_demand
+        .checked_add(reserved)
+        .and_then(|v| v.checked_add(header))
+        .and_then(|v| v.checked_add(3 + 63))
+        .map(|v| v & !63)
+        .ok_or(ENOSPC)?;
+    if chunks > max_chunks {
+        return Err(ENOSPC);
+    }
+    let bytes = chunks
+        .checked_mul(uscs64 * 1024)
+        .and_then(|v| v.checked_add(COMPUTE_PLAN_ALIGN_BYTES - 1))
+        .map(|v| v & !(COMPUTE_PLAN_ALIGN_BYTES - 1))
+        .ok_or(ENOSPC)?;
+    if bytes == 0 || bytes > UMA_MAX_BYTES {
+        return Err(ENOSPC);
+    }
+    let blocks = usize::try_from(bytes / (UMA_BLOCK_BYTES as u64)).map_err(|_| ENOSPC)?;
+    plan.geometry = crate::resources::PoolGeometry::g18(blocks, uscs, dir_lanes)?;
+    plan.ideal_bytes = plan.ideal_bytes.max(bytes);
+    plan.minimum_bytes = plan
+        .minimum_bytes
+        .max(per_core_pages.checked_mul(4096 * uscs64).ok_or(ENOSPC)?);
+    plan.g18.chunk_demand = u32::try_from(chunk_demand).map_err(|_| ENOSPC)?;
+    Ok(())
+}
+
 const G18_RENDER_SCRATCH_MAX_TILE_BYTES: u32 = 8192;
 
 #[derive(Clone, Copy)]

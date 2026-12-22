@@ -382,8 +382,9 @@ static int apple_gpio_irq_set_type(struct irq_data *data, unsigned int type)
 	if (irqtype == REG_GPIOx_IN_IRQ_OFF)
 		return -EINVAL;
 
-	apple_gpio_set_reg(pctl, data->hwirq, apple_gpio_mode_mask(),
-			   FIELD_PREP(REG_GPIOx_MODE, irqtype));
+	if (!irqd_irq_masked(data))
+		apple_gpio_set_reg(pctl, data->hwirq, apple_gpio_mode_mask(),
+				   FIELD_PREP(REG_GPIOx_MODE, irqtype));
 
 	if (type & IRQ_TYPE_LEVEL_MASK)
 		irq_set_handler_locked(data, handle_level_irq);
@@ -425,7 +426,8 @@ static const struct irq_chip apple_gpio_irqchip = {
 	 * the PM core never disables across system sleep, so a pin
 	 * interrupt only has to be marked as a wakeup source here.
 	 */
-	.flags			= IRQCHIP_IMMUTABLE | IRQCHIP_SKIP_SET_WAKE,
+	.flags			= IRQCHIP_IMMUTABLE | IRQCHIP_SET_TYPE_MASKED |
+				  IRQCHIP_SKIP_SET_WAKE,
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
@@ -823,3 +825,180 @@ MODULE_DESCRIPTION("Apple pinctrl/GPIO driver");
 MODULE_AUTHOR("Stan Skowronek <stan@corellium.com>");
 MODULE_AUTHOR("Joey Gouly <joey.gouly@arm.com>");
 MODULE_LICENSE("GPL v2");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/irqdomain.h>
+
+static irqreturn_t apple_gpio_test_irq_handler(int irq, void *dev_id)
+{
+	return IRQ_HANDLED;
+}
+
+static const struct regmap_config apple_gpio_test_regmap_config = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.cache_type = REGCACHE_NONE,
+	.max_register = REG_GPIO(31),
+	.use_relaxed_mmio = true,
+	.use_raw_spinlock = true,
+};
+
+static struct apple_gpio_pinctrl *apple_gpio_test_setup(struct kunit *test,
+							u32 **regs_out)
+{
+	struct device *dev;
+	struct apple_gpio_pinctrl *pctl;
+	struct gpio_irq_chip *girq;
+	u32 *regs;
+	int ret;
+
+	dev = kunit_device_register(test, "apple-gpio-irq-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(dev));
+
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	pctl = kunit_kzalloc(test, sizeof(*pctl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pctl);
+
+	pctl->dev = dev;
+	pctl->base = (__force void __iomem *)regs;
+	pctl->irq_group_base = 2;
+
+	pctl->map = devm_regmap_init_mmio(dev, pctl->base,
+					  &apple_gpio_test_regmap_config);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pctl->map));
+
+	pctl->gpio_chip.label = "apple-gpio-kunit";
+	pctl->gpio_chip.get_direction = apple_gpio_get_direction;
+	pctl->gpio_chip.direction_input = apple_gpio_direction_input;
+	pctl->gpio_chip.direction_output = apple_gpio_direction_output;
+	pctl->gpio_chip.get = apple_gpio_get;
+	pctl->gpio_chip.set = apple_gpio_set;
+	pctl->gpio_chip.base = -1;
+	pctl->gpio_chip.ngpio = 32;
+	pctl->gpio_chip.parent = dev;
+
+	girq = &pctl->gpio_chip.irq;
+	gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
+	girq->default_type = IRQ_TYPE_NONE;
+	girq->handler = handle_level_irq;
+
+	ret = devm_gpiochip_add_data(dev, &pctl->gpio_chip, pctl);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	*regs_out = regs;
+	return pctl;
+}
+
+static u32 apple_gpio_test_mode(const u32 *regs, unsigned int pin)
+{
+	return FIELD_GET(REG_GPIOx_MODE, regs[pin]);
+}
+
+static u32 apple_gpio_test_grp(const u32 *regs, unsigned int pin)
+{
+	return FIELD_GET(REG_GPIOx_GRP, regs[pin]);
+}
+
+static void apple_gpio_irq_no_autoen_stays_masked_test(struct kunit *test)
+{
+	const unsigned int pin = 5;
+	struct apple_gpio_pinctrl *pctl;
+	u32 *regs;
+	int irq, ret;
+
+	pctl = apple_gpio_test_setup(test, &regs);
+	regs[pin] = FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF) |
+		    REG_GPIOx_INPUT_ENABLE;
+
+	irq = irq_create_mapping(pctl->gpio_chip.irq.domain, pin);
+	KUNIT_ASSERT_GT(test, irq, 0);
+
+	/* IRQF_NO_AUTOEN must not arm the pin IRQ in hardware before enable_irq(). */
+	ret = request_irq(irq, apple_gpio_test_irq_handler,
+			  IRQF_NO_AUTOEN | IRQF_TRIGGER_LOW,
+			  "apple-gpio-noautoen", NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_OFF);
+	KUNIT_EXPECT_EQ(test, regs[REG_IRQ(pctl->irq_group_base, pin) / 4], 0U);
+
+	/* enable_irq() runs startup -> unmask, programming group, mode and level ack. */
+	enable_irq(irq);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_grp(regs, pin),
+			(u32)pctl->irq_group_base);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_LO);
+	KUNIT_EXPECT_EQ(test, regs[REG_IRQ(pctl->irq_group_base, pin) / 4],
+			BIT(pin));
+
+	free_irq(irq, NULL);
+}
+
+static void apple_gpio_irq_set_type_masked_and_active_test(struct kunit *test)
+{
+	const unsigned int pin = 7;
+	struct apple_gpio_pinctrl *pctl;
+	u32 *regs;
+	int irq, ret;
+
+	pctl = apple_gpio_test_setup(test, &regs);
+	regs[pin] = FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF) |
+		    REG_GPIOx_INPUT_ENABLE;
+
+	irq = irq_create_mapping(pctl->gpio_chip.irq.domain, pin);
+	KUNIT_ASSERT_GT(test, irq, 0);
+
+	ret = request_irq(irq, apple_gpio_test_irq_handler,
+			  IRQF_TRIGGER_FALLING, "apple-gpio-type", NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_DN);
+
+	/* Changing trigger type on a disabled IRQ must leave hardware masked. */
+	disable_irq(irq);
+	ret = irq_set_irq_type(irq, IRQ_TYPE_EDGE_RISING);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_OFF);
+
+	/* Re-enabling programs the new trigger type into hardware. */
+	enable_irq(irq);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_UP);
+
+	/* Switching an active IRQ to level must mask/unmask and ack the level latch. */
+	regs[REG_IRQ(pctl->irq_group_base, pin) / 4] = 0;
+	ret = irq_set_irq_type(irq, IRQ_TYPE_LEVEL_HIGH);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_HI);
+	KUNIT_EXPECT_EQ(test, regs[REG_IRQ(pctl->irq_group_base, pin) / 4],
+			BIT(pin));
+
+	/* An invalid trigger type must fail and leave the active mode restored. */
+	ret = irq_set_irq_type(irq, IRQ_TYPE_NONE);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_gpio_test_mode(regs, pin),
+			(u32)REG_GPIOx_IN_IRQ_HI);
+
+	free_irq(irq, NULL);
+}
+
+static struct kunit_case apple_gpio_irq_test_cases[] = {
+	KUNIT_CASE(apple_gpio_irq_no_autoen_stays_masked_test),
+	KUNIT_CASE(apple_gpio_irq_set_type_masked_and_active_test),
+	{}
+};
+
+static struct kunit_suite apple_gpio_irq_test_suite = {
+	.name = "pinctrl-apple-gpio",
+	.test_cases = apple_gpio_irq_test_cases,
+};
+
+kunit_test_suite(apple_gpio_irq_test_suite);
+#endif

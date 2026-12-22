@@ -149,6 +149,10 @@ struct drm_plane_funcs { bool (*format_mod_supported)(struct drm_plane *,u32,u64
 struct drm_plane { int type; struct { u32 id; } base;struct drm_plane_state *state;u32 *format_types;unsigned int format_count;u64 *modifiers;unsigned int modifier_count;const struct drm_plane_funcs *funcs; };
 struct drm_atomic_commit { struct { void *dev; } *dev; };
 '''
+    if 'struct apple_plane_layout {' in plane_header:
+        prefix += block(plane_header, 'struct apple_plane_layout {') + ';\n'
+    if has_scaling and 'struct dcp_scale_viewport' in plane_header:
+        prefix += block(scale_header, 'struct dcp_scale_viewport {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane_state {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane {') + ';\n'
     # Older drivers made the capture indicator a plane of its own.
@@ -159,7 +163,7 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_MODE_ROTATE_0 1
 struct platform_device { int unused; };
-struct apple_dcp { bool external_h17p; };
+struct apple_dcp { bool external_h17p; struct { bool single_full_frame; } hw; };
 struct apple_crtc { struct platform_device *dcp; };
 static struct platform_device host_dcp_pdev;
 static struct apple_dcp host_dcp_inst;
@@ -245,8 +249,9 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
     prototype = dma_header[dma_header.index('struct drm_gem_dma_object *drm_fb_dma_get_gem_obj('):].split(';', 1)[0]
     prefix += prototype + ' { return (void *)fb->obj[plane]; }\n'
     prefix += block(plane_core, 'bool drm_plane_has_format(') + '\n'
-    if 'struct apple_plane_layout {' in plane:
-        prefix += block(plane, 'struct apple_plane_layout {') + ';\n'
+    if 'struct apple_plane_layout {' in plane or 'struct apple_plane_layout {' in plane_header:
+        if 'struct apple_plane_layout {' in plane:
+            prefix += block(plane, 'struct apple_plane_layout {') + ';\n'
         prefix += '#define HAS_MOD_CALLBACK 1\n'
         # Helpers that older revisions lack are taken when present, in
         # source order, so --ref can still build a baseline.
@@ -276,7 +281,11 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
         # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
         prefix += '#define IND_INSET 12\n'
-        prefix += scale_header + '\n'
+        if 'struct dcp_scale_viewport' in plane_header:
+            prefix += scale_header.replace(
+                block(scale_header, 'struct dcp_scale_viewport {') + ';', '', 1) + '\n'
+        else:
+            prefix += scale_header + '\n'
         prefix += r'''
 static const struct drm_display_mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) {
  return cs->adjusted_mode.hdisplay ? &cs->adjusted_mode : &cs->mode;
@@ -312,12 +321,14 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
                  'static enum dcp_colorspace get_colorspace('):
         prefix += block(plane, name) + '\n'
     # Planes and the kernel's indicator surface share the surface description.
+    if 'static void apple_surface_describe_layout(' in plane:
+        prefix += block(plane, 'static void apple_surface_describe_layout(') + '\n'
     if 'int apple_surface_describe(' in plane:
         prefix += block(plane, 'int apple_surface_describe(') + '\n'
     if 'apple_plane_scanout_fb(' in plane:
         prefix += 'static struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state) { return state->fb; }\n'
     if 'apple_cursor_update_rects(' in plane:
-        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_display_mode *mode) { (void)as; (void)mode; return true; }\n'
+        prefix += 'static bool apple_cursor_update_rects(struct apple_plane_state *as, const struct drm_crtc_state *crtc_state) { (void)as; (void)crtc_state; return true; }\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
     # A historical --ref must reproduce a layout failure on its own.
     if ref and 'dcp_is_external_h17p(target)' not in plane:
@@ -525,6 +536,14 @@ int main(int argc,char **argv) {
   assert(check()==0 && !last_can_position);
   plane.type=0; /* non-primary */
   assert(check()==0 && last_can_position);
+  /* Firmware 27 on the same pipe: marked by the hardware data instead. */
+  host_dcp_inst.external_h17p=false;
+  host_dcp_inst.hw.single_full_frame=true;
+  plane.type=DRM_PLANE_TYPE_PRIMARY;
+  assert(check()==0 && !last_can_position);
+  state.base.src=(struct drm_rect){0,0,2477<<16,1394<<16};
+  assert(check()==-ERANGE);
+  assert(last_min_scale==DRM_PLANE_NO_SCALING && last_max_scale==DRM_PLANE_NO_SCALING);
   puts("PASS H17P external scale bounds and primary positioning policy");
 #endif
   return 0;
@@ -724,7 +743,8 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
-    'h17p-external-scale-allowed': ('if (target && dcp_is_external_h17p(target))', 'if (false)'),
+    'h17p-external-scale-allowed': ('if (target && (dcp_is_external_h17p(target) || target->hw.single_full_frame))', 'if (false)'),
+    'single-full-frame-ignored': (' || target->hw.single_full_frame', ''),
     'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),
     'inverted-scale-bounds': ('scaled ? 1 : FRAC_16_16(1, 4),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(2, 1),',
                               'scaled ? 1 : FRAC_16_16(1, 2),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(4, 1),'),

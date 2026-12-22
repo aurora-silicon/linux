@@ -563,6 +563,18 @@ ASAHI_TESTS = {
                                    'allow-igpu-flr-policy', 'allow-vf-flr-policy',
                                    'drop-bios-flr-disable',
                                    'flr-registered-after-ggtt'), out()),
+    'xe-dgfx-deep-resume-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-state-saved-guard',
+                                   'drop-rpm-state-saved-guard',
+                                   'skip-log-memset',
+                                   'skip-log-stats-reset',
+                                   'drop-gt-resume-log-reset',
+                                   'swap-mcr-pat-order', 'mocs-after-guc-load',
+                                   'drop-pm-lmem-wait', 'drop-pm-ggtt-clear',
+                                   'drop-pm-pre-gt-inval', 'drop-pm-ggtt-inval',
+                                   'drop-rpm-lmem-wait', 'drop-rpm-ggtt-clear',
+                                   'drop-rpm-pre-gt-inval',
+                                   'drop-rpm-ggtt-inval'), out()),
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-progress-tests.py': [([], PASS)],
     'legacy-probe-compat-tests.py': [([], PASS)]
@@ -620,6 +632,10 @@ ASAHI_TESTS = {
                                    'guc-hwconfig-smem-instead-of-vram',
                                    'drop-vf-smem-guard-hwconfig',
                                    'drop-guc-upload-wmb'), out()),
+    'xe-ggtt-tlb-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-ggtt-engine-inval',
+                                   'engine-inval-guc-only',
+                                   'drop-submission-guard'), out()),
     'queue-priority-tests.py': [([], PASS)],
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
@@ -650,6 +666,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-alpha-floor', 'drop-contrast-check', 'drop-size-floor',
                                    'drop-bounds-check', 'drop-sprite-ctm-check'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
+    'aop-voicetrigger-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
                              (['--old-ref', '24dc422773c9beb9e99ee9e1ab713e9d6abb1e7b'], PASS)]
@@ -1681,7 +1698,8 @@ ASAHI_TESTS = {
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
                                    'abbey-limit', 'sera-limit', 'set-no-round', 'set-negative',
-                                   'init-sentinel', 'init-wall-sentinel'), out()),
+                                   'init-sentinel', 'init-wall-sentinel',
+                                   'due-without-smc'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],
@@ -2470,6 +2488,13 @@ APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
 
+# The runs that take 25 s or more on the 16-thread CI runner, slowest first. They start first: a slow run that starts
+# late keeps one job going after all the others are done. A name that no longer exists changes nothing.
+SLOWEST = ['apple-dcp', 'atc-usb3-tests --mutations', 'pciec-policy-tests', 'g15-pb-growth-tests --mutations',
+           'tb-dp-relink-hold-tests', 'qspi-nvram-tests', 'apple-dcp-plane-layout', 't6030-pmp-graph-tests --mutations',
+           'asahi-m4', 't6030-pmp-supplier-tests --mutations', 't8132-v27-connect-tests', 'tb-cio-sleep-tests']
+
+
 def registered(found, known, where):
     missing = sorted(found - known)
     gone = sorted(name for name in known if not (where / name).is_file())
@@ -2493,7 +2518,6 @@ def jobs(work, conf, dtc):
     if not ok:
         sys.exit(2)
     result = []
-    # The suites take longest, so start them first.
     for name, cwd, cmd, *expect in SUITES:
         d = work / name
         # Only ASan catches an unbounded legacy reply copy, so keep it on.
@@ -2521,7 +2545,7 @@ def jobs(work, conf, dtc):
     for name in ASAHI_SHELL:
         d = work / name
         result.append((name.removesuffix('.sh'), ['sh', str(ASAHI / name), str(d / 'out')], ROOT, PASS, d, {}))
-    return result
+    return sorted(result, key=lambda job: SLOWEST.index(job[0]) if job[0] in SLOWEST else len(SLOWEST))
 
 
 def kill_group(p):

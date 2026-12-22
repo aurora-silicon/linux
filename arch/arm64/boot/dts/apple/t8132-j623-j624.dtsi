@@ -9,6 +9,8 @@
 #include <dt-bindings/phy/phy.h>
 
 #include "t8132-desktop.dtsi"
+#include "t8132-dp855.dtsi"
+#include "t8132-managed-radio.dtsi"
 #include "t8132-j713-usb4.dtsi"
 #include "t8132-isp.dtsi"
 
@@ -50,6 +52,7 @@
 };
 
 &framebuffer0 {
+	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 	panel = <&fb_panel>;
 };
 

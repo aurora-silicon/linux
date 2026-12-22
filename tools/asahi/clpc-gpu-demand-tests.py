@@ -457,6 +457,7 @@ struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 struct apple_clpc_cluster {
  unsigned long cpus[1];
+ u32 capacity_dmips;
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
  unsigned int max_khz;
@@ -528,6 +529,7 @@ struct apple_clpc {
  u64 *idle, *wall;
  u8 cpu_top[APPLE_CLPC_RAILS];
  bool cpu_top_set;
+ u32 max_capacity_dmips;
 };
 static unsigned long jiffies;
 static u64 ktime_get_mono_fast_ns(void) { return jiffies * 1000000ull; }

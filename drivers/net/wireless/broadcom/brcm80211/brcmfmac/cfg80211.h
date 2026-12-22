@@ -167,6 +167,9 @@ enum brcmf_mgmt_tx_status {
  * @sec: security information.
  * @key: key information
  * @is_okc: OKC is used for current connection.
+ * @link_bssid: BSS of the last link-up event.
+ * @link_keyed: the firmware finished the handshake with @link_bssid.
+ * @roam_unkeyed: the firmware roamed to @bssid, its handshake is not done yet.
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
@@ -176,6 +179,9 @@ struct brcmf_cfg80211_profile {
 	u16 use_fwauth;
 	bool is_ft;
 	bool is_okc;
+	u8 link_bssid[ETH_ALEN];
+	bool link_keyed;
+	bool roam_unkeyed;
 };
 
 /**
@@ -530,14 +536,14 @@ struct brcmf_tlv {
 	u8 data[];
 };
 
-static inline enum nl80211_band fwil_band_to_nl80211(u16 band)
+static inline enum nl80211_band chspec_band_to_nl80211(u16 band)
 {
 	switch (band) {
-	case WLC_BAND_2G:
+	case WL_CHANSPEC_BAND_2G:
 		return NL80211_BAND_2GHZ;
-	case WLC_BAND_5G:
+	case WL_CHANSPEC_BAND_5G:
 		return NL80211_BAND_5GHZ;
-	case WLC_BAND_6G:
+	case WL_CHANSPEC_BAND_6G:
 		return NL80211_BAND_6GHZ;
 	default:
 		WARN_ON(1);

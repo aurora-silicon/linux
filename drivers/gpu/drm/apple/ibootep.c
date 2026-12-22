@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2023 */
 
+#include <kunit/static_stub.h>
 #include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/slab.h>
@@ -361,7 +362,7 @@ static struct iboot_query *iboot_find_query(struct apple_dcp *dcp)
 	struct apple_dcp_afkep *ep = READ_ONCE(dcp->ibootep);
 	u32 i;
 
-	if ((!dcp->external && !dcp_is_iboot(dcp)) || !ep)
+	if ((!dcp->external && !dcp_is_iboot(dcp)) || IS_ERR_OR_NULL(ep))
 		return ERR_PTR(-ENODEV);
 	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
 		struct iboot_query *query = smp_load_acquire(&ep->services[i].cookie);
@@ -389,7 +390,10 @@ int ibootep_query_modes(struct apple_dcp *dcp)
 	if (atomic_cmpxchg(&query->busy, 0, 1))
 		return -EBUSY;
 	/* AFK replies run on ep->wq; waiting on that same queue deadlocks. */
-	queue_work(system_dfl_wq, &query->work);
+	if (!queue_work(system_dfl_wq, &query->work)) {
+		atomic_set_release(&query->busy, 0);
+		return -ENODEV;
+	}
 	return 0;
 }
 
@@ -560,12 +564,36 @@ static DEVICE_ATTR_WO(dcpext_modes_query);
 static struct attribute *iboot_query_attrs[] = { &dev_attr_dcpext_modes_query.attr, NULL };
 static const struct attribute_group iboot_query_group = { .attrs = iboot_query_attrs };
 
+static void iboot_query_stop(struct iboot_query *query)
+{
+	WRITE_ONCE(query->stopping, true);
+	if (query->service) {
+		/* Pairs with disp_service_init()'s smp_store_release(). */
+		if (smp_load_acquire(&query->service->cookie) == query) {
+			/* Pairs with iboot_find_query()'s smp_load_acquire(). */
+			smp_store_release(&query->service->cookie, NULL);
+		}
+	}
+	disable_work_sync(&query->work);
+}
+
 static void iboot_query_cancel(void *data)
 {
-	struct iboot_query *query = data;
+	iboot_query_stop(data);
+}
 
-	WRITE_ONCE(query->stopping, true);
-	cancel_work_sync(&query->work);
+static void ibootep_quiesce(struct apple_dcp_afkep *ep)
+{
+	u32 i;
+
+	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
+		struct iboot_query *query;
+
+		/* Pairs with disp_service_init()'s smp_store_release(). */
+		query = smp_load_acquire(&ep->services[i].cookie);
+		if (query)
+			iboot_query_stop(query);
+	}
 }
 
 static void disp_service_init(struct apple_epic_service *service, const char *name,
@@ -637,24 +665,52 @@ ibootep_select_ops(const struct apple_dcp *dcp)
 	return ibootep_ops;
 }
 
+static struct apple_dcp_afkep *
+ibootep_afk_init(struct apple_dcp *dcp, u32 endpoint,
+		 const struct apple_epic_service_ops *ops)
+{
+	KUNIT_STATIC_STUB_REDIRECT(ibootep_afk_init, dcp, endpoint, ops);
+	return afk_init(dcp, endpoint, ops);
+}
+
+static int ibootep_afk_start(struct apple_dcp_afkep *ep)
+{
+	KUNIT_STATIC_STUB_REDIRECT(ibootep_afk_start, ep);
+	return afk_start(ep);
+}
+
+static void ibootep_afk_quiesce(struct apple_dcp_afkep *ep)
+{
+	KUNIT_STATIC_STUB_REDIRECT(ibootep_afk_quiesce, ep);
+	afk_quiesce(ep);
+}
+
 int ibootep_init(struct apple_dcp *dcp)
 {
+	struct apple_dcp_afkep *ep;
 	int ret;
 
 	/* The T6030 external start path may race a second start. */
-	if (dcp->ibootep && dcp->fw_compat == DCP_FIRMWARE_V_14_7)
+	if (READ_ONCE(dcp->ibootep) && dcp->fw_compat == DCP_FIRMWARE_V_14_7)
 		return -EBUSY;
-	dcp->ibootep = afk_init(dcp, DISP0_ENDPOINT, ibootep_select_ops(dcp));
-	if (IS_ERR(dcp->ibootep)) {
-		ret = PTR_ERR(dcp->ibootep);
-		dcp->ibootep = NULL;
+	ep = ibootep_afk_init(dcp, DISP0_ENDPOINT, ibootep_select_ops(dcp));
+	if (IS_ERR(ep))
+		return PTR_ERR(ep);
+	ep->quiesce = ibootep_quiesce;
+	/* Publish before afk_start() so early RTKit replies reach the endpoint. */
+	WRITE_ONCE(dcp->ibootep, ep);
+
+	ret = ibootep_afk_start(ep);
+	if (ret) {
+		WRITE_ONCE(dcp->ibootep, NULL);
+		ibootep_afk_quiesce(ep);
 		return ret;
 	}
-
-	return afk_start(dcp->ibootep);
+	return 0;
 }
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static bool ibootep_ops_has(const struct apple_epic_service_ops *ops,
@@ -702,8 +758,217 @@ static void ibootep_select_ops_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "dispext-service"));
 }
 
+struct ibootep_test_ctx {
+	struct apple_dcp_afkep *ep;
+	struct apple_dcp_afkep *quiesced_ep;
+	bool saw_published_before_start;
+	bool saw_quiesce_cb_before_start;
+	bool saw_cleared_before_quiesce;
+	int start_ret;
+	unsigned int quiesce_calls;
+};
+
+static struct ibootep_test_ctx *ibootep_test_cur;
+
+static struct apple_dcp_afkep *
+ibootep_test_afk_init_stub(struct apple_dcp *dcp, u32 endpoint,
+			   const struct apple_epic_service_ops *ops)
+{
+	return ibootep_test_cur->ep;
+}
+
+static int ibootep_test_afk_start_stub(struct apple_dcp_afkep *ep)
+{
+	struct ibootep_test_ctx *ctx = ibootep_test_cur;
+
+	ctx->saw_published_before_start = READ_ONCE(ep->dcp->ibootep) == ep;
+	ctx->saw_quiesce_cb_before_start = !!ep->quiesce;
+	return ctx->start_ret;
+}
+
+static void ibootep_test_afk_quiesce_stub(struct apple_dcp_afkep *ep)
+{
+	struct ibootep_test_ctx *ctx = ibootep_test_cur;
+
+	ctx->quiesce_calls++;
+	ctx->quiesced_ep = ep;
+	ctx->saw_cleared_before_quiesce = !READ_ONCE(ep->dcp->ibootep);
+}
+
+/*
+ * Failing afk_start() in ibootep_init() must clear dcp->ibootep before
+ * quiescing the endpoint so no half-started endpoint remains published.
+ */
+static void ibootep_init_start_failure_quiesces_and_clears_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct ibootep_test_ctx ctx = {
+		.ep = ep,
+		.start_ret = -ETIMEDOUT,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	ep->dcp = dcp;
+	afk_ep_init_state(ep);
+
+	ibootep_test_cur = &ctx;
+	kunit_activate_static_stub(test, ibootep_afk_init,
+				   ibootep_test_afk_init_stub);
+	kunit_activate_static_stub(test, ibootep_afk_start,
+				   ibootep_test_afk_start_stub);
+	kunit_activate_static_stub(test, ibootep_afk_quiesce,
+				   ibootep_test_afk_quiesce_stub);
+
+	KUNIT_EXPECT_EQ(test, ibootep_init(dcp), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, ctx.saw_published_before_start);
+	KUNIT_EXPECT_TRUE(test, ctx.saw_quiesce_cb_before_start);
+	KUNIT_EXPECT_EQ(test, ctx.quiesce_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.quiesced_ep, ep);
+	KUNIT_EXPECT_TRUE(test, ctx.saw_cleared_before_quiesce);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(dcp->ibootep));
+
+	ibootep_test_cur = NULL;
+}
+
+struct ibootep_work_probe {
+	struct iboot_query query;
+	atomic_t runs;
+};
+
+static void ibootep_test_noop_work(struct work_struct *work)
+{
+	struct iboot_query *query = container_of(work, struct iboot_query, work);
+	struct ibootep_work_probe *probe =
+		container_of(query, struct ibootep_work_probe, query);
+
+	atomic_inc(&probe->runs);
+	atomic_set_release(&query->busy, 0);
+}
+
+/*
+ * afk_quiesce(dcp->ibootep) must invoke the endpoint quiesce callback to clear
+ * service->cookie, mark query->stopping, and disable query->work against any
+ * racing queue_work().
+ */
+static void ibootep_quiesce_stops_query_and_prevents_rearm_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct ibootep_work_probe *probe =
+		kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	struct ibootep_test_ctx ctx = {
+		.ep = ep,
+		.start_ret = 0,
+	};
+	bool queued;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+
+	dcp->external = true;
+	ep->dcp = dcp;
+	afk_ep_init_state(ep);
+
+	ibootep_test_cur = &ctx;
+	kunit_activate_static_stub(test, ibootep_afk_init,
+				   ibootep_test_afk_init_stub);
+	kunit_activate_static_stub(test, ibootep_afk_start,
+				   ibootep_test_afk_start_stub);
+	KUNIT_ASSERT_EQ(test, ibootep_init(dcp), 0);
+	ibootep_test_cur = NULL;
+
+	ep->services[0].ep = ep;
+	ep->services[0].enabled = true;
+	probe->query.service = &ep->services[0];
+	atomic_set(&probe->query.busy, 0);
+	atomic_set(&probe->runs, 0);
+	INIT_WORK(&probe->query.work, ibootep_test_noop_work);
+	/* Publish for iboot_find_query()'s smp_load_acquire(). */
+	smp_store_release(&ep->services[0].cookie, &probe->query);
+
+	KUNIT_ASSERT_TRUE(test, ibootep_is_ready(dcp));
+
+	afk_quiesce(ep);
+
+	/* Pairs with iboot_query_stop()'s smp_store_release(). */
+	KUNIT_EXPECT_NULL(test, smp_load_acquire(&ep->services[0].cookie));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(probe->query.stopping));
+	KUNIT_EXPECT_FALSE(test, ibootep_is_ready(dcp));
+
+	queued = queue_work(system_dfl_wq, &probe->query.work);
+	KUNIT_EXPECT_FALSE(test, queued);
+	if (queued)
+		flush_work(&probe->query.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->runs), 0);
+}
+
+/*
+ * iboot_query_cancel() must clear service->cookie and permanently disable
+ * query->work; a racing ibootep_query_modes() whose queue_work() is rejected
+ * must reset query->busy and return -ENODEV.
+ */
+static void ibootep_query_cancel_disables_work_and_resets_busy_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct ibootep_work_probe *probe =
+		kunit_kzalloc(test, sizeof(*probe), GFP_KERNEL);
+	bool queued;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, probe);
+
+	dcp->external = true;
+	ep->dcp = dcp;
+	afk_ep_init_state(ep);
+	WRITE_ONCE(dcp->ibootep, ep);
+	ep->services[0].ep = ep;
+	ep->services[0].enabled = true;
+
+	probe->query.service = &ep->services[0];
+	atomic_set(&probe->query.busy, 0);
+	atomic_set(&probe->runs, 0);
+	INIT_WORK(&probe->query.work, ibootep_test_noop_work);
+	/* Publish for iboot_find_query()'s smp_load_acquire(). */
+	smp_store_release(&ep->services[0].cookie, &probe->query);
+
+	iboot_query_cancel(&probe->query);
+
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(probe->query.stopping));
+	/* Pairs with iboot_query_stop()'s smp_store_release(). */
+	KUNIT_EXPECT_NULL(test, smp_load_acquire(&ep->services[0].cookie));
+
+	queued = queue_work(system_dfl_wq, &probe->query.work);
+	KUNIT_EXPECT_FALSE(test, queued);
+	if (queued)
+		flush_work(&probe->query.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->runs), 0);
+
+	/*
+	 * Simulate ibootep_query_modes() racing after iboot_find_query()
+	 * succeeded while query->work is already disabled.
+	 */
+	WRITE_ONCE(probe->query.stopping, false);
+	/* Re-publish for iboot_find_query()'s smp_load_acquire(). */
+	smp_store_release(&ep->services[0].cookie, &probe->query);
+	ret = ibootep_query_modes(dcp);
+	if (!ret)
+		flush_work(&probe->query.work);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->query.busy), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&probe->runs), 0);
+}
+
 static struct kunit_case ibootep_test_cases[] = {
 	KUNIT_CASE(ibootep_select_ops_test),
+	KUNIT_CASE(ibootep_init_start_failure_quiesces_and_clears_test),
+	KUNIT_CASE(ibootep_quiesce_stops_query_and_prevents_rearm_test),
+	KUNIT_CASE(ibootep_query_cancel_disables_work_and_resets_busy_test),
 	{}
 };
 

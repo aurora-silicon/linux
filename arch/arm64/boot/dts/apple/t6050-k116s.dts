@@ -143,7 +143,30 @@
 	apple,pmp-voter = <0>;
 };
 
-#include "t6050-k116s-pmp-tunables.dtsi"
+#include "t6050-pro-pmp-tunables.dtsi"
+
+/* This board's own PMP properties, from the K116sAP 27.2 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 58 02 00 00 80 02 00 00 94 02 00 00
+		c6 02 00 00 d0 02 00 00 ee 02 00 00 07 03 00 00
+		25 03 00 00 4d 03 00 00 66 03 00 00 93 03 00 00
+		d9 03 00 00 01 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 60 05 00 03 00 00 00
+		00 60 55 84 02 00 00 00 00 60 05 01 00 00 00 00
+		00 60 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 c0 d2 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 20 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		37 46 38 41 43 45 44 35 2d 33 36 39 32 2d 33 33
+		32 38 2d 39 31 33 32 2d 44 31 30 41 32 41 45 46
+		35 36 41 33 00
+	];
+};
 
 #include "t6050-jack.dtsi"
 
@@ -236,17 +259,20 @@
 
 /*
  * The USB-C ports ATC1 and ATC2, the USB4 routers and the HDMI port (ATC3 on dcpext0), as on
- * the other K boards. Included after t6050-k114-k116-display.dtsi so its cleanup of
- * t6050-die0.dtsi's static Type-C route runs before t6050-atc3-hdmi.dtsi attaches the fixed
- * HDMI PHY and crossbar to dcpext0.
+ * the other K boards.
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
 
 /*
- * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
- * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ * The left ports' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0 and atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.
  */
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
 &atc1_phy {
 	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
 	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;

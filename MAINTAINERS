@@ -2227,7 +2227,7 @@ F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
-F:	drivers/phy/apple/atc-j700-dp.h
+F:	drivers/phy/apple/atc-t8140-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
 F:	drivers/soc/apple/aop_voicetrigger*
@@ -2243,6 +2243,7 @@ F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	tools/asahi/aop-voicetrigger-tests.py
 F:	tools/asahi/hibernate-layout-tests.py
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
@@ -2923,6 +2924,7 @@ F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
 F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/apple_dart_clients_test.dtso
+F:	drivers/iommu/apple_dart_crash_display_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc*.c
