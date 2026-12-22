@@ -1,33 +1,42 @@
-name: B4 arch kernels
+name: B4 arch fuzz
 on:
   push:
     branches: ['b4-adversary/arch-sanitize']
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    name: ${{ matrix.k }}
+  fuzz:
+    name: fuzz ${{ matrix.k }}
     runs-on: do-aurora-x64-16x32
-    timeout-minutes: 90
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix: {k: [arch-kasan, arch-fast]}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false, fetch-depth: 1}
+      - uses: actions/download-artifact@v4
+        with: {name: "kernel-${{ matrix.k }}", path: out, run-id: 51051050579, github-token: "${{ github.token }}"}
       - name: Dependencies
         run: |
           bash scripts/ci/apple-apt-update.sh
-          sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libelf-dev libssl-dev flex bison bc pkg-config make perl zstd
-      - name: Build
-        shell: bash
+          sudo apt-get install -y -o Acquire::Retries=3 qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio e2fsprogs util-linux
+      - name: Guest program
         run: |
-          set -o pipefail
-          mkdir -p out; cp .github/b4/${{ matrix.k }}.config .config
-          make LLVM=1 ARCH=arm64 olddefconfig; cp .config out/config
-          make -j"$(nproc)" LLVM=1 ARCH=arm64 Image vmlinux > out/build.log 2>&1 || { grep -n 'error\|Error' out/build.log | head -40; tail -40 out/build.log; exit 1; }
-          cp arch/arm64/boot/Image System.map out/
-          zstd -q -T0 -6 vmlinux -o out/vmlinux.zst; ls -la out
+          mkdir -p root/dev logs; aarch64-linux-gnu-gcc -O1 -g -static -pthread -w -o root/init .github/b4/u4kfuzz.c
+          sudo mknod root/dev/console c 5 1; (cd root && find . | sudo cpio -o -H newc -R 0:0) | gzip > initrd.gz; ls -la initrd.gz out
+      - name: Fuzz
+        run: |
+          v() { bash .github/b4/fuzz-vm.sh out/Image initrd.gz logs "$@" & }
+          m=$(cat .github/b4/minutes)
+          v a76-model cortex-a76 $m 100 "u.model=1 u.nw=6"
+          v a76-mix cortex-a76 $m 200 "u.nw=6"
+          v max-chaos max,pauth-impdef=on $m 300 "u.model=0 u.nw=5"
+          v a76-chaos-thp cortex-a76 $m 400 "u.model=0 u.nw=5 u.thp=1"
+          wait; cat logs/_vm
+          for f in logs/*.log; do echo "$f $(grep -c '' $f) lines, end: $(grep -c FUZZ-COMPLETE $f)"; done
+          mv out/System.map logs/
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "kernel-${{ matrix.k }}", path: out, retention-days: 7}
+        with: {name: "fuzz-${{ matrix.k }}", path: logs, retention-days: 1}
