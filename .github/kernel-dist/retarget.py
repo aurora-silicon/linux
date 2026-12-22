@@ -79,6 +79,8 @@ def retarget(root, archive, commit, release, source=None):
         with tarfile.open(archive) as stream:
             data = stream.extractfile(f'kernel-dist-{release}/config').read()
         if config.read_bytes() != data:
+            provenance = root / 'kernel/provenance.json'
+            provenance.write_text(provenance.read_text().replace(digest(config), hashlib.sha256(data).hexdigest()))
             config.write_bytes(data)
             changed.append('kernel/config')
 
