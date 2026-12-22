@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by centauri_pci.c to exercise the recovery/PM notifier state machine. */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static struct centauri *centauri_test_alloc(struct kunit *test)
@@ -13,6 +14,108 @@ static struct centauri *centauri_test_alloc(struct kunit *test)
 	INIT_DELAYED_WORK(&c->boot_work, centauri_boot_worker);
 	c->warm_reset = true;
 	return c;
+}
+
+static const struct centauri_soc centauri_test_soc = { .chip_id = 0x8142 };
+static const struct centauri_board centauri_test_board = {
+	.firmware = "old-ftab.bin", .board_word = 0x00248142,
+};
+
+static struct device *centauri_test_node(struct kunit *test, const struct property_entry *props)
+{
+	struct device *dev = kunit_device_register(test, "centauri-node");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(dev, props, NULL), 0);
+	return dev;
+}
+
+/* The ROM is told what the device tree says, or nothing: never a guess from a wrong value. */
+static void centauri_board_word_test(struct kunit *test)
+{
+	static const struct {
+		u32 value, listed, unlisted;
+	} cases[] = {
+		{ 0x00248142, 0x00248142, 0x00248142 },
+		{ 0x00268142, 0, 0x00268142 },	/* another board of this SoC */
+		{ 0x00248152, 0, 0 },		/* another SoC */
+		{ 0, 0, 0 },
+	};
+	const struct centauri_board *board = &centauri_test_board;
+	const struct centauri_soc *soc = &centauri_test_soc;
+	struct device *dev;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		const struct property_entry props[] = {
+			PROPERTY_ENTRY_U32("apple,centauri-platform-id", cases[i].value),
+			{}
+		};
+
+		dev = centauri_test_node(test, props);
+		KUNIT_EXPECT_EQ(test, centauri_board_word(dev, soc, board), cases[i].listed);
+		KUNIT_EXPECT_EQ(test, centauri_board_word(dev, soc, NULL), cases[i].unlisted);
+		KUNIT_EXPECT_EQ(test, centauri_board_word(dev, NULL, board), 0U);
+		kunit_device_unregister(test, dev);
+	}
+}
+
+/* A tree from before the property: only a board in the table has a word. */
+static void centauri_board_word_absent_test(struct kunit *test)
+{
+	static const struct property_entry none[] = { {} };
+	static const struct property_entry empty[] = {
+		PROPERTY_ENTRY_BOOL("apple,centauri-platform-id"),
+		{}
+	};
+	const struct centauri_board *board = &centauri_test_board;
+	const struct centauri_soc *soc = &centauri_test_soc;
+	struct device *dev = centauri_test_node(test, none);
+
+	KUNIT_EXPECT_EQ(test, centauri_board_word(dev, soc, board), 0x00248142U);
+	KUNIT_EXPECT_EQ(test, centauri_board_word(dev, soc, NULL), 0U);
+	KUNIT_EXPECT_EQ(test, centauri_board_word(dev, NULL, board), 0U);
+	kunit_device_unregister(test, dev);
+
+	/* The property without a value is a wrong one, not a missing one. */
+	dev = centauri_test_node(test, empty);
+	KUNIT_EXPECT_EQ(test, centauri_board_word(dev, soc, board), 0U);
+}
+
+static void centauri_firmware_names_test(struct kunit *test)
+{
+	static const char * const two[] = { "new-ftab.bin", "old-ftab.bin" };
+	static const struct property_entry none[] = { {} };
+	static const struct property_entry one_name[] = {
+		PROPERTY_ENTRY_STRING("firmware-name", "new-ftab.bin"),
+		{}
+	};
+	static const struct property_entry two_names[] = {
+		PROPERTY_ENTRY_STRING_ARRAY("firmware-name", two),
+		{}
+	};
+	const struct centauri_board *board = &centauri_test_board;
+	const char *names[CENTAURI_FW_NAMES];
+	struct device *dev = centauri_test_node(test, none);
+
+	KUNIT_EXPECT_EQ(test, centauri_firmware_names(dev, NULL, names), 0);
+	KUNIT_ASSERT_EQ(test, centauri_firmware_names(dev, board, names), 1);
+	KUNIT_EXPECT_STREQ(test, names[0], "old-ftab.bin");
+	kunit_device_unregister(test, dev);
+
+	dev = centauri_test_node(test, one_name);
+	KUNIT_EXPECT_EQ(test, centauri_firmware_names(dev, NULL, names), 1);
+	KUNIT_ASSERT_EQ(test, centauri_firmware_names(dev, board, names), 2);
+	KUNIT_EXPECT_STREQ(test, names[0], "new-ftab.bin");
+	KUNIT_EXPECT_STREQ(test, names[1], "old-ftab.bin");
+	kunit_device_unregister(test, dev);
+
+	dev = centauri_test_node(test, two_names);
+	KUNIT_EXPECT_EQ(test, centauri_firmware_names(dev, NULL, names), 2);
+	/* The table's name is not tried twice. */
+	KUNIT_ASSERT_EQ(test, centauri_firmware_names(dev, board, names), 2);
+	KUNIT_EXPECT_STREQ(test, names[0], "new-ftab.bin");
+	KUNIT_EXPECT_STREQ(test, names[1], "old-ftab.bin");
 }
 
 static void centauri_pm_prepare_refuses_active_recovery_test(struct kunit *test)
@@ -397,6 +500,9 @@ static void centauri_aspm_sync_null_pdev_test(struct kunit *test)
 }
 
 static struct kunit_case centauri_pci_cases[] = {
+	KUNIT_CASE(centauri_board_word_test),
+	KUNIT_CASE(centauri_board_word_absent_test),
+	KUNIT_CASE(centauri_firmware_names_test),
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
 	KUNIT_CASE(centauri_pm_cancels_pending_recovery_test),

@@ -77,6 +77,7 @@ struct centauri {
  */
 struct centauri_soc {
 	const char *compatible;
+	u16 chip_id;
 	u64 port, phy, pad;
 	u32 tune_130;
 	u16 bridge_id;	/* root port device ID, 0 = any Apple root port */
@@ -86,9 +87,9 @@ struct centauri_soc {
 static inline const struct centauri_soc *centauri_soc(void)
 {
 	static const struct centauri_soc socs[] = {
-		{ "apple,t8142", 0x488028000ULL, 0x48f010000ULL, 0x39a000300ULL,
+		{ "apple,t8142", 0x8142, 0x488028000ULL, 0x48f010000ULL, 0x39a000300ULL,
 		  0x03020000, 0x100c, false },
-		{ "apple,t8152", 0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL,
+		{ "apple,t8152", 0x8152, 0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL,
 		  0x208, 0, true },
 	};
 	int i;
@@ -100,8 +101,10 @@ static inline const struct centauri_soc *centauri_soc(void)
 }
 
 /*
- * Per-board descriptors: FTAB firmware path and ROM board word
- * ((board-id << 16) | chip-id written to BAR+0x807c).
+ * What the device tree of an older boot loader leaves out: the N1 got its firmware-name in
+ * November 2026 and its apple,centauri-platform-id in December 2026. Do not add a board here,
+ * describe its N1 in the device tree. The rows can go once no boot loader passes such a tree,
+ * except for old_requests.
  *
  * old_requests: the board still sends two older values. TLV 385 for the link addresses is from
  * the macOS 26 firmware it was brought up with; the macOS 27 firmware takes them in TLV 386.
