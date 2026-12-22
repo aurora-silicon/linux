@@ -516,6 +516,22 @@ unsigned long dcp_peer_lend_check_v27(struct apple_dcp *dcp)
 	return 0;
 }
 
+/* Pairs merge upwards only: whether an engine above @dcp could be its peer. */
+static bool dcp_peer_leads_locked(struct apple_dcp *dcp)
+{
+	struct drm_crtc *crtc;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
+		struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+
+		if (p && p->hw.v27_peer_role == DCP_PEER_SHARED &&
+		    dcp_peer_index_allowed(dcp_peer_id_v27(dcp), dcp_peer_id_v27(p)))
+			return true;
+	}
+	return false;
+}
+
 /* A lent engine that is lost may still scan out: no display gets it. */
 bool dcp_peer_unusable_v27(struct apple_dcp *dcp)
 {
@@ -671,6 +687,12 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 				peer = p;
 		}
 		if (!peer) {
+			/* Its display moves to an engine that can lead a pair. */
+			if (dcp->hw.v27_peer_role == DCP_PEER_SHARED &&
+			    !dcp_peer_leads_locked(dcp)) {
+				WRITE_ONCE(dcp->peer_starved, true);
+				dcp_fabric_peer_returned_after(dcp, HZ);
+			}
 			mutex_unlock(&dcp_peer_lock);
 			dev_info(dcp->dev, "no eligible idle peer for %u extra pipe\n", extra);
 			return 0;
