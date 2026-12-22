@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Mac Studio (M2 Max, 2023)
+ *
+ * target-type: J475c
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6021.dtsi"
+#include "t602x-j474-j475.dtsi"
+#include "mac-studio-sd.dtsi"
+
+/ {
+	compatible = "apple,j475c", "apple,t6021", "apple,arm-platform";
+	model = "Apple Mac Studio (M2 Max, 2023)";
+};
+
+&wifi0 {
+	compatible = "pci14e4,4434";
+	brcm,board-type = "apple,canary";
+	wakeup-source;
+};
+
+&bluetooth0 {
+	compatible = "pci14e4,5f72";
+	brcm,board-type = "apple,canary";
+};
+
+/* enable PCIe port01 with SDHCI */
+&port01 {
+	pwren-gpios = <&smc_gpio 22 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pcie0_dart_1 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	usb_hub_oe-hog {
+		gpio-hog;
+		gpios = <231 0>;
+		input;
+		line-name = "usb-hub-oe";
+	};
+
+	usb_hub_rst-hog {
+		gpio-hog;
+		gpios = <232 GPIO_ACTIVE_LOW>;
+		output-low;
+		line-name = "usb-hub-rst";
+	};
+};
+
+&sound {
+	compatible = "apple,j475-macaudio", "apple,j375-macaudio", "apple,macaudio";
+	model = "Mac Studio J475";
+};
+
+&lpdptxphy {
+	status = "okay";
+};
+
+
+#define USE_DCPEXT0 1
+
+#if USE_DCPEXT0
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+	};
+};
+
+&framebuffer0 {
+	power-domains = <&ps_dispext0_cpu0>, <&ps_dptx_phy_ps>;
+};
+
+&dcp {
+	status = "disabled";
+};
+&display {
+	iommus = <&dispext0_dart 0 0x100 0x0 0x10 0x0>, <&dispext1_dart 0 0x100 0x0 0x10 0x0>;
+};
+&dispext0_dart {
+	status = "okay";
+};
+&dcpext0_dart {
+	status = "okay";
+};
+&dcpext0_mbox {
+	status = "okay";
+};
+&dpaudio1 {
+	status = "okay";
+};
+&dcpext0 {
+#else
+&dpaudio0 {
+	status = "okay";
+};
+&dcp {
+#endif
+	status = "okay";
+	apple,connector-type = "HDMI-A";
+
+	/*  HDMI HPD gpio, used as interrupt*/
+	hdmi-hpd-gpios = <&pinctrl_aop 25 GPIO_ACTIVE_HIGH>;
+
+	hdmi-pwren-gpios = <&smc_gpio 23 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 25 GPIO_ACTIVE_HIGH>;
+
+	phys = <&lpdptxphy>;
+	phy-names = "dp-phy";
+	apple,dptx-phy = <4>;
+};
+
+/*
+ * Convert the single unnumbered endpoint from t602x-j474-j475.dtsi to
+ * indexed endpoints before including t6021-display2.dtsi so dcpext1,
+ * dcpext2, and dcpext3 can share the four rear USB-C ports. dcpext0
+ * drives HDMI-A above and is not routed to Type-C.
+ */
+&typec0 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec0_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec1_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec2_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			/delete-node/ endpoint;
+
+			typec3_dcp: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext1_typec3>;
+			};
+		};
+	};
+};
+
+/*
+ * The M2 Max die has four external DCPs; dcpext0 drives HDMI-A and dcpext1
+ * drives the rear USB-C ports. Add dcpext2/3 (crossbar states 4 and 6) as
+ * further DP-alt candidates across all four rear ports, as on J475d and the
+ * 14/16-inch M2 Max laptops.
+ */
+#include "t6021-display2.dtsi"
+
+&dcpext2 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <4 4 4 4>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+
+			port {
+				dcpext2_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext2>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext3 {
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <6 6 6 6>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+
+	typec-routes {
+		route@3 {
+			reg = <3>;
+			mode-switch;
+
+			port {
+				dcpext3_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			typec3_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec3>;
+			};
+
+			typec3_dcpext3: endpoint@3 {
+				reg = <3>;
+				remote-endpoint = <&dcpext3_typec3>;
+			};
+		};
+	};
+};
+
+/* t6021-display2.dtsi sets the laptop list; J475c has no internal panel. */
+&display {
+	iommus = <&dispext0_dart 0 0x100 0x0 0x10 0x0>,
+		 <&dispext1_dart 0 0x100 0x0 0x10 0x0>,
+		 <&dispext2_dart 0>, <&dispext3_dart 0>;
+};
+
+&gpu {
+	apple,idleoff-standby-timer = <3000>;
+	apple,perf-base-pstate = <5>;
+	apple,perf-boost-ce-step = <100>;
+	apple,perf-boost-min-util = <75>;
+	apple,perf-tgt-utilization = <70>;
+};
+
+#include "hwmon-fan-dual.dtsi"
+
+/*
+ * Enable SMC temperature discovery, firmware thermal pressure (mTPL), and the
+ * verified J475c power rails. Drop the shared temperature-th0x node so
+ * discovery can run (TH0x is still discovered as a readable float T* key).
+ */
+&smc_hwmon {
+	apple,discover-temperatures;
+	apple,thermal-pressure-key = "mTPL";
+	/delete-node/ temperature-th0x;
+
+	power-phpc {
+		apple,key-id = "PHPC";
+		label = "Heatpipe Power";
+	};
+
+	power-psvr {
+		apple,key-id = "PSVR";
+		label = "SMC PSVR";
+	};
+
+	power-psvc {
+		apple,key-id = "PSVC";
+		label = "SMC PSVC";
+	};
+
+	power-ppsr {
+		apple,key-id = "PPSR";
+		label = "PMU PPSR";
+	};
+
+	power-ppmc {
+		apple,key-id = "PPMC";
+		label = "PMU PPMC";
+	};
+
+	power-pc10 {
+		apple,key-id = "PC10";
+		label = "GPU PC10";
+	};
+
+	power-pc12 {
+		apple,key-id = "PC12";
+		label = "GPU PC12";
+	};
+
+	power-pc20 {
+		apple,key-id = "PC20";
+		label = "GPU PC20";
+	};
+
+	power-pc22 {
+		apple,key-id = "PC22";
+		label = "GPU PC22";
+	};
+};
+
+#include "t6021-peripherals.dtsi"
+
+#include "t6021-j475c-peripherals.dtsi"
+
+/*
+ * t6021-j475c-peripherals.dtsi describes the dcpext2/3 blocks again under
+ * m2_* labels, disabled, and redirects mboxes to disabled mailbox@* nodes at
+ * the same addresses. It is included after t6021-display2.dtsi, so turn the
+ * DCPs and their DARTs back on here and keep them on the t6021-display2.dtsi
+ * mailboxes.
+ */
+&m2_dart_dispext2_0 {
+	status = "okay";
+};
+
+&m2_dart_dcpext2 {
+	status = "okay";
+};
+
+&m2_dcpext2 {
+	mboxes = <&dcpext2_mbox>;
+	status = "okay";
+};
+
+&m2_dart_dispext3_0 {
+	status = "okay";
+};
+
+&m2_dart_dcpext3 {
+	status = "okay";
+};
+
+&m2_dcpext3 {
+	mboxes = <&dcpext3_mbox>;
+	status = "okay";
+};

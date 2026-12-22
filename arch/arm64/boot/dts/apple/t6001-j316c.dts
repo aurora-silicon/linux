@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch, M1 Max, 2021)
+ *
+ * target-type: J316c
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6001.dtsi"
+#include "t600x-j314-j316.dtsi"
+#include "t6000-j314-j316-sleep.dtsi"
+
+/ {
+	compatible = "apple,j316c", "apple,t6001", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch, M1 Max, 2021)";
+
+	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+		sep = &sep;
+	};
+};
+
+/*
+ * m1n1 keys off the sep alias to add the sepfw region and the boot
+ * manifests the driver needs to cold-boot SEPOS.
+ */
+&sep {
+	status = "okay";
+};
+
+/*
+ * The 16-inch MacBook Pro M1 Max (J316c) natively supports macOS High Power
+ * mode via the SMC thermalmonitord zETM record; gate it strictly to J316c.
+ */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * This SMC has no Ftst unlock key. It accepts a manual speed for both fans and
+ * takes them back when the request is dropped, but does not regulate a manual
+ * fan, so the driver watches the guard keys meanwhile: TCMz, the hottest CPU
+ * hotspot, and the higher key of each GPU pair.
+ *
+ * The limit is fast-die-ctrl-ts-avg-temp of this machine's ADT
+ * (/arm-io/pmp/iop-pmp-nub), 5 C below the control trip of the CPU zones. The
+ * hysteresis is hand-chosen. Short peaks reach the limit under sustained load
+ * also with the SMC in control.
+ *
+ * The M1 Max has two more GPU sensor pairs than the M1 Pro, with the same 9.2 C
+ * offset. Keep them after the shared temperature nodes: the thermal zones refer
+ * to those by index.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0D", "Tg0L", "Tg0T";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+
+	temperature-Tg0K {
+		apple,key-id = "Tg0K";
+		label = "GPU Tg0K";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0L {
+		apple,key-id = "Tg0L";
+		label = "GPU Tg0L";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg0S {
+		apple,key-id = "Tg0S";
+		label = "GPU Tg0S";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0T {
+		apple,key-id = "Tg0T";
+		label = "GPU Tg0T";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+};
+
+/*
+ * The J314s/J316s lines, read from those machines' platform device trees
+ * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
+ * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready
+ * line is pin 195. The M1 Max boards share this family's board file,
+ * t600x-j314-j316.dtsi. J316c's own platform device tree has not been
+ * checked yet, and J316c is untested.
+ */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	enable-gpios = <&pinctrl_ap 196 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <195 IRQ_TYPE_EDGE_RISING>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/*
+	 * Per-device factory data, extracted from this machine's own macOS
+	 * install; it is not redistributable.
+	 */
+	firmware-name = "apple/mesacal-j316c.bin";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,madagascar";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,madagascar";
+};
+
+&panel {
+	compatible = "apple,panel-j316", "apple,panel-mini-led", "apple,panel";
+	width-mm = <346>;
+	height-mm = <223>;
+	adj-height-mm = <216>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J316";
+	apple,machine-kind = "MacBook Pro";
+};
+
+&sound {
+	compatible = "apple,j316-macaudio", "apple,macaudio";
+	model = "MacBook Pro J316";
+};
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
+&isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
+};
+
+/* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
+&apciec3_piodma {
+	status = "disabled";
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

@@ -1,0 +1,215 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+#ifndef _LINUX_SOC_APPLE_DISPLAY_H_
+#define _LINUX_SOC_APPLE_DISPLAY_H_
+
+#include <linux/errno.h>
+#include <linux/kconfig.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
+#include <linux/types.h>
+
+struct device;
+
+/* Initial native display admission, before starting retained GPU firmware. */
+int apple_drm_link_device(struct device *consumer,
+			  const struct device_node *display_node);
+
+/* T6041 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6041_DCP_26B123_UUID "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
+/* T6041 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6041_DCP_26B131_UUID "71F140DC-F18D-31B3-9772-537A5CC8400D"
+
+/*
+ * T8132 DCP image shipped with macOS 27.2 (26B123), as the J773g's 27.2 ADT
+ * names it for dcp, dcpext0 and dcpext1 alike (they share its __TEXT).
+ */
+#define APPLE_T8132_DCP_26B123_UUID "B3BA603C-3CA7-3E21-B393-44EB20BD2AEF"
+/* T8132 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T8132_DCP_26B131_UUID "11B730B3-14E7-3271-BCE4-286253FEA170"
+
+/*
+ * @np is a @compat_name display processor that the boot loader handed over
+ * with a firmware-27.2 image: firmware version 27.2+ and compatibility 27.2.0,
+ * as aura writes them from the ADT. Admitted by protocol version rather than
+ * build UUID so macOS 27.2.x point releases and sibling Macs work without
+ * per-build UUID pins.
+ */
+static inline bool apple_dcp_image_v27_2(const struct device_node *np,
+					 const char *compat_name)
+{
+	u32 fw[3], compat[3];
+
+	if (!np || !of_device_is_compatible(np, compat_name) ||
+	    of_property_count_u32_elems(np, "apple,firmware-version") != 3 ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-version", fw, 3) ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", compat, 3))
+		return false;
+
+	return fw[0] == 27 && fw[1] >= 2 &&
+	       compat[0] == 27 && compat[1] == 2 && compat[2] == 0;
+}
+
+static inline bool apple_t8132_dcp_any_v27_2(const struct device_node *np,
+					     const char *compat_name)
+{
+	return apple_dcp_image_v27_2(np, compat_name);
+}
+
+/*
+ * A T8132 internal display processor that the boot loader handed over with
+ * a 27.2-compatible firmware image and the firmware-27 clock metadata
+ * (apple,clock-ids from the ADT's /arm-io/disp0): the firmware-27 backend's,
+ * not the M4 26.6.2 one's. Keyed on the processor, the firmware version and
+ * the handoff, so a main DCP a boot loader leaves running idle (a Mac mini's)
+ * is never adopted. If the boot loader published apple,t8132-dcp-firmware-ready,
+ * require it to be 1; absent keeps compatibility with older loaders.
+ */
+static inline bool apple_t8132_dcp_v27_2(const struct device_node *np)
+{
+	u32 ready = 1;
+
+	if (!apple_t8132_dcp_any_v27_2(np, "apple,t8132-dcp") ||
+	    !of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_property_present(np, "apple,t8132-dcp-firmware-ready") &&
+	    (of_property_read_u32(np, "apple,t8132-dcp-firmware-ready", &ready) ||
+	     ready != 1))
+		return false;
+	return true;
+}
+
+static inline bool apple_t6041_dcp_any_v27_2(const struct device_node *np,
+					     const char *compat_name)
+{
+	return apple_dcp_image_v27_2(np, compat_name);
+}
+
+static inline bool apple_t6041_dcp_v27_2(const struct device_node *np)
+{
+	return apple_t6041_dcp_any_v27_2(np, "apple,t6041-dcp");
+}
+
+static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
+{
+	return apple_t6041_dcp_any_v27_2(np, "apple,t6041-dcpext");
+}
+
+/* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T8122_DCP_26B123_UUID "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"
+/* T8122 internal DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T8122_DCP_26B131_UUID "9D4EC6A2-9F08-38F9-A58B-D05FCBCE917D"
+
+/*
+ * The T8122 internal display processor, handed over on a firmware-27.2 image
+ * speaking the 27.2.0 protocol.
+ */
+static inline bool apple_t8122_dcp_v27_2(const struct device_node *np)
+{
+	return apple_dcp_image_v27_2(np, "apple,t8122-dcp");
+}
+
+/*
+ * The T8122 external display processor on a firmware-27.2 image. It runs the
+ * internal processor's image (its text segment is the internal DCP's region),
+ * so it qualifies when its own firmware version is 27.2+, its compatibility is
+ * 27.2.0, and the internal DCP was handed over on firmware 27.2.
+ */
+static inline bool
+apple_t8122_dcpext_v27_2_for_internal(const struct device_node *np,
+				      const struct device_node *internal_dcp)
+{
+	if (!apple_dcp_image_v27_2(np, "apple,t8122-dcpext"))
+		return false;
+
+	return apple_t8122_dcp_v27_2(internal_dcp);
+}
+
+static inline bool apple_t8122_dcpext_v27_2(const struct device_node *np)
+{
+	struct device_node *dcp;
+	bool internal;
+
+	if (!np || !of_device_is_compatible(np, "apple,t8122-dcpext"))
+		return false;
+
+	dcp = of_find_compatible_node(NULL, NULL, "apple,t8122-dcp");
+	internal = apple_t8122_dcpext_v27_2_for_internal(np, dcp);
+	of_node_put(dcp);
+	return internal;
+}
+
+/* T6031 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6031_DCP_26B123_UUID "0C885956-0484-36CA-97D6-0255FA2D4F9E"
+/* T6031 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6031_DCP_26B131_UUID "B7F1787D-D78F-323D-BDB0-028A2051089A"
+
+/*
+ * The T6031 internal display processor, handed over on a firmware-27.2 image
+ * speaking the 27.2.0 protocol.
+ */
+static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
+{
+	return apple_dcp_image_v27_2(np, "apple,t6031-dcp");
+}
+
+/*
+ * A T6031 external display processor on a firmware-27.2 image. It shares the
+ * internal processor's image (__TEXT); it qualifies when its own firmware
+ * version is 27.2+, its compatibility is 27.2.0, and the internal DCP was
+ * handed over on firmware 27.2.
+ */
+static inline bool
+apple_t6031_dcpext_v27_2_for_internal(const struct device_node *np,
+				      const struct device_node *internal_dcp)
+{
+	if (!apple_dcp_image_v27_2(np, "apple,t6031-dcpext"))
+		return false;
+
+	return apple_t6031_dcp_v27_2(internal_dcp);
+}
+
+static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
+{
+	struct device_node *dcp;
+	bool internal;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return false;
+
+	dcp = of_find_compatible_node(NULL, NULL, "apple,t6031-dcp");
+	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
+	of_node_put(dcp);
+	return internal;
+}
+
+/* T6030 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6030_DCP_26B123_UUID "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+/* T6030 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6030_DCP_26B131_UUID "0E0C22D6-ED59-3FE1-A200-92B12321831B"
+
+/*
+ * A T6030 external display processor handed over on firmware 27.2.0 with its
+ * display windows (disp-0..5) and clocks for native DRM output (not idle-only).
+ */
+static inline bool apple_t6030_dcpext_v27_2(const struct device_node *np)
+{
+	u32 ver[3], ready, idle;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6030-dcpext") ||
+	    of_property_read_u32(np, "apple,t6030-dcpext-memory-ready", &ready) ||
+	    ready != 1 ||
+	    (!of_property_read_u32(np, "apple,t6030-dcpext-272-idle", &idle) &&
+	     idle == 1) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) ||
+	    ver[0] != 27 || ver[1] != 2 || ver[2] != 0 ||
+	    of_property_match_string(np, "reg-names", "disp-0") < 0)
+		return false;
+
+	return true;
+}
+
+#endif

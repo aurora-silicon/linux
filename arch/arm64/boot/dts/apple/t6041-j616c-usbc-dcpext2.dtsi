@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * A second USB-C DisplayPort processor: dcpext2 on the three USB-C ports
+ * (typec0-2), next to dcpext1. Two USB-C displays then run at the same time,
+ * one on each processor. The J614c and J616c have just these ports; the J575c
+ * adds its fourth (t6041-j575c-usbc.dtsi), and the J773s has its back ports
+ * here.
+ *
+ * iBoot preloads and starts dcpext2 on the M4 Max too (iop-dcpext2-nub
+ * pre-loaded 1, running 1). As dcpext1 on this SoC, no PMP and no DISPEXT2
+ * power domain is described there: the chain runs as iBoot left it powered.
+ */
+
+#include "t604x-dcpext2.dtsi"
+
+/ {
+	aliases {
+		dcpext2 = &dcpext2;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			typec0_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			typec1_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			typec2_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+		};
+	};
+};

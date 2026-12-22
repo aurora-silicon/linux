@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch, M2 Pro, 2023)
+ *
+ * target-type: J416s
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6020.dtsi"
+#include "t602x-j414-j416.dtsi"
+
+/ {
+	compatible = "apple,j416s", "apple,t6020", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch, M2 Pro, 2023)";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,amami";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,amami";
+};
+
+&panel {
+	compatible = "apple,panel-j416", "apple,panel-mini-led", "apple,panel";
+	width-mm = <346>;
+	height-mm = <223>;
+	adj-height-mm = <216>;
+};
+
+&aop_audio {
+	apple,chassis-name = "J416";
+	apple,machine-kind = "MacBook Pro";
+};
+
+&sound {
+	compatible = "apple,j416-macaudio", "apple,j316-macaudio", "apple,macaudio";
+	model = "MacBook Pro J416";
+};
+
+&mtp_mt {
+	firmware-name = "apple/tpmtfw-j416s.bin";
+};
+
+/*
+ * Wake sources from t6021.dtsi, the same list as this board's ADT pmgr
+ * ap-wake-sources: AOP, NUB (the PMU's RTC alarm is 54), SMC, ATC, MTP.
+ * Through full sleeps and wakes: deep sleep by default on J416s.
+ */
+&sleep {
+	apple,sleep-tested;
+	status = "okay";
+};
+
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
+ * memory state; the CPU clients' floor raises it while the CPUs are busy:
+ * request class 0x21 (fabric) at 3 and class 0x25 (DCS) at 3, the top of
+ * this SoC's four fabric and four DCS states.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 3>;
+};
+
+#include "t6020-peripherals.dtsi"
+
+#include "t6020-j414s-j416s-peripherals.dtsi"
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

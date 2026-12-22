@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Suspend-to-RAM description for the M6 Mac mini (J873g, T8152).
+ *
+ * Included at the end of t8152-j873g.dts after the nodes it references.
+ * Deep sleep is enabled by default on J873g via apple,sleep-tested; other
+ * T8152 boards keep s2idle default until qualified on hardware.
+ */
+
+#include "t8152-sleep.dtsi"
+
+&sleep {
+	/*
+	 * J873g ADT /arm-io/soc-misc ap-wake-sources:
+	 * NUB.SPMI0.SW3 (165), ATC0..3.USBWakeup (89, 91, 93, 95),
+	 * SMC.CPUWakeupAP (181), SMC.OutboxNotEmpty (237),
+	 * AOP.CPUWakeupAP (5), AOP.OutboxNotEmpty (35).
+	 */
+	apple,wake-enable = <165 89 91 93 95 181 237 5 35>;
+	apple,display-coprocessors = <&dcp_iboot>, <&dcpext_iboot>, <&dcpext1_iboot>;
+	apple,sleep-tested;
+};

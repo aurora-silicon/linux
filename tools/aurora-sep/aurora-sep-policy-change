@@ -1,0 +1,365 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Keep Touch ID across a boot policy change.
+
+A new Stage 1, another boot object or a boot mode conversion changes the
+Mac's boot policy for Linux. The first time Linux's identity keybag is
+used under the new policy (unlocked, or designated for Touch ID), the
+enclave rewrites one session record in the shared xART gigalocker. Linux
+did not create that record, so the driver's xART guard refuses the write,
+the enclave stops answering and Touch ID is unavailable. The keybag, the
+ref-key and the enrolled fingerprints are all intact: the refused write
+changed nothing.
+
+This lets the enclave make that one write on the next boot:
+
+  aurora-sep-policy-change            after the change: allow the record the
+                                      guard refused this boot, by its id
+  aurora-sep-policy-change --expect   before a planned change: allow the
+                                      first existing kind-4 record the
+                                      enclave asks to rewrite next boot
+  aurora-sep-policy-change --status   what is armed, and this boot's refusals
+  aurora-sep-policy-change --cancel   remove an allowance not used yet
+
+Only a kernel with the xART guard's allowance code reads the allowance.
+After a planned change, make the first boot such a kernel; any other
+kernel leaves the allowance for a later boot. See "Changing Stage 1 on
+purpose" in XART-SAFETY.md.
+
+Before it arms anything it backs up the whole gigalocker extent, the
+driver's host files and the fingerprint store to
+/var/lib/aurora-rollback/sep-policy-change-<time>/, with SHA256SUMS.
+
+The allowance is one record, one rewrite, one boot. The driver empties the
+allowance file when it loads it, never lets it cover a delete or a shared
+root, and never adds the record to Linux's list. See XART-SAFETY.md.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+ALLOW = "/var/lib/aurora-sep-xart-allow-once.bin"
+ISC_PARTITION_NAME = "iBootSystemContainer"
+ANS_DRIVER = "nvme-apple"
+SYS_BLOCK = Path("/sys/class/block")
+DEV_ROOT = Path("/dev")
+GL_SIZE = 0x600000
+ROLLBACK = "/var/lib/aurora-rollback"
+HOST_FILES = (
+    "/var/lib/aurora-sep-keybag.bin",
+    "/var/lib/aurora-sep-refkey.bin",
+    "/var/lib/aurora-sep-host-state.bin",
+    "/var/lib/aurora-sep-xart-owned.bin",
+)
+FPRINT = "/var/lib/fprint"
+
+# Matched at the start of the driver's own messages only (kernel_log): a line
+# anyone can get into the kernel log (a USB product string, say) is not one.
+REFUSED = re.compile(r"^xART guard: refused to rewrite kind-([34]) record ([0-9a-f]{32}),", re.M)
+BASE = re.compile(r"^xART: APFS-resolved \.gl extent \(base (0x[0-9a-f]+)\);", re.M)
+DRIVER = "apple_sep"
+
+
+def die(msg):
+    print(f"aurora-sep-policy-change: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def say(msg):
+    print(f"aurora-sep-policy-change: {msg}")
+
+
+def driver_message(entry):
+    """The text of one journal entry if the apple_sep driver logged it, else None.
+
+    Its device messages carry the SEP platform device in the journal's
+    kernel fields and start "apple_sep <device>: "; its messages without a
+    device start "apple_sep: ". The prefix is removed.
+
+    The journal's kernel transport also carries what processes write to
+    /dev/kmsg; only the kernel's own messages have facility 0 there."""
+    if not isinstance(entry, dict) or entry.get("_TRANSPORT") != "kernel":
+        return None
+    if entry.get("SYSLOG_FACILITY") != "0":
+        return None
+    msg = entry.get("MESSAGE")
+    if not isinstance(msg, str):
+        return None
+    device = entry.get("_KERNEL_DEVICE")
+    if device is None:
+        prefix = f"{DRIVER}: "
+    else:
+        if not isinstance(device, str) or not device.startswith("+platform:"):
+            return None
+        name = device[len("+platform:"):]
+        if entry.get("_KERNEL_SUBSYSTEM") != "platform" or not name.endswith(".sep"):
+            return None
+        prefix = f"{DRIVER} {name}: "
+    return msg[len(prefix):] if msg.startswith(prefix) else None
+
+
+def kernel_log():
+    """This boot's apple_sep messages, one per line, without the driver prefix."""
+    out = subprocess.run(
+        ["journalctl", "-k", "-b", "-o", "json", "--no-pager", "-g", "apple_sep|xART"],
+        capture_output=True,
+        text=True,
+    )
+    lines = []
+    for raw in out.stdout.splitlines():
+        try:
+            msg = driver_message(json.loads(raw))
+        except ValueError:
+            continue
+        if msg is not None:
+            lines.append(msg.rstrip("\n"))
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def entry(kind, uuid):
+    head = b"AXGA" + bytes([kind, 0, 0, 0]) + uuid
+    return head + struct.pack("<I", zlib.crc32(head)) + bytes(4)
+
+
+def describe(data):
+    if len(data) != 32 or data[:4] != b"AXGA" or data[5:8] != bytes(3):
+        return "damaged (the driver will ignore it)"
+    if struct.unpack_from("<I", data, 24)[0] != zlib.crc32(data[:24]):
+        return "damaged (the driver will ignore it)"
+    uuid = data[8:24]
+    if uuid == bytes(16):
+        return f"the first existing kind-{data[4]} record the enclave asks to rewrite"
+    return f"kind-{data[4]} record {uuid.hex()}"
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _parse_uevent(path):
+    props = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return props
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+    return props
+
+
+def _is_ans_internal(block_device):
+    """True iff the nearest platform-bus ancestor is bound to nvme-apple."""
+    try:
+        cur = block_device.resolve()
+    except OSError:
+        return False
+    while cur.parent != cur:
+        cur = cur.parent
+        subsystem = cur / "subsystem"
+        if not subsystem.exists():
+            continue
+        try:
+            subsys_name = subsystem.resolve().name
+        except OSError:
+            continue
+        if subsys_name != "platform":
+            continue
+        driver = cur / "driver"
+        if not driver.exists():
+            return False
+        try:
+            return driver.resolve().name == ANS_DRIVER
+        except OSError:
+            return False
+    return False
+
+
+def find_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    """Locate iBootSystemContainer below the embedded ANS NVMe controller.
+
+    Mirrors drivers/soc/apple/store_shim.c so a same-label USB or PCIe decoy
+    cannot hijack /dev/disk/by-partlabel/iBootSystemContainer.
+    """
+    sys_block = Path(sys_block)
+    dev_root = Path(dev_root)
+    try:
+        entries = sorted(sys_block.iterdir())
+    except OSError as error:
+        raise ValueError(f"cannot inspect {sys_block}: {error}") from error
+    for entry in entries:
+        props = _parse_uevent(entry / "uevent")
+        if props.get("DEVTYPE") != "partition":
+            continue
+        if props.get("PARTNAME") != ISC_PARTITION_NAME:
+            continue
+        if not _is_ans_internal(entry):
+            continue
+        devname = props.get("DEVNAME", entry.name)
+        if devname.startswith("/dev/"):
+            devname = devname[5:]
+        if not devname or "/" in devname or devname in (".", ".."):
+            continue
+        device = dev_root / devname
+        if not device.exists():
+            continue
+        rdev = None
+        if "MAJOR" in props and "MINOR" in props:
+            try:
+                rdev = (int(props["MAJOR"]), int(props["MINOR"]))
+            except ValueError:
+                rdev = None
+        return device, rdev
+    raise ValueError(f"no {ISC_PARTITION_NAME} partition found below {ANS_DRIVER}")
+
+
+def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    device, rdev = find_internal_isc(sys_block=sys_block, dev_root=dev_root)
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            raise ValueError(f"{device} is not a block device")
+        if rdev is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
+            raise ValueError(f"{device} changed device number before open")
+    except Exception:
+        os.close(fd)
+        raise
+    return device, fd
+
+
+def backup(log):
+    m = BASE.search(log)
+    if not m:
+        die("the driver did not report the gigalocker's location this boot; is apple_sep loaded?")
+    base = int(m.group(1), 16)
+    try:
+        container, fd = open_internal_isc()
+    except (OSError, ValueError) as error:
+        die(f"cannot open internal {ISC_PARTITION_NAME}: {error}")
+    dest = os.path.join(ROLLBACK, time.strftime("sep-policy-change-%Y%m%d-%H%M%S"))
+    os.makedirs(dest, mode=0o700)
+    # Read the extent twice: the enclave may write between the reads, and a
+    # torn copy is worse than none.
+    try:
+        first = os.pread(fd, GL_SIZE, base)
+        second = os.pread(fd, GL_SIZE, base)
+    finally:
+        os.close(fd)
+    if len(first) != GL_SIZE or first != second:
+        die("the gigalocker changed while it was copied; run this again")
+    with open(os.path.join(dest, "gigalocker.gl"), "wb") as f:
+        f.write(first)
+    with open(os.path.join(dest, "gigalocker.base"), "w") as f:
+        f.write(f"{container} byte offset {base:#x}, {GL_SIZE:#x} bytes\n")
+    for path in HOST_FILES:
+        if os.path.exists(path):
+            shutil.copy2(path, dest)
+    if os.path.isdir(FPRINT):
+        shutil.copytree(FPRINT, os.path.join(dest, "fprint"), symlinks=True)
+    sums = []
+    for root, _dirs, files in os.walk(dest):
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            sums.append(f"{sha256(path)}  {os.path.relpath(path, dest)}\n")
+    with open(os.path.join(dest, "SHA256SUMS"), "w") as f:
+        f.writelines(sums)
+    subprocess.run(["sync"], check=False)
+    return dest
+
+
+def arm(data):
+    tmp = ALLOW + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, ALLOW)
+    fsync_dir(os.path.dirname(ALLOW))
+    if shutil.which("restorecon"):  # absent on distros without SELinux (Arch)
+        subprocess.run(["restorecon", ALLOW], check=False, capture_output=True)
+
+
+def status(log):
+    try:
+        with open(ALLOW, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        data = b""
+    say("armed: " + (describe(data) if data else "nothing"))
+    refused = sorted(set(REFUSED.findall(log)))
+    for kind, uuid in refused:
+        say(f"refused this boot: kind-{kind} record {uuid}")
+    for line in log.splitlines():
+        if "one-time rewrite" in line or "one-time allowance" in line:
+            say("this boot: " + line)
+
+
+def main(argv):
+    if argv[1:] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    if os.geteuid() != 0:
+        die("run as root")
+    log = kernel_log()
+    if argv[1:] == ["--status"]:
+        status(log)
+        return
+    if argv[1:] == ["--cancel"]:
+        try:
+            os.unlink(ALLOW)
+            fsync_dir(os.path.dirname(ALLOW))
+            say("removed the allowance")
+        except FileNotFoundError:
+            say("nothing was armed")
+        return
+    if argv[1:] == ["--expect"]:
+        data = entry(4, bytes(16))
+        what = "the first existing kind-4 record the enclave asks to rewrite"
+    elif argv[1:] == []:
+        refused = sorted(set(REFUSED.findall(log)))
+        if not refused:
+            die("the xART guard refused nothing this boot, so there is nothing to allow. "
+                "Before a planned boot policy change, use --expect.")
+        if len(refused) > 1:
+            listed = ", ".join(f"kind-{k} {u}" for k, u in refused)
+            die(f"the guard refused more than one record this boot ({listed}); "
+                "a boot policy change accounts for one. Report this instead of allowing them.")
+        kind, uuid = refused[0]
+        data = entry(int(kind), bytes.fromhex(uuid))
+        what = f"kind-{kind} record {uuid}"
+    else:
+        die("usage: aurora-sep-policy-change [--expect | --status | --cancel | --help]")
+    dest = backup(log)
+    say(f"backed up the gigalocker, the driver's host files and the fingerprints to {dest}")
+    arm(data)
+    say(f"armed: the next boot may rewrite {what}, once. Reboot to finish.")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,aop.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Always-On Processor
+
+maintainers:
+  - Ryan Murray <81541646+RyanTheTide@users.noreply.github.com>
+
+description: |
+  The Always-On Processor runs firmware that owns audio and sensor services.
+  The host uses an RTKit mailbox and a DART stream to exchange messages and
+  buffers. Service nodes do not have independent host MMIO or interrupts.
+
+select:
+  properties:
+    compatible:
+      items:
+        - enum:
+            - apple,t6000-aop
+            - apple,t6020-aop
+            - apple,t6030-aop
+            - apple,t6031-aop
+            - apple,t8103-aop
+            - apple,t8112-aop
+            - apple,t8122-aop
+  required:
+    - compatible
+
+properties:
+  compatible:
+    oneOf:
+      - enum:
+          - apple,t6000-aop
+          - apple,t6020-aop
+          - apple,t8103-aop
+          - apple,t8112-aop
+      - items:
+          - enum:
+              - apple,t6030-aop
+              - apple,t6031-aop
+              - apple,t8122-aop
+          - const: apple,t6020-aop
+
+  reg:
+    items:
+      - description: Shared SRAM
+      - description: Coprocessor registers
+
+  mboxes:
+    maxItems: 1
+
+  mbox-names:
+    const: mbox
+
+  iommus:
+    maxItems: 1
+
+  memory-region:
+    minItems: 1
+    maxItems: 8
+    description:
+      The firmware's external code, data and log segments in DRAM, reserved
+      by the bootloader with their IOVAs in iommu-addresses. Absent when
+      the bootloader did not reserve them.
+
+  audio:
+    $ref: /schemas/sound/apple,aop-audio.yaml#
+
+  als:
+    $ref: /schemas/iio/light/apple,aop-als.yaml#
+
+  las:
+    $ref: /schemas/iio/position/apple,aop-las.yaml#
+
+  accel:
+    $ref: /schemas/iio/imu/apple,aop-motion.yaml#
+
+  gyro:
+    $ref: /schemas/iio/imu/apple,aop-motion.yaml#
+
+required:
+  - compatible
+  - reg
+  - mboxes
+  - mbox-names
+  - iommus
+
+additionalProperties: false
