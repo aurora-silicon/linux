@@ -103,7 +103,7 @@ pub(crate) use self::debugfs::region_c_effort_offset;
 use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::events::{
-    WAIT_UTIL_MIN_BASE, WAIT_UTIL_MIN_CAP, SYNCOBJ_WAIT_HINT_SHORT_MS,
+    WAIT_UTIL_MIN_BASE, SYNCOBJ_WAIT_HINT_SHORT_MS,
     SYNCOBJ_WAIT_HINT_LONG_MS, syncobj_wait_hint_ms, take_event,
 };
 pub(crate) use self::events::{
