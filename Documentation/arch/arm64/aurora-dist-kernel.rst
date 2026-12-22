@@ -69,6 +69,12 @@ and publishes ``kernel-dist-<release>.tar.xz`` in the prerelease
 ``dist-<release>``, with a build provenance attestation. Its summary shows the
 URL and SHA-256 to pin. A commit is published only once.
 
+While the kernel is tested, the ``repackage`` jobs build the package of every
+distribution in ``.github/kernel-dist/distros.json`` from the same archive and
+keep them as artifacts of the run. They show that the packaging accepts the
+kernel before it is pinned. The packages are not signed: each distribution
+builds, signs and publishes its own in its own repository.
+
 Contents of the archive, below ``kernel-dist-<release>/``:
 
 ===========================  ==================================================
