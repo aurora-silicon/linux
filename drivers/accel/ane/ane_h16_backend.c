@@ -2984,6 +2984,42 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 	return 0;
 }
 
+static int ane_h16_preload_match(struct ane_h16_device *h, const void *text,
+				 const void *data, const char **identity)
+{
+	struct ane_h16_boot *b = &h->boot;
+	unsigned int i;
+	int ret = -ENOEXEC;
+
+	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
+		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
+
+		ret = ane_h16_preload_validate(p->preload, text, b->soc->preload_size[0],
+					       data, b->soc->preload_size[1]);
+		if (ret)
+			continue;
+		b->build = p->build;
+		b->require_dart_unlocked = p->require_dart_unlocked;
+		*identity = p->identity;
+	}
+	if (!ret)
+		return 0;
+
+	/* No profile matched; name any layout-matched image so a new build can be pinned. */
+	for (i = 0; i < b->soc->h16_profile_count; i++) {
+		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
+		u8 digest[SHA256_DIGEST_SIZE];
+
+		if (!ane_h16_preload_digest(p->preload, text, b->soc->preload_size[0],
+					    data, b->soc->preload_size[1], digest))
+			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
+				 p->identity, (int)sizeof(digest), digest);
+	}
+	dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
+		b->soc->h16_profile_count, ret);
+	return ret;
+}
+
 static int ane_h16_preload_identity(struct ane_h16_device *h)
 {
 	struct ane_h16_boot *b = &h->boot;
@@ -3022,31 +3058,9 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
 		vfree(second);
 		second = NULL;
 	}
-	ret = -ENOEXEC;
-	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
-		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
-		u8 digest[SHA256_DIGEST_SIZE];
-
-		ret = ane_h16_preload_digest(p->preload, snap[0], b->soc->preload_size[0],
-					     snap[1], b->soc->preload_size[1], digest);
-		if (ret)
-			continue;
-		if (memcmp(digest, p->preload->digest, sizeof(digest))) {
-			/* The layout matched; name the image so a new build can be pinned. */
-			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
-				 p->identity, (int)sizeof(digest), digest);
-			ret = -ENOEXEC;
-			continue;
-		}
-		b->build = p->build;
-		b->require_dart_unlocked = p->require_dart_unlocked;
-		identity = p->identity;
-	}
-	if (ret) {
-		dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
-			b->soc->h16_profile_count, ret);
+	ret = ane_h16_preload_match(h, snap[0], snap[1], &identity);
+	if (ret)
 		goto out;
-	}
 	/* Firmware DVA layout belongs to the build just selected. */
 	/* Warm-sleep builds keep the verified DATA for a cold boot after sleep. */
 	if (b->soc->sleep_warm || b->soc->sleep_cold) {
