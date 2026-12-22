@@ -796,14 +796,16 @@ static void glue_flush_endpoints_drains_wq(struct kunit *test)
 	g->h.dpdev_ep = dpdev_ep;
 	g->h.if_ep = if_ep;
 
-	INIT_WORK(&w1.work, glue_flush_work_fn);
-	INIT_WORK(&w2.work, glue_flush_work_fn);
+	INIT_WORK_ONSTACK(&w1.work, glue_flush_work_fn);
+	INIT_WORK_ONSTACK(&w2.work, glue_flush_work_fn);
 	queue_work(dpdev_ep->wq, &w1.work);
 	queue_work(if_ep->wq, &w2.work);
 
 	dcp_hdcp_flush_endpoints(&g->dcp);
 	destroy_workqueue(dpdev_ep->wq);
 	destroy_workqueue(if_ep->wq);
+	destroy_work_on_stack(&w1.work);
+	destroy_work_on_stack(&w2.work);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w1.ran), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w2.ran), 1);
 

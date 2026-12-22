@@ -1045,6 +1045,8 @@ static void dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits(struct kunit *test)
 	struct snd_mask m;
 	unsigned int i;
 
+	/* snd_mask_any() sets only the words that hold formats. */
+	snd_mask_none(&m);
 	snd_mask_any(&m);
 	dcpaud_legacy_poison_stack();
 	KUNIT_ASSERT_EQ(test, dcpaud_refine_fmt_mask(&m, mask), 1);
