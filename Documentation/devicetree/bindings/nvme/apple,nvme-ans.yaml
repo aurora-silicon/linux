@@ -50,6 +50,7 @@ properties:
       - description: ANS2 co-processor control registers
       - description: NVMMU registers, a separate region since T8132 (and
           on T604x)
+      - description: Optional AXI2AF idle fabric gating registers (T6041)
 
   reg-names:
     oneOf:
@@ -58,6 +59,7 @@ properties:
           - const: nvme
           - const: ans
           - const: nvmmu
+          - const: axi2af
       - items:
           - const: nvme
           - const: nvmmu
@@ -190,6 +192,21 @@ allOf:
           maxItems: 2
         reg-names:
           maxItems: 2
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6050-nvme-ans2
+              - apple,t8132-nvme-ans2
+              - apple,t8140-nvme-ans2
+    then:
+      properties:
+        reg:
+          maxItems: 3
+        reg-names:
+          maxItems: 3
 
   - if:
       properties:
