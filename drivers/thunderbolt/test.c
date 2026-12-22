@@ -4847,7 +4847,7 @@ static void tb_test_dp_shared_rate_hold_frozen(struct kunit *test)
 }
 
 /*
- * TB_HOST_DP_SHARED_RATE: when two HBR3 DP OUT sinks share a host router and
+ * TB_HOST_DP_SHARED_HBR3: when two HBR3 DP OUT sinks share a host router and
  * at least one is capped at <= 2 lanes, pairing shares HBR3 (8100 Mb/s) so
  * both streams can run HBR3 x2 instead of starving the 2-lane sink at HBR2 x2.
  * Two 4-lane sinks, any HBR2-only sink, an active 4-lane HBR3 tunnel, or an
@@ -4859,6 +4859,7 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
 	struct tb_tunnel *a, *b;
 
+	cm->nhi.host_dp_policy |= TB_HOST_DP_SHARED_HBR3;
 	list_add_tail(&cm->host->ports[5].list, resources);
 	list_add_tail(&cm->host->ports[6].list, resources);
 	list_add_tail(&cm->dev->ports[13].list, resources);
@@ -4918,6 +4919,41 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 
 	INIT_LIST_HEAD(resources);
 	tb_test_cm_dp_tunnel_put(b);
+	put_device(&cm->tb->dev);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE without TB_HOST_DP_SHARED_HBR3 (M1 Pro/Max): the
+ * sinks that share HBR3 above get HBR2, whatever their lanes. A dock with a
+ * 2-lane HBR3 DP OUT next to a 4-lane one keeps both tunnels at HBR2.
+ */
+static void tb_test_dp_shared_rate_no_hbr3(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+
+	KUNIT_ASSERT_FALSE(test, cm->nhi.host_dp_policy & TB_HOST_DP_SHARED_HBR3);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+
+	cm->regs[1][13][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X4;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* The same sinks share HBR3 once the host may. */
+	cm->nhi.host_dp_policy |= TB_HOST_DP_SHARED_HBR3;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	mutex_unlock(&cm->tb->lock);
+
+	INIT_LIST_HEAD(resources);
 	put_device(&cm->tb->dev);
 }
 
@@ -6056,6 +6092,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_handoff),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_frozen),
 	KUNIT_CASE(tb_test_dp_shared_rate_narrow_hbr3),
+	KUNIT_CASE(tb_test_dp_shared_rate_no_hbr3),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),

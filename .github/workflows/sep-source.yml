@@ -17,6 +17,7 @@ on:
       - 'drivers/usb/dwc3/**'
       - 'drivers/phy/apple/**'
       - 'include/linux/phy/apple-atc.h'
+      - 'rust/kernel/ratelimit.rs'
       - 'scripts/ci/apple-dwc3-atc-compile.sh'
       - '.github/workflows/sep-source.yml'
 
@@ -42,6 +43,7 @@ jobs:
             include/linux/apple-sep-hdcp.h
             include/uapi/linux/apple-sep.h
             tools/aurora-sep/**
+            rust/kernel/ratelimit.rs
       - name: Check biometric ioctl ABI sizes
         run: |
           cat > /tmp/sep-abi.c <<'EOF'

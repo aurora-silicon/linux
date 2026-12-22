@@ -82,8 +82,13 @@ static void dcp_peer_sync_retired_v27(struct apple_dcp *dcp,
 static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 				  bool invalidate_mode)
 {
+	/* For the holds of the stop, which must not fail once the engines stopped */
+	struct iomfb_scanout_h17p *spare __free(kfree) = kzalloc_obj(*spare);
 	__le32 manage = 0;
 	int ret;
+
+	if (!spare)
+		return -ENOMEM;
 
 	/* Setting the digital-out mode: pair API power0, 100ms,
 	 * then manage_elements(false), A362, on each engine before A365.
@@ -121,12 +126,15 @@ static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 	 * the single-pipe handler and mark the peer crashed.
 	 */
 	dcp_peer_sync_retired_v27(dcp, peer);
-	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-		guard(mutex)(&dcp->iomfb.lock);
-		iomfb_release_dropped_h17p(dcp);
-	}
 	{
+		guard(mutex)(&dcp->iomfb.lock);
 		guard(mutex)(&dcp_peer_lock);
+		/*
+		 * No proof that the peer stopped reading what it was sent: keep
+		 * those framebuffers (iomfb_peer_stopped_h17p()).
+		 */
+		if (dcp->peer_frames.armed || dcp->iomfb.sent_peers)
+			iomfb_peer_stopped_h17p(dcp, peer, &spare);
 		/* Pair with smp_load_acquire() in dcp_peer_stop_v27() so mode_state.valid == false is visible first. */
 		smp_wmb();
 		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {

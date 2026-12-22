@@ -439,6 +439,7 @@ struct apple_dcp {
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
+	unsigned char missing_edid_retries;
 	bool desktop_external, ext272_pipe_off;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
@@ -490,6 +491,7 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static inline void dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];
@@ -728,6 +730,7 @@ static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
+static void dcp_hdr_metadata_replay(struct apple_dcp *d) { (void)d; }
 static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const char *what, int ret)

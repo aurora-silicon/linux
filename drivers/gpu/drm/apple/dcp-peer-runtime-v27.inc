@@ -396,6 +396,32 @@ static bool dcp_peer_unavailable_v27(struct apple_dcp *dcp, u32 clock_khz)
 	       !dcp_peer_matches_v27(dcp, peer);
 }
 
+/*
+ * Whether an engine pair may scan out @dcp's display at its next mode set:
+ * the firmware decides that there (requires_merge, dcp_peer_install_video_v27()),
+ * for some timings one engine could drive too, once its display hints have
+ * reserved a peer (dcp_peer_hints_v27()).
+ */
+bool dcp_peer_may_pair_v27(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       (dcp->hw.v27_peer_role == DCP_PEER_AUTO ||
+		dcp->hw.v27_peer_role == DCP_PEER_PRIMARY);
+}
+
+/*
+ * Each engine's width while a pair scans out @dcp's display, at which its
+ * presents are split (dcp_peer_split_swap_v27()), or 0 for one engine. Set
+ * by a mode set of the display, before its planes are updated.
+ */
+u32 dcp_peer_split_width_v27(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->peer_frames.active))
+		return 0;
+	guard(mutex)(&dcp_peer_lock);
+	return dcp->peer_frames.active ? dcp->peer_tiling.width : 0;
+}
+
 /* A timing only a pair drives, while the platform limit leaves no pair. */
 bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
 {

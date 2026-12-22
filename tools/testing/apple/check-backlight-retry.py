@@ -71,6 +71,7 @@ static inline u64 mul_u32_u32(u32 a,u32 b) {return (u64)a*b;}
 #define IOMFB_OPAQUE_X_WAITING 0
 #define IOMFB_OPAQUE_X_NEEDED 1
 #define DCP_FIRMWARE_V_27_0 27
+#define SWAP_SURFACES 4
 #define list_for_each_entry_safe(p,n,h,m) for((void)(n),(p)=NULL;(p)&&(h)->empty;)
 #define list_del(x) ((void)(x))
 struct iomfb_scanout_h17p {int link;};
@@ -79,7 +80,7 @@ struct work_struct {int id;};struct delayed_work {struct work_struct work;};
 struct list_head {int empty;};
 struct iomfb_transaction {
  struct dcp_backlight_present backlight;
- bool backlight_reserved,backlight_failed,brightness_only,completed;
+ bool backlight_reserved,backlight_failed,brightness_only,completed,shown;
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
@@ -90,10 +91,15 @@ struct apple_dcp {
   struct delayed_work timeout,backlight_retry;struct work_struct work;
   struct list_head pending,dropped;int opaque_x_state,callback_count;
   struct iomfb_scanout_h17p *scanout;
+  u32 sent_swap_id;u8 sent_peer;
  } iomfb;
 };
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
 static void *system_dfl_wq;
+static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
+static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}
+static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
+static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
 static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
@@ -143,7 +149,7 @@ int main(void) {
  assert(d.iomfb.scanout == &scanout);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
- reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, true));iomfb_queue_advance(&d);
+ reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, 0, true));iomfb_queue_advance(&d);
  assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
  /* A replay re-presents the retained scanout as it is, indicator slot included. */
  assert(d.iomfb.scanout == &scanout);

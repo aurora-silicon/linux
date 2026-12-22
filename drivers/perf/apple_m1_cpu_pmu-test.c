@@ -1072,6 +1072,242 @@ static void m1pmu_test_sysfs_events_round_trip(struct kunit *test)
 	}
 }
 
+struct m1pmu_irq_test_ctx {
+	u64 overflow;
+	unsigned int stop_calls;
+	unsigned int start_calls;
+	unsigned int clear_iact_calls;
+	unsigned int update_calls[M1_PMU_NR_COUNTERS];
+	unsigned int set_period_calls[M1_PMU_NR_COUNTERS];
+	unsigned int overflow_calls[M1_PMU_NR_COUNTERS];
+	int set_period_ret[M1_PMU_NR_COUNTERS];
+	u64 sample_period[M1_PMU_NR_COUNTERS];
+	struct pt_regs *sample_regs[M1_PMU_NR_COUNTERS];
+	struct perf_event *stop_on_overflow;
+	bool running;
+};
+
+static struct m1pmu_irq_test_ctx *m1pmu_irq_ctx;
+
+static u64 m1pmu_test_read_overflow(void)
+{
+	return m1pmu_irq_ctx->overflow;
+}
+
+static void m1pmu_test_clear_iact(void)
+{
+	m1pmu_irq_ctx->clear_iact_calls++;
+}
+
+static void m1pmu_test_pmu_stop(struct arm_pmu *cpu_pmu)
+{
+	m1pmu_irq_ctx->stop_calls++;
+	m1pmu_irq_ctx->running = false;
+}
+
+static void m1pmu_test_pmu_start(struct arm_pmu *cpu_pmu)
+{
+	m1pmu_irq_ctx->start_calls++;
+	m1pmu_irq_ctx->running = true;
+}
+
+static u64 m1pmu_test_event_update(struct perf_event *event)
+{
+	m1pmu_irq_ctx->update_calls[event->hw.idx]++;
+	return 0;
+}
+
+static int m1pmu_test_event_set_period(struct perf_event *event)
+{
+	int idx = event->hw.idx;
+
+	m1pmu_irq_ctx->set_period_calls[idx]++;
+	return m1pmu_irq_ctx->set_period_ret[idx];
+}
+
+static int m1pmu_test_event_overflow(struct perf_event *event,
+				     struct perf_sample_data *data,
+				     struct pt_regs *regs)
+{
+	int idx = event->hw.idx;
+
+	m1pmu_irq_ctx->overflow_calls[idx]++;
+	m1pmu_irq_ctx->sample_period[idx] = data->period;
+	m1pmu_irq_ctx->sample_regs[idx] = regs;
+	if (m1pmu_irq_ctx->stop_on_overflow)
+		m1pmu_irq_ctx->stop_on_overflow->hw.state |= PERF_HES_STOPPED;
+	return 0;
+}
+
+static const struct m1_pmu_irq_ops m1pmu_test_irq_ops = {
+	.read_overflow		= m1pmu_test_read_overflow,
+	.clear_iact		= m1pmu_test_clear_iact,
+	.event_update		= m1pmu_test_event_update,
+	.event_set_period	= m1pmu_test_event_set_period,
+	.event_overflow		= m1pmu_test_event_overflow,
+};
+
+static struct perf_event *m1pmu_test_slot_event(struct kunit *test,
+						struct arm_pmu *pmu,
+						struct pmu_hw_events *cpuc,
+						int idx, int state,
+						u64 last_period)
+{
+	struct perf_event *event;
+
+	event = m1pmu_test_event(test, pmu, PERF_TYPE_RAW, 0x02);
+	event->hw.idx = idx;
+	event->hw.state = state;
+	event->hw.last_period = last_period;
+	cpuc->events[idx] = event;
+	return event;
+}
+
+/* Only active events whose overflow bit is set in PMSR are updated. */
+static void m1pmu_test_handle_irq_filters_overflow(struct kunit *test)
+{
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,firestorm-pmu");
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct m1pmu_irq_test_ctx ctx = { .running = true };
+	struct pt_regs regs = { };
+	irqreturn_t ret;
+
+	pmu->stop = m1pmu_test_pmu_stop;
+	pmu->start = m1pmu_test_pmu_start;
+
+	m1pmu_test_slot_event(test, pmu, cpuc, 0, 0, 10000);
+	m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 50000);
+	m1pmu_test_slot_event(test, pmu, cpuc, 2,
+			      PERF_HES_STOPPED | PERF_HES_UPTODATE, 20000);
+	ctx.set_period_ret[0] = 1;
+	ctx.set_period_ret[1] = 1;
+	ctx.set_period_ret[2] = 1;
+	ctx.overflow = BIT_ULL(0) | BIT_ULL(2) | BIT_ULL(3);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx.running);
+
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.sample_period[0], 10000ULL);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.sample_regs[0], &regs);
+
+	/* Non-overflowed active counter and stopped counter stay untouched. */
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[2], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[2], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[2], 0U);
+}
+
+/* Spurious, empty-slot, stopped-slot, or out-of-mask overflows return IRQ_NONE. */
+static void m1pmu_test_handle_irq_no_active_overflow(struct kunit *test)
+{
+	static const u64 masks[] = {
+		0,
+		BIT_ULL(2),
+		BIT_ULL(3),
+		BIT_ULL(8) | BIT_ULL(9),
+	};
+	unsigned int i, slot;
+
+	for (i = 0; i < ARRAY_SIZE(masks); i++) {
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t8140-pmu");
+		struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+		struct m1pmu_irq_test_ctx ctx = { };
+		struct pt_regs regs = { };
+		irqreturn_t ret;
+
+		pmu->stop = m1pmu_test_pmu_stop;
+		pmu->start = m1pmu_test_pmu_start;
+
+		m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 1000);
+		m1pmu_test_slot_event(test, pmu, cpuc, 2,
+				      PERF_HES_STOPPED, 1000);
+		m1pmu_test_slot_event(test, pmu, cpuc, 8, 0, 1000);
+		ctx.overflow = masks[i];
+
+		m1pmu_irq_ctx = &ctx;
+		ret = __m1_pmu_handle_irq(pmu, cpuc, &regs,
+					  &m1pmu_test_irq_ops);
+		m1pmu_irq_ctx = NULL;
+
+		KUNIT_EXPECT_EQ_MSG(test, ret, IRQ_NONE, "mask 0x%llx",
+				    masks[i]);
+		KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 1U);
+		KUNIT_EXPECT_EQ(test, ctx.stop_calls, 0U);
+		KUNIT_EXPECT_EQ(test, ctx.start_calls, 0U);
+		KUNIT_EXPECT_FALSE(test, ctx.running);
+		for (slot = 0; slot < M1_PMU_NR_COUNTERS; slot++) {
+			KUNIT_EXPECT_EQ(test, ctx.update_calls[slot], 0U);
+			KUNIT_EXPECT_EQ(test, ctx.set_period_calls[slot], 0U);
+			KUNIT_EXPECT_EQ(test, ctx.overflow_calls[slot], 0U);
+		}
+	}
+}
+
+/* Mid-period reload and sibling throttling during a multi-counter PMI. */
+static void m1pmu_test_handle_irq_multi_and_throttle(struct kunit *test)
+{
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,icestorm-pmu");
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+	struct m1pmu_irq_test_ctx ctx = { .running = true };
+	struct perf_event *ev_b;
+	struct pt_regs regs = { };
+	irqreturn_t ret;
+
+	pmu->stop = m1pmu_test_pmu_stop;
+	pmu->start = m1pmu_test_pmu_start;
+
+	/* Overflowed counter whose period is not yet exhausted still handles IRQ. */
+	m1pmu_test_slot_event(test, pmu, cpuc, 0, 0, 10000);
+	ctx.set_period_ret[0] = 0;
+	ctx.overflow = BIT_ULL(0);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.clear_iact_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 0U);
+
+	/* If counter 0's overflow handler stops counter 1, skip counter 1. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.running = true;
+	ev_b = m1pmu_test_slot_event(test, pmu, cpuc, 1, 0, 20000);
+	ctx.set_period_ret[0] = 1;
+	ctx.set_period_ret[1] = 1;
+	ctx.stop_on_overflow = ev_b;
+	ctx.overflow = BIT_ULL(0) | BIT_ULL(1);
+
+	m1pmu_irq_ctx = &ctx;
+	ret = __m1_pmu_handle_irq(pmu, cpuc, &regs, &m1pmu_test_irq_ops);
+	m1pmu_irq_ctx = NULL;
+
+	KUNIT_EXPECT_EQ(test, ret, IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.update_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.set_period_calls[1], 0U);
+	KUNIT_EXPECT_EQ(test, ctx.overflow_calls[1], 0U);
+}
+
 static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_match_table_complete),
 	KUNIT_CASE_PARAM(m1pmu_test_variant_init,
@@ -1102,6 +1338,9 @@ static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_pmuv3_placeable),
 	KUNIT_CASE(m1pmu_test_sysfs),
 	KUNIT_CASE(m1pmu_test_sysfs_events_round_trip),
+	KUNIT_CASE(m1pmu_test_handle_irq_filters_overflow),
+	KUNIT_CASE(m1pmu_test_handle_irq_no_active_overflow),
+	KUNIT_CASE(m1pmu_test_handle_irq_multi_and_throttle),
 	{}
 };
 

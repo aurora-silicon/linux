@@ -135,6 +135,15 @@ properties:
       the sensor's SPI bus (a desktop without built-in Touch ID). The SEP
       runs without biometrics.
 
+  apple,firmware-gated-biometric-sensor:
+    type: boolean
+    description:
+      The board's devicetree enables the fingerprint sensor's SPI controller
+      by default and the bootloader disables that controller when the hardware
+      SKU has no built-in sensor. When present, a disabled sensor controller
+      at handoff means the sensor is physically absent and must not be
+      re-enabled by the SEP driver.
+
   status: true
 
 required:
