@@ -24,6 +24,9 @@ MUTATIONS = {
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # A failed M1 PMP recovery is known before tasks freeze.
+    "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
+    "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -35,8 +38,8 @@ args = parser.parse_args()
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
-sleep_t6040 = (root / "drivers/soc/apple/sleep-t6040.h").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
+pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
@@ -64,6 +67,10 @@ functions |= {
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
+for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
+    functions[name] = function(pmp, name)
+
+assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
@@ -94,13 +101,14 @@ assert re.search(
     function(acio, "apple_cio_probe"),
 )
 
-# T6040 requires apple_sep for deep sleep.
-t6040_soc = re.search(
-    r"^static const struct apple_sleep_soc t6040_sleep_soc = \{(.*?)^\};",
-    sleep_t6040,
-    re.M | re.S,
-)
-assert t6040_soc and ".require_enclave = true," in t6040_soc[1], "t6040_sleep_soc"
+# These SoCs require apple_sep for deep sleep.
+for soc in ("t6040", "t8103"):
+    desc = re.search(
+        r"^static const struct apple_sleep_soc " + soc + r"_sleep_soc = \{(.*?)^\};",
+        (root / f"drivers/soc/apple/sleep-{soc}.h").read_text(),
+        re.M | re.S,
+    )
+    assert desc and ".require_enclave = true," in desc[1], soc + "_sleep_soc"
 
 fixture = Path(__file__).with_suffix(".c").read_text()
 actual = structure(sleep, "apple_sleep_deep_veto") + "".join(functions.values())
