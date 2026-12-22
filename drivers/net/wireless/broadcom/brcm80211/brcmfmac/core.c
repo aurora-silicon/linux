@@ -1427,8 +1427,8 @@ static int brcmf_revinfo_read(struct seq_file *s, void *data)
 
 /*
  * Serialize arming from debugfs reset and brcmf_fw_crashed() against
- * teardown.  The remove path sets ->removing and drains the work while
- * holding bus_reset_lock, so a racing armer is either drained or skips it.
+ * teardown.  The remove path sets ->removing under bus_reset_lock and then
+ * drains the work, so a racing armer is either drained or skips it.
  * The reset runs on a freezable workqueue so that it never overlaps a system
  * sleep transition: one armed while devices suspend runs after the resume.
  */
@@ -1442,12 +1442,22 @@ void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
 
 void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
 {
+	struct brcmf_pub *drvr;
+
 	mutex_lock(&bus_if->bus_reset_lock);
 	bus_if->removing = true;
-	/* Set up only by brcmf_attach(), once the firmware has loaded. */
-	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
-		cancel_work_sync(&bus_if->drvr->bus_reset);
+	drvr = bus_if->drvr;
 	mutex_unlock(&bus_if->bus_reset_lock);
+
+	/*
+	 * The work can't be armed any more. Wait for it without the lock: the
+	 * reset waits for the interrupt thread, which may want the lock to
+	 * report a crash.
+	 *
+	 * Set up only by brcmf_attach(), once the firmware has loaded.
+	 */
+	if (drvr && drvr->bus_reset.func)
+		cancel_work_sync(&drvr->bus_reset);
 }
 
 void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
@@ -2154,6 +2164,71 @@ static void brcmf_ndtable_snapshot_and_notifier_test(struct kunit *test)
 }
 #endif
 
+struct brcmf_test_reset {
+	struct brcmf_pub drvr;
+	struct brcmf_bus bus;
+	struct completion started;
+	bool got_lock;
+};
+
+static struct brcmf_test_reset *brcmf_test_reset_init(struct kunit *test,
+						      work_func_t reset)
+{
+	struct brcmf_test_reset *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mutex_init(&ctx->bus.bus_reset_lock);
+	init_completion(&ctx->started);
+	ctx->bus.drvr = &ctx->drvr;
+	ctx->drvr.bus_if = &ctx->bus;
+	INIT_WORK(&ctx->drvr.bus_reset, reset);
+	return ctx;
+}
+
+/* Does what the interrupt thread does that a reset waits for. */
+static void brcmf_test_reset_takes_lock(struct work_struct *work)
+{
+	struct brcmf_test_reset *ctx =
+		container_of(work, struct brcmf_test_reset, drvr.bus_reset);
+	int i;
+
+	complete(&ctx->started);
+	for (i = 0; i < 100 && !READ_ONCE(ctx->bus.removing); i++)
+		msleep(20);
+	for (i = 0; i < 20 && !ctx->got_lock; i++) {
+		msleep(20);
+		ctx->got_lock = mutex_trylock(&ctx->bus.bus_reset_lock);
+	}
+	if (ctx->got_lock)
+		mutex_unlock(&ctx->bus.bus_reset_lock);
+}
+
+static void brcmf_bus_cancel_reset_drops_lock_test(struct kunit *test)
+{
+	struct brcmf_test_reset *ctx =
+		brcmf_test_reset_init(test, brcmf_test_reset_takes_lock);
+
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0);
+	brcmf_bus_cancel_reset_work(&ctx->bus);
+	KUNIT_EXPECT_TRUE(test, ctx->got_lock);
+
+	/* Nothing may arm the work while the device goes away. */
+	brcmf_bus_schedule_reset(&ctx->bus);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ctx->drvr.bus_reset));
+}
+
+static struct kunit_case brcmf_bus_reset_cases[] = {
+	KUNIT_CASE(brcmf_bus_cancel_reset_drops_lock_test),
+	{}
+};
+
+static struct kunit_suite brcmf_bus_reset_suite = {
+	.name = "brcmfmac-bus-reset",
+	.test_cases = brcmf_bus_reset_cases,
+};
+
 static struct kunit_case brcmf_multicast_teardown_cases[] = {
 	KUNIT_CASE(brcmf_multicast_snapshot_test),
 	KUNIT_CASE(brcmf_netdev_uninit_cancels_works_test),
@@ -2170,5 +2245,5 @@ static struct kunit_suite brcmf_multicast_teardown_suite = {
 	.test_cases = brcmf_multicast_teardown_cases,
 };
 
-kunit_test_suite(brcmf_multicast_teardown_suite);
+kunit_test_suites(&brcmf_multicast_teardown_suite, &brcmf_bus_reset_suite);
 #endif
