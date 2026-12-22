@@ -6,6 +6,8 @@
 #
 # Usage: repackage.sh DISTRO CHECKOUT ARCHIVE COMMIT RELEASE OUT
 #
+# Run it on arm64: a cross build leaves out Debian's and Ubuntu's headers.
+#
 # The packages are unsigned. Each distribution signs and publishes in its own
 # repository; no signing key is available here.
 set -euo pipefail
@@ -37,10 +39,8 @@ debian | ubuntu)
 	fi
 	image=debian:testing keyring=
 	if [[ $distro == ubuntu ]]; then image=ubuntu:26.04 keyring=ubuntu-keyring; fi
-	cross=
-	if [[ $(uname -m) != aarch64 ]]; then cross=--cross; fi
 	mkdir -p out/packages
-	"${run[@]}" --privileged -e CROSS="$cross" -e KEYRING="$keyring" \
+	"${run[@]}" --privileged -e KEYRING="$keyring" \
 		-e BUILDER_UID="$(id -u)" "$image" bash -euo pipefail -c '
 		apt-get update -qq
 		DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -51,7 +51,7 @@ debian | ubuntu)
 			useradd --create-home --uid "$BUILDER_UID" "$builder"
 		}
 		usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$builder"
-		runuser -u "$builder" -- env AURORA_BUILD_JOBS="$(nproc)" scripts/build-package $CROSS linux-aurora
+		runuser -u "$builder" -- env AURORA_BUILD_JOBS="$(nproc)" scripts/build-package linux-aurora
 	'
 	cp out/packages/*.deb "$out/"
 	;;

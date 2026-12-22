@@ -41,23 +41,21 @@ jobs:
       ${{ github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          (matrix.arch == 'arm64' && 'namespace-profile-linux-arm64-8x16' ||
-           'namespace-profile-linux-amd64-build') ||
-          (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {name: debian, repository: aurora-silicon/debian-aurora, arch: amd64,
+          - {name: debian, repository: aurora-silicon/debian-aurora,
              ref: feat/linux-aurora-shared-build-20261221}
-          - {name: ubuntu, repository: aurora-silicon/ubuntu-aurora, arch: amd64,
+          - {name: ubuntu, repository: aurora-silicon/ubuntu-aurora,
              ref: feat/linux-aurora-shared-build-20261221}
-          - {name: arch, repository: aurora-silicon/alarm-aurora, arch: arm64,
+          - {name: arch, repository: aurora-silicon/alarm-aurora,
              ref: feat/linux-aurora-74-after-beta3-20261222}
-          - {name: fedora, repository: aurora-silicon/fedora-aurora, arch: arm64,
+          - {name: fedora, repository: aurora-silicon/fedora-aurora,
              ref: feat/kernel-aurora-shared-build-20261221}
-          - {name: nixos, repository: aurora-silicon/nixos-aurora, arch: arm64,
+          - {name: nixos, repository: aurora-silicon/nixos-aurora,
              ref: feat/kernel-shared-build-20261221}
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +69,7 @@ jobs:
           repository: ${{ matrix.repository }}
           ref: ${{ matrix.ref }}
           # Debian and Ubuntu date the changelog from the recipe's last commit.
-          fetch-depth: ${{ matrix.arch == 'amd64' && '0' || '1' }}
+          fetch-depth: ${{ (matrix.name == 'debian' || matrix.name == 'ubuntu') && '0' || '1' }}
           persist-credentials: false
           path: distro
       - uses: actions/download-artifact@v4
