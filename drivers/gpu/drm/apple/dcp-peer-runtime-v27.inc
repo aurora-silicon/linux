@@ -533,6 +533,7 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 static bool dcp_peer_stop_needed_v27(struct apple_dcp *dcp)
 {
 	return smp_load_acquire(&dcp->peer_frames.active) ||
+	       (dcp->hw.v27_peer_role == DCP_PEER_SHARED && READ_ONCE(dcp->peer_tiling.vftg)) ||
 	       (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
 		(READ_ONCE(dcp->peer_tiling.vftg) || READ_ONCE(dcp->peer_stop_owed)));
 }
@@ -772,6 +773,9 @@ struct apple_dcp *dcp_peer_scanout_v27(struct apple_dcp *dcp)
 	struct apple_dcp *peer;
 
 	if (!dcp_peer_stop_needed_v27(dcp))
+		return NULL;
+	/* A half-made pair of these shows nothing: the stop clears it up. */
+	if (dcp->hw.v27_peer_role == DCP_PEER_SHARED && !smp_load_acquire(&dcp->peer_frames.active))
 		return NULL;
 	guard(mutex)(&dcp_peer_lock);
 	if (!dcp->peer_frames.active)
