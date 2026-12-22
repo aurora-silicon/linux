@@ -3682,6 +3682,13 @@ impl SksmComputeGraph {
             return None;
         }
         let slot = KBox::<ReclaimedComputeBulk>::new_uninit(GFP_KERNEL).ok()?;
+        let fw = self.fw.clone();
+        // Hold the kick gate across `release_freelist()` so `stage_c_drain()` waits
+        // for completion instead of stopping firmware mid-release and poisoning the ctx.
+        let _gate = fw.try_enter_kick_gate()?;
+        if fw.is_sleep_paused_or_parked() {
+            return None;
+        }
         if self.pool_used {
             if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return None;
@@ -3690,6 +3697,7 @@ impl SksmComputeGraph {
             self.needs_reconfig = true;
             self.pool_used = false;
         }
+        drop(_gate);
         let bulk = self.bulk.take()?;
         let grown_pool = self.grown_pool.take();
         self.g18_hwm = None;
@@ -4628,9 +4636,23 @@ impl SksmRenderGraph {
             return None;
         }
         let slot = KBox::<ReclaimedRenderBulk>::new_uninit(GFP_KERNEL).ok()?;
+        let fw = self.fw.clone();
         // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
-        // commit an extension concurrently.
-        self.unpublish_tvb();
+        // commit an extension concurrently, and hold the kick gate across freelist release
+        // so `stage_c_drain()` waits instead of stopping firmware mid-release. Lock order
+        // matches `reply_tvb` and `shrink_grown_tvb_take`: `tvb_growth` -> nonblocking gate.
+        let _gate = {
+            let _growth = self.tvb_growth.lock();
+            let gate = fw.try_enter_kick_gate()?;
+            if fw.is_sleep_paused_or_parked() {
+                return None;
+            }
+            if self.tvb_published {
+                fw.unregister_tvb(self.pb_slot, self.pb_token);
+                self.tvb_published = false;
+            }
+            gate
+        };
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() {
                 return None;
@@ -4639,6 +4661,7 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
+        drop(_gate);
         let tvb_exts = {
             let mut tg = self.tvb_growth.lock();
             tg.grown = 0;
