@@ -485,8 +485,7 @@ impl V27_2SocParams {
     /// queues busy, a command can stop making progress until the firmware's compute watchdog
     /// kills it (linux#7359). M1 Max and Ultra share the GPU design but have not been tested.
     /// The cost: the queue runs in order, so a job waits for all compute queued before it, other
-    /// programs' too. A render that waits for such a job is late as well, and while it is pending
-    /// it holds back other programs' renders.
+    /// programs' too, and a render that waits for such a job is late as well.
     pub(crate) const fn single_compute_queue(&self) -> bool {
         self.gpu_core_id == GPU_CORE_G13S
     }

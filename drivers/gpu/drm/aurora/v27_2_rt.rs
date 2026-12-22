@@ -3265,6 +3265,13 @@ impl Tier3Runtime {
         ])
     }
 
+    /// Whether a render that waits for compute is held back on the CPU instead of being published
+    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
+    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
+        self.soc.single_compute_queue()
+    }
+
     #[inline]
     pub(crate) fn source_gen(&self) -> u64 {
         TIER3_SOURCE_GEN_TAG | u64::from(self.recovery_gen.load(Ordering::Acquire))
