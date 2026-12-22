@@ -486,11 +486,12 @@ config APPLE_T8132_PLATFORM_HANDOFF
 	depends on OF_DYNAMIC && OF_FLATTREE
 	default y if APPLE_PMP
 	help
-	  Supply missing cache and PMC descriptions, and the J713 board's PMGR
-	  availability/ownership policy, for the original loader tree before devices
-	  are populated. Native memory-controller descriptions take precedence.
-	  Required for that legacy tree to keep inaccessible PMGR domains from
-	  probing; kernels using the complete J713 DT do not require this adapter.
+	  Supply missing cache and PMC descriptions, the availability of PMGR
+	  domains that state none, and which domains belong to the firmware,
+	  before devices are populated.
+	  Native memory-controller descriptions take precedence. Required for
+	  such trees to keep inaccessible PMGR domains from probing; a tree that
+	  describes all of this does not require this adapter.
 
 config APPLE_T8132_PLATFORM_KUNIT_TEST
 	tristate "KUnit tests for T8132 platform descriptions" if !KUNIT_ALL_TESTS
@@ -498,7 +499,7 @@ config APPLE_T8132_PLATFORM_KUNIT_TEST
 	default KUNIT_ALL_TESTS
 	help
 	  Check live OF descriptions after the compatibility initcall runs.
-	  Tests require a J713 description; a QEMU fixture can supply a legacy
+	  Tests require a T8132 description; a QEMU fixture can supply a legacy
 	  tree without enabling any Apple hardware drivers. These tests only
 	  read metadata and never access the described MMIO resources.
 
