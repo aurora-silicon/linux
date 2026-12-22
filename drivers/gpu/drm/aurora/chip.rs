@@ -2570,6 +2570,7 @@ const fn classic_42(
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
+            | CHIP_F_ZLS_DEPTH_ONLY
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
@@ -2795,7 +2796,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         2,
         0x02_9000_0000,
@@ -2818,7 +2819,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2835,7 +2836,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2851,7 +2852,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2873,8 +2874,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_PMP_GPU_PREP
             | CHIP_F_IDLE_POWER_OFF
             | CHIP_F_INC_PER_BINDING
-            | CHIP_F_SOFT_FAULTS_DEFAULT
-            | CHIP_F_ZLS_DEPTH_ONLY,
+            | CHIP_F_SOFT_FAULTS_DEFAULT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         8,
         0x03_0000_0000,

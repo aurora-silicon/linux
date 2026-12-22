@@ -110,7 +110,7 @@ pub(crate) struct RenderLimits {
     pub(crate) classic: bool,
     /// Only Tier 3 wires helper programs into the firmware command.
     pub(crate) scratch_va: Option<(u64, u64)>,
-    /// Classic G15S/G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+    /// Classic G15/G16 depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
     pub(crate) zls_depth_only: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
