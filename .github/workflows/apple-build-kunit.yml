@@ -228,8 +228,15 @@ jobs:
             flex bison bc pkg-config make perl
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Restore the layout-corrected bindgen
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/aurora-bindgen/build/bin
+            tools/aurora-bindgen/build/*/target/release/bindgen
+          key: aurora-bindgen-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('tools/aurora-bindgen/**') }}
       - name: Prepare the layout-corrected bindgen
-        run: python3 tools/aurora-bindgen/build.py
+        run: test -x tools/aurora-bindgen/build/bin/bindgen || python3 tools/aurora-bindgen/build.py
       - name: Configure as a Mac runs it
         run: |
           make LLVM=1 ARCH=arm64 rustavailable
@@ -344,12 +351,20 @@ jobs:
           bash scripts/ci/apple-apt-update.sh
           sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl qemu-system-arm
+      - name: Restore the layout-corrected bindgen
+        if: ${{ matrix.rust }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/aurora-bindgen/build/bin
+            tools/aurora-bindgen/build/*/target/release/bindgen
+          key: aurora-bindgen-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('tools/aurora-bindgen/**') }}
       - name: Pin the Rust toolchain and prepare bindgen
         if: ${{ matrix.rust }}
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
-          python3 tools/aurora-bindgen/build.py
+          test -x tools/aurora-bindgen/build/bin/bindgen || python3 tools/aurora-bindgen/build.py
       - name: Run ${{ matrix.suite }} on arm64 QEMU
         env:
           SUITES: ${{ matrix.suite }}
