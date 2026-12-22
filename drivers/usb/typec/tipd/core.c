@@ -2771,14 +2771,19 @@ static u64 cd321x_sleep_wake_events(const struct tps6598x *tps)
 bool cd321x_sleep_mask(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u64 event = 0, mask;
 	bool moved;
-	u64 event = 0;
 	u32 status;
 	int ret;
 
 	guard(mutex)(&tps->lock);
 	tps->sleep_masked = true;
-	ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_sleep_wake_events(tps));
+	ret = tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask);
+	/* A reset can leave no event, only its cleared mask, which the write below would hide */
+	if (!ret && mask != cd321x_irq_mask(tps))
+		cd321x_setup_restart(&cd321x->pm);
+	if (!ret)
+		ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, cd321x_sleep_wake_events(tps));
 	if (!ret)
 		ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
 	if (!ret && event)
