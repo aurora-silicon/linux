@@ -40,6 +40,7 @@
 #endif
 
 #include "dptxep.h"
+#include "dcp-mst-probe.h"
 #include "t8152_display.h"
 
 #define ATC_AON		0x1e00
@@ -760,8 +761,16 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 		goto out;
 	atc_route_stop(disp, atc);
 	ret = atc_route_start_sel(disp, atc, ATC_SEL_AUX0);
-	if (!ret)
+	if (!ret) {
 		ret = t8152_aux_read_edid(disp, atc->aux, buf, size);
+		if (apple_mst_probe_enabled()) {
+			char path[32];
+
+			snprintf(path, sizeof(path), "ATC%u", atc->index);
+			apple_mst_probe_run(disp->dev, path,
+					    t8152_aux_dpcd_readb, atc->aux);
+		}
+	}
 	atc_route_stop(disp, atc);
 	if (was_started) {
 		atc_route_start(disp, atc);

@@ -46,6 +46,7 @@
 #include "dcp-hdcp-tx.h"
 #include "dcp-hdcp-wire.h"
 #include "dcp-internal.h"
+#include "dcp-mst-probe.h"
 #include "iomfb_iboot.h"
 #include "t8132_ext_drm.h"
 
@@ -980,12 +981,18 @@ static void dcp_hdcp_relay_work(struct work_struct *work)
 {
 	struct dcp_hdcp *h = container_of(work, struct dcp_hdcp, relay_work);
 	struct apple_epic_service *service = dcp_hdcp_pin(h, &h->relay);
+	struct dcp_mst_sample sample;
+	bool probe;
 
 	if (!service)
 		return;
+	probe = apple_mst_probe_prepare(&sample, h->dcp, service);
+
 	/* The device service's information call, once after it is opened. */
 	dcp_hdcp_plain_call(service, DCP_HDCP_DEV_GROUP, DCP_HDCP_DEV_INFO,
 			    DCP_HDCP_DEV_INFO_LEN, 0);
+	if (probe)
+		apple_mst_probe_dcp_service(&sample, "dcpdp-hdcp");
 	afk_service_put(service);
 	dcp_hdcp_sync(h);
 }

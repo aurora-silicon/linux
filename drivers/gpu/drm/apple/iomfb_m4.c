@@ -56,6 +56,8 @@
 #include "dcp.h"
 #include "dcp-display-metadata.h"
 #include "dcp-edr.h"
+#include "dcp-hdcp-wire.h"
+#include "dcp-mst-probe.h"
 #include "dcp-sdr-edid.h"
 #include "dptx-service.h"
 #include "dptxep.h"
@@ -237,6 +239,9 @@ struct iomfb_m4 {
 	 */
 	struct apple_epic_service *ext_avserv;
 	unsigned int ext_avserv_gen;
+	/* The sink's dcpdp-device-epic for opt-in read-only MST probing (state_lock). */
+	struct apple_epic_service *ext_dpdev;
+	struct work_struct ext_mst_probe_work;
 	/* Probes again while the firmware has not read the sink yet (state_lock). */
 	struct delayed_work ext_edid_retry;
 	unsigned int ext_edid_retries;
@@ -3143,6 +3148,8 @@ static void iomfb_m4_ext_edid_retry_work(struct work_struct *work)
 	t8132_ext_drm_hotplug(dcp->dev);
 }
 
+static void iomfb_m4_ext_mst_probe_work(struct work_struct *work);
+
 int iomfb_m4_init(struct apple_dcp *owner)
 {
 	struct platform_device *pdev = to_platform_device(owner->dev);
@@ -3220,6 +3227,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	INIT_DELAYED_WORK(&dcp->ext_idle_work, iomfb_m4_ext_idle_work);
 	INIT_DELAYED_WORK(&dcp->ext_edid_retry, iomfb_m4_ext_edid_retry_work);
 	dcp->ext_bl_level = -1;
+	INIT_WORK(&dcp->ext_mst_probe_work, iomfb_m4_ext_mst_probe_work);
 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
 		ret = -EBUSY;
 		goto release;
@@ -3323,11 +3331,73 @@ static void dcp_m4_avserv_teardown(struct apple_epic_service *service)
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 }
 
+static void iomfb_m4_ext_mst_probe_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4,
+					    ext_mst_probe_work);
+	struct apple_epic_service *service;
+	unsigned long flags;
+	struct dcp_mst_sample sample;
+	bool probe;
+	void *info;
+
+	if (!apple_mst_probe_enabled())
+		return;
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	service = afk_service_get(dcp->ext_dpdev);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (!service)
+		return;
+	probe = apple_mst_probe_prepare(&sample, dcp->owner, service);
+	info = kzalloc(DCP_HDCP_DEV_INFO_LEN, GFP_KERNEL);
+	if (info) {
+		afk_service_call_timeout(service, DCP_HDCP_DEV_GROUP,
+					 DCP_HDCP_DEV_INFO, info,
+					 DCP_HDCP_DEV_INFO_LEN, 0, info,
+					 DCP_HDCP_DEV_INFO_LEN, 0, 250);
+		kfree(info);
+	}
+	if (probe)
+		apple_mst_probe_dcp_service(&sample, "dcpdp-m4");
+	afk_service_put(service);
+}
+
+static void dcp_m4_dpdev_init(struct apple_epic_service *service,
+			      const char *name, const char *class, s64 unit)
+{
+	struct iomfb_m4 *dcp = service->ep->dcp->v26_6;
+	unsigned long flags;
+
+	dcp_m4_probe_init(service, name, class, unit);
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_dpdev = service;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (apple_mst_probe_enabled())
+		schedule_work(&dcp->ext_mst_probe_work);
+}
+
+static void dcp_m4_dpdev_teardown(struct apple_epic_service *service)
+{
+	struct iomfb_m4 *dcp = service->ep->dcp->v26_6;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	if (dcp->ext_dpdev == service)
+		dcp->ext_dpdev = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+}
+
 static const struct apple_epic_service_ops dcp_m4_probe_ops[] = {
 	{
 		.name = "dcpav-service-epic",
 		.init = dcp_m4_avserv_init,
 		.teardown = dcp_m4_avserv_teardown,
+	},
+	{
+		.name = "dcpdp-device-epic",
+		.reusable = true,
+		.init = dcp_m4_dpdev_init,
+		.teardown = dcp_m4_dpdev_teardown,
 	},
 	{
 		.name = "*",
@@ -7856,6 +7926,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	cancel_delayed_work_sync(&dcp->gate_work);
 	iomfb_m4_ext_idle_close(owner, false);
 	cancel_delayed_work_sync(&dcp->ext_edid_retry);
+	cancel_work_sync(&dcp->ext_mst_probe_work);
 }
 
 static int iomfb_m4_status_show(struct seq_file *s, void *unused)

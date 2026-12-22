@@ -132,6 +132,7 @@ void t8152_aux_probe(struct t8152_display *disp, struct t8152_aux *aux,
 int t8152_aux_init(struct t8152_display *disp, struct t8152_aux *aux);
 int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size);
+int t8152_aux_dpcd_readb(void *ctx, u32 addr, u8 *val);
 
 /* t8152_typec.c, see also iomfb_iboot.h */
 int t8152_typec_init(struct t8152_display *disp);

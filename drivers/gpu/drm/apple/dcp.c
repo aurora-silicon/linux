@@ -86,6 +86,7 @@
 #include "dcp-fabric-effects.h"
 #include "dcp-fabric.h"
 #include "dcp-hdcp-drv.h"
+#include "dcp-mst-probe.h"
 #include "dcp-hdmi.h"
 #include "dcp-syslog.h"
 #include "dcp-refresh.h"

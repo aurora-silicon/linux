@@ -866,6 +866,17 @@ int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
 			    size_t output_pad, unsigned int timeout_ms,
 			    size_t *received, struct afk_ticket *ticket);
 
+/* Negative counts mean the transfer or header could not be verified. */
+struct afk_service_reply {
+	const char *mode;
+	s64 copied;
+	s64 declared;
+};
+
+int afk_service_call_observed(struct apple_epic_service *service, u16 group,
+			      u32 command, void *body, size_t len, unsigned int timeout_ms,
+			      struct afk_service_reply *reply);
+
 /* Strict variants return only firmware-reported bytes; legacy callers unchanged. */
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		const void *payload, size_t payload_len, void *output,

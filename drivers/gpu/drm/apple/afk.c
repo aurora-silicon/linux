@@ -4677,6 +4677,66 @@ int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
 	return ret;
 }
 
+/* Fixed-size in-place calls only. Keep the count separate from the body claim. */
+int afk_service_call_observed(struct apple_epic_service *service, u16 group,
+			      u32 command, void *body, size_t len, unsigned int timeout_ms,
+			      struct afk_service_reply *reply)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+	bool compact = READ_ONCE(ep->compact);
+	bool legacy = !compact && !ep->wire_v2;
+	size_t size, copied = 0, result;
+	struct epic_service_call *call;
+	u32 status;
+	int ret;
+
+	reply->copied = -1;
+	reply->declared = -1;
+	if (compact)
+		reply->mode = "compact";
+	else if (legacy)
+		reply->mode = "legacy";
+	else
+		reply->mode = ep->inline_v2 ? "inline" : "v2";
+
+	if (check_add_overflow(sizeof(*call), len, &size) || size > U32_MAX)
+		return -EOVERFLOW;
+	call = kvzalloc(size, GFP_KERNEL);
+	if (!call)
+		return -ENOMEM;
+	call->group = cpu_to_le16(group);
+	call->command = cpu_to_le32(command);
+	call->data_len = cpu_to_le32(len);
+	call->magic = cpu_to_le32(EPIC_SERVICE_CALL_MAGIC);
+	memcpy(call + 1, body, len);
+
+	/* Only the strict reply_len path reports the legacy byte count. */
+	ret = afk_send_command_common(service, EPIC_SUBTYPE_STD_SERVICE, call, size,
+				      call, size, &status, timeout_ms,
+				      legacy ? NULL : &copied, legacy ? &copied : NULL,
+				      NULL, true, false);
+	if (compact != READ_ONCE(ep->compact)) {
+		reply->mode = "changed";
+		ret = -ESTALE;
+	}
+	if (ret)
+		goto out;
+	if (status) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	reply->copied = copied;
+	if (afkv2_service_header_ok(call, copied, group, command))
+		reply->declared = le32_to_cpu(call->data_len);
+	ret = afkv2_service_reply_size(call, copied, group, command, len, &result);
+	if (!ret)
+		memcpy(body, call + 1, result);
+out:
+	kvfree(call);
+	return ret;
+}
+
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		const void *payload, size_t payload_len, void *output,
 		size_t output_len, u32 *retcode, size_t *reply_len)

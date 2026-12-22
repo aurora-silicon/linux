@@ -29,6 +29,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 
+#include "dcp-mst-probe.h"
 #include "dptxep.h"
 #include "t8152_display.h"
 
@@ -288,6 +289,9 @@ static int hdmi_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 	src = readl(hdmi->apb + HDMI_SOURCE_SELECT);
 	writel((src & ~0xf) | HDMI_SOURCE_AUX1, hdmi->apb + HDMI_SOURCE_SELECT);
 	ret = t8152_aux_read_edid(disp, &hdmi->aux, buf, size);
+	if (apple_mst_probe_enabled())
+		apple_mst_probe_run(disp->dev, "HDMI/lpdptx",
+				    t8152_aux_dpcd_readb, &hdmi->aux);
 	writel(src, hdmi->apb + HDMI_SOURCE_SELECT);
 	return ret;
 }

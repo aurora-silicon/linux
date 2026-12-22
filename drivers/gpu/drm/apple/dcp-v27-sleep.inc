@@ -1095,6 +1095,8 @@ static void dcp_v27_ext_device_worker(struct work_struct *work)
 	struct dcp_v27_ext_call *w = container_of(work, struct dcp_v27_ext_call, work);
 	struct apple_epic_service *service = w->service;
 	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_mst_sample sample;
+	bool probe = apple_mst_probe_prepare(&sample, dcp, service);
 	u8 *data = kzalloc(V27_EXT_DEVICE_LEN, GFP_KERNEL);
 	ktime_t start = ktime_get();
 	int ret = -ENOMEM;
@@ -1107,6 +1109,8 @@ static void dcp_v27_ext_device_worker(struct work_struct *work)
 		 dcp_v27_ext_nr(dcp), service->channel, ret, ktime_ms_delta(ktime_get(), start),
 		 ret == -ETIMEDOUT ? " (not answered: left alone)" : "");
 	kfree(data);
+	if (probe)
+		apple_mst_probe_dcp_service(&sample, "dcpdp-v27");
 	afk_service_put(service);
 	kfree(w);
 }
