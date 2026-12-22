@@ -10217,6 +10217,31 @@ mod tests {
         );
     }
 
+    /// A deep sleep that prepare is sure to refuse is vetoed first, and no other one is.
+    #[test]
+    fn test_deep_veto_matches_prepare() {
+        let live = sleep::StageAQuiescence { open_files: 2, healthy: true, ..Default::default() };
+        let mut vetoed = 0;
+        for spec in &chip::CHIPS {
+            let mut ctl = sleep::StageAController::new();
+            let can_stop = sleep::live_clients_supported(spec);
+            let veto = ctl.vetoes_deep(can_stop);
+            assert_eq!(veto, !can_stop);
+            vetoed += u32::from(veto);
+            /* The s2idle it goes to instead is one prepare lets through. */
+            assert!(ctl.begin_prepare_live(false, live, 0, can_stop).is_ok());
+            assert_eq!(veto, ctl.begin_prepare_live(true, live, 0, can_stop).is_err());
+            /* Quiesced for a deep sleep: nothing to veto any more. */
+            assert!(veto || !ctl.vetoes_deep(false));
+        }
+        assert!(vetoed > 0);
+        for id in [0x8152, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(sleep::StageAController::new()
+                .vetoes_deep(sleep::live_clients_supported(spec)));
+        }
+    }
+
     #[test]
     fn test_tier3_sleep_policy() {
         let asc = (regs::ASC_CPU_STATUS + 4) as u64;

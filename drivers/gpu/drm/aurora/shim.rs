@@ -508,6 +508,10 @@ shim_result!(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
+    fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
+        dev: *mut bindings::device,
+        vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,
+    ): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
