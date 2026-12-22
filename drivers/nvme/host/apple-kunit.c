@@ -1546,6 +1546,39 @@ static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
 }
 
+/*
+ * Two disables with no reset in between, as when a request times out on a
+ * controller that died: the one unfreeze of the reset lets I/O in again.
+ */
+static void apple_nvme_test_freeze_once(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct nvme_ctrl *ctrl = &ctx->anv->ctrl;
+	struct nvme_ns *ns = kunit_kzalloc(test, sizeof(*ns), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ns);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&ctrl->srcu), 0);
+	INIT_LIST_HEAD(&ctrl->namespaces);
+	ns->queue = ctx->q;
+	list_add_tail_rcu(&ns->list, &ctrl->namespaces);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_LIVE);
+	apple_nvme_start_freeze(ctx->anv);
+	WRITE_ONCE(ctrl->state, NVME_CTRL_RESETTING);
+	apple_nvme_start_freeze(ctx->anv);
+	KUNIT_EXPECT_EQ(test, ctx->q->mq_freeze_depth, 1);
+
+	nvme_unfreeze(ctrl);
+	KUNIT_EXPECT_EQ(test, ctx->q->mq_freeze_depth, 0);
+	/* Let the queue go away even if the count was wrong. */
+	while (ctx->q->mq_freeze_depth)
+		blk_mq_unfreeze_queue_non_owner(ctx->q);
+
+	list_del_rcu(&ns->list);
+	cleanup_srcu_struct(&ctrl->srcu);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE_SLOW(apple_nvme_test_stop_crashed),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap),
@@ -1568,6 +1601,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
 	KUNIT_CASE(apple_nvme_test_detach_genpd_null_and_idempotent),
 	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
+	KUNIT_CASE(apple_nvme_test_freeze_once),
 	{}
 };
 
