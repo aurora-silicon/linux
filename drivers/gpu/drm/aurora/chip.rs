@@ -1684,6 +1684,15 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
     }
 
+    /// Whether the queues of a VM share one Classic compute pipe. Where the firmware runs one
+    /// compute pipe per VM (`vm_compute_pipes`), work on a second pipe has to wait on the host
+    /// until the first is empty; on one pipe the ring orders it (stock `choose_compute_pipe`,
+    /// g16/engine.rs).
+    #[inline]
+    pub(crate) const fn shares_vm_compute_pipe(&self) -> bool {
+        self.is_classic() && self.vm_compute_pipes == 1
+    }
+
     #[inline]
     pub(crate) const fn is_tier3(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
