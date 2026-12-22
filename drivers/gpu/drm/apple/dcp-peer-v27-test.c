@@ -101,9 +101,9 @@ static void dcp_peer_budget_test(struct kunit *test)
 	struct dcp_peer_fixture *f = test->priv;
 	struct apple_dcp *dcp = f->primary;
 
-	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 1438000));
-	KUNIT_EXPECT_TRUE(test, dcp_peer_needs_pair_v27(dcp, 1438001));
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 3840, 1438000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_needs_pair_v27(dcp, 3840, 1438001));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2070420));
 	f->state[0].active_changed = true;
 	f->state[0].active = false;
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
@@ -118,11 +118,11 @@ static void dcp_peer_budget_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->reply.primary_id), 1U);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->reply.peer_id), 2U);
 	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2070420));
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2876001));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2876001));
 	f->state[1].enable = true;
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(f->peer, &f->commit, &f->state[1]), -EINVAL);
 	f->state[1].enable = false;
@@ -138,7 +138,7 @@ static void dcp_peer_budget_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
 	f->state[0].mode.clock = 1196340;
-	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 1196340));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 3840, 1196340));
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
 }
 
@@ -310,7 +310,7 @@ static void dcp_peer_partial_stop_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 0);
 	f->merge = true;
 	f->reject_insert = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -EIO);
 	KUNIT_EXPECT_EQ(test, f->inserted, 2U);
 	KUNIT_EXPECT_TRUE(test, dcp->peer_session && f->peer->peer_session);
 	KUNIT_EXPECT_FALSE(test, dcp->peer_frames.active);
@@ -318,7 +318,7 @@ static void dcp_peer_partial_stop_test(struct kunit *test)
 	f->request.hints[0] = 0;
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2070420));
 	KUNIT_ASSERT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 	KUNIT_EXPECT_EQ(test, f->stopped, 4U);
 	KUNIT_EXPECT_NULL(test, dcp->peer_session);
@@ -343,16 +343,16 @@ static void dcp_peer_modeset_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	/* Even with a reservation, only A364 can select a merged timing. */
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 2070420), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 3840, 2070420), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, f->inserted, 0U);
 	KUNIT_EXPECT_EQ(test, f->selected, 0U);
 	f->merge = true;
 	f->reject_mode = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -EIO);
 	KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	KUNIT_ASSERT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 	f->reject_mode = false;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), 0);
 	KUNIT_EXPECT_EQ(test, f->selected, 4U);
 	KUNIT_EXPECT_PTR_EQ(test, dcp_peer_scanout_v27(dcp), f->peer);
 	f->stop_timeout = true;
@@ -378,7 +378,7 @@ static void dcp_peer_missing_reply_test(struct kunit *test)
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
 	f->strand_primary = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ETIMEDOUT);
 	KUNIT_ASSERT_NOT_NULL(test, f->late);
 	dcp_peer_video_done(dcp, &status, f->late);
 	KUNIT_EXPECT_TRUE(test, dcp->crashed);
@@ -469,7 +469,7 @@ static void dcp_peer_preparation_failure_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = f->fail_manage = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -EIO);
 	KUNIT_EXPECT_FALSE(test, dcp->peer_tiling.vftg);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_link_busy_v27(dcp));
 	KUNIT_EXPECT_TRUE(test, dcp->peer_session && f->peer->peer_session);
@@ -507,19 +507,19 @@ static void dcp_peer_link_test(struct kunit *test)
 	dcp_peer_retire_link(dcp);
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ENODEV);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	dcp->peer_generation++;
 	dcp->peer_link = DCP_PEER_TRAINING;
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp->peer_link = DCP_PEER_ATTACHED;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 1196340), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 3840, 1196340), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, f->stopped, 0U);
 	dcp_peer_display_ids_v27(dcp, 13, 14);
 	f->merge = true;
 	f->withdraw_video = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ENODEV);
 	KUNIT_EXPECT_EQ(test, f->stopped, 0U);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_NULL(test, dcp->peer_session);
@@ -528,7 +528,7 @@ static void dcp_peer_link_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 13, 14);
 	f->withdraw_insert = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ENODEV);
 	KUNIT_EXPECT_EQ(test, f->powered, 0U);
 	KUNIT_EXPECT_EQ(test, f->selected, 0U);
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
@@ -538,7 +538,7 @@ static void dcp_peer_link_test(struct kunit *test)
 	f->request.hints[0] = 1;
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 13, 14);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -ENODEV);
 	KUNIT_EXPECT_EQ(test, f->selected, 0U);
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 }
@@ -552,7 +552,7 @@ static void dcp_peer_withdraw_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = f->dsc = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), 0);
 	KUNIT_EXPECT_EQ(test, f->dsc_calls, 6U);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_present_allowed_v27(dcp));
 	f->request.hints[0] = 0;
@@ -566,12 +566,12 @@ static void dcp_peer_withdraw_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	KUNIT_EXPECT_FALSE(test, f->peer->crashed);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 1196340), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 3840, 1196340), -EOPNOTSUPP);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_present_allowed_v27(dcp));
 	KUNIT_EXPECT_EQ(test, f->powered, 3U);
 	dcp->dptxport[0].caps.total_rate = 0;
-	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 1196340));
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 3840, 1196340));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2070420));
 }
 
 static void dcp_peer_auto_test(struct kunit *test)
@@ -585,11 +585,11 @@ static void dcp_peer_auto_test(struct kunit *test)
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->fail_prepare = true;
 	dcp->mode_state.valid = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), -EIO);
 	KUNIT_EXPECT_TRUE(test, dcp->mode_state.valid);
 	f->fail_prepare = false;
 	f->merge = f->dsc = f->fail_finish = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2070420), 0);
 	KUNIT_EXPECT_EQ(test, f->dsc_calls, 6U);
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 }
@@ -681,8 +681,35 @@ static void dcp_peer_shared_lend_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, p);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
+}
+
+/* 7680x2160 up to 240 Hz: always wider than one engine, too fast for two at the top. */
+static void dcp_peer_shared_wide_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 6144, 1100000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_needs_pair_v27(dcp, 7680, 1100000));
+
+	put_unaligned_le32(7680, f->request.hints + 0x38);
+	put_unaligned_le32(4200000000U, f->request.hints + 0x40);
+	put_unaligned_le32(3981312000U, f->request.hints + 0x44);
+	KUNIT_ASSERT_GT(test, dcp_peer_extra_pipes(f->request.hints, &dcp->dptxport[0].caps), 1);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	/* 60 and 120 Hz fit two engines, 240 Hz doesn't. */
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 7680, 1100000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 7680, 2200000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 7680, 4200000));
+
+	/* A second display wants the lent engine: no wide mode, however slow. */
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 7680, 1100000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 1100000));
 }
 
 static void dcp_peer_test_start(struct work_struct *work)
@@ -737,7 +764,7 @@ static struct apple_dcp *dcp_peer_shared_pair(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 	KUNIT_ASSERT_TRUE(test, dcp->peer_frames.active);
 	return dcp;
 }
@@ -754,12 +781,12 @@ static void dcp_peer_shared_recall_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(p));
 	KUNIT_EXPECT_TRUE(test, dcp->peer_frames.active);
 	KUNIT_EXPECT_EQ(test, f->stopped, stopped);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 1327000));
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
 
 	/* The desktop sets a mode one engine drives: the pair stops for it. */
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, f->stopped, stopped + 2);
 	KUNIT_EXPECT_FALSE(test, dcp->peer_frames.active);
 	KUNIT_EXPECT_FALSE(test, dcp->crashed || p->crashed);
@@ -783,7 +810,7 @@ static void dcp_peer_shared_recall_test(struct kunit *test)
 	scoped_guard(mutex, &dcp_peer_lock)
 		dcp_peer_lend_again_locked(dcp);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 
 	/* That display left: the pair is offered again and comes up. */
 	p->active_typec_route = NULL;
@@ -794,9 +821,9 @@ static void dcp_peer_shared_recall_test(struct kunit *test)
 	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, p);
 	KUNIT_EXPECT_EQ(test, dcp->peer_tiling.display_id, 11U);
 	KUNIT_EXPECT_EQ(test, p->peer_tiling.display_id, 12U);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 	KUNIT_EXPECT_TRUE(test, dcp->peer_frames.active);
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 }
@@ -812,7 +839,7 @@ static void dcp_peer_shared_unused_recall_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	/* Its route failed: the first display is looked at again. */
 	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
 	kunit_activate_static_stub(test, dcp_fabric_peer_returned_after,
@@ -856,7 +883,7 @@ static void dcp_peer_shared_off_recall_test(struct kunit *test)
 	scoped_guard(mutex, &dcp_peer_lock)
 		dcp_peer_lend_again_locked(dcp);
 	KUNIT_ASSERT_PTR_EQ(test, dcp->peer_reserved, f->peer);
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
 	KUNIT_EXPECT_EQ(test, dcp_peer_test_returns, 1U);
@@ -903,9 +930,9 @@ static void dcp_peer_shared_peer_lost_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_unusable_v27(f->peer));
 	KUNIT_EXPECT_FALSE(test, dcp_peer_unusable_v27(dcp));
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 1327000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EOPNOTSUPP);
 }
 
 static int dcp_peer_test_wake_ret;
@@ -943,7 +970,7 @@ static void dcp_peer_shared_t604x_test(struct kunit *test)
 	dcp_peer_limit_update_v27(drm);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
 	KUNIT_EXPECT_EQ(test, (int)f->peer->ext_idle_state, (int)DCP_EXT_IDLE_ON);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 
 	/* It doesn't start: one engine's modes, and no reservation left. */
 	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
@@ -953,12 +980,12 @@ static void dcp_peer_shared_t604x_test(struct kunit *test)
 	dcp_peer_limit_update_v27(drm);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_EQ(test, f->peer->peer_idle_users, 0);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 1327000));
 	/* As dcp_ext_idle_wake_locked() leaves it. The next hotplug changes nothing. */
 	WRITE_ONCE(f->peer->ext_idle_state, DCP_EXT_IDLE_FAILED);
 	dcp_peer_limit_update_v27(drm);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 }
 
 /* A deep sleep: the pair stops before either engine, and is not kept over it. */
@@ -1005,7 +1032,7 @@ static void dcp_peer_shared_sleep_test(struct kunit *test)
 	dcp_peer_sleep_end_v27(dcp, true);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_NULL(test, f->peer->peer_owner);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EOPNOTSUPP);
 	/* One that is still restarting is waited for, briefly. */
 	f->peer->crashed = f->peer->s2r_fw_down = true;
 	KUNIT_EXPECT_TRUE(test, dcp_peer_starting(dcp));
@@ -1090,7 +1117,7 @@ static void dcp_peer_shared_failed_mode_test(struct kunit *test)
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
 	f->reject_insert = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), -EIO);
 	KUNIT_EXPECT_FALSE(test, dcp->peer_tiling.vftg || f->peer->peer_tiling.vftg);
 	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
@@ -1124,27 +1151,27 @@ static void dcp_peer_shared_refused_mode_test(struct kunit *test)
 		dcp_peer_display_ids_v27(dcp, 11, 12);
 		dcp_peer_limit_update_v27(&f->drm);
 		/* The next allocation may try the pair again. */
-		KUNIT_ASSERT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+		KUNIT_ASSERT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 0U);
 
 		f->reject_insert = true;
 		/* Once more by the hotplug work, which an invalid mode set queues. */
 		dcp->mode_state.changing = true;
 		dcp->mode_state.invalidated = false;
-		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), -EIO);
 		dcp->mode_state.changing = false;
 		KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
-		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 		KUNIT_EXPECT_EQ(test, dcp->peer_failures, i - 1);
-		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), -EIO);
 		KUNIT_EXPECT_EQ(test, dcp->peer_failures, i);
 		f->reject_insert = false;
 		KUNIT_EXPECT_TRUE(test, flush_work(&f->connector.hotplug_wq) ||
 				  atomic_read(&f->connector.hotplug_reasons));
-		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_dropped_v27(dcp, 2300000));
-		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_dropped_v27(dcp, 1327000));
-		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
-		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_dropped_v27(dcp, 3840, 2300000));
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_dropped_v27(dcp, 3840, 1327000));
+		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 1327000));
 		KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
 
 		/* Reported once with a bad link, not again and again. */
@@ -1153,22 +1180,22 @@ static void dcp_peer_shared_refused_mode_test(struct kunit *test)
 		dcp_peer_limit_update_v27(&f->drm);
 		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 1U);
 		/* The slower mode goes to this engine alone. */
-		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EOPNOTSUPP);
 		KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	}
 	/* Not tried without end, but again some time later, as with a new cable. */
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	dcp->peer_failed_at = jiffies - msecs_to_jiffies(DCP_PEER_FAILED_MS) - 1;
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 
 	/* The work doesn't retry during an enable: withdrawn at once. */
 	dcp->typec_enable_pending = true;
 	f->reject_insert = true;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
-	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	flush_work(&f->connector.hotplug_wq);
 	dcp->connector = NULL;
 }
@@ -1180,17 +1207,18 @@ static void dcp_peer_shared_busy_mode_test(struct kunit *test)
 	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
 
 	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
 	dcp->mode_state.changing = true;
 	device_lock(f->peer->dev);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), -EBUSY);
 	device_unlock(f->peer->dev);
 	KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
-	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 3840, 2300000));
 	dcp->mode_state.changing = false;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 	KUNIT_EXPECT_FALSE(test, dcp->pair_retried || dcp->peer_dark);
 
 	/* The slower mode has to stop the pair first and can't: set it again. */
@@ -1198,11 +1226,11 @@ static void dcp_peer_shared_busy_mode_test(struct kunit *test)
 	dcp->mode_state.invalidated = false;
 	KUNIT_EXPECT_TRUE(test, dcp_peer_recall_v27(f->peer));
 	device_lock(f->peer->dev);
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EBUSY);
 	device_unlock(f->peer->dev);
 	KUNIT_EXPECT_TRUE(test, dcp->mode_state.invalidated);
 	dcp->mode_state.changing = false;
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 3840, 1327000), -EOPNOTSUPP);
 }
 
 /* A sink that reconnects after each failed try doesn't get tries without end. */
@@ -1218,9 +1246,9 @@ static void dcp_peer_shared_reconnect_test(struct kunit *test)
 	for (unsigned int i = 0; i < 20; i++) {
 		KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 		dcp_peer_display_ids_v27(dcp, 11, 12);
-		if (dcp_peer_mode_limited_v27(dcp, 2300000))
+		if (dcp_peer_mode_limited_v27(dcp, 3840, 2300000))
 			break;
-		KUNIT_EXPECT_NE(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+		KUNIT_EXPECT_NE(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 		tries++;
 	}
 	KUNIT_EXPECT_EQ(test, tries, 2 * DCP_PEER_FAILURES);
@@ -1287,7 +1315,7 @@ static void dcp_peer_shared_late_recall_test(struct kunit *test)
 	dcp_peer_limit_update_v27(&f->drm);
 	KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 0U);
 
-	KUNIT_EXPECT_NE(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	KUNIT_EXPECT_NE(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 3840, 2300000), 0);
 	dcp_peer_limit_update_v27(&f->drm);
 	KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->pair_failed);
@@ -1305,6 +1333,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_split_test),
 	KUNIT_CASE(dcp_peer_budget_test),
 	KUNIT_CASE(dcp_peer_shared_lend_test),
+	KUNIT_CASE(dcp_peer_shared_wide_test),
 	KUNIT_CASE(dcp_peer_shared_start_test),
 	KUNIT_CASE(dcp_peer_shared_recall_test),
 	KUNIT_CASE(dcp_peer_shared_unused_recall_test),
