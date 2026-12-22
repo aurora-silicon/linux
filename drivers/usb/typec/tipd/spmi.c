@@ -1494,6 +1494,22 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_resume);
 
+/*
+ * A port whose result came during the entry and whose mitigation failed: the prepare's
+ * rule, no sleep without a dry result or an acknowledged mitigation. The retry is frozen.
+ */
+static bool sn201202x_sleep_unmitigated(struct sn201202x *sn)
+{
+	struct tps6598x *tps = &sn->cd.tps;
+
+	guard(mutex)(&tps->lock);
+	if (!tps->contaminant_ops || tps->contaminant == TYPEC_CONTAMINANT_NONE ||
+	    sn->ldcm_mitigated)
+		return false;
+	dev_warn(tps->dev, "connector not dry and its mitigation failed, not sleeping\n");
+	return true;
+}
+
 VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
@@ -1538,9 +1554,12 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_suspend(struct device *dev)
 	/* Registered before xHCI, so its root port has suspended by now. */
 	tipd_usb_wake(tps, true);
 	/* Not with USB wake armed: what the controller raises for that isn't known. */
-	if (tps->irq_wake_armed && !tps->usbw_armed && !READ_ONCE(sn->entry_asleep) &&
-	    cd321x_sleep_mask(tps))
-		pm_wakeup_dev_event(dev, 0, true);
+	if (tps->irq_wake_armed && !tps->usbw_armed && !READ_ONCE(sn->entry_asleep)) {
+		bool moved = cd321x_sleep_mask(tps);
+
+		if (sn201202x_sleep_unmitigated(sn) || moved)
+			pm_wakeup_dev_event(dev, 0, true);
+	}
 	/* J714s: asleep since the prepare, as on macOS */
 	if (READ_ONCE(sn->entry_asleep)) {
 		WRITE_ONCE(sn->entry_suspended, true);
