@@ -1632,7 +1632,8 @@ ASAHI_TESTS = {
                                    'noirq-rc-stopped-keep-hib-saved',
                                    'skip-save-port-cfg',
                                    'resume-port-up-noirq',
-                                   'irq-on-for-dead-port'), []),
+                                   'irq-on-for-dead-port',
+                                   'irq-on-after-refusal'), []),
     'pcie-apple-link-retry-tests.py': [([], PASS)]
         + mutations('--mutation', ('one-try', 'keep-clock-request',
                                    'keep-power'), []),
