@@ -1093,8 +1093,9 @@ struct dcp_m4_runtime {
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
 	/*
-	 * Idle caching: one cache surface, allocated at startup, retained like
-	 * all DCP-visible DMA and never written by the host.
+	 * Idle caching: one cache surface, allocated lazily on first enable
+	 * before the intent swap, retained like all DCP-visible DMA and never
+	 * written by the host.
 	 */
 	void *idle_cpu;
 	struct dcp_m4_frame idle_frame;
@@ -1606,7 +1607,7 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
 		/* Leaving the cache completes every fence first. */
 		r->idle_fences = 0;
 		/* Retry after a rollback without a flip, backing off. */
-		if (ms && !READ_ONCE(dcp->owner->quiescing))
+		if (ms && !READ_ONCE(r->idle_unavailable) && !READ_ONCE(dcp->owner->quiescing))
 			queue_delayed_work(r->wq, &dcp->idle_cache, msecs_to_jiffies(10 * ms));
 		return 0;
 	case 578: /* idle_fence_create(state) */
@@ -2973,17 +2974,6 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
 	/* Prepare backing while simpledrm still owns the inherited surface. */
 	memset(r->scanout_cpu, 0, r->scanout_frame.backing_size);
 	dma_wmb();
-	/* The idle cache is optional: without its (zeroed) surface it stays off. */
-	r->idle_cpu = apple_dart_dcp_scanout_alloc(dcp->scanout, r->scanout_frame.backing_size,
-						   &dva);
-	if (IS_ERR(r->idle_cpu)) {
-		dev_warn(dcp->dev, "no idle-cache surface: %ld\n", PTR_ERR(r->idle_cpu));
-		r->idle_cpu = NULL;
-		r->idle_unavailable = true;
-	} else {
-		r->idle_frame = r->scanout_frame;
-		r->idle_frame.dva = dva;
-	}
 	return dcp_m4_runtime_health(r);
 }
 
@@ -4017,6 +4007,42 @@ int iomfb_m4_health(struct apple_dcp *owner)
  * cache (4, 6, 2, 4), and leaves the cache at the next swap.
  * The surface stays registered across exits, so later entries resubmit it.
  */
+static int dcp_m4_ensure_idle_surface(struct iomfb_m4 *dcp)
+{
+	struct dcp_m4_runtime *r = dcp->runtime;
+	dma_addr_t dva;
+	void *cpu;
+	int ret;
+
+	lockdep_assert_held(&dcp->lock);
+	if (r->idle_cpu)
+		return 0;
+	if (r->idle_unavailable)
+		return -ENOENT;
+	/* The idle cache is optional: without its (zeroed) surface it stays off. */
+	cpu = apple_dart_dcp_scanout_alloc(dcp->scanout,
+					   r->scanout_frame.backing_size, &dva);
+	if (IS_ERR(cpu)) {
+		dev_warn(dcp->dev, "no idle-cache surface: %ld\n", PTR_ERR(cpu));
+		WRITE_ONCE(r->idle_unavailable, true);
+		ret = dcp_m4_runtime_health(r);
+		if (ret)
+			dcp_m4_failed(dcp, ret);
+		return ret ?: -ENOENT;
+	}
+	r->idle_frame = r->scanout_frame;
+	r->idle_frame.dva = dva;
+	ret = dcp_m4_frame_check(&r->idle_frame);
+	if (ret) {
+		dev_warn(dcp->dev, "invalid idle-cache surface: %d\n", ret);
+		r->idle_frame = (struct dcp_m4_frame){};
+		WRITE_ONCE(r->idle_unavailable, true);
+		return -ENOENT;
+	}
+	r->idle_cpu = cpu;
+	return 0;
+}
+
 static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
 {
 	struct dcp_m4_runtime *r = dcp->runtime;
@@ -4032,6 +4058,9 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
 	ret = dcp_m4_runtime_live(r);
 	if (ret)
 		return ret;
+	ret = dcp_m4_ensure_idle_surface(dcp);
+	if (ret)
+		return ret == -ENOENT ? 0 : ret;
 	ret = dcp_m4_runtime_call_stream(r, 467, 0, false, &method, sizeof(method),
 					 &out, sizeof(out));
 	if (ret)
@@ -4039,7 +4068,7 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
 	/* applyProperty status: a refused method stays refused. */
 	if (out) {
 		dev_warn(dcp->dev, "idle caching refused: %#x\n", le32_to_cpu(out));
-		r->idle_unavailable = true;
+		WRITE_ONCE(r->idle_unavailable, true);
 		return 0;
 	}
 	/* D578 can arrive before the swap completes. */
@@ -4057,7 +4086,7 @@ static void iomfb_m4_idle_cache_kick(struct iomfb_m4 *dcp)
 {
 	unsigned int ms = READ_ONCE(idle_cache_ms);
 
-	if (ms && !READ_ONCE(dcp->owner->quiescing))
+	if (ms && !dcp->runtime->idle_unavailable && !READ_ONCE(dcp->owner->quiescing))
 		mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache, msecs_to_jiffies(ms));
 }
 
