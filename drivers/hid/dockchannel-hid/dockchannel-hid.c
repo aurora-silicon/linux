@@ -232,6 +232,19 @@ struct dchid_iface {
 	/* Power method 2: the line that resets this interface, and its optional supply. */
 	struct gpio_desc *reset;
 	struct gpio_desc *power;
+
+	/*
+	 * The firmware payload from the first start, and the DMA buffer it goes
+	 * out in. Kept so a later start sends it again without a file lookup.
+	 */
+	void *fw_data;
+	size_t fw_size;
+	void *fw_buf;
+	dma_addr_t fw_dma;
+
+	/* Powered off for a firmware-driven sleep: started again after the wake. */
+	bool off_for_sleep;
+	struct work_struct restart_work;
 };
 
 struct dockchannel_hid {
@@ -263,11 +276,13 @@ struct dockchannel_hid {
 	dma_addr_t ring_dma;
 	u32 ring_read;
 	/*
-	 * Set by a restore from disk: until a ring frame has been read, the
-	 * firmware may carry on from the ring position of the boot kernel's
-	 * session instead of the image's.
+	 * Set across firmware-driven sleep or a restore from disk: until a
+	 * ring frame has been read after resume, the firmware may have
+	 * advanced past a dropped write while the DART passed through
+	 * committed sleep, or carried on from the boot kernel's ring position.
 	 */
 	bool ring_resync;
+	bool ring_resynced;
 	/*
 	 * Armed across hibernation freeze/restore: until a valid packet header
 	 * is read (or the retry budget expires), tolerate short receive wakes
@@ -317,6 +332,7 @@ static ssize_t apple_layout_id_show(struct device *dev,
 static DEVICE_ATTR_RO(apple_layout_id);
 
 static void dchid_create_interface_work(struct work_struct *ws);
+static void dchid_restart_work(struct work_struct *work);
 
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
@@ -420,6 +436,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	mutex_init(&iface->out_mutex);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
+	INIT_WORK(&iface->restart_work, dchid_restart_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
 	if (!iface->wq)
 		goto err_put_node;
@@ -935,14 +952,18 @@ static int dchid_send_firmware(struct dchid_iface *iface, void *firmware, size_t
 		.iface = iface->index,
 		.size = size,
 	};
-	dma_addr_t addr;
-	void *buf = dmam_alloc_coherent(iface->dchid->dev, size, &addr, GFP_KERNEL);
+	/* One buffer per interface: a restart reuses it rather than adding another. */
+	if (!iface->fw_buf) {
+		void *buf = dmam_alloc_coherent(iface->dchid->dev, size,
+						&iface->fw_dma, GFP_KERNEL);
 
-	if (IS_ERR_OR_NULL(buf))
-		return buf ? PTR_ERR(buf) : -ENOMEM;
+		if (IS_ERR_OR_NULL(buf))
+			return buf ? PTR_ERR(buf) : -ENOMEM;
+		iface->fw_buf = buf;
+	}
 
-	msg.addr = addr;
-	memcpy(buf, firmware, size);
+	msg.addr = iface->fw_dma;
+	memcpy(iface->fw_buf, firmware, size);
 	wmb();
 
 	return dchid_comm_cmd(iface->dchid, &msg, sizeof(msg));
@@ -955,6 +976,13 @@ static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t
 	const struct firmware *fw;
 	struct fw_header *hdr;
 	u8 *fw_data;
+
+	/* A restart, such as the one after a deep sleep, sends the same image. */
+	if (iface->fw_data) {
+		*firmware = iface->fw_data;
+		*size = iface->fw_size;
+		return 0;
+	}
 
 	ret = of_property_read_string(iface->of_node, "firmware-name", &fw_name);
 	if (ret) {
@@ -997,6 +1025,8 @@ static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t
 	if (hdr->iface_offset)
 		fw_data[hdr->iface_offset] = iface->index;
 
+	iface->fw_data = fw_data;
+	iface->fw_size = hdr->data_length;
 	*firmware = fw_data;
 	*size = hdr->data_length;
 
@@ -1074,6 +1104,14 @@ static int dchid_request_gpio(struct dchid_iface *iface)
 	return 0;
 }
 
+/* Only an interface with its own reset line may power-cycle it. */
+static bool dchid_has_own_lines(const struct dchid_iface *iface)
+{
+	return iface->power_method == DCHID_POWER_METHOD_2 &&
+	       !iface->firmware_managed_reset &&
+	       iface->reset != iface->dchid->afe_reset;
+}
+
 static int dchid_start_interface(struct dchid_iface *iface)
 {
 	void *fw;
@@ -1086,10 +1124,7 @@ static int dchid_start_interface(struct dchid_iface *iface)
 		return -EINPROGRESS;
 	}
 
-	/* Only an interface with its own reset line may power-cycle it. */
-	own_lines = iface->power_method == DCHID_POWER_METHOD_2 &&
-		    !iface->firmware_managed_reset &&
-		    iface->reset != iface->dchid->afe_reset;
+	own_lines = dchid_has_own_lines(iface);
 
 	dev_dbg(iface->dchid->dev, "Starting interface %s\n", iface->name);
 
@@ -1250,6 +1285,39 @@ static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
 	}
 	iface->starting = false;
 	return 0;
+}
+
+/*
+ * An interface that has its own power and reset lines and takes firmware from
+ * the host (kiwi) loses that firmware in a firmware-driven sleep. Its GPIO
+ * lines keep their levels, but the chip comes back in its boot state, and the
+ * MTP firmware, which keeps running, reports it as crashed after the wake.
+ * Nothing in the MTP sends the firmware again. Such an interface, once started,
+ * is powered off for the sleep and started again after the wake.
+ */
+static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
+{
+	return dchid_has_own_lines(iface) && iface->fw_data &&
+	       completion_done(&iface->ready);
+}
+
+/* The start sequence of dchid_open(), run again after a firmware-driven sleep. */
+static void dchid_restart_work(struct work_struct *work)
+{
+	struct dchid_iface *iface = container_of(work, struct dchid_iface, restart_work);
+	struct dockchannel_hid *dchid = iface->dchid;
+	int ret;
+
+	iface->off_for_sleep = false;
+	if (READ_ONCE(dchid->stopping))
+		return;
+
+	ret = dchid_start_interface(iface);
+	if (!ret)
+		ret = dchid_wait_ready(iface, PM2_START_TIMEOUT_MS);
+	if (ret < 0)
+		dev_err(dchid->dev, "%s: not started again after the sleep: %d\n",
+			iface->name, ret);
 }
 
 static int dchid_open(struct hid_device *hdev)
@@ -2050,6 +2118,12 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer, size);
 		dchid_dispatch(dchid, (void *)dchid->pkt_buf,
 			       dchid->pkt_buf + sizeof(struct dchid_hdr), false);
+		/*
+		 * Poison the consumed header length before handing the slot
+		 * back to the producer so a later skipped write over a wrapped
+		 * ring cannot alias a stale header.
+		 */
+		((u8 *)ring + DCHID_RING_HEADER_SIZE)[consumer] = 0;
 		consumer += size;
 		if (consumer >= capacity)
 			consumer -= capacity;
@@ -2057,32 +2131,42 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
-		WRITE_ONCE(dchid->ring_resync, false);
+		if (!READ_ONCE(dchid->suspended))
+			WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
 	}
 	return 0;
 }
 
 /*
- * The boot kernel of a resume from disk hands the running firmware to the
- * image, but the ring indices in memory are the image's, while the firmware
- * goes on writing from where the boot kernel's session left off. The first
- * ring that does not add up after a restore is therefore skipped: everything
- * up to the producer the firmware published last is dropped, and receiving
- * goes on from there.
+ * After a firmware-driven sleep (where the narrowed MTP DART passes through
+ * committed sleep while DRAM is down) or a restore from disk, the firmware may
+ * have advanced its receive ring producer past a dropped write or from the
+ * boot kernel's position. The first ring state that does not add up after wake
+ * is therefore skipped: everything up to the producer the firmware published
+ * last is dropped, and receiving goes on from there.
  */
 static bool dchid_ring_resync(struct dockchannel_hid *dchid)
 {
 	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
 	u32 *indices = dchid->ring;
-	u32 producer = READ_ONCE(indices[0]);
+	u32 producer, consumer;
+	u8 hdr[sizeof(struct dchid_hdr)] = {};
 
-	if (!READ_ONCE(dchid->ring_resync) || producer >= capacity ||
-	    !IS_ALIGNED(producer, 4))
+	if (!dchid->ring || !READ_ONCE(dchid->ring_resync))
 		return false;
-	dev_dbg(dchid->dev, "receive ring resynchronised after a restore (consumer %#x read %#x producer %#x)\n",
-		READ_ONCE(indices[1]), dchid->ring_read, producer);
+	producer = READ_ONCE(indices[0]);
+	consumer = READ_ONCE(indices[1]);
+	if (producer >= capacity || !IS_ALIGNED(producer, 4))
+		return false;
+	if (dchid->ring_read < capacity)
+		dchid_ring_copy_buf(dchid->ring, dchid->ring_size, hdr,
+				    dchid->ring_read, sizeof(hdr));
+	dev_info(dchid->dev,
+		 "receive ring resynchronised (consumer %#x read %#x producer %#x hdr %*ph)\n",
+		 consumer, dchid->ring_read, producer, (int)sizeof(hdr), hdr);
 	WRITE_ONCE(dchid->ring_resync, false);
+	WRITE_ONCE(dchid->ring_resynced, true);
 	dchid->ring_read = producer;
 	/* As in dchid_drain_ring(): order the reads before handing space back. */
 	mb();
@@ -2701,6 +2785,35 @@ static void dchid_send_sleep_reports(struct dockchannel_hid *dchid)
 }
 
 /*
+ * Power off, through the MTP, each interface that a firmware-driven sleep
+ * leaves without its firmware (see dchid_needs_restart_after_sleep()), and
+ * mark it for a restart after the wake.
+ */
+static void dchid_power_off_for_sleep(struct dockchannel_hid *dchid)
+{
+	int i, ret;
+
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		struct dchid_iface *iface = dchid->ifaces[i];
+
+		if (!iface)
+			continue;
+		/* A restart from the last wake may still be waiting for the chip. */
+		flush_work(&iface->restart_work);
+		if (!dchid_needs_restart_after_sleep(iface))
+			continue;
+
+		/* Its power goes either way: restart it after the wake even if this fails. */
+		reinit_completion(&iface->ready);
+		iface->off_for_sleep = true;
+		ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
+		if (ret < 0)
+			dev_warn(dchid->dev, "%s: not powered off for the sleep: %d\n",
+				 iface->name, ret);
+	}
+}
+
+/*
  * The coprocessor keeps running across suspend-to-idle, and its RTKit session
  * and the trackpad AFE power sequence are not restartable. Mark the sleep
  * window, in which input may wake the system and requests from the HID core
@@ -2725,6 +2838,7 @@ static int dockchannel_hid_suspend(struct device *dev)
 			goto unwind;
 	}
 	if (pm_suspend_via_firmware()) {
+		dchid_power_off_for_sleep(dchid);
 		dchid_send_sleep_reports(dchid);
 		/* A firmware that doesn't answer isn't a reason to stay awake. */
 		ret = dchid_host_state(dchid, HOST_STATE_SLEEP);
@@ -2732,6 +2846,7 @@ static int dockchannel_hid_suspend(struct device *dev)
 			dev_warn(dev, "host state not set: %d\n", ret);
 		dchid->host_asleep = !ret;
 	}
+	WRITE_ONCE(dchid->ring_resynced, false);
 	WRITE_ONCE(dchid->suspended, true);
 	return 0;
 
@@ -2754,8 +2869,12 @@ static int dockchannel_hid_resume(struct device *dev)
 	if (dchid->host_asleep) {
 		dchid->host_asleep = false;
 		ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
+		if (ret == -ETIMEDOUT && READ_ONCE(dchid->ring_resynced))
+			ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
 		if (ret)
 			dev_warn(dev, "host state not restored: %d\n", ret);
+		else if (dchid->use_rx_ring)
+			WRITE_ONCE(dchid->ring_resync, false);
 		ret = 0;
 	}
 
@@ -2765,6 +2884,9 @@ static int dockchannel_hid_resume(struct device *dev)
 		struct dchid_iface *iface = dchid->ifaces[i];
 		int err;
 
+		/* Off since the suspend: its start waits on the chip, so not here. */
+		if (iface && iface->off_for_sleep)
+			queue_work(iface->wq, &iface->restart_work);
 		if (!iface || !iface->hid)
 			continue;
 		err = hid_driver_resume(iface->hid);
@@ -2799,6 +2921,35 @@ static int dockchannel_hid_arm_rx_resync(struct device *dev)
 	return 0;
 }
 
+/*
+ * Arm ring_resync before committed firmware sleep: while a narrowed live MTP
+ * DART passes through committed sleep with DRAM down, a wake event can advance
+ * the firmware's ring producer without landing at ring_read. Because the
+ * receive IRQ is IRQF_NO_SUSPEND, it can fire before .resume_noirq runs.
+ */
+static int dockchannel_hid_suspend_noirq(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	if (dchid->use_rx_ring && pm_suspend_via_firmware())
+		WRITE_ONCE(dchid->ring_resync, true);
+	return 0;
+}
+
+static int dockchannel_hid_resume_noirq(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	WRITE_ONCE(dchid->rx_resync, 0);
+	if (dchid->use_rx_ring) {
+		if (!pm_resume_via_firmware())
+			WRITE_ONCE(dchid->ring_resync, false);
+		else if (!READ_ONCE(dchid->ring_resynced))
+			WRITE_ONCE(dchid->ring_resync, true);
+	}
+	return 0;
+}
+
 static int dockchannel_hid_clear_rx_resync(struct device *dev)
 {
 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
@@ -2809,8 +2960,9 @@ static int dockchannel_hid_clear_rx_resync(struct device *dev)
 
 static const struct dev_pm_ops dockchannel_hid_pm_ops = {
 	.suspend = pm_sleep_ptr(dockchannel_hid_suspend),
+	.suspend_noirq = pm_sleep_ptr(dockchannel_hid_suspend_noirq),
 	.resume = pm_sleep_ptr(dockchannel_hid_resume),
-	.resume_noirq = pm_sleep_ptr(dockchannel_hid_clear_rx_resync),
+	.resume_noirq = pm_sleep_ptr(dockchannel_hid_resume_noirq),
 	.freeze = pm_sleep_ptr(dockchannel_hid_suspend),
 	.freeze_noirq = pm_sleep_ptr(dockchannel_hid_arm_rx_resync),
 	.thaw = pm_sleep_ptr(dockchannel_hid_resume),

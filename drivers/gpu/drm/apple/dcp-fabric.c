@@ -179,6 +179,8 @@ struct apple_dcp_typec_port {
 	bool dp_hpd;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
+	/* the wait for the DRM device's registration was logged */
+	bool drm_wait_noted;
 	/* dcp_typec_rebalance_locked()'s plan for the port's two streams */
 	struct apple_dcp_typec_route *target;
 	struct apple_dcp_typec_route *secondary_target;
@@ -1108,6 +1110,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
 		dcp->connector_type = dcp->fixed_connector_type;
+		/* Its HDMI converter, kept powered while the pipeline was lent. */
+		dcp_fabric_hdmi_converter_idle(dcp);
 
 		/*
 		 * Only hand the pipeline back to its fixed output if that output
@@ -1245,6 +1249,31 @@ static bool dcp_typec_keep_order(void)
 	if (!drm || !READ_ONCE(drm->registered))
 		return false;
 	return dcp_fabric_keep_order(true, true, dcp_typec_frozen(drm));
+}
+
+/*
+ * Does a direct DP-alt display on @port wait for the DRM device to register
+ * before it takes a pipeline?  It does while a pipeline the port can take is
+ * a component of the apple DRM device (apple_dcp_joins_drm()) and that
+ * device is not registered yet; dcp_typec_reorder() routes the waiting
+ * displays once it is.  A display routed before that drives a pipeline that
+ * no DRM device knows about yet; on T6000 such a pipeline was not powered off
+ * before a deep sleep, as one is otherwise.  A port whose pipelines never
+ * join the device (an adopted T8132 dcpext, the manual T6030 external
+ * session) has nothing to wait for and is routed at once.
+ */
+static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
+{
+	struct apple_dcp_typec_route *route;
+	struct drm_device *drm;
+
+	list_for_each_entry(route, &port->routes, port_link) {
+		if (!apple_dcp_joins_drm(route->dcp->dev->of_node))
+			continue;
+		drm = dcp_typec_any_drm();
+		return !drm || !READ_ONCE(drm->registered);
+	}
+	return false;
 }
 
 static void dcp_typec_pipeline_freed(void);
@@ -1911,6 +1940,151 @@ void dcp_fabric_pmp_start(struct apple_dcp *dcp)
 
 static void dcp_hybrid_work(struct work_struct *work);
 
+/*
+ * The DP-to-HDMI converter draws about 0.6 W whenever it is powered, with or
+ * without a display, so it is powered only while an HDMI display is attached,
+ * as macOS does. This relies on the connector's HPD reaching the SoC with the
+ * converter off and only the connector's own supply (hdmi-pwren) on, which was
+ * measured on the J314s.
+ */
+#define DCP_HDMI_CONVERTER_OFF_MS	10000
+
+/*
+ * A converter whose power this driver holds, on a connector with its own HPD
+ * line, and whose connect copes with a converter still booting: the 13.5
+ * firmware line, where the converter holds HPD itself and the connect needs
+ * no link configuration. Elsewhere, an adopted session on newer firmware
+ * included, the connect raises AP HPD before its link wait and needs that
+ * wait, so the converter stays powered there. The desktop 26.x output
+ * connects through dcp_desktop_dptx_connect(), which does not power it up.
+ */
+static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
+{
+	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp_dp2hdmi_link_optional(dcp);
+}
+
+/*
+ * True if the converter's power changed from what this driver last set. The
+ * sleep paths switch the GPIO themselves (dcp_s2r_restart_done() for one),
+ * so it is written every time rather than only on a change.
+ */
+static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
+{
+	bool changed;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, on);
+	changed = dcp->hdmi_converter_on != on;
+	dcp->hdmi_converter_on = on;
+	return changed;
+}
+
+/*
+ * Power the converter down for a firmware-driven sleep and record it as off,
+ * so the connect on resume knows the converter is cold-booting and skips the
+ * 2 s wait for link configuration.
+ */
+void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp)
+{
+	if (!dcp->dp2hdmi_pwren)
+		return;
+	dcp_hdmi_converter_set(dcp, false);
+}
+
+/*
+ * An HDMI display is about to be connected: power its converter if it was
+ * down, and return true if it was. It needs a little over two seconds to
+ * boot, longer than the connect's wait for the link configuration, so that
+ * connect does not wait. On this connector that is not an error: the port
+ * stays connected, and the firmware raises HPD once the converter answers.
+ */
+bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
+{
+	bool cold;
+
+	if (!dcp_hdmi_converter_managed(dcp))
+		return false;
+	cold = dcp_hdmi_converter_set(dcp, true);
+	if (cold)
+		dev_info(dcp->dev, "HDMI: display attached, converter powered up\n");
+	/* A connect with no display there does not keep it powered. */
+	dcp_fabric_hdmi_converter_idle(dcp);
+	return cold;
+}
+
+/*
+ * HPD was sampled: no display starts the power-down delay, a display ends it.
+ * The delay starts even if the converter is down already, as a sleep path may
+ * have powered it up behind this driver's back.
+ */
+void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
+{
+	if (!dcp_hdmi_converter_managed(dcp))
+		return;
+	/* A failed GPIO read cannot establish absence. */
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		cancel_delayed_work(&dcp->hdmi_converter_off_wq);
+	else
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+}
+
+/*
+ * Power the converter down unless a display has come since HPD was last
+ * sampled: a connect for one may have powered it up meanwhile, during the
+ * release in dcp_hdmi_converter_off_work() (dcp_fabric_hdmi_converter_wake()).
+ * The lock orders the two writes: that connect's comes after this one, or
+ * its display's HPD is seen here.
+ */
+static bool dcp_hdmi_converter_down(struct apple_dcp *dcp)
+{
+	bool changed;
+
+	guard(mutex)(&dcp->hdmi_converter_lock);
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return false;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	changed = dcp->hdmi_converter_on;
+	dcp->hdmi_converter_on = false;
+	return changed;
+}
+
+static void dcp_hdmi_converter_off_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_converter_off_wq);
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp_hdmi_converter_managed(dcp) ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return;
+	/*
+	 * The display has been gone for a while and the firmware has dropped
+	 * its link, which it learns of through the converter. With the CRTC
+	 * off nothing released the port then: do it now, and try again later
+	 * if the firmware does not let go of it. The release is a call to the
+	 * firmware, whose PMP request dcp_pmp_work() may have withdrawn with
+	 * the display gone: assert it first. dcp_dptx_disconnect() lets it go.
+	 */
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+		ret = dcp_fabric_pmp_assert(dcp, "HDMI converter off");
+		if (ret)
+			dcp_fabric_pmp_idle(dcp);
+		else
+			ret = dcp_dptx_disconnect(dcp, 0);
+		if (ret) {
+			queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
+					   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
+			return;
+		}
+	}
+	if (dcp_hdmi_converter_down(dcp))
+		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
+}
+
 void dcp_fabric_init(struct apple_dcp *dcp)
 {
 	mutex_init(&dcp->pmp_req_lock);
@@ -1921,9 +2095,12 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, dcp_hdmi_recheck_work);
+	mutex_init(&dcp->hdmi_converter_lock);
+	INIT_DELAYED_WORK(&dcp->hdmi_converter_off_wq, dcp_hdmi_converter_off_work);
 	INIT_DELAYED_WORK(&dcp->hybrid_wq, dcp_hybrid_work);
 	disable_delayed_work(&dcp->hdmi_settle_wq);
 	disable_delayed_work(&dcp->hdmi_recheck_wq);
+	disable_delayed_work(&dcp->hdmi_converter_off_wq);
 	disable_delayed_work(&dcp->hybrid_wq);
 }
 
@@ -1972,7 +2149,7 @@ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
 		gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
 	if (dcp->dp2hdmi_pwren)
 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
-	if (dcp->typec_mux && dcp->phy_managed_by_typec) {
+	if (dcp->typec_mux && dcp->fixed_phy_managed_by_typec) {
 		struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
 		struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
 
@@ -2205,6 +2382,9 @@ static void dcp_typec_route_waiting(void)
 
 		if (!dcp_fabric_waiting(&state))
 			continue;
+		/* Not before the DRM device registers: dcp_typec_reorder() does it then. */
+		if (dcp_typec_awaits_drm(port))
+			continue;
 
 		route = dcp_typec_free_route(port);
 		if (!route || dcp_typec_route_activate(route, route->xbar))
@@ -2432,6 +2612,8 @@ static void dcp_typec_hdmi_waits(struct apple_dcp *dcp)
 
 	if (owner && dcp_typec_hdmi_reclaim(dcp))
 		return;
+	/* The reclaim lets go of the fabric lock while it waits. */
+	owner = READ_ONCE(dcp->active_typec_route);
 	if (owner)
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives the %s on %pOF\n",
 			 owner->tunnel ? "Thunderbolt display" : "display",
@@ -2454,19 +2636,21 @@ static void dcp_typec_pipeline_freed(void)
 
 /*
  * Re-run the pairing pass from outside the fabric: once DRM is registered,
- * as ports routed before that could not follow it, and when the last
+ * as the displays waiting for that are routed now, and when the last
  * compositor or boot splash has closed the device, as the next one pairs
- * the connectors from scratch.
+ * the connectors from scratch.  Where the routes keep no connector order
+ * (single-stream wiring, such as T6000), or a compositor already holds the
+ * device, the waiting displays take free pipelines as they do when one is
+ * let go of.
  */
 void dcp_typec_reorder(void)
 {
-	if (!dcp_typec_ordered_dual_stream())
-		return;
-
 	guard(mutex)(&dcp_typec_fabric_lock);
 
 	if (dcp_typec_keep_order())
 		dcp_typec_rebalance_locked(NULL, 0);
+	else
+		dcp_typec_route_waiting();
 }
 
 static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
@@ -3017,6 +3201,26 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	port->dp_hpd = hpd;
 
 	/*
+	 * Not before the DRM device registers: the display waits as one does
+	 * for a free pipeline, and dcp_typec_reorder() routes it then.
+	 */
+	if (!port->owner && dcp_typec_awaits_drm(port)) {
+		if (!hpd) {
+			port->applied_valid = true;
+			return 0;
+		}
+		if (!port->drm_wait_noted) {
+			const char *label = NULL;
+
+			of_property_read_string(port->connector_np, "label", &label);
+			dev_info(route->dcp->dev, "display on %s waits for DRM registration\n",
+				 label ?: "a USB-C port");
+			port->drm_wait_noted = true;
+		}
+		return -ENOSPC;
+	}
+
+	/*
 	 * Until a compositor owns the display, a direct DP-alt stream has a
 	 * pipeline only while its sink asserts HPD, and the pairing pass
 	 * places it: HPD coming or going is the stream connecting or
@@ -3340,7 +3544,7 @@ static bool dcp_t8132_late_release(struct apple_dcp *dcp, const char *what)
 	if (dcp_is_t8132_ext(dcp) &&
 	    (!dcp->dptxep || !afk_compact_orphans_pending(dcp->dptxep)))
 		return false;
-	dev_dbg(dcp->dev, "firmware %s belongs to an earlier release: not acted on\n",
+	dev_dbg(dcp->dev, "firmware %s belongs to an earlier release\n",
 		what);
 	return true;
 }
@@ -6124,12 +6328,8 @@ static int dcp_register_typec_routes_present(void *data)
 		dcp->nr_typec_routes++;
 	}
 
-	if (!dcp->nr_typec_routes) {
+	if (!dcp->nr_typec_routes)
 		dev_info(dev, "no usable Type-C display routes\n");
-		return 0;
-	}
-
-	dcp->phy_managed_by_typec = true;
 	return 0;
 }
 
@@ -6727,15 +6927,19 @@ static const struct dcp_fabric_reclaim_ops dcp_reclaim_ops = {
 
 static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 {
-	struct apple_dcp_typec_route *owner = dcp->active_typec_route;
+	struct apple_dcp_typec_route *owner;
 	struct dcp_typec_follow_slot slot = {};
-	struct apple_dcp_typec_route *route, *target = NULL;
+	struct apple_dcp_typec_route *route, *target;
 	struct apple_connector *connector;
 	struct apple_dcp_typec_port *port;
 	struct apple_dcp *to;
 	struct dcp_hdmi_reclaim_context ctx;
+	bool debounced = false;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+again:
+	owner = dcp->active_typec_route;
+	target = NULL;
 	if (!owner || dcp_typec_ordered_dual_stream())
 		return false;
 	port = owner->port;
@@ -6756,8 +6960,19 @@ static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp)
 	if (!target)
 		return false;
 
-	/* not a blink */
-	msleep(500);
+	/*
+	 * Not a blink. Wait without the fabric lock, which Type-C events and
+	 * the other pipelines need meanwhile. The callers hold no other lock
+	 * and keep nothing they read across this call. Anything above may
+	 * have changed by the time the lock is back, so look it up again.
+	 */
+	if (!debounced) {
+		debounced = true;
+		mutex_unlock(&dcp_typec_fabric_lock);
+		msleep(500);
+		mutex_lock(&dcp_typec_fabric_lock);
+		goto again;
+	}
 	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)
 		return false;
 
@@ -7044,6 +7259,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq)
 		}
 	}
 	last = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp, from_irq);
+	dcp_fabric_hdmi_converter_idle(dcp);
 	if (!track || last < 0 || (last > 0) == (level > 0))
 		return;
 	/* A confirmed high already attempted the connect. Do not repeat it. */

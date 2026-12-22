@@ -1405,11 +1405,6 @@ impl super::QueueInner::ver {
             fence.command_complete();
         })?;
 
-        mod_dev_dbg!(self.dev, "[Submission {}] Increment counters\n", id);
-
-        // TODO: handle rollbacks, move to job submit?
-        buffer.increment();
-
         job.get_vtx()?.next_seq();
         job.get_frag()?.next_seq();
 

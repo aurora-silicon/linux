@@ -18,7 +18,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(not(test))]
-use kernel::time::{ClockSource, Monotonic};
+use kernel::time::{ClockId, Monotonic};
 
 /// Half of the CPU capacity scale (0..1024), as for the G17 feed.
 const UTIL_MIN: u32 = 512;
@@ -88,7 +88,7 @@ impl WaitHint {
         if !cfg!(CONFIG_UCLAMP_TASK) {
             return None;
         }
-        let now = <Monotonic as ClockSource>::ktime_get() as u64;
+        let now = <Monotonic as ClockId>::ktime_get() as u64;
         // SAFETY: The helper only reads the per-CPU capacity table.
         let smallest = unsafe { asahi_min_cpu_capacity() };
         self.note_submit(now, smallest)

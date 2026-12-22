@@ -73,7 +73,7 @@ def check_guards():
             'return Err(EAGAIN);', 'queue.publish(')
     # A busy pair (for example one whose scheduler release is still being consumed)
     # kicks the event worker, which observes the release and parks the pair.
-    ordered(item(submit, 'fn wait_render_busy('), 'self.wait_render_retirement(', 'WORK_RING_WAIT_NS')
+    ordered(item(submit, 'fn wait_render_busy('), 'self.wait_render_retirement(', '"busy pair"')
     ordered(item(submit, 'fn wait_render_retirement('), 'self.shared.queue_events();', 'self.wait_domain(')
     ordered(item(submit, 'fn wait_domain('), 'if remaining == 0', 'return Err(ETIMEDOUT);', 'domain.block(')
     borrowed = item((ROOT / 'runtime/render.rs').read_text(), 'fn take_pair(')

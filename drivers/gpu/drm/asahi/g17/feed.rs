@@ -30,7 +30,7 @@ use kernel::{
     new_spinlock,
     prelude::*,
     sync::{Arc, SpinLock},
-    time::{delay::fsleep, ClockSource, Delta, Monotonic},
+    time::{delay::fsleep, ClockId, Delta, Monotonic},
 };
 
 #[cfg(CONFIG_CPU_FREQ)]

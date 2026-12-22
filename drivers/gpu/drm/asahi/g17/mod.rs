@@ -145,7 +145,7 @@ use object::{
 /// One monotonic domain for recovery grace, idle effort, pool retention and
 /// control-ring retirement.
 pub(crate) fn now_ns() -> u64 {
-    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
+    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get() as u64
 }
 
 pub(crate) struct Identity {
@@ -864,6 +864,8 @@ struct Firmware {
     port: Arc<port::Port>,
     /// Fast-path submission admissions and exits already accounted by the idle check.
     direct_idle: power::DirectIdle,
+    /// Quarantines already left out of the busy share by the idle check ([`qos::quarantines`]).
+    seen_quarantines: u64,
     rings: channel::Rings,
     recovery: recovery::State,
     effort: power::Effort,
@@ -1241,6 +1243,14 @@ impl Firmware {
         in_flight: bool,
         direct: port::DirectSnapshot,
     ) -> Result<Option<u64>> {
+        // Quarantined work is not in flight here, and leaves the busy share once, when its
+        // quarantine begins: no registry scan while nothing was quarantined since the last.
+        let quarantines = qos::quarantines();
+        if quarantines != self.seen_quarantines {
+            self.seen_quarantines = quarantines;
+            let (quarantined, lent) = self.queues.quarantined_qids();
+            self.port.qos_set_quarantined(quarantined, lent);
+        }
         let direct_publishing = direct.publishing || self.port.direct_publishing();
         let active = self.direct_idle.observe(
             &mut self.effort,
@@ -1288,6 +1298,14 @@ impl Firmware {
             }
             power::IdleAction::Recheck(delay) => Some(delay),
         };
+        // A submission since `direct` keeps the stale share: check again after a hold.
+        let quarantine_recheck = if !active && !self.effort.streaming() {
+            self.port
+                .clear_quarantined_busy(direct.submissions)
+                .then_some(power::IDLE_HOLD_NS)
+        } else {
+            None
+        };
         let busy_recheck = if in_flight {
             self.port.report_busy(now_ns);
             self.port.busy_recheck_delay(now_ns)
@@ -1296,7 +1314,7 @@ impl Firmware {
         };
         let hold = self.idle_hold(now_ns, active, direct.submissions);
         let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
-        Ok([effort, hold, busy_recheck, direct_recheck]
+        Ok([effort, hold, busy_recheck, direct_recheck, quarantine_recheck]
             .into_iter()
             .flatten()
             .min())
@@ -1582,6 +1600,8 @@ struct Shared {
     /// When work was last published while the governor is requested (0: none since its last
     /// step). Publishers without the device mutex set it too.
     governor_activity_ns: AtomicU64,
+    /// Quarantines an event pass was already queued for ([`Self::queue_events_for_quarantine`]).
+    quarantines_queued: AtomicU64,
     /// The queue of all work that signals job fences: the event work, and every scheduler's
     /// timeout work. Memory reclaim may wait on those fences, so it is reclaim-safe, and it is
     /// high priority, as `system_highpri_wq`. The event work runs in the cluster of the CPU that
@@ -1596,6 +1616,11 @@ struct Shared {
     /// waits for another, and finished after the device mutex is released.
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
+    /// Atomic mirror of `RenderState::entries[slot].missed_event` for `slot < 64`.
+    /// Event passes set bit `slot` with `Release` when a completion arrives for a
+    /// lent pair; returning borrowers clear bit `slot` under `state`. Direct batch
+    /// publishers poll this bit with `Acquire` between packets to yield early.
+    render_missed_events: AtomicU64,
     /// Restrict each scheduler's submit queue to the highest-capacity CPUs (`asahi_max_capacity_cpus`)
     /// on heterogeneous topologies so run and free work stays off efficiency cores. Single-die M5
     /// parts leave legacy drm_sched submit queues unrestricted.
@@ -1957,6 +1982,34 @@ impl Shared {
         self.progress.notify();
     }
 
+    /// Mirrors `entry.missed_event` bits (< 64) for lent render slots so off-lock
+    /// batch publishers can detect waiting completions without taking `state`.
+    pub(in crate::g17) fn note_render_missed_events(&self, slot_mask: u64) {
+        if slot_mask != 0 {
+            self.render_missed_events
+                .fetch_or(slot_mask, Ordering::Release);
+        }
+    }
+
+    /// Clears the mirrored missed-event bit for `slot` under `state` once the
+    /// borrowed pair has returned or its missed flag has been taken.
+    pub(in crate::g17) fn clear_render_missed_event(&self, slot: u8) {
+        if slot < 64 {
+            self.render_missed_events
+                .fetch_and(!(1u64 << slot), Ordering::Release);
+        }
+    }
+
+    /// Clears every mirrored render missed-event bit on a cold firmware reboot.
+    pub(in crate::g17) fn clear_all_render_missed_events(&self) {
+        self.render_missed_events.store(0, Ordering::Release);
+    }
+
+    /// Lock-free check whether an event pass recorded a completion for lent `slot`.
+    pub(in crate::g17) fn render_missed_event(&self, slot: u8) -> bool {
+        slot < 64 && (self.render_missed_events.load(Ordering::Acquire) & (1u64 << slot)) != 0
+    }
+
     /// The session's port, valid while `lease` is held: shutdown and device loss join every
     /// lease before they detach the session.
     fn port<'a>(&self, lease: &'a preparation::Lease) -> Option<&'a port::Port> {
@@ -1976,6 +2029,18 @@ impl Shared {
     fn queue_events(self: &Arc<Self>) {
         self.housekeeping.store(true, Ordering::Release);
         self.queue_event_records();
+    }
+
+    /// Queues an event pass once for the quarantines noted since the last one queued
+    /// ([`qos::note_quarantine`]), so the idle check leaves their work out of the busy share
+    /// even when nothing else would run it. Callable from any context.
+    fn queue_events_for_quarantine(self: &Arc<Self>) {
+        let quarantines = qos::quarantines();
+        if self.quarantines_queued.load(Ordering::Relaxed) != quarantines
+            && self.quarantines_queued.swap(quarantines, Ordering::AcqRel) != quarantines
+        {
+            self.queue_event_records();
+        }
     }
 
     /// After a hibernation cold boot: the freeze path cancelled the poll, idle
@@ -2533,12 +2598,14 @@ impl Gpu {
                 governor <- new_delayed_work!("g17::Shared::governor"),
                 governor_armed: AtomicBool::new(false),
                 governor_activity_ns: AtomicU64::new(0),
+                quarantines_queued: AtomicU64::new(0),
                 events,
                 worker_deferred <- new_mutex!(
                     Some(worker_deferred),
                     "g17::Shared::worker_deferred"
                 ),
                 render_collector <- new_mutex!(render_collector, "g17::Shared::render_collector"),
+                render_missed_events: AtomicU64::new(0),
                 pin_scheduler_cluster: !m5 || id.num_dies > 1,
                 submitter: AtomicU32::new(u32::MAX),
                 grow <- new_work!("g17::Shared::grow"),
@@ -2812,8 +2879,8 @@ impl Gpu {
             let text = node.reserved_mem_region_to_resource_byname(c_str!("fw-text"))?;
             let data = node.reserved_mem_region_to_resource_byname(c_str!("fw-data"))?;
             let start = text.start();
-            let end = start.checked_add(text.size()).ok_or(EINVAL)?;
-            crate::fwid::measure(start..end, data.size())
+            let end = start.checked_add(text.size().into_raw()).ok_or(EINVAL)?;
+            crate::fwid::measure(start..end, data.size().into_raw())
         };
         measure().inspect_err(|e| {
             if *e == EAGAIN {
@@ -2992,6 +3059,7 @@ impl Gpu {
                     shared.feed.clone(),
                 )?,
                 direct_idle: power::DirectIdle::new(),
+                seen_quarantines: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
@@ -3209,6 +3277,7 @@ impl Gpu {
                     shared.feed.clone(),
                 ).inspect_err(at("port"))?,
                 direct_idle: power::DirectIdle::new(),
+                seen_quarantines: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,

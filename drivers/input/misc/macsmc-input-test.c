@@ -266,20 +266,22 @@ static void macsmc_input_test_lid_open_msld_closed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 1);
 }
 
+#define MACSMC_TEST_LID_SETTLE_MS	2000
+
 /* With a settle time, an open within it is held; after it, it wakes. */
 static void macsmc_input_test_lid_open_settle(struct kunit *test)
 {
 	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
 
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(1, 0));
-	macsmc_input_test_sleep(ctx, LID_WAKE_SETTLE_MS_J716S, 0);
+	macsmc_input_test_sleep(ctx, MACSMC_TEST_LID_SETTLE_MS, 0);
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(0, 1));
 	KUNIT_EXPECT_TRUE(test, ctx->smcin.lid_held);
 	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
 
 	ctx->smcin.lid_held = false;
 	ctx->smcin.sleep_start = ktime_sub_ms(ktime_get_boottime(),
-					      LID_WAKE_SETTLE_MS_J716S + 500);
+					      MACSMC_TEST_LID_SETTLE_MS + 500);
 	macsmc_input_test_event(ctx, INPUT_TEST_LID(0, 1));
 	KUNIT_EXPECT_FALSE(test, ctx->smcin.lid_held);
 	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
@@ -708,6 +710,29 @@ static int macsmc_input_test_init(struct kunit *test)
 	return 0;
 }
 
+static void macsmc_input_test_lid_settle_dt(struct kunit *test)
+{
+	__be32 dt_ms = cpu_to_be32(MACSMC_TEST_LID_SETTLE_MS);
+	struct property prop = {
+		.name = "apple,lid-wake-settle-ms",
+		.length = sizeof(dt_ms),
+		.value = &dt_ms,
+	};
+	struct device_node with_prop = {
+		.properties = &prop,
+	};
+	struct device_node without_prop = {};
+
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, &with_prop),
+			MACSMC_TEST_LID_SETTLE_MS);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, &without_prop), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(-1, NULL), 0U);
+	/* Explicit module parameter overrides DT, including 0 to disable. */
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(0, &with_prop), 0U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(750, &with_prop), 750U);
+	KUNIT_EXPECT_EQ(test, macsmc_input_lid_settle_ms(750, NULL), 750U);
+}
+
 static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_dispatch),
 	KUNIT_CASE(macsmc_input_test_power_button),
@@ -718,6 +743,7 @@ static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_lid_open_msld_closed),
 	KUNIT_CASE(macsmc_input_test_lid_open_settle),
 	KUNIT_CASE(macsmc_input_test_lid_open_wakes),
+	KUNIT_CASE(macsmc_input_test_lid_settle_dt),
 	KUNIT_CASE(macsmc_input_test_pm_notify),
 	KUNIT_CASE(macsmc_input_test_early_abort_release),
 	KUNIT_CASE(macsmc_input_test_pm_prepare_complete),
