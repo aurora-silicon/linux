@@ -29,8 +29,16 @@
 	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2", "typec3";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>,
+		       <&atcphy3_xbar 1>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1",
+			    "typec3-dpin0", "typec3-dpin1";
 	apple,typec-dptx-phys = <0 1 2 3>;
 	apple,typec-mux-indices = <2 2 2 2>;
 
@@ -54,8 +62,16 @@
 	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2", "typec3";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>,
+		       <&atcphy3_xbar 1>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1",
+			    "typec3-dpin0", "typec3-dpin1";
 	apple,typec-dptx-phys = <0 1 2 3>;
 	apple,typec-mux-indices = <4 4 4 4>;
 
@@ -79,8 +95,16 @@
 	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2", "typec3";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>,
+		       <&atcphy3_xbar 1>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1",
+			    "typec3-dpin0", "typec3-dpin1";
 	apple,typec-dptx-phys = <0 1 2 3>;
 	apple,typec-mux-indices = <6 6 6 6>;
 
