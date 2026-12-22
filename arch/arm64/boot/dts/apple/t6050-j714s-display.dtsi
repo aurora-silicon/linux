@@ -147,16 +147,22 @@
 	apple,dptx-die = <0>;
 };
 
+/*
+ * dcpext0 is also the HDMI port's engine (t6050-atc3-hdmi.dtsi, which the board includes first):
+ * its fixed PHY and crossbar output (dp-phy, dp-xbar) come first, then the Type-C routes'.
+ */
 &dcpext0 {
 	apple,typec-dptx-phys = <2 1 0>;
 	apple,typec-mux-indices = <0 0 0>;
-	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
-	phy-names = "typec0", "typec1", "typec2";
-	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
+	phys = <&atc3_phy>, <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atc3_dpxbar 0>,
+		       <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
 		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
 		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
 		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
-	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
+	mux-control-names = "dp-xbar",
+			    "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
 			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
 			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
 			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";
