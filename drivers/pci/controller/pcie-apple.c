@@ -9583,6 +9583,19 @@ static void apple_pcie_disconnect_failed_t8122_ports(struct apple_pcie *pcie)
 	}
 }
 
+/*
+ * The sleep was called off and nothing has changed. A port given up on after an earlier
+ * sleep stays off: its interrupt can stay asserted with nothing pending.
+ */
+static void apple_pcie_hib_enable_irqs(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (!READ_ONCE(port->hib_config_blocked))
+			apple_pcie_port_enable_irq(port);
+}
+
 static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -9672,8 +9685,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			} else {
 				/* Refused before commit: registers are intact. */
 				pcie->hib_saved = false;
-				list_for_each_entry(port, &pcie->ports, entry)
-					apple_pcie_port_enable_irq(port);
+				apple_pcie_hib_enable_irqs(pcie);
 			}
 		}
 		return 0;
@@ -11834,8 +11846,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	pcie->hib_saved = false;
 	if (!apple_pcie_s2r_reinit(pcie) ||
 	    (require_fw_resume && !pm_resume_via_firmware())) {
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 		return 0;
 	}
 	if (!apple_pcie_rc_running(pcie)) {
@@ -11945,12 +11956,10 @@ static int apple_pcie_freeze_noirq(struct device *dev)
 static int apple_pcie_thaw_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
-	struct apple_pcie_port *port;
 
 	if (!pcie->hw->tunneled && pcie->hib_saved) {
 		pcie->hib_saved = false;
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 	}
 	return 0;
 }
