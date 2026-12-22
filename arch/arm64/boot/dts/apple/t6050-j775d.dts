@@ -95,6 +95,8 @@
  */
 #define T6050_DESKTOP_HPM1_LABEL "USB-C Back-right-middle"
 #define T6050_DESKTOP_HPM2_LABEL "USB-C Back-left-middle"
+/* The boot loader writes every engine's USB-C routes, dcpext0's included (below). */
+#define T6050_DESKTOP_LOADER_ROUTES
 #include "t6050-desktop.dtsi"
 
 /*
@@ -652,10 +654,19 @@
 };
 
 /*
- * The other three die-0 external display engines (dcpext1..3). The shared
- * properties live in t6050-peripherals.dtsi; each empty typec-routes container
- * asks the boot loader to write the engine's USB-C display routes from the ADT.
+ * The four die-0 external display engines (dcpext0..3), which reach the four rear USB-C ports. The
+ * shared properties live in t6050-peripherals.dtsi; each empty typec-routes container asks the
+ * boot loader to write the engine's USB-C display routes from the ADT.
  */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
 &dcpext1 {
 	apple,connector-type = "USB-C";
 
