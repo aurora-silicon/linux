@@ -1153,6 +1153,8 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 				iomfb_v27_idle_cache_on_displayed(dcp);
 			if (dcp_v27_blm_settle_supported(dcp))
 				iomfb_v27_blm_on_displayed(dcp);
+		} else if (dcp_v27_blm_settle_supported(dcp)) {
+			iomfb_v27_blm_mark_dirty(dcp);
 		}
 #endif
 	}
@@ -5958,7 +5960,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	req->swap.swap_completed = req->swap.swap_enabled;
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only, primary_fb, req);
+	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
+				 color_mgmt_changed, in->primary_subzone_damage,
+				 in->primary_damage_px, in->v27_blm_dirty_gen,
+				 primary_fb, req);
 #endif
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -5996,6 +6001,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							 dcp->brightness.maximum,
 							 true);
 			dcp_backlight_presented(dcp, nits_q16);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+			iomfb_v27_blm_clear_pending_skip(dcp);
+#endif
 		}
 #elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		/*
@@ -6072,7 +6080,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc,
 {
 	struct iomfb_atomic_input *in = &dcp->iomfb.flush_input;
 
-	if (iomfb_atomic_input_get(in, crtc, commit)) {
+	if (iomfb_atomic_input_get(dcp, in, crtc, commit)) {
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		iomfb_v27_blm_mark_dirty(dcp);
+#endif
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}

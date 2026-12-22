@@ -124,6 +124,10 @@ struct iomfb_atomic_input {
 	bool primary_shown;
 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
 	bool primary_only;
+	/* Primary plane FB_DAMAGE_CLIPS present and smaller than a mini-LED zone */
+	bool primary_subzone_damage;
+	u32 primary_damage_px;
+	u64 v27_blm_dirty_gen;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
@@ -1637,6 +1641,11 @@ struct apple_dcp {
 	dma_addr_t v27_blm_pending_iova;
 	u32 v27_blm_pending_hz;
 	bool v27_blm_pending_valid;
+	bool v27_blm_pending_skip;
+	u32 v27_blm_skipped_area;
+	u64 v27_blm_dirty_gen;
+	u64 v27_blm_pending_dirty_gen;
+	bool v27_blm_needs_full_settle;
 	struct dcp_surface v27_blm_surf;
 	struct dcp_rect v27_blm_src_rect;
 	struct dcp_rect v27_blm_dst_rect;
@@ -2461,7 +2470,8 @@ bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);
 bool iomfb_uses_queue(struct apple_dcp *dcp);
 bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff);
 void iomfb_present_begun_h17p(struct apple_dcp *dcp, u64 attachment);
-int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+int iomfb_atomic_input_get(struct apple_dcp *dcp, struct iomfb_atomic_input *in,
+			   struct drm_crtc *crtc,
 			   struct drm_atomic_commit *commit);
 void iomfb_atomic_input_put(struct iomfb_atomic_input *in);
 bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp);
