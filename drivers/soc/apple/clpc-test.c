@@ -191,8 +191,8 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][0], 1u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][1], 2u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][0], 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][1], 1u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][2], 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_DCS][3], 5u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][0], 0u);
@@ -226,11 +226,11 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 20);
 	KUNIT_EXPECT_EQ(test, cl.streak, 3u);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 	KUNIT_EXPECT_FALSE(test, cl.full_hold);
 
@@ -1320,7 +1320,7 @@ static void apple_clpc_quartile_sustain_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
 	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
 	KUNIT_EXPECT_EQ(test, p_cl.streak, 3u);
-	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
 
 	/* Idle sample resets the streak. */
@@ -2995,14 +2995,14 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
-	/* On the 3rd busy sample, E-cluster uses gentler DCS {1,2,3,3} / SOC {0,0,1,1}. */
+	/* On the 3rd busy sample, E-cluster uses gentler DCS {0,1,3,3} / SOC {0,0,1,1}. */
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 20);
 	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
-	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
@@ -3907,25 +3907,25 @@ static void apple_clpc_cluster_level_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 2u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 1u);
 
-	/* End-to-end rail votes: T6041 E/P-cluster min_freq -> q=0 (DCS 1 / SOC 0). */
+	/* End-to-end rail votes: T6041 E/P-cluster min_freq -> q=0 (DCS 0 / SOC 0). */
 	clpc->hw = &apple_clpc_hw_t6041;
 	memset(&cl, 0, sizeof(cl));
 	cl.capacity_dmips = 668;
 	level = apple_clpc_cluster_level(1020000, 1020000, 2592000, 2592000);
 	for (i = 0; i < 3; i++)
 		apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, level);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 	memset(&cl, 0, sizeof(cl));
 	cl.capacity_dmips = 1024;
 	level = apple_clpc_cluster_level(1260000, 1260000, 4512000, 4512000);
 	for (i = 0; i < 3; i++)
 		apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, level);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 	level = apple_clpc_cluster_level(1512000, 1260000, 4512000, 4512000);
 	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, level);
-	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	/*
@@ -4042,19 +4042,18 @@ static void apple_clpc_t6041_stepped_hold_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + 2 * step, false), 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&soc_vote, 0, t0 + initial + 2 * step, false), 0u);
 
-	/* q=1 (120 Hz scroll): DCS 2 / SOC 0, flat for 12 ms then 2 -> 1 -> 0. */
+	/* q=1 (120 Hz scroll): DCS 1 / SOC 0, flat for 12 ms then 1 -> 0. */
 	p_cl.streak = 0;
 	p_cl.heavy_streak = 0;
 	p_cl.sustained = false;
 	for (i = 0; i < 3; i++)
 		apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 1u);
 	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
 	KUNIT_EXPECT_FALSE(test, p_cl.full_hold);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 2, t0, p_cl.full_hold), 2u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial - 1, false), 2u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 1u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial + step, false), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 1, t0, p_cl.full_hold), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial - 1, false), 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&dcs_vote, 0, t0 + initial, false), 0u);
 
 	/*
 	 * Contrasting q=3 peak-preservation test: a single busy sample in the

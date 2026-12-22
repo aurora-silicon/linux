@@ -5417,10 +5417,11 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * require three busy samples in a row (12 ms) below half of a cluster's
  * range, matching T6040/T8132/T8142, so brief background wakeups and
  * low-clocked E-core bursts do not lift DCS/SOC to their top states; keep
- * quartile 1 at fabric 0 and step brief quartile 2 bursts through DCS 3
- * instead of skipping directly to DCS 4 so 120 Hz scrolling and mid-clock
- * interactive load avoid high 24-channel LPDDR5X/fabric overhead, while
- * promoting sustained quartile 2 P-cluster load (e.g. Low Power mode or
+ * quartile 0 (including idle/min_freq clusters) at DCS 0 / fabric 0 and
+ * quartile 1 at DCS 1 / fabric 0, and step brief quartile 2 bursts through
+ * DCS 3 instead of skipping directly to DCS 4 so 120 Hz scrolling and
+ * mid-clock interactive load avoid high 24-channel LPDDR5X/fabric overhead,
+ * while promoting sustained quartile 2 P-cluster load (e.g. Low Power mode or
  * thermally limited all-core work) to DCS 4 and preserving DCS 5 / fabric 3
  * for top-quartile CPU work. Enable stepped_hold so brief q <= 2 and E-cluster
  * votes hold flat for 12 ms (> one 120 Hz frame) before stepping down by one
@@ -5442,7 +5443,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
 	.map = {
-		[APPLE_CLPC_DCS] = { 1, 2, 3, 5 },
+		[APPLE_CLPC_DCS] = { 0, 1, 3, 5 },
 		[APPLE_CLPC_SOC] = { 0, 0, 2, 3 },
 	},
 	.e_cluster_max_capacity = 700,

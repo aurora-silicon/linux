@@ -611,7 +611,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
 // optional ladder warns and falls back to the compatible's static table.
 static struct apple_clpc_hw t6041_dt_hw;
 static void t6041_from_dt(void) {
- static const u8 cpu[2][4] = {{1, 2, 3, 5}, {0, 0, 2, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
+ static const u8 cpu[2][4] = {{0, 1, 3, 5}, {0, 0, 2, 3}}, gpu[2][4] = {{0, 2, 4, 5}, {0, 0, 0, 3}};
  struct apple_clpc_hw out, bad = apple_clpc_hw_t6040;
  u32 over_4bit[8] = {1, 2, 4, 5, 0, 0, 0, 16};
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
@@ -1130,7 +1130,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
  assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
- assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
+ assert(c.hw->map[APPLE_CLPC_DCS][0]==0 && c.hw->map[APPLE_CLPC_DCS][1]==1 &&
         c.hw->map[APPLE_CLPC_DCS][2]==3 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==0 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
@@ -1186,6 +1186,19 @@ static void check_t6041_stepped_hold(void) {
  jiffies = 5016; apple_clpc_sample(&c); assert(published == 0x12 && (c.last_reason & APPLE_CLPC_REASON_HOLD));
  jiffies = 5024; apple_clpc_sample(&c); assert(published == 0x01 && (c.last_reason & APPLE_CLPC_REASON_HOLD));
  jiffies = 5032; apple_clpc_sample(&c); assert(published == 0x00 && !(c.last_reason & APPLE_CLPC_REASON_HOLD));
+ // Idle/min_freq E-cluster (1020/2592 MHz) maps to q=0 -> DCS 0 / SOC 0 on T6041;
+ // q=1 (1512/4512 MHz) steps to DCS 1 / SOC 0.
+ memset(&c.clusters[0], 0, sizeof(c.clusters[0]));
+ c.clusters[0].capacity_dmips = 668;
+ for (i = 0; i < 4; i++)
+  apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT,
+                          apple_clpc_cluster_level(1020000, 1020000, 2592000, 2592000));
+ assert(c.clusters[0].request[APPLE_CLPC_DCS] == 0 && c.clusters[0].request[APPLE_CLPC_SOC] == 0);
+ c.clusters[0].capacity_dmips = 1024;
+ for (i = 0; i < 4; i++)
+  apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT,
+                          apple_clpc_cluster_level(1512000, 1260000, 4512000, 4512000));
+ assert(c.clusters[0].request[APPLE_CLPC_DCS] == 1 && c.clusters[0].request[APPLE_CLPC_SOC] == 0);
  // Contrasting q=3 CPU burst: DCS 5 / SOC 3 holds flat for full 32 ms.
  apple_clpc_cluster_step(&c, &c.clusters[0], APPLE_CLPC_BUSY_PCT, 80);
  assert(c.clusters[0].full_hold);
@@ -1718,7 +1731,7 @@ static void check_cluster_min_freq_q0(void) {
  level = apple_clpc_cluster_level(1260000, 1260000, 4512000, 4512000);
  for (i = 0; i < 3; i++)
   apple_clpc_cluster_step(&c, &cl, APPLE_CLPC_BUSY_PCT, level);
- assert(cl.request[APPLE_CLPC_DCS] == 1 && cl.request[APPLE_CLPC_SOC] == 0);
+ assert(cl.request[APPLE_CLPC_DCS] == 0 && cl.request[APPLE_CLPC_SOC] == 0);
 
  c.hw = &apple_clpc_hw_t8152;
  memset(&cl, 0, sizeof(cl));
@@ -1895,6 +1908,7 @@ int main(void) {
             ('stepped-hold-leaks-to-t6040', code.replace('!clpc->hw->stepped_hold', 'false')),
             ('q2-sustained-no-dcs4', code.replace('.sustained_q2_dcs = 4,', '.sustained_q2_dcs = 0,')),
             ('pmc-idle-keeps-heavy-streak', code.replace('\tif (pmc_idle) {\n', '\tif (false && pmc_idle) {\n')),
+            ('t6041-q0-not-dcs0', code.replace('[APPLE_CLPC_DCS] = { 0, 1, 3, 5 },', '[APPLE_CLPC_DCS] = { 1, 1, 3, 5 },')),
         ]:
             # A mutation that no longer matches the driver tests nothing.
             assert name == 'fixed' or text != code, 'stale mutation: ' + name
