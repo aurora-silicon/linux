@@ -2015,62 +2015,82 @@ static void iboot_test_hdcp_atomic_check(struct kunit *test)
 	struct drm_modeset_acquire_ctx acquire_ctx;
 	struct drm_atomic_commit *state;
 	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	unsigned int refs;
 	int ret;
 
 	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
 	ib->hdcp_attached = true;
+	refs = kref_read(&ib->connector.base.refcount);
 
-	drm_modeset_acquire_init(&acquire_ctx, 0);
 	state = drm_atomic_commit_alloc(&ib->drm);
 	KUNIT_ASSERT_NOT_NULL(test, state);
+	drm_modeset_acquire_init(&acquire_ctx, 0);
 	state->acquire_ctx = &acquire_ctx;
 
-	/* 1. Switching off the CRTC drops ENABLED -> DESIRED. */
+	/* 1. Without a CRTC, ENABLED drops to DESIRED. */
 	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
 	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = NULL;
-	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto out;
+
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_DESIRED);
 
-	/* 2. Changing HDCP Content Type while active drops ENABLED -> DESIRED. */
 	drm_atomic_commit_clear(state);
-	/* A state with a CRTC holds a reference, dropped with the state. */
+	/* The live state owns this reference independently of its copies. */
 	drm_connector_get(&ib->connector);
 	ib->connector.state->crtc = &ib->crtc;
-	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
-	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+
+	/* 2. The same type without a modeset keeps protection enabled. */
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = &ib->crtc;
-	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto detach;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, &ib->crtc);
+	KUNIT_EXPECT_NOT_NULL(test, crtc_state);
+	if (!crtc_state)
+		goto detach;
+	KUNIT_EXPECT_FALSE(test, drm_atomic_crtc_needs_modeset(crtc_state));
+	ret = iboot_connector_atomic_check(&ib->connector, state);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_ENABLED);
+
+	/* 3. Changing only the type drops ENABLED to DESIRED. */
 	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
-	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_DESIRED);
 
-	/* 3. Explicit UNDESIRED is never overwritten back to DESIRED. */
+	/* 4. Explicit UNDESIRED is never overwritten back to DESIRED. */
 	drm_atomic_commit_clear(state);
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = &ib->crtc;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto detach;
+
 	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
 	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
-	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
 
+detach:
+	ib->connector.state->crtc = NULL;
+	drm_connector_put(&ib->connector);
+out:
 	drm_atomic_commit_put(state);
 	drm_modeset_drop_locks(&acquire_ctx);
 	drm_modeset_acquire_fini(&acquire_ctx);
+	KUNIT_EXPECT_EQ(test, kref_read(&ib->connector.base.refcount), refs);
 }
 #endif
 
