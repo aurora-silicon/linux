@@ -1464,7 +1464,7 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *t)
 		 */
 		if (hrtimer_is_queued(t)) {
 			if (ktime_compare(hrtimer_expires_remaining(t), rel) > 0)
-				hrtimer_start(t, rel, HRTIMER_MODE_REL_HARD);
+				hrtimer_start(t, rel, HRTIMER_MODE_REL);
 			spin_unlock_irqrestore(&item->lock, flags);
 			return HRTIMER_NORESTART;
 		}
@@ -1484,8 +1484,9 @@ void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *), void *ctx)
 	if (!item)
 		return NULL;
 	spin_lock_init(&item->lock);
+	/* Not _HARD: @fn and the trampoline take spinlock_t locks. */
 	hrtimer_setup(&item->timer, aurora_hrtimer_trampoline, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL_HARD);
+		      HRTIMER_MODE_REL);
 	item->fn = fn;
 	item->ctx = ctx;
 	return item;
@@ -1505,12 +1506,12 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 
 		if (!hrtimer_active(&item->timer)) {
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 		} else if (hrtimer_is_queued(&item->timer)) {
 			if (ktime_compare(hrtimer_expires_remaining(&item->timer), rel) > 0) {
 				if (hrtimer_try_to_cancel(&item->timer) >= 0) {
 					item->rearm_ns = 0;
-					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 				} else if (item->in_cb) {
 					/* Callback started racing with cancel: latch rearm_ns. */
 					item->rearm_ns = item->rearm_ns ?
@@ -1520,7 +1521,7 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 					 * start directly so a NORESTART return cannot drop us.
 					 */
 					item->rearm_ns = 0;
-					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+					hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 				}
 			}
 			/* Else: already queued to fire within <= rel, strictly after the
@@ -1540,7 +1541,7 @@ bool aurora_shim_hrtimer_arm(void *timer_ctx, u64 delay_ns)
 			 * rearm_ns may already have been consumed, so start directly.
 			 */
 			item->rearm_ns = 0;
-			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL_HARD);
+			hrtimer_start(&item->timer, rel, HRTIMER_MODE_REL);
 		}
 		armed = true;
 	}

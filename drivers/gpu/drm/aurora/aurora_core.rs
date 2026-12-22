@@ -5085,6 +5085,27 @@ mod tests {
         eqs!(lockdep_on() => lockdep);
     }
 
+    #[test] fn test_hrtimer_callback_signals_fence() {
+        use kernel::dma_fence::RawDmaFence;
+        /// # Safety
+        /// `ctx` points to the test's `shim::Progress`, which outlives the timer.
+        unsafe extern "C" fn fire(ctx: *mut core::ffi::c_void) -> u64 {
+            // SAFETY: `ctx` is the test's progress object, which outlives the timer.
+            unsafe { &*ctx.cast::<shim::Progress>() }.notify();
+            0
+        }
+        let (lockdep, p) = (lockdep_on(), ok!(shim::Progress::new()));
+        let f = ok!(ok!(p.wait(p.observe(), 1_000_000_000_000)));
+        let t = shim::hrtimer_alloc(fire, (&raw const p).cast_mut().cast());
+        checks!(!t.is_null()); if t.is_null() { return; }
+        let armed = shim::hrtimer_arm(t, 1_000_000);
+        let signalled = armed && shim::fence_wait(f.raw(), 1000).is_ok();
+        // A failed check ends the test at once, so stop the timer first: it points to `p`.
+        shim::hrtimer_destroy(t);
+        checks!(armed, signalled);
+        eqs!(lockdep_on() => lockdep);
+    }
+
     #[test] fn test_classic_lease_on_worker() {
         use fw::{classic_pair_pick as pick, classic_pair_ready as ready, pair_lease, PairLease::*};
         use vm::classic_ready_inline as inline;
