@@ -426,6 +426,13 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
+    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
+    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    #[inline]
+    pub(crate) const fn is_parked(&self) -> bool {
+        matches!(self.state, StageAState::Stopped { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
