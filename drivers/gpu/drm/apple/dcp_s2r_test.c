@@ -1215,6 +1215,55 @@ static void dcp_s2r_pipe_off_since_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 }
 
+static void dcp_s2r_test_noop_work(struct work_struct *work)
+{
+}
+
+/*
+ * A panel whose DCP crashed is reported disconnected, and its firmware's own
+ * hotplug callback is ignored: the restart after a deep sleep has to report
+ * it connected again. Runs the whole restart, which clears crashed before
+ * dcp_s2r_restart_done().
+ */
+static void dcp_s2r_crashed_panel_back_after_restart(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	static const struct dcp_s2r_test_ops wake_ops = {
+		.d572_timeout_ms = 20,
+	};
+	struct apple_dcp *dcp = ctx->dcp;
+	struct apple_connector *con;
+
+	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	INIT_WORK(&con->hotplug_wq, dcp_s2r_test_noop_work);
+
+	iomfb_queue_init(dcp);
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->s2r_test_ops = &wake_ops;
+	dcp->main_display = true;
+	dcp->connector = con;
+	/* No set_power_state(1) to answer. */
+	WRITE_ONCE(dcp->pipe_off_since_start, true);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	WRITE_ONCE(dcp->crashed, true);
+
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_capable(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_s2r_restart(dcp, true), 0);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(con->connected));
+	/* dcp_queue_hotplug() ran; the stand-in work leaves the reason set. */
+	KUNIT_EXPECT_NE(test, atomic_read(&con->hotplug_reasons), 0);
+
+	/* A sleep with no crash before it reports nothing. */
+	atomic_set(&con->hotplug_reasons, 0);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	KUNIT_EXPECT_EQ(test, dcp_s2r_restart(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&con->hotplug_reasons), 0);
+	flush_work(&con->hotplug_wq);
+}
+
 #ifdef CONFIG_HIBERNATION
 struct dcp_hib_restore_test_work {
 	struct apple_dcp dcp;
@@ -1590,6 +1639,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_continues),
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_no_d572),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_crashed_no_wait),
+	KUNIT_CASE(dcp_s2r_crashed_panel_back_after_restart),
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
