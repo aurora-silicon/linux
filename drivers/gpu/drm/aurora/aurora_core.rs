@@ -4352,6 +4352,27 @@ mod tests {
         checks!(!gate.closed(), gate.close_idle().is_none());
         drop(retry);
         eqs!(gate.close_idle() => Some(true));
+
+        /* A scan that moved nothing gives the gate back. */
+        gate.finish_idle(true, false);
+        checks!(!gate.closed());
+
+        /* PTEs displaced but no page freed: the next submit must still restore. */
+        eqs!(gate.close_idle() => Some(true));
+        gate.finish_idle(true, true);
+        checks!(gate.closed());
+        let restored = core::cell::Cell::new(false);
+        drop(ok!(gate.enter(|| {
+            restored.set(true);
+            gate.reopen();
+            Ok(())
+        })));
+        checks!(restored.get(), !gate.closed());
+
+        /* A later scan never opens a gate that an earlier one left shut. */
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        gate.finish_idle(false, false);
+        checks!(gate.closed());
     }
 
     #[test]
