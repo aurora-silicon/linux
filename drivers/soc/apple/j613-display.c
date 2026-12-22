@@ -54,11 +54,25 @@ static void j613_display_timeout(struct work_struct *work)
 
 static DECLARE_DELAYED_WORK(j613_display_timeout_work, j613_display_timeout);
 
+static bool t8122_display_mux_dcp_match(const struct device_node *dcp)
+{
+	if (!dcp || !of_device_is_compatible(dcp, "apple,t8122-dcp"))
+		return false;
+	if (of_property_present(dcp, "apple,display-mux-arbitration"))
+		return true;
+	/*
+	 * Deprecated fallback for older J613 25G83 DTBs built before
+	 * apple,display-mux-arbitration existed; the J615 25G83 tree also
+	 * carries apple,j613-25g83-profile without mux arbitration.
+	 */
+	return of_machine_is_compatible("apple,j613") &&
+	       of_property_present(dcp, "apple,j613-25g83-profile");
+}
+
 static bool t8122_display_mux_arbitration(void)
 {
 	struct device_node *dcp = of_find_node_by_path("dcp");
-	bool enabled = dcp && of_device_is_compatible(dcp, "apple,t8122-dcp") &&
-		       of_property_present(dcp, "apple,display-mux-arbitration");
+	bool enabled = t8122_display_mux_dcp_match(dcp);
 
 	of_node_put(dcp);
 	return enabled;
@@ -151,8 +165,7 @@ bool apple_j613_display_skip(const struct fwnode_handle *node, bool missing)
 		return false;
 
 	dcp = of_find_node_by_path("dcp");
-	if (!dcp || !of_device_is_compatible(dcp, "apple,t8122-dcp") ||
-	    !of_property_present(dcp, "apple,display-mux-arbitration")) {
+	if (!t8122_display_mux_dcp_match(dcp)) {
 		of_node_put(dcp);
 		return false;
 	}

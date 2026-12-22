@@ -120,8 +120,8 @@ static struct device_node *of_find_node_by_path(const char *s) {
  return &dcp_node;
 }
 static struct fwnode_handle *of_fwnode_handle(struct device_node *n) { return n ? n->fwnode : NULL; }
-static bool of_device_is_compatible(struct device_node *n,const char *s) { return n && n->compatible && !strcmp(n->compatible,s); }
-static bool of_property_present(struct device_node *n,const char *s) {
+static bool of_device_is_compatible(const struct device_node *n,const char *s) { return n && n->compatible && !strcmp(n->compatible,s); }
+static bool of_property_present(const struct device_node *n,const char *s) {
  if (!strcmp(s,"apple,display-mux-arbitration")) return n->arbitration;
  return n->profile;
 }
@@ -143,7 +143,7 @@ static int device_attach(struct device *d){attached++;return 0;}
 #define dev_dbg(...) ((void)0)
 static void schedule_delayed_work(int *w,unsigned ticks){assert(ticks==10*HZ);scheduled++;}
 '''
-pre += '\n'.join(fn(n, sync) for n in ['j613_display_timeout', 't8122_display_mux_arbitration', 'apple_j613_display_begin', 'apple_j613_display_end', 'apple_j613_display_fail', 'apple_j613_display_pending', 'apple_j613_display_skip'])
+pre += '\n'.join(fn(n, sync) for n in ['j613_display_timeout', 't8122_display_mux_dcp_match', 't8122_display_mux_arbitration', 'apple_j613_display_begin', 'apple_j613_display_end', 'apple_j613_display_fail', 'apple_j613_display_pending', 'apple_j613_display_skip'])
 pre += helper + '\nstatic int probe(struct fwnode_handle *f) {\n struct tps6598x tps_value = {}; struct tps6598x *tps = &tps_value;\n' + guard + r'''
  struct typec_mux *m = fwnode_typec_mux_get(f);
  if (IS_ERR(m)) return PTR_ERR(m);
@@ -406,8 +406,12 @@ int main(void){
  assert(probe(&connector)==1); /* gate refusal still permits USB */
  j613_display_state=J613_DISPLAY_PENDING; dcp_node.profile=false; dcp_node.arbitration=false;
  assert(probe(&connector)==1); /* ordinary tree without the changeset */
+ dcp_node.profile=true; dcp_node.arbitration=false; j613=true;
+ assert(probe(&connector)==-EPROBE_DEFER); /* older J613 25G83 DTB without new property still defers */
+ dcp_node.profile=false; dcp_node.arbitration=true; j613=false;
+ assert(probe(&connector)==-EPROBE_DEFER); /* DT capability enables arbitration without board check */
  dcp_node.profile=true; dcp_node.arbitration=false; j613=false;
- assert(probe(&connector)==1); /* tree without arbitration never waits */
+ assert(probe(&connector)==1); /* J615/other tree without arbitration never waits */
  j613=true; dcp_node.profile=true; dcp_node.arbitration=true; processor.profile=false; /* actual sibling dcpext has no internal profile */
  firmware_only=true; assert(video_firmware_drivers_only()); j613_display_state=J613_DISPLAY_PENDING;
  assert(probe(&connector)==1); assert(j613_display_state==J613_DISPLAY_FALLBACK);
