@@ -13,9 +13,12 @@
 #include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include "ane_fw_pages.h"
+#include "ane_mem.h"
 
 /**
  * ane_fw_pages_alloc - zeroed pages for a buffer the engine sees through its DARTs
@@ -42,12 +45,16 @@ struct page **ane_fw_pages_alloc(size_t size, unsigned int min_order,
 				 unsigned int max_order, gfp_t gfp)
 {
 	unsigned long count = size >> PAGE_SHIFT, done = 0;
+	unsigned long next_check = SZ_4M >> PAGE_SHIFT;
 	unsigned int order;
 	struct page **pages;
+	int ret = -ENOMEM;
 
 	if (!size || min_order > MAX_PAGE_ORDER ||
 	    !IS_ALIGNED(size, PAGE_SIZE << min_order) || (gfp & __GFP_COMP))
 		return ERR_PTR(-EINVAL);
+	if ((gfp & __GFP_ACCOUNT) && !ane_mem_has_headroom(size))
+		return ERR_PTR(-ENOMEM);
 	gfp |= __GFP_ZERO | __GFP_NOWARN;
 	pages = kvcalloc(count, sizeof(*pages),
 			 GFP_KERNEL | (gfp & __GFP_ACCOUNT) | __GFP_NOWARN);
@@ -57,6 +64,17 @@ struct page **ane_fw_pages_alloc(size_t size, unsigned int min_order,
 	while (done < count) {
 		struct page *page;
 
+		if (gfp & __GFP_ACCOUNT) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				goto fail;
+			}
+			if (done >= next_check) {
+				if (!ane_mem_has_headroom((u64)(count - done) << PAGE_SHIFT))
+					goto fail;
+				next_check = done + (SZ_4M >> PAGE_SHIFT);
+			}
+		}
 		order = ane_fw_pages_order(count - done, order, min_order);
 		page = alloc_pages(order > min_order ?
 				   (gfp & ~__GFP_RETRY_MAYFAIL) | __GFP_NORETRY : gfp,
@@ -77,7 +95,7 @@ struct page **ane_fw_pages_alloc(size_t size, unsigned int min_order,
 
 fail:
 	ane_fw_pages_free(pages, done << PAGE_SHIFT);
-	return ERR_PTR(-ENOMEM);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(ane_fw_pages_alloc);
 

@@ -59,7 +59,8 @@ struct apple_dart {
 	int num_streams;
 	unsigned long managed_sids;
 	int managed_lock;
-	bool managed_failed, locked, live_mtp, retained_mtp, retained_mtp_narrow, supports_bypass;
+	bool managed_failed, locked, live_mtp, retained_mtp, retained_mtp_narrow,
+	     retained_mtp_translated, supports_bypass;
 	struct device *dev;
 };
 struct apple_dart_stream_map { struct apple_dart *dart; DECLARE_BITMAP(sidmap, DART_MAX_STREAMS); };
@@ -73,6 +74,7 @@ struct apple_dart_domain {
 	void *dcp;
 	bool finalized;
 	struct apple_dart_atomic_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
+	unsigned char fw_mapped_ttbrs[MAX_DARTS_PER_DEVICE];
 	struct iommu_domain domain;
 };
 #define for_each_stream_map(i, base, stream_map)                               \

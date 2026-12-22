@@ -156,6 +156,24 @@ pub(crate) fn count_live_owners<T>(owners: &[Option<T>]) -> usize {
     owners.iter().filter(|owner| owner.is_some()).count()
 }
 
+/// Fails every live event owner by looking up each slot individually without
+/// allocating while holding the table lock or inside a fence-signalling path.
+fn fail_all_slots<T>(
+    num_slots: u32,
+    mut get_owner: impl FnMut(u32) -> Option<T>,
+    mut fail_owner: impl FnMut(&T) -> bool,
+) {
+    for slot in 0..num_slots {
+        if let Some(wq) = get_owner(slot) {
+            if fail_owner(&wq) {
+                // Keep the queue and its ring until reboot; pinned commands retain their
+                // VM guards and bindings because firmware DMA has not been ruled out.
+                core::mem::forget(wq);
+            }
+        }
+    }
+}
+
 /// Inner data for the event manager, to be protected by the SlotAllocator lock.
 pub(crate) struct EventManagerInner {
     stamps: GpuArray<Stamp>,
@@ -286,23 +304,11 @@ impl EventManager {
 
     /// Fail all commands, used when the GPU crashes.
     pub(crate) fn fail_all(&self, error: workqueue::WorkError) {
-        let mut owners: KVec<Arc<dyn workqueue::WorkQueue + Send + Sync>> = KVec::new();
-
-        self.alloc.with_inner(|inner| {
-            for wq in inner.owners.iter().filter_map(|o| o.as_ref()).cloned() {
-                if owners.push(wq, GFP_KERNEL).is_err() {
-                    pr_err!("Failed to signal failure to WorkQueue\n");
-                }
-            }
-        });
-
-        for wq in owners {
-            if wq.fail_all(error) {
-                // Keep the queue and its ring until reboot; pinned commands retain their
-                // VM guards and bindings because firmware DMA has not been ruled out.
-                core::mem::forget(wq);
-            }
-        }
+        fail_all_slots(
+            NUM_EVENTS,
+            |slot| self.get_owner(slot),
+            |wq| wq.fail_all(error),
+        );
     }
 
     /// Returns the number of event slots currently owned by active workqueues.
@@ -326,7 +332,17 @@ impl EventManager {
 
 #[kunit_tests(asahi_event_slot_owner)]
 mod tests {
-    use super::{count_live_owners, slot_owner};
+    use super::{count_live_owners, fail_all_slots, slot_owner, NUM_EVENTS};
+    use crate::slotalloc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use kernel::{
+        c_str,
+        dma_fence::SignallingGuard,
+        new_mutex,
+        prelude::*,
+        static_lock_class,
+        sync::{Arc, Mutex},
+    };
 
     #[test]
     fn firmware_slot_outside_the_table_has_no_owner() {
@@ -341,5 +357,160 @@ mod tests {
     fn count_live_owners_tracks_occupied_slots() {
         assert_eq!(count_live_owners::<u32>(&[None, None]), 0);
         assert_eq!(count_live_owners(&[Some(1u32), None, Some(2u32)]), 2);
+    }
+
+    #[test]
+    fn fail_all_slots_forgets_only_pinned_owners() {
+        struct PinProbe<'a> {
+            slot: u32,
+            pinned: bool,
+            dropped: &'a AtomicU32,
+        }
+
+        impl Drop for PinProbe<'_> {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped_unpinned = AtomicU32::new(0);
+        let dropped_pinned = AtomicU32::new(0);
+        let mut visited = [u32::MAX; 4];
+        let mut count = 0usize;
+
+        fail_all_slots(
+            5,
+            |slot| match slot {
+                0 => Some(PinProbe {
+                    slot,
+                    pinned: false,
+                    dropped: &dropped_unpinned,
+                }),
+                2 => Some(PinProbe {
+                    slot,
+                    pinned: true,
+                    dropped: &dropped_pinned,
+                }),
+                4 => Some(PinProbe {
+                    slot,
+                    pinned: false,
+                    dropped: &dropped_unpinned,
+                }),
+                _ => None,
+            },
+            |probe| {
+                visited[count] = probe.slot;
+                count += 1;
+                probe.pinned
+            },
+        );
+
+        assert_eq!(count, 3);
+        assert_eq!(&visited[..count], &[0, 2, 4]);
+        assert_eq!(dropped_unpinned.load(Ordering::Relaxed), 2);
+        assert_eq!(dropped_pinned.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fail_all_slots_runs_under_dma_fence_signalling_without_holding_slot_lock() {
+        struct TestSlot;
+
+        struct TestTable {
+            owners: KVec<Option<Arc<TestWq>>>,
+        }
+
+        #[pin_data]
+        struct TestWq {
+            failed: AtomicU32,
+            #[pin]
+            guard: Mutex<Option<slotalloc::Guard<TestSlot>>>,
+        }
+
+        impl slotalloc::SlotItem for TestSlot {
+            type Data = TestTable;
+
+            fn release(&mut self, data: &mut Self::Data, slot: u32) {
+                data.owners[slot as usize] = None;
+            }
+        }
+
+        let mut owners = KVec::new();
+        for _ in 0..(NUM_EVENTS as usize) {
+            owners.push(None, GFP_KERNEL).unwrap();
+        }
+        let alloc = slotalloc::SlotAllocator::new(
+            NUM_EVENTS,
+            TestTable { owners },
+            |_, _| Some(TestSlot),
+            c_str!("EventManager::TestSlotAllocator"),
+            static_lock_class!(),
+            static_lock_class!(),
+        )
+        .unwrap();
+
+        let make_wq = || {
+            Arc::pin_init(
+                pin_init!(TestWq {
+                    failed: AtomicU32::new(0),
+                    guard <- new_mutex!(None),
+                }),
+                GFP_KERNEL,
+            )
+            .unwrap()
+        };
+
+        let wq0 = make_wq();
+        let wq1 = make_wq();
+        let wq2 = make_wq();
+
+        // Populate sparse slots, including a gap between occupied slots.
+        let g0 = alloc
+            .get_inner(None, |data, ev| {
+                data.owners[ev.slot() as usize] = Some(wq0.clone());
+                Ok(())
+            })
+            .unwrap();
+        let gap = alloc.get(None).unwrap();
+        let g1 = alloc
+            .get_inner(None, |data, ev| {
+                data.owners[ev.slot() as usize] = Some(wq1.clone());
+                Ok(())
+            })
+            .unwrap();
+        let g2 = alloc
+            .get_inner(None, |data, ev| {
+                data.owners[ev.slot() as usize] = Some(wq2.clone());
+                Ok(())
+            })
+            .unwrap();
+        drop(gap);
+
+        *wq0.guard.lock() = Some(g0);
+        *wq1.guard.lock() = Some(g1);
+        *wq2.guard.lock() = Some(g2);
+
+        assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 3);
+
+        // Execute fail_all_slots inside a dma_fence signalling critical section.
+        // Releasing each guard re-acquires the SlotAllocator lock, proving the
+        // lock is dropped before fail_owner runs and no GFP_KERNEL allocation occurs.
+        {
+            let _sig = SignallingGuard::new();
+            fail_all_slots(
+                NUM_EVENTS,
+                |slot| alloc.with_inner(|d| slot_owner(&d.owners, slot)),
+                |wq| {
+                    wq.failed.fetch_add(1, Ordering::Relaxed);
+                    let guard = wq.guard.lock().take();
+                    drop(guard);
+                    false
+                },
+            );
+        }
+
+        assert_eq!(wq0.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(wq1.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(wq2.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(alloc.with_inner(|d| count_live_owners(&d.owners)), 0);
     }
 }

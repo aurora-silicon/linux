@@ -55,6 +55,8 @@ struct centauri_t6050_rewake {
     struct pci_dev *bridge, *control, *beta;
     unsigned slot, generation, work_generation;
     bool active, rerun, force_recycle, fault_only, fault_gave_up, beta_fallback;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     int error, node;
     void *arena;
     struct kref ref;
@@ -103,6 +105,7 @@ static int pci_save_state(struct pci_dev *p)
 static bool centauri_t6050_ipc_fenced(struct centauri_t6050_ipc *p)
 { return !p || p->fenced; }
 static void cancel_delayed_work_sync(int *p) { (void)p; event(STOP_BOOT); }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static int centauri_t6050_beta_call(struct centauri_t6050_rewake *r, bool release)
 {
     struct centauri_t6050 *c = r->control->dev.data;
@@ -282,6 +285,8 @@ struct centauri_t6050_rewake {
     dma_addr_t arena_dma;
     size_t arena_size;
     bool beta_lease;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     struct kref ref;
 };
 static int cen_recovery_lock, cen_recovery_owners, lease_error, release_error;
@@ -406,6 +411,8 @@ struct centauri_t6050_rewake {
     dma_addr_t firmware_dma, descriptor_dma;
     size_t firmware_size;
     bool control_lease, fault_only, fault_gave_up, teardown_active;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     struct kref ref;
 };
 struct centauri_t6050 {
@@ -453,6 +460,7 @@ static int centauri_t6050_quiesce(struct centauri_t6050 *c)
     return 0;
 }
 static void centauri_t6050_detach_ipc(struct centauri_t6050_ipc *ipc) { (void)ipc; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
 static void apple_centauri_sleep_recovery_needed(struct pci_dev *fn, int ret)
 { (void)fn; (void)ret; requests++; }
 static int centauri_t6050_beta_call(struct centauri_t6050_rewake *rw, bool release)
@@ -553,6 +561,8 @@ struct centauri_t6050_rewake {
     struct pci_dev *bridge, *control;
     unsigned slot, generation, work_generation, fault_count, fault_gen;
     bool active, rerun, force_recycle, fault_only, fault_gave_up, control_lease;
+    bool beta_fault, fault_beta;
+    unsigned int beta_unbinds;
     int error, node;
     unsigned long fault_at[3];
     struct kref ref;
@@ -607,6 +617,8 @@ static bool apple_pcie_t6050_can_recycle(struct pci_dev *b)
 { (void)b; return can_recycle_val; }
 static int centauri_t6050_quiesce(struct centauri_t6050 *c)
 { (void)c; quiesce_calls++; return 0; }
+static void centauri_t6050_leave(struct centauri_t6050 *c) { (void)c; }
+static void centauri_t6050_aspm_disable(struct centauri_t6050 *c) { (void)c; }
 static void dev_warn(const void *d, const char *f, ...) { (void)d; (void)f; }
 static void dev_info(const void *d, const char *f, ...) { (void)d; (void)f; }
 static void pci_warn(const void *d, const char *f, ...) { (void)d; (void)f; }

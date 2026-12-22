@@ -788,6 +788,8 @@ struct apple_dart {
 	const struct apple_dart_hw *hw;
 	bool live_mtp;
 	bool live_mtp_sleep;
+	bool sleep_passthrough_failed;
+	bool restore_resume_pending;
 	bool port_reset_held;
 	bool cio_sleep;
 	bool pmp_sleep_managed;

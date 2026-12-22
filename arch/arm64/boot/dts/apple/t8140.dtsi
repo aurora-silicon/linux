@@ -281,7 +281,7 @@
 			opp-level = <14>;
 			opp-microwatt = <3064600>;
 		};
-		opp15 {
+		t8140_p_opp_3924: opp15 {
 			opp-hz = /bits/ 64 <3924000000>;
 			opp-level = <15>;
 			opp-microwatt = <3223300>;
@@ -859,6 +859,7 @@
 
 		sep: sep@282600000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x82600000 0x0 0x88000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
@@ -1001,7 +1002,7 @@
 				reg = <0xe SPMI_USID>;
 
 				pmu_rtc: rtc {
-					compatible = "apple,j700-pmu-rtc";
+					compatible = "apple,t8140-pmu-rtc", "apple,j700-pmu-rtc";
 					interrupt-parent = <&nub_spmi0>;
 					interrupts = <2 IRQ_TYPE_EDGE_RISING>;
 					nvmem-cells = <&rtc_offset>;
@@ -1677,6 +1678,7 @@
 				compatible = "apple,t8140-clpc";
 				reg = <1>;
 				apple,gpu-power-state = <&ps_gfx>;
+				apple,ane-cpu-opp = <&t8140_p_opp_3924>;
 			};
 		};
 

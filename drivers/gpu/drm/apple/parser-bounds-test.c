@@ -9,6 +9,7 @@
  * All values are synthetic.
  */
 
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/err.h>
 #include <linux/limits.h>
@@ -1380,6 +1381,205 @@ static void parser_bounds_sound_chmap_test(struct kunit *test)
 }
 #endif
 
+struct pb_oom_ctx {
+	unsigned int calls;
+	unsigned int fail_at; /* 0 = never fail, N >= 1 = fail Nth call */
+};
+
+static struct pb_oom_ctx *pb_oom_state;
+
+static void pb_oom_restore(void *data)
+{
+	pb_oom_state = NULL;
+}
+
+static void *pb_oom_alloc_stub(size_t size)
+{
+	struct pb_oom_ctx *st = pb_oom_state;
+
+	if (st) {
+		st->calls++;
+		if (st->fail_at && st->calls == st->fail_at)
+			return NULL;
+	}
+	return kmalloc(size, GFP_KERNEL);
+}
+
+static void pb_full_color(struct pb *b, s64 id, s64 score)
+{
+	pb_tag(b, PB_DICT, 8);
+	pb_kint(b, "ID", id);
+	pb_kint(b, "Score", score);
+	pb_kint(b, "Colorimetry", 0);
+	pb_kint(b, "Depth", 8);
+	pb_kint(b, "DynamicRange", 0);
+	pb_kint(b, "EOTF", 0);
+	pb_kint(b, "PixelEncoding", 0);
+	pb_kbool(b, "IsVirtual", false);
+}
+
+static void pb_valid_mode_entry(struct pb *b, s64 id, s64 hactive, s64 vactive)
+{
+	pb_tag(b, PB_DICT, 7);
+	pb_str(b, "UnsafeColorElementIDs");
+	pb_tag(b, PB_ARRAY, 1);
+	pb_int(b, 99);
+	pb_str(b, "DSCRequiredColorElementIDs");
+	pb_tag(b, PB_ARRAY, 1);
+	pb_int(b, 10);
+	pb_kint(b, "ID", id);
+	pb_kint(b, "Score", 100 + id);
+	pb_dimension(b, "HorizontalAttributes", hactive, hactive + 160);
+	pb_str(b, "VerticalAttributes");
+	pb_tag(b, PB_DICT, 5);
+	pb_kint(b, "Active", vactive);
+	pb_kint(b, "Total", vactive + 60);
+	pb_kint(b, "FrontPorch", 3);
+	pb_kint(b, "SyncWidth", 6);
+	pb_kint(b, "PreciseSyncRate", 60LL << 16);
+	pb_str(b, "ColorModes");
+	pb_tag(b, PB_ARRAY, 1);
+	pb_full_color(b, 10, 100);
+}
+
+static void parser_bounds_enomem_propagate_test(struct kunit *test)
+{
+	struct pb_oom_ctx st = {};
+	struct dcp_parse_ctx ctx;
+	struct dcp_display_mode *modes;
+	struct dcp_timing_id ids[4];
+	struct pb_colors *colors;
+	struct pb *b;
+	unsigned int count, total, fail_at;
+
+	colors = kunit_kzalloc(test, sizeof(*colors), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, colors);
+
+	pb_oom_state = &st;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, pb_oom_restore, NULL),
+			0);
+	kunit_activate_static_stub(test, dcp_parser_alloc_string,
+				   pb_oom_alloc_stub);
+
+	/*
+	 * 1. enumerate_modes() and parse_mode() (internal panel, external_sdr=false):
+	 * every string allocation failure -- including inside
+	 * parse_timing_color_restrictions() and on the second mode -- must return
+	 * ERR_PTR(-ENOMEM) instead of skipping modes or dropping restrictions.
+	 */
+	b = pb_new(test, true);
+	pb_tag(b, PB_ARRAY, 2);
+	pb_valid_mode_entry(b, 1, 2560, 1600);
+	pb_valid_mode_entry(b, 2, 1920, 1200);
+
+	st.calls = 0;
+	st.fail_at = 0;
+	KUNIT_ASSERT_EQ(test, parse(b->data, b->len, &ctx), 0);
+	modes = enumerate_modes(&ctx, &count, 286, 179, 0, true, false);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(modes));
+	KUNIT_ASSERT_EQ(test, count, 2U);
+	KUNIT_EXPECT_TRUE(test, modes[0].color_mode_dsc);
+	kfree(modes);
+	total = st.calls;
+	KUNIT_ASSERT_GT(test, total, 0U);
+
+	for (fail_at = 1; fail_at <= total; fail_at++) {
+		st.calls = 0;
+		st.fail_at = fail_at;
+		KUNIT_ASSERT_EQ(test, parse(b->data, b->len, &ctx), 0);
+		modes = enumerate_modes(&ctx, &count, 286, 179, 0, true, false);
+		KUNIT_ASSERT_TRUE_MSG(test, IS_ERR(modes),
+				      "enumerate_modes succeeded on OOM at alloc %u/%u",
+				      fail_at, total);
+		KUNIT_EXPECT_EQ_MSG(test, PTR_ERR(modes), -ENOMEM,
+				    "enumerate_modes returned %ld on OOM at alloc %u/%u",
+				    PTR_ERR(modes), fail_at, total);
+	}
+
+	/*
+	 * 1b. External tiled display: -ENOMEM inside timing_is_tiled_size()
+	 * must propagate instead of silently keeping DSC restrictions.
+	 */
+	st.calls = 0;
+	st.fail_at = 0;
+	KUNIT_ASSERT_EQ(test, parse(b->data, b->len, &ctx), 0);
+	ctx.tiled_width = 2560;
+	ctx.tiled_height = 1600;
+	modes = enumerate_modes(&ctx, &count, 286, 179, 0, false, false);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(modes));
+	KUNIT_ASSERT_EQ(test, count, 2U);
+	KUNIT_EXPECT_FALSE(test, modes[0].color_mode_dsc);
+	kfree(modes);
+	total = st.calls;
+	KUNIT_ASSERT_GT(test, total, 0U);
+
+	for (fail_at = 1; fail_at <= total; fail_at++) {
+		st.calls = 0;
+		st.fail_at = fail_at;
+		KUNIT_ASSERT_EQ(test, parse(b->data, b->len, &ctx), 0);
+		ctx.tiled_width = 2560;
+		ctx.tiled_height = 1600;
+		modes = enumerate_modes(&ctx, &count, 286, 179, 0, false, false);
+		KUNIT_ASSERT_TRUE_MSG(test, IS_ERR(modes),
+				      "tiled enumerate_modes succeeded on OOM at alloc %u/%u",
+				      fail_at, total);
+		KUNIT_EXPECT_EQ_MSG(test, PTR_ERR(modes), -ENOMEM,
+				    "tiled enumerate_modes returned %ld on OOM at alloc %u/%u",
+				    PTR_ERR(modes), fail_at, total);
+	}
+
+	/*
+	 * 2. dcp_parse_timing_colors(): every string allocation failure must
+	 * return -ENOMEM rather than rewinding and skipping to -ENOENT.
+	 */
+	b = pb_timing_colors(test);
+	st.calls = 0;
+	st.fail_at = 0;
+	colors->count = 0;
+	KUNIT_ASSERT_EQ(test,
+			dcp_parse_timing_colors(b->data, b->len, 5,
+						pb_collect_color, colors, NULL),
+			0);
+	total = st.calls;
+	KUNIT_ASSERT_GT(test, total, 0U);
+
+	for (fail_at = 1; fail_at <= total; fail_at++) {
+		int ret;
+
+		st.calls = 0;
+		st.fail_at = fail_at;
+		colors->count = 0;
+		ret = dcp_parse_timing_colors(b->data, b->len, 5,
+					      pb_collect_color, colors, NULL);
+		KUNIT_EXPECT_EQ_MSG(test, ret, -ENOMEM,
+				    "dcp_parse_timing_colors returned %d on OOM at alloc %u/%u",
+				    ret, fail_at, total);
+	}
+
+	/*
+	 * 3. dcp_parse_timing_ids(): every string allocation failure must
+	 * return -ENOMEM rather than skipping the entry and returning partial IDs.
+	 */
+	b = pb_timing_ids(test);
+	st.calls = 0;
+	st.fail_at = 0;
+	KUNIT_ASSERT_EQ(test, dcp_parse_timing_ids(b->data, b->len, ids, 4), 2);
+	total = st.calls;
+	KUNIT_ASSERT_GT(test, total, 0U);
+
+	for (fail_at = 1; fail_at <= total; fail_at++) {
+		int ret;
+
+		st.calls = 0;
+		st.fail_at = fail_at;
+		ret = dcp_parse_timing_ids(b->data, b->len, ids, 4);
+		KUNIT_EXPECT_EQ_MSG(test, ret, -ENOMEM,
+				    "dcp_parse_timing_ids returned %d on OOM at alloc %u/%u",
+				    ret, fail_at, total);
+	}
+}
+
 static struct kunit_case parser_bounds_cases[] = {
 	KUNIT_CASE(parser_bounds_framing_test),
 	KUNIT_CASE(parser_bounds_depth_test),
@@ -1398,6 +1598,7 @@ static struct kunit_case parser_bounds_cases[] = {
 	KUNIT_CASE(parser_bounds_edid_raw_test),
 	KUNIT_CASE(parser_bounds_edid_serialized_test),
 	KUNIT_CASE(parser_bounds_default_above_test),
+	KUNIT_CASE(parser_bounds_enomem_propagate_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	KUNIT_CASE(parser_bounds_sound_constraints_test),
 	KUNIT_CASE(parser_bounds_sound_wide_layouts_test),

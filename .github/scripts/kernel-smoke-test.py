@@ -151,6 +151,36 @@ class ReleasePackages(unittest.TestCase):
             check(False)
 
 
+class SmokePlan(unittest.TestCase):
+    def plan(self, modules, shards):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = Path(tmp, 'modules.order')
+            order.write_text(''.join(f'{m}\n' for m in modules))
+            subprocess.run(['awk', '-v', f'shards={shards}', '-v', f'out={tmp}', '-f',
+                            str(HERE / 'kernel-smoke-plan.awk'), str(order)], check=True)
+            return [Path(tmp, f'modules.{i}').read_text().split() for i in range(shards)]
+
+    def test_every_module_once_and_in_order(self):
+        slow = [f'kernel/lib/{m}.ko' for m in ('raid6_kunit', 'cs_dsp_test', 'tcrypt', 'afk-service-test')]
+        lowpan = [f'kernel/net/6lowpan/nhc_{m}.ko' for m in ('dest', 'ghc_ext_dest', 'udp')]
+        uda = ['kernel/drivers/media/i2c/uda1342.ko', 'kernel/sound/soc/codecs/snd-soc-uda1342.ko']
+        plain = [f'kernel/drivers/m{i}.ko' for i in range(3000)]
+        modules = plain[:900] + slow[:2] + lowpan + plain[900:2000] + uda[:1] + slow[2:] + plain[2000:] + uda[1:]
+        for shards in (1, 2, 12, 16):
+            with self.subTest(shards=shards):
+                guests = self.plan(modules, shards)
+                self.assertEqual(sorted(sum(guests, [])), sorted(modules))
+                for guest in guests:
+                    self.assertEqual(guest, sorted(guest, key=modules.index))
+                for group in (lowpan, uda):
+                    self.assertEqual(sum(any(m in guest for m in group) for guest in guests), 1)
+                self.assertEqual(sum(any(m in guest for m in slow) for guest in guests), min(shards, 4))
+
+    def test_no_idle_guest_without_kunit_modules(self):
+        guests = self.plan([f'kernel/drivers/m{i}.ko' for i in range(2014)], 2)
+        self.assertEqual([len(guest) for guest in guests], [1007, 1007])
+
+
 class SmokeGate(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

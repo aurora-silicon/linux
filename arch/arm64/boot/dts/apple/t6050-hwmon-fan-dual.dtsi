@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The two fans of the J714c, J714s, J716c, J716s, J775d, K114c, K114s, K116c and K116s. Their SMC
+ * spells the mode keys F0md and F1md, not F0Md and F1Md, and accepts a manual speed for both, from
+ * user space or from the kernel's thermal policy (the M5 GPU governor, through
+ * macsmc_hwmon_fans_request()).
+ */
+
+#include "hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	fan-f0ac {
+		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
+	};
+};

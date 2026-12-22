@@ -4,6 +4,7 @@
 //! compile-time-verified wire structures (zero proc-macro codegen).
 
 use crate::chip::{ChipSpec, ClassicHandoff};
+use crate::fw_compat::FIXED_PROFILE_MIN;
 use crate::shim;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -119,9 +120,9 @@ pub(crate) struct AbiProfile {
 
 static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
-    major: 27,
-    minor: 2,
-    patch: 0,
+    major: FIXED_PROFILE_MIN[0],
+    minor: FIXED_PROFILE_MIN[1],
+    patch: FIXED_PROFILE_MIN[2],
     initdata_root_size: 0x4000,
     compute_ti_spill_launch: false,
 };
@@ -144,9 +145,9 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
 
 static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
-    major: 27,
-    minor: 2,
-    patch: 0,
+    major: FIXED_PROFILE_MIN[0],
+    minor: FIXED_PROFILE_MIN[1],
+    patch: FIXED_PROFILE_MIN[2],
     initdata_root_size: 0xc000,
     compute_ti_spill_launch: false,
 };
@@ -178,30 +179,6 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     compute_ti_spill_launch: false,
 };
 
-/// Parses a dotted ASCII OS firmware version string (`"major.minor"` or `"major.minor.patch"`,
-/// optionally NUL-terminated) from `/chosen` into `[major, minor, patch]`.
-pub(crate) fn parse_os_fw_version(raw: &[u8]) -> Option<[u32; 3]> {
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let text = &raw[..end];
-    if text.is_empty() {
-        return None;
-    }
-    let mut ver = [0u32; 3];
-    let mut count = 0usize;
-    for part in text.split(|&b| b == b'.') {
-        if count >= 3 || part.is_empty() || part.len() > 4 || !part.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let mut val = 0u32;
-        for &b in part {
-            val = val * 10 + u32::from(b - b'0');
-        }
-        ver[count] = val;
-        count += 1;
-    }
-    (count >= 2).then_some(ver)
-}
-
 /// Maps a parsed HAL300 `[major, minor, patch]` firmware version tuple to its ABI profile.
 pub(crate) const fn hal300_profile_for_version(ver: [u32; 3]) -> &'static AbiProfile {
     match (ver[0], ver[1]) {
@@ -211,32 +188,32 @@ pub(crate) const fn hal300_profile_for_version(ver: [u32; 3]) -> &'static AbiPro
     }
 }
 
-fn chosen_os_fw_version() -> Option<[u32; 3]> {
-    for prop in [c"aurora,os-fw-version", c"asahi,os-fw-version"] {
-        let mut buf = [0u8; 32];
+/// Maps a `/chosen/{aurora,asahi},g18g-gpu-firmware-profile` receipt string to its ABI profile.
+pub(crate) fn parse_g18g_firmware_profile(raw: &[u8]) -> Option<&'static AbiProfile> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    match &raw[..end] {
+        b"G18G-RTKit-3514.41.1.release" => Some(&PROFILE_HAL300_27_2),
+        b"G18G-RTKit-3514.0.15.release" => Some(&PROFILE_HAL300_27_0),
+        _ => None,
+    }
+}
+
+fn chosen_g18g_firmware_profile() -> Option<&'static AbiProfile> {
+    for prop in [c"aurora,g18g-gpu-firmware-profile", c"asahi,g18g-gpu-firmware-profile"] {
+        let mut buf = [0u8; 64];
         if shim::of_read_chosen_string(prop, &mut buf) == 0 {
-            if let Some(ver) = parse_os_fw_version(&buf) {
-                return Some(ver);
+            if let Some(prof) = parse_g18g_firmware_profile(&buf) {
+                return Some(prof);
             }
         }
     }
     None
 }
 
-/// Reads the booted OS firmware version from the GPU node's `apple,firmware-version`, falling back
-/// to `/chosen/{aurora,asahi},os-fw-version`.
-pub(crate) fn read_os_fw_version(dev: *mut bindings::device) -> Option<[u32; 3]> {
-    let mut ver = [0u32; 3];
-    if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
-        return Some(ver);
-    }
-    chosen_os_fw_version()
-}
-
 /// Profile of the booted firmware. Classic parts run 27.2; SKSM parts read the booted firmware
 /// release from `apple,firmware-version` or `/chosen/{aurora,asahi},os-fw-version` (defaulting to
 /// 27.0 on M5 when neither is present).
-pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
+pub(crate) fn select_profile(spec: &ChipSpec, version: Option<[u32; 3]>) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
             &PROFILE_CLASSIC_G15_27_2
@@ -247,8 +224,34 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
         _ if spec.is_common26_graph() => &PROFILE_HAL300_27_2,
-        _ => read_os_fw_version(dev).map_or(&PROFILE_HAL300_27_0, hal300_profile_for_version),
+        _ => {
+            if spec.is_hal400() {
+                if let Some(prof) = chosen_g18g_firmware_profile() {
+                    return prof;
+                }
+            }
+            version.map_or(
+                if spec.is_hal400() {
+                    &PROFILE_HAL300_27_2
+                } else {
+                    &PROFILE_HAL300_27_0
+                },
+                hal300_profile_for_version,
+            )
+        }
     }
+}
+
+/// Only Classic and single-ASC SKSM have a fixed minimum release. Tier 3
+/// validates its own handoff, and the multi-release paths select the ABI
+/// from the booted version or a firmware receipt (which takes precedence).
+pub(crate) fn firmware_predates_profile(
+    spec: &ChipSpec,
+    prof: &AbiProfile,
+    fw_ver: [u32; 3],
+) -> bool {
+    (spec.is_classic() || spec.is_sksm_v26b123())
+        && fw_ver < [prof.major, prof.minor, prof.patch]
 }
 
 /// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).
@@ -281,8 +284,10 @@ pub(crate) const fn validate_classic_handoff(
     flags: [u32; 3],
 ) -> bool {
     version == expected.version
-        && compat[0] == expected.compat[0]
-        && compat[1] == expected.compat[1]
+        && match expected.compat {
+            Some([major, minor]) => compat[0] == major && compat[1] == minor,
+            None => true,
+        }
         && vas[0] >= CLASSIC_FW_SEG_VA_MIN
         && (vas[0] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
         && (vas[1] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
@@ -296,17 +301,19 @@ pub(crate) const fn validate_classic_handoff(
 
 /// Validates that the device tree's firmware compatibility and handoff layout match a supported
 /// ABI before powering domains or booting firmware, where the chip spec defines a handoff contract.
-pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::device) -> Result {
+pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: &kernel::device::Device) -> Result {
     let Some(expected) = spec.classic.and_then(|c| c.handoff.as_ref()) else {
         return Ok(());
     };
-    let Some(version) = read_handoff_version(dev, expected.property) else {
+    let Some(version) = crate::fw_compat::classic_handoff_version(dev, expected.property) else {
         return Err(ENODEV);
     };
+    let dev = dev.as_raw();
     let mut compat = [0u32; 3];
     let mut vas = [0u64; 3];
     let mut flags = [0u32; 3];
-    if shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+    if (expected.compat.is_some()
+        && shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0)
         || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
         || !validate_classic_handoff(expected, version, compat, vas, flags)
@@ -547,14 +554,43 @@ pub(crate) fn put_u16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+// The arm64 Rust target uses strict alignment. A byte slice alone can turn
+// each register pair into twelve byte stores to write-combined memory.
+// Check the actual destination, since encoders also take subslices. Keep
+// the aligned stores word-sized with volatile. Publication still belongs
+// to the caller.
 #[inline]
 pub(crate) fn put_u32(buf: &mut [u8], off: usize, val: u32) {
-    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    let dst = &mut buf[off..off + 4];
+    let word = dst.as_mut_ptr().cast::<u32>();
+    if word.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, writable word.
+        unsafe { word.write_volatile(val.to_le()) };
+    } else {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
 }
 
 #[inline]
 pub(crate) fn put_u64(buf: &mut [u8], off: usize, val: u64) {
-    buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    let dst = &mut buf[off..off + 8];
+    let wide = dst.as_mut_ptr().cast::<u64>();
+    let word = wide.cast::<u32>();
+    if wide.is_aligned() {
+        // SAFETY: The checked slice covers one aligned, writable u64.
+        unsafe { wide.write_volatile(val.to_le()) };
+    } else if word.is_aligned() {
+        // Every other value in a page-aligned 12-byte register array
+        // is only four-byte aligned.
+        //
+        // SAFETY: The checked slice covers two aligned, writable words.
+        unsafe {
+            word.write_volatile((val as u32).to_le());
+            word.add(1).write_volatile(((val >> 32) as u32).to_le());
+        }
+    } else {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
 }
 
 #[inline]
@@ -562,6 +598,34 @@ pub(crate) fn fill_words(buf: &mut [u8], words: &[(usize, u32, usize)]) {
     for &(off, val, rep) in words {
         for i in 0..rep {
             put_u32(buf, off + i * 4, val);
+        }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_abi_stores)]
+mod store_tests {
+    use crate::cmd::RegWriter;
+
+    #[test]
+    fn register_pairs_at_every_alignment() {
+        let pairs = [
+            (0x1234_5678, 0xfedc_ba98_7654_3210),
+            (0x89ab_cdef, 0x0123_4567_89ab_cdef),
+        ];
+        let mut buf = [0xa5u8; 40];
+        for skew in 0..8 {
+            for base in 1..=4 {
+                buf.fill(0xa5);
+                let mut expected = [0xa5u8; 40];
+                let mut writer = RegWriter::new(&mut buf[skew..], base);
+                for (i, (reg, val)) in pairs.into_iter().enumerate() {
+                    writer.push(reg, val);
+                    let off = skew + base + i * 12;
+                    expected[off..off + 4].copy_from_slice(&reg.to_le_bytes());
+                    expected[off + 4..off + 12].copy_from_slice(&val.to_le_bytes());
+                }
+                assert_eq!(buf, expected);
+            }
         }
     }
 }
