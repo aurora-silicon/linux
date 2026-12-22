@@ -1775,6 +1775,9 @@ ASAHI_TESTS = {
                                    'drop-soc-die-hot', 'wrong-soc-die-limits',
                                    'inverted-soc-die-limits'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't8132-air-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
+                    ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
@@ -1784,7 +1787,8 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
-                                   'mbox-lost-ignored', 'acio-silent'), []),
+                                   'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',

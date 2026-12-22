@@ -766,6 +766,13 @@ static void __init gate_t6030_no_marker(struct kunit *test)
 	gt_expect_untouched(test);
 }
 
+static void __init gate_t6030_no_pmp_values(struct kunit *test)
+{
+	gt_detach(test, gt_t6030.values);
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
 /* The DCP on DISP_FE, as on T6031, is not the T6030 power layout. */
 static void __init gate_t6030_t6031_power_layout(struct kunit *test)
 {
@@ -1646,6 +1653,7 @@ static struct kunit_suite gate_t6031_suite __refdata = {
 static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_default_on),
 	KUNIT_CASE(gate_t6030_no_marker),
+	KUNIT_CASE(gate_t6030_no_pmp_values),
 	KUNIT_CASE(gate_t6030_t6031_power_layout),
 	KUNIT_CASE(gate_t6030_other_pmp_image),
 	KUNIT_CASE(gate_t6030_pmp_image_27_2),

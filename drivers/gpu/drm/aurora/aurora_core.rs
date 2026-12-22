@@ -10287,6 +10287,11 @@ mod tests {
         );
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
+        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6040))), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6041))), quiet, 0), Err(EOPNOTSUPP)
+        );
         for spec in chip::CHIPS
             .iter()
             .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
@@ -10298,6 +10303,31 @@ mod tests {
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
             Err(EOPNOTSUPP)
         );
+    }
+
+    /// A deep sleep that prepare is sure to refuse is vetoed first, and no other one is.
+    #[test]
+    fn test_deep_veto_matches_prepare() {
+        let live = sleep::StageAQuiescence { open_files: 2, healthy: true, ..Default::default() };
+        let mut vetoed = 0;
+        for spec in &chip::CHIPS {
+            let mut ctl = sleep::StageAController::new();
+            let can_stop = sleep::live_clients_supported(spec);
+            let veto = ctl.vetoes_deep(can_stop);
+            assert_eq!(veto, !can_stop);
+            vetoed += u32::from(veto);
+            /* The s2idle it goes to instead is one prepare lets through. */
+            assert!(ctl.begin_prepare_live(false, live, 0, can_stop).is_ok());
+            assert_eq!(veto, ctl.begin_prepare_live(true, live, 0, can_stop).is_err());
+            /* Quiesced for a deep sleep: nothing to veto any more. */
+            assert!(veto || !ctl.vetoes_deep(false));
+        }
+        assert!(vetoed > 0);
+        for id in [0x8152, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(sleep::StageAController::new()
+                .vetoes_deep(sleep::live_clients_supported(spec)));
+        }
     }
 
     #[test]
@@ -10332,11 +10362,14 @@ mod tests {
             ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6030)),
             ok!(chip::lookup_by_id(0x6031)),
         );
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
                 sleep::supported(t8122), !sleep::supported(t6031),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
+                sleep::supported(t6040), !sleep::supported(t6041),
                 sleep::supported(t6030));
+        let mut t6040_dual = *t6040;
+        t6040_dual.flags |= CHIP_F_DUAL_ASC;
+        checks!(!sleep::supported(&t6040_dual));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
         checks!(!sleep::supported(&t6030_no_sram));
@@ -10371,6 +10404,8 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(14))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(t6040) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
+            sleep::policy_flags(t6041) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
         );
     }
 
@@ -10398,6 +10433,7 @@ mod tests {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let t8122 = ok!(chip::lookup_by_id(0x8122));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
@@ -10407,6 +10443,8 @@ mod tests {
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
                 sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
+                sleep::mmio_supported(t6040, 0, gate), !sleep::mmio_supported(t6040, 0, gate - 1),
+                sleep::mmio_supported(t6041, 0, gate), !sleep::mmio_supported(t6041, 0, gate - 1),
                 sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab));
     }
 
@@ -10467,6 +10505,17 @@ mod tests {
                 Ok(())
             }));
             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        }
+        let v26_expected = [Raise, Auto, Pmp, Gating, Restart(Gfx)];
+        for id in [0x6040, 0x6041] {
+            let (mut v26_seen, mut v26_count) = ([None; 10], 0);
+            ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(id)), |step| {
+                if let Some(slot) = v26_seen.get_mut(v26_count) { *slot = Some(step); }
+                v26_count += 1;
+                Ok(())
+            }));
+            eqs!(v26_count => v26_expected.len(),
+                 &v26_seen[..v26_count] => &v26_expected.map(Some)[..]);
         }
     }
 
@@ -10645,6 +10694,15 @@ mod tests {
                  ce.begin_prepare(true, quiet, 11) => Err(EBUSY));
             checks!(!ce.allows_open());
         }
+        // Parked by a dark wake, and the sleep after it failed before `.prepare`: restarted once
+        // the suspend is over, although that attempt saw no firmware resume of its own.
+        let mut dw = armed_prep(10);
+        checks!(!dw.is_parked());
+        eqs!(dw.on_complete(true, true, true, 11, true) => CA::DeferDarkWake);
+        checks!(dw.is_parked(), matches!(dw.on_complete(false, false, false, 11, false),
+                                         CA::WarmRestart { .. }), !dw.is_parked());
+        dw.finish_restart(true);
+        eqs!(dw.state() => St::Running);
         let mut wf = armed_prep(10);
         checks!(matches!(wf.on_complete(true, true, true, 11, false), CA::WarmRestart { .. }));
         wf.finish_restart(false);
@@ -10686,7 +10744,9 @@ mod tests {
         }
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
                 sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(13))),
-                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))));
+                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6040))),
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
