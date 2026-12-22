@@ -26,6 +26,17 @@ static struct glue_fixture *glue_new(struct kunit *test, bool with_hdcp)
 	return g;
 }
 
+/*
+ * prop_work runs on the system workqueue, so flushing h->wq does not wait for
+ * it. Stop it before the test frees h.
+ */
+static void glue_stop_work(struct dcp_hdcp *h)
+{
+	flush_workqueue(h->wq);
+	cancel_work_sync(&h->prop_work);
+	destroy_workqueue(h->wq);
+}
+
 static void glue_match_by_name(struct kunit *test)
 {
 	struct glue_fixture *g = glue_new(test, true);
@@ -114,8 +125,7 @@ static void glue_declined_open_forgets_slot(struct kunit *test)
 						    &in, sizeof(in), &out, sizeof(out)), 0);
 	KUNIT_EXPECT_EQ(test, g->h.ev_bits, 0);
 	KUNIT_EXPECT_EQ(test, g->h.q_head, 0);
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* Sessions announced for HDCP 1.x are recorded, never taken, and forgotten on teardown. */
@@ -222,8 +232,7 @@ static void glue_held_session_reused(struct kunit *test)
 	mutex_lock(&h->lock);
 	KUNIT_EXPECT_FALSE(test, dcp_hdcp_held(h));
 	mutex_unlock(&h->lock);
-	flush_workqueue(h->wq);
-	destroy_workqueue(h->wq);
+	glue_stop_work(h);
 }
 
 /* Unbind stops all work and unpublishes the state. */
@@ -349,8 +358,7 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
 		}
 	}
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /*
@@ -418,8 +426,7 @@ static void glue_compact_session_pair_kept(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
 	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[4]);
 
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* iBoot connector state drives dcp_hdcp_want() when dcp->connector is NULL. */

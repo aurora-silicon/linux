@@ -24,6 +24,7 @@ use core::sync::atomic::{
 
 use kernel::{
     c_str,
+    dma_fence::{self, RawDmaFence},
     drm::gem::shmem,
     error::code::*,
     io::{
@@ -35,7 +36,10 @@ use kernel::{
         IoSysMap,
         Region, //
     },
-    macros::versions,
+    macros::{
+        versions,
+        vtable, //
+    },
     new_mutex,
     new_spinlock,
     new_work,
@@ -47,6 +51,7 @@ use kernel::{
             Guard, //
         },
         Arc,
+        LockClassKey,
         Mutex,
         SpinLock,
         UniqueArc, //
@@ -220,6 +225,9 @@ const IOVA_KERN_MMIO_RANGE: Range<u64> = 0xffffffaf00000000..0xffffffb000000000;
 pub(crate) const IOVA_KERN_GPU_BUFMGR_LOW: u64 = 0x20_0000_0000;
 /// GPU/FW buffer manager control address (context 0 high)
 pub(crate) const IOVA_KERN_GPU_BUFMGR_HIGH: u64 = 0xffffffaeffff0000;
+
+/// Set once an unconfirmed legacy GPU firmware stop pins this module for the boot.
+static LEGACY_MODULE_RETAINED: AtomicBool = AtomicBool::new(false);
 
 /// Timeout for entering the halt state after a fault or request.
 const HALT_ENTER_TIMEOUT: Delta = Delta::from_millis(100);
@@ -465,6 +473,97 @@ impl Drop for OpGuard {
     }
 }
 
+/// A guard representing one legacy `QueueJob` tracked from `Queue::submit()` until `QueueJob` drop.
+///
+/// Kept separate from [`OpGuard`] so jobs waiting on external `in_sync` fences or parked behind
+/// `SleepGateFence` never kick GPU firmware or hold `pending_submissions` across `s2idle`/`deep`,
+/// while hibernation quiesce and cold restart can still require zero live scheduler jobs.
+pub(crate) struct QueuedJobGuard {
+    mgr: Arc<dyn GpuManagerPriv>,
+}
+
+impl Drop for QueuedJobGuard {
+    fn drop(&mut self) {
+        self.mgr.end_queued_job();
+    }
+}
+
+/// A guard representing one actively executing legacy GPU job in `apple-pmgr-misc`.
+///
+/// Acquired in `QueueJob::run()` once dependencies are resolved and before firmware submission.
+/// Releases the `apple-pmgr-misc` busy reference before decrementing the manager's active-job
+/// count, so sleep draining observing zero guarantees `gpu_busy == 0` in `apple-pmgr-misc`.
+pub(crate) struct PmgrBusyGuard {
+    busy: Option<crate::pmgr::GpuBusy>,
+    mgr: Arc<dyn GpuManagerPriv>,
+}
+
+impl Drop for PmgrBusyGuard {
+    fn drop(&mut self) {
+        core::mem::drop(self.busy.take());
+        self.mgr.end_pmgr_busy();
+    }
+}
+
+/// A guard proving a legacy GPU job was admitted before sleep pause closed the gate.
+///
+/// Acquired atomically under `sleep_gate` (in `QueueJob::prepare()` for queued jobs or in
+/// `Queue::submit()` before inline execution) and released strictly after `PmgrBusyGuard`
+/// drops its `apple-pmgr-misc` busy reference. Because `sleep_pause()` drains both
+/// `sleep_admitted_jobs` and `pmgr_active_jobs` in `PM_SUSPEND_PREPARE` /
+/// `PM_HIBERNATION_PREPARE` (before `apple_pmgr_misc_prepare()`), admitted jobs cannot
+/// race `apple_pmgr_gpu.sleeping`.
+pub(crate) struct SleepAdmitGuard {
+    mgr: Arc<dyn GpuManagerPriv>,
+}
+
+impl Drop for SleepAdmitGuard {
+    fn drop(&mut self) {
+        self.mgr.end_sleep_admit();
+    }
+}
+
+/// Ownership bundle transferred to `JobFence` at firmware publication commit so
+/// `apple-pmgr-misc` busy tracking and sleep admission stay live across post-publication
+/// doorbell failures until firmware completion or recovery drops the fence.
+///
+/// Field drop order is load-bearing: `pmgr_busy` releases `apple_pmgr_gpu_busy_put()` and
+/// decrements `pmgr_active_jobs` before `sleep_admit` decrements `sleep_admitted_jobs`.
+pub(crate) struct PublishedPmgrGuard {
+    _pmgr_busy: PmgrBusyGuard,
+    _sleep_admit: Option<SleepAdmitGuard>,
+}
+
+impl PublishedPmgrGuard {
+    pub(crate) fn new(pmgr_busy: PmgrBusyGuard, sleep_admit: Option<SleepAdmitGuard>) -> Self {
+        Self {
+            _pmgr_busy: pmgr_busy,
+            _sleep_admit: sleep_admit,
+        }
+    }
+}
+
+/// Fence held unsignalled while the legacy GPU pauses new jobs across system sleep.
+struct SleepGateFence;
+
+#[vtable]
+impl dma_fence::FenceOps for SleepGateFence {
+    fn get_driver_name<'a>(self: &'a dma_fence::FenceObject<Self>) -> &'a CStr {
+        c_str!("aurora")
+    }
+    fn get_timeline_name<'a>(self: &'a dma_fence::FenceObject<Self>) -> &'a CStr {
+        c_str!("sleep_gate")
+    }
+}
+
+struct SleepGateState {
+    paused: bool,
+    fence: Option<dma_fence::UserFence<SleepGateFence>>,
+}
+
+static SLEEP_GATE_NAME: &CStr = c_str!("aurora_sleep_gate");
+static SLEEP_GATE_CLASS_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+
 /// Set of global sequence IDs used in the driver.
 #[derive(Default)]
 pub(crate) struct SequenceIDs {
@@ -499,6 +598,10 @@ pub(crate) struct GpuManager {
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
     timestamp_range: Range<u64>,
     crashed: AtomicBool,
+    /// Latched when `shutdown()` could not confirm firmware stop and must keep
+    /// `GpuManager` (and its kernel DMA allocators and UAT page tables) pinned
+    /// until reboot.
+    retained_on_shutdown: AtomicBool,
     sleep_parked: AtomicBool,
     /// What the commit of the sleep under way parks the firmware with, null when none.
     sleep_commit: AtomicPtr<SleepCommit>,
@@ -516,6 +619,18 @@ pub(crate) struct GpuManager {
     /// The sleep passed this device's suspend_noirq: nothing may reach the firmware until
     /// `sleep_complete()`.
     sleep_sealed: AtomicBool,
+    /// Number of legacy `QueueJob`s currently alive between `Queue::submit()` and `QueueJob` drop.
+    queued_jobs: AtomicU32,
+    /// Number of legacy jobs currently holding a PMGR busy reference (running on the GPU, not
+    /// waiting on `in_sync` fences).
+    pmgr_active_jobs: AtomicU32,
+    /// Number of legacy jobs admitted past the sleep gate (`prepare()` or inline `submit()`)
+    /// whose PMGR busy lifetime has not finished yet.
+    sleep_admitted_jobs: AtomicU32,
+    /// Serializes sleep pause transitions against job admission (`try_admit_for_sleep`).
+    #[pin]
+    sleep_gate: SpinLock<SleepGateState>,
+    sleep_fence_ctx: dma_fence::FenceContexts,
     /// Set while the legacy GPU is frozen for hibernation (submissions sealed, RTKit RX held).
     hib_frozen: AtomicBool,
     /// Set when `hib_freeze()` called `apple_rtkit_hold_rx()` and expects a matching resume.
@@ -617,6 +732,8 @@ pub(crate) trait Gpu: Send + Sync {
     fn manager(&self) -> Option<&dyn GpuManager>;
     /// Initialize the GPU.
     fn init(&self) -> Result;
+    /// Stop firmware/ASC, drain RX work, and break internal reference cycles on unbind/drop.
+    fn shutdown(&self, _asc: Option<&regs::AscControl<'_>>) {}
     /// Return a reference to the global `SequenceIDs` instance.
     fn ids(&self) -> &SequenceIDs;
     /// Check whether the GPU is crashed
@@ -764,6 +881,14 @@ pub(crate) trait Gpu: Send + Sync {
     fn timestamp_window_size(&self) -> u64 {
         0
     }
+    /// Pause new legacy GPU jobs and drain admitted / active PMGR busy jobs before sleep.
+    /// When `drain_queued` is set (hibernation), drain all queued scheduler jobs before closing
+    /// the sleep gate so no job stays parked with live workqueue/event state across freeze.
+    fn sleep_pause(&self, _drain_queued: bool) -> Result {
+        Ok(())
+    }
+    /// Resume legacy GPU jobs deferred across system sleep.
+    fn sleep_unpause(&self) {}
     /// Prepare the GPU firmware for a firmware-driven system sleep (S2R). `asc_ctl` is the
     /// mapped ASC_CPU_CONTROL register.
     fn sleep_prepare(&self, _asc_ctl: *mut u8) -> Result {
@@ -880,6 +1005,12 @@ pub(crate) trait HibRestoreContain {
 trait GpuManagerPriv {
     /// Decrement the pending submission counter.
     fn end_op(&self);
+    /// Decrement the queued `QueueJob` counter when a legacy scheduler job drops.
+    fn end_queued_job(&self);
+    /// Decrement the active PMGR busy-job counter after releasing the PMGR busy reference.
+    fn end_pmgr_busy(&self);
+    /// Decrement the sleep-admitted job counter after PMGR busy ownership has ended.
+    fn end_sleep_admit(&self);
 }
 
 pub(crate) struct RtkitObject {
@@ -1417,6 +1548,9 @@ impl GpuManager::ver {
             GFP_KERNEL,
         )?;
 
+        let sleep_fence_ctx =
+            dma_fence::FenceContexts::new(1, SLEEP_GATE_NAME, SLEEP_GATE_CLASS_KEY)?;
+
         let x = UniqueArc::pin_init(
             try_pin_init!(GpuManager::ver {
                 dev: dev.into(),
@@ -1430,10 +1564,22 @@ impl GpuManager::ver {
                 rtkit <- new_mutex!(None, "rtkit"),
                 sleep_stop <- new_mutex!(None, "sleep_stop"),
                 sleep_sealed: AtomicBool::new(false),
+                queued_jobs: AtomicU32::new(0),
+                pmgr_active_jobs: AtomicU32::new(0),
+                sleep_admitted_jobs: AtomicU32::new(0),
+                sleep_gate <- new_spinlock!(
+                    SleepGateState {
+                        paused: false,
+                        fence: None,
+                    },
+                    "sleep_gate"
+                ),
+                sleep_fence_ctx,
                 hib_frozen: AtomicBool::new(false),
                 hib_rx_held: AtomicBool::new(false),
                 hib_tables <- new_mutex!(None, "hib_tables"),
                 crashed: AtomicBool::new(false),
+                retained_on_shutdown: AtomicBool::new(false),
                 sleep_parked: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 garbage_held: AtomicBool::new(false),
@@ -1854,6 +2000,54 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    pub(crate) fn track_queued_job(self: &Arc<GpuManager::ver>) -> Result<QueuedJobGuard> {
+        // Check `sleep_gate()` under `self.rtkit` before allocating workqueue
+        // events or pushing a `QueueJob` to `drm_sched` so a sealed hibernation
+        // quiesce/cold-restart can never race with submission, while keeping
+        // `initdata.globals.pending_submissions` and firmware kicks deferred to
+        // `QueueJob::run()`.
+        let mut rtkit = self.rtkit.lock();
+        let rtk = rtkit.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        self.sleep_gate(rtk)?;
+        self.queued_jobs.fetch_add(1, Ordering::AcqRel);
+        Ok(QueuedJobGuard { mgr: self.clone() })
+    }
+
+    pub(crate) fn try_admit_for_sleep(
+        self: &Arc<GpuManager::ver>,
+    ) -> core::result::Result<SleepAdmitGuard, dma_fence::Fence> {
+        let gate = self.sleep_gate.lock();
+        if gate.paused {
+            if let Some(fence) = gate.fence.as_ref() {
+                return Err(dma_fence::Fence::from_fence(fence));
+            }
+        }
+        // Increment while holding `sleep_gate` so a concurrent `sleep_pause()`
+        // either observes this admitted job or closes the gate before us.
+        self.sleep_admitted_jobs.fetch_add(1, Ordering::AcqRel);
+        Ok(SleepAdmitGuard { mgr: self.clone() })
+    }
+
+    pub(crate) fn acquire_pmgr_busy(self: &Arc<GpuManager::ver>) -> Result<PmgrBusyGuard> {
+        if self.is_crashed() {
+            return Err(ENODEV);
+        }
+
+        // Count the job before confirming PMGR rails so concurrent sleep drain
+        // never observes zero while `apple_pmgr_gpu_busy_get()` is in flight.
+        self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel);
+        match crate::pmgr::GpuBusy::acquire() {
+            Ok(busy) => Ok(PmgrBusyGuard {
+                busy: Some(busy),
+                mgr: self.clone(),
+            }),
+            Err(err) => {
+                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn start_op(self: &Arc<GpuManager::ver>) -> Result<OpGuard> {
         if self.is_crashed() {
             return Err(ENODEV);
@@ -1973,6 +2167,11 @@ impl GpuManager::ver {
             .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire))
     }
 
+    /// Legacy `QueueJob`s alive between `Queue::submit()` and `QueueJob` drop.
+    fn queued_jobs(&self) -> u32 {
+        self.queued_jobs.load(Ordering::Acquire)
+    }
+
     /// Ring a doorbell on this manager's RTKit transport, or fail with ENODEV without one.
     fn ring_doorbell(&self, message: u64) -> Result {
         let mut guard = self.rtkit.lock();
@@ -2060,6 +2259,133 @@ impl Gpu for GpuManager::ver {
         Ok(())
     }
 
+    fn shutdown(&self, asc: Option<&regs::AscControl<'_>>) {
+        let was_crashed = self.crashed.swap(true, Ordering::AcqRel);
+        self.sleep_sealed.store(true, Ordering::Release);
+        self.sleep_unpause();
+
+        // Fail any active workqueues so waiters do not hang across unbind.
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+
+        // Unregister any pending sleep commit callbacks before dropping RTKit.
+        let commit_data = self
+            .sleep_commit
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !commit_data.is_null() {
+            let pdev: &kernel::platform::Device = self.dev.as_ref();
+            let dev: &kernel::device::Device = pdev.as_ref();
+            // SAFETY: Registered in `sleep_suspend()`; unregistering guarantees the callback
+            // cannot run again before `commit_data` is freed.
+            unsafe {
+                let _ = sleep_commit_unregister(dev.as_raw());
+                drop(KBox::from_raw(commit_data));
+            }
+        }
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        if let Some(_stop) = self.sleep_stop.lock().take() {
+            let dev = self.raw_device();
+            // SAFETY: `dev` stays registered until `apple_sleep_coproc_unregister()` returns;
+            // `_stop` remains allocated until after unregister.
+            unsafe { apple_sleep_coproc_unregister(dev) };
+        }
+
+        let rtk = self.rtkit.lock().take();
+        if let Some(mut rtk) = rtk {
+            if self.hib_rx_held.swap(false, Ordering::AcqRel) {
+                // SAFETY: Balances `apple_rtkit_hold_rx()` from `hib_freeze()`.
+                unsafe { kernel::bindings::apple_rtkit_resume_rx(rtk.as_raw()) };
+            }
+
+            let already_parked = self.sleep_parked.load(Ordering::Acquire);
+            let mut rtkit_stopped = false;
+            if !already_parked && !was_crashed && rtk.is_running() {
+                // Prefer `idle()` before `shutdown()` because `apple_rtkit_shutdown()` calls
+                // `apple_rtkit_reinit()` and frees RTKit buffers before `asc.stop_cpu()` halts
+                // the coprocessor.
+                match Pin::new(&mut rtk)
+                    .idle()
+                    .or_else(|_| Pin::new(&mut rtk).shutdown())
+                {
+                    Ok(()) => {
+                        rtkit_stopped = true;
+                    }
+                    Err(err) => {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "legacy GPU RTKit idle/shutdown failed ({:?}); halting ASC\n",
+                            err
+                        );
+                    }
+                }
+            }
+
+            // Detach mailbox RX and flush RTKit RX work before halting the ASC CPU.
+            // SAFETY: `rtk` is exclusively owned here and still live until dropped below.
+            unsafe { kernel::bindings::apple_rtkit_mailbox_off(rtk.as_raw()) };
+
+            if let Some(asc) = asc {
+                asc.stop_cpu();
+            }
+
+            let retain_resources = legacy_shutdown_retains_resources(
+                already_parked,
+                was_crashed,
+                rtkit_stopped,
+                asc.is_some(),
+            );
+            if retain_resources {
+                self.retained_on_shutdown.store(true, Ordering::Release);
+                rtk.retain_shared_buffers_on_drop();
+                match crate::retain::retain_module(&LEGACY_MODULE_RETAINED) {
+                    Ok(()) => {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "legacy GPU firmware stop unconfirmed; retaining RTKit buffers, GPU manager, and module\n"
+                        );
+                    }
+                    Err(err) => {
+                        dev_warn!(
+                            self.dev.as_ref(),
+                            "legacy GPU firmware stop unconfirmed; retaining RTKit buffers and GPU manager (module pin failed: {:?})\n",
+                            err
+                        );
+                    }
+                }
+            } else {
+                // RTKit is quiesced, the mailbox is off, and the ASC CPU is halted:
+                // cached handoff mappings can unmap cleanly without an FwCtl flush,
+                // and kernel allocators must stop stashing freed nodes so their
+                // backing UAT page tables are released on unbind/removal.
+                self.uat.mark_asc_stopped();
+                let mut alloc = self.alloc.lock();
+                alloc.private.disable_garbage();
+                alloc.shared.disable_garbage();
+                alloc.shared_ro.disable_garbage();
+                alloc.gpu.disable_garbage();
+                alloc.gpu_ro.disable_garbage();
+            }
+
+            // Drop `rtk` outside `self.rtkit.lock()` to stop RX, release the mailbox,
+            // free (or retain) RTKit buffers, and drop RTKit's strong `Arc<Self>` ref.
+            drop(rtk);
+        } else if let Some(asc) = asc {
+            asc.stop_cpu();
+        }
+
+        // No new `recv_message_early` callbacks can enqueue `rx_work` once `rtk` is dropped.
+        // SAFETY: `self.rx_work` is initialized for the lifetime of `self`.
+        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.rx_work)) };
+
+        // Break the remaining `Arc<dyn GpuManager>` self-cycles on the RX channels
+        // only when firmware shutdown was confirmed; otherwise keep `GpuManager`
+        // (and its kernel DMA allocators and UAT page tables) pinned until reboot.
+        if !self.retained_on_shutdown.load(Ordering::Acquire) {
+            let mut rxc = self.rx_channels.lock();
+            rxc.event.clear_manager();
+            rxc.stats.clear_manager();
+        }
+    }
+
     fn ids(&self) -> &SequenceIDs {
         &self.ids
     }
@@ -2085,21 +2411,24 @@ impl Gpu for GpuManager::ver {
         // User space is frozen, so nothing new is submitted: what the firmware still has in
         // flight gets SLEEP_SUSPEND_DRAIN_MS to finish, then the sleep is refused.
         let mut pending = 0u32;
+        let mut active = 0u32;
+        let mut admitted = 0u32;
         for _ in 0..SLEEP_SUSPEND_DRAIN_MS / SLEEP_DRAIN_POLL_MS {
-            pending = self
-                .initdata
-                .globals
-                .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire));
-            if pending == 0 {
+            pending = self.pending_ops();
+            active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+            if pending == 0 && active == 0 && admitted == 0 {
                 break;
             }
             kernel::time::delay::fsleep(Delta::from_millis(SLEEP_DRAIN_POLL_MS));
         }
-        if pending != 0 {
+        if pending != 0 || active != 0 || admitted != 0 {
             dev_warn!(
                 self.dev.as_ref(),
-                "{} submission(s) still pending: refusing the sleep\n",
-                pending
+                "{} submission(s) ({} active, {} admitted) still pending: refusing the sleep\n",
+                pending,
+                active,
+                admitted
             );
             return Err(EBUSY);
         }
@@ -2298,6 +2627,106 @@ impl Gpu for GpuManager::ver {
         )
     }
 
+    fn sleep_pause(&self, drain_queued: bool) -> Result {
+        if self.is_crashed() {
+            return Ok(());
+        }
+        if drain_queued {
+            // Userspace is already frozen while `apple-pmgr-misc` keeps GPU busy
+            // admission open until `.freeze`/`.poweroff`. Let pipelined jobs
+            // already in `drm_sched` finish and release their `WorkQueue` event
+            // slots before closing `SleepGateFence`.
+            for _ in 0..SLEEP_DRAIN_MS / 5 {
+                if hib_quiesce_is_idle(
+                    self.pending_ops(),
+                    self.event_manager.live_slots(),
+                    self.queued_jobs(),
+                    self.pmgr_active_jobs.load(Ordering::Acquire),
+                    self.sleep_admitted_jobs.load(Ordering::Acquire),
+                ) {
+                    break;
+                }
+                fsleep(Delta::from_millis(5));
+            }
+            let pending = self.pending_ops();
+            let live_events = self.event_manager.live_slots();
+            let queued = self.queued_jobs();
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            let admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+            if !hib_quiesce_is_idle(pending, live_events, queued, active, admitted) {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "hibernation: prepare refused, {} pending / {} queued / {} live event / {} admitted / {} active GPU job(s) still active\n",
+                    pending,
+                    queued,
+                    live_events,
+                    admitted,
+                    active
+                );
+                return Err(EBUSY);
+            }
+        }
+        let fence: dma_fence::UserFence<SleepGateFence> =
+            self.sleep_fence_ctx.new_fence(0, SleepGateFence)?.into();
+        let prev = {
+            let mut gate = self.sleep_gate.lock();
+            gate.paused = true;
+            gate.fence.replace(fence)
+        };
+        if let Some(prev) = prev {
+            prev.signal();
+        }
+        // Runs in dpm_prepare() after freeze_processes(): wait for every admitted
+        // job to finish and release its PMGR busy and `op_guard` references before
+        // apple_pmgr_misc_suspend() marks apple_pmgr_gpu.sleeping = true in
+        // dpm_suspend() and before deep-sleep prepare checks `pending_ops()`.
+        for _ in 0..SLEEP_DRAIN_MS / 5 {
+            if self.sleep_admitted_jobs.load(Ordering::Acquire) == 0
+                && self.pmgr_active_jobs.load(Ordering::Acquire) == 0
+                && self.pending_ops() == 0
+                && (!drain_queued
+                    || (self.queued_jobs() == 0 && self.event_manager.live_slots() == 0))
+            {
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(5));
+        }
+        let admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+        let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+        let pending = self.pending_ops();
+        let queued = self.queued_jobs();
+        let live_events = self.event_manager.live_slots();
+        if admitted != 0
+            || active != 0
+            || pending != 0
+            || (drain_queued && (queued != 0 || live_events != 0))
+        {
+            self.sleep_unpause();
+            dev_warn!(
+                self.dev.as_ref(),
+                "sleep: refused, {} pending / {} queued / {} live event / {} admitted / {} active GPU job(s) still running\n",
+                pending,
+                queued,
+                live_events,
+                admitted,
+                active
+            );
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn sleep_unpause(&self) {
+        let fence = {
+            let mut gate = self.sleep_gate.lock();
+            gate.paused = false;
+            gate.fence.take()
+        };
+        if let Some(fence) = fence {
+            fence.signal();
+        }
+    }
+
     fn sleep_prepare(&self, asc_ctl: *mut u8) -> Result {
         if self.is_crashed() {
             dev_warn!(
@@ -2319,17 +2748,24 @@ impl Gpu for GpuManager::ver {
             }
             // User space is frozen by now: let the work already submitted retire.
             for _ in 0..SLEEP_DRAIN_MS / 5 {
-                if self.pending_ops() == 0 {
+                if self.pending_ops() == 0
+                    && self.pmgr_active_jobs.load(Ordering::Acquire) == 0
+                    && self.sleep_admitted_jobs.load(Ordering::Acquire) == 0
+                {
                     break;
                 }
                 fsleep(Delta::from_millis(5));
             }
             let left = self.pending_ops();
-            if left != 0 {
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            let admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+            if left != 0 || active != 0 || admitted != 0 {
                 dev_warn!(
                     self.dev.as_ref(),
-                    "s2r: sleep refused, {} GPU submissions still running\n",
-                    left
+                    "s2r: sleep refused, {} GPU submissions ({} active, {} admitted) still running\n",
+                    left,
+                    active,
+                    admitted
                 );
                 return Err(EBUSY);
             }
@@ -2373,11 +2809,15 @@ impl Gpu for GpuManager::ver {
         }
         let _guard = self.rtkit.lock();
         let left = self.pending_ops();
-        if left != 0 {
+        let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+        let admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+        if left != 0 || active != 0 || admitted != 0 {
             dev_warn!(
                 self.dev.as_ref(),
-                "s2r: sleep refused, {} GPU submissions started after the prepare\n",
-                left
+                "s2r: sleep refused, {} GPU submissions ({} active, {} admitted) started after the prepare\n",
+                left,
+                active,
+                admitted
             );
             return Err(EBUSY);
         }
@@ -2494,19 +2934,31 @@ impl GpuManager::ver {
         };
 
         for _ in 0..SLEEP_DRAIN_MS / 5 {
-            if hib_quiesce_is_idle(self.pending_ops(), self.event_manager.live_slots()) {
+            if hib_quiesce_is_idle(
+                self.pending_ops(),
+                self.event_manager.live_slots(),
+                self.queued_jobs(),
+                self.pmgr_active_jobs.load(Ordering::Acquire),
+                self.sleep_admitted_jobs.load(Ordering::Acquire),
+            ) {
                 break;
             }
             fsleep(Delta::from_millis(5));
         }
         let left_ops = self.pending_ops();
         let left_events = self.event_manager.live_slots();
-        if !hib_quiesce_is_idle(left_ops, left_events) {
+        let left_queued = self.queued_jobs();
+        let left_active = self.pmgr_active_jobs.load(Ordering::Acquire);
+        let left_admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+        if !hib_quiesce_is_idle(left_ops, left_events, left_queued, left_active, left_admitted) {
             dev_warn!(
                 self.dev.as_ref(),
-                "hibernation: freeze refused, {} GPU submissions / {} live event slots still active\n",
+                "hibernation: freeze refused, {} GPU submissions / {} queued / {} live event slots / {} active / {} admitted still active\n",
                 left_ops,
-                left_events
+                left_queued,
+                left_events,
+                left_active,
+                left_admitted
             );
             return Err(EBUSY);
         }
@@ -2515,12 +2967,24 @@ impl GpuManager::ver {
             let guard = self.rtkit.lock();
             let left_ops = self.pending_ops();
             let left_events = self.event_manager.live_slots();
-            if !hib_quiesce_is_idle(left_ops, left_events) {
+            let left_queued = self.queued_jobs();
+            let left_active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            let left_admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+            if !hib_quiesce_is_idle(
+                left_ops,
+                left_events,
+                left_queued,
+                left_active,
+                left_admitted,
+            ) {
                 dev_warn!(
                     self.dev.as_ref(),
-                    "hibernation: freeze refused, {} GPU submissions / {} live event slots started during drain\n",
+                    "hibernation: freeze refused, {} GPU submissions / {} queued / {} live event slots / {} active / {} admitted started during drain\n",
                     left_ops,
-                    left_events
+                    left_queued,
+                    left_events,
+                    left_active,
+                    left_admitted
                 );
                 return Err(EBUSY);
             }
@@ -2584,11 +3048,17 @@ impl GpuManager::ver {
     ) -> Result {
         let raw_rtk = self.rtkit.lock().as_ref().ok_or(ENODEV)?.as_raw();
         let live_events = self.event_manager.live_slots();
-        if live_events != 0 {
+        let left_queued = self.queued_jobs();
+        let left_active = self.pmgr_active_jobs.load(Ordering::Acquire);
+        let left_admitted = self.sleep_admitted_jobs.load(Ordering::Acquire);
+        if !hib_quiesce_is_idle(0, live_events, left_queued, left_active, left_admitted) {
             dev_err!(
                 self.dev.as_ref(),
-                "hibernation: refusing cold restart with {} live event slots\n",
-                live_events
+                "hibernation: refusing cold restart with {} queued / {} live event slots / {} active / {} admitted\n",
+                left_queued,
+                live_events,
+                left_active,
+                left_admitted
             );
             return Err(EBUSY);
         }
@@ -3199,6 +3669,18 @@ impl GpuManagerPriv for GpuManager::ver {
         // SAFETY: Pairs with the begin call in start_op(); callable from any context.
         unsafe { kernel::bindings::apple_pmp_agx_activity_end() };
     }
+
+    fn end_queued_job(&self) {
+        self.queued_jobs.fetch_sub(1, Ordering::Release);
+    }
+
+    fn end_pmgr_busy(&self) {
+        self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+    }
+
+    fn end_sleep_admit(&self) {
+        self.sleep_admitted_jobs.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Whether `pm_hibernate_restored_cold()` indicates a cold restore.
@@ -3225,9 +3707,31 @@ fn sleep_complete_should_unseal(crashed: bool, hib_frozen: bool) -> bool {
     !crashed && !hib_frozen
 }
 
-/// Whether all GPU submissions and workqueue event slots have drained for hibernation quiesce.
-fn hib_quiesce_is_idle(pending_ops: u32, live_events: usize) -> bool {
-    pending_ops == 0 && live_events == 0
+/// Whether all GPU submissions, queued jobs, workqueue event slots, and PMGR/sleep-admit
+/// tracking have drained for hibernation quiesce.
+fn hib_quiesce_is_idle(
+    pending_ops: u32,
+    live_events: usize,
+    queued_jobs: u32,
+    pmgr_active: u32,
+    sleep_admitted: u32,
+) -> bool {
+    pending_ops == 0
+        && live_events == 0
+        && queued_jobs == 0
+        && pmgr_active == 0
+        && sleep_admitted == 0
+}
+
+/// Whether legacy GPU shutdown must fail closed by retaining RTKit shared buffers
+/// and pinning the module until reboot.
+fn legacy_shutdown_retains_resources(
+    already_parked: bool,
+    was_crashed: bool,
+    rtkit_stopped: bool,
+    has_asc: bool,
+) -> bool {
+    !has_asc || was_crashed || (!already_parked && !rtkit_stopped)
 }
 
 #[kunit_tests(asahi_gpu_garbage)]
@@ -3332,9 +3836,176 @@ mod tests {
 
     #[test]
     fn hib_quiesce_requires_zero_ops_and_zero_event_slots() {
-        assert!(hib_quiesce_is_idle(0, 0));
-        assert!(!hib_quiesce_is_idle(1, 0));
-        assert!(!hib_quiesce_is_idle(0, 1));
-        assert!(!hib_quiesce_is_idle(1, 1));
+        assert!(hib_quiesce_is_idle(0, 0, 0, 0, 0));
+        assert!(!hib_quiesce_is_idle(1, 0, 0, 0, 0));
+        assert!(!hib_quiesce_is_idle(0, 1, 0, 0, 0));
+        assert!(!hib_quiesce_is_idle(0, 0, 1, 0, 0));
+        assert!(!hib_quiesce_is_idle(0, 0, 0, 1, 0));
+        assert!(!hib_quiesce_is_idle(0, 0, 0, 0, 1));
+        assert!(!hib_quiesce_is_idle(1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn legacy_shutdown_retention_policy_fails_closed() {
+        // Confirmed RTKit stop + ASC halt releases buffers and allows module unload.
+        assert!(!legacy_shutdown_retains_resources(false, false, true, true));
+        // Already parked (not crashed) + ASC halt also releases cleanly.
+        assert!(!legacy_shutdown_retains_resources(true, false, false, true));
+        // Crashed firmware always retains, even if marked parked.
+        assert!(legacy_shutdown_retains_resources(true, true, false, true));
+        assert!(legacy_shutdown_retains_resources(true, true, true, true));
+
+        // Missing ASC control always retains.
+        assert!(legacy_shutdown_retains_resources(false, false, true, false));
+        assert!(legacy_shutdown_retains_resources(true, false, true, false));
+
+        // Failed RTKit stop or crashed unparked firmware retains buffers + module.
+        assert!(legacy_shutdown_retains_resources(false, false, false, true));
+        assert!(legacy_shutdown_retains_resources(false, true, true, true));
+        assert!(legacy_shutdown_retains_resources(false, true, false, true));
+    }
+
+    #[test]
+    fn legacy_shutdown_breaks_three_arc_cycles_and_drops() {
+        #[pin_data(PinnedDrop)]
+        struct CycleNode {
+            dropped: Arc<AtomicBool>,
+            #[pin]
+            rtkit_ref: Mutex<Option<Arc<CycleNode>>>,
+            #[pin]
+            event_ref: Mutex<Option<Arc<CycleNode>>>,
+            #[pin]
+            stats_ref: Mutex<Option<Arc<CycleNode>>>,
+        }
+
+        #[pinned_drop]
+        impl PinnedDrop for CycleNode {
+            fn drop(self: Pin<&mut Self>) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl CycleNode {
+            fn shutdown(&self) {
+                let rtk = self.rtkit_ref.lock().take();
+                drop(rtk);
+                let ev = self.event_ref.lock().take();
+                drop(ev);
+                let st = self.stats_ref.lock().take();
+                drop(st);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let node_dropped = dropped.clone();
+        let node = Arc::pin_init(
+            pin_init!(CycleNode {
+                dropped: node_dropped,
+                rtkit_ref <- new_mutex!(None),
+                event_ref <- new_mutex!(None),
+                stats_ref <- new_mutex!(None),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        *node.rtkit_ref.lock() = Some(node.clone());
+        *node.event_ref.lock() = Some(node.clone());
+        *node.stats_ref.lock() = Some(node.clone());
+
+        // Shutdown must be idempotent and drop all three internal references.
+        node.shutdown();
+        node.shutdown();
+
+        // Only the caller's `Arc` remains; `into_unique_or_drop` succeeds iff count == 1.
+        let unique = Arc::into_unique_or_drop(node);
+        assert!(unique.is_some());
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(unique);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_shutdown_retained_preserves_manager_cycles_across_calls() {
+        #[pin_data(PinnedDrop)]
+        struct RetainedCycleNode {
+            dropped: Arc<AtomicBool>,
+            retained_on_shutdown: AtomicBool,
+            #[pin]
+            rtkit_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+            #[pin]
+            event_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+            #[pin]
+            stats_ref: Mutex<Option<Arc<RetainedCycleNode>>>,
+        }
+
+        #[pinned_drop]
+        impl PinnedDrop for RetainedCycleNode {
+            fn drop(self: Pin<&mut Self>) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl RetainedCycleNode {
+            fn shutdown(&self, retain_resources: bool) {
+                if let Some(rtk) = self.rtkit_ref.lock().take() {
+                    if retain_resources {
+                        self.retained_on_shutdown.store(true, Ordering::Release);
+                    }
+                    drop(rtk);
+                }
+                if !self.retained_on_shutdown.load(Ordering::Acquire) {
+                    let ev = self.event_ref.lock().take();
+                    drop(ev);
+                    let st = self.stats_ref.lock().take();
+                    drop(st);
+                }
+            }
+
+            fn release_test_cycles(&self) {
+                let ev = self.event_ref.lock().take();
+                drop(ev);
+                let st = self.stats_ref.lock().take();
+                drop(st);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let node_dropped = dropped.clone();
+        let node = Arc::pin_init(
+            pin_init!(RetainedCycleNode {
+                dropped: node_dropped,
+                retained_on_shutdown: AtomicBool::new(false),
+                rtkit_ref <- new_mutex!(None),
+                event_ref <- new_mutex!(None),
+                stats_ref <- new_mutex!(None),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        *node.rtkit_ref.lock() = Some(node.clone());
+        *node.event_ref.lock() = Some(node.clone());
+        *node.stats_ref.lock() = Some(node.clone());
+
+        // First call (unbind) latches retained_on_shutdown and drops rtkit only;
+        // second call (Drop) must still preserve RX channel manager backlinks so
+        // kernel DMA allocators and UAT mappings remain pinned until reboot.
+        node.shutdown(true);
+        node.shutdown(false);
+
+        assert!(node.retained_on_shutdown.load(Ordering::Acquire));
+        assert!(node.rtkit_ref.lock().is_none());
+        assert!(node.event_ref.lock().is_some());
+        assert!(node.stats_ref.lock().is_some());
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Break the cycle explicitly so KUnit exits without leaking memory.
+        node.release_test_cycles();
+        let unique = Arc::into_unique_or_drop(node);
+        assert!(unique.is_some());
+        drop(unique);
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

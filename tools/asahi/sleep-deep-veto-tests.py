@@ -18,6 +18,8 @@ MUTATIONS = {
     "core-ignores-veto": ("pm_suspend", "state = PM_SUSPEND_TO_IDLE;", ";"),
     # Only the sleep driver's own check counts, no driver's veto.
     "drivers-ignored": ("apple_sleep_deep_vetoed", "veto->vetoes(veto->dev)", "false"),
+    # Lost S2R mailbox after cold hibernate restore is not vetoed before .begin.
+    "mbox-lost-ignored": ("apple_sleep_deep_vetoed", "READ_ONCE(s->mbox_lost)", "false"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }

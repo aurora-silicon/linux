@@ -105,6 +105,17 @@ properties:
       a built-in default.
     default: 5000
 
+  aurora,sep-handoff-version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description:
+      Highest /chosen/aurora,sep-handoff version that the kernel shipped with
+      this devicetree can take over. A bootloader may attach to the running
+      SEP and publish a handoff only when this is present and covers the
+      version it writes; otherwise it must leave the SEP for the operating
+      system's own attach, because a kernel that cannot read the handoff
+      registers again and the key store stays closed for that boot.
+
   iboot-manifest:
     $ref: /schemas/types.yaml#/definitions/uint8-array
     description:
@@ -123,6 +134,15 @@ properties:
       The machine has no fingerprint sensor for the SEP, though the SoC has
       the sensor's SPI bus (a desktop without built-in Touch ID). The SEP
       runs without biometrics.
+
+  apple,firmware-gated-biometric-sensor:
+    type: boolean
+    description:
+      The board's devicetree enables the fingerprint sensor's SPI controller
+      by default and the bootloader disables that controller when the hardware
+      SKU has no built-in sensor. When present, a disabled sensor controller
+      at handoff means the sensor is physically absent and must not be
+      re-enabled by the SEP driver.
 
   status: true
 

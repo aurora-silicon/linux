@@ -444,6 +444,13 @@ properties:
   apple,connector-type:
     enum: [HDMI-A, DP, USB-C]
 
+  apple,hdmi-cec:
+    type: boolean
+    description:
+      The built-in HDMI port this coprocessor drives has HDMI-CEC. The
+      firmware offers its CEC interface on every HDMI coprocessor, also on
+      Macs whose port has no CEC, so only this property tells them apart.
+
   apple,dcp-index:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Display coprocessor index on multi-DCP systems.
@@ -854,6 +861,7 @@ required:
 
 dependentRequired:
   apple,rtkit-handoff: [ 'apple,rtkit-version', 'apple,rtkit-epmap', 'apple,rtkit-buffers' ]
+  apple,hdmi-cec: [ 'apple,connector-type' ]
 
 allOf:
   - if:

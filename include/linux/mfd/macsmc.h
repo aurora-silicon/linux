@@ -171,8 +171,8 @@ struct apple_smc {
 	unsigned long sleep_low_pins_lowered;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
-	/* In a noirq phase: replies are polled for. */
-	bool polled;
+	/* Active noirq polled-mode callers; protected by @mutex. */
+	unsigned int polled_count;
 	/* MBSW at the last wake: what the SMC had woken the AP for. */
 	u64 wake_record;
 	/*

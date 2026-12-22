@@ -3,7 +3,7 @@
 """Check that the compiled legacy policy preserves USB4's PMGR providers.
 
 Usage: t8132-usb4-policy-tests.py --dtc DTC --output DIR
-Builds the T8132 platform data and the J713 and J715 trees from this checkout
+Builds the T8132 platform data and all six M4 trees from this checkout
 with the given dtc, as the kernel build does. No hardware access.
 """
 
@@ -13,7 +13,7 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-BOARDS = ('t8132-j713', 't8132-j715')
+BOARDS = ('t8132-j604', 't8132-j623', 't8132-j624', 't8132-j713', 't8132-j715', 't8132-j773g')
 
 
 class Tree:
@@ -82,15 +82,22 @@ def enabled(tree, node):
     return prop(tree, node, 'status') in (b'', b'ok\0', b'okay\0')
 
 
-def check(policy, board):
+def check(policy, board, legacy):
     paths = {policy.get_path(n): n for n in nodes(policy)}
     phandles = {words(prop(board, n, 'phandle'))[0]: n for n in nodes(board)
                 if prop(board, n, 'phandle')}
-    pending = [n for n in nodes(board) if enabled(board, n) and
-               any(compatible(board, n, c) for c in
-                   ('apple,t8132-usb4-acio', 'apple,t8132-pciec'))]
-    assert len(pending) == 4, 'Expected two routers and two tunnel hosts'
-    seen, checked, scoped, failures = set(), set(), set(), []
+    routers = {n for n in nodes(board) if enabled(board, n) and
+               compatible(board, n, 'apple,t8132-usb4-acio')}
+    hosts = {n for n in nodes(board) if enabled(board, n) and
+             compatible(board, n, 'apple,t8132-pciec')}
+    assert len(routers) == len(hosts) >= 2, 'Expected matching routers and tunnel hosts'
+    if legacy:
+        assert len(routers) == 2, 'Expected two routers on the legacy tree'
+    scoped = {policy.get_path(n) for n in nodes(policy)
+              if 'apple,policy-requires-acio' in policy.props[n]}
+    assert len(scoped) == 8, f'Expected eight conditional ACIO domains, got {len(scoped)}'
+    pending = list(routers | hosts)
+    seen, checked, direct, failures = set(), set(), set(), []
     while pending:
         node = pending.pop()
         if node in seen:
@@ -110,26 +117,25 @@ def check(policy, board):
                     continue
                 path = board.get_path(provider)
                 checked.add(path)
-                # On the legacy Air tree, disabled policy entries override
-                # explicit board enables before the provider can probe.
+                if node in routers and name == 'power-domains':
+                    direct.add(path)
+                # Native descriptions retain explicit enables for additional ports.
                 policy_node = paths.get(path)
-                if (not enabled(board, provider) or policy_node is None or
-                        not enabled(policy, policy_node)):
+                if not enabled(board, provider):
                     failures.append(path)
-                # An entry the SoC tree leaves unset must not enable it on other boards.
-                machine = prop(policy, policy_node, 'apple,policy-machine') \
-                    if policy_node is not None else b''
-                machines = [m for m in machine.split(b'\0') if m]
-                if machine and (not machine.endswith(b'\0') or
-                                set(machines) != {b'apple,j713', b'apple,j715'}):
-                    failures.append(path)
-                if machine:
-                    scoped.add(path)
+                if legacy or path in scoped or 'status' not in board.props[provider]:
+                    if policy_node is None or prop(policy, policy_node, 'status') != b'okay\0':
+                        failures.append(path)
                 pending.append(provider)
     assert checked, 'No PMGR dependencies checked'
     assert not failures, 'USB4 providers disabled by policy: ' + ', '.join(sorted(set(failures)))
-    # The ACIO states the board enables itself are scoped to J713/J715 in the policy.
-    assert len(scoped) == 8, 'J713/J715-scoped ACIO policy entries: %d' % len(scoped)
+    assert len(direct) == 4 * len(routers), 'Expected four distinct domains per router'
+    assert scoped <= direct, f'Conditional domains without an enabled router: {scoped - direct}'
+    if legacy:
+        assert direct == scoped, f'Unconditional legacy ACIO domains: {direct - scoped}'
+    for path in scoped:
+        props = policy.props[paths[path]]
+        assert not {'apple,firmware-owned', 'apple,inherited-on'} & props.keys(), path
     return len(checked)
 
 
@@ -155,7 +161,8 @@ def main():
     for board in BOARDS:
         tree = build(args.dtc, ROOT / f'arch/arm64/boot/dts/apple/{board}.dts',
                      args.output / f'{board}.dtb')
-        print(f'{board}.dtb: {check(policy, tree)} USB4 PMGR providers available')
+        count = check(policy, tree, board in ('t8132-j713', 't8132-j715'))
+        print(f'{board}.dtb: {count} USB4 PMGR providers available')
 
 
 if __name__ == '__main__':
