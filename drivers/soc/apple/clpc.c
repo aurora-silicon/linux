@@ -277,6 +277,8 @@ struct apple_clpc_vote {
 	unsigned long last_demand;
 };
 
+struct apple_clpc_ane;
+
 /* Independent lifetime: a late consumer put never dereferences a removed provider. */
 struct apple_clpc_gpu {
 	struct kref ref;
@@ -292,6 +294,16 @@ struct apple_clpc_gpu {
 	unsigned long level_since;
 	struct delayed_work *wake;
 	unsigned long wake_delay;
+	/*
+	 * Zero-demand fast-path state populated by apple_clpc_gpu_wake_init()
+	 * while @wake is non-NULL: when the DT busy-share ladder requests
+	 * (0, 0) at level 0 and ANE is idle, a cold active edge below
+	 * @wake_busy_mid at level 0 changes no floor and skips waking the
+	 * sampler. @ane is only read while @wake is non-NULL under @lock.
+	 */
+	unsigned int wake_busy_mid;
+	bool wake_zero_l0;
+	struct apple_clpc_ane *ane;
 	/* Power cap in mW for the GPU's own budget, 0 for none (READ_ONCE) */
 	unsigned int cap_mw;
 	/* Live GPU power draw in mW reported by the GPU driver (READ_ONCE) */
@@ -491,6 +503,22 @@ static void apple_clpc_gpu_free(struct kref *ref)
 	kfree(container_of(ref, struct apple_clpc_gpu, ref));
 }
 
+/*
+ * True when an active GPU publication would evaluate to a (0, 0) ladder floor
+ * and ANE is idle (so GPU+ANE overlap cannot lift fabric either), making an
+ * immediate sampler wake a no-op. Called with gpu->lock held and gpu->wake set.
+ */
+static bool apple_clpc_gpu_wake_noop(const struct apple_clpc_gpu *gpu)
+{
+	if (!gpu->wake_zero_l0)
+		return false;
+	if (!gpu->busy_valid || gpu->busy >= gpu->wake_busy_mid || gpu->level)
+		return false;
+	if (gpu->ane && READ_ONCE(gpu->ane->active))
+		return false;
+	return true;
+}
+
 void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 {
 	unsigned long flags;
@@ -505,11 +533,13 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 	 * submit edge: queue_delayed_work() is a no-op if sampling is already
 	 * queued, avoids catching a frame-paced client's submit burst as busy
 	 * CPU work, and still wakes sampling for low-CPU GPU streams or dense
-	 * submissions.
+	 * submissions. When wake_delay is 0 and the busy-share ladder demands
+	 * (0, 0) at level 0 with ANE idle, skip the no-op wake until demand
+	 * becomes non-zero.
 	 */
 	if (active && gpu->wake) {
 		if (!gpu->wake_delay) {
-			if (!gpu->active)
+			if (!gpu->active && !apple_clpc_gpu_wake_noop(gpu))
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 gpu->wake, 0);
 		} else {
@@ -534,12 +564,18 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_active);
 void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille)
 {
 	unsigned long flags;
+	bool was_noop;
 
 	if (!gpu)
 		return;
 	spin_lock_irqsave(&gpu->lock, flags);
+	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
+		   apple_clpc_gpu_wake_noop(gpu);
 	gpu->busy = min(permille, 1000U);
 	gpu->busy_valid = true;
+	if (was_noop && !apple_clpc_gpu_wake_noop(gpu))
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 gpu->wake, 0);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
@@ -554,11 +590,17 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
 void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 {
 	unsigned long flags;
+	bool was_noop;
 
 	if (!gpu)
 		return;
 	spin_lock_irqsave(&gpu->lock, flags);
+	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
+		   apple_clpc_gpu_wake_noop(gpu);
 	gpu->busy_valid = false;
+	if (was_noop)
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 gpu->wake, 0);
 	spin_unlock_irqrestore(&gpu->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_clear_busy);
@@ -900,7 +942,7 @@ void apple_clpc_ane_set_active(struct apple_clpc_ane *ane, bool active)
 		if (ane->wake)
 			mod_delayed_work(system_freezable_power_efficient_wq, ane->wake, 0);
 	}
-	ane->active = active;
+	WRITE_ONCE(ane->active, active);
 	ane->updated_ns = ktime_get_mono_fast_ns();
 	ane->sequence++;
 	spin_unlock_irqrestore(&ane->lock, flags);
@@ -4260,15 +4302,28 @@ static void apple_clpc_init_energy_monitor(struct apple_clpc *clpc, struct devic
  */
 static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 {
+	const struct apple_clpc_hw *hw = clpc->hw;
+
 	if (!clpc->has_pmc || !clpc->gpu)
 		return;
-	if (!clpc->hw->gpu_demand) {
+	if (!hw->gpu_demand) {
+		bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];
+		bool zero_l0 = has_busy &&
+			       !hw->gpu_busy[APPLE_CLPC_DCS][0] &&
+			       !hw->gpu_busy[APPLE_CLPC_SOC][0];
+
 		clpc->gpu->wake = &clpc->work;
 		clpc->gpu->wake_delay = 0;
+		clpc->gpu->wake_zero_l0 = zero_l0;
+		clpc->gpu->wake_busy_mid = zero_l0 ? hw->gpu_busy_mid : 0;
+		clpc->gpu->ane = clpc->ane;
 	} else if (clpc->idle_timers) {
 		clpc->gpu->wake = &clpc->work;
 		clpc->gpu->wake_delay = max_t(unsigned long,
 					      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);
+		clpc->gpu->wake_zero_l0 = false;
+		clpc->gpu->wake_busy_mid = 0;
+		clpc->gpu->ane = NULL;
 	}
 }
 
