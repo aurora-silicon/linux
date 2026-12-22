@@ -11,7 +11,7 @@ use kernel::prelude::*;
 
 use crate::chip::{
     ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
-    CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER, CHIP_F_SLEEP_PREPARE_NO_AUTO,
+    CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
 };
 use crate::regs;
 
@@ -46,7 +46,8 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         } else if spec.is_m5_family() {
             flags |= SLEEP_F_COMMIT_RAISES;
         }
-        if spec.has_flag(CHIP_F_SLEEP_PREPARE_NO_AUTO) {
+        // The PMGR may still gate this GPU on its own: hold it on until its ASC has stopped.
+        if spec.is_sksm_v26b123() {
             flags |= SLEEP_F_PREPARE_DISABLE_AUTO;
         }
     }
@@ -80,7 +81,9 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
                 || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
     } else if spec.is_sksm_v26b123() {
-        spec.hal_gen == 200
+        // T6041 has the same firmware protocol, but has not slept with it yet.
+        spec.chip_id == 0x6040
+            && spec.hal_gen == 200
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
             && !spec.has_flag(CHIP_F_DUAL_ASC)
     } else {
