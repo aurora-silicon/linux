@@ -96,6 +96,7 @@
 #define T6050_DESKTOP_HPM1_LABEL "USB-C Back-right-middle"
 #define T6050_DESKTOP_HPM2_LABEL "USB-C Back-left-middle"
 #include "t6050-desktop.dtsi"
+#include "t6050-desktop-dcpext0.dtsi"
 
 /*
  * PCIe ports 2 (the onboard 10 Gb Ethernet) and 3 (the rear USB-A xHCI). The boot loader

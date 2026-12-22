@@ -128,13 +128,6 @@
 					};
 				};
 
-				port@2 {
-					reg = <2>;
-					hpm2_dp: endpoint {
-						remote-endpoint = <&dcpext0_typec>;
-					};
-				};
-
 				port@3 {
 					reg = <3>;
 					hpm2_usb4: endpoint {
@@ -164,8 +157,8 @@
 };
 
 /*
- * Rear USB-C port 3 (HPM2) carries USB and USB4 independently of the
- * display. Aura hands off dcpext0 with its existing DisplayPort route.
+ * Rear USB-C port 3 (HPM2): USB and USB4. Its display route is the board's
+ * (t6050-desktop-dcpext0.dtsi where dcpext0 drives it).
  */
 &atc2_phy {
 	status = "okay";
@@ -196,34 +189,6 @@
 			reg = <1>;
 			acio2_tbt: endpoint {
 				remote-endpoint = <&hpm2_usb4>;
-			};
-		};
-	};
-};
-
-/* DisplayPort out through ATC2: dcpext0's route (crossbar index 0, typec-dptx-phys 2) */
-&dcpext0 {
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	apple,typec-dptx-phys = <2>;
-	apple,typec-mux-indices = <0>;
-	phys = <&atc2_phy 6>;
-	phy-names = "typec0";
-	mux-controls = <&atc2_xbar 0>;
-	mux-control-names = "typec0";
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-
-			port {
-				dcpext0_typec: endpoint {
-					remote-endpoint = <&hpm2_dp>;
-				};
 			};
 		};
 	};

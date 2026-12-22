@@ -48,6 +48,7 @@
 #define T6050_DESKTOP_HPM1_LABEL "USB-C Back-left"
 #define T6050_DESKTOP_HPM2_LABEL "USB-C Back-right"
 #include "t6050-desktop.dtsi"
+#include "t6050-desktop-dcpext0.dtsi"
 
 /*
  * PCIe ports 2 (the onboard Ethernet) and 0 (the N1). The board's ADT has bridges for these two
