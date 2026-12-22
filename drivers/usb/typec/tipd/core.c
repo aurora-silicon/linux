@@ -1056,9 +1056,16 @@ static void tps6598x_handle_plug_event(struct tps6598x *tps, u32 status)
 	}
 }
 
-/* The mux held the change up, see cd321x_pm_mux_held(). */
+/*
+ * The mux held the change up, see cd321x_pm_mux_held(). So does a provider that is not
+ * ready yet (-EAGAIN), such as the rear port PHY of a J700 until the driver of its USB
+ * controller is bound: on a port without a USB4/Thunderbolt router, which reports when it
+ * is ready, nothing else would apply the state again.
+ */
 static bool cd321x_mux_held(struct cd321x *cd321x, int ret)
 {
+	if (ret == -EAGAIN)
+		return !cd321x->tbt_switch;
 	return ret == -ETIMEDOUT && typec_mux_timeout_transient(cd321x->mux);
 }
 
@@ -1983,7 +1990,12 @@ retry:
 	cd321x->update_status.dp_sid_hpd_low |= st.dp_sid_hpd_low;
 	cd321x->update_status.dp_sid_irq |= st.dp_sid_irq;
 	if (held) {
+		bool force = cd321x->pm.force_reconnect;
+
 		cd321x_retry_held_mux(cd321x);
+		/* A provider that was not ready yet needs no SAFE first. */
+		if (ret == -EAGAIN)
+			cd321x->pm.force_reconnect = force;
 		return;
 	}
 	/* A deferred PCIe activation is not evidence of a failed cable. */
