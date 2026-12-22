@@ -188,7 +188,7 @@
 
 /*
  * Opt-in, kernel-guarded manual fan control, as on J716s (t6050-j716s.dts):
- * the T6050 SMC spells the fan mode keys F0md/F1md (t6050-k114-k116.dtsi).
+ * the T6050 SMC spells the fan mode keys F0md/F1md (t6050-hwmon-fan-dual.dtsi).
  * Writing 0 hands a fan back to the SMC; otherwise the driver releases it
  * after fan_lease_s seconds without a rewrite. Because a manual fan is not
  * under the SMC's thermal loop, watch TCMb and the live TVD* die sensors on
@@ -199,14 +199,6 @@
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDC", "TVDG", "TVDM", "TVDP";
 	apple,fan-guard-millicelsius = <90000>;
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
-
-	fan-f0ac {
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-manual-control;
-	};
 };
 
 /*
