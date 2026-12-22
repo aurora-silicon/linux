@@ -14698,7 +14698,8 @@ impl Queue {
         Ok(())
     }
     /// Claims both engines for a submit (`[compute, render]`);
-    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use.
+    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use. The idle shrink holds
+    /// both while it unmaps what it took ([`Queue::run_tvb_idle_shrink`]).
     fn claim_g17p_submit(&self) -> [Option<G17pCompPoolClaim<'_>>; 2] {
         [&self.g17p_comp_pool_claimed, &self.g17p_render_claimed].map(|c| {
             c.fetch_add(1, Ordering::AcqRel);
@@ -15194,7 +15195,7 @@ impl Queue {
         let mut discarded: [Option<KVec<GrownObj>>; RENDER_PAIRS_MAX] = [None, None];
         let mut next_ms: Option<u32> = None;
         let mut any_shrunk = false;
-        {
+        let unmap_claim = {
             let Some(mut g) = self.inner.try_lock() else {
                 if pressed {
                     self.tvb_pressure_shrink.store(true, Ordering::Release);
@@ -15396,7 +15397,10 @@ impl Queue {
             if any_shrunk {
                 inner.want_tvb_promote = false;
             }
-        }
+            // Claimed under `self.inner`, as a park checks it: a graph parked before its ranges
+            // are unmapped could go to another queue of this VM, which maps the same ranges.
+            self.claim_g17p_submit()
+        };
         // Discard reclaimed bulk objects and TVB extensions strictly outside `self.inner`
         // (while still holding `_kick_guard`) to preserve lock ordering with `self.vm.inner`.
         let mut drop_g17p_comp_claim = false;
@@ -15424,6 +15428,7 @@ impl Queue {
                 ext.discard(&self.vm);
             }
         }
+        drop(unmap_claim);
         drop(_kick_guard);
         if let Some(ms) = next_ms {
             self.arm_tvb_idle_work(ms);
