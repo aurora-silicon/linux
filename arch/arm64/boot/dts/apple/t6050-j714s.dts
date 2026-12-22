@@ -465,7 +465,30 @@
 
 #include "t6050-media.dtsi"
 
-#include "t6050-j714s-pmp-tunables.dtsi"
+#include "t6050-pro-pmp-tunables.dtsi"
+
+/* This board's own PMP properties, from the J714sAP 27.0 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 5d 02 00 00 7b 02 00 00 8f 02 00 00
+		c1 02 00 00 cb 02 00 00 e9 02 00 00 02 03 00 00
+		20 03 00 00 48 03 00 00 70 03 00 00 9d 03 00 00
+		e8 03 00 00 10 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 80 05 00 03 00 00 00
+		00 80 55 84 02 00 00 00 00 80 05 01 00 00 00 00
+		00 80 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 80 d0 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 00 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		45 39 31 38 44 44 31 39 2d 37 41 42 46 2d 33 46
+		41 39 2d 41 38 45 45 2d 45 33 35 42 36 37 39 46
+		30 44 46 45 00
+	];
+};
 
 /*
  * SMC sensors, as on J716s except that userspace may set the fans (below): the
