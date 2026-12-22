@@ -4223,7 +4223,7 @@ impl FeedDetector {
     pub(crate) fn begin_shutdown(&self) { self.stopping.store(true, Ordering::Release); }
 }
 
-extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
+extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, crashlog: *const c_void, size: usize) {
     if cookie.is_null() { return; }
     // SAFETY: `cookie` is a heap-allocated `RtkitCookie` valid until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
@@ -4239,6 +4239,16 @@ extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _s
         }
         fw.abort_all_slots(EIO);
     }
+    if let Some(dev) = fw.dev() {
+        let role = if c.is_secondary { "secondary" } else { "primary" };
+        if crashlog.is_null() || size == 0 {
+            dev_err!(dev, "GPU firmware ({}) left no readable crash log\n", role);
+        } else {
+            dev_err!(dev, "GPU firmware ({}) crash log: {} bytes\n", role, size);
+        }
+    }
+    /* Only once every fence is signalled: this allocates, and reclaim may wait for a fence. */
+    shim::save_crash_log(fw.raw_dev, crashlog, size);
 }
 
 extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
