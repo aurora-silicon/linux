@@ -1110,6 +1110,112 @@ static void mt_held_ends_with_rf_failure_test(struct kunit *test)
 	m->connecting = false;
 }
 
+/* A command queue whose device finishes the commands it was given at once, late. */
+struct mt_queue_test {
+	struct mt7932_ring *q;
+	struct delayed_work done;
+};
+
+static void mt_queue_test_done(struct work_struct *work)
+{
+	struct mt_queue_test *ctx =
+		container_of(to_delayed_work(work), struct mt_queue_test, done);
+	unsigned int i;
+
+	for (i = 0; i < ctx->q->count; i++)
+		WRITE_ONCE(ctx->q->desc[i].control, cpu_to_le32(DONE));
+}
+
+static void mt_queue_test_stop(void *data)
+{
+	struct mt_queue_test *ctx = data;
+
+	cancel_delayed_work_sync(&ctx->done);
+}
+
+static void mt_queue_test_vfree(void *data)
+{
+	vfree(data);
+}
+
+/* The queue is as mt_ring_alloc() makes it, with one descriptor left unused. */
+static struct mt_queue_test *mt_queue_test_fill(struct kunit *test, unsigned int queued)
+{
+	struct mt7932 *m = test->priv;
+	struct mt7932_ring *q = &m->tx[17];
+	struct mt_queue_test *ctx;
+	void *bar;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	bar = vzalloc(W + SZ_4K);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mt_queue_test_vfree, bar), 0);
+	m->bar = (void __force __iomem *)bar;
+	init_completion(&m->response);
+	q->count = 24;
+	q->slots = 32;
+	q->reg = W + 0x300 + 16 * 17;
+	q->desc = kunit_kcalloc(test, q->count, sizeof(*q->desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, q->desc);
+	q->buffers = vzalloc(q->slots * STRIDE);
+	KUNIT_ASSERT_NOT_NULL(test, q->buffers);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mt_queue_test_vfree,
+							q->buffers), 0);
+	q->queued = queued;
+	q->head = queued;
+	q->used = queued;
+	ctx->q = q;
+	INIT_DELAYED_WORK(&ctx->done, mt_queue_test_done);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mt_queue_test_stop, ctx), 0);
+	return ctx;
+}
+
+/*
+ * A country change sends more commands than the queue holds. A device that
+ * needs a while for those it has must not fail the change.
+ */
+static void mt_command_waits_for_descriptor_test(struct kunit *test)
+{
+	struct mt_queue_test *ctx = mt_queue_test_fill(test, 23);
+	struct mt7932 *m = test->priv;
+	u8 body[4] = {};
+
+	schedule_delayed_work(&ctx->done, msecs_to_jiffies(500));
+	KUNIT_EXPECT_EQ(test, mt_request_ext(m, 0x5d, 0, true, true, false,
+					     body, sizeof(body)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->q->queued, 1);
+	KUNIT_EXPECT_EQ(test, ctx->q->head, 0);
+}
+
+/* The same when the command buffers are used up and the last ones are in flight. */
+static void mt_command_waits_for_buffers_test(struct kunit *test)
+{
+	struct mt_queue_test *ctx = mt_queue_test_fill(test, 5);
+	struct mt7932 *m = test->priv;
+	u8 body[4] = {};
+
+	ctx->q->used = ctx->q->slots;
+	schedule_delayed_work(&ctx->done, msecs_to_jiffies(500));
+	KUNIT_EXPECT_EQ(test, mt_request_ext(m, 0x5d, 0, true, true, false,
+					     body, sizeof(body)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->q->queued, 1);
+	KUNIT_EXPECT_EQ(test, ctx->q->used, 1);
+}
+
+/* A device that finishes nothing still fails the command, and nothing is queued. */
+static void mt_command_queue_stuck_test(struct kunit *test)
+{
+	struct mt_queue_test *ctx = mt_queue_test_fill(test, 23);
+	struct mt7932 *m = test->priv;
+	u8 body[4] = {};
+
+	KUNIT_EXPECT_EQ(test, mt_request_ext(m, 0x5d, 0, true, true, false,
+					     body, sizeof(body)), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->q->queued, 23);
+	KUNIT_EXPECT_EQ(test, ctx->q->head, 23);
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
@@ -1133,6 +1239,9 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_connect_held_for_pass_test),
 	KUNIT_CASE(mt_held_ends_with_rf_failure_test),
 	KUNIT_CASE(mt_scan_batch_time_test),
+	KUNIT_CASE(mt_command_waits_for_descriptor_test),
+	KUNIT_CASE(mt_command_waits_for_buffers_test),
+	KUNIT_CASE(mt_command_queue_stuck_test),
 	{}
 };
 
