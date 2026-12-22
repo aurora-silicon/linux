@@ -540,7 +540,8 @@
 
 		wdt: watchdog@28836c000 {
 			compatible = "apple,t6050-wdt", "apple,t8103-wdt";
-			reg = <0x02 0x8836c000 0x00 0x4000>;
+			reg = <0x02 0x8836c000 0x00 0x4000>, <0x02 0x8833002c 0x00 0x04>;
+			reg-names = "wdt", "reconfig";
 			clocks = <&clkref>;
 			interrupts = <0x00 0x00 0x2d1 0x04>;
 		};
