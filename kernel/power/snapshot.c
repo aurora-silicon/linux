@@ -1441,6 +1441,16 @@ static inline bool do_copy_page(long *dst, long *src)
 	return !z;
 }
 
+bool __weak arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page)
+{
+	bool zeros_only;
+
+	hibernate_map_page(s_page);
+	zeros_only = do_copy_page(dst, page_address(s_page));
+	hibernate_unmap_page(s_page);
+	return zeros_only;
+}
+
 /*
  * safe_copy_page - Copy a page in a safe way.
  *
@@ -1452,16 +1462,9 @@ static inline bool do_copy_page(long *dst, long *src)
  */
 static bool safe_copy_page(void *dst, struct page *s_page)
 {
-	bool zeros_only;
-
-	if (kernel_page_present(s_page)) {
-		zeros_only = do_copy_page(dst, page_address(s_page));
-	} else {
-		hibernate_map_page(s_page);
-		zeros_only = do_copy_page(dst, page_address(s_page));
-		hibernate_unmap_page(s_page);
-	}
-	return zeros_only;
+	if (kernel_page_present(s_page))
+		return do_copy_page(dst, page_address(s_page));
+	return arch_hibernate_copy_unmapped_page(dst, s_page);
 }
 
 #ifdef CONFIG_HIGHMEM

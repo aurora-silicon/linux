@@ -26,6 +26,7 @@
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
 #include <asm/daifflags.h>
+#include <asm/fixmap.h>
 #include <asm/irqflags.h>
 #include <asm/kexec.h>
 #include <asm/memory.h>
@@ -132,6 +133,28 @@ int arch_hibernate_image_ranges_begin(void)
 int arch_hibernate_image_range(unsigned long start_pfn, unsigned long nr_pages)
 {
 	return arm64_vmsa_hibernate_image_range(start_pfn, nr_pages);
+}
+
+bool arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page)
+{
+	const long *src;
+	long *d = dst;
+	long z = 0;
+	int n;
+
+	/*
+	 * Map unmapped pages (such as module text with a non-present linear
+	 * alias) strictly read-only in a dedicated fixmap slot instead of
+	 * restoring a writable linear-map alias that violates W^X.
+	 */
+	__set_fixmap(FIX_HIBERNATE_COPY, page_to_phys(s_page), PAGE_KERNEL_RO);
+	src = (const long *)__fix_to_virt(FIX_HIBERNATE_COPY);
+	for (n = PAGE_SIZE / sizeof(long); n; n--) {
+		z |= *src;
+		*d++ = *src++;
+	}
+	clear_fixmap(FIX_HIBERNATE_COPY);
+	return !z;
 }
 
 static inline void arch_hdr_invariants(struct arch_hibernate_hdr_invariants *i)

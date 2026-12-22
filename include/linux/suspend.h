@@ -499,6 +499,7 @@ int arch_hibernate_snapshot_hash_end(void);
 int arch_hibernate_image_ranges_begin(void);
 int arch_hibernate_image_range(unsigned long start_pfn,
 			       unsigned long nr_pages);
+bool arch_hibernate_copy_unmapped_page(void *dst, struct page *s_page);
 
 #ifdef CONFIG_ARCH_HIBERNATION_CLEAN_IMAGE
 /**
