@@ -335,6 +335,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -342,6 +343,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -349,6 +351,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -356,6 +359,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -363,6 +367,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
@@ -370,6 +375,7 @@
 			compatible = "cache";
 			cache-level = <0x02>;
 			cache-unified;
+			cache-size = <0x100000>;
 			next-level-cache = <&l3_cache_p0>;
 		};
 
