@@ -353,7 +353,7 @@ static void mt_scan_connect_settle_test(struct kunit *test)
 	scan = kunit_kzalloc(test, sizeof(*scan), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, scan);
 	init_completion(&m->scan_done);
-	INIT_DELAYED_WORK(&ctx.retire, mt_scan_retire_test_late);
+	INIT_DELAYED_WORK_ONSTACK(&ctx.retire, mt_scan_retire_test_late);
 	ctx.m = m;
 
 	/* The cancelled batch ends 300 ms later: the connect goes ahead then. */
@@ -365,6 +365,7 @@ static void mt_scan_connect_settle_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m->retired_scan_seq, 0);
 	KUNIT_EXPECT_LT(test, jiffies - start, msecs_to_jiffies(1500));
 	cancel_delayed_work_sync(&ctx.retire);
+	destroy_delayed_work_on_stack(&ctx.retire);
 
 	/* A batch the firmware never ends is waited for only up to the bound. */
 	reinit_completion(&m->scan_done);
@@ -400,7 +401,7 @@ static void mt_scan_quiesce_retirement_test(struct kunit *test)
 	*(struct mt7932 **)wiphy_priv(m->wiphy) = m;
 	init_completion(&m->scan_done);
 	INIT_WORK(&m->scan_finish_work, mt_scan_retire_test_finish);
-	INIT_DELAYED_WORK(&ctx.retire, mt_scan_retire_test_late);
+	INIT_DELAYED_WORK_ONSTACK(&ctx.retire, mt_scan_retire_test_late);
 	ctx.m = m;
 	mt_scan_retire_ctx = &ctx;
 	for (round = 0; round < 2; round++) {
@@ -428,6 +429,7 @@ static void mt_scan_quiesce_retirement_test(struct kunit *test)
 		flush_work(&m->scan_finish_work);
 	}
 	mt_scan_retire_ctx = NULL;
+	destroy_delayed_work_on_stack(&ctx.retire);
 	wiphy_free(m->wiphy);
 	m->wiphy = NULL;
 }
