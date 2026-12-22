@@ -133,10 +133,11 @@ static struct tipd_pd_test_ctx *tipd_pd_test_fixture(struct kunit *test,
 	struct tipd_pd_test_ctx *ctx;
 	struct device *dev;
 
-	dev = kunit_device_register(test, "tipd-pd-contract-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	/* First, so that it is freed last: the device's release still uses it */
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "tipd-pd-contract-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 
 	mutex_init(&ctx->cd.tps.lock);
 	ctx->cd.tps.dev = dev;
