@@ -28,6 +28,7 @@
 #include <linux/iopoll.h>
 #include <linux/lockdep.h>
 #include <linux/mutex.h>
+#include <drm/display/drm_dp_helper.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
@@ -662,7 +663,12 @@ static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
 		if (ret)
 			return ret;
 	}
-	return atc_dp_start(disp, atc, r);
+	ret = atc_dp_start(disp, atc, r);
+	/* On a partial start, unwind before accepting a lower DCP request. */
+	if (ret && ret != -EBUSY && rate == LINK_RATE_HBR3 &&
+	    t8152_hbr3_enabled(disp) && atc_dp_stop(disp, atc))
+		dev_err(disp->dev, "HBR3: could not stop partially started PHY\n");
+	return ret;
 }
 
 static int atc_set_route(struct t8152_display *disp, bool enable)
@@ -739,18 +745,40 @@ static u32 atc_max_lane_count(struct t8152_display *disp)
 }
 
 /*
+ * The receiver can still be waking when the cold route first carries AUX.
+ * Retry only failed native reads, without switching the crossbar again.
+ * A complete reply, including one advertising only HBR2, is final.
+ */
+static int atc_read_cold_caps(struct t8152_aux *aux, u8 *caps)
+{
+	int ret;
+
+	for (int i = 0; i < 3; i++) {
+		if (i)
+			usleep_range(1000, 2000);
+		ret = t8152_aux_read_receiver(aux, caps);
+		if (!ret && (!caps[DP_DPCD_REV] || caps[DP_DPCD_REV] == 0xff))
+			ret = -EIO;
+		if (ret != -EIO && ret != -ETIMEDOUT && ret != -ENXIO && ret != -EBUSY)
+			break;
+	}
+
+	return ret;
+}
+
+/*
  * The sink's EDID through the AP AUX controller aux0, which reaches the ATC
  * through crossbar UFP aux0 like the DCP: the DCP's route comes down for
  * the read, so this runs while the firmware does no AUX itself (display
  * off, HPD not asserted yet).
  */
-static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
+static int atc_read_aux(struct t8152_display *disp, u8 *buf, size_t size, bool caps_only)
 {
 	struct t8152_atc_port *atc = atc_cur(disp);
 	bool was_started = atc->route_started;
 	int ret;
 
-	if (!atc->active || !atc->aux->regs)
+	if (!atc->active || !atc->aux || !atc->aux->regs)
 		return -ENODEV;
 	mutex_lock(&atc_aux_lock);
 	/* The AUX output select of an ATC port: ATC instance * 3 + local DFP. */
@@ -760,11 +788,20 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 		goto out;
 	atc_route_stop(disp, atc);
 	ret = atc_route_start_sel(disp, atc, ATC_SEL_AUX0);
-	if (!ret)
-		ret = t8152_aux_read_edid(disp, atc->aux, buf, size);
+	if (!ret) {
+		if (caps_only && size < DP_RECEIVER_CAP_SIZE)
+			ret = -EINVAL;
+		else if (caps_only)
+			ret = atc_read_cold_caps(atc->aux, buf);
+		else
+			ret = t8152_aux_read_edid(disp, atc->aux, buf, size);
+	}
 	atc_route_stop(disp, atc);
 	if (was_started) {
-		atc_route_start(disp, atc);
+		if (atc_route_start(disp, atc))
+			ret = -EIO;
+		if (caps_only)
+			goto out;
 		/*
 		 * Switching the crossbar to AUX0 interrupted the live main
 		 * link: ask the firmware to retrain it on the next link check.
@@ -774,6 +811,11 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 out:
 	mutex_unlock(&atc_aux_lock);
 	return ret;
+}
+
+static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
+{
+	return atc_read_aux(disp, buf, size, false);
 }
 
 static void atc_release_pending_next_locked(struct t8152_display *disp,
@@ -868,6 +910,7 @@ static int atc_select(struct t8152_display *disp)
 	dev_info(disp->dev, "USB-C display on ATC%u now, was ATC%u\n",
 		 port->index, atc->cur->index);
 	atc->cur = port;
+	t8152_hbr3_reset(disp, true);
 	disp->dcp_output = port->dfp;
 	return 0;
 }
@@ -904,6 +947,48 @@ static const struct t8152_phy_ops atc_ops = {
 	.select = atc_select,
 	.max_link_rate = LINK_RATE_HBR2,
 };
+
+static bool atc_hbr3_port(const struct t8152_atc_port *atc)
+{
+	return atc->lanes == 4 &&
+	       atc->active && atc->route_started && atc->link_rate == LINK_RATE_HBR &&
+	       atc->tunable[0] && atc->tunable[1] &&
+	       atc->tunable_len[0] >= 3 && atc->tunable_len[1] >= 3 &&
+	       !(atc->tunable_len[0] % 3) && !(atc->tunable_len[1] % 3);
+}
+
+static bool atc_hbr3_sink(const u8 *caps)
+{
+	return caps[DP_DPCD_REV] == DP_DPCD_REV_14 &&
+	       caps[DP_MAX_LINK_RATE] == DP_LINK_BW_8_1 &&
+	       drm_dp_max_lane_count(caps) == 4 && drm_dp_tps4_supported(caps) &&
+	       !drm_dp_is_branch(caps);
+}
+
+/*
+ * The first normal EDID read is after firmware training. Qualify the receiver
+ * before DPTX connect, only while the selected PHY is cold-started at HBR.
+ * No new link settings or register values: the firmware still chooses the rate.
+ */
+void t8152_atc_probe_hbr3(struct t8152_display *disp)
+{
+	struct t8152_atc_port *atc;
+	u8 caps[DP_RECEIVER_CAP_SIZE] = {};
+	int ret;
+
+	if (disp->phy != &atc_ops || !disp->usbc || disp->hdmi || disp->on_hdmi ||
+	    READ_ONCE(disp->hbr3) != T8152_HBR3_OFF)
+		return;
+	atc = atc_cur(disp);
+	if (!atc_hbr3_port(atc))
+		return;
+
+	ret = atc_read_aux(disp, caps, sizeof(caps), true);
+	if (!ret && atc_hbr3_sink(caps))
+		WRITE_ONCE(disp->hbr3, T8152_HBR3_READY);
+	dev_info(disp->dev, "ATC%u: receiver probe %d, HBR3 %s\n", atc->index, ret,
+		 t8152_hbr3_enabled(disp) ? "available" : "unavailable");
+}
 
 /* PMGR registers, inside blocks their power domain driver has claimed. */
 static void __iomem *atc_map(struct t8152_display *disp, struct device_node *np,
@@ -1222,6 +1307,8 @@ struct t8152_atc_test_ctx {
 	u32 reg_4c;
 	int sink[4];
 	u32 hpd_seq[4];
+	int caps_reads;
+	int caps_result[3];
 	int dp_start_ret;
 	int dp_start_fail_once;
 	int dp_start_calls;
@@ -1560,7 +1647,132 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 3);
 }
 
+static void atc_hbr3_gate_test(struct kunit *test)
+{
+	static const __be32 tune[3] = {};
+	struct t8152_atc_port p = {
+		.lanes = 4, .active = true, .route_started = true, .link_rate = LINK_RATE_HBR,
+		.tunable = { tune, tune }, .tunable_len = { 3, 3 },
+	};
+	u8 caps[DP_RECEIVER_CAP_SIZE] = {
+		[DP_DPCD_REV] = DP_DPCD_REV_14,
+		[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1,
+		[DP_MAX_LANE_COUNT] = 4 | DP_ENHANCED_FRAME_CAP,
+		[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED,
+	};
+
+	KUNIT_EXPECT_TRUE(test, atc_hbr3_port(&p));
+	p.index = 1;
+	KUNIT_EXPECT_TRUE(test, atc_hbr3_port(&p));
+	p.active = false;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	p.active = true;
+	p.route_started = false;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	p.route_started = true;
+	p.link_rate = LINK_RATE_HBR2;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	p.link_rate = LINK_RATE_HBR;
+	p.tunable_len[1] = 4;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	p.tunable_len[1] = 3;
+	p.lanes = 2;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	p.lanes = 4;
+	p.tunable_len[1] = 0;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_port(&p));
+	KUNIT_EXPECT_TRUE(test, atc_hbr3_sink(caps));
+	caps[DP_DOWNSTREAMPORT_PRESENT] = DP_DWN_STRM_PORT_PRESENT;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+	caps[DP_DOWNSTREAMPORT_PRESENT] = 0;
+	caps[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+	caps[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	caps[DP_MAX_DOWNSPREAD] = 0;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+	caps[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	caps[DP_MAX_LANE_COUNT] = 2;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+	caps[DP_MAX_LANE_COUNT] = 4;
+	caps[DP_DPCD_REV] = 0xff;
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+}
+
+static int atc_test_read_receiver(struct t8152_aux *aux, u8 *caps)
+{
+	struct t8152_atc_test_ctx *ctx = atc_test_ctx();
+	int i = ctx->caps_reads++;
+
+	if (i >= ARRAY_SIZE(ctx->caps_result))
+		return -EINVAL;
+	if (ctx->caps_result[i] < 0)
+		return ctx->caps_result[i];
+	caps[DP_DPCD_REV] = ctx->caps_result[i];
+	caps[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	return 0;
+}
+
+static void atc_hbr3_cold_caps_test(struct kunit *test)
+{
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	u8 caps[DP_RECEIVER_CAP_SIZE] = {};
+	struct t8152_aux aux = {};
+
+	kunit_activate_static_stub(test, t8152_aux_read_receiver, atc_test_read_receiver);
+	ctx->caps_result[0] = -ETIMEDOUT;
+	ctx->caps_result[1] = DP_DPCD_REV_14;
+	KUNIT_EXPECT_EQ(test, atc_read_cold_caps(&aux, caps), 0);
+	KUNIT_EXPECT_EQ(test, ctx->caps_reads, 2);
+	KUNIT_EXPECT_EQ(test, caps[DP_MAX_LINK_RATE], DP_LINK_BW_5_4);
+	KUNIT_EXPECT_FALSE(test, atc_hbr3_sink(caps));
+
+	ctx->caps_reads = 0;
+	ctx->caps_result[0] = DP_DPCD_REV_14;
+	KUNIT_EXPECT_EQ(test, atc_read_cold_caps(&aux, caps), 0);
+	KUNIT_EXPECT_EQ(test, ctx->caps_reads, 1);
+
+	ctx->caps_reads = 0;
+	ctx->caps_result[0] = -ENXIO;
+	ctx->caps_result[1] = 0xff;
+	ctx->caps_result[2] = -EBUSY;
+	KUNIT_EXPECT_EQ(test, atc_read_cold_caps(&aux, caps), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->caps_reads, 3);
+
+	ctx->caps_reads = 0;
+	ctx->caps_result[0] = -ENODEV;
+	KUNIT_EXPECT_EQ(test, atc_read_cold_caps(&aux, caps), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ctx->caps_reads, 1);
+}
+
+static void atc_hbr3_program_test(struct kunit *test)
+{
+	struct t8152_atc_test_ctx *ctx = atc_test_setup(test);
+	struct t8152_display d = { .usbc = true, .hbr3 = T8152_HBR3_READY };
+	struct t8152_atc *atc;
+
+	d.dev = kunit_device_register(test, "atc-rate");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, d.dev);
+	atc = kunit_kzalloc(test, sizeof(*atc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, atc);
+	d.phy_priv = atc;
+	atc->cur = &atc->port[0];
+	atc->cur->active = true;
+	atc->cur->link_rate = LINK_RATE_HBR2;
+	KUNIT_ASSERT_EQ(test, atc_set_link_rate(&d, LINK_RATE_HBR3), 0);
+	KUNIT_EXPECT_EQ(test, atc->cur->link_rate, (u32)LINK_RATE_HBR3);
+	KUNIT_ASSERT_EQ(test, atc_set_link_rate(&d, LINK_RATE_HBR2), 0);
+	ctx->dp_start_fail_once = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, atc_set_link_rate(&d, LINK_RATE_HBR3), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, atc->cur->link_rate, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dp_stop_calls, 4);
+	KUNIT_ASSERT_EQ(test, atc_set_link_rate(&d, LINK_RATE_HBR2), 0);
+	KUNIT_EXPECT_EQ(test, atc->cur->link_rate, (u32)LINK_RATE_HBR2);
+}
+
 static struct kunit_case t8152_atc_test_cases[] = {
+	KUNIT_CASE(atc_hbr3_gate_test),
+	KUNIT_CASE(atc_hbr3_cold_caps_test),
+	KUNIT_CASE(atc_hbr3_program_test),
 	KUNIT_CASE(t8152_atc_unbind_releases_owner_and_phy_test),
 	KUNIT_CASE(t8152_atc_pending_next_owner_release_test),
 	KUNIT_CASE(t8152_atc_activate_failure_rollback_test),

@@ -22,6 +22,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
+#include <drm/display/drm_dp_helper.h>
 #include <drm/display/drm_hdcp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -120,7 +121,7 @@ static bool iboot_mode_fits(struct dcp_iboot *ib, const struct iboot_timing_mode
 	 * the display is off is trained with a single lane.
 	 */
 	u32 lanes = (phy->max_lane_count ? phy->max_lane_count(&ib->disp) : 4) ?: 2;
-	u64 link = (u64)phy->max_link_rate * 270000000ULL * lanes * 8 / 10;
+	u64 link = (u64)t8152_mode_rate(&ib->disp) * 270000000ULL * lanes * 8 / 10;
 	u64 pixels, bw;
 
 	/* Hotplug may return modes larger than the buffers allocated at probe. */
@@ -130,6 +131,54 @@ static bool iboot_mode_fits(struct dcp_iboot *ib, const struct iboot_timing_mode
 	    check_mul_overflow(pixels, 24ULL * 112ULL, &bw))
 		return false;
 	return bw / 100 <= link;
+}
+
+/* GET_MAX_LINK_RATE uses legacy DPCD codes. UHBR uses a different encoding. */
+static bool iboot_dp_rate_valid(u32 rate)
+{
+	return rate == DP_LINK_BW_1_62 || rate == DP_LINK_BW_2_7 ||
+	       rate == DP_LINK_BW_5_4 || rate == DP_LINK_BW_8_1;
+}
+
+static bool iboot_dp_lanes_valid(u32 lanes)
+{
+	return lanes == 1 || lanes == 2 || lanes == 4;
+}
+
+/* Use the route available for the next modeset, even after idle training. */
+static int iboot_dp_check(struct t8152_display *disp, const struct drm_display_mode *mode,
+			  u32 bpp_x16)
+{
+	const struct t8152_phy_ops *phy = disp->phy;
+	const u8 *caps = disp->dpcd;
+	u32 lanes, rate, overhead;
+	u64 payload, required;
+
+	if (!mode->hdisplay || mode->clock <= 0 || !bpp_x16 || bpp_x16 > 30 * 16)
+		return -EINVAL;
+	if (!disp->usbc || disp->on_hdmi || disp->hdmi || !phy || !phy->max_lane_count ||
+	    !iboot_dp_rate_valid(phy->max_link_rate) ||
+	    !iboot_dp_rate_valid(caps[DP_MAX_LINK_RATE]) ||
+	    caps[DP_DPCD_REV] < DP_DPCD_REV_10 || caps[DP_DPCD_REV] == 0xff)
+		return -ENODATA;
+
+	lanes = phy->max_lane_count(disp);
+	if (!iboot_dp_lanes_valid(lanes) || !iboot_dp_lanes_valid(drm_dp_max_lane_count(caps)))
+		return -ENODATA;
+	lanes = min_t(u32, lanes, drm_dp_max_lane_count(caps));
+	rate = min_t(u32, t8152_mode_rate(disp), caps[DP_MAX_LINK_RATE]);
+	if (caps[DP_DPCD_REV] < DP_DPCD_REV_12)
+		rate = min_t(u32, rate, DP_LINK_BW_2_7);
+	else if (!drm_dp_tps4_supported(caps))
+		rate = min_t(u32, rate, DP_LINK_BW_5_4);
+
+	payload = drm_dp_max_dprx_data_rate(drm_dp_bw_code_to_link_rate(rate), lanes);
+	overhead = drm_dp_bw_overhead(lanes, mode->hdisplay, 0, bpp_x16,
+				      DRM_DP_BW_OVERHEAD_SSC_REF_CLK);
+	if (!overhead || check_mul_overflow((u64)mode->clock * bpp_x16, overhead, &required) ||
+	    required > payload * 8 * 16 * 1000000)
+		return -ENOSPC;
+	return 0;
 }
 
 /* @mode's refresh rate in 16.16, as drm_mode_vrefresh() computes it. */
@@ -159,6 +208,11 @@ iboot_find_mode(struct dcp_iboot *ib, const struct drm_display_mode *mode)
 {
 	const struct iboot_timing_mode *best = NULL;
 	u32 fps = iboot_mode_fps(mode);
+	int ret = iboot_dp_check(&ib->disp, mode, 24 * 16);
+
+	/* Keep the existing conservative path if the receiver could not be read. */
+	if (ret && ret != -ENODATA)
+		return NULL;
 
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		const struct iboot_timing_mode *t = &ib->tmodes[i];
@@ -375,24 +429,31 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 	u8 *buf;
 	int len;
 
+	memset(ib->disp.dpcd, 0, sizeof(ib->disp.dpcd));
+	drm_edid_free(ib->edid);
+	ib->edid = NULL;
 	if (!ib->disp.phy->read_edid)
 		return;
 	buf = kzalloc(4 * EDID_LENGTH, GFP_KERNEL);
 	if (!buf)
 		return;
+	ib->disp.probe_dp = ib->disp.usbc && !ib->disp.on_hdmi &&
+			    !ib->disp.hdmi && !ib->powered;
 	len = ib->disp.phy->read_edid(&ib->disp, buf, 4 * EDID_LENGTH);
-	if (len >= EDID_LENGTH) {
+	ib->disp.probe_dp = false;
+	if (len >= EDID_LENGTH && len <= 4 * EDID_LENGTH && !(len % EDID_LENGTH)) {
 		edid = drm_edid_alloc(buf, len);
 		if (edid && !drm_edid_valid(edid)) {
 			drm_edid_free(edid);
 			edid = NULL;
 		}
 	}
-	if (!edid)
+	if (!edid) {
+		memset(ib->disp.dpcd, 0, sizeof(ib->disp.dpcd));
 		dev_warn(ib->dcp->dev, "no EDID: %d\n", len);
-	else
+	} else {
 		dev_info(ib->dcp->dev, "EDID: %d bytes\n", len);
-	drm_edid_free(ib->edid);
+	}
 	ib->edid = edid;
 	kfree(buf);
 }
@@ -605,6 +666,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		}
 	}
 	if (hpd != disp->hpd || hdmi_recover) {
+		t8152_hbr3_reset(disp, !hpd);
+		memset(disp->dpcd, 0, sizeof(disp->dpcd));
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
 		link_changed = true;
@@ -708,13 +771,20 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					goto out;
 				}
 			}
-			if (hpd && iboot_dptx_connect(disp))
+			if (hpd && !ib->powered)
+				t8152_atc_probe_hbr3(disp);
+			if (hpd && iboot_dptx_connect(disp)) {
+				t8152_block_hbr3(disp, "DPTX connect failed");
 				dev_err(dcp->dev, "DPTX connect failed\n");
-			if (hpd && iboot_dptx_set_hpd(disp, true))
+			}
+			if (hpd && iboot_dptx_set_hpd(disp, true)) {
+				t8152_block_hbr3(disp, "DPTX HPD update failed");
 				dev_err(dcp->dev, "DPTX HPD update failed\n");
+			}
 		}
 		/* A new sink: the firmware reads its EDID, take the new lists. */
 		if (hpd && (iboot_wait_hpd(ib) || iboot_get_modes(ib))) {
+			t8152_block_hbr3(disp, "no modes");
 			dev_err(dcp->dev, "no modes from the new sink\n");
 			ib->nr_tmodes = 0;
 			ib->nr_cmodes = 0;
@@ -1065,6 +1135,7 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		msleep(200);
 	}
 	if (ret) {
+		t8152_block_hbr3(&ib->disp, "mode failed");
 		dev_err(ib->dcp->dev, "set_mode failed: %d\n", ret);
 		/*
 		 * USB-C: a sink that no longer answers AUX (seen after the
@@ -1649,6 +1720,134 @@ static struct iboot_test_ctx *iboot_test_alloc_ctx(struct kunit *test,
 	return tctx;
 }
 
+static u32 iboot_test_route_lanes(struct t8152_display *disp)
+{
+	return *(u32 *)disp->phy_priv;
+}
+
+static void iboot_test_dp_mode_filter(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-dp-mode")->ib;
+	struct t8152_display *d = &ib->disp;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode t = {
+		.valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
+		.height = cpu_to_le32(2160), .fps = cpu_to_le32(60 << 16),
+	};
+	const struct drm_display_mode mode = {
+		.hdisplay = 3840, .vdisplay = 2160, .clock = 594000,
+		.htotal = 4400, .vtotal = 2250,
+	};
+	u32 lanes = 4;
+
+	ib->tmodes = &t;
+	ib->nr_tmodes = 1;
+	ib->scan[0].size = 3840 * 2160 * 4;
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	/* Unknown caps retain the existing SDR policy. */
+	KUNIT_ASSERT_PTR_EQ(test, iboot_find_mode(ib, &mode), &t);
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	d->dpcd[DP_MAX_LANE_COUNT] = 2;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	d->on_hdmi = true;
+	KUNIT_EXPECT_PTR_EQ(test, iboot_find_mode(ib, &mode), &t);
+	d->on_hdmi = false;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	KUNIT_EXPECT_PTR_EQ(test, iboot_find_mode(ib, &mode), &t);
+	ib->scan[0].size--;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+}
+
+static void iboot_test_hbr3_budget(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-hbr3")->ib;
+	struct t8152_display *d = &ib->disp;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct drm_display_mode mode = { .hdisplay = 3840, .clock = 594000 };
+	u32 lanes = 4;
+
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	d->hbr3 = T8152_HBR3_READY;
+	d->port[0].link_rate = DP_LINK_BW_8_1;
+	d->port[0].lanes = 4;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	d->hbr3 = T8152_HBR3_SET;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), 0);
+	mode.clock = 1188000;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 24 * 16), -ENOSPC);
+	mode.clock = 594000;
+	t8152_block_hbr3(d, "test fallback");
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 24 * 16), 0);
+}
+
+static void iboot_test_dp_budget(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-link")->ib;
+	struct t8152_display *d = &ib->disp;
+	struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct drm_display_mode mode = { .hdisplay = 3840, .clock = 594000 };
+	u32 lanes = 4;
+
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->port[0].lanes = 1;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENODATA);
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4 | DP_ENHANCED_FRAME_CAP;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 24 * 16), 0);
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	phy.max_link_rate = DP_LINK_BW_8_1;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), 0);
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	mode.clock = 1188000;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	mode.clock = 497750;
+	mode.hdisplay = 2560;
+	lanes = 2;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	lanes = 4;
+	d->dpcd[DP_MAX_LANE_COUNT] = 1;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	d->dpcd[DP_MAX_LANE_COUNT] = 3;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENODATA);
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_10;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENODATA);
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_5_4;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), 0);
+	mode.clock = INT_MAX;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -ENOSPC);
+	mode.clock = 0;
+	KUNIT_EXPECT_EQ(test, iboot_dp_check(d, &mode, 30 * 16), -EINVAL);
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, d->dpcd[DP_DPCD_REV], 0);
+}
+
 static void iboot_test_refresh_u32_overflow(struct kunit *test)
 {
 	struct iboot_timing_mode t = {};
@@ -1841,6 +2040,77 @@ static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH], u8 product_lo)
 	for (unsigned int i = 0; i < EDID_LENGTH - 1; i++)
 		sum += edid[i];
 	edid[EDID_LENGTH - 1] = (u8)(0 - sum);
+}
+
+static bool iboot_test_has_mode(struct drm_connector *connector, u16 width, u16 height)
+{
+	struct drm_display_mode *mode;
+
+	list_for_each_entry(mode, &connector->modes, head)
+		if (mode->hdisplay == width && mode->vdisplay == height)
+			return true;
+	return false;
+}
+
+/* A hotplug probe may use fbdev's current bounds. A full probe must recover. */
+static void iboot_test_bounded_probe(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-probe")->ib;
+	struct drm_connector *connector = &ib->connector;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode timings[] = {
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(1920),
+		  .height = cpu_to_le32(1080), .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
+		  .height = cpu_to_le32(2160), .fps = cpu_to_le32(60 << 16) },
+	};
+	/* A CTA video data block with VIC 16 and 97, both 60 Hz. */
+	static const u8 cta[] = { 0x02, 0x03, 7, 0, 0x42, 16, 97 };
+	u8 edid[EDID_LENGTH * 2] = {};
+	u32 lanes = 4;
+
+	ib->scan[0].size = 3840 * 2160 * 4;
+	ib->tmodes = timings;
+	ib->nr_tmodes = ARRAY_SIZE(timings);
+	ib->disp.phy = &phy;
+	ib->disp.phy_priv = &lanes;
+	ib->disp.usbc = true;
+	ib->disp.dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	ib->disp.dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	ib->disp.dpcd[DP_MAX_LANE_COUNT] = 4;
+	ib->disp.dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	iboot_test_build_valid_edid(edid, 1);
+	edid[19] = 4;
+	edid[20] = 0xb5; /* Digital DisplayPort, 10 bpc. */
+	edid[126] = 1;
+	memcpy(edid + EDID_LENGTH, cta, sizeof(cta));
+	for (int i = 0; i < ARRAY_SIZE(edid); i += EDID_LENGTH) {
+		u8 sum = 0;
+
+		for (int j = 0; j < EDID_LENGTH - 1; j++)
+			sum += edid[i + j];
+		edid[i + EDID_LENGTH - 1] = -sum;
+	}
+	ib->edid = drm_edid_alloc(edid, sizeof(edid));
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	guard(mutex)(&ib->drm.mode_config.mutex);
+	connector->force = DRM_FORCE_ON;
+	connector->status = connector_status_connected;
+	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 3840, 2160));
+	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 2560, 1440), 0);
+	KUNIT_EXPECT_FALSE(test, iboot_test_has_mode(connector, 3840, 2160));
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
+	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 3840, 2160));
+	lanes = 2;
+	KUNIT_ASSERT_GT(test, connector->funcs->fill_modes(connector, 3840, 2160), 0);
+	KUNIT_EXPECT_FALSE(test, iboot_test_has_mode(connector, 3840, 2160));
+	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
 }
 
 static void iboot_test_connector_and_crtc_locking(struct kunit *test)
@@ -2779,6 +3049,10 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 }
 
 static struct kunit_case iboot_drm_test_cases[] = {
+	KUNIT_CASE(iboot_test_dp_mode_filter),
+	KUNIT_CASE(iboot_test_bounded_probe),
+	KUNIT_CASE(iboot_test_hbr3_budget),
+	KUNIT_CASE(iboot_test_dp_budget),
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
 	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
