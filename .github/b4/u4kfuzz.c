@@ -90,7 +90,7 @@ static void handlers(void)
 enum { K_NONE, K_ANON, K_FILE, K_SHM };
 struct pg { unsigned char kind, prot, base; int k; u64 tag; };	/* base: private page still shows file page k */
 static struct pg M[NP]; static u64 obj[NOBJ]; static char *R; static int ffd, sfd, dfd = -1, scratch_off;
-static u64 seq; static char *tmp;
+static u64 seq; static char *tmp, *al;
 #define FTAG(off4) (0xF17E000000000000ull | (off4))
 static char hist[64][96]; static int hn;
 #define H(...) snprintf(hist[hn++ & 63], 96, __VA_ARGS__)
@@ -197,7 +197,7 @@ static void model_step(int child)
 		break; }
 	case 20: if (dfd < 0 || !M[i].kind || !(M[i].prot & 1) || child) break;
 		{ long o = 8 * 1048576 + scratch_off; H("direct write %d", i); if (pwrite(dfd, R + i * PS, PS, o) != PS) die("dio write", i);
-		static char *al; if (!al) al = mmap(0, 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		
 		if (pread(dfd, al, PS, o) != PS) die("dio readback", i); cmp("dio", i, al); break; }
 	case 21: { int p[2]; if (!M[i].kind || !(M[i].prot & 1) || pipe(p)) break; l = (struct iovec){ R + i * PS, PS }; H("vmsplice %d", i);
 		fcntl(p[1], F_SETPIPE_SZ, 65536); long g = vmsplice(p[1], &l, 1, SPLICE_F_NONBLOCK); if (g == PS) { long t = 0; while (t < PS) { long x = read(p[0], tmp + t, PS - t); if (x <= 0) break; t += x; } cmp("vmsplice", i, tmp); }
@@ -226,6 +226,8 @@ static void model(double end)
 {
 	u64 it = 0; char nm[64];
 
+	/* before R exists: a later mmap without MAP_FIXED would land in a hole of R */
+	al = mmap(0, 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mlock(al, 65536);
 	tmp = aligned_alloc(65536, 65536);
 	snprintf(nm, sizeof(nm), idx & 1 ? "/e/f%d" : "/w/f%d", idx); ffd = open(nm, O_RDWR | O_CREAT | O_TRUNC, 0600); if (ffd < 0) { say("open %s %d", nm, errno); return; } mkfile(ffd);
 	sfd = memfd_create("s", 0); ftruncate(sfd, NOBJ * PS);
@@ -269,7 +271,7 @@ static void uf(void)
 static void *ufserver(void *x)
 {
 	char m[32 * 16]; (void)x; rs ^= 0x1234567; handlers();
-	while (now() < cend) {
+	for (;;) {
 		struct pollfd p = { uffd, POLLIN, 0 }; if (poll(&p, 1, 200) <= 0) continue;
 		long n = read(uffd, m, sizeof(m));
 		for (long i = 0; i + 32 <= n; i += 32) if (m[i] == 0x12) {
@@ -297,7 +299,7 @@ static void uring(void)
 		*(int *)(e + 4) = cfd[rn(4)]; *(u64 *)(e + 8) = rn(64) * 4096; *(u64 *)(e + 16) = e[0] < 2 ? (long)iv : (long)ca(); *(u32 *)(e + 24) = e[0] < 2 ? 1 : e[0] == 25 ? rn(26) : cl(); *(short *)(e + 40) = rn(8);
 		if (e[0] == 25) *(u64 *)(e + 8) = cl(); if (e[0] == 24) e[0] = 0;
 		arr[t & 7] = 0; __atomic_store_n(tail, t + 1, __ATOMIC_RELEASE); });
-	syscall(__NR_io_uring_enter, ring, 1, rn(2), 1, 0, 0);
+	syscall(__NR_io_uring_enter, ring, 1, 0, 1, 0, 0);
 	TRY({ u32 *h = (u32 *)(sq + P[20]), *t = (u32 *)(sq + P[21]); *h = *t; });
 out:
 	pthread_mutex_unlock(&mu);
@@ -369,7 +371,7 @@ static void chaos(double end)
 
 	cend = end; cfd[0] = memfd_create("c0", 2); cfd[1] = memfd_create("c1", 2); snprintf(nm, 64, "/w/c%d", idx); cfd[2] = open(nm, O_RDWR | O_CREAT, 0600); cfd[3] = open("/e/c", O_RDWR | O_CREAT, 0666);
 	for (int i = 0; i < 4; i++) ftruncate(cfd[i], 1 << 20);
-	C = mmap(0, AR + (4 << 20), 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); C = (char *)(((long)C + (2 << 20) - 1) & ~((2l << 20) - 1)); pipe(ppipe); fcntl(ppipe[1], F_SETPIPE_SZ, 1 << 18);
+	C = mmap(0, AR + (4 << 20), 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); C = (char *)(((long)C + (2 << 20) - 1) & ~((2l << 20) - 1)); pipe2(ppipe, O_NONBLOCK); fcntl(ppipe[1], F_SETPIPE_SZ, 1 << 18);
 	uffd = syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | 1); if (uffd >= 0) { struct uapi u = { 0xAA, rn(2) ? 0 : 0x1fff8 & ~0x46, 0 }; if (ioctl(uffd, UIO(0x3F, struct uapi), &u)) { close(uffd); uffd = -1; } }
 	pthread_t us; if (uffd >= 0) pthread_create(&us, 0, ufserver, 0);
 	for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, chaos_thr, (void *)(long)(i + 1));
@@ -399,13 +401,13 @@ int main(int c, char **v)
 	if (mount("/dev/ext0", "/e", "ext4", 0, 0)) say("ext4: %s", strerror(errno)); chmod("/e", 0777);
 	if (mount("cg", "/cg", "cgroup2", 0, 0)) say("cg2: %s", strerror(errno));
 	if (swapon("/dev/swp0", 0)) say("swapon: %s", strerror(errno));
-	put("/proc/sys/kernel/core_pattern", "/w/core"); put("/proc/sys/vm/overcommit_memory", "1"); put("/proc/sys/vm/max_map_count", "65530");
+	put("/proc/sys/kernel/core_pattern", "/w/core"); put("/proc/sys/vm/overcommit_memory", "1"); put("/proc/sys/vm/max_map_count", "65530"); put("/proc/sys/debug/exception-trace", "1");
 	put("/sys/kernel/mm/ksm/run", "1"); put("/sys/kernel/mm/ksm/sleep_millisecs", "20"); put("/sys/kernel/mm/ksm/pages_to_scan", "500");
 	put("/sys/kernel/mm/transparent_hugepage/enabled", arg("u.thp=", 0) ? "always" : "madvise"); put("/sys/kernel/mm/transparent_hugepage/khugepaged/scan_sleep_millisecs", "100"); put("/sys/kernel/mm/transparent_hugepage/khugepaged/alloc_sleep_millisecs", "100");
 	put("/cg/cgroup.subtree_control", "+memory +pids"); chmod("/dev/raw0", 0666);
 	{ int d = open("/dev/raw0", O_RDWR); if (d >= 0) { mkfile(d); fsync(d); close(d); } }
 	long lim = arg("u.min=", 20) * 60, seed = arg("u.seed=", 1), nw = arg("u.nw=", 6), onlym = arg("u.model=", 2), ps4 = arg("u.ps=", 0); double t0 = now(), last_r = t0; rs ^= seed * 0x9E3779B97F4A7C15ull; for (int i = 0; i < 9; i++) rnd();
-	say("start seed %ld nw %ld lim %ld", seed, nw, lim); pid_t w[32] = { 0 }; u64 runs = 0; double st[32];
+	say("start seed %ld nw %ld lim %ld", seed, nw, lim); pid_t w[32] = { 0 }; u64 runs = 0; double st[32], kt[32] = { 0 };
 	while (now() - t0 < lim) {
 		for (int i = 0; i < nw; i++) if (!w[i]) {
 			u64 s = rnd(); char g[64], x[64]; snprintf(g, 64, "/cg/w%d", i); mkdir(g, 0755);
@@ -413,11 +415,12 @@ int main(int c, char **v)
 			pid_t p = fork(); if (!p) { char n[32]; snprintf(n, 32, "%d", getpid()); snprintf(x, 64, "%s/cgroup.procs", g); put(x, n); setsid(); rs = s | 1; rnd(); idx = i;
 				struct rlimit r = { 8 << 20, 64 << 20 }; setrlimit(RLIMIT_CORE, &r); r.rlim_cur = r.rlim_max = 4 << 20; setrlimit(RLIMIT_MEMLOCK, &r); setgid(1000); setuid(1000); prctl(PR_SET_DUMPABLE, 1);
 				int m = onlym == 2 ? i % 3 == 0 : onlym; int ps = ps4 ? ps4 : (rn(4) ? 4096 : 16384); if (rn(4) == 0) prctl(SET_DEF_PS, 4096, 0, 0, 0); self(m ? "model" : "chaos", ps, 0); }
-			w[i] = p; }
+			w[i] = p; kt[i] = 0; }
 		int s; pid_t p; while ((p = waitpid(-1, &s, WNOHANG)) > 0) for (int i = 0; i < nw; i++) if (w[i] == p) { w[i] = 0; char x[64]; snprintf(x, 64, "/cg/w%d/cgroup.kill", i); put(x, "1");
 			if (WIFSIGNALED(s) && WTERMSIG(s) != SIGKILL) say("worker %d signal %d", i, WTERMSIG(s)); }
-		for (int i = 0; i < nw; i++) if (w[i] && now() - st[i] > 150) { char x[64]; if (now() - st[i] < 9999) say("worker %d slow, killing", i); snprintf(x, 64, "/cg/w%d/cgroup.kill", i); put(x, "1"); st[i] -= 10000; }
-		for (int i = 0; i < nw; i++) if (w[i] && now() - st[i] > 10240) { say("STUCK worker %d pid %d after SIGKILL", i, w[i]); char x[64]; snprintf(x, 64, "/proc/%d/stack", w[i]); char b[2048]; int f = open(x, O_RDONLY); long n = f < 0 ? -1 : read(f, b, 2047); if (n > 0) write(1, b, n); if (f >= 0) close(f); put("/proc/sysrq-trigger", "w"); put("/proc/sysrq-trigger", "d"); st[i] = now() + 1e6; }
+		for (int i = 0; i < nw; i++) if (w[i]) { char x[64], b[4096]; double n = now();
+			if (!kt[i] && n - st[i] > 150) { say("worker %d slow, killing", i); snprintf(x, 64, "/cg/w%d/cgroup.kill", i); put(x, "1"); kt[i] = n; }
+			else if (kt[i] > 0 && n - kt[i] > 90) { say("STUCK worker %d pid %d, 90 s after SIGKILL", i, w[i]); snprintf(x, 64, "/proc/%d/stack", w[i]); int f = open(x, O_RDONLY); long c = f < 0 ? -1 : read(f, b, 4095); if (c > 0) write(1, b, c); if (f >= 0) close(f); kt[i] = 1e18; } }
 		if (now() - last_r > 5) { last_r = now(); unlink("/w/core"); int k = rn(6); if (k == 0) put("/proc/sys/vm/compact_memory", "1"); if (k == 1) put("/proc/sys/vm/drop_caches", "3"); if (k == 2) put("/sys/kernel/mm/ksm/run", rn(3) ? "1" : "2");
 			if (rn(6) == 0) say("t %.0f runs %llu free %ld slab-unrecl %ld swapfree %ld pt %ld commit %ld anon %ld", now() - t0, (unsigned long long)runs, memval("MemAvailable:"), memval("SUnreclaim:"), memval("SwapFree:"), memval("PageTables:"), memval("Committed_AS:"), memval("AnonPages:")); }
 		usleep(50000);

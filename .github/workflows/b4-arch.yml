@@ -30,10 +30,18 @@ jobs:
         run: |
           v() { bash .github/b4/fuzz-vm.sh out/Image initrd.gz logs "$@" & }
           m=$(cat .github/b4/minutes)
-          v a76-model cortex-a76 $m 100 "u.model=1 u.nw=6"
-          v a76-mix cortex-a76 $m 200 "u.nw=6"
-          v max-chaos max,pauth-impdef=on $m 300 "u.model=0 u.nw=5"
-          v a76-chaos-thp cortex-a76 $m 400 "u.model=0 u.nw=5 u.thp=1"
+          if [ "${{ matrix.k }}" = arch-fast ]; then
+            # Q: is the damage on "max" QEMU dropping range TLB invalidations whose granule is not the current TCR's?
+            v max-chaos max,pauth-impdef=on $m 300 "u.model=0 u.nw=5" log
+            v max-native max,pauth-impdef=on $m 300 "u.model=0 u.nw=5 user4k=off" log
+            v n1-chaos neoverse-n1 $m 300 "u.model=0 u.nw=5" log
+            v a76-model cortex-a76 $m 100 "u.model=1 u.nw=6"
+          else
+            v a76-model cortex-a76 $m 100 "u.model=1 u.nw=6"
+            v a76-mix cortex-a76 $m 200 "u.nw=6"
+            v a76-chaos cortex-a76 $m 300 "u.model=0 u.nw=5"
+            v a76-chaos-thp cortex-a76 $m 400 "u.model=0 u.nw=5 u.thp=1"
+          fi
           wait; cat logs/_vm
           for f in logs/*.log; do echo "$f $(grep -c '' $f) lines, end: $(grep -c FUZZ-COMPLETE $f)"; done
           mv out/System.map logs/
