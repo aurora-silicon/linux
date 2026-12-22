@@ -123,6 +123,9 @@ struct t8152_display {
 	/* Receiver caps from the current, unpowered USB-C EDID probe. */
 	bool probe_dp;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	bool probe_dsc;
+	u8 dsc[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec;
 
 	/* KMS qualifies the receiver, DPTX programs the PHY asynchronously. */
 	enum t8152_hbr3_state hbr3;

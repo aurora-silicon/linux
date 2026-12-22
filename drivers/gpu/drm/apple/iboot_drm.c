@@ -152,12 +152,28 @@ static bool iboot_dp_lanes_valid(u32 lanes)
 }
 
 /* Use the route available for the next modeset, even after idle training. */
-static int iboot_dp_check(struct t8152_display *disp, const struct drm_display_mode *mode,
-			  u32 bpp_x16)
+static u32 iboot_dp_rate(const struct t8152_display *disp)
+{
+	const u8 *caps = disp->dpcd;
+	u32 rate;
+
+	if (!disp->phy)
+		return 0;
+	rate = min_t(u32, t8152_mode_rate(disp), caps[DP_MAX_LINK_RATE]);
+	if (caps[DP_DPCD_REV] < DP_DPCD_REV_12)
+		return min_t(u32, rate, DP_LINK_BW_2_7);
+	if (!drm_dp_tps4_supported(caps))
+		return min_t(u32, rate, DP_LINK_BW_5_4);
+	return rate;
+}
+
+static int iboot_dp_stream_check(struct t8152_display *disp, const struct drm_display_mode *mode,
+				 u32 bpp_x16, u32 slices, u32 rate)
 {
 	const struct t8152_phy_ops *phy = disp->phy;
 	const u8 *caps = disp->dpcd;
-	u32 lanes, rate, overhead;
+	unsigned long flags = DRM_DP_BW_OVERHEAD_SSC_REF_CLK;
+	u32 lanes, overhead;
 	u64 payload, required;
 
 	if (!mode->hdisplay || mode->clock <= 0 || !bpp_x16 || bpp_x16 > 30 * 16)
@@ -172,19 +188,21 @@ static int iboot_dp_check(struct t8152_display *disp, const struct drm_display_m
 	if (!iboot_dp_lanes_valid(lanes) || !iboot_dp_lanes_valid(drm_dp_max_lane_count(caps)))
 		return -ENODATA;
 	lanes = min_t(u32, lanes, drm_dp_max_lane_count(caps));
-	rate = min_t(u32, t8152_mode_rate(disp), caps[DP_MAX_LINK_RATE]);
-	if (caps[DP_DPCD_REV] < DP_DPCD_REV_12)
-		rate = min_t(u32, rate, DP_LINK_BW_2_7);
-	else if (!drm_dp_tps4_supported(caps))
-		rate = min_t(u32, rate, DP_LINK_BW_5_4);
 
 	payload = drm_dp_max_dprx_data_rate(drm_dp_bw_code_to_link_rate(rate), lanes);
-	overhead = drm_dp_bw_overhead(lanes, mode->hdisplay, 0, bpp_x16,
-				      DRM_DP_BW_OVERHEAD_SSC_REF_CLK);
+	if (slices)
+		flags |= DRM_DP_BW_OVERHEAD_DSC | DRM_DP_BW_OVERHEAD_FEC;
+	overhead = drm_dp_bw_overhead(lanes, mode->hdisplay, slices, bpp_x16, flags);
 	if (!overhead || check_mul_overflow((u64)mode->clock * bpp_x16, overhead, &required) ||
 	    required > payload * 8 * 16 * 1000000)
 		return -ENOSPC;
 	return 0;
+}
+
+static int iboot_dp_check(struct t8152_display *disp, const struct drm_display_mode *mode,
+			  u32 bpp_x16)
+{
+	return iboot_dp_stream_check(disp, mode, bpp_x16, 0, iboot_dp_rate(disp));
 }
 
 /* @mode's refresh rate in 16.16, as drm_mode_vrefresh() computes it. */
@@ -203,6 +221,84 @@ static u32 iboot_mode_fps(const struct drm_display_mode *mode)
 }
 
 /*
+ * SET_MODE chooses the compressed stream internally. Admit only
+ * the observed CTA timing and its eight slices. The firmware logs
+ * 0xe0 on HBR2 and 0x100 on HBR3 in sixteenths of a bit per pixel.
+ * The encoder reports the same values as 0xe0000 and 0x100000 in Q16.
+ */
+static bool iboot_dsc_timing(const struct drm_display_mode *mode)
+{
+	return mode->clock == 1188000 && mode->vscan <= 1 && drm_match_cea_mode(mode) == 118;
+}
+
+static u32 iboot_dsc_bpp_x16(u32 rate)
+{
+	switch (rate) {
+	case DP_LINK_BW_5_4:
+		return 14 * 16;
+	case DP_LINK_BW_8_1:
+		return 16 * 16;
+	default:
+		return 0;
+	}
+}
+
+static bool iboot_dsc_sink_fits(struct t8152_display *d, const struct drm_display_mode *mode,
+				unsigned int slices, unsigned int bpp_x16)
+{
+	const u8 *caps = d->dsc;
+	const u8 rev = caps[DP_DSC_REV - DP_DSC_SUPPORT];
+	unsigned int increment = drm_dp_dsc_sink_bpp_incr(caps);
+	int throughput;
+
+	if (d->dpcd[DP_DPCD_REV] < DP_DPCD_REV_14 || drm_dp_is_branch(d->dpcd) ||
+	    !drm_dp_sink_supports_dsc(caps) || !drm_dp_sink_supports_fec(d->fec) ||
+	    (rev & DP_DSC_MAJOR_MASK) != 1 || (rev >> DP_DSC_MINOR_SHIFT) != 2 ||
+	    !drm_dp_dsc_sink_supports_format(caps, DP_DSC_RGB) ||
+	    !(caps[DP_DSC_DEC_COLOR_DEPTH_CAP - DP_DSC_SUPPORT] & DP_DSC_10_BPC) ||
+	    drm_dp_dsc_sink_line_buf_depth(caps) < 10)
+		return false;
+
+	if (!slices || slices > 24 || !increment || !bpp_x16 || bpp_x16 > 30 * 16 ||
+	    bpp_x16 % (16 / increment) || !mode->hdisplay || mode->clock <= 0 ||
+	    mode->hdisplay % slices ||
+	    !(drm_dp_dsc_sink_slice_count_mask(caps, false) &
+	      drm_dp_dsc_slice_count_to_mask(slices)) ||
+	    mode->hdisplay / slices > drm_dp_dsc_sink_max_slice_width(caps))
+		return false;
+
+	throughput = drm_dp_dsc_sink_max_slice_throughput(caps, mode->clock, true);
+	return throughput > 0 && mode->clock <= slices * throughput;
+}
+
+static bool iboot_dsc_fits(struct t8152_display *d, const struct drm_display_mode *mode)
+{
+	u32 rate = iboot_dp_rate(d);
+	u32 bpp_x16 = iboot_dsc_bpp_x16(rate);
+	const u32 slices = 8;
+
+	return iboot_dsc_sink_fits(d, mode, slices, bpp_x16) &&
+	       !iboot_dp_stream_check(d, mode, bpp_x16, slices, rate);
+}
+
+static bool iboot_hdr_sink(const struct drm_display_info *info);
+static const struct iboot_color_mode *iboot_hdr_color(struct dcp_iboot *ib);
+
+static bool iboot_dsc_candidate(struct dcp_iboot *ib, const struct drm_display_mode *mode,
+				const struct iboot_timing_mode *t)
+{
+	return ib->dp_hdr && READ_ONCE(ib->dcp->hdr.service) && ib->edid && t &&
+	       t->valid == cpu_to_le32(1) &&
+	       !drm_mode_is_420_only(&ib->connector.display_info, mode) &&
+	       iboot_dsc_timing(mode) && t->fps == cpu_to_le32(120 << 16) &&
+	       le32_to_cpu(t->width) == mode->hdisplay &&
+	       le32_to_cpu(t->height) == mode->vdisplay &&
+	       iboot_scanout_fits(ib, mode->hdisplay, mode->vdisplay) &&
+	       iboot_hdr_sink(&ib->connector.display_info) && iboot_hdr_color(ib) &&
+	       iboot_dsc_fits(&ib->disp, mode);
+}
+
+/*
  * The firmware mode for @mode: same size, refresh rate within 1 Hz (EDID's
  * 59.94 against the firmware's 60.00), the nearest one by the exact rate.
  * The firmware picks the timing from the rate, and next to the sink's
@@ -215,10 +311,7 @@ iboot_find_mode(struct dcp_iboot *ib, const struct drm_display_mode *mode)
 	const struct iboot_timing_mode *best = NULL;
 	u32 fps = iboot_mode_fps(mode);
 	int ret = iboot_dp_check(&ib->disp, mode, 24 * 16);
-
-	/* Keep the existing conservative path if the receiver could not be read. */
-	if (ret && ret != -ENODATA)
-		return NULL;
+	bool uncompressed = !ret || ret == -ENODATA;
 
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		const struct iboot_timing_mode *t = &ib->tmodes[i];
@@ -226,7 +319,8 @@ iboot_find_mode(struct dcp_iboot *ib, const struct drm_display_mode *mode)
 		if (!t->valid || le32_to_cpu(t->width) != mode->hdisplay ||
 		    le32_to_cpu(t->height) != mode->vdisplay ||
 		    abs_diff(le32_to_cpu(t->fps), fps) > 0x10000 ||
-		    !iboot_mode_fits(ib, t))
+		    ((!uncompressed || !iboot_mode_fits(ib, t)) &&
+		     !iboot_dsc_candidate(ib, mode, t)))
 			continue;
 		if (!best || abs_diff(le32_to_cpu(t->fps), fps) <
 			     abs_diff(le32_to_cpu(best->fps), fps))
@@ -331,7 +425,8 @@ static int iboot_edid_get_modes(struct drm_connector *connector)
 	mutex_lock(&ib->lock);
 	list_for_each_entry(mode, &connector->probed_modes, head) {
 		mode->type &= ~DRM_MODE_TYPE_PREFERRED;
-		if (!iboot_find_mode(ib, mode))
+		/* The console and clients without HDR need an SDR preferred mode. */
+		if ((ib->dp_hdr && iboot_dsc_timing(mode)) || !iboot_find_mode(ib, mode))
 			continue;
 		if (!best || mode->hdisplay * mode->vdisplay >
 			     best->hdisplay * best->vdisplay ||
@@ -453,7 +548,7 @@ static bool iboot_hdr_link(struct dcp_iboot *ib, const struct drm_display_mode *
 	    !iboot_scanout_fits(ib, mode->hdisplay, mode->vdisplay))
 		return false;
 
-	return !iboot_dp_check(&ib->disp, mode, 30 * 16);
+	return !iboot_dp_check(&ib->disp, mode, 30 * 16) || iboot_dsc_candidate(ib, mode, t);
 }
 
 static bool iboot_deep_fb(const struct drm_framebuffer *fb)
@@ -480,8 +575,10 @@ static int iboot_hdr_check(struct drm_connector *connector, struct drm_atomic_co
 		crtc->mode_changed = true;
 	if (!crtc->active)
 		return 0;
-	if (!blob)
-		return 0;
+	if (!blob) {
+		guard(mutex)(&ib->lock);
+		return !ib->disp.on_hdmi && iboot_dsc_timing(&crtc->mode) ? -EINVAL : 0;
+	}
 	if (!READ_ONCE(ib->dcp->hdr.service))
 		return -EOPNOTSUPP;
 
@@ -522,6 +619,13 @@ static void iboot_cancel_swap_locked(struct dcp_iboot *ib)
 	ib->pending = -1;
 }
 
+static void iboot_clear_dp_caps(struct t8152_display *d)
+{
+	memset(d->dpcd, 0, sizeof(d->dpcd));
+	memset(d->dsc, 0, sizeof(d->dsc));
+	d->fec = 0;
+}
+
 /* Read the sink's EDID through the PHY, if it can, and keep it. */
 void dcp_iboot_update_edid(struct dcp_iboot *ib)
 {
@@ -529,7 +633,7 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 	u8 *buf;
 	int len;
 
-	memset(ib->disp.dpcd, 0, sizeof(ib->disp.dpcd));
+	iboot_clear_dp_caps(&ib->disp);
 	drm_edid_free(ib->edid);
 	ib->edid = NULL;
 	if (!ib->disp.phy->read_edid)
@@ -539,7 +643,9 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 		return;
 	ib->disp.probe_dp = ib->disp.usbc && !ib->disp.on_hdmi &&
 			    !ib->disp.hdmi && !ib->powered;
+	ib->disp.probe_dsc = ib->disp.probe_dp && ib->dp_hdr;
 	len = ib->disp.phy->read_edid(&ib->disp, buf, 4 * EDID_LENGTH);
+	ib->disp.probe_dsc = false;
 	ib->disp.probe_dp = false;
 	if (len >= EDID_LENGTH && len <= 4 * EDID_LENGTH && !(len % EDID_LENGTH)) {
 		edid = drm_edid_alloc(buf, len);
@@ -549,7 +655,7 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 		}
 	}
 	if (!edid) {
-		memset(ib->disp.dpcd, 0, sizeof(ib->disp.dpcd));
+		iboot_clear_dp_caps(&ib->disp);
 		dev_warn(ib->dcp->dev, "no EDID: %d\n", len);
 	} else {
 		dev_info(ib->dcp->dev, "EDID: %d bytes\n", len);
@@ -767,7 +873,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	}
 	if (hpd != disp->hpd || hdmi_recover) {
 		t8152_hbr3_reset(disp, !hpd);
-		memset(disp->dpcd, 0, sizeof(disp->dpcd));
+		iboot_clear_dp_caps(disp);
 		if (ib->dp_hdr) {
 			dcp_hdr_metadata_forget(dcp);
 			if (hpd && ib->hdr_active && ib->enabled) {
@@ -1558,6 +1664,10 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	mutex_lock(&ib->lock);
 	if (hdr && !READ_ONCE(dcp->hdr.service))
 		goto out;
+	if (!hdr && ib->dp_hdr && !ib->disp.on_hdmi && iboot_dsc_timing(&new->mode)) {
+		iboot_mode_error(ib);
+		goto out;
+	}
 	t = iboot_find_mode(ib, &new->mode);
 	c = hdr ? iboot_hdr_color(ib) : iboot_find_color(ib);
 	if (!t || !c || (hdr && !iboot_hdr_link(ib, &new->mode, t)))
@@ -2741,6 +2851,165 @@ static void iboot_test_bounded_probe(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, iboot_test_has_mode(connector, 1920, 1080));
 }
 
+static int iboot_test_probe_edid(struct t8152_display *d, u8 *buf, size_t size)
+{
+	if (size < EDID_LENGTH)
+		return -ENOSPC;
+	iboot_test_build_valid_edid(buf, 0x32);
+	if (d->probe_dp)
+		d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	if (d->probe_dsc) {
+		d->dsc[0] = DP_DSC_DECOMPRESSION_IS_SUPPORTED;
+		d->fec = DP_FEC_CAPABLE;
+	}
+	return d->phy_priv ? EDID_LENGTH - 1 : EDID_LENGTH;
+}
+
+static void iboot_test_edid_caps(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-edid-dsc")->ib;
+	const struct t8152_phy_ops phy = { .read_edid = iboot_test_probe_edid };
+	struct t8152_display *d = &ib->disp;
+
+	d->phy = &phy;
+	d->usbc = true;
+	ib->dp_hdr = true;
+	dcp_iboot_update_edid(ib);
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->fec, DP_FEC_CAPABLE);
+	KUNIT_EXPECT_TRUE(test, drm_dp_sink_supports_dsc(d->dsc));
+	KUNIT_EXPECT_FALSE(test, d->probe_dp);
+	KUNIT_EXPECT_FALSE(test, d->probe_dsc);
+
+	d->phy = &iboot_test_phy_ops;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	d->phy = &phy;
+	ib->dp_hdr = false;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, d->dpcd[DP_DPCD_REV], DP_DPCD_REV_14);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	KUNIT_EXPECT_FALSE(test, drm_dp_sink_supports_dsc(d->dsc));
+	ib->powered = true;
+	ib->dp_hdr = true;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, d->dpcd[DP_DPCD_REV], 0);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	ib->powered = false;
+	d->on_hdmi = true;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, d->dpcd[DP_DPCD_REV], 0);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+
+	d->on_hdmi = false;
+	d->phy_priv = d;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_NULL(test, ib->edid);
+	KUNIT_EXPECT_EQ(test, d->dpcd[DP_DPCD_REV], 0);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	KUNIT_EXPECT_FALSE(test, drm_dp_sink_supports_dsc(d->dsc));
+}
+
+static void iboot_test_dsc_profiles(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-dsc-rate")->ib;
+	struct t8152_display *d = &ib->disp;
+	struct t8152_phy_ops phy = { .max_link_rate = DP_LINK_BW_5_4 };
+
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 0U);
+	d->phy = &phy;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	d->port[0].link_rate = DP_LINK_BW_8_1;
+	d->port[0].lanes = 4;
+	d->hbr3 = T8152_HBR3_READY;
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 224U);
+	d->hbr3 = T8152_HBR3_SET;
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 256U);
+	d->dpcd[DP_MAX_DOWNSPREAD] = 0;
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 224U);
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	d->hbr3 = T8152_HBR3_FAILED;
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 224U);
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_2_7;
+	KUNIT_EXPECT_EQ(test, iboot_dsc_bpp_x16(iboot_dp_rate(d)), 0U);
+}
+
+static void iboot_test_dsc_budget(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-dsc")->ib;
+	struct t8152_display *d = &ib->disp;
+	struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct drm_display_mode mode = { .hdisplay = 3840, .clock = 1188000 };
+	u32 lanes = 4;
+
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	d->dpcd[DP_MAX_DOWNSPREAD] = DP_TPS4_SUPPORTED;
+	d->fec = DP_FEC_CAPABLE;
+	d->dsc[0] = DP_DSC_DECOMPRESSION_IS_SUPPORTED;
+	d->dsc[DP_DSC_REV - DP_DSC_SUPPORT] = 0x21;
+	d->dsc[DP_DSC_SLICE_CAP_1 - DP_DSC_SUPPORT] = DP_DSC_4_PER_DP_DSC_SINK;
+	d->dsc[DP_DSC_LINE_BUF_BIT_DEPTH - DP_DSC_SUPPORT] = DP_DSC_LINE_BUF_BIT_DEPTH_10;
+	d->dsc[DP_DSC_DEC_COLOR_FORMAT_CAP - DP_DSC_SUPPORT] = DP_DSC_RGB;
+	d->dsc[DP_DSC_DEC_COLOR_DEPTH_CAP - DP_DSC_SUPPORT] = DP_DSC_10_BPC;
+	d->dsc[DP_DSC_PEAK_THROUGHPUT - DP_DSC_SUPPORT] = DP_DSC_THROUGHPUT_MODE_0_340;
+	d->dsc[DP_DSC_MAX_SLICE_WIDTH - DP_DSC_SUPPORT] = 3;
+	d->dsc[DP_DSC_BITS_PER_PIXEL_INC - DP_DSC_SUPPORT] = DP_DSC_BITS_PER_PIXEL_1_1;
+
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->dsc[DP_DSC_SLICE_CAP_1 - DP_DSC_SUPPORT] = DP_DSC_8_PER_DP_DSC_SINK;
+	KUNIT_ASSERT_TRUE(test, iboot_dsc_fits(d, &mode));
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_sink_fits(d, &mode, 0, 224));
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_sink_fits(d, &mode, 8, 223));
+	KUNIT_EXPECT_EQ(test, iboot_dp_stream_check(d, &mode, 240, 8, iboot_dp_rate(d)), -ENOSPC);
+	phy.max_link_rate = DP_LINK_BW_8_1;
+	KUNIT_EXPECT_EQ(test, iboot_dp_stream_check(d, &mode, 240, 8, iboot_dp_rate(d)), 0);
+	KUNIT_EXPECT_TRUE(test, iboot_dsc_fits(d, &mode));
+	lanes = 2;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	lanes = 4;
+	mode.clock = 1400000;
+	d->dsc[DP_DSC_PEAK_THROUGHPUT - DP_DSC_SUPPORT] = DP_DSC_THROUGHPUT_MODE_0_170;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	mode.clock = 1188000;
+	KUNIT_ASSERT_TRUE(test, iboot_dsc_fits(d, &mode));
+	d->dsc[DP_DSC_MAX_SLICE_WIDTH - DP_DSC_SUPPORT] = 1;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->dsc[DP_DSC_MAX_SLICE_WIDTH - DP_DSC_SUPPORT] = 3;
+	d->dsc[DP_DSC_LINE_BUF_BIT_DEPTH - DP_DSC_SUPPORT] = DP_DSC_LINE_BUF_BIT_DEPTH_9;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->dsc[DP_DSC_LINE_BUF_BIT_DEPTH - DP_DSC_SUPPORT] = DP_DSC_LINE_BUF_BIT_DEPTH_10;
+	d->dsc[DP_DSC_REV - DP_DSC_SUPPORT] = 0;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->dsc[DP_DSC_REV - DP_DSC_SUPPORT] = 0x21;
+	d->dpcd[DP_DOWNSTREAMPORT_PRESENT] = DP_DWN_STRM_PORT_PRESENT;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->dpcd[DP_DOWNSTREAMPORT_PRESENT] = 0;
+	d->fec = 0;
+	KUNIT_EXPECT_FALSE(test, iboot_dsc_fits(d, &mode));
+	d->fec = DP_FEC_CAPABLE;
+	dcp_iboot_update_edid(ib);
+	KUNIT_EXPECT_EQ(test, d->fec, 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(d->dsc, 0, sizeof(d->dsc)));
+}
+
+/* DSC 1.2 receiver, RGB, 10 bpc, up to eight slices. */
+static const u8 iboot_test_dsc_caps[DP_DSC_RECEIVER_CAP_SIZE] = {
+	0x01, 0x21, 0x00, 0x76, 0x2b, 0x01, 0x01, 0x00,
+	0x00, 0x07, 0x0e, 0x01, 0x08, 0x00, 0x00, 0x04,
+};
+
 static const struct drm_framebuffer_funcs iboot_test_fb_funcs = {
 	.destroy = drm_framebuffer_cleanup,
 };
@@ -2894,7 +3163,96 @@ static void iboot_test_hdr_atomic(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
 	ib->dcp->hdr.service = NULL;
 	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	ib->dcp->hdr.service = service;
 	drm_mode_destroy(&ib->drm, mode);
+
+	mode = drm_display_mode_from_cea_vic(&ib->drm, 118);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	memcpy(d->dsc, iboot_test_dsc_caps, sizeof(d->dsc));
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	d->fec = DP_FEC_CAPABLE;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, sdr, NULL), 0);
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	set_bit(118, ib->connector.display_info.hdmi.y420_vdb_modes);
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	clear_bit(118, ib->connector.display_info.hdmi.y420_vdb_modes);
+	t8152_block_hbr3(d, "test fallback");
+	KUNIT_EXPECT_EQ(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	lanes = 2;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	lanes = 4;
+	ib->dcp->hdr.service = NULL;
+	KUNIT_EXPECT_LT(test, iboot_test_atomic(ib, mode, deep, &hdr), 0);
+	drm_mode_destroy(&ib->drm, mode);
+}
+
+static void iboot_test_dsc_mode(struct kunit *test)
+{
+	struct dcp_iboot *ib = iboot_test_alloc_ctx(test, "iboot-dsc-mode")->ib;
+	struct drm_display_info *info = &ib->connector.display_info;
+	struct hdr_static_metadata *hdr = &info->hdr_sink_metadata.hdmi_type1;
+	struct t8152_display *d = &ib->disp;
+	const struct t8152_phy_ops phy = {
+		.max_link_rate = DP_LINK_BW_5_4,
+		.max_lane_count = iboot_test_route_lanes,
+	};
+	struct iboot_timing_mode t = {
+		.valid = cpu_to_le32(1), .width = cpu_to_le32(3840),
+		.height = cpu_to_le32(2160), .fps = cpu_to_le32(120 << 16),
+	};
+	struct iboot_color_mode color = {
+		.valid = cpu_to_le32(1), .colorimetry = cpu_to_le32(3),
+		.eotf = cpu_to_le32(2), .encoding = cpu_to_le32(1), .bpp = cpu_to_le32(40),
+	};
+	struct drm_display_mode mode = {
+		.hdisplay = 3840, .vdisplay = 2160, .clock = 1188000,
+		.hsync_start = 4016, .hsync_end = 4104, .htotal = 4400,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
+	};
+	u8 edid[EDID_LENGTH];
+	u32 lanes = 4;
+
+	ib->scan[0].size = 3840 * 2160 * 4;
+	ib->tmodes = &t;
+	ib->nr_tmodes = 1;
+	ib->cmodes = &color;
+	ib->nr_cmodes = 1;
+	d->phy = &phy;
+	d->phy_priv = &lanes;
+	d->usbc = true;
+	d->dpcd[DP_DPCD_REV] = DP_DPCD_REV_14;
+	d->dpcd[DP_MAX_LINK_RATE] = DP_LINK_BW_8_1;
+	d->dpcd[DP_MAX_LANE_COUNT] = 4;
+	memcpy(d->dsc, iboot_test_dsc_caps, sizeof(d->dsc));
+	d->fec = DP_FEC_CAPABLE;
+	hdr->eotf = BIT(HDMI_EOTF_SMPTE_ST2084);
+	hdr->metadata_type = BIT(HDMI_STATIC_METADATA_TYPE1);
+	info->bpc = 10;
+	info->color_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444);
+	iboot_test_build_valid_edid(edid, 0x32);
+	ib->edid = drm_edid_alloc(edid, sizeof(edid));
+	KUNIT_ASSERT_NOT_NULL(test, ib->edid);
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	ib->dp_hdr = true;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	ib->dcp->hdr.service = kunit_kzalloc(test, sizeof(*ib->dcp->hdr.service), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ib->dcp->hdr.service);
+	KUNIT_ASSERT_PTR_EQ(test, iboot_find_mode(ib, &mode), &t);
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_link(ib, &mode, &t));
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+	mode.hsync_start--;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	mode.hsync_start++;
+	d->on_hdmi = true;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	d->on_hdmi = false;
+	color.valid = 0;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
+	color.valid = cpu_to_le32(1);
+	ib->scan[0].size--;
+	KUNIT_EXPECT_NULL(test, iboot_find_mode(ib, &mode));
 }
 
 static void iboot_test_hdr_link(struct kunit *test)
@@ -3902,6 +4260,10 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_bounded_probe),
+	KUNIT_CASE(iboot_test_edid_caps),
+	KUNIT_CASE(iboot_test_dsc_profiles),
+	KUNIT_CASE(iboot_test_dsc_budget),
+	KUNIT_CASE(iboot_test_dsc_mode),
 	KUNIT_CASE(iboot_test_hdr_atomic),
 	KUNIT_CASE(iboot_test_hdr_request),
 	KUNIT_CASE(iboot_test_hdr_transport),

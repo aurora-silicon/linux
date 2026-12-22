@@ -155,10 +155,25 @@ int t8152_aux_read_receiver(struct t8152_aux *aux, u8 *caps)
 /* The route already belongs to the AP for DDC. Never borrow it for a poll. */
 static void aux_read_dp_caps(struct t8152_display *disp, struct t8152_aux *aux)
 {
-	u8 caps[DP_RECEIVER_CAP_SIZE];
+	u8 caps[DP_RECEIVER_CAP_SIZE], dsc[DP_DSC_RECEIVER_CAP_SIZE], fec;
+	int ret;
 
-	if (!t8152_aux_read_receiver(aux, caps))
-		memcpy(disp->dpcd, caps, sizeof(caps));
+	if (t8152_aux_read_receiver(aux, caps))
+		return;
+	memcpy(disp->dpcd, caps, sizeof(caps));
+	if (!disp->probe_dsc || caps[DP_DPCD_REV] < DP_DPCD_REV_14 ||
+	    (caps[DP_DOWNSTREAMPORT_PRESENT] & DP_DWN_STRM_PORT_PRESENT))
+		return;
+
+	/* Publish the pair only after both complete reads on this connection. */
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DSC_SUPPORT, dsc, sizeof(dsc), false);
+	if (ret != sizeof(dsc) || !(dsc[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED))
+		return;
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_FEC_CAPABILITY, &fec, 1, false);
+	if (ret != 1)
+		return;
+	memcpy(disp->dsc, dsc, sizeof(dsc));
+	disp->fec = fec;
 }
 
 /* DDC over I2C-over-AUX: offset 0, then 16-byte reads up to @size. */
