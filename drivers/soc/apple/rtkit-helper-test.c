@@ -92,6 +92,27 @@ static void rtkh_stub_free_retaining(struct apple_rtkit *rtk)
 	ctx->free_calls++;
 }
 
+static void rtkh_stub_hold_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
+static void rtkh_stub_flush_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
+static void rtkh_stub_resume_rx(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+}
+
 static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
 {
 	struct kunit *test = kunit_get_current_test();
@@ -175,6 +196,12 @@ static int rtkh_test_init(struct kunit *test)
 				   rtkh_stub_init_adopted);
 	kunit_activate_static_stub(test, apple_rtkit_helper_free_retaining,
 				   rtkh_stub_free_retaining);
+	kunit_activate_static_stub(test, apple_rtkit_helper_hold_rx,
+				   rtkh_stub_hold_rx);
+	kunit_activate_static_stub(test, apple_rtkit_helper_flush_rx,
+				   rtkh_stub_flush_rx);
+	kunit_activate_static_stub(test, apple_rtkit_helper_resume_rx,
+				   rtkh_stub_resume_rx);
 	return 0;
 }
 
