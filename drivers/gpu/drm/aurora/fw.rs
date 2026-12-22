@@ -9260,7 +9260,8 @@ impl Firmware {
             return;
         }
         let now_ns = crate::fence::now_ns();
-        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+        // A long job must not look idle only because nothing was submitted since.
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) || self.any_work_in_flight() {
             self.m5_thermal_last_activity_ns.store(now_ns, Ordering::Relaxed);
         }
         let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
@@ -9293,8 +9294,8 @@ impl Firmware {
         let clpc = self.clpc_ctx.lock().clone();
         let (cap_mw, profile) = if let Some(ref clpc) = clpc {
             shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
-            let cap = if idle { 0 } else { shim::clpc_power_cap(clpc.raw()) };
-            (cap, M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw())))
+            let profile = M5PowerProfile::from_raw(shim::clpc_profile(clpc.raw()));
+            (shim::clpc_power_cap(clpc.raw()), profile)
         } else {
             (0, M5PowerProfile::Balanced)
         };

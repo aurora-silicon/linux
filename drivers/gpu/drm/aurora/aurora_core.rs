@@ -17430,6 +17430,8 @@ mod tests {
             step(max, 25_000, LowPower, false, 6) => Some(25_000),
             step(25_000, 0, Balanced, false, 7) => Some(max),
             step(max, 0, Balanced, false, 8) => None,
+            step(max, 7_875, LowPower, false, 9) => Some(7_750),
+            step(7_750, 2_250, LowPower, false, 10) => Some(2_250),
         );
     }
 
