@@ -84,6 +84,7 @@ int main(void)
 {
 	char suite[128], run[256], num[32], line[512];
 	int fd, max, n, fired = 0, dry = 0;
+	long bad = 1 << 7 | 1 << 9;
 	FILE *f;
 
 	mkdir("/proc", 0755);
@@ -119,8 +120,13 @@ int main(void)
 	printf("B4 BEGIN %s\n", suite);
 	if (put(run, "1"))
 		bye("no-run-file");
-	if (get("/proc/sys/kernel/tainted") & (1 << 7 | 1 << 9))
-		bye("baseline-tainted");
+	/* A suite that warns by itself: only a crash stops it early then. */
+	if (get("/proc/sys/kernel/tainted") & 1 << 7)
+		bye("baseline-crashed");
+	if (get("/proc/sys/kernel/tainted") & 1 << 9) {
+		printf("B4 BASELINE warns\n");
+		bad = 1 << 7;
+	}
 	put("/sys/kernel/debug/kmemleak", "clear");
 
 	for (n = 1; n <= max; n++) {
@@ -138,7 +144,7 @@ int main(void)
 			break;
 		}
 		printf("B4 DONE n=%d fired=%d\n", n, fired);
-		if (get("/proc/sys/kernel/tainted") & (1 << 7 | 1 << 9))
+		if (get("/proc/sys/kernel/tainted") & bad)
 			bye("tainted");
 	}
 	sleep(6);
