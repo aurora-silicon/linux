@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
+            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G15+)",
         },
         hang_timeout_ms: u32 {
             default: 5000,
@@ -516,6 +516,10 @@ mod tests {
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
             g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
+        /* Soft faults are the default from G15 on, on every firmware tier. */
+        for spec in chip::CHIPS.iter() {
+            eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => spec.gpu_gen >= 15);
+        }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
