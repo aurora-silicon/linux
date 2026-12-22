@@ -166,7 +166,7 @@ enum drm_aurora_cap_flags {
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
  *
- * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G15/G16 render packets accept ZLS_CTRL
  * bit 0 for single-sample depth loads and/or stores with no colour or stencil
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
  * colour output; userspace must exclude logical colour attachments and shader

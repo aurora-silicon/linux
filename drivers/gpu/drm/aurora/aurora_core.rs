@@ -11958,7 +11958,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Classic G15S, G15C, G15D and G16G advertise and admit depth-only ZLS control bit 0. */
+        /* Every Classic G15 and G16 advertises and admits depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -11968,7 +11968,7 @@ mod tests {
                 )
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
-        let supported = [0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
+        let supported = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
         for spec in &chip::CHIPS {
             let want = supported.contains(&spec.chip_id);
             eqs!(
@@ -11978,6 +11978,7 @@ mod tests {
         }
         let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
         let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+        let g15g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8122)));
         let depth_only = uapi::drm_aurora_pkt_render {
             width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 0,
             utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
@@ -11999,7 +12000,7 @@ mod tests {
                 &g15s
             ).err() => Some(EINVAL)
         );
-        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
+        /* Every depth-only precondition violation is refused with EINVAL on G15G and G16G. */
         let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
             &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
             &|r| r.stencil_base = 0x10_3000_0000, &|r| r.zls_ctrl = 1,
@@ -12008,7 +12009,8 @@ mod tests {
         for edit in bad {
             let mut pkt = depth_only;
             edit(&mut pkt);
-            eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
+            eqs!(decode(&pkt, &g15g).err() => Some(EINVAL),
+                decode(&pkt, &g16g).err() => Some(EINVAL));
         }
     }
 
