@@ -26,6 +26,9 @@ MUTATIONS = {
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # An enclave that no longer answers is told to sleep all the same.
     "enclave-silent-ignored": ("sep_pm_deep_vetoed", "sep_pm_silent()", "false"),
+    # A failed M1 PMP recovery is known before tasks freeze.
+    "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
+    "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -39,6 +42,7 @@ root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
 sleep_t6040 = (root / "drivers/soc/apple/sleep-t6040.h").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
+pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
 
@@ -68,6 +72,10 @@ functions |= {
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
+for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
+    functions[name] = function(pmp, name)
+
+assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
