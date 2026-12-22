@@ -1180,6 +1180,7 @@ static void dcp_peer_shared_busy_mode_test(struct kunit *test)
 	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
 
 	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
