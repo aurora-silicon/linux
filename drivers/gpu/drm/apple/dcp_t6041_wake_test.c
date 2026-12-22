@@ -1275,11 +1275,52 @@ static void dcp_t6041_stop_dev_crashed_and_unstarted(struct kunit *test)
 	t6041_ext_idle_hdmi_rail = saved_hdmi_rail;
 }
 
+static void dcp_t6041_power_status_format_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	char buf[192];
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Main pipe without DP2HDMI GPIO. */
+	dcp->main_display = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_ON;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp_t6041_power_status_format(buf, sizeof(buf), "402e00000.dcp", dcp, -ENODEV);
+	KUNIT_EXPECT_STREQ(test, buf,
+			   "402e00000.dcp role=main idx=0 ext_idle=0 state=on power=on err=0 unsupported=0 domains_off=0 phy_off=0 dp2hdmi_pwren=none\n");
+
+	/* External HDMI pipe powered off in ext-idle with DP2HDMI rail off. */
+	dcp->main_display = false;
+	dcp->index = 1;
+	dcp->t6041_ext_idle = true;
+	dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_domains_off = true;
+	dcp->fixed_phy_off = true;
+	dcp->dp2hdmi_pwren = (void *)dcp;
+	dcp_t6041_power_status_format(buf, sizeof(buf), "408e00000.dcpext", dcp, 0);
+	KUNIT_EXPECT_STREQ(test, buf,
+			   "408e00000.dcpext role=ext idx=1 ext_idle=1 state=off power=off err=0 unsupported=0 domains_off=1 phy_off=1 dp2hdmi_pwren=0\n");
+
+	/* External pipe failed/unsupported with DP2HDMI rail still enabled. */
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	dcp->ext_idle_err = -ETIMEDOUT;
+	dcp->ext_idle_unsupported = true;
+	dcp->ext_idle_domains_off = false;
+	dcp->fixed_phy_off = false;
+	dcp_t6041_power_status_format(buf, sizeof(buf), "408e00000.dcpext", dcp, 1);
+	KUNIT_EXPECT_STREQ(test, buf,
+			   "408e00000.dcpext role=ext idx=1 ext_idle=1 state=failed power=on err=-110 unsupported=1 domains_off=0 phy_off=0 dp2hdmi_pwren=1\n");
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
 	KUNIT_CASE(dcp_t6041_ext_idle_host_stop),
 	KUNIT_CASE(dcp_t6041_stop_dev_crashed_and_unstarted),
+	KUNIT_CASE(dcp_t6041_power_status_format_test),
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_26_6_pair_stop_order),
