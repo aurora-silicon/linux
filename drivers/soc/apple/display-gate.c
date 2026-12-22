@@ -4494,6 +4494,8 @@ static void __init gate_t8132_run(void)
 
 static void __init apple_display_gate_soc(void)
 {
+	struct device_node *dcp;
+	bool native;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(gate_socs) && !gate_soc; i++)
@@ -4502,15 +4504,12 @@ static void __init apple_display_gate_soc(void)
 	if (!gate_soc)
 		return;
 
-	/* The exact 25G83 tree (J613; J615 experimental) has its own firmware and PMP admission gate. */
-	if (of_machine_is_compatible("apple,j613") || of_machine_is_compatible("apple,j615")) {
-		struct device_node *dcp = of_find_node_by_path("/soc/dcp@28ec00000");
-		bool native = dcp && of_property_present(dcp, "apple,j613-25g83-profile");
-
-		of_node_put(dcp);
-		if (native)
-			return;
-	}
+	/* The T8122 25G83 profile has its own firmware and PMP admission gate. */
+	dcp = of_find_node_by_path("/soc/dcp@28ec00000");
+	native = of_property_present(dcp, "apple,j613-25g83-profile");
+	of_node_put(dcp);
+	if (native)
+		return;
 
 	if (gate_soc->run)
 		gate_soc->run();
