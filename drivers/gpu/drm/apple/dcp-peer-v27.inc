@@ -139,6 +139,9 @@ static void dcp_peer_mode_failed_v27(struct apple_dcp *dcp, bool pair)
 	scoped_guard(mutex, &dcp_peer_lock) {
 		if (dcp->crashed || dcp->peer_unbinding)
 			return;
+		/* One engine's mode that fails time and again waits for that work. */
+		if (!pair && READ_ONCE(dcp->hotplug_retrain_stopped))
+			return;
 		/* No pair to try: a second display has the peer, or it was given up. */
 		retry = !pair || !(dcp->peer_recalled || dcp->pair_failed);
 		if (pair && retry) {
@@ -181,10 +184,15 @@ void dcp_peer_mode_lost_v27(struct apple_dcp *dcp)
 	    dcp->hw.v27_peer_role != DCP_PEER_SHARED)
 		return;
 	scoped_guard(mutex, &dcp_peer_lock) {
-		if (dcp->crashed || dcp->peer_unbinding ||
-		    dcp->peer_lost_modes >= DCP_PEER_LOST_MODES)
+		if (dcp->crashed || dcp->peer_unbinding)
+			return;
+		if (dcp->peer_lost_modes >= DCP_PEER_LOST_MODES &&
+		    time_after(jiffies, dcp->peer_lost_at + msecs_to_jiffies(DCP_PEER_FAILED_MS)))
+			dcp->peer_lost_modes = 0;
+		if (dcp->peer_lost_modes >= DCP_PEER_LOST_MODES)
 			return;
 		dcp->peer_lost_modes++;
+		dcp->peer_lost_at = jiffies;
 		dcp->peer_dark = true;
 		con = READ_ONCE(dcp->connector);
 	}
@@ -693,7 +701,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 	}
 	dcp->peer_granted = false;
-	dcp->pair_retried = false;
+	/* Not pair_retried: a sink may reconnect after each failed try. */
 	if (dcp->peer_failures >= DCP_PEER_FAILURES &&
 	    time_after(jiffies, dcp->peer_failed_at + msecs_to_jiffies(DCP_PEER_FAILED_MS)))
 		dcp->peer_failures = 0;
@@ -817,7 +825,6 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 */
 	dcp->peer_release_pending = false;
 	dcp->peer_granted = true;
-	dcp->peer_lost_modes = 0;
 	r->primary_id = cpu_to_le32(dcp->index);
 	r->peer_id = cpu_to_le32(peer->index);
 	r->extra_pipes = extra;

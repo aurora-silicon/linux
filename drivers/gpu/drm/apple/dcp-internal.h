@@ -1014,7 +1014,7 @@ struct apple_dcp {
 	bool peer_dark;
 	u8 peer_failures;
 	u8 peer_lost_modes;
-	unsigned long peer_failed_at;
+	unsigned long peer_failed_at, peer_lost_at;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */
