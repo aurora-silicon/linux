@@ -3402,34 +3402,13 @@ MODULE_PARM_DESC(dry_regs, "T8142: print the core register readouts at each dry 
  * writes note 0x6a (one flag byte per sample: bit 0 commit word nonzero, 1/2 complex E/P asked
  * on, 3/4 E/P busy, 5 the boot core's WFI came back, 6 an armed wake source pending, 7 the boot
  * core reached its WFI), then takes its own last WFI, so the sleep can still complete. It answers
- * what the post-commit probe can't: does complex P power down once the boot core is in its WFI.
+ * whether complex P powers down once the boot core is in its WFI.
  * 0: off (default).
  */
 static unsigned int sleep_observer_ms;
 module_param_named(observer_ms, sleep_observer_ms, uint, 0644);
 MODULE_PARM_DESC(observer_ms, "T8142 DIAGNOSTIC: E core 0 watches complex P for this many ms after the boot core's last WFI (note 0x6a), then sleeps (0 = off)");
 static u32 t8142_obs_boot_wfi, t8142_obs_wfi_back;
-
-/*
- * T8142 DIAGNOSTIC (b43's post_commit_note, back on the current tree, 2026-11-16): after the
- * commit and the other cores' release, the boot core spins this many ms instead of taking its
- * WFI, writes note 0x66 (what the engine left: the commit word, both complexes, a pending armed
- * wake, the perf states, the PMC voters), then takes its WFI, so the sleep can still go down.
- * The one J815 run that slept and ran the engine's wake program (b43 run 32535966) was such a
- * probe. 0: off (default). The SPMI writes come after the S2R timer, as macOS's own do.
- */
-static unsigned int sleep_post_commit_ms;
-module_param_named(post_commit_ms, sleep_post_commit_ms, uint, 0644);
-MODULE_PARM_DESC(post_commit_ms, "T8142 DIAGNOSTIC: the boot core notes the engine's state this many ms after the commit, then takes its WFI (0 = off)");
-/*
- * With post_commit_ms: after note 0x66, every core's EDPRSR through its external debug window
- * (bit 0 PU = the core is powered, bit 1 SPD = it powered down since the last read), note 0x67.
- * A read that hangs leaves 0x66 in the PMU. 0 skips it.
- */
-/* Off by default: in boot 475520fe it read PU 0 for every core, the running boot core too. */
-static bool sleep_post_commit_ed;
-module_param_named(post_commit_ed, sleep_post_commit_ed, bool, 0644);
-MODULE_PARM_DESC(post_commit_ed, "T8142 DIAGNOSTIC: with post_commit_ms, also note each core's EDPRSR power status (note 0x67)");
 
 /*
  * T8142: words the T8132-derived lists lower but macOS 27.2 leaves on at the commit (J813 trace
@@ -7337,7 +7316,6 @@ static void apple_sleep_wait_still_on(struct apple_sleep *s)
 static bool sleep_v27_selected_for(struct apple_sleep *s);
 static void t8142_last_mile(struct apple_sleep *s);
 static void t8152_last_mile(struct apple_sleep *s);
-static void t8142_post_commit_probe(struct apple_sleep *s, unsigned int ms);
 
 static int apple_sleep_commit(unsigned long unused)
 {
@@ -7409,8 +7387,6 @@ static int apple_sleep_commit(unsigned long unused)
 	}
 	if (s->soc->boot_wfi_delay_ms)
 		mdelay(s->soc->boot_wfi_delay_ms);
-	if (s->soc->ops->last_mile == t8142_last_mile && READ_ONCE(sleep_post_commit_ms))
-		t8142_post_commit_probe(s, READ_ONCE(sleep_post_commit_ms));
 	sleep_boot_wfi(s);
 }
 
@@ -12239,95 +12215,6 @@ static void t8142_last_mile(struct apple_sleep *s)
 		       s->cllt + soc->cllt[i].offset);
 
 	sleep_ps_save(s);
-}
-
-/*
- * Note 0x67 (replaces 0x66 once every read came back): +2 E cores' PU bits [5:0], bit 6 complex
- * E busy, bit 7 complex P busy; +3 P cores' PU bits [3:0], bit 4 commit word nonzero, bit 5 an
- * armed wake pending, bit 6 E asked on, bit 7 P asked on; +4 E cores' SPD bits [5:0], bit 6 any
- * P core's SPD, bit 7 a window read all-ones (no answer). Unmapped windows read as PU 1.
- */
-static void t8142_post_commit_ed(u8 b2_0x66)
-{
-	u8 b2 = 0, b3 = 0, b4 = 0;
-	int k;
-
-	for (k = 0; k < T8142_ED_CORES; k++) {
-		u32 v;
-
-		if (k < 6) {
-			v = t8142_ed[0][k] ? readl_relaxed(t8142_ed[0][k] + T8142_ED_EDPRSR) : 1;
-			if (v == ~0U)
-				b4 |= BIT(7);
-			if (v & BIT(0))
-				b2 |= BIT(k);
-			if (v & BIT(1))
-				b4 |= BIT(k);
-		}
-		if (k < 4) {
-			v = t8142_ed[1][k] ? readl_relaxed(t8142_ed[1][k] + T8142_ED_EDPRSR) : 1;
-			if (v == ~0U)
-				b4 |= BIT(7);
-			if (v & BIT(0))
-				b3 |= BIT(k);
-			if (v & BIT(1))
-				b4 |= BIT(6);
-		}
-	}
-	b2 |= (b2_0x66 & BIT(3) ? BIT(6) : 0) | (b2_0x66 & BIT(4) ? BIT(7) : 0);
-	b3 |= (b2_0x66 & BIT(0) ? BIT(4) : 0) | (b2_0x66 & BIT(5) ? BIT(5) : 0) |
-	      (b2_0x66 & BIT(1) ? BIT(6) : 0) | (b2_0x66 & BIT(2) ? BIT(7) : 0);
-	sleep_note_at(apple_sleep, 2, b2);
-	sleep_note_at(apple_sleep, 3, b3);
-	sleep_note_at(apple_sleep, 4, b4);
-	sleep_note(apple_sleep, 0x67);
-}
-
-/*
- * apple_sleep.post_commit_ms: note 0x66, decoded by aurora-bootlog as b43's was.
- * +2: bit 0 commit word nonzero, 1/2 complex E/P asked on, 3/4 E/P busy, 5 an armed wake source
- *     pending. +3: SoC perf state [3:0], bit 4 DCS busy, bit 5 SoC busy. +4: DCS state [3:0],
- *     bits 4..7 PMC voters PMP/CLPC/GFX/AP nonzero.
- */
-static void t8142_post_commit_probe(struct apple_sleep *s, unsigned int ms)
-{
-	const struct apple_sleep_soc *soc = s->soc;
-	u32 e, p, soc_perf = 0, dcs = 0;
-	u8 b2 = 0, b3, b4;
-	int i;
-
-	mdelay(ms);
-	e = readl(s->cluster + soc->cluster_cpu[0]);
-	p = readl(s->cluster + soc->cluster_cpu[1]);
-	if (readl(s->commit))
-		b2 |= BIT(0);
-	if (e & CLUSTER_ON)
-		b2 |= BIT(1);
-	if (p & CLUSTER_ON)
-		b2 |= BIT(2);
-	if (e & T8142_CLUSTER_BUSY)
-		b2 |= BIT(3);
-	if (p & T8142_CLUSTER_BUSY)
-		b2 |= BIT(4);
-	for (i = 0; i < soc->wake_words; i++)
-		if (readl(s->wake + soc->wake_status + 4 * i) & s->wake_armed[i])
-			b2 |= BIT(5);
-	if (s->clk_perf)
-		soc_perf = readl(s->clk_perf + CLK_PERF_SOC);
-	if (s->dcs)
-		dcs = readl(s->dcs);
-	b3 = FIELD_GET(DCS_STATE, soc_perf) | (dcs & DCS_BUSY ? BIT(4) : 0) |
-	     (soc_perf & DCS_BUSY ? BIT(5) : 0);
-	b4 = FIELD_GET(DCS_STATE, dcs);
-	for (i = 0; s->pmc_voters && i < 4; i++)
-		if (readl(s->pmc_voters + i * PMC_VOTER_STRIDE))
-			b4 |= BIT(4 + i);
-	sleep_note_at(s, 2, b2);
-	sleep_note_at(s, 3, b3);
-	sleep_note_at(s, 4, b4);
-	sleep_note(s, 0x66);
-	if (READ_ONCE(sleep_post_commit_ed))
-		t8142_post_commit_ed(b2);
 }
 
 /*
