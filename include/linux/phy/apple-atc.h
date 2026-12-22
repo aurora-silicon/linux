@@ -60,6 +60,34 @@ void apple_atcphy_sleep_finish_async(struct phy *usb2_phy, bool kept);
 bool apple_atcphy_sleep_finish_done(struct phy *usb2_phy);
 void apple_atcphy_sleep_finish_flush(struct phy *usb2_phy);
 
+/*
+ * The other way to keep a host, for a Type-C port, whose PHY has no hibernation to take the
+ * controller through: the controller is held in reset over the sleep, as for a stopped host,
+ * while xHCI and the devices behind it stay registered. xHCI then starts over after the
+ * sleep and the USB core reset-resumes the devices. Process context only.
+ *
+ * CHECK: 0 if the port can sleep this way now, without anything touched. Asked before any
+ * device suspends, and again right before ENTER, when the port controller can no longer
+ * change the port.
+ * ENTER, once xHCI has suspended: what a stop of the host does to the PHY. The lanes go off
+ * and the controller into reset. An error refuses the sleep, and the host has to restart.
+ * RESULT, after the sleep and before anything touches the core: what a start of the host does
+ * to the PHY. APPLE_ATCPHY_SLEEP_RESET once after each ENTER, with the controller out of reset
+ * on the dummy PIPE, USB2 on and the lanes in the mode the Type-C mux asks for. 0 if there was
+ * no ENTER, or its result was taken already. -ENODEV: the controller is still in reset, so its
+ * registers must not be touched; a later call tries again. Any other error: it is out of
+ * reset, but the PHY is not set up for it.
+ */
+enum apple_atcphy_usb_sleep {
+	APPLE_ATCPHY_USB_SLEEP_CHECK,
+	APPLE_ATCPHY_USB_SLEEP_ENTER,
+	APPLE_ATCPHY_USB_SLEEP_RESULT,
+};
+
+int apple_atcphy_usb_sleep(struct phy *usb2_phy, enum apple_atcphy_usb_sleep step);
+/* Whether CHECK would return 0 now. Takes nothing on, and leaves the last RESULT as it is. */
+bool apple_atcphy_usb_can_sleep(struct phy *usb2_phy);
+
 /* ACIO owns this transaction; @phy is its shared USB3 lane PHY handle. */
 bool apple_atcphy_cio_sleep_supported(struct phy *phy);
 void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned);
@@ -104,6 +132,22 @@ static inline bool apple_atcphy_sleep_finish_done(struct phy *usb2_phy)
 
 static inline void apple_atcphy_sleep_finish_flush(struct phy *usb2_phy)
 {
+}
+
+enum apple_atcphy_usb_sleep {
+	APPLE_ATCPHY_USB_SLEEP_CHECK,
+	APPLE_ATCPHY_USB_SLEEP_ENTER,
+	APPLE_ATCPHY_USB_SLEEP_RESULT,
+};
+
+static inline int apple_atcphy_usb_sleep(struct phy *usb2_phy, enum apple_atcphy_usb_sleep step)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline bool apple_atcphy_usb_can_sleep(struct phy *usb2_phy)
+{
+	return false;
 }
 
 static inline bool apple_atcphy_cio_sleep_supported(struct phy *phy)

@@ -503,6 +503,7 @@ int main(void)
 #define WARN_ON_ONCE(x) ((void)(x))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define EPROBE_DEFER 517
 #define scoped_guard(type, lock)
 #define USB_DR_MODE_HOST 1

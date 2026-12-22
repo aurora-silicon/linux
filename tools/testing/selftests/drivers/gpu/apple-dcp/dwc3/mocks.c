@@ -122,7 +122,7 @@ struct dwc3_apple {
 	struct phy *usb2_phy, *usb3_phy;
 	bool fixed_hub, core_active, core_exit_pending, reset_pending, shutting_down;
 	/* Stopped for a deep sleep, and the state to bring back. */
-	bool sleep_stopped, sleep_dead, sleep_t6050, ss_diag_only;
+	bool sleep_stopped, sleep_dead, sleep_t6050, sleep_atc, ss_diag_only;
 	enum dwc3_apple_state sleep_state;
 	/* Votes sleep DDR while the host is up; the fixtures leave it off. */
 	bool sleep_ddr;
@@ -163,6 +163,13 @@ static int __attribute__((unused)) dwc3_apple_t6050_sleep(struct dwc3_apple *a, 
 {
 	(void)a;
 	(void)step;
+	return 0;
+}
+/* Only for a core that a sleep left dead; no fixture has one. */
+static int __attribute__((unused)) dwc3_apple_restart_result(struct dwc3_apple *a)
+{
+	(void)a;
+	assert(0);
 	return 0;
 }
 static unsigned int polls, fail_poll, reset_calls, reset_writes, core_writes;

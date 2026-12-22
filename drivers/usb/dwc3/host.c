@@ -109,6 +109,17 @@ static int dwc3_xhci_plat_resume_quirk(struct usb_hcd *hcd)
 	return dwc->glue_ops->pre_host_resume(dwc);
 }
 
+static int dwc3_xhci_plat_reinit_quirk(struct usb_hcd *hcd)
+{
+	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
+
+	if (!dwc->glue_ops || !dwc->glue_ops->host_reinit)
+		return 0;
+
+	return dwc->glue_ops->host_reinit(dwc);
+}
+
 static int dwc3_xhci_plat_post_resume_quirk(struct usb_hcd *hcd)
 {
 	struct platform_device *pdev = to_platform_device(hcd->self.controller);
@@ -124,6 +135,7 @@ static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
 	.plat_start = dwc3_xhci_plat_start,
 	.init_quirk = dwc3_xhci_plat_init_quirk,
 	.resume_quirk = dwc3_xhci_plat_resume_quirk,
+	.reinit_quirk = dwc3_xhci_plat_reinit_quirk,
 	.post_resume_quirk = dwc3_xhci_plat_post_resume_quirk,
 };
 
