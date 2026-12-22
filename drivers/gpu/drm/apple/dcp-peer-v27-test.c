@@ -1037,6 +1037,94 @@ static void dcp_peer_shared_failed_mode_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 }
 
+static unsigned int dcp_peer_test_reports, dcp_peer_test_bad;
+
+static void dcp_peer_test_report(struct apple_connector *con, bool bad)
+{
+	dcp_peer_test_reports++;
+	dcp_peer_test_bad += bad;
+}
+
+static void dcp_peer_test_hotplug(struct work_struct *work) { }
+
+/* A refused pair must not leave a black screen: the desktop gets a slower mode. */
+static void dcp_peer_shared_refused_mode_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	kunit_activate_static_stub(test, dcp_peer_report_v27, dcp_peer_test_report);
+	INIT_WORK(&f->connector.hotplug_wq, dcp_peer_test_hotplug);
+	f->connector.connected = true;
+	dcp->connector = &f->connector;
+	f->drm.mode_config.num_crtc = 2;
+	f->merge = true;
+
+	for (unsigned int i = 1; i <= DCP_PEER_FAILURES; i++) {
+		dcp_peer_test_reports = dcp_peer_test_bad = 0;
+		KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+		dcp_peer_display_ids_v27(dcp, 11, 12);
+		dcp_peer_limit_update_v27(&f->drm);
+		/* The next allocation may try the pair again. */
+		KUNIT_ASSERT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 0U);
+
+		f->reject_insert = true;
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), -EIO);
+		f->reject_insert = false;
+		KUNIT_EXPECT_TRUE(test, flush_work(&f->connector.hotplug_wq) ||
+				  atomic_read(&f->connector.hotplug_reasons));
+		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_dropped_v27(dcp, 2300000));
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_dropped_v27(dcp, 1327000));
+		KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+		KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 1327000));
+		KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
+
+		/* Reported once with a bad link, not again and again. */
+		dcp_peer_limit_update_v27(&f->drm);
+		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 1U);
+		dcp_peer_limit_update_v27(&f->drm);
+		KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 1U);
+		/* The slower mode goes to this engine alone. */
+		KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 3, 2, 0, 1327000), -EOPNOTSUPP);
+		KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	}
+	/* Not tried without end. */
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2300000));
+	dcp->connector = NULL;
+}
+
+/* A second display took the peer after the check: dark too, but no failure. */
+static void dcp_peer_shared_late_recall_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = dcp_peer_shared_setup(f);
+
+	kunit_activate_static_stub(test, dcp_peer_report_v27, dcp_peer_test_report);
+	kunit_activate_static_stub(test, dcp_fabric_peer_returned, dcp_peer_test_returned);
+	dcp_peer_test_reports = dcp_peer_test_bad = 0;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_recall_v27(f->peer));
+	f->peer->active_typec_route = &f->peer->typec_routes[0];
+	dcp_peer_taken_v27(f->peer, true);
+	INIT_WORK(&f->connector.hotplug_wq, dcp_peer_test_hotplug);
+	f->connector.connected = true;
+	dcp->connector = &f->connector;
+	f->drm.mode_config.num_crtc = 2;
+	dcp_peer_limit_update_v27(&f->drm);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 0U);
+
+	KUNIT_EXPECT_NE(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2300000), 0);
+	dcp_peer_limit_update_v27(&f->drm);
+	KUNIT_EXPECT_EQ(test, dcp_peer_test_bad, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->pair_failed);
+	flush_work(&f->connector.hotplug_wq);
+	dcp->connector = NULL;
+}
+
 static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_dispatch_test),
 	KUNIT_CASE(dcp_peer_preparation_failure_test),
@@ -1059,6 +1147,8 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_shared_transition_recall_test),
 	KUNIT_CASE(dcp_peer_shared_stranded_test),
 	KUNIT_CASE(dcp_peer_shared_failed_mode_test),
+	KUNIT_CASE(dcp_peer_shared_refused_mode_test),
+	KUNIT_CASE(dcp_peer_shared_late_recall_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
 	KUNIT_CASE(dcp_peer_refusal_test),
 	KUNIT_CASE(dcp_peer_partial_stop_test),
