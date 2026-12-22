@@ -1,0 +1,46 @@
+name: B4 device tree comparison
+on:
+  push:
+    branches: ['b4-adversary/prs-b-dtb']
+permissions:
+  contents: read
+jobs:
+  dtb:
+    runs-on: do-aurora-x64-16x32
+    timeout-minutes: 30
+    steps:
+      - name: Compare every Apple DTB before and after each merge
+        shell: bash
+        run: |
+          set -u
+          command -v dtc >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q device-tree-compiler; }
+          dtc --version
+          git init -q src && cd src
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git sparse-checkout set --no-cone /arch/arm64/boot/dts/apple/ /include/dt-bindings/ /include/uapi/linux/
+          build() { # REV OUT
+            git fetch -q --depth=1 --filter=blob:none origin "$1" && git checkout -q --detach FETCH_HEAD || return 1
+            mkdir -p "$2"; export OUT=$2
+            ls arch/arm64/boot/dts/apple/*.dts | xargs -P 16 -I{} bash -c '
+              b=$(basename {} .dts)
+              gcc -E -nostdinc -Iinclude -Iarch/arm64/boot/dts/apple -undef -D__DTS__ -x assembler-with-cpp {} -o $OUT/$b.i 2>>$OUT/err &&
+              dtc -q -i arch/arm64/boot/dts/apple -I dts -O dtb -o $OUT/$b.dtb $OUT/$b.i 2>>$OUT/err || echo "FAILED $b"'
+            tail -3 "$2/err"; echo "$1: $(ls $2/*.dtb | wc -l) DTBs"
+          }
+          cmp_pair() { # PR BEFORE AFTER
+            echo "=== #$1"; build "$2" /tmp/$1/a; build "$3" /tmp/$1/b
+            same=0
+            for f in /tmp/$1/b/*.dtb; do n=$(basename $f)
+              if cmp -s $f /tmp/$1/a/$n; then same=$((same+1)); continue; fi
+              echo "--- differs: $n"
+              for s in a b; do dtc -q -s -I dtb -O dts -o /tmp/$1/$s/$n.txt /tmp/$1/$s/$n; done
+              diff -U0 /tmp/$1/a/$n.txt /tmp/$1/b/$n.txt | head -60
+            done
+            echo "=== #$1 identical: $same"
+          }
+          cmp_pair 7468 722ec8f72ccceb7566bab0ffc80452804382b698 00a751b85ef53b22387bfdffc1f38e335d9196b4
+          cmp_pair 7491 4b4d67f7e996e8edcfb35cabb5868daaae98773a f584bb31e466acbe250e297eba243b1191f162f0
+          cmp_pair 7489 f584bb31e466acbe250e297eba243b1191f162f0 8734dbf7edc3dc837355f5ddf32b0032486e796e
+          cmp_pair 7454 015437223b653513a44899273fd996dc41cc67fd a69fbe3d403432a992716b2dc8b2c10e485e40ed
