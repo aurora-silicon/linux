@@ -2224,6 +2224,33 @@ pub(crate) const fn classic_long_deadline_ms(ms: u32) -> u32 {
     if ms == 0 || ms >= LONG_DEADLINE_MS { ms } else { LONG_DEADLINE_MS }
 }
 
+/// Whether a Classic slot's oldest command already got a fresh deadline after the work ahead of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClassicWait {
+    published: u64,
+    restarted: bool,
+}
+
+/// When the deadline of a Classic slot's oldest command starts. `since` is the slot's own last
+/// progress, `behind` says an older command of the same address space still runs in another slot,
+/// and `peer_retired_at` is when such a slot last retired one.
+///
+/// The firmware holds a command at a barrier until the older ones ahead of it end, and a held
+/// command moves no stamp. The slot it waits for has a deadline of its own. Once nothing older is
+/// left, the command gets one full deadline from the last retirement.
+pub(crate) fn classic_wait_since(
+    wait: &mut ClassicWait, published: u64, since: u64, now: u64, behind: bool,
+    peer_retired_at: u64,
+) -> u64 {
+    if wait.published != published { *wait = ClassicWait { published, restarted: false }; }
+    if behind { return since.max(now); }
+    if !wait.restarted && peer_retired_at > since {
+        wait.restarted = true;
+        return peer_retired_at;
+    }
+    since
+}
+
 #[derive(Clone)]
 pub(crate) enum MeshAdmission {
     Admitted,
@@ -4812,6 +4839,7 @@ struct SlotEntry {
     watch: Option<ProgressWatch>,
     tiling_seen: u32,
     head: HeadWatch,
+    classic_wait: ClassicWait,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -13355,6 +13383,7 @@ impl Firmware {
             slots[ev as usize] = Some(SlotEntry {
                 slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
                 asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
+                classic_wait: ClassicWait::default(),
             });
             if active {
                 self.active_slots.set(ev);
@@ -13437,6 +13466,25 @@ impl Firmware {
         }
     }
 
+    /// For the oldest command of slot `i`: whether an older one of its address space is still in
+    /// flight in another watched slot, and when any of those slots last retired one.
+    fn classic_same_vm_facts(
+        slots: &[Option<SlotEntry>; MAX_QIDS as usize], i: usize,
+    ) -> (bool, u64) {
+        let Some(e) = slots[i].as_ref() else { return (false, 0); };
+        let Some(own) = e.slot.head_published() else { return (false, 0); };
+        let mut behind = false;
+        let mut retired_at = 0;
+        for (j, o) in slots.iter().enumerate() {
+            let Some(o) = o.as_ref().filter(|o| {
+                j != i && o.asid == e.asid && o.watch.as_ref().is_some_and(|w| w.sksm.is_none())
+            }) else { continue; };
+            behind |= o.slot.head_published().is_some_and(|p| p < own);
+            retired_at = retired_at.max(o.slot.newest_retired().1);
+        }
+        (behind, retired_at)
+    }
+
     fn check_progress(&self) {
         if !self.is_healthy() { return; }
         if self.spec.is_tier3() {
@@ -13480,6 +13528,7 @@ impl Firmware {
                     }
                     continue;
                 }
+                let (behind, peer_retired_at) = Self::classic_same_vm_facts(&slots, i);
                 let Some(e) = slots[i].as_mut() else { continue; };
                 let Some(mut w) = e.watch.clone() else { continue; };
                 if w.tiling_stamp_cpu != 0 {
@@ -13490,7 +13539,12 @@ impl Firmware {
                         e.slot.note_progress(now);
                     }
                 }
-                let Some(since) = e.slot.progress_since() else { continue; };
+                let Some(own_since) = e.slot.progress_since() else { continue; };
+                let published = e.slot.head_published().unwrap_or(0);
+                let since = classic_wait_since(
+                    &mut e.classic_wait, published, own_since, now, behind, peer_retired_at,
+                );
+                if since != own_since { e.slot.note_progress(since); }
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
                 if now > deadline {
