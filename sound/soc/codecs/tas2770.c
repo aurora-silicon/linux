@@ -115,8 +115,19 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 	regcache_cache_only(tas2770->regmap, false);
 
 	ret = regcache_sync(tas2770->regmap);
-	if (ret < 0)
+	if (ret < 0) {
+		/*
+		 * The amp has its reset defaults (gain, sense slots) where the
+		 * cache holds the restored values, and ASoC ignores this error.
+		 * Let no unmute reach it until a later resume restores it.
+		 */
+		dev_err(tas2770->dev, "restore after a sleep failed: %d\n", ret);
+		if (tas2770->sdz_gpio)
+			gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
+		regcache_cache_only(tas2770->regmap, true);
+		regcache_mark_dirty(tas2770->regmap);
 		return ret;
+	}
 
 	return tas2770_update_pwr_ctrl(tas2770);
 }

@@ -511,8 +511,8 @@ static bool tas2764_lost_state(struct tas2764_priv *tas2764)
  * cache holds the restored values. ASoC ignores the resume's error, so a
  * later unmute would set it active as it is. Fail the group closed, as for a
  * latched fault: its supply goes off and every stream is refused. For an amp
- * driven directly by an SDZ GPIO (no shared group), drive SDZ low and keep
- * regcache cache-only so the amp stays in hardware shutdown.
+ * outside a group, keep the regcache cache-only, so that no unmute reaches it
+ * until a later resume restores it, and drive its SDZ GPIO low if it has one.
  */
 static void tas2764_restore_failed(struct tas2764_priv *tas2764)
 {
@@ -521,11 +521,10 @@ static void tas2764_restore_failed(struct tas2764_priv *tas2764)
 			tas2764_group_shutdown(tas2764, 0);
 		return;
 	}
-	if (tas2764->sdz_gpio) {
+	if (tas2764->sdz_gpio)
 		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
-		regcache_cache_only(tas2764->regmap, true);
-		regcache_mark_dirty(tas2764->regmap);
-	}
+	regcache_cache_only(tas2764->regmap, true);
+	regcache_mark_dirty(tas2764->regmap);
 }
 
 static int tas2764_codec_resume(struct snd_soc_component *component)
@@ -608,8 +607,9 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	if (ret >= 0 && (!tas2764->sdz_group || power_on) &&
 	    tas2764->devid == DEVID_SN012776)
 		ret = tas2764_apply_init_quirks(tas2764);
-	if (ret < 0 && power_on) {
-		dev_err(tas2764->dev, "restore after a deep sleep failed: %d\n", ret);
+	/* Outside a group, any sleep may have reset the amp: SDZ went low. */
+	if (ret < 0 && (power_on || !tas2764->sdz_group)) {
+		dev_err(tas2764->dev, "restore after a sleep failed: %d\n", ret);
 		tas2764_restore_failed(tas2764);
 	}
 	if (ret >= 0)
