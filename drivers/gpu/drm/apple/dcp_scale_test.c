@@ -657,6 +657,46 @@ static void scale_underscan(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1280, 1080, 0, 0), -EINVAL);
 }
 
+/*
+ * On a 2x mode the cursor stays at every position, also cut by an edge. Only
+ * its last column alone at the right edge covers no whole panel pixel.
+ */
+static void scale_cursor_2x_edges(struct kunit *test)
+{
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 2560, 1664);
+	const int virt_w = 5120, virt_h = 3328, y = 1000;
+	struct dcp_scale_viewport vp;
+	struct dcp_rect src, dst;
+	const u32 pad = 64;
+	int size, x;
+
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(virt_w, virt_h, 2560, 1664,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	for (size = 64; size <= 256; size *= 2) {
+		unsigned int hidden = 0, bad = 0;
+
+		for (x = 1 - size; x < virt_w - 1; x++) {
+			int x1 = x < 0 ? 0 : x;
+			int x2 = x + size > virt_w ? virt_w : x + size;
+
+			if (!dcp_scale_cursor_rects(&vp, virt_w, virt_h, 2560, 1664,
+						    0, &lim, x1, y, x2, y + size,
+						    pad + x1 - x, pad, x2 - x1, size,
+						    x1 > x, x2 < x + size, false, false,
+						    pad, size + 2 * pad, size + 2 * pad,
+						    &src, &dst)) {
+				hidden++;
+				continue;
+			}
+			if (dcp_scale_validate_hw_rect(&src, &dst, 2560, 1664, &lim) ||
+			    src.x + src.w > size + 2 * pad)
+				bad++;
+		}
+		KUNIT_EXPECT_EQ(test, hidden, 0U);
+		KUNIT_EXPECT_EQ(test, bad, 0U);
+	}
+}
+
 static void scale_cursor_rects(struct kunit *test)
 {
 	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 3024, 1986);
@@ -832,6 +872,7 @@ static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_overflow_and_degenerate_inputs),
 	KUNIT_CASE(scale_underscan),
 	KUNIT_CASE(scale_cursor_rects),
+	KUNIT_CASE(scale_cursor_2x_edges),
 	{}
 };
 
