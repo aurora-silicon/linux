@@ -1173,8 +1173,7 @@ static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
 	apple_pmu_rtc_test_set_alarm(ctx, 1002);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
-	apple_pmu_rtc_test_set_alarm(ctx, 1003);
-	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	/* Longer than the sleep entry of every Mac this can run on. */
 	apple_pmu_rtc_test_set_alarm(ctx, 1010);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
 

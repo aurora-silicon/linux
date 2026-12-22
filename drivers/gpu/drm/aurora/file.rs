@@ -658,18 +658,8 @@ impl AuroraFile {
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
             );
         }
-        /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
-         * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
-         * their scratch and tables, and render packets their stages where stock takes
-         * `RENDER_RAY_QUERY`. */
-        if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
-            if crate::ring::render_ray(reg.spec) {
-                args.feat_compat |=
-                    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY);
-            }
-        }
+        args.feat_compat |=
+            crate::ring::ray_query_features(reg.spec, reg.compute_policy.is_some());
         /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
          * binds the mesh rendering buffer to task stages, its render pools built to their plans
          * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
