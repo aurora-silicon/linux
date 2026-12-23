@@ -580,6 +580,14 @@
 	model = "MacBook Pro J804 Jack";
 };
 
+/*
+ * The microphone array is not described yet. Once it is, it only records
+ * with the built-in panel's indicator on, as on the other laptops.
+ */
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+};
+
 /* The speaker amplifiers, described with the audio support. */
 &i2c3 {
 	power-domains = <&ps_i2c3>;
