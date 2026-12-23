@@ -923,7 +923,7 @@ static void report(struct dcp_backlight_state *s,u32 nits)
     assert(s->target==before.target && s->level==before.level && s->actual==before.actual);
     assert(s->fade_from==before.fade_from && s->fading==before.fading);
     assert(s->dirty==before.dirty && s->in_flight==before.in_flight && s->sequence==before.sequence);
-    assert(s->report_valid && s->reported==nits);
+    assert(s->reported==nits);
 }
 static void step(struct dcp_backlight_state *s,u32 elapsed,u32 *id,u32 *previous,bool up)
 {

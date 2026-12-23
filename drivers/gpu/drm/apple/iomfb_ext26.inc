@@ -374,7 +374,6 @@ static void ext26_start(struct apple_dcp *dcp)
 	handlers[582] = trampoline_zero;
 	handlers[593] = ext26_abort;
 	handlers[599] = ext26_main_query;
-	dcp->ext26_handlers = handlers;
 	dcp->cb_handlers = handlers;
 	dcp_start_signal(dcp, false, ext26_started, NULL);
 }
