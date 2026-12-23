@@ -1274,6 +1274,18 @@ mod tests {
     }
 
     #[test]
+    fn test_asid_pick_state_without_control_ring() {
+        /* The control ring starts with one message posted (`Firmware::new`), and only SKSM posts
+         * more: a queue closed on Tier 3 must not keep its VM's ASID waiting for one. */
+        let closed = fw::devctl_fence(1);
+        for spec in chip::CHIPS.iter() {
+            let (seen, names) =
+                fw::asid_pick_state_on(spec, || (fw::devctl_witnessed(1, 1, 1), 1 << 7));
+            eqs!(closed <= seen => spec.is_tier3(), names => u64::from(!spec.is_tier3()) << 7);
+        }
+    }
+
+    #[test]
     fn test_gem_align_overflow_guard() {
         let pg = chip::PAGE_SIZE;
         checks!(gem::align_bo_size(0).is_err(), gem::align_bo_size(usize::MAX).is_err(),
@@ -15735,6 +15747,12 @@ mod tests {
             v27_2_rt::tier3_vm_switch_blocked(7, 8, 1, true),
             v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, false),
             !v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, true)
+        );
+        /* The parameter buffer is rebuilt for another VM, and for the same one under a new ASID. */
+        checks!(
+            !v27_2_rt::tier3_render_binding_changed((7, 3), (7, 3)),
+            v27_2_rt::tier3_render_binding_changed((7, 3), (8, 3)),
+            v27_2_rt::tier3_render_binding_changed((7, 3), (7, 4))
         );
         /* ASID teardown drain stays busy for the last VM until retired_cursor == head. */
         checks!(
