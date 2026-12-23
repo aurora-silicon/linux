@@ -310,9 +310,9 @@
 				/*
 				 * In automatic mode the SMC holds this fan at its F0Mn
 				 * minimum, even at 93 C under sustained full load
-				 * (t8152-j873-thermal.dtsi). It accepts a manual speed
-				 * from userspace and returns the fan to firmware control
-				 * when the request is dropped.
+				 * (t8152-j873-thermal.dtsi). The guard keys there let
+				 * the driver raise the fan with the die temperature.
+				 * Below the curve the fan is back with the firmware.
 				 */
 				fan-f0ac {
 					apple,key-id = "F0Ac";
