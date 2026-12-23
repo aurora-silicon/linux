@@ -11240,6 +11240,7 @@ impl Firmware {
         event.pair = pair as u8;
         event.at_ns = shim::timer_ns();
         event.took_us = (event.at_ns.saturating_sub(since) / 1000).min(u64::from(u32::MAX)) as u32;
+        if let Some(dev) = self.dev() { dev_info!(dev, "growtest {:?}\n", event); }
         self.sksm_tvb_queue.lock().history.push(event);
     }
 
