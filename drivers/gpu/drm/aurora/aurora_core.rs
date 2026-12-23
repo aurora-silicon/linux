@@ -9868,7 +9868,7 @@ mod tests {
                 /* The tiler's commands don't change with the new flag. */
                 match render_flags {
                     0 => plain_ta = Some(ta),
-                    SPLIT => checks!(plain_ta.take() == Some(ta)),
+                    SPLIT => { checks!(plain_ta.take() == Some(ta)); }
                     _ => (),
                 }
             }
