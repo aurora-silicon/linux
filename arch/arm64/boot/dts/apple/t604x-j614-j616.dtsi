@@ -77,26 +77,10 @@
 		};
 
 		/*
-		 * iBoot loads the ISP firmware below the kernel's memory. Its
-		 * segments are the ADT's isp0 segment-ranges (macOS 26.6.2,
-		 * iBoot mBoot-18000.161.10), mapped where the firmware runs them:
-		 * 0x100_0000_0000 onwards, its 32 MiB main memory. The driver
-		 * checks that the coprocessor's reset vector is this text before
-		 * it starts the firmware.
+		 * The ISP firmware's segments (isp_fw_text and isp_fw_data) are
+		 * the board's. This is the firmware's main memory, the driver
+		 * allocates above it.
 		 */
-		isp_fw_text: isp-firmware-text@10000c44000 {
-			reg = <0x100 0x00c44000 0x0 0xca8000>;
-			iommu-addresses = <&isp 0x100 0x0 0x0 0xca8000>;
-			no-map;
-		};
-
-		isp_fw_data: isp-firmware-data@10001e7c000 {
-			reg = <0x100 0x01e7c000 0x0 0x1344000>;
-			iommu-addresses = <&isp 0x100 0xca8000 0x0 0x1344000>;
-			no-map;
-		};
-
-		/* the firmware's main memory, the driver allocates above it */
 		isp_heap: isp-heap {
 			iommu-addresses = <&isp 0x100 0x0 0x0 0x2000000>;
 		};
@@ -280,16 +264,8 @@
 	};
 };
 
-/*
- * The AP takes none of the always-on bank's interrupts: the AOP firmware
- * owns some of its pins and interrupt registers, and a chained handler here
- * would see their pending bits without a handler of ours.
- */
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &fpwm0 {
@@ -3211,6 +3187,7 @@
 
 /* External display chain, all disabled: the gate in drivers/soc/apple/display-gate.c enables it. */
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 #include "t6040-j616s-extdisp.dtsi"
 #include "t6040-j616s-extdisp-mem-loader.dtsi"
 /*

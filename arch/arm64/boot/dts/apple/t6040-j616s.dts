@@ -65,6 +65,29 @@
 	firmware-name = "apple/mesacal-j616s.bin", "apple/msrk-j616s.bin";
 };
 
+/ {
+	reserved-memory {
+		/*
+		 * iBoot moves the ISP firmware each boot: the loader replaces
+		 * these addresses with the ones in the ADT. The firmware runs at
+		 * 0x100_0000_0000 onwards, in its 32 MiB main memory. The driver
+		 * checks that the coprocessor's reset vector is this text before
+		 * it starts the firmware.
+		 */
+		isp_fw_text: isp-firmware-text@10000c44000 {
+			reg = <0x100 0x00c44000 0x0 0xca8000>;
+			iommu-addresses = <&isp 0x100 0x0 0x0 0xca8000>;
+			no-map;
+		};
+
+		isp_fw_data: isp-firmware-data@10001e7c000 {
+			reg = <0x100 0x01e7c000 0x0 0x1344000>;
+			iommu-addresses = <&isp 0x100 0xca8000 0x0 0x1344000>;
+			no-map;
+		};
+	};
+};
+
 &i2c4 {
 	sd_card_control: card-control@20 {
 		compatible = "apple,t6041-sd-card-control", "apple,sd-card-control";
