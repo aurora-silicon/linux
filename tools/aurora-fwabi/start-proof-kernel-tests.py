@@ -394,6 +394,20 @@ class RealTables(unittest.TestCase):
         self.assertIs(line["ok"], False)
         self.assertIn("boot framebuffer only", line["why"])
 
+    def picture(self, **nodes):
+        tree = {"": {"compatible": b"apple,j1\0apple,t0001\0"}, "/chosen": {}}
+        tree.update({path.replace("__", "/"): {"compatible": value} for path, value in nodes.items()})
+        p = proof.Proof("t0001-j1", proof.Tree(blob(tree)), None, self.drivers, {})
+        p.picture()
+        return p.lines[0]["level"], p.lines[0]["ok"]
+
+    def test_picture(self):
+        frame = {"__chosen__framebuffer@0": b"apple,simple-framebuffer\0simple-framebuffer\0"}
+        native = {"__display-subsystem": b"apple,display-subsystem\0"}
+        self.assertEqual(self.picture(**frame, **native), ("start", True))
+        self.assertEqual(self.picture(**native), ("extra", False))
+        self.assertEqual(self.picture(), ("start", False))
+
     def test_variant_tables(self):
         self.assertEqual(self.drivers.gpu_boards["J716C"]["cores"], 40)
         self.assertEqual({c: self.drivers.gpu_controllers[c] for c in (0x6031, 0x6034, 0x6041)},

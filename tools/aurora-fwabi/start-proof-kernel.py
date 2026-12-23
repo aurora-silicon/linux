@@ -836,6 +836,20 @@ class Proof:
             self.report("input", "wifi", not bad, "; ".join(sorted(set(bad))[:4]),
                         f"{card.path} -> {named or '-'}", needs or ())
 
+    def picture(self):
+        """Something to draw on before, or without, the native display."""
+        chosen = [n for n in self.tree.nodes if n.path.startswith("/chosen/")]
+        if any("simple-framebuffer" in n.compatible for n in chosen):
+            self.report("start", "picture", True, "", "boot framebuffer")
+            return
+        native = [n for n in self.tree.nodes if "display-subsystem" in " ".join(n.compatible)
+                  or "dcp-iboot" in " ".join(n.compatible)]
+        why = "no boot framebuffer node in /chosen"
+        if native:
+            self.report("extra", "picture", False, why + ": dark if the native display fails")
+        else:
+            self.report("start", "picture", False, why + " and no native display: no picture")
+
     def display(self):
         # These pipes need no display-subsystem: the driver takes iBoot's running DCP over
         if [n for n in self.find(r"apple,(?:t\w+-)?dcp-iboot") if not n.off]:
@@ -845,12 +859,12 @@ class Proof:
                    or "display-subsystem" in " ".join(n.compatible)]
         if not systems:
             self.report("graphics", "display", False,
-                        "no display-subsystem node: boot framebuffer only")
+                        "no display-subsystem node: no native display")
             return
         internal = [n for n in self.find(r"apple,(?:t\w+-)?dcp(?:-iboot)?")]
         external = [n for n in self.find(r"apple,(?:t\w+-)?dcpext")]
         if not internal + external:
-            self.report("graphics", "display", False, "no DCP node: boot framebuffer only")
+            self.report("graphics", "display", False, "no DCP node: no native display")
             return
         if not any(self.drivers.driver(n.compatible) for n in systems):
             self.report("graphics", "display", False, "no built driver for "
@@ -943,6 +957,7 @@ class Proof:
         self.device("start", "storage", r"apple,(?:t\w+-)?nvme-ans2")
         self.device("input", "smc", r"apple,(?:t\w+-)?smc")
         self.input()
+        self.picture()
         self.display()
         self.gpu()
         self.variant_cpus()
