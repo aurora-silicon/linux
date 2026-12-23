@@ -32,6 +32,7 @@
 #include <linux/ipv6.h>
 #include <linux/unaligned.h>
 #include <linux/u64_stats_sync.h>
+#include <net/ip.h>
 #include <net/ip6_checksum.h>
 #include <net/netdev_queues.h>
 
@@ -688,8 +689,16 @@ enum rtl_tx_desc_bit_1 {
 	TD1_UDP_CS	= (1 << 31),		/* Calculate UDP/IP checksum */
 };
 
-/* 8127a with new Tx descriptor layout, checksum offload bits as above. */
+/* MAC OCP descriptor selector on RTL8127A. */
+#define RTL8127_TX_DESC_FORMAT		0xeb58
+#define RTL8127_TX_DESC_MASK		GENMASK(1, 0)
+#define RTL8127_TX_DESC_V3		BIT(1)
+
+/* RTL8127A v3 Tx descriptor. */
 enum rtl_tx_desc_bit_2 {
+	/* First doubleword. Realtek r8127 limits the TSO offset to 112. */
+#define RTL8127_GTTCPHO_MAX		0x70
+
 	/* Second doubleword. */
 	TD2_LSO		= (1 << 16),		/* Large Send Offload */
 	TD2_GTSENV4	= (1 << 29),		/* Giant Send for IPv4 */
@@ -4378,17 +4387,13 @@ static void rtl_hw_start_8126a(struct rtl8169_private *tp)
 	rtl_hw_start_8125_common(tp);
 }
 
-/* MAC OCP descriptor selector on RTL8127A. */
-#define RTL8127_TX_DESC_FORMAT		0xeb58
-#define RTL8127_TX_DESC_MASK		GENMASK(1, 0)
-
 static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 {
 	rtl_set_def_aspm_entry_latency(tp);
 	rtl_hw_start_8125_common(tp);
 
-	/* select RTL8127a new TX desc format */
-	r8168_mac_ocp_modify(tp, 0xeb58, 0x0003, 0x0002);
+	r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT, RTL8127_TX_DESC_MASK,
+			     RTL8127_TX_DESC_V3);
 }
 
 static void rtl_hw_config(struct rtl8169_private *tp)
@@ -5021,14 +5026,6 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 mss = shinfo->gso_size;
 
-	/* A segment produced by software GSO can still have a partial
-	 * checksum. The RTL8127A v2 and v3 encodings are incompatible.
-	 */
-	if (!mss && tp->mac_version == RTL_GIGA_MAC_VER_80 &&
-	    skb->ip_summed == CHECKSUM_PARTIAL &&
-	    skb_csum_hwoffload_help(skb, 0))
-		return false;
-
 	/* Software GSO runs after ndo_features_check(). A small
 	 * segment can still carry CHECKSUM_PARTIAL on a jumbo MTU.
 	 * Finish its checksum before applying the normal padding quirk.
@@ -5092,17 +5089,96 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	return true;
 }
 
-static bool rtl8169_tso_csum_v3(struct rtl8169_private *tp,
-				struct sk_buff *skb, u32 *opts)
+/* Realtek r8127 v3 encodes IPv4 explicitly and IPv6 implicitly. Only
+ * IPv6 needs the checksum offset, in word 0. The v2 encoding in word 1
+ * can stall Tx. Leave both words untouched on software fallback.
+ */
+static bool rtl8127_tx_csum(struct sk_buff *skb, u32 *opts)
+{
+	unsigned int start = skb_checksum_start_offset(skb);
+	unsigned int nhoff = skb_network_offset(skb);
+	u32 flags = 0;
+	u8 proto;
+
+	/* Software GSO can leave a short tail after ndo_features_check().
+	 * The NIC infers the checksum field from the protocol.
+	 */
+	if (skb->len < ETH_ZLEN || skb_csum_is_sctp(skb) ||
+	    !skb_transport_header_was_set(skb) || nhoff < ETH_HLEN ||
+	    start > TCPHO_MAX || start > skb_headlen(skb) || nhoff > start ||
+	    start != skb_transport_offset(skb))
+		return false;
+
+	switch (vlan_get_protocol(skb)) {
+	case htons(ETH_P_IP):
+		if (start - nhoff < sizeof(struct iphdr) || ip_hdr(skb)->version != 4 ||
+		    start - nhoff != ip_hdrlen(skb) || ip_is_fragment(ip_hdr(skb)))
+			return false;
+		flags = TD1_IPv4_CS;
+		proto = ip_hdr(skb)->protocol;
+		break;
+	case htons(ETH_P_IPV6):
+		if (start - nhoff != sizeof(struct ipv6hdr) || ipv6_hdr(skb)->version != 6)
+			return false;
+		proto = ipv6_hdr(skb)->nexthdr;
+		break;
+	default:
+		return false;
+	}
+
+	if (proto == IPPROTO_TCP && skb->csum_offset == offsetof(struct tcphdr, check) &&
+	    start + sizeof(struct tcphdr) <= skb_headlen(skb))
+		flags |= TD1_TCP_CS;
+	else if (proto == IPPROTO_UDP && skb->csum_offset == offsetof(struct udphdr, check) &&
+		 start + sizeof(struct udphdr) <= skb_headlen(skb))
+		flags |= TD1_UDP_CS;
+	else
+		return false;
+
+	if (!(flags & TD1_IPv4_CS))
+		opts[0] |= start << TCPHO_SHIFT;
+	opts[1] |= flags;
+
+	return true;
+}
+
+/* Validate before segmentation and again before encoding the descriptor.
+ * tcp_v6_gso_csum_prep() also needs both headers in the linear area.
+ */
+static bool rtl8127_tso_headers_valid(struct sk_buff *skb)
+{
+	unsigned int offset = skb_transport_offset(skb);
+	unsigned int nhoff = skb_network_offset(skb);
+	unsigned int iplen;
+
+	if (offset > RTL8127_GTTCPHO_MAX || !IS_ALIGNED(offset, 2) ||
+	    offset + sizeof(struct tcphdr) > skb_headlen(skb) ||
+	    nhoff < ETH_HLEN || nhoff > offset)
+		return false;
+
+	iplen = skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6 ?
+		sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+	return offset - nhoff >= iplen;
+}
+
+static bool rtl8169_tso_csum_v3(struct sk_buff *skb, u32 *opts)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 mss = shinfo->gso_size;
 
-	/* Only the TSO bits differ from v2 */
-	if (!mss)
-		return rtl8169_tso_csum_v2(tp, skb, opts);
+	if (!mss) {
+		if (skb->ip_summed == CHECKSUM_PARTIAL) {
+			if (rtl8127_tx_csum(skb, opts))
+				return true;
+			if (skb_csum_hwoffload_help(skb, 0))
+				return false;
+		}
 
-	if (unlikely(mss > TD_MSS_MAX))
+		/* Finish a software checksum before adding Ethernet padding. */
+		return !__skb_put_padto(skb, ETH_ZLEN, false);
+	}
+
+	if (unlikely(mss > TD_MSS_MAX || !rtl8127_tso_headers_valid(skb)))
 		return false;
 
 	if (shinfo->gso_type & SKB_GSO_TCPV4) {
@@ -5172,7 +5248,7 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 	if (!rtl_chip_supports_csum_v2(tp)) {
 		rtl8169_tso_csum_v1(skb, opts);
 	} else if (tp->mac_version == RTL_GIGA_MAC_VER_80) {
-		if (!rtl8169_tso_csum_v3(tp, skb, opts))
+		if (!rtl8169_tso_csum_v3(skb, opts))
 			goto err_dma_0;
 	} else if (!rtl8169_tso_csum_v2(tp, skb, opts)) {
 		goto err_dma_0;
@@ -5265,6 +5341,10 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 	if (skb_is_gso(skb)) {
 		if (tp->mac_version == RTL_GIGA_MAC_VER_34)
 			features = rtl8168evl_fix_tso(skb, features);
+
+		if (tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+		    !rtl8127_tso_headers_valid(skb))
+			features &= ~NETIF_F_ALL_TSO;
 
 		if (skb_shinfo(skb)->gso_size > TD_MSS_MAX)
 			features &= ~NETIF_F_ALL_TSO;
