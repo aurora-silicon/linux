@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* Paired modeset bring-up, opt-in only. Scanout is a separate step. */
+/* Paired modeset. Scanout is a separate step. */
 /* The power-state step starts one asynchronous AP request per engine.
  * Submit both before waiting: either firmware may rendezvous with its peer.
  */

@@ -252,7 +252,6 @@ struct apple_dcp {
     u64 ext26_early_ns;
     u64 ext26_rx_ns;
     u32 last_swap_id;
-    bool have_swap_complete;
     bool crc_enabled;
     bool ext26;
     bool peer_consumed;

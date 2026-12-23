@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/* Opt-in A364/A365 bring-up. Installs derived modes without selecting them;
- * paired power, modeset and swap ownership must be implemented separately.
+/* The firmware calls that install a paired mode (A364/A365) and set it. The
+ * pair is reserved in dcp-peer-v27.inc, dcp-peer-runtime-v27.inc drives it.
  */
 #include "iomfb-peer-v27.h"
 
@@ -85,14 +85,6 @@ static int dcp_peer_video_call(struct apple_dcp *dcp, const char *tag,
 
 #include "dcp-peer-modeset-probe-v27.inc"
 
-static bool dcp_peer_video_idle(struct apple_dcp *dcp)
-{
-	return dcp->active && !dcp->crashed && !dcp->peer_unbinding &&
-	       !READ_ONCE(dcp->mode_state.changing) && !dcp->ch_cmd.depth && !dcp->ch_cb.depth &&
-	       !dcp->ch_async.depth && !dcp->ch_oobcmd.depth &&
-	       !dcp->ch_oobcb.depth && !dcp->ch_oobasync.depth;
-}
-
 /* Shared by the explicit diagnostic and normal DRM mode selection.
  * Install4 chooses a pair only when firmware's A364 requires one.
  */
@@ -176,88 +168,3 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 					     resp.requires_merge & 1);
 	return ret;
 }
-
-static ssize_t peer_video_test_store(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf, size_t count)
-{
-	struct apple_dcp *dcp, *peer;
-	struct device *peer_dev = NULL;
-	u32 timing, color, install;
-	char extra;
-	int ret;
-
-	if (sscanf(buf, "%u %u %u %c", &timing, &color, &install, &extra) != 3 ||
-	    install > 3 || timing > U32_MAX - 10000 || color > U32_MAX - 10000)
-		return -EINVAL;
-	/* Trylocks avoid the sysfs-removal/device-lock inversion. Hold both
-	 * devices across RPC waits so neither devm-backed DCP can be unbound.
-	 */
-	if (!device_trylock(dev))
-		return -EBUSY;
-	dcp = dev_get_drvdata(dev);
-	{
-		guard(mutex)(&dcp_peer_lock);
-		peer = dcp ? dcp->peer_reserved : NULL;
-		if (!peer || peer->peer_owner != dcp || !dcp_peer_video_idle(dcp) ||
-		    !dcp_peer_video_idle(peer) || !dcp->crtc || !peer->crtc ||
-		    !dcp->crtc->base.state || !peer->crtc->base.state ||
-		    (install && (dcp->crtc->base.state->active ||
-				 peer->crtc->base.state->active)) || peer->fixed_phy ||
-		    peer->active_typec_route || peer->peer_tiling.member ||
-		    dcp->peer_tiling.member ||
-		    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
-		    peer->fw_compat != DCP_FIRMWARE_V_27_0 ||
-		    (peer->connector && peer->connector->connected)) {
-			ret = -EBUSY;
-			goto unlock;
-		}
-		if (!device_trylock(peer->dev)) {
-			ret = -EBUSY;
-			goto unlock;
-		}
-		peer_dev = peer->dev;
-	}
-	ret = dcp_peer_install_video_v27(dcp, peer, timing, color, install);
-unlock:
-	if (peer_dev)
-		device_unlock(peer_dev);
-	device_unlock(dev);
-	return ret ? ret : count;
-}
-static DEVICE_ATTR_WO(peer_video_test);
-
-static ssize_t peer_link_test_store(struct device *dev,
-				   struct device_attribute *attr,
-				   const char *buf, size_t count)
-{
-	struct apple_dcp *dcp;
-	bool enabled;
-	int ret;
-
-	if (kstrtobool(buf, &enabled))
-		return -EINVAL;
-	if (!device_trylock(dev))
-		return -EBUSY;
-	dcp = dev_get_drvdata(dev);
-	if (!dcp || !dcp->active || dcp->crashed || !dcp->fixed_phy ||
-	    dcp->nr_typec_routes || dcp->connector_type != DRM_MODE_CONNECTOR_HDMIA) {
-		ret = -EOPNOTSUPP;
-		goto unlock;
-	}
-	{
-		guard(mutex)(&dcp_peer_lock);
-		if (dcp->peer_tiling.vftg || dcp->peer_tiling.member) {
-			ret = -EBUSY;
-			goto unlock;
-		}
-	}
-	/* Use the existing disconnect/connect lifecycle, serialized with HPD.
-	 * This diagnostic models link re-enumeration, not a physical cable pull.
-	 */
-	ret = dcp_typec_test_link(to_platform_device(dev), enabled);
-unlock:
-	device_unlock(dev);
-	return ret ? ret : count;
-}
-static DEVICE_ATTR_WO(peer_link_test);
