@@ -459,6 +459,11 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk);
 int apple_rtkit_m5_saved_send(struct apple_rtkit *rtk, u64 message);
 int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
 				u64 *sent, u64 *ack);
+/*
+ * AP IDLE for a sleep that can't be refused any more. 0: answered. 1: a notification was taken
+ * since begin, so the answer waits in the outbox, where it wakes the SoC at once.
+ */
+int apple_rtkit_m5_saved_ap_idle(struct apple_rtkit *rtk, u64 *sent, u64 *ack);
 
 /*
  * The idle notice with interrupts off and one CPU up, where nothing can sleep and the
