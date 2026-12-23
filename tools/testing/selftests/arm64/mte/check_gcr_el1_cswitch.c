@@ -38,7 +38,7 @@ void *execute_thread(void *x)
 
 	prctl_tag_mask = rand() & 0xffff;
 
-	if (prctl_tag_mask % 2)
+	if (prctl_tag_mask % 2 || !mte_async_supported())
 		prctl_tcf = PR_MTE_TCF_SYNC;
 	else
 		prctl_tcf = PR_MTE_TCF_ASYNC;
