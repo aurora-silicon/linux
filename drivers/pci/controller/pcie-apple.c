@@ -8452,12 +8452,6 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel)
 
 	pcie->dev = dev;
 	pcie->hw = match->data;
-	/* Keep the previous fallback on unqualified M3-family machines. */
-	if (pcie->hw == &t8122_pciec_hw &&
-	    !of_machine_is_compatible("apple,t6030") &&
-	    !of_machine_is_compatible("apple,t6031") &&
-	    of_device_is_compatible(dev->of_node, "apple,t8103-pciec"))
-		pcie->hw = &t8103_pciec_hw;
 	pcie->kernel_init = kernel_init;
 	pcie->early_cfg = config.base;
 	pcie->debug_base = debug.base;
