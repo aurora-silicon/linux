@@ -1186,13 +1186,16 @@ impl VmInner {
 
     /// Remaps the GPU-cached leaves of `range` uncached and invalidates their translations, which
     /// has to happen before they are unmapped ([`Prot::is_gpu_cached`]). The caller holds the
-    /// mapping mutation guard.
+    /// mapping mutation guard, but not the M4 upper lock: this takes it for the leaf writes, and
+    /// the invalidation reads the TTBAT under the same mutex.
     fn downgrade_gpu_cached(&mut self, range: Range<u64>, prot: Prot) -> Result {
         let size = (range.end - range.start) as usize;
-        if let Err(err) = self
+        let upper = self.uat_inner.lock_m4_upper(self.is_kernel)?;
+        let result = self
             .page_table
-            .reprot_pages(range.clone(), prot.as_uncached())
-        {
+            .reprot_pages(range.clone(), prot.as_uncached());
+        drop(upper);
+        if let Err(err) = result {
             dev_err!(
                 self.dev.as_ref(),
                 "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
@@ -2325,6 +2328,13 @@ impl Drop for KernelMapping {
             self.size()
         );
 
+        let _mutation = owner.mapping_mutation();
+        // The firmware cannot reach a GPU-only cached leaf, so there is nothing for it to flush,
+        // but the leaf still takes the downgrade. A failure is logged; the unmap below reports
+        // and handles whatever is left.
+        if self.0.prot.is_gpu_cached() {
+            let _ = owner.downgrade_gpu_cached(self.iova_range(), self.0.prot);
+        }
         let upper_handoff = match self.0.uat_inner.lock_m4_upper(owner.is_kernel) {
             Ok(guard) => guard,
             Err(error) => {
@@ -2336,13 +2346,6 @@ impl Drop for KernelMapping {
                 return;
             }
         };
-        let _mutation = owner.mapping_mutation();
-        // The firmware cannot reach a GPU-only cached leaf, so there is nothing for it to flush,
-        // but the leaf still takes the downgrade. A failure is logged; the unmap below reports
-        // and handles whatever is left.
-        if self.0.prot.is_gpu_cached() {
-            let _ = owner.downgrade_gpu_cached(self.iova_range(), self.0.prot);
-        }
         let unmap_err = owner.page_table.unmap_pages(self.iova_range()).err();
         if unmap_err.is_some() {
             if self.0.uat_inner.m4_adopted {
