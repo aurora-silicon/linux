@@ -13,6 +13,7 @@ ARM64 Architecture
     apple-m6-cpu
     arm-acpi
     arm-cca
+    aurora-dist-kernel
     asymmetric-32bit
     booting
     cpu-feature-registers

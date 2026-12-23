@@ -173,7 +173,7 @@ static void relink_test_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_co
 }
 
 static const struct drm_crtc_funcs relink_test_crtc_funcs = {
-	.reset			= drm_atomic_helper_crtc_reset,
+	.atomic_create_state	= drm_atomic_helper_crtc_create_state,
 	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
 };

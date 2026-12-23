@@ -259,9 +259,11 @@ pub mod kernel {
 macro_rules! dev_info { ($dev:expr, $($arg:tt)*) => { println!($($arg)*) }; }
 macro_rules! dev_err { ($dev:expr, $($arg:tt)*) => { println!($($arg)*) }; }
 #[repr(C)] struct Resource { start: *mut u8, size: usize }
+struct ResourceSize(usize);
+impl ResourceSize { fn into_raw(self) -> usize { self.0 } }
 impl Resource {
     fn start(&self) -> usize { self.start as usize }
-    fn size(&self) -> usize { self.size }
+    fn size(&self) -> ResourceSize { ResourceSize(self.size) }
 }
 struct Mem(Resource);
 enum MemFlag { WB }

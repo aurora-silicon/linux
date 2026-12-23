@@ -13,6 +13,7 @@ struct apple_mbox;
 #define AURORA_SLEEP_F_COMMIT_RAISES		BIT(3)
 #define AURORA_SLEEP_F_STRICT_RAISE_POLL	BIT(4)
 #define AURORA_SLEEP_F_BUSY_TOLERANT_LOWER	BIT(5)
+#define AURORA_SLEEP_F_PREPARE_DISABLE_AUTO	BIT(6)
 #define AURORA_SLEEP_F_IDLE_OFF			BIT(9)
 
 struct aurora_sleep_peer {
@@ -29,6 +30,7 @@ typedef int (*aurora_stage_a_store_fn)(void *ctx, const char *buf, size_t len);
 void aurora_shim_work_flush(void *work_ctx);
 void aurora_shim_work_enable(void *work_ctx);
 int aurora_shim_sleep_pd_init(struct device *dev);
+int aurora_shim_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
 int aurora_shim_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware);
 int aurora_shim_sleep_pd_resume_noirq_release(struct device *dev);
 bool aurora_shim_pm_suspend_via_firmware(void);

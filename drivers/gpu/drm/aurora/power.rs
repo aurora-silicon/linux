@@ -478,6 +478,49 @@ pub(crate) const fn classic_next_check(
     }
 }
 
+/// How `classic_power_service` should schedule `classic_power_work`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClassicPowerSchedule {
+    None,
+    ArmMs(u32),
+    ModMs(u32),
+}
+
+/// Decide how `classic_power_service` schedules `classic_power_work` and whether it must force a
+/// fresh thermal sample on the next worker run.
+///
+/// The first submission after idle (`publishing && !was_busy`) leaves synchronous cooling and CLPC
+/// reads off the submit path. When either is attached and a sample is already due (`>= SAMPLE_NS`
+/// since the last read), it brings any already-queued delayed work forward immediately via
+/// `ModMs(0)` (e.g. an unsettled 250 ms `ZoneBackstop` poll). When a sample ran `< SAMPLE_NS` ago,
+/// rapid submit-wait-repeat loops stay on `ArmMs` unless a longer idle poll (`> SAMPLE_NS`) is
+/// queued, preventing per-submit worker wakeups and mutex contention.
+pub(crate) fn classic_power_schedule(
+    publishing: bool,
+    was_busy: bool,
+    has_cooling: bool,
+    has_clpc: bool,
+    sample_due: bool,
+    long_poll_queued: bool,
+    next_ns: Option<u64>,
+) -> (ClassicPowerSchedule, bool) {
+    if publishing && !was_busy && (has_cooling || has_clpc) && sample_due {
+        return (ClassicPowerSchedule::ModMs(0), has_cooling);
+    }
+    let Some(ns) = next_ns else {
+        return (ClassicPowerSchedule::None, false);
+    };
+    let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+    let sched = if ((has_cooling || has_clpc) && !publishing)
+        || (publishing && !was_busy && long_poll_queued)
+    {
+        ClassicPowerSchedule::ModMs(delay_ms)
+    } else {
+        ClassicPowerSchedule::ArmMs(delay_ms)
+    };
+    (sched, false)
+}
+
 /// Per-window Classic GPU busy-share tracker (0..=1000 permille) driving CLPC's
 /// GPU memory/fabric ladder on publication, periodic service, drain, and fail-stop.
 pub(crate) struct ClpcBusyShare {
@@ -658,5 +701,102 @@ impl ClpcBusyShare {
         } else {
             None
         }
+    }
+}
+
+/// Full firmware performance effort (16.16 fixed point, 1.0).
+pub(crate) const FULL_EFFORT: u32 = 0x10000;
+/// Hold window after the last host waiter before M5 effort drops back to 0 (16 ms).
+pub(crate) const EFFORT_IDLE_HOLD_NS: u64 = 16_000_000;
+
+/// Demand-based M5 firmware performance effort tracker.
+///
+/// Light paced work (such as desktop compositing without a blocked host waiter or sustained
+/// GPU-bound streak) publishes effort `0`, letting the M5 firmware keep the GPU at its base
+/// operating point instead of pinning maximum clocks between frames. Any host waiter on an
+/// exported submission fence (`waited`), any host waiter on a pure-compute submission
+/// (`compute_waited`), or sustained GPU-bound execution (`bound`, from [`crate::fw::FeedDetector`])
+/// lifts effort to [`FULL_EFFORT`], held for [`EFFORT_IDLE_HOLD_NS`] after the last waiter across
+/// submit-and-wait loop turnarounds.
+pub(crate) struct M5Effort {
+    waited: bool,
+    seen_waits: u64,
+    last_wait_ns: u64,
+    compute_waited: bool,
+    seen_compute_waits: u64,
+    last_compute_wait_ns: u64,
+    bound: bool,
+}
+
+impl M5Effort {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waited: false,
+            seen_waits: 0,
+            last_wait_ns: 0,
+            compute_waited: false,
+            seen_compute_waits: 0,
+            last_compute_wait_ns: 0,
+            bound: false,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.waited = false;
+        self.last_wait_ns = 0;
+        self.compute_waited = false;
+        self.last_compute_wait_ns = 0;
+        self.bound = false;
+    }
+
+    pub(crate) fn note_waiters(&mut self, now_ns: u64, (waiters, waits): (u32, u64)) -> bool {
+        if waiters > 0 || waits != self.seen_waits {
+            self.last_wait_ns = now_ns.max(1);
+        }
+        self.seen_waits = waits;
+        let waited = self.last_wait_ns != 0
+            && now_ns.saturating_sub(self.last_wait_ns) < EFFORT_IDLE_HOLD_NS;
+        let changed = waited != self.waited;
+        self.waited = waited;
+        changed
+    }
+
+    pub(crate) fn note_compute_waiters(
+        &mut self,
+        now_ns: u64,
+        (waiters, waits): (u32, u64),
+    ) -> bool {
+        if waiters > 0 || waits != self.seen_compute_waits {
+            self.last_compute_wait_ns = now_ns.max(1);
+        }
+        self.seen_compute_waits = waits;
+        let compute_waited = self.last_compute_wait_ns != 0
+            && now_ns.saturating_sub(self.last_compute_wait_ns) < EFFORT_IDLE_HOLD_NS;
+        let changed = compute_waited != self.compute_waited;
+        self.compute_waited = compute_waited;
+        changed
+    }
+
+    pub(crate) fn note_bound(&mut self, bound: bool) -> bool {
+        let changed = bound != self.bound;
+        self.bound = bound;
+        changed
+    }
+
+    pub(crate) fn desired_effort(&self) -> u32 {
+        if self.waited || self.bound || self.compute_waited {
+            FULL_EFFORT
+        } else {
+            0
+        }
+    }
+}
+
+/// Effort value to publish on submission for M5 (`is_m5 = true`) vs other SKSM chips.
+pub(crate) fn m5_submission_effort(is_m5: bool, effort: &M5Effort) -> u32 {
+    if is_m5 {
+        effort.desired_effort()
+    } else {
+        FULL_EFFORT
     }
 }

@@ -120,6 +120,10 @@ extern "C" {
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
+    fn aurora_shim_pm_post_register(
+        post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+    ) -> *mut c_void;
+    fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
@@ -182,6 +186,13 @@ extern "C" {
     fn aurora_shim_out_arm(
         prealloc: *mut c_void, fences: *const *mut bindings::dma_fence, count: u32, error: c_int,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_out_arm_exported(
+        prealloc: *mut c_void, fences: *const *mut bindings::dma_fence, count: u32, error: c_int,
+        compute_only: bool,
+    ) -> *mut bindings::dma_fence;
+    fn aurora_shim_out_mark_exported(fence: *mut bindings::dma_fence, compute_only: bool);
+    fn aurora_shim_out_waiters(waiters_out: *mut u32, waits_out: *mut u64);
+    fn aurora_shim_out_compute_waiters(waiters_out: *mut u32, waits_out: *mut u64);
     fn aurora_shim_out_keep(fence: *mut bindings::dma_fence, vm: u32, backlog: u64, seq: u64);
     fn aurora_shim_out_published(
         fence: *mut bindings::dma_fence, vm: u32,
@@ -196,8 +207,11 @@ extern "C" {
     );
     fn aurora_shim_timeline_arm_syncobj(
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
-        fence: *mut bindings::dma_fence, point: u64,
+        chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
     );
+    fn aurora_shim_timeline_scope_prev(
+        timeline: *mut c_void, prev: *mut bindings::dma_fence,
+    ) -> *mut bindings::dma_fence;
     fn aurora_shim_backlog_pool_alloc() -> *mut c_void;
     fn aurora_shim_backlog_pool_destroy(pool: *mut c_void);
     fn aurora_shim_backlog_alloc_pooled(
@@ -383,6 +397,9 @@ shim_pass!(
     fn clean_range_nodsb => aurora_shim_clean_range_nodsb(addr: *const u8, len: usize);
     fn flush_inval_range => aurora_shim_flush_inval_range(addr: *const u8, len: usize);
     fn memremap => aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8;
+    fn save_crash_log => aurora_shim_save_crash_log(
+        dev: *mut bindings::device, log: *const c_void, size: usize,
+    );
     fn cond_resched_or_fatal => aurora_shim_cond_resched_or_fatal() -> bool;
     #[cfg(CONFIG_KUNIT = "y")] fn mem_live => aurora_shim_mem_live() -> core::ffi::c_long;
     fn rt_worker_alloc => aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
@@ -504,6 +521,10 @@ shim_result!(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
+    fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
+        dev: *mut bindings::device,
+        vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,
+    ): i32;
     fn g16_tvm_enable => aurora_shim_g16_tvm_enable(dev: *mut bindings::device): i32;
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
@@ -538,7 +559,9 @@ shim_result!(
 );
 shim_nonnull!(
     fn mem_unmap => aurora_shim_mem_unmap(cpu: *mut u8, is_wb: bool);
-    fn clpc_set_effort => aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut u8);
+    fn clpc_set_effort => aurora_shim_clpc_set_effort(
+        ctx: *mut ClpcCtx, effort_ptr: *mut u8, demand_effort: bool,
+    );
     fn fw_free => aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn rt_worker_destroy => aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn work_disable => aurora_shim_work_disable(work_ctx: *mut WorkCtx);
@@ -548,7 +571,9 @@ shim_nonnull!(
     fn hrtimer_cancel => aurora_shim_hrtimer_cancel(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_disable => aurora_shim_hrtimer_disable(timer_ctx: *mut HrtimerCtx);
     fn hrtimer_destroy => aurora_shim_hrtimer_destroy(timer_ctx: *mut HrtimerCtx);
-    fn clpc_poke => aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
+    fn clpc_poke_effort => aurora_shim_clpc_poke_effort(
+        ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
+    );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
@@ -811,12 +836,12 @@ pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
     opts: MemOpts,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
-    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    let mut pages = KVVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
@@ -849,7 +874,7 @@ pub(crate) fn mem_alloc(
 pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteBack,
         max_order: 0,
@@ -861,7 +886,7 @@ pub(crate) fn fw_alloc(
 pub(crate) fn fw_alloc_wc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteCombined,
         max_order: 0,
@@ -874,7 +899,7 @@ pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
 
 pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     cpu: *mut u8,
 }
 
@@ -1118,6 +1143,46 @@ impl OutFence {
             ))
         }
     }
+    pub(crate) fn arm_exported(
+        self,
+        fences: &[*mut bindings::dma_fence],
+        error: Option<Error>,
+        compute_only: bool,
+    ) -> kernel::dma_fence::Fence {
+        let p = self.into_raw();
+        let error = error.map_or(0, |e| e.to_errno());
+        // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the armed
+        unsafe {
+            kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm_exported(
+                p,
+                fences.as_ptr(),
+                fences.len() as u32,
+                error,
+                compute_only,
+            ))
+        }
+    }
+}
+
+pub(crate) fn out_mark_exported(fence: &kernel::dma_fence::Fence, compute_only: bool) {
+    // SAFETY: `fence` is a live `dma_fence` reference; C verifies `ops == &aurora_out_ops`.
+    unsafe {
+        aurora_shim_out_mark_exported(kernel::dma_fence::RawDmaFence::raw(fence), compute_only)
+    };
+}
+
+pub(crate) fn out_waiters() -> (u32, u64) {
+    let (mut waiters, mut waits) = (0u32, 0u64);
+    // SAFETY: both output pointers are valid stack locals.
+    unsafe { aurora_shim_out_waiters(&raw mut waiters, &raw mut waits) };
+    (waiters, waits)
+}
+
+pub(crate) fn out_compute_waiters() -> (u32, u64) {
+    let (mut waiters, mut waits) = (0u32, 0u64);
+    // SAFETY: both output pointers are valid stack locals.
+    unsafe { aurora_shim_out_compute_waiters(&raw mut waiters, &raw mut waits) };
+    (waiters, waits)
 }
 
 impl OutFence {
@@ -1179,7 +1244,7 @@ impl ProgressTimeline {
 
     pub(crate) fn arm_syncobj(
         &self, node: TimelineNode, obj: &kernel::drm::syncobj::SyncObj,
-        fence: &kernel::dma_fence::Fence, point: u64,
+        chain_fence: &kernel::dma_fence::Fence, cb_fence: &kernel::dma_fence::Fence, point: u64,
     ) {
         let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
         if tl.is_null() {
@@ -1193,10 +1258,30 @@ impl ProgressTimeline {
                 tl,
                 raw_node,
                 obj.as_raw(),
-                kernel::dma_fence::RawDmaFence::raw(fence),
+                kernel::dma_fence::RawDmaFence::raw(chain_fence),
+                kernel::dma_fence::RawDmaFence::raw(cb_fence),
                 point,
             )
         };
+    }
+
+    pub(crate) fn scope_prev(
+        &self, prev: &kernel::dma_fence::Fence,
+    ) -> Option<kernel::dma_fence::Fence> {
+        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if tl.is_null() {
+            return None;
+        }
+        // SAFETY: `tl` is live until `detach()` and `prev` is a valid `dma_fence`.
+        let raw = unsafe {
+            aurora_shim_timeline_scope_prev(tl, kernel::dma_fence::RawDmaFence::raw(prev))
+        };
+        if raw.is_null() {
+            None
+        } else {
+            // SAFETY: `aurora_shim_timeline_scope_prev` returns an owned `dma_fence` reference.
+            Some(unsafe { kernel::dma_fence::Fence::from_raw(raw) })
+        }
     }
 
     pub(crate) fn detach(&self) {
@@ -2284,6 +2369,24 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
     // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
     let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
     (stopped, ok)
+}
+
+/// # Safety
+///
+/// `data` must stay valid for `post_suspend` until `pm_post_unregister` has returned.
+pub(crate) unsafe fn pm_post_register(
+    post_suspend: unsafe extern "C" fn(*mut c_void), data: *mut c_void,
+) -> Result<*mut c_void> {
+    // SAFETY: the caller keeps `data` valid for as long as the notifier is registered.
+    kernel::error::from_err_ptr(unsafe { aurora_shim_pm_post_register(post_suspend, data) })
+}
+
+/// # Safety
+///
+/// `ptr` must come from `pm_post_register` and be unregistered once.
+pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
+    // SAFETY: as above.
+    unsafe { aurora_shim_pm_post_unregister(ptr) }
 }
 
 #[inline]

@@ -28,6 +28,7 @@
 #include "ave-sizes.h"
 #include "ave-recovery.h"
 #include "ave-dma.h"
+#include "ave-usage.h"
 
 struct debugfs_blob_wrapper;
 struct dentry;
@@ -454,6 +455,7 @@ struct ave_dev {
 
 	/* hw_lock protects recovery history and quarantined DMA allocations. */
 	struct ave_recovery_history recovery;
+	struct ave_usage usage;
 	unsigned int recovery_count;
 	struct ave_session *failed_sessions;
 	/* encoder sessions on failed_sessions (MCTF ones hold only the pool) */
@@ -958,6 +960,7 @@ int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
 void ave_job_fail(struct ave_ctx *ctx, int err);
 void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
+int ave_release(struct file *file);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 bool ave_mctf_has_stream(const struct ave_dev *ave, u32 stream);

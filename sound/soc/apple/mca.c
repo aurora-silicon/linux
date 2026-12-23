@@ -60,6 +60,8 @@
 #define SYNCGEN_STATUS_EN	BIT(0)
 #define REG_SYNCGEN_MCLK_SEL	0x104
 #define SYNCGEN_MCLK_SEL	GENMASK(3, 0)
+#define SYNCGEN_MCLK_FE_CLK(n)	((n) + 1)
+#define SYNCGEN_MCLK_BE_CLK(n)	((n) + 7)
 #define REG_SYNCGEN_HI_PERIOD	0x108
 #define REG_SYNCGEN_LO_PERIOD	0x10c
 
@@ -132,7 +134,7 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
-/* Largest PCM buffer, and the playback preallocation: 3 MiB. */
+/* Largest PCM buffer: 3 MiB. */
 #define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
 
 struct mca_cluster {
@@ -351,7 +353,8 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 		return -EINVAL;
 	}
 
-	writel_relaxed(cl->no + 1, cl->base + REG_SYNCGEN_MCLK_SEL);
+	writel_relaxed(SYNCGEN_MCLK_FE_CLK(cl->no),
+		       cl->base + REG_SYNCGEN_MCLK_SEL);
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 		   SYNCGEN_STATUS_EN);
 	mca_modify(cl, REG_STATUS, STATUS_MCLK_EN, STATUS_MCLK_EN);
@@ -423,8 +426,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			return -EINVAL;
 		}
 
-		writel_relaxed(port + 6 + 1,
-			       cl->base + REG_SYNCGEN_MCLK_SEL);
+		mca_modify(cl, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+			   SYNCGEN_MCLK_BE_CLK(port));
 		mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
 			   SYNCGEN_STATUS_EN);
 	}
@@ -552,6 +555,7 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	unsigned int mask, nchannels;
+	int ret;
 
 	if (cl->tdm_slots) {
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -564,9 +568,18 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 		nchannels = 2;
 	}
 
-	return snd_pcm_hw_constraint_minmax(substream->runtime,
-					    SNDRV_PCM_HW_PARAM_CHANNELS,
-					    1, nchannels);
+	ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+					   SNDRV_PCM_HW_PARAM_CHANNELS,
+					   1, nchannels);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * ASoC only marks the DAI as started when .startup() returns 0.
+	 * Since snd_pcm_hw_constraint_minmax() may return 1, explicitly
+	 * return 0 to ensure the DAI is correctly marked as started.
+	 */
+	return 0;
 }
 
 static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
@@ -1069,10 +1082,8 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	/*
-	 * The capture buffer is not preallocated (see mca_pcm_new()), so the
-	 * core does not bound it by a preallocation: bound it here, at the size
-	 * the playback preallocation (and formerly the capture one) allows. An
-	 * unbounded maximum lets a client that sets no buffer size, such as
+	 * Neither stream is bounded by a preallocation (see mca_pcm_new()).
+	 * An unbounded maximum lets a client that sets no buffer size, such as
 	 * speakersafetyd on the speaker sense PCM, ask for gigabytes and fail
 	 * hw_params with -ENOMEM.
 	 */
@@ -1388,6 +1399,7 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		struct snd_pcm_substream *substream =
 			rtd->pcm->streams[i].substream;
 		struct dma_chan *chan;
+		int type, ret;
 
 		if (!substream)
 			continue;
@@ -1410,14 +1422,13 @@ static int mca_pcm_new(struct snd_soc_component *component,
 		 * Allocated at hw_params to the buffer's own size, as ALSA syncs
 		 * the whole allocation on every read.
 		 */
-		if (i == SNDRV_PCM_STREAM_CAPTURE)
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_NONCOHERENT,
-						   chan->device->dev, 0, SIZE_MAX);
-		else
-			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-						   chan->device->dev, MCA_BUFFER_BYTES_MAX,
-						   SIZE_MAX);
+		type = i == SNDRV_PCM_STREAM_CAPTURE ? SNDRV_DMA_TYPE_NONCOHERENT :
+						       SNDRV_DMA_TYPE_DEV_IRAM;
+		ret = snd_pcm_set_managed_buffer(substream, type, chan->device->dev,
+						 0, SIZE_MAX);
 		dma_release_channel(chan);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -1543,8 +1554,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return -EINVAL;
 	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
 
-	mca = devm_kzalloc(&pdev->dev, struct_size(mca, clusters, nclusters),
-			   GFP_KERNEL);
+	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;

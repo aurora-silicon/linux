@@ -55,6 +55,7 @@
 #include "dcp-hdcp-drv.h"
 #include "dcp-edr.h"
 #include "dcp-internal.h"
+#include "epic/dpavserv-edid.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "iomfb_m4.h"
@@ -708,16 +709,18 @@ static void iomfb_queue_work(struct work_struct *work)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
-static void iomfb_queue_timeout(struct work_struct *work)
+VISIBLE_IF_KUNIT void iomfb_queue_timeout(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					  struct apple_dcp, iomfb.timeout);
+	bool timed_out = false;
 
 	mutex_lock(&dcp->iomfb.lock);
 	if (dcp->iomfb.active && time_before(jiffies, dcp->iomfb.deadline)) {
 		mod_delayed_work(system_dfl_wq, &dcp->iomfb.timeout,
 				 dcp->iomfb.deadline - jiffies);
 	} else if (dcp->iomfb.active) {
+		timed_out = true;
 		WRITE_ONCE(dcp->crashed, true);
 		dev_err(dcp->dev,
 			"IOMFB transaction timed out: cmd=%u oob=%u present=%u accepted=%u swap=%u\n",
@@ -736,6 +739,18 @@ static void iomfb_queue_timeout(struct work_struct *work)
 		schedule_work(&dcp->vblank_wq);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
+
+	if (timed_out && !READ_ONCE(dcp->quiescing)) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		dcp_peer_drop(dcp);
+		if (con) {
+			if (!dcp->main_display)
+				WRITE_ONCE(con->connected, 0);
+			apple_connector_edid_set_live(con, false);
+			dcp_queue_hotplug(con);
+		}
+	}
 }
 
 /*
@@ -1215,16 +1230,19 @@ static void dcp_block_rpc_wake_start(struct apple_dcp *dcp,
 /* Whether @transaction may join the queue now, and add it if so. */
 static int iomfb_admit_locked(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
 {
+	bool sleep_v27_closed = READ_ONCE(dcp->sleep_v27_closed);
+
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped)
 		return -EIO;
-	if (READ_ONCE(dcp->sleep_v27_closed) &&
+	if (transaction->presentation &&
+	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
+	     sleep_v27_closed))
+		return -EAGAIN;
+	if (sleep_v27_closed &&
 	    transaction->start != iomfb_v27_sleep_start &&
 	    transaction->start != dcp_block_rpc_wake_start)
 		return -EBUSY;
-	if (transaction->presentation &&
-	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused))
-		return -EAGAIN;
 	if (transaction->brightness_only && dcp->iomfb.backlight_queued)
 		return -EALREADY;
 	if (dcp->iomfb.queued >= 32)
@@ -1998,6 +2016,64 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	if (old_pending)
 		drm_framebuffer_put(old_pending);
+}
+
+void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+			      const struct drm_display_mode *mode,
+			      const struct drm_display_mode *phys_mode,
+			      bool primary_only,
+			      struct drm_framebuffer *primary_fb,
+			      const struct dcp_swap_submit_req_h17p *req)
+{
+	bool single_surface = primary_only;
+	unsigned int l;
+
+	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
+		if (!req->surf_null[l])
+			single_surface = false;
+
+	if (dcp_v27_idle_cache_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							&req->swap.src_rect[0],
+							&req->swap.dst_rect[0],
+							false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			const struct dcp_rect *src = &req->swap.src_rect[0];
+			const struct dcp_rect *dst = &req->swap.dst_rect[0];
+			bool valid = !req->surf_null[0] &&
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
+				     iomfb_v27_idle_cache_modes_eligible(mode, phys_mode,
+									 src, dst);
+
+			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
+							src, dst, valid);
+		} else {
+			iomfb_v27_idle_cache_kick(dcp);
+		}
+	}
+	if (dcp_v27_blm_settle_supported(dcp)) {
+		if (!single_surface) {
+			iomfb_v27_blm_on_present(dcp, NULL, 0,
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 0, false);
+		} else if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] && primary_fb &&
+				     req->surf_iova[0];
+
+			iomfb_v27_blm_on_present(dcp, primary_fb,
+						 req->surf_iova[0],
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 drm_mode_vrefresh(mode),
+						 valid);
+		} else {
+			iomfb_v27_blm_kick(dcp);
+		}
+	}
 }
 
 static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
@@ -3691,6 +3767,15 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	struct platform_device *pdev = READ_ONCE(connector->dcp);
 	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
+	/*
+	 * A crashed DCP refuses every mode set (dcp_crtc_mode_fixup()):
+	 * reporting its connector connected leaves multi-output atomic
+	 * compositors failing every commit with -EINVAL across healthy
+	 * displays as well.
+	 */
+	if (dcp && READ_ONCE(dcp->crashed))
+		return false;
+
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
 		/*
 		 * A display behind a Thunderbolt tunnel whose catalog has no
@@ -4097,6 +4182,16 @@ void dcp_hotplug(struct work_struct *work)
 	if (!READ_ONCE(connector->connected)) {
 		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
 		dcp_hdcp_link_changed(dcp);
+	}
+
+	if (READ_ONCE(dcp->crashed)) {
+		if (!dcp->main_display)
+			WRITE_ONCE(connector->connected, false);
+		scoped_guard(mutex, &connector->base.dev->mode_config.mutex)
+			dcp_clear_connector_edid(connector);
+		connected = false;
+		gated = false;
+		goto notify;
 	}
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
@@ -5073,6 +5168,10 @@ int dcp_get_modes(struct drm_connector *connector)
 		return 0;
 	}
 	dcp = platform_get_drvdata(pdev);
+	if (READ_ONCE(dcp->crashed)) {
+		dcp_clear_connector_edid(apple_connector);
+		return 0;
+	}
 	fw27_panel = dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_has_panel(dcp);
 	if (iomfb_is_m4(dcp)) {
 		struct drm_display_mode fixed, free;
@@ -5153,6 +5252,7 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	/* Internal H17P still has no supported EDID command transport. */
 	if (nr_modes && !apple_connector->drm_edid &&
+	    !dcpavserv_edid_failed(dcp, dcp->dcpavserv.epoch) &&
 	    (!dcp_is_ext26(dcp) || !dcp->ext26_edid_tried ||
 	     dcp->ext26_edid_generation != edid_generation) &&
 	    (dcp->fw_compat != DCP_FIRMWARE_H17P ||
@@ -5204,19 +5304,28 @@ int dcp_get_modes(struct drm_connector *connector)
 			 */
 			if (PTR_ERR(edid) == -ENODEV) {
 				dev_dbg(dcp->dev, "no EDID source\n");
-			} else if (PTR_ERR(edid) == -ENODATA &&
+			} else if (dpavserv_edid_retryable(PTR_ERR(edid)) &&
 				   dcpavserv_edid_retry(dcp, service_epoch)) {
 				/*
 				 * After resume the firmware publishes the AV service
 				 * before its link to the sink is back, and answers a
-				 * read then without data; probe again once it has read
-				 * the sink.
+				 * read then without data, or with part of it when AUX
+				 * transfers failed; probe again once it has read the
+				 * sink.
 				 */
 				dev_dbg(dcp->dev, "sink EDID not read yet, probing again\n");
 			} else {
-				if (PTR_ERR(edid) == -ENODATA)
+				if (dpavserv_edid_retryable(PTR_ERR(edid)))
 					missing_edid_exhausted = true;
 				dev_warn(dcp->dev, "copy_edid failed: %pe\n", edid);
+				/*
+				 * The outer IS_ERR_OR_NULL(edid) also catches
+				 * NULL (no EDID returned without an error);
+				 * cap hard errors and exhausted -ENODATA
+				 * probes, but not transient -ESTALE races.
+				 */
+				if (IS_ERR(edid) && PTR_ERR(edid) != -ESTALE)
+					dcpavserv_edid_record_failure(dcp, service_epoch);
 			}
 		} else {
 			dcpavserv_edid_retry_reset(dcp);
@@ -6947,21 +7056,21 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 }
 
 /*
- * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s (firmware 27.3) a USB-C display at 2560x1600@240 and
- * @260, which the firmware lists as DSC required for every color element,
- * while the same display runs uncompressed up to 180 Hz. Why is not known
- * (#5409). It is not the missing provider clock alone: the T6041 external
- * engines have no clock-ids either (in the ADT and here, num_firmware_clocks
- * 0), and a J616s runs a USB-C display at 2560x1440@280 with DSC. So the
- * check stays on the T6050 external engine, where the black picture was seen,
- * until the cause is found. Such an engine never selects a color element the
- * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
- * timing of the connected display (dcp_color_request.no_dsc), and offers a
- * timing only when one of its SDR elements is not on it. Over HDMI at
- * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate or lane count is assumed. The fixed HDMI port is left
- * out (dcp_unclocked_refuses_dsc()).
+ * A T6050 external engine leaves a DisplayPort alt mode display black when its
+ * firmware compresses the mode with DSC: on the J716s (firmware 27.3) a USB-C
+ * display at 2560x1600@240 and @260, which the firmware lists as DSC required
+ * for every color element, while the same display runs uncompressed up to 180
+ * Hz. Why is not known (#5409). It is not the missing provider clock alone:
+ * the T6041 external engines have no clock-ids either (in the ADT and here,
+ * num_firmware_clocks 0), and a J616s runs a USB-C display at 2560x1440@280
+ * with DSC. So the check stays on the T6050 external engine, where the black
+ * picture was seen, until the cause is found. Such an engine never selects a
+ * color element the firmware lists in DSCRequiredColorElementIDs, the list it
+ * sends with each timing of the connected display (dcp_color_request.no_dsc),
+ * and offers a timing only when one of its SDR elements is not on it. Over
+ * HDMI at 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB
+ * needs DSC; no link rate or lane count is assumed. A Thunderbolt DP tunnel
+ * and the fixed HDMI port are left out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
@@ -6971,7 +7080,8 @@ static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 								 "apple,t6050-dcpext"),
 					 dcp->fixed_connector_type ==
 						DRM_MODE_CONNECTOR_HDMIA,
-					 dcp->active_typec_route);
+					 dcp->active_typec_route,
+					 READ_ONCE(dcp->dptx_tunnel));
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -8082,6 +8192,8 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	}
 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
+	in->primary_only = crtc->primary &&
+			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
 
 	drm_mode_copy(&in->mode, &crtc_state->mode);
 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
@@ -8823,6 +8935,78 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 	dcp->edr_present_sdr = present.nits;
 	iomfb_encode_backlight_h17p(wire, present.nits,
 				    dcp->brightness.maximum, !ret);
+	return true;
+}
+
+bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+			       const struct dcp_swap_submit_req_h17p *request,
+			       u8 *brightness_update, u64 *brightness_nits)
+{
+	struct iomfb_transaction *transaction = dcp->iomfb.active;
+	struct dcp_backlight_present present;
+	bool have_surface;
+	int ret;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	*brightness_update = 0;
+	*brightness_nits = 0;
+
+	if (!dcp_backlight_active(dcp)) {
+		if (!dcp_has_panel(dcp)) {
+			u64 nits;
+
+			if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+				return true;
+			if (!iomfb_present_has_surface_h17p(request))
+				return true;
+			if (xchg(&dcp->brightness.update, false)) {
+				if (dcp_ext_backlight_nits(dcp, &nits)) {
+					*brightness_update = 1;
+					*brightness_nits = nits;
+				} else if (dcp->connector &&
+					   READ_ONCE(dcp->connector->bl_level) >= 0) {
+					/* DisplayAttributes may still be on their way. */
+					smp_store_release(&dcp->brightness.update,
+							  true);
+				}
+			}
+			return true;
+		}
+		if (!dcp->brightness.maximum)
+			return false;
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	if (!transaction || !dcp->brightness.maximum) {
+		/* The caller drops this present ("swap failed"): say why. */
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: transaction %d brightness maximum %u\n",
+				     !!transaction, dcp->brightness.maximum);
+		return false;
+	}
+	have_surface = iomfb_present_has_surface_h17p(request);
+	/*
+	 * Firmware 27 takes a swap with no surface of its own (a plane removed
+	 * alone, every plane off) with the brightness block idle, as macOS sends
+	 * its cursor and clear swaps. The level waits for a present of a surface.
+	 */
+	if (!have_surface && dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		dcp->edr_present_sdr = 0;
+		return true;
+	}
+	ret = dcp_backlight_prepare(dcp, have_surface, &present);
+	if (ret && ret != -EALREADY) {
+		dev_warn_ratelimited(dcp->dev,
+				     "present dropped: backlight prepare %d\n", ret);
+		return false;
+	}
+	if (!ret) {
+		transaction->backlight = present;
+		transaction->backlight_reserved = true;
+		*brightness_update = 1;
+		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+	}
+	dcp->edr_present_sdr = present.nits;
 	return true;
 }
 
@@ -9907,9 +10091,10 @@ static void iomfb_cursor_skipped_h17p(struct apple_dcp *dcp, u64 seq, bool off)
 	iomfb_cursor_record_h17p(dcp, seq, off, false);
 }
 
-static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			       struct drm_atomic_commit *state, u64 cursor_seq,
-			       bool cursor_off)
+VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+					 struct drm_crtc *crtc,
+					 struct drm_atomic_commit *state,
+					 u64 cursor_seq, bool cursor_off)
 {
 	struct iomfb_atomic_transaction *atomic;
 	struct drm_crtc_state *crtc_state;
@@ -10240,6 +10425,7 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 void iomfb_ext26_start(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->iomfb.lock);
@@ -10248,6 +10434,7 @@ void iomfb_ext26_start(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 }
+#endif
 
 /*
  * Resume from disk: the image restore wrote the arena's pages through the
@@ -10434,6 +10621,7 @@ static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout)
 	return bytes;
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 /* A release/transport boundary is not a backing-retirement witness. */
 int iomfb_ext26_retain_epoch(struct apple_dcp *dcp)
 {
@@ -10483,6 +10671,7 @@ bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb
 				return false;
 	return true;
 }
+#endif
 
 /*
  * Release one allocated firmware memory descriptor slot. Tear down any

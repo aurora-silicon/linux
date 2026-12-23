@@ -24,8 +24,9 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{EngineTime, FwTimes, StampSlot};
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicRenderPipe, Firmware, FwObj,
+    ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
+    CL_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
@@ -50,7 +51,6 @@ const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
 
 const COMPUTE_POOL_BYTES: usize = 0x0200_0000;
-pub(crate) const COMPUTE_STATE_BYTES: usize = 0x0002_0000;
 pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000;
 const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
@@ -795,28 +795,6 @@ pub(crate) struct ClassicScsFw {
     counter: FwObj,
 }
 
-const UMA_COUNTER_OFF: usize = 0x100;
-
-pub(crate) fn init_classic_base_manager_with_counter(
-    bytes: &mut [u8], desc_va: u64, counter_va: u64,
-) {
-    encode_classic_compute_uma_manager(
-        bytes,
-        desc_va,
-        1,
-        C_STATE_GVA,
-        C_LIST_GVA,
-        counter_va,
-        UMA_SEEDS as u32,
-        crate::rt::classic::freelist_records(UMA_SEEDS as u32),
-    );
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
-    init_classic_base_manager_with_counter(bytes, va, va + UMA_COUNTER_OFF as u64);
-}
-
 struct ClassicScsUnit {
     fw: Arc<ClassicScsFw>,
     its_fw: FwObj,
@@ -1356,6 +1334,117 @@ pub(crate) struct VmClassicRenderState {
     claim: QuotaClaim,
 }
 
+/// A Classic compute pipe in use by a VM, with the stamp slot that tracks its ring. The pipe is
+/// locked from the check that a command fits to its publication. Lock order: `Queue::inner`,
+/// `pipe`, `Vm::classic_compute_state`.
+#[pin_data]
+pub(crate) struct ClassicComputeLease {
+    /// The QID that names the pipe, and stays taken for as long as the lease holds it.
+    pub(crate) qid: u32,
+    pub(crate) event_id: u32,
+    pub(crate) user_stamp_va: u64,
+    pub(crate) stamp_slot: Arc<StampSlot>,
+    #[pin]
+    pipe: Mutex<Option<KBox<ClassicCompPipe>>>,
+}
+
+impl ClassicComputeLease {
+    fn open(
+        fw: &Firmware, vm: &Vm, qid: u32, usage: &Arc<EngineTime>, timeout_ms: u32,
+    ) -> Result<Arc<Self>> {
+        let pipe = fw.checkout_classic_comp_pipe(qid)?;
+        let event_id = pipe.event_id;
+        let user_stamp_va = pipe.fw_scratch.gpu_va + CL_USER_STAMP_OFF as u64;
+        let made = Arc::pin_init(
+            StampSlot::new_with_base(qid, pipe.stamp_base, vm.status_page_ptr()), GFP_KERNEL,
+        ).and_then(|stamp_slot| {
+            Arc::pin_init(
+                pin_init!(Self {
+                    qid,
+                    event_id,
+                    user_stamp_va,
+                    stamp_slot,
+                    pipe <- new_mutex!(None),
+                }),
+                GFP_KERNEL,
+            )
+        });
+        let lease = match made {
+            Ok(lease) => lease,
+            Err(e) => {
+                fw.return_classic_comp_pipe(pipe);
+                return Err(e);
+            }
+        };
+        lease.stamp_slot.set_usage(usage.clone());
+        let user_stamp_cpu = (pipe.fw_scratch.cpu as usize) + CL_USER_STAMP_OFF;
+        *lease.pipe.lock() = Some(pipe);
+        let watch = ProgressWatch {
+            timeout_ms, tiling_stamp_cpu: 0, unit: lease.event_id, sksm: None,
+        };
+        fw.register_slot(
+            lease.event_id, lease.stamp_slot.clone(), user_stamp_cpu, vm.asid(), u32::MAX,
+            Some(watch),
+        );
+        Ok(lease)
+    }
+
+    /// Lock the pipe to submit on it. `on_busy` runs before sleeping on another queue: a caller
+    /// with doorbells outstanding rings them there, so that the queue ahead never waits for it.
+    pub(crate) fn lock(
+        &self, on_busy: impl FnOnce(),
+    ) -> MutexGuard<'_, Option<KBox<ClassicCompPipe>>> {
+        if let Some(g) = self.pipe.try_lock() {
+            return g;
+        }
+        on_busy();
+        self.pipe.lock()
+    }
+
+    pub(crate) fn idle_trylock(&self, fw: &Firmware) -> bool {
+        let Some(g) = self.pipe.try_lock() else { return false; };
+        g.as_deref().is_some_and(|pipe| fw.classic_comp_pipe_idle(pipe))
+    }
+}
+
+/// The compute pipe that the queues of a VM share ([`ChipSpec::shares_vm_compute_pipe`]), from
+/// the first queue to the last. The queue that opened it named it with its own QID; `claim` is
+/// that queue's quota claim, once the queue has gone and left both to the pipe.
+pub(crate) struct ComputeShare<L, C> {
+    pipe: Option<L>,
+    queues: u32,
+    claim: Option<C>,
+}
+
+impl<L: Clone, C> ComputeShare<L, C> {
+    pub(crate) const fn new() -> Self {
+        Self { pipe: None, queues: 0, claim: None }
+    }
+
+    pub(crate) fn attach(&mut self, open: impl FnOnce() -> Result<L>) -> Result<L> {
+        let pipe = match self.pipe.as_ref() {
+            Some(pipe) => pipe.clone(),
+            None => self.pipe.insert(open()?).clone(),
+        };
+        self.queues += 1;
+        Ok(pipe)
+    }
+
+    /// Detach a queue, which holds `claim` and `names_pipe` if its QID is the pipe's. The last
+    /// one gets the pipe's claim, and closes the pipe.
+    pub(crate) fn detach(&mut self, names_pipe: bool, claim: &mut Option<C>) -> Option<Option<C>> {
+        if names_pipe {
+            self.claim = claim.take();
+        }
+        self.queues = self.queues.saturating_sub(1);
+        if self.queues != 0 {
+            return None;
+        }
+        self.pipe = None;
+        Some(self.claim.take())
+    }
+}
+
 struct VmInner {
     pt: ManuallyDrop<PgTable>,
     mappings: Mappings,
@@ -1633,6 +1722,8 @@ pub(crate) struct Vm {
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     classic_compute_mapped: AtomicBool,
     #[pin]
+    classic_compute_share: Mutex<ComputeShare<Arc<ClassicComputeLease>, QuotaClaim>>,
+    #[pin]
     tier3_render_scratch: Mutex<Option<VmTier3RenderScratch>>,
     tier3_render_epoch: AtomicU64,
     tier3_render_mapped_slots: AtomicU8,
@@ -1698,10 +1789,11 @@ impl Vm {
             (req_kstart, req_kend)
         };
 
+        /* Scratch page + root L1 page table; `status_bo` carries its own reservation. */
         let reservation =
-            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
+            gem::MemReservation::user_pinned(ledger, (2 * PAGE_SIZE) as u64, file_mem)?;
 
-        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
+        let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, ledger, file_mem)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
         let status_vmap = status_bo.owned_vmap::<PAGE_SIZE>()?;
 
@@ -1770,6 +1862,7 @@ impl Vm {
                 tier3_comp_preempt_mapped: AtomicBool::new(false),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
+                classic_compute_share <- new_mutex!(ComputeShare::new()),
                 tier3_render_scratch <- new_mutex!(None),
                 tier3_render_epoch: AtomicU64::new(u64::MAX),
                 tier3_render_mapped_slots: AtomicU8::new(0),
@@ -2280,6 +2373,45 @@ impl Vm {
         }
     }
 
+    /// The compute pipe for a new queue, whose QID is `qid`: the one the VM's queues share, or
+    /// one opened on `qid`.
+    pub(crate) fn lease_classic_compute(
+        &self, fw: &Firmware, qid: u32, usage: &Arc<EngineTime>, timeout_ms: u32,
+    ) -> Result<Arc<ClassicComputeLease>> {
+        let open = || ClassicComputeLease::open(fw, self, qid, usage, timeout_ms);
+        if !self.spec.shares_vm_compute_pipe() {
+            return open();
+        }
+        self.classic_compute_share.lock().attach(open)
+    }
+
+    /// Give back the lease of a queue that submits no more. The last queue on the pipe returns
+    /// it, or quarantines it with the VM while work is left on its ring. Returns whether the
+    /// queue's QID and `claim` went to the pipe, so that the queue must not free them.
+    pub(crate) fn release_classic_compute(
+        vm: &Arc<Vm>, fw: &Firmware, lease: &ClassicComputeLease, qid: u32,
+        claim: &mut Option<QuotaClaim>,
+    ) -> bool {
+        let names_pipe = qid == lease.qid;
+        let last = if vm.spec.shares_vm_compute_pipe() {
+            vm.classic_compute_share.lock().detach(names_pipe, claim)
+        } else {
+            Some(claim.take())
+        };
+        let Some(pipe_claim) = last else { return names_pipe; };
+        let Some(mut pipe) = lease.pipe.lock().take() else { return names_pipe; };
+        pipe.stamp_base = lease.stamp_slot.current_stamp();
+        if fw.classic_comp_pipe_idle(&pipe) {
+            fw.finish_slot(lease.event_id);
+            fw.return_classic_comp_pipe(pipe);
+            fw.free_qid(lease.qid);
+        } else {
+            vm.note_quarantine();
+            fw.quarantine_classic_comp_pipe(pipe, vm.clone(), pipe_claim);
+        }
+        names_pipe
+    }
+
     fn wait_classic_recovery(fw: &Firmware) {
         if fw.is_classic_recovering() {
             for _ in 0..12_000 {
@@ -2755,36 +2887,6 @@ impl Vm {
 
     fn zero_internal(mem: &PinnedPages, len: usize) -> Result {
         mem.zero(0, len)
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn seed_uma_tables(
-        state: &PinnedPages,
-        list: &PinnedPages,
-        pool_gva: u64,
-    ) -> Result {
-        const CHUNK: usize = 0x1000;
-        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
-        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
-        for (mem, bytes, is_list) in [
-            (state, COMPUTE_STATE_BYTES, false),
-            (list, COMPUTE_LIST_BYTES, true),
-        ] {
-            let mut at = 0usize;
-            while at < bytes {
-                let n = (bytes - at).min(CHUNK);
-                for i in 0..n / 8 {
-                    put_u64(
-                        &mut chunk,
-                        i * 8,
-                        classic_uma_seed_qword(is_list, at / 8 + i, pool_gva),
-                    );
-                }
-                mem.write(at, &chunk[..n])?;
-                at += n;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn encode_classic_uma_manager_sized(
@@ -4095,16 +4197,16 @@ impl Vm {
         }
     }
 
-    pub(crate) fn drain_classic_render_timestamps_trylock(&self) {
+    pub(crate) fn take_classic_render_timestamps_trylock(
+        &self,
+        into: &mut crate::fence::TsDropList,
+    ) {
         if !self.has_classic_render_ts.load(Ordering::Acquire) {
             return;
         }
-        let slot = self
-            .classic_render_pipe
-            .try_lock()
-            .and_then(|g| g.as_ref().map(|st| st.stamp_slot.clone()));
-        if let Some(slot) = slot {
-            slot.drain_retired_timestamps();
+        let Some(pipe) = self.classic_render_pipe.try_lock() else { return };
+        if let Some(st) = pipe.as_ref() {
+            st.stamp_slot.take_retired_timestamps(into);
         }
     }
 

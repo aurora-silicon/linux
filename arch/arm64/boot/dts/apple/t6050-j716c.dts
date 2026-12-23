@@ -20,7 +20,7 @@
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
 #include "t6050-max.dtsi"
-#include "hwmon-fan-dual.dtsi"
+#include "t6050-hwmon-fan-dual.dtsi"
 
 / {
 	compatible = "apple,j716c", "apple,t6050", "apple,arm-platform";
@@ -244,16 +244,6 @@
 	 */
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
-
-	fan-f0ac {
-		apple,fan-mode = "F0md";
-		apple,fan-manual-control;
-	};
-
-	fan-f1ac {
-		apple,fan-mode = "F1md";
-		apple,fan-manual-control;
-	};
 
 	power-pstr {
 		apple,key-id = "PSTR";

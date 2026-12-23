@@ -1439,7 +1439,7 @@
 		status = "disabled";
 
 		mtp_hid: input@0 {
-			compatible = "apple,t6041-dockchannel-hid", "apple,dockchannel-hid";
+			compatible = "apple,dockchannel-hid";
 			reg = <0x0000 0x1000>,
 			      <0x4000 0x1000>,
 			      <0x8000 0x1000>,
@@ -1693,6 +1693,7 @@
 		resets = <&atcphy0>;
 		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1777,6 +1778,7 @@
 		resets = <&atcphy1>;
 		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 
@@ -1861,6 +1863,7 @@
 		resets = <&atcphy2>;
 		phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
+		snps,usb3_lpm_capable;
 		status = "disabled";
 	};
 

@@ -49,7 +49,7 @@ pub(crate) struct AsahiPlatformDriver;
 pub(crate) struct AsahiPlatformDriverData<'bound> {
     binding: crate::binding::Owner,
     _device: ARef<AsahiDrmDevice>,
-    _reg: drm::Registration<'bound, AsahiDrmDriver>,
+    _reg: Pin<KBox<drm::Registration<'bound, AsahiDrmDriver>>>,
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
     legacy: Option<Arc<dyn gpu::Gpu>>,
@@ -875,7 +875,14 @@ impl platform::Driver for AsahiPlatformDriver {
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
             ProbeConfig::M5 if legacy_m5 => return AsahiPlatformDriver::probe_m5(pdev),
             ProbeConfig::M5 => {
-                return AsahiPlatformDriver::probe_g17(pdev, Some(hw::t8142::config()))
+                let cfg = hw::t8142::config(pdev.as_ref()).ok_or_else(|| {
+                    dev_err!(
+                        pdev.as_ref(),
+                        "No T8142 GPU configuration matches the operating-points-v2 table\n"
+                    );
+                    ENODEV
+                })?;
+                return AsahiPlatformDriver::probe_g17(pdev, Some(cfg));
             }
         };
 
@@ -972,7 +979,8 @@ impl platform::Driver for AsahiPlatformDriver {
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
 
         // The DRM core created this card's debugfs directory when the device was registered;
         // publish the raw firmware statistics in it. drm_dev_unregister() removes the file, and
@@ -1028,7 +1036,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored in the platform data and unregistered when it is
         // dropped, after the backend has stopped the firmware.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 backend.stop();
@@ -1080,7 +1089,8 @@ impl AsahiPlatformDriver {
         });
         // SAFETY: The registration is stored and unregistered by platform data destruction.
         // G15 retains its firmware-visible state independently until reboot, even on error.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
         let raw_dev = pdev.as_ref().as_raw();
         let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
         let raw_stats = crate::sysfs_exports::register_qualified(
@@ -1125,7 +1135,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored and unregistered by platform data destruction,
         // which drops the runtime with it.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 backend.stop();
@@ -1196,7 +1207,8 @@ impl AsahiPlatformDriver {
         });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 dev_err!(pdev.as_ref(), "G17 DRM registration failed: {:?}\n", error);
@@ -1274,7 +1286,8 @@ impl AsahiPlatformDriver {
             });
             // SAFETY: The registration is stored and unregistered by platform data destruction.
             // The M5 firmware session retains its firmware-visible state until reboot.
-            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+            let reg = KBox::pin_init(reg, GFP_KERNEL)?;
             Ok(AsahiPlatformDriverData {
                 binding,
                 _device: reg.device().into(),
@@ -1323,7 +1336,8 @@ impl AsahiPlatformDriver {
             resources,
         });
         // SAFETY: registration is stored in bound platform data and never forgotten.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = KBox::pin_init(reg, GFP_KERNEL)?;
         let stats = gpu::Gpu::stats_snapshot(&*gpu);
         let raw_dev = pdev.as_ref().as_raw();
         let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
@@ -1380,7 +1394,8 @@ impl AsahiPlatformDriver {
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
-        let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
+        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data) };
+        let reg = match KBox::pin_init(reg, GFP_KERNEL) {
             Ok(reg) => reg,
             Err(error) => {
                 started.runtime.shutdown();

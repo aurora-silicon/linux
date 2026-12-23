@@ -976,7 +976,6 @@
 				compatible = "apple,mesa-fingerprint";
 				reg = <0>;
 				spi-max-frequency = <8000000>;
-				spi-cpol;
 				status = "disabled";
 			};
 		};
