@@ -5,7 +5,8 @@
  * see qspi-nvram.dtsi, which has to be included first.
  *
  * The controller stays disabled here. The boot loader enables the one that the
- * ADT names, disables the other flash, and sets the partition's size.
+ * ADT names, disables the other flash, and fills in and enables the partition.
+ * If it refuses the ADT's range, the partition stays off.
  */
 &spi1 {
 	flash@0 {
@@ -21,7 +22,9 @@
 
 			partition@700000 {
 				label = "nvram";
-				reg = <0x700000 0x100000>;
+				/* To be filled by the loader */
+				reg = <0x0 0x0>;
+				status = "disabled";
 			};
 
 			partition@0 {
