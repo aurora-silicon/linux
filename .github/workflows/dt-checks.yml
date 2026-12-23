@@ -171,6 +171,14 @@ jobs:
             --baseline-dtb-dir "$RUNNER_TEMP/dt/out-base/arch/arm64/boot/dts/apple" \
             2>&1 | tee "$RUNNER_TEMP/dt/sibling-drift.log"
 
+      # A part that a whole board lacks: the drift check above doesn't see it.
+      - name: Every Mac has the parts its type needs
+        if: ${{ !cancelled() && steps.dt.outputs.base != '' }}
+        run: |
+          python3 scripts/dtc/apple-board-parts-test.py
+          python3 scripts/dtc/apple-board-parts.py --report \
+            --dtb-dir "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple"
+
       # U-Boot can't start a Mac whose chip, die or device registers are missing
       # from its memory map (u-boot#156, u-boot#157). U-Boot's change goes first.
       - name: U-Boot's memory map covers every Mac
