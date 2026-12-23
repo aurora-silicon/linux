@@ -1288,16 +1288,26 @@ static ktime_t dcp_presented_v27(const struct dcp_flip_clock *clock,
  * a display plugged in after it, at whatever frame time, follows), starts
  * over; the frame time is the one of the commit the swap was
  * sent for, so a completion never reads the CRTC's mode.
+ *
+ * A built-in panel gets a fixed lead instead.  The longest lead that still
+ * missed was 1.7 ms on the M2 Air at 60 Hz and 1.9 ms on the M4 Pro at 120 Hz.
+ * And a panel that refreshes twice per frame shows a late swap half a frame
+ * later, so its misses don't look like the ones above.
  */
-static ktime_t dcp_flip_latch_v27(struct apple_dcp *dcp,
-				  const struct dcp_flip_clock *swap,
-				  ktime_t presented)
+#define DCP_PANEL_LATCH_NS (2 * NSEC_PER_MSEC)
+
+VISIBLE_IF_KUNIT ktime_t dcp_flip_latch_v27(struct apple_dcp *dcp,
+					    const struct dcp_flip_clock *swap,
+					    ktime_t presented)
 {
 	struct dcp_flip_latch *latch = &dcp->flip_latch;
 	u64 waited, frames, rem;
 
-	if (presented == KTIME_MIN || !dcp_external_swap_stamps(dcp) ||
-	    READ_ONCE(dcp->vrr_enabled))
+	if (presented == KTIME_MIN || READ_ONCE(dcp->vrr_enabled))
+		return presented;
+	if (dcp_has_panel(dcp))
+		return ktime_sub_ns(presented, DCP_PANEL_LATCH_NS);
+	if (!dcp_external_swap_stamps(dcp))
 		return presented;
 
 	if (!swap) {
