@@ -1230,7 +1230,16 @@ static void admac_free_chan_resources(struct dma_chan *chan)
 	if (!adchan->host->display)
 		admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
 					 adchan->carveout);
-	pm_runtime_put_autosuspend(adchan->host->dev);
+	/*
+	 * Without a power domain here, the audio driver has the AOP firmware cut
+	 * the power as soon as its last channel is released. The interrupt has
+	 * to be off by then, not after the autosuspend delay: the handler reads
+	 * registers first, and those reads fault without power.
+	 */
+	if (adchan->host->dev->pm_domain)
+		pm_runtime_put_autosuspend(adchan->host->dev);
+	else
+		pm_runtime_put_sync_suspend(adchan->host->dev);
 }
 
 static struct dma_chan *admac_dma_of_xlate(struct of_phandle_args *dma_spec,

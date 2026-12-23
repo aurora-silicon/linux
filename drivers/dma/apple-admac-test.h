@@ -3,6 +3,7 @@
  * The position of a cyclic transfer from the report ring and the residue,
  * at a period's end in particular.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 /* 512 frames of 6 channels of S24 in 32 bits, a 64-period buffer */
@@ -624,6 +625,48 @@ static struct admac_data *admac_test_sleep_alloc(struct kunit *test,
 	return ad;
 }
 
+static void admac_test_disable_rpm(void *dev)
+{
+	pm_runtime_dont_use_autosuspend(dev);
+	pm_runtime_disable(dev);
+}
+
+/*
+ * A controller the AOP firmware powers is runtime suspended, so its interrupt
+ * is off, once its last channel is released. One in a power domain of ours
+ * keeps the autosuspend delay.
+ */
+static void admac_release_suspends_firmware_powered(struct kunit *test)
+{
+	struct dev_pm_domain dummy_pd = {};
+	struct admac_data *ad;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "admac-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ad = admac_test_sleep_alloc(test, dev);
+	pm_runtime_set_autosuspend_delay(dev, 60 * MSEC_PER_SEC);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, admac_test_disable_rpm, dev), 0);
+
+	for (int i = 0; i < ad->nchannels; i++) {
+		tasklet_setup(&ad->channels[i].tasklet, admac_test_tasklet_cb);
+		KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);
+	}
+
+	admac_free_chan_resources(&ad->channels[0].chan);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
+	admac_free_chan_resources(&ad->channels[1].chan);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);
+	dev->pm_domain = &dummy_pd;
+	admac_free_chan_resources(&ad->channels[0].chan);
+	dev->pm_domain = NULL;
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
+}
+
 static void admac_resume_early_marks_lost_with_pm_domain(struct kunit *test)
 {
 	struct dev_pm_domain dummy_pd = {};
@@ -832,6 +875,7 @@ static void admac_tx_status_while_lost_uses_reported_pos(struct kunit *test)
 }
 
 static struct kunit_case admac_sleep_cases[] = {
+	KUNIT_CASE(admac_release_suspends_firmware_powered),
 	KUNIT_CASE(admac_resume_early_marks_lost_with_pm_domain),
 	KUNIT_CASE(admac_pause_captures_reported_pos),
 	KUNIT_CASE(admac_resume_lost_preserves_hw_ptr_playback),
