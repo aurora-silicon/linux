@@ -691,7 +691,11 @@ static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, current);
 	dcp->iomfb.deadline = jiffies + msecs_to_jiffies(10000);
 	mod_delayed_work(system_dfl_wq, &dcp->iomfb.timeout, msecs_to_jiffies(10000));
-	transaction->start(dcp, transaction);
+	/* A queued flip may predate withdrawal. Leave only the active one to drain. */
+	if (transaction->presentation && !dcp_peer_present_allowed_v27(dcp))
+		schedule_work(&dcp->vblank_wq);
+	else
+		transaction->start(dcp, transaction);
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 	return true;
@@ -722,6 +726,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_timeout(struct work_struct *work)
 	} else if (dcp->iomfb.active) {
 		timed_out = true;
 		WRITE_ONCE(dcp->crashed, true);
+		dcp_peer_timeout_v27(dcp);
 		dev_err(dcp->dev,
 			"IOMFB transaction timed out: cmd=%u oob=%u present=%u accepted=%u swap=%u\n",
 			dcp->ch_cmd.depth, dcp->ch_oobcmd.depth,
@@ -1170,7 +1175,8 @@ void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause)
 void iomfb_pause_peer(struct apple_dcp *dcp, bool pause)
 {
 	guard(mutex)(&dcp->iomfb.lock);
-	WRITE_ONCE(dcp->iomfb.peer_paused, pause);
+	if (pause || !READ_ONCE(dcp->peer_quarantined))
+		WRITE_ONCE(dcp->iomfb.peer_paused, pause);
 }
 
 /*
@@ -1233,11 +1239,12 @@ static int iomfb_admit_locked(struct apple_dcp *dcp, struct iomfb_transaction *t
 	bool sleep_v27_closed = READ_ONCE(dcp->sleep_v27_closed);
 
 	lockdep_assert_held(&dcp->iomfb.lock);
-	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped)
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->peer_quarantined) ||
+	    dcp->iomfb.stopped)
 		return -EIO;
 	if (transaction->presentation &&
 	    (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
-	     sleep_v27_closed))
+	     sleep_v27_closed || !dcp_peer_present_allowed_v27(dcp)))
 		return -EAGAIN;
 	if (sleep_v27_closed &&
 	    transaction->start != iomfb_v27_sleep_start &&
@@ -3195,7 +3202,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	struct dcp_method_entry resolved = *call;
 	int ret;
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	/* A KUnit test answers for the firmware. */
 	if (dcp->test_push) {
 		dcp->test_push(dcp, call, cb, cookie);
@@ -3203,7 +3210,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	}
 #endif
 
-	if (dcp_fail_stop(dcp) && READ_ONCE(dcp->crashed))
+	if (READ_ONCE(dcp->peer_quarantined) || (dcp_fail_stop(dcp) && READ_ONCE(dcp->crashed)))
 		return -EIO;
 
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
@@ -9021,6 +9028,16 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	}
 }
 
+/* Transfer the atomic transaction's reference before advancing the queue. */
+void iomfb_hold_scanout_h17p(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->iomfb.next_scanout) {
+		iomfb_dropped_add_h17p(dcp, dcp->iomfb.next_scanout);
+		dcp->iomfb.next_scanout = NULL;
+	}
+}
+
 /*
  * Keep the slots a present sends with its swap ID: its completion settles
  * dropped scanouts by them (iomfb_present_slots_h17p()), and must not take
@@ -9203,7 +9220,13 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 		return IOMFB_RETIRE_NONE;
 	if (check_channels_idle && !iomfb_channels_idle(dcp))
 		return IOMFB_RETIRE_NONE;
-	if (!dcp_present_retire_h17p(state, swap_id))
+	/* A D597 on just one engine can leave the other silent. Its own
+	 * abort ID slot lets stop drain even with a full retired table.
+	 * The scanout still moves to dropped until both engines stop.
+	 */
+	if (dcp_peer_swap_aborted_v27(dcp, swap_id))
+		dcp_present_abort_h17p(state, swap_id);
+	else if (!dcp_present_retire_h17p(state, swap_id))
 		return IOMFB_RETIRE_FULL;
 
 	*retired_swap_id = swap_id;
@@ -9217,10 +9240,7 @@ iomfb_retire_present_locked_h17p(struct apple_dcp *dcp,
 	iomfb_present_failed_h17p(dcp);
 	if (!iomfb_present_brightness_only_h17p(dcp)) {
 		dcp_unarm_retained_framebuffers(dcp, swap_id);
-		if (dcp->iomfb.next_scanout) {
-			iomfb_dropped_add_h17p(dcp, dcp->iomfb.next_scanout);
-			dcp->iomfb.next_scanout = NULL;
-		}
+		iomfb_hold_scanout_h17p(dcp);
 	}
 	iomfb_queue_advance(dcp);
 	return IOMFB_RETIRE_DONE;
@@ -9245,6 +9265,10 @@ bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp, u64 *attachment)
 		*attachment = dcp->present_state_h17p.attachment;
 		res = iomfb_retire_present_locked_h17p(dcp, true, false, false,
 						       &swap_id);
+		/* A full table leaves the paired present live for a terminal event. */
+		if (res == IOMFB_RETIRE_FULL && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		    READ_ONCE(dcp->peer_frames.active))
+			return false;
 	}
 	if (res == IOMFB_RETIRE_DONE)
 		dcp_peer_record_retired_v27(dcp, swap_id);
@@ -9947,6 +9971,8 @@ bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
 	 */
 	if (smp_load_acquire(&dcp->peer_transition_active) ||
 	    smp_load_acquire(&dcp->peer_frames.active) ||
+	    (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		(READ_ONCE(dcp->peer_tiling.vftg) || READ_ONCE(dcp->peer_stop_owed))) ||
 	    display == DCP_TYPEC_FW_REPLACED)
 		return false;
 	return true;

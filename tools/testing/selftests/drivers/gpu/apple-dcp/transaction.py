@@ -424,6 +424,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      return NULL;
     }
     static bool dcp_t6030_ext_native(const struct device_node *np) { return np->native; }
+    static bool dcp_t6031_output_usable(const struct device_node *np) { (void)np; return true; }
     static bool dcp_h17p_external_supported(struct device_node *np) { (void)np; return false; }
     static bool dcp_h17p_external_v27(struct device_node *np) { (void)np; return false; }
     static bool dcp_t6041_ext_enabled(void) { return false; }

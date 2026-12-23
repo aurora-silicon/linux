@@ -85,7 +85,19 @@ static struct attribute *dcp_peer_probe_attrs[] = {
 	NULL,
 };
 
+/* A dedicated pair is driven only by DRM and the firmware's merge decision. */
+static umode_t dcp_peer_probe_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (dcp && (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY ||
+		    dcp->hw.v27_peer_role == DCP_PEER_SECONDARY))
+		return 0;
+	return attr->mode;
+}
+
 static const struct attribute_group dcp_peer_probe_group = {
+	.is_visible = dcp_peer_probe_visible,
 	.attrs = dcp_peer_probe_attrs,
 };
 static const struct attribute_group *dcp_peer_probe_groups[] = {

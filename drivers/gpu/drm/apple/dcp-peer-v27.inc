@@ -126,14 +126,51 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 				     event, param, value);
 }
 
+static bool dcp_peer_allocating_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	return (dcp->peer_link == DCP_PEER_TRAINING || dcp->peer_link == DCP_PEER_ATTACHED) &&
+	       dcp->peer_attachment == READ_ONCE(dcp->typec_generation) &&
+	       !dcp->peer_release_pending && !dcp->peer_quarantined &&
+	       !dcp->peer_unbinding && !dcp->crashed &&
+	       dptx_service_available(&dcp->dptxport[0]);
+}
+
+static void dcp_peer_queue_withdraw_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_queue_withdraw_locked, dcp);
+	if (!dcp->peer_unbinding && !dcp->crashed)
+		mod_delayed_work(system_dfl_wq, &dcp->peer_withdraw_work, 0);
+}
+
+static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp);
+
 void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related)
 {
 	struct apple_dcp *peer;
 
 	guard(mutex)(&dcp_peer_lock);
 	peer = dcp->peer_reserved ?: dcp->peer_owner;
-	if (!peer || own == related || dcp->peer_unbinding || peer->peer_unbinding)
+	if (!peer || dcp->peer_unbinding || peer->peer_unbinding)
 		return;
+	if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
+		return;
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		if (!dcp_peer_allocating_locked(dcp) || peer->peer_owner != dcp ||
+		    dcp->peer_allocation != dcp->peer_generation)
+			return;
+		/* Do not replace the IDs in a live tiling rendezvous. */
+		if (own == related ||
+		    (dcp->peer_ids && (own != dcp->peer_tiling.display_id ||
+				       related != peer->peer_tiling.display_id))) {
+			dcp_peer_release_locked(dcp);
+			return;
+		}
+		dcp->peer_ids = dcp->peer_generation;
+	} else if (own == related) {
+		return;
+	}
 	/* D575 carries external display IDs, not crossbar endpoint indices. */
 	dcp->peer_tiling.display_id = own;
 	dcp->peer_tiling.display_id_valid = true;
@@ -145,7 +182,28 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 {
 	struct apple_dcp *released = NULL;
 
+	lockdep_assert_held(&dcp_peer_lock);
 	if (dcp->peer_reserved) {
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			/*
+			 * Revoke admission, but leave both halves of the current
+			 * frame and the tiling callbacks intact until paired stop.
+			 */
+			bool withdrawing = !dcp->peer_release_pending;
+
+			dcp->peer_ids = 0;
+			dcp->peer_release_pending = true;
+			if (dcp->peer_frames.active || dcp->peer_tiling.vftg ||
+			    dcp->peer_stop_owed) {
+				dcp_mode_invalidate(&dcp->mode_state);
+				if (withdrawing)
+					dcp_peer_queue_withdraw_locked(dcp);
+				return NULL;
+			}
+			if (dcp->peer_transition_active || dcp->crashed)
+				return NULL;
+			dcp->peer_allocation = 0;
+		}
 		/* A link-allocation release is not a DMA-stop acknowledgement.
 		 * Keep a prepared pair owned until the AP has powered both down.
 		 * Firmware may still need the tiling rendezvous state to stop.
@@ -158,6 +216,7 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 			return NULL;
 		}
 		released = dcp->peer_reserved;
+		dcp->peer_release_pending = false;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
 		memset(&released->peer_tiling, 0, sizeof(released->peer_tiling));
 		released->peer_owner = NULL;
@@ -166,6 +225,85 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 		dcp_fabric_pmp_idle(released);
 	}
 	return released;
+}
+
+/*
+ * The hybrid's fixed PHY and Type-C routes stay on the primary. Its peer
+ * has no connector and never takes a route. Unlike the automatic pool it
+ * has no idle power cycle, so only a running service can supply its caps.
+ */
+static bool dcp_peer_matches_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
+{
+	struct dptx_port *port = &dcp->dptxport[0];
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!peer || !READ_ONCE(peer->active) || peer->crashed || peer->peer_unbinding ||
+	    peer->peer_reserved || peer->fixed_phy || peer->nr_typec_routes ||
+	    peer->active_typec_route || (peer->connector && peer->connector->connected) ||
+	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
+	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
+	    !dcp_peer_index_allowed(dcp->index, peer->index) ||
+	    peer->dptx_die != dcp->dptx_die ||
+	    !peer->crtc || peer->crtc->base.dev != dcp->crtc->base.dev ||
+	    peer->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dptx_service_available(&peer->dptxport[0]) ||
+	    peer->dptxport[0].caps.width < port->caps.width ||
+	    peer->dptxport[0].caps.total_rate < port->caps.total_rate ||
+	    peer->dptxport[0].caps.active_rate < port->caps.active_rate ||
+	    peer->dptxport[0].connected || peer->dptxport[1].connected)
+		return false;
+
+	if (dcp->hw.v27_peer_role == DCP_PEER_AUTO)
+		return peer->hw.v27_peer_role == DCP_PEER_AUTO;
+
+	return dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	       peer->hw.v27_peer_role == DCP_PEER_SECONDARY &&
+	       !peer->peer_quarantined && !dcp->peer_quarantined &&
+	       port->caps.width && port->caps.total_rate && port->caps.active_rate &&
+	       READ_ONCE(dcp->pmp_display_acked) && READ_ONCE(peer->pmp_display_acked) &&
+	       dptx_service_available(port) && !peer->dptx_die &&
+	       !peer->connector && !peer->phy && !peer->dptxport[0].release_owed &&
+	       !peer->dptxport[1].release_owed &&
+	       !READ_ONCE(peer->sleep_v27_closed) &&
+	       READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_ON;
+}
+
+static bool dcp_peer_current_locked(struct apple_dcp *dcp, struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
+		return true;
+	return dcp->peer_link == DCP_PEER_ATTACHED && dcp_peer_allocating_locked(dcp) &&
+	       dcp->peer_reserved == peer && peer->peer_owner == dcp &&
+	       dcp->peer_allocation == dcp->peer_generation &&
+	       dcp->peer_ids == dcp->peer_generation &&
+	       dcp->peer_tiling.display_id_valid && peer->peer_tiling.display_id_valid &&
+	       dcp_peer_matches_v27(dcp, peer);
+}
+
+static bool dcp_peer_setup_allowed(struct apple_dcp *dcp, struct apple_dcp *peer)
+{
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
+		return true;
+	guard(mutex)(&dcp_peer_lock);
+	return dcp_peer_current_locked(dcp, peer);
+}
+
+/* AFK teardown is terminal for the service. Never wait on its RX thread. */
+void dcp_peer_service_lost_v27(struct apple_dcp *dcp)
+{
+	struct apple_dcp *owner;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY &&
+	    dcp->hw.v27_peer_role != DCP_PEER_SECONDARY)
+		return;
+	guard(mutex)(&dcp_peer_lock);
+	owner = dcp->peer_owner ?: dcp;
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		owner->peer_link = DCP_PEER_RETIRING;
+		dcp_mode_invalidate(&owner->mode_state);
+	}
+	dcp_peer_release_locked(owner);
 }
 
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
@@ -184,21 +322,30 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!dcp->hw.v27_dual_pipe_peer || port->unit || !dcp->crtc)
+	if (!dcp->hw.v27_peer_role || port->unit || !dcp->crtc)
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
 	memset(&r->allocation, 0, sizeof(r->allocation));
+	if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
+		return 0;
+
 	mutex_lock(&dcp_peer_lock);
 	if (dcp->peer_unbinding || dcp->crashed) {
 		mutex_unlock(&dcp_peer_lock);
 		return -ENODEV;
 	}
-	if (!extra || !(r->hints[0] & 1)) {
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && !dcp_peer_allocating_locked(dcp)) {
+		mutex_unlock(&dcp_peer_lock);
+		return 0;
+	}
+	if (!extra || (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		       (extra != 1 || (r->hints[0] & 2)))) {
 		struct device *peer_dev = NULL;
 
 		released = dcp_peer_release_locked(dcp);
-		if (released && !released->peer_unbinding &&
+		if (released && released->hw.v27_peer_role == DCP_PEER_AUTO &&
+		    !released->peer_unbinding &&
 		    READ_ONCE(released->ext_idle_state) != DCP_EXT_IDLE_CLOSED)
 			peer_dev = dcp_peer_idle_get_locked(released);
 		else
@@ -210,7 +357,6 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 				dcp_peer_idle_put_locked(released);
 			put_device(peer_dev);
 		}
-		memset(&r->allocation, 0, sizeof(r->allocation));
 		return 0;
 	}
 	/* This candidate implements a non-tiled, two-pipe reservation. Tiled
@@ -221,29 +367,18 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 	}
 	peer = dcp->peer_reserved;
+	if (peer && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	    (peer->peer_owner != dcp || dcp->peer_allocation != dcp->peer_generation ||
+	     !dcp_peer_matches_v27(dcp, peer))) {
+		dcp_peer_release_locked(dcp);
+		mutex_unlock(&dcp_peer_lock);
+		return 0;
+	}
 	if (!peer) {
 		drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
 			struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
-			/* A dedicated, unrouted peer cannot race Type-C's allocator
-			 * or a fixed connector's HPD handler in this bring-up step.
-			 */
-			if (!p || !p->active || p->crashed || p->peer_unbinding ||
-			    p->peer_owner || p->peer_reserved || p->fixed_phy ||
-			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
-			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
-			    p->nr_typec_routes || p->active_typec_route ||
-			    (p->connector && p->connector->connected) ||
-			    !dcp_peer_index_allowed(dcp->index, p->index) ||
-			    p->dptx_die != dcp->dptx_die ||
-			    !p->crtc || p->crtc->base.dev != dcp->crtc->base.dev ||
-			    p->fw_compat != DCP_FIRMWARE_V_27_0 ||
-			    !p->dptxport[0].enabled ||
-			    p->dptxport[0].caps.width < port->caps.width ||
-			    p->dptxport[0].caps.total_rate < port->caps.total_rate ||
-			    p->dptxport[0].caps.active_rate < port->caps.active_rate ||
-			    p->dptxport[0].connected || p->dptxport[1].connected ||
-			    !p->hw.v27_dual_pipe_peer)
+			if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner)
 				continue;
 			if (!peer || p->index < peer->index)
 				peer = p;
@@ -252,6 +387,10 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			mutex_unlock(&dcp_peer_lock);
 			dev_info(dcp->dev, "no eligible idle peer for %u extra pipe\n", extra);
 			return 0;
+		}
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			dcp->peer_allocation = dcp->peer_generation;
+			dcp->peer_ids = 0;
 		}
 		dcp->peer_reserved = peer;
 		peer->peer_owner = dcp;
@@ -307,6 +446,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * The extra pipe count supplies byte8. This is full dual-pipe, so the
 	 * T6050 limited-dual-pipe flag (byte9 bit1) remains clear.
 	 */
+	dcp->peer_release_pending = false;
 	r->primary_id = cpu_to_le32(dcp->index);
 	r->peer_id = cpu_to_le32(peer->index);
 	r->extra_pipes = extra;

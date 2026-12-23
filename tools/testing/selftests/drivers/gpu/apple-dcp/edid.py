@@ -1576,8 +1576,10 @@ struct dcpavserv {
 };
 struct dcp_announce { bool stopped; };
 struct dcp_desktop { bool ext_pipe_off; };
+enum { DCP_PEER_NONE, DCP_PEER_PRIMARY };
 struct apple_dcp {
     void *dev;
+    struct { int v27_peer_role; } hw;
     int fw_compat;
     bool main_display;
     bool desktop_external;
@@ -1653,6 +1655,14 @@ static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *dcp) { (void)d
 static void iomfb_present_lost(struct apple_dcp *dcp, bool keep) { (void)dcp; (void)keep; }
 static void dcp_fabric_pmp_idle(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_peer_unplug_v27(struct apple_dcp *dcp) { (void)dcp; return 0; }
+static void dcp_peer_retire_link(struct apple_dcp *dcp) { (void)dcp; }
+static bool dcp_peer_link_busy_v27(struct apple_dcp *dcp) { (void)dcp; return false; }
+static unsigned int peer_retries;
+static void dcp_peer_retry_hpd_v27(struct apple_dcp *dcp, u64 generation)
+{
+    assert(!dcp->hpd_mutex.locked && generation == dcp->typec_generation);
+    peer_retries++;
+}
 static void disconnected_hpd_event(void *conn) { (void)conn; }
 static void apple_connector_queue_release_crtc(void *conn) { (void)conn; }
 static void av_service_disconnect(struct apple_dcp *dcp) { (void)dcp; }
@@ -1682,7 +1692,9 @@ static int dptxport_set_hpd(struct apple_epic_service *svc, bool state)
     assert(svc != NULL);
     assert(!active_dcp->dcpavserv.lock.locked);
     if (active_dcp->placeholder_edid_wq.work.running) {
-        assert(active_dcp->hpd_mutex.locked);
+        /* A paired primary's peer calls take this lock: not held for it. */
+        assert(active_dcp->hpd_mutex.locked ==
+               (active_dcp->hw.v27_peer_role != DCP_PEER_PRIMARY));
         assert(active_dcp->typec_hpd_held);
         if (!state) {
             hpd_drops++;
@@ -1787,6 +1799,20 @@ int main(void)
     struct apple_dcp dcp;
     struct platform_device pdev = { .dcp = &dcp };
     int panel_con = 0, typec_con = 0;
+
+    /* A paired primary: calls without the lock, a failed one reconnects. */
+    for (unsigned int i = 0; i < 3; i++) {
+        init_dcp(&dcp, &svc);
+        dcp.hw.v27_peer_role = DCP_PEER_PRIMARY;
+        peer_retries = 0;
+        drop_ret = i == 1 ? -EIO : 0;
+        assert_ret = i == 2 ? -EIO : 0;
+        dcp_retry_missing_edid(&dcp);
+        run_hpd_work(&dcp);
+        assert(hpd_drops == 1 && hpd_asserts == (i != 1));
+        assert(peer_retries == (i != 0));
+    }
+    peer_retries = 0;
 
     /* (a) Passive retries run first; HPD pulse triggers only after exhaustion. */
     init_dcp(&dcp, &svc);
