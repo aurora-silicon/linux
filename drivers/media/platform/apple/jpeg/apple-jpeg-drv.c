@@ -1084,9 +1084,9 @@ static int aj_dec_g_selection(struct file *file, void *priv, struct v4l2_selecti
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE:
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 		s->r = (struct v4l2_rect){ 0, 0, hdr.width, hdr.height };
 		return 0;
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		s->r = (struct v4l2_rect){ 0, 0, ctx->dst.width, ctx->dst.height };
 		return 0;
@@ -1942,6 +1942,18 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
+			   struct v4l2_selection *s)
+{
+	struct file file = { .private_data = &ctx->fh };
+
+	ctx->src.width = width;
+	ctx->src.height = height;
+	aj_dec_fill_cap(ctx, &ctx->dst);
+	return aj_dec_g_selection(&file, NULL, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_dec_selection);
 
 int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg)
 {

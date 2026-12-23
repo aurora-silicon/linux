@@ -2320,6 +2320,32 @@ static void apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test(struct
 	KUNIT_EXPECT_FALSE(test, cap_restart);
 }
 
+/* 4:2:0 decodes whole 16x16 blocks: the buffer is larger than the picture. */
+static void apple_jpeg_dec_selection_test(struct kunit *test)
+{
+	static const struct {
+		u32 target, width, height;
+	} cases[] = {
+		{ V4L2_SEL_TGT_COMPOSE, 1918, 1078 },
+		{ V4L2_SEL_TGT_COMPOSE_DEFAULT, 1918, 1078 },
+		{ V4L2_SEL_TGT_COMPOSE_PADDED, 1920, 1088 },
+		{ V4L2_SEL_TGT_COMPOSE_BOUNDS, 1920, 1088 },
+	};
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx = aj_test_setup_dec_m2m(test, "aj-selection", &m2m_ctx);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_selection s = {
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+			.target = cases[i].target,
+		};
+
+		KUNIT_ASSERT_EQ(test, aj_kunit_dec_selection(ctx, 1918, 1078, &s), 0);
+		KUNIT_EXPECT_EQ_MSG(test, s.r.width, cases[i].width, "target %#x", s.target);
+		KUNIT_EXPECT_EQ_MSG(test, s.r.height, cases[i].height, "target %#x", s.target);
+	}
+}
+
 static void apple_jpeg_low_quality_quant_job_test(struct kunit *test)
 {
 	static const u32 qualities[] = { 1, 38, 43 };
@@ -2494,6 +2520,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_reverse_streamoff_clears_drain_after_drc_test),
 	KUNIT_CASE(apple_jpeg_output_seek_clears_empty_drc_wedge_test),
 	KUNIT_CASE(apple_jpeg_output_seek_after_adopt_preserves_drc_restart_test),
+	KUNIT_CASE(apple_jpeg_dec_selection_test),
 	KUNIT_CASE(apple_jpeg_low_quality_quant_job_test),
 	KUNIT_CASE(apple_jpeg_decode_chroma_stride_tile_bound_test),
 	KUNIT_CASE(apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test),
