@@ -1665,6 +1665,7 @@ struct apr_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *profile;
 	struct v4l2_pix_format_mplane src_fmt;
+	struct v4l2_pix_format_mplane client_fmt;	/* decoder: OUTPUT as set */
 	struct v4l2_pix_format_mplane dst_fmt;
 	const struct apr_fmt *raw;
 	bool decode;
@@ -2934,28 +2935,36 @@ static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 		apr_fill_colorimetry(pix);
 }
 
-/* The decoder does not convert colours: CAPTURE has those of the stream. */
-static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
-			     const struct v4l2_pix_format_mplane *src,
-			     const struct apr_fmt *fmt)
+static void apr_copy_colorimetry(struct v4l2_pix_format_mplane *dst,
+				 const struct v4l2_pix_format_mplane *src)
 {
 	dst->colorspace = src->colorspace;
 	dst->xfer_func = src->xfer_func;
 	dst->ycbcr_enc = src->ycbcr_enc;
 	dst->quantization = src->quantization;
+}
+
+/* The decoder does not convert colours: CAPTURE has those of the stream. */
+static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
+			     const struct v4l2_pix_format_mplane *src,
+			     const struct apr_fmt *fmt)
+{
+	apr_copy_colorimetry(dst, src);
 	apr_fill_raw(dst, fmt);
 }
 
 /*
  * Take over what a frame header says of the colours, in the codes of ITU-T
  * H.273. Code 2 (unspecified), and codes V4L2 has no name for, leave what the
- * client set.
+ * client set, not what the stream before said.
  */
 static void apr_stream_colorimetry(struct v4l2_pix_format_mplane *pix,
+				   const struct v4l2_pix_format_mplane *client,
 				   const struct apr_prores_info *info)
 {
 	u32 colorspace = V4L2_COLORSPACE_DEFAULT;
 
+	apr_copy_colorimetry(pix, client);
 	switch (info->primaries) {
 	case 1:
 		colorspace = V4L2_COLORSPACE_REC709;
@@ -3006,16 +3015,19 @@ static void apr_stream_colorimetry(struct v4l2_pix_format_mplane *pix,
 
 #if IS_ENABLED(CONFIG_KUNIT)
 /*
- * What a decoder makes of an OUTPUT format, of a frame header if there is one,
- * and then of a CAPTURE format.
+ * What a decoder makes of an OUTPUT format, of the frame headers of @count
+ * streams, and then of a CAPTURE format.
  */
 void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
-			   const struct apr_prores_info *info,
+			   const struct apr_prores_info *info, unsigned int count,
 			   struct v4l2_pix_format_mplane *raw)
 {
+	struct v4l2_pix_format_mplane client;
+
 	apr_fill_decode_coded(coded);
-	if (info)
-		apr_stream_colorimetry(coded, info);
+	client = *coded;
+	while (count--)
+		apr_stream_colorimetry(coded, &client, info++);
 	if (coded->pixelformat == V4L2_PIX_FMT_PRORES_RAW)
 		apr_fill_raw_bayer(raw);
 	else
@@ -3034,6 +3046,7 @@ static void apr_reset_fmts(struct apr_ctx *ctx)
 		ctx->src_fmt.plane_fmt[0].sizeimage =
 			apr_coded_size(1920, 1080, false);
 		apr_fill_decode_coded(&ctx->src_fmt);
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->dst_fmt = ctx->src_fmt;
 		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 	} else {
@@ -3202,6 +3215,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	apr_try_fmt_out(file, priv, f);
 	ctx->src_fmt = f->fmt.pix_mp;
 	if (ctx->decode) {
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->raw_decode = ctx->src_fmt.pixelformat ==
 				  V4L2_PIX_FMT_PRORES_RAW;
 		ctx->source_valid = false;
@@ -3490,7 +3504,7 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 	if (ctx->raw_decode) {
 		apr_fill_raw_bayer(&ctx->dst_fmt);
 	} else {
-		apr_stream_colorimetry(&ctx->src_fmt, info);
+		apr_stream_colorimetry(&ctx->src_fmt, &ctx->client_fmt, info);
 		apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
 	}
 }

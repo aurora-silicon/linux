@@ -331,7 +331,7 @@ void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
-			   const struct apr_prores_info *info,
+			   const struct apr_prores_info *info, unsigned int count,
 			   struct v4l2_pix_format_mplane *raw);
 struct apr_bounce;
 struct apr_dev;
