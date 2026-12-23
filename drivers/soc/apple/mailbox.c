@@ -737,16 +737,6 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_recv_nowait);
 
-int apple_mbox_recv_waiting(struct apple_mbox *mbox)
-{
-	if (READ_ONCE(mbox->removing) || !READ_ONCE(mbox->active))
-		return -ENODEV;
-	if (mbox->hw->is_ascwrap_v8)
-		return -EOPNOTSUPP;
-	return !apple_mbox_rx_empty(mbox, readl_relaxed(mbox->regs + mbox->hw->i2a_control));
-}
-EXPORT_SYMBOL_GPL(apple_mbox_recv_waiting);
-
 int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		    bool atomic)
 {

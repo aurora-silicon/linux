@@ -30,8 +30,9 @@ struct macsmc_test_context {
 	unsigned int outbox_in, outbox_out;
 	u32 event_at_key;
 	bool event_before_idle, event_behind_idle;
-	/* RTKit took an event out of it; AP IDLE's answer was left in it. */
-	bool event, idle_left;
+	/* RTKit took an event out of it. */
+	bool event;
+	int idle_result;
 	/* Sleeps ended for an event that was read. */
 	unsigned int ended;
 	/* The wait for a quiet port: its steps, and up to which one events come. */
@@ -1259,13 +1260,14 @@ static int macsmc_test_saved_ap_idle(struct apple_smc *smc, u64 *sent, u64 *ack)
 	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
 		ctx->seen[ctx->seen_count++] = MACSMC_TEST_AP_IDLE;
 	*sent = 1;
+	if (ctx->event_before_idle)
+		ctx->event = true;
+	if (ctx->idle_result)
+		return ctx->idle_result;
 	*ack = 2;
 	if (ctx->event_behind_idle)
 		macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
-	if (ctx->event_before_idle)
-		ctx->event = true;
-	ctx->idle_left = ctx->event;
-	return ctx->event;
+	return 0;
 }
 
 static bool macsmc_test_saved_event(struct apple_smc *smc)
@@ -1298,7 +1300,7 @@ static struct apple_smc *macsmc_test_saved_scope(struct kunit *test)
 	ctx->outbox_in = 0;
 	ctx->outbox_out = 0;
 	ctx->event = false;
-	ctx->idle_left = false;
+	ctx->idle_result = 0;
 	ctx->event_at_key = 0;
 	ctx->event_before_idle = false;
 	ctx->event_behind_idle = false;
@@ -1325,7 +1327,7 @@ static int macsmc_test_commit(void *data)
 	int ret = apple_smc_sleep_commit_notice(data, &sent, &ack);
 
 	/* The sleep driver takes the notice for given only with both. */
-	return ret ?: (sent && ack >= sent ? 0 : -EPROTO);
+	return ret < 0 || (sent && ack >= sent) ? ret : -EPROTO;
 }
 
 static int macsmc_test_late(void *data)
@@ -1337,7 +1339,7 @@ static int macsmc_test_late(void *data)
 
 /*
  * Past the point of no return, an event must still end the sleep: it waits in the outbox, or, if
- * the lane had to read it, the answer to AP IDLE does.
+ * the lane had to read it, the sleep driver hears of it (1).
  */
 static void macsmc_commit_event_test(struct kunit *test)
 {
@@ -1347,7 +1349,6 @@ static void macsmc_commit_event_test(struct kunit *test)
 	/* Nothing happens: the sleep has nothing to return for. */
 	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
 	KUNIT_EXPECT_TRUE(test, smc->ap_notified);
-	KUNIT_EXPECT_FALSE(test, ctx->idle_left);
 	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
 	KUNIT_ASSERT_EQ(test, ctx->seen_count, 3U);
 	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(pmVC));
@@ -1366,16 +1367,22 @@ static void macsmc_commit_event_test(struct kunit *test)
 	/* In front of slpa's reply, which has to be read. */
 	smc = macsmc_test_saved_scope(test);
 	ctx->event_at_key = SMC_KEY(MBSE);
-	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
 	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
-	KUNIT_EXPECT_TRUE(test, ctx->idle_left);
 	KUNIT_EXPECT_EQ(test, ctx->seen_count, 3U);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, 0);
 
 	/* While the answer to AP IDLE is awaited. */
 	smc = macsmc_test_saved_scope(test);
 	ctx->event_before_idle = true;
-	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
-	KUNIT_EXPECT_TRUE(test, ctx->idle_left);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
+
+	/* An event is no excuse for an SMC that doesn't answer: that stays the caller's panic. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	ctx->idle_result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, -ETIMEDOUT);
 
 	/* This lane is past refusing: the PM core has no part in it. */
 	KUNIT_EXPECT_FALSE(test, smc->sleep_told);
@@ -1418,13 +1425,12 @@ static void macsmc_saved_pmvc_event_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smc->saved_committed);
 
 	/* The notice follows, without a third pmVC, and the event still ends the sleep. */
-	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
 	KUNIT_ASSERT_EQ(test, ctx->seen_count, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(pmVC));
 	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(pmVC));
 	KUNIT_EXPECT_EQ(test, ctx->seen[2], SMC_KEY(MBSE));
 	KUNIT_EXPECT_EQ(test, ctx->seen[3], (u32)MACSMC_TEST_AP_IDLE);
-	KUNIT_EXPECT_TRUE(test, ctx->idle_left);
 
 	/* Not after AP IDLE. */
 	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_pmvc), -EINVAL);
