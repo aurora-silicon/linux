@@ -179,7 +179,6 @@ struct dcp_backlight_state {
 	 * without a loader report is not known until a present carries a level.
 	 */
 	bool level_known;
-	bool report_valid;
 };
 
 /* The level a present carries, and the same in whole nits for reports. */
@@ -247,7 +246,6 @@ static inline int dcp_bl_init(struct dcp_backlight_state *state, u32 maximum,
 		.reported = nits,
 		.ready = true,
 		.level_known = inherited_valid,
-		.report_valid = inherited_valid,
 	};
 	return 0;
 }
@@ -307,7 +305,6 @@ static inline bool dcp_bl_report(struct dcp_backlight_state *state, u32 nits)
 	if (!state->ready || nits > state->maximum)
 		return false;
 	state->reported = nits;
-	state->report_valid = true;
 	if (state->controlled || state->level_known)
 		return false;
 	return dcp_bl_seed(state, nits);

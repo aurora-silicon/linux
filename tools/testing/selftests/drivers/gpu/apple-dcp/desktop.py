@@ -925,7 +925,7 @@ static void report(struct dcp_backlight_state *s,u32 nits)
     assert(s->target==before.target && s->level_q16==before.level_q16 && s->actual_q16==before.actual_q16);
     assert(!memcmp(&s->ramp,&before.ramp,sizeof(s->ramp)));
     assert(s->dirty==before.dirty && s->in_flight==before.in_flight && s->sequence==before.sequence);
-    assert(s->report_valid && s->reported==nits);
+    assert(s->reported==nits);
 }
 static void swap(struct dcp_backlight_state *s,u64 now,u32 *id,u32 *previous,bool up)
 {
