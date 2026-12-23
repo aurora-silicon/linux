@@ -100,7 +100,6 @@ fn pair(graph: &[Arc<FwObject>], state: usize, ring: usize) -> Ring {
 pub(crate) fn build(
     dev: &device::Device,
     adt: &GpuAdt,
-    cfg: &super::Config,
     regs: &super::regs::Regs,
     enabled_cores: u32,
     allow_idle: bool,
