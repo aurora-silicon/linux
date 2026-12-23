@@ -2180,10 +2180,30 @@ static const char rtl8169_gstrings[][ETH_GSTRING_LEN] = {
 	"tx_underrun",
 };
 
+static const char rtl8127_gstrings[][ETH_GSTRING_LEN] = {
+	"rx_runt",
+	"rx_mac_filtered",
+	"rx_tcam_dropped",
+	"tx_desc_unavailable",
+	"rx_desc_unavailable",
+	"tx_pause_on",
+	"tx_pause_off",
+	"tx_pause_all",
+	"rx_pause_on",
+	"rx_pause_off",
+	"rx_pause_all",
+	"tx_deferred",
+	"tx_underrun32",
+};
+
 static int rtl8169_get_sset_count(struct net_device *dev, int sset)
 {
+	struct rtl8169_private *tp = netdev_priv(dev);
+
 	switch (sset) {
 	case ETH_SS_STATS:
+		if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+			return ARRAY_SIZE(rtl8169_gstrings) + ARRAY_SIZE(rtl8127_gstrings);
 		return ARRAY_SIZE(rtl8169_gstrings);
 	default:
 		return -EOPNOTSUPP;
@@ -2276,13 +2296,36 @@ static void rtl8169_get_ethtool_stats(struct net_device *dev,
 	data[10] = le32_to_cpu(counters->rx_multicast);
 	data[11] = le16_to_cpu(counters->tx_aborted);
 	data[12] = le16_to_cpu(counters->tx_underrun);
+
+	if (tp->mac_version != RTL_GIGA_MAC_VER_80)
+		return;
+
+	data += ARRAY_SIZE(rtl8169_gstrings);
+	data[0] = le32_to_cpu(counters->rx_runt);
+	data[1] = le32_to_cpu(counters->rx_mac_missed);
+	data[2] = le32_to_cpu(counters->rx_tcam_dropped);
+	data[3] = le32_to_cpu(counters->tdu);
+	data[4] = le32_to_cpu(counters->rdu);
+	data[5] = le32_to_cpu(counters->tx_pause_on);
+	data[6] = le32_to_cpu(counters->tx_pause_off);
+	data[7] = le32_to_cpu(counters->tx_pause_all);
+	data[8] = le32_to_cpu(counters->rx_pause_on);
+	data[9] = le32_to_cpu(counters->rx_pause_off);
+	data[10] = le32_to_cpu(counters->rx_pause_all);
+	data[11] = le32_to_cpu(counters->tx_deferred);
+	data[12] = le32_to_cpu(counters->tx_underrun32);
 }
 
 static void rtl8169_get_strings(struct net_device *dev, u32 stringset, u8 *data)
 {
-	switch(stringset) {
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	switch (stringset) {
 	case ETH_SS_STATS:
 		memcpy(data, rtl8169_gstrings, sizeof(rtl8169_gstrings));
+		if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+			memcpy(data + sizeof(rtl8169_gstrings), rtl8127_gstrings,
+			       sizeof(rtl8127_gstrings));
 		break;
 	}
 }
