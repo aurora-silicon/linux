@@ -2798,9 +2798,20 @@ int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *pee
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	ret = ane_h16_session_enter(&b->session, false);
+	/*
+	 * Boot a parked engine, but never wait for a system sleep here: the peer
+	 * calls with its own locks held (the ISP its video lock), and a task
+	 * frozen in that wait would keep them across the sleep. A peer that
+	 * comes during one goes without.
+	 */
+	ret = ane_fw_session_wake(b, NULL);
 	if (ret)
 		goto put;
+	mutex_lock(b->session.lock);
+	if (b->session.asleep || b->session.parked || READ_ONCE(b->in_sleep)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
 	if (b->peer_on) {
 		ret = -EBUSY;
 		goto unlock;
@@ -4535,9 +4546,38 @@ static void ane_fw_first_bringup_in_sleep_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, b->session.quarantined);
 }
 
+/*
+ * The peer attaches with its video lock held, and its device suspend takes
+ * that lock: attaching during a system sleep must not wait for the sleep's end.
+ */
+static void ane_fw_attach_in_sleep_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_test_backend(test);
+	struct ane_fw_test_attach t = {};
+
+	b->stage = ANE_STAGE_PROGRAM;
+	b->in_sleep = true;
+	b->session.wake_blocked = true;
+	ane_fw_test_start_attach(test, &t, b);
+	KUNIT_EXPECT_NE_MSG(test, wait_for_completion_timeout(&t.done, 2 * HZ), 0,
+			    "the attach waits for the end of the system sleep");
+	/* End the sleep for an attach that waits; it then finds a peer. */
+	if (!completion_done(&t.done) && !t.ret) {
+		b->peer_on = true;
+		b->parked = false;
+		WRITE_ONCE(b->session.parked, false);
+		ane_h16_session_sleep(&b->session, false);
+		wait_for_completion(&t.done);
+	}
+	KUNIT_EXPECT_EQ(test, t.ret, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(b->session.lock));
+	KUNIT_EXPECT_EQ(test, atomic_read(&b->pdev->dev.power.usage_count), 0);
+}
+
 static struct kunit_case ane_fw_cold_attach_cases[] = {
 	KUNIT_CASE(ane_fw_first_bringup_sleep_lock_test),
 	KUNIT_CASE(ane_fw_first_bringup_in_sleep_test),
+	KUNIT_CASE(ane_fw_attach_in_sleep_test),
 	{}
 };
 
