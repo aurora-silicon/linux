@@ -2527,8 +2527,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
  * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
  * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
- * the base, writes 8 bytes per entry from base + 0x10000. Any set bit of
- * PMP-STATUS indicates running, and no request is written before the PMP starts.
+ * the base, writes 8 bytes per entry from base + 0x10000; PTD words are read
+ * 64 bits wide. Any set bit of PMP-STATUS indicates running, and no request is
+ * written before the PMP starts.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	PMP_PTD_OFFSETS(480, 488),
@@ -2537,6 +2538,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.dvfs_count = 48,
 	.fast_die = PMP_FLOOR_READ(600),
 	.fast_die_lanes = 3,
+	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
 };
