@@ -3831,16 +3831,24 @@ impl Vm {
         (Some(st), mapped)
     }
 
-    fn map_classic_slot(pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64)) -> Result {
+    fn map_classic_slot(
+        pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64), g15_abi: bool,
+    ) -> Result {
+        let gpu_only = classic_gpu_only_pte(g15_abi);
         for (base_va, pages) in [
             (sl.pre_gva[0], sl.pre0.pages()),
             (sl.pre_gva[1], sl.pre1.pages()),
             (sl.pre_gva[2], sl.pre2.pages()),
             (sl.heap_gva, sl.heap_meta.pages()),
+            (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
+        ] {
+            Self::map_within_attr(pt, span, base_va, pages, gpu_only)?;
+        }
+        /* The CPU zeroes the TPC buffer after a GPU recovery, while it is mapped. */
+        for (base_va, pages) in [
             (sl.aux_gva, sl.aux.pages()),
             (sl.scene_list_gva, sl.scene_list.pages()),
             (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
-            (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
             (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
         ] {
             Self::map_within(pt, span, base_va, pages)?;
@@ -3889,7 +3897,7 @@ impl Vm {
                         .iter()
                         .zip(ranges[6 + old_len..6 + target].iter())
                     {
-                        Self::map_classic_slot(&mut g.pt, sl, span)?;
+                        Self::map_classic_slot(&mut g.pt, sl, span, is_g15_abi)?;
                     }
                     Ok(g.binding.asid())
                 })();
@@ -4084,7 +4092,7 @@ impl Vm {
                 .iter()
                 .zip(ranges[6..].iter())
             {
-                Self::map_classic_slot(&mut g.pt, sl, span)?;
+                Self::map_classic_slot(&mut g.pt, sl, span, rp.is_g15_abi)?;
             }
             if let Some(ref ct) = rp.ct {
                 Self::map_within_attr(
