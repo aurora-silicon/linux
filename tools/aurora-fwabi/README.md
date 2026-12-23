@@ -601,3 +601,30 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
   old tags have other sizes on H17P, so the check tells a missed
   renumbering apart. On other firmware T8140 stays on its pinned H17P
   backend.
+
+## Can this kernel start a given Mac?
+
+`start-proof-kernel.py` (suite `fwabi-start-proof-kernel`) answers without the
+hardware. For each board it reads the compiled device tree, the resolved
+configuration, the sources that configuration builds and the board's public ADT
+dump, and prints one JSON object per check:
+
+- every CPU, the interrupt controller, timer, watchdog and NVMe controller is
+  there, and everything each one refers to (clocks, power domains, DARTs,
+  mailboxes, SART, pins, parents) exists, is enabled and has a built driver;
+- the same for the keyboard, USB, Wi-Fi and SMC, and for the display and GPU;
+- registers, interrupts and DART streams of those devices are the ADT's;
+- the display gate serves this SoC and the GPU driver has a chip entry for it.
+
+`level` says what a failure costs (start, input, graphics, extra). `needs` lists
+the nodes the boot loader must enable, for the boot loader's half of the proof.
+`null` means the inputs cannot answer, which is not a pass. `soc-list` lines name
+files that mention a SoC's cousin but not the SoC: read those by hand.
+
+    make O=out LLVM=1 ARCH=arm64 aurora_dist_defconfig asahi.config aurora-dist.config
+    make O=out LLVM=1 ARCH=arm64 dtbs
+    tools/aurora-fwabi/start-proof-kernel.py --config out/.config \
+        --dtb-dir out/arch/arm64/boot/dts/apple --adt-dir adt-collection --summary
+
+It does not see power-domain offsets (the public dumps leave out `/arm-io/pmgr`'s
+tables), timing, firmware behaviour, or an error the ADT shares.
