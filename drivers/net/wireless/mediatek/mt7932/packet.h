@@ -16,7 +16,7 @@ struct mt7932_rx_frame {
 	u8 channel, amsdu, sec_mode, bss;
 	enum nl80211_band band;
 	bool translated, group4, signal_valid, rate_valid, unicast;
-	bool cipher_mismatch;
+	bool cipher_mismatch, amsdu_forged;
 };
 
 /* RX descriptor word1: the cipher the hardware decrypted the frame with (0
@@ -114,6 +114,12 @@ static inline int mt7932_rx_frame(const u8 *packet, size_t size, struct mt7932_r
 		return -EMSGSIZE;
 	out->data = packet + offset;
 	out->length = length - offset;
+	/* The A-MSDU flag of a frame isn't authenticated. If somebody set it on
+	 * a frame that holds a single MSDU, the LLC/SNAP header is taken for the
+	 * destination address of the first subframe. Header translation leaves
+	 * that address where it is.
+	 */
+	out->amsdu_forged = out->amsdu == 3 && ether_addr_equal(out->data, rfc1042_header);
 	if (!out->translated) {
 		out->frame_control = get_unaligned_le16(out->data);
 		out->sequence_control = get_unaligned_le16(out->data + 22);
@@ -204,24 +210,48 @@ static inline int mt7932_data_header(u8 out[64], const u8 *ethernet, size_t leng
 struct mt7932_duplicate {
 	u16 sequence;
 	bool valid, retry_amsdu;
+	/* Drop the rest of an A-MSDU that began with a forged subframe. */
+	bool amsdu_forged;
 };
+
+/* Unicast QoS data is numbered per TID; the last entry is for the rest. */
+static inline unsigned int mt7932_rx_domain(const struct mt7932_rx_frame *frame)
+{
+	if (frame->group4 && frame->unicast && (frame->frame_control & 0xfc) == 0x88)
+		return frame->qos_control & 15;
+	return 16;
+}
+
+/* Subframes arrive as records of their own: 3 is the first of an A-MSDU, 2 one
+ * in the middle and 1 the last. A first one or an ordinary frame (0) begins
+ * something new.
+ */
+static inline bool mt7932_rx_amsdu_forged(struct mt7932_duplicate cache[17],
+					  const struct mt7932_rx_frame *frame)
+{
+	struct mt7932_duplicate *entry = &cache[mt7932_rx_domain(frame)];
+
+	if (!frame->amsdu || frame->amsdu == 3)
+		entry->amsdu_forged = frame->amsdu_forged;
+	return entry->amsdu_forged;
+}
 
 /* RX consumer alone owns this association-local cache. */
 static inline bool mt7932_rx_duplicate(struct mt7932_duplicate cache[17],
 				       const struct mt7932_rx_frame *frame)
 {
 	struct mt7932_duplicate *entry;
-	unsigned int index = 16;
 	u16 sequence;
 	bool retry;
 
 	if (!frame->group4) {
-		cache[16] = (struct mt7932_duplicate) { .valid = true };
+		cache[16] = (struct mt7932_duplicate) {
+			.valid = true,
+			.amsdu_forged = cache[16].amsdu_forged,
+		};
 		return false;
 	}
-	if (frame->unicast && (frame->frame_control & 0xfc) == 0x88)
-		index = frame->qos_control & 15;
-	entry = &cache[index];
+	entry = &cache[mt7932_rx_domain(frame)];
 	sequence = frame->sequence_control >> 4;
 	retry = frame->frame_control & (1U << 11);
 	if (retry && entry->valid && entry->sequence == sequence) {
@@ -240,10 +270,11 @@ static inline bool mt7932_rx_duplicate(struct mt7932_duplicate cache[17],
 enum mt7932_rx_verdict {
 	MT7932_RX_ACCEPT,
 	MT7932_RX_UNPROTECTED,
+	MT7932_RX_AMSDU_FORGED,
 	MT7932_RX_DUPLICATE,
 };
 
-/* Rejected protection must not record a sequence as successfully received.
+/* A rejected frame must not record a sequence as successfully received.
  * Otherwise a later decrypted retry can be discarded as a duplicate even
  * though no copy of its Ethernet payload reached the network stack.
  */
@@ -253,6 +284,8 @@ mt7932_rx_filter(struct mt7932_duplicate cache[17],
 {
 	if (!mt7932_rx_protection_ok(frame, open))
 		return MT7932_RX_UNPROTECTED;
+	if (mt7932_rx_amsdu_forged(cache, frame))
+		return MT7932_RX_AMSDU_FORGED;
 	if (mt7932_rx_duplicate(cache, frame))
 		return MT7932_RX_DUPLICATE;
 	return MT7932_RX_ACCEPT;
