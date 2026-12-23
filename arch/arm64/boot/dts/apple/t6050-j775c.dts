@@ -463,47 +463,8 @@
 	/delete-property/ apple,bw-scratch;
 };
 
-/* The second video encoder. Of the Macs that have one, only this one has tested it. */
-&ps_venc1_sys {
-	status = "okay";
-};
-
-&ps_venc1_dma {
-	status = "okay";
-};
-
-&ps_venc1_pipe4 {
-	status = "okay";
-};
-
-&ps_venc1_pipe5 {
-	status = "okay";
-};
-
-&ps_venc1_me0 {
-	status = "okay";
-};
-
-&ps_venc1_me1 {
-	status = "okay";
-};
-
-&ave1_dart {
-	reg-names = "dart", "dapf";
-	status = "okay";
-};
-
-&ave1_dart1 {
-	reg-names = "dart", "auxiliary";
-	status = "okay";
-};
-
-&ave1 {
-	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>, <&ps_venc1_pipe5>,
-			<&ps_venc1_me0>, <&ps_venc1_me1>, <&pmc_soc_max>;
-	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
-	status = "okay";
-};
+/* The second video encoder. */
+#include "t6050-max-media.dtsi"
 
 /*
  * The display ADMACs run with the plain T8140 profile here. The display profile of the other
