@@ -807,6 +807,7 @@ ASAHI_TESTS = {
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
+    'bcm4377-periph-sleep-tests.py': [([], PASS)],
     # The old revision is the board-gated one (J493 only), before the chip flag.
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '8935b9f50620e'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
