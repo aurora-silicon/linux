@@ -17,7 +17,9 @@
 #include <linux/fcntl.h>
 #include <linux/fdtable.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/math.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
@@ -3141,6 +3143,125 @@ static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, asc_test_wait_rpm_suspended(dev, 1000));
 }
 
+/* The minimum off time of the ASE core domain, as the driver sets it. */
+#define ASC_TEST_ASE_MIN_OFF_US	500
+
+static void asc_test_ase_off_left(struct kunit *test)
+{
+	const ktime_t off = ms_to_ktime(1000);
+
+	/* never seen off: the domain was on when the driver attached it */
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(0, off), 0U);
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(off, off), 500U);
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(off, ktime_add_us(off, 50)), 450U);
+	/* a started microsecond is not over: never short of the minimum */
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(off, ktime_add_ns(off, 499999)), 1U);
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(off, ktime_add_us(off, 500)), 0U);
+	KUNIT_EXPECT_EQ(test, asc_ase_off_left_us(off, ktime_add_ms(off, 86400000)), 0U);
+}
+
+/* An ASE core domain that records how long it was off at each power-on. */
+struct asc_test_ase {
+	struct generic_pm_domain genpd;
+	struct device *dev;
+	ktime_t off_at;
+	s64 off_us;
+	unsigned int ons, offs;
+	bool fail_on;
+};
+
+static int asc_test_ase_off(struct generic_pm_domain *genpd)
+{
+	struct asc_test_ase *ase = container_of(genpd, struct asc_test_ase, genpd);
+
+	ase->offs++;
+	ase->off_at = ktime_get_boottime();
+	return 0;
+}
+
+static int asc_test_ase_on(struct generic_pm_domain *genpd)
+{
+	struct asc_test_ase *ase = container_of(genpd, struct asc_test_ase, genpd);
+
+	ase->ons++;
+	ase->off_us = ktime_us_delta(ktime_get_boottime(), ase->off_at);
+	if (!ase->fail_on)
+		return 0;
+	/* as apple_pmgr_ps_power_on(): a failed power-on is rolled back to off */
+	ase->off_at = ktime_get_boottime();
+	return -ETIMEDOUT;
+}
+
+static void asc_test_ase_cleanup(void *data)
+{
+	struct asc_test_ase *ase = data;
+
+	pm_runtime_disable(ase->dev);
+	WARN_ON(pm_genpd_remove_device(ase->dev));
+	root_device_unregister(ase->dev);
+	WARN_ON(pm_genpd_remove(&ase->genpd));
+}
+
+/*
+ * The ASE core domain, switched by genpd as on the Mac, is never turned on
+ * within the minimum off time, neither after a power-off nor after a failed
+ * power-on. The notifier goes away with the scaler's device.
+ */
+static void asc_test_ase_min_off(struct kunit *test)
+{
+	struct asc_test_ase *ase;
+	struct device *dev;
+	unsigned int i;
+
+	ase = kunit_kzalloc(test, sizeof(*ase), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ase);
+	ase->genpd.name = "asc-test-ase";
+	ase->genpd.flags = GENPD_FLAG_IRQ_SAFE;
+	ase->genpd.power_on = asc_test_ase_on;
+	ase->genpd.power_off = asc_test_ase_off;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(&ase->genpd, NULL, true), 0);
+	/* Not a kunit device: those are bound, and genpd only takes unbound ones. */
+	ase->dev = root_device_register("asc-test-ase-dev");
+	if (IS_ERR(ase->dev)) {
+		pm_genpd_remove(&ase->genpd);
+		KUNIT_FAIL_AND_ABORT(test, "no device: %pe", ase->dev);
+	}
+	if (pm_genpd_add_device(&ase->genpd, ase->dev)) {
+		root_device_unregister(ase->dev);
+		pm_genpd_remove(&ase->genpd);
+		KUNIT_FAIL_AND_ABORT(test, "device not added to the domain");
+	}
+	pm_runtime_enable(ase->dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_ase_cleanup, ase), 0);
+
+	dev = kunit_device_register(test, "asc-ase-min-off");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, asc_watch_ase(dev, ase->dev), 0);
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(ase->dev), 0);
+	for (i = 1; i <= 10; i++) {
+		pm_runtime_put_sync_suspend(ase->dev);
+		KUNIT_ASSERT_EQ(test, ase->offs, i);
+		KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(ase->dev), 0);
+		KUNIT_ASSERT_EQ(test, ase->ons, i + 1);
+		KUNIT_EXPECT_GE(test, ase->off_us, (s64)ASC_TEST_ASE_MIN_OFF_US);
+	}
+
+	pm_runtime_put_sync_suspend(ase->dev);
+	ase->fail_on = true;
+	for (i = 0; i < 3; i++) {
+		KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(ase->dev), -ETIMEDOUT);
+		KUNIT_EXPECT_GE(test, ase->off_us, (s64)ASC_TEST_ASE_MIN_OFF_US);
+	}
+	ase->fail_on = false;
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(ase->dev), 0);
+	KUNIT_EXPECT_GE(test, ase->off_us, (s64)ASC_TEST_ASE_MIN_OFF_US);
+	pm_runtime_put_sync_suspend(ase->dev);
+
+	kunit_device_unregister(test, dev);
+	KUNIT_EXPECT_EQ(test, dev_pm_genpd_remove_notifier(ase->dev), -ENODEV);
+}
+
 /*
  * MSR23 failure, system sleep, and unbind PM invariants:
  * - A job that takes the core out of service powers off before completion.
@@ -4265,6 +4386,8 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
 	KUNIT_CASE(asc_test_msr23_rpm_lifecycle),
 	KUNIT_CASE(asc_test_msr23_rpm_failure_and_sleep),
+	KUNIT_CASE(asc_test_ase_off_left),
+	KUNIT_CASE(asc_test_ase_min_off),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
