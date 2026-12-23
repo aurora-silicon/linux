@@ -45,7 +45,7 @@ static ssize_t peer_setup_test_store(struct device *dev,
 		if (!dcp->peer_owner || dcp->peer_owner->peer_reserved != dcp ||
 		    dcp->peer_unbinding || dcp->crashed || !dcp->active ||
 		    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
-		    dcp->fixed_phy || dcp->nr_typec_routes ||
+		    dcp->fixed_phy || dcp->active_typec_route ||
 		    (dcp->connector && dcp->connector->connected) ||
 		    dcp->ch_cmd.depth || dcp->ch_cb.depth || dcp->ch_async.depth ||
 		    dcp->ch_oobcmd.depth || dcp->ch_oobcb.depth ||

@@ -42,4 +42,40 @@ static inline bool dcp_peer_index_allowed(u32 primary, u32 peer)
 	       (masks[primary] & BIT(peer));
 }
 
+/*
+ * Which of two idle engines helps a display: one that no USB-C port can use,
+ * the lowest first, before one that a port may ask for. Of those the highest,
+ * as a new display takes the lowest free engine.
+ */
+static inline bool dcp_peer_preferred(bool routed, u32 index, bool best_routed, u32 best)
+{
+	if (routed != best_routed)
+		return !routed;
+	return routed ? index > best : index < best;
+}
+
+/* What to do about a lent engine that a USB-C display asked for. */
+enum dcp_peer_recall_step {
+	DCP_PEER_RECALL_DONE,	/* nothing until the display on it leaves */
+	DCP_PEER_RECALL_WAIT,	/* look again shortly */
+	DCP_PEER_RECALL_FREE,	/* the pair has stopped: hand the engine over */
+	DCP_PEER_RECALL_RETURN,	/* nobody wants it any more: lend it again */
+};
+
+/*
+ * @reserved: still lent. @paired: both engines still drive the fast display.
+ * @wanted: a display waits for it. @routed: a display has it. @busy: not idle
+ * for another reason, such as a cable that has just gone.
+ */
+static inline enum dcp_peer_recall_step
+dcp_peer_recall_step(bool reserved, bool paired, bool wanted, bool routed, bool busy)
+{
+	if (reserved)
+		return !wanted ? DCP_PEER_RECALL_RETURN :
+		       paired ? DCP_PEER_RECALL_WAIT : DCP_PEER_RECALL_FREE;
+	if (routed)
+		return DCP_PEER_RECALL_DONE;
+	return wanted || busy ? DCP_PEER_RECALL_WAIT : DCP_PEER_RECALL_RETURN;
+}
+
 #endif
