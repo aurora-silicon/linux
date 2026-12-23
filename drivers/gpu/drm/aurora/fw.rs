@@ -6586,7 +6586,6 @@ impl Firmware {
                     sram_min_mv: cal_chip.sram_min_mv, leakage: cal_chip.leakage,
                     max_power_mw: cal_chip.max_power_mw, active_mcc_mask: cal_chip.active_mcc_mask,
                     aon_table: cal_chip.aon_table, clusters: cal_chip.clusters,
-                    core_mask: cal_chip.core_mask, base_pstate: 1,
                 },
                 opps: [v26::V26b123Opp::default(); v26::V26B123_RAW_OPPS],
                 cs_opps: [v26::V26b123Opp::default(); v26::V26B123_AUX_PERF_STATES],
