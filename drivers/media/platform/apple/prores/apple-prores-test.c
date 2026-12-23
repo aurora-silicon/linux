@@ -1915,6 +1915,123 @@ static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
 }
 
+static void apr_test_expect_same_colorimetry(struct kunit *test,
+					     const struct v4l2_pix_format_mplane *a,
+					     const struct v4l2_pix_format_mplane *b)
+{
+	KUNIT_EXPECT_EQ(test, a->colorspace, b->colorspace);
+	KUNIT_EXPECT_EQ(test, a->xfer_func, b->xfer_func);
+	KUNIT_EXPECT_EQ(test, a->ycbcr_enc, b->ycbcr_enc);
+	KUNIT_EXPECT_EQ(test, a->quantization, b->quantization);
+}
+
+/* CAPTURE follows the colours of OUTPUT, whatever the client asks of it. */
+static void apr_test_decode_colorimetry(struct kunit *test)
+{
+	struct v4l2_pix_format_mplane coded = {
+		.width = 1920, .height = 1080,
+		.pixelformat = V4L2_PIX_FMT_PRORES,
+	};
+	struct v4l2_pix_format_mplane raw = {
+		.width = 1920, .height = 1080,
+		.colorspace = V4L2_COLORSPACE_SMPTE170M,
+		.xfer_func = V4L2_XFER_FUNC_709,
+		.ycbcr_enc = V4L2_YCBCR_ENC_601,
+		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+	};
+
+	/* Nothing set: Rec. 709 on both, with no "default" left in either. */
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_REC709);
+	KUNIT_EXPECT_EQ(test, coded.ycbcr_enc, V4L2_YCBCR_ENC_709);
+	KUNIT_EXPECT_EQ(test, coded.quantization, V4L2_QUANTIZATION_LIM_RANGE);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* An HDR stream after that. */
+	coded.colorspace = V4L2_COLORSPACE_BT2020;
+	coded.xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+	coded.ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, raw.colorspace, V4L2_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, raw.xfer_func, V4L2_XFER_FUNC_SMPTE2084);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+
+	/* ProRes RAW is sensor data on both sides. */
+	coded.pixelformat = V4L2_PIX_FMT_PRORES_RAW;
+	apr_decode_fmts_kunit(&coded, NULL, 0, &raw);
+	KUNIT_EXPECT_EQ(test, coded.colorspace, V4L2_COLORSPACE_RAW);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+}
+
+/* A frame header that names its colours wins over what the client set. */
+static void apr_test_stream_colorimetry(struct kunit *test)
+{
+	static const struct {
+		struct apr_prores_info info;
+		u32 colorspace, xfer_func, ycbcr_enc;
+	} cases[] = {
+		{ { .primaries = 1, .transfer = 1, .matrix = 1 },
+		  V4L2_COLORSPACE_REC709, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_709 },
+		{ { .primaries = 6, .transfer = 1, .matrix = 6 },
+		  V4L2_COLORSPACE_SMPTE170M, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_601 },
+		{ { .primaries = 5, .transfer = 1, .matrix = 6 },
+		  V4L2_COLORSPACE_470_SYSTEM_BG, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_601 },
+		{ { .primaries = 9, .transfer = 16, .matrix = 9 },
+		  V4L2_COLORSPACE_BT2020, V4L2_XFER_FUNC_SMPTE2084, V4L2_YCBCR_ENC_BT2020 },
+		/* Hybrid log-gamma has no name in V4L2: the usual one for BT.2020. */
+		{ { .primaries = 9, .transfer = 18, .matrix = 9 },
+		  V4L2_COLORSPACE_BT2020, V4L2_XFER_FUNC_709, V4L2_YCBCR_ENC_BT2020 },
+		{ { .primaries = 12, .transfer = 2, .matrix = 1 },
+		  V4L2_COLORSPACE_DCI_P3, V4L2_XFER_FUNC_DCI_P3, V4L2_YCBCR_ENC_709 },
+		/* Only the matrix is given: the rest stays the client's. */
+		{ { .primaries = 2, .transfer = 2, .matrix = 9 },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_BT2020 },
+		/* Nothing given, as 2 or as 0. */
+		{ { .primaries = 2, .transfer = 2, .matrix = 2 },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_601 },
+		{ { },
+		  V4L2_COLORSPACE_SRGB, V4L2_XFER_FUNC_SRGB, V4L2_YCBCR_ENC_601 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct v4l2_pix_format_mplane raw = { .width = 1920, .height = 1080 };
+		struct v4l2_pix_format_mplane coded = {
+			.width = 1920, .height = 1080,
+			.pixelformat = V4L2_PIX_FMT_PRORES,
+			.colorspace = V4L2_COLORSPACE_SRGB,
+		};
+
+		apr_decode_fmts_kunit(&coded, &cases[i].info, 1, &raw);
+		KUNIT_EXPECT_EQ_MSG(test, raw.colorspace, cases[i].colorspace, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, raw.xfer_func, cases[i].xfer_func, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, raw.ycbcr_enc, cases[i].ycbcr_enc, "case %u", i);
+		KUNIT_EXPECT_EQ(test, raw.quantization, V4L2_QUANTIZATION_LIM_RANGE);
+		apr_test_expect_same_colorimetry(test, &raw, &coded);
+	}
+}
+
+/* A stream that names no colours does not inherit those of the one before. */
+static void apr_test_stream_colorimetry_reset(struct kunit *test)
+{
+	static const struct apr_prores_info streams[] = {
+		{ .primaries = 9, .transfer = 16, .matrix = 9 },
+		{ .primaries = 2, .transfer = 2, .matrix = 2 },
+	};
+	struct v4l2_pix_format_mplane raw = { .width = 1920, .height = 1080 };
+	struct v4l2_pix_format_mplane coded = {
+		.width = 1920, .height = 1080,
+		.pixelformat = V4L2_PIX_FMT_PRORES,
+		.colorspace = V4L2_COLORSPACE_SMPTE170M,
+	};
+
+	apr_decode_fmts_kunit(&coded, streams, ARRAY_SIZE(streams), &raw);
+	KUNIT_EXPECT_EQ(test, raw.colorspace, V4L2_COLORSPACE_SMPTE170M);
+	KUNIT_EXPECT_EQ(test, raw.xfer_func, V4L2_XFER_FUNC_709);
+	KUNIT_EXPECT_EQ(test, raw.ycbcr_enc, V4L2_YCBCR_ENC_601);
+	apr_test_expect_same_colorimetry(test, &raw, &coded);
+}
+
 struct apr_test_hw_state {
 	unsigned int reads;
 	unsigned int writes;
@@ -2624,6 +2741,9 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_slice_count_u32_overflow),
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
+	KUNIT_CASE(apr_test_decode_colorimetry),
+	KUNIT_CASE(apr_test_stream_colorimetry),
+	KUNIT_CASE(apr_test_stream_colorimetry_reset),
 	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
 	KUNIT_CASE(apr_test_watchdog_acked_retires_normally),
 	KUNIT_CASE(apr_test_watchdog_reset_ok_retires_uncertain),
