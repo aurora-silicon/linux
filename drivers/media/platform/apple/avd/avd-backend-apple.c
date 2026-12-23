@@ -582,10 +582,12 @@ static irqreturn_t avd_apple_irq(struct avd_dev *avd)
 	bool completed = false;
 	u32 addr;
 
-	while (budget-- && avd_apple_rx_pop(apple, &addr)) {
+	while (budget--) {
 		unsigned int next = (apple->shadow_write + 1) & 63;
 
 		if (next == apple->shadow_read)
+			break;
+		if (!avd_apple_rx_pop(apple, &addr))
 			break;
 		apple->shadow[apple->shadow_write] = addr;
 		apple->shadow_write = next;
