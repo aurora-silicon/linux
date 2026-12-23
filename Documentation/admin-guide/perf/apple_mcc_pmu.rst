@@ -8,8 +8,8 @@ The memory controller of Apple SoCs counts the transfers to and from DRAM.
 The ``apple_mcc`` PMU reports them as bytes read and bytes written, for the
 whole system: CPUs, GPU and every other device that uses the unified memory.
 
-The driver supports the T8103 (M1), T8132 (M4) and T6050 (M5 Pro, M5 Max and
-M5 Ultra) memory controllers.
+The driver supports the T8103 (M1), T8132 (M4), T8142 (M5) and T6050 (M5 Pro,
+M5 Max and M5 Ultra) memory controllers.
 
 Events
 ======
@@ -35,9 +35,10 @@ Accuracy
 ========
 
 The counts are estimates. The driver counts one DRAM channel on T8103 and
-T8132, or one controller plane per die on T6050, and multiplies by the number
-of channels or planes in the machine. Memory accesses are striped across the
-channels or planes of a die, so the estimate is close for sustained traffic.
+T8132, or one controller plane per die on T8142 and T6050, and multiplies by
+the number of channels or planes in the machine. Memory accesses are striped
+across the channels or planes of a die, so the estimate is close for sustained
+traffic.
 Short intervals and access patterns that favour some channels or planes can
 skew it.
 
