@@ -1,0 +1,46 @@
+# Test only, never merged: builds omacom/omarchy-pkgs' linux-aurora recipe from this branch's parent commit.
+name: omarchy-pkg-test
+on:
+  push:
+    branches: ['test/omarchy-pkg-*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: namespace-profile-linux-arm64-8x16
+    timeout-minutes: 240
+    env:
+      SOURCE: 'fef5724e81db708167accfbd2376bda687afe9fc'
+      RECIPES: '97ac67b852cf2c2ebaf4383157ca0f5d331398e8'
+      IMAGE: ghcr.io/omacom/omarchy-pkg-builder:v1-aarch64-edge-cf2048a99db40656e545d028a9fa71e0163c7cb8d4ea8a9ed12897b4954a59dd
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: 'fef5724e81db708167accfbd2376bda687afe9fc', fetch-depth: 1, persist-credentials: false, path: linux}
+      - uses: actions/checkout@v4
+        with: {repository: omacom/omarchy-pkgs, ref: '97ac67b852cf2c2ebaf4383157ca0f5d331398e8', fetch-depth: 1, persist-credentials: false, path: recipes}
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          df -h . ; nproc
+          git -C linux branch -f src "$SOURCE"
+          mkdir -p w out; cp recipes/pkgbuilds/linux-aurora/* w/
+          sed -i -e "s/^_commit=.*/_commit=$SOURCE/" -e 's/^_aurorarel=.*/_aurorarel=22/' -e 's/^pkgrel=.*/pkgrel=0.1/' \
+            -e 's#linux::git+https://github.com/omacom/linux-aurora.git#linux::git+file:///linux#' w/PKGBUILD
+          grep -nE '^(_commit|_aurorarel|pkgrel|source)' w/PKGBUILD
+          cat > run.sh <<'S'
+          set -euo pipefail
+          git config --system --add safe.directory '*'
+          pacman -Syu --noconfirm
+          . /w/PKGBUILD
+          pacman -S --noconfirm --needed "${makedepends[@]}"
+          id b >/dev/null 2>&1 || useradd -m b
+          chown -R b /w
+          cd /w
+          su b -c 'export OMARCHY_BUILD_JOBS=$(nproc); makepkg -d --noconfirm --skippgpcheck'
+          cp /w/*.pkg.tar.* /out/
+          S
+          docker run --rm --user 0 --entrypoint bash -v "$PWD/linux:/linux:ro" -v "$PWD/w:/w" -v "$PWD/out:/out" \
+            -v "$PWD/run.sh:/run.sh:ro" "$IMAGE" /run.sh
+          ls -la out; sha256sum out/*
+      - uses: actions/upload-artifact@v4
+        with: {name: omarchy-linux-aurora, path: out/, retention-days: 7, compression-level: 0}
