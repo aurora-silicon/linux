@@ -6872,10 +6872,13 @@ static void sleep_spmi_sources_report(struct apple_sleep *s)
 	s->pmu_busy = s->pmu_busy_forced = 0;
 }
 
+static const struct apple_sleep_ops t8132_sleep_ops;
+
 static bool sleep_notes_on(struct apple_sleep *s)
 {
-	return s && s->spmi && s->soc->derived && !s->soc->no_pmu_notes &&
-	       READ_ONCE(sleep_pmu_notes);
+	/* TEST: T8132 too. Its main PMU's info-scrpad is 0x8000 + 0x2800 like T8142's. */
+	return s && s->spmi && (s->soc->derived || s->soc->ops == &t8132_sleep_ops) &&
+	       !s->soc->no_pmu_notes && READ_ONCE(sleep_pmu_notes);
 }
 
 /*
@@ -7472,6 +7475,7 @@ static int apple_sleep_commit(unsigned long unused)
 		s->soc->ops->commit_regs(s);
 	} else {
 		s->soc->ops->lower_io(s);
+		sleep_note(s, 0x61);
 		apple_sleep_arm_wd2(s);
 		apple_sleep_wait_still_on(s);
 
@@ -7482,6 +7486,8 @@ static int apple_sleep_commit(unsigned long unused)
 		}
 
 		apple_dart_sleep_passthrough_enter();
+		/* TEST: the last SPMI traffic before the engine */
+		sleep_note(s, 0x62);
 		s->soc->ops->last_mile(s);
 	}
 
