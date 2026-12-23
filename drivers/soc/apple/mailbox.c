@@ -1311,8 +1311,12 @@ static void apple_mbox_enable_hw(struct apple_mbox *mbox)
 {
 	u32 control;
 
-	if (mbox->gl2_sep_mediated)
+	if (mbox->gl2_sep_mediated) {
+		if (mbox->hw->ap_initializes_mailboxes)
+			apple_gl2_sep_mbox_send(
+				mbox->regs + mbox->hw->i2a_control, 1, 0);
 		return;
+	}
 
 	if (mbox->hw->ap_initializes_mailboxes) {
 		/* The primary T8140 outbox requires its enable bit before use. */
@@ -1413,8 +1417,15 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	unsigned long flags;
 	u32 val;
 
-	if (mbox->hw->counted_fifo || mbox->gl2_sep_mediated)
+	if (mbox->hw->counted_fifo)
 		return;
+	if (mbox->gl2_sep_mediated) {
+		spin_lock_irqsave(&mbox->rx_lock, flags);
+		apple_gl2_sep_mbox_send(mbox->regs + mbox->hw->i2a_control,
+					enabled ? 1 : 0, 0);
+		spin_unlock_irqrestore(&mbox->rx_lock, flags);
+		return;
+	}
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	val = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
@@ -1452,8 +1463,17 @@ int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
 
 	if (!bit)
 		return -EOPNOTSUPP;
-	if (mbox->gl2_sep_mediated)
-		return 0;
+	if (mbox->gl2_sep_mediated) {
+		int rc;
+
+		if (bit != BIT(0))
+			return -EOPNOTSUPP;
+		spin_lock_irqsave(&mbox->tx_lock, flags);
+		rc = apple_gl2_sep_mbox_send(mbox->regs + mbox->hw->a2i_control,
+					     enabled ? 1 : 0, 0);
+		spin_unlock_irqrestore(&mbox->tx_lock, flags);
+		return rc;
+	}
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
 	val = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
