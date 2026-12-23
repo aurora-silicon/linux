@@ -260,24 +260,18 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 }
 
 /*
- * A clockless T6050 external engine refuses DSC-required elements on
- * DisplayPort alt mode, but not on the fixed HDMI port, where 3840x2160@100/120
- * has only those, nor on a Thunderbolt DP tunnel, where every RGB element of a
- * 4K timing is one.
+ * A clockless T6050 external engine refuses DSC-required elements on Type-C,
+ * but not on the fixed HDMI port, where 3840x2160@100/120 has only those.
  */
 static void color_unclocked_dsc_refusal_port(struct kunit *test)
 {
 	/* Fixed HDMI port: DSC modes stay. */
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false, false));
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false));
 	/* Lent to a Type-C display, or a Type-C/DP output: refused. */
-	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true, false));
-	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false, false));
-	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, true, false));
-	/* A DP tunnel, on a Type-C engine or the lent HDMI one: DSC modes stay. */
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, false, true, true));
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false));
 	/* An engine with its provider clock never refuses. */
-	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true));
 }
 
 /*

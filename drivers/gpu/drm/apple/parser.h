@@ -58,8 +58,7 @@ struct dcp_parse_ctx {
 	bool pq_dsc;
 	/*
 	 * Safe DSC-required SDR timings may be chosen as the external default
-	 * mode (DSC-capable external pipes; never one that refuses DSC, see
-	 * dcp_unclocked_refuses_dsc()).
+	 * mode (clocked DSC-capable external pipes; never unclocked engines).
 	 */
 	bool dsc_default;
 	/*
