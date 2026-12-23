@@ -11244,14 +11244,19 @@ impl Firmware {
     }
 
     /// Prints the tiler heaps of the VM in `asid` and their last changes, after a GPU page fault
-    /// in the address range of the heaps.
+    /// in the address range of the heaps. Recovery waits for these lines, which are slow on a
+    /// serial console, so only the first heaps are printed.
     fn report_heaps(&self, dev: &kernel::device::Device, asid: u32) {
+        const PRINTED: usize = 4;
+        let mut found = 0;
         for pair in 0..SKSM_RENDER_GRAPH_SLOTS {
             // Only the heap, not the VM: this must not drop the last reference to a VM.
             let heap = self.sksm_tvb_queue.lock().owners[pair].as_ref()
                 .filter(|o| o.asid == asid)
                 .map(|o| (o.pb.clone(), o.pb_layout, o.growth.clone()));
             let Some((pb, layout, growth)) = heap else { continue; };
+            found += 1;
+            if found > PRINTED { continue; }
             let words = tvb::HeapWords::read(&pb, layout);
             let tables = tvb::HeapTables::read(&pb, layout, &words);
             // The worker that replies to growth requests may hold this lock.
@@ -11273,6 +11278,9 @@ impl Firmware {
                     e.granted, e.took_us, e.words,
                 );
             }
+        }
+        if found > PRINTED {
+            dev_warn!(dev, "{} more tiler heaps of asid {} not shown\n", found - PRINTED, asid);
         }
     }
 
