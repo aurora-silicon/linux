@@ -1127,21 +1127,52 @@ int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
 	return ret;
 }
 
+/* Program an active CRTC and its planes anew. */
+static int iboot_reset_crtc(struct dcp_iboot *ib)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_device *drm = &ib->drm;
+	int ret;
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_reset_crtc, ib);
+#endif
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	ret = drm_atomic_helper_reset_crtc(&ib->crtc, &ctx);
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	return ret;
+}
+
 /*
  * The DCPAV service starts the firmware's idle power off timer when its video
  * interface comes up: until a SET_MODE follows, it counts the powered-on
  * display as idle and takes the link down 30 s later. The probe's SET_MODE
  * comes before the interface starts, so one follows it here.
+ *
+ * Until the interface is up the firmware can also refuse every SET_MODE. A
+ * Dell U2725QE on the J873g's HDMI port took 6 s after link training, longer
+ * than iboot_set_mode_locked() tries. The frames were dropped meanwhile, so
+ * the whole CRTC is set up again then, not only the mode.
  */
 void dcp_iboot_reset_mode(struct dcp_iboot *ib)
 {
 	const struct iboot_color_mode *c;
+	bool refused;
+	int ret;
 
 	mutex_lock(&ib->lock);
+	refused = ib->enabled && ib->powered && !ib->mode_set;
 	c = iboot_find_color(ib);
 	if (c && ib->powered && ib->mode_set)
 		iboot_set_mode_locked(ib, &ib->cur_mode, c);
 	mutex_unlock(&ib->lock);
+
+	if (!refused)
+		return;
+	dev_info(ib->dcp->dev, "video interface up, setting the refused mode again\n");
+	ret = iboot_reset_crtc(ib);
+	if (ret)
+		dev_err(ib->dcp->dev, "setting the display up again failed: %d\n", ret);
 }
 
 /*
@@ -2168,6 +2199,7 @@ struct iboot_hdmi_test_state {
 	unsigned int quiesce_step;
 	unsigned int darts_dark_step;
 	unsigned int rtkit_stop_step;
+	unsigned int crtc_resets;
 };
 
 static int iboot_hdmi_test_phy_activate(struct t8152_display *disp)
@@ -2314,6 +2346,16 @@ static int iboot_hdmi_stub_rtkit_return(struct apple_rtkit *rtk,
 
 static void iboot_hdmi_stub_av_work(struct work_struct *work) { }
 
+static int iboot_hdmi_stub_reset_crtc(struct dcp_iboot *ib)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	/* The commit takes ib->lock itself. */
+	KUNIT_EXPECT_FALSE(kunit_get_current_test(), mutex_is_locked(&ib->lock));
+	st->crtc_resets++;
+	return 0;
+}
+
 static struct iboot_test_ctx *
 iboot_hdmi_test_setup(struct kunit *test, const char *name,
 		      struct iboot_hdmi_test_state **st_out)
@@ -2456,6 +2498,36 @@ static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->phy_activates, 0U);
 	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
 	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 0U);
+}
+
+/*
+ * The firmware refuses SET_MODE until its video interface is up, which can
+ * take longer than the tries of iboot_set_mode_locked(). An enabled CRTC left
+ * without a mode is set up again then; one that is off stays off.
+ */
+static void iboot_test_hdmi_refused_mode_set_again(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot_refused_mode", &st);
+	struct dcp_iboot *ib = tctx->ib;
+
+	kunit_activate_static_stub(test, iboot_reset_crtc, iboot_hdmi_stub_reset_crtc);
+	ib->nr_tmodes = st->nr_tmodes;
+	ib->nr_cmodes = st->nr_cmodes;
+	ib->mode_set = false;
+
+	ib->powered = true;
+	ib->enabled = false;
+	dcp_iboot_reset_mode(ib);
+	KUNIT_EXPECT_EQ(test, st->crtc_resets, 0);
+
+	ib->enabled = true;
+	dcp_iboot_reset_mode(ib);
+	KUNIT_EXPECT_EQ(test, st->crtc_resets, 1);
+
+	ib->powered = false;
+	dcp_iboot_reset_mode(ib);
+	KUNIT_EXPECT_EQ(test, st->crtc_resets, 1);
 }
 
 static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
@@ -2834,6 +2906,7 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #endif
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
+	KUNIT_CASE(iboot_test_hdmi_refused_mode_set_again),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
 	KUNIT_CASE(iboot_test_hdmi_recovery_without_hpd_gpio),
