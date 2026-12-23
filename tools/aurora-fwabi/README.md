@@ -619,12 +619,24 @@ dump, and prints one JSON object per check:
 `level` says what a failure costs (start, input, graphics, extra). `needs` lists
 the nodes the boot loader must enable, for the boot loader's half of the proof.
 `null` means the inputs cannot answer, which is not a pass. `soc-list` lines name
-files that mention a SoC's cousin but not the SoC: read those by hand.
+files that mention a SoC's cousin but not the SoC: read those by hand. Ones already
+read carry the reason (`READ` in the program).
+
+`--variants variants.json` proves every board once per CPU and GPU core count it is
+sold with, and `variant` names it (`14c-30g`). iBoot leaves out the last cores of a
+cluster; what remains must be described, have a frequency domain and fit the sleep
+profile, nothing may still point at a removed CPU, and the GPU driver's core and
+memory controller counts must be this variant's. The controller count is inferred
+from the memory bandwidth.
+
+`--adt-raw DIR` compares the power-domain offsets with unredacted trees
+(`j516cap.bin`). Those are private: keep them and anything printed from them out of
+this repository. A board without one there is not proven to start.
 
     make O=out LLVM=1 ARCH=arm64 aurora_dist_defconfig asahi.config aurora-dist.config
     make O=out LLVM=1 ARCH=arm64 dtbs
     tools/aurora-fwabi/start-proof-kernel.py --config out/.config \
         --dtb-dir out/arch/arm64/boot/dts/apple --adt-dir adt-collection --summary
 
-It does not see power-domain offsets (the public dumps leave out `/arm-io/pmgr`'s
-tables), timing, firmware behaviour, or an error the ADT shares.
+It does not see timing, firmware behaviour, or an error the ADT shares; nor, without
+`--adt-raw`, power-domain offsets (the public dumps leave out `/arm-io/pmgr`'s tables).

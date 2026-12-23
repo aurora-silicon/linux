@@ -20,17 +20,25 @@ from the code itself.
 What this cannot show: timing, firmware behaviour, or a wrong value the ADT and
 the device tree share.
 
+With --variants every board is proven once per CPU and GPU core count it is sold
+with, and "variant" names it ("14c-30g"): a pass for one never stands for another.
+With --adt-raw the power-domain offsets are compared too (the public dumps leave
+those tables out); a board whose raw tree is missing there is then not proven.
+
 Usage:
   start-proof-kernel.py --config .config --dtb-dir DIR --adt-dir DIR [--board t6031-j516c]...
+                        [--variants variants.json] [--adt-raw DIR]
 """
 
 import argparse
 from collections import Counter, defaultdict
 import functools
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -415,6 +423,74 @@ class Adt:
         return [n for a, s, n in self.regions if a <= address < a + s]
 
 
+# ---------------------------------------------------- Raw ADT power tables
+
+
+class PowerWords:
+    """{address of a power-state word: domain names} from an unredacted ADT."""
+
+    def __init__(self, blob):
+        spec = importlib.util.spec_from_file_location(
+            "sleep_adt_check", Path(__file__).with_name("sleep-adt-check.py"))
+        adt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adt)
+        io = adt.adt_child(adt.adt_parse(blob)[0], "arm-io")
+        ranges = list(struct.iter_unpack("<3Q", io[0]["ranges"]))
+
+        def cpu(address):
+            return next((address - bus + parent for bus, parent, size in ranges
+                         if bus <= address < bus + size), address)
+
+        self.words, self.spans = defaultdict(set), []
+        for name in ("pmgr", "pmgr-child"):
+            props = (adt.adt_child(io, name) or ({},))[0]
+            if "devices" not in props:
+                continue
+            regs = [(cpu(a), size) for a, size in struct.iter_unpack("<2Q", props["reg"])]
+            self.spans += regs
+            if "ps-regs" in props:
+                groups = list(struct.iter_unpack("<3I", props["ps-regs"]))
+                for i in range(0, len(props["devices"]), 48):
+                    entry = props["devices"][i:i + 48]
+                    if entry[11] < len(groups):
+                        reg, offset, _ = groups[entry[11]]
+                        self.add(entry[0], regs[reg][0] + offset + 8 * entry[10],
+                                 entry[32:].split(b"\0")[0].decode(), not entry[10] + entry[11])
+            else:
+                groups = list(struct.iter_unpack("<3I", props["ps-groups"]))
+                for flags, block, offset, _, name in adt.devices2(props):
+                    if block < len(groups) and groups[block][0] < len(regs):
+                        self.add(flags, regs[groups[block][0]][0] + groups[block][1] + offset,
+                                 name, not block + offset)
+        self.names = set().union(*self.words.values())
+
+    @staticmethod
+    def plain(name):
+        return re.sub(r"[^a-z0-9]", "", re.sub(r"_die\d$", "", name.lower()))
+
+    def add(self, flags, address, name, first):
+        # Entries flagged no_ps at the first word of the first group have no word: they stand for
+        # voltages and clocks the firmware manages
+        if not (flags & 0x10 and first):
+            self.words[address].add(self.plain(name))
+
+    # Die n has the same block one stride up; the ADT lists die 0's
+    DIES = (0, 0x2000000000, 0x4000000000)
+
+    def judge(self, address, label):
+        """True: this domain's word; False: another place than the ADT's; None: cannot tell."""
+        label = self.plain(label)
+        address = next((address - die for die in self.DIES
+                        if any(a <= address - die < a + s for a, s in self.spans)), None)
+        if address is None:
+            return None
+        if label in self.words.get(address, ()):
+            return True
+        # Words inside the ISP and ANE that macOS's own drivers handle are not in the table, and
+        # a few of ours have another name than Apple's: only a name found elsewhere is wrong
+        return False if label in self.names else None
+
+
 # ----------------------------------------------------------------- Checks
 
 # Below any real register: t8132.dtsi's placeholders, "populated by the loader" from the ADT
@@ -423,7 +499,9 @@ DEPTH = 12
 
 
 class Proof:
-    def __init__(self, board, tree, adt, drivers, config, siblings=None):
+    def __init__(self, board, tree, adt, drivers, config, siblings=None, variant=None, power=None):
+        self.variant, self.power = variant, power
+        self.reached = defaultdict(set)  # level -> nodes its devices depend on
         self.siblings = siblings or {}  # board -> Adt of the same SoC
         self.board, self.tree, self.adt = board, tree, adt
         self.drivers, self.config = drivers, config
@@ -431,7 +509,9 @@ class Proof:
 
     def report(self, level, check, ok, why="", source="", needs=()):
         assert level in LEVELS
-        self.lines.append({"board": self.board.split("-", 1)[-1], "variant": "", "stage": "kernel",
+        self.lines.append({"board": self.board.split("-", 1)[-1],
+                           "variant": self.variant["id"] if self.variant else "",
+                           "stage": "kernel",
                            "check": check, "level": level, "ok": ok, "why": why,
                            "source": source, "needs": sorted(needs)})
 
@@ -484,7 +564,7 @@ class Proof:
                             + " ".join(node.compatible))
                 continue
             needs = set() if loader else None
-            bad = self.blockers(node, needs)
+            bad = self.blockers(node, needs, self.reached[level])
             self.report(level, check, not bad, "; ".join(sorted(set(bad))[:4]),
                         f"{node.path} -> {sorted(self.drivers.match[found])[0]}", needs or ())
             if values:
@@ -577,6 +657,134 @@ class Proof:
                         f"{len(have)} CPUs described; the template, shared with larger parts, has "
                         f"{len(want)}: absent " + " ".join(f"{r:#x}" for r in sorted(want - have)))
 
+    # Properties that hold CPU phandles, and the places the boot loader cleans up when it removes
+    # a CPU node (aura's dt_set_cpus())
+    CPU_LISTS = ("cpu", "cpus", "affinity", "interrupt-affinity")
+    PRUNED = re.compile(r"/cpus/cpu-map/|/interrupt-controller@[^/]+/affinities/")
+
+    def variant_cpus(self):
+        """The CPUs of this variant: iBoot leaves out the last cores of a cluster (every live
+        tree in adt-collection), the boot loader then removes their nodes from ours."""
+        if not self.variant:
+            return
+        clusters = defaultdict(dict)
+        for node in self.tree.nodes:
+            if node.props.get("device_type") == b"cpu\0":
+                reg = number(node.cells("reg"))
+                clusters[reg >> 8 & 0xff][reg & 0xff] = node
+        have, want = [clusters[c] for c in sorted(clusters)], self.variant["cpu"]
+        why = ""
+        if len(have) != len(want):
+            why = f"{len(have)} clusters, this variant has {len(want)}"
+        for i, (cores, count) in enumerate(zip(have, want)):
+            if absent := set(range(count)) - set(cores):
+                why = why or f"cluster {i} has no node for cores {sorted(absent)}"
+        self.report("start", "variant-cpus", not why, why)
+        if why:
+            return
+        left = [n for cores, count in zip(have, want) for c, n in cores.items() if c < count]
+        gone = {n.cell("phandle") for cores, count in zip(have, want)
+                for c, n in cores.items() if c >= count}
+
+        bad = []
+        for node in self.tree.nodes:
+            for prop in self.CPU_LISTS:
+                if gone & set(node.cells(prop)) and not self.PRUNED.search(node.path):
+                    bad.append(f"{node.path} {prop}")
+            if "cooling-device" in node.props:
+                targets = {t.cell("phandle") for t, _ in
+                           self.tree.references(node, "cooling-device", "#cooling-cells") if t}
+                if targets and targets <= gone:
+                    bad.append(f"{node.path} cools with removed CPUs only")
+        self.report("extra", "variant-cpu-refs", not bad, "; ".join(bad[:4]))
+
+        bad = [n.path for n in left if "performance-domains" in n.props and
+               any(t is None or self.blockers(t, set()) for t, _ in
+                   self.tree.references(n, "performance-domains", "#performance-domain-cells"))]
+        none = [n.path for n in left if "performance-domains" not in n.props]
+        self.report("extra", "variant-cpufreq", not bad + none, "; ".join((bad + none)[:4]))
+        self.sleep_cpus(left)
+
+    def sleep_cpus(self, left):
+        for node in self.tree.nodes:
+            found = next((c for c in node.compatible if c in self.drivers.sleep), None)
+            if node.off or not found:
+                continue
+            limit, ids = self.drivers.sleep[found], [number(n.cells("reg")) for n in left]
+            clusters = {i >> 8 & 0xff for i in ids}
+            why = ""
+            if limit["cores"] and max(i & 0xff for i in ids) >= limit["cores"]:
+                why = f"a core above {limit['cores']} per cluster"
+            elif limit["clusters"] and len(clusters) > limit["clusters"]:
+                why = f"{len(clusters)} clusters, the profile has {limit['clusters']}"
+            elif limit["exact"] and len(ids) != limit["exact"]:
+                why = f"{len(ids)} CPUs, the profile takes exactly {limit['exact']}"
+            elif limit["most"] and len(ids) > limit["most"]:
+                why = f"{len(ids)} CPUs, the profile takes at most {limit['most']}"
+            elif limit["boot"] is not None and limit["boot"] not in ids:
+                why = f"boot CPU {limit['boot']:#x} is not in this variant"
+            self.report("extra", "variant-sleep", not why, why, f"{node.path} -> {found}")
+
+    def variant_gpu(self):
+        if not self.variant:
+            return
+        v, family = self.variant, self.variant["family"]
+        board = self.drivers.gpu_boards.get(v["gpu_board"])
+        if v["gpu_board"]:
+            slots = board["cores"] if board else 0
+            self.report("graphics", "variant-gpu", slots >= v["gpu"], "" if slots >= v["gpu"] else
+                        f"board {v['gpu_board']} has {slots} core slots, this Mac {v['gpu']} cores")
+            if board and board["topology"] and board["topology"] != v["gpu"]:
+                self.report("graphics", "variant-gpu-topology", False,
+                            f"the firmware is told {board['topology']} cores, fixed for board "
+                            f"{v['gpu_board']}; this Mac has {v['gpu']}")
+        else:
+            chip = int(v["chip_id"], 16)
+            self.report("graphics", "variant-gpu", chip in self.drivers.gpu_chips, ""
+                        if chip in self.drivers.gpu_chips else f"no chip entry {chip:#x}")
+        # Memory bandwidth goes with the controllers present, on chips sold with two of them
+        top_gbs, top_count = family
+        if not v["memory_gbs"]:
+            return
+        count = board["controllers"] if board else self.drivers.gpu_controllers.get(
+            int(v["chip_id"], 16))
+        if count == "read":
+            self.report("graphics", "variant-gpu-memory", True,
+                        "the driver takes them from apple,active-mcc-bit-vector on each Mac")
+            return
+        if not count:
+            return
+        want = round(top_count * v["memory_gbs"] / top_gbs)
+        self.report("graphics", "variant-gpu-memory", count == want, "" if count == want else
+                    f"the driver has {count} memory controllers fixed; {v['memory_gbs']} of "
+                    f"{top_gbs} GB/s means {want}")
+
+    def power_domains(self):
+        """The offsets of the power-state words, against the raw ADT."""
+        if not self.power:
+            asked = self.power is not None
+            self.report("start" if asked else "extra", "power-domains", None,
+                        "no raw ADT for this board" if asked else "not compared: no --adt-raw")
+            return
+        wrong, unknown, good = [], [], 0
+        for node in self.tree.nodes:
+            if not any("pmgr-pwrstate" in c for c in node.compatible) or not node.parent.regs:
+                continue
+            address = node.parent.regs[0][0] + node.cell("reg")
+            label = (node.strings("label") or [""])[0]
+            ok = self.power.judge(address, label)
+            good += ok is True
+            if ok is False:
+                wrong.append((node, f"{label} at {address:#x}"))
+            elif ok is None:
+                unknown.append(label)
+        for level in ("start", "input", "graphics", "extra"):
+            mine = [w for n, w in wrong if level == "extra" or n in self.reached[level]]
+            if level == "start" or mine:
+                self.report(level, "power-domains", not mine and (good > 0 or None),
+                            "not where the ADT has it: " + ", ".join(mine[:6]) if mine else
+                            f"{good} equal, {len(unknown)} not in the ADT's table")
+
     def options(self):
         def on(*names):
             return [n for n in names if self.config.get("CONFIG_" + n) not in ("y", "m")]
@@ -649,7 +857,8 @@ class Proof:
                            f"{' '.join(soc)}, not on {' '.join(self.tree.root.compatible)}: "
                            "boot framebuffer only")
             needs = set()  # the boot loader hands the display and GPU over, parts of it too
-            why = why or "; ".join(sorted(set(self.blockers(node, needs)))[:4])
+            why = why or "; ".join(sorted(set(
+                self.blockers(node, needs, self.reached["graphics"])))[:4])
             self.report("graphics", "display", not why, why, node.path, needs)
             self.values("graphics", "display", node)
 
@@ -662,7 +871,7 @@ class Proof:
             chip = next((self.drivers.gpu_ids[c] for c in node.compatible
                          if c in self.drivers.gpu_ids), None)
             needs = set()  # the boot loader hands the display and GPU over, parts of it too
-            why = "; ".join(sorted(set(self.blockers(node, needs)))[:4])
+            why = "; ".join(sorted(set(self.blockers(node, needs, self.reached["graphics"])))[:4])
             if chip not in self.drivers.gpu_chips:
                 why = f"{' '.join(node.compatible)}: no chip table entry ({chip})"
             self.report("graphics", "gpu", not why, why, node.path, needs)
@@ -683,12 +892,34 @@ class Proof:
                "t6031": "t6030", "t6032": "t6031", "t6034": "t6031", "t6041": "t6040",
                "t6040": "t6041"}
 
+    # Read by hand: (file, SoC it does not name) -> why nothing is missing there
+    ASAHI = "drivers/gpu/drm/asahi/"
+    READ = {
+        (ASAHI + "g15/hw.rs", "t6031"): "the M3 Pro's table; the M3 Max has its own, hw/t6031.rs",
+        (ASAHI + "g15/hw/t6031.rs", "t6032"): "asahi matches agx-t6032 with its m3 backend instead",
+        (ASAHI + "g15/hw/t6031.rs", "t6034"): "asahi has no agx-t6034 match; aurora drives it",
+        (ASAHI + "m3/m3_thermal_policy.rs", "t6031"):
+            "other chips need no thermal zone before the GPU starts: nothing is refused",
+        ("drivers/iommu/apple-dart.c", "t6022"):
+            "for older trees without apple,dma-offset; every T6022 PCIe-C DART has it",
+        ("drivers/pmdomain/apple/pmp-report.c", "t6002"):
+            "the GPU activity request, called by asahi only: a power hint, not a start condition",
+        ("drivers/soc/apple/clpc.c", "t6041"):
+            "for trees without apple,ane-cpu-opp; every T6041 tree has it",
+        ("drivers/soc/apple/sleep.c", "t6002"):
+            "the T6001 profile's own check; J375d uses the T6000 one",
+    }
+
     def soc_lists(self):
         """Files keyed on the root compatible that name the cousin SoC only: to be read by hand."""
         soc = self.board.split("-")[0]
         cousin = self.COUSINS.get(soc)
         for name in sorted(self.drivers.named.get(f"apple,{cousin}", ())):
-            if name not in self.drivers.named.get(f"apple,{soc}", ()):
+            if name in self.drivers.named.get(f"apple,{soc}", ()):
+                continue
+            if why := self.READ.get((name, soc)):
+                self.report("extra", "soc-list", True, f"does not name apple,{soc}: {why}", name)
+            else:
                 self.report("extra", "soc-list", None, f"{name} names apple,{cousin} but not "
                             f"apple,{soc}", name)
 
@@ -703,6 +934,9 @@ class Proof:
         self.input()
         self.display()
         self.gpu()
+        self.variant_cpus()
+        self.variant_gpu()
+        self.power_domains()
         self.rest()
         self.soc_lists()
         return self.lines
@@ -741,8 +975,88 @@ def attach_tables(drivers, kbuild):
     table = chips[re.search(r"\bCHIPS\s*:", chips).start():]
     table = table[:table.index("\n];")]
     drivers.gpu_chips = {int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{4})\b", table)}
+    drivers.gpu_boards = {}
+    for body in re.findall(r"static M5_\w+: M5Board = M5Board \{\n(.*?)^\};", chips, re.M | re.S):
+        field = dict(re.findall(r"^    (\w+): ([^\n]*?),$", body, re.M))
+        mask = re.fullmatch(r"Some\((\w+)\)", field.get("mcc_mask", ""))
+        words = re.fullmatch(r"Some\(\((\d+), (\d+)\)\)", field.get("topology_words", ""))
+        drivers.gpu_boards[field["board"].strip('"')] = {
+            "cores": int(field.get("gpu_cores", 0)),
+            "controllers": int(mask[1], 0).bit_count() if mask else None,
+            "topology": int(words[2]) if words else None}
+    # Classic chips: the bank count of MMIO slot 3 in the profile each chip entry names
+    drivers.gpu_controllers = {}
+    statics = dict(re.findall(r"^static (MMIO_\w+): [^=]+= (.*?)^[\]}\w]", chips, re.M | re.S))
+    for chip, profile in re.findall(r"classic_42\(\s*\"[^\"]+\",\s*0x([0-9a-f]{4}),.*?&(MMIO_\w+)",
+                                    table, re.S):
+        windows = re.search(r"windows: &(MMIO_\w+)", statics.get(profile, ""))
+        banks = windows and re.search(r"\bw\(3, (\d+),", statics.get(windows[1], ""))
+        if banks:
+            drivers.gpu_controllers[int(chip, 16)] = int(banks[1])
+    # The M4 Max: the boot loader passes the mask on and the driver requires it
+    if 'read(dev, c"apple,active-mcc-bit-vector")?' in chips:
+        drivers.gpu_controllers[0x6041] = "read"
+    drivers.sleep = sleep_limits(root)
     if not drivers.gates or not marks or not drivers.gpu_ids or not drivers.gpu_chips:
         raise ValueError("a per-SoC table was not found in the driver sources")
+
+
+def sleep_limits(root):
+    """{sleep compatible: which CPUs its profile takes}"""
+    where = root / "drivers/soc/apple"
+    texts = [p.read_text() for p in sorted(where.glob("sleep*.[ch]")) if p.name != "sleep-test.c"]
+    text = "\n".join(texts)
+    defines = dict(re.findall(r"^#define[ \t]+(\w+)[ \t]+(0x[0-9a-fA-F]+|\d+)U?L*[ \t]*$", text, re.M))
+    bodies = dict(re.findall(r"struct apple_sleep_soc (\w+) = \{(.*?)^\};", text, re.M | re.S))
+
+    def field(body, name):
+        m = re.search(rf"\.{name} = ([^,]+),", body)
+        if not m:
+            return None
+        value = 1
+        for word in m[1].split("*"):
+            word = defines.get(word.strip(), word.strip())
+            if not re.fullmatch(r"0x[0-9a-fA-F]+|\d+", word):
+                raise ValueError(f"sleep profile: {name} = {m[1]}")
+            value *= int(word, 0)
+        return value
+
+    limits = {}
+    for compatible, name in re.findall(r'compatible = "([^"]+)", \.data = &(\w+_sleep_soc)', text):
+        body = bodies[name]
+        most = field(body, "cpu_count")
+        checked = ".check_cpu_inventory = true" in body
+        limits[compatible] = {
+            "clusters": field(body, "cpu_clusters"), "cores": field(body, "cpu_cores_per_cluster"),
+            "most": most if checked else None, "boot": field(body, "boot_mpidr") if checked else None,
+            # j314c_cpu_inventory() wants every core of the profile
+            "exact": most if name == "t6001_sleep_soc" else None}
+    own = (where / "t6041-sleep.c").read_text()
+    limits["apple,t6041-sleep"] = {
+        "clusters": 3, "cores": 6, "exact": None, "boot": None,
+        "most": int(re.search(r"#define T6041_CPU_COUNT\s+(\d+)", own)[1])}
+    return limits
+
+
+def variants_of(path):
+    """{"t6034-j514m": [variant]} from variants.json"""
+    facts, out = json.loads(Path(path).read_text()), defaultdict(list)
+    socs = facts["socs"]
+    # The bandwidth and controller count of the largest part of each marketing name
+    top = defaultdict(int)
+    for soc in socs.values():
+        for v in (v for b in soc["boards"].values() for v in b):
+            top[soc["name"]] = max(top[soc["name"]], v.get("memory_gbs") or 0)
+    for name, soc in socs.items():
+        for board, variants in soc["boards"].items():
+            for v in variants:
+                extra = "".join(f"-{'' if on else 'no-'}{k.replace('_', '-')}"
+                                for k, on in v.get("extra", {}).items())
+                out[f"{name.split('-')[0]}-{board}"].append({
+                    "id": f"{sum(v['cpu'])}c-{v['gpu']}g{extra}", "cpu": v["cpu"], "gpu": v["gpu"],
+                    "gpu_board": soc.get("gpu_board"), "chip_id": soc["chip_id"],
+                    "memory_gbs": v.get("memory_gbs"), "family": (top[soc["name"]], 8)})
+    return out
 
 
 def adt_for(directory, board):
@@ -760,7 +1074,7 @@ def summary(lines):
         oks = [x["ok"] for x in lines if x["level"] == level]
         state[level] = False if False in oks else None if None in oks else True
     if not state["start"]:
-        return "NOT PROVEN to start"
+        return "does NOT start" if state["start"] is False else "not proven to start"
     if not state["input"]:
         return "starts, input or network missing"
     return "complete" if state["graphics"] else "starts without native display or GPU"
@@ -774,6 +1088,9 @@ def main(argv=None):
     parser.add_argument("--adt-dir", type=Path, required=True)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--board", action="append", help="t6031-j516c; default: every t6*/t8* DTB")
+    parser.add_argument("--variants", type=Path, help="variants.json: one result set per variant")
+    parser.add_argument("--adt-raw", type=Path,
+                        help="unredacted trees (j516cap.bin), private: never in a repository")
     parser.add_argument("--summary", action="store_true", help="one line per board on stderr")
     args = parser.parse_args(argv)
 
@@ -784,6 +1101,7 @@ def main(argv=None):
     boards = args.board or sorted(p.stem for p in args.dtb_dir.glob("t*.dtb")
                                   if re.match(r"t(?:60|81)\d\d-[jk]\d+[a-z]*$", p.stem))
     failed = False
+    variants = variants_of(args.variants) if args.variants else None
 
     @functools.cache
     def dump(board):
@@ -795,12 +1113,20 @@ def main(argv=None):
         tree = Tree((args.dtb_dir / f"{board}.dtb").read_bytes())
         siblings = {b: dump(b) for b in dumped if b.split("-")[0] == board.split("-")[0]
                     and b != board}
-        lines = Proof(board, tree, dump(board), drivers, config, siblings).run()
-        failed |= any(x["ok"] is not True and x["level"] == "start" for x in lines)
-        for line in lines:
-            print(json.dumps(line))
-        if args.summary:
-            print(f"{board}: {summary(lines)}", file=sys.stderr)
+        raw = args.adt_raw and args.adt_raw / f"{board.split('-')[1]}ap.bin"
+        power = PowerWords(raw.read_bytes()) if raw and raw.is_file() else None
+        if args.adt_raw and not power:
+            power = False  # asked for, and not there
+        if variants is not None and not variants.get(board):
+            raise ValueError(f"{board} is not in {args.variants}")
+        for variant in variants[board] if variants is not None else [None]:
+            lines = Proof(board, tree, dump(board), drivers, config, siblings, variant, power).run()
+            failed |= any(x["ok"] is not True and x["level"] == "start" for x in lines)
+            for line in lines:
+                print(json.dumps(line))
+            if args.summary:
+                name = f"{board} {variant['id']}" if variant else board
+                print(f"{name}: {summary(lines)}", file=sys.stderr)
     return failed
 
 

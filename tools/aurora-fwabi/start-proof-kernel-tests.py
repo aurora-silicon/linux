@@ -4,6 +4,7 @@
 
 import importlib.util
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -217,6 +218,147 @@ class SmallMac(unittest.TestCase):
         self.assertEqual(node.regs, [(0x309000000, 0x4000)])
 
 
+def adt_node(props, *children):
+    out = struct.pack("<II", len(props), len(children))
+    for name, value in props.items():
+        out += name.encode().ljust(32, b"\0") + struct.pack("<I", len(value))
+        out += value.ljust((len(value) + 3) & ~3, b"\0")
+    return out + b"".join(children)
+
+
+class Power(unittest.TestCase):
+    """Synthetic power tables in both forms; no Apple data."""
+
+    @staticmethod
+    def raw(form):
+        def entry(name, flags=0, index=0, group=0, offset=0):
+            head = bytearray(32)
+            struct.pack_into("<I", head, 0, flags)
+            if form == "ps-regs":
+                head[10], head[11] = index, group
+            else:
+                struct.pack_into("<I", head, 16, group << 24 | offset)
+            return bytes(head) + name.encode().ljust(16, b"\0")
+
+        pmgr = {"name": b"pmgr\0", "reg": struct.pack("<4Q", 0x1000, 0x1000, 0x8000, 0x1000),
+                form: struct.pack("<6I", 0, 0x100, 0xf, 1, 0, 0xf) if form == "ps-regs"
+                else struct.pack("<6I", 0, 0, 0, 1, 0, 0),
+                "devices": entry("ANS", index=2, offset=0x110) + entry("SIO", group=1) +
+                entry("VIRTUAL", flags=0x10)}
+        io = adt_node({"name": b"arm-io\0", "ranges": struct.pack("<3Q", 0, 0x200000000, 0x10000)},
+                      adt_node(pmgr))
+        return proof.PowerWords(adt_node({"name": b"device-tree\0"}, io))
+
+    def test_both_forms(self):
+        for form in ("ps-regs", "ps-groups"):
+            power = self.raw(form)
+            self.assertIs(power.judge(0x200001110, "ans"), True, form)
+            self.assertIs(power.judge(0x2200001110, "ans_die1"), True, form)
+            self.assertIs(power.judge(0x200001118, "ans"), False, form)
+            self.assertIs(power.judge(0x200008000, "ans"), False, form)
+            self.assertIsNone(power.judge(0x200001118, "isp_set1"), form)
+            self.assertIsNone(power.judge(0x200001118, "virtual"), form)
+            self.assertIsNone(power.judge(0x900000000, "ans"), form)
+
+    def domains(self, offset, power):
+        """The storage check of a Mac whose NVMe controller sits in the power domain at offset."""
+        tree = {
+            "": {"compatible": b"apple,j1\0", "#address-cells": u32(2), "#size-cells": u32(2)},
+            "/pmgr": {"compatible": b"apple,pmgr\0", "reg": u32(2, 0x1000, 0, 0x1000),
+                      "#address-cells": u32(1), "#size-cells": u32(1)},
+            "/pmgr/ps": {"compatible": b"apple,pmgr-pwrstate\0", "reg": u32(offset, 4),
+                         "label": b"ans\0", "phandle": u32(9), "#power-domain-cells": u32(0)},
+            "/nvme": {"compatible": b"apple,nvme-ans2\0", "power-domains": u32(9)}}
+
+        class Drivers:
+            match = {c: {"x.c"} for c in ("apple,pmgr", "apple,pmgr-pwrstate", "apple,nvme-ans2")}
+
+            @classmethod
+            def driver(cls, names):
+                return next((n for n in names if n in cls.match), None)
+        p = proof.Proof("t0001-j1", proof.Tree(blob(tree)), None, Drivers, {}, power=power)
+        p.device("start", "storage", "apple,nvme-ans2", values=False)
+        p.power_domains()
+        return next(x for x in p.lines if x["check"] == "power-domains" and x["level"] == "start")
+
+    def test_a_disk_in_a_wrong_domain_does_not_start(self):
+        self.assertIs(self.domains(0x110, self.raw("ps-regs"))["ok"], True)
+        line = self.domains(0x118, self.raw("ps-regs"))
+        self.assertIs(line["ok"], False)
+        self.assertIn("ans at 0x200001118", line["why"])
+        self.assertIsNone(self.domains(0x118, False)["ok"])
+        with self.assertRaises(StopIteration):  # not asked for: no start condition
+            self.domains(0x118, None)
+
+
+class Variants(unittest.TestCase):
+    CLUSTER = {f"/cpus/cpu@{0x10100 + i:x}": {
+        "device_type": b"cpu\0", "reg": u32(0, 0x10100 + i), "phandle": u32(0x20 + i),
+        "performance-domains": u32(0x30), "#cooling-cells": u32(2)} for i in range(3)}
+
+    def tree(self, **extra):
+        return {"": {"compatible": b"apple,j1\0"}, "/cpus": {"#address-cells": u32(2),
+                                                             "#size-cells": u32(0)},
+                **{k: dict(v) for k, v in self.CLUSTER.items()},
+                "/cpus/cpu-map": {}, "/cpus/cpu-map/core2": {"cpu": u32(0x22)},
+                "/freq": {"compatible": b"apple,freq\0", "phandle": u32(0x30),
+                          "#performance-domain-cells": u32(0)},
+                **{"/" + k: v for k, v in extra.items()}}
+
+    def prove(self, tree, cpu, gpu=32, **variant):
+        class Drivers:
+            match = {"apple,freq": {"x.c"}, "apple,p": {"x.c"}}
+            sleep = {"apple,sleep": {"clusters": 1, "cores": 3, "most": 2, "exact": None,
+                                     "boot": 0x10100}}
+            gpu_boards = {"B": {"cores": 40, "controllers": 8, "topology": 40}}
+            gpu_controllers, gpu_chips = {0x1: 6}, {1}
+            driver = staticmethod(lambda names: next((n for n in names if n == "apple,freq"), None))
+        v = {"id": f"{sum(cpu)}c-{gpu}g", "cpu": cpu, "gpu": gpu, "gpu_board": "B",
+             "chip_id": "0x1", "memory_gbs": 400, "family": (400, 8)} | variant
+        p = proof.Proof("t0001-j1", proof.Tree(blob(tree)), None, Drivers, {}, variant=v)
+        p.variant_cpus()
+        p.variant_gpu()
+        self.assertEqual({x["variant"] for x in p.lines}, {v["id"]})
+        return {x["check"]: x for x in p.lines}
+
+    def test_binned_cpus(self):
+        lines = self.prove(self.tree(), [2])
+        for check in ("variant-cpus", "variant-cpu-refs", "variant-cpufreq"):
+            self.assertIs(lines[check]["ok"], True, lines[check])
+        self.assertIs(self.prove(self.tree(), [4])["variant-cpus"]["ok"], False)
+        self.assertIs(self.prove(self.tree(), [2, 2])["variant-cpus"]["ok"], False)
+
+    def test_reference_to_a_removed_cpu(self):
+        for extra in ({"pmu": {"interrupt-affinity": u32(0x21, 0x22)}},
+                      {"map": {"cooling-device": u32(0x22, 0, 1)}}):
+            self.assertIs(self.prove(self.tree(**extra), [2])["variant-cpu-refs"]["ok"], False)
+            self.assertIs(self.prove(self.tree(**extra), [3])["variant-cpu-refs"]["ok"], True)
+        both = {"map": {"cooling-device": u32(0x21, 0, 1, 0x22, 0, 1)}}
+        self.assertIs(self.prove(self.tree(**both), [2])["variant-cpu-refs"]["ok"], True)
+
+    def test_cpu_without_frequency_control(self):
+        tree = self.tree()
+        del tree["/cpus/cpu@10102"]["performance-domains"]
+        self.assertIs(self.prove(tree, [2])["variant-cpufreq"]["ok"], True)
+        self.assertIs(self.prove(tree, [3])["variant-cpufreq"]["ok"], False)
+
+    def test_sleep_profile_limit(self):
+        tree = self.tree(sleep={"compatible": b"apple,sleep\0"})
+        self.assertIs(self.prove(tree, [2])["variant-sleep"]["ok"], True)
+        self.assertIn("at most 2", self.prove(tree, [3])["variant-sleep"]["why"])
+
+    def test_gpu(self):
+        lines = self.prove(self.tree(), [2], gpu=40)
+        self.assertNotIn("variant-gpu-topology", lines)
+        self.assertIs(lines["variant-gpu-memory"]["ok"], True)
+        lines = self.prove(self.tree(), [2], memory_gbs=300)
+        self.assertIs(lines["variant-gpu-topology"]["ok"], False)
+        self.assertIn("means 6", lines["variant-gpu-memory"]["why"])
+        self.assertIs(self.prove(self.tree(), [2], gpu=48)["variant-gpu"]["ok"], False)
+        classic = self.prove(self.tree(), [2], gpu_board=None, memory_gbs=300)
+        self.assertIs(classic["variant-gpu-memory"]["ok"], True)
+
+
 class RealTables(unittest.TestCase):
     """The per-SoC tables are found in this tree's own drivers."""
 
@@ -247,6 +389,14 @@ class RealTables(unittest.TestCase):
         line = self.display("t9999")
         self.assertIs(line["ok"], False)
         self.assertIn("boot framebuffer only", line["why"])
+
+    def test_variant_tables(self):
+        self.assertEqual(self.drivers.gpu_boards["J716C"]["cores"], 40)
+        self.assertEqual({c: self.drivers.gpu_controllers[c] for c in (0x6031, 0x6034, 0x6041)},
+                         {0x6031: 8, 0x6034: 6, 0x6041: "read"})
+        self.assertEqual(self.drivers.sleep["apple,t6050-sleep"]["most"], 18)
+        self.assertEqual(self.drivers.sleep["apple,t6001-sleep"]["exact"], 10)
+        self.assertEqual(self.drivers.sleep["apple,t6041-sleep"]["most"], 16)
 
     def test_gpu(self):
         self.assertLessEqual(set(self.drivers.gpu_ids.values()), self.drivers.gpu_chips)
