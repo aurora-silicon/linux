@@ -776,6 +776,19 @@ pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] 
     classic_scs_ranges_with_ctx(k, seeds, COMPUTE_CTX_STORE_BYTES)
 }
 
+/// Leaf attributes of range `i` of an SCS reservation (`classic_scs_ranges_with_sizes`,
+/// `classic_scs_render_ranges`). Range 0 is the pool: the private memory and traversal stacks of
+/// the shaders. Only they load and store it, as it has no CPU mapping and no firmware address, so
+/// it can live in the GPU's L2 and the SLC. The CPU seeds the free list and the page list, and
+/// firmware shares the auxiliary page, so every other range stays uncached.
+pub(crate) const fn classic_scs_pte(i: usize) -> u64 {
+    if i == 0 {
+        PTE_GPU_CACHED_RW
+    } else {
+        PTE_GPU_SHARED_RW
+    }
+}
+
 /// Encode a Classic compute UMA manager (`d`, at least 0xa0 bytes) at `desc_va` for UMA slot
 /// `uma_slot`: its freelist at `state_gva` of `records`, `seeds` seeds, its page list at
 /// `list_gva` and their valid rows, its submission counter at `counter_va` (stock
@@ -1263,6 +1276,48 @@ fn tlbi_bind_batch(
     for &(start, end) in &spans[..n] {
         uat.tlbi_range(asid, start, end - start);
     }
+}
+
+/// Unmap `ranges` in two steps: rewrite GPU-cached leaves uncached and invalidate the TLB, so that
+/// no cached translation is left when the pages are freed, then clear the leaves and invalidate
+/// again. `locked` runs one step on the page tables under their lock and returns the ASID, 0 if the
+/// VM has none. Returns the tables left empty, for the caller to free.
+fn unmap_ranges(
+    uat: &Uat,
+    ranges: &[(u64, u64)],
+    mut locked: impl FnMut(&mut dyn FnMut(&mut PgTable)) -> u32,
+) -> KVec<(*mut u8, u64)> {
+    let mut downgraded = false;
+    let asid = locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if size != 0 && pt.downgrade_cached_range(va, size) != 0 {
+                downgraded = true;
+            }
+        }
+        if downgraded {
+            shim::dsb_sy();
+        }
+    });
+    if downgraded && asid != 0 {
+        uat.tlbi_asid(asid);
+    }
+    let mut any = false;
+    let mut freed_l3 = KVec::new();
+    let asid = locked(&mut |pt| {
+        for &(va, size) in ranges {
+            if size != 0 && pt.unmap_range(va, size) != 0 {
+                any = true;
+            }
+        }
+        if any {
+            shim::dsb_sy();
+        }
+        freed_l3 = pt.take_freed_pt();
+    });
+    if (any || !freed_l3.is_empty()) && asid != 0 {
+        uat.tlbi_asid(asid);
+    }
+    freed_l3
 }
 
 #[derive(Default)]
@@ -3107,12 +3162,22 @@ impl Vm {
         pb_pages_fw.clean_all();
     }
 
-    fn map_internal_ranges(&self, ranges: &[(u64, u64)], pages: &[&[u64]]) -> Result {
+    /// Map each of `ranges` to its `pages`, range `i` with the leaf attributes `pte(i)`.
+    fn map_ranges(
+        pt: &mut PgTable, ranges: &[(u64, u64)], pages: &[&[u64]], pte: fn(usize) -> u64,
+    ) -> Result {
+        for (i, (&range, p)) in ranges.iter().zip(pages.iter()).enumerate() {
+            Self::map_within_attr(pt, range, range.0, p, pte(i))?;
+        }
+        Ok(())
+    }
+
+    fn map_internal_ranges(
+        &self, ranges: &[(u64, u64)], pages: &[&[u64]], pte: fn(usize) -> u64,
+    ) -> Result {
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
-            for (&range, p) in ranges.iter().zip(pages.iter()) {
-                Self::map_within(&mut g.pt, range, range.0, p)?;
-            }
+            Self::map_ranges(&mut g.pt, ranges, pages, pte)?;
             Ok(g.binding.asid())
         })();
         match map_res {
@@ -3234,7 +3299,7 @@ impl Vm {
             pages[off + 2] = sl.aux_fw.pages.as_slice();
         }
         let n = 3 + 3 * slot_count;
-        self.map_internal_ranges(&ranges[..n], &pages[..n])?;
+        self.map_internal_ranges(&ranges[..n], &pages[..n], |_| PTE_GPU_SHARED_RW)?;
         *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
@@ -3412,19 +3477,19 @@ impl Vm {
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             for (k, u) in set.units.iter().enumerate() {
-                for (&range, pages) in
-                    classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes)
-                        .iter()
-                        .zip([
-                    u.pool.pages(),
-                    u.freelist.pages(),
-                    u.page_list.pages(),
-                    u.preempt.pages(),
-                    u.context_store.pages(),
-                    u.aux_fw.pages.as_slice(),
-                ]) {
-                    Self::map_within(&mut g.pt, range, range.0, pages)?;
-                }
+                Self::map_ranges(
+                    &mut g.pt,
+                    &classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes),
+                    &[
+                        u.pool.pages(),
+                        u.freelist.pages(),
+                        u.page_list.pages(),
+                        u.preempt.pages(),
+                        u.context_store.pages(),
+                        u.aux_fw.pages.as_slice(),
+                    ],
+                    classic_scs_pte,
+                )?;
             }
             Ok(g.binding.asid())
         })();
@@ -3588,6 +3653,7 @@ impl Vm {
                 set.pool.pages(), set.freelist.pages(),
                 set.page_list.pages(), set.aux_fw.pages.as_slice(),
             ],
+            classic_scs_pte,
         )?;
         *self.classic_scs_render.lock() = Some(set);
         self.classic_scs_render_seeds.store(seeds, Ordering::Release);
@@ -5134,41 +5200,11 @@ impl Vm {
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
     /// and reclaim emptied L3 tables strictly after invalidation.
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
-        let mut downgraded = false;
-        let downgrade_asid = {
+        let mut freed_l3 = unmap_ranges(&self.uat, ranges, |step| {
             let mut g = self.inner.lock();
-            for &(va, size) in ranges {
-                if size != 0 && g.pt.downgrade_cached_range(va, size) != 0 {
-                    downgraded = true;
-                }
-            }
-            if downgraded {
-                shim::dsb_sy();
-            }
+            step(&mut g.pt);
             g.binding.asid()
-        };
-        if downgraded {
-            self.tlbi_bound(downgrade_asid);
-        }
-        let mut freed_l3: KVec<(*mut u8, u64)>;
-        let mut any = false;
-        let asid;
-        {
-            let mut g = self.inner.lock();
-            asid = g.binding.asid();
-            for &(va, size) in ranges {
-                if size != 0 && g.pt.unmap_range(va, size) != 0 {
-                    any = true;
-                }
-            }
-            if any {
-                shim::dsb_sy();
-            }
-            freed_l3 = g.pt.take_freed_pt();
-        }
-        if any || !freed_l3.is_empty() {
-            self.tlbi_bound(asid);
-        }
+        });
         self.free_reclaimed_l3(&mut freed_l3);
     }
 
@@ -5789,6 +5825,122 @@ mod tests {
         assert_eq!(pt.l2_dma(4), 0);
         PgTable::free_pt_pages(p, freed);
 
+        Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_vm_scs_map)]
+mod scs_map_tests {
+    use super::{
+        classic_scs_pool_gva, classic_scs_pte, classic_scs_ranges, classic_scs_render_ranges,
+        unmap_ranges, Vm, CLASSIC_SCS_RENDER_POOL_GVA,
+    };
+    use crate::chip::PAGE_SIZE;
+    use crate::uat::{PgTable, Uat, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW};
+    use core::sync::atomic::Ordering;
+    use kernel::prelude::*;
+
+    const PG: u64 = PAGE_SIZE as u64;
+    const SEEDS: u32 = 95 * 512;
+
+    /// Pages mapped at the start of range `i`: a few of the pool, one of everything else.
+    const fn page_count(i: usize) -> usize {
+        if i == 0 {
+            4
+        } else {
+            1
+        }
+    }
+
+    fn phys(i: usize, page: usize) -> u64 {
+        0x4000_0000 + (i * page_count(0) + page) as u64 * PG
+    }
+
+    fn map(pt: &mut PgTable, ranges: &[(u64, u64)], pte: fn(usize) -> u64) -> Result {
+        let backing: [[u64; page_count(0)]; 6] =
+            core::array::from_fn(|i| core::array::from_fn(|page| phys(i, page)));
+        let pages: [&[u64]; 6] = core::array::from_fn(|i| &backing[i][..page_count(i)]);
+        Vm::map_ranges(pt, ranges, &pages[..ranges.len()], pte)
+    }
+
+    /// Whether every page `map` mapped has the attributes `pte` of its range.
+    fn mapped_as(pt: &PgTable, ranges: &[(u64, u64)], pte: fn(usize) -> u64) -> bool {
+        ranges.iter().enumerate().all(|(i, &(va, _))| {
+            (0..page_count(i))
+                .all(|page| pt.lookup(va + page as u64 * PG) == phys(i, page) | pte(i))
+        })
+    }
+
+    #[test]
+    fn test_scs_pool_cached_records_shared() -> Result {
+        let compute = classic_scs_ranges(1, SEEDS);
+        let render = classic_scs_render_ranges(SEEDS);
+        assert_eq!(compute[0].0, classic_scs_pool_gva(1));
+        assert_eq!(render[0].0, CLASSIC_SCS_RENDER_POOL_GVA);
+        for ranges in [&compute[..], &render[..]] {
+            let mut pt = PgTable::new(core::ptr::null_mut())?;
+            map(&mut pt, ranges, classic_scs_pte)?;
+            assert!(mapped_as(&pt, ranges, |i| {
+                [
+                    PTE_GPU_CACHED_RW, /* pool */
+                    PTE_GPU_SHARED_RW, /* free list */
+                    PTE_GPU_SHARED_RW, /* page list */
+                    PTE_GPU_SHARED_RW, /* preemption buffer, or a render's auxiliary page */
+                    PTE_GPU_SHARED_RW, /* context store */
+                    PTE_GPU_SHARED_RW, /* auxiliary page */
+                ][i]
+            }));
+            for &(va, size) in ranges {
+                let _ = pt.unmap_range(va, size);
+            }
+            PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scs_teardown_downgrades_first() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        for ranges in [
+            &classic_scs_ranges(0, SEEDS)[..],
+            &classic_scs_render_ranges(SEEDS)[..],
+        ] {
+            let mut pt = PgTable::new(core::ptr::null_mut())?;
+            map(&mut pt, ranges, classic_scs_pte)?;
+            let before = tlbis();
+            let mut steps = 0u64;
+            let freed = unmap_ranges(&uat, ranges, |step| {
+                /* One TLBI separates the steps. The second starts with every leaf still mapped
+                 * and none cached. */
+                assert_eq!(tlbis() - before, steps);
+                if steps == 1 {
+                    assert!(mapped_as(&pt, ranges, |_| PTE_GPU_SHARED_RW));
+                }
+                step(&mut pt);
+                steps += 1;
+                2
+            });
+            assert_eq!(steps, 2);
+            assert_eq!(tlbis() - before, 2);
+            for &(va, _) in ranges {
+                assert_eq!(pt.lookup(va), 0);
+            }
+            PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+
+            /* Uncached leaves need only the second TLBI, and a VM without an ASID neither. */
+            for (asid, expected) in [(2u32, 1u64), (0, 0)] {
+                map(&mut pt, ranges, |_| PTE_GPU_SHARED_RW)?;
+                let before = tlbis();
+                let freed = unmap_ranges(&uat, ranges, |step| {
+                    step(&mut pt);
+                    asid
+                });
+                assert_eq!(tlbis() - before, expected);
+                PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+            }
+        }
         Ok(())
     }
 }
