@@ -229,6 +229,7 @@ efi_status_t allocate_new_fdt_and_exit_boot(void *handle,
 	u32 desc_ver;
 	efi_status_t status;
 	struct exit_boot_struct priv;
+	struct efi_ro_vars_ctx ro_vars;
 	unsigned long fdt_size_allocated = 0;
 	unsigned long fdt_addr = 0;
 	unsigned long fdt_size = 0;
@@ -275,10 +276,12 @@ efi_status_t allocate_new_fdt_and_exit_boot(void *handle,
 
 	efi_info("Exiting boot services...\n");
 
+	efi_prepare_ro_vars_snapshot(&ro_vars);
+
 	status = efi_allocate_pages(MAX_FDT_SIZE, new_fdt_addr, ULONG_MAX);
 	if (status != EFI_SUCCESS) {
 		efi_err("Unable to allocate memory for new device tree.\n");
-		goto fail;
+		goto fail_free_ro_vars;
 	}
 
 	status = update_fdt((void *)fdt_addr, fdt_size,
@@ -295,6 +298,8 @@ efi_status_t allocate_new_fdt_and_exit_boot(void *handle,
 
 	if (status == EFI_SUCCESS) {
 		efi_set_virtual_address_map_t *svam;
+
+		efi_capture_ro_vars_snapshot(&ro_vars);
 
 		if (efi_novamap)
 			return EFI_SUCCESS;
@@ -334,6 +339,9 @@ efi_status_t allocate_new_fdt_and_exit_boot(void *handle,
 
 fail_free_new_fdt:
 	efi_free(MAX_FDT_SIZE, *new_fdt_addr);
+
+fail_free_ro_vars:
+	efi_free_ro_vars_snapshot(&ro_vars);
 
 fail:
 	efi_free(fdt_size_allocated, fdt_addr);

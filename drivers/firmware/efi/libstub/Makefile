@@ -74,7 +74,7 @@ lib-y				:= efi-stub-helper.o gop.o secureboot.o tpm.o \
 libfdt-deps			:= fdt_rw.c fdt_ro.c fdt_wip.c fdt.c \
 				   fdt_empty_tree.c fdt_sw.c
 
-lib-$(CONFIG_EFI_PARAMS_FROM_FDT) += fdt.o \
+lib-$(CONFIG_EFI_PARAMS_FROM_FDT) += fdt.o ro-vars.o \
 				     $(patsubst %.c,lib-%.o,$(libfdt-deps))
 
 $(obj)/lib-%.o: $(srctree)/lib/%.c FORCE
