@@ -5622,11 +5622,12 @@ mod tests {
     }
     #[test]
     fn test_classic_uma_seed_pinned() {
-        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB, COMPUTE_STATE_BYTES as SB};
+        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB};
         const GVA: u64 = 0x70_0400_0000;
+        const SB: usize = 0x2_0000;
         let state = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), SB));
         let list = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), LB));
-        checks!(vm::Vm::seed_uma_tables(&state, &list, GVA).is_ok());
+        checks!(vm::Vm::seed_uma_pool(&state, &list, GVA, rt::classic::BASE_SEEDS).is_ok());
         let (sp, lp) = (ok!(state.cpu()), ok!(list.cpu()));
         // SAFETY: both objects are mapped whole at `sp` and `lp` while they live.
         let qw = |p: *mut u8, i: usize| unsafe {
