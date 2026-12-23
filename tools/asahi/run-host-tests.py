@@ -1746,7 +1746,8 @@ ASAHI_TESTS = {
                                    'drop-eopnotsupp-fallback', 'swallow-defer'), []),
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't602x-pmp-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('no-alias', 'shared-bit', 'disabled-entry'),
+        + mutations('--mutation', ('no-alias', 'shared-bit', 'disabled-entry',
+                                   'display-waits'),
                     ['--dtc', '{dtc}']),
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],
     't6030-pmp-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],

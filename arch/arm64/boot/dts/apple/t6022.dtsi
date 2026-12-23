@@ -385,6 +385,10 @@
  * records in the ADT's iop-pmp-nub soc-device table, not their IDs: records
  * 0x2d, 0x2e and 0x33 are DISPEXT4, DISPEXT5 and AVD1, die 1's first two
  * external display coprocessors and its video decoder.
+ *
+ * No M2 Ultra has run with the PMP yet: apple,no-ack on the displays makes the request
+ * without waiting for the answer, so a PMP that does not acknowledge it cannot keep a
+ * display from starting. The video decoder waits, and only fails without an answer.
  */
 &pmp_report {
 	pmp_report_dispext0_die1: report@2d {
@@ -393,6 +397,7 @@
 		reg = <0x2d>;
 		label = "pmp-dispext0_die1";
 		#power-domain-cells = <0>;
+		apple,no-ack;
 		power-domains = <&ps_dispext0_cpu0_die1>;
 	};
 
@@ -402,6 +407,7 @@
 		reg = <0x2e>;
 		label = "pmp-dispext1_die1";
 		#power-domain-cells = <0>;
+		apple,no-ack;
 		power-domains = <&ps_dispext1_cpu0_die1>;
 	};
 
