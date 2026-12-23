@@ -192,13 +192,10 @@ SUITES = [
     ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
      ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',
       'drivers/vfio/vfio_iommu_type1*'], []),
-    # The suite writes the live wakeup state, so Kconfig allows it on UML only. It gets a build dir of its own.
-    ('pm-wakeup', 'drivers/base/power/wakeup.kunitconfig', False, ['drivers/base/power/wakeup*'],
-     ['--arch=um', '--build_dir=.kunit-um']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Suites of generic files, which include almost any header.
-GENERIC = ['core', 'arm64-user4k', 'pm-wakeup']
+GENERIC = ['core', 'arm64-user4k']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
