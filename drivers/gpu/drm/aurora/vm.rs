@@ -21,10 +21,10 @@ use kernel::uapi;
 use crate::abi::{put_u32, put_u64};
 use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{EngineTime, FwTimes, StampSlot};
+use crate::fence::{EngineTime, FwSource, FwTimes, StampSlot};
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
+    ClassicCompPipe, ClassicFsBar, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
     CL_USER_STAMP_OFF,
 };
@@ -229,7 +229,8 @@ pub(crate) const fn classic_render_client_ranges(
 pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_SLOTS] =
     classic_render_client_ranges(UMA_SEEDS as u32);
 
-/// Maximum TA/FS ring entries a single Classic render pass can append.
+/// Maximum TA/FS ring entries a single Classic render pass can append: on the TA ring, the
+/// barriers of `queue::ClassicTaWaits` and the TA work.
 pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
 pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 3;
 
@@ -4263,36 +4264,39 @@ impl Vm {
         }
     }
 
-    pub(crate) fn classic_render_barrier_info(&self) -> Option<(u64, u32, u32, bool)> {
+    pub(crate) fn classic_render_barrier_info(&self) -> Option<ClassicFsBar> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| {
-            if st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0 {
-                Some((
-                    st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
-                    st.pipe.last_target,
-                    st.pipe.fs_event_id,
-                    st.last_render_had_initbm,
-                ))
-            } else {
-                None
-            }
+            (st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0)
+                .then(|| st.pipe.fs_bar(st.pipe.last_target, st.last_render_had_initbm))
         })
+    }
+
+    /// The barrier on `src`, a render another queue of this VM published, or `None` when the VM's
+    /// render pair does not hold it. The pair stays leased, and its stamp valid, while the VM has
+    /// a queue, so the waiting queue needs no pin on it.
+    pub(crate) fn classic_render_barrier_on(&self, src: &FwSource) -> Option<ClassicFsBar> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().filter(|st| st.pipe.published(src))
+            .map(|st| st.pipe.fs_bar(src.ts as u32, st.last_render_had_initbm))
     }
 
     pub(crate) fn classic_render_barrier_through(
         &self, pair_id: u32, target: u32, initbm: bool,
-    ) -> Option<(u64, u32, u32, bool)> {
+    ) -> Option<ClassicFsBar> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| {
             let live = st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0;
             let reached = st.pipe.last_target.wrapping_sub(target) < 0x8000_0000;
-            (live && st.pipe.pair_id == pair_id && reached).then_some((
-                st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
-                target,
-                st.pipe.fs_event_id,
-                initbm,
-            ))
+            (live && st.pipe.pair_id == pair_id && reached)
+                .then(|| st.pipe.fs_bar(target, initbm))
         })
+    }
+
+    /// The fence of the in-flight render of this VM's pair that writes `target`.
+    pub(crate) fn classic_render_fence_at(&self, target: u32) -> Option<Fence> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| st.stamp_slot.classic_pending_at(target))
     }
 
     pub(crate) fn latest_classic_render_fence(&self) -> Option<Fence> {

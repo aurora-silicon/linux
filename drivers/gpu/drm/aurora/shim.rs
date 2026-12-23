@@ -408,6 +408,7 @@ shim_pass!(
     fn fence_is_signaled => aurora_shim_fence_is_signaled(
         fence: *mut bindings::dma_fence,
     ) -> bool;
+    fn fence_signaled_ns => aurora_shim_fence_signaled_ns(fence: *mut bindings::dma_fence) -> u64;
     #[cfg(CONFIG_KUNIT = "y")] fn memcg_active => aurora_shim_memcg_active() -> *mut c_void;
     fn tlbi_vmalle1os => aurora_shim_tlbi_vmalle1os();
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);

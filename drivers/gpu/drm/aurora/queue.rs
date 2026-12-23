@@ -32,9 +32,9 @@ use crate::fence::{
 };
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicClaim, ClassicCompPipe, Firmware, FwObj, IdleFlEntry, KickGateGuard, MeshAdmission,
-    PooledGraph,
-    RingRoom, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF,
+    ClassicClaim, ClassicCompPipe, ClassicFsBar, ClassicPipePinGuard, Firmware, FwObj, IdleFlEntry,
+    KickGateGuard, MeshAdmission, PooledGraph, RingRoom, SubmitRing, CL_FW_STAMP_OFF,
+    CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF,
     CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
     CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
     CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF,
@@ -61,6 +61,10 @@ const MAX_IN_SYNCS: usize = 2048;
 const MAX_OUT_SYNCS: usize = 2048;
 const KICK_BATCH: usize = 32;
 pub(crate) const FW_WAITS: usize = 8;
+/// Commands of other queues one Classic command can wait for in its ring: the entries its ring
+/// budget (`CLASSIC_MAX_TA_RING_ENTRIES`, `CLASSIC_MAX_COMP_RING_ENTRIES`) and the producers of a
+/// stamp entry leave.
+pub(crate) const CLASSIC_FW_WAITS: usize = 2;
 const DEP_COMPLETION: u64 = 1;
 const DEP_TILING_BARRIER: u64 = 2;
 pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Option<(usize, bool)> {
@@ -186,7 +190,7 @@ impl FwWaits {
     }
     pub(crate) fn peek_classic_sources(
         &self, compute: bool, channel: usize, own_qid: Option<u32>,
-        out: &mut [Option<(FwSource, Fence)>; 2],
+        out: &mut [Option<(FwSource, Fence)>; CLASSIC_FW_WAITS],
     ) -> usize {
         if !self.adopted { return 0; }
         if self.taken[usize::from(!compute)] & (1 << channel) != 0 { return 0; }
@@ -199,6 +203,43 @@ impl FwWaits {
             n += 1;
         }
         n
+    }
+    /// Whether a Classic command can take all its waits in its ring: one barrier for each compute,
+    /// and one for the renders, which share the VM's pair with `local_render`, the render of its
+    /// own queue a compute waits for.
+    pub(crate) fn classic_fits(
+        &self, compute: bool, channel: usize, own_qid: Option<u32>, local_render: bool,
+    ) -> bool {
+        if !self.adopted || self.taken[usize::from(!compute)] & (1 << channel) != 0 { return true; }
+        let mut computes = 0;
+        let mut renders = 0;
+        for s in self.srcs.iter().flatten() {
+            if s.render { renders += 1; }
+            else if !compute || own_qid != Some(s.qid) { computes += 1; }
+        }
+        computes + usize::from(local_render).max(renders) <= CLASSIC_FW_WAITS
+    }
+    /// The render a Classic command leaves to the CPU rather than wait for it in its ring.
+    ///
+    /// A render always does. Its TA would wait for fragments, and nothing says that the firmware
+    /// serves another ring meanwhile. The renders of other VMs share both engines with it, now or
+    /// before the wait is over: the fragments of one of them can take the other engine first and
+    /// wait there for their own TA, which then never runs, and neither do the fragments this one
+    /// waits for.
+    ///
+    /// Compute keeps the renders of all other VMs out from when it asks for the engine, so none of
+    /// that can happen. But they may render beside the render waited for, and in its ring it would
+    /// hold them back for as long as that takes, on top of its own run time. It leaves the wait to
+    /// the CPU while they contend. One that took the waits of the kick in its ring keeps them out
+    /// itself, so the ones behind it need not look again.
+    pub(crate) fn classic_cpu_render_wait(
+        &self, compute: bool, channel: usize, contended: impl FnOnce() -> bool,
+    ) -> Option<Fence> {
+        if compute && self.taken[0] & (1 << channel) != 0 { return None; }
+        let render = self.srcs.iter().zip(self.fences.iter())
+            .filter_map(|(src, f)| src.filter(|s| s.render).and(f.as_ref()))
+            .find(|f| !shim::fence_is_signaled(f.raw()))?;
+        (!compute || contended()).then(|| render.clone())
     }
     pub(crate) fn mark_classic_taken(&mut self, compute: bool, channel: usize) {
         if self.adopted {
@@ -6693,7 +6734,7 @@ impl OwnCompute {
     /// yet to write for any queue on the ring.
     pub(crate) fn source(&self, slot: &StampSlot, qid: u32, vm: u32, gen: u64) -> FwSource {
         FwSource {
-            qid, ts: u64::from(self.target()), render: false, vm, gen,
+            qid, ts: classic_source_ts(self.newest), render: false, vm, gen,
             has_host_ts: slot.host_timestamps_pending(),
         }
     }
@@ -8018,6 +8059,230 @@ unsafe fn push_classic_barrier(
     unsafe { push_classic_ring(ring, ring_off, head, work.gpu_va + bar_off as u64) };
 }
 
+/// Where the TA barrier records and the FS work of a Classic render start in its work slot.
+const CL_R_TA_BAR_OFF: usize = 0x3000;
+const CL_R_FS_WORK_OFF: usize = 0x4000;
+
+/// The stamp, target and event of a Classic ring barrier.
+type ClassicWait = (u64, u32, u32);
+/// The same on a compute of the render's own queue, with its kick.
+type ClassicCompBar = (u64, u32, u32, u64);
+
+/// What the TA work of a Classic render waits for in its ring.
+#[derive(Clone, Copy, Default)]
+struct ClassicTaWaits {
+    /// The render's `InitBM` entry.
+    initbm: Option<u64>,
+    /// An `InitBM` is live on the GPU.
+    initbm_live: bool,
+    is_g15: bool,
+    /// The newest compute its own queue has in flight.
+    own_comp: Option<ClassicWait>,
+    /// The compute of its own queue it names, and that compute's kick.
+    ta_comp: Option<ClassicCompBar>,
+    /// The fragments of an earlier render of the pair ([`classic_ta_fs_wait`]).
+    prior_fs: Option<ClassicWait>,
+    /// The TA of the render whose tile-control memory it takes over, unless `prior_fs` covers that
+    /// render ([`classic_ct_wait`]).
+    tilemap: Option<ClassicWait>,
+    /// Compute of other queues.
+    cross: [Option<ClassicWait>; CLASSIC_FW_WAITS],
+}
+
+/// Barrier records [`push_classic_ta_waits`] uses at `bar_off`: prior fragments, compute of the own
+/// queue, tile-control memory, then compute of other queues.
+const CLASSIC_TA_BARS: usize = 3 + CLASSIC_FW_WAITS;
+const _: () = {
+    assert!(CL_R_TA_BAR_OFF + CLASSIC_TA_BARS * 0x40 <= CL_R_FS_WORK_OFF);
+    // A compute of the own queue, a wait on the pair or the `InitBM`, and the TA work.
+    assert!(3 + CLASSIC_FW_WAITS <= crate::vm::CLASSIC_MAX_TA_RING_ENTRIES as usize);
+    assert!(CLASSIC_FW_WAITS < crate::fw::CLASSIC_MAX_COMP_RING_ENTRIES as usize);
+};
+
+/// Pushes the barriers `w` asks for and the `InitBM` entry. Nothing may overlap an `InitBM`: its
+/// render is only admitted once no other render is in flight, so it has none to wait for, and the
+/// waits for compute go ahead of it and hold. Returns the kick and the target of the newest compute
+/// of the own queue waited for, so the fragments do not wait for it again.
+///
+/// # Safety
+/// `bar_off + CLASSIC_TA_BARS * 0x40 <= work.size` and `ring` must cover a 256-entry ring at
+/// `ring_off`.
+unsafe fn push_classic_ta_waits(
+    work: &FwObj, bar_off: usize, ring: &FwObj, ring_off: usize, head: &mut u32, own: u32,
+    w: &ClassicTaWaits,
+) -> (u64, u32) {
+    let hold = w.initbm.is_some() || w.initbm_live;
+    let mut push = |n: usize, (va, target, event): ClassicWait| {
+        // SAFETY: `n < CLASSIC_TA_BARS`; the caller covers the ring.
+        unsafe {
+            push_classic_barrier(
+                work, bar_off + n * 0x40, ring, ring_off, head, va, target, event, own, hold,
+            );
+        }
+    };
+    let mut waited = (0u64, 0u32);
+    if w.initbm.is_some() {
+        let comp = if w.is_g15 { w.own_comp.map(|(va, t, ev)| (va, t, ev, u64::MAX)) } else {
+            w.ta_comp
+        };
+        if let Some((va, target, ev, kick)) = comp {
+            push(1, (va, target, ev));
+            waited = (kick, target);
+        }
+    } else {
+        let mut tilemap = w.tilemap;
+        if let Some((va, mut target, event)) = w.prior_fs {
+            // With all other waits the ring budget leaves one entry for these two. The TA of a
+            // render ends before its fragments, and both write the same target.
+            if w.ta_comp.is_some() && w.cross.iter().all(Option::is_some) {
+                if let Some((_, ta, _)) = tilemap.take() { target = ta; }
+            }
+            push(0, (va, target, event));
+        }
+        if let Some(ta) = tilemap { push(2, ta); }
+    }
+    if let Some((va, target, ev, kick)) = w.ta_comp.filter(|c| c.3 > waited.0) {
+        push(1, (va, target, ev));
+        waited = (kick, target);
+    }
+    for (n, c) in w.cross.iter().enumerate() {
+        if let Some(c) = *c { push(3 + n, c); }
+    }
+    if let Some(initbm) = w.initbm {
+        // SAFETY: the caller covers the ring.
+        unsafe { push_classic_ring(ring, ring_off, head, initbm) };
+    }
+    waited
+}
+
+/// Whether the ring barrier of a Classic compute also holds for the predecessor's software job:
+/// always on G15, which needs it on one of the two directions between compute and render, and
+/// around an `InitBM`.
+const fn classic_comp_hold(is_g15: bool, producer_initbm: bool, initbm_live: bool) -> bool {
+    is_g15 || producer_initbm || initbm_live
+}
+
+/// The barrier covering both `a` and `b`, on the fragments of one pair. Targets wrap.
+fn later_classic_fs_bar(a: Option<ClassicFsBar>, b: ClassicFsBar) -> ClassicFsBar {
+    let Some(a) = a else { return b; };
+    let (va, target, ev, _) = if (a.1.wrapping_sub(b.1) as i32) > 0 { a } else { b };
+    (va, target, ev, a.3 || b.3)
+}
+
+/// The cross-queue waits one Classic command takes in its ring.
+#[derive(Default)]
+struct ClassicCrossWaits {
+    comps: [Option<(ClassicPipePinGuard, FwSource, Fence)>; CLASSIC_FW_WAITS],
+    render: Option<(FwSource, Fence)>,
+}
+
+impl ClassicCrossWaits {
+    /// The waits for compute, each on the user stamp of its pipe.
+    fn comp_waits(&self) -> [Option<ClassicWait>; CLASSIC_FW_WAITS] {
+        core::array::from_fn(|i| {
+            self.comps[i].as_ref()
+                .map(|(pin, src, _)| (pin.user_stamp_va(), src.ts as u32, pin.event_id()))
+        })
+    }
+}
+
+/// The waits of `fw_waits` a Classic command still has to take, with `pin` holding the pipe of each
+/// compute. `Err` is a producer the CPU has to wait for: it failed, or its pipe is gone.
+#[inline(never)]
+fn resolve_classic_cross_waits(
+    fw_waits: &FwWaits, compute: bool, channel: usize, own_ev: Option<u32>,
+    pin: impl Fn(u32) -> Option<ClassicPipePinGuard>,
+) -> Result<ClassicCrossWaits, Fence> {
+    let mut srcs: [Option<(FwSource, Fence)>; CLASSIC_FW_WAITS] =
+        [const { None }; CLASSIC_FW_WAITS];
+    let n = fw_waits.peek_classic_sources(compute, channel, own_ev, &mut srcs);
+    let mut out = ClassicCrossWaits::default();
+    for (slot, (src, f)) in out.comps.iter_mut().zip(srcs[..n].iter_mut().filter_map(Option::take))
+    {
+        if shim::fence_is_signaled(f.raw()) {
+            if shim::fence_error(f.raw()) < 0 { return Err(f); }
+        } else if src.render {
+            out.render = Some((src, f));
+        } else if let Some(pin) = pin(src.qid) {
+            *slot = Some((pin, src, f));
+        } else {
+            return Err(f);
+        }
+    }
+    Ok(out)
+}
+
+/// Puts the waits of [`resolve_classic_cross_waits`] a Classic render takes into `cross`: those for
+/// compute. The CPU has to wait for any render ([`FwWaits::classic_cpu_render_wait`]), and for
+/// compute while the VM has a `long` one in flight, which may be ahead of the one waited for. The
+/// queues of a VM share the TA ring, so a render that waits there holds back the renders of all of
+/// them.
+#[inline(never)]
+fn resolve_classic_render_waits(
+    cross: &mut ClassicCrossWaits, fw_waits: &FwWaits, channel: usize,
+    pin: impl Fn(u32) -> Option<ClassicPipePinGuard>, long: impl Fn() -> bool,
+) -> Result<(), Fence> {
+    let waits = resolve_classic_cross_waits(fw_waits, false, channel, None, pin)?;
+    if let Some((_, f)) = waits.render { return Err(f); }
+    if let Some((_, _, f)) = waits.comps.iter().flatten().next() {
+        if long() { return Err(f.clone()); }
+    }
+    *cross = waits;
+    Ok(())
+}
+
+/// Puts what the TA of a Classic render waits for into its ring, and records in the pair's `slot`
+/// all that the render `stamp_val` waits for. A syncobj wait names no stage, so the TA takes the
+/// cross-queue waits. `prior_fs` and `tilemap` are targets of earlier renders of the pair,
+/// `own_comp` is the newest compute the render's queue has in flight on `own_slot`, and `ta_comp`
+/// and `fs_comp` are the ones its stages name. Returns the compute its fragments still have to wait
+/// for.
+///
+/// # Safety
+/// `bar_off + CLASSIC_TA_BARS * 0x40` must lie in the pair's work object, and its rings in
+/// `rgraph_cached`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_classic_render_waits(
+    pipe: &crate::fw::ClassicRenderPipe, slot: &StampSlot, stamp_val: u64, own_slot: &StampSlot,
+    bar_off: usize, ta_head: &mut u32, is_g15: bool, initbm: Option<u64>, initbm_live: bool,
+    cross: &mut ClassicCrossWaits, prior_fs: Option<u32>, tilemap: Option<u32>,
+    own_comp: Option<ClassicWait>, ta_comp: Option<ClassicCompBar>, fs_comp: Option<ClassicCompBar>,
+) -> Option<ClassicWait> {
+    let waits = ClassicTaWaits {
+        initbm, initbm_live, is_g15, own_comp, ta_comp,
+        prior_fs: prior_fs.map(|target| {
+            (pipe.rgraph_cached.gpu_va + CL_R_FS_FW_STAMP_OFF as u64, target, pipe.fs_event_id)
+        }),
+        tilemap: tilemap.map(|target| {
+            (pipe.rgraph.gpu_va + CL_R_TA_FW_STAMP_OFF as u64, target, pipe.ta_event_id)
+        }),
+        cross: cross.comp_waits(),
+    };
+    // SAFETY: as the caller guarantees; the TA ring has 256 entries.
+    let (ta_kick, ta_target) = unsafe {
+        push_classic_ta_waits(
+            &pipe.rwork, bar_off, &pipe.rgraph_cached, CL_R_TA_RING_OFF, ta_head,
+            (stamp_val as u32).wrapping_mul(0x100), &waits,
+        )
+    };
+    for (pin, _, f) in cross.comps.iter_mut().filter_map(Option::take) {
+        slot.set_producer(stamp_val, &f);
+        slot.set_classic_pin(stamp_val, pin);
+    }
+    let fs_comp = fs_comp.filter(|c| c.3 > ta_kick).map(|(va, target, ev, _)| (va, target, ev));
+    // The computes of one queue finish in order, so the newest one waited for covers the others.
+    let newest = fs_comp.map(|c| c.1).or((ta_kick != 0).then_some(ta_target));
+    if let Some(f) = newest.and_then(|target| own_slot.classic_pending_at(target)) {
+        slot.set_ring_wait(stamp_val, f);
+    }
+    fs_comp
+}
+
+/// The `FwSource` timestamp of a Classic command, which its low half waits for. The stamp wraps
+/// after 2^24 commands of a pipe; the timestamp keeps ordering them for [`fw_wait_merge`].
+const fn classic_source_ts(stamp_val: u64) -> u64 { stamp_val << 8 }
+
 #[inline(always)]
 fn attach_cmd_timestamps(
     slot: &StampSlot, stamp_val: u64, cmd: &DecodedCmd, has_replay: bool,
@@ -8078,7 +8343,7 @@ fn compute_wait_ms(compute_timeout_ms: u32) -> u32 {
     if compute_timeout_ms != 0 { compute_timeout_ms.clamp(500, 60_000) } else { base }
 }
 
-enum ClassicComputeOutcome {
+enum ClassicOutcome {
     Submitted(Fence),
     Blocked(Fence),
 }
@@ -8976,31 +9241,35 @@ impl Queue {
             published: false,
         })
     }
+    /// The barrier a Classic compute takes on the VM's render pair, for the render of its own queue
+    /// it names and for the render of another queue in `fw_waits`, and the fence of the render the
+    /// barrier is on while that is in flight. `Err` is the other queue's fence when the pair does
+    /// not hold it, for the CPU to wait on, or what [`FwWaits::classic_cpu_render_wait`] leaves to
+    /// it. The pair's lock comes before the kick gate, so this runs ahead of the submission.
     #[inline(never)]
-    fn resolve_classic_cross_pins(
-        &self, fw_waits: &FwWaits, channel: usize, prep_rgen: u64,
-        out: &mut [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2],
-    ) -> Option<Fence> {
-        let mut srcs: [Option<(FwSource, Fence)>; 2] = [const { None }; 2];
-        let n = fw_waits.peek_classic_sources(true, channel, Some(self.event_id), &mut srcs);
-        for (i, entry) in srcs[..n].iter_mut().enumerate() {
-            let Some((src, f)) = entry.take() else { continue; };
-            if src.render {
-                return Some(f);
-            }
-            if shim::fence_is_signaled(f.raw()) {
-                if shim::fence_error(f.raw()) < 0 {
-                    return Some(f);
-                }
-                continue;
-            }
-            if let Some(pin) = self.fw.pin_classic_producer(src.qid, self.vm.id, prep_rgen) {
-                out[i] = Some((pin, src, f));
-            } else {
-                return Some(f);
-            }
+    fn classic_render_bar(
+        &self, g: &QueueInner, fw_waits: &FwWaits, cmd: &DecodedCmd, channel: usize,
+    ) -> Result<Option<(ClassicFsBar, Option<Fence>)>, Fence> {
+        let through = ring::render_target(cmd)
+            .map_or(Through::Nothing, |target| g.render_log.through(target, 0));
+        let contended = || self.fw.classic_contended();
+        if let Some(f) = fw_waits.classic_cpu_render_wait(true, channel, contended) {
+            return Err(f);
         }
-        None
+        let mut bar = match through {
+            Through::Nothing => None,
+            Through::At(m) => self.vm.classic_render_barrier_through(
+                m.stamp as u32, m.classic_target(), m.initbm,
+            ),
+            Through::Newest => self.vm.classic_render_barrier_info(),
+        };
+        let mut srcs = [const { None }; CLASSIC_FW_WAITS];
+        let n = fw_waits.peek_classic_sources(true, channel, Some(self.event_id), &mut srcs);
+        for (src, f) in srcs[..n].iter_mut().filter_map(Option::take).filter(|(s, _)| s.render) {
+            let Some(other) = self.vm.classic_render_barrier_on(&src) else { return Err(f); };
+            bar = Some(later_classic_fs_bar(bar, other));
+        }
+        Ok(bar.map(|bar| (bar, self.vm.classic_render_fence_at(bar.1))))
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -9010,22 +9279,21 @@ impl Queue {
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits, cmd: &DecodedCmd,
         cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         scs: crate::rt::classic::Seeds, classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
-        prior_render_bar: Option<(u64, u32, u32, bool)>, channel: usize, can_fw_wait: bool,
+        prior_render_bar: Option<(ClassicFsBar, Option<Fence>)>, channel: usize, can_fw_wait: bool,
         prep_rgen: u64, is_g15_abi: bool, drained: bool, long: bool, classic_rt: bool,
         has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
-    ) -> Result<ClassicComputeOutcome> {
-        let mut cross_pins: [Option<(crate::fw::ClassicPipePinGuard, FwSource, Fence)>; 2] =
-            [const { None }; 2];
-        if self.spec.firmware_cross_waits() && can_fw_wait && fw_waits.has_pending() {
-            if let Some(blocker) = self.resolve_classic_cross_pins(
-                fw_waits, channel, prep_rgen, &mut cross_pins,
-            ) {
-                drop(cross_pins);
-                return Ok(ClassicComputeOutcome::Blocked(blocker));
+    ) -> Result<ClassicOutcome> {
+        let mut cross = ClassicCrossWaits::default();
+        if can_fw_wait && fw_waits.has_pending() {
+            match resolve_classic_cross_waits(fw_waits, true, channel, Some(self.event_id), |qid| {
+                self.fw.pin_classic_producer(qid, self.vm.id, prep_rgen)
+            }) {
+                Ok(c) => cross = c,
+                Err(blocker) => return Ok(ClassicOutcome::Blocked(blocker)),
             }
         }
-        let max_cross = 2usize.saturating_sub(usize::from(prior_render_bar.is_some()));
-        if cross_pins.iter().filter(|s| s.is_some()).count() > max_cross {
+        let max_cross = CLASSIC_FW_WAITS - usize::from(prior_render_bar.is_some());
+        if cross.comps.iter().flatten().count() > max_cross {
             return Err(EAGAIN);
         }
         let comp_in_flight_n = self.stamp_slot.in_flight();
@@ -9104,21 +9372,26 @@ impl Queue {
         self.vm.mark_binding_published();
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
-        if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let initbm = is_g15_abi || fs_had_initbm || self.fw.classic_initbm_in_flight();
+        let waits_render = prior_render_bar.is_some();
+        if let Some((bar, render)) = prior_render_bar {
+            let (fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm) = bar;
+            let hold = classic_comp_hold(
+                is_g15_abi, fs_had_initbm, self.fw.classic_initbm_in_flight(),
+            );
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
                     cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
-                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, initbm,
+                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
                 );
             }
+            if let Some(f) = render { self.stamp_slot.set_ring_wait(stamp_val, f); }
         }
+        if let Some((_, f)) = cross.render.take() { self.stamp_slot.set_producer(stamp_val, &f); }
         let mut cross_bar_count = 0usize;
-        for slot in cross_pins.iter_mut() {
-            let Some((pin, src, prod_fence)) = slot.take() else { continue; };
-            let bar_off = cb_off + (usize::from(prior_render_bar.is_some()) + cross_bar_count) * 0x40;
-            let hold = is_g15_abi || self.fw.classic_initbm_in_flight();
+        for (pin, src, prod_fence) in cross.comps.iter_mut().filter_map(Option::take) {
+            let bar_off = cb_off + (usize::from(waits_render) + cross_bar_count) * 0x40;
+            let hold = classic_comp_hold(is_g15_abi, false, self.fw.classic_initbm_in_flight());
             // SAFETY: `bar_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
@@ -9177,7 +9450,7 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 comp_in_flight_n, is_first, false, classic_rt,
-                prior_render_bar.is_some(), cross_bar_count != 0 || fw_waits.has_pending(),
+                waits_render, cross_bar_count != 0 || fw_waits.has_pending(),
                 drained, self.fw.classic_waiter_count(),
             );
         if let Some(mut c_room) = room.take() {
@@ -9223,7 +9496,7 @@ impl Queue {
         }
         if cmd.has_timestamps { g.pending_comp_ts = true; }
         g.last_was_compute = true;
-        Ok(ClassicComputeOutcome::Submitted(fence))
+        Ok(ClassicOutcome::Submitted(fence))
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -9635,6 +9908,97 @@ impl Queue {
         g.last_was_compute = true;
         Ok(fence)
     }
+    /// The clustering memory of the render `cmd`, if it tiles in clusters.
+    #[inline(never)]
+    fn classic_cluster_layout(
+        &self, acq: &crate::vm::ClassicRenderAcquire, cmd: &DecodedCmd, geo: &ClassicGeometry,
+        is_g15_abi: bool,
+    ) -> Option<cmd::ClassicClusterLayout> {
+        let cl_mode = self.spec.classic_vertex_clustering_mode(shim::classic_vertex_clustering());
+        if cmd::classic_cluster_eligible(
+            &cmd.render, geo, is_g15_abi, self.num_clusters, cl_mode,
+        ) && acq.ct_gva != 0
+            && acq.ct_meta_gva != 0
+        {
+            cmd::ClassicClusterLayout::new_for(
+                geo, acq.ct_gva, acq.ct_meta_gva, self.num_clusters,
+                crate::vm::PB_HEAP_BYTES as u64,
+            )
+            .filter(|c| c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes)
+        } else {
+            None
+        }
+    }
+    /// Encodes the render `cmd` into its scene and the work of `rslot`. Out of line, so that the
+    /// addresses it gathers do not stay on the stack for the rest of the submission.
+    ///
+    /// # Safety
+    /// `rslot` must be a slot of the pool of `pipe`, and `acq` what that pool gave for it.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_classic_render(
+        &self, pipe: &mut crate::fw::ClassicRenderPipe, rslot: usize,
+        acq: &crate::vm::ClassicRenderAcquire, cmd: &DecodedCmd, geo: &ClassicGeometry,
+        cl: Option<&cmd::ClassicClusterLayout>, draw_uuid: u32, target_stamp: u32, is_g15_abi: bool,
+    ) {
+        let rw = &pipe.rwork;
+        let ta_work_off = rslot * CL_R_WORK_SLOT_STRIDE;
+        let ta_seq_off = ta_work_off + 0x2000;
+        let fs_work_off = ta_work_off + CL_R_FS_WORK_OFF;
+        let fs_seq_off = ta_work_off + 0x6000;
+        let rbase = pipe.rgraph.gpu_va;
+        let rcbase = pipe.rgraph_cached.gpu_va;
+        let rrefs = ClassicRenderRefs {
+            ta_notifier: rbase + CL_R_TA_NOTIFIER_OFF as u64,
+            fs_notifier: rcbase + CL_R_FS_NOTIFIER_OFF as u64,
+            qinfo: [rcbase + CL_R_TA_QINFO_OFF as u64, rcbase + CL_R_FS_QINFO_OFF as u64],
+            user_stamp: [
+                rbase + CL_R_TA_USER_STAMP_OFF as u64, rbase + CL_R_FS_USER_STAMP_OFF as u64,
+            ],
+            fw_stamp: [rbase + CL_R_TA_FW_STAMP_OFF as u64, rcbase + CL_R_FS_FW_STAMP_OFF as u64],
+            uma_mgr: acq.uma_mgr_fw,
+            uma_aux: acq.uma_aux_fw,
+            uma_gpu: acq.uma_gpu,
+            pb_mgr: acq.pb_mgr_fw,
+            pb_init_blocks: acq.pb_init_blocks,
+            parameter_id: acq.parameter_id,
+            activity: [self.fw.classic_ta_activity_va(), self.fw.classic_fs_activity_va()],
+            counter: [acq.uma_submitted, acq.uma_submitted - 1],
+            uma_submitted: acq.uma_submitted,
+            uuid: draw_uuid,
+            usc_base: self.usc_exec_base,
+            event: [pipe.ta_event_id, pipe.fs_event_id],
+            binding_generation: self.vm.binding_generation(),
+        };
+        let prefs = ClassicPassRefs {
+            ta_work: rw.gpu_va + ta_work_off as u64,
+            ta_work_gva: pipe.rwork_gva + ta_work_off as u64,
+            fs_work: rw.gpu_va + fs_work_off as u64,
+            fs_work_gva: pipe.rwork_gva + fs_work_off as u64, ta_seq: rw.gpu_va + ta_seq_off as u64,
+            fs_seq: rw.gpu_va + fs_seq_off as u64, scene: acq.scene_fw, tpc_gva: acq.tpc_gva,
+            tpc_fw: acq.tpc_fw, tilemap_gva: acq.tilemap_gva, heap_gva: acq.heap_gva,
+            scene_user_gva: acq.scene_user_gva, scene_list_gva: acq.scene_list_gva,
+            scratch_fw: acq.scratch_fw, pre_gva: acq.pre_gva, aux_gva: acq.aux_gva,
+        };
+        // SAFETY: `acq.scene_cpu` is 16 KiB; `ta_work_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
+        unsafe {
+            let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
+            let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
+            let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
+            let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
+            let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
+            let atts = cmd.attachments.ranges.get(..cmd.attachments.count).unwrap_or(&[]);
+            let _ = pipe.render_template.encode(
+                rslot, sc, ta_w, ta_s, fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
+                &rrefs, &prefs, &cmd.render, geo, cl, self.vm.asid(), target_stamp,
+                acq.init_buffer, &cmd.render_ray, atts,
+                |off, len| rw.clean_range_nodsb(ta_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(ta_seq_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_work_off + off, len),
+                |off, len| rw.clean_range_nodsb(fs_seq_off + off, len),
+            );
+        }
+    }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn submit_classic_render<'a>(
@@ -9643,9 +10007,10 @@ impl Queue {
         cmds: &[DecodedCmd], ci: usize, stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'a>>,
         room2: &mut Option<RingRoom<'a>>, classic_render: Option<(ClassicRenderGuard<'_>, u64)>,
         classic_guard: Option<crate::fw::ClassicSubmitGuard<'a>>,
-        render_scs: crate::rt::classic::Seeds, is_g15_abi: bool, drained: bool, long: bool,
-        has_replay: bool, manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
-    ) -> Result<Fence> {
+        render_scs: crate::rt::classic::Seeds, channel: usize, can_fw_wait: bool, prep_rgen: u64,
+        is_g15_abi: bool, drained: bool, long: bool, has_replay: bool,
+        manager_freed: &mut Option<Arc<crate::vm::ClassicScsFw>>,
+    ) -> Result<ClassicOutcome> {
         let comp_in_flight = self.latest_compute(g).is_some();
         let comp_retired = if comp_in_flight { self.stamp_slot.retired_lockless() } else { 0 };
         let comp_pipe_info = self.classic_compute.as_ref().filter(|_| comp_in_flight)
@@ -9653,6 +10018,15 @@ impl Queue {
         let (mut rp_guard, prepared_rgen) = classic_render.ok_or(ENODEV)?;
         if room.is_none() || room2.is_none() { return Err(ENODEV); }
         let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
+        let mut cross = ClassicCrossWaits::default();
+        if can_fw_wait && fw_waits.has_pending() {
+            let resolved = resolve_classic_render_waits(
+                &mut cross, fw_waits, channel,
+                |qid| self.fw.pin_classic_producer(qid, self.vm.id, prep_rgen),
+                || self.fw.classic_long_compute_in_flight(self.vm.id),
+            );
+            if let Err(blocker) = resolved { return Ok(ClassicOutcome::Blocked(blocker)); }
+        }
         let pending_renders = st.stamp_slot.in_flight();
         let render_in_flight = pending_renders != 0;
         let active_slots =
@@ -9689,20 +10063,7 @@ impl Queue {
         let geo = ClassicGeometry::new(
             &cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen,
         );
-        let cl_mode = self.spec.classic_vertex_clustering_mode(shim::classic_vertex_clustering());
-        let mut cl = if cmd::classic_cluster_eligible(
-            &cmd.render, &geo, is_g15_abi, self.num_clusters, cl_mode,
-        ) && acq.ct_gva != 0
-            && acq.ct_meta_gva != 0
-        {
-            cmd::ClassicClusterLayout::new_for(
-                &geo, acq.ct_gva, acq.ct_meta_gva, self.num_clusters,
-                crate::vm::PB_HEAP_BYTES as u64,
-            )
-            .filter(|c| c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes)
-        } else {
-            None
-        };
+        let mut cl = self.classic_cluster_layout(&acq, cmd, &geo, is_g15_abi);
         if let Some(ref c) = cl {
             if let Some(rp) = st.pipe.pool.as_deref() {
                 let _ = rp.prepare_ct_meta(rslot, c.meta_bytes);
@@ -9725,9 +10086,6 @@ impl Queue {
         } else {
             None
         };
-        let rg = &pipe.rgraph;
-        let rgc = &pipe.rgraph_cached;
-        let rw = &pipe.rwork;
         let mark = RenderMark {
             seq: cmd.rseq, pair: 0, kick: stamp_val, stamp: u64::from(pipe.pair_id),
             initbm: acq.init_buffer,
@@ -9742,67 +10100,19 @@ impl Queue {
         pipe.last_rgen = prepared_rgen;
         g.published_render(cmd, mark);
         let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
-        let ta_work_off = rw_off;
-        let ta_seq_off = rw_off + 0x2000;
-        let ta_bar_off = rw_off + 0x3000;
-        let fs_work_off = rw_off + 0x4000;
-        let fs_seq_off = rw_off + 0x6000;
+        let ta_bar_off = rw_off + CL_R_TA_BAR_OFF;
+        let fs_work_off = rw_off + CL_R_FS_WORK_OFF;
         let fs_bar_off = rw_off + 0x7000;
-        let rbase = rg.gpu_va;
-        let rcbase = rgc.gpu_va;
-        let ta_qinfo_va = rcbase + CL_R_TA_QINFO_OFF as u64;
-        let fs_qinfo_va = rcbase + CL_R_FS_QINFO_OFF as u64;
-        let rrefs = ClassicRenderRefs {
-            ta_notifier: rbase + CL_R_TA_NOTIFIER_OFF as u64,
-            fs_notifier: rcbase + CL_R_FS_NOTIFIER_OFF as u64,
-            qinfo: [ta_qinfo_va, fs_qinfo_va],
-            user_stamp: [
-                rbase + CL_R_TA_USER_STAMP_OFF as u64, rbase + CL_R_FS_USER_STAMP_OFF as u64,
-            ],
-            fw_stamp: [rbase + CL_R_TA_FW_STAMP_OFF as u64, rcbase + CL_R_FS_FW_STAMP_OFF as u64],
-            uma_mgr: acq.uma_mgr_fw,
-            uma_aux: acq.uma_aux_fw,
-            uma_gpu: acq.uma_gpu,
-            pb_mgr: acq.pb_mgr_fw,
-            pb_init_blocks: acq.pb_init_blocks,
-            parameter_id: acq.parameter_id,
-            activity: [self.fw.classic_ta_activity_va(), self.fw.classic_fs_activity_va()],
-            counter: [acq.uma_submitted, acq.uma_submitted - 1],
-            uma_submitted: acq.uma_submitted,
-            uuid: draw_uuid,
-            usc_base: self.usc_exec_base,
-            event: [pipe.ta_event_id, pipe.fs_event_id],
-            binding_generation: self.vm.binding_generation(),
-        };
-        let prefs = ClassicPassRefs {
-            ta_work: rw.gpu_va + ta_work_off as u64,
-            ta_work_gva: pipe.rwork_gva + ta_work_off as u64,
-            fs_work: rw.gpu_va + fs_work_off as u64,
-            fs_work_gva: pipe.rwork_gva + fs_work_off as u64, ta_seq: rw.gpu_va + ta_seq_off as u64,
-            fs_seq: rw.gpu_va + fs_seq_off as u64, scene: acq.scene_fw, tpc_gva: acq.tpc_gva,
-            tpc_fw: acq.tpc_fw, tilemap_gva: acq.tilemap_gva, heap_gva: acq.heap_gva,
-            scene_user_gva: acq.scene_user_gva, scene_list_gva: acq.scene_list_gva,
-            scratch_fw: acq.scratch_fw, pre_gva: acq.pre_gva, aux_gva: acq.aux_gva,
-        };
-        // SAFETY: `acq.scene_cpu` is 16 KiB; `rw_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
+        // SAFETY: `rslot` is below the slot count of the pool, which gave `acq` for it above.
         unsafe {
-            let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
-            let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
-            let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
-            let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
-            let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
-            let atts = cmd.attachments.ranges.get(..cmd.attachments.count).unwrap_or(&[]);
-            let _ = pipe.render_template.encode(
-                rslot, sc, ta_w, ta_s, fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
-                &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(), target_stamp,
-                acq.init_buffer, &cmd.render_ray, atts,
-                |off, len| rw.clean_range_nodsb(ta_work_off + off, len),
-                |off, len| rw.clean_range_nodsb(ta_seq_off + off, len),
-                |off, len| rw.clean_range_nodsb(fs_work_off + off, len),
-                |off, len| rw.clean_range_nodsb(fs_seq_off + off, len),
+            self.encode_classic_render(
+                pipe, rslot, &acq, cmd, &geo, cl.as_ref(), draw_uuid, target_stamp, is_g15_abi,
             );
         }
         self.vm.mark_binding_published();
+        let rg = &pipe.rgraph;
+        let rgc = &pipe.rgraph_cached;
+        let rw = &pipe.rwork;
         let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
         let ta_comp_bar = ta_comp_t.and_then(|seq| {
             resolve_classic_comp_bar(
@@ -9822,66 +10132,19 @@ impl Queue {
                 initbm_live,
             )
         } else { None };
-        if let Some(target) = fs_wait {
-            // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-            unsafe {
-                push_classic_barrier(
-                    rw, ta_bar_off, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp, initbm_live,
-                );
-            }
-        }
-        let mut ta_waited_kick = 0u64;
-        if acq.init_buffer && (ta_comp_bar.is_some() || is_g15_abi) {
-            let init_bar = if is_g15_abi {
-                comp_pipe_info.map(|(va, target, ev)| (va, target, ev, u64::MAX))
-            } else {
-                ta_comp_bar
-            };
-            if let Some((va, target, ev, kick)) = init_bar {
-                // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, true,
-                    );
-                }
-                ta_waited_kick = kick;
-            }
-        }
-        if acq.init_buffer {
-            // SAFETY: `CL_R_TA_RING_OFF` is a 256-entry ring inside `rgc`.
-            unsafe {
-                push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
-            }
-        }
-        // InitBM orders all prior TAs and a wait for an FS those up to its render.
-        // Otherwise only scratch reuse introduces a TA dependency.
-        if let Some(target) = classic_ct_wait(ct_wait, fs_wait).filter(|_| !acq.init_buffer) {
-            // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-            unsafe {
-                push_classic_barrier(
-                    rw, ta_bar_off + 0x80, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                    rrefs.fw_stamp[0], target, pipe.ta_event_id, target_stamp,
-                    initbm_live,
-                );
-            }
-        }
-        if let Some((va, target, ev, kick)) = ta_comp_bar {
-            if kick > ta_waited_kick {
-                // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rgc, CL_R_TA_RING_OFF, &mut ta_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
-                    );
-                }
-                ta_waited_kick = kick;
-            }
-        }
+        // SAFETY: `ta_bar_off + CLASSIC_TA_BARS * 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+        let fs_comp_bar = unsafe {
+            push_classic_render_waits(
+                pipe, &st.stamp_slot, stamp_val, &self.stamp_slot, ta_bar_off, &mut ta_head,
+                is_g15_abi, acq.init_buffer.then_some(acq.scene_fw + 0x300), initbm_live,
+                &mut cross, fs_wait, classic_ct_wait(ct_wait, fs_wait), comp_pipe_info,
+                ta_comp_bar, frag_comp_bar,
+            )
+        };
+        if fw_waits.has_pending() { fw_waits.mark_classic_taken(false, channel); }
         // SAFETY: `CL_R_TA_RING_OFF` lies in `rgc`; threshold & qstate lie inside `rg`.
         unsafe {
-            push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
+            push_classic_ring(rgc, CL_R_TA_RING_OFF, &mut ta_head, rw.gpu_va + rw_off as u64);
             pipe.ta_head = ta_head;
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
@@ -9896,21 +10159,21 @@ impl Queue {
         }
         let fs_head_before = pipe.fs_head;
         let mut fs_head = fs_head_before;
-        if let Some((va, target, ev, kick)) = frag_comp_bar {
-            if kick > ta_waited_kick {
-                // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
-                unsafe {
-                    push_classic_barrier(
-                        rw, fs_bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
-                        va, target, ev, target_stamp, acq.init_buffer || initbm_live,
-                    );
-                }
+        if let Some((va, target, ev)) = fs_comp_bar {
+            // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    rw, fs_bar_off, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                    va, target, ev, target_stamp, acq.init_buffer || initbm_live,
+                );
             }
         }
         // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
-            push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            push_classic_ring(
+                rgc, CL_R_FS_RING_OFF, &mut fs_head, rw.gpu_va + fs_work_off as u64,
+            );
             pipe.fs_head = fs_head;
             shim::dsb_sy();
             core::ptr::write_volatile(
@@ -9927,8 +10190,8 @@ impl Queue {
         );
         let coalesce_tx = defer_doorbell && cmds.get(ci + 1).is_some();
         let rec = ClassicRenderSubmit {
-            fs_qinfo_va,
-            ta_qinfo_va,
+            fs_qinfo_va: rgc.gpu_va + CL_R_FS_QINFO_OFF as u64,
+            ta_qinfo_va: rgc.gpu_va + CL_R_TA_QINFO_OFF as u64,
             fs_head: fs_head as u16,
             ta_head: ta_head as u16,
             fs_event_id: pipe.fs_event_id as u8,
@@ -9980,13 +10243,27 @@ impl Queue {
             *manager_freed = pipe.scs_bound.bind(page, &fence);
         }
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
+        if self.spec.firmware_render_cross_waits() {
+            g.foreign_ts_writers.record(fw_waits);
+            fence::export_source(
+                &fence,
+                FwSource {
+                    qid: pipe.fs_event_id,
+                    ts: classic_source_ts(stamp_val),
+                    render: true,
+                    vm: self.vm.id,
+                    gen: prepared_rgen,
+                    has_host_ts: st.stamp_slot.host_timestamps_pending(),
+                },
+            );
+        }
         drop(rp_guard);
         if let Some(guard) = classic_guard {
             guard.finish_render(fence.clone(), acq.init_buffer);
         }
         if cmd.has_timestamps { g.pending_render_ts = true; }
         g.last_was_compute = false;
-        Ok(fence)
+        Ok(ClassicOutcome::Submitted(fence))
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -10879,6 +11156,8 @@ impl Queue {
                     == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
             let max_waits = if first.next >= first.cmds.len() {
                 0
+            } else if self.spec.is_classic() {
+                CLASSIC_FW_WAITS
             } else {
                 let local_render_busy = is_first_compute
                     && ring::render_target(&first.cmds[first.next]).is_some()
@@ -12243,13 +12522,13 @@ impl Queue {
                             && g.render_live.is_some();
                         let local_render = !self.spec.is_m5_family() && is_compute
                             && ring::render_target(cmd).is_some();
-                        let primary = if self.spec.is_classic() {
-                            local_render
-                        } else {
-                            local_render && self.render_busy(&g, 0)
-                        };
+                        let primary = local_render && self.render_busy(&g, 0);
                         let sibling = local_render && paired && self.render_busy(&g, 1);
-                        let representable = if self.spec.is_m5_family() { true } else {
+                        let representable = if self.spec.is_m5_family() {
+                            true
+                        } else if self.spec.is_classic() {
+                            fw_waits.classic_fits(is_compute, channel, g17p_own_qid, local_render)
+                        } else {
                             let foreign = fw_waits.live_foreign_count(g17p_own_qid);
                             g17p_fw_wait_representable(foreign, primary || sibling)
                             && (!paired || !fw_waits.has_pending() || if is_compute {
@@ -12309,14 +12588,14 @@ impl Queue {
                     let mut prior_render_bar = None;
                     let mut comp_pipe = None;
                     if self.spec.is_classic() {
-                        if let Some(target) = ring::render_target(cmd) {
-                            prior_render_bar = match g.render_log.through(target, 0) {
-                                Through::Nothing => None,
-                                Through::At(m) => self.vm.classic_render_barrier_through(
-                                    m.stamp as u32, m.classic_target(), m.initbm,
-                                ),
-                                Through::Newest => self.vm.classic_render_barrier_info(),
-                            };
+                        if is_compute {
+                            match self.classic_render_bar(&g, fw_waits, cmd, channel) {
+                                Ok(bar) => prior_render_bar = bar,
+                                Err(f) => {
+                                    blocked = Some((ci, tmp_cons, Some(f), KeepReason::FwSettle));
+                                    continue 'cmds;
+                                }
+                            }
                         }
                         let mut comp_wait_slot = None;
                         if is_compute {
@@ -12594,6 +12873,13 @@ impl Queue {
                                     })
                                 })
                             });
+                            // Before it asks for the engine, which would keep other VMs out.
+                            let cpu_wait =
+                                fw_waits.classic_cpu_render_wait(false, channel, || true);
+                            if let Some(f) = cpu_wait {
+                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::FwSettle));
+                                continue 'cmds;
+                            }
                             match self.fw.classic_begin_render(self.vm.id, mesh, initbm, turn) {
                                 Ok(c) => c,
                                 Err(e) => {
@@ -12655,38 +12941,37 @@ impl Queue {
                     }
                     self.fw.poke_clpc();
                     let has_replay = replay.is_some();
-                    let fence = if is_compute {
-                        if self.spec.is_classic() {
+                    let fence = if self.spec.is_classic() {
+                        let outcome = if is_compute {
                             let compute = self.classic_compute.as_ref().ok_or(ENODEV)?;
                             let pipe = comp_pipe.as_mut().and_then(|p| p.as_deref_mut());
-                            match self.submit_classic_compute(
+                            self.submit_classic_compute(
                                 &mut g, compute, pipe.ok_or(ENODEV)?, &mut db, &mut head,
                                 prepared_ts, fw_waits, cmd, &cmds, ci,
                                 &mut stamp_prep, &mut room, scs, classic_guard.take(),
                                 prior_render_bar, channel, can_fw_wait, prep_rgen, is_g15_abi,
                                 drained, long, classic_rt, has_replay, &mut _manager_freed,
-                            )? {
-                                ClassicComputeOutcome::Submitted(f) => f,
-                                ClassicComputeOutcome::Blocked(blocker) => {
-                                    blocked = Some((
-                                        ci, tmp_cons, Some(blocker), KeepReason::FwSettle,
-                                    ));
-                                    continue 'cmds;
-                                }
-                            }
-                        } else {
-                            self.submit_sksm_compute(
-                                &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
-                                &mut stamp_prep, &mut room, &comp_slot, comp_ch, comp_qid, wn,
-                                wn_share, &mut compute_wn, prep_rgen, drained, long, has_replay,
                             )?
+                        } else {
+                            self.submit_classic_render(
+                                &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
+                                &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
+                                classic_guard.take(), render_scs, channel, can_fw_wait, prep_rgen,
+                                is_g15_abi, drained, long, has_replay, &mut _manager_freed,
+                            )?
+                        };
+                        match outcome {
+                            ClassicOutcome::Submitted(f) => f,
+                            ClassicOutcome::Blocked(f) => {
+                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::FwSettle));
+                                continue 'cmds;
+                            }
                         }
-                    } else if self.spec.is_classic() {
-                        self.submit_classic_render(
+                    } else if is_compute {
+                        self.submit_sksm_compute(
                             &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd, &cmds, ci,
-                            &mut stamp_prep, &mut room, &mut room2, classic_render.take(),
-                            classic_guard.take(), render_scs, is_g15_abi,
-                            drained, long, has_replay, &mut _manager_freed,
+                            &mut stamp_prep, &mut room, &comp_slot, comp_ch, comp_qid, wn,
+                            wn_share, &mut compute_wn, prep_rgen, drained, long, has_replay,
                         )?
                     } else {
                         self.submit_sksm_render(
@@ -16122,6 +16407,975 @@ mod render_overlap_tests {
         assert_eq!(shim::fence_error(rend_f4.raw()), 0);
         other_slot.abort_all(ECANCELED);
         comp_slot.abort_all(ECANCELED);
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_classic_cross_waits)]
+mod classic_cross_wait_tests {
+    use super::*;
+    use crate::fw::{self, pin_classic_producer_in, ClassicPipePin, ClassicRenderPipe};
+    use crate::vm::CLASSIC_MAX_TA_RING_ENTRIES;
+
+    const VM: u32 = 7;
+    const GEN: u64 = 3;
+    const OWN: u32 = 0x4200;
+    const RING: usize = 0x800;
+    const RECORDS_VA: u64 = 0x70_0210_3000;
+
+    fn slot(qid: u32) -> Arc<StampSlot> {
+        Arc::pin_init(StampSlot::new(qid, core::ptr::null_mut()), GFP_KERNEL).unwrap()
+    }
+
+    fn source(qid: u32, stamp: u64, render: bool) -> FwSource {
+        FwSource {
+            qid, ts: classic_source_ts(stamp), render, vm: VM, gen: GEN, has_host_ts: false,
+        }
+    }
+
+    /// Publishes one command of the pipe or pair `qid`, exported as Classic submission does.
+    fn publish(on: &StampSlot, qid: u32, render: bool) -> (Fence, u64) {
+        let (f, stamp) = on.push(!render).unwrap();
+        fence::export_source(&f, source(qid, stamp, render));
+        (f, stamp)
+    }
+
+    /// Publishes a compute of the queue `owner` on the pipe `qid`.
+    fn publish_compute(on: &StampSlot, qid: u32, owner: &Arc<ComputeOwner>) -> (Fence, u64) {
+        let (f, stamp) = on.push_compute(owner).unwrap();
+        fence::export_source(&f, source(qid, stamp, false));
+        (f, stamp)
+    }
+
+    fn adopted(fences: &[&Fence]) -> FwWaits {
+        let mut w = FwWaits::new();
+        for f in fences { assert!(w.adopt(f, VM, false)); }
+        w
+    }
+
+    /// The record of a compute `fence` of the queue `owner` on the pipe `slot`.
+    fn timing(
+        vm_id: u32, fence: &Fence, slot: &Arc<StampSlot>, owner: &Arc<ComputeOwner>,
+        published_ns: u64,
+    ) -> fw::ClassicCompTiming {
+        fw::ClassicCompTiming {
+            vm_id, queue: 0, fence: fence.clone(), slot: slot.clone(), owner: owner.clone(),
+            published_ns,
+        }
+    }
+
+    fn pipe_pin(ev: u32) -> Arc<ClassicPipePin> {
+        let pin = ClassicPipePin::new(ev, comp_stamp(ev)).unwrap();
+        pin.rgen.store(GEN, Ordering::Relaxed);
+        pin.vm_id.store(VM, Ordering::Release);
+        pin
+    }
+
+    const fn comp_stamp(ev: u32) -> u64 { 0x70_0001_0040 + ((ev as u64) << 16) }
+
+    /// One work slot's barrier records and a 256-entry ring in ordinary memory.
+    struct Mem {
+        _buf: KVec<u64>,
+        records: FwObj,
+        ring: FwObj,
+        head: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Bar { va: u64, target: u32, event: u32, own: u32, hold: u32 }
+
+    impl Mem {
+        fn new() -> Self {
+            let mut buf = KVec::from_elem(0u64, 2 * RING / 8, GFP_KERNEL).unwrap();
+            let p = buf.as_mut_ptr().cast::<u8>();
+            let mut records = FwObj::kunit_view(p, RING, true);
+            records.gpu_va = RECORDS_VA;
+            // SAFETY: `buf` holds `2 * RING` bytes.
+            let ring = FwObj::kunit_view(unsafe { p.add(RING) }, RING, true);
+            Self { _buf: buf, records, ring, head: 0 }
+        }
+
+        fn ta(&mut self, w: &ClassicTaWaits) -> u64 {
+            // SAFETY: `records` holds `CLASSIC_TA_BARS` barriers and `ring` 256 entries.
+            unsafe {
+                push_classic_ta_waits(
+                    &self.records, 0, &self.ring, 0, &mut self.head, OWN, w,
+                )
+            }.0
+        }
+
+        fn entry(&self, n: u32) -> Option<u64> {
+            if n >= self.head { return None; }
+            // SAFETY: `n < 256`, inside the ring.
+            Some(u64::from_le(unsafe { self.ring.cpu.cast::<u64>().add(n as usize).read() }))
+        }
+
+        fn bar(&self, n: u32) -> Option<Bar> {
+            let off = self.entry(n)?.checked_sub(RECORDS_VA)? as usize;
+            if off + 0x40 > RING || off % 0x40 != 0 { return None; }
+            // SAFETY: the record lies inside `records`.
+            let b = unsafe { core::slice::from_raw_parts(self.records.cpu.add(off), 0x40) };
+            let d = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            (d(0) == 4).then(|| Bar {
+                va: u64::from(d(4)) | (u64::from(d(8)) << 32),
+                target: d(0x14), event: d(0x20), own: d(0x24), hold: d(0x3c),
+            })
+        }
+    }
+
+    fn render_pipe(submitted: u64) -> KBox<ClassicRenderPipe> {
+        let mut rgraph = FwObj::empty();
+        rgraph.gpu_va = 0x70_1000_0000;
+        let mut rgraph_cached = FwObj::empty();
+        rgraph_cached.gpu_va = 0x70_1100_0000;
+        KBox::new(ClassicRenderPipe {
+            pair_id: 0, ta_event_id: 0x70, fs_event_id: 0x71, rgraph, rgraph_cached,
+            rwork: FwObj::empty(), rwork_gva: 0, ta_head: 0, fs_head: 0, submitted, next_slot: 0,
+            stamp_base: 0, last_target: classic_source_ts(submitted) as u32,
+            tiling: TilingWaits::default(), tilemaps: ClassicTilemaps::new(), last_rgen: GEN,
+            slot_target: [None; CLASSIC_RENDER_SLOTS], slot_ta_head: [0; CLASSIC_RENDER_SLOTS],
+            slot_fs_head: [0; CLASSIC_RENDER_SLOTS], registered: true, pool: None, managers: None,
+            idle_since: None, scs_mode: false, scs_bound: fw::ScsBinding::NONE,
+            render_template: template::ClassicRenderTemplate::new().unwrap(),
+        }, GFP_KERNEL).unwrap()
+    }
+
+    /// A Classic render takes its wait for another queue's compute as a TA ring barrier while that
+    /// compute still runs, and the barrier holds while an `InitBM` is live.
+    #[test]
+    fn test_classic_render_waits_for_compute_on_the_ta_ring() {
+        const EV: u32 = 16;
+        let (comp, rend) = (slot(EV), slot(0));
+        let pin = pipe_pin(EV);
+        let mut table: [Option<Arc<ClassicPipePin>>; 32] = [const { None }; 32];
+        table[EV as usize] = Some(pin.clone());
+        let hold = |qid| pin_classic_producer_in(&table, qid, VM, GEN);
+
+        let _ = publish(&comp, EV, false);
+        let (cf, c_stamp) = publish(&comp, EV, false);
+        let mut waits = adopted(&[&cf]);
+        assert!(waits.settled(false, 0, GEN));
+        assert!(waits.classic_fits(false, 0, None, false));
+        let mut cross = resolve_classic_cross_waits(&waits, false, 0, None, hold).ok().unwrap();
+        assert!(!shim::fence_is_signaled(cf.raw()));
+        assert!(cross.render.is_none());
+        assert_eq!(pin.pin_count(), 1);
+        let bar = Bar { va: comp_stamp(EV), target: 0x200, event: EV, own: OWN, hold: 0 };
+        assert_eq!(u64::from(bar.target), c_stamp << 8);
+
+        let mut w = ClassicTaWaits { cross: cross.comp_waits(), ..Default::default() };
+        let mut mem = Mem::new();
+        mem.ta(&w);
+        assert_eq!((mem.head, mem.bar(0)), (1, Some(bar)));
+
+        w.initbm_live = true;
+        let mut mem = Mem::new();
+        mem.ta(&w);
+        assert_eq!((mem.head, mem.bar(0)), (1, Some(Bar { hold: 1, ..bar })));
+
+        // Its own InitBM comes after the barrier.
+        w.initbm_live = false;
+        w.initbm = Some(0xabc0);
+        let mut mem = Mem::new();
+        mem.ta(&w);
+        assert_eq!((mem.head, mem.bar(0)), (2, Some(Bar { hold: 1, ..bar })));
+        assert_eq!(mem.entry(1), Some(0xabc0));
+
+        // One barrier holds back every later TA of the pair, so the kick takes the wait once.
+        waits.mark_classic_taken(false, 0);
+        let again = resolve_classic_cross_waits(&waits, false, 0, None, hold).ok().unwrap();
+        assert!(again.comp_waits().iter().all(Option::is_none));
+
+        // The pin lasts as long as the render, which fails with the compute.
+        let (rf, r_stamp) = rend.push(false).unwrap();
+        let (p, _, f) = cross.comps[0].take().unwrap();
+        rend.set_producer(r_stamp, &f);
+        rend.set_classic_pin(r_stamp, p);
+        assert_eq!(pin.pin_count(), 1);
+        comp.abort_all(EIO);
+        assert_eq!(rend.retire_hardirq(r_stamp, 1), 1);
+        assert_eq!(pin.pin_count(), 0);
+        assert_eq!(shim::fence_error(rf.raw()), ECANCELED.to_errno());
+    }
+
+    /// Every combination of waits stays within the TA ring budget, holds exactly around an
+    /// `InitBM`, and leaves nothing between the `InitBM` and the TA work.
+    #[test]
+    fn test_classic_ta_ring_budget() {
+        let mut fullest = 0;
+        for bits in 0u32..1 << 9 {
+            let on = |b: u32| bits & (1 << b) != 0;
+            let wait = |b: u32, va: u64| on(b).then_some((va, b, b));
+            if on(4) && !on(3) { continue; }
+            let w = ClassicTaWaits {
+                initbm: on(0).then_some(0xabc0), initbm_live: on(1), is_g15: on(2),
+                own_comp: wait(3, 0x3000), ta_comp: on(4).then_some((0x3000, 4, 3, 9)),
+                prior_fs: wait(5, 0x5000), tilemap: wait(6, 0x6000),
+                cross: [wait(7, 0x7000), wait(8, 0x8000)],
+            };
+            let mut mem = Mem::new();
+            let waited = mem.ta(&w);
+            fullest = fullest.max(mem.head + 1);
+            assert!(mem.head + 1 <= CLASSIC_MAX_TA_RING_ENTRIES);
+            assert!(!on(4) || waited >= 9);
+            let bars = mem.head - u32::from(on(0));
+            let count = |va: u64| {
+                (0..bars).filter(|&n| mem.bar(n).is_some_and(|b| b.va == va)).count()
+            };
+            for n in 0..bars {
+                assert_eq!(mem.bar(n).map(|b| b.hold), Some(u32::from(on(0) || on(1))));
+                assert!((0..n).all(|m| mem.entry(m) != mem.entry(n)));
+            }
+            assert!(!on(0) || mem.entry(bars) == Some(0xabc0));
+            assert_eq!(count(0x7000), usize::from(on(7)));
+            assert_eq!(count(0x8000), usize::from(on(8)));
+            assert_eq!(count(0x3000), usize::from(on(4) || (on(0) && on(2) && on(3))));
+            // Without an entry for each, the wait for fragments covers the later render as well.
+            let joined = on(4) && on(5) && on(6) && on(7) && on(8) && !on(0);
+            assert_eq!(count(0x5000), usize::from(on(5) && !on(0)));
+            assert_eq!(count(0x6000), usize::from(on(6) && !on(0) && !joined));
+            let target = if joined { 6 } else { 5 };
+            assert!((0..bars).filter_map(|n| mem.bar(n))
+                .all(|b| b.va != 0x5000 || b.target == target));
+        }
+        assert_eq!(fullest, CLASSIC_MAX_TA_RING_ENTRIES);
+    }
+
+    /// A Classic compute waits for another queue's render on the fragment user stamp of the VM's
+    /// pair, never on the firmware stamp, in one barrier with the render of its own queue.
+    #[test]
+    fn test_classic_compute_waits_for_render_on_the_fragment_user_stamp() {
+        let pipe = render_pipe(5);
+        let (rend, comp) = (slot(0), slot(17));
+        for _ in 0..2 { let _ = publish(&rend, 0x71, true); }
+        let (rf, r_stamp) = publish(&rend, 0x71, true);
+        let mut waits = adopted(&[&rf]);
+        assert!(waits.settled(true, 0, GEN));
+        assert!(waits.classic_fits(true, 0, Some(17), true));
+        let mut cross =
+            resolve_classic_cross_waits(&waits, true, 0, Some(17), |_| None).ok().unwrap();
+        assert!(!shim::fence_is_signaled(rf.raw()));
+        assert!(cross.comp_waits().iter().all(Option::is_none));
+        let (src, f) = cross.render.take().unwrap();
+        assert_eq!((src, r_stamp), (source(0x71, 3, true), 3));
+
+        assert!(pipe.published(&src));
+        let bar = pipe.fs_bar(src.ts as u32, false);
+        assert_eq!(bar, (pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64, 0x300, 0x71, false));
+        assert_ne!(bar.0, pipe.rgraph_cached.gpu_va + CL_R_FS_FW_STAMP_OFF as u64);
+        // Another pair, an earlier reset, a render not published yet, or a compute.
+        for other in [
+            FwSource { qid: 0x73, ..src }, FwSource { gen: GEN - 1, ..src },
+            source(0x71, 6, true), FwSource { render: false, ..src },
+        ] {
+            assert!(!pipe.published(&other));
+        }
+        assert!(!render_pipe(0).published(&source(0x71, 0, true)));
+
+        // One barrier covers the own queue's render too: the later target, and either InitBM.
+        let at = |target, initbm| pipe.fs_bar(target, initbm);
+        assert_eq!(later_classic_fs_bar(None, bar), bar);
+        assert_eq!(later_classic_fs_bar(Some(at(0x100, true)), bar), at(0x300, true));
+        assert_eq!(later_classic_fs_bar(Some(at(0x400, false)), bar), at(0x400, false));
+        assert_eq!(later_classic_fs_bar(Some(at(0xffff_ff00, false)), bar), bar);
+
+        // The barrier holds on G15 and around an InitBM.
+        for (g15, producer, live, hold) in [
+            (false, false, false, 0), (true, false, false, 1), (false, true, false, 1),
+            (false, false, true, 1),
+        ] {
+            let mut mem = Mem::new();
+            // SAFETY: `records` holds a barrier and `ring` 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    &mem.records, 0, &mem.ring, 0, &mut mem.head, bar.0, bar.1, bar.2, OWN,
+                    classic_comp_hold(g15, producer, live),
+                );
+            }
+            let want = Bar { va: bar.0, target: 0x300, event: 0x71, own: OWN, hold };
+            assert_eq!((mem.head, mem.bar(0)), (1, Some(want)));
+        }
+
+        // A failed render fails the compute.
+        let (cf, c_stamp) = comp.push(true).unwrap();
+        comp.set_producer(c_stamp, &f);
+        rend.abort_all(EIO);
+        assert_eq!(comp.retire_hardirq(c_stamp, 1), 1);
+        assert_eq!(shim::fence_error(cf.raw()), ECANCELED.to_errno());
+    }
+
+    /// Whatever a Classic ring cannot wait for is left to the CPU.
+    #[test]
+    fn test_classic_cross_waits_fall_back_to_the_cpu() {
+        const EV: u32 = 18;
+        let no_pin = |_: u32| -> Option<ClassicPipePinGuard> { None };
+        let blocked = |w: &FwWaits, compute: bool, by: &Fence| {
+            resolve_classic_cross_waits(w, compute, 0, None, no_pin)
+                .err().is_some_and(|f| f.raw() == by.raw())
+        };
+        let (comp, rend) = (slot(EV), slot(0));
+        let (cf, c_stamp) = publish(&comp, EV, false);
+        let (rf, r_stamp) = publish(&rend, 0x71, true);
+
+        // Another VM's work, a fence no Classic submission exported, and query results the CPU
+        // still has to write.
+        for f in [&cf, &rf] { assert!(!FwWaits::new().adopt(f, VM + 1, true)); }
+        let others: [_; 4] = core::array::from_fn(|i| slot(40 + i as u32));
+        let (foreign, _) = others[0].push(true).unwrap();
+        assert!(!FwWaits::new().adopt(&foreign, VM, true));
+        let (tf, t_stamp) = others[1].push(false).unwrap();
+        fence::export_source(&tf, FwSource { has_host_ts: true, ..source(0x71, t_stamp, true) });
+        assert!(!FwWaits::new().adopt(&tf, VM, false));
+        assert!(FwWaits::new().adopt(&tf, VM, true));
+
+        // A GPU reset since the producer, or a pipe its queue gave back.
+        for compute in [false, true] {
+            assert!(!adopted(&[&cf]).settled(compute, 0, GEN + 1));
+            assert!(!adopted(&[&rf]).settled(compute, 0, GEN + 1));
+            assert!(blocked(&adopted(&[&cf]), compute, &cf));
+        }
+        let pin = pipe_pin(EV);
+        let table = [Some(pin.clone())];
+        fw::clear_classic_producer_vm(&table, &pin);
+        assert!(pin_classic_producer_in(&table, EV, VM, GEN).is_none());
+
+        // More producers than the ring has entries for: two computes, or one and the renders.
+        let slots: [_; 3] = core::array::from_fn(|i| slot(20 + i as u32));
+        let comps: [_; 3] = core::array::from_fn(|i| publish(&slots[i], 20 + i as u32, false).0);
+        let (r2, _) = publish(&others[2], 0x73, true);
+        for (fences, compute, local, fits) in [
+            (&[&comps[0], &comps[1]][..], false, false, true),
+            (&[&comps[0], &comps[1]][..], true, false, true),
+            (&[&comps[0], &comps[1]][..], true, true, false),
+            (&[&comps[0], &comps[1], &comps[2]][..], false, false, false),
+            (&[&comps[0], &comps[1], &comps[2]][..], true, false, false),
+            (&[&comps[0], &rf][..], false, false, true),
+            (&[&comps[0], &rf][..], true, true, true),
+            (&[&comps[0], &comps[1], &rf][..], false, false, false),
+            (&[&comps[0], &comps[1], &rf][..], true, false, false),
+            (&[&comps[0], &rf, &r2][..], true, false, false),
+        ] {
+            let mut w = adopted(fences);
+            assert_eq!(w.classic_fits(compute, 0, None, local), fits);
+            w.mark_classic_taken(compute, 0);
+            assert!(w.classic_fits(compute, 0, None, local));
+        }
+        // The compute of the queue's own pipe needs no barrier in it.
+        assert!(adopted(&[&comps[0], &comps[1], &comps[2]]).classic_fits(true, 0, Some(20), false));
+
+        // A producer that finished needs no barrier, and one that failed is reported.
+        let (done, mut failed) = (adopted(&[&cf, &rf]), adopted(&[&cf]));
+        assert_eq!(rend.retire_hardirq(r_stamp, 1), 1);
+        assert!(comp.fail_entry(c_stamp, EIO));
+        for compute in [false, true] { assert!(blocked(&failed, compute, &cf)); }
+        assert!(!failed.settled(false, 0, GEN));
+        assert!(blocked(&done, true, &cf));
+        let (ok, stamp) = publish(&others[3], 0x75, true);
+        let w = adopted(&[&ok]);
+        assert_eq!(others[3].retire_hardirq(stamp, 1), 1);
+        let none = resolve_classic_cross_waits(&w, true, 0, None, no_pin).ok().unwrap();
+        assert!(none.render.is_none() && none.comp_waits().iter().all(Option::is_none));
+    }
+
+    /// A render does not wait in the TA ring for compute while its VM has a long one in flight: the
+    /// renders of all other queues of the VM would wait with it. M3 Pro and Max admit renders
+    /// beside long compute, so there nothing else keeps it out.
+    #[test]
+    fn test_classic_render_leaves_long_compute_to_the_cpu() {
+        const EV: u32 = 16;
+        for id in [0x6030, 0x6031, 0x6034] {
+            let spec = crate::chip::lookup_by_id(id).unwrap();
+            assert!(spec.render_beside_long_compute && spec.firmware_render_cross_waits());
+        }
+        let limit = fw::CLASSIC_LONG_COMPUTE_INFLIGHT_NS;
+        let (comp, rend, pin) = (slot(EV), slot(0), pipe_pin(EV));
+        let mut table: [Option<Arc<ClassicPipePin>>; 32] = [const { None }; 32];
+        table[EV as usize] = Some(pin.clone());
+        let resolve = |tr: &fw::ClassicEngineTrack, waits: &FwWaits, now: u64| {
+            let mut cross = ClassicCrossWaits::default();
+            resolve_classic_render_waits(
+                &mut cross, waits, 0, |qid| pin_classic_producer_in(&table, qid, VM, GEN),
+                || tr.same_vm_long_compute(VM, now).is_some(),
+            ).map(|()| cross)
+        };
+        let in_ring = |got: Result<ClassicCrossWaits, Fence>| {
+            let cross = got.ok().unwrap();
+            assert_eq!(pin.pin_count(), 1);
+            let mut mem = Mem::new();
+            mem.ta(&ClassicTaWaits { cross: cross.comp_waits(), ..Default::default() });
+            let bar = Bar { va: comp_stamp(EV), target: 0x100, event: EV, own: OWN, hold: 0 };
+            (mem.head, mem.bar(0)) == (1, Some(bar))
+        };
+        let on_cpu = |got: Result<ClassicCrossWaits, Fence>, by: &Fence| {
+            got.err().is_some_and(|f| f.raw() == by.raw()) && pin.pin_count() == 0
+        };
+
+        // Short compute, and long compute of another VM.
+        let owner = ComputeOwner::new(0).unwrap();
+        let (first, first_stamp) = publish_compute(&comp, EV, &owner);
+        let start = fence::now_ns();
+        let mut tr = fw::ClassicEngineTrack::new().unwrap();
+        let mut other_vm = fw::ClassicEngineTrack::new().unwrap();
+        tr.note_comp_timing_for_test(timing(VM, &first, &comp, &owner, start)).unwrap();
+        other_vm.note_comp_timing_for_test(timing(VM + 1, &first, &comp, &owner, start)).unwrap();
+        let waits = adopted(&[&first]);
+        assert!(in_ring(resolve(&tr, &waits, start + limit - 1)));
+        assert!(in_ring(resolve(&other_vm, &waits, start + limit)));
+
+        // It turns out long. So does one published only now, which has to run after it.
+        assert!(on_cpu(resolve(&tr, &waits, start + limit), &first));
+        let (next, next_stamp) = publish_compute(&comp, EV, &owner);
+        tr.note_comp_timing_for_test(timing(VM, &next, &comp, &owner, start + limit)).unwrap();
+        let waits = adopted(&[&next]);
+        assert!(on_cpu(resolve(&tr, &waits, start + limit), &next));
+
+        // From then on the compute of this queue counts as long at once.
+        fsleep(Delta::from_millis(51));
+        assert_eq!(comp.retire_hardirq(first_stamp, 1), 1);
+        assert!(fw::classic_sends_long_compute(owner.ewma_us()));
+        assert!(on_cpu(resolve(&tr, &waits, start), &next));
+
+        // It does not wait there for a render either. A finished compute needs no barrier.
+        let (rf, _) = publish(&rend, 0x71, true);
+        assert!(on_cpu(resolve(&tr, &adopted(&[&rf]), start), &rf));
+        assert_eq!(comp.retire_hardirq(next_stamp, 1), 1);
+        let done = resolve(&tr, &waits, start).ok().unwrap();
+        assert!(done.comp_waits().iter().all(Option::is_none));
+    }
+
+    /// The fence that holds back a render of another VM.
+    fn peer_held_by(tr: &mut fw::ClassicEngineTrack) -> Option<usize> {
+        let mut by = None;
+        assert!(!tr.render_blockers(VM + 1, false, &mut by));
+        by.map(|f| f.raw() as usize)
+    }
+
+    /// Compute keeps the renders of all other VMs out. While another VM contends for the engine, it
+    /// is not published before the render of another queue it waits for has ended, as other VMs may
+    /// render beside that one. Otherwise it waits in its ring.
+    #[test]
+    fn test_classic_contended_wait_for_a_render_stays_on_the_cpu() {
+        const NEXT: u32 = 17;
+        let now = 1_000 * MS;
+        let quiet = now + fw::CLASSIC_SHARE_WINDOW_NS;
+        let (rend, next) = (slot(0), slot(NEXT));
+        let mut tr = fw::ClassicEngineTrack::new().unwrap();
+        // Publishes a render of another queue, beside which other VMs may render.
+        let render = |tr: &mut fw::ClassicEngineTrack| {
+            let (f, stamp) = publish(&rend, 0x71, true);
+            tr.note_render_for_test(VM, f.clone(), false, false).unwrap();
+            assert_eq!(peer_held_by(tr), None);
+            (f, stamp)
+        };
+        // Submits compute: `Err` is what the CPU waits for first, `Ok` the command and whether it
+        // waits for a render in its ring.
+        let kick = |tr: &mut fw::ClassicEngineTrack, waits: &FwWaits, now: u64| {
+            let cpu = waits.classic_cpu_render_wait(true, 0, || tr.is_contended(now));
+            if let Some(f) = cpu { return Err(f.raw()); }
+            let cross = resolve_classic_cross_waits(waits, true, 0, None, |_| None)
+                .map_err(|f| f.raw())?;
+            let (f, stamp) = publish(&next, NEXT, false);
+            tr.note_compute_for_test(VM, f.clone(), false).unwrap();
+            Ok((f, stamp, cross.render.is_some()))
+        };
+
+        // Contended: other VMs keep rendering beside the render, and the wait is still to take.
+        tr.note_contention(now);
+        let (rf, r_stamp) = render(&mut tr);
+        let mut waits = adopted(&[&rf]);
+        for at in [now, quiet - 1] {
+            assert_eq!(kick(&mut tr, &waits, at).err(), Some(rf.raw()));
+            assert_eq!(peer_held_by(&mut tr), None);
+        }
+        assert!(waits.untaken() && next.in_flight() == 0);
+
+        // The render has ended, so nothing is left to wait for.
+        assert_eq!(rend.retire_hardirq(r_stamp, 1), 1);
+        let (f, stamp, in_ring) = kick(&mut tr, &waits, now).ok().unwrap();
+        assert!(!in_ring);
+        assert_eq!(peer_held_by(&mut tr), Some(f.raw() as usize));
+        assert_eq!(next.retire_hardirq(stamp, 1), 1);
+        assert!(waits.settled(true, 0, GEN) && !waits.has_pending());
+
+        // Not contended: it waits in its ring, and other VMs wait for both.
+        let (rf, _) = render(&mut tr);
+        let mut waits = adopted(&[&rf]);
+        let (f, _, in_ring) = kick(&mut tr, &waits, quiet).ok().unwrap();
+        assert!(in_ring && !shim::fence_is_signaled(rf.raw()));
+        assert_eq!(peer_held_by(&mut tr), Some(f.raw() as usize));
+
+        // It keeps other VMs out for the rest of its kick. A wait for compute stays in the ring.
+        waits.mark_classic_taken(true, 0);
+        assert!(waits.classic_cpu_render_wait(true, 0, || true).is_none());
+        let other = slot(NEXT + 1);
+        let waits = adopted(&[&publish(&other, NEXT + 1, false).0]);
+        assert!(waits.classic_cpu_render_wait(true, 0, || true).is_none());
+    }
+
+    /// A render leaves its wait for another render to the CPU whether or not another VM contends,
+    /// since one may turn up while it waits. So does every later one of its kick, also when one
+    /// before it took the waits for compute, until that render has ended.
+    #[test]
+    fn test_classic_render_leaves_a_render_to_the_cpu() {
+        const EV: u32 = 16;
+        let (pair, comp, pin) = (slot(0), slot(EV), pipe_pin(EV));
+        let mut table: [Option<Arc<ClassicPipePin>>; 32] = [const { None }; 32];
+        table[EV as usize] = Some(pin.clone());
+        let (rf, r_stamp) = publish(&pair, 0x71, true);
+        let (cf, _) = publish(&comp, EV, false);
+        let mut waits = adopted(&[&cf, &rf]);
+        let resolve = |waits: &FwWaits| {
+            let mut cross = ClassicCrossWaits::default();
+            resolve_classic_render_waits(
+                &mut cross, waits, 0, |qid| pin_classic_producer_in(&table, qid, VM, GEN), || false,
+            ).map(|()| cross)
+        };
+        assert!(waits.settled(false, 0, GEN));
+        for contended in [false, true] {
+            let cpu = waits.classic_cpu_render_wait(false, 0, || contended);
+            assert_eq!(cpu.map(|f| f.raw()), Some(rf.raw()));
+        }
+        // Submission would not take it either, and lets go of the pipe of the compute.
+        assert_eq!(resolve(&waits).err().map(|f| f.raw()), Some(rf.raw()));
+        assert_eq!(pin.pin_count(), 0);
+        waits.mark_classic_taken(false, 0);
+        let cpu = waits.classic_cpu_render_wait(false, 0, || false);
+        assert_eq!(cpu.map(|f| f.raw()), Some(rf.raw()));
+
+        // The compute alone stays in the ring.
+        let waits = adopted(&[&cf, &rf]);
+        assert_eq!(pair.retire_hardirq(r_stamp, 1), 1);
+        assert!(waits.classic_cpu_render_wait(false, 0, || true).is_none());
+        let cross = resolve(&waits).ok().unwrap();
+        assert!(cross.render.is_none());
+        assert_eq!(cross.comp_waits().iter().flatten().count(), 1);
+    }
+
+    /// The ring of a command of [`Engines`]. The renders of a VM share one, and each of its queues
+    /// has one for compute.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ring { Render, Compute(u8), PeerRender, PeerCompute }
+
+    impl Ring {
+        const ALL: [Self; 5] = [
+            Self::Render, Self::Compute(0), Self::Compute(1), Self::PeerRender, Self::PeerCompute,
+        ];
+        fn compute(self) -> bool { matches!(self, Self::Compute(_) | Self::PeerCompute) }
+        fn peer(self) -> bool { matches!(self, Self::PeerRender | Self::PeerCompute) }
+    }
+
+    const CMDS: usize = 3;
+
+    /// The TA, the fragment and two compute engines with a few commands of two VMs. An engine takes
+    /// up any ring next and keeps it until the command at its head is done, waits included. That is
+    /// the worst the firmware could do. What it does is not known.
+    struct Engines {
+        /// The ring of each command, and a mask of the ones before it that it waits for.
+        cmds: [(Ring, u32); CMDS],
+        /// Whether compute (1) or a render (0) waits in its ring for compute (1) or a render (0),
+        /// and not on the CPU before it is published.
+        in_ring: [[bool; 2]; 2],
+    }
+
+    impl Engines {
+        // A state has four bits for each command, then for each engine its command in two, from 1.
+        const PUBLISHED: u32 = 1;
+        const TA_DONE: u32 = 2;
+        const DONE: u32 = 4;
+        const SEEN: u32 = 8;
+        const STATES: usize = 1 << (4 * CMDS + 2 * 4);
+
+        fn is(s: u32, i: usize, what: u32) -> bool { s & (what << (4 * i)) != 0 }
+        fn on(s: u32, engine: usize) -> usize { (s >> (4 * CMDS + 2 * engine) & 3) as usize }
+
+        /// Whether the host publishes `i`, by the rules of `ClassicEngineTrack`.
+        fn admits(&self, s: u32, i: usize) -> bool {
+            let (ring, waits) = self.cmds[i];
+            (0..CMDS).all(|j| {
+                let other = self.cmds[j].0;
+                let published = Self::is(s, j, Self::PUBLISHED);
+                let seen = Self::is(s, j, Self::SEEN);
+                let ring_wait = published
+                    && self.in_ring[usize::from(ring.compute())][usize::from(other.compute())];
+                (j >= i || other != ring || published)
+                    && (waits & (1 << j) == 0 || seen || ring_wait)
+                    && (other.peer() == ring.peer() || !published || seen
+                        || !(other.compute() || ring.compute()))
+            })
+        }
+
+        /// Whether `i` is at the head of a ring `engine` serves.
+        fn heads(&self, s: u32, engine: usize, i: usize) -> bool {
+            let ring = self.cmds[i].0;
+            let end = if engine == 0 { Self::TA_DONE } else { Self::DONE };
+            ring.compute() == (engine >= 2) && Self::is(s, i, Self::PUBLISHED)
+                && !Self::is(s, i, end)
+                && (0..i).all(|j| self.cmds[j].0 != ring || Self::is(s, j, end))
+        }
+
+        fn steps(&self, s: u32, mut to: impl FnMut(u32)) {
+            for i in 0..CMDS {
+                if Self::is(s, i, Self::DONE) && !Self::is(s, i, Self::SEEN) {
+                    to(s | Self::SEEN << (4 * i));
+                }
+                if !Self::is(s, i, Self::PUBLISHED) && self.admits(s, i) {
+                    to(s | Self::PUBLISHED << (4 * i));
+                }
+            }
+            for engine in 0..4 {
+                let at = 4 * CMDS + 2 * engine;
+                let Some(i) = Self::on(s, engine).checked_sub(1) else {
+                    for i in (0..CMDS).filter(|&i| self.heads(s, engine, i)) {
+                        if engine < 2 || Self::on(s, 5 - engine) != i + 1 {
+                            to(s | (i as u32 + 1) << at);
+                        }
+                    }
+                    continue;
+                };
+                // The fragments wait for their TA, which takes the waits for other commands.
+                let ready = if engine == 1 { Self::is(s, i, Self::TA_DONE) } else {
+                    (0..CMDS).all(|j| self.cmds[i].1 & (1 << j) == 0 || Self::is(s, j, Self::DONE))
+                };
+                if ready {
+                    let end = if engine == 0 { Self::TA_DONE } else { Self::DONE };
+                    to(s & !(3 << at) | end << (4 * i));
+                }
+            }
+        }
+
+        /// A state it can reach in which nothing moves although commands are left.
+        fn stuck(&self, known: &mut KVec<u64>, todo: &mut KVec<u32>) -> Option<u32> {
+            let all = (0..CMDS).fold(0, |all, i| all | Self::SEEN << (4 * i));
+            known.fill(0);
+            todo.push(0, GFP_KERNEL).unwrap();
+            while let Some(s) = todo.pop() {
+                let mut moves = false;
+                self.steps(s, |to| {
+                    moves = true;
+                    let (word, bit) = (&mut known[to as usize / 64], 1 << (to % 64));
+                    if *word & bit == 0 { *word |= bit; todo.push(to, GFP_KERNEL).unwrap(); }
+                });
+                if !moves && s & all != all { todo.clear(); return Some(s); }
+            }
+            None
+        }
+    }
+
+    /// No program of three commands of two VMs gets stuck on the TA, fragment and compute engines,
+    /// in whatever order they take up the rings and even if a ring that waits keeps its engine.
+    /// Which waits go in a ring is what the driver says. Another VM may contend or not at any time:
+    /// a wait that goes to the CPU only publishes the command later, which is one of the orders.
+    #[test]
+    fn test_classic_engines_never_wait_for_each_other() {
+        const EV: u32 = 16;
+        let pin = pipe_pin(EV);
+        let mut table: [Option<Arc<ClassicPipePin>>; 32] = [const { None }; 32];
+        table[EV as usize] = Some(pin);
+        let hold = |qid| pin_classic_producer_in(&table, qid, VM, GEN);
+        let (comp, pair) = (slot(EV), slot(0));
+        let on = [
+            adopted(&[&publish(&pair, 0x71, true).0]), adopted(&[&publish(&comp, EV, false).0]),
+        ];
+        let render = |waits: &FwWaits| {
+            waits.classic_cpu_render_wait(false, 0, || false).is_none()
+                && resolve_classic_render_waits(
+                    &mut ClassicCrossWaits::default(), waits, 0, hold, || false,
+                ).is_ok()
+        };
+        let compute = |waits: &FwWaits| {
+            waits.classic_cpu_render_wait(true, 0, || false).is_none()
+                && resolve_classic_cross_waits(waits, true, 0, None, hold).is_ok()
+        };
+        let in_ring = [[render(&on[0]), render(&on[1])], [compute(&on[0]), compute(&on[1])]];
+
+        let mut known = KVec::from_elem(0u64, Engines::STATES / 64, GFP_KERNEL).unwrap();
+        let mut todo = KVec::new();
+        // Two renders of one VM, the second behind the first, and one of another VM. In the ring
+        // the TA of the second keeps the TA engine, and the fragments of the other VM the other.
+        let cmds = [(Ring::Render, 0), (Ring::Render, 1), (Ring::PeerRender, 0)];
+        let worst = Engines { cmds, in_ring: [[true; 2]; 2] }.stuck(&mut known, &mut todo).unwrap();
+        assert!((Engines::on(worst, 0), Engines::on(worst, 1)) == (2, 3));
+
+        let mut programs = 0;
+        for n in 0..5usize.pow(3) * 8 {
+            let ring = |i: u32| Ring::ALL[n / 8 / 5usize.pow(i) % 5];
+            let waits = [0, n as u32 & 1, n as u32 >> 1 & 3];
+            let cmds: [_; CMDS] = core::array::from_fn(|i| (ring(i as u32), waits[i]));
+            let foreign = |i: usize| {
+                (0..i).any(|j| cmds[i].1 & (1 << j) != 0 && cmds[j].0.peer() != cmds[i].0.peer())
+            };
+            if foreign(1) || foreign(2) { continue; }
+            programs += 1;
+            let stuck = Engines { cmds, in_ring }.stuck(&mut known, &mut todo);
+            assert!(stuck.is_none());
+        }
+        assert_eq!(programs, 460);
+
+        // Only a render behind a render leaves its ring.
+        assert_eq!(in_ring, [[false, true], [true, true]]);
+    }
+
+    /// The timestamp of a source keeps ordering the commands of a pipe when its stamp wraps.
+    #[test]
+    fn test_classic_source_order_across_the_stamp_wrap() {
+        let mut have = [None; FW_WAITS];
+        let (before, after) = (source(20, 0xff_ffff, false), source(20, 0x100_0001, false));
+        assert_eq!((before.ts as u32, after.ts as u32), (0xffff_ff00, 0x100));
+        assert_eq!(fw_wait_merge(&mut have, before), Some((0, true)));
+        assert_eq!(fw_wait_merge(&mut have, after), Some((0, true)));
+        assert_eq!(fw_wait_merge(&mut have, before), Some((0, false)));
+        assert_eq!(have[0], Some(after));
+    }
+
+    /// Time a compute spends in its ring behind another queue is not run time, and neither is that
+    /// of a command behind it in its pipe. Time behind its own queue is, as without such waits.
+    #[test]
+    fn test_classic_parked_time_is_not_run_time() {
+        let limit = fw::CLASSIC_LONG_COMPUTE_INFLIGHT_NS;
+        for own_queue in [false, true] {
+            let wait = |comp: &StampSlot, stamp, f: &Fence| {
+                if own_queue {
+                    comp.set_ring_wait(stamp, f.clone())
+                } else { comp.set_producer(stamp, f) }
+            };
+            let (rend, comp) = (slot(0), slot(17));
+            let owner = ComputeOwner::new(0).unwrap();
+            let (rf, r_stamp) = rend.push(false).unwrap();
+            let (cf, c_stamp) = comp.push_compute(&owner).unwrap();
+            let (next, _) = comp.push_compute(&owner).unwrap();
+            wait(&comp, c_stamp, &rf);
+
+            let published = fence::now_ns();
+            let mut tr = fw::ClassicEngineTrack::new().unwrap();
+            for f in [&cf, &next] {
+                tr.note_comp_timing_for_test(timing(VM, f, &comp, &owner, published)).unwrap();
+            }
+            assert_eq!(tr.same_vm_long_compute(VM, published + limit).is_some(), own_queue);
+            assert_eq!(tr.same_vm_long_compute(VM, published + 100 * limit).is_some(), own_queue);
+
+            fsleep(Delta::from_millis(5));
+            assert_eq!(shim::fence_signaled_ns(rf.raw()), 0);
+            assert_eq!(rend.retire_hardirq(r_stamp, 1), 1);
+            let ended = shim::fence_signaled_ns(rf.raw());
+            assert!(ended >= published + 5_000_000 && ended <= fence::now_ns());
+            let started = if own_queue { published } else { ended };
+            assert!(tr.same_vm_long_compute(VM, started + limit - 1).is_none());
+            assert!(tr.same_vm_long_compute(VM, started + limit).is_some());
+
+            // The same goes for the run time of compute without engine timestamps.
+            assert_eq!(comp.retire_hardirq(c_stamp, 1), 1);
+            let ran_us = u64::from(owner.ewma_us());
+            assert!((ran_us >= 5_000) == own_queue);
+            assert!(own_queue || ran_us <= (fence::now_ns() - ended) / 1000 + 1);
+
+            // The compute may retire before the CPU hears of the render. It cannot have run long.
+            let (comp, owner) = (slot(18), ComputeOwner::new(0).unwrap());
+            let (rf, _) = rend.push(false).unwrap();
+            let (_, c_stamp) = comp.push_compute(&owner).unwrap();
+            wait(&comp, c_stamp, &rf);
+            fsleep(Delta::from_millis(5));
+            assert_eq!(comp.retire_hardirq(c_stamp, 1), 1);
+            assert!((owner.ewma_us() != 0) == own_queue);
+        }
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Publishes a command at `at`, on a timeline that lies ahead of the clock.
+    fn publish_at(on: &StampSlot, at: u64) -> (Fence, u64) {
+        let new = on.push(true).unwrap();
+        if on.in_flight() == 1 { on.note_progress(at); }
+        new
+    }
+
+    /// Ends the oldest command of `on` at `at`.
+    fn finish_at(on: &StampSlot, (f, stamp): &(Fence, u64), at: u64) {
+        // SAFETY: `f` holds a reference to the fence.
+        unsafe { kernel::bindings::dma_fence_signal_timestamp(f.raw(), at as i64) };
+        assert_eq!(on.retire_hardirq(*stamp, 1), 1);
+        on.note_progress(at);
+    }
+
+    /// The looks `Firmware::check_progress` takes at slots with an allowance in ms, next one `at`.
+    struct Watchdog { at: u64 }
+
+    impl Watchdog {
+        /// The slot found hung until `end`, and when.
+        fn run(&mut self, slots: &[(&StampSlot, u64)], end: u64) -> Option<(usize, u64)> {
+            while self.at <= end {
+                let mut next = None::<u64>;
+                for (i, (slot, allowance)) in slots.iter().enumerate() {
+                    let Some(since) = slot.runnable_since(self.at) else { continue; };
+                    let deadline = since + allowance * MS;
+                    if self.at > deadline { return Some((i, self.at)); }
+                    next = Some(next.map_or(deadline, |n| n.min(deadline)));
+                }
+                self.at += (next? - self.at).div_ceil(MS).max(1) * MS;
+            }
+            None
+        }
+    }
+
+    /// Whether the watchdog found slot `i` hung as soon as it ran out of its allowance at `at`.
+    fn on_time(found: Option<(usize, u64)>, i: usize, at: u64) -> bool {
+        found.is_some_and(|(n, t)| n == i && t > at && t <= at + 2 * MS)
+    }
+
+    /// The producer of a command ends between two looks of the watchdog. The command has its whole
+    /// allowance from then on, and no more.
+    #[test]
+    fn test_classic_stall_clock_starts_when_the_producer_ends() {
+        // The allowance and the run time of the producer, and the run time behind it.
+        for (allowance, end, run) in [(5_000, 4_500, 600), (60_000, 9_900, 200)] {
+            for hangs in [false, true] {
+                let (first, then) = (slot(16), slot(17));
+                let slots = [(&*first, allowance), (&*then, 5_000)];
+                let t = fence::now_ns() + 1_000 * MS;
+                let (p, c) = (publish_at(&first, t), publish_at(&then, t));
+                then.set_producer(c.1, &p.0);
+                let mut dog = Watchdog { at: t + 5_000 * MS };
+                assert_eq!(dog.run(&slots, t + end * MS), None);
+                finish_at(&first, &p, t + end * MS);
+                if hangs {
+                    let found = dog.run(&slots, t + 100_000 * MS);
+                    assert!(on_time(found, 1, t + (end + 5_000) * MS));
+                    continue;
+                }
+                assert_eq!(dog.run(&slots, t + (end + run) * MS), None);
+                finish_at(&then, &c, t + (end + run) * MS);
+                assert_eq!(dog.run(&slots, t + 100_000 * MS), None);
+            }
+        }
+        // A producer that hangs is found on its own slot, not behind the command that waits for it.
+        let (first, then) = (slot(16), slot(17));
+        let t = fence::now_ns() + 1_000 * MS;
+        let (p, c) = (publish_at(&first, t), publish_at(&then, t));
+        then.set_producer(c.1, &p.0);
+        let found = Watchdog { at: t + 5_000 * MS }
+            .run(&[(&*then, 5_000), (&*first, 5_000)], t + 100_000 * MS);
+        assert!(on_time(found, 1, t + 5_000 * MS));
+    }
+
+    /// A compute behind a render of its own queue waits as long as that render does: for compute of
+    /// another queue, or for the render before it in the pair's rings. Whichever command of such a
+    /// chain hangs is found on time, on its own slot.
+    #[test]
+    fn test_classic_stall_clock_follows_a_chain_of_waits() {
+        // Slots: compute of queues A, B and C, and the pair. Allowances in ms.
+        const ALLOWANCE: [u64; 4] = [60_000, 5_000, 5_000, 5_000];
+        // Compute of A; a render of B that waits for it; compute of B that waits for this render;
+        // an unrelated render of C behind it in the pair's ring; compute of C that waits for that
+        // one. Each with its slot, the command it runs after, its start and its end in ms.
+        const CMDS: [(usize, usize, u64, u64); 5] = [
+            (0, 0, 0, 9_900), (3, 0, 9_900, 10_400), (1, 1, 10_400, 10_600),
+            (3, 1, 10_400, 11_000), (2, 3, 11_000, 15_000),
+        ];
+        for hung in 0..=CMDS.len() {
+            let on = [slot(16), slot(17), slot(18), slot(0)];
+            let slots: [_; 4] = core::array::from_fn(|i| (&*on[i], ALLOWANCE[i]));
+            let t = fence::now_ns() + 1_000 * MS;
+            let cmds: [_; 5] = core::array::from_fn(|i| publish_at(&on[CMDS[i].0], t));
+            on[3].set_producer(cmds[1].1, &cmds[0].0);
+            on[1].set_ring_wait(cmds[2].1, cmds[1].0.clone());
+            on[2].set_ring_wait(cmds[4].1, cmds[3].0.clone());
+
+            let mut dog = Watchdog { at: t + 5_000 * MS };
+            for (i, &(s, after, _, end)) in CMDS.iter().enumerate() {
+                let stuck = |i: usize| i == hung;
+                if stuck(i) || stuck(after) || stuck(CMDS[after].1) || stuck(0) { continue; }
+                assert_eq!(dog.run(&slots, t + end * MS), None);
+                finish_at(&on[s], &cmds[i], t + end * MS);
+            }
+            let found = dog.run(&slots, t + 100_000 * MS);
+            match CMDS.get(hung) {
+                Some(&(s, _, start, _)) => {
+                    assert!(on_time(found, s, t + (start + ALLOWANCE[s]) * MS));
+                }
+                None => assert_eq!(found, None),
+            }
+        }
+
+        // The compute of A fails the render of B, but that does not fail the compute of B: a wait
+        // on the own queue only orders.
+        let (a, b, pair) = (slot(16), slot(17), slot(0));
+        let (af, _) = a.push(true).unwrap();
+        let ((rf, r_stamp), (bf, b_stamp)) = (pair.push(false).unwrap(), b.push(true).unwrap());
+        pair.set_producer(r_stamp, &af);
+        b.set_ring_wait(b_stamp, rf.clone());
+        a.abort_all(EIO);
+        assert_eq!((pair.retire_hardirq(r_stamp, 1), b.retire_hardirq(b_stamp, 1)), (1, 1));
+        assert_eq!(shim::fence_error(rf.raw()), ECANCELED.to_errno());
+        assert!(shim::fence_is_signaled(bf.raw()) && shim::fence_error(bf.raw()) >= 0);
+    }
+
+    /// A render waits for the newest compute of its own queue that a barrier in either of its rings
+    /// is on.
+    #[test]
+    fn test_classic_render_records_the_compute_of_its_queue() {
+        const EV: u32 = 16;
+        let mut cached = KVVec::from_elem(0u64, 0x8000 / 8, GFP_KERNEL).unwrap();
+        let mut work = KVVec::from_elem(0u64, 0x8000 / 8, GFP_KERNEL).unwrap();
+        let mut pipe = render_pipe(1);
+        pipe.rgraph_cached = FwObj::kunit_view(cached.as_mut_ptr().cast(), 0x8000, true);
+        pipe.rwork = FwObj::kunit_view(work.as_mut_ptr().cast(), 0x8000, true);
+        // On G15, with an InitBM, the computes the TA and the fragments name, and the one recorded.
+        // Compute 4 stands for the newest one, 3, of which the queue no longer knows the kick.
+        for (g15, initbm, ta, fs, want) in [
+            (false, false, 0, 0, 0), (false, false, 1, 0, 1), (false, false, 0, 2, 2),
+            (false, false, 1, 2, 2), (false, false, 2, 1, 2), (false, false, 4, 1, 3),
+            (false, false, 1, 4, 3), (false, true, 1, 0, 1), (false, true, 0, 0, 0),
+            (true, false, 1, 0, 1), (true, false, 0, 0, 0), (true, true, 0, 0, 3),
+            (true, true, 1, 2, 3),
+        ] {
+            let (comp, rend) = (slot(EV), slot(0));
+            for _ in 0..3 { let _ = comp.push(true).unwrap(); }
+            let (_, r_stamp) = rend.push(false).unwrap();
+            let bar = |n: u64| {
+                let kick = if n == 4 { u64::MAX } else { n };
+                (n != 0).then_some((comp_stamp(EV), n.min(3) as u32 * 0x100, EV, kick))
+            };
+            let mut head = 0;
+            let own_comp = Some((comp_stamp(EV), 0x300, EV));
+            // SAFETY: `work` holds the barriers and `cached` the TA ring.
+            let left = unsafe {
+                push_classic_render_waits(
+                    &pipe, &rend, r_stamp, &comp, 0, &mut head, g15, initbm.then_some(0xabc0),
+                    false, &mut ClassicCrossWaits::default(), None, None, own_comp, bar(ta),
+                    bar(fs),
+                )
+            };
+            let ta_covers = if g15 && initbm { 4 } else { ta };
+            assert_eq!(left.is_some(), fs > ta_covers);
+            let later = fence::now_ns() + 1_000 * MS;
+            for done in 0..=3 {
+                if done != 0 { assert_eq!(comp.retire_hardirq(done, 1), 1); }
+                let parked = rend.runnable_since(later) == Some(later);
+                assert_eq!(parked, done < want);
+            }
+        }
+    }
+
+    /// A new queue leaves a compute pipe that work of another queue still waits for alone while
+    /// another pipe is free: it would have to wait for that work.
+    #[test]
+    fn test_classic_new_queue_skips_pinned_pipes() {
+        const BASE: u32 = fw::CLASSIC_COMP_EVENT_BASE;
+        const N: usize = fw::CLASSIC_COMP_MAX_PIPES;
+        let table: [_; BASE as usize + N] =
+            core::array::from_fn(|ev| (ev >= BASE as usize).then(|| pipe_pin(ev as u32)));
+        let pick = |taken: u64| {
+            fw::pick_qid(&[taken, 0], 0..N as u32, fw::classic_pinned_qids(&table))
+        };
+        let hold = |qid| pin_classic_producer_in(&table, BASE + qid, VM, GEN).unwrap();
+        assert_eq!(pick(0), Some(0));
+        let (a, b, last) = (hold(0), hold(1), hold(N as u32 - 1));
+        assert_eq!(fw::classic_pinned_qids(&table), 0b11 | 1 << (N - 1));
+        assert_eq!((pick(0), pick(1 << 2)), (Some(2), Some(3)));
+        // With only such pipes left it takes one, and waits.
+        assert_eq!((pick(!0b10), pick(u64::MAX)), (Some(1), None));
+        drop((a, last));
+        assert_eq!((pick(0), pick(1)), (Some(0), Some(2)));
+        drop(b);
+        assert_eq!(pick(1), Some(1));
     }
 }
 

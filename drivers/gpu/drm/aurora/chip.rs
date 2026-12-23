@@ -1913,11 +1913,13 @@ impl ChipSpec {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
     }
 
-    /// Whether renders participate in cross-queue firmware waits (both exporting fragment
-    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards and chips with
-    /// `CHIP_F_RENDER_CROSS_WAITS`, g17/runtime/backend.rs:187-203).
+    /// Whether renders participate in cross-queue firmware waits, both exporting fragment
+    /// sources and adopting cross-queue waits: in TA ring barriers on Classic 27.2 (G15/G16;
+    /// `resolve_fw_waits`, g16/fence.rs), in the TA KickEntry on M5 boards and chips with
+    /// `CHIP_F_RENDER_CROSS_WAITS` (g17/runtime/backend.rs:187-203).
     pub(crate) fn firmware_render_cross_waits(&self) -> bool {
-        self.m5.is_some_and(|board| board.firmware_cross_waits)
+        self.is_classic()
+            || self.m5.is_some_and(|board| board.firmware_cross_waits)
             || self.has_flag(CHIP_F_RENDER_CROSS_WAITS)
     }
 

@@ -383,6 +383,28 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) render_template: KVBox<crate::template::ClassicRenderTemplate>,
 }
 
+/// A Classic ring barrier on a pair's fragments: stamp, target, event and whether the render that
+/// writes the target carries `InitBM`.
+pub(crate) type ClassicFsBar = (u64, u32, u32, bool);
+
+impl ClassicRenderPipe {
+    /// The barrier other work takes on this pair's fragments up to `target`. It is on the user
+    /// stamp: `FINALIZE` writes the firmware stamp before the fragments' output is visible to
+    /// another firmware queue.
+    pub(crate) fn fs_bar(&self, target: u32, initbm: bool) -> ClassicFsBar {
+        (self.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64, target, self.fs_event_id, initbm)
+    }
+
+    /// Whether `src` is a render published on this pair since its last reset.
+    pub(crate) fn published(&self, src: &crate::fence::FwSource) -> bool {
+        src.render
+            && self.submitted > 0
+            && src.qid == self.fs_event_id
+            && src.gen == self.last_rgen
+            && self.last_target.wrapping_sub(src.ts as u32) < 0x8000_0000
+    }
+}
+
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 
 /// The lowest returned pair or unheld graph gets a longer reuse window than the others.
@@ -390,6 +412,8 @@ pub(crate) const WARM_POOL_IDLE: Delta = Delta::from_millis(30_000);
 pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
 
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
+/// The event of compute pipe 0; the pipe of QID `q` has event `CLASSIC_COMP_EVENT_BASE + q`.
+pub(crate) const CLASSIC_COMP_EVENT_BASE: u32 = 15;
 const _: () = {
     assert!(CL_WORK_SLOTS <= 64);
     assert!(CL_WORK_SLOTS <= crate::fence::STAMP_RING_SIZE);
@@ -1144,6 +1168,11 @@ pub(crate) struct ClassicCompTiming {
     pub(crate) published_ns: u64,
 }
 
+impl ClassicCompTiming {
+    /// Since when it counts as running, `now` while its pipe still waits for another queue.
+    fn started_ns(&self, now: u64) -> u64 { self.published_ns.max(self.slot.running_since(now)) }
+}
+
 /// Classic: queue EWMA threshold (us) above which a queue is treated as sending long compute
 /// (stock `sizes::LONG_COMPUTE_EMA_US`, linux#5575 / linux#5589).
 pub(crate) const CLASSIC_LONG_COMPUTE_EMA_US: u32 = 50_000;
@@ -1174,7 +1203,7 @@ pub(crate) const fn classic_long_compute_inflight_ns(ewma_us: u32) -> u64 {
 }
 
 /// Whether an active Classic compute flight counts as long at monotonic time `now`, given its
-/// queue EWMA (`ewma_us`) and execution start (`started_ns = published_ns.max(pipe_retired_ns)`).
+/// queue EWMA (`ewma_us`) and execution start (`started_ns`, `ClassicCompTiming::started_ns`).
 pub(crate) const fn classic_compute_is_long(ewma_us: u32, started_ns: u64, now: u64) -> bool {
     classic_sends_long_compute(ewma_us)
         || now.saturating_sub(started_ns) >= classic_long_compute_inflight_ns(ewma_us)
@@ -1436,11 +1465,11 @@ impl ClassicEngineTrack {
         }
     }
 
-    fn same_vm_long_compute(&self, vm_id: u32, now_mono: u64) -> Option<Fence> {
+    pub(crate) fn same_vm_long_compute(&self, vm_id: u32, now_mono: u64) -> Option<Fence> {
         let mut blocker: Option<Fence> = None;
         for c in self.comp_timing.iter() {
             if c.vm_id == vm_id && !shim::fence_is_signaled(c.fence.raw()) {
-                let started_ns = c.published_ns.max(c.slot.retired_at_ns());
+                let started_ns = c.started_ns(now_mono);
                 if classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono) {
                     blocker = Some(c.fence.clone());
                 }
@@ -5863,6 +5892,14 @@ pub(crate) fn pin_classic_producer_in(
     }
     pin.pins.fetch_add(1, Ordering::AcqRel);
     Some(ClassicPipePinGuard(Arc::clone(pin)))
+}
+
+/// The QIDs whose compute pipe a command of another queue still waits for in its ring. A queue that
+/// takes one has to wait for that command.
+pub(crate) fn classic_pinned_qids(table: &[Option<Arc<ClassicPipePin>>]) -> u128 {
+    table.iter().skip(CLASSIC_COMP_EVENT_BASE as usize).take(CLASSIC_COMP_MAX_PIPES).enumerate()
+        .filter(|(_, pin)| pin.as_ref().is_some_and(|p| p.pin_count() > 0))
+        .fold(0, |mask, (qid, _)| mask | 1u128 << qid)
 }
 
 #[inline]
@@ -11460,6 +11497,19 @@ impl Firmware {
         self.classic_waiter_count.load(Ordering::Acquire)
     }
 
+    /// Whether the VM has a compute in flight that counts as long.
+    pub(crate) fn classic_long_compute_in_flight(&self, vm_id: u32) -> bool {
+        let now_mono = crate::fence::now_ns();
+        let tr = self.classic_engine_track.lock();
+        tr.same_vm_long_compute(vm_id, now_mono).is_some()
+    }
+
+    /// Whether a queue had to wait for work of another VM lately.
+    pub(crate) fn classic_contended(&self) -> bool {
+        let now = shim::timer_ns();
+        self.classic_engine_track.lock().is_contended(now)
+    }
+
     #[inline]
     fn sync_classic_waiter_count(&self, tr: &ClassicEngineTrack) {
         let n = tr.waiting.iter().filter(|w| w.gate.is_some()).count() as u32;
@@ -12441,7 +12491,7 @@ impl Firmware {
             return Ok(pipe);
         }
         let is_g15_abi = self.spec.is_classic_g15();
-        let event_id = 15 + qid;
+        let event_id = CLASSIC_COMP_EVENT_BASE + qid;
         let work_gva = CL_WORK_BASE_GVA + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
@@ -13359,7 +13409,7 @@ impl Firmware {
         let mut waited = 0u32;
         loop {
             let avoid = if is_classic {
-                0
+                classic_pinned_qids(&self.classic_producers.lock()[..])
             } else {
                 avoid_mask(self.killed_sched_pages.lock().killed_mask(), self.spec.is_m5_family())
             };
@@ -13563,7 +13613,7 @@ impl Firmware {
                         e.slot.note_progress(now);
                     }
                 }
-                let Some(since) = e.slot.progress_since() else { continue; };
+                let Some(since) = e.slot.runnable_since(now) else { continue; };
                 if let Some(ms) = e.slot.head_timeout_ms() { w.timeout_ms = ms; }
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);

@@ -528,7 +528,7 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
+            let cross = spec.is_classic() || spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
             let comp = !spec.is_classic_or_tier3() || spec.is_classic();
             eqs!(compute(spec) => (1, comp, false, cross));
         }
@@ -16551,11 +16551,11 @@ mod tests {
     fn test_classic_cross_queue_pin_and_adoption() {
         use kernel::dma_fence::RawDmaFence;
         use kernel::sync::Arc;
-        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x8132] {
+        for chip_id in [0x8122u32, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132] {
             let spec = ok!(chip::lookup_by_id(chip_id));
             checks!(
                 spec.firmware_cross_waits(),
-                !spec.firmware_render_cross_waits(),
+                spec.firmware_render_cross_waits(),
                 !spec.compute_visible_completion(),
             );
         }
