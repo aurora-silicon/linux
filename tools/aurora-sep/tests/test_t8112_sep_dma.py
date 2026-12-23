@@ -143,7 +143,7 @@ int main(int argc, char **argv)
     def test_probe_rejects_old_alias_and_malformed_windows(self):
         cases = [(0, 1 << 32, 1 << 40), (0x4000, 0xffff0000, 1 << 40),
                  (0x4001, 0xffff0000, 0), (0x4000, 0xffff0001, 0),
-                 (0x4000, 0, 0), (0x4000, 1 << 32, 0), ((1 << 64) - 1, 2, 0),
+                 (0x4000, 0, 0), (0x4000, 1 << 32, 0), (0x8000, (1 << 64) - 0x4000, 0),
                  (0x4000, 0xffff0000, 0x10000)]
         for window in cases:
             with self.subTest(window=window):

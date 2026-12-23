@@ -31,6 +31,7 @@ concurrency:
 jobs:
   source:
     runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
