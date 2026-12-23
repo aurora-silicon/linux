@@ -44,9 +44,9 @@ extern "C" {
  *   %DRM_ANE_H16_LOAD_EXTERNAL_SURFACES.
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
- * the ABI version. The two versions share the ioctl numbers and the
+ * the ABI version. The versions share the ioctl numbers and the
  * structures, and a number is never given to a second ioctl. A driver
- * rejects the ioctls of the other version. A structure grows only at its
+ * rejects the ioctls of the other versions. A structure grows only at its
  * end; &drm_ane_get_caps.size tells which fields the driver filled in.
  *
  * Every pad and reserved field, and every flags field with no flags
