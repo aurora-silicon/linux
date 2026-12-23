@@ -947,6 +947,16 @@ module_param(t6050_ext_sleep, int, 0644);
 MODULE_PARM_DESC(t6050_ext_sleep,
 		 "T6050: release a USB-C display for a firmware sleep and plug it again after the wake (default 1; 0: refuse the sleep)");
 
+/*
+ * Test only: keep an external display processor without a display powered, so a deep
+ * sleep starts with all of them on. One that is already off stays off until it is used,
+ * so set this when the module loads.
+ */
+static bool ext_idle_off = true;
+module_param(ext_idle_off, bool, 0644);
+MODULE_PARM_DESC(ext_idle_off,
+		 "Power off external display processors without a display (default 1; 0 keeps them on)");
+
 static bool dcp_s2r_sleep_tested(const char *compat)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_sleep_tested, compat);
@@ -15585,7 +15595,7 @@ static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
 
 static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
-	return dcp_ext_idle_capable(dcp) &&
+	return READ_ONCE(ext_idle_off) && dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
