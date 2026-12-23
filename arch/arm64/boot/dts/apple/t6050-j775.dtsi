@@ -9,10 +9,10 @@
  * The board file defines T6050_J775C or T6050_J775D and includes the SoC, with ATC2's USB4
  * router (t6050-atc2-usb4.dtsi), before this file. It then adds what differs:
  *  - its compatible, model and sound card names;
- *  - &pcie0's registers, and how PCIe port 1 (the SD reader) comes up;
  *  - &n1_control's firmware-name and apple,centauri-platform-id;
- *  - &smc_pcio's output commands;
  *  - the GPU and the displays.
+ * Both board files also set &pcie0's registers, PCIe port 1 (the SD card reader) and &smc_pcio's
+ * output commands, with the same values.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -89,7 +89,7 @@
  *
  * Port 0 carries the N1 (Wi-Fi and Bluetooth), described disabled until the boot loader trains
  * it (pci@0,0 below). Port 1 carries the SD card reader (t6050-sdreader.dtsi), as on the MacBook
- * Pros; who trains it is the board's choice.
+ * Pros; the kernel trains it, with the link tunables from the board file.
  */
 &pcie0 {
 	interrupts = <AIC_IRQ 0 1539 IRQ_TYPE_LEVEL_HIGH>,
