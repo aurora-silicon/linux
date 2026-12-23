@@ -7224,8 +7224,11 @@ mod tests {
         /* Firmware times: a 60 ms compute. */
         let slot = stamp_slot!(10);
         let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
-        let (_f2, s2) = ok!(c4_slot_push(&slot, true, times));
-        eqs!(slot.retire_hardirq(s2, 1) => 1, slot.compute_ewma_us() => 60_000);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut prep = ok!(slot.prepare(true));
+        prep.owner = Some(owner.clone());
+        let (_f2, s2) = ok!(slot.push_full(&mut prep, None, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, owner.ewma_us() => 60_000);
     }
     #[test]
     fn test_stamp_rollback_before_publish() {
