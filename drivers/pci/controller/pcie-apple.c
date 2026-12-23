@@ -6240,18 +6240,41 @@ put:
 	return ret;
 }
 
-/* What one port's recovery needs. Nothing outside the port's own data changes yet. */
-static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
-					 struct apple_pcie_port *port)
+/* The loader's tables for this very port, where it published them. */
+static int apple_pcie_port_parse_tables(struct platform_device *pdev,
+					struct apple_pcie_port *port)
 {
 	static const char *const tables[] = {
 		"apple,tunable-port", "apple,tunable-rc",
 		"apple,tunable-rc-gen3", "apple,tunable-rc-gen4",
 	};
+	char name[16];
+
+	snprintf(name, sizeof(name), "port%d", port->idx);
+	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
+		struct apple_tunable *table;
+		struct resource *res;
+
+		if (!of_property_present(port->np, tables[i]))
+			continue;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
+		if (!res)
+			return -ENODEV;
+		table = devm_apple_tunable_parse(&pdev->dev, port->np, tables[i], res);
+		if (IS_ERR(table))
+			return PTR_ERR(table);
+		port->sleep_tables[i] = table;
+	}
+	return 0;
+}
+
+/* What one port's recovery needs. Nothing outside the port's own data changes yet. */
+static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
+					 struct apple_pcie_port *port)
+{
 	struct fwnode_handle *fwnode = of_fwnode_handle(port->np);
 	struct device *dev = &pdev->dev;
 	struct gpio_desc *gpio;
-	char name[16];
 
 	if (!port->phy)
 		return -ENODEV;
@@ -6280,23 +6303,7 @@ static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
 	if (!port->saved_msimap)
 		return -ENOMEM;
 
-	snprintf(name, sizeof(name), "port%d", port->idx);
-	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
-		struct apple_tunable *table;
-		struct resource *res;
-
-		/* The loader's, from the ADT's entry for this very port. */
-		if (!of_property_present(port->np, tables[i]))
-			continue;
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
-		if (!res)
-			return -ENODEV;
-		table = devm_apple_tunable_parse(dev, port->np, tables[i], res);
-		if (IS_ERR(table))
-			return PTR_ERR(table);
-		port->sleep_tables[i] = table;
-	}
-	return 0;
+	return apple_pcie_port_parse_tables(pdev, port);
 }
 
 static void apple_pcie_t8132_disown(void *data)
