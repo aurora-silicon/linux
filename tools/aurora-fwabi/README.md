@@ -280,6 +280,27 @@ that must fail.
   G15C b000 GKTS offset. CI has no firmware inputs. These identities
   describe the images only and do not enable GPU startup.
 
+## Variants of one chip
+
+Apple sells most chips with different CPU and GPU core counts under one chip
+id, and often in one board: an M5 Pro has 18 CPU and 20 GPU cores, or 15 and
+16. The restore image lists only the full chip. `variants.json` pairs its
+cluster slots with the counts on Apple's specification pages, and
+`variants.py` works on that:
+
+- `variants.py t6050` prints the variants of a chip and what differs.
+- `variants.py all --json` prints one object per board and variant.
+- `variants.py --check --dtb-dir DIR` fails unless every variant has a device
+  tree with its cores, a sleep profile that takes its CPU count and a GPU
+  driver with enough core slots. `dt-checks` runs it on the compiled trees,
+  the `fwabi-variants` suite without them.
+- `--adt DIR` and `--aura DIR` also compare with adt-collection and with
+  aura's CPU start code. CI does not run these two.
+
+The check covers what the sources say, not that a Mac has started.
+`KNOWN_GAPS` lists variants known not to be covered. A new Mac needs a row in
+`variants.json`; a device tree without one fails the check.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
