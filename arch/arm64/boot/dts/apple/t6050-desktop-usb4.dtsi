@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Rear ports 1-3 of the M5 Pro Mac mini and M5 Ultra Mac Studio. */
+/* Rear ports 1-3 of the M5 Pro Mac mini and the M5 Mac Studios. */
 
 #include "t6050-j714s-left-usb4.dtsi"
 #include "t6050-atc1-dp-tunnel.dtsi"

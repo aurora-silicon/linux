@@ -317,14 +317,10 @@ def main():
     t8132_states, t8132_busy = parse_t8132_gpu_busy(t8132_dts)
     test_dt_negative_controls(t8132_dts, 't8132', parse_t8132_gpu_busy)
 
-    # Parse T6050's shared CLPC node and J775c's standalone CLPC node directly.
+    # Parse T6050's shared CLPC node directly; both DT properties are required.
     t6050_dts = (ROOT / 'arch/arm64/boot/dts/apple/t6050-die0.dtsi').read_text()
     t6050_states, t6050_busy = parse_t6050_gpu_busy(t6050_dts)
     test_dt_negative_controls(t6050_dts, 't6050', parse_t6050_gpu_busy)
-    j775c_dts = (ROOT / 'arch/arm64/boot/dts/apple/t6050-j775c.dts').read_text()
-    j775c_states, j775c_busy = parse_t6050_gpu_busy(j775c_dts)
-    assert j775c_states == t6050_states and j775c_busy == t6050_busy, \
-        f't6050-j775c.dts ladder ({j775c_states}, {j775c_busy}) diverged from t6050-die0.dtsi'
 
     # Parse T8142's shared M5 Air CLPC node directly; both DT properties are required.
     t8142_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi').read_text()

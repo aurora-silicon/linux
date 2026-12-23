@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * What the T6050 desktops (Mac Studio J775d, Mac mini J873s) share on die 0: the onboard
+ * What the T6050 desktops (Mac Studios J775c and J775d, Mac mini J873s) share on die 0: the onboard
  * Ethernet on PCIe port 2, and rear USB-C ports 1-3 (ATC0-2, their PD controllers on
  * nub-spmi-a0 at SPMI addresses 0xc, 0xa and 0x8). Each board's ADT gives the same port,
  * bridge, PHY and HPM layout for these; only the connectors' places differ.
@@ -128,15 +128,6 @@
 					};
 				};
 
-#ifndef T6050_DESKTOP_LOADER_ROUTES
-				port@2 {
-					reg = <2>;
-					hpm2_dp: endpoint {
-						remote-endpoint = <&dcpext0_typec>;
-					};
-				};
-#endif
-
 				port@3 {
 					reg = <3>;
 					hpm2_usb4: endpoint {
@@ -166,8 +157,8 @@
 };
 
 /*
- * Rear USB-C port 3 (HPM2) carries USB and USB4 independently of the
- * display.
+ * Rear USB-C port 3 (HPM2): USB and USB4. Its display routes are the board's: fixed (J775c) or
+ * written by the boot loader into an empty typec-routes (J775d, J873s).
  */
 &atc2_phy {
 	status = "okay";
@@ -202,38 +193,3 @@
 		};
 	};
 };
-
-/*
- * DisplayPort out through ATC2: dcpext0's route (crossbar index 0, typec-dptx-phys 2). The boot
- * loader adds no route to a port that already has a fixed one, so a board whose other engines
- * should reach this port too defines T6050_DESKTOP_LOADER_ROUTES and gives dcpext0 an empty
- * typec-routes.
- */
-#ifndef T6050_DESKTOP_LOADER_ROUTES
-&dcpext0 {
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	apple,typec-dptx-phys = <2>;
-	apple,typec-mux-indices = <0>;
-	phys = <&atc2_phy 6>;
-	phy-names = "typec0";
-	mux-controls = <&atc2_xbar 0>;
-	mux-control-names = "typec0";
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-
-			port {
-				dcpext0_typec: endpoint {
-					remote-endpoint = <&hpm2_dp>;
-				};
-			};
-		};
-	};
-};
-#endif
