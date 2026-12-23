@@ -4,7 +4,8 @@
 
 Compiles the real combo_restart_quiesced_usb(), combo_usb2_start(),
 combo_usb2_mode(), and combo_reset_deassert() bodies extracted from
-drivers/phy/apple/atc-t6050-combo.h against a lightweight state stub.
+drivers/phy/apple/atc-t6050-combo.h against a lightweight state stub, and
+combo_fixed_usb3_start() and combo_resume() for a port wired to an on-board hub.
 """
 
 import argparse
@@ -37,6 +38,8 @@ typedef uint32_t u32;
 #define lockdep_assert_held(x) ((void)(x))
 #define guard(kind) int _guard_unused __attribute__((unused)) = (int)(uintptr_t)
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 
 enum phy_mode {
 	PHY_MODE_INVALID = 0,
@@ -83,6 +86,10 @@ struct t6050_dp {
 	bool usb2_active;
 	bool usb2_device;
 	bool aon_kept;
+	bool fixed_usb3;
+	bool reverse;
+	bool sleep_stopped;
+	enum combo_mode sleep_mode;
 };
 
 static int g_stop_calls;
@@ -336,6 +343,56 @@ static void test_active_phy_live_role_switch(void)
 	printf("PASS: active_phy_live_role_switch\n");
 }
 
+/* 7. A port wired to a hub: up from probe, so the first reset release finds it running. */
+static void test_fixed_usb3_probe(void)
+{
+	struct t6050_dp dp;
+	struct phy phy;
+	reset_env(&dp, &phy);
+
+	dp.fixed_usb3 = true;
+	combo_fixed_usb3_start(&dp);
+	assert(g_start_calls == 1 && g_last_start_mode == COMBO_USB);
+	assert(dp.orientation == TYPEC_ORIENTATION_NORMAL && !dp.reverse);
+	assert(combo_reset_deassert(&dp.reset, 0) == 0);
+	assert(g_start_calls == 1 && dp.controller_active);
+
+	/* A failed start isn't repeated on the faulted PHY, and the controller is refused. */
+	reset_env(&dp, &phy);
+	dp.fixed_usb3 = true;
+	g_start_ret = -EIO;
+	combo_fixed_usb3_start(&dp);
+	combo_fixed_usb3_start(&dp);
+	assert(g_start_calls == 1 && dp.faulted);
+	assert(combo_reset_deassert(&dp.reset, 0) == -ENOLINK);
+	printf("PASS: fixed_usb3_probe\n");
+}
+
+/* 8. After a sleep: started again if the mode is gone, left alone if it ran on. */
+static void test_fixed_usb3_resume(void)
+{
+	struct t6050_dp dp;
+	struct phy phy;
+
+	for (int lost = 0; lost < 2; lost++) {
+		reset_env(&dp, &phy);
+		dp.fixed_usb3 = true;
+		dp.sleep_stopped = !lost;
+		combo_resume(&dp, lost);
+		assert(g_start_calls == 1 && dp.combo_mode == COMBO_USB && !dp.sleep_stopped);
+		combo_resume(&dp, lost);
+		assert(g_start_calls == 1);
+	}
+
+	/* A Type-C port still waits for its port controller after a real sleep. */
+	reset_env(&dp, &phy);
+	dp.sleep_stopped = true;
+	dp.sleep_mode = COMBO_USB;
+	combo_resume(&dp, true);
+	assert(g_start_calls == 0 && dp.combo_mode == COMBO_SAFE);
+	printf("PASS: fixed_usb3_resume\n");
+}
+
 int main(void)
 {
 	test_same_plug_host_to_gadget_after_quiesce();
@@ -344,7 +401,9 @@ int main(void)
 	test_guarded_states_never_restart();
 	test_restart_failure_rollback();
 	test_active_phy_live_role_switch();
-	printf("ALL 6 T6050 COMBO USB2 ROLE TESTS PASSED\n");
+	test_fixed_usb3_probe();
+	test_fixed_usb3_resume();
+	printf("ALL 8 T6050 COMBO USB2 ROLE TESTS PASSED\n");
 	return 0;
 }
 """
@@ -359,6 +418,8 @@ def main():
             "drop-reset-restart",
             "drop-device-rollback",
             "restart-dp2",
+            "drop-fixed-orientation",
+            "drop-fixed-resume",
         ),
     )
     args = parser.parse_args()
@@ -368,6 +429,8 @@ def main():
     fn_usb2_start = function(src, "combo_usb2_start")
     fn_usb2_mode = function(src, "combo_usb2_mode")
     fn_reset = function(src, "combo_reset_deassert")
+    fn_fixed = function(src, "combo_fixed_usb3_start")
+    fn_resume = function(src, "combo_resume")
 
     if args.mutation == "drop-usb2-mode-restart":
         old = "ret = combo_restart_quiesced_usb(dp);"
@@ -385,8 +448,16 @@ def main():
         old = "dp->combo_mode != COMBO_USB ||"
         assert fn_restart.count(old) == 1
         fn_restart = fn_restart.replace(old, "")
+    elif args.mutation == "drop-fixed-orientation":
+        old = "dp->orientation = TYPEC_ORIENTATION_NORMAL;"
+        assert fn_fixed.count(old) == 1
+        fn_fixed = fn_fixed.replace(old, "")
+    elif args.mutation == "drop-fixed-resume":
+        old = "combo_fixed_usb3_start(dp);"
+        assert fn_resume.count(old) == 1
+        fn_resume = fn_resume.replace(old, "")
 
-    fns = "\n\n".join((fn_usb2_start, fn_restart, fn_usb2_mode, fn_reset))
+    fns = "\n\n".join((fn_usb2_start, fn_restart, fn_usb2_mode, fn_reset, fn_fixed, fn_resume))
     code = HARNESS.replace("/* ACTUAL_COMBO_FUNCTIONS */", fns)
 
     with tempfile.TemporaryDirectory(prefix="t6050-combo-role-") as tmp:
