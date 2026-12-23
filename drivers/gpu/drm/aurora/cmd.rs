@@ -2367,7 +2367,7 @@ pub(crate) fn encode_sksm_pb_growth(
     })
 }
 
-pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
+fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
     let PbLayout {
         pages_off,
         page_bytes,
