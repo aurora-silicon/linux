@@ -179,6 +179,61 @@
 #include "t6050-jack.dtsi"
 
 /*
+ * The jack's sound card. The speaker amplifier is left out, so the card
+ * carries the jack alone and nothing here can drive the speaker.
+ */
+/ {
+	sound-jack {
+		compatible = "apple,j873s-macaudio-jack", "apple,macaudio";
+		model = "Mac mini J873s Jack";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+/*
+ * The AOP, which owns the audio fabric, with its RTKit mailbox, its DART and
+ * the audio DMA controller, booted over the RTKit mailbox alone as on the
+ * Mac Studio (J775c, J775d): the ADT nodes have the same resources there.
+ */
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&admac_base_ns {
+	status = "okay";
+};
+
+&aop {
+	mboxes = <&aop_mbox>;
+	mbox-names = "mbox";
+	status = "okay";
+};
+
+/* The jack's channels alone: the speaker's stay out until it is supported. */
+&aop_audio {
+	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>;
+	dma-names = "cout", "cin";
+};
+
+/*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
  * the debug port) itself. The J873s ADT has acio0-2, acio-cpu0-2, dart-acio0-2 and apciec0-2
  * with the interrupts the T6050 laptops' have (J775c, J714s, K114s), and the laptops' router,

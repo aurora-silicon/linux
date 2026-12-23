@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The 3.5 mm headphone jack of the T8152 Macs that have no speaker support
+ * yet (J804, J833ct): a CS42L84 on i2c1, reached through the AOP's audio
+ * service. ADT audio-codec-output has the same bus, address, reset line
+ * (AP pin 204, driven high to run the codec), interrupt (AP pin 203, level
+ * low) and audio channels on both, and on the J873g.
+ *
+ * The speaker amplifiers and the speaker's audio channel are left out: the
+ * card carries the jack alone and nothing here can drive the speakers.
+ *
+ * The board sets the card's compatible and model and provides ps_i2c1.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+#include "t8152-aop-audio.dtsi"
+
+/ {
+	sound_jack: sound-jack {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+&i2c1 {
+	power-domains = <&ps_i2c1>;
+	resets = <&ps_i2c1>;
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 204 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 203 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Jack";
+	};
+};
