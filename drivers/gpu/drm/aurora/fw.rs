@@ -5557,6 +5557,8 @@ pub(crate) struct Firmware {
     profile: &'static AbiProfile,
     uat: Arc<Uat>,
     ledger: Arc<crate::gem::Ledger>,
+    /// Frees memory that waited for running jobs. Here because the firmware outlives every job.
+    pub(crate) held_reaper: Arc<crate::hold::HeldReaper>,
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
     debugfs_state: Arc<DebugfsState>,
@@ -6172,6 +6174,7 @@ impl Firmware {
             sgx.read32(0xe01480) & 0xf
         } else { 0 };
         let sksm_qos = new_sksm_qos()?;
+        let held_reaper = crate::hold::HeldReaper::new()?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
         let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
@@ -6330,7 +6333,7 @@ impl Firmware {
             };
         let fw = Arc::pin_init(
             pin_init!(Self {
-                raw_dev, spec, profile, uat, ledger,
+                raw_dev, spec, profile, uat, ledger, held_reaper,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 debugfs_state, _debugfs_files: debugfs_files,
                 pool, _sgx: sgx, _asc: asc, sgx_phys, sgx_base, sgx_size, asc_base, asc_size,
@@ -9640,14 +9643,20 @@ impl Firmware {
         self.any_active_in_flight_locked(&slots)
     }
 
+    /// Ends a queue whose commands are off the GPU: it is drained, or was killed, restarted or
+    /// stopped.
     pub(crate) fn finish_slot(&self, ev: u32) {
-        if ev >= MAX_QIDS { return; }
+        if let Some(slot) = self.close_slot(ev) { slot.settle_aborted(); }
+    }
+
+    fn close_slot(&self, ev: u32) -> Option<Arc<StampSlot>> {
+        if ev >= MAX_QIDS { return None; }
         let ent = {
             let mut slots = self.slots.lock();
             self.active_slots.clear(ev);
             slots[ev as usize].take()
         };
-        let Some(ent) = ent else { return; };
+        let ent = ent?;
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
         let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
@@ -9658,6 +9667,7 @@ impl Firmware {
         }
         self.maybe_clear_pmp_gpu_busy();
         self.arm_m5_gating_idle_if_needed(self.m5_gating_held.load(Ordering::Acquire));
+        Some(ent.slot)
     }
 
     const CLASSIC_AHEAD_RECORDS: u32 = 128;
@@ -12415,6 +12425,7 @@ impl Firmware {
                                 let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                                 ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                             }
+                            ent.slot.settle_aborted();
                             continue;
                         }
                         let blamed = if is_m5 {
@@ -12435,6 +12446,8 @@ impl Firmware {
                             );
                             ent.slot.abort_all(EIO);
                         } else { ent.slot.abort_all(ECANCELED); }
+                        /* The restart took every earlier command off the GPU. */
+                        ent.slot.settle_aborted();
                     }
                     if verdict.is_some() && restart_counts != (0, 0) {
                         if let Some(dev) = self.dev() {
@@ -15059,10 +15072,11 @@ impl Firmware {
         let is_classic = self.spec.is_classic();
         /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
         if self.spec.is_tier3() {
-            self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
-            self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
+            let _ = self.close_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            let _ = self.close_slot(crate::v27_2_rt::FS_EVENT_SLOT);
         }
         let rt = self.tier3.lock().take();
+        let tier3_slots = rt.as_ref().map(|rt| rt.stamp_slots());
         if let Some(rt) = rt {
             if was_healthy {
                 rt.shutdown(&self.crashed);
@@ -15134,6 +15148,8 @@ impl Firmware {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
         }
         self.halted.store(true, Ordering::Release);
+        for ent in self.slots.lock().iter().flatten() { ent.slot.settle_aborted(); }
+        for slot in tier3_slots.iter().flatten() { slot.settle_aborted(); }
         /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
          * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
         if !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)

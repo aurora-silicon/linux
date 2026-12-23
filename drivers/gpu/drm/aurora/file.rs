@@ -26,6 +26,7 @@ use crate::fence::{
 };
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
+use crate::hold;
 use crate::queue::Queue;
 use crate::vm::Vm;
 
@@ -771,6 +772,7 @@ impl AuroraFile {
             vm_claim,
             &reg.ledger,
             &inner.mem,
+            &reg.fw.held_reaper,
             vm_id,
             args.kernel_start,
             args.kernel_end,
@@ -1017,24 +1019,31 @@ impl AuroraFile {
 
         let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
             .map(|vm| vm.uid());
-        let bo = gem::create_user_bo(
-            dev,
-            args.size as usize,
-            args.flags,
-            owner_vm_id,
-            private_uid,
-            &reg.ledger,
-            &file.inner().mem,
-        )?;
+        let mem = &file.inner().mem;
+        /* What the client gave back counts for it until its running jobs retired. */
+        let bo = hold::retry_while_waiting(|| mem.waiting(), || {
+            gem::create_user_bo(
+                dev,
+                args.size as usize,
+                args.flags,
+                owner_vm_id,
+                private_uid,
+                &reg.ledger,
+                mem,
+            )
+        })?;
         let aligned_size = bo.size() as u64;
         // The new shmem object is charged but has no pages yet. Give
         // other VMs a chance to shed backing before sampling headroom,
         // including for clients that bind in a separate ioctl.
         if private_uid.is_some() {
             reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
-            if !reg.ledger.fits(aligned_size, crate::shim::available_bytes) {
-                return Err(ENOMEM);
-            }
+            /* What was just purged may still wait for jobs, of any client. Rather than fail,
+             * give them a moment. */
+            hold::retry_while_waiting(|| reg.ledger.waiting(), || {
+                let fits = reg.ledger.fits(aligned_size, crate::shim::available_bytes);
+                fits.then_some(()).ok_or(ENOMEM)
+            })?;
         } else if bind_on_create {
             // Fixed charges already contribute to device_used().
             reg.idle.reclaim(reg, vm_opt.as_ref(), 0);

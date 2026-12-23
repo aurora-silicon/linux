@@ -1896,6 +1896,10 @@ impl Tier3Runtime {
         self.render_slot.clone()
     }
 
+    pub(crate) fn stamp_slots(&self) -> [Arc<StampSlot>; COMP_QUEUES + 1] {
+        core::array::from_fn(|i| self.comp_slots.get(i).unwrap_or(&self.render_slot).clone())
+    }
+
     pub(crate) fn compute_user_stamp_cpu(&self, qi: usize) -> usize {
         self.comp_user_stamp_cpu[qi]
     }
@@ -3331,7 +3335,8 @@ impl Tier3Runtime {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
-        let mut prep = self.comp_slots[qi].prepare_with_flags(true, GFP_KERNEL)?;
+        let mut prep =
+            self.comp_slots[qi].prepare_with_flags(true, Some(vm.jobs()), GFP_KERNEL)?;
         self.drain_retired_ts();
 
         let vm_asid = vm.asid();
@@ -4074,7 +4079,8 @@ impl Tier3Runtime {
         let scratch_epoch =
             vm.ensure_tier3_render_scratch(multi_cluster, &self.render_recovery_epoch)?;
 
-        let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
+        let mut prep =
+            self.render_slot.prepare_with_flags(false, Some(vm.jobs()), GFP_KERNEL)?;
         self.drain_retired_ts();
 
         let mut s = self.submit.lock();
@@ -5010,6 +5016,10 @@ impl Tier3Runtime {
         }
         if answered_any {
             self.abort_in_flight(EIO);
+            /* The restart took every earlier command off the GPU. */
+            for slot in self.stamp_slots() {
+                slot.settle_aborted();
+            }
         }
     }
 

@@ -29,6 +29,7 @@ use crate::fw::{
     CL_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
+use crate::hold::{self, Held, HeldNode, HeldReaper, VmJobs};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
@@ -928,6 +929,11 @@ pub(crate) struct VmMapping {
 }
 
 impl VmMapping {
+    /// The bytes of its object that `size` bytes of the mapping use.
+    fn backing(&self, size: u64) -> u64 {
+        if self.single_page { size.min(PAGE_SIZE as u64) } else { size }
+    }
+
     fn tail_from(&self, start: u64, end: u64, at: u64) -> Self {
         Self {
             size: end - at,
@@ -1083,6 +1089,16 @@ impl Mappings {
             }
         });
         (n, any_cached)
+    }
+
+    fn overlapping_bytes(&mut self, va: u64, size: u64) -> u64 {
+        let end = va.saturating_add(size);
+        let mut n = 0u64;
+        self.for_each_overlapping(va, size, |start, m| {
+            let part = start.saturating_add(m.size).min(end) - start.max(va);
+            n = n.saturating_add(m.backing(part));
+        });
+        n
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -1517,6 +1533,8 @@ struct VmInner {
     mappings: Mappings,
     binding: AsidBinding,
     binding_claim: Option<QuotaClaim>,
+    /// Holds the last mappings: allocated with the VM, because its end cannot fail.
+    last_node: Option<KBox<HeldNode>>,
 }
 
 #[derive(Debug)]
@@ -1771,6 +1789,9 @@ pub(crate) struct Vm {
     residency: Residency,
     last_submit: AtomicU64,
     ledger: Arc<gem::Ledger>,
+    file_mem: Arc<gem::FileMem>,
+    /// The jobs that may be on the GPU, and what is kept for them.
+    jobs: Arc<VmJobs>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
@@ -1830,7 +1851,8 @@ impl Vm {
         ddev: &AuroraDrmDevice, raw_dev: *mut bindings::device,
         owner_file: *mut bindings::drm_file, spec: &'static ChipSpec, uat: Arc<Uat>,
         quota: Arc<FileQuota>, vm_claim: QuotaClaim, ledger: &Arc<gem::Ledger>,
-        file_mem: &Arc<gem::FileMem>, id: u32, req_kstart: u64, req_kend: u64,
+        file_mem: &Arc<gem::FileMem>, reaper: &Arc<HeldReaper>, id: u32, req_kstart: u64,
+        req_kend: u64,
     ) -> Result<Arc<Self>> {
         let mask = (PAGE_SIZE as u64) - 1;
         let (kstart, kend) = if req_kstart == 0 && req_kend == 0 {
@@ -1859,6 +1881,9 @@ impl Vm {
         /* Scratch page + root L1 page table; `status_bo` carries its own reservation. */
         let reservation =
             gem::MemReservation::user_pinned(ledger, (2 * PAGE_SIZE) as u64, file_mem)?;
+
+        let jobs = VmJobs::new(reaper)?;
+        let last_node = HeldNode::new(file_mem, ledger, GFP_KERNEL)?;
 
         let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true, ledger, file_mem)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
@@ -1914,6 +1939,8 @@ impl Vm {
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
                 ledger: ledger.clone(),
+                file_mem: file_mem.clone(),
+                jobs,
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
@@ -1950,6 +1977,7 @@ impl Vm {
                     mappings: Mappings::new(),
                     binding: AsidBinding::new(),
                     binding_claim: None,
+                    last_node: Some(last_node),
                 }),
             }),
             GFP_KERNEL,
@@ -1979,6 +2007,11 @@ impl Vm {
 
     pub(crate) fn window_free(&self) -> u64 {
         self.target_window.lock().largest_free()
+    }
+
+    #[inline]
+    pub(crate) fn jobs(&self) -> &Arc<VmJobs> {
+        &self.jobs
     }
 
     /// Unique monotonic identifier of this VM (never wraps).
@@ -2065,6 +2098,10 @@ impl Vm {
     /// Discard the backing of private BOs userspace advised DONTNEED in this VM,
     /// even while the VM is active. Userspace guarantees no pending or future GPU
     /// references to a DONTNEED object until WILLNEED reports it retained.
+    ///
+    /// The kernel does not rely on that: the pages of an object with a GPU-cached
+    /// mapping stay until the jobs running now have retired. The result includes
+    /// them, so that the caller does not evict other memory in their place.
     pub(crate) fn purge_advised_pages(&self, target: u64) -> u64 {
         if target == 0
             || self.is_faulted()
@@ -2077,6 +2114,7 @@ impl Vm {
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let asid = binding.asid();
         let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let mut bo_freed = 0u64;
         let mut skipped: [*const AuroraBo; 8] = [core::ptr::null(); 8];
         let mut skipped_len = 0usize;
@@ -2100,27 +2138,44 @@ impl Vm {
             else {
                 break;
             };
+            let of_bo = |m: &VmMapping| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo));
+            /* Allocated before the mappings change. Without memory for it, or with too much of
+             * the client's memory waiting already, the object stays as it is. */
+            let waiting = self.file_mem.waiting();
+            /* What waits already may be a cached mapping of this object. */
+            let node = if waiting != 0
+                || mappings.tree.values().any(|m| of_bo(m) && m.prot & cached != 0)
+            {
+                if waiting > hold::HOLD_LIMIT {
+                    break;
+                }
+                let Ok(node) = HeldNode::new(&self.file_mem, &self.ledger, GFP_NOWAIT) else {
+                    break;
+                };
+                Some(HeldNode::fill(node, Held::Purge(bo.clone()), bo.resident_bytes()))
+            } else {
+                None
+            };
             // SAFETY: `self.inner` excludes bind/restore on this private VM;
             // `gem::purge_advised` holds `dma_resv_trylock` across both GPU PTE
             // displacement and `purge_locked()`.
             let res = unsafe {
-                gem::purge_advised(&bo, || {
-                    mappings.displace(
-                        pt,
-                        self.scratch_page_dma,
-                        |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
-                        || {
+                gem::purge_advised(
+                    &bo,
+                    || {
+                        mappings.displace(pt, self.scratch_page_dma, of_bo, || {
                             if asid != 0 {
                                 self.tlbi_bound(asid);
                             } else {
                                 shim::dsb_sy();
                             }
-                        },
-                    );
-                })
+                        });
+                    },
+                    || node.is_some_and(|node| self.jobs.hold_if_running(node)),
+                )
             };
             match res {
-                Ok(n) => {
+                Ok(n) | Err(gem::PurgeOutcome::Held(n)) => {
                     bo_freed = bo_freed.saturating_add(n);
                 }
                 Err(gem::PurgeOutcome::Busy) => {
@@ -2161,6 +2216,8 @@ impl Vm {
                 },
             ))
             && !self.is_faulted()
+            /* An aborted job counts as drained, but may still be on the GPU. */
+            && !self.jobs.running()
             && !self.user_released.load(Ordering::Acquire)
             && !self.quarantined.load(Ordering::Acquire)
     }
@@ -2618,7 +2675,31 @@ impl Vm {
         };
         if !evicted.is_empty() {
             self.tlbi_bound(asid);
-            drop(evicted);
+            self.release_mappings(evicted);
+        }
+    }
+
+    /// Drops the last mappings of the VM, which the GPU can no longer reach. If one was GPU-cached,
+    /// their objects stay until the running jobs are off the GPU, which may be after the VM.
+    fn release_mappings(&self, mappings: RBTree<u64, VmMapping>) {
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        if !mappings.values().any(|m| m.prot & cached != 0) {
+            return;
+        }
+        let node = self.inner.lock().last_node.take();
+        let node = node.map_or_else(
+            || HeldNode::new(&self.file_mem, &self.ledger, GFP_KERNEL),
+            Ok,
+        );
+        match node {
+            Ok(node) => {
+                let bytes = mappings.values().fold(0, |n: u64, m| n + m.backing(m.size));
+                self.jobs.hold(HeldNode::fill(node, Held::Mappings(mappings), bytes));
+            }
+            Err(_) => {
+                kernel::pr_warn_once!("drm_aurora: no memory to hold mappings, leaking them\n");
+                core::mem::forget(mappings);
+            }
         }
     }
 
@@ -2784,11 +2865,12 @@ impl Vm {
         stage(2, total_pages.saturating_mul(PAGE_SIZE as u64), None);
 
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
+        let mut node = None;
         let (res, mut freed_l3) = {
             let mut g = self.inner.lock();
             stage(3, 0, None);
             g.pt.trace_clean = trace;
-            let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
+            let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &mut node, &stage);
             g.pt.trace_clean = false;
             g.mappings.trim();
             let reclaimed_l2 = reclaim_bind_batch_pt(&mut g.pt, ops, res.is_err());
@@ -2801,7 +2883,13 @@ impl Vm {
         };
         self.free_reclaimed_l3(&mut freed_l3);
         self.evict_ts_vmaps(&dropped);
-        drop(dropped);
+        match node {
+            Some((node, bytes)) if !dropped.is_empty() => {
+                self.jobs.hold(HeldNode::fill(node, Held::Objects(dropped), bytes));
+                hold::wait_below_limit(&self.file_mem);
+            }
+            _ => drop(dropped),
+        }
         stage(8, 0, Some(&res));
         res
     }
@@ -2809,7 +2897,7 @@ impl Vm {
     fn apply_batch(
         &self, g: &mut VmInner, ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
         pages: &[Option<gem::BoPages<'_>>], dropped: &mut KVVec<ARef<AuroraBo>>,
-        stage: &dyn Fn(u8, u64, Option<&Result>),
+        node: &mut Option<(KBox<HeldNode>, u64)>, stage: &dyn Fn(u8, u64, Option<&Result>),
     ) -> Result {
         self.check_user_reachable()?;
         let mut maps = 0usize;
@@ -2828,6 +2916,14 @@ impl Vm {
         let inserts = ops.len().saturating_add(maps);
         let later = if ops.len() > 1 { inserts } else { 0 };
         dropped.reserve(removable.saturating_add(later), GFP_KERNEL)?;
+        let cached_bit = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        /* An operation can also remove what an earlier one of the batch mapped. */
+        if any_cached || (later != 0 && ops.iter().any(|(op, _)| op.prot & cached_bit != 0)) {
+            let bytes = ops.iter().fold(0u64, |n, (op, _)| {
+                n.saturating_add(g.mappings.overlapping_bytes(op.va, op.size))
+            });
+            *node = Some((HeldNode::new(&self.file_mem, &self.ledger, GFP_KERNEL)?, bytes));
+        }
         g.mappings.reserve(inserts, GFP_KERNEL_ACCOUNT)?;
 
         let zero_pte = encode_user_pte(
@@ -2860,7 +2956,6 @@ impl Vm {
         stage(4, 0, None);
         g.pt.clean_ticks = 0;
 
-        let cached_bit = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let asid = g.binding.asid();
         if any_cached {
             let mut dg_lo = u64::MAX;
@@ -5457,6 +5552,8 @@ impl PinnedDrop for Vm {
             self.uat.note_vm_dropped();
             return;
         }
+        let mappings = self.inner.lock().mappings.take_all();
+        self.release_mappings(mappings);
         shim::dma_free(self.raw_dev, PAGE_SIZE, self.scratch_page_cpu, self.scratch_page_dma);
         // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
         unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
