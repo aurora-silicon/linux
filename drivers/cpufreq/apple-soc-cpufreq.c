@@ -2836,10 +2836,11 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 }
 
 /*
- * T8132 thermal consumers own QoS requests and a cooling device for the whole
- * policy lifetime. Last-CPU offline must therefore retain the frequency table,
- * MMIO and thermal ownership until the policy itself is removed. Other SoCs
- * retain their existing init/exit lifecycle, including fast-die timer teardown.
+ * Where a cluster needs a thermal owner, the thermal consumer owns QoS requests
+ * and a cooling device for the whole policy lifetime, and takes ownership only
+ * once. Last-CPU offline must therefore retain the frequency table, MMIO and
+ * thermal ownership until the policy itself is removed. Other SoCs retain their
+ * existing init/exit lifecycle, including fast-die timer teardown.
  */
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
@@ -2898,6 +2899,23 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.resume		= apple_soc_cpufreq_resume,
 };
 
+static bool __init apple_soc_cpufreq_needs_thermal_owner(void)
+{
+	const struct apple_soc_cpufreq_info *info;
+	const struct of_device_id *match;
+	struct device_node *np;
+
+	for_each_matching_node_and_match(np, apple_soc_cpufreq_of_match, &match) {
+		info = match->data;
+		if (info->needs_thermal_owner) {
+			of_node_put(np);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static int __init apple_soc_cpufreq_module_init(void)
 {
 	struct device_node *np;
@@ -2921,7 +2939,7 @@ static int __init apple_soc_cpufreq_module_init(void)
 		apple_soc_cpufreq_driver.set_boost = NULL;
 	}
 
-	if (of_machine_is_compatible("apple,t8132")) {
+	if (apple_soc_cpufreq_needs_thermal_owner()) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
 		apple_soc_cpufreq_driver.offline = apple_soc_cpufreq_offline;
 	}

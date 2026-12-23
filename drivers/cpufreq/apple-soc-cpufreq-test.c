@@ -3617,6 +3617,79 @@ out:
 	cpufreq_cpu_put(policy);
 }
 
+/*
+ * What the cpufreq core does when the last CPU of @policy goes offline: the
+ * policy stays and has no CPU. @cpus keeps them for cft_live_online().
+ */
+static void cft_live_offline(struct cpufreq_policy *policy, struct cpumask *cpus)
+{
+	guard(cpufreq_policy_write)(policy);
+	cpufreq_stop_governor(policy);
+	cpumask_copy(cpus, policy->cpus);
+	cpumask_clear(policy->cpus);
+	apple_soc_cpufreq_offline(policy);
+}
+
+static void cft_live_online(struct cpufreq_policy *policy, const struct cpumask *cpus)
+{
+	guard(cpufreq_policy_write)(policy);
+	cpumask_copy(policy->cpus, cpus);
+	apple_soc_cpufreq_online(policy);
+	cpufreq_start_governor(policy);
+	refresh_frequency_limits(policy);
+}
+
+/*
+ * The ownership of a T8152 cluster outlasts a time with all its CPUs offline.
+ * If the thermal driver gives it back in that time, the cluster is held back
+ * when it comes online.
+ */
+static void cft_test_thermal_owner_offline(struct kunit *test)
+{
+	const struct apple_soc_cpufreq_info *info = cft_match("apple,t8152-cluster-cpufreq");
+	unsigned int cpu = cpumask_first(cpu_online_mask);
+	struct apple_cpu_priv *priv = cft_live_priv;
+	struct cpufreq_policy *policy;
+	struct cpumask cpus;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_ASSERT_TRUE(test, info->needs_thermal_owner);
+	policy = cpufreq_cpu_get(cpu);
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	priv->info = info;
+
+	/* As apple_soc_cpufreq_init() holds it back. */
+	mutex_lock(&apple_soc_thermal_owner_lock);
+	ret = freq_qos_add_request(&policy->constraints, &priv->unmanaged_cap,
+				   FREQ_QOS_MAX, apple_soc_cpufreq_owner_cap(policy));
+	mutex_unlock(&apple_soc_thermal_owner_lock);
+	KUNIT_EXPECT_GE(test, ret, 0);
+	if (ret < 0)
+		goto out;
+
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_set_thermal_owner(policy, true), 0);
+	cft_live_offline(policy, &cpus);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_TRUE(test, priv->thermal_owned);
+	KUNIT_EXPECT_EQ(test, policy->max, 3000000U);
+
+	/* macsmc-hwmon looks the policy up by CPU: only the second way finds it. */
+	cft_live_offline(policy, &cpus);
+	KUNIT_EXPECT_NULL(test, cpufreq_cpu_get_raw(cpu));
+	KUNIT_EXPECT_PTR_EQ(test, cpufreq_cpu_policy(cpu), policy);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_set_thermal_owner(policy, false), 0);
+	cft_live_online(policy, &cpus);
+	KUNIT_EXPECT_FALSE(test, priv->thermal_owned);
+	KUNIT_EXPECT_EQ(test, policy->max, 600000U);
+
+	freq_qos_remove_request(&priv->unmanaged_cap);
+	flush_work(&policy->update);
+out:
+	priv->thermal_owned = false;
+	cpufreq_cpu_put(policy);
+}
+
 struct cft_cap_lift_ctx {
 	struct cpufreq_policy *policy;
 	struct apple_cpu_priv *priv;
@@ -4900,6 +4973,7 @@ static struct kunit_case apple_soc_cpufreq_policy_test_cases[] = {
 	KUNIT_CASE_PARAM(cft_test_get, cft_get_gen_params),
 	KUNIT_CASE(cft_test_get_parked),
 	KUNIT_CASE(cft_test_thermal_owner),
+	KUNIT_CASE(cft_test_thermal_owner_offline),
 	KUNIT_CASE(cft_test_verify_policy_ceiling_drop),
 	KUNIT_CASE(cft_test_verify_policy_cap_lift),
 	KUNIT_CASE(cft_test_fast_switch_reconcile_race),
