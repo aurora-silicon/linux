@@ -82,6 +82,7 @@ static struct {
 	int cached_error;
 	/* Gated-sensor hold state, CPU idle tracker, and zone-notify state. */
 	struct apple_pmp_gated_hold hold;
+	u64 first_by_ns; /* see apple_pmp_first_pending() */
 	struct apple_pmp_idle_tracker idle;
 	struct apple_pmp_zone_notify zone_notify;
 	bool fault_disabled;
@@ -498,7 +499,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed, die_idle;
+	bool was_confirmed, die_idle, first_pending;
 	unsigned int old_level, level, i;
 	int old_reason, channel = -1, raw_ret, ret, guard_ret;
 	u64 dark_ns;
@@ -508,6 +509,8 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
 	raw_ret = apple_pmp_sample_all(&snapshot, &value);
+	first_pending = apple_pmp_first_pending(&pmp_thermal.first_by_ns, raw_ret,
+						snapshot.finished_ns);
 	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
 				      pmp_thermal.rail_mw[2]);
 	dark_ns = pmp_thermal.hold.dark_ns;
@@ -578,8 +581,9 @@ static int apple_pmp_sample(bool cpus_idle)
 	pmp_thermal.cached_mc = value;
 	pmp_thermal.cached_error = ret ?: guard_ret;
 	if (ret) {
-		pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
-				    ret);
+		if (!first_pending)
+			pr_warn_ratelimited("apple-pmp-thermal: sensor error %d; CPU minimum caps retained\n",
+					    ret);
 		return ret;
 	}
 	ret = guard_ret;
@@ -599,7 +603,9 @@ static int apple_pmp_sample(bool cpus_idle)
 static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
 {
 	guard(mutex)(&pmp_thermal.lock);
+	/* No sample or no reading yet, or a stale one: the core asks again in 250 ms. */
 	if (!pmp_thermal.cooling.last_ns ||
+	    pmp_thermal.cooling.last_ns < pmp_thermal.first_by_ns ||
 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
 		return -EAGAIN;
 	if (pmp_thermal.cached_error) {
@@ -1251,6 +1257,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	pmp_thermal.cached_error = -EAGAIN;
 	pmp_thermal.power_error = -EAGAIN;
 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
+	pmp_thermal.first_by_ns = 0;
 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
