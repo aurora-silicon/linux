@@ -5039,14 +5039,7 @@ impl SksmRenderGraph {
                 return Err(e);
             }
         };
-        let blocks_off = self.pb_layout.blocks_off();
-        let control_off = self.pb_layout.control_off();
-        self.pb_graph.clean_range(0, 0xc0);
-        self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-        self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-        shim::dsb_sy();
-        self.pb_graph.clean_range(control_off, 0x80);
-        shim::dsb_sy();
+        self.clean_reset_heap();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         if let Some(pool) = lay.pool() {
             let mut submitted = [0u8; 8];
@@ -5376,6 +5369,16 @@ impl SksmRenderGraph {
         zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&bulk.target_rec);
         Ok(())
+    }
+    /// Writes back everything `encode_sksm_pb_shrink` resets, the control words last.
+    fn clean_reset_heap(&self) {
+        let layout = self.pb_layout;
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(layout.blocks_off(), layout.slots * 8);
+        self.pb_graph.clean_range(layout.pages_off, layout.page_bytes);
+        shim::dsb_sy();
+        self.pb_graph.clean_range(layout.control_off(), 0x80);
+        shim::dsb_sy();
     }
     fn scrub_retained(&mut self) {
         if self.is_m5 {
@@ -5962,14 +5965,7 @@ impl SksmRenderGraph {
                 &mut growth.grown,
                 || self.fw.next_pb_token(),
             )?;
-            let blocks_off = self.pb_layout.blocks_off();
-            let control_off = self.pb_layout.control_off();
-            self.pb_graph.clean_range(0, 0xc0);
-            self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-            shim::dsb_sy();
-            self.pb_graph.clean_range(control_off, 0x80);
-            shim::dsb_sy();
+            self.clean_reset_heap();
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             (freed_blocks, freed_exts)
         };
