@@ -294,18 +294,6 @@ impl FwTimes {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    fn finished(self, t: &[u64; 4]) -> bool {
-        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
-        match self {
-            Self::None | Self::M5Compute(_) => false,
-            Self::G17pCompute(_) | Self::ClassicCompute(_) | Self::Tier3Compute(_) => {
-                stage_ok(t[0], t[1])
-            }
-            _ => stage_ok(t[2], t[3]),
-        }
-    }
-
     fn words(self) -> Option<[u64; 4]> {
         let read_pair = |p: *const u8| -> [u64; 2] {
             let mut out = [0u64; 2];
@@ -1891,27 +1879,6 @@ impl StampSlot {
 
     pub(crate) fn sustained(&self) -> bool {
         self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
-    }
-
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn front_finished(&self, hw_stamp: u64) -> bool {
-        let g = self.inner.lock();
-        if g.head == g.tail {
-            return false;
-        }
-        let e = &g.ring[g.tail & STAMP_RING_MASK];
-        if e.failed.is_some() || (e.unstarted_at_restart && !e.released && !g.worker.is_null()) {
-            return false;
-        }
-        match e.fw_times {
-            FwTimes::M5Compute(_) => {
-                let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                delta != 0
-                    && delta < 0x0080_0000
-                    && g.retired_stamp.wrapping_add(u64::from(delta)) >= e.stamp_value
-            }
-            t => t.words().is_some_and(|w| t.finished(&w)),
-        }
     }
 
     pub(crate) fn oldest_pending(&self) -> Option<Fence> {

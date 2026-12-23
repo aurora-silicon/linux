@@ -3609,7 +3609,7 @@ mod tests {
         let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
         eqs!(slot.mark_g17p_restart(false) => (0, 2)); checks!(slot.kept_since().is_some());
         eqs!(slot.retire_hardirq(s2, 1) => 0);
-        checks!(!sig(&f1) && !sig(&f2), !slot.front_finished(s2));
+        checks!(!sig(&f1) && !sig(&f2));
         eqs!(g17p_decide(&slot, &mut members) => D::Replay);
         slot.take_set(&mut parked);
         let p1 = ok!(parked.first());
@@ -6081,22 +6081,6 @@ mod tests {
         checks!(!slot.sustained()); eqs!(slot.retire_hardirq(st[0], 1) => 1);
         checks!(!slot.sustained()); eqs!(slot.retire_hardirq(st[1], 1) => 1);
         checks!(slot.sustained());
-    }
-    #[test]
-    fn test_compute_front_finished() {
-        let slot = stamp_slot!(40);
-        let push = |k, t| { let s = ok!(c4_slot_push(&slot, true, t)).1; slot.set_kick(s, k); s };
-        let m5 = fence::FwTimes::M5Compute([0; 2]);
-        let (s1, s2) = (push(0x101, m5), push(0x102, m5));
-        checks!(!slot.front_finished(0)); slot.note_compute_record(0x101, 5, 9);
-        checks!(!slot.front_finished(0), slot.front_finished(s1));
-        eqs!(slot.retire_hardirq(s1, 1) => 1);
-        checks!(!slot.front_finished(s1), slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s2, 1) => 1);
-        let s3 = push(0x103, fence::FwTimes::G17pCompute([0; 2]));
-        checks!(!slot.front_finished(s2)); slot.note_compute_record(0x103, 30, 40);
-        checks!(slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s3, 1) => 1); checks!(!slot.front_finished(s3));
     }
     #[test]
     fn test_active_slot_mask() {
