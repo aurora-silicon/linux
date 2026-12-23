@@ -1065,14 +1065,17 @@ impl AutoPmState {
         }
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self.mode, AutoPmMode::Enabled)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_unsupported(self) -> bool {
         matches!(self.mode, AutoPmMode::Unsupported)
     }
 
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) const fn is_uncertain(self) -> bool {
         matches!(self.mode, AutoPmMode::Uncertain)
     }

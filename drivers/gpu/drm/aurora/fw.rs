@@ -33,6 +33,7 @@ use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
+use crate::target::tvb::HeapHistory;
 use crate::target::{
     target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
@@ -1004,6 +1005,7 @@ pub(crate) struct TvbGrowQueue {
     head: usize,
     tail: usize,
     blocked: bool,
+    history: tvb::HeapHistory,
 }
 
 impl TvbGrowQueue {
@@ -1011,7 +1013,7 @@ impl TvbGrowQueue {
     pub(crate) fn new() -> Self {
         Self {
             owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS], ring: [TvbGrowReq::default(); 32],
-            blocked: false, head: 0, tail: 0,
+            blocked: false, head: 0, tail: 0, history: tvb::HeapHistory::new(),
         }
     }
 
@@ -5894,7 +5896,7 @@ pub(crate) fn clear_classic_producer_vm(
 
 impl Firmware {
     #[inline(always)]
-    fn dev(&self) -> Option<&kernel::device::Device> {
+    pub(crate) fn dev(&self) -> Option<&kernel::device::Device> {
         (!self.raw_dev.is_null()).then(|| {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             unsafe { kernel::device::Device::from_raw(self.raw_dev) }
@@ -6146,6 +6148,10 @@ impl Firmware {
                 blocked: false,
                 head: 0,
                 tail: 0,
+                history <- init!(HeapHistory {
+                    events <- pin_init::init_array_from_fn(|_| tvb::HeapEvent::default()),
+                    next: 0,
+                }),
             }),
             GFP_KERNEL,
         )?;
@@ -10823,6 +10829,18 @@ impl Firmware {
         (self.sgx_2104.load(Ordering::Relaxed), self.sgx_210c.load(Ordering::Relaxed))
     }
 
+    /// The page count in the parameter buffer descriptor of `pb_slot`.
+    pub(crate) fn sksm_pb_desc_pages(&self, pb_slot: u32) -> u32 {
+        let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
+        let off = (pb_slot as usize) * 0x10;
+        if pb_cpu.is_null() || off + 0x10 > PAGE_SIZE { return 0; }
+        // SAFETY: `off + 0x10 <= PAGE_SIZE` inside `pb_desc`.
+        unsafe {
+            shim::flush_inval_range(pb_cpu.add(off & !63), 64);
+            rd_u32(pb_cpu.add(off + 4)) & 0x003f_ffff
+        }
+    }
+
     pub(crate) fn sksm_install_pb_desc(&self, pb_slot: u32, page_list_client: u64, pages: u32) {
         let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
         let off = (pb_slot as usize) * 0x10;
@@ -11232,6 +11250,56 @@ impl Firmware {
 
     fn tvb_bound(&self, req: TvbGrowReq) -> bool { self.sksm_tvb_queue.lock().owner(req).is_some() }
 
+    /// Notes a change of the tiler heap in PB slot `slot` that began at `since` (`timer_ns`).
+    pub(crate) fn note_heap(&self, slot: u32, since: u64, mut event: tvb::HeapEvent) {
+        let Some(pair) = tvb::pair(slot) else { return; };
+        event.pair = pair as u8;
+        event.at_ns = shim::timer_ns();
+        event.took_us = (event.at_ns.saturating_sub(since) / 1000).min(u64::from(u32::MAX)) as u32;
+        self.sksm_tvb_queue.lock().history.push(event);
+    }
+
+    /// Prints the tiler heaps of the VM in `asid` and their last changes, after a GPU page fault
+    /// in the address range of the heaps. Recovery waits for these lines, which are slow on a
+    /// serial console, so only the first heaps are printed.
+    fn report_heaps(&self, dev: &kernel::device::Device, asid: u32) {
+        const PRINTED: usize = 4;
+        let mut found = 0;
+        for pair in 0..SKSM_RENDER_GRAPH_SLOTS {
+            // Only the heap, not the VM: this must not drop the last reference to a VM.
+            let heap = self.sksm_tvb_queue.lock().owners[pair].as_ref()
+                .filter(|o| o.asid == asid)
+                .map(|o| (o.pb.clone(), o.pb_layout, o.growth.clone()));
+            let Some((pb, layout, growth)) = heap else { continue; };
+            found += 1;
+            if found > PRINTED { continue; }
+            let words = tvb::HeapWords::read(&pb, layout);
+            let tables = tvb::HeapTables::read(&pb, layout, &words);
+            // The worker that replies to growth requests may hold this lock.
+            let grown = growth.try_lock().map(|g| g.grown);
+            dev_warn!(dev,
+                "tiler heap {} of asid {}: grown {:?}, {:?}\n", pair, asid, grown, words,
+            );
+            dev_warn!(dev,
+                "tiler heap {}: block table from read-2 {:x?}, from total-4 {:x?}; last page block {:x?}\n",
+                pair, tables.at_read, tables.at_total, tables.last_pages,
+            );
+            let mut events = [tvb::HeapEvent::default(); 12];
+            let n = self.sksm_tvb_queue.lock().history.last(pair, &mut events);
+            let now = shim::timer_ns();
+            for e in &events[..n] {
+                dev_warn!(dev,
+                    "tiler heap {}: {} ms ago {:?} from {} blocks, {} slots written, granted {}, {} us, {:?}\n",
+                    pair, now.saturating_sub(e.at_ns) / 1_000_000, e.kind, e.blocks, e.added,
+                    e.granted, e.took_us, e.words,
+                );
+            }
+        }
+        if found > PRINTED {
+            dev_warn!(dev, "{} more tiler heaps of asid {} not shown\n", found - PRINTED, asid);
+        }
+    }
+
     fn run_sksm_tvb_grow(&self) {
         while self.is_healthy() {
             let (req, owner) = {
@@ -11246,11 +11314,13 @@ impl Firmware {
     }
 
     fn reply_tvb(&self, req: TvbGrowReq, owner: Option<&tvb::Owner>) {
+        let since = shim::timer_ns();
         let target = self.wedge_target.lock().clone();
         let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
         let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
             o.prepare(dev, || self.tvb_current(req) && self.tvb_bound(req)).ok()
         });
+        let (blocks, slots) = prepared.as_ref().map_or((0, 0), |p| p.step());
         // Lock order: growth -> nonblocking gate -> DevCtl TX -> registry (leaf).
         let mut polls = 0;
         loop {
@@ -11263,16 +11333,27 @@ impl Firmware {
             };
             if !self.tvb_current(req) { return; }
             let mut posted = false;
+            let mut granted = false;
             let result = self.sksm_devctl_try_post(true, |r| {
                 if !self.tvb_current(req) { return Err(ECANCELED); }
                 let grew = self.tvb_bound(req) && prepared.as_mut().zip(growth.as_deref_mut())
                         .is_some_and(|(plan, state)| plan.commit(state));
                 req.reply(r, grew);
+                granted = grew;
                 posted = true;
                 Ok(())
             });
             drop(growth);
             drop(gate);
+            if posted {
+                self.note_heap(req.buffer_slot, since, tvb::HeapEvent {
+                    kind: tvb::HeapEventKind::FirmwareGrow,
+                    blocks: blocks as u16, added: slots as u16, granted,
+                    words: owner.map_or_else(Default::default,
+                        |o| tvb::HeapWords::read(&o.pb, o.pb_layout)),
+                    ..Default::default()
+                });
+            }
             match result {
                 Ok(_) => return,
                 Err(_) if !self.tvb_current(req) => return,
@@ -12190,6 +12271,11 @@ impl Firmware {
                             "M5 recovery record gen={} reason={} slots_walked={} slot_word={:#x} detail={:#x} slot_mask={:#x}\n",
                             fw_gen, rc, r0, r8, r10, r18,
                         );
+                    }
+                    let heaps = crate::cmd::COMPACT_USER_BASE
+                        ..target_arena_end(is_m5, self.spec.is_g17p_silicon());
+                    if finfo & 1 != 0 && heaps.contains(&fault_va) {
+                        self.report_heaps(dev, fault_asid);
                     }
                 }
                 let verdict = (!is_classic && !is_m5).then(|| {
