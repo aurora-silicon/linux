@@ -227,7 +227,7 @@
 	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
 				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
 				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
-	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+	apple,dark-wake-reasons = "wifibt";
 };
 
 &smc_gpio {
