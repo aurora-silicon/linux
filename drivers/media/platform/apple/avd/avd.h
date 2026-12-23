@@ -310,6 +310,8 @@ struct avd_dev {
 	const struct firmware *fw; /* separately installed open firmware */
 
 	void __iomem *code;
+	void __iomem *sram;
+	resource_size_t sram_size;
 	void __iomem *mbox;
 	void __iomem *ctrl;
 

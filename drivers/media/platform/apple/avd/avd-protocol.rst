@@ -97,8 +97,10 @@ Decode +00 bit 9                Boolean per-submission flag; left zero for
                                 clear-stream decode
 Vendor firmware packaging       Separately installed firmware image required
                                 in vendorfw before hardware testing
-DT "apple" aperture & PM        DT resource naming and retention/clock floor
-                                qualification on target silicon
+DT "apple" aperture & PM        T6040/T6041 M3 maps existing ``code``/``sram``/``mbox``
+                                windows and programs PIODMA base registers at
+                                boot; Borage still requires a DT ``apple``
+                                aperture and retention/clock floor qualification
 ==============================  ================================================
 
 Licensed implementation references: eiln/avd (MIT), avd_emu.py, and

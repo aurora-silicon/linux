@@ -125,6 +125,10 @@ const struct avd_apple_hw avd_borage_hw = {
 
 struct avd_apple {
 	void __iomem *regs;
+	void __iomem *code;
+	void __iomem *sram;
+	void __iomem *mbox;
+	u32 mbox_base;
 	const struct avd_apple_hw *hw;
 	const struct firmware *image;
 	u32 shadow[AVD_APPLE_SHADOW_SIZE];
@@ -138,7 +142,15 @@ struct avd_apple {
 static inline void __iomem *avd_apple_reg(const struct avd_apple *apple,
 					  u32 offset)
 {
-	return apple->regs + (offset - apple->hw->aperture_origin);
+	const struct avd_apple_hw *hw = apple->hw;
+
+	if (apple->regs)
+		return apple->regs + (offset - hw->aperture_origin);
+	if (offset >= hw->imem && offset - hw->imem < hw->imem_size)
+		return apple->code + (offset - hw->imem);
+	if (offset >= hw->dmem && offset - hw->dmem < hw->dmem_size)
+		return apple->sram + (offset - hw->dmem);
+	return apple->mbox + (offset - apple->mbox_base);
 }
 
 static void avd_apple_release_image(void *data)
@@ -167,6 +179,44 @@ static int avd_apple_image_present(struct avd_apple *apple)
 	return 0;
 }
 
+static int avd_apple_map_windows(struct avd_dev *avd, struct avd_apple *apple)
+{
+	const struct avd_apple_hw *hw = apple->hw;
+	struct resource *res, *code, *sram, *mbox;
+
+	res = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "apple");
+	if (res) {
+		apple->regs = devm_ioremap_resource(avd->dev, res);
+		return PTR_ERR_OR_ZERO(apple->regs);
+	}
+	if (hw->transport != AVD_APPLE_TRANSPORT_M3)
+		return -ENXIO;
+
+	code = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "code");
+	sram = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "sram");
+	mbox = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "mbox");
+	if (!avd->code || !avd->mbox || !code || !sram || !mbox ||
+	    resource_size(code) < hw->imem_size ||
+	    resource_size(sram) < hw->dmem_size ||
+	    resource_size(mbox) < 0x100)
+		return -ENXIO;
+	if (!avd->sram) {
+		avd->sram = devm_ioremap_resource(avd->dev, sram);
+		if (IS_ERR(avd->sram)) {
+			int ret = PTR_ERR(avd->sram);
+
+			avd->sram = NULL;
+			return ret;
+		}
+		avd->sram_size = resource_size(sram);
+	}
+	apple->code = avd->code;
+	apple->sram = avd->sram;
+	apple->mbox = avd->mbox;
+	apple->mbox_base = hw->mcpu_ctrl & ~0xfffU;
+	return 0;
+}
+
 static int avd_apple_probe(struct avd_dev *avd)
 {
 	const struct avd_apple_hw *hw = avd->variant->apple;
@@ -181,9 +231,9 @@ static int avd_apple_probe(struct avd_dev *avd)
 	if (!apple)
 		return -ENOMEM;
 	apple->hw = hw;
-	apple->regs = devm_platform_ioremap_resource_byname(avd->pdev, "apple");
-	if (IS_ERR(apple->regs))
-		return PTR_ERR(apple->regs);
+	ret = avd_apple_map_windows(avd, apple);
+	if (ret)
+		return ret;
 	/* Firmware bytes remain in vendorfw; this driver never embeds an image. */
 	ret = firmware_request_nowarn(&apple->image, hw->fw_name, avd->dev);
 	if (ret && ret != -ENOENT)
@@ -275,6 +325,8 @@ static int avd_apple_boot(struct avd_dev *avd)
 		dev_info(avd->dev, "Apple MCPU firmware %u.%u.%u (%08x)\n",
 			 apple->version >> 8, (apple->version >> 4) & 0xf,
 			 apple->version & 0xf, apple->version);
+	if (hw->transport == AVD_APPLE_TRANSPORT_M3)
+		avd_pm_prepare_piodma_apple(avd);
 	avd_apple_mcpu_enable(apple);
 	ret = readl_poll_timeout(avd_apple_reg(apple, hw->ready), value,
 				 value == 1, 10, 10000);
