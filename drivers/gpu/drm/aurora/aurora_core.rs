@@ -2415,8 +2415,6 @@ mod tests {
             let spec = ok!(chip::lookup_by_id(id));
             let lim = ring::RenderLimits::of(spec);
             checks!(render(takes, &lim).is_ok());
-            /* `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where the flag is taken. */
-            eqs!(lim.takes_split_empty_tiles() => takes & SPLIT != 0);
             for bit in 0..32 {
                 let f = 1u32 << bit;
                 let rexp = if takes & f != 0 { Ok(()) }
@@ -2425,6 +2423,20 @@ mod tests {
                 eqs!(render(f, &lim) => rexp,
                     compute(f, &lim) => if ctakes & f != 0 { Ok(()) } else { Err(EINVAL) });
             }
+        }
+        /* M1 to M4 refuse `SPLIT_EMPTY_TILES`; M4 Pro and Max, A18 Pro, M5 and M6 take it on every
+         * firmware. `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
+        let refuse = [
+            0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022, 0x8122, 0x6030, 0x6031,
+            0x6032, 0x6034, 0x8132,
+        ];
+        let take = [0x6040, 0x6041, 0x8140, 0x6050, 0x8142, 0x8152];
+        for spec in &chip::CHIPS {
+            let takes = take.contains(&spec.chip_id);
+            checks!(takes != refuse.contains(&spec.chip_id));
+            let lim = ring::RenderLimits::of(spec);
+            eqs!(render(SPLIT, &lim) => if takes { Ok(()) } else { Err(EINVAL) },
+                lim.takes_split_empty_tiles() => takes);
         }
     }
 
@@ -10336,59 +10348,100 @@ mod tests {
                 fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
     }
 
-    /// `SPLIT_EMPTY_TILES` makes the first segment of a split render visit empty tiles. It doesn't
-    /// change the other segments, an unsplit render or the tiler's commands.
+    /// Which parts of a render visit tiles without geometry, as the words the encoders write:
+    /// an unsplit render, and the first, middle and last segment of a split one.
+    /// `SPLIT_EMPTY_TILES` reaches the first segment always, and only that one.
+    /// `PROCESS_EMPTY_TILES` doesn't always reach it in the M5 and M6 formats.
     #[test]
     fn test_split_empty_tiles_flag() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
-        const FIRST: usize = 1;
+        const VISIT: u64 = 1 << 16;
+        const Z: u64 = 0x5a_ff00_0000;
+        /* Mesa leaves it out if a multisampled render loads a colour. */
+        const BG_BIT: u64 = 1 << 6;
         type Encode = fn(&mut [u8], &mut [u8], &cmd::SksmRenderArgs<'_>);
-        let encoders: [(bool, Encode); 4] = [
-            (false, |ta, fs, a| { cmd::encode_sksm_render_g17p(ta, fs, a); }),
-            (false, |ta, fs, a| { cmd::encode_sksm_render_v25g83(ta, fs, a); }),
-            (true, |ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, false); }),
-            (true, |ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, true); }),
-        ];
-        let modes = |fs: &[u8]| {
-            [(0x0a0, 0x7a8), (0x7c0, 0xec8), (0xee0, 0x15e8), (0x1600, 0x1d08)].map(|(at, count)| {
-                let regs = desc_regs_at(fs, at, count);
-                let mut tile_modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
-                let mode = tile_modes.next();
-                checks!(mode.is_some(), tile_modes.next().is_none());
-                mode.unwrap_or_default()
-            })
-        };
-        let visits = |modes: [u64; 4]| modes.map(|m| m & (1 << 16) != 0);
-        for (m5_format, encode) in encoders {
-            for (layers, samples, depth_base) in [
-                (1, 1, 0), (1, 4, 0), (3, 1, 0), (3, 4, 0), (1, 4, 0x5a_ff00_0000u64),
-            ] {
-                let run = |render_flags| {
-                    let pkt = uapi::drm_aurora_pkt_render {
-                        width_px: 256, height_px: 256, layers, samples, sample_size_bytes: 4,
-                        utile_width_px: 32, utile_height_px: 32, render_flags, depth_base,
-                        ..Default::default()
-                    };
-                    let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
-                    encode(&mut ta, &mut fs, &render_args(&pkt));
-                    (ta, modes(&fs))
-                };
-                let ((ta, plain), (ta_split, split)) = (run(0), run(SPLIT));
-                let (_, empty) = run(EMPTY);
-                let (_, both) = run(EMPTY | SPLIT);
+        const NO: [bool; 4] = [false; 4];
+        const YES: [bool; 4] = [true; 4];
+        const WITH_EMPTY: [bool; 4] = [false, false, true, true];
+        const WITH_EITHER: [bool; 4] = [false, true, true, true];
+        const WITH_SPLIT: [bool; 4] = [false, true, false, true];
 
-                checks!(ta == ta_split);
-                for i in 0..plain.len() {
-                    if i == FIRST {
-                        eqs!(split[i] => plain[i] | (1 << 16), both[i] => empty[i] | (1 << 16));
-                    } else {
-                        eqs!(split[i] => plain[i], both[i] => empty[i]);
-                    }
+        let hal200: [Encode; 2] = [
+            |ta, fs, a| { cmd::encode_sksm_render_g17p(ta, fs, a); },
+            |ta, fs, a| { cmd::encode_sksm_render_v25g83(ta, fs, a); },
+        ];
+        /* The second one is an A18 Pro with 27.2 firmware. */
+        let hal300: [Encode; 2] = [
+            |ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, false); },
+            |ta, fs, a| {
+                let a = cmd::SksmRenderArgs { g17p_regs: true, ..*a };
+                cmd::encode_sksm_render_m5_for(ta, fs, &a, false);
+            },
+        ];
+        let hal400: [Encode; 1] =
+            [|ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, true); }];
+
+        let check = |encode: Encode, layers: u16, samples: u16, depth_base: u64, bg_spec: u64,
+                     segment_mode: u64, first: [bool; 4], last: [bool; 4]| {
+            let mut plain_ta = None;
+            for (i, render_flags) in [0, SPLIT, EMPTY, EMPTY | SPLIT].into_iter().enumerate() {
+                let pkt = uapi::drm_aurora_pkt_render {
+                    width_px: 256, height_px: 256, layers, samples, sample_size_bytes: 4,
+                    utile_width_px: 32, utile_height_px: 32, render_flags, depth_base,
+                    bg: uapi::drm_aurora_usc_stage { rsrc_spec: bg_spec, ..Default::default() },
+                    ..Default::default()
+                };
+                let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+                encode(&mut ta, &mut fs, &render_args(&pkt));
+
+                let base = 0x280 | u64::from(layers > 1);
+                let visit = |on: bool| if on { VISIT } else { 0 };
+                let empty = render_flags & EMPTY != 0;
+                /* The M5 and M6 formats have more bits for an unsplit render. */
+                let unsplit_mode = if segment_mode == 0 {
+                    0
+                } else {
+                    (u64::from(!empty) << 17) | (u64::from(depth_base != 0) << 18)
+                };
+                for (at, count_at, want) in [
+                    (0x0a0, 0x7a8, base | unsplit_mode | visit(empty)),
+                    (0x7c0, 0xec8, base | segment_mode | visit(first[i])),
+                    (0xee0, 0x15e8, base | segment_mode),
+                    (0x1600, 0x1d08, base | segment_mode | visit(last[i])),
+                ] {
+                    let regs = desc_regs_at(&fs, at, count_at);
+                    let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
+                    eqs!(modes.next() => Some(want), modes.next() => None);
                 }
-                /* The M5 format visits them for every depth or stencil image already. */
-                eqs!(&visits(plain)[..3] => &[false, m5_format && depth_base != 0, false]);
+                /* The tiler's commands don't change with the new flag. */
+                match render_flags {
+                    0 => plain_ta = Some(ta),
+                    SPLIT => checks!(plain_ta.take() == Some(ta)),
+                    _ => (),
+                }
+            }
+        };
+        for layers in [1, 3] {
+            for (samples, depth_base, bg_spec, first_m5) in [
+                (1, 0, 0, WITH_EITHER),
+                (1, Z, 0, YES),
+                (4, 0, BG_BIT, WITH_EITHER),
+                (4, 0, 0, WITH_SPLIT),
+                (4, Z, 0, YES),
+            ] {
+                for encode in hal200 {
+                    check(encode, layers, samples, depth_base, bg_spec, 0, WITH_EITHER, YES);
+                }
+                for encode in hal300 {
+                    let last = if samples > 1 { WITH_EMPTY } else { NO };
+                    check(encode, layers, samples, depth_base, bg_spec, 0x20_0000, first_m5, last);
+                }
+                for encode in hal400 {
+                    let last = if samples > 1 { YES } else { WITH_EMPTY };
+                    check(encode, layers, samples, depth_base, bg_spec, 0x20_0000, first_m5, last);
+                }
             }
         }
     }
