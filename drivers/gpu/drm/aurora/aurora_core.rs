@@ -7236,6 +7236,39 @@ mod tests {
             !Q::Queue.kept(), !Q::SksmRenderGraph.kept());
     }
     #[test]
+    fn test_second_render_graphs_leave_first_ones_their_share() {
+        use file::QuotaKind::{SksmRenderGraph as First, SksmSecondGraph as Second};
+        let quota = ok!(file::FileQuota::new(ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a))));
+        let (desktop, program) = (1usize, 2usize);
+        let mut held = KVec::new();
+        let mut take = |process: usize, kind| -> bool {
+            quota.claim_as(process, None, kind)
+                .is_ok_and(|claim| held.push(claim, GFP_KERNEL).is_ok())
+        };
+        for _ in 0..2 { checks!(take(desktop, First), take(desktop, Second)); }
+        /* One program with a context per window, each with two graphs while the share allows it.
+         * The second graphs of the first windows must not cost the later ones their first. */
+        let mut seconds = 0;
+        for _ in 0..26 {
+            checks!(take(program, First)); seconds += u32::from(take(program, Second));
+        }
+        eqs!(seconds => 12);
+        /* First graphs alone still leave the others their part of the 32. */
+        checks!(!take(program, First), !take(program, Second), take(desktop, First));
+    }
+    #[test]
+    fn test_quarantined_second_graph_counts_as_first() {
+        use file::QuotaKind::{SksmRenderGraph as First, SksmSecondGraph as Second};
+        let quota = ok!(file::FileQuota::new(ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a))));
+        let claim = ok!(quota.claim(Second));
+        eqs!(quota.held(Second) => 1, quota.held(First) => 0);
+        let claim = claim.quarantined().quarantined();
+        eqs!(quota.held(Second) => 0, quota.held(First) => 1);
+        drop(claim); eqs!(quota.held(First) => 0);
+        let claim = ok!(quota.claim(First)).quarantined();
+        eqs!(quota.held(First) => 1); drop(claim); eqs!(quota.held(First) => 0);
+    }
+    #[test]
     fn test_tier3_queue_pool_and_lease() {
         use core::sync::atomic::{AtomicU32, Ordering};
         use file::QuotaKind as Q;

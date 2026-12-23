@@ -14080,7 +14080,7 @@ impl Queue {
                     && g.render_sibling_claimed
             };
             if want_rsib {
-                if let Ok(claim) = self.quota.claim(QuotaKind::SksmRenderGraph) {
+                if let Ok(claim) = self.quota.claim(QuotaKind::SksmSecondGraph) {
                     if let Ok(mut sib) = self.build_render_sibling(ddev, claim) {
                         let sized = self.presize_new_render_sibling(
                             ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
@@ -15695,7 +15695,7 @@ impl Queue {
         );
         sr.quarantine_rgen = fw.reset_generation();
         sr.pinned_vm = Some(vm.clone());
-        sr.quarantine_claim = claim.take();
+        sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
         true
     }
