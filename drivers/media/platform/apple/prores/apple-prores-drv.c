@@ -2946,12 +2946,76 @@ static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
 	apr_fill_raw(dst, fmt);
 }
 
+/*
+ * Take over what a frame header says of the colours, in the codes of ITU-T
+ * H.273. Code 2 (unspecified), and codes V4L2 has no name for, leave what the
+ * client set.
+ */
+static void apr_stream_colorimetry(struct v4l2_pix_format_mplane *pix,
+				   const struct apr_prores_info *info)
+{
+	u32 colorspace = V4L2_COLORSPACE_DEFAULT;
+
+	switch (info->primaries) {
+	case 1:
+		colorspace = V4L2_COLORSPACE_REC709;
+		break;
+	case 5:
+		colorspace = V4L2_COLORSPACE_470_SYSTEM_BG;
+		break;
+	case 6:
+		colorspace = V4L2_COLORSPACE_SMPTE170M;
+		break;
+	case 9:
+		colorspace = V4L2_COLORSPACE_BT2020;
+		break;
+	case 11:
+	case 12:
+		colorspace = V4L2_COLORSPACE_DCI_P3;
+		break;
+	}
+	if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+		/* The usual ones for it, unless the header says more. */
+		pix->colorspace = colorspace;
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	}
+
+	switch (info->transfer) {
+	case 1:
+		pix->xfer_func = V4L2_XFER_FUNC_709;
+		break;
+	case 16:
+		pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+		break;
+	}
+
+	switch (info->matrix) {
+	case 1:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+		break;
+	case 6:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		break;
+	case 9:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+		break;
+	}
+	apr_fill_colorimetry(pix);
+}
+
 #if IS_ENABLED(CONFIG_KUNIT)
-/* What a decoder makes of an OUTPUT format, and then of a CAPTURE format. */
+/*
+ * What a decoder makes of an OUTPUT format, of a frame header if there is one,
+ * and then of a CAPTURE format.
+ */
 void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   const struct apr_prores_info *info,
 			   struct v4l2_pix_format_mplane *raw)
 {
 	apr_fill_decode_coded(coded);
+	if (info)
+		apr_stream_colorimetry(coded, info);
 	if (coded->pixelformat == V4L2_PIX_FMT_PRORES_RAW)
 		apr_fill_raw_bayer(raw);
 	else
@@ -3423,10 +3487,12 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
 	ctx->dst_fmt.width = info->width;
 	ctx->dst_fmt.height = info->height;
-	if (ctx->raw_decode)
+	if (ctx->raw_decode) {
 		apr_fill_raw_bayer(&ctx->dst_fmt);
-	else
-		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+	} else {
+		apr_stream_colorimetry(&ctx->src_fmt, info);
+		apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
+	}
 }
 
 /*
