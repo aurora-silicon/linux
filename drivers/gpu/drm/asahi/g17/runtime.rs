@@ -1906,7 +1906,7 @@ pub(super) struct Backend {
     /// Preallocated deferred-work batches reused across publications, plus a
     /// preallocated overflow collector used if all spare batches are lent at once.
     /// Four slots cover concurrent direct and scheduler compute/render publishers
-    /// so `PublicationBatch::push` never allocates under publication locks;
+    /// so `PublicationEvents::push` never allocates under publication locks;
     /// the mutex is a strict leaf lock taken only on acquire, overflow, or return.
     #[pin]
     spare_batch: kernel::sync::Mutex<SparePool>,
@@ -2769,6 +2769,7 @@ impl DeferredBatch {
         Ok(batch)
     }
     /// No room at all: allocates nothing.
+    #[cfg(CONFIG_KUNIT = "y")]
     fn empty() -> Self {
         Self {
             object_pool: None,
@@ -3266,11 +3267,6 @@ impl<'a> PublicationBatch<'a> {
     }
 
     #[inline]
-    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
-        self.events.push(value)
-    }
-
-    #[inline]
     pub(super) fn finish_batch(&mut self) {
         self.events.finish_batch()
     }
@@ -3279,7 +3275,6 @@ impl<'a> PublicationBatch<'a> {
 struct ComputeHost<'a> {
     shared: &'a Arc<super::Shared>,
     init: &'a super::initdata::InitData,
-    regs: &'a crate::regs::G17Resources,
     port: &'a super::port::Port,
     outer: Option<super::port::OuterClaim<'a>>,
     m5_outer: Option<kernel::sync::MutexGuard<'a, Option<(u32, u64, u64)>>>,
@@ -3437,10 +3432,6 @@ impl InlineDoorbell {
             order: [None, None],
             error: None,
         }
-    }
-
-    pub(in crate::g17::runtime) fn is_pending(&self) -> bool {
-        self.pending[0].is_some() || self.pending[1].is_some()
     }
 
     pub(in crate::g17::runtime) fn is_pending_for(&self, engine: super::job::Engine) -> bool {
@@ -3993,7 +3984,6 @@ impl super::Firmware {
         let mut host = ComputeHost {
             shared: &self.primary.state.shared,
             init: &self.init,
-            regs: &self.bridge.regs,
             port: &self.port,
             outer,
             m5_outer,

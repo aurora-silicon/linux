@@ -1799,6 +1799,7 @@ impl RenderArena {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn set_dirty(&self, k: usize, tpc: u64, tilemap: u64) -> Result {
         let pass = self.passes.get(k).ok_or(EINVAL)?;
         if tpc > pass.tpc.size as u64 || tilemap > pass.tilemap.size as u64 {
