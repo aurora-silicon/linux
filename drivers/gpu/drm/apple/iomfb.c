@@ -3780,6 +3780,9 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	 */
 	if (dcp && READ_ONCE(dcp->crashed))
 		return false;
+	/* Gone for the desktop only, see dcp_peer_replug_run_v27(). */
+	if (dcp && READ_ONCE(dcp->peer_replug))
+		return false;
 
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
 		/*
