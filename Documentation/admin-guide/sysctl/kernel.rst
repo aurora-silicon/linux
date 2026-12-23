@@ -459,8 +459,9 @@ hung_task_warnings
 ==================
 
 The maximum number of warnings to report. During a check interval
-if a hung task is detected, this value is decreased by 1.
-When this value reaches 0, no more warnings will be reported.
+if a hung task is detected, the internal warning budget is decreased by 1.
+When this budget reaches 0, no more detailed warnings will be reported. The
+warning budget is reset to the configured limit when no hung task is found.
 This file shows up if ``CONFIG_DETECT_HUNG_TASK`` is enabled.
 
 -1: report an infinite number of warnings.
@@ -1328,23 +1329,30 @@ restrict all boosts temporarily by modifying sched_util_clamp_min. As soon as
 this restriction is lifted, the requested sched_util_clamp_min_rt_default
 will take effect.
 
+sched_util_clamp_background
+===========================
+
+Enables/disables automatic utilization capping of SCHED_IDLE tasks on
+asymmetric CPU capacity systems (default 1).
+
+When enabled on a system with asymmetric CPU capacities
+(sched_asym_cpucapacity active), the effective uclamp.min and uclamp.max of
+non-RT/DL SCHED_IDLE tasks are capped at the capacity of the smallest active
+CPU in an asymmetric scheduling domain (derived from arch_scale_cpu_capacity()
+whenever scheduling domains are rebuilt). This biases background SCHED_IDLE
+work toward efficiency cores and limits frequency scaling when it spills onto
+higher-capacity cores, taking precedence over task and cgroup clamp requests
+while preserving tighter system defaults.
+
+Setting this knob to 0 disables the cap. Symmetric systems are unaffected
+regardless of the setting. Changes take effect for each task at its next
+enqueue; a CPU-bound SCHED_IDLE task that never sleeps retains its previous
+effective clamp until it is next enqueued.
+
 seccomp
 =======
 
 See Documentation/userspace-api/seccomp_filter.rst.
-
-
-sg-big-buff
-===========
-
-This file shows the size of the generic SCSI (sg) buffer.
-You can't tune it just yet, but you could change it on
-compile time by editing ``include/scsi/sg.h`` and changing
-the value of ``SG_BIG_BUFF``.
-
-There shouldn't be any reason to change this value. If
-you can come up with one, you probably know what you
-are doing anyway :)
 
 
 shmall
@@ -1609,8 +1617,10 @@ If a value outside of this range is written to ``threads-max`` an
 timer_migration
 ===============
 
-When set to a non-zero value, attempt to migrate timers away from idle cpus to
-allow them to remain in low power states longer.
+When set to a non-zero value, attempt to migrate high-resolution timers from
+nohz isolated (nohz_full) to housekeeping CPUs.
+See Documentation/admin-guide/cpu-isolation.rst
+and Documentation/admin-guide/kernel-parameters.rst.
 
 Default is set (1).
 

@@ -6,7 +6,9 @@
 #include "xe_bo.h"
 
 #include <linux/dma-buf.h>
+#include <linux/dma-map-ops.h>
 #include <linux/nospec.h>
+#include <linux/pci.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
@@ -22,12 +24,14 @@
 
 #include <trace/events/gpu_mem.h>
 
+#include "regs/xe_bars.h"
 #include "xe_device.h"
 #include "xe_dma_buf.h"
 #include "xe_drm_client.h"
 #include "xe_ggtt.h"
 #include "xe_map.h"
 #include "xe_migrate.h"
+#include "xe_mmio_gem.h"
 #include "xe_pat.h"
 #include "xe_pm.h"
 #include "xe_preempt_fence.h"
@@ -104,13 +108,16 @@ static bool resource_is_vram(struct ttm_resource *res)
 
 bool xe_bo_is_vram(struct xe_bo *bo)
 {
-	return resource_is_vram(bo->ttm.resource) ||
-		resource_is_stolen_vram(xe_bo_device(bo), bo->ttm.resource);
+	struct ttm_resource *res = bo->ttm.resource;
+
+	return  res && (resource_is_vram(res) || resource_is_stolen_vram(xe_bo_device(bo), res));
 }
 
 bool xe_bo_is_stolen(struct xe_bo *bo)
 {
-	return bo->ttm.resource->mem_type == XE_PL_STOLEN;
+	struct ttm_resource *res = bo->ttm.resource;
+
+	return res && res->mem_type == XE_PL_STOLEN;
 }
 
 /**
@@ -158,7 +165,13 @@ bool xe_bo_is_vm_bound(struct xe_bo *bo)
 	return !list_empty(&bo->ttm.base.gpuva.list);
 }
 
-static bool xe_bo_is_user(struct xe_bo *bo)
+/**
+ * xe_bo_is_user - Check if BO is user-created
+ * @bo: The BO
+ *
+ * Returns: true if @bo was created by userspace
+ */
+bool xe_bo_is_user(struct xe_bo *bo)
 {
 	return bo->flags & XE_BO_FLAG_USER;
 }
@@ -173,16 +186,43 @@ mem_type_to_migrate(struct xe_device *xe, u32 mem_type)
 	return tile->migrate;
 }
 
+static bool xe_vram_bar_is_nonposted(struct xe_device *xe)
+{
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
+
+	return IS_DGFX(xe) &&
+	       (pci_resource_flags(pdev, LMEM_BAR) & IORESOURCE_MEM_NONPOSTED);
+}
+
+static bool xe_bo_prefer_smem(struct xe_device *xe, const struct xe_bo *bo,
+			      u32 bo_flags, enum ttm_bo_type type)
+{
+	/*
+	 * Behind a non-posted LMEM BAR, userspace VRAM mappings use
+	 * Device-nGnRnE attributes and CPU faults migrate unpinned
+	 * SYSTEM-capable BOs to XE_PL_TT. Keeping XE_PL_TT as a fallback
+	 * placement causes xe_bo_validate() on the next GPU submission to
+	 * bounce the BO right back to VRAM on every pass. Prefer XE_PL_TT
+	 * for unpinned CPU-accessible or CPU-faulted user BOs while keeping
+	 * VRAM as a fallback so explicit migrations (e.g. display scanout
+	 * pin) still succeed.
+	 */
+	return type != ttm_bo_type_kernel &&
+	       (bo_flags & XE_BO_FLAG_SYSTEM) &&
+	       ((bo_flags & XE_BO_FLAG_NEEDS_CPU_ACCESS) || bo->prefer_smem) &&
+	       !(bo_flags & XE_BO_FLAG_PINNED) &&
+	       xe_vram_bar_is_nonposted(xe);
+}
+
 static void try_add_system(struct xe_device *xe, struct xe_bo *bo,
-			   u32 bo_flags, u32 *c)
+			   u32 bo_flags, bool fallback, u32 *c)
 {
 	if (bo_flags & XE_BO_FLAG_SYSTEM) {
 		xe_assert(xe, *c < ARRAY_SIZE(bo->placements));
 
 		bo->placements[*c] = (struct ttm_place) {
 			.mem_type = XE_PL_TT,
-			.flags = (bo_flags & XE_BO_FLAG_VRAM_MASK) ?
-			TTM_PL_FLAG_FALLBACK : 0,
+			.flags = fallback ? TTM_PL_FLAG_FALLBACK : 0,
 		};
 		*c += 1;
 	}
@@ -288,10 +328,22 @@ static void try_add_stolen(struct xe_device *xe, struct xe_bo *bo,
 static int __xe_bo_placement_for_flags(struct xe_device *xe, struct xe_bo *bo,
 				       u32 bo_flags, enum ttm_bo_type type)
 {
+	bool prefer_smem = xe_bo_prefer_smem(xe, bo, bo_flags, type);
 	u32 c = 0;
 
-	try_add_vram(xe, bo, bo_flags, type, &c);
-	try_add_system(xe, bo, bo_flags, &c);
+	if (prefer_smem) {
+		u32 vram_start;
+
+		try_add_system(xe, bo, bo_flags, false, &c);
+		vram_start = c;
+		try_add_vram(xe, bo, bo_flags, type, &c);
+		for (; vram_start < c; vram_start++)
+			bo->placements[vram_start].flags |= TTM_PL_FLAG_FALLBACK;
+	} else {
+		try_add_vram(xe, bo, bo_flags, type, &c);
+		try_add_system(xe, bo, bo_flags,
+			       !!(bo_flags & XE_BO_FLAG_VRAM_MASK), &c);
+	}
 	try_add_stolen(xe, bo, bo_flags, &c);
 
 	if (!c)
@@ -615,6 +667,8 @@ static struct ttm_tt *xe_ttm_tt_create(struct ttm_buffer_object *ttm_bo,
 		if ((!bo->cpu_caching && bo->flags & XE_BO_FLAG_FORCE_WC) ||
 		    (!xe->info.has_cached_pt && bo->flags & XE_BO_FLAG_PAGETABLE))
 			caching = ttm_write_combined;
+	} else if (!dev_is_dma_coherent(xe->drm.dev)) {
+		caching = ttm_write_combined;
 	}
 
 	if (bo->flags & XE_BO_FLAG_NEEDS_UC) {
@@ -754,10 +808,15 @@ static int xe_ttm_io_mem_reserve(struct ttm_device *bdev,
 
 		mem->bus.offset += vram->io_start;
 		mem->bus.is_iomem = true;
-
+		if (pci_resource_flags(to_pci_dev(xe->drm.dev), LMEM_BAR) &
+		    IORESOURCE_MEM_NONPOSTED) {
+			mem->bus.is_nonposted = true;
+			mem->bus.caching = ttm_uncached;
+		} else {
 #if  !IS_ENABLED(CONFIG_X86)
-		mem->bus.caching = ttm_write_combined;
+			mem->bus.caching = ttm_write_combined;
 #endif
+		}
 		return 0;
 	} case XE_PL_STOLEN:
 		return xe_ttm_stolen_io_mem_reserve(xe, mem);
@@ -1024,16 +1083,13 @@ void xe_bo_set_purgeable_state(struct xe_bo *bo,
  *
  * Return: 0 on success, negative error code on failure
  */
-static int xe_ttm_bo_purge(struct ttm_buffer_object *ttm_bo, struct ttm_operation_ctx *ctx)
+int xe_ttm_bo_purge(struct ttm_buffer_object *ttm_bo, struct ttm_operation_ctx *ctx)
 {
 	struct xe_bo *bo = ttm_to_xe_bo(ttm_bo);
 	struct ttm_placement place = {};
 	int ret;
 
 	xe_bo_assert_held(bo);
-
-	if (!ttm_bo->ttm)
-		return 0;
 
 	if (!xe_bo_madv_is_dontneed(bo))
 		return 0;
@@ -1976,7 +2032,7 @@ static void xe_ttm_bo_destroy(struct ttm_buffer_object *ttm_bo)
 		xe_drm_client_remove_bo(bo);
 #endif
 
-	if (bo->vm && xe_bo_is_user(bo))
+	if (bo->vm && (xe_bo_is_user(bo) || bo->flags & XE_BO_FLAG_PAGETABLE))
 		xe_vm_put(bo->vm);
 
 	if (bo->parent_obj)
@@ -2025,6 +2081,19 @@ static void xe_gem_object_close(struct drm_gem_object *obj,
 
 static bool should_migrate_to_smem(struct xe_bo *bo)
 {
+	struct xe_device *xe = xe_bo_device(bo);
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
+
+	/*
+	 * Behind a non-posted LMEM BAR, userspace VRAM mappings use
+	 * Device-nGnRnE attributes which fault on arm64 memset(0) (dc zva).
+	 * Migrate unpinned BOs to system memory when permitted.
+	 */
+	if ((bo->flags & XE_BO_FLAG_SYSTEM) &&
+	    !xe_bo_is_pinned(bo) &&
+	    (pci_resource_flags(pdev, LMEM_BAR) & IORESOURCE_MEM_NONPOSTED))
+		return true;
+
 	/*
 	 * NOTE: The following atomic checks are platform-specific. For example,
 	 * if a device supports CXL atomics, these may not be necessary or
@@ -2065,8 +2134,18 @@ static int xe_bo_fault_migrate(struct xe_bo *bo, struct ttm_operation_ctx *ctx,
 		if (!err)
 			err = ttm_bo_populate(&bo->ttm, ctx);
 	} else if (should_migrate_to_smem(bo)) {
-		xe_assert(xe_bo_device(bo), bo->flags & XE_BO_FLAG_SYSTEM);
+		struct xe_device *xe = xe_bo_device(bo);
+
+		xe_assert(xe, bo->flags & XE_BO_FLAG_SYSTEM);
 		err = xe_bo_migrate(bo, XE_PL_TT, ctx, exec);
+		if (!err && xe_vram_bar_is_nonposted(xe) &&
+		    bo->ttm.type != ttm_bo_type_kernel &&
+		    !bo->prefer_smem &&
+		    !(bo->flags & XE_BO_FLAG_NEEDS_CPU_ACCESS)) {
+			bo->prefer_smem = true;
+			xe_bo_placement_for_flags(xe, bo, bo->flags,
+						  bo->ttm.type);
+		}
 	}
 
 	return err;
@@ -2294,9 +2373,20 @@ static int xe_bo_vm_access(struct vm_area_struct *vma, unsigned long addr,
 	struct ttm_buffer_object *ttm_bo = vma->vm_private_data;
 	struct xe_bo *bo = ttm_to_xe_bo(ttm_bo);
 	struct xe_device *xe = xe_bo_device(bo);
+	int idx, ret;
 
-	guard(xe_pm_runtime)(xe);
-	return ttm_bo_vm_access(vma, addr, buf, len, write);
+	/*
+	 * A mapping can outlive the device. Once it's unplugged, VRAM is unmapped and the
+	 * migrate engines are gone, so refuse access, like the fault handler does.
+	 */
+	if (!drm_dev_enter(&xe->drm, &idx))
+		return -ENODEV;
+
+	scoped_guard(xe_pm_runtime, xe)
+		ret = ttm_bo_vm_access(vma, addr, buf, len, write);
+
+	drm_dev_exit(idx);
+	return ret;
 }
 
 /**
@@ -2471,9 +2561,11 @@ struct xe_bo *xe_bo_init_locked(struct xe_device *xe, struct xe_bo *bo,
 		flags |= XE_BO_FLAG_INTERNAL_64K;
 		alignment = align >> PAGE_SHIFT;
 	} else {
-		aligned_size = ALIGN(size, SZ_4K);
+		aligned_size = ALIGN(size, PAGE_SIZE);
+		if (type != ttm_bo_type_device)
+			size = aligned_size;
 		flags &= ~XE_BO_FLAG_INTERNAL_64K;
-		alignment = SZ_4K >> PAGE_SHIFT;
+		alignment = 1;
 	}
 
 	if (type == ttm_bo_type_device && aligned_size != size) {
@@ -2663,7 +2755,7 @@ __xe_bo_create_locked(struct xe_device *xe,
 	 * by having all the vm's bo refereferences released at vm close
 	 * time.
 	 */
-	if (vm && xe_bo_is_user(bo))
+	if (vm && (xe_bo_is_user(bo) || bo->flags & XE_BO_FLAG_PAGETABLE))
 		xe_vm_get(vm);
 	bo->vm = vm;
 
@@ -3184,6 +3276,9 @@ int xe_managed_bo_reinit_in_vram(struct xe_device *xe, struct xe_tile *tile, str
 	struct xe_bo *bo;
 	u32 dst_flags = XE_BO_FLAG_VRAM_IF_DGFX(tile) | XE_BO_FLAG_GGTT;
 
+	if (xe_bo_is_vram(*src))
+		return 0;
+
 	dst_flags |= (*src)->flags & (XE_BO_FLAG_GGTT_INVALIDATE |
 				      XE_BO_FLAG_PINNED_NORESTORE);
 
@@ -3352,6 +3447,9 @@ void xe_bo_unpin(struct xe_bo *bo)
 {
 	struct ttm_place *place = &bo->placements[0];
 	struct xe_device *xe = xe_bo_device(bo);
+
+	if (xe_bo_is_purged(bo))
+		return;
 
 	xe_assert(xe, !bo->ttm.base.import_attach);
 	xe_assert(xe, xe_bo_is_pinned(bo));
@@ -3742,6 +3840,39 @@ out_vm:
 	return err;
 }
 
+static int xe_gem_pci_barrier_mmap_offset(struct xe_device *xe, struct drm_file *file,
+					  struct drm_xe_gem_mmap_offset *args)
+{
+	struct xe_file *xef = file->driver_priv;
+	struct xe_mmio_gem **barrier = &xef->mmio_gem.pci_barrier;
+
+	if (XE_IOCTL_DBG(xe, !IS_DGFX(xe)))
+		return -EINVAL;
+
+	if (XE_IOCTL_DBG(xe, args->handle))
+		return -EINVAL;
+
+	scoped_guard(mutex, &xef->mmio_gem.lock) {
+		if (!*barrier) {
+			phys_addr_t phys_addr;
+
+#define LAST_DB_PAGE_OFFSET 0x7ff000
+			phys_addr = pci_resource_start(to_pci_dev(xe->drm.dev), 0) +
+				LAST_DB_PAGE_OFFSET;
+			*barrier = xe_mmio_gem_create(xe, file, phys_addr, SZ_4K);
+			if (IS_ERR(*barrier)) {
+				int err = PTR_ERR(*barrier);
+
+				*barrier = NULL;
+				return err;
+			}
+		}
+
+		args->offset = xe_mmio_gem_mmap_offset(*barrier);
+	}
+	return 0;
+}
+
 int xe_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
 			     struct drm_file *file)
 {
@@ -3757,21 +3888,8 @@ int xe_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
 			 ~DRM_XE_MMAP_OFFSET_FLAG_PCI_BARRIER))
 		return -EINVAL;
 
-	if (args->flags & DRM_XE_MMAP_OFFSET_FLAG_PCI_BARRIER) {
-		if (XE_IOCTL_DBG(xe, !IS_DGFX(xe)))
-			return -EINVAL;
-
-		if (XE_IOCTL_DBG(xe, args->handle))
-			return -EINVAL;
-
-		if (XE_IOCTL_DBG(xe, PAGE_SIZE > SZ_4K))
-			return -EINVAL;
-
-		BUILD_BUG_ON(((XE_PCI_BARRIER_MMAP_OFFSET >> XE_PTE_SHIFT) +
-			      SZ_4K) >= DRM_FILE_PAGE_OFFSET_START);
-		args->offset = XE_PCI_BARRIER_MMAP_OFFSET;
-		return 0;
-	}
+	if (args->flags & DRM_XE_MMAP_OFFSET_FLAG_PCI_BARRIER)
+		return xe_gem_pci_barrier_mmap_offset(xe, file, args);
 
 	gem_obj = drm_gem_object_lookup(file, args->handle);
 	if (XE_IOCTL_DBG(xe, !gem_obj))
@@ -3889,7 +4007,8 @@ void xe_bo_unlock(struct xe_bo *bo)
  */
 bool xe_bo_can_migrate(struct xe_bo *bo, u32 mem_type)
 {
-	unsigned int cur_place;
+	struct xe_device *xe = xe_bo_device(bo);
+	u32 bo_flags, vram_flag;
 
 	if (bo->ttm.type == ttm_bo_type_kernel)
 		return true;
@@ -3897,10 +4016,26 @@ bool xe_bo_can_migrate(struct xe_bo *bo, u32 mem_type)
 	if (bo->ttm.type == ttm_bo_type_sg)
 		return false;
 
-	for (cur_place = 0; cur_place < bo->placement.num_placement;
-	     cur_place++) {
-		if (bo->placements[cur_place].mem_type == mem_type)
-			return true;
+	/*
+	 * Check the immutable region bits in bo->flags rather than scanning
+	 * bo->placements[], which xe_bo_fault_migrate() can reorder under the
+	 * BO reservation lock while lockless callers inspect migrate support.
+	 */
+	bo_flags = READ_ONCE(bo->flags);
+
+	if (mem_type == XE_PL_TT)
+		return bo_flags & XE_BO_FLAG_SYSTEM;
+
+	if (mem_type == XE_PL_STOLEN)
+		return bo_flags & XE_BO_FLAG_STOLEN;
+
+	if (mem_type_is_vram(mem_type)) {
+		for_each_set_bo_vram_flag(vram_flag, bo_flags) {
+			if (bo_vram_flags_to_vram_placement(xe, bo_flags,
+							    vram_flag,
+							    bo->ttm.type) == mem_type)
+				return true;
+		}
 	}
 
 	return false;
@@ -4138,9 +4273,11 @@ int xe_bo_dumb_create(struct drm_file *file_priv,
 		      struct drm_mode_create_dumb *args)
 {
 	struct xe_device *xe = to_xe_device(dev);
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
 	struct xe_bo *bo;
 	uint32_t handle;
 	int err;
+	u32 flags;
 	u32 page_size = max_t(u32, PAGE_SIZE,
 		xe->info.vram_flags & XE_VRAM_FLAGS_NEED64K ? SZ_64K : SZ_4K);
 
@@ -4148,11 +4285,19 @@ int xe_bo_dumb_create(struct drm_file *file_priv,
 	if (err)
 		return err;
 
+	flags = XE_BO_FLAG_VRAM_IF_DGFX(xe_device_get_root_tile(xe)) |
+		XE_BO_FLAG_FORCE_WC | XE_BO_FLAG_NEEDS_CPU_ACCESS;
+	/*
+	 * Behind a non-posted LMEM BAR, allow unpinned dumb buffers to
+	 * migrate to system memory on CPU fault so userspace memset(0)
+	 * (dc zva on arm64) does not fault on Device-nGnRnE VRAM.
+	 */
+	if (IS_DGFX(xe) &&
+	    (pci_resource_flags(pdev, LMEM_BAR) & IORESOURCE_MEM_NONPOSTED))
+		flags |= XE_BO_FLAG_SYSTEM;
+
 	bo = xe_bo_create_user(xe, NULL, args->size,
-			       DRM_XE_GEM_CPU_CACHING_WC,
-			       XE_BO_FLAG_VRAM_IF_DGFX(xe_device_get_root_tile(xe)) |
-			       XE_BO_FLAG_FORCE_WC |
-			       XE_BO_FLAG_NEEDS_CPU_ACCESS, NULL);
+			       DRM_XE_GEM_CPU_CACHING_WC, flags, NULL);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 

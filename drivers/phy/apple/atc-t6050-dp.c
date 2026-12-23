@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* T6050 DisplayPort PHY for fixed bridges and Type-C DP alternate mode. */
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -28,6 +29,7 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_tbt.h>
+#include <linux/workqueue.h>
 
 enum atc_operation { ATC_MASK, ATC_TUNABLE, ATC_DELAY, ATC_POLL, ATC_POWER, ATC_FIRMWARE };
 struct atc_op {
@@ -98,6 +100,7 @@ enum combo_mode { COMBO_SAFE, COMBO_USB, COMBO_DP4, COMBO_DP2, COMBO_CIO };
 struct t6050_dp {
 	bool combo, usb_prepared, usb2_active, pipe_active, controller_active, cio_prepared;
 	bool pipe_tunnel;	/* the active PIPE is a USB4 router's USB3 tunnel */
+	bool usb2_device;	/* device mode chosen: USB2 starts without the host signature */
 	enum combo_mode combo_mode;
 	enum typec_orientation orientation;
 	struct phy *combo_phy[3];
@@ -119,6 +122,7 @@ struct t6050_dp {
 	int rate;
 	bool enabled, faulted;
 	bool typec, reverse, multifunction;
+	bool fixed_sleep_stopped;
 	struct apple_rtkit *rtkit;
 	void __iomem *fw_data;
 	bool fw_running;
@@ -135,6 +139,11 @@ struct t6050_dp {
 	enum combo_mode sleep_mode;	/* the mode the sleep's stop took down */
 	bool sleep_stopped;		/* stopped for a sleep that has not been accounted for yet */
 	bool aon_syscore;		/* the always-on domain is held out of this system transition */
+	struct work_struct s2idle_clock_work;
+	u8 s2idle_clock_stops;
+	bool s2idle_frozen;		/* serialize mode and gate changes with system sleep */
+	u8 s2idle_domain_syscore;	/* active domains held out of s2idle genpd suspend */
+	u8 s2idle_gate_syscore;		/* active DP tunnel gates held out of s2idle genpd suspend */
 	bool aon_kept;			/* the stop left the always-on domain's reference in place */
 	/* A USB4 router's sleep in place: its host stops and restarts the port, see the end. */
 	bool cio_sleep;			/* asked for: the PHY's own stop for the sleep is skipped */
@@ -145,6 +154,10 @@ struct t6050_dp {
 	bool cio_usb_host;		/* a router host that sleeps in place is bound to this PHY */
 	bool cio_usb_kept;		/* kept for this sleep, until its USB controller's RESULT */
 	bool cio_usb_parked;		/* its PIPE parked behind the router's sleep or refusal */
+	/* TEST (J714s): native USB3 host kept through a deep sleep, see the end. */
+	bool usb_sleep;			/* prepared for this sleep, until its FINISH */
+	bool usb_sleep_down;		/* ENTER ran; held until RESULT restores the host */
+	bool usb_sleep_reset_tried;	/* combo_reset_assert() was entered for this sleep */
 };
 
 static int atc_domain_set(struct atc_domain *pd, bool active)
@@ -438,6 +451,8 @@ static int atc_stop(struct t6050_dp *dp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(atc_stop, dp);
+
 	if (dp->faulted)
 		return -EIO;
 	if (!dp->enabled)
@@ -618,6 +633,8 @@ static void atc_dp_tunnels_stop(struct t6050_dp *dp)
 	bool running = memchr_inv(dp->tunnel_rate, 0, sizeof(dp->tunnel_rate));
 
 	memset(dp->tunnel_rate, 0, sizeof(dp->tunnel_rate));
+	/* Every clock is stopped here: no stop deferred across s2idle is left. */
+	dp->s2idle_clock_stops = 0;
 	if (running) {
 		atc_dp_tunnels_apply(dp, 0, NULL);
 		return;
@@ -634,10 +651,13 @@ static int t6050_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	struct t6050_dp *dp = phy_get_drvdata(phy);
 
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (mode == PHY_MODE_DP)
 		return dp->typec ? (dp->enabled ? 0 : -ENOLINK) : atc_start(dp);
+	/* A fixed DP PHY stays started (see t6050_dp_start_fixed()): only its link goes down. */
 	if (mode == PHY_MODE_INVALID)
-		return dp->combo ? atc_link_rate(dp, -1) : atc_stop(dp);
+		return dp->combo || !dp->typec ? atc_link_rate(dp, -1) : atc_stop(dp);
 	return -EINVAL;
 }
 
@@ -681,6 +701,8 @@ static int t6050_dp_configure(struct phy *phy, union phy_configure_opts *opts)
 	if (cfg->set_voltages && cfg->set_rate && rate < 0 && cfg->lanes)
 		return -EINVAL;
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (dp->faulted)
 		return -EIO;
 	if (!dp->enabled)
@@ -741,26 +763,14 @@ EXPORT_SYMBOL_GPL(apple_dp_phy_link_config);
  * never given another rate in place. Every change applies all four clocks in
  * order (atc_dp_tunnels_apply()).
  */
-int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
+static int atc_dp_tunnel_clock_locked(struct t6050_dp *dp, unsigned int clock,
+				      u8 rate, int src)
 {
-	struct t6050_dp *dp;
 	unsigned int i = clock - 1;
-	int src = 0, ret;
 	u32 v = 0;
+	int ret;
 
-	if (!phy || phy->ops != &t6050_dp_ops)
-		return -EOPNOTSUPP;
-	if (clock < 1 || clock > ATC_DP_TUNNELS)
-		return -EINVAL;
-	if (rate) {
-		src = atc_dp_source(rate);
-		if (src < 0)
-			return src;
-	}
-	dp = phy_get_drvdata(phy);
-	guard(mutex)(&dp->lock);
-	if (!dp->combo || !dp->dp_clk_src)
-		return -EOPNOTSUPP;
+	lockdep_assert_held(&dp->lock);
 	if (dp->tunnel_rate[i] == rate) {
 		/* A failed start or gate suspend can leave a held domain at rate zero. */
 		if (!rate && dp->dp_gates)
@@ -803,6 +813,91 @@ int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
 	dev_info(dp->dev, "DP tunnel clock %u: link rate 0x%02x, source %d, switch status %08x\n",
 		 clock, rate, src, v);
 	return 0;
+}
+
+static int atc_s2idle_clock_stop(struct t6050_dp *dp, unsigned int i)
+{
+	int ret;
+
+	lockdep_assert_held(&dp->lock);
+	dp->tunnel_rate[i] = 0;
+	/*
+	 * The switches are written only in USB4 mode. If the PHY left it (or
+	 * faulted) since the stop was deferred, the clock no longer runs: only
+	 * its gate can still be held.
+	 */
+	if (dp->faulted || dp->combo_mode != COMBO_CIO) {
+		ret = dp->dp_gates ? atc_domain_set(&dp->dp_gate[i], false) : 0;
+	} else {
+		ret = atc_dp_tunnels_apply(dp, i + 1, NULL);
+	}
+	if (!ret)
+		dp->s2idle_clock_stops &= ~BIT(i);
+	return ret;
+}
+
+static void atc_s2idle_clock_work(struct work_struct *work)
+{
+	struct t6050_dp *dp = container_of(work, struct t6050_dp, s2idle_clock_work);
+	unsigned int i;
+	int ret;
+
+	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return;
+	for (i = 0; i < ATC_DP_TUNNELS; i++) {
+		if (!(dp->s2idle_clock_stops & BIT(i)))
+			continue;
+		ret = atc_s2idle_clock_stop(dp, i);
+		if (ret)
+			dev_warn(dp->dev, "Deferred DP tunnel clock %u stop failed: %d\n",
+				 i + 1, ret);
+	}
+}
+
+static void atc_s2idle_clock_cancel(void *data)
+{
+	struct t6050_dp *dp = data;
+
+	cancel_work_sync(&dp->s2idle_clock_work);
+}
+
+int apple_t6050_dp_tunnel_clock(struct phy *phy, unsigned int clock, u8 rate)
+{
+	struct t6050_dp *dp;
+	unsigned int stop;
+	int src = 0, ret;
+
+	if (!phy || phy->ops != &t6050_dp_ops)
+		return -EOPNOTSUPP;
+	if (clock < 1 || clock > ATC_DP_TUNNELS)
+		return -EINVAL;
+	if (rate) {
+		src = atc_dp_source(rate);
+		if (src < 0)
+			return src;
+	}
+	dp = phy_get_drvdata(phy);
+	guard(mutex)(&dp->lock);
+	if (!dp->combo || !dp->dp_clk_src)
+		return -EOPNOTSUPP;
+
+	stop = BIT(clock - 1);
+	if (dp->s2idle_frozen) {
+		if (rate) {
+			dev_dbg(dp->dev, "DP tunnel clock %u start refused across s2idle\n", clock);
+			return -EBUSY;
+		}
+		/* DCP may discard the route once it asks us to stop this clock. */
+		dp->s2idle_clock_stops |= stop;
+		return 0;
+	}
+	if (dp->s2idle_clock_stops & stop) {
+		ret = atc_s2idle_clock_stop(dp, clock - 1);
+		if (ret || !rate)
+			return ret;
+	}
+	return atc_dp_tunnel_clock_locked(dp, clock, rate, src);
 }
 EXPORT_SYMBOL_GPL(apple_t6050_dp_tunnel_clock);
 
@@ -893,6 +988,8 @@ static int t6050_typec_register(struct t6050_dp *dp)
 	struct typec_mux_desc mux_desc = {
 		.fwnode = dev_fwnode(dp->dev), .drvdata = dp,
 		.set = t6050_typec_mode,
+		/* USB 3 starts with the lanes as pin D has them: combo_dp2_join_usb() */
+		.dp_joins_usb = dp->combo,
 	};
 	struct typec_switch_dev *sw;
 	struct typec_mux_dev *mux;
@@ -908,6 +1005,27 @@ static int t6050_typec_register(struct t6050_dp *dp)
 	if (IS_ERR(mux))
 		return PTR_ERR(mux);
 	return devm_add_action_or_reset(dp->dev, t6050_typec_mux_release, mux);
+}
+
+/*
+ * A fixed DP PHY, one without a Type-C mux (the PHY in front of an HDMI port's DP-to-HDMI converter),
+ * has nothing that starts it before the display processor connects: a Type-C PHY is started by its
+ * mux, and the display processor only asks for DisplayPort mode (t6050_dp_set_mode()) once the link
+ * is up. Firmware 27 does not get that far with the PHY off: the connect fails with link faults
+ * 22/24 on the PHY's target. Start it once here; it stays started until shutdown.
+ */
+static void t6050_dp_start_fixed(struct t6050_dp *dp)
+{
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(t6050_dp_start_fixed, dp);
+
+	if (dp->typec || dp->combo)
+		return;
+	scoped_guard(mutex, &dp->lock)
+		ret = atc_start(dp);
+	if (ret)
+		dev_warn(dp->dev, "fixed DP PHY did not start: %d\n", ret);
 }
 
 static int t6050_dp_probe(struct platform_device *pdev)
@@ -1066,6 +1184,9 @@ static int t6050_dp_probe(struct platform_device *pdev)
 	}
 	if (ndomains != 3 && !(dp->combo && ndomains == 4))
 		return -EINVAL;
+	BUILD_BUG_ON(ATC_DP_TUNNELS > BITS_PER_TYPE(dp->s2idle_gate_syscore));
+	if (ndomains > BITS_PER_TYPE(dp->s2idle_domain_syscore))
+		return -EINVAL;
 	dp->ndomains = ndomains;
 	for (unsigned int i = 0; i < dp->ndomains; i++) {
 		dp->domain[i].dev = dev_pm_domain_attach_by_name(dev, domains[i]);
@@ -1120,10 +1241,17 @@ static int t6050_dp_probe(struct platform_device *pdev)
 		return PTR_ERR(phy);
 	phy_set_drvdata(phy, dp);
 	dp->combo_phy[2] = phy;
+	INIT_WORK(&dp->s2idle_clock_work, atc_s2idle_clock_work);
+	ret = devm_add_action_or_reset(dev, atc_s2idle_clock_cancel, dp);
+	if (ret)
+		return ret;
 	provider = devm_of_phy_provider_register(dev, dp->combo ? combo_xlate : of_phy_simple_xlate);
 	if (IS_ERR(provider))
 		return PTR_ERR(provider);
-	return dp->typec ? t6050_typec_register(dp) : 0;
+	if (dp->typec)
+		return t6050_typec_register(dp);
+	t6050_dp_start_fixed(dp);
+	return 0;
 }
 
 static void t6050_dp_shutdown(struct platform_device *pdev)
@@ -1135,11 +1263,35 @@ static void t6050_dp_shutdown(struct platform_device *pdev)
 		dev_warn(dp->dev, "PHY shutdown incomplete after an earlier error\n");
 }
 
+static int t6050_dp_stop_fixed(struct t6050_dp *dp)
+{
+	int ret;
+
+	guard(mutex)(&dp->lock);
+	dp->fixed_sleep_stopped = false;
+	if (!dp->enabled || dp->faulted)
+		return 0;
+	ret = atc_stop(dp);
+	if (ret)
+		return ret;
+	dp->fixed_sleep_stopped = true;
+	return 0;
+}
+
 static int t6050_dp_suspend_late(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (!dp->combo || !pm_suspend_via_firmware())
+	if (!dp->combo) {
+		if (dp->typec || !pm_suspend_via_firmware())
+			return 0;
+		return t6050_dp_stop_fixed(dp);
+	}
+	if (pm_suspend_no_platform()) {
+		combo_s2idle_hold(dp);
+		return 0;
+	}
+	if (!pm_suspend_via_firmware())
 		return 0;
 	/* A router sleeping in place still uses the link: its host stops the PHY after it. */
 	scoped_guard(mutex, &dp->lock) {
@@ -1152,22 +1304,110 @@ static int t6050_dp_suspend_late(struct device *dev)
 	return combo_suspend_late(dp);
 }
 
+static int t6050_dp_poweroff_late(struct device *dev)
+{
+	struct t6050_dp *dp = dev_get_drvdata(dev);
+
+	if (!dp->combo)
+		return dp->typec ? 0 : t6050_dp_stop_fixed(dp);
+	scoped_guard(mutex, &dp->lock) {
+		if (dp->cio_sleep) {
+			dp->sleep_stopped = false;
+			dp->sleep_mode = dp->combo_mode;
+			return 0;
+		}
+	}
+	return combo_suspend_late(dp);
+}
+
+static int t6050_dp_resume_early(struct device *dev)
+{
+	struct t6050_dp *dp = dev_get_drvdata(dev);
+
+	if (dp->combo)
+		combo_s2idle_release(dp);
+	return 0;
+}
+
+static bool t6050_dp_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6050_dp_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static bool t6050_dp_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6050_dp_hibernate_restored_cold);
+	/*
+	 * Narrowing -ENODATA (missing loading-kernel record) to bool
+	 * intentionally fails safe as cold.
+	 */
+	return pm_hibernate_restored_cold();
+}
+
 static int t6050_dp_resume_noirq(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (dp->combo && pm_resume_via_firmware())
+	if (dp->combo && t6050_dp_resume_via_firmware())
 		combo_resume_noirq(dp);
+	return 0;
+}
+
+static int t6050_dp_restore_noirq(struct device *dev)
+{
+	struct t6050_dp *dp = dev_get_drvdata(dev);
+
+	if (!t6050_dp_hibernate_restored_cold())
+		return 0;
+	if (dp->combo) {
+		combo_resume_noirq(dp);
+		return 0;
+	}
+	guard(mutex)(&dp->lock);
+	if (!dp->typec && dp->enabled)
+		dp->fixed_sleep_stopped = true;
+	dp->enabled = false;
+	dp->rate = -1;
+	memset(dp->voltage, 0, sizeof(dp->voltage));
+	memset(dp->pre, 0, sizeof(dp->pre));
+	dp->faulted = false;
+	if (dp->fw_running) {
+		dp->fw_running = false;
+		dp->fw_cold = true;
+	}
+	return 0;
+}
+
+static int t6050_dp_resume_common(struct device *dev, bool power_lost)
+{
+	struct t6050_dp *dp = dev_get_drvdata(dev);
+
+	if (dp->combo) {
+		combo_resume(dp, power_lost);
+		return 0;
+	}
+	if (!dp->typec) {
+		bool restart;
+
+		scoped_guard(mutex, &dp->lock) {
+			restart = dp->fixed_sleep_stopped;
+			dp->fixed_sleep_stopped = false;
+		}
+		if (restart)
+			t6050_dp_start_fixed(dp);
+	}
 	return 0;
 }
 
 static int t6050_dp_resume(struct device *dev)
 {
-	struct t6050_dp *dp = dev_get_drvdata(dev);
+	return t6050_dp_resume_common(dev, t6050_dp_resume_via_firmware());
+}
 
-	if (dp->combo)
-		combo_resume(dp);
-	return 0;
+static int t6050_dp_restore(struct device *dev)
+{
+	return t6050_dp_resume_common(dev, t6050_dp_hibernate_restored_cold());
 }
 
 /*
@@ -1193,6 +1433,8 @@ int apple_t6050_phy_cio_prepare(struct device *dev)
 	if (!dp || !dp->combo)
 		return -EOPNOTSUPP;
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (dp->cio_sleep || dp->faulted || dp->combo_mode != COMBO_CIO || !dp->cio_prepared)
 		return -EBUSY;
 	dp->cio_sleep = true;
@@ -1210,6 +1452,8 @@ int apple_t6050_phy_cio_off(struct device *dev)
 	if (!dp)
 		return -EOPNOTSUPP;
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (!dp->cio_sleep || dp->cio_sleep_off || dp->faulted || dp->combo_mode != COMBO_CIO)
 		return -EBUSY;
 	atc_dp_tunnels_stop(dp);
@@ -1245,6 +1489,8 @@ int apple_t6050_phy_cio_on(struct device *dev)
 	if (!dp)
 		return -EOPNOTSUPP;
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (!dp->cio_sleep)
 		return -EINVAL;
 	if (!dp->cio_sleep_off)
@@ -1259,6 +1505,14 @@ int apple_t6050_phy_cio_on(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_t6050_phy_cio_on);
 
+/*
+ * Not fenced by s2idle_frozen, unlike the CIO calls above: this and
+ * apple_t6050_phy_cio_lost() write no PHY register and change no mode,
+ * clock or domain. They only update the sleep-in-place bookkeeping, under
+ * dp->lock. Their only caller, the Thunderbolt host's CIO sleep in
+ * drivers/thunderbolt/apple-cio-sleep.c, runs them only for a
+ * suspend-to-RAM it prepared (PM_SUSPEND_MEM), never across s2idle.
+ */
 int apple_t6050_phy_cio_finish(struct device *dev)
 {
 	struct t6050_dp *dp = t6050_dp_from_dev(dev);
@@ -1319,6 +1573,8 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 	if (!dp || !dp->combo)
 		return -EOPNOTSUPP;
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	/* TEST (sv6t11): the PIPE handler, the controller's bank, read while it holds its domain. */
 	if (step == APPLE_T6050_CIO_USB_PARK && dp->cio_usb_kept && !dp->cio_usb_parked) {
 		mux = readl(dp->banks[44] + 0xc);
@@ -1331,8 +1587,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 		return 0;
 	case APPLE_T6050_CIO_USB_KEEP:
 		dp->cio_usb_kept = dp->cio_usb_parked = false;
-		if (!(of_machine_is_compatible("apple,j714s") ||
-		      of_machine_is_compatible("apple,j716c")) ||
+		if (!apple_t6050_sleep_described() ||
 		    !dp->cio_usb_host || dp->faulted ||
 		    dp->combo_mode != COMBO_CIO || !dp->cio_prepared || !dp->controller_active ||
 		    !dp->pipe_active || !dp->pipe_tunnel)
@@ -1377,10 +1632,202 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 }
 EXPORT_SYMBOL_GPL(apple_t6050_phy_cio_usb);
 
+/*
+ * TEST (J714s): ENTER takes the port down as a host's stop does (dwc3_apple_core_stop()), with
+ * xHCI suspended instead of removed: the PIPE parked with the mode's own shutdown, USB2 off
+ * (combo_usb3_poweroff()), then the controller into reset behind the dummy producer
+ * (combo_reset_assert()). The PHY's own stop for the sleep (combo_suspend_late()) then finds
+ * no controller up and releases the wrapper, USB and common domains, as for a stopped host.
+ */
+static int t6050_usb_sleep_enter(struct t6050_dp *dp)
+{
+	int ret;
+
+	scoped_guard(mutex, &dp->lock) {
+		if (!dp->usb_sleep || dp->usb_sleep_down || dp->usb_sleep_reset_tried)
+			return -EINVAL;
+		if (dp->s2idle_frozen || dp->faulted || dp->combo_mode != COMBO_USB ||
+		    !dp->usb_prepared || dp->enabled || dp->cio_prepared ||
+		    !dp->controller_active || dp->pipe_tunnel)
+			return -EBUSY;
+		dp->usb_sleep_down = true;
+		dp->usb_sleep_reset_tried = false;
+	}
+	ret = combo_usb3_poweroff(dp->combo_phy[1]);
+	if (!ret) {
+		scoped_guard(mutex, &dp->lock)
+			dp->usb_sleep_reset_tried = true;
+		ret = combo_reset_assert(&dp->reset, 0);
+	}
+	if (ret)
+		dev_err(dp->dev, "T6050 sleep: USB host not taken down for the sleep (%d)\n", ret);
+	else
+		dev_info(dp->dev,
+			 "T6050 sleep: USB host suspended in place, its controller held in reset\n");
+	return ret;
+}
+
+/*
+ * Roll back a failed cold start of COMBO_USB from COMBO_SAFE while the controller is in reset,
+ * so partial domain votes do not stay pinned and a later recovery retry is not blocked by a
+ * latched fault if hardware returned cleanly to SAFE.
+ */
+static void t6050_usb_sleep_rollback_start(struct t6050_dp *dp, bool keep_aon)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&dp->lock);
+	if (dp->combo_mode != COMBO_SAFE || dp->controller_active || dp->pipe_active ||
+	    dp->enabled || dp->cio_prepared || dp->usb_prepared)
+		return;
+	if (dp->usb2_active) {
+		ret = apple_t6050_usb2_stop(&dp->usb_platform);
+		if (!ret)
+			dp->usb2_active = false;
+	}
+	if (!ret && combo_sleep_board())
+		ret = atc_domain_set(&dp->domain[2], false);
+	if (!ret && dp->ndomains > 3)
+		ret = atc_domain_set(&dp->domain[3], false);
+	if (!ret)
+		ret = atc_domain_set(&dp->domain[1], false);
+	if (!ret && !keep_aon)
+		ret = atc_domain_set(&dp->domain[0], false);
+	if (!ret) {
+		dp->aon_kept = keep_aon && dp->domain[0].active;
+		dp->faulted = false;
+	}
+}
+
+/*
+ * TEST (J714s): after a firmware sleep the resume forgot the mode (combo_resume_noirq()); after
+ * a refused one the PHY's resume may have started it again (combo_resume()), or, refused before
+ * the PHY's own stop, it is still the mode the PIPE's park quiesced. Started from cold as the
+ * port controller's mode request would, with the orientation from before the sleep: the port
+ * controller changes neither from its prepare to its complete.
+ */
+static int t6050_usb_sleep_result(struct t6050_dp *dp)
+{
+	ktime_t start = ktime_get();
+	bool keep_aon;
+	int ret = 0;
+
+	scoped_guard(mutex, &dp->lock) {
+		if (!dp->usb_sleep && !dp->usb_sleep_down)
+			return -EINVAL;
+		if (!dp->usb_sleep_down)
+			return 0;
+		/*
+		 * Partial reset assertion: combo_reset_assert() drives RESET_N low before its
+		 * fallible cold-dummy check, so hardware may be in reset even if controller_active
+		 * is still true. Never let the glue touch core registers in that state.
+		 */
+		if (dp->usb_sleep_reset_tried && (dp->controller_active || dp->faulted))
+			return -ENODEV;
+		/* ENTER failed in combo_usb3_poweroff() before reset was touched. */
+		if (!dp->usb_sleep_reset_tried) {
+			if (dp->faulted)
+				return -ENODEV;
+			dp->usb_sleep_down = false;
+			return -EIO;
+		}
+		if (dp->s2idle_frozen)
+			return -ENODEV;
+		keep_aon = dp->aon_kept;
+		if (dp->combo_mode != COMBO_USB || !dp->usb_prepared) {
+			if (dp->combo_mode != COMBO_SAFE)
+				ret = combo_stop(dp, keep_aon);
+			if (!ret) {
+				ret = combo_start(dp, COMBO_USB);
+				if (ret)
+					t6050_usb_sleep_rollback_start(dp, keep_aon);
+			}
+			if (ret) {
+				dev_err(dp->dev,
+					"T6050 sleep: USB mode not started again (%d), controller left in reset\n",
+					ret);
+				return -ENODEV;
+			}
+			dev_info(dp->dev,
+				 "T6050 sleep: USB mode started again in %lld ms (%s orientation)\n",
+				 ktime_ms_delta(ktime_get(), start),
+				 dp->reverse ? "reverse" : "normal");
+		}
+		/*
+		 * After controller-domain power loss, the PIPE mux resets to 0. Re-verify the
+		 * dummy producer while RESET_N is low before releasing reset so DWC3 and xHCI
+		 * reset on a known dummy clock.
+		 */
+		apple_t6050_usb_mask(&dp->usb_io, 44, 0x1c, 1, 0);
+		apple_t6050_usb_mask(&dp->usb_io, 44, 0x1c, 0x10, 0x10);
+		ret = apple_t6050_usb3_pipe_cold_dummy(&dp->usb_io);
+		if (ret) {
+			dev_err(dp->dev,
+				"T6050 sleep: dummy PIPE producer not restored (%d), controller left in reset\n",
+				ret);
+			combo_stop(dp, keep_aon);
+			return -ENODEV;
+		}
+	}
+	ret = combo_reset_deassert(&dp->reset, 0);
+	if (ret) {
+		dev_err(dp->dev, "T6050 sleep: USB controller not out of reset (%d)\n", ret);
+		scoped_guard(mutex, &dp->lock) {
+			if (!dp->faulted && !dp->controller_active)
+				combo_stop(dp, keep_aon);
+		}
+		return -ENODEV;
+	}
+	scoped_guard(mutex, &dp->lock) {
+		dp->usb_sleep_down = false;
+		dp->usb_sleep_reset_tried = false;
+	}
+	return APPLE_ATCPHY_SLEEP_RESET;
+}
+
+int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step)
+{
+	struct t6050_dp *dp = t6050_dp_from_dev(dev);
+
+	if (!dp || !dp->combo)
+		return -EOPNOTSUPP;
+	switch (step) {
+	case APPLE_T6050_USB_SLEEP_PREPARE: {
+		guard(mutex)(&dp->lock);
+		if (dp->usb_sleep_down || dp->usb_sleep_reset_tried)
+			return -EBUSY;
+		dp->usb_sleep = false;
+		if (!of_machine_is_compatible("apple,j714s") || dp->s2idle_frozen ||
+		    dp->faulted || dp->combo_mode != COMBO_USB || !dp->usb_prepared ||
+		    dp->enabled || dp->cio_prepared || !dp->controller_active ||
+		    dp->pipe_tunnel || dp->cio_sleep || dp->cio_usb_kept ||
+		    dp->orientation == TYPEC_ORIENTATION_NONE)
+			return -EBUSY;
+		dp->usb_sleep = true;
+		return 0;
+	}
+	case APPLE_T6050_USB_SLEEP_ENTER:
+		return t6050_usb_sleep_enter(dp);
+	case APPLE_T6050_USB_SLEEP_RESULT:
+		return t6050_usb_sleep_result(dp);
+	case APPLE_T6050_USB_SLEEP_FINISH: {
+		guard(mutex)(&dp->lock);
+		dp->usb_sleep = false;
+		return 0;
+	}
+	}
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(apple_t6050_phy_usb_sleep);
+
 static const struct dev_pm_ops t6050_dp_pm_ops = {
 	.suspend_late = pm_sleep_ptr(t6050_dp_suspend_late),
 	.resume_noirq = pm_sleep_ptr(t6050_dp_resume_noirq),
+	.resume_early = pm_sleep_ptr(t6050_dp_resume_early),
 	.resume = pm_sleep_ptr(t6050_dp_resume),
+	.poweroff_late = pm_sleep_ptr(t6050_dp_poweroff_late),
+	.restore_noirq = pm_sleep_ptr(t6050_dp_restore_noirq),
+	.restore = pm_sleep_ptr(t6050_dp_restore),
 };
 
 static const struct of_device_id t6050_dp_match[] = {
@@ -1402,3 +1849,258 @@ static struct platform_driver t6050_dp_driver = {
 module_platform_driver(t6050_dp_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple T6050 DisplayPort and Type-C USB combo PHY");
+
+#if IS_ENABLED(CONFIG_PHY_APPLE_T6050_DP_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct t6050_dp_pm_test_ctx {
+	bool fw_resume;
+	bool cold_restore;
+	unsigned int atc_stop_calls;
+	unsigned int start_fixed_calls;
+	unsigned int combo_suspend_calls;
+	unsigned int combo_start_calls;
+	enum combo_mode last_combo_start;
+};
+
+static bool t6050_dp_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	return ctx->fw_resume;
+}
+
+static bool t6050_dp_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	return ctx->cold_restore;
+}
+
+static int t6050_dp_test_atc_stop(struct t6050_dp *dp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	ctx->atc_stop_calls++;
+	dp->enabled = false;
+	dp->rate = -1;
+	return 0;
+}
+
+static void t6050_dp_test_start_fixed(struct t6050_dp *dp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	ctx->start_fixed_calls++;
+	dp->enabled = true;
+}
+
+static int t6050_dp_test_combo_suspend_late(struct t6050_dp *dp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	ctx->combo_suspend_calls++;
+	dp->sleep_mode = dp->combo_mode;
+	dp->sleep_stopped = true;
+	dp->combo_mode = COMBO_SAFE;
+	return 0;
+}
+
+static int t6050_dp_test_combo_start(struct t6050_dp *dp, enum combo_mode mode)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t6050_dp_pm_test_ctx *ctx = test->priv;
+
+	ctx->combo_start_calls++;
+	ctx->last_combo_start = mode;
+	dp->combo_mode = mode;
+	return 0;
+}
+
+static struct t6050_dp *t6050_dp_test_alloc(struct kunit *test, const char *name,
+					    bool combo, bool typec)
+{
+	struct device *dev;
+	struct t6050_dp *dp;
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+
+	dp->dev = dev;
+	dp->combo = combo;
+	dp->typec = typec;
+	dp->rate = -1;
+	mutex_init(&dp->lock);
+	dev_set_drvdata(dev, dp);
+
+	return dp;
+}
+
+static void t6050_dp_hibernation_pm_test(struct kunit *test)
+{
+	struct t6050_dp_pm_test_ctx ctx = {};
+	struct t6050_dp *dp;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t6050_dp_resume_via_firmware,
+				   t6050_dp_test_resume_via_firmware);
+	kunit_activate_static_stub(test, t6050_dp_hibernate_restored_cold,
+				   t6050_dp_test_hibernate_restored_cold);
+	kunit_activate_static_stub(test, atc_stop, t6050_dp_test_atc_stop);
+	kunit_activate_static_stub(test, t6050_dp_start_fixed,
+				   t6050_dp_test_start_fixed);
+	kunit_activate_static_stub(test, combo_suspend_late,
+				   t6050_dp_test_combo_suspend_late);
+	kunit_activate_static_stub(test, combo_start, t6050_dp_test_combo_start);
+
+	KUNIT_ASSERT_NOT_NULL(test, t6050_dp_pm_ops.poweroff_late);
+	KUNIT_ASSERT_NOT_NULL(test, t6050_dp_pm_ops.restore_noirq);
+	KUNIT_ASSERT_NOT_NULL(test, t6050_dp_pm_ops.restore);
+
+	/* 1. Combo PHY: cold hibernation restore forgets stale hardware state. */
+	dp = t6050_dp_test_alloc(test, "t6050-combo", true, true);
+	dp->combo_mode = COMBO_CIO;
+	dp->usb_prepared = true;
+	dp->cio_prepared = true;
+	dp->enabled = true;
+	dp->usb2_active = true;
+	dp->pipe_active = true;
+	dp->pipe_tunnel = true;
+	dp->controller_active = true;
+	dp->fw_running = true;
+	dp->fw_cold = false;
+	dp->rate = 2;
+	dp->tunnel_rate[0] = 0x14;
+	dp->tunnel_rate[2] = 0x1e;
+	dp->s2idle_clock_stops = 0x3;
+	dp->faulted = true;
+
+	/* Sticky cold_restore=true must not affect .resume_noirq when fw_resume=false. */
+	ctx.fw_resume = false;
+	ctx.cold_restore = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.resume_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, dp->combo_mode, COMBO_CIO);
+	KUNIT_EXPECT_TRUE(test, dp->fw_running);
+
+	/* Cold .restore_noirq forgets state and marks firmware cold. */
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, dp->combo_mode, COMBO_SAFE);
+	KUNIT_EXPECT_FALSE(test, dp->usb_prepared);
+	KUNIT_EXPECT_FALSE(test, dp->cio_prepared);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+	KUNIT_EXPECT_FALSE(test, dp->usb2_active);
+	KUNIT_EXPECT_FALSE(test, dp->pipe_active);
+	KUNIT_EXPECT_FALSE(test, dp->pipe_tunnel);
+	KUNIT_EXPECT_FALSE(test, dp->controller_active);
+	KUNIT_EXPECT_FALSE(test, dp->fw_running);
+	KUNIT_EXPECT_TRUE(test, dp->fw_cold);
+	KUNIT_EXPECT_EQ(test, dp->rate, -1);
+	KUNIT_EXPECT_EQ(test, dp->tunnel_rate[0], 0);
+	KUNIT_EXPECT_EQ(test, dp->tunnel_rate[2], 0);
+	KUNIT_EXPECT_EQ(test, dp->s2idle_clock_stops, 0);
+	KUNIT_EXPECT_FALSE(test, dp->faulted);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.combo_start_calls, 0U);
+
+	/* In-place test_resume (cold_restore=false) leaves live combo state intact. */
+	dp->combo_mode = COMBO_USB;
+	dp->fw_running = true;
+	dp->fw_cold = false;
+	ctx.cold_restore = false;
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, dp->combo_mode, COMBO_USB);
+	KUNIT_EXPECT_TRUE(test, dp->fw_running);
+	KUNIT_EXPECT_FALSE(test, dp->fw_cold);
+
+	/* Combo .poweroff_late stops the PHY, and an aborted-poweroff .restore restarts it. */
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.poweroff_late(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.combo_suspend_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dp->combo_mode, COMBO_SAFE);
+	KUNIT_EXPECT_TRUE(test, dp->sleep_stopped);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.combo_start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.last_combo_start, COMBO_USB);
+
+	/* 2. Fixed DP PHY (HDMI): .poweroff_late stops it; cold .restore restarts it. */
+	dp = t6050_dp_test_alloc(test, "t6050-fixed", false, false);
+	dp->enabled = true;
+	dp->rate = 2;
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.poweroff_late(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_stop_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+	KUNIT_EXPECT_TRUE(test, dp->fixed_sleep_stopped);
+
+	/* Restored image has enabled=true, fixed_sleep_stopped=false after cold boot. */
+	dp->enabled = true;
+	dp->rate = 2;
+	dp->fixed_sleep_stopped = false;
+	ctx.fw_resume = false;
+	ctx.cold_restore = true;
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.resume_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.resume(dp->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+	KUNIT_EXPECT_EQ(test, dp->rate, -1);
+	KUNIT_EXPECT_TRUE(test, dp->fixed_sleep_stopped);
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	KUNIT_EXPECT_FALSE(test, dp->fixed_sleep_stopped);
+
+	/* In-place test_resume does not stop or restart a live fixed DP PHY. */
+	ctx.cold_restore = false;
+	dp->rate = 3;
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_TRUE(test, dp->enabled);
+	KUNIT_EXPECT_EQ(test, dp->rate, 3);
+	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 1U);
+
+	/* 3. Non-combo Type-C DP PHY: cold restore forgets state without fixed restart. */
+	dp = t6050_dp_test_alloc(test, "t6050-typec", false, true);
+	dp->enabled = true;
+	dp->rate = 1;
+	dp->fw_running = true;
+	dp->fw_cold = false;
+
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.poweroff_late(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.atc_stop_calls, 1U);
+
+	ctx.cold_restore = true;
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore_noirq(dp->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dp->enabled);
+	KUNIT_EXPECT_EQ(test, dp->rate, -1);
+	KUNIT_EXPECT_FALSE(test, dp->fw_running);
+	KUNIT_EXPECT_TRUE(test, dp->fw_cold);
+	KUNIT_EXPECT_FALSE(test, dp->fixed_sleep_stopped);
+	KUNIT_EXPECT_EQ(test, t6050_dp_pm_ops.restore(dp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 1U);
+}
+
+static struct kunit_case t6050_dp_pm_test_cases[] = {
+	KUNIT_CASE(t6050_dp_hibernation_pm_test),
+	{}
+};
+
+static struct kunit_suite t6050_dp_pm_test_suite = {
+	.name = "phy_apple_t6050_dp_pm",
+	.test_cases = t6050_dp_pm_test_cases,
+};
+
+kunit_test_suite(t6050_dp_pm_test_suite);
+#endif

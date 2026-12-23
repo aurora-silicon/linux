@@ -66,6 +66,8 @@
 #define FIRMWARE_VCN5_0_1		"amdgpu/vcn_5_0_1.bin"
 #define FIRMWARE_VCN5_0_2		"amdgpu/vcn_5_0_2.bin"
 #define FIRMWARE_VCN5_3_0		"amdgpu/vcn_5_3_0.bin"
+#define FIRMWARE_VCN5_3_0_ALT		"amdgpu/vcn_5_3_0_l.bin"
+#define FIRMWARE_VCN5_3_0_PREPROD	"amdgpu/vcn_5_3_0_p.bin"
 
 MODULE_FIRMWARE(FIRMWARE_RAVEN);
 MODULE_FIRMWARE(FIRMWARE_PICASSO);
@@ -95,6 +97,8 @@ MODULE_FIRMWARE(FIRMWARE_VCN5_0_0);
 MODULE_FIRMWARE(FIRMWARE_VCN5_0_1);
 MODULE_FIRMWARE(FIRMWARE_VCN5_0_2);
 MODULE_FIRMWARE(FIRMWARE_VCN5_3_0);
+MODULE_FIRMWARE(FIRMWARE_VCN5_3_0_ALT);
+MODULE_FIRMWARE(FIRMWARE_VCN5_3_0_PREPROD);
 
 static void amdgpu_vcn_idle_work_handler(struct work_struct *work);
 static void amdgpu_vcn_reg_dump_fini(struct amdgpu_device *adev);
@@ -299,6 +303,26 @@ void amdgpu_vcn_sw_fini(struct amdgpu_device *adev, int i)
 	mutex_destroy(&adev->vcn.inst[i].vcn1_jpeg1_workaround);
 }
 
+int amdgpu_vcn_early_fini(struct amdgpu_ip_block *ip_block)
+{
+	struct amdgpu_device *adev = ip_block->adev;
+	int i;
+
+	/* Called on teardown even if sw_init never ran */
+	if (!ip_block->status.sw)
+		return 0;
+
+	/* hw_fini may not wait while a peer in the reset domain resets */
+	for (i = 0; i < adev->vcn.num_vcn_inst; ++i) {
+		if (adev->vcn.harvest_config & (1 << i))
+			continue;
+
+		cancel_delayed_work_sync(&adev->vcn.inst[i].idle_work);
+	}
+
+	return 0;
+}
+
 bool amdgpu_vcn_is_disabled_vcn(struct amdgpu_device *adev, enum vcn_ring_type type, uint32_t vcn_instance)
 {
 	bool ret = false;
@@ -459,6 +483,15 @@ void amdgpu_vcn_put_profile(struct amdgpu_device *adev)
 	mutex_unlock(&adev->vcn.workload_profile_mutex);
 }
 
+void amdgpu_vcn_cancel_idle_work(struct amdgpu_vcn_inst *vcn_inst)
+{
+	/* The reset mustn't wait for the idle work, which waits for the reset */
+	if (amdgpu_in_reset(vcn_inst->adev))
+		cancel_delayed_work(&vcn_inst->idle_work);
+	else
+		cancel_delayed_work_sync(&vcn_inst->idle_work);
+}
+
 static void amdgpu_vcn_idle_work_handler(struct work_struct *work)
 {
 	struct amdgpu_vcn_inst *vcn_inst =
@@ -469,6 +502,9 @@ static void amdgpu_vcn_idle_work_handler(struct work_struct *work)
 
 	if (adev->vcn.harvest_config & (1 << i))
 		return;
+
+	/* Nothing holding the reset semaphore waits for this work */
+	down_read(&adev->reset_domain->sem);
 
 	for (j = 0; j < adev->vcn.inst[i].num_enc_rings; ++j)
 		fence[i] += amdgpu_fence_count_emitted(&vcn_inst->ring_enc[j]);
@@ -499,6 +535,8 @@ static void amdgpu_vcn_idle_work_handler(struct work_struct *work)
 	} else {
 		schedule_delayed_work(&vcn_inst->idle_work, VCN_IDLE_TIMEOUT);
 	}
+
+	up_read(&adev->reset_domain->sem);
 }
 
 void amdgpu_vcn_ring_begin_use(struct amdgpu_ring *ring)
@@ -507,7 +545,7 @@ void amdgpu_vcn_ring_begin_use(struct amdgpu_ring *ring)
 	struct amdgpu_vcn_inst *vcn_inst = &adev->vcn.inst[ring->me];
 
 	if (!atomic_fetch_inc(&vcn_inst->total_submission_cnt))
-		cancel_delayed_work_sync(&vcn_inst->idle_work);
+		amdgpu_vcn_cancel_idle_work(vcn_inst);
 
 	mutex_lock(&vcn_inst->vcn_pg_lock);
 	vcn_inst->set_pg_state(vcn_inst, AMD_PG_STATE_UNGATE);
@@ -1169,6 +1207,8 @@ static ssize_t amdgpu_debugfs_vcn_fwlog_read(struct file *f, char __user *buf,
 	struct amdgpu_vcn_fwlog *plog;
 	unsigned int read_pos, write_pos, available, i, read_bytes = 0;
 	unsigned int read_num[2] = {0};
+	unsigned int header_size;
+	bool np;
 
 	vcn = file_inode(f)->i_private;
 	if (!vcn)
@@ -1178,12 +1218,23 @@ static ssize_t amdgpu_debugfs_vcn_fwlog_read(struct file *f, char __user *buf,
 		return -EFAULT;
 
 	log_buf = vcn->fw_shared.cpu_addr + vcn->fw_shared.mem_size;
+	np = vcn->vcpu_bo && vcn->vcpu_bo->tbo.resource->bus.is_nonposted;
 
 	plog = (struct amdgpu_vcn_fwlog *)log_buf;
-	read_pos = plog->rptr;
-	write_pos = plog->wptr;
+	if (np) {
+		read_pos = readl((void __iomem *)&plog->rptr);
+		write_pos = readl((void __iomem *)&plog->wptr);
+		header_size = readl((void __iomem *)&plog->header_size);
+	} else {
+		read_pos = plog->rptr;
+		write_pos = plog->wptr;
+		header_size = plog->header_size;
+	}
 
-	if (read_pos > AMDGPU_VCNFW_LOG_SIZE || write_pos > AMDGPU_VCNFW_LOG_SIZE)
+	if (header_size < sizeof(*plog) ||
+	    header_size > AMDGPU_VCNFW_LOG_SIZE ||
+	    read_pos < header_size || read_pos > AMDGPU_VCNFW_LOG_SIZE ||
+	    write_pos < header_size || write_pos > AMDGPU_VCNFW_LOG_SIZE)
 		return -EFAULT;
 
 	if (!size || (read_pos == write_pos))
@@ -1194,9 +1245,9 @@ static ssize_t amdgpu_debugfs_vcn_fwlog_read(struct file *f, char __user *buf,
 		read_num[0] = min_t(size_t, size, available);
 	} else {
 		read_num[0] = AMDGPU_VCNFW_LOG_SIZE - read_pos;
-		available = read_num[0] + write_pos - plog->header_size;
+		available = read_num[0] + write_pos - header_size;
 		if (size > available)
-			read_num[1] = write_pos - plog->header_size;
+			read_num[1] = write_pos - header_size;
 		else if (size > read_num[0])
 			read_num[1] = size - read_num[0];
 		else
@@ -1206,17 +1257,36 @@ static ssize_t amdgpu_debugfs_vcn_fwlog_read(struct file *f, char __user *buf,
 	for (i = 0; i < 2; i++) {
 		if (read_num[i]) {
 			if (read_pos == AMDGPU_VCNFW_LOG_SIZE)
-				read_pos = plog->header_size;
-			if (read_num[i] == copy_to_user((buf + read_bytes),
-							(log_buf + read_pos), read_num[i]))
+				read_pos = header_size;
+			if (np) {
+				void *tmp = kvmalloc(read_num[i], GFP_KERNEL);
+				unsigned long uncopied;
+
+				if (!tmp)
+					return -ENOMEM;
+				amdgpu_bo_memcpy_from(vcn->vcpu_bo, tmp,
+						      log_buf + read_pos,
+						      read_num[i]);
+				uncopied = copy_to_user(buf + read_bytes, tmp,
+							read_num[i]);
+				kvfree(tmp);
+				if (uncopied == read_num[i])
+					return -EFAULT;
+			} else if (read_num[i] == copy_to_user((buf + read_bytes),
+							       (log_buf + read_pos),
+							       read_num[i])) {
 				return -EFAULT;
+			}
 
 			read_bytes += read_num[i];
 			read_pos += read_num[i];
 		}
 	}
 
-	plog->rptr = read_pos;
+	if (np)
+		writel(read_pos, (void __iomem *)&plog->rptr);
+	else
+		plog->rptr = read_pos;
 	*pos += read_bytes;
 	return read_bytes;
 }
@@ -1571,8 +1641,8 @@ unlock:
 int amdgpu_vcn_reg_dump_init(struct amdgpu_device *adev,
 			     const struct amdgpu_hwip_reg_entry *reg, u32 count)
 {
-	adev->vcn.ip_dump = kcalloc(adev->vcn.num_vcn_inst * count,
-				     sizeof(uint32_t), GFP_KERNEL);
+	adev->vcn.ip_dump = kzalloc_objs(*adev->vcn.ip_dump,
+					 adev->vcn.num_vcn_inst * count);
 	if (!adev->vcn.ip_dump)
 		return -ENOMEM;
 	adev->vcn.reg_list = reg;

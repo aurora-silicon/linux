@@ -11,8 +11,9 @@ static int tb_cio_check_topology(struct tb_switch *sw, bool wake)
 	if (sw->is_unplugged || !sw->uid)
 		return -ENODEV;
 	tb_switch_for_each_port(sw, port) {
+		/* Released for the sleep, see tb_cio_release_xdomains(). */
 		if (port->xdomain)
-			return -EOPNOTSUPP;
+			continue;
 		if (!tb_port_has_remote(port))
 			continue;
 		/* After a wake, a router lost in the sleep is retired at complete. */
@@ -23,6 +24,71 @@ static int tb_cio_check_topology(struct tb_switch *sw, bool wake)
 			return ret;
 	}
 	return 0;
+}
+
+/*
+ * The adapter that holds the peer at @route, found below @sw as tb_xdomain_find_by_route()
+ * finds the peer: through the adapters' pointers, which hold no reference.
+ */
+static struct tb_port *tb_cio_xdomain_port(struct tb_switch *sw, u64 route)
+{
+	struct tb_port *port, *holder;
+
+	tb_switch_for_each_port(sw, port) {
+		if (port->xdomain) {
+			if (port->xdomain->route == route)
+				return port;
+		} else if (tb_port_has_remote(port)) {
+			holder = tb_cio_xdomain_port(port->remote->sw, route);
+			if (holder)
+				return holder;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * A host at the other end of a link (an XDomain, such as a host-to-host cable to another
+ * Mac) owns its half of it, which the router's power cycle cannot keep: release it as an
+ * unplug does, its service drivers and paths with it. Nothing finds it again after the
+ * wake: the link does not train back without a plug event (both routers stay in lane
+ * init), so the peer returns only with a replug or a reboot.
+ */
+static void tb_cio_release_xdomains(struct tb *tb, struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	tb_switch_for_each_port(sw, port) {
+		struct tb_port *holder;
+		struct tb_xdomain *xd;
+
+		if (!tb_port_is_null(port) || tb_is_upstream_port(port))
+			continue;
+		if (tb_port_has_remote(port)) {
+			tb_cio_release_xdomains(tb, port->remote->sw);
+			continue;
+		}
+		/*
+		 * By its route, through the router tree: on the J713 the adapter iterated here
+		 * did not hold the peer itself when the release first ran (0:1's xdomain was
+		 * unset), while the route lookup finds it. The peer is taken off the adapter
+		 * that does hold it, before its last reference can go.
+		 */
+		holder = tb_cio_xdomain_port(tb->root_switch, tb_downstream_route(port));
+		if (!holder)
+			continue;
+		if (holder != port)
+			tb_port_dbg(port, "sleep: xdomain held by %llx:%u\n",
+				    tb_route(holder->sw), holder->port);
+		xd = tb_xdomain_get(holder->xdomain);
+		tb_port_info(holder, "xdomain released for the sleep\n");
+		xd->is_unplugged = true;
+		tb_xdomain_remove(xd);
+		holder->xdomain = NULL;
+		__tb_disconnect_xdomain_paths(tb, xd, -1, -1, -1, -1);
+		tb_xdomain_put(xd);
+		tb_port_unconfigure_xdomain(holder);
+	}
 }
 
 int tb_cio_sleep_prepare(struct tb *tb)
@@ -56,8 +122,14 @@ int tb_cio_sleep_prepare(struct tb *tb)
 		if (ret)
 			goto out;
 	}
+	/*
+	 * Past the last refusal here. A tunnel's prepare can still fail below: the peers stay
+	 * released then too, as after an unplug.
+	 */
+	tb_cio_release_xdomains(tb, tb->root_switch);
 	tcm->hotplug_active = false;
 	tcm->cio_prepared = true;
+	WRITE_ONCE(tcm->cio_wake_aborted, false);
 	/*
 	 * Displays do not survive the host router's power cycle: release them
 	 * now, while their owners still run, and pair them again afterwards as
@@ -73,6 +145,11 @@ int tb_cio_sleep_prepare(struct tb *tb)
 	mutex_unlock(&tb->lock);
 	/* A DPRX callback already outside the lock must finish before device PM. */
 	flush_workqueue(tb->wq);
+	/*
+	 * Outside the lock, as after an unplug: the released peers' services unbind now and
+	 * give back their rings, which the host must not hold across its power cycle.
+	 */
+	tb_domain_unregister_unplugged_xdomains(tb);
 	/* Bandwidth release runs on a system queue, outside the CM workqueue. */
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (cancel_delayed_work_sync(&tcm->groups[i].release_work)) {
@@ -96,23 +173,30 @@ EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_prepare, "thunderbolt_apple");
 static int tb_cio_wait_links(struct tb *tb)
 {
 	/*
-	 * This runs inside the system's resume. A host that asks for it waits two rounds, a
-	 * little over 2 s: a cold start's training takes 0.45 s from the cable word, and a
-	 * router woken from its own sleep has its retimer's answer 23 ms after it (macOS).
+	 * This runs inside the system's resume. Two rounds, a little over 2 s, outlast a cold
+	 * start's training: it takes 0.45 s from the cable word, and a router woken from its
+	 * own sleep has its retimer's answer 23 ms after it (macOS). A host that asks for it
+	 * waits no longer than that for any peer. On the others a peer whose link still trains
+	 * has 30 rounds, and only an adapter that no peer is seen on is given up after two.
 	 */
-	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? 2 : 30;
+	const unsigned int cold = 2;
+	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? cold : 30;
 	struct tb_port *port;
 	int ret, lost = 0;
 
 	tb_switch_for_each_port(tb->root_switch, port) {
+		unsigned int tries, unplugged = 0;
 		ktime_t start = ktime_get();
-		unsigned int tries;
 
 		if (!tb_port_has_remote(port))
 			continue;
 		for (tries = 0; tries < max; tries++) {
 			ret = tb_wait_for_port(port, true);
 			if (ret)
+				break;
+			if (tb_port_state(port) != TB_PORT_UNPLUGGED)
+				unplugged = 0;
+			else if (++unplugged == cold)
 				break;
 			if (tries + 1 < max)
 				msleep(100);
@@ -128,9 +212,69 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Like tb_sw_set_unplugged(), but skip routers already marked unplugged earlier
+ * during the same wake (including nested routers) so tb_sw_WARN() does not
+ * fire.
+ */
+static void tb_cio_mark_unplugged(struct tb_switch *sw)
+{
+	struct tb_port *port;
+
+	if (sw->is_unplugged)
+		return;
+	sw->is_unplugged = true;
+	tb_switch_for_each_port(sw, port) {
+		if (tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+		else if (port->xdomain)
+			port->xdomain->is_unplugged = true;
+	}
+}
+
+/*
+ * Return the number of routers lost during replay, or a negative error if
+ * we could not check the topology. A failed local request says nothing
+ * about whether a peer is still connected.
+ */
+static int tb_cio_retire_gone(struct tb_switch *sw)
+{
+	struct tb_port *port;
+	int gone = 0;
+	u32 id;
+
+	tb_switch_for_each_port(sw, port) {
+		struct tb_switch *peer;
+		int ret;
+
+		if (!tb_port_has_remote(port))
+			continue;
+		peer = port->remote->sw;
+		if (peer->is_unplugged)
+			continue;
+
+		ret = tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1);
+		if (ret == -ENOTCONN || ret == -ETIMEDOUT) {
+			tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
+			tb_cio_mark_unplugged(peer);
+			gone++;
+			continue;
+		}
+		if (ret)
+			return ret;
+
+		ret = tb_cio_retire_gone(peer);
+		if (ret < 0)
+			return ret;
+		gone += ret;
+	}
+	return gone;
+}
+
+/*
  * Only the host side has to come back. Routers that left or lost power during
  * the sleep are marked unplugged by the router resume, and their tunnels are
- * skipped here and retired at complete, as after a hot unplug.
+ * skipped here and retired at complete, as after a hot unplug. One that leaves
+ * between that resume and the end of the replay is no different.
  */
 static void tb_cio_test_usb3_back(struct tb *tb, struct tb_tunnel *tunnel, bool restarted);
 
@@ -141,6 +285,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 	const char *step;
 	bool restarted;
 	u64 uid = 0;
+	u32 id;
 	int ret;
 
 	lockdep_assert_held(&tb->lock);
@@ -201,6 +346,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		goto fail;
 	tb_restore_children(tb->root_switch);
 	step = "tunnel replay";
+replay:
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
 		if (tb_tunnel_is_invalid(tunnel)) {
 			tb_tunnel_info(tunnel, "lost during CIO sleep\n");
@@ -212,8 +358,15 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		/* After a refused sleep the hops left enabled are found, not written. */
 		tunnel->sleep_lost = restarted;
 		ret = tb_tunnel_wake(tunnel);
-		if (ret)
-			goto fail;
+		if (ret) {
+			/* Only a wake can lose a router, and only behind a host that answers. */
+			if (!host_pci_lost ||
+			    tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||
+			    tb_cio_retire_gone(tb->root_switch) <= 0)
+				goto fail;
+			tb_warn(tb, "CIO wake: a router left during the tunnel replay (%d)\n", ret);
+			goto replay;
+		}
 		tb_cio_test_usb3_back(tb, tunnel, restarted);	/* TEST */
 	}
 	tb_switch_enter_redrive(tb->root_switch);
@@ -441,6 +594,45 @@ int tb_cio_wake(struct tb *tb, bool *host_pci_lost)
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake, "thunderbolt_apple");
 
+/*
+ * Retire downstream routers and close the CIO sleep transaction after a failed
+ * tb_cio_wake() or controller restart so system resume can finish without
+ * panicking and the lost-link path can restart the port. When the NHI is
+ * already marked going_away (the controller did not come back), leave the
+ * control channel stopped so later teardown touches no NHI rings.
+ */
+void tb_cio_wake_abort_to_lost(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *port;
+
+	guard(mutex)(&tb->lock);
+	if (!tcm->cio_prepared)
+		return;
+	if (tcm->cio_ctl_stopped) {
+		if (!tb->nhi->going_away)
+			tb_ctl_start(tb->ctl);
+		tcm->cio_ctl_stopped = false;
+	}
+	tb_switch_for_each_port(tb->root_switch, port) {
+		if (tb_port_is_null(port) && tb_port_has_remote(port))
+			tb_cio_mark_unplugged(port->remote->sw);
+	}
+	tcm->cio_router.valid = false;
+	tcm->cio_host_slept = false;
+	tcm->cio_changed = false;
+	WRITE_ONCE(tcm->cio_wake_aborted, true);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_abort_to_lost, "thunderbolt_apple");
+
+bool tb_cio_wake_aborted(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	return tb->cm_ops == &tb_cm_ops && READ_ONCE(tcm->cio_wake_aborted);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_wake_aborted, "thunderbolt_apple");
+
 void tb_cio_sleep_complete(struct tb *tb)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -455,12 +647,22 @@ void tb_cio_sleep_complete(struct tb *tb)
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list)
 		tb_tunnel_sleep_complete(tunnel);
 	tcm->cio_prepared = false;
+	if (tcm->cio_wake_aborted) {
+		tcm->cio_dp_released = false;
+		tcm->cio_bw_pending = 0;
+		tcm->resume_cleanup_pending = true;
+		return;
+	}
 	tcm->hotplug_active = true;
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
 		tb_restore_dp_resources(tb->root_switch);
-		tcm->dp_tunnel_pending = false;
-		tb_tunnel_dp(tb);
+		/*
+		 * Let tb_complete() or tb_cio_sleep_refused() queue DP pairing on
+		 * tb->wq after tb_resume_cleanup() and tb_scan_switch() instead of
+		 * stalling dpm_complete() on DP/USB3 bandwidth negotiation.
+		 */
+		tcm->dp_tunnel_pending = true;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (tcm->cio_bw_pending & BIT(i))
@@ -471,3 +673,31 @@ void tb_cio_sleep_complete(struct tb *tb)
 	tcm->resume_cleanup_pending = true;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_complete, "thunderbolt_apple");
+
+/*
+ * A prepare refused at or after tb_cio_sleep_prepare(): nothing slept, but the PM core
+ * calls no complete for the refusing device, so do here what tb_complete() would. Peers
+ * released for the sleep still have their links up: unregister them and rescan, which
+ * finds them again. Without a transaction open it is an ordinary rescan.
+ */
+void tb_cio_sleep_refused(struct tb *tb)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+
+	tb_cio_sleep_complete(tb);
+	scoped_guard(mutex, &tb->lock) {
+		if (tcm->resume_cleanup_pending) {
+			tb_resume_cleanup(tb);
+			tcm->resume_cleanup_pending = false;
+		}
+	}
+	tb_domain_unregister_unplugged_xdomains(tb);
+	guard(mutex)(&tb->lock);
+	/* Not while the connection manager stops, or before it scans at all. */
+	if (tcm->hotplug_active && !tcm->stopping) {
+		tb_scan_switch(tb->root_switch);
+		if (tcm->dp_tunnel_pending)
+			tb_queue_dp_tunnels(tb);
+	}
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_refused, "thunderbolt_apple");

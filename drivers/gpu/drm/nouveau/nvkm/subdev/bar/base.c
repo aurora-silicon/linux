@@ -26,8 +26,9 @@
 void
 nvkm_bar_flush(struct nvkm_bar *bar)
 {
-	if (bar && bar->func->flush)
-		bar->func->flush(bar);
+	if (!bar || !bar->func->flush || nvkm_device_is_gone(bar->subdev.device))
+		return;
+	bar->func->flush(bar);
 }
 
 struct nvkm_vmm *
@@ -146,5 +147,7 @@ nvkm_bar_ctor(const struct nvkm_bar_func *func, struct nvkm_device *device,
 {
 	nvkm_subdev_ctor(&nvkm_bar, device, type, inst, &bar->subdev);
 	bar->func = func;
+	if (nvkm_device_bar_nonposted(device, NVKM_BAR1_FB))
+		bar->iomap_uncached = true;
 	spin_lock_init(&bar->lock);
 }

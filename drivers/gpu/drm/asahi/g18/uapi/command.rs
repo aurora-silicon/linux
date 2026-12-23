@@ -68,7 +68,7 @@ pub(crate) const RENDER_G18_RESOURCES: u32 = 1 << 25;
 pub(crate) const UAPI_ATTACHMENT_SIZE: usize = 24;
 pub(crate) const UAPI_MAX_ATTACHMENTS: usize = 16;
 pub(crate) const UAPI_MAX_HARDWARE_COMMANDS: u32 = 64;
-// Match the image/framebuffer limit advertised by Honeykrisp. Storage is
+// Match the image/framebuffer limit advertised by Borealis. Storage is
 // sized from each submission; this is a format limit, not a demo window cap.
 pub(crate) const M5_MAX_RENDER_DIMENSION: u32 = 16384;
 pub(crate) const UAPI_BARRIER_NONE: u16 = 0xffff;
@@ -91,11 +91,14 @@ const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
 const RENDER_NO_VERTEX_CLUSTERING: u32 = 1 << 2;
 const RENDER_RSRC_SPEC_HI: u32 = 1 << 4;
 const RENDER_DBIAS_IS_INT: u32 = 1 << 18;
+/// `DRM_ASAHI_RENDER_FRAGMENT_BARRIERS`.
+pub(crate) const RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;
 const RENDER_FLAGS: u32 = RENDER_VERTEX_SCRATCH
     | RENDER_PROCESS_EMPTY_TILES
     | RENDER_NO_VERTEX_CLUSTERING
     | RENDER_RSRC_SPEC_HI
     | RENDER_DBIAS_IS_INT
+    | RENDER_FRAGMENT_BARRIERS
     // Private, opt-in matched-workload diagnostic. Ordinary builds reject it.
     | if cfg!(g17p_aux_fb_small_probe) { 1 << 31 } else { 0 }
     | if cfg!(g17p_mcache_aperture_probe) { 1 << 30 } else { 0 };
@@ -706,7 +709,7 @@ impl QueueUscWindow {
             .checked_add((tagged_offset & !7) as u64)
             .ok_or(UapiTranslateError::ProgramOffset)?;
         require_range(address_space, allocation, 4, GpuAccess::Read)?;
-        // Honeykrisp carries resource metadata in the low three UAPI bits,
+        // Borealis carries resource metadata in the low three UAPI bits,
         // but G17P's native 3D command strips those bits before programming
         // every BG/EOT/partial USC address. Preserving bit 2 launched four
         // bytes into the instruction stream and contradicted all complete

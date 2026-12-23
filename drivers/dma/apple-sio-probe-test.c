@@ -29,16 +29,17 @@ static void sio_probe_nodes_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, apple_sio_probe_test));
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct device_node *np __free(device_node) = of_find_node_by_path(cases[i].path);
 		struct platform_device *pdev;
 		u64 mask;
 
+		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", cases[i].path);
 		pdev = kunit_platform_device_alloc(test, "apple-sio-probe-test", i);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
-		/* The device's release drops this reference */
-		pdev->dev.of_node = of_find_node_by_path(cases[i].path);
-		KUNIT_ASSERT_NOT_NULL_MSG(test, pdev->dev.of_node, "%s", cases[i].path);
+		platform_device_set_of_node(pdev, np);
 		mask = pdev->dev.coherent_dma_mask;
 		KUNIT_EXPECT_EQ_MSG(test, sio_probe(pdev), cases[i].err, "%s", cases[i].path);
+		platform_device_set_of_node(pdev, NULL);
 		/* Bad protocol tables are refused before DMA setup. */
 		if (cases[i].err == -ENODEV)
 			KUNIT_EXPECT_EQ_MSG(test, pdev->dev.coherent_dma_mask, mask, "%s",
@@ -76,9 +77,34 @@ static void sio_match_data_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sio_hw_t8140.firmware_only);
 }
 
+static void sio_suspend_skips_failed_probe_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct sio_data *sio;
+
+	pdev = kunit_platform_device_alloc(test, "apple-sio-rpm-test", 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	sio->dev = &pdev->dev;
+	sio->hw = &sio_hw_generic;
+	platform_set_drvdata(pdev, sio);
+
+	/* Uninitialized or failed RTKit handle must not be dereferenced. */
+	KUNIT_EXPECT_EQ(test, sio_suspend(&pdev->dev), -EBUSY);
+	sio->rtk = ERR_PTR(-EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, sio_suspend(&pdev->dev), -EBUSY);
+
+	/* Failed-probe unwind marks removing before runtime PM disables. */
+	sio->rtk = (struct apple_rtkit *)0x1;
+	WRITE_ONCE(sio->removing, true);
+	KUNIT_EXPECT_EQ(test, sio_suspend(&pdev->dev), -EBUSY);
+}
+
 static struct kunit_case sio_probe_test_cases[] = {
 	KUNIT_CASE(sio_probe_nodes_test),
 	KUNIT_CASE(sio_match_data_test),
+	KUNIT_CASE(sio_suspend_skips_failed_probe_test),
 	{}
 };
 

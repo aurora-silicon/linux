@@ -5,14 +5,17 @@
  * Copyright (C) 2013 ARM Ltd.
  */
 
+#include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/smp.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 
 #include <asm/cacheflush.h>
+#include <asm/cpufeature.h>
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
 #include <asm/io.h>
@@ -150,9 +153,17 @@ const struct cpu_operations smp_spin_table_ops = {
  * so a CPU leaving the kernel parks here instead: still coherent, interrupts
  * masked. From there it goes back through secondary_holding_pen, or, when the
  * platform suspends the system, it stops and takes its last WFI after the commit.
- * It is then started again at its reset vector. Stopping and starting a CPU is
- * SoC-specific, so a platform driver provides it. Until one has, CPU hotplug
- * fails cleanly, as on plain spin-table.
+ * On platforms with per-cluster power management at native EL2 (such as T6050),
+ * once every CPU in a secondary cluster is offline and parked, the platform
+ * driver may also stop that cluster's parked cores together through
+ * spin_table_power_off_cpus() and power-gate the cluster; its reset vector stays
+ * locked to the boot monitor, which returns cores to secondary_holding_pen when
+ * cluster_on() powers the cluster back up before cpu_boot(). Stopping and
+ * starting a CPU is SoC-specific, so a platform driver provides it
+ * (spin_table_set_power_ops()); until one has, a suspend that needs the parked
+ * CPUs stopped is refused. Parking and leaving the park need only
+ * cpu_soft_restart(): without KEXEC_CORE, CPU hotplug fails cleanly, as on
+ * plain spin-table.
  *
  * A CPU left awake at the commit can hang the machine, and the commit can't be
  * undone. So each parked CPU first answers a hold, while the suspend can still
@@ -171,8 +182,202 @@ static bool spin_table_stop_requested;
 static bool spin_table_stop_released;
 /* Stopped CPUs released to their last WFI ahead of the others: spin_table_release_cpus() */
 static struct cpumask spin_table_cpus_early;
+/* Targeted per-CPU requests for dynamic cluster power-down: spin_table_power_off_cpus() */
+static struct cpumask spin_table_cpus_hold_req;
+static struct cpumask spin_table_cpus_stop_req;
+static struct cpumask spin_table_cpus_release_req;
 
 #define SPIN_TABLE_WAIT_US	100000
+
+#if defined(CONFIG_HIBERNATION) && defined(CONFIG_KEXEC_CORE)
+/*
+ * Resuming from hibernation, the boot kernel takes its secondaries offline and
+ * then overwrites every page the image saved, the park and its cpumasks
+ * included. A CPU parked there would run on in memory that changes under it,
+ * and its translation tables with it. On that path a CPU leaving the kernel
+ * waits instead in a pen the image doesn't contain: the code and a slot per
+ * CPU in .data..nosave, run with the MMU off. arm64 resumes only an image of
+ * the kernel build that is running; with the boot kernel loaded at the image
+ * kernel's physical address (checked when the resume starts) the pen is at the
+ * same place in both, and the restored kernel reads what the boot kernel left
+ * there. It starts each CPU from the pen through secondary_holding_pen, as at
+ * boot. Nothing is powered off, so this needs no platform power ops.
+ */
+#define SPIN_TABLE_PEN_MAGIC	0x314e455034535053ULL	/* "SPS4PEN1" */
+#define SPIN_TABLE_PEN_HERE	0x45524548ULL		/* "HERE", from the pen */
+
+struct spin_table_pen_slot {
+	u64 release;	/* where the CPU goes; 0 holds it */
+	u64 here;	/* the CPU reached the pen */
+	u64 mpidr;
+} __aligned(ARCH_DMA_MINALIGN);
+
+static struct {
+	u64 magic;
+	u64 self;	/* this record's address in the kernel that wrote it */
+	unsigned long penned[BITS_TO_LONGS(NR_CPUS)];
+	struct spin_table_pen_slot slot[NR_CPUS];
+} spin_table_pen __nosavedata __aligned(ARCH_DMA_MINALIGN);
+
+static struct cpumask spin_table_cpus_penned;
+static bool spin_table_pen_requested;
+
+static void spin_table_pen_clean(void *start, size_t size)
+{
+	dcache_clean_inval_poc((unsigned long)start, (unsigned long)start + size);
+}
+
+/*
+ * Resuming from hibernation, before the boot kernel takes its secondaries offline.
+ * The restored kernel finds the pen only where it is in its own image, which holds
+ * when the boot kernel is loaded at the image kernel's physical address. arm64 can
+ * restore from a boot kernel placed elsewhere (@image_ttbr1, the image's
+ * swapper_pg_dir, is used for the jump), but there the pen's frames are image
+ * frames: the restore would overwrite them while the penned CPUs run from them with
+ * the MMU off. Refuse the resume then, as long as a CPU other than @primary (the
+ * one that stays online) would need the pen.
+ */
+int spin_table_hibernate_pen_begin(phys_addr_t image_ttbr1, int primary)
+{
+	phys_addr_t here = __pa_symbol(swapper_pg_dir);
+	int cpu;
+
+	/* No record of an earlier, abandoned resume may reach the restored kernel. */
+	spin_table_pen.magic = 0;
+	spin_table_pen_clean(&spin_table_pen, sizeof(spin_table_pen.magic));
+
+	if (image_ttbr1 != here) {
+		for_each_online_cpu(cpu) {
+			if (cpu == primary || get_cpu_ops(cpu) != &smp_rvbar_spin_table_ops)
+				continue;
+			pr_err("hibernation: the image's kernel ran at another physical address (swapper_pg_dir %pa, here %pa): spin-table CPUs cannot wait in this kernel's pen, resume refused\n",
+			       &image_ttbr1, &here);
+			return -EINVAL;
+		}
+		return 0;
+	}
+	WRITE_ONCE(spin_table_pen_requested, true);
+	return 0;
+}
+
+/*
+ * After they went offline. With all of them frozen, the restored kernel finds the
+ * record; otherwise the resume is abandoned and they go back online from the pen.
+ */
+void spin_table_hibernate_pen_end(bool frozen)
+{
+	unsigned int cpu;
+
+	WRITE_ONCE(spin_table_pen_requested, false);
+	if (!frozen || cpumask_empty(&spin_table_cpus_penned))
+		return;
+
+	memset(spin_table_pen.penned, 0, sizeof(spin_table_pen.penned));
+	for_each_cpu(cpu, &spin_table_cpus_penned)
+		__set_bit(cpu, spin_table_pen.penned);
+	spin_table_pen.self = __pa_symbol(&spin_table_pen);
+	spin_table_pen.magic = SPIN_TABLE_PEN_MAGIC;
+	spin_table_pen_clean(&spin_table_pen, offsetof(typeof(spin_table_pen), slot));
+	pr_debug("hibernation: %u CPUs wait outside the image\n",
+		 cpumask_weight(&spin_table_cpus_penned));
+}
+
+/*
+ * In the restored kernel, right after the image took over: the CPUs the image parked
+ * before its snapshot are in the boot kernel's pen now.
+ */
+void spin_table_hibernate_restored(void)
+{
+	unsigned int cpu, found = 0;
+
+	if (spin_table_pen.magic != SPIN_TABLE_PEN_MAGIC)
+		return;
+	spin_table_pen.magic = 0;
+	spin_table_pen_clean(&spin_table_pen, sizeof(spin_table_pen.magic));
+	if (spin_table_pen.self != __pa_symbol(&spin_table_pen)) {
+		pr_err("hibernation: the boot kernel's CPU pen was at %#llx, not here: its CPUs stay offline\n",
+		       spin_table_pen.self);
+		return;
+	}
+
+	cpumask_clear(&spin_table_cpus_penned);
+	for_each_present_cpu(cpu) {
+		if (!test_bit(cpu, spin_table_pen.penned))
+			continue;
+		if (spin_table_pen.slot[cpu].mpidr != cpu_logical_map(cpu)) {
+			pr_err("hibernation: CPU%u: the pen holds MPIDR %#llx, not %#llx\n", cpu,
+			       spin_table_pen.slot[cpu].mpidr, cpu_logical_map(cpu));
+			continue;
+		}
+		cpumask_clear_cpu(cpu, &spin_table_cpus_parked);
+		cpumask_clear_cpu(cpu, &spin_table_cpus_held);
+		cpumask_clear_cpu(cpu, &spin_table_cpus_unpark);
+		cpumask_clear_cpu(cpu, &spin_table_cpus_off);
+		cpumask_set_cpu(cpu, &spin_table_cpus_penned);
+		found++;
+	}
+	pr_debug("hibernation: %u CPUs start from the boot kernel's pen\n", found);
+}
+
+/* Leaves the kernel for the pen; the boot CPU waits for it to arrive (cpu_kill). */
+static void __noreturn smp_rvbar_spin_table_pen(unsigned int cpu, u64 mpidr)
+{
+	struct spin_table_pen_slot *slot = &spin_table_pen.slot[cpu];
+	typeof(cpu_soft_restart) *restart;
+
+	slot->release = 0;
+	slot->here = 0;
+	slot->mpidr = mpidr;
+	spin_table_pen_clean(slot, sizeof(*slot));
+	cpumask_set_cpu(cpu, &spin_table_cpus_penned);
+
+	cpu_install_idmap();
+	restart = (void *)__pa_symbol(cpu_soft_restart);
+	restart(0, __pa_symbol(spin_table_hibernate_pen), __pa_symbol(slot), 0, 0);
+	unreachable();
+}
+
+static bool spin_table_pen_arrived(unsigned int cpu)
+{
+	struct spin_table_pen_slot *slot = &spin_table_pen.slot[cpu];
+
+	/* Written with the MMU off: drop any copy of the line before reading. */
+	dcache_inval_poc((unsigned long)slot, (unsigned long)(slot + 1));
+	return READ_ONCE(slot->here) == SPIN_TABLE_PEN_HERE;
+}
+
+/* Starts a CPU waiting in the pen; it goes on to secondary_holding_pen. */
+static void spin_table_pen_release(unsigned int cpu)
+{
+	struct spin_table_pen_slot *slot = &spin_table_pen.slot[cpu];
+
+	WRITE_ONCE(slot->release, __pa_symbol(secondary_holding_pen));
+	spin_table_pen_clean(slot, sizeof(*slot));
+}
+#else
+static const bool spin_table_pen_requested;
+static struct cpumask spin_table_cpus_penned;
+
+static void smp_rvbar_spin_table_pen(unsigned int cpu, u64 mpidr)
+{
+}
+
+static bool spin_table_pen_arrived(unsigned int cpu)
+{
+	return false;
+}
+
+static void spin_table_pen_release(unsigned int cpu)
+{
+}
+
+#ifdef CONFIG_HIBERNATION
+/* Without cpu_soft_restart() a CPU cannot leave the kernel: nothing to keep. */
+int spin_table_hibernate_pen_begin(phys_addr_t image_ttbr1, int primary) { return 0; }
+void spin_table_hibernate_pen_end(bool frozen) {}
+void spin_table_hibernate_restored(void) {}
+#endif
+#endif
 
 int spin_table_set_power_ops(const struct spin_table_power_ops *ops)
 {
@@ -222,8 +427,16 @@ int spin_table_hold_parked(void)
 	int us, ret;
 	unsigned int cpu;
 
-	for_each_present_cpu(cpu)
+	if (!READ_ONCE(spin_table_power))
+		return -EOPNOTSUPP;
+
+	/* No CPU restarted from here to the wake may pass the pen without its own bring-up. */
+	write_pen_release(INVALID_HWID);
+
+	for_each_present_cpu(cpu) {
+		cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
 		WRITE_ONCE(spin_table_hold_error[cpu], 0);
+	}
 	WRITE_ONCE(spin_table_hold_generation, READ_ONCE(spin_table_hold_generation) + 1);
 	WRITE_ONCE(spin_table_hold_requested, true);
 	dsb(ish);
@@ -241,6 +454,7 @@ int spin_table_hold_parked(void)
 
 	return -ETIMEDOUT;
 held:
+	/* Pairs with smp_store_release() after spin_table_hold_error[cpu] is written. */
 	smp_rmb();
 	for_each_present_cpu(cpu) {
 		ret = READ_ONCE(spin_table_hold_error[cpu]);
@@ -291,6 +505,155 @@ bool spin_table_cpu_tracked_off(unsigned int cpu)
 	return cpumask_test_cpu(cpu, &spin_table_cpus_off);
 }
 
+void spin_table_parked_mask(struct cpumask *dst)
+{
+	cpumask_copy(dst, &spin_table_cpus_parked);
+}
+
+bool spin_table_cpu_penned(unsigned int cpu)
+{
+	return cpumask_test_cpu(cpu, &spin_table_cpus_penned);
+}
+
+static bool spin_table_mask_held(const struct cpumask *cpus, u32 gen)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, cpus) {
+		if (!cpumask_test_cpu(cpu, &spin_table_cpus_held))
+			return false;
+		/* Pairs with smp_store_release() in smp_rvbar_spin_table_hold(). */
+		if (smp_load_acquire(&spin_table_held_generation[cpu]) != gen)
+			return false;
+	}
+	return true;
+}
+
+static void spin_table_unhold_cpus(const struct cpumask *cpus)
+{
+	unsigned int cpu;
+	int us;
+
+	for_each_cpu(cpu, cpus)
+		cpumask_clear_cpu(cpu, &spin_table_cpus_hold_req);
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < SPIN_TABLE_WAIT_US; us++) {
+		if (!cpumask_intersects(cpus, &spin_table_cpus_held))
+			return;
+		udelay(1);
+	}
+}
+
+/*
+ * Transition only the parked CPUs in @cpus from the park through cpu_hold(),
+ * cpu_stop(), spin_table_cpus_off, and cpu_off() (deep WFI), without touching
+ * the global system-sleep flags or any CPU outside @cpus.
+ *
+ * Caller holds the CPU hotplug write lock (e.g. from cpu_kill()).
+ */
+int spin_table_power_off_cpus(const struct cpumask *cpus)
+{
+	const struct spin_table_power_ops *ops = READ_ONCE(spin_table_power);
+	unsigned int cpu;
+	u32 gen;
+	int us, ret = 0;
+
+	if (!ops || !ops->cpu_stop || !ops->cpu_off)
+		return -EOPNOTSUPP;
+	if (cpumask_empty(cpus))
+		return 0;
+
+	for_each_cpu(cpu, cpus) {
+		if (cpu_online(cpu) ||
+		    !cpumask_test_cpu(cpu, &spin_table_cpus_parked) ||
+		    cpumask_test_cpu(cpu, &spin_table_cpus_off) ||
+		    cpumask_test_cpu(cpu, &spin_table_cpus_penned))
+			return -EBUSY;
+	}
+
+	/* No CPU restarted later may slip past the pen without its own bring-up. */
+	write_pen_release(INVALID_HWID);
+
+	for_each_cpu(cpu, cpus) {
+		cpumask_clear_cpu(cpu, &spin_table_cpus_stop_req);
+		cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
+		WRITE_ONCE(spin_table_hold_error[cpu], 0);
+	}
+
+	gen = READ_ONCE(spin_table_hold_generation) + 1;
+	WRITE_ONCE(spin_table_hold_generation, gen);
+	for_each_cpu(cpu, cpus)
+		cpumask_set_cpu(cpu, &spin_table_cpus_hold_req);
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < SPIN_TABLE_WAIT_US; us++) {
+		if (spin_table_mask_held(cpus, gen))
+			goto held;
+		udelay(1);
+	}
+	if (spin_table_mask_held(cpus, gen))
+		goto held;
+
+	spin_table_unhold_cpus(cpus);
+	return -ETIMEDOUT;
+
+held:
+	/* Pairs with smp_store_release() after spin_table_hold_error[cpu] is written. */
+	smp_rmb();
+	for_each_cpu(cpu, cpus) {
+		ret = READ_ONCE(spin_table_hold_error[cpu]);
+		if (ret) {
+			spin_table_unhold_cpus(cpus);
+			return ret;
+		}
+	}
+
+	for_each_cpu(cpu, cpus)
+		cpumask_set_cpu(cpu, &spin_table_cpus_stop_req);
+	dsb(ish);
+	sev();
+
+	for (us = 0; us < SPIN_TABLE_WAIT_US; us++) {
+		if (!cpumask_intersects(cpus, &spin_table_cpus_parked) &&
+		    cpumask_subset(cpus, &spin_table_cpus_off))
+			goto stopped;
+		udelay(1);
+	}
+	if (!cpumask_intersects(cpus, &spin_table_cpus_parked) &&
+	    cpumask_subset(cpus, &spin_table_cpus_off))
+		goto stopped;
+
+	/*
+	 * Any CPU that already saw stop_req may still be inside cpu_stop() and
+	 * about to enter spin_table_cpus_off: set release_req for every CPU in
+	 * @cpus first (ordered ahead of clearing hold_req so an unheld CPU
+	 * always sees and clears its own release_req on hold exit).
+	 */
+	for_each_cpu(cpu, cpus) {
+		cpumask_clear_cpu(cpu, &spin_table_cpus_stop_req);
+		cpumask_set_cpu(cpu, &spin_table_cpus_release_req);
+	}
+	/* Order release_req visible before clearing hold_req. */
+	smp_wmb();
+	for_each_cpu(cpu, cpus) {
+		if (!cpumask_test_cpu(cpu, &spin_table_cpus_off))
+			cpumask_clear_cpu(cpu, &spin_table_cpus_hold_req);
+	}
+	dsb(ish);
+	sev();
+	return -ETIMEDOUT;
+
+stopped:
+	for_each_cpu(cpu, cpus)
+		cpumask_set_cpu(cpu, &spin_table_cpus_release_req);
+	dsb(ish);
+	sev();
+	return 0;
+}
+
 static bool spin_table_pen_deep_armed, spin_table_pen_el1_on;
 
 void spin_table_pen_deep_arm(bool on)
@@ -331,10 +694,15 @@ void spin_table_stop_finished(void)
 	/* Before any CPU is started again: the pen must let them boot. */
 	if (secondary_pen_deep)
 		spin_table_pen_deep_set(0);
+	/* ...but only the one its bring-up releases (cores started early wait in the pen). */
+	write_pen_release(INVALID_HWID);
 	WRITE_ONCE(spin_table_hold_requested, false);
 	WRITE_ONCE(spin_table_stop_requested, false);
 	WRITE_ONCE(spin_table_stop_released, false);
 	cpumask_clear(&spin_table_cpus_early);
+	cpumask_clear(&spin_table_cpus_hold_req);
+	cpumask_clear(&spin_table_cpus_stop_req);
+	cpumask_clear(&spin_table_cpus_release_req);
 	cpumask_or(&spin_table_cpus_off, &spin_table_cpus_off, &spin_table_cpus_parked);
 	cpumask_clear(&spin_table_cpus_parked);
 	cpumask_clear(&spin_table_cpus_held);
@@ -349,14 +717,25 @@ static int smp_rvbar_spin_table_cpu_boot(unsigned int cpu)
 	/* The CPU may run straight into the pen: release it before it starts. */
 	write_pen_release(mpidr);
 
-	if (cpumask_test_cpu(cpu, &spin_table_cpus_off)) {
+	if (cpumask_test_and_clear_cpu(cpu, &spin_table_cpus_penned)) {
+		spin_table_pen_release(cpu);
+	} else if (cpumask_test_cpu(cpu, &spin_table_cpus_off)) {
+		if (spin_table_power->cluster_on) {
+			ret = spin_table_power->cluster_on(mpidr);
+			if (ret) {
+				write_pen_release(INVALID_HWID);
+				return ret;
+			}
+		}
 		/*
 		 * Still off until it runs smp_rvbar_spin_table_postboot(): a start that times out
 		 * leaves it here, so another online attempt pulses it again.
 		 */
 		ret = spin_table_power->cpu_on(mpidr);
-		if (ret)
+		if (ret) {
+			write_pen_release(INVALID_HWID);
 			return ret;
+		}
 	} else if (cpumask_test_cpu(cpu, &spin_table_cpus_parked)) {
 		cpumask_set_cpu(cpu, &spin_table_cpus_unpark);
 	}
@@ -374,10 +753,11 @@ static bool smp_rvbar_spin_table_cpu_can_disable(unsigned int cpu)
 
 static int smp_rvbar_spin_table_cpu_disable(unsigned int cpu)
 {
-	if (!IS_ENABLED(CONFIG_KEXEC_CORE))
-		return -EOPNOTSUPP;
-
-	return READ_ONCE(spin_table_power) ? 0 : -EOPNOTSUPP;
+	/*
+	 * A parked CPU comes back through cpu_soft_restart(). Only stopping it for a
+	 * suspend needs the platform's power ops (spin_table_hold_parked()).
+	 */
+	return IS_ENABLED(CONFIG_KEXEC_CORE) ? 0 : -EOPNOTSUPP;
 }
 
 #ifdef CONFIG_KEXEC_CORE
@@ -396,12 +776,13 @@ static void smp_rvbar_spin_table_restart(void)
 }
 #endif
 
-/* Held until the commit's stop, or until a refusal sends it back to the park. */
+/* Held until the commit's or cluster's stop, or until unheld back to the park. */
 static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 {
 	u32 generation = 0;
 
-	while (READ_ONCE(spin_table_hold_requested)) {
+	while (READ_ONCE(spin_table_hold_requested) ||
+	       cpumask_test_cpu(cpu, &spin_table_cpus_hold_req)) {
 		u32 requested = READ_ONCE(spin_table_hold_generation);
 
 		if (generation != requested) {
@@ -412,15 +793,22 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 			smp_store_release(&spin_table_held_generation[cpu], generation);
 			cpumask_set_cpu(cpu, &spin_table_cpus_held);
 		}
-		if (READ_ONCE(spin_table_stop_requested)) {
+		if (READ_ONCE(spin_table_stop_requested) ||
+		    cpumask_test_cpu(cpu, &spin_table_cpus_stop_req)) {
 			spin_table_power->cpu_stop(mpidr);
 			cpumask_set_cpu(cpu, &spin_table_cpus_off);
 			cpumask_clear_cpu(cpu, &spin_table_cpus_held);
+			cpumask_clear_cpu(cpu, &spin_table_cpus_hold_req);
+			cpumask_clear_cpu(cpu, &spin_table_cpus_stop_req);
+			/* Order spin_table_cpus_off visible before clearing parked. */
+			smp_wmb();
 			cpumask_clear_cpu(cpu, &spin_table_cpus_parked);
 
 			while (!READ_ONCE(spin_table_stop_released) &&
-			       !cpumask_test_cpu(cpu, &spin_table_cpus_early))
+			       !cpumask_test_cpu(cpu, &spin_table_cpus_early) &&
+			       !cpumask_test_cpu(cpu, &spin_table_cpus_release_req))
 				wfe();
+			cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
 			spin_table_power->cpu_off(mpidr);
 		}
 		wfe();
@@ -428,6 +816,7 @@ static void smp_rvbar_spin_table_hold(unsigned int cpu, u64 mpidr)
 
 	if (spin_table_power->cpu_restore)
 		spin_table_power->cpu_restore(mpidr);
+	cpumask_clear_cpu(cpu, &spin_table_cpus_release_req);
 	cpumask_clear_cpu(cpu, &spin_table_cpus_held);
 }
 
@@ -436,15 +825,19 @@ static void smp_rvbar_spin_table_cpu_die(unsigned int cpu)
 	u64 mpidr = cpu_logical_map(cpu);
 
 	/* The early-boot and crash paths get here without hotplug support. */
-	if (!READ_ONCE(spin_table_power) || !IS_ENABLED(CONFIG_KEXEC_CORE)) {
+	if (!IS_ENABLED(CONFIG_KEXEC_CORE)) {
 		while (1)
 			wfe();
 	}
 
+	if (READ_ONCE(spin_table_pen_requested))
+		smp_rvbar_spin_table_pen(cpu, mpidr);
+
 	cpumask_set_cpu(cpu, &spin_table_cpus_parked);
 
 	while (!cpumask_test_cpu(cpu, &spin_table_cpus_unpark)) {
-		if (READ_ONCE(spin_table_hold_requested))
+		if (READ_ONCE(spin_table_hold_requested) ||
+		    cpumask_test_cpu(cpu, &spin_table_cpus_hold_req))
 			smp_rvbar_spin_table_hold(cpu, mpidr);
 		wfe();
 	}
@@ -457,13 +850,17 @@ static void smp_rvbar_spin_table_cpu_die(unsigned int cpu)
 
 static int smp_rvbar_spin_table_cpu_kill(unsigned int cpu)
 {
+	const struct spin_table_power_ops *ops;
 	int us;
 
-	if (!READ_ONCE(spin_table_power))
-		return 0;
-
 	for (us = 0; us < SPIN_TABLE_WAIT_US; us += 10) {
-		if (cpumask_test_cpu(cpu, &spin_table_cpus_parked))
+		if (cpumask_test_cpu(cpu, &spin_table_cpus_parked)) {
+			ops = READ_ONCE(spin_table_power);
+			if (ops && ops->cpu_killed)
+				ops->cpu_killed(cpu_logical_map(cpu));
+			return 0;
+		}
+		if (cpumask_test_cpu(cpu, &spin_table_cpus_penned) && spin_table_pen_arrived(cpu))
 			return 0;
 		udelay(10);
 	}
@@ -473,7 +870,19 @@ static int smp_rvbar_spin_table_cpu_kill(unsigned int cpu)
 
 static void smp_rvbar_spin_table_postboot(void)
 {
-	cpumask_clear_cpu(smp_processor_id(), &spin_table_cpus_off);
+	bool was_off;
+
+	/*
+	 * Close the pen behind this CPU. Left at its MPIDR, the next restart at the reset vector
+	 * (after a sleep's commit, or a platform that starts every core at once at the wake)
+	 * lets it straight through the pen into secondary_startup ahead of its own bring-up,
+	 * with the secondary_data of its last boot: it then runs as that CPU with no STARTING
+	 * callbacks run, e.g. without a tick device.
+	 */
+	write_pen_release(INVALID_HWID);
+	was_off = cpumask_test_and_clear_cpu(smp_processor_id(), &spin_table_cpus_off);
+	if (was_off)
+		arm64_impdef_cpu_reset_restore();
 	if (READ_ONCE(spin_table_power) && spin_table_power->cpu_restore)
 		spin_table_power->cpu_restore(read_cpuid_mpidr() & MPIDR_HWID_BITMASK);
 }
@@ -503,4 +912,17 @@ bool spin_table_cpus_stuck(void)
 			return true;
 	return false;
 }
+
+#ifdef CONFIG_HIBERNATION
+/*
+ * For a hibernation that only holds without the pen. With it the kernel that
+ * resumes an image takes its offlined CPUs out of the memory the restore
+ * overwrites before it starts (spin_table_hibernate_pen_begin()), and the
+ * restored kernel starts them from there.
+ */
+bool spin_table_hibernate_cpus_stuck(void)
+{
+	return !IS_ENABLED(CONFIG_KEXEC_CORE) && spin_table_cpus_stuck();
+}
+#endif
 #endif /* CONFIG_HOTPLUG_CPU */

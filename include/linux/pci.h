@@ -363,6 +363,8 @@ struct pci_dev {
 	struct pci_slot	*slot;		/* Physical slot this device is in */
 
 	unsigned int	devfn;		/* Encoded device & function index */
+	/* Bridge secondary bus number at FW/OS handoff */
+	unsigned char	fw_sec_busnr;
 	unsigned short	vendor;
 	unsigned short	device;
 	unsigned short	subsystem_vendor;
@@ -438,6 +440,9 @@ struct pci_dev {
 	u16		l1ss;		/* L1SS Capability pointer */
 #ifdef CONFIG_PCIEASPM
 	struct pcie_link_state	*link_state;	/* ASPM link state */
+	struct work_struct	aspm_pm_work;	/* Deferred D0 ASPM recheck */
+	u8			aspm_pcipm_deferred; /* PCI-PM L1SS awaiting D0 */
+	u8			aspm_l1ss_resync; /* Hardware L1SS changed in atomic restore */
 	unsigned int	aspm_l0s_support:1;	/* ASPM L0s support */
 	unsigned int	aspm_l1_support:1;	/* ASPM L1 support */
 	unsigned int	ltr_path:1;	/* Latency Tolerance Reporting
@@ -612,7 +617,10 @@ static inline struct pci_dev *pci_physfn(struct pci_dev *dev)
 
 struct pci_dev *pci_alloc_dev(struct pci_bus *bus);
 
-#define	to_pci_dev(n) container_of(n, struct pci_dev, dev)
+static inline struct pci_dev *to_pci_dev(const struct device *dev)
+{
+	return container_of(dev, struct pci_dev, dev);
+}
 #define for_each_pci_dev(d) while ((d = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, d)) != NULL)
 #define for_each_pci_dev_reverse(d) \
 	while ((d = pci_get_device_reverse(PCI_ANY_ID, PCI_ANY_ID, d)) != NULL)
@@ -654,6 +662,19 @@ struct pci_host_bridge {
 	int (*enable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	void (*disable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	int (*reset_root_port)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+	/*
+	 * Called when a device reaches PCI_D0. May be invoked with pci_bus_sem
+	 * held or from PM resume paths, so implementations must not take PCI
+	 * core locks inline (schedule work instead).
+	 */
+	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+	/*
+	 * True while the host owns configuration recovery for a device
+	 * unavailable during system resume. Called as early as noirq.
+	 * The host must restore it or arrange its re-enumeration.
+	 */
+	bool (*resume_config_unavailable)(struct pci_host_bridge *bridge,
+					  struct pci_dev *dev);
 	void		*release_data;
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
@@ -676,6 +697,8 @@ struct pci_host_bridge {
 	 * Immutable after probing; driver-coordinated resets remain permitted.
 	 */
 	unsigned int	reset_sensitive:1;
+	/* Keep firmware-assigned bus numbers on this host bridge hierarchy. */
+	unsigned int	no_reassign_bus:1;
 
 	/* Resource alignment requirements */
 	resource_size_t (*align_resource)(struct pci_dev *dev,
@@ -1484,7 +1507,7 @@ int pcie_set_mps(struct pci_dev *dev, int mps);
 u32 pcie_bandwidth_available(struct pci_dev *dev, struct pci_dev **limiting_dev,
 			     enum pci_bus_speed *speed,
 			     enum pcie_link_width *width);
-int pcie_link_speed_mbps(struct pci_dev *pdev);
+int pcie_link_bandwidth_mbps(struct pci_dev *pdev);
 void pcie_print_link_status(struct pci_dev *dev);
 int pcie_reset_flr(struct pci_dev *dev, bool probe);
 int pcie_flr(struct pci_dev *dev);
@@ -1923,12 +1946,14 @@ static inline int pci_irqd_intx_xlate(struct irq_domain *d,
 #ifdef CONFIG_PCIEPORTBUS
 extern bool pcie_ports_disabled;
 extern bool pcie_ports_native;
+extern bool pcie_ports_dpc_native;
 
 int pcie_set_target_speed(struct pci_dev *port, enum pci_bus_speed speed_req,
 			  bool use_lt);
 #else
 #define pcie_ports_disabled	true
 #define pcie_ports_native	false
+#define pcie_ports_dpc_native	false
 
 static inline int pcie_set_target_speed(struct pci_dev *port,
 					enum pci_bus_speed speed_req,
@@ -1959,6 +1984,8 @@ int pci_disable_link_state(struct pci_dev *pdev, int state);
 int pci_disable_link_state_locked(struct pci_dev *pdev, int state);
 int pci_enable_link_state(struct pci_dev *pdev, int state);
 int pci_enable_link_state_locked(struct pci_dev *pdev, int state);
+int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state);
+void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state);
 void pcie_no_aspm(void);
 bool pcie_aspm_support_enabled(void);
 bool pcie_aspm_enabled(struct pci_dev *pdev);
@@ -1971,10 +1998,24 @@ static inline int pci_enable_link_state(struct pci_dev *pdev, int state)
 { return 0; }
 static inline int pci_enable_link_state_locked(struct pci_dev *pdev, int state)
 { return 0; }
+static inline int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state)
+{ return 0; }
+static inline void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state) { }
 static inline void pcie_no_aspm(void) { }
 static inline bool pcie_aspm_support_enabled(void) { return false; }
 static inline bool pcie_aspm_enabled(struct pci_dev *pdev) { return false; }
 #endif
+
+int pcie_aspm_l1ss_sleep_begin_locked(struct pci_dev *pdev,
+				      struct pci_dev *child,
+				      int (*disable_fn)(void *data,
+							bool core_managed),
+				      void *data);
+int pcie_aspm_l1ss_sleep_end(struct pci_dev *pdev, struct pci_dev *child,
+			     int (*restore_fn)(void *data, bool core_managed),
+			     void *data);
+int pcie_aspm_l1ss_hw_exec(struct pci_dev *child, bool save_state,
+			   int (*fn)(void *data), void *data);
 
 #ifdef CONFIG_HOTPLUG_PCI
 void pci_hp_ignore_link_change(struct pci_dev *pdev);

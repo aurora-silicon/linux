@@ -26,7 +26,18 @@ struct dcp_parse_ctx {
 	/* External H17P candidates require separate publication/lookup proof. */
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
-	/* Desktop 26.6 uses zero placeholders for an unreported VRR range. */
+	/*
+	 * An external display's ColorElements, serialized, for timings that
+	 * list no ColorModes of their own. Set only by a processor that opts
+	 * in (M3 Max dcpext, firmware 14.7: shared_colors in iomfb_v14_7.c),
+	 * which rebuilds its catalog when either is published or withdrawn.
+	 */
+	const void *shared_colors;
+	u32 shared_colors_len;
+	/*
+	 * The firmware reports an unreported VRR range of the internal panel
+	 * as zero placeholders (dcp_fw_vrr_live()).
+	 */
 	bool zero_vrr_range_fallback;
 	/* Desktop 26.6 internal panels take a deadline at every timing. */
 	bool internal_present_deadline;
@@ -42,10 +53,15 @@ struct dcp_parse_ctx {
 	 */
 	bool sdr_default_rgb;
 	/*
-	 * A firmware 27 processor: it compresses a PQ element the timing lists
-	 * as needing DSC itself, so such an element is usable for PQ.
+	 * The modeset delegates compression of DSC-required elements to DCP.
 	 */
 	bool pq_dsc;
+	/*
+	 * Safe DSC-required SDR timings may be chosen as the external default
+	 * mode (DSC-capable external pipes; never one that refuses DSC, see
+	 * dcp_unclocked_refuses_dsc()).
+	 */
+	bool dsc_default;
 	/*
 	 * Size of the tiled display the sink reported (0 when untiled). Its
 	 * full-size timing needs DSC, which DCP runs itself, so that timing
@@ -83,8 +99,8 @@ enum dcp_color_eotf {
 enum dcp_color_format {
 	DCP_COLOR_FORMAT_RGB                 =  0, // "RGB"
 	DCP_COLOR_FORMAT_YCBCR420            =  1, // "YUV 4:2:0"
-	DCP_COLOR_FORMAT_YCBCR422            =  3, // "YUV 4:2:2"
-	DCP_COLOR_FORMAT_YCBCR444            =  2, // "YUV 4:4:4"
+	DCP_COLOR_FORMAT_YCBCR422            =  2, // "YUV 4:2:2"
+	DCP_COLOR_FORMAT_YCBCR444            =  3, // "YUV 4:4:4"
 	DCP_COLOR_FORMAT_DV_NATIVE           =  4, // "DolbyVision (native)"
 	DCP_COLOR_FORMAT_DV_HDMI             =  5, // "DolbyVision (HDMI)"
 	DCP_COLOR_FORMAT_YCBCR422_DP         =  6, // "YCbCr 4:2:2 (DP tunnel)"
@@ -136,6 +152,23 @@ struct dcp_color_mode {
 	u8 depth;
 };
 
+#define DCP_COLOR_FLAG_UNSAFE		(1U << 0)
+#define DCP_COLOR_FLAG_DSC		(1U << 1)
+#define DCP_COLOR_FLAG_DOWNSTREAM_420	(1U << 2)
+#define DCP_MAX_COLOR_ENTRIES		64
+
+/* Compact colour element retained per timing, sorted by descending score. */
+struct dcp_color_entry {
+	u32 id;
+	u8 eotf : 3;
+	u8 format : 4;
+	u8 range : 1;
+	u8 colorimetry : 5;
+	u8 flags : 3;
+	u8 depth;
+	u8 pad;
+};
+
 /*
  * Represents a single display mode. These mode objects are populated at
  * runtime based on the TimingElements dictionary sent by the DCP.
@@ -163,6 +196,26 @@ struct dcp_display_mode {
 	bool firmware_preferred;
 	/* An SDR color element that is neither unsafe nor DSC only */
 	bool sdr_usable;
+	/* A safe SDR color element that requires DSC (not listed as unsafe) */
+	bool sdr_dsc_safe;
+	/*
+	 * An SDR color element the firmware lists as unsafe, but not DSC
+	 * only, outside the external SDR path
+	 */
+	bool sdr_unsafe;
+	/*
+	 * The timing has SDR color elements and UnsafeColorElementIDs lists
+	 * every one of them, DSC or not: the firmware judges that the link to
+	 * the display cannot carry it. Outside the external SDR path.
+	 */
+	bool sdr_link_unsafe;
+	/*
+	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
+	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
+	 * colors[] keeps only the best DCP_MAX_COLOR_ENTRIES and can drop either.
+	 */
+	bool color_mode_dsc;
+	bool pq_dsc;
 	/* The firmware score of the timing */
 	s64 score;
 	/* The sync polarity flags of the timing, if it reports them */
@@ -177,9 +230,18 @@ struct dcp_display_mode {
 	u64 automatic_catalog_sequence;
 	bool automatic_service_pending;
 	bool has_bootstrap;
+	/* The notch-free twin of a full-panel timing (dcp-notch.h). */
+	bool notch_free;
+	/* A full-panel timing that has one. */
+	bool notch_twin;
 	/* Immutable receipt provenance; never retag a cached exception. */
 	struct dcp_metadata_ticket unsafe_rgb8_ticket;
 	u64 unsafe_rgb8_service_epoch;
+	/* Real colour elements reported for this timing, descending by score. */
+	struct dcp_color_entry colors[DCP_MAX_COLOR_ENTRIES];
+	u8 nr_colors;
+	/* Max wire bits/pixel among non-DSC unsafe SDR elements (0 if none). */
+	u8 sdr_unsafe_max_bpp;
 };
 
 struct dimension {
@@ -197,11 +259,21 @@ struct dimension {
  */
 #define DCP_MAX_TIMING_MODES 1024
 
+/*
+ * The range of a backlight the DCP drives, in nits, as the display's
+ * DisplayAttributes give it (dcp_display_backlight_nits()); a @max_nits of 0
+ * for a display without one.
+ */
+struct dcp_display_backlight {
+	u32 min_nits, max_nits;
+};
+
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx);
 bool dcp_property_complete(const void *blob, size_t received, size_t advertised);
 #if IS_ENABLED(CONFIG_KUNIT)
 bool dcp_mode_default_above(const struct dcp_display_mode *mode, s64 score,
 			    const struct dcp_display_mode *best, s64 best_score);
+bool dcp_mode_default_candidate(const struct dcp_display_mode *m);
 bool dcp_mode_ranks_above(bool preferred, s64 score, bool best_preferred,
 			  s64 best_score);
 #endif
@@ -229,6 +301,7 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 u64 dcp_modes_transfer_begin(struct apple_dcp *dcp);
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 		      u64 generation);
+int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 
@@ -241,7 +314,10 @@ int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metada
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control);
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max);
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);
@@ -308,5 +384,9 @@ struct dcp_timing_id {
 
 int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
 			 unsigned int max);
+
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size);
+#endif
 
 #endif

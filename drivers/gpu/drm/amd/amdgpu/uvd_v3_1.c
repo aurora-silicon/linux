@@ -583,9 +583,10 @@ static int uvd_v3_1_sw_init(struct amdgpu_ip_block *ip_block)
 	/* Retrieval firmware validate key */
 	ptr = adev->uvd.inst[0].cpu_addr;
 	ptr += 192 + 16;
-	memcpy(&ucode_len, ptr, 4);
+	amdgpu_bo_memcpy_from(adev->uvd.inst[0].vcpu_bo, &ucode_len, ptr, 4);
 	ptr += ucode_len;
-	memcpy(&adev->uvd.keyselect, ptr, 4);
+	amdgpu_bo_memcpy_from(adev->uvd.inst[0].vcpu_bo, &adev->uvd.keyselect,
+			      ptr, 4);
 
 	return r;
 }
@@ -710,7 +711,9 @@ static int uvd_v3_1_hw_init(struct amdgpu_ip_block *ip_block)
 	amdgpu_ring_commit(ring);
 
 done:
-	if (!r)
+	if (r)
+		cancel_delayed_work_sync(&adev->uvd.idle_work);
+	else
 		drm_info(adev_to_drm(adev), "UVD initialized successfully.\n");
 
 	return r;
@@ -789,13 +792,6 @@ static int uvd_v3_1_resume(struct amdgpu_ip_block *ip_block)
 	return uvd_v3_1_hw_init(ip_block);
 }
 
-static bool uvd_v3_1_is_idle(struct amdgpu_ip_block *ip_block)
-{
-	struct amdgpu_device *adev = ip_block->adev;
-
-	return !(RREG32(mmSRBM_STATUS) & SRBM_STATUS__UVD_BUSY_MASK);
-}
-
 static int uvd_v3_1_wait_for_idle(struct amdgpu_ip_block *ip_block)
 {
 	unsigned i;
@@ -843,7 +839,6 @@ static const struct amd_ip_funcs uvd_v3_1_ip_funcs = {
 	.prepare_suspend = uvd_v3_1_prepare_suspend,
 	.suspend = uvd_v3_1_suspend,
 	.resume = uvd_v3_1_resume,
-	.is_idle = uvd_v3_1_is_idle,
 	.wait_for_idle = uvd_v3_1_wait_for_idle,
 	.soft_reset = uvd_v3_1_soft_reset,
 	.set_clockgating_state = uvd_v3_1_set_clockgating_state,

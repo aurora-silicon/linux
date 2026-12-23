@@ -81,6 +81,19 @@ config IOMMU_IO_PGTABLE_DART
 
 	  If unsure, say N here.
 
+config IOMMU_IO_PGTABLE_DART_KUNIT_TEST
+	bool "KUnit tests for Apple DART page tables" if !KUNIT_ALL_TESTS
+	depends on IOMMU_IO_PGTABLE_DART && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Enable KUnit tests for the Apple DART page table allocator. They
+	  check the table layout chosen for each format, granule and input
+	  size, the DART and DART2 PTE encodings, map/unmap/iova_to_phys
+	  across table boundaries, rejection of invalid requests and that
+	  teardown frees every table page.
+
+	  If unsure, say N here.
+
 endmenu
 
 config IOMMU_DEBUGFS
@@ -195,6 +208,7 @@ config MSM_IOMMU
 source "drivers/iommu/amd/Kconfig"
 source "drivers/iommu/arm/Kconfig"
 source "drivers/iommu/intel/Kconfig"
+source "drivers/iommu/hyperv/Kconfig"
 source "drivers/iommu/iommufd/Kconfig"
 source "drivers/iommu/riscv/Kconfig"
 
@@ -303,7 +317,7 @@ config SPAPR_TCE_IOMMU
 
 config APPLE_DART
 	tristate "Apple DART IOMMU Support"
-	depends on ARCH_APPLE || COMPILE_TEST
+	depends on ARCH_APPLE || (COMPILE_TEST && 64BIT)
 	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_DART
 	select APPLE_TUNABLE
 	select IOMMU_API
@@ -317,17 +331,19 @@ config APPLE_DART
 	  Say Y here if you are using an Apple SoC.
 
 config APPLE_DART_J713_DCP
-	bool "Retained J713 display DART support"
+	bool "Retained T8132 display DART support"
 	depends on APPLE_DART=y && ARM64_16K_PAGES
 	select MFD_SYSCON
 	help
-	  Adopt the qualified running J713 internal display DARTs. Their
-	  firmware-visible allocations, page tables and noncoherent CPU
-	  mappings remain pinned until platform reset. This limited bringup
-	  profile requires the built-in ARM64 DMA implementation; its private
-	  mapping/cache interfaces are not a modular DMA API.
+	  Adopt the inherited T8132 (M4) display DARTs when the boot loader
+	  hands over a qualified DCP firmware session. Their firmware-visible
+	  allocations, page tables and noncoherent CPU mappings remain pinned
+	  until platform reset, which requires the built-in ARM64 DMA
+	  implementation (not APPLE_DART=m).
 
-	  Leave this disabled for ordinary DART use, including APPLE_DART=m.
+	  Say Y here to support native display and its dependent GPU bring-up
+	  on T8132 Macs with a qualified DCP handoff (requires built-in
+	  APPLE_DART and 16 KiB pages).
 
 config APPLE_DART_KUNIT_TEST
 	bool "KUnit tests for Apple DART domains and commands" if !KUNIT_ALL_TESTS
@@ -340,6 +356,9 @@ config APPLE_DART_KUNIT_TEST
 	  roots retain their mappings and reject conflicting host entries.
 	  Verify that unmapping an IOVA maintains independent remap targets.
 	  That case requires kernel pages of at least 16 KiB.
+	  Inject each way an unmap's TLB retirement can fail and verify that
+	  the domain's streams are stopped, or the DART reported stuck, and
+	  that the domain then refuses mappings.
 
 config S390_IOMMU
 	def_bool y if S390 && PCI
@@ -408,6 +427,21 @@ config VSI_IOMMU
 	help
 	  Support for IOMMUs used by Verisilicon sub-systems like video
 	  decoders or encoder hardware blocks.
+
+	  Say Y here if you want to use this IOMMU in front of these
+	  hardware blocks.
+
+config BCM2712_IOMMU
+	bool "BCM2712 IOMMU driver"
+	depends on (ARCH_BCM2835 && ARM64) || COMPILE_TEST
+	select IOMMU_API
+	select GENERIC_PT
+	select IOMMU_PT
+	select IOMMU_PT_BCM2712
+	help
+	  Support for IOMMU on BCM2712 SoC. This IOMMU can be used by the
+	  display controller and various multimedia devices to perform
+	  efficient memory management.
 
 	  Say Y here if you want to use this IOMMU in front of these
 	  hardware blocks.

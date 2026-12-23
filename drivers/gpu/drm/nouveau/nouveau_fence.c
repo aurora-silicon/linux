@@ -57,6 +57,7 @@ nouveau_fence_signal(struct nouveau_fence *fence)
 	if (test_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags)) {
 		struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
 
+		nvkm_clk_busy(fctx->clk, false);
 		if (!--fctx->notify_ref)
 			drop = true;
 	}
@@ -96,7 +97,7 @@ nouveau_fence_context_kill(struct nouveau_fence_chan *fctx, int error)
 void
 nouveau_fence_context_del(struct nouveau_fence_chan *fctx)
 {
-	cancel_work_sync(&fctx->uevent_work);
+	disable_work_sync(&fctx->uevent_work);
 	nouveau_fence_context_kill(fctx, 0);
 	nvif_event_dtor(&fctx->event);
 	fctx->dead = 1;
@@ -194,6 +195,9 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
 	if (!priv->uevent)
 		return;
 
+	/* Only interrupt-signalled fences have accurate completion times. */
+	fctx->clk = nvxx_clk(drm);
+
 	host->version = 0;
 	host->type = NVIF_CHAN_EVENT_V0_NON_STALL_INTR;
 
@@ -213,6 +217,9 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 	int ret;
 
 	fence->timeout  = jiffies + (15 * HZ);
+
+	if (nvxx_fb(chan->cli->drm) && nvxx_fb(chan->cli->drm)->ram)
+		gp100_ram_idle_mark_busy(nvxx_fb(chan->cli->drm)->ram);
 
 	if (priv->uevent)
 		dma_fence_init(&fence->base, &nouveau_fence_ops_uevent,
@@ -488,6 +495,7 @@ static bool nouveau_fence_no_signaling(struct dma_fence *f)
 	 */
 	if (nouveau_fence_is_signaled(f)) {
 		list_del(&fence->head);
+		rcu_assign_pointer(fence->channel, NULL);
 
 		dma_fence_put(&fence->base);
 		return false;
@@ -524,10 +532,12 @@ static bool nouveau_fence_enable_signaling(struct dma_fence *f)
 		nvif_event_allow(&fctx->event);
 
 	ret = nouveau_fence_no_signaling(f);
-	if (ret)
+	if (ret) {
 		set_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags);
-	else if (!--fctx->notify_ref)
+		nvkm_clk_busy(fctx->clk, true);
+	} else if (!--fctx->notify_ref) {
 		nvif_event_block(&fctx->event);
+	}
 
 	return ret;
 }

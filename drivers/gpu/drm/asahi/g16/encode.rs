@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! M4 25G83 HAL200 work-image and microsequence encoders.
+//! M4 HAL200 work-image and microsequence encoders (25G83 and 26B123 work layouts).
 //!
 //! Pure byte builders over retained firmware/client addresses. Allocation,
 //! address-range admission, owner leases, cache visibility and publication are
@@ -8,7 +8,7 @@
 
 use kernel::{prelude::*, uapi};
 
-use super::fw::graph::manager;
+use super::fw::graph::{manager, pools};
 use super::fw::work::{self, barrier, compute, fs, initbm, scene, ta, REG_RECORD};
 use super::hw;
 
@@ -67,11 +67,40 @@ pub(crate) const fn compact(gva: u64) -> u64 {
     gva.wrapping_sub(0x1000000000)
 }
 
+/// Packed UMA page-table cache (PTC) policy word written to `0xa5a1` (TA), `0xa5a9` (FS),
+/// and `0xa599` (compute): low 16 bits = min entries, bits 31..16 = mid entries, bits 63..32 =
+/// max entries.
+pub(super) const fn uma_ptc_word(min: u16, mid: u16, max: u16) -> u64 {
+    (min as u64) | ((mid as u64) << 16) | ((max as u64) << 32)
+}
+
+/// Packed DUPM resource-control word written to `0xd419` (TA), `0xd429` (FS), and `0xd411`
+/// (compute): lower and upper 32-bit resource-allocation limits.
+pub(super) const fn dupm_control_word(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+/// Default DUPM resource-control word shared by TA, FS and compute work items.
+pub(super) const DEFAULT_DUPM_CONTROL: u64 = dupm_control_word(1, 2);
+
+/// Default per-stage hardware control word written to `0x101e1`/`0x12099` (TA),
+/// `0x101e9`/`0x120a1` (FS), and `0x101d9`/`0x12091` (compute).
+pub(super) const STAGE_CTRL_DEFAULT: u64 = 0x1c;
+
+/// Fragment tile-state base bits (`0x16068`) for G15 and G16+ hardware, plus the required
+/// enable bit at bit 37.
+const TILE_STATE_BASE_G15: u64 = 0x36011;
+const TILE_STATE_BASE_G16: u64 = 0x3717f;
+const TILE_STATE_ENABLE_BIT: u64 = 1 << 37;
+
 #[path = "encode/compute.rs"]
 mod compute_encoder;
+use compute_encoder::put_generation;
 #[allow(unused_imports)] // Pure encoder utilities are exercised by the host ABI harness.
 pub(crate) use compute_encoder::{
-    encode_compute, init_compute_pool, preserve_compute_descriptor, ComputeEncodeError, ComputeRefs,
+    encode_compute, encode_compute_for, encode_compute_rt, init_compute_pool,
+    preserve_compute_descriptor, validate_compute_descriptor, ComputeEncodeError, ComputeRefs,
+    ComputeRt, COMPUTE_SCS_DRIVER_WORD,
 };
 
 /// Tiling geometry and register words of a render (accelerator count 2).
@@ -115,9 +144,20 @@ impl Geometry {
         Ok(())
     }
 
-    /// The geometry of render `u` with layer metadata at `heap`. The render was validated
-    /// (width, height, layers >= 1, samples 1, 2 or 4, utiles 16 or 32).
+    /// The geometry of render `u` with layer metadata at `heap` for single-cluster G16G.
     pub(crate) fn new(u: &uapi::drm_asahi_cmd_render, heap: u64) -> Self {
+        Self::new_for(u, heap, 1, 16)
+    }
+
+    /// The geometry of render `u` with layer metadata at `heap` for a GPU with `num_clusters`
+    /// clusters and `gpu_generation`. The render was validated (width, height, layers >= 1,
+    /// samples 1, 2 or 4, utiles 16 or 32).
+    pub(crate) fn new_for(
+        u: &uapi::drm_asahi_cmd_render,
+        heap: u64,
+        num_clusters: u32,
+        gpu_generation: u32,
+    ) -> Self {
         let (w, h, l) = (
             u32::from(u.width_px),
             u32::from(u.height_px),
@@ -156,7 +196,7 @@ impl Geometry {
         };
         g.utile_config = utile_w | utile_h | log2s;
         g.tilemap_bytes = align(5 * g.e * u64::from(l), 0x1000);
-        g.tpc_bytes = g.e * 8 * u64::from(l);
+        g.tpc_bytes = u64::from(num_clusters.max(1)) * g.e * 8 * u64::from(l);
         g.layer_metadata = heap + if l > 1 { 0x200 } else { 0 };
         g.layer_mode = if l == 1 {
             0x8000
@@ -172,20 +212,35 @@ impl Geometry {
         ) as u32
             | log2s << 17;
         g.tile_mode = 0x280 | u32::from(l > 1) | if empty { 1 << 16 } else { 0 };
-        g.isp_control = 0xc000 | (u.flags & (1 << 18));
-        g.native_tiles = 0x3717fu64
+        let few_primitives =
+            u.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES != 0;
+        g.isp_control = 0xc000 | (u.flags & (1 << 18)) | u32::from(few_primitives);
+        let native_tiles_base = if gpu_generation < 16 {
+            TILE_STATE_BASE_G15
+        } else {
+            TILE_STATE_BASE_G16
+        };
+        g.native_tiles = native_tiles_base
             | u64::from(l > 1) << 32
             | u64::from(g.tx.wrapping_sub(1)) << 44
             | u64::from(g.ty.wrapping_sub(1)) << 53
-            | 137438953472u64
+            | TILE_STATE_ENABLE_BIT
             | u64::from(g.utile_config & 0xf000) << 28;
         g
     }
 }
 
-/// Clustered tiling layout from `base`: 64 segments of 5E bytes, then M2 (0xc00), M3 (0xa00),
-/// M4 ((Q + 1) x 512 for Q = pages of the owned PB / 0x1800, rounded up) and the 128-aligned
-/// 0x80-byte M1.
+/// Minimum M4 (`0x16c41`/`0x1ca40`) metadata size matching macOS (covers partial renders).
+const CLUSTER_M4_MIN: u64 = 0x1c00;
+/// Four-cluster metadata sizes matching `g17/buffer/target.rs` (M2, M3, M4 floor, M1 floor/block).
+const CLUSTER_4C_M2_SIZE: u64 = 0x1180;
+const CLUSTER_4C_M3_SIZE: u64 = 0x2800;
+const CLUSTER_4C_M4_MIN: u64 = 0x10 * 128;
+const CLUSTER_4C_M1_MIN: u64 = 0x4000;
+const CLUSTER_4C_M1_BLOCK: u64 = 0x44;
+
+/// Clustered tiling layout across the shared 64-segment tilemap buffer (`ct`) and per-pass
+/// zeroed metadata buffer (`m2`, `m3`, `m4`, `m1`), plus the cluster control register words.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ClusterLayout {
     pub(crate) ct: u64,
@@ -193,36 +248,117 @@ pub(crate) struct ClusterLayout {
     pub(crate) m2: u64,
     pub(crate) m3: u64,
     pub(crate) m4: u64,
-    pub(crate) bytes: u64,
+    pub(crate) ct_bytes: u64,
+    pub(crate) meta_bytes: u64,
+    pub(crate) segment_control: u64,
+    pub(crate) segment_index: u64,
+    pub(crate) pb_pages: u64,
 }
 
 impl ClusterLayout {
-    #[allow(dead_code)]
-    pub(crate) fn new(geo: &Geometry, base: u64) -> Self {
+    /// Tiler segment control (`0x1c890`), segment index (`0x1c918`), and minimum free PB pages
+    /// (`0x1c9a8`) for a multi-cluster GPU.
+    pub(crate) const fn cluster_control(num_clusters: u32) -> Option<(u64, u64, u64)> {
+        let difference = match num_clusters {
+            2 => 4u64,
+            4 => 5u64,
+            8 => 6u64,
+            _ => return None,
+        };
+        Some((
+            0x40 | (difference << 8) | (difference << 19),
+            4,
+            // Free parameter-buffer pages (0x1c9a8): 28 + 16 * clusters (0x3c on 2C, 0x5c on 4C).
+            0x1c + 0x10 * num_clusters as u64,
+        ))
+    }
+
+    /// Computes the clustered tilemap and metadata addresses and extents for `geo` on a GPU with
+    /// `num_clusters` clusters.
+    pub(crate) fn new_for(
+        geo: &Geometry,
+        ct_base: u64,
+        meta_base: u64,
+        num_clusters: u32,
+    ) -> Option<Self> {
+        let (segment_control, segment_index, pb_pages) = Self::cluster_control(num_clusters)?;
+        let ct_raw = geo.e.checked_mul(64 * 5)?;
+        let ct_bytes = ct_raw.checked_add(31)? & !31;
         let q = div_round_up(div_round_up(hw::client::PB_HEAP_SIZE, 0x8000), 0x1800);
-        let ct = base;
-        let m2 = base + align(64 * 5 * geo.e, 32);
-        let m3 = m2 + 0xc00;
-        let m4 = m3 + 0xa00;
-        let m1 = base + align(m4 - base + (q + 1) * 8 * 64, 128);
-        ClusterLayout {
-            ct,
-            m1,
-            m2,
-            m3,
-            m4,
-            bytes: m1 + 0x80 - base,
-        }
+        let m4_derived = (q + 1) * 8 * 64;
+        let (m2_size, m3_size, m4_size, m1_size) = if num_clusters > 2 {
+            let utiles_x = u64::from(geo.sx / geo.bx.max(1)).max(1);
+            let utiles_y = u64::from(geo.sy / geo.by.max(1)).max(1);
+            let utiles = utiles_x.checked_mul(utiles_y)?;
+            let meta1_blocks = div_round_up(
+                align(u64::from(geo.tx), 2)
+                    .checked_mul(align(u64::from(geo.ty), 4))?
+                    .checked_mul(utiles)?,
+                0x1980,
+            );
+            let m1_raw = meta1_blocks.checked_mul(CLUSTER_4C_M1_BLOCK)?;
+            let m1_aligned = (m1_raw.checked_add(127)? & !127).max(CLUSTER_4C_M1_MIN);
+            (
+                CLUSTER_4C_M2_SIZE,
+                CLUSTER_4C_M3_SIZE,
+                m4_derived.max(CLUSTER_M4_MIN).max(CLUSTER_4C_M4_MIN),
+                m1_aligned,
+            )
+        } else {
+            (0xc00, 0xa00, m4_derived.max(CLUSTER_M4_MIN), 0x80)
+        };
+        let m2_off = 0u64;
+        let m3_off = align(m2_off.checked_add(m2_size)?, 32);
+        let m4_off = align(m3_off.checked_add(m3_size)?, 128);
+        let m1_off = align(m4_off.checked_add(m4_size)?, 128);
+        let meta_bytes = m1_off.checked_add(m1_size)?;
+        Some(ClusterLayout {
+            ct: ct_base,
+            m2: meta_base.checked_add(m2_off)?,
+            m3: meta_base.checked_add(m3_off)?,
+            m4: meta_base.checked_add(m4_off)?,
+            m1: meta_base.checked_add(m1_off)?,
+            ct_bytes,
+            meta_bytes,
+            segment_control,
+            segment_index,
+            pb_pages,
+        })
     }
 }
 
-/// Clustered tiling eligibility: one layer, one sample, 32x32 utiles, unless the submission
-/// asked for single-cluster vertex work. The engine then also needs a clustering buffer that
-/// holds [`ClusterLayout::bytes`].
-#[allow(dead_code)]
-pub(crate) fn cluster_eligible(_u: &uapi::drm_asahi_cmd_render, _geo: &Geometry) -> bool {
-    // The M4 25G83 native contract uses the single-cluster register table.
-    false
+/// Clustered tiling eligibility for a render on a GPU with `num_clusters` clusters and TA
+/// register profile `profile`.
+///
+/// `mode` (`params::vertex_clustering_mode`):
+/// - `0`: disabled
+/// - `1`: 1 layer, 1 sample, 32x32 utiles (`utile_config == 0xa000`, matching G15)
+/// - `2`: 1 layer, 1 sample, any utile size (`32x32`, `32x16`, `16x32`, `16x16`)
+/// - `3`: 1 layer, any utile size and sample count
+pub(crate) fn cluster_eligible(
+    u: &uapi::drm_asahi_cmd_render,
+    geo: &Geometry,
+    num_clusters: u32,
+    profile: ta::RegProfile,
+    mode: u32,
+) -> bool {
+    if mode == 0
+        || num_clusters <= 1
+        || !matches!(profile, ta::RegProfile::G15S)
+        || ClusterLayout::cluster_control(num_clusters).is_none()
+        || u.layers != 1
+        || u.flags
+            & (uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES)
+            != 0
+    {
+        return false;
+    }
+    match mode {
+        1 => geo.utile_config == 0xa000,
+        2 => u.samples == 1,
+        _ => true,
+    }
 }
 
 /// Program address.
@@ -277,6 +413,7 @@ pub(crate) fn barrier(
 mod render_encoder;
 #[allow(unused_imports)] // Includes private-tail variants rejected by the shared Mesa UAPI.
 pub(crate) use render_encoder::{
-    append_fs_timestamp_copies, encode_fs, encode_ta, fill_scene, initbm, render_attachments,
-    scene, scene_render, PassRefs, RenderRefs,
+    append_fs_timestamp_copies, encode_fs, encode_fs_for, encode_fs_rt, encode_ta, encode_ta_for,
+    encode_ta_rt, fill_scene, initbm, render_attachments, render_attachments_for, scene,
+    scene_prefix, scene_render, PassRefs, RenderRefs, StageRt, RENDER_SCS_ENABLE,
 };

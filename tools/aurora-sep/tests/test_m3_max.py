@@ -689,6 +689,9 @@ class PrivacyTest(MaxBase):
     def test_a_mac_address_is_refused(self):
         self.refused("peer de:ad:be:ef:00:01", "a MAC address", "adt-allowlist.txt")
 
+    def test_many_mac_addresses_are_refused(self):
+        self.refused("\n".join(["peer de:ad:be:ef:00:01"] * 20000), "a MAC address", "adt-allowlist.txt")
+
     def test_a_known_mac_without_separators_is_refused(self):
         self.refused("bd 123456789ABC", "a MAC address")
 
@@ -1267,7 +1270,8 @@ class SurveyTest(MaxBase):
         block = SRC[SRC.index('\nargs=()\nfor a in "$@"; do'):SRC.index('if preflight_needed "${1:-}"')]
         for args, want in [("--m3-power-survey", "ok --m3-power-survey"),
                            ("--m3-power-survey --m3-handoff", "error: --m3-handoff goes with an install"),
-                           ("--m3-power-survey --read-only", "error: unexpected arguments after --m3-power-survey")]:
+                           ("--m3-power-survey --uninstall", "error: unexpected arguments after --m3-power-survey"),
+                           ("--m3-power-survey --read-only", "error: --read-only was removed")]:
             with self.subTest(args=args):
                 # The option defaults of this script (M3_PRO_MESA is the M3 Pro Mesa's, once merged).
                 script = ('die() { echo "error: $*"; exit 1; }\nM3_TRY=0\nM3_GPU_EXPERIMENT=0\nM3_PRO_MESA=1\n'

@@ -278,6 +278,8 @@ struct tb_bandwidth_group {
  * @max_bw: Maximum possible bandwidth through this adapter if set to
  *	    non-zero.
  * @redrive: For DP IN, if true the adapter is in redrive mode.
+ * @pp_timeout_msec: How long a hop of this adapter is given to drain when a
+ *		     path is deactivated. %0 means a single read.
  *
  * In USB4 terminology this structure represents an adapter (protocol or
  * lane adapter).
@@ -307,6 +309,7 @@ struct tb_port {
 	struct list_head group_list;
 	unsigned int max_bw;
 	bool redrive;
+	unsigned int pp_timeout_msec;
 };
 
 /**
@@ -316,6 +319,7 @@ struct tb_port {
  * @can_offline: Does the port have necessary platform support to move
  *		 it into offline mode and back
  * @offline: The port is currently in offline mode
+ * @component_added: The port was added to the component framework
  * @margining: Pointer to margining structure if enabled
  */
 struct usb4_port {
@@ -323,6 +327,7 @@ struct usb4_port {
 	struct tb_port *port;
 	bool can_offline;
 	bool offline;
+	bool component_added;
 #ifdef CONFIG_USB4_DEBUGFS_MARGINING
 	struct tb_margining *margining;
 #endif
@@ -736,6 +741,8 @@ static inline int tb_port_write(struct tb_port *port, const void *buffer,
 #define tb_err(tb, fmt, arg...) dev_err((tb)->nhi->dev, fmt, ## arg)
 #define tb_WARN(tb, fmt, arg...) dev_WARN((tb)->nhi->dev, fmt, ## arg)
 #define tb_warn(tb, fmt, arg...) dev_warn((tb)->nhi->dev, fmt, ## arg)
+#define tb_warn_ratelimited(tb, fmt, arg...) \
+	dev_warn_ratelimited((tb)->nhi->dev, fmt, ## arg)
 #define tb_info(tb, fmt, arg...) dev_info((tb)->nhi->dev, fmt, ## arg)
 #define tb_dbg(tb, fmt, arg...) dev_dbg((tb)->nhi->dev, fmt, ## arg)
 
@@ -760,6 +767,8 @@ static inline int tb_port_write(struct tb_port *port, const void *buffer,
 	__TB_PORT_PRINT(tb_WARN, port, fmt, ##arg)
 #define tb_port_warn(port, fmt, arg...) \
 	__TB_PORT_PRINT(tb_warn, port, fmt, ##arg)
+#define tb_port_warn_ratelimited(port, fmt, arg...) \
+	__TB_PORT_PRINT(tb_warn_ratelimited, port, fmt, ##arg)
 #define tb_port_info(port, fmt, arg...) \
 	__TB_PORT_PRINT(tb_info, port, fmt, ##arg)
 #define tb_port_dbg(port, fmt, arg...) \
@@ -771,17 +780,32 @@ struct tb *tb_probe(struct tb_nhi *nhi);
 int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
 			     struct tb_port *dst_port, struct tb_port *port,
 			     int *consumed_up, int *consumed_down);
-u32 tb_dp_host_rate_limit(struct tb *tb);
+u32 tb_dp_host_rate_limit(struct tb *tb, bool *relinking);
 void tb_dp_host_tunnel_gone(struct tb *tb, unsigned int before);
+bool tb_domain_event_cb(void *data, enum tb_cfg_pkg_type type,
+			const void *buf, size_t size);
+bool tb_domain_retain_noirq_control(struct tb *tb);
+bool tb_xdp_noirq_request(enum tb_xdp_type type);
+int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
+			      const uuid_t *src_uuid, const uuid_t *dst_uuid,
+			      int retry, u32 **block, u32 *generation);
 #endif
 #if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+struct tb_tunnel;
+
 size_t tb_test_cm_size(void);
 void tb_test_cm_init(struct tb *tb);
 struct list_head *tb_test_cm_tunnels(struct tb *tb);
 struct list_head *tb_test_cm_dp_resources(struct tb *tb);
 void tb_test_cm_set_relink_deferred(struct tb *tb, bool deferred);
 bool tb_test_cm_relink_armed(struct tb *tb);
+bool tb_test_cm_relink_held(struct tb *tb);
+bool tb_test_cm_dp_pending(struct tb *tb);
+void tb_test_cm_set_state(struct tb *tb, bool active, bool stopping);
+void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel);
 void tb_test_cm_stop(struct tb *tb);
+void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port);
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port);
 #endif
 
 extern const struct device_type tb_domain_type;
@@ -805,7 +829,10 @@ int tb_domain_suspend(struct tb *tb);
 int tb_cio_sleep_prepare(struct tb *tb);
 int tb_cio_sleep(struct tb *tb);
 int tb_cio_wake(struct tb *tb, bool *host_pci_lost);
+void tb_cio_wake_abort_to_lost(struct tb *tb);
+bool tb_cio_wake_aborted(struct tb *tb);
 void tb_cio_sleep_complete(struct tb *tb);
+void tb_cio_sleep_refused(struct tb *tb);
 int tb_domain_freeze_noirq(struct tb *tb);
 int tb_domain_thaw_noirq(struct tb *tb);
 void tb_domain_complete(struct tb *tb);
@@ -1514,7 +1541,7 @@ int usb4_port_sw_margin(struct tb_port *port, enum usb4_sb_target target,
 			u8 index, const struct usb4_port_margining_params *params,
 			u32 *results);
 int usb4_port_sw_margin_errors(struct tb_port *port, enum usb4_sb_target target,
-			       u8 index, u32 *errors);
+			       u8 index, u32 *errors, size_t dwords);
 
 int usb4_port_retimer_set_inbound_sbtx(struct tb_port *port, u8 index);
 int usb4_port_retimer_unset_inbound_sbtx(struct tb_port *port, u8 index);
@@ -1644,5 +1671,32 @@ void tb_configfs_exit(void);
 static inline int tb_configfs_init(void) { return 0; }
 static inline void tb_configfs_exit(void) { }
 #endif
+
+struct tb_standby_host_info {
+	uuid_t uuid;
+	u16 vendor;
+	u16 device;
+	const char *vendor_name;
+	const char *device_name;
+	unsigned int generation;
+	unsigned int usb4_major;
+	unsigned int usb4_minor;
+	enum tb_security_level security_level;
+	bool iommu_dma_protection;
+	bool deauthorization;
+};
+
+struct tb_standby_domain;
+
+struct tb_standby_domain *
+tb_standby_domain_add(struct device *parent,
+		      const struct tb_standby_host_info *info);
+void tb_standby_domain_remove(struct tb_standby_domain *sd);
+int tb_drom_parse_host_info(const u8 *drom, size_t size, u64 *uid_out,
+			    struct tb_standby_host_info *info,
+			    char *vendor_buf, size_t vendor_len,
+			    char *device_buf, size_t device_len);
+
+int tb_apple_sleep_quiesce(struct tb *tb);
 
 #endif

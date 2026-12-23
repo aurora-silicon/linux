@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* The GPU of the K114c, K114s, K116s and K116c: their ADTs have the J714s's sgx and GPU ASCs. */
+
+#include "t6050-gpu.dtsi"
+
+/*
+ * The G17 firmware stays live across suspend-to-idle, as the G16's does on T8132: keep
+ * GFX on in the noirq phase instead of gating it under the running firmware.
+ */
+&ps_gfx {
+	apple,sleep-retained;
+};

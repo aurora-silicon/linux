@@ -139,8 +139,17 @@ int __cpu_up(unsigned int cpu, struct task_struct *idle)
 	 */
 	wait_for_completion_timeout(&cpu_running,
 				    msecs_to_jiffies(5000));
-	if (cpu_online(cpu))
+	if (cpu_online(cpu)) {
+		/*
+		 * The CPU has taken its task. Cleared, as kernels before 5.x did, so a core that
+		 * reaches __secondary_switched without a bring-up of its own waits in
+		 * __secondary_too_slow instead of running as this CPU a second time.
+		 */
+		WRITE_ONCE(secondary_data.task, NULL);
+		dcache_clean_inval_poc((unsigned long)&secondary_data,
+				       (unsigned long)&secondary_data + sizeof(secondary_data));
 		return 0;
+	}
 
 	pr_crit("CPU%u: failed to come online\n", cpu);
 	secondary_data.task = NULL;
@@ -220,8 +229,7 @@ asmlinkage notrace void secondary_start_kernel(void)
 	if (system_uses_irq_prio_masking())
 		init_gic_priority_masking();
 
-	rcutree_report_cpu_starting(cpu);
-	trace_hardirqs_off();
+	lockdep_hardirqs_off(CALLER_ADDR0);
 
 	/*
 	 * If the system has established the capabilities, make sure
@@ -238,12 +246,15 @@ asmlinkage notrace void secondary_start_kernel(void)
 	 * Log the CPU info before it is marked online and might get read.
 	 */
 	cpuinfo_store_cpu();
+	rcutree_report_cpu_starting(cpu);
+	update_cpu_features(cpu);
 	store_cpu_topology(cpu);
 
 	/*
 	 * Enable GIC and timers.
 	 */
 	notify_cpu_starting(cpu);
+	trace_hardirqs_off_finish();
 
 	ipi_setup(cpu);
 
@@ -413,7 +424,6 @@ void __noreturn cpu_die_early(void)
 
 	/* Mark this CPU absent */
 	set_cpu_present(cpu, 0);
-	rcutree_report_cpu_dead();
 
 	if (IS_ENABLED(CONFIG_HOTPLUG_CPU)) {
 		update_cpu_boot_status(CPU_KILL_ME);
@@ -458,7 +468,9 @@ void __init smp_prepare_boot_cpu(void)
 	 */
 	set_my_cpu_offset(per_cpu_offset(smp_processor_id()));
 
-	cpuinfo_store_boot_cpu();
+	/* Check arm64_ftr_regs[] before anything looks registers up in it. */
+	validate_ftr_regs();
+	cpuinfo_store_cpu();
 	setup_boot_cpu_features();
 	apple_wfi_quirk_init();
 
@@ -783,16 +795,14 @@ void __init smp_init_cpus(void)
 void __init smp_prepare_cpus(unsigned int max_cpus)
 {
 	const struct cpu_operations *ops;
-	int err;
 	unsigned int cpu;
-	unsigned int this_cpu;
+	int err;
 
 	init_cpu_topology();
 
-	this_cpu = smp_processor_id();
-	store_cpu_topology(this_cpu);
-	numa_store_cpu_info(this_cpu);
-	numa_add_cpu(this_cpu);
+	store_cpu_topology(0);
+	numa_store_cpu_info(0);
+	numa_add_cpu(0);
 
 	/*
 	 * If UP is mandated by "nosmp" (which implies "maxcpus=0"), don't set
@@ -811,8 +821,7 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
 	 * secondaries from the bootloader.
 	 */
 	for_each_possible_cpu(cpu) {
-
-		if (cpu == smp_processor_id())
+		if (cpu == 0)
 			continue;
 
 		ops = get_cpu_ops(cpu);
@@ -1354,14 +1363,29 @@ bool smp_crash_stop_failed(void)
 }
 #endif
 
+/*
+ * The CPUs that have to leave the kernel are the others. A boot CPU whose node
+ * carries no enable-method (Apple boot objects describe only the secondaries'
+ * spin table) has no operations of its own: then every other possible CPU must
+ * have a way out.
+ */
 static bool have_cpu_die(void)
 {
 #ifdef CONFIG_HOTPLUG_CPU
-	int any_cpu = raw_smp_processor_id();
-	const struct cpu_operations *ops = get_cpu_ops(any_cpu);
+	int this_cpu = raw_smp_processor_id(), cpu;
+	const struct cpu_operations *ops = get_cpu_ops(this_cpu);
 
-	if (ops && ops->cpu_die)
-		return true;
+	if (ops)
+		return ops->cpu_die;
+
+	for_each_possible_cpu(cpu) {
+		if (cpu == this_cpu)
+			continue;
+		ops = get_cpu_ops(cpu);
+		if (!ops || !ops->cpu_die)
+			return false;
+	}
+	return num_possible_cpus() > 1;
 #endif
 	return false;
 }

@@ -46,7 +46,6 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
-			power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 			/* Format properties will be added by loader */
 			status = "disabled";
 		};
@@ -128,15 +127,29 @@
 	};
 };
 
+&i2c2 {
+	status = "okay";
+
+	retimer@18 {
+		compatible = "apple,t8132-atcrt", "apple,atcrt";
+		reg = <0x18>;
+	};
+
+	retimer@19 {
+		compatible = "apple,t8132-atcrt", "apple,atcrt";
+		reg = <0x19>;
+	};
+};
+
 &qspi {
 	status = "okay";
 
 	flash@0 {
 		compatible = "jedec,spi-nor";
 		reg = <0>;
-		spi-max-frequency = <10000000>;
+		spi-max-frequency = <25000000>;
 		vcc-supply = <&nor_flash_vcc>;
-		spi-rx-bus-width = <1>;
+		spi-rx-bus-width = <2>;
 		spi-tx-bus-width = <1>;
 
 		partitions {
@@ -173,6 +186,30 @@
 &pmc {
 	apple,static-voters = <3>;
 	status = "okay";
+
+	/*
+	 * The ProRes engine has no voter agent of its own: its time per frame
+	 * follows the DCS and SoC fabric states the AP agent votes for, which
+	 * the CLPC raises only for CPU load. It holds DCS 5 and SoC 3, the
+	 * states the CLPC votes under load, while it runs.
+	 */
+	pmc_apr_dcs: floor-apr-dcs {
+		label = "apr-dcs";
+		#power-domain-cells = <0>;
+		apple,rail = <0>;
+		apple,level = <5>;
+	};
+
+	pmc_apr_soc: floor-apr-soc {
+		label = "apr-soc";
+		#power-domain-cells = <0>;
+		apple,rail = <1>;
+		apple,level = <3>;
+	};
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmc_apr_dcs>, <&pmc_apr_soc>;
 };
 
 &sep_mbox {
@@ -184,6 +221,31 @@
 
 	smc_hwmon: hwmon {
 		compatible = "apple,smc-hwmon";
+		#thermal-sensor-cells = <1>;
+		/*
+		 * The CPU die sensors of the M4. The SMC reports each in a key
+		 * triplet; the middle key is listed, as on M3: under load it
+		 * tracks the PMP's die hotspot within about 2 C, while the
+		 * first key reads 8-11 C lower. E cluster: Te05 Te09 Te0H Te0S;
+		 * P cluster: Tp01 ... Tp1R. The GPU (Tg) keys are left out:
+		 * they hold a fixed placeholder while Linux drives the GPU.
+		 * Keys the running SMC lacks are skipped at probe.
+		 */
+		apple,soc-die-keys = "Te05", "Te09", "Te0H", "Te0S",
+				     "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V",
+				     "Tp0Y", "Tp0b", "Tp0e", "Tp1B", "Tp1F",
+				     "Tp1R";
+		/*
+		 * SoC die limits from the ADT's /arm-io/pmp/iop-pmp-nub, the same in
+		 * the J604, J623, J624, J713, J715 and J773g device trees: the PMP's
+		 * fast die control holds the average die temperature at
+		 * fast-die-ctrl-ts-avg-temp (100 C) and the hottest die sensor at the
+		 * fast-die-ctrl-loop target (110 C). Power consumers shed performance
+		 * from the first and hold their lowest state at the second.
+		 */
+		apple,soc-die-passive-millicelsius = <100000>;
+		apple,soc-die-hot-millicelsius = <110000>;
+		apple,thermal-pressure-key = "mTPL";
 	};
 
 	smc_rtc: rtc {
@@ -362,7 +424,6 @@
 };
 
 &dwc3_0 {
-	dr_mode = "host";
 	maximum-speed = "super-speed";
 	phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
@@ -416,7 +477,6 @@
 };
 
 &dwc3_1 {
-	dr_mode = "host";
 	maximum-speed = "super-speed";
 	phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
@@ -436,21 +496,29 @@
 };
 
 /*
- * The radio port. m1n1 trains the link; Linux owns only the radio's
- * streams (ADT mapper-apcie0-wlan and -bt), RID-to-SID routing and MSI.
+ * The radio port. m1n1 trains the link; Linux owns the radio's streams
+ * (ADT mapper-apcie0-wlan and -bt), RID-to-SID routing and MSI. Macs whose
+ * firmware keeps a stream of its own add t8132-managed-radio.dtsi.
  * Power is the SMC's gP13, reset AP GPIO 163.
  */
 &dart_apcie0 {
-	apple,managed-sids = <1 2>;
-	apple,dma-range = <0x100 0x00100000 0x0 0x3fe00000>;
 	status = "okay";
 };
 
 &pcie0 {
-	apple,managed-sids = <1 2>;
 	iommu-map = <0x100 &dart_apcie0 1 2>;
 	iommu-map-mask = <0xffff>;
 	status = "okay";
+};
+
+/*
+ * The radio's reg-on is the SMC's gP13: the ADT's /amfm function-reg_on is
+ * pKW4("gP13", 0x00800000), so a write is 0x00800000 | level. No readback
+ * of this line is established, so it is write-only.
+ */
+&smc_gpio {
+	apple,output-templates = <0x13 0x00800000>;
+	apple,write-only-outputs = <0x13>;
 };
 
 &port00 {
@@ -470,5 +538,12 @@
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
 		local-mac-address = [00 00 00 00 00 00];
 		apple,antenna-sku = "XX";
+		brcm,ccode-map-trivial;
+		/*
+		 * With WoWLAN armed for an SMC-relayed deep sleep, the BCM4388
+		 * radio keeps its firmware running and completes hot resume over
+		 * PCIe, so brcmfmac may keep WoWLAN armed across deep sleep.
+		 */
+		apple,wowl-deep-hot-resume;
 	};
 };

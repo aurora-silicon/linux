@@ -44,6 +44,9 @@
 #include "otg_productlist.h"
 #include "trace.h"
 
+#define USB_VENDOR_APPLE			0x05ac
+#define USB_PRODUCT_APPLE_USB2_HUB		0x800f
+#define USB_PRODUCT_APPLE_USB3_HUB		0x8010
 #define USB_VENDOR_GENESYS_LOGIC		0x05e3
 #define USB_VENDOR_SMSC				0x0424
 #define USB_PRODUCT_USB5534B			0x5534
@@ -1124,6 +1127,26 @@ unlock:
 static void hub_init_func2(struct work_struct *ws);
 static void hub_init_func3(struct work_struct *ws);
 
+/*
+ * Whether every port the hub powers still reports its power on. Setting PORT_POWER on such a
+ * port starts no power-on sequence, so there is no PwrOn2PwrGood time to wait for; a port
+ * that reports its power off, or whose status can't be read, still gets the full wait.
+ */
+static bool hub_ports_kept_power(struct usb_hub *hub)
+{
+	u16 portstatus, portchange;
+	int port1;
+
+	for (port1 = 1; port1 <= hub->hdev->maxchild; port1++) {
+		if (!test_bit(port1, hub->power_bits))
+			continue;
+		if (usb_hub_port_status(hub, port1, &portstatus, &portchange) ||
+		    !usb_port_is_power_on(hub, portstatus))
+			return false;
+	}
+	return true;
+}
+
 static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 {
 	struct usb_device *hdev = hub->hdev;
@@ -1210,7 +1233,7 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 						"LS/FS devices and hubs may not work under this hub\n");
 				}
 			}
-			hub_power_on(hub, true);
+			hub_power_on(hub, !hub_ports_kept_power(hub));
 		} else {
 			hub_power_on(hub, true);
 		}
@@ -2629,7 +2652,7 @@ static void announce_device_ids(struct usb_device *udev)
 	u16 bcdDevice = le16_to_cpu(udev->descriptor.bcdDevice);
 
 	dev_info(&udev->dev,
-		"New USB device found, idVendor=%04x, idProduct=%04x, bcdDevice=%2x.%02x\n",
+		"New USB device found: idVendor=%04x, idProduct=%04x, bcdDevice=%x.%02x\n",
 		le16_to_cpu(udev->descriptor.idVendor),
 		le16_to_cpu(udev->descriptor.idProduct),
 		bcdDevice >> 8, bcdDevice & 0xff);
@@ -3314,8 +3337,8 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		status = set_port_feature(hub->hdev, port1, (warm ?
 					USB_PORT_FEAT_BH_PORT_RESET :
 					USB_PORT_FEAT_RESET));
-		if (status == -ENODEV) {
-			;	/* The hub is gone */
+		if (status == -ENODEV || status == -ESHUTDOWN) {
+			;	/* The hub or its host controller is gone */
 		} else if (status) {
 			dev_err(&port_dev->dev,
 					"cannot %sreset (err = %d)\n",
@@ -3334,6 +3357,7 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		 * reset attempts to avoid warm reset loop.
 		 */
 		if (status == 0 || status == -ENOTCONN || status == -ENODEV ||
+		    status == -ESHUTDOWN ||
 		    (status == -EBUSY && i == PORT_RESET_TRIES - 1)) {
 			usb_clear_port_feature(hub->hdev, port1,
 					USB_PORT_FEAT_C_RESET);
@@ -4888,6 +4912,18 @@ int usb_unlocked_disable_lpm(struct usb_device *udev)
 EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
 
 /*
+ * A link that may use U1 and U2 moves from U1 to U2 on a timer that both ends
+ * run without telling each other. Some hubs do not follow while a device behind
+ * them may use U1 only, and that link does not wake again. U2 alone is asked
+ * for, and such a hub can refuse it.
+ */
+static bool usb_link_may_use_u1(struct usb_hcd *hcd, struct usb_device *udev)
+{
+	return !hcd->usb3_hub_no_u1 ||
+	       udev->descriptor.bDeviceClass != USB_CLASS_HUB;
+}
+
+/*
  * Attempt to enable device-initiated and hub-initiated U1 and U2 entry.  The
  * xHCI host policy may prevent U1 or U2 from being enabled.
  *
@@ -4925,7 +4961,7 @@ void usb_enable_lpm(struct usb_device *udev)
 
 	port_dev = hub->ports[udev->portnum - 1];
 
-	if (port_dev->usb3_lpm_u1_permit)
+	if (port_dev->usb3_lpm_u1_permit && usb_link_may_use_u1(hcd, udev))
 		if (usb_enable_link_state(hcd, udev, USB3_LPM_U1))
 			return;
 
@@ -5054,7 +5090,7 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	}
 	if (port_dev->child && set_state)
 		usb_set_device_state(port_dev->child, USB_STATE_NOTATTACHED);
-	if (ret && ret != -ENODEV)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		dev_err(&port_dev->dev, "cannot disable (err = %d)\n", ret);
 	return ret;
 }
@@ -6484,6 +6520,16 @@ static const struct usb_device_id hub_id_table[] = {
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
     { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB2_HUB,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
+      .idVendor = USB_VENDOR_APPLE,
+      .idProduct = USB_PRODUCT_APPLE_USB3_HUB,
+      .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
+    { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
+			| USB_DEVICE_ID_MATCH_PRODUCT,
       .idVendor = USB_VENDOR_VIA_LABS,
       .idProduct = USB_PRODUCT_VL122,
       .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
@@ -6685,7 +6731,8 @@ static int usb_reset_and_verify_device(struct usb_device *udev)
 		 * Other endpoints will be handled by re-enumeration. */
 		usb_ep0_reinit(udev);
 		ret = hub_port_init(parent_hub, udev, port1, i, &descriptor);
-		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV)
+		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV ||
+		    ret == -ESHUTDOWN)
 			break;
 	}
 	mutex_unlock(hcd->address0_mutex);

@@ -5,6 +5,7 @@
 #include "isp-ipc-layout.h"
 
 #include <asm/io.h>
+#include <linux/cacheflush.h>
 #include <linux/delay.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
@@ -17,6 +18,7 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
@@ -356,9 +358,15 @@ static int isp_check_coproc_t6040(struct apple_isp *isp)
 	u32 control = isp_coproc_read32(isp, isp_coproc_control(isp));
 	u64 rvbar = readq(isp->coproc + ISP_COPROC_RVBAR);
 
-	if (control) {
+	/*
+	 * Our own power-down leaves the start word where the domain kept
+	 * it; the boot writes 0 then the start word as for a fresh start.
+	 */
+	if (control &&
+	    !(isp->coproc_left && control == ISP_COPROC_CONTROL_START)) {
 		isp_err(isp, "coprocessor already started (control 0x%x)\n",
 			control);
+		isp->coproc_left = false;
 		return -EBUSY;
 	}
 
@@ -371,11 +379,37 @@ static int isp_check_coproc_t6040(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * Drain pending entries from a pre-T8140 coprocessor reset acknowledge word
+ * until it reads 0, bounded so a stuck register cannot hang reset. The
+ * 128-read bound and read sequence come from the original driver with no
+ * known source (aurora-silicon/linux#2318); the WFI poll that follows remains
+ * the hard gate for reset completion.
+ */
+#define ISP_COPROC_DRAIN_READS 128
+
+static void isp_drain_coproc_word(struct apple_isp *isp, u32 reg)
+{
+	unsigned int reads = 0;
+	u32 val;
+
+	do {
+		val = isp_coproc_read32(isp, reg);
+		reads++;
+	} while (val && reads < ISP_COPROC_DRAIN_READS);
+
+	if (val)
+		dev_warn_once(isp->dev,
+			      "coprocessor reset ack %#x still %#x after %u reads\n",
+			      reg, val, reads);
+	else
+		isp_dbg(isp, "coprocessor reset ack %#x drained in %u reads\n",
+			reg, reads);
+}
+
 static int isp_reset_coproc(struct apple_isp *isp)
 {
-	int retries;
 	u32 status;
-	u32 val;
 
 	if (isp->hw->gen == ISP_GEN_T8140)
 		return isp_reset_coproc_t8140(isp);
@@ -396,17 +430,8 @@ static int isp_reset_coproc(struct apple_isp *isp)
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_4, 0xffffffff);
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_5, 0xffffffff);
 
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x818);
-		if (val == 0)
-			break;
-	}
-
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x81c);
-		if (val == 0)
-			break;
-	}
+	isp_drain_coproc_word(isp, ISP_COPROC_RESET_ACK_0);
+	isp_drain_coproc_word(isp, ISP_COPROC_RESET_ACK_1);
 
 	if (readl_poll_timeout(isp->coproc + ISP_COPROC_STATUS, status,
 			       status & ISP_COPROC_IN_WFI,
@@ -419,10 +444,19 @@ static int isp_reset_coproc(struct apple_isp *isp)
 	return 0;
 }
 
+/* Write CPU stores out to memory, for a coprocessor that might not snoop them. */
+static void isp_clean_to_poc(void *addr, size_t size)
+{
+#ifdef CONFIG_ARM64
+	dcache_clean_poc((unsigned long)addr, (unsigned long)addr + size);
+#endif
+}
+
 /*
  * With hw->fw_restore, put the firmware memory back as the boot loader left
  * it: the data segment, and a heap the boot loader provides, from their
- * copies, and the host-backed main memory above the data cleared.
+ * copies, and the host-backed main memory above the data cleared. All of it
+ * is cleaned to the point of coherency before the coprocessor starts.
  */
 static void isp_restore_fw_memory(struct apple_isp *isp)
 {
@@ -432,11 +466,16 @@ static void isp_restore_fw_memory(struct apple_isp *isp)
 		return;
 
 	memcpy(isp->fw_data, isp->fw_data_copy, isp->fw_data_size);
-	if (isp->fw_heap)
+	isp_clean_to_poc(isp->fw_data, isp->fw_data_size);
+	if (isp->fw_heap) {
 		memcpy(isp->fw_heap, isp->fw_heap_copy, isp->fw_heap_size);
+		isp_clean_to_poc(isp->fw_heap, isp->fw_heap_size);
+	}
 	if (tail)
-		for (u32 i = 0; i < tail->num_pages; i++)
+		for (u32 i = 0; i < tail->num_pages; i++) {
 			clear_highpage(tail->pages[i]);
+			isp_clean_to_poc(page_address(tail->pages[i]), PAGE_SIZE);
+		}
 }
 
 /*
@@ -487,12 +526,12 @@ static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 			 val);
 
 	/*
-	 * macOS powers T8140's ISP off from WFI with the run bit still set. The sleep
-	 * engine's own restore of the ISP in a wake that kept DRAM up depends on it:
-	 * with the bit cleared that wake stalls until the SoC's watchdog resets it.
+	 * Leave the coprocessor control word as it is, on every generation.
+	 * macOS powers the T8132 ISP down without writing it, and T8140's ISP
+	 * off from WFI with the run bit still set. On T8140 the sleep engine's
+	 * own restore of the ISP in a wake that kept DRAM up depends on it: with
+	 * the bit cleared that wake stalls until the SoC's watchdog resets it.
 	 */
-	if (isp->hw->gen != ISP_GEN_T8140)
-		isp_coproc_write32(isp, isp_coproc_control(isp), 0x0);
 
 	if (started) {
 		/* The request bit alone asks for it, and reads back once done */
@@ -508,7 +547,6 @@ static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 static int isp_firmware_boot_stage1(struct apple_isp *isp)
 {
 	int err;
-	// u32 val;
 
 	isp_restore_fw_memory(isp);
 
@@ -525,16 +563,6 @@ static int isp_firmware_boot_stage1(struct apple_isp *isp)
 	/* ISP17a and T6040 have no clock enable word */
 	if (isp->hw->gen != ISP_GEN_T8140 && isp->hw->gen != ISP_GEN_T6040)
 		isp_gpio_write32(isp, ISP_GPIO_CLOCK_EN, 0x1);
-
-#if 0
-	/* This doesn't work well with system sleep */
-	val = isp_gpio_read32(isp, ISP_GPIO_1);
-	if (val == 0xfeedbabe) {
-		err = isp_reset_coproc(isp);
-		if (err < 0)
-			return err;
-	}
-#endif
 
 	err = isp_reset_coproc(isp);
 	if (err < 0)
@@ -558,8 +586,11 @@ static int isp_firmware_boot_stage1(struct apple_isp *isp)
 	isp_mbox_write32(isp, isp->hw->mbox_irq_enable, 0x0);
 
 	isp_coproc_write32(isp, isp_coproc_control(isp), 0x0);
-	isp_coproc_write32(isp, isp_coproc_control(isp), 0x10);
+	isp_coproc_write32(isp, isp_coproc_control(isp),
+			   ISP_COPROC_CONTROL_START);
 	isp->fw.started = true;
+	/* Power-down leaves the start word, for the next boot's check */
+	isp->coproc_left = true;
 
 	/* Wait for ISP_GPIO_7 to 0x0 -> 0x8042006 */
 	if (isp_gpio_wait(isp, ISP_GPIO_7, 0x8042006)) {
@@ -591,7 +622,7 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 	isp->data_surf = isp_alloc_surface_vmap(isp, ISP_FIRMWARE_DATA_SIZE);
 	if (!isp->data_surf) {
 		isp_err(isp, "failed to alloc shared surface for data files\n");
-		isp_free_surface(isp, isp->ipc_surf);
+		apple_isp_free_firmware_surface(isp);
 		return -ENOMEM;
 	}
 	dev_dbg(isp->dev, "Data surface iova: 0x%llx\n",
@@ -605,8 +636,7 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 		if (!isp->main_tail_surf) {
 			isp_err(isp, "failed to back main memory 0x%llx-0x%llx\n",
 				isp->fw.data_top, isp->fw.heap_top);
-			isp_free_surface(isp, isp->data_surf);
-			isp_free_surface(isp, isp->ipc_surf);
+			apple_isp_free_firmware_surface(isp);
 			return -ENOMEM;
 		}
 	}
@@ -616,10 +646,18 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 
 void apple_isp_free_firmware_surface(struct apple_isp *isp)
 {
-	if (isp->main_tail_surf)
+	if (isp->main_tail_surf) {
 		isp_free_surface(isp, isp->main_tail_surf);
-	isp_free_surface(isp, isp->data_surf);
-	isp_free_surface(isp, isp->ipc_surf);
+		isp->main_tail_surf = NULL;
+	}
+	if (isp->data_surf) {
+		isp_free_surface(isp, isp->data_surf);
+		isp->data_surf = NULL;
+	}
+	if (isp->ipc_surf) {
+		isp_free_surface(isp, isp->ipc_surf);
+		isp->ipc_surf = NULL;
+	}
 }
 
 static void isp_firmware_shutdown_stage2(struct apple_isp *isp)
@@ -684,7 +722,6 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 	u32 args_offset = isp_gpio_read32(isp, ISP_GPIO_1);
 	u32 desc_flags = isp_gpio_read32(isp, ISP_GPIO_2);
 	u32 extra_size = isp_gpio_read32(isp, ISP_GPIO_3);
-	isp->num_ipc_chans = num_ipc_chans;
 
 	if (!num_ipc_chans || num_ipc_chans > ISP_IPC_MAX_CHANNELS) {
 		dev_err(isp->dev, "invalid IPC channel count %u\n",
@@ -692,8 +729,8 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 		return -ENODEV;
 	}
 
-	if (isp->num_ipc_chans != 7)
-		dev_warn(isp->dev, "unexpected channel count (%d)\n",
+	if (num_ipc_chans != 7)
+		dev_warn(isp->dev, "unexpected channel count (%u)\n",
 			 num_ipc_chans);
 
 	/* Only hand the H16 descriptor to firmware that asks for it. */
@@ -760,6 +797,7 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 			"never received second magic number from firmware\n");
 		return -ENODEV;
 	}
+	isp->num_ipc_chans = num_ipc_chans;
 	isp_dbg(isp, "got second magic number from firmware\n");
 
 	return 0;
@@ -777,19 +815,27 @@ static inline struct isp_channel *isp_get_chan_index(struct apple_isp *isp,
 
 static void isp_free_channel_info(struct apple_isp *isp)
 {
-	if (!isp->ipc_chans)
-		return;
+	if (isp->ipc_chans) {
+		for (int i = 0; i < isp->num_ipc_chans; i++) {
+			struct isp_channel *chan = isp->ipc_chans[i];
 
-	for (int i = 0; i < isp->num_ipc_chans; i++) {
-		struct isp_channel *chan = isp->ipc_chans[i];
-		if (!chan)
-			continue;
-		kfree(chan->name);
-		kfree(chan);
-		isp->ipc_chans[i] = NULL;
+			if (!chan)
+				continue;
+			kfree(chan->name);
+			kfree(chan);
+			isp->ipc_chans[i] = NULL;
+		}
+		kfree(isp->ipc_chans);
+		isp->ipc_chans = NULL;
 	}
-	kfree(isp->ipc_chans);
-	isp->ipc_chans = NULL;
+	isp->chan_tm = NULL;
+	isp->chan_io = NULL;
+	isp->chan_dg = NULL;
+	isp->chan_bh = NULL;
+	isp->chan_bt = NULL;
+	isp->chan_sm = NULL;
+	isp->chan_it = NULL;
+	isp->num_ipc_chans = 0;
 }
 
 static int isp_fill_channel_info(struct apple_isp *isp)
@@ -1146,6 +1192,8 @@ static int isp_start_command_processor(struct apple_isp *isp)
 	if (err)
 		return err;
 
+	isp_ane_attach(isp);
+
 	/* Now we can access CISP_CMD_CH_* commands */
 
 	return 0;
@@ -1174,6 +1222,12 @@ static void isp_collect_gc_surface(struct apple_isp *isp)
  */
 static void isp_firmware_stop(struct apple_isp *isp)
 {
+	/*
+	 * The ANE lets go of the endpoint while the ISP is still powered, as
+	 * on macOS: the ANE firmware may ring the ISP's doorbell until then,
+	 * and an access to the powered-down block hangs the fabric.
+	 */
+	isp_ane_detach(isp);
 	isp_firmware_shutdown_stage1(isp);
 
 	isp_firmware_shutdown_stage3(isp);
@@ -1241,20 +1295,30 @@ stop:
 	return err;
 }
 
-static void isp_firmware_shutdown(struct apple_isp *isp)
+/* Returns true when the firmware did not stop and was forced off. */
+static bool isp_firmware_shutdown(struct apple_isp *isp)
 {
+	bool forced;
+
 	flush_workqueue(isp->wq);
+
+	if (!READ_ONCE(isp->ipc_error))
+		isp_ane_unset(isp);
 
 	/*
 	 * Stop the coprocessor before releasing any memory the firmware
 	 * uses, also when it did not acknowledge the stop request.
 	 */
-	if (isp_stop_command_processor(isp))
+	forced = isp_stop_command_processor(isp);
+	if (forced) {
 		dev_warn(isp->dev, "firmware did not stop, stopping the coprocessor\n");
+		isp_ane_firmware_failed(isp);
+	}
 	/* Also stop a receive thread whose producer never leaves a gap. */
 	cmpxchg(&isp->ipc_error, 0, -ESHUTDOWN);
 	isp_disable_irq(isp);
 	isp_firmware_stop(isp);
+	return forced;
 }
 
 /*
@@ -1400,37 +1464,340 @@ static void apple_isp_fw_idle_work(struct work_struct *work)
 	mutex_unlock(&isp->video_lock);
 }
 
+/*
+ * A firmware that did not stop was forced off (an ISP assert, 2026-11-21, or
+ * a stop command that timed out, "coproc not in WFI"), so it never sent the
+ * camera module its power-down: the sensor stayed powered and its green light
+ * on until the next camera use. Firmware that starts again (hw->fw_restart) is
+ * booted once more and stopped the normal way, which powers the module down.
+ * Only once: a second forced stop is left as it is.
+ */
+static void apple_isp_fw_recover_work(struct work_struct *work)
+{
+	struct apple_isp *isp = container_of(to_delayed_work(work),
+					     struct apple_isp, fw_recover_work);
+	int err;
+
+	mutex_lock(&isp->video_lock);
+	if (isp->fw_state == ISP_FW_OFF) {
+		isp->fw_recovering = true;
+		err = apple_isp_firmware_boot(isp);
+		/* A second forced stop powers nothing down either. */
+		if (!err && apple_isp_firmware_halt(isp))
+			err = -ETIMEDOUT;
+		isp->fw_recovering = false;
+		if (err)
+			dev_warn(isp->dev, "crashed firmware: restart to power the camera down failed (%d); the camera light may stay on until the next camera start\n",
+				 err);
+		else
+			dev_info(isp->dev, "crashed firmware: restarted and stopped it to power the camera down\n");
+	}
+	mutex_unlock(&isp->video_lock);
+}
+
 void apple_isp_firmware_init(struct apple_isp *isp)
 {
 	INIT_DELAYED_WORK(&isp->fw_idle_work, apple_isp_fw_idle_work);
+	INIT_DELAYED_WORK(&isp->fw_recover_work, apple_isp_fw_recover_work);
 }
 
 /* Stop idling firmware now, and wait for a stop that was due. */
 void apple_isp_firmware_flush(struct apple_isp *isp)
 {
-	if (!isp->hw->fw_idle_ms)
-		return;
-
-	cancel_delayed_work_sync(&isp->fw_idle_work);
-	mutex_lock(&isp->video_lock);
-	if (isp->fw_idle)
-		apple_isp_firmware_halt(isp);
-	mutex_unlock(&isp->video_lock);
+	if (isp->hw->fw_idle_ms) {
+		cancel_delayed_work_sync(&isp->fw_idle_work);
+		mutex_lock(&isp->video_lock);
+		if (isp->fw_idle)
+			apple_isp_firmware_halt(isp);
+		mutex_unlock(&isp->video_lock);
+	}
+	/* Last: the halt above may have scheduled it. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
 
-/* Stop the firmware; resident firmware without hw->fw_restart stays down. */
-void apple_isp_firmware_halt(struct apple_isp *isp)
+/*
+ * Stop the firmware; resident firmware without hw->fw_restart stays down.
+ * Returns true when it did not stop and was forced off.
+ */
+bool apple_isp_firmware_halt(struct apple_isp *isp)
 {
+	bool forced;
+
 	/* Only a capture services the watchdog, but be sure. */
 	apple_isp_wdt_stop(isp);
 
 	if (isp->fw_state != ISP_FW_RUNNING)
-		return;
+		return false;
 
-	isp_firmware_shutdown(isp);
+	/* After an IPC error the stop is forced too: the firmware takes no stop. */
+	forced = isp_firmware_shutdown(isp);
 	pm_runtime_put_sync(isp->dev);
 	isp->ipc_stale = NULL;
 	isp->fw_idle = false;
 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
 				ISP_FW_DEAD : ISP_FW_OFF;
+	if (forced && isp->hw->fw_restart && !isp->fw_recovering)
+		mod_delayed_work(system_dfl_wq, &isp->fw_recover_work,
+				 msecs_to_jiffies(500));
+	return forced;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST) && !defined(MODULE)
+/*
+ * KUnit tests for Apple ISP firmware channel and surface lifecycle cleanup,
+ * built into isp-fw.c.
+ */
+
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/iommu.h>
+#include <linux/sizes.h>
+
+struct isp_fw_test_iommu {
+	struct iommu_domain domain;
+};
+
+static int isp_fw_test_map_pages(struct iommu_domain *domain,
+				 unsigned long iova, phys_addr_t paddr,
+				 size_t pgsize, size_t pgcount, int prot,
+				 gfp_t gfp, size_t *mapped)
+{
+	*mapped = pgsize * pgcount;
+	return 0;
+}
+
+static size_t isp_fw_test_unmap_pages(struct iommu_domain *domain,
+				      unsigned long iova, size_t pgsize,
+				      size_t pgcount,
+				      struct iommu_iotlb_gather *gather)
+{
+	return pgsize * pgcount;
+}
+
+static const struct iommu_domain_ops isp_fw_test_iommu_ops = {
+	.map_pages = isp_fw_test_map_pages,
+	.unmap_pages = isp_fw_test_unmap_pages,
+};
+
+static const struct apple_isp_hw isp_fw_test_hw = {
+	.gen = ISP_GEN_T8103,
+	.fw_abi = ISP_FW_ABI_LEGACY,
+};
+
+static void isp_fw_test_destroy_iovas(void *data)
+{
+	mtree_destroy(data);
+}
+
+static struct apple_isp *isp_fw_test_alloc(struct kunit *test, u32 **gpio_regs,
+					   struct isp_surf **ipc_surf_out)
+{
+	struct isp_fw_test_iommu *fake;
+	struct apple_isp *isp;
+	struct isp_surf *ipc_surf;
+	u32 *gpio;
+
+	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+
+	isp->dev = kunit_device_register(test, "apple-isp-fw-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	isp->hw = &isp_fw_test_hw;
+	isp->shift = PAGE_SHIFT;
+	isp->fw_iova_mask = GENMASK_ULL(31, 0);
+	isp->fw.heap_top = SZ_1M;
+	isp->iova_size = SZ_1M;
+	mt_init_flags(&isp->iovas, MT_FLAGS_ALLOC_RANGE);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, isp_fw_test_destroy_iovas,
+						  &isp->iovas),
+			0);
+	INIT_LIST_HEAD(&isp->gc);
+	INIT_LIST_HEAD(&isp->gc_released);
+	mutex_init(&isp->gc_lock);
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+	fake->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	fake->domain.ops = &isp_fw_test_iommu_ops;
+	fake->domain.pgsize_bitmap = PAGE_SIZE | SZ_16K;
+	fake->domain.geometry.aperture_end = ~0ULL;
+	isp->domain = &fake->domain;
+
+	gpio = kunit_kcalloc(test, 16, sizeof(*gpio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, gpio);
+	isp->gpio = (void __iomem *)gpio;
+	if (gpio_regs)
+		*gpio_regs = gpio;
+
+	if (ipc_surf_out) {
+		ipc_surf = kunit_kzalloc(test, sizeof(*ipc_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ipc_surf);
+		ipc_surf->iova = 0x100000;
+		ipc_surf->size = ISP_FIRMWARE_IPC_SIZE;
+		ipc_surf->virt = kunit_kzalloc(test, ipc_surf->size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ipc_surf->virt);
+		isp->ipc_surf = ipc_surf;
+		isp->ipc_boot_iova = ipc_surf->iova + 0x1000;
+		isp->ipc_boot_size = 0x1000;
+		*ipc_surf_out = ipc_surf;
+	}
+
+	return isp;
+}
+
+static void isp_fw_test_populate_chans(struct isp_surf *ipc_surf,
+				       unsigned int count)
+{
+	static const char *const names[7] = {
+		"TERMINAL", "IO", "DEBUG", "BUF_H2T",
+		"BUF_T2H", "SHAREDMALLOC", "IO_T2H",
+	};
+	static const u32 types[7] = {
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_REPLY,
+	};
+	struct isp_chan_desc *table = ipc_surf->virt;
+
+	for (unsigned int i = 0; i < count; i++) {
+		strscpy(table[i].name, names[i], sizeof(table[i].name));
+		table[i].type = types[i];
+		table[i].src = i;
+		table[i].num = 4;
+		table[i].iova = ipc_surf->iova + 0x4000 + i * 0x1000;
+	}
+}
+
+static void isp_fw_test_free_channel_info_clears_ptrs(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct cmd_stop_key key;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	isp->num_ipc_chans = 7;
+	isp_fw_test_populate_chans(ipc_surf, 7);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = lower_32_bits(ipc_surf->iova);
+	gpio[ISP_GPIO_1 / sizeof(u32)] = upper_32_bits(ipc_surf->iova);
+
+	KUNIT_ASSERT_EQ(test, isp_fill_channel_info(isp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_tm);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_io);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_dg);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_sm);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_it);
+
+	isp_free_channel_info(isp);
+
+	KUNIT_EXPECT_NULL(test, isp->ipc_chans);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+	KUNIT_EXPECT_NULL(test, isp->chan_tm);
+	KUNIT_EXPECT_NULL(test, isp->chan_io);
+	KUNIT_EXPECT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_NULL(test, isp->chan_bh);
+	KUNIT_EXPECT_NULL(test, isp->chan_bt);
+	KUNIT_EXPECT_NULL(test, isp->chan_sm);
+	KUNIT_EXPECT_NULL(test, isp->chan_it);
+
+	/* Only call stop_key_get once chan_dg is cleared to avoid UAF. */
+	KUNIT_ASSERT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_EQ(test, isp_cmd_stop_key_get(isp, &key), -ENODEV);
+}
+
+static void isp_fw_test_fill_channel_partial_failure_clears_ptrs(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	isp->num_ipc_chans = 6;
+	isp_fw_test_populate_chans(ipc_surf, 6);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = lower_32_bits(ipc_surf->iova);
+	gpio[ISP_GPIO_1 / sizeof(u32)] = upper_32_bits(ipc_surf->iova);
+
+	KUNIT_EXPECT_EQ(test, isp_fill_channel_info(isp), -EIO);
+	KUNIT_EXPECT_NULL(test, isp->ipc_chans);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+	KUNIT_EXPECT_NULL(test, isp->chan_tm);
+	KUNIT_EXPECT_NULL(test, isp->chan_io);
+	KUNIT_EXPECT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_NULL(test, isp->chan_bh);
+	KUNIT_EXPECT_NULL(test, isp->chan_bt);
+	KUNIT_EXPECT_NULL(test, isp->chan_sm);
+	KUNIT_EXPECT_NULL(test, isp->chan_it);
+}
+
+static void isp_fw_test_stage2_invalid_count_preserves_state(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = ISP_IPC_MAX_CHANNELS + 1;
+	gpio[ISP_GPIO_1 / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, isp_firmware_boot_stage2(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+
+	/* Valid count but out-of-range args_offset must not leave num_ipc_chans set. */
+	gpio[ISP_GPIO_0 / sizeof(u32)] = 7;
+	gpio[ISP_GPIO_1 / sizeof(u32)] = 0xffffffff;
+
+	KUNIT_EXPECT_EQ(test, isp_firmware_boot_stage2(isp), -EIO);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+}
+
+static void isp_fw_test_surface_cleanup_clears_ptrs(struct kunit *test)
+{
+	struct apple_isp *isp;
+
+	isp = isp_fw_test_alloc(test, NULL, NULL);
+
+	KUNIT_ASSERT_EQ(test, apple_isp_alloc_firmware_surface(isp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ipc_surf);
+	KUNIT_ASSERT_NOT_NULL(test, isp->data_surf);
+
+	apple_isp_free_firmware_surface(isp);
+
+	KUNIT_EXPECT_NULL(test, isp->ipc_surf);
+	KUNIT_EXPECT_NULL(test, isp->data_surf);
+	KUNIT_EXPECT_NULL(test, isp->main_tail_surf);
+
+	/* Safe idempotent free once pointers are cleared. */
+	KUNIT_ASSERT_NULL(test, isp->ipc_surf);
+	KUNIT_ASSERT_NULL(test, isp->data_surf);
+	apple_isp_free_firmware_surface(isp);
+
+	/* Force data_surf allocation failure after ipc_surf succeeds. */
+	isp->iova_size = ISP_FIRMWARE_IPC_SIZE;
+	KUNIT_EXPECT_EQ(test, apple_isp_alloc_firmware_surface(isp), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, isp->ipc_surf);
+	KUNIT_EXPECT_NULL(test, isp->data_surf);
+	KUNIT_EXPECT_NULL(test, isp->main_tail_surf);
+}
+
+static struct kunit_case apple_isp_fw_test_cases[] = {
+	KUNIT_CASE(isp_fw_test_free_channel_info_clears_ptrs),
+	KUNIT_CASE(isp_fw_test_fill_channel_partial_failure_clears_ptrs),
+	KUNIT_CASE(isp_fw_test_stage2_invalid_count_preserves_state),
+	KUNIT_CASE(isp_fw_test_surface_cleanup_clears_ptrs),
+	{}
+};
+
+static struct kunit_suite apple_isp_fw_test_suite = {
+	.name = "apple-isp-fw",
+	.test_cases = apple_isp_fw_test_cases,
+};
+
+kunit_test_suite(apple_isp_fw_test_suite);
+#endif

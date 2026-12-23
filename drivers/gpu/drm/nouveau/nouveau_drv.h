@@ -10,7 +10,7 @@
 
 #define DRIVER_MAJOR		1
 #define DRIVER_MINOR		4
-#define DRIVER_PATCHLEVEL	3
+#define DRIVER_PATCHLEVEL	4
 
 /*
  * 1.1.1:
@@ -41,6 +41,8 @@
  *      - tell userspace LPTE/SPTE races are fixed.
  * 1.4.3:
  *      - VDEC contexts can be created.
+ * 1.4.4:
+ *      - non-stall interrupts work on all runlists (async copy engine before Ampere).
  */
 
 #include <linux/notifier.h>
@@ -236,6 +238,8 @@ struct nouveau_drm {
 	/* TTM interface support */
 	struct {
 		struct ttm_device bdev;
+		/* Written with both client_mutex and io_reserve_mutex held. */
+		bool detached;
 		atomic_t validate_sequence;
 		int (*move)(struct nouveau_channel *,
 			    struct ttm_buffer_object *,
@@ -246,6 +250,12 @@ struct nouveau_drm {
 		int type_vram;
 		int type_host[2];
 		int type_ncoh[2];
+		struct list_head sgdma; /* protected by client_mutex */
+		/* Protect imports independently of the client lock while
+		 * taking an exporter reservation to unmap an attachment.
+		 */
+		struct mutex import_mutex;
+		struct list_head imports;
 		struct mutex io_reserve_mutex;
 		struct list_head io_reserve_lru;
 	} ttm;

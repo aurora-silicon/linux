@@ -23,14 +23,16 @@
 	aliases {
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		ethernet0 = &ethernet0;
 		/* the boot loader finds the GPU node through this alias */
 		gpu = &gpu;
 		pmp = &pmp;
+		/* the boot loader finds the display subsystem through these */
+		dcp = &dcp;
+		disp0 = &display;
+		disp0-piodma = &disp0_piodma;
 		/* the boot loader reserves the SEP firmware through this alias */
 		sep = &sep;
 	};
@@ -158,39 +160,45 @@
 	status = "okay";
 };
 
+/*
+ * The SMC of this board places its shared buffers lower than the SRAM window
+ * of t604x.dtsi: it asks for 0x5_0de5c000 to 0x5_0de64fff, below that
+ * window's start at 0x5_0de70000, so macsmc refuses them ("RTKit buffer
+ * request outside SRAM region") and does not start. Start the window at
+ * 0x5_0de00000 and keep its end.
+ */
 &smc {
+	reg = <0x5 0x0c600000 0x0 0x4000>,
+	      <0x5 0x0de00000 0x0 0x170000>;
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
-};
-
-/* The Stockholm NFC controller (ADT aop-spmi0 stockholm-spmi), as on the J616s. */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &smc_mbox {
 	status = "okay";
 };
 
+/*
+ * The SEP, as on the J575c: iBoot hands it over booted (ADT sep
+ * sepfw-booted, iop-sep,ascwrap-v6) at the t604x.dtsi addresses and
+ * interrupts, behind dart-sep with the same vm-base and vm-size. The sep
+ * alias lets the loader reserve the SEP firmware; apple_sep enables the SEP
+ * and its DART. The ADT has no Touch ID sensor (no spi2/mesa).
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
 &nub_spmi0 {
 	status = "okay";
+};
+
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
 };
 
 &pinctrl {
@@ -321,6 +329,7 @@
 			/* ADT /amfm reg_on gP13 */
 			pwren-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
 			reset-gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			supports-clkreq;
 			device_type = "pci";
 
 			bluetooth0: bluetooth@0,1 {
@@ -448,6 +457,8 @@
  * speaker card.
  */
 &i2c1 {
+	status = "okay";
+
 	speaker: codec@38 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
@@ -621,182 +632,69 @@
 	};
 };
 
-&atcphy0 {
-	status = "okay";
+#include "t604x-typec-ports-012.dtsi"
 
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_ss: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
+/*
+ * Displays: HDMI on dcpext0 through the LPDPTX PHY (the J575c's path) and
+ * USB-C DisplayPort on dcpext1 over the three back ports (the J616s's), each
+ * powered with the PMP's acknowledgement as on the J616s.
+ *
+ * iBoot leaves the external display processors running with their firmware
+ * loaded. There is no panel (ADT disp0 is external), so the boot loader never
+ * hands the internal DCP over: it hands over each external processor's
+ * firmware memory on its own and enables the display subsystem (found through
+ * the disp0 alias; dcp has to be there too), and the display gate powers the
+ * chains that have firmware memory once the PMP is bound. Without that the
+ * Mac keeps the boot framebuffer.
+ */
+&display {
+	phandle = <&display>;
 };
 
-&atcphy0_mbox {
-	status = "okay";
+&disp0_piodma {
+	phandle = <&disp0_piodma>;
 };
 
-&dwc3_0_dart_0 {
-	status = "okay";
+#include "t604x-extdisp.dtsi"
+
+/*
+ * ATC3 is the front USB hub's PHY (t6040-j773s-usb-front.dtsi), not a fixed
+ * DP PHY, and this ADT has no atc3-dpxbar: drop those descriptions and keep
+ * ATC3's power as it was. HDMI runs through the LPDPTX PHY instead.
+ */
+/delete-node/ &atcphy3;
+/delete-node/ &atcphy3_mbox;
+/delete-node/ &atcphy3_xbar;
+
+&ps_atc3_common {
+	/delete-property/ apple,always-on;
 };
 
-&dwc3_0_dart_1 {
-	status = "okay";
+&ps_atc3_usb_aon {
+	/delete-property/ apple,always-on;
 };
 
-&dwc3_0 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_ss: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
-};
-
-&atcphy1_mbox {
-	status = "okay";
-};
-
-&dwc3_1_dart_0 {
-	status = "okay";
-};
-
-&dwc3_1_dart_1 {
-	status = "okay";
-};
-
-&dwc3_1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_ss: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
-};
-
-&atcphy2_mbox {
-	status = "okay";
-};
-
-&dwc3_2_dart_0 {
-	status = "okay";
-};
-
-&dwc3_2_dart_1 {
-	status = "okay";
-};
-
-&dwc3_2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
+&ps_atc3_common_dp {
+	/delete-property/ power-domains;
 };
 
 #include "t6040-j773s-usb3.dtsi"
 #include "t6040-j773s-usb-front.dtsi"
+#include "t6040-dispext0.dtsi"
+#include "t604x-j575-j773-hdmi.dtsi"
+#include "t604x-dcpext1-mem.dtsi"
+#include "t6040-extdisp-usbc.dtsi"
+
+/*
+ * This board's live ADT has dcpext0, dcpext1 and dcpext2, all three loaded
+ * and left running by iBoot. dcpext0 drives HDMI through the LPDPTX PHY and
+ * dcpext1 the Type-C ports. A display wider than one pipe (above 6720 px)
+ * takes a second, idle processor as its peer, so with HDMI and one USB-C
+ * display in use a third processor is what lets either of them be that wide
+ * or drive a second USB-C display alongside HDMI.
+ */
+#include "t6041-j616c-usbc-dcpext2.dtsi"
+#include "t6040-dispext2-power.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {
@@ -909,9 +807,25 @@
 	status = "okay";
 };
 
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};
+
+/* Aquantia 10GbE sideband I2C bus (J773s ADT /arm-io/i2c5/aqc-a). */
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
+};
+
 /*
- * HDMI is not described: it runs through the LPDPTX PHY (ADT lpdptx-phy0,
- * display crossbar output 4) and a converter on i2c8, which have no T6040
- * driver. The SEP stays off: its driver only runs on boards whose Touch ID
- * wiring was read.
+ * USB4/Thunderbolt on the three back ports: typec0 (back middle, hpm0, ACIO0), typec1 (back left,
+ * hpm1, ACIO1) and typec2 (back right, hpm2, ACIO2). The J773s ADT has acio0-2, dart-acio0-2,
+ * acio-cpu0-2 and apciec0-2, with hpm0-2's acio-parent and acio0-2's atc-phy-parent pairing them
+ * this way. The PCIe tunnels are already described (t6040-usb4.dtsi); without the routers they
+ * cannot come up.
  */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

@@ -325,9 +325,18 @@ static int copy_thread_gcs(struct task_struct *p,
 	return 0;
 }
 
+static void gcs_reset_thread(struct task_struct *task)
+{
+	task->thread.gcs_base = 0;
+	task->thread.gcs_size = 0;
+	task->thread.gcspr_el0 = 0;
+}
+
 #else
 
 static void flush_gcs(void) { }
+static void gcs_reset_thread(struct task_struct *task) { }
+
 static int copy_thread_gcs(struct task_struct *p,
 			   const struct kernel_clone_args *args)
 {
@@ -344,6 +353,12 @@ void flush_thread(void)
 	flush_tagged_addr_state();
 	flush_poe();
 	flush_gcs();
+}
+
+void exit_thread(struct task_struct *tsk)
+{
+	/* Failed fork after copy_thread(); deactivate_mm() does not run. */
+	gcs_free(tsk);
 }
 
 void arch_release_task_struct(struct task_struct *tsk)
@@ -530,6 +545,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 		p->thread.cpu_context.x19 = (unsigned long)args->fn;
 		p->thread.cpu_context.x20 = (unsigned long)args->fn_arg;
+		/* Kernel threads sharing the parent's mm must not free its GCS. */
+		gcs_reset_thread(p);
 
 		if (system_supports_poe())
 			p->thread.por_el0 = POR_EL0_INIT;
@@ -554,14 +571,30 @@ void tls_preserve_current_state(void)
 		current->thread.tpidr2_el0 = read_sysreg_s(SYS_TPIDR2_EL0);
 }
 
+static u64 tls_tpidrro_value(struct task_struct *next, unsigned int cpu)
+{
+	if (is_compat_thread(task_thread_info(next)))
+		return next->thread.uw.tp_value;
+
+	if (IS_ENABLED(CONFIG_ARM64_TPIDRRO_CPU)) {
+		if (test_tsk_thread_flag(next, TIF_TPIDRRO_CPU))
+			return cpu;
+		if (next->mm &&
+		    test_bit(MMCF_TPIDRRO_CPU_BIT, &next->mm->context.flags)) {
+			set_tsk_thread_flag(next, TIF_TPIDRRO_CPU);
+			return cpu;
+		}
+	}
+
+	return 0;
+}
+
 static void tls_thread_switch(struct task_struct *next)
 {
 	tls_preserve_current_state();
 
-	if (is_compat_thread(task_thread_info(next)))
-		write_sysreg(next->thread.uw.tp_value, tpidrro_el0);
-	else
-		write_sysreg(0, tpidrro_el0);
+	write_sysreg(tls_tpidrro_value(next, raw_smp_processor_id()),
+		     tpidrro_el0);
 
 	write_sysreg(*task_user_tls(next), tpidr_el0);
 	if (system_supports_tpidr2())
@@ -1076,7 +1109,7 @@ unsigned long arch_align_stack(unsigned long sp)
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 int arm64_bprm_prepare_mm(struct linux_binprm *bprm, bool compat)
 {
-	/* Without user4k=on every image, AArch32 included, stays native. */
+	/* With user4k=off every image, AArch32 included, stays native. */
 	bool enabled = user4k_enabled();
 	bool has_4k = enabled && cpus_have_final_cap(ARM64_HAS_USER4K_GRANULE);
 	unsigned int requested = 0, shift;
@@ -1094,7 +1127,7 @@ int arm64_bprm_prepare_mm(struct linux_binprm *bprm, bool compat)
 
 /*
  * Return zero for the native default, or a validated alternative shift.
- * Every alternative is refused with -EINVAL unless booted with user4k=on.
+ * Every alternative is refused with -EINVAL when booted with user4k=off.
  */
 int arch_exec_page_size_shift(unsigned long size)
 {
@@ -1176,6 +1209,23 @@ void arch_setup_new_exec(void)
 
 #ifdef CONFIG_ARM64_MEMORY_MODEL_CONTROL
 	arch_prctl_mem_model_set(current, PR_SET_MEM_MODEL_DEFAULT);
+#endif
+
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+	/*
+	 * TPIDRRO_EL0 logical CPU exposure is opt-in per process. Clear the
+	 * flag and register on execve() so newly exec'd native and compat
+	 * images observe TPIDRRO_EL0 == 0 until they opt in via
+	 * PR_GET_TPIDRRO_CPU.
+	 */
+	clear_thread_flag(TIF_TPIDRRO_CPU);
+	preempt_disable();
+	if (is_compat_task()) {
+		current->thread.uw.tp_value = 0;
+		barrier();
+	}
+	write_sysreg(0, tpidrro_el0);
+	preempt_enable();
 #endif
 }
 
@@ -1307,3 +1357,48 @@ int set_tsc_mode(unsigned int val)
 
 	return do_set_tsc_mode(val);
 }
+
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+int arch_prctl_get_tpidrro_cpu(void)
+{
+	struct task_struct *t;
+	unsigned long flags;
+
+	if (is_compat_task())
+		return 0;
+
+	if (!test_thread_flag(TIF_TPIDRRO_CPU)) {
+		if (current->mm)
+			set_bit(MMCF_TPIDRRO_CPU_BIT,
+				&current->mm->context.flags);
+
+		spin_lock_irqsave(&current->sighand->siglock, flags);
+		for_each_thread(current, t) {
+			if (is_compat_thread(task_thread_info(t)))
+				continue;
+			set_tsk_thread_flag(t, TIF_TPIDRRO_CPU);
+			if (t != current)
+				kick_process(t);
+		}
+		spin_unlock_irqrestore(&current->sighand->siglock, flags);
+
+		preempt_disable();
+		write_sysreg(smp_processor_id(), tpidrro_el0);
+		preempt_enable();
+	}
+
+	return 1;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_ARM64_TPIDRRO_CPU_KUNIT_TEST)
+static int arch_prctl_get_tpidrro_cpu_for_task(struct task_struct *t)
+{
+	if (is_compat_thread(task_thread_info(t)))
+		return 0;
+
+	return test_tsk_thread_flag(t, TIF_TPIDRRO_CPU) ? 1 : 0;
+}
+
+#include "tpidrro_kunit.c"
+#endif

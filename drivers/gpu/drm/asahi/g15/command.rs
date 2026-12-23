@@ -34,12 +34,12 @@ use kernel::{prelude::*, sync::Arc, xarray};
 use super::wire as uapi;
 
 use super::{gate, hw};
-use crate::{file, mmu, util::AnyBitPattern, util::Reader};
+use crate::{file, mmu, timestamp, util::AnyBitPattern, util::Reader};
 
 /// Largest command buffer.
 pub(crate) const MAX_CMDBUF: usize = 4 << 20;
 /// Most input plus output syncs of one SUBMIT.
-pub(crate) const MAX_SYNCS: usize = 4096;
+pub(crate) const MAX_SYNCS: usize = crate::file::MAX_SYNCS_PER_SUBMISSION;
 /// Hardware commands per SUBMIT.
 const MAX_COMMANDS: u32 = crate::file::MAX_COMMANDS_PER_SUBMISSION;
 
@@ -52,6 +52,7 @@ const RSRC_SPEC_HI_MIN: usize =
 const RAY_QUERY: usize = offset_of!(uapi::drm_asahi_cmd_render, ray_query);
 const NONE: u16 = uapi::DRM_ASAHI_BARRIER_NONE as u16;
 
+const MESH_OUTPUT: u32 = crate::file::DRM_ASAHI_RENDER_MESH_OUTPUT;
 const VERTEX_SCRATCH: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH;
 const PROCESS_EMPTY_TILES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 const NO_VERTEX_CLUSTERING: u32 =
@@ -108,6 +109,8 @@ fn check_order(base: [u64; 2], preceding: [u16; 2], barriers: [u16; 2], prior: [
 pub(crate) struct RenderCommand {
     /// The payload, zero-extended to the full UAPI structure.
     pub(crate) cmd: uapi::drm_asahi_cmd_render,
+    /// The validated hint for parameter-buffer reservation.
+    pub(crate) mesh_output: bool,
     /// Firmware arena VAs of the timestamp slots (vertex start/end, fragment start/end), 0 if
     /// unused.
     pub(crate) timestamps: [u64; 4],
@@ -135,7 +138,7 @@ pub(crate) struct Submission {
     /// Render and compute commands, for the queue's EXACT_PRIOR ordinals.
     pub(crate) counts: [u64; 2],
     /// The timestamp buffers the commands name, retained with the job.
-    pub(crate) timestamps: KVec<Arc<mmu::KernelMapping>>,
+    pub(crate) timestamps: KVec<Arc<timestamp::Bound>>,
 }
 
 /// What the per-command checks need.
@@ -146,8 +149,8 @@ pub(crate) struct Context<'a> {
     pub(crate) usc_base: u64,
 }
 
-struct CheckedContext<'a> {
-    vm: &'a mut mmu::VmReadGuard,
+struct CheckedContext<'a, 'b> {
+    vm: &'a mut mmu::VmReadGuard<'b>,
     usc_base: u64,
 }
 
@@ -158,7 +161,7 @@ pub(crate) struct Prepared<'a> {
     /// Arena VAs of each command's timestamp slots.
     resolved: KVec<[u64; 4]>,
     counts: [u64; 2],
-    timestamps: KVec<Arc<mmu::KernelMapping>>,
+    timestamps: KVec<Arc<timestamp::Bound>>,
 }
 
 /// One command of the stream.
@@ -231,8 +234,18 @@ fn helper_is_empty(helper: &uapi::drm_asahi_helper_program) -> bool {
     helper.binary == 0 && helper.cfg == 0 && helper.data == 0
 }
 
+/// Flags common to both render passes for this submission.
+pub(crate) fn render_flags(early_tiling: bool, mesh: bool) -> u32 {
+    PROCESS_EMPTY_TILES
+        | NO_VERTEX_CLUSTERING
+        | DBIAS_IS_INT
+        | RSRC_SPEC_HI
+        | if early_tiling { FRAGMENT_BARRIERS } else { 0 }
+        | if mesh { MESH_OUTPUT } else { 0 }
+}
+
 /// Structural validation of a whole command stream, before anything is looked up.
-pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
+pub(crate) fn check_stream(bytes: &[u8], render_flags: u32) -> Result {
     if bytes.is_empty() || bytes.len() > MAX_CMDBUF || bytes.len() % 8 != 0 {
         return Err(EINVAL);
     }
@@ -271,12 +284,7 @@ pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
             CMD_RENDER => {
                 let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
                 // G15S resource words are 64-bit: RSRC_SPEC_HI is always accepted.
-                let allowed = VERTEX_SCRATCH
-                    | PROCESS_EMPTY_TILES
-                    | NO_VERTEX_CLUSTERING
-                    | DBIAS_IS_INT
-                    | RSRC_SPEC_HI
-                    | if early_tiling { FRAGMENT_BARRIERS } else { 0 };
+                let allowed = render_flags | VERTEX_SCRATCH;
                 if cmd.flags & !allowed != 0
                     || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
                     || !(1..=MAX_DIMENSION).contains(&cmd.height_px)
@@ -349,7 +357,7 @@ pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
 /// The timestamp buffers named by a submission, resolved to firmware arena VAs.
 struct Timestamps<'a> {
     objects: Pin<&'a xarray::XArray<KBox<file::Object>>>,
-    held: KVec<Arc<mmu::KernelMapping>>,
+    held: KVec<Arc<timestamp::Bound>>,
 }
 
 impl Timestamps<'_> {
@@ -365,15 +373,15 @@ impl Timestamps<'_> {
             .get(timestamp.handle.try_into()?)
             .ok_or(ENOENT)?
             .clone();
-        let file::Object::TimestampBuffer(mapping) = object;
-        let mapping = mapping.firmware_mapping()?;
+        let file::Object::TimestampBuffer(buffer) = object;
+        let mapping = buffer.firmware_mapping()?;
         let offset = timestamp.offset as usize;
         if offset % 8 != 0 || offset >= mapping.size() || mapping.size() - offset < 8 {
             return Err(EINVAL);
         }
         let va = mapping.iova() + offset as u64;
-        if !self.held.iter().any(|held| Arc::ptr_eq(held, &mapping)) {
-            self.held.push(mapping, GFP_KERNEL)?;
+        if !self.held.iter().any(|held| Arc::ptr_eq(held, &buffer)) {
+            self.held.push(buffer, GFP_KERNEL)?;
         }
         Ok(va)
     }
@@ -383,7 +391,7 @@ impl Timestamps<'_> {
 /// GPU access: a driver range ENOENT, outside the user range EINVAL, an unmapped page ENOENT, a
 /// page without the access EACCES.
 pub(crate) fn cover(
-    vm: &mut mmu::VmReadGuard,
+    vm: &mut mmu::VmReadGuard<'_>,
     start: u64,
     end: u64,
     read: bool,
@@ -419,7 +427,7 @@ pub(crate) fn cover(
 
 /// Attachment spans, 128-byte granular, actually mapped with `write` or read access.
 fn check_attachments(
-    vm: &mut mmu::VmReadGuard,
+    vm: &mut mmu::VmReadGuard<'_>,
     list: &[uapi::drm_asahi_attachment],
     write: bool,
 ) -> Result {
@@ -482,17 +490,12 @@ fn geometry_bytes(cmd: &uapi::drm_asahi_cmd_render) -> (u64, u64) {
 }
 
 /// Per-command render admission.
-fn check_render(context: &mut CheckedContext<'_>, cmd: &uapi::drm_asahi_cmd_render) -> Result {
+fn check_render(
+    context: &mut CheckedContext<'_, '_>,
+    cmd: &uapi::drm_asahi_cmd_render,
+    allowed: u32,
+) -> Result<bool> {
     let vm = &mut *context.vm;
-    let allowed = PROCESS_EMPTY_TILES
-        | NO_VERTEX_CLUSTERING
-        | RSRC_SPEC_HI
-        | DBIAS_IS_INT
-        | if super::params::early_tiling() {
-            FRAGMENT_BARRIERS
-        } else {
-            0
-        };
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -562,12 +565,12 @@ fn check_render(context: &mut CheckedContext<'_>, cmd: &uapi::drm_asahi_cmd_rend
     if tpc > hw::client::TPC_SIZE || tilemap > hw::client::TILEMAP_SIZE {
         return Err(E2BIG);
     }
-    Ok(())
+    Ok(cmd.flags & MESH_OUTPUT != 0)
 }
 
 /// Per-command compute admission.
 fn check_compute(
-    context: &mut CheckedContext<'_>,
+    context: &mut CheckedContext<'_, '_>,
     cmd: &uapi::drm_asahi_cmd_compute,
     attachments: &[uapi::drm_asahi_attachment],
 ) -> Result {
@@ -658,7 +661,7 @@ pub(crate) fn prepare<'a>(
 impl Prepared<'_> {
     /// Checks each command's spans, programs and stream gates, with a job reference on the VM
     /// already held so that the checked mappings are retained until the job retires.
-    pub(crate) fn validate(self, context: &Context<'_>) -> Result<Submission> {
+    pub(crate) fn validate(self, context: &Context<'_>, render_flags: u32) -> Result<Submission> {
         let Prepared {
             bytes,
             resolved,
@@ -684,11 +687,12 @@ impl Prepared<'_> {
                 SET_COMPUTE_ATTACHMENTS => compute = attachment_list(entry.payload)?,
                 CMD_RENDER => {
                     let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
-                    check_render(&mut context, &cmd)?;
+                    let mesh_output = check_render(&mut context, &cmd, render_flags)?;
                     commands.push(
                         Command::Render(KBox::new(
                             RenderCommand {
                                 cmd,
+                                mesh_output,
                                 timestamps: *resolved.get(index).ok_or(EINVAL)?,
                             },
                             GFP_KERNEL,

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Native DMA implementation of the measured J813 Control/Alpha bootstrap.
- * Wire layout source: AppleCentauriCommon/scripts/alpha_wifi_scan.py v259.
- * Polling and bounded bootstrap rings are deliberate bring-up restrictions.
- */
+/* Apple N1 Control and Alpha ACIPC bootstrap and DMA resource management. */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -14,6 +11,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include "centauri.h"
+#include "centauri_ftab.h"
 
 struct cen_buffer {
 	struct list_head list;
@@ -33,6 +31,7 @@ struct centauri_ipc {
 	struct list_head buffers;
 	struct pci_dev *function[3];
 	void __iomem *bar[3];
+	bool enabled[3];
 	struct cen_context control, alpha;
 	struct cen_buffer *secondary, *window, *cchi_rx, *cchi_tx, *debug_rx;
 	struct cen_buffer *alpha_log;
@@ -75,33 +74,6 @@ static struct cen_buffer *buffer_alloc(struct centauri *c, unsigned int function
 	return buffer;
 }
 
-static int ftab_entry(const void *image, size_t size, const char tag[4],
-		     u32 *offset, u32 *length, bool sparse)
-{
-	u32 count, i, off, len;
-	const u8 *table = image;
-
-	if (size < 0x30 || memcmp(table + 0x24, "ftab", 4))
-		return -EINVAL;
-	count = get_unaligned_le32(table + 0x28);
-	if (!count || count > 256 || 0x30 + count * 16 > size)
-		return -EINVAL;
-	for (i = 0; i < count; i++) {
-		const u8 *entry = table + 0x30 + 16 * i;
-
-		if (memcmp(entry, tag, 4))
-			continue;
-		off = get_unaligned_le32(entry + 4);
-		len = get_unaligned_le32(entry + 8);
-		if (off < 0x30 + count * 16 || !len || (u64)off + len > (sparse ? SZ_64M : size))
-			return -EINVAL;
-		*offset = off;
-		*length = len;
-		return 0;
-	}
-	return -ENOENT;
-}
-
 /* The native secondary FTAB reserves a bounded "cras" region. Capture it
  * after a firmware abort; these private diagnostics may contain device data.
  */
@@ -119,7 +91,7 @@ static ssize_t firmware_crash_read(struct file *file, char __user *buffer,
 		goto unlock;
 	}
 	secondary = c->ipc->secondary;
-	ret = ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false);
 	if (ret)
 		goto unlock;
 	dma_rmb();
@@ -136,13 +108,100 @@ static const struct file_operations firmware_crash_fops = {
 	.llseek = default_llseek,
 };
 
+/* Replace *@saved with a copy of @len bytes at @src; false without memory. */
+static bool centauri_keep(void **saved, u32 *saved_len, const void *src, u32 len)
+{
+	void *copy = kvmalloc(len, GFP_KERNEL);
+
+	if (!copy)
+		return false;
+	dma_rmb();
+	memcpy(copy, src, len);
+	kvfree(*saved);
+	*saved = copy;
+	*saved_len = len;
+	return true;
+}
+
+/*
+ * A restart frees the secondary memory and the Alpha DRAM log, and with them
+ * the crash region and the log of the firmware that stopped. Keep copies,
+ * read through "firmware_crash_saved" and "firmware_log_saved". Called with
+ * boot_lock held, before the restart frees anything.
+ */
+void centauri_save_crash(struct centauri *c)
+{
+	struct cen_buffer *secondary, *log;
+	u32 offset, length;
+
+	lockdep_assert_held(&c->boot_lock);
+	if (!c->ipc)
+		return;
+	secondary = c->ipc->secondary;
+	if (secondary &&
+	    !centauri_ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
+	    centauri_keep(&c->crash_saved, &c->crash_saved_len, secondary->cpu + offset, length))
+		dev_info(&c->pdev->dev, "recovery: kept the firmware crash region (%u bytes%s)\n",
+			 length, memchr_inv(c->crash_saved, 0, length) ? "" : ", all zero");
+	/* Only a log the firmware set up: its header starts with version 0x201 */
+	log = c->ipc->alpha_log;
+	if (log && get_unaligned_le16(log->cpu) == 0x201 &&
+	    centauri_keep(&c->log_saved, &c->log_saved_len, log->cpu, log->size))
+		dev_info(&c->pdev->dev,
+			 "recovery: kept the firmware log (%u bytes, consumer %u producer %u)\n",
+			 c->log_saved_len, get_unaligned_le32(c->log_saved + 0x10),
+			 get_unaligned_le32(c->log_saved + 0xb0));
+}
+
+static ssize_t firmware_crash_saved_read(struct file *file, char __user *buffer,
+					 size_t count, loff_t *pos)
+{
+	struct centauri *c = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&c->boot_lock);
+	ret = c->crash_saved ?
+	      simple_read_from_buffer(buffer, count, pos, c->crash_saved,
+				      c->crash_saved_len) : -ENODATA;
+	mutex_unlock(&c->boot_lock);
+	return ret;
+}
+
+static const struct file_operations firmware_crash_saved_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = firmware_crash_saved_read,
+	.llseek = default_llseek,
+};
+
+static ssize_t firmware_log_saved_read(struct file *file, char __user *buffer,
+				       size_t count, loff_t *pos)
+{
+	struct centauri *c = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&c->boot_lock);
+	ret = c->log_saved ?
+	      simple_read_from_buffer(buffer, count, pos, c->log_saved,
+				      c->log_saved_len) : -ENODATA;
+	mutex_unlock(&c->boot_lock);
+	return ret;
+}
+
+static const struct file_operations firmware_log_saved_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = firmware_log_saved_read,
+	.llseek = default_llseek,
+};
+
 static int secondary_init(struct centauri *c)
 {
 	u32 offset, length, count, i, required;
 	const u8 *seed;
 	int ret;
 
-	ret = ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
+	ret = centauri_ftab_entry(c->firmware, c->firmware_size, "2ftb", &offset, &length, false);
 	if (ret)
 		return ret;
 	seed = c->firmware + offset;
@@ -169,7 +228,21 @@ static int secondary_init(struct centauri *c)
 	pci_write_config_dword(c->pdev, 0xf8c, upper_32_bits(c->ipc->secondary->dma));
 	pci_write_config_dword(c->pdev, 0xf90, required);
 	dev_info(&c->pdev->dev, "secondary memory: seed=%u required=%u\n", length, required);
-	debugfs_create_file("firmware_crash", 0400, c->debug, c, &firmware_crash_fops);
+	/*
+	 * Created once and kept across restarts: its reader looks up c->ipc under boot_lock,
+	 * and removing it here, under boot_lock, would wait for a reader blocked on that lock.
+	 */
+	if (!c->crash_file)
+		c->crash_file = debugfs_create_file("firmware_crash", 0400, c->debug, c,
+						    &firmware_crash_fops);
+	if (!c->crash_saved_file)
+		c->crash_saved_file = debugfs_create_file("firmware_crash_saved", 0400,
+							  c->debug, c,
+							  &firmware_crash_saved_fops);
+	if (!c->log_saved_file)
+		c->log_saved_file = debugfs_create_file("firmware_log_saved", 0400,
+							c->debug, c,
+							&firmware_log_saved_fops);
 	return 0;
 }
 
@@ -233,7 +306,7 @@ static int message(struct cen_context *ctx, void __iomem *doorbell,
 {
 	u16 head = ctx->message_head;
 	u8 *descriptor;
-	u16 tail;
+	__le16 tail;
 	int ret;
 
 	if (head >= 15 || !length || length > 512)
@@ -274,7 +347,7 @@ static int cchi_init(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
 	u8 config[4] = {9, 0, 0xff, 0xff}, *entry;
-	u16 tail;
+	__le16 tail;
 	int i, ret;
 
 	ipc->cchi_rx = buffer_alloc(c, 0, SZ_32K);
@@ -329,7 +402,7 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 	u32 offset, size;
 	int ret;
 
-	ret = ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
+	ret = centauri_ftab_entry(secondary->cpu, secondary->size, tag, &offset, &size, false);
 	if (ret)
 		return ret;
 	working = buffer_alloc(c, function, size);
@@ -348,6 +421,19 @@ static int memswap_handoff(struct centauri *c, unsigned int function, const char
 static irqreturn_t function_irq(int irq, void *data)
 {
 	centauri_wifi_kick(data);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t alpha_irq(int irq, void *data)
+{
+	struct centauri *c = data;
+
+	if (READ_ONCE(c->wowlan_irq_wake)) {
+		dev_dbg_ratelimited(&c->pdev->dev,
+				    "WoWLAN: Alpha MSI irq=%d woke host\n", irq);
+		pm_wakeup_hard_event(&c->pdev->dev);
+	}
+	centauri_wifi_kick(c);
 	return IRQ_HANDLED;
 }
 
@@ -381,7 +467,9 @@ static int request_vectors(struct centauri *c, unsigned int function)
 	if (count < 0)
 		return count;
 	for (i = 0; i < count; i++) {
-		ret = request_irq(pci_irq_vector(pdev, i), function_irq, 0, "centauri", c);
+		ret = request_irq(pci_irq_vector(pdev, i),
+				  function == 1 ? alpha_irq : function_irq,
+				  0, "centauri", c);
 		if (ret) {
 			while (i--)
 				free_irq(pci_irq_vector(pdev, i), c);
@@ -420,7 +508,7 @@ static int enumerate_functions(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
 	u16 control;
-	int i, cap;
+	int i, cap, ret;
 	dma_addr_t msi;
 
 	pci_lock_rescan_remove();
@@ -436,6 +524,14 @@ static int enumerate_functions(struct centauri *c)
 			return -ENODEV;
 		if (!(pci_resource_flags(ipc->function[i], 0) & IORESOURCE_MEM))
 			return -ENODEV;
+		if (i) {
+			device_lock(&ipc->function[i]->dev);
+			ret = pci_enable_device_mem(ipc->function[i]);
+			device_unlock(&ipc->function[i]->dev);
+			if (ret)
+				return ret;
+			ipc->enabled[i] = true;
+		}
 		ipc->bar[i] = pci_iomap(ipc->function[i], 0, 0);
 		if (!ipc->bar[i])
 			return -ENOMEM;
@@ -546,15 +642,67 @@ failed:
 	return ret;
 }
 
-void centauri_free_ipc(struct centauri *c)
+/*
+ * Whether Beta's (Bluetooth's) firmware runs with its IPC still unowned: the state
+ * btcentauri needs to take function 2. Called with the boot lock held.
+ */
+bool centauri_beta_running(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
-	struct cen_buffer *buffer, *next;
+
+	if (!ipc || !ipc->enabled[2] || !ipc->bar[2])
+		return false;
+	return readl(ipc->bar[2] + 0x18) == 2 && !readl(ipc->bar[2]);
+}
+
+/*
+ * Clearing Bus Master stops new requests only. The read back of the command
+ * register returns after the function's earlier posted writes, and the wait
+ * covers its requests still in flight.
+ */
+bool centauri_stop_dma(struct pci_dev *pdev)
+{
+	u16 command;
+
+	pci_clear_master(pdev);
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    (command & PCI_COMMAND_MASTER))
+		return false;
+	return pci_wait_for_pending_transaction(pdev);
+}
+
+/* Wait for any running function_irq() handlers to finish after c->wifi is cleared. */
+void centauri_sync_irqs(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	int i, v;
+
+	if (!ipc)
+		return;
+	for (i = 0; i < 3; i++) {
+		int count = READ_ONCE(ipc->vectors[i]);
+
+		if (!ipc->function[i])
+			continue;
+		for (v = 0; v < count; v++)
+			synchronize_irq(pci_irq_vector(ipc->function[i], v));
+	}
+}
+
+/*
+ * Stop the IPC's interrupts and every function's DMA. Returns false if a
+ * function's DMA could not be stopped; a later call (a retried restart, or
+ * removal) tries again.
+ */
+bool centauri_stop_ipc(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	bool stopped = true;
 	int i, cap;
 	u16 control;
 
 	if (!ipc)
-		return;
+		return true;
 	for (i = 0; i < 3; i++)
 		if (ipc->vectors[i])
 			free_vectors(c, i);
@@ -570,6 +718,21 @@ void centauri_free_ipc(struct centauri *c)
 		}
 		pci_clear_master(ipc->function[i]);
 	}
+	for (i = 0; i < 3; i++)
+		if (ipc->function[i] && !centauri_stop_dma(ipc->function[i]))
+			stopped = false;
+	return stopped;
+}
+
+/* Only after centauri_stop_ipc() and the boot DMA's stop both succeeded. */
+void centauri_free_ipc(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct cen_buffer *buffer, *next;
+	int i;
+
+	if (!ipc)
+		return;
 	list_for_each_entry_safe(buffer, next, &ipc->buffers, list) {
 		dma_free_coherent(buffer->dev, buffer->size, buffer->cpu, buffer->dma);
 		list_del(&buffer->list);
@@ -578,10 +741,63 @@ void centauri_free_ipc(struct centauri *c)
 	for (i = 0; i < 3; i++) {
 		if (ipc->bar[i])
 			pci_iounmap(ipc->function[i], ipc->bar[i]);
+		if (ipc->enabled[i]) {
+			device_lock(&ipc->function[i]->dev);
+			pci_disable_device(ipc->function[i]);
+			device_unlock(&ipc->function[i]->dev);
+		}
 		pci_dev_put(ipc->function[i]);
 	}
 	kfree(ipc);
 	c->ipc = NULL;
+}
+
+bool centauri_alpha_has_msi(struct centauri *c)
+{
+	return c->ipc && c->ipc->function[1] && c->ipc->vectors[1] > 0;
+}
+
+int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct pci_dev *fn1;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!ipc || !ipc->function[1] || !ipc->vectors[1])
+		return -ENODEV;
+	fn1 = ipc->function[1];
+	if (enable) {
+		/*
+		 * Drain any trailing command-reply MSI from host-sleep setup
+		 * before arming wake, so it cannot immediately abort s2idle.
+		 */
+		centauri_sync_irqs(c);
+		for (i = 0; i < ipc->vectors[1]; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->wowlan_irq_wake, true);
+		/* Order wake flag visible to alpha_irq() before rechecking rings. */
+		smp_mb();
+		if (centauri_wifi_wowlan_event_pending(c)) {
+			WRITE_ONCE(c->wowlan_irq_wake, false);
+			for (i = 0; i < ipc->vectors[1]; i++)
+				disable_irq_wake(pci_irq_vector(fn1, i));
+			pm_wakeup_hard_event(&c->pdev->dev);
+			return -EBUSY;
+		}
+	} else if (READ_ONCE(c->wowlan_irq_wake)) {
+		WRITE_ONCE(c->wowlan_irq_wake, false);
+		for (i = 0; i < ipc->vectors[1]; i++)
+			disable_irq_wake(pci_irq_vector(fn1, i));
+	}
+	return 0;
 }
 
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)
@@ -604,7 +820,7 @@ int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *res
 }
 
 /* Called once under the Wi-Fi lock. Published logging memory stays owned by
- * IPC until every function has bus mastering disabled in centauri_free_ipc.
+ * IPC until every function's DMA has stopped in centauri_stop_ipc.
  */
 int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, size_t *size)
 {

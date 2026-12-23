@@ -11,6 +11,7 @@
 #include <linux/idr.h>
 #include <linux/kernel.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -20,10 +21,14 @@
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/sched.h>
+#include <linux/smp.h>
 #include <linux/suspend.h>
 #include <linux/export.h>
 #include <linux/cpu.h>
 #include <linux/debugfs.h>
+
+#include <trace/events/ipi.h>
+#include "core.h"
 
 /* Provides a unique ID for each genpd device */
 static DEFINE_IDA(genpd_ida);
@@ -33,7 +38,9 @@ static const struct bus_type genpd_provider_bus_type = {
 	.name		= "genpd_provider",
 };
 
-#define GENPD_RETRY_MAX_MS	250		/* Approximate */
+#define GENPD_RETRY_MAX_MS		250		/* Approximate */
+#define GENPD_CPU_ON_POLL_PERIOD_US	100		/* 100us */
+#define GENPD_CPU_ON_TIMEOUT_US		300000		/* 300ms */
 
 #define GENPD_DEV_CALLBACK(genpd, type, callback, dev)		\
 ({								\
@@ -174,7 +181,7 @@ static const struct genpd_lock_ops genpd_raw_spin_ops = {
 #define genpd_lock_interruptible(p)	p->lock_ops->lock_interruptible(p)
 #define genpd_unlock(p)			p->lock_ops->unlock(p)
 
-#define genpd_status_on(genpd)		(genpd->status == GENPD_STATE_ON)
+#define genpd_status_on_unlocked(genpd)	(genpd->status == GENPD_STATE_ON)
 #define genpd_is_irq_safe(genpd)	(genpd->flags & GENPD_FLAG_IRQ_SAFE)
 #define genpd_is_always_on(genpd)	(genpd->flags & GENPD_FLAG_ALWAYS_ON)
 #define genpd_is_active_wakeup(genpd)	(genpd->flags & GENPD_FLAG_ACTIVE_WAKEUP)
@@ -185,6 +192,7 @@ static const struct genpd_lock_ops genpd_raw_spin_ops = {
 #define genpd_is_no_sync_state(genpd)	(genpd->flags & GENPD_FLAG_NO_SYNC_STATE)
 #define genpd_is_no_stay_on(genpd)	(genpd->flags & GENPD_FLAG_NO_STAY_ON)
 #define genpd_is_defer_off(genpd)	(genpd->flags & GENPD_FLAG_DEFER_OFF)
+#define genpd_is_power_unknown(genpd)	(genpd->flags & GENPD_FLAG_POWER_UNKNOWN)
 
 static inline bool irq_safe_dev_in_sleep_domain(struct device *dev,
 		const struct generic_pm_domain *genpd)
@@ -276,6 +284,49 @@ static void genpd_sd_counter_inc(struct generic_pm_domain *genpd)
 {
 	atomic_inc(&genpd->sd_count);
 	smp_mb__after_atomic();
+}
+
+/**
+ * genpd_for_each_child - Recursively iterate over all devices
+ *                        in a PM domain and its subdomains.
+ * @genpd: PM domain to iterate over.
+ * @fn: Callback function to invoke for each device.
+ * @data: Data to pass to the callback function.
+ *
+ * This function recursively walks through all devices in the given PM domain
+ * and all devices in its child PM domains (subdomains). For each device found,
+ * the callback function @fn is invoked with the device and @data as arguments.
+ *
+ * Note: this function is inteded for use by the core and governors,
+ * not for pmdomain providers.
+ *
+ * Returns: 0 on success, or the first non-zero value returned by @fn.
+ */
+int genpd_for_each_child(struct generic_pm_domain *genpd,
+			 int (*fn)(struct device *dev, void *data),
+			 void *data)
+{
+	struct pm_domain_data *pdd;
+	struct gpd_link *link;
+	int ret;
+
+	/* First, iterate over all devices in this domain */
+	list_for_each_entry(pdd, &genpd->dev_list, list_node) {
+		ret = fn(pdd->dev, data);
+		if (ret)
+			return ret;
+	}
+
+	/* Then, recursively iterate over all child domains (subdomains) */
+	list_for_each_entry(link, &genpd->parent_links, parent_node) {
+		struct generic_pm_domain *child_pd = link->child;
+
+		ret = genpd_for_each_child(child_pd, fn, data);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -773,8 +824,7 @@ EXPORT_SYMBOL_GPL(dev_pm_genpd_rpm_always_on);
  * @dev: Device to get the current power status
  *
  * This function checks whether the generic power domain associated with the
- * given device is on or not by verifying if genpd_status_on equals
- * GENPD_STATE_ON.
+ * given device is on or not by checking if genpd->status equals GENPD_STATE_ON.
  *
  * Note: this function returns the power status of the genpd at the time of the
  * call. The power status may change after due to activity from other devices
@@ -793,7 +843,7 @@ bool dev_pm_genpd_is_on(struct device *dev)
 		return false;
 
 	genpd_lock(genpd);
-	is_on = genpd_status_on(genpd);
+	is_on = genpd_status_on_unlocked(genpd);
 	genpd_unlock(genpd);
 
 	return is_on;
@@ -963,7 +1013,7 @@ static bool genpd_must_defer(struct generic_pm_domain *genpd, bool one_dev_probi
  * genpd_power_off - Remove power from a given PM domain.
  * @genpd: PM domain to power down.
  * @one_dev_on: If invoked from genpd's ->runtime_suspend|resume() callback, the
- * RPM status of the releated device is in an intermediate state, not yet turned
+ * RPM status of the related device is in an intermediate state, not yet turned
  * into RPM_SUSPENDED. This means genpd_power_off() must allow one device to not
  * be RPM_SUSPENDED, while it tries to power off the PM domain.
  * @depth: nesting count for lockdep.
@@ -986,7 +1036,7 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	 * The domain was on at boot and still need to stay on.
 	 * The domain has a subdomain being powered on.
 	 */
-	if (!genpd_status_on(genpd) || genpd->prepared_count > 0 ||
+	if (!genpd_status_on_unlocked(genpd) || genpd->prepared_count > 0 ||
 	    genpd_is_always_on(genpd) || genpd_is_rpm_always_on(genpd) ||
 	    genpd->stay_on || atomic_read(&genpd->sd_count) > 0)
 		return;
@@ -1058,21 +1108,85 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	}
 }
 
+static bool genpd_status_on(struct generic_pm_domain *genpd)
+{
+	bool is_on;
+
+	genpd_lock(genpd);
+	is_on = genpd_status_on_unlocked(genpd);
+	genpd_unlock(genpd);
+
+	return is_on;
+}
+
+static int genpd_wakeup_cpu(struct generic_pm_domain *genpd)
+{
+	unsigned int cpu;
+	bool is_on;
+	int ret;
+
+	/* Find the first online CPU in the genpd's cpumask. */
+	cpu = cpumask_first_and(genpd->cpus, cpu_online_mask);
+	if (cpu >= nr_cpu_ids)
+		return -EAGAIN;
+
+	genpd_unlock(genpd);
+
+	/* Send a IPI to wakeup the selected CPU. */
+	smp_send_reschedule(cpu);
+
+	/* Poll to wait for it to complete the power on sequence. */
+	ret = readx_poll_timeout_atomic(genpd_status_on, genpd, is_on, is_on,
+					GENPD_CPU_ON_POLL_PERIOD_US,
+					GENPD_CPU_ON_TIMEOUT_US);
+
+	genpd_lock(genpd);
+
+	/* Re-check the status as we have released the lock in between. */
+	if (ret || !genpd_status_on_unlocked(genpd))
+		return -EAGAIN;
+
+	return 0;
+}
+
+static bool genpd_need_alive_cpu(struct generic_pm_domain *genpd,
+				 struct device *dev)
+{
+	if (!genpd_is_cpu_domain(genpd))
+		return false;
+
+	/* This is not for CPU devices as those are managed differently. */
+	if (to_gpd_data(dev->power.subsys_data->domain_data)->cpu >= 0)
+		return false;
+
+	/*
+	 * If the current CPU doesn't belong to the genpd's cpumask, we need to
+	 * wake up one of those idle CPUs to power on the CPU domain correctly.
+	 */
+	return !cpumask_test_cpu(smp_processor_id(), genpd->cpus);
+}
+
 /**
  * genpd_power_on - Restore power to a given PM domain and its parents.
  * @genpd: PM domain to power up.
+ * @dev: The device that needs the PM domain to power on.
  * @depth: nesting count for lockdep.
  *
  * Restore power to @genpd and all of its parents so that it is possible to
  * resume a device belonging to it.
  */
-static int genpd_power_on(struct generic_pm_domain *genpd, unsigned int depth)
+static int genpd_power_on(struct generic_pm_domain *genpd, struct device *dev,
+			  unsigned int depth)
 {
 	struct gpd_link *link;
 	int ret = 0;
 
-	if (genpd_status_on(genpd))
+	if (genpd_status_on_unlocked(genpd))
 		return 0;
+
+	/* Special case for a device attached to a CPU domain. */
+	if (genpd_need_alive_cpu(genpd, dev))
+		return genpd_wakeup_cpu(genpd);
 
 	/* Reflect over the entered idle-states residency for debugfs. */
 	genpd_reflect_residency(genpd);
@@ -1088,7 +1202,7 @@ static int genpd_power_on(struct generic_pm_domain *genpd, unsigned int depth)
 		genpd_sd_counter_inc(parent);
 
 		genpd_lock_nested(parent, depth + 1);
-		ret = genpd_power_on(parent, depth + 1);
+		ret = genpd_power_on(parent, dev, depth + 1);
 		genpd_unlock(parent);
 
 		if (ret) {
@@ -1340,7 +1454,7 @@ static int genpd_runtime_resume(struct device *dev)
 
 	genpd_lock(genpd);
 	genpd_restore_performance_state(dev, gpd_data->rpm_pstate);
-	ret = genpd_power_on(genpd, 0);
+	ret = genpd_power_on(genpd, dev, 0);
 	genpd_unlock(genpd);
 
 	if (ret)
@@ -1439,7 +1553,7 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
 {
 	struct gpd_link *link;
 
-	if (!genpd_status_on(genpd) || genpd_is_always_on(genpd))
+	if (!genpd_status_on_unlocked(genpd) || genpd_is_always_on(genpd))
 		return;
 
 	if (genpd->suspended_count != genpd->device_count
@@ -1508,7 +1622,7 @@ static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
 {
 	struct gpd_link *link;
 
-	if (genpd_status_on(genpd))
+	if (genpd_status_on_unlocked(genpd))
 		return;
 
 	list_for_each_entry(link, &genpd->child_links, child_node) {
@@ -1661,7 +1775,7 @@ static int genpd_finish_resume(struct device *dev,
 			return ret;
 	}
 
-	return pm_generic_resume_noirq(dev);
+	return resume_noirq(dev);
 }
 
 /**
@@ -2206,7 +2320,8 @@ static int genpd_add_subdomain(struct generic_pm_domain *genpd,
 	genpd_lock(subdomain);
 	genpd_lock_nested(genpd, SINGLE_DEPTH_NESTING);
 
-	if (!genpd_status_on(genpd) && genpd_status_on(subdomain)) {
+	if (!genpd_status_on_unlocked(genpd) &&
+	    genpd_status_on_unlocked(subdomain)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -2222,7 +2337,7 @@ static int genpd_add_subdomain(struct generic_pm_domain *genpd,
 	list_add_tail(&link->parent_node, &genpd->parent_links);
 	link->child = subdomain;
 	list_add_tail(&link->child_node, &subdomain->child_links);
-	if (genpd_status_on(subdomain))
+	if (genpd_status_on_unlocked(subdomain))
 		genpd_sd_counter_inc(genpd);
 
  out:
@@ -2282,7 +2397,7 @@ int pm_genpd_remove_subdomain(struct generic_pm_domain *genpd,
 		list_del(&link->parent_node);
 		list_del(&link->child_node);
 		kfree(link);
-		if (genpd_status_on(subdomain))
+		if (genpd_status_on_unlocked(subdomain))
 			genpd_sd_counter_dec(genpd);
 
 		ret = 0;
@@ -2384,13 +2499,19 @@ free:
 
 static void genpd_free_data(struct generic_pm_domain *genpd)
 {
+	/* Pending device link removals still reference genpd->dev. */
+	device_link_wait_removal();
+
 	put_device(&genpd->dev);
 	if (genpd->device_id != -ENXIO)
 		ida_free(&genpd_ida, genpd->device_id);
 	if (genpd_is_cpu_domain(genpd))
 		free_cpumask_var(genpd->cpus);
-	if (genpd->free_states)
+	if (genpd->free_states) {
 		genpd->free_states(genpd->states, genpd->state_count);
+		genpd->states = NULL;
+		genpd->state_count = 0;
+	}
 	kfree(genpd->gd);
 }
 
@@ -2411,7 +2532,10 @@ static void genpd_lock_init(struct generic_pm_domain *genpd)
 #ifdef CONFIG_PM_GENERIC_DOMAINS_OF
 static void genpd_set_stay_on(struct generic_pm_domain *genpd, bool is_off)
 {
-	genpd->stay_on = !genpd_is_no_stay_on(genpd) && !is_off;
+	if (genpd_is_power_unknown(genpd))
+		genpd->stay_on = is_off;
+	else
+		genpd->stay_on = !genpd_is_no_stay_on(genpd) && !is_off;
 }
 #else
 static void genpd_set_stay_on(struct generic_pm_domain *genpd, bool is_off)
@@ -2477,13 +2601,13 @@ int pm_genpd_init(struct generic_pm_domain *genpd,
 
 	/* Always-on domains must be powered on at initialization. */
 	if ((genpd_is_always_on(genpd) || genpd_is_rpm_always_on(genpd)) &&
-			!genpd_status_on(genpd)) {
+			!genpd_status_on_unlocked(genpd)) {
 		pr_err("always-on PM domain %s is not on\n", genpd->name);
 		return -EINVAL;
 	}
 
 	/* Deferred-off power domains should be powered on at initialization. */
-	if (genpd_is_defer_off(genpd) && !genpd_status_on(genpd)) {
+	if (genpd_is_defer_off(genpd) && !genpd_status_on_unlocked(genpd)) {
 		pr_warn("deferred-off PM domain %s is not on at init\n", genpd->name);
 		genpd->flags &= ~GENPD_FLAG_DEFER_OFF;
 	}
@@ -2527,8 +2651,14 @@ static int genpd_remove(struct generic_pm_domain *genpd)
 	}
 
 	list_for_each_entry_safe(link, l, &genpd->child_links, child_node) {
+		struct generic_pm_domain *parent = link->parent;
+
+		genpd_lock_nested(parent, SINGLE_DEPTH_NESTING);
 		list_del(&link->parent_node);
 		list_del(&link->child_node);
+		if (genpd_status_on_unlocked(genpd))
+			genpd_sd_counter_dec(parent);
+		genpd_unlock(parent);
 		kfree(link);
 	}
 
@@ -3205,6 +3335,258 @@ out:
 EXPORT_SYMBOL_GPL(of_genpd_add_subdomain);
 
 /**
+ * of_genpd_add_subdomains - Add an initialized subdomain to all of its OF parents.
+ * @np: Device node carrying the power-domains property
+ * @subdomain: Unpublished subdomain initialized with pm_genpd_init()
+ *
+ * Parses @np's power-domains property, resolves every parent provider, and
+ * attaches @subdomain to each parent without requiring @subdomain to have
+ * registered an OF provider first. This lets drivers defer probe on missing
+ * parents before calling of_genpd_add_provider_simple(), avoiding the
+ * deferred-probe livelock caused by binding genpd_provider_drv before a
+ * probe defers.
+ *
+ * Uses all-or-nothing semantics: if any parent fails lookup or attachment, all
+ * links created by this call are removed with pm_genpd_remove_subdomain() before
+ * returning (@subdomain must not yet have attached devices or subdomains).
+ * Checks of_device_is_available() on the parent node itself (not ancestors)
+ * when no provider matches, returning -ENODEV for a disabled parent node and
+ * -EPROBE_DEFER otherwise. Because no consumer device is passed,
+ * driver_deferred_probe_check_state() is not consulted.
+ *
+ * Returns 0 on success (or when @np has no power-domains property), or a
+ * negative error code on failure.
+ */
+int of_genpd_add_subdomains(struct device_node *np,
+			    struct generic_pm_domain *subdomain)
+{
+	struct generic_pm_domain **parents;
+	struct of_phandle_args parent_args;
+	int count, i, ret = 0;
+
+	if (!np || !subdomain)
+		return -EINVAL;
+
+	count = of_count_phandle_with_args(np, "power-domains",
+					   "#power-domain-cells");
+	if (count == -ENOENT || count == 0)
+		return 0;
+	if (count < 0)
+		return count;
+
+	if (!genpd_present(subdomain))
+		return -EINVAL;
+
+	parents = kmalloc_objs(*parents, count);
+	if (!parents)
+		return -ENOMEM;
+
+	mutex_lock(&gpd_list_lock);
+
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *parent;
+
+		ret = of_parse_phandle_with_args(np, "power-domains",
+						 "#power-domain-cells", i,
+						 &parent_args);
+		if (ret) {
+			mutex_unlock(&gpd_list_lock);
+			kfree(parents);
+			return ret == -ENOENT ? -EINVAL : ret;
+		}
+
+		parent = genpd_get_from_provider(&parent_args);
+		if (IS_ERR(parent)) {
+			ret = PTR_ERR(parent);
+			mutex_unlock(&gpd_list_lock);
+			if (ret == -ENOENT)
+				ret = of_device_is_available(parent_args.np) ?
+				      -EPROBE_DEFER : -ENODEV;
+			of_node_put(parent_args.np);
+			kfree(parents);
+			return ret;
+		}
+		of_node_put(parent_args.np);
+		parents[i] = parent;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = genpd_add_subdomain(parents[i], subdomain);
+		if (ret) {
+			while (i--)
+				WARN_ON(pm_genpd_remove_subdomain(parents[i],
+								  subdomain));
+			break;
+		}
+	}
+
+	mutex_unlock(&gpd_list_lock);
+	kfree(parents);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(of_genpd_add_subdomains);
+
+/*
+ * Unlink a subdomain link just created by of_genpd_attach_subdomains() during
+ * error unwind, even when @subdomain already has its own child subdomains or
+ * devices attached (which would cause pm_genpd_remove_subdomain() to refuse
+ * with -EBUSY).
+ */
+static void genpd_unlink_subdomain(struct generic_pm_domain *genpd,
+				   struct generic_pm_domain *subdomain)
+{
+	struct gpd_link *l, *link;
+
+	genpd_lock(subdomain);
+	genpd_lock_nested(genpd, SINGLE_DEPTH_NESTING);
+
+	list_for_each_entry_safe(link, l, &genpd->parent_links, parent_node) {
+		if (link->child != subdomain)
+			continue;
+
+		list_del(&link->parent_node);
+		list_del(&link->child_node);
+		kfree(link);
+		if (genpd_status_on_unlocked(subdomain))
+			genpd_sd_counter_dec(genpd);
+		break;
+	}
+
+	genpd_unlock(genpd);
+	genpd_unlock(subdomain);
+}
+
+/**
+ * of_genpd_attach_subdomains - Attach multiple OF subdomains to a parent domain.
+ * @parent: Initialized parent PM domain (need not have an OF provider)
+ * @specs: Array of OF phandle args identifying the subdomains to attach
+ * @count: Number of entries in @specs
+ *
+ * Resolves every subdomain provider in @specs before creating any parent-child
+ * link, without requiring @parent to have registered an OF provider first.
+ * This lets drivers defer probe on missing subdomains before attaching any
+ * subdomain whose own children or devices would cause
+ * pm_genpd_remove_subdomain() to fail with -EBUSY on unwind, and avoids
+ * registering an OF provider before a deferred probe.
+ *
+ * When a subdomain provider is not found (-ENOENT), returns -ENODEV if the
+ * subdomain node is disabled and -EPROBE_DEFER otherwise. Uses all-or-nothing
+ * semantics: if linking fails partway through, every link created by this call
+ * is detached before returning.
+ *
+ * Returns 0 on success (or when @count is 0), or a negative error code.
+ */
+int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+			       const struct of_phandle_args *specs,
+			       unsigned int count)
+{
+	struct generic_pm_domain **subdomains;
+	unsigned int i, j;
+	int ret = 0;
+
+	if (!parent || (count && !specs))
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	if (!genpd_present(parent))
+		return -EINVAL;
+
+	subdomains = kmalloc_objs(*subdomains, count);
+	if (!subdomains)
+		return -ENOMEM;
+
+	mutex_lock(&gpd_list_lock);
+
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *sd;
+
+		if (!specs[i].np) {
+			mutex_unlock(&gpd_list_lock);
+			kfree(subdomains);
+			return -EINVAL;
+		}
+
+		sd = genpd_get_from_provider(&specs[i]);
+		if (IS_ERR(sd)) {
+			ret = PTR_ERR(sd);
+			mutex_unlock(&gpd_list_lock);
+			if (ret == -ENOENT)
+				ret = of_device_is_available(specs[i].np) ?
+				      -EPROBE_DEFER : -ENODEV;
+			kfree(subdomains);
+			return ret;
+		}
+
+		if (sd == parent) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+
+		if (!genpd_is_irq_safe(parent) && genpd_is_irq_safe(sd)) {
+			WARN(1, "Parent %s of subdomain %s must be IRQ safe\n",
+			     dev_name(&parent->dev), sd->name);
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+
+		for (j = 0; j < i; j++) {
+			if (subdomains[j] == sd) {
+				ret = -EINVAL;
+				goto out_unlock;
+			}
+		}
+
+		subdomains[i] = sd;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = genpd_add_subdomain(parent, subdomains[i]);
+		if (ret) {
+			while (i--)
+				genpd_unlink_subdomain(parent, subdomains[i]);
+			break;
+		}
+	}
+
+out_unlock:
+	mutex_unlock(&gpd_list_lock);
+	kfree(subdomains);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(of_genpd_attach_subdomains);
+
+/**
+ * of_genpd_detach_subdomains - Detach multiple OF subdomains from a parent domain.
+ * @parent: Parent PM domain to detach subdomains from
+ * @specs: Array of OF phandle args identifying the subdomains to detach
+ * @count: Number of entries in @specs
+ */
+void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+				const struct of_phandle_args *specs,
+				unsigned int count)
+{
+	unsigned int i;
+
+	if (!parent || !specs || !count)
+		return;
+
+	mutex_lock(&gpd_list_lock);
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *subdomain;
+
+		if (!specs[i].np)
+			continue;
+		subdomain = genpd_get_from_provider(&specs[i]);
+		if (IS_ERR(subdomain))
+			continue;
+		pm_genpd_remove_subdomain(parent, subdomain);
+	}
+	mutex_unlock(&gpd_list_lock);
+}
+EXPORT_SYMBOL_GPL(of_genpd_detach_subdomains);
+
+/**
  * of_genpd_remove_subdomain - Remove a subdomain from an I/O PM domain.
  * @parent_spec: OF phandle args to use for parent PM domain look-up
  * @subdomain_spec: OF phandle args to use for subdomain look-up
@@ -3452,7 +3834,7 @@ static int __genpd_dev_pm_attach(struct device *dev, struct device *base_dev,
 
 	if (power_on) {
 		genpd_lock(pd);
-		ret = genpd_power_on(pd, 0);
+		ret = genpd_power_on(pd, dev, 0);
 		genpd_unlock(pd);
 	}
 
@@ -3625,7 +4007,10 @@ static int genpd_parse_state(struct genpd_power_state *genpd_state,
 	if (!err)
 		genpd_state->residency_ns = 1000LL * residency;
 
-	of_property_read_string(state_node, "idle-state-name", &genpd_state->name);
+	err = of_property_read_string(state_node, "idle-state-name",
+				      &genpd_state->name);
+	if (err)
+		genpd_state->name = state_node->name;
 
 	genpd_state->power_on_latency_ns = 1000LL * exit_latency;
 	genpd_state->power_off_latency_ns = 1000LL * entry_latency;
@@ -3881,7 +4266,7 @@ static int genpd_summary_one(struct seq_file *s,
 
 	if (WARN_ON(genpd->status >= ARRAY_SIZE(status_lookup)))
 		goto exit;
-	if (!genpd_status_on(genpd))
+	if (!genpd_status_on_unlocked(genpd))
 		snprintf(state, sizeof(state), "%s-%u",
 			 status_lookup[genpd->status], genpd->state_idx);
 	else

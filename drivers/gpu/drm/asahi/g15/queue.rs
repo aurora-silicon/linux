@@ -8,8 +8,9 @@
 //! execution context. The native ABI hardware-reservation wording remains a compatibility limit.
 //! QUEUE_CREATE validates
 //! `usc_exec_base` (4 GiB aligned, the window inside the user range) and refuses a failed VM or
-//! GPU (EIO); HIGH/REALTIME are refused by the shared `file.rs`. Ray-query scratch layouts are
-//! refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never advertised).
+//! GPU (EIO); REALTIME is refused by `file.rs` and HIGH requires authorization. Ray-query scratch
+//! layouts are refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never
+//! advertised).
 //!
 //! QUEUE_DESTROY (dropping the queue) drains: the scheduler entity is torn down first, which
 //! waits (killable) until every accepted job has been handed to the engine; the engine then runs
@@ -39,8 +40,8 @@ use crate::{file, mmu};
 
 /// Per-queue state the engine reads.
 pub(crate) struct QueueState {
-    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (MEDIUM 2,
-    /// LOW 3; `file.rs` refuses HIGH and REALTIME). Smaller is served first.
+    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (HIGH 1,
+    /// MEDIUM 2, LOW 3; `file.rs` refuses REALTIME). Smaller is served first.
     pub(crate) priority: u32,
     /// Completed stage time of the DRM file that created this queue.
     pub(crate) usage: Arc<crate::usage::Client>,
@@ -52,6 +53,10 @@ pub(crate) struct QueueState {
     /// engine when a job arrives.
     pub(crate) owned: [AtomicU32; 32],
     pub(crate) owned_index: AtomicU32,
+    /// Mean GPU time of the queue's compute commands, ns, for the compute share budget: an
+    /// EWMA of the CDM stage times of its retired prefixes (horizon jobs share the base job's
+    /// queue), recorded by the engine at retirement; 0 until the first sample.
+    pub(crate) avg_compute_ns: AtomicU64,
 }
 
 /// One device-wide logical-queue credit, released after the queue scheduler drains.
@@ -90,6 +95,7 @@ pub(crate) struct Queue {
     vm: Arc<VmState>,
     shared: Arc<Shared>,
     timeline: Arc<Timeline>,
+    mesh_supported: bool,
     // Last field: all preceding fields (especially scheduler) drop before capacity returns.
     _credit: QueueCredit,
 }
@@ -128,7 +134,7 @@ impl Queue {
             return Err(EIO);
         }
         let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
+        if vm_state.status.get() != 0 || vm_state.status.recovery_guilty() {
             return Err(EIO);
         }
         let credit = QueueCredit::acquire(&gpu.shared)?;
@@ -142,6 +148,7 @@ impl Queue {
                 turn: AtomicU64::new(0),
                 owned: [const { AtomicU32::new(0) }; 32],
                 owned_index: AtomicU32::new(0),
+                avg_compute_ns: AtomicU64::new(0),
             },
             GFP_KERNEL,
         )?;
@@ -152,6 +159,7 @@ impl Queue {
             vm: vm_state,
             shared: gpu.shared.clone(),
             timeline,
+            mesh_supported: gpu.cfg.layout.mesh_output,
             _credit: credit,
         })
     }
@@ -168,20 +176,24 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        command::check_stream(bytes, params::early_tiling())?;
+        let render_flags = command::render_flags(params::early_tiling(), self.mesh_supported);
+        command::check_stream(bytes, render_flags)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        if self.vm.status.get() != 0 {
+        if self.vm.status.get() != 0 || self.vm.status.recovery_guilty() {
             return Err(EIO);
         }
         let prepared = command::prepare(bytes, self.accepted, objects)?;
         // The job reference first, so that the mappings checked below stay retained.
         let guard = self.vm.vm.retain_first_job()?;
-        let submission = prepared.validate(&command::Context {
-            vm: &self.vm.vm,
-            usc_base: self.state.usc_base,
-        })?;
+        let submission = prepared.validate(
+            &command::Context {
+                vm: &self.vm.vm,
+                usc_base: self.state.usc_base,
+            },
+            render_flags,
+        )?;
         let mut inputs = KVec::with_capacity(syncs.inputs().len(), GFP_KERNEL)?;
         for sync in syncs.inputs() {
             if let Some(fence) = &sync.fence {
@@ -212,7 +224,7 @@ impl crate::queue::Queue for Queue {
         &mut self,
         _reg_data: &crate::driver::AsahiRegData<'_>,
         id: u64,
-        syncs: KVec<file::SyncItem>,
+        syncs: KVVec<file::SyncItem>,
         in_sync_count: usize,
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
@@ -226,7 +238,11 @@ impl crate::queue::Queue for Queue {
             }
             Err(error) => {
                 // A refused submission leaves the VM usable unless the device is lost.
-                self.vm.status.record_if_device_loss(error);
+                // When recovery already marked this VM guilty, let its pending completion
+                // record the real recovery errno (e.g. ETIMEDOUT) first instead of racing EIO.
+                if !self.vm.status.recovery_guilty() {
+                    self.vm.status.record_if_device_loss(error);
+                }
                 syncs.refuse(&self.timeline, error);
                 Err(error)
             }

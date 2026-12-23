@@ -35,6 +35,7 @@
 
 &dcpext {
 	apple,connector-type = "HDMI-A";
+	apple,hdmi-cec;
 
 	/* HDMI HPD, also used as the hotplug interrupt */
 	hdmi-hpd-gpios = <&pinctrl_aop 47 GPIO_ACTIVE_HIGH>;
@@ -101,9 +102,4 @@
 /* The SIO's mailbox; the boot loader enables the SIO with its firmware. */
 &sio_mbox {
 	status = "okay";
-};
-
-/* Nothing else holds ATC3 on across sleep, which loses the PHY state. */
-&ps_atc3_common {
-	apple,always-on;
 };

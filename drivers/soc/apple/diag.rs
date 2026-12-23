@@ -31,7 +31,6 @@ extern "C" {
         xart: bool,
     ) -> c_int;
     fn sep_diag_set_policy(
-        provision_keybag: bool,
         trusted_keys: bool,
         filevault_api: bool,
         xarm_trace: bool,
@@ -49,20 +48,35 @@ extern "C" {
     fn sep_diag_set_sensor_result(bind: c_uint, online: bool);
     fn sep_diag_set_bio_published();
     fn sep_diag_set_touchid(started: bool);
+    fn sep_diag_set_touchid_absent();
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
     fn sep_diag_xart_guard_refused(matching: c_int);
+    fn sep_diag_set_trusted(state: c_int, status: c_int);
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn sep_diag_set_trusted_atomic(
+        word: *mut kernel::bindings::atomic_t,
+        state: c_int,
+        status: c_int,
+    );
+    fn sep_diag_clear_trusted_refusal();
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn sep_diag_clear_trusted_refusal_atomic(word: *mut kernel::bindings::atomic_t);
     fn sep_diag_bringup_ended();
     fn sep_diag_set_endpoint(id: u8, name: u32);
     fn sep_diag_set_os_identity(source: c_int);
     fn sep_diag_set_hwrng(registered: bool);
     fn sep_diag_set_stac(state: c_int);
     fn sep_diag_set_pnon(state: c_int, digest: *const u8, len: usize);
+    fn sep_diag_set_xars(state: c_int);
+    fn sep_diag_set_hdcp(state: c_int);
     fn sep_diag_set_offer(endpoint: u8, state: c_int);
     fn sep_diag_sse_event() -> c_uint;
     fn sep_diag_xarm_failed() -> c_uint;
     fn sep_diag_unhandled() -> c_uint;
+    fn sep_diag_sensor_bringup_failed() -> c_uint;
+    fn sep_diag_capture_frame_error() -> c_uint;
     fn sep_diag_log_summary(dev: *mut c_void);
 }
 
@@ -97,11 +111,14 @@ pub(crate) enum Restore {
     Empty = 2,
     /// It lists some, but the restore could not be proven.
     Unproven = 3,
+    /// The enclave refused the stored enrolment. With an explicit OS
+    /// identity or a Stage 2 handoff this is usually an identity lane
+    /// mismatch (see `sbio::refused_enrolment_advice`), not a lost enrolment.
+    Refused = 4,
 }
 
 /// Boot-time policy, without identity values or key material.
 pub(crate) struct Policy {
-    pub provision_keybag: bool,
     pub trusted_keys: bool,
     pub filevault_api: bool,
     pub xarm_trace: bool,
@@ -156,7 +173,6 @@ pub(crate) fn register(
     // SAFETY: the facts are fixed before the attribute group is published.
     unsafe {
         sep_diag_set_policy(
-            policy.provision_keybag,
             policy.trusted_keys,
             policy.filevault_api,
             policy.xarm_trace,
@@ -249,6 +265,12 @@ pub(crate) fn touchid(started: bool) {
     unsafe { sep_diag_set_touchid(started) };
 }
 
+/// The machine has no fingerprint sensor: `/dev/sep-bio` is not published.
+pub(crate) fn touchid_absent() {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_touchid_absent() };
+}
+
 /// How far the attach of the sensor got, `SEP_DIAG_SENSOR_ATTACH_*`.
 pub(crate) fn sensor_attach(state: registration::AttachState) {
     // SAFETY: no preconditions; stores one word.
@@ -288,6 +310,65 @@ pub(crate) fn xart_guard_refused() {
     REFUSALS.fetch_add(1, Relaxed);
     // SAFETY: no preconditions; updates two words.
     unsafe { sep_diag_xart_guard_refused(matching() as c_int) };
+}
+
+/// What the next trusted-key seal or unseal can expect, as
+/// `SEP_DIAG_TRUSTED_*` in `shim.h` spells it.
+#[derive(Clone, Copy)]
+pub(crate) enum Trusted {
+    /// A trusted-key unseal, on its own or as a seal's round trip, worked.
+    Ready,
+    /// The enclave answered the identity key-bag unlock that every seal and
+    /// unseal needs with this status.
+    Refused(i8),
+}
+
+impl Trusted {
+    fn raw(self) -> (c_int, c_int) {
+        match self {
+            Trusted::Ready => (1, 0),
+            Trusted::Refused(status) => (2, c_int::from(status)),
+        }
+    }
+}
+
+/// The latest trusted-key outcome; it replaces the one before.
+pub(crate) fn trusted(state: Trusted) {
+    let (state, status) = state.raw();
+    // SAFETY: no preconditions; stores one word.
+    unsafe { sep_diag_set_trusted(state, status) };
+}
+
+/// Clears a stale refusal after a validated identity unlock, leaving `Ready`
+/// tied to a working trusted-key unseal.
+pub(crate) fn clear_trusted_refusal() {
+    // SAFETY: no preconditions; updates one atomic word.
+    unsafe { sep_diag_clear_trusted_refusal() };
+}
+
+/// Refusals counted since the last reset, for the tests.
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn xart_guard_refusals_for_test() -> u32 {
+    REFUSALS.load(Relaxed)
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
+    kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
+    kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());
+    let (state, status) = state.raw();
+    // SAFETY: `Atomic<i32>` matches `atomic_t` in size and alignment (asserted
+    // above) and `word` is valid for atomic writes.
+    unsafe { sep_diag_set_trusted_atomic(word.as_ptr().cast(), state, status) };
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn clear_trusted_refusal_for_test(word: &Atomic<i32>) {
+    kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
+    kernel::static_assert!(align_of::<Atomic<i32>>() == align_of::<kernel::bindings::atomic_t>());
+    // SAFETY: `Atomic<i32>` matches `atomic_t` in size and alignment (asserted
+    // above) and `word` is valid for atomic read-modify-write.
+    unsafe { sep_diag_clear_trusted_refusal_atomic(word.as_ptr().cast()) };
 }
 
 /// The boot-time bring-up is over, however far it got.
@@ -352,6 +433,45 @@ pub(crate) fn pnon(state: Pnon, digest: Option<&[u8; crate::pnon::DIGEST_LEN]>) 
     unsafe { sep_diag_set_pnon(state as c_int, ptr, len) };
 }
 
+/// The xART control endpoint (`xars`), as `SEP_DIAG_XARS_*` in `shim.h` spells it.
+#[derive(Clone, Copy)]
+pub(crate) enum Xars {
+    /// Endpoint offered with known layout and xART writable; shutdown barrier armed.
+    Ready = 1,
+    /// Endpoint offered with known layout, but xART is read-only.
+    ReadOnly = 2,
+    /// Endpoint absent or advertises an unknown layout.
+    Absent = 3,
+    /// Shutdown unmount and non-forced flush barrier completed.
+    Flushed = 4,
+    /// Shutdown barrier failed or ended indeterminate.
+    Failed = 5,
+}
+
+/// Reports the `xars` endpoint / shutdown-barrier state.
+pub(crate) fn xars(state: Xars) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_xars(state as c_int) };
+}
+
+/// The HDCP 2.2 transmitter endpoint (`hdcp`), as `SEP_DIAG_HDCP_*` in
+/// `shim.h` spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hdcp {
+    /// Endpoint offered with a known layout; ready for DRM display sessions.
+    Ready = 1,
+    /// Endpoint absent or advertises an unknown layout; left alone.
+    Absent = 2,
+    /// An exchange went unanswered; endpoint quarantined until reset.
+    Quarantined = 3,
+}
+
+/// Reports the `hdcp` endpoint state.
+pub(crate) fn hdcp(state: Hdcp) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_hdcp(state as c_int) };
+}
+
 /// An endpoint the driver checks at bring-up and sends nothing to, as
 /// `SEP_DIAG_OFFER_*` in `shim.h` spells the reported states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,6 +520,12 @@ pub(crate) fn skdl(offer: Offer) {
     unsafe { sep_diag_set_offer(crate::skdl::EP_SKDL, offer.state()) };
 }
 
+/// The secure-repair endpoint at bring-up (see `srep`).
+pub(crate) fn srep(offer: Offer) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_offer(crate::srep::EP_SREP, offer.state()) };
+}
+
 /// The secure-element sharing service announced an event. Returns how many
 /// it has announced since probe, this one included.
 pub(crate) fn sse_event() -> u32 {
@@ -419,6 +545,21 @@ pub(crate) fn xarm_failed() -> u32 {
 pub(crate) fn unhandled() -> u32 {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_unhandled() }
+}
+
+/// One sensor bring-up attempt failed, whether or not another follows.
+/// Returns how many have since probe, this one included.
+pub(crate) fn sensor_bringup_failed() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_sensor_bringup_failed() }
+}
+
+/// A capture's frame was refused for a bad checksum or an unusable length,
+/// and the user was asked to touch again. Returns how many have since
+/// probe, this one included.
+pub(crate) fn capture_frame_error() -> u32 {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_capture_frame_error() }
 }
 
 /// Logs the one-line summary of the boot-time bring-up. Call it after

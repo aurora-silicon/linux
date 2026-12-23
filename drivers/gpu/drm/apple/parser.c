@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+#include <kunit/static_stub.h>
+#endif
 #include <kunit/visibility.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
@@ -173,6 +176,14 @@ static bool consume_string(struct dcp_parse_ctx *ctx, const char *specimen)
 }
 #endif
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_parser_alloc_string, size);
+	return kmalloc(size, GFP_KERNEL);
+}
+#endif
+
 /* Caller must free the result */
 static char *parse_string(struct dcp_parse_ctx *handle)
 {
@@ -187,7 +198,11 @@ static char *parse_string(struct dcp_parse_ctx *handle)
 	if (IS_ERR(in))
 		return (void *)in;
 
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+	out = dcp_parser_alloc_string(tag->size + 1);
+#else
 	out = kmalloc(tag->size + 1, GFP_KERNEL);
+#endif
 	if (!out)
 		return ERR_PTR(-ENOMEM);
 
@@ -246,6 +261,23 @@ static int parse_bool_or_skip(struct dcp_parse_ctx *handle, bool *b)
 
 	*handle = at;
 	*b = false;
+	return skip(handle);
+}
+
+/*
+ * For an optional value: one of another type or out of [@min, @max] reads as
+ * -1 instead of failing the whole dictionary, as an unknown key would not.
+ */
+static int parse_int_bound_or_skip(struct dcp_parse_ctx *handle, s64 *value,
+				   s64 min, s64 max)
+{
+	struct dcp_parse_ctx at = *handle;
+
+	if (!parse_int_bound(handle, value, min, max))
+		return 0;
+
+	*handle = at;
+	*value = -1;
 	return skip(handle);
 }
 
@@ -390,9 +422,9 @@ static int parse_dimension(struct dcp_parse_ctx *handle, struct dimension *dim, 
 			else
 				ret = parse_int_bound(it.handle, &dim->pixel_repetition,
 						      0, U32_MAX);
-		}
-		else
+		} else {
 			ret = skip(it.handle);
+		}
 
 		if (!IS_ERR_OR_NULL(key))
 			kfree(key);
@@ -419,25 +451,20 @@ struct color_mode {
 	s64 score;
 };
 
-static int fill_color_mode(struct dcp_color_mode *color,
-			   struct color_mode *cmode)
+static bool valid_color_mode(const struct color_mode *c)
 {
-	if (cmode->id < 0 || cmode->id > U32_MAX)
-		return -EINVAL;
+	return c->id >= 0 && c->id <= U32_MAX && c->score >= 0 &&
+	       c->colorimetry >= 0 && c->colorimetry < DCP_COLORIMETRY_COUNT &&
+	       c->depth >= 8 && c->depth <= 12 &&
+	       c->dynamic_range >= 0 && c->dynamic_range < DCP_COLOR_YCBCR_RANGE_COUNT &&
+	       c->eotf >= 0 && c->eotf < DCP_EOTF_COUNT &&
+	       c->pixel_encoding >= 0 && c->pixel_encoding < DCP_COLOR_FORMAT_COUNT;
+}
 
+static void fill_color_mode(struct dcp_color_mode *color, const struct color_mode *cmode)
+{
 	if (color->score >= cmode->score)
-		return 0;
-
-	if (cmode->colorimetry < 0 || cmode->colorimetry >= DCP_COLORIMETRY_COUNT)
-		return -EINVAL;
-	if (cmode->depth < 8 || cmode->depth > 12)
-		return -EINVAL;
-	if (cmode->dynamic_range < 0 || cmode->dynamic_range >= DCP_COLOR_YCBCR_RANGE_COUNT)
-		return -EINVAL;
-	if (cmode->eotf < 0 || cmode->eotf >= DCP_EOTF_COUNT)
-		return -EINVAL;
-	if (cmode->pixel_encoding < 0 || cmode->pixel_encoding >= DCP_COLOR_FORMAT_COUNT)
-		return -EINVAL;
+		return;
 
 	color->score = cmode->score;
 	color->id = cmode->id;
@@ -446,8 +473,6 @@ static int fill_color_mode(struct dcp_color_mode *color,
 	color->colorimetry = cmode->colorimetry;
 	color->range = cmode->dynamic_range;
 	color->depth = cmode->depth;
-
-	return 0;
 }
 
 /* External SDR scanout must not select a wide-gamut mode by score alone. */
@@ -571,23 +596,45 @@ static int parse_timing_color_restrictions(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
+static u8 color_wire_bpp(enum dcp_color_format fmt, u8 depth)
+{
+	if (fmt == DCP_COLOR_FORMAT_YCBCR420)
+		return (depth * 3) / 2;
+	if (fmt == DCP_COLOR_FORMAT_YCBCR422 ||
+	    fmt == DCP_COLOR_FORMAT_YCBCR422_DP ||
+	    fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI)
+		return depth * 2;
+	return depth * 3;
+}
+
 /*
  * An HDR output scans out through a PQ BT.2020 element.  Prefer RGB, which
  * needs no conversion, then 10 bits per component, which is what an HDR
  * framebuffer carries; a timing without link bandwidth for PQ RGB may still
  * offer YCbCr 4:4:4, which the processor converts the RGB surfaces to.
  */
-static unsigned int pq_mode_rank(const struct color_mode *cmode)
+static unsigned int pq_mode_rank(const struct color_mode *cmode,
+				 bool downstream_420)
 {
+	enum dcp_color_format fmt = downstream_420 ?
+		DCP_COLOR_FORMAT_YCBCR420 : cmode->pixel_encoding;
 	unsigned int rank;
 
 	if (cmode->eotf != DCP_EOTF_ST_2084)
 		return 0;
-	if (cmode->pixel_encoding == DCP_COLOR_FORMAT_RGB &&
+	if (fmt == DCP_COLOR_FORMAT_RGB &&
 	    cmode->colorimetry == DCP_COLORIMETRY_BT2020_RGB &&
 	    cmode->dynamic_range == DCP_COLOR_YCBCR_RANGE_FULL)
+		rank = 7;
+	else if (fmt == DCP_COLOR_FORMAT_YCBCR444 &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 5;
+	else if ((fmt == DCP_COLOR_FORMAT_YCBCR422 ||
+		  fmt == DCP_COLOR_FORMAT_YCBCR422_DP ||
+		  fmt == DCP_COLOR_FORMAT_YCBCR422_HDMI) &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
 		rank = 3;
-	else if (cmode->pixel_encoding == DCP_COLOR_FORMAT_YCBCR444 &&
+	else if (fmt == DCP_COLOR_FORMAT_YCBCR420 &&
 		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
 		rank = 1;
 	else
@@ -595,31 +642,106 @@ static unsigned int pq_mode_rank(const struct color_mode *cmode)
 	return rank + (cmode->depth == 10);
 }
 
-/* A PQ element that needs DSC ranks below every one that does not. */
-#define PQ_RANK_NO_DSC 4
+static void record_color_entry(struct dcp_display_mode *out,
+			       s64 *scores,
+			       const struct color_mode *cmode,
+			       const struct timing_color_restrictions *limits,
+			       bool limits_known, bool downstream_420)
+{
+	struct dcp_color_entry entry = {};
+	unsigned int pos, end;
+
+	static_assert(DCP_EOTF_COUNT <= 8);
+	static_assert(DCP_COLOR_FORMAT_COUNT <= 16);
+	static_assert(DCP_COLOR_YCBCR_RANGE_COUNT <= 2);
+	static_assert(DCP_COLORIMETRY_COUNT <= 32);
+
+	entry.id = cmode->id;
+	entry.eotf = cmode->eotf;
+	entry.format = cmode->pixel_encoding;
+	entry.range = cmode->dynamic_range;
+	entry.colorimetry = cmode->colorimetry;
+	entry.depth = cmode->depth;
+	if (downstream_420)
+		entry.flags |= DCP_COLOR_FLAG_DOWNSTREAM_420;
+	if (limits_known) {
+		if (timing_color_contains(&limits->unsafe, cmode->id))
+			entry.flags |= DCP_COLOR_FLAG_UNSAFE;
+		if (timing_color_contains(&limits->dsc_required, cmode->id))
+			entry.flags |= DCP_COLOR_FLAG_DSC;
+	}
+
+	pos = out->nr_colors;
+	while (pos > 0 && scores[pos - 1] < cmode->score)
+		pos--;
+	if (pos >= DCP_MAX_COLOR_ENTRIES)
+		return;
+	end = out->nr_colors < DCP_MAX_COLOR_ENTRIES ? out->nr_colors : DCP_MAX_COLOR_ENTRIES - 1;
+	if (end > pos) {
+		memmove(&out->colors[pos + 1], &out->colors[pos],
+			(end - pos) * sizeof(out->colors[0]));
+		memmove(&scores[pos + 1], &scores[pos],
+			(end - pos) * sizeof(scores[0]));
+	}
+	out->colors[pos] = entry;
+	scores[pos] = cmode->score;
+	if (out->nr_colors < DCP_MAX_COLOR_ENTRIES)
+		out->nr_colors++;
+}
 
 /*
- * @dsc: firmware 27, whose processor compresses an element the timing lists
- * as needing DSC itself, as for SDR: such a PQ element is usable too.
+ * @dsc: the modeset delegates compression of DSC-required elements to DCP.
  */
 static void collect_pq_mode(struct dcp_color_mode *pq, unsigned int *best_rank,
 			    struct color_mode *cmode,
-			    const struct timing_color_restrictions *limits, bool dsc)
+			    const struct timing_color_restrictions *limits,
+			    bool dsc, bool downstream_420)
 {
-	unsigned int rank = pq_mode_rank(cmode);
+	unsigned int rank = pq_mode_rank(cmode, downstream_420);
+	bool needs_dsc = timing_color_contains(&limits->dsc_required, cmode->id);
 
-	if (!rank || timing_color_contains(&limits->unsafe, cmode->id))
+	if (!rank || (needs_dsc && !dsc) ||
+	    timing_color_contains(&limits->unsafe, cmode->id))
 		return;
-	if (!timing_color_contains(&limits->dsc_required, cmode->id))
-		rank += PQ_RANK_NO_DSC;
-	else if (!dsc)
-		return;
+
+	/* Break equal format and depth ranks in favour of no compression. */
+	rank = 2 * rank + !needs_dsc;
 	if (rank < *best_rank)
 		return;
 	if (rank > *best_rank)
 		pq->score = -1;
 	fill_color_mode(pq, cmode);
+	if (downstream_420 && pq->id == cmode->id)
+		pq->format = DCP_COLOR_FORMAT_YCBCR420;
 	*best_rank = rank;
+}
+
+static int parse_downstream_pixel_encoding(struct dcp_parse_ctx *handle,
+					   s64 *encoding)
+{
+	struct iterator it;
+	int ret;
+
+	*encoding = -1;
+	ret = iterator_begin(handle, &it, true);
+	if (ret)
+		return ret;
+
+	for (; it.idx < it.len; ++it.idx) {
+		char *key = parse_string(it.handle);
+
+		if (IS_ERR(key))
+			return PTR_ERR(key);
+		if (!strcmp(key, "PixelEncoding"))
+			ret = parse_int(it.handle, encoding);
+		else
+			ret = skip(it.handle);
+		kfree(key);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int parse_color_modes(struct dcp_parse_ctx *handle,
@@ -630,26 +752,40 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 {
 	struct iterator outer_it;
 	struct dcp_color_mode bootstrap = { .score = -1 };
+	s64 *color_scores;
 	unsigned int best_sdr_rank = 0, best_unsafe_rank = 0, best_pq_rank = 0;
-	unsigned int best_rgb_rank = 0;
+	unsigned int best_unsafe_pq_rank = 0, best_rgb_rank = 0;
+	bool sdr_seen = false, sdr_safe_seen = false;
 	int ret = 0;
+
 	out->sdr_444.score = -1;
 	out->sdr_rgb.score = -1;
 	out->sdr.score = -1;
 	out->best.score = -1;
 	out->pq.score = -1;
+	out->nr_colors = 0;
+	out->sdr_unsafe_max_bpp = 0;
 	out->sdr_usable = false;
+	out->sdr_dsc_safe = false;
+	out->sdr_unsafe = false;
+	out->sdr_link_unsafe = false;
 	out->has_bootstrap = false;
 
 	ret = iterator_begin(handle, &outer_it, false);
 	if (ret)
 		return ret;
 
+	color_scores = kcalloc(DCP_MAX_COLOR_ENTRIES, sizeof(*color_scores),
+			       GFP_KERNEL);
+	if (!color_scores)
+		return -ENOMEM;
+
 	for (; outer_it.idx < outer_it.len; ++outer_it.idx) {
 		struct iterator it;
 		static const char * const fields[] = { "Colorimetry", "Depth", "DynamicRange", "EOTF", "ID", "PixelEncoding", "Score", "IsVirtual" };
 		unsigned int seen = 0;
-		bool is_virtual = true;
+		bool is_virtual = true, downstream_420;
+		s64 downstream_encoding = -1;
 		struct color_mode cmode = {
 			.colorimetry = -1,
 			.depth = -1,
@@ -662,7 +798,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 
 		ret = iterator_begin(handle, &it, true);
 		if (ret)
-			return ret;
+			goto out_free;
 
 		for (; it.idx < it.len; ++it.idx) {
 			char *key = parse_string(it.handle);
@@ -681,6 +817,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				ret = parse_int(it.handle, &cmode.colorimetry);
 			else if (!strcmp(key, "Depth"))
 				ret = parse_int(it.handle, &cmode.depth);
+			else if (!strcmp(key, "DownstreamFormat"))
+				ret = parse_downstream_pixel_encoding(it.handle,
+								      &downstream_encoding);
 			else if (!strcmp(key, "DynamicRange"))
 				ret = parse_int(it.handle, &cmode.dynamic_range);
 			else if (!strcmp(key, "EOTF"))
@@ -700,46 +839,72 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				kfree(key);
 
 			if (ret)
-				return ret;
+				goto out_free;
+		}
+
+		/* Partial entries must not affect PQ ranking or the SDR wire budget. */
+		if (!valid_color_mode(&cmode))
+			continue;
+
+		/* Desktop 26.x bootstraps its generic pipe with the best virtual entry. */
+		if (is_virtual) {
+			fill_color_mode(&bootstrap, &cmode);
+			out->has_bootstrap = true;
+			out->bootstrap_color_id = bootstrap.id;
+			continue;
 		}
 
 		/*
-		 * Skip virtual or partial entries.  Remember the best virtual
-		 * one: the desktop 26.x firmware bootstraps its generic pipe
-		 * through it.
+		 * DP-to-HDMI bridges downsample 4K60 YCbCr 4:4:4/4:2:2 to
+		 * YCbCr 4:2:0 on the downstream link.  Preserve cmode.pixel_encoding
+		 * as the upstream encoding and flag the downstream wire format.
 		 */
-		if (is_virtual && cmode.score >= 0 && cmode.id >= 0 &&
-		    !fill_color_mode(&bootstrap, &cmode) && bootstrap.score >= 0) {
-			out->has_bootstrap = true;
-			out->bootstrap_color_id = bootstrap.id;
-		}
-		if (is_virtual || cmode.score < 0 || cmode.id < 0 ||
-		    cmode.id > U32_MAX)
-			continue;
+		downstream_420 = downstream_encoding == DCP_COLOR_FORMAT_YCBCR420;
 
 		trace_iomfb_color_mode(handle->dcp, cmode.id, cmode.score,
 				       cmode.depth, cmode.colorimetry,
 				       cmode.eotf, cmode.dynamic_range,
 				       cmode.pixel_encoding);
+		record_color_entry(out, color_scores, &cmode, limits,
+				   limits_known, downstream_420);
+
+		if (cmode.eotf == DCP_EOTF_SDR_GAMMA) {
+			sdr_seen = true;
+			if (!limits_known ||
+			    !timing_color_contains(&limits->unsafe, cmode.id))
+				sdr_safe_seen = true;
+		}
 
 		if (limits_known)
 			collect_pq_mode(&out->pq, &best_pq_rank, &cmode, limits,
-					handle->pq_dsc);
+					handle->pq_dsc, downstream_420);
 		if (cmode.eotf == DCP_EOTF_SDR_GAMMA &&
 		    (!limits_known ||
 		     (!timing_color_contains(&limits->unsafe, cmode.id) &&
-		      !timing_color_contains(&limits->dsc_required, cmode.id))))
+		      !timing_color_contains(&limits->dsc_required, cmode.id)))) {
 			out->sdr_usable = true;
+		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
+			   !timing_color_contains(&limits->unsafe, cmode.id) &&
+			   timing_color_contains(&limits->dsc_required, cmode.id)) {
+			out->sdr_dsc_safe = true;
+		} else if (!external_sdr && cmode.eotf == DCP_EOTF_SDR_GAMMA &&
+			   !timing_color_contains(&limits->dsc_required, cmode.id)) {
+			enum dcp_color_format wire_fmt = downstream_420 ?
+				DCP_COLOR_FORMAT_YCBCR420 : cmode.pixel_encoding;
+			u8 bpp = color_wire_bpp(wire_fmt, cmode.depth);
+
+			out->sdr_unsafe = true;
+			if (bpp > out->sdr_unsafe_max_bpp)
+				out->sdr_unsafe_max_bpp = bpp;
+		}
 
 		if (external_sdr) {
 			unsigned int rank;
 
-			if (cmode.id <= U32_MAX &&
-			    timing_color_contains(&limits->dsc_required, cmode.id))
+			if (timing_color_contains(&limits->dsc_required, cmode.id))
 				continue;
 			rank = external_sdr_rank(&cmode);
-			if (cmode.id <= U32_MAX &&
-			    timing_color_contains(&limits->unsafe, cmode.id)) {
+			if (timing_color_contains(&limits->unsafe, cmode.id)) {
 				/*
 				 * Collect only a timing-local bounded RGB8 candidate.
 				 * Admission still requires current EDID and link proof.
@@ -769,9 +934,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				struct dcp_color_mode color = { .score = -1 };
 				unsigned int rank = sdr_default_rgb_rank(&cmode);
 
-				if (!fill_color_mode(&color, &cmode) && color.score >= 0 &&
-				    (rank > best_rgb_rank ||
-				     (rank == best_rgb_rank && color.score > out->sdr_rgb.score))) {
+				fill_color_mode(&color, &cmode);
+				if (rank > best_rgb_rank ||
+				    (rank == best_rgb_rank && color.score > out->sdr_rgb.score)) {
 					out->sdr_rgb = color;
 					best_rgb_rank = rank;
 				}
@@ -786,7 +951,65 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 		fill_color_mode(&out->best, &cmode);
 	}
 
-	return 0;
+	/*
+	 * The external SDR path never takes an unsafe element: a timing with
+	 * only those has no colour mode there and is dropped already.
+	 */
+	out->sdr_link_unsafe = !external_sdr && sdr_seen && !sdr_safe_seen;
+
+	/*
+	 * Timings above HDMI 1.4's 340 MHz clock behind DP-to-HDMI 2.0 bridges
+	 * list every element in UnsafeColorElementIDs even though SDR already
+	 * drives them through those unsafe elements.  DCP firmware omits
+	 * over-budget non-DSC modes from ColorModes (e.g. 12-bit RGB on
+	 * 1080p180 and 10/12-bit RGB on 1440p144); as an additional link-budget
+	 * guard, bound the fallback to the wire bpp of the timing's non-DSC
+	 * unsafe SDR elements, and keep UnsafeColorElementIDs strict whenever
+	 * any safe SDR element exists.
+	 */
+	if (!external_sdr && limits_known && out->pq.score < 0 &&
+	    !out->sdr_usable && out->sdr_unsafe) {
+		unsigned int i;
+
+		for (i = 0; i < out->nr_colors; i++) {
+			const struct dcp_color_entry *e = &out->colors[i];
+			bool ds420 = !!(e->flags & DCP_COLOR_FLAG_DOWNSTREAM_420);
+			enum dcp_color_format wire_fmt = ds420 ?
+				DCP_COLOR_FORMAT_YCBCR420 : e->format;
+			struct color_mode c = {
+				.id = e->id,
+				.depth = e->depth,
+				.dynamic_range = e->range,
+				.eotf = e->eotf,
+				.pixel_encoding = e->format,
+				.colorimetry = e->colorimetry,
+				.score = color_scores[i],
+			};
+			unsigned int rank;
+
+			if (e->flags & DCP_COLOR_FLAG_DSC)
+				continue;
+			if (out->sdr_unsafe_max_bpp &&
+			    color_wire_bpp(wire_fmt, e->depth) > out->sdr_unsafe_max_bpp)
+				continue;
+			rank = pq_mode_rank(&c, ds420);
+			if (!rank)
+				continue;
+			rank = 2 * rank + 1;
+			if (rank < best_unsafe_pq_rank)
+				continue;
+			if (rank > best_unsafe_pq_rank)
+				out->pq.score = -1;
+			fill_color_mode(&out->pq, &c);
+			if (ds420 && out->pq.id == e->id)
+				out->pq.format = DCP_COLOR_FORMAT_YCBCR420;
+			best_unsafe_pq_rank = rank;
+		}
+	}
+
+out_free:
+	kfree(color_scores);
+	return ret;
 }
 
 /*
@@ -804,21 +1027,22 @@ static u64 calculate_clock(struct dimension *horiz, struct dimension *vert)
 }
 
 /* Is this timing the full size of the tiled display the sink reported? */
-static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
+static int timing_is_tiled_size(const struct dcp_parse_ctx *handle, bool *is_tiled)
 {
 	struct dcp_parse_ctx scan = *handle;
 	struct iterator it;
 	s64 width = -1, height = -1;
 
+	*is_tiled = false;
 	if (iterator_begin(&scan, &it, true))
-		return false;
+		return 0;
 	for (; it.idx < it.len; it.idx++) {
 		struct dimension dim;
 		char *key = parse_string(&scan);
 		int ret;
 
 		if (IS_ERR(key))
-			return false;
+			return PTR_ERR(key) == -ENOMEM ? -ENOMEM : 0;
 		if (!strcmp(key, "HorizontalAttributes")) {
 			ret = parse_dimension(&scan, &dim, false);
 			if (!ret)
@@ -832,9 +1056,34 @@ static bool timing_is_tiled_size(const struct dcp_parse_ctx *handle)
 		}
 		kfree(key);
 		if (ret)
-			return false;
+			return ret == -ENOMEM ? -ENOMEM : 0;
 	}
-	return width == handle->tiled_width && height == handle->tiled_height;
+	*is_tiled = width == handle->tiled_width && height == handle->tiled_height;
+	return 0;
+}
+
+/*
+ * An M3 Max external processor (firmware 14.7) publishes every timing with an
+ * empty ColorModes: the color modes are the display's ColorElements, less the
+ * IDs the timing lists as unsafe or DSC-only. @timing is the timing's
+ * dictionary. Only full-range SDR RGB is taken, as for H17P external SDR.
+ */
+static int parse_shared_colors(const struct dcp_parse_ctx *handle,
+			       const struct dcp_parse_ctx *timing,
+			       struct dcp_display_mode *out)
+{
+	struct timing_color_restrictions limits = {};
+	struct dcp_parse_ctx scan = *timing, colors;
+	int ret;
+
+	ret = parse_timing_color_restrictions(&scan, &limits);
+	if (ret)
+		return ret;
+	ret = parse(handle->shared_colors, handle->shared_colors_len, &colors);
+	if (ret)
+		return ret;
+	colors.dcp = handle->dcp;
+	return parse_color_modes(&colors, out, true, &limits, true, NULL);
 }
 
 static int parse_mode(struct dcp_parse_ctx *handle,
@@ -863,15 +1112,15 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	bool is_preferred = false;
 	bool timing_keys = external_sdr || handle->metadata_timing;
 	bool limits_known;
+	const struct dcp_parse_ctx timing = *handle;
 	struct drm_display_mode *mode = &out->mode;
 
-	*out = (struct dcp_display_mode) {
-		.sdr_rgb.score = -1,
-		.sdr_444.score = -1,
-		.sdr.score = -1,
-		.best.score = -1,
-		.pq.score = -1,
-	};
+	memset(out, 0, sizeof(*out));
+	out->sdr_rgb.score = -1;
+	out->sdr_444.score = -1;
+	out->sdr.score = -1;
+	out->best.score = -1;
+	out->pq.score = -1;
 	*score = -1;
 	handle->ambiguous_180hz = false;
 
@@ -880,14 +1129,21 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		struct dcp_parse_ctx scan = *handle;
 
 		ret = parse_timing_color_restrictions(&scan, &limits);
-		if (external_sdr && ret)
+		if (ret == -ENOMEM || (external_sdr && ret))
 			return ret;
 		/* Elsewhere only the PQ element needs them: none without. */
 		limits_known = !ret;
 		ret = 0;
 	}
-	if (!internal && handle->tiled_width && timing_is_tiled_size(handle))
-		limits.dsc_required.count = 0;
+	if (!internal && handle->tiled_width) {
+		bool is_tiled;
+
+		ret = timing_is_tiled_size(handle, &is_tiled);
+		if (ret)
+			return ret;
+		if (is_tiled)
+			limits.dsc_required.count = 0;
+	}
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
 		return ret;
@@ -986,6 +1242,13 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		out->automatic_rgb8_quirk = handle->automatic_1080p180_rgb8;
 	}
 
+	if (!internal && !is_virtual && handle->shared_colors && out->best.score < 0 &&
+	    out->sdr.score < 0 && out->sdr_rgb.score < 0 && out->sdr_444.score < 0) {
+		ret = parse_shared_colors(handle, &timing, out);
+		if (ret)
+			return ret;
+	}
+
 	if (out->sdr_rgb.score >= 0)
 		best_color_mode = out->sdr_rgb.id;
 	else if (out->sdr_444.score >= 0)
@@ -994,6 +1257,10 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		best_color_mode = out->sdr.id;
 	else if (out->best.score >= 0)
 		best_color_mode = out->best.id;
+	if (limits_known && best_color_mode >= 0)
+		out->color_mode_dsc = timing_color_contains(&limits.dsc_required, best_color_mode);
+	if (limits_known && out->pq.score >= 0)
+		out->pq_dsc = timing_color_contains(&limits.dsc_required, out->pq.id);
 
 	trace_iomfb_parse_mode_success(id, &horiz, &vert, best_color_mode,
 				       is_virtual, *score);
@@ -1015,8 +1282,9 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		return -EINVAL;
 
 	/*
-	 * External H17P stays fixed. Desktop zero placeholders are also an
-	 * absent range; a partial or duplicate pair must not enable fallback.
+	 * External H17P stays fixed. Zero placeholders, from firmware that
+	 * uses them (zero_vrr_range_fallback), are also an absent range; a
+	 * partial or duplicate pair must not enable fallback.
 	 */
 	vrr_fallback = !vrr_seen || (vrr_seen == 3 && handle->zero_vrr_range_fallback);
 	if (!external_sdr && !vrr_ambiguous)
@@ -1186,9 +1454,9 @@ static bool dcp_180hz_ids_current(struct dcp_parse_ctx handle,
 /*
  * An external display defaults to its native resolution at the highest
  * refresh rate it can take, as other systems pick it, rather than to the
- * timing its EDID lists first.  Among the timings of that resolution with a
- * usable SDR element, the higher refresh rate ranks first, then IsPreferred,
- * then the firmware score.
+ * timing its EDID lists first.  Among the default candidates of that
+ * resolution, the higher refresh rate ranks first, then IsPreferred, then the
+ * firmware score.
  */
 VISIBLE_IF_KUNIT bool dcp_mode_default_above(const struct dcp_display_mode *mode,
 					     s64 score,
@@ -1207,20 +1475,72 @@ VISIBLE_IF_KUNIT bool dcp_mode_default_above(const struct dcp_display_mode *mode
 }
 
 /*
+ * A timing the default may be.  Firmware lists a color element as unsafe
+ * when the timing needs a faster link than it can vouch for: behind a USB-C
+ * to HDMI cable (a Parade PS176) a Dell S2725QS gets every 3840x2160 60 Hz
+ * element listed, the timings above the 340 MHz of its EDID's HDMI 1.4 block
+ * being unsafe though its HDMI 2.x block takes 600 MHz.  The firmware still
+ * marks that timing IsPreferred and scores it highest, and macOS drives it
+ * at 60 Hz (DPTimingModeId 50, an HBR2 x4 link) from the same list.  So a
+ * timing the firmware prefers stays a candidate when its SDR elements are
+ * unsafe; one only DSC can carry does not, and neither does an unsafe timing
+ * the firmware does not prefer.  dcp_external_default() still passes it over
+ * when the firmware also prefers a usable timing of the same resolution.
+ */
+static bool dcp_mode_default_safe(const struct dcp_display_mode *m,
+				  bool dsc_default)
+{
+	return m->sdr_usable || (dsc_default && m->sdr_dsc_safe);
+}
+
+static bool dcp_mode_default_candidate_for(const struct dcp_display_mode *m,
+					   bool dsc_default)
+{
+	if (m->automatic_rgb8_quirk)
+		return false;
+	return dcp_mode_default_safe(m, dsc_default) ||
+	       (m->sdr_unsafe && m->firmware_preferred);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+bool dcp_mode_default_candidate(const struct dcp_display_mode *m)
+{
+	return dcp_mode_default_candidate_for(m, false);
+}
+#endif
+
+static bool dcp_mode_same_size(const struct dcp_display_mode *a,
+			       const struct dcp_display_mode *b)
+{
+	return a->mode.hdisplay == b->mode.hdisplay &&
+	       a->mode.vdisplay == b->mode.vdisplay;
+}
+
+/*
  * The native resolution: the largest the firmware marks IsPreferred, or the
  * largest of all when it marks none.
+ *
+ * Nothing falls back to another timing when the default fails to light up,
+ * so a timing with only unsafe SDR elements is the default only when the
+ * firmware prefers no usable timing of the native resolution.  With one, the
+ * unsafe timings are left out and the usable ones rank among themselves.
+ * When @dsc_default is set (DSC-capable external pipes), safe
+ * DSC-required SDR timings count as usable so native high-refresh timings
+ * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */
 static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *modes,
-						     unsigned int count)
+						     unsigned int count,
+						     bool dsc_default)
 {
 	struct dcp_display_mode *native = NULL, *best = NULL;
+	bool usable_preferred = false;
 	unsigned int i;
 
 	for (i = 0; i < count; i++) {
 		const struct dcp_display_mode *m = &modes[i];
 		u64 area = (u64)m->mode.hdisplay * m->mode.vdisplay;
 
-		if (m->automatic_rgb8_quirk || !m->sdr_usable)
+		if (!dcp_mode_default_candidate_for(m, dsc_default))
 			continue;
 		if (!native ||
 		    (m->firmware_preferred && !native->firmware_preferred) ||
@@ -1231,11 +1551,19 @@ static struct dcp_display_mode *dcp_external_default(struct dcp_display_mode *mo
 	if (!native)
 		return NULL;
 	for (i = 0; i < count; i++) {
+		const struct dcp_display_mode *m = &modes[i];
+
+		if (dcp_mode_default_candidate_for(m, dsc_default) &&
+		    dcp_mode_same_size(m, native) &&
+		    dcp_mode_default_safe(m, dsc_default) && m->firmware_preferred)
+			usable_preferred = true;
+	}
+	for (i = 0; i < count; i++) {
 		struct dcp_display_mode *m = &modes[i];
 
-		if (m->automatic_rgb8_quirk || !m->sdr_usable ||
-		    m->mode.hdisplay != native->mode.hdisplay ||
-		    m->mode.vdisplay != native->mode.vdisplay)
+		if (!dcp_mode_default_candidate_for(m, dsc_default) ||
+		    !dcp_mode_same_size(m, native) ||
+		    (usable_preferred && !dcp_mode_default_safe(m, dsc_default)))
 			continue;
 		if (!best || dcp_mode_default_above(m, m->score, best, best->score))
 			best = m;
@@ -1294,6 +1622,10 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
 				 notch_height, internal, external_sdr);
 
+		if (ret == -ENOMEM) {
+			kfree(modes);
+			return ERR_PTR(ret);
+		}
 		/* Errors for a single mode are recoverable -- just skip it. */
 		if (ret) {
 			/* A failed parse can stop in the middle of the dictionary. */
@@ -1321,7 +1653,8 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 
 	/* A panel keeps the timing its firmware prefers. */
 	if (!internal) {
-		struct dcp_display_mode *def = dcp_external_default(modes, *count);
+		struct dcp_display_mode *def = dcp_external_default(modes, *count,
+								    handle->dsc_default);
 
 		if (def)
 			best_mode = def;
@@ -1387,14 +1720,21 @@ int replace_modes(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
+/*
+ * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
+ * (BacklightLuminanceMin/Max), 0 when the display does not report it.
+ */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control)
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max)
 {
 	int ret = 0;
 	struct iterator it;
-	s64 width_cm = 0, height_cm = 0;
+	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
 
 	*backlight_control = false;
+	*bl_min = 0;
+	*bl_max = 0;
 
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
@@ -1411,6 +1751,10 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound(it.handle, &height_cm, 0, INT_MAX / 10);
 		else if (!strcmp(key, "SupportsBacklightControl"))
 			ret = parse_bool_or_skip(it.handle, backlight_control);
+		else if (!strcmp(key, "BacklightLuminanceMin"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
+		else if (!strcmp(key, "BacklightLuminanceMax"))
+			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
 		else
 			ret = skip(it.handle);
 
@@ -1421,11 +1765,32 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			return ret;
 	}
 
+	/* A range is only usable whole: both ends, the top above the bottom. */
+	if (lum_min >= 0 && lum_max > lum_min) {
+		*bl_min = lum_min;
+		*bl_max = lum_max;
+	}
+
 	/* 1cm = 10mm */
 	*width_mm = 10 * width_cm;
 	*height_mm = 10 * height_cm;
 
 	return 0;
+}
+
+/*
+ * The backlight range of parse_display_attributes() (16.16 cd/m², 0 when not
+ * reported) in whole nits, rounded inwards. None without control of the
+ * backlight, or without a range of at least one whole nit above zero.
+ */
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max)
+{
+	u32 min = ((u64)bl_min + 0xffff) >> 16, max = bl_max >> 16;
+
+	if (!backlight_control || !min || min >= max)
+		return (struct dcp_display_backlight){};
+	return (struct dcp_display_backlight){ .min_nits = min, .max_nits = max };
 }
 
 /* Metadata strings must fit an EDID text descriptor without hidden suffixes. */
@@ -2031,7 +2396,7 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			break;
 	}
 
-	if (!parsed_unit || !parsed_name || !parsed_class)
+	if (!ret && (!parsed_unit || !parsed_name || !parsed_class))
 		ret = -ENOENT;
 
 	if (ret) {
@@ -2056,6 +2421,12 @@ static int parse_sample_rate_bit(struct dcp_parse_ctx *handle, unsigned int *rat
 
 	if (ret)
 		return ret;
+
+	/* Do not truncate an unknown 64-bit rate into a supported ALSA rate. */
+	if (rate < 0 || rate > U32_MAX) {
+		*ratebit = 0;
+		return 0;
+	}
 
 	*ratebit = snd_pcm_rate_to_rate_bit(rate);
 	if (*ratebit == SNDRV_PCM_RATE_KNOT) {
@@ -2189,8 +2560,9 @@ static int parse_chan_layout_element(struct dcp_parse_ctx *handle,
 			return ret;
 	}
 
+	/* A count no u32 holds is no channel count: U32_MAX matches nothing */
 	if (nchans_out)
-		*nchans_out = nchans;
+		*nchans_out = nchans >= 0 && nchans <= U32_MAX ? nchans : U32_MAX;
 
 	return 0;
 }
@@ -2207,12 +2579,14 @@ static int parse_nchans_mask(struct dcp_parse_ctx *handle, unsigned int *mask)
 		return ret;
 
 	for (; it.idx < it.len; ++it.idx) {
-		int nchans;
+		unsigned int nchans;
 
 		ret = parse_chan_layout_element(it.handle, &nchans, NULL);
 		if (ret)
 			return ret;
-		*mask |= 1 << nchans;
+		/* The firmware's count: one the mask has no bit for matches no sieve */
+		if (nchans < BITS_PER_TYPE(*mask))
+			*mask |= BIT(nchans);
 	}
 
 	return 0;
@@ -2275,7 +2649,7 @@ static int parse_mode_in_avep_element(struct dcp_parse_ctx *handle,
 	for (; it.idx < it.len; ++it.idx) {
 		if (consume_string(it.handle, "AudioChannelLayoutElements")) {
 			struct iterator inner_it;
-			int nchans;
+			unsigned int nchans;
 
 			ret = iterator_begin(it.handle, &inner_it, false);
 			if (ret)
@@ -2614,6 +2988,10 @@ int dcp_parse_timing_colors(const void *blob, size_t len, u32 timing_id,
 			}
 			kfree(key);
 		}
+		if (err == -ENOMEM) {
+			ret = err;
+			goto out;
+		}
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;
@@ -2692,6 +3070,8 @@ int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out
 				err = skip(&ctx);
 			kfree(key);
 		}
+		if (err == -ENOMEM)
+			return err;
 		if (err) {
 			/* As enumerate_modes(): a malformed entry is skipped. */
 			ctx = entry_start;

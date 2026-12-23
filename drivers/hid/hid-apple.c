@@ -30,7 +30,7 @@
 #include "hid-ids.h"
 
 #define APPLE_RDESC_JIS		BIT(0)
-/* BIT(1) reserved, was: APPLE_IGNORE_MOUSE */
+#define APPLE_IGNORE_MOUSE	BIT(1)
 #define APPLE_HAS_FN		BIT(2)
 /* BIT(3) reserved, was: APPLE_HIDDEV */
 #define APPLE_ISO_TILDE_QUIRK	BIT(4)
@@ -124,6 +124,9 @@ struct apple_sc {
 	unsigned long quirks;
 	unsigned int fn_on;
 	unsigned int fn_found;
+	bool iso_swap;
+	DECLARE_BITMAP(pressed_keys, KEY_CNT);
+	DECLARE_BITMAP(pressed_fn, KEY_CNT);
 	DECLARE_BITMAP(pressed_numlock, KEY_CNT);
 	struct timer_list battery_timer;
 	struct apple_sc_backlight *backlight;
@@ -184,7 +187,7 @@ static const struct apple_key_translation magic_keyboard_2021_and_2024_fn_keys[]
 	{ KEY_F3,	KEY_SCALE,          APPLE_FLAG_FKEY },
 	{ KEY_F4,	KEY_SEARCH,         APPLE_FLAG_FKEY },
 	{ KEY_F5,	KEY_MICMUTE,        APPLE_FLAG_FKEY },
-	{ KEY_F6,	KEY_SLEEP,          APPLE_FLAG_FKEY },
+	{ KEY_F6,	KEY_DO_NOT_DISTURB, APPLE_FLAG_FKEY },
 	{ KEY_F7,	KEY_PREVIOUSSONG,   APPLE_FLAG_FKEY },
 	{ KEY_F8,	KEY_PLAYPAUSE,      APPLE_FLAG_FKEY },
 	{ KEY_F9,	KEY_NEXTSONG,       APPLE_FLAG_FKEY },
@@ -286,16 +289,6 @@ static const struct apple_key_translation apple_fn_keys[] = {
 	{ }
 };
 
-static const struct apple_key_translation apple_fn_keys_minimal[] = {
-	{ KEY_BACKSPACE, KEY_DELETE },
-	{ KEY_ENTER,	KEY_INSERT },
-	{ KEY_UP,	KEY_PAGEUP },
-	{ KEY_DOWN,	KEY_PAGEDOWN },
-	{ KEY_LEFT,	KEY_HOME },
-	{ KEY_RIGHT,	KEY_END },
-	{ }
-};
-
 static const struct apple_key_translation powerbook_fn_keys[] = {
 	{ KEY_BACKSPACE, KEY_DELETE },
 	{ KEY_F1,	KEY_BRIGHTNESSDOWN,     APPLE_FLAG_FKEY },
@@ -373,6 +366,7 @@ static const struct apple_key_translation swapped_fn_leftctrl_keys[] = {
 };
 
 static const struct apple_non_apple_keyboard non_apple_keyboards[] = {
+	{ "F108Pro Dongle" },		/* AULA F108 Pro 2.4G dongle */
 	{ "SONiX KN85 Keyboard" },
 	{ "SONiX USB DEVICE" },
 	{ "SONiX AK870 PRO" },
@@ -389,6 +383,9 @@ static const struct apple_non_apple_keyboard non_apple_keyboards[] = {
 	{ "2.4G Wireless Receiver" },	/* EPOMAKER TH87 dongle */
 	{ "Thock TKL Wireless" },	/* ENDORFY THOCK TKL BT mode */
 	{ "USB Dongle" },		/* ENDORFY THOCK TKL dongle */
+	{ "HFD GS3104T PRO" },		/* GANSS GS3104T PRO USB mode */
+	{ "GS3104T-PRO 2.4G" },		/* GANSS GS3104T PRO 2.4G dongle */
+	{ "GS3104T PRO" },		/* GANSS GS3104T PRO Bluetooth */
 };
 
 static bool apple_is_non_apple_keyboard(struct hid_device *hdev)
@@ -447,21 +444,26 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 {
 	struct apple_sc *asc = hid_get_drvdata(hid);
 	const struct apple_key_translation *trans, *table;
-	bool do_translate;
+	bool internal = hid->bus == BUS_HOST || hid->bus == BUS_SPI;
+	unsigned int mode = READ_ONCE(fnmode);
+	bool do_translate, was_pressed;
 	u16 code = usage->code;
 	unsigned int real_fnmode;
 
-	if (fnmode == 3) {
+	if (usage->type != EV_KEY || code >= KEY_CNT)
+		return 0;
+
+	if (mode == 3) {
 		if (asc->quirks & APPLE_DISABLE_FKEYS)
 			real_fnmode = 4;
 		else if (asc->quirks & APPLE_IS_NON_APPLE)
 			real_fnmode = 2;
 		else
 			real_fnmode = 1;
-	} else if (fnmode == FKEYS_IGNORE) {
+	} else if (mode == FKEYS_IGNORE) {
 		real_fnmode = 2;
 	} else {
-		real_fnmode = fnmode;
+		real_fnmode = mode;
 	}
 
 	if (swap_fn_leftctrl) {
@@ -471,13 +473,24 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 			code = trans->to;
 	}
 
-	if (iso_layout > 0 || (iso_layout < 0 && (asc->quirks & APPLE_ISO_TILDE_QUIRK) &&
-			hid->country == HID_COUNTRY_INTERNATIONAL_ISO)) {
-		trans = apple_find_translation(apple_iso_keyboard, code);
+	trans = apple_find_translation(apple_iso_keyboard, code);
+	if (trans) {
+		/* Track physical keys since Fn can turn Grave into Escape. */
+		if (!test_bit(KEY_GRAVE, asc->pressed_keys) &&
+		    !test_bit(KEY_102ND, asc->pressed_keys)) {
+			int layout = READ_ONCE(iso_layout);
 
-		if (trans)
+			/* In ignore mode xkeyboard-config handles the internal layout. */
+			asc->iso_swap = layout > 0 ||
+				(layout < 0 && (asc->quirks & APPLE_ISO_TILDE_QUIRK) &&
+				 hid->country == HID_COUNTRY_INTERNATIONAL_ISO &&
+				 !(internal && mode == FKEYS_IGNORE));
+		}
+		if (asc->iso_swap)
 			code = trans->to;
 	}
+	was_pressed = test_bit(usage->code, asc->pressed_keys);
+	__assign_bit(usage->code, asc->pressed_keys, value);
 
 	if (swap_opt_cmd) {
 		if (swap_opt_cmd == 2)
@@ -499,7 +512,12 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 	if (code == KEY_FN)
 		asc->fn_on = !!value;
 
-	if (real_fnmode) {
+	/* A translated key may still hold this direct key down. */
+	if (!value && test_bit(code, asc->pressed_fn))
+		return 1;
+
+	/* Match repeats and releases even if fnmode was disabled. */
+	if (real_fnmode || was_pressed) {
 		switch (hid->bus) {
 		case BUS_HOST:
 		case BUS_SPI:
@@ -509,10 +527,10 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 				table = macbookpro_dedicated_esc_fn_keys;
 				break;
 			default:
-				if (fnmode == FKEYS_IGNORE)
-					table = apple_fn_keys_minimal;
-				else
-					table = magic_keyboard_2021_and_2024_fn_keys;
+				table = magic_keyboard_2021_and_2024_fn_keys;
+				/* Keep F-key entries for matching releases only. */
+				if (mode == FKEYS_IGNORE)
+					real_fnmode = 4;
 				break;
 			}
 			break;
@@ -570,15 +588,10 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 		trans = apple_find_translation(table, code);
 
 		if (trans) {
-			bool from_is_set = test_bit(trans->from, input->key);
-			bool to_is_set = test_bit(trans->to, input->key);
-
-			if (from_is_set)
-				code = trans->from;
-			else if (to_is_set)
+			/* Each Fn table maps at most one source to each target. */
+			if (test_bit(trans->to, asc->pressed_fn))
 				code = trans->to;
-
-			if (!(from_is_set || to_is_set)) {
+			else if (value && !was_pressed) {
 				if (trans->flags & APPLE_FLAG_FKEY) {
 					switch (real_fnmode) {
 					case 1:
@@ -608,9 +621,15 @@ static int hidinput_apple_event(struct hid_device *hid, struct input_dev *input,
 			}
 		}
 
+		if (trans && code == trans->to) {
+			__assign_bit(code, asc->pressed_fn, value);
+			if (!value && test_bit(code, asc->pressed_keys))
+				return 1;
+		}
+
 		if (asc->quirks & APPLE_NUMLOCK_EMULATION &&
-				(test_bit(code, asc->pressed_numlock) ||
-				test_bit(LED_NUML, input->led))) {
+		    (test_bit(code, asc->pressed_numlock) ||
+		     (value && !was_pressed && test_bit(LED_NUML, input->led)))) {
 			trans = apple_find_translation(powerbook_numlock_keys, code);
 
 			if (trans) {
@@ -749,7 +768,6 @@ static void apple_setup_input(struct input_dev *input)
 
 	/* Enable all needed keys */
 	apple_setup_key_translation(input, apple_fn_keys);
-	apple_setup_key_translation(input, apple_fn_keys_minimal);
 	apple_setup_key_translation(input, powerbook_fn_keys);
 	apple_setup_key_translation(input, powerbook_numlock_keys);
 	apple_setup_key_translation(input, apple_iso_keyboard);
@@ -758,6 +776,20 @@ static void apple_setup_input(struct input_dev *input)
 	apple_setup_key_translation(input, magic_keyboard_2021_and_2024_fn_keys);
 	apple_setup_key_translation(input, macbookpro_no_esc_fn_keys);
 	apple_setup_key_translation(input, macbookpro_dedicated_esc_fn_keys);
+}
+
+/* The Magic Keyboards with Touch ID, whose Touch ID key reports Consumer Menu. */
+static bool apple_has_touchid_key(struct hid_device *hdev)
+{
+	switch (hdev->product) {
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2021:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2021:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2024:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2024:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static int apple_input_mapping(struct hid_device *hdev, struct hid_input *hi,
@@ -774,6 +806,12 @@ static int apple_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 		hid_map_usage_clear(hi, usage, bit, max, EV_KEY, KEY_FN);
 		asc->fn_found = true;
 		apple_setup_input(hi->input);
+		return 1;
+	}
+
+	/* The Touch ID key is the power key, as on the Macs with a built-in one. */
+	if (usage->hid == (HID_UP_CONSUMER | 0x0040) && apple_has_touchid_key(hdev)) {
+		hid_map_usage_clear(hi, usage, bit, max, EV_KEY, KEY_POWER);
 		return 1;
 	}
 
@@ -893,7 +931,7 @@ static int apple_backlight_init(struct hid_device *hdev)
 	hid_dbg(hdev, "backlight config: off=%u, on_min=%u, on_max=%u\n",
 		rep->backlight_off, rep->backlight_on_min, rep->backlight_on_max);
 
-	asc->backlight = devm_kzalloc(&hdev->dev, sizeof(*asc->backlight), GFP_KERNEL);
+	asc->backlight = devm_kzalloc_obj(&hdev->dev, *asc->backlight);
 	if (!asc->backlight) {
 		ret = -ENOMEM;
 		goto cleanup_and_exit;
@@ -919,6 +957,8 @@ static int apple_backlight_init(struct hid_device *hdev)
 	asc->backlight->cdev.brightness = brightness;
 
 	ret = devm_led_classdev_register(&hdev->dev, &asc->backlight->cdev);
+	if (!ret)
+		device_enable_async_suspend(asc->backlight->cdev.dev);
 
 cleanup_and_exit:
 	kfree(rep);
@@ -956,6 +996,7 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 {
 	struct apple_magic_backlight *backlight;
 	struct hid_report_enum *report_enum;
+	int ret;
 
 	/*
 	 * Ensure this usb endpoint is for the keyboard backlight, not touchbar
@@ -964,7 +1005,7 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 	if (hdev->collection[0].usage != HID_USAGE_MAGIC_BL)
 		return -ENODEV;
 
-	backlight = devm_kzalloc(&hdev->dev, sizeof(*backlight), GFP_KERNEL);
+	backlight = devm_kzalloc_obj(&hdev->dev, *backlight);
 	if (!backlight)
 		return -ENOMEM;
 
@@ -983,8 +1024,10 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 
 	apple_magic_backlight_set(backlight, 0, 0);
 
-	return devm_led_classdev_register(&hdev->dev, &backlight->cdev);
-
+	ret = devm_led_classdev_register(&hdev->dev, &backlight->cdev);
+	if (!ret)
+		device_enable_async_suspend(backlight->cdev.dev);
+	return ret;
 }
 
 static int apple_probe(struct hid_device *hdev,
@@ -998,12 +1041,10 @@ static int apple_probe(struct hid_device *hdev,
 	    hdev->type != HID_TYPE_SPI_KEYBOARD)
 		return -ENODEV;
 
-	// key remapping will happen in xkeyboard-config so ignore
-	// APPLE_ISO_TILDE_QUIRK
-	if ((id->bus == BUS_SPI || id->bus == BUS_HOST) && fnmode == FKEYS_IGNORE)
-		quirks &= ~APPLE_ISO_TILDE_QUIRK;
+	if (quirks & APPLE_IGNORE_MOUSE && hdev->type == HID_TYPE_USBMOUSE)
+		return -ENODEV;
 
-	asc = devm_kzalloc(&hdev->dev, sizeof(*asc), GFP_KERNEL);
+	asc = devm_kzalloc_obj(&hdev->dev, *asc);
 	if (asc == NULL) {
 		hid_err(hdev, "can't alloc apple descriptor\n");
 		return -ENOMEM;
@@ -1228,27 +1269,31 @@ static const struct hid_device_id apple_devices[] = {
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRING9_JIS),
 		.driver_data = APPLE_HAS_FN | APPLE_RDESC_JIS },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J140K),
-		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK },
+		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK |
+				APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J132),
 		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK |
-			APPLE_DISABLE_FKEYS },
+			APPLE_DISABLE_FKEYS | APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J680),
 		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK |
-			APPLE_DISABLE_FKEYS },
+			APPLE_DISABLE_FKEYS | APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J680_ALT),
 		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK |
-			APPLE_DISABLE_FKEYS },
+			APPLE_DISABLE_FKEYS | APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J213),
 		.driver_data = APPLE_HAS_FN | APPLE_BACKLIGHT_CTL | APPLE_ISO_TILDE_QUIRK |
-			APPLE_DISABLE_FKEYS },
+			APPLE_DISABLE_FKEYS | APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J214K),
-		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS },
+		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS |
+				APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J223),
-		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS },
+		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS |
+				APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J230K),
-		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK },
+		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_IGNORE_MOUSE },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_WELLSPRINGT2_J152F),
-		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS },
+		.driver_data = APPLE_HAS_FN | APPLE_ISO_TILDE_QUIRK | APPLE_DISABLE_FKEYS |
+				APPLE_IGNORE_MOUSE },
 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_ALU_WIRELESS_2009_ANSI),
 		.driver_data = APPLE_NUMLOCK_EMULATION | APPLE_HAS_FN },
 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_ALU_WIRELESS_2009_ISO),
@@ -1295,9 +1340,28 @@ static const struct hid_device_id apple_devices[] = {
 };
 MODULE_DEVICE_TABLE(hid, apple_devices);
 
+/*
+ * Every interface of an internal SPI or DockChannel controller carries the
+ * controller's IDs. Only the keyboard is ours; leave the others to their own
+ * driver or to hid-generic.
+ */
+static bool apple_match(struct hid_device *hdev, bool ignore_special_driver)
+{
+	if (ignore_special_driver ||
+	    (hdev->quirks & HID_QUIRK_IGNORE_SPECIAL_DRIVER))
+		return false;
+
+	if ((hdev->bus == BUS_SPI || hdev->bus == BUS_HOST) &&
+	    hdev->vendor == SPI_VENDOR_ID_APPLE)
+		return hdev->type == HID_TYPE_SPI_KEYBOARD;
+
+	return true;
+}
+
 static struct hid_driver apple_driver = {
 	.name = "apple",
 	.id_table = apple_devices,
+	.match = apple_match,
 	.report_fixup = apple_report_fixup,
 	.probe = apple_probe,
 	.remove = apple_remove,

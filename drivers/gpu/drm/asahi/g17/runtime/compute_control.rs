@@ -30,7 +30,7 @@ impl Backend {
                 return Ok(Decision::Defer);
             }
             // Each queue is locked on its own: release this one before visiting the others.
-            let Some(own) = firmware.queues.compute(self.owner)
+            let Some(own) = firmware.queues.compute_for_packet(self.owner, packet)
                 .filter(|queue| queue.can_classify_timeout(packet))
                 .and_then(|queue| queue.timeout_head()) else {
                 return Ok(Decision::Own);
@@ -47,9 +47,17 @@ impl Backend {
                 verdict.decision = self.retire_on_record(firmware, packet, &mut deferred)?;
             }
             let decision = verdict.decision;
-            if decision == Decision::Spare {
-                firmware.queues.compute(self.owner).ok_or(EIO)?
-                    .classify(&|_| Class::Spared);
+            // A command that lost its allowance to another VM's waiting work
+            // ([`timeout::Verdict::forfeits`]) is failed for that. It is not spared: a spared
+            // quarantine is never killed, and a forfeited command may be one that never ends.
+            let class = match decision {
+                Decision::Spare => Some(Class::Spared),
+                Decision::Own if packet.allowance_forfeited() => Some(Class::Forfeited),
+                _ => None,
+            };
+            if let Some(class) = class {
+                firmware.queues.compute_for_packet(self.owner, packet).ok_or(EIO)?
+                    .classify(&|_| class);
             }
             if let Some(blocker) = verdict.reported_blocker(renewals, excuse) {
                 dev_warn!(self.shared.dev.as_ref(),
@@ -57,6 +65,16 @@ impl Backend {
                     self.owner, own.vm, own.published, renewals, excused, decision,
                     blocker.vm, blocker.published, u8::from(blocker.failed),
                     u8::from(blocker.excused));
+            }
+            if let Some(published) = verdict.first_excuse(excuse) {
+                packet.note_first_excuse(published);
+            }
+            if let Some(blocker) =
+                firmware.queues.forfeit_blocker(&verdict, excuse, packet.first_excuse())
+            {
+                dev_warn!(self.shared.dev.as_ref(),
+                    "Compute watchdog owner={} vm={} publication={} excused for the longest allowance: blocker_vm={} blocker_publication={} loses its allowance\n",
+                    self.owner, own.vm, own.published, blocker.vm, blocker.published);
             }
             Ok(decision)
         })();
@@ -73,13 +91,17 @@ impl Backend {
         deferred: &mut DeferredBatch) -> Result<crate::g17::timeout::Decision> {
         use crate::g17::timeout::Decision;
         use core::sync::atomic::{AtomicU32, Ordering};
-        let expired = firmware.queues.compute_mut(self.owner)
+        let expired = firmware.queues.compute_for_packet_mut(self.owner, packet)
             .is_some_and(|mut queue| queue.expire_stamp_wait(packet));
         if !expired {
             return Ok(Decision::Own);
         }
         firmware.scan_compute(None, deferred)?;
-        if !firmware.queues.compute(self.owner).is_some_and(|queue| queue.retired_held(packet)) {
+        if !firmware
+            .queues
+            .compute_for_packet(self.owner, packet)
+            .is_some_and(|queue| queue.retired_held(packet))
+        {
             return Ok(Decision::Own);
         }
         static REPORTED: AtomicU32 = AtomicU32::new(0);
@@ -122,7 +144,7 @@ impl Backend {
                 return Ok(None);
             };
             firmware.scan_compute(None, &mut deferred)?;
-            let Some(mut queue) = firmware.queues.compute_mut(self.owner) else {
+            let Some(mut queue) = firmware.queues.compute_for_packet_mut(self.owner, packet) else {
                 return Ok(None);
             };
             // A command that retired in this pass has its result.
@@ -150,7 +172,7 @@ impl Backend {
                 return Ok(());
             };
             firmware.scan_compute(None, &mut deferred)?;
-            if let Some(mut queue) = firmware.queues.compute_mut(self.owner) {
+            if let Some(mut queue) = firmware.queues.compute_for_packet_mut(self.owner, packet) {
                 queue.cancel(packet, &mut |event| deferred.push(event))?;
             }
             Ok(())

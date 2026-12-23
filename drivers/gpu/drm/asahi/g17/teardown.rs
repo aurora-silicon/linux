@@ -112,6 +112,12 @@ impl Pending {
         self.entries.len()
     }
 
+    /// Drop every pending scheduler-release without talking to firmware: the
+    /// coprocessors are already stopped and a cold boot must not replay them.
+    pub(crate) fn abandon_for_cold_boot(&mut self) {
+        self.entries.clear();
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -173,20 +179,22 @@ impl Pending {
     }
 
     /// No allocation is needed at close. A scheduler page never exposed to firmware requires
-    /// no release, unless the Registry already retained one of its displaced graphs.
-    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result {
+    /// no release, unless the Registry already retained one of its displaced graphs. Returns
+    /// whether the context waits here for a release.
+    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result<bool> {
         if let Some(index) = self.find(context) {
             let entry = &mut self.entries[index];
             if entry.phase == Phase::Deferred {
                 entry.phase = Phase::Draining;
                 entry.armed = now;
             }
-            return Ok(());
+            return Ok(true);
         }
         if context.is_published() {
             self.insert(context, Phase::Draining, now)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Publish in insertion order. Mandatory control replies and a full control ring stop this
@@ -205,7 +213,11 @@ impl Pending {
                     }
                     continue;
                 }
+                // A queue the kernel closed for its still open client holds the context until
+                // the client closes it: its scheduler is released, and the context reclaimed, only
+                // after that. Its guilty work went with the kill already.
                 if entry.phase != Phase::Draining
+                    || entry.context.held_by_open_client()
                     || !host.render_idle(&entry.context)?
                     || !host.flists_released(&entry.context)
                     || !host.compute_idle(&entry.context)
@@ -359,6 +371,38 @@ impl Pending {
         self.entries
             .iter()
             .filter_map(move |entry| entry.kill_wait.map(|(since, _)| now.saturating_sub(since)))
+    }
+
+    /// One line per pending release for the capacity view: its phase, how long it has been in
+    /// that phase (since the close, or since its release was published), whether the open client
+    /// still holds the context, and the state of its render-only kill. A bare count cannot tell a
+    /// release that turns over from one that never completes.
+    pub(crate) fn write_entries(&self, f: &mut kernel::fmt::Formatter<'_>, now: u64) -> kernel::fmt::Result {
+        for entry in self.entries.iter() {
+            let (phase, target) = match entry.phase {
+                Phase::Deferred => ("deferred", 0),
+                Phase::Draining => ("draining", 0),
+                Phase::Released(target) => ("released", target),
+            };
+            let kill = match entry.render_kill {
+                None => "none",
+                Some(kill) if kill.acknowledged => "acknowledged",
+                Some(kill) if kill.announced => "announced",
+                Some(_) => "published",
+            };
+            writeln!(
+                f,
+                "scheduler_release context={} phase={} age_ms={} target={} held_by_open_client={} announce_pending={} render_kill={}",
+                entry.context.id(),
+                phase,
+                now.saturating_sub(entry.armed) / 1_000_000,
+                target,
+                u8::from(entry.context.held_by_open_client()),
+                u8::from(entry.announce_pending),
+                kill
+            )?;
+        }
+        Ok(())
     }
 
     /// Poll for a bounded window at close and again at actual release publication.

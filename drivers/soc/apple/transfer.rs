@@ -258,6 +258,7 @@ struct Active {
     total: u32,
     payload: KVec<u8>,
     seq: u16,
+    started: bool,
 }
 
 pub(crate) struct Completed {
@@ -334,6 +335,7 @@ impl Reassembly {
             total: 0,
             payload: KVec::new(),
             seq: 0,
+            started: false,
         });
         Ok(())
     }
@@ -444,27 +446,49 @@ impl Reassembly {
                 let Some(active) = self.active.as_ref() else {
                     return Progress::Ignored;
                 };
-                if !active.payload.is_empty() {
+                if active.started || packet.offset != 0 {
                     self.fail();
                     return Progress::Failed;
                 }
-                if packet.offset != 0 {
+                if payload.len() > packet.total as usize {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if packet.err == 0 && packet.total > 0 && payload.is_empty() {
                     self.fail();
                     return Progress::Failed;
                 }
                 if let Some(active) = self.active.as_mut() {
                     active.total = packet.total;
+                    active.started = true;
                 }
             }
             MARKER_NEXT => {
                 let Some(active) = self.active.as_ref() else {
                     return Progress::Ignored;
                 };
+                if !active.started {
+                    self.fail();
+                    return Progress::Failed;
+                }
                 if packet.offset as usize != active.payload.len() {
                     self.fail();
                     return Progress::Failed;
                 }
                 if packet.total != active.total {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if packet.err == 0 && payload.is_empty() {
+                    self.fail();
+                    return Progress::Failed;
+                }
+                if !active
+                    .payload
+                    .len()
+                    .checked_add(payload.len())
+                    .is_some_and(|end| end <= active.total as usize)
+                {
                     self.fail();
                     return Progress::Failed;
                 }
@@ -498,7 +522,7 @@ impl Reassembly {
         let received = active.payload.len() as u32;
         let total = active.total;
 
-        if received >= total {
+        if received == total {
             let collected = core::mem::take(&mut active.payload);
             self.finish(DeviceStatus::Answered(0), collected);
             Progress::Complete
@@ -519,6 +543,7 @@ impl Reassembly {
     }
 }
 
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[kernel::macros::kunit_tests(apple_sep_transfer)]
 mod tests {
     use super::*;
@@ -910,5 +935,154 @@ mod tests {
         });
         assert!(sent.is_ok_and(|v| v == 7));
         assert!(send_for_reply(&dma, || -> Result<()> { Err(EIO) }).is_err());
+    }
+
+    #[test]
+    fn marker_next_before_marker_first_fails() {
+        // Zero-length continuation before MARKER_FIRST must not falsely complete.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &reply(0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Non-empty continuation before MARKER_FIRST must also fail.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(8, 0, 8), &[0x11u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Error-carrying MARKER_NEXT before MARKER_FIRST is malformed framing.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &reply(0x16), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+    }
+
+    #[test]
+    fn chunk_exceeding_declared_total_fails() {
+        // First chunk larger than packet.total must fail.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(4, 0, 8), &[0x22u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Continuation chunk that would push received past active.total must fail.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(10, 0, 8), &[0x33u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(10, 8, 4), &[0x44u8; 4]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+    }
+
+    #[test]
+    fn zero_length_chunk_before_completion_fails() {
+        // Zero-length MARKER_FIRST with total > 0 and err == 0 fails instead of stalling.
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Zero-length MARKER_NEXT while received < total fails instead of livelocking.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x55u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &data(16, 8, 0), &[]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
+
+        // Positive control: zero-length error reply on MARKER_FIRST or MARKER_NEXT still completes.
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        let first_err = Packet {
+            total: 16,
+            ..reply(0x16)
+        };
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &first_err, &[]),
+            Progress::Complete
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| done.status.answered() == Some(0x16) && done.payload.is_empty()));
+
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x66u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        let next_err = Packet {
+            total: 16,
+            offset: 8,
+            ..reply(0x2a)
+        };
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_NEXT, &next_err, &[]),
+            Progress::Complete
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| done.status.answered() == Some(0x2a) && done.payload.len() == 8));
+    }
+
+    #[test]
+    fn duplicate_marker_first_fails() {
+        let mut rx = Reassembly::new();
+        assert!(rx.begin(OPCODE).is_ok());
+        let generation = rx.generation();
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(16, 0, 8), &[0x77u8; 8]),
+            Progress::NeedMore(_)
+        ));
+        assert!(matches!(
+            rx.on_chunk(generation, MARKER_FIRST, &data(8, 0, 8), &[0x88u8; 8]),
+            Progress::Failed
+        ));
+        assert!(rx
+            .take_done()
+            .is_some_and(|done| matches!(done.status, DeviceStatus::Malformed)));
     }
 }

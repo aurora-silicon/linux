@@ -11,11 +11,15 @@ config DRM_ACCEL_ANE
 	select INTERCONNECT
 	select PM_OPP
 	select CRYPTO_LIB_SHA256
+	select SYNC_FILE
 	select DRM_ACCEL_ANE_H16_VALIDATION
 	help
 	  Choose this option if you have an Apple SoC with a Neural Engine:
 	  M1 (T8103), M1 Pro, Max and Ultra (T6000, T6001, T6002), M2
-	  (T8112), or M2 Pro, Max and Ultra (T6020, T6021, T6022).
+	  (T8112) and M2 Pro, Max and Ultra (T6020, T6021, T6022), M3
+	  (T8122) and M3 Pro, Max and Ultra (T6030, T6031, T6032, T6034),
+	  M4 (T8132) and M4 Pro and Max (T6040, T6041), MacBook Neo
+	  (T8140), M5 (T8142) and M5 Pro and Max (T6050), or M6 (T8152).
 	  H16 (M4 and M4 Pro) and H17 (A18 Pro) are recognized for firmware preflight
 	  and ownership refusal by default. A bound H16 device stays idle until
 	  a bring-up stage is written to its debugfs control file. H17 has a
@@ -30,8 +34,8 @@ config DRM_ACCEL_ANE
 	  If unsure, say N.
 
 	  To compile this driver as modules, choose M here: the module for
-	  the M1 family will be called ane, and the module for the M2 family
-	  will be called ane_t6021.
+	  the M1 family will be called ane, and the module for the M2 and
+	  later families will be called ane_t6021.
 
 config DRM_ACCEL_ANE_KUNIT_TEST
 	tristate "KUnit tests for the Apple Neural Engine driver" if !KUNIT_ALL_TESTS
@@ -54,6 +58,7 @@ config DRM_ACCEL_ANE_FW_KUNIT_TEST
 	depends on DRM_ACCEL && KUNIT
 	select DRM_ACCEL_ANE_H16_VALIDATION
 	select DRM_KUNIT_TEST_HELPERS
+	select SYNC_FILE
 	default KUNIT_ALL_TESTS
 	help
 	  Check preload identity/ranges, 27.x channel and reply validation,

@@ -119,6 +119,17 @@ pub trait DriverObject: Sync + Send + Sized + 'static {
         unimplemented!()
     }
 
+    /// The number of shmem pages that back an object changed to `resident`.
+    ///
+    /// All of the object's pages are resident from the first holder of its page array to the
+    /// last one: a CPU mapping (other than a revocable one), a pin (a dma-buf attachment), a
+    /// kernel vmap or the device SG table. Without the array, the pages that CPU faults populated
+    /// in revocable mappings are, until the mappings are revoked or closed. Called with the
+    /// object's reservation lock held; it must not take that lock.
+    fn pages_changed(_obj: &DriverAllocImpl<Self>, _resident: usize) {
+        build_error!(crate::error::VTABLE_DEFAULT_ERROR)
+    }
+
     /// Arguments for an object that the DRM core allocates on the driver's behalf, such as a
     /// dma-buf imported from another device or a dumb buffer.
     ///
@@ -339,22 +350,12 @@ impl<T: DriverObject, Ctx: DeviceContext> Object<T, Ctx> {
         free: Some(Self::free_callback),
         open: Some(open_callback::<T>),
         close: Some(close_callback::<T>),
-        print_info: None,
         export: if T::HAS_EXPORT {
             Some(export_callback::<T>)
         } else {
             None
         },
-        pin: None,
-        unpin: None,
-        get_sg_table: None,
-        vmap: None,
-        vunmap: None,
-        mmap: None,
-        status: None,
-        vm_ops: core::ptr::null_mut(),
-        evict: None,
-        rss: None,
+        ..pin_init::zeroed()
     };
 
     /// Returns the `Device` that owns this GEM object.

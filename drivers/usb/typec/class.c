@@ -305,19 +305,19 @@ static void typec_altmode_put_partner(struct altmode *altmode)
  */
 void typec_altmode_update_active(struct typec_altmode *adev, bool active)
 {
+	struct altmode *alt = to_altmode(adev);
 	char dir[6];
 
-	if (adev->active == active)
+	spin_lock(&alt->lock);
+	if (adev->active == active) {
+		spin_unlock(&alt->lock);
 		return;
-
-	if (!is_typec_port(adev->dev.parent) && adev->dev.driver) {
-		if (!active)
-			module_put(adev->dev.driver->owner);
-		else
-			WARN_ON(!try_module_get(adev->dev.driver->owner));
 	}
 
 	adev->active = active;
+	typec_altmode_update_mod_ref(alt);
+	spin_unlock(&alt->lock);
+
 	snprintf(dir, sizeof(dir), "mode%d", adev->mode);
 	sysfs_notify(&adev->dev.kobj, dir, "active");
 	sysfs_notify(&adev->dev.kobj, NULL, "active");
@@ -658,6 +658,7 @@ typec_register_altmode(struct device *parent,
 		return ERR_PTR(-ENOMEM);
 	}
 
+	spin_lock_init(&alt->lock);
 	alt->adev.svid = desc->svid;
 	alt->adev.mode = desc->mode;
 	alt->adev.vdo = desc->vdo;
@@ -1164,6 +1165,7 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 		put_device(&partner->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&partner->dev);
 
 	if (port->usb2_dev)
 		typec_partner_link_device(partner, port->usb2_dev);
@@ -1339,6 +1341,7 @@ struct typec_plug *typec_register_plug(struct typec_cable *cable,
 		put_device(&plug->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&plug->dev);
 
 	return plug;
 }
@@ -1571,6 +1574,7 @@ struct typec_cable *typec_register_cable(struct typec_port *port,
 		put_device(&cable->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&cable->dev);
 
 	return cable;
 }
@@ -2731,7 +2735,7 @@ void typec_port_register_altmodes(struct typec_port *port,
 	struct typec_altmode **altmodes, size_t n)
 {
 	struct fwnode_handle *child;
-	struct typec_altmode_desc desc;
+	struct typec_altmode_desc desc = {};
 	struct typec_altmode *alt;
 	size_t index = 0;
 	u16 svid;
@@ -2879,6 +2883,7 @@ struct typec_port *typec_register_port(struct device *parent,
 		port->usb_mode = USB_MODE_USB2;
 
 	device_initialize(&port->dev);
+	device_enable_async_suspend(&port->dev);
 	port->dev.class = &typec_class;
 	port->dev.parent = parent;
 	port->dev.fwnode = cap->fwnode;

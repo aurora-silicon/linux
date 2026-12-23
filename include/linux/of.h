@@ -153,6 +153,7 @@ extern struct device_node *of_stdout;
 #define OF_POPULATED_BUS	4 /* platform bus created for children */
 #define OF_OVERLAY		5 /* allocated for an overlay */
 #define OF_OVERLAY_FREE_CSET	6 /* in overlay cset being freed */
+#define OF_POPULATING		7 /* OF_POPULATED holder still adding its device */
 
 #define OF_BAD_ADDR	((u64)-1)
 
@@ -1837,7 +1838,6 @@ struct of_overlay_notify_data {
 int of_overlay_fdt_apply(const void *overlay_fdt, u32 overlay_fdt_size,
 			 int *ovcs_id, const struct device_node *target_base);
 int of_overlay_remove(int *ovcs_id);
-int of_overlay_remove_all(void);
 
 int of_overlay_notifier_register(struct notifier_block *nb);
 int of_overlay_notifier_unregister(struct notifier_block *nb);
@@ -1851,11 +1851,6 @@ static inline int of_overlay_fdt_apply(const void *overlay_fdt, u32 overlay_fdt_
 }
 
 static inline int of_overlay_remove(int *ovcs_id)
-{
-	return -ENOTSUPP;
-}
-
-static inline int of_overlay_remove_all(void)
 {
 	return -ENOTSUPP;
 }

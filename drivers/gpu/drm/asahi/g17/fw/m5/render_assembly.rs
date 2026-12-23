@@ -8,6 +8,7 @@ use super::super::{render::RenderArgs, kick::{RegisterArrayBinding, RegisterWrit
 pub(crate) const FRAGMENT_OFFSET: usize = 0x4000;
 pub(crate) const COMMAND_STORAGE_BYTES: usize = 0x8000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedRender {
     pub(crate) rce: [[Option<RegisterArrayBinding>; 4]; 2],
     pub(crate) register_counts: [u16; 5],
@@ -37,12 +38,11 @@ pub(crate) fn bind_work_slot(storage: &mut [u8], slot: u32) -> Result {
 }
 
 #[inline(never)]
-pub(crate) fn encode_into(storage: &mut [u8], low: u64,
+pub(crate) fn encode_to_workspace(low: u64,
     args: &RenderArgs<'_>, controls: &M5RenderControls,
     extra: regs::TaExtra, dispatch: regs::FragmentDispatch,
     inputs: &cmd::M5RenderCommandInputs, workspace: &mut Workspace)
     -> Result<EncodedRender> {
-    if storage.len() < COMMAND_STORAGE_BYTES { return Err(EINVAL); }
     let fragment_low = low.checked_add(FRAGMENT_OFFSET as u64).ok_or(EINVAL)?;
     fragment_low.checked_add(cmd::M5_3D_COMMAND_BYTES as u64).ok_or(EINVAL)?;
     if inputs.context_id != u32::from(args.resources.context_id) { return Err(EINVAL); }
@@ -50,7 +50,13 @@ pub(crate) fn encode_into(storage: &mut [u8], low: u64,
     let short_partial = [RegisterWrite::new(0x160a8, 0x20), RegisterWrite::new(0x16068, 0x4_0000)];
     let (store, resume, load): (&[_], &[_], &[_]) = if inputs.fragment.short_partial_programs & 1 != 0 {
         (&short_partial, &short_partial, &short_partial)
-    } else { (&workspace.store, &workspace.resume, &workspace.load) };
+    } else {
+        (
+            &workspace.store[..workspace.store_count],
+            &workspace.resume[..workspace.resume_count],
+            &workspace.load[..workspace.load_count],
+        )
+    };
     let partial_counts = [store.len() as u16, resume.len() as u16, load.len() as u16];
     let count = workspace.ta.registers().len() as u16;
     let ta_program = cmd::M5ProgramRef { registers: workspace.ta.registers(),
@@ -75,9 +81,6 @@ pub(crate) fn encode_into(storage: &mut [u8], low: u64,
         common26_layout(ta, RenderStage::Tiling).ok_or(EINVAL)?;
         common26_layout(fragment, RenderStage::Fragment).ok_or(EINVAL)?;
     }
-    let (ta_storage, fragment_storage) = storage.split_at_mut(FRAGMENT_OFFSET);
-    ta_storage[..cmd::M5_TA_COMMAND_BYTES].copy_from_slice(ta);
-    fragment_storage[..cmd::M5_3D_COMMAND_BYTES].copy_from_slice(fragment);
     // A kick sets header bit 61 for a stage whose register program has the
     // SCS bracket and bit 63 for its matrix bracket, from the same flags that
     // gate those brackets. The fragment matrix bracket is never emitted here.
@@ -89,4 +92,18 @@ pub(crate) fn encode_into(storage: &mut [u8], low: u64,
     Ok(EncodedRender { rce: [ta_rce, fragment_rce],
         register_counts: [count, workspace.fragment_count as u16, partial_counts[0], partial_counts[1], partial_counts[2]],
         kick_flags })
+}
+
+#[inline(never)]
+pub(crate) fn encode_into(storage: &mut [u8], low: u64,
+    args: &RenderArgs<'_>, controls: &M5RenderControls,
+    extra: regs::TaExtra, dispatch: regs::FragmentDispatch,
+    inputs: &cmd::M5RenderCommandInputs, workspace: &mut Workspace)
+    -> Result<EncodedRender> {
+    if storage.len() < COMMAND_STORAGE_BYTES { return Err(EINVAL); }
+    let encoded = encode_to_workspace(low, args, controls, extra, dispatch, inputs, workspace)?;
+    let (ta_storage, fragment_storage) = storage.split_at_mut(FRAGMENT_OFFSET);
+    ta_storage[..cmd::M5_TA_COMMAND_BYTES].copy_from_slice(&workspace.encoded_ta);
+    fragment_storage[..cmd::M5_3D_COMMAND_BYTES].copy_from_slice(&workspace.encoded_fragment);
+    Ok(encoded)
 }

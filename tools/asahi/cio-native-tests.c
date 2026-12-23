@@ -20,6 +20,8 @@ typedef int64_t s64;
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, x) ((v) = (x))
 #define EXPORT_SYMBOL_GPL(n)
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
 /* The MMIO mock records write order synchronously. */
 #define wmb() ((void)0)
@@ -45,12 +47,17 @@ typedef struct {
 	int counter;
 } atomic_t;
 #define atomic_read(v) ((v)->counter)
-/* Only J714s takes the T6050 paths, and only the cases that ask for them run as one. */
-static bool j714s;
+/* TEST logging is still J714s-only; T6050 sleep selection follows apple,t6050-sleep. */
+static bool j714s, t6050_sleep;
 static bool of_machine_is_compatible(const char *compat)
 {
 	assert(!strcmp(compat, "apple,j714s"));
 	return j714s;
+}
+
+static bool apple_t6050_sleep_described(void)
+{
+	return t6050_sleep;
 }
 #define list_is_singular(l) ((l)->count == 1)
 #define list_first_entry(l, t, m) ((void)sizeof(#m), (t *)(l)->first)
@@ -133,11 +140,13 @@ struct rtkit {
 };
 struct tb {
 	bool prepared, stopped, lost, restarted;
+	int prepares, refusals, aborts;
 };
 struct apple_cio {
 	atomic_t fw_at_answers, fw_at_timeouts, fw_wake_seen, fw_lane_action;
 	int lock, pcie_tunnel_lock;
-	bool removing, native_sleep, lstx_high;
+	bool removing, native_sleep, lstx_high, wake_restart_owed,
+		wake_restart_refused, wake_restart_degraded, rtk_off;
 	u32 current_cable_info, target_cable_info;
 	struct rtkit *rtk;
 	struct pd_list *pd_list;
@@ -148,6 +157,7 @@ struct apple_cio {
 };
 struct ring_nhi {
 	void *tx_rings[2], *rx_rings[2];
+	bool going_away;
 };
 struct apple_nhi {
 	struct apple_cio *acio;
@@ -157,12 +167,15 @@ struct apple_nhi {
 	struct device *cio_phy_dev;
 	int (*cio_phy_fn[5])(struct device *dev);
 	bool cio_t6050;
+	/* A suspend-to-idle planned to take the CIO sleep (apple_nhi_cio_s2idle_plan()) */
+	bool cio_s2idle;
 	struct device *cio_pcie;
 	struct device *dev;
 	struct tb *tb;
 	struct ring_nhi nhi;
 	unsigned int n_rings, cio_pd_suspended;
-	bool cio_prepared, cio_rtk_off, cio_cycled, dp_aux_armed;
+	bool cio_prepared, cio_rtk_off, cio_cycled, dp_aux_armed,
+		cio_restart_failed, cio_cpu_started;
 	int dp_aux_work;
 	void *nhi_base, *nhi_tunable;
 };
@@ -182,7 +195,9 @@ static struct tb tb;
 static unsigned long sids = 3;
 static u32 reg[2048], rid[4], rc[0x100 / 4];
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
-static int fault, polls, maps, checks, balances[4], resets, finished, callbacks;
+static int fault, polls, maps, checks, balances[4], resets, finished, callbacks,
+	link_lost_calls, dp_aux_rearmed, mbox_off_calls, log_state_calls,
+	phy_finish_calls;
 static bool pending_fault, expect_panic, cpu_reset;
 static bool port_setup, aperture;
 static jmp_buf fatal;
@@ -218,11 +233,15 @@ static int apple_dart_cio_prepare(struct apple_dart_cio *d)
 static int apple_dart_cio_off(struct apple_dart_cio *d)
 {
 	assert(d->active);
-	if (d->id)
-		assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF) &&
-		       (reg[PORT_APPCLK / 4] & PORT_APPCLK_EN));
-	else
-		assert(tb.stopped && pc.cio_stopped);
+	if (d->id) {
+		assert(reg[PORT_APPCLK / 4] & PORT_APPCLK_EN);
+		if (pc.hw == &t6050_pciec_hw && t6050_sleep)
+			assert(reg[PORT_PERST / 4] & PORT_PERST_OFF);
+		else
+			assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF));
+	} else {
+		assert(tb.stopped && (pc.cio_stopped || !nhi.cio_pcie));
+	}
 	if (d->id && fail(16))
 		return -EOPNOTSUPP;
 	d->off = true;
@@ -247,6 +266,8 @@ static int apple_dart_cio_finish(struct apple_dart_cio *d)
 	assert(d->active);
 	d->active = false;
 	finished++;
+	if (!d->id && d->off && fail(41))
+		return -EINVAL;
 	return d->off ? -EIO : 0;
 }
 static u32 apple_pcie_port_readl(struct apple_pcie_port *p, u32 off)
@@ -279,6 +300,10 @@ static void apple_pcie_port_writel(struct apple_pcie_port *p, u32 v, u32 off)
 		memset(rid, 0, sizeof(rid));
 	}
 	reg[off / 4] = v;
+	if (off == PORT_T6050_PCIEC_PME_TURN_OFF && (v & PORT_PME_TURN_OFF_SEND)) {
+		reg[off / 4] = v & ~PORT_PME_TURN_OFF_SEND;
+		reg[PORT_LINKSTS / 4] |= PORT_LINKSTS_L2;
+	}
 	if (off == 0x1088)
 		reg[0x108c / 4] = v & (PORT_TUNCTRL_PERST_ON |
 				       PORT_TUNCTRL_PERST_ACK_REQ);
@@ -370,6 +395,9 @@ static void apple_pcie_tunnel_link_up(struct apple_pcie *p)
 static void apple_pcie_tunnel_wait_ready(struct apple_pcie *p)
 {
 }
+static void apple_pcie_tunnel_wait_resume_ready(struct apple_pcie *p)
+{
+}
 static int *take(int *l)
 {
 	assert(!*l);
@@ -390,8 +418,9 @@ static void drop(int **l)
 #define CAT(a, b) CAT_(a, b)
 #define guard(type) int *CAT(guard_, __COUNTER__) __attribute__((cleanup(drop))) = take
 /*
- * T6050 PCIe-C (J714s): compiled, but only its refusal before anything is touched runs here;
- * its PME_Turn_Off, L2 and fabric registers are not modelled.
+ * T6050 PCIe-C: models refusal before anything is touched and the suspend path's
+ * root-port quiesce + PORT_T6050_PCIEC_PME_TURN_OFF write when apple,t6050-sleep is
+ * described; fabric and Intr2AXI bases stay NULL.
  */
 #define PCI_COMMAND 0x04
 #define PCI_PRIMARY_BUS 0x18
@@ -399,14 +428,16 @@ static void drop(int **l)
 #define PCI_EXP_SLTCTL_PDCE 0x0008
 #define PCI_EXP_SLTCTL_HPIE 0x0020
 #define PCI_EXP_SLTCTL_DLLSCE 0x1000
+static u8 rp_win[0x100];
+static struct pci_config_window rp_cfg = { .win = rp_win };
 static u16 readw(void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	return *(u16 *)p;
 }
 static void writew(u16 v, void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	*(u16 *)p = v;
 }
 static u32 readl(void *p)
@@ -415,7 +446,7 @@ static u32 readl(void *p)
 }
 static void writel(u32 v, void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	*(u32 *)p = v;
 }
 struct pci_bus;
@@ -427,7 +458,7 @@ struct pci_dev {
 };
 static void *dev_get_drvdata(struct device *d)
 {
-	assert(false);
+	assert(t6050_sleep);
 	return NULL;
 }
 static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *), void *data)
@@ -461,6 +492,8 @@ static void apple_pcie_tunnel_hierarchy_gone(struct device *d)
 /* ACTUAL_PCIE */
 static void put_device(struct device *d)
 {
+	if (!d)
+		return;
 	assert(d->refs);
 	d->refs--;
 }
@@ -480,6 +513,8 @@ static void flush_workqueue(void *q)
 static void *system_dfl_wq;
 static void mod_delayed_work(void *wq, int *w, int d)
 {
+	if (w == &nhi.dp_aux_work)
+		dp_aux_rearmed++;
 }
 static int apple_atcphy_cio_prepare(struct phy *p)
 {
@@ -508,11 +543,15 @@ static int apple_atcphy_cio_on(struct phy *p)
 static int apple_atcphy_cio_finish(struct phy *p)
 {
 	assert(p->prepared && (!p->changed || p->restored));
+	phy_finish_calls++;
+	if (fail(42))
+		return -EIO;
 	*p = (struct phy){};
 	return 0;
 }
 static int tb_cio_sleep_prepare(struct tb *t)
 {
+	t->prepares++;
 	if (fail(6))
 		return -EBUSY;
 	t->prepared = true;
@@ -520,7 +559,8 @@ static int tb_cio_sleep_prepare(struct tb *t)
 }
 static int tb_cio_sleep(struct tb *t)
 {
-	assert(pc.cio_stopped);
+	/* The PCIe port behind the router is down first, if there is one. */
+	assert(pc.cio_stopped || !nhi.cio_pcie);
 	if (fail(19))
 		return -EIO;
 	t->stopped = true;
@@ -538,10 +578,23 @@ static int tb_cio_wake(struct tb *t, bool *pci_lost)
 		*pci_lost = t->lost;
 	return 0;
 }
+static void tb_cio_wake_abort_to_lost(struct tb *t)
+{
+	assert(t->prepared);
+	t->stopped = false;
+	t->aborts++;
+}
 static void tb_cio_sleep_complete(struct tb *t)
 {
 	assert(t->prepared && !t->stopped);
 	t->prepared = false;
+}
+/* A refused prepare: complete if the transaction is open, then the CM's rescan. */
+static void tb_cio_sleep_refused(struct tb *t)
+{
+	assert(!t->stopped);
+	t->prepared = false;
+	t->refusals++;
 }
 static int apple_rtkit_poweroff(struct rtkit *r)
 {
@@ -553,7 +606,16 @@ static int apple_rtkit_poweroff(struct rtkit *r)
 }
 static void apple_rtkit_mailbox_off(struct rtkit *r)
 {
-	assert(r->off);
+	assert(r->off || nhi.cio_rtk_off);
+	r->off = true;
+	mbox_off_calls++;
+}
+
+static void apple_cio_log_state(struct apple_cio *a, const char *when)
+{
+	(void)a;
+	(void)when;
+	log_state_calls++;
 }
 static int apple_cio_lstx_hold(struct apple_cio *a, bool high)
 {
@@ -561,7 +623,7 @@ static int apple_cio_lstx_hold(struct apple_cio *a, bool high)
 }
 static void dev_pm_genpd_suspend(struct device *d)
 {
-	assert(rtk.off && darts[0].off && darts[1].off);
+	assert(rtk.off && darts[0].off && (darts[1].off || !nhi.cio_pcie));
 	balances[d->index]++;
 	d->on = !fail(23) ? false : true;
 	if (!pd[0].on && !pd[1].on && !pd[2].on && !pd[3].on)
@@ -580,6 +642,8 @@ static void dev_pm_genpd_resume(struct device *d)
 static int apple_pmgr_ps_verify_state(struct device *d, bool on)
 {
 	assert(d->on == on);
+	if (on && d->index == 1 && fail(40))
+		return -EIO;
 	return fail(on ? 35 : 24) ? -EIO : 0;
 }
 /* The ACIO reset only deasserts: its domains going off are what reset the CPU. */
@@ -591,6 +655,8 @@ static void usleep_range(unsigned long min, unsigned long max)
 static int reset_control_deassert(void *r)
 {
 	assert(phy.restored);
+	if (fail(37))
+		return -ETIMEDOUT;
 	rtk.off = false;
 	return 0;
 }
@@ -598,19 +664,33 @@ static int reset_control_deassert(void *r)
 static int apple_rtkit_cold_restart(struct rtkit *r, int (*start)(void *),
 				    void *p)
 {
+	int ret;
+
 	for (unsigned int i = 0; i < 4; i++)
 		assert(pd[i].on);
 	assert(cpu_reset);
 	cpu_reset = false;
+	ret = start(p);
+	if (ret)
+		return ret;
+	if (fail(36)) {
+		r->off = true;
+		return -ETIME;
+	}
 	tb.restarted = true;
-	return start(p);
+	return 0;
 }
 static int apple_cio_lstx_release(struct apple_cio *a)
 {
-	return 0;
+	return fail(38) ? -EIO : 0;
 }
 static void apple_tunable_apply(void *p, void *t)
 {
+}
+static void apple_nhi_link_lost(struct ring_nhi *n)
+{
+	assert(n == &nhi.nhi);
+	link_lost_calls++;
 }
 /* T6050's sleep in place (J714s) is not modelled: this NHI is T8132's (cio_t6050 unset). */
 static bool apple_nhi_cio_peer(struct apple_nhi *a)
@@ -642,9 +722,14 @@ static void setup(void)
 	memset(&rtk, 0, sizeof(rtk));
 	memset(balances, 0, sizeof(balances));
 	memset(rid, 0, sizeof(rid));
-	fault = polls = maps = checks = resets = finished = callbacks = 0;
+	fault = polls = maps = checks = resets = finished = callbacks =
+		link_lost_calls = dp_aux_rearmed = 0;
+	mbox_off_calls = 0;
+	log_state_calls = 0;
+	phy_finish_calls = 0;
 	pending_fault = expect_panic = cpu_reset = false;
 	j714s = false;
+	t6050_sleep = false;
 	dart_checks = dart_check_error = 0;
 	port_setup = aperture = true;
 	pdev.dev = (struct device){ .data = &pc, .refs = 1 };
@@ -713,12 +798,53 @@ int main(void)
 		cases++;
 	}
 	for (int point = 1; point <= 6; point++) {
+		/* 4 (no PCIe tunnel behind the router) is not a refusal: see below. */
+		if (point == 4)
+			continue;
 		setup();
 		inject(point);
 		assert(apple_nhi_cio_prepare(&nhi) < 0);
+		/* Every refusal after the CM's prepare rescans; none before it. */
+		assert(tb.refusals == tb.prepares);
 		clean();
 		cases++;
 	}
+	/*
+	 * T6050 without a PCIe tunnel refuses before the connection manager releases anything:
+	 * a host peer's link and services stay as they are.
+	 */
+	setup();
+	nhi.cio_t6050 = true;
+	inject(4);
+	assert(apple_nhi_cio_prepare(&nhi) == -ENODEV);
+	assert(!tb.prepares && !tb.refusals && !phy.prepared && !darts[0].active);
+	assert(pdev.dev.refs == 1 && !cio.native_sleep);
+	nhi.cio_t6050 = false;
+	clean();
+	cases++;
+	/*
+	 * A partner with no PCIe tunnel (a host-to-host cable): the router sleeps and wakes
+	 * with nothing behind it, and no PCIe callback runs.
+	 */
+	for (int cycle = 0; cycle < 2; cycle++) {
+		setup();
+		inject(4);
+		assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie && pdev.dev.refs == 1);
+		assert(!apple_nhi_cio_suspend(&nhi));
+		assert(nhi.cio_pd_suspended == 15 && phy.changed);
+		assert(!apple_nhi_cio_resume(&nhi));
+		assert(!pc.cio_prepared && !resets && !darts[1].active);
+		apple_nhi_cio_complete(&nhi);
+		clean();
+		cases++;
+	}
+	/* The same, refused after the prepare: complete gives back what prepare took. */
+	setup();
+	inject(4);
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
 	setup();
 	assert(!apple_nhi_cio_prepare(&nhi));
 	apple_nhi_cio_complete(&nhi);
@@ -793,8 +919,49 @@ int main(void)
 		assert(!pc.cio_prepared && !darts[0].active && !darts[1].active);
 		cases++;
 	}
-	for (int point = 30; point <= 35; point++) {
-		if (point == 32 || point == 33)
+	/*
+	 * A failed tb_cio_wake() after host power-on succeeded retires downstream
+	 * routers, notifies PCIe-C that its peer is lost, schedules link_lost, and
+	 * returns 0 so system resume finishes without panicking.
+	 */
+	setup();
+	nhi.dp_aux_armed = true;
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(34);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(tb.aborts == 1 && !tb.stopped && pc.cio_lost && link_lost_calls == 1 &&
+	       !nhi.dp_aux_armed && cio.wake_restart_owed &&
+	       !cio.wake_restart_refused && !cio.wake_restart_degraded);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	assert(!darts[1].off && pc.cio_changed && !(reg[PORT_LINKSTS / 4] & PORT_LINKSTS_UP));
+	assert(port.needs_stop && !port.started);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!pc.cio_prepared && !darts[0].active && !darts[1].active && !tb.prepared &&
+	       !tb.stopped && !dp_aux_rearmed);
+	cases++;
+	/* The same without a PCIe tunnel behind the router. */
+	setup();
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
+	inject(4);
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(34);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(tb.aborts == 1 && !tb.stopped && !pc.cio_lost && link_lost_calls == 1 &&
+	       cio.wake_restart_owed && !cio.wake_restart_refused &&
+	       !cio.wake_restart_degraded);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/* Host-side power-on failures (PHY, NHI DART, domain verify) still panic. */
+	for (int point = 30; point <= 40; point++) {
+		if (point != 30 && point != 31 && point != 35 && point != 40)
 			continue;
 		setup();
 		assert(!apple_nhi_cio_prepare(&nhi));
@@ -809,11 +976,131 @@ int main(void)
 		cases++;
 	}
 	/*
-	 * J714s's PCIe-C: a port DART that could not be saved refuses the sleep before anything
-	 * of the port is touched (its link, its interrupts, its functions' state).
+	 * A failed controller restart after PHY and all four domains are back
+	 * degrades cleanly instead of panicking: marks NHI going_away, skips
+	 * NHI DART restore, aborts the router transaction, marks PCIe-C lost,
+	 * sets rtk_off and wake_restart_owed, schedules link_lost, and finishes
+	 * PCIe-C, DART (accepting -EIO), and PHY at complete without panicking.
 	 */
 	setup();
-	j714s = true;
+	nhi.dp_aux_armed = true;
+	cio.wake_restart_refused = true;
+	cio.wake_restart_degraded = true;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	mbox_off_calls = 0;
+	inject(36);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && nhi.nhi.going_away && darts[0].off &&
+	       cio.rtk_off && rtk.off && !mbox_off_calls && log_state_calls == 1 &&
+	       tb.aborts == 1 && pc.cio_lost && link_lost_calls == 1 &&
+	       !nhi.dp_aux_armed && cio.wake_restart_owed &&
+	       !cio.wake_restart_refused && !cio.wake_restart_degraded &&
+	       !nhi.cio_cycled && !nhi.cio_pd_suspended);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!pc.cio_prepared && !darts[0].active && !darts[1].active &&
+	       darts[0].off && !tb.prepared && !nhi.cio_prepared &&
+	       !nhi.cio_restart_failed && phy_finish_calls == 1 && !dp_aux_rearmed);
+	cases++;
+	/* The same without a PCIe tunnel behind the router. */
+	setup();
+	inject(4);
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_pcie);
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(36);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && nhi.nhi.going_away && darts[0].off &&
+	       cio.rtk_off && !pc.cio_lost && link_lost_calls == 1 &&
+	       cio.wake_restart_owed);
+	apple_nhi_cio_complete(&nhi);
+	assert(!darts[0].active && !tb.prepared && !nhi.cio_restart_failed &&
+	       phy_finish_calls == 1);
+	cases++;
+	/* reset_control_deassert() failure skips apple_cio_log_state() (unclocked). */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	inject(37);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && !nhi.cio_cpu_started && !log_state_calls &&
+	       nhi.nhi.going_away && cio.rtk_off && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* LSTX release failure after cold restart quiesces mailbox and degrades. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	mbox_off_calls = 0;
+	inject(38);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && mbox_off_calls == 1 && rtk.off &&
+	       cio.rtk_off && nhi.nhi.going_away && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* M3_STAT timeout / CODE_VALID after cold restart logs, quiesces mailbox, degrades. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	rc[APPLE_CIO_M3_STAT / 4] = 0;
+	mbox_off_calls = 0;
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(nhi.cio_restart_failed && mbox_off_calls == 1 && log_state_calls == 1 &&
+	       rtk.off && cio.rtk_off && nhi.nhi.going_away && darts[0].off);
+	assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+	pc.resume_failed = true;
+	apple_nhi_cio_complete(&nhi);
+	assert(!nhi.cio_restart_failed && phy_finish_calls == 1);
+	cases++;
+	/* Unexpected DART error (-EINVAL) or PHY finish failure still panics. */
+	for (int point = 41; point <= 42; point++) {
+		setup();
+		assert(!apple_nhi_cio_prepare(&nhi));
+		assert(!apple_pcie_cio_suspend(&pc));
+		assert(!apple_nhi_cio_suspend(&nhi));
+		inject(36);
+		assert(!apple_nhi_cio_resume(&nhi));
+		assert(apple_pcie_cio_resume(&pc) == -ENOTCONN);
+		pc.resume_failed = true;
+		inject(point);
+		expect_panic = true;
+		if (!setjmp(fatal)) {
+			apple_nhi_cio_complete(&nhi);
+			assert(false);
+		}
+		assert(phy_finish_calls == 1);
+		cases++;
+	}
+	/* Suspend unwind still panics if controller restart fails. */
+	setup();
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc));
+	rc[APPLE_CIO_M3_STAT / 4] = 0;
+	inject(25);
+	expect_panic = true;
+	if (!setjmp(fatal)) {
+		apple_nhi_cio_suspend(&nhi);
+		assert(false);
+	}
+	cases++;
+	/*
+	 * T6050 PCIe-C where apple,t6050-sleep is described (including non-J714s boards such as
+	 * J716c, K114s, K116s): a port DART that could not be saved refuses the sleep before
+	 * anything of the port is touched (its link, its interrupts, its functions' state).
+	 */
+	setup();
+	t6050_sleep = true;
 	pc.hw = &t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	u32 before[ARRAY_SIZE(reg)];
@@ -825,6 +1112,64 @@ int main(void)
 	assert(!pc.cio_changed && !pc.cio_stopped && !pc.cio_port_reset && !darts[1].off);
 	apple_nhi_cio_complete(&nhi);
 	clean();
+	cases++;
+	/*
+	 * T6050 PCIe-C with apple,t6050-sleep (non-J714s): runs apple_pcie_cio_suspend_t6050()
+	 * and sends PME_Turn_Off through PORT_T6050_PCIEC_PME_TURN_OFF (+0x8c), leaving
+	 * PORT_PME_TURN_OFF (+0x88) untouched.
+	 */
+	setup();
+	t6050_sleep = true;
+	memset(rp_win, 0, sizeof(rp_win));
+	pc.cfg = &rp_cfg;
+	pc.hw = &t6050_pciec_hw;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 1 && pc.cio_stopped);
+	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == PORT_PME_TURN_OFF_BIT4);
+	assert(reg[PORT_PME_TURN_OFF / 4] == 0);
+	assert(darts[1].off && pc.cio_port_reset);
+	assert(!apple_pcie_cio_resume(&pc) && !darts[1].off);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/*
+	 * T6050 PCIe-C without apple,t6050-sleep: takes the generic drain-and-reset path and
+	 * does not touch PORT_T6050_PCIEC_PME_TURN_OFF or PORT_PME_TURN_OFF.
+	 */
+	setup();
+	pc.hw = &t6050_pciec_hw;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 0 && pc.cio_stopped);
+	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == 0);
+	assert(reg[PORT_PME_TURN_OFF / 4] == 0);
+	assert(!apple_pcie_cio_resume(&pc) && !darts[1].off);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/*
+	 * A suspend-to-idle keeps the link: nothing is prepared, not even the connection
+	 * manager's part, unless the NHI planned the CIO sleep for it (linux#5299). A planned
+	 * one then takes the whole CIO sleep, as a deep sleep does.
+	 */
+	setup();
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_prepared && !tb.prepares &&
+	       !phy.prepared && !darts[0].active && !cio.native_sleep);
+	clean();
+	nhi.cio_s2idle = true;
+	assert(!apple_nhi_cio_prepare(&nhi) && nhi.cio_prepared && pc.cio_prepared);
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	assert(nhi.cio_pd_suspended == 15 && phy.changed);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(!apple_pcie_cio_resume(&pc) && resets == 1);
+	apple_nhi_cio_complete(&nhi);
+	nhi.cio_s2idle = false;
+	clean();
+	/* Outside a system sleep the port refuses a transaction of its own */
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	assert(apple_pcie_tunnel_cio_prepare(&pdev.dev) == -EOPNOTSUPP && !pc.cio_prepared);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
 	cases++;
 	printf("PASS %u native CIO ownership cases\n", cases);
 }

@@ -16,6 +16,9 @@
 
 //#define DEBUG 2
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 #include <linux/atomic.h>
 #include <linux/crc16.h>
 #include <linux/delay.h>
@@ -28,6 +31,7 @@
 #include <linux/platform_device.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -60,6 +64,19 @@
 
 static const u8 spi_hid_apple_booted[4] = { 0xa0, 0x80, 0x00, 0x00 };
 static const u8 spi_hid_apple_status_ok[4] = { 0xac, 0x27, 0x68, 0xd5 };
+/*
+ * Controller status meaning "report not available": returned for a report the
+ * device does not have, and transiently for the first dimensions GET (0xd9)
+ * after the multitouch SET (0x52) while the trackpad completes its
+ * asynchronous mode switch (no 0x52 confirmation packet arrives).
+ */
+static const u8 spi_hid_apple_status_unavailable[4] = { 0x9c, 0x17, 0xe5, 0xf8 };
+
+static bool spihid_status_unavailable(const u8 *status)
+{
+	return !memcmp(status, spi_hid_apple_status_unavailable,
+		       sizeof(spi_hid_apple_status_unavailable));
+}
 
 /* Writers wait out SPIHID_PWR_BOOT and are refused while OFF. */
 #define SPIHID_PWR_OFF	0
@@ -105,6 +122,8 @@ struct spihid_apple {
 	wait_queue_head_t wait;
 	struct mutex tx_lock; //< protects against concurrent SPI writes
 	struct mutex get_report_lock; /* serializes synchronous GET_REPORTs */
+	/* GETs a retry recovered after a bad status; get_report_lock */
+	unsigned int get_report_recovered;
 	spinlock_t reply_lock; /* protects reply state shared with the IRQ thread */
 
 	struct spi_message rx_msg;
@@ -137,6 +156,7 @@ struct spihid_apple {
 	/* devm_kzalloc leaves this SPIHID_PWR_OFF. */
 	atomic_t power;
 
+	bool irq_enabled;
 	bool irq_wake_enabled;
 };
 
@@ -282,7 +302,7 @@ static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
 						 u32 iface);
 
 #define SPIHID_STATUS_MISMATCH_FMT \
-	"status message mismatch: %02x %02x %02x %02x (device %u request %02x report %02x id %u)\n"
+	"status message mismatch%s: %02x %02x %02x %02x (device %u request %02x report %02x id %u)\n"
 
 static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 				u8 unk1, u8 unk2, u16 resp_len, u8 *buf,
@@ -356,6 +376,8 @@ static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 		*bad_status = status_mismatch;
 	if (status_mismatch) {
 		u8 *b = spihid->status_buf;
+		const char *reason = spihid_status_unavailable(b) ?
+				     " (report not available)" : "";
 
 		/*
 		 * A GET is retried with a fresh ID; spihid_get_report() reports
@@ -363,11 +385,12 @@ static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 		 */
 		if (unk0 == 0x32)
 			dev_dbg(&spihid->spidev->dev,
-				SPIHID_STATUS_MISMATCH_FMT, b[0], b[1], b[2], b[3],
+				SPIHID_STATUS_MISMATCH_FMT, reason,
+				b[0], b[1], b[2], b[3],
 				target, unk0, unk1, hdr->id);
 		else
 			dev_warn_ratelimited(&spihid->spidev->dev,
-					     SPIHID_STATUS_MISMATCH_FMT,
+					     SPIHID_STATUS_MISMATCH_FMT, reason,
 					     b[0], b[1], b[2], b[3], target,
 					     unk0, unk1, hdr->id);
 	}
@@ -406,17 +429,24 @@ static void apple_ll_stop(struct hid_device *hdev)
 	/* no-op, devices will be desstroyed on driver destruction */
 }
 
+static u32 spihid_hid_desc_len(const struct spihid_interface *iface)
+{
+	/* Pairs with smp_store_release() in spihid_process_iface_hid_report_desc(). */
+	return smp_load_acquire(&iface->hid_desc_len);
+}
+
 static int apple_ll_open(struct hid_device *hdev)
 {
 	struct spihid_apple *spihid;
 	struct spihid_interface *idev = hdev->driver_data;
 
-	if (idev->hid_desc_len == 0) {
+	if (spihid_hid_desc_len(idev) == 0) {
 		spihid = spihid_get_data(idev);
 		dev_warn(&spihid->spidev->dev,
 			 "HID descriptor missing for dev %u", idev->id);
-	} else
-		idev->ready = true;
+	} else {
+		WRITE_ONCE(idev->ready, true);
+	}
 
 	return 0;
 }
@@ -424,14 +454,16 @@ static int apple_ll_open(struct hid_device *hdev)
 static void apple_ll_close(struct hid_device *hdev)
 {
 	struct spihid_interface *idev = hdev->driver_data;
-	idev->ready = false;
+
+	WRITE_ONCE(idev->ready, false);
 }
 
 static int apple_ll_parse(struct hid_device *hdev)
 {
 	struct spihid_interface *idev = hdev->driver_data;
 
-	return hid_parse_report(hdev, idev->hid_desc, idev->hid_desc_len);
+	return hid_parse_report(hdev, idev->hid_desc,
+				spihid_hid_desc_len(idev));
 }
 
 static int spihid_get_report(struct spihid_apple *spihid,
@@ -440,7 +472,7 @@ static int spihid_get_report(struct spihid_apple *spihid,
 {
 	unsigned long flags;
 	int attempt, ret;
-	unsigned int rejected = 0;
+	unsigned int rejected = 0, recovered = 0;
 	bool bad_status, timed_out;
 
 	ret = mutex_lock_interruptible(&spihid->get_report_lock);
@@ -471,11 +503,17 @@ static int spihid_get_report(struct spihid_apple *spihid,
 
 		/*
 		 * RX CRC validation can discard a reply even after a valid
-		 * write status. A valid GET can also receive a bad status,
-		 * including the first dimensions query after enabling MT.
-		 * Retry either with a fresh ID, sharing the attempt limit.
-		 * Keep SPI errors (even -EPROTO) and signals distinct from
-		 * status mismatches so they are never replayed.
+		 * write status. A valid GET can also receive a bad status:
+		 * after the multitouch SET (request 0x52), the controller
+		 * sends no confirmation packet and finishes switching modes
+		 * asynchronously. A dimensions GET (0xd9) that lands before
+		 * the switch completes gets spi_hid_apple_status_unavailable
+		 * (9c 17 e5 f8, "report not available"), the same status word
+		 * returned for a report the device does not have. Retry either
+		 * case with a fresh ID, sharing the bounded attempt limit, and
+		 * count the recoveries. Keep SPI errors (even -EPROTO) and
+		 * signals distinct from status mismatches so they are never
+		 * replayed.
 		 */
 		if (!timed_out && !bad_status)
 			break;
@@ -483,6 +521,8 @@ static int spihid_get_report(struct spihid_apple *spihid,
 			rejected++;
 	}
 
+	if (ret >= 0 && rejected)
+		recovered = ++spihid->get_report_recovered;
 	mutex_unlock(&spihid->get_report_lock);
 	if (ret < 0 && rejected)
 		dev_err(&spihid->spidev->dev,
@@ -493,8 +533,8 @@ static int spihid_get_report(struct spihid_apple *spihid,
 			"get report %02x failed: %d\n", reportnum, ret);
 	else if (rejected)
 		dev_info_ratelimited(&spihid->spidev->dev,
-				     "get report %02x recovered by retry (bad status: %u)\n",
-				     reportnum, rejected);
+				     "get report %02x recovered by retry (bad status: %u; %u GETs recovered since probe)\n",
+				     reportnum, rejected, recovered);
 	return ret;
 }
 
@@ -617,8 +657,12 @@ static bool spihid_process_input_report(struct spihid_apple *spihid, u32 device,
 	} else if (device < SPIHID_MAX_DEVICES) {
 		struct spihid_interface *iface =
 			spihid_get_iface(spihid, device);
-		if (iface && iface->hid && iface->ready) {
-			hid_input_report(iface->hid, HID_INPUT_REPORT, payload,
+		struct hid_device *hid;
+
+		/* Pairs with smp_store_release() in spihid_register_hid_device(). */
+		hid = iface ? smp_load_acquire(&iface->hid) : NULL;
+		if (hid && READ_ONCE(iface->ready)) {
+			hid_input_report(hid, HID_INPUT_REPORT, payload,
 					 len, 1);
 			return true;
 		}
@@ -698,7 +742,7 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 
 		if (soff < len && slen <= len - soff &&
 		    slen < sizeof(spihid->serial)) {
-			memcpy(spihid->vendor, payload + soff, slen);
+			memcpy(spihid->serial, payload + soff, slen);
 			spihid->serial[slen] = '\0';
 		}
 
@@ -767,28 +811,22 @@ static bool spihid_process_iface_info(struct spihid_apple *spihid, u32 num,
 	return true;
 }
 
-static int spihid_register_hid_device(struct spihid_apple *spihid,
-				      struct spihid_interface *idev, u8 device);
-
 static bool spihid_process_iface_hid_report_desc(struct spihid_apple *spihid,
 						 u32 num, u8 *payload,
 						 size_t len)
 {
 	struct spihid_interface *iface = spihid_get_iface(spihid, num);
 
-	if (!iface)
+	/* Only interfaces registered as HID devices have a descriptor buffer. */
+	if (!iface || !iface->hid_desc)
 		return false;
 
 	if (iface->hid_desc_len == 0) {
-		if (len > SPIHID_DESC_MAX)
+		if (!len || len > SPIHID_DESC_MAX)
 			return false;
 		memcpy(iface->hid_desc, payload, len);
-		iface->hid_desc_len = len;
-
-		/* do not register the mngt iface as HID device */
-		if (num > 0)
-			spihid_register_hid_device(spihid, iface, num);
-
+		/* Pairs with smp_load_acquire() in spihid_hid_desc_len(). */
+		smp_store_release(&iface->hid_desc_len, len);
 		wake_up_interruptible(&spihid->wait);
 	}
 	return true;
@@ -860,6 +898,9 @@ static void spihid_process_message(struct spihid_apple *spihid, u8 *data,
 	size_t payload_len;
 	u8 *payload;
 
+	if (length < sizeof(struct spihid_msg_hdr) + sizeof(__le16))
+		return;
+
 	if (!spihid_verify_msg(spihid, data, length))
 		return;
 
@@ -906,6 +947,14 @@ static void spihid_process_message(struct spihid_apple *spihid, u8 *data,
 #endif
 }
 
+static void spihid_reset_report(struct spihid_input_report *rep)
+{
+	rep->device = 0;
+	rep->flags = 0;
+	rep->offset = 0;
+	rep->length = 0;
+}
+
 static void spihid_assemble_message(struct spihid_apple *spihid,
 				    struct spihid_transfer_packet *pkt)
 {
@@ -917,45 +966,51 @@ static void spihid_assemble_message(struct spihid_apple *spihid,
 	remain = le16_to_cpu(pkt->remain);
 	offset = le16_to_cpu(pkt->offset);
 
-	if (offset + length + remain > U16_MAX) {
+	if (!length)
+		return;
+
+	/* The complete message has to fit the reassembly buffer. */
+	if (offset + length + remain > SPIHID_MAX_INPUT_REPORT_SIZE) {
+		dev_warn_ratelimited(dev,
+				     "dropping oversized report off:%zu len:%zu remain:%zu\n",
+				     offset, length, remain);
+		spihid_reset_report(rep);
 		return;
 	}
 
-	if (pkt->device != rep->device || pkt->flags != rep->flags ||
-	    offset != rep->offset) {
-		rep->device = 0;
-		rep->flags = 0;
-		rep->offset = 0;
-		rep->length = 0;
-	}
-
 	if (offset == 0) {
-		if (rep->offset != 0) {
+		if (rep->offset != 0)
 			dev_warn(dev, "incomplete report off:%u len:%u",
 				 rep->offset, rep->length);
-		}
 		memcpy(rep->buf, pkt->data, length);
 		rep->offset = length;
 		rep->length = length + remain;
 		rep->device = pkt->device;
 		rep->flags = pkt->flags;
-	} else if (offset == rep->offset) {
-		if (offset + length + remain != rep->length) {
-			dev_warn(dev, "incomplete report off:%u len:%u",
-				 rep->offset, rep->length);
-			return;
-		}
-		memcpy(rep->buf + offset, pkt->data, length);
-		rep->offset += length;
-
 		if (rep->offset == rep->length) {
 			spihid_process_message(spihid, rep->buf, rep->length,
 					       rep->device, rep->flags);
-			rep->device = 0;
-			rep->flags = 0;
-			rep->offset = 0;
-			rep->length = 0;
+			spihid_reset_report(rep);
 		}
+		return;
+	}
+
+	if (pkt->device != rep->device || pkt->flags != rep->flags ||
+	    offset != rep->offset || offset + length + remain != rep->length) {
+		if (rep->offset != 0)
+			dev_warn(dev, "incomplete report off:%u len:%u",
+				 rep->offset, rep->length);
+		spihid_reset_report(rep);
+		return;
+	}
+
+	memcpy(rep->buf + offset, pkt->data, length);
+	rep->offset += length;
+
+	if (rep->offset == rep->length) {
+		spihid_process_message(spihid, rep->buf, rep->length,
+				       rep->device, rep->flags);
+		spihid_reset_report(rep);
 	}
 }
 
@@ -977,20 +1032,8 @@ static void spihid_process_read(struct spihid_apple *spihid)
 	}
 
 	length = le16_to_cpu(pkt->length);
-
-	if (length < sizeof(struct spihid_msg_hdr) + 2) {
-		if (length == sizeof(spi_hid_apple_booted) &&
-		    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
-			if (!spihid->status_booted) {
-				spihid->status_booted = true;
-				wake_up_interruptible(&spihid->wait);
-			}
-		} else {
-			dev_info(dev, "R short packet: len:%zu\n", length);
-			print_hex_dump(KERN_INFO, "spihid pkt:",
-				       DUMP_PREFIX_OFFSET, 16, 1, pkt->data,
-				       length, false);
-		}
+	if (length > sizeof(pkt->data)) {
+		dev_warn_ratelimited(dev, "Invalid pkt len:%zu", length);
 		return;
 	}
 
@@ -1005,13 +1048,25 @@ static void spihid_process_read(struct spihid_apple *spihid)
 #endif
 #endif
 
-	if (length > sizeof(pkt->data)) {
-		dev_warn_ratelimited(dev, "Invalid pkt len:%zu", length);
-		return;
-	}
-
 	/* short message */
 	if (pkt->offset == 0 && pkt->remain == 0) {
+		if (length < sizeof(struct spihid_msg_hdr) + sizeof(__le16)) {
+			if (length == sizeof(spi_hid_apple_booted) &&
+			    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
+				spihid_reset_report(&spihid->report);
+				if (!spihid->status_booted) {
+					spihid->status_booted = true;
+					wake_up_interruptible(&spihid->wait);
+				}
+			} else {
+				dev_info(dev, "R short packet: len:%zu\n", length);
+				print_hex_dump(KERN_INFO, "spihid pkt:",
+					       DUMP_PREFIX_OFFSET, 16, 1, pkt->data,
+					       length, false);
+			}
+			return;
+		}
+
 		spihid_process_message(spihid, pkt->data, length, pkt->device,
 				       pkt->flags);
 	} else {
@@ -1068,11 +1123,33 @@ static void spihid_apple_setup_spi_msgs(struct spihid_apple *spihid)
 	spi_message_add_tail(&spihid->status_transfer, &spihid->tx_msg);
 }
 
-static int spihid_apple_setup_spi(struct spihid_apple *spihid)
+static int spihid_start_controller(struct spihid_apple *spihid, bool reset)
 {
-	spihid_apple_setup_spi_msgs(spihid);
+	struct spihid_apple_ops *ops = spihid->ops;
+	int err = 0;
 
-	return spihid->ops->power_on(spihid->ops);
+	if (reset)
+		err = ops->power_on(ops);
+	if (!err)
+		err = ops->enable_irq(ops);
+	if (err) {
+		/* Stop waiting writers and undo even a partial reset. */
+		spihid_set_power(spihid, SPIHID_PWR_OFF);
+		ops->power_off(ops);
+		return err;
+	}
+
+	spihid->irq_enabled = true;
+	return 0;
+}
+
+static void spihid_disable_irq(struct spihid_apple *spihid)
+{
+	/* A failed reset leaves the IRQ disabled across the next sleep. */
+	if (spihid->irq_enabled) {
+		spihid->ops->disable_irq(spihid->ops);
+		spihid->irq_enabled = false;
+	}
 }
 
 static int spihid_register_hid_device(struct spihid_apple *spihid,
@@ -1081,6 +1158,11 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 	int ret;
 	char *suffix;
 	struct hid_device *hid;
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(spihid_register_hid_device, spihid, iface,
+				   device);
+#endif
 
 	iface->id = device;
 
@@ -1125,7 +1207,8 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 		return ret;
 	}
 
-	iface->hid = hid;
+	/* Pairs with smp_load_acquire() in spihid_process_input_report(). */
+	smp_store_release(&iface->hid, hid);
 
 	return 0;
 }
@@ -1136,7 +1219,32 @@ static void spihid_destroy_hid_device(struct spihid_interface *iface)
 		hid_destroy_device(iface->hid);
 		iface->hid = NULL;
 	}
-	iface->ready = false;
+	WRITE_ONCE(iface->ready, false);
+}
+
+/*
+ * Quiesce the device before its state goes: refuse new transfers, wait out
+ * the threaded IRQ handler, which reads into rx_buf and feeds the HID
+ * devices, destroy those, then power the controller off. The IRQ is
+ * requested before this driver's device-managed state, so devres frees that
+ * state first; nothing may still run on it by then.
+ */
+static void spihid_apple_core_stop(struct spihid_apple *spihid)
+{
+	/*
+	 * hid_destroy_device() cancels led_work, which calls back into
+	 * spihid_apple_request(). Refuse that transfer. Power stays on
+	 * until power_off() below.
+	 */
+	spihid_set_power(spihid, SPIHID_PWR_OFF);
+
+	spihid_disable_irq(spihid);
+
+	spihid_destroy_hid_device(&spihid->aux);
+	spihid_destroy_hid_device(&spihid->tp);
+	spihid_destroy_hid_device(&spihid->kbd);
+
+	spihid->ops->power_off(spihid->ops);
 }
 
 int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops)
@@ -1193,12 +1301,10 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 	spin_lock_init(&spihid->reply_lock);
 
 	/* Init spi transfer buffers and power device on */
-	err = spihid_apple_setup_spi(spihid);
-	if (err < 0)
-		goto error;
-
-	/* enable HID irq */
-	spihid->ops->enable_irq(spihid->ops);
+	spihid_apple_setup_spi_msgs(spihid);
+	err = spihid_start_controller(spihid, true);
+	if (err)
+		return dev_err_probe(dev, err, "failed to start controller\n");
 
 	// wait for boot message
 	err = wait_event_interruptible_timeout(spihid->wait,
@@ -1208,7 +1314,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		err = -ENODEV;
 	if (err < 0) {
 		dev_err(dev, "waiting for device boot failed: %d", err);
-		goto error;
+		goto err_stop;
 	}
 
 	spihid_set_power(spihid, SPIHID_PWR_ON);
@@ -1225,69 +1331,93 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 
 	/* request device information */
 	dev_dbg(dev, "request device info");
-	spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
+	err = spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
+	if (err < 0)
+		goto err_stop;
 	err = wait_event_interruptible_timeout(spihid->wait, spihid->vendor_id,
 					       SPIHID_DEF_WAIT);
 	if (err == 0)
 		err = -ENODEV;
 	if (err < 0) {
 		dev_err(dev, "waiting for device info failed: %d", err);
-		goto error;
+		goto err_stop;
 	}
 
 	/* request interface information */
 	for (i = 0; i < spihid->num_devices; i++) {
 		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request interface info 0x%02x", i);
-		spihid_apple_request(spihid, 0xd0, 0x20, 0x02, i,
-				     SPIHID_DESC_MAX, NULL, 0, NULL);
-		err = wait_event_interruptible_timeout(
-			spihid->wait, iface->max_input_report_len,
-			SPIHID_DEF_WAIT);
+		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x02, i,
+					   SPIHID_DESC_MAX, NULL, 0, NULL);
+		if (err < 0)
+			goto err_stop;
+		err = wait_event_interruptible_timeout(spihid->wait,
+						       iface->max_input_report_len,
+						       SPIHID_DEF_WAIT);
+		if (err == 0)
+			err = -ETIMEDOUT;
+		if (err < 0) {
+			dev_err(dev,
+				"waiting for interface 0x%02x info failed: %d",
+				i, err);
+			goto err_stop;
+		}
 	}
 
 	/* request HID report descriptors */
 	for (i = 1; i < spihid->num_devices; i++) {
 		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request hid report desc 0x%02x", i);
-		spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
-				     SPIHID_DESC_MAX, NULL, 0, NULL);
-		wait_event_interruptible_timeout(
-			spihid->wait, iface->hid_desc_len, SPIHID_DEF_WAIT);
+		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
+					   SPIHID_DESC_MAX, NULL, 0, NULL);
+		if (err < 0)
+			goto err_stop;
+		err = wait_event_interruptible_timeout(spihid->wait,
+						       spihid_hid_desc_len(iface),
+						       SPIHID_DEF_WAIT);
+		if (err == 0)
+			err = -ETIMEDOUT;
+		if (err < 0) {
+			dev_err(dev,
+				"waiting for HID report desc 0x%02x failed: %d",
+				i, err);
+			goto err_stop;
+		}
 	}
 
+	/*
+	 * Register HID devices from probe context after descriptors arrive so
+	 * hid_add_device() (and synchronous GET_REPORT during HID driver open)
+	 * cannot block the IRQF_ONESHOT IRQ thread from receiving replies, and
+	 * iface->hid is published before probe returns.
+	 */
+	for (i = 1; i < spihid->num_devices; i++) {
+		struct spihid_interface *iface = spihid_get_iface(spihid, i);
+
+		if (!iface || !spihid_hid_desc_len(iface))
+			continue;
+		err = spihid_register_hid_device(spihid, iface, i);
+		if (err)
+			goto err_stop;
+	}
+
+	device_enable_async_suspend(dev);
 	return 0;
-error:
+err_stop:
+	spihid_apple_core_stop(spihid);
 	return err;
 }
 EXPORT_SYMBOL_GPL(spihid_apple_core_probe);
 
 void spihid_apple_core_remove(struct spi_device *spi)
 {
-	struct spihid_apple *spihid = spi_get_drvdata(spi);
-
-	/*
-	 * hid_destroy_device() cancels led_work, which calls back into
-	 * spihid_apple_request(). Refuse that transfer. Power stays on
-	 * until power_off() below.
-	 */
-	spihid_set_power(spihid, SPIHID_PWR_OFF);
-
-	/* destroy input devices */
-
-	spihid_destroy_hid_device(&spihid->aux);
-	spihid_destroy_hid_device(&spihid->tp);
-	spihid_destroy_hid_device(&spihid->kbd);
-
-	/* disable irq */
-	spihid->ops->disable_irq(spihid->ops);
-
-	/* power SPI device down */
-	spihid->ops->power_off(spihid->ops);
+	spihid_apple_core_stop(spi_get_drvdata(spi));
 }
 EXPORT_SYMBOL_GPL(spihid_apple_core_remove);
 
@@ -1298,7 +1428,7 @@ void spihid_apple_core_shutdown(struct spi_device *spi)
 	spihid_set_power(spihid, SPIHID_PWR_OFF);
 
 	/* disable irq */
-	spihid->ops->disable_irq(spihid->ops);
+	spihid_disable_irq(spihid);
 
 	/* power SPI device down */
 	spihid->ops->power_off(spihid->ops);
@@ -1306,22 +1436,40 @@ void spihid_apple_core_shutdown(struct spi_device *spi)
 EXPORT_SYMBOL_GPL(spihid_apple_core_shutdown);
 
 #ifdef CONFIG_PM_SLEEP
-static int spihid_apple_core_suspend(struct device *dev)
+static int spihid_apple_core_suspend_common(struct device *dev,
+					    pm_message_t message,
+					    bool allow_wake)
 {
 	int ret;
+	unsigned int i;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+	struct hid_device *hids[] = {
+		spihid->tp.hid,
+		spihid->kbd.hid,
+		spihid->aux.hid,
+	};
+	/*
+	 * A firmware sleep wakes through the SMC, and an armed interrupt would be
+	 * counted as a wakeup event after every wake. Hibernation transitions
+	 * (freeze/poweroff) must always power the controller off and leave
+	 * irq_wake_enabled clear so the saved image does not skip a full reset
+	 * or call disable_irq_wake() unbalanced on cold-boot restore.
+	 */
+	bool wake = allow_wake && device_may_wakeup(dev) &&
+		    !pm_suspend_via_firmware();
 
-	if (spihid->tp.hid) {
-		ret = hid_driver_suspend(spihid->tp.hid, PMSG_SUSPEND);
-		if (ret < 0)
-			return ret;
-	}
+	if (!spihid->irq_enabled)
+		return 0;
 
-	if (spihid->kbd.hid) {
-		ret = hid_driver_suspend(spihid->kbd.hid, PMSG_SUSPEND);
+	for (i = 0; i < ARRAY_SIZE(hids); i++) {
+		if (!hids[i])
+			continue;
+		ret = hid_driver_suspend(hids[i], message);
 		if (ret < 0) {
-			if (spihid->tp.hid)
-				hid_driver_resume(spihid->tp.hid);
+			while (i--) {
+				if (hids[i])
+					hid_driver_resume(hids[i]);
+			}
 			return ret;
 		}
 	}
@@ -1335,15 +1483,16 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid_flush_led_reports(spihid);
 
 	/* Save some power */
-	spihid->ops->disable_irq(spihid->ops);
+	spihid_disable_irq(spihid);
 
 	/*
-	 * A wakeup device stays powered: the controller asserts its
-	 * interrupt on a key press or a trackpad click, which wakes the
-	 * system. Its state is kept, so resume does not reboot it.
+	 * A wakeup device stays powered during suspend: the controller
+	 * asserts its interrupt on a key press or a trackpad click, which
+	 * wakes the system. Its state is kept, so resume does not reboot it.
 	 */
 	spihid->irq_wake_enabled = false;
-	if (device_may_wakeup(dev)) {
+	if (wake && spihid->ops->enable_irq_wake &&
+	    spihid->ops->disable_irq_wake) {
 		ret = spihid->ops->enable_irq_wake(spihid->ops);
 		if (!ret) {
 			spihid->irq_wake_enabled = true;
@@ -1352,10 +1501,26 @@ static int spihid_apple_core_suspend(struct device *dev)
 		dev_warn(dev, "Failed to enable irq wake: %d\n", ret);
 	}
 
+	spihid_reset_report(&spihid->report);
 	spihid_set_power(spihid, SPIHID_PWR_OFF);
 	spihid->ops->power_off(spihid->ops);
 
 	return 0;
+}
+
+static int spihid_apple_core_suspend(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_SUSPEND, true);
+}
+
+static int spihid_apple_core_freeze(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_FREEZE, false);
+}
+
+static int spihid_apple_core_poweroff(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_HIBERNATE, false);
 }
 
 static int spihid_wake_controller(struct spihid_apple *spihid)
@@ -1370,8 +1535,9 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 	spihid_set_power(spihid, SPIHID_PWR_BOOT);
 	spihid->status_booted = false;
 
-	spihid->ops->power_on(spihid->ops);
-	spihid->ops->enable_irq(spihid->ops);
+	err = spihid_start_controller(spihid, true);
+	if (err)
+		return err;
 
 	err = wait_event_interruptible_timeout(spihid->wait,
 					       spihid->status_booted,
@@ -1389,9 +1555,14 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 
 static int spihid_apple_core_resume(struct device *dev)
 {
-	int ret_tp = 0, ret_kbd = 0;
-	int err = 0;
+	int ret = 0, err = 0;
+	unsigned int i;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+	struct hid_device *hids[] = {
+		spihid->tp.hid,
+		spihid->kbd.hid,
+		spihid->aux.hid,
+	};
 
 	if (spihid->irq_wake_enabled) {
 		err = spihid->ops->disable_irq_wake(spihid->ops);
@@ -1399,30 +1570,40 @@ static int spihid_apple_core_resume(struct device *dev)
 			dev_warn(dev, "Failed to disable irq wake: %d\n", err);
 		spihid->irq_wake_enabled = false;
 		/* Still powered and booted: just take interrupts again. */
-		spihid->ops->enable_irq(spihid->ops);
-		err = 0;
+		err = spihid_start_controller(spihid, false);
 	} else {
 		err = spihid_wake_controller(spihid);
 	}
-	if (err)
+	if (err) {
 		dev_warn(dev, "SPI HID controller resume incomplete: %d\n",
 			 err);
+		if (!spihid->irq_enabled)
+			return err;
+	}
 
-	if (spihid->tp.hid)
-		ret_tp = hid_driver_reset_resume(spihid->tp.hid);
-	if (spihid->kbd.hid)
-		ret_kbd = hid_driver_reset_resume(spihid->kbd.hid);
+	for (i = 0; i < ARRAY_SIZE(hids); i++) {
+		int hret;
 
-	if (ret_tp < 0)
-		return ret_tp;
+		if (!hids[i])
+			continue;
+		hret = hid_driver_reset_resume(hids[i]);
+		if (hret < 0 && !ret)
+			ret = hret;
+	}
 
-	return ret_kbd;
+	return ret;
 }
 #endif
 
 const struct dev_pm_ops spihid_apple_core_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(spihid_apple_core_suspend,
-				spihid_apple_core_resume)
+#ifdef CONFIG_PM_SLEEP
+	.suspend = spihid_apple_core_suspend,
+	.resume = spihid_apple_core_resume,
+	.freeze = spihid_apple_core_freeze,
+	.thaw = spihid_apple_core_resume,
+	.poweroff = spihid_apple_core_poweroff,
+	.restore = spihid_apple_core_resume,
+#endif
 };
 EXPORT_SYMBOL_GPL(spihid_apple_core_pm);
 
@@ -1430,6 +1611,6 @@ MODULE_DESCRIPTION("Apple SPI HID transport driver");
 MODULE_AUTHOR("Janne Grunau <j@jannau.net>");
 MODULE_LICENSE("GPL");
 
-#if IS_ENABLED(CONFIG_SPI_HID_APPLE_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_SPI_HID_APPLE_KUNIT_TEST) && !defined(MODULE)
 #include "spi-hid-apple-test.c"
 #endif

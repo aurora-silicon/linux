@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * USB-C DisplayPort on the J614c's and J616c's three USB-C ports (typec0-2):
- * dcpext1, the ATC0-2 display crossbars and atcphy0-2 in DP alt mode, driven
- * by hpm0-2, as dcpext1 on the M4 Pro (t6040-j616s-extdisp-usbc.dtsi).
+ * USB-C DisplayPort on three USB-C ports (typec0-2) of the J614c, J616c and
+ * J575c: dcpext1, the ATC0-2 display crossbars and atcphy0-2 in DP alt mode,
+ * driven by hpm0-2, as dcpext1 on the M4 Pro (t6040-j616s-extdisp-usbc.dtsi).
+ * The J614c and J616c have just these ports; the J575c adds its fourth
+ * (t6041-j575c-usbc.dtsi).
  *
  * dcpext1, its DARTs, mailbox, crossbars and Type-C routes are disabled, as
  * for HDMI: the display gate enables them once the boot loader has filled
@@ -20,21 +22,21 @@
 		 * The loader replaces this placeholder with the internal DCP's
 		 * TEXT, which the external processors share, as on the M4 Pro.
 		 */
-		dcpext1_text: dcpext1-text {
+		dcpext1_text: dcpext1-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_data: dcpext1-data {
+		dcpext1_data: dcpext1-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_heap: dcpext1-heap {
+		dcpext1_heap: dcpext1-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;

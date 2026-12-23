@@ -33,6 +33,18 @@ config RESET_APPLE_CIO
 	  before the USB4/Thunderbolt host routers inside them can be brought
 	  up by the thunderbolt driver.
 
+config RESET_APPLE_CIO_KUNIT_TEST
+	bool "KUnit tests for the Apple CIO reset driver" if !KUNIT_ALL_TESTS
+	depends on RESET_APPLE_CIO=y && KUNIT=y && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Run the deassert sequence of every CIO register layout against a
+	  modelled request/busy register, including busy waits, timeouts and
+	  write errors. Also probe a pmgr-child controller from a test device
+	  tree fragment and check that the reset core refuses reset ids past
+	  the number of ports. No hardware is accessed; only useful for kernel
+	  developers.
+
 config RESET_ASPEED
 	tristate "ASPEED Reset Driver"
 	depends on ARCH_ASPEED || COMPILE_TEST
@@ -83,6 +95,16 @@ config RESET_BRCMSTB_RESCAL
 	help
 	  This enables the RESCAL reset controller for SATA, PCIe0, or PCIe1 on
 	  BCM7216 or the BCM2712.
+
+config RESET_DR1V90
+	tristate "Anlogic DR1V90 reset controller"
+	depends on ARCH_ANLOGIC || COMPILE_TEST
+	depends on ANLOGIC_DR1V90_CRU
+	select AUXILIARY_BUS
+	default ARCH_ANLOGIC
+	help
+	  This enables the reset controller driver for Anlogic DR1V90 SoCs
+	  provided by the CRU unit.
 
 config RESET_EIC7700
 	bool "Reset controller driver for ESWIN SoCs"

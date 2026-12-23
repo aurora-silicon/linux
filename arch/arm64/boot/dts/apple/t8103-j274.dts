@@ -19,7 +19,7 @@
 
 	aliases {
 		ethernet0 = &ethernet0;
-		sio = &sio;
+		sep = &sep;
 	};
 };
 
@@ -32,8 +32,19 @@
 	status = "okay";
 };
 
-&dpaudio0 {
-	status = "okay";
+/* The Mac mini has the AOP but no internal microphones, light sensor or lid. */
+&aop {
+	audio {
+		status = "disabled";
+	};
+
+	als {
+		status = "disabled";
+	};
+
+	las {
+		status = "disabled";
+	};
 };
 
 &bluetooth0 {
@@ -116,8 +127,11 @@
 	sound {
 		compatible = "apple,j274-macaudio", "apple,macaudio";
 		model = "Mac mini J274";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -129,6 +143,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -144,6 +159,26 @@
 
 &gpu {
 	apple,perf-base-pstate = <3>;
+};
+
+/*
+ * The sep alias lets the loader reserve the SEP firmware; apple_sep enables
+ * the SEP and its DART. Mac mini has no Touch ID sensor (no spi2/mesa).
+ */
+&sep {
+	apple,no-biometric-sensor;
+	status = "okay";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 11 12 13 15 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "wifibt", "enet", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
 #include "hwmon-mini.dtsi"

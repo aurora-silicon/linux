@@ -21,12 +21,12 @@ static struct device *pmp_device = &owner;
 static const void *pmp_data = &owner;
 /* Set only while the PMP is stopped for a system sleep, which this test never does. */
 static bool pmp_asleep;
+static bool pmp_restore_failed;
 static bool t6030, requested;
 static int ready, check, power_result[2], report_result[3], powers, reports;
 static char calls[16];
 static unsigned int used;
 static void called(char c) { assert(used < sizeof(calls) - 1); calls[used++] = c; }
-static bool of_machine_is_compatible(const char *s) { (void)s; return t6030; }
 static bool of_device_is_compatible(void *p, const char *s)
 {
 	(void)p; (void)s; return t6030;
@@ -53,6 +53,7 @@ static int apple_pmp_report_set_t6030_gfx(struct device *d, bool enabled)
 static void reset(void)
 {
 	pmp_data = &owner; t6030 = true; requested = false; ready = check = 0; powers = reports = used = 0;
+	pmp_restore_failed = false;
 	memset(calls, 0, sizeof(calls));
 	memset(power_result, 0, sizeof(power_result));
 	memset(report_result, 0, sizeof(report_result));
@@ -96,5 +97,8 @@ int main(void)
 	reset(); report_result[0] = -ETIMEDOUT; report_result[1] = -EIO;
 	result(-ETIMEDOUT, "WVrR", false);
 	reset(); power_result[0] = -EIO; result(-EIO, "WVrpR", false);
+	reset(); pmp_restore_failed = true;
+	result(-EIO, "", true);
+	assert(apple_pmp_t6030_gpu_ready() == -EIO && !used);
 	puts("production PMP vote: scope, sequencing, reply errors and rollback: PASS");
 }

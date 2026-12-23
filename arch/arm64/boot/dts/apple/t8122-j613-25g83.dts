@@ -2,7 +2,10 @@
 /* J613 with the exact 25G83 firmware profile. */
 #include "t8122-j613.dts"
 #include "t8122-j613-dcp-25g83.dtsi"
-#include "t8122-j613-qspi.dtsi"
+
+&dcp {
+	apple,display-mux-arbitration;
+};
 
 /*
  * Bind the MTP by its SoC compatible only: U-Boot's generic helper starts
@@ -16,3 +19,5 @@
 &mtp_mt {
 	apple,power-method = <2>;
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

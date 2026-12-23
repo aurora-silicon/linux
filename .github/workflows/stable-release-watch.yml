@@ -1,0 +1,65 @@
+name: Upstream point releases
+
+# Opens an issue when upstream has a point release (7.4.N) that main does not
+# have, with the files that conflict in a trial merge. RELEASES.md wants these
+# merged weekly; nobody noticed that 7.3.1 to 7.3.10 were missing. The report
+# changes no branch. Pull requests only run the script's own test.
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci/stable-release-watch*'
+      - '.github/workflows/stable-release-watch.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release-watch-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - run: python3 -I scripts/ci/stable-release-watch-test.py
+
+  report:
+    if: github.event_name != 'pull_request' && github.repository == 'aurora-silicon/linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - id: watch
+        run: python3 -I scripts/ci/stable-release-watch.py --branch main >> "$GITHUB_OUTPUT"
+      - name: Open the issue once per release
+        if: steps.watch.outputs.title != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: ${{ steps.watch.outputs.title }}
+        run: |
+          n=$(gh issue list --state all --limit 100 --search "in:title \"$TITLE\"" --json number,title \
+              --jq '.[] | select(.title == env.TITLE) | .number' | head -1)
+          if [ -n "$n" ]; then
+            echo "Already reported: #$n"
+          else
+            gh issue create --title "$TITLE" --body-file body.md
+          fi

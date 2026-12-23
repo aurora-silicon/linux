@@ -45,9 +45,13 @@ pub(crate) const PROBE: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428_M5),
+    feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -86,6 +90,7 @@ const BASE: Config = Config {
     // TEST: the sleep's commit stops the firmware and a real wake restarts it warm, as on
     // T8140. Not yet run through a real sleep on the J813.
     sleep_restart: true,
+    hib_keep_clients: false,
     ..PROBE
 };
 
@@ -109,6 +114,48 @@ const BUILDS: [crate::g17::fw::variant::Build; 2] = [
         ..BUILD_26B123
     },
 ];
+
+/// The 13-state T8142 GPU profile (active-cooled / higher current limit), on either build.
+pub(crate) const CONFIG_13_STATES: Config = Config {
+    m5: Some(&crate::g17::fw::m5::initdata::J704),
+    firmware: crate::g17::fw::variant::Firmware::Identified(&BUILDS_13_STATES),
+    ..BASE
+};
+
+/// The 13-state T8142 GPU profile on the 27.2 firmware.
+pub(crate) const CONFIG_13_STATES_26B123: Config = Config {
+    m5: Some(&crate::g17::fw::m5::initdata::J704_26B123),
+    firmware: crate::g17::fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    ..BASE
+};
+
+const BUILDS_13_STATES: [crate::g17::fw::variant::Build; 2] = [
+    BUILD_26A428,
+    crate::g17::fw::variant::Build {
+        config: Some(&CONFIG_13_STATES_26B123),
+        ..BUILD_26B123
+    },
+];
+
+/// Match a T8142 GPU configuration by its `operating-points-v2` table size (idle plus active
+/// performance states). Unsupported tables return `None` so probe fails closed.
+pub(crate) fn config_for_opp_count(opp_count: usize) -> Option<&'static Config> {
+    [&CONFIG, &CONFIG_13_STATES].into_iter().find(|cfg| {
+        cfg.m5
+            .is_some_and(|board| board.perf_state_count as usize + 1 == opp_count)
+    })
+}
+
+/// Select the T8142 GPU configuration from the GPU node's `operating-points-v2` table
+/// (13 entries for the 12-state fanless profile, 14 for the 13-state higher-current profile).
+pub(crate) fn config(dev: &kernel::device::Device) -> Option<&'static Config> {
+    let opp_count = dev
+        .of_node()?
+        .parse_phandle(kernel::c_str!("operating-points-v2"), 0)?
+        .children()
+        .count();
+    config_for_opp_count(opp_count)
+}
 
 const BUILD_26A428: crate::g17::fw::variant::Build = crate::g17::fw::variant::Build {
     os_version: [27, 0, 0],
@@ -160,3 +207,21 @@ const _: () = assert!(
     CONFIG.core_layout.operand_state.bank_bytes()
         == crate::g17::fw::m5::initdata::J813.gpu_cores * 0x1800
 );
+
+#[kernel::macros::kunit_tests(asahi_hw_t8142)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opp_count_selects_t8142_profile_and_fails_closed() {
+        let cfg12 = config_for_opp_count(13).expect("13 OPP entries match 12-state profile");
+        assert!(core::ptr::eq(cfg12, &CONFIG));
+
+        let cfg13 = config_for_opp_count(14).expect("14 OPP entries match 13-state profile");
+        assert!(core::ptr::eq(cfg13, &CONFIG_13_STATES));
+
+        for unsupported in [0, 1, 12, 15, 16] {
+            assert!(config_for_opp_count(unsupported).is_none());
+        }
+    }
+}

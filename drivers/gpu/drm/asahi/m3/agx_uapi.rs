@@ -69,6 +69,7 @@ pub(crate) enum UapiTranslateError {
     ProgramOffset,
     ZlsFields,
     StencilClearBits,
+    EmptyStreamTimestamps,
 }
 
 impl UapiTranslateError {
@@ -105,6 +106,7 @@ impl UapiTranslateError {
             Self::ProgramOffset => "program-offset",
             Self::ZlsFields => "zls-fields",
             Self::StencilClearBits => "stencil-clear-bits",
+            Self::EmptyStreamTimestamps => "empty-stream-timestamps",
 
 
         }
@@ -574,7 +576,7 @@ impl QueueUscWindow {
     }
 }
 
-fn validate_sampler<A: GpuAddressSpace>(
+pub(crate) fn validate_sampler<A: GpuAddressSpace>(
     address_space: &A,
     heap: u64,
     count: u32,
@@ -597,6 +599,31 @@ fn validate_sampler<A: GpuAddressSpace>(
         )?;
     }
     Ok(())
+}
+
+/// Validates a helper program descriptor for a queue whose commands encode helpers: either no
+/// helper (all fields zero), or a tagged program offset that names a readable program in the
+/// queue's USC window and an 8-byte-aligned argument block that the submitting VM maps
+/// read-write. The configuration word is only accepted together with a program.
+pub(crate) fn validate_helper<A: GpuAddressSpace>(
+    queue: QueueUscWindow,
+    address_space: &A,
+    helper: UapiHelperProgram,
+) -> Result<(), UapiTranslateError> {
+    if helper
+        == (UapiHelperProgram {
+            binary: 0,
+            config: 0,
+            data: 0,
+        })
+    {
+        return Ok(());
+    }
+    queue.full_program(address_space, helper.binary)?;
+    if helper.data & 7 != 0 {
+        return Err(UapiTranslateError::AddressAlignment);
+    }
+    require_range(address_space, helper.data, 8, GpuAccess::ReadWrite)
 }
 
 pub(crate) fn validate_attachments<A: GpuAddressSpace>(
@@ -676,6 +703,12 @@ pub(crate) struct TranslatedComputeCommand {
     pub(crate) timestamps: UapiTimestamps,
 }
 
+impl TranslatedComputeCommand {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.control_stream_base == self.control_stream_end
+    }
+}
+
 pub(crate) fn translate_compute_command<A: GpuAddressSpace>(
     command: UapiComputeCommand,
     attachments: UapiAttachmentList,
@@ -688,16 +721,24 @@ pub(crate) fn translate_compute_command<A: GpuAddressSpace>(
     }
     if command.control_stream_base & 3 != 0
         || command.control_stream_end & 3 != 0
-        || command.control_stream_end <= command.control_stream_base
+        || command.control_stream_end < command.control_stream_base
     {
         return Err(UapiTranslateError::AddressAlignment);
     }
-    require_range(
-        address_space,
-        command.control_stream_base,
-        command.control_stream_end - command.control_stream_base,
-        GpuAccess::Read,
-    )?;
+    let empty = command.control_stream_end == command.control_stream_base;
+    if empty
+        && (command.timestamps.start.handle != 0 || command.timestamps.end.handle != 0)
+    {
+        return Err(UapiTranslateError::EmptyStreamTimestamps);
+    }
+    if !empty {
+        require_range(
+            address_space,
+            command.control_stream_base,
+            command.control_stream_end - command.control_stream_base,
+            GpuAccess::Read,
+        )?;
+    }
     validate_sampler(address_space, command.sampler_heap, command.sampler_count)?;
     if command.helper
         != (UapiHelperProgram {
@@ -712,7 +753,11 @@ pub(crate) fn translate_compute_command<A: GpuAddressSpace>(
         usc_exec_base: queue.base,
         control_stream_base: command.control_stream_base,
         control_stream_end: command.control_stream_end,
-        control_stream_terminator: command.control_stream_end - 4,
+        control_stream_terminator: if empty {
+            0
+        } else {
+            command.control_stream_end - 4
+        },
         sampler_heap: command.sampler_heap,
         sampler_count: command.sampler_count,
         attachments,

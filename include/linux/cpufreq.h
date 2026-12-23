@@ -147,8 +147,11 @@ struct cpufreq_policy {
 	/* Per policy boost supported flag. */
 	bool			boost_supported;
 
-	/* Pending policy->min/max update for the driver */
-	bool			update_limits;
+	/* Force passing target frequency to the driver. */
+	bool			force_target;
+
+	/* The policy has been suspended. */
+	bool			suspended;
 
 	 /* Cached frequency lookup from cpufreq_driver_resolve_freq. */
 	unsigned int cached_target_freq;
@@ -485,6 +488,14 @@ struct cpufreq_driver {
  * set.
  */
 #define CPUFREQ_NO_AUTO_DYNAMIC_SWITCHING	BIT(6)
+
+/*
+ * Set by drivers whose ->fast_switch() publishes policy->cur, records cpufreq
+ * stats, and updates frequency-invariance scale under internal synchronization
+ * because asynchronous limit or verification paths may concurrently update
+ * hardware and policy->cur.
+ */
+#define CPUFREQ_DRIVER_UPDATES_CUR		BIT(7)
 
 int cpufreq_register_driver(struct cpufreq_driver *driver_data);
 void cpufreq_unregister_driver(struct cpufreq_driver *driver_data);

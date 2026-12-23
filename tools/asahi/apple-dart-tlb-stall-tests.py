@@ -34,8 +34,9 @@ DEFINES = ('DART_T8110_TLB_CMD', 'DART_T8110_TLB_CMD_BUSY', 'DART_T8110_TLB_CMD_
            'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL',
            'DART_T8110_TLB_CMD_STREAM', 'DART_T8110_CTC_FLUSH')
 OPTIONAL_DEFINES = {'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
-CASES = ('fast', 'stall-after', 'stall-before', 'stuck', 'not-handoff', 'not-scanout',
-         'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'two-streams')
+CASES = ('fast', 'stall-after', 'stall-before', 'stuck', 'no-handoff', 'not-scanout',
+         'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'pmp-gated',
+         'two-streams')
 J700 = 'arch/arm64/boot/dts/apple/t8140-j700.dts'
 # What the J700 display subsystem scans out through: disp0 and dispext0.
 SCANOUT = {'/soc/iommu@412300000', '/soc/iommu@416300000'}
@@ -70,7 +71,7 @@ struct apple_dart {
 	int num_streams;
 	unsigned int version;
 	unsigned long pgsize;
-	bool commands_gated, fw_handoff, display_scanout, ctc_flush;
+	bool commands_gated, pmp_wake_gated, fw_handoff, display_scanout, ctc_flush;
 	struct { unsigned int count; } sleep_restore;
 	unsigned long tlb_commands;
 	void *dev;
@@ -302,6 +303,13 @@ static void other_gates(void)
 	dart.lock = 0;
 }
 
+static void pmp_wake_fails(void)
+{
+	dart.lock = 1;
+	dart.pmp_wake_gated = true;
+	dart.lock = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *c = argc > 1 ? argv[1] : "";
@@ -342,18 +350,22 @@ int main(int argc, char **argv)
 		assert(now >= DART_T8110_FLUSH_STALL_TIMEOUT);
 		assert(now <= DART_T8110_FLUSH_STALL_TIMEOUT + 2 * DART_T8110_FLUSH_BUSY_TIMEOUT + 100);
 		assert(!dart.lock);
-	} else if (!strcmp(c, "not-handoff")) {
-		/* Other DARTs keep failing after the short wait, lock held throughout. */
+	} else if (!strcmp(c, "no-handoff")) {
+		/*
+		 * The J815 display: locked by the loader without the root handoff,
+		 * the same 40 ms stall is waited out too.
+		 */
 		reset(false);
 		durations[0] = 40000;
 		ndurations = 1;
-		assert(range() == -ETIMEDOUT);
-		assert(commands == 1 && errors_logged == 1 && lock_drops == 1);
-		assert(now <= DART_T8110_FLUSH_BUSY_TIMEOUT + 10);
+		assert(!range());
+		assert(commands == 1 && !errors_logged && infos_logged == 1);
+		assert(info_us >= 38000 && info_us <= 41000);
+		check_range_command(0, 0);
 	} else if (!strcmp(c, "not-scanout")) {
 		/*
-		 * A handed-off DART no display subsystem scans out through, such as
-		 * the DCP's own: the same stall fails after the short wait, lock held.
+		 * A DART no display subsystem scans out through, such as the DCP's
+		 * own: the same stall fails after the short wait, lock held.
 		 */
 		dart.display_scanout = false;
 		durations[0] = 40000;
@@ -372,18 +384,29 @@ int main(int argc, char **argv)
 			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
 				continue;
 			darts++;
-			if (apple_dart_display_scanout(&dt_nodes[i]))
+			if (apple_dart_display_scanout(&dt_nodes[i], true))
 				printf("scanout %s\n", dt_nodes[i].path);
+			/* The same DARTs, whether or not availability is asked for. */
+			assert(apple_dart_display_scanout(&dt_nodes[i], false) ==
+			       apple_dart_display_scanout(&dt_nodes[i], true));
 			assert(!dt_refs);
 		}
 		printf("darts %d\n", darts);
-		/* A display subsystem that is disabled scans out through none. */
+		/*
+		 * A display subsystem that is disabled scans out through none
+		 * when only an available one counts. A probing DART still finds
+		 * the one a display gate holds back: the same DARTs as above.
+		 */
 		for (int i = 0; i < dt_count; i++)
 			if (dt_compatible(&dt_nodes[i], "apple,display-subsystem"))
 				dt_nodes[i].available = false;
-		for (int i = 0; i < dt_count; i++)
-			assert(!dt_compatible(&dt_nodes[i], "apple,t8110-dart") ||
-			       !apple_dart_display_scanout(&dt_nodes[i]));
+		for (int i = 0; i < dt_count; i++) {
+			if (!dt_compatible(&dt_nodes[i], "apple,t8110-dart"))
+				continue;
+			assert(!apple_dart_display_scanout(&dt_nodes[i], true));
+			if (apple_dart_display_scanout(&dt_nodes[i], false))
+				printf("held-back %s\n", dt_nodes[i].path);
+		}
 		assert(!dt_refs);
 #else
 		fprintf(stderr, "no apple_dart_display_scanout()\n");
@@ -425,14 +448,18 @@ int main(int argc, char **argv)
 		assert(ret == 0 && !errors_logged);
 		assert(commands == 2);
 		assert(now < 31000);
-	} else if (!strcmp(c, "gated")) {
+	} else if (!strcmp(c, "gated") || !strcmp(c, "pmp-gated")) {
 		/* Gated while waiting to write: nothing is written. */
 		busy_until = 30000;
 		other_at = 10000;
-		other = other_gates;
+		other = !strcmp(c, "gated") ? other_gates : pmp_wake_fails;
 		ret = range();
 		assert(ret == -EHOSTDOWN && commands == 0 && !errors_logged);
 		assert(!dart.lock);
+		/* Already gated: nothing is written either. */
+		busy_until = 0;
+		other = NULL;
+		assert(range() == -EHOSTDOWN && commands == 0 && !dart.lock);
 	} else if (!strcmp(c, "two-streams")) {
 		/* Each stream of the map, in order, each after the last finished. */
 		stream.sidmap[0] = BIT(0) | BIT(16);
@@ -527,12 +554,12 @@ class Tree:
         return result
 
 
-def build_j700(dtc, tmp):
-    """Preprocess and compile the J700 tree, as scripts/Makefile.dtbs does."""
+def build_tree(dtc, tmp, source):
+    """Preprocess and compile an Apple tree, as scripts/Makefile.dtbs does."""
     text = subprocess.check_output(['cpp', '-nostdinc', '-undef', '-D__DTS__',
                                     '-I', str(ROOT / 'scripts/dtc/include-prefixes'),
-                                    '-x', 'assembler-with-cpp', str(ROOT / J700)])
-    dtb = Path(tmp) / 't8140-j700.dtb'
+                                    '-x', 'assembler-with-cpp', str(source)])
+    dtb = Path(tmp) / source.with_suffix('.dtb').name
     subprocess.run([dtc, '-q', '-I', 'dts', '-O', 'dtb', '-o', str(dtb)], input=text, check=True)
     return Tree(dtb.read_bytes())
 
@@ -564,6 +591,9 @@ def check_scanout(tree, output):
     darts = int(re.search(r'^darts (\d+)$', output, re.M).group(1))
     assert darts >= 20, f'only {darts} DART nodes in {J700}'
     assert picked == SCANOUT, f'scan-out DARTs {sorted(picked)}, expected {sorted(SCANOUT)}'
+    held = set(re.findall(r'^held-back (\S+)$', output, re.M))
+    assert held == SCANOUT, (f'scan-out DARTs of a held-back display subsystem {sorted(held)}, '
+                             f'expected {sorted(SCANOUT)}')
     nodes = range(len(tree.paths))
     dcps = {tree.paths[p] for n in nodes if 'apple,dcp' in tree.compatible(n)
             for p, _ in tree.iommus(n)}
@@ -574,6 +604,20 @@ def check_scanout(tree, output):
     radio = tree.paths[tree.phandle(tree.words(host, 'iommu-map')[1])]
     assert len(dcps) == 2 and radio == '/soc/iommu@390000000', (dcps, radio)
     assert not picked & (dcps | {radio})
+
+    # D201 maps each DCP allocation at the same IOVA on the display DART.
+    for dcp in (n for n in nodes if 'apple,dcp' in tree.compatible(n)):
+        child = tree.paths[dcp] + '/piodma'
+        assert child in tree.paths, child
+        piodma = tree.paths.index(child)
+        (src, src_sid), = tree.iommus(dcp)
+        (dst, dst_sid), = tree.iommus(piodma)
+        assert src_sid == (23,) and dst_sid == (16,)
+        assert tree.paths[dst] in picked
+        window = tree.words(src, 'apple,dma-range')
+        assert window == (0x100, 0, 0x10, 0), tree.paths[src]
+        assert tree.words(dst, 'apple,dma-range') == window, tree.paths[dst]
+
     print(f'scanout-dt: {darts} DARTs; scan-out {", ".join(sorted(picked))}; '
           f'not the DCP firmware DARTs {", ".join(sorted(dcps))} or the Wi-Fi DART {radio}')
 
@@ -583,8 +627,8 @@ def main():
     parser.add_argument('--source', type=Path, help='an apple-dart.c to test (default: this tree)')
     parser.add_argument('--ref', help='test drivers/iommu/apple-dart.c of this revision instead')
     parser.add_argument('--case', action='append')
-    parser.add_argument('--mutation', choices=('every-handoff',),
-                        help='every-handoff: wait on every handed-off DART, not just the scan-out ones')
+    parser.add_argument('--mutation', choices=('every-dart',),
+                        help='every-dart: wait on every locked DART, not just the scan-out ones')
     parser.add_argument('--dtc', help="this kernel's built scripts/dtc/dtc: also check the J700 tree")
     args = parser.parse_args()
     if args.ref:
@@ -592,11 +636,11 @@ def main():
                                         args.ref + ':drivers/iommu/apple-dart.c'], text=True)
     else:
         text = (args.source or ROOT / 'drivers/iommu/apple-dart.c').read_text()
-    if args.mutation == 'every-handoff':
+    if args.mutation == 'every-dart':
         cut = ' !dart->display_scanout ||'
         if text.count(cut) != 1:
             # Not a kill: the harness counts a traceback as a broken run.
-            raise RuntimeError('every-handoff: no display_scanout check to remove')
+            raise RuntimeError('every-dart: no display_scanout check to remove')
         text = text.replace(cut, '')
 
     defines = []
@@ -623,7 +667,7 @@ def main():
 
     failed = False
     with tempfile.TemporaryDirectory(prefix='dart-tlb-stall-') as tmp:
-        tree = build_j700(args.dtc, tmp) if scanout else None
+        tree = build_tree(args.dtc, tmp, ROOT / J700) if scanout else None
         code = ('\n'.join(defines) + PRELUDE + '\n'.join(bodies) +
                 (dt_table(tree) if tree else '') + MAIN)
         source = Path(tmp) / 'production.c'

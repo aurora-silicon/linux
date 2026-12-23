@@ -362,8 +362,6 @@ static inline void compat_start_thread(struct pt_regs *regs, unsigned long pc,
 	unsigned long pstate = PSR_AA32_MODE_USR;
 	if (pc & 1)
 		pstate |= PSR_AA32_T_BIT;
-	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
-		pstate |= PSR_AA32_E_BIT;
 
 	start_thread_common(regs, pc, pstate);
 	spectre_v4_enable_task_mitigation(current);
@@ -462,6 +460,11 @@ int apple_fp_preserve_set(unsigned long val);
 #ifdef CONFIG_ARM64_APPLE_AMX
 int apple_amx_get(void);
 #define AURORA_GET_AMX()		apple_amx_get()
+#endif
+
+#ifdef CONFIG_ARM64_TPIDRRO_CPU
+int arch_prctl_get_tpidrro_cpu(void);
+#define GET_TPIDRRO_CPU()		arch_prctl_get_tpidrro_cpu()
 #endif
 
 #define SVE_SET_VL(arg)	sve_set_current_vl(arg)

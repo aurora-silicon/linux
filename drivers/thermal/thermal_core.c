@@ -1039,7 +1039,8 @@ out_kfree_cdev:
 	return ERR_PTR(ret);
 }
 
-int thermal_cooling_device_add(struct thermal_cooling_device *cdev, void *devdata)
+int thermal_cooling_device_add(struct thermal_cooling_device *cdev,
+			       struct device *parent, void *devdata)
 {
 	unsigned long current_state;
 	int ret;
@@ -1047,9 +1048,11 @@ int thermal_cooling_device_add(struct thermal_cooling_device *cdev, void *devdat
 	mutex_init(&cdev->lock);
 	INIT_LIST_HEAD(&cdev->thermal_instances);
 	cdev->updated = false;
+	cdev->device.parent = parent;
 	cdev->device.class = &thermal_class;
 	cdev->device.release = thermal_cdev_release;
 	device_initialize(&cdev->device);
+	device_enable_async_suspend(&cdev->device);
 	cdev->devdata = devdata;
 
 	ret = dev_set_name(&cdev->device, "cooling_device%d", cdev->id);
@@ -1096,21 +1099,23 @@ out_put_device:
 }
 
 /**
- * thermal_cooling_device_register() - register a new thermal cooling device
+ * thermal_cooling_device_create() - register a new thermal cooling device
+ * @parent:	parent device (optional).
  * @type:	the thermal cooling device type.
  * @devdata:	device private data.
  * @ops:	standard thermal cooling devices callbacks.
  *
- * This interface function adds a new thermal cooling device (fan/processor/...)
- * to /sys/class/thermal/ folder as cooling_device[0-*]. It tries to bind itself
- * to all the thermal zone devices registered at the same time.
+ * Allocate and register a new thermal cooling device under the given parent (if
+ * not NULL) and with the given type, device data, and operations.  During the
+ * registration, it will be matched against all of the registered thermal zones
+ * and it will be bound to the matching ones.
  *
- * Return: a pointer to the created struct thermal_cooling_device or an
- * ERR_PTR. Caller must check return value with IS_ERR*() helpers.
+ * Return: A pointer to the created struct thermal_cooling_device or an ERR_PTR.
+ * Callers must use IS_ERR*() helpers to check the return value.
  */
-struct thermal_cooling_device *
-thermal_cooling_device_register(const char *type, void *devdata,
-				const struct thermal_cooling_device_ops *ops)
+struct thermal_cooling_device *thermal_cooling_device_create(
+			struct device *parent, const char *type, void *devdata,
+			const struct thermal_cooling_device_ops *ops)
 {
 	struct thermal_cooling_device *cdev;
 	int ret;
@@ -1119,13 +1124,13 @@ thermal_cooling_device_register(const char *type, void *devdata,
 	if (IS_ERR(cdev))
 		return cdev;
 
-	ret = thermal_cooling_device_add(cdev, devdata);
+	ret = thermal_cooling_device_add(cdev, parent, devdata);
 	if (ret)
 		return ERR_PTR(ret);
 
 	return cdev;
 }
-EXPORT_SYMBOL_GPL(thermal_cooling_device_register);
+EXPORT_SYMBOL_GPL(thermal_cooling_device_create);
 
 static void thermal_cooling_device_release(void *data)
 {
@@ -1563,6 +1568,7 @@ thermal_zone_device_register_with_trips(const char *type,
 	result = device_register(&tz->device);
 	if (result)
 		goto release_device;
+	device_enable_async_suspend(&tz->device);
 
 	if (!tz->tzp || !tz->tzp->no_hwmon) {
 		result = thermal_add_hwmon_sysfs(tz);
@@ -1696,7 +1702,7 @@ EXPORT_SYMBOL_GPL(thermal_zone_device_unregister);
  *
  * Return: On success returns a reference to an unique thermal zone with
  * matching name equals to @name, an ERR_PTR otherwise (-EINVAL for invalid
- * paramenters, -ENODEV for not found and -EEXIST for multiple matches).
+ * parameters, -ENODEV for not found and -EEXIST for multiple matches).
  */
 struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name)
 {
@@ -1726,9 +1732,11 @@ struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name)
 EXPORT_SYMBOL_GPL(thermal_zone_get_zone_by_name);
 
 /**
- * thermal_zone_get_temp_by_name() - sample a uniquely named registered zone
+ * thermal_zone_get_temp_and_trips() - sample a uniquely named registered zone
  * @name: thermal zone name
  * @temp: destination for the temperature in millidegrees Celsius
+ * @cb: optional callback for each trip of the sampled zone, under the zone lock
+ * @data: private data passed to @cb
  *
  * Acquire the zone device reference under the registry lock, as in
  * thermal_zone_get_by_id(). Removal waits for device references before freeing
@@ -1736,9 +1744,11 @@ EXPORT_SYMBOL_GPL(thermal_zone_get_zone_by_name);
  * No borrowed thermal-zone pointer escapes to the caller.
  *
  * Return: 0 on success, -EINVAL for invalid arguments, -ENODEV for no match,
- * -EEXIST for duplicate names, or the temperature read error.
+ * -EEXIST for duplicate names, or the error from the temperature read or trip callback.
  */
-int thermal_zone_get_temp_by_name(const char *name, int *temp)
+int thermal_zone_get_temp_and_trips(const char *name, int *temp,
+				    int (*cb)(struct thermal_trip *, void *),
+				    void *data)
 {
 	struct thermal_zone_device *pos, *zone = NULL;
 	int ret;
@@ -1762,8 +1772,16 @@ int thermal_zone_get_temp_by_name(const char *name, int *temp)
 	}
 
 	ret = thermal_zone_get_temp(zone, temp);
+	if (!ret && cb)
+		ret = thermal_zone_for_each_trip(zone, cb, data);
 	put_device(&zone->device);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(thermal_zone_get_temp_and_trips);
+
+int thermal_zone_get_temp_by_name(const char *name, int *temp)
+{
+	return thermal_zone_get_temp_and_trips(name, temp, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(thermal_zone_get_temp_by_name);
 

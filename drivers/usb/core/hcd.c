@@ -899,9 +899,13 @@ static int usb_register_bus(struct usb_bus *bus)
 		goto error_find_busnum;
 	}
 	bus->busnum = busnum;
-	mutex_unlock(&usb_bus_idr_lock);
-
+	/*
+	 * Notify bus listeners (usbmon) before releasing usb_bus_idr_lock so a
+	 * concurrent mon_init() cannot see the bus in usb_bus_idr and also
+	 * receive USB_BUS_ADD for it.
+	 */
 	usb_notify_add_bus(bus);
+	mutex_unlock(&usb_bus_idr_lock);
 
 	dev_info (bus->controller, "new USB bus registered, assigned bus "
 		  "number %d\n", bus->busnum);
@@ -928,13 +932,18 @@ static void usb_deregister_bus (struct usb_bus *bus)
 	/*
 	 * NOTE: make sure that all the devices are removed by the
 	 * controller code, as well as having it call this when cleaning
-	 * itself up
+	 * itself up.
+	 *
+	 * Notify bus listeners (usbmon) before recycling the bus number, and
+	 * keep both under usb_bus_idr_lock: another host controller cannot
+	 * reuse bus->busnum while the old usbmonN device still exists, and a
+	 * concurrent mon_init() cannot attach to a bus after USB_BUS_REMOVE
+	 * has already run.
 	 */
 	mutex_lock(&usb_bus_idr_lock);
+	usb_notify_remove_bus(bus);
 	idr_remove(&usb_bus_idr, bus->busnum);
 	mutex_unlock(&usb_bus_idr_lock);
-
-	usb_notify_remove_bus(bus);
 }
 
 /**
@@ -2814,10 +2823,10 @@ int usb_add_hcd(struct usb_hcd *hcd,
 	struct usb_hcd *shared_hcd;
 	int skip_phy_initialization;
 
-	if (usb_hcd_is_primary_hcd(hcd))
-		skip_phy_initialization = hcd->skip_phy_initialization;
-	else
-		skip_phy_initialization = hcd->primary_hcd->skip_phy_initialization;
+	/* A shared HCD skips its PHYs when it or its primary HCD asks for it. */
+	skip_phy_initialization = hcd->skip_phy_initialization;
+	if (!usb_hcd_is_primary_hcd(hcd))
+		skip_phy_initialization |= hcd->primary_hcd->skip_phy_initialization;
 
 	if (!skip_phy_initialization) {
 		if (usb_hcd_is_primary_hcd(hcd)) {
@@ -3067,14 +3076,13 @@ void usb_remove_hcd(struct usb_hcd *hcd)
 	mutex_unlock(&usb_bus_idr_lock);
 
 	/*
-	 * flush_work() isn't needed here because:
-	 * - driver's disconnect() called from usb_disconnect() should
-	 *   make sure its URBs are completed during the disconnect()
-	 *   callback
-	 *
-	 * - it is too late to run complete() here since driver may have
-	 *   been removed already now
+	 * Hopefully no complete() callbacks are running anymore; disconnect()
+	 * routines should have waited for them to prevent UAF of driver data.
+	 * But we must wait for workers to finish accessing the hcd which is
+	 * about to be freed (and shamelessly drop any remaining completions).
 	 */
+	cancel_work_sync(&hcd->high_prio_bh.bh);
+	cancel_work_sync(&hcd->low_prio_bh.bh);
 
 	/* Prevent any more root-hub status calls from the timer.
 	 * The HCD might still restart the timer (if a port status change

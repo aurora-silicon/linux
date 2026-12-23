@@ -6,7 +6,8 @@
  *
  *  - apple,aic-timebase: the timebase aperture of the interrupt controller
  *  - apple,debug-dock: the debug dock connection status register
- *  - apple,t6000-dwi, apple,t6041-dwi, apple,t8112-dwi, apple,t8140-dwi:
+ *  - apple,t6000-dwi, apple,t6030-dwi, apple,t6031-dwi, apple,t6041-dwi,
+ *    apple,t8112-dwi, apple,t8122-dwi, apple,t8132-dwi, apple,t8140-dwi:
  *    the DWI serial backlight interface. The panel backlight of these
  *    machines is driven by the display coprocessor and does not use DWI, so
  *    these registers only hold their boot state
@@ -31,16 +32,18 @@
 
 #include <asm/arch_timer.h>
 
+#include "dbgview-internal.h"
+
+#if IS_ENABLED(CONFIG_APPLE_DBGVIEW_KUNIT_TEST)
+#include <kunit/visibility.h>
+#else
+#define VISIBLE_IF_KUNIT static
+#define EXPORT_SYMBOL_IF_KUNIT(symbol)
+#endif
+
 static unsigned int snap_bytes = 0x40;
 module_param(snap_bytes, uint, 0444);
 MODULE_PARM_DESC(snap_bytes, "Bytes of an MMIO view read by its snapshot file");
-
-struct dbgview {
-	struct device *dev;
-	void __iomem *base;
-	resource_size_t size;
-	struct dentry *dir;
-};
 
 static struct dentry *dbgview_root;
 
@@ -49,7 +52,7 @@ static u64 dbgview_cntvct(void)
 	return __arch_counter_get_cntvct_stable();
 }
 
-static ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
+VISIBLE_IF_KUNIT ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
 				 size_t count, loff_t *ppos)
 {
 	struct dbgview *dv = file->private_data;
@@ -91,18 +94,20 @@ static ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
 	*ppos = pos + len;
 	return len;
 }
+EXPORT_SYMBOL_IF_KUNIT(dbgview_regs_read);
 
-static const struct file_operations dbgview_regs_fops = {
+VISIBLE_IF_KUNIT const struct file_operations dbgview_regs_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.read = dbgview_regs_read,
 	.llseek = default_llseek,
 };
+EXPORT_SYMBOL_IF_KUNIT(dbgview_regs_fops);
 
-static int dbgview_snapshot_show(struct seq_file *s, void *unused)
+VISIBLE_IF_KUNIT int dbgview_snapshot(struct seq_file *s, unsigned int bytes)
 {
 	struct dbgview *dv = s->private;
-	size_t words = min_t(size_t, snap_bytes, dv->size) / 4;
+	size_t words = min_t(size_t, bytes, dv->size) / 4;
 	unsigned long flags;
 	u64 before, after;
 	u32 *val;
@@ -138,7 +143,20 @@ static int dbgview_snapshot_show(struct seq_file *s, void *unused)
 	kfree(val);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(dbgview_snapshot);
+static int dbgview_snapshot_show(struct seq_file *s, void *unused)
+{
+	return dbgview_snapshot(s, snap_bytes);
+}
 DEFINE_SHOW_ATTRIBUTE(dbgview_snapshot);
+
+#if IS_ENABLED(CONFIG_APPLE_DBGVIEW_KUNIT_TEST)
+const struct file_operations *dbgview_test_snapshot_fops(void)
+{
+	return &dbgview_snapshot_fops;
+}
+EXPORT_SYMBOL_IF_KUNIT(dbgview_test_snapshot_fops);
+#endif
 
 static int dbgview_probe(struct platform_device *pdev)
 {
@@ -183,12 +201,24 @@ static const struct of_device_id dbgview_of_match[] = {
 	{ .compatible = "apple,aic-timebase" },
 	{ .compatible = "apple,debug-dock" },
 	{ .compatible = "apple,t6000-dwi" },
+	{ .compatible = "apple,t6030-dwi" },
+	{ .compatible = "apple,t6031-dwi" },
 	{ .compatible = "apple,t6041-dwi" },
 	{ .compatible = "apple,t8112-dwi" },
+	{ .compatible = "apple,t8122-dwi" },
+	{ .compatible = "apple,t8132-dwi" },
 	{ .compatible = "apple,t8140-dwi" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, dbgview_of_match);
+
+#if IS_ENABLED(CONFIG_APPLE_DBGVIEW_KUNIT_TEST)
+const struct of_device_id *dbgview_test_of_match(void)
+{
+	return dbgview_of_match;
+}
+EXPORT_SYMBOL_IF_KUNIT(dbgview_test_of_match);
+#endif
 
 static struct platform_driver dbgview_driver = {
 	.driver = {

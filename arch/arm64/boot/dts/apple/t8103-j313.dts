@@ -12,6 +12,7 @@
 #include "t8103.dtsi"
 #include "t8103-jxxx.dtsi"
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "apple,j313", "apple,t8103", "apple,arm-platform";
@@ -36,6 +37,11 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
+	apple,panel-corner-radius = <0 0>;
+
 	panel: panel {
 		compatible = "apple,panel-j313", "apple,panel";
 		width-mm = <286>;
@@ -55,6 +61,10 @@
 
 &wifi0 {
 	brcm,board-type = "apple,shikoku";
+};
+
+&port00 {
+	supports-clkreq;
 };
 
 &fpwm1 {
@@ -91,6 +101,10 @@
 		spi-cs-inactive-delay-ns = <250000>;
 		spien-gpios = <&pinctrl_ap 195 0>;
 		interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+
+		multi-touch {
+			apple,touch-states;
+		};
 	};
 };
 
@@ -112,6 +126,9 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/*
@@ -159,37 +176,55 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/*
+ * The J313 ADT does not describe fabric or display-scanout DCS floors. Visual
+ * testing on the internal 2560x1600@60Hz panel showed fabric=1 with DCS
+ * p-states 6, 5, and 4 keeps scanout clean while DCS p-state 3 starves and
+ * latches disp0 blank.
+ */
+&pmgr_misc {
+	apple,fabric-min-pstate = <1>;
+	apple,dcs-min-pstate = <4>;
+	apple,disp-min-pstate = <2>;
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 21 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+&clpc {
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };
 
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
 	sound {
 		compatible = "apple,j313-macaudio", "apple,macaudio";
 		model = "MacBook Air J313";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-1 = "zero";
@@ -203,6 +238,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -216,9 +252,207 @@
 };
 
 #include "hwmon-laptop.dtsi"
+
+/*
+ * Hardware-verified SMC temperature, power rail and thermal pressure channels
+ * for Apple MacBook Air (13-inch, M1, 2020), J313.
+ *
+ * Placed after hwmon-laptop.dtsi so existing hwmon channel indices are
+ * preserved.
+ *
+ * On J313, each SoC die temperature site publishes four keys: filtered raw
+ * (a), filtered plus fixed calibration offset (b), instantaneous raw (x) and
+ * instantaneous plus hotspot offset (z). Per-cluster and per-core load tests
+ * mapped the calibrated offset keys:
+ *   E-cluster (cpu0-3): Te0b, Te3b
+ *   P-cluster (cpu4-7): Tp2b (cpu4), Tp3b/Tp4b (cpu5), Tp5b (shared),
+ *                       Tp7b (cpu6), Tp8b/Tp9b (cpu7)
+ * TCMb tracks the hottest offset key and TCMz the hottest hotspot key.
+ *
+ * Power rails verified under pinned cluster loads:
+ *   P-cluster: PP0b (~0.04 W idle, ~10.1 W P-load)
+ *   E-cluster: PPbb (~0.002 W idle, ~1.35 W E-load)
+ *   PMU/SoC:   PMVC (~1.3 W idle, ~16.1 W P-load), PP7b, PPBR, Pb0f
+ */
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+
+	temperature-TCMb {
+		apple,key-id = "TCMb";
+		label = "SoC Die TCMb";
+	};
+
+	temperature-TCMz {
+		apple,key-id = "TCMz";
+		label = "SoC Die TCMz";
+	};
+
+	temperature-Te0b {
+		apple,key-id = "Te0b";
+		label = "E-cluster Te0b";
+	};
+
+	temperature-TB1T {
+		apple,key-id = "TB1T";
+		label = "Battery Temperature 1";
+	};
+
+	temperature-TB2T {
+		apple,key-id = "TB2T";
+		label = "Battery Temperature 2";
+	};
+
+	temperature-TIOP {
+		apple,key-id = "TIOP";
+		label = "SoC TIOP";
+	};
+
+	temperature-TMVR {
+		apple,key-id = "TMVR";
+		label = "Board TMVR";
+	};
+
+	temperature-TPMP {
+		apple,key-id = "TPMP";
+		label = "Board TPMP";
+	};
+
+	temperature-TPSP {
+		apple,key-id = "TPSP";
+		label = "Board TPSP";
+	};
+
+	temperature-TSCD {
+		apple,key-id = "TSCD";
+		label = "Board TSCD";
+	};
+
+	temperature-TVA0 {
+		apple,key-id = "TVA0";
+		label = "Board TVA0";
+	};
+
+	temperature-TVD0 {
+		apple,key-id = "TVD0";
+		label = "SoC TVD0";
+	};
+
+	temperature-TVS0 {
+		apple,key-id = "TVS0";
+		label = "Board TVS0";
+	};
+
+	temperature-TVS1 {
+		apple,key-id = "TVS1";
+		label = "Board TVS1";
+	};
+
+	temperature-TVSx {
+		apple,key-id = "TVSx";
+		label = "Board TVSx";
+	};
+
+	power-PMVC {
+		apple,key-id = "PMVC";
+		label = "SoC PMVC";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "P-cluster PP0b";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "E-cluster PPbb";
+	};
+
+	power-PP7b {
+		apple,key-id = "PP7b";
+		label = "PMU PP7b";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "PMU PPBR";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "PMU Pb0f";
+	};
+};
+
+/ {
+	/*
+	 * Fanless: CPUs are the only cooling devices, and both clusters share
+	 * one die and passive heat spreader. TCMb tracks the hottest calibrated
+	 * CPU die offset sensor (Te3b, Tp2b..Tp9b) across single-core and
+	 * all-core loads, at temperature-* channel index 4 (0: TH0x, 1: TB0T,
+	 * 2: TCHP, 3: TW0P, 4: TCMb).
+	 *
+	 * The T8103 OPP energy model totals 21.46 W at full speed (19.81 W P +
+	 * 1.65 W E) and closely tracks SMC heatpipe power (PHPC) across OPPs.
+	 * With sustainable-power = 10 W, switch-on = 65 C (above idle 40-60 C),
+	 * control = 95 C and a 20 s integral time constant, full-speed bursts
+	 * stay unthrottled up to ~78 C and taper smoothly into passive
+	 * equilibrium around 95 C. E is weighted 3:1 over P and capped at
+	 * cooling state 3 (972 MHz) to avoid the 600 MHz floor's wake latency.
+	 * No critical trip: the SMC keeps its own hardware protection.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <500>;
+			integral-time-constant-ms = <20000>;
+			thermal-sensors = <&smc_hwmon 4>;	/* TCMb */
+			sustainable-power = <10000>;
+
+			trips {
+				soc_die_switch_on: trip-switch-on {
+					temperature = <65000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_control: trip-control {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_die_control>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
+
+				map1 {
+					trip = <&soc_die_control>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT 3>,
+						<&cpu_e1 THERMAL_NO_LIMIT 3>,
+						<&cpu_e2 THERMAL_NO_LIMIT 3>,
+						<&cpu_e3 THERMAL_NO_LIMIT 3>;
+					contribution = <3072>;
+				};
+			};
+		};
+	};
+};
+
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <1>;
 };
 

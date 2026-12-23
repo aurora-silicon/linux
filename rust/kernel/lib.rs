@@ -36,8 +36,6 @@
 #![feature(sized_type_properties)]
 //
 #![feature(slice_range)]
-//
-#![cfg_attr(CONFIG_RUSTC_HAS_COERCE_POINTEE, feature(pin_coerce_unsized_trait))]
 // ============ end asahi dowanstream features ============
 //
 // To be determined.
@@ -82,7 +80,7 @@ pub mod device;
 pub mod device_id;
 pub mod devres;
 pub mod dma;
-#[cfg(CONFIG_DRM = "y")]
+#[cfg(CONFIG_DMA_SHARED_BUFFER)]
 pub mod dma_buf;
 #[cfg(CONFIG_DMA_SHARED_BUFFER)]
 pub mod dma_fence;
@@ -119,6 +117,7 @@ pub mod jump_label;
 pub mod kunit;
 pub mod list;
 pub mod maple_tree;
+pub mod mem;
 pub mod miscdevice;
 pub mod mm;
 pub mod module;
@@ -140,6 +139,7 @@ pub mod processor;
 pub mod ptr;
 #[cfg(CONFIG_RUST_PWM_ABSTRACTIONS)]
 pub mod pwm;
+pub mod ratelimit;
 pub mod rbtree;
 pub mod regulator;
 pub mod revocable;

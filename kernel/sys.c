@@ -138,6 +138,9 @@
 #ifndef AURORA_GET_AMX
 # define AURORA_GET_AMX()		(-EINVAL)
 #endif
+#ifndef GET_TPIDRRO_CPU
+# define GET_TPIDRRO_CPU()		(-EINVAL)
+#endif
 #ifndef SVE_SET_VL
 # define SVE_SET_VL(a)		(-EINVAL)
 #endif
@@ -1099,6 +1102,9 @@ SYSCALL_DEFINE1(times, struct tms __user *, tbuf)
 #ifdef CONFIG_COMPAT
 static compat_clock_t clock_t_to_compat_clock_t(clock_t x)
 {
+	if (USER_HZ == COMPAT_USER_HZ)
+		return x;
+
 	return compat_jiffies_to_clock_t(clock_t_to_jiffies(x));
 }
 
@@ -2666,6 +2672,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		if (arg2 || arg3 || arg4 || arg5)
 			return -EINVAL;
 		error = AURORA_GET_AMX();
+		break;
+	case PR_GET_TPIDRRO_CPU:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = GET_TPIDRRO_CPU();
 		break;
 	case PR_SET_PDEATHSIG:
 		if (!valid_signal(arg2)) {

@@ -23,6 +23,7 @@
 
 #include <linux/firmware.h>
 #include "amdgpu.h"
+#include "amdgpu_ip.h"
 #include "amdgpu_vcn.h"
 #include "amdgpu_pm.h"
 #include "amdgpu_cs.h"
@@ -348,11 +349,19 @@ static int vcn_v4_0_hw_init(struct amdgpu_ip_block *ip_block)
 
 			r = amdgpu_ring_test_helper(ring);
 			if (r)
-				return r;
+				goto error;
 		}
 	}
 
 	return 0;
+
+error:
+	while (i >= 0) {
+		if (!(adev->vcn.harvest_config & (1 << i)))
+			amdgpu_vcn_cancel_idle_work(&adev->vcn.inst[i]);
+		i--;
+	}
+	return r;
 }
 
 /**
@@ -373,7 +382,9 @@ static int vcn_v4_0_hw_fini(struct amdgpu_ip_block *ip_block)
 		if (adev->vcn.harvest_config & (1 << i))
 			continue;
 
-		cancel_delayed_work_sync(&vinst->idle_work);
+		/* Teardown cancelled it synchronously in early_fini */
+		if (!adev->shutdown)
+			amdgpu_vcn_cancel_idle_work(vinst);
 
 		if (!amdgpu_sriov_vf(adev)) {
 			if ((adev->pg_flags & AMD_PG_SUPPORT_VCN_DPG) ||
@@ -1459,7 +1470,10 @@ static int vcn_v4_0_start_sriov(struct amdgpu_device *adev)
 		if (amdgpu_sriov_is_vcn_rb_decouple(adev)) {
 			vcn_v4_0_init_ring_metadata(adev, i, ring_enc);
 
-			memset((void *)&rb_setup->rb_info, 0, sizeof(struct amdgpu_vcn_rb_setup_info) * MAX_NUM_VCN_RB_SETUP);
+			amdgpu_bo_memset(adev->vcn.inst[i].vcpu_bo,
+					 &rb_setup->rb_info, 0,
+					 sizeof(struct amdgpu_vcn_rb_setup_info) *
+					 MAX_NUM_VCN_RB_SETUP);
 			if (!(adev->vcn.harvest_config & (1 << 0))) {
 				rb_setup->rb_info[0].rb_addr_lo = lower_32_bits(adev->vcn.inst[0].ring_enc[0].gpu_addr);
 				rb_setup->rb_info[0].rb_addr_hi = upper_32_bits(adev->vcn.inst[0].ring_enc[0].gpu_addr);
@@ -1501,7 +1515,7 @@ static int vcn_v4_0_start_sriov(struct amdgpu_device *adev)
 	/* Update init table header in memory */
 	size = sizeof(struct mmsch_v4_0_init_header);
 	table_loc = (uint32_t *)table->cpu_addr;
-	memcpy((void *)table_loc, &header, size);
+	amdgpu_bo_memcpy_to(table->bo, table_loc, &header, size);
 
 	/* message MMSCH (in VCN[0]) to initialize this client
 	 * 1, write to mmsch_vf_ctx_addr_lo/hi register with GPU mc addr
@@ -2092,28 +2106,6 @@ static void vcn_v4_0_set_unified_ring_funcs(struct amdgpu_device *adev)
 }
 
 /**
- * vcn_v4_0_is_idle - check VCN block is idle
- *
- * @ip_block: Pointer to the amdgpu_ip_block structure
- *
- * Check whether VCN block is idle
- */
-static bool vcn_v4_0_is_idle(struct amdgpu_ip_block *ip_block)
-{
-	struct amdgpu_device *adev = ip_block->adev;
-	int i, ret = 1;
-
-	for (i = 0; i < adev->vcn.num_vcn_inst; ++i) {
-		if (adev->vcn.harvest_config & (1 << i))
-			continue;
-
-		ret &= (RREG32_SOC15(VCN, i, regUVD_STATUS) == UVD_STATUS__IDLE);
-	}
-
-	return ret;
-}
-
-/**
  * vcn_v4_0_wait_for_idle - wait for VCN block idle
  *
  * @ip_block: Pointer to the amdgpu_ip_block for this hw instance.
@@ -2300,11 +2292,11 @@ static const struct amd_ip_funcs vcn_v4_0_ip_funcs = {
 	.early_init = vcn_v4_0_early_init,
 	.sw_init = vcn_v4_0_sw_init,
 	.sw_fini = vcn_v4_0_sw_fini,
+	.early_fini = amdgpu_vcn_early_fini,
 	.hw_init = vcn_v4_0_hw_init,
 	.hw_fini = vcn_v4_0_hw_fini,
 	.suspend = vcn_v4_0_suspend,
 	.resume = vcn_v4_0_resume,
-	.is_idle = vcn_v4_0_is_idle,
 	.wait_for_idle = vcn_v4_0_wait_for_idle,
 	.set_clockgating_state = vcn_v4_0_set_clockgating_state,
 	.set_powergating_state = vcn_set_powergating_state,

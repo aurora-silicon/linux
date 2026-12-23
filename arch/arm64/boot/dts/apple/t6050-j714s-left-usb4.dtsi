@@ -6,6 +6,9 @@
  * addresses and interrupts (/arm-io/acio1, acio-cpu1, dart-acio1, apciec1, dart-apciec1). Like
  * the right port's (t6050-max-atc2.dtsi), it is powered per connection and nothing is touched at
  * boot. The router, DART and tunnel tunables are this board's, from its ADT; they equal ATC2's.
+ * The K114s ADT has the same router nodes: t6050-k114-usb.dtsi includes this for the K114s
+ * and K114c. The PHY's CIO RX_TOP tunables differ between chassis: the board files set them where
+ * they are known.
  */
 
 &ps_atc1_cio {
@@ -41,14 +44,11 @@
 	};
 };
 
-/* The two routers' LSTX pins (79 and 81) are the only AOP GPIOs exposed. */
-&pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
-};
-
 &{/soc@200000000} {
 	/* /arm-io/acio-cpu1 reg[0]: the router CPU's mailbox, inside its wrapper */
 	acio1_mbox: mailbox@2a9108000 {
+		/* This board enables the shared, disabled router inventory. */
+		status = "okay";
 		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
 		reg = <0x2 0xa9108000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 847 IRQ_TYPE_LEVEL_HIGH>,
@@ -61,6 +61,8 @@
 	};
 
 	acio1: acio@2a9ac0000 {
+		/* This board enables the shared, disabled router inventory. */
+		status = "okay";
 		compatible = "apple,t6050-usb4-acio";
 		reg = <0x2 0xa9ac0000 0x0 0xc000>,
 		      <0x2 0xa9080000 0x0 0x26000>,
@@ -196,7 +198,6 @@
 			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
 			/* The port's: link events and INTx */
 			interrupts = <AIC_IRQ 0 1437 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "port0";
 			power-domains = <&ps_atc1_pcie>;
 			/* No boot loader hands the port over: the kernel cold-initializes it. */
 			apple,pciec-kernel-init;
@@ -235,15 +236,6 @@
 			};
 		};
 	};
-};
-
-/*
- * The PHY's CIO80 RX_TOP tunables (ADT atc-phy1 tunable_LN0/LN1_RX_TOP_CIO_DFLT). Unlike
- * ATC2's, this port's set the field to 0x200.
- */
-&atc1_phy {
-	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
-	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
 };
 
 &typec1 {

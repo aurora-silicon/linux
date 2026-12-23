@@ -369,13 +369,18 @@ rejects unknown command kinds, duplicate descriptors, overlapping segments,
 sections and file regions; and validates symbols against the complete
 section-ordinal table. Tensor names, directions, normalized fp16 dimensions,
 overflow-checked strides and full batched spans must agree with their
-surfaces and buffer references. There must be at least one input and one
-output, with the single output last.
+surfaces and buffer references. Surfaces keep their segment order, inputs
+and outputs in any order. There must be at least one input and one output,
+and no more surfaces and outputs than the target allows: four and one on
+H15 and H16, 16 and 15 on H17. H16_LOAD without
+``DRM_ANE_H16_LOAD_SURFACES`` also refuses a program with more than four
+surfaces or more than one output. GET_CAPS reports the target's limits.
 
 The linear and scratch program descriptors have exact fixed fields and
-zero reserved bytes. All five 16-byte aperture records must equal whole
-surface segment bases in order, followed by the optional kernel base;
-reserved halves and unused records are zero. Interior, duplicate, reordered
+zero reserved bytes. One 16-byte aperture record per surface must equal the
+whole surface segment base in order, followed by the optional kernel base,
+and these records, from the first aperture slot on, must fit in the 64
+DMA slots. Reserved halves and unused records are zero. Interior, duplicate, reordered
 and scratch/text aperture addresses are refused. Task counts and word counts
 must agree with the independent stream walk. Relocations use the actual
 kernel section ordinal, unique bounded offsets and valid addends, and may
@@ -691,9 +696,14 @@ stage that has not run yet, up to the one written, for diagnosis.
 A stage at or below the completed one is refused with ``-EALREADY``. There
 is no module parameter and no H14 boot parameter changes the H16 path. H17 still refuses ownership and registration.
 All build-dependent boot values and ordered masked updates belong to the
-H16 27.0 (26A428) match-data profile. The existing preload validator must
-accept the resident image before that profile can run. Live mutable patchbay
-and firmware tunable values are preserved, with no disk firmware owner.
+H16 27.0 (26A428) match-data build shared by the supported H16 profiles
+(27.0 26A428, 27.2 26B123, 26.6.2 25G83, and 26.5.2 25F84). The preload
+validator must accept the resident image before a profile can run.
+The T8132 (M4) has its own builds: 26.6.2 25G83 and 27.2 26B123. Each firmware
+build of an SoC may hand over its own TEXT and DATA sizes (27.2 on the T8132:
+0xbc000 and 0x2b0000); the driver picks the build whose sizes and IOVAs the
+loader handed over, and each preload rule checks the sizes it was made for. Live mutable
+patchbay and firmware tunable values are preserved, with no disk firmware owner.
 
 ``preflight`` raises the five real domains through genpd, in DT order, and
 checks every requested/ACTUAL low byte twice before reading the engine.
@@ -702,7 +712,8 @@ three DART fault status/address words, version/protect/lock headers and four
 DAPF records per instance against ``apple,dapf-ranges``. The ANE backend
 writes no engine, DART or DAPF register at this rung. Genpd owns power writes.
 
-``map`` claims an exclusive, singleton IOMMU group and an unmanaged domain
+``map`` logs all three DART protection words (enforcing bit 0 clear on the
+27.2 26B123 profiles) before claiming an exclusive, singleton IOMMU group and an unmanaged domain
 covering the three SID-0 DART instances. Private surfaces currently require
 a DMA-coherent client; noncoherent clients refuse pool allocation before RUN. No
 unexported architecture cache helper is called from the module. It checks
@@ -822,8 +833,9 @@ The ``ane-h16-boot`` KUnit suite uses a simulated engine, scratch cells,
 mailbox polling and rings. It covers startup including allocation service,
 missing READY, wrong/stale table publication, oversized IPC/heap requests,
 channel bounds, locked DAPF differences, nonzero acks, scratch-3 timeout,
-zero tick, default refusal and quarantine after RUN. It also covers matching
-locked DAPF, heap/shared overlap, native FREE, foreign FREE and control refusal.
+zero tick, default refusal and quarantine after RUN. It also covers DART
+protection refusal, matching locked DAPF, heap/shared overlap, native FREE,
+foreign FREE and control refusal.
 
 H16 program stage
 -----------------
@@ -838,7 +850,7 @@ operation, procedure and text properties. The kernel imports the HWX once,
 validates it with the HWX and task-stream checks, and plans whole-segment
 mappings. Each region and each host-built section gets its own private
 mapping in a program window above the SHAREDMALLOC range. Only the output
-surface and scratch are device-writable. Userspace never supplies a DVA,
+surfaces and scratch are device-writable. Userspace never supplies a DVA,
 firmware ID, resource index or command. The LOAD_PROGRAM slots come from one
 table:
 
@@ -868,7 +880,7 @@ otherwise the ``__TEXT,__const`` constants, which macOS loads in every
 program.
 
 EXECUTE resources come from a kernel-owned map. The class follows the
-resource usage mapping (inputs 0, the output 1). Each descriptor names its
+resource usage mapping (inputs 0, outputs 1). Each descriptor names its
 buffer by the ID of the generic section that LOAD installs: generic entry
 k describes surface k in HWX surface order, and the kernel refuses a generic
 section whose count, direction, type or size disagrees with the program,
@@ -877,15 +889,18 @@ descriptor (BAR ID, bit offset and width) adds one custom-BAR record with
 selector 1, value type 0 and the first pool DSID, 36. The scratch form sends
 none.
 
-Each H16_EXEC copies inputs into the private input mappings and poisons the
-output mapping. It then sends 0x002d with 0, keeps the request UUID pending
-before publishing EXECUTE on channel 7, and treats the channel-7 reply as
-transport acknowledgment only. Completion is a state-1 0x0300 report whose
-UUID, program, process and procedure IDs all match. Then 0x002d with 1 and
-a DMA read barrier precede the output copy. A state-2 report, a mismatched
-ID, a malformed report or a timeout quarantines the session. Reports with
-an unknown UUID never complete a request. Closing the file sends TERMINATE
-then UNLOAD. Mappings stay until reboot.
+Each H16_EXEC copies inputs into the private input mappings and does not
+touch the output mappings. The surfaces are zeroed at H16_LOAD and belong to
+one open file, so output bytes that the engine does not write keep the
+value of that file's previous execute. H16_EXEC then sends 0x002d with 0,
+keeps the request UUID pending before publishing EXECUTE on channel 7, and
+treats the channel-7 reply as transport acknowledgment only. Completion is
+a state-1 0x0300 report whose UUID, program, process and procedure IDs all
+match. Then 0x002d with 1 and a DMA read barrier precede the output copies. A
+state-2 report, a mismatched ID, a malformed report or a timeout
+quarantines the session. Reports with an unknown UUID never complete a
+request. Closing the file sends TERMINATE then UNLOAD. Mappings stay until
+reboot.
 
 One program lifetime per firmware boot is mandatory. On this firmware
 family the first EXECUTE of a newly loaded program can write into the

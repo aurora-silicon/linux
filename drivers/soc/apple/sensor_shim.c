@@ -7,15 +7,15 @@
 #include <linux/device.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
-#include <linux/gpio/driver.h>
-#include <linux/gpio/machine.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/macsmc.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -23,6 +23,13 @@
 #include <linux/mutex.h>
 
 #include "shim.h"
+
+/*
+ * Userspace checks this before loading the driver. T6000 retries sensor
+ * registration before both verification and enrolment. Backports must
+ * provide both paths to advertise this capability.
+ */
+MODULE_INFO(t6000_registration, "1");
 
 /* The board selects the SPI mode; an override is diagnostic only. */
 #define SEP_SENSOR_HZ		8000000
@@ -41,6 +48,14 @@ MODULE_PARM_DESC(sensor_spi_mode,
 struct sep_sensor_lifetime {
 	/* Serializes sensor operations with this device's resource teardown. */
 	struct mutex lock;
+	/*
+	 * One reference for the probe/remove binding and one per active
+	 * sep_lock_sensor() caller. The holder that drops the last one frees
+	 * @sensor after its own mutex_unlock(&sensor->lock) has returned:
+	 * mutex_unlock() can still touch the mutex after a waiter has taken
+	 * it, so remove must not free @sensor while a caller is unlocking.
+	 */
+	refcount_t refs;
 	/* The power last written; a failed write counts as on. */
 	bool powered;
 	/* Set across a system sleep: bus and power requests are refused. */
@@ -59,16 +74,32 @@ static const u8 sep_sensor_cmd_sleep[] = { 0x80, 0x31, 0x00, 0x07, 0x00, 0x00, 0
 static DEFINE_MUTEX(sep_sensor_registry_lock);
 static struct sep_sensor_lifetime *sep_active_sensor;
 
+static void sep_sensor_put(struct sep_sensor_lifetime *sensor)
+{
+	if (refcount_dec_and_test(&sensor->refs)) {
+		mutex_destroy(&sensor->lock);
+		kfree(sensor);
+	}
+}
+
 static struct sep_sensor_lifetime *sep_lock_sensor(void)
 {
 	struct sep_sensor_lifetime *sensor;
 
 	mutex_lock(&sep_sensor_registry_lock);
 	sensor = sep_active_sensor;
-	if (sensor)
+	if (sensor) {
+		refcount_inc(&sensor->refs);
 		mutex_lock(&sensor->lock);
+	}
 	mutex_unlock(&sep_sensor_registry_lock);
 	return sensor;
+}
+
+static void sep_unlock_sensor(struct sep_sensor_lifetime *sensor)
+{
+	mutex_unlock(&sensor->lock);
+	sep_sensor_put(sensor);
 }
 
 static void sep_sensor_irq_teardown_locked(void);
@@ -78,16 +109,9 @@ static struct spi_device *sep_spi;
 static struct gpio_desc *sep_power;
 static bool sep_registered;
 
-/*
- * Power line resolved by DT node path, not gpiochip index: registration order
- * shifts, so an index would silently pick the wrong chip.
- */
-#define SEP_SENSOR_GPIO_NODE		"/soc/pinctrl@39b028000"
-#define SEP_SENSOR_GPIO_LINE		122
-
+/* Wire values shared with sensor.rs (PowerSource::from_wire). */
 #define SEP_POWER_NONE		0
 #define SEP_POWER_NODE_PROPERTY	1
-#define SEP_POWER_CHIP_LINE		2
 #define SEP_POWER_SMC_RAILS		3
 
 static int sep_power_source;
@@ -102,12 +126,9 @@ static u32 sep_smc_rails[SEP_SMC_MAX_RAILS];
 static int sep_smc_nrails;
 
 /*
- * Data-ready line for interrupt-driven capture. On j414s it is the pin adjacent
- * to the power line (122) on the same controller; other boards describe it as
- * the SPI node's interrupt, which the SPI core resolves into spi->irq.
+ * Data-ready line for interrupt-driven capture: the SPI node's interrupt, which
+ * the SPI core resolves into spi->irq.
  */
-#define SEP_SENSOR_DRDY_LINE	121
-static struct gpio_desc *sep_drdy;	/* set only when we own the gpiochip line (j414s) */
 static int sep_drdy_irq = -1;
 static DECLARE_COMPLETION(sep_drdy_done);
 
@@ -211,7 +232,7 @@ static int sep_acquire_smc_power(struct spi_device *spi)
 	}
 	sep_smc_nrails = n;
 	sep_power_source = SEP_POWER_SMC_RAILS;
-	dev_info(&spi->dev, "sep sensor: power from SMC key %s (%d rails)\n", key, n);
+	dev_dbg(&spi->dev, "sep sensor: power from SMC key %s (%d rails)\n", key, n);
 	rc = sep_smc_set_power(0);
 	if (rc) {
 		sep_power_source = SEP_POWER_NONE;
@@ -244,10 +265,6 @@ static int sep_acquire_smc_power(struct spi_device *spi)
  */
 static int sep_acquire_power(struct spi_device *spi)
 {
-	struct device_node *np;
-	struct gpio_device *gdev;
-	struct gpio_chip *gc;
-
 	if (spi->dev.of_node &&
 	    of_property_present(spi->dev.of_node, "apple,smc-power-key"))
 		return sep_acquire_smc_power(spi);
@@ -263,64 +280,15 @@ static int sep_acquire_power(struct spi_device *spi)
 	}
 	if (!IS_ERR(sep_power)) {
 		sep_power_source = SEP_POWER_NODE_PROPERTY;
-		dev_info(&spi->dev,
+		dev_dbg(&spi->dev,
 			 "sep sensor: power line from the device node, driven low\n");
 		return 0;
 	}
 	sep_power = NULL;
 
-	/*
-	 * The fallback below is the j414s power line; a sibling board's sensor sits
-	 * on a different pin, so only j414s may use it. Every other machine must
-	 * describe enable-gpios in its device node.
-	 */
-	if (!of_machine_is_compatible("apple,j414s")) {
-		dev_warn(&spi->dev,
-			 "sep sensor: no power GPIO in the device node; describe enable-gpios in DT\n");
-		return -ENODEV;
-	}
-
-	np = of_find_node_by_path(SEP_SENSOR_GPIO_NODE);
-	if (!np) {
-		dev_warn(&spi->dev,
-			 "sep sensor: no DT node at %s, no power line\n",
-			 SEP_SENSOR_GPIO_NODE);
-		return -ENODEV;
-	}
-
-	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(np));
-	of_node_put(np);
-	if (!gdev) {
-		dev_warn(&spi->dev,
-			 "sep sensor: %s has no registered GPIO device\n",
-			 SEP_SENSOR_GPIO_NODE);
-		return -EPROBE_DEFER;
-	}
-
-	gc = gpio_device_get_chip(gdev);
-	if (gc)
-		sep_power = gpiochip_request_own_desc(gc,
-							 SEP_SENSOR_GPIO_LINE,
-							 "apple-mesa-power",
-							 GPIO_LOOKUP_FLAGS_DEFAULT,
-							 GPIOD_OUT_LOW);
-	if (!gc || IS_ERR(sep_power)) {
-		sep_power = NULL;
-		dev_warn(&spi->dev,
-			 "sep sensor: could not take line %d on %s (%s)\n",
-			 SEP_SENSOR_GPIO_LINE, SEP_SENSOR_GPIO_NODE,
-			 gpio_device_get_label(gdev));
-		gpio_device_put(gdev);
-		return -ENODEV;
-	}
-
-	sep_power_source = SEP_POWER_CHIP_LINE;
-	dev_info(&spi->dev,
-		 "sep sensor: power line %s line %d (%s), driven low\n",
-		 SEP_SENSOR_GPIO_NODE, SEP_SENSOR_GPIO_LINE,
-		 gpio_device_get_label(gdev));
-	gpio_device_put(gdev);
-	return 0;
+	dev_warn(&spi->dev,
+		 "sep sensor: no power GPIO in the device node; describe enable-gpios in DT\n");
+	return -ENODEV;
 }
 
 static void sep_release_power(void)
@@ -335,10 +303,7 @@ static void sep_release_power(void)
 	if (!sep_power)
 		return;
 	gpiod_set_value_cansleep(sep_power, 0);
-	if (sep_power_source == SEP_POWER_CHIP_LINE)
-		gpiochip_free_own_desc(sep_power);
-	else
-		gpiod_put(sep_power);
+	gpiod_put(sep_power);
 	sep_power = NULL;
 	sep_power_source = SEP_POWER_NONE;
 }
@@ -445,7 +410,7 @@ static int sep_apply_cs_timing(struct spi_device *spi)
 
 	switch (sep_cs_timing_mode) {
 	case SEP_CS_TIMING_HARDWARE:
-		dev_info(&spi->dev,
+		dev_dbg(&spi->dev,
 			 "sep sensor: CS timing %u ns programmed in hardware\n",
 			 SEP_SENSOR_CS_NS);
 		break;
@@ -476,7 +441,7 @@ static int sep_sensor_probe_locked(struct spi_device *spi)
 	sep_spi = spi;
 	/* Read the mode back: a mode that did not take must not be logged as
 	 * the one requested. */
-	dev_info(&spi->dev,
+	dev_dbg(&spi->dev,
 		 "sep sensor: bound, %u Hz, mode %u (CPOL=%d CPHA=%d)\n",
 		 spi->max_speed_hz,
 		 (unsigned int)(spi->mode & (SPI_CPOL | SPI_CPHA)),
@@ -489,10 +454,11 @@ static int sep_sensor_probe(struct spi_device *spi)
 	struct sep_sensor_lifetime *sensor;
 	int error;
 
-	sensor = devm_kzalloc(&spi->dev, sizeof(*sensor), GFP_KERNEL);
+	sensor = kzalloc_obj(*sensor);
 	if (!sensor)
 		return -ENOMEM;
 	mutex_init(&sensor->lock);
+	refcount_set(&sensor->refs, 1);
 	mutex_lock(&sep_sensor_registry_lock);
 	if (sep_active_sensor) {
 		error = -EBUSY;
@@ -502,9 +468,12 @@ static int sep_sensor_probe(struct spi_device *spi)
 			spi_set_drvdata(spi, sensor);
 			sep_active_sensor = sensor;
 			sep_diag_set_sensor_bound(true);
+			device_enable_async_suspend(&spi->dev);
 		}
 	}
 	mutex_unlock(&sep_sensor_registry_lock);
+	if (error)
+		sep_sensor_put(sensor);
 	return error;
 }
 
@@ -519,8 +488,10 @@ static void sep_sensor_remove(struct spi_device *spi)
 	sep_release_power();
 	sep_spi = NULL;
 	sep_diag_set_sensor_bound(false);
+	spi_set_drvdata(spi, NULL);
 	mutex_unlock(&sensor->lock);
 	mutex_unlock(&sep_sensor_registry_lock);
+	sep_sensor_put(sensor);
 }
 
 static int sep_sensor_suspend(struct device *dev)
@@ -633,7 +604,7 @@ static int sep_sensor_power_cycle_locked(struct sep_sensor_lifetime *sensor)
 	return 0;
 }
 
-/* How the power line was obtained: none, the node's property, or chip+line. */
+/* How the power line was obtained: none, the node's property, or SMC rails. */
 static int sep_sensor_power_source_locked(void)
 {
 	return sep_power_source;
@@ -695,13 +666,10 @@ static irqreturn_t sep_drdy_isr(int irq, void *dev_id)
  * configured and enabled for the driver's lifetime -- never toggled per capture
  * -- because reconfiguring this line mid-capture is what drops the sensor's
  * firmware patch. Returns 0 when an interrupt is available, -errno otherwise
- * (the caller then falls back to polling).
+ * (the sensor then cannot capture).
  */
 static int sep_sensor_irq_setup_locked(void)
 {
-	struct device_node *np;
-	struct gpio_device *gdev;
-	struct gpio_chip *gc;
 	int irq, rc;
 
 	if (!sep_spi)
@@ -709,41 +677,10 @@ static int sep_sensor_irq_setup_locked(void)
 	if (sep_drdy_irq >= 0)
 		return 0;
 
-	if (sep_spi->irq > 0) {
-		/* A board that describes the data-ready line as the SPI node's
-		 * interrupt gets it resolved by the SPI core. */
-		irq = sep_spi->irq;
-	} else if (of_machine_is_compatible("apple,j414s")) {
-		np = of_find_node_by_path(SEP_SENSOR_GPIO_NODE);
-		if (!np)
-			return -ENODEV;
-		gdev = gpio_device_find_by_fwnode(of_fwnode_handle(np));
-		of_node_put(np);
-		if (!gdev)
-			return -ENODEV;
-		gc = gpio_device_get_chip(gdev);
-		if (!gc) {
-			gpio_device_put(gdev);
-			return -ENODEV;
-		}
-		sep_drdy = gpiochip_request_own_desc(gc, SEP_SENSOR_DRDY_LINE,
-						     "apple-mesa-drdy",
-						     GPIO_LOOKUP_FLAGS_DEFAULT,
-						     GPIOD_IN);
-		gpio_device_put(gdev);
-		if (IS_ERR(sep_drdy)) {
-			sep_drdy = NULL;
-			return -ENODEV;
-		}
-		irq = gpiod_to_irq(sep_drdy);
-		if (irq < 0) {
-			gpiochip_free_own_desc(sep_drdy);
-			sep_drdy = NULL;
-			return irq;
-		}
-	} else {
+	/* The board describes the data-ready line as the SPI node's interrupt. */
+	if (sep_spi->irq <= 0)
 		return -ENODEV;
-	}
+	irq = sep_spi->irq;
 
 	init_completion(&sep_drdy_done);
 	/*
@@ -756,15 +693,10 @@ static int sep_sensor_irq_setup_locked(void)
 	rc = request_threaded_irq(irq, NULL, sep_drdy_isr,
 				  IRQF_ONESHOT | IRQF_TRIGGER_RISING,
 				  "apple-mesa-drdy", sep_spi);
-	if (rc) {
-		if (sep_drdy) {
-			gpiochip_free_own_desc(sep_drdy);
-			sep_drdy = NULL;
-		}
+	if (rc)
 		return rc;
-	}
 	sep_drdy_irq = irq;
-	dev_info(&sep_spi->dev,
+	dev_dbg(&sep_spi->dev,
 		 "sep sensor: data-ready IRQ %d configured for interrupt capture\n",
 		 irq);
 	return 0;
@@ -775,10 +707,6 @@ static void sep_sensor_irq_teardown_locked(void)
 	if (sep_drdy_irq >= 0) {
 		free_irq(sep_drdy_irq, sep_spi);
 		sep_drdy_irq = -1;
-	}
-	if (sep_drdy) {
-		gpiochip_free_own_desc(sep_drdy);
-		sep_drdy = NULL;
 	}
 }
 
@@ -797,8 +725,8 @@ static void sep_sensor_irq_arm_locked(void)
 
 /*
  * Wait for the data-ready line to assert, up to timeout_ms. 0 = fired,
- * -ETIMEDOUT = no signal (the caller re-polls status over SPI regardless, so a
- * missed interrupt only costs one poll interval), -ENODEV = no interrupt.
+ * -ETIMEDOUT = no signal (the caller reads status over SPI regardless, so a
+ * missed interrupt only costs one wait), -ENODEV = no interrupt.
  */
 static int sep_sensor_irq_wait_locked(unsigned int timeout_ms)
 {
@@ -893,7 +821,7 @@ int sep_sensor_bound(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_bound_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -905,7 +833,7 @@ int sep_sensor_cs_timing_mode(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_cs_timing_mode_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -917,7 +845,7 @@ int sep_sensor_power_cycle(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_power_cycle_locked(sensor);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -929,7 +857,7 @@ int sep_sensor_power_source(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_power_source_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -941,7 +869,7 @@ int sep_sensor_power_line(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_power_line_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -953,7 +881,7 @@ const char *sep_sensor_firmware_name(unsigned int index)
 	if (!sensor)
 		return NULL;
 	result = sep_sensor_firmware_name_locked(index);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -965,7 +893,7 @@ int sep_sensor_power(int on)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_power_locked(sensor, on);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -977,7 +905,7 @@ int sep_sensor_irq_setup(void)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_irq_setup_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -988,7 +916,7 @@ void sep_sensor_irq_teardown(void)
 	if (!sensor)
 		return;
 	sep_sensor_irq_teardown_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 }
 
 int sep_sensor_irq_available(void)
@@ -999,7 +927,7 @@ int sep_sensor_irq_available(void)
 	if (!sensor)
 		return 0;
 	result = sep_sensor_irq_available_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -1010,7 +938,7 @@ void sep_sensor_irq_arm(void)
 	if (!sensor)
 		return;
 	sep_sensor_irq_arm_locked();
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 }
 
 int sep_sensor_irq_wait(unsigned int timeout_ms)
@@ -1021,7 +949,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_irq_wait_locked(timeout_ms);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -1033,7 +961,7 @@ int sep_sensor_xfer(const void *tx, void *rx, size_t len)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_xfer_locked(tx, rx, len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -1045,7 +973,7 @@ int sep_sensor_xfer_tx(const void *tx, size_t len)
 	if (!sensor)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?: sep_sensor_xfer_tx_locked(tx, len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 
@@ -1058,7 +986,7 @@ int sep_sensor_xfer2(const void *tx, size_t tx_len, void *rx, size_t rx_len)
 		return -ENODEV;
 	result = sep_sensor_awake_locked(sensor) ?:
 		 sep_sensor_xfer2_locked(tx, tx_len, rx, rx_len);
-	mutex_unlock(&sensor->lock);
+	sep_unlock_sensor(sensor);
 	return result;
 }
 

@@ -13,9 +13,8 @@ int copy_huge_pmd(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		  pmd_t *dst_pmd, pmd_t *src_pmd, unsigned long addr,
 		  struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma);
 bool huge_pmd_set_accessed(struct vm_fault *vmf);
-int copy_huge_pud(struct mm_struct *dst_mm, struct mm_struct *src_mm,
-		  pud_t *dst_pud, pud_t *src_pud, unsigned long addr,
-		  struct vm_area_struct *vma);
+int copy_huge_pud(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+		pud_t *dst_pud, pud_t *src_pud, unsigned long addr);
 
 #ifdef CONFIG_HAVE_ARCH_TRANSPARENT_HUGEPAGE_PUD
 void huge_pud_set_accessed(struct vm_fault *vmf, pud_t orig_pud);
@@ -360,12 +359,9 @@ struct thpsize {
  * Check whether THPs are explicitly disabled for this VMA, for example,
  * through madvise or prctl.
  */
-static inline bool vma_thp_disabled(struct vm_area_struct *vma,
+static inline bool __vma_thp_disabled(struct vm_area_struct *vma,
 		vm_flags_t vm_flags, bool forced_collapse)
 {
-	/* Native THP geometry and rmap cannot describe alternative user leaves. */
-	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
-		return true;
 	/* Are THPs disabled for this VMA? */
 	if (vm_flags & VM_NOHUGEPAGE)
 		return true;
@@ -385,6 +381,15 @@ static inline bool vma_thp_disabled(struct vm_area_struct *vma,
 	if (forced_collapse)
 		return false;
 	return mm_flags_test(MMF_DISABLE_THP_EXCEPT_ADVISED, vma->vm_mm);
+}
+
+static inline bool vma_thp_disabled(struct vm_area_struct *vma,
+		vm_flags_t vm_flags, bool forced_collapse)
+{
+	/* Native THP geometry and rmap cannot describe alternative user leaves. */
+	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
+		return true;
+	return __vma_thp_disabled(vma, vm_flags, forced_collapse);
 }
 
 static inline bool thp_disabled_by_hw(void)

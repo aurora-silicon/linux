@@ -42,6 +42,7 @@ static inline int
 mt7932_connect_auth(const struct cfg80211_connect_params *p)
 {
 	u32 versions = p->crypto.wpa_versions;
+	bool tkip_group = p->crypto.cipher_group == WLAN_CIPHER_SUITE_TKIP;
 
 	/* SAE offload clients use VERSION_3; older clients use VERSION_2.
 	 * A transition request can carry both. The selected AKM still owns
@@ -51,13 +52,20 @@ mt7932_connect_auth(const struct cfg80211_connect_params *p)
 	    (versions & ~(NL80211_WPA_VERSION_2 | NL80211_WPA_VERSION_3)) ||
 	    p->crypto.n_ciphers_pairwise != 1 ||
 	    p->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
-	    p->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP ||
+	    (p->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP && !tkip_group) ||
 	    p->crypto.n_akm_suites < 1)
 		return -EOPNOTSUPP;
 
 	if (p->channel && !mt7932_connect_band_allowed(p->channel->band,
 						       p->crypto.akm_suites[0], p->mfp,
 						       p->crypto.sae_pwe))
+		return -EOPNOTSUPP;
+
+	/* WPA/WPA2 mixed-mode APs pair a CCMP unicast key with a TKIP group
+	 * key. The firmware owns the handshake and both keys. Only plain
+	 * WPA2-PSK may do this; pairwise TKIP stays refused.
+	 */
+	if (tkip_group && p->crypto.akm_suites[0] != WLAN_AKM_SUITE_PSK)
 		return -EOPNOTSUPP;
 
 	switch (p->crypto.akm_suites[0]) {
@@ -119,6 +127,9 @@ static inline int mt7932_connect_psk_akm(u8 *body, size_t length, u32 akm)
 /* Validate the entire RSN payload before using capabilities for admission.
  * The group management suite defaults to BIP-CMAC-128 when omitted. Reject
  * unsupported explicit suites rather than letting firmware choose one.
+ * A WPA/WPA2 mixed-mode AP advertises a TKIP group cipher. Admit it for
+ * WPA2-PSK (AKM 2) only, as mt7932_connect_auth() does; the pairwise list
+ * must still offer CCMP.
  */
 static inline int mt7932_rsn_admit(const u8 *rsn, size_t length, u32 akm,
 				   enum nl80211_mfp mfp, bool *pmf)
@@ -126,11 +137,15 @@ static inline int mt7932_rsn_admit(const u8 *rsn, size_t length, u32 akm,
 	unsigned int count, i;
 	u16 caps = 0;
 	bool selected = false, ccmp = false;
+	u32 group;
 
 	*pmf = false;
 	if (mfp > NL80211_MFP_OPTIONAL || length < 8 ||
-	    get_unaligned_le16(rsn) != 1 ||
-	    get_unaligned_be32(rsn + 2) != WLAN_CIPHER_SUITE_CCMP)
+	    get_unaligned_le16(rsn) != 1)
+		return -EINVAL;
+	group = get_unaligned_be32(rsn + 2);
+	if (group != WLAN_CIPHER_SUITE_CCMP &&
+	    (group != WLAN_CIPHER_SUITE_TKIP || akm != WLAN_AKM_SUITE_PSK))
 		return -EINVAL;
 	rsn += 6;
 	length -= 6;
@@ -290,26 +305,74 @@ struct mt7932_peer_ids {
 	u8 station[2], wtbl[4];
 };
 
-/* Firmware owns association IE generation. iwd always declares BSS transition
- * and FILS capability bits even for ordinary OPEN authentication. Accept only
- * those declarations (or zero subsets), not a FILS operation or arbitrary IE
- * carriage request. The generated capabilities are reported separately.
+/* WAPI uses element 68, which IEEE 802.11 assigns to BSS AC Access Delay, an
+ * element only an AP sends. OSEN is the Wi-Fi Alliance OSU Server-only
+ * authenticated layer 2 Encryption Network element.
+ */
+#define MT7932_EID_WAPI			68
+#define MT7932_OUI_TYPE_WFA_OSEN	0x12
+
+/* Firmware builds the association request on every arm, so the OPEN arm
+ * ignores the capability declarations a supplicant adds to the connect IEs,
+ * as the PSK, SAE and OWE arms do: Extended Capabilities and Supported
+ * Operating Classes from wpa_supplicant (and MBO-OCE when it is built with
+ * MBO), Extended Capabilities and RM Enabled Capabilities from iwd. Refuse a
+ * malformed list and the elements that ask for security or an authentication
+ * this arm can't provide: RSN, RSNXE, WPA, WAPI, OSEN, FT, OWE Diffie-Hellman,
+ * FILS and the WPS element that starts a Wi-Fi Protected Setup exchange. The
+ * request the firmware sent is reported separately.
  */
 static inline bool mt7932_open_ies(const u8 *ies, size_t length)
 {
-	unsigned int i;
+	const struct element *elem;
 
 	if (!length)
 		return true;
-	if (!ies || length != 12 || ies[0] != 127 || ies[1] != 10)
+	if (!ies)
 		return false;
-	for (i = 0; i < 10; i++) {
-		u8 allowed = i == 2 ? 8 : i == 9 ? 1 : 0;
+	for_each_element(elem, ies, length) {
+		const u8 *data = elem->data;
+		u32 oui;
 
-		if (ies[i + 2] & ~allowed)
+		switch (elem->id) {
+		case WLAN_EID_RSN:
+		case WLAN_EID_RSNX:
+		case WLAN_EID_MOBILITY_DOMAIN:
+		case WLAN_EID_FAST_BSS_TRANSITION:
+		case MT7932_EID_WAPI:
 			return false;
+		case WLAN_EID_VENDOR_SPECIFIC:
+			if (elem->datalen < 4)
+				break;
+			oui = get_unaligned_be24(data);
+			if (oui == WLAN_OUI_MICROSOFT &&
+			    (data[3] == WLAN_OUI_TYPE_MICROSOFT_WPA ||
+			     data[3] == WLAN_OUI_TYPE_MICROSOFT_WPS))
+				return false;
+			if (oui == WLAN_OUI_WFA && data[3] == MT7932_OUI_TYPE_WFA_OSEN)
+				return false;
+			break;
+		case WLAN_EID_EXTENSION:
+			/* An extension element starts with its extended ID. */
+			if (!elem->datalen)
+				return false;
+			switch (data[0]) {
+			case WLAN_EID_EXT_FILS_REQ_PARAMS:
+			case WLAN_EID_EXT_FILS_KEY_CONFIRM:
+			case WLAN_EID_EXT_FILS_SESSION:
+			case WLAN_EID_EXT_FILS_HLP_CONTAINER:
+			case WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN:
+			case WLAN_EID_EXT_KEY_DELIVERY:
+			case WLAN_EID_EXT_FILS_WRAPPED_DATA:
+			case WLAN_EID_EXT_FILS_PUBLIC_KEY:
+			case WLAN_EID_EXT_FILS_NONCE:
+			case WLAN_EID_EXT_DH_PARAMETER:
+				return false;
+			}
+			break;
+		}
 	}
-	return true;
+	return for_each_element_completed(elem, ies, length);
 }
 
 /* Bounded, nonsecret subset of firmware-generated request IEs. Unknown/vendor
@@ -416,7 +479,7 @@ static inline void mt7932_connect_sae_body(u8 *body, const u8 *password,
  * Caller owns identities/resources and validated BSS state. Never log this
  * body: it carries the PMK.
  */
-static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
+static inline int mt7932_connect_body(u8 *body, size_t length, const u8 *ssid,
 				      size_t ssid_length, const u8 pmk[32], const u8 bssid[6],
 				      enum nl80211_band band, u8 channel,
 				      unsigned int listen_interval, u8 connection_flags,
@@ -434,7 +497,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 		     sae_pwd_length < MT7932_SAE_PASSWORD_MIN ||
 		     sae_pwd_length > MT7932_SAE_PASSWORD_MAX)) ||
 	    (sae_pwd && !sae) ||
-	    capacity < 856 || !ssid_length || ssid_length > 32 ||
+	    (length != MT7932_JOIN_BASE && length != MT7932_JOIN_EXTENDED) ||
+	    !ssid_length || ssid_length > 32 ||
 	    !mt7932_channel_band(band, channel) ||
 	    (band == NL80211_BAND_6GHZ && !sae && !owe) || connection_flags > 63 || (bssid[0] & 1))
 		return -EINVAL;
@@ -448,7 +512,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 			if (resources[i] == resources[j])
 				return -EINVAL;
 	}
-	memset(body, 0, 856);
+	/* A fresh join has no roaming groups. Clear the entire optional tail. */
+	memset(body, 0, length);
 	/* NORMAL25G83 original strict keyless OPEN branch, without optional
 	 * automatic-authentication policy. Keep this coherent version/auth/
 	 * policy tuple together; no dummy keys or stale security state.
@@ -493,8 +558,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 	memcpy(body + 0x348, ids->wtbl, 4);
 	body[0x354] = 1;
 	ret = open || owe || sae ? 0 :
-		mt7932_connect_binary_pmk(body, capacity, pmk, 32);
-	return ret ? ret : 856;
+		mt7932_connect_binary_pmk(body, length, pmk, 32);
+	return ret ? ret : (int)length;
 }
 
 static inline void mt7932_peer_queue(u8 body[32], u8 station, bool bind)

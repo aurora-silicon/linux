@@ -18,9 +18,16 @@ struct apple_pmp_sensor_data {
 	struct device *dev;
 };
 
+/*
+ * Whether the PMP at @np publishes the T8132 GPU thermal-protection lease for
+ * apple_pmp_gpu_get() (other supported PMPs still register read-only hwmon
+ * temperature sensors for apple_pmp_telemetry_get_hotspot()).
+ */
+bool apple_pmp_telemetry_supported(const struct device_node *np);
 int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 			       size_t size, void __iomem *asc);
 void apple_pmp_telemetry_stop(struct device *dev);
+void apple_pmp_telemetry_unregister(struct device *dev);
 
 /* The GPU consumer is resolved through its apple,pmp phandle. No consumer
  * retains a pointer into the removable thermal policy or its work items.

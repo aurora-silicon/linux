@@ -365,12 +365,18 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 		}
 
 		xhci->shared_hcd->tpl_support = hcd->tpl_support;
+		if (priv && priv->skip_usb3_phy_init)
+			xhci->shared_hcd->skip_phy_initialization = 1;
 	}
 
 	usb3_hcd = xhci_get_usb3_hcd(xhci);
 	if (usb3_hcd && GET_MAX_PSA_SIZE(xhci->hcc_params) >= 4 &&
 	    !(xhci->quirks & XHCI_BROKEN_STREAMS))
 		usb3_hcd->can_do_streams = 1;
+
+	if (usb3_hcd)
+		usb3_hcd->usb3_hub_no_u1 =
+			device_property_read_bool(&pdev->dev, "xhci-usb3-hub-no-u1");
 
 	if (xhci->shared_hcd) {
 		xhci->shared_hcd->rsrc_start = hcd->rsrc_start;

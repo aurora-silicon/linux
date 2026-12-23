@@ -28,10 +28,10 @@ struct hw {
 struct apple_atcphy {
 	struct hw *hw;
 	int lock;
-	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty,
+	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty, pipe_dirty,
 		pipe_pending;
-	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off,
-		t8132_suspended;
+	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off, pd_state_forgotten,
+		t8132_suspended, cio_sleep_planned, pd_hold_sleep;
 	unsigned int pipe_state;
 	enum atcphy_mode mode;
 	struct atcphy_cio_sleep cio_sleep;
@@ -41,7 +41,7 @@ struct apple_atcphy {
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned int tunnel_source[2];
 };
-static int apple_atc_usb3_phy_ops, wrong_ops;
+static int apple_atc_usb3_phy_ops, apple_atc_usb2_phy_ops, wrong_ops;
 struct phy {
 	const void *ops;
 	struct apple_atcphy *data;
@@ -50,6 +50,14 @@ static struct apple_atcphy *phy_get_drvdata(struct phy *phy)
 {
 	return phy->data;
 }
+
+static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
+{
+	return phy && phy->ops == &apple_atc_usb2_phy_ops ? phy_get_drvdata(phy) : NULL;
+}
+
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
 static bool atcphy_mode_is_cio(enum atcphy_mode mode)
@@ -266,7 +274,7 @@ int main(void)
 		assert(!apple_atcphy_cio_finish(&phy));
 		cases++;
 	}
-	for (unsigned int bad = 0; bad < 8; bad++) {
+	for (unsigned int bad = 0; bad < 9; bad++) {
 		reset(false, 0);
 		if (bad == 0)
 			atc.t8132_common_owned = false;
@@ -284,7 +292,52 @@ int main(void)
 			phy.ops = &wrong_ops;
 		if (bad == 7)
 			pm_suspend_target_state = 0;
+		/* A suspend-to-idle keeps the link unless its router's owner planned the sleep */
+		if (bad == 8)
+			pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 		assert(apple_atcphy_cio_prepare(&phy) < 0 && !reads && !writes);
+		cases++;
+	}
+	{
+		/*
+		 * A planned suspend-to-idle takes the CIO sleep: without a domain hold it
+		 * powers the PHY down as a deep sleep does; with pd_hold_sleep armed it
+		 * leaves the PHY and its tunnel clocks on across the freeze and clears the
+		 * hold flag at finish.
+		 */
+		struct phy usb2 = { .ops = &apple_atc_usb2_phy_ops, .data = &atc };
+
+		reset(false, 0);
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		assert(!apple_atcphy_cio_sleep_planned(&usb2));
+		apple_atcphy_cio_sleep_plan(&usb2, true);
+		assert(!apple_atcphy_cio_sleep_planned(&usb2));
+		assert(!apple_atcphy_cio_sleep_planned(&phy));
+		apple_atcphy_cio_sleep_plan(&phy, true);
+		assert(apple_atcphy_cio_sleep_planned(&usb2));
+		assert(!apple_atcphy_cio_prepare(&phy) && atc.cio_sleep.prepared);
+		assert(!apple_atcphy_cio_off(&phy) && atc.cio_sleep.off);
+		assert(!apple_atcphy_cio_on(&phy) && atc.cio_sleep.restored);
+		assert(!apple_atcphy_cio_finish(&phy) && !atc.cio_sleep.prepared);
+		apple_atcphy_cio_sleep_plan(&phy, false);
+		assert(!apple_atcphy_cio_sleep_planned(&usb2));
+		assert(apple_atcphy_cio_prepare(&phy) == -EOPNOTSUPP);
+		cases++;
+
+		reset(false, 3);
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		apple_atcphy_cio_sleep_plan(&phy, true);
+		assert(!apple_atcphy_cio_prepare(&phy) && atc.cio_sleep.prepared);
+		atc.pd_hold_sleep = true;
+		assert(!apple_atcphy_cio_off(&phy));
+		assert(!writes && !stop_calls && !atc.cio_sleep.changed && !atc.cio_sleep.off);
+		assert(regs[ATCPHY_POWER_CTRL / 4] == 0x1b);
+		assert(atc.tunnel_users == 3 && atc.tunnel_clock_on && atc.tunnel_rate == 0x1e);
+		assert(!apple_atcphy_cio_on(&phy));
+		assert(!writes && !start_calls && !atc.cio_sleep.restored);
+		assert(!apple_atcphy_cio_finish(&phy) && !atc.cio_sleep.prepared &&
+		       !atc.pd_hold_sleep);
+		apple_atcphy_cio_sleep_plan(&phy, false);
 		cases++;
 	}
 	for (unsigned int bit = 0; bit < 2; bit++) {

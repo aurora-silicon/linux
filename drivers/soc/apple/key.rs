@@ -72,7 +72,13 @@ pub(crate) const IFACE_VERSION: u32 = 4;
 pub(crate) const FEATURE_CANCEL: u32 = 1;
 /// `INFO.features`: `SEAL` and `UNSEAL` are available.
 pub(crate) const FEATURE_SEAL: u32 = 2;
-const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL;
+/// `INFO.features`: `ATTEST` (`IOC_ATTEST`) is available (read-only `oska`
+/// attestation of a caller-owned identity-bag ref-key handle).
+pub(crate) const FEATURE_ATTEST: u32 = 0x40;
+/// `INFO.features`: `SYSKEY_PUB` (`oskgp`) and `SYSKEY_CERT` (`oskc2`) are
+/// available (read-only committed/factory system-key queries).
+pub(crate) const FEATURE_SYSKEY_INFO: u32 = 0x80;
+const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO;
 /// `INFO.features` (version 4): `CREATE_USER`, `SIGN_PASSWORD` and
 /// `UNSEAL_PASSWORD` are available (per-user key bags: the variant-5 key
 /// store only).
@@ -82,7 +88,11 @@ pub(crate) const FEATURE_PASSWORD: u32 = 4;
 /// while the bag is loaded (the wrapped bag carries no count and the
 /// enclave keeps no anti-replay record for it), so a FIDO PIN retry budget
 /// built on it would not be root-proof. aurora-fido offers no PIN without it.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
+/// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
+/// are accepted, as `key_device` gates them.
+pub(crate) const FEATURE_CONTEXTS: u32 = 0x20;
 /// The longest password `SIGN_PASSWORD` / `UNSEAL_PASSWORD` take, as the
 /// key-bag ioctls.
 pub(crate) const PASSWORD_MAX: usize = crate::userbag::SECRET_MAX;
@@ -96,6 +106,28 @@ pub(crate) const HANDLE_MAX: usize = 2048;
 pub(crate) const PUB_LEN: usize = 65;
 pub(crate) const DIGEST_LEN: usize = 32;
 pub(crate) const SIG_MAX: usize = 72;
+/// Bounds for read-only `ATTEST` (`oska`) and `SYSKEY_*` (`oskgp`/`oskc2`) buffers.
+pub(crate) const ATTEST_SALT_MAX: usize = 64;
+pub(crate) const ATTEST_DATA_MAX: usize = 512;
+pub(crate) const ATTEST_MAX: usize = 4096;
+pub(crate) const SYSKEY_PUB_MAX: usize = 128;
+/// Covers full SKS outbound `oskc2` blobs (~11.5-13.1 KiB with embedded img4m)
+/// while keeping `size_of::<SyskeyCert>()` (16352 B) within 14-bit `_IOC_SIZE`.
+pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
+
+/// System key types (`skt` wire values).
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
+pub(crate) const ATTEST_KEY_UIK: u32 = crate::refkey::ATTEST_KEY_UIK;
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) const SYSKEY_OIK: u32 = crate::refkey::SYSKEY_OIK;
+pub(crate) const ATTEST_KEY_DAK: u32 = crate::refkey::ATTEST_KEY_DAK;
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
+/// System key generations (`skg` wire values): factory (1, SIK) and committed (2).
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
+pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
 
 /// `CREATE` flag: signing needs a Touch ID match of a currently enrolled
 /// finger, enforced by the enclave.
@@ -139,7 +171,24 @@ pub(crate) fn create_policy(flags: u32) -> Result<Policy> {
 /// none until this long has passed; one capture itself waits up to a minute.
 const TOUCH_WAIT_MS: u64 = 60_000;
 
-const MAGIC: u32 = 0xB1;
+/// Whether the capture a verify is waiting on is still wanted.
+///
+/// While a touch-gated `/dev/sep-key` call owns the capture (`key_wait`), it
+/// is wanted until that call ends (`key_ended`: `CANCEL`, a signal, the
+/// driver going away) or `/dev/sep-bio` starts an enrolment or a verify of
+/// its own (`bio_live`). The call holds the sensor lock, so that capture's
+/// work item can only be queued behind it: the call gives the sensor up
+/// rather than keep a login prompt waiting for the rest of its minute.
+/// Otherwise the capture is `/dev/sep-bio`'s and lives as its session says.
+pub(crate) fn touch_capture_wanted(key_wait: bool, key_ended: bool, bio_live: bool) -> bool {
+    if key_wait {
+        !key_ended && !bio_live
+    } else {
+        bio_live
+    }
+}
+
+pub(crate) const MAGIC: u32 = 0xB1;
 
 /// Handle header: `"SEPK"`, version, flags, reserved u16, blob length (LE u32).
 const HANDLE_MAGIC: &[u8; 4] = b"SEPK";
@@ -249,6 +298,70 @@ pub(crate) struct SignPassword {
 pub(crate) struct UnsealPassword {
     pub(crate) seal: Seal,
     pub(crate) password: Password,
+}
+
+/// Read-only system-key attestation (`oska`) of a caller-owned identity-bag
+/// `/dev/sep-key` handle under committed UIK (`2, 2`) or DAK (`9, 2`).
+#[repr(C)]
+pub(crate) struct Attest {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: `ATTEST_KEY_UIK` (2) or `ATTEST_KEY_DAK` (9).
+    pub(crate) system_key_type: u32,
+    /// In: `ATTEST_GEN_COMMITTED` (2).
+    pub(crate) system_key_gen: u32,
+    /// In: byte length of `handle`.
+    pub(crate) handle_len: u32,
+    /// In: byte length of optional `salt` (`0..=ATTEST_SALT_MAX`).
+    pub(crate) salt_len: u32,
+    /// In: byte length of optional `data` (`0..=ATTEST_DATA_MAX`).
+    pub(crate) data_len: u32,
+    /// Out: byte length written into `attestation`.
+    pub(crate) attestation_len: u32,
+    /// In: 0.
+    pub(crate) reserved: u32,
+    pub(crate) handle: [u8; HANDLE_MAX],
+    pub(crate) salt: [u8; ATTEST_SALT_MAX],
+    pub(crate) data: [u8; ATTEST_DATA_MAX],
+    pub(crate) attestation: [u8; ATTEST_MAX],
+}
+
+/// Read-only system-key public-key query (`oskgp`) for an allowlisted
+/// committed or factory system key.
+#[repr(C)]
+pub(crate) struct SyskeyPub {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: `SYSKEY_SIK` (1), `ATTEST_KEY_UIK` (2), `SYSKEY_OIK` (6),
+    /// `ATTEST_KEY_DAK` (9), or `SYSKEY_SDAK` (10).
+    pub(crate) system_key_type: u32,
+    /// In: `SYSKEY_GEN_FACTORY` (1, SIK only) or `ATTEST_GEN_COMMITTED` (2).
+    pub(crate) system_key_gen: u32,
+    /// Out: byte length written into `public_key` (65 for P-256, 97 for P-384).
+    pub(crate) pub_len: u32,
+    /// In: `[0, 0]`.
+    pub(crate) reserved: [u32; 2],
+    pub(crate) public_key: [u8; SYSKEY_PUB_MAX],
+}
+
+/// Read-only system-key certification query (`oskc2`) for an allowlisted
+/// committed or factory system key, with an optional bounded `salt`.
+#[repr(C)]
+pub(crate) struct SyskeyCert {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: allowlisted `skt`.
+    pub(crate) system_key_type: u32,
+    /// In: allowlisted `skg` (`1` for SIK, `2` for UIK/OIK/DAK/SDAK).
+    pub(crate) system_key_gen: u32,
+    /// In: byte length of optional `salt` (`0..=ATTEST_SALT_MAX`).
+    pub(crate) salt_len: u32,
+    /// Out: byte length written into `cert`.
+    pub(crate) cert_len: u32,
+    /// In: `[0, 0, 0]`.
+    pub(crate) reserved: [u32; 3],
+    pub(crate) salt: [u8; ATTEST_SALT_MAX],
+    pub(crate) cert: [u8; SYSKEY_CERT_MAX],
 }
 
 /// Test only (module parameter `key_selftest`, root): sign with a
@@ -380,6 +493,9 @@ static_assert!(core::mem::size_of::<Seal>() == 2384);
 static_assert!(core::mem::size_of::<CreateUser>() == 2128);
 static_assert!(core::mem::size_of::<SignPassword>() == 2164 + 8 + PASSWORD_MAX);
 static_assert!(core::mem::size_of::<UnsealPassword>() == 2384 + 8 + PASSWORD_MAX);
+static_assert!(core::mem::size_of::<Attest>() == 32 + HANDLE_MAX + ATTEST_SALT_MAX + ATTEST_DATA_MAX + ATTEST_MAX);
+static_assert!(core::mem::size_of::<SyskeyPub>() == 24 + SYSKEY_PUB_MAX);
+static_assert!(core::mem::size_of::<SyskeyCert>() == 32 + ATTEST_SALT_MAX + SYSKEY_CERT_MAX);
 
 // SAFETY: `repr(C)` with no padding (the asserts above), so each value is a
 // faithful byte image and every bit pattern is a valid value.
@@ -416,6 +532,18 @@ unsafe impl kernel::transmute::FromBytes for SignPassword {}
 unsafe impl kernel::transmute::AsBytes for UnsealPassword {}
 // SAFETY: as above.
 unsafe impl kernel::transmute::FromBytes for UnsealPassword {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for Attest {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for Attest {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for SyskeyPub {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for SyskeyPub {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for SyskeyCert {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for SyskeyCert {}
 
 pub(crate) const IOC_INFO: u32 = _IOR::<Info>(MAGIC, 0x20);
 pub(crate) const IOC_CREATE: u32 = _IOWR::<Create>(MAGIC, 0x21);
@@ -428,6 +556,9 @@ pub(crate) const IOC_UNSEAL: u32 = _IOWR::<Seal>(MAGIC, 0x27);
 pub(crate) const IOC_CREATE_USER: u32 = _IOWR::<CreateUser>(MAGIC, 0x28);
 pub(crate) const IOC_SIGN_PASSWORD: u32 = _IOWR::<SignPassword>(MAGIC, 0x29);
 pub(crate) const IOC_UNSEAL_PASSWORD: u32 = _IOWR::<UnsealPassword>(MAGIC, 0x2a);
+pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x2b);
+pub(crate) const IOC_SYSKEY_PUB: u32 = _IOWR::<SyskeyPub>(MAGIC, 0x2c);
+pub(crate) const IOC_SYSKEY_CERT: u32 = _IOWR::<SyskeyCert>(MAGIC, 0x2d);
 
 /// A sealed secret's plaintext never outlives the request that carries it:
 /// `SEAL` brings it in, `UNSEAL` takes it out.
@@ -493,6 +624,9 @@ pub(crate) enum KeyRequest {
     CreateUser(KBox<CreateUser>),
     SignPassword(KBox<SignPassword>),
     UnsealPassword(KBox<UnsealPassword>),
+    Attest(KBox<Attest>),
+    SyskeyPub(KBox<SyskeyPub>),
+    SyskeyCert(KBox<SyskeyCert>),
 }
 
 /// The enclave record in a request's handle, refused unless it is a ref-key
@@ -584,6 +718,56 @@ pub(crate) fn check_password(pw: &Password) -> Result<&[u8]> {
     Ok(&pw.bytes[..n])
 }
 
+/// Validates a read-only `ATTEST` request before touching the enclave:
+/// zero flags/reserved, strictly allowlisted `(skt, skg)`, bounded optional
+/// `salt`/`data`, and an identity-bag (v1) ref-key handle carrying a public point.
+pub(crate) fn check_attest(req: &Attest) -> Result<(&[u8], &[u8], &[u8])> {
+    if req.flags != 0 || req.reserved != 0 {
+        return Err(EINVAL);
+    }
+    if !matches!(req.system_key_type, ATTEST_KEY_UIK | ATTEST_KEY_DAK)
+        || req.system_key_gen != ATTEST_GEN_COMMITTED
+    {
+        return Err(EINVAL);
+    }
+    let salt_len = req.salt_len as usize;
+    let data_len = req.data_len as usize;
+    if salt_len > ATTEST_SALT_MAX || data_len > ATTEST_DATA_MAX {
+        return Err(EINVAL);
+    }
+    let h = checked_record(&req.handle, req.handle_len)?;
+    if h.uid.is_some() {
+        return Err(EINVAL);
+    }
+    Ok((h.blob, &req.salt[..salt_len], &req.data[..data_len]))
+}
+
+/// Validates a read-only `SYSKEY_PUB` (`oskgp`) request before touching the enclave.
+pub(crate) fn check_syskey_pub(req: &SyskeyPub) -> Result<(u32, u32)> {
+    if req.flags != 0 || req.reserved != [0; 2] {
+        return Err(EINVAL);
+    }
+    if !crate::refkey::syskey_readonly_allowed(req.system_key_type, req.system_key_gen) {
+        return Err(EINVAL);
+    }
+    Ok((req.system_key_type, req.system_key_gen))
+}
+
+/// Validates a read-only `SYSKEY_CERT` (`oskc2`) request before touching the enclave.
+pub(crate) fn check_syskey_cert(req: &SyskeyCert) -> Result<(u32, u32, &[u8])> {
+    if req.flags != 0 || req.reserved != [0; 3] {
+        return Err(EINVAL);
+    }
+    if !crate::refkey::syskey_readonly_allowed(req.system_key_type, req.system_key_gen) {
+        return Err(EINVAL);
+    }
+    let salt_len = req.salt_len as usize;
+    if salt_len > ATTEST_SALT_MAX {
+        return Err(EINVAL);
+    }
+    Ok((req.system_key_type, req.system_key_gen, &req.salt[..salt_len]))
+}
+
 /// Copies in and checks the request `cmd` at `arg`. This is the whole of
 /// what `/dev/sep-key` does with user memory before it acts.
 pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
@@ -634,10 +818,26 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
             check_password_handle(&check_unseal(&req.seal)?.0)?;
             KeyRequest::UnsealPassword(req)
         }
+        IOC_ATTEST => {
+            let req = read_user_boxed::<Attest>(user)?;
+            check_attest(&req)?;
+            KeyRequest::Attest(req)
+        }
+        IOC_SYSKEY_PUB => {
+            let req = read_user_boxed::<SyskeyPub>(user)?;
+            check_syskey_pub(&req)?;
+            KeyRequest::SyskeyPub(req)
+        }
+        IOC_SYSKEY_CERT => {
+            let req = read_user_boxed::<SyskeyCert>(user)?;
+            check_syskey_cert(&req)?;
+            KeyRequest::SyskeyCert(req)
+        }
         _ => return Err(ENOTTY),
     })
 }
 
+#[cfg(CONFIG_KUNIT)]
 pub(crate) fn info() -> Info {
     info_for(false)
 }
@@ -706,11 +906,23 @@ pub(crate) struct Handle<'a> {
 
 /// Either handle version. Version 2 is only `HANDLE_USER_BAG`.
 pub(crate) fn decode_any_handle(handle: &[u8; HANDLE_MAX], len: u32) -> Result<Handle<'_>> {
+    let len = len as usize;
+    if len > HANDLE_MAX {
+        return Err(EINVAL);
+    }
+    decode_any_handle_bytes(&handle[..len])
+}
+
+/// As `decode_any_handle`, for a handle copied to exactly its length.
+pub(crate) fn decode_any_handle_bytes(handle: &[u8]) -> Result<Handle<'_>> {
+    if handle.len() < 5 {
+        return Err(EINVAL);
+    }
     if handle[4] != HANDLE_VERSION_USER {
-        let (blob, flags) = decode_handle(handle, len)?;
+        let (blob, flags) = decode_handle_bytes(handle)?;
         return Ok(Handle { blob, flags, uid: None });
     }
-    let len = len as usize;
+    let len = handle.len();
     if !(HANDLE_HEADER_USER + 1..=HANDLE_MAX).contains(&len)
         || &handle[..4] != HANDLE_MAGIC
         || (handle[5] != HANDLE_USER_BAG && handle[5] != HANDLE_USER_BAG | HANDLE_USER_PLAIN)
@@ -768,6 +980,12 @@ pub(crate) fn require_admin_or(uid: u32) -> Result<()> {
 /// authenticated; the enclave enforces the record's own list either way.
 pub(crate) fn decode_handle(handle: &[u8; HANDLE_MAX], len: u32) -> Result<(&[u8], u8)> {
     let len = len as usize;
+    if len > HANDLE_MAX { return Err(EINVAL); }
+    decode_handle_bytes(&handle[..len])
+}
+
+pub(crate) fn decode_handle_bytes(handle: &[u8]) -> Result<(&[u8], u8)> {
+    let len = handle.len();
     if !(HANDLE_HEADER + 1..=HANDLE_MAX).contains(&len) {
         return Err(EINVAL);
     }
@@ -803,6 +1021,49 @@ pub(crate) fn put_secret(secret: &[u8], out: &mut Seal) -> Result<()> {
     out.secret.fill(0);
     out.secret[..secret.len()].copy_from_slice(secret);
     out.secret_len = secret.len() as u32;
+    Ok(())
+}
+
+/// Copies a DER system-key attestation blob into the reply; refuses empty
+/// payloads with `EIO` and oversized payloads with `EMSGSIZE`.
+pub(crate) fn put_attestation(blob: &[u8], out: &mut Attest) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > ATTEST_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.attestation.fill(0);
+    out.attestation[..blob.len()].copy_from_slice(blob);
+    out.attestation_len = blob.len() as u32;
+    Ok(())
+}
+
+/// Copies a system-key public point (`oskgp`) into the reply.
+pub(crate) fn put_syskey_pub(blob: &[u8], out: &mut SyskeyPub) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > SYSKEY_PUB_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.public_key.fill(0);
+    out.public_key[..blob.len()].copy_from_slice(blob);
+    out.pub_len = blob.len() as u32;
+    Ok(())
+}
+
+/// Copies a system-key certification blob (`oskc2`) into the reply.
+pub(crate) fn put_syskey_cert(blob: &[u8], out: &mut SyskeyCert) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > SYSKEY_CERT_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.cert.fill(0);
+    out.cert[..blob.len()].copy_from_slice(blob);
+    out.cert_len = blob.len() as u32;
     Ok(())
 }
 
@@ -911,6 +1172,13 @@ pub(crate) enum TouchOp {
 /// operation with. Only an outright refusal by the enclave (`EKEYREJECTED`:
 /// it performed nothing) hands the grant back, once, for the one retry
 /// the verify makes after it completes the evaluation.
+///
+/// The retry is not one the enclave protocol asks for: the operation runs
+/// first where macOS runs it (after MATCH_CANCEL, before the evaluation is
+/// completed), and again after the completion only because which of the two
+/// the enclave accepts has not been measured. Either way at most one
+/// operation runs per match. Tracked in
+/// <https://github.com/aurora-silicon/linux/issues/2324>.
 pub(crate) struct KeyGrant {
     op: TouchOp,
     /// The user bag the record lives under (`HANDLE_USER_BAG`), if any.
@@ -957,37 +1225,74 @@ impl KeyGrant {
 
 /// Deletes an enclave credential context.
 pub(crate) trait ContextDelete {
-    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()>;
 }
 
 impl ContextDelete for SepData {
-    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) {
-        self.close_unlock_evaluation(handle);
+    fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+        let result = latch_failed_delete(&self.key_context_failed, self.delete_unlock_evaluation(handle));
+        if result.is_err() {
+            dev_warn_ratelimited!(self.dev, "sep-key: a key context was not deleted; private key operations disabled until reboot\n");
+        }
+        result
     }
 }
 
-/// A credential context the kernel opened for one operation: deleted when
-/// this is dropped, on every path out of the code that owns it (success,
-/// error, cancel, timeout, signal). Its handle never leaves the kernel.
+/// A key operation's context that could not be deleted may still authorize
+/// the key it was opened for, so /dev/sep-key stops until reboot. A Touch ID
+/// unlock evaluation that /dev/sep-bio fails to delete authorizes no key and
+/// is only logged (`close_unlock_evaluation`).
+fn latch_failed_delete(failed: &kernel::sync::atomic::Atomic<bool>, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        failed.store(true, Relaxed);
+    }
+    result
+}
+
+/// An owned credential, disposed on every exit unless ownership transfers
+/// to a retained context. Its handle never leaves the kernel.
 pub(crate) struct OwnedContext<'a, D: ContextDelete + ?Sized> {
     owner: &'a D,
     handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN],
+    disposed: bool,
 }
 
 impl<'a, D: ContextDelete + ?Sized> OwnedContext<'a, D> {
     pub(crate) fn new(owner: &'a D, handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Self {
-        OwnedContext { owner, handle }
+        OwnedContext { owner, handle, disposed: false }
     }
 
     pub(crate) fn handle(&self) -> &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
         &self.handle
     }
+
+    pub(crate) fn into_handle(mut self) -> [u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
+        self.disposed = true;
+        let handle = self.handle;
+        crate::image::wipe(&mut self.handle);
+        handle
+    }
+
+    fn dispose(&mut self) -> Result<()> {
+        if self.disposed {
+            return Ok(());
+        }
+        self.disposed = true;
+        let result = self.owner.delete_context(&self.handle);
+        crate::image::wipe(&mut self.handle);
+        result
+    }
+
+    /// Dispose before publishing the result. Failure drops any owned output.
+    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        self.dispose()?;
+        result
+    }
 }
 
 impl<D: ContextDelete + ?Sized> Drop for OwnedContext<'_, D> {
     fn drop(&mut self) {
-        self.owner.delete_context(&self.handle);
-        crate::image::wipe(&mut self.handle);
+        let _ = self.dispose();
     }
 }
 
@@ -1020,6 +1325,8 @@ pub(crate) struct KeyTouch {
     probe: Option<Probe>,
     again: Option<Result<crate::Secret>>,
     again_status: i32,
+    authorization: Option<kernel::sync::Arc<crate::key_request::Request>>,
+    retained: Option<crate::key_context::Credential>,
 }
 
 impl KeyTouch {
@@ -1050,6 +1357,8 @@ impl KeyTouch {
             probe: None,
             again: None,
             again_status: 0,
+            authorization: None,
+            retained: None,
         })
     }
 
@@ -1185,10 +1494,16 @@ mod tests {
         assert_eq!(i.version, 4);
         assert_eq!(info_for(true).features, i.features | FEATURE_PASSWORD);
         assert_eq!(info_for(true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
-        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL);
+        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
         assert_eq!(IOC_CANCEL, 0xb125);
         assert_eq!(IOC_SEAL >> 16 & 0x3fff, 2384);
         assert_eq!(IOC_UNSEAL & 0xff, 0x27);
+        assert_eq!(IOC_ATTEST & 0xff, 0x2b);
+        assert_eq!(IOC_ATTEST >> 16 & 0x3fff, 6752);
+        assert_eq!(IOC_SYSKEY_PUB & 0xff, 0x2c);
+        assert_eq!(IOC_SYSKEY_PUB >> 16 & 0x3fff, 152);
+        assert_eq!(IOC_SYSKEY_CERT & 0xff, 0x2d);
+        assert_eq!(IOC_SYSKEY_CERT >> 16 & 0x3fff, 16352);
     }
 
     #[test]
@@ -1314,6 +1629,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bio_capture_takes_the_sensor_from_a_key_touch_wait() {
+        // A touch-gated call waits alone: its capture is wanted.
+        assert!(touch_capture_wanted(true, false, false));
+        // /dev/sep-bio starts a verify or an enrolment behind it: the call
+        // gives the sensor up at once.
+        assert!(!touch_capture_wanted(true, false, true));
+        // CANCEL, a signal or shutdown ends the wait, also while a
+        // /dev/sep-bio capture is queued behind it.
+        assert!(!touch_capture_wanted(true, true, false));
+        assert!(!touch_capture_wanted(true, true, true));
+        // No touch-gated call: the capture is /dev/sep-bio's own.
+        assert!(touch_capture_wanted(false, false, true));
+        assert!(!touch_capture_wanted(false, false, false));
+    }
+
+    #[test]
     fn version_4_ioctls_have_their_sizes() {
         assert_eq!(IOC_CREATE_USER & 0xff, 0x28);
         assert_eq!(IOC_SIGN_PASSWORD >> 16 & 0x3fff, (2164 + 8 + PASSWORD_MAX) as u32);
@@ -1333,26 +1664,13 @@ mod tests {
 
 impl SepData {
     pub(crate) fn register_key(&self) -> Result<()> {
-        let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        self.publish_chardev(&self.key_dev, || {
-            // SAFETY: as in `register_bio`: `remove()` drops the registration
-            // before the `Arc` that keeps `ctx` alive, and the shim's unregister
-            // waits for running ioctls and clears the stored context before
-            // any later callback. Ioctls run concurrently: a touch-gated SIGN or
-            // UNSEAL sleeps up to a minute, and CANCEL must reach it meanwhile.
-            // They serialise on `catacomb_writer`; CANCEL only sets a flag.
-            unsafe {
-                crate::shim::BioChardev::register_concurrent(
-                    DEVICE_NAME,
-                    DEVICE_MODE,
-                    ctx,
-                    key_open_trampoline,
-                    key_release_trampoline,
-                    key_ioctl_trampoline,
-                    key_ready_trampoline,
-                )
-            }
-        })?;
+        let mut device = self.key_dev.lock();
+        if self.shutting_down.load(Relaxed) { return Err(ENODEV); }
+        if device.is_none() {
+            // SAFETY: remove drops the registration before the driver Arc.
+            // Every successful open acquires its own reference.
+            *device = Some(unsafe { crate::key_device::Registration::new(self)? });
+        }
         Ok(())
     }
 
@@ -1360,12 +1678,67 @@ impl SepData {
     /// touch-gated signature that owns it, or /dev/sep-bio's live session.
     /// A touch-gated call runs its capture in the caller's own thread, so a
     /// signal to the caller (or its death) ends the capture at once.
+    /// A capture `/dev/sep-bio` starts meanwhile ends it too (see
+    /// [`touch_capture_wanted`]).
     pub(crate) fn capture_live(&self) -> bool {
-        (self.key_touch_active.load(Relaxed)
-            && !self.key_touch_cancel.load(Relaxed)
-            && !self.shutting_down.load(Relaxed)
-            && !kernel::current!().signal_pending())
-            || crate::bio::capture_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
+        if self.shutting_down.load(Relaxed) || self.suspending.load(Relaxed) { return false; }
+        let key_wait = self.key_touch_active.load(Relaxed);
+        let key_ended = key_wait
+            && (self.key_touch_cancel.load(Relaxed)
+                || kernel::current!().signal_pending()
+                || !self.key_authorization_request().map_or(true, |request| request.is_live()));
+        touch_capture_wanted(key_wait, key_ended, self.bio_wants_capture())
+    }
+
+    /// Whether `/dev/sep-bio` has an enrolment or a verify that has not
+    /// ended. During a touch-gated call, which holds the sensor lock, that
+    /// is one whose work item waits for the lock.
+    fn bio_capture_live(&self) -> bool {
+        crate::bio::capture_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
+    }
+
+    /// Whether `/dev/sep-bio` wants the sensor: a capture of its own that has
+    /// not ended, or an open or a capture start waiting for a touch-gated
+    /// call to give the sensor up (see `bio_lease`).
+    fn bio_wants_capture(&self) -> bool {
+        self.bio_wants_sensor.load(Relaxed) != 0 || self.bio_capture_live()
+    }
+
+    pub(crate) fn key_authorization_request(&self) -> Option<kernel::sync::Arc<crate::key_request::Request>> {
+        self.key_touch.lock().as_ref().and_then(|job| job.authorization.clone())
+    }
+
+    pub(crate) fn retain_key_authorization(&self, credential: OwnedContext<'_, Self>) -> Result<()> {
+        let request = self.key_authorization_request().ok_or(EIO)?;
+        let crate::key_request::Input::Authenticate(context) = &request.data.input else { return Err(EIO); };
+        let retained = crate::key_context::Credential::new(context.sep.clone(), credential.into_handle());
+        let mut guard = self.key_touch.lock();
+        let job = (&mut *guard).as_mut().ok_or(EIO)?;
+        job.retained = Some(retained);
+        Ok(())
+    }
+
+    pub(crate) fn key_authorize(&self, request: kernel::sync::Arc<crate::key_request::Request>)
+        -> Result<crate::key_context::Credential>
+    {
+        let bag = match &request.data.input {
+            crate::key_request::Input::Authenticate(context) => context.bag,
+            _ => None,
+        };
+        // A bag context authorizes that bag's user-presence keys.
+        let constraint = match bag {
+            Some(_) => presence_constraint()?,
+            None => self.key_bio_acl(true)?.constraint,
+        };
+        let mut job = KeyTouch::new(TouchOp::Sign, &[], &[0; DIGEST_LEN], &[], constraint)?;
+        job.grant = None;
+        job.authorization = Some(request.clone());
+        let result = self.key_touch_wait(job);
+        // An abandoned frame wait is not a sensor failure when its owner
+        // has cancelled or expired. Check this even if capture returned Err.
+        request.check_live()?;
+        let mut job = result?;
+        job.retained.take().ok_or(EIO)
     }
 
     fn key_bio_acl(&self, any: bool) -> Result<BioAcl> {
@@ -1422,6 +1795,7 @@ impl SepData {
     }
 
     /// One operation of the waiting job in `evaluation`.
+    #[cfg(CONFIG_APPLE_SEP_KEY_RESEARCH)]
     fn key_touch_op(
         &self,
         op: TouchOp,
@@ -1558,16 +1932,10 @@ impl SepData {
         }
     }
 
-    /// A touch-gated signature: one fresh credential context, one Touch ID
-    /// match in it, the signature, and the context deleted, all inside this
-    /// call. Waits about a minute for a finger.
-    fn key_sign_with_touch(&self, blob: &[u8], flags: u8, digest: &[u8; DIGEST_LEN]) -> Result<KeyTouch> {
-        self.key_touch_run(blob, flags, TouchOp::Sign, digest, &[], None, None)
-    }
-
-    /// A touch-gated operation (see `key_sign_with_touch`). `CANCEL` ends
-    /// the wait with `ECANCELED`, a signal to the caller (including its
-    /// death) with `EINTR`.
+    /// A touch-gated operation waits for a fresh match in its own context.
+    /// `CANCEL` ends the wait with `ECANCELED`, a signal to the caller (including its
+    /// death) with `EINTR`, and an enrolment or a verify that `/dev/sep-bio`
+    /// starts meanwhile with `EBUSY`: the sensor goes to that prompt.
     fn key_touch_run(
         &self,
         blob: &[u8],
@@ -1585,24 +1953,51 @@ impl SepData {
         };
         let mut job = KeyTouch::new_in(op, blob, digest, sealed, constraint, bag)?;
         job.probe = probe;
+        let _capture = crate::capture::Lease::acquire(self)?;
+        self.key_touch_wait(job)
+    }
+
+    fn key_touch_wait(&self, job: KeyTouch) -> Result<KeyTouch> {
+        let op = job.op;
         // Serialises with /dev/sep-bio's enrol and verify work, as they do
         // with each other, and with every other touch-gated call: one job,
         // one grant, one context at a time.
         let _writer = self.catacomb_writer.lock();
+        // A key under a user's bag is matched in that user's domain, and
+        // only after its password unlocked the bag.
+        let bag = job.grant.as_ref().and_then(|g| g.bag()).or_else(|| {
+            job.authorization.as_ref().and_then(|request| match &request.data.input {
+                crate::key_request::Input::Authenticate(context) => context.bag,
+                _ => None,
+            })
+        });
+        let _subject = match bag {
+            Some(uid) => match self.userbag_touch_subject(uid)? {
+                Some(subject) => Some(crate::SubjectScope::new(self, subject)),
+                None => None,
+            },
+            None => None,
+        };
         *self.key_touch.lock() = Some(job);
         self.key_touch_cancel.store(false, Relaxed);
         self.key_touch_active.store(true, Relaxed);
         dev_dbg!(self.dev, "sep-key: waiting for a Touch ID match ({:?})\n", op);
         let deadline = crate::shim::boottime_ns().saturating_add(TOUCH_WAIT_MS * 1_000_000);
         let ended = loop {
-            if self.shutting_down.load(Relaxed) {
+            if self.shutting_down.load(Relaxed) || self.suspending.load(Relaxed) {
                 break Err(ENODEV);
+            }
+            if let Some(request) = self.key_authorization_request() {
+                if let Err(error) = request.check_live() { break Err(error); }
             }
             if self.key_touch_cancel.load(Relaxed) {
                 break Err(ECANCELED);
             }
             if kernel::current!().signal_pending() {
                 break Err(EINTR);
+            }
+            if self.bio_wants_capture() {
+                break Err(EBUSY);
             }
             if !self.capture_begin() {
                 break Err(EAGAIN);
@@ -1630,6 +2025,8 @@ impl SepData {
                     }
                 }
                 Some(TouchOutcome::Failed(s)) if s == crate::ENROL_STATUS_LOCKOUT => break Err(EACCES),
+                // A capture given up for /dev/sep-bio ends as a failed one.
+                Some(TouchOutcome::Failed(_)) | None if self.bio_wants_capture() => break Err(EBUSY),
                 Some(TouchOutcome::Failed(_)) | None => break Err(EIO),
             }
         };
@@ -1645,6 +2042,9 @@ impl SepData {
             errno_of(&job.result)
         );
         ended?;
+        if self.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
         Ok(job)
     }
 
@@ -1675,7 +2075,7 @@ impl SepData {
             (out.reply.status == 0).then_some(())
         })();
         if ok.is_none() {
-            self.close_unlock_evaluation(&handle);
+            let _ = self.delete_context(&handle);
             return Err(EIO);
         }
         Ok(handle)
@@ -1684,7 +2084,7 @@ impl SepData {
     /// A fresh tracked context for `uid`; with `secret`, a passcode
     /// credential from `bag`'s verify-secret is added. Returns the context
     /// and the verify status (0 when none was asked).
-    fn key_context_for(
+    pub(crate) fn key_context_for(
         &self,
         uid: i32,
         cred: Option<(crate::sks::SpecialHandle, &[u8])>,
@@ -1695,9 +2095,10 @@ impl SepData {
         }
         let (status, out) = self.scrd_command(&crate::scrd::scrd_context_create_tracked(uid)).ok_or(EIO)?;
         let ctx = crate::scrd::tracked_create_reference(&out).filter(|_| status == 0).ok_or(EIO)?;
-        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&ctx)).ok_or(EIO)?;
-        if status != 0 {
-            self.close_unlock_evaluation(&ctx);
+        // The context exists once created: an externalize that is refused or
+        // gets no reply still deletes it.
+        if !matches!(self.scrd_command(&crate::scrd::scrd_context_externalize(&ctx)), Some((0, _))) {
+            let _ = self.delete_context(&ctx);
             return Err(EIO);
         }
         let mut verify = 0;
@@ -1747,7 +2148,7 @@ impl SepData {
         req.result2 = v;
         self.last_key_status.store(0, Relaxed);
         let r = self.user_key_sign_in_bag(user, &record, &[0x5a; DIGEST_LEN], Some(&ctx));
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         req.result = r.err().map(|e| e.to_errno()).unwrap_or(0);
         req.enclave_status = self.last_key_status.load(Relaxed) as i32;
         dev_info_ratelimited!(
@@ -1823,12 +2224,12 @@ impl SepData {
             r[2] = sign(None);
             let (fresh, v) = self.key_context_for(designated_id(user), Some((user.special_handle(), &pw[..len])))?;
             r[3] = if v == 0 { sign(Some(&fresh)) } else { v };
-            self.close_unlock_evaluation(&fresh);
+            let _ = self.delete_context(&fresh);
             self.userbag_unlock(user, &pw[..len])?;
             r[7] = self.userbag_lock_phase(user).map(|p| p as i32).unwrap_or(-1);
             let (fresh2, v2) = self.key_context_for(designated_id(user), Some((user.special_handle(), &pw[..len])))?;
             r[4] = if v2 == 0 { sign(Some(&fresh2)) } else { v2 };
-            self.close_unlock_evaluation(&fresh2);
+            let _ = self.delete_context(&fresh2);
             Ok(r)
         })();
         pw.fill(0);
@@ -1890,7 +2291,7 @@ impl SepData {
             }
         };
         (req.result, req.enclave_status) = sign(&ctx);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         let second = if req.mode == SELFTEST_USERBAG_KEY_SAME_BAG {
             self.key_context_for(designated_id(user), None)
         } else {
@@ -1899,7 +2300,7 @@ impl SepData {
         pw.fill(0);
         let (ctx2, v2) = second?;
         (req.result2, req.enclave_status2) = sign(&ctx2);
-        self.close_unlock_evaluation(&ctx2);
+        let _ = self.delete_context(&ctx2);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test {}: key under uid {}'s bag: first ({}) verify {} -> {} ({}); second ({}) verify {} -> {} ({})\n",
@@ -1947,7 +2348,7 @@ impl SepData {
         let r = self.user_key_sign(&blob, &digest, Some(&ctx));
         req.result = r.err().map(|e| e.to_errno()).unwrap_or(0);
         req.enclave_status = self.last_key_status.load(Relaxed) as i32;
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test presence key with a credential from uid {}'s bag: verify status {}, signature {} (enclave status {})\n",
@@ -1970,11 +2371,11 @@ impl SepData {
         self.last_key_status.store(0, Relaxed);
         let ctx = self.passcode_context()?;
         (req.result, req.enclave_status) = record(self.user_key_sign(&blob, &digest, Some(&ctx)), self);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         self.last_key_status.store(0, Relaxed);
         let ctx = self.open_unlock_evaluation(user).ok_or(EIO)?;
         (req.result2, req.enclave_status2) = record(self.user_key_sign(&blob, &digest, Some(&ctx)), self);
-        self.close_unlock_evaluation(&ctx);
+        let _ = self.delete_context(&ctx);
         dev_info_ratelimited!(
             self.dev,
             "sep-key: self-test presence probe: bag-secret context {} (enclave status {}), unsatisfied context {} (enclave status {})\n",
@@ -2097,7 +2498,7 @@ impl SepData {
         digest: &[u8; DIGEST_LEN],
         sealed: &[u8],
         pw: &[u8],
-    ) -> Result<KVec<u8>> {
+    ) -> Result<crate::Secret> {
         let bag = bag_user(uid)?;
         // Not under `catacomb_writer`: a touch wait holds it for up to a
         // minute, and this path needs no capture.
@@ -2107,9 +2508,9 @@ impl SepData {
             dev_info_refusal!(self.dev, "sep-key: uid {}'s password refused by the enclave (status {})\n", uid, verify);
             Err(EACCES)
         } else {
-            self.key_op_in(Some(uid), op, blob, digest, sealed, Some(ctx.handle()))
+            self.key_op_in(Some(uid), op, blob, digest, sealed, Some(ctx.handle())).map(crate::Secret)
         };
-        drop(ctx);
+        let r = ctx.finish(r);
         dev_dbg!(
             self.dev,
             "sep-key: password-gated {:?} under uid {}'s bag: {}\n",
@@ -2170,7 +2571,7 @@ impl SepData {
             }
             SELFTEST_DELETED => {
                 let ctx = self.open_unlock_evaluation(user).ok_or(EIO)?;
-                self.close_unlock_evaluation(&ctx);
+                let _ = self.delete_context(&ctx);
                 record(self.user_key_sign(&owned, &digest, Some(&ctx)), self)
             }
             SELFTEST_TOUCH_THEN_DELETED => {
@@ -2241,13 +2642,23 @@ impl SepData {
         Ok(())
     }
 
-    fn key_ioctl(&self, cmd: u32, arg: usize) -> Result<()> {
+    pub(crate) fn key_ioctl(&self, cmd: u32, arg: usize) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        if cmd != IOC_INFO && cmd != IOC_CANCEL && self.key_context_failed.load(Relaxed) {
+            return Err(EIO);
+        }
         let user = UserPtr::from_addr(arg);
         match read_request(cmd, arg)? {
-            KeyRequest::Info => write_user(user, &info_for(self.profile.key_store == crate::profile::KeyStore::Variant5)),
+            // Password keys live in per-user bags (see `userbag`).
+            KeyRequest::Info => {
+                let mut info = info_for(self.profile.per_user_keybags());
+                if crate::key_device::contexts_supported(self) {
+                    info.features |= FEATURE_CONTEXTS;
+                }
+                write_user(user, &info)
+            }
             KeyRequest::Create(mut req, policy) => {
                 may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
                 let (acl, flags) = match policy {
@@ -2286,7 +2697,7 @@ impl SepData {
             KeyRequest::Cancel => {
                 // Ends the touch-gated call that is waiting, whoever made it:
                 // like pulling a security key, it can only make a request fail.
-                if self.key_touch_active.load(Relaxed) {
+                if self.key_touch_active.load(Relaxed) && self.key_authorization_request().is_none() {
                     self.key_touch_cancel.store(true, Relaxed);
                     dev_dbg!(self.dev, "sep-key: waiting operation cancelled\n");
                 }
@@ -2348,7 +2759,7 @@ impl SepData {
                     require_admin_or(uid)?;
                     let pw = check_password(&req.password)?;
                     let digest = req.sign.digest;
-                    crate::Secret(self.key_op_with_password(uid, h.blob, TouchOp::Sign, &digest, &[], pw)?)
+                    self.key_op_with_password(uid, h.blob, TouchOp::Sign, &digest, &[], pw)?
                 };
                 put_signature(&sig, &mut req.sign)?;
                 // `req` wipes the password when it drops.
@@ -2360,49 +2771,39 @@ impl SepData {
                     let uid = check_password_handle(&h)?;
                     require_admin_or(uid)?;
                     let pw = check_password(&req.password)?;
-                    crate::Secret(self.key_op_with_password(uid, h.blob, TouchOp::Unseal, &[0; DIGEST_LEN], sealed, pw)?)
+                    self.key_op_with_password(uid, h.blob, TouchOp::Unseal, &[0; DIGEST_LEN], sealed, pw)?
                 };
                 put_secret(&secret, &mut req.seal)?;
                 // `secret` and `req` wipe the plaintext and password when they drop.
                 write_user(user, &*req)
             }
+            KeyRequest::Attest(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let attested = {
+                    let (blob, salt, data) = check_attest(&req)?;
+                    self.user_key_attest(blob, req.system_key_type, req.system_key_gen, salt, data)?
+                };
+                put_attestation(&attested, &mut req)?;
+                write_user(user, &*req)
+            }
+            KeyRequest::SyskeyPub(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let (skt, skg) = check_syskey_pub(&req)?;
+                let pub_blob = self.user_syskey_pub(skt, skg)?;
+                put_syskey_pub(&pub_blob, &mut req)?;
+                write_user(user, &*req)
+            }
+            KeyRequest::SyskeyCert(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let cert_blob = {
+                    let (skt, skg, salt) = check_syskey_cert(&req)?;
+                    self.user_syskey_cert(skt, skg, salt)?
+                };
+                put_syskey_cert(&cert_blob, &mut req)?;
+                write_user(user, &*req)
+            }
         }
     }
-}
-
-// /dev/sep-key has no session: any number of openers, no poll.
-
-/// # Safety
-/// `ctx` is the `SepData` pointer given to `register_key`, valid while the
-/// registration lives (see `register_key`).
-unsafe extern "C" fn key_open_trampoline(ctx: *mut c_void) -> c_int {
-    // SAFETY: per the contract above.
-    let this = unsafe { &*ctx.cast::<SepData>() };
-    if this.shutting_down.load(Relaxed) {
-        return ENODEV.to_errno();
-    }
-    0
-}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_release_trampoline(_ctx: *mut c_void) {}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_ioctl_trampoline(ctx: *mut c_void, cmd: c_uint, arg: c_ulong) -> c_long {
-    // SAFETY: per the contract above.
-    let this = unsafe { &*ctx.cast::<SepData>() };
-    match this.key_ioctl(cmd, arg) {
-        Ok(()) => 0,
-        Err(e) => e.to_errno() as c_long,
-    }
-}
-
-/// # Safety
-/// As for `key_open_trampoline`.
-unsafe extern "C" fn key_ready_trampoline(_ctx: *mut c_void) -> c_int {
-    0
 }
 
 /// KUnit hook for `sep_ioctl_test.c`: [`read_request`] on user memory the
@@ -2410,7 +2811,7 @@ unsafe extern "C" fn key_ready_trampoline(_ctx: *mut c_void) -> c_int {
 /// addresses (unaligned, faulting, truncated) with no hardware.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_key_read_request(cmd: c_uint, arg: c_ulong) -> c_int {
+pub(crate) extern "C" fn sep_kunit_key_read_request(cmd: c_uint, arg: c_ulong) -> c_int {
     match read_request(cmd, arg as usize) {
         Ok(_) => 0,
         Err(e) => e.to_errno(),
@@ -2510,9 +2911,10 @@ mod one_op_tests {
     }
 
     impl ContextDelete for Deleter {
-        fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) {
+        fn delete_context(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
             self.deleted.set(self.deleted.get() + 1);
             self.last.set(*handle);
+            Ok(())
         }
     }
 
@@ -2553,6 +2955,45 @@ mod one_op_tests {
         assert_eq!(d.deleted.get(), 1);
     }
 
+    struct RefusingDeleter(Cell<u32>);
+
+    impl ContextDelete for RefusingDeleter {
+        fn delete_context(&self, _handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+            self.0.set(self.0.get() + 1);
+            Err(EIO)
+        }
+    }
+
+    struct PendingOutput<'a>(&'a Cell<bool>);
+
+    impl Drop for PendingOutput<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn cleanup_failure_discards_success_without_retrying_disposal() {
+        let d = RefusingDeleter(Cell::new(0));
+        let discarded = Cell::new(false);
+        let ctx = OwnedContext::new(&d, [0x51; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        let result = ctx.finish(Ok(PendingOutput(&discarded)));
+        assert!(matches!(result, Err(e) if e == EIO));
+        assert!(discarded.get());
+        assert_eq!(d.0.get(), 1);
+    }
+
+    #[test]
+    fn confirmed_disposal_preserves_the_operation_result() {
+        let d = deleter();
+        let ctx = OwnedContext::new(&d, [0x52; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        assert_eq!(ctx.finish(Ok(37)), Ok(37));
+        assert_eq!(d.deleted.get(), 1);
+        let ctx = OwnedContext::new(&d, [0x53; crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        assert_eq!(ctx.finish::<()>(Err(ECANCELED)), Err(ECANCELED));
+        assert_eq!(d.deleted.get(), 2);
+    }
+
     // Production kernels do not build the reuse measurements.
     #[test]
     fn reuse_measurements_are_research_only() {
@@ -2562,6 +3003,40 @@ mod one_op_tests {
         for mode in [SELFTEST_NO_CONTEXT, SELFTEST_DELETED, SELFTEST_TOUCH_THEN_DELETED, SELFTEST_UNSEAL_UNSATISFIED] {
             assert!(selftest_mode_built(mode));
         }
+    }
+
+    // Only a key context's failed delete stops /dev/sep-key: an owned
+    // context whose delete is confirmed leaves it running, one whose delete
+    // fails (finished or dropped) stops it, and a later confirmed delete
+    // does not restart it. Kept below the host harness's slice, which has
+    // no kernel atomics.
+    #[test]
+    fn only_a_failed_key_context_delete_latches() {
+        struct Latching {
+            failed: kernel::sync::atomic::Atomic<bool>,
+            result: Cell<Result<()>>,
+        }
+
+        impl ContextDelete for Latching {
+            fn delete_context(&self, _: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
+                latch_failed_delete(&self.failed, self.result.get())
+            }
+        }
+
+        let d = Latching { failed: kernel::sync::atomic::Atomic::new(false), result: Cell::new(Ok(())) };
+        let h = [0x54; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Ok(7));
+        drop(OwnedContext::new(&d, h));
+        assert!(!d.failed.load(Relaxed));
+        d.result.set(Err(EIO));
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Err(EIO));
+        assert!(d.failed.load(Relaxed));
+        let d = Latching { failed: kernel::sync::atomic::Atomic::new(false), result: Cell::new(Err(EIO)) };
+        drop(OwnedContext::new(&d, h));
+        assert!(d.failed.load(Relaxed));
+        d.result.set(Ok(()));
+        assert_eq!(OwnedContext::new(&d, h).finish(Ok(7)), Ok(7));
+        assert!(d.failed.load(Relaxed));
     }
 }
 
@@ -2796,7 +3271,157 @@ mod fuzz_tests {
             if let Ok((_, sealed)) = check_unseal(&q) {
                 assert!(sealed.len() > crate::refkey_seal::POINT_LEN + 16 && sealed[0] == 0x04);
             }
+            let mut a = zeroed::<Attest>();
+            rng.fill((*a).as_bytes_mut());
+            let _ = check_attest(&a);
+            (a.handle, a.handle_len) = handle(0);
+            a.flags = 0;
+            a.reserved = 0;
+            a.system_key_type = if rng.below(2) == 0 { ATTEST_KEY_UIK } else { ATTEST_KEY_DAK };
+            a.system_key_gen = ATTEST_GEN_COMMITTED;
+            a.salt_len = rng.below(ATTEST_SALT_MAX as u64 + 8) as u32;
+            a.data_len = rng.below(ATTEST_DATA_MAX as u64 + 8) as u32;
+            if let Ok((blob, salt, data)) = check_attest(&a) {
+                assert!(SepData::user_key_public(blob).is_ok());
+                assert!(salt.len() <= ATTEST_SALT_MAX);
+                assert!(data.len() <= ATTEST_DATA_MAX);
+            }
         }
+    }
+
+    #[test]
+    fn attest_check_and_output_bounds() {
+        let mut a = zeroed::<Attest>();
+        (a.handle, a.handle_len) = handle(0);
+        a.system_key_type = ATTEST_KEY_UIK;
+        a.system_key_gen = ATTEST_GEN_COMMITTED;
+        a.salt_len = 32;
+        a.data_len = 16;
+        assert!(check_attest(&a).is_ok());
+
+        a.system_key_type = ATTEST_KEY_DAK;
+        assert!(check_attest(&a).is_ok());
+
+        // Non-allowlisted key types and generations are refused.
+        for bad_skt in [0u32, 1, 6, 10, 99] {
+            a.system_key_type = bad_skt;
+            assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        }
+        a.system_key_type = ATTEST_KEY_UIK;
+        for bad_skg in [0u32, 1, 3, 99] {
+            a.system_key_gen = bad_skg;
+            assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        }
+        a.system_key_gen = ATTEST_GEN_COMMITTED;
+
+        // Nonzero flags/reserved and out-of-range salt/data lengths are refused.
+        a.flags = 1;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.flags = 0;
+        a.reserved = 1;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.reserved = 0;
+        a.salt_len = (ATTEST_SALT_MAX + 1) as u32;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.salt_len = 0;
+        a.data_len = (ATTEST_DATA_MAX + 1) as u32;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.data_len = 0;
+
+        // Per-user bag handles (version 2) are refused for machine system-key attestation.
+        let mut uh = [0u8; HANDLE_MAX];
+        let ulen = encode_user_handle(&record(), 1000, true, &mut uh).unwrap() as u32;
+        a.handle = uh;
+        a.handle_len = ulen;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+
+        // Output copy bounds & zero-padding.
+        a.attestation = [0xcc; ATTEST_MAX];
+        assert_eq!(put_attestation(&[], &mut a).err(), Some(EIO));
+        let mut too_big = KVec::new();
+        too_big.resize(ATTEST_MAX + 1, 0x30, GFP_KERNEL).unwrap();
+        assert_eq!(put_attestation(&too_big, &mut a).err(), Some(EMSGSIZE));
+        put_attestation(&[0x30, 0x03, 0x02, 0x01, 0x01], &mut a).unwrap();
+        assert_eq!(a.attestation_len, 5);
+        assert_eq!(&a.attestation[..6], &[0x30, 0x03, 0x02, 0x01, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn syskey_pub_and_cert_checks_and_output_bounds() {
+        let mut p = zeroed::<SyskeyPub>();
+        let mut c = zeroed::<SyskeyCert>();
+
+        for &(skt, skg) in &[
+            (SYSKEY_SIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_OIK, ATTEST_GEN_COMMITTED),
+            (ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_SDAK, ATTEST_GEN_COMMITTED),
+        ] {
+            p.system_key_type = skt;
+            p.system_key_gen = skg;
+            assert_eq!(check_syskey_pub(&p).unwrap(), (skt, skg));
+
+            c.system_key_type = skt;
+            c.system_key_gen = skg;
+            c.salt_len = 32;
+            assert_eq!(check_syskey_cert(&c).unwrap().0, skt);
+            assert_eq!(check_syskey_cert(&c).unwrap().2.len(), 32);
+        }
+
+        // Proposed generation (3) and mismatched gen/type pairs are refused.
+        for &(skt, skg) in &[
+            (SYSKEY_SIK, ATTEST_GEN_COMMITTED),
+            (ATTEST_KEY_UIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_DAK, 3),
+            (0, 2),
+        ] {
+            p.system_key_type = skt;
+            p.system_key_gen = skg;
+            assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+            c.system_key_type = skt;
+            c.system_key_gen = skg;
+            assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        }
+
+        // Flags, reserved fields, and salt bounds.
+        p.system_key_type = ATTEST_KEY_DAK;
+        p.system_key_gen = ATTEST_GEN_COMMITTED;
+        p.flags = 1;
+        assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+        p.flags = 0;
+        p.reserved[1] = 1;
+        assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+        p.reserved = [0; 2];
+
+        c.system_key_type = ATTEST_KEY_UIK;
+        c.system_key_gen = ATTEST_GEN_COMMITTED;
+        c.flags = 1;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.flags = 0;
+        c.reserved[2] = 1;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.reserved = [0; 3];
+        c.salt_len = (ATTEST_SALT_MAX + 1) as u32;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.salt_len = 0;
+
+        // Output copy bounds & zero-padding.
+        p.public_key = [0xaa; SYSKEY_PUB_MAX];
+        assert_eq!(put_syskey_pub(&[], &mut p).err(), Some(EIO));
+        assert_eq!(put_syskey_pub(&[0x04; SYSKEY_PUB_MAX + 1], &mut p).err(), Some(EMSGSIZE));
+        put_syskey_pub(&[0x04; 97], &mut p).unwrap();
+        assert_eq!(p.pub_len, 97);
+        assert_eq!(p.public_key[97], 0);
+
+        c.cert = [0xbb; SYSKEY_CERT_MAX];
+        assert_eq!(put_syskey_cert(&[], &mut c).err(), Some(EIO));
+        let mut too_big = KVec::new();
+        too_big.resize(SYSKEY_CERT_MAX + 1, 0x30, GFP_KERNEL).unwrap();
+        assert_eq!(put_syskey_cert(&too_big, &mut c).err(), Some(EMSGSIZE));
+        put_syskey_cert(&[0x30, 0x03, 0x02, 0x01, 0x02], &mut c).unwrap();
+        assert_eq!(c.cert_len, 5);
+        assert_eq!(&c.cert[..6], &[0x30, 0x03, 0x02, 0x01, 0x02, 0x00]);
     }
 
     // The plaintext a SEAL or UNSEAL request carries is wiped when the

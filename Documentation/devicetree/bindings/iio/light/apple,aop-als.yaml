@@ -19,10 +19,14 @@ select:
     compatible:
       contains:
         enum:
+          - apple,t6000-aop-als
           - apple,t6020-aop-als
           - apple,t6030-aop-als
+          - apple,t6031-aop-als
           - apple,t6050-aop-als
+          - apple,t8103-aop-als
           - apple,t8112-aop-als
+          - apple,t8122-aop-als
           - apple,t8142-aop-als
   required:
     - compatible
@@ -32,15 +36,23 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6000-aop-als
               - apple,t6020-aop-als
+              - apple,t6031-aop-als
               - apple,t6050-aop-als
+              - apple,t8103-aop-als
               - apple,t8112-aop-als
+              - apple,t8122-aop-als
               - apple,t8142-aop-als
           - const: apple,aop-als
       - items:
           - const: apple,t6030-aop-als
           - const: apple,t6020-aop-als
           - const: apple,aop-als
+
+  firmware-name:
+    maxItems: 1
+    description: Calibration file the driver sends the sensor over the AOP setup port.
 
 required:
   - compatible

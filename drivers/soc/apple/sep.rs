@@ -11,25 +11,39 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 
 #[macro_use]
 mod ratelimit;
+mod apfs_read;
 mod attach;
+mod attest;
 mod bio;
+mod capture;
 mod catacomb;
 mod control;
 mod der;
 mod diag;
 mod dt;
 mod fv;
+mod handoff;
+mod hdcp;
 mod hibe;
 mod hwrng;
 mod image;
 mod key;
+mod key_command;
+mod key_context;
+mod key_context_state;
+mod key_device;
+mod key_request;
+mod key_result;
+mod key_wait;
 mod keybag;
 mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
+mod ready;
 mod refkey;
 mod refkey_seal;
 mod registration;
@@ -37,9 +51,11 @@ mod rxring;
 mod sbio;
 mod scrd;
 mod sensor;
+mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
+mod srep;
 mod sks;
 mod sse;
 mod stac;
@@ -48,9 +64,12 @@ mod transfer;
 mod trusted;
 mod userbag;
 mod xarm;
+mod xars;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+use ready::Bringup as _;
 
 use kernel::{
     bindings,
@@ -88,7 +107,10 @@ use kernel::{
         MutexGuard, //
     },
     time,
-    types::ForeignOwnable,
+    types::{
+        ForeignOwnable,
+        ScopeGuard, //
+    },
     workqueue::{
         self,
         impl_has_delayed_work,
@@ -143,10 +165,17 @@ const LATE_ATTACH_DEFERS: u32 = 3;
 // result is still wanted.
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
 
-// J700 traces show the key-store endpoint arriving around 43 s after boot,
-// well after the first infrastructure endpoints. The wait exits promptly on
-// other machines when their key store becomes ready.
-const EXCHANGE_TIMEOUT_MS: time::Msecs = 90000;
+// How long the bring-up waits for the key store to be advertised, and a
+// caller outside key_construction_mutex (sysfs `complete_attach`,
+// `/dev/sep-key`) for the bring-up to end. Both waits end on the event itself
+// (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never waits
+// this long; on expiry the key store counts as absent and callers get an
+// error. The bring-up wait counts quiet time since the last message from the
+// enclave and the caller wait starts when the caller asks, so neither counts
+// time before probe. Across 545 J700 boots, probe to key store open took
+// 1.448-1.466 s, root or initrd load alike; a key store seen "43 s after boot"
+// was a late module load: https://github.com/aurora-silicon/linux/issues/2323.
+const EXCHANGE_TIMEOUT_MS: time::Msecs = 15000;
 
 const PHASE_ATTACH: u32 = 0;
 const PHASE_EXCHANGE: u32 = 1;
@@ -169,6 +198,12 @@ static_assert!(SLEEP_DRAIN_MS as u64 > SBIO_TIMEOUT_MS as u64);
 // item to stop once its operation has ended. It is stopped in the same way,
 // so it gets the same bound as a capture draining before sleep.
 const WORKER_EXIT_WAIT_MS: time::Msecs = SLEEP_DRAIN_MS;
+
+// How long a /dev/sep-bio open or capture start waits for a touch-gated
+// /dev/sep-key call to give the sensor up: the call's capture ends the same
+// way as one ended for sleep, so it gets the same bound.
+const BIO_PREEMPT_WAIT_MS: u32 = SLEEP_DRAIN_MS;
+const BIO_PREEMPT_POLL_MS: u32 = 10;
 
 const SKS_ALLOC: usize = 0x8000;
 
@@ -231,10 +266,70 @@ const RNG_MAX_WORDS_PER_READ: usize = 16;
 // already being written can still go out once the sleep has begun; see
 // `send_entropy_request()`.
 const RNG_SLEEP_DRAIN_MS: u32 = proto::CONTROL_TIMEOUT_MS + 1000;
+/// How long a full mailbox may take to drain before a sleep is refused.
+const MAILBOX_DRAIN_MS: u32 = 100;
 
 extern "C" {
-    fn sep_cancel_work_sync(work: *mut c_void);
-    fn sep_cancel_delayed_work_sync(work: *mut c_void);
+    fn sep_cancel_work_sync(work: *mut c_void) -> bool;
+    fn sep_cancel_delayed_work_sync(work: *mut c_void) -> bool;
+}
+
+/// Publishes a registration into `slot` outside `slot`'s lock, dropping it
+/// immediately if `slot` is already occupied or `shutting_down` is set.
+pub(crate) fn publish_slot<T>(
+    slot: &Mutex<Option<T>>,
+    shutting_down: &Atomic<bool>,
+    register: impl FnOnce() -> Result<T>,
+) -> Result<bool> {
+    if slot.lock().is_some() || shutting_down.load(Relaxed) {
+        return Ok(false);
+    }
+    let dev = register()?;
+    let mut guard = slot.lock();
+    if guard.is_some() || shutting_down.load(Relaxed) {
+        drop(guard);
+        drop(dev);
+        return Ok(false);
+    }
+    *guard = Some(dev);
+    Ok(true)
+}
+
+/// Cancels and permanently disables an `Arc<T>`-owned `Work<T, ID>`, reclaiming
+/// the `Arc<T>` transferred by `RawWorkItem::__enqueue` whenever a pending work
+/// item was cancelled before `WorkItemPointer::run()` could execute.
+///
+/// # Safety
+/// - `owner` must point to a live `T` kept alive across this call by another
+///   `Arc<T>` (so dropping one cancelled reference cannot free `T` here).
+/// - `work` must point to a pinned `Work<T, ID>` inside `owner` that is only
+///   ever enqueued with `Arc<T>`.
+unsafe fn cancel_arc_work<T>(owner: *const T, work: *mut c_void) -> bool {
+    // SAFETY: caller guarantees `work` points to a valid `struct work_struct`.
+    let cancelled = unsafe { sep_cancel_work_sync(work) };
+    if cancelled {
+        // SAFETY: `disable_work_sync()` returned `true`, so a pending work
+        // item carrying one `Arc::into_raw(owner)` reference was cancelled
+        // before `WorkItemPointer::run()` could reclaim it.
+        drop(unsafe { Arc::from_raw(owner) });
+    }
+    cancelled
+}
+
+/// Same as [`cancel_arc_work`], for a `DelayedWork<T, ID>` field.
+///
+/// # Safety
+/// Same as [`cancel_arc_work`], with `work` pointing to the embedded
+/// `struct work_struct` at offset 0 of a pinned `DelayedWork<T, ID>`.
+unsafe fn cancel_arc_delayed_work<T>(owner: *const T, work: *mut c_void) -> bool {
+    // SAFETY: caller guarantees `work` points to a valid `struct delayed_work`.
+    let cancelled = unsafe { sep_cancel_delayed_work_sync(work) };
+    if cancelled {
+        // SAFETY: matches the `Arc::into_raw` from `RawWorkItem::__enqueue`
+        // for the cancelled pending delayed work item.
+        drop(unsafe { Arc::from_raw(owner) });
+    }
+    cancelled
 }
 
 const MAX_ENDPOINTS: usize = 64;
@@ -257,8 +352,8 @@ struct OolPair {
     allocated: usize,
     declared_in: usize,
     declared_out: usize,
-    inbound: shmem::ShMem,
-    outbound: shmem::ShMem,
+    inbound: handoff::Buffer,
+    outbound: handoff::Buffer,
     registered: bool,
 }
 
@@ -269,6 +364,25 @@ fn sks_declared_sizes() -> (usize, usize) {
 fn boottime_ms() -> u64 {
     shim::boottime_ns() / 1_000_000
 }
+
+/// Locks `m` once it is free, waiting no later than `deadline_ms` (boot
+/// time); `None` if it is still held then. Polls every `poll_ms`, so it suits
+/// locks whose holders keep them briefly. A free lock is taken even when the
+/// deadline has already passed.
+fn lock_until<T>(m: &Mutex<T>, deadline_ms: u64, poll_ms: i64) -> Option<MutexGuard<'_, T>> {
+    loop {
+        if let Some(guard) = m.try_lock() {
+            return Some(guard);
+        }
+        if boottime_ms() >= deadline_ms {
+            return None;
+        }
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(poll_ms));
+    }
+}
+
+/// How often a deadline-bound caller looks at a busy buffer-slot lock again.
+const OOL_LOCK_POLL_MS: i64 = 1;
 
 struct Hex<'a>(&'a [u8]);
 
@@ -292,6 +406,40 @@ const SKS_LOCK_STATE_VARIANT: u32 = 1;
 #[derive(Clone, Copy)]
 enum LockState {
     Unlocked,
+}
+
+/// A Unix user's own biometric user: the designation of its key bag
+/// (`userbag::bag_designation`) and the uid whose catacomb file it uses.
+/// A Touch ID match for one of that bag's keys runs in this user's domain,
+/// as macOS matches against the logged-in user's catacomb: a match against
+/// another user's templates does not satisfy the key.
+///
+/// `gen` is the bag's lock generation when the subject was taken
+/// (`userbag::LoadedBags`): a lock or logout since then changes it, and a
+/// match for a subject whose bag has moved on is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BioSubject {
+    pub(crate) user: i32,
+    pub(crate) uid: u32,
+    pub(crate) gen: u64,
+}
+
+/// Routes Touch ID to a bag user while a touch-gated call or an enrolment
+/// runs, under `catacomb_writer`; the configured user again when it ends, on
+/// every path.
+pub(crate) struct SubjectScope<'a>(&'a SepData);
+
+impl<'a> SubjectScope<'a> {
+    pub(crate) fn new(sep: &'a SepData, subject: BioSubject) -> Self {
+        *sep.bio_subject.lock() = Some(subject);
+        SubjectScope(sep)
+    }
+}
+
+impl Drop for SubjectScope<'_> {
+    fn drop(&mut self) {
+        *self.0.bio_subject.lock() = None;
+    }
 }
 
 impl LockState {
@@ -323,16 +471,66 @@ pub(crate) struct PatchLoaded(());
 
 pub(crate) struct ParametersApplied(());
 
-pub(crate) struct CalibrationBlob(kernel::firmware::Firmware);
+/// A per-device sensor record (the calibration or the signed root key): the
+/// packaged file, or this Mac's own factory record.
+pub(crate) enum SensorRecord {
+    Packaged(kernel::firmware::Firmware),
+    Factory(KVVec<u8>),
+}
 
-impl CalibrationBlob {
-    fn new(fw: kernel::firmware::Firmware) -> CalibrationBlob {
-        CalibrationBlob(fw)
-    }
-
+impl SensorRecord {
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.0.data()
+        match self {
+            SensorRecord::Packaged(fw) => fw.data(),
+            SensorRecord::Factory(bytes) => bytes,
+        }
     }
+}
+
+/// This Mac's factory sensor records, or why they cannot be used.
+type FactoryRecords = core::result::Result<sensor_factory::Records<KVVec<u8>>, apfs_read::Refusal>;
+
+/// The iBoot System Container's block device, opened read-only.
+struct FactoryDisk(shim::StoreFile);
+
+impl apfs_read::Media for FactoryDisk {
+    type Buf = KVVec<u8>;
+
+    fn size(&self) -> apfs_read::Read<u64> {
+        self.0.size().map_err(|_| apfs_read::Refusal::Io)
+    }
+
+    fn buffer(&self, len: usize) -> apfs_read::Read<KVVec<u8>> {
+        let mut buf = KVVec::new();
+        buf.resize(len, 0, GFP_KERNEL)
+            .map_err(|_| apfs_read::Refusal::NoMemory)?;
+        Ok(buf)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> apfs_read::Read<()> {
+        self.0
+            .read_exact(offset, buf)
+            .map_err(|_| apfs_read::Refusal::Io)
+    }
+}
+
+/// A kernel-owned copy of one factory record, for a single sensor request.
+fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
+    let mut copy = KVVec::new();
+    copy.extend_from_slice(bytes, GFP_KERNEL)
+        .map_err(|_| apfs_read::Refusal::NoMemory)?;
+    Ok(copy)
+}
+
+/// Reads this Mac's factory sensor records from the container the xART
+/// store also uses, never writing to it. The container must hold this
+/// boot's volume group; `root_key` adds the signed root key.
+fn read_factory_records(root_key: bool) -> FactoryRecords {
+    let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
+        .map_err(|_| apfs_read::Refusal::Unavailable)?;
+    let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
+    sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
 }
 
 struct EnrolMaterial {
@@ -425,6 +623,9 @@ enum RestoreOutcome {
     Failed,
     // 0x8002 cold-transition; tolerated only for the lockout record, never a catacomb
     EmptyTolerated,
+    // A bag user's catacomb answered 0x8002 and the enclave then listed none
+    // of its identities: its saved templates did not come back.
+    LoadedEmpty,
 }
 
 const PRIVATE_TYPE_CATACOMB_MASTER: u8 = 0xF2;
@@ -465,24 +666,20 @@ static_assert!(ENROL_STATUS_RETRY != ENROL_STATUS_SENSOR);
 // this, so the stages cannot run out before the budget does.
 const ENROL_MAX_CAPTURES: u32 = 36;
 
-const ENROL_POLL_MS: u32 = 2;
-
-// Interrupt-driven capture blocks on the data-ready line rather than polling
-// SPI status. This is the maximum a single wait blocks before re-reading status
-// as a backstop; the interrupt wakes it far sooner when a frame is ready.
+// Capture blocks on the sensor's data-ready interrupt. This is the longest a
+// single wait blocks before status is read again, which bounds a missed edge;
+// the interrupt wakes it as soon as the sensor has something.
 const ENROL_IRQ_WAIT_MS: u32 = 250;
 
 const ENROL_CAPTURE_TIMEOUT_MS: u32 = 60_000;
-const ENROL_POLL_ATTEMPTS: u32 = ENROL_CAPTURE_TIMEOUT_MS / ENROL_POLL_MS;
-static_assert!(ENROL_POLL_ATTEMPTS * ENROL_POLL_MS == ENROL_CAPTURE_TIMEOUT_MS);
 
 // How long the next capture waits for the last touch's finger to be lifted
 // before it arms anyway: as long as a capture waits for a finger.
 const LIFT_WAIT_MS: u32 = ENROL_CAPTURE_TIMEOUT_MS;
 
-// The backstop interval of that wait. The sensor's interrupt wakes it at the
+// The longest one wait of that blocks on the interrupt, which wakes it at the
 // lift; this bounds a missed edge (macOS arms within 2 ms of the lift).
-const LIFT_POLL_MS: u32 = 20;
+const LIFT_IRQ_WAIT_MS: u32 = 20;
 
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
@@ -632,6 +829,8 @@ struct SepData {
 
     profile: &'static profile::PlatformProfile,
 
+    handoff: Option<handoff::SepHandoff>,
+
     // Serialises completion, including concurrent sysfs writers and retries.
     #[pin]
     attach_phase: Mutex<attach::Phase>,
@@ -681,6 +880,11 @@ struct SepData {
 
     // The mailbox's receive interrupt is held off for the enclave's sleep.
     sleep_rx_held: Atomic<bool>,
+    /// Told at device suspend (no sleep core commit, T6041) rather than staged for the commit.
+    sleep_at_suspend: Atomic<bool>,
+    /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
+    /// reboot, as a commit over a running enclave resets the SoC.
+    sleep_unanswered: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -707,9 +911,21 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    /// Every attach step of the cold restore succeeded, whatever the
+    /// configured user's identity count: enough for a match in a bag user's
+    /// own domain, whose catacomb is loaded and checked on its own.
+    components_restored: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
+
+    // This Mac's factory sensor records, read at most once per boot and only
+    // when a packaged file is missing.
+    #[pin]
+    factory_records: Mutex<Option<FactoryRecords>>,
 
     enrol_open: Atomic<bool>,
 
@@ -727,6 +943,11 @@ struct SepData {
     // password re-arm); `match_context_generation` numbers them for the log.
     #[pin]
     match_context: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    // The subject the open match operation was opened for (None for the
+    // configured user): a later touch of the prompt reuses it only for the
+    // same subject, at the same bag lock generation.
+    #[pin]
+    match_scope_subject: Mutex<Option<BioSubject>>,
     match_context_generation: Atomic<u32>,
 
     // Every live cold-match credential: the SCRD contexts that a flags-0
@@ -738,6 +959,22 @@ struct SepData {
     #[pin]
     cold_match_contexts: Mutex<KVec<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
+    // Per-user bags the 13.5 key store keeps loaded between import and
+    // logout (see `userbag::LoadedBags`).
+    #[pin]
+    user_bags: Mutex<userbag::LoadedBags>,
+
+    // Touch ID's failed attempts, lockout and after-boot wait of each account
+    // that matches in its own domain; `bio_lockout` and `bio_after_boot` are
+    // the configured user's.
+    #[pin]
+    account_gates: Mutex<userbag::AccountGates>,
+
+    // The biometric user a match addresses while a touch-gated call on a
+    // user-bag key waits (see `BioSubject`); none means the configured user.
+    #[pin]
+    bio_subject: Mutex<Option<BioSubject>>,
+
     // The sensor stayed powered and registered after the last verify, so the
     // next verify captures without a new bring-up, as macOS does. Cleared by
     // anything that powers the sensor off or resets it.
@@ -747,6 +984,11 @@ struct SepData {
     // for its patch again). The verify reports a retry, ends the prompt's
     // match operation and drops the sensor, so the next try brings it up.
     sensor_reset_in_capture: Atomic<bool>,
+
+    // The last verify capture timed out without a frame: no finger came, so
+    // there is no touch to pause and the sensor is still armed and waiting.
+    // The verify idles it and waits for STATE_IDLE before the next capture.
+    no_frame_in_capture: Atomic<bool>,
 
     // The enclave announced (SBIO tag 0x03) that a background operation
     // result is ready; it waits for the host to collect it with 0x21.
@@ -822,10 +1064,30 @@ struct SepData {
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
 
+    // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
+    // (held for a whole step, so one exchange is in flight), the reply wait,
+    // discovery state, and quarantine flag.
+    #[pin]
+    ool_hdcp: Mutex<Option<OolPair>>,
+    #[pin]
+    hdcp_state: Mutex<hdcp::State>,
+    #[pin]
+    hdcp_rx: Mutex<hdcp::Exchange>,
+    #[pin]
+    hdcp_wq: CondVar,
+    hdcp_named: Atomic<bool>,
+    hdcp_layout: Atomic<u32>,
+    hdcp_quarantined: Atomic<bool>,
+
     // The boot-policy endpoint (see `pnon`): its buffers, its one
     // exchange, and what discovery said about it.
     #[pin]
     ool_pnon: Mutex<Option<OolPair>>,
+    // The hibernation endpoint (see `hibe`): its one page each way, held
+    // for the op0/op1 writer. Allocated here, sized from discovery, and
+    // registered only when a hibernation image is prepared.
+    #[pin]
+    ool_hibe: Mutex<Option<OolPair>>,
     #[pin]
     pnon_rx: Mutex<pnon::Exchange>,
     #[pin]
@@ -833,15 +1095,58 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    #[pin]
+    attest_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<u32>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    #[pin]
+    hibe_rx: Mutex<hibe::Exchange>,
+    #[pin]
+    hibe_wq: CondVar,
+    /// Set while the system is hibernating (between PM_HIBERNATION_PREPARE
+    /// and PM_POST_HIBERNATION): the enclave is told the hibernation
+    /// sleep-type, and a hibernation image prepare may be driven on `hibe`.
+    hibernating: Atomic<bool>,
+    /// Set if a re-boot of the enclave after a hibernation resume did not
+    /// finish in time: the enclave is left unused rather than hung.
+    sep_unusable: Atomic<bool>,
+
+    // The xART control endpoint (see `xars`): lazily registered buffers,
+    // shutdown barrier state, single in-flight exchange and discovery facts.
+    #[pin]
+    ool_xars: Mutex<Option<OolPair>>,
+    #[pin]
+    xars_barrier_lock: Mutex<xars::BarrierState>,
+    xars_barrier_state: Atomic<u32>,
+    #[pin]
+    xars_rx: Mutex<xars::Exchange>,
+    #[pin]
+    xars_wq: CondVar,
+    xars_named: Atomic<bool>,
+    xars_layout: Atomic<u32>,
+    xars_shutdown_writes: Atomic<u32>,
 
     // What discovery said about the endpoints the driver checks and sends
-    // nothing to (see `sse`, `hibe`, `skdl`).
+    // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
     sse_layout: Atomic<u32>,
     hibe_named: Atomic<bool>,
     hibe_layout: Atomic<u32>,
     skdl_named: Atomic<bool>,
     skdl_layout: Atomic<u32>,
+    srep_named: Atomic<bool>,
+    srep_layout: Atomic<u32>,
     #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
@@ -863,7 +1168,18 @@ struct SepData {
 
     // /dev/sep-key: P-256 keys created inside the SEP (see `key`).
     #[pin]
-    key_dev: Mutex<Option<shim::BioChardev>>,
+    key_dev: Mutex<Option<key_device::Registration>>,
+    key_calls: Atomic<u32>,
+    key_context_generation: Atomic<u64>,
+    #[pin]
+    key_contexts: Mutex<KVec<Arc<key_context::Context>>>,
+    key_context_queue: workqueue::OwnedQueue,
+    key_auth_queue: workqueue::OwnedQueue,
+    #[pin]
+    key_commands: Mutex<key_command::State>,
+    #[pin]
+    capture: Mutex<capture::State>,
+    key_sensor_waiting: Atomic<bool>,
 
     // /dev/sep-key: one identity-bag load, operation and unload at a time.
     // The device's ioctls run concurrently (a touch wait must not block
@@ -880,6 +1196,11 @@ struct SepData {
     key_touch_active: Atomic<bool>,
     /// `SEP_KEY_CANCEL`: ends the touch-gated operation that is waiting.
     key_touch_cancel: Atomic<bool>,
+    /// `/dev/sep-bio` opens and capture starts waiting for a touch-gated call
+    /// to give the sensor up.
+    bio_wants_sensor: Atomic<u32>,
+    /// An unconfirmed credential disposal disables private key operations.
+    key_context_failed: Atomic<bool>,
     // The enclave status of the last /dev/sep-key signature (self-test).
     last_key_status: Atomic<u32>,
 
@@ -892,6 +1213,10 @@ struct SepData {
     // (SEP_BIO_REQUIRE_PASSWORD): every verify is refused without a capture
     // until a password authentication re-arms it. Never recorded.
     bio_after_boot: Atomic<bool>,
+
+    // SEP_BIO_REQUIRE_PASSWORD was called this boot: each account with its
+    // own fingerprints then also waits for its own password (`account_gates`).
+    bio_after_boot_asked: Atomic<bool>,
 
     // The refusal of a verify during a lockout has been logged.
     bio_lockout_logged: Atomic<bool>,
@@ -951,6 +1276,9 @@ struct SepData {
 
     #[pin]
     fv_volumes: Mutex<KVec<fv::VolumeMap>>,
+
+    #[pin]
+    fv_unsettled: Mutex<KVec<fv::Unsettled>>,
 
     enrol_frames_accepted: Atomic<u32>,
 
@@ -1046,18 +1374,33 @@ unsafe impl Sync for SepData {}
 impl SepData {
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
-        let built = shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
         dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
 
-        let buf = built.buf;
-
-        let ool_xarm = Self::alloc_ool(
-            dev,
-            xarm::EP_XARM,
-            OOL_SIZE_XARM,
-            (OOL_SIZE_XARM, OOL_SIZE_XARM),
-        )?;
+        let mut endpoints = EndpointTable::new();
+        let handoff = handoff::SepHandoff::load(dev, &mut endpoints).inspect_err(|e| {
+            dev_err_ratelimited!(
+                dev,
+                "invalid SEP handoff ({:?}), refusing to repeat registration\n",
+                e
+            );
+        })?;
+        let sks_seq = handoff.as_ref().map_or(0, |h| h.sks_seq);
+        let buf = if handoff.is_some() {
+            // The table stays in reserved memory. No CPU access is needed.
+            None
+        } else {
+            Some(shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?.buf)
+        };
+        let pair = |ep, size, declared| {
+            if let Some(h) = &handoff {
+                if let Some(pair) = h.pair(dev, ep)? {
+                    return Ok(pair);
+                }
+            }
+            Self::alloc_ool(dev, ep, size, declared)
+        };
+        let ool_xarm = pair(xarm::EP_XARM, OOL_SIZE_XARM, (OOL_SIZE_XARM, OOL_SIZE_XARM))?;
         let ool_sbio = Self::alloc_ool(
             dev,
             proto::EP_SBIO,
@@ -1065,7 +1408,7 @@ impl SepData {
             (OOL_SIZE_SBIO, OOL_SIZE_SBIO),
         )?;
         let sks_declared = sks_declared_sizes();
-        let ool_sks = Self::alloc_ool(dev, proto::EP_SKS, SKS_ALLOC, sks_declared)?;
+        let ool_sks = pair(proto::EP_SKS, SKS_ALLOC, sks_declared)?;
         let ool_scrd = Self::alloc_ool(
             dev,
             proto::EP_SCRD,
@@ -1078,28 +1421,42 @@ impl SepData {
             stac::OOL_SIZE_STAC,
             (stac::OOL_SIZE_STAC, stac::OOL_SIZE_STAC),
         )?;
+        let ool_hdcp = Self::alloc_ool(
+            dev,
+            hdcp::EP_HDCP,
+            hdcp::OOL_SIZE_HDCP,
+            (hdcp::OOL_SIZE_HDCP, hdcp::OOL_SIZE_HDCP),
+        )?;
         // Sized from the endpoint's layout before it is registered.
         let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
-        let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
+        // hibe: one enclave page each way; sized from its layout on discovery.
+        let ool_hibe = Self::alloc_ool(dev, hibe::EP_HIBE, hibe::HIBE_OOL_INBOUND, (0, 0))?;
+        let ool_xars = Self::alloc_ool(
+            dev,
+            xars::EP_XARS,
+            xars::OOL_SIZE_XARS,
+            (xars::OOL_SIZE_XARS, xars::OOL_SIZE_XARS),
+        )?;
+        // SAFETY: a failed probe drops the ring, and `remove()` drops or leaks it.
+        let dma_dev = unsafe { shmem::bound_static(dev) };
+        let dma_ring = dma::Coherent::<u8>::zeroed_slice(dma_dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
         let keystore_only = attach::requested();
         let keystore_user_bags = keystore_only && attach::user_bags_requested();
         let xart_start = module_parameters::xart_start_sector.value();
         let xart_guard =
             xart_guard::level(module_parameters::xart_guard.value(), profile.xart_guard);
+        // SEP writes are always on. Only the key-store-only initrd phase opens
+        // the store read-only, until complete_attach reopens it writable.
         let xart_writes = if keystore_only {
-            attach::initrd_xart_writes(
-                module_parameters::xart_writes.value() != 0,
-                keystore_user_bags,
-                xart_guard,
-            )
+            attach::initrd_xart_writes(keystore_user_bags, xart_guard)
         } else {
-            module_parameters::xart_writes.value() != 0
+            true
         };
         if keystore_user_bags && !xart_writes {
             dev_info_ratelimited!(
                 dev,
-                "initrd: per-user key bags need xart_writes=1 and no xART guard; they wait for the real root\n"
+                "initrd: per-user key bags need xART writes, which the xART guard holds back until the real root (its list lives there); they wait for the real root\n"
             );
         }
         // The qualified 26.6.2 lane uses only the boot-forwarded identity.
@@ -1185,12 +1542,13 @@ impl SepData {
                 identity_keybag <- new_mutex!(None),
                 fw_map <- new_mutex!(None),
                 mbox <- new_mutex!(None),
-                shmem <- new_mutex!(Some(buf)),
-                endpoints <- new_mutex!(EndpointTable::new()),
+                handoff,
+                shmem <- new_mutex!(buf),
+                endpoints <- new_mutex!(endpoints),
                 trusted_ready <- new_condvar!("SepData::trusted_ready"),
                 control <- new_mutex!(control::ControlState::new()),
                 control_wq <- new_condvar!("SepData::control_wq"),
-                sks_seq: Atomic::new(0),
+                sks_seq: Atomic::new(sks_seq),
                 sks_header_version: Atomic::new(1),
                 sks_initialized: Atomic::new(false),
                 sks_wedged: Atomic::new(0),
@@ -1209,14 +1567,22 @@ impl SepData {
                 capture_refusal_logged: Atomic::new(false),
                 sensor_calibrated: Atomic::new(false),
                 sensor_key_loaded: Atomic::new(false),
+                factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                components_restored: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
+                match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
                 cold_match_contexts <- new_mutex!(KVec::new()),
+                user_bags <- new_mutex!(userbag::LoadedBags::new()),
+                account_gates <- new_mutex!(userbag::AccountGates::new()),
+                bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
+                no_frame_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
                 persistence_owed: Atomic::new(false),
                 enrol_identity_candidates <- new_mutex!(KVec::new()),
@@ -1226,6 +1592,8 @@ impl SepData {
                 phase: Atomic::new(PHASE_ATTACH),
                 sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
                 sleep_rx_held: Atomic::new(false),
+                sleep_at_suspend: Atomic::new(false),
+                sleep_unanswered: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -1242,18 +1610,47 @@ impl SepData {
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                ool_hdcp <- new_mutex!(Some(ool_hdcp)),
+                hdcp_state <- new_mutex!(hdcp::State::new()),
+                hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
+                hdcp_wq <- new_condvar!("SepData::hdcp_wq"),
+                hdcp_named: Atomic::new(false),
+                hdcp_layout: Atomic::new(0),
+                hdcp_quarantined: Atomic::new(false),
                 ool_pnon <- new_mutex!(Some(ool_pnon)),
+                ool_hibe <- new_mutex!(Some(ool_hibe)),
                 pnon_rx <- new_mutex!(pnon::Exchange::new()),
                 pnon_wq <- new_condvar!("SepData::pnon_wq"),
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                attest_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
+                hibe_rx <- new_mutex!(hibe::Exchange::new()),
+                hibe_wq <- new_condvar!("SepData::hibe_wq"),
+                hibernating: Atomic::new(false),
+                sep_unusable: Atomic::new(false),
+                ool_xars <- new_mutex!(Some(ool_xars)),
+                xars_barrier_lock <- new_mutex!(xars::BarrierState::Idle),
+                xars_barrier_state: Atomic::new(xars::BarrierState::Idle as u32),
+                xars_rx <- new_mutex!(xars::Exchange::new()),
+                xars_wq <- new_condvar!("SepData::xars_wq"),
+                xars_named: Atomic::new(false),
+                xars_layout: Atomic::new(0),
+                xars_shutdown_writes: Atomic::new(0),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
                 hibe_layout: Atomic::new(0),
                 skdl_named: Atomic::new(false),
                 skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -1264,13 +1661,24 @@ impl SepData {
                 bio_dev <- new_mutex!(None),
                 rearm_dev <- new_mutex!(None),
                 key_dev <- new_mutex!(None),
+                key_calls: Atomic::new(0),
+                key_context_generation: Atomic::new(0),
+                key_contexts <- new_mutex!(KVec::new()),
+                key_context_queue: workqueue::OwnedQueue::new_ordered(c"sep_context")?,
+                key_auth_queue: workqueue::OwnedQueue::new_ordered(c"sep_auth")?,
+                key_commands <- new_mutex!(key_command::State::new()),
+                capture <- new_mutex!(capture::State::new()),
+                key_sensor_waiting: Atomic::new(false),
                 key_bag_lock <- new_mutex!(()),
                 key_touch <- new_mutex!(None),
                 key_touch_active: Atomic::new(false),
                 key_touch_cancel: Atomic::new(false),
+                bio_wants_sensor: Atomic::new(0),
+                key_context_failed: Atomic::new(false),
                 last_key_status: Atomic::new(0),
                 bio_lockout: Atomic::new(false),
                 bio_after_boot: Atomic::new(false),
+                bio_after_boot_asked: Atomic::new(false),
                 bio_lockout_logged: Atomic::new(false),
                 bio_nomatch_streak: Atomic::new(0),
                 enclave_failures_owed: Atomic::new(false),
@@ -1288,6 +1696,7 @@ impl SepData {
                 rng <- new_mutex!(None),
                 machine_refkey <- new_mutex!(None),
                 fv_volumes <- new_mutex!(KVec::new()),
+                fv_unsettled <- new_mutex!(KVec::new()),
                 enrol_frames_accepted: Atomic::new(0),
                 rng_shutdown: Atomic::new(false),
                 rng_failures: Atomic::new(0),
@@ -1320,6 +1729,12 @@ impl SepData {
 
     /// Bring the shared-memory table to the SEP using the profile's bootstrap.
     fn attach(&self, sep_node: &dt::DtNode) -> Result<()> {
+        if let Some(h) = &self.handoff {
+            diag::endpoints(self.endpoint_count());
+            dt::mark_registration_sent(sep_node, h.shmem_iova())?;
+            self.registered.store(true, Relaxed);
+            return Ok(());
+        }
         match self.profile.bootstrap {
             profile::Bootstrap::WarmRegister => self.attach_warm(sep_node),
             profile::Bootstrap::Boot => self.attach_m1(sep_node),
@@ -1382,6 +1797,9 @@ impl SepData {
 
     /// Handle a message from the boot endpoint during the cold-boot handshake.
     fn on_boot(&self, msg: Message) {
+        if self.handoff.is_some() {
+            return;
+        }
         let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
@@ -1445,7 +1863,7 @@ impl SepData {
                 self.dev.as_raw(),
                 phys,
                 size,
-                bindings::dma_data_direction_DMA_TO_DEVICE,
+                bindings::dma_data_direction::DMA_TO_DEVICE,
                 0,
             );
             if bindings::dma_mapping_error(self.dev.as_raw(), mapped) != 0 {
@@ -1494,11 +1912,109 @@ impl SepData {
                     self.dev.as_raw(),
                     mapped.iova,
                     mapped.size,
-                    bindings::dma_data_direction_DMA_TO_DEVICE,
+                    bindings::dma_data_direction::DMA_TO_DEVICE,
                     0,
                 );
             }
         }
+    }
+
+    /// Every endpoint out-of-line buffer pair held by this bind. Kept in one
+    /// list so teardown and hibernation rebind never drop an endpoint.
+    fn ool_slots(&self) -> [&Mutex<Option<OolPair>>; 9] {
+        [
+            &self.ool_xarm,
+            &self.ool_xars,
+            &self.ool_sbio,
+            &self.ool_sks,
+            &self.ool_scrd,
+            &self.ool_stac,
+            &self.ool_hdcp,
+            &self.ool_pnon,
+            &self.ool_hibe,
+        ]
+    }
+
+    /// Wakes every endpoint reply waiter once `shutting_down` has been set.
+    fn wake_all_waiters(&self) {
+        self.control_wq.notify_all();
+        self.sbio_wq.notify_all();
+        self.sks_wq.notify_all();
+        self.scrd_wq.notify_all();
+        self.stac_wq.notify_all();
+        self.pnon_wq.notify_all();
+        self.hibe_wq.notify_all();
+        self.xars_wq.notify_all();
+        self.hdcp_wq.notify_all();
+    }
+
+    /// The system has just resumed from a hibernation image. The boot that
+    /// restored it started the enclave again, so the session this instance
+    /// holds (its registration, buffers, endpoints and bring-up state) belongs
+    /// to an enclave that is gone. Nothing more goes to the enclave from it:
+    /// its requests are refused and their waiters woken, the registration
+    /// marker that came back with the image's device tree is dropped, and the
+    /// driver is bound again, which attaches and brings the running enclave up
+    /// as at boot. Runs in the PM notifier, before held requests are released,
+    /// and returns at once: the new bind runs on its own thread.
+    pub(crate) fn resume_after_hibernation(this: Arc<SepData>) {
+        if this.shutting_down.xchg(true, Relaxed) {
+            return;
+        }
+        // The gone enclave held these; the unbind frees them instead of
+        // keeping them for it.
+        this.registered.store(false, Relaxed);
+        this.sbio_ready.store(false, Relaxed);
+        for slot in this.ool_slots() {
+            let mut guard = slot.lock();
+            let pair: &mut Option<OolPair> = &mut guard;
+            if let Some(b) = pair.as_mut() {
+                b.registered = false;
+            }
+        }
+        {
+            let _guard = this.endpoints.lock();
+            this.trusted_ready.notify_all();
+        }
+        this.wake_all_waiters();
+
+        let Some(sep_node) = dt::sep_node() else {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the enclave node is gone; the enclave stays unused\n"
+            );
+            return;
+        };
+        if let Err(e) = dt::clear_registration_sent(&sep_node) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the registration marker stays ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        if let Err(e) = pm::rebind(&this.dev) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the driver could not be bound again ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        dev_info_ratelimited!(
+            this.dev,
+            "hibernation: the enclave was started again; binding the driver again\n"
+        );
+    }
+
+    /// The system is entering hibernation (PM_HIBERNATION_PREPARE).
+    pub(crate) fn hibe_flow_enter(&self) {
+        self.hibernating.store(true, Relaxed);
+    }
+
+    /// Hibernation is over: written, aborted or resumed (PM_POST_HIBERNATION).
+    pub(crate) fn hibe_flow_leave(&self) {
+        self.hibernating.store(false, Relaxed);
     }
 
     fn send(&self, msg: Message) -> Result<()> {
@@ -1542,6 +2058,17 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) || !self.registered.load(Relaxed) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sleep refused: the enclave session is no longer active\n"
+            );
+            return Err(ENODEV);
+        }
+        // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
+        if !pm::platform_commit() {
+            return self.sleep_enter_at_suspend();
+        }
         match self.sleep_gate() {
             // A failed earlier wake is not repaired by another precommit attempt.
             pm::SleepGate::Lost => return Err(EIO),
@@ -1553,6 +2080,14 @@ impl SepData {
             dev_warn_ratelimited!(
                 self.dev,
                 "sleep refused: the enclave did not finish coming up\n"
+            );
+            return Err(EBUSY);
+        }
+        // Refused here, at once, rather than at the commit after its send wait.
+        if !self.mailbox_drains() {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave isn't taking messages (its mailbox stays full)\n"
             );
             return Err(EBUSY);
         }
@@ -1585,6 +2120,202 @@ impl SepData {
         Ok(())
     }
 
+    /// Without a sleep core commit (T6041): tell the enclave at device suspend, seconds before
+    /// the platform's commit, which answers, saves its state and gates its own domain (waited
+    /// for in suspend_noirq). A deep sleep commits only over an enclave that is asleep.
+    fn sleep_enter_at_suspend(&self) -> Result<()> {
+        if self.sleep_unanswered.load(Relaxed) {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave did not answer a sleep request or wake earlier this boot\n"
+            );
+            return Err(EBUSY);
+        }
+        match self.sleep_gate() {
+            // Gated already at an earlier, refused sleep: it stays asleep until a real wake.
+            pm::SleepGate::Lost if self.sleep_at_suspend.load(Relaxed) => return Ok(()),
+            pm::SleepGate::Lost => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "deep sleep refused: the enclave did not come back from a sleep earlier this boot\n"
+                );
+                return Err(EBUSY);
+            }
+            pm::SleepGate::Open => {}
+            _ => return Err(EBUSY),
+        }
+        // One that didn't come up still runs: a commit over it resets the SoC.
+        if self.phase.load(Relaxed) != PHASE_READY || !self.endpoint_present(proto::EP_CONTROL) {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave did not finish coming up, so it can't be put to sleep\n"
+            );
+            return Err(EBUSY);
+        }
+        if !self.mailbox_drains() {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave isn't taking messages (its mailbox stays full)\n"
+            );
+            return Err(EBUSY);
+        }
+
+        self.set_sleep_gate(pm::SleepGate::Draining);
+        let idle = control::wait_idle(
+            proto::CONTROL_TIMEOUT_MS,
+            10,
+            || self.control.lock().requests_in_flight(),
+            |ms| kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ms))),
+        );
+        if !idle {
+            dev_err_ratelimited!(
+                self.dev,
+                "sleep refused: a request is still waiting for its reply\n"
+            );
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return Err(EBUSY);
+        }
+
+        if let Err(e) = pm::dart_prepare(&self.dev) {
+            dev_err_ratelimited!(
+                self.dev,
+                "sleep refused: its DART could not be saved ({:?})\n",
+                e
+            );
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return Err(e);
+        }
+
+        self.sleep_at_suspend.store(true, Relaxed);
+        match self.sleep_request() {
+            Ok(()) => {
+                if let Some(mbox) = self.mbox.lock().as_ref() {
+                    mbox.set_recv_enabled(false);
+                }
+                self.sleep_hold_rx();
+                self.set_sleep_gate(pm::SleepGate::Told);
+                dev_dbg!(self.dev, "the enclave answered the sleep request\n");
+                Ok(())
+            }
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sleep refused: no answer to the sleep request ({:?})\n",
+                    e
+                );
+                self.sleep_unanswered.store(true, Relaxed);
+                // A request that timed out may still have been taken.
+                self.set_sleep_gate(pm::SleepGate::Told);
+                self.sleep_exit();
+                Err(e)
+            }
+        }
+    }
+
+    /// Asks the enclave to go to sleep (told at suspend). The request is sent past the gate.
+    fn sleep_request(&self) -> Result<()> {
+        // A hibernation uses the hibernation sleep-type, so the enclave saves
+        // for a resume from a cold boot rather than staying resident. The
+        // reply correlates on the tag and reply type, not the sleep-type.
+        let op = if self.hibernating.load(Relaxed) {
+            proto::op_hibernate()
+        } else {
+            proto::op_sleep()
+        };
+        let tag = proto::TAG_SLEEP;
+        let idx = self.control.lock().alloc_sleep()?;
+        let msg = proto::encode_control(&op, tag);
+
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => Self::ring(mbox, msg),
+            None => Err(ENODEV),
+        };
+        if let Err(e) = sent {
+            self.control.lock().abandon(idx);
+            return Err(e);
+        }
+        match self.control_wait(&op, idx, tag)? {
+            Some(_) => Ok(()),
+            None => Err(ETIMEDOUT),
+        }
+    }
+
+    /// The wake of an enclave told at suspend: a real wake starts it, a refused sleep finds
+    /// it gated (it stays asleep until the next real sleep) or asks whether it still answers.
+    fn sleep_exit_at_suspend(&self) -> bool {
+        let gate = self.sleep_gate();
+        if gate == pm::SleepGate::Draining {
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return false;
+        }
+        if !gate.needs_wake() {
+            return false;
+        }
+        // SAFETY: only reads a flag.
+        let real = unsafe { bindings::pm_resume_via_firmware() };
+        if !real && gate == pm::SleepGate::Lost {
+            return false;
+        }
+        let answered = if real {
+            self.sleep_kick()
+        } else if pm::wait_gated(&self.dev) {
+            self.sleep_hold_rx();
+            self.set_sleep_gate(pm::SleepGate::Lost);
+            dev_warn_ratelimited!(
+                self.dev,
+                "the enclave stays asleep until the next real sleep or a reboot\n"
+            );
+            return false;
+        } else {
+            dev_warn_ratelimited!(self.dev, "the enclave never gated its power domain\n");
+            self.sleep_probe()
+        };
+        match answered {
+            Ok(()) => {
+                self.sleep_at_suspend.store(false, Relaxed);
+                self.set_sleep_gate(pm::SleepGate::Open);
+                // One line per sleep it was told of: nothing else says it came back.
+                dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
+                true
+            }
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "the enclave did not come back ({:?}); it stays unused\n",
+                    e
+                );
+                self.sleep_unanswered.store(true, Relaxed);
+                self.sleep_hold_rx();
+                self.set_sleep_gate(pm::SleepGate::Lost);
+                false
+            }
+        }
+    }
+
+    /// Whether an enclave that was told and never gated still answers.
+    fn sleep_probe(&self) -> Result<()> {
+        pm::dart_restore(&self.dev);
+        self.sleep_release_rx();
+        let op = proto::op_nop(0);
+        let (idx, tag) = self.control.lock().alloc()?;
+        let msg = proto::encode_control(&op, tag);
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => {
+                mbox.set_recv_enabled(true);
+                Self::ring(mbox, msg)
+            }
+            None => Err(ENODEV),
+        };
+        if let Err(e) = sent {
+            self.control.lock().abandon(idx);
+            return Err(e);
+        }
+        match self.control_wait(&op, idx, tag)? {
+            Some(_) => Ok(()),
+            None => Err(ETIMEDOUT),
+        }
+    }
+
     /// Stage without sending; the platform's commit owns SLEEP with IRQs off.
     fn sleep_leave_for_commit(&self) -> Result<()> {
         let request = proto::encode_control(&proto::op_sleep(), proto::TAG_SLEEP);
@@ -1601,6 +2332,20 @@ impl SepData {
         self.sleep_hold_rx();
         dev_dbg!(self.dev, "SEP SLEEP staged for the irreversible commit\n");
         Ok(())
+    }
+
+    /// Whether the enclave takes messages: its receive FIFO drains within `MAILBOX_DRAIN_MS`. A
+    /// FIFO that stays full means it stopped reading, and a sleep request would only time out.
+    fn mailbox_drains(&self) -> bool {
+        for _ in 0..MAILBOX_DRAIN_MS / 5 {
+            match self.mbox.lock().as_ref() {
+                Some(mbox) if mbox.send_ready() => return true,
+                Some(_) => {}
+                None => return false,
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(5));
+        }
+        false
     }
 
     /// Holds off the receive interrupt, whose handler reads the mailbox.
@@ -1624,6 +2369,9 @@ impl SepData {
     /// A sent request can be restarted only after actual physical sleep/wake.
     /// Returns whether the enclave came back from a sleep it was told of.
     pub(crate) fn sleep_exit(&self) -> bool {
+        if self.sleep_at_suspend.load(Relaxed) {
+            return self.sleep_exit_at_suspend();
+        }
         // Staged only: an unsent refusal releases RX without a restart.
         match pm::commit_finish(&self.dev) {
             Some(true) => self.set_sleep_gate(pm::SleepGate::Told),
@@ -1955,7 +2703,7 @@ impl SepData {
         match next {
             control::Survey::Registered => {
                 diag::hwrng(true);
-                dev_info_ratelimited!(
+                dev_dbg!(
                     this.dev,
                     "hwrng: registered after ready-phase survey (attempt {})\n",
                     attempt
@@ -1991,8 +2739,11 @@ impl SepData {
             return Err(EINVAL);
         }
 
-        let inbound = dma::Coherent::<u8>::zeroed_slice(dev, allocated, GFP_KERNEL)?;
-        let outbound = dma::Coherent::<u8>::zeroed_slice(dev, allocated, GFP_KERNEL)?;
+        // SAFETY: a failed probe drops the buffers, and `remove()` drops or
+        // leaks them.
+        let dma_dev = unsafe { shmem::bound_static(dev) };
+        let inbound = dma::Coherent::<u8>::zeroed_slice(dma_dev, allocated, GFP_KERNEL)?;
+        let outbound = dma::Coherent::<u8>::zeroed_slice(dma_dev, allocated, GFP_KERNEL)?;
 
         // SAFETY: nothing is registered yet, so the SEP does not know these
         // buffers exist and cannot be touching them.
@@ -2006,8 +2757,8 @@ impl SepData {
             allocated,
             declared_in: declared.0,
             declared_out: declared.1,
-            inbound,
-            outbound,
+            inbound: handoff::Buffer::Allocated(inbound),
+            outbound: handoff::Buffer::Allocated(outbound),
             registered: false,
         })
     }
@@ -2046,7 +2797,21 @@ impl SepData {
     }
 
     fn register_ool(&self, slot: &Mutex<Option<OolPair>>) -> Result<()> {
-        let guard = slot.lock();
+        self.register_ool_by(slot, None)
+    }
+
+    /// As [`Self::register_ool`]. With `deadline_ms` (boot time) each control
+    /// request is sent only while its whole reply timeout still ends by the
+    /// deadline, so the caller's budget bounds the registration.
+    fn register_ool_by(&self, slot: &Mutex<Option<OolPair>>, deadline_ms: Option<u64>) -> Result<()> {
+        // With a deadline, a competing holder of the slot may delay us only
+        // until the deadline. Every holder keeps it for a bounded copy or a
+        // field update, never across a mailbox exchange, so in practice this
+        // waits for at most one such holder.
+        let guard = match deadline_ms {
+            None => slot.lock(),
+            Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
+        };
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
@@ -2070,12 +2835,22 @@ impl SepData {
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
 
-        self.control_request_required(&proto::op_ool_inbound_size(endpoint, declared_in as u32))?;
-        self.control_request_required(&proto::op_ool_inbound_addr(endpoint, in_iova))?;
-        self.control_request_required(&proto::op_ool_outbound_size(endpoint, declared_out as u32))?;
-        self.control_request_required(&proto::op_ool_outbound_addr(endpoint, out_iova))?;
+        for op in [
+            proto::op_ool_inbound_size(endpoint, declared_in as u32),
+            proto::op_ool_inbound_addr(endpoint, in_iova),
+            proto::op_ool_outbound_size(endpoint, declared_out as u32),
+            proto::op_ool_outbound_addr(endpoint, out_iova),
+        ] {
+            if deadline_ms.is_some_and(|d| boottime_ms().saturating_add(u64::from(op.timeout_ms())) > d) {
+                return Err(ETIMEDOUT);
+            }
+            self.control_request_required(&op)?;
+        }
 
         {
+            // No deadline here: the enclave now holds the buffers, so they
+            // must be marked registered (teardown then never frees them) even
+            // if that costs one short holder's wait past the deadline.
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
@@ -2118,13 +2893,13 @@ impl SepData {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::Override);
                 diag::os_identity(diag::OsIdentity::Explicit);
-                dev_info_ratelimited!(self.dev, "xART: using explicit OS identity\n");
+                dev_dbg!(self.dev, "xART: using explicit OS identity\n");
             }
             os_identity::Selection::Chosen(uuid) => {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::DeviceTree);
                 diag::os_identity(diag::OsIdentity::Chosen);
-                dev_info_ratelimited!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
+                dev_dbg!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
             }
             os_identity::Selection::Unavailable => {
                 self.xarm.lock().os_uuid = None;
@@ -2213,7 +2988,7 @@ impl SepData {
         {
             dev_warn_ratelimited!(
                 self.dev,
-                "xART: refused the enclave's write (op 0x{:02x}): writes are disabled (xart_writes=0)\n",
+                "xART: refused the enclave's write (op 0x{:02x}): the store is open read-only (the key-store-only initrd phase, or a failed writable reopen)\n",
                 req.opcode
             );
         }
@@ -2229,6 +3004,13 @@ impl SepData {
             );
         }
 
+        if done.reply.status == xarm::STATUS_OK
+            && xarm::is_write(req.opcode)
+            && self.xars_is_closing()
+        {
+            self.xars_shutdown_writes.fetch_add(1, Relaxed);
+        }
+
         if done.reply_bytes > 0 {
             if self
                 .ool_write(&self.ool_xarm, 0, &staging[..done.reply_bytes])
@@ -2239,7 +3021,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2331,7 +3117,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2339,7 +3125,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2350,7 +3136,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2364,7 +3150,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 
@@ -2435,7 +3221,7 @@ impl SepData {
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
         let _exchange = self.scrd_exchange_lock.lock();
-        if !self.ool_registered(&self.ool_scrd) {
+        if !self.scrd_ensure_ready_locked() {
             return None;
         }
         if self.scrd_zero_buffers().is_err() {
@@ -2497,17 +3283,19 @@ impl SepData {
         Some((reply, response))
     }
 
-    fn scrd_ready(&self) -> bool {
+    fn scrd_ensure_ready_locked(&self) -> bool {
         if self.ool_registered(&self.ool_scrd) {
             return true;
         }
         if !self.endpoint_present(proto::EP_SCRD) {
             return false;
         }
-        if self.register_ool(&self.ool_scrd).is_err() {
-            return false;
-        }
-        true
+        self.register_ool(&self.ool_scrd).is_ok()
+    }
+
+    fn scrd_ready(&self) -> bool {
+        let _exchange = self.scrd_exchange_lock.lock();
+        self.scrd_ensure_ready_locked()
     }
 
     fn scrd_command(&self, cmd: &crate::scrd::ScrdCommand) -> Option<(i32, KVec<u8>)> {
@@ -2639,7 +3427,7 @@ impl SepData {
             }
             None => self.cold_match_contexts.lock().len(),
         };
-        dev_info_ratelimited!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
+        dev_dbg!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
         ok
     }
 
@@ -2710,7 +3498,7 @@ impl SepData {
             let answer = crate::scrd::parse_policy_answer(&out);
             let generation = self.match_context_generation.load(Relaxed).wrapping_add(1);
             match answer {
-                Some(a) => dev_info_ratelimited!(
+                Some(a) => dev_dbg!(
                     self.dev,
                     "scrd: unlock preflight: policy device-owner-biometry, user {}, request {:#x}, parameters 1, status {}, satisfied {}, requirement {:?}, generation {}\n",
                     user.value(),
@@ -2738,7 +3526,7 @@ impl SepData {
                 return None;
             }
             if a.requirement.is_some_and(|(_, _, flags)| flags & 1 != 0) {
-                dev_info_ratelimited!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
+                dev_dbg!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
             }
             Some(())
         })();
@@ -2771,13 +3559,20 @@ impl SepData {
     }
 
     pub(crate) fn close_unlock_evaluation(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) {
+        let _ = self.delete_unlock_evaluation(handle);
+    }
+
+    pub(crate) fn delete_unlock_evaluation(&self, handle: &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]) -> Result<()> {
         match self.scrd_command(&crate::scrd::scrd_context_delete(handle)) {
-            Some((0, _)) => {}
-            other => dev_warn_ratelimited!(
-                self.dev,
-                "scrd: deleting the unlock evaluation answered {:?}\n",
-                other.map(|(status, _)| status)
-            ),
+            Some((0, _)) => Ok(()),
+            other => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "scrd: deleting the unlock evaluation answered {:?}\n",
+                    other.map(|(status, _)| status)
+                );
+                Err(EIO)
+            }
         }
     }
 
@@ -2836,7 +3631,10 @@ impl SepData {
 
     fn register_hwrng(&self) -> Result<()> {
         let mut guard = self.rng.lock();
-        if guard.is_some() {
+        if guard.is_some()
+            || self.shutting_down.load(Relaxed)
+            || self.rng_shutdown.load(Relaxed)
+        {
             return Ok(());
         }
 
@@ -2917,11 +3715,11 @@ impl SepData {
                 now
             );
             diag::attach(false);
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
-        dev_info_ratelimited!(
+        dev_dbg!(
             this.dev,
             "attach: {} endpoints advertised in {} messages\n",
             this.endpoint_count(),
@@ -2939,8 +3737,8 @@ impl SepData {
                 "xarm: out-of-line buffer registration failed ({:?}); the persistent-state exchange cannot run\n",
                 e
             );
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
 
@@ -2979,32 +3777,45 @@ impl SepData {
             }
         }
 
-        if this.keystore_only.load(Relaxed) {
-            this.run_keystore_bringup();
-            diag::keystore_ended();
+        let keystore_only = this.keystore_only.load(Relaxed);
+        let keystore_open = if keystore_only {
+            this.run_keystore_bringup()
         } else {
-            this.run_bringup();
-            diag::bringup_ended();
-        }
+            this.run_bringup()
+        };
+        // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
+        // send nothing at boot on macOS; `skdl` has no Linux receipt or
+        // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
+        // `PHASE_READY` store, see `ready`. The summary reads the key-store
+        // state `finish_bringup()` sets, so it follows the store.
+        ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
-        this.finish_bringup();
-        // As macOS does once the enclave is up.
+        // As macOS does once the enclave is up. The boot-policy digest read
+        // follows when it is done, see the work item.
         Self::queue_stac_online(this.clone());
-        // The enclave's account of the LocalPolicy that admitted this boot.
-        Self::queue_pnon_digest(this.clone());
-        // As macOS does at boot, these are checked and sent nothing.
-        this.sse_attach();
-        this.hibe_attach();
-        this.skdl_attach();
+        // Record xars availability; OOL is registered lazily at shutdown.
+        this.xars_attach();
         Self::arm_settle(this);
     }
 
-    // Publish completion under the same lock that trusted consumers wait on.
-    // PHASE_READY ends discovery/initialisation; it is not proof of success.
-    fn finish_bringup(&self) {
-        let _guard = self.endpoints.lock();
-        self.phase.store(PHASE_READY, Relaxed);
-        self.trusted_ready.notify_all();
+    /// Finalizes per-endpoint diagnostics when bring-up ends early (no
+    /// endpoints advertised or `xarm` OOL registration failed) so sysfs does
+    /// not stay in `"pending"` for the rest of the boot.
+    fn finalize_failed_bringup_endpoints(&self) {
+        diag::stac(if self.endpoint_present(stac::EP_STAC) {
+            diag::Stac::Failed
+        } else {
+            diag::Stac::Absent
+        });
+        diag::pnon(
+            if self.endpoint_present(pnon::EP_PNON) {
+                diag::Pnon::Failed
+            } else {
+                diag::Pnon::Absent
+            },
+            None,
+        );
+        self.attach_idle_endpoints();
     }
 
     /// Completes the original attach without sending a second registration.
@@ -3014,11 +3825,6 @@ impl SepData {
 
     fn finish_attach(&self) -> Result<()> {
         self.wait_for_trusted_ready()?;
-        if module_parameters::provision_keybag.value() != 0
-            && module_parameters::xart_writes.value() == 0
-        {
-            return Err(EINVAL);
-        }
 
         // Wait out a cached-keybag consumer before enabling persistent writes.
         // All opens below resolve against PID 1's current (real) root.
@@ -3026,12 +3832,17 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
-                module_parameters::xart_writes.value() != 0,
+                true,
                 module_parameters::xart_start_sector.value(),
             )?;
             if new.writes_enabled() {
@@ -3042,16 +3853,27 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
+                // xars_attach() reads the store under its lock: release it first.
+                drop(store);
+                // diag/xart must not keep reading "enabled" (keystore_only=2
+                // without a guard opened the store writable at probe).
+                diag::xart_state(false, None);
+                self.xars_attach();
                 return Err(e);
             }
         };
@@ -3062,6 +3884,7 @@ impl SepData {
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
         diag::xart_state(writable, guard);
+        self.xars_attach();
         self.keystore_only.store(false, Relaxed);
         *cached = None;
         drop(cached);
@@ -3073,9 +3896,26 @@ impl SepData {
         Ok(())
     }
 
-    /// Trusted-key callbacks can run as soon as probe publishes the source,
-    /// while endpoint discovery and key-store initialisation are still running.
-    /// Wait only in those consumers, leaving bringup free to establish the key.
+    /// Non-blocking readiness check for trusted-key callbacks (`tk_get_random`,
+    /// `tk_seal`, `tk_unseal`). Those run under the keyring core's global
+    /// `key_construction_mutex`, so they must fail fast with `EAGAIN` while
+    /// bring-up is still running (or the enclave is transiently gated for
+    /// sleep) instead of stalling every other key instantiation on the machine.
+    pub(crate) fn check_trusted_ready(&self) -> Result<()> {
+        let guard = self.endpoints.lock();
+        trusted::ready_state(
+            self.shutting_down.load(Relaxed),
+            self.phase.load(Acquire),
+            guard.eps.iter().any(|e| e.id == proto::EP_SKS),
+            self.sks_initialized.load(Acquire),
+            self.sleep_gate(),
+        )
+    }
+
+    /// Waits for endpoint discovery and key-store initialisation to finish.
+    /// Only for callers outside `key_construction_mutex` (sysfs
+    /// `complete_attach` and `/dev/sep-key` ioctls); trusted-key callbacks
+    /// must use [`Self::check_trusted_ready`].
     pub(crate) fn wait_for_trusted_ready(&self) -> Result<()> {
         let mut remaining = time::msecs_to_jiffies(EXCHANGE_TIMEOUT_MS);
         let mut guard = self.endpoints.lock();
@@ -3083,12 +3923,12 @@ impl SepData {
             if self.shutting_down.load(Relaxed) {
                 return Err(ENODEV);
             }
-            if self.phase.load(Relaxed) == PHASE_READY {
+            if self.phase.load(Acquire) == PHASE_READY {
                 // A completed but failed attach must not look ready.
                 if !guard.eps.iter().any(|e| e.id == proto::EP_SKS) {
                     return Err(ENODEV);
                 }
-                if !self.sks_initialized.load(Relaxed) {
+                if !self.sks_initialized.load(Acquire) {
                     return Err(EIO);
                 }
                 return Ok(());
@@ -3125,6 +3965,8 @@ impl SepData {
 
             xarm::EP_XARM => self.on_xarm(msg),
 
+            xars::EP_XARS => self.on_xars(msg),
+
             proto::EP_SBIO => self.on_sbio(msg),
 
             proto::EP_SKS => self.on_sks(msg),
@@ -3133,6 +3975,8 @@ impl SepData {
 
             stac::EP_STAC => self.on_stac(msg),
 
+            hdcp::EP_HDCP => self.on_hdcp(msg),
+
             pnon::EP_PNON => self.on_pnon(msg),
 
             sse::EP_SSE => self.on_sse(msg),
@@ -3140,6 +3984,8 @@ impl SepData {
             hibe::EP_HIBE => self.on_hibe(msg),
 
             skdl::EP_SKDL => self.on_skdl(msg),
+
+            srep::EP_SREP => self.on_srep(msg),
 
             proto::EP_BOOT => self.on_boot(msg),
 
@@ -3182,37 +4028,59 @@ impl SepData {
     }
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
-        let mut table = self.endpoints.lock();
-        match f.ty {
-            proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
-                let _ = table.slot(f.param);
-                self.stac_discovered(&f);
-                self.pnon_discovered(&f);
-                self.sse_discovered(&f);
-                self.hibe_discovered(&f);
-                self.skdl_discovered(&f);
-                diag::endpoints(table.eps.len());
-                if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                    diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+        let mut late_ep = None;
+        {
+            let mut table = self.endpoints.lock();
+            match f.ty {
+                proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
+                    let _ = table.slot(f.param);
+                    self.stac_discovered(&f);
+                    self.hdcp_discovered(&f);
+                    self.pnon_discovered(&f);
+                    self.xars_discovered(&f);
+                    self.sse_discovered(&f);
+                    self.hibe_discovered(&f);
+                    self.skdl_discovered(&f);
+                    self.srep_discovered(&f);
+                    diag::endpoints(table.eps.len());
+                    if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
+                        diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+                    }
+                    late_ep =
+                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
+                    // One summary line follows at the end of the bring-up, and
+                    // diag/endpoint_names lists them; keep the per-message trace
+                    // at debug level.
+                    dev_dbg!(
+                        self.dev,
+                        "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                        f.param,
+                        f.ty,
+                        msg.msg0,
+                        table.eps.len()
+                    );
                 }
-                // One summary line follows at the end of the bring-up, and
-                // diag/endpoint_names lists them; keep the per-message trace
-                // at debug level.
-                dev_dbg!(
-                    self.dev,
-                    "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
-                    f.param,
-                    f.ty,
-                    msg.msg0,
-                    table.eps.len()
-                );
+                ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
-            ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
+        }
+        // Refresh attach-only endpoint diagnostics if discovery arrived after
+        // bring-up settled (with `self.endpoints` released).
+        match late_ep {
+            Some(hdcp::EP_HDCP) => self.hdcp_attach(),
+            Some(sse::EP_SSE) => self.sse_attach(),
+            Some(hibe::EP_HIBE) => self.hibe_attach(),
+            Some(skdl::EP_SKDL) => self.skdl_attach(),
+            Some(srep::EP_SREP) => self.srep_attach(),
+            _ => {}
         }
     }
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
@@ -3221,52 +4089,91 @@ impl SepData {
         bio::release(&mut self.bio_session.lock());
         self.worker_gone.notify_all();
         self.rng_shutdown.store(true, Relaxed);
-        self.control_wq.notify_all();
-        self.sbio_wq.notify_all();
-        self.sks_wq.notify_all();
-        self.scrd_wq.notify_all();
+        self.wake_all_waiters();
         pm::unregister();
+        self.cancel_key(ENODEV);
+        self.cancel_context_commands(ENODEV);
+        self.revoke_key_contexts(ENODEV);
+        self.key_auth_queue.drain();
         // Release any capture start still held for a resume that will not be
         // reported now.
         self.sleep_finished();
         trusted::unregister();
         self.unregister_fv_kernel();
+        self.unregister_hdcp_kernel();
 
+        let dev = self.bio_dev.lock().take();
+        drop(dev);
+        let dev = self.rearm_dev.lock().take();
+        drop(dev);
+        let dev = self.attest_dev.lock().take();
+        drop(dev);
+        let dev = self.key_dev.lock().take();
+        drop(dev);
+        // Files outlive the registration; their calls end before the
+        // hardware goes.
+        key_device::wait_for_calls(self);
+        // After the calls: a grant an AUTH still in flight set is disposed
+        // of with the rest.
+        self.remove_key_contexts();
+
+        *self.mbox.lock() = None;
+        self.wake_all_waiters();
+
+        // Cancel and disable work items in producer -> consumer order so no
+        // running work can re-queue a downstream item or publish a chardev /
+        // hwrng after teardown:
+        //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
+        //   pm (unregistered above) -> stac_work
+        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // that are only enqueued with `Arc<SepData>`; the caller holds a live
+        // `Arc<SepData>` across `remove()`.
+        let owner = core::ptr::from_ref(self);
+        unsafe {
+            cancel_arc_work(owner, Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast());
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(self.settle_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.enrol_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.verify_work)).cast(),
+            );
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
+            );
+        }
+
+        // Unregister hwrng and any chardev that `settle_work` could have
+        // published before `shutting_down` was observed; no producer can run
+        // once `settle_work` has finished and been disabled.
+        self.rng_shutdown.store(true, Relaxed);
+        self.wake_all_waiters();
+        if let Some(mut handle) = self.rng.lock().take() {
+            handle.unregister();
+        }
+        let dev = self.pnon_dev.lock().take();
+        drop(dev);
         let dev = self.bio_dev.lock().take();
         drop(dev);
         let dev = self.rearm_dev.lock().take();
         drop(dev);
         let dev = self.key_dev.lock().take();
         drop(dev);
-
-        self.rng_shutdown.store(true, Relaxed);
-        self.control_wq.notify_all();
-        self.sbio_wq.notify_all();
-        self.sks_wq.notify_all();
-        self.scrd_wq.notify_all();
-        self.stac_wq.notify_all();
-        self.pnon_wq.notify_all();
-        if let Some(mut handle) = self.rng.lock().take() {
-            handle.unregister();
-        }
-
-        *self.mbox.lock() = None;
-
-        // SAFETY: all seven pointers refer to pinned work fields in `self`.
-        // Shutdown blocks requeueing, and the mailbox can no longer add work.
-        unsafe {
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.enrol_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.verify_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast());
-            sep_cancel_delayed_work_sync(
-                DelayedWork::raw_as_work(core::ptr::addr_of!(self.settle_work)).cast(),
-            );
-            sep_cancel_delayed_work_sync(
-                DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
-            );
-        }
 
         self.sensor_kept.store(false, Relaxed);
         sensor::power(false);
@@ -3276,16 +4183,10 @@ impl SepData {
         let _ = self.store.lock().take();
         let _ = self.host_store.lock().take();
 
-        for slot in [
-            &self.ool_xarm,
-            &self.ool_sbio,
-            &self.ool_sks,
-            &self.ool_scrd,
-            &self.ool_stac,
-            &self.ool_pnon,
-        ] {
+        for slot in self.ool_slots() {
             if let Some(buffers) = slot.lock().take() {
-                if buffers.registered {
+                // Firmware pages stay reserved without retaining CPU mappings.
+                if buffers.registered && matches!(buffers.inbound, handoff::Buffer::Allocated(_)) {
                     core::mem::forget(buffers);
                 }
             }
@@ -3419,6 +4320,36 @@ unsafe extern "C" fn hwrng_read_trampoline(
     this.hwrng_fill(data.cast::<u8>(), max, wait)
 }
 
+impl ready::Bringup for SepData {
+    fn attach_idle_endpoints(&self) {
+        self.hdcp_attach();
+        self.sse_attach();
+        self.hibe_attach();
+        self.skdl_attach();
+        self.srep_attach();
+    }
+
+    // Publish completion under the same lock that trusted consumers inspect.
+    // PHASE_READY ends discovery/initialisation; it is not proof of success.
+    // Store PHASE_READY before diag/keystore leaves "unknown" (and wakes
+    // poll() waiters) and before waking wait_for_trusted_ready() callers so
+    // userspace that waits on diag/keystore immediately sees the finished
+    // bring-up instead of racing into -EAGAIN.
+    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
+        let _guard = self.endpoints.lock();
+        self.phase.store(PHASE_READY, Release);
+        if keystore_open {
+            diag::keystore_open();
+        }
+        if keystore_only {
+            diag::keystore_ended();
+        } else {
+            diag::bringup_ended();
+        }
+        self.trusted_ready.notify_all();
+    }
+}
+
 impl MailCallback for SepData {
     type Data = Arc<SepData>;
 
@@ -3487,6 +4418,12 @@ impl WorkItem<STAC_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         this.run_stac_online();
+        // The enclave's account of the LocalPolicy that admitted this boot,
+        // read once. Not at the same time as the report above: both register
+        // their buffers and send their first request right after the bring-up,
+        // and the digest read went unanswered at some starts
+        // (https://github.com/aurora-silicon/linux/issues/7193).
+        SepData::queue_pnon_digest(this);
     }
 }
 
@@ -3546,13 +4483,6 @@ impl platform::Driver for SepDriver {
         _info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
-        if !attach::requested()
-            && module_parameters::provision_keybag.value() != 0
-            && module_parameters::xart_writes.value() == 0
-        {
-            dev_err_ratelimited!(dev, "provision_keybag=1 requires xart_writes=1\n");
-            return Err(EINVAL);
-        }
         let sep_node = dt::DtNode::of_device(dev).ok_or(ENODEV)?;
 
         // J700's SEP DART window starts above 4 GiB. Leave the proven masks
@@ -3581,7 +4511,6 @@ impl platform::Driver for SepDriver {
         // from "pending" on. Diagnostics are not worth failing the probe for.
         let guard = data.with_store(|store| store.guard_state()).flatten();
         let policy = diag::Policy {
-            provision_keybag: module_parameters::provision_keybag.value() != 0,
             trusted_keys: module_parameters::trusted_keys.value() != 0,
             filevault_api: module_parameters::filevault_api.value() != 0,
             xarm_trace: module_parameters::xarm_trace.value() != 0,
@@ -3593,7 +4522,17 @@ impl platform::Driver for SepDriver {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
+        // Restore names and layouts before new mailbox traffic can supersede
+        // them and before the settle worker starts endpoint bring-up.
+        if let Some(h) = &data.handoff {
+            h.replay(|msg, fields| data.on_discovery(msg, fields));
+        }
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        // Once the mailbox is installed, `data.mbox` and the mailbox RX
+        // callback form an `Arc<SepData>` cycle; any error return below must
+        // run `data.remove()` to detach the mailbox, break the cycle, and
+        // cancel any work queued during attach.
+        let probe_guard = ScopeGuard::new_with_data(data.clone(), |data| data.remove());
 
         data.attach(&sep_node)?;
 
@@ -3601,6 +4540,12 @@ impl platform::Driver for SepDriver {
             if let Err(e) = data.register_fv_kernel() {
                 dev_err_ratelimited!(dev, "could not register the FileVault kernel API: {:?}\n", e);
             }
+        }
+
+        // The display driver's HDCP 2.2 transmitter service. Nothing is sent
+        // to the endpoint until the display driver starts a session.
+        if let Err(e) = data.register_hdcp_kernel() {
+            dev_warn_ratelimited!(dev, "hdcp: could not register the kernel API: {:?}\n", e);
         }
 
         if module_parameters::trusted_keys.value() != 0 {
@@ -3621,19 +4566,21 @@ impl platform::Driver for SepDriver {
             SepData::arm_settle(&data);
         }
 
-        let attribute = match attach::Attribute::register(data.clone()) {
-            Ok(attribute) => attribute,
-            Err(e) => {
-                data.remove();
-                return Err(e);
-            }
-        };
+        let attribute = attach::Attribute::register(data.clone())?;
+        if let Err(e) = data.publish_handoff() {
+            dev_warn_ratelimited!(dev, "could not publish SEP boot attributes ({:?})\n", e);
+        }
+        if let Err(e) = data.register_attest() {
+            dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
+        }
+        probe_guard.dismiss();
         Ok(SepDriver(data, attribute))
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
+        self.0.unpublish_handoff();
         self.1.unregister();
         self.0.remove();
     }
@@ -3693,17 +4640,9 @@ module! {
             default: 1,
             description: "Register the SEP FileVault kernel API; 0 leaves it disabled",
         },
-        xart_writes: u8 {
-            default: 1,
-            description: "Allow shared xART writes only if APFS proves a single unsnapshotted .gl extent; set to 0 for read-only operation",
-        },
         xart_start_sector: u64 {
             default: 0,
             description: "Expected 512-byte start sector of the APFS .gl extent in the iBoot container. Zero accepts the APFS result; nonzero must match it and cannot override it",
-        },
-        provision_keybag: u8 {
-            default: 1,
-            description: "Create the Linux identity keybag when none exists; set to 0 to disable first-boot provisioning; requires xart_writes=1",
         },
         xart_guard: i8 {
             default: -1,
@@ -3746,4 +4685,367 @@ module! {
             description: "Opt-in J414s enrollment test: export owner from the fresh context, then save user before master at completion",
         },
     },
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_teardown)]
+mod teardown_tests {
+    use super::*;
+    use kernel::sync::Arc;
+
+    #[pin_data(PinnedDrop)]
+    struct WorkCancelFixture {
+        drops: Arc<Atomic<u32>>,
+        ran: Atomic<u32>,
+        #[pin]
+        work: Work<WorkCancelFixture, 0>,
+        #[pin]
+        dwork: DelayedWork<WorkCancelFixture, 1>,
+    }
+
+    impl_has_work! {
+        impl HasWork<Self, 0> for WorkCancelFixture { self.work }
+    }
+
+    impl_has_delayed_work! {
+        impl HasDelayedWork<Self, 1> for WorkCancelFixture { self.dwork }
+    }
+
+    impl WorkItem<0> for WorkCancelFixture {
+        type Pointer = Arc<WorkCancelFixture>;
+
+        fn run(this: Arc<WorkCancelFixture>) {
+            this.ran.store(this.ran.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl WorkItem<1> for WorkCancelFixture {
+        type Pointer = Arc<WorkCancelFixture>;
+
+        fn run(this: Arc<WorkCancelFixture>) {
+            this.ran.store(this.ran.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for WorkCancelFixture {
+        fn drop(self: Pin<&mut Self>) {
+            self.drops
+                .store(self.drops.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl WorkCancelFixture {
+        fn new(drops: Arc<Atomic<u32>>) -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    drops,
+                    ran: Atomic::new(0),
+                    work <- new_work!("WorkCancelFixture::work"),
+                    dwork <- new_delayed_work!("WorkCancelFixture::dwork"),
+                }),
+                GFP_KERNEL,
+            )
+        }
+    }
+
+    #[pin_data]
+    struct BlockerWork {
+        #[pin]
+        state: Mutex<(bool, bool)>,
+        #[pin]
+        started_wq: CondVar,
+        #[pin]
+        release_wq: CondVar,
+        #[pin]
+        work: Work<BlockerWork, 0>,
+    }
+
+    impl_has_work! {
+        impl HasWork<Self, 0> for BlockerWork { self.work }
+    }
+
+    impl WorkItem<0> for BlockerWork {
+        type Pointer = Arc<BlockerWork>;
+
+        fn run(this: Arc<BlockerWork>) {
+            let mut guard = this.state.lock();
+            guard.0 = true;
+            this.started_wq.notify_all();
+            while !guard.1 {
+                let _ = this.release_wq.wait_interruptible(&mut guard);
+            }
+        }
+    }
+
+    impl BlockerWork {
+        fn new() -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    state <- new_mutex!((false, false)),
+                    started_wq <- new_condvar!("BlockerWork::started_wq"),
+                    release_wq <- new_condvar!("BlockerWork::release_wq"),
+                    work <- new_work!("BlockerWork::work"),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn wait_started(&self) {
+            let mut guard = self.state.lock();
+            while !guard.0 {
+                let _ = self.started_wq.wait_interruptible(&mut guard);
+            }
+        }
+
+        fn release(&self) {
+            let mut guard = self.state.lock();
+            guard.1 = true;
+            self.release_wq.notify_all();
+        }
+    }
+
+    #[test]
+    fn cancelled_delayed_work_reclaims_arc_and_disables_requeue() {
+        let drops = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let fixture = WorkCancelFixture::new(drops.clone()).unwrap();
+        let delay = time::msecs_to_jiffies(60_000);
+
+        assert!(workqueue::system_dfl()
+            .enqueue_delayed::<Arc<WorkCancelFixture>, 1>(fixture.clone(), delay)
+            .is_ok());
+
+        let owner = core::ptr::from_ref(&*fixture);
+        // SAFETY: `fixture` stays alive across the call and `dwork` is only
+        // enqueued with `Arc<WorkCancelFixture>`.
+        let cancelled = unsafe {
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(fixture.dwork)).cast(),
+            )
+        };
+        assert!(cancelled);
+        assert_eq!(fixture.ran.load(Relaxed), 0);
+
+        // Disabled work refuses re-enqueue and hands the Arc back cleanly.
+        assert!(workqueue::system_dfl()
+            .enqueue_delayed::<Arc<WorkCancelFixture>, 1>(fixture.clone(), delay)
+            .is_err());
+
+        // A second cancel on an idle disabled work must return false (no double drop).
+        // SAFETY: same as above.
+        let cancelled_again = unsafe {
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(fixture.dwork)).cast(),
+            )
+        };
+        assert!(!cancelled_again);
+        assert_eq!(drops.load(Relaxed), 0);
+
+        drop(fixture);
+        assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelled_work_reclaims_arc_and_completed_work_does_not_double_drop() {
+        let queue = workqueue::OwnedQueue::new_ordered(c"sep_work_test").unwrap();
+
+        // Pending work cancelled behind an active barrier reclaims its Arc.
+        let blocker = BlockerWork::new().unwrap();
+        assert!(queue.enqueue::<Arc<BlockerWork>, 0>(blocker.clone()).is_ok());
+        blocker.wait_started();
+
+        let drops_pending = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let pending = WorkCancelFixture::new(drops_pending.clone()).unwrap();
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(pending.clone())
+            .is_ok());
+
+        let pending_owner = core::ptr::from_ref(&*pending);
+        // SAFETY: `pending` stays alive across the call and `work` is only
+        // enqueued with `Arc<WorkCancelFixture>`.
+        let cancelled = unsafe {
+            cancel_arc_work(
+                pending_owner,
+                Work::raw_get(core::ptr::addr_of!(pending.work)).cast(),
+            )
+        };
+        assert!(cancelled);
+        assert_eq!(pending.ran.load(Relaxed), 0);
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(pending.clone())
+            .is_err());
+
+        blocker.release();
+        queue.drain();
+
+        drop(pending);
+        assert_eq!(drops_pending.load(Relaxed), 1);
+
+        // Work that ran to completion already dropped its Arc in `run()`;
+        // cancelling afterwards must return false and not double-drop.
+        let drops_ran = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let ran = WorkCancelFixture::new(drops_ran.clone()).unwrap();
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(ran.clone())
+            .is_ok());
+        queue.drain();
+        assert_eq!(ran.ran.load(Relaxed), 1);
+
+        let ran_owner = core::ptr::from_ref(&*ran);
+        // SAFETY: `ran` stays alive across the call.
+        let cancelled_after_run = unsafe {
+            cancel_arc_work(
+                ran_owner,
+                Work::raw_get(core::ptr::addr_of!(ran.work)).cast(),
+            )
+        };
+        assert!(!cancelled_after_run);
+        assert_eq!(drops_ran.load(Relaxed), 0);
+
+        drop(ran);
+        assert_eq!(drops_ran.load(Relaxed), 1);
+    }
+
+    struct DropCount(Arc<Atomic<u32>>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.store(self.0.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    #[pin_data]
+    struct SlotBox {
+        #[pin]
+        dev_slot: Mutex<Option<DropCount>>,
+        shutting_down: Atomic<bool>,
+    }
+
+    #[pin_data(PinnedDrop)]
+    struct CycleFixture {
+        drops: Arc<Atomic<u32>>,
+        #[pin]
+        mbox: Mutex<Option<Arc<CycleFixture>>>,
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for CycleFixture {
+        fn drop(self: Pin<&mut Self>) {
+            self.drops
+                .store(self.drops.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl CycleFixture {
+        fn new(drops: Arc<Atomic<u32>>) -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    drops,
+                    mbox <- new_mutex!(None),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn remove(&self) {
+            *self.mbox.lock() = None;
+        }
+    }
+
+    #[test]
+    fn publish_slot_rejects_after_shutdown_and_duplicate() {
+        let box_ = Arc::pin_init(
+            pin_init!(SlotBox {
+                dev_slot <- new_mutex!(None),
+                shutting_down: Atomic::new(false),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        let dropped = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let mut reg_calls = 0u32;
+
+        // First publish succeeds.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(true)
+        );
+        assert_eq!(reg_calls, 1);
+        assert!(box_.dev_slot.lock().is_some());
+
+        // Duplicate publish is a no-op without calling register again.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 1);
+
+        // Clear slot, then race shutdown flipping during registration:
+        // the newly registered device must be dropped immediately.
+        let prev = box_.dev_slot.lock().take();
+        drop(prev);
+        assert_eq!(dropped.load(Relaxed), 1);
+
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                box_.shutting_down.store(true, Relaxed);
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 2);
+        assert!(box_.dev_slot.lock().is_none());
+        assert_eq!(dropped.load(Relaxed), 2);
+
+        // Once shutting_down is set, publish does not even invoke register.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 2);
+        assert!(box_.dev_slot.lock().is_none());
+    }
+
+    #[test]
+    fn probe_guard_breaks_arc_cycle_on_attach_error_and_dismisses_on_ok() {
+        fn simulated_probe(
+            drops: Arc<Atomic<u32>>,
+            fail_attach: bool,
+        ) -> Result<Arc<CycleFixture>> {
+            let data = CycleFixture::new(drops)?;
+            *data.mbox.lock() = Some(data.clone());
+            let probe_guard = ScopeGuard::new_with_data(data.clone(), |d| d.remove());
+            if fail_attach {
+                return Err(EIO);
+            }
+            probe_guard.dismiss();
+            Ok(data)
+        }
+
+        // Attach failure must break the Arc <-> mailbox cycle via ScopeGuard.
+        let drops_err = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        assert_eq!(simulated_probe(drops_err.clone(), true).err(), Some(EIO));
+        assert_eq!(drops_err.load(Relaxed), 1);
+
+        // Attach success dismisses the guard; cycle stays intact until remove().
+        let drops_ok = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let live = simulated_probe(drops_ok.clone(), false).unwrap();
+        assert_eq!(drops_ok.load(Relaxed), 0);
+        live.remove();
+        drop(live);
+        assert_eq!(drops_ok.load(Relaxed), 1);
+    }
 }

@@ -16,6 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/io.h>
@@ -489,7 +490,7 @@ static struct dwc3_event_buffer *dwc3_alloc_one_event_buffer(struct dwc3 *dwc,
 {
 	struct dwc3_event_buffer	*evt;
 
-	evt = devm_kzalloc(dwc->dev, sizeof(*evt), GFP_KERNEL);
+	evt = devm_kzalloc_obj(dwc->dev, *evt);
 	if (!evt)
 		return ERR_PTR(-ENOMEM);
 
@@ -1147,7 +1148,7 @@ static void dwc3_set_incr_burst_type(struct dwc3 *dwc)
 	if (ntype <= 0)
 		return;
 
-	vals = kcalloc(ntype, sizeof(u32), GFP_KERNEL);
+	vals = kzalloc_objs(u32, ntype);
 	if (!vals)
 		return;
 
@@ -1704,6 +1705,9 @@ static void dwc3_get_software_properties(struct dwc3 *dwc,
 	if (properties->xhci_run_in_s2idle)
 		dwc->xhci_run_in_s2idle = true;
 
+	if (properties->usb3_hub_no_u1)
+		dwc->usb3_hub_no_u1 = true;
+
 	dwc->gsbuscfg0_reqinfo = DWC3_GSBUSCFG0_REQINFO_UNSPECIFIED;
 
 	if (properties->gsbuscfg0_reqinfo !=
@@ -1775,6 +1779,11 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 		dwc->sysdev = dwc->dev->parent;
 	else
 		dwc->sysdev = dwc->dev;
+
+	if (of_device_is_compatible(dev->of_node, "apple,t8152-dwc3")) {
+		device_init_wakeup(dev, true);
+		dwc->xhci_run_in_s2idle = true;
+	}
 
 	dwc->sys_wakeup = device_may_wakeup(dwc->sysdev);
 
@@ -2018,7 +2027,18 @@ static struct extcon_dev *dwc3_get_extcon(struct dwc3 *dwc)
 	struct device *dev = dwc->dev;
 	struct device_node *np_phy;
 	struct extcon_dev *edev = NULL;
+	enum usb_dr_mode dr_mode;
 	const char *name;
+
+	/*
+	 * Extcon is only used for OTG role switching; a host- or peripheral-only
+	 * controller behind a Type-C PHY whose graph points at a connector must
+	 * not fail probe trying to treat that connector as an extcon.
+	 */
+	dr_mode = usb_get_dr_mode(dev);
+	if (!IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE) ||
+	    (dr_mode != USB_DR_MODE_OTG && dr_mode != USB_DR_MODE_UNKNOWN))
+		return NULL;
 
 	if (device_property_present(dev, "extcon"))
 		return extcon_get_edev_by_phandle(dev, 0);
@@ -2417,6 +2437,7 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	}
 
 	mutex_init(&dwc->mutex);
+	mutex_init(&dwc->connect_mutex);
 
 	pm_runtime_get_noresume(dev);
 	pm_runtime_set_active(dev);
@@ -2508,7 +2529,7 @@ static int dwc3_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	dwc = devm_kzalloc(&pdev->dev, sizeof(*dwc), GFP_KERNEL);
+	dwc = devm_kzalloc_obj(&pdev->dev, *dwc);
 	if (!dwc)
 		return -ENOMEM;
 
@@ -2631,8 +2652,10 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit ||
+		     (dwc->xhci_run_in_s2idle && pm_suspend_via_firmware()))) {
 			dwc3_core_exit(dwc);
+			dwc->host_core_exited = true;
 			break;
 		}
 
@@ -2695,10 +2718,12 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+		    (dwc->host_core_exited || !device_may_wakeup(dwc->dev) ||
+		     dwc->needs_full_reinit)) {
 			ret = dwc3_core_init_for_resume(dwc);
 			if (ret)
 				return ret;
+			dwc->host_core_exited = false;
 			dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_HOST, true);
 			break;
 		}
@@ -2961,6 +2986,10 @@ static const struct of_device_id of_dwc3_match[] = {
 	},
 	{
 		.compatible = "synopsys,dwc3"
+	},
+	{
+		/* Handed over in host mode by the bootloader, see apple,dwc3.yaml */
+		.compatible = "apple,t8152-dwc3"
 	},
 	{ },
 };

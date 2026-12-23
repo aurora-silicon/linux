@@ -58,6 +58,46 @@ enum dcp_colorspace {
 };
 
 /*
+ * The primaries an internal panel's SDR surface carries. A compositor's
+ * default SDR output is sRGB (BT.709 primaries); on firmware 27 the display
+ * coprocessor maps a BT.709-tagged surface into the panel's gamut, as macOS
+ * tags its SDR desktop on these panels. Older firmware keeps the panel's own
+ * primaries (P3-D65), which it shows unconverted. A firmware-27 desktop that
+ * draws natively in Display P3 can opt into the older pass-through behaviour
+ * with the fw27_panel_p3_passthrough module option. External displays and
+ * YCbCr surfaces keep their tag; the HDR paths re-tag what they encode later.
+ */
+static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv,
+					   u32 colorspace, bool p3_passthrough)
+{
+	if (!internal || yuv)
+		return colorspace;
+	if (fw27 && !p3_passthrough &&
+	    (colorspace == DCP_COLORSPACE_UNSPECIFIED ||
+	     colorspace == DCP_COLORSPACE_P3_D65))
+		return DCP_COLORSPACE_BT709;
+	if (colorspace == DCP_COLORSPACE_UNSPECIFIED)
+		return DCP_COLORSPACE_P3_D65;
+	return colorspace;
+}
+
+/*
+ * H17P external SDR RGB needs the unspecified (sRGB) source tag on both
+ * firmware 26.6.2 (DCP_IOMFB_METHODS_H17P_EXTERNAL) and firmware 27.2
+ * (external_processor + DCP_V27_VARIANT_H17P). P3-D65 tagging washes out
+ * the same pixel values on H17P external pipes. Keep YUV, other source
+ * spaces, DCI-P3 D65 output colorimetry and other profiles unchanged.
+ */
+static inline u32 dcp_h17p_ext_sdr_colorspace(bool h17p_external, bool yuv,
+					      u32 colorspace, bool output_p3_d65)
+{
+	if (h17p_external && !yuv &&
+	    colorspace == DCP_COLORSPACE_P3_D65 && !output_p3_d65)
+		return DCP_COLORSPACE_UNSPECIFIED;
+	return colorspace;
+}
+
+/*
  * Surface transfer function, the IOSurface transfer-function index the
  * firmware takes as is: 1 is the BT.709 (and BT.601) OETF, 2 means the gamma
  * is supplied separately, 8 is linear (extended-range FP16 EDR surfaces use

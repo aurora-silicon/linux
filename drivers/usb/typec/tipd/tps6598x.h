@@ -12,6 +12,7 @@
 #include <linux/interrupt.h>
 #include <linux/notifier.h>
 #include <linux/power_supply.h>
+#include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 
@@ -156,6 +157,24 @@
 #define SN201202X_INT_LDCM_UPDATE			BIT_ULL(61)
 
 #define SN201202X_LDCM_STATUS_LEN	55
+/*
+ * How long a measurement without an earlier result may run before the
+ * controller is made to measure again, and then before the port is held
+ * mitigated, see sn201202x_ldcm_update_state(): ten of its 500 ms retries.
+ */
+#define SN201202X_LDCM_STUCK_MS		5000
+#define SN201202X_LDCM_RETRY_MS		500
+/* The retry once a measurement has overrun its wait, until a result */
+#define SN201202X_LDCM_SLOW_RETRY_MS	2000
+/*
+ * How long a port without a result is held mitigated before the controller is
+ * made to measure again: doubled after each measurement that gives none, up
+ * to the maximum, until a result.
+ */
+#define SN201202X_LDCM_HOLD_MS		10000
+#define SN201202X_LDCM_HOLD_MAX_MS	300000
+/* Failed status reads in a row that a port reported dry takes before mitigation */
+#define SN201202X_LDCM_READ_TRIES	3
 
 /* TPS_REG_SYSTEM_POWER_STATE states */
 #define TPS_SYSTEM_POWER_STATE_S0	0x00
@@ -330,12 +349,57 @@ struct sn201202x_ldcm_ops {
 	int (*read)(void *ctx, enum typec_contaminant *contaminant);
 	int (*set_mitigation)(void *ctx, bool enable);
 	void (*publish)(void *ctx, enum typec_contaminant contaminant);
+	/* The controller reported a result (dry or liquid), not a measurement */
+	void (*result)(void *ctx, enum typec_contaminant contaminant);
+	/* Liquid was reported since the last dry result or reset */
+	bool (*wet)(void *ctx);
+	/*
+	 * For a measurement without an earlier result: 0 while it may run on,
+	 * 1 when the controller is to measure again (until ->rerun() succeeded),
+	 * 2 while the port is to be held mitigated, see struct sn201202x_ldcm_wait
+	 */
+	unsigned int (*overdue)(void *ctx);
+	/*
+	 * The hold's mitigation command went through, or failed: the hold runs
+	 * from its first success, and a failure waits for the next one.
+	 */
+	void (*held)(void *ctx, bool mitigated);
+	/* Remove mitigation even if removed already: the controller measures again */
+	int (*rerun)(void *ctx);
+	/* Status reads that failed in a row, the last read included */
+	unsigned int (*read_failures)(void *ctx);
+};
+
+/*
+ * A port without a result: its first measurement's wait (overdue 0), the
+ * wait of a measurement the controller was made to start again (1), or a hold
+ * with mitigation until the next restart (2). Reset by a result or a reset.
+ */
+struct sn201202x_ldcm_wait {
+	bool waiting;
+	/* When the current wait or hold began */
+	unsigned long since;
+	unsigned int overdue;
+	/* The measurement is to be started again, and was not yet */
+	bool rerun_due;
+	/* The hold's mitigation went through: its time runs, from then */
+	bool held;
+	/* Holds since the last result, which set the next hold's length */
+	unsigned int holds;
+};
+
+struct tipd_pd_contract {
+	int voltage_uv;
+	int current_now_ua;
+	int current_max_ua;
 };
 
 struct tipd_data {
 	irq_handler_t irq_handler;
 	u64 irq_mask1;
 	size_t tps_struct_size;
+	bool apple_pd_contract;
+	bool no_mode_control;
 	int (*remove)(struct tps6598x *tps);
 	int (*register_port)(struct tps6598x *tps, struct fwnode_handle *node);
 	void (*unregister_port)(struct tps6598x *tps);
@@ -352,11 +416,20 @@ struct tipd_data {
 	int (*connect)(struct tps6598x *tps, u32 status);
 	int (*prepare)(struct tps6598x *tps);
 	void (*complete)(struct tps6598x *tps);
+	/* Stop what sends the controller commands; tipd_shutdown() */
+	void (*shutdown)(struct tps6598x *tps);
 };
 
 struct tps6598x {
-	/* Native H17 routes retain ENOSPC admission and their own HPD path. */
-	u8 h17_display:1;
+	/*
+	 * apple,no-hpd-synthesis: the display side gets only the HPD changes the
+	 * controller reports (the T8140 and T8142 ports).
+	 */
+	u8 no_hpd_synthesis:1;
+	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
+	struct list_head port_node;
+	struct work_struct replug_work;
+	u8 replug_seconds;
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock; /* device lock */
@@ -368,6 +441,10 @@ struct tps6598x {
 	struct typec_port *port;
 	struct typec_partner *partner;
 	struct usb_pd_identity partner_identity;
+	struct usb_power_delivery *partner_pd;
+	struct usb_power_delivery_capabilities *partner_source_caps;
+	u32 source_caps[PDO_MAX_OBJECTS];
+	unsigned int nr_source_caps;
 	struct usb_role_switch *role_sw;
 	struct typec_capability typec_cap;
 	struct typec_mux *mux;
@@ -380,8 +457,14 @@ struct tps6598x {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
+	int contract_voltage_uv;
+	int contract_current_now_ua;
+	int contract_current_max_ua;
 
 	int wakeup;
+	bool irq_wake_armed;
+	/* INT_MASK1 lets only the wake events through, see cd321x_sleep_mask() */
+	bool sleep_masked;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */
@@ -399,6 +482,10 @@ struct tps6598x {
 	struct typec_altmode *partner_altmode_dp;
 	/* USB remote wake armed on this port for the sleep (USBw). */
 	bool usbw_armed;
+	/* An SN201202x's boot power state is left at the end of the probe: tipd_boot_power_on() */
+	bool boot_s0_deferred;
+	bool boot_no_debounce;
+	bool boot_usbw_due;
 };
 
 /* TPS_REG_USB4_STATUS */
@@ -432,6 +519,8 @@ struct cd321x_status {
 	u32 status_changed;
 	u32 data_status_changed;
 	struct usb_pd_identity partner_identity;
+	u32 source_caps[PDO_MAX_OBJECTS];
+	unsigned int nr_source_caps;
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;
 	struct tps6598x_usb4_status_reg usb4_status;
@@ -442,6 +531,10 @@ struct cd321x_status {
 };
 
 struct cd321x {
+	struct notifier_block session_pm;
+	bool session_pm_registered;
+	bool session_pm_armed;
+	bool session_closed;
 	struct tps6598x tps;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
@@ -454,6 +547,8 @@ struct cd321x {
 	struct typec_mux *mux;
 	struct typec_mux_state state;
 	bool state_valid;
+	/* A connection is to be taken down through SAFE before anything else is set */
+	bool safe_due;
 	u32 dp_status;
 	u32 dp_conf;
 	/* SN201202x: the partner's DP status is current for this DP connection */
@@ -466,6 +561,9 @@ struct cd321x {
 	struct notifier_block tbt_watch;
 	struct work_struct tbt_attach_work;
 	bool tbt_watch_registered;
+	/* Closes the USB4/Thunderbolt session before device_shutdown() */
+	struct notifier_block reboot_nb;
+	bool reboot_nb_registered;
 	atomic_t link_event;
 	atomic_t ready_event;
 	atomic_t restore_event;
@@ -479,9 +577,19 @@ struct cd321x {
 	unsigned int rearm_resets;
 	bool dp_sink_reported;
 	bool dp_irq_hpd;
+	bool ssps_s3_sent;
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
+	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
+	bool macos_usbw_due;
+	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
+	bool macos_detached;
+	/* The first running update already checked for a missing partner. */
+	bool macos_boot_detach_done;
+	/* A poll asked for a read for a plug state not applied, and which state */
+	bool poll_revalidated;
+	bool poll_revalidated_plug;
 
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
@@ -489,6 +597,8 @@ struct cd321x {
 	struct delayed_work rearm_work;
 	struct cd321x_pm_state pm;
 	struct usb_pd_identity cur_partner_identity;
+	u32 cur_source_caps[PDO_MAX_OBJECTS];
+	unsigned int cur_nr_source_caps;
 	bool cur_partner_is_pd;
 
 	struct fwnode_handle *connector_fwnode;
@@ -498,6 +608,8 @@ struct sn201202x {
 	struct cd321x cd;
 	bool polled;
 	bool select_polled;
+	/* Sleeps while idle: its event interrupt stays live while it sleeps */
+	bool idle_sleep;
 	struct completion select_completion;
 	struct completion sleep_completion;
 	struct completion wake_completion;
@@ -515,6 +627,25 @@ struct sn201202x {
 	bool ldcm_mitigation_known;
 	/* A mitigation was requested since the controller's last reset */
 	bool ldcm_requested;
+	struct sn201202x_ldcm_wait ldcm_wait;
+	/* Liquid reported since the last dry result or reset */
+	bool ldcm_wet;
+	/* Liquid-detection status reads that failed in a row */
+	unsigned int ldcm_read_failures;
+	/* J714s: this sleep is entered and left as macOS does, see sn201202x_prepare() */
+	bool macos_sleep;
+	/* ... and the controller has been sent SLEEP at the prepare and not woken since */
+	bool entry_asleep;
+	/* ... and its suspend has run since: nothing sends SLEEP again before the wake */
+	bool entry_suspended;
+	/* Register accesses that reached it meanwhile */
+	unsigned int entry_strays;
+	/* J714s: macOS's USBw 0x09 after the PHYs' stop, handed back at the wake */
+	struct notifier_block usbw_nb;
+	/* ... for a controller with a connector (not MagSafe's) */
+	bool usbw_port;
+	/* ... and sent in this sleep, not yet handed back */
+	bool usbw_macos;
 };
 
 extern const struct tipd_data *tipd_hw_variants[];
@@ -522,10 +653,27 @@ extern const struct regmap_config tps6598x_regmap_config;
 
 int tipd_init(struct tps6598x *tps);
 void tipd_remove(struct tps6598x *tps);
+bool tipd_replug_supported(struct tps6598x *tps);
+int tipd_replug_request(struct tps6598x *tps, u8 seconds);
+void tipd_shutdown(struct tps6598x *tps);
 int tipd_prepare(struct device *dev);
 void tipd_complete(struct device *dev);
 int tipd_suspend(struct tps6598x *tps);
 int tipd_resume(struct tps6598x *tps);
+void tipd_poll_stop(struct tps6598x *tps);
+void tipd_poll_start(struct tps6598x *tps);
+int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
+/* USBw modes: the USB2 lines watched for a full/high-speed remote wakeup, handed back, off */
+#define TIPD_USBW_HIGH_SPEED	0x09
+#define TIPD_USBW_HAND_BACK	0x80
+#define TIPD_USBW_OFF		0x00
+/*
+ * The longest limit this driver gives a command (LDCM; SSPS S0 outside the sleep's rules). A
+ * command still running after that does not end on its own.
+ */
+#define TPS_CMD_MAX_MS			5000
+int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy);
+int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
 /* Internal to tps6598x-core */
 int tps6598x_block_read(struct tps6598x *tps, u8 reg, void *val, size_t len);
@@ -539,6 +687,14 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+bool cd321x_sleep_mask(struct tps6598x *tps);
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
+/* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
+#define CD321X_WAKE_EVENT_LEN	13
+int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
+		       u32 *data_status);
+void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
 			  size_t in_len, const u8 *in_data,
@@ -567,12 +723,32 @@ static inline void tipd_debugfs_exit(void) { }
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct device_node;
+int tipd_board_lock_key(const char *compatible, u8 key[4]);
+int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
+int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role);
+int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
+void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
+			     struct tipd_pd_contract *contract);
+unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
+				       u32 pdos[PDO_MAX_OBJECTS]);
+int devm_tps6598_psy_register(struct tps6598x *tps);
+void tps6598x_unregister_partner_pd(struct tps6598x *tps);
+int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
 void cd321x_init_work(struct cd321x *cd321x);
 int cd321x_init_mux(struct cd321x *cd321x);
 void cd321x_stop_work(struct cd321x *cd321x);
-bool cd321x_tbt_switch_keep_waiting(struct device *dev);
+int cd321x_reboot_close(struct cd321x *cd321x);
+int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
+			 void *data);
+int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
+void tipd_shutdown_usb4(struct tps6598x *tps);
+void tipd_port_list_add(struct tps6598x *tps);
+void tipd_port_list_del(struct tps6598x *tps);
+int tipd_replug_enqueue(struct tps6598x *tps, u8 seconds);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
@@ -591,6 +767,18 @@ sn201202x_ldcm_decode(const u8 status[SN201202X_LDCM_STATUS_LEN]);
 int sn201202x_ldcm_update_state(void *ctx,
 				const struct sn201202x_ldcm_ops *ops,
 				enum typec_contaminant last);
+unsigned int sn201202x_ldcm_wait_overdue(struct sn201202x_ldcm_wait *wait,
+					 unsigned long now);
+void sn201202x_ldcm_wait_rerun(struct sn201202x_ldcm_wait *wait,
+			       unsigned long now);
+void sn201202x_ldcm_wait_held(struct sn201202x_ldcm_wait *wait,
+			      bool mitigated, unsigned long now);
+unsigned int sn201202x_ldcm_hold_ms(unsigned int holds);
+unsigned int sn201202x_ldcm_retry_ms(const struct sn201202x_ldcm_wait *wait,
+				     unsigned int read_failures, unsigned long now);
+int sn201202x_ldcm_set_mitigation(void *ctx, bool enable);
+unsigned int sn201202x_ldcm_overdue(void *ctx);
+int sn201202x_ldcm_rerun(void *ctx);
 #endif
 
 #endif /* __TPS6598X_H__ */

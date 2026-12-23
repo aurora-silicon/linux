@@ -40,7 +40,6 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_eld.h>
-#include <drm/drm_fb_helper.h>
 #include <drm/drm_fixed.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -261,6 +260,7 @@ nv50_dmac_create(struct nouveau_drm *drm,
 	dmac->push.bgn = dmac->push.mem.object.map.ptr;
 	dmac->push.cur = dmac->push.bgn;
 	dmac->push.end = dmac->push.bgn;
+	dmac->push.is_iomem = !!(dmac->push.mem.type & NVIF_MEM_VRAM);
 	dmac->max = 0x1000/4 - 1;
 
 	/* EVO channels are affected by a HW bug where the last 12 DWORDs
@@ -1662,7 +1662,7 @@ nv50_sor_dp_watermark_sst(struct nouveau_encoder *outp,
 	//
 	ratioF = div_u64((u64)pixelClockHz * depth * PrecisionFactor, DSC_FACTOR);
 
-	ratioF = div_u64(ratioF, 8 * (u64) minRate * outp->dp.link_nr);
+	ratioF = div64_u64(ratioF, 8 * minRate * outp->dp.link_nr);
 
 	if (PrecisionFactor < ratioF) // Assert if we will end up with a negative number in below
 		return false;
@@ -1803,8 +1803,8 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
 			lvds_dual = bios->fp.dual_link;
 			lvds_8bpc = bios->fp.if_is_24bit;
 		} else {
-			if (nv_connector->type == DCB_CONNECTOR_LVDS_SPWG) {
-				if (((u8 *)nv_connector->edid)[121] == 2)
+			if (nv_connector->spwg_links) {
+				if (nv_connector->spwg_links == 2)
 					lvds_dual = true;
 			} else
 			if (mode->clock >= bios->fp.duallink_transition_clk) {
@@ -2189,6 +2189,17 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_dp_mst_atomic_wait_for_dependencies(state);
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_atomic_helper_calc_timestamping_constants(state);
+
+	/* Unpark idle MCLK before enabling any CRTC scanout. */
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (!old_crtc_state->active && new_crtc_state->active) {
+			struct nvkm_fb *fb = nvxx_fb(drm);
+
+			if (fb && fb->ram)
+				gp100_ram_idle_touch(fb->ram);
+			break;
+		}
+	}
 
 	if (atom->lock_core)
 		mutex_lock(&disp->mutex);
@@ -2815,6 +2826,25 @@ static void
 nv50_display_destroy(struct drm_device *dev)
 {
 	struct nv50_disp *disp = nv50_disp(dev);
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder *encoder;
+
+	if (!disp)
+		return;
+
+	drm_for_each_plane(plane, dev)
+		nv50_wndw_fini_hw(nv50_wndw(plane));
+
+	drm_for_each_crtc(crtc, dev)
+		nv50_head_fini_hw(nv50_head(crtc));
+
+	drm_for_each_encoder(encoder, dev) {
+		if (encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
+			continue;
+		nv50_mstm_del(&nouveau_encoder(encoder)->dp.mstm);
+		nvif_outp_dtor(&nouveau_encoder(encoder)->outp);
+	}
 
 	nv50_audio_component_fini(nouveau_drm(dev));
 
@@ -2825,6 +2855,7 @@ nv50_display_destroy(struct drm_device *dev)
 	nouveau_bo_unpin_del(&disp->sync);
 
 	nouveau_display(dev)->priv = NULL;
+	nouveau_display(dev)->dtor = NULL;
 	kfree(disp);
 }
 

@@ -37,8 +37,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
 			   cpufeature.o alternative.o cacheinfo.o		\
 			   smp.o smp_spin_table.o topology.o smccc-call.o	\
 			   syscall.o proton-pack.o idle.o patching.o pi/	\
-			   cpufeature_impdef.o					\
-			   rsi.o jump_label.o
+			   cpufeature_impdef.o jump_label.o
 
 obj-$(CONFIG_ARCH_APPLE)	+= idle-apple.o
 obj-$(CONFIG_ARM64_APPLE_AMX)	+= apple_amx.o
@@ -65,6 +64,9 @@ obj-$(CONFIG_ARM64_ACPI_PARKING_PROTOCOL)	+= acpi_parking_protocol.o
 obj-$(CONFIG_PARAVIRT)			+= paravirt.o
 obj-$(CONFIG_RANDOMIZE_BASE)		+= kaslr.o
 obj-$(CONFIG_HIBERNATION)		+= hibernate.o hibernate-asm.o
+ifdef CONFIG_HOTPLUG_CPU
+obj-$(CONFIG_HIBERNATION)		+= smp_spin_table_pen.o
+endif
 obj-$(CONFIG_ELF_CORE)			+= elfcore.o
 obj-$(CONFIG_KEXEC_CORE)		+= machine_kexec.o relocate_kernel.o	\
 					   cpu-reset.o

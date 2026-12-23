@@ -200,6 +200,7 @@
 #include <linux/fs.h>
 #include <linux/moduleparam.h>
 #include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -209,7 +210,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_print.h>
 #include <drm/drm_syncobj.h>
-#include <drm/drm_utils.h>
+#include <drm/drm_timeout.h>
 
 #include "drm_internal.h"
 
@@ -227,8 +228,55 @@ struct syncobj_wait_entry {
 	u64    point;
 };
 
+/*
+ * Upper limit for the number of handles passed to a single ioctl. This is a
+ * fixed number so that the limit is the same on all architectures. The
+ * largest per-handle allocation is the wait entry array, which must stay
+ * below the INT_MAX size limit of kvmalloc().
+ */
+#define DRM_SYNCOBJ_MAX_HANDLES	SZ_1M
+static_assert(DRM_SYNCOBJ_MAX_HANDLES <=
+	      INT_MAX / sizeof(struct syncobj_wait_entry));
+
 static void syncobj_wait_syncobj_func(struct drm_syncobj *syncobj,
 				      struct syncobj_wait_entry *wait);
+
+/*
+ * Check whether every predecessor of a timeline chain node is already
+ * signaled using only monotonic flag checks (no driver callbacks, safe under
+ * syncobj->lock). A prior node whose wait was previously bypassed by
+ * drm_syncobj_direct_wait_fence() never had dma_fence_signal() called on the
+ * chain wrapper itself, even though its contained fence and earlier nodes are
+ * already signaled.
+ */
+static bool drm_syncobj_chain_prev_signaled(struct dma_fence *prev)
+{
+	unsigned int steps = 0;
+
+	while (prev) {
+		struct dma_fence_chain *prev_chain;
+		struct dma_fence *next;
+
+		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &prev->flags)) {
+			dma_fence_put(prev);
+			return true;
+		}
+		prev_chain = to_dma_fence_chain(prev);
+		if (!prev_chain || !prev_chain->fence ||
+		    !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
+			      &prev_chain->fence->flags) ||
+		    ++steps > 8) {
+			dma_fence_put(prev);
+			return false;
+		}
+		rcu_read_lock();
+		next = dma_fence_get_rcu_safe(&prev_chain->prev);
+		rcu_read_unlock();
+		dma_fence_put(prev);
+		prev = next;
+	}
+	return true;
+}
 
 /*
  * A chain node is the conjunction of its contained fence and its predecessor.
@@ -251,16 +299,8 @@ static struct dma_fence *drm_syncobj_direct_wait_fence(struct dma_fence *fence)
 	rcu_read_lock();
 	prev = dma_fence_get_rcu_safe(&chain->prev);
 	rcu_read_unlock();
-	/*
-	 * The core bit is monotonic and avoids polling another fence while the
-	 * syncobj spinlock may be held. A logically complete but not yet signaled
-	 * predecessor merely keeps the conservative chain wait.
-	 */
-	if (prev && !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &prev->flags)) {
-		dma_fence_put(prev);
+	if (!drm_syncobj_chain_prev_signaled(prev))
 		return fence;
-	}
-	dma_fence_put(prev);
 
 	contained = dma_fence_get(chain->fence);
 	dma_fence_put(fence);
@@ -1135,7 +1175,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 		lockdep_assert_none_held_once();
 	}
 
-	points = kmalloc_array(count, sizeof(*points), GFP_KERNEL);
+	points = kvmalloc_objs(*points, count);
 	if (points == NULL)
 		return -ENOMEM;
 
@@ -1148,7 +1188,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 		goto err_free_points;
 	}
 
-	entries = kzalloc_objs(*entries, count);
+	entries = kvzalloc_objs(*entries, count);
 	if (!entries) {
 		timeout = -ENOMEM;
 		goto err_free_points;
@@ -1281,46 +1321,13 @@ cleanup_entries:
 						  &entries[i].fence_cb);
 		dma_fence_put(entries[i].fence);
 	}
-	kfree(entries);
+	kvfree(entries);
 
 err_free_points:
-	kfree(points);
+	kvfree(points);
 
 	return timeout;
 }
-
-/**
- * drm_timeout_abs_to_jiffies - calculate jiffies timeout from absolute value
- *
- * @timeout_nsec: timeout nsec component in ns, 0 for poll
- *
- * Calculate the timeout in jiffies from an absolute time in sec/nsec.
- */
-signed long drm_timeout_abs_to_jiffies(int64_t timeout_nsec)
-{
-	ktime_t abs_timeout, now;
-	u64 timeout_ns, timeout_jiffies64;
-
-	/* make 0 timeout means poll - absolute 0 doesn't seem valid */
-	if (timeout_nsec == 0)
-		return 0;
-
-	abs_timeout = ns_to_ktime(timeout_nsec);
-	now = ktime_get();
-
-	if (!ktime_after(abs_timeout, now))
-		return 0;
-
-	timeout_ns = ktime_to_ns(ktime_sub(abs_timeout, now));
-
-	timeout_jiffies64 = nsecs_to_jiffies64(timeout_ns);
-	/*  clamp timeout to avoid infinite timeout */
-	if (timeout_jiffies64 >= MAX_SCHEDULE_TIMEOUT - 1)
-		return MAX_SCHEDULE_TIMEOUT - 1;
-
-	return timeout_jiffies64 + 1;
-}
-EXPORT_SYMBOL(drm_timeout_abs_to_jiffies);
 
 static int drm_syncobj_array_wait(struct drm_device *dev,
 				  struct drm_file *file_private,
@@ -1367,7 +1374,10 @@ static int drm_syncobj_array_find(struct drm_file *file_private,
 	struct drm_syncobj **syncobjs;
 	int ret;
 
-	handles = kmalloc_array(count_handles, sizeof(*handles), GFP_KERNEL);
+	if (count_handles > DRM_SYNCOBJ_MAX_HANDLES)
+		return -EINVAL;
+
+	handles = kvmalloc_objs(*handles, count_handles);
 	if (handles == NULL)
 		return -ENOMEM;
 
@@ -1377,7 +1387,7 @@ static int drm_syncobj_array_find(struct drm_file *file_private,
 		goto err_free_handles;
 	}
 
-	syncobjs = kmalloc_objs(*syncobjs, count_handles);
+	syncobjs = kvmalloc_objs(*syncobjs, count_handles);
 	if (syncobjs == NULL) {
 		ret = -ENOMEM;
 		goto err_free_handles;
@@ -1391,16 +1401,16 @@ static int drm_syncobj_array_find(struct drm_file *file_private,
 		}
 	}
 
-	kfree(handles);
+	kvfree(handles);
 	*syncobjs_out = syncobjs;
 	return 0;
 
 err_put_syncobjs:
 	while (i-- > 0)
 		drm_syncobj_put(syncobjs[i]);
-	kfree(syncobjs);
+	kvfree(syncobjs);
 err_free_handles:
-	kfree(handles);
+	kvfree(handles);
 
 	return ret;
 }
@@ -1412,7 +1422,7 @@ static void drm_syncobj_array_free(struct drm_syncobj **syncobjs,
 
 	for (i = 0; i < count; i++)
 		drm_syncobj_put(syncobjs[i]);
-	kfree(syncobjs);
+	kvfree(syncobjs);
 }
 
 int
@@ -1703,8 +1713,7 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 	if (ret < 0)
 		return ret;
 
-	points = kmalloc_array(args->count_handles, sizeof(*points),
-			       GFP_KERNEL);
+	points = kvmalloc_objs(*points, args->count_handles);
 	if (!points) {
 		ret = -ENOMEM;
 		goto out;
@@ -1717,7 +1726,7 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 		goto err_points;
 	}
 
-	chains = kmalloc_objs(*chains, args->count_handles);
+	chains = kvmalloc_objs(*chains, args->count_handles);
 	if (!chains) {
 		ret = -ENOMEM;
 		goto err_points;
@@ -1740,9 +1749,9 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 		dma_fence_put(fence);
 	}
 err_chains:
-	kfree(chains);
+	kvfree(chains);
 err_points:
-	kfree(points);
+	kvfree(points);
 out:
 	drm_syncobj_array_free(syncobjs, args->count_handles);
 

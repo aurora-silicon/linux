@@ -3,6 +3,7 @@
 // Driver for the Texas Instruments TAS2764 CODEC
 // Copyright (C) 2020 Texas Instruments Inc.
 
+#include <kunit/static_stub.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/err.h>
@@ -16,9 +17,11 @@
 #include <linux/refcount.h>
 #include <linux/gpio/consumer.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 #include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <sound/soc.h>
@@ -47,6 +50,9 @@ struct tas2764_sdz_group {
 	struct device_node *supply;	/* the SDZ-supply node: the group's key */
 	refcount_t users;
 	bool failed;
+	/* Serializes group-wide mute, ramp, and shutdown across members */
+	struct mutex lock;
+	struct list_head members;
 };
 
 static LIST_HEAD(tas2764_sdz_groups);
@@ -71,7 +77,10 @@ struct tas2764_priv {
 
 	bool dac_powered;
 	bool unmuted;
+	bool sdz_reg_disabled;
+	bool cold_restore;
 	struct tas2764_sdz_group *sdz_group;
+	struct list_head group_node;
 
 	struct {
 		int tx_mode;
@@ -90,9 +99,16 @@ struct tas2764_priv {
 
 	/* apple,deferred-shutdown: software shutdown waits for the bus clock to stop */
 	bool deferred_shutdown;
+	/* apple,shutdown-dance: the hidden-page writes around software shutdown */
+	bool shutdown_dance;
 	/* Muted at a stream's end, until the next one: the bus clock may stop */
 	bool stream_stopped;
 	struct delayed_work shutdown_work;
+	/*
+	 * When the ramp-down of the last mute is over (SDZ group amps only);
+	 * zero until the first mute.
+	 */
+	ktime_t ramp_done;
 	/*
 	 * Orders the fault handler's read and judgement of the latches against
 	 * an unmute clearing a stale clock fault and stream_stopped
@@ -121,6 +137,13 @@ struct tas2764_priv {
  * margin over that.
  */
 #define TAS2764_DEFERRED_SHUTDOWN_MS	150
+
+/*
+ * Mute ramp-down: the amp may not be shut down, or unmuted again, before it
+ * has run.  The wait is a minimum of 6 ms; amps of an SDZ group run their
+ * ramps concurrently and wait once when the last unmuted member mutes.
+ */
+#define TAS2764_RAMP_DOWN_US		6000
 
 static bool tas2764_group_failed(struct tas2764_priv *tas2764)
 {
@@ -157,9 +180,22 @@ static int tas2764_sdz_enable(struct tas2764_priv *tas2764)
 	return ret;
 }
 
+static void tas2764_group_init(struct tas2764_sdz_group *group)
+{
+	mutex_init(&group->lock);
+	INIT_LIST_HEAD(&group->members);
+}
+
 static void tas2764_group_leave(void *data)
 {
-	struct tas2764_sdz_group *group = data;
+	struct tas2764_priv *tas2764 = data;
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+
+	mutex_lock(&group->lock);
+	list_del_init(&tas2764->group_node);
+	mutex_unlock(&group->lock);
+
+	tas2764->sdz_group = NULL;
 
 	mutex_lock(&tas2764_sdz_groups_lock);
 	if (refcount_dec_and_test(&group->users)) {
@@ -205,11 +241,17 @@ static int tas2764_group_join(struct device *dev, struct tas2764_priv *tas2764)
 	}
 	group->supply = supply;
 	refcount_set(&group->users, 1);
+	tas2764_group_init(group);
 	list_add(&group->node, &tas2764_sdz_groups);
 found:
 	mutex_unlock(&tas2764_sdz_groups_lock);
+
+	mutex_lock(&group->lock);
+	list_add_tail(&tas2764->group_node, &group->members);
+	mutex_unlock(&group->lock);
+
 	tas2764->sdz_group = group;
-	return devm_add_action_or_reset(dev, tas2764_group_leave, group);
+	return devm_add_action_or_reset(dev, tas2764_group_leave, tas2764);
 }
 
 static const char *tas2764_int_ltch0_msgs[8] = {
@@ -316,6 +358,17 @@ static void tas2764_reset(struct tas2764_priv *tas2764)
 	usleep_range(1000, 2000);
 }
 
+/*
+ * Apple's shutdown dance (tas2764-quirks.h): on for every amplifier when
+ * ENABLED_APPLE_QUIRKS has it, else on an SN012776 whose node carries
+ * apple,shutdown-dance, as macOS does on that machine.
+ */
+static bool tas2764_shutdown_dance(struct tas2764_priv *tas2764)
+{
+	return (ENABLED_APPLE_QUIRKS & TAS2764_SHUTDOWN_DANCE) ||
+	       (tas2764->shutdown_dance && tas2764->devid == DEVID_SN012776);
+}
+
 static int tas2764_update_pwr_ctrl(struct tas2764_priv *tas2764)
 {
 	struct snd_soc_component *component = tas2764->component;
@@ -331,8 +384,10 @@ static int tas2764_update_pwr_ctrl(struct tas2764_priv *tas2764)
 	else
 		val = TAS2764_PWR_CTRL_SHUTDOWN;
 
-	if (ENABLED_APPLE_QUIRKS & TAS2764_SHUTDOWN_DANCE)
-		return tas2764_do_quirky_pwr_ctrl_change(tas2764, val);
+	if (tas2764_shutdown_dance(tas2764)) {
+		ret = tas2764_do_quirky_pwr_ctrl_change(tas2764, val);
+		return ret < 0 ? ret : 0;
+	}
 
 	ret = snd_soc_component_update_bits(component, TAS2764_PWR_CTRL,
 					    TAS2764_PWR_CTRL_MASK, val);
@@ -357,6 +412,29 @@ static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764);
  * Amps outside a group keep the earlier behaviour (SDZ low across sleep) until the change has run
  * on the machines that use them.
  */
+/* BOP_SRC plus software shutdown (0x82), leaving the SDZ line high. */
+#define TAS2764_SLEEP_PWR		(TAS2764_PWR_CTRL_BOP_SRC | TAS2764_PWR_CTRL_SHUTDOWN)
+
+static bool tas2764_sleep_keep_sdz(struct tas2764_priv *tas2764)
+{
+	unsigned int v = 0xff;
+	int ret;
+
+	if (tas2764->sdz_group ||
+	    !device_property_read_bool(tas2764->dev, "ti,sleep-keep-sdz"))
+		return false;
+	regcache_cache_bypass(tas2764->regmap, true);
+	ret = regmap_write(tas2764->regmap, TAS2764_PWR_CTRL, TAS2764_SLEEP_PWR);
+	if (!ret)
+		ret = regmap_read(tas2764->regmap, TAS2764_PWR_CTRL, &v);
+	regcache_cache_bypass(tas2764->regmap, false);
+	if (ret || v != TAS2764_SLEEP_PWR) {
+		dev_warn(tas2764->dev, "sleep shutdown did not latch: %#x (%d)\n", v, ret);
+		return false;
+	}
+	return true;
+}
+
 static int tas2764_codec_suspend(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
@@ -371,10 +449,16 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	 * cache is live again; disable_irq() nests across the amps sharing it.
 	 * ASoC resumes every suspended component, even after a failed suspend.
 	 */
+	tas2764->sdz_reg_disabled = false;
+	WRITE_ONCE(tas2764->cold_restore, false);
+
 	if (tas2764->irq_requested)
 		disable_irq(tas2764->irq);
 
 	tas2764_flush_shutdown(tas2764);
+
+	if (tas2764_sleep_keep_sdz(tas2764))
+		goto cache_only;
 
 	ret = snd_soc_component_update_bits(component, TAS2764_PWR_CTRL,
 					    TAS2764_PWR_CTRL_MASK,
@@ -387,10 +471,13 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 		if (tas2764->sdz_gpio)
 			gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 
-		if (tas2764->sdz_reg)
+		if (tas2764->sdz_reg) {
 			regulator_disable(tas2764->sdz_reg);
+			tas2764->sdz_reg_disabled = true;
+		}
 	}
 
+cache_only:
 	regcache_cache_only(tas2764->regmap, true);
 	regcache_mark_dirty(tas2764->regmap);
 
@@ -399,16 +486,75 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	return 0;
 }
 
+/*
+ * Whether the amp came back from a power-on reset, read from the amp itself:
+ * PWR_CTRL resets to 0x1a with BOP_SRC clear, and the probe sets BOP_SRC on
+ * every SN012776. A failed read counts as lost too. Bypasses the cache, which
+ * still holds the probe's value.
+ */
+static bool tas2764_lost_state(struct tas2764_priv *tas2764)
+{
+	unsigned int val;
+	int ret;
+
+	if (tas2764->devid != DEVID_SN012776)
+		return false;
+	regcache_cache_bypass(tas2764->regmap, true);
+	ret = regmap_read(tas2764->regmap, TAS2764_PWR_CTRL, &val);
+	regcache_cache_bypass(tas2764->regmap, false);
+	return ret || !(val & TAS2764_PWR_CTRL_BOP_SRC);
+}
+
+/*
+ * An amp back from a power-on reset that could not be restored keeps its
+ * reset defaults (gain, brownout, interrupt masks, no quirk page), while the
+ * cache holds the restored values. ASoC ignores the resume's error, so a
+ * later unmute would set it active as it is. Fail the group closed, as for a
+ * latched fault: its supply goes off and every stream is refused. For an amp
+ * driven directly by an SDZ GPIO (no shared group), drive SDZ low and keep
+ * regcache cache-only so the amp stays in hardware shutdown.
+ */
+static void tas2764_restore_failed(struct tas2764_priv *tas2764)
+{
+	if (tas2764->sdz_group) {
+		if (!tas2764_group_failed(tas2764))
+			tas2764_group_shutdown(tas2764, 0);
+		return;
+	}
+	if (tas2764->sdz_gpio) {
+		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
+		regcache_cache_only(tas2764->regmap, true);
+		regcache_mark_dirty(tas2764->regmap);
+	}
+}
+
 static int tas2764_codec_resume(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
+	bool cold_restore = READ_ONCE(tas2764->cold_restore);
+	/*
+	 * A firmware-driven (deep) sleep powers the SoC's pin controller off,
+	 * so the group's SDZ line drops while asleep and every amp comes back
+	 * from a power-on reset when the pin controller restores the line
+	 * (its resume_noirq, before this). A cold restore from hibernation is
+	 * the same: the rails were off, and pm_resume_via_firmware() is false.
+	 * s2idle keeps the line and the amps' registers and stays on the path
+	 * below, unless the amp itself shows a reset.
+	 */
+	bool power_on = (tas2764->sdz_group || tas2764->sdz_gpio) &&
+			(pm_resume_via_firmware() || cold_restore);
 	int ret;
 
+	WRITE_ONCE(tas2764->cold_restore, false);
+
 	if (!tas2764->sdz_group) {
-		ret = tas2764->sdz_reg ? regulator_enable(tas2764->sdz_reg) : 0;
-		if (ret) {
-			dev_err(tas2764->dev, "Failed to enable regulator\n");
-			goto out_irq;
+		if (tas2764->sdz_reg_disabled) {
+			ret = regulator_enable(tas2764->sdz_reg);
+			if (ret) {
+				dev_err(tas2764->dev, "Failed to enable regulator\n");
+				goto out_irq;
+			}
+			tas2764->sdz_reg_disabled = false;
 		}
 
 		if (tas2764->sdz_gpio)
@@ -419,6 +565,37 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 
 	regcache_cache_only(tas2764->regmap, false);
 
+	/*
+	 * Any other sleep that cut the line or the supply (an s2idle wake
+	 * after a deep sleep that failed half way) leaves the same reset
+	 * state without the firmware saying so; a stream started on it
+	 * latches an over-current on a woofer amp. Check the amp itself.
+	 */
+	if (tas2764->sdz_group && !power_on && tas2764_lost_state(tas2764)) {
+		dev_warn(tas2764->dev, "registers lost in a sleep: restoring as from power-on\n");
+		power_on = true;
+	}
+
+	if (power_on) {
+		/* SDZ high to the first I2C access, as at probe */
+		usleep_range(1000, 2000);
+		/*
+		 * Start from the reset state the cache sync assumes. The page
+		 * register is back at 0 while the cache may hold another page:
+		 * drop it, so the next page switch is read from the amp.
+		 */
+		ret = regmap_write(tas2764->regmap, TAS2764_SW_RST, TAS2764_RST);
+		if (ret) {
+			dev_err(tas2764->dev,
+				"no answer on I2C after a deep sleep (%d): SDZ or supply not back\n",
+				ret);
+			tas2764_restore_failed(tas2764);
+			goto out_irq;
+		}
+		usleep_range(1000, 2000);
+		regcache_drop_region(tas2764->regmap, TAS2764_PAGE, TAS2764_PAGE);
+	}
+
 	ret = regcache_sync(tas2764->regmap);
 	/*
 	 * An amp whose SDZ went low came back from a power-on reset, and the
@@ -428,8 +605,13 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	 * over-current at the first stream after a resume. Apply them again,
 	 * as the probe does.
 	 */
-	if (ret >= 0 && !tas2764->sdz_group && tas2764->devid == DEVID_SN012776)
+	if (ret >= 0 && (!tas2764->sdz_group || power_on) &&
+	    tas2764->devid == DEVID_SN012776)
 		ret = tas2764_apply_init_quirks(tas2764);
+	if (ret < 0 && power_on) {
+		dev_err(tas2764->dev, "restore after a deep sleep failed: %d\n", ret);
+		tas2764_restore_failed(tas2764);
+	}
 	if (ret >= 0)
 		ret = tas2764_update_pwr_ctrl(tas2764);
 
@@ -494,11 +676,79 @@ static int tas2764_startup(struct snd_pcm_substream *substream, struct snd_soc_d
 	return 0;
 }
 
+/* Sleep until @deadline has elapsed; a no-op if it already has. */
+static void tas2764_wait_ramp_until(ktime_t deadline)
+{
+	s64 left = ktime_us_delta(deadline, ktime_get());
+
+	if (left > 0)
+		usleep_range(left, left + 1000);
+}
+
+/* Sleep until the ramp-down of the last mute is over; a no-op if it is. */
+static void tas2764_wait_ramp(struct tas2764_priv *tas2764)
+{
+	tas2764_wait_ramp_until(tas2764->ramp_done);
+}
+
+/*
+ * The amps of an SDZ group are muted one after the other on stream stop,
+ * XRUN re-prepare, or suspend, and the CPU DAI stops the TDM clock right
+ * after the mute loop returns.  Each member writes MUTE immediately so the
+ * ramps run concurrently; once no member of the group remains unmuted, wait
+ * once for the latest ramp deadline while the TDM clock is still running,
+ * then shut down every non-deferred member and settle once before returning
+ * to the caller.
+ */
+static int tas2764_group_finish_mute(struct tas2764_sdz_group *group)
+{
+	struct tas2764_priv *member;
+	ktime_t deadline = 0;
+	bool any_shutdown = false;
+	int ret = 0;
+
+	lockdep_assert_held(&group->lock);
+
+	list_for_each_entry(member, &group->members, group_node) {
+		if (member->unmuted)
+			return 0;
+		if (ktime_after(member->ramp_done, deadline))
+			deadline = member->ramp_done;
+	}
+
+	tas2764_wait_ramp_until(deadline);
+
+	list_for_each_entry(member, &group->members, group_node) {
+		int err;
+
+		if (member->deferred_shutdown || !member->dac_powered)
+			continue;
+
+		member->dac_powered = false;
+		err = tas2764_update_pwr_ctrl(member);
+		if (err) {
+			if (!ret)
+				ret = err;
+		} else {
+			any_shutdown = true;
+		}
+	}
+
+	/* Wait once after software shutdown for the group to settle */
+	if (any_shutdown)
+		usleep_range(2000, 3000);
+
+	return ret;
+}
+
 static void tas2764_shutdown_work(struct work_struct *work)
 {
 	struct tas2764_priv *tas2764 = container_of(to_delayed_work(work),
 						    struct tas2764_priv, shutdown_work);
 	int ret;
+
+	/* Also true for the flush of suspend and removal, which run the work early */
+	tas2764_wait_ramp(tas2764);
 
 	tas2764->dac_powered = false;
 	ret = tas2764_update_pwr_ctrl(tas2764);
@@ -507,25 +757,62 @@ static void tas2764_shutdown_work(struct work_struct *work)
 		dev_err(tas2764->dev, "deferred shutdown failed: %d\n", ret);
 }
 
-/* A deferred shutdown happens now (suspend, removal) */
+/* Finish any pending shutdown now (suspend, removal) */
 static void tas2764_flush_shutdown(struct tas2764_priv *tas2764)
 {
-	if (cancel_delayed_work_sync(&tas2764->shutdown_work))
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+
+	if (cancel_delayed_work_sync(&tas2764->shutdown_work)) {
 		tas2764_shutdown_work(&tas2764->shutdown_work.work);
+		return;
+	}
+
+	if (!group || tas2764->deferred_shutdown)
+		return;
+
+	/*
+	 * A partial group mute (e.g. an aborted mute loop) can leave a
+	 * non-deferred member muted with its ramp still running. Finish its
+	 * ramp and software shutdown before sleep or removal.
+	 */
+	mutex_lock(&group->lock);
+	if (tas2764->dac_powered && !tas2764->unmuted) {
+		int ret;
+
+		tas2764_wait_ramp(tas2764);
+		tas2764->dac_powered = false;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		if (ret && !tas2764_group_failed(tas2764))
+			dev_err(tas2764->dev, "deferred shutdown failed: %d\n", ret);
+		if (!ret)
+			usleep_range(2000, 3000);
+	}
+	mutex_unlock(&group->lock);
 }
 
 static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct tas2764_priv *tas2764 =
 			snd_soc_component_get_drvdata(dai->component);
-	int ret;
+	struct tas2764_sdz_group *group = tas2764->sdz_group;
+	int ret = 0;
+
+	/*
+	 * Cancel any pending or running deferred shutdown in both directions
+	 * before taking the group lock or touching dac_powered, PWR_CTRL, or
+	 * ramp_done.
+	 */
+	cancel_delayed_work_sync(&tas2764->shutdown_work);
+
+	if (group)
+		mutex_lock(&group->lock);
 
 	if (!mute) {
+		/* A mute's ramp-down still running is waited out before unmute */
+		tas2764_wait_ramp(tas2764);
+
 		if (tas2764->deferred_shutdown) {
 			unsigned int latched;
-
-			/* still muted from the last stream: no shutdown in between */
-			cancel_delayed_work_sync(&tas2764->shutdown_work);
 
 			/*
 			 * A clock fault the amp latched while the bus was stopped is
@@ -548,36 +835,70 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 		tas2764->dac_powered = true;
 		ret = tas2764_update_pwr_ctrl(tas2764);
 		if (ret)
-			return ret;
+			goto out_unlock;
+
+		tas2764->unmuted = true;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		goto out_unlock;
 	}
 
-	tas2764->unmuted = !mute;
-	ret = tas2764_update_pwr_ctrl(tas2764);
-	if (ret)
-		return ret;
+	/* Already in software shutdown (e.g. duplicate mute after work ran) */
+	if (!tas2764->dac_powered) {
+		tas2764->unmuted = false;
+		goto out_unlock;
+	}
 
-	if (mute) {
-		/* Wait for ramp-down */
-		usleep_range(6000, 7000);
+	if (tas2764->unmuted) {
+		tas2764->unmuted = false;
+		ret = tas2764_update_pwr_ctrl(tas2764);
+		if (group)
+			tas2764->ramp_done = ktime_add_us(ktime_get(),
+							  TAS2764_RAMP_DOWN_US);
+		else if (!ret)
+			/* Wait for ramp-down */
+			usleep_range(6000, 7000);
+	}
 
-		if (tas2764->deferred_shutdown) {
+	if (tas2764->deferred_shutdown) {
+		if (!ret) {
 			/* the bus still runs: shut down once its clock has stopped */
 			WRITE_ONCE(tas2764->stream_stopped, true);
 			schedule_delayed_work(&tas2764->shutdown_work,
 					      msecs_to_jiffies(TAS2764_DEFERRED_SHUTDOWN_MS));
-			return 0;
 		}
+		if (group) {
+			int err = tas2764_group_finish_mute(group);
 
-		tas2764->dac_powered = false;
-		ret = tas2764_update_pwr_ctrl(tas2764);
-		if (ret)
-			return ret;
-
-		/* Wait a bit after shutdown */
-		usleep_range(2000, 3000);
+			if (!ret)
+				ret = err;
+		}
+		goto out_unlock;
 	}
 
-	return 0;
+	if (group) {
+		int err = tas2764_group_finish_mute(group);
+
+		if (!ret)
+			ret = err;
+		goto out_unlock;
+	}
+
+	if (ret)
+		goto out_unlock;
+
+	tas2764->dac_powered = false;
+	ret = tas2764_update_pwr_ctrl(tas2764);
+	if (ret)
+		goto out_unlock;
+
+	/* Wait a bit after shutdown */
+	usleep_range(2000, 3000);
+
+out_unlock:
+	if (group)
+		mutex_unlock(&group->lock);
+
+	return ret;
 }
 
 static int tas2764_set_bitwidth(struct tas2764_priv *tas2764, int bitwidth)
@@ -910,6 +1231,16 @@ static int tas2764_set_bclk_ratio(struct snd_soc_dai *dai, unsigned int ratio)
 	return tas2764_write_sdout_idle_mask(tas2764, tas2764->idle_slot_config.tx_mask);
 }
 
+static const u64 tas2764_selectable_formats =
+	SND_SOC_POSSIBLE_DAIFMT_I2S	|
+	SND_SOC_POSSIBLE_DAIFMT_LEFT_J	|
+	SND_SOC_POSSIBLE_DAIFMT_DSP_A	|
+	SND_SOC_POSSIBLE_DAIFMT_DSP_B	|
+	SND_SOC_POSSIBLE_DAIFMT_NB_NF	|
+	SND_SOC_POSSIBLE_DAIFMT_NB_IF	|
+	SND_SOC_POSSIBLE_DAIFMT_IB_NF	|
+	SND_SOC_POSSIBLE_DAIFMT_IB_IF;
+
 static const struct snd_soc_dai_ops tas2764_dai_ops = {
 	.startup = tas2764_startup,
 	.mute_stream = tas2764_mute,
@@ -918,6 +1249,8 @@ static const struct snd_soc_dai_ops tas2764_dai_ops = {
 	.set_bclk_ratio = tas2764_set_bclk_ratio,
 	.set_tdm_slot = tas2764_set_dai_tdm_slot,
 	.set_tdm_idle = tas2764_set_dai_tdm_idle,
+	.auto_selectable_formats	= &tas2764_selectable_formats,
+	.num_auto_selectable_formats	= 1,
 	.no_capture_mute = 1,
 };
 
@@ -973,6 +1306,18 @@ static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764)
 			return ret;
 	}
 
+	/*
+	 * The shutdown dance needs an immediate SDZ. Set that field alone, so
+	 * the rest of MISC_CFG2 keeps what reset and the other writes left.
+	 */
+	if (tas2764_shutdown_dance(tas2764)) {
+		ret = regmap_update_bits(tas2764->regmap, TAS2764_MISC_CFG2,
+					 TAS2764_MISC_CFG2_SDZ_MODE,
+					 TAS2764_MISC_CFG2_SDZ_MODE_IMMEDIATE);
+		if (ret < 0)
+			return ret;
+	}
+
 	return 0;
 }
 
@@ -981,6 +1326,13 @@ static int tas2764_read_die_temp(struct tas2764_priv *tas2764, long *result)
 	int ret, reg;
 
 	ret = regmap_read(tas2764->regmap, TAS2764_TEMP, &reg);
+	/*
+	 * The regmap is cache-only while the amp cannot be reached (SDZ low
+	 * before the component probe and after its removal, system sleep):
+	 * there is no reading then, as in software shutdown below.
+	 */
+	if (ret == -EBUSY)
+		return -ENODATA;
 	if (ret)
 		return ret;
 	/*
@@ -1089,11 +1441,14 @@ static int tas2764_apply_bclk_ratio(struct tas2764_priv *tas2764)
 				  TAS2764_TDM_CFG0_FIXED_RATIO);
 }
 
+static void tas2764_reset_gain_limit(struct snd_soc_component *component);
+
 static int tas2764_codec_probe(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
 	int ret, i;
 
+	tas2764_reset_gain_limit(component);
 	tas2764->component = component;
 
 	ret = tas2764_sdz_enable(tas2764);
@@ -1107,6 +1462,9 @@ static int tas2764_codec_probe(struct snd_soc_component *component)
 	}
 
 	usleep_range(1000, 2000);
+
+	/* SDZ is high: the amp answers on the bus from here on */
+	regcache_cache_only(tas2764->regmap, false);
 
 	tas2764_reset(tas2764);
 	regmap_reinit_cache(tas2764->regmap, &tas2764_i2c_regmap);
@@ -1230,6 +1588,7 @@ static int tas2764_codec_probe(struct snd_soc_component *component)
 
 err_sdz:
 	/* Undo the power-up: ASoC doesn't call the remove after a failed probe */
+	regcache_cache_only(tas2764->regmap, true);
 	if (tas2764->sdz_gpio)
 		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 	/* As in the remove: no supply to drop with a GPIO SDZ, none left in a failed group */
@@ -1248,6 +1607,13 @@ static void tas2764_codec_remove(struct snd_soc_component *component)
 	}
 
 	tas2764_flush_shutdown(tas2764);
+
+	/* As before the probe: nothing reaches the amp once its SDZ vote is gone */
+	regcache_cache_only(tas2764->regmap, true);
+
+	/* Back into hardware shutdown, as the probe's error path does */
+	if (tas2764->sdz_gpio)
+		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 
 	/* A failed group's supply was forced off: there is no enable left to balance. */
 	if (tas2764_group_failed(tas2764))
@@ -1305,11 +1671,18 @@ static int tas2764_fault_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 	return 0;
 }
 
+enum tas2764_control_id {
+	TAS2764_SPEAKER_VOLUME,
+	TAS2764_AMP_GAIN,
+};
+
 static const struct snd_kcontrol_new tas2764_snd_controls[] = {
-	SOC_SINGLE_TLV("Speaker Volume", TAS2764_DVC, 0,
-		       TAS2764_DVC_MAX, 1, tas2764_playback_volume),
-	SOC_SINGLE_TLV("Amp Gain Volume", TAS2764_CHNL_0, 1, 0x14, 0,
-		       tas2764_digital_tlv),
+	[TAS2764_SPEAKER_VOLUME] =
+		SOC_SINGLE_TLV("Speaker Volume", TAS2764_DVC, 0,
+			       TAS2764_DVC_MAX, 1, tas2764_playback_volume),
+	[TAS2764_AMP_GAIN] =
+		SOC_SINGLE_TLV("Amp Gain Volume", TAS2764_CHNL_0, 1,
+			       TAS2764_AMP_GAIN_MAX, 0, tas2764_digital_tlv),
 	SOC_ENUM("HPF Corner Frequency", tas2764_hpf_enum),
 	SOC_ENUM("OCE Handling", tas2764_oce_enum),
 	{
@@ -1326,7 +1699,6 @@ static const struct snd_soc_component_driver soc_component_driver_tas2764 = {
 	.remove			= tas2764_codec_remove,
 	.suspend		= tas2764_codec_suspend,
 	.resume			= tas2764_codec_resume,
-	.controls		= tas2764_snd_controls,
 	.num_controls		= ARRAY_SIZE(tas2764_snd_controls),
 	.dapm_widgets		= tas2764_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(tas2764_dapm_widgets),
@@ -1335,6 +1707,33 @@ static const struct snd_soc_component_driver soc_component_driver_tas2764 = {
 	.idle_bias_on		= 1,
 	.endianness		= 1,
 };
+
+struct tas2764_controls {
+	struct snd_soc_component_driver driver;
+	struct snd_kcontrol_new controls[ARRAY_SIZE(tas2764_snd_controls)];
+	struct soc_mixer_control gain;
+};
+
+static void tas2764_init_controls(struct tas2764_controls *controls)
+{
+	struct snd_kcontrol_new *gain = &controls->controls[TAS2764_AMP_GAIN];
+
+	controls->driver = soc_component_driver_tas2764;
+	memcpy(controls->controls, tas2764_snd_controls, sizeof(controls->controls));
+	controls->driver.controls = controls->controls;
+
+	/* macaudio applies the DT ceiling to each amp's own gain control. */
+	controls->gain = *(const struct soc_mixer_control *)gain->private_value;
+	gain->private_value = (unsigned long)&controls->gain;
+}
+
+static void tas2764_reset_gain_limit(struct snd_soc_component *component)
+{
+	struct tas2764_controls *controls =
+		container_of(component->driver, struct tas2764_controls, driver);
+
+	controls->gain.platform_max = 0;
+}
 
 static const struct reg_default tas2764_reg_defaults[] = {
 	{ TAS2764_PAGE, 0x00 },
@@ -1607,6 +2006,8 @@ static int tas2764_parse_dt(struct device *dev, struct tas2764_priv *tas2764)
 
 	tas2764->deferred_shutdown = of_property_read_bool(dev->of_node,
 							   "apple,deferred-shutdown");
+	tas2764->shutdown_dance = of_property_read_bool(dev->of_node,
+							"apple,shutdown-dance");
 
 	ret = tas2764_parse_bop_config(dev, tas2764);
 	if (ret)
@@ -1630,10 +2031,10 @@ static int tas2764_parse_dt(struct device *dev, struct tas2764_priv *tas2764)
 static int tas2764_i2c_probe(struct i2c_client *client)
 {
 	struct tas2764_priv *tas2764;
+	struct tas2764_controls *controls;
 	int result;
 
-	tas2764 = devm_kzalloc(&client->dev, sizeof(struct tas2764_priv),
-			       GFP_KERNEL);
+	tas2764 = devm_kzalloc_obj(&client->dev, struct tas2764_priv);
 	if (!tas2764)
 		return -ENOMEM;
 
@@ -1641,6 +2042,7 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 
 	tas2764->dev = &client->dev;
 	tas2764->irq = client->irq;
+	INIT_LIST_HEAD(&tas2764->group_node);
 	INIT_DELAYED_WORK(&tas2764->shutdown_work, tas2764_shutdown_work);
 	result = devm_mutex_init(&client->dev, &tas2764->fault_lock);
 	if (result)
@@ -1657,6 +2059,14 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 					result);
 		return result;
 	}
+
+	/*
+	 * The amp is held in hardware shutdown (SDZ low) until the component
+	 * probe and does not acknowledge its address: keep everything that can
+	 * run before that, such as a read of the hwmon device registered below,
+	 * off the bus.
+	 */
+	regcache_cache_only(tas2764->regmap, true);
 
 	if (client->dev.of_node) {
 		result = tas2764_parse_dt(&client->dev, tas2764);
@@ -1679,10 +2089,19 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 	}
 
 
-	return devm_snd_soc_register_component(tas2764->dev,
-					       &soc_component_driver_tas2764,
-					       tas2764_dai_driver,
-					       ARRAY_SIZE(tas2764_dai_driver));
+	controls = devm_kzalloc(tas2764->dev, sizeof(*controls), GFP_KERNEL);
+	if (!controls)
+		return -ENOMEM;
+
+	tas2764_init_controls(controls);
+
+	result = devm_snd_soc_register_component(tas2764->dev,
+						 &controls->driver,
+						 tas2764_dai_driver,
+						 ARRAY_SIZE(tas2764_dai_driver));
+	if (!result)
+		device_enable_async_suspend(&client->dev);
+	return result;
 }
 
 static const struct i2c_device_id tas2764_i2c_id[] = {
@@ -1700,10 +2119,47 @@ static const struct of_device_id tas2764_of_match[] = {
 MODULE_DEVICE_TABLE(of, tas2764_of_match);
 #endif
 
+/*
+ * pm_hibernate_restored_cold() stays set for the rest of the boot after a
+ * hibernation restore, while ASoC runs tas2764_codec_resume() from deferred
+ * work that can execute after PM_POST_HIBERNATION. Latch the restore state in
+ * .restore_early (before dpm_resume() schedules ASoC's deferred resume) and
+ * clear it on non-restore wakes so later s2idle/thaw cycles do not trigger a
+ * power-on reset and quirk replay.
+ */
+static int tas2764_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tas2764_hibernate_restored_cold);
+	return pm_hibernate_restored_cold();
+}
+
+static int tas2764_pm_resume_early(struct device *dev)
+{
+	struct tas2764_priv *tas2764 = dev_get_drvdata(dev);
+
+	WRITE_ONCE(tas2764->cold_restore, false);
+	return 0;
+}
+
+static int tas2764_pm_restore_early(struct device *dev)
+{
+	struct tas2764_priv *tas2764 = dev_get_drvdata(dev);
+
+	WRITE_ONCE(tas2764->cold_restore, !!tas2764_hibernate_restored_cold());
+	return 0;
+}
+
+static const struct dev_pm_ops tas2764_pm_ops = {
+	.resume_early = pm_sleep_ptr(tas2764_pm_resume_early),
+	.thaw_early = pm_sleep_ptr(tas2764_pm_resume_early),
+	.restore_early = pm_sleep_ptr(tas2764_pm_restore_early),
+};
+
 static struct i2c_driver tas2764_i2c_driver = {
 	.driver = {
 		.name   = "tas2764",
 		.of_match_table = of_match_ptr(tas2764_of_match),
+		.pm     = pm_sleep_ptr(&tas2764_pm_ops),
 	},
 	.probe      = tas2764_i2c_probe,
 	.id_table   = tas2764_i2c_id,
@@ -1717,4 +2173,6 @@ MODULE_LICENSE("GPL v2");
 #if IS_ENABLED(CONFIG_SND_SOC_TAS2764_KUNIT_TEST)
 #include "tas2764-bop-test.h"
 #include "tas2764-bclk-ratio-test.h"
+#include "tas2764-mute-test.h"
+#include "tas2764-pm-test.h"
 #endif

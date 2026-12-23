@@ -49,6 +49,10 @@ T6000 (M1 Pro) and T8112 (M2) have probe-only support in this driver. Their
 device tree nodes and both encoder DARTs remain disabled. The firmware
 handoff must reserve their preloaded TEXT (0xd0000 bytes) and DATA
 (0x128000 bytes), preserve the ADT remap addresses and export both CRCs.
+The M1 Max (T6001) encoder matches as T6000 but gets its own build of the
+firmware, with TEXT 0xec000 and DATA 0x134000 bytes and TEXT CRC
+``65d16c38``; the segment sizes select the build and only that CRC is
+admitted with them.
 An enabled node with a valid handoff may bind, but encoding is refused with
 an informational message until per-SoC command constants, MCC DSID and the
 firmware CRCs have been qualified. The T8140 command constants are never a
@@ -66,6 +70,61 @@ and preserve the live reservations and both pre-start CRCs before enabling
 those nodes. A probe with a valid handoff reports the verified CRCs without
 starting the coprocessor. An unknown layout refuses stream start before
 allocating session buffers or acquiring runtime power.
+
+T8103 (M1) with the macOS 13.5 (22G74) firmware (TEXT 0xcc000, DATA 0x128000,
+normalized TEXT CRC ``a82dae1d`` with the DATA link cell at TEXT 0x423c zeroed)
+speaks the 6070.11.1 command layout, maps ``reg[3]`` (``pmgr``, 0x24 bytes) as
+``extra0`` and validates TEXT and the DATA alias against the CPU DART filter.
+
+T8103 (M1) with the macOS 27.2 firmware (TEXT 0x114000, DATA 0x128000)
+encodes H.264 and HEVC. The bootloader fills the 64-bit cell at TEXT 0x423c
+with the firmware's alias of DATA, as it does for the 6070 builds; with the cell
+zeroed the TEXT CRC is ``b6616340``. The firmware boots on the
+boot configuration handshake as device 7 with handshake type 7 and speaks the
+26B123 command layout; the coprocessor registers and their start are the
+T8112 ones. TEXT starts the encoder's DART window at address 0, as on every
+M1-family encoder. The encoder and both of its DARTs are enabled in the T8103
+device tree; without the firmware handoff the driver declines to bind.
+
+The M1 bootloader points the coprocessor's code base at TEXT's physical
+address, and the firmware reaches DATA through its own alias, the address in
+the TEXT link cell. Both pass through the address filter of the encoder's CPU
+DART, which the device tree names as that DART's ``dapf`` window and which only
+the bootloader programs, from the ADT. Before every start the driver reads the
+filter and refuses to start the coprocessor, with the filter's entries in the
+log, unless it admits TEXT and the DATA alias. The ``dart_audit`` debugfs file
+shows the filter and that verdict without starting anything. A deep sleep clears
+the filter's enable bits and keeps its ranges; the DART driver keeps the
+entries the bootloader programmed and writes them back on resume, so encoding
+continues after a wake.
+
+T8122 (M3) with the macOS 27.2 firmware (TEXT 0x134000, DATA 0x128000, TEXT
+CRC ``918d70d3``) encodes H.264 and HEVC: the firmware boots on the boot
+configuration handshake as device 17 with handshake type 17 and speaks the
+26B123 command layout, while the coprocessor registers and their start are the
+T8112 ones.
+
+T6030 (M3 Pro) with the macOS 27.2 firmware (26B123) supports H.264 and
+HEVC encoding. It uses device 18 and handshake type 18 and restores DATA
+from the boot snapshot before each start.
+
+T6031 (M3 Max, J514c/J516c) with the macOS 27.2 firmware (26B123; 27.2.1
+26B131 ships it unchanged; TEXT 0x154000, DATA 0x134000, TEXT CRC
+``d9f7ebdf``) encodes H.264 and HEVC on both encoders, ave0 and ave1, as
+device 19 with handshake type 19 on the 6070 coprocessor registers using
+the 26B123 command layout. Each encoder needs its own node-local loader CRCs
+and exactly the two DARTs of its engine, and refuses to start unless both
+DARTs translate through the same Linux page table with TEXT mapped read-only
+and DATA writable. The earlier T6031 builds (14.7 and 25G83) and T6034 stay
+probe-only.
+
+Before the first T6031 firmware boot, the read-only ``dart_audit`` check
+reports an incomplete audit if the IPC buffer has yet to be allocated.
+Stream and firmware mapping errors still take precedence. Starting the
+encoder always requires a valid IPC mapping.
+
+Both dies of T6032 remain probe-only. The driver reports segment sizes
+and CRCs for a loader-verified handoff and leaves the coprocessor stopped.
 
 Command sizes, offsets, descriptor groups, constants, Process subtype and
 buffer sizes are selected by the verified TEXT CRC, independently of the
@@ -113,7 +172,7 @@ checkout, add ``--compare-baseline /path/to/old/drivers/media/platform/apple/ave
 Private capture comparisons must keep captured images outside the source tree
 and mask only addresses, session tokens, clocks and host bookkeeping fields.
 
-With debugfs mounted, ``apple-ave/last_start_h264``,
+With debugfs mounted, ``apple-ave-<dev>/last_start_h264``,
 ``last_start_hevc``, ``last_process0_h264`` and ``last_process0_hevc`` hold the
 last Start command built and the first Process command of the last session,
 for comparison with reference captures.

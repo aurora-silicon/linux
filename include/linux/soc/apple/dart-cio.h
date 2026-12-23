@@ -4,6 +4,7 @@
 
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/types.h>
 
 struct device;
 struct apple_dart_cio;
@@ -20,14 +21,28 @@ struct apple_dart_cio;
  * again with them stopped before a step it cannot take back.
  */
 #if IS_REACHABLE(CONFIG_APPLE_DART)
+/* Probe-time snapshot. The caller orders the owner before its dependent. */
+bool apple_dart_cio_is_owner(struct device *dev);
 int apple_dart_cio_bind(struct device *owner, struct device *provider,
 			struct apple_dart_cio **state);
 int apple_dart_cio_prepare(struct apple_dart_cio *state);
+/*
+ * Runtime variant of apple_dart_cio_prepare(): drops the PM_SUSPEND_MEM check
+ * and leaves a successful transaction active until apple_dart_cio_finish().
+ * Callers must serialize the transaction against their device's suspend and
+ * removal paths and finish it on every exit.
+ */
+int apple_dart_cio_prepare_runtime(struct apple_dart_cio *state);
 int apple_dart_cio_check(struct apple_dart_cio *state, bool quiesced);
 int apple_dart_cio_off(struct apple_dart_cio *state);
 int apple_dart_cio_on(struct apple_dart_cio *state);
 int apple_dart_cio_finish(struct apple_dart_cio *state);
 #else
+static inline bool apple_dart_cio_is_owner(struct device *dev)
+{
+	return false;
+}
+
 static inline int apple_dart_cio_bind(struct device *owner, struct device *provider,
 				      struct apple_dart_cio **state)
 {
@@ -35,6 +50,11 @@ static inline int apple_dart_cio_bind(struct device *owner, struct device *provi
 }
 
 static inline int apple_dart_cio_prepare(struct apple_dart_cio *s)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_dart_cio_prepare_runtime(struct apple_dart_cio *s)
 {
 	return -EOPNOTSUPP;
 }

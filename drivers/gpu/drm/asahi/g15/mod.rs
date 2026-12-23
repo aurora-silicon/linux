@@ -70,6 +70,7 @@ mod queue;
 mod recovery;
 pub(crate) mod regs;
 mod slots;
+pub(crate) mod stats;
 mod timestamp;
 pub(crate) mod uat;
 mod vm;
@@ -202,10 +203,29 @@ impl platform::Driver for Driver<'_> {
         // after probe_g15 started firmware would return an unbound device.
         try_pin_init!(Driver {
             _driver: {
-                if !MODULE_READY.load(Ordering::Acquire) {
-                    return Err(EPROBE_DEFER);
+                if !crate::driver::g15_g16_enabled(pdev.as_ref(), c"apple,g16-handoff-version") {
+                    dev_dbg!(
+                        pdev.as_ref(),
+                        "G15: skipping probe by generation policy\n"
+                    );
+                    return Err(ENODEV);
+                }
+                // Not EPROBE_DEFER: a deferred device stays listed in devices_deferred until the
+                // deferred-probe work runs, even after activate()'s probe fails for good. Activation
+                // reprobes every unbound device; a device added later sees MODULE_READY set.
+                REPROBE.store(true, Ordering::SeqCst);
+                if !MODULE_READY.load(Ordering::SeqCst) {
+                    return Err(ENODEV);
                 }
                 let cfg = *info.ok_or(ENODEV)?;
+                if pdev.as_ref().of_node().is_some_and(|node| {
+                    !matches!(
+                        node.get_opt_property::<u32>(c_str!("apple,g16-handoff-version")),
+                        Ok(None | Some(1))
+                    )
+                }) {
+                    return Err(ENODEV);
+                }
                 dev_info!(pdev.as_ref(), "G15: probing ({})\n", cfg.name);
                 match crate::driver::AsahiPlatformDriver::probe_g15(pdev, cfg) {
                     Ok(driver) => Some(driver),
@@ -225,13 +245,20 @@ impl platform::Driver for Driver<'_> {
 }
 
 /// Firmware starts only after every fallible module/driver registration has succeeded.
-/// A deferred probe racing the final activation sees the Release/Acquire publication.
+/// Use a single ordering for both flags so a concurrent probe either sees
+/// MODULE_READY or has its REPROBE request observed by activate().
 static MODULE_READY: AtomicBool = AtomicBool::new(false);
+// An eligible device can decline during registration even when the
+// generation default yields. Retry it after every adapter is registered.
+static REPROBE: AtomicBool = AtomicBool::new(false);
 
 /// Last, infallible module initializer: enable native probes and retry this adapter.
 /// No fallible module initialization may follow this call.
 pub(crate) fn activate() {
-    MODULE_READY.store(true, Ordering::Release);
+    MODULE_READY.store(true, Ordering::SeqCst);
+    if !crate::driver::g15_plus_enabled() && !REPROBE.load(Ordering::SeqCst) {
+        return;
+    }
     // SAFETY: The helper only reads the device tree.
     unsafe { boot::glue::asahi_g15_report_loader_gpu() };
     // SAFETY: Both pinned platform registrations are fully initialized and remain owned
@@ -399,6 +426,7 @@ pub(crate) struct Gpu {
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
     pub(crate) uat: Arc<mmu::Uat>,
+    stats: Arc<crate::stats::StatsSnapshot>,
 }
 
 impl Gpu {
@@ -446,11 +474,24 @@ impl Gpu {
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
         let firmware = Firmware::start_backend(dev, cfg, booted, &shared)?;
+        let table_a = board::table_a_mhz(&firmware.session.adt);
+        let freq_table =
+            crate::stats_m3::FreqTable::from_slice(&table_a, (board::DVFS_STATES - 1) as u32);
         *shared.state.lock() = Some(firmware);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G15: no aurora-g15 debugfs ({:?})\n", error);
         }
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::G15(stats::Reader(
+                    shared.clone(),
+                    freq_table,
+                ))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let gpu = Arc::new(
             Gpu {
                 cfg,
@@ -459,6 +500,7 @@ impl Gpu {
                 ids: Default::default(),
                 shared,
                 uat,
+                stats,
             },
             GFP_KERNEL,
         )?;
@@ -573,13 +615,40 @@ impl Firmware {
             } = KBox::into_inner(firmware);
             return Err(orphan(session, objects, channels, init, events, e));
         }
+        if cfg.platform == hw::Platform::DeviceTree {
+            // With a T6031-layout PMP report nothing else sets its AGX request, and without it
+            // memory stays at its idle floor. Set it after setup; -ENODEV means the DT has no such
+            // report, and any other failure leaves the GPU running without it.
+            // SAFETY: Plain C call; the session is retained until reboot, and the request with it.
+            let ret = unsafe { boot::glue::apple_pmp_report_t6031_gfx(true) };
+            if ret == 0 {
+                dev_info!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request set (memory bandwidth scaling)\n"
+                );
+            } else if ret != ENODEV.to_errno() {
+                dev_warn!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request failed ({}); bandwidth scaling unavailable\n",
+                    ret
+                );
+            }
+        }
         Ok(firmware)
     }
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
+    fn max_cmdbuf_size(&self) -> usize {
+        command::MAX_CMDBUF
+    }
+
     fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
-        None
+        Some(self.stats.clone())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -680,11 +749,19 @@ impl gpu::Gpu for Gpu {
         )?)
     }
 
+    fn timestamp_window_size(&self) -> u64 {
+        hw::va::TIMESTAMPS_SIZE
+    }
+
     fn map_timestamp_buffer(
         &self,
         bo: gem::ObjectRef,
         range: Range<usize>,
+        window: crate::timestamp::WindowPermit,
     ) -> Result<crate::timestamp::Buffer> {
-        crate::timestamp::Buffer::firmware(timestamp::map(self, bo, range)?)
+        if !window.is_allowed() {
+            return Err(ENOSPC);
+        }
+        crate::timestamp::Buffer::firmware(timestamp::map(self, bo, range)?, window.into_share())
     }
 }

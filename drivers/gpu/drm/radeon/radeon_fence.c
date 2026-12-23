@@ -69,8 +69,12 @@ static void radeon_fence_write(struct radeon_device *rdev, u32 seq, int ring)
 	struct radeon_fence_driver *drv = &rdev->fence_drv[ring];
 
 	if (likely(rdev->wb.enabled || !drv->scratch_reg)) {
-		if (drv->cpu_addr)
-			*drv->cpu_addr = cpu_to_le32(seq);
+		if (drv->cpu_addr) {
+			if (ring == R600_RING_TYPE_UVD_INDEX)
+				writel(seq, (void __iomem *)drv->cpu_addr);
+			else
+				*drv->cpu_addr = cpu_to_le32(seq);
+		}
 	} else {
 		WREG32(drv->scratch_reg, seq);
 	}
@@ -91,10 +95,14 @@ static u32 radeon_fence_read(struct radeon_device *rdev, int ring)
 	u32 seq = 0;
 
 	if (likely(rdev->wb.enabled || !drv->scratch_reg)) {
-		if (drv->cpu_addr)
-			seq = le32_to_cpu(*drv->cpu_addr);
-		else
+		if (drv->cpu_addr) {
+			if (ring == R600_RING_TYPE_UVD_INDEX)
+				seq = readl((void __iomem *)drv->cpu_addr);
+			else
+				seq = le32_to_cpu(*drv->cpu_addr);
+		} else {
 			seq = lower_32_bits(atomic64_read(&drv->last_seq));
+		}
 	} else {
 		seq = RREG32(drv->scratch_reg);
 	}
@@ -191,7 +199,7 @@ static int radeon_fence_check_signaled(wait_queue_entry_t *wait,
  * @ring: ring index the fence is associated with
  *
  * Checks the current fence value and calculates the last
- * signalled fence value. Returns true if activity occured
+ * signalled fence value. Returns true if activity occurred
  * on the ring, and the fence_queue should be waken up.
  */
 static bool radeon_fence_activity(struct radeon_device *rdev, int ring)
@@ -262,7 +270,7 @@ static bool radeon_fence_activity(struct radeon_device *rdev, int ring)
  * @work: delayed work item
  *
  * Checks for fence activity and if there is none probe
- * the hardware if a lockup occured.
+ * the hardware if a lockup occurred.
  */
 static void radeon_fence_check_lockup(struct work_struct *work)
 {

@@ -22,7 +22,7 @@
 };
 
 &ps_dwi {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_gpio {
@@ -98,11 +98,11 @@
 };
 
 &ps_scodec {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_scodec_streaming {
-	status = "disabled";
+	status = "okay";
 };
 
 /* The DCP powers these down while the display is off. */
@@ -147,8 +147,9 @@
 	status = "okay";
 };
 
+/* The retimers on I2C2 also need this gate in the embedded policy. */
 &ps_i2c2 {
-	status = "disabled";
+	status = "okay";
 };
 
 /* The SN012776 speaker amps. */
@@ -189,7 +190,7 @@
 };
 
 &ps_aes {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_spi0 {
@@ -201,7 +202,7 @@
 };
 
 &ps_venc_sys {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_spi1 {
@@ -220,8 +221,9 @@
 	status = "disabled";
 };
 
+/* spi4 carries the DP855 panel controller (t8132-laptop.dtsi). */
 &ps_spi4 {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_trace_fab {
@@ -440,8 +442,9 @@
 	status = "okay";
 };
 
+/* Match the embedded policy without staging a native handoff update. */
 &ps_sep {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_isp_cpu {
@@ -497,23 +500,23 @@
 };
 
 &ps_venc_dma {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_venc_pipe4 {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_venc_pipe5 {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_venc_me0 {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_venc_me1 {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_ane_mpm {

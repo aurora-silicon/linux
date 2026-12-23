@@ -26,15 +26,10 @@
 
 &wifi0 {
 	brcm,board-type = "apple,hostomel";
-	/* WLAN host wake (PCIe WAKE#), active high */
-	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
-	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,hostomel";
-	/* Bluetooth host wake (PCIe WAKE#), active high */
-	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
 };
 
 &panel {
@@ -61,3 +56,5 @@
 &mesa {
 	firmware-name = "apple/mesacal-j616c.bin", "apple/msrk-j616c.bin";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

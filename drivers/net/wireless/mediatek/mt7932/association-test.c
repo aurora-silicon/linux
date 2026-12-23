@@ -3,6 +3,7 @@
 #include <linux/hex.h>
 
 #include "association.h"
+#include "firmware.h"
 
 static void mt_sae_pmk_vectors_test(struct kunit *test)
 {
@@ -60,6 +61,51 @@ static void mt_sae_pmk_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mt7932_sae_pmk(pmk, password, 8, NULL, 4), -EINVAL);
 	KUNIT_EXPECT_EQ(test, mt7932_sae_pmk(pmk, password, 63, ssid, 32), 0);
 	memzero_explicit(pmk, sizeof(pmk));
+}
+
+static void mt_join_length_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190788, 0x5db74326), 856);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0xca918f74), 868);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0x9d830ac4), 868);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0x9d830ac5), 856);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190851, 0x9d830ac4), 856);
+}
+
+static void mt_join_extent_test(struct kunit *test)
+{
+	static const struct mt7932_peer_ids ids = { { 1, 2 }, { 3, 4, 5, 6 } };
+	static const u8 bssid[6] = { 2, 0, 0, 0, 0, 1 };
+	static const u16 lengths[] = { 856, 868, 855, 857, 867, 869 };
+	u8 *body, *base;
+	unsigned int i;
+
+	body = kunit_kmalloc(test, 870, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, body);
+	base = kunit_kmalloc(test, 856, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	for (i = 0; i < ARRAY_SIZE(lengths); i++) {
+		u16 length = lengths[i];
+		int ret;
+
+		memset(body, 0xa5, 870);
+		ret = mt7932_connect_body(body, length, "IEEE", 4, NULL, bssid,
+					  NL80211_BAND_2GHZ, 11, 20, 2, &ids, true,
+					  NULL, 0, false);
+		KUNIT_EXPECT_EQ(test, body[length], (u8)0xa5);
+		if (length != 856 && length != 868) {
+			KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+			KUNIT_EXPECT_PTR_EQ(test, memchr_inv(body, 0xa5, 870), NULL);
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, ret, (int)length);
+		if (length == 856) {
+			memcpy(base, body, 856);
+		} else {
+			KUNIT_EXPECT_MEMEQ(test, body, base, 856);
+			KUNIT_EXPECT_PTR_EQ(test, memchr_inv(body + 856, 0, 12), NULL);
+		}
+	}
 }
 
 static void mt_connect_body_test(struct kunit *test)
@@ -176,6 +222,7 @@ enum mt_auth_change {
 	MT_AUTH_NO_PASSWORD, MT_AUTH_WPA, MT_AUTH_PAIR_COUNT,
 	MT_AUTH_PAIR, MT_AUTH_GROUP, MT_AUTH_NO_AKM, MT_AUTH_PSK_FIRST,
 	MT_AUTH_SAE_FIRST, MT_AUTH_OTHER_FIRST, MT_AUTH_OTHER_AKM, MT_AUTH_PSK,
+	MT_AUTH_OWE,
 };
 
 static void mt_connect_auth_test(struct kunit *test)
@@ -189,6 +236,13 @@ static void mt_connect_auth_test(struct kunit *test)
 		{ "pure PSK", MT_AUTH_PSK, 0, WLAN_AKM_SUITE_PSK },
 		{ "PSK missing PMK", MT_AUTH_PSK, 1, -EOPNOTSUPP },
 		{ "PSK required MFP", MT_AUTH_PSK, 2, WLAN_AKM_SUITE_PSK },
+		{ "PSK TKIP group", MT_AUTH_PSK, 3, WLAN_AKM_SUITE_PSK },
+		{ "PSK TKIP pairwise", MT_AUTH_PSK, 4, -EOPNOTSUPP },
+		{ "PSK WEP group", MT_AUTH_PSK, 5, -EOPNOTSUPP },
+		{ "PSK TKIP group missing PMK", MT_AUTH_PSK, 6, -EOPNOTSUPP },
+		{ "PSK TKIP group WPA1", MT_AUTH_PSK, 7, -EOPNOTSUPP },
+		{ "OWE", MT_AUTH_OWE, WLAN_CIPHER_SUITE_CCMP, WLAN_AKM_SUITE_OWE },
+		{ "OWE TKIP group", MT_AUTH_OWE, WLAN_CIPHER_SUITE_TKIP, -EOPNOTSUPP },
 		{ "pure SAE", MT_AUTH_NONE, 0, WLAN_AKM_SUITE_SAE },
 		{ "optional MFP", MT_AUTH_MFP, NL80211_MFP_OPTIONAL, WLAN_AKM_SUITE_SAE },
 		{ "no MFP", MT_AUTH_MFP, NL80211_MFP_NO, -EOPNOTSUPP },
@@ -213,7 +267,7 @@ static void mt_connect_auth_test(struct kunit *test)
 		{ "no pairwise", MT_AUTH_PAIR_COUNT, 0, -EOPNOTSUPP },
 		{ "multiple pairwise", MT_AUTH_PAIR_COUNT, 2, -EOPNOTSUPP },
 		{ "TKIP pairwise", MT_AUTH_PAIR, WLAN_CIPHER_SUITE_TKIP, -EOPNOTSUPP },
-		{ "TKIP group", MT_AUTH_GROUP, WLAN_CIPHER_SUITE_TKIP, -EOPNOTSUPP },
+		{ "SAE TKIP group", MT_AUTH_GROUP, WLAN_CIPHER_SUITE_TKIP, -EOPNOTSUPP },
 		{ "no AKM", MT_AUTH_NO_AKM, 0, -EOPNOTSUPP },
 		{ "SAE EXT KEY", MT_AUTH_OTHER_AKM, SUITE(0x000fac, 24), -EOPNOTSUPP },
 		{ "PSK SHA256", MT_AUTH_OTHER_AKM, WLAN_AKM_SUITE_PSK_SHA256, -EOPNOTSUPP },
@@ -226,6 +280,8 @@ static void mt_connect_auth_test(struct kunit *test)
 		{ "PSK first mixed versions", MT_AUTH_PSK_FIRST, 4, WLAN_AKM_SUITE_PSK },
 		{ "PSK first VERSION_3 only", MT_AUTH_PSK_FIRST, 5, -EOPNOTSUPP },
 		{ "SAE first mixed versions", MT_AUTH_SAE_FIRST, 2, WLAN_AKM_SUITE_SAE },
+		{ "SAE first TKIP group", MT_AUTH_SAE_FIRST, 3, -EOPNOTSUPP },
+		{ "PSK first TKIP group", MT_AUTH_PSK_FIRST, 6, WLAN_AKM_SUITE_PSK },
 		{ "unsupported AKM before SAE", MT_AUTH_OTHER_FIRST, 0, -EOPNOTSUPP },
 	};
 	u8 password[64] = {}, pmk[32] = {};
@@ -287,11 +343,26 @@ static void mt_connect_auth_test(struct kunit *test)
 		case MT_AUTH_PSK:
 			p.crypto.wpa_versions = NL80211_WPA_VERSION_2;
 			p.crypto.akm_suites[0] = WLAN_AKM_SUITE_PSK;
-			p.crypto.psk = value == 1 ? NULL : pmk;
+			p.crypto.psk = value == 1 || value == 6 ? NULL : pmk;
 			p.crypto.sae_pwd = NULL;
 			p.crypto.sae_pwd_len = 0;
 			p.auth_type = NL80211_AUTHTYPE_AUTOMATIC;
 			p.mfp = value == 2 ? NL80211_MFP_REQUIRED : NL80211_MFP_NO;
+			if (value == 3 || value == 4 || value == 6 || value == 7)
+				p.crypto.cipher_group = WLAN_CIPHER_SUITE_TKIP;
+			if (value == 4)
+				p.crypto.ciphers_pairwise[0] = WLAN_CIPHER_SUITE_TKIP;
+			if (value == 5)
+				p.crypto.cipher_group = WLAN_CIPHER_SUITE_WEP40;
+			if (value == 7)
+				p.crypto.wpa_versions = NL80211_WPA_VERSION_1;
+			break;
+		case MT_AUTH_OWE:
+			p.crypto.akm_suites[0] = WLAN_AKM_SUITE_OWE;
+			p.crypto.cipher_group = value;
+			p.crypto.sae_pwd = NULL;
+			p.crypto.sae_pwd_len = 0;
+			p.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM;
 			break;
 		case MT_AUTH_PSK_FIRST:
 			p.crypto.wpa_versions = value == 5 ? NL80211_WPA_VERSION_3 :
@@ -305,6 +376,8 @@ static void mt_connect_auth_test(struct kunit *test)
 			p.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM;
 			p.mfp = value == 2 ? NL80211_MFP_REQUIRED :
 				value == 3 ? NL80211_MFP_NO : NL80211_MFP_OPTIONAL;
+			if (value == 6)
+				p.crypto.cipher_group = WLAN_CIPHER_SUITE_TKIP;
 			break;
 		case MT_AUTH_SAE_FIRST:
 			p.crypto.n_akm_suites = 2;
@@ -314,6 +387,8 @@ static void mt_connect_auth_test(struct kunit *test)
 				p.crypto.sae_pwd = NULL;
 			if (value == 2)
 				p.crypto.wpa_versions |= NL80211_WPA_VERSION_2;
+			if (value == 3)
+				p.crypto.cipher_group = WLAN_CIPHER_SUITE_TKIP;
 			p.mfp = NL80211_MFP_OPTIONAL;
 			break;
 		case MT_AUTH_OTHER_FIRST:
@@ -450,15 +525,209 @@ static void mt_bss_heard_test(struct kunit *test)
 						 2000, 1000));
 }
 
+#define MT_IES(...)							\
+	.ies = (const u8[]){ __VA_ARGS__ },				\
+	.length = sizeof((const u8[]){ __VA_ARGS__ })
+
+struct mt_ies_vector {
+	const char *name;
+	const u8 *ies;
+	size_t length;
+};
+
+/* Capability declarations that firmware replaces with its own. iwd 3.12
+ * declares BSS Transition (bit 19), FILS (bit 72) and, with ANQP enabled,
+ * Interworking (bit 31), and adds RM Enabled Capabilities on an RRM-capable
+ * wiphy. wpa_supplicant 2.11 declares WNM-Sleep Mode (bit 17), BSS Transition
+ * (bit 19, unless disabled) and SSID List (bit 25), plus SCS (bit 54) and
+ * MSCS (bit 85) for an AP that offers them, trimmed after the last set bit.
+ * Its Supported Operating Classes name the current class, 115 for 5 GHz
+ * channel 36 here, then the classes the station supports. Built with MBO, it
+ * also declares WNM-Notification (bit 46) and adds an MBO-OCE element for an
+ * MBO AP.
+ */
+static const struct mt_ies_vector mt_open_accepted[] = {
+	{ .name = "iwd",
+	  MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01) },
+	{ .name = "iwd with Interworking",
+	  MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01) },
+	{ .name = "iwd with RM Enabled Capabilities",
+	  MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+		 0x46, 0x05, 0x70, 0x00, 0x00, 0x00, 0x00) },
+	{ .name = "wpa_supplicant operating classes",
+	  MT_IES(0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+		 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82) },
+	{ .name = "wpa_supplicant extended capabilities",
+	  MT_IES(0x7f, 0x04, 0x00, 0x00, 0x0a, 0x02) },
+	{ .name = "wpa_supplicant",
+	  MT_IES(0x7f, 0x04, 0x00, 0x00, 0x0a, 0x02,
+		 0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+		 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82) },
+	{ .name = "wpa_supplicant without BSS Transition",
+	  MT_IES(0x7f, 0x04, 0x00, 0x00, 0x02, 0x02,
+		 0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+		 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82) },
+	{ .name = "wpa_supplicant with SCS and MSCS",
+	  MT_IES(0x7f, 0x0b, 0x00, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+		 0x20,
+		 0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+		 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82) },
+	{ .name = "wpa_supplicant with MBO-OCE",
+	  MT_IES(0x7f, 0x06, 0x00, 0x00, 0x0a, 0x02, 0x00, 0x40,
+		 0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+		 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82,
+		 0xdd, 0x07, 0x50, 0x6f, 0x9a, 0x16, 0x03, 0x01, 0x03) },
+	{ .name = "WMM and P2P vendor elements",
+	  MT_IES(0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00,
+		 0xdd, 0x09, 0x50, 0x6f, 0x9a, 0x09, 0x02, 0x02, 0x00, 0x25, 0x00) },
+	{ .name = "vendor element without a type", MT_IES(0xdd, 0x03, 0x00, 0x50, 0xf2) },
+	{ .name = "HE 6 GHz band capabilities", MT_IES(0xff, 0x03, 0x3b, 0x38, 0x06) },
+};
+
+/* wpa_supplicant's elements, which the refused and malformed lists are also
+ * checked around.
+ */
+static const u8 mt_supplicant_ies[] = {
+	0x7f, 0x04, 0x00, 0x00, 0x0a, 0x02,
+	0x3b, 0x14, 0x73, 0x51, 0x53, 0x54, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+	0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82,
+};
+
+/* Elements that ask for security or an authentication OPEN can't provide. */
+static const struct mt_ies_vector mt_open_refused[] = {
+	{ .name = "RSN",
+	  MT_IES(0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
+		 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00) },
+	{ .name = "RSNXE", MT_IES(0xf4, 0x01, 0x20) },
+	{ .name = "WPA",
+	  MT_IES(0xdd, 0x16, 0x00, 0x50, 0xf2, 0x01, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
+		 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02) },
+	{ .name = "WPS",
+	  MT_IES(0xdd, 0x0e, 0x00, 0x50, 0xf2, 0x04, 0x10, 0x4a, 0x00, 0x01, 0x10, 0x10,
+		 0x3a, 0x00, 0x01, 0x01) },
+	{ .name = "OSEN",
+	  MT_IES(0xdd, 0x16, 0x50, 0x6f, 0x9a, 0x12, 0x00, 0x0f, 0xac, 0x07, 0x01, 0x00,
+		 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x50, 0x6f, 0x9a, 0x01, 0x00, 0x00) },
+	{ .name = "WAPI",
+	  MT_IES(0x44, 0x14, 0x01, 0x00, 0x01, 0x00, 0x00, 0x14, 0x72, 0x02, 0x01, 0x00,
+		 0x00, 0x14, 0x72, 0x01, 0x00, 0x14, 0x72, 0x01, 0x00, 0x00) },
+	{ .name = "Mobility Domain", MT_IES(0x36, 0x03, 0xa1, 0xb2, 0x01) },
+	{ .name = "Fast BSS Transition", MT_IES(0x37, 0x02, 0x00, 0x00) },
+	{ .name = "OWE Diffie-Hellman Parameter",
+	  MT_IES(0xff, 0x23, 0x20, 0x13, 0x00,
+		 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+		 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+		 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20) },
+	{ .name = "FILS Session",
+	  MT_IES(0xff, 0x09, 0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08) },
+};
+
+static const struct mt_ies_vector mt_open_malformed[] = {
+	{ .name = "empty extension element", MT_IES(0xff, 0x00) },
+	{ .name = "empty extension element after iwd's",
+	  MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+		 0xff, 0x00) },
+	{ .name = "element header only", MT_IES(0x7f) },
+	{ .name = "element overrunning the list", MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x00) },
+	{ .name = "trailing byte after iwd's",
+	  MT_IES(0x7f, 0x0a, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+		 0x46) },
+};
+
+/* Check an exact-size copy of prefix + ies, so a read past the end of the
+ * list lands outside the allocation.
+ */
+static bool mt_open_ies_check(struct kunit *test, const u8 *prefix,
+			      size_t prefix_length, const u8 *ies, size_t length)
+{
+	u8 *list = kunit_kmalloc(test, prefix_length + length, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, list);
+	if (prefix_length)
+		memcpy(list, prefix, prefix_length);
+	if (length)
+		memcpy(list + prefix_length, ies, length);
+	return mt7932_open_ies(list, prefix_length + length);
+}
+
+static void mt_open_ies_accept_test(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_EXPECT_TRUE(test, mt7932_open_ies(NULL, 0));
+	for (i = 0; i < ARRAY_SIZE(mt_open_accepted); i++)
+		KUNIT_EXPECT_TRUE_MSG(test, mt_open_ies_check(test, NULL, 0,
+							      mt_open_accepted[i].ies,
+							      mt_open_accepted[i].length),
+				      "%s", mt_open_accepted[i].name);
+}
+
+static void mt_open_ies_refuse_test(struct kunit *test)
+{
+	static const u8 fils[] = {
+		WLAN_EID_EXT_FILS_REQ_PARAMS, WLAN_EID_EXT_FILS_KEY_CONFIRM,
+		WLAN_EID_EXT_FILS_SESSION, WLAN_EID_EXT_FILS_HLP_CONTAINER,
+		WLAN_EID_EXT_FILS_IP_ADDR_ASSIGN, WLAN_EID_EXT_KEY_DELIVERY,
+		WLAN_EID_EXT_FILS_WRAPPED_DATA, WLAN_EID_EXT_FILS_PUBLIC_KEY,
+		WLAN_EID_EXT_FILS_NONCE,
+	};
+	const u8 *supp = mt_supplicant_ies;
+	size_t supp_length = sizeof(mt_supplicant_ies);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt_open_refused); i++) {
+		const struct mt_ies_vector *v = &mt_open_refused[i];
+
+		KUNIT_EXPECT_FALSE_MSG(test, mt_open_ies_check(test, NULL, 0, v->ies, v->length),
+				       "%s", v->name);
+		KUNIT_EXPECT_FALSE_MSG(test, mt_open_ies_check(test, supp, supp_length,
+							       v->ies, v->length),
+				       "%s after wpa_supplicant's elements", v->name);
+		KUNIT_EXPECT_FALSE_MSG(test, mt_open_ies_check(test, v->ies, v->length,
+							       supp, supp_length),
+				       "%s before wpa_supplicant's elements", v->name);
+	}
+	for (i = 0; i < ARRAY_SIZE(fils); i++) {
+		const u8 element[] = { WLAN_EID_EXTENSION, 2, fils[i], 0 };
+
+		KUNIT_EXPECT_FALSE_MSG(test, mt_open_ies_check(test, supp, supp_length,
+							       element, sizeof(element)),
+				       "FILS extension element %u", fils[i]);
+	}
+}
+
+static void mt_open_ies_malformed_test(struct kunit *test)
+{
+	unsigned int i;
+
+	KUNIT_EXPECT_FALSE(test, mt7932_open_ies(NULL, 12));
+	for (i = 0; i < ARRAY_SIZE(mt_open_malformed); i++)
+		KUNIT_EXPECT_FALSE_MSG(test, mt_open_ies_check(test, NULL, 0,
+							       mt_open_malformed[i].ies,
+							       mt_open_malformed[i].length),
+				       "%s", mt_open_malformed[i].name);
+	/* A cut list is whole only where an element ends: after the 6-byte
+	 * Extended Capabilities element.
+	 */
+	for (i = 1; i < sizeof(mt_supplicant_ies); i++)
+		KUNIT_EXPECT_EQ_MSG(test, mt_open_ies_check(test, mt_supplicant_ies, i, NULL, 0),
+				    i == 6, "first %u bytes of wpa_supplicant's elements", i);
+}
+
 static struct kunit_case mt_association_test_cases[] = {
 	KUNIT_CASE(mt_owe_body_bounds_test),
 	KUNIT_CASE(mt_owe_connect_auth_test),
 	KUNIT_CASE(mt_sae_pmk_vectors_test),
 	KUNIT_CASE(mt_sae_pmk_bounds_test),
+	KUNIT_CASE(mt_join_length_test),
+	KUNIT_CASE(mt_join_extent_test),
 	KUNIT_CASE(mt_connect_body_test),
 	KUNIT_CASE(mt_sae_body_bounds_test),
 	KUNIT_CASE(mt_connect_auth_test),
 	KUNIT_CASE(mt_bss_heard_test),
+	KUNIT_CASE(mt_open_ies_accept_test),
+	KUNIT_CASE(mt_open_ies_refuse_test),
+	KUNIT_CASE(mt_open_ies_malformed_test),
 	{}
 };
 

@@ -27,6 +27,32 @@
 #include "smu_cmn.h"
 #include "soc15_common.h"
 
+#include "amdgpu_xgmi.h"
+
+struct smu_context *smu_get_primary_dev(struct smu_context *smu)
+{
+	struct amdgpu_device *adev = smu->adev;
+	struct amdgpu_hive_info *hive;
+	struct amdgpu_device *peer;
+
+	if (adev->gmc.xgmi.physical_node_id == 0)
+		return smu;
+
+	hive = amdgpu_get_xgmi_hive(adev);
+	if (!hive)
+		return NULL;
+
+	list_for_each_entry(peer, &hive->device_list, gmc.xgmi.head) {
+		if (peer->gmc.xgmi.physical_node_id == 0) {
+			amdgpu_put_xgmi_hive(hive);
+			return peer->powerplay.pp_handle;
+		}
+	}
+
+	amdgpu_put_xgmi_hive(hive);
+	return NULL;
+}
+
 /*
  * DO NOT use these for err/warn/info/debug messages.
  * Use dev_err, dev_warn, dev_info and dev_dbg instead.
@@ -1162,7 +1188,25 @@ int smu_cmn_update_table_read_arg(struct smu_context *smu,
 int smu_cmn_vram_cpy(struct smu_context *smu, void *dst, const void *src,
 		     size_t len)
 {
-	memcpy(dst, src, len);
+	if (pci_resource_flags(smu->adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)
+		memcpy_fromio(dst, (const void __iomem *)src, len);
+	else
+		memcpy(dst, src, len);
+
+	/* Don't trust the copy operation if RAS fatal error happened. */
+	if (amdgpu_ras_get_fed_status(smu->adev))
+		return -EHWPOISON;
+
+	return 0;
+}
+
+int smu_cmn_vram_cpy_to(struct smu_context *smu, void *dst, const void *src,
+			size_t len)
+{
+	if (pci_resource_flags(smu->adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)
+		memcpy_toio((void __iomem *)dst, src, len);
+	else
+		memcpy(dst, src, len);
 
 	/* Don't trust the copy operation if RAS fatal error happened. */
 	if (amdgpu_ras_get_fed_status(smu->adev))

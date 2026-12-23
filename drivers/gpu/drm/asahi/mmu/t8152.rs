@@ -20,11 +20,11 @@ use super::*;
 use kernel::drm::gem::BaseObject;
 use kernel::page::Page;
 
-/// J873 (T8152) boot-local firmware reservations from the ADT /arm-io/sgx
+/// T8152 boot-local firmware reservations from the ADT /arm-io/sgx
 /// node, as a loader copies them into /reserved-memory.
 const T8152_DRAM_BASE: u64 = 0x100_0000_0000;
-/// J873 DRAM end: /chosen dram-base 0x100_0000_0000 + dram-size 24 GiB.
-const T8152_DRAM_END: u64 = 0x106_0000_0000;
+/// T8152 UAT physical address space upper bound (`1 << uat_oas`, 42-bit OAS).
+const T8152_PHYS_END: u64 = 1u64 << crate::hw::t8152::T8152.uat_oas;
 /// (memory-region name, exact size): 26A428 GFX/GFX1 __DATA, then the
 /// __DATA_SHARED_RO segments (firmware VA +0x10c000 / +0x108000).
 const T8152_FIRMWARE_DATA: [(&CStr, u64); 2] = [
@@ -40,7 +40,29 @@ const T8152_FIRMWARE_SHARED_RO: [(&CStr, u64); 2] = [
 /// `t8140_secondary_ttb1 = pagetables + 0x40000`).
 const T8152_SECONDARY_ROOT_OFFSET: u64 = 0x40000;
 /// 42-bit input and output address space (module 1134 `UatConfig::T8152`).
-const T8152_GEOMETRY: UatGeometry = UatGeometry { ias: 42, oas: 42 };
+const T8152_GEOMETRY: UatGeometry = UatGeometry {
+    ias: crate::hw::t8152::T8152.uat_ias as u32,
+    oas: crate::hw::t8152::T8152.uat_oas,
+};
+
+/// Validate a T8152 firmware reserved-memory physical extent: page-aligned,
+/// exact expected size, at or above [`T8152_DRAM_BASE`], and within the
+/// 42-bit UAT output address space ([`T8152_PHYS_END`]).
+pub(crate) fn validate_t8152_reserved_region(
+    start: u64,
+    size: u64,
+    expected_size: u64,
+) -> Result<u64> {
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if start < T8152_DRAM_BASE
+        || size != expected_size
+        || start & UAT_PGMSK as u64 != 0
+        || end > T8152_PHYS_END
+    {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
 
 /// Entries 0 and 1 of each firmware root are private to that instance.
 const T8140_FIRMWARE_PRIVATE_ROOT_ENTRIES: usize = 2;
@@ -95,22 +117,21 @@ impl Uat {
         {
             let region = node.reserved_mem_region_to_resource_byname(name)?;
             let start = region.start();
-            let end = start.checked_add(region.size()).ok_or(EOVERFLOW)?;
-            if start < T8152_DRAM_BASE
-                || region.size() != size
-                || start & UAT_PGMSK as u64 != 0
-                || end > T8152_DRAM_END
-            {
-                dev_err!(
-                    dev.as_ref(),
-                    "MMU: T8152 {} reservation {:#x}+{:#x} does not match the 26A428 layout ({:#x} bytes in J873 DRAM)\n",
-                    name,
-                    start,
-                    region.size(),
-                    size
-                );
-                return Err(EINVAL);
-            }
+            let end = match validate_t8152_reserved_region(start, region.size().into_raw(), size) {
+                Ok(end) => end,
+                Err(error) => {
+                    dev_err!(
+                        dev.as_ref(),
+                        "MMU: T8152 {} reservation {:#x}+{:#x} does not match the 26A428 layout ({:#x} bytes within {}-bit UAT OAS)\n",
+                        name,
+                        start,
+                        region.size().into_raw(),
+                        size,
+                        T8152_GEOMETRY.oas
+                    );
+                    return Err(error);
+                }
+            };
             if regions[..index].iter().any(|&(s, e)| start < e && s < end) {
                 dev_err!(dev.as_ref(), "MMU: T8152 {} overlaps another firmware reservation\n", name);
                 return Err(EINVAL);
@@ -189,7 +210,7 @@ impl Uat {
             let node = self.dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
             let shared_l2 = node.reserved_mem_region_to_resource_byname(c_str!("shared-l2"))?;
             let mask = ((1u64 << self.geometry.oas) - 1) & !(UAT_PGMSK as u64);
-            if shared_l2.size() != UAT_PGSZ as u64
+            if shared_l2.size().into_raw() != UAT_PGSZ as u64
                 || Iterator::chain(primary_entries.iter(), secondary_entries.iter()).any(|pte| pte & 3 != 3)
                 || primary_entries[2] & mask != shared_l2.start()
                 || secondary_entries[2] & mask != shared_l2.start()
@@ -458,6 +479,13 @@ impl G18ExecutionContext {
     /// that no work of the previous VM is outstanding. Publication of the new
     /// lower root is explicit again, once the new owner's graph is prepared.
     pub(crate) fn rebind(&mut self, vm: &Vm) -> Result {
+        // Steady-state same-VM jobs keep the already-validated low VM and its
+        // immutable TTB roots; retracting the slot alone avoids taking
+        // `dma_resv_lock` inside the post-publication job worker.
+        if self.matches(vm) {
+            self.retract();
+            return Ok(());
+        }
         {
             let owner = vm.gpuvm.lock_inner();
             if owner.is_kernel || !core::ptr::eq(
@@ -516,6 +544,79 @@ impl Vm {
     /// The module-1134 name of [`Vm::retain_job`].
     pub(crate) fn retain_t8140_job(&self) -> Result<VmJobGuard> {
         self.retain_job()
+    }
+
+    /// Translate `[start, end)` page-by-page into `out` under this VM's own
+    /// reservation, without heap allocation.
+    fn translate_pages_into(&self, start: u64, end: u64, out: &mut [u64]) -> Result {
+        // SAFETY: See `Vm::translate_iova()`. A page-table read needs only the
+        // VM's own reservation, not every external object's.
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        vm_exec
+            .unique_gpuvm
+            .data()
+            .page_table
+            .translate_pages(start..end, out)
+    }
+
+    /// Verify that `[address, address + bytes)` is mapped in this VM and return
+    /// the number of pages checked, without heap allocation.
+    #[inline(never)]
+    pub(crate) fn verify_pages_mapped(&self, address: u64, bytes: usize) -> Result<usize> {
+        const CHUNK: usize = 32;
+        let offset = address & UAT_PGMSK as u64;
+        let start = address - offset;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let span = (pages as u64).checked_mul(UAT_PGSZ as u64).ok_or(EINVAL)?;
+        start.checked_add(span).ok_or(EINVAL)?;
+        let mut buf = [0u64; CHUNK];
+        let mut done = 0usize;
+        while done < pages {
+            let n = (pages - done).min(CHUNK);
+            let s = start + ((done as u64) << UAT_PGBIT);
+            let e = s + ((n as u64) << UAT_PGBIT);
+            self.translate_pages_into(s, e, &mut buf[..n])?;
+            done += n;
+        }
+        Ok(pages)
+    }
+
+    /// Verify that `[address, address + bytes)` in this VM translates to the
+    /// same physical pages as `[other_address, other_address + bytes)` in
+    /// `other`, returning the number of pages checked without heap allocation.
+    /// Locks one VM at a time so `self` and `other` may alias safely.
+    #[inline(never)]
+    pub(crate) fn verify_pages_match(
+        &self,
+        address: u64,
+        other: &Vm,
+        other_address: u64,
+        bytes: usize,
+    ) -> Result<usize> {
+        const CHUNK: usize = 32;
+        let offset_a = address & UAT_PGMSK as u64;
+        let offset_b = other_address & UAT_PGMSK as u64;
+        let start_a = address - offset_a;
+        let start_b = other_address - offset_b;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let span = (pages as u64).checked_mul(UAT_PGSZ as u64).ok_or(EINVAL)?;
+        start_a.checked_add(span).ok_or(EINVAL)?;
+        start_b.checked_add(span).ok_or(EINVAL)?;
+        let mut a = [0u64; CHUNK];
+        let mut b = [0u64; CHUNK];
+        let mut done = 0usize;
+        while done < pages {
+            let n = (pages - done).min(CHUNK);
+            let delta = (done as u64) << UAT_PGBIT;
+            let len = (n as u64) << UAT_PGBIT;
+            self.translate_pages_into(start_a + delta, start_a + delta + len, &mut a[..n])?;
+            other.translate_pages_into(start_b + delta, start_b + delta + len, &mut b[..n])?;
+            if offset_a != offset_b || a[..n] != b[..n] {
+                return Err(EFAULT);
+            }
+            done += n;
+        }
+        Ok(pages)
     }
 
     /// Reserve a checked number of trailing unmapped pages for M5 resources.
@@ -637,5 +738,87 @@ impl KernelMapping {
         // now-invalid MM node leaves the restored guard reservation intact.
         drop(tail);
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_t8152_reserved_region)]
+mod reserved_region_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_reservations_above_24gib_within_42bit_oas() {
+        let size = T8152_FIRMWARE_DATA[0].1;
+
+        // 24 GiB host (within the legacy 0x106_0000_0000 cap).
+        let base_24g = 0x105_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_24g, size, size),
+            Ok(base_24g + size)
+        );
+
+        // 32 GiB host (above 0x106_0000_0000).
+        let base_32g = 0x107_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_32g, size, size),
+            Ok(base_32g + size)
+        );
+
+        // 64 GiB host (well above 0x106_0000_0000).
+        let base_64g = 0x10f_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_64g, size, size),
+            Ok(base_64g + size)
+        );
+
+        // Highest valid page-aligned extent whose exclusive end hits 1 << 42.
+        let top_valid = (1u64 << 42) - size;
+        assert_eq!(
+            validate_t8152_reserved_region(top_valid, size, size),
+            Ok(1u64 << 42)
+        );
+    }
+
+    #[test]
+    fn rejects_reservations_at_or_above_42bit_oas_and_invalid_extents() {
+        let size = T8152_FIRMWARE_DATA[0].1;
+        let oas_limit = 1u64 << 42;
+
+        // Starts at 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit, size, size),
+            Err(EINVAL)
+        );
+
+        // Straddles 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit - UAT_PGSZ as u64, size, size),
+            Err(EINVAL)
+        );
+
+        // Well past 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit + 0x1000_0000, size, size),
+            Err(EINVAL)
+        );
+
+        // Below T8152 DRAM base.
+        assert_eq!(
+            validate_t8152_reserved_region(T8152_DRAM_BASE - UAT_PGSZ as u64, size, size),
+            Err(EINVAL)
+        );
+
+        // Misaligned start, wrong size, and u64 addition overflow.
+        assert_eq!(
+            validate_t8152_reserved_region(0x108_0000_1000, size, size),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_t8152_reserved_region(0x108_0000_0000, size - UAT_PGSZ as u64, size),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_t8152_reserved_region(u64::MAX - 0x3fff, size, size),
+            Err(EOVERFLOW)
+        );
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Neo
+ * Apple MacBook Neo (A18 Pro, 2026)
  *
  * target-type: J700
  *
@@ -14,7 +14,7 @@
 
 / {
 	compatible = "apple,j700", "apple,t8140", "apple,arm-platform";
-	model = "Apple MacBook Neo";
+	model = "Apple MacBook Neo (A18 Pro, 2026)";
 	chassis-type = "laptop";
 
 	aliases {
@@ -47,11 +47,6 @@
 		#size-cells = <2>;
 		ranges;
 		stdout-path = "serial0";
-		/*
-		 * Temporary: the secondary cores lose state in WFIT and the
-		 * kernel does not yet stop using WFxT on T8140 by itself.
-		 */
-		bootargs = "arm64.nowfxt";
 
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
@@ -580,6 +575,7 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <2>;
 		vcc-supply = <&nor_flash_vcc>;
 
 		partitions {
@@ -623,6 +619,17 @@
 };
 
 &dcp {
+	/*
+	 * The camera has no indicator light: the kernel shows its software
+	 * camera indicator in swap slot 1, above the surface DRM uses. Slot 2
+	 * stays hidden under an opaque primary such as GNOME's.
+	 */
+	apple,camera-indicator-surface = <1>;
+	apple,panel-camera-above-active-area;
+	apple,panel-size = <2408 1506>;
+	/* Top corners rounded (~3.96 mm at 219 ppi); bottom corners square. */
+	apple,panel-corner-radius = <34 0>;
+
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {
 		compatible = "apple,panel-j700", "apple,panel";
@@ -664,6 +671,7 @@
 
 &sep {
 	status = "okay";
+	apple,firmware-gated-biometric-sensor;
 };
 
 /*
@@ -693,6 +701,9 @@
 &isp {
 	apple,platform-id = <0x70>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
+	/* ADT isp function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 };
 
 &aop_dart {
@@ -719,6 +730,9 @@
 	apple,chassis-name = "J700";
 	apple,machine-kind = "MacBook Neo";
 	mic-supply = <&mic_array_supply>;
+	/* Neither microphone reaches userspace before the panel shows its indicator. */
+	apple,lpai-indicator = <&dcp>;
+	apple,hpai-indicator = <&dcp>;
 };
 
 &admac_leap_ns {
@@ -777,7 +791,12 @@
 	status = "okay";
 };
 
+/* The SMC PMU's event names (J700 ADT, smc-pmu event_name-bitN). */
 &smc {
+	apple,wake-reasons = <0 9 10 16 18 23 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "ipd_touch", "lid", "ipd_kbd", "charger",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 	status = "okay";
 };
 
@@ -797,17 +816,13 @@
 };
 
 /*
- * The always-on GPIO bank, as on the J616s: the AP takes none of its
- * interrupts. Line 20 is the secure-repair enable and is never requested;
- * the other reserved lines are configured by the firmware before Linux
- * boots (line 27 is driven high) and have no known user.
+ * The always-on GPIO bank. Line 20 is the secure-repair enable and is never
+ * requested; the other reserved lines are configured by the firmware before
+ * Linux boots (line 27 is driven high) and have no known user.
  */
 &pinctrl_nub {
 	gpio-reserved-ranges = <5 1>, <10 1>, <20 1>, <23 1>, <27 3>;
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &smc_gpio {
@@ -1907,9 +1922,10 @@
 	apple,afe-reset-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
 
 	multi-touch {
-		compatible = "apple,j700-multitouch";
+		compatible = "apple,c1fe-multitouch", "apple,j700-multitouch";
 		firmware-name = "apple/tpmtfw-j700.bin";
 		apple,power-method = <2>;
+		apple,touch-states;
 	};
 
 	keyboard: keyboard {
@@ -1933,6 +1949,8 @@
 	hpm1: usb-pd@a {
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
+		apple,no-dp-sid-update;
+		apple,no-hpd-synthesis;
 		apple,sleep-ssps;
 		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
 			     <39 IRQ_TYPE_EDGE_RISING>,
@@ -1959,6 +1977,8 @@
 		compatible = "apple,sn201202x";
 		reg = <0xc SPMI_USID>;
 		apple,debug-lock-key = "007J";
+		apple,no-dp-sid-update;
+		apple,no-hpd-synthesis;
 		apple,sleep-ssps;
 		interrupts = <11 IRQ_TYPE_EDGE_RISING>,
 			     <13 IRQ_TYPE_EDGE_RISING>,
@@ -2093,21 +2113,44 @@
 	status = "okay";
 };
 
-#include "hwmon-common.dtsi"
-#include "hwmon-laptop.dtsi"
-
 /*
- * The J700 SMC has no keys for these shared laptop sensors. On T8140 the
- * temperature channels are indexed for the thermal zones, so a missing
- * temperature key keeps an empty, hidden channel and is reported at every
- * boot. The NAND temperature is described above as Storage (NAND).
+ * The sensors of hwmon-common.dtsi and hwmon-laptop.dtsi that this SMC has.
+ * It has no PMVR, PHPC, TH0x, TCHP or TW0P key, so those files are not
+ * included: on T8140 the temperature channels are indexed for the thermal
+ * zones, and a missing temperature key keeps an empty, hidden channel and is
+ * reported at every boot. The NAND temperature is described above as Storage
+ * (NAND).
  */
 &smc_hwmon {
-	/delete-node/ power-PMVR;
-	/delete-node/ power-PHPC;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	power-pstr {
+		apple,key-id = "PSTR";
+		label = "Total System Power";
+	};
+
+	power-pdtr {
+		apple,key-id = "PDTR";
+		label = "AC Input Power";
+	};
+
+	voltage-vd0r {
+		apple,key-id = "VD0R";
+		label = "Charger Input Voltage";
+	};
+
+	current-id0r {
+		apple,key-id = "ID0R";
+		label = "AC Input Current";
+	};
+
+	temperature-tb0t {
+		apple,key-id = "TB0T";
+		label = "Battery Hotspot";
+	};
+
+	voltage-sbav {
+		apple,key-id = "SBAV";
+		label = "Battery Voltage";
+	};
 };
 
 &pcie0 {
@@ -2221,7 +2264,11 @@
 	status = "okay";
 };
 
-/* Allocate scanout buffers in the window used by the inherited firmware. */
+/* PIODMA on DISPEXT0 SID16 maps buffers at their DCPEXT0 SID23 IOVAs. */
+&dispext0_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
 &dcpext0_dart {
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
 };
@@ -2245,4 +2292,16 @@
 
 &ane_dart2 {
 	status = "okay";
+};
+
+/*
+ * The low-power profile reads PPSM (SoC power, live under Linux; PHPC is
+ * absent and PZC0/PZC1 read 0 on J700) when the boot loader supplies
+ * apple,low-power-mw from the ADT.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PPSM";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };

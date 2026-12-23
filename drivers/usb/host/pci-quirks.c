@@ -1026,15 +1026,22 @@ static void quirk_usb_disable_ehci(struct pci_dev *pdev)
  * Returns 0 when the mask bits have the value done.
  * Returns -ETIMEDOUT if this condition is not true after
  * wait_usec microseconds have passed.
+ * Returns -ENODEV if the register reads as all-ones (hardware removed).
  */
 static int handshake(void __iomem *ptr, u32 mask, u32 done,
 		int wait_usec, int delay_usec)
 {
 	u32	result;
+	int	ret;
 
-	return readl_poll_timeout_atomic(ptr, result,
-					 ((result & mask) == done),
-					 delay_usec, wait_usec);
+	ret = readl_poll_timeout_atomic(ptr, result,
+					(result & mask) == done ||
+					PCI_POSSIBLE_ERROR(result),
+					delay_usec, wait_usec);
+	if (PCI_POSSIBLE_ERROR(result))
+		return -ENODEV;
+
+	return ret;
 }
 
 /*
@@ -1073,6 +1080,7 @@ void usb_enable_intel_xhci_ports(struct pci_dev *xhci_pdev)
 		if (companion->class == PCI_CLASS_SERIAL_USB_EHCI &&
 		    companion->vendor == PCI_VENDOR_ID_INTEL) {
 			ehci_found = true;
+			pci_dev_put(companion);
 			break;
 		}
 	}
@@ -1148,6 +1156,14 @@ void usb_disable_xhci_ports(struct pci_dev *xhci_pdev)
 EXPORT_SYMBOL_GPL(usb_disable_xhci_ports);
 
 /*
+ * The capability registers that every xHCI revision defines end with RTSOFF
+ * at offset 0x18 (xHCI 1.2, section 5.3), so the operational registers that
+ * CAPLENGTH points to start at 0x1c or later, on a dword boundary (section
+ * 5.4).
+ */
+#define XHCI_MIN_CAP_LENGTH	0x1c
+
+/*
  * PCI Quirks for xHCI.
  *
  * Takes care of the handoff between the Pre-OS (i.e. BIOS) and the OS.
@@ -1188,7 +1204,8 @@ static void quirk_usb_handoff_xhci(struct pci_dev *pdev)
 	val = readl(base + ext_cap_offset);
 
 	/* Auto handoff never worked for these devices. Force it and continue */
-	if ((pdev->vendor == PCI_VENDOR_ID_TI && pdev->device == 0x8241) ||
+	if ((pdev->vendor == PCI_VENDOR_ID_TI &&
+	     pdev->device == PCI_DEVICE_ID_TI_TUSB73X0) ||
 			(pdev->vendor == PCI_VENDOR_ID_RENESAS
 			 && pdev->device == 0x0014)) {
 		val = (val | XHCI_HC_OS_OWNED) & ~XHCI_HC_BIOS_OWNED;
@@ -1202,6 +1219,9 @@ static void quirk_usb_handoff_xhci(struct pci_dev *pdev)
 		/* Wait for 1 second with 10 microsecond polling interval */
 		timeout = handshake(base + ext_cap_offset, XHCI_HC_BIOS_OWNED,
 				0, 1000000, 10);
+
+		if (timeout == -ENODEV)
+			goto iounmap;
 
 		/* Assume a buggy BIOS and take HC ownership anyway */
 		if (timeout) {
@@ -1227,11 +1247,11 @@ hc_init:
 	/*
 	 * A dead or unprogrammed BAR reads as all-ones. The capability
 	 * length is then 0xff, and the operational-register read below is
-	 * not 4-byte aligned and faults. A real xHCI length is at least
-	 * 0x10 and dword-aligned.
+	 * not 4-byte aligned and faults. A real xHCI length covers the
+	 * capability registers and is dword-aligned, see XHCI_MIN_CAP_LENGTH.
 	 */
 	val = readl(base);
-	if (XHCI_HC_LENGTH(val) < 0x10 || (XHCI_HC_LENGTH(val) & 3)) {
+	if (XHCI_HC_LENGTH(val) < XHCI_MIN_CAP_LENGTH || (XHCI_HC_LENGTH(val) & 3)) {
 		dev_warn(&pdev->dev,
 			 "xHCI capability length %#x unusable, skipping handoff\n",
 			 XHCI_HC_LENGTH(val));
@@ -1244,6 +1264,9 @@ hc_init:
 	 */
 	timeout = handshake(op_reg_base + XHCI_STS_OFFSET, XHCI_STS_CNR, 0,
 			5000000, 10);
+	if (timeout == -ENODEV)
+		goto iounmap;
+
 	/* Assume a buggy HC and start HC initialization anyway */
 	if (timeout) {
 		val = readl(op_reg_base + XHCI_STS_OFFSET);
@@ -1260,6 +1283,9 @@ hc_init:
 	/* Wait for the HC to halt - poll every 125 usec (one microframe). */
 	timeout = handshake(op_reg_base + XHCI_STS_OFFSET, XHCI_STS_HALT, 1,
 			XHCI_MAX_HALT_USEC, 125);
+	if (timeout == -ENODEV)
+		goto iounmap;
+
 	if (timeout) {
 		val = readl(op_reg_base + XHCI_STS_OFFSET);
 		dev_warn(&pdev->dev,

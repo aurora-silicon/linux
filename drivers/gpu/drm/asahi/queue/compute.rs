@@ -8,7 +8,16 @@
 //! work to the GPU, based on the userspace command buffer.
 
 use super::common;
-use crate::alloc::Allocator;
+use super::preempt_pool::{
+    self,
+    Outcome,
+    Recycler,
+    Scrub, //
+};
+use crate::alloc::{
+    self as gpu_alloc,
+    Allocator, //
+};
 use crate::debug::*;
 use crate::fw::types::*;
 use crate::gpu::GpuManager;
@@ -22,15 +31,212 @@ use crate::{
     inner_ptr,
     inner_weak_ptr, //
 };
-use core::sync::atomic::Ordering;
+use core::ops::Deref;
+use core::sync::atomic::{
+    AtomicBool,
+    Ordering, //
+};
 use kernel::dma_fence::RawDmaFence;
 use kernel::drm::sched::Job;
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::{
+    Arc,
+    Mutex,
+    UniqueArc, //
+};
 use kernel::uapi;
-use kernel::xarray;
+use kernel::{
+    new_mutex,
+    xarray, //
+};
 
 const DEBUG_CLASS: DebugFlags = DebugFlags::Compute;
+
+/// Backing storage held inside a pooled preemption buffer.
+pub(crate) trait PreemptBuffer: Unpin {
+    fn byte_len(&self) -> usize;
+    fn zero(&mut self);
+}
+
+impl PreemptBuffer for GpuArray<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn zero(&mut self) {
+        self.as_mut_slice().fill(0);
+    }
+}
+
+/// A compute preemption buffer, shared between the command that uses it and that command's
+/// completion callback.
+pub(crate) struct PreemptShared<B: PreemptBuffer = GpuArray<u8>> {
+    buf: B,
+    /// Set by the completion callback when the command completed without error.
+    completed: AtomicBool,
+}
+
+impl<B: PreemptBuffer> Scrub for Pin<UniqueArc<PreemptShared<B>>> {
+    fn scrub(&mut self) {
+        let this = &mut **self;
+        this.buf.zero();
+        *this.completed.get_mut() = false;
+    }
+}
+
+/// The retired compute preemption buffers a queue keeps for reuse.
+#[pin_data]
+pub(crate) struct PreemptPool<B: PreemptBuffer = GpuArray<u8>> {
+    #[pin]
+    free: Mutex<Recycler<Pin<UniqueArc<PreemptShared<B>>>, { preempt_pool::DEPTH }>>,
+}
+
+impl<B: PreemptBuffer> PreemptPool<B> {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                free <- new_mutex!(Recycler::new(), "PreemptPool::free"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn get_with(
+        self: &Arc<Self>,
+        size: usize,
+        alloc: impl FnOnce(usize) -> Result<B>,
+    ) -> Result<(PreemptBuf<B>, PreemptDone<B>)> {
+        let reused = self.free.lock().take();
+        let shared: Arc<PreemptShared<B>> = match reused.filter(|b| b.buf.byte_len() == size) {
+            Some(buf) => buf.into(),
+            None => Arc::new(
+                PreemptShared {
+                    buf: alloc(size)?,
+                    completed: AtomicBool::new(false),
+                },
+                GFP_KERNEL,
+            )?,
+        };
+        let done = PreemptDone(shared.clone());
+        Ok((
+            PreemptBuf {
+                shared: Some(shared),
+                pool: self.clone(),
+            },
+            done,
+        ))
+    }
+
+    /// Frees the kept buffers and stops reuse, for queue teardown. Buffers of commands still in
+    /// flight are freed when they retire.
+    pub(crate) fn close(&self) {
+        let kept = self.free.lock().close();
+        drop(kept);
+    }
+}
+
+impl PreemptPool<GpuArray<u8>> {
+    /// Returns an all-zero buffer of `size` bytes from `ualloc`, reusing a retired one when
+    /// possible, and the handle the command's completion callback reports success through.
+    pub(crate) fn get(
+        self: &Arc<Self>,
+        ualloc: &Mutex<gpu_alloc::DefaultAllocator>,
+        size: usize,
+        tag: &[u8; 4],
+    ) -> Result<(PreemptBuf, PreemptDone)> {
+        self.get_with(size, |size| ualloc.lock().array_empty_tagged(size, tag))
+    }
+}
+
+/// Acquires a pooled preemption buffer and returns `(done, buf)` so the caller binds the
+/// completion handle ahead of the buffer and any firmware object holding it.
+fn take_preempt_ordered<B: PreemptBuffer>(
+    pool: &Arc<PreemptPool<B>>,
+    size: usize,
+    alloc: impl FnOnce(usize) -> Result<B>,
+) -> Result<(PreemptDone<B>, PreemptBuf<B>)> {
+    let (buf, done) = pool.get_with(size, alloc)?;
+    Ok((done, buf))
+}
+
+/// Enqueues a command callback and accounts it on the job fence only after `add_cb` succeeds.
+fn enqueue_command(add_cb: impl FnOnce() -> Result, add_command: impl FnOnce()) -> Result {
+    add_cb()?;
+    add_command();
+    Ok(())
+}
+
+/// The preemption buffer of a compute command, kept in its firmware object until the command
+/// is dropped.
+///
+/// That happens once the command retired: after its completion callback ran (and completed the
+/// command on the job fence), from the workqueue that frees retired commands, and not before a
+/// later command of the queue completed or the queue went idle (see `WorkQueue::signal()`). Only
+/// then does the buffer go back to the pool, zeroed in that worker, and only if the command
+/// completed without error.
+pub(crate) struct PreemptBuf<B: PreemptBuffer = GpuArray<u8>> {
+    /// Always `Some` until dropped.
+    shared: Option<Arc<PreemptShared<B>>>,
+    pool: Arc<PreemptPool<B>>,
+}
+
+impl Deref for PreemptBuf<GpuArray<u8>> {
+    type Target = GpuArray<u8>;
+
+    fn deref(&self) -> &GpuArray<u8> {
+        &self.shared.as_ref().expect("PreemptBuf without buffer").buf
+    }
+}
+
+impl core::fmt::Debug for PreemptBuf<GpuArray<u8>> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<B: PreemptBuffer> Drop for PreemptBuf<B> {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        // The completion callback holds the other reference until it has run. A command dropped
+        // before that never completed (it was aborted before reaching the firmware), so its
+        // buffer is freed when the callback is.
+        let Some(buf) = Arc::into_unique_or_drop(shared) else {
+            return;
+        };
+        let outcome = if buf.completed.load(Ordering::Acquire) {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        preempt_pool::give_back(|| self.pool.free.lock(), buf, outcome);
+    }
+}
+
+/// Reports to a [`PreemptBuf`] that its command completed without error.
+pub(crate) struct PreemptDone<B: PreemptBuffer = GpuArray<u8>>(Arc<PreemptShared<B>>);
+
+impl<B: PreemptBuffer> PreemptDone<B> {
+    pub(crate) fn completed(self) {
+        self.0.completed.store(true, Ordering::Release);
+    }
+}
+
+/// Computes the firmware `sampler_max` field (`sampler_count + 1`) for a legacy compute command,
+/// rejecting `u32::MAX` which would overflow `u32`.
+fn compute_sampler_max(sampler_count: u32) -> Result<u32> {
+    sampler_count.checked_add(1).ok_or(EINVAL)
+}
+
+/// Validates a legacy compute command buffer and returns its firmware `sampler_max`.
+fn validate_compute_cmd(cmdbuf: &uapi::drm_asahi_cmd_compute) -> Result<u32> {
+    if cmdbuf.flags != 0 {
+        return Err(EINVAL);
+    }
+
+    compute_sampler_max(cmdbuf.sampler_count)
+}
 
 #[versions(AGX)]
 impl super::QueueInner::ver {
@@ -49,25 +255,20 @@ impl super::QueueInner::ver {
         id: u64,
         flush_stamps: bool,
     ) -> Result {
+        mod_dev_dbg!(self.dev, "[Submission {}] Compute!\n", id);
+
+        let sampler_max = validate_compute_cmd(cmdbuf)?;
+
         let mut alloc = gpu.alloc();
         let kalloc = &mut *alloc;
 
-        mod_dev_dbg!(self.dev, "[Submission {}] Compute!\n", id);
-
-        if cmdbuf.flags != 0 {
-            return Err(EINVAL);
-        }
-
-        let user_timestamps = fw::job::UserTimestamps {
-            start: common::get_timestamp_object(objects, cmdbuf.ts.start)?,
-            end: common::get_timestamp_object(objects, cmdbuf.ts.end)?,
-        };
+        let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
         let slot_client_seq: u8 = (self.id & 0xff) as u8;
 
-        let vm_bind = job.vm_bind.clone();
+        let vm_bind = job.vm_bind.as_ref().clone();
 
         mod_dev_dbg!(
             self.dev,
@@ -88,10 +289,12 @@ impl super::QueueInner::ver {
         let preempt5_off = preempt4_off + 8;
         let preempt_size = preempt5_off + 8;
 
-        let preempt_buf = self
-            .ualloc
-            .lock()
-            .array_empty_tagged(preempt_size, b"CPMT")?;
+        // Bind `preempt_done` ahead of `preempt_buf` and `comp` so an early error before
+        // `comp_job.add_cb()` drops `preempt_buf` while its completion handle is still alive.
+        let (preempt_done, preempt_buf) =
+            take_preempt_ordered(&self.preempt_pool, preempt_size, |size| {
+                self.ualloc.lock().array_empty_tagged(size, b"CPMT")
+            })?;
 
         mod_dev_dbg!(
             self.dev,
@@ -126,7 +329,7 @@ impl super::QueueInner::ver {
                 try_init!(fw::compute::RunCompute::ver {
                     preempt_buf: preempt_buf,
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 
@@ -322,7 +525,7 @@ impl super::QueueInner::ver {
                         unk_mask: 0xffffffff,
                         sampler_array: U64(cmdbuf.sampler_heap),
                         sampler_count: cmdbuf.sampler_count,
-                        sampler_max: cmdbuf.sampler_count + 1,
+                        sampler_max,
                     }),
                     meta <- try_init!(fw::job::raw::JobMeta {
                         unk_0: 0,
@@ -363,26 +566,246 @@ impl super::QueueInner::ver {
 
         core::mem::drop(alloc);
 
-        fence.add_command();
-        comp_job.add_cb(comp, vm_bind.slot(), move |error| {
-            if let Some(err) = error {
-                fence.set_error(err.into())
-            } else {
-                usage_timestamps.with(|raw, _| {
-                    usage.add(
-                        crate::usage::Engine::Compute,
-                        raw.start.load(Ordering::Relaxed),
-                        raw.end.load(Ordering::Relaxed),
-                        timestamp_hz,
-                    );
-                });
-            }
+        let cb_fence = fence.clone();
+        enqueue_command(
+            || {
+                comp_job.add_cb(comp, vm_bind.slot(), move |error| {
+                    if let Some(err) = error {
+                        cb_fence.set_error(err.into())
+                    } else {
+                        preempt_done.completed();
+                        usage_timestamps.with(|raw, _| {
+                            usage.add(
+                                crate::usage::Engine::Compute,
+                                raw.start.load(Ordering::Relaxed),
+                                raw.end.load(Ordering::Relaxed),
+                                timestamp_hz,
+                            );
+                        });
+                    }
 
-            fence.command_complete();
-        })?;
+                    cb_fence.command_complete();
+                })
+            },
+            || fence.add_command(),
+        )?;
 
         comp_job.next_seq();
 
         Ok(())
+    }
+}
+
+#[kunit_tests(asahi_compute_params)]
+mod tests {
+    use super::{
+        compute_sampler_max,
+        enqueue_command,
+        take_preempt_ordered,
+        validate_compute_cmd,
+        PreemptBuffer,
+        PreemptPool, //
+    };
+    use core::sync::atomic::{
+        AtomicUsize,
+        Ordering, //
+    };
+    use kernel::prelude::*;
+    use kernel::sync::Arc;
+    use kernel::uapi;
+
+    struct TestBuf {
+        size: usize,
+        scrubs: usize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl PreemptBuffer for TestBuf {
+        fn byte_len(&self) -> usize {
+            self.size
+        }
+
+        fn zero(&mut self) {
+            self.scrubs += 1;
+        }
+    }
+
+    impl Drop for TestBuf {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn alloc_test_buf(
+        allocs: &AtomicUsize,
+        drops: &Arc<AtomicUsize>,
+        size: usize,
+    ) -> Result<TestBuf> {
+        allocs.fetch_add(1, Ordering::Relaxed);
+        Ok(TestBuf {
+            size,
+            scrubs: 0,
+            drops: drops.clone(),
+        })
+    }
+
+    fn compute(flags: u32, sampler_count: u32) -> uapi::drm_asahi_cmd_compute {
+        uapi::drm_asahi_cmd_compute {
+            flags,
+            sampler_count,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sampler_count_max_is_einval() {
+        assert_eq!(compute_sampler_max(u32::MAX).err(), Some(EINVAL));
+        assert_eq!(
+            validate_compute_cmd(&compute(0, u32::MAX)).err(),
+            Some(EINVAL)
+        );
+    }
+
+    #[test]
+    fn valid_sampler_counts_increment_by_one() {
+        for count in [0, 1, 16, u32::MAX - 1] {
+            assert_eq!(compute_sampler_max(count).ok(), Some(count + 1));
+            assert_eq!(
+                validate_compute_cmd(&compute(0, count)).ok(),
+                Some(count + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn nonzero_flags_are_einval() {
+        for flags in [1, 1 << 16, u32::MAX] {
+            assert_eq!(
+                validate_compute_cmd(&compute(flags, 0)).err(),
+                Some(EINVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn preempt_early_error_drop_keeps_pool_open() -> Result {
+        let pool = PreemptPool::<TestBuf>::new()?;
+        let allocs = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+
+        // Seed the pool with two retired, scrubbed buffers.
+        {
+            let (d1, b1) =
+                take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+            let (d2, b2) =
+                take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+            d1.completed();
+            drop(b1);
+            d2.completed();
+            drop(b2);
+        }
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // Simulate an early submit_compute() error after acquiring the preemption buffer:
+        // with `(done, buf)` binding order, `buf` drops before `done`, so the aborted buffer
+        // is freed without closing the pool or evicting other cached buffers.
+        let abort_submit = || -> Result {
+            let (_preempt_done, _preempt_buf) =
+                take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+            Err(ENOMEM)
+        };
+        assert_eq!(abort_submit(), Err(ENOMEM));
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Pool must still be open: the remaining cached buffer is reused and returned again.
+        let (done, buf) =
+            take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        done.completed();
+        drop(buf);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Reuse the returned buffer one more time to confirm the pool still accepts returns.
+        let (done2, buf2) =
+            take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        done2.completed();
+        drop(buf2);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        pool.close();
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preempt_failed_callback_closes_pool() -> Result {
+        let pool = PreemptPool::<TestBuf>::new()?;
+        let allocs = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0), GFP_KERNEL)?;
+
+        // Seed the pool with two retired buffers.
+        {
+            let (d1, b1) =
+                take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+            let (d2, b2) =
+                take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+            d1.completed();
+            drop(b1);
+            d2.completed();
+            drop(b2);
+        }
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // Simulate a GPU error callback: `done` drops without calling `completed()`, then
+        // `buf` retires and must close the pool and evict kept buffers.
+        let (done, buf) =
+            take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        drop(done);
+        drop(buf);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        // Because the pool is closed, a later completed buffer is freed rather than cached.
+        let (done2, buf2) =
+            take_preempt_ordered(&pool, 64, |sz| alloc_test_buf(&allocs, &drops, sz))?;
+        assert_eq!(allocs.load(Ordering::Relaxed), 3);
+        done2.completed();
+        drop(buf2);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn enqueue_command_accounts_fence_only_after_add_cb_succeeds() {
+        let pending = AtomicUsize::new(0);
+        let err = enqueue_command(
+            || Err(ENOMEM),
+            || {
+                pending.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(err, Err(ENOMEM));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        let seq = AtomicUsize::new(0);
+        let add_cb_step = AtomicUsize::new(0);
+        let add_cmd_step = AtomicUsize::new(0);
+        let res = enqueue_command(
+            || {
+                add_cb_step.store(seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                add_cmd_step.store(seq.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                pending.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(pending.load(Ordering::Relaxed), 1);
+        assert_eq!(add_cb_step.load(Ordering::Relaxed), 1);
+        assert_eq!(add_cmd_step.load(Ordering::Relaxed), 2);
     }
 }

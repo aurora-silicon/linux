@@ -98,7 +98,6 @@ static int cs42l42_sdw_dai_prepare(struct snd_pcm_substream *substream,
 				   struct snd_soc_dai *dai)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(dai->component);
-	int ret;
 
 	dev_dbg(dai->dev, "dai_prepare: sclk=%u rate=%u\n", cs42l42->sclk, cs42l42->sample_rate);
 
@@ -111,11 +110,7 @@ static int cs42l42_sdw_dai_prepare(struct snd_pcm_substream *substream,
 	 * an unsupported SWIRE_CLK and sample_rate combination.
 	 */
 
-	ret = cs42l42_pll_config(dai->component, cs42l42->sclk, cs42l42->sample_rate);
-	if (ret)
-		return ret;
-
-	return cs42l42_dai_prepare(substream, dai);
+	return cs42l42_pll_config(dai->component, cs42l42->sclk, cs42l42->sample_rate);
 }
 
 static int cs42l42_sdw_dai_hw_free(struct snd_pcm_substream *substream,
@@ -317,7 +312,7 @@ static int cs42l42_sdw_read_prop(struct sdw_slave *peripheral)
 	struct sdw_slave_prop *prop = &peripheral->prop;
 	struct sdw_dpn_prop *ports;
 
-	ports = devm_kcalloc(cs42l42->dev, 2, sizeof(*ports), GFP_KERNEL);
+	ports = devm_kzalloc_objs(cs42l42->dev, *ports, 2);
 	if (!ports)
 		return -ENOMEM;
 
@@ -533,7 +528,7 @@ static int cs42l42_sdw_probe(struct sdw_slave *peripheral, const struct sdw_devi
 	struct regmap *regmap;
 	int irq, ret;
 
-	cs42l42 = devm_kzalloc(dev, sizeof(*cs42l42), GFP_KERNEL);
+	cs42l42 = devm_kzalloc_obj(dev, *cs42l42);
 	if (!cs42l42)
 		return -ENOMEM;
 

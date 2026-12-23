@@ -212,6 +212,8 @@ int smu_cmn_update_table_read_arg(struct smu_context *smu,
 
 int smu_cmn_vram_cpy(struct smu_context *smu, void *dst,
 		     const void *src, size_t len);
+int smu_cmn_vram_cpy_to(struct smu_context *smu, void *dst,
+			const void *src, size_t len);
 
 int smu_cmn_write_watermarks_table(struct smu_context *smu);
 
@@ -248,6 +250,8 @@ void smu_cmn_reset_custom_level(struct smu_context *smu);
 int smu_cmn_dpm_pcie_gen_idx(int gen);
 int smu_cmn_dpm_pcie_width_idx(int width);
 int smu_cmn_check_fw_version(struct smu_context *smu);
+
+struct smu_context *smu_get_primary_dev(struct smu_context *smu);
 
 int smu_cmn_get_pptable_from_firmware(struct smu_context *smu, void **table,
 				      uint32_t *size, uint32_t pptable_id);

@@ -5,8 +5,10 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/dma-mapping.h>
 #include <linux/device.h>
 #include <linux/init.h>
@@ -78,13 +80,29 @@
  */
 #define REG_CHAN_BASE_LEGACY(ch)	(0x8000 + (ch) * 0x200)
 #define REG_CHAN_BASE_EVOLVED(ch)	(((ch) & 1 ? 0xc000 : 0x8000) + ((ch) / 2) * 0x200)
-#define REG_CHAN_BASE(ad, ch)		((ad)->evolved_layout ? \
+/*
+ * T8152 (ADT admac-evolution,t8152; the macOS AudioDMAController-T8152
+ * driver): the same per-channel block, 0x4000 apart, TX at 0x40000 and RX
+ * at 0x80000, and a channel has to be put in state 2 (+0x30 bits 3:0)
+ * before it is started. The descriptor and report FIFO ports are the legacy
+ * ones (the RX descriptor port answers at 0x14000 + 4n, not at the ADT's
+ * 0x10040 + 4n).
+ */
+#define REG_CHAN_BASE_T8152(ch)		(((ch) & 1 ? 0x80000 : 0x40000) + ((ch) / 2) * 0x4000)
+#define REG_CHAN_BASE(ad, ch)		((ad)->t8152_layout ? REG_CHAN_BASE_T8152(ch) : \
+					 (ad)->evolved_layout ? \
 					 REG_CHAN_BASE_EVOLVED(ch) : REG_CHAN_BASE_LEGACY(ch))
 
 #define REG_CHAN_CTL(ad, ch)	(REG_CHAN_BASE(ad, ch) + 0x00)
 #define REG_CHAN_CTL_RST_RINGS	BIT(0)
 #define REG_CHAN_CONFIG(ad, ch)	(REG_CHAN_BASE(ad, ch) + 0x04)
+/* macOS writes this for the T8152 base-ns channels before every start */
+#define CHAN_CONFIG_T8152	0x029b0000
 #define REG_CHAN_BURST(ad, ch)	(REG_CHAN_BASE(ad, ch) + 0x30)
+/* T8152: the low nibble of the same register is the channel state */
+#define REG_CHAN_STATE(ad, ch)	REG_CHAN_BURST(ad, ch)
+#define CHAN_STATE_MASK		GENMASK(3, 0)
+#define CHAN_STATE_READY	2
 
 #define REG_DESC_RING(ad, ch)	(REG_CHAN_BASE(ad, ch) + 0x70)
 #define REG_REPORT_RING(ad, ch)	(REG_CHAN_BASE(ad, ch) + 0x74)
@@ -111,6 +129,13 @@
 
 #define REG_DESC_WRITE(ch)	(0x10000 + ((ch) / 2) * 0x4 + ((ch) & 1) * 0x4000)
 #define REG_REPORT_READ(ch)	(0x10100 + ((ch) / 2) * 0x4 + ((ch) & 1) * 0x4000)
+
+/* T8152: the AP's share of each SRAM pool starts above the firmware's. */
+#define T8152_SRAM_BASE		0x1000
+#define T8152_SRAM_BLOCK	1024
+#define SRAM_SIZE_MASK		GENMASK(15, 0)
+#define SRAM_SIZE_MAX		0x10000U
+#define SRAM_BLOCKS_MAX		64
 
 #define REG_TX_INTSTATE(idx)		(0x0030 + (idx) * 4)
 #define REG_RX_INTSTATE(idx)		(0x0040 + (idx) * 4)
@@ -163,6 +188,8 @@ struct admac_chan {
 	struct tasklet_struct tasklet;
 
 	u32 carveout;
+	/* T8152: transfer descriptor id, 1..255 */
+	u8 desc_id;
 
 	spinlock_t lock;
 	struct admac_tx *current_tx;
@@ -195,10 +222,10 @@ struct admac_chan {
 struct admac_sram {
 	u32 size;
 	/*
-	 * SRAM_CARVEOUT has 16-bit fields, so the SRAM cannot be larger than
-	 * 64K and a 32-bit bitfield over 2K blocks covers it.
+	 * SRAM_CARVEOUT has 16-bit base/size fields, so usable SRAM is at most
+	 * 64 KiB; with 1 KiB blocks on T8152 that requires up to 64 bits.
 	 */
-	u32 allocated;
+	DECLARE_BITMAP(allocated, SRAM_BLOCKS_MAX);
 };
 
 struct admac_data {
@@ -214,6 +241,7 @@ struct admac_data {
 	bool evolved_layout;
 	bool split_channels;
 	bool display;
+	bool t8152_layout;
 	bool ctl_programmed;
 	/* Display ADMAC: its control block's two windows and their tunables */
 	void __iomem *control[2];
@@ -247,20 +275,33 @@ struct admac_hw {
 	bool evolved_layout;
 	bool split_channels;
 	bool display;
+	bool t8152_layout;
 };
+
+static unsigned int admac_sram_nblocks(u32 size, u32 first, u32 block)
+{
+	u32 limit = min(size, SRAM_SIZE_MAX);
+
+	if (limit <= first)
+		return 0;
+
+	return min_t(unsigned int, (limit - first) / block, SRAM_BLOCKS_MAX);
+}
 
 static int admac_alloc_sram_carveout(struct admac_data *ad,
 				     enum dma_transfer_direction dir,
 				     u32 *out)
 {
 	struct admac_sram *sram;
-	int i, ret = 0, nblocks;
-	ad->txcache.size = readl_relaxed(ad->base + REG_TX_SRAM_SIZE);
-	ad->rxcache.size = readl_relaxed(ad->base + REG_RX_SRAM_SIZE);
-	/* T8132 reports channel metadata in the upper half of these words. */
-	if (ad->split_channels) {
-		ad->txcache.size &= GENMASK(15, 0);
-		ad->rxcache.size &= GENMASK(15, 0);
+	u32 tx_size, rx_size;
+	u32 first = 0, block = SRAM_BLOCK;
+	unsigned int start = ad->split_channels ? 1 : 0;
+	unsigned int nblocks, i;
+	int ret = 0;
+
+	if (ad->t8152_layout) {
+		first = T8152_SRAM_BASE;
+		block = T8152_SRAM_BLOCK;
 	}
 
 	if (dir == DMA_MEM_TO_DEV)
@@ -270,15 +311,26 @@ static int admac_alloc_sram_carveout(struct admac_data *ad,
 
 	mutex_lock(&ad->cache_alloc_lock);
 
-	nblocks = sram->size / SRAM_BLOCK;
-	for (i = ad->split_channels ? 1 : 0; i < nblocks; i++)
-		if (!(sram->allocated & BIT(i)))
-			break;
+	tx_size = readl_relaxed(ad->base + REG_TX_SRAM_SIZE);
+	rx_size = readl_relaxed(ad->base + REG_RX_SRAM_SIZE);
+	/*
+	 * T8132 reports channel metadata in bits 31:16 and T8152 reports the
+	 * channel count in bits 31:24.
+	 */
+	if (ad->split_channels || ad->t8152_layout) {
+		tx_size &= SRAM_SIZE_MASK;
+		rx_size &= SRAM_SIZE_MASK;
+	}
+	ad->txcache.size = tx_size;
+	ad->rxcache.size = rx_size;
+
+	nblocks = admac_sram_nblocks(sram->size, first, block);
+	i = start < nblocks ? find_next_zero_bit(sram->allocated, nblocks, start) : nblocks;
 
 	if (i < nblocks) {
-		*out = FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, i * SRAM_BLOCK) |
-			FIELD_PREP(CHAN_SRAM_CARVEOUT_SIZE, SRAM_BLOCK);
-		sram->allocated |= BIT(i);
+		*out = FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, first + i * block) |
+			FIELD_PREP(CHAN_SRAM_CARVEOUT_SIZE, block);
+		__set_bit(i, sram->allocated);
 	} else {
 		ret = -EBUSY;
 	}
@@ -294,19 +346,34 @@ static void admac_free_sram_carveout(struct admac_data *ad,
 {
 	struct admac_sram *sram;
 	u32 base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, carveout);
-	int i;
+	u32 first = 0, block = SRAM_BLOCK;
+	unsigned int start = ad->split_channels ? 1 : 0;
+	unsigned int nblocks, i;
+
+	if (ad->t8152_layout) {
+		first = T8152_SRAM_BASE;
+		block = T8152_SRAM_BLOCK;
+	}
 
 	if (dir == DMA_MEM_TO_DEV)
 		sram = &ad->txcache;
 	else
 		sram = &ad->rxcache;
 
-	if (WARN_ON(base >= sram->size))
-		return;
-
 	mutex_lock(&ad->cache_alloc_lock);
-	i = base / SRAM_BLOCK;
-	sram->allocated &= ~BIT(i);
+	nblocks = admac_sram_nblocks(sram->size, first, block);
+	if (base < first || (base - first) % block) {
+		mutex_unlock(&ad->cache_alloc_lock);
+		dev_warn_ratelimited(ad->dev, "invalid SRAM carveout base %#x\n", base);
+		return;
+	}
+	i = (base - first) / block;
+	if (i < start || i >= nblocks) {
+		mutex_unlock(&ad->cache_alloc_lock);
+		dev_warn_ratelimited(ad->dev, "out-of-range SRAM carveout base %#x\n", base);
+		return;
+	}
+	__clear_bit(i, sram->allocated);
 	mutex_unlock(&ad->cache_alloc_lock);
 }
 
@@ -404,11 +471,22 @@ static void admac_write_hw_desc(struct admac_data *ad, int channo,
 {
 	u32 flags = FLAG_DESC_NOTIFY;
 
+	KUNIT_STATIC_STUB_REDIRECT(admac_write_hw_desc, ad, channo, addr, len);
+
 	if (ad->display) {
 		struct admac_chan *adchan = &ad->channels[channo];
 
 		adchan->seq = adchan->seq == 0xff ? 1 : adchan->seq + 1;
 		flags = DISPLAY_FLAG_DESC_REPORT | adchan->seq;
+	} else if (ad->t8152_layout) {
+		/*
+		 * T8152: the low byte of the last word is a descriptor id,
+		 * which macOS counts 1..255 and never leaves at 0.
+		 */
+		struct admac_chan *adchan = &ad->channels[channo];
+
+		adchan->desc_id = adchan->desc_id == 255 ? 1 : adchan->desc_id + 1;
+		flags = FLAG_DESC_NOTIFY | adchan->desc_id;
 	}
 
 	dev_dbg(ad->dev, "ch%d descriptor: addr=0x%pad len=0x%zx flags=0x%x\n",
@@ -423,26 +501,37 @@ static void admac_write_hw_desc(struct admac_data *ad, int channo,
 /*
  * Write one hardware descriptor for a dmaengine cyclic transaction.
  */
-static bool admac_cyclic_write_one_desc(struct admac_data *ad, int channo,
-					struct admac_tx *tx)
+static bool admac_cyclic_write_one_desc_at(struct admac_data *ad, int channo,
+					   struct admac_tx *tx, size_t offset)
 {
 	dma_addr_t addr;
+	size_t len;
 
 	if (tx->error)
 		return false;
 
-	addr = tx->buf_addr + (tx->submitted_pos % tx->buf_len);
+	if (WARN_ON_ONCE(offset >= tx->period_len))
+		offset = 0;
+
+	addr = tx->buf_addr + (tx->submitted_pos % tx->buf_len) + offset;
+	len = tx->period_len - offset;
 
 	/* If happens means we have buggy code */
-	WARN_ON_ONCE(addr + tx->period_len > tx->buf_end);
+	WARN_ON_ONCE(addr + len > tx->buf_end);
 
-	admac_write_hw_desc(ad, channo, addr, tx->period_len);
+	admac_write_hw_desc(ad, channo, addr, len);
 	/* Include a descriptor already consumed while the ring is refilled. */
 	tx->nperiods_outstanding++;
 
 	tx->submitted_pos += tx->period_len;
 	tx->submitted_pos %= 2 * tx->buf_len;
 	return true;
+}
+
+static bool admac_cyclic_write_one_desc(struct admac_data *ad, int channo,
+					struct admac_tx *tx)
+{
+	return admac_cyclic_write_one_desc_at(ad, channo, tx, 0);
 }
 
 /*
@@ -560,6 +649,38 @@ static size_t admac_cyclic_pos_at_period_end(const struct admac_tx *adtx,
 }
 
 /*
+ * A display ADMAC posts a period's report once the display engine has
+ * played that period, a FIFO's worth after the channel fetched the
+ * period's last bytes and loaded the next descriptor. In between, the
+ * residue is the next period's while the reports still count the
+ * fetched one as in progress, so admac_cyclic_pos() reads a whole period
+ * behind: at the period's end the position steps back to the period's
+ * start, and the PCM core takes that for a wrap of the whole buffer and
+ * stops the stream for an underrun (at every period's end; seen on the
+ * J815 with an HDMI TV). A position behind the last one reported is such
+ * a read: the period whose report is pending is done, provided the
+ * period after it was submitted. That is counted in descriptors, not
+ * compared with submitted_pos: with a buffer of a few periods the
+ * descriptors in flight can span more than a buffer, beyond what
+ * admac_cyclic_pos_after() can order. Never behind the last position.
+ */
+static size_t admac_display_pos(const struct admac_tx *adtx,
+				const struct admac_residue_read *r, size_t pos)
+{
+	size_t ahead;
+
+	if (pos == adtx->reported_pos ||
+	    admac_cyclic_pos_after(adtx, adtx->reported_pos, pos))
+		return pos;
+
+	if (admac_read_reports(r) + 2 > adtx->nperiods_outstanding)
+		return adtx->reported_pos;
+	ahead = (pos + adtx->period_len) % (2 * adtx->buf_len);
+	return admac_cyclic_pos_after(adtx, adtx->reported_pos, ahead) ?
+	       ahead : adtx->reported_pos;
+}
+
+/*
  * Read from hardware the residue of a cyclic dmaengine transaction.
  *
  * The read is repeated while it is caught in a period's end (see
@@ -591,6 +712,8 @@ static u32 admac_cyclic_read_residue(struct admac_data *ad, int channo,
 	}
 	if (i == ADMAC_RESIDUE_READS)
 		pos = admac_cyclic_pos_at_period_end(adtx, &r);
+	else if (ad->display)
+		pos = admac_display_pos(adtx, &r, pos);
 	adtx->reported_pos = pos;
 
 	return adtx->buf_len - pos % adtx->buf_len;
@@ -623,8 +746,12 @@ static enum dma_status admac_tx_status(struct dma_chan *chan, dma_cookie_t cooki
 
 	if (adtx && adtx->tx.cookie == cookie) {
 		ret = adtx->error ? DMA_ERROR : DMA_IN_PROGRESS;
-		residue = adtx->error ? adtx->buf_len :
-			admac_cyclic_read_residue(ad, adchan->no, adtx);
+		if (adtx->error)
+			residue = adtx->buf_len;
+		else if (adchan->lost)
+			residue = adtx->buf_len - adtx->reported_pos % adtx->buf_len;
+		else
+			residue = admac_cyclic_read_residue(ad, adchan->no, adtx);
 	} else {
 		ret = DMA_IN_PROGRESS;
 		residue = 0;
@@ -659,7 +786,7 @@ static u32 admac_display_intmask(struct admac_chan *adchan)
 static void admac_start_chan(struct admac_chan *adchan)
 {
 	struct admac_data *ad = adchan->host;
-	u32 startbit = 1 << (adchan->no / 2);
+	u32 startbit = BIT(adchan->no / 2);
 
 	if (ad->display) {
 		admac_display_clear_status(ad, adchan->no);
@@ -670,6 +797,11 @@ static void admac_start_chan(struct admac_chan *adchan)
 			       ad->base + REG_CHAN_INTSTATUS(ad, adchan->no, ad->irq_index));
 		writel_relaxed(STATUS_DESC_DONE | STATUS_ERR,
 			       ad->base + REG_CHAN_INTMASK(ad, adchan->no, ad->irq_index));
+	}
+	if (ad->t8152_layout) {
+		writel_relaxed(CHAN_CONFIG_T8152, ad->base + REG_CHAN_CONFIG(ad, adchan->no));
+		admac_modify(ad, REG_CHAN_STATE(ad, adchan->no), CHAN_STATE_MASK,
+			     CHAN_STATE_READY);
 	}
 
 	switch (admac_chan_direction(adchan->no)) {
@@ -688,7 +820,7 @@ static void admac_start_chan(struct admac_chan *adchan)
 static void admac_stop_chan(struct admac_chan *adchan)
 {
 	struct admac_data *ad = adchan->host;
-	u32 stopbit = 1 << (adchan->no / 2);
+	u32 stopbit = BIT(adchan->no / 2);
 
 	switch (admac_chan_direction(adchan->no)) {
 	case DMA_MEM_TO_DEV:
@@ -768,7 +900,8 @@ static void admac_reset_rings(struct admac_chan *adchan)
 	writel_relaxed(0, ad->base + REG_CHAN_CTL(ad, adchan->no));
 }
 
-static int admac_device_config(struct dma_chan *chan, struct dma_slave_config *config);
+static int admac_program_config(struct admac_chan *adchan,
+				const struct dma_slave_config *config);
 
 /* Registers can't be reached before a client powers the fabric, so this waits for it. */
 static void admac_restore_chan(struct admac_chan *adchan)
@@ -782,8 +915,9 @@ static void admac_restore_chan(struct admac_chan *adchan)
 	if (ad->split_channels || ad->display)
 		writel_relaxed(T8132_CTL_VAL, ad->base + REG_CTL);
 	writel_relaxed(adchan->carveout, ad->base + REG_CHAN_SRAM_CARVEOUT(ad, adchan->no));
+	/* The registers only: realign_bytes was taken when the client configured. */
 	if (adchan->cfg_valid)
-		admac_device_config(&adchan->chan, &adchan->cfg);
+		admac_program_config(adchan, &adchan->cfg);
 }
 
 /*
@@ -792,7 +926,8 @@ static void admac_restore_chan(struct admac_chan *adchan)
  * the channel configured and enabled, its first descriptor, then START,
  * then the rest.
  */
-static void admac_display_start_current_tx(struct admac_chan *adchan)
+static void admac_display_start_current_tx(struct admac_chan *adchan,
+					   size_t first_offset)
 {
 	struct admac_data *ad = adchan->host;
 	int ch = adchan->no, i;
@@ -808,7 +943,7 @@ static void admac_display_start_current_tx(struct admac_chan *adchan)
 		       ad->base + REG_CHAN_ENABLE(ad, ch));
 	writel_relaxed(T8132_CHAN_BURST_VAL, ad->base + REG_CHAN_BURST(ad, ch));
 
-	if (!admac_cyclic_write_one_desc(ad, ch, adchan->current_tx))
+	if (!admac_cyclic_write_one_desc_at(ad, ch, adchan->current_tx, first_offset))
 		return;
 	writel_relaxed(0, ad->base + REG_CHAN_UNK_A4(ad, ch));
 	admac_start_chan(adchan);
@@ -816,14 +951,15 @@ static void admac_display_start_current_tx(struct admac_chan *adchan)
 		admac_stop_chan(adchan);
 }
 
-static void admac_start_current_tx(struct admac_chan *adchan)
+static void admac_start_current_tx(struct admac_chan *adchan,
+				   size_t first_offset)
 {
 	struct admac_data *ad = adchan->host;
 	int ch = adchan->no;
 
 	admac_restore_chan(adchan);
 	if (ad->display) {
-		admac_display_start_current_tx(adchan);
+		admac_display_start_current_tx(adchan, first_offset);
 		return;
 	}
 	admac_reset_rings(adchan);
@@ -836,7 +972,7 @@ static void admac_start_current_tx(struct admac_chan *adchan)
 			       ad->base + REG_CHAN_ENABLE(ad, ch));
 	}
 
-	if (!admac_cyclic_write_one_desc(ad, ch, adchan->current_tx))
+	if (!admac_cyclic_write_one_desc_at(ad, ch, adchan->current_tx, first_offset))
 		return;
 	admac_start_chan(adchan);
 	if (!admac_cyclic_write_desc(ad, ch, adchan->current_tx))
@@ -857,7 +993,7 @@ static void admac_issue_pending(struct dma_chan *chan)
 
 		adchan->current_tx = tx;
 		adchan->nperiod_acks = 0;
-		admac_start_current_tx(adchan);
+		admac_start_current_tx(adchan, 0);
 	}
 	spin_unlock_irqrestore(&adchan->lock, flags);
 }
@@ -865,8 +1001,13 @@ static void admac_issue_pending(struct dma_chan *chan)
 static int admac_pause(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	unsigned long flags;
 
+	spin_lock_irqsave(&adchan->lock, flags);
 	admac_stop_chan(adchan);
+	if (adchan->current_tx && !adchan->current_tx->error && !adchan->lost)
+		admac_cyclic_read_residue(adchan->host, adchan->no, adchan->current_tx);
+	spin_unlock_irqrestore(&adchan->lock, flags);
 
 	return 0;
 }
@@ -949,12 +1090,28 @@ static int admac_resume(struct dma_chan *chan)
 		ret = -EIO;
 	} else if (adchan->lost && adchan->current_tx) {
 		struct admac_tx *tx = adchan->current_tx;
+		size_t span = 2 * tx->buf_len;
+		size_t offset = tx->reported_pos % tx->period_len;
+		size_t period_start = tx->reported_pos - offset;
 
-		/* The rings went with the registers: start again from the last period reclaimed. */
-		tx->submitted_pos = tx->reclaimed_pos;
+		if (offset && admac_resume_realigns(adchan))
+			offset = roundup(offset, adchan->realign_bytes);
+		if (offset >= tx->period_len) {
+			period_start = (period_start + tx->period_len) % span;
+			offset = 0;
+		}
+
+		/*
+		 * The rings went with the registers: resume from the last
+		 * reported position with a tail descriptor for the rest of the
+		 * current period so ALSA's hw_ptr never steps backward.
+		 */
+		tx->reclaimed_pos = period_start;
+		tx->submitted_pos = period_start;
+		tx->reported_pos = (period_start + offset) % span;
 		tx->nperiods_outstanding = 0;
 		adchan->nperiod_acks = 0;
-		admac_start_current_tx(adchan);
+		admac_start_current_tx(adchan, offset);
 	} else if (admac_resume_realigns(adchan)) {
 		admac_cyclic_realign(adchan);
 	} else {
@@ -1411,10 +1568,10 @@ out:
 	return 0;
 }
 
-static int admac_device_config(struct dma_chan *chan,
-			       struct dma_slave_config *config)
+/* Program a channel's registers from @config, a client's or the saved copy. */
+static int admac_program_config(struct admac_chan *adchan,
+				const struct dma_slave_config *config)
 {
-	struct admac_chan *adchan = to_admac_chan(chan);
 	struct admac_data *ad = adchan->host;
 	bool is_tx = admac_chan_direction(adchan->no) == DMA_MEM_TO_DEV;
 	int wordsize = 0;
@@ -1445,7 +1602,8 @@ static int admac_device_config(struct dma_chan *chan,
 	 * of words position in a frame. That's where the importance of this control
 	 * comes from.
 	 */
-	switch (is_tx ? config->dst_port_window_size : config->src_port_window_size) {
+	switch (ad->t8152_layout ? 0 :
+		is_tx ? config->dst_port_window_size : config->src_port_window_size) {
 	case 0 ... 1:
 		break;
 	case 2:
@@ -1465,8 +1623,6 @@ static int admac_device_config(struct dma_chan *chan,
 
 	writel_relaxed(bus_width, ad->base + REG_BUS_WIDTH(ad, adchan->no));
 
-	adchan->realign_bytes = admac_config_realign_bytes(config);
-
 	/*
 	 * By FIFOCTL_LIMIT we seem to set the maximal number of bytes allowed to be
 	 * held in controller's per-channel FIFO. Transfers seem to be triggered
@@ -1485,7 +1641,28 @@ static int admac_device_config(struct dma_chan *chan,
 			       ad->base + REG_CHAN_FIFOCTL(ad, adchan->no));
 	}
 
+	return 0;
+}
+
+static int admac_device_config(struct dma_chan *chan,
+			       struct dma_slave_config *config)
+{
+	struct admac_chan *adchan = to_admac_chan(chan);
+	int ret;
+
+	ret = admac_program_config(adchan, config);
+	if (ret)
+		return ret;
+
+	/*
+	 * The peripheral config is the client's memory and only valid during
+	 * this call: take the frame size from it now and keep no pointer to it
+	 * in the copy a restore programs the channel from.
+	 */
+	adchan->realign_bytes = admac_config_realign_bytes(config);
 	adchan->cfg = *config;
+	adchan->cfg.peripheral_config = NULL;
+	adchan->cfg.peripheral_size = 0;
 	adchan->cfg_valid = true;
 
 	return 0;
@@ -1518,18 +1695,16 @@ static int admac_runtime_resume(struct device *dev)
 }
 
 /*
- * A firmware-driven sleep, refused or not, takes the registers of a channel a
- * client still holds (genpd gates the domain at noirq), and its client won't
- * configure it again: only a new hw_params does that.
+ * A firmware-driven sleep or a genpd power-down (such as ps_sio_adma at
+ * suspend_noirq, freeze_noirq, or poweroff_noirq) takes the registers of a
+ * channel a client still holds, and its client won't configure it again: only
+ * a new hw_params does that. Controllers without a pm_domain (such as
+ * aop_admac) keep their registers across s2idle and warm thaw/restore.
  */
-static int __maybe_unused admac_resume_early(struct device *dev)
+static void admac_mark_lost(struct admac_data *ad)
 {
-	struct admac_data *ad = dev_get_drvdata(dev);
 	unsigned long flags;
 	int i;
-
-	if (!pm_suspend_via_firmware())
-		return 0;
 
 	mutex_lock(&ad->cache_alloc_lock);
 	ad->ctl_programmed = false;
@@ -1540,15 +1715,49 @@ static int __maybe_unused admac_resume_early(struct device *dev)
 		ad->channels[i].lost = true;
 		spin_unlock_irqrestore(&ad->channels[i].lock, flags);
 	}
+}
 
+static int admac_resume_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (!dev->pm_domain && !pm_suspend_via_firmware())
+		return 0;
+
+	admac_mark_lost(ad);
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+static int admac_restore_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (dev->pm_domain || pm_hibernate_restored_cold())
+		admac_mark_lost(ad);
+	return 0;
+}
+#endif
+
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(NULL, admac_resume_early)
+	.resume_early = pm_sleep_ptr(admac_resume_early),
+	.thaw_early = pm_sleep_ptr(admac_resume_early),
+#ifdef CONFIG_HIBERNATION
+	.restore_early = admac_restore_early,
+#else
+	.restore_early = pm_sleep_ptr(admac_resume_early),
+#endif
 	RUNTIME_PM_OPS(admac_runtime_suspend, admac_runtime_resume, NULL)
 };
+
+static void admac_kill_tasklets(struct admac_data *ad)
+{
+	int i;
+
+	for (i = 0; i < ad->nchannels; i++)
+		tasklet_kill(&ad->channels[i].tasklet);
+}
 
 static int admac_probe(struct platform_device *pdev)
 {
@@ -1556,11 +1765,11 @@ static int admac_probe(struct platform_device *pdev)
 	struct admac_data *ad;
 	struct dma_device *dma;
 	const struct admac_hw *hw;
-	int nchannels;
+	u32 nchannels;
 	int err, irq, i;
 
 	err = of_property_read_u32(np, "dma-channels", &nchannels);
-	if (err || nchannels > NCHANNELS_MAX) {
+	if (err || !nchannels || nchannels > NCHANNELS_MAX) {
 		dev_err(&pdev->dev, "missing or invalid dma-channels property\n");
 		return -EINVAL;
 	}
@@ -1588,6 +1797,7 @@ static int admac_probe(struct platform_device *pdev)
 	ad->evolved_layout = hw->evolved_layout;
 	ad->split_channels = hw->split_channels;
 	ad->display = hw->display;
+	ad->t8152_layout = hw->t8152_layout;
 	mutex_init(&ad->cache_alloc_lock);
 
 	if (ad->display) {
@@ -1648,7 +1858,7 @@ static int admac_probe(struct platform_device *pdev)
 			BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
 
 	INIT_LIST_HEAD(&dma->channels);
-	for (i = 0; i < nchannels; i++) {
+	for (i = 0; i < ad->nchannels; i++) {
 		struct admac_chan *adchan = &ad->channels[i];
 
 		adchan->host = ad;
@@ -1696,6 +1906,7 @@ static int admac_probe(struct platform_device *pdev)
 	}
 
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
+	device_enable_async_suspend(ad->dev);
 	pm_runtime_put_autosuspend(ad->dev);
 
 	return 0;
@@ -1706,6 +1917,7 @@ disable_pm:
 put_pm:
 	pm_runtime_put_noidle(ad->dev);
 	free_irq(ad->irq, ad);
+	admac_kill_tasklets(ad);
 free_reset:
 	reset_control_rearm(ad->rstc);
 	return err;
@@ -1720,6 +1932,7 @@ static void admac_remove(struct platform_device *pdev)
 	pm_runtime_disable(ad->dev);
 	pm_runtime_dont_use_autosuspend(ad->dev);
 	free_irq(ad->irq, ad);
+	admac_kill_tasklets(ad);
 	reset_control_rearm(ad->rstc);
 }
 
@@ -1751,8 +1964,20 @@ static const struct admac_hw admac_t6050_display_hw = {
 	.display = true,
 };
 
+static const struct admac_hw admac_t8152_hw = {
+	.t8152_layout = true,
+};
+
+/* The T8152 display ADMACs: T8152's 0x40000 channel layout with the display profile */
+static const struct admac_hw admac_t8152_display_hw = {
+	.t8152_layout = true,
+	.display = true,
+};
+
 static const struct of_device_id admac_of_match[] = {
+	{ .compatible = "apple,t8152-display-admac", .data = &admac_t8152_display_hw },
 	{ .compatible = "apple,t6050-display-admac", .data = &admac_t6050_display_hw },
+	{ .compatible = "apple,t8152-admac", .data = &admac_t8152_hw },
 	{ .compatible = "apple,t8140-admac", .data = &admac_t8140_hw },
 	{ .compatible = "apple,t8132-admac", .data = &admac_t8132_hw },
 	{ .compatible = "apple,t8122-admac", .data = &admac_t8122_hw },

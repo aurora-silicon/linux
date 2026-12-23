@@ -128,10 +128,12 @@ impl Host for Service<'_> {
         self.render.control_backpressured()
     }
     fn publish_release(&mut self, page_va: u64, id: [u8; 4]) -> Result<u32> {
-        Rings::publish_control(
+        let next = Rings::publish_control(
             self.init,
             &ControlRecord::SchedulerStateRelease(self.init.scheduler_release(page_va, id)),
-        )
+        )?;
+        crate::g17::channel::published_release();
+        Ok(next)
     }
     fn notify(&mut self) -> Result {
         self.primary.notify(MSG_CONTROL_NOTIFY)
@@ -140,12 +142,15 @@ impl Host for Service<'_> {
         let linked = context.retain_linked_work(self.objects);
         let (_, _, slots) = self.render.exit_scope(context);
         crate::g17::trace::teardown(5, u64::from(context.id()), slots, u64::from(linked));
-        self.render
+        let kept = self
+            .render
             .detach_context(context, self.buffers, self.reclaim)?;
         // The firmware consumed this context's scheduler release after its kill (if any)
         // was acknowledged and its pairs went idle: it no longer names these pairs, so
-        // their kill hold ends here rather than at the next processor stop.
-        self.admission.release_killed_slots(slots);
+        // their kill hold ends here rather than at the next processor stop. Pairs kept out
+        // of service keep theirs until then.
+        self.admission.release_killed_slots(slots & !kept);
+        self.admission.hold_kept_slots(kept);
         // detach_context preflights this slot together with every graph slot.
         // Retain it before Pending removes its reference under the device lock.
         self.reclaim.context(context)

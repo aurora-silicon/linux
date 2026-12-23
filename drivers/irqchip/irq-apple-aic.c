@@ -45,9 +45,11 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
 #include <linux/cpuhotplug.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irqchip.h>
 #include <linux/irqchip/arm-vgic-info.h>
@@ -55,6 +57,7 @@
 #include <linux/jump_label.h>
 #include <linux/limits.h>
 #include <linux/of_address.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
@@ -75,6 +78,8 @@
 #define AIC_INFO_NR_IRQ		GENMASK(15, 0)
 
 #define AIC_CONFIG		0x0010
+#define AIC_GLOBAL_CFG_WORDS	12
+#define AIC_MAX_SLEEP_CPUS	32U
 
 #define AIC_WHOAMI		0x2000
 #define AIC_EVENT		0x2004
@@ -100,6 +105,7 @@
 
 #define AIC_TARGET_CPU		0x3000
 
+#define AIC_CPU_BLOCK(cpu)	(0x5000 + ((cpu) << 7))
 #define AIC_CPU_IPI_SET(cpu)	(0x5008 + ((cpu) << 7))
 #define AIC_CPU_IPI_CLR(cpu)	(0x500c + ((cpu) << 7))
 #define AIC_CPU_IPI_MASK_SET(cpu) (0x5024 + ((cpu) << 7))
@@ -210,8 +216,8 @@
  * System interrupt configuration. AICv2 and later have no per-IRQ CPU target:
  * the controller delivers each IRQ to one of the CPUs that accept IRQs, and
  * this per-CPU field says whether a CPU does. A CPU whose field reads
- * SIQ_CFG_ROUTE_NONE never receives an AIC IRQ. Only used on SoCs where this
- * has been verified on hardware (aic_info.siq_cfg_routing).
+ * SIQ_CFG_ROUTE_NONE never receives an AIC IRQ. Read only at EL2, since a
+ * hypervisor or secure monitor may trap it.
  */
 #define SYS_IMP_APL_SIQ_CFG_EL1		sys_reg(3, 4, 15, 10, 4)
 #define SIQ_CFG_ROUTE			GENMASK(1, 0)
@@ -275,19 +281,10 @@ struct aic_info {
 	bool fast_ipi;
 	bool local_fast_ipi;
 	bool vm_timer_fiq_readonly;
-	/*
-	 * SIQ_CFG routing verified on hardware: at EL2, AICv2+ IRQs report the
-	 * CPUs that accept them as their effective affinity. The set grows as
-	 * CPUs start and IRQs keep the set they were given, which is enough
-	 * while only one CPU accepts IRQs. A SoC listed here with more than one
-	 * accepting CPU would also need those masks refreshed when such a CPU
-	 * comes online.
-	 */
-	bool siq_cfg_routing;
 	/* A firmware-driven suspend powers the controller down: aic_syscore_ops keep it. */
 	bool fw_suspend;
-	/* If set, fw_suspend holds on these boards only */
-	const char *const *fw_suspend_boards;
+	/* If set, fw_suspend holds only where this says the sleep is described */
+	bool (*fw_suspend_described)(void);
 };
 
 static const struct aic_info aic1_info __initconst = {
@@ -323,6 +320,30 @@ static const struct aic_info aic2_info __initconst = {
 
 	.fast_ipi	= true,
 	.local_fast_ipi = true,
+	/* The configuration goes with the SoC's power in a firmware-driven suspend. */
+	.fw_suspend	= true,
+	.fw_suspend_described = apple_t6000_sleep_described,
+};
+
+static const struct aic_info aic2_t8112_info __initconst = {
+	.version	= 2,
+
+	.irq_cfg	= AIC2_IRQ_CFG,
+
+	.fast_ipi	= true,
+	.local_fast_ipi = true,
+	.fw_suspend	= true,
+};
+
+/* T6020 (M2 Pro): as T8112's, its configuration lost with the SoC's power in a deep sleep */
+static const struct aic_info aic2_t6020_info __initconst = {
+	.version	= 2,
+
+	.irq_cfg	= AIC2_IRQ_CFG,
+
+	.fast_ipi	= true,
+	.local_fast_ipi = true,
+	.fw_suspend	= true,
 };
 
 static const struct aic_info aic3_info __initconst = {
@@ -336,12 +357,9 @@ static const struct aic_info aic3_info __initconst = {
 
 /*
  * The M5 Pro's sleep: the last steps mask every interrupt and acknowledge events by hand. The
- * save and restore are set up on the boards with a T6050 sleep, the J714s and the J716c;
+ * save and restore are set up on the boards whose device tree describes a T6050 sleep;
  * another T6050 board is as one without them.
  */
-static const char *const aic3_t6050_sleep_boards[] __initconst = {
-	"apple,j714s", "apple,j716c", NULL
-};
 
 static const struct aic_info aic3_t6050_info __initconst = {
 	.version = 3,
@@ -349,7 +367,7 @@ static const struct aic_info aic3_t6050_info __initconst = {
 	.fast_ipi = true,
 	.local_fast_ipi = true,
 	.fw_suspend = true,
-	.fw_suspend_boards = aic3_t6050_sleep_boards,
+	.fw_suspend_described = apple_t6050_sleep_described,
 };
 
 static const struct aic_info aic3_t8140_info __initconst = {
@@ -357,7 +375,31 @@ static const struct aic_info aic3_t8140_info __initconst = {
 	.irq_cfg = AIC3_IRQ_CFG,
 	.fast_ipi = true,
 	.local_fast_ipi = true,
-	.siq_cfg_routing = true,
+	.fw_suspend = true,
+};
+
+/*
+ * T6041 (M4 Max): the AICv3 of T8122, with the state its sleep driver's firmware
+ * suspend loses saved and restored around it.
+ */
+static const struct aic_info aic3_t6041_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.fw_suspend = true,
+};
+
+/*
+ * The M3 family's AICv3: T6030 (M3 Pro), and the same aic,3 in the ADTs of T8122 (M3) and
+ * T6031/T6034 (M3 Max). Its configuration is kept across a firmware-driven suspend or a
+ * hibernation by reading it back before and writing it again after.
+ */
+static const struct aic_info aic3_t6030_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
 	.fw_suspend = true,
 };
 
@@ -366,6 +408,7 @@ static const struct aic_info aic3_t8132_info __initconst = {
 	.irq_cfg = AIC3_IRQ_CFG,
 	.fast_ipi = true,
 	.local_fast_ipi = true,
+	.vm_timer_fiq_readonly = true,
 	.fw_suspend = true,
 };
 
@@ -376,6 +419,16 @@ static const struct aic_info aic3_t8142_info __initconst = {
 	.local_fast_ipi = true,
 	.vm_timer_fiq_readonly = true,
 	/* AIC3 as on T8132: its configuration is lost with the SoC's power in a deep sleep. */
+	.fw_suspend = true,
+};
+
+static const struct aic_info aic3_t8152_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.vm_timer_fiq_readonly = true,
+	/* AIC3 as on T8142: its configuration is lost with the SoC's power in a deep sleep. */
 	.fw_suspend = true,
 };
 
@@ -394,6 +447,14 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic3_t8142_info,
 	},
 	{
+		.compatible = "apple,t8152-aic3",
+		.data = &aic3_t8152_info,
+	},
+	{
+		.compatible = "apple,t6041-aic3",
+		.data = &aic3_t6041_info,
+	},
+	{
 		.compatible = "apple,t8103-aic",
 		.data = &aic1_local_fipi_info,
 	},
@@ -406,12 +467,34 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic1_info,
 	},
 	{
+		.compatible = "apple,t8112-aic",
+		.data = &aic2_t8112_info,
+	},
+	{
+		.compatible = "apple,t6020-aic",
+		.data = &aic2_t6020_info,
+	},
+	{
 		.compatible = "apple,aic2",
 		.data = &aic2_info,
 	},
 	{
-		.compatible = "apple,t8122-aic3",
+		.compatible = "apple,t6030-aic3",
+		.data = &aic3_t6030_info,
+	},
+	{
+		/* T8152 (M6): the plain AICv3, without the fw_suspend save and restore. */
+		.compatible = "apple,t8152-aic3",
 		.data = &aic3_info,
+	},
+	{
+		/* T6034's AIC is the T6031's. */
+		.compatible = "apple,t6031-aic3",
+		.data = &aic3_t6030_info,
+	},
+	{
+		.compatible = "apple,t8122-aic3",
+		.data = &aic3_t6030_info,
 	},
 	{}
 };
@@ -430,6 +513,12 @@ struct aic_irq_chip {
 	int max_die;
 
 	u32 *sleep_masks;
+	/* AIC1: each line's target CPUs, which a firmware sleep's power cycle may take */
+	u32 *sleep_targets;
+	/* AIC1: the global registers the boot loader set (0x10..0x3c), lost the same way */
+	u32 sleep_globals[AIC_GLOBAL_CFG_WORDS];
+	/* AIC1: each CPU block's first word, the CPU number WHOAMI reports there */
+	u32 sleep_cpu_ids[AIC_MAX_SLEEP_CPUS];
 
 	struct aic_info info;
 };
@@ -438,7 +527,10 @@ static DEFINE_PER_CPU(uint32_t, aic_fiq_unmasked);
 
 static struct aic_irq_chip *aic_irqc;
 
-/* CPUs that accept hardware IRQs, read from SIQ_CFG where siq_cfg_routing is set */
+/* AIC1: each CPU's number as AIC knows it (WHOAMI), for line targets; the logical id until read */
+static DEFINE_PER_CPU(u32, aic_cpu_hwid);
+
+/* CPUs that accept hardware IRQs, read from SIQ_CFG on AICv2+ at EL2 */
 static struct cpumask aic_irq_cpus;
 
 static void aic_handle_ipi(struct pt_regs *regs);
@@ -453,6 +545,38 @@ static void aic_ic_write(struct aic_irq_chip *ic, u32 reg, u32 val)
 	writel_relaxed(val, ic->base + reg);
 }
 
+static void aic_v1_save_globals(struct aic_irq_chip *ic, u32 *globals, u32 *cpu_ids)
+{
+	u32 i;
+
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		globals[i] = aic_ic_read(ic, AIC_CONFIG + i * 4);
+	for (i = 0; i < min(num_possible_cpus(), AIC_MAX_SLEEP_CPUS); i++)
+		cpu_ids[i] = aic_ic_read(ic, AIC_CPU_BLOCK(i));
+}
+
+static void aic_v1_restore_globals(struct aic_irq_chip *ic,
+				   const u32 *globals, const u32 *cpu_ids)
+{
+	u32 i;
+
+	/* Delivery as a whole first: with the configuration gone, no line reaches a CPU. */
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++) {
+		u32 reg = AIC_CONFIG + i * 4;
+
+		if (aic_ic_read(ic, reg) != globals[i])
+			aic_ic_write(ic, reg, globals[i]);
+	}
+
+	/* The CPU numbers, before any CPU comes back up and reads its own */
+	for (i = 0; i < min(num_possible_cpus(), AIC_MAX_SLEEP_CPUS); i++) {
+		u32 reg = AIC_CPU_BLOCK(i);
+
+		if (aic_ic_read(ic, reg) != cpu_ids[i])
+			aic_ic_write(ic, reg, cpu_ids[i]);
+	}
+}
+
 /*
  * A sleep that a firmware engine finishes waits for the CPUs to stop, and a raised
  * line ends WFI even with interrupts off. Every line is masked for that last step.
@@ -460,8 +584,9 @@ static void aic_ic_write(struct aic_irq_chip *ic, u32 reg, u32 val)
 void aic_sleep_mask_all(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, reg, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, reg, i;
 	u32 *saved = ic->sleep_masks;
+	u32 *targets = ic->sleep_targets;
 	int die;
 
 	for (die = 0; die < ic->nr_die; die++, off += ic->info.die_stride) {
@@ -470,17 +595,32 @@ void aic_sleep_mask_all(void)
 			*saved++ = aic_ic_read(ic, reg);
 			aic_ic_write(ic, reg, U32_MAX);
 		}
+		for (i = 0; targets && i < ic->nr_irq; i++)
+			*targets++ = aic_ic_read(ic, ic->info.target_cpu + off + i * 4);
 	}
+	if (ic->sleep_targets)
+		aic_v1_save_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
 }
 
 void aic_sleep_restore(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, i;
 	u32 *saved = ic->sleep_masks;
+	u32 *targets = ic->sleep_targets;
 	int die;
 
+	if (targets)
+		aic_v1_restore_globals(ic, ic->sleep_globals, ic->sleep_cpu_ids);
+
 	for (die = 0; die < ic->nr_die; die++, off += ic->info.die_stride) {
+		/* Targets first: an unmasked line with none goes nowhere. */
+		for (i = 0; targets && i < ic->nr_irq; i++, targets++) {
+			u32 reg = ic->info.target_cpu + off + i * 4;
+
+			if (aic_ic_read(ic, reg) != *targets)
+				aic_ic_write(ic, reg, *targets);
+		}
 		for (i = 0; i < words; i++, saved++) {
 			aic_ic_write(ic, ic->info.mask_set + off + i * 4, *saved);
 			aic_ic_write(ic, ic->info.mask_clr + off + i * 4, ~*saved);
@@ -574,12 +714,14 @@ static void __exception_irq_entry aic_handle_irq(struct pt_regs *regs)
 	}
 }
 
-static int aic_irq_set_affinity(struct irq_data *d,
-				const struct cpumask *mask_val, bool force)
+static int __aic_irq_set_affinity(struct irq_data *d,
+				  const struct cpumask *mask_val, bool force,
+				  const u32 *cpu_hwids, unsigned int nr_hwids)
 {
 	irq_hw_number_t hwirq = irqd_to_hwirq(d);
 	struct aic_irq_chip *ic = irq_data_get_irq_chip_data(d);
-	int cpu;
+	unsigned int cpu;
+	u32 hwid;
 
 	BUG_ON(!ic->info.target_cpu);
 
@@ -588,10 +730,28 @@ static int aic_irq_set_affinity(struct irq_data *d,
 	else
 		cpu = cpumask_any_and(mask_val, cpu_online_mask);
 
-	aic_ic_write(ic, ic->info.target_cpu + AIC_HWIRQ_IRQ(hwirq) * 4, BIT(cpu));
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	if (cpu_hwids) {
+		if (cpu >= nr_hwids)
+			return -EINVAL;
+		hwid = cpu_hwids[cpu];
+	} else {
+		hwid = per_cpu(aic_cpu_hwid, cpu);
+	}
+
+	aic_ic_write(ic, ic->info.target_cpu + AIC_HWIRQ_IRQ(hwirq) * 4,
+		     BIT(hwid));
 	irq_data_update_effective_affinity(d, cpumask_of(cpu));
 
 	return IRQ_SET_MASK_OK;
+}
+
+static int aic_irq_set_affinity(struct irq_data *d,
+				const struct cpumask *mask_val, bool force)
+{
+	return __aic_irq_set_affinity(d, mask_val, force, NULL, 0);
 }
 
 static int aic_irq_set_type(struct irq_data *d, unsigned int type)
@@ -604,11 +764,10 @@ static int aic_irq_set_type(struct irq_data *d, unsigned int type)
 }
 
 /*
- * The only system sleep state on these SoCs is suspend-to-idle, in which the
- * AIC stays powered and keeps delivering every unmasked interrupt to the CPUs
- * idling in WFI. There is no separate wake logic to configure, so any IRQ may
- * be a wakeup source: let enable_irq_wake() succeed and leave it to the IRQ
- * core to keep wake-armed interrupts enabled across suspend_device_irqs().
+ * During suspend-to-idle the AIC stays powered and any unmasked IRQ can
+ * wake a CPU from WFI. There is no separate wake configuration. Keep
+ * wake-armed IRQs enabled and ask the IRQ core to mask non-wake IRQs in
+ * hardware, since a lazy disable would still allow the first interrupt.
  */
 static struct irq_chip aic_chip = {
 	.name = "AIC",
@@ -617,7 +776,7 @@ static struct irq_chip aic_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 static struct irq_chip aic2_chip = {
@@ -626,7 +785,7 @@ static struct irq_chip aic2_chip = {
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -644,7 +803,7 @@ static int aic2_routed_irq_set_affinity(struct irq_data *d,
 	return IRQ_SET_MASK_OK;
 }
 
-/* AIC2 on SoCs whose SIQ_CFG routing is read (aic_info.siq_cfg_routing, at EL2) */
+/* AICv2+ at EL2, where SIQ_CFG is read */
 static struct irq_chip aic2_routed_chip = {
 	.name = "AIC2",
 	.irq_mask = aic_irq_mask,
@@ -652,7 +811,7 @@ static struct irq_chip aic2_routed_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic2_routed_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -665,8 +824,9 @@ static unsigned long aic_fiq_get_idx(struct irq_data *d)
 }
 
 /*
- * T8142 traps writes to VM_TMR_FIQ_ENA_EL2. Mask the guest timers through
- * their architectural EL02 controls instead, leaving the older SoCs alone.
+ * T8132 and T8142 trap writes to VM_TMR_FIQ_ENA_EL2 outside a CTXR execute
+ * window. Mask the guest timers through their architectural EL02 controls
+ * instead, leaving the older SoCs alone.
  */
 static void aic_vm_timer_mask(u64 timers, bool mask)
 {
@@ -829,8 +989,7 @@ static int aic_irq_domain_map(struct irq_domain *id, unsigned int irq,
 	struct irq_chip *chip = &aic_chip;
 
 	if (ic->info.version == 2 || ic->info.version == 3)
-		chip = ic->info.siq_cfg_routing && is_kernel_in_hyp_mode() ?
-		       &aic2_routed_chip : &aic2_chip;
+		chip = is_kernel_in_hyp_mode() ? &aic2_routed_chip : &aic2_chip;
 
 	if (type == AIC_EVENT_TYPE_IRQ) {
 		irq_domain_set_info(id, irq, hw, chip, id->host_data,
@@ -845,7 +1004,9 @@ static int aic_irq_domain_map(struct irq_domain *id, unsigned int irq,
 	return 0;
 }
 
-static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_info *info)
+static int __aic_irq_get_fwspec_info(const struct aic_irq_chip *ic,
+				     struct irq_fwspec *fwspec,
+				     struct irq_fwspec_info *info)
 {
 	const struct cpumask *mask;
 	u32 intid;
@@ -853,16 +1014,28 @@ static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_
 	info->flags = 0;
 	info->affinity = NULL;
 
+	if (fwspec->param_count < 3 || fwspec->param_count > 4)
+		return -EINVAL;
+
 	if (fwspec->param[0] != AIC_FIQ)
 		return 0;
 
-	if (fwspec->param_count == 3)
+	if (fwspec->param_count == 3) {
 		intid = fwspec->param[1];
-	else
+	} else {
+		if (fwspec->param[1] != 0)
+			return -EINVAL;
 		intid = fwspec->param[2];
+	}
 
-	if (aic_irqc->fiq_aff[intid])
-		mask = &aic_irqc->fiq_aff[intid]->aff;
+	if (intid >= AIC_NR_FIQ)
+		return -EINVAL;
+
+	if (!ic)
+		return -ENODEV;
+
+	if (ic->fiq_aff[intid])
+		mask = &ic->fiq_aff[intid]->aff;
 	else
 		mask = cpu_possible_mask;
 
@@ -870,6 +1043,11 @@ static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_
 	info->flags = IRQ_FWSPEC_INFO_AFFINITY_VALID;
 
 	return 0;
+}
+
+static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_info *info)
+{
+	return __aic_irq_get_fwspec_info(aic_irqc, fwspec, info);
 }
 
 static int aic_irq_domain_translate(struct irq_domain *id,
@@ -943,14 +1121,26 @@ static int aic_irq_domain_translate(struct irq_domain *id,
 static int aic_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
 				unsigned int nr_irqs, void *arg)
 {
+	struct aic_irq_chip *ic = domain->host_data;
 	unsigned int type = IRQ_TYPE_NONE;
 	struct irq_fwspec *fwspec = arg;
 	irq_hw_number_t hwirq;
-	int i, ret;
+	unsigned int i;
+	int ret;
+
+	if (!nr_irqs)
+		return -EINVAL;
 
 	ret = aic_irq_domain_translate(domain, fwspec, &hwirq, &type);
 	if (ret)
 		return ret;
+
+	if (FIELD_GET(AIC_EVENT_TYPE, hwirq) == AIC_EVENT_TYPE_IRQ) {
+		if (nr_irqs > (unsigned int)ic->nr_irq - AIC_HWIRQ_IRQ(hwirq))
+			return -EINVAL;
+	} else if (nr_irqs != 1) {
+		return -EINVAL;
+	}
 
 	for (i = 0; i < nr_irqs; i++) {
 		ret = aic_irq_domain_map(domain, virq + i, hwirq + i);
@@ -1088,7 +1278,17 @@ static int aic_init_cpu(unsigned int cpu)
 		 * If we ever end up with a mismatch here, we will have to introduce
 		 * a mapping table similar to what other irqchip drivers do.
 		 */
-		WARN_ON(aic_ic_read(aic_irqc, AIC_WHOAMI) != smp_processor_id());
+		u32 whoami = aic_ic_read(aic_irqc, AIC_WHOAMI);
+
+		/*
+		 * The device tree's CPU order need not be AIC's (the E- and P-cores can
+		 * interleave): a line's target is AIC's number for the CPU, so keep it.
+		 */
+		if (whoami < 32)
+			per_cpu(aic_cpu_hwid, smp_processor_id()) = whoami;
+		if (whoami != smp_processor_id())
+			pr_info_once("AIC: CPU numbers differ from the device tree's order (CPU%d is AIC CPU %u)\n",
+				     smp_processor_id(), whoami);
 
 		/*
 		 * Always keep IPIs unmasked at the hardware level (except auto-masking
@@ -1104,22 +1304,53 @@ static int aic_init_cpu(unsigned int cpu)
 		}
 	}
 
-	/*
-	 * Record whether the controller delivers IRQs to this CPU. SIQ_CFG is
-	 * read only on SoCs where its routing has been verified on hardware,
-	 * and only at EL2, since a hypervisor or secure monitor may trap it.
-	 */
-	if (aic_irqc->info.siq_cfg_routing && is_kernel_in_hyp_mode()) {
-		if (FIELD_GET(SIQ_CFG_ROUTE, read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1)) ==
-		    SIQ_CFG_ROUTE_NONE)
-			cpumask_clear_cpu(cpu, &aic_irq_cpus);
-		else
-			cpumask_set_cpu(cpu, &aic_irq_cpus);
-	}
-
 	/* Initialize the local mask state */
 	__this_cpu_write(aic_fiq_unmasked, 0);
 
+	return 0;
+}
+
+/*
+ * Keep aic_irq_cpus to the online CPUs that accept IRQs. genirq takes an IRQ's
+ * effective affinity only when its affinity is set, so set it again on every
+ * requested IRQ when the set changes.
+ */
+static void aic_irq_cpus_update(unsigned int cpu, bool accepts)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	const struct cpumask *aff;
+	unsigned int die, i, virq;
+
+	if (accepts == cpumask_test_cpu(cpu, &aic_irq_cpus))
+		return;
+	assign_cpu(cpu, &aic_irq_cpus, accepts);
+
+	for (die = 0; die < ic->nr_die; die++) {
+		for (i = 0; i < ic->nr_irq; i++) {
+			virq = irq_find_mapping(ic->hw_domain, AIC_IRQ_HWIRQ(die, i));
+			if (!virq || !irq_has_action(virq))
+				continue;
+			aff = irq_get_affinity_mask(virq);
+			if (!aff)
+				continue;
+			/* Read under the desc lock, so a concurrent smp_affinity write is kept */
+			irq_set_affinity(virq, aff);
+		}
+	}
+}
+
+/* Runs on @cpu, which reads its own SIQ_CFG */
+static int aic_irq_cpu_online(unsigned int cpu)
+{
+	aic_irq_cpus_update(cpu, FIELD_GET(SIQ_CFG_ROUTE,
+					   read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1)) !=
+				 SIQ_CFG_ROUTE_NONE);
+	return 0;
+}
+
+static int aic_irq_cpu_offline(unsigned int cpu)
+{
+	aic_irq_cpus_update(cpu, false);
 	return 0;
 }
 
@@ -1174,13 +1405,23 @@ static void build_fiq_affinity(struct aic_irq_chip *ic, struct device_node *aff)
  * mask everything before the commit, so that no line can end the final WFI, and
  * put it all back after. Linux never writes IRQ_CFG or these global registers
  * outside of config's enable bit, so they hold what the bootloader set.
+ *
+ * A hibernation image is restored after a reboot, with the masks and the IRQ
+ * configuration as the kernel that loaded the image left them: a line that
+ * kernel had no driver for stays masked. The image keeps what it saved when
+ * it was made, and puts it back the same way.
  */
 static struct {
 	u32 config;
 	u32 timeout;
 	u32 cluster_prio;
 	u32 *irq_cfg;
+	u32 globals[AIC_GLOBAL_CFG_WORDS];
+	u32 cpu_ids[AIC_MAX_SLEEP_CPUS];
+	u32 *target_cpu;
+	bool fw_suspend;
 	bool saved;
+	bool hibernation;
 } aic_sleep;
 
 static int aic_syscore_suspend(void *data)
@@ -1188,17 +1429,27 @@ static int aic_syscore_suspend(void *data)
 	struct aic_irq_chip *ic = aic_irqc;
 	u32 die, i, off = 0;
 
-	if (!pm_suspend_via_firmware())
+	if (!(aic_sleep.fw_suspend && pm_suspend_via_firmware()) &&
+	    !READ_ONCE(aic_sleep.hibernation))
 		return 0;
 
-	aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
-	aic_sleep.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
-	aic_sleep.cluster_prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	if (ic->info.version == 1) {
+		aic_v1_save_globals(ic, aic_sleep.globals, aic_sleep.cpu_ids);
+	} else {
+		aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
+		aic_sleep.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
+		aic_sleep.cluster_prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	}
 
 	for (die = 0; die < ic->nr_die; die++) {
-		for (i = 0; i < ic->nr_irq; i++)
-			aic_sleep.irq_cfg[die * ic->nr_irq + i] =
-				aic_ic_read(ic, ic->info.irq_cfg + off + i * 4);
+		for (i = 0; i < ic->nr_irq; i++) {
+			if (ic->info.version == 1)
+				aic_sleep.target_cpu[die * ic->nr_irq + i] =
+					aic_ic_read(ic, ic->info.target_cpu + off + i * 4);
+			else
+				aic_sleep.irq_cfg[die * ic->nr_irq + i] =
+					aic_ic_read(ic, ic->info.irq_cfg + off + i * 4);
+		}
 		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
 			aic_ic_write(ic, ic->info.mask_set + off + i * 4, U32_MAX);
 		off += ic->info.die_stride;
@@ -1211,7 +1462,11 @@ static int aic_syscore_suspend(void *data)
 /* The boot CPU doesn't pass through hotplug, so aic_init_cpu() doesn't rerun. */
 static void aic_resume_boot_cpu(void)
 {
-	u32 fiq = __this_cpu_read(aic_fiq_unmasked);
+	u32 fiq;
+
+	KUNIT_STATIC_STUB_REDIRECT(aic_resume_boot_cpu);
+
+	fiq = __this_cpu_read(aic_fiq_unmasked);
 
 	aic_init_cpu(smp_processor_id());
 	/*
@@ -1228,6 +1483,29 @@ static void aic_resume_boot_cpu(void)
 	}
 }
 
+static bool aic_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(aic_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static int aic_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(aic_hibernate_restored_cold);
+	return pm_hibernate_restored_cold();
+}
+
+static bool aic_syscore_power_lost(void)
+{
+	/*
+	 * Treat -ENODATA (missing loading-kernel record) as cold so the
+	 * global controller and boot CPU state are restored safely.
+	 */
+	return (aic_sleep.fw_suspend && aic_resume_via_firmware()) ||
+	       (READ_ONCE(aic_sleep.hibernation) &&
+		aic_hibernate_restored_cold() != 0);
+}
+
 static void aic_syscore_resume(void *data)
 {
 	struct aic_irq_chip *ic = aic_irqc;
@@ -1237,11 +1515,21 @@ static void aic_syscore_resume(void *data)
 		return;
 	aic_sleep.saved = false;
 
-	/* Otherwise the suspend was refused, and the controller stayed powered. */
-	if (pm_resume_via_firmware()) {
-		aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
-		aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
-		aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
+	/*
+	 * After a firmware-driven suspend or a cold hibernation restore, put back
+	 * the global controller registers and the boot CPU's FIQ mask state.
+	 * Scope the hibernation check to an active hibernation cycle because
+	 * pm_hibernate_restored_cold() stays set for the rest of the boot;
+	 * otherwise a later refused firmware suspend would clobber live state.
+	 */
+	if (aic_syscore_power_lost()) {
+		if (ic->info.version == 1) {
+			aic_v1_restore_globals(ic, aic_sleep.globals, aic_sleep.cpu_ids);
+		} else {
+			aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
+			aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
+			aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
+		}
 		aic_resume_boot_cpu();
 	}
 
@@ -1251,9 +1539,16 @@ static void aic_syscore_resume(void *data)
 			aic_ic_write(ic, ic->info.sw_clr + off + i * 4, U32_MAX);
 		}
 		for (i = 0; i < ic->nr_irq; i++) {
-			u32 saved = aic_sleep.irq_cfg[die * ic->nr_irq + i];
-			u32 reg = ic->info.irq_cfg + off + i * 4;
+			u32 saved, reg;
 			unsigned int virq;
+
+			if (ic->info.version == 1) {
+				saved = aic_sleep.target_cpu[die * ic->nr_irq + i];
+				reg = ic->info.target_cpu + off + i * 4;
+			} else {
+				saved = aic_sleep.irq_cfg[die * ic->nr_irq + i];
+				reg = ic->info.irq_cfg + off + i * 4;
+			}
 
 			if (aic_ic_read(ic, reg) != saved)
 				aic_ic_write(ic, reg, saved);
@@ -1268,6 +1563,19 @@ static void aic_syscore_resume(void *data)
 	}
 }
 
+static int aic_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	if (action == PM_HIBERNATION_PREPARE)
+		WRITE_ONCE(aic_sleep.hibernation, true);
+	else if (action == PM_POST_HIBERNATION)
+		WRITE_ONCE(aic_sleep.hibernation, false);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block aic_pm_nb = {
+	.notifier_call = aic_pm_notify,
+};
+
 static const struct syscore_ops aic_syscore_ops = {
 	.suspend = aic_syscore_suspend,
 	.resume = aic_syscore_resume,
@@ -1279,17 +1587,547 @@ static struct syscore aic_syscore = {
 
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
-	if (!irqc->info.fw_suspend ||
-	    (irqc->info.fw_suspend_boards &&
-	     !of_machine_compatible_match(irqc->info.fw_suspend_boards)))
+	bool fw_suspend = irqc->info.fw_suspend &&
+			  (!irqc->info.fw_suspend_described ||
+			   irqc->info.fw_suspend_described());
+
+	if (!fw_suspend && !IS_ENABLED(CONFIG_HIBERNATION))
 		return;
 
-	aic_sleep.irq_cfg = kcalloc(irqc->nr_die * irqc->nr_irq, sizeof(u32), GFP_KERNEL);
-	if (WARN_ON(!aic_sleep.irq_cfg))
-		return;
+	if (irqc->info.version == 1) {
+		aic_sleep.target_cpu = kcalloc(irqc->nr_die * irqc->nr_irq,
+					       sizeof(u32), GFP_KERNEL);
+		if (WARN_ON(!aic_sleep.target_cpu))
+			return;
+	} else {
+		aic_sleep.irq_cfg = kcalloc(irqc->nr_die * irqc->nr_irq,
+					    sizeof(u32), GFP_KERNEL);
+		if (WARN_ON(!aic_sleep.irq_cfg))
+			return;
+	}
 
+	aic_sleep.fw_suspend = fw_suspend;
 	register_syscore(&aic_syscore);
+	if (IS_ENABLED(CONFIG_HIBERNATION))
+		register_pm_notifier(&aic_pm_nb);
 }
+
+#if IS_ENABLED(CONFIG_APPLE_AIC_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct aic_sleep_test_ctx {
+	bool fw_resume;
+	int cold_restore;
+	unsigned int boot_cpu_resumes;
+	struct aic_irq_chip *orig_irqc;
+	typeof(aic_sleep) orig_sleep;
+};
+
+static bool aic_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	return ctx->fw_resume;
+}
+
+static int aic_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	return ctx->cold_restore;
+}
+
+static void aic_test_resume_boot_cpu(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	ctx->boot_cpu_resumes++;
+}
+
+static void aic_test_restore_globals(void *data)
+{
+	struct aic_sleep_test_ctx *ctx = data;
+
+	aic_irqc = ctx->orig_irqc;
+	aic_sleep = ctx->orig_sleep;
+}
+
+static void aic_syscore_cold_restore_scope_test(struct kunit *test)
+{
+	struct aic_sleep_test_ctx *ctx;
+	struct aic_irq_chip *ic;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->orig_irqc = aic_irqc;
+	ctx->orig_sleep = aic_sleep;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_restore_globals, ctx),
+			0);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ic->base = (void __iomem *)regs;
+	ic->nr_die = 1;
+	ic->nr_irq = 0;
+
+	aic_irqc = ic;
+	memset(&aic_sleep, 0, sizeof(aic_sleep));
+	aic_sleep.fw_suspend = true;
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, aic_resume_via_firmware,
+				   aic_test_resume_via_firmware);
+	kunit_activate_static_stub(test, aic_hibernate_restored_cold,
+				   aic_test_hibernate_restored_cold);
+	kunit_activate_static_stub(test, aic_resume_boot_cpu,
+				   aic_test_resume_boot_cpu);
+
+	/* 1. Cold hibernation restore restores globals and boot CPU FIQ state. */
+	writel_relaxed(0x11111111, ic->base + AIC2_CONFIG);
+	writel_relaxed(0x22222222, ic->base + AIC2_TIMEOUT);
+	writel_relaxed(0x33333333, ic->base + AIC2_CLUSTER_PRIO);
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	KUNIT_EXPECT_EQ(test, aic_syscore_suspend(NULL), 0);
+	KUNIT_EXPECT_TRUE(test, aic_sleep.saved);
+
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = false;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0x22222222U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0x33333333U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(aic_sleep.hibernation));
+
+	/*
+	 * 2. Refused firmware suspend after an earlier cold hibernation restore:
+	 * pm_hibernate_restored_cold() stays sticky for the rest of the boot,
+	 * but aic_sleep.hibernation is false and fw_resume is false, so live
+	 * controller registers and boot CPU timers/PMU must not be clobbered.
+	 */
+	aic_sleep.config = 0x11111111;
+	aic_sleep.timeout = 0x22222222;
+	aic_sleep.cluster_prio = 0x33333333;
+	aic_sleep.saved = true;
+	writel_relaxed(0xaaaaaaaa, ic->base + AIC2_CONFIG);
+	writel_relaxed(0xbbbbbbbb, ic->base + AIC2_TIMEOUT);
+	writel_relaxed(0xcccccccc, ic->base + AIC2_CLUSTER_PRIO);
+	ctx->fw_resume = false;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0xaaaaaaaaU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0xbbbbbbbbU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0xccccccccU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/* 3. In-place thaw / test_resume does not touch live globals or boot CPU. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	ctx->fw_resume = false;
+	ctx->cold_restore = 0;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0xaaaaaaaaU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+
+	/* 4. Missing loading-kernel record (-ENODATA) fails safe as cold during hibernation. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = false;
+	ctx->cold_restore = -ENODATA;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+
+	/* 5. Real firmware sleep wake still restores globals and boot CPU state. */
+	aic_sleep.saved = true;
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = true;
+	ctx->cold_restore = 0;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0x22222222U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0x33333333U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 3U);
+}
+
+static void aic_v1_syscore_hibernation_test(struct kunit *test)
+{
+	struct aic_sleep_test_ctx *ctx;
+	struct aic_irq_chip *ic;
+	void *regs;
+	u32 i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->orig_irqc = aic_irqc;
+	ctx->orig_sleep = aic_sleep;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_restore_globals, ctx),
+			0);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	regs = kunit_kzalloc(test, 0x6000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ic->base = (void __iomem *)regs;
+	ic->info.version = 1;
+	ic->nr_die = 1;
+	ic->nr_irq = 0;
+
+	aic_irqc = ic;
+	memset(&aic_sleep, 0, sizeof(aic_sleep));
+	aic_sleep.fw_suspend = false;
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, aic_resume_via_firmware,
+				   aic_test_resume_via_firmware);
+	kunit_activate_static_stub(test, aic_hibernate_restored_cold,
+				   aic_test_hibernate_restored_cold);
+	kunit_activate_static_stub(test, aic_resume_boot_cpu,
+				   aic_test_resume_boot_cpu);
+
+	/* 1. Cold hibernation restore restores AICv1 globals, CPU IDs, and boot CPU FIQ state. */
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		writel_relaxed(0x10000000U + i, ic->base + AIC_CONFIG + i * 4);
+	writel_relaxed(0x00000007U, ic->base + AIC_CPU_BLOCK(0));
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	KUNIT_EXPECT_EQ(test, aic_syscore_suspend(NULL), 0);
+	KUNIT_EXPECT_TRUE(test, aic_sleep.saved);
+
+	memset(regs, 0, 0x6000);
+	ctx->fw_resume = false;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	for (i = 0; i < AIC_GLOBAL_CFG_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG + i * 4),
+				0x10000000U + i);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CPU_BLOCK(0)), 0x00000007U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(aic_sleep.hibernation));
+
+	/*
+	 * 2. When fw_suspend is false (AICv1 uses sleep.c for deep sleep), a
+	 * non-hibernation fw_resume with sticky cold_restore must not touch
+	 * live AICv1 globals or boot CPU state.
+	 */
+	aic_sleep.saved = true;
+	writel_relaxed(0xdeadbeefU, ic->base + AIC_CONFIG);
+	writel_relaxed(0x00000009U, ic->base + AIC_CPU_BLOCK(0));
+	ctx->fw_resume = true;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG), 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CPU_BLOCK(0)), 0x00000009U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/* 3. In-place thaw does not touch live AICv1 globals or boot CPU. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	ctx->fw_resume = false;
+	ctx->cold_restore = 0;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG), 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+
+	/* 4. Missing loading-kernel record (-ENODATA) fails safe as cold on AICv1. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	memset(regs, 0, 0x6000);
+	ctx->fw_resume = false;
+	ctx->cold_restore = -ENODATA;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CONFIG), 0x10000000U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_CPU_BLOCK(0)), 0x00000007U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+}
+
+static struct kunit_case apple_aic_sleep_test_cases[] = {
+	KUNIT_CASE(aic_syscore_cold_restore_scope_test),
+	KUNIT_CASE(aic_v1_syscore_hibernation_test),
+	{}
+};
+
+static void aic_test_remove_domain(void *data)
+{
+	irq_domain_remove(data);
+}
+
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+static void aic_test_free_effective_affinity(void *data)
+{
+	struct irq_common_data *common = data;
+
+	free_cpumask_var(common->effective_affinity);
+}
+#endif
+
+static void aic_irq_get_fwspec_info_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct irq_fwspec fwspec;
+	struct irq_fwspec_info info;
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	ic->fiq_aff[AIC_CPU_PMU_E] = kunit_kzalloc(test, sizeof(*ic->fiq_aff[0]),
+						   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic->fiq_aff[AIC_CPU_PMU_E]);
+	cpumask_copy(&ic->fiq_aff[AIC_CPU_PMU_E]->aff, cpumask_of(0));
+
+	/* Reject out-of-range param_count before indexing fwspec->param[]. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param_count = 0;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	fwspec.param_count = 2;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	fwspec.param_count = 5;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	/* Non-FIQ specifiers return 0 with no affinity metadata. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 10;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Reject non-zero die for 4-cell FIQ specifiers. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 1;
+	fwspec.param[2] = AIC_CPU_PMU_E;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Reject out-of-bounds FIQ intid (3-cell and 4-cell). */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_NR_FIQ;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	fwspec.param[1] = 100;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = AIC_NR_FIQ;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	/* Reject FIQ lookup when no controller instance is initialized. */
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_E;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(NULL, &fwspec, &info), -ENODEV);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Valid 3-cell and 4-cell FIQ specifiers return per-FIQ or fallback affinity. */
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, IRQ_FWSPEC_INFO_AFFINITY_VALID);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, &ic->fiq_aff[AIC_CPU_PMU_E]->aff);
+
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = AIC_CPU_PMU_P;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, IRQ_FWSPEC_INFO_AFFINITY_VALID);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, cpu_possible_mask);
+}
+
+static void aic_irq_set_affinity_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct irq_common_data *common;
+	struct irq_data d = {};
+	cpumask_t empty_mask;
+	unsigned int cpu;
+	u32 *hwid_map;
+	u32 live_hwid;
+	void *regs;
+
+	cpu = cpumask_first(cpu_online_mask);
+	KUNIT_ASSERT_LT(test, cpu, nr_cpu_ids);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	common = kunit_kzalloc(test, sizeof(*common), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, common);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&common->effective_affinity, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_free_effective_affinity,
+						  common),
+			0);
+#endif
+	regs = kunit_kzalloc(test, AIC_TARGET_CPU + 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ic->base = (void __iomem *)regs;
+	ic->info.version = 1;
+	ic->info.target_cpu = AIC_TARGET_CPU;
+
+	hwid_map = kunit_kcalloc(test, cpu + 1, sizeof(*hwid_map), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwid_map);
+
+	d.hwirq = AIC_IRQ_HWIRQ(0, 3);
+	d.chip_data = ic;
+	d.common = common;
+
+	writel_relaxed(0x5a5a5a5aU, ic->base + AIC_TARGET_CPU + 3 * 4);
+	cpumask_clear(&empty_mask);
+
+	/* Empty mask must fail with -EINVAL for both normal and forced paths. */
+	KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, &empty_mask, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), 0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, &empty_mask, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), 0x5a5a5a5aU);
+
+	/* Valid target mask writes BIT(hwid) and updates effective affinity. */
+	hwid_map[cpu] = 3;
+	KUNIT_EXPECT_EQ(test,
+			__aic_irq_set_affinity(&d, cpumask_of(cpu), false,
+					       hwid_map, cpu + 1),
+			IRQ_SET_MASK_OK);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), BIT(3));
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpumask_of(cpu)));
+#endif
+
+	hwid_map[cpu] = 5;
+	KUNIT_EXPECT_EQ(test,
+			__aic_irq_set_affinity(&d, cpumask_of(cpu), true,
+					       hwid_map, cpu + 1),
+			IRQ_SET_MASK_OK);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), BIT(5));
+
+	/* Production wrapper reads live per-CPU HWID without mutating global state. */
+	live_hwid = per_cpu(aic_cpu_hwid, cpu);
+	if (live_hwid < 32) {
+		KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, cpumask_of(cpu), false),
+				IRQ_SET_MASK_OK);
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4),
+				BIT(live_hwid));
+	}
+}
+
+static void aic_irq_domain_alloc_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct device_node *fake_node;
+	struct irq_domain *dom;
+	struct irq_fwspec fwspec;
+	int virq;
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	ic->info.version = 1;
+	ic->nr_die = 1;
+	ic->nr_irq = 16;
+
+	fake_node = kunit_kzalloc(test, sizeof(*fake_node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_node);
+	fake_node->name = "aic-kunit";
+	fake_node->full_name = "aic-kunit";
+	of_node_init(fake_node);
+
+	dom = irq_domain_create_tree(of_fwnode_handle(fake_node),
+				     &aic_irq_domain_ops, ic);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_remove_domain, dom),
+			0);
+
+	/* Zero nr_irqs must be rejected. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.fwnode = of_fwnode_handle(fake_node);
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 0, &fwspec), -EINVAL);
+
+	/* AIC_IRQ range running past ic->nr_irq or overflowing must be rejected. */
+	fwspec.param[1] = 15;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 2, &fwspec), -EINVAL);
+
+	fwspec.param[1] = 0;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 17, &fwspec), -EINVAL);
+
+	fwspec.param[1] = 1;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, UINT_MAX, &fwspec), -EINVAL);
+
+	/* AIC_FIQ only supports single-IRQ allocations. */
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_P;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 2, &fwspec), -EINVAL);
+
+	/* Valid boundary allocations succeed and free cleanly. */
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 14;
+	virq = irq_domain_alloc_irqs(dom, 2, NUMA_NO_NODE, &fwspec);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	irq_domain_free_irqs(virq, 2);
+
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_P;
+	virq = irq_domain_alloc_irqs(dom, 1, NUMA_NO_NODE, &fwspec);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	irq_domain_free_irqs(virq, 1);
+}
+
+static struct kunit_case apple_aic_irq_test_cases[] = {
+	KUNIT_CASE(aic_irq_get_fwspec_info_bounds_test),
+	KUNIT_CASE(aic_irq_set_affinity_bounds_test),
+	KUNIT_CASE(aic_irq_domain_alloc_bounds_test),
+	{}
+};
+
+static struct kunit_suite apple_aic_sleep_test_suite = {
+	.name = "apple_aic_sleep",
+	.test_cases = apple_aic_sleep_test_cases,
+};
+
+static struct kunit_suite apple_aic_irq_test_suite = {
+	.name = "apple_aic_irq",
+	.test_cases = apple_aic_irq_test_cases,
+};
+
+kunit_test_suites(&apple_aic_sleep_test_suite,
+		  &apple_aic_irq_test_suite);
+#endif
 #else
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
@@ -1298,7 +2136,7 @@ static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 
 static int __init aic_of_ic_init(struct device_node *node, struct device_node *parent)
 {
-	int i, die;
+	int i, die, cpu;
 	u32 off, start_off;
 	void __iomem *regs;
 	struct aic_irq_chip *irqc;
@@ -1324,12 +2162,13 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	irqc->info = *(struct aic_info *)match->data;
 
 	/*
-	 * The VM_TMR_FIQ_ENA_EL2 write that traps on T8142 was seen under
-	 * SPTM. A loader that runs the OS at EL2 in a CTXR execute window
-	 * starts no SPTM and says so with this property, and there the
-	 * register takes writes. Masking through the EL02 controls instead
-	 * sets IMASK in the guest's own timer, which KVM then keeps as
-	 * guest state: the guest gets no timer interrupt again.
+	 * The VM_TMR_FIQ_ENA_EL2 write traps on T8142 under SPTM, and on T8132
+	 * booted by a stage 1 that arms no CTXR execute window. A loader that
+	 * runs the OS at EL2 in a CTXR execute window starts no SPTM and says
+	 * so with this property, and there the register takes writes.
+	 * Masking through the EL02 controls instead sets IMASK in the guest's
+	 * own timer, which KVM then keeps as guest state: the guest gets no
+	 * timer interrupt again.
 	 */
 	if (irqc->info.vm_timer_fiq_readonly && is_kernel_in_hyp_mode() &&
 	    of_property_present(of_chosen, "aurora,ctxr-exec-window"))
@@ -1393,10 +2232,16 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 
 	irqc->info.die_stride = off - start_off;
 
-	irqc->sleep_masks = kcalloc(irqc->nr_die * (irqc->max_irq >> 5),
+	irqc->sleep_masks = kcalloc(irqc->nr_die * BITS_TO_U32(irqc->nr_irq),
 				    sizeof(*irqc->sleep_masks), GFP_KERNEL);
 	if (WARN_ON(!irqc->sleep_masks))
 		goto err_unmap;
+	if (irqc->info.target_cpu) {
+		irqc->sleep_targets = kcalloc(irqc->nr_die * irqc->nr_irq,
+					      sizeof(*irqc->sleep_targets), GFP_KERNEL);
+		if (WARN_ON(!irqc->sleep_targets))
+			goto err_unmap;
+	}
 
 	irqc->hw_domain = irq_domain_create_tree(of_fwnode_handle(node),
 						 &aic_irq_domain_ops, irqc);
@@ -1416,6 +2261,9 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 			build_fiq_affinity(irqc, chld);
 	}
 	of_node_put(affs);
+
+	for_each_possible_cpu(cpu)
+		per_cpu(aic_cpu_hwid, cpu) = cpu;
 
 	set_handle_irq(aic_handle_irq);
 	set_handle_fiq(aic_handle_fiq);
@@ -1448,6 +2296,12 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
 			  "irqchip/apple-aic/ipi:starting",
 			  aic_init_cpu, NULL);
+
+	if ((irqc->info.version == 2 || irqc->info.version == 3) &&
+	    is_kernel_in_hyp_mode() &&
+	    cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "irqchip/apple-aic:siq-cfg",
+			      aic_irq_cpu_online, aic_irq_cpu_offline) < 0)
+		pr_warn("Cannot track the CPUs that accept IRQs\n");
 
 	aic_sleep_init(irqc);
 

@@ -95,7 +95,7 @@ int uvc_query_ctrl(struct uvc_device *dev, u8 query, u8 unit,
 	 */
 	if (ret > 0 && query != UVC_GET_INFO) {
 		memset(data + ret, 0, size - ret);
-		dev_warn_once(&dev->intf->dev,
+		uvc_warn_once(dev, UVC_WARN_QUERY_CTRL,
 			      "UVC non compliance: %s control %u on unit %u returned %d bytes when we expected %u.\n",
 			      uvc_query_name(query), cs, unit, ret, size);
 		return 0;
@@ -1752,6 +1752,9 @@ static void uvc_video_complete(struct urb *urb)
 		break;
 
 	default:
+		if (urb->status == -EPROTO && usb_pipebulk(urb->pipe) &&
+		    usb_pipein(urb->pipe))
+			uvc_insta360_bulk_error(stream);
 		dev_warn(&stream->intf->dev,
 			 "Non-zero status (%d) in video completion handler.\n",
 			 urb->status);
@@ -2037,6 +2040,7 @@ static int uvc_video_start_transfer(struct uvc_streaming *stream,
 
 	stream->sequence = -1;
 	stream->last_fid = -1;
+	atomic_set(&stream->bulk.protocol_errors, 0);
 	stream->bulk.header_size = 0;
 	stream->bulk.skip_payload = 0;
 	stream->bulk.payload_size = 0;
@@ -2232,8 +2236,6 @@ int uvc_video_init(struct uvc_streaming *stream)
 			 "No supported video formats found.\n");
 		return -EINVAL;
 	}
-
-	atomic_set(&stream->active, 0);
 
 	/*
 	 * Alternate setting 0 should be the default, yet the XBox Live Vision

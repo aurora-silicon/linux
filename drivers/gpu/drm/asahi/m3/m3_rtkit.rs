@@ -145,6 +145,8 @@ pub(crate) struct State {
     /// The completion worker, published once the runtime it services exists. The DRM device
     /// carries no driver data for it on 7.2, so the runtime's own state owns it.
     pub(crate) completion: SetOnce<Arc<crate::m3::m3_completion::Completion>>,
+    /// Suppresses completion-worker queueing while the GPU firmware is stopped for deep sleep.
+    completion_paused: AtomicBool,
 }
 
 /// Shared status contains no device references, so DRM files may retain it
@@ -204,6 +206,7 @@ impl State {
                 event_messages: AtomicU64::new(0),
                 events: EventWait::new()?,
                 completion: SetOnce::new(),
+                completion_paused: AtomicBool::new(false),
             },
             GFP_KERNEL,
         )?)
@@ -211,6 +214,14 @@ impl State {
 
     pub(crate) fn healthy(&self) -> bool {
         self.health.healthy()
+    }
+
+    pub(crate) fn completion_paused(&self) -> bool {
+        self.completion_paused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_completion_paused(&self, paused: bool) {
+        self.completion_paused.store(paused, Ordering::Release);
     }
 }
 
@@ -227,6 +238,7 @@ impl Drop for FirmwareBuffer {
         // Includes allocation failure in RTKit's wrapper after shmem_map
         // returned: readiness must not survive loss of the actual mapping.
         self.state.health.mapped.store(false, Ordering::Release);
+        self.state.claimed.store(false, Ordering::Release);
     }
 }
 
@@ -290,7 +302,7 @@ impl rtkit::Operations for Operations {
         }
         let node = state.dev.as_ref().of_node().ok_or(ENODEV)?;
         let resource = crate::m3::m3_resources::reserved_resource(&node,c_str!("fw-data"))?;
-        if resource.start() != state.data.base || resource.size() != state.data.size {
+        if resource.start() != state.data.base || resource.size().into_raw() != state.data.size {
             return Err(EINVAL);
         }
         // SAFETY: The validated no-map data reservation belongs to this
@@ -325,7 +337,7 @@ impl rtkit::Operations for Operations {
             state.event_messages.fetch_add(1, Ordering::Release);
             if crate::debug::debug_enabled(crate::debug::DebugFlags::SubmitTiming) {
                 dev_info!(state.dev.as_ref(), "M3 G15S_TIMING event monotonic_ns={} messages={}\n",
-                    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get(),
+                    <kernel::time::Monotonic as kernel::time::ClockId>::ktime_get(),
                     state.event_messages.load(Ordering::Acquire));
             }
             crate::m3::m3_completion::queue(&state);

@@ -93,6 +93,8 @@ properties:
       - enum:
             # LED will act as a back-light, controlled by the framebuffer system
           - backlight
+            # LED is lit while the built-in panel of an Apple Silicon Mac is (DCP)
+          - apple-panel
             # LED will turn on (see also "default-state" property)
           - default-on
             # LED "double" flashes at a load average based rate
@@ -147,7 +149,7 @@ properties:
         # LED is triggered by SD/MMC activity
       - pattern: "^mmc[0-9]+$"
         # LED is triggered by WLAN activity
-      - pattern: "^phy[0-9]+tx$"
+      - pattern: "^phy[0-9]+(rx|tx)$"
 
   led-pattern:
     description: |
