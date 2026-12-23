@@ -392,12 +392,13 @@
 
 &smc_hwmon {
 	/*
-	 * Every key here and in the zone sensors is a readable float in the
-	 * J616s SMC key table (macOS 26.6.2); the J614s table has not been
-	 * read. Keys that only read a placeholder (Tz1*, Ta0*) or a fixed
-	 * limit (TVMx, TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te*
-	 * labels follow GPU and CPU load tests; the others follow the SMC key
-	 * groups. SBA1-3 are the cells of the 3S battery.
+	 * Every key here and in the zone sensors is a readable float verified
+	 * on both J616s and J614s; the five temperature keys present only on
+	 * J616s (TDCR, TDEC, TF2S, TPH3, TVm0) live in t6040-j616s.dts. Keys
+	 * that only read a placeholder (Tz1*, Ta0*) or a fixed limit (TVMx,
+	 * TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te* labels follow
+	 * GPU and CPU load tests; the others follow the SMC key groups. SBA1-3
+	 * are the cells of the 3S battery.
 	 */
 	temperature-TAOL {
 		apple,key-id = "TAOL";
@@ -499,16 +500,6 @@
 		label = "SMC TDBP";
 	};
 
-	temperature-TDCR {
-		apple,key-id = "TDCR";
-		label = "SMC TDCR";
-	};
-
-	temperature-TDEC {
-		apple,key-id = "TDEC";
-		label = "SMC TDEC";
-	};
-
 	temperature-TDEL {
 		apple,key-id = "TDEL";
 		label = "SMC TDEL";
@@ -537,11 +528,6 @@
 	temperature-TDeR {
 		apple,key-id = "TDeR";
 		label = "SMC TDeR";
-	};
-
-	temperature-TF2S {
-		apple,key-id = "TF2S";
-		label = "SMC TF2S";
 	};
 
 	temperature-TH0a {
@@ -642,11 +628,6 @@
 	temperature-TPDf {
 		apple,key-id = "TPDf";
 		label = "SMC TPDf";
-	};
-
-	temperature-TPH3 {
-		apple,key-id = "TPH3";
-		label = "SMC TPH3";
 	};
 
 	temperature-TPMP {
@@ -907,11 +888,6 @@
 	temperature-TVh1 {
 		apple,key-id = "TVh1";
 		label = "SMC TVh1";
-	};
-
-	temperature-TVm0 {
-		apple,key-id = "TVm0";
-		label = "SMC TVm0";
 	};
 
 	temperature-TVxx {
