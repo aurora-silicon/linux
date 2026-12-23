@@ -423,6 +423,7 @@ static void mt7932_idle_rx_test(struct kunit *test)
 	eth[ETH_HLEN] = 0xff;
 	packet[16] = 1;
 	mt_packet_receive(m, packet, sizeof(packet));
+	packet[16] = 0;
 	mt_packet_receive(m, packet, sizeof(packet));
 	KUNIT_EXPECT_EQ(test, m->rx_duplicate, 1);
 	KUNIT_EXPECT_EQ(test, m->idle.rx_validated, 3);
@@ -523,7 +524,7 @@ static void mt7932_rx_amsdu_forged_test(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 4, 0, group4));
 	}
 	KUNIT_EXPECT_EQ(test, m->netdev->stats.rx_dropped, 8);
-	KUNIT_EXPECT_EQ(test, m->rx_amsdu_forged, 8);
+	KUNIT_EXPECT_EQ(test, m->rx_amsdu_refused, 8);
 
 	/* A retry is dropped too, and does not hide the real frame's retry. */
 	KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 3, true }, 5,
@@ -532,6 +533,38 @@ static void mt7932_rx_amsdu_forged_test(struct kunit *test)
 					    IEEE80211_FCTL_RETRY, true));
 	KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0 }, 5,
 					   IEEE80211_FCTL_RETRY, true));
+}
+
+/* Without a good first subframe nothing of an A-MSDU is delivered: one that the
+ * driver can't read hides whether the A-MSDU was forged.
+ */
+static void mt7932_rx_amsdu_no_first_test(struct kunit *test)
+{
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		bool group4 = i;
+		u8 packet[RX_SIZE] = {};
+
+		/* A first one without header translation is refused by the parser. */
+		put_unaligned_le32(sizeof(packet) | (2U << 27), packet);
+		put_unaligned_le32(5 | rx_cipher(4), packet + 4);
+		put_unaligned_le32((36U << 8) | BIT(16), packet + 12);
+		put_unaligned_le32(3, packet + 16);
+		mt_packet_receive(m, packet, sizeof(packet));
+		KUNIT_EXPECT_EQ(test, m->rx_unsupported, i + 1);
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 1, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 1, 0, group4));
+		/* An A-MSDU ends with its last subframe, or with an ordinary frame. */
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 2, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 2, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 1 }, 3, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 3 }, 4, 0, group4));
+		KUNIT_EXPECT_TRUE(test, rx_deliver(m, (struct rx_record) { 3, 0 }, 5, 0, group4));
+		KUNIT_EXPECT_FALSE(test, rx_deliver(m, (struct rx_record) { 3, 2 }, 6, 0, group4));
+	}
+	KUNIT_EXPECT_EQ(test, m->rx_amsdu_refused, 8);
 }
 
 /* A forged A-MSDU in one TID leaves an ordinary one in another alone. */
@@ -728,6 +761,7 @@ static struct kunit_case mt7932_input_test_cases[] = {
 	KUNIT_CASE(mt7932_rx_amsdu_test),
 	KUNIT_CASE(mt7932_rx_amsdu_forged_test),
 	KUNIT_CASE(mt7932_rx_amsdu_forged_tid_test),
+	KUNIT_CASE(mt7932_rx_amsdu_no_first_test),
 	KUNIT_CASE(mt7932_rx_sequence_domains_test),
 	KUNIT_CASE(mt7932_rx_open_duplicate_test),
 	KUNIT_CASE(mt7932_rx_switch_announced_test),
