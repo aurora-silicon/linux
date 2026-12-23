@@ -75,6 +75,8 @@
 #define R8169_REGS_SIZE		256
 #define R8169_RX_BUF_SIZE	(SZ_16K - 1)
 #define R8169_DEFAULT_DESC	256
+/* Realtek r8127 advertises 256 to 1024 entries for both rings. */
+#define RTL8127_MAX_DESC	1024
 #define R8169_TX_RING_BYTES(tp)	((tp)->tx_entries * sizeof(struct TxDesc))
 #define R8169_RX_RING_BYTES(tp)	((tp)->rx_entries * sizeof(struct RxDesc))
 #define R8169_TX_STOP_THRS	(MAX_SKB_FRAGS + 1)
@@ -2626,10 +2628,46 @@ static void rtl8169_get_ringparam(struct net_device *dev,
 				  struct kernel_ethtool_ringparam *kernel_data,
 				  struct netlink_ext_ack *extack)
 {
-	data->rx_max_pending = R8169_DEFAULT_DESC;
-	data->rx_pending = R8169_DEFAULT_DESC;
-	data->tx_max_pending = R8169_DEFAULT_DESC;
-	data->tx_pending = R8169_DEFAULT_DESC;
+	struct rtl8169_private *tp = netdev_priv(dev);
+	unsigned int limit = tp->mac_version == RTL_GIGA_MAC_VER_80 ?
+			     RTL8127_MAX_DESC : R8169_DEFAULT_DESC;
+
+	data->rx_max_pending = limit;
+	data->rx_pending = tp->rx_entries;
+	data->tx_max_pending = limit;
+	data->tx_pending = tp->tx_entries;
+}
+
+static bool rtl8127_ring_size_valid(u32 entries)
+{
+	return entries >= R8169_DEFAULT_DESC && entries <= RTL8127_MAX_DESC &&
+	       is_power_of_2(entries);
+}
+
+static int rtl8127_set_ringparam(struct net_device *dev,
+				 struct ethtool_ringparam *data,
+				 struct kernel_ethtool_ringparam *kernel_data,
+				 struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	if (data->rx_mini_pending || data->rx_jumbo_pending)
+		return -EINVAL;
+	if (!rtl8127_ring_size_valid(data->rx_pending) ||
+	    !rtl8127_ring_size_valid(data->tx_pending)) {
+		NL_SET_ERR_MSG_MOD(extack, "Use 256, 512 or 1024 descriptors");
+		return -EINVAL;
+	}
+	if (netif_running(dev)) {
+		NL_SET_ERR_MSG_MOD(extack, "Bring the interface down before changing ring sizes");
+		return -EBUSY;
+	}
+
+	/* No outstanding mappings while down. Allocate on the next open. */
+	tp->rx_entries = data->rx_pending;
+	tp->tx_entries = data->tx_pending;
+
+	return 0;
 }
 
 static void rtl8169_get_pause_stats(struct net_device *dev,
@@ -7105,10 +7143,12 @@ static const struct ethtool_ops rtl8169_ethtool_ops = {
 
 static const struct ethtool_ops rtl8127_ethtool_ops = {
 	RTL8169_ETHTOOL_COMMON,
+	.set_ringparam		= rtl8127_set_ringparam,
 };
 
 static const struct ethtool_ops rtl8127_msix_ethtool_ops = {
 	RTL8169_ETHTOOL_COMMON,
+	.set_ringparam		= rtl8127_set_ringparam,
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
 	.get_coalesce		= rtl8127_get_coalesce,
 	.set_coalesce		= rtl8127_set_coalesce,
