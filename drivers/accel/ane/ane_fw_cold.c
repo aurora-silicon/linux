@@ -1774,6 +1774,17 @@ static int ane_fw_sleep_prepare(struct ane_fw_backend *b)
 			 ret);
 		return ret;
 	}
+	/*
+	 * Not parked, but never powered or written either: the first map
+	 * refused the power words, or the node did not come up. There is
+	 * nothing to stop. Sleep if the words read cold, as a parked engine
+	 * does. If not, refuse: nothing asked them to go off.
+	 */
+	if (b->stage == ANE_STAGE_PROBED) {
+		ane_fw_snapshot_pmgr(b);
+		if (ane_fw_cold_pmgr_soc_valid(&b->cold, b->soc, true))
+			return 0;
+	}
 	if (b->stage != ANE_STAGE_PROGRAM)
 		return -EBUSY;
 	ane_h16_session_sleep(&b->session, true);
@@ -4377,3 +4388,99 @@ void ane_fw_staged_exit(void)
 	ane_backend = NULL;
 	ane_fw_observer_free(b);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+
+/* Every PMGR offset is 0: one word is ANE_SYS, the CPU and the sub-block. */
+#define ANE_FW_SLEEP_TEST_COLD 0x300
+#define ANE_FW_SLEEP_TEST_ON 0x0f0000ff
+
+static const struct ane_fw_platform ane_fw_sleep_test_soc = {
+	.macos_sleep = true,
+};
+
+static void ane_fw_sleep_test_drop(void *data)
+{
+	ane_backend = NULL;
+}
+
+/* As ane_fw_register_parked() leaves it: a node, and an engine never started. */
+static struct ane_fw_backend *ane_fw_sleep_test_backend(struct kunit *test)
+{
+	struct ane_fw_backend *b;
+	u32 *word;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	word = kunit_kzalloc(test, sizeof(*word), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, word);
+	b->pdev = kunit_kzalloc(test, sizeof(*b->pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	b->pmgr = (void __iomem __force *)word;
+	b->soc = &ane_fw_sleep_test_soc;
+	b->irq = -ENXIO;
+	b->stage = ANE_STAGE_PROBED;
+	b->retained = true;
+	b->parked = true;
+	mutex_init(&b->lock);
+	b->transport.soc = b->soc;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_init_parked(&b->session, &b->transport,
+							  &ane_fw_session_ops, b,
+							  ANE_FW_TIMEOUT_NS), 0);
+	mutex_init(&b->session.own_lock);
+	b->session.lock = &b->session.own_lock;
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_sleep_test_drop, NULL), 0);
+	return b;
+}
+
+/* A first request whose map is refused leaves nothing to stop, if the words read cold. */
+static void ane_fw_sleep_refused_map_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+
+	ane_wr32(b, ANE_FW_SLEEP_TEST_ON, b->pmgr);
+	KUNIT_ASSERT_EQ(test, ane_fw_first_bringup(b), -EPERM);
+	KUNIT_ASSERT_EQ(test, b->stage, ANE_STAGE_PROBED);
+	KUNIT_ASSERT_FALSE(test, b->parked);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+
+	/* Still on: refused, and the next sleep looks again. */
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_wr32(b, ANE_FW_SLEEP_TEST_COLD, b->pmgr);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* From map on the engine has power: no sleep before the program stage. */
+static void ane_fw_sleep_powered_stage_test(struct kunit *test)
+{
+	static const enum ane_fw_stage stages[] = {
+		ANE_STAGE_MAPPED, ANE_STAGE_BOOTED, ANE_STAGE_STARTUP,
+	};
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+
+	ane_wr32(b, ANE_FW_SLEEP_TEST_COLD, b->pmgr);
+	b->parked = false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(stages); i++) {
+		b->stage = stages[i];
+		KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	}
+}
+
+static struct kunit_case ane_fw_sleep_test_cases[] = {
+	KUNIT_CASE(ane_fw_sleep_refused_map_test),
+	KUNIT_CASE(ane_fw_sleep_powered_stage_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_sleep_test_suite = {
+	.name = "ane-fw-cold-sleep",
+	.test_cases = ane_fw_sleep_test_cases,
+};
+
+kunit_test_suite(ane_fw_sleep_test_suite);
+#endif
