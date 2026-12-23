@@ -17,6 +17,7 @@ MUTATIONS = {
     "keep-phy-domain": ("\tsleep_ps_lower(s, T8122_PS_APCIE_PHY_SW);\n", ""),
     "keep-port-domain": ("\t\tsleep_ps_lower(s, T8122_PS_APCIE_GP);\n", ""),
     "undo-without-clock": ("if (!t8122.apcie_clocked || try ==", "if (try =="),
+    "undo-a-phy-that-never-came-up": ("\tif (t8122.apcie_phy_up) {", "\tif (true) {"),
     "fail-the-other-ports": ("\treturn shared;\n", "\treturn ret;\n"),
 }
 
@@ -46,6 +47,7 @@ static u32 mem[NBLK][0x5000];
 #define BLK(b) ((char *)mem[b])
 
 static bool clk_dead;		/* the clock generator never settles */
+static bool phy_clk_dead;	/* the PHY's own clocks stay away until its domain went off */
 static int sick;		/* 1: until the PHY's domain went off, 2: the ports' as well, 3: for good */
 static int warned, informed, phy_off, gp_off, raises;
 
@@ -62,18 +64,28 @@ static int block(const char *p, u32 *off)
 	return -1;
 }
 
+/* The PHY IP and the lanes answer only once the PHY has both clocks and is out of reset. */
+static void phy_access(int b, u32 off)
+{
+	u32 ctrl = mem[PHY][APCIE_PHY_CTRL / 4];
+
+	if (b == PHY || b == IP)
+		assert(!clk_dead);	/* no clock, no answer */
+	if (b == IP || (b == PHY && off == T8122_APCIE_PHY_LANE0))
+		assert(!phy_clk_dead && (ctrl & 3) == 3 && !(ctrl & T8122_APCIE_PHY_CTRL_RESET));
+}
+
 static u32 readl(const char *p)
 {
 	u32 off, v, up;
 	int b = block(p, &off);
 
 	v = mem[b][off / 4];
-	if (b == PHY || b == IP)
-		assert(!clk_dead);	/* no clock, no answer */
+	phy_access(b, off);
 	if (b == CLK && off == APCIE_CLK_CTRL)
 		return clk_dead ? v | APCIE_CLK_BUSY : v & ~APCIE_CLK_BUSY;
 	if (b == PHY && off == APCIE_PHY_CTRL)
-		return (v & ~0xcU) | (v & 3) << 2;
+		return (v & ~0xcU) | (phy_clk_dead ? 0 : (v & 3) << 2);
 	if (b == PHY && off == APCIE_PHY_READY)
 		return !!(mem[PHY][APCIE_PHY_RUN / 4] & APCIE_PHY_RUN_EN2);
 	if (b == PHY && off == T8122_APCIE_PHY_LANE0) {
@@ -92,8 +104,7 @@ static void writel(u32 v, char *p)
 	u32 off;
 	int b = block(p, &off);
 
-	if (b == PHY || b == IP)
-		assert(!clk_dead);
+	phy_access(b, off);
 	mem[b][off / 4] = v;
 	if (b == PSW && off == T8122_PS_APCIE_PHY_SW)
 		mem[b][off / 4] = (v & ~PS_ACTUAL) | 0x40;
@@ -114,6 +125,7 @@ static void sleep_ps_lower(struct apple_sleep *s, u32 off)
 {
 	if (off == T8122_PS_APCIE_PHY_SW) {
 		phy_off++;
+		phy_clk_dead = false;
 		if (sick == 1)
 			sick = 0;
 	} else {
@@ -134,7 +146,7 @@ static struct {
 	struct { char *port, *phy; bool saved; } apcie_port[T8122_APCIE_PORTS];
 	u32 apcie_axi_ports;
 	const char *apcie_step;
-	bool apcie_clocked;
+	bool apcie_clocked, apcie_phy_up;
 } t8122;
 """
 
@@ -179,6 +191,11 @@ int main(void)
 	assert(wake(2, false) == 0 && lane_up());
 	assert(raises == 3 && phy_off == 2 && gp_off == 1 && warned == 2 && informed == 1);
 
+	/* The PHY's own clock stays away: its inner block and the lane aren't touched. */
+	phy_clk_dead = true;
+	assert(wake(0, false) == 0 && lane_up());
+	assert(raises == 2 && phy_off == 1 && !gp_off && warned == 1 && informed == 1);
+
 	/* Never: three tries, and the ports past port 0 still get theirs. */
 	assert(wake(3, false) == 0 && !lane_up());
 	assert(raises == 3 && warned == 3 && !informed);
@@ -219,7 +236,7 @@ def main() -> int:
         + FIXTURE
         + "".join(function(sleep, f) for f in ("sleep_apcie_phy_clock", "sleep_apcie_port_clock"))
         + "".join(function(t8122, f) for f in (
-            "t8122_apcie_shared_down", "t8122_raise_apcie", "t8122_port_start",
+            "t8122_apcie_phy_ip_down", "t8122_apcie_shared_down", "t8122_raise_apcie", "t8122_port_start",
             "t8122_port0_wake", "t8122_apcie_wake_undo", "t8122_apcie_wake"))
         + MAIN
     )
