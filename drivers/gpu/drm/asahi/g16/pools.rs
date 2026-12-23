@@ -795,6 +795,11 @@ impl Allocator {
         Ok(())
     }
 }
+/// Client leaf of the PB heap and its extension chunks. The tiler writes the heap and the fragment
+/// stage reads it back. The CPU has no mapping of it and the firmware is never given its upper
+/// address, so the GPU may cache it, as on G15 (`g15/vm.rs`).
+const HEAP_LEAF: u64 = pte::LEAF_CACHED;
+
 /// Maps one contiguous PB heap extension chunk (`start_block..start_block + blocks`) inside the
 /// VM's 256 MiB [`client::PB_HEAP_SIZE`] window so demand-grown heaps extend seamlessly after the
 /// base [`PoolSet`] allocation without unmapping any in-flight base range.
@@ -816,7 +821,7 @@ pub(crate) fn alloc_pb_heap_chunk(
         o,
         blocks as usize * buffer::BLOCK_BYTES as usize,
         Class::Shared,
-        Some((gva, pte::LEAF_NC)),
+        Some((gva, HEAP_LEAF)),
         false,
     )
 }
@@ -863,7 +868,7 @@ impl PoolSet {
             o,
             heap_blocks as usize * buffer::BLOCK_BYTES as usize,
             Class::Shared,
-            Some((client::pb_heap(0), pte::LEAF_NC)),
+            Some((client::pb_heap(0), HEAP_LEAF)),
             false,
         )?;
         let mut units = KVec::with_capacity(sizes::BASE_PB_SLOTS, GFP_KERNEL)?;
