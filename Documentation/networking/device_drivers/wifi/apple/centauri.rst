@@ -231,8 +231,13 @@ Firmware
 
 Firmware images are external board-specific FTAB binaries placed under
 ``/lib/firmware/apple/centauri/`` (e.g. ``j813-ftab.bin``,
-``j815-ftab.bin``, ``j873-ftab.bin``, ``j804-ftab.bin`` on T8142/T8152,
-or the firmware path named by device tree on T6050).
+``j815-ftab.bin``, ``j873-ftab.bin``, ``j804-ftab.bin`` on T8142/T8152).
+The N1's device tree node names the file (``firmware-name``) and gives the
+word that tells the boot ROM which Mac it is in
+(``apple,centauri-platform-id``). On T8142/T8152 the driver still knows both
+for the four boards above, for device trees that lack them. A platform ID
+for another SoC, or one that differs from what the driver knows, is refused
+and the N1 stays off.
 
 Testing
 =======
