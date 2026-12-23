@@ -2136,7 +2136,12 @@ static int rtl8169_set_features(struct net_device *dev,
 
 	rtl_set_rx_config_features(tp, features);
 
-	if (features & NETIF_F_RXCSUM)
+	/* RTL8127A still reports the L4 protocol when RxChkSum is clear,
+	 * but leaves the failure bits clear too. Keep the engine running
+	 * so descriptors already queued when RXCSUM is enabled are valid.
+	 * Only trust the result while the stack requests the offload.
+	 */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80 || (features & NETIF_F_RXCSUM))
 		tp->cp_cmd |= RxChkSum;
 	else
 		tp->cp_cmd &= ~RxChkSum;
@@ -5904,6 +5909,10 @@ static void rtl8169_rx_csum(struct rtl8169_private *tp,
 			    u32 opts1)
 {
 	bool csum_ok = false;
+
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+	    !(READ_ONCE(tp->dev->features) & NETIF_F_RXCSUM))
+		return;
 
 	switch (tp->init_rx_desc_type) {
 	case RX_DESC_TYPE_RSS:
