@@ -48,6 +48,13 @@ properties:
   mode-switch: true
   orientation-switch: true
 
+  apple,fixed-usb3:
+    type: boolean
+    description:
+      The port's lanes and USB2 pair go straight to a hub on the board, with no
+      Type-C connector in between. The PHY runs USB3 in the normal orientation
+      from probe on, for a USB controller that is always a host.
+
   mboxes:
     maxItems: 1
 
@@ -201,11 +208,20 @@ allOf:
         - '#reset-cells'
         - apple,port-index
         - apple,guest-port-reserved
-        - mode-switch
-        - orientation-switch
         - mboxes
+      oneOf:
+        - required:
+            - mode-switch
+            - orientation-switch
+        - required:
+            - apple,fixed-usb3
+          properties:
+            mode-switch: false
+            orientation-switch: false
+            port: false
     else:
       properties:
+        apple,fixed-usb3: false
         '#phy-cells':
           const: 0
         power-domains:
