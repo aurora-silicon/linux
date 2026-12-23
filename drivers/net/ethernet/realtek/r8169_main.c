@@ -491,6 +491,10 @@ enum rtl8125_registers {
 	IMR_SET_VEC_MAP_REG	= 0x0d0c,
 };
 
+/* RTL8127A IntMiti v2, separate RX and TX bytes per queue. */
+#define RTL8127_RX_MITI(q)		(0xa00 + 8 * (q))
+#define RTL8127_TX_MITI(q)		(0xa02 + 8 * (q))
+
 #define MSIX_ID_VEC_MAP_LINKCHG	29
 #define LEDSEL_MASK_8125	0x23f
 
@@ -886,6 +890,9 @@ struct rtl8169_private {
 	u16 cp_cmd;
 	u16 tx_lpi_timer;
 	u32 irq_mask;
+	spinlock_t miti_lock;	/* serialize ethtool updates with timer restore */
+	u8 rx_miti;
+	u8 tx_miti;
 	unsigned int hw_supp_num_rx_queues;
 	struct rtl8169_rss_data *rss_data;
 	unsigned int irq_nvecs;
@@ -2346,6 +2353,78 @@ rtl_coalesce_info(struct rtl8169_private *tp)
 	}
 
 	return ERR_PTR(-ELNRNG);
+}
+
+/* The r8127 driver scales the timer by 512. Sustained MSI-X traffic
+ * on RTL8127A gives a minimum spacing of about 4.1 us per count.
+ * This limits the interrupt rate, without delaying an idle first IRQ.
+ */
+#define RTL8127_MITI_NS			4096U
+
+static u32 rtl8127_miti_usecs(u8 ticks)
+{
+	return DIV_ROUND_CLOSEST(ticks * RTL8127_MITI_NS, NSEC_PER_USEC);
+}
+
+static u8 rtl8127_miti_ticks(u32 usecs)
+{
+	if (!usecs)
+		return 0;
+
+	return max_t(u32, 1, DIV_ROUND_CLOSEST(usecs * NSEC_PER_USEC,
+					       RTL8127_MITI_NS));
+}
+
+static void rtl8127_write_miti(struct rtl8169_private *tp)
+{
+	lockdep_assert_held(&tp->miti_lock);
+
+	for (int q = 0; q < tp->num_rx_rings; q++)
+		RTL_W8(tp, RTL8127_RX_MITI(q), tp->rx_miti);
+
+	/* The driver uses TX queue 0, even though its vector is 8. */
+	RTL_W8(tp, RTL8127_TX_MITI(0), tp->tx_miti);
+}
+
+static bool rtl8127_has_miti(struct rtl8169_private *tp)
+{
+	return tp->irq_nvecs > 1 && tp->pci_dev->msix_enabled;
+}
+
+static int rtl8127_get_coalesce(struct net_device *dev,
+				struct ethtool_coalesce *ec,
+				struct kernel_ethtool_coalesce *kernel_coal,
+				struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	guard(spinlock)(&tp->miti_lock);
+	ec->rx_coalesce_usecs = rtl8127_miti_usecs(tp->rx_miti);
+	ec->tx_coalesce_usecs = rtl8127_miti_usecs(tp->tx_miti);
+
+	return 0;
+}
+
+static int rtl8127_set_coalesce(struct net_device *dev,
+				struct ethtool_coalesce *ec,
+				struct kernel_ethtool_coalesce *kernel_coal,
+				struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	if (max(ec->rx_coalesce_usecs, ec->tx_coalesce_usecs) >
+	    rtl8127_miti_usecs(U8_MAX)) {
+		NL_SET_ERR_MSG_MOD(extack, "Requested interval exceeds the 8-bit timer range");
+		return -ERANGE;
+	}
+
+	guard(spinlock)(&tp->miti_lock);
+	tp->rx_miti = rtl8127_miti_ticks(ec->rx_coalesce_usecs);
+	tp->tx_miti = rtl8127_miti_ticks(ec->tx_coalesce_usecs);
+	if (netif_running(dev) && netif_device_present(dev))
+		rtl8127_write_miti(tp);
+
+	return 0;
 }
 
 static int rtl_get_coalesce(struct net_device *dev,
@@ -4397,6 +4476,11 @@ static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 
 	r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT, RTL8127_TX_DESC_MASK,
 			     RTL8127_TX_DESC_V3);
+
+	if (rtl8127_has_miti(tp)) {
+		guard(spinlock)(&tp->miti_lock);
+		rtl8127_write_miti(tp);
+	}
 }
 
 static void rtl_hw_config(struct rtl8169_private *tp)
@@ -4456,7 +4540,7 @@ static void rtl_hw_start_8125(struct rtl8169_private *tp)
 
 	RTL_W8(tp, INT_CFG0_8125, 0x00);
 
-	/* disable interrupt coalescing */
+	/* Clear stale timers before restoring active RTL8127A queues. */
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_61:
 	case RTL_GIGA_MAC_VER_64:
@@ -6996,6 +7080,17 @@ static const struct ethtool_ops rtl8169_ethtool_ops = {
 	.set_coalesce		= rtl_set_coalesce,
 };
 
+static const struct ethtool_ops rtl8127_ethtool_ops = {
+	RTL8169_ETHTOOL_COMMON,
+};
+
+static const struct ethtool_ops rtl8127_msix_ethtool_ops = {
+	RTL8169_ETHTOOL_COMMON,
+	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
+	.get_coalesce		= rtl8127_get_coalesce,
+	.set_coalesce		= rtl8127_set_coalesce,
+};
+
 static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	const struct rtl_chip_info *chip;
@@ -7121,7 +7216,14 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	rtl_init_mac_address(tp);
 
-	dev->ethtool_ops = &rtl8169_ethtool_ops;
+	if (tp->mac_version != RTL_GIGA_MAC_VER_80) {
+		dev->ethtool_ops = &rtl8169_ethtool_ops;
+	} else if (rtl8127_has_miti(tp)) {
+		spin_lock_init(&tp->miti_lock);
+		dev->ethtool_ops = &rtl8127_msix_ethtool_ops;
+	} else {
+		dev->ethtool_ops = &rtl8127_ethtool_ops;
+	}
 
 	dev->hw_features = NETIF_F_IP_CSUM | NETIF_F_RXCSUM |
 			   NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_RX;
