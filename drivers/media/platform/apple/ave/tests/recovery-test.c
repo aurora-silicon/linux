@@ -181,6 +181,9 @@ static void buffer_failure(void)
 	assert(readl(ave.coproc + regs.boot_arg) == AVE_COPROC_BOOT_ARG_VALUE);
 	assert(ave.fw_state == AVE_FW_RECOVERING && ave.recovery_count == 1);
 	assert(!readl(ave.coproc + regs.ctrl));
+	/* Sleep is allowed now, but it frees nothing and proves no power loss. */
+	assert(!ave_suspend(&dev) && !ave_resume(&dev));
+	assert(ave.fw_state == AVE_FW_RECOVERING && !freed);
 	mutex_lock(&ave.hw_lock);
 	/* CTRL=0 alone is not proof of a power cycle. */
 	assert(ave_fw_prepare_restart(&ave) == -EAGAIN && !freed);
@@ -218,9 +221,11 @@ static void sleep_guarantees(void)
 	assert(ave.fw_state == AVE_FW_BROKEN && !ave.recovery_count);
 	assert(ave_suspend(&dev) == -EBUSY && halts == 1);
 	assert(suspends == 2 && resumes == 2);
+	/* After the runtime recovery nothing is left to stop. */
 	ave.fw_state = AVE_FW_RECOVERING;
-	assert(ave_suspend(&dev) == -EBUSY);
-	assert(resumes == 3);
+	assert(!ave_suspend(&dev));
+	assert(ave.fw_state == AVE_FW_RECOVERING && halts == 1 && resumes == 2);
+	assert(!ave_resume(&dev) && resumes == 3);
 	ave.fw_state = AVE_FW_RUNNING;
 	halt_result = 0;
 	assert(!ave_suspend(&dev));
@@ -229,7 +234,7 @@ static void sleep_guarantees(void)
 
 	/* Registered MCTF m2m device suspends, rolls back, and resumes too. */
 	ave.mctf_m2m = (void *)1;
-	ave.fw_state = AVE_FW_RECOVERING;
+	ave.fw_state = AVE_FW_BROKEN;
 	assert(ave_suspend(&dev) == -EBUSY);
 	assert(suspends == 6 && resumes == 6);
 	ave.fw_state = AVE_FW_RUNNING;
@@ -411,10 +416,6 @@ static void strict_6070_recovery(void)
  ave.fw_state = AVE_FW_BROKEN;
  *(u32 *)(ave.coproc + regs.ctrl) = AVE_COPROC_CTRL_RUN;
  assert(ave_runtime_suspend(&dev) == -EBUSY && ave.recovery_count == 3);
- assert(readl(ave.coproc + regs.ctrl) == AVE_COPROC_CTRL_RUN);
-
- ave.fw_state = AVE_FW_RECOVERING;
- assert(ave_runtime_suspend(&dev) == -EBUSY);
  assert(readl(ave.coproc + regs.ctrl) == AVE_COPROC_CTRL_RUN);
 }
 
