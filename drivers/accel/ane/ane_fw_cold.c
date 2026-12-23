@@ -1372,7 +1372,7 @@ static bool ane_fw_hung_proven(struct ane_fw_backend *b)
 
 	/* PMGR only: readable whatever ANE_SYS does. */
 	ane_fw_snapshot_pmgr(b);
-	return ane_fw_hung_gone(&p, &b->cold);
+	return ane_fw_hung_gone(&p, &b->cold, b->soc);
 }
 
 /* At runtime genpd turns ANE_SYS off once the ANE DARTs are idle too. */
