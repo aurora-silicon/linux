@@ -610,10 +610,10 @@ struct drm_aurora_usc_stage {
  *   stencil_base that isn't 0 counts, even if no draw uses it or draws only read
  *   it. So the render has to load or clear each attachment, unless its old
  *   contents don't matter.
- * - On A18 Pro, M4 Pro and M4 Max, neither loading nor clearing is enough for
- *   multisampled colours of more than 8 bytes a sample in total: a tile without
- *   geometry can lose what lies beyond. Don't set the flag if that would damage an
- *   attachment.
+ * - On A18 Pro and on every M3 and M4 variant, neither loading nor clearing is
+ *   enough for multisampled colours of more than 8 bytes a sample in total: a tile
+ *   without geometry can lose what lies beyond. Don't set the flag if that would
+ *   damage an attachment.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
