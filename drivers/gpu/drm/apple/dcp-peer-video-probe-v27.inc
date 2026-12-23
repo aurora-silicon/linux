@@ -85,11 +85,11 @@ static int dcp_peer_video_call(struct apple_dcp *dcp, const char *tag,
 
 #include "dcp-peer-modeset-probe-v27.inc"
 
-/* Shared by the explicit diagnostic and normal DRM mode selection.
- * Install4 chooses a pair only when firmware's A364 requires one.
+/* Sets the mode on the pair if the firmware's A364 requires one for it,
+ * else stops a pair that is still set up and returns -EOPNOTSUPP.
  */
 static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *peer,
-                                     u32 timing, u32 color, u32 install)
+                                     u32 timing, u32 color)
 {
 	struct device *dev = dcp->dev;
 	struct dcp_peer_get_video_req_v27 req = {};
@@ -112,14 +112,8 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 		ret = -ENOENT;
 		return ret;
 	}
-	if (!install)
-		return ret;
-	/* Mode3 explicitly tests a reserved pair using an existing lower-rate
-	 * timing. It does not advertise a mode, raise a limit, or add scanout.
-	 * Keep this diagnostic independent of production mode selection.
-	 */
-	if (!(resp.requires_merge & 1) && install != 3) {
-		if (install == 4 && (dcp->peer_tiling.vftg || peer->peer_tiling.vftg)) {
+	if (!(resp.requires_merge & 1)) {
+		if (dcp->peer_tiling.vftg || peer->peer_tiling.vftg) {
 			u8 power[16] = {1}, response[8];
 
 			ret = dcp_peer_probe_quiesce(dcp, peer, false);
@@ -163,8 +157,7 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 		 get_unaligned_le32(insert.video.timing + 8),
 		 get_unaligned_le32(insert.video.timing + 0x28),
 		 get_unaligned_le32(insert.video.timing + 0x44), ret);
-	if (!ret && install >= 2)
-		ret = dcp_peer_probe_modeset(dcp, peer, &insert,
-					     resp.requires_merge & 1);
+	if (!ret)
+		ret = dcp_peer_probe_modeset(dcp, peer, &insert);
 	return ret;
 }

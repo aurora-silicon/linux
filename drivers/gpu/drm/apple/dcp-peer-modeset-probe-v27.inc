@@ -194,8 +194,7 @@ static int dcp_peer_probe_copy_dsc(struct apple_dcp *primary, struct apple_dcp *
 }
 
 static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
-				 const struct dcp_peer_insert_video_req_v27 *video,
-				 bool firmware_requires_merge)
+				 const struct dcp_peer_insert_video_req_v27 *video)
 {
 	struct dcp_peer_video_wait *wait;
 	struct dcp_method_entry method = { .name = "peer_modeset_test" };
@@ -216,11 +215,7 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 		    !dcp->peer_tiling.display_id_valid || !peer->peer_tiling.display_id_valid)
 			return -ENODEV;
 		dcp->peer_tiling.member = peer->peer_tiling.member = true;
-		/* The original A364 result is preserved even when the host
-		 * allocation requires a pair for a lower-bandwidth timing.
-		 */
-		dcp->peer_tiling.mode_flag = peer->peer_tiling.mode_flag =
-			!firmware_requires_merge;
+		dcp->peer_tiling.mode_flag = peer->peer_tiling.mode_flag = false;
 	}
 	ret = dcp_peer_probe_power(dcp, peer, true);
 	if (ret)
