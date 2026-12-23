@@ -72,6 +72,7 @@ SUITES = [
     ('macsmc-reboot', 'drivers/power/reset/macsmc-reboot.kunitconfig', False,
      ['drivers/power/reset/macsmc-reboot*', 'drivers/mfd/macsmc*'], []),
     ('rtc-macsmc', 'drivers/rtc/rtc-macsmc.kunitconfig', False, ['drivers/rtc/rtc-macsmc*', 'drivers/mfd/macsmc*'], []),
+    ('rtc-apple-pmu', 'drivers/rtc/rtc-apple-pmu.kunitconfig', False, ['drivers/rtc/rtc-apple-pmu*'], []),
     ('macsmc-hwmon', 'drivers/hwmon/macsmc-hwmon.kunitconfig', False,
      ['drivers/hwmon/macsmc-hwmon*', 'drivers/mfd/macsmc*'], []),
     ('apple-aon-ptd', 'drivers/hwmon/apple-aon-ptd.kunitconfig', False, ['drivers/hwmon/apple-aon-ptd*'], []),
