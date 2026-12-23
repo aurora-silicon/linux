@@ -386,11 +386,6 @@ impl ForeignTsWriters {
         self.prune();
         core::array::from_fn(|i| self.fences[i].clone())
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn has_pending(&mut self) -> bool {
-        self.prune();
-        self.fences.iter().any(Option::is_some)
-    }
 }
 
 pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[DecodedCmd]) -> bool {
@@ -7640,11 +7635,6 @@ impl<T> Fifo<T> {
         self.head += 1;
         v
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn take_all(&mut self) -> impl Iterator<Item = T> {
-        self.head = 0;
-        core::mem::take(&mut self.slots).into_iter().flatten()
-    }
 }
 
 const ABANDON_GRACE_NS: u64 = 2_000_000;
@@ -7654,7 +7644,7 @@ const REPLAY_STALL_NS: u64 = 10_000_000_000;
 /// Tier 3 kicks submit synchronously: an empty backlog pass always ends idle.
 const TIER3_EMPTY_BACKLOG_NEXT: Next = Next::Idle;
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn tier3_empty_backlog_terminates() -> bool {
     matches!(TIER3_EMPTY_BACKLOG_NEXT, Next::Idle)
 }

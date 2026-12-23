@@ -2123,8 +2123,9 @@ mod tests {
         );
         // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
         for (f, v) in [(&f5, 5), (&f6, 6), (&f7, 7), (&f8, 8)] {
-            tl.arm(ok!(shim::TimelineNode::new()), f, v);
+            tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, f, f, v);
         }
         eqs!(page.completed_timeline => 0, sb.retire_hardirq(s7, 1) => 2,
             page.completed_timeline => 0, sa.retire_hardirq(s5, 1) => 1,
@@ -3917,7 +3918,7 @@ mod tests {
         eqs!(q_w.take(false, 0, &mut deps) => 1);
         q_for.record(&q_w);
         let pending = q_for.first_pending();
-        checks!(pending.is_some(), q_for.has_pending(), !slot_q.host_timestamps_pending());
+        checks!(pending.is_some(), !slot_q.host_timestamps_pending());
         eqs!(pending.as_ref().map(|f| f.raw()) => Some(f_p.raw()));
         let (f_q1, s_q1) = ok!(slot_q.push(false));
         let exp_q = |f: &kernel::dma_fence::Fence, ts| {
@@ -3939,7 +3940,7 @@ mod tests {
         let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
         eqs!(slot_p.retire_hardirq(s_p, 1) => 1);
         checks!(shim::fence_is_signaled(out_q1.raw()), !shim::fence_is_signaled(out_q2.raw()),
-            q_for.first_pending().is_none(), !q_for.has_pending(),
+            q_for.first_pending().is_none(),
             untaken.settled(true, 0, src_p.gen), !untaken.has_host_ts(),
             q_w.settled(false, 0, src_p.gen), !q_w.has_host_ts(),
             r_w.adopt(&out_q2, VM, false), !r_w.has_host_ts());
@@ -5238,9 +5239,7 @@ mod tests {
         for i in 1000..1600u32 { push(&mut f, i); }
         for i in 500..1600u32 { eqs!(f.pop_front() => Some(i)); }
         checks!(f.is_empty()); ok!(f.reserve()); checks!(f.push_front(7).is_ok()); push(&mut f, 8);
-        let mut all = [0u32; 2];
-        for (slot, v) in all.iter_mut().zip(f.take_all()) { *slot = v; }
-        eqs!(all => [7, 8]); checks!(f.is_empty());
+        eqs!(f.pop_front() => Some(7), f.pop_front() => Some(8)); checks!(f.is_empty());
     }
 
     #[test] fn test_requeue_after_drain_keeps_kick() {
@@ -16926,7 +16925,7 @@ mod tests {
         eqs!(foreign_slot.retire_hardirq(s_for, 0) => 1);
         checks!(
             tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign).is_none(),
-            !foreign.has_pending(),
+            foreign.first_pending().is_none(),
         );
     }
 

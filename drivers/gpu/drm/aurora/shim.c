@@ -209,8 +209,6 @@ void *aurora_shim_timeline_alloc(u64 *completed_ptr);
 void aurora_shim_timeline_detach(void *timeline);
 void *aurora_shim_timeline_node_alloc(void);
 void aurora_shim_timeline_node_free(void *node);
-void aurora_shim_timeline_arm(void *timeline, void *node,
-			      struct dma_fence *fence, u64 point);
 void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct drm_syncobj *syncobj,
 				      struct dma_fence *chain_fence,
@@ -2348,12 +2346,6 @@ static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
 
 	if (dma_fence_add_callback(fence, &node->cb, aurora_timeline_cb))
 		aurora_timeline_part_done(node);
-}
-
-void aurora_shim_timeline_arm(void *p, void *prealloc,
-			      struct dma_fence *fence, u64 point)
-{
-	aurora_timeline_arm_inner(p, prealloc, fence, NULL, NULL, point);
 }
 
 void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
