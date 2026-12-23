@@ -296,9 +296,9 @@ The module parameter ``stats=0`` removes ``ane_stats`` on H13 and H14. See
 Documentation/ABI/testing/sysfs-class-accel-ane and
 Documentation/ABI/testing/sysfs-driver-ane-performance.
 
-Do not write to ``firmware_stage`` while the accel node exists. It is never
-needed, and before the first request it breaks the start of the firmware,
-because the driver does not refuse it.
+While the accel node exists, the driver refuses a write to ``firmware_stage``
+with ``-EBUSY``. It is never needed then: the first request starts the
+firmware.
 
 In debugfs:
 
