@@ -1808,8 +1808,15 @@ static int t6041_sleep_begin(suspend_state_t state)
 	return 0;
 }
 
+/* Asked before anything is frozen: a deep sleep a driver would refuse goes to s2idle. */
+static bool t6041_sleep_deep_vetoed(void)
+{
+	return apple_sleep_driver_vetoes_deep(t6041_sleep->dev);
+}
+
 static const struct platform_suspend_ops t6041_sleep_ops = {
 	.valid = suspend_valid_only_mem,
+	.deep_vetoed = t6041_sleep_deep_vetoed,
 	.begin = t6041_sleep_begin,
 	.wake = t6041_sleep_wake,
 	.end = t6041_sleep_end,
@@ -2788,6 +2795,9 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "cannot control CPU power\n");
 	}
 	apple_sleep_set_commit_stops_coprocs(true);
+	/* Same layout as struct aura_s2r_mailbox: GPU sleep reads aura's resume count from it. */
+	static_assert(sizeof(struct t6041_s2r_mailbox) == 4 * sizeof(u64));
+	apple_sleep_set_external_resume_mailbox(s->mbox);
 	suspend_set_ops(&t6041_sleep_ops);
 	dev_info(dev, "T6041 deep sleep at EL2 through aura's S2R mailbox\n");
 	return 0;

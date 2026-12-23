@@ -25,6 +25,7 @@ const REGISTERED_PROP: &CStr = c"apple,sep-shmem-registered-iova";
 const CHOSEN_PATH: &CStr = c"/chosen";
 const PREBOOT_UUID_PROP: &CStr = c"apfs-preboot-uuid";
 const NO_SENSOR_PROP: &CStr = c"apple,no-biometric-sensor";
+const FIRMWARE_GATED_SENSOR_PROP: &CStr = c"apple,firmware-gated-biometric-sensor";
 
 pub(crate) struct DtNode(*mut bindings::device_node);
 
@@ -160,9 +161,10 @@ pub(crate) fn sep_node() -> Option<DtNode> {
 
 /// Whether the machine has no fingerprint sensor on the SEP: either the
 /// board's device tree carries `apple,no-biometric-sensor` on the SEP node,
-/// or the J700 firmware handoff withheld the sensor's SPI controller by
-/// leaving it disabled. On other platforms a disabled sensor node is still
-/// enabled at the first open of `/dev/sep-bio`.
+/// or the SEP node carries `apple,firmware-gated-biometric-sensor` and the
+/// firmware handoff withheld the sensor's SPI controller by leaving it
+/// disabled. On other platforms a disabled sensor node is still enabled at
+/// the first open of `/dev/sep-bio`.
 pub(crate) fn no_biometric_sensor() -> bool {
     let has_prop = sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP));
     biometric_sensor_absent(
@@ -241,7 +243,7 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     let need_offset = !dart.has_property(DMA_OFFSET_PROP);
     let need_range = !dart.has_property(DMA_RANGE_PROP);
 
-    pr_info!(
+    pr_debug!(
         "apple_sep: SEP DART state: enabled={}, apple,dma-offset present={}, apple,dma-range present={}\n",
         dart_available,
         !need_offset,
@@ -273,22 +275,22 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
             }
             Ok(queued)
         })?;
-        pr_info!(
+        pr_debug!(
             "apple_sep: SEP DART changeset applied ({}, status okay)\n",
             window.name
         );
     } else {
-        pr_info!("apple_sep: SEP DART already enabled and configured\n");
+        pr_debug!("apple_sep: SEP DART already enabled and configured\n");
     }
 
     if sep.is_available() {
-        pr_info!("apple_sep: SEP node already enabled\n");
+        pr_debug!("apple_sep: SEP node already enabled\n");
     } else {
         with_changeset(|cs| {
             queue_status_okay(cs, &sep)?;
             Ok(true)
         })?;
-        pr_info!("apple_sep: SEP node enabled; platform device should now exist\n");
+        pr_debug!("apple_sep: SEP node enabled; platform device should now exist\n");
     }
 
     Ok(())
@@ -483,17 +485,17 @@ unsafe fn add_u32(
     }
 }
 
-// The public J700 DTS enables SPI2. A disabled controller at handoff is a
-// firmware hardware-presence decision; older platforms still need activation.
-fn sensor_controller_refused_for(is_j700: bool, controller_available: bool) -> bool {
-    is_j700 && !controller_available
+// When the SEP node carries `apple,firmware-gated-biometric-sensor`, the board
+// DTS enables the sensor SPI controller by default and a disabled controller at
+// handoff is a firmware hardware-presence decision; older platforms still need
+// activation at first open.
+fn sensor_controller_refused_for(firmware_gated: bool, controller_available: bool) -> bool {
+    firmware_gated && !controller_available
 }
 
 fn sensor_controller_refused(controller: &DtNode) -> bool {
-    sensor_controller_refused_for(
-        crate::profile::machine_has(b"apple,j700"),
-        controller.is_available(),
-    )
+    let firmware_gated = sep_node().is_some_and(|sep| sep.has_property(FIRMWARE_GATED_SENSOR_PROP));
+    sensor_controller_refused_for(firmware_gated, controller.is_available())
 }
 
 fn biometric_sensor_absent(has_no_sensor_prop: bool, controller_withheld: bool) -> bool {
@@ -507,7 +509,7 @@ fn sensor_controller_withheld(base: u64) -> bool {
     controller.is_some_and(|c| sensor_controller_refused(&c))
 }
 
-/// Returns false when the bootloader explicitly withheld J700's controller.
+/// Returns false when the bootloader explicitly withheld a firmware-gated controller.
 pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
     // A machine that describes the sensor in its own device tree (compatible
     // apple,mesa-fingerprint) is handled machine-agnostically: enable that node
@@ -522,7 +524,7 @@ pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
         if sensor_controller_refused(&controller) {
             return Ok(false);
         }
-        pr_info!(
+        pr_debug!(
             "apple_sep: sensor node present in the device tree; enabling it and its SPI bus\n"
         );
         return with_changeset(|cs_handle| {
@@ -628,21 +630,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn j700_disabled_controller_marks_sensor_absent() {
+    fn firmware_gated_disabled_controller_marks_sensor_absent() {
         assert!(sensor_controller_refused_for(true, false));
         assert!(biometric_sensor_absent(false, true));
     }
 
     #[test]
-    fn j700_enabled_controller_keeps_sensor_present() {
+    fn firmware_gated_enabled_controller_keeps_sensor_present() {
         assert!(!sensor_controller_refused_for(true, true));
         assert!(!biometric_sensor_absent(false, false));
     }
 
     #[test]
-    fn non_j700_disabled_controller_still_activates_at_open() {
+    fn non_firmware_gated_disabled_controller_still_activates_at_open() {
         assert!(!sensor_controller_refused_for(false, false));
         assert!(!sensor_controller_refused_for(false, true));
         assert!(biometric_sensor_absent(true, false));
+    }
+}
+
+/// Absence is the legacy boot path. Never treat a malformed handoff as absent.
+pub(crate) fn sep_handoff() -> Result<Option<crate::handoff::SepHandoff>> {
+    // A cold restore must attach from scratch, even if /chosen survived.
+    if crate::pm::handoff_invalidated() {
+        return Ok(None);
+    }
+    // SAFETY: the path is NUL-terminated and a returned reference belongs to us.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            c"/chosen/aurora,sep-handoff".as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let node = DtNode(raw);
+    crate::handoff::SepHandoff::parse(|name| node.bytes(name)).map(Some)
+}
+
+impl DtNode {
+    fn bytes(&self, name: &CStr) -> Result<&[u8]> {
+        let mut len = 0;
+        // SAFETY: the node is referenced, the name terminated and len writable.
+        let data = unsafe { bindings::of_get_property(self.0, name.as_char_ptr(), &mut len) };
+        // Early v1 producers saved only IDs. Missing or empty is equivalent
+        // to no messages; the parser validates every nonempty array.
+        if name == c"discovered-messages" && len == 0 {
+            return Ok(&[]);
+        }
+        if data.is_null() || len <= 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: OF keeps even replaced properties until node release. This
+        // slice borrows the node and covers only the returned property bytes.
+        Ok(unsafe { core::slice::from_raw_parts(data.cast(), len as usize) })
     }
 }

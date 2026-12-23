@@ -2065,6 +2065,7 @@
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(ps_atc2_usb_aon): power-controller@a0 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xa0 4>;
@@ -2082,6 +2083,7 @@
 		label = DIE_LABEL(atc3_usb_aon);
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
+#endif
 
 	DIE_NODE(ps_mtp_fabric): power-controller@b0 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -2130,6 +2132,7 @@
 		power-domains = <&DIE_NODE(ps_atc1_common)>;
 	};
 
+#if DIE_NO == 0 || defined(APPLE_T6022_DIE1_ATC23)
 	DIE_NODE(ps_atc2_usb): power-controller@d8 {
 		compatible = "apple,t6020-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xd8 4>;
@@ -2147,6 +2150,7 @@
 		label = DIE_LABEL(atc3_usb);
 		power-domains = <&DIE_NODE(ps_atc3_common)>;
 	};
+#endif
 
 #if 0
 	/* MTP stuff is self-managed */

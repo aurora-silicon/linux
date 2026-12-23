@@ -3,7 +3,7 @@
 """The generated GPU InitData tables must equal the hand-written tables.
 
 Control: every binding of tools/aurora-fwabi/gpu-fw-gen.py finds its driver
-constant under drivers/gpu/drm/asahi and checks it, each bound GPU of
+constant under drivers/gpu/drm/{asahi,aurora} and checks it, each bound GPU of
 each build is checked, and the generated Rust constants parse back to the
 driver layout. Mutations prove the check reads each kind of fact: a changed policy
 size, a flipped version-word bit, a changed secondary kind, a changed struct
@@ -40,7 +40,44 @@ MUTATIONS = {
     # A shared layout smaller than the firmware requires must fail.
     'g17p-policy-under': lambda f: chip(f, 'G17P')['allocation_sizes'].__setitem__(4, '0x7868'),
     'flip-g15-word': lambda f: chip(f, 'G15S').update(version_word=hex(int(chip(f, 'G15S')['version_word'], 16) ^ 1 << 20)),
+    'g15c-as-g15s': lambda f: chip(f, 'G15C').update(version_word=chip(f, 'G15S')['version_word']),
 }
+
+
+def check_aurora(index, builds, work):
+    root = gen.ASAHI.parent / 'aurora'
+    bindings = gen.AURORA_BINDINGS
+    errors, used = gen.check(index, builds, root, bindings)
+    assert not errors, errors
+    assert {('25G76', 'G17P'), ('26B123', 'G17P'), ('26B123', 'G16X')} <= used
+
+    for build in ('25G76', '26B123'):
+        chips = builds[build]
+        changed = dict(chips, G17P=dict(chips['G17P'], word=chips['G17P']['word'] ^ 1))
+        errors, _ = gen.check(index, {**builds, build: changed}, root, bindings)
+        assert len(errors) == 1 and f'facts {build} G17P word' in errors[0], errors
+
+    # Flip each driver word independently. Shared words must fail for
+    # every bound profile, even with the correct declaration in a comment.
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        files = {path: (root / path).read_text() for path, *_ in bindings}
+        for path, src in files.items():
+            (Path(tmp) / path).write_text(src)
+        words = {(path, name) for path, name, *_ in bindings}
+        for path, name in sorted(words):
+            src = files[path]
+            value = gen.driver_value(src, name, 'u64')
+            decl = re.search(rf'^pub\(crate\) const {name}: u64 = .*?;', src, re.M)[0]
+            changed = f'// {decl}\npub(crate) const {name}: u64 = {value ^ 1:#x};'
+            target = Path(tmp) / path
+            target.write_text(src.replace(decl, changed, 1))
+            errors, _ = gen.check(index, builds, Path(tmp), bindings)
+            target.write_text(src)
+            expected = {(b, g) for p, n, _, b, g, _ in bindings if (p, n) == (path, name)}
+            assert len(errors) == len(expected), (name, errors)
+            for build, gpu in expected:
+                assert any(f'{path}: {name} =' in e and f'facts {build} {gpu} word' in e for e in errors), errors
+    print(f'PASS: {len(bindings)} Aurora bindings, {len(words)} root word mutations rejected')
 
 
 def main():
@@ -61,7 +98,8 @@ def main():
     assert not errors, 'the facts differ from the driver tables'
     bound = {(b, g) for _, _, _, b, g, _ in gen.BINDINGS}
     assert used == bound, f'unchecked bindings: {bound - used}'
-    assert {'G15G', 'G15S', 'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    assert {'G15C', 'G15G', 'G15S', 'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    check_aurora(index, builds, work)
     text = gen.emit(index, builds)
     # The short policy belongs to the image. The driver encodes the common
     # policy and keeps the image-specific region C and table length.

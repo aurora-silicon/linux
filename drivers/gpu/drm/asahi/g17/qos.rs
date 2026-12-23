@@ -24,6 +24,23 @@ const _: () = {
     assert!(DataMaster::Compute as usize == crate::usage::Engine::Compute as usize);
 };
 
+/// Quarantines of render pairs and compute queues with work, counted ([`note_quarantine`]).
+static QUARANTINES: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that a render pair or compute queue was quarantined with work. Its commands leave the
+/// idle check, and they may never complete, so no completion runs an event pass for them: the
+/// caller's event pass, or one it queues ([`quarantines`]), leaves their QIDs out of the busy
+/// share ([`Accounting::set_quarantined`]).
+pub(crate) fn note_quarantine() {
+    QUARANTINES.fetch_add(1, Ordering::Release);
+}
+
+/// The count of [`note_quarantine`] calls: the busy share and the event worker each act once
+/// for every change of it.
+pub(crate) fn quarantines() -> u64 {
+    QUARANTINES.load(Ordering::Acquire)
+}
+
 /// Atomic views retain the allocation borrow and never borrow firmware words
 /// as ordinary mutable memory. The arrays are disjoint apart from the explicit
 /// data-master time/count indexing in `times_and_counts`.
@@ -102,6 +119,8 @@ pub(crate) struct Accounting {
     /// Monotonic start timestamp (ns) of each active QID's oldest unretired command,
     /// advanced when a command completes with more work still in flight on that QID.
     qid_since_ns: [u64; fw::QUEUES],
+    /// Bitmask of active QIDs whose queue is quarantined ([`Self::set_quarantined`]).
+    quarantined_qids: u128,
     /// The table's rows and counts as last stored, indexed as in [`View`]. Only the host
     /// writes them, so a publication counts on from these instead of reading them back.
     rows: [[u8; 8]; fw::QUEUES],
@@ -118,6 +137,7 @@ impl Accounting {
             dm_by_qid: [0; fw::QUEUES],
             active_qids: 0,
             qid_since_ns: [0; fw::QUEUES],
+            quarantined_qids: 0,
             rows: [[0; 8]; fw::QUEUES],
             queue_submitted: [0; fw::QUEUES],
             owner_submitted: [0; fw::QUEUES],
@@ -244,6 +264,8 @@ impl Accounting {
                 self.qid_since_ns[qid] = now_ns;
                 self.active_qids |= 1u128 << qid;
             }
+            // Only a queue in service publishes.
+            self.quarantined_qids &= !(1u128 << qid);
             self.in_flight[qid] += 1;
             self.dm_in_flight[dm] += 1;
             self.dm_by_qid[qid] = owner.data_master;
@@ -347,6 +369,7 @@ impl Accounting {
             if self.in_flight[qid] == 0 {
                 self.qid_since_ns[qid] = 0;
                 self.active_qids &= !(1u128 << qid);
+                self.quarantined_qids &= !(1u128 << qid);
             } else if !cancelled {
                 if let Some(sample) = now_ns.take() {
                     sampled_now = sample().max(1);
@@ -361,11 +384,26 @@ impl Accounting {
         Ok(())
     }
 
+    /// Leaves the active QIDs in `qids` out of [`Self::oldest_in_flight`]. A quarantined
+    /// queue's commands already failed to their client, and they may never retire (a lost
+    /// stamp keeps the pair until its context is killed): their start time would otherwise read
+    /// as one command running for the rest of the boot. Their counts and rows stay as
+    /// published, for the firmware and for [`Self::forget`]. QIDs in `keep` retain their
+    /// earlier state: the caller could not see their queue. A QID leaves the mask when its last
+    /// command completes or it publishes again. Returns whether a QID was newly left out.
+    pub(crate) fn set_quarantined(&mut self, qids: u128, keep: u128) -> bool {
+        let quarantined = (qids | (self.quarantined_qids & keep)) & self.active_qids;
+        let added = quarantined & !self.quarantined_qids != 0;
+        self.quarantined_qids = quarantined;
+        added
+    }
+
     /// Oldest unretired command timestamp (monotonic ns) per engine
     /// (vertex, fragment, compute), or 0 when that engine has none in flight.
+    /// Quarantined QIDs ([`Self::set_quarantined`]) do not count.
     pub(crate) fn oldest_in_flight(&self) -> [u64; crate::usage::NUM_ENGINES] {
         let mut oldest = [0u64; crate::usage::NUM_ENGINES];
-        let mut mask = self.active_qids;
+        let mut mask = self.active_qids & !self.quarantined_qids;
         while mask != 0 {
             let qid = mask.trailing_zeros() as usize;
             mask &= mask - 1;

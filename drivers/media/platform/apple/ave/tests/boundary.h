@@ -18,6 +18,7 @@ struct ave_dev {
 	bool mctf_pool_crc_valid;
 	bool witness_unusable;
 	u32 mctf_pool_changed;
+	int usage;
 };
 
 struct ave_ctx {
@@ -56,10 +57,16 @@ struct vb2_v4l2_buffer {
 	struct vb2_buffer { int unused; } vb2_buf;
 };
 
-static struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+static struct ave_vb2_mem *ave_vb2_get_plane(struct vb2_buffer *vb,
+					     unsigned int plane)
 {
 	assert(vb);
+	(void)plane;
 	return NULL;
+}
+static struct ave_vb2_mem *ave_vb2_get(struct vb2_buffer *vb)
+{
+	return ave_vb2_get_plane(vb, 0);
 }
 static void ave_vb2_put(void *mem) { assert(!mem); }
 
@@ -134,3 +141,6 @@ static void ave_debugfs_save(struct ave_dev *ave, enum ave_codec codec,
 			     enum ave_image kind, const void *cmd, size_t len)
 {
 }
+
+static inline void ave_usage_frame_begin(int *u) { }
+static inline void ave_usage_frame_done(int *u) { }

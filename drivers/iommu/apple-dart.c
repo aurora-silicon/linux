@@ -16,6 +16,7 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/crash_dump.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/dev_printk.h>
@@ -43,6 +44,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_iommu.h>
+#include <linux/of_pci.h>
 #include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
@@ -422,7 +424,9 @@ struct apple_dart {
 	 * raises it again: a hibernation .restore defers to apple_dart_display_restore().
 	 */
 	bool display_unpowered;
+	bool display_irq_disabled;
 	bool restore_pending;
+	bool restore_resume_pending;
 	bool sleep_clears_lock;
 	DECLARE_BITMAP(display_tcr_four, DART_MAX_STREAMS);
 	bool display_tcr_cached;
@@ -580,6 +584,25 @@ struct apple_dart {
 	/* Resources reachable by a retained domain outlive device removal. */
 	bool retained;
 	bool retained_mtp;
+	bool retained_mtp_translated;
+	bool retained_mtp_narrow;
+	bool retained_mtp_narrowed;
+	/*
+	 * A narrowed live coprocessor DART stays active across committed deep
+	 * sleep while DRAM (and its page tables) is powered down. It enters
+	 * DART pass-through (keeping the loader's DAPF) only across the
+	 * committed sleep and restores narrowed translation on return.
+	 */
+	bool sleep_passthrough_active;
+	bool sleep_passthrough_failed;
+	bool sleep_passthrough_lost;
+	bool sleep_passthrough_log_err;
+	bool sleep_passthrough_entry_err;
+	bool sleep_passthrough_err_ttbr;
+	u16 sleep_passthrough_err_sid;
+	u32 sleep_passthrough_entry_tcr0;
+	u32 sleep_passthrough_err_got;
+	u32 sleep_passthrough_err_want;
 	/* Cold ANE owns SID0 only; all other streams remain inherited. */
 	bool cold_ane;
 	u16 managed_sids;
@@ -621,6 +644,7 @@ struct apple_dart {
 
 	u32 save_tcr[DART_MAX_STREAMS];
 	u32 save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
+	bool state_saved;
 	/* A locked DART's lock word and stream enables, see apple_dart_hw.sleep_clears_lock */
 	u32 save_lock;
 	u32 save_enable[DART_MAX_STREAMS / 32];
@@ -633,6 +657,9 @@ struct apple_dart {
 	struct apple_dart_fw_root *locked_fw[DART_MAX_STREAMS][DART_MAX_TTBR];
 	/* Firmware's subtrees in a four-level locked root (TTBR 0 only). */
 	struct apple_dart_fw_tree *locked_fw_tree[DART_MAX_STREAMS];
+	/* Cached TCR_4LEVEL state for streams mapped via locked_ttbr. */
+	DECLARE_BITMAP(locked_tcr_valid, DART_MAX_STREAMS);
+	DECLARE_BITMAP(locked_tcr_four, DART_MAX_STREAMS);
 	/*
 	 * First DVA of the window of the domain using each locked stream.  The
 	 * window can be the client's own (apple,dma-range on the client node)
@@ -909,6 +936,8 @@ struct apple_dart_atomic_stream_map {
  * @fw_sidmap: streams whose locked firmware roots the domain imported at
  *             finalization, per entry of @stream_maps; unlike @stream_maps
  *             they are known before any device is attached
+ * @fw_mapped_ttbrs: bitmask of locked TTBR slots newly mapped by this domain
+ *                   during finalization, per entry of @stream_maps
  * @domain: core iommu domain pointer
  */
 struct apple_dart_domain {
@@ -926,6 +955,7 @@ struct apple_dart_domain {
 	struct mutex init_lock;
 	struct apple_dart_atomic_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
 	DECLARE_BITMAP(fw_sidmap[MAX_DARTS_PER_DEVICE], DART_MAX_STREAMS);
+	u8 fw_mapped_ttbrs[MAX_DARTS_PER_DEVICE];
 
 	struct iommu_domain domain;
 };
@@ -971,7 +1001,7 @@ static const struct iommu_ops apple_dart_iommu_ops;
 static bool apple_dart_fault_pending(struct apple_dart *dart);
 static bool apple_dart_is_locked(struct apple_dart *dart);
 
-/* The machine's first compatible string, for log lines that name the board. */
+/* The first root compatible identifies the board, before any SoC fallbacks. */
 static const char *apple_dart_board(void)
 {
 	struct device_node *root = of_find_node_by_path("/");
@@ -1130,22 +1160,28 @@ static bool apple_dart_fw_handoff_enabled(const struct apple_dart *dart)
 }
 
 /*
- * Whether an available display subsystem, the component master the DRM driver
- * binds and the loader walks for the scan-out DARTs it hands off, lists a
- * stream of @np in its iommus: the display pipe scans out through this DART.
+ * Whether a display subsystem, the component master the DRM driver binds and
+ * the loader walks for the scan-out DARTs it hands off, lists a stream of @np
+ * in its iommus: the display pipe scans out through this DART.
  * On J700 that is disp0 and dispext0, on J815 disp0, dispext0 and dispext1.
  * The DCP and DCPEXT firmware DARTs are named only by their coprocessors, and
  * a PCIe device such as the Wi-Fi reaches its DART through its host bridge's
  * iommu-map.
+ *
+ * With @available, only a display subsystem that is available counts. The
+ * probe asks without it: the staged T6041 display gate holds the subsystem
+ * back as "disabled" until the DARTs its iommus name are bound and sets it to
+ * "okay" only then, so every scan-out DART of such a Mac probes while the
+ * subsystem is still disabled.
  */
-static bool apple_dart_display_scanout(struct device_node *np)
+static bool apple_dart_display_scanout(struct device_node *np, bool available)
 {
 	struct of_phandle_args args;
 	bool match;
 	int i;
 
 	for_each_compatible_node_scoped(display, NULL, "apple,display-subsystem") {
-		if (!of_device_is_available(display))
+		if (available && !of_device_is_available(display))
 			continue;
 		for (i = 0; !of_parse_phandle_with_args(display, "iommus", "#iommu-cells",
 							i, &args); i++) {
@@ -1169,7 +1205,7 @@ static bool apple_dart_hib_defer_reimport(struct device_node *np)
 	struct of_phandle_args args;
 	int i;
 
-	if (apple_dart_display_scanout(np))
+	if (apple_dart_display_scanout(np, true))
 		return true;
 
 	for_each_compatible_node_scoped(pmp, NULL, "apple,t6000-pmp-v2") {
@@ -1611,14 +1647,38 @@ static phys_addr_t apple_dart_fw_tree_phys(const struct apple_dart *dart,
 	return phys;
 }
 
+static int
+apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
+				     bool range, u64 start, u64 end);
+
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 				    u64 lo, u64 hi);
+
+static int
+apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx);
+
+static void apple_dart_filter_unowned_sids(struct apple_dart_stream_map *stream)
+{
+	struct apple_dart *dart = stream->dart;
+	unsigned long flags;
+	int sid;
+
+	spin_lock_irqsave(&dart->lock, flags);
+	for_each_set_bit(sid, stream->sidmap, dart->num_streams) {
+		if (dart->locked_cfg[sid])
+			__clear_bit(sid, stream->sidmap);
+	}
+	spin_unlock_irqrestore(&dart->lock, flags);
+}
 
 static int
 apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 {
 	struct apple_dart *dart = stream_map->dart;
-	int sid;
+	DECLARE_BITMAP(mapped, DART_MAX_STREAMS);
+	int sid, ret = 0;
+
+	bitmap_zero(mapped, dart->num_streams);
 
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
 		struct apple_dart_fw_tree *tree = NULL;
@@ -1627,20 +1687,25 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		u32 ttbr;
 		phys_addr_t phys;
 		u64 *l1_tbl, *owned;
+		bool four;
 
 		if (dart->locked_ttbr[sid][idx])
 			continue;
+		four = dart->hw->tcr_4level &&
+		       (apple_dart_readl(dart, DART_TCR(dart, sid)) & dart->hw->tcr_4level);
 		/* The matched firmware handoff exports three-level tables only. */
-		if (dart->fw_handoff && dart->hw->tcr_4level &&
-		    (apple_dart_readl(dart, DART_TCR(dart, sid)) & dart->hw->tcr_4level))
-			return -EINVAL;
+		if (dart->fw_handoff && four) {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
 
 		ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, idx));
 
 		if (!(ttbr & dart->hw->ttbr_valid)) {
 			dev_err(dart->dev, "Invalid ttbr[%u] for locked dart\n",
 				idx);
-			return -EIO;
+			ret = -EIO;
+			goto err_unmap;
 		}
 
 		ttbr &= ~dart->hw->ttbr_valid;
@@ -1649,24 +1714,30 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 			ttbr >>= dart->hw->ttbr_addr_field_shift;
 		phys = ((phys_addr_t) ttbr) << dart->hw->ttbr_shift;
 
-		if (dart->fw_handoff && !apple_dart_fw_table_ram(dart, phys))
-			return -EINVAL;
+		if (dart->fw_handoff && !apple_dart_fw_table_ram(dart, phys)) {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
 
 		l1_tbl = devm_memremap(dart->dev, phys, dart->pgsize,
 				       MEMREMAP_WB);
-		if (IS_ERR(l1_tbl))
-			return PTR_ERR(l1_tbl);
+		if (IS_ERR(l1_tbl)) {
+			ret = PTR_ERR(l1_tbl);
+			goto err_unmap;
+		}
 
 		owned = devm_kzalloc(dart->dev, dart->pgsize, GFP_KERNEL);
 		if (!owned) {
 			devm_memunmap(dart->dev, l1_tbl);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto err_unmap;
 		}
 		fw = apple_dart_snapshot_fw_root(dart, sid, l1_tbl);
 		if (IS_ERR(fw)) {
 			devm_kfree(dart->dev, owned);
 			devm_memunmap(dart->dev, l1_tbl);
-			return PTR_ERR(fw);
+			ret = PTR_ERR(fw);
+			goto err_unmap;
 		}
 		if (!idx)
 			tree = apple_dart_snapshot_fw_tree(dart, sid, l1_tbl);
@@ -1675,12 +1746,26 @@ apple_dart_hw_map_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx)
 		dart->locked_ttbr[sid][idx] = l1_tbl;
 		dart->locked_fw[sid][idx] = fw;
 		dart->locked_phys[sid][idx] = phys;
+		__assign_bit(sid, dart->locked_tcr_four, four);
+		__set_bit(sid, dart->locked_tcr_valid);
 		if (!idx)
 			dart->locked_fw_tree[sid] = tree;
 		spin_unlock_irqrestore(&dart->lock, flags);
+		__set_bit(sid, mapped);
 	}
 
 	return 0;
+
+err_unmap:
+	if (!bitmap_empty(mapped, dart->num_streams)) {
+		struct apple_dart_stream_map undo = { .dart = dart };
+
+		bitmap_copy(undo.sidmap, mapped, dart->num_streams);
+		apple_dart_filter_unowned_sids(&undo);
+		if (!bitmap_empty(undo.sidmap, dart->num_streams))
+			apple_dart_hw_unmap_locked_ttbr(&undo, idx);
+	}
+	return ret;
 }
 
 /*
@@ -1728,6 +1813,8 @@ apple_dart_hw_unmap_locked_ttbr(struct apple_dart_stream_map *stream_map, u8 idx
 		if (!idx) {
 			tree = dart->locked_fw_tree[sid];
 			dart->locked_fw_tree[sid] = NULL;
+			__clear_bit(sid, dart->locked_tcr_valid);
+			__clear_bit(sid, dart->locked_tcr_four);
 		}
 		spin_unlock_irqrestore(&dart->lock, flags);
 		/* Once per stream: the error is never cleared. */
@@ -2121,7 +2208,10 @@ static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 			end = find_next_bit(fw_slots, last + 1, i) - 1;
 			start = max(start_dva, base + ((u64)i << slot_shift));
 			stop = min(end_dva, base + ((u64)(end + 1) << slot_shift) - 1);
-			ret = apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
+			ret = dart->hw->gen3 ?
+			      apple_dart_gen3_hw_tlb_command_range(&stream, true,
+								   start, stop) :
+			      apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
 								    start, stop);
 			if (ret)
 				break;
@@ -2135,26 +2225,56 @@ next:
 }
 
 #define DART_GEN3_TLBI_ROUTE		0x4604
-#define DART_GEN3_TLBI_VALID		BIT_ULL(60)
+#define DART_GEN3_TLBI_OP		GENMASK_ULL(63, 60)
+#define DART_GEN3_TLBI_OP_ALL		0x0ULL
+#define DART_GEN3_TLBI_OP_SID		0x1ULL
+#define DART_GEN3_TLBI_OP_RANGE		0x3ULL
 #define DART_GEN3_TLBI_ROUTE_FIELD	GENMASK_ULL(59, 56)
 #define DART_GEN3_TLBI_SID		GENMASK_ULL(55, 48)
+#define DART_GEN3_TLBI_ADDR		GENMASK_ULL(41, 14)
+
+/*
+ * Multiple Gen3 DARTs can share the same TLBI aperture slot (distinguished by
+ * tlbi_route at 0x4604). Serialize aperture writes and the following TLBI
+ * broadcast so concurrent flushes across DARTs cannot race between stp and
+ * tlbi vale1os.
+ */
+static DEFINE_SPINLOCK(apple_dart_gen3_tlbi_lock);
 
 /*
  * Gen3 DARTs (T8152) are owned by the SPTM, and their TLB command register at
- * 0x80 answers translation queries instead of flushing. A stream is
- * invalidated the way iBoot does it: write a 128-bit payload (valid, route,
- * SID) to the shared TLBI aperture, then broadcast a TLBI, which the DART
- * snoops and applies to that stream.
+ * 0x80 answers translation queries instead of flushing. Invalidations write a
+ * 128-bit (lo, hi) payload to the shared TLBI aperture, then broadcast a TLBI
+ * which the DART snoops and applies:
+ *  - OP_SID (0x1): whole-stream invalidate (hi = 0)
+ *  - OP_RANGE (0x3): inclusive 16 KiB-aligned [start, end] DVA range for one SID
  */
 static int
-apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
+apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
+				     bool range, u64 start, u64 end)
 {
 	struct apple_dart *dart = stream_map->dart;
 	unsigned long flags;
 	u64 hcr = 0;
 	int sid;
 
-	spin_lock_irqsave(&dart->lock, flags);
+	if (range) {
+		u64 first = start & DART_GEN3_TLBI_ADDR;
+		u64 last = end & DART_GEN3_TLBI_ADDR;
+
+		/*
+		 * Gen3 OP_RANGE encodes 42-bit DVAs; fall back to whole-stream
+		 * OP_SID rather than failing retirement on a wider 4-level span.
+		 */
+		if (start >= BIT_ULL(42) || end >= BIT_ULL(42) || first > last) {
+			range = false;
+		} else {
+			start = first;
+			end = last;
+		}
+	}
+
+	spin_lock_irqsave(&apple_dart_gen3_tlbi_lock, flags);
 	/*
 	 * The DART snoops an EL1&0 TLBI, as iBoot and aura (EL2 without VHE)
 	 * issue it. A VHE kernel's TLBI VALE1OS targets EL2&0 while
@@ -2163,28 +2283,49 @@ apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
 	 */
 	if (is_kernel_in_hyp_mode()) {
 		hcr = read_sysreg(hcr_el2);
-		write_sysreg(hcr & ~HCR_TGE, hcr_el2);
+		write_sysreg(hcr & ~HCR_EL2_TGE, hcr_el2);
 		isb();
 	}
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		u64 lo = DART_GEN3_TLBI_VALID |
-			 FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
-			 FIELD_PREP(DART_GEN3_TLBI_SID, sid);
+		u64 lo, hi;
+
+		if (range) {
+			lo = FIELD_PREP(DART_GEN3_TLBI_OP, DART_GEN3_TLBI_OP_RANGE) |
+			     FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
+			     FIELD_PREP(DART_GEN3_TLBI_SID, sid) |
+			     start;
+			hi = end;
+		} else {
+			lo = FIELD_PREP(DART_GEN3_TLBI_OP, DART_GEN3_TLBI_OP_SID) |
+			     FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
+			     FIELD_PREP(DART_GEN3_TLBI_SID, sid);
+			hi = 0;
+		}
 
 		dma_wmb();
-		asm volatile("stp %0, xzr, [%1]\n"
+		asm volatile("stp %0, %1, [%2]\n"
 			     "dsb ish\n"
 			     ".inst 0xd50881bf\n" /* tlbi vale1os, xzr */
 			     "dsb osh\n"
-			     : : "r"(lo), "r"(dart->tlbi) : "memory");
+			     : : "r"(lo), "r"(hi), "r"(dart->tlbi) : "memory");
 	}
 	if (is_kernel_in_hyp_mode()) {
 		write_sysreg(hcr, hcr_el2);
 		isb();
 	}
-	spin_unlock_irqrestore(&dart->lock, flags);
+	spin_unlock_irqrestore(&apple_dart_gen3_tlbi_lock, flags);
 
 	return 0;
+}
+
+static int
+apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
+{
+	/* Keep out of firmware-held slots; see apple_dart_fw_invalidate(). */
+	if ((stream_map->dart->fw_mirror || stream_map->dart->fw_handoff) &&
+	    stream_map->dart->version >= 0x0202)
+		return apple_dart_fw_invalidate(stream_map, 0, U64_MAX);
+	return apple_dart_gen3_hw_tlb_command_range(stream_map, false, 0, 0);
 }
 
 static int
@@ -2498,7 +2639,8 @@ static void apple_dart_apply_own_tunables(struct apple_dart *dart)
 	}
 }
 
-static int apple_dart_hw_finish_reset(struct apple_dart *dart)
+static int __apple_dart_hw_finish_reset(struct apple_dart *dart,
+					bool ignore_tlb_timeout)
 {
 	struct apple_dart_stream_map stream_map = { .dart = dart };
 	int ret;
@@ -2540,13 +2682,35 @@ static int apple_dart_hw_finish_reset(struct apple_dart *dart)
 
 	bitmap_set(stream_map.sidmap, 0, dart->num_streams);
 	ret = dart->hw->invalidate_tlb(&stream_map);
-	if (ret)
-		dev_err(dart->dev, "failed to flush the TLBs after reset: %d\n", ret);
+	if (ret) {
+		if (ret == -ETIMEDOUT && ignore_tlb_timeout &&
+		    dart->hw->type == DART_T8110 &&
+		    (apple_dart_readl(dart, DART_T8110_TLB_CMD) &
+		     DART_T8110_TLB_CMD_BUSY)) {
+			/*
+			 * Only a post-unlock TLB flush timeout with BUSY still
+			 * latched is absorbed here; unlock timeouts return
+			 * above before error masks and enables are restored.
+			 * Tables are already active, so avoid failing every
+			 * subsequent resume with -ETIMEDOUT.
+			 */
+			dev_err_once(dart->dev,
+				     "TLB flush timed out on narrowed live DART; continuing with active tables\n");
+			ret = 0;
+		} else {
+			dev_err(dart->dev, "failed to flush the TLBs after reset: %d\n", ret);
+		}
+	}
 
 	if (dart->full_errors)
 		apple_dart_t8110_enable_errors(dart);
 
 	return ret;
+}
+
+static int apple_dart_hw_finish_reset(struct apple_dart *dart)
+{
+	return __apple_dart_hw_finish_reset(dart, false);
 }
 
 static bool apple_dart_managed_static_bypass(u32 tcr)
@@ -2653,7 +2817,7 @@ static int apple_dart_managed_narrow_sid16(struct apple_dart *dart)
 			apple_dart_readl(dart, dart->hw->enable_streams));
 		return -EIO;
 	}
-	dev_info(dart->dev, "SID16 bypass narrowed to page %#llx\n", dart->sid16_page);
+	dev_dbg(dart->dev, "SID16 bypass narrowed to page %#llx\n", dart->sid16_page);
 	return 0;
 
 err_free:
@@ -3062,7 +3226,10 @@ static int __apple_dart_dcp_domain_flush(struct apple_dart_domain *domain);
  */
 static bool apple_dart_restore_deferred(struct apple_dart *dart)
 {
-	return IS_ENABLED(CONFIG_HIBERNATION) && READ_ONCE(dart->restore_pending);
+	if (!IS_ENABLED(CONFIG_HIBERNATION))
+		return false;
+	/* Pairs with smp_store_release() in apple_dart_display_restore(). */
+	return smp_load_acquire(&dart->restore_pending);
 }
 
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *domain)
@@ -3284,12 +3451,11 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		/* The range registers take the DVA the device issues. */
 		start = first + domain->dma_offset;
 		end = last + domain->dma_offset;
-		/* Gen3 has no range command; invalidate the complete stream. */
-		if (stream.dart->hw->gen3)
-			ret = stream.dart->hw->invalidate_tlb(&stream);
-		else if (range && (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
-			 stream.dart->version >= 0x0202)
+		if (range && (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
+		    stream.dart->version >= 0x0202)
 			ret = apple_dart_fw_invalidate(&stream, start, end);
+		else if (stream.dart->hw->gen3)
+			ret = stream.dart->hw->invalidate_tlb(&stream);
 		else if (range && stream.dart->locked && stream.dart->version >= 0x0202)
 			ret = apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
 								    start, end);
@@ -3537,6 +3703,43 @@ apple_dart_inherited_phys(struct apple_dart_domain *domain, dma_addr_t address)
  * @write requires the leaf to grant writes. -EACCES when refused, -ENXIO when
  * unmapped.
  */
+static int apple_dart_iova_to_dva(const struct apple_dart_domain *dart_domain,
+				  u64 iova, u64 *dva)
+{
+	const struct apple_dart *dart = dart_domain->stream_maps[0].dart;
+	u64 addr, window, check_mask;
+
+	if (check_add_overflow(iova, (u64)dart_domain->dma_offset, &addr))
+		return -ERANGE;
+	if (dart_domain->domain.type == IOMMU_DOMAIN_DMA ||
+	    dart_domain->domain.type == IOMMU_DOMAIN_DMA_FQ) {
+		/*
+		 * Validate only upper bits that the DART hardware translates
+		 * (within dart->ias) yet a narrowed page table omits. Bits
+		 * above dart->ias are truncated by hardware (for example,
+		 * 36-bit asc-firmware direct mappings on 32-bit T8020/T8103
+		 * AOP DARTs).
+		 */
+		check_mask = (dart && dart->ias && dart->ias < 64) ?
+			     (DMA_BIT_MASK(dart->ias) & ~dart_domain->mask) :
+			     ~dart_domain->mask;
+		window = ((u64)dart_domain->domain.geometry.aperture_start +
+			  (u64)dart_domain->dma_offset) & check_mask;
+		/*
+		 * Firmware and boot-loader reserved regions can supply
+		 * table-relative IOVAs even when the DMA allocator uses a high
+		 * window (such as J700 DCP and T602x display DARTs). With no
+		 * DMA offset, those addresses fit the table without dropping
+		 * any bits.
+		 */
+		if ((addr & check_mask) != window &&
+		    (dart_domain->dma_offset || addr > dart_domain->mask))
+			return -ERANGE;
+	}
+	*dva = addr & dart_domain->mask;
+	return 0;
+}
+
 int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 			 phys_addr_t *phys)
 {
@@ -3544,7 +3747,7 @@ int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 	struct apple_dart_domain *dart_domain;
 	struct io_pgtable_ops *ops;
 	struct io_pgtable_cfg *cfg;
-	dma_addr_t address;
+	u64 address;
 	phys_addr_t result;
 	int prot;
 
@@ -3554,7 +3757,8 @@ int apple_dart_fw_remote(struct device *dev, dma_addr_t iova, bool write,
 	ops = dart_domain->pgtbl_ops;
 	if (dart_domain->dcp || !ops)
 		return -ENODEV;
-	address = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &address))
+		return -ENXIO;
 	if (ops->iova_to_phys(ops, address))
 		return -EACCES;
 	cfg = &io_pgtable_ops_to_pgtable(ops)->cfg;
@@ -3662,14 +3866,15 @@ static phys_addr_t apple_dart_iova_to_phys(struct iommu_domain *domain,
 	struct io_pgtable_ops *ops = dart_domain->pgtbl_ops;
 	struct io_pgtable_cfg *cfg;
 	phys_addr_t phys;
-	dma_addr_t address;
+	u64 address;
 
 	if (dart_domain->dcp)
 		return apple_dart_dcp_translate(dart_domain->dcp, iova);
 	if (!ops)
 		return 0;
 
-	address = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &address))
+		return 0;
 	phys = ops->iova_to_phys(ops, address);
 	if (phys)
 		return phys;
@@ -3707,7 +3912,16 @@ static int apple_dart_map_pages_unguarded(struct iommu_domain *domain, unsigned 
 	if (READ_ONCE(dart_domain->retire_failed))
 		return -EIO;
 
-	dva = (iova + dart_domain->dma_offset) & dart_domain->mask;
+	ret = apple_dart_iova_to_dva(dart_domain, iova, &dva);
+	if (ret) {
+		if (dart_domain->stream_maps[0].dart)
+			dev_err_ratelimited(dart_domain->stream_maps[0].dart->dev,
+					    "IOVA %#lx (+ offset %#llx) outside %u-bit table (mask %#llx)\n",
+					    iova, (u64)dart_domain->dma_offset,
+					    fls64(dart_domain->mask),
+					    dart_domain->mask);
+		return ret;
+	}
 	ret = apple_dart_check_fw_map(dart_domain, dva, paddr, pgsize * pgcount,
 				      prot);
 	if (ret)
@@ -3765,13 +3979,17 @@ static size_t apple_dart_unmap_pages_unguarded(struct iommu_domain *domain,
 {
 	struct apple_dart_domain *dart_domain = to_dart_domain(domain);
 	struct io_pgtable_ops *ops = dart_domain->pgtbl_ops;
+	u64 dva;
 
 	if (dart_domain->dcp)
 		return apple_dart_dcp_unmap(dart_domain->dcp, iova, pgsize, pgcount, gather);
-	return ops->unmap_pages(ops,
-				(iova + dart_domain->dma_offset) &
-				dart_domain->mask, pgsize, pgcount,
-				gather);
+	/* Match iova_to_phys() / fw_remote() against unfinalized domains. */
+	if (!ops)
+		return 0;
+	if (apple_dart_iova_to_dva(dart_domain, iova, &dva))
+		return 0;
+
+	return ops->unmap_pages(ops, dva, pgsize, pgcount, gather);
 }
 
 /* The T6050 display sleep's admission, inside the sleep writer's gate. */
@@ -3822,6 +4040,66 @@ static size_t apple_dart_unmap_pages(struct iommu_domain *domain, unsigned long 
 	return result;
 }
 
+/*
+ * Transition a live bypassed MTP DART cleanly into strict translation:
+ * TTBRs for @stream_map are already programmed; post them before switching
+ * active stream(s) from bypass to translation, apply static stream remaps so
+ * remapped sub-streams translate through the same page table, disable every
+ * other unused stream so no residual bypass survives, flush all stream TLBs,
+ * and unmask error reporting.
+ */
+static int
+apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
+				   struct apple_dart_stream_map *stream_map,
+				   int levels)
+{
+	struct apple_dart_stream_map all_streams = { .dart = dart };
+	struct apple_dart_stream_map unused = { .dart = dart };
+	unsigned int sid, first_sid;
+	int ret;
+
+	first_sid = find_first_bit(stream_map->sidmap, dart->num_streams);
+	if (first_sid >= dart->num_streams)
+		return -EINVAL;
+
+	/* Post TTBR writes to the DART before flipping TCR out of bypass. */
+	wmb();
+	(void)apple_dart_readl(dart, DART_TTBR(dart, first_sid, 0));
+
+	apple_dart_hw_enable_translation(stream_map, levels);
+	apple_dart_hw_apply_remaps(dart);
+
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if (test_bit(sid, stream_map->sidmap) ||
+		    test_bit(sid, dart->remapped))
+			continue;
+		__set_bit(sid, unused.sidmap);
+	}
+	if (!bitmap_empty(unused.sidmap, dart->num_streams)) {
+		apple_dart_hw_disable_dma(&unused);
+		apple_dart_hw_clear_all_ttbrs(&unused);
+	}
+
+	bitmap_set(all_streams.sidmap, 0, dart->num_streams);
+	ret = dart->hw->invalidate_tlb(&all_streams);
+	if (ret)
+		return ret;
+
+	if (dart->hw->type == DART_T8110) {
+		if (dart->version >= 0x0202) {
+			apple_dart_drain_stale_exceptions(dart);
+			ret = apple_dart_t8110_v2_unlock(dart);
+			if (ret)
+				return ret;
+		}
+		apple_dart_writel(dart, 0, DART_T8110_ERROR_MASK);
+		if (dart->full_errors)
+			apple_dart_t8110_enable_errors(dart);
+	}
+	dart->retained_mtp_narrowed = true;
+	return 0;
+}
+
 static int
 apple_dart_setup_translation(struct apple_dart_domain *domain,
 			     struct apple_dart_stream_map *stream_map)
@@ -3854,6 +4132,10 @@ apple_dart_setup_translation(struct apple_dart_domain *domain,
 	}
 	for (; i < stream_map->dart->hw->ttbr_count; ++i)
 		apple_dart_hw_clear_ttbr(stream_map, i);
+
+	if (dart->retained_mtp_narrow && !dart->retained_mtp_narrowed)
+		return apple_dart_narrow_live_mtp_streams(
+			dart, stream_map, pgtbl_cfg->apple_dart_cfg.n_levels);
 
 	apple_dart_hw_enable_translation(stream_map,
 					 pgtbl_cfg->apple_dart_cfg.n_levels);
@@ -3954,6 +4236,46 @@ static int apple_dart_pciec_clamp_doorbell(dma_addr_t dma_min,
 	return 0;
 }
 
+static bool apple_dart_locked_ttbr_unmapped(struct apple_dart_stream_map *stream,
+					    u8 idx)
+{
+	struct apple_dart *dart = stream->dart;
+	int sid;
+
+	for_each_set_bit(sid, stream->sidmap, dart->num_streams) {
+		if (!dart->locked_ttbr[sid][idx])
+			return true;
+	}
+	return false;
+}
+
+static void apple_dart_unmap_finalize_ttbrs(struct apple_dart_domain *dart_domain,
+					    struct apple_dart_master_cfg *cfg,
+					    int last_stream, int last_index)
+{
+	int i, index;
+
+	for (i = last_stream; i >= 0; i--) {
+		struct apple_dart_stream_map stream = cfg->stream_maps[i];
+		u8 mask = dart_domain->fw_mapped_ttbrs[i];
+		int top = (i == last_stream) ? last_index : DART_MAX_TTBR;
+
+		if (mask) {
+			apple_dart_filter_unowned_sids(&stream);
+			if (!bitmap_empty(stream.sidmap,
+					  stream.dart->num_streams)) {
+				for (index = top - 1; index >= 0; index--) {
+					if (mask & BIT(index))
+						apple_dart_hw_unmap_locked_ttbr(&stream,
+										index);
+				}
+			}
+		}
+		bitmap_zero(dart_domain->fw_sidmap[i], DART_MAX_STREAMS);
+		dart_domain->fw_mapped_ttbrs[i] = 0;
+	}
+}
+
 static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				      struct apple_dart_master_cfg *cfg)
 {
@@ -3973,6 +4295,16 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 			       &translated_max))
 		return -ERANGE;
 	ias = min_t(u32, dart->ias, fls64(translated_max));
+	/*
+	 * A live translated coprocessor handoff (retained_mtp_translated)
+	 * identity-maps high DRAM RTKit buffers via iommu-addresses outside
+	 * any low apple,dma-range allocator window. Keep the DART's full
+	 * input address width so the replacement paging domain preserves
+	 * the hardware walk depth (4-level on 42-bit DARTs) and does not
+	 * truncate high direct-mapping DVAs with dart_domain->mask.
+	 */
+	if (dart->retained_mtp_translated)
+		ias = dart->ias;
 	if (!apple_dart_dma_window_aligned(dma_min, dma_max, dart->pgsize))
 		return -EINVAL;
 	if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(dart->ias))
@@ -4022,6 +4354,16 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 		.coherent_walk = 1,
 		.iommu_dev = dart->dev,
 	};
+
+	/*
+	 * A live translated MTP DART runs with full-width tables whose
+	 * identity-mapped RTKit direct regions can sit above apple,dma-range.
+	 * Preserve the hardware VA width and level count while keeping the
+	 * DMA allocator aperture clamped to dma_min..dma_max.
+	 */
+	if (dart->retained_mtp_translated)
+		pgtbl_cfg.ias = dart->four_level ? dart->ias :
+				min_t(u32, dart->ias, 36);
 
 	if (dart->cold_gen3 && !dart->cold_gen3_4level) {
 		if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
@@ -4114,12 +4456,18 @@ static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				continue;
 			apple_dart_set_locked_window(dart_domain, stream);
 			for (index = 0; index < pgtbl_cfg.apple_dart_cfg.n_ttbrs; index++) {
+				bool mapped_here = apple_dart_locked_ttbr_unmapped(stream, index);
+
 				ret = apple_dart_hw_map_locked_ttbr(stream, index);
 				if (ret) {
+					apple_dart_unmap_finalize_ttbrs(dart_domain, cfg,
+									i, index);
 					free_io_pgtable_ops(dart_domain->pgtbl_ops);
 					dart_domain->pgtbl_ops = NULL;
 					goto done;
 				}
+				if (mapped_here)
+					dart_domain->fw_mapped_ttbrs[i] |= BIT(index);
 			}
 			bitmap_copy(dart_domain->fw_sidmap[i], stream->sidmap,
 				    stream->dart->num_streams);
@@ -4214,7 +4562,8 @@ static void apple_dart_attach_paging_undo(struct iommu_domain *domain,
 			apple_dart_managed_quarantine(dart);
 			continue;
 		}
-		if (dart->locked)
+		if (dart->locked || dart->retained_mtp_narrow ||
+		    dart->retained_mtp_translated)
 			continue;
 		if (old && old->type == IOMMU_DOMAIN_IDENTITY && dart->supports_bypass &&
 		    !dart->retained_mtp) {
@@ -4336,6 +4685,9 @@ static int apple_dart_attach_dev_paging_unguarded(struct iommu_domain *domain,
 		}
 	}
 
+	for_each_stream_map(i, cfg, stream_map)
+		dart_domain->fw_mapped_ttbrs[i] = 0;
+
 err:
 	if (ret) {
 		apple_dart_attach_paging_undo(domain, cfg, reached, old);
@@ -4389,11 +4741,14 @@ static int apple_dart_attach_dev_identity_unguarded(struct iommu_domain *domain,
 	struct apple_dart_stream_map *stream_map;
 	int i, ret;
 
-	if (!cfg->supports_bypass || cfg->stream_maps[0].dart->managed_sids)
+	if (!cfg->supports_bypass || cfg->locked)
 		return -EINVAL;
 
-	if (cfg->locked)
-		return -EINVAL;
+	for_each_stream_map(i, cfg, stream_map)
+		if (stream_map->dart->managed_sids ||
+		    stream_map->dart->retained_mtp_narrow ||
+		    stream_map->dart->retained_mtp_translated)
+			return -EINVAL;
 
 	ret = apple_dart_cfg_pm_get(cfg);
 	if (ret)
@@ -4531,6 +4886,36 @@ static void apple_dart_free_master(struct apple_dart_master_cfg *cfg)
 	kfree(cfg);
 }
 
+static bool apple_dart_consumer_manages_rpm(struct device *dev)
+{
+	return dev->of_node &&
+	       (of_device_is_compatible(dev->of_node, "apple,prores") ||
+		of_device_is_compatible(dev->of_node, "apple,t8140-prores"));
+}
+
+static u32 apple_dart_consumer_link_flags(struct device *dev,
+					  const struct apple_dart *dart)
+{
+	u32 flags = DL_FLAG_PM_RUNTIME;
+
+	if (dart->isp_host)
+		return flags;
+
+	flags |= DL_FLAG_AUTOREMOVE_SUPPLIER;
+
+	/*
+	 * ProRes engines (apple-prores) always manage runtime PM themselves
+	 * and may intentionally refuse probe with -ENODEV (e.g. standalone
+	 * apr1 when its optional init firmware is absent). Omit
+	 * DL_FLAG_RPM_ACTIVE so an unbound ProRes consumer cannot permanently
+	 * hold its DART, ps_prores, and parent SoC fabric powered on.
+	 */
+	if (!apple_dart_consumer_manages_rpm(dev))
+		flags |= DL_FLAG_RPM_ACTIVE;
+
+	return flags;
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -4569,10 +4954,8 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 	 * domain is missing.
 	 */
 	for_each_stream_map(i, cfg, stream_map) {
-		u32 flags = DL_FLAG_PM_RUNTIME;
+		u32 flags = apple_dart_consumer_link_flags(dev, stream_map->dart);
 
-		if (!stream_map->dart->isp_host)
-			flags |= DL_FLAG_AUTOREMOVE_SUPPLIER | DL_FLAG_RPM_ACTIVE;
 		if (!device_link_add(dev, stream_map->dart->dev, flags) &&
 		    stream_map->dart->isp_host) {
 			ret = -ENODEV;
@@ -4627,6 +5010,20 @@ static void apple_dart_release_device(struct device *dev)
 	apple_dart_free_master(cfg);
 }
 
+static bool apple_dart_cfg_has_locked(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	if (cfg->locked)
+		return true;
+	for_each_stream_map(i, cfg, stream_map) {
+		if (stream_map->dart->locked)
+			return true;
+	}
+	return false;
+}
+
 static struct iommu_domain *apple_dart_domain_alloc_paging(struct device *dev)
 {
 	struct apple_dart_domain *dart_domain;
@@ -4639,9 +5036,20 @@ static struct iommu_domain *apple_dart_domain_alloc_paging(struct device *dev)
 
 	if (dev) {
 		struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
+		bool pm_held = false;
 		int ret;
 
+		if (apple_dart_cfg_has_locked(cfg)) {
+			ret = apple_dart_cfg_pm_get(cfg);
+			if (ret) {
+				kfree(dart_domain);
+				return ERR_PTR(ret);
+			}
+			pm_held = true;
+		}
 		ret = apple_dart_finalize_domain(dart_domain, cfg);
+		if (pm_held)
+			apple_dart_cfg_pm_put(cfg);
 		if (ret) {
 			kfree(dart_domain);
 			return ERR_PTR(ret);
@@ -4673,15 +5081,32 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
 		return;
 	}
 	for_each_stream_map(i, dart_domain, map) {
-		if (map->dart->managed_sids || READ_ONCE(map->dart->sleep_record))
+		u8 ttbr_mask;
+
+		if (map->dart->managed_sids || READ_ONCE(map->dart->sleep_record) ||
+		    map->dart->retained_mtp_translated ||
+		    map->dart->retained_mtp_narrowed)
 			return;
 		if (!map->dart->locked)
 			continue;
 		stream.dart = map->dart;
 		for (j = 0; j < BITS_TO_LONGS(stream.dart->num_streams); j++)
 			stream.sidmap[j] = atomic_long_read(&map->sidmap[j]);
-		if (bitmap_empty(stream.sidmap, stream.dart->num_streams))
+		if (!bitmap_empty(stream.sidmap, stream.dart->num_streams)) {
+			ttbr_mask = GENMASK(stream.dart->hw->ttbr_count - 1, 0);
+		} else if (dart_domain->fw_mapped_ttbrs[i] &&
+			   !bitmap_empty(dart_domain->fw_sidmap[i],
+					 stream.dart->num_streams)) {
+			bitmap_copy(stream.sidmap, dart_domain->fw_sidmap[i],
+				    stream.dart->num_streams);
+			apple_dart_filter_unowned_sids(&stream);
+			if (bitmap_empty(stream.sidmap,
+					 stream.dart->num_streams))
+				continue;
+			ttbr_mask = dart_domain->fw_mapped_ttbrs[i];
+		} else {
 			continue;
+		}
 		/* Its owner restores these roots from its copy: keep the tables they name. */
 		gate = apple_dart_sleep_writer_get(stream.dart);
 		if (gate < 0)
@@ -4699,6 +5124,8 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
 		}
 		ret = 0;
 		for (idx = 0; idx < stream.dart->hw->ttbr_count; idx++) {
+			if (!(ttbr_mask & BIT(idx)))
+				continue;
 			j = apple_dart_hw_unmap_locked_ttbr(&stream, idx);
 			ret = ret ?: j;
 		}
@@ -4748,6 +5175,40 @@ static int apple_dart_validate_dma_window(struct device *dev,
 }
 
 /*
+ * DCP maps its allocations at the same IOVA on its PIODMA child. Older
+ * trees describe the high window on the DCP DART alone. For a locked
+ * display DART with no window, inherit one complete, aligned 36-bit
+ * table from the parent. Keep this local to the PIODMA stream.
+ */
+static bool apple_dart_piodma_window(struct device_node *np, const struct apple_dart *dart,
+				     const struct of_phandle_args *stream, u64 *window)
+{
+	struct device_node *dcp __free(device_node) = NULL;
+	struct of_phandle_args args;
+	int ret;
+
+	if (!dart->locked || dart->dma_offset || stream->args_count != 1 ||
+	    dart->dma_min || dart->dma_max != DMA_BIT_MASK(dart->ias) ||
+	    !of_node_name_eq(np, "piodma") ||
+	    of_property_present(stream->np, "apple,dma-range"))
+		return false;
+
+	dcp = of_get_parent(np);
+	/* Some DCPs have only a SoC-specific compatible. */
+	if (!of_node_name_eq(dcp, "dcp") || of_property_present(dcp, "apple,dma-range") ||
+	    of_count_phandle_with_args(dcp, "iommus", "#iommu-cells") != 1 ||
+	    of_parse_phandle_with_args(dcp, "iommus", "#iommu-cells", 0, &args))
+		return false;
+
+	ret = of_property_read_u64_array(args.np, "apple,dma-range", window, 2);
+	of_node_put(args.np);
+
+	return !ret && args.args_count == 1 && window[0] &&
+	       window[0] <= dart->dma_max && window[1] == SZ_64G &&
+	       IS_ALIGNED(window[0], window[1]);
+}
+
+/*
  * Work out the DMA window of one "iommus" specifier. One cell is the stream
  * ID alone and keeps the window of the DART node. Five cells add the 64-bit
  * start and length of the window that the device uses. A consumer's
@@ -4783,12 +5244,14 @@ static int apple_dart_parse_dma_window(struct device *dev,
 	}
 
 	/* Narrow to the consumer aperture before intersecting its DART windows. */
-	if (!of_property_present(dev->of_node, "apple,dma-range"))
+	if (of_property_present(dev->of_node, "apple,dma-range")) {
+		ret = of_property_read_u64_array(dev->of_node, "apple,dma-range",
+						 window, ARRAY_SIZE(window));
+		if (ret)
+			return ret;
+	} else if (!apple_dart_piodma_window(dev->of_node, dart, args, window)) {
 		return 0;
-	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range",
-					window, ARRAY_SIZE(window));
-	if (ret)
-		return ret;
+	}
 	ret = apple_dart_validate_dma_window(dev, dart, window[0], window[1],
 					     &consumer_max);
 	if (ret)
@@ -5274,6 +5737,8 @@ static bool apple_dart_supports_cache_coherency(struct apple_dart *dart)
 	       !dart->managed_sids &&
 	       !dart->retained &&
 	       !dart->retained_mtp &&
+	       !dart->retained_mtp_translated &&
+	       !dart->retained_mtp_narrow &&
 	       !dart->live_mtp &&
 	       !dart->cold_ane &&
 	       !dart->isp_host &&
@@ -5364,8 +5829,10 @@ static int apple_dart_def_domain_type(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 
-	/* Retained radio and borrowed display streams require strict DMA. */
+	/* Retained radio, translated/narrowed MTP, and borrowed display streams require strict DMA. */
 	if (cfg->stream_maps[0].dart->managed_sids ||
+	    cfg->stream_maps[0].dart->retained_mtp_translated ||
+	    cfg->stream_maps[0].dart->retained_mtp_narrow ||
 	    apple_dart_has_borrowed(cfg->stream_maps[0].dart))
 		return IOMMU_DOMAIN_DMA;
 	if (cfg->stream_maps[0].dart->retained_mtp ||
@@ -5379,9 +5846,6 @@ static int apple_dart_def_domain_type(struct device *dev)
 	 */
 	if (cfg->stream_maps[0].dart->tunneled)
 		return IOMMU_DOMAIN_DMA;
-	if (dev_is_pci(dev) && apple_t8132_air() &&
-	    cfg->supports_bypass && !cfg->locked)
-		return IOMMU_DOMAIN_IDENTITY;
 	if (!cfg->supports_bypass)
 		return IOMMU_DOMAIN_DMA;
 	if (cfg->locked)
@@ -5422,6 +5886,60 @@ static bool apple_dart_fw_slot_range(const struct apple_dart *dart, u64 window,
 	return true;
 }
 
+static bool apple_dart_mmio_gated(const struct apple_dart *dart)
+{
+	return READ_ONCE(dart->commands_gated) ||
+	       READ_ONCE(dart->pmp_wake_gated) ||
+	       READ_ONCE(dart->host_off) ||
+	       READ_ONCE(dart->display_dark) ||
+	       READ_ONCE(dart->display_unpowered) ||
+	       READ_ONCE(dart->m5_sleep_owner);
+}
+
+static bool apple_dart_cached_tcr_4level(const struct apple_dart *dart,
+					 unsigned int sid, bool *four)
+{
+	if (!dart->hw->tcr_4level) {
+		*four = false;
+		return true;
+	}
+	if (READ_ONCE(dart->display_tcr_cached)) {
+		*four = test_bit(sid, dart->display_tcr_four);
+		return true;
+	}
+	if (test_bit(sid, dart->locked_tcr_valid)) {
+		*four = test_bit(sid, dart->locked_tcr_four);
+		return true;
+	}
+	if (dart->locked_fw_tree[sid]) {
+		*four = true;
+		return true;
+	}
+	return false;
+}
+
+static bool apple_dart_read_tcr_4level_active(struct apple_dart *dart,
+					      unsigned int sid, bool *four)
+{
+	unsigned long flags;
+	bool known = false;
+
+	if (apple_dart_mmio_gated(dart) || !dart->regs || !dart->dev)
+		return false;
+	if (pm_runtime_get_if_active(dart->dev) <= 0)
+		return false;
+
+	spin_lock_irqsave(&dart->lock, flags);
+	if (!apple_dart_mmio_gated(dart)) {
+		*four = apple_dart_readl(dart, DART_TCR(dart, sid)) &
+			dart->hw->tcr_4level;
+		known = true;
+	}
+	spin_unlock_irqrestore(&dart->lock, flags);
+	pm_runtime_put(dart->dev);
+	return known;
+}
+
 static void apple_dart_get_fw_resv_regions(struct device *dev,
 					 struct list_head *head)
 {
@@ -5449,20 +5967,40 @@ static void apple_dart_get_fw_resv_regions(struct device *dev,
 				unsigned long flags;
 				size_t slot;
 				u64 window;
-				bool four;
+				bool four = false;
+				bool tcr_known;
 
 				bitmap_zero(slots, entries);
 				/* Teardown may unmap both tables after dropping this lock. */
 				spin_lock_irqsave(&dart->lock, flags);
 				live = dart->locked_ttbr[sid][idx];
+				if (!live) {
+					spin_unlock_irqrestore(&dart->lock, flags);
+					continue;
+				}
 				owned = dart->locked_owned[sid][idx];
 				window = dart->locked_window[sid];
-				four = apple_dart_readl(dart, DART_TCR(dart, sid)) &
-				       dart->hw->tcr_4level;
-				for (slot = 0; live && slot < entries; slot++)
+				tcr_known = apple_dart_cached_tcr_4level(dart, sid, &four);
+				for (slot = 0; slot < entries; slot++)
 					if (apple_dart_fw_slot_foreign(live, owned, slot))
 						__set_bit(slot, slots);
 				spin_unlock_irqrestore(&dart->lock, flags);
+
+				if (bitmap_empty(slots, entries))
+					continue;
+
+				if (!tcr_known) {
+					if (dart->fw_handoff) {
+						/* Handoff exports three-level roots only. */
+						four = false;
+						tcr_known = true;
+					} else {
+						tcr_known = apple_dart_read_tcr_4level_active(
+							dart, sid, &four);
+					}
+				}
+				if (!tcr_known)
+					continue;
 
 				/*
 				 * A three-level fw_mirror slot may repeat firmware's
@@ -5513,10 +6051,14 @@ static void __apple_dart_fw_mirror_prot(struct apple_dart_master_cfg *cfg,
 	const int mask = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;
 	struct iommu_resv_region *region;
 	struct apple_dart *dart;
-	phys_addr_t table;
+	unsigned long flags;
+	phys_addr_t table = 0;
 	u64 *root, span, base;
 	size_t entries;
-	u32 ttbr, tcr = 0;
+	u32 ttbr = 0, tcr = 0;
+	bool has_translated = false;
+	bool four = false;
+	bool tcr_known = false;
 	int sid;
 
 	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
@@ -5530,19 +6072,54 @@ static void __apple_dart_fw_mirror_prot(struct apple_dart_master_cfg *cfg,
 	if (sid >= dart->num_streams ||
 	    bitmap_weight(cfg->stream_maps[0].sidmap, dart->num_streams) != 1)
 		return;
-	if (pm_runtime_resume_and_get(dart->dev) < 0)
+
+	list_for_each_entry(region, head, list) {
+		if (region->type == IOMMU_RESV_TRANSLATED && region->length &&
+		    IS_ALIGNED(region->dva | region->start | region->length, dart->pgsize)) {
+			has_translated = true;
+			break;
+		}
+	}
+	if (!has_translated)
 		return;
-	/* Read both registers while the DART is held powered. */
-	ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
-	if (dart->hw->tcr_4level)
-		tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
-	pm_runtime_put(dart->dev);
-	if (!(ttbr & dart->hw->ttbr_valid) || (tcr & dart->hw->tcr_4level))
+
+	spin_lock_irqsave(&dart->lock, flags);
+	table = dart->locked_phys[sid][0];
+	tcr_known = apple_dart_cached_tcr_4level(dart, sid, &four);
+	spin_unlock_irqrestore(&dart->lock, flags);
+
+	if (tcr_known && four)
 		return;
-	ttbr &= ~dart->hw->ttbr_valid;
-	if (dart->hw->ttbr_addr_field_shift)
-		ttbr >>= dart->hw->ttbr_addr_field_shift;
-	table = ((phys_addr_t)ttbr) << dart->hw->ttbr_shift;
+
+	if (!table || !tcr_known) {
+		bool gated;
+
+		if (apple_dart_mmio_gated(dart) || !dart->regs || !dart->dev)
+			return;
+		if (pm_runtime_get_if_active(dart->dev) <= 0)
+			return;
+		/* Read only while the DART is confirmed active and ungated. */
+		spin_lock_irqsave(&dart->lock, flags);
+		gated = apple_dart_mmio_gated(dart);
+		if (!gated) {
+			if (!table)
+				ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
+			if (!tcr_known && dart->hw->tcr_4level)
+				tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+		}
+		spin_unlock_irqrestore(&dart->lock, flags);
+		pm_runtime_put(dart->dev);
+		if (gated || (tcr & dart->hw->tcr_4level))
+			return;
+		if (!table) {
+			if (!(ttbr & dart->hw->ttbr_valid))
+				return;
+			ttbr &= ~dart->hw->ttbr_valid;
+			if (dart->hw->ttbr_addr_field_shift)
+				ttbr >>= dart->hw->ttbr_addr_field_shift;
+			table = ((phys_addr_t)ttbr) << dart->hw->ttbr_shift;
+		}
+	}
 	/* Only a firmware table in reserved RAM is mapped write-back, as elsewhere. */
 	if (!apple_dart_fw_table_ram(dart, table))
 		return;
@@ -5591,7 +6168,7 @@ static void __apple_dart_fw_mirror_prot(struct apple_dart_master_cfg *cfg,
 		if (leaf)
 			memunmap(leaf);
 		if (prot >= 0 && (region->prot & mask) != (prot & mask)) {
-			dev_info(dev, "firmware segment %pad+%#zx: protection %#x as its live leaves (asked %#x)\n",
+			dev_dbg(dev, "firmware segment %pad+%#zx: protection %#x as its live leaves (asked %#x)\n",
 				 &region->dva, region->length, prot & mask, region->prot & mask);
 			region->prot = (region->prot & ~mask) | (prot & mask);
 		}
@@ -5602,6 +6179,29 @@ static void __apple_dart_fw_mirror_prot(struct apple_dart_master_cfg *cfg,
 static void apple_dart_fw_mirror_prot(struct device *dev, struct list_head *head)
 {
 	__apple_dart_fw_mirror_prot(dev_iommu_priv_get(dev), dev, head);
+}
+
+/*
+ * Find the single iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo>
+ * matching @phandle. A reservation shared by multiple AVE instances holds one
+ * 5-cell tuple per encoder; missing, malformed, or duplicate entries return NULL.
+ */
+static const __be32 *apple_dart_ave_iommu_tuple(const __be32 *prop, int len,
+						u32 phandle)
+{
+	const unsigned int cells = 5;
+	const __be32 *match = NULL;
+
+	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
+		return NULL;
+	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
+		if (be32_to_cpup(prop + i) != phandle)
+			continue;
+		if (match)
+			return NULL;
+		match = prop + i;
+	}
+	return match;
 }
 
 /*
@@ -5633,8 +6233,8 @@ static void apple_dart_ave_text_prot(struct device *dev, struct list_head *head)
 		return;
 
 	map = of_get_property(text, "iommu-addresses", &len);
-	if (!map || len != 5 * sizeof(*map) || be32_to_cpup(map) != np->phandle ||
-	    of_read_number(map + 3, 2) != resource_size(&res))
+	map = apple_dart_ave_iommu_tuple(map, len, np->phandle);
+	if (!map || of_read_number(map + 3, 2) != resource_size(&res))
 		return;
 
 	list_for_each_entry(region, head, list) {
@@ -5642,6 +6242,401 @@ static void apple_dart_ave_text_prot(struct device *dev, struct list_head *head)
 		    region->start == res.start && region->length == resource_size(&res) &&
 		    region->dva == of_read_number(map + 1, 2))
 			region->prot &= ~IOMMU_WRITE;
+	}
+}
+
+/*
+ * Find an available coprocessor handed over running by the boot loader
+ * ("mtp-live-v1") whose iommus all target @np. Caller drops the reference.
+ */
+static struct device_node *apple_dart_find_live_rtkit_client(struct device_node *np)
+{
+	struct of_phandle_args args;
+	struct device_node *client;
+	const char *handoff;
+	int i;
+
+	if (!np)
+		return NULL;
+	for_each_node_with_property(client, "apple,rtkit-handoff") {
+		bool match = true;
+
+		if (!of_device_is_available(client) ||
+		    of_property_read_string(client, "apple,rtkit-handoff", &handoff) ||
+		    strcmp(handoff, "mtp-live-v1"))
+			continue;
+		for (i = 0; ; i++) {
+			int ret = of_parse_phandle_with_args(client, "iommus",
+							     "#iommu-cells", i,
+							     &args);
+			if (ret == -ENOENT)
+				break;
+			if (ret) {
+				match = false;
+				break;
+			}
+			if (args.np != np)
+				match = false;
+			of_node_put(args.np);
+			if (!match)
+				break;
+		}
+		if (i > 0 && match)
+			return client;
+	}
+	return NULL;
+}
+
+static bool apple_dart_has_live_rtkit_client(struct device_node *np)
+{
+	struct device_node *client __free(device_node) =
+		apple_dart_find_live_rtkit_client(np);
+
+	return client != NULL;
+}
+
+/*
+ * Check whether a 1:1 reserved DRAM region [start, start + size) can be
+ * identity-mapped inside @dart's translated paging window without aliasing.
+ */
+static bool apple_dart_mtp_region_valid(const struct apple_dart *dart,
+					phys_addr_t start, size_t size)
+{
+	u64 end;
+
+	if (!dart || !size || dart->dma_offset || dart->pgsize != PAGE_SIZE)
+		return false;
+	if (!IS_ALIGNED(start | size, dart->pgsize))
+		return false;
+	if (check_add_overflow((u64)start, (u64)size - 1, &end))
+		return false;
+	if (dart->ias >= 64 || end >= BIT_ULL(dart->ias))
+		return false;
+	return start >= dart->dma_min && end <= dart->dma_max;
+}
+
+/*
+ * Check whether a bypassed live MTP DART has a complete, self-contained buffer
+ * inventory whose non-SRAM buffers all fall inside valid page-aligned no-map
+ * memory-regions within @dart's translated DMA window. When true, Linux can
+ * replace the open hardware bypass with a strict 1:1 DMA domain over only
+ * those reserved carveouts.
+ */
+static bool apple_dart_mtp_streams_valid(const struct apple_dart *dart,
+					 const unsigned long *dt_sids)
+{
+	unsigned int sid;
+
+	if (!dart || !dt_sids || !dart->num_streams)
+		return false;
+	/*
+	 * Live mtp-live-v1 handoffs (T604x/T8132/T8140/T8142) DMA on stream 0;
+	 * an older Stage 2 DTB that still binds stream 1 without stream 0 or
+	 * apple,remap-streams would disable stream 0 during narrowing and crash
+	 * the live MTP coprocessor.
+	 */
+	if (!test_bit(0, dt_sids))
+		return false;
+	for_each_set_bit(sid, dart->remapped, dart->num_streams) {
+		if (!test_bit(dart->remap_target[sid], dt_sids))
+			return false;
+	}
+	return true;
+}
+
+/* Upper bound on apple,dapf-ranges entries accepted during live MTP narrowing. */
+#define DART_MTP_MAX_DAPF_RANGES 32
+
+static bool apple_dart_mtp_needs_dapf(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen)
+{
+	if (!dart)
+		return false;
+	if (dart->dapf)
+		return true;
+	if (!client || !of_device_is_compatible(client, "apple,mtp"))
+		return false;
+	return chosen &&
+	       of_property_match_string(chosen,
+					"linux-enablement-mac,dapf-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
+/*
+ * Round an inclusive DAPF filter window [raw_start, raw_end] outward to
+ * @dart's page size and verify that it can be identity-mapped in @dart's
+ * translated page table without overflowing or overlapping reserved DRAM.
+ * Unlike apple_dart_mtp_region_valid(), this permits SoC MMIO windows outside
+ * the DMA allocator aperture [dma_min, dma_max] when a 4-level table is used
+ * (4-level T8110 DARTs translate from DVA 0).
+ */
+static bool apple_dart_mtp_dapf_page_range(const struct apple_dart *dart,
+					   u64 raw_start, u64 raw_end,
+					   const struct resource *dram,
+					   int n_dram, phys_addr_t *page_start,
+					   size_t *page_len)
+{
+	u64 mask, pstart, pend, len;
+	u32 eff_ias;
+	int i;
+
+	if (!dart || dart->dma_offset || dart->pgsize != PAGE_SIZE ||
+	    !is_power_of_2(dart->pgsize) || !dart->dma_max)
+		return false;
+	if (raw_start > raw_end)
+		return false;
+
+	mask = dart->pgsize - 1;
+	pstart = raw_start & ~mask;
+	pend = raw_end | mask;
+	if (!pstart || check_add_overflow(pend - pstart, 1ULL, &len) || len > SIZE_MAX)
+		return false;
+
+	if (dart->ias >= 64 || dart->oas >= 64)
+		return false;
+	eff_ias = min_t(u32, dart->ias, fls64(dart->dma_max));
+	if (pend >= BIT_ULL(eff_ias) || pend >= BIT_ULL(dart->oas))
+		return false;
+	if ((pstart < dart->dma_min || pend > dart->dma_max) && !dart->four_level)
+		return false;
+
+	for (i = 0; i < n_dram; i++) {
+		if (pstart <= dram[i].end && pend >= dram[i].start)
+			return false;
+	}
+
+	if (page_start)
+		*page_start = pstart;
+	if (page_len)
+		*page_len = len;
+	return true;
+}
+
+static bool apple_dart_mtp_dapf_valid(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen,
+				      const struct resource *dram, int n_dram,
+				      const char **reason)
+{
+	const struct device_node *np = dart && dart->dev ? dart->dev->of_node : NULL;
+	int i, n;
+
+	if (!np || !of_property_present(np, "apple,dapf-ranges")) {
+		if (apple_dart_mtp_needs_dapf(dart, client, chosen)) {
+			if (reason)
+				*reason = "active DAPF handoff without apple,dapf-ranges";
+			return false;
+		}
+		return true;
+	}
+
+	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
+	if (n <= 0 || n % 2 || n / 2 > DART_MTP_MAX_DAPF_RANGES) {
+		if (reason)
+			*reason = "invalid apple,dapf-ranges entry count";
+		return false;
+	}
+
+	for (i = 0; i < n; i += 2) {
+		u64 start, end;
+
+		if (of_property_read_u64_index(np, "apple,dapf-ranges", i, &start) ||
+		    of_property_read_u64_index(np, "apple,dapf-ranges", i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    NULL, NULL)) {
+			if (reason)
+				*reason = "invalid apple,dapf-ranges window";
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
+{
+	struct device_node *client __free(device_node) = NULL;
+	DECLARE_BITMAP(dt_sids, DART_MAX_STREAMS) = {};
+	struct resource regions[8];
+	const char *reason = NULL;
+	u32 cells[4 * 5];
+	int i, j, count, mem_count, n_regions = 0;
+
+	if (!dart || !dart->dev || !dart->dev->of_node ||
+	    dart->hw->type != DART_T8110 || dart->hw->gen3 ||
+	    dart->locked || dart->tunneled || dart->live_mtp ||
+	    dart->dma_offset || dart->pgsize != PAGE_SIZE)
+		return false;
+
+	client = apple_dart_find_live_rtkit_client(dart->dev->of_node);
+	if (!client)
+		return false;
+
+	for (i = 0; ; i++) {
+		struct of_phandle_args spec;
+
+		if (of_parse_phandle_with_args(client, "iommus", "#iommu-cells", i, &spec))
+			break;
+		if (spec.np == dart->dev->of_node && spec.args_count >= 1 &&
+		    spec.args[0] < dart->num_streams)
+			__set_bit(spec.args[0], dt_sids);
+		of_node_put(spec.np);
+	}
+	if (!apple_dart_mtp_streams_valid(dart, dt_sids)) {
+		dev_warn(dart->dev,
+			 "Skipping live MTP narrowing: DT iommus do not cover stream 0 (stale Stage 2 DTB?); keeping bypass\n");
+		return false;
+	}
+
+	count = of_property_count_u32_elems(client, "apple,rtkit-buffers");
+	if (count <= 0 || count > ARRAY_SIZE(cells) || count % 5)
+		return false;
+	if (of_property_read_u32_array(client, "apple,rtkit-buffers", cells, count))
+		return false;
+
+	mem_count = of_count_phandle_with_args(client, "memory-region", NULL);
+	if (mem_count <= 0 || mem_count > ARRAY_SIZE(regions))
+		return false;
+
+	for (i = 0; i < mem_count; i++) {
+		struct device_node *mem __free(device_node) =
+			of_parse_phandle(client, "memory-region", i);
+		struct resource res;
+
+		if (!mem)
+			return false;
+		if (!of_property_read_bool(mem, "no-map") ||
+		    of_property_read_bool(mem, "reusable"))
+			continue;
+		if (of_address_to_resource(mem, 0, &res))
+			return false;
+		if (!apple_dart_mtp_region_valid(dart, res.start, resource_size(&res)))
+			return false;
+		regions[n_regions++] = res;
+	}
+	if (!n_regions)
+		return false;
+
+	for (i = 0; i < count / 5; i++) {
+		u32 *t = &cells[i * 5];
+		u64 dva = ((u64)t[1] << 32) | t[2];
+		u64 size = t[3];
+		u64 end;
+		bool covered = false;
+
+		if ((t[0] != 1 && t[0] != 2 && t[0] != 4 && t[0] != 8) ||
+		    !size || t[4] > 1 || check_add_overflow(dva, size - 1, &end))
+			return false;
+
+		for (j = 0; j < n_regions; j++) {
+			if (dva >= regions[j].start && end <= regions[j].end) {
+				covered = true;
+				break;
+			}
+		}
+		if (!covered) {
+			/* On-chip SRAM ranges (reg index >= 1) do not traverse DRAM DART. */
+			for (j = 1; ; j++) {
+				struct resource sram;
+
+				if (of_address_to_resource(client, j, &sram))
+					break;
+				if (dva >= sram.start && end <= sram.end) {
+					covered = true;
+					break;
+				}
+			}
+		}
+		if (!covered)
+			return false;
+	}
+
+	if (!apple_dart_mtp_dapf_valid(dart, client, of_chosen, regions, n_regions,
+				       &reason)) {
+		dev_warn(dart->dev, "Skipping live MTP narrowing: %s; keeping bypass\n",
+			 reason);
+		return false;
+	}
+	return true;
+}
+
+static int apple_dart_mtp_add_resv_region(struct list_head *head,
+					  phys_addr_t start, size_t length,
+					  int prot)
+{
+	struct iommu_resv_region *existing, *region;
+
+	list_for_each_entry(existing, head, list) {
+		if (existing->type == IOMMU_RESV_DIRECT &&
+		    existing->start == start && existing->length == length)
+			return 0;
+	}
+
+	region = iommu_alloc_resv_region(start, length, prot,
+					 IOMMU_RESV_DIRECT, GFP_KERNEL);
+	if (!region)
+		return -ENOMEM;
+	list_add_tail(&region->list, head);
+	return 0;
+}
+
+static void apple_dart_get_mtp_resv_regions(struct device *dev,
+					    struct list_head *head)
+{
+	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
+	struct device_node *client __free(device_node) = NULL;
+	struct resource dram[8];
+	struct apple_dart *dart;
+	int i, mem_count, n_dram = 0, n_dapf;
+
+	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
+		return;
+	dart = cfg->stream_maps[0].dart;
+	if (!dart->retained_mtp_narrow || !dart->dev || !dart->dev->of_node)
+		return;
+
+	client = apple_dart_find_live_rtkit_client(dart->dev->of_node);
+	if (!client)
+		return;
+
+	mem_count = of_count_phandle_with_args(client, "memory-region", NULL);
+	for (i = 0; i < mem_count; i++) {
+		struct device_node *mem __free(device_node) =
+			of_parse_phandle(client, "memory-region", i);
+		struct resource res;
+
+		if (!mem || !of_property_read_bool(mem, "no-map") ||
+		    of_property_read_bool(mem, "reusable") ||
+		    of_address_to_resource(mem, 0, &res))
+			continue;
+		if (!apple_dart_mtp_region_valid(dart, res.start, resource_size(&res)))
+			continue;
+		if (n_dram < ARRAY_SIZE(dram))
+			dram[n_dram++] = res;
+		if (apple_dart_mtp_add_resv_region(head, res.start, resource_size(&res),
+						   IOMMU_READ | IOMMU_WRITE))
+			return;
+	}
+
+	n_dapf = of_property_count_u64_elems(dart->dev->of_node, "apple,dapf-ranges");
+	if (n_dapf <= 0 || n_dapf % 2 || n_dapf / 2 > DART_MTP_MAX_DAPF_RANGES)
+		return;
+
+	for (i = 0; i < n_dapf; i += 2) {
+		phys_addr_t pstart;
+		size_t plen;
+		u64 start, end;
+
+		if (of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i, &start) ||
+		    of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    &pstart, &plen))
+			continue;
+		if (apple_dart_mtp_add_resv_region(head, pstart, plen,
+						   IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO))
+			return;
 	}
 }
 
@@ -5674,6 +6669,7 @@ static void apple_dart_get_resv_regions(struct device *dev,
 
 	/* Keep the translated-domain requirement and inherited translations. */
 	iommu_dma_get_resv_regions(dev, head);
+	apple_dart_get_mtp_resv_regions(dev, head);
 	apple_dart_fw_mirror_prot(dev, head);
 	apple_dart_ave_text_prot(dev, head);
 	apple_dart_get_fw_resv_regions(dev, head);
@@ -6032,15 +7028,22 @@ static irqreturn_t apple_dart_irq(int irq, void *dev)
 	 * apple_dart_host_power_off() waits for a handler already past this.
 	 */
 	if (READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated) ||
-	    READ_ONCE(dart->host_off) || READ_ONCE(dart->display_dark))
+	    READ_ONCE(dart->host_off) || READ_ONCE(dart->display_dark) ||
+	    READ_ONCE(dart->display_unpowered) || apple_dart_restore_deferred(dart))
 		return IRQ_NONE;
 	if (pm_runtime_resume_and_get(dart->dev) < 0)
 		return IRQ_NONE;
 	if (!READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated) &&
-	    !READ_ONCE(dart->host_off) && !READ_ONCE(dart->display_dark))
+	    !READ_ONCE(dart->host_off) && !READ_ONCE(dart->display_dark) &&
+	    !READ_ONCE(dart->display_unpowered) && !apple_dart_restore_deferred(dart))
 		ret = dart->hw->irq_handler(irq, dev);
 	pm_runtime_put(dart->dev);
 	return ret;
+}
+
+static bool apple_dart_is_hw_locked(struct apple_dart *dart)
+{
+	return !!(apple_dart_readl(dart, dart->hw->lock) & dart->hw->lock_bit);
 }
 
 static bool apple_dart_is_locked(struct apple_dart *dart)
@@ -6048,12 +7051,12 @@ static bool apple_dart_is_locked(struct apple_dart *dart)
 	/*
 	 * apple,retain-translation: the bootloader left live stream tables
 	 * that a co-processor's firmware depends on, but did not set the lock
-	 * bit (T8152 dart-sbr: AOP and audio ADMAC streams). Treat it as
-	 * locked so the tables are inherited rather than reset.
+	 * bit (T8152 dart-sbr: AOP, MTP HID, and audio ADMAC streams). Treat
+	 * it as locked so the tables are inherited rather than reset.
 	 */
 	if (of_property_read_bool(dart->dev->of_node, "apple,retain-translation"))
 		return true;
-	return !!(apple_dart_readl(dart, dart->hw->lock) & dart->hw->lock_bit);
+	return apple_dart_is_hw_locked(dart);
 }
 
 static bool apple_dart_streams_bypassed(struct apple_dart *dart)
@@ -6068,6 +7071,48 @@ static bool apple_dart_streams_bypassed(struct apple_dart *dart)
 			return false;
 	}
 	return true;
+}
+
+static bool apple_dart_streams_translated(struct apple_dart *dart)
+{
+	u32 want_tcr;
+	unsigned int sid;
+
+	if (dart->hw->type != DART_T8110 || dart->hw->gen3 || !dart->num_streams)
+		return false;
+	want_tcr = dart->hw->tcr_enabled |
+		   (dart->four_level ? dart->hw->tcr_4level : 0);
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if (apple_dart_readl(dart, DART_TCR(dart, sid)) != want_tcr ||
+		    !(apple_dart_readl(dart, DART_TTBR(dart, sid, 0)) &
+		      dart->hw->ttbr_valid))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Aura Stage 2 initializes T8152's Gen3 SEP DART stream 0 for SEP CSR
+ * measured-boot handoff before Linux boots, leaving SID 0 enabled in
+ * translation with a valid TTBR and publishing /chosen/aurora,sep-handoff.
+ * Validate that exact state so cold_sep accepts the handed-off stream while
+ * still rejecting unexpected enabled streams when no handoff is present.
+ */
+static bool apple_dart_cold_sep_handoff_valid(struct apple_dart *dart,
+					      bool has_handoff_node)
+{
+	u32 enabled, tcr, ttbr;
+
+	if (!has_handoff_node || !dart->hw->gen3 || !dart->cold_gen3 ||
+	    dart->cold_gen3_sids != BIT(0))
+		return false;
+	enabled = apple_dart_readl(dart, dart->hw->enable_streams);
+	if ((enabled & dart->cold_gen3_sids) != BIT(0))
+		return false;
+	tcr = apple_dart_readl(dart, DART_TCR(dart, 0));
+	ttbr = apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+	return (tcr & ~dart->hw->tcr_4level) == dart->hw->tcr_enabled &&
+	       (ttbr & dart->hw->ttbr_valid);
 }
 
 static void apple_dart_iounmap_np(void *data)
@@ -6151,6 +7196,28 @@ err:
 	return ret;
 }
 
+static void apple_dart_display_irq_disable(struct apple_dart *dart)
+{
+	if (dart->irq <= 0 || dart->display_irq_disabled)
+		return;
+	if (dart->preserve_display) {
+		guard(mutex)(&apple_dart_display_irq_lock);
+		if (apple_dart_display_shared_irq != dart->irq)
+			return;
+	}
+	dart->display_irq_disabled = true;
+	disable_irq(dart->irq);
+}
+
+static void apple_dart_display_irq_enable(struct apple_dart *dart)
+{
+	if (!dart->display_irq_disabled)
+		return;
+	dart->display_irq_disabled = false;
+	if (dart->irq > 0)
+		enable_irq(dart->irq);
+}
+
 static void apple_dart_free_irq(struct apple_dart *dart)
 {
 	if (dart->irq < 0)
@@ -6161,6 +7228,7 @@ static void apple_dart_free_irq(struct apple_dart *dart)
 		enable_irq(dart->irq);
 	}
 	if (!dart->preserve_display) {
+		apple_dart_display_irq_enable(dart);
 		free_irq(dart->irq, dart);
 		return;
 	}
@@ -6168,58 +7236,17 @@ static void apple_dart_free_irq(struct apple_dart *dart)
 	if (apple_dart_display_shared_irq >= 0) {
 		/* Neither peer may publish DMA after losing shared fault observation. */
 		for (unsigned int i = 0; i < ARRAY_SIZE(apple_dart_display_irq_peers); i++)
-			if (apple_dart_display_irq_peers[i])
+			if (apple_dart_display_irq_peers[i]) {
+				apple_dart_display_irq_enable(apple_dart_display_irq_peers[i]);
 				apple_dart_quarantine_borrowed(apple_dart_display_irq_peers[i],
 							       "the shared fault IRQ went");
+			}
 		free_irq(apple_dart_display_shared_irq, apple_dart_display_irq_peers);
 		apple_dart_display_shared_irq = -1;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(apple_dart_display_irq_peers); i++)
 		if (apple_dart_display_irq_peers[i] == dart)
 			apple_dart_display_irq_peers[i] = NULL;
-}
-
-/*
- * Whether an available coprocessor that translates through @np was handed
- * over running by the boot loader ("mtp-live-v1"), with its DART streams left
- * in bypass. Resetting the DART would cut that live session off.
- */
-static bool apple_dart_has_live_rtkit_client(struct device_node *np)
-{
-	struct of_phandle_args args;
-	struct device_node *client;
-	const char *handoff;
-	int i;
-
-	for_each_node_with_property(client, "apple,rtkit-handoff") {
-		bool match = true;
-
-		if (!of_device_is_available(client) ||
-		    of_property_read_string(client, "apple,rtkit-handoff", &handoff) ||
-		    strcmp(handoff, "mtp-live-v1"))
-			continue;
-		for (i = 0; ; i++) {
-			int ret = of_parse_phandle_with_args(client, "iommus",
-							     "#iommu-cells", i,
-							     &args);
-			if (ret == -ENOENT)
-				break;
-			if (ret) {
-				match = false;
-				break;
-			}
-			if (args.np != np)
-				match = false;
-			of_node_put(args.np);
-			if (!match)
-				break;
-		}
-		if (i > 0 && match) {
-			of_node_put(client);
-			return true;
-		}
-	}
-	return false;
 }
 
 static void apple_dart_parse_sleep_list(struct apple_dart *dart, const struct resource *res,
@@ -6400,8 +7427,16 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf");
-	if (!res)
-		return dev_err_probe(dev, -EINVAL, "DAPF replay needs a dapf register window\n");
+	if (!res) {
+		if (of_property_present(np, "apple,dapf-r20") ||
+		    of_property_present(np, "apple,dapf-ctrl") ||
+		    of_property_present(np, "apple,dapf-r0") ||
+		    of_property_read_bool(np, "apple,restore-on-power-up"))
+			return dev_err_probe(dev, -EINVAL,
+					     "DAPF replay needs a dapf register window\n");
+		/* Mapping-only ranges (no hardware replay) are parsed on demand. */
+		return 0;
+	}
 	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
 	if (n <= 0 || n % 2)
 		return dev_err_probe(dev, -EINVAL, "apple,dapf-ranges needs start and end pairs\n");
@@ -6465,7 +7500,7 @@ static void apple_dart_dapf_replay(struct apple_dart *dart, bool always)
 		apple_dart_dapf_t8020_replay(dart, always);
 		return;
 	}
-	if (!dart->dapf_count)
+	if (!dart->dapf || !dart->dapf_count)
 		return;
 	if (!always && apple_dart_dapf_holds(dart))
 		return;
@@ -6541,7 +7576,7 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 
 	if (dart->tunables || count > 0 || dart->full_errors ||
 	    of_property_read_bool(np, "apple,ctc-flush"))
-		dev_info(dev,
+		dev_dbg(dev,
 			 "params %08x %08x %08x %08x, version %04x, %u streams, AS %u -> %u, protect %08x/%08x, diag lock %08x; %zu tunables%s, %d bypass streams, CTC flush %s\n",
 			 params[0], params[1], params[2], params[3], dart->version,
 			 dart->num_streams, dart->ias, dart->oas,
@@ -6606,6 +7641,81 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 		if (match)
 			return true;
 	}
+	return false;
+}
+
+/*
+ * A display processor (a node named dcp, internal or external, whatever its
+ * compatible), one of its children such as PIODMA, or the display subsystem.
+ */
+static bool apple_dart_display_consumer(const struct device_node *np)
+{
+	struct device_node *parent __free(device_node) = of_get_parent(np);
+
+	return of_node_name_eq(np, "dcp") ||
+	       of_device_is_compatible(np, "apple,display-subsystem") ||
+	       (parent && of_node_name_eq(parent, "dcp"));
+}
+
+/* True if @dart_np has consumers and every one of them is a display consumer. */
+static bool apple_dart_display_only(const struct device_node *dart_np)
+{
+	struct device_node *np;
+	bool display = false;
+
+	for_each_node_with_property(np, "iommus") {
+		if (!apple_dart_np_is_iommu_of(np, dart_np))
+			continue;
+		if (!apple_dart_display_consumer(np)) {
+			of_node_put(np);
+			return false;
+		}
+		display = true;
+	}
+	return display;
+}
+
+/*
+ * Older loaders can leave the MTP in bypass without an RTKit buffer
+ * inventory. Identify its DART from the wiring in either handoff. The
+ * stream state still decides whether there is a bypass to preserve.
+ */
+static bool apple_dart_serves_t8132_mtp(const struct device_node *np)
+{
+	for_each_compatible_node_scoped(mtp, NULL, "apple,t8132-mtp")
+		if (of_device_is_available(mtp) && apple_dart_np_is_iommu_of(mtp, np))
+			return true;
+
+	return false;
+}
+
+/*
+ * The built-in radio is on root port zero. Follow its first function
+ * through iommu-map, as the PCIe driver does for managed ports. Other
+ * ports on the same host can have their own DARTs. The link also
+ * identifies a radio with ordinary, non-inherited streams.
+ */
+static bool apple_dart_serves_radio(const struct device_node *np)
+{
+	for_each_compatible_node_scoped(host, NULL, "apple,t8132-pcie") {
+		struct device_node *port __free(device_node) = NULL;
+		struct of_phandle_args spec;
+		bool match;
+		u32 bus;
+
+		if (!of_device_is_available(host))
+			continue;
+		port = of_pci_find_child_device(host, PCI_DEVFN(0, 0));
+		if (!port || !of_device_is_available(port) ||
+		    of_property_read_u32_index(port, "bus-range", 0, &bus) ||
+		    bus > U8_MAX || of_map_iommu_id(host, PCI_DEVID(bus, 0), &spec))
+			continue;
+		match = spec.np == np;
+		of_node_put(spec.np);
+		if (match)
+			return true;
+	}
+
 	return false;
 }
 
@@ -6725,6 +7835,22 @@ apple_dart_t8132_ext_instance(const struct device_node *owner)
 	return NULL;
 }
 
+static bool apple_dart_serves_t8152_dcp(const struct device_node *dart_np)
+{
+	struct device_node *np, *child;
+	bool serves = false;
+
+	for_each_compatible_node(np, NULL, "apple,t8152-dcp") {
+		if (serves || !of_device_is_available(np))
+			continue;
+		serves = apple_dart_np_is_iommu_of(np, dart_np);
+		for_each_available_child_of_node(np, child)
+			if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
+				serves = true;
+	}
+	return serves;
+}
+
 /*
  * Whether a locked DART keeps its firmware's roots and mirrors Linux mappings
  * into them (fw_mirror): it is locked, its boot loader handed over no reserved
@@ -6743,6 +7869,64 @@ static bool apple_dart_selects_fw_mirror(const struct apple_dart *dart,
 	return apple_dart_keeps_locked_roots(np) || t8132_dcp;
 }
 
+/*
+ * While the resuming boot kernel is still waiting to load a hibernation image,
+ * probing a hardware-locked DART would attach default IOMMU domains and
+ * overwrite the boot loader's live L1 page tables (e.g. disp0 scanout and
+ * quiesced DCP) with pointers to transient boot-kernel L2 pages.
+ * swsusp_arch_resume() then overwrites those transient L2 pages with the
+ * restored OS image while the display pipe is still actively scanning out,
+ * triggering bus/DAPF faults and wedging the internal DCP before the restored
+ * kernel runs. Defer hardware-locked DARTs (leaving software-retained DARTs
+ * such as T8152 sbr_dart, which carries MTP HID keyboard DMA, free to probe
+ * for LUKS passphrase entry) until hibernate_clear_resume_pending() confirms
+ * a normal boot.
+ */
+static bool apple_dart_hib_defer_probe(bool hw_locked, bool resume_pending)
+{
+	return hw_locked && resume_pending;
+}
+
+#define DART_MAX_SLEEP_PASSTHROUGH 8
+
+/*
+ * Protects slot updates during probe/remove only. The committed-sleep enter
+ * and exit hooks run with local IRQs masked, all other CPUs parked, and
+ * dpm_suspend_noirq() complete, so they scan the fixed array with READ_ONCE()
+ * and never take a lock that a parked CPU could hold.
+ */
+static DEFINE_SPINLOCK(apple_dart_sleep_passthrough_lock);
+static struct apple_dart *apple_dart_sleep_passthrough_darts[DART_MAX_SLEEP_PASSTHROUGH];
+
+static int apple_dart_sleep_passthrough_register(struct apple_dart *dart)
+{
+	unsigned int i, free_slot = DART_MAX_SLEEP_PASSTHROUGH;
+
+	guard(spinlock_irqsave)(&apple_dart_sleep_passthrough_lock);
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		if (apple_dart_sleep_passthrough_darts[i] == dart)
+			return 0;
+		if (!apple_dart_sleep_passthrough_darts[i] &&
+		    free_slot == DART_MAX_SLEEP_PASSTHROUGH)
+			free_slot = i;
+	}
+	if (free_slot == DART_MAX_SLEEP_PASSTHROUGH)
+		return -ENOSPC;
+	WRITE_ONCE(apple_dart_sleep_passthrough_darts[free_slot], dart);
+	return 0;
+}
+
+static void apple_dart_sleep_passthrough_unregister(struct apple_dart *dart)
+{
+	unsigned int i;
+
+	guard(spinlock_irqsave)(&apple_dart_sleep_passthrough_lock);
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		if (apple_dart_sleep_passthrough_darts[i] == dart)
+			WRITE_ONCE(apple_dart_sleep_passthrough_darts[i], NULL);
+	}
+}
+
 static int apple_dart_probe(struct platform_device *pdev)
 {
 	int ret, sid;
@@ -6756,7 +7940,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 			 of_node_name_prefix(dev->of_node->parent,
 					     "usb4-pcie-tunnel-");
 	bool j713_display = false, j713_dcpext = false, j713_dispext = false;
-	bool j713_radio, t8132_dcp = false, t8132_dcpext = false;
+	bool radio_dart, t8132_dcp = false, t8132_dcpext = false;
+	bool t8152_dcp = false;
 	bool dcp_fw_dart = false;
 	const struct dcp_adt_instance *dcp_instance = NULL;
 	bool cold_avd = of_device_is_compatible(dev->of_node, "apple,t8152-avd-dart");
@@ -6768,6 +7953,18 @@ static int apple_dart_probe(struct platform_device *pdev)
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
 	bool cold_sep = of_device_is_compatible(dev->of_node, "apple,t8152-sep-dart");
 	bool cold_sio = of_device_is_compatible(dev->of_node, "apple,t8152-sio-dart");
+
+	/*
+	 * A crash kernel drives no display, and the crashed kernel may have left
+	 * a display processor's domains off: T6050 powers idle external ones off
+	 * a few seconds after boot. A display DART names no power-domains that
+	 * could bring it back, and on T6050 its probe then never finishes, so
+	 * leave every DART that serves only display processors alone.
+	 */
+	if (is_kdump_kernel() && apple_dart_display_only(dev->of_node)) {
+		dev_info(dev, "crash kernel: leaving a display DART alone\n");
+		return -ENODEV;
+	}
 
 	/*
 	 * Classify any T8132 display DART from the handoff of the DCP node
@@ -6850,16 +8047,24 @@ static int apple_dart_probe(struct platform_device *pdev)
 		}
 		of_node_put(dcp_owner);
 	}
-	/* The radio DART's fault interrupt is not described by the loader. */
-	j713_radio = res && !tunneled && apple_t8132_managed_radio() &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		res->start == 0x490000000ULL;
+	/*
+	 * A T8152 internal DCP enabled by the loader runs the firmware-27
+	 * backend on locked Gen3 roots (fw_mirror below). Scope this to DARTs
+	 * serving an available apple,t8152-dcp node so J873g's
+	 * apple,t8152-dcp-iboot Gen3 display DARTs remain unchanged.
+	 */
+	t8152_dcp = res && !tunneled &&
+		of_device_is_compatible(dev->of_node, "apple,t8152-dart-gen3") &&
+		apple_dart_serves_t8152_dcp(dev->of_node);
+	/* Older loaders may omit the radio fault IRQ. Managed streams require it. */
+	radio_dart = !tunneled && of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
+		     apple_dart_serves_radio(dev->of_node);
 
 	/* Its registers answer only once its client is up */
 	if (!apple_dart_is_available(dev->of_node))
 		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for its client\n");
 
-	dart = kzalloc(sizeof(*dart), GFP_KERNEL);
+	dart = kzalloc_obj(*dart);
 	if (!dart)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(dev, apple_dart_release, dart);
@@ -6940,7 +8145,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 		if (!IS_BUILTIN(CONFIG_APPLE_DART))
 			return dev_err_probe(dev, -EOPNOTSUPP,
 					     "managed radio requires built-in DART support\n");
-		if (!j713_radio ||
+		if (!radio_dart ||
 		    of_property_count_u32_elems(dev->of_node, "apple,managed-sids") != 2 ||
 		    of_property_read_u32_array(dev->of_node, "apple,managed-sids", ids, 2) ||
 		    ids[0] != 1 || ids[1] != 2)
@@ -7110,7 +8315,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->irq = -1;
 		else if (dart->irq < 0)
 			return dart->irq;
-	} else if (dart->preserve_display || j713_radio) {
+	} else if (dart->preserve_display || radio_dart) {
 		dart->irq = platform_get_irq_optional(pdev, 0);
 		if (dart->irq == -ENXIO)
 			dart->irq = -1;
@@ -7395,18 +8600,32 @@ params_done:
 		dart->locked = false;
 	else
 		dart->locked = apple_dart_is_locked(dart);
+	if (!tunneled &&
+	    apple_dart_hib_defer_probe(apple_dart_is_hw_locked(dart),
+				       pm_hibernate_resume_pending())) {
+		dev_dbg(dev, "deferring hardware-locked DART probe while hibernation resume is pending\n");
+		ret = -EPROBE_DEFER;
+		goto err_clk_disable;
+	}
 	if (dart->isp_host && dart->locked) {
 		ret = -EBUSY;
 		goto err_clk_disable;
 	}
 	if (dart->hw->gen3) {
 		struct resource *tlbi;
+		bool cold_sep_handoff = false;
 
 		/* Cold setup only for the instances a T8152 compatible selects. */
 		if (!dart->locked && !dart->cold_gen3) {
 			dev_err(dev, "Gen3 DART is not locked; cold setup is not supported\n");
 			ret = -ENODEV;
 			goto err_clk_disable;
+		}
+		if (cold_sep) {
+			struct device_node *handoff __free(device_node) =
+				of_find_node_by_path("/chosen/aurora,sep-handoff");
+
+			cold_sep_handoff = apple_dart_cold_sep_handoff_valid(dart, handoff != NULL);
 		}
 		if (dart->cold_gen3 &&
 		    (dart->locked || dart->version != 0x300 ||
@@ -7421,7 +8640,8 @@ params_done:
 				   !dev->pm_domain) :
 		      dart->num_streams != 32) ||
 		     (dart->cold_gen3_4level && !dart->four_level) ||
-		     (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids))) {
+		     (!cold_sep_handoff &&
+		      (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids)))) {
 			ret = -EINVAL;
 			goto err_clk_disable;
 		}
@@ -7459,8 +8679,11 @@ params_done:
 				    &dart->sleep_restore_late);
 	/* Reserved table-page lifetime requires the matched three-level loader. */
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
-	/* Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait() waits out. */
-	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node);
+	/*
+	 * Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait()
+	 * waits out. The display subsystem may still be held back as disabled here.
+	 */
+	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node, false);
 	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
 	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
 		unsigned int sid;
@@ -7477,24 +8700,25 @@ params_done:
 	 * roots of its own (dart-dcpextN SID 23, dart-dispextN SIDs 0 and 16).
 	 */
 	dart->fw_mirror = apple_dart_selects_fw_mirror(dart, dev->of_node,
-						       t8132_dcp || t8132_dcpext);
+						       t8132_dcp || t8132_dcpext || t8152_dcp);
 	/*
 	 * The firmware-27 backend runs on the locked roots alone: a DART that
 	 * is not locked, or whose boot loader also handed over reserved tables,
 	 * is not the handoff it was written for. Refuse either, saying which.
 	 */
-	if (t8132_dcp || t8132_dcpext) {
-		const char *what = t8132_dcp ? "internal" : "external";
+	if (t8132_dcp || t8132_dcpext || t8152_dcp) {
+		const char *soc = t8152_dcp ? "T8152" : "T8132";
+		const char *what = t8132_dcpext ? "external" : "internal";
 
 		if (dart->fw_mirror)
-			dev_info(dev, "T8132 %s display DART: locked roots kept (mirror)\n", what);
+			dev_dbg(dev, "%s %s display DART: locked roots kept (mirror)\n", soc, what);
 		else if (!dart->locked)
-			dev_err(dev, "T8132 %s display DART: NOT locked: refusing\n", what);
+			dev_err(dev, "%s %s display DART: NOT locked: refusing\n", soc, what);
 		else
-			dev_err(dev, "T8132 %s display DART: locked with a reserved-table handoff: refusing\n",
-				what);
+			dev_err(dev, "%s %s display DART: locked with a reserved-table handoff: refusing\n",
+				soc, what);
 	}
-	if ((t8132_dcp || t8132_dcpext) && !dart->fw_mirror) {
+	if ((t8132_dcp || t8132_dcpext || t8152_dcp) && !dart->fw_mirror) {
 		ret = -EINVAL;
 		goto err_clk_disable;
 	}
@@ -7528,21 +8752,36 @@ params_done:
 		}
 		if (live) {
 			dart->retained_mtp = true;
-			dev_info(dev, "Retaining the live MTP bypass\n");
+			dev_dbg(dev, "Retaining the live MTP bypass\n");
 		}
 		of_node_put(iommu);
 		of_node_put(mtp);
 	}
 	dart->fw_tree = dart->fw_mirror &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-dart");
-	if (apple_t8132_live_mtp() &&
-	    res->start == 0x394800000ULL && dart->hw->type == DART_T8110 &&
+	if (dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
 	    !dart->locked && !tunneled && dart->supports_bypass &&
+	    apple_dart_serves_t8132_mtp(dev->of_node) &&
 	    apple_dart_streams_bypassed(dart)) {
 		dart->retained_mtp = true;
-		dev_info(dev, "Retaining the live T8132 MTP bypass\n");
+		dev_dbg(dev, "Retaining the live T8132 MTP bypass\n");
 	}
 	if (!dart->retained_mtp && !dart->live_mtp &&
+	    !dart->locked && !tunneled &&
+	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
+	    apple_dart_has_live_rtkit_client(dev->of_node) &&
+	    apple_dart_streams_translated(dart)) {
+		/*
+		 * The boot loader left a live coprocessor translating through
+		 * reserved page tables (for example on DART v2.4 blocks that
+		 * reject TCR bypass writes). Preserve those tables through
+		 * probe so the IOMMU core can map the client's direct regions
+		 * into Linux's paging domain and atomically replace TTBR.
+		 */
+		dart->retained_mtp_translated = true;
+		dev_dbg(dev, "Retaining live translated coprocessor tables until DMA attach\n");
+	}
+	if (!dart->retained_mtp && !dart->retained_mtp_translated && !dart->live_mtp &&
 	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
 	    dart->version >= 0x0204 &&
 	    apple_dart_has_live_rtkit_client(dev->of_node)) {
@@ -7558,7 +8797,20 @@ params_done:
 			goto err_clk_disable;
 		}
 		dart->retained_mtp = true;
-		dev_info(dev, "Retaining the live coprocessor bypass\n");
+		dev_dbg(dev, "Retaining the live coprocessor bypass\n");
+	}
+	if (dart->retained_mtp && apple_dart_mtp_can_narrow(dart)) {
+		if (!IS_BUILTIN(CONFIG_APPLE_DART) && IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)) {
+			dev_warn(dev, "Skipping live MTP narrowing: driver is modular and unreachable from built-in sleep\n");
+		} else if (!dart->supports_bypass) {
+			dev_warn(dev, "Skipping live MTP narrowing: DART cannot pass through across sleep\n");
+		} else if (apple_dart_sleep_passthrough_register(dart)) {
+			dev_warn(dev, "Skipping live MTP narrowing: sleep pass-through registry full\n");
+		} else {
+			dart->retained_mtp = false;
+			dart->retained_mtp_narrow = true;
+			dev_dbg(dev, "Narrowing live MTP bypass to strict DMA over reserved buffers\n");
+		}
 	}
 	if (dart->preserve_display) {
 		if (dart->hw->type != DART_T8110 || !bitmap_empty(dart->remapped, DART_MAX_STREAMS)) {
@@ -7627,7 +8879,10 @@ params_done:
 		}
 		/* ENABLE is write-one-to-set; no foreign stream changes state. */
 		apple_dart_writel(dart, dart->managed_sids, dart->hw->enable_streams);
-	} else if (!dart->locked && !dart->retained_mtp && !dart->live_mtp && !dart->preserve_display) {
+	} else if (!dart->locked && !dart->retained_mtp &&
+		   !dart->retained_mtp_translated &&
+		   !dart->retained_mtp_narrow && !dart->live_mtp &&
+		   !dart->preserve_display) {
 		ret = apple_dart_hw_reset(dart);
 		if (ret)
 			goto err_clk_disable;
@@ -7695,11 +8950,24 @@ params_done:
 		goto err_sysfs_remove;
 
 	/*
+	 * Allow DART suspend/resume callbacks to run asynchronously across
+	 * independent IOMMU instances. Each instance owns its own MMIO window
+	 * and spinlock, and device links enforce supplier/consumer ordering
+	 * against PMGR power domains and DMA clients (e.g. PCIe/USB4 NHI).
+	 * Without this, synchronous noirq resume of a DART stalls behind
+	 * unrelated async devices in dpm_noirq_list and serializes multi-port
+	 * Thunderbolt NHI and PCIe resume.
+	 */
+	device_enable_async_suspend(dev);
+
+	/*
 	 * Retain supplier references; generic suspend/resume is not applicable.
 	 * Not for a cold ANE DART: ANE_SYS goes off while the ANE has no client,
 	 * as on macOS, instead of staying on until the next system sleep.
 	 */
-	if (!dart->retained_mtp && !dart->managed_sids && !apple_dart_has_borrowed(dart))
+	if (!dart->retained_mtp && !dart->retained_mtp_translated &&
+	    !dart->retained_mtp_narrow &&
+	    !dart->managed_sids && !apple_dart_has_borrowed(dart))
 		pm_runtime_put(dev);
 
 	dev_dbg(
@@ -7721,12 +8989,20 @@ err_free_irq:
 	if (dart->irq >= 0)
 		apple_dart_free_irq(dart);
 err_clk_disable:
+	apple_dart_sleep_passthrough_unregister(dart);
 	if (dart->managed_sids && dart->retained && !READ_ONCE(dart->managed_failed))
 		apple_dart_managed_quarantine(dart);
 	if (dart->sid16_ops)
 		apple_dart_managed_unnarrow_sid16(dart);
-	/* Do not schedule suspend on failed radio or display adoption. */
-	if (dart->retained || dart->preserve_display)
+	/*
+	 * Do not schedule runtime suspend on failed radio or display adoption,
+	 * or when deferring a hardware-locked DART across a pending hibernation
+	 * resume (skipping the DART's own runtime-suspend callback while
+	 * simpledrm holds the bootloader's display domains across driver-core
+	 * detach).
+	 */
+	if (dart->retained || dart->preserve_display ||
+	    (dart->locked && ret == -EPROBE_DEFER))
 		pm_runtime_put_noidle(dev);
 	else
 		pm_runtime_put(dev);
@@ -7869,6 +9145,8 @@ static void apple_dart_remove(struct platform_device *pdev)
 	struct apple_dart *dart = platform_get_drvdata(pdev);
 	guard(apple_dart_v27_lifecycle)(&dart->v27_lifecycle);
 
+	apple_dart_sleep_passthrough_unregister(dart);
+
 	if (dart->cold_ane) {
 		dev_warn(&pdev->dev, "cold ANE DART retained until reset\n");
 		return;
@@ -7900,7 +9178,9 @@ static void apple_dart_remove(struct platform_device *pdev)
 	 * A command issued then never completes. The next probe resets the
 	 * block after that clock is running again.
 	 */
-	if (!dart->locked && !dart->retained_mtp && !dart->live_mtp &&
+	if (!dart->locked && !dart->retained_mtp &&
+	    !dart->retained_mtp_translated && !dart->retained_mtp_narrow &&
+	    !dart->live_mtp &&
 	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated)) {
 		if (pm_runtime_resume_and_get(&pdev->dev) >= 0) {
 			apple_dart_hw_reset(dart);
@@ -8100,7 +9380,171 @@ static void apple_dart_save_state(struct apple_dart *dart)
 				apple_dart_readl(dart,
 						 DART_TTBR(dart, sid, idx));
 	}
+	dart->state_saved = true;
 }
+
+static bool apple_dart_sleep_passthrough_verify(struct apple_dart *dart)
+{
+	unsigned int sid, idx;
+
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		u32 tcr = apple_dart_readl(dart, DART_TCR(dart, sid));
+
+		if (tcr != dart->save_tcr[sid]) {
+			WRITE_ONCE(dart->sleep_passthrough_failed, true);
+			dart->sleep_passthrough_log_err = true;
+			dart->sleep_passthrough_err_ttbr = false;
+			dart->sleep_passthrough_err_sid = sid;
+			dart->sleep_passthrough_err_got = tcr;
+			dart->sleep_passthrough_err_want = dart->save_tcr[sid];
+			return false;
+		}
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
+			u32 ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, idx));
+			u32 want = dart->save_ttbr[sid][idx];
+
+			if (ttbr != want && ((ttbr | want) & dart->hw->ttbr_valid)) {
+				WRITE_ONCE(dart->sleep_passthrough_failed, true);
+				dart->sleep_passthrough_log_err = true;
+				dart->sleep_passthrough_err_ttbr = true;
+				dart->sleep_passthrough_err_sid = sid;
+				dart->sleep_passthrough_err_got = ttbr;
+				dart->sleep_passthrough_err_want = want;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void apple_dart_sleep_passthrough_enter_one(struct apple_dart *dart)
+{
+	unsigned int sid;
+	u32 tcr0;
+
+	if (!dart->retained_mtp_narrowed || !dart->supports_bypass ||
+	    dart->hw->type != DART_T8110 || dart->sleep_passthrough_active ||
+	    READ_ONCE(dart->sleep_passthrough_failed))
+		return;
+
+	/*
+	 * Refresh the saved translation only while translation is active so an
+	 * unexpected register reset cannot be captured as the restore target.
+	 */
+	if (apple_dart_readl(dart, DART_TCR(dart, 0)) & DART_T8110_TCR_TRANSLATE_ENABLE)
+		apple_dart_save_state(dart);
+
+	/*
+	 * Leave DART_T8110_TCR_BYPASS_DAPF clear so the loader-programmed
+	 * address filter remains untouched while DRAM is down. Switch every
+	 * translating stream and every statically remapped stream so no active
+	 * stream can trigger a page-table walk while DRAM is unreachable.
+	 */
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if ((dart->save_tcr[sid] & DART_T8110_TCR_TRANSLATE_ENABLE) ||
+		    test_bit(sid, dart->remapped))
+			apple_dart_writel(dart, DART_T8110_TCR_BYPASS_DART,
+					  DART_TCR(dart, sid));
+	}
+	/* Order bypass TCR writes before readback and memory shutdown. */
+	wmb();
+	tcr0 = apple_dart_readl(dart, DART_TCR(dart, 0));
+	if (dart->version < 0x0204 && !apple_dart_managed_static_bypass(tcr0)) {
+		dart->sleep_passthrough_entry_err = true;
+		dart->sleep_passthrough_entry_tcr0 = tcr0;
+	}
+	dart->sleep_passthrough_active = true;
+}
+
+static void apple_dart_sleep_passthrough_exit_one(struct apple_dart *dart)
+{
+	unsigned int sid, idx;
+
+	if (!dart->sleep_passthrough_active)
+		return;
+
+	/*
+	 * Note if the DART lost state across the sleep so apple_dart_resume()
+	 * still takes the full non-retained restore path to reapply tunables
+	 * and error masks. enter() never writes TTBRs, so a changed valid
+	 * TTBR(0,0) catches state loss on all revisions, including >= 0x0204
+	 * where TCR bypass bits do not read back.
+	 */
+	{
+		u32 ttbr0 = apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+		u32 want0 = dart->save_ttbr[0][0];
+
+		if ((dart->version < 0x0204 &&
+		     !apple_dart_managed_static_bypass(apple_dart_readl(dart,
+									DART_TCR(dart, 0)))) ||
+		    (ttbr0 != want0 && ((ttbr0 | want0) & dart->hw->ttbr_valid)))
+			dart->sleep_passthrough_lost = true;
+	}
+
+	for (sid = 0; sid < dart->num_streams; sid++)
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+					  DART_TTBR(dart, sid, idx));
+	/* Order saved TTBR writes before restoring translating TCRs. */
+	wmb();
+	(void)apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+
+	for (sid = 0; sid < dart->num_streams; sid++)
+		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+	apple_dart_hw_apply_remaps(dart);
+	for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
+		apple_dart_writel(dart, U32_MAX, dart->hw->enable_streams + 4 * idx);
+	/* Order restored TCR and enable writes before readback verification. */
+	wmb();
+
+	apple_dart_sleep_passthrough_verify(dart);
+	dart->sleep_passthrough_active = false;
+}
+
+static void apple_dart_sleep_passthrough_report(struct apple_dart *dart)
+{
+	if (dart->sleep_passthrough_entry_err) {
+		dart->sleep_passthrough_entry_err = false;
+		dev_warn(dart->dev,
+			 "sleep pass-through entry readback mismatch: TCR0=0x%08x\n",
+			 dart->sleep_passthrough_entry_tcr0);
+	}
+	if (dart->sleep_passthrough_log_err) {
+		dart->sleep_passthrough_log_err = false;
+		dev_err(dart->dev,
+			"failed to restore narrowed translation after sleep (SID %u %s=0x%08x, expected 0x%08x); refusing further sleeps\n",
+			dart->sleep_passthrough_err_sid,
+			dart->sleep_passthrough_err_ttbr ? "TTBR" : "TCR",
+			dart->sleep_passthrough_err_got,
+			dart->sleep_passthrough_err_want);
+	}
+}
+
+void apple_dart_sleep_passthrough_enter(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		struct apple_dart *dart = READ_ONCE(apple_dart_sleep_passthrough_darts[i]);
+
+		if (dart)
+			apple_dart_sleep_passthrough_enter_one(dart);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_dart_sleep_passthrough_enter);
+
+void apple_dart_sleep_passthrough_exit(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		struct apple_dart *dart = READ_ONCE(apple_dart_sleep_passthrough_darts[i]);
+
+		if (dart)
+			apple_dart_sleep_passthrough_exit_one(dart);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_dart_sleep_passthrough_exit);
 
 static void apple_dart_sleep_write(struct apple_dart *dart,
 				   const struct apple_dart_sleep_list *list)
@@ -8288,6 +9732,8 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
 	if (dart->live_mtp)
 		return -EBUSY;
+	if (READ_ONCE(dart->sleep_passthrough_failed) && pm_suspend_via_firmware())
+		return -EIO;
 	/* Native owners restore after host clocks and before their requesters. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
 		return 0;
@@ -8695,8 +10141,12 @@ static int apple_dart_isp_host_restore(struct apple_dart *dart)
 static __maybe_unused int apple_dart_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
+	bool live_mtp_active = dart->retained_mtp_narrowed ||
+			       dart->retained_mtp_translated;
 	unsigned int sid, idx;
 	int ret;
+
+	apple_dart_sleep_passthrough_report(dart);
 
 	/* Do not enable DMA or overwrite its snapshot behind the display sleep's owner. */
 	if (dart->m5_sleep_owner || READ_ONCE(dart->display_dark))
@@ -8798,13 +10248,23 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	 * again, and the firmware's first access through it faults.
 	 */
 	if (!dart->restore_on_power_up && !dart->host_restart &&
+	    !dart->sleep_passthrough_lost &&
 	    apple_dart_state_retained(dart)) {
 		/* Nothing was lost, only drop what the TLBs may still hold. */
-		if (!dart->reset_incomplete)
+		if (!dart->reset_incomplete) {
+			/*
+			 * No mappings are removed while asleep, and any unmap
+			 * while awake already invalidates the TLB. Skip the
+			 * wake-time flush on a live MTP DART to avoid stalling
+			 * TLB_CMD while its coprocessor is active.
+			 */
+			if (live_mtp_active)
+				return 0;
 			return apple_dart_invalidate_each_stream(dart);
+		}
 
 		/* A failed resume restored the translations: finish its reset. */
-		ret = apple_dart_hw_finish_reset(dart);
+		ret = __apple_dart_hw_finish_reset(dart, live_mtp_active);
 		dart->reset_incomplete = ret;
 		return ret;
 	}
@@ -8829,6 +10289,49 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		return ret;
 	}
 
+	if (dart->retained_mtp_narrow || dart->retained_mtp_translated) {
+		unsigned int i;
+
+		if (!live_mtp_active)
+			return 0;
+		if (!dart->state_saved) {
+			dev_warn(dev, "skipping restore on live MTP DART without saved state\n");
+			return 0;
+		}
+
+		/*
+		 * Restore live MTP DART translation glitchlessly after deep
+		 * sleep without disabling active streams first: post saved
+		 * TTBRs before writing TCRs, reapply static stream remaps,
+		 * flush all stream TLBs, and unmask error reporting.
+		 */
+		for (sid = 0; sid < dart->num_streams; sid++)
+			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+						  DART_TTBR(dart, sid, idx));
+		/* Order saved TTBR writes before restoring translating TCRs. */
+		wmb();
+		(void)apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+
+		for (sid = 0; sid < dart->num_streams; sid++)
+			apple_dart_writel(dart, dart->save_tcr[sid],
+					  DART_TCR(dart, sid));
+		apple_dart_hw_apply_remaps(dart);
+		for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+			apple_dart_writel(dart, U32_MAX,
+					  dart->hw->enable_streams + 4 * i);
+
+		if (!dart->tunneled && dart->tunables)
+			apple_dart_apply_own_tunables(dart);
+		ret = __apple_dart_hw_finish_reset(dart, true);
+		apple_dart_dapf_replay(dart, dart->restore_on_power_up);
+		if (dart->resume_tunables)
+			apple_dart_apply_tunables(dart, dart->resume_tunables);
+		dart->sleep_passthrough_lost = false;
+		dart->reset_incomplete = ret;
+		return ret;
+	}
+
 	ret = apple_dart_hw_reset(dart);
 
 	/*
@@ -8837,12 +10340,14 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	 * point to the page tables in use. Leaving them cleared would fault
 	 * every DMA of the consumers until the next reset.
 	 */
-	for (sid = 0; sid < dart->num_streams; sid++) {
-		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
-					  DART_TTBR(dart, sid, idx));
-		apple_dart_writel(dart, dart->save_tcr[sid],
-				   DART_TCR(dart, sid));
+	if (dart->state_saved) {
+		for (sid = 0; sid < dart->num_streams; sid++) {
+			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+						  DART_TTBR(dart, sid, idx));
+			apple_dart_writel(dart, dart->save_tcr[sid],
+					  DART_TCR(dart, sid));
+		}
 	}
 
 	/*
@@ -8932,6 +10437,11 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	 * starting its firmware, and this would land on top.
 	 */
 	if (pm_runtime_status_suspended(dev) && !dart->sleep_restore.count) {
+		struct device_node *pd __free(device_node) =
+			of_parse_phandle(dev->of_node, "power-domains", 0);
+
+		if (pd && apple_sleep_domain_is_down(pd))
+			return 0;
 		dev_dbg(dev, "restoring after sleep\n");
 		ret = apple_dart_resume(dev);
 		if (ret)
@@ -9079,6 +10589,11 @@ static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (READ_ONCE(dart->sleep_passthrough_failed) &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
+		return -EIO;
+	}
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	/*
@@ -9210,9 +10725,13 @@ static int apple_dart_reimport_locked(struct apple_dart *dart)
 			phys_addr_t phys;
 			u64 *l1;
 			u32 ttbr;
+			bool four;
 
 			if (!live || !owned)
 				continue;
+			four = dart->hw->tcr_4level &&
+			       (apple_dart_readl(dart, DART_TCR(dart, sid)) &
+				dart->hw->tcr_4level);
 			ttbr = apple_dart_readl(dart, DART_TTBR(dart, sid, idx));
 			if (!(ttbr & dart->hw->ttbr_valid)) {
 				dev_err(dart->dev, "hibernation restore: stream %u ttbr[%u] not valid\n",
@@ -9247,6 +10766,8 @@ static int apple_dart_reimport_locked(struct apple_dart *dart)
 			dart->locked_ttbr[sid][idx] = l1;
 			dart->locked_phys[sid][idx] = phys;
 			dart->locked_fw[sid][idx] = fw;
+			__assign_bit(sid, dart->locked_tcr_four, four);
+			__set_bit(sid, dart->locked_tcr_valid);
 			if (!idx) {
 				old_tree = dart->locked_fw_tree[sid];
 				dart->locked_fw_tree[sid] = tree;
@@ -9298,7 +10819,10 @@ static int apple_dart_restore(struct device *dev)
 	 */
 	if (READ_ONCE(dart->display_unpowered) ||
 	    (dart->locked && apple_dart_hib_defer_reimport(dev->of_node))) {
-		WRITE_ONCE(dart->restore_pending, true);
+		dart->restore_resume_pending = true;
+		/* Publish restore_resume_pending before restore_pending. */
+		smp_store_release(&dart->restore_pending, true);
+		apple_dart_display_irq_disable(dart);
 		dev_info(dev, "hibernation restore deferred until the consumer is up\n");
 		return 0;
 	}
@@ -9320,8 +10844,10 @@ void apple_dart_display_unpowered(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (dart)
-		WRITE_ONCE(dart->display_unpowered, true);
+	if (!dart)
+		return;
+	WRITE_ONCE(dart->display_unpowered, true);
+	apple_dart_display_irq_disable(dart);
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_unpowered);
 
@@ -9338,44 +10864,62 @@ int apple_dart_display_restore(struct device *dev)
 		return -ENODEV;
 	WRITE_ONCE(dart->display_unpowered, false);
 #ifdef CONFIG_HIBERNATION
-	if (!dart->restore_pending)
+	/* Pairs with smp_store_release() in apple_dart_restore(). */
+	if (!smp_load_acquire(&dart->restore_pending)) {
+		apple_dart_display_irq_enable(dart);
 		return 0;
-	WRITE_ONCE(dart->restore_pending, false);
+	}
 	{
 		ktime_t adopt_start = ktime_get();
 
-		ret = apple_dart_system_resume(dev);
-		if (ret || !dart->locked) {
-			if (ret)
+		if (dart->restore_resume_pending) {
+			dart->restore_resume_pending = false;
+			ret = apple_dart_system_resume(dev);
+			if (ret) {
 				dev_err(dev, "deferred hibernation restore failed: %d\n", ret);
-			return ret;
+				return ret;
+			}
+			if (!dart->locked) {
+				/* Publish restored DART state before clearing. */
+				smp_store_release(&dart->restore_pending, false);
+				apple_dart_display_irq_enable(dart);
+				return 0;
+			}
 		}
 		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
+		if (ret < 0) {
+			dev_err(dev, "deferred hibernation runtime resume failed: %d\n", ret);
 			return ret;
-		ret = apple_dart_reimport_locked(dart);
+		}
+		if (dart->locked)
+			ret = apple_dart_reimport_locked(dart);
 		pm_runtime_put(dev);
-		if (ret)
-			WRITE_ONCE(dart->restore_pending, true);
+		if (!ret) {
+			/* Publish re-imported roots before clearing. */
+			smp_store_release(&dart->restore_pending, false);
+			apple_dart_display_irq_enable(dart);
+		}
 		dev_info(dev, "hibernation restore at consumer power-up: %d in %lld us\n",
 			 ret, ktime_to_us(ktime_sub(ktime_get(), adopt_start)));
 	}
+#else
+	apple_dart_display_irq_enable(dart);
 #endif
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_restore);
 
 /*
- * A live USB controller still issues DMA during suspend, so keep both
- * its DART and the supplier domain awake through the noirq phase.
- * Hibernation cannot retain either across power loss. Keep all its
- * callbacks on the normal path to restore the image kernel's mappings.
+ * A live USB controller still issues DMA during suspend-to-idle, so keep
+ * both its DART and the supplier domain awake through the noirq phase.
+ * Firmware-driven deep sleep and hibernation power off the SoC and wipe
+ * the DART registers, so keep both on the normal save/restore path.
  */
 static int apple_dart_pm_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (!dart->keep_live)
+	if (!dart->keep_live || pm_suspend_via_firmware())
 		return apple_dart_system_suspend(dev);
 
 	device_set_awake_path(dev);
@@ -9386,21 +10930,24 @@ static int apple_dart_pm_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_system_resume(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_system_resume(dev);
 }
 
 static int apple_dart_pm_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_suspend_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_suspend_noirq(dev);
 }
 
 static int apple_dart_pm_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_resume_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_resume_noirq(dev);
 }
 
 static const struct dev_pm_ops apple_dart_pm_ops = {
@@ -10446,7 +11993,17 @@ static struct platform_driver apple_dart_driver = {
 	.shutdown = apple_dart_shutdown,
 };
 
-module_platform_driver(apple_dart_driver);
+static int __init apple_dart_driver_init(void)
+{
+	return platform_driver_register(&apple_dart_driver);
+}
+fs_initcall(apple_dart_driver_init);
+
+static void __exit apple_dart_driver_exit(void)
+{
+	platform_driver_unregister(&apple_dart_driver);
+}
+module_exit(apple_dart_driver_exit);
 
 #if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
 static void apple_dart_fw_leaf_test(struct kunit *test)

@@ -100,7 +100,7 @@ struct dwc3 {
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
 	unsigned int ip, revision, version_type;
-	bool dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
+	bool dis_u2_susphy_quirk, dis_u3_susphy_quirk, gadget_suspended, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -133,7 +133,7 @@ struct dwc3_apple {
 	bool sleep_phy_wait, sleep_phy_pending;
 	/* J714s only: a SuperSpeed device looked for after a sleep; never set here. */
 	bool ss_retry;
-	bool dt_dis_u3_susphy;
+	bool dt_dis_u2_susphy, dt_dis_u3_susphy;
 	unsigned long usb2_power_off_pending, usb3_power_off_pending;
 	/* The PM sleep epoch (dwc3_apple_pm_notify()); the fixtures stay IDLE. */
 	int sleep_pm_lock;
@@ -260,28 +260,6 @@ static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 {
 	assert(!p->hw->dp_t8122);
 	return 0;
-}
-
-static bool of_machine_is_compatible(const char *name)
-{
-	return !strcmp(name, "apple,t8140");
-}
-/* As in <linux/soc/apple/t8132.h>. */
-static inline bool apple_t8132_air(void)
-{
-	return of_machine_is_compatible("apple,j713") ||
-	       of_machine_is_compatible("apple,j715");
-}
-static inline bool apple_t8132_pro_mini_imac(void)
-{
-	return of_machine_is_compatible("apple,j604") ||
-	       of_machine_is_compatible("apple,j623") ||
-	       of_machine_is_compatible("apple,j624") ||
-	       of_machine_is_compatible("apple,j773g");
-}
-static inline bool apple_t8132_usb_host_first(void)
-{
-	return apple_t8132_air() || apple_t8132_pro_mini_imac();
 }
 
 #define READ_ONCE(x) (x)
@@ -456,6 +434,13 @@ static int dwc3_host_init(struct dwc3 *d)
 }
 
 /* The xHCI start and its USB3 routing; atc-t8132-usb3 models them. */
+static void dwc3_apple_host_exit(struct dwc3_apple *a)
+{
+	a->dwc.dis_u2_susphy_quirk = a->dt_dis_u2_susphy;
+	a->dwc.dis_u3_susphy_quirk = a->dt_dis_u3_susphy;
+	dwc3_host_exit(&a->dwc);
+}
+
 static int dwc3_apple_host_start(struct dwc3_apple *a)
 {
 	return dwc3_host_init(&a->dwc);

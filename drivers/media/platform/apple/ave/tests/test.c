@@ -48,7 +48,7 @@ static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 {
 	struct vb2_v4l2_buffer src = {};
 
-	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL,
+	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL, 0,
 			       ctx->sess->p.bitrate, force, false) == 0);
 }
 
@@ -96,6 +96,12 @@ static void facts(void)
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(dev.layout == &ave_layout_6070_11_1);
 	assert(ave_fw_check_build(&dev) == 0);
+	/* The M1 (T8103) 22G74 image runs the 6070.11.1 command layout. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T8103_22G74;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_fw_check_build(&dev) == 0);
+	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T8103_22G74 ^ 1));
 	dev.text_crc = 0x460c7a7c;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(ave_fw_check_build(&dev) == 0);
@@ -110,7 +116,19 @@ static void facts(void)
 	probe_only.regs = NULL;
 	dev.variant = &probe_only;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_boot(&dev) == 0);
+	assert(ave_fw_check_build(&dev) == 0);
+	dev.variant = &ave_t6031_probe_only;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc ^= 1U;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
 	dev.variant = &test_variant;
+	dev.text_crc = 0x87279429;
 	dev.layout = &ave_layout_26a428;
 
 	for (unsigned int codec = 1; codec <= 2; codec++) {
@@ -171,12 +189,12 @@ static void facts(void)
 		       480000);
 		unsigned int before = submissions;
 
-		assert(ave_cmd_process(&ctx, session.p.slots, NULL, 0,
+		assert(ave_cmd_process(&ctx, session.p.slots, NULL, 0, 0,
 				       session.p.bitrate, false, false) == -EINVAL);
 
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, session.p.bitrate,
+		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, session.p.bitrate,
 				       true, false) == -EOPNOTSUPP);
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, 12000000, false, false) ==
+		assert(ave_cmd_process(&ctx, 0, NULL, 0, 0, 12000000, false, false) ==
 		       -EOPNOTSUPP);
 		assert(submissions == before);
 		dev.sessions[0] = &ctx;
@@ -234,7 +252,7 @@ static void facts(void)
 		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
 		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
 		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
-		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL,
+		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL, 0,
 				       2000000U, false, false) == 0);
 		assert(session.slot[1].src == &src);
 		assert(session.slot[1].bitrate == 2000000U);
@@ -319,6 +337,68 @@ static void facts(void)
 	assert(get_unaligned_le32(wire + 0x20) == 0x15);
 	assert(get_unaligned_le32(wire + 0x2c) == 0x140);
 	ave_sess_free_bufs(&dev, &session);
+
+	/* Portrait sizes: 1080x1920 (right-cropped) and 2160x3840 (4K vertical). */
+	static const u32 portrait[][2] = { { 1080, 1920 }, { 2160, 3840 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(portrait); i++) {
+		u32 w = portrait[i][0], h = portrait[i][1];
+		u32 cw = ALIGN(w, 16), ch = ALIGN(h, 16);
+
+		for (unsigned int c = 1; c <= 2; c++) {
+			const struct ave_start_layout *sl =
+				&dev.layout->start[c - 1];
+
+			params(&session.p, c, w, h);
+			if (c == 2 && w == 2160) {
+				session.p.bit_depth = 10;
+				session.p.profile = 2;
+				session.p.min_qp = -12;
+				session.p.stride *= 2;
+				session.p.coded_cap = session.p.coded_cap * 5 / 4;
+			}
+			start(&ctx);
+			assert(get_unaligned_le32(wire + sl->coded_w) == cw);
+			assert(get_unaligned_le32(wire + sl->coded_h) == ch);
+			if (c == 1) {
+				assert(wire[sl->h264_crop] == (cw != w));
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_right) ==
+				       (cw - w) / 2);
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_bottom) ==
+				       (ch - h) / 2);
+			} else {
+				assert(get_unaligned_le32(wire + sl->hevc_conf) ==
+				       (cw != w || ch != h));
+				assert(get_unaligned_le32(wire +
+							  sl->hevc_conf_right) ==
+				       (cw - w) / 2);
+			}
+			frame(&ctx, 0, false);
+			ave_sess_free_bufs(&dev, &session);
+			memset(&session, 0, sizeof(session));
+		}
+	}
+
+	/* 2304x4096 H.264 hits p->ch / 16 == 256; mb_height must be written as 16-bit LE. */
+	{
+		const struct ave_start_layout *sl = &dev.layout->start[0];
+
+		params(&session.p, 1, 2304, 4096);
+		start(&ctx);
+		assert(session.ref_b[0].size == 0x100000);
+		assert(session.ref_b[0].alloc == 0x140000);
+		assert(session.ref_f[0].size == 0x40000);
+		assert(get_unaligned_le32(wire + sl->coded_w) == 2304);
+		assert(get_unaligned_le32(wire + sl->coded_h) == 4096);
+		assert(get_unaligned_le16(wire + sl->mb_height) == 256);
+		assert(wire[sl->mb_height + 2] == 1 && wire[sl->mb_height + 3] == 1);
+		assert(get_unaligned_le32(wire + sl->mb_size) == ((255U << 16) | 143U));
+		frame(&ctx, 0, false);
+		ave_sess_free_bufs(&dev, &session);
+		memset(&session, 0, sizeof(session));
+	}
 
 	assert(alloc_count == free_count);
 	puts("ok: CRC/boot gates, T6040/CQ/Main10, bounds, replies, refusal, allocations");
@@ -455,6 +535,50 @@ int main(int argc, char **argv)
 			ave_sess_free_bufs(&dev, &session);
 			memset(&session, 0, sizeof(session));
 		}
+	/* Portrait sizes: 1080x1920 (right-cropped) and 2160x3840 (4K vertical). */
+	static const u32 portrait[][2] = { { 1080, 1920 }, { 2160, 3840 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(portrait); i++) {
+		u32 w = portrait[i][0], h = portrait[i][1];
+		u32 cw = ALIGN(w, 16), ch = ALIGN(h, 16);
+
+		for (unsigned int c = 1; c <= 2; c++) {
+			const struct ave_start_layout *sl =
+				&dev.layout->start[c - 1];
+
+			params(&session.p, c, w, h);
+			if (c == 2 && w == 2160) {
+				session.p.bit_depth = 10;
+				session.p.profile = 2;
+				session.p.min_qp = -12;
+				session.p.stride *= 2;
+				session.p.coded_cap = session.p.coded_cap * 5 / 4;
+			}
+			start(&ctx);
+			assert(get_unaligned_le32(wire + sl->coded_w) == cw);
+			assert(get_unaligned_le32(wire + sl->coded_h) == ch);
+			if (c == 1) {
+				assert(wire[sl->h264_crop] == (cw != w));
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_right) ==
+				       (cw - w) / 2);
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_bottom) ==
+				       (ch - h) / 2);
+			} else {
+				assert(get_unaligned_le32(wire + sl->hevc_conf) ==
+				       (cw != w || ch != h));
+				assert(get_unaligned_le32(wire +
+							  sl->hevc_conf_right) ==
+				       (cw - w) / 2);
+			}
+			frame(&ctx, 0, false);
+			ave_sess_free_bufs(&dev, &session);
+			memset(&session, 0, sizeof(session));
+		}
+	}
+
+	/* 2304x4096 H.264 runs cleanly on 9003 too (doesn't touch counted mb_height). */
 	assert(alloc_count == free_count);
 	puts("ok: J700 builder and allocation alignment matrix");
 	return 0;

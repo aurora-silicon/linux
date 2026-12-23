@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * SMC sensors of the J714c, J714s, J716s, K114c, K114s, K116c and K116s: the shared keys, both fans
+ * and copies of hwmon-laptop.dtsi's power and voltage nodes. Temperatures are discovered (see
+ * t6050-hwmon.dtsi).
+ */
+
+#include "t6050-hwmon.dtsi"
+#include "t6050-hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	power-phpc {
+		apple,key-id = "PHPC";
+		label = "Heatpipe Power";
+	};
+
+	voltage-sbav {
+		apple,key-id = "SBAV";
+		label = "Battery Voltage";
+	};
+
+	voltage-vd0r {
+		apple,key-id = "VD0R";
+		label = "Charger Input Voltage";
+	};
+};

@@ -32,6 +32,25 @@ pub(crate) enum Tier {
     /// HAL300 (M5): Gen2 scratch with its auxiliary allocation, compute only (stock
     /// `render_ray_query: false`, g17/fw/variant.rs:255-280).
     M5,
+    /// G17P's Gen1 register file under the HAL300 command layout (board `g17p_regs`, the A18 Pro
+    /// on 27.2): Gen1 scratch, compute and render stages. Every pool is planned from the
+    /// command's resource list, with the larger Gen2 envelope of the same layout, so its queues
+    /// take no scratch reservation (`DRM_AURORA_FEAT_RAY_QUERY_RESOURCES`, stock's
+    /// `RAY_QUERY_RESOURCES`).
+    Gen1Resources,
+}
+
+/// The Gen1 scratch of `layout` for [`Tier::Gen1Resources`] registers, beside the `gen2` one that
+/// sizes the pool, as stock checks it before queue admission (`m5` `ScratchRequest::gen1`,
+/// g17/fw/m5/compute.rs:246-259; g17/runtime/backend.rs `prepare_command`): both must agree on
+/// enablement (a clique count alone enables Gen2 storage but no Gen1 scratch), and Gen1 owns its
+/// tail reservation, so an auxiliary allocation is refused.
+fn gen1_of_gen2(layout: u64, gen2: Gen2Scratch, auxiliary: u32) -> Result<Gen1Scratch> {
+    let gen1 = Gen1Scratch::new(layout)?;
+    if gen1.enabled() != gen2.enabled() || auxiliary != 0 {
+        return Err(EINVAL);
+    }
+    Ok(gen1)
 }
 
 /// Gen1 shader-context scratch: stock `ScratchRequest` (g17/fw/compute.rs:44-159,
@@ -146,6 +165,11 @@ impl Gen1Scratch {
 
 /// The tail reservation of a G17P stage with scratch (stock `TAIL_ENABLED`).
 pub(crate) const G17P_TAIL: u64 = 8;
+/// The pages by which the Gen2 envelope of a layout exceeds its Gen1 region at least: their fixed
+/// sections. A pool planned for the envelope holds the Gen1 tail too.
+pub(crate) const GEN2_ENVELOPE_PAGES: u64 =
+    (Gen2Scratch::FIXED_BYTES - Gen1Scratch::FIXED_BYTES) >> Gen1Scratch::PAGE_SHIFT;
+const _: () = assert!(GEN2_ENVELOPE_PAGES >= G17P_TAIL);
 /// The tail reservation of a Classic compute or render stage with scratch, as macOS 27.2 on the
 /// J773g writes it (stock rt_scs.rs `TAIL_ENABLED`, `COMPUTE_TAIL_ENABLED`, 39-48).
 pub(crate) const CLASSIC_TAIL: u64 = 0x2c;
@@ -160,6 +184,9 @@ pub(crate) struct Gen2Scratch {
 }
 
 impl Gen2Scratch {
+    /// The four fixed sections.
+    const FIXED_BYTES: u64 = 0x68000;
+
     pub(crate) const NONE: Self = Self {
         layout: 0,
         driver_end: 0,
@@ -176,7 +203,7 @@ impl Gen2Scratch {
         let user = (layout >> 32) & 0xffff;
         let driver = layout >> 48;
         let threads = cliques * 32;
-        let driver_end = 0x68000 + threads * (depth * 8 + driver);
+        let driver_end = Self::FIXED_BYTES + threads * (depth * 8 + driver);
         if driver_end > 0xff_ffff {
             return Err(EINVAL);
         }
@@ -228,6 +255,14 @@ impl Gen2Scratch {
         }
         let levels = (self.layout >> 16) & 0xff;
         u64::from(self.driver_end) | ((levels + u64::from(levels > 1)) << 24)
+    }
+
+    /// Instance level count from the packed layout (`layout[23:16]`), zero when disabled.
+    pub(crate) fn levels(self) -> u32 {
+        if !self.enabled() {
+            return 0;
+        }
+        ((self.layout >> 16) & 0xff) as u32
     }
 }
 
@@ -358,7 +393,8 @@ fn auxiliary(q: &uapi::drm_aurora_ray_query, tables: Tables) -> Result<u32> {
 pub(crate) struct ComputeRay {
     pub(crate) tables: Tables,
     pub(crate) gen1: Gen1Scratch,
-    /// M5.
+    /// M5. On [`Tier::Gen1Resources`], [`Self::gen1`] holds the scratch the registers encode and
+    /// this one the pool envelope.
     pub(crate) gen2: Gen2Scratch,
     /// M5: the per-USC pages of the scratch's auxiliary storage (`0x0d479`), which its pool is
     /// sized for (stock `cdm_auxiliary_allocation`).
@@ -398,6 +434,18 @@ impl ComputeRay {
                     ..Self::default()
                 })
             }
+            Tier::Gen1Resources => {
+                let gen2 = Gen2Scratch::new(q.scs_layout)?;
+                if q.pad != 0 {
+                    return Err(EINVAL);
+                }
+                Ok(Self {
+                    tables,
+                    gen1: gen1_of_gen2(q.scs_layout, gen2, q.auxiliary)?,
+                    gen2,
+                    ..Self::default()
+                })
+            }
         }
     }
 
@@ -420,17 +468,34 @@ impl ComputeRay {
 pub(crate) struct StageRay {
     pub(crate) tables: Tables,
     pub(crate) scratch: Gen1Scratch,
+    /// [`Tier::Gen1Resources`]: the per-core pages the render's pool is planned for, the Gen2
+    /// envelope of the scratch's layout. Zero elsewhere: those pools take the Gen1 pages.
+    pub(crate) pool_pages: u16,
 }
 
 impl StageRay {
-    pub(crate) fn new(q: &uapi::drm_aurora_ray_query) -> Result<Self> {
+    pub(crate) fn new(q: &uapi::drm_aurora_ray_query, tier: Tier) -> Result<Self> {
         let tables = Tables::new(q)?;
-        auxiliary(q, tables)?;
-        let scratch = Gen1Scratch::new(q.scs_layout)?;
+        let aux = auxiliary(q, tables)?;
+        let (scratch, pool_pages) = if tier == Tier::Gen1Resources {
+            /* As stock's version-2 render programs (`Programs::parse_v2`,
+             * g17/render_resources.rs:169-176): a layout without scratch is malformed. */
+            let gen2 = Gen2Scratch::new(q.scs_layout)?;
+            if !gen2.enabled() && q.scs_layout != 0 {
+                return Err(EINVAL);
+            }
+            (gen1_of_gen2(q.scs_layout, gen2, aux)?, gen2.pages())
+        } else {
+            (Gen1Scratch::new(q.scs_layout)?, 0)
+        };
         if scratch.enabled() != tables.enabled() {
             return Err(EINVAL);
         }
-        Ok(Self { tables, scratch })
+        Ok(Self {
+            tables,
+            scratch,
+            pool_pages,
+        })
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -553,13 +618,36 @@ pub(crate) mod classic {
     /// Bytes of the window an SCS-capable pool and its freelist take (stock
     /// `client::SCS_POOL_WINDOW`, g16/hw.rs:1394).
     pub(crate) const POOL_WINDOW: u64 = 0x1000_0000;
+    /// Bytes of the wide render SCS window on >=4-cluster Classic GPUs (512 MiB, stock
+    /// `client::WIDE_RENDER_WINDOW`, g16/hw.rs).
+    pub(crate) const WIDE_RENDER_WINDOW: u64 = 0x2000_0000;
     /// The most seeds of an SCS-capable pool: the whole rows whose pool and freelist fit one
     /// window, 126 rows (stock `MAX_SCS_SEEDS`).
     pub(crate) const MAX_SCS_SEEDS: u32 = max_window_seeds(POOL_WINDOW);
+    /// The most seeds of a wide Classic render SCS pool: 254 rows (130,048 seeds) plus its
+    /// 4 MiB freelist fit inside [`WIDE_RENDER_WINDOW`], and 254 * 64 B = 16,256 B fits inside
+    /// the 16 KiB page list.
+    pub(crate) const MAX_WIDE_RENDER_SEEDS: u32 = max_window_seeds(WIDE_RENDER_WINDOW);
     const _: () = assert!(BASE_SEEDS % SEEDS_PER_ROW == 0 && MAX_SCS_SEEDS % SEEDS_PER_ROW == 0);
     const _: () = assert!(BASE_SEEDS < FREELIST_RECORDS && FREELIST_RECORDS < MAX_SCS_SEEDS);
     const _: () = assert!(MAX_SCS_SEEDS < SCS_FREELIST_RECORDS);
     const _: () = assert!(MAX_SCS_SEEDS == 126 * SEEDS_PER_ROW);
+    const _: () = assert!(
+        MAX_WIDE_RENDER_SEEDS % SEEDS_PER_ROW == 0
+            && MAX_WIDE_RENDER_SEEDS == 254 * SEEDS_PER_ROW
+            && MAX_WIDE_RENDER_SEEDS < SCS_FREELIST_RECORDS
+            && (MAX_WIDE_RENDER_SEEDS / SEEDS_PER_ROW) as u64 * ROW_STRIDE <= 0x4000
+    );
+
+    /// Maximum Classic render SCS pool seeds for `clusters` GPU clusters: 512 MiB on >=4-cluster
+    /// parts (e.g. 40-core G15C), 256 MiB otherwise (stock `Config::wide_render_scs`).
+    pub(crate) const fn render_max_seeds(clusters: u32) -> u32 {
+        if clusters >= 4 {
+            MAX_WIDE_RENDER_SEEDS
+        } else {
+            MAX_SCS_SEEDS
+        }
+    }
 
     /// The freelist records (+0x1c) of a pool of `seeds`: an SCS-capable pool's
     /// [`SCS_FREELIST_RECORDS`], a base pool's [`FREELIST_RECORDS`].
@@ -601,10 +689,7 @@ pub(crate) mod classic {
         Ok(super::g17p_extra_bytes(active_cores, pages)? / SEED_BYTES)
     }
 
-    /// Seeds a pool needs to serve requests of `pages` per stage at once (one dispatch, or a
-    /// render's two stages): the base pool and every stage's [`extra_pages`], in whole rows
-    /// (stock `required_seeds`). E2BIG beyond [`MAX_SCS_SEEDS`].
-    pub(crate) fn required_seeds(active_cores: u32, pages: &[u16]) -> Result<u32> {
+    fn required_seeds_capped(active_cores: u32, pages: &[u16], max_seeds: u32) -> Result<u32> {
         let mut seeds = u64::from(BASE_SEEDS);
         for &stage in pages {
             seeds = seeds
@@ -613,19 +698,40 @@ pub(crate) mod classic {
         }
         let row = u64::from(SEEDS_PER_ROW);
         let seeds = seeds.checked_add(row - 1).ok_or(EOVERFLOW)? / row * row;
-        if seeds > u64::from(MAX_SCS_SEEDS) {
+        if seeds > u64::from(max_seeds) {
             return Err(E2BIG);
         }
         u32::try_from(seeds).map_err(|_| E2BIG)
+    }
+
+    /// Seeds a pool needs to serve requests of `pages` per stage at once (one dispatch, or a
+    /// render's two stages): the base pool and every stage's [`extra_pages`], in whole rows
+    /// (stock `required_seeds`). E2BIG beyond [`MAX_SCS_SEEDS`].
+    pub(crate) fn required_seeds(active_cores: u32, pages: &[u16]) -> Result<u32> {
+        required_seeds_capped(active_cores, pages, MAX_SCS_SEEDS)
+    }
+
+    /// Seeds a Classic render pool needs on `clusters` GPU clusters: allows
+    /// [`MAX_WIDE_RENDER_SEEDS`] on >=4-cluster parts and keeps [`MAX_SCS_SEEDS`] otherwise.
+    pub(crate) fn required_render_seeds(
+        active_cores: u32,
+        clusters: u32,
+        pages: &[u16],
+    ) -> Result<u32> {
+        required_seeds_capped(active_cores, pages, render_max_seeds(clusters))
+    }
+
+    fn pool_seeds_capped(active_cores: u32, pages: [u16; 2], max_seeds: u32) -> Result<u32> {
+        let largest = pages[0].max(pages[1]);
+        required_seeds_capped(active_cores, &[largest, largest], max_seeds)
+            .or_else(|_| required_seeds_capped(active_cores, &pages, max_seeds))
     }
 
     /// Seeds of the pools made for requests of `pages` per stage: two stages at the larger one
     /// where that fits, else the request itself (stock `pool_seeds`). The pools serve every later
     /// command of the VM and never grow once the hardware may hold them.
     pub(crate) fn pool_seeds(active_cores: u32, pages: [u16; 2]) -> Result<u32> {
-        let largest = pages[0].max(pages[1]);
-        required_seeds(active_cores, &[largest, largest])
-            .or_else(|_| required_seeds(active_cores, &pages))
+        pool_seeds_capped(active_cores, pages, MAX_SCS_SEEDS)
     }
 
     /// The pool a command with scratch runs on: one of at least `needed` seeds, or, while its VM
@@ -654,19 +760,21 @@ pub(crate) mod classic {
         /// the reservation (EINVAL), and its pool is sized for the reservation.
         pub(crate) fn render(
             active_cores: u32,
+            clusters: u32,
             pages: [u16; 2],
             reserved: [u16; 2],
         ) -> Result<Self> {
             if pages == [0; 2] {
                 return Ok(Self::default());
             }
-            let needed = required_seeds(active_cores, &pages)?;
-            if needed > required_seeds(active_cores, &reserved)? {
+            let max_seeds = render_max_seeds(clusters);
+            let needed = required_seeds_capped(active_cores, &pages, max_seeds)?;
+            if needed > required_seeds_capped(active_cores, &reserved, max_seeds)? {
                 return Err(EINVAL);
             }
             Ok(Self {
                 needed,
-                pool: pool_seeds(active_cores, reserved)?,
+                pool: pool_seeds_capped(active_cores, reserved, max_seeds)?,
             })
         }
 

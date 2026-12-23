@@ -93,7 +93,6 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/of.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
@@ -351,8 +350,8 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
  * store of RUN; as on T8132 it takes LSTX over only once its RTKit is up, and
  * the AP holds the pin while the router is off. Its four DP IN adapters take
  * the M5 policy, see apple_dpin_m5. A Gen4 link times out CL training once CL
- * states are enabled, then drops; it also dropped in the middle of a
- * transition to an asymmetric width. Its links stay in CL0 and symmetric.
+ * states are enabled, then drops, so its links stay in CL0. In CL0 a Gen4 link
+ * goes to an asymmetric width when its DP tunnels need one.
  * Gen4 itself is not a property of this description: see
  * apple_nhi_probe_host_gen4().
  */
@@ -365,7 +364,6 @@ static const struct apple_cio_hw apple_cio_t6050_hw = {
 	.lstx_hold_from_probe = true,
 	.strict_fw_ready = true,
 	.no_host_clx = true,
-	.no_asym = true,
 	.host_tmu = true,
 	.dp = &apple_dpin_m5,
 };
@@ -426,6 +424,7 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
  * within about 0.5 s and restarts the port anyway.
  */
 #define APPLE_CIO_LINK_LOST_MS 3000
+#define APPLE_CIO_WAKE_RESTART_RETRY_MS 50
 /*
  * Wait longer than normal host-to-host discovery (~7 s) after a link-lost
  * restart before checking whether another cycle in the 3-cycle budget is
@@ -690,6 +689,11 @@ struct apple_cio {
 		APPLE_CIO_SLEEP_RESUMED,	/* next cable state is a post-resume snapshot */
 	} sleep_phase; /* protected by lock */
 	bool sleep_restart_owed; /* protected by lock */
+	/* Aborted CIO wake still waits for a full port restart; cleared in stop. */
+	bool wake_restart_owed;
+	bool wake_restart_refused;
+	bool wake_restart_degraded;
+	bool rtk_off; /* RTKit failed to restart on wake; skip poweroff in stop */
 	bool sleep_t6050; /* powered off for a T6050 firmware sleep; protected by lock */
 	bool sleep_in_place; /* T6050: the bound NHI sleeps the router in place */
 	/* TEST: what the router firmware's log said last, for the sleep in place's lines */
@@ -699,6 +703,8 @@ struct apple_cio {
 	atomic_t fw_at_answers;		/* "Got AT register 12" */
 	atomic_t fw_at_timeouts;	/* "Timeout for at_rt command response" */
 	atomic_t fw_at_read_timeout_logged; /* suppress repeated Phase 3 AT read timeout spam */
+	atomic_t fw_dead_end;		/* "entering Dead End state": firmware needs power cycle */
+	atomic_t fw_dead_end_logged;	/* suppress repeated "in Dead-End state" syslog spam */
 	bool sleep_aborted_early; /* protected by lock: devices never suspended */
 	/* Torn down for a hibernation: stays closed until its POST event. Protected by lock. */
 	bool sleep_hibernation;
@@ -1675,7 +1681,8 @@ struct apple_nhi {
 	bool cio_s2idle;
 	struct device *cio_pcie;
 	u8 cio_pd_suspended;
-	bool cio_prepared, cio_rtk_off, cio_cycled;
+	bool cio_prepared, cio_rtk_off, cio_cycled, cio_aborted_sleep;
+	bool cio_restart_failed, cio_cpu_started;
 	/* ATC2_CIO is down for a router's sleep in place, until the PHY's CIO mode is up again */
 	bool cio_router_pd_down;
 	void __iomem *pdf_base;
@@ -1760,6 +1767,20 @@ static int apple_cio_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
  * (downgraded to debug), the records are only read here: every one is still logged and
  * acknowledged as before.
  */
+static void apple_cio_note_dead_end(struct apple_cio *acio)
+{
+	if (atomic_xchg(&acio->fw_dead_end, 1))
+		return;
+	/*
+	 * Pair with apple_cio_start() bumping start_gen before checking
+	 * fw_dead_end: if start_gen is not incremented yet, apple_cio_start()
+	 * observes fw_dead_end and arms link_lost_work with the new generation.
+	 */
+	WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
+	mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+			 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
+}
+
 static bool apple_cio_rtkit_syslog(void *cookie, const char *context, const char *message)
 {
 	struct apple_cio *acio = cookie;
@@ -1778,6 +1799,22 @@ static bool apple_cio_rtkit_syslog(void *cookie, const char *context, const char
 	    strstr(message, "Got AT register 12") ||
 	    strstr(message, "Entering Connected"))
 		atomic_set(&acio->fw_at_read_timeout_logged, 0);
+
+	/*
+	 * AppleCIOFirmwareV2 enters a terminal Dead-End state after failed
+	 * high-speed link training and expects the host to power-cycle ACIO,
+	 * logging every 2 s until powered off. Request a bounded port restart
+	 * via link_lost_work (which otherwise only triggers after a peer was
+	 * already attached) and downgrade repeated Dead-End reminders to debug.
+	 */
+	if (strstr(message, "entering Dead End state")) {
+		apple_cio_note_dead_end(acio);
+		return false;
+	}
+	if (strstr(message, "in Dead-End state")) {
+		apple_cio_note_dead_end(acio);
+		return atomic_xchg(&acio->fw_dead_end_logged, 1) != 0;
+	}
 
 	if (acio->hw != &apple_cio_t6050_hw)
 		return false;
@@ -2899,35 +2936,20 @@ static bool apple_nhi_dp_tunnel_retire_waiting(struct tb_nhi *nhi,
 }
 
 /*
- * There are no firmware tables naming the tunneled ports: PCIe-C, when the
- * port has one, is linked to the NHI as it is populated (see
- * apple_cio_link_pcie_tunnel()). A port without PCIe-C tunnels no native port.
- */
-static bool apple_nhi_add_links(struct tb_nhi *nhi)
-{
-	return true;
-}
-
-/*
- * Called with the domain lock held when the peer on a host router lane
- * adapter went away: only (re)arm the check.
+ * Called when the peer on a host router lane adapter went away, or when a
+ * wake from the CIO sleep failed: only (re)arm the check.
  */
 static void apple_nhi_link_lost(struct tb_nhi *nhi)
 {
 	struct apple_nhi *anhi = nhi_to_anhi(nhi);
 	struct apple_cio *acio = anhi->acio;
-	u64 activity = atomic64_read(&anhi->tb->remote_activity);
 
-	/* A peer was found since the last cycle: that cycle worked */
-	if (activity != READ_ONCE(acio->link_lost_cycle_activity))
-		WRITE_ONCE(acio->link_lost_cycles, 0);
 	WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
 	mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 			 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 }
 
 static const struct tb_nhi_ops apple_nhi_ops = {
-	.add_links = apple_nhi_add_links,
 	.link_lost = apple_nhi_link_lost,
 	.request_ring_irq = apple_nhi_request_irq,
 	.release_ring_irq = apple_nhi_release_irq,
@@ -3313,6 +3335,7 @@ static int apple_nhi_probe(struct platform_device *pdev)
 		mutex_lock(&anhi->tb->lock);
 		goto err_unlock_tb_domain;
 	}
+	device_enable_async_suspend(&pdev->dev);
 	WRITE_ONCE(acio->nhi_pdev, pdev);
 	acio->nhi_boot_status = 0;
 	complete(&acio->nhi_boot_completion);
@@ -3510,6 +3533,10 @@ static int apple_nhi_suspend_noirq(struct device *dev)
 
 	if (anhi->cio_prepared)
 		return apple_nhi_cio_suspend(anhi);
+	if (tb_cio_wake_aborted(anhi->tb)) {
+		anhi->cio_aborted_sleep = true;
+		return 0;
+	}
 	anhi->nhi.quirks &= ~(QUIRK_NO_SYSTEM_SLEEP | QUIRK_KEEP_TUNNELS);
 	if (!READ_ONCE(router_sleep)) {
 		anhi->nhi.quirks |= QUIRK_NO_SYSTEM_SLEEP;
@@ -3548,8 +3575,14 @@ static int apple_nhi_resume_noirq(struct device *dev)
 
 	if (anhi->cio_prepared)
 		return apple_nhi_cio_resume(anhi);
-	anhi->acio->resume_activity = atomic64_read(&anhi->tb->remote_activity);
-	WRITE_ONCE(anhi->acio->resume_link_pending, true);
+	if (anhi->cio_aborted_sleep) {
+		anhi->cio_aborted_sleep = false;
+		return 0;
+	}
+	if (!tb_cio_wake_aborted(anhi->tb)) {
+		anhi->acio->resume_activity = atomic64_read(&anhi->tb->remote_activity);
+		WRITE_ONCE(anhi->acio->resume_link_pending, true);
+	}
 	return tb_domain_resume_noirq(anhi->tb);
 }
 
@@ -3904,6 +3937,10 @@ static int apple_cio_lstx_hold(struct apple_cio *acio, bool high)
 		acio->pinctrl = NULL;
 		acio->lstx_pins = NULL;
 	}
+	if (acio->lstx_gpio) {
+		gpiod_set_value_cansleep(acio->lstx_gpio, high);
+		return 0;
+	}
 	gpio = devm_gpiod_get(acio->dev, "lstx",
 			      high ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
 	if (IS_ERR(gpio)) {
@@ -4105,21 +4142,28 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 		dev_err(acio->dev, "powering off its domains with the router awake\n");
 
 	/* Try to shut down and power off the co-processor gracefully */
-	ret = apple_rtkit_poweroff(acio->rtk);
-	if (ret)
-		dev_warn(acio->dev,
-			 "Failed to shutdown M3 RTKit, continuing ACIO shutdown anyway\n");
-	if (acio->hw->sleep_router_on_stop)
-		apple_rtkit_mailbox_off(acio->rtk);
+	if (!READ_ONCE(acio->rtk_off)) {
+		ret = apple_rtkit_poweroff(acio->rtk);
+		if (ret)
+			dev_warn(acio->dev,
+				 "Failed to shutdown M3 RTKit, continuing ACIO shutdown anyway\n");
+		if (acio->hw->sleep_router_on_stop)
+			apple_rtkit_mailbox_off(acio->rtk);
+	}
 	apple_rtkit_free(acio->rtk);
 	acio->rtk = NULL;
+	WRITE_ONCE(acio->rtk_off, false);
 	apple_cio_cpu_halt(acio);
 
 	/* High only if the router left it driven high with the cable still in */
-	if (acio->hw->lstx_after_boot)
-		apple_cio_lstx_hold(acio, acio->target_cable_info &&
-				    (readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
-				     APPLE_CIO_LSTX_CTRL_LEVEL));
+	if (acio->hw->lstx_after_boot) {
+		bool high = acio->target_cable_info &&
+			    (acio->lstx_gpio ? acio->lstx_high :
+			     !!(readl(acio->rc_base + APPLE_CIO_M3_CTRL) &
+				APPLE_CIO_LSTX_CTRL_LEVEL));
+
+		apple_cio_lstx_hold(acio, high);
+	}
 
 	apple_cio_test_log_guards(acio);
 
@@ -4129,8 +4173,13 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 	apple_t6040_cio_router_stopped(acio->t6040_phy);
 
 	acio->current_cable_info = 0;
+	WRITE_ONCE(acio->wake_restart_owed, false);
+	WRITE_ONCE(acio->wake_restart_refused, false);
+	WRITE_ONCE(acio->wake_restart_degraded, false);
 	acio->resume_link_failed = false;
 	acio->link_lost_recheck = acio->link_lost_restart;
+	if (!acio->link_lost_restart)
+		acio->link_lost_cycles = 0;
 	acio->link_lost_restart = false;
 	return 0;
 }
@@ -4330,6 +4379,9 @@ static int apple_cio_start(struct apple_cio *acio)
 	}
 
 	atomic_set(&acio->fw_at_read_timeout_logged, 0);
+	atomic_set(&acio->fw_dead_end, 0);
+	atomic_set(&acio->fw_dead_end_logged, 0);
+	WRITE_ONCE(acio->rtk_off, false);
 	acio->rtk = apple_rtkit_init(acio->dev, acio, NULL, 0, &apple_cio_rtkit_ops);
 	if (IS_ERR(acio->rtk)) {
 		ret = PTR_ERR(acio->rtk);
@@ -4414,11 +4466,18 @@ static int apple_cio_start(struct apple_cio *acio)
 	}
 
 	acio->current_cable_info = acio->target_cable_info;
-	acio->start_gen++;
+	acio->link_lost_cycle_activity = 0;
+	WRITE_ONCE(acio->start_gen, acio->start_gen + 1);
+	/* Pair with atomic_xchg(&acio->fw_dead_end, 1) before reading start_gen. */
+	smp_mb();
 	if (acio->hw->strict_power_cycle) {
-		acio->link_lost_gen = acio->start_gen;
+		WRITE_ONCE(acio->link_lost_gen, acio->start_gen);
 		mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 				 msecs_to_jiffies(APPLE_CIO_T8122_LINK_CHECK_MS));
+	} else if (atomic_read(&acio->fw_dead_end)) {
+		WRITE_ONCE(acio->link_lost_gen, acio->start_gen);
+		mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+				 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 	}
 	return 0;
 
@@ -4449,7 +4508,8 @@ static int apple_cio_check_connection(struct apple_cio *acio)
 
 	lockdep_assert_held(&acio->lock);
 	/* Ask CD321x to cycle ACIO and the PHY using a fresh cable snapshot. */
-	if (acio->resume_link_failed || acio->link_lost_restart)
+	if (acio->resume_link_failed || acio->link_lost_restart ||
+	    READ_ONCE(acio->wake_restart_owed))
 		return -ENOLINK;
 	guard(mutex)(&acio->pcie_tunnel_lock);
 	if (!READ_ONCE(acio->nhi_pdev) || acio->pcie_tunnel_stopping ||
@@ -4566,26 +4626,41 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 	struct apple_cio *acio = container_of(to_delayed_work(work),
 					      struct apple_cio, link_lost_work);
 	u64 activity = 0;
-	bool notify = false;
+	bool notify = false, wake_owed = false;
 
 	scoped_cond_guard(mutex_try, goto retry, &acio->lock) {
 		if (acio->removing || !acio->current_cable_info ||
 		    !acio->target_cable_info ||
 		    acio->sleep_phase != APPLE_CIO_SLEEP_OPEN ||
 		    acio->resume_recovery_failed ||
-		    acio->start_gen != READ_ONCE(acio->link_lost_gen))
+		    acio->start_gen != READ_ONCE(acio->link_lost_gen)) {
+			if (acio->sleep_phase == APPLE_CIO_SLEEP_OPEN)
+				WRITE_ONCE(acio->wake_restart_owed, false);
 			return;
+		}
+		wake_owed = READ_ONCE(acio->wake_restart_owed);
 		if (apple_cio_has_peer(acio, &activity)) {
 			if (acio->sleep_peer_wanted)
 				dev_info(acio->dev, "T6050 sleep: the dock is back after the port's restart (%u more restart(s))\n",
 					 acio->link_lost_cycles);
 			acio->sleep_peer_wanted = false;
+			acio->link_lost_cycles = 0;
+			WRITE_ONCE(acio->wake_restart_owed, false);
 			return;
 		}
 		if (acio->sleep_peer_wanted)
 			dev_warn(acio->dev, "T6050 sleep: no dock %d ms after the port's restart\n",
 				 APPLE_CIO_LINK_LOST_MS);
-		if (acio->link_lost_cycles >= APPLE_CIO_LINK_LOST_CYCLES) {
+		/*
+		 * A peer was discovered on this domain before the link dropped
+		 * (without firmware entering Dead-End): refill the consecutive
+		 * restart budget.
+		 */
+		if (!atomic_read(&acio->fw_dead_end) && activity &&
+		    activity != acio->link_lost_cycle_activity)
+			acio->link_lost_cycles = 0;
+		if (!wake_owed &&
+		    acio->link_lost_cycles >= APPLE_CIO_LINK_LOST_CYCLES) {
 			dev_warn(acio->dev,
 				 "peer link still down after %u port restarts, leaving the port alone\n",
 				 acio->link_lost_cycles);
@@ -4593,7 +4668,7 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 			return;
 		}
 		/* Discovery refills the consecutive budget, not this rate limit. */
-		if (!__ratelimit(&acio->link_lost_limit)) {
+		if (!wake_owed && !__ratelimit(&acio->link_lost_limit)) {
 			dev_warn(acio->dev,
 				 "peer link keeps dropping, next port restart check in %d s\n",
 				 APPLE_CIO_LINK_LOST_INTERVAL / HZ);
@@ -4606,18 +4681,29 @@ static void apple_cio_link_lost_work(struct work_struct *work)
 					 APPLE_CIO_LINK_LOST_INTERVAL);
 			return;
 		}
-		acio->link_lost_cycles++;
+		if (!wake_owed)
+			acio->link_lost_cycles++;
 		WRITE_ONCE(acio->link_lost_cycle_activity, activity);
 		acio->link_lost_restart = true;
-		dev_info(acio->dev,
-			 "peer link lost with the cable attached, restarting the port (%u/%u)\n",
-			 acio->link_lost_cycles, APPLE_CIO_LINK_LOST_CYCLES);
+		if (wake_owed)
+			dev_info(acio->dev,
+				 "aborted CIO wake with the cable attached, restarting the port\n");
+		else
+			dev_info(acio->dev,
+				 "%s with the cable attached, restarting the port (%u/%u)\n",
+				 atomic_read(&acio->fw_dead_end) ?
+				 "router firmware entered dead-end state" : "peer link lost",
+				 acio->link_lost_cycles, APPLE_CIO_LINK_LOST_CYCLES);
 		notify = true;
 	}
 
 	/* CD321x may tear down the NHI: never notify under either driver lock. */
-	if (notify)
-		typec_thunderbolt_switch_notify(acio->tbt_switch);
+	if (notify) {
+		if (wake_owed)
+			typec_thunderbolt_switch_notify_restore(acio->tbt_switch);
+		else
+			typec_thunderbolt_switch_notify(acio->tbt_switch);
+	}
 	return;
 
 retry:
@@ -4627,7 +4713,9 @@ retry:
 	 * The next check revalidates the cable and port generation.
 	 */
 	queue_delayed_work(system_freezable_wq, &acio->link_lost_work,
-			   msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
+			   msecs_to_jiffies(READ_ONCE(acio->wake_restart_owed) ?
+					    APPLE_CIO_WAKE_RESTART_RETRY_MS :
+					    APPLE_CIO_LINK_LOST_MS));
 }
 
 static void apple_cio_resume_link_work(struct work_struct *work)
@@ -4669,6 +4757,79 @@ static void apple_cio_resume_link_work(struct work_struct *work)
 
 #include "apple-cio-sleep.c"
 
+static bool apple_cio_wake_restart_eligible(struct apple_cio *acio)
+{
+	lockdep_assert_held(&acio->lock);
+	return READ_ONCE(acio->wake_restart_owed) && !acio->removing &&
+	       acio->current_cable_info && acio->target_cable_info &&
+	       acio->sleep_phase == APPLE_CIO_SLEEP_OPEN &&
+	       !acio->resume_recovery_failed;
+}
+
+/*
+ * Refuse at most one suspend attempt per aborted CIO wake so link_lost_work
+ * can restart the port promptly. When called from PM_SUSPEND_PREPARE
+ * (@trylock is true), avoid blocking on acio->lock because apple_cio_stop()
+ * holds it across PCIe-C removal (where an endpoint driver may call
+ * unregister_pm_notifier()). Queue link_lost_work after dropping acio->lock
+ * so the worker's trylock does not contend with this caller.
+ */
+static bool apple_cio_defer_sleep_for_wake_restart(struct apple_cio *acio,
+						   bool trylock)
+{
+	bool queue = false, refuse = false, degraded = false;
+
+	if (!READ_ONCE(acio->wake_restart_owed))
+		return false;
+
+	if (trylock) {
+		if (!mutex_trylock(&acio->lock)) {
+			if (!READ_ONCE(acio->wake_restart_refused)) {
+				WRITE_ONCE(acio->wake_restart_refused, true);
+				dev_info(acio->dev,
+					 "refusing system sleep: port restart after aborted CIO wake is pending\n");
+				mod_delayed_work(system_freezable_wq,
+						 &acio->link_lost_work, 0);
+				return true;
+			}
+			if (!READ_ONCE(acio->wake_restart_degraded)) {
+				WRITE_ONCE(acio->wake_restart_degraded, true);
+				dev_warn(acio->dev,
+					 "port restart after aborted CIO wake still pending; proceeding with system sleep degraded\n");
+			}
+			return false;
+		}
+	} else {
+		mutex_lock(&acio->lock);
+	}
+
+	if (apple_cio_wake_restart_eligible(acio)) {
+		if (!READ_ONCE(acio->wake_restart_refused)) {
+			WRITE_ONCE(acio->wake_restart_refused, true);
+			WRITE_ONCE(acio->link_lost_gen, acio->start_gen);
+			queue = true;
+			refuse = true;
+		} else if (!READ_ONCE(acio->wake_restart_degraded)) {
+			WRITE_ONCE(acio->wake_restart_degraded, true);
+			degraded = true;
+		}
+	} else if (READ_ONCE(acio->wake_restart_owed) &&
+		   acio->sleep_phase == APPLE_CIO_SLEEP_OPEN) {
+		WRITE_ONCE(acio->wake_restart_owed, false);
+	}
+	mutex_unlock(&acio->lock);
+
+	if (queue) {
+		dev_info(acio->dev,
+			 "refusing system sleep: port restart after aborted CIO wake is pending\n");
+		mod_delayed_work(system_freezable_wq, &acio->link_lost_work, 0);
+	} else if (degraded) {
+		dev_warn(acio->dev,
+			 "port restart after aborted CIO wake still pending; proceeding with system sleep degraded\n");
+	}
+	return refuse;
+}
+
 static int apple_cio_prepare(struct device *dev)
 {
 	struct apple_cio *acio = dev_get_drvdata(dev);
@@ -4684,31 +4845,41 @@ static int apple_cio_prepare(struct device *dev)
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 	}
+	if (apple_cio_defer_sleep_for_wake_restart(acio, false))
+		return -EBUSY;
 	return 0;
 }
 
 static void apple_cio_complete(struct device *dev)
 {
 	struct apple_cio *acio = dev_get_drvdata(dev);
+	bool queue_wake_restart = false;
 
-	guard(mutex)(&acio->lock);
-	/*
-	 * Devices are thawed between a hibernation's image and its power-off:
-	 * the port stays closed until PM_POST_HIBERNATION.
-	 */
-	if (acio->sleep_phase == APPLE_CIO_SLEEP_CLOSED && !acio->sleep_hibernation)
-		acio->sleep_phase = APPLE_CIO_SLEEP_RESUMED;
-	if (!READ_ONCE(acio->resume_link_pending))
-		return;
-	WRITE_ONCE(acio->resume_link_pending, false);
-	if (!READ_ONCE(resume_recovery) || acio->removing ||
-	    !acio->current_cable_info || !acio->resume_had_peer ||
-	    acio->resume_recovery_failed)
-		return;
-
-	acio->resume_link_failures = 0;
-	mod_delayed_work(system_freezable_wq, &acio->resume_link_work,
-			 msecs_to_jiffies(APPLE_CIO_RESUME_LINK_WAIT_MS));
+	scoped_guard(mutex, &acio->lock) {
+		/*
+		 * Devices are thawed between a hibernation's image and its power-off:
+		 * the port stays closed until PM_POST_HIBERNATION.
+		 */
+		if (acio->sleep_phase == APPLE_CIO_SLEEP_CLOSED && !acio->sleep_hibernation)
+			acio->sleep_phase = APPLE_CIO_SLEEP_RESUMED;
+		if (apple_cio_wake_restart_eligible(acio)) {
+			WRITE_ONCE(acio->link_lost_gen, acio->start_gen);
+			queue_wake_restart = true;
+		}
+		if (READ_ONCE(acio->resume_link_pending)) {
+			WRITE_ONCE(acio->resume_link_pending, false);
+			if (READ_ONCE(resume_recovery) && !acio->removing &&
+			    acio->current_cable_info && acio->resume_had_peer &&
+			    !acio->resume_recovery_failed) {
+				acio->resume_link_failures = 0;
+				mod_delayed_work(system_freezable_wq,
+						 &acio->resume_link_work,
+						 msecs_to_jiffies(APPLE_CIO_RESUME_LINK_WAIT_MS));
+			}
+		}
+	}
+	if (queue_wake_restart)
+		mod_delayed_work(system_freezable_wq, &acio->link_lost_work, 0);
 }
 
 static const struct dev_pm_ops apple_cio_pm_ops = {
@@ -4890,7 +5061,8 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 				WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
 				mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 						 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
-			} else if (recheck && !acio->hw->strict_power_cycle) {
+			} else if (recheck && !acio->hw->strict_power_cycle &&
+				   !atomic_read(&acio->fw_dead_end)) {
 				WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
 				mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
 						 msecs_to_jiffies(APPLE_CIO_LINK_RECHECK_MS));
@@ -5332,6 +5504,10 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 		guard(mutex)(&acio->lock);
 		acio->sleep_hibernation = false;
 	}
+
+	if (event == PM_SUSPEND_PREPARE &&
+	    apple_cio_defer_sleep_for_wake_restart(acio, true))
+		return notifier_from_errno(-EBUSY);
 
 	/* Teardown off and no restart owed from an earlier sleep: nothing to do. */
 	if (!tears_down && !READ_ONCE(s2idle_teardown) &&

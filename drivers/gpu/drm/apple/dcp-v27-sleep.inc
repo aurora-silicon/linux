@@ -129,6 +129,8 @@ struct dcp_v27_sleep {
 	bool ext_wake, ext_pipe;
 	/* External: already stopped and powered off from failed runtime idle wake. */
 	bool ext_failed_dark;
+	/* External: cleanly powered off by runtime V27 idle gating; stays dark across sleep. */
+	bool ext_idle_dark;
 	/* External: a dark wake skipped the wake's replug; the next resume, or the sleep's end, owes it. */
 	bool ext_dark_owed;
 	/* External: the queue of the calls that follow an interface's opening. */
@@ -278,6 +280,7 @@ static int dcp_v27_warm_restart(struct apple_dcp *dcp, bool strict)
 	}
 	iomfb_v27_idle_cache_reset(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	return strict ? apple_rtkit_warm_restart_strict(dcp->rtk) :
 			apple_rtkit_warm_restart_stopped(dcp->rtk);
 }
@@ -917,12 +920,19 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 			s->ext_dark_owed = true;
 		return;
 	}
-	if (s && wake)
+	if (s)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
 	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
 	if (s)
 		s->ext_hdmi = hdmi;
+	/*
+	 * The replug powers the HDMI converter up, display or not, and the sleep
+	 * dropped a pending power-down with the Type-C work it disabled: down again
+	 * if no display is attached. A processor that stays down is left as it is.
+	 */
+	if (!s || s->phase != V27_FAILED)
+		dcp_fabric_hdmi_converter_idle(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1269,12 +1279,12 @@ static void dcp_v27_sleep_unpublish(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 
+	iomfb_pause_presentation(dcp, true);
+	s->paused = true;
 	/* Set with queue admission's mutex; callbacks/replies remain deliverable. */
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
-	iomfb_pause_presentation(dcp, true);
-	s->paused = true;
 	dcp_disable_typec_work(dcp, false);
 	s->workers_disabled = true;
 	/* Only H17P external DCPs have the 180 Hz retry work (dcp_180hz_init()). */
@@ -1443,7 +1453,8 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->iomfb.lock);
 	if (s->paused)
 		iomfb_pause_presentation(dcp, false);
-	if (READ_ONCE(dcp->v27_keep_mode) && !READ_ONCE(dcp->v27_dpms_was_soft_off))
+	if (!pm_dark_wake() &&
+	    READ_ONCE(dcp->v27_keep_mode) && !READ_ONCE(dcp->v27_dpms_was_soft_off))
 		iomfb_v27_wake_present(dcp);
 	if (s->workers_disabled) {
 		if (dcp->rate_retry_initialized)
@@ -1457,12 +1468,18 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	s->phase = V27_LIVE;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_s2r_put_darts(dcp);
-	dcp->brightness.update = true;
+	if (!pm_dark_wake())
+		dcp->brightness.update = true;
 	dcp_v27_sleep_invalidate(dcp);
 	return 0;
 }
 
 static int dcp_v27_secure_idle_atomic(void *data);
+
+static bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s)
+{
+	return s && (s->ext_failed_dark || s->ext_idle_dark);
+}
 
 static int dcp_v27_late_arm(void *data)
 {
@@ -1474,7 +1491,7 @@ static int dcp_v27_late_arm(void *data)
 		dev_info(dcp->dev, "V27 arm: phase %d\n", s->phase);
 		return -EBUSY;
 	}
-	if (s->ext_failed_dark) {
+	if (dcp_v27_ext_dark(s)) {
 		s->phase = V27_ARMED;
 		return 0;
 	}
@@ -1544,7 +1561,7 @@ static int dcp_v27_late_check(void *data, bool committed)
 	struct apple_dcp *dcp = s->dcp;
 	int ret;
 
-	if (s->ext_failed_dark)
+	if (dcp_v27_ext_dark(s))
 		return s->phase == V27_ARMED ? 0 : -EBUSY;
 
 	if (s->phase != V27_ARMED || !s->power_off ||
@@ -1569,7 +1586,7 @@ static int dcp_v27_late_stop(void *data)
 	u32 status;
 	int ret;
 
-	if (s->ext_failed_dark) {
+	if (dcp_v27_ext_dark(s)) {
 		s->phase = V27_STOPPED;
 		return 0;
 	}
@@ -1602,7 +1619,7 @@ static int dcp_v27_late_disarm(void *data, bool stopped)
 
 	if (s->phase == V27_FAILED || (stopped && s->phase != V27_STOPPED))
 		return dcp_v27_fail(s, -EUCLEAN);
-	if (s->ext_failed_dark) {
+	if (dcp_v27_ext_dark(s)) {
 		if (!stopped)
 			s->phase = V27_PREPARED;
 		return 0;
@@ -1688,10 +1705,10 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s;
 	unsigned int i;
-	bool soft_first;
+	bool soft_first, failed_dark, idle_dark;
 	int ret;
 
-	ret = dcp_ext_idle_suspend(dcp);
+	ret = __dcp_ext_idle_suspend(dcp, true);
 	if (ret)
 		return ret;
 
@@ -1699,7 +1716,9 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	/* Nothing is released for a sleep an earlier failure refuses anyway. */
 	if (dcp->sleep_v27 && dcp->sleep_v27->phase != V27_LIVE)
 		return -EUCLEAN;
-	if (dcp_v27_external(dcp) && dcp_ext_idle_failed_dark(dcp)) {
+	failed_dark = dcp_v27_external(dcp) && dcp_ext_idle_failed_dark(dcp);
+	idle_dark = dcp_v27_external(dcp) && !failed_dark && dcp_v27_ext_idle_dark(dcp);
+	if (failed_dark || idle_dark) {
 		if (!dcp->sleep_v27) {
 			dcp->sleep_v27 = devm_kzalloc(dcp->dev, sizeof(*s), GFP_KERNEL);
 			if (!dcp->sleep_v27)
@@ -1717,19 +1736,23 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		s->ext_dark_owed = false;
 		s->power_off = false;
 		s->soft_off = false;
-		s->closed = 0;
-		s->ext_failed_dark = true;
+		/* Preserve closed-session bitmap for a future runtime idle wake. */
+		if (failed_dark)
+			s->closed = 0;
+		s->ext_failed_dark = failed_dark;
+		s->ext_idle_dark = idle_dark;
 		s->attempt++;
 		ret = dcp_v27_sleep_register(dcp, s);
 		if (ret) {
 			s->ext_failed_dark = false;
+			s->ext_idle_dark = false;
 			return ret;
 		}
 		s->registered = true;
 		s->phase = V27_PREPARED;
 		apple_sleep_v27_prepared(dcp->dev, true);
 		apple_sleep_display_quiesced(dcp->dev, true);
-		dcp_v27_step(s, "dark", 0);
+		dcp_v27_step(s, idle_dark ? "idle-dark" : "dark", 0);
 		return 0;
 	}
 	/* Refused before anything changes: the sleep RPCs' arguments come from the DT. */
@@ -1755,6 +1778,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	}
 	s = dcp->sleep_v27;
 	s->ext_failed_dark = false;
+	s->ext_idle_dark = false;
 	s->dcp = dcp;
 	s->steps_len = 0;
 	s->steps[0] = 0;
@@ -1986,8 +2010,9 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	int ret;
 
-	if (s && s->ext_failed_dark) {
+	if (dcp_v27_ext_dark(s)) {
 		s->ext_failed_dark = false;
+		s->ext_idle_dark = false;
 		s->phase = V27_LIVE;
 		dcp_v27_sleep_invalidate(dcp);
 		return 0;
@@ -2038,10 +2063,10 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 
 static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 {
-	bool failed_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_failed_dark;
+	bool dark = dcp_v27_ext_dark(dcp->sleep_v27);
 	int ret = dcp_v27_sleep_restart(dcp);
 
-	if (failed_dark)
+	if (dark)
 		return ret;
 	/* Also when the restart failed: the port can go to another pipeline. */
 	dcp_v27_ext_replug(dcp, !ret);
@@ -3493,11 +3518,11 @@ static void dcp_v27_early_inventory(struct apple_dcp *dcp)
 static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
 	WRITE_ONCE(dcp->v27_keep_mode, false);
+	iomfb_pause_presentation(dcp, true);
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
 	e->closed = true;
-	iomfb_pause_presentation(dcp, true);
 	dcp_disable_typec_work(dcp, false);
 	if (dcp->rate_retry_initialized)
 		disable_delayed_work_sync(&dcp->rate_retry_wq);
@@ -3905,6 +3930,7 @@ static int dcp_v27_early_rtkit_cycle(struct apple_dcp *dcp, struct dcp_v27_early
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_PANEL_OPEN);
 	dcp_s2r_forget_crash(dcp);
 	iomfb_opaque_x_restarted(dcp);
+	iomfb_v27_prc_restarted(dcp);
 	ret = dcp_v27_early_step(e, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
 	if (ret)
 		return ret;
@@ -4008,6 +4034,7 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		dcp_s2r_forget_crash(dcp);
 		iomfb_v27_idle_cache_reset(dcp);
 		iomfb_opaque_x_restarted(dcp);
+		iomfb_v27_prc_restarted(dcp);
 		ret = apple_rtkit_warm_restart(dcp->rtk);
 		if (ret)
 			goto lost;
@@ -4026,10 +4053,10 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret)
 		goto stop;
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_v27_early_reopen(dcp, e);
-	if (READ_ONCE(dcp->pipe_enabled_h17p))
+	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
 		iomfb_v27_wake_present(dcp);
 	dcp_s2r_put_darts(dcp);
 	dev_info(dcp->dev, "V27 wake: firmware %s:%s\n",
@@ -4205,7 +4232,7 @@ undo:
 		dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 reopen:
 	dcp_v27_early_reopen(dcp, e);
 	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
