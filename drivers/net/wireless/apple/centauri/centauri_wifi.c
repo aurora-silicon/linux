@@ -69,18 +69,6 @@ static bool link_diagnostics;
 module_param(link_diagnostics, bool, 0644);
 MODULE_PARM_DESC(link_diagnostics, "Query non-secret firmware link status during association");
 
-static bool data_tx_broadcast;
-module_param(data_tx_broadcast, bool, 0400);
-MODULE_PARM_DESC(data_tx_broadcast, "Diagnostic: open TR 25 with measured broadcast metadata; transmit only broadcast Ethernet frames");
-
-static bool data_tx_control_profile;
-module_param(data_tx_control_profile, bool, 0600);
-MODULE_PARM_DESC(data_tx_control_profile, "Diagnostic: select configured TX policy 1 for normal data; apply tx_config action 2 first");
-
-static bool data_tx_native_prepare = true;
-module_param(data_tx_native_prepare, bool, 0600);
-MODULE_PARM_DESC(data_tx_native_prepare, "Use native packet preparation value 4; disable only to reproduce the legacy data TX failure");
-
 static bool station_link_addresses;
 module_param(station_link_addresses, bool, 0400);
 MODULE_PARM_DESC(station_link_addresses, "Diagnostic: use the netdev address for each firmware link in this single-link WPA2 client");
@@ -842,7 +830,6 @@ static void drain_data_tx(struct centauri_wifi *wifi)
 		u32 buffer = DATA_TX_BUFFER + post * BUFFER_SIZE;
 		u8 *descriptor = wifi->a.window + 0x540000 + post * 32;
 		struct sk_buff *skb;
-		u8 destination[ETH_ALEN];
 		u64 metadata = 6ULL << 27;
 		u32 inflight = wifi->data_tx_submitted - wifi->data_tx_completed;
 
@@ -863,16 +850,6 @@ static void drain_data_tx(struct centauri_wifi *wifi)
 		skb = skb_dequeue(&wifi->data_tx_queue);
 		if (!skb)
 			break;
-		/* This diagnostic ring is only valid for its broadcast destination.
-		 * Do not silently send unicast or IPv6 multicast through that flow.
-		 */
-		if (data_tx_broadcast &&
-		    (skb_copy_bits(skb, 0, destination, ETH_ALEN) ||
-		     !is_broadcast_ether_addr(destination))) {
-			wifi->netdev->stats.tx_dropped++;
-			dev_kfree_skb_any(skb);
-			continue;
-		}
 		if (skb_copy_bits(skb, 0, wifi->a.window + buffer, skb->len)) {
 			wifi->netdev->stats.tx_dropped++;
 			dev_kfree_skb_any(skb);
@@ -882,13 +859,8 @@ static void drain_data_tx(struct centauri_wifi *wifi)
 		put_unaligned_le32(3 | (skb->len << 8), descriptor);
 		put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
 		put_unaligned_le16(post + 1, descriptor + 12);
-		/* Optional TX policy ID 1 (validity bit 60 and ID bit 48). */
-		if (READ_ONCE(data_tx_control_profile) &&
-		    (wifi->tx_defaults_applied & BIT(1)))
-			metadata |= BIT_ULL(60) | BIT_ULL(48);
 		/* Bits 17:15 carry the 3-bit packet class (4 for normal data). */
-		if (READ_ONCE(data_tx_native_prepare))
-			metadata |= 4ULL << 15;
+		metadata |= 4ULL << 15;
 		put_unaligned_le64(metadata, descriptor + 16);
 		put_unaligned_le64(2000000, descriptor + 24);
 		if (wifi->data_tx_submitted == wifi->data_tx_completed)
@@ -4879,15 +4851,6 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		else
 			put_unaligned_le32(1, message + 0x18);
 		put_unaligned_le16(irq, message + 0x1c);
-	}
-	/* The host MCBC transfer ring takes version 0, hardware
-	 * interface 0, TID 6, AC 3, and
-	 * six broadcast destination bytes. The default probe is unchanged.
-	 */
-	if (id == 25 && data_tx_broadcast) {
-		message[0x34 + 2] = 6;
-		message[0x34 + 3] = 3;
-		eth_broadcast_addr(message + 0x34 + 4);
 	}
 	ret = alpha_message(wifi, message, (transfer ? 0x34 : 0x2c) + 10);
 	dev_info(&wifi->control->pdev->dev,
