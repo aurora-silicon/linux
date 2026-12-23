@@ -9583,6 +9583,19 @@ static void apple_pcie_disconnect_failed_t8122_ports(struct apple_pcie *pcie)
 	}
 }
 
+/*
+ * The sleep was called off and nothing has changed. A port given up on after an earlier
+ * sleep stays off: its interrupt can stay asserted with nothing pending.
+ */
+static void apple_pcie_hib_enable_irqs(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (!READ_ONCE(port->hib_config_blocked))
+			apple_pcie_port_enable_irq(port);
+}
+
 static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -9672,8 +9685,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			} else {
 				/* Refused before commit: registers are intact. */
 				pcie->hib_saved = false;
-				list_for_each_entry(port, &pcie->ports, entry)
-					apple_pcie_port_enable_irq(port);
+				apple_pcie_hib_enable_irqs(pcie);
 			}
 		}
 		return 0;
@@ -11400,11 +11412,44 @@ static void apple_pcie_t8152_port_reset(struct apple_pcie_port *port)
 	}
 }
 
-/* Probe's bring-up of a conventional port, with the state this kernel had programmed. */
+/* Take back what apple_pcie_setup_link() asks of a port and its lane, for another try. */
+static void apple_pcie_hib_port_clocks_off(struct apple_pcie *pcie,
+					   struct apple_pcie_port *port)
+{
+	const u32 ack = PHY_LANE_CFG_REFCLK0ACK | PHY_LANE_CFG_REFCLK1ACK;
+	u32 stat;
+
+	if (pcie->hw->port_refclk)
+		rmw_clear(PORT_REFCLK_EN, port->base + pcie->hw->port_refclk);
+	if (port->phy) {
+		void __iomem *lane = port->phy + PHY_LANE_CFG;
+
+		if (pcie->hw->phy_lane_ctl)
+			rmw_set(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
+		rmw_clear(PHY_LANE_CFG_REFCLKCGEN | PHY_LANE_CFG_REFCLKEN, lane);
+		if (pcie->hw->refbuf_off)
+			rmw_set(PHY_LANE_CFG_REFBUF_OFF, lane);
+		rmw_clear(PHY_LANE_CFG_REFCLK0REQ | PHY_LANE_CFG_REFCLK1REQ, lane);
+		readl_relaxed_poll_timeout(lane, stat, !(stat & ack), 10, 50000);
+		if (pcie->hw->phy_lane_ctl)
+			rmw_clear(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
+	}
+	apple_pcie_port_writel(port, ~0U, PORT_INTSTAT);
+	rmw_clear(PORT_APPCLK_EN, port->base + PORT_APPCLK);
+	readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
+				   !(stat & PORT_STATUS_READY), 100, 250000);
+}
+
+/*
+ * Probe's bring-up of a conventional port, with the state this kernel had programmed.
+ * A port can miss its reference clock or its link once after a sleep that ended at
+ * once. Its functions are lost for good if it stays down, so try again from a reset
+ * port, with the endpoint's power cycled where the board can switch it.
+ */
 static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port,
 				  bool noirq)
 {
-	int tries = pcie->hw->pipe_rst ? 3 : 1;
+	const int tries = 3;
 	int attempt, ret = 0;
 	u32 stat;
 
@@ -11431,28 +11476,13 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 				rmw_clear(PORT_T8152_UCTRL_IDLE, perst);
 				rmw_clear(PORT_T8152_PERST_GUARD_EN,
 					  port->base + PORT_T8152_PERST_GUARD);
-				if (port->phy) {
-					void __iomem *lane = port->phy + PHY_LANE_CFG;
-					const u32 ack = PHY_LANE_CFG_REFCLK0ACK |
-							PHY_LANE_CFG_REFCLK1ACK;
-
-					rmw_clear(PHY_LANE_CFG_REFCLKCGEN | PHY_LANE_CFG_REFCLKEN,
-						  lane);
-					if (pcie->hw->refbuf_off)
-						rmw_set(PHY_LANE_CFG_REFBUF_OFF, lane);
-					rmw_clear(PHY_LANE_CFG_REFCLK0REQ | PHY_LANE_CFG_REFCLK1REQ,
-						  lane);
-					readl_relaxed_poll_timeout(lane, stat, !(stat & ack),
-								   10, 50000);
-				}
-				apple_pcie_port_writel(port, ~0U, PORT_INTSTAT);
-				rmw_clear(PORT_APPCLK_EN, port->base + PORT_APPCLK);
-				readl_relaxed_poll_timeout(port->base + PORT_STATUS, stat,
-							   !(stat & PORT_STATUS_READY),
-							   100, 250000);
 			} else {
 				rmw_clear(PORT_PERST_OFF, perst);
+				/* apple_pcie_setup_link() turns it on again. */
+				gpiod_set_value_cansleep(port->pwren_gpio, 0);
 			}
+			if (!pcie->hw->retain_clocks)
+				apple_pcie_hib_port_clocks_off(pcie, port);
 			msleep(100);
 			if (IS_REACHABLE(CONFIG_MFD_MACSMC) &&
 			    port->hib_warm_reset.count) {
@@ -11827,8 +11857,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	pcie->hib_saved = false;
 	if (!apple_pcie_s2r_reinit(pcie) ||
 	    (require_fw_resume && !pm_resume_via_firmware())) {
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 		return 0;
 	}
 	if (!apple_pcie_rc_running(pcie)) {
@@ -11851,7 +11880,9 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		if (!port->hib_link_up) {
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-			apple_pcie_port_enable_irq(port);
+			/* Not on a port given up on, in this resume or an earlier one. */
+			if (!READ_ONCE(port->hib_config_blocked))
+				apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		if (!port->hib_cold) {
@@ -11873,7 +11904,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			WRITE_ONCE(port->hib_config_blocked, true);
 			apple_pcie_hib_disconnect_port(pcie, port);
 			port->hib_cold = false;
-			apple_pcie_port_enable_irq(port);
+			/* Its interrupt can stay asserted with nothing pending: leave it off. */
 			continue;
 		}
 		apple_pcie_port_enable_irq(port);
@@ -11936,12 +11967,10 @@ static int apple_pcie_freeze_noirq(struct device *dev)
 static int apple_pcie_thaw_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
-	struct apple_pcie_port *port;
 
 	if (!pcie->hw->tunneled && pcie->hib_saved) {
 		pcie->hib_saved = false;
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 	}
 	return 0;
 }
