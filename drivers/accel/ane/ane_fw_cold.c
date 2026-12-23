@@ -1301,6 +1301,14 @@ static void ane_fw_unpark(struct ane_fw_backend *b)
 	if (ret) {
 		/* Power and mappings stay for diagnosis: the quarantine pins the device. */
 		ane_fw_quarantine(b, ret);
+		/* It pins a powered engine only, but a power word left on needs ANE_SYS too. */
+		if (!b->power_ref) {
+			ane_fw_snapshot_pmgr(b);
+			if (ane_fw_words_left_on(&b->cold, b->soc)) {
+				pm_runtime_get_noresume(&b->pdev->dev);
+				b->power_ref = true;
+			}
+		}
 		WRITE_ONCE(b->session.quarantined, true);
 	}
 	ane_h16_session_sleep(&b->session, false);
@@ -1754,9 +1762,19 @@ static int ane_fw_sleep_prepare(struct ane_fw_backend *b)
 		return 0;
 	/*
 	 * A quarantined engine that never came up has nothing to lose; give
-	 * back an ANE_SYS reference a failed power-up kept.
+	 * back an ANE_SYS reference a failed power-up kept. But a power-up that
+	 * failed half way left the CPU or the sub-block on, and so may a
+	 * power-down that went on with a stuck word. Nothing asks them to go
+	 * off any more: refuse, and look again at the next sleep.
 	 */
 	if (b->stage == ANE_STAGE_QUARANTINED && !b->powered) {
+		ane_fw_snapshot_pmgr(b);
+		if (ane_fw_words_left_on(&b->cold, b->soc)) {
+			dev_warn(&b->pdev->dev,
+				 "H17 ANE: no sleep: the quarantined engine still has power on (ANE_SYS %#x CPU %#x sub-block %#x)\n",
+				 b->cold.sys, b->cold.cpu, b->cold.subblock);
+			return -EBUSY;
+		}
 		if (b->power_ref) {
 			b->power_ref = false;
 			pm_runtime_put_sync(b->power);
@@ -4391,6 +4409,7 @@ void ane_fw_staged_exit(void)
 
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
 	!defined(MODULE)
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 /* Every PMGR offset is 0: one word is ANE_SYS, the CPU and the sub-block. */
@@ -4471,9 +4490,248 @@ static void ane_fw_sleep_powered_stage_test(struct kunit *test)
 	}
 }
 
+/* The power words apart, as a power-up needs them. */
+static const struct ane_fw_platform ane_fw_wake_test_soc = {
+	.macos_sleep = true,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+/* The same where the CPU has power together with ANE_SYS. */
+static const struct ane_fw_platform ane_fw_wake_test_with_sys_soc = {
+	.macos_sleep = true,
+	.cpu_with_sys = true,
+	.pmgr_cpu = 4,
+	.pmgr_subblock = 8,
+};
+
+#define ANE_FW_WAKE_TEST_OFF 0x0f000300
+
+static void ane_fw_wake_test_words(struct ane_fw_backend *b, u32 sys, u32 cpu, u32 subblock)
+{
+	ane_wr32(b, sys, b->pmgr + b->soc->pmgr_sys);
+	ane_wr32(b, cpu, b->pmgr + b->soc->pmgr_cpu);
+	ane_wr32(b, subblock, b->pmgr + b->soc->pmgr_subblock);
+}
+
+/*
+ * An engine that ran and was parked, with ANE_SYS on for a wake and the rest
+ * cold. The registers are memory: a power word keeps the target it is given
+ * and never reports it reached, so a power-up times out at the first word that
+ * was off.
+ */
+static struct ane_fw_backend *ane_fw_wake_test_backend(struct kunit *test,
+						       const struct ane_fw_platform *soc)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_backend(test);
+	u32 *pmgr, *gate;
+
+	pmgr = kunit_kcalloc(test, 3, sizeof(*pmgr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pmgr);
+	gate = kunit_kzalloc(test, 0x34, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, gate);
+	b->pdev = kunit_platform_device_alloc(test, "ane-fw-wake-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	b->power = &b->pdev->dev;
+	b->pmgr = (void __iomem __force *)pmgr;
+	b->gate = (void __iomem __force *)gate;
+	b->soc = soc;
+	b->transport.soc = soc;
+	b->stage = ANE_STAGE_PROGRAM;
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_wr32(b, 3, b->gate + 0xc);
+	return b;
+}
+
+/* The wake for a request, as runtime PM does it. */
+static void ane_fw_wake_test_fail(struct kunit *test, struct ane_fw_backend *b)
+{
+	KUNIT_ASSERT_EQ(test, ane_fw_staged_runtime_resume(&b->pdev->dev), 0);
+	KUNIT_ASSERT_EQ(test, b->stage, ANE_STAGE_QUARANTINED);
+	KUNIT_ASSERT_FALSE(test, b->parked);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+}
+
+/* A wake that stops with the CPU word on: no sleep until the word is off. */
+static void ane_fw_sleep_failed_wake_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_WAKE_TEST_OFF | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* The same where the CPU word may be on with ANE_SYS: half on is not that. */
+static void ane_fw_sleep_failed_wake_half_on_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF | 0x40,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_WAKE_TEST_OFF | 0x4f);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* There the CPU word is on from the start, so the wake stops at the sub-block. */
+static void ane_fw_sleep_failed_wake_auto_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON,
+			       ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+			ANE_FW_SLEEP_TEST_ON | BIT(28));
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_subblock),
+			ANE_FW_SLEEP_TEST_COLD | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	/* The sub-block off again, but the CPU word still as the wake left it. */
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON | BIT(28),
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	/* On with ANE_SYS, as before the wake. */
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* ANE_SYS itself did not come on, as seen on T8140: nothing was written, so sleep. */
+static void ane_fw_sleep_failed_wake_cold_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+
+	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF, ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* The same where the CPU goes with ANE_SYS: its target alone is not power. */
+static void ane_fw_sleep_failed_wake_cold_with_sys_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_with_sys_soc);
+
+	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF | 0xf, ANE_FW_SLEEP_TEST_COLD);
+	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* The first start holds ANE_SYS itself: a refused sleep keeps it on. */
+static void ane_fw_sleep_failed_start_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, &ane_fw_wake_test_soc);
+	int ret;
+
+	pm_runtime_get_noresume(b->power);
+	b->power_ref = true;
+	b->parked = false;
+	ret = ane_fw_power_up(b, true, true);
+	KUNIT_ASSERT_EQ(test, ret, -ETIMEDOUT);
+	ane_fw_quarantine(b, ret);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
+			       ANE_FW_SLEEP_TEST_COLD);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
+}
+
+/* Quarantined with power on: the first sleep powers the engine off itself. */
+static struct ane_fw_backend *ane_fw_sleep_test_powered_off(struct kunit *test,
+							    const struct ane_fw_platform *soc,
+							    u32 cpu)
+{
+	struct ane_fw_backend *b = ane_fw_wake_test_backend(test, soc);
+
+	pm_runtime_get_noresume(b->power);
+	b->power_ref = true;
+	b->powered = true;
+	b->parked = false;
+	b->stage = ANE_STAGE_QUARANTINED;
+	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, cpu, ANE_FW_SLEEP_TEST_ON);
+	KUNIT_ASSERT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_ASSERT_FALSE(test, b->powered);
+	KUNIT_ASSERT_FALSE(test, b->power_ref);
+	return b;
+}
+
+/* The sleeps after that only read the words, and must not refuse what is off. */
+static void ane_fw_sleep_quarantined_again_test(struct kunit *test)
+{
+	struct ane_fw_backend *b = ane_fw_sleep_test_powered_off(test, &ane_fw_wake_test_soc,
+								 ANE_FW_SLEEP_TEST_ON);
+
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	/* Without the two history bits it is off as well. */
+	ane_fw_wake_test_words(b, 0, 0, 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+
+	/* Off with BUSY latched: no power is on, and the sleep driver clears it. */
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF | ANE_FW_PS_BUSY);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF | ANE_FW_PS_BUSY, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+
+	/* Told to go off, but still on. */
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF | 0xf0);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF | 0xf0, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	ane_fw_wake_test_words(b, 0, ANE_FW_PS_OFF, ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
+/* Where the CPU goes with ANE_SYS, the power-down leaves its target set. */
+static void ane_fw_sleep_quarantined_again_with_sys_test(struct kunit *test)
+{
+	struct ane_fw_backend *b;
+
+	b = ane_fw_sleep_test_powered_off(test, &ane_fw_wake_test_with_sys_soc,
+					  ANE_FW_SLEEP_TEST_ON | BIT(28));
+	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu), ANE_FW_SLEEP_TEST_ON);
+
+	/* ANE_SYS still on, then off. */
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	ane_fw_wake_test_words(b, ANE_FW_WAKE_TEST_OFF, ANE_FW_WAKE_TEST_OFF | 0xf,
+			       ANE_FW_PS_OFF);
+	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+}
+
 static struct kunit_case ane_fw_sleep_test_cases[] = {
 	KUNIT_CASE(ane_fw_sleep_refused_map_test),
 	KUNIT_CASE(ane_fw_sleep_powered_stage_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_half_on_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_auto_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_cold_test),
+	KUNIT_CASE(ane_fw_sleep_failed_wake_cold_with_sys_test),
+	KUNIT_CASE(ane_fw_sleep_failed_start_test),
+	KUNIT_CASE(ane_fw_sleep_quarantined_again_test),
+	KUNIT_CASE(ane_fw_sleep_quarantined_again_with_sys_test),
 	{}
 };
 
