@@ -460,14 +460,6 @@ struct ane_t6021_boot_cfg {
 				 *   the pre-CPU table config).
 				 */
 	u64 fw_dva;		/* staged surface DVA (fold input) */
-	int rtb_mode;		/* 1 = S1 writes SCRATCH6=0 (RTBuddy/RTKit-app-
-				 * endpoint select) instead of 1
-				 * (legacy ChMan/MBI). In RTBuddy mode the fw
-				 * may skip READY/DONE; listen on mailbox.
-				 * Run semantics: P4 READY is recorded, not
-				 * required; no legacy publish/wake runs;
-				 * aliveness is gated by the RTKit HELLO.
-				 */
 	int stop_after;		/* fw-start-debug step bisect:
 				 * 0 = full run; N in 1..4 = stop AFTER
 				 * step N completes, return -ECANCELED
@@ -595,17 +587,14 @@ ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
 		return -ECANCELED;	/* tunables done, nothing else fired */
 
 	io->phase(io->ctx, "P1 scratch-clear+pulse");
-	/* S1: scratch init — clear ALL cells, SCRATCH6 = rtb_mode ? 0 (RTBuddy) : 1
-	 * (legacy ChMan/MBI); pulse SCRATCH7 1 -> 0 (stale cleared).
+	/* S1: scratch init — clear ALL cells, SCRATCH6 = 1 (legacy ChMan/MBI;
+	 * 0 would select RTBuddy); pulse SCRATCH7 1 -> 0 (stale cleared).
 	 */
 	for (i = 0; i < 8; i++)
 		io->wr32(io->ctx,
 			 ANE_T6021_BOOT_REG_SCRATCH0 + 4 * i, 0);
-	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH6,
-		 cfg->rtb_mode ? 0 : 1);
-	io->phase(io->ctx, cfg->rtb_mode ?
-		  "P1 S1 SCRATCH6=0 (RTBuddy select)" :
-		  "P1 S1 SCRATCH6=1 (legacy ChMan/MBI select)");
+	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH6, 1);
+	io->phase(io->ctx, "P1 S1 SCRATCH6=1 (legacy ChMan/MBI select)");
 	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7, 1);
 	io->wr32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7, 0);
 	if (cfg->stop_after == 2)
@@ -631,34 +620,19 @@ ane_t6021_boot_run(const struct ane_t6021_boot_io *io,
 	*cpu_started = 1;
 
 	io->phase(io->ctx, "P4 pollA-READY");
-	/* S4: poll A — FRESH READY (the pulse made it unambiguous).
-	 * RTBuddy mode (SCRATCH6=0; the firmware runs in RTBuddy mode
-	 * when SCRATCH6 == 0): the fw does not publish BOOT_ACK to SCRATCH7
-	 * and no legacy publication follows — aliveness is gated by the
-	 * RTKit HELLO after boot_run returns.
-	 * A missing READY is recorded, not fatal, and
-	 * *fw_alive stays 0 — never fabricated.
-	 */
+	/* S4: poll A — FRESH READY (the pulse made it unambiguous). */
 	for (i = 0; i < ANE_T6021_BOOT_TABLE_POLLS; i++) {
 		v = io->rd32(io->ctx, ANE_T6021_BOOT_REG_SCRATCH7);
 		if (v == ANE_T6021_BOOT_ACK)
 			break;
 		io->poll_wait(io->ctx);
 	}
-	if (v == ANE_T6021_BOOT_ACK) {
-		*fw_alive = 1;
-		io->phase(io->ctx, "P4 pollA READY observed");
-	} else if (cfg->rtb_mode) {
-		io->phase(io->ctx,
-			  "P4 pollA no READY (RTBuddy: HELLO-gated)");
-		return 0;	/* RTBuddy: no legacy publish/wake */
-	} else {
+	if (v != ANE_T6021_BOOT_ACK)
 		return -ETIMEDOUT;
-	}
+	*fw_alive = 1;
+	io->phase(io->ctx, "P4 pollA READY observed");
 	if (cfg->stop_after == 4)
 		return -ECANCELED;	/* fw alive, publish/wake withheld */
-	if (cfg->rtb_mode)
-		return 0;	/* RTBuddy: no legacy publish/wake */
 
 	io->phase(io->ctx, "P5 prepare+publish");
 	/* S5-S6: prepare (alloc/fill; kernel backend owns DMA), then the

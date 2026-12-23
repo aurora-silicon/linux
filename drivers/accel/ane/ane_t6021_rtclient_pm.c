@@ -595,7 +595,7 @@ static int ane_rtclient_rs_boot(void *ctx)
 	ret = ane_t6021_fwload_reload(a);
 	if (ret)
 		return ret;
-	ret = ane_t6021_boot_start(a, 0, ane_t6021_fw_start_table_mode, 0);
+	ret = ane_t6021_boot_start(a, 0, ane_t6021_fw_start_table_mode);
 	ane->held = a->cpu_started;
 	if (ret || !a->fw_alive || !a->booted)
 		return ret ?: -ETIMEDOUT;
@@ -652,11 +652,9 @@ static int ane_rtclient_rs_prepare(struct ane_rtclient_restart *rs)
 	if (!ane->registered)
 		return -EOPNOTSUPP;
 	/* Only the qualified, Linux-owned legacy boot profile can restart.
-	 * Borrowed firmware, RTKit and later-generation ownership stay fenced.
+	 * Borrowed firmware stays fenced.
 	 */
-	if (ane->soc->platform || !a || ane->rtk ||
-	    !ane_t6021_legacy_only || !ane_t6021_scratch3_ack ||
-	    !ane_t6021_legacy_query || ane_t6021_fw_start_rtb_mode ||
+	if (!a || !ane_t6021_scratch3_ack || !ane_t6021_legacy_query ||
 	    ane_t6021_fw_start_table_mode != 2 || !ane_t6021_fwload_recoverable(a))
 		return -EOPNOTSUPP;
 	/* Keep failed-boot retention bounded and charged against existing caps. */
@@ -680,7 +678,6 @@ static int ane_rtclient_rs_prepare(struct ane_rtclient_restart *rs)
 	}
 
 	WRITE_ONCE(ane->recovering, true);
-	cancel_delayed_work_sync(&ane->poll_work);
 	return 0;
 }
 
