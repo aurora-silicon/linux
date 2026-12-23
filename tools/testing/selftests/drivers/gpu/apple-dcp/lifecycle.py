@@ -858,6 +858,8 @@ static int dptxport_request_display(void *s)
 static int dptxport_set_hpd_timeout(void *s, bool on, int t) { (void)t; return dptxport_set_hpd(s, on); }
 /* The pre-split condition: neither a USB4 output nor a T602X tunnel machine here. */
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { return dcp_is_usb4_output(d) && apple_dp_tunnel_t602x(); }
+/* An H17P display's report is not awaited (dcp_typec_probes_sink()). */
+static void dcp_typec_await_report_locked(struct apple_dcp *d) { (void)d; }
 /* This H17P fixture has no v27 native audio endpoint. */
 static bool dcp_is_v27_external(const struct apple_dcp *d) { (void)d; return false; }
 /* An H17P display is not a T6030 dcpext (dcp->external). */

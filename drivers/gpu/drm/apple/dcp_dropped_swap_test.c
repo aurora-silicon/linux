@@ -2,7 +2,9 @@
 /* Copyright 2026 Ryan Murray */
 
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <kunit/test-bug.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/platform_device.h>
@@ -17,8 +19,11 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_vblank.h>
 
+#include "afk.h"
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "dptx-service.h"
+#include "dptxep.h"
 #include "iomfb_internal.h"
 #include "plane.h"
 
@@ -67,6 +72,10 @@ struct dropped_test {
 	bool unplugged;
 	/* The swap watchdog ran, and only says so (dropped_test_hold_watchdog()). */
 	bool watchdog_ran, watchdog_held;
+	/* So did the wait for a sink's report, and the HPD pulse for its EDID. */
+	bool report_ran, pulse_ran;
+	/* What raising HPD again returns in that pulse (unreported_test_set_hpd()). */
+	int hpd_raise_ret;
 	/* The firmware accepted a swap submitted through the fake transport. */
 	struct completion submitted;
 	u8 reply[0x1000];
@@ -213,6 +222,15 @@ static void dropped_test_exit(void *data)
 		dropped_test_scanout_free(dcp->iomfb.scanout);
 	kfree(t->crtc.event);
 	t->crtc.event = NULL;
+}
+
+static void unreported_test_exit(void *data)
+{
+	struct dropped_test *t = data;
+
+	cancel_delayed_work_sync(&t->dcp.typec_dropped_wq);
+	cancel_delayed_work_sync(&t->dcp.placeholder_edid_wq);
+	cancel_delayed_work_sync(&t->dcp.typec_reconnect_wq);
 }
 
 static struct dropped_test *dropped_test_init(struct kunit *test,
@@ -464,6 +482,279 @@ static struct dropped_test *unplug_test_init(struct kunit *test)
 	dcp_typec_claim(dcp);
 	KUNIT_ASSERT_EQ(test, dcp_typec_fw_display(dcp), DCP_TYPEC_FW_SESSION);
 	return t;
+}
+
+static void unreported_test_report_ran(struct work_struct *work)
+{
+	struct dropped_test *t = container_of(to_delayed_work(work), struct dropped_test,
+					      dcp.typec_dropped_wq);
+
+	WRITE_ONCE(t->report_ran, true);
+}
+
+static void unreported_test_pulse_ran(struct work_struct *work)
+{
+	struct dropped_test *t = container_of(to_delayed_work(work), struct dropped_test,
+					      dcp.placeholder_edid_wq);
+
+	WRITE_ONCE(t->pulse_ran, true);
+}
+
+/*
+ * The wait is armed, or was and ran since: the test may get here only after
+ * the time it takes. In this order, as the work is busy until it has run.
+ */
+static bool unreported_test_waits(struct dropped_test *t)
+{
+	return work_busy(&t->dcp.typec_dropped_wq.work) || READ_ONCE(t->report_ran);
+}
+
+/* The same for the HPD pulse. */
+static bool unreported_test_pulses(struct dropped_test *t)
+{
+	return work_busy(&t->dcp.placeholder_edid_wq.work) || READ_ONCE(t->pulse_ran);
+}
+
+/*
+ * A J700 monitor on firmware 27, attached with its link up as generation 3.
+ * DCP's DPTX service is not there: a recovery probe stops before its first
+ * firmware call. The works only say that they ran, however long the test
+ * takes; unreported_test_expire() runs the wait's.
+ */
+static struct dropped_test *unreported_test_init(struct kunit *test)
+{
+	struct dropped_test *t = dropped_test_init(test, DCP_FIRMWARE_V_27_0, 0);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct apple_dcp *dcp = &t->dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, unreported_test_report_ran);
+	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, unreported_test_pulse_ran);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, unreported_test_exit, t), 0);
+	dcp->typec_connector = con;
+	dcp->typec_work_enabled = true;
+	dcp->typec_cable_connected = true;
+	dcp->typec_generation = 3;
+	dcp->dptxport[0].connected = true;
+	dcp_relink_enable(&dcp->relink, true);
+	dcp_relink_attach(&dcp->relink, 3);
+	dcp_relink_link_up(&dcp->relink, 3, jiffies);
+	return t;
+}
+
+/* The wait for the report runs out, without the 5 s. */
+static void unreported_test_expire(struct dropped_test *t)
+{
+	cancel_delayed_work_sync(&t->dcp.typec_dropped_wq);
+	t->report_ran = false;
+	dcp_typec_dropped_work(&t->dcp.typec_dropped_wq.work);
+}
+
+/* DCP never reports the sink: the bounded probes run, then stop. */
+static void typec_unreported_sink_probed_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	unsigned int i;
+
+	for (i = 1; i <= DCP_RELINK_DROP_PROBES; i++) {
+		unreported_test_expire(t);
+		KUNIT_EXPECT_TRUE(test, dcp->relink.dropped);
+		KUNIT_EXPECT_EQ(test, unreported_test_waits(t), i < DCP_RELINK_DROP_PROBES);
+	}
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, (u32)DCP_RELINK_DROP_PROBES);
+	KUNIT_EXPECT_FALSE(test, dcp->relink.probing);
+}
+
+/* DCP reports the sink with its modes: nothing is left to do. */
+static void typec_reported_sink_left_alone_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	queue_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq, 3600 * HZ);
+	dcp->typec_connector->connected = true;
+	dcp_typec_fw_hotplug(dcp, true);
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+
+	unreported_test_expire(t);
+	KUNIT_EXPECT_FALSE(test, dcp->relink.dropped);
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+	KUNIT_EXPECT_EQ(test, dcp->missing_edid_retries, 0);
+}
+
+/*
+ * DCP reports the sink connected without a mode: no probe reads an EDID then,
+ * and dcp_get_modes() pulses no HPD. The wait does, unless a mode came.
+ */
+static void typec_modeless_sink_pulsed_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_epic_service *service = kunit_kzalloc(test, sizeof(*service), GFP_KERNEL);
+	struct apple_dcp *dcp = &t->dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	service->enabled = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].service = service;
+	KUNIT_ASSERT_TRUE(test, dptx_service_available(&dcp->dptxport[0]));
+	/* Modes of the display before this one, no longer offered. */
+	dcp->nr_modes = 1;
+	dcp->typec_connector->connected = true;
+	dcp_typec_fw_hotplug(dcp, true);
+	KUNIT_EXPECT_TRUE(test, unreported_test_waits(t));
+
+	unreported_test_expire(t);
+	KUNIT_EXPECT_EQ(test, dcp->missing_edid_retries, 1);
+	KUNIT_EXPECT_TRUE(test, unreported_test_pulses(t));
+	KUNIT_EXPECT_FALSE(test, dcp->relink.dropped);
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+
+	/* The modes came late, but before the wait ran out. */
+	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
+	t->pulse_ran = false;
+	dcp_typec_fw_hotplug(dcp, true);
+	dcp->modes_admitted = true;
+	unreported_test_expire(t);
+	KUNIT_EXPECT_EQ(test, dcp->missing_edid_retries, 1);
+	KUNIT_EXPECT_FALSE(test, unreported_test_pulses(t));
+}
+
+/* A CRTC turned off keeps its sink's link down: no probe wakes it. */
+static void typec_unreported_sink_crtc_off_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	dcp->typec_crtc_off = true;
+	unreported_test_expire(t);
+	KUNIT_EXPECT_EQ(test, dcp->typec_generation, 3ULL);
+	KUNIT_EXPECT_FALSE(test, dcp->relink.probing);
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+}
+
+/* The rest of what dcp_disable_typec_work() stops for a sleep. */
+static void unreported_test_init_sleep(struct apple_dcp *dcp)
+{
+	struct delayed_work *const works[] = {
+		&dcp->typec_relink_wq, &dcp->announce_wq, &dcp->hdmi_settle_wq,
+		&dcp->hdmi_recheck_wq, &dcp->link_recovery_wq,
+		&dcp->hotplug_retrain_retry_wq, &dcp->hybrid_wq,
+		&dcp->hdmi_converter_off_wq,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(works); i++)
+		INIT_DELAYED_WORK(works[i], dropped_test_noop_delayed);
+	INIT_WORK(&dcp->external_stop_work, dropped_test_noop);
+	INIT_WORK(&dcp->tb_event_work, dropped_test_noop);
+	INIT_WORK(&dcp->t8132_port_work, dropped_test_noop);
+	mutex_init(&dcp->tb_event_lock);
+	spin_lock_init(&dcp->metadata.lock);
+}
+
+static void unreported_test_sleep(struct dropped_test *t)
+{
+	dcp_disable_typec_work(&t->dcp, false);
+	t->report_ran = false;
+	dcp_enable_typec_work(&t->dcp);
+}
+
+/*
+ * A display was reported earlier in this boot. The one attached now is not,
+ * and the system sleeps between two recovery probes, which ends them. After
+ * the wake its report is waited for again, and the probes start afresh.
+ */
+static void typec_unreported_sink_sleep_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+
+	unreported_test_init_sleep(dcp);
+	dcp_typec_fw_hotplug(dcp, true);
+	dcp_typec_fw_hotplug(dcp, false);
+	cancel_delayed_work_sync(&dcp->typec_dropped_wq);
+	dcp_relink_attach(&dcp->relink, 3);
+
+	unreported_test_expire(t);
+	unreported_test_expire(t);
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, 3U);
+	KUNIT_EXPECT_TRUE(test, unreported_test_waits(t));
+
+	unreported_test_sleep(t);
+	KUNIT_EXPECT_GT(test, dcp->typec_generation, 3ULL);
+	KUNIT_EXPECT_FALSE(test, dcp->relink.probing);
+	KUNIT_EXPECT_TRUE(test, dcp_relink_awaits_report(&dcp->relink, dcp->typec_generation));
+
+	/* The link comes up again, and DCP stays silent. */
+	unreported_test_expire(t);
+	KUNIT_EXPECT_TRUE(test, dcp->relink.dropped);
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, 2U);
+	KUNIT_EXPECT_TRUE(test, unreported_test_waits(t));
+
+	/* DCP reports it with its modes: the next sleep leaves nothing to recover. */
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	dcp_typec_fw_hotplug(dcp, true);
+	unreported_test_sleep(t);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_awaits_report(&dcp->relink, dcp->typec_generation));
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+}
+
+static int unreported_test_set_hpd(struct apple_epic_service *service, bool hpd)
+{
+	struct dropped_test *t = kunit_get_current_test()->priv;
+
+	return hpd ? t->hpd_raise_ret : 0;
+}
+
+/*
+ * The driver pulses HPD for a sink whose EDID was not read. DCP reports the
+ * sink gone, and then nothing: the sink is recovered as one never reported.
+ */
+static void typec_silent_after_pulse_test(struct kunit *test)
+{
+	struct dropped_test *t = unreported_test_init(test);
+	struct apple_epic_service *service = kunit_kzalloc(test, sizeof(*service), GFP_KERNEL);
+	struct apple_dcp *dcp = &t->dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	service->enabled = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].service = service;
+	mutex_init(&dcp->dcpavserv.lock);
+	test->priv = t;
+	kunit_activate_static_stub(test, dptxport_set_hpd, unreported_test_set_hpd);
+	dcp->placeholder_generation = 3;
+	dcp->nr_modes = 1;
+	dcp->modes_admitted = true;
+	dcp_typec_fw_hotplug(dcp, true);
+	KUNIT_ASSERT_FALSE(test, unreported_test_waits(t));
+
+	/* HPD stays low: there is no sink to report. */
+	t->hpd_raise_ret = -EIO;
+	dcp_placeholder_edid_work(&dcp->placeholder_edid_wq.work);
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+
+	t->hpd_raise_ret = 0;
+	dcp_placeholder_edid_work(&dcp->placeholder_edid_wq.work);
+	KUNIT_EXPECT_FALSE(test, dcp->typec_hpd_held);
+	KUNIT_EXPECT_TRUE(test, unreported_test_waits(t));
+
+	/* The service closes: the probe stops before its first firmware call. */
+	dcp->dptxport[0].enabled = false;
+	unreported_test_expire(t);
+	KUNIT_EXPECT_TRUE(test, dcp->relink.dropped);
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, 2U);
+	KUNIT_EXPECT_TRUE(test, unreported_test_waits(t));
+
+	/* DCP reports it after all. */
+	dcp_typec_fw_hotplug(dcp, true);
+	t->report_ran = false;
+	KUNIT_EXPECT_FALSE(test, unreported_test_waits(t));
+	KUNIT_EXPECT_FALSE(test, dcp->relink.dropped);
 }
 
 /*
@@ -1686,6 +1977,12 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(stalled_present_full_late_completion_test),
 	KUNIT_CASE(unplugged_combined_retire_guards_test),
 	KUNIT_CASE(atomic_sleep_v27_closed_race_no_crash_test),
+	KUNIT_CASE(typec_unreported_sink_probed_test),
+	KUNIT_CASE(typec_reported_sink_left_alone_test),
+	KUNIT_CASE(typec_modeless_sink_pulsed_test),
+	KUNIT_CASE(typec_unreported_sink_crtc_off_test),
+	KUNIT_CASE(typec_unreported_sink_sleep_test),
+	KUNIT_CASE_SLOW(typec_silent_after_pulse_test),
 	{}
 };
 

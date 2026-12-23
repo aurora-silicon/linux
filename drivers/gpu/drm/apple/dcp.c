@@ -3469,6 +3469,42 @@ static void dcp_boot_scanout_clear_unplugged(struct apple_dcp *dcp)
 	atomic_andnot(DCP_BOOT_SCANOUT_UNPLUGGED, &dcp->boot_scanout_state);
 }
 
+/*
+ * A Type-C sink that DCP connects through its own DPTX port, on a pipeline
+ * whose lost sinks are probed (dcp_typec_dropped_work()).
+ */
+static bool dcp_typec_probes_sink(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat != DCP_FIRMWARE_H17P && !dcp->external_native &&
+	       dcp_is_typec_output(dcp) && !dcp_is_usb4_output(dcp) &&
+	       !dcp_is_retained_external(dcp) && dcp->typec_connector;
+}
+
+/* DCP described the attached display: it has a mode to offer. */
+static bool dcp_typec_has_modes(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->modes_admitted) && READ_ONCE(dcp->nr_modes);
+}
+
+/*
+ * The link of the attached Type-C sink is up: DCP is to report the sink
+ * next. If it does not, or not with a mode, nothing else connects it again:
+ * have dcp_typec_dropped_work() look after it.
+ */
+static void dcp_typec_await_report_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->relink_lock);
+	/*
+	 * The reports of a main display are not acted on (dcpep_cb_hotplug()).
+	 * A 14.7 panel's pipe lent to a Type-C display is not one (clamshell).
+	 */
+	if (dcp->main_display || !dcp_typec_probes_sink(dcp) ||
+	    !dcp_relink_awaits_report(&dcp->relink, READ_ONCE(dcp->typec_generation)))
+		return;
+	mod_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq,
+			 msecs_to_jiffies(DCP_RELINK_REPORT_MS));
+}
+
 static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 				const struct dcp_fabric_session *session, bool cable,
 				bool recovery, bool cold_converter, bool *released_low)
@@ -3577,8 +3613,14 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 
 	if (dcp->dptxport[port].connected) {
 		if (!dcp->dptxport[port].release_timed_out ||
-		    dcp->dptxport[port].release_owed)
+		    dcp->dptxport[port].release_owed) {
+			/* Requested by a connect that was revoked in its link wait. */
+			if (!port) {
+				scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+					dcp_typec_await_report_locked(dcp);
+			}
 			goto out_unlock;
+		}
 		/*
 		 * The firmware may have released the display after all and now
 		 * waits for a new request: release it again and connect anew.
@@ -3731,7 +3773,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * only when this connect runs from the Type-C reconnect work, off
 	 * the fabric lock (see dcp_tb_external()), and the firmware can
 	 * train before the wait ends. Late HPD and compact paths can
-	 * intentionally time out here. A DP Alt Mode connect from that work
+	 * intentionally time out here. A DP Alt Mode connect from that work,
+	 * or from the recovery of a dropped sink (dcp_typec_dropped_work()),
 	 * gets a longer wait too: a connect that times out is released and
 	 * tried again, so a sink slower than the wait never links. An unplug
 	 * ends that wait (see dcp_dptx_drop_oob()) only for a connect with a
@@ -3744,7 +3787,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
 	else if (dcp_is_typec_output(dcp) && !dcp->dptx_tunnel &&
 		 !dcp_typec_sessionless(dcp) &&
-		 current_work() == &dcp->typec_reconnect_wq.work &&
+		 (current_work() == &dcp->typec_reconnect_wq.work ||
+		  current_work() == &dcp->typec_dropped_wq.work) &&
 		 !late_hpd && !compact && !dp2hdmi)
 		timeout = DPTX_ALTMODE_CONNECT_TIMEOUT;
 	else
@@ -3858,8 +3902,10 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	    !dcp_is_retained_external(dcp)) {
 		guard(mutex)(&dcp->hpd_mutex);
 		if (dcp->typec_generation == generation && dcp->typec_cable_connected) {
-			scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+			scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
 				dcp_relink_link_up(&dcp->relink, generation, jiffies);
+				dcp_typec_await_report_locked(dcp);
+			}
 		}
 	}
 
@@ -4955,7 +5001,7 @@ void dcp_retry_missing_edid(struct apple_dcp *dcp)
 	schedule_delayed_work(&dcp->placeholder_edid_wq, msecs_to_jiffies(300));
 }
 
-static void dcp_placeholder_edid_work(struct work_struct *work)
+VISIBLE_IF_KUNIT void dcp_placeholder_edid_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp =
 		container_of(to_delayed_work(work), struct apple_dcp,
@@ -4998,6 +5044,11 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 	} else {
 		scoped_guard(mutex, &dcp->dcpavserv.lock)
 			dcpavserv_edid_retry_reset(dcp);
+		/* DCP took this for a replug: it is to report the sink anew. */
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+			dcp_relink_modeless(&dcp->relink, generation);
+			dcp_typec_await_report_locked(dcp);
+		}
 	}
 out_unlock:
 	WRITE_ONCE(dcp->typec_hpd_held, false);
@@ -5292,10 +5343,12 @@ bool dcp_typec_relink(struct apple_dcp *dcp)
 
 /*
  * Recovery worker for a Type-C sink that DCP dropped long after link-up while
- * HPD stayed high (e.g. a DP KVM switched away and back). Reuses the IRQ_HPD
- * recovery path without emitting spurious hotplugs while the sink is absent.
+ * HPD stayed high (e.g. a DP KVM switched away and back), or never reported
+ * after its link came up. Reuses the IRQ_HPD recovery path without emitting
+ * spurious hotplugs while the sink is absent. A sink reported without a mode
+ * has no EDID read either: it gets the HPD pulse of a missing EDID.
  */
-static void dcp_typec_dropped_work(struct work_struct *work)
+VISIBLE_IF_KUNIT void dcp_typec_dropped_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp =
 		container_of(to_delayed_work(work), struct apple_dcp,
@@ -5303,22 +5356,38 @@ static void dcp_typec_dropped_work(struct work_struct *work)
 	unsigned long flags;
 	unsigned int delay_ms = 0;
 	u64 generation;
-	bool run, again;
+	bool ready, connected, run, again, overdue = false, modeless = false;
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		generation = dcp->typec_generation;
 		spin_lock_irqsave(&dcp->relink_lock, flags);
+		ready = dcp->typec_cable_connected && dcp->typec_work_enabled &&
+			!dcp->ext_idle_paused && !dcp->typec_crtc_off &&
+			!dcp->typec_hpd_held && !dcp->typec_follow_retiring &&
+			dcp->typec_connector;
+		connected = dcp->typec_connector &&
+			    READ_ONCE(dcp->typec_connector->connected);
+		if (!connected) {
+			overdue = dcp_relink_overdue(&dcp->relink, generation, jiffies);
+		} else if (dcp_relink_awaits_report(&dcp->relink, generation) &&
+			   !dcp->relink.active) {
+			dcp->relink.unreported = false;
+			modeless = ready && !dcp_typec_has_modes(dcp);
+		}
 		run = dcp->relink.probing && dcp->relink.dropped &&
-		      dcp->relink.generation == generation &&
-		      dcp->typec_cable_connected && dcp->typec_work_enabled &&
-		      !dcp->ext_idle_paused && !dcp->typec_crtc_off &&
-		      !dcp->typec_hpd_held && !dcp->typec_follow_retiring &&
-		      dcp->typec_connector &&
-		      !READ_ONCE(dcp->typec_connector->connected);
+		      dcp->relink.generation == generation && ready && !connected;
 		spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	}
+	if (modeless) {
+		dev_info(dcp->dev, "DCP reported the Type-C sink without a mode\n");
+		dcp_retry_missing_edid(dcp);
 	}
 	if (!run)
 		goto out;
+	if (overdue)
+		dev_info(dcp->dev,
+			 "DCP did not report the attached Type-C sink within %u ms, probing recovery\n",
+			 DCP_RELINK_REPORT_MS);
 
 	dcp_dptx_recover_irq(dcp);
 
@@ -5332,6 +5401,9 @@ out:
 		dcp->relink.probing = false;
 		dcp->relink.probe_auto = false;
 	}
+	/* A relink ran, or the sink came back without a mode meanwhile. */
+	if (!again)
+		dcp_typec_await_report_locked(dcp);
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
@@ -5381,10 +5453,7 @@ void dcp_typec_probe_dropped(struct apple_connector *connector)
 	if (!pdev)
 		return;
 	dcp = platform_get_drvdata(pdev);
-	if (!dcp || dcp->fw_compat == DCP_FIRMWARE_H17P ||
-	    dcp->external_native || !dcp_is_typec_output(dcp) ||
-	    dcp_is_usb4_output(dcp) || dcp_is_retained_external(dcp) ||
-	    !dcp->typec_connector)
+	if (!dcp || !dcp_typec_probes_sink(dcp))
 		return;
 	if (!READ_ONCE(dcp->typec_work_enabled) ||
 	    READ_ONCE(dcp->ext_idle_paused) ||
@@ -8100,9 +8169,16 @@ void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected)
 		   unplugs << 1 | (connected ? DCP_TYPEC_FW_CONNECTED : 0));
 	wake_up_all(&dcp->typec_fw_wq);
 	if (connected) {
-		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
 			dcp_relink_connected(&dcp->relink,
 					     cancel_delayed_work(&dcp->typec_dropped_wq));
+			/* Its modes usually came first; without any it is unusable. */
+			if (!dcp_typec_has_modes(dcp)) {
+				dcp_relink_modeless(&dcp->relink,
+						    READ_ONCE(dcp->typec_generation));
+				dcp_typec_await_report_locked(dcp);
+			}
+		}
 	} else {
 		iomfb_watch_unplugged_present_h17p(dcp);
 	}
@@ -9632,8 +9708,21 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	/* A release answered while the work was off frees its port now. */
 	dcp_typec_attach_repeated(dcp);
 	/* A cable can be routed before the DRM component binds. */
-	if (READ_ONCE(dcp->typec_cable_connected))
+	if (READ_ONCE(dcp->typec_cable_connected)) {
+		/*
+		 * No display is reported, as at boot or after a sleep that cut
+		 * its recovery short: its report is awaited from here. Checked
+		 * under relink_lock, as a report that comes meanwhile takes it
+		 * to end the wait.
+		 */
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+				if (!(READ_ONCE(dcp->typec_fw_state) & DCP_TYPEC_FW_CONNECTED))
+					dcp_relink_attach(&dcp->relink, dcp->typec_generation);
+			}
+		}
 		dcp_queue_typec_reconnect(dcp, 0);
+	}
 	if (dcp_is_retained_external(dcp)) {
 		struct apple_connector *con = READ_ONCE(dcp->connector);
 

@@ -58,6 +58,10 @@ firmware 27.2:
   revoked right after the connect's own check, or while a call waits for
   ring space (outside the admission), nothing goes out for the revoked
   binding and no message is left half sent;
+- a display connected without a tunnel has DCP's report of it waited for once
+  its link is up, also when an earlier connect lit the port already, but not
+  when the link never comes; and it is attached anew when the Type-C work
+  starts while DCP reports no display (dcp_typec_await_report_locked());
 - the M4 backend (26.6.2) still waits for its unanswered compact calls,
   until a revocation or the CRTC's power-off, which wakes the wait.
 
@@ -139,6 +143,8 @@ MUTATIONS = {
                                     '\t\tif (dcp->dptx_tunnel)\n'),
     # A DP Alt Mode connect from the reconnect work keeps the short link wait.
     'altmode-short-link-wait': ('dcp', '\t\ttimeout = DPTX_ALTMODE_CONNECT_TIMEOUT;', '\t\ttimeout = DPTX_CONNECT_TIMEOUT;'),
+    # The recovery of a dropped sink keeps the short link wait.
+    'recovery-short-link-wait': ('dcp', ' ||\n\t\t  current_work() == &dcp->typec_dropped_wq.work)', ')'),
     # The deferred connect may wake a CRTC turned off.
     'deferred-wakes-off-crtc': ('dcp', '\t */\n\tdcp->typec_reconnect_recovery = true;\n\tdcp_queue_typec_reconnect_locked(dcp, 0);',
                                 '\t */\n\tdcp_queue_typec_reconnect_locked(dcp, 0);'),
@@ -236,9 +242,28 @@ MUTATIONS = {
     # A connect with release_owed set runs the release_timed_out path too and sends a second release.
     'timed-out-release-ignores-owed-connect': ('dcp',
                                                '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
-                                               '\t\t    dcp->dptxport[port].release_owed)\n',
-                                               '\t\tif (!dcp->dptxport[port].release_timed_out)\n'),
+                                               '\t\t    dcp->dptxport[port].release_owed) {\n',
+                                               '\t\tif (!dcp->dptxport[port].release_timed_out) {\n'),
+    # DCP's report of a display is not waited for, though its link came up.
+    'link-up-report-not-awaited': ('dcp', '\t\t\t\tdcp_relink_link_up(&dcp->relink, generation, jiffies);\n'
+                                   '\t\t\t\tdcp_typec_await_report_locked(dcp);\n',
+                                   '\t\t\t\tdcp_relink_link_up(&dcp->relink, generation, jiffies);\n'),
+    # Nor when the port is lit already.
+    'lit-port-report-not-awaited': ('dcp', '\t\t\t\tscoped_guard(spinlock_irqsave, &dcp->relink_lock)\n'
+                                    '\t\t\t\t\tdcp_typec_await_report_locked(dcp);\n', '\t\t\t\t;\n'),
+    # The Type-C work starts without an attachment: neither place waits for its report then.
+    'enable-not-attached': ('dcp', '\t\t\t\tif (!(READ_ONCE(dcp->typec_fw_state) & DCP_TYPEC_FW_CONNECTED))\n'
+                            '\t\t\t\t\tdcp_relink_attach(&dcp->relink, dcp->typec_generation);\n', '\t\t\t\t;\n'),
+    # It is attached only while DCP reported nothing since boot, not after a sleep in a recovery.
+    'enable-attached-at-boot-only': ('dcp', 'if (!(READ_ONCE(dcp->typec_fw_state) & DCP_TYPEC_FW_CONNECTED))',
+                                     'if (!READ_ONCE(dcp->typec_fw_state))'),
+    # It is attached anew though DCP reports it.
+    'enable-attached-though-reported': ('dcp', 'if (!(READ_ONCE(dcp->typec_fw_state) & DCP_TYPEC_FW_CONNECTED))',
+                                        'if (true)'),
 }
+# No place waits for the report: all of the above at once.
+MUTATIONS['report-never-awaited'] = [MUTATIONS[name] for name in (
+    'link-up-report-not-awaited', 'lit-port-report-not-awaited', 'enable-not-attached')]
 
 
 def function(text, name):
@@ -447,6 +472,7 @@ struct apple_dcp {
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
 	unsigned char missing_edid_retries;
+	unsigned int typec_fw_state;
 	bool desktop_external, ext272_pipe_off;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
@@ -734,7 +760,26 @@ static bool dcp_hdmi_port_attached(struct apple_dcp *d) { (void)d; return false;
 static void av_service_connect(struct apple_dcp *d) { (void)d; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_relink_link_up(void *r, u64 g, unsigned long j) { (void)r; (void)g; (void)j; }
-static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
+/* The attachments recorded, and the last one. */
+static unsigned int relink_attaches;
+static u64 relink_attached;
+static void dcp_relink_attach(void *r, u64 g)
+{
+	(void)r;
+	assert(spin_dummy.held);
+	relink_attaches++;
+	relink_attached = g;
+}
+/* The times DCP's report of a sink was waited for, and the DPTX calls made by then. */
+static unsigned int report_waits;
+static int report_wait_rpcs;
+static void dcp_typec_await_report_locked(struct apple_dcp *d)
+{
+	assert(spin_dummy.held && d->hpd_mutex.held);
+	assert(d->dptxport[0].connected);
+	report_waits++;
+	report_wait_rpcs = nrpcs;
+}
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
@@ -816,6 +861,7 @@ static void setup(struct device_node *node)
 	late_ticket = NULL; late_seq = 0; at_release_timeout = NULL; set_hpd_high_ret = 0;
 	at_rpc = NULL; at_link_wait = at_fence_wait = NULL; waiter = NULL;
 	revoke_after_checks = gated_calls = 0;
+	relink_attaches = report_waits = 0; relink_attached = 0; report_wait_rpcs = -1;
 	revoked_at = -1;
 	compact_mode = false; dptxep.compact = false; ring_full = fragments = space_waits = desyncs = 0;
 	at_sleep = NULL;
@@ -964,6 +1010,25 @@ static void connect_cases(void)
 	assert(link_wait_spent == 0);
 	assert(!dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending);
 	puts("ok connect: DP Alt Mode: a longer link wait in the work, ended at once by the detach");
+
+	/* So does the recovery of a dropped sink. Any other caller may hold the fabric lock. */
+	for (unsigned int i = 0; i < 3; i++) {
+		const unsigned long spent[] = { DPTX_ALTMODE_CONNECT_TIMEOUT, 0, DPTX_CONNECT_TIMEOUT };
+
+		setup(&j713_27);
+		dcp->dptx_tunnel = false;
+		dcp->typec_cable_connected = true;
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			dcp->typec_reconnect_session = dcp_session_locked(dcp);
+		link_comes = false;
+		at_link_wait = i == 1 ? detach : NULL;
+		running_work = i < 2 ? &dcp->typec_dropped_wq.work : NULL;
+		assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, true, false, NULL) != 0);
+		running_work = NULL;
+		assert(link_waits == 1 && link_wait_spent == spent[i]);
+		assert(!dcp->dptxport[0].connected);
+	}
+	puts("ok connect: DP Alt Mode: the recovery of a dropped sink waits as long, other callers do not");
 
 	/* DPMS off before the work starts, between calls, during the wait. */
 	setup(&j713_27);
@@ -1707,6 +1772,73 @@ static void lifetime_cases(void)
 	puts("ok lifetime: nothing queues the port work after unbind; the next bind takes the answer");
 }
 
+/* A monitor on the port itself, no tunnel: its link comes up, or not. */
+static int connect_direct(struct device_node *node, bool link)
+{
+	setup(node);
+	dcp->dptx_tunnel = false;
+	dcp->typec_cable_connected = true;
+	link_comes = link;
+	return dcp_dptx_connect_raw(dcp, 0, NULL, NULL, true, false, false, NULL);
+}
+
+/* The Type-C work stops for a sleep and starts again, DCP's last report being @state. */
+static void sleep_and_resume(unsigned int state)
+{
+	setup(&other_27);
+	dcp->dptx_tunnel = false;
+	dcp->typec_cable_connected = true;
+	dcp->typec_fw_state = state;
+	dcp_disable_typec_work(dcp, false);
+	assert(!relink_attaches);
+	dcp_enable_typec_work(dcp);
+	/* The display is connected again either way. */
+	assert(dcp->typec_reconnect_wq.pending);
+}
+
+/*
+ * DCP's report of a display is waited for once its link is up, from every
+ * place that brings it up, and only then: without the wait, a display that is
+ * never reported stays dark until its cable is replugged.
+ */
+static void report_cases(void)
+{
+	static struct device_node *const nodes[] = { &j713_27, &other_27 };
+
+	for (unsigned int i = 0; i < 2; i++) {
+		/* The link comes up: waited for once, after the last DPTX call. */
+		assert(connect_direct(nodes[i], true) == 0);
+		assert(hpd_high && dcp->dptxport[0].connected && link_waits == 1);
+		assert(report_waits == 1 && report_wait_rpcs == nrpcs);
+
+		/* Lit already, by a connect revoked in its link wait, which waited for no report. */
+		report_waits = nrpcs = 0;
+		assert(dcp_dptx_connect_raw(dcp, 0, NULL, NULL, true, false, false, NULL) == 0);
+		assert(nrpcs == 0 && report_waits == 1);
+
+		/* The link never comes up: there is nothing to report. */
+		assert(connect_direct(nodes[i], false) != 0);
+		assert(link_waits == 1 && !dcp->dptxport[0].connected && !report_waits);
+	}
+	puts("ok report: waited for once per link that comes up, never without one");
+
+	/* Never reported since boot; and reported before, then gone (one unplug). */
+	sleep_and_resume(0);
+	assert(relink_attaches == 1 && relink_attached == dcp->typec_generation);
+	sleep_and_resume(1 << 1);
+	assert(relink_attaches == 1 && relink_attached == dcp->typec_generation);
+	/* Reported, and still there: no new attachment. */
+	sleep_and_resume(1 << 1 | DCP_TYPEC_FW_CONNECTED);
+	assert(!relink_attaches);
+	/* No cable: nothing is attached, and nothing connected. */
+	setup(&other_27);
+	dcp->dptx_tunnel = false;
+	dcp_disable_typec_work(dcp, false);
+	dcp_enable_typec_work(dcp);
+	assert(!relink_attaches && !dcp->typec_reconnect_wq.pending);
+	puts("ok report: the Type-C work starts with a display DCP does not report: attached anew");
+}
+
 /*
  * The M4 backend's compact transport: revoked right after the connect's own
  * admission check, before its call is queued, the call is refused at its
@@ -1771,6 +1903,7 @@ int main(void)
 	failed_connect_cases();
 	resume_cases();
 	lifetime_cases();
+	report_cases();
 	compact_cases();
 	puts("PASS firmware-27.2 T8132 dcpext deferred connect, revocation, DPMS, release and its fence");
 	return 0;
@@ -1786,6 +1919,7 @@ def build(tmp, name, sources):
     unit += define(sources['dcp'], 'DPTX_RECONNECT_DELAY')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_RETRIES')
     unit += define(sources['dcp'], 'DCP_LINKCFG_POLL_MS')
+    unit += '#define BIT(n) (1U << (n))\n' + define(sources['dcp'], 'DCP_TYPEC_FW_CONNECTED')
     unit += 'typedef bool apple_dp_tunnel_binding_live_t(void *);\n'
     unit += 'typedef int apple_dp_tunnel_binding_call_t(void *, int (*)(void *), void *);\n'
     unit += re.search(r'^struct afk_compact_fragment \{.*?^\};\n', sources['afk'], re.M | re.S).group(0)
@@ -1810,10 +1944,11 @@ def build(tmp, name, sources):
 
 def main():
     with tempfile.TemporaryDirectory(prefix='t8132-v27-connect-') as tmp:
-        for name, (src, old, new) in MUTATIONS.items():
-            assert SOURCES[src].count(old) == 1, 'stale mutation: ' + name
+        for name, edits in MUTATIONS.items():
             sources = dict(SOURCES)
-            sources[src] = SOURCES[src].replace(old, new)
+            for src, old, new in edits if isinstance(edits, list) else [edits]:
+                assert sources[src].count(old) == 1, 'stale mutation: ' + name
+                sources[src] = sources[src].replace(old, new)
             run = build(tmp, name, sources)
             assert run.returncode and 'Assertion' in run.stderr, 'mutation survived: ' + name
             print('PASS negative control:', name)
