@@ -2013,9 +2013,156 @@ impl PendingKick {
     }
 }
 
+const RENDER_TARGETS_SCRATCH_CAP: usize = 16;
+const PREPARED_TS_SCRATCH_CAP: usize = 16;
+const IN_FENCES_SCRATCH_CAP: usize = 16;
+
+struct ScratchVec<'a, T> {
+    vec: &'a mut KVec<T>,
+    max_cap: usize,
+}
+
+impl<'a, T> ScratchVec<'a, T> {
+    fn new(vec: &'a mut KVec<T>, max_cap: usize) -> Self {
+        vec.clear();
+        Self { vec, max_cap }
+    }
+}
+
+impl<T> core::ops::Deref for ScratchVec<'_, T> {
+    type Target = KVec<T>;
+    fn deref(&self) -> &Self::Target { self.vec }
+}
+
+impl<T> core::ops::DerefMut for ScratchVec<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.vec }
+}
+
+impl<T> Drop for ScratchVec<'_, T> {
+    fn drop(&mut self) {
+        self.vec.clear();
+        if self.vec.capacity() > self.max_cap {
+            *self.vec = KVec::new();
+        }
+    }
+}
+
+struct DecodedRing {
+    cmds: KVVec<DecodedCmd>,
+    cons_start: u32,
+    prod_bytes: u32,
+    complete: bool,
+}
+
+impl DecodedRing {
+    fn new() -> Self {
+        Self { cmds: KVVec::new(), cons_start: 0, prod_bytes: 0, complete: false }
+    }
+    fn clear(&mut self) {
+        self.cmds.clear();
+        self.cons_start = 0;
+        self.prod_bytes = 0;
+        self.complete = false;
+    }
+    fn begin(&mut self, cons_start: u32, prod_bytes: u32) {
+        self.cmds.clear();
+        self.cons_start = cons_start;
+        self.prod_bytes = prod_bytes;
+        self.complete = true;
+    }
+    fn push(&mut self, cmd: &DecodedCmd) {
+        if !self.complete {
+            return;
+        }
+        if self.cmds.len() >= KICK_BATCH {
+            self.cmds.clear();
+            self.complete = false;
+            return;
+        }
+        if self.cmds.len() == self.cmds.capacity() {
+            let next_cap = self.cmds.capacity().saturating_mul(2).clamp(4, KICK_BATCH);
+            if self.cmds.reserve(next_cap - self.cmds.len(), GFP_KERNEL).is_err() {
+                self.cmds.clear();
+                self.complete = false;
+                return;
+            }
+        }
+        if DecodedCmd::push_into_capacity(&mut self.cmds, cmd).is_err() {
+            self.cmds.clear();
+            self.complete = false;
+        }
+    }
+    fn finish(&mut self, cons_end: u32) {
+        if cons_end != self.prod_bytes {
+            self.cmds.clear();
+            self.complete = false;
+        }
+    }
+    fn matches(&self, cons_start: u32, prod_bytes: u32) -> bool {
+        self.complete && self.cons_start == cons_start && self.prod_bytes == prod_bytes
+    }
+}
+
+struct KickScratch {
+    cmd: KBox<DecodedCmd>,
+    decoded: DecodedRing,
+    render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)>,
+    prepared_ts: KVec<(u32, KBox<TsDropNode>)>,
+    in_fences: KVec<Fence>,
+}
+
+impl KickScratch {
+    #[inline(never)]
+    fn new_boxed() -> Result<KBox<Self>> {
+        let cmd = DecodedCmd::new_boxed()?;
+        Ok(KBox::new(
+            Self {
+                cmd,
+                decoded: DecodedRing::new(),
+                render_targets: KVec::new(),
+                prepared_ts: KVec::new(),
+                in_fences: KVec::new(),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+    fn recycle_prepared_ts(&mut self, mut prepared_ts: KVec<(u32, KBox<TsDropNode>)>) {
+        prepared_ts.clear();
+        if prepared_ts.capacity() <= PREPARED_TS_SCRATCH_CAP {
+            self.prepared_ts = prepared_ts;
+        } else {
+            self.prepared_ts = KVec::new();
+        }
+    }
+    fn clear_and_trim(&mut self) {
+        self.decoded.clear();
+        self.render_targets.clear();
+        if self.render_targets.capacity() > RENDER_TARGETS_SCRATCH_CAP {
+            self.render_targets = KVec::new();
+        }
+        self.prepared_ts.clear();
+        if self.prepared_ts.capacity() > PREPARED_TS_SCRATCH_CAP {
+            self.prepared_ts = KVec::new();
+        }
+        self.in_fences.clear();
+        if self.in_fences.capacity() > IN_FENCES_SCRATCH_CAP {
+            self.in_fences = KVec::new();
+        }
+    }
+}
+
+struct KickScratchReset<'a>(&'a mut KickScratch);
+
+impl Drop for KickScratchReset<'_> {
+    fn drop(&mut self) {
+        self.0.clear_and_trim();
+    }
+}
+
 struct KickState {
     pending: Option<PendingKick>,
     pkt_buf: KVec<u8>,
+    scratch: KBox<KickScratch>,
 }
 
 fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
@@ -6598,7 +6745,6 @@ struct QueueInner {
     destroyed: bool,
     closed: Closed,
     cmds_scratch: KVVec<DecodedCmd>,
-    cmd_scratch: Option<KBox<DecodedCmd>>,
     retained: [KVVec<Option<Retained>>; 2],
     replay_members: KVec<SetMember>,
     mesh_ticket: [Option<(u32, Ticket)>; LANES],
@@ -8008,7 +8154,7 @@ impl Queue {
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         let cmds_scratch = KVVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
-        let cmd_scratch = Some(DecodedCmd::new_boxed()?);
+        let kick_scratch = KickScratch::new_boxed()?;
         let sksm_siblings = KVec::with_capacity(COMPUTE_CHANNELS_MAX, GFP_KERNEL)?;
         let backlog = [Fifo::with_capacity(FIFO_KEEP)?, Fifo::with_capacity(FIFO_KEEP)?];
         let mut retained = [KVVec::new(), KVVec::new()];
@@ -8126,7 +8272,9 @@ impl Queue {
                 render_stamp_slot,
                 classic_compute,
                 failed,
-                pending_kick <- new_mutex!(KickState { pending: None, pkt_buf }),
+                pending_kick <- new_mutex!(KickState {
+                    pending: None, pkt_buf, scratch: kick_scratch,
+                }),
                 budget,
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 g17p_comp_pool_claimed: AtomicU32::new(0),
@@ -8153,7 +8301,7 @@ impl Queue {
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
                     replay_seen: [0; 2],
-                    destroyed: false, closed: Closed::Open, cmds_scratch, cmd_scratch, retained,
+                    destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
                     lane_done: [0; LANES], worker: None, want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr, progress_vmap_ptr: prog_ptr,
@@ -8590,12 +8738,16 @@ impl Queue {
                 (KickOutputs::default(), OutFenceLease { queue: self, fence: None })
             }
         };
-        let res = AuroraFile::with_kick_syncs(args, |inputs, signals| {
-            self.kick_syncs(
-                ddev, file, args.prod_bytes, args.flags, inputs, signals, &mut kick_state.pkt_buf,
-                &mut outputs, &mut out,
-            )
-        });
+        let res = {
+            let KickState { pkt_buf, scratch, .. } = &mut *kick_state;
+            let scratch = KickScratchReset(scratch);
+            AuroraFile::with_kick_syncs(args, |inputs, signals| {
+                self.kick_syncs(
+                    ddev, file, args.prod_bytes, args.flags, inputs, signals, pkt_buf, scratch.0,
+                    &mut outputs, &mut out,
+                )
+            })
+        };
         let Err(e) = res else { return res };
         if !outputs.published { return Err(e); }
         if retry_kick(e) {
@@ -8642,7 +8794,8 @@ impl Queue {
         &'a self, ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>, prod_bytes: u32, kick_flags: u64,
         in_syncs: &[uapi::drm_aurora_sync], out_syncs: &[uapi::drm_aurora_sync],
-        pkt_buf: &mut [u8], outputs: &mut KickOutputs, out: &mut OutFenceLease<'a>,
+        pkt_buf: &mut [u8], scratch: &mut KickScratch, outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'a>,
     ) -> Result {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS { return Err(EINVAL); }
         self.stamp_slot.drain_retired_timestamps();
@@ -8671,9 +8824,9 @@ impl Queue {
         let resumed = outputs.published;
         let mut stack_wait: [Option<Fence>; 4] = [const { None }; 4];
         let mut stack_wait_len = 0usize;
-        let mut heap_wait: KVec<Fence> = KVec::new();
+        scratch.in_fences.clear();
         if in_syncs.len() > stack_wait.len() {
-            heap_wait.reserve(in_syncs.len() - stack_wait.len(), GFP_KERNEL)?;
+            scratch.in_fences.reserve(in_syncs.len() - stack_wait.len(), GFP_KERNEL)?;
         }
         for s in in_syncs {
             let obj = SyncObj::lookup_handle(file, s.handle)?;
@@ -8681,7 +8834,7 @@ impl Queue {
                 if stack_wait_len < stack_wait.len() {
                     stack_wait[stack_wait_len] = Some(f);
                     stack_wait_len += 1;
-                } else { heap_wait.push(f, GFP_KERNEL)?; }
+                } else { scratch.in_fences.push(f, GFP_KERNEL)?; }
             }
         }
         if !resumed {
@@ -8703,35 +8856,44 @@ impl Queue {
         let no_query_access =
             (kick_flags & u64::from(uapi::drm_aurora_kick_flags_DRM_AURORA_KICK_NO_QUERY_ACCESS))
                 != 0;
-        let in_fences = if stack_wait_len == 0 { &[][..] } else { &stack_wait[..stack_wait_len] };
-        for f in core::iter::Iterator::chain(in_fences.iter().flatten(), heap_wait.iter()) {
+        let in_fences =
+            if stack_wait_len == 0 { &mut [][..] } else { &mut stack_wait[..stack_wait_len] };
+        for f in core::iter::Iterator::chain(
+            in_fences.iter_mut().filter_map(Option::take),
+            scratch.in_fences.drain_all(),
+        ) {
             let signaled = shim::fence_is_signaled(f.raw());
             if signaled && shim::fence_error(f.raw()) == 0 { continue; }
-            if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id, no_query_access) {
+            if !signaled && firmware_cross_waits && fw_waits.adopt(&f, self.vm.id, no_query_access)
+            {
                 continue;
             }
             let sorted = if !signaled && firmware_cross_waits {
-                publication_waits(f, self.vm.id, no_query_access, &mut waits)
+                publication_waits(&f, self.vm.id, no_query_access, &mut waits)
             } else { Ok(false) };
             let pushed = sorted.and_then(|published| {
                 let to = if published { &mut inputs } else { &mut waits };
-                Ok(to.push(f.clone(), GFP_KERNEL)?)
+                Ok(to.push(f, GFP_KERNEL)?)
             });
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
         let mut pool_claim = self.claim_g17p_submit();
         let mut plan = KeepPlan::new([true; LANES]);
         let prepared = self.mem.charging(|| {
-            self.prepare_kick_unlocked(ddev, prod_bytes, &mut pool_claim, pkt_buf, &mut plan)
+            self.prepare_kick_unlocked(
+                ddev, prod_bytes, scratch, &mut pool_claim, pkt_buf, &mut plan,
+            )
         });
         let mut prepared_ts = match prepared {
             Ok(ts) => ts,
             Err(e) => return self.kick_failed(e, resumed, outputs, out),
         };
-        self.kick_core(
-            &mut plan, Some(prod_bytes), pkt_buf, no_query_access, &mut fw_waits, waits, inputs,
-            &mut prepared_ts, outputs, out, resumed,
-        )?;
+        let kick_res = self.kick_core(
+            &mut plan, Some(prod_bytes), pkt_buf, Some(scratch), no_query_access, &mut fw_waits,
+            waits, inputs, &mut prepared_ts, outputs, out, resumed,
+        );
+        scratch.recycle_prepared_ts(prepared_ts);
+        kick_res?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
         }
@@ -11349,8 +11511,8 @@ impl Queue {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn kick_tier3(
-        &self, ring_prod: Option<u32>, pkt_buf: &mut [u8], kick_no_query_access: bool,
-        waits: KVec<Fence>, inputs: KVec<Fence>,
+        &self, ring_prod: Option<u32>, pkt_buf: &mut [u8], scratch: Option<&mut KickScratch>,
+        kick_no_query_access: bool, waits: KVec<Fence>, inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
@@ -11380,45 +11542,52 @@ impl Queue {
             drop(g);
             return self.kick_failed(err, false, outputs, out).map(|()| Next::Done);
         }
-        // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
-        // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
-        let ring_view =
-            unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
-        let ring_mask = self.ring_bytes - 1;
-        let render_limits = ring::RenderLimits::of(self.spec);
-        let mut cmd_scratch = match g.cmd_scratch.take() {
-            Some(b) => b,
-            None => match DecodedCmd::new_boxed() {
-                Ok(b) => b,
-                Err(e) => {
-                    drop(g);
-                    return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
-                }
-            },
+        let Some(scratch) = scratch else {
+            drop(g);
+            return self.kick_failed(EINVAL, false, outputs, out).map(|()| Next::Done);
         };
-        let mut cmds = core::mem::take(&mut g.cmds_scratch);
+        let mut cmds_fallback: Option<KVVec<DecodedCmd>> = None;
         let mut tmp_cons = g.cons_bytes;
         let mut renders = g.ring_renders;
         let mut computes = g.ring_computes;
-        cmds.clear();
-        let decode_res: Result = (|| {
-            while let Some(is_nop) = ring::read_next_into(
-                ring_view, ring_mask, &mut tmp_cons, prod_bytes, pkt_buf, &render_limits, None,
-                &mut cmd_scratch,
-            )? {
-                if !is_nop {
-                    ring::number(&mut cmd_scratch, &mut renders, &mut computes);
-                    DecodedCmd::push_growing(&mut cmds, &cmd_scratch)?;
-                }
+        if scratch.decoded.matches(tmp_cons, prod_bytes) {
+            for cmd in scratch.decoded.cmds.iter_mut() {
+                ring::number(cmd, &mut renders, &mut computes);
             }
-            Ok(())
-        })();
-        if let Err(e) = decode_res {
-            g.cmds_scratch = cmds;
-            g.cmd_scratch = Some(cmd_scratch);
-            drop(g);
-            return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+            tmp_cons = prod_bytes;
+        } else {
+            // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
+            // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
+            let ring_view =
+                unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
+            let ring_mask = self.ring_bytes - 1;
+            let render_limits = ring::RenderLimits::of(self.spec);
+            let mut cmds = core::mem::take(&mut g.cmds_scratch);
+            cmds.clear();
+            let decode_res: Result = (|| {
+                while let Some(is_nop) = ring::read_next_into(
+                    ring_view, ring_mask, &mut tmp_cons, prod_bytes, pkt_buf, &render_limits, None,
+                    &mut scratch.cmd,
+                )? {
+                    if !is_nop {
+                        ring::number(&mut scratch.cmd, &mut renders, &mut computes);
+                        DecodedCmd::push_growing(&mut cmds, &scratch.cmd)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = decode_res {
+                cmds.clear();
+                g.cmds_scratch = cmds;
+                drop(g);
+                return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+            }
+            cmds_fallback = Some(cmds);
         }
+        let cmds: &[DecodedCmd] = match cmds_fallback.as_ref() {
+            Some(v) => v.as_slice(),
+            None => scratch.decoded.cmds.as_slice(),
+        };
 
         let mut defer_from: Option<(usize, Option<Fence>)> = None;
         let mut any_submitted = false;
@@ -11470,8 +11639,10 @@ impl Queue {
             if ((has_render && has_compute) || !ext_waits.is_empty()) && out.fence.is_none() {
                 out.fence = shim::OutFence::new();
                 if out.fence.is_none() {
-                    g.cmds_scratch = cmds;
-                    g.cmd_scratch = Some(cmd_scratch);
+                    if let Some(mut fb) = cmds_fallback {
+                        fb.clear();
+                        g.cmds_scratch = fb;
+                    }
                     drop(g);
                     return self.kick_failed(ENOMEM, false, outputs, out).map(|()| Next::Done);
                 }
@@ -11524,8 +11695,10 @@ impl Queue {
                 g.ring_computes = computes;
                 g.advance_cons(tmp_cons);
             }
-            g.cmds_scratch = cmds;
-            g.cmd_scratch = Some(cmd_scratch);
+            if let Some(mut fb) = cmds_fallback {
+                fb.clear();
+                g.cmds_scratch = fb;
+            }
             drop(g);
             return self.kick_failed(e, any_submitted, outputs, out).map(|()| Next::Done);
         }
@@ -11547,8 +11720,10 @@ impl Queue {
                 g.ring_computes = computes;
                 g.advance_cons(tmp_cons);
             }
-            g.cmds_scratch = cmds;
-            g.cmd_scratch = Some(cmd_scratch);
+            if let Some(mut fb) = cmds_fallback {
+                fb.clear();
+                g.cmds_scratch = fb;
+            }
             drop(g);
             return self.kept_outputs(defer_res, any_submitted, outputs, out);
         }
@@ -11558,8 +11733,10 @@ impl Queue {
         g.advance_cons(tmp_cons);
 
         let (mut active, n) = Self::tier3_collect_out_fences(&g, last_fence, &ext_fences);
-        g.cmds_scratch = cmds;
-        g.cmd_scratch = Some(cmd_scratch);
+        if let Some(mut fb) = cmds_fallback {
+            fb.clear();
+            g.cmds_scratch = fb;
+        }
         drop(g);
         let fence = match n {
             0 => shim::fence_stub(),
@@ -11587,16 +11764,57 @@ impl Queue {
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn decode_kick_batch(
+        &self,
+        head: Option<&Deferred>,
+        ring_prod: Option<u32>,
+        ring_view: ring::RingView,
+        ring_mask: u32,
+        prod_bytes: u32,
+        pkt_buf: &mut [u8],
+        render_limits: &ring::RenderLimits,
+        compute_resources: Option<&ring::PlanResources<'_>>,
+        scratch: &mut Option<&mut KickScratch>,
+        cmds_buf: &mut KVVec<DecodedCmd>,
+        tmp_cons: &mut u32,
+        renders: &mut u64,
+        computes: &mut u64,
+    ) -> Result<bool> {
+        let mut drained = true;
+        cmds_buf.clear();
+        if let Some(h) = head {
+            drained = h.copy_batch(cmds_buf)?;
+        }
+        if ring_prod.is_some() {
+            let s = scratch.as_deref_mut().ok_or(EINVAL)?;
+            while let Some(is_nop) = ring::read_next_into(
+                ring_view, ring_mask, tmp_cons, prod_bytes, pkt_buf, render_limits,
+                compute_resources, &mut s.cmd,
+            )? {
+                self.plan_fits(&s.cmd)?;
+                if !is_nop {
+                    ring::number(&mut s.cmd, renders, computes);
+                    DecodedCmd::push_into_capacity(cmds_buf, &s.cmd)?;
+                    if cmds_buf.len() == KICK_BATCH { drained = false; break; }
+                }
+            }
+        }
+        Ok(drained)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self, plan: &mut KeepPlan, ring_prod: Option<u32>, pkt_buf: &mut [u8],
-        kick_no_query_access: bool, fw_waits: &mut FwWaits, waits: KVec<Fence>, inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, outputs: &mut KickOutputs,
-        out: &mut OutFenceLease<'_>, resumed: bool,
+        mut scratch: Option<&mut KickScratch>, kick_no_query_access: bool, fw_waits: &mut FwWaits,
+        waits: KVec<Fence>, inputs: KVec<Fence>, prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
+        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
             return self.kick_tier3(
                 ring_prod,
                 pkt_buf,
+                scratch,
                 kick_no_query_access,
                 waits,
                 inputs,
@@ -11608,18 +11826,6 @@ impl Queue {
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
         let mut g = self.inner.lock();
-        if g.cmd_scratch.is_none() {
-            match DecodedCmd::new_boxed() {
-                Ok(b) => g.cmd_scratch = Some(b),
-                Err(e) => {
-                    drop(g);
-                    if ring_prod.is_some() {
-                        return self.kick_failed(e, resumed, outputs, out).map(|()| Next::Done);
-                    }
-                    return Err(e);
-                }
-            }
-        }
         let replay_from = if self.spec.is_m5_family() || self.spec.is_classic() {
             None
         } else {
@@ -11680,40 +11886,41 @@ impl Queue {
             let cons = g.cons_bytes;
             let saved_renders = g.ring_renders;
             let saved_computes = g.ring_computes;
-            let mut cmd_scratch = g.cmd_scratch.take().ok_or(ENOMEM)?;
+            let s = scratch.as_deref_mut().ok_or(EINVAL)?;
             let why = if !waits.is_empty() {
                 KeepReason::Waits
             } else if !inputs.is_empty() { KeepReason::Inputs } else { KeepReason::BehindEngine };
             let mut index = 0;
-            let kept = self.plan_ring(
+            let planned = if s.decoded.matches(cons, prod_bytes) {
+                self.plan_decoded(
+                    plan, &mut g, &mut s.decoded.cmds[..], prod_bytes, (why, &mut index),
+                )
+            } else {
+                self.plan_ring(
                     plan, &mut g, (cons, prod_bytes), (why, &mut index), ring_view, ring_mask,
-                    &render_limits, compute_resources.as_ref(), pkt_buf, &mut cmd_scratch,
-                ).and_then(|()| {
-                    self.keep_parts(
-                        &mut g, plan, waits, inputs, prepared_ts, fw_waits, kick_no_query_access,
-                        out,
-                    )
-                });
+                    &render_limits, compute_resources.as_ref(), pkt_buf, &mut s.cmd,
+                )
+            };
+            let kept = planned.and_then(|()| {
+                self.keep_parts(
+                    &mut g, plan, waits, inputs, prepared_ts, fw_waits, kick_no_query_access, out,
+                )
+            });
             if kept.is_err() {
                 g.ring_renders = saved_renders;
                 g.ring_computes = saved_computes;
                 g.advance_cons(cons);
             }
-            g.cmd_scratch = Some(cmd_scratch);
             drop(g);
             return self.kept_outputs(kept, resumed, outputs, out);
         }
-        let Some(mut cmd_scratch) = g.cmd_scratch.take() else {
-            if let Some(h) = head.take() {
-                Self::requeue_boxed(&mut g, h);
-            }
-            drop(g);
-            if ring_prod.is_some() {
-                return self.kick_failed(ENOMEM, resumed, outputs, out).map(|()| Next::Done);
-            }
-            return Err(ENOMEM);
+        let use_predecoded = ring_prod.is_some()
+            && scratch.as_deref().is_some_and(|s| s.decoded.matches(g.cons_bytes, prod_bytes));
+        let mut cmds_buf = if use_predecoded {
+            KVVec::new()
+        } else {
+            core::mem::take(&mut g.cmds_scratch)
         };
-        let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut unclaim_sibling = false;
         let mut stamp_nowait_oom = false;
         let mut render_wn: [SharedWn<'_>; RENDER_PAIRS_MAX] =
@@ -11733,27 +11940,25 @@ impl Queue {
         let kick_start_renders = g.ring_renders;
         let kick_start_computes = g.ring_computes;
         let res: Result = (|| loop {
-            cmds.clear();
             let mut tmp_cons = g.cons_bytes;
             let mut drained = true;
-            if let Some(h) = head.as_ref() {
-                drained = h.copy_batch(&mut cmds)?;
-            }
             let mut renders = g.ring_renders;
             let mut computes = g.ring_computes;
-            if ring_prod.is_some() {
-                while let Some(is_nop) = ring::read_next_into(
-                    ring_view, ring_mask, &mut tmp_cons, prod_bytes, pkt_buf, &render_limits,
-                    compute_resources.as_ref(), &mut cmd_scratch,
-                )? {
-                    self.plan_fits(&cmd_scratch)?;
-                    if !is_nop {
-                        ring::number(&mut cmd_scratch, &mut renders, &mut computes);
-                        DecodedCmd::push_into_capacity(&mut cmds, &cmd_scratch)?;
-                        if cmds.len() == KICK_BATCH { drained = false; break; }
-                    }
+            let cmds: &[DecodedCmd] = if use_predecoded {
+                let s = scratch.as_deref_mut().ok_or(EINVAL)?;
+                for cmd in s.decoded.cmds.iter_mut() {
+                    ring::number(cmd, &mut renders, &mut computes);
                 }
-            }
+                tmp_cons = prod_bytes;
+                s.decoded.cmds.as_slice()
+            } else {
+                drained = self.decode_kick_batch(
+                    head.as_deref(), ring_prod, ring_view, ring_mask, prod_bytes, pkt_buf,
+                    &render_limits, compute_resources.as_ref(), &mut scratch, &mut cmds_buf,
+                    &mut tmp_cons, &mut renders, &mut computes,
+                )?;
+                cmds_buf.as_slice()
+            };
             kick_long |= cmds.iter().any(|c| {
                 let traces = c.compute_ray.tables.enabled()
                     || c.render_ray.iter().any(|s| s.tables.enabled());
@@ -12529,12 +12734,24 @@ impl Queue {
                 if head.is_none() && !plan.is_empty()
                     && [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) => {
                 plan.held = [true; LANES];
-                let cons = g.cons_bytes;
-                self.plan_ring(
-                    plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
-                    ring_view, ring_mask, &render_limits, compute_resources.as_ref(), pkt_buf,
-                    &mut cmd_scratch,
-                )
+                match scratch.as_deref_mut() {
+                    Some(s) if use_predecoded => {
+                        if let Some(rem) = s.decoded.cmds.get_mut(kick_index..) {
+                            self.plan_decoded(
+                                plan, &mut g, rem, prod_bytes, (KeepReason::Room, &mut kick_index),
+                            )
+                        } else { Err(EINVAL) }
+                    }
+                    Some(s) => {
+                        let cons = g.cons_bytes;
+                        self.plan_ring(
+                            plan, &mut g, (cons, prod_bytes), (KeepReason::Room, &mut kick_index),
+                            ring_view, ring_mask, &render_limits, compute_resources.as_ref(),
+                            pkt_buf, &mut s.cmd,
+                        )
+                    }
+                    None => Err(EINVAL),
+                }
             }
             other => other,
         };
@@ -12570,9 +12787,10 @@ impl Queue {
             g.ring_computes = kick_start_computes;
             g.advance_cons(kick_start_cons);
         }
-        cmds.clear();
-        g.cmds_scratch = cmds;
-        g.cmd_scratch = Some(cmd_scratch);
+        if !use_predecoded {
+            cmds_buf.clear();
+            g.cmds_scratch = cmds_buf;
+        }
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
                 g.mesh_ticket = [None, None];
@@ -12712,6 +12930,42 @@ impl Queue {
         }
         render_compute_hold(cmd, g.computes_published, replay_from)
     }
+    fn plan_cmd(
+        &self, plan: &mut KeepPlan, g: &QueueInner, cmd: &mut DecodedCmd,
+        seq: (&mut u64, &mut u64), why: (KeepReason, &mut usize),
+    ) -> Result {
+        let (renders, computes) = seq;
+        let (reason, index) = why;
+        ring::number(cmd, renders, computes);
+        let lane = self.lane(cmd);
+        let o = LANES - 1 - lane;
+        let after = if plan.held.get(o).copied().unwrap_or(false)
+            && self.cross_hold(g, cmd, lane, None).is_some()
+        {
+            plan.after_other(lane, g.newest_seq(o))
+        } else { None };
+        let r = if after.is_some() { KeepReason::Barrier } else { reason };
+        plan.keep(lane, cmd, None, (r, *index), after)?;
+        *index += 1;
+        Ok(())
+    }
+    #[inline(never)]
+    fn plan_decoded(
+        &self, plan: &mut KeepPlan, g: &mut QueueInner, cmds: &mut [DecodedCmd], prod: u32,
+        why: (KeepReason, &mut usize),
+    ) -> Result {
+        let (reason, index) = why;
+        let mut renders = g.ring_renders;
+        let mut computes = g.ring_computes;
+        for cmd in cmds.iter_mut() {
+            self.plan_cmd(plan, g, cmd, (&mut renders, &mut computes), (reason, index))?;
+        }
+        plan.ensure_part((reason, *index))?;
+        g.ring_renders = renders;
+        g.ring_computes = computes;
+        g.advance_cons(prod);
+        Ok(())
+    }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn plan_ring(
@@ -12729,16 +12983,7 @@ impl Queue {
         )? {
             self.plan_fits(cmd)?;
             if is_nop { continue; }
-            ring::number(cmd, &mut renders, &mut computes);
-            let lane = self.lane(cmd);
-            let o = LANES - 1 - lane;
-            let after = if plan.held.get(o).copied().unwrap_or(false)
-                && self.cross_hold(g, cmd, lane, None).is_some() {
-                plan.after_other(lane, g.newest_seq(o))
-            } else { None };
-            let r = if after.is_some() { KeepReason::Barrier } else { reason };
-            plan.keep(lane, cmd, None, (r, *index), after)?;
-            *index += 1;
+            self.plan_cmd(plan, g, cmd, (&mut renders, &mut computes), (reason, index))?;
         }
         plan.ensure_part((reason, *index))?;
         g.ring_renders = renders;
@@ -12968,7 +13213,7 @@ impl Queue {
             let mut out = OutFenceLease::empty(self);
             let mut no_ts = KVec::new();
             match self.kick_core(
-                &mut KeepPlan::new([false; LANES]), None, &mut [], false, &mut FwWaits::new(),
+                &mut KeepPlan::new([false; LANES]), None, &mut [], None, false, &mut FwWaits::new(),
                 KVec::new(), KVec::new(), &mut no_ts, &mut outputs, &mut out, false,
             ) {
                 Ok(Next::Done) => continue,
@@ -13388,36 +13633,18 @@ impl Queue {
     #[inline(never)]
     fn prepare_kick_unlocked(
         &self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, prod_bytes: u32,
+        scratch: &mut KickScratch,
         pool_claim: &mut [Option<G17pCompPoolClaim<'_>>; 2],
         pkt_buf: &mut [u8], plan: &mut KeepPlan,
     ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
-        let (cons_start, ring_vmap_ptr, taken_cmd) = {
-            let mut g = self.inner.lock();
+        let (cons_start, ring_vmap_ptr) = {
+            let g = self.inner.lock();
             if g.destroyed || g.closed != Closed::Open
                 || self.vm.is_faulted() || prod_bytes.wrapping_sub(g.cons_bytes) > self.ring_bytes {
                 return Ok(KVec::new());
             }
-            (g.cons_bytes, g.ring_vmap_ptr, g.cmd_scratch.take())
+            (g.cons_bytes, g.ring_vmap_ptr)
         };
-        struct CmdScratchGuard<'a> {
-            inner: &'a Mutex<QueueInner>,
-            cmd: Option<KBox<DecodedCmd>>,
-        }
-        impl Drop for CmdScratchGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(cmd) = self.cmd.take() {
-                    self.inner.lock().cmd_scratch = Some(cmd);
-                }
-            }
-        }
-        let mut cmd_guard = CmdScratchGuard {
-            inner: &self.inner,
-            cmd: Some(match taken_cmd {
-                Some(b) => b,
-                None => DecodedCmd::new_boxed()?,
-            }),
-        };
-        let Some(cmd) = cmd_guard.cmd.as_mut() else { return Err(ENOMEM); };
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO and
         // `self.pending_kick` serializes all `KICK` ioctls (only `KICK` advances `cons_bytes`).
         let ring_view =
@@ -13436,10 +13663,13 @@ impl Queue {
         let is_m5 = self.spec.is_m5_family();
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
-        let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
+        let KickScratch { cmd, decoded, render_targets, prepared_ts, .. } = scratch;
+        let mut prepared_ts = core::mem::take(prepared_ts);
+        prepared_ts.clear();
+        decoded.begin(cons_start, prod_bytes);
         if self.spec.is_tier3() {
-            /* Tier 3 plans nothing ahead: resolve the timestamps of the commands as
-             * `kick_tier3` decodes them. */
+            /* Tier 3 plans nothing ahead: resolve timestamps and retain the decoded batch so
+             * `kick_tier3` does not re-read the ring for kicks up to `KICK_BATCH` commands. */
             while let Some(is_nop) = ring::read_next_into(
                 ring_view, ring_mask, &mut cons, prod_bytes, pkt_buf, &render_limits, None,
                 cmd,
@@ -13448,7 +13678,9 @@ impl Queue {
                 if let Some(writes) = self.resolve_timestamps(cmd, cmd.pkt_type == compute_pkt)? {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
+                decoded.push(cmd);
             }
+            decoded.finish(cons);
             return Ok(prepared_ts);
         }
         let mut cmd_count = 0usize;
@@ -13463,7 +13695,7 @@ impl Queue {
         let mut max_g18_comp: Option<hal400::ComputePoolHwm> = None;
         let mut max_g17p_comp = 0usize;
         let mut max_m5_rend: Option<PoolGeometry> = None;
-        let mut render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = KVec::new();
+        let mut render_targets = ScratchVec::new(render_targets, RENDER_TARGETS_SCRATCH_CAP);
         let mut need_g17p_mesh = false;
         let mut need_m5_mesh = false;
         let mut large_m5_render = false;
@@ -13481,6 +13713,7 @@ impl Queue {
         )? {
             self.plan_fits(cmd)?;
             if is_nop { continue; }
+            decoded.push(cmd);
             cmd_count += 1;
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
@@ -13553,6 +13786,7 @@ impl Queue {
                 }
             }
         }
+        decoded.finish(cons);
         /* Claim only the engines this submit uses: an engine it leaves alone may give back its
          * idle graph, pool or QID meanwhile (`park_idle_queue`). */
         if !computes { pool_claim[0] = None; }
@@ -16667,5 +16901,242 @@ mod sksm_base_mem_tests {
                 BulkReclaimDecision::Skip,
             );
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_kick_scratch)]
+mod kick_scratch_tests {
+    use super::*;
+
+    const RING_BYTES: usize = 4096;
+    const RING_MASK: u32 = (RING_BYTES - 1) as u32;
+    const COMPUTE_PKT_BYTES: u32 = (core::mem::size_of::<uapi::drm_aurora_pkt_hdr>()
+        + core::mem::size_of::<uapi::drm_aurora_pkt_compute>()) as u32;
+
+    fn write_ring(ring: &mut [u8], pos: &mut u32, pkt: &[u8]) {
+        for (i, &b) in pkt.iter().enumerate() {
+            ring[(*pos as usize + i) & (RING_BYTES - 1)] = b;
+        }
+        *pos = pos.wrapping_add(pkt.len() as u32);
+    }
+
+    fn push_nop(ring: &mut [u8], pos: &mut u32) {
+        let mut pkt = [0u8; 8];
+        put_u32(&mut pkt, 0, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP);
+        put_u32(&mut pkt, 4, 8);
+        write_ring(ring, pos, &pkt);
+    }
+
+    fn push_compute(ring: &mut [u8], pos: &mut u32, base: u64) {
+        let mut pkt = [0u8; 64];
+        assert_eq!(COMPUTE_PKT_BYTES as usize, pkt.len());
+        put_u32(&mut pkt, 0, uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE);
+        put_u32(&mut pkt, 4, COMPUTE_PKT_BYTES);
+        put_u64(&mut pkt, 8 + 16, base);
+        put_u64(&mut pkt, 8 + 24, base + 0x1000);
+        write_ring(ring, pos, &pkt);
+    }
+
+    #[test]
+    fn test_decoded_ring_single_pass_reuse_and_batch_cap() {
+        let mut ring = KVVec::new();
+        assert!(ring.resize(RING_BYTES, 0u8, GFP_KERNEL).is_ok());
+        let mut pkt_buf = KVec::new();
+        assert!(pkt_buf.resize(256, 0u8, GFP_KERNEL).is_ok());
+        let Ok(mut scratch_box) = KickScratch::new_boxed() else {
+            panic!("KickScratch::new_boxed failed");
+        };
+        let scratch = &mut *scratch_box;
+
+        // Kick 1: interspersed NOPs + 3 compute commands wrapping across u32::MAX.
+        let cons_start = u32::MAX.wrapping_sub(63);
+        let mut prod = cons_start;
+        push_nop(&mut ring, &mut prod);
+        push_compute(&mut ring, &mut prod, 0x10_0001_0000);
+        push_nop(&mut ring, &mut prod);
+        push_compute(&mut ring, &mut prod, 0x10_0002_0000);
+        push_compute(&mut ring, &mut prod, 0x10_0003_0000);
+        push_nop(&mut ring, &mut prod);
+
+        let view = ring::RingView::from_slice(&ring);
+        let mut cons = cons_start;
+        scratch.decoded.begin(cons_start, prod);
+        while let Ok(Some(is_nop)) = ring::read_next_into(
+            view, RING_MASK, &mut cons, prod, &mut pkt_buf, &ring::RenderLimits::KUNIT, None,
+            &mut scratch.cmd,
+        ) {
+            if !is_nop {
+                scratch.decoded.push(&scratch.cmd);
+            }
+        }
+        scratch.decoded.finish(cons);
+
+        assert!(scratch.decoded.matches(cons_start, prod));
+        assert!(!scratch.decoded.matches(cons_start.wrapping_add(8), prod));
+        assert!(!scratch.decoded.matches(cons_start, prod.wrapping_add(8)));
+        assert_eq!(scratch.decoded.cmds.len(), 3);
+        let cap_after_first = scratch.decoded.cmds.capacity();
+        assert!(cap_after_first >= 3 && cap_after_first <= KICK_BATCH);
+
+        // Single-pass decoded commands must match a fresh reference decode and numbering.
+        let (mut r_pre, mut c_pre) = (10u64, 20u64);
+        for cmd in scratch.decoded.cmds.iter_mut() {
+            ring::number(cmd, &mut r_pre, &mut c_pre);
+        }
+        let mut ref_cons = cons_start;
+        let (mut r_ref, mut c_ref) = (10u64, 20u64);
+        let mut idx = 0usize;
+        while let Ok(Some(is_nop)) = ring::read_next_into(
+            view, RING_MASK, &mut ref_cons, prod, &mut pkt_buf, &ring::RenderLimits::KUNIT, None,
+            &mut scratch.cmd,
+        ) {
+            if is_nop { continue; }
+            ring::number(&mut scratch.cmd, &mut r_ref, &mut c_ref);
+            let pre = &scratch.decoded.cmds[idx];
+            assert_eq!(pre.pkt_type, scratch.cmd.pkt_type);
+            assert_eq!(pre.end_cons, scratch.cmd.end_cons);
+            assert_eq!(pre.compute.cdm_ctrl_stream_base, scratch.cmd.compute.cdm_ctrl_stream_base);
+            assert_eq!(pre.rseq, scratch.cmd.rseq);
+            assert_eq!(pre.cseq, scratch.cmd.cseq);
+            idx += 1;
+        }
+        assert_eq!(idx, 3);
+        assert_eq!((r_pre, c_pre), (r_ref, c_ref));
+
+        // Kick 2: empty kick (prod == cons) and NOP-only kick reuse capacity without stale cmds.
+        scratch.clear_and_trim();
+        assert!(!scratch.decoded.matches(cons_start, prod));
+        assert!(scratch.decoded.cmds.is_empty());
+        assert_eq!(scratch.decoded.cmds.capacity(), cap_after_first);
+
+        let cons2 = prod;
+        scratch.decoded.begin(cons2, cons2);
+        scratch.decoded.finish(cons2);
+        assert!(scratch.decoded.matches(cons2, cons2));
+        assert!(scratch.decoded.cmds.is_empty());
+
+        let mut prod2 = cons2;
+        push_nop(&mut ring, &mut prod2);
+        let mut cons_nop = cons2;
+        scratch.decoded.begin(cons2, prod2);
+        while let Ok(Some(is_nop)) = ring::read_next_into(
+            view, RING_MASK, &mut cons_nop, prod2, &mut pkt_buf, &ring::RenderLimits::KUNIT, None,
+            &mut scratch.cmd,
+        ) {
+            if !is_nop {
+                scratch.decoded.push(&scratch.cmd);
+            }
+        }
+        scratch.decoded.finish(cons_nop);
+        assert!(scratch.decoded.matches(cons2, prod2));
+        assert!(scratch.decoded.cmds.is_empty());
+
+        // Oversized kick (> KICK_BATCH commands) invalidates cache and never exceeds KICK_BATCH.
+        let cons3 = prod2;
+        let mut prod3 = cons3;
+        for i in 0..=KICK_BATCH {
+            push_compute(&mut ring, &mut prod3, 0x20_0000_0000 + (i as u64) * 0x1000);
+        }
+        let mut cons_big = cons3;
+        scratch.decoded.begin(cons3, prod3);
+        let mut seen = 0usize;
+        while let Ok(Some(is_nop)) = ring::read_next_into(
+            view, RING_MASK, &mut cons_big, prod3, &mut pkt_buf, &ring::RenderLimits::KUNIT, None,
+            &mut scratch.cmd,
+        ) {
+            if !is_nop {
+                seen += 1;
+                scratch.decoded.push(&scratch.cmd);
+            }
+        }
+        scratch.decoded.finish(cons_big);
+        assert_eq!(seen, KICK_BATCH + 1);
+        assert!(!scratch.decoded.matches(cons3, prod3));
+        assert!(scratch.decoded.cmds.is_empty());
+        assert!(scratch.decoded.cmds.capacity() <= KICK_BATCH);
+
+        // Incomplete scan (early error before reaching prod) invalidates decoded cache.
+        scratch.decoded.begin(cons3, prod3);
+        scratch.decoded.push(&scratch.cmd);
+        scratch.decoded.finish(cons3.wrapping_add(COMPUTE_PKT_BYTES));
+        assert!(!scratch.decoded.matches(cons3, prod3));
+        assert!(scratch.decoded.cmds.is_empty());
+    }
+
+    #[test]
+    fn test_kick_scratch_reset_cleanup_and_capacity_bounds() {
+        let Ok(mut scratch) = KickScratch::new_boxed() else {
+            panic!("KickScratch::new_boxed failed");
+        };
+        let pkt = uapi::drm_aurora_pkt_render {
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 16,
+            ..Default::default()
+        };
+        let lay = SksmTargetLayout::new(&pkt, 1);
+
+        // Simulated error path: KickScratchReset clears all entries and retains bounded capacity.
+        {
+            let guard = KickScratchReset(&mut *scratch);
+            guard.0.decoded.begin(0, 64);
+            guard.0.decoded.push(&guard.0.cmd);
+            guard.0.decoded.finish(64);
+            assert!(guard.0.render_targets.push((lay, pkt), GFP_KERNEL).is_ok());
+            assert!(guard.0.in_fences.push(shim::fence_stub(), GFP_KERNEL).is_ok());
+            assert!(guard.0.in_fences.push(shim::fence_stub(), GFP_KERNEL).is_ok());
+        }
+        assert!(!scratch.decoded.complete);
+        assert!(scratch.decoded.cmds.is_empty());
+        assert!(scratch.render_targets.is_empty());
+        assert!(scratch.render_targets.capacity() > 0);
+        assert!(scratch.render_targets.capacity() <= RENDER_TARGETS_SCRATCH_CAP);
+        assert!(scratch.in_fences.is_empty());
+        assert!(scratch.in_fences.capacity() > 0);
+        assert!(scratch.in_fences.capacity() <= IN_FENCES_SCRATCH_CAP);
+
+        // ScratchVec clears on drop and retains capacity when <= cap, trims when > cap.
+        {
+            let mut rt = ScratchVec::new(&mut scratch.render_targets, RENDER_TARGETS_SCRATCH_CAP);
+            assert!(rt.push((lay, pkt), GFP_KERNEL).is_ok());
+            assert_eq!(rt.len(), 1);
+        }
+        assert!(scratch.render_targets.is_empty());
+        assert!(scratch.render_targets.capacity() > 0);
+
+        {
+            let mut rt = ScratchVec::new(&mut scratch.render_targets, RENDER_TARGETS_SCRATCH_CAP);
+            for _ in 0..=RENDER_TARGETS_SCRATCH_CAP {
+                assert!(rt.push((lay, pkt), GFP_KERNEL).is_ok());
+            }
+        }
+        assert!(scratch.render_targets.is_empty());
+        assert_eq!(scratch.render_targets.capacity(), 0);
+
+        // Over-cap in_fences and prepared_ts are trimmed to zero capacity on reset/recycle.
+        {
+            let guard = KickScratchReset(&mut *scratch);
+            for _ in 0..=IN_FENCES_SCRATCH_CAP {
+                assert!(guard.0.in_fences.push(shim::fence_stub(), GFP_KERNEL).is_ok());
+            }
+        }
+        assert!(scratch.in_fences.is_empty());
+        assert_eq!(scratch.in_fences.capacity(), 0);
+
+        let small_ts = KVec::with_capacity(4, GFP_KERNEL).unwrap_or_default();
+        scratch.recycle_prepared_ts(small_ts);
+        assert!(scratch.prepared_ts.is_empty());
+        assert!(scratch.prepared_ts.capacity() >= 4);
+        assert!(scratch.prepared_ts.capacity() <= PREPARED_TS_SCRATCH_CAP);
+
+        let huge_ts = KVec::with_capacity(PREPARED_TS_SCRATCH_CAP + 4, GFP_KERNEL)
+            .unwrap_or_default();
+        scratch.recycle_prepared_ts(huge_ts);
+        assert!(scratch.prepared_ts.is_empty());
+        assert_eq!(scratch.prepared_ts.capacity(), 0);
     }
 }
