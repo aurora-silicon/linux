@@ -12548,7 +12548,10 @@ impl Queue {
                                 if sr.registered != Some(self.policy.prio) {
                                     db.flush();
                                     render_power = Some(self.fw.hold_render_power()?);
-                                } else { self.fw.retry_render_power_release(); }
+                                } else if waits {
+                                    db.flush();
+                                    self.fw.retry_render_power_release();
+                                }
                             }
                         }
                     }
@@ -12638,6 +12641,7 @@ impl Queue {
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
                         let admitted = self.fw.admit_mesh(
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
+                            || db.flush(),
                         );
                         if let Some(slot) = g.mesh_ticket.get_mut(lane) {
                             *slot = ticket.map(|t| (cmd.end_cons, t));

@@ -5522,6 +5522,41 @@ mod tests {
             other.wait_committed(0).is_ok());
     }
     #[test]
+    fn test_mesh_admission_flushes_before_wait() {
+        use admission::{Admission, Job, Ticket};
+        use fw::{admit_or_wait as admit, MeshAdmission::{Admitted, Behind}};
+        let (slot, key) = (stamp_slot!(3), doorbell(true, 1));
+        let (fence, stamp) = ok!(slot.push(false));
+        let (theirs, mine) = (ok!(Job::new()), ok!(Job::new()));
+        let (mut ticket, mut st) = (Some(Ticket::new(theirs.clone())), Admission::new());
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        db.publish(key, true);
+        /* Nothing in the way, and a KICK that never waits: the ring stays deferred. */
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(1, &theirs, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)));
+        let r = admit(0, true, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(None))));
+        eqs!(mb.rh() => (0, 1));
+        /* The other VM commits only once the gate is free: a wait before the flush times out. */
+        let mut waits = 0;
+        let r = admit(0, false, || {
+            waits += 1;
+            db.flush();
+            if mb.holds.get() == 0 { if let Some(t) = ticket.take() { t.commit(&fence); } }
+        }, || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), !db.is_pending());
+        eqs!(waits => 1, mb.rh() => (1, 0), mb.rang(0) => Some((key, 1)));
+        /* A committed command has a fence to wait for: no flush either. */
+        db.publish(key, true);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), db.is_pending());
+        eqs!(slot.retire_hardirq(stamp, 1) => 1);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)), db.is_pending());
+        eqs!(mb.rh() => (1, 1));
+    }
+    #[test]
     fn test_classic_pass_slot_on_worker() {
         use vm::classic_slot_gate as gate;
         checks!(matches!(gate(Some(shim::fence_stub()), true), Some(Some(_))),
