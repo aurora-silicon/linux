@@ -2533,6 +2533,8 @@ void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
+void dcp_typec_dropped_work(struct work_struct *work);
+void dcp_placeholder_edid_work(struct work_struct *work);
 void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
