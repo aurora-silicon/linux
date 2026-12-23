@@ -396,6 +396,19 @@ static void ane_fw_snapshot_pmgr(struct ane_fw_backend *b)
 		s->sys, s->cpu, s->subblock);
 }
 
+/*
+ * Test only: log the three power words. PMGR is readable with ANE_SYS in either
+ * state, and ane_fw_snapshot_pmgr() reads the same words. Nothing is stored, so
+ * the driver decides as before. Also called under genpd's lock.
+ */
+static void ane_fw_test_words(struct ane_fw_backend *b, const char *when)
+{
+	dev_info(&b->pdev->dev, "H17 ANE test: %s: ANE_SYS %#x CPU %#x sub-block %#x\n", when,
+		 ane_rd32(b, b->pmgr + b->soc->pmgr_sys),
+		 ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
+		 ane_rd32(b, b->pmgr + b->soc->pmgr_subblock));
+}
+
 /* Step 2: PWGATE, with ANE_SYS on and before the child power step. */
 static void ane_fw_snapshot_gate(struct ane_fw_backend *b)
 {
@@ -1928,6 +1941,7 @@ static int ane_fw_genpd_event(struct notifier_block *nb, unsigned long action, v
 			/* hung_off_at is read after hung_off (ane_fw_hung_stay_off()). */
 			smp_store_release(&b->hung_off, true);
 		}
+		ane_fw_test_words(b, "off");
 	} else if (action == GENPD_NOTIFY_ON) {
 		b->sys_ons++;
 		b->sys_on_pmgr = ane_rd32(b, b->pmgr + b->soc->pmgr_sys);
@@ -2041,6 +2055,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		return NOTIFY_DONE;
 	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
+		ane_fw_test_words(b, "after sleep");
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);
 		WRITE_ONCE(b->session.wake_blocked, false);
@@ -2056,6 +2071,9 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		 * backoff is dropped: the sleep recovers the engine itself.
 		 */
 		cancel_delayed_work_sync(&b->recover);
+		/* Off for a while by now, unlike in the "off" line. */
+		if (READ_ONCE(b->parked))
+			ane_fw_test_words(b, "parked, before sleep");
 	}
 	if (event == PM_SUSPEND_PREPARE && retained) {
 		struct device *dev = &b->pdev->dev;
