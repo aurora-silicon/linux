@@ -1,0 +1,9 @@
+# The guest's user space: Alpine for arm64 with the tool built in it.
+FROM docker.io/library/alpine:3.23
+RUN apk add --no-cache build-base cryptsetup cryptsetup-dev json-c-dev lvm2-dev openssl-dev \
+	util-linux util-linux-dev linux-headers e2fsprogs device-mapper coreutils kmod pkgconf
+COPY . /src
+RUN make -C /src/tools/aurora-sep/luks CFLAGS="-O2 -Werror" aurora-sep-luks && \
+	install /src/tools/aurora-sep/luks/aurora-sep-luks /usr/local/bin/ && \
+	cc -O2 -Wall -Werror -I/src/tools/aurora-sep/luks/include -o /usr/local/bin/ioctl-test \
+		/src/tools/aurora-sep/luks/tests/guest/ioctl-test.c
