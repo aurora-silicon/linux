@@ -11478,6 +11478,34 @@ mod tests {
              fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
     }
 
+    /// The first release times out while a recovery starts: no second one may follow it.
+    #[test]
+    fn test_pool_owner_pass_stops_for_a_recovery() {
+        use core::cell::Cell;
+        let recovering = Cell::new(false);
+        let mut owners = kbuf!(25);
+        let mut releases = 0;
+        queue::for_each_pool_owner(&mut owners, || recovering.get(), |_, _| {
+            releases += 1;
+            recovering.set(true);
+            true
+        });
+        eqs!(releases => 1, owners.len() => 25);
+
+        /* Without one, every entry is visited once, also when entries go. */
+        recovering.set(false);
+        let mut owners = kbuf!(0);
+        for n in 0u8..5 { ok!(owners.push(n, GFP_KERNEL)); }
+        let mut seen = 0u32;
+        queue::for_each_pool_owner(&mut owners, || recovering.get(), |owners, i| {
+            let n = owners[i];
+            seen += 1u32 << (4 * n);
+            if n % 2 == 0 { let _ = owners.swap_remove(i); }
+            n % 2 != 0
+        });
+        eqs!(seen => 0x11111, owners.len() => 2);
+    }
+
     #[test]
     fn test_sleep_drain_waits_while_jobs_finish() {
         use crate::sleep::DrainWait;
