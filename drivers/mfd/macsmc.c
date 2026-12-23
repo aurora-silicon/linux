@@ -532,6 +532,25 @@ static int apple_smc_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
 	return 0;
 }
 
+static void apple_smc_end_sleep(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_end_sleep, smc);
+
+	pm_system_wakeup();
+}
+
+/*
+ * An event wakes the SoC by waiting in the outbox. This one has just been read, so nothing would
+ * end the sleep the SMC was told of: refuse it, while that is possible. After a firmware wake
+ * there is none left to refuse, and a wakeup would make a dark wake a full one.
+ */
+static void apple_smc_event_taken(struct apple_smc *smc)
+{
+	if (READ_ONCE(smc->sleep_told) && !pm_resume_via_firmware())
+		apple_smc_end_sleep(smc);
+}
+
 static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct apple_smc *smc = cookie;
@@ -555,6 +574,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		}
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
+		apple_smc_event_taken(smc);
 		/* Handle these in the RTKit worker thread */
 		return false;
 	} else {
@@ -952,7 +972,8 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
  * SMC.OutboxNotEmpty wakes the SoC while anything waits in the outbox. An event that arrives
  * during the sleep's entry (the lid, a key) is left there, so the sleep returns at once.
  * One the saved lane had to read, for a reply behind it, is made up for: the answer to AP IDLE is
- * left there in its place.
+ * left there in its place. In the ordinary lane, where the mailbox's interrupt reads it, it
+ * refuses the sleep instead.
  *
  * The debug link's cut, on a debug cable only, makes the SMC see a cable pulled and plugged
  * back. With the cut after slpw, the SMC woke the AP right after the commit, for USB-C_plug
@@ -1150,6 +1171,20 @@ static void apple_smc_sleep_warn(struct apple_smc *smc)
 	smc->sleep_warned = true;
 }
 
+/* The last look at the outbox, with interrupts off: apple_smc_event_taken() does the rest. */
+static void apple_smc_look(void *data)
+{
+	struct apple_smc *smc = data;
+
+	apple_rtkit_poll(smc->rtk);
+}
+
+static void apple_smc_set_sleep_told(struct apple_smc *smc, bool told)
+{
+	WRITE_ONCE(smc->sleep_told, told);
+	apple_sleep_set_smc_look(told ? apple_smc_look : NULL, smc);
+}
+
 static int apple_smc_notice_idle(struct apple_smc *smc)
 {
 	int ret;
@@ -1247,12 +1282,15 @@ static int apple_smc_sleep_commit(struct apple_smc *smc)
 		}
 		smc->sleep_pmvc_written = true;
 	}
+	apple_smc_set_sleep_told(smc, true);
 	apple_smc_write_mbse(smc, SMC_KEY(slpa));
 	/* Device interrupts are off here. */
 	mdelay(SMC_SLEEP_ARM_MS);
 
 	ret = apple_smc_notice_idle(smc);
-	if (!ret)
+	if (ret)
+		apple_smc_set_sleep_told(smc, false);
+	else
 		mdelay(SMC_SLEEP_IDLE_MS);
 
 	return ret;
@@ -1283,6 +1321,7 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 	u32 event = 0;
 	int ret, error = 0;
 
+	apple_smc_set_sleep_told(smc, false);
 	if (!smc->saved_wake) {
 		ret = apple_smc_ap_power(smc, true);
 		if (ret)

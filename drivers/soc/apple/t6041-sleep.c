@@ -1615,7 +1615,7 @@ static int t6041_prepare_commit(struct t6041_sleep *s)
 	if (ret)
 		goto unhold;
 	/* A wake request may have arrived while polling the memory domains. */
-	if (pm_wakeup_pending()) {
+	if (apple_sleep_wakeup_pending()) {
 		ret = -EBUSY;
 		goto unhold;
 	}
