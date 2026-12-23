@@ -236,22 +236,35 @@
 };
 
 /*
- * External USB-C display wiring for dcpext1 over the common ATC0/ATC1 ports
- * (crossbar UFP endpoint 2, selector 4), matching sibling T8132 boards.
- * dcpext1 stays disabled pending per-board bring-up.
+ * External displays: the J623 and J624 ADTs describe both external pipes, the
+ * crossbar and ATC0/ATC1's PHYs as the J713's.
  */
-&dcpext1 {
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1";
-	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
-		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
-		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>;
-	mux-control-names = "typec0", "typec1",
-			    "typec0-dpin0", "typec0-dpin1",
-			    "typec1-dpin0", "typec1-dpin1";
-	apple,typec-mux-indices = <4 4>;
-	apple,typec-dptx-phys = <0 1>;
+#include "t8132-dcpext-mem.dtsi"
+#include "t8132-typec-displays.dtsi"
+#include "t8132-dispext-pmp.dtsi"
+
+&ps_dispext0_sys {
+	status = "okay";
+};
+
+&ps_dispext0_fe {
+	status = "okay";
+};
+
+&ps_dispext0_cpu {
+	status = "okay";
+};
+
+&ps_dispext1_sys {
+	status = "okay";
+};
+
+&ps_dispext1_fe {
+	status = "okay";
+};
+
+&ps_dispext1_cpu {
+	status = "okay";
 };
 
 /* The SMC PMU's event names (J623 and J624 ADTs, smc-pmu event_name-bitN) */
