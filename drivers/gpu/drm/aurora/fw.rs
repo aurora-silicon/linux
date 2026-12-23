@@ -6005,6 +6005,14 @@ impl Firmware {
     }
 
     #[inline(always)]
+    pub(crate) fn is_sleep_paused_or_parked(&self) -> bool {
+        crate::queue::sksm_idle_shrink_deferred(
+            self.sleep_paused.load(Ordering::Acquire),
+            self.sksm_parked.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline(always)]
     fn unpause_sleep(&self) {
         self.s2idle_paused.store(false, Ordering::Release);
         self.sleep_paused.store(false, Ordering::Release);
@@ -8776,6 +8784,7 @@ impl Firmware {
         &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<(u32, u64, RtkGuard<'_>)> {
         if !self.is_healthy() { return Err(EIO); }
+        if self.sksm_parked.load(Ordering::Acquire) { return Err(EAGAIN); }
         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let (ctrl_st, ring) = {
             let store = self.init_store.lock();
@@ -8785,6 +8794,7 @@ impl Firmware {
         if ctrl_st.is_null() || ring.is_null() { return Err(ENODEV); }
         let (next, posted) = {
             let mut tx = self.sksm_tx.lock();
+            if self.sksm_parked.load(Ordering::Acquire) { return Err(EAGAIN); }
             let prod = tx.devctl_prod & 0xff;
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
