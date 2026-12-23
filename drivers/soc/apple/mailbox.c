@@ -16,6 +16,7 @@
  * other direction.
  */
 
+#include <linux/apple_gl2_dma.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -596,13 +597,27 @@ static bool apple_mbox_rx_empty(struct apple_mbox *mbox, u32 status)
  * word holds the RX occupancy and the free TX slots, not full/empty flags.
  * Keep the two words of a message together.
  */
-static void apple_mbox_write_msg(struct apple_mbox *mbox,
-				 struct apple_mbox_msg msg)
+static int apple_mbox_asc_v4_send(struct apple_mbox *mbox,
+				  const struct apple_mbox_msg *msg)
 {
-	u64 high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1);
+	u64 high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg->msg1);
 
+	if (mbox->gl2_sep_mediated)
+		return apple_gl2_sep_mbox_send(
+			mbox->regs + APPLE_ASC_MBOX_A2I_SEND0,
+			msg->msg0, high);
+
+	writeq_relaxed(msg->msg0, mbox->regs + mbox->hw->a2i_send0);
+	writeq_relaxed(high, mbox->regs + mbox->hw->a2i_send1);
+	return 0;
+}
+
+static int apple_mbox_write_msg(struct apple_mbox *mbox,
+				struct apple_mbox_msg msg)
+{
 #ifdef CONFIG_ARM64
 	if (mbox->hw->counted_fifo) {
+		u64 high = FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1);
 		u64 low = (__force u64)cpu_to_le64(msg.msg0);
 
 		high = (__force u64)cpu_to_le64(high);
@@ -611,12 +626,10 @@ static void apple_mbox_write_msg(struct apple_mbox *mbox,
 			     : : "r" (low), "r" (high),
 				 "r" (mbox->regs + mbox->hw->a2i_send0)
 			     : "memory");
-	} else
-#endif
-	{
-		writeq_relaxed(msg.msg0, mbox->regs + mbox->hw->a2i_send0);
-		writeq_relaxed(high, mbox->regs + mbox->hw->a2i_send1);
+		return 0;
 	}
+#endif
+	return apple_mbox_asc_v4_send(mbox, &msg);
 }
 
 static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *mbox)
@@ -698,7 +711,7 @@ int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg)
 		 readl_relaxed(mbox->regs + mbox->hw->a2i_control)))
 		ret = -EAGAIN;
 	else
-		apple_mbox_write_msg(mbox, msg);
+		ret = apple_mbox_write_msg(mbox, msg);
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 	return ret;
 }
@@ -841,11 +854,11 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
 	}
 
-	apple_mbox_write_msg(mbox, msg);
+	ret = apple_mbox_write_msg(mbox, msg);
 
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL(apple_mbox_send);
 
@@ -1298,6 +1311,9 @@ static void apple_mbox_enable_hw(struct apple_mbox *mbox)
 {
 	u32 control;
 
+	if (mbox->gl2_sep_mediated)
+		return;
+
 	if (mbox->hw->ap_initializes_mailboxes) {
 		/* The primary T8140 outbox requires its enable bit before use. */
 		control = readl(mbox->regs + mbox->hw->i2a_control);
@@ -1397,7 +1413,7 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	unsigned long flags;
 	u32 val;
 
-	if (mbox->hw->counted_fifo)
+	if (mbox->hw->counted_fifo || mbox->gl2_sep_mediated)
 		return;
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
@@ -1436,6 +1452,8 @@ int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
 
 	if (!bit)
 		return -EOPNOTSUPP;
+	if (mbox->gl2_sep_mediated)
+		return 0;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
 	val = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
@@ -1830,10 +1848,15 @@ static int apple_mbox_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL,
 					     "mailbox register window is too small\n");
 
+		mbox->gl2_sep_mediated =
+			apple_gl2_dma_is_sep_mbox(res->start, resource_size(res));
 		mbox->regs = devm_platform_ioremap_resource(pdev, 0);
 		if (IS_ERR(mbox->regs))
 			return PTR_ERR(mbox->regs);
 		mbox->regs = (u8 __iomem *)mbox->regs + mbox->hw->reg_offset;
+		if (mbox->gl2_sep_mediated)
+			dev_info(dev, "GL2 SEP mailbox TX mediation active for %pR\n",
+				 res);
 	}
 
 	if (mbox->hw->polled) {
