@@ -6410,6 +6410,284 @@ mod tests {
             eqs!(s.vm_compute_pipes => expected);
         }
     }
+
+    /// The queues of a VM share a compute pipe exactly where the firmware runs one per VM.
+    #[test]
+    fn test_classic_shares_vm_compute_pipe() {
+        for s in chip::CHIPS.iter() {
+            let one = s.is_classic() && s.is_classic_g15() && s.is_multicluster_host_block();
+            eqs!(s.shares_vm_compute_pipe() => one);
+        }
+        for (id, shared) in [
+            (0x6030, true), (0x6031, true), (0x6032, true), (0x6034, true),
+            (0x8122, false), (0x8132, false), (0x6040, false), (0x8140, false), (0x6050, false),
+        ] {
+            eqs!(ok!(chip::lookup_by_id(id)).shares_vm_compute_pipe() => shared);
+        }
+    }
+
+    /// One pipe from a VM's first queue to its last, with the quota claim of the queue whose QID
+    /// names it, in every order the queues can go.
+    #[test]
+    fn test_classic_compute_share() {
+        let opens = core::cell::Cell::new(0u32);
+        let open = |pipe: u32| { opens.set(opens.get() + 1); Ok(pipe) };
+        let (mut vm, mut other) = (vm::ComputeShare::new(), vm::ComputeShare::<u32, u32>::new());
+        /* A failed open leaves nothing behind for the next queue. */
+        checks!(vm.attach(|| Err::<u32, Error>(ENOMEM)).is_err());
+        eqs!(ok!(vm.attach(|| open(5))) => 5, ok!(vm.attach(|| open(6))) => 5,
+             ok!(vm.attach(|| open(7))) => 5, opens.get() => 1);
+        /* Another VM opens its own. */
+        eqs!(ok!(other.attach(|| open(8))) => 8, opens.get() => 2);
+
+        /* The queue that opened it goes first: QID and claim stay with the pipe. */
+        let (mut a, mut b, mut c) = (Some(50u32), Some(60u32), Some(70u32));
+        eqs!(vm.detach(true, &mut a) => None, a => None);
+        eqs!(ok!(vm.attach(|| open(9))) => 5, opens.get() => 2);
+        eqs!(vm.detach(false, &mut b) => None, b => Some(60));
+        eqs!(vm.detach(false, &mut b) => None, b => Some(60));
+        /* The last one closes the pipe, gets its claim, and keeps its own. */
+        eqs!(vm.detach(false, &mut c) => Some(Some(50)), c => Some(70));
+        eqs!(ok!(other.attach(|| open(9))) => 8, opens.get() => 2);
+
+        /* The next queue opens a new pipe; the one that opened it goes last. */
+        let (mut d, mut e) = (Some(80u32), Some(90u32));
+        eqs!(ok!(vm.attach(|| open(10))) => 10, ok!(vm.attach(|| open(11))) => 10,
+             opens.get() => 3);
+        eqs!(vm.detach(false, &mut e) => None, e => Some(90));
+        eqs!(vm.detach(true, &mut d) => Some(Some(80)), d => None);
+    }
+
+    /// Two queues of a VM on one pipe never wait on the host for each other, and complete in
+    /// ring order; on two pipes the firmware limit still holds one of them back.
+    #[test]
+    fn test_classic_shared_compute_ring() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
+        let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
+        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
+        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
+        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        checks!(pipe != second_pipe);
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+
+        /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
+        let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ok!(tr.note_compute_for_test(vm, a1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        ok!(tr.note_compute_for_test(vm, b1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        let (a2, sa2) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, a2.clone(), false));
+
+        /* A pipe of its own would wait for them, except where the VM may run two. */
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        /* Another VM is not held back. */
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+
+        /* The stamps rise over both queues, and the fences signal in that order. */
+        checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
+        let seq = |f: &Fence| shim::fence_context_seqno(f.raw()).1;
+        checks!(seq(&a1) < seq(&b1), seq(&b1) < seq(&a2));
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        checks!(sig(&a1), !sig(&b1), !sig(&a2));
+        eqs!(ring.retire_hardirq(sa2, 1) => 2);
+        checks!(sig(&b1), sig(&a2));
+
+        /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
+        let (plain, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, plain.clone(), false));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        eqs!(wait.raw() => plain.raw());
+        ring.abort_all(ECANCELED);
+        let (traced, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, traced.clone(), true));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        eqs!(wait.raw() => traced.raw());
+        ring.abort_all(ECANCELED);
+    }
+
+    /// A queue on a shared pipe reports only its own compute as pending: a fence of the other
+    /// queue in its output would make its waiters wait for unrelated work.
+    #[test]
+    fn test_classic_own_compute() {
+        use kernel::dma_fence::RawDmaFence;
+        let ring = stamp_slot!(1);
+        let (mut a, mut b) = (queue::OwnCompute::default(), queue::OwnCompute::default());
+        checks!(a.pending(&ring).is_none(), a.timestamps_writer(&ring).is_none());
+        let (a1, sa1) = ok!(ring.push(true));
+        a.publish(sa1, true);
+        /* B has published nothing yet. */
+        checks!(b.pending(&ring).is_none(), b.timestamps_writer(&ring).is_none());
+        let (a2, sa2) = ok!(ring.push(true));
+        a.publish(sa2, false);
+        let (b1, sb1) = ok!(ring.push(true));
+        b.publish(sb1, false);
+        eqs!(a.pending(&ring).map(|f| f.raw()) => Some(a2.raw()),
+             b.pending(&ring).map(|f| f.raw()) => Some(b1.raw()),
+             a.timestamps_writer(&ring).map(|f| f.raw()) => Some(a1.raw()),
+             a.target() => (sa2 as u32) * 0x100, b.target() => (sb1 as u32) * 0x100);
+        checks!(b.timestamps_writer(&ring).is_none());
+
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        checks!(a.timestamps_writer(&ring).is_none(), a.pending(&ring).is_some());
+        /* A is done, while the ring is not. */
+        eqs!(ring.retire_hardirq(sa2, 1) => 1, ring.in_flight() => 1);
+        checks!(a.pending(&ring).is_none(), b.pending(&ring).is_some());
+
+        /* A reset ends the work of both; the ring then serves them again. */
+        let (a3, sa3) = ok!(ring.push(true));
+        a.publish(sa3, false);
+        ring.abort_all(EIO);
+        checks!(a.pending(&ring).is_none(), b.pending(&ring).is_none());
+        eqs!(shim::fence_error(a3.raw()) => EIO.to_errno(),
+             shim::fence_error(b1.raw()) => EIO.to_errno());
+        let (b2, sb2) = ok!(ring.push(true));
+        b.publish(sb2, false);
+        eqs!(b.pending(&ring).map(|f| f.raw()) => Some(b2.raw()),
+             ring.retire_hardirq(sb2, 1) => 1, shim::fence_error(b2.raw()) => 0);
+    }
+
+    /// Waits for one ring merge to the latest, which must not lose the timestamps that the host
+    /// has yet to write for a command of another queue before it.
+    #[test]
+    fn test_classic_shared_ring_host_ts() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        const VM: u32 = 9;
+        let ring = stamp_slot!(1);
+        let submit = |own: &mut queue::OwnCompute, ts: bool| {
+            let mut prep = Value::value(ring.prepare(true))?;
+            let writes = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else { None };
+            let (f, stamp) = Value::value(ring.push_full(&mut prep, writes, fence::FwTimes::None))?;
+            own.publish(stamp, ts);
+            fence::export_source(&f, own.source(&ring, 15, VM, 4));
+            Some((f, stamp))
+        };
+        /* Whether a new command takes a wait for `f` in firmware, and with timestamps pending. */
+        let takes = |f: &Fence, no_query_access: bool| {
+            let mut w = queue::FwWaits::new();
+            (w.adopt(f, VM, no_query_access), w.has_host_ts())
+        };
+
+        let (mut a, mut b) = (queue::OwnCompute::default(), queue::OwnCompute::default());
+        let ((a1, sa1), (b1, _)) = (ok!(submit(&mut a, true)), ok!(submit(&mut b, false)));
+        checks!(b.timestamps_writer(&ring).is_none(), ring.host_timestamps_pending());
+        let src = ok!(sksm_fw_src(&b1));
+        eqs!((src.qid, src.ts, src.vm, src.gen) => (15, u64::from(b.target()), VM, 4));
+
+        /* C waits for B1, which came after A1 on the ring; for both in one fence; and for a
+         * timeline of both. If it reads queries, it must wait for the host each time. */
+        let both = ok!(shim::OutFence::new()).arm(&[a1.raw(), b1.raw()], None);
+        let tl = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        tl.add_point(ok!(FenceChain::new()), &a1, 1);
+        tl.add_point(ok!(FenceChain::new()), &b1, 2);
+        let line = ok!(tl.fence_get());
+        for f in [&b1, &both, &line] {
+            eqs!(takes(f, false) => (false, false), takes(f, true) => (true, true));
+        }
+
+        /* With them written, the ring's commands are waited for in firmware again. */
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        let (b2, _) = ok!(submit(&mut b, false));
+        eqs!(takes(&b2, false) => (true, false));
+        ring.abort_all(ECANCELED);
+    }
+
+    /// A failed command cancels one that waits for it from another queue on the same ring, and
+    /// no other command there or on another VM's ring.
+    #[test]
+    fn test_classic_shared_ring_failure() {
+        use kernel::dma_fence::RawDmaFence;
+        let (ring, other) = (stamp_slot!(1), stamp_slot!(2));
+        let ((a, sa), (o, so)) = (ok!(ring.push(true)), ok!(other.push(true)));
+        let ((b, sb), (c, sc)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ring.set_producer(sb, &a);
+        checks!(ring.fail_entry(sa, EIO));
+        eqs!(ring.retire_hardirq(sc, 1) => 2, other.retire_hardirq(so, 1) => 1);
+        eqs!(shim::fence_error(a.raw()) => EIO.to_errno(),
+             shim::fence_error(b.raw()) => ECANCELED.to_errno(),
+             shim::fence_error(c.raw()) => 0, shim::fence_error(o.raw()) => 0);
+    }
+
+    /// The queues on a pipe keep separate duration histories and deadlines.
+    #[test]
+    fn test_classic_compute_owner() {
+        use kernel::time::{delay::fsleep, Delta};
+        let ring = stamp_slot!(1);
+        let (a, b) = (ok!(fence::ComputeOwner::new(500)), ok!(fence::ComputeOwner::new(9_000)));
+        eqs!(ring.head_timeout_ms() => None);
+        let ((_, sa), (_, sb)) = (ok!(ring.push_compute(&a)), ok!(ring.push_compute(&b)));
+        eqs!(ring.head_timeout_ms() => Some(500), a.ewma_us() => 0);
+        fsleep(Delta::from_millis(2));
+        eqs!(ring.retire_hardirq(sa, 1) => 1);
+        checks!(a.ewma_us() != 0);
+        /* The deadline is now that of B, whose history A's command did not touch. */
+        eqs!(b.ewma_us() => 0, ring.head_timeout_ms() => Some(9_000));
+        let before = a.ewma_us();
+        fsleep(Delta::from_millis(2));
+        eqs!(ring.retire_hardirq(sb, 1) => 1, ring.head_timeout_ms() => None,
+             a.ewma_us() => before);
+        checks!(b.ewma_us() != 0);
+        /* A slot that is not shared names no owner, and keeps its registered deadline. */
+        let _ = ok!(ring.push(true));
+        eqs!(ring.head_timeout_ms() => None);
+        ring.abort_all(ECANCELED);
+    }
+
+    /// On a shared pipe the fence context does not tell whose work a queue waits for.
+    #[test]
+    fn test_classic_published_by() {
+        let ring = stamp_slot!(1);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let ((fa, _), (fb, _)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        for (queue, f) in [(1u32, &fa), (2, &fb)] {
+            ok!(tr.note_comp_timing_for_test(fw::ClassicCompTiming {
+                vm_id: 1,
+                queue,
+                fence: f.clone(),
+                slot: ring.clone(),
+                owner: owner.clone(),
+                published_ns: fence::now_ns(),
+            }));
+        }
+        checks!(tr.published_by(1, &fa), !tr.published_by(1, &fb),
+                tr.published_by(2, &fb), !tr.published_by(2, &fa), !tr.published_by(3, &fa));
+        ring.abort_all(ECANCELED);
+    }
+
+    /// Two queues batch records for one pipe. The later submission's head covers the earlier
+    /// one, whose own record must not move the head back once it is flushed.
+    #[test]
+    fn test_classic_shared_compute_tx() {
+        let rec = |head: u16, seq: u64, new_queue: bool| queue::ClassicComputeSubmit {
+            qinfo_va: 0x3000, head, event_id: 15, new_queue, entries: 1, pipe_id: 0, seq,
+        };
+        let mb = FakeMailbox::new();
+        let (mut a, mut b) = (queue::DoorbellBatch::new(&mb), queue::DoorbellBatch::new(&mb));
+        a.publish_classic_compute(rec(1, 1, true), 2, false, false);
+        /* A holds its next two back; B publishes after them, and rings at once. */
+        a.publish_classic_compute(rec(2, 2, false), 2, true, true);
+        a.publish_classic_compute(rec(3, 3, false), 2, true, true);
+        eqs!(mb.tx_len.get() => 1);
+        b.publish_classic_compute(rec(4, 4, false), 2, false, false);
+        eqs!(mb.tx_len.get() => 2, mb.tx_rec(1) => Some((2, 0x3000, 4, 15, false)));
+        a.flush();
+        eqs!(mb.tx_len.get() => 2, mb.holds.get() => 0);
+        /* A's next submission goes out as before. */
+        a.publish_classic_compute(rec(5, 5, false), 2, false, false);
+        eqs!(mb.tx_len.get() => 3, mb.tx_rec(2) => Some((2, 0x3000, 5, 15, false)));
+
+        let mut marks = fw::ClassicComputeTxMarks::new();
+        checks!(marks.admit(0, 1, true), marks.admit(0, 3, false), !marks.admit(0, 2, false),
+                !marks.admit(0, 3, false), marks.admit(0, 4, false),
+                /* Each pipe has its own order, and a new queue starts one again. */
+                marks.admit(1, 1, false), marks.admit(0, 2, true), marks.admit(0, 3, false));
+    }
     #[test]
     fn test_leaf_error_during_signal_check() {
         use core::sync::atomic::{AtomicU32, Ordering};
@@ -6945,9 +7223,12 @@ mod tests {
 
         /* Firmware times: a 60 ms compute. */
         let slot = stamp_slot!(10);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut prep = ok!(slot.prepare(true));
+        prep.owner = Some(owner.clone());
         let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
-        let (_f2, s2) = ok!(c4_slot_push(&slot, true, times));
-        eqs!(slot.retire_hardirq(s2, 1) => 1, slot.compute_ewma_us() => 60_000);
+        let (_f2, s2) = ok!(slot.push_full(&mut prep, None, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, owner.ewma_us() => 60_000);
     }
     #[test]
     fn test_stamp_rollback_before_publish() {
@@ -8548,6 +8829,7 @@ mod tests {
         tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
         tx_len: core::cell::Cell<usize>,
         render_marks: core::cell::RefCell<fw::ClassicRenderTxMarks>,
+        compute_marks: core::cell::RefCell<fw::ClassicComputeTxMarks>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
@@ -8596,16 +8878,19 @@ mod tests {
         }
         fn enqueue_classic(
             &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
-            render_order: Option<(u32, u64)>,
+            order: Option<(u32, u64)>,
         ) -> Result<u32> {
             if self.fail.get() { return Err(EIO); }
             let ch = *room;
-            if let Some((pair_id, seq)) = render_order {
-                if !self.render_marks.borrow_mut().admit(
-                    ch as usize, pair_id as usize, qinfo_va, seq, new_queue,
-                ) {
-                    return Ok(ch);
-                }
+            if let Some((unit, seq)) = order {
+                let newest = if ch == 2 {
+                    self.compute_marks.borrow_mut().admit(unit as usize, seq, new_queue)
+                } else {
+                    self.render_marks.borrow_mut().admit(
+                        ch as usize, unit as usize, qinfo_va, seq, new_queue,
+                    )
+                };
+                if !newest { return Ok(ch); }
             }
             let n = self.tx_len.get();
             let mut recs = self.tx_recs.get();
@@ -9227,6 +9512,7 @@ mod tests {
         let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
         let mk = |head: u16, new_q: bool, entries: u32| ClassicComputeSubmit {
             qinfo_va: 0x3000, head, event_id: 0x42, new_queue: new_q, entries,
+            pipe_id: 0, seq: 1,
         };
 
         let mb = FakeMailbox::new();
@@ -15938,7 +16224,14 @@ mod tests {
         let (f_comp, _) = ok!(slot_c.push(true));
         let old_pub = fence::now_ns().saturating_sub(CLASSIC_LONG_COMPUTE_INFLIGHT_NS + 5_000_000);
         ok!(tr.note_compute_for_test(10, f_comp.clone(), false));
-        ok!(tr.note_comp_timing_for_test(10, f_comp.clone(), slot_c.clone(), old_pub));
+        ok!(tr.note_comp_timing_for_test(fw::ClassicCompTiming {
+            vm_id: 10,
+            queue: 1,
+            fence: f_comp.clone(),
+            slot: slot_c.clone(),
+            owner: ok!(fence::ComputeOwner::new(2_000)),
+            published_ns: old_pub,
+        }));
         let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
         let gate_r = ok!(tr.register_waiter(
             rend_turn,

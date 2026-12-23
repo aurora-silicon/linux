@@ -185,6 +185,10 @@ jobs:
     needs: plan
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      saved: ${{ steps.save.outcome == 'success' }}
+    permissions:
+      actions: read
+      contents: read
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     # Test builds are cross-compiled on x86 while AURORA_TEST_KERNELS_X64 is on.
     # Their headers package holds x86 programs, so it can't build modules on a Mac.
@@ -285,7 +289,9 @@ jobs:
             bindgen-cli --version "$BINDGEN_VERSION"
 
       # Restore only compiler objects. Each build still creates its own output
-      # tree and module signing key. Only successful main pushes seed later runs.
+      # tree and module signing key. Only successful main pushes seed later runs,
+      # at most one a day: this cache takes half of the 10 GB GitHub keeps for the
+      # repository, and one per merge evicted every other cache within the hour.
       - name: Restore kernel compiler objects
         id: objects
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -335,12 +341,46 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save kernel compiler objects from main
+      - name: Is a new cache due?
+        id: due
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+        run: |
+          set -euo pipefail
+          newest=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$PREFIX" -f ref=refs/heads/main \
+            -f sort=created_at -f direction=desc -f per_page=1 --jq '.actions_caches[0].created_at // empty')
+          echo "newest: ${newest:-none}"
+          if [[ -z $newest ]] || (( $(date +%s) - $(date -d "$newest" +%s) > 86400 )); then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save kernel compiler objects from main
+        id: save
+        if: steps.due.outputs.due == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
           key: ${{ steps.objects.outputs.cache-primary-key }}
+
+  # The day before's cache is of no more use, and two of them would push the others out.
+  trim-cache:
+    needs: build
+    if: ${{ !cancelled() && needs.build.outputs.saved == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key=kernel-v2- -f ref=refs/heads/main \
+            -f sort=created_at -f direction=desc -f per_page=100 --jq '.actions_caches[1:][].id' |
+            while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done
 
   smoke-shard:
     needs: [plan, build]
