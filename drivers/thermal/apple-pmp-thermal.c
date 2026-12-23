@@ -459,7 +459,7 @@ static DEFINE_PER_CPU(struct apple_pmp_cpu_sample, apple_pmp_cpu_samples);
 /*
  * Integrate per-CPU idle accounting over at least APPLE_PMP_IDLE_WINDOW_NS so
  * brief wakeups do not look like sustained load. Runs outside pmp_thermal.lock
- * on the serialized poll_work thread so cpus_read_lock() never nests with it.
+ * on the serialized poll_work thread so the CPU hotplug lock never nests in it.
  */
 static bool apple_pmp_cpus_idle(u64 now)
 {
@@ -469,8 +469,15 @@ static bool apple_pmp_cpus_idle(u64 now)
 	if (!apple_pmp_idle_window_due(&pmp_thermal.idle, now))
 		return pmp_thermal.idle.cpus_idle;
 
+	/*
+	 * Never wait for CPU hotplug: the sample and the critical check come
+	 * after this. Count the CPUs as busy meanwhile, and look again at the
+	 * next poll.
+	 */
+	if (!cpus_read_trylock())
+		return false;
+
 	apple_pmp_idle_begin(&acc, pmp_thermal.idle.window_ns != 0);
-	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		u64 wall = 0, idle = 0;
 		bool online = cpu_online(cpu);

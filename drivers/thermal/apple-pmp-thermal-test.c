@@ -7,6 +7,7 @@
  * published to a GPU.
  */
 #include <kunit/test.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/kobject.h>
 #include <linux/platform_device.h>
@@ -47,6 +48,9 @@ struct pmp_test {
 	struct apple_pmp_sensor_data sensors;
 	long mc;
 	struct cpufreq_policy policy[2];
+	struct work_struct work;
+	struct completion sampled;
+	bool cpus_idle;
 };
 
 /* The policies are the test's memory: no last reference frees them. */
@@ -60,6 +64,16 @@ static int pmp_test_read(void *cookie, unsigned int channel, long *value)
 	return 0;
 }
 
+/* As apple_pmp_poll_work() begins. */
+static void pmp_test_sample(struct work_struct *work)
+{
+	struct pmp_test *t = container_of(work, struct pmp_test, work);
+
+	t->cpus_idle = apple_pmp_cpus_idle(ktime_get_ns());
+	apple_pmp_sample(t->cpus_idle);
+	complete(&t->sampled);
+}
+
 static int pmp_test_init(struct kunit *test)
 {
 	struct pmp_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
@@ -68,6 +82,8 @@ static int pmp_test_init(struct kunit *test)
 	test->priv = t;
 	t->sensors.read = pmp_test_read;
 	t->sensors.cookie = t;
+	INIT_WORK(&t->work, pmp_test_sample);
+	init_completion(&t->sampled);
 
 	/* As apple_pmp_thermal_probe() and apple_pmp_thermal_setup() do. */
 	pmp_thermal.sensors = &t->sensors;
@@ -162,9 +178,31 @@ static void pmp_test_cpu_without_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmp_cpu_online(cpu), -ENODEV);
 }
 
+/* Critical temperatures count while CPU hotplug does not finish. */
+static void pmp_test_hotplug_busy(struct kunit *test)
+{
+	struct pmp_test *t = test->priv;
+	unsigned long left;
+
+	t->mc = APPLE_PMP_CRITICAL_MC;
+	pmp_thermal.idle.cpus_idle = true;
+	cpus_write_lock();
+	queue_work(system_dfl_wq, &t->work);
+	left = wait_for_completion_timeout(&t->sampled, 10 * HZ);
+	cpus_write_unlock();
+	/* A sample that waited for the lock ends now. */
+	flush_work(&t->work);
+
+	KUNIT_EXPECT_NE(test, left, 0UL);
+	KUNIT_EXPECT_EQ(test, pmp_thermal.critical.count, 1U);
+	/* The CPUs count as busy, whatever the last answer was. */
+	KUNIT_EXPECT_FALSE(test, t->cpus_idle);
+}
+
 static struct kunit_case pmp_test_cases[] = {
 	KUNIT_CASE(pmp_test_policy_removed),
 	KUNIT_CASE(pmp_test_cpu_without_policy),
+	KUNIT_CASE(pmp_test_hotplug_busy),
 	{}
 };
 
