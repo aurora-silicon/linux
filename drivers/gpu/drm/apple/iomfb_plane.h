@@ -7,6 +7,7 @@
 #ifndef __APPLE_IOMFB_PLANE_H__
 #define __APPLE_IOMFB_PLANE_H__
 
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_fourcc.h>
 
 #include <linux/types.h>
@@ -44,13 +45,48 @@
 #define DCP_FORMAT_PF44		fourcc_code('4', '4', 'f', 'p') /* P430 full range 2 plane 10-bit YCbCr, 3x1 blocks */
 
 /*
+ * Surface YCbCr to RGB coefficients, as ITU-T H.273 MatrixCoefficients. That
+ * numbering is inferred from the two fields after it: the primaries (9, 11, 12)
+ * and transfer functions (8, 13, 16, 18) below are H.273 code points. The
+ * range is part of the format.
+ */
+enum dcp_ycbcr_matrix {
+	DCP_YCBCR_MATRIX_RGB = 0,
+	DCP_YCBCR_MATRIX_BT709 = 1,
+	DCP_YCBCR_MATRIX_BT601 = 6,
+	DCP_YCBCR_MATRIX_BT2020 = 9,
+};
+
+/*
+ * COLOR_ENCODING only selects the coefficients that turn YCbCr into RGB. The
+ * RGB values this gives are in the colour space of the output, as those of an
+ * RGB framebuffer are, so a YCbCr surface has the same primaries and transfer
+ * function tags as an RGB one.
+ */
+static inline u32 dcp_surface_ycbcr_matrix(bool yuv, enum drm_color_encoding encoding)
+{
+	if (!yuv)
+		return DCP_YCBCR_MATRIX_RGB;
+
+	switch (encoding) {
+	case DRM_COLOR_YCBCR_BT601:
+		return DCP_YCBCR_MATRIX_BT601;
+	case DRM_COLOR_YCBCR_BT2020:
+		return DCP_YCBCR_MATRIX_BT2020;
+	case DRM_COLOR_YCBCR_BT709:
+	default:
+		return DCP_YCBCR_MATRIX_BT709;
+	}
+}
+
+/*
  * Surface colour primaries, the IOSurface primaries index the firmware takes
- * as is. 1 is BT.709 in the IOSurface naming; the YCbCr mapping in plane.c
- * predates that and still uses 1 for BT.601 and 2 for BT.709.
+ * as is. 2 is the tag of the SDR desktop on firmware 27 panels, which map it
+ * from BT.709 primaries (see dcp_panel_sdr_colorspace()); 1, BT.709 in the
+ * IOSurface naming, is not used.
  */
 enum dcp_colorspace {
 	DCP_COLORSPACE_UNSPECIFIED = 0,
-	DCP_COLORSPACE_BT601 = 1,
 	DCP_COLORSPACE_BT709 = 2,
 	DCP_COLORSPACE_BT2020 = 9,
 	DCP_COLORSPACE_DCI_P3 = 11,
@@ -64,13 +100,13 @@ enum dcp_colorspace {
  * tags its SDR desktop on these panels. Older firmware keeps the panel's own
  * primaries (P3-D65), which it shows unconverted. A firmware-27 desktop that
  * draws natively in Display P3 can opt into the older pass-through behaviour
- * with the fw27_panel_p3_passthrough module option. External displays and
- * YCbCr surfaces keep their tag; the HDR paths re-tag what they encode later.
+ * with the fw27_panel_p3_passthrough module option. External displays keep
+ * their tag; the HDR paths re-tag what they encode later.
  */
-static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv,
+static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27,
 					   u32 colorspace, bool p3_passthrough)
 {
-	if (!internal || yuv)
+	if (!internal)
 		return colorspace;
 	if (fw27 && !p3_passthrough &&
 	    (colorspace == DCP_COLORSPACE_UNSPECIFIED ||
@@ -82,16 +118,16 @@ static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv,
 }
 
 /*
- * H17P external SDR RGB needs the unspecified (sRGB) source tag on both
+ * H17P external SDR needs the unspecified (sRGB) source tag on both
  * firmware 26.6.2 (DCP_IOMFB_METHODS_H17P_EXTERNAL) and firmware 27.2
  * (external_processor + DCP_V27_VARIANT_H17P). P3-D65 tagging washes out
- * the same pixel values on H17P external pipes. Keep YUV, other source
- * spaces, DCI-P3 D65 output colorimetry and other profiles unchanged.
+ * the same pixel values on H17P external pipes. Keep other source spaces,
+ * DCI-P3 D65 output colorimetry and other profiles unchanged.
  */
-static inline u32 dcp_h17p_ext_sdr_colorspace(bool h17p_external, bool yuv,
+static inline u32 dcp_h17p_ext_sdr_colorspace(bool h17p_external,
 					      u32 colorspace, bool output_p3_d65)
 {
-	if (h17p_external && !yuv &&
+	if (h17p_external &&
 	    colorspace == DCP_COLORSPACE_P3_D65 && !output_p3_d65)
 		return DCP_COLORSPACE_UNSPECIFIED;
 	return colorspace;
@@ -105,8 +141,6 @@ static inline u32 dcp_h17p_ext_sdr_colorspace(bool h17p_external, bool yuv,
  * HLG.
  */
 enum dcp_xfer_func {
-	DCP_XFER_FUNC_BT601 = 1,
-	DCP_XFER_FUNC_BT1886 = 2,
 	DCP_XFER_FUNC_LINEAR = 8,
 	DCP_XFER_FUNC_SRGB = 13,
 	DCP_XFER_FUNC_PQ = 16,

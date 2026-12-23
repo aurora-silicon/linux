@@ -159,75 +159,74 @@ static void dcp_panel_sdr_colorspace_test(struct kunit *test)
 {
 	/* firmware 27 default: sRGB desktop tagging, as macOS does */
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_UNSPECIFIED, false),
 			DCP_COLORSPACE_BT709);
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_P3_D65, false),
 			DCP_COLORSPACE_BT709);
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_BT2020, false),
 			DCP_COLORSPACE_BT2020);
-	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, true,
-						 DCP_COLORSPACE_BT601, false),
-			DCP_COLORSPACE_BT601);
 	/* opt-in: native Display P3 passes through on firmware 27 */
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_UNSPECIFIED, true),
 			DCP_COLORSPACE_P3_D65);
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_P3_D65, true),
 			DCP_COLORSPACE_P3_D65);
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, false,
+			dcp_panel_sdr_colorspace(true, true,
 						 DCP_COLORSPACE_BT2020, true),
 			DCP_COLORSPACE_BT2020);
-	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, true, true,
-						 DCP_COLORSPACE_BT601, true),
-			DCP_COLORSPACE_BT601);
 	/* older firmware: the panel's own primaries, unchanged behaviour */
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, false, false,
+			dcp_panel_sdr_colorspace(true, false,
 						 DCP_COLORSPACE_UNSPECIFIED, false),
 			DCP_COLORSPACE_P3_D65);
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(true, false, false,
+			dcp_panel_sdr_colorspace(true, false,
 						 DCP_COLORSPACE_BT709, false),
 			DCP_COLORSPACE_BT709);
 	/* external displays keep their tag */
 	KUNIT_EXPECT_EQ(test,
-			dcp_panel_sdr_colorspace(false, true, false,
+			dcp_panel_sdr_colorspace(false, true,
 						 DCP_COLORSPACE_UNSPECIFIED, true),
 			DCP_COLORSPACE_UNSPECIFIED);
 }
 
 static void dcp_h17p_ext_sdr_colorspace_test(struct kunit *test)
 {
-	/* H17P external SDR RGB (26.6.2 and 27.2): untag P3-D65 to sRGB */
+	/* H17P external SDR (26.6.2 and 27.2): untag P3-D65 to sRGB */
 	KUNIT_EXPECT_EQ(test,
-			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_P3_D65, false),
+			dcp_h17p_ext_sdr_colorspace(true, DCP_COLORSPACE_P3_D65, false),
 			DCP_COLORSPACE_UNSPECIFIED);
 	/* Explicit DCI-P3 D65 output colorimetry keeps P3-D65 */
 	KUNIT_EXPECT_EQ(test,
-			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_P3_D65, true),
+			dcp_h17p_ext_sdr_colorspace(true, DCP_COLORSPACE_P3_D65, true),
 			DCP_COLORSPACE_P3_D65);
-	/* HDR BT.2020 and YUV surfaces stay unchanged */
+	/* HDR BT.2020 surfaces stay unchanged */
 	KUNIT_EXPECT_EQ(test,
-			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_BT2020, false),
+			dcp_h17p_ext_sdr_colorspace(true, DCP_COLORSPACE_BT2020, false),
 			DCP_COLORSPACE_BT2020);
-	KUNIT_EXPECT_EQ(test,
-			dcp_h17p_ext_sdr_colorspace(true, true, DCP_COLORSPACE_P3_D65, false),
-			DCP_COLORSPACE_P3_D65);
 	/* Non-H17P external and internal profiles stay unchanged */
 	KUNIT_EXPECT_EQ(test,
-			dcp_h17p_ext_sdr_colorspace(false, false, DCP_COLORSPACE_P3_D65, false),
+			dcp_h17p_ext_sdr_colorspace(false, DCP_COLORSPACE_P3_D65, false),
 			DCP_COLORSPACE_P3_D65);
+}
+
+/* COLOR_ENCODING picks the YCbCr matrix, and RGB surfaces have none. */
+static void dcp_surface_ycbcr_matrix_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dcp_surface_ycbcr_matrix(true, DRM_COLOR_YCBCR_BT601), 6U);
+	KUNIT_EXPECT_EQ(test, dcp_surface_ycbcr_matrix(true, DRM_COLOR_YCBCR_BT709), 1U);
+	KUNIT_EXPECT_EQ(test, dcp_surface_ycbcr_matrix(true, DRM_COLOR_YCBCR_BT2020), 9U);
+	for (int enc = 0; enc < DRM_COLOR_ENCODING_MAX; enc++)
+		KUNIT_EXPECT_EQ(test, dcp_surface_ycbcr_matrix(false, enc), 0U);
 }
 
 static void dcp_provider_clock_limits_test(struct kunit *test)
@@ -247,6 +246,7 @@ static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_provider_clock_limits_test),
 	KUNIT_CASE(dcp_panel_sdr_colorspace_test),
 	KUNIT_CASE(dcp_h17p_ext_sdr_colorspace_test),
+	KUNIT_CASE(dcp_surface_ycbcr_matrix_test),
 	KUNIT_CASE(dcp_mode_success_test),
 	KUNIT_CASE(dcp_mode_failure_test),
 	KUNIT_CASE(dcp_mode_deferred_disconnect_test),
