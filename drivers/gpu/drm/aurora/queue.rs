@@ -4985,6 +4985,8 @@ impl SksmRenderGraph {
         // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
         // commit an extension concurrently.
         self.unpublish_tvb();
+        let owned = self.tvb_blocks + self.tvb_growth.lock().grown;
+        self.print_heap("reclaim", owned, 0, true);
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() {
                 return None;
@@ -5179,6 +5181,31 @@ impl SksmRenderGraph {
         self.fw.note_heap(self.pb_slot, since, tvb::HeapEvent {
             kind, blocks: blocks as u16, added: added as u16, granted, words, ..Default::default()
         });
+    }
+    /// TEST ONLY: the heap as firmware left it, before the caller changes it.
+    fn print_heap(&self, what: &str, owned: usize, target: usize, accepted: bool) {
+        let Some(dev) = self.fw.dev().filter(|_| self.is_m5) else { return; };
+        let w = self.heap_words();
+        let slots = self.pb_layout.slots;
+        let free = (w.total as usize % slots + slots - w.read as usize % slots) % slots;
+        dev_info!(dev,
+            "heaptest {} heap={} asid={} submitted={} owned={} target={} slots={} inv=[{},{},{},{}] free={} peak={} header=[{},{},{},{}] desc={} accepted={}\n",
+            what, self.slot_id, self.mapped_asid, self.submitted, owned, target, slots,
+            w.total, w.committed, w.read, w.reset, free, w.peak_pages,
+            w.pages, w.producer, w.consumer, w.last_page,
+            self.fw.sksm_pb_desc_pages(self.pb_slot), accepted,
+        );
+        if free == owned { return; }
+        let control: [u32; 32] = core::array::from_fn(|i| self.m5_pb_word(0x300 + i * 4));
+        dev_info!(dev, "heaptest differs heap={} control={:x?}\n", self.slot_id, control);
+        let first = w.read as usize % slots + slots - 2;
+        for at in (0..(free + 5).min(160)).step_by(32) {
+            let table: [u32; 32] = core::array::from_fn(|i| {
+                self.m5_pb_word(self.pb_layout.blocks_off() + (first + at + i) % slots * 8)
+            });
+            dev_info!(dev, "heaptest differs heap={} table from read-2+{}: {:x?}\n",
+                self.slot_id, at, table);
+        }
     }
     fn heap_words(&self) -> tvb::HeapWords { tvb::HeapWords::read(&self.pb_graph, self.pb_layout) }
     fn publish_tvb(&self, vm: &Arc<Vm>) {
@@ -5419,8 +5446,18 @@ impl SksmRenderGraph {
         // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes, the PB graph `create` encoded.
         let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
         if self.is_m5 {
+            let t0 = shim::timer_ns();
+            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
+            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+            shim::dsb_sy();
+            let t1 = shim::timer_ns();
             rebind_m5_heap(pb, self.pb_layout, &block_gvas[..n])?;
             self.clean_reset_heap();
+            let t2 = shim::timer_ns();
+            if let Some(dev) = self.fw.dev() {
+                dev_info!(dev, "heaptest reset heap={} old_ns={} new_ns={}\n",
+                    self.slot_id, t1 - t0, t2 - t1);
+            }
         } else {
             cmd::encode_sksm_pb_graph(
                 pb, self.pb_layout, self.pb_graph.gpu_va, self.pb_page_list_client,
@@ -5435,6 +5472,7 @@ impl SksmRenderGraph {
     fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id { return Ok(()); }
         if !self.bulk_scrub.usable() { return Err(EINVAL); }
+        let bind_since = shim::timer_ns();
         self.scrub_retained()?;
         self.bulk_scrub.mapped();
         self.map_ranges(vm, false)?;
@@ -5467,6 +5505,10 @@ impl SksmRenderGraph {
                     self.slot_id, self.mapped_asid, words.pages, desc_pages, base, words,
                 );
             }
+        }
+        if let Some(dev) = self.fw.dev() {
+            dev_info!(dev, "heaptest bind heap={} asid={} bind_ns={} desc={} {:?}\n",
+                self.slot_id, self.mapped_asid, shim::timer_ns() - bind_since, desc_pages, words);
         }
         self.note_heap(
             tvb::HeapEventKind::Bind, shim::timer_ns(), self.tvb_blocks, 0, true, words,
@@ -5920,6 +5962,8 @@ impl SksmRenderGraph {
     }
     fn reset_for_pool(&mut self, fw: &Firmware) {
         self.unpublish_tvb();
+        let owned = self.tvb_blocks + self.tvb_growth.lock().grown;
+        self.print_heap("close", owned, 0, true);
         if self.queues_published() {
             if let Some(old) = self.previous_queues.take() { self.retire_queues(old); }
         }
@@ -5977,6 +6021,8 @@ impl SksmRenderGraph {
         // Unpublish before locking `tvb_growth` for the PB reset so no firmware TVB-grow
         // worker can commit a concurrent extension.
         self.unpublish_tvb();
+        let owned = self.tvb_blocks + self.tvb_growth.lock().grown;
+        self.print_heap("shrink", owned, 0, true);
         let mut meta = TvbShrinkMeta {
             pb_layout: self.pb_layout,
             tvb_published: self.tvb_published,
@@ -15037,8 +15083,10 @@ impl Queue {
             if blocks >= target { return Ok(()); }
             let before = if is_m5 {
                 let inventory = sr.m5_inventory();
-                if target > sr.pb_layout.slots / 3
-                    || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
+                let refused = target > sr.pb_layout.slots / 3
+                    || !sr.pb_layout.m5_idle_inventory(inventory, blocks);
+                sr.print_heap("grow", blocks, target, !refused);
+                if refused {
                     return Ok(());
                 }
                 Some(inventory)
