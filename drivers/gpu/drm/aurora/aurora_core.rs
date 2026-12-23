@@ -3057,8 +3057,31 @@ mod tests {
         }
         let (tot, pages) = LAYOUT.m5_idle_heap(h, BASE, [0x10_8200_0000].into_iter(), 1,
             |i, p| abi::put_u32(list, i * 4, p));
-        eqs!((tot, pages) => (N + 1, (N + 1) * 16));
+        eqs!((tot, pages) => (N + 1, N * 16));
         check_words!(rd32, list; 0 => 0x780 + 17, (BASE - 1) * 16 * 4 => 0x10400);
+    }
+
+    #[test]
+    fn test_m5_growth_counts_listed_blocks() {
+        const BASE: usize = cmd::M5_TVB_BLOCKS;
+        let lay = cmd::PbLayout::new(true, 24 << 30);
+        let base: [u64; BASE] = core::array::from_fn(|i| 0x10_03c0_0000 + i as u64 * 0x88000);
+        /* Firmware took `taken` blocks of the drained heap. Growth accepts that, so the header has
+         * to count the blocks in the page list, not the blocks the heap owns. */
+        for taken in 0..=BASE as u32 {
+            let mut pb = wire_buf(lay.bytes());
+            pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &base);
+            let (h, list) = pb.split_at_mut(lay.pages_off);
+            for (o, v) in [(0x308, taken), (0x360, 0)] { abi::put_u32(h, o, v); }
+            checks!(lay.m5_idle_inventory([0x300, 0x304, 0x308, 0x360].map(|o| rd32(h, o)), BASE));
+            let added = (0..61usize).map(|i| 0x10_8200_0000 + i as u64 * 0x88000);
+            let (_, pages) = lay.m5_idle_heap(h, BASE, added, taken as usize,
+                |i, p| abi::put_u32(list, i * 4, p));
+            check_words!(rd32, h; 0x34 => pages, 0x54 => pages - 1);
+            checks!((0..pages as usize).all(|i| rd32(list, i * 4) != 0));
+            eqs!(pages => (BASE as u32 + 61 - taken) * 16,
+                rd32(list, (pages as usize - 1) * 4) => 0x10400 + 60 * 17 + 15);
+        }
     }
 
     #[test]
