@@ -1301,6 +1301,14 @@ static void ane_fw_unpark(struct ane_fw_backend *b)
 	if (ret) {
 		/* Power and mappings stay for diagnosis: the quarantine pins the device. */
 		ane_fw_quarantine(b, ret);
+		/* It pins a powered engine only, but a power word left on needs ANE_SYS too. */
+		if (!b->power_ref) {
+			ane_fw_snapshot_pmgr(b);
+			if (ane_fw_words_left_on(&b->cold, b->soc)) {
+				pm_runtime_get_noresume(&b->pdev->dev);
+				b->power_ref = true;
+			}
+		}
 		WRITE_ONCE(b->session.quarantined, true);
 	}
 	ane_h16_session_sleep(&b->session, false);
@@ -4553,11 +4561,14 @@ static void ane_fw_sleep_failed_wake_test(struct kunit *test)
 	ane_fw_wake_test_fail(test, b);
 	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
 			ANE_FW_WAKE_TEST_OFF | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
 
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
 	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
 			       ANE_FW_SLEEP_TEST_COLD);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
 }
 
 /* The same where the CPU word may be on with ANE_SYS: half on is not that. */
@@ -4570,11 +4581,14 @@ static void ane_fw_sleep_failed_wake_half_on_test(struct kunit *test)
 	ane_fw_wake_test_fail(test, b);
 	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_cpu),
 			ANE_FW_WAKE_TEST_OFF | 0x4f);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
 
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
 	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_WAKE_TEST_OFF,
 			       ANE_FW_SLEEP_TEST_COLD);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
 }
 
 /* There the CPU word is on from the start, so the wake stops at the sub-block. */
@@ -4589,6 +4603,7 @@ static void ane_fw_sleep_failed_wake_auto_test(struct kunit *test)
 			ANE_FW_SLEEP_TEST_ON | BIT(28));
 	KUNIT_ASSERT_EQ(test, ane_rd32(b, b->pmgr + b->soc->pmgr_subblock),
 			ANE_FW_SLEEP_TEST_COLD | 0xf);
+	KUNIT_EXPECT_TRUE(test, b->power_ref);
 
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), -EBUSY);
 	/* The sub-block off again, but the CPU word still as the wake left it. */
@@ -4599,6 +4614,7 @@ static void ane_fw_sleep_failed_wake_auto_test(struct kunit *test)
 	ane_fw_wake_test_words(b, ANE_FW_SLEEP_TEST_ON, ANE_FW_SLEEP_TEST_ON,
 			       ANE_FW_SLEEP_TEST_COLD);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
 }
 
 /* ANE_SYS itself did not come on, as seen on T8140: nothing was written, so sleep. */
@@ -4608,6 +4624,7 @@ static void ane_fw_sleep_failed_wake_cold_test(struct kunit *test)
 
 	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF, ANE_FW_SLEEP_TEST_COLD);
 	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
 }
 
@@ -4618,6 +4635,7 @@ static void ane_fw_sleep_failed_wake_cold_with_sys_test(struct kunit *test)
 
 	ane_fw_wake_test_words(b, 0x2b4f, ANE_FW_WAKE_TEST_OFF | 0xf, ANE_FW_SLEEP_TEST_COLD);
 	ane_fw_wake_test_fail(test, b);
+	KUNIT_EXPECT_FALSE(test, b->power_ref);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_prepare(b), 0);
 }
 
