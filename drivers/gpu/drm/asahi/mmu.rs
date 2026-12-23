@@ -1113,26 +1113,7 @@ impl gpuvm::DriverGpuVm for VmInner {
             // leaves through the uncached downgrade before unmapping;
             // surviving pieces keep `orig_prot`.
             if orig_prot.is_gpu_cached() {
-                if let Err(err) = self
-                    .page_table
-                    .reprot_pages(unmap_start..unmap_end, orig_prot.as_uncached())
-                {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
-                        unmap_start,
-                        unmap_end,
-                        err
-                    );
-                    return Err(err);
-                }
-                if let Some(asid) = self.slot() {
-                    mem::sync();
-                    self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
-                    mem::sync();
-                }
-                mem::sync();
-                self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+                self.downgrade_gpu_cached(unmap_start..unmap_end, orig_prot)?;
             }
             self.page_table.unmap_pages(unmap_start..unmap_end)?;
         }
@@ -1203,6 +1184,34 @@ impl VmInner {
         Ok(tile)
     }
 
+    /// Remaps the GPU-cached leaves of `range` uncached and invalidates their translations, which
+    /// has to happen before they are unmapped ([`Prot::is_gpu_cached`]). The caller holds the
+    /// mapping mutation guard.
+    fn downgrade_gpu_cached(&mut self, range: Range<u64>, prot: Prot) -> Result {
+        let size = (range.end - range.start) as usize;
+        if let Err(err) = self
+            .page_table
+            .reprot_pages(range.clone(), prot.as_uncached())
+        {
+            dev_err!(
+                self.dev.as_ref(),
+                "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
+                range.start,
+                range.end,
+                err
+            );
+            return Err(err);
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            self.tlbi_range(asid as u8, range.start, size);
+            mem::sync();
+        }
+        mem::sync();
+        self.tlbi_contexts_naming_root(range.start, size);
+        Ok(())
+    }
+
     /// Remove hardware leaves for one complete user GPUVA without allocating.
     fn unmap_gpuva(&mut self, va: &gpuvm::GpuVa<Self>) -> Result {
         mod_dev_dbg!(
@@ -1222,27 +1231,7 @@ impl VmInner {
             // same teardown `remap_uncached_only` gives kernel mappings.
             if u32::from(va.flags()) & GPUVA_CACHED != 0 {
                 let prot = va.data().prot.unwrap_or(PROT_GPU_SHARED_RW);
-                let va_end = va.addr() + va.length();
-                if let Err(err) = self
-                    .page_table
-                    .reprot_pages(va.addr()..va_end, prot.as_uncached())
-                {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
-                        va.addr(),
-                        va_end,
-                        err
-                    );
-                    return Err(err);
-                }
-                if let Some(asid) = self.slot() {
-                    mem::sync();
-                    self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
-                    mem::sync();
-                }
-                mem::sync();
-                self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+                self.downgrade_gpu_cached(va.addr()..va.addr() + va.length(), prot)?;
             }
             self.page_table
                 .unmap_pages(va.addr()..(va.addr() + va.length()))?;
@@ -2348,6 +2337,12 @@ impl Drop for KernelMapping {
             }
         };
         let _mutation = owner.mapping_mutation();
+        // The firmware cannot reach a GPU-only cached leaf, so there is nothing for it to flush,
+        // but the leaf still takes the downgrade. A failure is logged; the unmap below reports
+        // and handles whatever is left.
+        if self.0.prot.is_gpu_cached() {
+            let _ = owner.downgrade_gpu_cached(self.iova_range(), self.0.prot);
+        }
         let unmap_err = owner.page_table.unmap_pages(self.iova_range()).err();
         if unmap_err.is_some() {
             if self.0.uat_inner.m4_adopted {
