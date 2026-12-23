@@ -109,6 +109,8 @@ SUITES = [
      ['drivers/pmdomain/apple/pmp*'], []),
     ('apple-pmp-misc', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-misc', False,
      ['drivers/pmdomain/apple/pmp*', 'drivers/pmdomain/apple/pmc*'], []),
+    ('pinctrl-apple-gpio', 'drivers/pinctrl/pinctrl-apple-gpio.kunitconfig', False,
+     ['drivers/pinctrl/pinctrl-apple-*'], []),
     ('pwm-apple', 'drivers/pwm/pwm-apple.kunitconfig', False, ['drivers/pwm/pwm-apple*'], []),
     ('reset-apple-cio', 'drivers/reset/reset-apple-cio.kunitconfig', False, ['drivers/reset/reset-apple-cio*'], []),
     ('adt-sysfs', 'drivers/soc/apple/adt-sysfs.kunitconfig', False, ['drivers/soc/apple/adt-sysfs*'], []),
@@ -187,8 +189,16 @@ SUITES = [
       'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
       'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
       'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
+    ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
+     ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',
+      'drivers/vfio/vfio_iommu_type1*'], []),
+    # The suite writes the live wakeup state, so Kconfig allows it on UML only. It gets a build dir of its own.
+    ('pm-wakeup', 'drivers/base/power/wakeup.kunitconfig', False, ['drivers/base/power/wakeup*'],
+     ['--arch=um', '--build_dir=.kunit-um']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
+# Suites of generic files, which include almost any header.
+GENERIC = ['core', 'arm64-user4k', 'pm-wakeup']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
@@ -225,10 +235,10 @@ def mentioned_headers():
 
 
 def includers(header):
-    """Suites whose own sources #include this header. Not core: its files are generic and include almost anything."""
+    """Suites whose own sources #include this header, without the GENERIC ones."""
     name = header.split('/', 1)[1]
     name = name.split('/', 1)[1] if name.startswith('uapi/') else name
-    return [s for s, text in mentioned_headers().items() if name in text and s != 'core']
+    return [s for s, text in mentioned_headers().items() if name in text and s not in GENERIC]
 
 
 def plan(files, full=False):
