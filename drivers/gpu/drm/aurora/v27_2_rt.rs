@@ -338,7 +338,20 @@ pub(crate) struct Tier3CursorGate {
     render_head: usize,
     render_len: usize,
     render_retired_stamp: u64,
+    /// The newest compute flight of each queue that the GPU is done with.
+    comp_reached: [u64; COMP_QUEUES],
+    /// The newest compute flight of each queue that an abort dropped before it completed, as in
+    /// `comp_flights`; `(0, 0)` for none.
+    comp_unproven: [(u64, u64); COMP_QUEUES],
+    /// By 3D queue, the render flights that left the gate without their `user_stamp`: the stamps
+    /// of the first and the last one, and the queue stamp of the last one; zero for none.
+    render_unproven: [(u64, u64, u64); FS_QUEUES],
+    /// The newest render flight that has left the gate, retired or dropped by an abort. The GPU is
+    /// done with all up to it but those in `render_unproven`.
+    render_left: u64,
 }
+
+static_assert!(FS_QUEUES == fence::UNPROVEN);
 
 /// Whether a service pass that found no further stamp must look at compute or render again.
 ///
@@ -373,6 +386,7 @@ impl Tier3CursorGate {
         };
         gate.comp_retired_stamp[0] = comp_base;
         gate.render_retired_stamp = render_base;
+        gate.render_left = render_base;
         Ok(gate)
     }
 
@@ -463,6 +477,11 @@ impl Tier3CursorGate {
         fw_stamp: u64,
     ) -> (u64, bool) {
         let retired_ord = self.comp_cursor[qi].advance_raw(raw_pos, QUEUE_CAPACITY);
+        let (stamp, ord) = self.comp_unproven[qi];
+        if stamp != 0 && ord <= retired_ord && Self::covers(fw_stamp, stamp) {
+            self.comp_reached[qi] = self.comp_reached[qi].max(stamp);
+            self.comp_unproven[qi] = (0, 0);
+        }
         while self.comp_len[qi] != 0 {
             let (stamp, ord) = self.comp_flights[qi][self.comp_head[qi]];
             let covered = Self::covers(fw_stamp, stamp);
@@ -470,6 +489,7 @@ impl Tier3CursorGate {
                 return (self.comp_retired_stamp[qi], covered);
             }
             self.comp_retired_stamp[qi] = self.comp_retired_stamp[qi].max(stamp);
+            self.comp_reached[qi] = self.comp_reached[qi].max(stamp);
             self.comp_head[qi] = (self.comp_head[qi] + 1) & (COMP_FLIGHT_RING - 1);
             self.comp_len[qi] -= 1;
         }
@@ -503,34 +523,114 @@ impl Tier3CursorGate {
         mut on_retire: impl FnMut(usize, u64),
     ) -> (u64, bool) {
         let ta_ord = self.ta_cursor.advance_raw(raw_ta, QUEUE_CAPACITY);
-        let mut sampled = [false; FS_QUEUES];
-        let mut fs_ords = [0u64; FS_QUEUES];
-        let mut fs_fw = [0u64; FS_QUEUES];
-        let mut fs_usr = [0u64; FS_QUEUES];
+        let mut sampled = [None; FS_QUEUES];
+        let mut sample = |cursors: &mut [Tier3QueueCursor; FS_QUEUES], qi: usize| {
+            *sampled[qi].get_or_insert_with(|| {
+                let (raw_fs, fw, usr) = read_fs(qi);
+                (cursors[qi].advance_raw(raw_fs, QUEUE_CAPACITY), fw, usr)
+            })
+        };
+        for qi in 0..FS_QUEUES {
+            let (_, _, q_stamp) = self.render_unproven[qi];
+            if q_stamp == 0 {
+                continue;
+            }
+            let (_, fw, usr) = sample(&mut self.fs_cursors, qi);
+            if Self::covers(fw, q_stamp) && Self::covers(usr, q_stamp) {
+                self.render_unproven[qi] = (0, 0, 0);
+            }
+        }
         while self.render_len != 0 {
             let f = self.render_flights[self.render_head];
             let qi = (f.fs_qi as usize).min(FS_QUEUES - 1);
-            if !sampled[qi] {
-                let (raw_fs, fw, usr) = read_fs(qi);
-                fs_ords[qi] = self.fs_cursors[qi].advance_raw(raw_fs, QUEUE_CAPACITY);
-                fs_fw[qi] = fw;
-                fs_usr[qi] = usr;
-                sampled[qi] = true;
-            }
-            let covered_fw = Self::covers(fs_fw[qi], f.q_stamp);
-            let covered_usr = Self::covers(fs_usr[qi], f.q_stamp);
+            let (fs_ord, fw, usr) = sample(&mut self.fs_cursors, qi);
+            let covered_fw = Self::covers(fw, f.q_stamp);
+            let covered_usr = Self::covers(usr, f.q_stamp);
             if (!f.failed && (!covered_usr || !covered_fw))
                 || f.ta_ord > ta_ord
-                || f.fs_ord > fs_ords[qi]
+                || f.fs_ord > fs_ord
             {
                 return (self.render_retired_stamp, covered_fw || f.failed);
             }
+            if !covered_usr || !covered_fw {
+                self.note_unproven(f);
+            }
             self.render_retired_stamp = self.render_retired_stamp.max(f.stamp);
+            self.render_left = self.render_left.max(f.stamp);
             on_retire(qi, f.q_stamp);
             self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
             self.render_len -= 1;
         }
         (self.render_retired_stamp, false)
+    }
+
+    fn note_unproven(&mut self, f: Tier3RenderFlight) {
+        let u = &mut self.render_unproven[(f.fs_qi as usize).min(FS_QUEUES - 1)];
+        *u = (if u.0 == 0 { f.stamp } else { u.0 }, f.stamp, f.q_stamp);
+    }
+
+    fn tell_render(&self, slot: &StampSlot) {
+        let unproven = self.render_unproven.map(|(first, last, _)| (first, last));
+        slot.note_reached(self.render_left, &unproven);
+    }
+
+    fn tell_compute(&self, qi: usize, slot: &StampSlot) {
+        slot.note_reached(self.comp_reached[qi], &[(0, 0); fence::UNPROVEN]);
+    }
+
+    /// Whether [`Self::complete_compute`] has something to find.
+    pub(crate) fn compute_open(&self, qi: usize) -> bool {
+        self.comp_len[qi] != 0 || self.comp_unproven[qi].0 != 0
+    }
+
+    /// Whether [`Self::complete_render`] has something to find.
+    pub(crate) fn render_open(&self) -> bool {
+        self.render_len != 0 || self.render_unproven.iter().any(|u| u.0 != 0)
+    }
+
+    /// [`Self::completed_compute_q`], which also tells `slot` what the GPU is done with.
+    pub(crate) fn complete_compute(
+        &mut self, qi: usize, slot: &StampSlot, raw_pos: u32, fw_stamp: u64,
+    ) -> (u64, bool) {
+        let before = self.comp_reached[qi];
+        let completed = self.completed_compute_q(qi, raw_pos, fw_stamp);
+        if self.comp_reached[qi] != before {
+            self.tell_compute(qi, slot);
+        }
+        completed
+    }
+
+    /// [`Self::completed_render_q`], which also tells `slot` what the GPU is done with.
+    pub(crate) fn complete_render(
+        &mut self, slot: &StampSlot, raw_ta: u32,
+        read_fs: impl FnMut(usize) -> (u32, u64, u64), on_retire: impl FnMut(usize, u64),
+    ) -> (u64, bool) {
+        let before = (self.render_left, self.render_unproven);
+        let completed = self.completed_render_q(raw_ta, read_fs, on_retire);
+        if (self.render_left, self.render_unproven) != before {
+            self.tell_render(slot);
+        }
+        completed
+    }
+
+    /// Says that the commands up to these stamps are off the GPU, whatever their own stamps say.
+    pub(crate) fn settle_through(
+        &mut self, comp_slots: &[Arc<StampSlot>; COMP_QUEUES], render_slot: &StampSlot,
+        issued: ([u64; COMP_QUEUES], u64),
+    ) {
+        let (comp, render) = issued;
+        for qi in 0..COMP_QUEUES {
+            self.comp_reached[qi] = self.comp_reached[qi].max(comp[qi]);
+            if self.comp_unproven[qi].0 <= comp[qi] {
+                self.comp_unproven[qi] = (0, 0);
+            }
+            self.tell_compute(qi, &comp_slots[qi]);
+        }
+        for u in self.render_unproven.iter_mut().filter(|u| u.1 <= render) {
+            *u = (0, 0, 0);
+        }
+        self.render_left = self.render_left.max(render);
+        self.tell_render(render_slot);
     }
 
     /// Synchronize cursors and discard aborted in-flight entries after firmware recovery.
@@ -543,6 +643,10 @@ impl Tier3CursorGate {
         render_retired: u64,
     ) {
         for qi in 0..COMP_QUEUES {
+            if self.comp_len[qi] != 0 {
+                let last = self.comp_head[qi] + self.comp_len[qi] - 1;
+                self.comp_unproven[qi] = self.comp_flights[qi][last & (COMP_FLIGHT_RING - 1)];
+            }
             self.comp_cursor[qi].advance_raw(raw_comp[qi], QUEUE_CAPACITY);
             self.comp_head[qi] = 0;
             self.comp_len[qi] = 0;
@@ -553,6 +657,11 @@ impl Tier3CursorGate {
         self.ta_cursor.advance_raw(raw_ta, QUEUE_CAPACITY);
         for qi in 0..FS_QUEUES {
             self.fs_cursors[qi].advance_raw(raw_fs[qi], QUEUE_CAPACITY);
+        }
+        for i in 0..self.render_len {
+            let f = self.render_flights[(self.render_head + i) & (RENDER_FLIGHT_RING - 1)];
+            self.note_unproven(f);
+            self.render_left = self.render_left.max(f.stamp);
         }
         self.render_head = 0;
         self.render_len = 0;
@@ -1933,7 +2042,7 @@ impl Tier3Runtime {
         let mut any_ep = false;
         let mut fenced = false;
         for qi in 0..COMP_QUEUES {
-            if gate.comp_len[qi] == 0 {
+            if !gate.compute_open(qi) {
                 continue;
             }
             if !fenced {
@@ -1942,7 +2051,7 @@ impl Tier3Runtime {
             }
             let raw_pos = rd32_vol(self.comp_pos_cpu[qi] as *mut u8, 0);
             let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu[qi] as *mut u8, 0));
-            let (st, ep) = gate.completed_compute_q(qi, raw_pos, fw);
+            let (st, ep) = gate.complete_compute(qi, &self.comp_slots[qi], raw_pos, fw);
             stamps[qi] = st;
             any_ep |= ep;
         }
@@ -1998,12 +2107,13 @@ impl Tier3Runtime {
     /// `positions[0x00]` (`retired_cursor`), `fw_stamp`, and `user_stamp`. Hardirq-safe.
     pub(crate) fn completed_render_stamp(&self) -> (u64, bool) {
         let mut gate = self.cursor_gate.lock();
-        if gate.render_len == 0 {
+        if !gate.render_open() {
             return (gate.render_retired_stamp, false);
         }
         shim::dsb_ld();
         let raw_ta = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
-        gate.completed_render_q(
+        gate.complete_render(
+            &self.render_slot,
             raw_ta,
             |qi| {
                 let raw_fs = rd32_vol(self.fs.pos_cpu[qi] as *mut u8, 0);
@@ -2997,6 +3107,10 @@ impl Tier3Runtime {
             StampSlot::new_with_base(FS_EVENT_SLOT, 0, core::ptr::null_mut()),
             GFP_KERNEL,
         )?;
+        /* A failed command retires by its cursor, before its last stores are in memory. */
+        for slot in comp_slots.iter().chain([&render_slot]) {
+            slot.expect_reached();
+        }
 
         let (submit_inner, comp_preempt_bytes) = Tier3SubmitInner::new_boxed(
             raw_dev,
@@ -4893,6 +5007,43 @@ impl Tier3Runtime {
             && self.fs.pos_cpu.iter().all(|&p| drained(p))
     }
 
+    /// The newest stamp of each slot. Nothing is between its stamp and its queue under `submit`.
+    fn issued(&self, _submit: &Tier3SubmitInner) -> ([u64; COMP_QUEUES], u64) {
+        (
+            core::array::from_fn(|qi| self.comp_slots[qi].flight_snapshot().1),
+            self.render_slot.flight_snapshot().1,
+        )
+    }
+
+    /// After a restart, the newest commands that are surely off the GPU: those that failed, which
+    /// it ended, and those that ran after it. None if a queue did not drain; then only the stamps
+    /// can tell.
+    fn ended_by_restart(&self) -> Option<([u64; COMP_QUEUES], u64)> {
+        let issued = self.issued(&self.submit.lock());
+        let start = Instant::<Monotonic>::now();
+        loop {
+            if !self.all_dm_queues_drained() {
+                return None;
+            }
+            /* A command that ran writes its stamp shortly after its queue has moved on, once its
+             * stores are in memory. One that never does was ended by the restart. */
+            let _ = self.completed_compute_stamps();
+            let _ = self.completed_render_stamp();
+            let open = {
+                let gate = self.cursor_gate.lock();
+                gate.render_open() || (0..COMP_QUEUES).any(|qi| gate.compute_open(qi))
+            };
+            if !open || start.elapsed() >= Delta::from_micros(TIER3_EPILOGUE_WAIT_US) {
+                return Some(issued);
+            }
+            fsleep(Delta::from_micros(100));
+        }
+    }
+
+    fn settle_through(&self, issued: ([u64; COMP_QUEUES], u64)) {
+        self.cursor_gate.lock().settle_through(&self.comp_slots, &self.render_slot, issued);
+    }
+
     fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
         let mut rounds = 0u32;
         let mut answered_any = false;
@@ -5015,10 +5166,10 @@ impl Tier3Runtime {
             }
         }
         if answered_any {
+            let ended = self.ended_by_restart();
             self.abort_in_flight(EIO);
-            /* The restart took every earlier command off the GPU. */
-            for slot in self.stamp_slots() {
-                slot.settle_aborted();
+            if let Some(issued) = ended {
+                self.settle_through(issued);
             }
         }
     }
@@ -5082,6 +5233,7 @@ impl Tier3Runtime {
         }
         self.reap_retired_locked(&mut submit);
         self.wait_cond(500, crashed, || self.gpu_powered_off())?;
+        self.settle_through(self.issued(&submit));
         shim::dsb_ld();
         if !self.healthy.load(Ordering::Acquire) || crashed.load(Ordering::Acquire) != 0
             || rd32_vol(self.control.cpu, self.layout.recovery_phase) != 0

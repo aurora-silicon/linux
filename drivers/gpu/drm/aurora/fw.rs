@@ -9027,7 +9027,7 @@ impl Firmware {
                 u32::from_le(core::ptr::read_volatile(ta as *const u32)),
             )
         };
-        crate::fence::m5_render_stamp(ta, fs, ent.slot.retired_lockless())
+        ent.slot.m5_render_stamp(ta, fs)
     }
 
     /// # Safety
@@ -9037,7 +9037,7 @@ impl Firmware {
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
         if ent.m5_compute {
-            crate::fence::m5_compute_stamp(raw, ent.slot.retired_lockless())
+            ent.slot.m5_compute_stamp(raw)
         } else { u64::from(raw / 0x100) }
     }
 
@@ -9644,7 +9644,8 @@ impl Firmware {
     }
 
     /// Ends a queue whose commands are off the GPU: it is drained, or was killed, restarted or
-    /// stopped.
+    /// stopped. A firmware that crashed counts as stopped, here as for the page tables: the
+    /// driver has nothing better to go by.
     pub(crate) fn finish_slot(&self, ev: u32) {
         if let Some(slot) = self.close_slot(ev) { slot.settle_aborted(); }
     }

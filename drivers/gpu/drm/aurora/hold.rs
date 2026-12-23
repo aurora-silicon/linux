@@ -4,8 +4,12 @@
 //! GPU.
 //!
 //! Invalidating the TLB ends new accesses through a mapping. It does not write back lines that a
-//! running job left dirty in the GPU's caches, so the pages may only be freed once that job has
-//! retired.
+//! running job left dirty in the GPU's caches, so the pages may only be freed once that job is off
+//! the GPU.
+//!
+//! What says so is a stamp that the GPU has reached, a restart of the GPU or its stop. That dirty
+//! lines are in memory by then is an assumption, for a job that retires as much as for one that a
+//! restart ends: the driver relies on it, and nothing here can check it.
 //!
 //! Each VM counts its running jobs in two groups. New jobs join the newest one. What is held waits
 //! for both groups. Once the older one is empty, new jobs join that one, and the group they leave
@@ -377,6 +381,7 @@ mod tests {
     use crate::fence::{FwTimes, StampSlot};
     use crate::file::{FileQuota, QuotaKind};
     use crate::uat::Uat;
+    use crate::v27_2_rt::{Tier3CursorGate, COMP_QUEUES, FS_QUEUES};
     use crate::vm::Vm;
     use kernel::device::{Bound, Device};
     use kernel::{bindings, drm, platform, uapi};
@@ -836,5 +841,173 @@ mod tests {
         /* A job that hangs does not keep the caller either. */
         let r: Result = retry_while_waiting(|| 1, || Err(ENOMEM));
         assert_eq!(r, Err(ENOMEM));
+    }
+
+    /// The M5 cell of a failed command still has the stamp before it. The driver then goes by the
+    /// newest stamp that was there, which must not be the failed command's.
+    #[test]
+    fn failed_m5_compute_keeps_memory_until_its_own_stamp() -> Result {
+        let rig = Rig::new()?;
+        let client = client()?;
+        let vm = rig.vm(&client)?;
+        let before = used(&client);
+
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+        let command = Command::start(&vm)?;
+        let slot = &command.slot;
+        assert!(slot.fail_entry(command.stamp, EIO));
+        assert_eq!(slot.retired_lockless(), command.stamp);
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+
+        /* As the recovery does before it restarts the GPU, and a second report of the error. */
+        for _ in 0..2 {
+            slot.retire_hardirq(slot.m5_compute_stamp(0), 1);
+        }
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+
+        slot.retire_hardirq(slot.m5_compute_stamp((command.stamp as u32) << 8), 1);
+        rig.reaper.flush();
+        assert_eq!(used(&client), before);
+        Ok(())
+    }
+
+    /// One slot for all clients, as on Tier 3, with the gate that reads the stamps.
+    fn tier3(vm: &Vm) -> Result<(Command, KBox<Tier3CursorGate>)> {
+        let command = Command::start(vm)?;
+        command.slot.expect_reached();
+        Ok((command, Tier3CursorGate::new_boxed(0, 0)?))
+    }
+
+    /// A failed render retires by its cursor, which moves before its stores are in memory.
+    #[test]
+    fn failed_tier3_render_keeps_memory_until_its_own_stamp() -> Result {
+        let rig = Rig::new()?;
+        let (client, other) = (client()?, client()?);
+        let (vm, other_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let before = used(&client);
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+
+        let (failed, mut gate) = tier3(&vm)?;
+        let slot = &failed.slot;
+        gate.push_render_q(failed.stamp, 2, 1, 1, 1);
+        let next = Command::push(slot, &other_vm)?;
+        gate.push_render_q(next, 3, 1, 2, 1);
+        assert_eq!(gate.mark_render_flight_failed(2, 1), Some(failed.stamp));
+        assert!(slot.mark_entry_failed(failed.stamp, EIO));
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+
+        /* Both cursors have moved. Queue 3 has its stamps, queue 2 has none. */
+        let queue = |stamp_2: u64| move |qi: usize| match qi {
+            2 => (1, stamp_2, stamp_2),
+            3 => (1, 1, 1),
+            _ => (0, 0, 0),
+        };
+        let (stamp, _) = gate.complete_render(slot, 2, queue(0), |_, _| {});
+        assert_eq!(stamp, next);
+        slot.retire_hardirq(stamp, 1);
+        assert_eq!(slot.in_flight(), 0);
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+        /* The other client's render is done, whatever became of the first one. */
+        assert!(!other_vm.jobs().running());
+
+        /* The stamp comes when no command is left in the slot. */
+        assert!(gate.render_open());
+        let _ = gate.complete_render(slot, 2, queue(1), |_, _| {});
+        rig.reaper.flush();
+        assert_eq!(used(&client), before);
+        assert!(!gate.render_open());
+        Ok(())
+    }
+
+    /// The last command of a queue fails, and nothing follows it.
+    #[test]
+    fn failed_tier3_compute_lets_go_without_another_command() -> Result {
+        let rig = Rig::new()?;
+        let client = client()?;
+        let vm = rig.vm(&client)?;
+        let before = used(&client);
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+
+        let (failed, mut gate) = tier3(&vm)?;
+        gate.push_compute(1, failed.stamp, 1);
+        assert!(failed.slot.mark_entry_failed(failed.stamp, EIO));
+        let (stamp, _) = gate.complete_compute(1, &failed.slot, 0, 0);
+        failed.slot.retire_hardirq(stamp, 1);
+        assert_eq!(failed.slot.in_flight(), 0);
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+
+        let _ = gate.complete_compute(1, &failed.slot, 1, failed.stamp);
+        rig.reaper.flush();
+        assert_eq!(used(&client), before);
+        Ok(())
+    }
+
+    /// A restart ends what was issued before it, and nothing that came after.
+    #[test]
+    fn a_tier3_restart_ends_only_what_it_saw() -> Result {
+        let rig = Rig::new()?;
+        let client = client()?;
+        let vm = rig.vm(&client)?;
+        let before = used(&client);
+
+        let (hung, mut gate) = tier3(&vm)?;
+        let slot = &hung.slot;
+        gate.push_render_q(hung.stamp, 0, 1, 1, 1);
+        let late = Command::push(slot, &vm)?;
+        gate.push_render_q(late, 1, 1, 2, 1);
+        slot.abort_all(EIO);
+        let retired = slot.retired_lockless();
+        gate.reset_after_abort([0; COMP_QUEUES], 2, [1; FS_QUEUES], [0; COMP_QUEUES], retired);
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+
+        let compute = Command::start(&vm)?;
+        let slots = core::array::from_fn(|_| compute.slot.clone());
+        compute.retire();
+        gate.settle_through(&slots, slot, ([0; COMP_QUEUES], hung.stamp));
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+
+        /* The later one has a stamp of its own. */
+        let _ = gate.complete_render(slot, 2, |qi| (1, 0, u64::from(qi == 1)), |_, _| {});
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+        let _ = gate.complete_render(slot, 2, |qi| (1, 1, u64::from(qi == 1)), |_, _| {});
+        rig.reaper.flush();
+        assert_eq!(used(&client), before);
+        Ok(())
+    }
+
+    #[test]
+    fn two_aborted_jobs_of_a_vm_both_count() -> Result {
+        let rig = Rig::new()?;
+        let client = client()?;
+        let vm = rig.vm(&client)?;
+        let before = used(&client);
+
+        let first = Command::start(&vm)?;
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+        /* In the other group than the first. */
+        let second = Command::push(&first.slot, &vm)?;
+        first.slot.abort_all(EIO);
+        first.retire();
+        rig.reaper.flush();
+        assert_eq!(used(&client), before + SIZE);
+
+        first.slot.retire_hardirq(second, 1);
+        rig.reaper.flush();
+        assert_eq!(used(&client), before);
+        assert!(!vm.jobs().running());
+        Ok(())
     }
 }
