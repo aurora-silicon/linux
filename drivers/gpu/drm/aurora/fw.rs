@@ -4442,11 +4442,30 @@ struct OwnedInitData {
 
 /// PMGR automatic PM on the GFX domain, for a firmware that gates the GPU through it
 /// ([`PoweredAccess::AutoPmHold`]).
-struct ClassicAutoPm {
+pub(crate) struct ClassicAutoPm {
     /// Turned on once the firmware was ready, and not withdrawn since.
-    enabled: bool,
+    pub(crate) enabled: bool,
     /// Live [`AutoPmHold`]s; automatic PM is off while there is one.
-    holds: u32,
+    pub(crate) holds: u32,
+}
+
+impl ClassicAutoPm {
+    /// Turns automatic PM on through `set`. While a hold is live its holder still needs the GPU
+    /// powered, so the last [`Self::release`] does it instead.
+    pub(crate) fn enable(&mut self, set: impl FnOnce() -> Result) -> Result {
+        if self.holds == 0 {
+            set()?;
+        }
+        self.enabled = true;
+        Ok(())
+    }
+
+    /// Ends one hold. The last one turns automatic PM back on through `set`, unless it was
+    /// withdrawn or paused meanwhile.
+    pub(crate) fn release(&mut self, set: impl FnOnce() -> Result) -> Result {
+        self.holds -= 1;
+        if self.holds == 0 && self.enabled { set() } else { Ok(()) }
+    }
 }
 
 /// Whether a [`read_while_powered`] caller got automatic PM held off.
@@ -4489,12 +4508,9 @@ impl Drop for AutoPmHold<'_> {
     fn drop(&mut self) {
         let fw = self.0;
         let mut state = fw.classic_auto_pm.lock();
-        state.holds -= 1;
-        if state.holds == 0 && state.enabled {
-            if let Err(e) = shim::set_auto_pm(fw.raw_dev, true) {
-                if let Some(dev) = fw.dev() {
-                    dev_warn!(dev, "PMGR automatic PM not restored: {:?}\n", e);
-                }
+        if let Err(e) = state.release(|| shim::set_auto_pm(fw.raw_dev, true)) {
+            if let Some(dev) = fw.dev() {
+                dev_warn!(dev, "PMGR automatic PM not restored: {:?}\n", e);
             }
         }
     }
@@ -5902,8 +5918,8 @@ impl Firmware {
     /// the GPU off while idle.
     fn enable_auto_pm(&self) {
         let mut state = self.classic_auto_pm.lock();
-        match shim::set_auto_pm(self.raw_dev, true) {
-            Ok(()) => state.enabled = true,
+        match state.enable(|| shim::set_auto_pm(self.raw_dev, true)) {
+            Ok(()) => {}
             Err(e) if e == EOPNOTSUPP => {}
             Err(e) => {
                 if let Some(dev) = self.dev() {
@@ -5918,6 +5934,18 @@ impl Firmware {
         let mut state = self.classic_auto_pm.lock();
         state.enabled = false;
         let _ = shim::set_auto_pm(self.raw_dev, false);
+    }
+
+    /// Turns PMGR automatic PM off across a deep sleep, which powers the GPU up and keeps it up
+    /// for the stop and the restart. [`Self::enable_auto_pm`] ends it.
+    fn pause_auto_pm(&self) -> Result {
+        let mut state = self.classic_auto_pm.lock();
+        match shim::set_auto_pm(self.raw_dev, false) {
+            Ok(()) => state.enabled = false,
+            Err(e) if e == EOPNOTSUPP => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// Holds PMGR automatic PM off, which powers the GPU up and keeps it up. Process context.
@@ -14133,6 +14161,22 @@ impl Firmware {
         }
     }
 
+    /// Saves the SGX SRAM and stops the firmware in `.prepare`. An error means it still runs.
+    fn stage_a_stop_now(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
+        // The stop saves the GFX word with automatic PM off, so the restart raises the domain
+        // to stay on until the SRAM is back and the firmware runs.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.pause_auto_pm()?; }
+        if let Some(sram) = self.spec.sleep_sram {
+            if self.sgx_base.is_null() { return Err(ENODEV); }
+            let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                unsafe { shim::readq(self.sgx_base.add(off)) }
+            })?;
+            *self.stage_a_sram.lock() = Some(snap);
+        }
+        shim::sleep_stop_now(self.raw_dev, crate::sleep::policy_flags(self.spec), peers)
+    }
+
     fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
         if !self.stage_a_mmio_supported() { return Err(ENODEV); }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
@@ -14142,25 +14186,12 @@ impl Firmware {
                 return Err(EBUSY);
             }
             if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-                if let Some(sram) = self.spec.sleep_sram {
-                    if self.sgx_base.is_null() {
-                        return Err(ENODEV);
-                    }
-                    let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
-                        // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
-                        unsafe { shim::readq(self.sgx_base.add(off)) }
-                    })?;
-                    *self.stage_a_sram.lock() = Some(snap);
+                let stopped = self.stage_a_stop_now(peers);
+                if stopped.is_err() {
+                    *self.stage_a_sram.lock() = None;
+                    if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
                 }
-                match shim::sleep_stop_now(
-                    self.raw_dev, crate::sleep::policy_flags(self.spec), peers,
-                ) {
-                    Ok(c) => return Ok(c),
-                    Err(e) => {
-                        *self.stage_a_sram.lock() = None;
-                        return Err(e);
-                    }
-                }
+                return stopped;
             }
             let runtime = if self.spec.is_tier3() {
                 let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
@@ -14837,6 +14868,8 @@ impl Firmware {
                 }
             }
         }
+        // As after a cold boot: only once the firmware is back and has its idle policy.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
         self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);

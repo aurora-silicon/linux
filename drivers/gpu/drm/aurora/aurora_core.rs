@@ -612,6 +612,36 @@ mod tests {
         eqs!(run(&[3, 3], 1, false) => (Some(Ok(7)), 0x1213));
     }
 
+    /// Automatic PM is never turned on under a live hold: the last hold to end does it.
+    #[test]
+    fn test_enable_auto_pm_waits_for_holds() {
+        use core::cell::Cell;
+        let sets = Cell::new(0u32);
+        let set = || { sets.set(sets.get() + 1); Ok(()) };
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 0 };
+        checks!(pm.enable(set).is_ok());
+        eqs!((pm.enabled, sets.get()) => (true, 1));
+
+        /* Enabled again after a sleep, with two register reads still under way. */
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 2 };
+        sets.set(0);
+        checks!(pm.enable(set).is_ok());
+        eqs!((pm.enabled, sets.get()) => (true, 0));
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (1, 0));
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (0, 1));
+
+        /* Paused or withdrawn under a hold: the hold leaves it off. */
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 1 };
+        sets.set(0);
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (0, 0));
+
+        /* PMGR refused: not on. */
+        checks!(pm.enable(|| Err(EBUSY)).is_err(), !pm.enabled);
+    }
+
     type AuxTable<'a> = (&'a [u64], &'a [[u32; chip::M5_PERF_TABLES]], u32);
     type M5Tables = (
         [u64; 14], [[u32; chip::M5_PERF_TABLES]; 14], [[u32; chip::M5_PERF_TABLES]; 14],
@@ -10935,6 +10965,27 @@ mod tests {
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
             Err(EOPNOTSUPP)
         );
+    }
+
+    /// The GPU is held powered across a sleep that saves the SGX SRAM when its firmware may power
+    /// it off while idle, wherever the firmware is stopped, and across no other sleep.
+    #[test]
+    fn test_sram_save_holds_gpu() {
+        let mut saving = 0;
+        for spec in chip::CHIPS.iter().filter(|s| s.is_classic()) {
+            let saves = spec.sleep_sram.is_some();
+            for stop in [chip::SleepStop::Prepare, chip::SleepStop::Commit] {
+                let mut held_on = *spec;
+                held_on.sleep_stop = stop;
+                held_on.flags &= !chip::CHIP_F_IDLE_POWER_OFF;
+                let mut idle_off = held_on;
+                idle_off.flags |= chip::CHIP_F_IDLE_POWER_OFF;
+                eqs!(sleep::stop_holds_gpu(&held_on) => false,
+                    sleep::stop_holds_gpu(&idle_off) => saves);
+            }
+            saving += u32::from(saves);
+        }
+        assert!(saving > 0);
     }
 
     /// A deep sleep that prepare is sure to refuse is vetoed first, and no other one is.
