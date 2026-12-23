@@ -145,7 +145,6 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.chip_family = 15,
 	.ane_type = 0xb0,
 	.hwx_subtype = 6,
-	.task_generation = 15,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
@@ -166,11 +165,8 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
 	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 };
 
 /*
@@ -199,7 +195,6 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.chip_family = 14,
 	.ane_type = 0x80,
 	.hwx_subtype = 5,
-	.task_generation = 14,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_MAILBOX,
 	.owner = ANE_FW_OWNER_AP,
@@ -222,11 +217,8 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x800000000, 0x8000d8000 },
 	.preload_size = { 0xd8000, 0x614000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
 	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 };
 
 /*
@@ -249,7 +241,6 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.chip_family = 15,
 	.ane_type = 0xc0,
 	.hwx_subtype = 6,
-	.task_generation = 15,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
@@ -274,11 +265,8 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
 	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 	.require_cold_boot = true,
 };
 
@@ -304,7 +292,6 @@ const struct ane_fw_platform ane_t6031_platform = {
 	.chip_family = 15,
 	.ane_type = 0xe0,
 	.hwx_subtype = 6,
-	.task_generation = 15,
 	.interrupt_count = 1,
 	.irq_role = ANE_FW_IRQ_UNKNOWN,
 	.owner = ANE_FW_OWNER_AP,
@@ -322,11 +309,8 @@ const struct ane_fw_platform ane_t6031_platform = {
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
-	.stream_mask = BIT(0),
 	.sleep_cold = true,
 	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 	.require_cold_boot = true,
 };
 
@@ -346,7 +330,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.chip_family = 16,
 	.ane_type = 0x110,
 	.hwx_subtype = 7,
-	.task_generation = 17,
 	.interrupt_count = 1,
 	/* J616s IRQ 1054 drains replies and events from all F2H channels. */
 	.irq_role = ANE_FW_IRQ_CHANNELS,
@@ -369,7 +352,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.power_count = ARRAY_SIZE(ane_h16_power_words),
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
-	.stream_mask = BIT(0) | BIT(11),
 	/*
 	 * System sleep cycles the engine cold and replays every program.
 	 * The warm path stays off: on 25G83 the J616s firmware does not take
@@ -378,8 +360,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	 */
 	.sleep_cold = true,
 	.boot_qualified = true,
-	.firmware_preloaded = true,
-	.safe_reset = false,
 	.pmp_report = "apple,t6041-pmp-v2-report",
 };
 
@@ -396,7 +376,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.chip_family = 16,						\
 	.ane_type = 0x100,						\
 	.hwx_subtype = 7,						\
-	.task_generation = 17,						\
 	.interrupt_count = 2,						\
 	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
@@ -420,12 +399,9 @@ const struct ane_fw_platform ane_h16_platform = {
 	.dapf_offset = 0x10000,						\
 	.dapf_size = SZ_16K,						\
 	.dapf_count = 5,						\
-	.stream_mask = BIT(0) | BIT(11),				\
 	/* System sleep cycles the engine cold and replays every program, as on T6041. */ \
 	.sleep_cold = true,						\
 	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	.pmp_report = "apple,t8132-pmp-v2-report"
 
 /*
@@ -456,7 +432,6 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.chip_family = 17,						\
 	.ane_type = 0x200,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	/* T8140 IRQ 0 drains replies and events from all F2H channels. */	\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
@@ -474,10 +449,7 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
 	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -600,7 +572,6 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.chip_family = 17,						\
 	.ane_type = 0x220,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -618,10 +589,7 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
 	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* Exclave mode at boot, cold sleep cycle and parked start. */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -785,7 +753,6 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.chip_family = 17,						\
 	.ane_type = 0x210,						\
 	.hwx_subtype = 9,						\
-	.task_generation = 19,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -802,9 +769,6 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.stream_mask = BIT(0),						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	/* Exclave mode at boot, cold sleep cycle and parked start. */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -887,7 +851,6 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.chip_family = 18,						\
 	.ane_type = 0x310,						\
 	.hwx_subtype = 11,						\
-	.task_generation = 20,						\
 	.interrupt_count = 2,						\
 	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
@@ -900,10 +863,7 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.doorbell = 0x18a4000,						\
 	.irq_status = 0x18ac000,					\
 	.irq_ack = 0x18b0000,						\
-	.stream_mask = BIT(0),						\
 	.boot_qualified = true,						\
-	.firmware_preloaded = true,					\
-	.safe_reset = false,						\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
 	.sleep_warm = false,						\
