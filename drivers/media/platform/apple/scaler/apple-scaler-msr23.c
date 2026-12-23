@@ -347,7 +347,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  * @rgb: R'G'B' (else Y'CbCr or grey)
  * @grey: luma only
  * @lossless: Apple lossless compressed 4:2:0 tile layout
- * @interchange: Apple Interchange compressed 4:2:0 tile layout (read side only)
+ * @interchange: Apple Interchange compressed 4:2:0 tile layout
  * @sub: chroma subsampling code (0 4:4:4, 1 4:2:2, 3 4:2:0)
  * @code: memory format code of plane 0 and of the chroma plane
  * @swizzle: component order (0 identity, else CbCr)
@@ -423,7 +423,7 @@ static void msr23_side(u32 *img, const struct msr23_pic *p, const struct v4l2_re
 
 	for (i = 0; i < 2; i++)
 		W(img, b + 4 + 4 * i, (dst ? 0x8000 : 0) | f->code[i]);
-	if (f->lossless || (!dst && f->interchange)) {
+	if (f->lossless || f->interchange) {
 		W(img, b + 0xc, (dst ? 0x8000 : 0) | 0x40);
 		if (!dst)
 			W(img, b + 0x10, 0x40);
@@ -663,7 +663,7 @@ int msr23_check(const struct msr23_job *job)
 	s = msr23_fmt(sp->fourcc);
 	d = msr23_fmt(dp->fourcc);
 
-	if (!s || !d || d->interchange ||
+	if (!s || !d ||
 	    !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
 	    !msr23_strides_ok(sp, s) || !msr23_strides_ok(dp, d))
 		return -EINVAL;
@@ -677,7 +677,7 @@ int msr23_check(const struct msr23_job *job)
 	if (!msr23_region_ok(sp, &c) || !msr23_region_ok(dp, &o))
 		return -EINVAL;
 	/* Compressed tiles cannot be addressed at an arbitrary pixel compose offset. */
-	if (d->lossless &&
+	if ((d->lossless || d->interchange) &&
 	    (o.left || o.top || o.width != dp->width || o.height != dp->height))
 		return -EINVAL;
 	msr23_turned(job, &c, &sw, &sh);
@@ -1101,7 +1101,7 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	whole = (struct v4l2_rect){ 0, 0, o.width, o.height };
 	msr23_side(img, &sub, &whole, d, true);
 	ybpp = msr23_ybpp(d);
-	if (d->lossless) {
+	if (d->lossless || d->interchange) {
 		out->dst_off[0] = 0;
 		out->dst_off[1] = 0;
 	} else {

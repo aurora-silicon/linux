@@ -1981,11 +1981,11 @@ static void asc_test_msr23_lossless(struct kunit *test)
 }
 
 /*
- * Apple Interchange (AX12, AX03) as an MSR23 source: the layout AVD writes
+ * Apple Interchange (AX12, AX03) on MSR23: the layout AVD writes
  * (fill_ix_comp(): 7680x4320 10-bit has Y metadata at 41472000, CbCr at
- * 43569152, CbCr metadata at 64305152 and ends at 64829440), the OUTPUT-only
- * negotiation, and the RDMA format words, which take the compressed read
- * path of the lossless formats.
+ * 43569152, CbCr metadata at 64305152 and ends at 64829440), negotiation on
+ * both queues of MSR23 (never the MMIO engines), and the RDMA and WDMA
+ * format and compression words.
  */
 static void asc_test_msr23_interchange(struct kunit *test)
 {
@@ -2029,7 +2029,7 @@ static void asc_test_msr23_interchange(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, g.y_pitch);
 	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, g.bytes);
 
-	/* CAPTURE: no Interchange writer, so the default takes its place */
+	/* CAPTURE: MSR23 writes Interchange in the same single-buffer layout */
 	ref = pix;
 	pix = (struct v4l2_pix_format_mplane){
 		.width = 1920,
@@ -2037,9 +2037,12 @@ static void asc_test_msr23_interchange(struct kunit *test)
 		.pixelformat = V4L2_PIX_FMT_APPLE_AX12,
 	};
 	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12, true), 0);
-	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_APPLE_AX12);
+	KUNIT_EXPECT_EQ(test, pix.num_planes, (u8)1);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, g.y_pitch);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, g.bytes);
 
-	/* the MMIO engines never offer it */
+	/* the MMIO engines never offer it on either queue */
 	pix = (struct v4l2_pix_format_mplane){
 		.width = 1920,
 		.height = 1080,
@@ -2047,29 +2050,45 @@ static void asc_test_msr23_interchange(struct kunit *test)
 	};
 	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12M, false), 0);
 	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_NV12M);
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 1920,
+		.height = 1080,
+		.pixelformat = V4L2_PIX_FMT_APPLE_AX03,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12M, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_NV12M);
 
-	/* AX12 -> NV12: RDMA codes and compression words, tile-row pitches */
+	/* AX12 -> AX12: RDMA and WDMA codes, compression words, tile-row pitches */
 	job.src = (struct msr23_pic){
 		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
 		.width = 1920,
 		.height = 1080,
 		.stride = { g.y_pitch, g.c_pitch },
 	};
-	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	job.dst = job.src;
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 	KUNIT_EXPECT_EQ(test, out.planes[0], (u8)2);
+	KUNIT_EXPECT_EQ(test, out.planes[1], (u8)2);
+	KUNIT_EXPECT_EQ(test, out.dst_off[0], 0U);
+	KUNIT_EXPECT_EQ(test, out.dst_off[1], 0U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x4), 0x78U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x8), 0x46U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0xc), 0x40U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x10), 0x40U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x58), g.y_pitch);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x5c), g.c_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x4), 0x8078U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x8), 0x8046U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0xc), 0x8040U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x10), 0U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x40), g.y_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x44), g.c_pitch);
 
 	/* a linear stride is not the tile layout */
 	job.src.stride[0] = 1920;
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 
-	/* AX03 -> P010: the 10-bit codes */
+	/* AX03 -> AX03: the 10-bit RDMA and WDMA codes */
 	memset(img, 0, MSR23_IMG_LEN);
 	asc_interchange_geom(1920, 1080, true, &g);
 	job.src = (struct msr23_pic){
@@ -2078,15 +2097,22 @@ static void asc_test_msr23_interchange(struct kunit *test)
 		.height = 1080,
 		.stride = { g.y_pitch, g.c_pitch },
 	};
-	msr23_pic(&job.dst, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	job.dst = job.src;
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x4), 0x7cU);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x8), 0x61U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x58), g.y_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x4), 0x807cU);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x8), 0x8061U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0xc), 0x8040U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x40), g.y_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x44), g.c_pitch);
 
-	/* never a destination */
-	job.dst = job.src;
-	msr23_pic(&job.src, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	/* Interchange destination refuses a linear stride or partial compose rect */
+	job.dst.stride[0] = 3840;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.dst.stride[0] = g.y_pitch;
+	job.compose = (struct v4l2_rect){ 2, 0, 1918, 1080 };
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 }
 
