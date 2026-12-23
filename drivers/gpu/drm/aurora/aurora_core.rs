@@ -10329,6 +10329,53 @@ mod tests {
                 fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
     }
 
+    /// The first segment of a split pass visits empty tiles if it has to write depth or stencil
+    /// that the pass doesn't load. The other segments and an unsplit pass don't depend on that.
+    #[test]
+    fn test_hal200_split_render_fills_depth_stencil() {
+        const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+        const TILE_MODE_REG: u32 = 0x10039;
+        const Z: u64 = 0x5a_ff00_0000;
+        const S: u64 = 0x5a_ff80_0000;
+        const Z_LOAD: u64 = 1 << 15;
+        const S_LOAD: u64 = 1 << 14;
+        let (mut ta, mut fs) = (kbuf!(0x9c0), kbuf!(0x2240));
+        for encode in [cmd::encode_sksm_render_g17p, cmd::encode_sksm_render_v25g83] {
+            for (render_flags, depth_base, stencil_base, zls_ctrl, fills) in [
+                (0, 0, 0, 0, false),
+                (0, Z, 0, 0, true),
+                (0, Z, 0, Z_LOAD, false),
+                (0, 0, S, 0, true),
+                (0, 0, S, S_LOAD, false),
+                (0, Z, S, Z_LOAD, true),
+                (0, Z, S, S_LOAD, true),
+                (0, Z, S, Z_LOAD | S_LOAD, false),
+                (EMPTY, 0, 0, 0, true),
+                (EMPTY, Z, 0, Z_LOAD, true),
+            ] {
+                let pkt = uapi::drm_aurora_pkt_render {
+                    width_px: 256, height_px: 256, layers: 1, samples: 4, sample_size_bytes: 4,
+                    utile_width_px: 32, utile_height_px: 32, render_flags, depth_base,
+                    stencil_base, zls_ctrl, ..Default::default()
+                };
+                encode(&mut ta, &mut fs, &render_args(&pkt));
+                let empty = |start, count_at| {
+                    let regs = desc_regs_at(&fs, start, count_at);
+                    let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
+                    let mode = modes.next();
+                    checks!(modes.next().is_none());
+                    mode.map(|m| (m & !(1 << 16), m & (1 << 16) != 0))
+                };
+                eqs!(
+                    empty(0x0a0, 0x7a8) => Some((0x280, render_flags == EMPTY)), // not split
+                    empty(0x7c0, 0xec8) => Some((0x280, fills)),                 // first
+                    empty(0xee0, 0x15e8) => Some((0x280, false)),                // in between
+                    empty(0x1600, 0x1d08) => Some((0x280, true))                 // last
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_g17p_render_ray_words_and_kick() {
         use cmd::SksmRenderArgs as RA;
