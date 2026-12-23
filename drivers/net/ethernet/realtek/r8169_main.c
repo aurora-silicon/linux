@@ -83,7 +83,7 @@
 #define R8169_TX_START_THRS	(2 * R8169_TX_STOP_THRS)
 #define R8169_MAX_RX_QUEUES	8
 #define R8169_DEFAULT_RX_QUEUES	1
-#define R8169_MAX_TX_QUEUES	1
+#define R8169_MAX_TX_QUEUES	8
 #define R8127_MAX_NUM_IRQVEC	32
 #define R8127_MIN_NUM_IRQVEC	30
 #define R8169_IRQ_DEFAULT	1
@@ -101,6 +101,7 @@
 #define OCP_STD_PHY_BASE	0xa400
 
 #define RTL_CFG_NO_GBIT	1
+#define RTL_CFG_MULTI_TX	2
 
 /* write/read MMIO register */
 #define RTL_W8(tp, reg, val8)	writeb((val8), tp->mmio_addr + (reg))
@@ -284,7 +285,7 @@ static const struct pci_device_id rtl8169_pci_tbl[] = {
 	{ PCI_DEVICE_SUB(0x0001, 0x8168, PCI_ANY_ID, 0x2410) },
 	{ PCI_VDEVICE(REALTEK,	0x8125) },
 	{ PCI_VDEVICE(REALTEK,	0x8126) },
-	{ PCI_VDEVICE(REALTEK,	0x8127) },
+	{ PCI_VDEVICE(REALTEK,	0x8127), .driver_data = RTL_CFG_MULTI_TX },
 	{ PCI_VDEVICE(REALTEK,	0x3000) },
 	{ PCI_VDEVICE(REALTEK,	0x5000) },
 	{ PCI_VDEVICE(REALTEK,	0x0e10) },
@@ -483,6 +484,7 @@ enum rtl8125_registers {
 	TxPoll_8125		= 0x90,
 	LEDSEL3			= 0x96,
 	MAC0_BKP		= 0x19e0,
+	TNPDS_Q1_LOW		= 0x2100,
 	RDSAR_Q1_LOW		= 0x4000,
 	RSS_CTRL_8125		= 0x4500,
 	Q_NUM_CTRL_8125		= 0x4800,
@@ -695,6 +697,9 @@ enum rtl_tx_desc_bit_1 {
 };
 
 /* MAC OCP descriptor selector on RTL8127A. */
+/* The TX queue count is encoded as log2, independently of RX. */
+#define RTL8127_TX_Q_CTRL		0xe63e
+#define RTL8127_TX_Q_NUM_MASK		GENMASK(11, 10)
 #define RTL8127_TX_DESC_FORMAT		0xeb58
 #define RTL8127_TX_DESC_MASK		GENMASK(1, 0)
 #define RTL8127_TX_DESC_V3		BIT(1)
@@ -2439,8 +2444,8 @@ static void rtl8127_write_miti(struct rtl8169_private *tp)
 	for (int q = 0; q < tp->num_rx_rings; q++)
 		RTL_W8(tp, RTL8127_RX_MITI(q), tp->rx_miti);
 
-	/* The driver uses TX queue 0, even though its vector is 8. */
-	RTL_W8(tp, RTL8127_TX_MITI(0), tp->tx_miti);
+	for (int q = 0; q < tp->num_tx_rings; q++)
+		RTL_W8(tp, RTL8127_TX_MITI(q), tp->tx_miti);
 }
 
 static bool rtl8127_has_miti(struct rtl8169_private *tp)
@@ -3363,8 +3368,14 @@ static void rtl_set_rx_tx_desc_registers(struct rtl8169_private *tp)
 	 * register to be written before TxDescAddrLow to work.
 	 * Switching from MMIO to I/O access fixes the issue as well.
 	 */
-	RTL_W32(tp, TxDescStartAddrHigh, ((u64)tp->tx_ring[0].tx_phy_addr) >> 32);
-	RTL_W32(tp, TxDescStartAddrLow, ((u64)tp->tx_ring[0].tx_phy_addr) & DMA_BIT_MASK(32));
+	for (int i = 0; i < tp->num_tx_rings; i++) {
+		u32 reg = i ? TNPDS_Q1_LOW + (i - 1) * 8 : TxDescStartAddrLow;
+		dma_addr_t dma = tp->tx_ring[i].tx_phy_addr;
+
+		RTL_W32(tp, reg + 4, upper_32_bits(dma));
+		RTL_W32(tp, reg, lower_32_bits(dma));
+	}
+
 	RTL_W32(tp, RxDescAddrHigh, ((u64)ring->rx_phy_addr) >> 32);
 	RTL_W32(tp, RxDescAddrLow,
 		((u64)ring->rx_phy_addr) & DMA_BIT_MASK(32));
@@ -4644,6 +4655,8 @@ static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 	rtl_set_def_aspm_entry_latency(tp);
 	rtl_hw_start_8125_common(tp);
 
+	r8168_mac_ocp_modify(tp, RTL8127_TX_Q_CTRL, RTL8127_TX_Q_NUM_MASK,
+			     FIELD_PREP(RTL8127_TX_Q_NUM_MASK, ilog2(tp->num_tx_rings)));
 	r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT, RTL8127_TX_DESC_MASK,
 			     RTL8127_TX_DESC_V3);
 
@@ -5082,7 +5095,8 @@ static void rtl8169_napi_disable(struct rtl8169_private *tp)
 	if (tp->irq_nvecs > 1) {
 		for (int i = 0; i < tp->num_rx_rings; i++)
 			napi_disable(&tp->rtl8169_napi[i]);
-		napi_disable(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES]);
+		for (int i = 0; i < tp->num_tx_rings; i++)
+			napi_disable(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES + i]);
 	} else {
 		napi_disable(&tp->rtl8169_napi[0]);
 	}
@@ -5093,7 +5107,8 @@ static void rtl8169_napi_enable(struct rtl8169_private *tp)
 	if (tp->irq_nvecs > 1) {
 		for (int i = 0; i < tp->num_rx_rings; i++)
 			napi_enable(&tp->rtl8169_napi[i]);
-		napi_enable(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES]);
+		for (int i = 0; i < tp->num_tx_rings; i++)
+			napi_enable(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES + i]);
 	} else {
 		napi_enable(&tp->rtl8169_napi[0]);
 	}
@@ -5153,7 +5168,7 @@ static void rtl8169_rx_desc_reset(struct rtl8169_private *tp)
 
 static void rtl_reset_work(struct rtl8169_private *tp)
 {
-	netif_stop_queue(tp->dev);
+	netif_tx_disable(tp->dev);
 
 	rtl8169_cleanup(tp);
 
@@ -5604,6 +5619,10 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 err_dma_1:
 	rtl8169_unmap_tx_skb(tp, ring, entry);
 err_dma_0:
+	/* Do not strand a previous packet batched with xmit_more. */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+	    READ_ONCE(ring->dirty_tx) != ring->cur_tx)
+		rtl8169_doorbell(tp, q);
 	dev_kfree_skb_any(skb);
 	dev->stats.tx_dropped++;
 	return NETDEV_TX_OK;
@@ -5993,6 +6012,12 @@ out:
 	return IRQ_HANDLED;
 }
 
+static bool rtl8127_data_vector(const struct rtl8169_private *tp, unsigned int i)
+{
+	return i < tp->num_rx_rings ||
+	       (i >= R8169_MAX_RX_QUEUES && i - R8169_MAX_RX_QUEUES < tp->num_tx_rings);
+}
+
 static void rtl8169_free_one_irq(struct rtl8169_private *tp, int i)
 {
 	struct pci_dev *pdev = tp->pci_dev;
@@ -6003,7 +6028,7 @@ static void rtl8169_free_one_irq(struct rtl8169_private *tp, int i)
 	napi = &tp->rtl8169_napi[i];
 
 	if (tp->irq_nvecs > 1) {
-		if (i < tp->num_rx_rings || i == R8169_MAX_RX_QUEUES)
+		if (rtl8127_data_vector(tp, i))
 			free_irq(irq, napi);
 		else if (i == MSIX_ID_VEC_MAP_LINKCHG)
 			free_irq(irq, tp);
@@ -6083,8 +6108,7 @@ static int rtl8169_request_irq(struct rtl8169_private *tp)
 		irq = pci_irq_vector(pdev, i);
 
 		if (tp->irq_nvecs > 1) {
-			/* RX: 0~7, TX: 8*/
-			if (i < tp->num_rx_rings || i == R8169_MAX_RX_QUEUES)
+			if (rtl8127_data_vector(tp, i))
 				rc = request_irq(irq, rtl8169_interrupt_msix,
 						 irqflags, dev->name, napi);
 			else if (i == MSIX_ID_VEC_MAP_LINKCHG)
@@ -6135,7 +6159,7 @@ static void rtl_task(struct work_struct *work)
 	if (test_and_clear_bit(RTL_FLAG_TASK_RESET_PENDING, tp->wk.flags)) {
 reset:
 		rtl_reset_work(tp);
-		netif_wake_queue(tp->dev);
+		netif_tx_wake_all_queues(tp->dev);
 	}
 }
 
@@ -6235,9 +6259,11 @@ static void rtl8169_down(struct rtl8169_private *tp)
 	/* The v3 selector survives MAC reset. Clear it once DMA has
 	 * stopped so a subsequent legacy driver can transmit safely.
 	 */
-	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80) {
 		r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT,
 				     RTL8127_TX_DESC_MASK, 0);
+		r8168_mac_ocp_modify(tp, RTL8127_TX_Q_CTRL, RTL8127_TX_Q_NUM_MASK, 0);
+	}
 
 	rtl_disable_exit_l1(tp);
 	rtl_prepare_power_down(tp);
@@ -6268,7 +6294,7 @@ static int rtl8169_close(struct net_device *dev)
 	pm_runtime_get_sync(&pdev->dev);
 
 	phylink_stop(tp->phylink);
-	netif_stop_queue(dev);
+	netif_tx_stop_all_queues(dev);
 	rtl8169_down(tp);
 	for (int i = 0; i < tp->num_rx_rings; i++)
 		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
@@ -6292,7 +6318,8 @@ static void rtl8169_netpoll(struct net_device *dev)
 	if (tp->irq_nvecs > 1) {
 		for (int i = 0; i < tp->num_rx_rings; i++)
 			rtl8169_interrupt_msix(0, &tp->rtl8169_napi[i]);
-		rtl8169_interrupt_msix(0, &tp->rtl8169_napi[R8169_MAX_RX_QUEUES]);
+		for (int i = 0; i < tp->num_tx_rings; i++)
+			rtl8169_interrupt_msix(0, &tp->rtl8169_napi[R8169_MAX_RX_QUEUES + i]);
 	} else {
 		rtl8169_interrupt(0, &tp->rtl8169_napi[0]);
 	}
@@ -6329,7 +6356,7 @@ static int rtl_open(struct net_device *dev)
 	rtl8169_up(tp);
 	phylink_start(tp->phylink);
 	rtl8169_init_counter_offsets(tp);
-	netif_start_queue(dev);
+	netif_tx_start_all_queues(dev);
 out:
 	pm_runtime_put_sync(&pdev->dev);
 
@@ -6505,16 +6532,21 @@ static void rtl_shutdown(struct pci_dev *pdev)
 		pci_prepare_to_sleep(pdev);
 }
 
-static void r8169_free_napi(struct rtl8169_private *tp)
+static void r8169_del_napi(struct rtl8169_private *tp)
 {
 	if (tp->irq_nvecs > 1) {
 		for (int i = 0; i < tp->num_rx_rings; i++)
 			netif_napi_del(&tp->rtl8169_napi[i]);
-		netif_napi_del(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES]);
+		for (int i = 0; i < tp->num_tx_rings; i++)
+			netif_napi_del(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES + i]);
 	} else {
 		netif_napi_del(&tp->rtl8169_napi[0]);
 	}
+}
 
+static void r8169_free_napi(struct rtl8169_private *tp)
+{
+	r8169_del_napi(tp);
 	kfree(tp->rtl8169_napi);
 }
 
@@ -6567,7 +6599,9 @@ static const struct net_device_ops rtl_netdev_ops = {
 static void rtl_set_irq_mask(struct rtl8169_private *tp)
 {
 	if (tp->irq_nvecs > 1) {
-		tp->irq_mask = ISRIMR_LINKCHG | ISRIMR_TOK_Q0;
+		tp->irq_mask = ISRIMR_LINKCHG;
+		for (int i = 0; i < tp->num_tx_rings; i++)
+			tp->irq_mask |= ISRIMR_TOK_Q0 << i;
 		for (int i = 0; i < tp->num_rx_rings; i++)
 			tp->irq_mask |= ISRIMR_ROK_Q0 << i;
 	} else {
@@ -7196,10 +7230,7 @@ static int rtl8169_poll_msix_tx(struct napi_struct *napi, int budget)
 
 	tp = netdev_priv(dev);
 
-	/* Currently r8169 only supports a single Tx ring.
-	 * Therefore, we don't need a per-ring Tx processing loop here.
-	 */
-	rtl_tx(dev, tp, 0, budget);
+	rtl_tx(dev, tp, napi - tp->rtl8169_napi - R8169_MAX_RX_QUEUES, budget);
 
 	if (budget && napi_complete_done(napi, 0))
 		rtl8169_enable_hw_interrupt_msix(tp, (int)(napi - tp->rtl8169_napi));
@@ -7223,16 +7254,41 @@ static void r8169_init_napi(struct rtl8169_private *tp)
 			netif_napi_set_irq(&tp->rtl8169_napi[i],
 					   pci_irq_vector(tp->pci_dev, i));
 		}
-		netif_napi_add_tx(tp->dev,
-				  &tp->rtl8169_napi[R8169_MAX_RX_QUEUES],
-				  rtl8169_poll_msix_tx);
-		netif_napi_set_irq(&tp->rtl8169_napi[R8169_MAX_RX_QUEUES],
-				   pci_irq_vector(tp->pci_dev, R8169_MAX_RX_QUEUES));
+		for (int i = 0; i < tp->num_tx_rings; i++) {
+			int vec = R8169_MAX_RX_QUEUES + i;
+			struct napi_struct *napi = &tp->rtl8169_napi[vec];
+
+			netif_napi_add_tx(tp->dev, napi, rtl8169_poll_msix_tx);
+			netif_napi_set_irq(napi, pci_irq_vector(tp->pci_dev, vec));
+		}
 	} else {
 		netif_napi_add(tp->dev, &tp->rtl8169_napi[0], rtl8169_poll);
 		netif_napi_set_irq(&tp->rtl8169_napi[0],
 				   pci_irq_vector(tp->pci_dev, 0));
 	}
+}
+
+static int rtl8127_set_channels(struct net_device *dev, struct ethtool_channels *ch)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+	int err;
+
+	if (netif_running(dev))
+		return -EBUSY;
+	if (ch->combined_count || ch->other_count != 1 ||
+	    ch->rx_count != tp->num_rx_rings ||
+	    !is_power_of_2(ch->tx_count) || ch->tx_count > dev->num_tx_queues)
+		return -EINVAL;
+
+	err = netif_set_real_num_queues(dev, ch->tx_count, ch->rx_count);
+	if (err)
+		return err;
+
+	r8169_del_napi(tp);
+	tp->num_tx_rings = ch->tx_count;
+	rtl_set_irq_mask(tp);
+	r8169_init_napi(tp);
+	return 0;
 }
 
 static void rtl8169_get_channels(struct net_device *dev,
@@ -7242,10 +7298,10 @@ static void rtl8169_get_channels(struct net_device *dev,
 
 	if (tp->irq_nvecs > 1) {
 		ch->max_rx = tp->hw_supp_num_rx_queues;
-		ch->max_tx = 1;
+		ch->max_tx = dev->num_tx_queues;
 		ch->max_other = 1;
 		ch->rx_count = tp->num_rx_rings;
-		ch->tx_count = 1;
+		ch->tx_count = tp->num_tx_rings;
 		ch->other_count = 1;
 	} else {
 		ch->max_combined = 1;
@@ -7291,6 +7347,7 @@ static const struct ethtool_ops rtl8127_ethtool_ops = {
 };
 
 static const struct ethtool_ops rtl8127_msix_ethtool_ops = {
+	.set_channels		= rtl8127_set_channels,
 	.get_rx_ring_count	= rtl8127_get_rx_ring_count,
 	.get_rxfh_key_size	= rtl8127_rss_key_size,
 	.get_rxfh_indir_size	= rtl8127_indir_size,
@@ -7310,13 +7367,13 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	struct rtl8169_private *tp;
 	int jumbo_max, region, rc;
 	struct net_device *dev;
+	unsigned int max_tx;
 	u32 txconfig;
 	u32 xid;
 
-	dev = devm_alloc_etherdev_mqs(&pdev->dev, sizeof(*tp),
-				      R8169_MAX_TX_QUEUES,
-				      R8169_MAX_RX_QUEUES);
-
+	/* Reserve the queue slots before the XID and MSI-X vector count are known. */
+	max_tx = ent->driver_data == RTL_CFG_MULTI_TX ? R8169_MAX_TX_QUEUES : 1;
+	dev = devm_alloc_etherdev_mqs(&pdev->dev, sizeof(*tp), max_tx, R8169_MAX_RX_QUEUES);
 	if (!dev)
 		return -ENOMEM;
 
@@ -7508,7 +7565,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (jumbo_max)
 		dev->max_mtu = jumbo_max;
 
-	rc = netif_set_real_num_queues(tp->dev, 1, tp->num_rx_rings);
+	rc = netif_set_real_num_queues(dev, tp->num_tx_rings, tp->num_rx_rings);
 	if (rc < 0)
 		return dev_err_probe(&pdev->dev, rc, "set tx/rx num failure\n");
 
