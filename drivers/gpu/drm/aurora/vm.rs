@@ -51,7 +51,6 @@ const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
 
 const COMPUTE_POOL_BYTES: usize = 0x0200_0000;
-pub(crate) const COMPUTE_STATE_BYTES: usize = 0x0002_0000;
 pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000;
 const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
@@ -794,28 +793,6 @@ pub(crate) fn encode_classic_compute_uma_manager(
 pub(crate) struct ClassicScsFw {
     desc: FwObj,
     counter: FwObj,
-}
-
-const UMA_COUNTER_OFF: usize = 0x100;
-
-pub(crate) fn init_classic_base_manager_with_counter(
-    bytes: &mut [u8], desc_va: u64, counter_va: u64,
-) {
-    encode_classic_compute_uma_manager(
-        bytes,
-        desc_va,
-        1,
-        C_STATE_GVA,
-        C_LIST_GVA,
-        counter_va,
-        UMA_SEEDS as u32,
-        crate::rt::classic::freelist_records(UMA_SEEDS as u32),
-    );
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
-    init_classic_base_manager_with_counter(bytes, va, va + UMA_COUNTER_OFF as u64);
 }
 
 struct ClassicScsUnit {
@@ -2910,36 +2887,6 @@ impl Vm {
 
     fn zero_internal(mem: &PinnedPages, len: usize) -> Result {
         mem.zero(0, len)
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn seed_uma_tables(
-        state: &PinnedPages,
-        list: &PinnedPages,
-        pool_gva: u64,
-    ) -> Result {
-        const CHUNK: usize = 0x1000;
-        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
-        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
-        for (mem, bytes, is_list) in [
-            (state, COMPUTE_STATE_BYTES, false),
-            (list, COMPUTE_LIST_BYTES, true),
-        ] {
-            let mut at = 0usize;
-            while at < bytes {
-                let n = (bytes - at).min(CHUNK);
-                for i in 0..n / 8 {
-                    put_u64(
-                        &mut chunk,
-                        i * 8,
-                        classic_uma_seed_qword(is_list, at / 8 + i, pool_gva),
-                    );
-                }
-                mem.write(at, &chunk[..n])?;
-                at += n;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn encode_classic_uma_manager_sized(
