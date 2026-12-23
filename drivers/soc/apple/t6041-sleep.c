@@ -1808,9 +1808,19 @@ static int t6041_sleep_begin(suspend_state_t state)
 	return 0;
 }
 
-/* Asked before anything is frozen: a deep sleep a driver would refuse goes to s2idle. */
+/*
+ * Asked before anything is frozen: .enter refuses a sleep the enclave has no request
+ * for, after every device has suspended, and a deep sleep a driver would refuse goes
+ * to s2idle instead.
+ */
 static bool t6041_sleep_deep_vetoed(void)
 {
+	if (!apple_sleep_enclave_is_bound()) {
+		if (t6041_sleep)
+			dev_info(t6041_sleep->dev,
+				 "deep sleep vetoed: apple_sep PM is not registered\n");
+		return true;
+	}
 	return apple_sleep_driver_vetoes_deep(t6041_sleep->dev);
 }
 
