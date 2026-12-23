@@ -8,9 +8,10 @@
  * loaded and waiting for an RTKit wake (apple,rtkit-wake). This adopts or
  * wakes that session, stops the AFK endpoints the bootloader left running
  * and starts the iBoot (disp0-service or dispext-service), DPAV and DPTX
- * port endpoints, reconnects the DPTX port and asserts HPD, then registers
- * a DRM device whose flips are iBoot SET_SURFACE calls (iboot_drm.c), in
- * the order the bootloader brings the display up.
+ * port endpoints, connects the DPTX port and asserts HPD unless the firmware
+ * still has the bootloader's sink, then registers a DRM device whose flips
+ * are iBoot SET_SURFACE calls (iboot_drm.c), in the order the bootloader
+ * brings the display up.
  */
 
 #include <kunit/static_stub.h>
@@ -591,10 +592,16 @@ int dcp_iboot_get_modes(struct dcp_iboot *ib)
  * Wait until the firmware reports a sink with modes, as the bootloader does.
  * Nothing on the iBoot interface announces the sink, so GET_HPD is asked
  * every 100 ms; the J873g ports took 268 to 328 ms after power on.
+ *
+ * The HDMI converter needs the firmware's help while it trains an FRL link to
+ * the sink (HDMI 2.1). Its requests do not show on the HPD line, so pass one on
+ * each time once the DP link runs at HBR3, as dcp-hdmi.c does: without them
+ * every training fails, and the modes come only after 6 s, for TMDS.
  */
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	struct t8152_display *disp = &ib->disp;
 	u32 timings = 0, colors = 0;
 	int hpd;
 
@@ -606,6 +613,9 @@ int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
 			return 0;
 		}
 		msleep(100);
+		if ((disp->hdmi || disp->on_hdmi) &&
+		    READ_ONCE(disp->port[0].link_rate) == LINK_RATE_HBR3)
+			t8152_dptx_sink_irq(disp, 0);
 	} while (time_before(jiffies, timeout));
 
 	dev_err(ib->dcp->dev, "no sink (hpd %d, %u timing, %u color modes)\n", hpd,
@@ -928,12 +938,27 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	if (disp->usbc)
 		sink = false;
 	if (sink) {
-		ret = t8152_dptx_connect(disp, 0);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX connect failed\n");
-		ret = t8152_dptx_set_hpd(disp, 0, true);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		u32 timings = 0, colors = 0;
+		bool kept;
+
+		/*
+		 * The bootloader stops its endpoints but leaves the port
+		 * connected, and the firmware keeps the sink. Connecting the
+		 * port again makes it bring the sink up anew while it still
+		 * reports the old one, and SET_MODE fails until that is done:
+		 * 6.2 s with a TV on a J873g, longer than it is retried. So
+		 * connect only without a sink.
+		 */
+		kept = ibootep_get_hpd(dcp, &timings, &colors) > 0 && timings &&
+		       colors;
+		if (!kept) {
+			ret = t8152_dptx_connect(disp, 0);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX connect failed\n");
+			ret = t8152_dptx_set_hpd(disp, 0, true);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		}
 		ret = dcp_iboot_wait_hpd(ib);
 		if (ret)
 			return ret;
@@ -1095,6 +1120,11 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	return 0;
 }
 
+static void dcp_iboot_typec_changed(struct t8152_display *disp)
+{
+	dcp_iboot_hpd_event(container_of(disp, struct dcp_iboot, disp));
+}
+
 /*
  * hdmi_np: DCPEXT0's node, which describes the HDMI PHY; its source select
  * names the DCP driving HDMI (0 the main DCP, 1 DCPEXT0). On the J873g,
@@ -1226,7 +1256,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->retain_dma, true);
 	}
 	/* The device stays bound from here on: follow the USB-C ports. */
-	if (t8152_typec_init(disp))
+	if (t8152_typec_init(disp, dcp_iboot_typec_changed))
 		dev_err(dev, "USB-C ports not followed, no USB-C display\n");
 	if (ret)
 		dev_err(dev, "cannot adopt the DCP: %d\n", ret);

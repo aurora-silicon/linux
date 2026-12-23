@@ -99,6 +99,7 @@ int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
 			   enum drm_color_encoding encoding, enum drm_color_range range,
 			   u32 surface_id, bool element_geometry,
 			   struct dcp_surface *surf, u64 *iova);
+bool apple_crtc_overlays_xrgb8888(const struct drm_crtc_state *crtc_state);
 struct drm_framebuffer *apple_plane_scanout_fb(struct drm_plane_state *state);
 struct drm_framebuffer *apple_plane_reserve_fb(struct drm_plane_state *state);
 void apple_cursor_queue_job(struct drm_plane *plane,

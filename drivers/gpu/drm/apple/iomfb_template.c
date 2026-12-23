@@ -1486,7 +1486,7 @@ static void complete_dfb_surface(struct apple_dcp *dcp, void *out, void *cookie)
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct dcp_channel *ch = &dcp->ch_cb;
 
-	*(u8 *)ch->output[ch->depth - 1] = out && !get_unaligned_le32(out);
+	*(u8 *)ch->output[ch->depth - 1] = apple_dcp_dfb_register_ok(out);
 	dcp_ack(dcp, DCP_CONTEXT_CB);
 #else
 	dcp_ack_dfb_surface(dcp);
@@ -5729,7 +5729,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0,
 			fb->format->is_yuv,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 
 		/*
 		 * On an HDR output the compositor has already encoded RGB
@@ -5845,7 +5846,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
 			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
 			dcp->fw_compat == DCP_FIRMWARE_V_27_0, false,
-			req->surf[l].base.colorspace);
+			req->surf[l].base.colorspace,
+			READ_ONCE(fw27_panel_p3_passthrough));
 		has_surface = 1;
 		dcp_indicator_frame_put(ind);
 	} else if (ind_clear) {

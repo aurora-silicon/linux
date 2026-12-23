@@ -217,9 +217,6 @@ enum apple_clpc_rail {
  * @low_power_mw: power (the SMC reading of apple,power-key-id, PHPC by
  *	default) the low-power profile holds the CPU clusters (and, with
  *	apple,low-power-gpu-cap, the GPU) to; 0 for none
- * @high_power_machine: the machine compatible that had High Power mode from
- *	this table before the board DT carried "apple,high-power-mode"; kept so
- *	that a DTB without the property keeps High Power mode. NULL for none
  */
 struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
@@ -245,7 +242,6 @@ struct apple_clpc_hw {
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
-	const char *high_power_machine;
 };
 
 struct apple_clpc_cluster {
@@ -4302,12 +4298,6 @@ static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 	 * own low-power CPU budget.
 	 */
 	high_power = of_property_read_bool(dev->of_node, "apple,high-power-mode");
-	/*
-	 * A DTB from before the property (the ESP copy can lag the kernel)
-	 * keeps High Power mode where this table already gave it.
-	 */
-	if (!high_power && clpc->hw->high_power_machine)
-		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
 	want_profile = (clpc->low_power_khz || high_power) &&
 		       IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE);
 	if (want_profile || clpc->nr_sustained_keys) {
@@ -5047,11 +5037,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 	.low_power_mw = 15000,
-	/*
-	 * Only for DTBs without apple,high-power-mode: the 14-inch M5 Pro had
-	 * High Power mode here first. The record is as macOS 27.0 writes it there.
-	 */
-	.high_power_machine = "apple,j714s",
 };
 
 static const struct of_device_id apple_clpc_of_match[] = {

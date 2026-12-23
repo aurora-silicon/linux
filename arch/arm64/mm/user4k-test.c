@@ -45,6 +45,7 @@
 #include <vdso/datapage.h>
 #include <linux/umh.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/vmalloc.h>
 #include <linux/uio.h>
 #include <linux/syscalls.h>
 
@@ -5816,6 +5817,68 @@ static void user4k_insert_range_test(struct kunit *test)
 		kunit_release_action(test, user4k_vma_mm_free, mm);
 		KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), 1);
 		KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), 1);
+	}
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(user4k_vfree, vfree, const void *);
+
+/*
+ * vmalloc memory mapped the way videobuf2 does it for webcams: every user page
+ * has to be there, also when start and length are only 4K aligned.
+ */
+static void user4k_remap_vmalloc_test(struct kunit *test)
+{
+	unsigned int native;
+
+	for (native = 0; native < 2; native++) {
+		struct mm_struct *mm = native ? mm_alloc() : test_vma_mm(test);
+		void *data = vmalloc_user(2 * PAGE_SIZE);
+		unsigned long size, start, length, i;
+		struct vm_area_struct *vma;
+		int ret, too_long, offset;
+
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vfree, data), 0);
+		KUNIT_ASSERT_NOT_NULL(test, mm);
+		if (native)
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, user4k_vma_mm_free, mm), 0);
+		size = mm_page_size(mm);
+		start = pmd_size_mm(mm) - size;
+		length = 2 * PAGE_SIZE - (native ? 0 : size);
+		vma = test_vma_add(mm, start, length, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		mmap_write_lock(mm);
+		ret = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		for (i = 0; i < length; i += size)
+			KUNIT_EXPECT_EQ(test, pte_phys_mm(mm, test_fault_entry(test, mm, start + i)),
+					page_to_phys(vmalloc_to_page(data + i)) + offset_in_page(i));
+		KUNIT_EXPECT_EQ(test, get_mm_counter_sum(mm, MM_FILEPAGES), length / size);
+
+		/* One user page too many, and an offset @pgoff cannot express. */
+		start += 4 * PAGE_SIZE;
+		vma = test_vma_add(mm, start, 2 * PAGE_SIZE + size, (struct vm_page_offset) {},
+				   VM_READ | VM_MAYREAD | VM_SHARED);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+		mmap_write_lock(mm);
+		too_long = remap_vmalloc_range(vma, data, 0);
+		mmap_write_unlock(mm);
+		KUNIT_EXPECT_EQ(test, too_long, -EINVAL);
+		if (!native) {
+			start += 4 * PAGE_SIZE;
+			vma = test_vma_add(mm, start, size,
+					   (struct vm_page_offset) { .offset = size },
+					   VM_READ | VM_MAYREAD | VM_SHARED);
+			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
+			mmap_write_lock(mm);
+			offset = remap_vmalloc_range(vma, data, 0);
+			mmap_write_unlock(mm);
+			KUNIT_EXPECT_EQ(test, offset, -EINVAL);
+		}
+		kunit_release_action(test, user4k_vma_mm_free, mm);
 	}
 }
 
@@ -13565,7 +13628,7 @@ static void user64k_anon_swap_extent_test(struct kunit *test)
 		{
 			struct swap_io_ctx ctx = {};
 
-			__swap_writepage(&ctx, folio);
+			__swap_writeout(&ctx, folio);
 			swap_write_submit(&ctx);
 		}
 		folio_wait_writeback(folio);
@@ -15550,6 +15613,7 @@ static struct kunit_case user4k_test_cases[] = {
 	KUNIT_CASE(user4k_insert_fragment_test),
 	KUNIT_CASE(user16k_insert_shared_test),
 	KUNIT_CASE(user4k_insert_range_test),
+	KUNIT_CASE(user4k_remap_vmalloc_test),
 	KUNIT_CASE(user4k_pfn_offset_test),
 	KUNIT_CASE(user4k_remap_pfn_range_test),
 	KUNIT_CASE(user4k_iomem_access_test),

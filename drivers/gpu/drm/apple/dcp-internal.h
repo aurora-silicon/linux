@@ -933,6 +933,8 @@ struct apple_dcp {
 	bool rtkit_adopted;
 	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
 	bool adopted_dptx_release_pending;
+	/* From the deferral until that release is over: the loader's display is still up */
+	bool adopted_dptx_up;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.
@@ -971,6 +973,35 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/*
+	 * Firmware 27: the engine lent to this display that a USB-C display
+	 * asked for, until it is lent again or this display leaves, and on that
+	 * engine, the display it was lent to. The pair's external display IDs
+	 * are kept meanwhile. Under dcp_peer_lock.
+	 */
+	struct apple_dcp *peer_recalled;
+	struct apple_dcp *peer_recaller;
+	/*
+	 * The engine given back while this display is blanked, and on that
+	 * engine, the display: taken by a port meanwhile, it counts as recalled.
+	 */
+	struct apple_dcp *peer_parked;
+	struct apple_dcp *peer_parker;
+	u32 peer_recall_ids[2];
+	bool peer_recall_ids_valid;
+	/*
+	 * The display is reported unplugged until its CRTC is off, or until this
+	 * time, for the desktop to choose its mode again without the pair. Once
+	 * more when the pair is back, if that was so or if the display came up
+	 * without it. Under dcp_peer_lock.
+	 */
+	bool peer_replug, peer_replug_back;
+	unsigned long peer_replug_until;
+	/* On that engine: not lent before this time (0: none). Under dcp_peer_lock. */
+	unsigned long peer_wanted_until;
+	/* A USB-C route is being set up on this engine. Under dcp_peer_lock. */
+	bool typec_claiming;
+	struct delayed_work peer_recall_wq;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	u32 peer_transition_seq;
@@ -979,6 +1010,7 @@ struct apple_dcp {
 	u32 peer_endpoint;
 	/* Paired DRM scanout on the primary; under dcp_peer_lock. */
 	bool peer_active, peer_failed;
+	bool pair_slept_26_6;	/* stopped for a deep sleep under way */
 	/* The DRM mode the pair was set to (timing, color mode IDs, minRR). */
 	u32 peer_mode_timing, peer_mode_color, peer_min_vrr;
 	/* On the peer: its first completion since the pair was set was logged. */
@@ -1154,6 +1186,8 @@ struct apple_dcp {
 	 * CRTC while the lid is closed (see dcp_lid_*()).
 	 */
 	bool clamshell;
+	/* It needs the lid state (dcp_lid_get()). */
+	bool lid_user;
 	struct work_struct clamshell_start_work;
 	/*
 	 * The lid is closed and the panel and its CRTC off: the route may
@@ -1691,6 +1725,8 @@ struct apple_dcp {
 	bool s2r_pmc_restore;
 	/* A failed start left domains up undrained: no restart until the driver binds again. */
 	bool s2r_start_stuck;
+	/* The restart cleared @crashed: the connector's return is still to be announced. */
+	bool s2r_crash_forgotten;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 #endif
@@ -1797,6 +1833,8 @@ struct apple_dcp {
 	u32 notch_panel_rows;
 	/* enum dcp_notch_policy: the geometry asked for while a client owns the panel. */
 	u8 notch_policy;
+	/* What a new client starts from: the boot loader's choice, or the last sysfs write. */
+	u8 notch_default;
 	/* A DRM master owns the device (apple_drm_master_set/drop()). */
 	bool notch_owned;
 	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
@@ -2474,6 +2512,7 @@ bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
 void iomfb_queue_timeout(struct work_struct *work);
+void dcp_s2r_forget_crash(struct apple_dcp *dcp);
 void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			struct drm_atomic_commit *state, u64 cursor_seq,
@@ -2513,6 +2552,7 @@ bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new);
 extern int fw27_panel_boot_mode;
+extern bool fw27_panel_p3_passthrough;
 extern int notify_clients_form;
 
 /*
@@ -2934,11 +2974,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
  * rectangles on the swap path. The H17P external method profile, M4, ext26,
- * v14_7, v26_6 and iBoot require 1:1 scanout.
+ * v14_7, v26_6, iBoot and pipes marked single_full_frame require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp) ||
+	    dcp->hw.single_full_frame)
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

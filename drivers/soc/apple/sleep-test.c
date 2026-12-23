@@ -14,6 +14,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8152-sleep",
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
+	"apple,t6050-max-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
 	"apple,t6001-sleep",
@@ -384,7 +385,7 @@ static void apple_sleep_test_j716c_full(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, state);
 	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(max), 0);
 	KUNIT_EXPECT_PTR_EQ(test, max->unavailable_reason, NULL);
-	KUNIT_EXPECT_STREQ(test, max->machine, "apple,j716c");
+	KUNIT_EXPECT_TRUE(test, max->check_cpu_inventory);
 	KUNIT_EXPECT_PTR_EQ(test, max->regions, &t6050_j716c_region_profile);
 	KUNIT_EXPECT_EQ(test, sleep_region_validate(max->regions), 0);
 	KUNIT_EXPECT_EQ(test, max->regions->ntables, pro->regions->ntables);
@@ -428,7 +429,7 @@ static void apple_sleep_test_j714s_unchanged(struct kunit *test)
 	const struct apple_sleep_soc *pro = &t6050_sleep_soc;
 
 	KUNIT_EXPECT_PTR_EQ(test, pro->unavailable_reason, NULL);
-	KUNIT_EXPECT_STREQ(test, pro->machine, "apple,j714s");
+	KUNIT_EXPECT_TRUE(test, pro->check_cpu_inventory);
 	KUNIT_EXPECT_PTR_EQ(test, pro->ops, &t6050_sleep_ops);
 	KUNIT_EXPECT_TRUE(test, pro->ops->map_regs == t6050_sleep_map_regs);
 	KUNIT_EXPECT_PTR_EQ(test, pro->regions, &t6050_region_profile);
@@ -865,6 +866,8 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	bool saw_sep = false, saw_aop = false;
 	unsigned int i;
 
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(soc, true));
 	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
 	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
 	for (i = 0; i < soc->ngate_coprocs; i++) {
@@ -1307,6 +1310,47 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	WRITE_ONCE(pm_dark_wake_irq, 0);
 	apple_sleep_port_wake(true, 66);
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+}
+
+/* A plug wake is dark until a port reports a cable. With the lid closed it stays dark. */
+static void apple_sleep_test_plug_wake(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "plug-wake");
+	struct apple_sleep_test_ext_wake_saved *saved;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+	apple_sleep = NULL;
+	apple_sleep_reset_wake_state();
+	pm_suspend_clear_flags();
+	pm_wakeup_clear(0);
+
+	apple_sleep_plug_wake(42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	apple_sleep_plug_changed(dev);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	pm_wakeup_clear(0);
+	apple_sleep_reset_wake_state();
+	apple_sleep_set_smc_woke_alone(true);
+	apple_sleep_port_wake(true, 42);
+	apple_sleep_plug_changed(dev);
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	pm_suspend_clear_flags();
 }
 
 static void apple_sleep_test_lid_closed_mtp_dock_dark_wake(struct kunit *test)
@@ -2821,6 +2865,26 @@ static void apple_sleep_test_t6031_ane(struct kunit *test)
 	unlock_system_sleep(flags);
 }
 
+static void apple_sleep_test_t8103_pmp_stopped(struct kunit *test)
+{
+	struct apple_sleep_coproc pmp = { .stopped = true };
+	u32 *asc;
+
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc = kunit_kzalloc(test, T8103_ASC_CPU_CONTROL + sizeof(*asc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	pmp.asc = (void __iomem __force *)asc;
+	KUNIT_EXPECT_TRUE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = T8103_ASC_CPU_RUN;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = 0;
+	pmp.stop_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	pmp.stop_ret = 0;
+	pmp.stopped = false;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+}
+
 static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 {
 	/* Boards without a bound AOP (e.g. J274 Mac mini) keep DRAM powered. */
@@ -3605,6 +3669,33 @@ static void apple_sleep_test_mbox_lost_veto(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
 }
 
+static bool sleep_test_vetoes;
+
+static bool apple_sleep_test_vetoes(struct device *dev)
+{
+	return sleep_test_vetoes;
+}
+
+/* What both sleep drivers ask: a driver's veto counts while it is bound and says so. */
+static void apple_sleep_test_driver_veto(struct kunit *test)
+{
+	struct device *ctl = kunit_device_register(test, "sleep-test-ctl");
+	struct device *dev = kunit_device_register(test, "sleep-test-gpu");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctl);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	KUNIT_ASSERT_EQ(test, devm_apple_sleep_deep_veto(dev, apple_sleep_test_vetoes), 0);
+
+	sleep_test_vetoes = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+	sleep_test_vetoes = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_driver_vetoes_deep(ctl));
+
+	kunit_device_unregister(test, dev);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(ctl));
+}
+
 static void apple_sleep_test_restore_flag(void *flag)
 {
 	WRITE_ONCE(*(bool *)flag, false);
@@ -3639,6 +3730,17 @@ static void apple_sleep_test_s2idle_state(struct kunit *test)
 	}
 }
 
+static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
+{
+	struct apple_sleep_soc optional_enclave = {};
+
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_soc.require_enclave);
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(&t6040_sleep_soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&t6040_sleep_soc, true));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -3657,6 +3759,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),
@@ -3691,11 +3794,14 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_plug_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_driver_veto),
+	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	{}
 };
 

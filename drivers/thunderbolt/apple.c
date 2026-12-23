@@ -86,7 +86,6 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
-#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/soc/apple/sleep.h>
@@ -104,7 +103,6 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
-#include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/apple-atc.h>
@@ -350,8 +348,8 @@ static const struct apple_cio_hw apple_cio_t8142_hw = {
  * store of RUN; as on T8132 it takes LSTX over only once its RTKit is up, and
  * the AP holds the pin while the router is off. Its four DP IN adapters take
  * the M5 policy, see apple_dpin_m5. A Gen4 link times out CL training once CL
- * states are enabled, then drops; it also dropped in the middle of a
- * transition to an asymmetric width. Its links stay in CL0 and symmetric.
+ * states are enabled, then drops, so its links stay in CL0. In CL0 a Gen4 link
+ * goes to an asymmetric width when its DP tunnels need one.
  * Gen4 itself is not a property of this description: see
  * apple_nhi_probe_host_gen4().
  */
@@ -364,7 +362,6 @@ static const struct apple_cio_hw apple_cio_t6050_hw = {
 	.lstx_hold_from_probe = true,
 	.strict_fw_ready = true,
 	.no_host_clx = true,
-	.no_asym = true,
 	.host_tmu = true,
 	.dp = &apple_dpin_m5,
 };
@@ -3996,66 +3993,6 @@ static void apple_cio_cpu_halt(struct apple_cio *acio)
 	       acio->cpu_base + APPLE_MXWRAP_CPU_CTRL);
 }
 
-/* TEST (sv6t7): the PS_PROT word of the slice a DART node names as its clock protection. */
-static int apple_cio_test_slice(struct device_node *np, unsigned int *slice, u32 *word)
-{
-	struct of_phandle_args args;
-	struct regmap *map;
-	int ret;
-
-	ret = of_parse_phandle_with_fixed_args(np, "apple,clock-protection", 1, 0, &args);
-	if (ret)
-		return ret;
-	map = syscon_node_to_regmap(args.np);
-	of_node_put(args.np);
-	if (IS_ERR(map))
-		return PTR_ERR(map);
-	*slice = args.args[0];
-	return regmap_read(map, 0x100 + 0x40 * args.args[0], word);
-}
-
-/*
- * TEST (sv6t7): as the ACIO drops its domain links, the guard word of each of the port's
- * DARTs (bit 4 set: the domain's power-off faults) and genpd's view of each domain.
- */
-static void apple_cio_test_log_guards(struct apple_cio *acio)
-{
-	struct device_node *parents[] = { acio->np, acio->pcie_tunnel_np };
-	char buf[384];
-	int len = 0, i;
-
-	if (!of_machine_is_compatible("apple,j714s"))
-		return;
-	buf[0] = '\0';
-	for (i = 0; i < ARRAY_SIZE(parents); i++) {
-		if (!parents[i])
-			continue;
-		for_each_available_child_of_node_scoped(parents[i], child) {
-			unsigned int slice = 0;
-			u32 word = 0;
-			int ret;
-
-			if (!of_property_present(child, "apple,clock-protection"))
-				continue;
-			ret = apple_cio_test_slice(child, &slice, &word);
-			len += scnprintf(buf + len, sizeof(buf) - len, " %pOFn slice %u %#x (%d);",
-					 child, slice, word, ret);
-		}
-	}
-	len += scnprintf(buf + len, sizeof(buf) - len, " domains:");
-	for (i = 0; i < acio->pd_list->num_pds; i++) {
-		struct device *pd = acio->pd_list->pd_devs[i];
-		struct generic_pm_domain *genpd =
-			pd && pd->pm_domain ? pd_to_genpd(pd->pm_domain) : NULL;
-
-		len += scnprintf(buf + len, sizeof(buf) - len, " %s %s%s",
-				 genpd ? genpd->name : "?",
-				 genpd && genpd->status == GENPD_STATE_ON ? "on" : "off",
-				 acio->pd_list->pd_links[i] ? "" : " (no link)");
-	}
-	dev_info(acio->dev, "TEST sv6t7: ACIO stop, its domain links go next: PS_PROT%s\n", buf);
-}
-
 static void apple_cio_release_domains(struct apple_cio *acio)
 {
 	int n, i, ret;
@@ -4165,8 +4102,6 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 
 		apple_cio_lstx_hold(acio, high);
 	}
-
-	apple_cio_test_log_guards(acio);
 
 	/* Finally, remove the links to the PD domains to power everything off */
 	apple_cio_power_down(acio);

@@ -146,7 +146,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 #define readl_poll_timeout readl_poll_timeout_atomic
 /* Observation is read-only and separately tested; retain production caller control flow. */
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
-static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
+static void __attribute__((unused)) atcphy_cio_usb2_unplugged(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
 static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
@@ -2497,7 +2497,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
        polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
 #define readl_poll_timeout readl_poll_timeout_atomic
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
-static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
+static void __attribute__((unused)) atcphy_cio_usb2_unplugged(struct apple_atcphy *p) { (void)p; }
 /* These ownership fixtures have no T8142 DP calibration banks. */
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; assert(!"unexpected banked DP calibration"); }

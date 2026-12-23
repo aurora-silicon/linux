@@ -36,6 +36,8 @@ static int bcm4377_test_init(struct kunit *test)
 	ctx->bcm4377->bar0 = (void __iomem *)kunit_kzalloc(test, BCM4377_TEST_BAR0_SIZE,
 							   GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)ctx->bcm4377->bar0);
+	spin_lock_init(&ctx->bcm4377->sleep_lock);
+	init_waitqueue_head(&ctx->bcm4377->event);
 	test->priv = ctx;
 	return 0;
 }
@@ -1648,6 +1650,107 @@ static void bcm4377_poll_completion_uses_host_tail_test(struct kunit *test)
 			2);
 }
 
+/*
+ * Running firmware keeps its producer index when HCI is closed and opened
+ * again, so its next completion lands behind the last one, not in slot 0.
+ */
+static void bcm4377_reopen_keeps_completion_tail_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_transfer_ring *h2d = &bcm4377->hci_h2d_ring;
+	struct bcm4377_completion_ring *cring = &bcm4377->hci_acl_ack_ring;
+	__le16 *head = &bcm4377->ring_state->completion_ring_head[BCM4377_ACK_RING_HCI_ACL];
+	__le16 *tail = &bcm4377->ring_state->completion_ring_tail[BCM4377_ACK_RING_HCI_ACL];
+	struct bcm4377_completion_ring_entry *entries;
+	struct bcm4377_kunit_ctrl_responder *resp;
+	struct task_struct *task;
+	int i;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->doorbell = BCM4377_DOORBELL_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 32;
+	spin_lock_init(&ctrl->lock);
+	ctrl->ring = kunit_kzalloc(test, ctrl->n_entries *
+				   (sizeof(struct bcm4377_xfer_ring_entry) +
+				    ctrl->payload_size), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->ring);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries, sizeof(*ctrl->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	h2d->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	h2d->n_entries = 4;
+	spin_lock_init(&h2d->lock);
+	bcm4377_test_init_cring(test, cring, BCM4377_ACK_RING_HCI_ACL);
+	cring->transfer_rings = BIT(BCM4377_XFER_RING_HCI_H2D);
+	entries = cring->ring;
+
+	resp->bcm4377 = bcm4377;
+	resp->fail_create_xfer_ring_id = U16_MAX;
+	task = kthread_run(bcm4377_kunit_ctrl_responder_fn, resp,
+			   "bcm4377-kunit-ctrl");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_stop_kthread,
+						  task),
+			0);
+
+	KUNIT_ASSERT_EQ(test, bcm4377_create_completion_ring(bcm4377, cring), 0);
+	for (i = 0; i < 3; i++) {
+		set_bit(i, h2d->msgids);
+		entries[i].ring_id = cpu_to_le16(BCM4377_XFER_RING_HCI_H2D);
+		entries[i].msg_id = cpu_to_le16(i);
+	}
+	*head = cpu_to_le16(3);
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_ASSERT_TRUE(test, bitmap_empty(h2d->msgids, h2d->n_entries));
+
+	/* Close and open without a reset. */
+	KUNIT_ASSERT_EQ(test, bcm4377_destroy_completion_ring(bcm4377, cring), 0);
+	KUNIT_ASSERT_EQ(test, bcm4377_create_completion_ring(bcm4377, cring), 0);
+	kunit_release_action(test, bcm4377_kunit_stop_kthread, task);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(*tail), 3);
+
+	/* The first completion after the open fills the last slot and wraps. */
+	set_bit(0, h2d->msgids);
+	entries[3].ring_id = cpu_to_le16(BCM4377_XFER_RING_HCI_H2D);
+	entries[3].msg_id = cpu_to_le16(0);
+	*head = 0;
+	bcm4377_poll_completion_ring(bcm4377, cring);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, h2d->msgids));
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(*tail), 0);
+}
+
+/* Freshly booted firmware starts every ring at 0, and so must the host. */
+static void bcm4377_reset_ring_state_clears_tails_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_completion_ring *rings[] = {
+		&bcm4377->control_ack_ring, &bcm4377->hci_acl_ack_ring,
+		&bcm4377->hci_acl_event_ring, &bcm4377->sco_ack_ring,
+		&bcm4377->sco_event_ring,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rings); i++)
+		rings[i]->tail = i + 1;
+	memset(bcm4377->ring_state, 0xff, sizeof(*bcm4377->ring_state));
+
+	bcm4377_reset_ring_state(bcm4377);
+	for (i = 0; i < ARRAY_SIZE(rings); i++)
+		KUNIT_EXPECT_EQ(test, rings[i]->tail, 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(bcm4377->ring_state, 0,
+					   sizeof(*bcm4377->ring_state)));
+}
+
 struct bcm4377_enqueue_race_ctx {
 	struct bcm4377_data *bcm4377;
 	struct bcm4377_transfer_ring *ring;
@@ -1780,6 +1883,138 @@ static void bcm4377_completion_oob_transfer_ring_test(struct kunit *test)
 	}
 }
 
+/*
+ * Controllers with autonomous peripheral sleep acknowledge sleep requests
+ * in BAR0_SLEEP_CONTROL, defer doorbells while asleep, request wake with
+ * AWAKE once, and flush queued doorbells after returning to ACTIVE.
+ */
+static void bcm4377_periph_sleep_handshake_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_h2d_ring;
+	struct bcm4377_peripheral_info *pinfo;
+	u8 payload[8] = { 0x01, 0x02, 0x03, 0x04 };
+	u32 reg;
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
+	pinfo = kunit_kzalloc(test, sizeof(*pinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pinfo);
+	bcm4377->peripheral_info = pinfo;
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	ring->doorbell = BCM4377_DOORBELL_HCI_H2D;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries * (sizeof(struct bcm4377_xfer_ring_entry) +
+						      ring->payload_size),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+
+	/* Active enqueue rings doorbell without pinning SLEEP_CONTROL to AWAKE. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	KUNIT_EXPECT_EQ(test, reg, (u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_IDX, reg),
+			(u32)BCM4377_DOORBELL_HCI_H2D);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, reg), 1U);
+
+	/* Firmware requests peripheral sleep -> host acks with PERIPH_SLEEP (1). */
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+
+	/* Enqueue while asleep defers doorbell and writes AWAKE (2) once. */
+	iowrite32(0, bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	KUNIT_EXPECT_TRUE(test, bcm4377->periph_wake_pending);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbells,
+			(u8)BIT(BCM4377_DOORBELL_HCI_H2D));
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbell_val[BCM4377_DOORBELL_HCI_H2D], 2U);
+
+	/* Second enqueue while wake is pending updates shadow value without clobbering. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbell_val[BCM4377_DOORBELL_HCI_H2D], 3U);
+
+	/* Firmware wakes to ACTIVE (0) -> host writes 0 and flushes deferred doorbell. */
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	KUNIT_EXPECT_FALSE(test, bcm4377->periph_wake_pending);
+	KUNIT_EXPECT_EQ(test, bcm4377->pending_doorbells, (u8)0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	reg = ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_IDX, reg),
+			(u32)BCM4377_DOORBELL_HCI_H2D);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(BCM4377_BAR0_DOORBELL_VALUE, reg), 3U);
+
+	/* Pinning AWAKE for s2idle remote wake blocks peripheral sleep until unpinned. */
+	bcm4377_sleep_pin_awake(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+	bcm4377_sleep_unpin_awake(bcm4377);
+	KUNIT_EXPECT_FALSE(test, bcm4377->periph_sleep_pinned);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+}
+
+/*
+ * Legacy BCM4377 does not advertise peripheral sleep and retains the original
+ * per-enqueue AWAKE poke.
+ */
+static void bcm4377_legacy_chip_keeps_awake_poke_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_h2d_ring;
+	struct bcm4377_peripheral_info *pinfo;
+	u8 payload[8] = { 0xaa };
+
+	bcm4377->hw = &bcm4377_hw_variants[BCM4377];
+	pinfo = kunit_kzalloc(test, sizeof(*pinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pinfo);
+	bcm4377->peripheral_info = pinfo;
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	ring->doorbell = BCM4377_DOORBELL_HCI_H2D;
+	ring->n_entries = 4;
+	ring->payload_size = 16;
+	spin_lock_init(&ring->lock);
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries * (sizeof(struct bcm4377_xfer_ring_entry) +
+						      ring->payload_size),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL),
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_AWAKE);
+
+	pinfo->sleep_state = cpu_to_le32(BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP);
+	bcm4377_handle_sleep_state(bcm4377);
+	KUNIT_EXPECT_EQ(test, bcm4377->sleep_state,
+			(u32)BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1811,8 +2046,12 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_devres_clear_master_remove_order_test),
 	KUNIT_CASE(bcm4377_devres_clear_master_probe_rollback_test),
 	KUNIT_CASE(bcm4377_poll_completion_uses_host_tail_test),
+	KUNIT_CASE(bcm4377_reopen_keeps_completion_tail_test),
+	KUNIT_CASE(bcm4377_reset_ring_state_clears_tails_test),
 	KUNIT_CASE(bcm4377_enqueue_preserves_reused_msgid_event_test),
 	KUNIT_CASE(bcm4377_completion_oob_transfer_ring_test),
+	KUNIT_CASE(bcm4377_periph_sleep_handshake_test),
+	KUNIT_CASE(bcm4377_legacy_chip_keeps_awake_poke_test),
 	{}
 };
 

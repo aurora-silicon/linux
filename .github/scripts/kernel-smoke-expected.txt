@@ -1,7 +1,7 @@
 # Modules the QEMU smoke run does not load, or that are known not to load
 # under QEMU, and KUnit suites known to fail there. One per line:
 #   skip  <module> <reason>     never loaded
-#   fail  <module> <reason>     loading may fail or hang without failing the run
+#   fail  <module> <reason>     loading may fail without failing the run; a hang never may
 #   warn  <module> <reason>     a kernel warning while loading it does not fail the run
 #   kunit <suite>  <reason>     the suite may fail without failing the run
 # Names may be shell globs. Every entry needs a reason. Remove an entry once it

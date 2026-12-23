@@ -10,6 +10,8 @@
  *  - T6031 (t6031-gate-test.dtso): on with the full handoff on any board
  *    (the test tree's root is no Mac's). Nothing changed when a check
  *    fails.
+ *  - T6034: the T6031 tree again, with its values under the T6034 name; the
+ *    T6031 values and the 14.x PMP image are refused.
  *  - T8122 (t8122-gate-test.dtso): on by default, with the full handoff,
  *    and nothing changed when a check of the handoff or of the reused PMP
  *    topology fails. Its external processor (dcpext) starts on 14.7.0, and
@@ -82,6 +84,36 @@ static const struct gt_soc gt_t6031 __initconst = {
 	.pmp_dart = "iommu@290300000",
 	.pmp_mbox = "mbox@290c08000",
 	.pmp_uuid = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
+	.report = "/soc/pmp_report@2903c0000",
+	.pmp = "/soc/pmp@290700000",
+	.disp = "/soc/pmp_report@2903c0000/report@10",
+	.ans = "/soc/pmp_report@2903c0000/report@21",
+};
+
+/* The T6031 tree with the PMP values under the T6034 name. */
+static const struct gt_soc gt_t6034 __initconst = {
+	.soc = &gate_t6034,
+	.fixture = __dtbo_t6031_gate_test_begin,
+	.fixture_end = __dtbo_t6031_gate_test_end,
+	.nodes = { "/soc/dcp@386c00000", "/soc/display-subsystem", "/soc/mailbox@386c08000",
+		   "/soc/iommu@38530c000", "/soc/iommu@385304000" },
+	.dcp = "/soc/dcp@386c00000",
+	.display = "/soc/display-subsystem",
+	.values = "/chosen/aurora,t6034-pmp",
+	.aic = "/soc/interrupt-controller@292400000",
+	.ps = {
+		[PMP_PS_DISP_SYS] = "/soc/power-management@292280000/power-controller@200",
+		[PMP_PS_DISP_FE] = "/soc/power-management@292280000/power-controller@298",
+		[PMP_PS_DISP_CPU] = "/soc/power-management@292280000/power-controller@2a0",
+		[PMP_PS_PMP] = "/soc/power-management@292800000/power-controller@550",
+		[PMP_PS_PMS_SRAM] = "/soc/power-management@292800000/power-controller@560",
+	},
+	.report_compat = "apple,t6031-pmp-v2-report",
+	.disp_entry = "report@10",
+	.pmp_compat = "apple,t6031-pmp-v2",
+	.pmp_dart = "iommu@290300000",
+	.pmp_mbox = "mbox@290c08000",
+	.pmp_uuid = "5135AF78-00F4-3217-9DA3-B33A2B9CCA70",
 	.report = "/soc/pmp_report@2903c0000",
 	.pmp = "/soc/pmp@290700000",
 	.disp = "/soc/pmp_report@2903c0000/report@10",
@@ -395,6 +427,14 @@ static int __init gt_suite_init_t6031(struct kunit_suite *suite)
 	return gt_apply_fixture(&gt_t6031, &gt_fixture_t6031);
 }
 
+/* The same tree; it stays applied, so only the first of the two suites adds it. */
+static int __init gt_suite_init_t6034(struct kunit_suite *suite)
+{
+	if (gt_fixture_t6031 >= 0)
+		return 0;
+	return gt_apply_fixture(&gt_t6034, &gt_fixture_t6031);
+}
+
 static int __init gt_suite_init_t6030(struct kunit_suite *suite)
 {
 	return gt_apply_fixture(&gt_t6030, &gt_fixture_t6030);
@@ -428,6 +468,11 @@ static int __init gt_init(struct kunit *test, const struct gt_soc *s)
 static int __init gt_init_t6031(struct kunit *test)
 {
 	return gt_init(test, &gt_t6031);
+}
+
+static int __init gt_init_t6034(struct kunit *test)
+{
+	return gt_init(test, &gt_t6034);
 }
 
 static int __init gt_init_t6030(struct kunit *test)
@@ -730,6 +775,61 @@ static void __init gate_t6031_enabled_again(struct kunit *test)
 	gate_t6031_default_on(test);
 }
 
+/* T6034: the T6031 display block with values under its own name, 27.2 only */
+
+static void __init gate_t6034_default_on(struct kunit *test)
+{
+	gt_run(test);
+	gt_expect_enabled(test);
+}
+
+static void __init gate_t6034_no_marker(struct kunit *test)
+{
+	gt_remove(test, gt_t6034.dcp, "apple,t6031-handoff");
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+/* The T6031 values in the same tree are another chip's: never a fallback. */
+static void __init gate_t6034_no_pmp_values(struct kunit *test)
+{
+	gt_detach(test, gt_t6034.values);
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+/* The 14.x image, which T6031 takes. */
+static void __init gate_t6034_pmp_image_14_7(struct kunit *test)
+{
+	gt_set_string(test, gt_t6034.values, "apple,tunable-uuid",
+		      "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB");
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+static void __init gate_t6034_no_storage_request(struct kunit *test)
+{
+	gt_set_string(test, gt_t6034.ans, "status", "disabled");
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+/* The gate serves the chip, once, and its tree does not pass for a T6031. */
+static void __init gate_t6034_listed(struct kunit *test)
+{
+	int i, found = 0;
+
+	for (i = 0; i < ARRAY_SIZE(gate_socs); i++)
+		if (!strcmp(gate_socs[i]->machine, "apple,t6034"))
+			found += gate_socs[i] == &gate_t6034 ? 1 : 100;
+	KUNIT_EXPECT_EQ(test, found, 1);
+}
+
+static void __init gate_t6034_enabled_again(struct kunit *test)
+{
+	gate_t6034_default_on(test);
+}
+
 /* T6030: on by default */
 
 static void __init gate_t6030_default_on(struct kunit *test)
@@ -741,6 +841,13 @@ static void __init gate_t6030_default_on(struct kunit *test)
 static void __init gate_t6030_no_marker(struct kunit *test)
 {
 	gt_remove(test, gt_t6030.dcp, "apple,t6030-handoff");
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+static void __init gate_t6030_no_pmp_values(struct kunit *test)
+{
+	gt_detach(test, gt_t6030.values);
 	gt_run(test);
 	gt_expect_untouched(test);
 }
@@ -1444,9 +1551,29 @@ static struct kunit_suite gate_t6031_suite __refdata = {
 	.test_cases = gate_t6031_cases,
 };
 
+static struct kunit_case gate_t6034_cases[] __refdata = {
+	KUNIT_CASE(gate_t6034_default_on),
+	KUNIT_CASE(gate_t6034_no_marker),
+	KUNIT_CASE(gate_t6034_no_pmp_values),
+	KUNIT_CASE(gate_t6034_pmp_image_14_7),
+	KUNIT_CASE(gate_t6034_no_storage_request),
+	KUNIT_CASE(gate_t6034_listed),
+	KUNIT_CASE(gate_t6034_enabled_again),
+	{}
+};
+
+static struct kunit_suite gate_t6034_suite __refdata = {
+	.name = "apple-display-gate-t6034",
+	.suite_init = gt_suite_init_t6034,
+	.init = gt_init_t6034,
+	.exit = gt_exit,
+	.test_cases = gate_t6034_cases,
+};
+
 static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_default_on),
 	KUNIT_CASE(gate_t6030_no_marker),
+	KUNIT_CASE(gate_t6030_no_pmp_values),
 	KUNIT_CASE(gate_t6030_t6031_power_layout),
 	KUNIT_CASE(gate_t6030_other_pmp_image),
 	KUNIT_CASE(gate_t6030_pmp_image_27_2),
@@ -2365,5 +2492,6 @@ static struct kunit_suite gate_t8132_suite __refdata = {
 };
 
 /* T6030 first: the T6031 and T8122 trees describe a PMP, which it refuses. */
-kunit_test_init_section_suites(&gate_t6030_suite, &gate_t6031_suite, &gate_t8122_suite,
+kunit_test_init_section_suites(&gate_t6030_suite, &gate_t6031_suite, &gate_t6034_suite,
+			       &gate_t8122_suite,
 			       &gate_t6041_suite, &gate_t6041_max_suite, &gate_t8132_suite);

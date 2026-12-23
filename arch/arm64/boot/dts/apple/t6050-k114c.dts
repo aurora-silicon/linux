@@ -156,3 +156,5 @@
 };
 
 #include "t6050-max-pmp-tunables.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

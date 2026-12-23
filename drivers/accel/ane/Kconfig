@@ -24,9 +24,9 @@ config DRM_ACCEL_ANE
 	  and ownership refusal by default. A bound H16 device stays idle until
 	  a bring-up stage is written to its debugfs control file. H17 has a
 	  staged cold-boot backend that requires loader ownership evidence and
-	  reserved preload memory, driven from its firmware_stage sysfs file.
-	  On both, the last stage, program, adds an ABI 3 accel node that
-	  loads original HWX programs.
+	  reserved preload memory. The first request to its accel node starts
+	  the firmware. Both get an ABI 3 accel node that loads original HWX
+	  programs.
 
 	  The interface exposed to userspace is described in
 	  include/uapi/drm/ane_accel.h.

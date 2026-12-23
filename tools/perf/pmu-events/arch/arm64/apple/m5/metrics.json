@@ -1,0 +1,132 @@
+[
+    {
+        "BriefDescription": "Share of the slots that stayed empty because the frontend delivered no micro-op.",
+        "DefaultMetricgroupName": "TopdownL1",
+        "MetricExpr": "100 * MAP_DISPATCH_BUBBLE_SLOT / (STALL_SLOT + OP_SPEC)",
+        "MetricGroup": "Default;TopdownL1",
+        "MetricName": "frontend_bound",
+        "ScaleUnit": "1percent of slots"
+    },
+    {
+        "BriefDescription": "Share of the slots lost to micro-ops that were thrown away and to the recovery after a flush.",
+        "DefaultMetricgroupName": "TopdownL1",
+        "MetricExpr": "100 * ((OP_SPEC - OP_RETIRED) / (STALL_SLOT + OP_SPEC) + MAP_RECOVERY / CPU_CYCLES)",
+        "MetricGroup": "Default;TopdownL1",
+        "MetricName": "bad_speculation",
+        "ScaleUnit": "1percent of slots"
+    },
+    {
+        "BriefDescription": "Share of the slots used by micro-ops that retired.",
+        "DefaultMetricgroupName": "TopdownL1",
+        "MetricExpr": "100 * OP_RETIRED / (STALL_SLOT + OP_SPEC)",
+        "MetricGroup": "Default;TopdownL1",
+        "MetricName": "retiring",
+        "ScaleUnit": "1percent of slots"
+    },
+    {
+        "BriefDescription": "Share of the slots that stayed empty because the backend could not take more micro-ops.",
+        "DefaultMetricgroupName": "TopdownL1",
+        "MetricExpr": "100 - (frontend_bound + bad_speculation + retiring)",
+        "MetricGroup": "Default;TopdownL1",
+        "MetricName": "backend_bound",
+        "ScaleUnit": "1percent of slots"
+    },
+    {
+        "BriefDescription": "Instructions retired per cycle.",
+        "MetricExpr": "INST_RETIRED / CPU_CYCLES",
+        "MetricGroup": "General",
+        "MetricName": "ipc",
+        "ScaleUnit": "1per cycle"
+    },
+    {
+        "BriefDescription": "Share of the retired branches that were mispredicted.",
+        "MetricExpr": "BR_MIS_PRED_RETIRED / BR_RETIRED",
+        "MetricGroup": "Miss_Ratio;Branch_Effectiveness",
+        "MetricName": "branch_misprediction_ratio",
+        "ScaleUnit": "100percent of branches"
+    },
+    {
+        "BriefDescription": "Mispredicted branches per thousand instructions.",
+        "MetricExpr": "BR_MIS_PRED_RETIRED / INST_RETIRED * 1000",
+        "MetricGroup": "MPKI;Branch_Effectiveness",
+        "MetricName": "branch_mpki",
+        "ScaleUnit": "1MPKI"
+    },
+    {
+        "BriefDescription": "L1 instruction cache misses per thousand instructions.",
+        "MetricExpr": "L1I_CACHE_LMISS / INST_RETIRED * 1000",
+        "MetricGroup": "MPKI;L1I_Cache_Effectiveness",
+        "MetricName": "l1i_cache_mpki",
+        "ScaleUnit": "1MPKI"
+    },
+    {
+        "BriefDescription": "L1 data cache misses of retired loads and stores per thousand instructions.",
+        "MetricExpr": "(L1D_CACHE_MISS_LD_NONSPEC + L1D_CACHE_MISS_ST_NONSPEC) / INST_RETIRED * 1000",
+        "MetricGroup": "MPKI;L1D_Cache_Effectiveness",
+        "MetricName": "l1d_cache_mpki",
+        "ScaleUnit": "1MPKI"
+    },
+    {
+        "BriefDescription": "L1 instruction TLB misses per thousand instructions.",
+        "MetricExpr": "L1I_TLB_MISS_DEMAND / INST_RETIRED * 1000",
+        "MetricGroup": "MPKI;ITLB_Effectiveness",
+        "MetricName": "l1i_tlb_mpki",
+        "ScaleUnit": "1MPKI"
+    },
+    {
+        "BriefDescription": "L1 data TLB misses of retired loads and stores per thousand instructions.",
+        "MetricExpr": "L1D_TLB_MISS_NONSPEC / INST_RETIRED * 1000",
+        "MetricGroup": "MPKI;DTLB_Effectiveness",
+        "MetricName": "l1d_tlb_mpki",
+        "ScaleUnit": "1MPKI"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from an older store.",
+        "MetricExpr": "100 * LD_SRC_STORE_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_store",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from the core's private L2 cache.",
+        "MetricExpr": "100 * LD_SRC_PL2_CACHE_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_private_l2",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from the cluster's shared L2 cache.",
+        "MetricExpr": "100 * LD_SRC_LL_CACHE_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_shared_l2",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from another core of the cluster.",
+        "MetricExpr": "100 * LD_SRC_CORE_SAMECLUSTER_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_same_cluster",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from another cluster.",
+        "MetricExpr": "100 * LD_SRC_OTHERCLUSTER_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_other_cluster",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the retired loads whose data came from the system level cache or DRAM.",
+        "MetricExpr": "100 * LD_SRC_MEMSYS_NONSPEC / (INST_INT_LD + INST_SIMD_LD)",
+        "MetricGroup": "Load_Source",
+        "MetricName": "loads_from_memory",
+        "ScaleUnit": "1percent of loads"
+    },
+    {
+        "BriefDescription": "Share of the cycles in which the core waited for the SME engine and issued nothing.",
+        "MetricExpr": "100 * CORE_WAITING_SME_ENGINE_CYCLE / CPU_CYCLES",
+        "MetricGroup": "SME",
+        "MetricName": "sme_engine_wait",
+        "ScaleUnit": "1percent of cycles"
+    }
+]
