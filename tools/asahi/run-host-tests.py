@@ -944,7 +944,7 @@ ASAHI_TESTS = {
                                    'host-reset-reused', 'host-reset-not-recorded',
                                    'sleep-keeps-reset-used', 'unordered-pm-notifier'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug', 'no-void-limit'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]
@@ -954,7 +954,9 @@ ASAHI_TESTS = {
     'sio-engine-reset-tests.py': [([], PASS)],
     'pmp-t8103-sram-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
-                                   'ignore-sram-keep', 'read-u64'), []),
+                                   'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
+                                   'skip-noreply-poll', 'skip-noreply-room',
+                                   'drop-resume-error-latch'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1797,7 +1799,8 @@ ASAHI_TESTS = {
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
-                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
+                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',

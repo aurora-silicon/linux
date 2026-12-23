@@ -165,9 +165,73 @@
 #define T6050_ATC1_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * Mac mini (M5 Pro, J873s) has no Touch ID sensor; enable SEP without
+ * biometrics for /aliases/sep, hwrng, and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
 
 /* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
 #include "t6050-jack.dtsi"
+
+/*
+ * The jack's sound card. The speaker amplifier is left out, so the card
+ * carries the jack alone and nothing here can drive the speaker.
+ */
+/ {
+	sound-jack {
+		compatible = "apple,j873s-macaudio-jack", "apple,macaudio";
+		model = "Mac mini J873s Jack";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+/*
+ * The AOP, which owns the audio fabric, with its RTKit mailbox, its DART and
+ * the audio DMA controller, booted over the RTKit mailbox alone as on the
+ * Mac Studio (J775c, J775d): the ADT nodes have the same resources there.
+ */
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&admac_base_ns {
+	status = "okay";
+};
+
+&aop {
+	mboxes = <&aop_mbox>;
+	mbox-names = "mbox";
+	status = "okay";
+};
+
+/* The jack's channels alone: the speaker's stay out until it is supported. */
+&aop_audio {
+	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>;
+	dma-names = "cout", "cin";
+};
 
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
@@ -175,10 +239,37 @@
  * with the interrupts the T6050 laptops' have (J775c, J714s, K114s), and the laptops' router,
  * NHI, DART and tunnel tunables and host DROM body are the same on every T6050 board checked
  * (K114s, K116s, J714s, J716c). Rear port 1's PHY gets its tables from the boot loader on a normal
- * boot (aura#574). The CIO RX_TOP values are not in hand for this board and are left unset (the
- * PHY driver skips an absent CIO80 tunable).
+ * boot (aura#574).
  */
 #include "t6050-desktop-usb4.dtsi"
+
+/*
+ * The PHYs' CIO80 tunables (ADT atc-phy0..2 tunable_UC_REGS, LN0/LN1_RX_TOP and LN0/LN1_RX_EQ,
+ * each _CIO_DFLT), the same on the three rear ports in the 27.0 and 27.3 ADTs of a running J873s.
+ */
+&atc0_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
+
+&atc1_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
+
+&atc2_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
 
 &atc0_typec {
 	label = "USB-C Back-middle";
@@ -193,3 +284,11 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * M5 Pro (G17S) GPU and loader-filled OPP/voltage tables (matching K114s/K116s).
+ * GPU, mailbox, and reserved-memory nodes stay disabled until aura validates
+ * the ADT and GPU firmware digest at boot.
+ */
+#include "t6050-k114-k116-gpu.dtsi"
+#include "t6050-g17s-gpu-opp.dtsi"
