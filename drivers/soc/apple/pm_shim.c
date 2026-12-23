@@ -38,6 +38,7 @@
 #include "shim.h"
 
 /* The state word of a PMGR power domain, as pmgr-pwrstate has it. */
+#define SEP_PS_AUTO_ENABLE	BIT(28)
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
 #define SEP_PS_TARGET		GENMASK(3, 0)
@@ -214,7 +215,7 @@ int sep_pm_clear_dev_disable(void *ptr)
 
 	target = FIELD_GET(SEP_PS_TARGET, val);
 	ret = regmap_write(regmap, offset, val & ~SEP_PS_DEV_DISABLE);
-	if (ret || !target)
+	if (ret || !target || (val & SEP_PS_AUTO_ENABLE))
 		return ret;
 
 	poll_ret = read_poll_timeout(regmap_read, ret,
@@ -223,8 +224,12 @@ int sep_pm_clear_dev_disable(void *ptr)
 				     regmap, offset, &val);
 	if (ret)
 		return ret;
+	if (poll_ret)
+		dev_warn(ptr,
+			 "SEP power domain stayed at %#x after clearing DEV_DISABLE\n",
+			 val);
 
-	return poll_ret ? -ETIMEDOUT : 0;
+	return 0;
 }
 
 /* The enclave's DART, the first one its node lists, with a reference held. */
