@@ -663,6 +663,9 @@ ASAHI_TESTS = {
                                       (['--drop-cancel-first'], KILL), (['--no-detach-pcm'], KILL)],
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
+    'smc-wake-reasons-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-table', 'drop-name', 'repeat-bit', 'board-policy'),
+                    ['--dtc', '{dtc}']),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
