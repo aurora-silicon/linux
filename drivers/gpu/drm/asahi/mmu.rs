@@ -841,6 +841,9 @@ struct StepContext<'ctx> {
 
     /// Sequence assigned by the successful map for its related metadata.
     bind_sequence: u64,
+
+    /// Set where jobs may be running: holds the objects that lose a GPU-cached mapping.
+    lifetime: Option<&'ctx lifetime::VmLifetime>,
 }
 
 impl<'ctx> StepContext<'ctx> {
@@ -854,7 +857,16 @@ impl<'ctx> StepContext<'ctx> {
             prot,
             resources,
             bind_sequence: 0,
+            lifetime: None,
         })
+    }
+
+    /// See [`lifetime::VmLifetime::hold`].
+    fn hold_if_cached(&self, va: &gpuvm::GpuVa<VmInner>) -> Result {
+        match self.lifetime {
+            Some(lifetime) if u32::from(va.flags()) & GPUVA_CACHED != 0 => lifetime.hold(va.obj()),
+            _ => Ok(()),
+        }
     }
 
     /// Finds one of our pre-allocated VAs.
@@ -1024,8 +1036,9 @@ impl gpuvm::DriverGpuVm for VmInner {
     fn sm_step_unmap<'op, 'ctx>(
         &mut self,
         op: OpUnmap<'op, Self>,
-        _ctx: &mut Self::SmContext<'ctx>,
+        ctx: &mut Self::SmContext<'ctx>,
     ) -> Result<OpUnmapped<'op, Self>, Error> {
+        ctx.hold_if_cached(op.va())?;
         self.unmap_gpuva(op.va())?;
 
         let (op_unmapped, _va_removed) = op.remove();
@@ -1044,6 +1057,7 @@ impl gpuvm::DriverGpuVm for VmInner {
         let orig_invalidated = op.va_to_unmap().flags().contains(GpuVaFlag::INVALIDATED);
         let has_prev = op.prev().is_some();
         let has_next = op.next().is_some();
+        ctx.hold_if_cached(op.va_to_unmap())?;
 
         // Only unmap the hole between prev/next, if they exist
         let unmap_start = if let Some(op) = op.prev() {
@@ -3716,6 +3730,9 @@ impl Vm {
 
         // Mapping needs a complete context
         let mut ctx = StepContext::new(Some(device.as_ref().as_ref()), prot, &mut resources)?;
+        ctx.lifetime = self.lifetime.as_deref();
+        // Runs after the commit and the reservation taken below are released.
+        let _holds = kernel::types::ScopeGuard::new(|| self.release_idle_holds());
 
         // SAFETY: Vm construction does not retain its initial UniqueRefGpuVm;
         // every subsequent access to VM data is serialized by the exec lock.
@@ -3925,6 +3942,9 @@ impl Vm {
         let _residency = self.enter_retirement_residency();
         let mut resources = VmOpResources::for_unmap()?;
         let mut ctx = StepContext::new(dev, Prot::default(), &mut resources)?;
+        ctx.lifetime = self.lifetime.as_deref();
+        // Runs after the commit and the reservation taken below are released.
+        let _holds = kernel::types::ScopeGuard::new(|| self.release_idle_holds());
 
         // SAFETY: Vm construction does not retain its initial UniqueRefGpuVm;
         // every subsequent access to VM data is serialized by the exec lock.
