@@ -5584,6 +5584,12 @@ static void aurora_sleep_pd_release(struct device *dev, void *res)
 	}
 }
 
+/* Until the driver unbinds: @vetoes says whether a deep sleep has to be a light one. */
+int aurora_shim_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev))
+{
+	return devm_apple_sleep_deep_veto(dev, vetoes);
+}
+
 int aurora_shim_sleep_pd_init(struct device *dev)
 {
 	struct aurora_sleep_pd *hold;
