@@ -20772,6 +20772,9 @@ static int dcp_t6041_recommit_planes(struct apple_dcp *dcp)
 			goto unlock;
 		}
 		cs->mode_changed = modeset;
+		/* Warm restart resets the firmware colour matrix to identity. */
+		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+			cs->color_mgmt_changed = true;
 		ret = drm_atomic_add_affected_connectors(state, crtc);
 		if (!ret)
 			ret = drm_atomic_add_affected_planes(state, crtc);
