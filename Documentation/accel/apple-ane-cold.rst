@@ -111,6 +111,9 @@ the PMGR check, at a missing reservation or when it pins the module. The stage
 then stays ``probe``. If a request started that ``map``, every request still
 fails until the next boot.
 
+If the power-up itself fails half way, the CPU or the sub-block can stay on. The
+driver then refuses system sleep for as long as their power words read on.
+
 A hang after the start is recovered, and system sleep stops the firmware and
 boots it again, as Documentation/accel/apple-ane.rst describes.
 
