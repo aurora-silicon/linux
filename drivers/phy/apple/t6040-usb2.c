@@ -1453,16 +1453,16 @@ static void t6040_usb3_pipe_park(struct t6040_usb2_phy *tphy)
 	t6040_usb3_pipe_unlock(tphy);
 }
 
-/*
- * dwc3 powers this on in its core init, with the controller out of reset and
- * its PIPE on the dummy PHY. A failure here leaves the port at USB2, so it is
- * logged and not returned: the USB2 PHY and the core must still come up.
- */
 static bool t6040_dp_holds_usb3_lanes(const struct t6040_usb2_phy *tphy)
 {
 	return tphy->dp_up || (tphy->dp_alt && !tphy->dp_two_lanes);
 }
 
+/*
+ * dwc3 powers this on in its core init, with the controller out of reset and
+ * its PIPE on the dummy PHY. A failure here leaves the port at USB2, so it is
+ * logged and not returned: the USB2 PHY and the core must still come up.
+ */
 static void t6040_usb3_up_locked(struct t6040_usb2_phy *tphy)
 {
 	bool cycle;
