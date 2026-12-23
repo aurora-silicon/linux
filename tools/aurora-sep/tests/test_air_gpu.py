@@ -28,7 +28,7 @@ ONESHOT = TOOLS / "air-gpu-oneshot.sh"
 COLLECT = TOOLS / "air-gpu-collect.sh"
 JOB = TOOLS / "air-gpu-job.sh"
 # The kernel tree this installer ships with, when the T8122 start experiment is in it.
-KERNEL_ASAHI = HERE.parents[2] / "drivers/gpu/drm/asahi"
+KERNEL_ASAHI = HERE.parents[2] / "drivers/gpu/drm/asahi/m3"
 
 BLI = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 UBOOT = "b2ac5fc9-92b7-4acd-aeac-11e818c3130c"
