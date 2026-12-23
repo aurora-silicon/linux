@@ -185,7 +185,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	ret = apple_smc_saved_guard(smc);
 	if (ret)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
@@ -212,7 +212,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return ret;
 	}
 
-	if (smc->polled) {
+	if (smc->polled_count) {
 		bool done;
 
 		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
@@ -425,7 +425,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
 
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
@@ -850,12 +850,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 	bool described;
 	int ret;
 
-	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
+	smc = devm_kzalloc_obj(dev, *smc);
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
 	smc->wake_reasons_described = !!smc->wake_reasons;
 	if (!smc->wake_reasons) {
+		dev_warn_once(dev,
+			      "DT missing apple,wake-reasons; using legacy fallback wake table\n");
 		if (of_device_is_compatible(dev->of_node, "apple,t6000-smc"))
 			smc->wake_reasons = apple_smc_t6000_wake_reasons;
 		else if (of_device_is_compatible(dev->of_node, "apple,t8132-smc"))
@@ -1027,11 +1029,17 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
 
 static int apple_smc_ap_power(struct apple_smc *smc, bool on)
 {
+	bool polled;
+
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
 		KUNIT_STATIC_STUB_REDIRECT(apple_smc_ap_power, smc, on);
 
-	return smc->polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
-			     apple_rtkit_ap_power(smc->rtk, on);
+	mutex_lock(&smc->mutex);
+	polled = smc->polled_count > 0;
+	mutex_unlock(&smc->mutex);
+
+	return polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
+			apple_rtkit_ap_power(smc->rtk, on);
 }
 
 static void apple_smc_set_ap_notified(struct apple_smc *smc, bool notified)
@@ -1045,7 +1053,10 @@ static void apple_smc_set_polled(struct apple_smc *smc, bool polled)
 {
 	guard(mutex)(&smc->mutex);
 
-	smc->polled = polled;
+	if (polled)
+		smc->polled_count++;
+	else if (!WARN_ON_ONCE(!smc->polled_count))
+		smc->polled_count--;
 }
 
 /*
@@ -2484,6 +2495,16 @@ static int apple_smc_resume_noirq(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	bool woken;
 
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * Fence out SMC commands as soon as device IRQs wake on a cold restore:
+	 * the boot kernel quiesced the SMC before jumping into the image, while
+	 * the restored image still has boot_stage == APPLE_SMC_INITIALIZED.
+	 */
+	if (pm_hibernate_is_restored() && smc)
+		WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
+#endif
+
 	if (!pm_suspend_via_firmware())
 		return 0;
 
@@ -2570,21 +2591,26 @@ static int apple_smc_restore(struct device *dev)
 
 	/* Even a failed restart must invalidate metadata saved in the image. */
 	smc->bind_gen = 0;
+	WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
 
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
 	 * state a wake is refused: back to the state probe starts from first.
+	 * Keep smc->mutex unlocked across apple_rtkit_reinit() because it flushes the RTKit wq.
 	 */
 	ret = apple_rtkit_reinit(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to reinit RTKit on restore");
 
-	smc->boot_stage = APPLE_SMC_BOOTING;
+	mutex_lock(&smc->mutex);
 	ret = apple_rtkit_wake(smc->rtk);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&smc->mutex);
 		return dev_err_probe(dev, ret, "Failed to wake up SMC on restore");
+	}
 
 	ret = apple_smc_start(smc);
+	mutex_unlock(&smc->mutex);
 	if (ret)
 		return ret;
 

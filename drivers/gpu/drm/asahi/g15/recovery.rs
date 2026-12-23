@@ -51,7 +51,7 @@ use kernel::{
     bindings, device,
     prelude::*,
     sync::Arc,
-    time::{ClockSource, Monotonic},
+    time::{ClockId, Monotonic},
 };
 
 use logic::{Failure, HangAction, HangInputs};
@@ -73,7 +73,7 @@ static_assert!(logic::COMPUTE == super::channel::Channel::Compute as usize);
 
 /// Monotonic time, ns.
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 /// One recovery poll interval, 1-1.5 ms.

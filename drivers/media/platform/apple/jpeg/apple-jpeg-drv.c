@@ -809,14 +809,25 @@ static int aj_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscr
 	return v4l2_ctrl_subscribe_event(fh, sub);
 }
 
+/*
+ * Let this context's running job end on its own interrupt, as suspend and
+ * unbind do and as the mem2mem core expects: resetting the engine under it
+ * abandons the DMA it has in flight, and the DART then times out
+ * invalidating the buffers vb2 unmaps next. Only a job that outlives its
+ * deadline is recovered here.
+ */
 VISIBLE_IF_KUNIT int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type)
 {
 	struct apple_jpeg_ctx *ctx = aj_file_to_ctx(file);
 	struct apple_jpeg *jpeg = ctx->jpeg;
+	long left;
 	int ret;
 
-	scoped_guard(spinlock_irq, &jpeg->hw_lock)
+	scoped_guard(spinlock_irq, &jpeg->hw_lock) {
 		jpeg->cancelling = ctx;
+		left = (long)(jpeg->deadline - jiffies);
+	}
+	wait_event_timeout(jpeg->idle_wait, READ_ONCE(jpeg->active) != ctx, max(left, 0L));
 	ret = aj_recover(jpeg, ctx, false);
 	if (!ret)
 		ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
@@ -1073,9 +1084,9 @@ static int aj_dec_g_selection(struct file *file, void *priv, struct v4l2_selecti
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE:
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 		s->r = (struct v4l2_rect){ 0, 0, hdr.width, hdr.height };
 		return 0;
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
 	case V4L2_SEL_TGT_COMPOSE_PADDED:
 		s->r = (struct v4l2_rect){ 0, 0, ctx->dst.width, ctx->dst.height };
 		return 0;
@@ -1415,8 +1426,8 @@ static int aj_open(struct file *file)
 	return 0;
 
 err_ctrls:
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return ret;
 }
@@ -1429,9 +1440,9 @@ static int aj_release(struct file *file)
 	mutex_lock(&jpeg->lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&jpeg->lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -1801,6 +1812,19 @@ struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_start_job);
 
+void aj_kunit_set_variant(struct apple_jpeg *jpeg,
+			  const struct apple_jpeg_variant *variant)
+{
+	jpeg->variant = variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_set_variant);
+
+irqreturn_t aj_kunit_irq(struct apple_jpeg *jpeg)
+{
+	return aj_irq(0, jpeg);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_irq);
+
 void aj_kunit_free_dev(struct apple_jpeg *jpeg)
 {
 	cancel_delayed_work_sync(&jpeg->watchdog);
@@ -1918,6 +1942,74 @@ void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 }
 EXPORT_SYMBOL_IF_KUNIT(aj_kunit_get_dec_state);
+
+int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
+			   struct v4l2_selection *s)
+{
+	struct file file = { .private_data = &ctx->fh };
+
+	ctx->src.width = width;
+	ctx->src.height = height;
+	aj_dec_fill_cap(ctx, &ctx->dst);
+	return aj_dec_g_selection(&file, NULL, s);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_dec_selection);
+
+int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg)
+{
+	struct apple_jpeg_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_JPEG_COMPRESSION_QUALITY,
+	};
+	int ret;
+
+	spin_lock_init(&jpeg->vdev.fh_lock);
+	INIT_LIST_HEAD(&jpeg->vdev.fh_list);
+	v4l2_prio_init(&jpeg->v4l2_dev.prio);
+	jpeg->vdev.prio = &jpeg->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->jpeg = jpeg;
+	ctx->file = &file;
+	spin_lock_init(&ctx->drain_lock);
+	v4l2_fh_init(&ctx->fh, &jpeg->vdev);
+
+	v4l2_ctrl_handler_init(&ctx->hdl, 2);
+	ctx->quality = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
+					 V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 75);
+	ctx->restart = v4l2_ctrl_new_std(&ctx->hdl, &aj_ctrl_ops,
+					 V4L2_CID_JPEG_RESTART_INTERVAL, 0, U16_MAX, 1, 0);
+	if (ctx->hdl.error) {
+		ret = ctx->hdl.error;
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.ctrl_handler = &ctx->hdl;
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(jpeg->m2m_dev, ctx, aj_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = aj_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		aj_release(&file);
+		return ret;
+	}
+
+	return aj_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id aj_of_match[] = {

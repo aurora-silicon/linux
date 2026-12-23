@@ -55,10 +55,7 @@ use kernel::{
         Registered, //
     },
     error::Result,
-    io::{
-        self,
-        ResourceSize, //
-    },
+    io,
     new_mutex,
     prelude::*,
     // scatterlist::SGTable,
@@ -691,17 +688,17 @@ struct VmBoData {
 /// Copied DMA addresses and the lease covering every alias of this VM/BO association.
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
-    segments: KVVec<(DmaAddress, ResourceSize)>,
+    segments: KVVec<(DmaAddress, u32)>,
     seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
-    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
+    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, u32)> {
         self.segments.iter()
     }
 
-    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, u32)], usize) {
         let (start, local) =
             self.seek_index
                 .locate(&self.segments, offset, |&(dma_address, dma_len)| {
@@ -2712,6 +2709,36 @@ pub(crate) struct Uat {
 }
 
 impl Handoff {
+    /// Lock the handoff region from firmware access, returning `Err(ETIMEDOUT)`
+    /// if the firmware holds it past `timeout`.
+    fn try_lock(&self, timeout: Delta) -> Result {
+        let start = Instant::<Monotonic>::now();
+        self.lock_ap.store(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+
+        while self.lock_fw.load(Ordering::Relaxed) != 0 {
+            if start.elapsed() >= timeout {
+                self.lock_ap.store(0, Ordering::Release);
+                pr_err!("Handoff: timed out waiting for firmware lock\n");
+                return Err(ETIMEDOUT);
+            }
+            if self.turn.load(Ordering::Relaxed) != 0 {
+                self.lock_ap.store(0, Ordering::Relaxed);
+                while self.turn.load(Ordering::Relaxed) != 0 {
+                    if start.elapsed() >= timeout {
+                        pr_err!("Handoff: timed out waiting for firmware turn\n");
+                        return Err(ETIMEDOUT);
+                    }
+                    core::hint::spin_loop()
+                }
+                self.lock_ap.store(1, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+            }
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
     /// Lock the handoff region from firmware access
     fn lock(&self) {
         self.lock_ap.store(1, Ordering::Relaxed);
@@ -2779,15 +2806,16 @@ impl Handoff {
     fn wait_for_firmware(&self) -> Result {
         let start = Instant::<Monotonic>::now();
         const TIMEOUT: Delta = Delta::from_millis(1000);
+        const LOCK_TIMEOUT: Delta = Delta::from_millis(200);
 
-        self.lock();
+        self.try_lock(LOCK_TIMEOUT)?;
         while start.elapsed() < TIMEOUT {
             if self.magic_fw.load(Ordering::Relaxed) == PPL_MAGIC {
                 break;
             } else {
                 self.unlock();
                 fsleep(Delta::from_millis(10));
-                self.lock();
+                self.try_lock(LOCK_TIMEOUT)?;
             }
         }
 

@@ -10,7 +10,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
-use kernel::time::{ClockSource, Monotonic};
+use kernel::time::{ClockId, Monotonic};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
@@ -20,7 +20,7 @@ use crate::shim;
 static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn now_ns() -> u64 {
-    <Monotonic as ClockSource>::ktime_get() as u64
+    <Monotonic as ClockId>::ktime_get() as u64
 }
 
 /// Persistent `drm_gem_shmem_vmap` over a user timestamp BO, shared via `Arc` between a VM's
@@ -140,6 +140,18 @@ impl TsDropList {
             head: self.head.take(),
         }
     }
+
+    fn append(&mut self, mut other: Self) {
+        while let Some(mut node) = other.head.take() {
+            other.head = node.next.take();
+            self.push(node);
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn len(&self) -> usize {
+        core::iter::successors(self.head.as_ref(), |node| node.next.as_ref()).count()
+    }
 }
 
 impl Drop for TsDropList {
@@ -150,6 +162,67 @@ impl Drop for TsDropList {
             drop(node);
         }
     }
+}
+
+/// Frees retired timestamp mappings from a work item, for memory reclaim. Unmapping one and
+/// dropping the last reference to its object both take the object's reservation, which the task in
+/// reclaim, or one waiting for memory, may hold.
+#[pin_data(PinnedDrop)]
+pub(crate) struct TsReaper {
+    #[pin]
+    retired: SpinLockIrq<TsDropList>,
+    work: AtomicPtr<shim::WorkCtx>,
+}
+
+impl TsReaper {
+    pub(crate) fn new() -> Result<Pin<KBox<Self>>> {
+        let reaper = KBox::pin_init(
+            pin_init!(Self {
+                retired <- new_spinlock_irq!(TsDropList::new()),
+                work: AtomicPtr::new(core::ptr::null_mut()),
+            }),
+            GFP_KERNEL,
+        )?;
+        let ctx = core::ptr::from_ref(&*reaper).cast_mut().cast();
+        let work = shim::work_alloc(ts_reaper_cb, ctx);
+        if work.is_null() {
+            return Err(ENOMEM);
+        }
+        reaper.work.store(work, Ordering::Release);
+        Ok(reaper)
+    }
+
+    /// Leaves `retired` to the work item. Neither sleeps nor allocates.
+    pub(crate) fn defer(&self, retired: TsDropList) {
+        if retired.head.is_none() {
+            return;
+        }
+        self.retired.lock().append(retired);
+        shim::work_queue(self.work.load(Ordering::Acquire));
+    }
+
+    /// Waits for the work item and returns the number of mappings it left.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn flush(&self) -> usize {
+        shim::work_flush(self.work.load(Ordering::Acquire));
+        self.retired.lock().len()
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for TsReaper {
+    fn drop(self: Pin<&mut Self>) {
+        /* Waits for a running pass. Mappings still queued are freed with `retired`. */
+        shim::work_destroy(self.work.load(Ordering::Acquire));
+    }
+}
+
+extern "C" fn ts_reaper_cb(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is the pinned `TsReaper` that owns this work item and destroys it, waiting for
+    // this callback, before it goes away.
+    let reaper = unsafe { &*ctx.cast::<TsReaper>() };
+    let retired = reaper.retired.lock().take_all();
+    drop(retired);
 }
 
 #[derive(Clone, Copy)]
@@ -218,18 +291,6 @@ impl FwTimes {
                 [ts, te, start, end]
             }
             [false, false] => [retired_ns; 4],
-        }
-    }
-
-    #[cfg(CONFIG_KUNIT)]
-    fn finished(self, t: &[u64; 4]) -> bool {
-        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
-        match self {
-            Self::None | Self::M5Compute(_) => false,
-            Self::G17pCompute(_) | Self::ClassicCompute(_) | Self::Tier3Compute(_) => {
-                stage_ok(t[0], t[1])
-            }
-            _ => stage_ok(t[2], t[3]),
         }
     }
 
@@ -453,9 +514,43 @@ impl FenceOps for AuroraFenceData {
     }
 }
 
+/// The Classic queue a compute command came from. Queues that share a compute pipe share its
+/// stamp slot, but each keeps its own duration history and deadline.
+pub(crate) struct ComputeOwner {
+    /// EWMA of the queue's recent compute execution durations in microseconds (50% step, stock
+    /// `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
+    ewma_us: AtomicU32,
+    timeout_ms: u32,
+}
+
+impl ComputeOwner {
+    pub(crate) fn new(timeout_ms: u32) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                ewma_us: AtomicU32::new(0),
+                timeout_ms,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// 0 before any completion.
+    pub(crate) fn ewma_us(&self) -> u32 {
+        self.ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// Called under the stamp slot's lock.
+    fn note_duration_us(&self, us: u32) {
+        let next = note_compute_ewma_us(self.ewma_us(), us);
+        self.ewma_us.store(next, Ordering::Relaxed);
+    }
+}
+
 struct StampEntry {
     stamp_value: u64,
     fence: Option<Fence>,
+    /// Stays until the entry is reused, so retirement in hardirq never frees it.
+    owner: Option<Arc<ComputeOwner>>,
     failed: Option<Error>,
     timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
@@ -475,6 +570,7 @@ struct StampEntry {
     watch_carried: bool,
     firmware_consumer: bool,
     producers: [Option<Fence>; 2],
+    classic_pins: [Option<crate::fw::ClassicPipePinGuard>; 2],
     initbm: bool,
     long: bool,
     traversal: bool,
@@ -494,6 +590,7 @@ impl StampEntry {
         Self {
             stamp_value: 0,
             fence: None,
+            owner: None,
             failed: None,
             timestamps: None,
             is_compute: false,
@@ -512,6 +609,7 @@ impl StampEntry {
             watch_carried: false,
             firmware_consumer: false,
             producers: [None, None],
+            classic_pins: [None, None],
             initbm: false,
             long: false,
             traversal: false,
@@ -671,6 +769,7 @@ pub(crate) struct StampPrep {
     replays: u8,
     watch: Option<WatchAccount>,
     pub(crate) barriers: u8,
+    pub(crate) owner: Option<Arc<ComputeOwner>>,
 }
 
 struct StampSlotInner {
@@ -839,9 +938,6 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
-    /// EWMA of recent retired compute execution duration in microseconds (50% step,
-    /// stock `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
-    compute_ewma_us: AtomicU32,
 }
 
 /// Update a queue's compute execution duration EWMA (microseconds) using stock's symmetric 50%
@@ -949,13 +1045,7 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
-            compute_ewma_us: AtomicU32::new(0),
         })
-    }
-
-    /// Recent retired compute execution duration EWMA in microseconds (0 before any completion).
-    pub(crate) fn compute_ewma_us(&self) -> u32 {
-        self.compute_ewma_us.load(Ordering::Relaxed)
     }
 
     /// Monotonic timestamp (`now_ns`) when this slot last retired a command (0 before any).
@@ -1034,6 +1124,13 @@ impl StampSlot {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn push_compute(&self, owner: &Arc<ComputeOwner>) -> Result<(Fence, u64)> {
+        let mut prep = self.prepare(true)?;
+        prep.owner = Some(owner.clone());
+        self.push_full(&mut prep, None, FwTimes::None)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         self.prepare_with_flags(is_compute, GFP_KERNEL)
     }
@@ -1054,6 +1151,7 @@ impl StampSlot {
             replays: 0,
             watch: None,
             barriers: 0,
+            owner: None,
         })
     }
 
@@ -1066,6 +1164,7 @@ impl StampSlot {
             replays,
             watch,
             barriers: 0,
+            owner: None,
         }
     }
 
@@ -1092,6 +1191,7 @@ impl StampSlot {
             StampEntry {
                 stamp_value: stamp,
                 fence: Some(fence.clone()),
+                owner: prep.owner.take(),
                 failed: None,
                 timestamps,
                 is_compute,
@@ -1110,6 +1210,7 @@ impl StampSlot {
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
                 producers: [None, None],
+                classic_pins: [None, None],
                 initbm: false,
                 long: false,
                 traversal: false,
@@ -1125,7 +1226,7 @@ impl StampSlot {
     }
 
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, replayed) = {
+        let (fence, replayed, pins) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -1135,6 +1236,10 @@ impl StampSlot {
                 return false;
             }
             let fence = g.ring[idx].fence.take();
+            let pins = [
+                g.ring[idx].classic_pins[0].take(),
+                g.ring[idx].classic_pins[1].take(),
+            ];
             if let Some(ts) = g.ring[idx].timestamps.take() {
                 g.retired_ts.push(ts);
             }
@@ -1145,8 +1250,9 @@ impl StampSlot {
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, replayed)
+            (fence, replayed, pins)
         };
+        drop(pins);
         if let Some(f) = fence.filter(|_| !replayed) {
             f.set_error(err);
             f.signal();
@@ -1161,6 +1267,21 @@ impl StampSlot {
     pub(crate) fn drain_retired_timestamps(&self) {
         let drops = self.inner.lock().retired_ts.take_all();
         drop(drops);
+    }
+
+    /// Moves the retired timestamp mappings to `into` without freeing any, for memory reclaim.
+    pub(crate) fn take_retired_timestamps(&self, into: &mut TsDropList) {
+        let retired = self.inner.lock().retired_ts.take_all();
+        into.append(retired);
+    }
+
+    pub(crate) fn drain_retired_timestamps_pending(&self) -> bool {
+        let (drops, pending) = {
+            let mut g = self.inner.lock();
+            (g.retired_ts.take_all(), g.host_ts_through > g.retired_stamp)
+        };
+        drop(drops);
+        pending
     }
 
     pub(crate) fn pending_fence(&self, stamp: u64) -> Option<Fence> {
@@ -1202,6 +1323,16 @@ impl StampSlot {
     pub(crate) fn head_long(&self) -> bool {
         let g = self.inner.lock();
         g.head != g.tail && g.ring[g.tail & STAMP_RING_MASK].long
+    }
+
+    /// The deadline of the queue whose command is at the front, which is the one running.
+    pub(crate) fn head_timeout_ms(&self) -> Option<u32> {
+        let g = self.inner.lock();
+        if g.head == g.tail {
+            return None;
+        }
+        let owner = g.ring[g.tail & STAMP_RING_MASK].owner.as_ref();
+        owner.map(|o| o.timeout_ms)
     }
 
     pub(crate) fn traversal_running(&self) -> bool {
@@ -1750,27 +1881,6 @@ impl StampSlot {
         self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn front_finished(&self, hw_stamp: u64) -> bool {
-        let g = self.inner.lock();
-        if g.head == g.tail {
-            return false;
-        }
-        let e = &g.ring[g.tail & STAMP_RING_MASK];
-        if e.failed.is_some() || (e.unstarted_at_restart && !e.released && !g.worker.is_null()) {
-            return false;
-        }
-        match e.fw_times {
-            FwTimes::M5Compute(_) => {
-                let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                delta != 0
-                    && delta < 0x0080_0000
-                    && g.retired_stamp.wrapping_add(u64::from(delta)) >= e.stamp_value
-            }
-            t => t.words().is_some_and(|w| t.finished(&w)),
-        }
-    }
-
     pub(crate) fn oldest_pending(&self) -> Option<Fence> {
         let g = self.inner.lock();
         if g.head == g.tail {
@@ -1804,6 +1914,26 @@ impl StampSlot {
             }
             i = i.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn set_classic_pin(&self, stamp: u64, pin: crate::fw::ClassicPipePinGuard) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let idx = i & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value == stamp {
+                for dst in g.ring[idx].classic_pins.iter_mut() {
+                    if dst.is_none() {
+                        *dst = Some(pin);
+                        return;
+                    }
+                }
+                return;
+            }
+            i = i.wrapping_add(1);
+        }
+        drop(g);
+        drop(pin);
     }
 
     pub(crate) fn set_producer(&self, stamp: u64, producer: &Fence) {
@@ -1900,10 +2030,13 @@ impl StampSlot {
             let retired_hw: u64;
             let mut more = false;
             let mut to_signal: [Option<Fence>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; RETIRE_BATCH * 2] =
+                [const { None }; RETIRE_BATCH * 2];
             let mut to_trace: [(u64, u64, u64); RETIRE_BATCH] = [(0, 0, 0); RETIRE_BATCH];
 
             {
                 let mut g = self.inner.lock();
+                let prev_retired_ns = self.retired_at_ns.load(Ordering::Relaxed);
                 if let Some(hw) = apply_hw.take() {
                     let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
                     if delta != 0 && delta < 0x0080_0000 {
@@ -1989,21 +2122,41 @@ impl StampSlot {
                             (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
                             _ => None,
                         };
+                        let cur_now_ns = if pass.is_none() && (gpu_ts != 0 || is_compute) {
+                            now_ns()
+                        } else {
+                            0
+                        };
                         if let Some((start, end)) = pass {
                             on_pass(start, end);
+                        } else if gpu_ts != 0 {
+                            let started = inner.ring[idx].published_ns.max(prev_retired_ns);
+                            if started != 0 {
+                                let dur_ns = cur_now_ns.saturating_sub(started).max(1);
+                                let delta_ticks =
+                                    shim::ns_to_counter(dur_ns, COMMAND_TIMESTAMP_HZ).max(1);
+                                /* `on_pass` takes firmware ticks, `gpu_ts` is the host counter. */
+                                let end = crate::qos::firmware_time(gpu_ts, shim::timer_freq());
+                                let start = end.saturating_sub(delta_ticks);
+                                if start != 0 && end > start {
+                                    on_pass(start, end);
+                                }
+                            }
                         }
-                        if is_compute {
+                        let owner = inner.ring[idx].owner.as_ref().filter(|_| is_compute);
+                        if let Some(owner) = owner {
                             let dur_us = match pass {
                                 Some((start, end)) => {
-                                    (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                    (shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) / 1000)
+                                        .max(1)
                                         .min(u64::from(u32::MAX)) as u32
                                 }
                                 None => {
                                     let started = inner.ring[idx]
                                         .published_ns
-                                        .max(self.retired_at_ns.load(Ordering::Relaxed));
+                                        .max(prev_retired_ns);
                                     if started != 0 {
-                                        (now_ns().saturating_sub(started) / 1000)
+                                        (cur_now_ns.saturating_sub(started) / 1000)
                                             .min(u64::from(u32::MAX)) as u32
                                     } else {
                                         0
@@ -2011,9 +2164,7 @@ impl StampSlot {
                                 }
                             };
                             if dur_us != 0 {
-                                let prev = self.compute_ewma_us.load(Ordering::Relaxed);
-                                self.compute_ewma_us
-                                    .store(note_compute_ewma_us(prev, dur_us), Ordering::Relaxed);
+                                owner.note_duration_us(dur_us);
                             }
                         }
                     }
@@ -2053,6 +2204,9 @@ impl StampSlot {
                         }
                     }
                     to_signal[retired as usize] = fence;
+                    let pb = (retired as usize) * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
                     newest = newest.max(g.ring[idx].published);
                     if failed.is_none() {
                         executed = executed.max(g.ring[idx].published);
@@ -2114,36 +2268,55 @@ impl StampSlot {
     }
 
     fn abort(&self, err: Error, hold_qos: bool) {
-        let mut count = 0usize;
-        let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        {
-            let mut g = self.inner.lock();
-            while g.tail != g.head {
-                let idx = g.tail & STAMP_RING_MASK;
-                if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    g.retired_ts.push(ts_node);
+        const ABORT_BATCH: usize = 8;
+        loop {
+            let mut count = 0usize;
+            let mut to_signal: [Option<Fence>; ABORT_BATCH] = [const { None }; ABORT_BATCH];
+            let mut to_drop_pins: [Option<crate::fw::ClassicPipePinGuard>; ABORT_BATCH * 2] =
+                [const { None }; ABORT_BATCH * 2];
+            let mut more = false;
+            {
+                let mut g = self.inner.lock();
+                while g.tail != g.head {
+                    if count == ABORT_BATCH {
+                        more = true;
+                        break;
+                    }
+                    let idx = g.tail & STAMP_RING_MASK;
+                    if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                        g.retired_ts.push(ts_node);
+                    }
+                    if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
+                        g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                    }
+                    let e = g.ring[idx].failed.take().unwrap_or(err);
+                    self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
+                    if let Some(f) = g.ring[idx].fence.take() {
+                        f.set_error(e);
+                        to_signal[count] = Some(f);
+                    }
+                    let pb = count * 2;
+                    to_drop_pins[pb] = g.ring[idx].classic_pins[0].take();
+                    to_drop_pins[pb + 1] = g.ring[idx].classic_pins[1].take();
+                    if hold_qos {
+                        g.hold_qos(idx);
+                    }
+                    g.leaves(idx);
+                    g.tail = g.tail.wrapping_add(1);
+                    count += 1;
                 }
-                if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
-                    g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);
+                if !more {
+                    self.progress_ns.store(0, Ordering::Relaxed);
                 }
-                let e = g.ring[idx].failed.take().unwrap_or(err);
-                self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
-                if let Some(f) = g.ring[idx].fence.take() {
-                    f.set_error(e);
-                    to_signal[count] = Some(f);
-                }
-                if hold_qos {
-                    g.hold_qos(idx);
-                }
-                g.leaves(idx);
-                g.tail = g.tail.wrapping_add(1);
-                count += 1;
             }
-            self.progress_ns.store(0, Ordering::Relaxed);
-        }
-        for f in to_signal[..count].iter_mut() {
-            if let Some(fence) = f.take() {
-                fence.signal();
+            drop(to_drop_pins);
+            for f in to_signal[..count].iter_mut() {
+                if let Some(fence) = f.take() {
+                    fence.signal();
+                }
+            }
+            if !more {
+                break;
             }
         }
     }

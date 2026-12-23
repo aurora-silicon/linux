@@ -502,6 +502,7 @@ static void *devm_kzalloc(struct device *dev, size_t size, int gfp)
 	mock_devm_alloc = calloc(1, size);
 	return mock_devm_alloc;
 }
+#define devm_kzalloc_obj(dev, obj) devm_kzalloc(dev, sizeof(obj), 0)
 
 static void __iomem *devm_platform_ioremap_resource(struct platform_device *pdev,
 						    unsigned int index)
@@ -1236,6 +1237,19 @@ int main(void)
 		assert(!wdt->hib_backstop);
 		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
 		assert(mmio_regs[0x1c / 4] == BIT(2));
+
+		/* Restore with idle watchdog keeps WD1 armed until hibernation_backstop_disarm() */
+		clear_bit(WDOG_ACTIVE, &wdd->status);
+		hibernation_restore_timeout = 150;
+		assert(apple_wdt_hib_arm() == 0);
+		assert(apple_wdt_restore(&pdev.dev) == 0);
+		assert(wdt->hib_backstop);
+		assert(watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		apple_wdt_hib_disarm();
+		assert(!wdt->hib_backstop);
+		assert(!watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == 0);
 
 		hibernation_restore_timeout = APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
 		teardown_pdev(&pdev);

@@ -44,7 +44,6 @@
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/completion.h>
-#include <linux/cpuidle.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -786,7 +785,7 @@ struct apple_sleep_soc {
 	unsigned int cpu_clusters;
 	unsigned int cpu_cores_per_cluster;
 	bool (*cpu_valid)(u64 mpidr);
-	const char *machine;
+	bool check_cpu_inventory;
 	u64 boot_mpidr;
 	unsigned int cpu_count;
 	struct apple_sleep_domains ps;
@@ -1632,6 +1631,25 @@ void apple_sleep_apcie_ports_owned(bool owned)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
+/* Kept out of struct apple_sleep so apple_sep and apple-sleep may probe in either order. */
+static bool enclave_bound;
+
+static bool sleep_enclave_missing_for(const struct apple_sleep_soc *soc, bool bound)
+{
+	return soc->require_enclave && !bound;
+}
+
+static bool sleep_enclave_missing(const struct apple_sleep *s)
+{
+	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound));
+}
+
+void apple_sleep_enclave_bound(bool bound)
+{
+	WRITE_ONCE(enclave_bound, bound);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_bound);
+
 /*
  * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
  * struct apple_sleep so that driver may probe before this one.
@@ -1669,6 +1687,22 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 }
 EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 
+/* Whether a driver objects to a deep sleep now. @dev is the sleep controller, for the log. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
  * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
@@ -1677,7 +1711,6 @@ EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
-	struct apple_sleep_deep_veto *veto;
 
 	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
 	if (READ_ONCE(s->mbox_lost)) {
@@ -1691,15 +1724,13 @@ static bool apple_sleep_deep_vetoed(void)
 		return true;
 	}
 
-	guard(mutex)(&sleep_deep_veto_lock);
-	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
-		if (!veto->vetoes || veto->vetoes(veto->dev)) {
-			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
-			return true;
-		}
+	/* SEP must take a sleep request on this SoC: unbound, .enter would refuse. */
+	if (sleep_enclave_missing(s)) {
+		dev_info(s->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
+		return true;
 	}
 
-	return false;
+	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
@@ -2860,6 +2891,17 @@ unsigned int apple_sleep_smc_settle_ms(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_settle_ms);
 
+unsigned int apple_sleep_smc_entry_ms(void)
+{
+	const struct apple_sleep_smc_policy *p = apple_sleep_smc_policy();
+
+	if (!p)
+		return apple_sleep_smc_settle_ms();
+	return DIV_ROUND_UP(p->warn_to_pmvc_us + p->pmvc_to_slpa_us + p->slpa_to_idle_us +
+			    p->idle_to_timer_us, USEC_PER_MSEC);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_smc_entry_ms);
+
 bool apple_sleep_sep_dev_disable(void)
 {
 	return apple_sleep && apple_sleep->soc->sep_dev_disable;
@@ -3160,7 +3202,7 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 	 * (its spin-table prepare failed), would leave started cores out of the sleep, so it is
 	 * refused. The loop below checks every core.
 	 */
-	if (soc->machine) {
+	if (soc->check_cpu_inventory) {
 		struct device_node *cpu_np;
 		unsigned int dt_cpus = 0;
 
@@ -3547,7 +3589,7 @@ static void __noreturn t8142_el1_wfi(void)
 {
 	write_sysreg_s(INIT_SCTLR_EL1_MMU_OFF, SYS_SCTLR_EL12);
 	isb();
-	write_sysreg(HCR_RW | HCR_E2H, hcr_el2);
+	write_sysreg(HCR_EL2_RW | HCR_EL2_E2H, hcr_el2);
 	write_sysreg(PSR_MODE_EL1h | PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT, spsr_el2);
 	write_sysreg(__pa_symbol(t8142_el1_wfi_stub), elr_el2);
 	/* The EL1 loop acks nothing: no fast IPI may be left pending to end its WFI. */
@@ -4051,12 +4093,26 @@ static bool apple_sleep_has_mailbox(void)
 	return present;
 }
 
+static bool apple_sleep_has_node(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, apple_sleep_of_match) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
 	if (!apple_sleep) {
-		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox() ||
+		    !apple_sleep_has_node())
 			return -EOPNOTSUPP;
 		return -ENODEV;
 	}
@@ -5982,7 +6038,7 @@ static void sleep_apcie_phy_ip_apply(struct apple_sleep *s)
 
 /*
  * T8142's, as AppleT8142PCIe brings the block up and as aura does at boot, where it trains
- * the radio's link after it (j813_n1.c): the domains with the AXI enables the lowering
+ * the radio's link after it (pcie_t8142.c): the domains with the AXI enables the lowering
  * cleared, the PHY table and its reference PLL, the PHY's clocks out of reset, its run
  * enables around the PLL and lane tables, the AXI tables, then the root complex. No clock
  * generator or CIO3 PLL tables. Never run after a sleep.
@@ -6051,7 +6107,7 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 					 APCIE_POLL_US);
 }
 
-/* T8142's radio port, as aura trains it at boot (j813_n1.c: APCIECoreRCGen4Port) */
+/* T8142's radio port, as aura trains it at boot (pcie_t8142.c: APCIECoreRCGen4Port) */
 #define RADIO_PORT_LTSSMCTL	0x80
 #define RADIO_PORT_PIPE_STS	0xa8
 #define RADIO_PORT_LINKSTS	0x208
@@ -8127,17 +8183,11 @@ static int apple_sleep_enter_saved(unsigned long unused)
 	struct apple_sleep *s = apple_sleep;
 	int ret;
 
-	/*
-	 * cpu_suspend() calls its finisher with RCU not watching. Up to the commit this one
-	 * takes locks, logs and looks at work items: RCU watches until then.
-	 */
-	ct_cpuidle_exit();
 	ret = s->soc->ops->cpu_prepare(s->mbox->boot_mpidr);
 	if (!ret)
 		ret = apple_sleep_enter_prepare(s);
 	if (!ret)
 		pm_set_resume_via_firmware();
-	ct_cpuidle_enter();
 	if (ret)
 		return ret;
 	/* cpu_suspend has already saved boot context. Commit never returns. */
@@ -8555,7 +8605,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
 	apple_sleep_reset_wake_state();
-	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
+	/* apple_sleep_s2idle_begin() needs no more than that. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
@@ -8572,6 +8622,12 @@ static int apple_sleep_begin(suspend_state_t state)
 	if (sleep_apcie_ports_orphaned(apple_sleep)) {
 		dev_err(apple_sleep->dev, "refused: no host sets the PCIe ports up again after a deep sleep\n");
 		return -EBUSY;
+	}
+
+	/* Catch a concurrent SEP unbind before suspending devices; .enter keeps its check too. */
+	if (sleep_enclave_missing(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: apple_sep PM is not registered\n");
+		return -ENODEV;
 	}
 
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);
@@ -9616,10 +9672,18 @@ static void apple_sleep_s2idle_restore_early(void)
 	s->s2idle_active = false;
 }
 
+/* The PM core calls only the s2idle ops for s2idle, not the suspend ops' .begin and .end. */
+static int apple_sleep_s2idle_begin(void)
+{
+	return apple_sleep_begin(PM_SUSPEND_TO_IDLE);
+}
+
 static void apple_sleep_s2idle_end(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
+	/* It was for this sleep: the next one doesn't inherit it. */
+	WRITE_ONCE(sleep_deep_requested, false);
 	if (!s)
 		return;
 	WRITE_ONCE(s->s2idle_ans_armed, false);
@@ -9629,7 +9693,14 @@ static void apple_sleep_s2idle_end(void)
 	s->s2idle_ans_dev = NULL;
 }
 
+/* For a SoC that lowers nothing itself in s2idle */
+static const struct platform_s2idle_ops apple_sleep_s2idle_state_ops = {
+	.begin = apple_sleep_s2idle_begin,
+	.end = apple_sleep_s2idle_end,
+};
+
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
+	.begin = apple_sleep_s2idle_begin,
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
 	.end = apple_sleep_s2idle_end,
@@ -11107,6 +11178,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
 	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
+	else
+		s2idle_set_ops(&apple_sleep_s2idle_state_ops);
 	/* A binned part sleeps as the full one does: probe checked each of its cores. */
 	if (s->fewer_cpus)
 		dev_info(dev, "%u of the profile's %u CPUs (a binned part)\n",
@@ -13153,6 +13226,8 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8152-sleep", .data = &t8152_sleep_soc },
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
+	{ .compatible = "apple,t6050-max-sleep", .data = &t6050_j716c_sleep_soc },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },

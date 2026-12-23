@@ -26,20 +26,103 @@ unsigned int apple_j613_25g83_clock_hz(void)
 	return display_clock_hz;
 }
 
-/* Require one Air board identity and the explicit J615 experimental switch. */
-bool apple_t8122_25g83_board(void)
+/*
+ * Both panels use the same DT marker. It specifies neither the panel
+ * geometry nor permission to start the experimental panel.
+ * Keep the root identity and /chosen checks together at this boundary.
+ */
+static int t8122_25g83_profile(struct device_node *np, enum t8122_25g83_panel *panel)
 {
-	struct device_node *chosen = of_find_node_by_path("/chosen");
+	struct device_node *chosen;
 	const char *optin = NULL;
+	bool large;
+	u32 profile;
 	int len = 0;
-	bool ok;
 
+	if (!np || !of_device_is_compatible(np, "apple,t8122-dcp") ||
+	    !of_property_present(np, "apple,j613-25g83-profile"))
+		return -ENOENT;
+
+	large = of_machine_is_compatible("apple,j615");
+	chosen = of_find_node_by_path("/chosen");
 	if (chosen && !aurora_chosen_read_string(chosen, J615_25G83_OPT_IN, &optin))
 		len = strlen(optin) + 1;
-	ok = t8122_25g83_board(of_machine_is_compatible("apple,j613"),
-			       of_machine_is_compatible("apple,j615"), optin, len);
 	of_node_put(chosen);
-	return ok;
+	if (!t8122_25g83_board(of_machine_is_compatible("apple,j613"), large, optin, len))
+		return -EPERM;
+
+	if (of_property_read_u32(np, "apple,j613-25g83-profile", &profile) || profile != 1)
+		return -EINVAL;
+
+	*panel = large ? T8122_25G83_PANEL_15 : T8122_25G83_PANEL_13;
+	return 0;
+}
+
+/*
+ * Firmware dispatch reads the first profile cell and the formatted version.
+ * Only an absent profile allows another ABI. Coldplug and probe additionally
+ * require exact property lengths before taking over the display.
+ */
+bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+				enum dcp_firmware_version *version)
+{
+	enum t8122_25g83_panel panel;
+	const char *uuid;
+	int ret;
+
+	ret = t8122_25g83_profile(np, &panel);
+	if (ret == -ENOENT)
+		return false;
+
+	*version = DCP_FIRMWARE_UNKNOWN;
+	if (!ret && !strcmp(compat, "26.6.2") &&
+	    !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
+	    !strcmp(uuid, J613_25G83_DCP_UUID))
+		*version = DCP_FIRMWARE_V_26_6;
+	return true;
+}
+
+static const char *t8122_25g83_image_error(struct device_node *np)
+{
+	u32 version[3];
+	const char *uuid;
+
+	if (of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", version, 3))
+		return "missing or malformed apple,firmware-compat";
+	if (of_property_read_string(np, "apple,firmware-uuid", &uuid))
+		return "missing apple,firmware-uuid";
+	if (!j613_25g83_identity(true, 1, version, 3, uuid))
+		return "firmware identity";
+	return NULL;
+}
+
+int apple_t8122_25g83_panel(struct device_node *np, enum t8122_25g83_panel *panel)
+{
+	int ret;
+
+	ret = t8122_25g83_profile(np, panel);
+	if (ret)
+		return ret;
+	if (of_property_count_u32_elems(np, "apple,j613-25g83-profile") != 1 ||
+	    t8122_25g83_image_error(np))
+		return -EINVAL;
+	return 0;
+}
+
+bool apple_t8122_25g83_mapped(struct device_node *display, struct device_node *piodma,
+			      struct device_node *dcp)
+{
+	struct device_node *nodes[] = { display, piodma, dcp };
+	u32 markers[ARRAY_SIZE(nodes)];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		if (!nodes[i] || of_property_count_u32_elems(nodes[i], J613_25G83_HANDOFF) != 1 ||
+		    of_property_read_u32(nodes[i], J613_25G83_HANDOFF, &markers[i]))
+			return false;
+	}
+	return j613_25g83_mappings(markers, ARRAY_SIZE(markers));
 }
 
 /* Match the PMGR provider: automatic domains can be clock-gated while active. */
@@ -233,10 +316,21 @@ enum {
 	J613_NR_NODES,
 };
 
+static const struct of_device_id t8122_25g83_pmp_report_match[] = {
+	{ .compatible = "apple,t8122-pmp-25g83-report" },
+	{ .compatible = "apple,j613-25g83-pmp-report" },
+	{}
+};
+
+static bool t8122_25g83_pmp_report_compatible(const struct device_node *np)
+{
+	return np && of_match_node(t8122_25g83_pmp_report_match, np);
+}
+
 /*
  * The node named by the single entry of @list in @np, if it is compatible
- * with @compat and, for a DART (@stream >= 0), is that DART's stream @stream.
- * Returns NULL otherwise.
+ * with @compat (when non-NULL) and, for a DART (@stream >= 0), is that DART's
+ * stream @stream. Returns NULL otherwise.
  */
 static struct device_node *j613_target(const struct device_node *np,
 				       const char *list, const char *cells,
@@ -249,7 +343,7 @@ static struct device_node *j613_target(const struct device_node *np,
 		return NULL;
 	if (args.args_count != (stream < 0 ? 0 : 1) ||
 	    (stream >= 0 && args.args[0] != (u32)stream) ||
-	    !of_device_is_compatible(args.np, compat)) {
+	    (compat && !of_device_is_compatible(args.np, compat))) {
 		of_node_put(args.np);
 		return NULL;
 	}
@@ -288,8 +382,11 @@ static void j613_resolve(struct device_node **nodes)
 	nodes[J613_PMP] = pmp;
 	if (!pmp)
 		return;
-	nodes[J613_PMP_REPORT] = j613_target(pmp, "apple,pmp-report", NULL, -1,
-					     "apple,j613-25g83-pmp-report");
+	nodes[J613_PMP_REPORT] = j613_target(pmp, "apple,pmp-report", NULL, -1, NULL);
+	if (nodes[J613_PMP_REPORT] && !t8122_25g83_pmp_report_compatible(nodes[J613_PMP_REPORT])) {
+		of_node_put(nodes[J613_PMP_REPORT]);
+		nodes[J613_PMP_REPORT] = NULL;
+	}
 	nodes[J613_PMP_DART] = j613_target(pmp, "iommus", "#iommu-cells", 0,
 					   "apple,t8122-dart");
 	nodes[J613_PMP_MBOX] = j613_target(pmp, "mboxes", "#mbox-cells", -1,
@@ -329,6 +426,38 @@ free:
 	return ret;
 }
 
+/* Coldplug also needs the rejection reason for the optional route. */
+static const char *t8122_25g83_external_error(struct device_node *np)
+{
+	const char *error = t8122_25g83_image_error(np);
+	u32 marker;
+
+	if (error)
+		return error;
+	if (of_property_read_u32(np, "apple,j613-25g83-dcpext-handoff", &marker) || marker != 1)
+		return "missing native handoff marker";
+	if (of_property_read_u32(np, "apple,t8122-dcpext-firmware-ready", &marker) || marker != 1)
+		return "missing firmware-ready marker";
+	return NULL;
+}
+
+static int t8122_25g83_external_request(struct device_node *chosen)
+{
+	const char *opt;
+
+	if (aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) || strcmp(opt, "1"))
+		return -ENOENT;
+	return of_machine_is_compatible("apple,j613") ? 0 : -ENODEV;
+}
+
+bool dcp_ext26_admitted(struct device_node *np)
+{
+	struct device_node *chosen = of_find_node_by_path("/chosen");
+	int ret = t8122_25g83_external_request(chosen);
+
+	of_node_put(chosen);
+	return !ret && !t8122_25g83_external_error(np);
+}
 
 /* Optional external transaction; its failure must not unwind the panel. */
 static int __init j613_external_gate(struct device_node *display)
@@ -336,17 +465,18 @@ static int __init j613_external_gate(struct device_node *display)
 	struct device_node *chosen, *ext = NULL, *pio = NULL, *report = NULL;
 	struct device_node *nodes[9] = {}, *cpu = NULL, *routes = NULL, *route;
 	struct of_phandle_args args;
-	const char *opt, *uuid, *status, *loader_result;
+	const char *status, *loader_result;
 	const char *reason = "external node or compatible";
 	struct property *prop = NULL;
 	const void *old;
 	__be32 *cells;
-	u32 state[4], version[3], ready;
+	u32 state[4], ready;
 	int len, ret = -EINVAL, i, count = 0;
+	int request;
 
 	chosen = of_find_node_by_path("/chosen");
-	if (aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) ||
-	    strcmp(opt, "1")) {
+	request = t8122_25g83_external_request(chosen);
+	if (request == -ENOENT) {
 		of_node_put(chosen);
 		return 0;
 	}
@@ -355,8 +485,8 @@ static int __init j613_external_gate(struct device_node *display)
 	else
 		pr_info("J613 native26 external loader result: absent or malformed\n");
 	of_node_put(chosen);
-	if (!of_machine_is_compatible("apple,j613"))
-		return -ENODEV;
+	if (request)
+		return request;
 	ext = of_find_node_by_path("dcpext");
 	if (!ext)
 		ext = of_find_node_by_path("dcpext0");
@@ -368,16 +498,9 @@ static int __init j613_external_gate(struct device_node *display)
 } while (0)
 	J613_EXT_REQUIRE(ext && of_device_is_compatible(ext, "apple,t8122-dcpext"),
 			"external node or compatible");
-	J613_EXT_REQUIRE(of_property_count_u32_elems(ext, "apple,firmware-compat") == 3 &&
-			!of_property_read_u32_array(ext, "apple,firmware-compat", version, 3),
-			"missing or malformed apple,firmware-compat");
-	J613_EXT_REQUIRE(!of_property_read_string(ext, "apple,firmware-uuid", &uuid),
-			"missing apple,firmware-uuid");
-	J613_EXT_REQUIRE(j613_25g83_identity(true, 1, version, 3, uuid), "firmware identity");
-	J613_EXT_REQUIRE(!of_property_read_u32(ext, "apple,j613-25g83-dcpext-handoff", &ready) && ready == 1,
-			"missing native handoff marker");
-	J613_EXT_REQUIRE(!of_property_read_u32(ext, "apple,t8122-dcpext-firmware-ready", &ready) && ready == 1,
-			"missing firmware-ready marker");
+	reason = t8122_25g83_external_error(ext);
+	if (reason)
+		goto out;
 	J613_EXT_REQUIRE(of_property_count_u32_elems(ext, "apple,j613-25g83-dcpext-boot-state") == 4 &&
 			!of_property_read_u32_array(ext, "apple,j613-25g83-dcpext-boot-state", state, 4),
 			"missing or malformed boot-state");
@@ -399,7 +522,7 @@ static int __init j613_external_gate(struct device_node *display)
 		goto out;
 	reason = "PMP report compatible";
 	report = of_get_parent(nodes[4]);
-	if (!report || !of_device_is_compatible(report, "apple,j613-25g83-pmp-report"))
+	if (!t8122_25g83_pmp_report_compatible(report))
 		goto out;
 	reason = "DISPEXT CPU power domain";
 	cpu = of_parse_phandle(ext, "power-domains", 0);
@@ -488,11 +611,12 @@ out:
 int __init apple_j613_25g83_coldplug(void)
 {
 	struct device_node *nodes[J613_NR_NODES] = {}, *chosen;
-	const char *uuid, *status;
+	enum t8122_25g83_panel panel;
+	const char *status;
 	void __iomem *cpu;
-	u32 profile, version[3], witness[5], markers[3];
+	u32 witness[5];
 	unsigned int i;
-	int ret = -EINVAL;
+	int ret;
 
 	if (!of_machine_is_compatible("apple,j613") && !of_machine_is_compatible("apple,j615"))
 		return 0;
@@ -500,33 +624,16 @@ int __init apple_j613_25g83_coldplug(void)
 		return -ENODEV;
 
 	nodes[J613_DCP] = of_find_node_by_path("dcp");
-	if (nodes[J613_DCP] && !of_device_is_compatible(nodes[J613_DCP], "apple,t8122-dcp")) {
-		of_node_put(nodes[J613_DCP]);
-		nodes[J613_DCP] = NULL;
-	}
-	/*
-	 * Only the 25G83 profile is coldplugged here. This tree does not
-	 * carry the T8122 path of the display gate yet, so an ordinary 14.x
-	 * J613/J615 boot leaves the display disabled, on the boot framebuffer.
-	 */
-	if (!nodes[J613_DCP] || !of_property_present(nodes[J613_DCP], "apple,j613-25g83-profile")) {
-		ret = 0;
+	ret = apple_t8122_25g83_panel(nodes[J613_DCP], &panel);
+	if (ret) {
+		/* Unmarked trees belong to the ordinary display gate. */
+		if (ret == -ENOENT)
+			ret = 0;
+		else if (ret == -EPERM)
+			pr_info("J615/25G83 display requires /chosen/aurora,%s (or asahi,%s) = \"1\"\n",
+				J615_25G83_OPT_IN, J615_25G83_OPT_IN);
 		goto out;
 	}
-	/* A J615 25G83 device tree alone is not consent: the owner's opt-in is. */
-	if (!apple_t8122_25g83_board()) {
-		pr_info("J615/25G83 display handoff not admitted: no /chosen/aurora,%s (or asahi,%s) = \"1\"\n",
-			J615_25G83_OPT_IN, J615_25G83_OPT_IN);
-		ret = -EPERM;
-		goto out;
-	}
-	if (of_property_count_u32_elems(nodes[J613_DCP], "apple,j613-25g83-profile") != 1 ||
-	    of_property_read_u32(nodes[J613_DCP], "apple,j613-25g83-profile", &profile) ||
-	    of_property_count_u32_elems(nodes[J613_DCP], "apple,firmware-compat") != 3 ||
-	    of_property_read_u32_array(nodes[J613_DCP], "apple,firmware-compat", version, 3) ||
-	    of_property_read_string(nodes[J613_DCP], "apple,firmware-uuid", &uuid) ||
-	    !j613_25g83_identity(true, profile, version, 3, uuid))
-		goto out;
 	chosen = of_find_node_by_path("/chosen");
 	ret = chosen && of_property_count_u32_elems(chosen,
 		"apple,j613-25g83-display-clock-adt") == 5 ?
@@ -552,17 +659,7 @@ int __init apple_j613_25g83_coldplug(void)
 		ret = -EINVAL;
 		goto out;
 	}
-	/* The display subsystem, the PIODMA node and the DCP, in that order. */
-	for (i = 0; i < 3; i++) {
-		struct device_node *np = nodes[J613_DISPLAY + i];
-
-		if (of_property_count_u32_elems(np, J613_25G83_HANDOFF) != 1 ||
-		    of_property_read_u32(np, J613_25G83_HANDOFF, &markers[i])) {
-			ret = -EINVAL;
-			goto out;
-		}
-	}
-	if (!j613_25g83_mappings(markers, 3)) {
+	if (!apple_t8122_25g83_mapped(nodes[J613_DISPLAY], nodes[J613_PIODMA], nodes[J613_DCP])) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -598,7 +695,7 @@ int __init apple_j613_25g83_coldplug(void)
 	} else {
 		display_clock_hz = witness[3];
 		pr_info("%s/25G83 display handoff accepted; ADT clock %u Hz\n",
-			of_machine_is_compatible("apple,j615") ? "J615 (experimental)" : "J613",
+			panel == T8122_25G83_PANEL_15 ? "J615 (experimental)" : "J613",
 			display_clock_hz);
 	}
 out:
