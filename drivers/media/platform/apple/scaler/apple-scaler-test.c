@@ -3431,6 +3431,11 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdl);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_ctrls_action, ctx), 0);
 
+	/* Clients list the controls of a class under its heading. */
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_CODEC_STATELESS_CLASS);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	KUNIT_EXPECT_EQ(test, ctrl->type, V4L2_CTRL_TYPE_CTRL_CLASS);
+
 	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_AV1_FILM_GRAIN);
 	KUNIT_ASSERT_NOT_NULL(test, ctrl);
 

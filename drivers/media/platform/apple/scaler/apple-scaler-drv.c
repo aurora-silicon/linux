@@ -1270,11 +1270,13 @@ static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 	struct v4l2_ctrl *ctrl;
 
-	v4l2_ctrl_handler_init(hdl, 4);
+	v4l2_ctrl_handler_init(hdl, 6);
 	ctx->rotate_ctrl = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->job_ctrl[0] = ctx->rotate_ctrl;
 	ctx->job_ctrl[1] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->job_ctrl[2] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+	/* The core adds the class of a control by itself, but not of a compound one. */
+	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_CODEC_STATELESS_CLASS, 0, 0, 0, 0);
 	ctrl = v4l2_ctrl_new_custom(hdl, &film_grain, NULL);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
@@ -2703,24 +2705,28 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	m->probed = true;
+	ret = asc_init_m2m(asc);
+	if (ret)
+		goto put;
+	ret = asc_register_video(asc);
+	if (ret)
+		goto put;
+	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
 	/*
 	 * Drop probe's runtime-PM reference so the scaler and ASE core power
 	 * domains gate off at idle; asc_runtime_resume() restarts the core on
-	 * demand for the next job.
+	 * demand for the next job. Not before the nodes are registered: adding
+	 * the media node resumes this device, its parent, and an ASE core that
+	 * went off less than about 0.2 ms ago does not come up again.
 	 */
-	m->probed = true;
-	pm_runtime_put_sync_suspend(dev);
-	ret = asc_init_m2m(asc);
-	if (ret)
-		return ret;
-	ret = asc_register_video(asc);
-	if (ret)
-		return ret;
-	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
 
 out_put:
 	release_firmware(fw);
+put:
 	pm_runtime_put_sync_suspend(dev);
 	return ret;
 }

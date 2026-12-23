@@ -25,6 +25,7 @@
 #include <linux/irqflags.h>
 #include <linux/kernfs.h>
 #include <linux/kthread.h>
+#include <linux/sched/clock.h>
 #include <trace/events/power.h>
 
 #define CFT_REGS_SIZE	0x100
@@ -77,6 +78,19 @@ static void cft_priv_init(struct apple_cpu_priv *priv, u8 *regs,
 	priv->waited = true;
 	priv->expected_pstate = pstate;
 	cft_set_cmd(regs, pstate);
+}
+
+/*
+ * The T6050 for the tests that leave a request busy: a virtual CPU may stall
+ * for longer than the real timeout. A test that waits it out sets that again.
+ */
+static struct apple_soc_cpufreq_info cft_long_info;
+
+static void cft_use_long_timeout(struct apple_cpu_priv *priv)
+{
+	cft_long_info = soc_t6050_info;
+	cft_long_info.transition_timeout_us = 60 * USEC_PER_SEC;
+	priv->info = &cft_long_info;
 }
 
 /* A cluster of @info that idles in @pstate, with the cft_table states. */
@@ -2622,6 +2636,7 @@ static void cft_test_park_busy(struct kunit *test)
 	struct apple_cpu_priv *priv = ctx->priv;
 	unsigned int freq;
 
+	cft_use_long_timeout(priv);
 	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
@@ -2677,6 +2692,7 @@ static void cft_test_park_timeout(struct kunit *test)
 	struct apple_cpu_priv *priv = ctx->priv;
 	unsigned int freq;
 
+	cft_use_long_timeout(priv);
 	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
@@ -2685,7 +2701,7 @@ static void cft_test_park_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
 
 	priv->park_time = ktime_sub_us(ktime_get(),
-				       soc_t6050_info.transition_timeout_us + 1);
+				       priv->info->transition_timeout_us + 1);
 	cft_verify(ctx);
 	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
 	KUNIT_EXPECT_TRUE(test, priv->park_failed);
@@ -3616,7 +3632,8 @@ static void cft_live_reset_t6050(struct cpufreq_policy *policy)
 	unsigned long max_freq = arch_scale_freq_ref(policy->cpu) ?:
 				 policy->cpuinfo.max_freq;
 
-	priv->info = &soc_t6050_info;
+	cft_use_long_timeout(priv);
+	priv->verify_deadline = 0;
 	priv->policy = policy;
 	priv->policy_bounds_valid = false;
 	priv->cap_pstate = soc_t6050_info.max_pstate;
@@ -4124,6 +4141,20 @@ static u64 cft_stats_time_in_state(struct kunit *test,
 	return 0;
 }
 
+/*
+ * Sleeps for more than two of the 10 ms ticks of time_in_state, on the clock
+ * that counts them: jiffies catch up in one go after a stall, and msleep()
+ * then returns early.
+ */
+static void cft_stats_sleep(void)
+{
+	u64 start = local_clock();
+
+	do {
+		msleep(25);
+	} while (local_clock() - start < 25 * NSEC_PER_MSEC);
+}
+
 static void cft_expect_freq_scale(struct kunit *test,
 				  struct cpufreq_policy *policy,
 				  unsigned int freq)
@@ -4192,7 +4223,7 @@ static void cft_test_stats_clamp_and_race(struct kunit *test)
 
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
-	msleep(25);
+	cft_stats_sleep();
 	t3000_after = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_after = cft_stats_time_in_state(test, policy, 1200000);
 	KUNIT_EXPECT_EQ(test, t3000_after, t3000_before);
@@ -4292,7 +4323,7 @@ static void cft_test_stats_clamp_and_race(struct kunit *test)
 
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_time_in_state(test, policy, 3000000),
 			t3000_before);
 	KUNIT_EXPECT_GT(test, cft_stats_time_in_state(test, policy, 1200000),
@@ -4397,7 +4428,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);
@@ -4448,7 +4479,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 600000),
 			c_1200_600);
@@ -4488,7 +4519,7 @@ static void cft_test_stats_busy_then_discard(struct kunit *test)
 
 	t1200_before = cft_stats_time_in_state(test, policy, 1200000);
 	t3000_before = cft_stats_time_in_state(test, policy, 3000000);
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_time_in_state(test, policy, 1200000),
 			t1200_before);
 	KUNIT_EXPECT_GT(test, cft_stats_time_in_state(test, policy, 3000000),
@@ -4596,7 +4627,9 @@ static void cft_test_stats_busy_suspend_fail(struct kunit *test)
 	trace_ctx->count = 0;
 	trace_ctx->last_freq = 0;
 	policy->suspend_freq = 600000;
+	cft_long_info.transition_timeout_us = soc_t6050_info.transition_timeout_us;
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(policy), -EIO);
+	cft_long_info.transition_timeout_us = 60 * USEC_PER_SEC;
 	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
 	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 4U);
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
@@ -4604,7 +4637,7 @@ static void cft_test_stats_busy_suspend_fail(struct kunit *test)
 	if (IS_ENABLED(CONFIG_TRACEPOINTS))
 		KUNIT_EXPECT_EQ(test, trace_ctx->count, 0U);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);
@@ -4730,7 +4763,7 @@ static void cft_test_stats_idle_mismatch_discard(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, policy->cur, 1200000U);
 	cft_expect_freq_scale(test, policy, 1200000);
 
-	msleep(25);
+	cft_stats_sleep();
 	KUNIT_EXPECT_EQ(test, cft_stats_total_trans(test, policy), total);
 	KUNIT_EXPECT_EQ(test, cft_stats_trans_count(test, policy, 1200000, 3000000),
 			c_1200_3000);

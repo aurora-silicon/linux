@@ -1283,7 +1283,9 @@ bool brcmf_p2p_scan_finding_common_channel(struct brcmf_cfg80211_info *cfg,
 	bi_len = le32_to_cpu(bi->length);
 	ie_offset = le16_to_cpu(bi->ie_offset);
 	ie_length = le32_to_cpu(bi->ie_length);
-	if (bi_len < sizeof(*bi) || ie_offset < sizeof(*bi) ||
+	/* The fields from SNR on depend on the version of the record. */
+	if (bi_len < offsetof(struct brcmf_bss_info_le, SNR) ||
+	    ie_offset < offsetof(struct brcmf_bss_info_le, SNR) ||
 	    ie_offset > bi_len || ie_length > bi_len - ie_offset)
 		return true;
 
@@ -2853,6 +2855,17 @@ static void brcmf_p2p_scan_common_channel_bounds_test(struct kunit *test)
 	memcpy(buf + sizeof(*bi), valid_dev_id_ie, sizeof(valid_dev_id_ie));
 	brcmf_p2p_scan_finding_common_channel(cfg, bi);
 	KUNIT_EXPECT_EQ(test, cfg->p2p.afx_hdl.peer_chan, 11);
+
+	/* So must a version 109 record, whose fixed part is 128 bytes. */
+	cfg->p2p.afx_hdl.peer_chan = P2P_INVALID_CHANNEL;
+	bi->version = cpu_to_le32(BRCMF_BSS_INFO_MIN_VERSION);
+	bi->length = cpu_to_le32(128 + sizeof(valid_dev_id_ie));
+	bi->ie_offset = cpu_to_le16(128);
+	bi->ie_length = cpu_to_le32(sizeof(valid_dev_id_ie));
+	bi->ctl_ch = 6;
+	memcpy(buf + 128, valid_dev_id_ie, sizeof(valid_dev_id_ie));
+	brcmf_p2p_scan_finding_common_channel(cfg, bi);
+	KUNIT_EXPECT_EQ(test, cfg->p2p.afx_hdl.peer_chan, 6);
 }
 
 static void brcmf_p2p_escan_and_af_len_bounds_test(struct kunit *test)

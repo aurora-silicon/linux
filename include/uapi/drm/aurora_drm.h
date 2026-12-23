@@ -146,12 +146,23 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. On HAL200, tiling
- * still waits for the previous fragment on its own pair. On HAL300, tiling
- * honors its own render count on the same render pair while fragment
- * dependencies and overlapping attachment writes remain ordered on the
- * fragment stage. On the other pair, overlapping attachment writes remain
- * ordered.
+ * earlier render on this queue, as a compute packet does: the stage waits for
+ * that render and those before it, and can start while later ones still run.
+ * The kernel may wait for more. On Classic and HAL200, a render that fills the
+ * tiler heap runs fragment work (a partial render) while it still tiles, so
+ * tiling with a non-zero ta_prior_render waits for the later of the renders
+ * the two counts name. With a ta_prior_render of 0, tiling there waits for the
+ * render frag_prior_render names only when a render with a non-zero
+ * ta_prior_render came between the two, except on a HAL200 queue with two
+ * render pairs. Otherwise a partial render can run before the render
+ * frag_prior_render names has ended. On Classic, a queue's fragment stages
+ * otherwise run in order. On HAL300, tiling honors its own render count on the
+ * same render pair while fragment dependencies and overlapping attachment
+ * writes remain ordered on the fragment stage. On the other pair, overlapping
+ * attachment writes remain ordered. From HAL300 on, a queue with one render
+ * pair does not report this bit. On Tier 3, tiling waits for the previous
+ * render when ta_prior_render is not 0, whatever the count, and for no render
+ * when it is 0.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)

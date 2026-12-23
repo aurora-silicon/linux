@@ -25,7 +25,7 @@ use crate::chip::{
     CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
     CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS, PAGE_SIZE,
 };
-use crate::fence::StampSlot;
+use crate::fence::{ComputeOwner, StampSlot};
 use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::power::{self, Governor};
@@ -367,6 +367,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) next_slot: usize,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    pub(crate) tiling: crate::queue::TilingWaits,
     pub(crate) tilemaps: crate::queue::ClassicTilemaps,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [Option<u32>; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -1134,11 +1135,13 @@ pub(crate) struct ClassicEngineTrack {
 }
 
 /// Per-flight timing record for an active Classic compute command.
-struct ClassicCompTiming {
-    vm_id: u32,
-    fence: Fence,
-    slot: Arc<StampSlot>,
-    published_ns: u64,
+pub(crate) struct ClassicCompTiming {
+    pub(crate) vm_id: u32,
+    pub(crate) queue: u32,
+    pub(crate) fence: Fence,
+    pub(crate) slot: Arc<StampSlot>,
+    pub(crate) owner: Arc<ComputeOwner>,
+    pub(crate) published_ns: u64,
 }
 
 /// Classic: queue EWMA threshold (us) above which a queue is treated as sending long compute
@@ -1404,7 +1407,7 @@ impl ClassicEngineTrack {
         while i < self.comp_timing.len() {
             if shim::fence_is_signaled(self.comp_timing[i].fence.raw()) {
                 let done = self.comp_timing.swap_remove(i);
-                if self.sep_long && classic_sends_long_compute(done.slot.compute_ewma_us()) {
+                if self.sep_long && classic_sends_long_compute(done.owner.ewma_us()) {
                     let deadline = classic_long_compute_gap_deadline(
                         done.slot.retired_at_ns(),
                         now_mono,
@@ -1422,12 +1425,18 @@ impl ClassicEngineTrack {
         for c in self.comp_timing.iter() {
             if c.vm_id == vm_id && !shim::fence_is_signaled(c.fence.raw()) {
                 let started_ns = c.published_ns.max(c.slot.retired_at_ns());
-                if classic_compute_is_long(c.slot.compute_ewma_us(), started_ns, now_mono) {
+                if classic_compute_is_long(c.owner.ewma_us(), started_ns, now_mono) {
                     blocker = Some(c.fence.clone());
                 }
             }
         }
         blocker
+    }
+
+    /// Whether `queue` published the active compute `fence`. The queues of a VM can share a
+    /// pipe, so the fence context does not tell.
+    pub(crate) fn published_by(&self, queue: u32, fence: &Fence) -> bool {
+        self.comp_timing.iter().any(|c| c.queue == queue && c.fence.raw() == fence.raw())
     }
 
     fn prune_drain(&mut self, now: u64) {
@@ -2030,13 +2039,8 @@ impl ClassicEngineTrack {
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn note_comp_timing_for_test(
-        &mut self, vm_id: u32, fence: Fence, slot: Arc<StampSlot>, published_ns: u64,
-    ) -> Result {
-        self.comp_timing.push(
-            ClassicCompTiming { vm_id, fence, slot, published_ns },
-            GFP_KERNEL,
-        )?;
+    pub(crate) fn note_comp_timing_for_test(&mut self, timing: ClassicCompTiming) -> Result {
+        self.comp_timing.push(timing, GFP_KERNEL)?;
         Ok(())
     }
 
@@ -2119,26 +2123,19 @@ impl ClassicEngineTrack {
     pub(crate) fn note_compute_locked(
         &mut self,
         sep_long: bool,
-        vm_id: u32,
-        fence: Fence,
         rt: bool,
-        slot: &Arc<StampSlot>,
-        now_mono: u64,
+        timing: ClassicCompTiming,
     ) {
         self.sep_long = sep_long;
         sweep_signaled(&mut self.active_comps);
-        self.prune_comp_timing(now_mono);
+        self.prune_comp_timing(timing.published_ns);
+        let (vm_id, fence) = (timing.vm_id, timing.fence.clone());
         if rt {
             sweep_signaled(&mut self.active_rt);
             let _ = self.active_rt.push_within_capacity((vm_id, fence.clone()));
         }
         self.pub_turn = self.pub_turn.wrapping_add(1);
-        let _ = self.comp_timing.push_within_capacity(ClassicCompTiming {
-            vm_id,
-            fence: fence.clone(),
-            slot: slot.clone(),
-            published_ns: now_mono,
-        });
+        let _ = self.comp_timing.push_within_capacity(timing);
         let _ = self.active_comps.push_within_capacity((vm_id, fence));
     }
 
@@ -2253,6 +2250,7 @@ pub(crate) enum ClassicClaim<'a> {
 pub(crate) struct ClassicSubmitGuard<'a> {
     fw: &'a Firmware,
     vm_id: u32,
+    queue: u32,
     is_compute: bool,
     mesh: bool,
     rt: bool,
@@ -2284,21 +2282,27 @@ impl ClassicSubmitGuard<'_> {
         res
     }
 
-    pub(crate) fn finish_compute(mut self, fence: Fence, slot: &Arc<StampSlot>) {
+    pub(crate) fn finish_compute(
+        mut self, fence: Fence, slot: &Arc<StampSlot>, owner: &Arc<ComputeOwner>,
+    ) {
         debug_assert!(self.is_compute);
         self.released = true;
-        let now_mono = crate::fence::now_ns();
+        let timing = ClassicCompTiming {
+            vm_id: self.vm_id,
+            queue: self.queue,
+            fence,
+            slot: slot.clone(),
+            owner: owner.clone(),
+            published_ns: crate::fence::now_ns(),
+        };
         let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
             [const { None }; CLASSIC_WAKE_BATCH];
         let (wake_n, grace_delay) = {
             let mut tr = self.fw.classic_engine_track.lock();
             tr.note_compute_locked(
                 !self.fw.spec.render_beside_long_compute,
-                self.vm_id,
-                fence,
                 self.rt,
-                slot,
-                now_mono,
+                timing,
             );
             self.release_locked(&mut tr);
             self.wake_locked(&mut tr, &mut wakes)
@@ -2406,6 +2410,8 @@ struct ClassicCooling {
 /// starts, then Compute (2).
 pub(crate) const CLASSIC_TX_RING_ORDER: [u32; 3] = [1, 0, 2];
 
+const CLASSIC_TX_COMPUTE: usize = 2;
+
 /// Mask of channels in `mask` at and after `failed_ch` in [`CLASSIC_TX_RING_ORDER`].
 pub(crate) fn classic_tx_remaining_mask(mask: u32, failed_ch: u32) -> u32 {
     let mut rem = 0u32;
@@ -2464,7 +2470,7 @@ impl Drop for KickGateGuard<'_> {
 pub(crate) struct FwObj {
     handle: *mut shim::FwMemHandle,
     pub(crate) cpu: *mut u8,
-    pub(crate) pages: KVec<u64>,
+    pub(crate) pages: KVVec<u64>,
     pub(crate) gpu_va: u64,
     pub(crate) lower_va: u64,
     pub(crate) size: usize,
@@ -2483,7 +2489,7 @@ unsafe impl Sync for FwObj {}
 impl FwObj {
     pub(crate) fn empty() -> Self {
         Self {
-            handle: core::ptr::null_mut(), cpu: core::ptr::null_mut(), pages: KVec::new(),
+            handle: core::ptr::null_mut(), cpu: core::ptr::null_mut(), pages: KVVec::new(),
             gpu_va: 0, lower_va: 0, size: 0, pool: None, wc: false, cached: None, reuse_fence: 0,
             poisoned: false,
         }
@@ -2549,7 +2555,7 @@ impl FwObj {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn kunit_view(cpu: *mut u8, size: usize, wc: bool) -> Self {
         Self {
-            handle: core::ptr::null_mut(), cpu, pages: KVec::new(), gpu_va: 0, lower_va: 0, size,
+            handle: core::ptr::null_mut(), cpu, pages: KVVec::new(), gpu_va: 0, lower_va: 0, size,
             pool: None, wc, cached: None, reuse_fence: 0, poisoned: false,
         }
     }
@@ -2698,7 +2704,7 @@ impl FwCachedStats {
 
 pub(crate) struct RetainedFwObj {
     cpu: *mut u8,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     family: CachedFamily,
     reuse_fence: u64,
     poisoned: bool,
@@ -4526,6 +4532,33 @@ impl Default for ClassicRenderTxMarks {
     }
 }
 
+/// The newest submission on each Classic compute pipe that has a TX record. Queues that share a
+/// pipe can hold their records back past the pipe's lock (`DoorbellBatch`).
+pub(crate) struct ClassicComputeTxMarks {
+    enqueued: [u64; CLASSIC_COMP_MAX_PIPES],
+}
+
+impl ClassicComputeTxMarks {
+    pub(crate) const fn new() -> Self {
+        Self { enqueued: [0; CLASSIC_COMP_MAX_PIPES] }
+    }
+
+    /// Admit the TX record of submission `seq` on pipe `qid` unless a newer one, whose head
+    /// covers it, is already enqueued: an older head must not follow it.
+    pub(crate) fn admit(&mut self, qid: usize, seq: u64, new_queue: bool) -> bool {
+        let Some(newest) = self.enqueued.get_mut(qid) else { return true; };
+        if !new_queue && *newest >= seq { return false; }
+        *newest = seq;
+        true
+    }
+}
+
+impl Default for ClassicComputeTxMarks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) const CLASSIC_COALESCE_WINDOW_US: u64 = 28;
 pub(crate) const CLASSIC_COALESCE_MAX_CMDS: u32 = 16;
 pub(crate) const CLASSIC_COALESCE_MAX_ENTRIES: u32 = 240;
@@ -4684,6 +4717,7 @@ struct ClassicTxState {
     reserved: [u32; 12],
     coalesce: ClassicTxCoalescer,
     render_tx: ClassicRenderTxMarks,
+    compute_tx: ClassicComputeTxMarks,
 }
 
 #[inline(never)]
@@ -4696,6 +4730,7 @@ fn alloc_classic_tx() -> Result<KBox<ClassicTxState>> {
             render_tx <- init!(ClassicRenderTxMarks {
                 enqueued <- pin_init::init_array_from_fn(|_| [(0u64, 0u64); CLASSIC_RENDER_MAX_PAIRS]),
             }),
+            compute_tx: ClassicComputeTxMarks::new(),
         }),
         GFP_KERNEL,
     )
@@ -9727,13 +9762,15 @@ impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_classic_compute_coalesce(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, entries: u32,
+        qid: u32, seq: u64,
     ) -> Result<ClassicTxCoalesceOutcome> {
         self.take_classic_coalesce_err()?;
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let timer = load_ptr::<shim::HrtimerCtx>(&self.classic_coalesce_timer);
         if timer.is_null() {
-            return self.enqueue_classic_work_ordered(room, qinfo_va, head, event_slot, false, None)
-                .map(ClassicTxCoalesceOutcome::Enqueued);
+            return self.enqueue_classic_work_ordered(
+                room, qinfo_va, head, event_slot, false, Some((qid, seq)),
+            ).map(ClassicTxCoalesceOutcome::Enqueued);
         }
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
@@ -9744,7 +9781,10 @@ impl Firmware {
         let outcome = {
             let mut tx = self.classic_tx.lock();
             let ch = room.take(&mut tx.reserved);
-            if tx.coalesce.can_merge_compute(ch, qinfo_va, event_slot, entries) {
+            if !tx.compute_tx.admit(qid as usize, seq, false) {
+                flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
+                ClassicTxCoalesceOutcome::Enqueued(ch as u32)
+            } else if tx.coalesce.can_merge_compute(ch, qinfo_va, event_slot, entries) {
                 if let Some(PendingClassicTx::Compute {
                     head: ph, entries: pe, cmds, ..
                 }) = tx.coalesce.pending.as_mut()
@@ -9944,9 +9984,10 @@ impl Firmware {
         Ok(outcome)
     }
 
+    /// `order` is the render pair, or on the compute channel the pipe, and its submission count.
     pub(crate) fn enqueue_classic_work_ordered(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
-        render_order: Option<(u32, u64)>,
+        order: Option<(u32, u64)>,
     ) -> Result<u32> {
         self.take_classic_coalesce_err()?;
         let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
@@ -9958,8 +9999,13 @@ impl Firmware {
             let mut tx = self.classic_tx.lock();
             let flush_mask = self.flush_pending_tx_locked(&mut tx, priv_cpu, ring_hdr);
             let ch = room.take(&mut tx.reserved);
-            if let Some((pair_id, seq)) = render_order {
-                if !tx.render_tx.admit(ch, pair_id as usize, qinfo_va, seq, new_queue) {
+            if let Some((unit, seq)) = order {
+                let newest = if ch == CLASSIC_TX_COMPUTE {
+                    tx.compute_tx.admit(unit as usize, seq, new_queue)
+                } else {
+                    tx.render_tx.admit(ch, unit as usize, qinfo_va, seq, new_queue)
+                };
+                if !newest {
                     drop(tx);
                     self.ring_classic_tx_mask(flush_mask, false)?;
                     return Ok(ch as u32);
@@ -10366,7 +10412,7 @@ impl Firmware {
                         } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.is_m5_family());
+                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
         }
@@ -10472,7 +10518,7 @@ impl Firmware {
     }
 
     fn m5_desired_effort(&self) -> (u32, u64) {
-        if !self.spec.is_m5_family() {
+        if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
@@ -11526,12 +11572,10 @@ impl Firmware {
                     .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit, now));
                 if let Some(wait_fence) = blocker {
                     // Keep a different queue's place in the same-VM rotation. A stream
-                    // refilling its own pipe can sleep directly on the retiring fence.
+                    // waiting for its own work can sleep directly on the retiring fence.
                     if !peer_waiting
                         && tr.is_contended(now)
-                        && wait_fence.as_ref().is_some_and(|f| {
-                            shim::fence_context_seqno(f.raw()).0 != pipe
-                        })
+                        && wait_fence.as_ref().is_some_and(|f| !tr.published_by(turn.queue, f))
                     {
                         let gate = tr.register_waiter_ewma(turn, vm_id, kind, ewma_us, wait_fence, now);
                         self.sync_classic_waiter_count(&tr);
@@ -11583,6 +11627,7 @@ impl Firmware {
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
                 fw: self,
                 vm_id,
+                queue: turn.queue,
                 is_compute: true,
                 mesh: false,
                 rt,
@@ -11698,6 +11743,7 @@ impl Firmware {
             ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
                 fw: self,
                 vm_id,
+                queue: turn.queue,
                 is_compute: false,
                 mesh,
                 rt: false,
@@ -12531,6 +12577,7 @@ impl Firmware {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                 ta_head: 0,
                 fs_head: 0, submitted: 0, next_slot: 0, stamp_base: 0, last_target: 0,
+                tiling: crate::queue::TilingWaits::default(),
                 tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
                 slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -13118,6 +13165,17 @@ impl Firmware {
         ring_done && stamp_done
     }
 
+    pub(crate) fn classic_comp_pipe_idle(&self, pipe: &ClassicCompPipe) -> bool {
+        // SAFETY: both offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES`).
+        unsafe {
+            self.classic_qstate_idle(
+                pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
+                pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                (pipe.submitted != 0).then_some(pipe.last_target),
+            )
+        }
+    }
+
     fn classic_quarantine_idle(
         &self, queues: &[(*mut u8, *mut u8)], last_target: Option<u32>, last_rgen: u64,
     ) -> bool {
@@ -13491,6 +13549,7 @@ impl Firmware {
                     }
                 }
                 let Some(since) = e.slot.progress_since() else { continue; };
+                if let Some(ms) = e.slot.head_timeout_ms() { w.timeout_ms = ms; }
                 if e.slot.head_long() { w.timeout_ms = classic_long_deadline_ms(w.timeout_ms); }
                 let deadline = since.saturating_add(u64::from(w.timeout_ms) * 1_000_000);
                 if now > deadline {

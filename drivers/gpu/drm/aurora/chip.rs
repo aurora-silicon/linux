@@ -1684,6 +1684,15 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
     }
 
+    /// Whether the queues of a VM share one Classic compute pipe. Where the firmware runs one
+    /// compute pipe per VM (`vm_compute_pipes`), work on a second pipe has to wait on the host
+    /// until the first is empty; on one pipe the ring orders it (stock `choose_compute_pipe`,
+    /// g16/engine.rs).
+    #[inline]
+    pub(crate) const fn shares_vm_compute_pipe(&self) -> bool {
+        self.is_classic() && self.vm_compute_pipes == 1
+    }
+
     #[inline]
     pub(crate) const fn is_tier3(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
@@ -1825,6 +1834,14 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_m5_family(&self) -> bool {
         self.sched_tier == TIER_HAL300
+    }
+
+    /// Whether the driver lowers the firmware's performance effort for work nobody waits for.
+    /// Not on G17P: at effort 0 its firmware takes loaded work down to the base state, where
+    /// concurrent geometry and tessellation work stalled until the firmware restarted the GPU.
+    #[inline]
+    pub(crate) const fn has_demand_effort(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
     }
 
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
