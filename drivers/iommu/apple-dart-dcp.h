@@ -774,6 +774,16 @@ static bool apple_dart_j713_scanout_node(struct device_node *node)
 		of_device_is_compatible(node, "apple,t8132-display-diagnostics");
 }
 
+/*
+ * Whether the loader enabled @consumer, the node that @alias names. This is
+ * only its offer: the mappings are checked on their own.
+ */
+static bool apple_dart_frontend_enabled(const struct device_node *consumer,
+					const struct device_node *alias)
+{
+	return alias && consumer == alias && of_device_is_available(alias);
+}
+
 static int apple_dart_frontend_validate(struct apple_dart_dcp *dcp,
 				       struct device_node *consumer)
 {
@@ -812,8 +822,7 @@ snapshot_done:
 		return ret;
 
 	alias = of_find_node_by_path(dcp->sid == 0 ? "disp0" : "disp0_piodma");
-	ret = alias && consumer == alias && of_device_is_available(alias) &&
-		of_property_read_bool(alias, "apple,j713-inherited-mappings") ? 0 : -ENODEV;
+	ret = apple_dart_frontend_enabled(consumer, alias) ? 0 : -ENODEV;
 	of_node_put(alias);
 	if (ret)
 		return ret;
