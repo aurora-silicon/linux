@@ -87,6 +87,8 @@ def main():
     for s in facts['seen_running']:
         assert any(s['board'] == b and s['variant'] in x for (_, b), x in ids.items()), s
     assert len(var.as_json(facts)) == sum(map(len, ids.values()))
+    small = next(x for x in var.as_json(facts) if x['board'] == 'k114s' and x['cpu']['enabled'] == 15)
+    assert small['variant'] == 'm5pro-15c-16g' and small['cpu']['full'] == 18 and small['seen_running']
 
     # The device tree side: a smaller part needs only the first cores of each cluster
     full = [0, 1, 0x100, 0x101, 0x10200, 0x10201]

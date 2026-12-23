@@ -262,18 +262,23 @@ def as_json(facts, results=()):
     out = []
     for name, soc, board, v in rows(facts):
         ident = variant_id(v)
+        types = [t for t, _ in soc['clusters']] * soc['dies']
         out.append({
-            'board': board, 'soc': name, 'chip_id': soc['chip_id'], 'variant': ident,
-            'cpu': {'clusters': [t for t, _ in soc['clusters']] * soc['dies'], 'enabled': v['cpu'],
-                    'slots': slots(soc)},
+            'board': board, 'soc': name, 'chip_id': soc['chip_id'],
+            'board_id': None, 'mcc': None,  # not known from public data: see fields_source
+            'variant': f'{soc["name"].replace(" ", "").lower()}-{ident}',
+            'cpu': {'clusters': [{'type': t, 'enabled': n, 'full': m} for t, n, m in zip(types, v['cpu'], slots(soc))],
+                    'enabled': sum(v['cpu']), 'full': sum(slots(soc))},
             'gpu': {'enabled': v['gpu'], 'full': soc['gpu_slots']}, 'dies': soc['dies'],
             'memory_gbs': v.get('memory_gbs'), 'extra': v.get('extra', {}),
-            'tell_apart': {'cpu': 'device tree property (iBoot removes the nodes of absent cores)',
-                           'gpu': 'core mask register', **{k: 'SEP answer' for k in v.get('extra', {})}},
-            'fields_source': {'cpu.slots': 'ipsw', 'cpu.enabled': 'spec-page', 'gpu.enabled': 'spec-page',
-                              'gpu.mask': 'read at runtime'},
+            'tell_apart': 'CPU: device tree (iBoot removes the nodes of absent cores) | GPU: core mask register'
+                          + ''.join(f' | {k}: SEP answer' for k in v.get('extra', {})),
+            'fields_source': {'cpu.full': 'ipsw', 'cpu.enabled': 'spec-page', 'gpu.enabled': 'spec-page',
+                              'memory_gbs': 'spec-page', 'board_id': 'zeroed in the public dumps',
+                              'mcc': 'filled in by iBoot, zeroed in the public dumps'},
             'source': v['source'], 'seen_running': seen.get((board, ident), []),
-            'checks': [{'check': c, 'ok': why is None, 'why': why or ''}
+            'checks': [{'stage': 'stage2' if c.startswith('aura') else 'kernel', 'check': c, 'ok': why is None,
+                        'why': why or '', 'source': 'variants.py --check'}
                        for n, b, i, c, why in results if (n, b, i) == (name, board, ident)],
         })
     return out
