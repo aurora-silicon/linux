@@ -633,6 +633,82 @@ static void sleep_region_replay(struct apple_sleep *s)
 #define T6050_PMU_BOOT_STAGE	0xf801
 #define T6050_PMU_BOOT_STAGE_SLEEP	0x50
 
+/*
+ * An SMC event that was read past the last refusal (smc_event_taken). SEP, ANS and the displays'
+ * coprocessors are stopped by then, so only a wake leads back, and the event is no longer in the
+ * SMC's outbox to cause one. The PMU's alarm does: it needs nothing of the SMC, which is idle, and
+ * these SoCs arm it after the timer anyway (.post_timer). T6030, T6031 and T6050 have its
+ * registers at the same addresses.
+ *
+ * The comparator holds whole seconds. 3 more than the one the timer falls in is over 2 s after
+ * the timer, which is also the least t6050_sleep_final_check() lets an alarm have.
+ */
+#define SLEEP_RTC_SOON_SECS	3
+/* A user's alarm this close behind is left alone: put back at the wake, it could be over. */
+#define SLEEP_RTC_NEAR_SECS	2
+
+/* The RTC as the entry read it, from @at on. @ticks: the counter's six bytes and two of 0. */
+static void sleep_rtc_found(struct apple_sleep *s, u64 at, u8 ctl, u8 mask, const u8 *compare,
+			    const u8 *ticks)
+{
+	s->rtc.at = at;
+	s->rtc.ticks = get_unaligned_le64(ticks);
+	s->rtc.ctl = ctl;
+	s->rtc.mask = mask;
+	memcpy(s->rtc.compare, compare, sizeof(s->rtc.compare));
+	s->rtc.read = true;
+}
+
+/*
+ * After the SMC's answer to AP IDLE, for a timer at @timer_at: the alarm that .post_timer arms
+ * (@compare, if @valid), brought forward if an event was taken. The PMU isn't asked again, so
+ * the commit's window has no access it doesn't have in a sleep with a user's alarm.
+ */
+static void sleep_rtc_wake_soon(struct apple_sleep *s, u64 timer_at, u8 *compare, bool *valid)
+{
+	u64 ticks;
+	u32 soon;
+
+	if (!s->smc_event_taken)
+		return;
+	if (!s->rtc.read) {
+		dev_err(s->dev, "the PMU's alarm can't be armed to wake for the SMC's event\n");
+		return;
+	}
+	ticks = s->rtc.ticks + div_u64((timer_at - s->rtc.at) << 16, arch_timer_get_cntfrq());
+	soon = (ticks >> 16) + SLEEP_RTC_SOON_SECS;
+	if (*valid && (s32)(get_unaligned_le32(compare) - soon) <= SLEEP_RTC_NEAR_SECS)
+		return;
+	put_unaligned_le32(soon, compare);
+	*valid = true;
+	s->rtc.ours = true;
+}
+
+/*
+ * At the wake, before any device resumes: the alarm as the RTC's driver left it, so that a
+ * user's later one still comes. Disarmed and its event cleared (by writing it) first.
+ */
+static void sleep_rtc_restore(struct apple_sleep *s,
+			      int (*write)(struct apple_sleep *s, u16 address, const u8 *val,
+					   unsigned int len))
+{
+	u8 off = (s->rtc.ctl & ~T6050_RTC_CTL_ARMED) | T6050_RTC_CTL_FIRED;
+	u8 ctl = s->rtc.ctl & ~T6050_RTC_CTL_FIRED;
+	int ret;
+
+	if (!s->rtc.ours)
+		return;
+	s->rtc.ours = false;
+	ret = write(s, T6050_RTC_CTL, &off, 1);
+	if (!ret)
+		ret = write(s, T6050_RTC_COMPARE, s->rtc.compare, sizeof(s->rtc.compare));
+	if (!ret)
+		ret = write(s, T6050_RTC_MASK, &s->rtc.mask, 1);
+	if (!ret)
+		ret = write(s, T6050_RTC_CTL, &ctl, 1);
+	if (ret)
+		dev_warn(s->dev, "the RTC's alarm not put back after the wake: %d\n", ret);
+}
 
 /*
  * A PMU command on nub-spmi0 by hand: status, the interrupt mask (the sleep's without its done
@@ -739,6 +815,7 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 {
 	u8 command;
 
+	KUNIT_STATIC_STUB_REDIRECT(t6050_sleep_pmu_xfer, s, opcode, address, wr, rd, len);
 	if (!len || len > 8 || (!!wr == !!rd))
 		return -EINVAL;
 	command = opcode | (len - 1);
@@ -753,25 +830,37 @@ static int t6050_sleep_pmu_xfer(struct apple_sleep *s, u8 opcode, u16 address,
 					 len);
 }
 
+static int t6050_sleep_pmu_write(struct apple_sleep *s, u16 address, const u8 *val,
+				 unsigned int len)
+{
+	return t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
+}
+
 /* Before the shared last-stop/enclave boundary: failure must leave ANS running. */
 static int t6050_sleep_check_alarm(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u8 control, mask;
+	u64 at = __arch_counter_get_cntpct();
+	u8 control, mask, ticks[8] = {};
 	int ret;
 
 	r->alarm_valid = false;
+	s->rtc.read = false;
 	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1);
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &mask, 1);
-	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
-	if (!ret && (!(control & T6050_RTC_CTL_ARMED) || (mask & BIT(0))))
-		return 0;
 	if (!ret)
 		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL,
 					   r->alarm_compare, 4);
-	r->alarm_valid = !ret;
-	return ret;
+	if (!ret)
+		ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL,
+					   ticks, 6);
+	if (ret)
+		return ret;
+	sleep_rtc_found(s, at, control, mask, r->alarm_compare, ticks);
+	/* No armed alarm is no refusal: the SMC's wake sources (lid, keys) do not need it */
+	r->alarm_valid = (control & T6050_RTC_CTL_ARMED) && !(mask & BIT(0));
+	return 0;
 }
 
 /* PTD: an entry is read at 16 bytes per entry, written at the update page, 8 bytes per entry */
@@ -3120,7 +3209,6 @@ static int t6050_check_early_cpus(struct apple_sleep *s)
 static int t6050_sleep_final_check(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u8 ticks[8] = {};
 	u64 now, delay, counter;
 	u32 compare;
 	int ret;
@@ -3155,10 +3243,7 @@ static int t6050_sleep_final_check(struct apple_sleep *s)
 	/* No alarm armed: nothing to hold against the sleep timer */
 	if (!r->alarm_valid)
 		return 0;
-	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6);
-	if (ret)
-		return ret;
-	counter = get_unaligned_le64(ticks) >> 16; /* In the alarm compare's units */
+	counter = s->rtc.ticks >> 16; /* In the alarm compare's units */
 	compare = get_unaligned_le32(r->alarm_compare);
 	delay = div_u64((s->timer_at - now) * USEC_PER_SEC, arch_timer_get_cntfrq());
 	if (compare <= counter + DIV_ROUND_UP_ULL(delay, USEC_PER_SEC) + 2)
@@ -3202,6 +3287,8 @@ static int t6050_sleep_commit_notice(struct apple_sleep *s)
 	/* SIO's DART after the SMC's AP IDLE ack, the last write before the window. */
 	t6050_sleep_dart_stop(s, T6050_DART_SIO);
 	t6050_sleep_schedule(s);
+	s->rtc.read &= s->region->alarm_rearm_valid; /* .post_timer arms none without */
+	sleep_rtc_wake_soon(s, s->timer_at, s->region->alarm_compare, &s->region->alarm_valid);
 	return 0;
 }
 
@@ -4364,6 +4451,7 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
 					     rd + n, r->pmu_reads[i][1]);
 		}
 	}
+	sleep_rtc_restore(s, t6050_sleep_pmu_write);
 	r->boot_stage_written = false;
 	if (ret)
 		dev_warn(s->dev, "PMU boot stage not put back after the wake: %d\n", ret);
