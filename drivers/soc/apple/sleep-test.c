@@ -958,6 +958,30 @@ static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_12_3_0));
 }
 
+/* M5 Pro and M5 Max start with s2idle, unless the command line asks for deep sleep. */
+static void apple_sleep_test_t6050_default_state(struct kunit *test)
+{
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+
+	s->soc = &t6050_sleep_soc;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MEM));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_TO_IDLE,
+							    PM_SUSPEND_TO_IDLE));
+
+	s->soc = &t6050_j716c_sleep_soc;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MEM));
+
+	/* Every other SoC keeps its default. */
+	s->soc = &t8103_sleep_soc;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+	s->soc = &t6000_sleep_soc;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_prefers_s2idle(s, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+}
+
 struct apple_sleep_test_coproc_state {
 	struct apple_sleep *saved_sleep;
 	struct apple_sleep_coproc saved_coprocs[SLEEP_COPROCS];
@@ -3735,6 +3759,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+	KUNIT_CASE(apple_sleep_test_t6050_default_state),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	{}
