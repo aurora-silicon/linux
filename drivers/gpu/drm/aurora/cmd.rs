@@ -2229,6 +2229,8 @@ impl PbLayout {
         )
     }
 
+    /// Whether a drained heap of `blocks` blocks can grow. Its inventory may hold fewer blocks than
+    /// the heap owns: [`Self::m5_idle_heap`] counts only those.
     pub(crate) fn m5_idle_inventory(
         self,
         [total, committed, read, reset]: [u32; 4],
@@ -2266,7 +2268,8 @@ impl PbLayout {
                 page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
             }
         }
-        let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+        // Only what the page list holds: the tiler would take page 0 from an entry past its end.
+        let pages = (available * M5_PB_BLOCK_PAGES) as u32;
         if blocks == 0 {
             for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {
                 page(i, 0);
