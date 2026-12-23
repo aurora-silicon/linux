@@ -26,6 +26,8 @@ pub(crate) struct FileMem {
     unreclaimable: AtomicU64,
     /// Memory the client gave back that waits for its own running jobs (`crate::hold`).
     waiting: AtomicU64,
+    /// When an unmap may next wait for `waiting` to fall, in `now_ns` time.
+    pub(crate) next_wait: AtomicU64,
     memcg: shim::MemCgroup,
     /// Opening process address space for OOM killer `MM_SHMEMPAGES` attribution.
     mm: Option<ARef<Mm>>,
@@ -41,6 +43,7 @@ impl FileMem {
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
+            next_wait: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -54,6 +57,7 @@ impl FileMem {
             purgeable: AtomicU64::new(0),
             unreclaimable: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
+            next_wait: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
             mm,
         }
@@ -316,9 +320,30 @@ impl Ledger {
     /// outside DRM left those bytes free. Refuse a large extension before
     /// pinning its first page if it would exhaust the remaining OS reserve.
     pub(crate) fn fits(&self, bytes: u64, available: impl FnOnce() -> u64) -> bool {
-        self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
-            || self.device_used().saturating_add(bytes) <= self.client_limit
-            || bytes.saturating_add(self.reserve()) <= available()
+        self.shortfall(bytes, available) == 0
+    }
+
+    /// How many bytes have to be freed before `bytes` fit.
+    pub(crate) fn shortfall(&self, bytes: u64, available: impl FnOnce() -> u64) -> u64 {
+        if self.capacity == 0 || bytes < LARGE_BO_BYTES as u64 {
+            return 0;
+        }
+        let over = self.device_used().saturating_add(bytes).saturating_sub(self.client_limit);
+        if over == 0 {
+            return 0;
+        }
+        over.min(bytes.saturating_add(self.reserve()).saturating_sub(available()))
+    }
+
+    /// How many bytes `file` has to free before its own limits admit an object of `bytes`, private
+    /// to a VM or not.
+    pub(crate) fn client_shortfall(&self, file: &FileMem, bytes: u64, private: bool) -> u64 {
+        let over = |used: &AtomicU64, limit: u64| match limit {
+            0 => 0,
+            _ => used.load(Ordering::Relaxed).saturating_add(bytes).saturating_sub(limit),
+        };
+        let total = over(&file.total, self.client_capacity());
+        if private { total } else { total.max(over(&file.unreclaimable, self.client_limit)) }
     }
 
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.
@@ -884,7 +909,8 @@ pub(crate) unsafe fn purge_advised(
 }
 
 /// Frees the pages of an object that [`purge_advised`] marked purged and left to running jobs,
-/// which have retired since. If the CPU uses them, they stay until the object goes away.
+/// which have retired since. If the CPU uses them, or a bind that is about to fail leases them at
+/// this moment, they stay until the object goes away.
 pub(crate) fn finish_purge(bo: &AuroraBo) {
     /* A later WILLNEED, answered with "not retained", took the advice back. */
     let _ = bo.madvise(1);

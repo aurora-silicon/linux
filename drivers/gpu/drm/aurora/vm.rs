@@ -2100,26 +2100,27 @@ impl Vm {
     /// references to a DONTNEED object until WILLNEED reports it retained.
     ///
     /// The kernel does not rely on that: the pages of an object with a GPU-cached
-    /// mapping stay until the jobs running now have retired. The result includes
-    /// them, so that the caller does not evict other memory in their place.
-    pub(crate) fn purge_advised_pages(&self, target: u64) -> u64 {
+    /// mapping stay until the jobs running now have retired. Returns the bytes freed
+    /// and the bytes that wait for jobs, together up to `target`.
+    pub(crate) fn purge_advised_pages(&self, target: u64) -> (u64, u64) {
         if target == 0
             || self.is_faulted()
             || self.user_released.load(Ordering::Acquire)
             || self.quarantined.load(Ordering::Acquire)
         {
-            return 0;
+            return (0, 0);
         }
-        let Some(mut inner) = self.inner.try_lock() else { return 0 };
+        let Some(mut inner) = self.inner.try_lock() else { return (0, 0) };
         let VmInner { pt, mappings, binding, .. } = &mut *inner;
         let asid = binding.asid();
         let spare_freed = (pt.drain_spare() as u64).saturating_mul(PAGE_SIZE as u64);
         let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let mut bo_freed = 0u64;
+        let mut held = 0u64;
         let mut skipped: [*const AuroraBo; 8] = [core::ptr::null(); 8];
         let mut skipped_len = 0usize;
         for _ in 0..64 {
-            if bo_freed.saturating_add(spare_freed) >= target {
+            if bo_freed.saturating_add(held).saturating_add(spare_freed) >= target {
                 break;
             }
             let Some(bo) = mappings
@@ -2175,8 +2176,11 @@ impl Vm {
                 )
             };
             match res {
-                Ok(n) | Err(gem::PurgeOutcome::Held(n)) => {
+                Ok(n) => {
                     bo_freed = bo_freed.saturating_add(n);
+                }
+                Err(gem::PurgeOutcome::Held(n)) => {
+                    held = held.saturating_add(n);
                 }
                 Err(gem::PurgeOutcome::Busy) => {
                     if skipped_len < skipped.len() {
@@ -2197,8 +2201,8 @@ impl Vm {
                 }
             }
         }
-        self.ledger.reclaimed.fetch_add(bo_freed, Ordering::Relaxed);
-        bo_freed.saturating_add(spare_freed)
+        self.ledger.reclaimed.fetch_add(bo_freed.saturating_add(held), Ordering::Relaxed);
+        (bo_freed.saturating_add(spare_freed), held)
     }
 
     fn idle_reclaim_eligible(&self, drained: impl FnOnce(u32) -> bool) -> bool {
@@ -2886,6 +2890,8 @@ impl Vm {
         match node {
             Some((node, bytes)) if !dropped.is_empty() => {
                 self.jobs.hold(HeldNode::fill(node, Held::Objects(dropped), bytes));
+                /* So that the new objects can be purged while this waits. */
+                pages.iter_mut().for_each(|p| *p = None);
                 hold::wait_below_limit(&self.file_mem);
             }
             _ => drop(dropped),

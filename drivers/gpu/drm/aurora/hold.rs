@@ -24,16 +24,22 @@ use kernel::sync::aref::ARef;
 use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
+use crate::fence::now_ns;
 use crate::gem::{self, AuroraBo, FileMem, Ledger};
 use crate::shim;
 use crate::vm::VmMapping;
 
 /// Once more than this is held for a client, over all its VMs, a VM_BIND of that client that adds
 /// to it waits for the client's own jobs, and memory reclaim leaves its cached objects alone.
+///
+/// It counts the bytes that lost their mapping. An object of which only a part was mapped counts
+/// with that part, although all of it stays; the client's own memory limit still has all of it.
 pub(crate) const HOLD_LIMIT: u64 = 256 << 20;
 /// How long an ioctl waits for held memory. What is still held then stays held, and counts for the
 /// client. A job may hang, or wait for what the calling thread does next, so the wait has an end.
 const HOLD_WAIT: Delta = Delta::from_millis(100);
+/// How long a client whose wait was in vain unmaps without another one.
+const HOLD_PAUSE_NS: u64 = 1_000_000_000;
 const POLL: Delta = Delta::from_micros(500);
 
 pub(crate) enum Held {
@@ -101,14 +107,19 @@ impl Drop for HeldNode {
 
 struct HeldList {
     head: Option<KBox<HeldNode>>,
+    /// The last node, unless the list is empty.
+    tail: *mut HeldNode,
 }
 
 impl HeldList {
-    const fn new() -> Self { Self { head: None } }
+    const fn new() -> Self { Self { head: None, tail: core::ptr::null_mut() } }
 
     fn is_empty(&self) -> bool { self.head.is_none() }
 
     fn push(&mut self, mut node: KBox<HeldNode>) {
+        if self.head.is_none() {
+            self.tail = &raw mut *node;
+        }
         node.next = self.head.take();
         self.head = Some(node);
     }
@@ -119,8 +130,16 @@ impl HeldList {
         Some(node)
     }
 
+    /// Moves all of `other` over, however much it is: this runs in the interrupt handler.
     fn append(&mut self, mut other: Self) {
-        while let Some(node) = other.pop() { self.push(node); }
+        let Some(first) = other.head.take() else { return };
+        if self.head.is_none() {
+            self.tail = other.tail;
+        }
+        // SAFETY: `other` was not empty, so `tail` is its last node. `first` owns it, and nothing
+        // else refers to it.
+        unsafe { (*other.tail).next = self.head.take() };
+        self.head = Some(first);
     }
 
     /// Frees what is in the list. Takes reservations, so not for memory reclaim.
@@ -218,7 +237,7 @@ impl State {
             if self.running[older] != 0 {
                 break;
             }
-            while let Some(node) = self.held[older].pop() { ready.push(node); }
+            ready.append(core::mem::replace(&mut self.held[older], HeldList::new()));
             if self.held[self.newest].is_empty() {
                 break;
             }
@@ -304,37 +323,40 @@ impl VmJobs {
     }
 }
 
-/// Waits until at most [`HOLD_LIMIT`] is held for `file`, for a bounded time.
+/// Waits until at most [`HOLD_LIMIT`] is held for `file`, for a bounded time. The caller holds no
+/// lock and no lease of pages.
 pub(crate) fn wait_below_limit(file: &FileMem) {
+    if file.waiting() <= HOLD_LIMIT || now_ns() < file.next_wait.load(Ordering::Relaxed) {
+        return;
+    }
     let start = Instant::<Monotonic>::now();
-    while file.waiting() > HOLD_LIMIT
-        && start.elapsed() < HOLD_WAIT
-        && !shim::cond_resched_or_fatal()
-    {
+    while file.waiting() > HOLD_LIMIT {
+        if start.elapsed() >= HOLD_WAIT {
+            file.next_wait.store(now_ns() + HOLD_PAUSE_NS, Ordering::Relaxed);
+            return;
+        }
+        if shim::cond_resched_or_fatal() {
+            return;
+        }
         fsleep(POLL);
     }
 }
 
-/// Repeats `f` for a bounded time while it finds no memory although `waiting` bytes are about to
-/// be freed.
-pub(crate) fn retry_while_waiting<T>(
-    waiting: impl Fn() -> u64, mut f: impl FnMut() -> Result<T>,
-) -> Result<T> {
+/// Waits for a bounded time while `missing` bytes are short that the `waiting` ones can cover.
+pub(crate) fn wait_for_room(waiting: impl Fn() -> u64, missing: impl Fn() -> u64) {
     let start = Instant::<Monotonic>::now();
     loop {
-        /* Before `f`: memory freed while it ran is worth another try. */
-        let more = waiting() != 0;
-        match f() {
-            Err(e)
-                if e == ENOMEM
-                    && more
-                    && start.elapsed() < HOLD_WAIT
-                    && !shim::cond_resched_or_fatal() =>
-            {
-                fsleep(POLL)
-            }
-            r => return r,
+        /* In this order: what is freed in between is no longer missing. */
+        let waiting = waiting();
+        let missing = missing();
+        if missing == 0
+            || missing > waiting
+            || start.elapsed() >= HOLD_WAIT
+            || shim::cond_resched_or_fatal()
+        {
+            return;
         }
+        fsleep(POLL);
     }
 }
 
@@ -644,13 +666,13 @@ mod tests {
         let bo = rig.map(&vm, &client, VA, CACHED)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
         let command = Command::start(&vm)?;
-        assert!(vm.purge_advised_pages(u64::MAX) >= SIZE);
+        assert_eq!(vm.purge_advised_pages(u64::MAX).1, SIZE);
         assert_eq!(bo.resident_bytes(), SIZE);
 
         /* Lost for the client from here on, whatever it does next. */
         assert_eq!(gem::madvise(&bo, false)?, 0);
         assert!(vm.bind_bo(rig.device(), &bo, VA, 0, SIZE, CACHED, false).is_err());
-        assert_eq!(vm.purge_advised_pages(u64::MAX), 0);
+        assert_eq!(vm.purge_advised_pages(u64::MAX), (0, 0));
 
         command.retire();
         rig.reaper.flush();
@@ -661,7 +683,9 @@ mod tests {
         /* Without a job, at once. */
         let bo = rig.map(&vm, &client, VA + SIZE, CACHED)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
-        assert!(vm.purge_advised_pages(u64::MAX) >= SIZE);
+        let (freed, waits) = vm.purge_advised_pages(u64::MAX);
+        assert!(freed >= SIZE);
+        assert_eq!(waits, 0);
         assert_eq!(bo.resident_bytes(), 0);
         Ok(())
     }
@@ -678,7 +702,7 @@ mod tests {
         let command = Command::start(&vm)?;
         rig.unmap(&vm, VA)?;
         assert_eq!(gem::madvise(&bo, true)?, 1);
-        assert!(vm.purge_advised_pages(u64::MAX) >= SIZE);
+        assert_eq!(vm.purge_advised_pages(u64::MAX).1, SIZE);
         assert_eq!(bo.resident_bytes(), SIZE);
 
         command.retire();
@@ -785,14 +809,21 @@ mod tests {
 
         /* As if as much as is allowed were held already. The job hangs, but the wait ends. */
         client.note_waiting(HOLD_LIMIT);
+        let next = rig.map(&one, &client, VA, CACHED)?;
         let start = Instant::<Monotonic>::now();
-        wait_below_limit(&client);
+        rig.unmap(&one, VA)?;
         assert!(start.elapsed() >= HOLD_WAIT);
+        drop(next);
+        /* The next unmaps do not wait again right away. */
+        let next_wait = client.next_wait.load(Ordering::Relaxed);
+        assert!(next_wait > now_ns());
+        wait_below_limit(&client);
+        assert_eq!(client.next_wait.load(Ordering::Relaxed), next_wait);
         /* Reclaim does not wait, and leaves the client's cached objects alone. */
         assert_eq!(gem::madvise(&kept, true)?, 1);
         let _ = one.purge_advised_pages(u64::MAX);
         assert_eq!(gem::madvise(&kept, false)?, 1);
-        assert_eq!(client.waiting(), HOLD_LIMIT + 2 * SIZE);
+        assert_eq!(client.waiting(), HOLD_LIMIT + 3 * SIZE);
         client.note_freed(HOLD_LIMIT);
 
         a.retire();
@@ -819,28 +850,6 @@ mod tests {
         assert_eq!(used(&other), before);
         command.retire();
         Ok(())
-    }
-
-    #[test]
-    fn an_allocation_retries_only_while_memory_is_about_to_be_freed() {
-        let mut tries = 0;
-        let r: Result = retry_while_waiting(|| 0, || {
-            tries += 1;
-            Err(ENOMEM)
-        });
-        assert_eq!(r, Err(ENOMEM));
-        assert_eq!(tries, 1);
-
-        let mut tries = 0;
-        let r = retry_while_waiting(|| 1, || {
-            tries += 1;
-            if tries < 3 { Err(ENOMEM) } else { Ok(tries) }
-        });
-        assert_eq!(r, Ok(3));
-
-        /* A job that hangs does not keep the caller either. */
-        let r: Result = retry_while_waiting(|| 1, || Err(ENOMEM));
-        assert_eq!(r, Err(ENOMEM));
     }
 
     /// The M5 cell of a failed command still has the stamp before it. The driver then goes by the
@@ -1008,6 +1017,60 @@ mod tests {
         rig.reaper.flush();
         assert_eq!(used(&client), before);
         assert!(!vm.jobs().running());
+        Ok(())
+    }
+
+    #[test]
+    fn lists_keep_every_node() -> Result {
+        let (file, ledger) = (client()?, Arc::new(Ledger::new(0, 0), GFP_KERNEL)?);
+        let list = |n: u64| -> Result<HeldList> {
+            let mut list = HeldList::new();
+            for bytes in 0..n {
+                let node = HeldNode::new(&file, &ledger, GFP_KERNEL)?;
+                list.push(HeldNode::fill(node, Held::Empty, bytes));
+            }
+            Ok(list)
+        };
+        let mut all = HeldList::new();
+        for n in [0, 1, 0, 3, 2] {
+            all.append(list(n)?);
+        }
+        for want in [1, 0, 2, 1, 0, 0] {
+            assert_eq!(all.pop().map(|n| n.bytes), Some(want));
+        }
+        assert!(all.pop().is_none());
+        all.append(list(2)?);
+        assert_eq!(all.pop().map(|n| n.bytes), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn an_allocation_waits_only_for_memory_that_can_help() -> Result {
+        /* Nothing is missing, or more than what waits could cover. */
+        let start = Instant::<Monotonic>::now();
+        wait_for_room(|| SIZE, || 0);
+        wait_for_room(|| SIZE, || SIZE + 1);
+        assert!(start.elapsed() < HOLD_WAIT);
+
+        /* It ends as soon as there is room, and for a job that hangs after a while. */
+        let tries = core::cell::Cell::new(0);
+        wait_for_room(|| SIZE, || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { SIZE } else { 0 }
+        });
+        assert_eq!(tries.get(), 3);
+        let start = Instant::<Monotonic>::now();
+        wait_for_room(|| SIZE, || SIZE);
+        assert!(start.elapsed() >= HOLD_WAIT);
+
+        /* What is missing by the client's limit. */
+        let rig = Rig::new()?;
+        let client = client()?;
+        let limit = rig.ledger.client_capacity();
+        assert_eq!(rig.ledger.client_shortfall(&client, limit, true), 0);
+        let vm = rig.vm(&client)?;
+        assert_eq!(rig.ledger.client_shortfall(&client, limit, true), used(&client));
+        drop(vm);
         Ok(())
     }
 }

@@ -294,14 +294,26 @@ fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropLi
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
 /// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
 /// before the second pass, and must leave them to a work item if it runs in reclaim.
+///
+/// The pages of an advised object can have to wait for running jobs. If `count_held`, they count
+/// as freed, so that nothing else is evicted for what is about to be free.
 fn reclaim_vms(
     fw: &Firmware,
     vms: &[(Arc<Vm>, Queues)],
     requester: Option<&Arc<Vm>>,
     target: u64,
+    count_held: bool,
     release: impl FnOnce(TsDropList),
 ) -> u64 {
-    let purged = free_from(vms.iter(), target, |(vm, _), want| vm.purge_advised_pages(want));
+    let mut held = 0u64;
+    let mut purged = free_from(vms.iter(), target, |(vm, _), want| {
+        let (freed, waits) = vm.purge_advised_pages(want);
+        held = held.saturating_add(waits);
+        freed.saturating_add(waits)
+    });
+    if !count_held {
+        purged = purged.saturating_sub(held);
+    }
     if purged >= target {
         return purged;
     }
@@ -424,7 +436,9 @@ impl IdleShrinker {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            reclaim_vms(&owner.fw, &list, None, target, |retired| owner.reaper.defer(retired))
+            reclaim_vms(&owner.fw, &list, None, target, true, |retired| {
+                owner.reaper.defer(retired)
+            })
         };
         if total_freed < target {
             owner.fw.request_pressure_shrink();
@@ -472,7 +486,12 @@ impl IdleVms {
             reg.fw.request_pressure_shrink();
         }
         let target = reg.ledger.scan_target(incoming);
-        if target == 0 { return; }
+        if target != 0 { self.evict(reg, requester, target, true); }
+    }
+
+    fn evict(
+        &self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, target: u64, count_held: bool,
+    ) {
         /* An ioctl may free a VM, so it can work on references and leave the list unlocked. Wait
          * for a shrinker scan that has the list: skipping the pass could refuse an allocation
          * that idle memory still covers. */
@@ -483,7 +502,7 @@ impl IdleVms {
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
-        if reclaim_vms(&reg.fw, &snapshot, requester, target, drop) < target {
+        if reclaim_vms(&reg.fw, &snapshot, requester, target, count_held, drop) < target {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -1020,30 +1039,36 @@ impl AuroraFile {
         let private_uid = vm_opt.as_ref().filter(|_| vm_private && reg.ledger.capacity != 0)
             .map(|vm| vm.uid());
         let mem = &file.inner().mem;
+        let private = private_uid.is_some();
+        let size = gem::align_bo_size(args.size as usize)? as u64;
         /* What the client gave back counts for it until its running jobs retired. */
-        let bo = hold::retry_while_waiting(|| mem.waiting(), || {
-            gem::create_user_bo(
-                dev,
-                args.size as usize,
-                args.flags,
-                owner_vm_id,
-                private_uid,
-                &reg.ledger,
-                mem,
-            )
-        })?;
+        hold::wait_for_room(|| mem.waiting(), || reg.ledger.client_shortfall(mem, size, private));
+        let bo = gem::create_user_bo(
+            dev,
+            args.size as usize,
+            args.flags,
+            owner_vm_id,
+            private_uid,
+            &reg.ledger,
+            mem,
+        )?;
         let aligned_size = bo.size() as u64;
         // The new shmem object is charged but has no pages yet. Give
         // other VMs a chance to shed backing before sampling headroom,
         // including for clients that bind in a separate ioctl.
         if private_uid.is_some() {
             reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
-            /* What was just purged may still wait for jobs, of any client. Rather than fail,
-             * give them a moment. */
-            hold::retry_while_waiting(|| reg.ledger.waiting(), || {
-                let fits = reg.ledger.fits(aligned_size, crate::shim::available_bytes);
-                fits.then_some(()).ok_or(ENOMEM)
-            })?;
+            let missing = || reg.ledger.shortfall(aligned_size, crate::shim::available_bytes);
+            /* What was just purged may still wait for jobs, of any client. Rather than fail, give
+             * them a moment, and then evict idle memory in its place. */
+            if reg.ledger.waiting() != 0 && missing() != 0 {
+                hold::wait_for_room(|| reg.ledger.waiting(), missing);
+                let target = missing();
+                if target != 0 { reg.idle.evict(reg, vm_opt.as_ref(), target, false); }
+            }
+            if missing() != 0 {
+                return Err(ENOMEM);
+            }
         } else if bind_on_create {
             // Fixed charges already contribute to device_used().
             reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
@@ -1124,6 +1149,11 @@ impl AuroraFile {
             None
         };
 
+        /* As in gem_create(). */
+        let mem = &file.inner().mem;
+        hold::wait_for_room(|| mem.waiting(), || {
+            reg.ledger.client_shortfall(mem, args.size, false)
+        });
         /* Charge the memory reservation before triggering idle-VM reclaim so oversized
          * or over-limit requests cannot evict other clients before failing with ENOMEM.
          * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
