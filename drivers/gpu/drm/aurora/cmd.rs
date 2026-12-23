@@ -2242,7 +2242,12 @@ impl PbLayout {
             && total == committed
             && total < slots
             && read < slots
-            && (total + slots - read) % slots <= blocks as u32
+            && self.m5_listed_blocks(total, read) <= blocks
+    }
+
+    /// The number of blocks in a heap's inventory. Both counters are below `slots`.
+    pub(crate) fn m5_listed_blocks(self, total: u32, read: u32) -> usize {
+        (total as usize + self.slots - read as usize) % self.slots
     }
 
     pub(crate) fn m5_idle_heap(

@@ -3074,6 +3074,7 @@ mod tests {
             let (h, list) = pb.split_at_mut(lay.pages_off);
             for (o, v) in [(0x308, taken), (0x360, 0)] { abi::put_u32(h, o, v); }
             checks!(lay.m5_idle_inventory([0x300, 0x304, 0x308, 0x360].map(|o| rd32(h, o)), BASE));
+            eqs!(lay.m5_listed_blocks(rd32(h, 0x300), taken) => BASE - taken as usize);
             let added = (0..61usize).map(|i| 0x10_8200_0000 + i as u64 * 0x88000);
             let (_, pages) = lay.m5_idle_heap(h, BASE, added, taken as usize,
                 |i, p| abi::put_u32(list, i * 4, p));
