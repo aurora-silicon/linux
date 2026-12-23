@@ -224,6 +224,49 @@ static int __init __rmem_cmp(const void *a, const void *b)
 	return 0;
 }
 
+/*
+ * J813 exports two GPU data views and their containing firmware area.
+ * All three names are consumed by the GPU driver. Keep their reservations
+ * intact and only recognize the exact, firmware-supplied subregion layout.
+ */
+static bool __init j813_gpu_views(const struct reserved_mem *a,
+				 const struct reserved_mem *b)
+{
+	const struct reserved_mem *fw = a, *view = b;
+	const void *fdt = initial_boot_params;
+	const fdt32_t *refs;
+	int gpu, len, index, child, parent;
+
+	if (strcmp(fw->name, "fw-data"))
+		swap(fw, view);
+	if (strcmp(fw->name, "fw-data") || fw->size != 0x184000 ||
+	    !fdt || fdt_node_check_compatible(fdt, 0, "apple,j813"))
+		return false;
+	if (!strcmp(view->name, "gfx-data") && view->base == fw->base &&
+	    view->size == 0xc0000)
+		index = 4;
+	else if (!strcmp(view->name, "gfx1-data") &&
+		 view->base - fw->base == 0xc8000 && view->size == 0xb4000)
+		index = 5;
+	else
+		return false;
+
+	gpu = fdt_path_offset(fdt, "/soc/gpu@582600000");
+	if (gpu < 0 || fdt_node_check_compatible(fdt, gpu, "apple,agx-t8142"))
+		return false;
+	refs = fdt_getprop(fdt, gpu, "memory-region", &len);
+	if (!refs || len != 8 * sizeof(*refs))
+		return false;
+	parent = fdt_path_offset(fdt, "/reserved-memory/fw-data");
+	child = fdt_path_offset(fdt, index == 4 ? "/reserved-memory/gfx-data" :
+						 "/reserved-memory/gfx1-data");
+	return parent >= 0 && child >= 0 && refs[6] && refs[index] &&
+	       fdt_get_phandle(fdt, parent) == fdt32_to_cpu(refs[6]) &&
+	       fdt_get_phandle(fdt, child) == fdt32_to_cpu(refs[index]) &&
+	       !fdt_getprop(fdt, parent, "no-map", NULL) &&
+	       !fdt_getprop(fdt, child, "no-map", NULL);
+}
+
 static void __init __rmem_check_for_overlap(void)
 {
 	int i;
@@ -239,7 +282,8 @@ static void __init __rmem_check_for_overlap(void)
 		this = &reserved_mem[i];
 		next = &reserved_mem[i + 1];
 
-		if (this->base + this->size > next->base) {
+		if (this->base + this->size > next->base &&
+		    !j813_gpu_views(this, next)) {
 			phys_addr_t this_end, next_end;
 
 			this_end = this->base + this->size;

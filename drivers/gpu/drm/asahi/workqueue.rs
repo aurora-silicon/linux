@@ -200,18 +200,6 @@ impl WorkQueueOrder {
         }
     }
 
-    /// Check whether `event_seq` from an earlier submission reached firmware.
-    ///
-    /// On a single workqueue, `published_event_seq` advances strictly in
-    /// `submit_seq` order (`publish()` only runs after earlier jobs have
-    /// published or aborted). Cross-entity explicit barriers in `queue/mod.rs`
-    /// track each producer's exact [`PublishFence`] so a later independent
-    /// producer cannot mask an aborted earlier producer.
-    #[cfg(CONFIG_KUNIT)]
-    fn has_published(&self, event_seq: u64) -> bool {
-        self.published_event_seq >= event_seq
-    }
-
     fn free_slots(&self) -> usize {
         let busy_slots = if let Some(ls) = self.last_submitted {
             let lc = self
@@ -1538,7 +1526,7 @@ mod tests {
         assert!(q.abort_committed(j1_cmd, 2));
         assert!(!q.release_job(true));
         assert_eq!(q.submit_seq, j2_cmd);
-        assert!(!q.has_published(j1_ev + 1));
+        assert!(q.published_event_seq < j1_ev + 1);
 
         // J2 must still commit cleanly and line up with submit_seq.
         assert_eq!(q.commit(j2_start, j2_end, 2, 1), Ok(()));
@@ -1547,7 +1535,7 @@ mod tests {
 
         // J2 publishes and completes cleanly; releasing J2 leaves the queue idle.
         q.publish(2, j2_end, j2_ev + 1);
-        assert!(q.has_published(j2_ev + 1));
+        assert_eq!(q.published_event_seq, j2_ev + 1);
         assert_eq!(q.last_submitted, Some(j2_end));
         assert!(!q.release_job(false));
         q.last_completed = Some(j2_end);
@@ -1579,7 +1567,7 @@ mod tests {
         // target points at live J0 instead of dead J1.
         assert_eq!(q.last_submitted, Some(j0_end));
         assert_eq!(q.free_slots(), (MAX_JOB_SLOTS - 1) as usize);
-        assert!(!q.has_published(j1_ev + 1));
+        assert!(q.published_event_seq < j1_ev + 1);
         assert_eq!(q.wait_target(false), Some((j0_end, j0_ev + 1)));
         assert_eq!(q.wait_target(true), None);
     }
@@ -1636,17 +1624,17 @@ mod tests {
         let j3_end = j3_s.next();
         assert_eq!(q.commit(j3_s, j3_end, 2, 1), Ok(()));
 
-        // FIFO execution: J1 aborts before publishing; J2 runs BEFORE J3 and sees
-        // !has_published(j2_wait_seq), so J2 cancels instead of waiting on dead J1.
+        // FIFO execution: J1 aborts before publishing, so the event J2 waits for never
+        // reaches the firmware.
         assert!(q.abort_committed(j1_c, 2));
         assert!(!q.release_job(true));
-        assert!(!q.has_published(j2_wait_seq));
+        assert!(q.published_event_seq < j2_wait_seq);
 
         // Next in FIFO order, independent J3 publishes cleanly and a subsequent
         // consumer J4 captures J3's live tail rather than J1's aborted sequence.
         assert_eq!(q.submit_seq, j3_c);
         q.publish(2, j3_end, j3_e + 1);
-        assert!(q.has_published(j3_e + 1));
+        assert_eq!(q.published_event_seq, j3_e + 1);
         assert_eq!(q.wait_target(false), Some((j3_end, j3_e + 1)));
     }
 

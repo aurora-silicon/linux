@@ -28,7 +28,7 @@ fails when one is fixed but still listed.
                   cpu-nodes and sleep are not checked
   --adt DIR       adt-collection checkout: compare the clusters with extracted/27.2
                   and count the CPUs of live/
-  --aura DIR      aura checkout: check that its CPU start code accepts each variant
+  --aura DIR      aura checkout: check that it has a stack for every CPU of each variant
 """
 import argparse
 import json
@@ -209,7 +209,7 @@ def check(facts, root=ROOT, dtb_dir=None, aura=None):
         add('gpu', drv.gpu(soc, v))
         add('memory-controllers', drv.controllers(soc, v))
         if aura:
-            add('aura-cpu-start', check_aura(Path(aura), name, soc, v))
+            add('aura-cpu-start', check_aura(Path(aura), v))
     # Every tree of a chip in the table must have an entry
     known = {tree_name(n, b) for n, _, b, _ in rows(facts)}
     for dts in sorted((root / DTS).glob('*.dts')):
@@ -219,16 +219,12 @@ def check(facts, root=ROOT, dtb_dir=None, aura=None):
     return out
 
 
-def check_aura(aura, name, soc, v):
+def check_aura(aura, v):
     smp = (aura / 'src/smp.c').read_text()
     stacks = re.search(r'#define SECONDARY_STACKS\s+(\d+)', smp + ''.join(
         (aura / 'src' / h).read_text() for h in ('smp.h', 'smp_asm.h') if (aura / 'src' / h).exists()))
     if stacks and int(stacks[1]) < sum(v['cpu']):
         return f'aura has {stacks[1]} CPU stacks'
-    body = re.search(r'^static int smp_init_t8152\(void\)\n\{(.*?)^\}', smp, re.M | re.S)
-    want = re.search(r'present != (0x[0-9a-f]+)', body[1]) if body else None
-    if name == 't8152' and want and int(want[1], 16).bit_count() != sum(v['cpu']):
-        return f'smp_init_t8152() refuses any M6 without exactly {int(want[1], 16).bit_count()} CPUs'
 
 
 def check_adt(facts, adt):

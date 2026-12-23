@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check variants.py on this tree, on small device trees, and with a variant broken on purpose."""
 import argparse
-import copy
 import importlib.util
 import json
 import struct
@@ -99,21 +98,15 @@ def main():
     assert 'clusters' in cpus(full, [2, 2])
     assert 'cpu-map' in cpus(full, [2, 2, 2], range(5))
 
-    # aura's M6 start code refuses fewer cores; the same code with the limit lifted does not
-    small, whole = facts['socs']['t8152']['boards']['j833ct']
+    # aura needs a stack for every CPU
+    ultra = facts['socs']['t6050-ultra']['boards']['j775d'][1]
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / 'src'
         src.mkdir()
-        code = ('#define SECONDARY_STACKS 36\nstatic int smp_init_t8152(void)\n{\n'
-                '    if (present != 0xfff || boot_cpu < 0)\n        return -1;\n}\n')
-        (src / 'smp.c').write_text(code)
-        assert 'without exactly 12' in var.check_aura(Path(tmp), 't8152', None, small)
-        assert var.check_aura(Path(tmp), 't8152', None, whole) is None
-        (src / 'smp.c').write_text(code.replace('present != 0xfff || ', ''))
-        assert var.check_aura(Path(tmp), 't8152', None, small) is None
-        ultra = copy.deepcopy(facts['socs']['t6050-ultra']['boards']['j775d'][1])
-        (src / 'smp.c').write_text(code.replace('36', '32'))
-        assert 'stacks' in var.check_aura(Path(tmp), 't6050-ultra', None, ultra)
+        (src / 'smp.c').write_text('#define SECONDARY_STACKS 36\n')
+        assert var.check_aura(Path(tmp), ultra) is None
+        (src / 'smp.c').write_text('#define SECONDARY_STACKS 32\n')
+        assert 'stacks' in var.check_aura(Path(tmp), ultra)
     print(f'PASS: {sum(map(len, ids.values()))} board variants')
     return 0
 

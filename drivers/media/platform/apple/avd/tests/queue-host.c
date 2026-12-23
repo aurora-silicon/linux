@@ -57,21 +57,28 @@ int main(void)
 	}
 	{
 		struct avd_apple_reply_layout layout = {
-			.type_word = 0, .type_mask = 31, .client_word = 1,
-			.client_mask = 1023, .frame_word = 3, .status_word = 4,
-			.done_type = 8, .verified = true,
+			.type_word = 0, .type_shift = 0, .type_mask = 0x1f,
+			.client_word = 0, .client_shift = 22, .client_mask = 0x3ff,
+			.frame_word = 1, .status_word = 0, .status_shift = 5,
+			.status_mask = 0xf, .done_type = AVD_APPLE_CMD_FRAME_DONE,
+			.verified = true,
 		};
 		struct avd_apple_reply reply;
-		u32 record[20] = { 7, 9, 0, 1234 };
+		u32 record[20] = { AVD_APPLE_CMD_VP_DONE | (9U << 22), 1234, 999 };
+		u32 cmd[24];
 
 		assert(avd_apple_parse_reply(record, 20, &layout, &reply) == -EINPROGRESS);
-		record[0] = 8;
+		record[0] = AVD_APPLE_CMD_FRAME_DONE | (9U << 22);
 		assert(!avd_apple_parse_reply(record, 20, &layout, &reply));
 		assert(reply.frame == 1234 && reply.client == 9 && !reply.status);
-		record[4] = 1;
+		record[0] = AVD_APPLE_CMD_FRAME_DONE | (2U << 5) | (9U << 22);
 		assert(!avd_apple_parse_reply(record, 20, &layout, &reply));
-		assert(reply.status == -EIO);
+		assert(reply.ack == 2 && reply.status == -EIO);
 		assert(avd_apple_parse_reply(record, 19, &layout, &reply) == -EMSGSIZE);
+		assert(avd_apple_result_offset_valid(0x01094000, 0x01094000, 0x12000));
+		assert(!avd_apple_result_offset_valid(0x010a5fb4, 0x01094000, 0x12000));
+		assert(!avd_apple_session_command(cmd, 9, AVD_APPLE_CMD_SET_PROPERTY, 3, 7));
+		assert(cmd[0] == (AVD_APPLE_CMD_SET_PROPERTY | (9U << 22)));
 	}
 	assert(completed > 1000);
 	{

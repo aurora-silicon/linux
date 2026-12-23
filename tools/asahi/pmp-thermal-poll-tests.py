@@ -76,7 +76,8 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define pr_debug_ratelimited(...) discard(__VA_ARGS__)
 #define pr_warn_ratelimited(...) discard(__VA_ARGS__)
 
-static void discard(const char *fmt, ...) { (void)fmt; }
+static unsigned int sensor_errors;
+static void discard(const char *fmt, ...) { sensor_errors += !!strstr(fmt, "sensor error"); }
 static u64 div64_u64(u64 a, u64 b) { return a / b; }
 
 @HEADERS@
@@ -140,6 +141,7 @@ static struct {
 	struct apple_pmp_cooling cooling;
 	struct apple_pmp_confirmation critical;
 	struct apple_pmp_gated_hold hold;
+	u64 first_by_ns;
 	struct apple_pmp_idle_tracker idle;
 	unsigned int rail_mw[3];
 	int power_error;
@@ -404,6 +406,29 @@ static void dark_sensor_tests(void)
 	assert(hold_ms(true, 0, 1630) == 2000);
 }
 
+/* Right after a bind, dark sensors are an error at once but no warning for 2 s. */
+static void first_reading_tests(void)
+{
+	u64 start;
+
+	memset(&pmp_thermal, 0, sizeof(pmp_thermal));
+	apple_pmp_cooling_init(&pmp_thermal.cooling);
+	pmp_thermal.enabled = true;
+	pmp_thermal.fast_poll = true;
+	sensors_dark = true;
+	sensor_errors = 0;
+	assert(sample(true) == -ENODATA);
+	start = mock_now_ns;
+	while (!sensor_errors) {
+		assert(pmp_thermal.cached_error == -ENODATA);
+		assert(pmp_thermal.fast_poll && pmp_thermal.guard_level == 8);
+		assert(sample(true) == -ENODATA);
+	}
+	assert(mock_now_ns - start == APPLE_PMP_GATED_HOLD_NS);
+	assert(sample(true) == -ENODATA && sensor_errors == 2);
+	assert(pmp_thermal.fast_poll && pmp_thermal.guard_level == 8);
+}
+
 static unsigned int cdev_reads;
 
 static int mock_cdev_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
@@ -421,6 +446,7 @@ int main(void)
 	struct thermal_cooling_device cdev = { .max_state = 8, .ops = &cdev_ops };
 
 	dark_sensor_tests();
+	first_reading_tests();
 
 	/* 0. Cooling-device observation holds cdev->lock across get_cur_state(). */
 	settle(0, 0);
@@ -520,6 +546,7 @@ MUTATIONS = {
     'a hold cap of 7.5 s': ('#define APPLE_PMP_GATED_IDLE_CAP_NS\t15000000000ULL',
                             '#define APPLE_PMP_GATED_IDLE_CAP_NS\t7500000000ULL'),
     'a failed rail read counts as GPU work': ('(rail_error || gpu_mw <', '(!rail_error && gpu_mw <'),
+    'no first reading is reported at once': ('return now < *by_ns;', 'return false;'),
     'GPU work does not end the hold': ('(rail_error || gpu_mw <', '(true || gpu_mw <'),
 }
 for name, (old, new) in MUTATIONS.items():

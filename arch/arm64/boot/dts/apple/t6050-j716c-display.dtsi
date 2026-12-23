@@ -44,18 +44,6 @@
 	status = "okay";
 };
 
-&dcpext1_dart {
-	status = "okay";
-};
-
-&dispext1_dart {
-	status = "okay";
-};
-
-&dcpext1_mbox {
-	status = "okay";
-};
-
 &dcpext2_dart {
 	status = "okay";
 };
@@ -107,14 +95,6 @@
 			};
 		};
 	};
-};
-
-&dcpext1 {
-	apple,firmware-version = <27 0 0>;
-	apple,firmware-compat = <27 0 0>;
-	apple,connector-type = "USB-C";
-	apple,dptx-die = <0>;
-	status = "okay";
 };
 
 &dcpext2 {
@@ -186,9 +166,12 @@
  interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
 };
 
-/* Keep internal scanout first for the loader's panel handoff. */
+/*
+ * Keep internal scanout first for the loader's panel handoff. The loader adds dcpext1's display
+ * DART (HDMI) when it hands that engine off.
+ */
 &display {
-	iommus = <&disp0_dart 0>, <&dart_dispext0 0>, <&dispext1_dart 0>,
+	iommus = <&disp0_dart 0>, <&dart_dispext0 0>,
 		 <&dispext2_dart 0>, <&dispext3_dart 0>;
 };
 
