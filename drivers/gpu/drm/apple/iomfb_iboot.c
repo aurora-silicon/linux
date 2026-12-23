@@ -8,9 +8,10 @@
  * loaded and waiting for an RTKit wake (apple,rtkit-wake). This adopts or
  * wakes that session, stops the AFK endpoints the bootloader left running
  * and starts the iBoot (disp0-service or dispext-service), DPAV and DPTX
- * port endpoints, reconnects the DPTX port and asserts HPD, then registers
- * a DRM device whose flips are iBoot SET_SURFACE calls (iboot_drm.c), in
- * the order the bootloader brings the display up.
+ * port endpoints, connects the DPTX port and asserts HPD unless the firmware
+ * still has the bootloader's sink, then registers a DRM device whose flips
+ * are iBoot SET_SURFACE calls (iboot_drm.c), in the order the bootloader
+ * brings the display up.
  */
 
 #include <kunit/static_stub.h>
@@ -841,12 +842,27 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	if (disp->usbc)
 		sink = false;
 	if (sink) {
-		ret = t8152_dptx_connect(disp, 0);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX connect failed\n");
-		ret = t8152_dptx_set_hpd(disp, 0, true);
-		if (ret)
-			return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		u32 timings = 0, colors = 0;
+		bool kept;
+
+		/*
+		 * The bootloader stops its endpoints but leaves the port
+		 * connected, and the firmware keeps the sink. Connecting the
+		 * port again makes it bring the sink up anew while it still
+		 * reports the old one, and SET_MODE fails until that is done:
+		 * 6.2 s with a TV on a J873g, longer than it is retried. So
+		 * connect only without a sink.
+		 */
+		kept = ibootep_get_hpd(dcp, &timings, &colors) > 0 && timings &&
+		       colors;
+		if (!kept) {
+			ret = t8152_dptx_connect(disp, 0);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX connect failed\n");
+			ret = t8152_dptx_set_hpd(disp, 0, true);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPTX hotplug failed\n");
+		}
 		ret = dcp_iboot_wait_hpd(ib);
 		if (ret)
 			return ret;
