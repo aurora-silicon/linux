@@ -1363,10 +1363,6 @@ impl Firmware {
         Ok(None)
     }
 
-    fn retired_snapshot(&mut self) -> Result<Retirement> {
-        self.retired_snapshot_at(0)
-    }
-
     fn retired_snapshot_at(&mut self, index: usize) -> Result<Retirement> {
         let Some(f) = self.engine.flights.get(index) else {
             return Ok(Retirement::Pending);

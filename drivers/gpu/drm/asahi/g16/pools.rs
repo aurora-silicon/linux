@@ -198,7 +198,6 @@ pub(crate) struct AllocatorRefs {
     pub(crate) uma_gpu: u64,
     pub(crate) pb_mgr: u64,
     pub(crate) mgr_misc: u64,
-    pub(crate) init_blocks: u32,
     pub(crate) parameter_id: u32,
     #[allow(dead_code)]
     pub(crate) submitted_fw: u64,
@@ -487,7 +486,6 @@ impl Allocator {
             uma_gpu: gva(&self.auxiliary)?,
             pb_mgr: 0,
             mgr_misc: 0,
-            init_blocks: buffer::MAX_BLOCKS,
             parameter_id: self.id,
             submitted_fw: self.submitted.va,
             counter_completed_fw: self.descriptor.va + 0x54,
