@@ -1379,15 +1379,6 @@ impl<P: DoorbellPort> DoorbellBatch<P> {
             || self.classic_render_pending.is_some()
             || self.classic_compute_pending.is_some()
     }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn prepare_fence<T>(
-        &mut self, mut allocate: impl FnMut(kernel::alloc::Flags) -> Result<T>,
-    ) -> Result<T> {
-        if self.is_pending() {
-            match allocate(GFP_NOWAIT) { Err(ENOMEM) => self.flush(), result => return result, }
-        }
-        allocate(GFP_KERNEL)
-    }
     fn enqueue_pending_classic_render(&mut self, defer_doorbell: bool) {
         let Some(mut p) = self.classic_render_pending.take() else { return; };
         let port = &self.port;

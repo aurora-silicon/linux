@@ -9001,19 +9001,6 @@ mod tests {
         eqs!(mb.rang_len.get() => 1);
     }
     #[test]
-    fn test_doorbell_fence_reclaim() {
-        let mb = FakeMailbox::new();
-        let mut db = queue::DoorbellBatch::new(&mb);
-        db.publish(doorbell(true, 1), true);
-        let flags = ok!(db.prepare_fence(Ok));
-        checks!(flags == GFP_NOWAIT);
-        eqs!(mb.rh() => (0, 1));
-        let mut n = 0;
-        let flags = ok!(db.prepare_fence(|f| { n += 1; if n == 1 { Err(ENOMEM) } else { Ok(f) } }));
-        checks!(flags == GFP_KERNEL, !db.is_pending());
-        eqs!(n => 2, mb.rh() => (1, 0));
-    }
-    #[test]
     fn test_doorbell_busy_burst_coalesces() {
         let (mb, key) = (FakeMailbox::new(), doorbell(true, 1));
         {
