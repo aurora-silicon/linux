@@ -701,6 +701,19 @@ def bubble_up_test_results(test: Test) -> None:
 	if status == TestStatus.FAILURE and test.counts.get_status() == TestStatus.SUCCESS:
 		counts.add_status(status)
 
+def took_all_lines(test: Test) -> bool:
+	"""
+	Returns True if the test, or the last one nested in it, has subtests
+	but neither a name nor a plan. KTAP allows that, but parse_test()
+	cannot find the end of such a test and takes all lines up to the end
+	of the log. A missing result line then does not mean a crash.
+	"""
+	if not test.subtests:
+		return False
+	if test.name == "" and test.expected_count is None:
+		return True
+	return took_all_lines(test.subtests[-1])
+
 def parse_test(lines: LineStream, expected_num: int, log: List[str], is_subtest: bool, printer: Printer) -> Test:
 	"""
 	Finds next test to parse in LineStream, creates new Test object,
@@ -826,9 +839,12 @@ def parse_test(lines: LineStream, expected_num: int, log: List[str], is_subtest:
 		subtests.append(sub_test)
 		test_num += 1
 	test.subtests = subtests
+	cut_off = False
 	if is_subtest:
 		# If not main test, look for test result line
 		test.log.extend(parse_diagnostic(lines))
+		# Does the log end before the result line of this test?
+		cut_off = parent_test and not lines and not took_all_lines(test)
 		if test.name != "" and not peek_test_name_match(lines, test):
 			test.add_error(printer, 'missing subtest result line!')
 		elif not lines:
@@ -849,6 +865,10 @@ def parse_test(lines: LineStream, expected_num: int, log: List[str], is_subtest:
 
 	# Add statuses to TestCounts attribute in Test object
 	bubble_up_test_results(test)
+	if cut_off and not test.counts.crashed:
+		# No missing subtest was counted as crashed: count this test.
+		test.status = TestStatus.TEST_CRASHED
+		test.counts.add_status(test.status)
 	if parent_test and is_subtest:
 		# If test has subtests and is not the main test object, print
 		# footer.

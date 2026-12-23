@@ -17,5 +17,4 @@
 [    1.060000]     1..1
 [    1.070000]     ok 1 second_case
 [    1.070000] ok 2 second_suite
-[    1.080000] # Totals: pass:3 fail:0 skip:0 total:3
 [    1.090000] reboot: Restarting system
