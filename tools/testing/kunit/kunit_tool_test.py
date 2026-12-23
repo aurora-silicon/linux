@@ -303,6 +303,58 @@ class KUnitParserTest(unittest.TestCase):
 		self.assertEqual('kunit-resource-test', result.subtests[0].name)
 		self.assertEqual(result.counts.errors, 0)
 
+	def test_interrupted_subtest_header(self):
+		interrupted_log = _test_data_path('test_interrupted_subtest_header.log')
+		with open(interrupted_log) as file:
+			result = kunit_parser.parse_run_tests(file.readlines(), stdout)
+		self.assertEqual(kunit_parser.TestStatus.SUCCESS, result.status)
+		self.assertEqual(result.counts, kunit_parser.TestCounts(passed=3, errors=0))
+		self.assertEqual(['first_suite', 'second_suite'],
+			[suite.name for suite in result.subtests])
+		self.assertContains('cfg80211: failed to load regulatory.db',
+			result.subtests[0].log)
+
+	def test_nameless_parent_with_diagnostic(self):
+		# The name of the nested test must not end up on its parent.
+		output = """
+		KTAP version 1
+		1..2
+		  KTAP version 1
+		  # a diagnostic line
+		  1..2
+		    KTAP version 1
+		    # Subtest: nested
+		    1..1
+		    ok 1 case_1
+		  ok 1 nested
+		  not ok 2 case_2
+		not ok 1 parent
+		ok 2 last
+		"""
+		result = kunit_parser.parse_run_tests(output.splitlines(), stdout)
+		self.assertEqual(kunit_parser.TestStatus.FAILURE, result.status)
+		self.assertEqual(result.counts, kunit_parser.TestCounts(passed=2, failed=1))
+		parent = result.subtests[0]
+		self.assertEqual('parent', parent.name)
+		self.assertEqual(['nested', 'case_2'], [test.name for test in parent.subtests])
+
+	def test_nameless_parent_with_diagnostic_without_plan(self):
+		output = """
+		KTAP version 1
+		1..1
+		  KTAP version 1
+		  # a diagnostic line
+		    # Subtest: nested
+		    1..1
+		    ok 1 case_1
+		  ok 1 nested
+		  not ok 2 case_2
+		not ok 1 parent
+		"""
+		result = kunit_parser.parse_run_tests(output.splitlines(), stdout)
+		self.assertNotEqual('nested', result.subtests[0].name)
+		self.assertFalse(result.ok_status())
+
 	def test_prefix_poundsign(self):
 		pound_log = _test_data_path('test_pound_sign.log')
 		with open(pound_log) as file:

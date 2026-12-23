@@ -301,6 +301,10 @@ def parse_ktap_header(lines: LineStream, test: Test, printer: Printer) -> bool:
 	lines.pop()
 	return True
 
+def line_indent(line: str) -> int:
+	"""Returns the number of whitespace characters the line starts with."""
+	return len(line) - len(line.lstrip())
+
 TEST_HEADER = re.compile(r'^\s*# Subtest: (.*)$')
 
 def parse_test_header(lines: LineStream, test: Test) -> bool:
@@ -776,8 +780,16 @@ def parse_test(lines: LineStream, expected_num: int, log: List[str], is_subtest:
 	else:
 		# If not the main test, attempt to parse a test header containing
 		# the KTAP version line and/or subtest header line
+		ktap_indent = line_indent(lines.peek())
 		ktap_line = parse_ktap_header(lines, test, printer)
-		subtest_line = parse_test_header(lines, test)
+		# The kernel prints the two header lines one by one, so another
+		# message can land between them. After such a message, a deeper
+		# "# Subtest" line is the header of a nested test.
+		between = parse_diagnostic(lines) if ktap_line else []
+		test.log.extend(between)
+		subtest_line = False
+		if not between or line_indent(lines.peek()) == ktap_indent:
+			subtest_line = parse_test_header(lines, test)
 		test.log.extend(parse_diagnostic(lines))
 		parse_test_plan(lines, test)
 		parent_test = (ktap_line or subtest_line)
