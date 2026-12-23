@@ -1367,7 +1367,6 @@ static int dptxport_native26_call(struct apple_epic_service *service, u16 group,
 		ret = phy_validate(port->atcphy, PHY_MODE_DP, 0, &capacity);
 		if (ret || capacity.dp.lanes < 2 || capacity.dp.lanes > 4)
 			return ret ?: -EINVAL;
-		port->native26_max_lanes = capacity.dp.lanes;
 		memset(reply, 0, room);
 		put_unaligned_le64(capacity.dp.lanes, reply + 16);
 		return 0;

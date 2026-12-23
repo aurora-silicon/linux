@@ -1216,7 +1216,6 @@ struct apple_dcp {
 	bool ext26_power_sent;
 	bool ext26_normal;
 	struct completion ext26_ready;
-	iomfb_cb_handler *ext26_handlers;
 	u8 ext26_present[0x1bd8];
 
 	/* CoreAnalytics events dumped in full (dcpep_cb_core_analytics_v27). */
