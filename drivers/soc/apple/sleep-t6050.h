@@ -2186,7 +2186,7 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 	r->gate_saved[1] = readl(s->disp_gate + 0x540);
 	memset(r->disp_children_lowered, 0, sizeof(r->disp_children_lowered));
 	sleep_region_snapshot(s);
-	return t6050_sleep_entry_lower(s);
+	return 0;
 }
 
 /*
@@ -2312,12 +2312,21 @@ static void t6050_wake_disarm(struct apple_sleep *s)
 	r->wake_armed = false;
 }
 
+/*
+ * All that the sleep lowers with the PMP still running, once nothing else can refuse. The PMC's
+ * memory floor can't be put back (it reads 0 whatever was written), and a sleep refused after
+ * this stage had the PMP crashed 11 ms later.
+ */
 static int t6050_sleep_stage(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
 	unsigned int i;
 	u32 park;
+	int ret;
 
+	ret = t6050_sleep_entry_lower(s);
+	if (ret)
+		return ret;
 	r->staged = true;
 	for (i = 0; i < 5; i++)
 		r->floor[i] = readl(s->pmc_voters + M5_PMC_STRIDE * i);
@@ -2581,7 +2590,7 @@ static void t6050_entry_off_restore(struct apple_sleep *s)
 }
 
 /*
- * At the start of .enter, after the snapshot a refusal restores: the first lowerings and the
+ * At the start of the stage, after the snapshot a refusal restores: the first lowerings and the
  * state-4 caps. An error refuses the sleep; the refusal raises what was lowered.
  */
 static int t6050_sleep_entry_lower(struct apple_sleep *s)
