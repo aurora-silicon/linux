@@ -2970,6 +2970,31 @@ mod tests {
     }
 
     #[test]
+    fn test_pb_growth_leaves_out_older_list() {
+        const BASE: usize = cmd::G17P_TVB_BLOCKS;
+        const CTL: usize = cmd::G17P_PB_CONTROL;
+        let lay = cmd::PbLayout::new(false, 24 << 30);
+        let base: [u64; BASE] = core::array::from_fn(|i| 0x10_02e0_0000 + i as u64 * 0x28000);
+        let first: [u64; 64] = core::array::from_fn(|i| 0x10_4200_8000 + i as u64 * 0x28000);
+        let second: [u64; 19] = core::array::from_fn(|i| 0x10_6000_8000 + i as u64 * 0x28000);
+        let mut pb = wire_buf(lay.bytes());
+        pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &base);
+        /* Before the second growth, firmware took 30 of the 96 blocks. Growth adds only 19, so the
+         * new page list is shorter than the older one and doesn't overwrite its last entries. */
+        for (blocks, added, taken) in [(BASE, &first[..], 0), (BASE + 64, &second[..], 30)] {
+            abi::put_u32(&mut pb, CTL + 8, taken);
+            let grown = ok!(cmd::encode_sksm_pb_growth(&mut pb, blocks, added, true));
+            let entry = |i: u32| rd32(&pb, cmd::G17P_PB_PAGE_LIST + i as usize * 4);
+            /* The blocks are in address order, so a page that is listed twice breaks the order. */
+            checks!((1..rd32(&pb, 0x34)).all(|i| entry(i) > entry(i - 1)));
+            let total = (blocks + added.len()) as u32;
+            eqs!(grown => cmd::SksmPbGrowth { total, pages: Some((total - taken) * 4) });
+            for o in [CTL, CTL + 4] { abi::put_u32(&mut pb, o, total); }
+        }
+        checks!(rd32(&pb, cmd::G17P_PB_PAGE_LIST + 85 * 4 * 4) != 0);
+    }
+
+    #[test]
     fn test_m5_tvb_chunks() {
         let (mut chunks, mut i) = ([0; 3], 0);
         ok!(queue::tvb_chunks(145, true, |n| { chunks[i] = n; i += 1; Ok(()) }));
