@@ -15,6 +15,7 @@
 #include "t603x-j514-j516.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
 #include "t6031-j514c-j516c.dtsi"
 
 / {
