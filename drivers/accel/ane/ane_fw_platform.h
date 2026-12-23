@@ -115,8 +115,6 @@ struct ane_fw_platform {
 	bool dart_reattach;
 	u64 preload_dva[2];
 	u64 preload_size[2];
-	/* Boot qualification is platform-specific, never implied by generation. */
-	bool boot_qualified;
 	/*
 	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
 	 * before registering the driver or acquiring ANE power (T603x: an EL1

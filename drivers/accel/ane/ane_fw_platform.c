@@ -166,7 +166,6 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
 	.sleep_cold = true,
-	.boot_qualified = true,
 };
 
 /*
@@ -218,7 +217,6 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.preload_dva = { 0x800000000, 0x8000d8000 },
 	.preload_size = { 0xd8000, 0x614000 },
 	.sleep_cold = true,
-	.boot_qualified = true,
 };
 
 /*
@@ -266,7 +264,6 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
 	.sleep_cold = true,
-	.boot_qualified = true,
 	.require_cold_boot = true,
 };
 
@@ -310,7 +307,6 @@ const struct ane_fw_platform ane_t6031_platform = {
 	.preload_dva = { 0x10000000000, 0x100000c8000 },
 	.preload_size = { 0xc8000, 0x2a4000 },
 	.sleep_cold = true,
-	.boot_qualified = true,
 	.require_cold_boot = true,
 };
 
@@ -359,7 +355,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	 * EXCLAVE_MODE_STOP.
 	 */
 	.sleep_cold = true,
-	.boot_qualified = true,
 	.pmp_report = "apple,t6041-pmp-v2-report",
 };
 
@@ -401,7 +396,6 @@ const struct ane_fw_platform ane_h16_platform = {
 	.dapf_count = 5,						\
 	/* System sleep cycles the engine cold and replays every program, as on T6041. */ \
 	.sleep_cold = true,						\
-	.boot_qualified = true,						\
 	.pmp_report = "apple,t8132-pmp-v2-report"
 
 /*
@@ -449,7 +443,6 @@ const struct ane_fw_platform ane_t8132_platform = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.boot_qualified = true,						\
 	/* 25G83 boots this firmware in Exclave mode (SPEC-ANE-SLEEP-H17.md). */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -589,7 +582,6 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
-	.boot_qualified = true,						\
 	/* Exclave mode at boot, cold sleep cycle and parked start. */	\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
@@ -863,7 +855,6 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.doorbell = 0x18a4000,						\
 	.irq_status = 0x18ac000,					\
 	.irq_ack = 0x18b0000,						\
-	.boot_qualified = true,						\
 	.exclave_mode_stop = true,					\
 	.macos_sleep = true,						\
 	.sleep_warm = false,						\
@@ -1073,22 +1064,7 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 
 	/* Check the build the loader preloaded (a no-op for a selected build). */
 	soc = ane_fw_platform_build(np, soc);
-	/* Refuse unqualified SoCs before resources, DMA, power or MMIO. */
-	if (!soc->boot_qualified)
-		return dev_err_probe(dev, -EOPNOTSUPP,
-			"ANE boot unqualified for SoC %#x; requires owner qualification and bootloader firmware preload support\n",
-			soc->soc);
-
-	/* No backend has acquired ownership, even if DT omits the marker.
-	 * Check before resources, firmware, power, IOMMU or engine access.
-	 */
-	/*
-	 * H17 is started (or left alone) by the staged path before the driver
-	 * registers; the platform probe never acquires it. -ENODEV keeps the
-	 * driver core quiet; the staged path already said why.
-	 */
-	if (soc->owner == ANE_FW_OWNER_EXCLAVE)
-		return -ENODEV;
+	/* Check before resources, firmware, power, IOMMU or engine access. */
 	if (of_property_read_bool(np, "apple,exclave-assigned")) {
 		dev_info(dev, "ANE: exclave-assigned device has no Linux ownership provider\n");
 		return -EOPNOTSUPP;
