@@ -31,6 +31,7 @@ MUTATIONS = {
     'shared-bit': '&pmp_report_avd_sys_die1 { reg = <0x2d>; };',
     'disabled-entry': '&pmp_report_dispext0_die1 { status = "disabled"; };',
     'display-waits': '&pmp_report_dispext1_die1 { /delete-property/ apple,no-ack; };',
+    'die0-waits': '&pmp_report_dispext0 { /delete-property/ apple,no-ack; };',
 }
 
 
@@ -82,8 +83,8 @@ def check(dtb, board, table):
         if index > 63:
             raise AssertionError(f'{board}: {label} has bit {index:#x}, the report has 64')
         seen[index] = label
-        # A die 1 display must start even if the PMP never answers its request
-        if label.startswith('pmp-dispext') and label.endswith('_die1') and \
+        # Everything but the GPU must start on an Ultra even if the PMP never answers
+        if board.startswith('t6022') and label != 'pmp-gfx' and \
                 get(dtb, entry, 'apple,no-ack', 's') is None:
             raise AssertionError(f'{board}: {label} waits for the PMP')
     if board.startswith('t6022') and not set(DIE1) <= set(seen.values()):
