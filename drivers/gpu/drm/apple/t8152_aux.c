@@ -10,6 +10,7 @@
  * EDID on T8152.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -51,6 +52,8 @@
 #define AUX_I2C_READ	0x10
 #define AUX_I2C_MOT	0x40
 #define DDC_ADDR	0x50
+#define DDC_SEGMENT_ADDR	0x30
+#define DDC_SEGMENT_SIZE	(2 * EDID_LENGTH)
 #define DPCD_SET_POWER	0x600
 #define DP_SET_POWER_D0	1
 
@@ -93,6 +96,7 @@ static int aux_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 	u32 sta, n;
 	int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(aux_xfer, aux, cmd, addr, buf, len, write);
 	for (int tries = 0; tries < 7; tries++) {
 		writel(AUX_BUF_CLR, aux->regs + AUX_BUF_CTL);
 		writel(len ? len - 1 : 0, aux->regs + AUX_LEN);
@@ -128,14 +132,24 @@ static int aux_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 	return -EBUSY;
 }
 
-/* DDC over I2C-over-AUX: offset 0, then 16-byte reads up to @size. */
-static int aux_ddc_read(struct t8152_aux *aux, u8 *buf, size_t size)
+/*
+ * DDC over I2C-over-AUX: the 256-byte E-DDC segment, offset 0, then 16-byte
+ * reads up to @size, which must not pass the segment's end: the sink's
+ * offset wraps there.
+ */
+static int aux_ddc_read(struct t8152_aux *aux, u8 segment, u8 *buf, size_t size)
 {
 	u8 offset = 0;
 	size_t done = 0;
-	int ret;
+	int ret = 0;
 
-	ret = aux_xfer(aux, AUX_I2C_WRITE | AUX_I2C_MOT, DDC_ADDR, &offset, 1, true);
+	/* As in the DRM core, a sink may refuse the segment pointer. */
+	if (segment)
+		ret = aux_xfer(aux, AUX_I2C_WRITE | AUX_I2C_MOT, DDC_SEGMENT_ADDR,
+			       &segment, 1, true);
+	if (ret >= 0 || ret == -ENXIO)
+		ret = aux_xfer(aux, AUX_I2C_WRITE | AUX_I2C_MOT, DDC_ADDR,
+			       &offset, 1, true);
 	while (ret >= 0 && done < size) {
 		ret = aux_xfer(aux, AUX_I2C_READ | AUX_I2C_MOT, DDC_ADDR,
 			       buf + done, min_t(size_t, size - done, AUX_MAX),
@@ -150,6 +164,39 @@ static int aux_ddc_read(struct t8152_aux *aux, u8 *buf, size_t size)
 	return ret < 0 ? ret : done;
 }
 
+/* The first @blocks blocks of the EDID, segment by segment. */
+static int aux_read_blocks(struct t8152_aux *aux, u8 *buf, unsigned int blocks)
+{
+	size_t size = blocks * EDID_LENGTH, done = 0;
+	int ret;
+
+	while (done < size) {
+		ret = aux_ddc_read(aux, done / DDC_SEGMENT_SIZE, buf + done,
+				   min_t(size_t, size - done, DDC_SEGMENT_SIZE));
+		if (ret < 0)
+			return ret;
+		done += ret;
+	}
+	return done;
+}
+
+/*
+ * HDMI 2.1 sinks announce one extension in the base block and the real
+ * number in the HDMI Forum EDID Extension Override Data Block, which is
+ * always at bytes 4 to 6 of the first extension. drm_edid_valid() rejects
+ * an EDID without all of them. 0 without an override.
+ */
+static unsigned int aux_eeodb_extensions(const u8 *edid)
+{
+	const u8 *cta = edid + EDID_LENGTH;
+
+	/* CTA-861 revision 3, with a data block collection of 3 bytes or more */
+	if (cta[0] != 0x02 || cta[1] < 3 || cta[2] < 7 || cta[2] > 127)
+		return 0;
+	/* Extended tag data block (7) of 2 bytes, extended tag 0x78 */
+	return cta[4] == (7 << 5 | 2) && cta[5] == 0x78 ? cta[6] : 0;
+}
+
 /*
  * The EDID over DDC, the base block and its extensions; the sink answers
  * AUX only some time after the path is up, and a sink just plugged in a
@@ -159,7 +206,8 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size)
 {
 	u8 d0 = DP_SET_POWER_D0;
-	int ret = -EIO, ext;
+	unsigned int ext, max_ext = size / EDID_LENGTH - 1;
+	int ret = -EIO;
 
 	for (int i = 0; i < 30 && (ret == -EIO || ret == -ETIMEDOUT); i++) {
 		msleep(i ? 100 : 20);
@@ -171,12 +219,20 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		if (ret < 0)
 			continue;
 		usleep_range(1000, 2000);
-		ret = aux_ddc_read(aux, buf, min_t(size_t, size, EDID_LENGTH));
+		ret = aux_ddc_read(aux, 0, buf, min_t(size_t, size, EDID_LENGTH));
 	}
 	if (ret != EDID_LENGTH)
 		return ret < 0 ? ret : -EIO;
-	ext = min_t(size_t, buf[0x7e], size / EDID_LENGTH - 1);
-	return ext ? aux_ddc_read(aux, buf, (1 + ext) * EDID_LENGTH) : ret;
+	ext = min_t(unsigned int, buf[0x7e], max_ext);
+	if (!ext)
+		return ret;
+	ret = aux_read_blocks(aux, buf, 1 + ext);
+	if (ret < 0)
+		return ret;
+	if (min(aux_eeodb_extensions(buf), max_ext) > ext)
+		ret = aux_read_blocks(aux, buf,
+				      1 + min(aux_eeodb_extensions(buf), max_ext));
+	return ret;
 }
 
 /*
@@ -198,3 +254,142 @@ void t8152_aux_probe(struct t8152_display *disp, struct t8152_aux *aux,
 	if (IS_ERR(aux->regs) || !aux->ps)
 		aux->regs = NULL;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+
+/* A sink's DDC: an EDID of up to four blocks behind the segment pointer. */
+struct aux_test_sink {
+	u8 edid[4 * EDID_LENGTH];
+	bool no_segment;
+	u8 segment;
+	u8 offset;
+};
+
+static int aux_test_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
+			 u32 len, bool write)
+{
+	struct aux_test_sink *sink = kunit_get_current_test()->priv;
+
+	if (cmd == AUX_NATIVE_WRITE)
+		return len;
+	if (addr == DDC_SEGMENT_ADDR) {
+		if (sink->no_segment)
+			return -ENXIO;
+		sink->segment = buf[0];
+	} else if (write) {
+		sink->offset = buf[0];
+	} else {
+		/* The offset is eight bits wide and wraps within the segment. */
+		for (u32 i = 0; i < len; i++)
+			buf[i] = sink->edid[sink->segment * DDC_SEGMENT_SIZE +
+					    sink->offset++];
+	}
+	/* The end of the I2C transaction resets the segment pointer. */
+	if (!(cmd & AUX_I2C_MOT))
+		sink->segment = 0;
+	return len;
+}
+
+static void aux_test_checksum(u8 *block)
+{
+	u8 sum = 0;
+
+	for (int i = 0; i < EDID_LENGTH - 1; i++)
+		sum += block[i];
+	block[EDID_LENGTH - 1] = -sum;
+}
+
+/* A base block with @announced extensions, a CTA block and a DisplayID one. */
+static struct aux_test_sink *aux_test_sink_init(struct kunit *test, u8 announced,
+						u8 eeodb)
+{
+	static const u8 header[] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+	struct aux_test_sink *sink;
+	u8 *cta, *did;
+
+	sink = kunit_kzalloc(test, sizeof(*sink), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sink);
+	memcpy(sink->edid, header, sizeof(header));
+	sink->edid[0x12] = 1;
+	sink->edid[0x13] = 3;
+	sink->edid[0x7e] = announced;
+	aux_test_checksum(sink->edid);
+	cta = sink->edid + EDID_LENGTH;
+	cta[0] = 0x02;
+	cta[1] = 3;
+	cta[2] = 4;
+	if (eeodb) {
+		cta[2] = 7;
+		cta[4] = 0xe2;
+		cta[5] = 0x78;
+		cta[6] = eeodb;
+	}
+	aux_test_checksum(cta);
+	did = cta + EDID_LENGTH;
+	did[0] = 0x70;
+	did[1] = 0x12;
+	aux_test_checksum(did);
+	test->priv = sink;
+	kunit_activate_static_stub(test, aux_xfer, aux_test_xfer);
+	return sink;
+}
+
+/* Read @sink's EDID as dcp_iboot_update_edid() does and check it. */
+static void aux_test_read(struct kunit *test, struct aux_test_sink *sink,
+			  int expected)
+{
+	size_t size = 4 * EDID_LENGTH;
+	const struct drm_edid *edid;
+	struct t8152_aux aux = {};
+	u8 *buf;
+	int len;
+
+	buf = kunit_kzalloc(test, size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	len = t8152_aux_read_edid(NULL, &aux, buf, size);
+	KUNIT_EXPECT_EQ(test, len, expected);
+	if (len <= 0)
+		return;
+	KUNIT_EXPECT_MEMEQ(test, buf, sink->edid, len);
+	edid = drm_edid_alloc(buf, len);
+	KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+	drm_edid_free(edid);
+}
+
+/* The base block announces one extension, the override two. */
+static void aux_edid_extension_override_test(struct kunit *test)
+{
+	aux_test_read(test, aux_test_sink_init(test, 1, 2), 3 * EDID_LENGTH);
+}
+
+/* The third block is in the second segment, not the base block again. */
+static void aux_edid_second_segment_test(struct kunit *test)
+{
+	aux_test_read(test, aux_test_sink_init(test, 2, 0), 3 * EDID_LENGTH);
+}
+
+static void aux_edid_short_test(struct kunit *test)
+{
+	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 0);
+
+	/* Two blocks need no segment pointer. */
+	sink->no_segment = true;
+	aux_test_read(test, sink, 2 * EDID_LENGTH);
+	aux_test_read(test, aux_test_sink_init(test, 0, 0), EDID_LENGTH);
+}
+
+static struct kunit_case t8152_aux_test_cases[] = {
+	KUNIT_CASE(aux_edid_extension_override_test),
+	KUNIT_CASE(aux_edid_second_segment_test),
+	KUNIT_CASE(aux_edid_short_test),
+	{}
+};
+
+static struct kunit_suite t8152_aux_test_suite = {
+	.name = "apple-t8152-aux",
+	.test_cases = t8152_aux_test_cases,
+};
+
+kunit_test_suite(t8152_aux_test_suite);
+#endif
