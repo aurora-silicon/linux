@@ -28,7 +28,7 @@ use crate::fence::{
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
-use crate::vm::{OpenPairStep, Vm};
+use crate::vm::{AsidAsk, OpenPairStep, Vm};
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
@@ -62,7 +62,7 @@ pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
 /// Device-wide pools whose entries VMs and queues hold.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QuotaKind {
-    /// A user ASID, held by a VM from its first queue to its last (`vm::AsidBinding`).
+    /// A user ASID, held by a VM while it is bound to one (`vm::AsidBinding`).
     Vm,
     /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue, or
     /// by the Classic pipe that a VM's queues share once the queue that opened it is gone.
@@ -79,9 +79,9 @@ pub(crate) enum QuotaKind {
 }
 
 impl QuotaKind {
-    /// Held for as long as a VM has queues, not given back between jobs: an ASID, and a
-    /// Classic render pair, which a VM keeps until its last queue detaches (stock
-    /// `queue_share.rs` `may_take_held`, :56-61).
+    /// Held for as long as a VM has queues, not given back between jobs: an ASID, unless the VM
+    /// is idle and another one needs it (`Vm::lend_asid`), and a Classic render pair, which a VM
+    /// keeps until its last queue detaches (stock `queue_share.rs` `may_take_held`, :56-61).
     pub(crate) const fn kept(self) -> bool {
         matches!(self, Self::Vm | Self::ClassicRenderPair | Self::VmObject)
     }
@@ -173,19 +173,30 @@ impl FileQuota {
     /// Entries of `kind` the current process holds now.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn held(&self, kind: QuotaKind) -> u32 {
-        let key = current_key().0;
+        self.held_by(&Process::current(), kind)
+    }
+
+    /// Entries of `kind` that `process` holds now.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn held_by(&self, process: &Process, kind: QuotaKind) -> u32 {
         self.processes
             .lock()
             .iter()
-            .find(|p| p.key == key)
+            .find(|p| p.key == process.key)
             .map_or(0, |p| p.held[kind as usize])
     }
 
     /// Take one entry of `kind` for the current process, or fail with `ENOSPC` when `may_take`
     /// refuses it. The entry is given back when the returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
-        let (key, mm) = current_key();
-        self.claim_as(key, mm, kind)
+        self.claim_for(&Process::current(), kind)
+    }
+
+    /// `claim` for `process`.
+    pub(crate) fn claim_for(
+        self: &Arc<Self>, process: &Process, kind: QuotaKind,
+    ) -> Result<QuotaClaim> {
+        self.claim_as(process.key, process.mm.clone(), kind)
     }
 
     /// As [`FileQuota::claim`], for the process `key` names.
@@ -219,10 +230,23 @@ impl FileQuota {
     }
 }
 
-/// The current process's key and an `mm` reference that keeps it from being reused.
-fn current_key() -> (usize, Option<ARef<Mm>>) {
-    let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
-    (mm.as_ref().map_or(0, |mm| mm.as_raw() as usize), mm)
+/// A process as `FileQuota` counts it (`ProcessShare`).
+pub(crate) struct Process {
+    key: usize,
+    mm: Option<ARef<Mm>>,
+}
+
+impl Process {
+    pub(crate) fn current() -> Self {
+        let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
+        Self { key: mm.as_ref().map_or(0, |mm| mm.as_raw() as usize), mm }
+    }
+
+    /// One that only the tests know, by a `key` that is no `mm_struct` address.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn fake(key: usize) -> Self {
+        Self { key, mm: None }
+    }
 }
 
 /// One pool entry counted against the process that took it until dropped. It moves with the
@@ -234,6 +258,11 @@ pub(crate) struct QuotaClaim {
 }
 
 impl QuotaClaim {
+    /// Whether it counts against `process`.
+    pub(crate) fn is_of(&self, process: &Process) -> bool {
+        self.key == process.key
+    }
+
     /// The claim of a graph that goes into the quarantine. A second render graph cannot come back
     /// for a first one from there, so it counts as one from now on.
     pub(crate) fn quarantined(mut self) -> Self {
@@ -284,7 +313,9 @@ impl Drop for FileQueues {
 /// Linux `SHRINK_STOP` (`~0UL`): tell `mm/shrinker.c` this pass cannot make progress.
 const SHRINK_STOP: kernel::ffi::c_ulong = kernel::ffi::c_ulong::MAX;
 
-fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -> bool {
+fn queues_drained(
+    fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32, idle: impl Fn(&Queue) -> bool,
+) -> bool {
     // A VM between queues has no queue to check firmware state.
     if attached == 0 && (!fw.is_healthy() || fw.stopped()) {
         return false;
@@ -297,7 +328,7 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     };
     let mut count = 0;
     for q in qs.iter().filter(|q| Arc::ptr_eq(&q.vm, vm)) {
-        if !q.idle_for_reclaim() {
+        if !idle(q) {
             return false;
         }
         count += 1;
@@ -305,6 +336,41 @@ fn queues_drained(fw: &Firmware, vm: &Arc<Vm>, queues: &Queues, attached: u32) -
     // Includes queues between attachment and publication, and queues
     // removed from the file but still draining in their destructor.
     count == attached
+}
+
+/// Calls `take` on the items that have an order (`order`), lowest first, until it returns
+/// something. No two items have the same order. It may change meanwhile, so there are at most as
+/// many calls as items.
+fn take_in_order<T, K: Ord + Copy, R>(
+    items: &[T], order: impl Fn(&T) -> Option<K>, mut take: impl FnMut(&T) -> Option<R>,
+) -> Option<R> {
+    let mut last = None;
+    for _ in 0..items.len() {
+        let (next, item) = items
+            .iter()
+            .filter_map(|item| Some((order(item)?, item)))
+            .filter(|(o, _)| last.is_none_or(|l| *o > l))
+            .min_by_key(|(o, _)| *o)?;
+        if let Some(taken) = take(item) {
+            return Some(taken);
+        }
+        last = Some(next);
+    }
+    None
+}
+
+/// Takes for `ask` the ASID of one of the VMs (`vm`) of `items` that is idle, in `Vm::lend_order`,
+/// and returns its claim. `pick` is `Firmware::asid_pick_state`, and `drained` tells whether the
+/// given number of queues is attached to the item's VM and none of them has work.
+pub(crate) fn lend_idle<T>(
+    items: &[T], vm: impl Fn(&T) -> &Vm, ask: &AsidAsk<'_>, pick: impl Fn() -> (u64, u64),
+    drained: impl Fn(&T, u32) -> bool,
+) -> Option<QuotaClaim> {
+    take_in_order(
+        items,
+        |item| vm(item).lend_order(),
+        |item| vm(item).lend_asid(ask, &pick, |attached| drained(item, attached)),
+    )
 }
 
 /// Calls `free` on each item, with the bytes still wanted, until `target` bytes are freed.
@@ -368,7 +434,7 @@ fn reclaim_vms(
         .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
     let evicted = free_from(others, target - purged, |(vm, queues), want| {
         vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
-            queues_drained(fw, vm, queues, attached)
+            queues_drained(fw, vm, queues, attached, Queue::idle_for_reclaim)
         })
     });
     purged.saturating_add(evicted)
@@ -384,7 +450,7 @@ pub(crate) fn trim_idle_render_pool(
     let mut next = OpenPairStep::Skip;
     for (vm, queues) in list.iter() {
         let step = vm.trim_idle_classic_render(idle, |attached| {
-            queues_drained(fw, vm, queues, attached)
+            queues_drained(fw, vm, queues, attached, Queue::idle_for_reclaim)
         });
         if step == OpenPairStep::Trim {
             return step;
@@ -466,7 +532,9 @@ impl IdleShrinker {
         for (vm, queues) in list.iter() {
             pages = pages.saturating_add(vm.reclaim_idle_count(
                 gem::SHRINK_BO_BYTES,
-                |attached| queues_drained(&owner.fw, vm, queues, attached),
+                |attached| {
+                    queues_drained(&owner.fw, vm, queues, attached, Queue::idle_for_reclaim)
+                },
             ));
         }
         kernel::ffi::c_ulong::try_from(pages).unwrap_or(kernel::ffi::c_ulong::MAX - 2)
@@ -553,6 +621,20 @@ impl IdleVms {
             candidates,
             _shrinker: shrinker,
         })
+    }
+
+    /// Takes the ASID of an idle VM for a submit (`Vm::enter_gpu`), and returns its claim.
+    pub(crate) fn lend_asid(&self, fw: &Firmware, ask: &AsidAsk<'_>) -> Option<QuotaClaim> {
+        let list = self.candidates.lock();
+        lend_idle(
+            &list,
+            |(vm, _)| &**vm,
+            ask,
+            || fw.asid_pick_state(),
+            |(vm, queues), attached| {
+                queues_drained(fw, vm, queues, attached, Queue::idle_for_lending)
+            },
+        )
     }
 
     fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
@@ -1500,6 +1582,25 @@ impl AuroraFile {
 mod tests {
     use super::*;
     use crate::fence::{StampSlot, TsDropNode};
+
+    #[test]
+    fn test_take_in_order() -> Result {
+        let items = [(Some(7u64), 'a'), (None, 'b'), (Some(3), 'c'), (Some(5), 'd')];
+        let mut seen = KVec::new();
+        let none = take_in_order(&items, |i| i.0, |i| seen.push(i.1, GFP_KERNEL).err());
+        assert!(none.is_none());
+        assert_eq!(&seen[..], &['c', 'd', 'a'][..]);
+        assert_eq!(take_in_order(&items, |i| i.0, |i| (i.1 != 'c').then_some(i.1)), Some('d'));
+        // An order that keeps growing does not keep it going.
+        let (clock, mut calls) = (core::cell::Cell::new(0u64), 0);
+        let order = |_: &()| {
+            clock.set(clock.get() + 1);
+            Some(clock.get())
+        };
+        assert!(take_in_order(&[(); 3], order, |()| { calls += 1; None::<()> }).is_none());
+        assert_eq!(calls, 3);
+        Ok(())
+    }
 
     #[test]
     fn test_free_from_reaches_every_item() {

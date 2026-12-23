@@ -1423,6 +1423,13 @@ pub(crate) const fn tier3_vm_switch_blocked(
     last_vm_uid != vm_uid && (active > 0 || !dm_drained)
 }
 
+/// Returns true when the parameter buffer, which firmware holds for the `(uid, asid)` of the VM
+/// that rendered last, has to be rebuilt for the one that renders `now`: another VM, or the same
+/// one under another ASID (`Vm::lend_asid`).
+pub(crate) const fn tier3_render_binding_changed(last: (u64, u32), now: (u64, u32)) -> bool {
+    last.0 != now.0 || last.1 != now.1
+}
+
 /// Returns true while `vm_uid` still owns an in-flight Tier 3 slot or was the last VM on a DM
 /// queue whose firmware `retired_cursor` has not yet reached `head`.
 pub(crate) const fn tier3_vm_busy(
@@ -1606,6 +1613,7 @@ struct Tier3RenderState {
     counter_seq: u32,
     last_fs: Option<(usize, u32, bool)>,
     last_vm_uid: u64,
+    last_vm_asid: u32,
     handover: Tier3RenderHandover,
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
@@ -1680,6 +1688,7 @@ impl Tier3RenderState {
                 counter_seq: 0,
                 last_fs: None,
                 last_vm_uid: 0,
+                last_vm_asid: 0,
                 handover: Tier3RenderHandover::new(),
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
@@ -4610,9 +4619,12 @@ impl Tier3Runtime {
         };
 
         let submit_res: Result<(u64, u32)> = (|| {
-            let prev_vm_uid = s.render.last_vm_uid;
-            let vm_changed = prev_vm_uid != vm_uid;
+            let vm_changed = tier3_render_binding_changed(
+                (s.render.last_vm_uid, s.render.last_vm_asid),
+                (vm_uid, vm_asid),
+            );
             s.render.last_vm_uid = vm_uid;
+            s.render.last_vm_asid = vm_asid;
             s.render.pb_token = Some(tok);
             let pb_op = v27_2_buffer::plan_buffer_op(
                 s.render.pb_initialized && !rebind_slot && !vm_changed,
