@@ -106,6 +106,18 @@
 	status = "okay";
 };
 
+/* As on the J274. Deep sleep is only offered on request until an iMac has been through one. */
+&sleep {
+	status = "okay";
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 11 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "codec", "wifibt", "enet", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 &aop_audio {
 	apple,chassis-name = "J457";
 	apple,machine-kind = "iMac";
