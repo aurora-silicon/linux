@@ -1940,6 +1940,18 @@ fn m5_dependency_class(is_m5: bool) -> u64 {
 struct GrownPool {
     obj: GrownObj,
     blocks: usize,
+    /// When a kick last needed a pool of this size, see [`pool_needed_ns`].
+    needed_ns: u64,
+}
+
+impl GrownPool {
+    fn new(obj: GrownObj, blocks: usize) -> Self {
+        Self { obj, blocks, needed_ns: shim::coarse_now_ns() }
+    }
+    fn note_need(&mut self, blocks: usize) {
+        self.needed_ns =
+            pool_needed_ns(self.needed_ns, self.blocks, blocks, shim::coarse_now_ns());
+    }
 }
 
 type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
@@ -2596,6 +2608,22 @@ pub(crate) fn engine_last_pub_ns(
     first: Option<u64>, siblings: impl Iterator<Item = u64>,
 ) -> u64 {
     siblings.fold(first.unwrap_or(0), u64::max)
+}
+
+/// When a kick last needed a grown pool of `pool_blocks` blocks: `now_ns` if this one asks for at
+/// least half of them. Smaller steps are not worth a reclaim, which costs the next kick some ms.
+pub(crate) const fn pool_needed_ns(
+    needed_ns: u64, pool_blocks: usize, blocks: usize, now_ns: u64,
+) -> u64 {
+    if blocks.saturating_mul(2) >= pool_blocks { now_ns } else { needed_ns }
+}
+
+/// When one graph of an engine counts as last used. Its memory stays while the engine works, as
+/// the next kick would restore it. But a kick only restores a grown pool in the size it asks for,
+/// so a grown pool counts as used only by jobs that need about its size: a shader with a lot of
+/// private memory can make it hundreds of MiB per graph.
+pub(crate) fn graph_last_use_ns(engine_ns: u64, needed_ns: Option<u64>) -> u64 {
+    needed_ns.unwrap_or(engine_ns)
 }
 
 pub(crate) const fn sksm_bulk_reclaim_due(
@@ -4454,7 +4482,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_compute_pool_grown(self.qid, asid, pool.blocks, new_obj.gva);
             self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-            self.grown_pool.replace(GrownPool { obj: new_obj, blocks: pool.blocks })
+            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks))
         } else {
             if self.pool_blocks() < hwm.blocks { return Err(EINVAL); }
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -4489,7 +4517,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
         }
         self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-        Ok(self.grown_pool.replace(GrownPool { obj, blocks }))
+        Ok(self.grown_pool.replace(GrownPool::new(obj, blocks)))
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
         if self.grown_pool.is_none() || self.is_m5 { return None; }
@@ -5130,7 +5158,7 @@ impl SksmRenderGraph {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
         }
-        let old = self.plan_pool.replace(GrownPool { obj, blocks });
+        let old = self.plan_pool.replace(GrownPool::new(obj, blocks));
         self.plan_pool_used = false;
         self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
@@ -14307,12 +14335,13 @@ impl Queue {
         hwm: hal400::ComputePoolHwm,
     ) -> Result {
         let target = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
-            let sc = if ch == 0 { g.sksm_compute.as_deref() } else {
-                g.sksm_siblings.get(ch - 1).map(|s| &*s.graph)
+            let sc = if ch == 0 { g.sksm_compute.as_deref_mut() } else {
+                g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
             let Some(sc) = sc else { return Ok(()); };
+            if let Some(p) = sc.grown_pool.as_mut() { p.note_need(hwm.blocks); }
             match sc.g18_hwm {
                 Some(cur) if cur.covers(&hwm) && sc.pool_blocks() >= cur.blocks => return Ok(()),
                 Some(cur) => {
@@ -14532,20 +14561,24 @@ impl Queue {
         m5_geom: Option<PoolGeometry>, blocks: usize,
     ) -> Result {
         let need = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
             if render {
-                let sr = if idx == 0 { g.sksm_render.as_deref() } else {
-                    g.render_sibling.as_ref().map(|s| &*s.graph)
+                let sr = if idx == 0 { g.sksm_render.as_deref_mut() } else {
+                    g.render_sibling.as_mut().map(|s| &mut *s.graph)
                 };
                 sr.is_some_and(|sr| {
+                    if let Some(p) = sr.plan_pool.as_mut() { p.note_need(blocks); }
                     m5_geom.map_or(blocks > sr.g17p_pool_blocks(), |gm| !sr.plan_pool_holds(&gm))
                 })
             } else {
-                let sc = if idx == 0 { g.sksm_compute.as_deref() } else {
-                    g.sksm_siblings.get(idx - 1).map(|s| &*s.graph)
+                let sc = if idx == 0 { g.sksm_compute.as_deref_mut() } else {
+                    g.sksm_siblings.get_mut(idx - 1).map(|s| &mut *s.graph)
                 };
-                sc.is_some_and(|sc| sc.pool_blocks() < blocks)
+                sc.is_some_and(|sc| {
+                    if let Some(p) = sc.grown_pool.as_mut() { p.note_need(blocks); }
+                    sc.pool_blocks() < blocks
+                })
             }
         };
         if !need { return Ok(()); }
@@ -15265,7 +15298,10 @@ impl Queue {
                     restart_pending: slot.kept_since().is_some(),
                     m5_install_pending: sc.m5_install_end.is_some(),
                 };
-                match sksm_bulk_reclaim_due(state, now, comp_last_pub_ns, pressed) {
+                let last_use_ns = graph_last_use_ns(
+                    comp_last_pub_ns, sc.grown_pool.as_ref().map(|p| p.needed_ns),
+                );
+                match sksm_bulk_reclaim_due(state, now, last_use_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sc.reclaim_open_bulk_take() {
                             *out = Some(reclaimed);
@@ -15324,7 +15360,10 @@ impl Queue {
                     restart_pending,
                     m5_install_pending,
                 };
-                match sksm_bulk_reclaim_due(bulk_state, now, render_last_pub_ns, pressed) {
+                let last_use_ns = graph_last_use_ns(
+                    render_last_pub_ns, sr.plan_pool.as_ref().map(|p| p.needed_ns),
+                );
+                match sksm_bulk_reclaim_due(bulk_state, now, last_use_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
                             *bulk_out = Some(reclaimed);
@@ -17010,6 +17049,26 @@ mod sksm_base_mem_tests {
         );
         assert_eq!(engine_last_pub_ns(Some(t0), [0, busy].into_iter()), busy);
         assert_eq!(engine_last_pub_ns(None, core::iter::empty()), 0);
+
+        // The same graph, now with a pool that grew for a large job at `t0`. Small jobs need less
+        // than half of it, so it goes back although the engine works, whichever graph they use.
+        let needed = pool_needed_ns(t0, 74, 14, busy);
+        assert_eq!(needed, t0);
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy, graph_last_use_ns(last, Some(needed)), false),
+            BulkReclaimDecision::ReclaimNow,
+        );
+        // Jobs that need about this size keep it: the next one would grow it again.
+        for blocks in [7, 13, 14, 20] {
+            assert_eq!(pool_needed_ns(t0, 14, blocks, busy), busy);
+        }
+        assert_eq!(pool_needed_ns(t0, 14, 6, busy), t0);
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy, graph_last_use_ns(last, Some(busy)), false),
+            BulkReclaimDecision::Wait(SKSM_BULK_RECLAIM_IDLE_NS),
+        );
+        // Without a grown pool only the engine's time counts.
+        assert_eq!(graph_last_use_ns(last, None), last);
 
         // Every safety guard blocks both idle expiry and pressure reclaim.
         let guards: [&dyn Fn(&mut BulkReclaimState); 13] = [
