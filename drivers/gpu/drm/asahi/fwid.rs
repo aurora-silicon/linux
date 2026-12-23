@@ -88,7 +88,7 @@ fn record(tag: [u8; 4]) -> [u8; 8] {
 
 /// Whether `image` holds a whole entropy record of `tag` at `off`: the tag, the length 8 and the
 /// 8 entropy bytes, all inside `image`.
-fn record_at(image: &[u8], off: usize, tag: [u8; 4]) -> bool {
+pub(crate) fn record_at(image: &[u8], off: usize, tag: [u8; 4]) -> bool {
     off.checked_add(16)
         .and_then(|end| image.get(off..end))
         .is_some_and(|whole| whole[..8] == record(tag))
@@ -202,16 +202,21 @@ pub(crate) struct Measured {
 /// Copies the TEXT loaded at `text` (DATA `data_size` bytes) twice, before any firmware-visible
 /// write, and keeps the copy if both agree (`EAGAIN` if the TEXT changed meanwhile).
 pub(crate) fn measure(text: Range<u64>, data_size: u64) -> Result<Measured> {
+    Ok(Measured {
+        text: copy_stable(text)?,
+        data_size,
+    })
+}
+
+/// Read a stable snapshot of a loader-reserved firmware TEXT range.
+pub(crate) fn copy_stable(text: Range<u64>) -> Result<KVVec<u8>> {
     let size = usize::try_from(text.end.checked_sub(text.start).ok_or(EINVAL)?)?;
     let copy = copy_physical(text.start, size)?;
     let again = copy_physical(text.start, size)?;
     if copy.as_slice() != again.as_slice() {
         return Err(EAGAIN);
     }
-    Ok(Measured {
-        text: copy,
-        data_size,
-    })
+    Ok(copy)
 }
 
 impl Measured {
@@ -315,8 +320,25 @@ impl fmt::Display for Identity {
     }
 }
 
+/// Selects a fallback build when no pinned digest matches: requires exact TEXT and DATA sizes.
+/// Returns `None` for empty tables, zero-sized firmware regions, or any size mismatch.
+#[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
+fn fallback(
+    builds: &'static [FirmwareBuild],
+    text_size: u64,
+    data_size: u64,
+) -> Option<&'static FirmwareBuild> {
+    if builds.is_empty() || text_size == 0 || data_size == 0 {
+        return None;
+    }
+    builds
+        .iter()
+        .rfind(|build| build.text_size == text_size && build.data_size == data_size)
+}
+
 /// Identifies the firmware build loaded at `text` (DATA `data_size` bytes) among `builds`,
-/// before any firmware-visible write.
+/// before any firmware-visible write. Prefers an exact SHA-256 match and falls back with a
+/// warning only to a build with identical TEXT and DATA sizes when no pinned digest matches.
 #[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
 #[inline(never)]
 pub(crate) fn identify(
@@ -341,6 +363,15 @@ pub(crate) fn identify(
     );
     if let Some(build) = found {
         dev_info!(dev, "GPU firmware build: {}\n", build.name);
+        return Ok(build);
+    }
+    if let Some(build) = fallback(builds, measured.text.len() as u64, data_size) {
+        dev_warn!(
+            dev,
+            "GPU firmware build not in hash table ({}); falling back to {}\n",
+            identity,
+            build.name
+        );
         return Ok(build);
     }
     dev_err!(dev, "unsupported GPU firmware build: {}\n", identity);
@@ -583,7 +614,7 @@ mod tests {
             .find(|b| b.os_version == [27, 2, 0])
             .unwrap()
             .images;
-        let filled = crate::hw::t6040::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let build = &images[0];
         assert_eq!(build.boot_filled, filled);
         let [gkts, ecap] = build.entropy[0];
@@ -696,7 +727,7 @@ mod tests {
             }
         }
         // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
-        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let shipped = &builds[3].images[0];
         assert_eq!(shipped.boot_filled, filled);
         assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
@@ -932,6 +963,29 @@ mod tests {
         assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6031_26b123_selects_four_cluster_initdata() {
+        use crate::g16::hw::{t6030, t6031, FwAbi};
+
+        let cfg = &t6031::CONFIG;
+        let [layout] = cfg.layouts else {
+            panic!("expected one G15C layout");
+        };
+        // G15S has the same handoff geometry. Selecting its InitData would
+        // drop two voltage lanes and allocate a smaller context store.
+        let peer = t6030::CONFIG.layouts[0];
+        assert!(layout.matches(peer.handoff_version, peer.segment_vas, peer.segment_flags));
+        assert!(layout.unknown().next().is_none());
+        assert!(layout.unmeasured.is_empty());
+        assert_eq!(layout.abi, FwAbi::V26B123G15C);
+        assert_ne!(layout.initdata.version, peer.initdata.version);
+        assert_eq!(layout.initdata.main_core_slots, Some(cfg.core_slots()));
+        assert_eq!(layout.initdata.voltage_lanes, cfg.perf_tables);
+        assert_eq!(layout.initdata.voltage_lanes, 4);
+        assert_eq!(layout.abi.compute().context_store_size, 0x80000);
+    }
+
     #[test]
     fn t6050_admits_only_its_pinned_image() {
         for cfg in [
@@ -1022,8 +1076,9 @@ mod tests {
                     (m.entropy == at).then_some(digest)
                 })
             };
-            // The header fields and both boot-filled sections of each role.
-            assert_eq!(image.boot_filled.len(), 8);
+            // The header fields and both boot-filled sections of each role, and on T8140 the
+            // two tunable tables after each role's records.
+            assert!(matches!(image.boot_filled.len(), 8 | 12));
             let (t, d, e, h) = (
                 image.text_size,
                 image.data_size,
@@ -1038,6 +1093,52 @@ mod tests {
             assert!(admit(t + 0x4000, d, e, h).is_none());
             assert!(admit(t, d, &e[..1], h).is_none());
         }
+    }
+
+    #[test]
+    fn t8140_identifies_current_and_26b123_graphs() {
+        use crate::g17::fw::m5::initdata::RootProfile;
+        let crate::g17::fw::variant::Firmware::IdentifiedOrUnmeasured { builds, unmeasured } =
+            crate::hw::t8140::CONFIG.firmware
+        else {
+            panic!("T8140 must identify its loaded firmware");
+        };
+        // Only the 25G83 build may run unmeasured, with the configuration it always had.
+        assert_eq!(unmeasured.os_version, [26, 6, 2]);
+        assert!(unmeasured.config.is_none());
+        assert_eq!(
+            unmeasured.images[0].text_sha256,
+            builds[1].images[0].text_sha256
+        );
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].os_version, [27, 2, 0]);
+        assert_eq!(builds[1].os_version, [26, 6, 2]);
+        t6050_admits_only(builds);
+
+        let [b123, g83] = [&builds[0].images[0], &builds[1].images[0]];
+        assert_eq!((b123.text_size, b123.data_size), (0x9c000, 0x188000));
+        assert_eq!((g83.text_size, g83.data_size), (0x98000, 0x260000));
+        assert_ne!(b123.text_sha256, g83.text_sha256);
+        for image in [b123, g83] {
+            for &[gkts, _] in image.entropy {
+                // The record block, then the count byte and body of the two tunable tables
+                // after it (0x350 apart); the tables' 3-byte headers stay in the digest.
+                assert!(image.boot_filled.contains(&(gkts, 0x231)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 3, 0x34d)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 0x350 + 3, 0x34d)));
+            }
+        }
+
+        assert!(builds[1].config.is_none());
+        let config = builds[0].config.expect("26B123 needs its own graph");
+        assert_eq!(
+            config
+                .m5
+                .expect("26B123 needs a common-graph board")
+                .graph
+                .profile,
+            RootProfile::J700G17P26B123
+        );
     }
 
     #[test]
@@ -1066,5 +1167,39 @@ mod tests {
             crate::hw::t8142::CONFIG.m5.unwrap().graph.profile,
             RootProfile::J873G18G26A428
         );
+    }
+
+    const fn fake_build(name: &'static str, text_size: u64, data_size: u64) -> FirmwareBuild {
+        FirmwareBuild {
+            name,
+            text_size,
+            data_size,
+            entropy: &[],
+            boot_filled: &[],
+            text_sha256: [0; 32],
+        }
+    }
+
+    #[test]
+    fn fallback_requires_exact_text_and_data_sizes() {
+        static BUILDS: [FirmwareBuild; 3] = [
+            fake_build("older", 0x60000, 0x13c000),
+            fake_build("newer", 0x64000, 0xd8000),
+            fake_build("newer-point", 0x64000, 0xd8000),
+        ];
+        assert!(fallback(&[], 0x60000, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0x60000, 0).is_none());
+        // Exact TEXT + DATA size selects the latest matching entry.
+        assert_eq!(fallback(&BUILDS, 0x60000, 0x13c000).unwrap().name, "older");
+        assert_eq!(
+            fallback(&BUILDS, 0x64000, 0xd8000).unwrap().name,
+            "newer-point"
+        );
+        // Any TEXT or DATA size mismatch must be rejected.
+        assert!(fallback(&BUILDS, 0x68000, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0x60000, 0x140000).is_none());
+        assert!(fallback(&BUILDS, 0x64000, 0xe0000).is_none());
+        assert!(fallback(&BUILDS, 0x68000, 0xe0000).is_none());
     }
 }

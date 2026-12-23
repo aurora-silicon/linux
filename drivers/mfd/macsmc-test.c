@@ -2,6 +2,10 @@
 /* Included by macsmc.c; the command and SRAM transports are stubbed. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 struct macsmc_test_context {
 	struct apple_smc smc;
@@ -10,6 +14,9 @@ struct macsmc_test_context {
 	int result;
 	unsigned int calls;
 	bool require_sram_lock;
+	bool require_polled;
+	atomic_t polled_missing;
+	unsigned int last_polled_count;
 	/* What the sleep tests saw, in order: keys read, values written, notices. */
 	u32 seen[8];
 	unsigned int seen_count;
@@ -29,6 +36,9 @@ static int macsmc_test_command(struct apple_smc *smc, u64 cmd, u64 arg,
 	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
 
 	KUNIT_EXPECT_TRUE(kunit_get_current_test(), mutex_is_locked(&smc->mutex));
+	ctx->last_polled_count = smc->polled_count;
+	if (ctx->require_polled && !smc->polled_count)
+		atomic_inc(&ctx->polled_missing);
 	ctx->calls++;
 	if (cmd == SMC_MSG_WRITE_KEY) {
 		ctx->last_write_key = arg;
@@ -588,6 +598,132 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+static const struct apple_sleep_smc_policy macsmc_test_policy;
+
+/*
+ * With an SMC sleep policy (T6030): an RTC alarm wake whose record still names the USB-C plug
+ * of the wake before it stays a full wake; the SMC alone waking for the plug is still dark.
+ */
+static void macsmc_dark_wake_policy_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	/* The policy path checks its writes (waka, pmVC): they answer 0. */
+	ctx->result = 0;
+	ctx->smc.dark_wake_mask = BIT_ULL(42); /* USB-C_plug */
+	ctx->smc.sleep_policy = &macsmc_test_policy;
+
+	/* The PMU's RTC alarm woke the SoC; MBSW still names USB-C_plug: a full wake. */
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+
+	/* The SMC alone woke it for USB-C_plug: a dark wake. */
+	macsmc_test_smc_woke_alone = true;
+	pm_suspend_clear_flags();
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 1U);
+
+	macsmc_test_smc_woke_alone = false;
+	ctx->smc.sleep_policy = NULL;
+	ctx->smc.dark_wakes = 0;
+	pm_suspend_clear_flags();
+}
+
+/* The platform already collected MBSW. An RTC wake cannot reuse its dark vote. */
+static void macsmc_stale_rtc_record_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+	struct apple_smc *smc = &ctx->smc;
+	unsigned int calls;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
+
+	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
+				   macsmc_test_wake_smc_only);
+	smc->saved_enabled = true;
+	smc->sleep_policy = &macsmc_test_policy;
+	smc->dark_wake_mask = BIT_ULL(23);
+	smc->wake_record = BIT_ULL(23);
+	smc->saved_wake = true;
+	smc->woken_done = true;
+	smc->woken_mbsw = true;
+	smc->dark_wakes = 1;
+	smc->radio_dark_wakes = 1;
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_noirq(dev), 0);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_FALSE(test, smc->woken_done);
+	KUNIT_EXPECT_FALSE(test, smc->saved_wake);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, __SMC_KEY('p', 'm', 'V', 'C'));
+	calls = ctx->calls;
+
+	/* A second resume without a notice cannot borrow the previous scope. */
+	macsmc_test_smc_woke_alone = true;
+	KUNIT_EXPECT_EQ(test, apple_smc_resume_noirq(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->calls, calls);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, smc->dark_wakes, 0U);
+	KUNIT_EXPECT_EQ(test, smc->radio_dark_wakes, 0U);
+	macsmc_test_smc_woke_alone = false;
+	pm_suspend_clear_flags();
+}
+
+static void macsmc_dark_reentry_abort_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_SUSPEND))
+		kunit_skip(test, "CONFIG_SUSPEND disabled");
+
+	dev = macsmc_test_attach_dev(test, ctx);
+	smc->has_wktp = true;
+	for (unsigned int i = 0; i < 2; i++) {
+		pm_suspend_clear_flags();
+		pm_set_dark_wake();
+		smc->wake_silent = true;
+		smc->dark_wakes = 1;
+		apple_smc_complete(dev);
+		apple_smc_pm_notify(&smc->pm_nb, PM_POST_SUSPEND, NULL);
+		KUNIT_EXPECT_TRUE(test, smc->wktp_dark_pending);
+		KUNIT_EXPECT_EQ(test, ctx->calls, i * 3);
+
+		/* Re-entry warned the SMC, then another consumer vetoed it. */
+		pm_suspend_clear_flags();
+		smc->sleep_policy = &macsmc_test_policy;
+		smc->sleep_warned = true;
+		apple_smc_complete(dev);
+		apple_smc_pm_notify(&smc->pm_nb, PM_POST_SUSPEND, NULL);
+		KUNIT_EXPECT_EQ(test, ctx->calls, i * 3 + 3);
+		KUNIT_EXPECT_EQ(test, ctx->seen[i * 3], SMC_KEY(waka));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+		KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WAKE_TYPE_FULL);
+		KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
+		KUNIT_EXPECT_FALSE(test, smc->wktp_dark_pending);
+		KUNIT_EXPECT_FALSE(test, smc->wake_silent);
+		KUNIT_EXPECT_EQ(test, smc->dark_wakes, 0U);
+	}
+}
+
 static void macsmc_wktp_dark_wake_post_suspend_test(struct kunit *test)
 {
 	struct macsmc_test_context *ctx = test->priv;
@@ -840,9 +976,233 @@ static void macsmc_radio_wake_relay_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_smc_radio_wake_relay(&ctx->smc));
 }
 
+static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct device *dev = macsmc_test_attach_dev(test, ctx);
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+
+	/* 1. Refused in sleep commit (AP idle notice fails): restore in .complete(). */
+	ctx->smc.sleep_pmvc_set = true;
+	ctx->smc.sleep_pmvc = 0x101;
+	ctx->ap_power_result = -ETIME;
+	ctx->result = 0;
+	pm_suspend_clear_flags();
+
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_commit(&ctx->smc), -ETIME);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	/* 2. Refused after ap_notified: apple_smc_sleep_wake() restores pmVC once. */
+	ctx->ap_power_result = 0;
+	ctx->seen_count = 0;
+	pm_suspend_clear_flags();
+
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_commit(&ctx->smc), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->record = 0;
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	ctx->calls = 0;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* 3. Real firmware wake (even dark wake) clears the flag without writing pmVC. */
+	ctx->smc.sleep_pmvc_written = true;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	pm_suspend_clear_flags();
+	pm_set_resume_via_firmware();
+	pm_set_dark_wake();
+	apple_smc_sleep_wake(&ctx->smc, true);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_NE(test, ctx->last_write_key, SMC_KEY_PMVC);
+
+	ctx->calls = 0;
+	pm_suspend_clear_flags();
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* 4. Transport error on first restore keeps pending state for later cleanup hook. */
+	ctx->smc.sleep_pmvc_written = true;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->record = 0;
+	ctx->result = -ETIMEDOUT;
+	pm_suspend_clear_flags();
+
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = 0;
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+
+	ctx->calls = 0;
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
+
+	/* 5. Transport error in .complete() retries cleanly in PM_POST_SUSPEND. */
+	ctx->smc.sleep_pmvc_written = true;
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = -ETIMEDOUT;
+	pm_suspend_clear_flags();
+
+	apple_smc_complete(dev);
+	KUNIT_EXPECT_TRUE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+
+	ctx->calls = 0;
+	ctx->last_write_key = 0;
+	ctx->last_write_size = 0;
+	ctx->result = 0;
+	apple_smc_pm_post_suspend(&ctx->smc);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_pmvc_written);
+	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY_PMVC);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_size, sizeof(u32));
+	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
+}
+
+struct macsmc_noirq_worker_ctx {
+	struct kunit *test;
+	struct apple_smc *smc;
+	struct completion ready;
+	struct completion go;
+	struct completion done;
+	int err;
+};
+
+static int macsmc_noirq_worker_fn(void *data)
+{
+	struct macsmc_noirq_worker_ctx *w = data;
+	u8 val = 1;
+	int i;
+
+	current->kunit_test = w->test;
+	complete(&w->ready);
+	wait_for_completion(&w->go);
+	for (i = 0; i < 64; i++) {
+		int ret = apple_smc_write_noirq(w->smc, SMC_KEY(TEST), &val, sizeof(val));
+
+		if (ret < 0 && !w->err)
+			w->err = ret;
+	}
+	current->kunit_test = NULL;
+	complete(&w->done);
+	return 0;
+}
+
+static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct macsmc_noirq_worker_ctx workers[2];
+	struct task_struct *tasks[2];
+	u8 val = 1;
+	int i;
+
+	ctx->result = sizeof(val);
+	ctx->require_polled = true;
+	atomic_set(&ctx->polled_missing, 0);
+
+	/*
+	 * Simulate two overlapping noirq writers: caller B enables polled mode
+	 * before caller A finishes and disables it. Caller B's subsequent write
+	 * must still execute in polled mode.
+	 */
+	apple_smc_set_polled(&ctx->smc, true);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write_noirq(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 1U);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_smc_write(&ctx->smc, SMC_KEY(TEST), &val, sizeof(val)),
+			(int)sizeof(val));
+	KUNIT_EXPECT_EQ(test, ctx->last_polled_count, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+
+	apple_smc_set_polled(&ctx->smc, false);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+
+	/* Exercise concurrent apple_smc_write_noirq() callers across threads. */
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		workers[i].test = test;
+		workers[i].smc = &ctx->smc;
+		workers[i].err = 0;
+		init_completion(&workers[i].ready);
+		init_completion(&workers[i].go);
+		init_completion(&workers[i].done);
+		tasks[i] = kthread_create(macsmc_noirq_worker_fn, &workers[i],
+					  "macsmc-noirq-%d", i);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(tasks[i]));
+		get_task_struct(tasks[i]);
+		wake_up_process(tasks[i]);
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&workers[i].ready,
+							    msecs_to_jiffies(1000)),
+				0UL);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++)
+		complete(&workers[i].go);
+
+	for (i = 0; i < ARRAY_SIZE(workers); i++) {
+		KUNIT_EXPECT_NE(test,
+				wait_for_completion_timeout(&workers[i].done,
+							    msecs_to_jiffies(5000)),
+				0UL);
+		kthread_stop(tasks[i]);
+		put_task_struct(tasks[i]);
+		KUNIT_EXPECT_EQ(test, workers[i].err, 0);
+	}
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->polled_missing), 0);
+	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
+	KUNIT_CASE(macsmc_write_noirq_polled_refcount_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
 	KUNIT_CASE(macsmc_short_value_test),
@@ -854,6 +1214,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_sleep_order_test),
 	KUNIT_CASE(macsmc_sleep_warn_late_test),
 	KUNIT_CASE(macsmc_sleep_refused_test),
+	KUNIT_CASE(macsmc_sleep_pmvc_refused_test),
 	KUNIT_CASE(macsmc_notice_test),
 	KUNIT_CASE(macsmc_lid_wake_test),
 	KUNIT_CASE(macsmc_wake_reason_test),
@@ -865,6 +1226,9 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
 	KUNIT_CASE(macsmc_dark_wake_no_policy_test),
+	KUNIT_CASE(macsmc_dark_wake_policy_test),
+	KUNIT_CASE(macsmc_stale_rtc_record_test),
+	KUNIT_CASE(macsmc_dark_reentry_abort_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),

@@ -6,6 +6,7 @@ from common import kernel_root, output_dir, rustc, frozen_bindings
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -15,6 +16,7 @@ OUT = output_dir()
 source = SOURCE.read_text()
 fence_source = (SOURCE.parent / 'fence.rs').read_text()
 command_source = (SOURCE.parent / 'command.rs').read_text()
+logic = (SOURCE.parent / 'recovery/logic.rs').read_text()
 queue_source = (SOURCE.parent / 'queue.rs').read_text()
 order_source = command_source[command_source.index('/// Exact queue-local command ordinal'):command_source.index('/// A validated render command.')]
 
@@ -33,7 +35,7 @@ def function(text, name):
     return function_from(text, 'fn ' + name + '(')
 
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
-methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
+methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
 sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
@@ -50,6 +52,8 @@ const EIO:Error=Error(-5); const ENODEV:Error=Error(-19); const ECANCELED:Error=
 const ETIMEDOUT:Error=Error(-110);const ENOMEM:Error=Error(-12);const EAGAIN:Error=Error(-11); const EINVAL:Error=Error(-22);
 const EOVERFLOW:Error=Error(-75); const NONE:u16=u16::MAX; const RENDER:usize=0; const COMPUTE:usize=1;
 ORDER_SOURCE
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+RETIREMENT_SOURCE
 pub mod task { pub const MAX_SCHEDULE_TIMEOUT:i64=i64::MAX; }
 struct InputState { status:AtomicI32,waits:AtomicUsize,interrupted:AtomicI64,gate:Mutex<()>,changed:Condvar }
 #[derive(Clone)]struct InputFence(Arc<InputState>);
@@ -109,7 +113,7 @@ impl FenceOrigin {
     fn mark_failed(&self) { self.failed.store(true,Ordering::Release); }
     fn is_failed(&self)->bool { self.failed.load(Ordering::Acquire) }
 }
-struct Job { id:u64,vm:Vm,_guard:Guard,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,full_retired:AtomicU64,terminal_retired:AtomicBool }
+struct Job { id:u64,vm:Vm,_guard:Guard,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,passed:AtomicU64,had_abort:AtomicBool,terminal_retired:AtomicBool }
 struct Shared { crashed:AtomicBool,sleeping:AtomicBool,recovering:AtomicBool,contended:AtomicBool,submitted:Mutex<Vec<u64>>,submit_result:Result }
 impl Shared {
     fn new()->Arc<Self> {
@@ -194,7 +198,7 @@ fn job_with_orders(id:u64,status:Arc<Status>,inputs:Vec<InputFence>,orders:Vec<O
     Arc::new(Job{id,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
         progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},started:AtomicBool::new(false),accepted:AtomicBool::new(true),
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![();orders.len()],inputs,origin,fw_waits:vec![],orders,queue,
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false)})
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false)})
 }
 #[test]
 fn a_failed_vm_is_rejected_without_an_input_error() {
@@ -407,9 +411,9 @@ fn terminal_full_error_keeps_sticky_status_without_mapping_quarantine() {
     queued.progress.sent.store(2,Ordering::Release);
     queued.progress.next.store(1,Ordering::Release);
     queued.progress.pending.store(true,Ordering::Release);
-    queued.note_full_retirement(0,1).unwrap();
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
-    queued.note_full_retirement(1,1).unwrap();
+    queued.note_retirement(1,1,Retirement::Full).unwrap();
     queued.progress.next.store(2,Ordering::Release);
     assert_eq!(queued.mark_terminal_retired(),Err(EIO),"future publication must first be removed");
     queued.progress.pending.store(false,Ordering::Release);
@@ -421,14 +425,34 @@ fn terminal_full_error_keeps_sticky_status_without_mapping_quarantine() {
     assert_eq!(queued.fence.signals.lock().unwrap()[0],(Err(EIO),-5));
 }
 #[test]
-fn aborted_earlier_owner_cannot_gain_terminal_full_proof() {
+fn missing_receipt_cannot_gain_terminal_full_proof() {
     let queued=job(1,Arc::new(Status::new()));
     queued.progress.sent.store(2,Ordering::Release);
     queued.progress.next.store(2,Ordering::Release);
-    queued.note_full_retirement(0,1).unwrap();
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
     queued.latch_failure(EIO);
     assert!(queued._guard.0.load(Ordering::Acquire));
+}
+#[test]
+fn passed_abort_and_full_receipt_in_either_order_keep_quarantine_without_fail_stop() {
+    for order in [[0, 1], [1, 0]] {
+        let job = job(1, Arc::new(Status::new()));
+        job.progress.sent.store(2, Ordering::Release);
+        assert_eq!(job.note_retirement(0, 1, Retirement::Pending), Err(EINVAL));
+        for index in order {
+            let receipt = [Retirement::Aborted, Retirement::Full][index];
+            job.note_retirement(index as u32, 1, receipt).unwrap();
+            job.progress.next.fetch_add(1, Ordering::Release);
+        }
+        assert_eq!(job.note_retirement(0, 1, Retirement::Full), Err(EIO));
+        job.mark_terminal_retired().unwrap();
+        assert!(!job.terminal_retired.load(Ordering::Acquire));
+        job.latch_failure(EIO);
+        job.complete(Err(EIO));
+        assert!(job._guard.0.load(Ordering::Acquire));
+        assert_eq!(job.fence.signals.lock().unwrap()[0], (Err(EIO), -5));
+    }
 }
 #[test]
 fn never_published_refusal_needs_no_mapping_quarantine() {
@@ -453,17 +477,17 @@ fn never_published_capacity_failure_closes_only_its_queue() {
 #[test]
 fn full_receipts_are_unique_bounded_and_allow_cross_engine_order() {
     let queued=job(1,Arc::new(Status::new()));
-    assert_eq!(queued.note_full_retirement(0,1),Err(EINVAL));
+    assert_eq!(queued.note_retirement(0,1,Retirement::Full),Err(EINVAL));
     queued.progress.sent.store(2,Ordering::Release);
-    assert_eq!(queued.note_full_retirement(0,0),Err(EINVAL));
+    assert_eq!(queued.note_retirement(0,0,Retirement::Full),Err(EINVAL));
     // Command 1 may retire before command 0 when compute and render run concurrently.
-    queued.note_full_retirement(1,1).unwrap();
-    assert_eq!(queued.note_full_retirement(1,1),Err(EIO));
+    queued.note_retirement(1,1,Retirement::Full).unwrap();
+    assert_eq!(queued.note_retirement(1,1,Retirement::Full),Err(EIO));
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
-    queued.note_full_retirement(0,1).unwrap();
-    assert_eq!(queued.note_full_retirement(0,1),Err(EIO));
-    assert_eq!(queued.note_full_retirement(1,2),Err(EINVAL));
-    assert_eq!(queued.note_full_retirement(u32::MAX,1),Err(EOVERFLOW));
+    queued.note_retirement(0,1,Retirement::Full).unwrap();
+    assert_eq!(queued.note_retirement(0,1,Retirement::Full),Err(EIO));
+    assert_eq!(queued.note_retirement(1,2,Retirement::Full),Err(EINVAL));
+    assert_eq!(queued.note_retirement(u32::MAX,1,Retirement::Full),Err(EOVERFLOW));
     queued.progress.next.store(2,Ordering::Release);
     queued.mark_terminal_retired().unwrap();
 }
@@ -590,6 +614,50 @@ fn compute_ooo_retirement_tracks_gaps_and_rejects_unpublished_or_duplicate() {
     assert_eq!(queue.compute_ooo.load(Ordering::Acquire),0);
 }
 #[test]
+fn compute_ooo_span_caps_publication_before_64bit_overflow_and_resumes_on_head_retire() {
+    assert_eq!(Order::COMPUTE_OOO_MAX_SPAN, 65);
+    for base in [0u64, 10_000u64] {
+        let queue=Arc::new(QueueState{
+            completed:[AtomicU64::new(0),AtomicU64::new(base)],
+            published:[AtomicU64::new(0),AtomicU64::new(base)],
+            cancelled_at:[const{AtomicU64::new(0)};2],
+            compute_ooo:AtomicU64::new(0),
+        });
+        // 66 barrier-free compute commands: seq base+1 ..= base+66.
+        let orders:Vec<Order>=(0..66u16).map(|i| {
+            Order::new([0,base],[0,i],[NONE;2],[0;2],COMPUTE).unwrap()
+        }).collect();
+        let qjob=job_with_orders(1,Arc::new(Status::new()),vec![],orders,queue.clone());
+        // Pipe A publishes seq base+1 and keeps it in flight.
+        assert_eq!(qjob.check_command_dependencies(0),Ok(()));
+        queue.published[COMPUTE].store(base+1,Ordering::Release);
+        // Pipe B publishes and retires base+2 ..= base+65 out of order (filling all 64 OOO bits).
+        for i in 1..65u32 {
+            assert_eq!(qjob.check_command_dependencies(i),Ok(()));
+            queue.published[COMPUTE].store(base+u64::from(i)+1,Ordering::Release);
+            qjob.command_retired(i).unwrap();
+        }
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base);
+        assert_eq!(queue.compute_ooo.load(Ordering::Acquire),u64::MAX);
+        // Seq base+66 must wait (EAGAIN) rather than publishing and hitting shift >= 64 on retire.
+        assert!(!qjob.orders[65].ready([0,base],[0,base+65]));
+        assert_eq!(qjob.check_command_dependencies(65),Err(EAGAIN));
+        // Render commands on the same queue are unaffected by the compute OOO span cap.
+        let render_order=Order::new([base,0],[65,0],[NONE;2],[0;2],RENDER).unwrap();
+        assert!(render_order.ready([base,base],[base+65,base+65]));
+        // Once pipe A retires base+1, completed jumps across all 64 OOO bits to base+65.
+        qjob.command_retired(0).unwrap();
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base+65);
+        assert_eq!(queue.compute_ooo.load(Ordering::Acquire),0);
+        // Seq base+66 is immediately ready and retires cleanly.
+        assert!(qjob.orders[65].ready([0,base+65],[0,base+65]));
+        assert_eq!(qjob.check_command_dependencies(65),Ok(()));
+        queue.published[COMPUTE].store(base+66,Ordering::Release);
+        qjob.command_retired(65).unwrap();
+        assert_eq!(queue.completed[COMPUTE].load(Ordering::Acquire),base+66);
+    }
+}
+#[test]
 fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
     let q1=Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
     let q2=Arc::new(QueueState{completed:[const{AtomicU64::new(0)};2],published:[const{AtomicU64::new(0)};2],cancelled_at:[const{AtomicU64::new(0)};2],compute_ooo:AtomicU64::new(0)});
@@ -604,7 +672,7 @@ fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
         origin:FenceOrigin::new(q2.clone(),[None,Some(1)]),
         fw_waits:vec![prod.origin.clone()],orders:c_orders,queue:q2.clone(),
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
     });
     assert!(cons.waits_on_queue(&q1));
     assert!(!cons.waits_on_queue(&q2));
@@ -633,7 +701,7 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
         origin:FenceOrigin::new(q2.clone(),[None,Some(1)]),
         fw_waits:vec![prod.origin.clone()],orders:c_orders,queue:q2,
-        full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false),
+        passed:AtomicU64::new(0),had_abort:AtomicBool::new(false),terminal_retired:AtomicBool::new(false),
     });
     assert_eq!(cons.check_command_dependencies(0),Ok(()));
     q1.cancel(&p_orders,0);
@@ -742,7 +810,8 @@ mod scheduler_new_check {
         let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed, CpuId::current(), Cpumask::cluster_of(CpuId::current()).weight());
     }
 }
-'''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method).replace('SCHED_NEW_METHOD', sched_new_method.replace('Arc::new(', 'Arc::new_gfp(').replace('core::sync::atomic::AtomicUsize', 'AtomicUsize'))
+'''.replace('RETIREMENT_SOURCE', function_from(logic, 'pub(crate) enum Retirement {') + '\n' +
+            function_from(logic, 'impl Retirement {')).replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method).replace('SCHED_NEW_METHOD', sched_new_method.replace('Arc::new(', 'Arc::new_gfp(').replace('core::sync::atomic::AtomicUsize', 'AtomicUsize'))
 
 with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     directory=pathlib.Path(directory); test=directory/'test.rs'; test.write_text(harness)
@@ -753,6 +822,6 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     (OUT/'job-failure-host.log').write_text(result.stdout+result.stderr)
     (OUT/'job-failure-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        'result':'pass','test_groups':26,
+        'result':'pass','test_groups':int(re.search(r'test result: ok\. (\d+) passed', result.stdout)[1]),
         'limitations':'Production Job methods with host VM/fence mocks; actual DRM scheduler and firmware publication gates require kernel and execution integration validation.'
     },indent=2)+'\n')

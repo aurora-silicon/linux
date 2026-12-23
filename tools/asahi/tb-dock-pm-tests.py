@@ -54,7 +54,7 @@ struct tb_port { struct tb_switch *sw; struct tb_port *remote; struct tb_switch 
 struct tb_switch { bool is_unplugged; struct tb_port *ports; };
 struct tb_nhi { unsigned quirks, host_dp_policy; };
 struct tb { int lock; struct tb_switch *root_switch; struct tb_nhi *nhi; };
-struct tb_cm { bool hotplug_active, resume_cleanup_pending, dp_tunnel_pending;
+struct tb_cm { bool hotplug_active, resume_cleanup_pending, dp_tunnel_pending, cio_wake_aborted;
  struct list_head tunnel_list; };
 struct tb_tunnel { int unused; };
 struct device { void *data; };
@@ -131,6 +131,7 @@ static void tb_scan_switch(struct tb_switch *s)
 static void tb_restore_dp_resources(struct tb_switch *s) { assert(tb.lock && client_awake); }
 static void tb_tunnel_dp(struct tb *t) { assert(tb.lock && client_awake); }
 static void tb_dp_relink_replay(struct tb *t) { assert(tb.lock && client_awake); }
+static void tb_cio_abort_cleanup(struct tb *t) { assert(tb.lock && cm.cio_wake_aborted); }
 '''
 
 FOOTER = r'''

@@ -27,6 +27,7 @@
 #include "packet.h"
 #include "awdl.h"
 #include "scan.h"
+#include "s2idle.h"
 #include "association.h"
 #include "regulatory.h"
 #include "rate.h"
@@ -139,7 +140,7 @@ struct mt7932 {
 	bool interface_registered, interface_up;
 	u32 reg_generation, reg_attempted;
 	struct mt7932_reg_snapshot reg_desired;
-	/* A relaxation kept from the firmware while associated; applied by the
+	/* A relaxation kept from the firmware while joining or associated; applied by the
 	 * next pass once the connection has ended. Under response_lock.
 	 */
 	struct mt7932_reg_snapshot reg_deferred;
@@ -151,6 +152,12 @@ struct mt7932 {
 	struct net_device *netdev;
 	struct wireless_dev wdev;
 	struct cfg80211_scan_request *scan_request;
+	/* A scan or a connect accepted during a regulatory pass, started by
+	 * mt_rf_settled() at its end. A held connect is also "connecting".
+	 * Under response_lock.
+	 */
+	struct cfg80211_scan_request *scan_held;
+	bool connect_held;
 	struct work_struct scan_finish_work;
 	struct work_struct cal_work;
 	struct delayed_work scan_timeout_work;
@@ -169,6 +176,14 @@ struct mt7932 {
 	bool power_applied_valid, power_tim;
 	/* WoWLAN detectors cfg80211 asked for at this sleep; 0 leaves the network. */
 	u8 wow_detect;
+	/* response_lock; filtering also serialized with TX by data_lock.
+	 * Only the PCI PM callbacks change irq_held.
+	 */
+	struct mt7932_s2idle idle;
+	bool idle_disconnect, idle_rf_loss, idle_recover;
+#if IS_ENABLED(CONFIG_MT7932_KUNIT_TEST)
+	void (*idle_test_wake)(struct mt7932 *m);
+#endif
 	/* The firmware was given WoW at the sleep; command_mutex. */
 	bool wow_armed;
 	/* A wake reason is awaited, and the one received; response_lock. */
@@ -183,6 +198,7 @@ struct mt7932 {
 	 * heard; set when an attempt starts listening, under command_mutex.
 	 */
 	u64 connect_heard_since;
+	u16 join_length;
 	u8 connect_bssid_req[ETH_ALEN], connect_bssid_hint[ETH_ALEN];
 	bool discovering, discovery_finished, connect_cancelled;
 	u8 connect_ssid[32], connect_pmk[32], connect_bssid[6];
@@ -318,6 +334,8 @@ static inline unsigned int mt7932_beacon_loss_ms(u16 beacon_tu)
 }
 
 bool mt_rf_allowed(struct mt7932 *m);
+bool mt_rf_settling(struct mt7932 *m);
+void mt_rf_settled(struct mt7932 *m);
 void mt_retry_missing_policy(struct mt7932 *m);
 int mt_6g_connect_policy(struct mt7932 *m, const struct mt7932_6g_ap *ap);
 void mt_reg_apply_deferred_locked(struct mt7932 *m);
@@ -326,6 +344,9 @@ int mt_net_open(struct net_device *netdev);
 int mt_request_input(struct mt7932 *m, const struct firmware **fw, const char *name);
 /* response_lock held; closes RF admission and reports terminal host state. */
 void mt_rf_fail_locked(struct mt7932 *m, int error);
+void mt_request_recovery_locked(struct mt7932 *m, const char *why);
+void mt_idle_reopen(struct mt7932 *m);
+void mt_queue_disconnect_locked(struct mt7932 *m);
 void mt_request_recovery(struct mt7932 *m, const char *why);
 void mt_recover_work(struct work_struct *work);
 int mt_note_restart(void);
@@ -338,6 +359,10 @@ void mt_rmw(struct mt7932 *m, u32 reg, u32 mask, u32 value);
 int mt_poll(struct mt7932 *m, u32 reg, u32 mask, u32 expected, u32 timeout);
 void *mt_alloc(struct mt7932 *m, size_t size, dma_addr_t *dma);
 void mt_tx_clean(struct mt7932_ring *q);
+/* Far longer than the firmware needs to read a command, unless it has stopped. */
+#define MT7932_TX_WAIT_MS 2000
+int mt_tx_wait(struct mt7932 *m, struct mt7932_ring *q, unsigned int queued,
+	       unsigned int timeout_ms);
 int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, bool wait,
 		      const void *payload, size_t length);
 int mt_request(struct mt7932 *m, u8 cid, bool runtime, bool set, bool wait,
@@ -364,6 +389,8 @@ void mt_scan_complete(struct cfg80211_scan_request *request,
 void mt_scan_finish_work(struct work_struct *work);
 void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev);
+void mt_abort_active_scan(struct mt7932 *m);
+void mt_scan_start_held_locked(struct mt7932 *m, bool abort);
 int mt_scan_quiesce(struct mt7932 *m);
 void mt_scan_settle_retired(struct mt7932 *m);
 int mt_connect_discover(struct mt7932 *m);
@@ -380,6 +407,7 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 void mt_disconnect_work(struct work_struct *work);
 void mt_report_disconnected(struct mt7932 *m, u16 reason, bool local, gfp_t gfp);
 int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason);
+void mt_disconnect_for_pass(struct mt7932 *m);
 int mt_deauth(struct wiphy *wiphy, struct net_device *netdev,
 		     struct cfg80211_deauth_request *request);
 int mt_change_interface(struct wiphy *wiphy, struct net_device *netdev,

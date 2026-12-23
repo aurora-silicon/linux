@@ -19,9 +19,11 @@
 #include <linux/pm_runtime.h>
 #include <linux/soc/apple/ane.h>
 #include <linux/soc/apple/clpc.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -30,9 +32,11 @@
 #include <linux/workqueue.h>
 
 #include "ane_fw_cold.h"
+#include "ane_fw_pages.h"
 #include "ane_fw_sleep.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
 #include "ane_h16_boot.h"
 #include "ane_h16_preload.h"
 #include "ane_t6021_lifetime.h"
@@ -129,7 +133,7 @@ struct ane_h16_device {
 	bool rtk_failed;
 	u64 shared_next;
 	/* Program sections and surfaces: [program_start, program_end). */
-	struct drm_mm program_window;
+	struct ane_fw_window program_window;
 	u64 program_start;
 	u64 program_end;
 	struct dentry *debugfs;
@@ -164,8 +168,9 @@ struct ane_h16_device {
 	 */
 	void *pristine_data;
 	struct ane_fw_surface heap_tail;
-	/* Our runtime references on the five domains and the DARTs are held. */
+	/* Our runtime references on subdomains (engine_on) and sys+DARTs (sys_on) are held. */
 	bool engine_on;
+	bool sys_on;
 	u64 resume_first_ns;
 	unsigned int resume_replayed;
 	unsigned int resume_restarts;
@@ -241,11 +246,27 @@ static void ane_h16_delay(void *ctx, unsigned int us)
 		usleep_range(us, us + 50);
 }
 
+static bool ane_h16_log_is_failure(const char *item)
+{
+	return strstr(item, "failed") || strstr(item, "FAILED") ||
+	       strstr(item, "refused") || strstr(item, "refusal") ||
+	       strstr(item, "quarantine") || strstr(item, "timeout") ||
+	       strstr(item, "no register table") ||
+	       strstr(item, "no process pool") ||
+	       strstr(item, "differs") ||
+	       strstr(item, "lost across sleep") ||
+	       strstr(item, "EXECUTE ") ||
+	       strstr(item, "fwlog");
+}
+
 static void ane_h16_log(void *ctx, const char *item, u64 a, u64 b)
 {
 	struct ane_h16_device *h = ctx;
 
-	dev_info(h->dev, "H16 %s %llx %llx\n", item, a, b);
+	if (ane_h16_log_is_failure(item))
+		dev_info(h->dev, "H16 %s %llx %llx\n", item, a, b);
+	else
+		dev_dbg(h->dev, "H16 %s %llx %llx\n", item, a, b);
 }
 
 /* Engines that cycle cold across sleep park through runtime PM between requests. */
@@ -411,34 +432,69 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
 	return status & BIT(2) ? 0 : -ETIMEDOUT;
 }
 
+#define ANE_H16_DART_IDLE_TIMEOUT_US 10000
+
 /*
  * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
- * power off base, td, mpm and cpu while the DARTs and sys stay powered so any
- * in-flight DMA still has live translations, then suspend the DARTs and drop
- * sys last.
+ * power off base, td, mpm and cpu and confirm each settled off while the DARTs
+ * and sys stay powered so any in-flight DMA still has live translations, wait
+ * for every DART port to drain, then suspend the DARTs and drop sys last.
+ * Returns -EBUSY (leaving DARTs and sys powered) if a subdomain or DART fails
+ * to settle, rather than cutting sys under live DMA.
  */
-static void ane_h16_power_down(struct ane_h16_device *h)
+static int ane_h16_power_down(struct ane_h16_device *h)
 {
+	bool cold_platform = !h->boot.soc->sleep_warm && h->boot.build;
+	bool keep_darts = false;
 	unsigned int i;
+	int ret;
 
 	ane_h16_busy(h, false);
 	ane_h16_irq_wait_set(h, false);
-	if (h->engine_on && !h->boot.soc->sleep_warm && h->boot.build) {
-		h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
-				     h->boot.build->cpu_control, 0);
-		(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
-					  h->boot.build->cpu_control);
-		h->boot.transport_ops->write_barrier(h->boot.ctx);
-		usleep_range(50, 100);
+	if (h->engine_on) {
+		if (cold_platform) {
+			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
+					     h->boot.build->cpu_control, 0);
+			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+						  h->boot.build->cpu_control);
+			h->boot.transport_ops->write_barrier(h->boot.ctx);
+			usleep_range(50, 100);
+		}
+		for (i = h->powered; i-- > 1; )
+			pm_runtime_put_sync(h->power[i]);
+		WRITE_ONCE(h->engine_on, false);
 	}
-	for (i = h->powered; i-- > 1; )
-		pm_runtime_put_sync(h->power[i]);
-	for (i = ARRAY_SIZE(h->dart); i-- > 0; )
-		pm_runtime_put_sync(h->dart[i]);
-	if (h->powered)
-		pm_runtime_put_sync(h->power[0]);
-	WRITE_ONCE(h->engine_on, false);
-	dev_info(h->dev, "H16 ANE: powered down\n");
+	if (cold_platform && h->sys_on) {
+		for (i = h->powered; i-- > 1; ) {
+			ret = apple_pmgr_ps_verify_state(h->power[i], false);
+			if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
+				dev_err(h->dev,
+					"H16 ANE: domain %u did not settle off (%d); holding DARTs and sys powered\n",
+					i, ret);
+				keep_darts = true;
+			}
+		}
+		for (i = 0; i < ARRAY_SIZE(h->dart); i++) {
+			ret = apple_dart_wait_drained(h->dart[i], ANE_H16_DART_IDLE_TIMEOUT_US);
+			if (ret && ret != -EOPNOTSUPP && ret != -ENODEV) {
+				dev_err(h->dev,
+					"H16 ANE: %s not idle before power-down (%d); holding DARTs and sys powered\n",
+					dev_name(h->dart[i]), ret);
+				keep_darts = true;
+			}
+		}
+	}
+	if (keep_darts)
+		return -EBUSY;
+	if (h->sys_on) {
+		for (i = ARRAY_SIZE(h->dart); i-- > 0; )
+			pm_runtime_put_sync(h->dart[i]);
+		if (h->powered)
+			pm_runtime_put_sync(h->power[0]);
+		h->sys_on = false;
+	}
+	dev_dbg(h->dev, "H16 ANE: powered down\n");
+	return 0;
 }
 
 /*
@@ -448,39 +504,50 @@ static void ane_h16_power_down(struct ane_h16_device *h)
 static int ane_h16_power_up(struct ane_h16_device *h)
 {
 	unsigned int i = 0, j = 0;
+	bool got_sys = false;
 	int ret;
 
 	if (!h->powered)
 		return -ENODEV;
-	ret = pm_runtime_resume_and_get(h->power[0]);
-	if (ret < 0)
-		return ret;
-	ret = apple_pmgr_ps_verify_state(h->power[0], true);
-	if (ret && ret != -EOPNOTSUPP) {
-		dev_err(h->dev, "H16 ANE: sys domain did not settle on (%d)\n", ret);
-		goto power0;
-	}
-	for (j = 0; j < ARRAY_SIZE(h->dart); j++) {
-		ret = pm_runtime_resume_and_get(h->dart[j]);
+	if (!h->sys_on) {
+		ret = pm_runtime_resume_and_get(h->power[0]);
 		if (ret < 0)
-			goto dart;
-	}
-	for (i = 1; i < h->powered; i++) {
-		ret = pm_runtime_resume_and_get(h->power[i]);
-		if (ret < 0)
-			goto power;
-		ret = apple_pmgr_ps_verify_state(h->power[i], true);
+			return ret;
+		ret = apple_pmgr_ps_verify_state(h->power[0], true);
 		if (ret && ret != -EOPNOTSUPP) {
-			dev_err(h->dev, "H16 ANE: domain %u did not settle on (%d)\n", i, ret);
-			i++;
-			goto power;
+			dev_err(h->dev, "H16 ANE: sys domain did not settle on (%d)\n", ret);
+			goto power0;
 		}
+		for (j = 0; j < ARRAY_SIZE(h->dart); j++) {
+			ret = pm_runtime_resume_and_get(h->dart[j]);
+			if (ret < 0)
+				goto dart;
+		}
+		h->sys_on = true;
+		got_sys = true;
 	}
-	WRITE_ONCE(h->engine_on, true);
+	if (!h->engine_on) {
+		for (i = 1; i < h->powered; i++) {
+			ret = pm_runtime_resume_and_get(h->power[i]);
+			if (ret < 0)
+				goto power;
+			ret = apple_pmgr_ps_verify_state(h->power[i], true);
+			if (ret && ret != -EOPNOTSUPP) {
+				dev_err(h->dev, "H16 ANE: domain %u did not settle on (%d)\n",
+					i, ret);
+				i++;
+				goto power;
+			}
+		}
+		WRITE_ONCE(h->engine_on, true);
+	}
 	return 0;
 power:
 	while (i-- > 1)
 		pm_runtime_put_sync(h->power[i]);
+	if (!got_sys)
+		return ret;
+	h->sys_on = false;
 dart:
 	while (j--)
 		pm_runtime_put_sync(h->dart[j]);
@@ -660,8 +727,8 @@ static void ane_h16_genpd_record(struct ane_h16_device *h)
  * on across a runtime power cycle of the other four. A firmware startup stall
  * on the J616s survives that, and is cleared once sys is off too, as it is in
  * system sleep. When sys powers off in runtime suspend or system sleep, the
- * ANE DARTs suspend first and save/restore TTBR and TCR across the cycle; an
- * isolated sys cycle leaves their SID0 state intact across the reset.
+ * ANE DARTs suspend first and save/restore TTBR and TCR across the cycle.
+ * A direct cycle needs the caller to do this for the DARTs still active.
  */
 static int ane_h16_sys_cycle(struct ane_h16_device *h)
 {
@@ -685,17 +752,43 @@ static int ane_h16_sys_cycle(struct ane_h16_device *h)
 }
 
 /*
- * After the engine is powered up again: on a SoC whose ANE DARTs lose SID0's
- * translation registers with the engine (dart_reattach), attaching the
- * retained domain again rewrites them from its page tables and synchronizes
- * the TLBs, as the H17 cold path does. The DART devices' own runtime resume
- * runs before the ANE domains are up, so it cannot restore them there.
+ * A direct system-domain cycle does not run the DARTs' PM callbacks.
+ * Reattaching SID0 alone misses other stream state. Snapshot while the
+ * engine holds the DARTs active and restore through the DART driver after
+ * power-up, before the firmware can issue DMA again.
  */
-static int ane_h16_dart_reattach(struct ane_h16_device *h)
+static int ane_h16_save_darts(struct ane_h16_device *h)
 {
 	int ret;
 
-	if (!h->boot.soc->dart_reattach || !h->attached)
+	if (!h->engine_on || !h->attached)
+		return -ENODEV;
+	for (unsigned int i = 0; i < ARRAY_SIZE(h->dart); i++) {
+		ret = apple_dart_state_save(h->dart[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int ane_h16_restore_darts(struct ane_h16_device *h, bool sys_cycled)
+{
+	int ret, error = 0;
+
+	if (!h->attached)
+		return -ENODEV;
+	if (sys_cycled) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(h->dart); i++) {
+			ret = apple_dart_state_restore(h->dart[i]);
+			if (ret && !error)
+				error = ret;
+		}
+		if (error)
+			return error;
+	}
+
+	/* Some platforms lose SID0 even across an engine-only cycle. */
+	if (!h->boot.soc->dart_reattach)
 		return 0;
 	iommu_detach_device(h->domain, h->dev);
 	ret = iommu_attach_device(h->domain, h->dev);
@@ -711,15 +804,24 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 	struct ane_h16_boot *b = &h->boot;
 	size_t size = b->soc->preload_size[1];
 	unsigned int offs[ARRAY_SIZE(h->genpd)], i;
+	bool sys_cycled = false;
+	int ret, cycle_error = 0;
 	void *live;
-	int ret;
 
 	if (!h->pristine_data)
 		return -ENODATA;
+	if (verify) {
+		ret = ane_h16_save_darts(h);
+		if (ret)
+			return ret;
+	}
 	for (i = 0; i < h->powered; i++)
 		offs[i] = h->genpd[i].offs;
-	if (h->engine_on)
-		ane_h16_power_down(h);
+	if (h->engine_on || h->sys_on) {
+		ret = ane_h16_power_down(h);
+		if (ret)
+			return ret;
+	}
 	/* With sys_parent, power-domains[0] is a child of ANE_SYS too. */
 	for (i = h->boot.soc->sys_parent ? 0 : 1; verify && i < h->powered; i++) {
 		if (!h->genpd[i].added || h->genpd[i].offs == offs[i]) {
@@ -730,17 +832,15 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 		}
 	}
 	if (verify && (!h->genpd[0].added || h->genpd[0].offs == offs[0])) {
-		ret = ane_h16_sys_cycle(h);
-		if (ret) {
-			ret = ane_h16_power_up(h) ?: ret;
-			return ret;
-		}
+		cycle_error = ane_h16_sys_cycle(h);
+		sys_cycled = true;
 	}
 	ret = ane_h16_power_up(h);
 	if (!ret)
-		ret = ane_h16_dart_reattach(h);
-	if (!ret)
-		ret = ane_h16_dapf(b, true);
+		ret = ane_h16_restore_darts(h, sys_cycled);
+	if (ret || cycle_error)
+		return ret ?: cycle_error;
+	ret = ane_h16_dapf(b, true);
 	if (!ret)
 		ret = ane_h16_rvbar_ready(h);
 	if (ret)
@@ -951,11 +1051,21 @@ int ane_h16_backend_runtime_suspend(struct device *dev)
 			return -EBUSY;
 		}
 	}
-	ane_h16_power_down(h);
+	if (ane_h16_power_down(h)) {
+		if (h->rpm_enabled && !h->rpm_held) {
+			pm_runtime_get_noresume(dev);
+			h->rpm_held = true;
+		}
+		ane_h16_quarantine(h, -EBUSY);
+		h->boot.quarantined = true;
+		WRITE_ONCE(h->session.quarantined, true);
+		ane_h16_session_sleep(&h->session, false);
+		return -EBUSY;
+	}
 	WRITE_ONCE(h->parked, true);
 	WRITE_ONCE(h->session.parked, true);
 	wake_up_all(&h->session.wake);
-	dev_info(dev, "H16 ANE: idle: parked until the next request\n");
+	dev_dbg(dev, "H16 ANE: idle: parked until the next request\n");
 	return 0;
 }
 
@@ -1040,11 +1150,13 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 	 * off and quarantined until reboot, every mapping held.
 	 */
 	if (!h->program_ready && h->boot.ran && h->boot.quarantined && ane_t6021_hung_stop) {
-		if (h->engine_on) {
+		if (h->engine_on || h->sys_on) {
 			unsigned int held = ane_h16_hold_darts(h);
 
-			ane_h16_power_down(h);
+			ret = ane_h16_power_down(h);
 			ane_h16_release_darts(h, held);
+			if (ret)
+				return ret;
 			dev_info(h->dev, "H16 ANE: engine that failed its bring-up powered off for system sleep\n");
 		}
 		return 0;
@@ -1070,10 +1182,14 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 		 * off under it, DARTs held until its domains are off, and boot
 		 * it cold on resume if every domain went off.
 		 */
-		if (h->engine_on) {
+		if (h->engine_on || h->sys_on) {
 			held = ane_h16_hold_darts(h);
-			ane_h16_power_down(h);
+			ret = ane_h16_power_down(h);
 			ane_h16_release_darts(h, held);
+			if (ret) {
+				ane_h16_session_sleep(&h->session, false);
+				return ret;
+			}
 		}
 		if (h->rpm_enabled && h->rpm_held) {
 			h->rpm_held = false;
@@ -1092,7 +1208,18 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 				return -EBUSY;
 			}
 		}
-		ane_h16_power_down(h);
+		ret = ane_h16_power_down(h);
+		if (ret) {
+			if (h->rpm_enabled && !h->rpm_held) {
+				pm_runtime_get_noresume(h->dev);
+				h->rpm_held = true;
+			}
+			ane_h16_quarantine(h, ret);
+			h->boot.quarantined = true;
+			WRITE_ONCE(h->session.quarantined, true);
+			ane_h16_session_sleep(&h->session, false);
+			return ret;
+		}
 		WRITE_ONCE(h->slept, true);
 		return 0;
 	}
@@ -1456,7 +1583,7 @@ static int ane_h16_map_heap_tail(struct ane_h16_device *h)
 	if (ret)
 		return ret;
 	h->heap_tail = s;
-	dev_info(h->dev, "H16 firmware heap tail mapped at %llx bytes %llx writable\n",
+	dev_dbg(h->dev, "H16 firmware heap tail mapped at %llx bytes %llx writable\n",
 		 tail, end - tail);
 	return 0;
 }
@@ -1519,7 +1646,7 @@ static int ane_h16_map(void *ctx)
 					IOMMU_READ | IOMMU_CACHE | (i ? IOMMU_WRITE : 0));
 		if (ret)
 			return ret;
-		dev_info(h->dev, "H16 preload %s mapped at %llx bytes %llx\n",
+		dev_dbg(h->dev, "H16 preload %s mapped at %llx bytes %llx\n",
 			 i ? "DATA" : "TEXT", b->soc->preload_dva[i], b->soc->preload_size[i]);
 	}
 	ret = ane_h16_map_heap_tail(h);
@@ -1527,12 +1654,22 @@ static int ane_h16_map(void *ctx)
 		return ret;
 	for (i = 0; i < b->soc->dapf_count; i++) {
 		u64 page = round_down(b->ranges[i][0], SZ_16K);
+		unsigned int j;
+		bool dup = false;
 
+		for (j = 0; j < i; j++) {
+			if (round_down(b->ranges[j][0], SZ_16K) == page) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
 		ret = ane_h16_map_range(h, page, page, SZ_16K,
 					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO);
 		if (ret)
 			return ret;
-		dev_info(h->dev, "H16 identity MMIO %llx mapped\n", page);
+		dev_dbg(h->dev, "H16 identity MMIO %llx mapped\n", page);
 	}
 	return 0;
 }
@@ -1575,16 +1712,35 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	    (dva != ANE_H16_PROGRAM_ANY && dva != ANE_H16_SHARED_ANY &&
 	     !IS_ALIGNED(dva, SZ_16K)))
 		return -EINVAL;
+	if (dva == ANE_H16_PROGRAM_ANY && !ane_mem_has_headroom(size))
+		return -ENOMEM;
 	m = kzalloc_obj(*m);
 	if (!m)
 		return -ENOMEM;
 	m->size = size;
 	ret = -ENOMEM;
-	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages), GFP_KERNEL);
+	m->pages = kvcalloc(size / PAGE_SIZE, sizeof(*m->pages),
+			    dva == ANE_H16_PROGRAM_ANY
+				? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+				: GFP_KERNEL);
 	if (!m->pages)
 		goto free;
 	for (i = 0; i < size / SZ_16K; i++) {
-		struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+		gfp_t page_gfp = dva == ANE_H16_PROGRAM_ANY
+			? (GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+			: (GFP_KERNEL | __GFP_ZERO);
+		struct page *page;
+
+		if (dva == ANE_H16_PROGRAM_ANY) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				goto free;
+			}
+			if ((i & 255) == 0 &&
+			    !ane_mem_has_headroom((u64)(size / SZ_16K - i) * SZ_16K))
+				goto free;
+		}
+		page = alloc_pages(page_gfp, order);
 
 		if (!page)
 			goto free;
@@ -1596,14 +1752,15 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 	m->cpu = vmap(m->pages, size / PAGE_SIZE, VM_MAP, PAGE_KERNEL);
 	if (!m->cpu)
 		goto free;
-	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size, GFP_KERNEL);
+	ret = sg_alloc_table_from_pages(&sgt, m->pages, size / PAGE_SIZE, 0, size,
+					dva == ANE_H16_PROGRAM_ANY
+						? (GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+						: GFP_KERNEL);
 	if (ret)
 		goto free;
 	mutex_lock(&h->window_lock);
 	if (dva == ANE_H16_PROGRAM_ANY) {
-		ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size,
-						  SZ_16K, 0, 0, ANE_H16_PROGRAM_WINDOW,
-						  DRM_MM_INSERT_LOW);
+		ret = ane_fw_window_insert(&h->program_window, &m->range, size);
 		if (ret) {
 			mutex_unlock(&h->window_lock);
 			sg_free_table(&sgt);
@@ -1697,7 +1854,7 @@ static void ane_h16_program_unmap(void *ctx, const struct ane_fw_surface *s)
 	}
 	dev_dbg(h->dev, "H16 program unmapped %llx bytes %zx\n", m->dva, m->size);
 	mutex_lock(&h->window_lock);
-	drm_mm_remove_node(&m->range);
+	ane_fw_window_give_back(&h->program_window, &m->range);
 	mutex_unlock(&h->window_lock);
 	ane_h16_mapping_free(m);
 }
@@ -1776,7 +1933,7 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 		return;
 	}
 	ret = wait_event_hrtimeout(h->irq_wq, READ_ONCE(h->irq_seq) != seq,
-				   us_to_ktime(min_us));
+				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (ret)
 			h->irq_timeouts++;
@@ -1830,7 +1987,7 @@ static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_s
 	ret = ane_h16_alloc_prot(h, ANE_H16_SHARED_ANY, size,
 				 IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, out);
 	if (!ret)
-		dev_info(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
+		dev_dbg(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
 			 size, tag, out->dva);
 	return ret;
 }
@@ -1847,7 +2004,7 @@ static void ane_h16_shared_note(void *ctx, const char *event, u64 dva, u64 size,
 {
 	struct ane_h16_device *h = ctx;
 
-	dev_info(h->dev, "H16 SHAREDMALLOC %s bytes %llx tag %08x DVA %llx\n",
+	dev_dbg(h->dev, "H16 SHAREDMALLOC %s bytes %llx tag %08x DVA %llx\n",
 		 event, size, tag, dva);
 }
 
@@ -2128,8 +2285,7 @@ static int ane_h16_peer_map_pages(struct ane_h16_device *h, u32 id, struct sg_ta
 	m->id = id;
 	m->size = size;
 	mutex_lock(&h->window_lock);
-	ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size, SZ_16K, 0, 0,
-					  ANE_H16_PROGRAM_WINDOW, DRM_MM_INSERT_LOW);
+	ret = ane_fw_window_insert(&h->program_window, &m->range, size);
 	if (!ret) {
 		m->dva = h->program_start + m->range.start;
 		list_add_tail(&m->node, &h->peer_maps);
@@ -2387,6 +2543,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		ret = -EBUSY;
 		goto unlock;
 	}
+	mcache = h->boot.peer_mcache;
 	h->peer = *peer;
 	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
 	if (!ret)
@@ -2407,6 +2564,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		.afpp_dva = afpp,
 		.afpp_size = peer->networks ? peer->networks_size : 0,
 		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+		.mcache_ready = h->boot.peer_mcache_ready,
 	};
 	/* Map requests may follow SET2 at once. */
 	h->session.peer_empty_irqs = 0;
@@ -2586,6 +2744,7 @@ static void ane_h16_release(struct ane_h16_device *h)
 	h->pwgate_base = NULL;
 	h->pwgate = NULL;
 	WRITE_ONCE(h->engine_on, false);
+	h->sys_on = false;
 	h->acquired = false;
 	vfree(h->pristine_data);
 	h->pristine_data = NULL;
@@ -2797,7 +2956,8 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 		if (ret < 0)
 			return ret;
 		h->darts_powered++;
-		WRITE_ONCE(h->engine_on, h->darts_powered == ARRAY_SIZE(h->dart));
+		h->sys_on = h->darts_powered == ARRAY_SIZE(h->dart);
+		WRITE_ONCE(h->engine_on, h->sys_on);
 		h->window[ANE_H16_DART0 + i] = ioremap_np(r.start, resource_size(&r));
 		if (!h->window[ANE_H16_DART0 + i])
 			return -ENOMEM;
@@ -2822,6 +2982,42 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 		return ret;
 	h->irq = irq;
 	return 0;
+}
+
+static int ane_h16_preload_match(struct ane_h16_device *h, const void *text,
+				 const void *data, const char **identity)
+{
+	struct ane_h16_boot *b = &h->boot;
+	unsigned int i;
+	int ret = -ENOEXEC;
+
+	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
+		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
+
+		ret = ane_h16_preload_validate(p->preload, text, b->soc->preload_size[0],
+					       data, b->soc->preload_size[1]);
+		if (ret)
+			continue;
+		b->build = p->build;
+		b->require_dart_unlocked = p->require_dart_unlocked;
+		*identity = p->identity;
+	}
+	if (!ret)
+		return 0;
+
+	/* No profile matched; name any layout-matched image so a new build can be pinned. */
+	for (i = 0; i < b->soc->h16_profile_count; i++) {
+		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
+		u8 digest[SHA256_DIGEST_SIZE];
+
+		if (!ane_h16_preload_digest(p->preload, text, b->soc->preload_size[0],
+					    data, b->soc->preload_size[1], digest))
+			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
+				 p->identity, (int)sizeof(digest), digest);
+	}
+	dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
+		b->soc->h16_profile_count, ret);
+	return ret;
 }
 
 static int ane_h16_preload_identity(struct ane_h16_device *h)
@@ -2862,31 +3058,9 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
 		vfree(second);
 		second = NULL;
 	}
-	ret = -ENOEXEC;
-	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
-		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
-		u8 digest[SHA256_DIGEST_SIZE];
-
-		ret = ane_h16_preload_digest(p->preload, snap[0], b->soc->preload_size[0],
-					     snap[1], b->soc->preload_size[1], digest);
-		if (ret)
-			continue;
-		if (memcmp(digest, p->preload->digest, sizeof(digest))) {
-			/* The layout matched; name the image so a new build can be pinned. */
-			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
-				 p->identity, (int)sizeof(digest), digest);
-			ret = -ENOEXEC;
-			continue;
-		}
-		b->build = p->build;
-		b->require_dart_unlocked = p->require_dart_unlocked;
-		identity = p->identity;
-	}
-	if (ret) {
-		dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
-			b->soc->h16_profile_count, ret);
+	ret = ane_h16_preload_match(h, snap[0], snap[1], &identity);
+	if (ret)
 		goto out;
-	}
 	/* Firmware DVA layout belongs to the build just selected. */
 	/* Warm-sleep builds keep the verified DATA for a cold boot after sleep. */
 	if (b->soc->sleep_warm || b->soc->sleep_cold) {
@@ -2897,7 +3071,7 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
 	h->shared_next = b->build->shared_dva;
 	h->program_start = b->build->shared_dva + ANE_FW_SHARED_TOTAL;
 	h->program_end = h->program_start + ANE_H16_PROGRAM_WINDOW;
-	dev_info(h->dev, "H16 preload identity %s accepted\n", identity);
+	dev_dbg(h->dev, "H16 preload identity %s accepted\n", identity);
 out:
 	vfree(second);
 	vfree(snap[0]);
@@ -2906,12 +3080,12 @@ out:
 }
 
 /*
- * How long dynamic power gating stays off after the last EXECUTE. macOS 27.0
- * on the J616s keeps it off across a run of back-to-back requests and turns
- * it back on about 1 ms after the last one (two 0x002d per run, not per
- * request); toggling it per request costs about 50 us of each EXECUTE ack.
+ * How long dynamic power gating stays off after the last EXECUTE. Hold across
+ * idle gaps up to 50 ms (>= 20 FPS) to avoid per-frame dynamic gate close and
+ * ~50 us synchronous h16_gate(0) reopen RPCs while staying well below
+ * ANE_H16_PERF_IDLE_MS (100 ms).
  */
-#define ANE_H16_GATE_HOLD_NS (2 * NSEC_PER_MSEC)
+#define ANE_H16_GATE_HOLD_NS (50 * NSEC_PER_MSEC)
 
 /* After startup: one program session and the ABI 3 accel node. */
 static int ane_h16_program_stage(struct ane_h16_device *h)
@@ -2934,7 +3108,7 @@ static int ane_h16_program_stage(struct ane_h16_device *h)
 	}
 	WRITE_ONCE(h->program_ready, true);
 	ane_h16_irq_wait_set(h, true);
-	dev_info(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_start,
+	dev_dbg(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_start,
 		 h->program_end - 1, h->clpc ? ", CLPC input attached" : "");
 	return 0;
 }
@@ -2971,9 +3145,9 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 			return ret;
 		}
 		if (h->boot.stage == ANE_H16_STARTUP)
-			print_hex_dump(KERN_INFO, "H16 RESOURCE_INFO ", DUMP_PREFIX_OFFSET, 16, 1,
-				       h->boot.resource_info, sizeof(h->boot.resource_info),
-				       false);
+			print_hex_dump_debug("H16 RESOURCE_INFO ", DUMP_PREFIX_OFFSET, 16, 1,
+					     h->boot.resource_info, sizeof(h->boot.resource_info),
+					     false);
 	}
 	if (stage == ANE_H16_PROGRAM) {
 		ret = ane_h16_program_stage(h);
@@ -2983,7 +3157,7 @@ static int ane_h16_advance(struct ane_h16_device *h, enum ane_h16_stage stage)
 		}
 		ane_h16_rpm_idle(h);
 	}
-	dev_info(h->dev, "H16 stage %s complete%s\n", ane_h16_stage_name(stage),
+	dev_dbg(h->dev, "H16 stage %s complete%s\n", ane_h16_stage_name(stage),
 		 h->boot.ran ? "; held until reboot" : "");
 	return 0;
 refuse:
@@ -3177,7 +3351,7 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 	INIT_LIST_HEAD(&h->peer_maps);
 	INIT_WORK(&h->peer_work, ane_h16_peer_work);
 	/* Offsets from program_start, which the preload's build decides. */
-	drm_mm_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
+	ane_fw_window_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
 	h->boot.soc = soc;
 	/* The build, and with it the DVA layout, is chosen from the preload. */
 	h->boot.build = NULL;
@@ -3197,8 +3371,9 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 		ret = -EINVAL;
 		if (!start || end < start || round_down(start, SZ_16K) != round_down(end, SZ_16K))
 			goto free;
+		/* Allow disjoint records sharing one 16 KiB page (e.g. T6031 PMGR). */
 		for (j = 0; j < i; j++)
-			if (round_down(start, SZ_16K) == round_down(h->boot.ranges[j][0], SZ_16K))
+			if (!(end < h->boot.ranges[j][0] || start > h->boot.ranges[j][1]))
 				goto free;
 	}
 	if (!ane_h16_debugfs_users++)
@@ -3252,12 +3427,12 @@ err_notifier:
 	list_del(&h->node);
 	mutex_unlock(&ane_h16_lock);
 	platform_set_drvdata(pdev, NULL);
-	drm_mm_takedown(&h->program_window);
+	ane_fw_window_fini(&h->program_window);
 	kfree(h);
 	return ret;
 free:
 	dev_err(h->dev, "H16 DT description refused, error %d\n", ret);
-	drm_mm_takedown(&h->program_window);
+	ane_fw_window_fini(&h->program_window);
 	kfree(h);
 unlock:
 	mutex_unlock(&ane_h16_lock);
@@ -3326,7 +3501,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 		dev_warn(h->dev, "H16 remove held; reboot reclaims firmware DMA\n");
 	} else {
 		ane_h16_release(h);
-		drm_mm_takedown(&h->program_window);
+		ane_fw_window_fini(&h->program_window);
 		platform_set_drvdata(pdev, NULL);
 		kfree(h);
 	}

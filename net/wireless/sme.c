@@ -18,6 +18,7 @@
 #include <net/iw_handler.h>
 #include <net/cfg80211.h>
 #include <net/rtnetlink.h>
+#include <kunit/visibility.h>
 #include "nl80211.h"
 #include "reg.h"
 #include "rdev-ops.h"
@@ -704,10 +705,10 @@ static bool cfg80211_is_all_idle(void)
 
 static void disconnect_work(struct work_struct *work)
 {
-	rtnl_lock();
+	guard(mutex)(&cfg80211_mutex);
+
 	if (cfg80211_is_all_idle())
 		regulatory_hint_disconnect();
-	rtnl_unlock();
 }
 
 DECLARE_WORK(cfg80211_disconnect_work, disconnect_work);
@@ -1387,7 +1388,15 @@ void __cfg80211_disconnected(struct net_device *dev, const u8 *ie,
 			    NL80211_EXT_FEATURE_BEACON_PROTECTION_CLIENT))
 			max_key_idx = 7;
 		for (i = 0; i <= max_key_idx; i++)
-			rdev_del_key(rdev, wdev, -1, i, false, NULL);
+			rdev_del_key(rdev, wdev, -1, i, NL80211_KEYTYPE_GROUP,
+				     NULL);
+
+		if (cfg80211_cigtk_supported(wdev, NULL)) {
+			rdev_del_key(rdev, wdev, -1, 0, NL80211_KEYTYPE_CIGTK,
+				     NULL);
+			rdev_del_key(rdev, wdev, -1, 1, NL80211_KEYTYPE_CIGTK,
+				     NULL);
+		}
 	}
 
 	rdev_set_qos_map(rdev, dev, NULL);
@@ -1441,10 +1450,18 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 		     const u8 *prev_bssid)
 {
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	u8 old_ssid_len;
 	int err;
-	u8 old_ssid_len = wdev->u.client.ssid_len;
 
 	lockdep_assert_wiphy(wdev->wiphy);
+
+	/*
+	 * Pending events may still change the state we're about to reason
+	 * about (e.g. a deferred disconnect clearing ssid_len), so process
+	 * them before looking at it.
+	 */
+	cfg80211_process_rdev_events(rdev);
+	old_ssid_len = wdev->u.client.ssid_len;
 
 	/*
 	 * If we have an ssid_len, we're trying to connect or are
@@ -1546,6 +1563,7 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_CFG80211_KUNIT(cfg80211_connect);
 
 int cfg80211_disconnect(struct cfg80211_registered_device *rdev,
 			struct net_device *dev, u16 reason, bool wextev)
@@ -1554,6 +1572,13 @@ int cfg80211_disconnect(struct cfg80211_registered_device *rdev,
 	int err = 0;
 
 	lockdep_assert_wiphy(wdev->wiphy);
+
+	/*
+	 * Pending events may still change the state we're about to reason
+	 * about (e.g. a deferred disconnect clearing ssid_len), so process
+	 * them before looking at it.
+	 */
+	cfg80211_process_rdev_events(rdev);
 
 	kfree_sensitive(wdev->connect_keys);
 	wdev->connect_keys = NULL;

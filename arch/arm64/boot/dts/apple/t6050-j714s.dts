@@ -17,6 +17,7 @@
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/apple.h>
 #include "t6050-max.dtsi"
 
 /* The console on the USB debug link: ADT dockchannel-uart, channel 1 */
@@ -101,6 +102,8 @@
 	bus-range = <0 4>;
 	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
 	post-init-providers = <&dart_apcie1>;
+	pinctrl-0 = <&wifi_clkreq_pins &sd_clkreq_pins>;
+	pinctrl-names = "default";
 	status = "okay";
 
 	port00: pci@0,0 {
@@ -110,6 +113,7 @@
 		apple,link-trained-by-bootloader;
 		/* PERST#: ADT pci-bridge0 function-perst, GPIO 80 */
 		reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+		supports-clkreq;
 		status = "disabled";
 
 		#address-cells = <3>;
@@ -145,71 +149,52 @@
 			local-bd-address = [00 00 00 00 00 00];
 		};
 	};
+};
 
-	port01: pci@1,0 {
-		device_type = "pci";
-		reg = <0x800 0 0 0 0>;
-		bus-range = <2 2>;
-		/* Down at boot: the kernel trains it, powering the reader first */
-		apple,link-trained-by-bootloader;
-		pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
-		/* PERST#: ADT pci-bridge1 function-perst, GPIO 81 */
-		reset-gpios = <&pinctrl_ap 81 GPIO_ACTIVE_LOW>;
-		apple,apcie-config-tunables = <0x140 4 0x1 0x1>,
-			<0x144 4 0xffffff 0x253770>,
-			<0x8a8 4 0x1 0x1>,
-			<0x8ac 4 0x1 0x1>;
-		apple,pcie-rc-tunables = <0x78 4 0x7000 0x0>,
-			<0x194 4 0x2 0x2>,
-			<0xb80 4 0x7f3f3f 0x7f1e1e>,
-			<0xb88 4 0x7f3f3f 0x7f1e1e>;
-		apple,pcie-rc-gen3-shadow-tunables = <0x154 4 0xf0f0f0f 0x5050505>,
-			<0x890 4 0x3000000 0x0>,
-			<0x8a8 4 0xffff0f 0x1>;
-		apple,pcie-rc-gen4-shadow-tunables = <0x178 4 0xffff 0x5555>,
-			<0x890 4 0x3000000 0x1000000>,
-			<0x8a8 4 0xffff0f 0x1>;
-		apple,pcie-rc-gen5-shadow-tunables = <0x1ac 4 0xffff 0x5555>,
-			<0x890 4 0x3000000 0x2000000>,
-			<0x8a8 4 0xffff0f 0x1>;
+#include "t6050-sdreader.dtsi"
 
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges;
-
-		interrupt-controller;
-		#interrupt-cells = <1>;
-		interrupt-map-mask = <0 0 0 7>;
-		interrupt-map = <0 0 0 1 &port01 0 0 0 0>,
-				<0 0 0 2 &port01 0 0 0 1>,
-				<0 0 0 3 &port01 0 0 0 2>,
-				<0 0 0 4 &port01 0 0 0 3>;
-
-		/* The GL9755; card detect and write protect active high (ADT *-polarity = 1) */
-		sdhci0: mmc@0,0 {
-			compatible = "pci17a0,9755";
-			reg = <0x20000 0x0 0x0 0x0 0x0>;
-			cd-inverted;
-			wp-inverted;
-		};
-	};
+&port01 {
+	/* Down at boot: the kernel trains it, powering the reader first */
+	pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
+	/* pci-bridge1's link tunables */
+	apple,apcie-config-tunables = <0x140 4 0x1 0x1>,
+		<0x144 4 0xffffff 0x253770>,
+		<0x8a8 4 0x1 0x1>,
+		<0x8ac 4 0x1 0x1>;
+	apple,pcie-rc-tunables = <0x78 4 0x7000 0x0>,
+		<0x194 4 0x2 0x2>,
+		<0xb80 4 0x7f3f3f 0x7f1e1e>,
+		<0xb88 4 0x7f3f3f 0x7f1e1e>;
+	apple,pcie-rc-gen3-shadow-tunables = <0x154 4 0xf0f0f0f 0x5050505>,
+		<0x890 4 0x3000000 0x0>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen4-shadow-tunables = <0x178 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x1000000>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen5-shadow-tunables = <0x1ac 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x2000000>,
+		<0x8a8 4 0xffff0f 0x1>;
 };
 
 /*
  * Pin 112 takes an SError when read (as on J716c and J716s), so only the pins
- * nodes here name are exposed: 80 and 81, PCIe ports 0 and 1's PERST#; 106 and 107,
- * the speaker amps' interrupt and shutdown line; 134 and 139, the jack codec's
- * interrupt and reset; 136 and 137, the speaker ID; 138, the Touch ID sensor's
- * data-ready line.
+ * named here are exposed. PCIe ports 0 and 1 use 76 and 77 for CLKREQ#
+ * (ADT pci-bridge0 and pci-bridge1 function-clkreq) and 80 and 81 for
+ * PERST#. The speaker amps use 106 and 107 for interrupt and shutdown,
+ * the jack codec uses 134 and 139 for interrupt and reset, the speaker
+ * ID uses 136 and 137, and Touch ID uses 138 for data ready.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
-};
+	gpio-reserved-ranges = <0 76>, <78 2>, <82 24>, <108 26>, <135 1>, <140 81>;
 
-/* It answers only once port 1's root complex is up: pcie-apple then enables it */
-&dart_apcie1 {
-	apple,manual-availability;
-	status = "okay";
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(76, 1)>;
+	};
+
+	sd_clkreq_pins: sd-clkreq-pins {
+		pinmux = <APPLE_PINMUX(77, 1)>;
+	};
 };
 
 / {
@@ -220,6 +205,11 @@
 };
 
 #include "t6050-kbd-backlight.dtsi"
+
+&kbd_led {
+	/* The J714s ADT pwm0/kbd-backlight brightness scale tops out at 35%. */
+	max-duty-cycle-bp = <3500>;
+};
 
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
@@ -284,13 +274,10 @@
 /*
  * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates written
  * (hi << 32) | lo with the level in the low bits. The AFE reset above uses gp1c.
- *   0 sd_pwr_en      (0x0, 0x190000):      ADT pcie-sdreader function-sd_pwr_en
- *   1 dp2hdmi_pwr_en (0x0, 0x1a0000):      ADT dp2hdmi-gpio0, the HDMI converter's power
- *   2 hdmi_pwr_en    (0x800000, 0xf0000):  enables (t6050-atc3-hdmi.dtsi)
+ *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
-					   0x000f000000800000>;
+	apple,output-commands = /bits/ 64 <0x0019000000000000>;
 };
 
 #include "t6050-peripherals.dtsi"
@@ -381,23 +368,11 @@
 	};
 };
 
-/*
- * Right port (ATC2): hpm2 on nub-spmi-a1, with USB and the USB4/Thunderbolt router. The
- * inventory's nub-spmi-a1 has the generation 4 bus's three register windows and IRQ (ADT
- * nub-spmi-a1). The driver polls it and refuses an interrupt, so it takes the command window
- * and the fault queue's (ADT reg[0] and reg[1]), as for nub-spmi-a0 below.
- */
+/* Use the command and fault queue windows of the right port's SPMI bus. */
 &nub_spmi_a1 {
 	reg = <0x2 0x8a1a8000 0x0 0x4000>,
 	      <0x2 0x8a1a4000 0x0 0x4000>;
-	/delete-property/ interrupts;
 	status = "okay";
-};
-
-/* nub-spmi-a0's fault queue window (ADT reg[1]), which macOS empties when the controller starts */
-&nub_spmi_a0 {
-	reg = <0x2 0x8a188000 0x0 0x4000>,
-	      <0x2 0x8a184000 0x0 0x4000>;
 };
 
 #include "t6050-max-atc2.dtsi"
@@ -418,13 +393,11 @@
 
 /* Left-back port (ATC0) */
 #include "t6050-j714s-left-back.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
-/*
- * Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. Pin 14, the HDMI
- * converter's hotplug, is exposed; pin 15, its force-dpfu, stays reserved.
- */
+/* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 14>, <15 64>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
 };
 
 /*
@@ -472,6 +445,7 @@
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
 	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
 /* The 14-inch M5 Pro has High Power mode */
@@ -492,58 +466,44 @@
 
 #include "t6050-media.dtsi"
 
-#include "t6050-j714s-pmp-tunables.dtsi"
+#include "t6050-pro-pmp-tunables.dtsi"
+
+/* This board's own PMP properties, from the J714sAP 27.0 ADT */
+&pmp0 {
+	apple,tunable-agx-dvfs-state-voltages = [
+		7d 00 00 00 5d 02 00 00 7b 02 00 00 8f 02 00 00
+		c1 02 00 00 cb 02 00 00 e9 02 00 00 02 03 00 00
+		20 03 00 00 48 03 00 00 70 03 00 00 9d 03 00 00
+		e8 03 00 00 10 04 00 00 7d 00 00 00 7d 00 00 00
+	];
+	apple,tunable-segment-ranges = [
+		00 00 50 84 02 00 00 00 00 00 00 01 00 00 00 00
+		00 00 50 84 02 00 00 00 00 80 05 00 03 00 00 00
+		00 80 55 84 02 00 00 00 00 80 05 01 00 00 00 00
+		00 80 55 84 02 00 00 00 00 b0 09 00 06 00 00 00
+		00 80 d0 01 00 01 00 00 00 00 10 01 00 00 00 00
+		00 00 00 00 00 01 00 00 00 00 01 00 01 00 00 00
+	];
+	apple,tunable-uuid = [
+		45 39 31 38 44 44 31 39 2d 37 41 42 46 2d 33 46
+		41 39 2d 41 38 45 45 2d 45 33 35 42 36 37 39 46
+		30 44 46 45 00
+	];
+};
 
 /*
- * SMC sensors, as on J716s except that userspace may set the fans (below): the
- * shared fan, power, voltage and current keys, plus every readable float T* key
- * through apple,discover-temperatures in t6050-die0.dtsi, labelled with the key
- * name. A key this SMC lacks only drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway). apple,soc-die-keys
- * ("TCMb") stays from t6050-die0.dtsi: the discovered TCMb channel supplies the
- * macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
+ * SMC sensors. apple,soc-die-keys ("TCMb") comes from t6050-die0.dtsi: the discovered TCMb channel
+ * supplies the macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
-
-&smc_hwmon {
-	/*
-	 * SoC die limits from the J714sAP ADT's PMP nub (iop-pmp0-nub): the PMP's
-	 * fast die control holds the average die temperature at
-	 * fast-die-ctrl-ts-avg-temp (100 C), and its lts-config carries the 110 C
-	 * limit that T6030 and T8132 give as the fast-die-ctrl-loop target. The GPU
-	 * thermal governor settles the hotspot at the passive trip.
-	 */
-	apple,soc-die-passive-millicelsius = <100000>;
-	apple,soc-die-hot-millicelsius = <110000>;
-
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
-
-	/*
-	 * The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the
-	 * fans (the M5 GPU governor sets them through macsmc_hwmon_fans_request()
-	 * as well); it also accepts a manual speed for both from userspace and
-	 * returns them to firmware control when the request is dropped.
-	 */
-	fan-F0Ac {
-		apple,fan-mode = "F0md";
-		apple,fan-manual-control;
-	};
-
-	fan-F1Ac {
-		apple,fan-mode = "F1md";
-		apple,fan-manual-control;
-	};
-};
+#include "t6050-hwmon-laptop.dtsi"
 
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
+
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
 
 /*
  * The J714s camera sizes: sensor config 8 (the 3040x2880 frame binned 2x2 to 1520x1440)
@@ -556,7 +516,6 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -630,50 +589,179 @@
 #include "t6050-j714s-gpu-panel.dtsi"
 
 /*
- * The HDMI port (ATC3, dcpext0's fixed output). Its converter's power enables are pcIO outputs
- * 2 (hdmi_pwr_en) and 1 (dp2hdmi_pwr_en) above. dcpext0 also drives this board's Type-C routes,
- * so t6050-j714s-display.dtsi, included after it, lists the fixed PHY and crossbar output first
- * and the routes' after them (a hybrid pipeline).
+ * dcpext0's Type-C routes, on all three ports. Before the other engines' (below), whose PD
+ * controller endpoints follow these.
  */
-#define T6050_HDMI_PWREN_LINE		2
-#define T6050_DP2HDMI_PWREN_LINE	1
-#include "t6050-atc3-hdmi.dtsi"
+&dcpext0 {
+	apple,connector-type = "USB-C";
+	apple,dptx-die = <0>;
+	apple,typec-dptx-phys = <2 1 0>;
+	apple,typec-mux-indices = <0 0 0>;
+	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
+		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
+		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
+		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
+	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
+			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
+			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
+			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";
 
-/* External displays: HDMI, and the left-front, left-back and right ports */
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "okay";
+
+			port {
+				dcpext0_typec: endpoint {
+					remote-endpoint = <&hpm2_dp>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+
+			port {
+				dcpext0_left: endpoint {
+					remote-endpoint = <&typec1_dp0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			apple,connector-group = <1>;
+
+			port {
+				dcpext0_left_back: endpoint {
+					remote-endpoint = <&typec2_dp0>;
+				};
+			};
+		};
+	};
+};
+
+&hpm2 {
+	connector {
+		ports {
+			port@2 {
+				reg = <2>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				hpm2_dp: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&dcpext0_typec>;
+				};
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec1_dp0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_left>;
+			};
+		};
+	};
+};
+
+&atc0_typec {
+	ports {
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec2_dp0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_left_back>;
+			};
+		};
+	};
+};
+
+/* External displays, on the left-front and right ports */
 #include "t6050-j714s-display.dtsi"
 
 /* DisplayPort audio of dcpext0's displays */
 #include "t6050-j714s-dpaudio.dtsi"
 
 /*
+ * The ADT lists event, sleep and wake interrupts on each HPM (types 0, 2, 3).
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
  * and a partner replug, "DISC", need it).
  */
 &hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
 
 &hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 	apple,reset-on-failed-probe;
 };
 
-#include "t6050-j714s-sleep.dtsi"
+#include "t6050-pro-sleep.dtsi"
+
+/* The USB-C ports' controllers also get macOS's power state sequence at a cable change. */
+&hpm0 {
+	apple,cable-change-ssps;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+};
+
 #include "t6050-j714s-sleep-soc.dtsi"
 #include "t6050-j714s-sleep-adt.dtsi"
 
@@ -715,23 +803,7 @@
  * (t6050-sn012776-speakers.dtsi, included after the card).
  */
 
-/*
- * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output): its reset line
- * is AP pin 139, driven high to run the codec, and its interrupt AP pin 134, level
- * low.
- */
-&i2c2 {
-	status = "okay";
-
-	jack_codec: codec@4b {
-		compatible = "cirrus,cs42l84";
-		reg = <0x4b>;
-		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
-		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Jack";
-	};
-};
+#include "t6050-jack.dtsi"
 
 / {
 	sound: sound {
@@ -767,11 +839,6 @@
 
 #include "t6050-aop.dtsi"
 
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
-
 &aop_accel {
 	label = "accel-base";
 };
@@ -792,4 +859,9 @@
 	status = "okay";
 };
 
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+#include "t6050-qspi-nvram.dtsi"

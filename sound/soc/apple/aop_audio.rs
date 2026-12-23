@@ -579,6 +579,8 @@ struct SndSocAopData {
     hwdata: &'static SndSocAopHwConfig,
     /// Array captures open now (each holds the 'pwrd' state it set at open).
     open_streams: Atomic<u32>,
+    /// PCM 0's single capture substream has a cyclic transfer paused for resume.
+    dma_paused: AtomicFlag,
     /// The display confirmed the array's indicator and it is not released
     /// yet. Stays set while the firmware may still run the array.
     indicator_held: AtomicFlag,
@@ -622,35 +624,7 @@ impl WorkItem for SndSocAopData {
         if !this.regate.load(Acquire) {
             return;
         }
-        // The indicator stays until the firmware has confirmed the array's stop.
-        if this.stop_unconfirmed.load(Acquire) {
-            if let Err(e) = this.set_audio_power(POWER_STATE_IDLE, 1) {
-                dev_warn!(
-                    this.dev,
-                    "hpai: array stop still unconfirmed after the sleep: {:?}\n",
-                    e
-                );
-                return;
-            }
-            this.stop_unconfirmed.store(false, Release);
-        }
-        this.indicator_off();
-        if this.indicator_held.load(Acquire) {
-            return;
-        }
-        if let Err(e) = this.indicator_on() {
-            dev_warn!(this.dev, "hpai: array kept off after the sleep: {:?}\n", e);
-            return;
-        }
-        if let Err(e) = this.set_audio_power(POWER_STATE_ON, 1) {
-            dev_err!(
-                this.dev,
-                "array microphones not back after the sleep: {:?}\n",
-                e
-            );
-            return;
-        }
-        this.regate.store(false, Release);
+        let _ = this.regate_locked();
     }
 }
 
@@ -671,6 +645,7 @@ impl SndSocAopData {
                 hwdata,
                 pstate_cookie: Atomic::new(1),
                 open_streams: Atomic::new(0),
+                dma_paused: AtomicFlag::new(false),
                 indicator_held: AtomicFlag::new(false),
                 regate: AtomicFlag::new(false),
                 stop_unconfirmed: AtomicFlag::new(false),
@@ -901,6 +876,77 @@ impl SndSocAopData {
         }
         self.indicator_held.store(false, Release);
     }
+
+    /// Re-gates an open array capture whose display indicator was refused at
+    /// open (`deferred`) or invalidated by a system sleep (`regate`). Caller
+    /// must hold `self.power`.
+    fn regate_locked(&self) -> Result<()> {
+        let regating = self.regate.load(Acquire);
+        if !regating && !self.deferred.load(Acquire) {
+            return Ok(());
+        }
+        // The indicator stays until the firmware has confirmed the array's stop.
+        if self.stop_unconfirmed.load(Acquire) {
+            if let Err(e) = self.set_audio_power(POWER_STATE_IDLE, 1) {
+                dev_warn!(
+                    self.dev,
+                    "hpai: array stop still unconfirmed after the sleep: {:?}\n",
+                    e
+                );
+                return Err(e);
+            }
+            self.stop_unconfirmed.store(false, Release);
+        }
+        if regating {
+            self.indicator_off();
+            if self.indicator_held.load(Acquire) {
+                return Err(EBUSY);
+            }
+        }
+        match self.indicator_on() {
+            Ok(()) => (),
+            Err(e) if e == EPERM || e == EBUSY => {
+                if regating {
+                    dev_warn!(self.dev, "hpai: array kept off after the sleep: {:?}\n", e);
+                }
+                // Publish `deferred` before clearing `regate` so lockless
+                // `aop_pcm_trigger()` (reading `regate` then `deferred`) never
+                // observes both false.
+                self.deferred.store(true, Release);
+                self.regate.store(false, Release);
+                return Ok(());
+            }
+            Err(e) => {
+                self.deferred.store(true, Release);
+                self.regate.store(false, Release);
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.set_audio_power(POWER_STATE_ON, 1) {
+            if regating {
+                dev_err!(
+                    self.dev,
+                    "array microphones not back after the sleep: {:?}\n",
+                    e
+                );
+            } else {
+                dev_err!(self.dev, "Unable to power mic on");
+            }
+            // The indicator stays until the firmware confirms the array is idle.
+            if self.set_audio_power(POWER_STATE_IDLE, 1).is_ok() {
+                self.indicator_off();
+            } else {
+                self.stop_unconfirmed.store(true, Release);
+            }
+            self.deferred.store(true, Release);
+            self.regate.store(false, Release);
+            return Err(e);
+        }
+        self.deferred.store(false, Release);
+        self.regate.store(false, Release);
+        Ok(())
+    }
+
     fn request_dma_channel(&self) -> Result<*mut bindings::dma_chan> {
         let res = unsafe {
             from_err_ptr(bindings::dma_request_chan(
@@ -923,6 +969,7 @@ struct SndSocAopDriver {
     spkr: Option<aop_spkr::SpeakerComponent>,
     /// The low-power microphone, PCM 1 of the card, where the firmware streams it inline.
     lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    lpai_pcm: *mut bindings::snd_pcm,
     /// The array's data and PCM 0, for system sleep; none on a Mac without mics.
     data: Option<Arc<SndSocAopData>>,
     pcm: *mut bindings::snd_pcm,
@@ -951,10 +998,41 @@ unsafe fn dmaengine_slave_config(
     }
 }
 
+/// ALSA skips the STOP trigger when preparing or dropping a suspended
+/// stream. ADMAC keeps the paused transfer current for RESUME, so a new
+/// START would queue behind it forever. Retire it in sleepable context
+/// before a fresh prepare or a change of buffer. A real RESUME skips these
+/// callbacks and continues the same transfer.
+unsafe extern "C" fn aop_pcm_discard_pause(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: the PCM owns its private data and DMA channel from open to close.
+    let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
+    if !data.dma_paused.load(Acquire) {
+        return 0;
+    }
+    // SAFETY: ALSA serializes these callbacks against starting the substream.
+    let ret = unsafe {
+        bindings::snd_dmaengine_pcm_trigger(substream, bindings::SNDRV_PCM_TRIGGER_STOP as i32)
+    };
+    if ret < 0 {
+        return ret;
+    }
+    // SAFETY: the asynchronous stop above must complete before reusing the channel.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) };
+    if ret == 0 {
+        data.dma_paused.store(false, Release);
+    }
+    ret
+}
+
 unsafe extern "C" fn aop_hw_params(
     substream: *mut bindings::snd_pcm_substream,
     params: *mut bindings::snd_pcm_hw_params,
 ) -> i32 {
+    // A drop can be followed directly by hw_params without hw_free.
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
     let mut slave_config = bindings::dma_slave_config::default();
     let ret =
@@ -1091,36 +1169,30 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     0
 }
 
-/// A capture the display refused at open (in `'pw1 '`) asks again here: the
-/// indicator first, then `'pwrd'`. Another refusal is not an error: trigger
-/// START refuses the stream.
+/// A capture the display refused at open (`deferred`) or whose indicator was
+/// invalidated by a system sleep (`regate`) re-gates here: the indicator first,
+/// then `'pwrd'`. Another refusal is not an error: trigger START refuses the
+/// stream.
 unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
     let _power = data.power.lock();
-    if !data.deferred.load(Acquire) {
-        return 0;
+    match data.regate_locked() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
     }
-    match data.indicator_on() {
-        Ok(()) => (),
-        Err(e) if e == EPERM || e == EBUSY => return 0,
-        Err(e) => return e.to_errno(),
-    }
-    if let Err(e) = data.set_audio_power(POWER_STATE_ON, 1) {
-        dev_err!(data.dev, "Unable to power mic on");
-        // The indicator stays until the firmware confirms the array is idle.
-        if data.set_audio_power(POWER_STATE_IDLE, 1).is_ok() {
-            data.indicator_off();
-        }
-        return e.to_errno();
-    }
-    data.deferred.store(false, Release);
-    0
 }
 
-/// No sample moves for a capture the display has not admitted.
+/// No sample moves for a capture the display has not admitted (including while
+/// post-sleep re-gating is still pending).
 unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
-    if data.deferred.load(Acquire) {
+    // Read `regate` before `deferred`, pairing with `regate_locked()`'s store
+    // of `deferred = true` before clearing `regate = false`.
+    if data.regate.load(Acquire) || data.deferred.load(Acquire) {
         // Its host channel never started: the stop after a refused START has
         // nothing to stop.
         return match cmd as u32 {
@@ -1130,7 +1202,21 @@ unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream
             _ => 0,
         };
     }
-    unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+    // SAFETY: ALSA holds the stream lock and the runtime is live for this trigger.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
+    if ret == 0 {
+        // A stream already paused at suspend gets no SUSPEND trigger.
+        let paused = match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_PAUSE_PUSH => true,
+            bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                // SAFETY: the runtime's negotiated capabilities are stable under the lock.
+                unsafe { (*(*substream).runtime).info & bindings::SNDRV_PCM_INFO_PAUSE != 0 }
+            }
+            _ => false,
+        };
+        data.dma_paused.store(paused, Release);
+    }
+    ret
 }
 
 unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
@@ -1138,6 +1224,7 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     // ALSA discards close's error and detaches the runtime. Its host DMA
     // callbacks must be drained before a firmware RPC can fail or time out.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    data.dma_paused.store(false, Release);
     if ret != 0 {
         dev_err!(data.dev, "Unable to close channel");
         return ret;
@@ -1188,7 +1275,7 @@ impl SndSocAopDriver {
         pointer: Some(bindings::snd_dmaengine_pcm_pointer),
         ioctl: None,
         hw_params: Some(aop_hw_params),
-        hw_free: None,
+        hw_free: Some(aop_pcm_discard_pause),
         sync_stop: Some(bindings::snd_dmaengine_pcm_sync_stop),
         get_time_info: None,
         fill_silence: None,
@@ -1204,6 +1291,7 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai,
+            lpai_pcm: ptr::null_mut(),
             data: Some(data.clone()),
             pcm: ptr::null_mut(),
             slept_open: Atomic::new(0),
@@ -1285,7 +1373,7 @@ impl SndSocAopDriver {
 
         // The low-power microphone is device 1 on every Mac.
         if let Some(lpai) = &this.lpai {
-            lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
+            this.lpai_pcm = lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
         }
 
         // The array's jack: unplugged while a lid is closed.
@@ -1301,40 +1389,56 @@ impl SndSocAopDriver {
 }
 
 impl SndSocAopDriver {
-    /// Quiesces open PDM array streams before AOP stops its AFK endpoints during
-    /// suspend-to-idle: stop the array's streams the ALSA way, so userspace sees
-    /// them suspended and prepares them again afterwards, and take an open array
-    /// from `'pwrd'` to `'pw1 '` as a close does.
+    /// Quiesces open PDM array and low-power microphone streams before AOP stops
+    /// its AFK endpoints during suspend-to-idle: stop the streams the ALSA way,
+    /// so userspace sees them suspended and prepares them again afterwards, take
+    /// an open array from `'pwrd'` to `'pw1 '` as a close does, and idle any
+    /// active LPAI capture and its privacy indicator.
     fn sleep_stop(&self) {
         let Some(data) = &self.data else { return };
-        if self.pcm.is_null() {
-            return;
-        }
-        // SAFETY: PCM 0 lives as long as the card, and the driver core keeps unbind away from
-        // a system sleep.
-        let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
-        if ret < 0 {
-            dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
-        }
-        // A capture the display has not admitted has no firmware power state.
-        let open = if data.deferred.load(Acquire) {
-            0
-        } else {
-            data.open_streams.load(Relaxed)
-        };
-        self.slept_open.store(open, Relaxed);
-        if open != 0 {
-            let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
-            if idle.is_err() {
-                dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
+        if !self.pcm.is_null() {
+            // SAFETY: PCM 0 lives as long as the card, and the driver core keeps unbind away from
+            // a system sleep.
+            let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
+            if ret < 0 {
+                dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
             }
-            if data.indicator_held.load(Acquire) {
-                // The panel may come back after the array: resume_work runs
-                // the array again once the indicator is confirmed, and first
-                // confirms the stop that failed here.
-                data.stop_unconfirmed.store(idle.is_err(), Release);
-                data.regate.store(true, Release);
+            let _power = data.power.lock();
+            // A capture the display has not admitted has no firmware power state.
+            let open = if data.deferred.load(Acquire) {
+                0
+            } else {
+                data.open_streams.load(Relaxed)
+            };
+            self.slept_open.store(open, Relaxed);
+            if open != 0 {
+                let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
+                if idle.is_err() {
+                    dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
+                }
+                if data.indicator_held.load(Acquire) {
+                    // Release the indicator once the firmware confirmed 'pw1 '
+                    // so dcp_poweroff() during s2idle does not revoke an idled
+                    // capture under panel_off=revoke. If idle failed, keep it
+                    // until resume_work/prepare confirms the stop.
+                    if idle.is_ok() {
+                        data.indicator_off();
+                    }
+                    data.stop_unconfirmed.store(idle.is_err(), Release);
+                    data.regate.store(true, Release);
+                }
             }
+        }
+        if let Some(lpai) = &self.lpai {
+            if !self.lpai_pcm.is_null() {
+                // SAFETY: PCM 1 lives as long as the card, and the driver core keeps unbind away
+                // from a system sleep.
+                let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
+                if ret < 0 {
+                    dev_err!(data.dev, "unable to suspend the low-power PCM: {}\n", ret);
+                }
+            }
+            lpai.sleep_stop();
         }
     }
 
@@ -1342,6 +1446,7 @@ impl SndSocAopDriver {
     /// userspace starts it again, as at open.
     fn sleep_restore(&self) {
         let Some(data) = &self.data else { return };
+        let _power = data.power.lock();
         if self.slept_open.xchg(0, Relaxed) == 0 || data.open_streams.load(Relaxed) == 0 {
             return;
         }
@@ -1560,6 +1665,7 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai: None,
+            lpai_pcm: ptr::null_mut(),
             data: None,
             pcm: ptr::null_mut(),
             slept_open: Atomic::new(0),

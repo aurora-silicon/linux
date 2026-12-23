@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Only the phandles are used. No device is registered for these nodes. */
+&{/} {
+	dcp-audio-idle-test {
+		sio_pd: sio-power {
+			#power-domain-cells = <0>;
+		};
+
+		display_pd: display-power {
+			#power-domain-cells = <0>;
+		};
+
+		sio_dart: sio-iommu {
+			#iommu-cells = <1>;
+			power-domains = <&sio_pd>;
+		};
+
+		display_dart: display-iommu {
+			#iommu-cells = <1>;
+			power-domains = <&display_pd>;
+		};
+
+		sio {
+			compatible = "apple,sio";
+			iommus = <&sio_dart 0>;
+			power-domains = <&sio_pd>;
+		};
+
+		admac {
+			compatible = "apple,t6050-display-admac";
+			iommus = <&display_dart 0>;
+			power-domains = <&display_pd>;
+		};
+
+		split {
+			compatible = "apple,sio";
+			iommus = <&display_dart 0>;
+			power-domains = <&sio_pd>;
+		};
+
+		incomplete {
+			compatible = "apple,sio";
+		};
+	};
+};

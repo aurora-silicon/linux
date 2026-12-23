@@ -176,6 +176,101 @@ static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 	}
 }
 
+/* Widest "underscan hborder" and "underscan vborder", in pixels per side. */
+#define DCP_UNDERSCAN_MAX_BORDER	128U
+
+/*
+ * The border per side for "underscan" on: the requested one, or for 0 the
+ * default other drivers use, limited to what the scaler can shrink to.
+ */
+static inline u32 dcp_scale_underscan_border(u32 extent, u32 border)
+{
+	if (!border)
+		border = (extent >> 5) + 16;
+	if (border > extent / 8)
+		border = extent / 8;
+	return border;
+}
+
+/*
+ * Limit @border to what keeps a picture of @virt pixels, shown on @vp of
+ * @phys pixels, within the scaler's smallest size: none at that size already.
+ */
+static inline u32 dcp_scale_limit_border(u32 virt, u32 vp, u32 phys, u32 border)
+{
+	u32 min = virt / DCP_SCALE_MAX_DOWNSCALE + virt % DCP_SCALE_MAX_DOWNSCALE;
+	u64 need;
+	u32 max;
+
+	if (!vp || !phys)
+		return 0;
+	need = div_u64((u64)min * phys + vp - 1, vp);
+	max = need + 1 < phys ? (phys - (u32)need - 1) / 2 : 0;
+	return border < max ? border : max;
+}
+
+/*
+ * A plane shown as @full that shrinks to @dst with the picture around it keeps
+ * what the scaler needs for a source of @src: at least DCP_SCALE_MIN_DST and
+ * 1/DCP_SCALE_MAX_DOWNSCALE of the source, and on the display.
+ */
+static inline u32 dcp_scale_min_len(u32 src, u32 full, u32 phys)
+{
+	u32 min = src / DCP_SCALE_MAX_DOWNSCALE + src % DCP_SCALE_MAX_DOWNSCALE;
+
+	if (min < DCP_SCALE_MIN_DST)
+		min = DCP_SCALE_MIN_DST;
+	if (min > full)
+		min = full;
+	return min < phys ? min : phys;
+}
+
+static inline void dcp_scale_keep_min_dst(struct dcp_rect *dst,
+					  const struct dcp_rect *src,
+					  const struct dcp_rect *full,
+					  u32 phys_w, u32 phys_h)
+{
+	u32 min_w = dcp_scale_min_len(src->w, full->w, phys_w);
+	u32 min_h = dcp_scale_min_len(src->h, full->h, phys_h);
+
+	if (dst->w < min_w) {
+		dst->w = min_w;
+		if (dst->x > phys_w - min_w)
+			dst->x = phys_w - min_w;
+	}
+	if (dst->h < min_h) {
+		dst->h = min_h;
+		if (dst->y > phys_h - min_h)
+			dst->y = phys_h - min_h;
+	}
+}
+
+/*
+ * Shrink @vp, the picture inside (@phys_w x @phys_h), so that it keeps its
+ * place in a picture area with @hborder and @vborder black pixels per side.
+ */
+static inline int dcp_scale_inset_viewport(struct dcp_scale_viewport *vp,
+					   u32 phys_w, u32 phys_h,
+					   u32 hborder, u32 vborder)
+{
+	u64 w, h, x2, y2;
+
+	if (!vp || !phys_w || !phys_h ||
+	    hborder >= phys_w / 2 || vborder >= phys_h / 2 ||
+	    (u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h)
+		return -EINVAL;
+
+	w = phys_w - 2 * hborder;
+	h = phys_h - 2 * vborder;
+	x2 = hborder + div_u64((u64)(vp->x + vp->w) * w, phys_w);
+	y2 = vborder + div_u64((u64)(vp->y + vp->h) * h, phys_h);
+	vp->x = hborder + (u32)div_u64((u64)vp->x * w, phys_w);
+	vp->y = vborder + (u32)div_u64((u64)vp->y * h, phys_h);
+	vp->w = (u32)x2 - vp->x;
+	vp->h = (u32)y2 - vp->y;
+	return 0;
+}
+
 /*
  * Map a clipped virtual plane destination rectangle [x1, y1, x2, y2) inside
  * [0..virt_w, 0..virt_h) into physical coordinates inside @vp.
@@ -398,6 +493,170 @@ dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
 	}
 
 	return count;
+}
+
+/*
+ * Clamp and pad one axis of a mapped physical cursor rectangle [@pd1, @pd2)
+ * inside viewport [@vp_lo, @vp_hi) so each active engine gets at least
+ * DCP_SCALE_MIN_DST pixels without leaking clipped source pixels outside the
+ * viewport. When @split is non-zero and lies strictly inside (@vp_lo, @vp_hi),
+ * the physical panel splits at @split (left: [0, @split), right: [@split,
+ * 2 * @split)). Padding is converted into shadow source pixels using the
+ * cursor's per-axis scale and verified against @pad and [@vis_src, @fb_len).
+ */
+static inline bool dcp_scale_cursor_axis(int pd1, int pd2,
+					 int vp_lo, int vp_hi, int split,
+					 u32 vis_src, u32 src_len,
+					 bool clip_lo, bool clip_hi,
+					 u32 pad, u32 fb_len,
+					 u32 *src_out, u32 *src_len_out,
+					 u32 *dst_out, u32 *dst_len_out)
+{
+	int lo = vp_lo;
+	int hi;
+	int min_dst = (int)DCP_SCALE_MIN_DST;
+	int d1, d2, pd_len, pad_l, pad_r, grow, before;
+	u32 s1, s_len, max_src, over;
+	u64 src_pad_l, src_pad_r;
+	bool active_split;
+
+	if (!src_len || pd1 >= pd2 || lo >= vp_hi ||
+	    split < 0 || split > INT_MAX / 2)
+		return false;
+	hi = split ? (2 * split < vp_hi ? 2 * split : vp_hi) : vp_hi;
+	if (lo >= hi)
+		return false;
+	if (pd1 < lo)
+		pd1 = lo;
+	if (pd2 > hi)
+		pd2 = hi;
+	if (pd1 >= pd2)
+		return false;
+
+	active_split = split && split > lo && split < hi;
+	if (active_split && (split - lo < min_dst || hi - split < min_dst))
+		return false;
+
+	if (active_split && pd1 < split && pd2 > split) {
+		d1 = pd1 < split - min_dst ? pd1 : split - min_dst;
+		d2 = pd2 > split + min_dst ? pd2 : split + min_dst;
+	} else {
+		if (active_split && pd2 <= split)
+			hi = split;
+		else if (active_split)
+			lo = split;
+		if (hi - lo < min_dst)
+			return false;
+		grow = min_dst - (pd2 - pd1);
+		if (grow < 0)
+			grow = 0;
+		before = grow < (pd1 - lo) ? grow : (pd1 - lo);
+		d1 = pd1 - before;
+		d2 = pd2 + grow - before;
+		if (d2 > hi)
+			d2 = hi;
+	}
+
+	if (d2 - d1 < min_dst || d1 < 0)
+		return false;
+
+	pd_len = pd2 - pd1;
+	pad_l = pd1 - d1;
+	pad_r = d2 - pd2;
+	if ((pad_l && clip_lo) || (pad_r && clip_hi))
+		return false;
+
+	src_pad_l = pad_l ? div_u64((u64)pad_l * src_len + (u32)pd_len / 2,
+				    (u32)pd_len) : 0;
+	src_pad_r = pad_r ? div_u64((u64)pad_r * src_len + (u32)pd_len / 2,
+				    (u32)pd_len) : 0;
+	/* Rounding both ends takes at most one pixel from a 2:1 image. */
+	if (src_len > ((u64)pd_len + 1) * DCP_SCALE_MAX_DOWNSCALE)
+		return false;
+	/* A narrow slice's own scale can round to far over 2:1: pad within it. */
+	if (src_pad_l > (u64)pad_l * DCP_SCALE_MAX_DOWNSCALE)
+		src_pad_l = (u64)pad_l * DCP_SCALE_MAX_DOWNSCALE;
+	if (src_pad_r > (u64)pad_r * DCP_SCALE_MAX_DOWNSCALE)
+		src_pad_r = (u64)pad_r * DCP_SCALE_MAX_DOWNSCALE;
+	if (src_pad_l > pad || src_pad_r > pad ||
+	    src_pad_l > vis_src ||
+	    (u64)vis_src + src_len + src_pad_r > fb_len)
+		return false;
+
+	s1 = vis_src - (u32)src_pad_l;
+	s_len = src_len + (u32)src_pad_l + (u32)src_pad_r;
+
+	/*
+	 * Rounding the image's ends to whole pixels can leave the source a
+	 * pixel or two over the limit. Shorten the transparent padding, or
+	 * else the image at its clipped end, rather than lose the cursor.
+	 */
+	max_src = (u32)(d2 - d1) * DCP_SCALE_MAX_DOWNSCALE;
+	if (s_len > max_src && s_len - max_src <= DCP_SCALE_MAX_DOWNSCALE) {
+		over = s_len - max_src;
+		if (src_pad_l >= over || (src_pad_r < over && clip_lo))
+			s1 += over;
+		s_len = max_src;
+	}
+
+	*src_out = s1;
+	*src_len_out = s_len;
+	*dst_out = (u32)d1;
+	*dst_len_out = (u32)(d2 - d1);
+	return true;
+}
+
+/*
+ * Map a clipped virtual cursor rect [@dst_x1, @dst_y1, @dst_x2, @dst_y2) in
+ * [@virt_w x @virt_h) with visible source rect (@src_len_x x @src_len_y) at
+ * (@vis_ox, @vis_oy) inside a shadow buffer of size (@fb_w x @fb_h) onto
+ * physical coordinates inside @vp on (@phys_w x @phys_h), enforcing DCP's
+ * 32x32 minimum per engine and hardware scaler ratio limits.
+ */
+static inline bool dcp_scale_cursor_rects(const struct dcp_scale_viewport *vp,
+					  u32 virt_w, u32 virt_h,
+					  u32 phys_w, u32 phys_h,
+					  u32 split,
+					  const struct dcp_scale_limits *lim,
+					  s32 dst_x1, s32 dst_y1,
+					  s32 dst_x2, s32 dst_y2,
+					  u32 vis_ox, u32 vis_oy,
+					  u32 src_len_x, u32 src_len_y,
+					  bool clip_l, bool clip_r,
+					  bool clip_t, bool clip_b,
+					  u32 pad, u32 fb_w, u32 fb_h,
+					  struct dcp_rect *src_out,
+					  struct dcp_rect *dst_out)
+{
+	struct dcp_rect pd, s, d;
+	u32 sx, sy, sw, sh, dx, dy, dw, dh;
+
+	if (!vp || !lim || !src_out || !dst_out)
+		return false;
+	if (dcp_scale_map_dst_rect(vp, virt_w, virt_h,
+				   dst_x1, dst_y1, dst_x2, dst_y2, &pd))
+		return false;
+	if ((u64)vp->x + vp->w > phys_w || (u64)vp->y + vp->h > phys_h ||
+	    (u64)vp->x + vp->w > INT_MAX || (u64)vp->y + vp->h > INT_MAX ||
+	    split > (u32)(INT_MAX / 2))
+		return false;
+	if (!dcp_scale_cursor_axis((int)pd.x, (int)(pd.x + pd.w),
+				   (int)vp->x, (int)(vp->x + vp->w), (int)split,
+				   vis_ox, src_len_x, clip_l, clip_r,
+				   pad, fb_w, &sx, &sw, &dx, &dw) ||
+	    !dcp_scale_cursor_axis((int)pd.y, (int)(pd.y + pd.h),
+				   (int)vp->y, (int)(vp->y + vp->h), 0,
+				   vis_oy, src_len_y, clip_t, clip_b,
+				   pad, fb_h, &sy, &sh, &dy, &dh))
+		return false;
+	s = (struct dcp_rect){ .x = sx, .y = sy, .w = sw, .h = sh };
+	d = (struct dcp_rect){ .x = dx, .y = dy, .w = dw, .h = dh };
+	if (dcp_scale_validate_hw_rect(&s, &d, phys_w, phys_h, lim))
+		return false;
+
+	*src_out = s;
+	*dst_out = d;
+	return true;
 }
 
 #endif /* APPLE_DCP_SCALE_H */

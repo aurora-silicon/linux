@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
+#include <kunit/static_stub.h>
 #include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/soc/apple/capture-privacy.h>
-#include <linux/soc/apple/display.h>
+#include <linux/capture_privacy.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
@@ -27,15 +27,57 @@
 #include "isp-fw.h"
 #include "isp-v4l2.h"
 
-#define ISP_MIN_FRAMES 2
 #define ISP_MAX_PLANES 4
 #define ISP_BUFFER_TIMEOUT msecs_to_jiffies(1500)
 #define ISP_STRIDE_ALIGNMENT 64
 
 static void isp_vb2_set_min_buffers(struct apple_isp *isp);
+static void apple_isp_stop_streaming(struct apple_isp *isp);
+
+static bool apple_isp_stream_broken(struct apple_isp *isp)
+{
+	struct vb2_queue *q = isp->active_vbq ?: &isp->vbq;
+
+	return READ_ONCE(isp->privacy_revoked) ||
+	       READ_ONCE(isp->ipc_error) ||
+	       isp->ipc_failed ||
+	       q->error;
+}
+
+/*
+ * A clean firmware halt for system sleep records -ESHUTDOWN so any receive
+ * thread exits while leaving fw_state at ISP_FW_OFF; apple_isp_firmware_boot()
+ * clears ipc_error on restart. Real IPC errors or a dead firmware still prevent
+ * restarting the stream.
+ */
+static bool apple_isp_resume_broken(struct apple_isp *isp)
+{
+	struct vb2_queue *q = isp->active_vbq ?: &isp->vbq;
+	int ipc_error = READ_ONCE(isp->ipc_error);
+
+	if (ipc_error == -ESHUTDOWN && isp->fw_state == ISP_FW_OFF)
+		ipc_error = 0;
+
+	return READ_ONCE(isp->privacy_revoked) ||
+	       ipc_error ||
+	       isp->ipc_failed ||
+	       q->error;
+}
 
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
+
+static unsigned int isp_num_rates(unsigned int extra)
+{
+	return ARRAY_SIZE(isp_frame_rates) + !!extra;
+}
+
+static unsigned int isp_rate_at(unsigned int extra, unsigned int index)
+{
+	if (index < ARRAY_SIZE(isp_frame_rates))
+		return isp_frame_rates[index];
+	return extra;
+}
 
 struct isp_buflist_buffer {
 	u64 iovas[ISP_MAX_PLANES];
@@ -80,9 +122,9 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
  * A metadata buffer starts with a table of section offsets. On H17 firmware
  * the fourth section opens with the frame's exposure: the integration time in
  * microseconds (le32 at 0) and the total sensor gain in 1/256 steps, 256 for
- * unity (le16 at 6). Observed on T6040 and T8140 with AE converging under a
- * fixed scene and with the frame rate capping the integration time, and the
- * same on the T8122 and T6030 running 27.2 firmware.
+ * unity (le16 at 6). Observed on T6040, T8140 and T8142 with AE converging
+ * under a fixed scene and with the frame rate capping the integration time,
+ * and the same on the T8122 and T6030 running 27.2 firmware.
  */
 #define ISP_META_SECTIONS		0x10
 #define ISP_META_SECTION_EXPOSURE	3
@@ -117,6 +159,18 @@ static void isp_meta_read_exposure(struct apple_isp *isp,
 	WRITE_ONCE(isp->frame_gain, gain);
 }
 
+/* Count both kinds of rendered targets against the same firmware pool. */
+static unsigned int isp_rendered_in_flight(struct apple_isp *isp)
+{
+	unsigned int count = list_count_nodes(&isp->bufs_submitted) +
+			     list_count_nodes(&isp->bufs_returned);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(isp->discard); i++)
+		count += isp->discard[i]->submitted;
+
+	return count;
+}
+
 void ipc_bt_complete(struct apple_isp *isp)
 {
 	struct isp_buffer *buf, *tmp;
@@ -129,7 +183,21 @@ void ipc_bt_complete(struct apple_isp *isp)
 	isp->meta_returned = 0;
 	list_for_each_entry_safe(buf, tmp, &isp->bufs_returned, link) {
 		list_del(&buf->link);
+		if (READ_ONCE(isp->privacy_revoked))
+			buf->return_state = VB2_BUF_STATE_ERROR;
 		vb2_buffer_done(&buf->vb.vb2_buf, buf->return_state);
+	}
+	if (isp->discard[0]) {
+		struct isp_surf *surf, *next;
+
+		list_for_each_entry_safe(surf, next, &isp->recycle, head) {
+			list_del(&surf->head);
+			surf->submitted = false;
+		}
+		/* This IRQ thread must stay available to process the send ACK. */
+		if (!list_empty(&isp->bufs_pending) ||
+		    isp_rendered_in_flight(isp) < ISP_MIN_FRAMES)
+			queue_work(system_dfl_wq, &isp->refill_work);
 	}
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 }
@@ -167,6 +235,12 @@ static struct isp_surf *isp_returned_surface(struct apple_isp *isp,
 				*rendered = buf;
 				return &buf->surfs[0];
 			}
+		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(isp->discard); i++) {
+			struct isp_surf *surf = isp->discard[i];
+
+			if (surf && surf->submitted && (u32)surf->iova == iova)
+				return surf;
 		}
 	}
 
@@ -245,9 +319,10 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 			buf->vb.vb2_buf.timestamp = ktime_get_ns();
 			buf->vb.sequence = isp->sequence++;
 			buf->vb.field = V4L2_FIELD_NONE;
-			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER)
+			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER &&
+			    !READ_ONCE(isp->privacy_revoked))
 				state = VB2_BUF_STATE_DONE;
-			if (isp_is_p010(isp)) {
+			if (isp_is_p010(isp) || isp->discard[0]) {
 				buf->return_state = state;
 				list_move_tail(&buf->link, &isp->bufs_returned);
 			} else {
@@ -264,7 +339,17 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 					continue;
 				}
 			}
-			surfaces[i]->submitted = false;
+			if (isp->discard[0]) {
+				/* A discarded frame leaves a gap in the vb2 sequence. */
+				if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER &&
+				    buffers[i].pool_type != CISP_POOL_TYPE_META &&
+				    !(isp_num_capmeta(isp) &&
+				      buffers[i].pool_type == ISP_BUFLIST_POOL_CAPTURE_META))
+					isp->sequence++;
+				list_add_tail(&surfaces[i]->head, &isp->recycle);
+			} else {
+				surfaces[i]->submitted = false;
+			}
 		}
 	}
 unlock:
@@ -280,6 +365,31 @@ unlock:
 	rsp->arg2 = ISP_IPC_BUFEXC_FLAG_ACK;
 
 	return 0;
+}
+
+/* Append each unsubmitted metadata surface in @pool_type; buf_lock held. */
+static struct isp_buflist_buffer *isp_append_meta(struct isp_buflist_buffer *bufd,
+						  struct isp_surf **surfs,
+						  unsigned int count, u32 pool_type,
+						  unsigned int *num_buffers)
+{
+	for (unsigned int i = 0; i < count; i++) {
+		struct isp_surf *meta = surfs[i];
+
+		if (meta->submitted)
+			continue;
+
+		bufd->num_planes = 1;
+		bufd->pool_type = pool_type;
+		bufd->iovas[0] = meta->iova;
+		bufd->flags[0] = 0x40000000;
+		bufd++;
+		(*num_buffers)++;
+
+		meta->submitted = true;
+	}
+
+	return bufd;
 }
 
 /*
@@ -313,79 +423,67 @@ static int isp_submit_buffers(struct apple_isp *isp, bool pre_start)
 	bl->type = 1;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
-	for (int i = 0; i < isp_num_meta(isp); i++) {
-		struct isp_surf *meta = isp->meta_surfs[i];
-
-		if (meta->submitted)
-			continue;
-
-		/* printk("Submit: 0x%llx .. 0x%llx (meta)\n", meta->iova,
-		       meta->iova + meta->size); */
-
-		bufd->num_planes = 1;
-		bufd->pool_type = 0;
-		bufd->iovas[0] = meta->iova;
-		bufd->flags[0] = 0x40000000;
-		bufd++;
-		num_buffers++;
-
-		meta->submitted = true;
-	}
+	bufd = isp_append_meta(bufd, isp->meta_surfs, isp_num_meta(isp), 0,
+			       &num_buffers);
 
 	if (isp_num_capmeta(isp) && pre_start)
 		goto send;
 
-	for (int i = 0; i < isp_num_capmeta(isp); i++) {
-		struct isp_surf *meta = isp->capmeta_surfs[i];
+	bufd = isp_append_meta(bufd, isp->capmeta_surfs, isp_num_capmeta(isp),
+			       ISP_BUFLIST_POOL_CAPTURE_META, &num_buffers);
 
-		if (meta->submitted)
-			continue;
+	/*
+	 * Userspace always goes first. If the consumer holds its buffers,
+	 * maintain the same minimum depth we require for NV12 at STREAMON.
+	 * A full pool can leave real buffers pending until the next return.
+	 */
+	if (isp->discard[0])
+		num_rendered = isp_rendered_in_flight(isp);
+	while (num_rendered < isp_num_rendered(isp)) {
+		struct isp_surf *surf;
 
-		bufd->num_planes = 1;
-		bufd->pool_type = ISP_BUFLIST_POOL_CAPTURE_META;
-		bufd->iovas[0] = meta->iova;
-		bufd->flags[0] = 0x40000000;
-		bufd++;
-		num_buffers++;
-
-		meta->submitted = true;
-	}
-
-	/* One rendered pool per batch; the rest stays pending for the next. */
-	while (num_rendered < isp_num_rendered(isp) &&
-	       (buf = list_first_entry_or_null(&isp->bufs_pending,
-					       struct isp_buffer, link))) {
-		if (isp_is_p010(isp)) {
-			buf->tag = ++isp->buffer_tag;
-			bufd->tag = buf->tag;
+		buf = list_first_entry_or_null(&isp->bufs_pending, struct isp_buffer, link);
+		if (buf) {
+			surf = &buf->surfs[0];
+			if (isp_is_p010(isp)) {
+				buf->tag = ++isp->buffer_tag;
+				bufd->tag = buf->tag;
+			}
+			list_move_tail(&buf->link, &isp->bufs_submitted);
+		} else {
+			if (!isp->discard[0] || num_rendered >= ISP_MIN_FRAMES)
+				break;
+			surf = NULL;
+			for (unsigned int i = 0; i < ARRAY_SIZE(isp->discard); i++) {
+				if (!isp->discard[i]->submitted) {
+					surf = isp->discard[i];
+					break;
+				}
+			}
+			if (!surf)
+				break;
+			surf->submitted = true;
 		}
 		bufd->num_planes = fmt->num_planes;
 		bufd->pool_type = isp->hw->scl1 ? CISP_POOL_TYPE_RENDERED_SCL1 :
 						  CISP_POOL_TYPE_RENDERED;
 		offset = 0;
 		for (int j = 0; j < fmt->num_planes; j++) {
-			bufd->iovas[j] = buf->surfs[0].iova + offset;
+			bufd->iovas[j] = surf->iova + offset;
 			bufd->flags[j] = 0x40000000;
 			offset += fmt->plane_size[j];
 		}
 
-		/* printk("Submit: 0x%llx .. 0x%llx (render)\n",
-		       buf->surfs[0].iova,
-		       buf->surfs[0].iova + buf->surfs[0].size); */
 		bufd++;
 		num_buffers++;
 		num_rendered++;
-
-		/*
-		 * Queue the buffer as submitted and release the lock for now.
-		 * We need to do this before actually submitting to avoid a
-		 * race with the buffer return codepath.
-		 */
-		list_move_tail(&buf->link, &isp->bufs_submitted);
 	}
 
 send:
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
+
+	if (!num_buffers && isp->discard[0])
+		return 0;
 
 	bl->num_buffers = num_buffers;
 
@@ -504,12 +602,18 @@ static void isp_vb2_release_buffers(struct apple_isp *isp,
 	unsigned long flags;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->bufs_returned.next) {
+		list_for_each_entry(buf, &isp->bufs_returned, link)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+		INIT_LIST_HEAD(&isp->bufs_returned);
+	}
 	list_for_each_entry(buf, &isp->bufs_submitted, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_submitted);
 	list_for_each_entry(buf, &isp->bufs_pending, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_pending);
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 }
 
@@ -522,6 +626,22 @@ void apple_isp_video_error(struct apple_isp *isp)
 	if (READ_ONCE(isp->ipc_error) && test_bit(ISP_STATE_STREAMING, &isp->state))
 		vb2_queue_error(isp->active_vbq ?: &isp->vbq);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
+}
+
+/*
+ * Serialize with QBUF, stream transitions and all other command-area users.
+ * A queued wakeup owns no surfaces and rechecks the current stream under
+ * video_lock. Never flush this work from STREAMOFF while holding that lock.
+ */
+static void isp_refill_work(struct work_struct *work)
+{
+	struct apple_isp *isp = container_of(work, struct apple_isp, refill_work);
+
+	mutex_lock(&isp->video_lock);
+	if (test_bit(ISP_STATE_STREAMING, &isp->state) && isp->discard[0] &&
+	    !apple_isp_stream_broken(isp) && isp_submit_buffers(isp, false))
+		vb2_queue_error(isp->active_vbq);
+	mutex_unlock(&isp->video_lock);
 }
 
 static void isp_vb2_buf_queue(struct vb2_buffer *vb)
@@ -538,10 +658,12 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	list_add_tail(&buf->link, &isp->bufs_pending);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
-	/* Restart an empty IMX958 queue when its last returned lease is queued. */
+	/* Userspace can hold every vb2 buffer while the ISP uses the reserve. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
 	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
-	    (isp_supports_p010(isp) || !empty)) {
+	    (isp->discard[0] || isp_supports_p010(isp) || !empty)) {
+		if (isp->discard[0] && apple_isp_stream_broken(isp))
+			return;
 		if (isp_submit_buffers(isp, false)) {
 			/*
 			 * After a timeout the leases stay owned until the
@@ -549,7 +671,7 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 			 * all is stopped here, before its leases are released.
 			 */
 			if (isp->ipc_failed) {
-				apple_isp_firmware_halt(isp);
+				apple_isp_stop_streaming(isp);
 				isp_vb2_release_buffers(isp,
 							VB2_BUF_STATE_ERROR);
 			}
@@ -561,12 +683,97 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 static void apple_isp_capture_notify(struct apple_isp *isp)
 {
 	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
-	if (!isp->capture_indicator_required)
+}
+
+/* The camera has stopped. No return can claim a detached surface. */
+static void isp_free_discard(struct apple_isp *isp)
+{
+	struct isp_surf *surfs[ISP_MIN_FRAMES];
+	unsigned long flags;
+
+	if (!isp->discard[0])
 		return;
-	if (video_is_registered(&isp->vdev))
-		sysfs_notify(&isp->vdev.dev.kobj, NULL, "capture_privacy_indicator");
-	if (video_is_registered(&isp->desk_vdev))
-		sysfs_notify(&isp->desk_vdev.dev.kobj, NULL, "capture_privacy_indicator");
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->recycle.next) {
+		struct isp_surf *surf;
+
+		while ((surf = list_first_entry_or_null(&isp->recycle,
+							struct isp_surf, head))) {
+			list_del(&surf->head);
+			surf->submitted = false;
+		}
+	}
+	memcpy(surfs, isp->discard, sizeof(surfs));
+	memset(isp->discard, 0, sizeof(isp->discard));
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(surfs); i++)
+		isp_free_surface(isp, surfs[i]);
+}
+
+static int isp_alloc_discard(struct apple_isp *isp)
+{
+	struct isp_surf *surfs[ISP_MIN_FRAMES];
+	unsigned long flags;
+
+	if (isp_is_p010(isp) || (!isp->mlvnr_enabled && !isp->face_detection))
+		return 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(surfs); i++) {
+		surfs[i] = isp_alloc_surface(isp, isp_get_stream_format(isp)->total_size);
+		if (!surfs[i]) {
+			while (i)
+				isp_free_surface(isp, surfs[--i]);
+			return -ENOMEM;
+		}
+	}
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	INIT_LIST_HEAD(&isp->recycle);
+	memcpy(isp->discard, surfs, sizeof(surfs));
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+	return 0;
+}
+
+static int isp_alloc_meta_surfaces(struct apple_isp *isp)
+{
+	struct isp_surf *meta[ISP_MAX_BUFFERS];
+	struct isp_surf *capmeta[ISP_CAPMETA_BUFFERS] = {};
+	unsigned int num_meta = 0, num_capmeta = 0;
+	unsigned long flags;
+	u32 size;
+
+	lockdep_assert_held(&isp->video_lock);
+	if (isp->meta_surfs[0])
+		return 0;
+
+	size = isp_has_p010(isp) ? 0x8000 : isp->hw->meta_size;
+	for (; num_meta < ARRAY_SIZE(meta); num_meta++) {
+		meta[num_meta] = isp_alloc_surface_vmap(isp, size);
+		if (!meta[num_meta])
+			goto err_free;
+	}
+
+	/* Only the firmware reads and writes these, so they need no vmap. */
+	for (; num_capmeta < isp_num_capmeta(isp); num_capmeta++) {
+		capmeta[num_capmeta] = isp_alloc_surface(isp, isp->hw->capture_meta_size);
+		if (!capmeta[num_capmeta])
+			goto err_free;
+	}
+
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	memcpy(isp->meta_surfs, meta, sizeof(meta));
+	memcpy(isp->capmeta_surfs, capmeta, sizeof(capmeta));
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+	return 0;
+
+err_free:
+	while (num_capmeta)
+		isp_free_surface(isp, capmeta[--num_capmeta]);
+	while (num_meta)
+		isp_free_surface(isp, meta[--num_meta]);
+	return -ENOMEM;
 }
 
 static int apple_isp_start_streaming(struct apple_isp *isp)
@@ -574,12 +781,30 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	unsigned long flags;
 	int err;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_start_streaming, isp);
+
+	/*
+	 * Admitted before the firmware gets any buffer: a refusal returns
+	 * them to the queue untouched, with nothing to complete.
+	 */
+	err = apple_isp_capture_admit(isp);
+	if (err)
+		return err;
+
+	err = isp_alloc_meta_surfaces(isp);
+	if (err)
+		goto unadmit;
+
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
 		isp_ane_stream_failed(isp);
-		return err;
+		goto unadmit;
 	}
+
+	err = isp_alloc_discard(isp);
+	if (err)
+		goto stop_camera;
 
 	/*
 	 * The channel's pools are configured again for every stream after
@@ -591,6 +816,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		isp->meta_surfs[i]->submitted = false;
 	for (int i = 0; i < isp_num_capmeta(isp); i++)
 		isp->capmeta_surfs[i]->submitted = false;
+	isp->meta_returned = 0;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 	err = isp_submit_buffers(isp, true);
@@ -634,7 +860,18 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 
 stop_camera:
 	apple_isp_stop_camera(isp);
+	isp_free_discard(isp);
+unadmit:
+	apple_isp_capture_unadmit(isp);
 	return err;
+}
+
+static void apple_isp_stop_streaming_hw(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_stop_streaming_hw, isp);
+	apple_isp_stop_capture(isp);
+	apple_isp_stop_camera(isp);
+	apple_isp_capture_notify(isp);
 }
 
 static void apple_isp_stop_streaming(struct apple_isp *isp)
@@ -643,9 +880,8 @@ static void apple_isp_stop_streaming(struct apple_isp *isp)
 	if (!test_and_clear_bit(ISP_STATE_STREAMING, &isp->state))
 		return;
 
-	apple_isp_stop_capture(isp);
-	apple_isp_stop_camera(isp);
-	apple_isp_capture_notify(isp);
+	apple_isp_stop_streaming_hw(isp);
+	isp_free_discard(isp);
 }
 
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -709,16 +945,28 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 
 	/* Keep outstanding identities until their return or the stop boundary. */
 	if (test_bit(ISP_STATE_STREAMING, &isp->state)) {
+		bool broken;
+
 		spin_lock_irqsave(&isp->buf_lock, flags);
-		set_bit(ISP_STATE_SLEEPING, &isp->state);
+		broken = apple_isp_stream_broken(isp);
+		if (!broken)
+			set_bit(ISP_STATE_SLEEPING, &isp->state);
 		spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 		apple_isp_stop_streaming(isp);
 
-		/* Unreturned buffers can be resubmitted only after camera stop. */
-		spin_lock_irqsave(&isp->buf_lock, flags);
-		list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
-		spin_unlock_irqrestore(&isp->buf_lock, flags);
+		if (broken) {
+			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+		} else {
+			/* Unreturned buffers can be resubmitted only after camera stop. */
+			spin_lock_irqsave(&isp->buf_lock, flags);
+			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			if (isp->bufs_returned.next)
+				list_splice_init(&isp->bufs_returned, &isp->bufs_pending);
+			isp->meta_returned = 0;
+			spin_unlock_irqrestore(&isp->buf_lock, flags);
+		}
 	}
 
 	mutex_unlock(&isp->video_lock);
@@ -733,13 +981,18 @@ int apple_isp_video_resume(struct apple_isp *isp)
 	mutex_lock(&isp->video_lock);
 
 	if (test_and_clear_bit(ISP_STATE_SLEEPING, &isp->state)) {
-		err = apple_isp_start_streaming(isp);
-		if (err) {
-			dev_err(isp->dev,
-				"failed to restart streaming after resume: %d\n",
-				err);
+		if (apple_isp_resume_broken(isp)) {
 			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
 			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+		} else {
+			err = apple_isp_start_streaming(isp);
+			if (err) {
+				dev_err(isp->dev,
+					"failed to restart streaming after resume: %d\n",
+					err);
+				isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+				vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+			}
 		}
 	}
 
@@ -980,12 +1233,12 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 					  struct v4l2_frmivalenum *interval)
 {
 	struct apple_isp *isp = video_drvdata(file);
+	unsigned int extra;
 	int i;
 
-	if (interval->index >= ARRAY_SIZE(isp_frame_rates))
-		return -EINVAL;
-
 	if (isp_is_desk_file(file)) {
+		if (interval->index >= ARRAY_SIZE(isp_frame_rates))
+			return -EINVAL;
 		if (interval->pixel_format != V4L2_PIX_FMT_NV12 ||
 		    interval->width != isp->desk_preset.output_dim.x ||
 		    interval->height != isp->desk_preset.output_dim.y)
@@ -1010,23 +1263,30 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 	if (i == isp->num_presets)
 		return -EINVAL;
 
+	extra = interval->pixel_format == V4L2_PIX_FMT_P010 ? 0 :
+		apple_isp_fast_rate(isp, isp->presets[i].output_dim);
+	if (interval->index >= isp_num_rates(extra))
+		return -EINVAL;
+
 	interval->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	interval->discrete.numerator = 1;
-	interval->discrete.denominator = isp_frame_rates[interval->index];
+	interval->discrete.denominator = isp_rate_at(extra, interval->index);
 	return 0;
 }
 
 /* Returns the supported rate whose frame interval is closest to @tpf. */
-static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf)
+static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf,
+					   unsigned int extra)
 {
-	unsigned int best = isp_frame_rates[0];
+	unsigned int n = isp_num_rates(extra);
+	unsigned int best = isp_rate_at(extra, 0);
 
 	/*
 	 * |n/d - 1/r| = |n * r - d| / (d * r), so the closest rate has the
 	 * smallest |n * r - d| / r; compare those by cross-multiplying.
 	 */
-	for (int i = 1; i < ARRAY_SIZE(isp_frame_rates); i++) {
-		unsigned int rate = isp_frame_rates[i];
+	for (unsigned int i = 1; i < n; i++) {
+		unsigned int rate = isp_rate_at(extra, i);
 		u64 err = abs_diff((u64)tpf->numerator * rate,
 				   (u64)tpf->denominator);
 		u64 best_err = abs_diff((u64)tpf->numerator * best,
@@ -1100,6 +1360,12 @@ static int isp_vidioc_set_format(struct file *file, void *fh,
 		return err;
 
 	isp_get_sp_pix_format(isp, f, fmt);
+
+	/* A rate above 30 holds only for the sizes that offer it. */
+	if (isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+	    (fmt->pixelformat == V4L2_PIX_FMT_P010 ||
+	     isp->frame_rate != apple_isp_fast_rate(isp, preset->output_dim)))
+		isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
 
 	isp->vbq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	isp_vb2_set_min_buffers(isp);
@@ -1200,10 +1466,19 @@ static int isp_vidioc_set_param(struct file *file, void *fh,
 		return -EBUSY;
 
 	/* A zero interval selects the nominal rate. */
-	if (!tpf->numerator || !tpf->denominator)
+	if (!tpf->numerator || !tpf->denominator) {
 		*rate = ISP_FRAME_RATE_DEFAULT;
-	else
-		*rate = isp_closest_frame_rate(tpf);
+	} else {
+		unsigned int extra = 0;
+
+		if (!isp_is_desk_file(file)) {
+			struct isp_format *fmt = isp_get_current_format(isp);
+
+			if (fmt->pixelformat != V4L2_PIX_FMT_P010)
+				extra = apple_isp_fast_rate(isp, fmt->preset->output_dim);
+		}
+		*rate = isp_closest_frame_rate(tpf, extra);
+	}
 
 	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
 	a->parm.capture.readbuffers = 0;
@@ -1279,21 +1554,9 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
-static int isp_v4l2_open(struct file *file)
-{
-	struct apple_isp *isp = video_drvdata(file);
-	int ret;
-
-	ret = v4l2_fh_open(file);
-	if (!ret && apple_isp_indicator_unsupported(isp))
-		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
-
-	return ret;
-}
-
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = isp_v4l2_open,
+	.open = v4l2_fh_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
@@ -1357,7 +1620,7 @@ static int isp_vb2_init_queue(struct apple_isp *isp, struct vb2_queue *vbq)
 {
 	vbq->drv_priv = isp;
 	vbq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	vbq->io_modes = VB2_MMAP;
+	vbq->io_modes = VB2_MMAP | VB2_DMABUF;
 	vbq->dev = isp->dev;
 	vbq->ops = &isp_vb2_ops;
 	vbq->mem_ops = &vb2_dma_sg_memops;
@@ -1439,9 +1702,10 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 }
 
 /*
- * Present on the capture nodes of a camera that the board gates on the
- * display's indicator. During capture, "kernel" requires confirmed coverage
- * on the built-in panel. See
+ * Present on a camera next to a panel: "kernel" while capture_privacy.mode
+ * gates it (no frame without the indicator confirmed on that panel), "none"
+ * in mode 0, where no display driver can show it (nomodeset), and on a camera
+ * with its own in-use light unless capture_privacy.camera=on. See
  * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
@@ -1449,14 +1713,11 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 {
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
-	if (apple_capture_privacy_bypassed() || apple_isp_indicator_unsupported(isp))
-		return sysfs_emit(buf, "none\n");
-
-	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    !apple_dcp_capture_indicator_visible(READ_ONCE(isp->dcp), APPLE_DCP_CAPTURE_CAMERA))
-		return sysfs_emit(buf, "none\n");
-
-	return sysfs_emit(buf, "kernel\n");
+	return sysfs_emit(buf, "%s\n",
+			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np),
+						 CAPTURE_PRIVACY_CAMERA) &&
+			  capture_privacy_camera_gated(isp->camera_light) ?
+			  "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
@@ -1476,8 +1737,8 @@ static const struct attribute_group *apple_isp_owner_groups[] = {
 
 static bool apple_isp_indicator_owned(struct apple_isp *isp)
 {
-	return isp->capture_indicator_required &&
-	       apple_dcp_capture_owned_of(isp->dev->of_node, "apple,camera-indicator");
+	/* In strict mode no frame is delivered without the indicator. */
+	return isp->capture_indicator_required && isp->dcp_np;
 }
 
 int apple_isp_setup_video(struct apple_isp *isp)
@@ -1494,29 +1755,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		return err;
 	}
 
+	INIT_WORK(&isp->refill_work, isp_refill_work);
 	isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
-
-	for (int i = 0; i < ARRAY_SIZE(isp->meta_surfs); i++) {
-		isp->meta_surfs[i] =
-			isp_alloc_surface_vmap(isp, isp_has_p010(isp) ? 0x8000 :
-						   isp->hw->meta_size);
-		if (!isp->meta_surfs[i]) {
-			isp_err(isp, "failed to alloc meta surface\n");
-			err = -ENOMEM;
-			goto surf_cleanup;
-		}
-	}
-
-	/* Only the firmware reads and writes these, so they need no vmap. */
-	for (int i = 0; i < isp_num_capmeta(isp); i++) {
-		isp->capmeta_surfs[i] =
-			isp_alloc_surface(isp, isp->hw->capture_meta_size);
-		if (!isp->capmeta_surfs[i]) {
-			isp_err(isp, "failed to alloc capture meta surface\n");
-			err = -ENOMEM;
-			goto surf_cleanup;
-		}
-	}
 
 	isp->mdev.dev = isp->dev;
 	strscpy(isp->mdev.model, APPLE_ISP_DEVICE_NAME,
@@ -1670,8 +1910,6 @@ ctrl_free:
 	media_device_unregister(&isp->mdev);
 media_cleanup:
 	media_device_cleanup(&isp->mdev);
-surf_cleanup:
-	isp_free_meta_surfaces(isp);
 
 	return err;
 }
@@ -1687,6 +1925,7 @@ void apple_isp_remove_video(struct apple_isp *isp)
 		isp->desk_registered = false;
 	}
 	vb2_video_unregister_device(&isp->vdev);
+	cancel_work_sync(&isp->refill_work);
 	v4l2_device_unregister(&isp->v4l2_dev);
 	media_device_unregister(&isp->mdev);
 }
@@ -1697,6 +1936,7 @@ void apple_isp_free_video(struct apple_isp *isp)
 	isp_free_meta_surfaces(isp);
 }
 
-#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST) && \
+	!defined(MODULE)
 #include "isp-v4l2-test.c"
 #endif

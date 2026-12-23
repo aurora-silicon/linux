@@ -556,6 +556,7 @@ impl super::super::Backend {
                 resources.config.descriptor_flags,
                 self.shared.variant,
                 self.shared.m5_board,
+                self.shared.firmware_render_barriers,
             )
         })();
         let (mut built, error) = match built {
@@ -651,6 +652,8 @@ impl super::super::Backend {
             Ok((prepared, storage)) => (Some(prepared), Some(storage), None),
             Err(error) => (None, None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let result = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -677,6 +680,7 @@ impl super::super::Backend {
                 }
                 let storage = storage.take().ok_or(EIO)?;
                 firmware.queues.buffers.can_release(buffer.0)?;
+                handed = true;
                 prepared.as_mut().ok_or(EIO)?.finish_install(
                     &parked,
                     alloc,
@@ -698,7 +702,15 @@ impl super::super::Backend {
             })()
         };
         // Rejected candidate mappings disappear before the PB identity
-        // returns, while the original installed kick owner stays live.
+        // returns, while the original installed kick owner stays live. A graph
+        // refused before its handoff goes at once: a contended install retried
+        // until it wins would otherwise keep every discarded graph until the
+        // next control record.
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         drop(storage);
         // Views a returning pair gives up because its VM closed meanwhile; they drop after the
@@ -722,7 +734,9 @@ impl super::super::Backend {
             entry.preparing = None;
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
-            if firmware.queues.render.take_missed_event(slot) {
+            let missed = firmware.queues.render.take_missed_event(slot);
+            self.shared.clear_render_missed_event(slot);
+            if missed {
                 self.shared.queue_events();
             }
             firmware.render_grow_ready()
@@ -786,6 +800,8 @@ impl super::super::Backend {
             Ok(binding) => (Some(binding), None),
             Err(error) => (None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let (result, grow_ready) = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -825,6 +841,7 @@ impl super::super::Backend {
                         super::super::now_ns(),
                     )?;
                 }
+                handed = true;
                 pair.bind_owner(
                     prepared.as_mut().ok_or(EIO)?,
                     alloc,
@@ -850,16 +867,25 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
+            super::note_returned_quarantine(entry.pair.as_deref());
             entry.clear_dependencies();
             entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();
-            if firmware.queues.render.take_missed_event(slot) {
+            let missed = firmware.queues.render.take_missed_event(slot);
+            self.shared.clear_render_missed_event(slot);
+            if missed {
                 self.shared.queue_events();
             }
             (result, firmware.render_grow_ready())
         };
+        // A graph refused before its handoff goes at once (see `install_parked_pair`).
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         if result.is_err() {
             if let Some((id, _)) = buffer {
@@ -1080,7 +1106,9 @@ impl super::super::Backend {
         let mut state = self.shared.state.lock();
         let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
         firmware.queues.render.return_pair(slot, &mut returned)?;
-        if firmware.queues.render.take_missed_event(slot) {
+        let missed = firmware.queues.render.take_missed_event(slot);
+        self.shared.clear_render_missed_event(slot);
+        if missed {
             self.shared.queue_events();
         }
         if firmware.queues.render.entry(slot)?.closed {

@@ -8,9 +8,11 @@
  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
  */
 
+#include <linux/blkdev.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/file.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -24,7 +26,6 @@
 #include <linux/reset.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/sleep.h>
-#include <linux/soc/apple/t8132.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
@@ -140,8 +141,10 @@ MODULE_PARM_DESC(s2idle_stop,
  *		the CIO registers
  * @usb2_host_latch: The host role is latched while the USB2 PHY is stopped
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
+ * @usb2_no_susphy: The USB2 PHY does not wake a host port from L2 (Suspend) once suspended
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
+ * @usb3_host_pipe_reset: The USB3 PIPE is reset after a host's routing left until xHCI has reset
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
  * @sleep_cio_wait: Wait for the Type-C controller to set CIO back up after sleep (-ENOLINK)
@@ -151,8 +154,10 @@ struct dwc3_apple_hw {
 	bool host_first;
 	bool usb2_host_latch;
 	bool usb3_setup_strict;
+	bool usb2_no_susphy;
 	bool usb3_no_u3;
 	bool usb3_pipe_reset;
+	bool usb3_host_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
 	bool sleep_cio_wait;
@@ -183,6 +188,7 @@ struct dwc3_apple_hw {
  * @idle_rpm: Let the controller runtime-suspend while the core is down
  * @rpm_held: The glue holds a runtime PM reference for the running core
  * @pre_core_rpm: Runtime PM is the glue's own until the first core bring-up
+ * @dt_dis_u2_susphy: The device tree keeps USB2 PHY suspend off itself
  * @dt_dis_u3_susphy: The device tree keeps USB3 PHY suspend off itself
  * @sleep_ddr: The host votes for DRAM in a sleep while it runs (apple,sleep-ddr)
  * @drd_regs: The controller's optional blocks outside dwc3-core (drd-cfg, drd-bulk, drd-ausbc),
@@ -220,6 +226,7 @@ struct dwc3_apple {
 	bool idle_rpm;
 	bool rpm_held;
 	bool pre_core_rpm;
+	bool dt_dis_u2_susphy;
 	bool dt_dis_u3_susphy;
 	bool sleep_ddr;
 	/*
@@ -586,6 +593,7 @@ static int dwc3_apple_core_reinit_common(struct dwc3_apple *appledwc, bool phy_d
 	dwc3_apple_apply_tunables(appledwc);
 	dwc3_apple_setup_hibernation(appledwc);
 	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
+	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy || appledwc->hw->usb2_no_susphy;
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	if (!route_usb3) {
 		/*
@@ -662,10 +670,15 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
  * freezer, so no USB device goes away under a mounted file system, and no driver's teardown
  * runs inside the PM notifier chain. Called without the glue lock, as the T6040 prepare is.
  */
-static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *appledwc)
 {
 	return READ_ONCE(t6050_sleep_keep) && !appledwc->fixed_hub && appledwc->role_sw &&
-	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s") &&
+	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s");
+}
+
+static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
+{
+	return dwc3_apple_t6050_can_keep(appledwc) &&
 	       !dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_PREPARE);
 }
 
@@ -838,6 +851,7 @@ static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
 		return 0;
 	WRITE_ONCE(appledwc->sleep_t6050_post_resume, false);
 
+	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy || appledwc->hw->usb2_no_susphy;
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	dwc3_enable_susphy(dwc, true);
 	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
@@ -866,8 +880,7 @@ static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
 static bool dwc3_apple_host_before_core_init(struct dwc3_apple *appledwc,
 					     enum dwc3_apple_state state)
 {
-	return state == DWC3_APPLE_HOST && apple_t8132_usb_host_first() &&
-		appledwc->hw->host_first;
+	return state == DWC3_APPLE_HOST && appledwc->hw->host_first;
 }
 
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
@@ -894,6 +907,8 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	 * wake the system; the core stays powered across system sleep, see dwc3_apple_init().
 	 */
 	probe_data.properties.xhci_run_in_s2idle = true;
+	/* The link to a Realtek 0bda:0423 hub dies with U1 and U2 both on (T6040). */
+	probe_data.properties.usb3_hub_no_u1 = true;
 
 	/*
 	 * This runs from the role switch callback, so a failure leaves the glue
@@ -980,6 +995,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *appledwc)
 	if (appledwc->core_active) {
 		if (!appledwc->core_exit_pending) {
 			/* The PHY hands the PIPE back in P3, as it took it over */
+			dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy;
 			dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 			dwc3_enable_susphy(dwc, true);
 			dwc3_event_buffers_cleanup(dwc);
@@ -1131,7 +1147,7 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	 * Now that the core is initialized and already went through dwc3_core_soft_reset we can
 	 * configure some unknown Apple-specific settings and then bring up xhci or gadget mode.
 	 */
-	/* Native J713 host reset uses the same CIO setup before xHCI starts. */
+	/* Controllers that select the host role early need CIO setup only for host mode. */
 	if (!appledwc->hw->host_first || dwc3_apple_host_before_core_init(appledwc, state))
 		dwc3_apple_setup_cio(appledwc);
 	dwc3_apple_apply_tunables(appledwc);
@@ -1155,7 +1171,10 @@ restore_usb2_mode:
 
 /*
  * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected).
+ * moved, as the tested bring-up does (USB2 is not affected). A T8103 core whose xhci_reset()
+ * ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed afterwards
+ * either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and every partner
+ * falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -1230,7 +1249,8 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_pipe_reset) {
+	} else if (host && appledwc->usb3_phy &&
+		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
@@ -1258,6 +1278,8 @@ static int dwc3_apple_set_role(struct dwc3_apple *appledwc, enum dwc3_apple_stat
 	dwc3_apple_set_ptrcap(appledwc, host ? DWC3_GCTL_PRTCAP_HOST : DWC3_GCTL_PRTCAP_DEVICE);
 	if (appledwc->maximum_speed == USB_SPEED_UNKNOWN)
 		appledwc->maximum_speed = appledwc->dwc.maximum_speed;
+	appledwc->dwc.dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy ||
+					    (host && appledwc->hw->usb2_no_susphy);
 	appledwc->dwc.dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	/*
 	 * A routing left to xHCI keeps SUSPHY clear through xhci_reset() on the dummy PIPE:
@@ -1303,6 +1325,16 @@ static int dwc3_apple_usb3_host_route(struct dwc3 *dwc)
  * result is known and nothing routes the PIPE later without the glue lock. A probe that has
  * routed it is not repeated, as its xhci_reset() would then run on the live PIPE.
  */
+static void dwc3_apple_host_exit(struct dwc3_apple *appledwc)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+
+	/* dwc3_host_exit() lets the PHYs enter suspend for PIPE/port handback */
+	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy;
+	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+	dwc3_host_exit(dwc);
+}
+
 static int dwc3_apple_host_start(struct dwc3_apple *appledwc)
 {
 	struct dwc3 *dwc = &appledwc->dwc;
@@ -1330,11 +1362,8 @@ static int dwc3_apple_host_start(struct dwc3_apple *appledwc)
 		ret = bound ? 0 : -EPROBE_DEFER;
 	else if (!ret && !bound)
 		ret = -ENODEV;
-	if (ret) {
-		/* dwc3_host_exit() lets the USB3 PHY into P3 for the PIPE handback */
-		dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
-		dwc3_host_exit(dwc);
-	}
+	if (ret)
+		dwc3_apple_host_exit(appledwc);
 	return ret;
 }
 
@@ -1392,11 +1421,13 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		ret = phy_reset(appledwc->usb2_phy);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to reset the USB2 port, ret=%d\n", ret);
-			dwc3_host_exit(&appledwc->dwc);
+			dwc3_apple_host_exit(appledwc);
 			goto core_exit;
 		}
 		break;
-	case DWC3_APPLE_DEVICE:
+	case DWC3_APPLE_DEVICE: {
+		struct dwc3 *dwc = &appledwc->dwc;
+
 		/*
 		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
 		 * device mode: after a brief idle on an LPM-capable host root
@@ -1405,13 +1436,27 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 * gadget LPM so the device does not advertise LPM in its BOS
 		 * descriptor or set DCFG.LPMCap.
 		 */
-		appledwc->dwc.usb2_gadget_lpm_disable = true;
-		ret = dwc3_gadget_init(&appledwc->dwc);
+		dwc->usb2_gadget_lpm_disable = true;
+		/*
+		 * DWC_usb31 1.90a so09 (T6000) deadlocks its device list
+		 * processor (GDBGLSP[0]=0x20000000, DSTS.COREIDLE=0) on
+		 * STARTTRANSFER to any periodic (Interrupt) endpoint in USB2
+		 * mode, wedging ep0 (host SET_CONFIGURATION -110, teardown
+		 * "wait for SETUP phase timed out"). Later so10 steppings
+		 * (T8112, T8122) do not hit this. On USB 2.0 (FS/HS),
+		 * interrupt and bulk transactions are wire-identical and the
+		 * host drives the polling interval, so program Interrupt
+		 * endpoints as Bulk in DEPCFG on so09.
+		 */
+		dwc->int_ep_as_bulk_quirk =
+			DWC3_VER_TYPE_IS_WITHIN(DWC31, 190A, SO09, SO09);
+		ret = dwc3_gadget_init(dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
 			goto core_exit;
 		}
 		break;
+	}
 	default:
 		/* Unreachable unless there's a bug in this driver */
 		WARN_ON_ONCE(1);
@@ -1863,9 +1908,7 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 		appledwc->state = DWC3_APPLE_NO_CABLE;
 		break;
 	case DWC3_APPLE_HOST:
-		/* dwc3_host_exit() lets the USB3 PHY into P3 for the PIPE handback */
-		appledwc->dwc.dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
-		dwc3_host_exit(&appledwc->dwc);
+		dwc3_apple_host_exit(appledwc);
 		appledwc->state = DWC3_APPLE_NO_CABLE;
 		if (appledwc->sleep_ddr)
 			apple_sleep_usb_slp_ddr(false);
@@ -2337,6 +2380,54 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 	return appledwc->dwc.gadget;
 }
 
+/*
+ * Whether a disk somewhere below @dev is in use: a mount, LUKS, LVM and a program that has
+ * it open all count. One that is only attached does not.
+ */
+static int dwc3_apple_disk_in_use(struct device *dev, void *data)
+{
+#ifdef CONFIG_BLOCK
+	/* disk_type is not exported */
+	if (dev->type && dev->type->name && !strcmp(dev->type->name, "disk") &&
+	    disk_openers(dev_to_disk(dev)))
+		return 1;
+#endif
+	return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);
+}
+
+/*
+ * Asked before a deep sleep starts. If dwc3_apple_sleep_prepare_work() would stop the host,
+ * a disk in use on it is gone for good, and what was still being written to it is lost.
+ * Suspend-to-idle leaves a host with devices alone, so the sleep goes there instead.
+ */
+static bool dwc3_apple_vetoes_deep(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc;
+	bool keep;
+
+	/* Cleared for a moment while the core goes away: no host then */
+	if (!dwc)
+		return false;
+	appledwc = to_dwc3_apple(dwc);
+	scoped_guard(mutex, &appledwc->lock) {
+		if (appledwc->shutting_down || appledwc->state != DWC3_APPLE_HOST ||
+		    !appledwc->dwc.xhci ||
+		    !dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+			return false;
+	}
+
+	if (appledwc->fixed_hub)
+		keep = apple_atcphy_can_sleep_in_place(appledwc->usb2_phy);
+	else
+		keep = dwc3_apple_t6050_can_keep(appledwc) ||
+		       apple_t6040_atcphy_can_sleep_in_place(appledwc->usb2_phy);
+	if (!keep)
+		dev_info(dev, "a disk on this port is in use and would be lost in a deep sleep\n");
+
+	return !keep;
+}
+
 static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 {
 	bool in_place = false, restart = false, t6050 = false;
@@ -2565,10 +2656,11 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	unsigned long flags;
 	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
 
-	if (action == PM_POST_HIBERNATION)
+	if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
 		dwc3_apple_set_tree_async(appledwc, true);
 
-	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION ||
+	    action == PM_POST_RESTORE) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 		if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARING ||
 		    appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARED) {
@@ -2589,7 +2681,9 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
 		return NOTIFY_DONE;
 	}
-	if ((action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE) ||
+	if ((action != PM_SUSPEND_PREPARE &&
+	     action != PM_HIBERNATION_PREPARE &&
+	     action != PM_RESTORE_PREPARE) ||
 	    !READ_ONCE(appledwc->sleep_pm_online))
 		return NOTIFY_DONE;
 	if (!mutex_trylock(&appledwc->lock))
@@ -2651,7 +2745,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	 * stopped before the image, the way a cable disconnect does, and started again from
 	 * scratch once the restored system runs, as after a deep sleep that lost it.
 	 */
-	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
+	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE ||
+				    action == PM_RESTORE_PREPARE;
 	if (appledwc->sleep_hibernate)
 		dwc3_apple_set_tree_async(appledwc, false);
 	/* Every admitted epoch must reach device prepare, including a retained host. */
@@ -2764,6 +2859,7 @@ static int dwc3_apple_suspend(struct device *dev)
 		return -EBUSY;
 	}
 	/* The PHY hands the PIPE back in P3, as it took it over. */
+	dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy;
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
 	dwc3_enable_susphy(dwc, true);
 	if (appledwc->sleep_t6050) {
@@ -2774,6 +2870,9 @@ static int dwc3_apple_suspend(struct device *dev)
 	      dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_ENTER) :
 	      apple_t6040_atcphy_sleep_enter(appledwc->usb2_phy);
 	if (ret) {
+		dwc->dis_u2_susphy_quirk = appledwc->dt_dis_u2_susphy ||
+					   appledwc->hw->usb2_no_susphy;
+		dwc3_enable_susphy(dwc, true);
 		dev_err(dev, "PHY did not take the host through the sleep: %d, refusing it\n", ret);
 		return ret;
 	}
@@ -2864,7 +2963,7 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	struct dwc3_apple *appledwc;
 	int ret;
 
-	appledwc = devm_kzalloc(&pdev->dev, sizeof(*appledwc), GFP_KERNEL);
+	appledwc = devm_kzalloc_obj(&pdev->dev, *appledwc);
 	if (!appledwc)
 		return -ENOMEM;
 
@@ -2873,6 +2972,7 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	appledwc->hw = of_device_get_match_data(dev);
 	if (!appledwc->hw)
 		return -ENODEV;
+	appledwc->dt_dis_u2_susphy = device_property_read_bool(dev, "snps,dis_u2_susphy_quirk");
 	appledwc->dt_dis_u3_susphy = device_property_read_bool(dev, "snps,dis_u3_susphy_quirk");
 	appledwc->sleep_ddr = device_property_read_bool(dev, "apple,sleep-ddr");
 	appledwc->idle_rpm = dwc3_apple_idle_rpm(dev->of_node);
@@ -2967,6 +3067,9 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, dwc3_apple_pm_notifier_remove, appledwc);
 	if (ret)
 		return ret;
+	ret = devm_apple_sleep_deep_veto(dev, dwc3_apple_vetoes_deep);
+	if (ret)
+		return ret;
 	/*
 	 * Until the first cable there is no core to keep powered: let the controller
 	 * runtime-suspend, and its DARTs with it, so that its power domain can drop.
@@ -3049,7 +3152,9 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 			"Shutdown retains incomplete PHY/reset ownership: %d\n", ret);
 }
 
-static const struct dwc3_apple_hw dwc3_apple_t8103_hw = { };
+static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_host_pipe_reset = true,
+};
 
 static const struct dwc3_apple_hw dwc3_apple_t8132_hw = {
 	.host_first = true,
@@ -3064,6 +3169,7 @@ static const struct dwc3_apple_hw dwc3_apple_t8140_hw = {
 };
 
 static const struct dwc3_apple_hw dwc3_apple_t8142_hw = {
+	.usb2_no_susphy = true,
 	.usb3_no_u3 = true,
 };
 
@@ -3094,6 +3200,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
 	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
+	{ .compatible = "apple,t6031-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
 	{ .compatible = "apple,t8103-dwc3", .data = &dwc3_apple_t8103_hw },
@@ -3118,3 +3225,234 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_DESCRIPTION("DesignWare DWC3 Apple Silicon Glue Driver");
 MODULE_SOFTDEP("pre: xhci_plat_hcd");
+
+#if IS_ENABLED(CONFIG_USB_DWC3_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+
+struct dwc3_apple_pm_test_ctx {
+	struct dwc3_apple appledwc;
+	atomic_t stop_runs;
+	atomic_t start_runs;
+};
+
+static void dwc3_apple_pm_test_stop_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple,
+						   sleep_stop_work);
+	struct dwc3_apple_pm_test_ctx *ctx =
+		container_of(appledwc, struct dwc3_apple_pm_test_ctx, appledwc);
+
+	atomic_inc(&ctx->stop_runs);
+	complete_all(&appledwc->sleep_stop_done);
+}
+
+static void dwc3_apple_pm_test_start_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(to_delayed_work(work),
+						   struct dwc3_apple,
+						   sleep_start_work);
+	struct dwc3_apple_pm_test_ctx *ctx =
+		container_of(appledwc, struct dwc3_apple_pm_test_ctx, appledwc);
+
+	atomic_inc(&ctx->start_runs);
+}
+
+static void dwc3_apple_pm_test_hub_check(struct work_struct *work)
+{
+}
+
+static struct dwc3_apple_pm_test_ctx *
+dwc3_apple_pm_test_alloc(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx;
+	struct dwc3_apple *appledwc;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "dwc3-apple-pm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	appledwc = &ctx->appledwc;
+	appledwc->dev = dev;
+	mutex_init(&appledwc->lock);
+	spin_lock_init(&appledwc->sleep_pm_lock);
+	init_completion(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
+	INIT_WORK(&appledwc->sleep_stop_work, dwc3_apple_pm_test_stop_work);
+	INIT_DELAYED_WORK(&appledwc->sleep_start_work,
+			  dwc3_apple_pm_test_start_work);
+	INIT_DELAYED_WORK(&appledwc->hub_check, dwc3_apple_pm_test_hub_check);
+	appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+	appledwc->sleep_pm_online = true;
+	device_enable_async_suspend(dev);
+
+	return ctx;
+}
+
+static void dwc3_apple_pm_restore_prepare_and_post_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	dev_pm_syscore_device(appledwc->dev, true);
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_PREPARING);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_hibernate);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_FALSE(test,
+				   device_async_suspend_enabled(appledwc->dev));
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_EXPECT_FALSE(test, appledwc->dev->power.syscore);
+#endif
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->stop_runs), 1);
+
+	/* An aborted restore must re-enable async suspend and queue recovery. */
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_TRUE(test,
+				  device_async_suspend_enabled(appledwc->dev));
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_FINISHING);
+	flush_delayed_work(&appledwc->sleep_start_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 1);
+
+	cancel_delayed_work_sync(&appledwc->sleep_start_work);
+	cancel_work_sync(&appledwc->sleep_stop_work);
+}
+
+static void dwc3_apple_pm_restore_cancels_pending_start_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	/*
+	 * Simulate a controller stopped for an earlier sleep whose delayed
+	 * restart work has not run yet when PM_RESTORE_PREPARE arrives.
+	 */
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
+	appledwc->sleep_stopped = true;
+	queue_delayed_work(system_dfl_wq, &appledwc->sleep_start_work,
+			   msecs_to_jiffies(60000));
+
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_PREPARING);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stay_stopped);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_hibernate);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_FALSE(test,
+				   device_async_suspend_enabled(appledwc->dev));
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->stop_runs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 0);
+
+	/* Unwind on PM_POST_RESTORE re-enables async and schedules start_work. */
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_TRUE(test,
+				  device_async_suspend_enabled(appledwc->dev));
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_FINISHING);
+	flush_delayed_work(&appledwc->sleep_start_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 1);
+
+	cancel_delayed_work_sync(&appledwc->sleep_start_work);
+	cancel_work_sync(&appledwc->sleep_stop_work);
+}
+
+#ifdef CONFIG_BLOCK
+static void dwc3_apple_disk_test_submit_bio(struct bio *bio)
+{
+	bio_io_error(bio);
+}
+
+static const struct block_device_operations dwc3_apple_disk_test_fops = {
+	.owner = THIS_MODULE,
+	.submit_bio = dwc3_apple_disk_test_submit_bio,
+};
+
+static void dwc3_apple_disk_test_remove(void *data)
+{
+	struct gendisk *disk = data;
+
+	del_gendisk(disk);
+	put_disk(disk);
+}
+
+/* A disk below the port turns a deep sleep into a light one only while something uses it. */
+static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+	struct platform_device *xhci;
+	struct gendisk *disk;
+	struct file *file;
+
+	dev_set_drvdata(appledwc->dev, &appledwc->dwc);
+	xhci = kunit_platform_device_alloc(test, "dwc3-apple-disk-test", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, xhci);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, xhci), 0);
+	appledwc->dwc.xhci = xhci;
+	appledwc->state = DWC3_APPLE_HOST;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &dwc3_apple_disk_test_fops;
+	strscpy(disk->disk_name, "dwc3appletest", DISK_NAME_LEN);
+	if (device_add_disk(&xhci->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dwc3_apple_disk_test_remove, disk),
+			0);
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	/* Not a host any more: nothing of it to lose */
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	appledwc->state = DWC3_APPLE_HOST;
+	bdev_fput(file);
+	/* A kernel thread's last fput is deferred. */
+	flush_delayed_fput();
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+}
+#endif
+
+static struct kunit_case dwc3_apple_pm_test_cases[] = {
+	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
+	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
+#ifdef CONFIG_BLOCK
+	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
+#endif
+	{}
+};
+
+static struct kunit_suite dwc3_apple_pm_test_suite = {
+	.name = "dwc3-apple-pm",
+	.test_cases = dwc3_apple_pm_test_cases,
+};
+
+kunit_test_suite(dwc3_apple_pm_test_suite);
+#endif

@@ -83,7 +83,7 @@ enum m1_pmu_events {
 	M1_PMU_PERFCTR_INST_SIMD_ALU				= 0x9a,
 	M1_PMU_PERFCTR_INST_LDST				= 0x9b,
 	M1_PMU_PERFCTR_INST_BARRIER				= 0x9c,
-	M1_PMU_PERFCTR_UNKNOWN_9f				= 0x9f,
+	M1_PMU_PERFCTR_INST_SIMD_ALU_VEC			= 0x9f,
 	M1_PMU_PERFCTR_L1D_TLB_ACCESS				= 0xa0,
 	M1_PMU_PERFCTR_L1D_TLB_MISS				= 0xa1,
 	M1_PMU_PERFCTR_L1D_CACHE_MISS_ST			= 0xa2,
@@ -152,7 +152,7 @@ static const u16 m1_pmu_event_affinity[M1_PMU_PERFCTR_LAST + 1] = {
 	[M1_PMU_PERFCTR_INST_SIMD_ALU]				= BIT(7),
 	[M1_PMU_PERFCTR_INST_LDST]				= BIT(7),
 	[M1_PMU_PERFCTR_INST_BARRIER]				= ONLY_5_6_7,
-	[M1_PMU_PERFCTR_UNKNOWN_9f]				= BIT(7),
+	[M1_PMU_PERFCTR_INST_SIMD_ALU_VEC]			= BIT(7),
 	[M1_PMU_PERFCTR_L1D_CACHE_MISS_LD_NONSPEC]		= ONLY_5_6_7,
 	[M1_PMU_PERFCTR_L1D_CACHE_MISS_ST_NONSPEC]		= ONLY_5_6_7,
 	[M1_PMU_PERFCTR_L1D_TLB_MISS_NONSPEC]			= ONLY_5_6_7,
@@ -745,45 +745,94 @@ static void m1_pmu_disable_event(struct perf_event *event)
 	isb();
 }
 
-static irqreturn_t m1_pmu_handle_irq(struct arm_pmu *cpu_pmu)
+struct m1_pmu_irq_ops {
+	u64 (*read_overflow)(void);
+	void (*clear_iact)(void);
+	u64 (*event_update)(struct perf_event *event);
+	int (*event_set_period)(struct perf_event *event);
+	int (*event_overflow)(struct perf_event *event,
+			      struct perf_sample_data *data,
+			      struct pt_regs *regs);
+};
+
+static u64 m1_pmu_read_overflow(void)
 {
-	struct pmu_hw_events *cpuc = this_cpu_ptr(cpu_pmu->hw_events);
-	struct pt_regs *regs;
-	u64 overflow, state;
+	return read_sysreg_s(SYS_IMP_APL_PMSR_EL1);
+}
+
+static void m1_pmu_clear_iact(void)
+{
+	u64 state;
+
+	state = read_sysreg_s(SYS_IMP_APL_PMCR0_EL1);
+	state &= ~PMCR0_IACT;
+	write_sysreg_s(state, SYS_IMP_APL_PMCR0_EL1);
+	isb();
+}
+
+static const struct m1_pmu_irq_ops m1_pmu_hw_irq_ops = {
+	.read_overflow		= m1_pmu_read_overflow,
+	.clear_iact		= m1_pmu_clear_iact,
+	.event_update		= armpmu_event_update,
+	.event_set_period	= armpmu_event_set_period,
+	.event_overflow		= perf_event_overflow,
+};
+
+static irqreturn_t __m1_pmu_handle_irq(struct arm_pmu *cpu_pmu,
+				       struct pmu_hw_events *cpuc,
+				       struct pt_regs *regs,
+				       const struct m1_pmu_irq_ops *ops)
+{
+	u64 overflow;
+	bool handled = false;
 	int idx;
 
-	overflow = read_sysreg_s(SYS_IMP_APL_PMSR_EL1);
+	overflow = ops->read_overflow();
 	if (!overflow) {
 		/* Spurious interrupt? */
-		state = read_sysreg_s(SYS_IMP_APL_PMCR0_EL1);
-		state &= ~PMCR0_IACT;
-		write_sysreg_s(state, SYS_IMP_APL_PMCR0_EL1);
-		isb();
+		ops->clear_iact();
 		return IRQ_NONE;
 	}
-
-	cpu_pmu->stop(cpu_pmu);
-
-	regs = get_irq_regs();
 
 	for_each_set_bit(idx, cpu_pmu->cntr_mask, M1_PMU_NR_COUNTERS) {
 		struct perf_event *event = cpuc->events[idx];
 		struct perf_sample_data data;
 
-		if (!event)
+		if (!(overflow & BIT_ULL(idx)))
 			continue;
 
-		armpmu_event_update(event);
+		if (!event || (event->hw.state & PERF_HES_STOPPED))
+			continue;
+
+		if (!handled) {
+			cpu_pmu->stop(cpu_pmu);
+			handled = true;
+		}
+
+		ops->event_update(event);
 		perf_sample_data_init(&data, 0, event->hw.last_period);
-		if (!armpmu_event_set_period(event))
+		if (!ops->event_set_period(event))
 			continue;
 
-		perf_event_overflow(event, &data, regs);
+		ops->event_overflow(event, &data, regs);
+	}
+
+	if (!handled) {
+		ops->clear_iact();
+		return IRQ_NONE;
 	}
 
 	cpu_pmu->start(cpu_pmu);
 
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t m1_pmu_handle_irq(struct arm_pmu *cpu_pmu)
+{
+	struct pmu_hw_events *cpuc = this_cpu_ptr(cpu_pmu->hw_events);
+
+	return __m1_pmu_handle_irq(cpu_pmu, cpuc, get_irq_regs(),
+				   &m1_pmu_hw_irq_ops);
 }
 
 static u64 m1_pmu_read_counter(struct perf_event *event)
@@ -1011,15 +1060,15 @@ static void t8152_pmu_reset(void *info)
 	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
 }
 
-static int m1_pmu_set_event_filter(struct hw_perf_event *event,
-				   struct perf_event_attr *attr)
+static int m1_pmu_filter_modes(struct hw_perf_event *event,
+			       const struct perf_event_attr *attr,
+			       bool (*in_hyp)(void))
 {
 	unsigned long config_base = 0;
 
-	if (!attr->exclude_guest && !is_kernel_in_hyp_mode()) {
-		pr_debug("ARM performance counters do not support mode exclusion\n");
+	if (!attr->exclude_guest && !in_hyp())
 		return -EOPNOTSUPP;
-	}
+
 	if (!attr->exclude_kernel)
 		config_base |= M1_PMU_CFG_COUNT_KERNEL;
 	if (!attr->exclude_user)
@@ -1032,6 +1081,17 @@ static int m1_pmu_set_event_filter(struct hw_perf_event *event,
 	event->config_base = config_base;
 
 	return 0;
+}
+
+static int m1_pmu_set_event_filter(struct hw_perf_event *event,
+				   struct perf_event_attr *attr)
+{
+	int ret = m1_pmu_filter_modes(event, attr, is_kernel_in_hyp_mode);
+
+	if (ret)
+		pr_debug("ARM performance counters do not support mode exclusion\n");
+
+	return ret;
 }
 
 static int m1_pmu_init(struct arm_pmu *cpu_pmu, u32 flags)
@@ -1150,6 +1210,16 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/* The M3 Max (T6031) has the M3 Pro's Everest and Sawtooth cores. */
+static int m3_pmu_t6031_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6031_pmu";
+	return ret;
+}
+
 static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
 {
 	int ret = m3_pmu_init(cpu_pmu);
@@ -1231,6 +1301,7 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t6031-pmu",	.data = m3_pmu_t6031_init, },
 	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
 	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },

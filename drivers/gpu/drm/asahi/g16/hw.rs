@@ -92,15 +92,16 @@ pub(crate) struct Config {
     pub(crate) deep_sleep: bool,
     /// Where a deep sleep stops the firmware.
     pub(crate) sleep_stop: SleepStop,
-    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
-    /// (G15S, where the stop is left to the commit).
+    /// Whether a commit-time stop must avoid the ASC page and GFX word after idle.
     pub(crate) sleep_quiet_stop: bool,
-    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    /// The SRAM saved in `.prepare` and written back on restart.
     pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
     pub(crate) cross_engine_hold: bool,
+    /// Whether a VM's renders may run beside its own long compute ([`sizes::LONG_COMPUTE_EMA_US`]).
+    pub(crate) render_beside_long_compute: bool,
     /// Compute pipes one VM may occupy at once, from 1 to [`sizes::MAX_VM_COMPUTE_PIPES`].
     pub(crate) vm_compute_pipes: usize,
     /// Largest tile buffer a render command may use, in bytes per tile (sample size times
@@ -113,11 +114,20 @@ pub(crate) struct Config {
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
     /// (`max_mesh_workgroups`); 0 where nobody has measured it.
     pub(crate) max_mesh_workgroups: u32,
+    /// 4-KiB pages of a VM's shared compute UMA pool, in whole 2-MiB rows
+    /// ([`sizes::BASE_COMPUTE_SEEDS`], or [`sizes::T6031_COMPUTE_SEEDS`] on four clusters).
+    pub(crate) compute_seeds: u32,
+    /// 4-KiB pages of a VM's base render UMA pools, in whole 2-MiB rows
+    /// ([`sizes::BASE_RENDER_SEEDS`], or [`sizes::T6031_RENDER_SEEDS`] on T6031).
+    pub(crate) render_seeds: u32,
     /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
+    /// Default multi-cluster vertex-clustering mode when `g16_vertex_clustering` is `-1` (auto):
+    /// `0` = off, `1` = 32x32 1x utiles. Still overridable by the module parameter.
+    pub(crate) default_vertex_clustering: u32,
 }
 
-/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// SRAM in the "sgx" window that `.prepare` saves with the firmware running and the
 /// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SleepSram {
@@ -141,8 +151,46 @@ pub(crate) enum SleepStop {
 }
 
 impl Config {
+    /// Advertise and admit mesh output only with a qualified workgroup bound.
+    pub(crate) const fn supports_mesh_output(&self) -> bool {
+        self.gpu_generation >= 15 && self.max_mesh_workgroups > 0
+    }
+
+    /// G16G supports the depth-only ZLS mode. G15 shares this backend.
+    pub(crate) const fn supports_zls_depth_only(&self) -> bool {
+        self.gpu_generation == 16 && matches!(self.gpu_variant, crate::hw::GpuVariant::G)
+    }
+
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
+    }
+
+    /// Whether this multi-cluster GPU and TA register profile support clustered vertex tiling.
+    pub(crate) const fn supports_vertex_clustering(&self, abi: FwAbi) -> bool {
+        self.num_clusters > 1
+            && matches!(abi, FwAbi::V26B123G15S | FwAbi::V26B123G15C)
+            && cluster_meta_capacity(self.num_clusters) > 0
+    }
+
+    /// Effective vertex-clustering mode: negative parameter values (`-1`, default) select this
+    /// GPU's qualified default (`default_vertex_clustering`), while non-negative values override
+    /// it at boot or runtime.
+    pub(crate) const fn vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            self.default_vertex_clustering
+        } else {
+            param as u32
+        }
+    }
+}
+
+/// Per-pass clustering metadata buffer capacity (bytes) for a multi-cluster GPU, or zero when
+/// single-cluster or unsupported.
+pub(crate) const fn cluster_meta_capacity(num_clusters: u32) -> usize {
+    match num_clusters {
+        2 => client::CT_META_2C_SIZE as usize,
+        4 | 8 => client::CT_META_4C_SIZE as usize,
+        _ => 0,
     }
 }
 
@@ -150,10 +198,30 @@ const _: () = {
     let configs = [&t8132::CONFIG, &t6030::CONFIG, &t6031::CONFIG, &t8122::CONFIG];
     let mut i = 0;
     while i < configs.len() {
-        let pipes = configs[i].vm_compute_pipes;
+        let cfg = configs[i];
+        let pipes = cfg.vm_compute_pipes;
         assert!(pipes >= 1 && pipes <= sizes::MAX_VM_COMPUTE_PIPES);
+        assert!(cfg.render_seeds >= sizes::BASE_RENDER_SEEDS);
+        assert!(cfg.render_seeds % 512 == 0);
+        if cfg.render_seeds > sizes::BASE_RENDER_SEEDS {
+            assert!(!cfg.supports_render_scs);
+            assert!(!cfg.wide_render_scs());
+        }
         i += 1;
     }
+    assert!(t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
+    assert!(t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15C));
+    assert!(!t8132::CONFIG.supports_vertex_clustering(FwAbi::V25G83));
+    assert!(!t8132::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(!t8122::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
+    assert!(!t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(!t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(t6030::CONFIG.vertex_clustering_mode(-1) == 1);
+    assert!(t6030::CONFIG.vertex_clustering_mode(0) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(1) == 1);
+    assert!(t8132::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t8122::CONFIG.vertex_clustering_mode(-1) == 0);
 };
 
 /// The J713/J773g T8132 configuration. Hardware admission also checks the exact TEXT image.
@@ -302,6 +370,10 @@ pub(crate) mod t8132 {
         sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
+        // Measured on the J713 (26B123): as on the T8122, a render beside a 400 ms compute dispatch
+        // of the same VM can lose the device. Here a compute pipe stops and the firmware does not
+        // recover, so the GPU is gone until a reboot (linux#5583).
+        render_beside_long_compute: false,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
@@ -311,7 +383,10 @@ pub(crate) mod t8132 {
         // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
         // 0..28 KiB of shared memory.
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 0,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -494,6 +569,7 @@ pub(crate) mod t6030 {
         // 400 acceleration-structure cases with render scratch, no fault or recovery.
         supports_render_scs: true,
         cross_engine_hold: true,
+        render_beside_long_compute: true,
         // Measured on the J516s (G15S B1, firmware 26B123): while one VM has compute on two
         // pipes at once, a pipe stops completing and the firmware recovers the GPU about half
         // a second later (linux#5416). With one pipe per VM the same loads run clean, and
@@ -507,18 +583,21 @@ pub(crate) mod t6030 {
         // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
         // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
         // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 1,
     };
 
-    const LAYOUT: FwLayout = FwLayout {
+    pub(crate) const LAYOUT: FwLayout = FwLayout {
         name: "26B123 G15S",
         segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
         text_size: 0x60000,
         data_size: 0x134000,
         abi: super::FwAbi::V26B123G15S,
-        initdata: Some(&initdata::G15S_26B123),
+        initdata: &initdata::G15S_26B123,
         scratch: Scratch {
             register: HOST_BLOCK,
             // The G15S scratch window leaves an unmapped guard page at VA +0x14000 while the
@@ -587,17 +666,18 @@ pub(crate) mod t6030 {
     ];
 }
 
-/// T6031 (G15C, M3 Max) on 26B123: admission only. The handoff, the loaded image, the hardware
-/// identity and the shape of the ADT's performance states are known, and [`LAYOUT`] refuses the
-/// start until the rest is. The 14.x firmware stays with the G15 backend, which needs no handoff
-/// marker.
+/// T6031 (G15C, M3 Max), the T6030's start on the 26B123 G15C image. What its four clusters change
+/// is in the InitData ([`initdata::G15C_26B123`]) and in the compute and fragment values of
+/// [`FwAbi::V26B123G15C`](super::FwAbi). The 14.x firmware stays with the G15 backend, which needs
+/// no handoff marker.
 ///
 /// The image is build b000 of `armfw_g15c.im4p` in Apple's 26B123 restore image, the build a J516c
 /// reports as loaded (LC_UUID 72FEEEBD-EBEE-3556-99FE-9CF5922235F2). Its segments have the G15S
 /// image's sizes and its boot-filled records the same shape. `tools/asahi/agx-firmware-digest.py`
 /// prints the digest from the same file.
 pub(crate) mod t6031 {
-    use super::{Config, FirmwareBuild, FwLayout, HwId, Scratch, FW_26B123, HOST_BLOCK, UPPER};
+    use super::super::fw::initdata;
+    use super::{Config, FirmwareBuild, FwLayout, HwId, UPPER};
 
     pub(crate) const CONFIG: Config = Config {
         chip_id: 0x6031,
@@ -637,47 +717,61 @@ pub(crate) mod t6031 {
         prepare_pmp: false,
         // `ps_gfx` in t6031-pmgr.dtsi.
         power_offset: 0x110,
-        // Not known on this GPU, and unused while `LAYOUT` refuses the start.
-        fault_banks: 0,
+        // The two the G15 backend reads at every receipt on a J516c.
+        fault_banks: 2,
+        // The firmware programs the block itself (it is in the register map, unlike G15S's).
         axi2af: false,
-        host_block_zero_order: &[],
+        // The host block holds the same twelve rings in front of the same device-control word
+        // as on T6030, whose start clears these words.
+        host_block_zero_order: super::t6030::CONFIG.host_block_zero_order,
         host_block_ready: false,
-        deep_sleep: false,
+        deep_sleep: true,
+        // An idled G15C needs a real wake. Keep it running until sleep is committed.
         sleep_stop: super::SleepStop::Commit,
         sleep_quiet_stop: false,
-        sleep_sram: None,
+        sleep_sram: Some(super::SleepSram {
+            start: 0xd60000,
+            save: 0x20000,
+            restore: 0x14000,
+        }),
         supports_render_scs: false,
         cross_engine_hold: true,
-        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
+        render_beside_long_compute: true,
+        // Multi-cluster G15 26B123 shares T6030's compute pipe scheduler: while one VM has
+        // compute on two pipes at once, a pipe stops completing and the firmware recovers the
+        // GPU about half a second later (linux#5416). Keep each VM on one compute pipe as on
+        // T6030; compute of different VMs still runs side by side on their own pipes.
+        vm_compute_pipes: 1,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
+        // On J516c (26B123), commands of four or more unbarriered dispatches stall from the
+        // second submission with a 32 MiB pool; builds with 128 MiB pools ran them.
+        compute_seeds: super::sizes::T6031_COMPUTE_SEEDS,
+        // Measured on J516c (T6031 / G15C B2, firmware 26B123): clustered vertex tiling faults
+        // pair-0 TA (event 0x70) immediately at 8192 active seeds (32 MiB), while 32768 active
+        // seeds (128 MiB, placed in the standard render SCS windows) runs 60 s of vkmark vertex
+        // cleanly at 10219 fps with 0 faults, matching the 128 MiB compute UMA pool.
+        render_seeds: super::sizes::T6031_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        // Measured on J516c (T6031 / G15C B2, firmware 26B123): clustered vertex tiling hangs
+        // pair-0 TA in <3 s under vkmark --winsys headless, while clustering off passes all 12
+        // scenes cleanly for 120 s (score 9677, 0 errors). Keep off by default until 4-cluster
+        // tiling is fixed; still overridable via g16_vertex_clustering=1..3.
+        default_vertex_clustering: 0,
     };
 
-    /// Only what identifies the handoff and the image: the rest of a start is not known.
+    /// 26B123 G15C: G15S's segments, start and host block with its own InitData.
     pub(crate) const LAYOUT: FwLayout = FwLayout {
         name: "26B123 G15C",
         segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
         text_size: 0x60000,
         data_size: 0x134000,
-        abi: super::FwAbi::V26B123G15S,
-        initdata: None,
-        scratch: Scratch {
-            register: HOST_BLOCK,
-            spans: &[],
-            pointer: 0,
-        },
-        powered: None,
-        idle_power_off: false,
-        // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
-        // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
-        unmeasured: &[
-            "how HW data takes the four clusters' voltages and the CS and AFR states",
-            "the compute and render register values that scale with the cluster count",
-            "the host block, fault banks and sleep sequence of this GPU",
-        ],
-        ..FW_26B123
+        abi: super::FwAbi::V26B123G15C,
+        initdata: &initdata::G15C_26B123,
+        // `powered` is G15S's: this image records the power state at the same place of the
+        // handoff page. Deep sleep is off (`idle_power_off: false` inherited from `t6030::LAYOUT`).
+        ..super::t6030::LAYOUT
     };
 
     /// What iBoot writes into the 26B123 G15C b000 TEXT it loads: the two header fields, the
@@ -806,13 +900,20 @@ pub(crate) mod t8122 {
         // queries with render scratch run clean. T6030 is not measured yet.
         supports_render_scs: true,
         cross_engine_hold: true,
+        // Measured on the J615 and J613 (26B123): a render beside a long (100 ms and up) compute
+        // dispatch of the same VM ends in a shader read fault and a lost device (linux#5407).
+        // With the two kept apart the same work runs clean, and short dispatches never fail.
+        render_beside_long_compute: false,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
         // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
         max_mesh_workgroups: 128,
+        compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
+        render_seeds: super::sizes::BASE_RENDER_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        default_vertex_clustering: 0,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
@@ -821,7 +922,7 @@ pub(crate) mod t8122 {
         name: "26B123 G15G",
         segment_vas: &[UPPER, UPPER + 0x64000, UPPER + 0x118000],
         data_size: 0xbc000,
-        initdata: Some(&initdata::G15G_26B123),
+        initdata: &initdata::G15G_26B123,
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
@@ -913,6 +1014,8 @@ pub(crate) enum FwAbi {
     V25G83,
     V26B123,
     V26B123G15S,
+    /// [`Self::V26B123G15S`] with the compute and fragment values of four clusters.
+    V26B123G15C,
 }
 
 impl FwAbi {
@@ -922,7 +1025,7 @@ impl FwAbi {
     /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
     /// launch and does not report it.
     pub(crate) const fn compute_ti_spill_launch(self) -> bool {
-        matches!(self, Self::V26B123G15S)
+        matches!(self, Self::V26B123G15S | Self::V26B123G15C)
     }
 
     /// Offset of the table installed in root[1] after startup, and the
@@ -930,7 +1033,7 @@ impl FwAbi {
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
         match self {
             Self::V25G83 | Self::V26B123 => (4 * PAGE, 0x00200000000004cb),
-            Self::V26B123G15S => (3 * PAGE, 0x403),
+            Self::V26B123G15S | Self::V26B123G15C => (3 * PAGE, 0x403),
         }
     }
 }
@@ -1032,9 +1135,8 @@ pub(crate) struct FwLayout {
     pub(crate) data_size: u64,
     /// The firmware ABI of the builds this layout holds.
     pub(crate) abi: FwAbi,
-    /// InitData wire layout, including the version word of this firmware image; `None` until
-    /// known, which refuses the firmware.
-    pub(crate) initdata: Option<&'static super::fw::initdata::Layout>,
+    /// InitData wire layout, including the version word of this firmware image.
+    pub(crate) initdata: &'static super::fw::initdata::Layout,
     pub(crate) scratch: Scratch,
     /// Every leaf the boot loader builds in the firmware's own page tables, in VA order, and
     /// the only leaves cold admission accepts (none: the firmware builds its own tree at
@@ -1068,9 +1170,6 @@ impl FwLayout {
     /// firmware can be started.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = &'static str> {
         [
-            self.initdata
-                .is_none()
-                .then_some("the InitData version, HW data and register map the firmware takes"),
             self.leaves
                 .is_none()
                 .then_some("the leaves the boot loader builds in the firmware page tables"),
@@ -1084,7 +1183,6 @@ impl FwLayout {
         ]
         .into_iter()
         .flatten()
-        .chain(self.unmeasured.iter().copied())
     }
 }
 
@@ -1097,7 +1195,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     text_size: 0x60000,
     data_size: 0x13c000,
     abi: FwAbi::V25G83,
-    initdata: Some(&super::fw::initdata::V25G83),
+    initdata: &super::fw::initdata::V25G83,
     scratch: T8132_SCRATCH,
     leaves: Some(&[
         Leaves {
@@ -1162,7 +1260,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     text_size: 0x64000,
     data_size: 0xd8000,
     abi: FwAbi::V26B123,
-    initdata: Some(&super::fw::initdata::V26B123),
+    initdata: &super::fw::initdata::V26B123,
     scratch: T8132_SCRATCH,
     // The firmware builds its own tree at start; admit only an empty tree.
     leaves: Some(&[]),
@@ -1180,6 +1278,15 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     idle_power_off: true,
     unmeasured: &[],
 };
+
+impl Config {
+    /// Select one device-wide client map before any persistent PB records are allocated.
+    /// Four-cluster chips (e.g. G15C) use the wider render SCS window when render scratch is
+    /// enabled; even partially fused parts share the same map.
+    pub(crate) const fn wide_render_scs(&self) -> bool {
+        self.supports_render_scs && self.num_clusters >= 4
+    }
+}
 
 /// User VA range reported as `vm_start..vm_end`: 42 bits with the final two pages excluded.
 pub(crate) const USER_RANGE: Range<u64> = 0x4000..0x3ffffff8000;
@@ -1330,6 +1437,13 @@ pub(crate) mod client {
             EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
         }
     }
+    // A shared compute UMA pool of more than the base seeds, its freelist and its pool table,
+    // one 136 MiB window each from 0x7080000000, in place of the 33 MiB windows of
+    // `compute_base(2..)` a VM of such a GPU never uses, below the extension unit records.
+    pub(crate) const LARGE_COMPUTE_STRIDE: u64 = 0x08800000;
+    pub(crate) const fn large_compute_pool(k: u64) -> u64 {
+        compute_base(2) + k * LARGE_COMPUTE_STRIDE
+    }
     pub(crate) const WORK_PAGE: u64 = 0x7000100000;
     pub(crate) const WORK_OFF: u64 = 0;
     pub(crate) const CWORK_STRIDE: u64 = 0x4000;
@@ -1381,16 +1495,36 @@ pub(crate) mod client {
     }
     /// Kernel-placed client objects (PB page lists, `Objects::alloc_dynamic_client`).
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
-    /// SCS pool windows: each holds one SCS-capable UMA pool and, right after it, its freelist
-    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
-    /// window, the SCS render allocators' two follow the PB heap window
-    /// ([`SCS_RENDER_POOLS`]).
+    // The wide profile gives the first allocator both standard render windows. The
+    // second starts after the last extension pass and leaves 80 MiB for guarded PB
+    // page lists. Compute windows, the PB heap and context-0 aliases never move.
+    pub(crate) const WIDE_RENDER_WINDOW: u64 = 0x20000000;
+    const SECOND_RENDER_POOL: u64 = 0x703b000000;
+    pub(crate) const fn render_scs_pool(k: u64, wide: bool) -> u64 {
+        if wide && k == 1 {
+            SECOND_RENDER_POOL
+        } else {
+            scs_render_pool(k)
+        }
+    }
+    pub(crate) const fn dynamic(wide: bool) -> Range<u64> {
+        if wide {
+            SECOND_RENDER_POOL + WIDE_RENDER_WINDOW..DYNAMIC.end
+        } else {
+            DYNAMIC
+        }
+    }
+
+    /// Standard SCS windows hold a UMA pool immediately followed by its freelist
+    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the
+    /// extension compute pool window (`compute_base(2)`), and the SCS render allocators' two
+    /// follow the PB heap window ([`SCS_RENDER_POOLS`]) up to [`CT`].
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
     /// One window holds a render pool for both stages of Mesa's ray-query layout
     /// (`0x0130000060010070`, 989 pages per core) on the most cores of a configuration that
     /// takes render scratch: the T6030's 20 core slots need 95 rows (190 MiB) and the 4-MiB
-    /// freelist. Two windows fit before the CT window, and two between the PB heap window and
-    /// the context-0 work range of lower aliases (0x70f1000000, `Objects::alloc_private_in`).
+    /// freelist. Two windows fit before `compute_base(2)`, and two between the PB heap window
+    /// and [`CT`] (below the context-0 work range of lower aliases at `0x70f1000000`).
     pub(crate) const SCS_POOL_WINDOW: u64 = 0x10000000;
     pub(crate) const SCS_RENDER_POOLS: u64 = PB_HEAP + PB_HEAP_SIZE;
     pub(crate) const fn scs_compute_pool(k: u64) -> u64 {
@@ -1436,6 +1570,12 @@ pub(crate) mod client {
     pub(crate) const AUX: u64 = 0x7020160000;
     pub(crate) const AUX_STRIDE: u64 = WORK_STRIDE;
     pub(crate) const SCENE_LIST: u64 = 0x7020180000;
+    /// Per-pass clustered tiling metadata (M2, M3, M4, M1) placed between `SCENE_LIST`
+    /// (`+0x180000..+0x190000`) and `TPC` (`+0x400000`), shared by base and extension pass slots.
+    pub(crate) const CT_META: u64 = 0x70201a0000;
+    pub(crate) const CT_META_2C_SIZE: u64 = 0x4000;
+    pub(crate) const CT_META_4C_SIZE: u64 = 0x10000;
+    pub(crate) const CT_META_MAX_SIZE: u64 = CT_META_4C_SIZE;
     pub(crate) const TPC: u64 = 0x7020400000;
     pub(crate) const TPC_SIZE: u64 = 0x1000000;
     pub(crate) const TILEMAP: u64 = 0x7021400000;
@@ -1466,9 +1606,11 @@ pub(crate) mod client {
             pass_base(i) + EXT_TILEMAP_OFF
         }
     }
-    pub(crate) const CT: u64 = 0x7080000000;
-    pub(crate) const CT_STRIDE: u64 = 0x1000000;
-    pub(crate) const CT_SIZE: u64 = 0x400000;
+    /// Per-VM 64-segment clustered tilemap buffer (`0x1c041`/`0x1c9d0`), placed in the 16 MiB
+    /// window between the render SCS pools (`..0x70f0000000`) and the context-0 lower work
+    /// aperture (`0x70f1000000..`). Holds geometries up to 4K 16x16 utiles.
+    pub(crate) const CT: u64 = 0x70f0000000;
+    pub(crate) const CT_SIZE: u64 = 0x1000000;
 }
 
 /// Sizes and counts of the engine's objects.
@@ -1542,8 +1684,9 @@ pub(crate) mod sizes {
     const _: () = assert!(WARM_PB_SLOTS >= BASE_PB_SLOTS);
     const _: () = assert!(MAX_VM_PB_SLOTS >= BASE_PB_SLOTS && MAX_VM_PB_SLOTS <= 6);
     const _: () = assert!(PB_SLOTS <= 32);
-    const _: () =
-        assert!(super::client::compute_context(1) + 0x40000 <= super::client::render_base(4));
+    const _: () = assert!(
+        super::client::compute_context(1) + CONTEXT_STORE_MAX <= super::client::render_base(4)
+    );
     const _: () =
         assert!(super::client::render_descriptor(3) + 0x4000 <= super::client::FS_WORK_PAGE);
     const _: () =
@@ -1587,6 +1730,12 @@ pub(crate) mod sizes {
     const _: () = assert!(super::client::pass_base(RENDER_SLOTS as u64) <= 0x7040000000);
     pub(crate) const CT_BUFS: usize = 0;
     pub(crate) const CLUSTER_PB_PAGES: u32 = 0x3c;
+    /// Free parameter-buffer pages (`0x1c9a8`) of a clustered TA pass: `28 + 16 * clusters`
+    /// (`0x3c` for 2 clusters, `0x5c` for 4 clusters).
+    pub(crate) const fn clustered_pb_pages(num_clusters: u32) -> u64 {
+        0x1c + 0x10 * num_clusters as u64
+    }
+    const _: () = assert!(clustered_pb_pages(2) == CLUSTER_PB_PAGES as u64);
     pub(crate) const MAX_ATTACHMENTS: usize = 16;
     pub(crate) const MAX_CLIENT: usize = 512;
     pub(crate) const PB_PAGES: u32 = 8192;
@@ -1597,6 +1746,9 @@ pub(crate) mod sizes {
     /// hardware UMA slots, compute only behind its own VM's work, while cold `InitBM` renders
     /// and recovery paths drain. Bounded by channel ahead limit (`AHEAD_RECORDS = 128`).
     pub(crate) const FLIGHTS: usize = 64;
+    /// The largest context store of a compute unit (four clusters), which every unit's interval
+    /// has room for.
+    pub(crate) const CONTEXT_STORE_MAX: u64 = 0x80000;
     /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
     /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
     /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,
@@ -1623,9 +1775,9 @@ pub(crate) mod sizes {
             <= super::client::EXT_COMPUTE_REC_BASE
     );
     const _: () =
-        assert!(super::client::compute_context(2) + 0x40000 <= super::client::compute_preempt(3));
+        assert!(super::client::compute_context(2) + CONTEXT_STORE_MAX <= super::client::compute_preempt(3));
     const _: () = assert!(
-        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + CONTEXT_STORE_MAX
             <= super::client::scs_compute_records(0)
     );
     const _: () = assert!(SCS_COMPUTE_UNITS <= COMPUTE_UMA_SLOTS);
@@ -1642,10 +1794,30 @@ pub(crate) mod sizes {
     );
     /// Bytes of a base UMA pool (its seeds of 4 KiB).
     pub(crate) const POOL_BYTES: u64 = 0x2000000;
+    /// Pages of a shared compute UMA pool: 32 MiB, and 128 MiB on the T6031.
+    pub(crate) const BASE_COMPUTE_SEEDS: u32 = 8192;
+    pub(crate) const T6031_COMPUTE_SEEDS: u32 = 32768;
+    /// Pages of a VM's base render UMA pools: 32 MiB, and 128 MiB on the T6031.
+    pub(crate) const BASE_RENDER_SEEDS: u32 = 8192;
+    pub(crate) const T6031_RENDER_SEEDS: u32 = 32768;
+    /// Client VA windows of a VM's shared compute UMA pools of `seeds` pages, each used once:
+    /// a quarantine moves the VM to the next.
+    pub(crate) const fn compute_uma_windows(seeds: u32) -> usize {
+        if seeds > BASE_COMPUTE_SEEDS {
+            LARGE_COMPUTE_UMA_WINDOWS
+        } else {
+            COMPUTE_UMA_WINDOWS
+        }
+    }
+    pub(crate) const LARGE_COMPUTE_UMA_WINDOWS: usize = 6;
+    const _: () = assert!(
+        super::client::large_compute_pool(LARGE_COMPUTE_UMA_WINDOWS as u64)
+            <= super::client::EXT_COMPUTE_REC_BASE
+    );
     const _: () = assert!(
         super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
             + super::client::COMPUTE_CONTEXT_OFF
-            + 0x40000
+            + CONTEXT_STORE_MAX
             <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
             && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
                 <= super::client::PB_HEAP
@@ -1663,17 +1835,32 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit, between the dynamic range and the CT window, and one per
-    // SCS render allocator, after the PB heap window in the client aperture (the ray-tracing host
-    // test checks they end below the context-0 work range of lower aliases).
+    // One window per SCS compute unit, between the dynamic range and extension compute pools,
+    // one per standard render allocator after the PB heap window up to `CT`, and `CT` below the
+    // context-0 work range of lower aliases (`0x70f1000000`).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64) <= super::client::CT
+            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
+                <= super::client::compute_base(2)
             && super::client::pb_heap(1) <= super::client::scs_render_pool(0)
-            && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
-                <= super::client::CLIENT_APERTURE.end
+            && super::client::scs_render_pool(BASE_PB_SLOTS as u64) <= super::client::CT
+            && super::client::CT + super::client::CT_SIZE <= 0x70f1000000
+            && super::client::CT + super::client::CT_SIZE <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
+            && super::client::SCENE_LIST + 0x10000 <= super::client::CT_META
+            && super::client::CT_META + super::client::CT_META_MAX_SIZE <= super::client::TPC
     );
+    const _: () = {
+        use super::client as c;
+        assert!(BASE_PB_SLOTS == 2);
+        assert!(c::pass_base(RENDER_SLOTS as u64) <= c::render_scs_pool(1, true));
+        assert!(c::render_scs_pool(1, true) + c::WIDE_RENDER_WINDOW <= c::dynamic(true).start);
+        assert!(c::dynamic(true).start >= c::DYNAMIC.start);
+        assert!(c::dynamic(true).end - c::dynamic(true).start >= 80 << 20);
+        assert!(c::pb_heap(1) <= c::render_scs_pool(0, true));
+        assert!(c::render_scs_pool(0, true) + c::WIDE_RENDER_WINDOW <= c::CT);
+        assert!(c::CT + c::CT_SIZE <= 0x70f1000000);
+    };
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
     pub(crate) const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;
     /// Maximum commands accumulated in a busy-state horizon micro-coalescing batch before
@@ -1692,6 +1879,16 @@ pub(crate) mod sizes {
     /// It is the same crossover as [`COMPUTE_HEAVY_EMA_US`], so a queue the probe promotes
     /// stays heavy once its retired dispatches feed the EWMA.
     pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = COMPUTE_HEAVY_EMA_US as u64 * 1000;
+    /// Where renders must not run beside long compute
+    /// ([`super::Config::render_beside_long_compute`]): a queue whose retired dispatches average
+    /// this (microseconds) or more sends long compute. On the J615, 25 ms dispatches run clean
+    /// beside renders and 100 ms ones do not. One dispatch that long takes any queue over it.
+    pub(crate) const LONG_COMPUTE_EMA_US: u32 = 50_000;
+    /// The same for a dispatch that has run this long (nanoseconds), on any queue whose recent
+    /// ones took less than half of it.
+    pub(crate) const LONG_COMPUTE_INFLIGHT_NS: u64 = 10_000_000;
+    /// After long compute retires there, other ready work goes before the next one for this long.
+    pub(crate) const LONG_COMPUTE_GAP_NS: u64 = 50_000_000;
     /// Jobs admitted to the engine per logical queue: enough to keep deep queues (`d=64`)
     /// queued back to back without scheduler backpressure stalls; exact prior-command
     /// dependencies still gate each one.
@@ -1733,4 +1930,42 @@ pub(crate) mod tuning {
     pub(crate) const EARLY_WAKE: bool = true;
     /// Scheduler timeout per job, ms; the engine's deadlines own failure (always "no hang").
     pub(crate) const SCHED_TIMEOUT_MS: u32 = 3000;
+}
+
+#[cfg(CONFIG_KUNIT)]
+#[kernel::macros::kunit_tests(asahi_g16_hw_render_uma)]
+mod hw_render_uma_tests {
+    use super::*;
+    use crate::g16::{pools::base_render_placement, slots::Placement};
+
+    #[test]
+    fn t6031_uses_128m_render_uma_in_scs_windows_others_unchanged() {
+        assert_eq!(t6031::CONFIG.render_seeds, sizes::T6031_RENDER_SEEDS);
+        assert!(!t6031::CONFIG.supports_render_scs);
+        assert!(!t6031::CONFIG.wide_render_scs());
+        assert_eq!(
+            base_render_placement(
+                t6031::CONFIG.render_seeds,
+                t6031::CONFIG.supports_render_scs,
+                t6031::CONFIG.wide_render_scs(),
+            ),
+            Ok(Placement::Scs {
+                seeds: sizes::T6031_RENDER_SEEDS,
+            })
+        );
+        // Keep the #6733 default-off stopgap until full qualification completes.
+        assert_eq!(t6031::CONFIG.default_vertex_clustering, 0);
+
+        for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
+            assert_eq!(cfg.render_seeds, sizes::BASE_RENDER_SEEDS);
+            assert_eq!(
+                base_render_placement(
+                    cfg.render_seeds,
+                    cfg.supports_render_scs,
+                    cfg.wide_render_scs(),
+                ),
+                Ok(Placement::Base)
+            );
+        }
+    }
 }

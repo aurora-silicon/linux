@@ -579,6 +579,289 @@ static void scale_overflow_and_degenerate_inputs(struct kunit *test)
 							 DCP_SCALE_MAX_SYNTH_MODES), 0U);
 }
 
+static void scale_underscan(struct kunit *test)
+{
+	struct dcp_scale_viewport vp = { 0, 0, 3840, 2160 };
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 1920, 1080);
+	struct dcp_rect dst, full, src;
+	u32 virt;
+
+	/* The borders asked for, or 1/32 and 16 pixels, up to 1/8 per side. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 128), 128U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 0), 136U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(640, 128), 80U);
+
+	/* A full screen picture gets the borders, and its corners map to theirs. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 128, 108), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 128U);
+	KUNIT_EXPECT_EQ(test, vp.y, 108U);
+	KUNIT_EXPECT_EQ(test, vp.w, 3584U);
+	KUNIT_EXPECT_EQ(test, vp.h, 1944U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_map_dst_rect(&vp, 3840, 2160, 1920, 1080,
+						     3840, 2160, &dst), 0);
+	KUNIT_EXPECT_EQ(test, dst.x, 1920U);
+	KUNIT_EXPECT_EQ(test, dst.y, 1080U);
+	KUNIT_EXPECT_EQ(test, dst.x + dst.w, 3712U);
+	KUNIT_EXPECT_EQ(test, dst.y + dst.h, 2052U);
+
+	/* A pillarboxed picture keeps its place inside the smaller area. */
+	vp = (struct dcp_scale_viewport){ 480, 0, 2880, 2160 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 120, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 570U);
+	KUNIT_EXPECT_EQ(test, vp.w, 2700U);
+	KUNIT_EXPECT_EQ(test, vp.h, 2160U);
+
+	/* A picture at the smallest scale already gets no borders. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 1920, 1920, 76), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 3840, 3840, 128), 128U);
+	for (virt = 1920; virt <= 3840; virt++) {
+		u32 b = dcp_scale_limit_border(virt, 1440, 1920, 128);
+
+		vp = (struct dcp_scale_viewport){ 240, 0, 1440, 1080 };
+		KUNIT_ASSERT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, b, 0), 0);
+		if (virt <= 2880)
+			KUNIT_ASSERT_TRUE(test, vp.w * 2 >= virt);
+	}
+
+	/* The smallest plane keeps its size, on the display. */
+	src = (struct dcp_rect){ .w = 32, .h = 32 };
+	full = (struct dcp_rect){ .x = 1888, .y = 100, .w = 32, .h = 32 };
+	dst = (struct dcp_rect){ .x = 1900, .y = 100, .w = 29, .h = 29 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.x, 1888U);
+	KUNIT_EXPECT_EQ(test, dst.y, 100U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+
+	/* A plane at half its source size already keeps that size too. */
+	src = (struct dcp_rect){ .w = 640, .h = 360 };
+	full = (struct dcp_rect){ .x = 0, .y = 0, .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 320U);
+	KUNIT_EXPECT_EQ(test, dst.h, 180U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 1920, 1080, &lim), 0);
+
+	/* An upscaled plane is free to shrink. */
+	src = (struct dcp_rect){ .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 295U);
+	KUNIT_EXPECT_EQ(test, dst.h, 164U);
+
+	/* No borders change nothing; borders that leave no picture are refused. */
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.w, 1920U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 960, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1280, 1080, 0, 0), -EINVAL);
+}
+
+/*
+ * On a 2x mode the cursor stays at every position, also cut by an edge. Only
+ * its last column alone at the right edge covers no whole panel pixel.
+ */
+static void scale_cursor_2x_edges(struct kunit *test)
+{
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 2560, 1664);
+	const int virt_w = 5120, virt_h = 3328, y = 1000;
+	struct dcp_scale_viewport vp;
+	struct dcp_rect src, dst;
+	const u32 pad = 64;
+	int size, x;
+
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(virt_w, virt_h, 2560, 1664,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	for (size = 64; size <= 256; size *= 2) {
+		unsigned int hidden = 0, bad = 0;
+
+		for (x = 1 - size; x < virt_w - 1; x++) {
+			int x1 = x < 0 ? 0 : x;
+			int x2 = x + size > virt_w ? virt_w : x + size;
+
+			if (!dcp_scale_cursor_rects(&vp, virt_w, virt_h, 2560, 1664,
+						    0, &lim, x1, y, x2, y + size,
+						    pad + x1 - x, pad, x2 - x1, size,
+						    x1 > x, x2 < x + size, false, false,
+						    pad, size + 2 * pad, size + 2 * pad,
+						    &src, &dst)) {
+				hidden++;
+				continue;
+			}
+			if (dcp_scale_validate_hw_rect(&src, &dst, 2560, 1664, &lim) ||
+			    src.x + src.w > size + 2 * pad)
+				bad++;
+		}
+		KUNIT_EXPECT_EQ(test, hidden, 0U);
+		KUNIT_EXPECT_EQ(test, bad, 0U);
+	}
+}
+
+static void scale_cursor_rects(struct kunit *test)
+{
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 3024, 1986);
+	struct dcp_scale_viewport vp;
+	struct dcp_rect src, dst;
+	const u32 pad = 64;
+
+	/* 2420x1588 -> 3024x1986 (K114s repro mode, ~1.25x upscale). */
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(2420, 1588, 3024, 1986,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 2420, 1588, 3024, 1986,
+						       0, &lim,
+						       100, 100, 164, 164,
+						       pad, pad, 64, 64,
+						       false, false, false, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, src.x, pad);
+	KUNIT_EXPECT_EQ(test, src.y, pad);
+	KUNIT_EXPECT_EQ(test, src.w, 64U);
+	KUNIT_EXPECT_EQ(test, src.h, 64U);
+	KUNIT_EXPECT_EQ(test, dst.x, 125U);
+	KUNIT_EXPECT_EQ(test, dst.y, 125U);
+	KUNIT_EXPECT_EQ(test, dst.w, 80U);
+	KUNIT_EXPECT_EQ(test, dst.h, 80U);
+
+	/* Clipped top-left cursor on 2420x1588 expands right/down to 32x32. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 2420, 1588, 3024, 1986,
+						       0, &lim,
+						       0, 0, 4, 4,
+						       pad + 60, pad + 60, 4, 4,
+						       true, false, true, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, src.x, pad + 60);
+	KUNIT_EXPECT_EQ(test, src.y, pad + 60);
+	KUNIT_EXPECT_EQ(test, dst.x, 0U);
+	KUNIT_EXPECT_EQ(test, dst.y, 0U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 3024, 1986, &lim), 0);
+
+	/* Downscaled 5040x3312 -> 3024x1986 edge cursor needs >32 px shadow pad. */
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(5040, 3312, 3024, 1986,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 5040, 3312, 3024, 1986,
+						       0, &lim,
+						       0, 0, 4, 4,
+						       pad + 60, pad + 60, 4, 4,
+						       true, false, true, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.x, 0U);
+	KUNIT_EXPECT_EQ(test, dst.y, 0U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+	KUNIT_EXPECT_TRUE(test, src.w > 36U);
+	KUNIT_EXPECT_TRUE(test, src.x + src.w <= 64 + 2 * pad);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 3024, 1986, &lim), 0);
+
+	/* Clipped right-edge cursor on 5040x3312 pads left inside shadow border. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 5040, 3312, 3024, 1986,
+						       0, &lim,
+						       5036, 100, 5040, 164,
+						       pad, pad, 4, 64,
+						       false, true, false, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.x, 2992U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_TRUE(test, src.x < pad);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 3024, 1986, &lim), 0);
+
+	/* Dual-pipe split in physical coordinates straddled by a scaled cursor. */
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(2420, 1588, 3024, 1986,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 2420, 1588, 3024, 1986,
+						       1512, &lim,
+						       1200, 100, 1264, 164,
+						       pad, pad, 64, 64,
+						       false, false, false, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_TRUE(test, dst.x <= 1512U - 32U);
+	KUNIT_EXPECT_TRUE(test, dst.x + dst.w >= 1512U + 32U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 3024, 1986, &lim), 0);
+
+	/* Letterboxed viewport keeps a clipped top-edge cursor inside vp. */
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(1920, 1080, 2560, 1664,
+							 DRM_MODE_SCALE_ASPECT, &vp), 0);
+	lim = dcp_scale_limits_init(0, 2560, 1664);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 2560, 1664,
+						       0, &lim,
+						       100, 0, 164, 4,
+						       pad, pad + 60, 64, 4,
+						       false, false, true, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.y, vp.y);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+	KUNIT_EXPECT_EQ(test, src.y, pad + 60);
+
+	/* Centered 1:1 mode shifts cursor by viewport origin without scaling. */
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(1920, 1080, 2560, 1664,
+							 DRM_MODE_SCALE_CENTER, &vp), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 2560, 1664,
+						       0, &lim,
+						       10, 20, 74, 84,
+						       pad, pad, 64, 64,
+						       false, false, false, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.x, vp.x + 10U);
+	KUNIT_EXPECT_EQ(test, dst.y, vp.y + 20U);
+	KUNIT_EXPECT_EQ(test, dst.w, 64U);
+	KUNIT_EXPECT_EQ(test, dst.h, 64U);
+
+	/* Underscan-inset viewport keeps a clipped edge cursor inside the inset. */
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	lim = dcp_scale_limits_init(0, 1920, 1080);
+	KUNIT_ASSERT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 64, 36), 0);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 1920, 1080,
+						       0, &lim,
+						       0, 0, 4, 4,
+						       pad + 60, pad + 60, 4, 4,
+						       true, false, true, false,
+						       pad, 64 + 2 * pad, 64 + 2 * pad,
+						       &src, &dst));
+	KUNIT_EXPECT_EQ(test, dst.x, vp.x);
+	KUNIT_EXPECT_EQ(test, dst.y, vp.y);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+	KUNIT_EXPECT_EQ(test, src.x, pad + 60);
+	KUNIT_EXPECT_EQ(test, src.y, pad + 60);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 1920, 1080, &lim), 0);
+
+	/* Degenerate and overflow inputs are rejected safely. */
+	vp = (struct dcp_scale_viewport){ (u32)INT_MAX - 10, 0, 64, 64 };
+	KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_rects(&vp, 64, 64, U32_MAX, 64,
+							0, &lim,
+							0, 0, 64, 64,
+							pad, pad, 64, 64,
+							false, false, false, false,
+							pad, 64 + 2 * pad, 64 + 2 * pad,
+							&src, &dst));
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_rects(&vp, 1920, 1080, 1920, 1080,
+							(u32)(INT_MAX / 2) + 1, &lim,
+							100, 100, 164, 164,
+							pad, pad, 64, 64,
+							false, false, false, false,
+							pad, 64 + 2 * pad, 64 + 2 * pad,
+							&src, &dst));
+	/* Huge src_len must not truncate u64 -> u32 before checking > pad. */
+	{
+		u32 sx, sw, dx, dw;
+
+		KUNIT_EXPECT_FALSE(test, dcp_scale_cursor_axis(100, 102, 0, 1920, 0,
+							       pad, 0x80000000U,
+							       false, false,
+							       pad, 0x80000000U + 2 * pad,
+							       &sx, &sw, &dx, &dw));
+	}
+}
+
 static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_limits_derivation),
 	KUNIT_CASE(scale_viewport_modes_and_snap),
@@ -587,6 +870,9 @@ static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_build_mode_timings),
 	KUNIT_CASE(scale_synth_universal_displays),
 	KUNIT_CASE(scale_overflow_and_degenerate_inputs),
+	KUNIT_CASE(scale_underscan),
+	KUNIT_CASE(scale_cursor_rects),
+	KUNIT_CASE(scale_cursor_2x_edges),
 	{}
 };
 

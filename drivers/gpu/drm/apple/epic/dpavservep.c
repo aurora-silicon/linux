@@ -46,6 +46,7 @@ static bool dcpavserv_hdr_class(const char *class)
 		(!strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService") ||
+		 !strcmp(class, "AppleDCPBaobabExternalDisplay") ||
 		 !strcmp(class, "AppleDCPDP2HDMI") ||
 		 !strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
@@ -75,10 +76,22 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
 	    !strcmp(class, "AppleDCPPS190"))
 		return unit == 0;
-	/* H17P's lower-case interface-id is dynamic, not a physical-port unit. */
+	/*
+	 * A Thunderbolt DP tunnel can announce DP2X on the V2 endpoint
+	 * with a dynamic interface-id and unit 0.
+	 */
+	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
+	    !strcmp(class, "DCPDP2XService"))
+		return unit == 0 && READ_ONCE(service->ep->dcp->dptx_tunnel);
+	/*
+	 * H17P's lower-case interface-id is dynamic, not a physical-port unit.
+	 * The M4 Pro's external processor announces its USB-C displays'
+	 * DCPDP13Service with EPICUnit 0 instead, whatever the interface-id.
+	 */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
-		return (!strcmp(class, "AppleDCPDP2HDMI") ||
-			!strcmp(class, "DCPDP13Service")) && unit == service->channel;
+		return (!strcmp(class, "AppleDCPDP2HDMI") && unit == service->channel) ||
+			(!strcmp(class, "DCPDP13Service") &&
+			 (!unit || unit == service->channel));
 	/*
 	 * Firmware 27 names DP-to-HDMI converter AV services after their part
 	 * (MCDP29xx on M2 Mac mini HDMI and USB-C adapters, PS186 on USB-C to
@@ -86,13 +99,15 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	 * EPICUnit 0; the interface-id (the channel) is dynamic across
 	 * reconnects. External display processors announce the generic
 	 * DCPDP13Service (M3/M4 Air), DCPDP2XService (M2 Air Thunderbolt DP
-	 * tunnel), and DCPDPService (M1 dcpext) there the same way.
+	 * tunnel), DCPDPService (M1 dcpext), or AppleDCPBaobabExternalDisplay
+	 * there the same way.
 	 */
 	return service->ep->endpoint == DPAVSERV_ENDPOINT && unit == 0 &&
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
 		 !strcmp(class, "AppleDCPPS186") ||
 		 !strcmp(class, "AppleDCPPS190") ||
+		 !strcmp(class, "AppleDCPBaobabExternalDisplay") ||
 		 !strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService"));
@@ -719,6 +734,30 @@ void dcpavserv_edid_retry_reset(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->dcpavserv.lock);
 	dcp->dcpavserv.edid_retries = 0;
+	dcp->dcpavserv.edid_failures = 0;
+}
+
+bool dcpavserv_edid_failed(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	return dcp->dcpavserv.edid_fail_epoch == epoch &&
+	       dcp->dcpavserv.edid_failures >= DCPAVSERV_EDID_RETRIES;
+}
+
+void dcpavserv_edid_record_failure(struct apple_dcp *dcp, u64 epoch)
+{
+	lockdep_assert_held(&dcp->dcpavserv.lock);
+	if (dcp->dcpavserv.edid_fail_epoch != epoch) {
+		dcp->dcpavserv.edid_fail_epoch = epoch;
+		dcp->dcpavserv.edid_failures = 0;
+	}
+	if (dcp->dcpavserv.edid_failures < DCPAVSERV_EDID_RETRIES) {
+		dcp->dcpavserv.edid_failures++;
+		if (dcp->dcpavserv.edid_failures == DCPAVSERV_EDID_RETRIES)
+			dev_warn(dcp->dev,
+				 "EDID read failed %u times on this link; suppressing retries until the AV service restarts\n",
+				 dcp->dcpavserv.edid_failures);
+	}
 }
 
 const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation,
@@ -729,6 +768,9 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	const struct drm_edid *edid;
 	bool open = false;
 	u64 gen = 0;
+
+	if (READ_ONCE(dcp->crashed))
+		return ERR_PTR(-ENODEV);
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcpavserv_edid_current(dcp, generation))

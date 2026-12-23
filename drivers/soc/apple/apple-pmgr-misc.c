@@ -209,6 +209,7 @@ struct apple_pmgr_misc {
 	u32 idle_disp_pstate;			/* validated DT disp floor, 0 = disabled */
 	unsigned int holds;			/* protected by lock */
 	bool sleeping;				/* protected by lock */
+	bool gpu_sleeping;			/* protected by lock; .suspend..resume */
 	bool single_step;
 	bool tiered_scaling;
 	u32 light_fabric;
@@ -216,6 +217,7 @@ struct apple_pmgr_misc {
 	bool voters_ok;
 	bool pmp_owned; /* PMP is described: no governor, holds don't raise */
 	bool pmp_sleep; /* PMP runs: this sleep leaves DCS to it (see prepare) */
+	bool pmp_fabric_lowered; /* suspend_noirq lowered fabric under PMP */
 	u32 pmp_fabric; /* PMP's desired fabric p-state, saved across suspend */
 	struct icc_provider dcs_provider;
 	struct icc_onecell_data *dcs_data;
@@ -251,6 +253,7 @@ static struct {
 	u64 busy_ns;
 	bool sleeping;
 	struct apple_pmgr_misc *wake;
+	struct apple_pmgr_misc *owner;
 } apple_pmgr_gpu = {
 	.lock = __SPIN_LOCK_UNLOCKED(apple_pmgr_gpu.lock),
 };
@@ -775,72 +778,58 @@ remove_nodes:
 	return ret;
 }
 
-static int apple_pmgr_fabric_floor_init(struct apple_pmgr_misc *misc)
+static u32 *apple_pmgr_rail_now(struct apple_pmgr_misc *misc, enum sys_device dev)
 {
-	struct device *dev = misc->dev;
-	u32 floor, active;
-
-	if (!dev->of_node || !of_property_present(dev->of_node, "apple,fabric-min-pstate"))
-		return 0;
-	if (!misc->devices[DEV_FABRIC].base)
-		return -EINVAL;
-	if (of_property_count_u32_elems(dev->of_node, "apple,fabric-min-pstate") != 1 ||
-	    of_property_read_u32(dev->of_node, "apple,fabric-min-pstate", &floor))
-		return dev_err_probe(dev, -EINVAL, "invalid apple,fabric-min-pstate\n");
-	if (!floor || floor > FIELD_MAX(APPLE_CLKGEN_PSTATE_DESIRED))
-		return dev_err_probe(dev, -EINVAL, "apple,fabric-min-pstate out of range: %u\n",
-				     floor);
-	if (misc->pmp_owned)
-		return 0;
-
-	active = misc->devices[DEV_FABRIC].active_state;
-	if (floor > active)
-		return dev_err_probe(dev, -EINVAL,
-				     "apple,fabric-min-pstate %u exceeds boot state %u\n",
-				     floor, active);
-
-	misc->devices[DEV_FABRIC].suspend_state = floor;
-	if (floor < active)
-		misc->idle_fabric_default = floor;
-	return 0;
+	switch (dev) {
+	case DEV_FABRIC:
+		return &misc->fabric_now;
+	case DEV_DCS:
+		return &misc->dcs_now;
+	case DEV_DISP:
+		return &misc->disp_now;
+	default:
+		WARN_ON_ONCE(1);
+		return &misc->fabric_now;
+	}
 }
 
-static int apple_pmgr_dcs_floor_init(struct apple_pmgr_misc *misc)
+static int apple_pmgr_floor_init(struct apple_pmgr_misc *misc, enum sys_device dev,
+				 const char *prop, u32 *idle_out)
 {
-	struct device *dev = misc->dev;
+	struct device *d = misc->dev;
 	u32 floor, active;
 
-	if (!dev->of_node || !of_property_present(dev->of_node, "apple,dcs-min-pstate"))
+	if (!d->of_node || !of_property_present(d->of_node, prop))
 		return 0;
-	if (misc->dcs_data)
-		return dev_err_probe(dev, -EINVAL,
-				     "apple,dcs-min-pstate conflicts with operating-points-v2\n");
-	if (!misc->devices[DEV_DCS].base)
+	if (dev == DEV_DCS && misc->dcs_data)
+		return dev_err_probe(d, -EINVAL,
+				     "%s conflicts with operating-points-v2\n", prop);
+	if (!misc->devices[dev].base) {
+		if (dev == DEV_DISP)
+			return dev_err_probe(d, -EINVAL, "%s requires disp-ps reg\n", prop);
 		return -EINVAL;
-	if (of_property_count_u32_elems(dev->of_node, "apple,dcs-min-pstate") != 1 ||
-	    of_property_read_u32(dev->of_node, "apple,dcs-min-pstate", &floor))
-		return dev_err_probe(dev, -EINVAL, "invalid apple,dcs-min-pstate\n");
+	}
+	if (of_property_count_u32_elems(d->of_node, prop) != 1 ||
+	    of_property_read_u32(d->of_node, prop, &floor))
+		return dev_err_probe(d, -EINVAL, "invalid %s\n", prop);
 	if (!floor || floor > FIELD_MAX(APPLE_CLKGEN_PSTATE_DESIRED))
-		return dev_err_probe(dev, -EINVAL, "apple,dcs-min-pstate out of range: %u\n",
-				     floor);
+		return dev_err_probe(d, -EINVAL, "%s out of range: %u\n", prop, floor);
 	if (misc->pmp_owned)
 		return 0;
 
-	active = misc->devices[DEV_DCS].active_state;
+	active = misc->devices[dev].active_state;
 	if (floor > active)
-		return dev_err_probe(dev, -EINVAL,
-				     "apple,dcs-min-pstate %u exceeds boot state %u\n",
-				     floor, active);
-	if (misc->dcs_valid_states) {
+		return dev_err_probe(d, -EINVAL, "%s %u exceeds boot state %u\n",
+				     prop, floor, active);
+	if (dev == DEV_DCS && misc->dcs_valid_states) {
 		if (!apple_pmgr_dcs_state_valid(misc, active) ||
 		    !apple_pmgr_dcs_state_valid(misc, floor))
-			return dev_err_probe(dev, -EINVAL,
-					     "invalid DCS state range %u..%u\n",
+			return dev_err_probe(d, -EINVAL, "invalid DCS state range %u..%u\n",
 					     floor, active);
 		if (misc->single_step) {
 			for (u32 s = floor; s <= active; s++) {
 				if (!apple_pmgr_dcs_state_valid(misc, s))
-					return dev_err_probe(dev, -EINVAL,
+					return dev_err_probe(d, -EINVAL,
 							     "invalid intermediate DCS state %u\n",
 							     s);
 			}
@@ -848,40 +837,9 @@ static int apple_pmgr_dcs_floor_init(struct apple_pmgr_misc *misc)
 		misc->dcs_valid_states &= ~GENMASK(floor - 1, 0);
 	}
 
-	misc->devices[DEV_DCS].suspend_state = floor;
+	misc->devices[dev].suspend_state = floor;
 	if (floor < active)
-		misc->idle_dcs_pstate = floor;
-	return 0;
-}
-
-static int apple_pmgr_disp_floor_init(struct apple_pmgr_misc *misc)
-{
-	struct device *dev = misc->dev;
-	u32 floor, active;
-
-	if (!dev->of_node || !of_property_present(dev->of_node, "apple,disp-min-pstate"))
-		return 0;
-	if (!misc->devices[DEV_DISP].base)
-		return dev_err_probe(dev, -EINVAL,
-				     "apple,disp-min-pstate requires disp-ps reg\n");
-	if (of_property_count_u32_elems(dev->of_node, "apple,disp-min-pstate") != 1 ||
-	    of_property_read_u32(dev->of_node, "apple,disp-min-pstate", &floor))
-		return dev_err_probe(dev, -EINVAL, "invalid apple,disp-min-pstate\n");
-	if (!floor || floor > FIELD_MAX(APPLE_CLKGEN_PSTATE_DESIRED))
-		return dev_err_probe(dev, -EINVAL, "apple,disp-min-pstate out of range: %u\n",
-				     floor);
-	if (misc->pmp_owned)
-		return 0;
-
-	active = misc->devices[DEV_DISP].active_state;
-	if (floor > active)
-		return dev_err_probe(dev, -EINVAL,
-				     "apple,disp-min-pstate %u exceeds boot state %u\n",
-				     floor, active);
-
-	misc->devices[DEV_DISP].suspend_state = floor;
-	if (floor < active)
-		misc->idle_disp_pstate = floor;
+		*idle_out = floor;
 	return 0;
 }
 
@@ -934,88 +892,57 @@ static int apple_pmgr_sys_dev_set_pstate(struct apple_pmgr_misc *misc,
 	return 0;
 }
 
-static int apple_pmgr_write_fabric(struct apple_pmgr_misc *misc, u32 pstate)
+static int apple_pmgr_write_rail(struct apple_pmgr_misc *misc, enum sys_device dev,
+				 u32 pstate)
 {
-	void __iomem *reg = misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE;
+	u32 *now = apple_pmgr_rail_now(misc, dev);
+	u32 valid_mask = dev == DEV_DCS ? misc->dcs_valid_states : 0;
+	void __iomem *reg;
 	u32 val;
 	int ret;
 
 	lockdep_assert_held(&misc->lock);
+	if (!misc->devices[dev].base)
+		return 0;
+	reg = misc->devices[dev].base + APPLE_CLKGEN_PSTATE;
+	if (valid_mask &&
+	    (!apple_pmgr_dcs_state_valid(misc, pstate) ||
+	     !apple_pmgr_dcs_state_valid(misc, misc->devices[dev].active_state)))
+		return -EINVAL;
 	if (misc->single_step) {
-		ret = apple_pmgr_step_to(reg, pstate, 0, &val);
+		ret = apple_pmgr_step_to(reg, pstate, valid_mask, &val);
 		if (ret) {
-			misc->fabric_now = U32_MAX;
+			*now = U32_MAX;
 			return ret;
 		}
-		misc->fabric_now = pstate;
+		*now = pstate;
+		return 0;
+	}
+	if (valid_mask) {
+		apple_pmgr_dcs_command(FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, pstate), reg);
+		*now = pstate;
 		return 0;
 	}
 	val = readl_relaxed(reg);
-	val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
-	val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, pstate);
+	FIELD_MODIFY(APPLE_CLKGEN_PSTATE_DESIRED, &val, pstate);
 	writel_relaxed(val, reg);
-	misc->fabric_now = pstate;
+	*now = pstate;
 	return 0;
+}
+
+static int apple_pmgr_write_fabric(struct apple_pmgr_misc *misc, u32 pstate)
+{
+	return apple_pmgr_write_rail(misc, DEV_FABRIC, pstate);
 }
 
 static int apple_pmgr_write_dcs(struct apple_pmgr_misc *misc, u32 pstate)
 {
-	void __iomem *reg = misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE;
-	u32 val;
-	int ret;
-
-	lockdep_assert_held(&misc->lock);
-	if (!misc->devices[DEV_DCS].base)
-		return 0;
-	if (misc->dcs_valid_states) {
-		if (!apple_pmgr_dcs_state_valid(misc, pstate) ||
-		    !apple_pmgr_dcs_state_valid(misc, misc->devices[DEV_DCS].active_state))
-			return -EINVAL;
-	}
-	if (misc->single_step) {
-		ret = apple_pmgr_step_to(reg, pstate, misc->dcs_valid_states, &val);
-		if (ret) {
-			misc->dcs_now = U32_MAX;
-			return ret;
-		}
-		misc->dcs_now = pstate;
-		return 0;
-	}
-	if (misc->dcs_valid_states) {
-		apple_pmgr_dcs_command(FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, pstate), reg);
-		misc->dcs_now = pstate;
-		return 0;
-	}
-	val = readl_relaxed(reg);
-	FIELD_MODIFY(APPLE_CLKGEN_PSTATE_DESIRED, &val, pstate);
-	writel_relaxed(val, reg);
-	misc->dcs_now = pstate;
-	return 0;
+	return apple_pmgr_write_rail(misc, DEV_DCS, pstate);
 }
 
 static int apple_pmgr_write_disp(struct apple_pmgr_misc *misc, u32 pstate)
 {
-	void __iomem *reg = misc->devices[DEV_DISP].base + APPLE_CLKGEN_PSTATE;
-	u32 val;
-	int ret;
-
-	lockdep_assert_held(&misc->lock);
-	if (!misc->devices[DEV_DISP].base)
-		return 0;
-	if (misc->single_step) {
-		ret = apple_pmgr_step_to(reg, pstate, 0, &val);
-		if (ret) {
-			misc->disp_now = U32_MAX;
-			return ret;
-		}
-		misc->disp_now = pstate;
-		return 0;
-	}
-	val = readl_relaxed(reg);
-	FIELD_MODIFY(APPLE_CLKGEN_PSTATE_DESIRED, &val, pstate);
-	writel_relaxed(val, reg);
-	misc->disp_now = pstate;
-	return 0;
+	return apple_pmgr_write_rail(misc, DEV_DISP, pstate);
 }
 
 /*
@@ -1039,97 +966,60 @@ static bool apple_pmgr_settled_below_active(struct apple_pmgr_misc *misc,
 	       FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val) < misc->devices[dev].active_state;
 }
 
-/* Raise to the boot p-state and wait until the hardware reports it. */
-static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
+/* Raise a rail to its boot p-state and wait until the hardware reports it. */
+static int apple_pmgr_raise_rail(struct apple_pmgr_misc *misc, enum sys_device dev)
 {
-	u32 active = misc->devices[DEV_FABRIC].active_state;
+	u32 active = misc->devices[dev].active_state;
+	u32 *now = apple_pmgr_rail_now(misc, dev);
+	bool passive_wait;
 	u32 val;
 	int ret;
 
 	lockdep_assert_held(&misc->lock);
-	/* PMP firmware owns the fabric; holds delegate to it. */
-	if (misc->pmp_owned || misc->fabric_now == active)
+	/* PMP firmware owns the rails; holds delegate to it. */
+	if (misc->pmp_owned || !misc->devices[dev].base ||
+	    (dev == DEV_DCS && misc->dcs_data) || *now == active)
 		return 0;
-	if (misc->single_step && misc->devices[DEV_FABRIC].suspend_state == active &&
-	    misc->fabric_now == U32_MAX &&
-	    !apple_pmgr_settled_below_active(misc, DEV_FABRIC)) {
-		ret = readl_poll_timeout(misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE,
+	if (dev == DEV_FABRIC)
+		passive_wait = misc->single_step &&
+			       misc->devices[DEV_FABRIC].suspend_state == active;
+	else if (dev == DEV_DCS)
+		passive_wait = !misc->idle_dcs_pstate;
+	else
+		passive_wait = !misc->idle_disp_pstate;
+	if (passive_wait && *now == U32_MAX && !apple_pmgr_settled_below_active(misc, dev)) {
+		ret = readl_poll_timeout(misc->devices[dev].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
 		if (!ret)
-			misc->fabric_now = active;
+			*now = active;
 		return ret;
 	}
-	ret = apple_pmgr_write_fabric(misc, active);
+	ret = apple_pmgr_write_rail(misc, dev, active);
 	if (ret)
 		return ret;
-	ret = readl_poll_timeout(misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE,
+	ret = readl_poll_timeout(misc->devices[dev].base + APPLE_CLKGEN_PSTATE,
 				 val, apple_pmgr_rail_confirmed(misc, val, active),
 				 10, APPLE_PMGR_RAISE_TIMEOUT_US);
 	/* Not confirmed: make the next caller try again. */
 	if (ret)
-		misc->fabric_now = U32_MAX;
+		*now = U32_MAX;
 	return ret;
+}
+
+static int apple_pmgr_raise_fabric(struct apple_pmgr_misc *misc)
+{
+	return apple_pmgr_raise_rail(misc, DEV_FABRIC);
 }
 
 static int apple_pmgr_raise_dcs(struct apple_pmgr_misc *misc)
 {
-	u32 active = misc->devices[DEV_DCS].active_state;
-	u32 val;
-	int ret;
-
-	lockdep_assert_held(&misc->lock);
-	if (misc->pmp_owned || !misc->devices[DEV_DCS].base ||
-	    misc->dcs_data || misc->dcs_now == active)
-		return 0;
-	if (!misc->idle_dcs_pstate && misc->dcs_now == U32_MAX &&
-	    !apple_pmgr_settled_below_active(misc, DEV_DCS)) {
-		ret = readl_poll_timeout(misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE,
-					 val, apple_pmgr_rail_confirmed(misc, val, active),
-					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-		if (!ret)
-			misc->dcs_now = active;
-		return ret;
-	}
-	ret = apple_pmgr_write_dcs(misc, active);
-	if (ret)
-		return ret;
-	ret = readl_poll_timeout(misc->devices[DEV_DCS].base + APPLE_CLKGEN_PSTATE,
-				 val, apple_pmgr_rail_confirmed(misc, val, active),
-				 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-	if (ret)
-		misc->dcs_now = U32_MAX;
-	return ret;
+	return apple_pmgr_raise_rail(misc, DEV_DCS);
 }
 
 static int apple_pmgr_raise_disp(struct apple_pmgr_misc *misc)
 {
-	u32 active = misc->devices[DEV_DISP].active_state;
-	u32 val;
-	int ret;
-
-	lockdep_assert_held(&misc->lock);
-	if (misc->pmp_owned || !misc->devices[DEV_DISP].base ||
-	    misc->disp_now == active)
-		return 0;
-	if (!misc->idle_disp_pstate && misc->disp_now == U32_MAX &&
-	    !apple_pmgr_settled_below_active(misc, DEV_DISP)) {
-		ret = readl_poll_timeout(misc->devices[DEV_DISP].base + APPLE_CLKGEN_PSTATE,
-					 val, apple_pmgr_rail_confirmed(misc, val, active),
-					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-		if (!ret)
-			misc->disp_now = active;
-		return ret;
-	}
-	ret = apple_pmgr_write_disp(misc, active);
-	if (ret)
-		return ret;
-	ret = readl_poll_timeout(misc->devices[DEV_DISP].base + APPLE_CLKGEN_PSTATE,
-				 val, apple_pmgr_rail_confirmed(misc, val, active),
-				 10, APPLE_PMGR_RAISE_TIMEOUT_US);
-	if (ret)
-		misc->disp_now = U32_MAX;
-	return ret;
+	return apple_pmgr_raise_rail(misc, DEV_DISP);
 }
 
 static int apple_pmgr_apply_targets(struct apple_pmgr_misc *misc,
@@ -1145,10 +1035,44 @@ static int apple_pmgr_apply_targets(struct apple_pmgr_misc *misc,
 	if (misc->pmp_owned)
 		return 0;
 
-	fab_raising = (misc->fabric_now == U32_MAX && target_fab == active_fab) ||
-		      (misc->fabric_now != U32_MAX && target_fab > misc->fabric_now);
-	fab_lowering = (misc->fabric_now == U32_MAX && target_fab < active_fab) ||
-		       (misc->fabric_now != U32_MAX && target_fab < misc->fabric_now);
+	if (misc->fabric_now == U32_MAX) {
+		if (!misc->devices[DEV_FABRIC].base) {
+			fab_raising = false;
+			fab_lowering = false;
+		} else {
+			u32 val = readl_relaxed(misc->devices[DEV_FABRIC].base +
+						APPLE_CLKGEN_PSTATE);
+			u32 actual = FIELD_GET(APPLE_CLKGEN_PSTATE_ACTUAL, val);
+			u32 desired = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val);
+			u32 fab_min = min(actual, desired);
+			u32 fab_max = max(actual, desired);
+
+			/*
+			 * Inspect both actual and desired when fabric_now is
+			 * unknown: promote before DCS if targeting active or
+			 * raising above fab_min, demote after DCS if either
+			 * field is still above target_fab, and skip writes
+			 * when hardware is already confirmed at target_fab.
+			 */
+			if (target_fab == active_fab || target_fab > fab_min) {
+				fab_raising = true;
+				fab_lowering = false;
+			} else if (target_fab < fab_min || fab_max > target_fab) {
+				fab_raising = false;
+				fab_lowering = true;
+			} else if (apple_pmgr_rail_confirmed(misc, val, target_fab)) {
+				misc->fabric_now = target_fab;
+				fab_raising = false;
+				fab_lowering = false;
+			} else {
+				fab_raising = true;
+				fab_lowering = false;
+			}
+		}
+	} else {
+		fab_raising = target_fab > misc->fabric_now;
+		fab_lowering = target_fab < misc->fabric_now;
+	}
 	dcs_raising = has_dcs &&
 		      ((misc->dcs_now == U32_MAX && target_dcs == active_dcs) ||
 		       (misc->dcs_now != U32_MAX && target_dcs > misc->dcs_now));
@@ -1243,6 +1167,19 @@ static void apple_pmgr_gpu_sleep_set(struct apple_pmgr_misc *wake, bool sleeping
 	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
 	apple_pmgr_gpu.sleeping = sleeping;
 	apple_pmgr_gpu.wake = wake;
+	if (wake)
+		apple_pmgr_gpu.owner = wake;
+	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+}
+
+static void apple_pmgr_gpu_owner_clear(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
+	apple_pmgr_gpu.sleeping = false;
+	apple_pmgr_gpu.wake = NULL;
+	apple_pmgr_gpu.owner = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
 }
 
@@ -1390,7 +1327,7 @@ static int apple_pmgr_gpu_confirm_rails(void)
 	if (!misc)
 		return 0;
 	guard(mutex)(&misc->lock);
-	if (misc->sleeping)
+	if (misc->gpu_sleeping)
 		return -EAGAIN;
 	if (!misc->tiered_scaling) {
 		ret = apple_pmgr_raise_fabric(misc);
@@ -1403,7 +1340,7 @@ int apple_pmgr_gpu_busy_get(void)
 {
 	unsigned long flags;
 	u64 now = ktime_get_ns();
-	struct apple_pmgr_misc *wake;
+	struct apple_pmgr_misc *wake, *owner;
 	bool confirm_rails;
 	int ret;
 
@@ -1413,7 +1350,8 @@ int apple_pmgr_gpu_busy_get(void)
 		return -EAGAIN;
 	}
 	wake = apple_pmgr_gpu.wake;
-	confirm_rails = wake && (!wake->tiered_scaling || wake->devices[DEV_DISP].base);
+	owner = apple_pmgr_gpu.owner;
+	confirm_rails = owner && (!owner->tiered_scaling || owner->devices[DEV_DISP].base);
 	if (apple_pmgr_gpu.busy_count++ == 0) {
 		apple_pmgr_gpu.busy_since_ns = now;
 		if (wake && (READ_ONCE(idle_fabric_pstate) || wake->idle_dcs_pstate) &&
@@ -1724,6 +1662,26 @@ static bool apple_pmgr_update_disp(struct apple_pmgr_misc *misc, bool idle)
 
 static bool apple_pmgr_cpus_at_min_peek(const struct apple_pmgr_misc *misc);
 
+static bool apple_pmgr_rails_unconfirmed(const struct apple_pmgr_misc *misc)
+{
+	if (misc->pmp_owned)
+		return false;
+
+	return misc->fabric_now == U32_MAX ||
+	       (misc->devices[DEV_DCS].base && !misc->dcs_data &&
+		misc->dcs_now == U32_MAX) ||
+	       (misc->devices[DEV_DISP].base && misc->disp_now == U32_MAX);
+}
+
+static bool apple_pmgr_governor_can_scale(const struct apple_pmgr_misc *misc)
+{
+	if (misc->pmp_owned || !misc->voters_ok)
+		return false;
+
+	return READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
+	       misc->idle_disp_pstate;
+}
+
 static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 {
 	unsigned int idle_fab;
@@ -1737,31 +1695,28 @@ static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 	int ret;
 
 	guard(mutex)(&misc->lock);
-	if (misc->sleeping)
+	if (misc->sleeping || misc->pmp_owned)
 		return;
 	idle_fab = READ_ONCE(idle_fabric_pstate);
 	/* Leave the tiered load sampler's CPU snapshot untouched. */
-	disp_idle = misc->idle_disp_pstate && misc->voters_ok && !misc->pmp_owned &&
+	disp_idle = misc->idle_disp_pstate && misc->voters_ok &&
 		    !misc->holds && !misc->dcs_bw_active && !apple_pmgr_voters_active(misc) &&
 		    ((idle_fab || idle_dcs) ? apple_pmgr_cpus_at_min_peek(misc) :
 		     apple_pmgr_cpus_at_min());
 	low_disp = apple_pmgr_update_disp(misc, disp_idle);
 	if (!idle_fab && !idle_dcs) {
 		apple_pmgr_apply_targets(misc, active_fab, active_dcs);
-		if (!misc->pmp_owned)
-			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-		if (misc->idle_disp_pstate)
+		apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
+		if ((misc->idle_disp_pstate && misc->voters_ok) ||
+		    apple_pmgr_rails_unconfirmed(misc))
 			apple_pmgr_queue_work(misc, !low_disp, APPLE_PMGR_IDLE_POLL_MS);
-		return;
-	}
-	if (misc->pmp_owned) {
-		apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
 		return;
 	}
 	if (!misc->voters_ok) {
 		apple_pmgr_apply_targets(misc, active_fab, active_dcs);
 		apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL, now);
-		apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
+		if (apple_pmgr_rails_unconfirmed(misc))
+			apple_pmgr_queue_work(misc, true, APPLE_PMGR_TIER_SAMPLE_MS);
 		return;
 	}
 
@@ -1802,7 +1757,6 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 {
 	unsigned int idle_fab;
 	unsigned int idle_dcs = misc->idle_dcs_pstate;
-	unsigned int idle_disp = misc->idle_disp_pstate;
 	u32 active_fab = misc->devices[DEV_FABRIC].active_state;
 	u32 active_dcs = misc->devices[DEV_DCS].active_state;
 	bool can_scale_fab, can_scale_dcs;
@@ -1819,7 +1773,7 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 	}
 
 	scoped_guard(mutex, &misc->lock) {
-		if (misc->sleeping)
+		if (misc->sleeping || misc->pmp_owned)
 			return;
 		idle_fab = READ_ONCE(idle_fabric_pstate);
 		can_scale_fab = idle_fab &&
@@ -1831,7 +1785,7 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 				misc->devices[DEV_DCS].base && !misc->dcs_data &&
 				(!misc->dcs_valid_states ||
 				 apple_pmgr_dcs_state_valid(misc, idle_dcs));
-		idle_ok = misc->voters_ok && !misc->pmp_owned &&
+		idle_ok = misc->voters_ok &&
 			  !misc->holds && !misc->dcs_bw_active &&
 			  !apple_pmgr_voters_active(misc) &&
 			  apple_pmgr_cpus_at_min();
@@ -1841,18 +1795,18 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 		target_dcs = low_dcs ? idle_dcs : active_dcs;
 		apple_pmgr_apply_targets(misc, target_fab, target_dcs);
 		low_disp = apple_pmgr_update_disp(misc, idle_ok);
-		if (!idle_fab && !idle_dcs && !idle_disp)
+		if (!apple_pmgr_governor_can_scale(misc) &&
+		    !apple_pmgr_rails_unconfirmed(misc))
 			return;
 		/*
 		 * Keep a non-deferrable poll while fabric or DCS is lowered so
 		 * hard voters and cross-core CPU load are raised within a
 		 * bounded window; stay deferrable when at active p-states.
 		 */
-		lowered = !misc->pmp_owned &&
-			  ((misc->fabric_now != U32_MAX &&
-			    misc->fabric_now < active_fab) ||
-			   (misc->dcs_now != U32_MAX &&
-			    misc->dcs_now < active_dcs));
+		lowered = (misc->fabric_now != U32_MAX &&
+			   misc->fabric_now < active_fab) ||
+			  (misc->dcs_now != U32_MAX &&
+			   misc->dcs_now < active_dcs);
 		apple_pmgr_queue_work(misc, !lowered && !low_disp, APPLE_PMGR_IDLE_POLL_MS);
 	}
 }
@@ -1919,7 +1873,8 @@ static int idle_fabric_pstate_set(const char *val, const struct kernel_param *kp
 		WRITE_ONCE(idle_fabric_pstate_explicit, true);
 		if (misc->sleeping)
 			return 0;
-		if (!ps && !misc->idle_dcs_pstate && !misc->idle_disp_pstate)
+		if (!apple_pmgr_governor_can_scale(misc) &&
+		    !apple_pmgr_rails_unconfirmed(misc))
 			stop_idle = true;
 		else
 			mod_delayed_work(system_freezable_power_efficient_wq,
@@ -1979,7 +1934,9 @@ static bool apple_pmgr_pmp_running(void)
 	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return false;
+	device_lock(&pdev->dev);
 	bound = device_is_bound(&pdev->dev);
+	device_unlock(&pdev->dev);
 	put_device(&pdev->dev);
 	return bound;
 }
@@ -1997,10 +1954,16 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 			return -EIO;
 		if (misc->devices[DEV_FABRIC].base) {
 			misc->sleeping = true;
-			apple_pmgr_gpu_sleep_set(NULL, true);
+			/*
+			 * Park governor wakeups now, but leave GPU busy admission
+			 * open until .suspend so GPU drivers draining in-flight
+			 * work in .prepare never race dpm_list order.
+			 */
+			apple_pmgr_gpu_sleep_set(NULL, false);
 		}
 	}
 	misc->pmp_sleep = misc->pmp_owned && apple_pmgr_pmp_running();
+	misc->pmp_fabric_lowered = false;
 	if (misc->pmp_owned && !misc->pmp_sleep)
 		dev_warn_once(dev, "PMP is described but not running: sleeping without it\n");
 	if (!misc->devices[DEV_FABRIC].base)
@@ -2010,13 +1973,37 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 		scoped_guard(mutex, &misc->lock) {
 			misc->sleeping = false;
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-			if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-			    misc->idle_disp_pstate)
+			if (apple_pmgr_governor_can_scale(misc) ||
+			    apple_pmgr_rails_unconfirmed(misc))
 				mod_delayed_work(system_freezable_power_efficient_wq,
 						 &misc->idle_work, 0);
 		}
 		return ret;
 	}
+	return 0;
+}
+
+static int __maybe_unused apple_pmgr_misc_suspend(struct device *dev)
+{
+	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
+
+	if (!misc->devices[DEV_FABRIC].base)
+		return 0;
+	guard(mutex)(&misc->lock);
+	misc->gpu_sleeping = true;
+	apple_pmgr_gpu_sleep_set(NULL, true);
+	return 0;
+}
+
+static int __maybe_unused apple_pmgr_misc_resume(struct device *dev)
+{
+	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
+
+	if (!misc->devices[DEV_FABRIC].base)
+		return 0;
+	guard(mutex)(&misc->lock);
+	misc->gpu_sleeping = false;
+	apple_pmgr_gpu_sleep_set(NULL, false);
 	return 0;
 }
 
@@ -2028,16 +2015,14 @@ static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 		return;
 	scoped_guard(mutex, &misc->lock) {
 		misc->sleeping = false;
+		misc->gpu_sleeping = false;
 		misc->gov_primed = false;
 		if (misc->tiered_scaling && !misc->pmp_owned)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
 						  ktime_get_ns());
 		apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
-		if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-		    misc->idle_disp_pstate || misc->fabric_now == U32_MAX ||
-		    (misc->devices[DEV_DCS].base && !misc->dcs_data &&
-		     misc->dcs_now == U32_MAX) ||
-		    (misc->devices[DEV_DISP].base && misc->disp_now == U32_MAX))
+		if (apple_pmgr_governor_can_scale(misc) ||
+		    apple_pmgr_rails_unconfirmed(misc))
 			mod_delayed_work(system_freezable_power_efficient_wq,
 					 &misc->idle_work, 0);
 	}
@@ -2075,33 +2060,47 @@ static int apple_pmgr_misc_suspend_noirq_target(struct apple_pmgr_misc *misc,
 		 * fabric alone is safe and saves ~0.35 W in s2idle on t6000.
 		 * Keep PMP's choice to hand back on resume.
 		 */
-		void __iomem *base = misc->devices[DEV_FABRIC].base;
+		struct apple_pmgr_sys_device *fab = &misc->devices[DEV_FABRIC];
 
-		if (base) {
+		misc->pmp_fabric_lowered = false;
+		if (fab->base && fab->suspend_state != fab->active_state) {
+			void __iomem *reg = fab->base + APPLE_CLKGEN_PSTATE;
+			int ret;
+
 			misc->pmp_fabric = FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED,
-						     readl_relaxed(base + APPLE_CLKGEN_PSTATE));
-			return apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+						     readl_relaxed(reg));
+			ret = apple_pmgr_sys_dev_set_pstate(misc, DEV_FABRIC, false);
+			if (ret)
+				return ret;
+			misc->pmp_fabric_lowered = true;
 		}
 		return 0;
 	}
-	for (i = 0; i < DEV_MAX; i++) {
+	/* Demote DISP, then DCS, then fabric. */
+	for (i = DEV_MAX - 1; i >= 0; i--) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, false);
 
 		if (ret) {
-			/* PM core skips resume_noirq on the failing device; roll back now. */
-			for (int j = i; j >= 0; j--) {
-				int r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
+			bool fabric_ok = true;
 
-				if (j == DEV_FABRIC)
-					misc->fabric_now = r ? U32_MAX :
-							   apple_pmgr_verify_active(misc,
-										    DEV_FABRIC);
-				else if (j == DEV_DCS)
-					misc->dcs_now = r ? U32_MAX :
-							apple_pmgr_verify_active(misc, DEV_DCS);
-				else if (j == DEV_DISP)
-					misc->disp_now = r ? U32_MAX :
-							 apple_pmgr_verify_active(misc, DEV_DISP);
+			/*
+			 * PM core skips resume_noirq on the failing device; roll
+			 * back in promotion order (fabric, then DCS, then DISP).
+			 * Never raise DCS/DISP if fabric is not confirmed active.
+			 */
+			for (int j = 0; j < DEV_MAX; j++) {
+				int r = 0;
+
+				if (j >= i && fabric_ok)
+					r = apple_pmgr_sys_dev_set_pstate(misc, j, true);
+
+				*apple_pmgr_rail_now(misc, j) =
+					r ? U32_MAX : apple_pmgr_verify_active(misc, j);
+
+				if (j == DEV_FABRIC &&
+				    (r || misc->fabric_now !=
+				     misc->devices[DEV_FABRIC].active_state))
+					fabric_ok = false;
 			}
 			return ret;
 		}
@@ -2128,35 +2127,42 @@ static int apple_pmgr_misc_resume_noirq_target(struct apple_pmgr_misc *misc,
 		return 0;
 	}
 	if (misc->pmp_sleep) {
+		bool lowered = misc->pmp_fabric_lowered;
+
+		misc->pmp_fabric_lowered = false;
 		misc->fabric_now = misc->devices[DEV_FABRIC].active_state;
 		misc->dcs_now = misc->devices[DEV_DCS].active_state;
 		misc->disp_now = misc->devices[DEV_DISP].active_state;
-		if (misc->devices[DEV_FABRIC].base) {
+		if (lowered && misc->devices[DEV_FABRIC].base) {
 			void __iomem *reg = misc->devices[DEV_FABRIC].base + APPLE_CLKGEN_PSTATE;
 			u32 val = readl_relaxed(reg);
 
 			/* PMP keeps running: never overwrite a choice it made since. */
 			if (FIELD_GET(APPLE_CLKGEN_PSTATE_DESIRED, val) ==
 			    misc->devices[DEV_FABRIC].suspend_state) {
-				val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
-				val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED, misc->pmp_fabric);
-				writel_relaxed(val, reg);
+				if (misc->single_step) {
+					u32 last = 0;
+
+					err = apple_pmgr_step_to(reg, misc->pmp_fabric, 0, &last);
+					if (err)
+						dev_err(misc->dev,
+							"restore fabric ps to %u failed: %d (%#x)\n",
+							misc->pmp_fabric, err, last);
+				} else {
+					val &= ~APPLE_CLKGEN_PSTATE_DESIRED;
+					val |= FIELD_PREP(APPLE_CLKGEN_PSTATE_DESIRED,
+							  misc->pmp_fabric);
+					writel_relaxed(val, reg);
+				}
 			}
 		}
-		return 0;
+		return err;
 	}
 	for (i = 0; i < DEV_MAX; i++) {
 		int ret = apple_pmgr_sys_dev_set_pstate(misc, i, true);
 
-		if (i == DEV_FABRIC)
-			misc->fabric_now = ret ? U32_MAX :
-					   apple_pmgr_verify_active(misc, DEV_FABRIC);
-		else if (i == DEV_DCS)
-			misc->dcs_now = ret ? U32_MAX :
-					apple_pmgr_verify_active(misc, DEV_DCS);
-		else if (i == DEV_DISP)
-			misc->disp_now = ret ? U32_MAX :
-					 apple_pmgr_verify_active(misc, DEV_DISP);
+		*apple_pmgr_rail_now(misc, i) =
+			ret ? U32_MAX : apple_pmgr_verify_active(misc, i);
 		if (ret && !err)
 			err = ret;
 	}
@@ -2335,7 +2341,8 @@ static void apple_pmgr_misc_teardown(void *data)
 		return;
 	scoped_guard(mutex, &misc->lock) {
 		misc->sleeping = true;
-		apple_pmgr_gpu_sleep_set(NULL, false);
+		misc->gpu_sleeping = false;
+		apple_pmgr_gpu_owner_clear();
 	}
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
@@ -2353,7 +2360,7 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 	struct device_node *np;
 	int ret;
 
-	misc = devm_kzalloc(dev, sizeof(*misc), GFP_KERNEL);
+	misc = devm_kzalloc_obj(dev, *misc);
 	if (!misc)
 		return -ENOMEM;
 
@@ -2410,19 +2417,24 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 		ret = apple_pmgr_dcs_init(misc);
 		if (ret)
 			return ret;
-		ret = apple_pmgr_fabric_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_FABRIC, "apple,fabric-min-pstate",
+					    &misc->idle_fabric_default);
 		if (ret)
 			return ret;
-		ret = apple_pmgr_dcs_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DCS, "apple,dcs-min-pstate",
+					    &misc->idle_dcs_pstate);
 		if (ret)
 			return ret;
-		ret = apple_pmgr_disp_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DISP, "apple,disp-min-pstate",
+					    &misc->idle_disp_pstate);
 		if (ret)
 			return ret;
 		ret = devm_add_action_or_reset(dev, apple_pmgr_misc_teardown, misc);
 		if (ret)
 			return ret;
 		scoped_guard(rwsem_write, &apple_pmgr_inst_sem) {
+			if (apple_pmgr_misc_inst)
+				return -EBUSY;
 			/* Publish only a set-up instance; pairs with the readers' acquire. */
 			smp_store_release(&apple_pmgr_misc_inst, misc);
 			if (!misc->pmp_owned && !READ_ONCE(idle_fabric_pstate_explicit) &&
@@ -2446,8 +2458,8 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 					 misc->devices[DEV_FABRIC].active_state);
 				WRITE_ONCE(idle_fabric_pstate, 0);
 			}
-			start_idle = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-				     misc->idle_disp_pstate;
+			start_idle = apple_pmgr_governor_can_scale(misc) ||
+				     apple_pmgr_rails_unconfirmed(misc);
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
 		}
 		if (start_idle) {
@@ -2499,6 +2511,8 @@ MODULE_DEVICE_TABLE(of, apple_pmgr_misc_of_match);
 static const struct dev_pm_ops apple_pmgr_misc_pm_ops = {
 	.prepare = apple_pmgr_misc_prepare,
 	.complete = apple_pmgr_misc_complete,
+	SET_SYSTEM_SLEEP_PM_OPS(apple_pmgr_misc_suspend,
+				apple_pmgr_misc_resume)
 	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_misc_suspend_noirq,
 				      apple_pmgr_misc_resume_noirq)
 };
