@@ -3202,13 +3202,23 @@
 	status = "okay";
 };
 
-#include "t6040-j616s-usb3.dtsi"
+/*
+ * No USB3 tables here: the PLL trims in them differ from Mac to Mac. The
+ * J616s has its own file. On a J614s the loader copies them from the ADT to
+ * the USB-C PHYs, their USB controllers and the HDMI PHY, and disables a port
+ * it can't tune.
+ */
 
 /* External display chain, all disabled: the gate in drivers/soc/apple/display-gate.c enables it. */
 #include "t604x-extdisp.dtsi"
 #include "t6040-j616s-extdisp.dtsi"
 #include "t6040-j616s-extdisp-mem-loader.dtsi"
-#include "t6040-j616s-extdisp-hdmi.dtsi"
+/*
+ * dispext0's DART is not in the display node's iommus: the gate appends it
+ * when it enables the chain, so the internal display's DART domain stays as
+ * it is without the external displays.
+ */
+#include "t6040-dispext0.dtsi"
 #include "t6040-j616s-extdisp-usbc.dtsi"
 #include "t6040-j616s-dpaudio.dtsi"
 /* Additional Abbey PMICs on the two independent NUB SPMI buses. */

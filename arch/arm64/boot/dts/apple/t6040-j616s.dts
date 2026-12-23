@@ -155,6 +155,10 @@
 	};
 };
 
+/* USB3 and HDMI PHY tables, read from a J616s's ADT. */
+#include "t6040-j616s-usb3.dtsi"
+#include "t6040-j616s-extdisp-hdmi.dtsi"
+
 /* The debug UART on the DebugUSB port; it is not the console. */
 &serial0 {
 	status = "okay";
