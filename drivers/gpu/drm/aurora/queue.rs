@@ -2295,18 +2295,6 @@ pub(crate) struct SksmComputeLayout {
 }
 
 impl SksmComputeLayout {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
-        Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
-    }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for_clusters(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> Self {
-        let (ctrl_base, user_base, pool_base) = Self::bases(is_m5, is_v26b123, clusters, qid);
-        let pool = SksmPoolLayout::new(is_m5, false, pool_base);
-        Self { is_m5, is_v26b123, is_hal400: false, clusters, ctrl_base, user_base, pool }
-    }
     fn bases(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> (u64, u64, u64) {
         let slot = u64::from(qid) & 31;
         if is_m5 {
@@ -16861,7 +16849,9 @@ mod sksm_base_mem_tests {
 
         // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
         for is_m5 in [false, true] {
-            let clay = SksmComputeLayout::new(is_m5, 32);
+            let clay = SksmComputeLayout::new_for_spec(is_m5, false, false, 2, 0, 0, 32);
+            assert!(clay.is_ok());
+            let Ok(clay) = clay else { return };
             let c_all = clay.client_ranges();
             let c_bulk = clay.bulk_client_ranges();
             for ((all, bulk), map) in c_all.iter().zip(c_bulk.iter()).zip(SKSM_COMPUTE_MAPS.iter())
