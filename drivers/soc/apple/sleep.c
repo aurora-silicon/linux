@@ -7306,7 +7306,8 @@ static void apple_sleep_arm_wd2(struct apple_sleep *s)
 		s->aon_wdt_marked = true;
 	}
 	writel(0, s->wdt + WDT_WD0_CTL);
-	apple_sleep_set_wd2(s, WDT_SLEEP_SECS);
+	/* TEST: far from the 5 s between the two groups of resets seen on J713 */
+	apple_sleep_set_wd2(s, s->soc->ops == &t8132_sleep_ops ? 20 : WDT_SLEEP_SECS);
 	writel(0, s->aon_misc + AON_AP_DEADLINE);
 }
 
@@ -7390,6 +7391,7 @@ static void __noreturn sleep_boot_wfi(struct apple_sleep *s)
 {
 	bool t8142 = s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm, noted = false;
 	bool observed = t8142 && READ_ONCE(sleep_observer_ms);
+	unsigned int returns = 0;
 	u64 t0;
 
 	if (observed) {
@@ -7407,6 +7409,8 @@ static void __noreturn sleep_boot_wfi(struct apple_sleep *s)
 			WRITE_ONCE(t8142_obs_wfi_back, READ_ONCE(t8142_obs_wfi_back) + 1);
 		else if (t8142)
 			t8142_wfi_returned(s, t0, &noted);
+		else if (++returns <= 8)	/* TEST: something ended the last WFI */
+			sleep_note(s, 0x65 + returns);
 		s->soc->ops->aic_ack();
 		write_sysreg_s(IPI_SR_PENDING, SYS_APL_IPI_SR_EL1);
 		if (s->soc->ops->wfi_again)
@@ -7489,6 +7493,7 @@ static int apple_sleep_commit(unsigned long unused)
 		/* TEST: the last SPMI traffic before the engine */
 		sleep_note(s, 0x62);
 		s->soc->ops->last_mile(s);
+		sleep_note(s, 0x63);
 	}
 
 	/* aura reads this with the MMU off. */
@@ -7500,6 +7505,8 @@ static int apple_sleep_commit(unsigned long unused)
 	dsb(sy);
 
 	writel(1, s->commit);
+	/* TEST: SPMI after the commit, as T6050's .post_timer has it */
+	sleep_note(s, 0x64);
 
 	/* As on macOS: a raised line would end the last WFI, and the engine waits for it. */
 	s->soc->ops->aic_mask_all();
@@ -7515,6 +7522,7 @@ static int apple_sleep_commit(unsigned long unused)
 	}
 	if (s->soc->boot_wfi_delay_ms)
 		mdelay(s->soc->boot_wfi_delay_ms);
+	sleep_note(s, 0x65);
 	if (s->soc->ops->last_mile == t8142_last_mile && READ_ONCE(sleep_post_commit_ms))
 		t8142_post_commit_probe(s, READ_ONCE(sleep_post_commit_ms));
 	sleep_boot_wfi(s);
@@ -7792,6 +7800,8 @@ static void apple_sleep_return(struct apple_sleep *s)
 	spin_table_stop_finished();
 	s->soc->ops->aic_restore();
 
+	/* TEST: Linux runs again, nothing is powered up yet */
+	sleep_note(s, 0x51);
 	s->soc->ops->wake(s);
 
 	dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
