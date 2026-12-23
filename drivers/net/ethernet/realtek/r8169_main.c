@@ -74,10 +74,9 @@
 
 #define R8169_REGS_SIZE		256
 #define R8169_RX_BUF_SIZE	(SZ_16K - 1)
-#define NUM_TX_DESC	256	/* Number of Tx descriptor registers */
-#define NUM_RX_DESC	256	/* Number of Rx descriptor registers */
-#define R8169_TX_RING_BYTES	(NUM_TX_DESC * sizeof(struct TxDesc))
-#define R8169_RX_RING_BYTES	(NUM_RX_DESC * sizeof(struct RxDesc))
+#define R8169_DEFAULT_DESC	256
+#define R8169_TX_RING_BYTES(tp)	((tp)->tx_entries * sizeof(struct TxDesc))
+#define R8169_RX_RING_BYTES(tp)	((tp)->rx_entries * sizeof(struct RxDesc))
 #define R8169_TX_STOP_THRS	(MAX_SKB_FRAGS + 1)
 #define R8169_TX_START_THRS	(2 * R8169_TX_STOP_THRS)
 #define R8169_MAX_RX_QUEUES	8
@@ -842,12 +841,16 @@ enum rx_desc_type {
 	RX_DESC_TYPE_RSS,
 };
 
+struct rtl8169_rx_buffer {
+	struct page *page;
+	dma_addr_t dma;
+};
+
 struct rtl8169_rx_ring {
 	u32 cur_rx;
 	struct RxDesc *rx_desc_array;
-	dma_addr_t rx_buf_dma_addr[NUM_RX_DESC];
+	struct rtl8169_rx_buffer *buf;
 	dma_addr_t rx_phy_addr;
-	struct page *rx_databuff[NUM_RX_DESC];
 
 	struct {
 		u64 rx_errors;
@@ -883,7 +886,9 @@ struct rtl8169_private {
 	u32 dirty_tx;
 	struct TxDesc *TxDescArray;	/* 256-aligned Tx descriptor ring */
 	dma_addr_t TxPhyAddr;
-	struct ring_info tx_skb[NUM_TX_DESC];	/* Tx data buffers */
+	struct ring_info *tx_skb;
+	unsigned int tx_entries;
+	unsigned int rx_entries;
 	struct napi_struct *rtl8169_napi;
 	struct rtl8169_rx_ring *rx_ring;
 	unsigned int num_rx_rings;
@@ -2621,10 +2626,10 @@ static void rtl8169_get_ringparam(struct net_device *dev,
 				  struct kernel_ethtool_ringparam *kernel_data,
 				  struct netlink_ext_ack *extack)
 {
-	data->rx_max_pending = NUM_RX_DESC;
-	data->rx_pending = NUM_RX_DESC;
-	data->tx_max_pending = NUM_TX_DESC;
-	data->tx_pending = NUM_TX_DESC;
+	data->rx_max_pending = R8169_DEFAULT_DESC;
+	data->rx_pending = R8169_DEFAULT_DESC;
+	data->tx_max_pending = R8169_DEFAULT_DESC;
+	data->tx_pending = R8169_DEFAULT_DESC;
 }
 
 static void rtl8169_get_pause_stats(struct net_device *dev,
@@ -2925,7 +2930,7 @@ static void rtl8169_rx_desc_init(struct rtl8169_private *tp)
 	for (int i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		memset(ring->rx_desc_array, 0x0, R8169_RX_RING_BYTES);
+		memset(ring->rx_desc_array, 0x0, R8169_RX_RING_BYTES(tp));
 	}
 }
 
@@ -2998,6 +3003,8 @@ static void rtl8169_init_rss(struct rtl8169_private *tp)
 
 static void rtl_setup_rx_params(struct rtl8169_private *tp)
 {
+	tp->rx_entries = R8169_DEFAULT_DESC;
+	tp->tx_entries = R8169_DEFAULT_DESC;
 	tp->num_rx_rings = 1;
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_80:
@@ -4706,7 +4713,7 @@ static struct page *rtl8169_alloc_rx_data(struct rtl8169_private *tp,
 		return NULL;
 	}
 
-	ring->rx_buf_dma_addr[index] = mapping;
+	ring->buf[index].dma = mapping;
 	if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
 		desc->rss_addr = cpu_to_le64(mapping);
 	else
@@ -4721,13 +4728,13 @@ static void rtl8169_rx_clear(struct rtl8169_private *tp,
 {
 	int i;
 
-	for (i = 0; i < NUM_RX_DESC && ring->rx_databuff[i]; i++) {
+	for (i = 0; i < tp->rx_entries && ring->buf[i].page; i++) {
 		dma_unmap_page(tp_to_dev(tp),
-			       ring->rx_buf_dma_addr[i],
+			       ring->buf[i].dma,
 			       R8169_RX_BUF_SIZE, DMA_FROM_DEVICE);
-		__free_pages(ring->rx_databuff[i], get_order(R8169_RX_BUF_SIZE));
-		ring->rx_databuff[i] = NULL;
-		ring->rx_buf_dma_addr[i] = 0;
+		__free_pages(ring->buf[i].page, get_order(R8169_RX_BUF_SIZE));
+		ring->buf[i].page = NULL;
+		ring->buf[i].dma = 0;
 		if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS) {
 			ring->rx_desc_array[i].rss_addr = 0;
 			ring->rx_desc_array[i].rss_opts1 = 0;
@@ -4754,7 +4761,7 @@ static int rtl8169_rx_fill(struct rtl8169_private *tp, struct rtl8169_rx_ring *r
 {
 	int i;
 
-	for (i = 0; i < NUM_RX_DESC; i++) {
+	for (i = 0; i < tp->rx_entries; i++) {
 		struct page *data;
 
 		data = rtl8169_alloc_rx_data(tp, ring, i);
@@ -4762,46 +4769,71 @@ static int rtl8169_rx_fill(struct rtl8169_private *tp, struct rtl8169_rx_ring *r
 			rtl8169_rx_clear(tp, ring);
 			return -ENOMEM;
 		}
-		ring->rx_databuff[i] = data;
+		ring->buf[i].page = data;
 	}
 
 	/* mark as last descriptor in the ring */
-	rtl8169_mark_as_last_descriptor(tp, &ring->rx_desc_array[NUM_RX_DESC - 1]);
+	rtl8169_mark_as_last_descriptor(tp, &ring->rx_desc_array[tp->rx_entries - 1]);
 
 	return 0;
 }
 
-static int rtl8169_alloc_rx_desc(struct rtl8169_private *tp)
+/* The device owns only the coherent descriptors. Keep the software
+ * bookkeeping separate so it need not be physically contiguous.
+ */
+static int rtl8169_alloc_desc(struct rtl8169_private *tp)
 {
-	struct pci_dev *pdev = tp->pci_dev;
-	struct rtl8169_rx_ring *ring;
+	struct device *dev = tp_to_dev(tp);
+
+	/* The hardware requires 256-byte alignment for both rings. */
+	tp->TxDescArray = dma_alloc_coherent(dev, R8169_TX_RING_BYTES(tp),
+					     &tp->TxPhyAddr, GFP_KERNEL);
+	if (!tp->TxDescArray)
+		return -ENOMEM;
+
+	tp->tx_skb = kvzalloc_objs(*tp->tx_skb, tp->tx_entries);
+	if (!tp->tx_skb)
+		return -ENOMEM;
 
 	for (int i = 0; i < tp->num_rx_rings; i++) {
-		ring = &tp->rx_ring[i];
-		ring->rx_desc_array = dma_alloc_coherent(&pdev->dev,
-							 R8169_RX_RING_BYTES,
-							 &ring->rx_phy_addr,
-							 GFP_KERNEL);
+		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
+
+		ring->buf = kvzalloc_objs(*ring->buf, tp->rx_entries);
+		if (!ring->buf)
+			return -ENOMEM;
+
+		ring->rx_desc_array = dma_alloc_coherent(dev, R8169_RX_RING_BYTES(tp),
+							 &ring->rx_phy_addr, GFP_KERNEL);
 		if (!ring->rx_desc_array)
 			return -ENOMEM;
 	}
+
 	return 0;
 }
 
-static void rtl8169_free_rx_desc(struct rtl8169_private *tp)
+/* Also used for a partially allocated set of rings on open failure. */
+static void rtl8169_free_desc(struct rtl8169_private *tp)
 {
-	struct pci_dev *pdev = tp->pci_dev;
-	struct rtl8169_rx_ring *ring;
+	struct device *dev = tp_to_dev(tp);
 
 	for (int i = 0; i < tp->num_rx_rings; i++) {
-		ring = &tp->rx_ring[i];
+		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
+
 		if (ring->rx_desc_array) {
-			dma_free_coherent(&pdev->dev,
-					  R8169_RX_RING_BYTES,
-					  ring->rx_desc_array,
-					  ring->rx_phy_addr);
+			dma_free_coherent(dev, R8169_RX_RING_BYTES(tp),
+					  ring->rx_desc_array, ring->rx_phy_addr);
 			ring->rx_desc_array = NULL;
 		}
+		kvfree(ring->buf);
+		ring->buf = NULL;
+	}
+
+	kvfree(tp->tx_skb);
+	tp->tx_skb = NULL;
+	if (tp->TxDescArray) {
+		dma_free_coherent(dev, R8169_TX_RING_BYTES(tp), tp->TxDescArray,
+				  tp->TxPhyAddr);
+		tp->TxDescArray = NULL;
 	}
 }
 
@@ -4812,12 +4844,9 @@ static int rtl8169_init_ring(struct rtl8169_private *tp)
 	rtl8169_init_ring_indexes(tp);
 	rtl8169_rx_desc_init(tp);
 
-	memset(tp->tx_skb, 0, sizeof(tp->tx_skb));
-
 	for (i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		memset(ring->rx_databuff, 0, sizeof(ring->rx_databuff));
 		ret = rtl8169_rx_fill(tp, ring);
 		if (ret < 0)
 			goto err_clear;
@@ -4841,13 +4870,19 @@ static void rtl8169_unmap_tx_skb(struct rtl8169_private *tp, unsigned int entry)
 	memset(tx_skb, 0, sizeof(*tx_skb));
 }
 
+/* Ring sizes are powers of two and stay fixed while the device is up. */
+static unsigned int rtl_tx_index(const struct rtl8169_private *tp, u32 index)
+{
+	return index & (tp->tx_entries - 1);
+}
+
 static void rtl8169_tx_clear_range(struct rtl8169_private *tp, u32 start,
 				   unsigned int n)
 {
 	unsigned int i;
 
 	for (i = 0; i < n; i++) {
-		unsigned int entry = (start + i) % NUM_TX_DESC;
+		unsigned int entry = rtl_tx_index(tp, start + i);
 		struct ring_info *tx_skb = tp->tx_skb + entry;
 		unsigned int len = tx_skb->len;
 
@@ -4863,7 +4898,7 @@ static void rtl8169_tx_clear_range(struct rtl8169_private *tp, u32 start,
 
 static void rtl8169_tx_clear(struct rtl8169_private *tp)
 {
-	rtl8169_tx_clear_range(tp, tp->dirty_tx, NUM_TX_DESC);
+	rtl8169_tx_clear_range(tp, tp->dirty_tx, tp->tx_entries);
 	netdev_reset_queue(tp->dev);
 }
 
@@ -4931,8 +4966,8 @@ static void rtl8169_rx_desc_reset(struct rtl8169_private *tp)
 	for (int i = 0; i < tp->num_rx_rings; i++) {
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 
-		for (int j = 0; j < NUM_RX_DESC; j++) {
-			dma_addr_t phy_addr = ring->rx_buf_dma_addr[j];
+		for (int j = 0; j < tp->rx_entries; j++) {
+			dma_addr_t phy_addr = ring->buf[j].dma;
 
 			if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
 				ring->rx_desc_array[j].rss_addr = cpu_to_le64(phy_addr);
@@ -4981,7 +5016,7 @@ static int rtl8169_tx_map(struct rtl8169_private *tp, const u32 *opts, u32 len,
 	txd->opts2 = cpu_to_le32(opts[1]);
 
 	opts1 = opts[0] | len;
-	if (entry == NUM_TX_DESC - 1)
+	if (entry == tp->tx_entries - 1)
 		opts1 |= RingEnd;
 	if (desc_own)
 		opts1 |= DescOwn;
@@ -5003,7 +5038,7 @@ static int rtl8169_xmit_frags(struct rtl8169_private *tp, struct sk_buff *skb,
 		void *addr = skb_frag_address(frag);
 		u32 len = skb_frag_size(frag);
 
-		entry = (entry + 1) % NUM_TX_DESC;
+		entry = rtl_tx_index(tp, entry + 1);
 
 		if (unlikely(rtl8169_tx_map(tp, opts, len, addr, entry, true)))
 			goto err_out;
@@ -5294,7 +5329,7 @@ static bool rtl8169_tso_csum_v3(struct sk_buff *skb, u32 *opts)
 
 static unsigned int rtl_tx_slots_avail(struct rtl8169_private *tp)
 {
-	return READ_ONCE(tp->dirty_tx) + NUM_TX_DESC - READ_ONCE(tp->cur_tx);
+	return READ_ONCE(tp->dirty_tx) + tp->tx_entries - READ_ONCE(tp->cur_tx);
 }
 
 /* Versions RTL8102e and from RTL8168c onwards support csum_v2 */
@@ -5321,7 +5356,7 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 				      struct net_device *dev)
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
-	unsigned int entry = tp->cur_tx % NUM_TX_DESC;
+	unsigned int entry = rtl_tx_index(tp, tp->cur_tx);
 	struct TxDesc *txd_first, *txd_last;
 	bool stop_queue, door_bell;
 	unsigned int frags;
@@ -5356,7 +5391,7 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 	if (frags) {
 		if (rtl8169_xmit_frags(tp, skb, opts, entry))
 			goto err_dma_1;
-		entry = (entry + frags) % NUM_TX_DESC;
+		entry = rtl_tx_index(tp, entry + frags);
 	}
 
 	txd_last = tp->TxDescArray + entry;
@@ -5493,7 +5528,7 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 	dirty_tx = tp->dirty_tx;
 
 	while (READ_ONCE(tp->cur_tx) != dirty_tx) {
-		unsigned int entry = dirty_tx % NUM_TX_DESC;
+		unsigned int entry = rtl_tx_index(tp, dirty_tx);
 		u32 status;
 
 		status = le32_to_cpu(READ_ONCE(tp->TxDescArray[entry].opts1));
@@ -5639,7 +5674,8 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 	int count;
 
 	for (count = 0; count < budget; count++, ring->cur_rx++) {
-		unsigned int pkt_size, entry = ring->cur_rx % NUM_RX_DESC;
+		unsigned int entry = ring->cur_rx & (tp->rx_entries - 1);
+		unsigned int pkt_size;
 		struct RxDesc *desc = ring->rx_desc_array + entry;
 		struct sk_buff *skb;
 		const void *rx_buf;
@@ -5703,8 +5739,8 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 			goto release_descriptor;
 		}
 
-		addr = ring->rx_buf_dma_addr[entry];
-		rx_buf = page_address(ring->rx_databuff[entry]);
+		addr = ring->buf[entry].dma;
+		rx_buf = page_address(ring->buf[entry].page);
 
 		dma_sync_single_for_cpu(d, addr, pkt_size, DMA_FROM_DEVICE);
 		prefetch(rx_buf);
@@ -5733,7 +5769,7 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 		dev_sw_netstats_rx_add(dev, pkt_size);
 release_descriptor:
 		if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS)
-			desc->rss_addr = cpu_to_le64(ring->rx_buf_dma_addr[entry]);
+			desc->rss_addr = cpu_to_le64(ring->buf[entry].dma);
 		rtl8169_mark_to_asic(tp, desc);
 	}
 
@@ -6059,10 +6095,7 @@ static int rtl8169_close(struct net_device *dev)
 
 	phylink_disconnect_phy(tp->phylink);
 
-	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
-			  tp->TxPhyAddr);
-	tp->TxDescArray = NULL;
-	rtl8169_free_rx_desc(tp);
+	rtl8169_free_desc(tp);
 
 	pm_runtime_put_sync(&pdev->dev);
 
@@ -6088,31 +6121,23 @@ static int rtl_open(struct net_device *dev)
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
 	struct pci_dev *pdev = tp->pci_dev;
-	int retval = -ENOMEM;
+	int retval;
 
 	pm_runtime_get_sync(&pdev->dev);
 
-	/*
-	 * Rx and Tx descriptors needs 256 bytes alignment.
-	 * dma_alloc_coherent provides more.
-	 */
-	tp->TxDescArray = dma_alloc_coherent(&pdev->dev, R8169_TX_RING_BYTES,
-					     &tp->TxPhyAddr, GFP_KERNEL);
-	if (!tp->TxDescArray)
-		goto out;
-
-	if (rtl8169_alloc_rx_desc(tp) < 0)
-		goto err_free_rx_1;
+	retval = rtl8169_alloc_desc(tp);
+	if (retval < 0)
+		goto err_free_desc;
 
 	retval = rtl8169_init_ring(tp);
 	if (retval < 0)
-		goto err_free_rx_1;
+		goto err_free_desc;
 
 	rtl_request_firmware(tp);
 
 	retval = rtl8169_request_irq(tp);
 	if (retval < 0)
-		goto err_release_fw_2;
+		goto err_release_fw;
 
 	if (tp->phydev) {
 		retval = r8169_phy_connect(tp);
@@ -6130,15 +6155,12 @@ out:
 
 err_free_irq:
 	rtl8169_free_irq(tp);
-err_release_fw_2:
+err_release_fw:
 	rtl_release_firmware(tp);
 	for (int i = 0; i < tp->num_rx_rings; i++)
 		rtl8169_rx_clear(tp, &tp->rx_ring[i]);
-err_free_rx_1:
-	rtl8169_free_rx_desc(tp);
-	dma_free_coherent(&pdev->dev, R8169_TX_RING_BYTES, tp->TxDescArray,
-			  tp->TxPhyAddr);
-	tp->TxDescArray = NULL;
+err_free_desc:
+	rtl8169_free_desc(tp);
 	goto out;
 }
 
