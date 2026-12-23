@@ -3732,12 +3732,12 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
     s2idle_code = S2IDLE_FIXTURE.replace('/* PRODUCTION */', s2idle_prod)
-    t8103_old = '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
+    t8103_old = '\t.posted_endpoint_bars\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     t6050_old = ('\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
                  '\t.egpu_max_mrrs\t\t= 128,\n')
     t8152_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     s2idle_muts = {
-        'drop-t8103-hold': (t8103_old, '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n};'),
+        'drop-t8103-hold': (t8103_old, '\t.posted_endpoint_bars\t= true,\n};'),
         'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n\t.egpu_max_mrrs\t\t= 128,\n'),
         'drop-t8152-hold': (t8152_old, '\t.mps_timers\t\t= true,\n};'),
         'drop-prepare-guard': (
