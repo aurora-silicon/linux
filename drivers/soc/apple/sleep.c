@@ -3556,6 +3556,11 @@ static bool sleep_clk_restore = true;
 module_param_named(clk_restore, sleep_clk_restore, bool, 0644);
 MODULE_PARM_DESC(clk_restore, "T8142: put the 126 PMGR clkgen slots and the memory clock word back at the wake as XNU does");
 
+static bool sleep_ext_children;
+module_param_named(ext_children, sleep_ext_children, bool, 0644);
+MODULE_PARM_DESC(ext_children,
+		 "T6050: also lower the sub-blocks of an external display that is already off (test, default N)");
+
 static bool sleep_cluster_power_down = true;
 module_param_named(cluster_power_down, sleep_cluster_power_down, bool, 0644);
 MODULE_PARM_DESC(cluster_power_down, "Power down eligible secondary CPU clusters when all their CPUs go offline (default Y; clearing prevents future power-downs without immediately waking off clusters)");
