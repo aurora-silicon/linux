@@ -2168,6 +2168,70 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 	return 0;
 }
 
+/*
+ * TEST ONLY: how the PIPE of a T8132 port goes to the USB4 router. Can be changed at
+ * run time, it applies at the next plug.
+ *   0: the generic sequence, which drops an unanswered lock request before the switch
+ *   1: the T6040 sequence: the request stays set until the switch is done
+ *   2: the generic sequence, with only the lock request kept as in 1
+ */
+static int t8132_usb4_pipe = 1;
+module_param(t8132_usb4_pipe, int, 0644);
+MODULE_PARM_DESC(t8132_usb4_pipe, "T8132 USB3 over USB4: 0 generic, 1 as T6040 (default), 2 generic with the lock request kept");
+
+static int atcphy_configure_pipehandler_usb4_t8132(struct apple_atcphy *atcphy, int variant)
+{
+	void __iomem *ph = atcphy->regs.pipehandler;
+	bool running = readl(ph + PIPEHANDLER_AON_GEN) & PIPEHANDLER_AON_GEN_DWC3_RESET_N;
+	u32 values = variant == 1 ? GENMASK(3, 1) :
+		     PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 | PIPEHANDLER_OVERRIDE_VAL_RXDETECT1;
+	int locked = 0, unlocked = 0;
+	u32 reg, req;
+
+	clear32(ph + PIPEHANDLER_OVERRIDE_VALUES, values);
+	set32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+	if (variant != 1)
+		set32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
+
+	/* An unanswered request stays set until the PIPE is on the router. */
+	if (running) {
+		set32(ph + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);
+		locked = readl_poll_timeout(ph + PIPEHANDLER_LOCK_ACK, reg,
+					    reg & PIPEHANDLER_LOCK_EN, 500, 6000);
+	}
+	req = readl(ph + PIPEHANDLER_LOCK_REQ);
+
+	if (variant == 1) {
+		mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_clk, 0);
+		udelay(5);
+		mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_data,
+		       field_prep(atcphy->hw->pipe_mux_data, PIPEHANDLER_MUX_CTRL_DATA_USB4));
+		mask32(ph + PIPEHANDLER_MUX_CTRL, atcphy->hw->pipe_mux_clk,
+		       field_prep(atcphy->hw->pipe_mux_clk, PIPEHANDLER_MUX_CTRL_CLK_USB4));
+	} else {
+		atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_USB4,
+					   PIPEHANDLER_MUX_CTRL_CLK_USB4);
+	}
+
+	clear32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+	clear32(ph + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
+	reg = readl(ph + PIPEHANDLER_LOCK_ACK);
+	if (running) {
+		u32 ack;
+
+		clear32(ph + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);
+		unlocked = readl_poll_timeout(ph + PIPEHANDLER_LOCK_ACK, ack,
+					      !(ack & PIPEHANDLER_LOCK_EN), 500, 6000);
+	}
+	dev_info(atcphy->dev,
+		 "T8132 USB4 PIPE test: variant=%d running=%d lock=%d unlock=%d req=%#x ack-after-switch=%#x mux=%#x override=%#x/%#x nonselected=%#x\n",
+		 variant, running, locked, unlocked, req, reg,
+		 readl(ph + PIPEHANDLER_MUX_CTRL), readl(ph + PIPEHANDLER_OVERRIDE),
+		 readl(ph + PIPEHANDLER_OVERRIDE_VALUES),
+		 readl(ph + PIPEHANDLER_NONSELECTED_OVERRIDE));
+	return 0;
+}
+
 static int atcphy_configure_pipehandler_usb4(struct apple_atcphy *atcphy)
 {
 	int ret;
@@ -2179,6 +2243,13 @@ static int atcphy_configure_pipehandler_usb4(struct apple_atcphy *atcphy)
 	ret = atcphy_pipehandler_check(atcphy);
 	if (ret)
 		return ret;
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
+		int variant = READ_ONCE(t8132_usb4_pipe);
+
+		if (variant == 1 || variant == 2)
+			return atcphy_configure_pipehandler_usb4_t8132(atcphy, variant);
+	}
 
 	/* Force disable link detection */
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
