@@ -3891,16 +3891,15 @@ impl Vm {
         Ok(KernelMapping(ManuallyDrop::new(node)))
     }
 
-    /// Whether this VM's firmware qualifies cached user binds
-    /// (`DRM_ASAHI_BIND_CACHED`). On G17 (`PublishedRoots`: T6040/M4 Pro,
-    /// T6050/M5) and G18/T8152 (`is_no_peer`), GPU-only (`AP_GPU`) cached
-    /// leaves are downgraded to uncached + TLB-invalidated before unmap.
+    /// Whether this VM takes cached user binds (`DRM_ASAHI_BIND_CACHED`). Unmapping one makes its
+    /// GPU-only leaves uncached and invalidates them before they go, in every context that names
+    /// this VM's root. The driver has to know those contexts, so this is the condition of
+    /// [`VmInner::tlbi_contexts_naming_root`]: a contextless handoff UAT refuses the flag.
+    ///
+    /// The firmware's caches do not matter here. It has no access to these leaves
+    /// ([`Prot::is_gpu_cached`]), so an adopted M4 UAT, which cannot flush them, needs no flush.
     pub(crate) fn cached_user_binds(&self) -> bool {
-        // An adopted VM carries no qualified teardown for cached mappings at
-        // all (the Drop path retains them), so the flag stays refused there.
-        (self.uat_inner.firmware.is_no_peer()
-            || matches!(self.uat_inner.firmware, UatFirmware::PublishedRoots { .. }))
-            && !self.uat_inner.m4_adopted
+        self.uat_inner.firmware != UatFirmware::Handoff || self.uat_inner.m4_adopted
     }
 
     /// Unmap everything in an address range.

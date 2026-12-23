@@ -807,12 +807,14 @@ fn freed(pages: &[u64]) -> bool {
 fn mapped() -> usize {
     gpu(|gpu| gpu.table.len())
 }
-/// The UATs that take cached user mappings.
-const UATS: [(UatFirmware, bool); 1] = [(UatFirmware::PublishedRoots {}, false)];
+/// The UATs that take cached user mappings: an adopted M4 one and published roots.
+const UATS: [(UatFirmware, bool); 2] =
+    [(UatFirmware::Handoff, true), (UatFirmware::PublishedRoots {}, false)];
 const VA: u64 = 0x100_0000;
 
 #[test]
 fn cached_binds_need_a_uat_that_can_invalidate_every_context() {
+    assert!(Vm::create(UatFirmware::Handoff, true).cached_user_binds());
     assert!(Vm::create(UatFirmware::PublishedRoots {}, false).cached_user_binds());
     assert!(!Vm::create(UatFirmware::Handoff, false).cached_user_binds());
 }
