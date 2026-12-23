@@ -16485,12 +16485,10 @@ mod tests {
         assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, false, false, false, 1));
 
         let mut c = ClassicTxCoalescer::new();
-        assert!(!c.matches_event(0x20));
+        assert!(!c.should_drain_ahead(0x20, 0));
         c.pending = Some(PendingClassicTx::Compute {
             ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 100, cmds: 1,
         });
-        assert!(c.matches_event(0x20));
-        assert!(!c.matches_event(0x21));
         assert!(c.should_drain_ahead(0x20, 2));
         assert!(!c.should_drain_ahead(0x20, 3));
         assert!(!c.should_drain_ahead(0x21, 1));
@@ -16523,9 +16521,6 @@ mod tests {
             ta_entries: 120, fs_entries: 120, pair_id: 0, seq: 5,
             fs_dirty: true, ta_dirty: true, cmds: 2,
         });
-        assert!(c.matches_event(0x70));
-        assert!(c.matches_event(0x71));
-        assert!(!c.matches_event(0x72));
         assert!(c.should_drain_ahead(0x70, 3));
         assert!(c.should_drain_ahead(0x71, 3));
         assert!(!c.should_drain_ahead(0x70, 4));

@@ -4628,17 +4628,6 @@ impl ClassicTxCoalescer {
         Self { pending: None }
     }
 
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) const fn matches_event(&self, ev: u32) -> bool {
-        match self.pending {
-            Some(PendingClassicTx::Compute { event_id, .. }) => event_id as u32 == ev,
-            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, .. }) => {
-                fs_event_id as u32 == ev || ta_event_id as u32 == ev
-            }
-            None => false,
-        }
-    }
-
     pub(crate) const fn should_drain_ahead(&self, ev: u32, left: usize) -> bool {
         match self.pending {
             Some(PendingClassicTx::Compute { event_id, cmds, .. }) => {
