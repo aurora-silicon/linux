@@ -48,6 +48,18 @@ pub(crate) const COMMON26B123_PRI_STATUS_A_OFF: usize = 0x00f180;
 pub(crate) fn populate_mmio_regmap(
     spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, hw: &mut [u8],
 ) {
+    populate_mmio_regmap_mcc(spec, sgx_phys, uat, None, hw);
+}
+
+/// The register map's slot with one window per memory controller.
+const MMIO_SLOT_MCC: u8 = 3;
+
+/// `populate_mmio_regmap` for a part with only the memory controllers in `mccs`
+/// (`OppTable::m5_mcc_mask`): the controllers' slot has the windows of those, in order, and the
+/// slots after it move down. `None`, or a mask the profile has no window for, is every window.
+pub(crate) fn populate_mmio_regmap_mcc(
+    spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, mccs: Option<u64>, hw: &mut [u8],
+) {
     let entry_sz = core::mem::size_of::<FwRegmapEntry>();
     if hw.len() < 0x640 + 53 * entry_sz {
         return;
@@ -67,7 +79,15 @@ pub(crate) fn populate_mmio_regmap(
         if slot >= max_slots {
             continue;
         }
-        let pa = |i: usize| {
+        let present = mccs.filter(|&m| {
+            w.slot == MMIO_SLOT_MCC && m != 0 && (64 - m.leading_zeros()) as usize <= w.count()
+        });
+        let count = present.map_or(w.count(), |m| m.count_ones() as usize);
+        let pa = |n: usize| {
+            // The nth controller of `present`, by its bit.
+            let i = present.map_or(n, |m| {
+                (0..n).fold(m, |m, _| m & (m - 1)).trailing_zeros() as usize
+            });
             if w.sgx_rel {
                 sgx_base_pa + w.instance(i)
             } else {
@@ -77,12 +97,12 @@ pub(crate) fn populate_mmio_regmap(
         let base_pa = pa(0);
         let subpage = base_pa & ((PAGE_SIZE as u64) - 1);
         let va_start = cursor_va + subpage;
-        let total_sz = w.elem_size * w.count() as u32;
+        let total_sz = w.elem_size * count as u32;
 
         if let Some(u) = uat {
             let mut map_va = cursor_va;
             let pte_attr = if force_rw_pte || w.rw { PTE_FW_MMIO_RW } else { PTE_FW_MMIO_RO };
-            for inst in 0..w.count() {
+            for inst in 0..count {
                 let inst_pa = pa(inst) & PAGE_MASK;
                 let map_sz =
                     (subpage + u64::from(w.elem_size) + (PAGE_SIZE as u64) - 1) & PAGE_MASK;
@@ -1111,7 +1131,7 @@ fn populate_m5_hwdata(
         d 0x10d4 => board.core_revision.0, d 0x10d8 => board.core_revision.1,
         d 0x10dc => total_cores, d 0x10e0 => n_states,
     );
-    if let Some(mask) = board.mcc_mask {
+    if let Some(mask) = opp.m5_mcc_mask.or(board.mcc_mask) {
         put_u64(hw, 0x10a8, mask);
     }
     if let Some((word, cores)) = board.topology_words {
