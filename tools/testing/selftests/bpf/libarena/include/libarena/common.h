@@ -31,6 +31,11 @@ struct {
 	__uint(map_flags, BPF_F_MMAPABLE);
 	__uint(max_entries, ARENA_PAGES); /* number of pages */
 #if defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
+	/*
+	 * The checks that clang inserts for ASAN shift the whole address by 3,
+	 * mem_to_shadow() only the lower 32 bits. Both find the same shadow
+	 * byte only if the arena starts at a multiple of 1 << 35.
+	 */
 	__ulong(map_extra, (1ull << 35)); /* start of mmap() region */
 #else
 	__ulong(map_extra, (1ull << 44)); /* start of mmap() region */
