@@ -100,6 +100,7 @@ void centauri_t6050_wifi_pm_prepare(struct centauri_t6050 *c);
 int centauri_t6050_wifi_pm_error(struct centauri_t6050 *c);
 bool centauri_t6050_wifi_pm_disconnected(struct centauri_t6050 *c);
 bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c);
+bool centauri_t6050_wifi_event_pending(struct centauri_t6050 *c);
 void centauri_t6050_wifi_mark_failed(struct centauri_t6050 *c);
 void centauri_t6050_wifi_pm_complete(struct centauri_t6050 *c);
 int centauri_t6050_wifi_suspend(struct centauri_t6050 *c);
@@ -142,6 +143,11 @@ static inline bool centauri_t6050_wifi_pm_disconnected(struct centauri_t6050 *c)
 }
 
 static inline bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
+{
+	return false;
+}
+
+static inline bool centauri_t6050_wifi_event_pending(struct centauri_t6050 *c)
 {
 	return false;
 }

@@ -52,7 +52,8 @@ pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
 pub(crate) enum QuotaKind {
     /// A user ASID, held by a VM from its first queue to its last (`vm::AsidBinding`).
     Vm,
-    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue.
+    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue, or
+    /// by the Classic pipe that a VM's queues share once the queue that opened it is gone.
     Queue,
     /// An SKSM render graph (one `(TA, FS)` QID pair), held by a queue.
     SksmRenderGraph,
@@ -658,18 +659,8 @@ impl AuroraFile {
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH,
             );
         }
-        /* Ray queries wherever the tier encodes them, as stock runs ray traversal on every
-         * firmware here (`Variant::ray_traversal`, g16/params.rs:97-104): compute packets take
-         * their scratch and tables, and render packets their stages where stock takes
-         * `RENDER_RAY_QUERY`. */
-        if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
-            args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
-            if crate::ring::render_ray(reg.spec) {
-                args.feat_compat |=
-                    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY);
-            }
-        }
+        args.feat_compat |=
+            crate::ring::ray_query_features(reg.spec, reg.compute_policy.is_some());
         /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
          * binds the mesh rendering buffer to task stages, its render pools built to their plans
          * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
@@ -718,7 +709,7 @@ impl AuroraFile {
         /* Every tier waits for the render a compute's prior_render names (`ring::render_target`). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR);
-        /* Only a queue with two render pairs can skip a later dependency. */
+        /* Tiling can start beside a later fragment pass the render does not need. */
         if render_limits.render_prior {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
@@ -1246,7 +1237,8 @@ impl AuroraFile {
             args.render_scs_layout,
         )?;
         let vm = file.inner().find_vm(args.vm_id)?;
-        /* The queue holds this claim for its compute QID; a quarantine takes it over. */
+        /* The queue holds this claim for its compute QID; a quarantine, or a pipe that the VM's
+         * other queues still share, takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
         let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;

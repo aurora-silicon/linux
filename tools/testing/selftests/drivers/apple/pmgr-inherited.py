@@ -110,7 +110,7 @@ static unsigned parent_attach_count;
 static bool platform_handoff, firmware_path;
 #define CONFIG_APPLE_T8132_PLATFORM_HANDOFF platform_handoff
 #define IS_ENABLED(option) (option)
-static bool apple_t8132_firmware_path(void) { return firmware_path; }
+static bool apple_t8132_qualified_firmware(void) { return firmware_path; }
 static bool apple_sleep_domain_is_down(struct device_node *n) { (void)n; return false; }
 struct apple_sleep;
 struct sleep_ops { bool (*domain_kept)(struct apple_sleep *s, int off); };

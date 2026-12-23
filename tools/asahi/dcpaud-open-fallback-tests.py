@@ -103,6 +103,8 @@ MUTATIONS = {
     'stale-managed-on-unplug': ('\tsubstream->managed_buffer_alloc = 0;\n\n'
                                 '\thave_dma = !cpriv->open_unplugged;',
                                 '\thave_dma = !cpriv->open_unplugged;'),
+    # Leave the buffer of an unplugged output without a limit.
+    'no-void-limit': ('\t\thw.buffer_bytes_max = DCPAUD_VOID_BUFFER_MAX;\n', ''),
     # Fail to re-arm managed_buffer_alloc when reopening plugged after an unplugged open.
     'no-rearm-managed-on-plug': ('\t\t} else {\n'
                                  '\t\t\tsubstream->managed_buffer_alloc = 1;\n'
@@ -166,6 +168,7 @@ typedef unsigned long dma_addr_t;
 #define DMA_MEM_TO_DEV 1
 #define DMA_SLAVE_BUSWIDTH_4_BYTES 4
 #define DCPAUD_PERIODS_MAX 64
+#define DCPAUD_VOID_BUFFER_MAX (32UL * 1024UL * 1024UL)
 #define UNPLUGGED_FORMATS 0x700u
 #define PLUGGED_FORMATS 0x7u
 #define MAX_ALLOC_PER_CARD (32UL * 1024UL * 1024UL)
@@ -464,6 +467,7 @@ int main(void)
 	CHECK(run(false, -ENODEV, 0, 0, false, false, &d, &c, &rt, &sub) == 0);
 	CHECK(c.open_unplugged && !sub.managed_buffer_alloc && !rules && !reads && !dma_inits && !dma_pins && !dma_opens && !dma_releases);
 	CHECK(rt.hw.formats == UNPLUGGED_FORMATS && !dcpaud_connection_up(&c));
+	CHECK(rt.hw.buffer_bytes_max == DCPAUD_VOID_BUFFER_MAX && rt.hw.period_bytes_max == DCPAUD_VOID_BUFFER_MAX);
 
 	name = "replaced, successor plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, true, &d, &c, &rt, &sub) == 0);
@@ -494,6 +498,7 @@ int main(void)
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &c, &rt, &sub) == 0);
 	CHECK(c.open_unplugged && !sub.managed_buffer_alloc && !rules && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(rt.hw.buffer_bytes_max == DCPAUD_VOID_BUFFER_MAX);
 	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&c) && !d.data_lock.held);

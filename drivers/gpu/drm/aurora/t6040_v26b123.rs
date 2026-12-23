@@ -14,7 +14,16 @@ pub(crate) const V26B123_PRIV_CLUSTER_SIZE: usize = 0xd4000;
 pub(crate) const STATUS_B_OFF: usize = 0x1_0000;
 pub(crate) const STATUS_A_OFF: usize = 0x1_f180;
 pub(crate) const CONFIG_OFF: usize = 0xd_3440;
+pub(crate) const CONFIG_TEMP_GEN_OFF: usize = CONFIG_OFF + 0x80;
 pub(crate) const MAIN_HEADER_OFF: usize = 0x8000;
+
+pub(crate) const V26B123_POWER_CFG_TARGET_OFF: usize = 0x0050;
+pub(crate) const V26B123_POWER_CFG_TEMP_MAX_OFF: usize = 0x3b64;
+pub(crate) const V26B123_POWER_CFG_TEMP_GEN_OFF: usize = 0x3b68;
+pub(crate) const V26B123_POWER_STATE_SEQ_OFF: usize = 0x05c4;
+pub(crate) const V26B123_POWER_STATE_FILTERED_POWER_OFF: usize = 0x05e0;
+pub(crate) const V26B123_TEMP_INVALID_SENTINEL: i32 = 0x100;
+pub(crate) const V26B123_MAX_SANE_POWER_MW: u32 = 1_000_000;
 
 pub(crate) const STATUS_B_RECOVERY_INFO_OFF: usize = 0x4298;
 pub(crate) const STATUS_B_FWCTL_STATE_OFF: usize = 0x4ac0;
@@ -1030,12 +1039,101 @@ pub(crate) fn encode_sksm_init_buffer_manager(
     Ok(())
 }
 
+/// Advance the host temperature generation counter without landing on zero.
+pub(crate) const fn v26b123_next_temp_gen(gen: u32) -> u32 {
+    let next = gen.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Validate one 26B123 filtered GPU power sample from `power_state + 0x05e0` (mW).
+pub(crate) const fn v26b123_power_mw(raw_mw: u32) -> Option<u32> {
+    if raw_mw <= V26B123_MAX_SANE_POWER_MW {
+        Some(raw_mw)
+    } else {
+        None
+    }
+}
+
+/// Map a firmware arbitrated operating-point target (scaled by 100) to Hz.
+/// Exact states map directly, intermediate values linearly interpolate between
+/// adjacent table entries, and sub-state-1 values scale state 1 proportionally.
+pub(crate) fn v26b123_target_freq_hz(target: u32, mhz: &[u32]) -> Option<u64> {
+    if mhz.len() < 2 {
+        return None;
+    }
+    let max_state = (mhz.len() - 1) as u32;
+    if target > max_state.saturating_mul(100) {
+        return None;
+    }
+    if target == 0 {
+        return Some(0);
+    }
+    let lo = (target / 100) as usize;
+    let frac = u64::from(target % 100);
+    if lo == 0 {
+        let m1 = *mhz.get(1)?;
+        return (m1 != 0).then(|| u64::from(m1) * frac * 10_000);
+    }
+    let m_lo = *mhz.get(lo)?;
+    if m_lo == 0 {
+        return None;
+    }
+    if frac == 0 {
+        return Some(u64::from(m_lo) * 1_000_000);
+    }
+    let m_hi = *mhz.get(lo + 1)?;
+    if m_hi == 0 {
+        return None;
+    }
+    Some((u64::from(m_lo) * (100 - frac) + u64::from(m_hi) * frac) * 10_000)
+}
+
+/// Validate one 26B123 overall maximum die temperature handshake sample (degrees C).
+/// Returns `(temperature_raw, next_req_gen_to_write, next_epoch_gen)`.
+pub(crate) const fn v26b123_temp_step(
+    temp_c: i32,
+    req_gen: u32,
+    fw_gen: u32,
+    epoch_gen: u32,
+) -> (Option<u32>, Option<u32>, u32) {
+    if req_gen == 0 {
+        return (None, Some(1), 0);
+    }
+    if fw_gen == 0 {
+        return (None, None, 0);
+    }
+    let valid = if temp_c != V26B123_TEMP_INVALID_SENTINEL && temp_c >= 1 && temp_c <= 200 {
+        Some(temp_c as u32)
+    } else {
+        None
+    };
+    if fw_gen == req_gen {
+        let next_req = v26b123_next_temp_gen(req_gen);
+        let next_epoch = if valid.is_some() { fw_gen } else { 0 };
+        return (valid, Some(next_req), next_epoch);
+    }
+    if epoch_gen != 0 && fw_gen == epoch_gen && req_gen == v26b123_next_temp_gen(fw_gen) {
+        return (valid, None, epoch_gen);
+    }
+    (None, None, epoch_gen)
+}
+
 const _: () = {
     assert!(REGMAP_END == 0xfa0 && V26B123_REGISTER_MAP_SLOTS <= 64);
     assert!(WORK_RINGS_OFF + V26B123_WORK_CHANNELS * WORK_RING_SIZE == MAIN_CONFIG_OFF);
     assert!(MAIN_CONFIG_OFF + MAIN_CONFIG_SIZE == DEVCTL_RING_OFF);
     assert!(DEVCTL_RING_OFF + 256 * 0x40 <= V26B123_BUNDLE_SIZE);
     assert!(CONFIG_OFF + 0x80 <= V26B123_PRIV_CLUSTER_SIZE);
+    assert!(CONFIG_TEMP_GEN_OFF + 4 <= V26B123_PRIV_CLUSTER_SIZE);
+    assert!(V26B123_POWER_STATE_SEQ_OFF + 4 <= V26B123_POWER_STATE_SIZE);
+    assert!(V26B123_POWER_STATE_FILTERED_POWER_OFF + 4 <= V26B123_POWER_STATE_SIZE);
+    assert!(V26B123_POWER_CFG_TARGET_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
+    assert!(V26B123_POWER_CFG_TEMP_MAX_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
+    assert!(V26B123_POWER_CFG_TEMP_GEN_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
     assert!(V26B123_HWDATA_SIZE <= V26B123_HWDATA_ALLOC_SIZE);
     assert!(V26B123_POWER_CONFIG_SIZE <= V26B123_POWER_CONFIG_ALLOC_SIZE);
     assert!(V26B123_POWER_STATE_SIZE <= V26B123_POWER_STATE_ALLOC_SIZE);
@@ -1043,6 +1141,8 @@ const _: () = {
     assert!(u32_to_f32_bits(0x0100_0001) == 0x4b80_0001);
     assert!(u32_to_f32_bits(u32::MAX) == 0x4f80_0000);
     assert!(neg_1000_div_u32_f32_bits(70_000) == 0xbc6a_0ea1);
+    assert!(matches!(v26b123_power_mw(14_250), Some(14_250)));
+    assert!(matches!(v26b123_power_mw(V26B123_MAX_SANE_POWER_MW + 1), None));
 
     let mut next = V26B123_MMIO_APERTURE + 0x20_0000;
     let mut windows = T6040_REGISTER_WINDOWS.as_slice();

@@ -4912,6 +4912,18 @@ int usb_unlocked_disable_lpm(struct usb_device *udev)
 EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
 
 /*
+ * A link that may use U1 and U2 moves from U1 to U2 on a timer that both ends
+ * run without telling each other. Some hubs do not follow while a device behind
+ * them may use U1 only, and that link does not wake again. U2 alone is asked
+ * for, and such a hub can refuse it.
+ */
+static bool usb_link_may_use_u1(struct usb_hcd *hcd, struct usb_device *udev)
+{
+	return !hcd->usb3_hub_no_u1 ||
+	       udev->descriptor.bDeviceClass != USB_CLASS_HUB;
+}
+
+/*
  * Attempt to enable device-initiated and hub-initiated U1 and U2 entry.  The
  * xHCI host policy may prevent U1 or U2 from being enabled.
  *
@@ -4949,7 +4961,7 @@ void usb_enable_lpm(struct usb_device *udev)
 
 	port_dev = hub->ports[udev->portnum - 1];
 
-	if (port_dev->usb3_lpm_u1_permit)
+	if (port_dev->usb3_lpm_u1_permit && usb_link_may_use_u1(hcd, udev))
 		if (usb_enable_link_state(hcd, udev, USB3_LPM_U1))
 			return;
 

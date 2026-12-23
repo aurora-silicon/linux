@@ -502,6 +502,9 @@ static struct topology_rgb8 *topology_rgb8_init(struct kunit *test)
 	struct topology_rgb8 *t;
 	unsigned int p, i;
 
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
+
 	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	for (i = 0; i < RGB8_PIPES; i++) {
