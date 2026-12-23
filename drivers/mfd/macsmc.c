@@ -2313,9 +2313,14 @@ static int apple_smc_prepare_guard(struct apple_smc *smc)
  * one wakes this Mac darkly, and without a pause the next sleep's last steps, where nothing can
  * be refused, can meet the second. So such a sleep starts once the SMC has reported nothing for
  * SMC_PORT_QUIET_MS. A port that doesn't settle within SMC_PORT_SETTLE_MS gets a full wake.
+ *
+ * An M4 mini that restarts detaches its port again 7.7 s after the event that woke a J714s, when
+ * its kernel starts, and attaches it 1.9 s later; seen awake, up to 10 s lie between two steps.
+ * User space, which feeds the watchdog, is still frozen here: the whole wait has to stay well
+ * under its 60 s.
  */
-#define SMC_PORT_QUIET_MS	1500
-#define SMC_PORT_SETTLE_MS	5000
+#define SMC_PORT_QUIET_MS	15000
+#define SMC_PORT_SETTLE_MS	40000
 #define SMC_PORT_STEP_MS	20
 
 static void apple_smc_port_step(struct apple_smc *smc)
