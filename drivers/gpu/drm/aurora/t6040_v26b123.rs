@@ -5,6 +5,7 @@
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{M5_PERF_TABLES, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
+use crate::v27_2_root::SoftF32;
 use kernel::error::code::EINVAL;
 use kernel::error::Result;
 
@@ -76,6 +77,7 @@ pub(crate) const V26B123_KW_FIRMWARE_AREA: u64 = 0x41_0000;
 pub(crate) const V26B123_KW_AON_TABLE: u64 = 0xc050_0000;
 
 pub(crate) const V26B123_PERF_STATES: usize = 11;
+const TOP_STATE: u32 = V26B123_PERF_STATES as u32 - 1;
 pub(crate) const V26B123_PERF_LANES: usize = 16;
 pub(crate) const V26B123_RAW_OPPS: usize = 16;
 pub(crate) const V26B123_AUX_PERF_STATES: usize = 16;
@@ -441,22 +443,28 @@ pub(crate) fn v26b123_check_states(
     Ok(())
 }
 
-/// Checks that `relative` places each state of `map` between the base state (0) and the top state
-/// (100) by its frequency.
+/// Checks the base state, the lowest state that the performance controllers run from, and that
+/// `relative` places each state of `map` between it (0) and the top state (100) by its frequency.
+/// The states below the base state are 0 too.
+///
+/// With four clusters the base state depends on the machine. With two the boot loader accepts only
+/// the first state.
 pub(crate) fn v26b123_check_relative(
     map: &[u8; V26B123_PERF_STATES],
     relative: &[u32; V26B123_PERF_STATES],
     freq_mhz: &[u32; V26B123_RAW_OPPS],
+    base_state: u32,
+    clusters: usize,
 ) -> Result {
+    let highest = if clusters == 2 { 1 } else { TOP_STATE - 1 };
+    require((1..=highest).contains(&base_state))?;
     let freq = |idx: u8| u64::from(freq_mhz[usize::from(idx)]);
-    let (base, top) = (freq(map[1]), freq(map[10]));
-    if top <= base {
-        return Err(EINVAL);
-    }
-    for (&idx, &relative) in map[1..].iter().zip(&relative[1..]) {
-        if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
-            return Err(EINVAL);
-        }
+    let base = freq(map[base_state as usize]);
+    let top = freq(map[TOP_STATE as usize]);
+    require(top > base)?;
+    for (&idx, &relative) in map.iter().zip(relative) {
+        let above = freq(idx).saturating_sub(base);
+        require(u64::from(relative) == 100 * above / (top - base))?;
     }
     Ok(())
 }
@@ -744,6 +752,8 @@ pub(crate) struct V26b123PowerConfigArgs<'a> {
     pub(crate) config_va: u64,
     pub(crate) aon_va: u64,
     pub(crate) startup_word: u32,
+    /// Below the top state, see [`v26b123_check_relative`].
+    pub(crate) base_state: u32,
     pub(crate) max_power_mw: u32,
     pub(crate) leakage: &'a [u32; 56],
     pub(crate) legacy_power_overlay: &'a [(usize, u32, usize)],
@@ -765,8 +775,8 @@ const fn v26b123_power_reloc(off: usize) -> Option<usize> {
 #[rustfmt::skip]
 static V25G83_POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
     (0x0004, 200_000, 2), (0x0010, 0x4, 1), (0x0014, 0x3f80_0000, 1), (0x002c, 0x1, 2),
-    (0x0040, 0x64, 1), (0x0044, 0x1, 1), (0x0048, 0x3e8, 1), (0x0050, 0x64, 1), (0x0060, 0x4, 1),
-    (0x0064, 0x3f80_0000, 1), (0x006c, 0x1, 2), (0x0080, 0x64, 1), (0x0084, 0x1, 1),
+    (0x0044, 0x1, 1), (0x0048, 0x3e8, 1), (0x0050, 0x64, 1), (0x0060, 0x4, 1),
+    (0x0064, 0x3f80_0000, 1), (0x006c, 0x1, 2), (0x0084, 0x1, 1),
     (0x0088, 0x3e8, 1), (0x0090, 0x64, 1), (0x00c0, 0x3f82_8f5c, 11), (0x09b8, 0x271, 1),
     (0x09c4, 0x3f7f_2e9f, 1), (0x09cc, 0x3b51_6154, 1), (0x09d4, 0x3ca5_9586, 1),
     (0x09e4, 0x40a9_0fdb, 1), (0x09f0, 0x64, 1), (0x09f4, 0x3e8, 2), (0x0a38, 0x3e8, 1),
@@ -776,8 +786,7 @@ static V25G83_POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
     (0x0b34, 0x32, 1), (0x0b38, 0x6, 1), (0x0b40, 0x6, 1), (0x0b44, 0x1, 1),
     (0x0b4c, 0x3f4c_cccd, 1), (0x0b50, 0x3f7e_b852, 1), (0x0b54, 0x3e4c_cccd, 1),
     (0x0b58, 0x3ba3_d70a, 1), (0x0b5c, 0x3f64_c986, 2), (0x0b68, 0x42be_0000, 1),
-    (0x0b6c, 0x403e_a7f0, 2), (0x0b74, 0x4117_9436, 1), (0x0b78, 0x64, 1), (0x0b7c, 0x3e8, 1),
-    (0x0b80, 0x64, 1), (0x0b8c, 0x50, 1), (0x0bc0, 0x64, 1), (0x1bec, 0xff00_0000, 1),
+    (0x0b6c, 0x403e_a7f0, 2), (0x0b7c, 0x3e8, 1), (0x0b8c, 0x50, 1), (0x1bec, 0xff00_0000, 1),
     (0x1bf0, 0xff7f_ff7f, 255), (0x1fec, 0x007f_ff7f, 1), (0x21f0, 0x4780_0000, 1),
     (0x21f4, 0x42c8_0000, 1), (0x21f8, 0x447a_0000, 1), (0x21fc, 0x62a, 1), (0x2210, 0x64, 1),
     (0x2218, 0x42c8_0000, 1), (0x221c, 0x3e8, 1), (0x2224, 0x3f4c_cccd, 1),
@@ -866,6 +875,13 @@ pub(crate) fn populate_v26b123_power_config(
     for &(off, val) in POLICY {
         put_u32(dst, off, val);
     }
+    // The controllers' base state, scaled by 100, and the slope of the range above it. The same
+    // words follow the base state in asahi/m3/m3_power_26.rs, there at the older offsets.
+    for off in [0x0040, 0x0080, 0x0b88, 0x0b90, 0x0bd0] {
+        put_u32(dst, off, args.base_state * 100);
+    }
+    let slope = SoftF32::from_u32(TOP_STATE - args.base_state).div(SoftF32::POINT_95);
+    put_u32(dst, 0x0b84, slope.to_bits());
     dst.copy_within(0x09f0..0x09f4, 0x2a2c);
     put_u64(dst, 0x3b98, status_va);
     put_u64(dst, 0x6340, args.aon_va);
