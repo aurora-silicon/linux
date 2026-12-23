@@ -9,6 +9,7 @@
 #include "dcp-fabric-core.h"
 #include "dcp-fabric-effects.h"
 #include "dcp-hdmi.h"
+#include "dcp-peer-v27.h"
 #include "dcp-fabric-session.h"
 #include "dcp-relink.h"
 
@@ -2426,6 +2427,167 @@ static void fabric_tunnel_only_first_test(struct kunit *test)
 			    &route[0]);
 }
 
+/*
+ * J775d's rear ports: four pipelines, any port on any of them. Two of them help
+ * the other two drive displays too fast for one engine.
+ */
+static void fabric_lent_test(struct kunit *test)
+{
+	struct dcp_fabric_pipeline pipeline[4] = {};
+	struct dcp_fabric_route route[4] = {};
+	struct dcp_fabric_port port = {};
+	struct dcp_fabric_policy policy = {};
+	unsigned int i;
+	int error;
+
+	for (i = 0; i < 4; i++) {
+		pipeline[i].bound = true;
+		pipeline[i].services_ready = true;
+		pipeline[i].crtc_index = i;
+		route[i].pipeline = &pipeline[i];
+		if (i < 3)
+			route[i].next = &route[i + 1];
+	}
+	port.routes = &route[0];
+	port.candidate_crtcs[0] = GENMASK(3, 0);
+	port.candidate_crtcs[1] = GENMASK(3, 0);
+
+	/* One fast display: the next one takes a free pipeline, not the lent one. */
+	pipeline[0].owned = true;
+	pipeline[3].lent = true;
+	pipeline[3].lent_active = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[1]);
+	/* not even as the port's last pipeline */
+	port.preferred = &route[3];
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[1]);
+	port.preferred = NULL;
+
+	/* Two of them: a third display finds nothing free. */
+	pipeline[1].owned = true;
+	pipeline[2].lent = true;
+	pipeline[2].lent_active = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), NULL);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&port, &policy, NULL, false, 0,
+							true, &error), NULL);
+	KUNIT_EXPECT_EQ(test, error, -EBUSY);
+
+	/* It asks for a lent one, first for one that shows no fast mode now. */
+	policy.recall = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[2]);
+	pipeline[3].lent_active = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), &route[3]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&port, &policy, NULL, false, 0,
+							true, &error), &route[3]);
+	KUNIT_EXPECT_EQ(test, error, 0);
+
+	/* A pipeline with a display of its own is never asked for. */
+	for (i = 2; i < 4; i++) {
+		pipeline[i].lent = false;
+		pipeline[i].owned = true;
+	}
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&port, &policy), NULL);
+}
+
+static u32 fabric_peer_pick(u32 primary, u32 idle, u32 routed)
+{
+	u32 best = 0;
+
+	for (u32 i = 1; i <= 4; i++)
+		if ((idle & BIT(i)) && dcp_peer_index_allowed(primary, i) &&
+		    (!best || dcp_peer_preferred(routed & BIT(i), i, routed & BIT(best), best)))
+			best = i;
+	return best;
+}
+
+/* The engine that helps a display, by the firmware's engine numbers 1 to 4. */
+static void fabric_peer_preferred_test(struct kunit *test)
+{
+	u32 all = GENMASK(4, 1);
+
+	/* Every engine has USB-C ports: two fast displays both get a second one. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, all & ~BIT(1), all), 4);
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(2, BIT(3), all), 3);
+	/* The last engine has none above it. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(4, all & ~BIT(4), all), 0);
+
+	/* Engines 2 and 4 without ports come first, the lowest of them, as before. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, BIT(2) | BIT(3) | BIT(4),
+					       BIT(1) | BIT(3)), 2);
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(3, BIT(2) | BIT(4), BIT(1) | BIT(3)), 4);
+	/* ... and one with ports only once they are taken. */
+	KUNIT_EXPECT_EQ(test, fabric_peer_pick(1, BIT(3), BIT(1) | BIT(3)), 3);
+}
+
+/* A lent engine that another display asked for, until it is lent again. */
+static void fabric_peer_recall_test(struct kunit *test)
+{
+	/* The fast mode is still shown on both engines, then no longer. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, true, true, false, false),
+			DCP_PEER_RECALL_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, false, true, false, false),
+			DCP_PEER_RECALL_FREE);
+	/* The other display went before it got the engine. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(true, true, false, false, false),
+			DCP_PEER_RECALL_RETURN);
+
+	/* Free, and not taken yet. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, true, false, false),
+			DCP_PEER_RECALL_WAIT);
+	/* Taken: nothing to do until that display leaves. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, true, true),
+			DCP_PEER_RECALL_DONE);
+	/* Its route is gone, its link not yet; then it is idle. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, false, true),
+			DCP_PEER_RECALL_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_peer_recall_step(false, false, false, false, false),
+			DCP_PEER_RECALL_RETURN);
+}
+
+static void fabric_peer_replug_test(struct kunit *test)
+{
+	/* Recalled with the fast mode on: hidden until the CRTC is off. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, false, true, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, true, true, true, false, false, false),
+			DCP_PEER_REPLUG_SHOW);
+	/* Once only, and not at all for a mode that one engine shows. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, true, true, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+
+	/* The engine is on its way back, then there: hidden once more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, false, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+}
+
+/* The lid is closed and there is no other display: it never goes, or comes back. */
+static void fabric_peer_replug_alone_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < 64; i++) {
+		bool hidden = i & 1, done = i & 2, recalled = i & 4;
+		bool back = i & 8, fast = i & 16, paired = i & 32;
+		enum dcp_peer_replug_step step;
+
+		step = dcp_peer_replug_step(hidden, done, recalled, back, fast, paired, true);
+		KUNIT_EXPECT_NE(test, step, DCP_PEER_REPLUG_HIDE);
+		KUNIT_EXPECT_EQ(test, step == DCP_PEER_REPLUG_SHOW, hidden);
+	}
+	/* The engine is back: the fast modes are offered again, no more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, true),
+			DCP_PEER_REPLUG_FORGET);
+}
+
 static void fabric_t6030_follow_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -3752,6 +3914,11 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_direct_services_test),
 	KUNIT_CASE(fabric_tunnel_only_test),
 	KUNIT_CASE(fabric_tunnel_only_first_test),
+	KUNIT_CASE(fabric_lent_test),
+	KUNIT_CASE(fabric_peer_preferred_test),
+	KUNIT_CASE(fabric_peer_recall_test),
+	KUNIT_CASE(fabric_peer_replug_test),
+	KUNIT_CASE(fabric_peer_replug_alone_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),
 	KUNIT_CASE_PARAM(fabric_shared_wiring_test, fabric_wiring_gen_params),
 	KUNIT_CASE(fabric_binding_cookie_test),
