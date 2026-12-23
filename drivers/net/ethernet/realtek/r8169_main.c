@@ -2044,7 +2044,8 @@ static int rtl8169_get_regs_len(struct net_device *dev)
 
 static bool rtl_supports_jumbo_tx_csum(enum mac_version ver)
 {
-	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65;
+	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65 ||
+	       ver == RTL_GIGA_MAC_VER_80;
 }
 
 static netdev_features_t rtl8169_fix_features(struct net_device *dev,
@@ -4980,6 +4981,10 @@ static unsigned int rtl_quirk_packet_padto(struct rtl8169_private *tp,
 					   struct sk_buff *skb)
 {
 	unsigned int padto = 0;
+
+	/* The v3 path needs padding only on actual short frames. */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		return skb->len < ETH_ZLEN ? ETH_ZLEN : 0;
 
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_61 ... RTL_GIGA_MAC_VER_63:
