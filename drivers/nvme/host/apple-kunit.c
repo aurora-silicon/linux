@@ -1066,6 +1066,75 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+struct apple_nvme_test_shn {
+	unsigned int checks;
+	unsigned int crash_at;
+	u32 status;
+};
+
+/* Leave the first poll pending, then deliver the firmware response. */
+static bool apple_nvme_test_shn_crashed(struct apple_nvme *anv)
+{
+	struct apple_nvme_test_shn *shn = kunit_get_current_test()->priv;
+
+	if (++shn->checks == 3 && shn->status)
+		apple_nvme_test_set_reg(anv, NVME_REG_CSTS, shn->status);
+	return shn->checks == shn->crash_at;
+}
+
+static struct apple_nvme *apple_nvme_test_shn_init(struct kunit *test,
+						   struct apple_nvme_test_shn *shn)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t6050_hw);
+
+	test->priv = shn;
+	kunit_activate_static_stub(test, apple_nvme_rtkit_dead, apple_nvme_test_shn_crashed);
+	anv->ctrl.ops = &nvme_ctrl_ops;
+	anv->mmio_nvme = anv->mmio_nvmmu;
+	apple_nvme_test_set_reg(anv, NVME_REG_CC, NVME_CC_ENABLE);
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, NVME_CSTS_RDY);
+	return anv;
+}
+
+/* A crash ends the wait for the controller to stop, but doesn't count as a stop. */
+static void apple_nvme_test_stop_crashed(struct kunit *test)
+{
+	struct apple_nvme_test_shn shn = { .crash_at = 1 };
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	ktime_t start;
+	s64 ms;
+
+	anv->dev = kunit_device_register(test, "nvme-apple-stop");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	anv->ctrl.device = anv->dev;
+	anv->ctrl.cap = 12ULL << 24;	/* 6 s */
+
+	/* Crashed before the stop, and during it. */
+	for (; shn.crash_at <= 21; shn.crash_at += 20) {
+		shn.checks = 0;
+		anv->ctrl.ctrl_config = NVME_CC_ENABLE | NVME_CC_IOSQES;
+		start = ktime_get();
+		KUNIT_EXPECT_NE(test, apple_nvme_stop_ctrl(anv), 0);
+		ms = ktime_ms_delta(ktime_get(), start);
+		KUNIT_EXPECT_LT(test, ms, 4000);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_IOSQES);
+	}
+
+	/* Without a crash, the controller gets all of its time. */
+	anv->ctrl.cap = 4ULL << 24;	/* 2 s */
+	shn.checks = 0;
+	shn.crash_at = 0;
+	start = ktime_get();
+	KUNIT_EXPECT_EQ(test, apple_nvme_stop_ctrl(anv), -ENODEV);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), start), 1900);
+
+	/* Stopped is stopped, crashed or not. */
+	shn.checks = 0;
+	shn.crash_at = 1;
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_stop_ctrl(anv), 0);
+}
+
 struct apple_nvme_test_range {
 	phys_addr_t sart_base;
 	size_t sart_size;
@@ -1478,6 +1547,7 @@ static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 }
 
 static struct kunit_case apple_nvme_test_cases[] = {
+	KUNIT_CASE_SLOW(apple_nvme_test_stop_crashed),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap),
 	KUNIT_CASE(apple_nvme_test_crashlog_refused),
 	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
