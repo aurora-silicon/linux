@@ -234,6 +234,7 @@
  * temperature key discovery in t6050-die0.dtsi.
  */
 #include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j714c-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*
