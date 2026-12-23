@@ -10,7 +10,6 @@
  */
 
 #include <kunit/test.h>
-#include <linux/vmalloc.h>
 
 enum mock_fault_mode {
 	MOCK_FAULT_NONE = 0,
@@ -24,8 +23,6 @@ enum mock_fault_mode {
 	MOCK_FAULT_TRAILING_GARBAGE,
 	MOCK_FAULT_TOTAL_MISMATCH_CHUNK2,
 	MOCK_FAULT_SHORT_CHUNK,
-	MOCK_FAULT_ZERO_TPMS_LEN,
-	MOCK_FAULT_TRAILING_BUNDLE_BYTE,
 };
 
 struct mock_monitor {
@@ -221,7 +218,7 @@ static void aurora_attest_test_info_and_multichunk_collect(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, bounce);
 	init_mock_adev(test, &adev, &m, bounce);
 
-	/* INFO handshake matches proposed v1 bounds (1, 16384, 66132). */
+	/* INFO handshake matches v1 bounds (1, 16384, 66132). */
 	KUNIT_ASSERT_EQ(test, aurora_attest_query_info(&adev), 0);
 	KUNIT_EXPECT_EQ(test, adev.version, 1U);
 	KUNIT_EXPECT_EQ(test, adev.page_size, 16384U);

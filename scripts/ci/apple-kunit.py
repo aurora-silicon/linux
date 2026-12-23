@@ -79,6 +79,8 @@ SUITES = [
     ('apple-pmgr-misc', 'drivers/soc/apple/apple-pmgr-misc.kunitconfig', False, ['drivers/soc/apple/apple-pmgr-*'], []),
     ('aurora-boot-security', 'drivers/soc/apple/aurora-boot-security.kunitconfig', False,
      ['drivers/soc/apple/aurora-boot-security*'], []),
+    ('aurora-attest', 'drivers/soc/apple/aurora-attest.kunitconfig', False,
+     ['drivers/soc/apple/aurora-attest*', 'include/uapi/linux/aurora_attest.h'], []),
     ('dbgview', 'drivers/soc/apple/dbgview.kunitconfig', False, ['drivers/soc/apple/dbgview*'], []),
     ('dockchannel', 'drivers/soc/apple/dockchannel.kunitconfig', False, ['drivers/soc/apple/dockchannel*'], []),
     ('regview', 'drivers/soc/apple/regview.kunitconfig', False, ['drivers/soc/apple/regview*'], []),

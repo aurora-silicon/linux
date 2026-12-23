@@ -2,7 +2,7 @@
 /*
  * Aurora EL2 monitor attestation v1 guest driver (/dev/aurora-attest).
  *
- * Implements the proposed Aurora monitor attestation v1 transport over
+ * Implements the Aurora monitor attestation v1 transport over
  * Arm SMCCC64 vendor hypervisor fast calls (owner 6, negotiated SMCCC 1.1
  * conduit: SMC #0 under FEAT_NV2 virtual-EL2 monitors such as TPM_GUEST, or
  * HVC #0 under EL1-only monitors) with an explicitly discovered, guest-owned
@@ -33,7 +33,6 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/sched/signal.h>
@@ -394,6 +393,8 @@ static long aurora_attest_ioctl(struct file *file, unsigned int cmd, unsigned lo
 		if (req.flags != 0 || req.reserved != 0)
 			return -EINVAL;
 		if (!req.tpms_ptr || !req.sig_ptr || !req.device_ptr)
+			return -EINVAL;
+		if (!memchr_inv(req.nonce, 0, AURORA_ATTEST_NONCE_LEN))
 			return -EINVAL;
 
 		raw = kvzalloc(adev->max_bundle, GFP_KERNEL);
