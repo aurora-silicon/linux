@@ -198,6 +198,10 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
  * with EINVAL.
+ *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS: DRM_AURORA_RENDER_SPLIT_EMPTY_TILES also
+ * covers layers without any geometry, so a render with more than one layer
+ * doesn't need DRM_AURORA_RENDER_PROCESS_EMPTY_TILES for them.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -252,6 +256,7 @@ enum drm_aurora_feat_compat_flags {
 	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS		= 1ULL << 30,
 };
 
 enum drm_aurora_sched_tier {
@@ -634,13 +639,15 @@ struct drm_aurora_usc_stage {
  * SPLIT_EMPTY_TILES: if the tiler heap runs out, the hardware renders in segments.
  * Every segment but the last stores all attachments, and every one but the first
  * loads them. With this flag the first one also processes tiles that have no
- * geometry yet, so that what the render clears is in memory for them too. A render
- * that isn't split ignores the flag.
+ * geometry yet, so that what the render clears is in memory for them too. In a render
+ * that isn't split, the flag alone doesn't load or store any tile without geometry,
+ * also not in a layer that has none at all.
  * - Set it if the render clears an attachment and that clear may still be needed in
  *   such a tile after a split, by a later draw or because the render stores it.
  *   That goes for renders with PROCESS_EMPTY_TILES too, which doesn't reach the
  *   first segment of every split render.
- * - With more than one layer, set PROCESS_EMPTY_TILES as well. SPLIT_EMPTY_TILES
+ * - With more than one layer, set PROCESS_EMPTY_TILES as well, unless the kernel
+ *   reports DRM_AURORA_FEAT_SPLIT_EMPTY_LAYERS. Without that bit, SPLIT_EMPTY_TILES
  *   alone doesn't promise to process a layer that has no geometry at all.
  * - The first segment can then store every attachment in any tile of width_px x
  *   height_px, in any layer; scissors don't limit that. Any depth_base or
