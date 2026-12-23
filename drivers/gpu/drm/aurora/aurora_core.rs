@@ -2719,38 +2719,35 @@ mod tests {
     }
 
     #[test]
-    fn test_sksm_pool_tables_in_place() {
-        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
-            let l = queue::SksmPoolLayout::new(is_m5, is_render, 0x70_0410_0000);
-            let mut buf = wire_buf(l.table_bytes); l.encode_tables(&mut buf);
+    fn test_sksm_pool_tables() {
+        const GVA: u64 = 0x70_0410_0000;
+        let g17p = |is_render| queue::SksmPoolLayout::new(false, is_render, GVA);
+        let m5 = |board| queue::SksmPoolLayout::m5_with_blocks(
+            board, false, GVA, resources::DEFAULT_POOL_BLOCKS);
+        /* Layout, then offset, stride and tag of its run list. */
+        for (l, runs, stride, tag) in [
+            (g17p(false), 0x20_0000usize, 8usize, 0x100u64 << 52),
+            (g17p(true), 0x20_0000, 0x40, 0x100u64 << 52),
+            (m5(&chip::M5_J714), 0x80_0000, 8, 0),
+            (m5(&chip::M5_J813), 0x40_0000, 0x40, 0x200u64 << 52),
+        ] {
+            let (first, pages) = (GVA + l.table_bytes as u64, l.blocks * l.blk_bytes / 0x1000);
             let (spans, mut mis, mut out) = (l.table_spans(), 0usize, 0usize);
             for q in 0..l.table_bytes / 8 {
-                let (off, want) = (q * 8, rd64(&buf, q * 8));
+                let off = q * 8;
+                let want = if q < pages {
+                    first + q as u64 * 0x1000
+                } else if off >= runs && (off - runs) % stride == 0
+                    && (off - runs) / stride < l.blocks
+                {
+                    (first + ((off - runs) / stride * l.blk_bytes) as u64) | tag
+                } else { 0 };
                 if l.table_qword(q) != want { mis += 1; }
                 if want != 0 && !spans.iter().any(|&(o, n)| (o..o + n).contains(&off)) { out += 1; }
             }
             let written: usize = spans.iter().map(|&(_, n)| n).sum();
-            eqs!(mis => 0, out => 0); checks!(written * 8 <= l.table_bytes);
-        }
-    }
-
-    #[test]
-    fn test_sksm_pool_tables_reseed() {
-        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
-            let gva = 0x70_0410_0000u64;
-            let l = queue::SksmPoolLayout::new(is_m5, is_render, gva);
-            checks!(l.table_bytes < l.total);
-            eqs!(l.total => l.table_bytes + l.blocks * l.blk_bytes);
-            let mut fresh = wire_buf(l.table_bytes);
-            let mut dirty = wire_buf_fill(l.table_bytes, 0xa5);
-            l.encode_tables(&mut fresh); l.encode_tables(&mut dirty);
-            let first = gva + l.table_bytes as u64;
-            eqs!(rd64(&fresh, 0) => first); checks!(dirty[..] == fresh[..]);
-            if !is_m5 {
-                let st = if is_render { 0x40 } else { 8 };
-                eqs!(rd64(&fresh, 0x20_0000 + st) & 0x0000_ffff_ffff_f000 =>
-                    first + l.blk_bytes as u64);
-            }
+            eqs!(mis => 0, out => 0, l.total => l.table_bytes + l.blocks * l.blk_bytes);
+            checks!(written * 8 <= l.table_bytes);
         }
     }
 
@@ -3099,16 +3096,15 @@ mod tests {
                     lay.table_bytes => dir * 8 + chip::PAGE_SIZE);
                 let (fl, first, pages) = (gva + (dir * 8) as u64, gva + lay.table_bytes as u64,
                     lay.blocks * (lay.blk_bytes >> 12));
-                let mut created = wire_buf(lay.table_bytes); lay.encode_tables(&mut created);
                 let (mut c_ctrl, mut c_row) = ([0u8; 0x100], [0u8; 0x40]);
                 lay.encode_m5_freelist(slot, state_va, [0; 8], &mut c_ctrl, &mut c_row);
                 for p in [0, 1, pages - 1] {
-                    eqs!(rd64(&created, p * 8) => first + p as u64 * 0x1000);
+                    eqs!(lay.table_qword(p) => first + p as u64 * 0x1000);
                 }
                 for b in 0..lay.blocks {
-                    eqs!(rd64(&created, dir * 8 + b * 8) => first + (b * lay.blk_bytes) as u64);
+                    eqs!(lay.table_qword(dir + b) => first + (b * lay.blk_bytes) as u64);
                 }
-                check_words!(rd64, &created; pages * 8 => 0, dir * 8 + lay.blocks * 8 => 0);
+                eqs!(lay.table_qword(pages) => 0, lay.table_qword(dir + lay.blocks) => 0);
                 check_words!(rd64, &c_ctrl; 0x14 => gva, 0x30 => fl, 0x6c => state_va);
                 check_words!(rd32, &c_ctrl; 0x1c => dir as u32, 0x24 => pages as u32,
                     0x38 => lay.blocks as u32, 0x40 => (lay.blk_bytes >> 12) as u32,
@@ -3117,13 +3113,10 @@ mod tests {
                     0x10 => pages as u64 | ((dir as u64) << 32),
                     0x20 => (fl >> 6) | (((lay.blk_bytes as u64) >> 12) << 44),
                     0x28 => lay.blocks as u64, 0x38 => lay.blocks as u64);
-                let mut used = wire_buf_fill(lay.table_bytes, 0xa5);
-                ok!(used.get_mut(..8)).fill(0);
                 let (mut u_ctrl, mut u_row) = ([0xeeu8; 0x100], [0xeeu8; 0x40]);
                 let sub = 0x1234_5678u64;
-                lay.encode_tables(&mut used);
                 lay.encode_m5_freelist(slot, state_va, sub.to_le_bytes(), &mut u_ctrl, &mut u_row);
-                checks!(used[..] == created[..], u_row == c_row,
+                checks!(u_row == c_row,
                     u_ctrl[..0x74] == c_ctrl[..0x74], u_ctrl[0x7c..] == c_ctrl[0x7c..]);
                 eqs!(rd64(&u_ctrl, 0x74) => sub);
             }
@@ -13419,14 +13412,11 @@ mod tests {
         /* 4. J813 0x40-byte run-list pools and 24-byte G17P page-pool descriptor (word 3 preserved). */
         let play = queue::SksmPoolLayout::m5_with_blocks(board, false, 0x84_0000_0000, 8);
         assert_eq!(play.blk_bytes, 0x10_0000);
-        let mut tbl: KVVec<u8> = ok!(KVVec::with_capacity(play.table_bytes, GFP_KERNEL));
-        ok!(tbl.resize(play.table_bytes, 0, GFP_KERNEL));
-        play.encode_tables(&mut tbl);
-        let run_base = (board.dir_entries() as usize) * 8;
+        let run_base = board.dir_entries() as usize;
         let first_blk = 0x84_0000_0000u64 + play.table_bytes as u64;
-        assert_eq!(rd64(&tbl, run_base), first_blk | ((0x10_0000u64 >> 12) << 52));
+        assert_eq!(play.table_qword(run_base), first_blk | ((0x10_0000u64 >> 12) << 52));
         assert_eq!(
-            rd64(&tbl, run_base + 0x40),
+            play.table_qword(run_base + 8),
             (first_blk + 0x10_0000) | ((0x10_0000u64 >> 12) << 52)
         );
         let (mut fl_ctrl, mut fl_row) = ([0u8; 0x100], [0u8; 0x40]);

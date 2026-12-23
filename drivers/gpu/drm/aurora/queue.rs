@@ -2988,38 +2988,6 @@ impl SksmPoolLayout {
             0
         }
     }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn encode_tables(&self, buf: &mut [u8]) {
-        let buf = &mut buf[..self.table_bytes];
-        buf.fill(0);
-        let blocks_gva = self.gva + self.table_bytes as u64;
-        if self.is_m5 {
-            let dir_bytes = self.m5_dir_bytes();
-            let pages_per_blk = self.blk_bytes / 0x1000;
-            let run_pages = (self.blk_bytes as u64) >> 12;
-            for blk in 0..self.blocks {
-                let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
-                if self.j813 {
-                    put_u64(buf, dir_bytes + blk * 0x40, bva | (run_pages << 52));
-                } else {
-                    put_u64(buf, dir_bytes + blk * 8, bva);
-                }
-                for pg in 0..pages_per_blk {
-                    put_u64(buf, (blk * pages_per_blk + pg) * 8, bva + (pg as u64) * 0x1000);
-                }
-            }
-        } else {
-            let run_stride = if self.is_render { 0x40 } else { 8 };
-            for blk in 0..self.blocks {
-                let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
-                let run = (bva & 0x0000_ffff_ffff_f000) | (0x100u64 << 52);
-                put_u64(buf, G17P_POOL_PAGE_LIST_BYTES + blk * run_stride, run);
-                for pg in 0..0x100usize {
-                    put_u64(buf, (blk * 0x100 + pg) * 8, bva + (pg as u64) * 0x1000);
-                }
-            }
-        }
-    }
     pub(crate) fn encode_m5_freelist(
         &self, fl_slot: u32, state_va: u64, completed: [u8; 8], ctrl: &mut [u8],
         row: &mut [u8; 0x40],
