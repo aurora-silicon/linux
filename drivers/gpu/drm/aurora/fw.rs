@@ -1902,10 +1902,9 @@ impl ClassicEngineTrack {
     /// after releasing the lock.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn take_next_wake(&mut self, now: u64) -> Option<Fence> {
-        self.sweep_active();
-        self.prune_drain(now);
-        self.prune_waiters(now);
-        self.take_one_wake_locked(now)
+        let mut gate = [None];
+        self.take_next_wakes(now, &mut gate);
+        gate[0].take()
     }
 
     /// Broadcast drain for error/reset/recovery/S2R/shutdown: clears `drain_for`
@@ -1937,10 +1936,9 @@ impl ClassicEngineTrack {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn forget_waiter(&mut self, queue: u32, now: u64) -> (Option<Fence>, Option<Fence>) {
-        self.release_drain(queue);
-        let own = self.remove_waiter(queue);
-        let next = self.take_next_wake(now);
-        (own, next)
+        let mut gate = [None];
+        let (own, _, _) = self.forget_waiter_batch(queue, now, &mut gate);
+        (own, gate[0].take())
     }
 
     /// A publishing claim counts against the budget even before it has a fence.
