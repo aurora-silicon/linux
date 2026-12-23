@@ -1486,7 +1486,7 @@ static void complete_dfb_surface(struct apple_dcp *dcp, void *out, void *cookie)
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct dcp_channel *ch = &dcp->ch_cb;
 
-	*(u8 *)ch->output[ch->depth - 1] = out && !get_unaligned_le32(out);
+	*(u8 *)ch->output[ch->depth - 1] = apple_dcp_dfb_register_ok(out);
 	dcp_ack(dcp, DCP_CONTEXT_CB);
 #else
 	dcp_ack_dfb_surface(dcp);
