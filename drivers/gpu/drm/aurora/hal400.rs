@@ -216,20 +216,6 @@ pub(crate) fn pack_uma_desc(
     ]
 }
 
-/// Check HAL400 parameter-buffer page-list GPU VA constraints (128-byte aligned,
-/// bit 42 clear, inside `[0x10_0000_0000, 0x80_0000_0000)`).
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) const fn pb_row_va_valid(va: u64) -> bool {
-    va >= 0x10_0000_0000 && va < 0x80_0000_0000 && (va & 0x7f) == 0 && (va & (1u64 << 42)) == 0
-}
-
-/// Decode the parameter-buffer page-list GPU VA from a hardware PB row.
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) const fn pb_row_decode_va(row: [u32; 4]) -> u64 {
-    let seg = ((row[1] >> 28) & 7) as u64;
-    ((seg + 1) << 36) | (((row[0] & !7) as u64) << 4)
-}
-
 /// Maximum render viewport width/height accepted by the HAL400 deflake buffer.
 pub(crate) const MAX_DEFLAKE_DIM: u32 = 16384;
 

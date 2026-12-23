@@ -10798,23 +10798,30 @@ impl Firmware {
         let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
         let off = (pb_slot as usize) * 0x10;
         if pb_cpu.is_null() || off + 0x10 > PAGE_SIZE { return; }
-        const COUNT: u32 = 0x003f_ffff;
-        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
-        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
-            | ((page_list_client >> 3) & 0x80_0000_0000);
         // SAFETY: `off + 0x10 <= PAGE_SIZE` inside `pb_desc`.
         unsafe {
             shim::flush_inval_range(pb_cpu.add(off & !63), 64);
             let p = pb_cpu.add(off);
             let prev: [u32; 4] = core::array::from_fn(|i| rd_u32(p.add(i * 4)));
-            let next = [
-                (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
-                (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
-                prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
-            ];
+            let next = Self::sksm_pb_row(prev, page_list_client, pages);
             for (i, &w) in next.iter().enumerate() { wr_u32(p.add(i * 4), w); }
             shim::clean_range(pb_cpu.add(off & !63), 64);
         }
+    }
+
+    /// The parameter-buffer row for a page list, with the bits of `prev` that stay.
+    pub(crate) const fn sksm_pb_row(
+        prev: [u32; 4], page_list_client: u64, pages: u32,
+    ) -> [u32; 4] {
+        const COUNT: u32 = 0x003f_ffff;
+        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
+        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
+            | ((page_list_client >> 3) & 0x80_0000_0000);
+        [
+            (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
+            (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
+            prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
+        ]
     }
 
     /// # Safety

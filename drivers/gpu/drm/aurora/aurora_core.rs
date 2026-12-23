@@ -17755,19 +17755,16 @@ mod tests {
             desc[11] => 24,
         );
 
-        checks!(
-            hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE),
-            !hal400::pb_row_va_valid(0x0f_ffff_ff80),
-            !hal400::pb_row_va_valid(0x80_0000_0000),
-            !hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE + 0x40),
+        /* Parameter-buffer row: word 1 holds the VA's 64 GiB segment, less one, and VA bit 42. */
+        let row = fw::Firmware::sksm_pb_row;
+        eqs!(
+            row([0; 4], 0x10_0200_2000, 0x880) => [0x0020_0200, 0x880, 0, 0],
+            row([0; 4], 0x20_0200_2000, 1) => [0x0020_0200, 0x1000_0001, 0, 0],
+            row([0; 4], (1u64 << 42) | 0x2000, 1) => [0x200, 0x8000_0001, 0, 0],
+            row([0; 4], 0x50_0200_20f0, u32::MAX) => [0x0020_0208, 0x403f_ffff, 0, 0],
+            row([u32::MAX; 4], 0x10_0200_2000, 0)
+                => [0x0020_0206, 0x0fc0_0000, 0xffc0_0000, 0x7fc0_0000],
         );
-        let pb_va = queue::SKSM_RENDER_COMPACT_BASE + 0x2000;
-        let pb_row = [
-            (((pb_va & 0xf_ffff_ffff) >> 4) as u32) | 1,
-            (((((pb_va >> 36) - 1) as u32) & 0x7) << 28) | 0x0400_0000,
-            0, 0,
-        ];
-        eqs!(hal400::pb_row_decode_va(pb_row) => pb_va);
 
         /* Tag-15 ChannelForm::M6 record layout (+0x6e/+0x72 extension, PB at +0x7a). */
         let mut cfg_m6 = [0u8; 0xc0];
