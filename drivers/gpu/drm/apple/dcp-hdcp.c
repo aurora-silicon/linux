@@ -18,6 +18,7 @@
  * userspace does not ask for protection, DCP's sessions are declined.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/apple-sep-hdcp.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -46,6 +47,7 @@
 #include "dcp-hdcp-wire.h"
 #include "dcp-internal.h"
 #include "iomfb_iboot.h"
+#include "t8132_ext_drm.h"
 
 
 /*
@@ -77,6 +79,8 @@ struct dcp_hdcp {
 	/* Service pointers and session events, also touched from teardown. */
 	spinlock_t svc_lock;
 	struct apple_epic_service *relay;
+	/* @relay is of the display the boot loader left up: it gets no information call. */
+	bool relay_adopted;
 	struct apple_epic_service *iface[DCP_HDCP_IFACES];
 	struct apple_epic_service *session;
 	/* Latest announced session per protocol version; a successor retires the old slot. */
@@ -209,9 +213,11 @@ static int dcp_hdcp_plain_call(struct apple_epic_service *service, u16 group,
 			       u32 command, size_t len, u32 value)
 {
 	struct dcp_hdcp_word *w;
-	void *body = kzalloc(len, GFP_KERNEL);
+	void *body;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_plain_call, service, group, command, len, value);
+	body = kzalloc(len, GFP_KERNEL);
 	if (!body)
 		return -ENOMEM;
 	if (value && len >= sizeof(*w)) {
@@ -512,6 +518,8 @@ static void dcp_hdcp_dev_end(struct dcp_hdcp *h)
 	struct apple_epic_service *relay;
 
 	if (!xchg(&h->dev_begun, false))
+		return;
+	if (READ_ONCE(h->dcp->s2r_fw_down) || READ_ONCE(h->dcp->crashed))
 		return;
 	relay = dcp_hdcp_pin(h, &h->relay);
 	if (!relay)
@@ -975,13 +983,26 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 static void dcp_hdcp_relay_work(struct work_struct *work)
 {
 	struct dcp_hdcp *h = container_of(work, struct dcp_hdcp, relay_work);
-	struct apple_epic_service *service = dcp_hdcp_pin(h, &h->relay);
+	struct apple_epic_service *service;
+	bool adopted;
 
+	scoped_guard(spinlock_irqsave, &h->svc_lock) {
+		service = afk_service_get(h->relay);
+		adopted = h->relay_adopted;
+	}
 	if (!service)
 		return;
-	/* The device service's information call, once after it is opened. */
-	dcp_hdcp_plain_call(service, DCP_HDCP_DEV_GROUP, DCP_HDCP_DEV_INFO,
-			    DCP_HDCP_DEV_INFO_LEN, 0);
+	/*
+	 * The device service's information call, once after it is opened. Not to
+	 * the one of the display the boot loader left up: that display is about
+	 * to be released, no HDCP session runs on it, and T8112's firmware 27.2
+	 * now and then asserts on the call, which leaves the port dark until a
+	 * reboot. The display connected after the release has a service of its
+	 * own, which gets the call.
+	 */
+	if (!adopted)
+		dcp_hdcp_plain_call(service, DCP_HDCP_DEV_GROUP, DCP_HDCP_DEV_INFO,
+				    DCP_HDCP_DEV_INFO_LEN, 0);
 	afk_service_put(service);
 	dcp_hdcp_sync(h);
 }
@@ -996,6 +1017,7 @@ static void dcp_hdcp_relay_init(struct apple_epic_service *service,
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
 	h->relay = service;
+	h->relay_adopted = READ_ONCE(h->dcp->adopted_dptx_up);
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	dev_dbg(h->dcp->dev, "HDCP: DP device service on interface %u\n",
 		service->channel);
@@ -1176,7 +1198,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 		dev_warn(dcp->dev, "HDCP: %s endpoint %#x not started: %d\n", what,
 			 endpoint, ret);
 	else
-		dev_info(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
+		dev_dbg(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
 	return ep;
 }
 
@@ -1253,6 +1275,21 @@ struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, u32 endpoint)
 	return ep && ep->endpoint == endpoint ? ep : NULL;
 }
 
+void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+	struct apple_dcp_afkep *eps[2];
+	unsigned int i;
+
+	if (!h)
+		return;
+	eps[0] = READ_ONCE(h->dpdev_ep);
+	eps[1] = READ_ONCE(h->if_ep);
+	for (i = 0; i < ARRAY_SIZE(eps); i++)
+		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
+			flush_workqueue(eps[i]->wq);
+}
+
 void dcp_hdcp_link_changed(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
@@ -1314,8 +1351,44 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 	h->tx.ctx = h;
 	h->tx.channel = channel;
 	WRITE_ONCE(dcp->hdcp, h);
-	dev_info(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
+	dev_dbg(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
 	return h;
+}
+
+/*
+ * Whether unbind or detach must only quiesce host state without sending
+ * RBEP_SHUTDOWN to firmware: live-retained sessions (retain_dma, iBoot DCP)
+ * stay running for the next stage, and stopped or crashed firmware cannot
+ * answer a shutdown request.
+ */
+static bool dcp_hdcp_quiesce_only(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->s2r_fw_down) ||
+	       READ_ONCE(dcp->crashed) || dcp_is_iboot(dcp);
+}
+
+static void dcp_hdcp_ep_teardown(struct apple_dcp_afkep *ep, bool quiesce_only)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_ep_teardown, ep, quiesce_only);
+	if (quiesce_only)
+		afk_quiesce(ep);
+	else
+		afk_shutdown(ep);
+}
+
+/*
+ * Keep the endpoint routed in dcp_hdcp_route() until afk_shutdown() receives
+ * the firmware's RBEP_SHUTDOWN_ACK: clearing the slot first drops the reply
+ * as an unhandled endpoint and forces a timeout on every clean unbind.
+ */
+static void dcp_hdcp_stop_ep(struct apple_dcp_afkep **slot, bool quiesce_only)
+{
+	struct apple_dcp_afkep *ep = READ_ONCE(*slot);
+
+	if (!ep)
+		return;
+	dcp_hdcp_ep_teardown(ep, quiesce_only);
+	WRITE_ONCE(*slot, NULL);
 }
 
 /*
@@ -1326,8 +1399,8 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 void dcp_hdcp_fini(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
-	struct apple_dcp_afkep *ep;
 	unsigned long flags;
+	bool quiesce_only;
 
 	if (!h)
 		return;
@@ -1355,12 +1428,9 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	disable_work_sync(&h->caps_work);
 	dcp_hdcp_abort(&h->tx);
 	dcp_hdcp_dev_end(h);
-	ep = xchg(&h->if_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
-	ep = xchg(&h->dpdev_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
+	quiesce_only = dcp_hdcp_quiesce_only(dcp);
+	dcp_hdcp_stop_ep(&h->if_ep, quiesce_only);
+	dcp_hdcp_stop_ep(&h->dpdev_ep, quiesce_only);
 	WRITE_ONCE(dcp->hdcp, NULL);
 }
 
@@ -1471,9 +1541,17 @@ static void dcp_hdcp_atomic_check_conn(struct drm_connector *conn,
 		new->content_protection = DRM_MODE_CONTENT_PROTECTION_DESIRED;
 }
 
+static bool dcp_hdcp_is_t8132_ext(const struct drm_connector *conn)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_is_t8132_ext, conn);
+	return t8132_ext_connector(conn);
+}
+
 void dcp_hdcp_atomic_check(struct drm_connector *conn,
 			   struct drm_atomic_commit *state)
 {
+	if (dcp_hdcp_is_t8132_ext(conn))
+		return;
 	dcp_hdcp_atomic_check_conn(conn, state,
 				   to_apple_connector(conn)->hdcp_attached);
 }
@@ -1493,15 +1571,19 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 	int i;
 
 	for_each_new_connector_in_state(state, conn, new, i) {
-		struct apple_connector *connector = to_apple_connector(conn);
-		struct platform_device *pdev = READ_ONCE(connector->dcp);
+		struct apple_connector *connector;
+		struct platform_device *pdev;
 		struct apple_dcp *dcp;
 
+		if (dcp_hdcp_is_t8132_ext(conn))
+			continue;
+		connector = to_apple_connector(conn);
 		if (!connector->hdcp_attached)
 			continue;
 		WRITE_ONCE(connector->hdcp_type, new->hdcp_content_type);
 		WRITE_ONCE(connector->hdcp_want, new->content_protection !=
 				DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
+		pdev = READ_ONCE(connector->dcp);
 		dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 		if (dcp && READ_ONCE(dcp->hdcp))
 			dcp_hdcp_sync(dcp->hdcp);

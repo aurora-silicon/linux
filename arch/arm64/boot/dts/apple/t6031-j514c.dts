@@ -23,6 +23,12 @@
 
 };
 
+/* macOS's Low Power Mode limits. The boot loader replaces them with this Mac's ADT values. */
+&clpc {
+	apple,low-power-frequency-max-mhz = <2616>;
+	apple,low-power-mw = <23000>;
+};
+
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514c.bin";
 };

@@ -595,24 +595,33 @@ void t8152_hdmi_port_reset(struct t8152_display *disp)
 {
 	if (disp->hdmi_port)
 		disp->hdmi_port->active = false;
+	if (disp->hdmi && disp->phy == &hdmi_port_ops && disp->phy_priv) {
+		struct t8152_hdmi *hdmi = disp->phy_priv;
+
+		hdmi->active = false;
+	}
 }
 
-void t8152_hdmi_port_poll(struct t8152_display *disp)
+/*
+ * Return the shared HPD sample used for arbitration. Only the DCP that
+ * owns the port after this poll may use it for connector detection.
+ */
+int t8152_hdmi_port_poll(struct t8152_display *disp)
 {
 	struct t8152_hdmi *hdmi = disp->hdmi_port;
 	struct t8152_hdmi_port_state *port;
 	int hpd;
 
 	if (!hdmi)
-		return;
+		return -ENODEV;
 	port = hdmi_port_state(hdmi);
 	hpd = hdmi_port_hpd_value(hdmi->hpd);
 	if (hpd < 0)
-		return;
+		return hpd;
 	guard(mutex)(&port->lock);
 	if (disp->on_hdmi) {
 		if (hpd || disp->hpd)
-			return;
+			return hpd;
 		disp->phy = disp->usbc_phy;
 		disp->phy_priv = disp->usbc_phy_priv;
 		disp->dcp_output = disp->usbc_output;
@@ -620,10 +629,10 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 		disp->on_hdmi = false;
 		port->owner = NULL;
 		dev_info(disp->dev, "HDMI: port given back\n");
-		return;
+		return hpd;
 	}
 	if (!hpd || disp->hpd || port->owner || !hdmi_port_atc_release(disp))
-		return;
+		return hpd;
 	port->owner = disp->dev;
 	disp->usbc_phy = disp->phy;
 	disp->usbc_phy_priv = disp->phy_priv;
@@ -635,6 +644,7 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 	disp->hpd_gpio = hdmi->hpd;
 	disp->on_hdmi = true;
 	dev_info(disp->dev, "HDMI: sink plugged, taking the HDMI port\n");
+	return hpd;
 }
 
 /* The DCP node that describes the HDMI PHY (DCPEXT0's). */
@@ -728,6 +738,30 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 		 readl(hdmi->core + 0x438) & BIT(30) ? "" : "not ");
 
 	disp->phy = &hdmi_ops;
+	if (of_property_present(np, "apple,pcon-power")) {
+		hdmi->ps = hdmi_ioremap(disp, np, "phy-ps");
+		hdmi->psd = hdmi_ioremap(disp, np, "phy-psd");
+		hdmi->pcon = of_get_property(np, "apple,pcon-power",
+					     &hdmi->pcon_len);
+		hdmi->pcon_len /= sizeof(__be32);
+		hdmi->tunable = of_get_property(np, "apple,tunable-phy",
+						&hdmi->tunable_len);
+		hdmi->tunable_len /= sizeof(__be32);
+		hdmi->smc_np = of_parse_phandle(np, "apple,smc", 0);
+		if (hdmi->ps && hdmi->psd && hdmi->pcon && hdmi->smc_np) {
+			int ret = devm_add_action_or_reset(disp->dev,
+							   hdmi_put_smc,
+							   hdmi->smc_np);
+			if (ret)
+				return ret;
+			/* Bootloader already lit the PHY; cold-start only after reset. */
+			hdmi->active = true;
+			disp->phy = &hdmi_port_ops;
+		} else {
+			of_node_put(hdmi->smc_np);
+			hdmi->smc_np = NULL;
+		}
+	}
 	disp->phy_priv = hdmi;
 	/* display crossbar DFP endpoint lpdptx */
 	disp->dcp_output = 4;
@@ -737,6 +771,24 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/device.h>
 #include <kunit/test.h>
+
+/* Run connector detection with a private shared port and a fake HPD line. */
+void t8152_hdmi_test_bind_owner(struct kunit *test, struct t8152_display *disp,
+				int (*read_hpd)(struct gpio_desc *))
+{
+	struct t8152_hdmi *hdmi;
+
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	hdmi->port = kunit_kzalloc(test, sizeof(*hdmi->port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi->port);
+	mutex_init(&hdmi->port->lock);
+	hdmi->port->owner = disp->dev;
+	hdmi->hpd = disp->hpd_gpio;
+	disp->hdmi_port = hdmi;
+	disp->on_hdmi = true;
+	kunit_activate_static_stub(test, hdmi_port_hpd_value, *read_hpd);
+}
 
 struct t8152_hdmi_test_ctx {
 	struct t8152_hdmi_port_state port;
@@ -852,12 +904,23 @@ static void t8152_hdmi_owner_unbind_releases_port_test(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, disp0->on_hdmi);
 	KUNIT_ASSERT_PTR_EQ(test, ctx->port.owner, dev0);
 
+	/* A second DCP cannot steal a busy port. */
+	t8152_hdmi_port_poll(disp1);
+	KUNIT_EXPECT_FALSE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+
 	/* Unbinding the owner must release ownership so another DCP can claim it. */
 	kunit_device_unregister(test, dev0);
 	KUNIT_EXPECT_NULL(test, ctx->port.owner);
 	KUNIT_EXPECT_EQ(test, ctx->port.users, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
 
+	/* A busy USB-C route blocks takeover until it can be released. */
+	ctx->atc_released = false;
+	t8152_hdmi_port_poll(disp1);
+	KUNIT_EXPECT_FALSE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_NULL(test, ctx->port.owner);
+	ctx->atc_released = true;
 	t8152_hdmi_port_poll(disp1);
 	KUNIT_EXPECT_TRUE(test, disp1->on_hdmi);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev1);
@@ -917,9 +980,27 @@ static void t8152_hdmi_non_owner_unbind_keeps_owner_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->port.users, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
 
+	/* Report errors to the owner without giving away its port. */
+	disp0->hpd = 1;
+	ctx->hpd_level = -EIO;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+
+	/* The owner sees the low that initiated disconnect. A pulse that
+	 * has ended by the next poll must not hand the port to another DCP.
+	 */
+	ctx->hpd_level = 0;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 0);
+	KUNIT_EXPECT_TRUE(test, disp0->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, dev0);
+	disp0->hpd = 0;
+	ctx->hpd_level = 1;
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 1);
+	KUNIT_EXPECT_TRUE(test, disp0->on_hdmi);
+
 	/* Sink unplug hands the port back normally. */
 	ctx->hpd_level = 0;
-	t8152_hdmi_port_poll(disp0);
+	KUNIT_EXPECT_EQ(test, t8152_hdmi_port_poll(disp0), 0);
 	KUNIT_EXPECT_FALSE(test, disp0->on_hdmi);
 	KUNIT_EXPECT_NULL(test, ctx->port.owner);
 
@@ -960,10 +1041,50 @@ static void t8152_hdmi_lane_count_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0xcU);
 }
 
+static void t8152_hdmi_inherited_reset_test(struct kunit *test)
+{
+	struct t8152_display *disp;
+	struct t8152_hdmi *hdmi;
+
+	disp = kunit_kzalloc(test, sizeof(*disp), GFP_KERNEL);
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+
+	/* Shared cold-start HDMI port: reset clears hdmi_port->active. */
+	hdmi->active = true;
+	disp->hdmi_port = hdmi;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_FALSE(test, hdmi->active);
+	disp->hdmi_port = NULL;
+
+	/* Inherited HDMI with cold-start ops: reset clears phy_priv->active. */
+	hdmi->active = true;
+	disp->hdmi = true;
+	disp->phy = &hdmi_port_ops;
+	disp->phy_priv = hdmi;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_FALSE(test, hdmi->active);
+
+	/* Inherited HDMI without cold-start properties (hdmi_ops): safe no-op. */
+	hdmi->active = true;
+	disp->phy = &hdmi_ops;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_TRUE(test, hdmi->active);
+
+	/* Unrelated USB-C display (disp->hdmi == false): phy_priv untouched. */
+	hdmi->active = true;
+	disp->hdmi = false;
+	disp->phy = &hdmi_port_ops;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_TRUE(test, hdmi->active);
+}
+
 static struct kunit_case t8152_hdmi_test_cases[] = {
 	KUNIT_CASE(t8152_hdmi_owner_unbind_releases_port_test),
 	KUNIT_CASE(t8152_hdmi_non_owner_unbind_keeps_owner_test),
 	KUNIT_CASE(t8152_hdmi_lane_count_bounds_test),
+	KUNIT_CASE(t8152_hdmi_inherited_reset_test),
 	{}
 };
 

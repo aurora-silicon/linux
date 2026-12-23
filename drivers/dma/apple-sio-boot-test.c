@@ -426,6 +426,59 @@ static void sio_rpm_stopped_sleep_ready_test(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
 }
 
+/*
+ * Once hibernation restore leaves SIO off until the next cold boot (hib_off),
+ * runtime PM, system sleep, commit stop, and hibernation freeze must succeed
+ * without touching RTKit or aborting subsequent s2idle/deep suspends.
+ */
+static void sio_hib_off_pm_noop_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-hib-off-test");
+	struct sio_data *sio;
+	int reg_ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	dev_set_drvdata(dev, sio);
+
+	reg_ret = apple_sleep_coproc_register(dev, (void __iomem *)0x1000, false,
+					      sio_commit_stop, sio);
+	if (!reg_ret) {
+		sio->commit_registered = true;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, sio_test_coproc_unregister, dev),
+				0);
+	}
+
+	WRITE_ONCE(sio->hib_off, true);
+	WRITE_ONCE(sio->rtk_unavailable, true);
+
+	KUNIT_EXPECT_EQ(test, sio_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	KUNIT_EXPECT_FALSE(test, sio->commit_used);
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
+	KUNIT_EXPECT_EQ(test, sio_resume_early(dev), 0);
+
+	/* If firmware was unexpectedly running at restore, commit_stop refuses deep sleep. */
+	WRITE_ONCE(sio->hib_fw_running, true);
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_hib_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+}
+
 struct sio_restore_test_ctx {
 	unsigned int mbox_off_calls;
 	unsigned int restart_calls;
@@ -453,8 +506,9 @@ static int sio_test_restart_after_restore(struct sio_data *sio)
 /*
  * When hibernation restore leaves SIO off until the next boot (either because
  * the boot that loaded the image already started SIO, or because re-booting
- * SIO failed), runtime suspend, system sleep, and subsequent hibernation must
- * leave the firmware stopped and keep admission closed without touching RTKit.
+ * SIO failed), runtime suspend, s2idle, and subsequent hibernation must keep
+ * admission closed without touching RTKit; deep sleep is refused while
+ * CPU_CONTROL_RUN remains set and permitted once the CPU is halted.
  */
 static void sio_restore_off_until_next_boot_test(struct kunit *test)
 {
@@ -506,25 +560,27 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	kunit_activate_static_stub(test, sio_restart_after_restore,
 				   sio_test_restart_after_restore);
 
-	/* 1. Loader boot already started SIO: RUN bit set -> off until next boot. */
+	/* 1. Loader boot already started SIO: RUN bit set -> off & refuse deep sleep. */
 	regs[REG_CPU_CONTROL / sizeof(u32)] = CPU_CONTROL_RUN;
 	KUNIT_EXPECT_EQ(test, sio_restore(dev), 0);
 	KUNIT_EXPECT_EQ(test, ctx.mbox_off_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx.restart_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
 	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
 
-	/* System sleep must leave SIO quiesced rather than arming asleep/wakeup_path. */
+	/* s2idle succeeds without arming asleep/wakeup_path; deep sleep returns -EBUSY. */
 	sio->hw = &sio_hw_t6000;
 	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
 	KUNIT_EXPECT_FALSE(test, device_wakeup_path(dev));
-	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), -EBUSY);
 	sio->hw = &sio_hw_t6050;
-	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
 	if (sio->commit_registered)
-		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
+		KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_stopped(dev));
 	KUNIT_EXPECT_EQ(test, sio_resume_early(dev), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
 
@@ -535,15 +591,17 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sio_resume(dev), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
 	KUNIT_EXPECT_EQ(test, sio_hib_freeze(dev), 0);
 	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
 	chan->pending = 0;
 
 	/*
 	 * 2. Failed restart after setting CPU_CONTROL_RUN must silence the
-	 *    mailbox, clear CPU_CONTROL_RUN, and keep SIO off.
+	 *    mailbox, clear CPU_CONTROL_RUN, keep SIO off, and allow sleep once halted.
 	 */
 	sio->hw = &sio_hw_t6050;
 	regs[REG_CPU_CONTROL / sizeof(u32)] = 0;
@@ -558,9 +616,12 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_fw_running));
 	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
 	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
 
 	/* 3. A subsequent clean restore clears the off/unavailable state. */
 	ctx.mbox_off_calls = 0;
@@ -572,6 +633,7 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.mbox_off_calls, 1U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->rtk_unavailable));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_fw_running));
 }
 
 struct sio_resume_rearm_ctx {
@@ -756,6 +818,217 @@ static void sio_commit_stop_eopnotsupp_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->asleep));
 }
 
+struct sio_shmem_test_ctx {
+	struct sio_data *sio;
+	u32 keys[8];
+	u32 values[8];
+	unsigned int param_calls;
+	u32 fail_key;
+	int shutdown_ret;
+	unsigned int shutdown_calls;
+	bool shmem_alive_at_shutdown;
+	unsigned int rtk_free_calls;
+	unsigned int rtk_retain_calls;
+};
+
+static int sio_shmem_test_set_param(struct sio_data *sio, u32 key, u32 val)
+{
+	struct sio_shmem_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->param_calls >= ARRAY_SIZE(ctx->keys))
+		return -E2BIG;
+	ctx->keys[ctx->param_calls] = key;
+	ctx->values[ctx->param_calls++] = val;
+	return key == ctx->fail_key ? -ETIME : 0;
+}
+
+static int sio_shmem_test_rtkit_shutdown(struct sio_data *sio)
+{
+	struct sio_shmem_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->shutdown_calls++;
+	ctx->shmem_alive_at_shutdown = !!sio->shmem;
+	return ctx->shutdown_ret;
+}
+
+static void sio_shmem_test_rtkit_free(struct apple_rtkit *rtk, bool retain)
+{
+	struct sio_shmem_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (retain)
+		ctx->rtk_retain_calls++;
+	else
+		ctx->rtk_free_calls++;
+}
+
+static void sio_shmem_test_reclaim(void *data)
+{
+	struct sio_data *sio = data;
+
+	sio->rtk_shutdown_failed = false;
+	sio->rtk_stopped = true;
+	sio_free_shmem(sio);
+}
+
+static void sio_shmem_non_array_lifecycle_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-shmem-nonarray");
+	struct sio_shmem_test_ctx ctx = { .fail_key = U32_MAX };
+	struct sio_data *sio;
+	void *group;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	sio->protocol = 8;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	ctx.sio = sio;
+	test->priv = &ctx;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_shmem_test_reclaim, sio), 0);
+	kunit_activate_static_stub(test, sio_set_param, sio_shmem_test_set_param);
+	kunit_activate_static_stub(test, sio_rtkit_shutdown, sio_shmem_test_rtkit_shutdown);
+	kunit_activate_static_stub(test, sio_rtkit_free, sio_shmem_test_rtkit_free);
+
+	/* 1. Normal !arrays allocation + devres teardown shuts down RTKit then frees shmem. */
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+	KUNIT_ASSERT_NULL(test, sio->arrays);
+	KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+	KUNIT_ASSERT_NE(test, sio->shmem_iova, (dma_addr_t)0);
+	KUNIT_ASSERT_NULL(test, sio->responses);
+	KUNIT_ASSERT_EQ(test, ctx.param_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.keys[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx.keys[1], 2U);
+	KUNIT_EXPECT_EQ(test, ctx.values[1], (u32)SIO_SHMEM_SIZE);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx.shutdown_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx.shmem_alive_at_shutdown);
+	KUNIT_EXPECT_TRUE(test, sio->rtk_stopped);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
+	KUNIT_EXPECT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_EQ(test, sio->shmem_iova, (dma_addr_t)0);
+	KUNIT_EXPECT_NULL(test, sio->rtk);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_retain_calls, 0U);
+
+	/* 2. Parameter publication failure (key 1 or 2) reclaims !arrays shmem on unwind. */
+	for (u32 fail = 1; fail <= 2; fail++) {
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.sio = sio;
+		ctx.fail_key = fail;
+		sio->rtk = (struct apple_rtkit *)0x1;
+		sio->rtk_stopped = false;
+		sio->rtk_shutdown_failed = false;
+
+		group = devres_open_group(dev, NULL, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, group);
+		KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+		KUNIT_EXPECT_EQ(test, sio_alloc_shmem(sio), -ETIME);
+		KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+
+		devres_release_group(dev, group);
+		KUNIT_EXPECT_EQ(test, ctx.shutdown_calls, 1U);
+		KUNIT_EXPECT_TRUE(test, ctx.shmem_alive_at_shutdown);
+		KUNIT_EXPECT_NULL(test, sio->shmem);
+		KUNIT_EXPECT_EQ(test, sio->shmem_iova, (dma_addr_t)0);
+		KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 1U);
+	}
+
+	/* 3. Shutdown failure retains both !arrays shmem and RTKit shared buffers. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.sio = sio;
+	ctx.fail_key = U32_MAX;
+	ctx.shutdown_ret = -ETIME;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	sio->rtk_stopped = false;
+	sio->rtk_shutdown_failed = false;
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+	KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx.shutdown_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, sio->rtk_shutdown_failed);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_stopped);
+	KUNIT_EXPECT_NOT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_NE(test, sio->shmem_iova, (dma_addr_t)0);
+	KUNIT_EXPECT_NULL(test, sio->rtk);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_retain_calls, 1U);
+}
+
+static void sio_shmem_v9_arrays_and_hib_off_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-shmem-v9");
+	struct sio_shmem_test_ctx ctx = { .fail_key = U32_MAX };
+	struct sio_data *sio;
+	void *group;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	sio->protocol = 9;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	ctx.sio = sio;
+	test->priv = &ctx;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_shmem_test_reclaim, sio), 0);
+	kunit_activate_static_stub(test, sio_set_param, sio_shmem_test_set_param);
+	kunit_activate_static_stub(test, sio_rtkit_shutdown, sio_shmem_test_rtkit_shutdown);
+	kunit_activate_static_stub(test, sio_rtkit_free, sio_shmem_test_rtkit_free);
+
+	/* 1. Protocol 9 allocates shmem + responses and frees both after RTKit shutdown. */
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+	KUNIT_ASSERT_PTR_EQ(test, sio->arrays, &sio_v9_arrays);
+	KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+	KUNIT_ASSERT_NOT_NULL(test, sio->responses);
+	KUNIT_ASSERT_EQ(test, ctx.param_calls, 4U);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx.shutdown_calls, 1U);
+	KUNIT_EXPECT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_NULL(test, sio->responses);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 1U);
+
+	/* 2. hib_off skips RTKit shutdown while still freeing both coherent buffers. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.sio = sio;
+	ctx.fail_key = U32_MAX;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	sio->rtk_stopped = false;
+	sio->rtk_shutdown_failed = false;
+	WRITE_ONCE(sio->hib_off, true);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, sio_release_rtkit, sio), 0);
+	KUNIT_ASSERT_EQ(test, sio_alloc_shmem(sio), 0);
+	KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+	KUNIT_ASSERT_NOT_NULL(test, sio->responses);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, ctx.shutdown_calls, 0U);
+	KUNIT_EXPECT_NULL(test, sio->shmem);
+	KUNIT_EXPECT_NULL(test, sio->responses);
+	KUNIT_EXPECT_EQ(test, ctx.rtk_free_calls, 1U);
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -766,9 +1039,12 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_issue_pending_after_autosuspend_test),
 	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
 	KUNIT_CASE(sio_rpm_stopped_sleep_ready_test),
+	KUNIT_CASE(sio_hib_off_pm_noop_test),
 	KUNIT_CASE(sio_restore_off_until_next_boot_test),
 	KUNIT_CASE(sio_system_resume_idle_rearm_test),
 	KUNIT_CASE(sio_commit_stop_eopnotsupp_test),
+	KUNIT_CASE(sio_shmem_non_array_lifecycle_test),
+	KUNIT_CASE(sio_shmem_v9_arrays_and_hib_off_test),
 	{}
 };
 

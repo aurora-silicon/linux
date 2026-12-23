@@ -31,6 +31,8 @@ use core::ptr;
 use macros::vtable;
 
 register! {
+    base: Region<0x4000>;
+
     /// ASC CPU control register
     pub ASC_CPU_CONTROL(u32) @ 0x44 {
         /// CPU run bit.

@@ -3792,7 +3792,11 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		return ret;
 
 	provider = devm_of_phy_provider_register(dev, t6040_usb2_xlate);
-	return PTR_ERR_OR_ZERO(provider);
+	if (IS_ERR(provider))
+		return PTR_ERR(provider);
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 /* ---- a sleep with the host kept (linux/phy/apple-atc.h) ----
@@ -3879,6 +3883,18 @@ static void t6040_sleep_in_place_misses(const struct t6040_usb2_phy *tphy, char 
 	T6040_MISS(tphy->usb3_up != tphy->pipe_switched, "pipe_state");
 #undef T6040_MISS
 }
+
+bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
+
+	if (!tphy)
+		return false;
+
+	guard(mutex)(&tphy->lock);
+	return t6040_can_sleep_in_place(tphy);
+}
+EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
 
 int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {

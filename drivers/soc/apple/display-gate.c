@@ -148,15 +148,12 @@ static const char *const pmp_ps_labels[PMP_PS_NR] __initconst = {
 #define PMGR_PS_ACTIVE	15
 
 /*
- * Built-in overlays with the PMP, its DART and mailbox, and its report. The
- * T6030 one has no per-Mac values: the gate copies them from the node the
- * boot loader fills from this Mac's ADT. The J516S one carries the values
- * of one J516S, for a boot loader that passes none.
+ * Built-in overlay with the PMP, its DART and mailbox, and its report. The
+ * T6030 overlay has no per-Mac values: the gate copies them from the node the
+ * boot loader fills from this Mac's ADT.
  */
 extern const u8 __dtbo_t6030_pmp_begin[];
 extern const u8 __dtbo_t6030_pmp_end[];
-extern const u8 __dtbo_t6030_j516s_pmp_begin[];
-extern const u8 __dtbo_t6030_j516s_pmp_end[];
 
 /* This Mac's PMP values, from the boot loader, or NULL. */
 static struct device_node *gate_pmp_values __initdata;
@@ -230,8 +227,6 @@ struct gate_soc {
 	const char *ans_entry;
 	const char *dispext_entry;
 	bool records;			/* PTD bits are soc-device records (T8122) */
-	const char *fallback_board;	/* gets the fallback overlay without boot loader values */
-	const u8 *fallback_dtbo, *fallback_dtbo_end;
 	/* The DCP's power state and its parents, nearest first, as PMP_PS_*. */
 	u8 ps_chain[3];
 	bool pmp_ps_any_pmgr;		/* PMP and PMS_SRAM are not beside the DCP's power state */
@@ -262,9 +257,6 @@ static const struct gate_soc gate_t6030 __initconst = {
 	.disp_entry = "report@7",
 	.pmp_dtbo = __dtbo_t6030_pmp_begin,
 	.pmp_dtbo_end = __dtbo_t6030_pmp_end,
-	.fallback_board = "apple,j516s",
-	.fallback_dtbo = __dtbo_t6030_j516s_pmp_begin,
-	.fallback_dtbo_end = __dtbo_t6030_j516s_pmp_end,
 	.ps_chain = { PMP_PS_DISP_CPU, PMP_PS_DISP_FE, PMP_PS_DISP_SYS },
 	.dcpext = true,
 };
@@ -792,8 +784,7 @@ static int __init gate_pmp_resolve(struct device_node **np, struct device_node *
 			return -EINVAL;
 		}
 	}
-	if (!gate_pmp_values && (!gate_soc->fallback_board ||
-				 !of_machine_is_compatible(gate_soc->fallback_board))) {
+	if (!gate_pmp_values) {
 		gate_warn("PMP not added: the boot loader passed no PMP values for this Mac\n");
 		return -ENODEV;
 	}
@@ -1280,10 +1271,8 @@ static int __init gate_reuse_apply(struct device_node **ps)
 static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **ps,
 				 struct device_node *aic)
 {
-	const u8 *dtbo = gate_pmp_values ? gate_soc->pmp_dtbo : gate_soc->fallback_dtbo;
-	const size_t size = gate_pmp_values ?
-		gate_soc->pmp_dtbo_end - gate_soc->pmp_dtbo :
-		gate_soc->fallback_dtbo_end - gate_soc->fallback_dtbo;
+	const u8 *dtbo = gate_soc->pmp_dtbo;
+	const size_t size = gate_soc->pmp_dtbo_end - gate_soc->pmp_dtbo;
 	struct device_node *report, *disp = NULL, *pmp = NULL, *dart = NULL, *mbox = NULL;
 	int ovcs_id = 0, ret, i, values = 0;
 
@@ -1365,10 +1354,7 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 	}
 	gate_pmp_ovcs = ovcs_id;
 
-	if (gate_pmp_values)
-		gate_info("PMP: this Mac's %d values from %pOF\n", values, gate_pmp_values);
-	else
-		gate_info("PMP: the built-in J516S values; the boot loader passed none\n");
+	gate_info("PMP: this Mac's %d values from %pOF\n", values, gate_pmp_values);
 	gate_info("added the PMP and its display and storage report; minimum power state of %s, %s and %s raised to active; %s and %s kept on\n",
 		pmp_ps_labels[PMP_PS_DISP_SYS], pmp_ps_labels[PMP_PS_DISP_FE],
 		pmp_ps_labels[PMP_PS_DISP_CPU], pmp_ps_labels[PMP_PS_PMP],
@@ -1897,14 +1883,11 @@ static bool __init gate_ext_firmware_ok(struct device_node *np)
 /* Firmware 27.2 external DCPs use an idle-only session. */
 static bool __init gate_ext_firmware_272(struct device_node *np)
 {
-	const char *uuid;
 	u32 ver[3];
 
 	return of_property_count_u32_elems(np, "apple,firmware-compat") == 3 &&
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
-	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
-	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       apple_t6030_dcp_uuid_v27_2(uuid);
+	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0;
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
@@ -2824,6 +2807,24 @@ static const char *const t6041_usbc_nodes[] = {
 	"/dcp@602e00000",
 };
 
+static const char *const t6041_usbc2_nodes[] = {
+	/*
+	 * Second USB-C processor (dcpext2, J773s): PMP DISPEXT2 request,
+	 * DISPEXT2 power states, DARTs, mailbox, routes, dcpext2. Shares
+	 * FAB7_SOC and the ATC0-2 crossbars with dcpext1.
+	 */
+	"/pmp-report@5003c0000/report@13",
+	"/power-management@502800000/power-controller@4e0",
+	"/power-management@502800000/power-controller@4e8",
+	"/iommu@606340000",
+	"/iommu@606300000",
+	"/mailbox@606e08000",
+	"/dcp@606e00000/typec-routes/route@0",
+	"/dcp@606e00000/typec-routes/route@1",
+	"/dcp@606e00000/typec-routes/route@2",
+	"/dcp@606e00000",
+};
+
 static bool staged_is_route_path(const char *path)
 {
 	return strstr(path, "/typec-routes/");
@@ -2895,12 +2896,13 @@ static const struct gate_staged t6041_hdmi_candidates[] = {
 	{ "/iommu@606300000", t6041_hdmi_dcpext2_nodes, ARRAY_SIZE(t6041_hdmi_dcpext2_nodes) },
 };
 
-enum { STAGED_HDMI, STAGED_USBC };
+enum { STAGED_HDMI, STAGED_USBC, STAGED_USBC2 };
 
 /* STAGED_HDMI is chosen from t6041_hdmi_candidates (or LPDPTX) in gate_t6041_staged(). */
 static struct gate_staged t6041_stages[] = {
 	[STAGED_HDMI] = { "/iommu@3a2300000", t6041_hdmi_nodes, ARRAY_SIZE(t6041_hdmi_nodes) },
 	[STAGED_USBC] = { "/iommu@602300000", t6041_usbc_nodes, ARRAY_SIZE(t6041_usbc_nodes) },
+	[STAGED_USBC2] = { "/iommu@606300000", t6041_usbc2_nodes, ARRAY_SIZE(t6041_usbc2_nodes) },
 };
 
 /*
@@ -3699,9 +3701,28 @@ static void __init gate_t6041_staged(void)
 	 * before anything of it is changed; a chain that is not stays as it is
 	 * and does not keep the other one off.
 	 */
-	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++)
+	for (i = 0; i < ARRAY_SIZE(t6041_stages); i++) {
+		if (i == STAGED_USBC2) {
+			const char *dcp2 = t6041_stages[i].nodes[t6041_stages[i].nr - 1];
+			bool usbc2;
+
+			/*
+			 * The second USB-C chain shares FAB7_SOC and the ATC0-2
+			 * crossbars with STAGED_USBC; on boards whose dcpext2 is
+			 * wired for HDMI (J614s) or absent (J616s), leave it alone.
+			 */
+			if (!staged_stage_on(STAGED_USBC))
+				continue;
+			np = of_find_node_by_path(dcp2);
+			usbc2 = np &&
+				of_property_match_string(np, "apple,connector-type", "USB-C") >= 0;
+			of_node_put(np);
+			if (!usbc2)
+				continue;
+		}
 		if (staged_ready(&t6041_stages[i]))
 			__set_bit(i, &staged_on);
+	}
 	if (!staged_on)
 		return;
 	if (!staged_stage_on(STAGED_USBC))
@@ -3802,8 +3823,7 @@ static const char *const t6041_max_usbc2_nodes[] = {
 
 /*
  * The third USB-C processor of the M4 Max boards, dcpext3, as dcpext2's chain.
- * Its routes are the ones the device tree gives it, one per Type-C port: three
- * on the J614c/J616c, four on the J575c.
+ * Its routes are the ones the device tree gives it, one per Type-C port.
  */
 static const char *const t6041_max_usbc3_nodes[] = {
 	"/iommu@306340000",
@@ -3820,12 +3840,13 @@ static const struct gate_staged t6041_max_stages[] = {
 };
 
 /*
- * The J575c's USB-C chain: the crossbars of its four back Type-C ports
- * (ATC0-3), DARTs, mailbox, a route per port, dcpext1. The ports are also
- * USB3 ports, so the device tree enables the ATC PHYs' coprocessor
- * mailboxes, as the M4 Pro boards do: they are not part of the chain here.
+ * The USB-C chain of a board whose ATC3 is a fourth Type-C port: the crossbars
+ * of the four ports (ATC0-3), DARTs, mailbox, a route per port, dcpext1. The
+ * ports are also USB3 ports, so the device tree enables the ATC PHYs'
+ * coprocessor mailboxes, as the M4 Pro boards do: they are not part of the
+ * chain here.
  */
-static const char *const t6041_j575c_usbc_nodes[] = {
+static const char *const t6041_max_usbc_4port_nodes[] = {
 	"/mux@38324c000",
 	"/mux@38b24c000",
 	"/mux@39324c000",
@@ -3840,15 +3861,11 @@ static const char *const t6041_j575c_usbc_nodes[] = {
 	"/dcp@602e00000",
 };
 
-static const struct gate_staged t6041_j575c_usbc = {
-	"/iommu@602300000", t6041_j575c_usbc_nodes, ARRAY_SIZE(t6041_j575c_usbc_nodes),
-};
-
 /*
- * The J575c's second USB-C processor, as the J614c/J616c's, with a route to
- * the fourth port too. It shares the crossbars with dcpext1's chain.
+ * The second USB-C processor of such a board, with a route to the fourth port
+ * too. It shares the crossbars with dcpext1's chain.
  */
-static const char *const t6041_j575c_usbc2_nodes[] = {
+static const char *const t6041_max_usbc2_4port_nodes[] = {
 	"/iommu@606340000",
 	"/iommu@606300000",
 	"/mailbox@606e08000",
@@ -3859,37 +3876,47 @@ static const char *const t6041_j575c_usbc2_nodes[] = {
 	"/dcp@606e00000",
 };
 
-static const struct gate_staged t6041_j575c_usbc2 = {
-	"/iommu@606300000", t6041_j575c_usbc2_nodes, ARRAY_SIZE(t6041_j575c_usbc2_nodes),
-};
-
 /*
- * The J575c's HDMI chain. Its ATC3 is a USB-C port, and its HDMI port runs
- * through the LPDPTX PHY instead (t604x-j575-j773-hdmi.dtsi): that PHY's power,
- * the PHY, then dcpext0's chain.
+ * HDMI through the LPDPTX PHY instead of ATC3 (t604x-j575-j773-hdmi.dtsi): that
+ * PHY's power, the PHY, then dcpext0's chain.
  */
-static const char *const t6041_j575c_hdmi_nodes[] = {
+static const char *const t6041_max_lpdptx_hdmi_nodes[] = {
 	"/power-management@502280000/power-controller@360",
-	"/phy@51c200000",
+	T6041_LPDPTX_PHY,
 	"/iommu@3a2340000",
 	"/iommu@3a2300000",
 	"/mailbox@3a2e08000",
 	"/dcp@3a2e00000",
 };
 
-static const struct gate_staged t6041_j575c_hdmi = {
-	"/iommu@3a2300000", t6041_j575c_hdmi_nodes, ARRAY_SIZE(t6041_j575c_hdmi_nodes),
+/*
+ * The chains that differ with what the board does with ATC3, each with the node
+ * that only a tree with that chain has. The rest are as in t6041_max_stages.
+ */
+static const struct {
+	const char *node;
+	struct gate_staged stage;
+} t6041_max_variants[] = {
+	{ T6041_LPDPTX_PHY,
+	  { "/iommu@3a2300000", t6041_max_lpdptx_hdmi_nodes,
+	    ARRAY_SIZE(t6041_max_lpdptx_hdmi_nodes) } },
+	{ "/dcp@602e00000/typec-routes/route@3",
+	  { "/iommu@602300000", t6041_max_usbc_4port_nodes,
+	    ARRAY_SIZE(t6041_max_usbc_4port_nodes) } },
+	{ "/dcp@606e00000/typec-routes/route@3",
+	  { "/iommu@606300000", t6041_max_usbc2_4port_nodes,
+	    ARRAY_SIZE(t6041_max_usbc2_4port_nodes) } },
 };
 
 static const struct gate_staged *t6041_max_stage(unsigned int i)
 {
-	if (i == 0 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_hdmi;
-	if (i == 1 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_usbc;
-	if (i == 2 && of_machine_is_compatible("apple,j575c"))
-		return &t6041_j575c_usbc2;
-	return &t6041_max_stages[i];
+	struct device_node *np;
+
+	if (i >= ARRAY_SIZE(t6041_max_variants))
+		return &t6041_max_stages[i];
+	np = of_find_node_by_path(t6041_max_variants[i].node);
+	of_node_put(np);
+	return np ? &t6041_max_variants[i].stage : &t6041_max_stages[i];
 }
 
 /* Applied, they stay: the live tree refers to them. Only the KUnit test reverts them. */
@@ -4459,6 +4486,8 @@ static void __init gate_t8132_run(void)
 
 static void __init apple_display_gate_soc(void)
 {
+	struct device_node *dcp;
+	bool native;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(gate_socs) && !gate_soc; i++)
@@ -4467,15 +4496,12 @@ static void __init apple_display_gate_soc(void)
 	if (!gate_soc)
 		return;
 
-	/* The exact 25G83 tree (J613; J615 experimental) has its own firmware and PMP admission gate. */
-	if (of_machine_is_compatible("apple,j613") || of_machine_is_compatible("apple,j615")) {
-		struct device_node *dcp = of_find_node_by_path("/soc/dcp@28ec00000");
-		bool native = dcp && of_property_present(dcp, "apple,j613-25g83-profile");
-
-		of_node_put(dcp);
-		if (native)
-			return;
-	}
+	/* The T8122 25G83 profile has its own firmware and PMP admission gate. */
+	dcp = of_find_node_by_path("/soc/dcp@28ec00000");
+	native = of_property_present(dcp, "apple,j613-25g83-profile");
+	of_node_put(dcp);
+	if (native)
+		return;
 
 	if (gate_soc->run)
 		gate_soc->run();

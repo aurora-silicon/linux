@@ -9,22 +9,89 @@
 
 use kernel::prelude::*;
 
-use crate::chip::{ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+use crate::chip::{
+    ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
+    CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
+};
 use crate::regs;
 
-/// HAL300 needs a different power sequence and firmware recovery layout.
+/* Sleep-policy flags passed to the C shim (must match sleep.h AURORA_SLEEP_F_*). */
+pub(crate) const SLEEP_F_CLASSIC: u32 = 1 << 0;
+pub(crate) const SLEEP_F_DUAL_ASC: u32 = 1 << 1;
+pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
+pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
+pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
+pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
+// Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
+pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
+
+/// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
+pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
+    if spec.is_tier3() {
+        return SLEEP_F_CLASSIC | SLEEP_F_IDLE_OFF;
+    }
+    let mut flags = 0u32;
+    if spec.is_classic() {
+        flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
+        if spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF) {
+            flags |= SLEEP_F_BUSY_TOLERANT_LOWER;
+        }
+    } else {
+        if spec.has_flag(CHIP_F_DUAL_ASC) {
+            flags |= SLEEP_F_DUAL_ASC;
+        }
+        if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            flags |= SLEEP_F_FABRIC_BRIDGE;
+        } else if spec.is_m5_family() {
+            flags |= SLEEP_F_COMMIT_RAISES;
+        }
+        // The PMGR may still gate this GPU on its own: hold it on until its ASC has stopped.
+        if spec.is_sksm_v26b123() {
+            flags |= SLEEP_F_PREPARE_DISABLE_AUTO;
+        }
+    }
+    flags
+}
+
+/// Whether deep-sleep warm firmware restart is supported on `spec`.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
-    if spec.hal_gen != 200 {
-        return false;
+    if spec.is_tier3() {
+        return spec.sleep_stop == SleepStop::Commit
+            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE);
     }
     if spec.is_classic() {
-        spec.is_classic_g16()
-            && spec.has_flag(CHIP_F_AXI2AF)
-            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
-    } else {
-        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+        if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
+            return false;
+        }
+        match spec.sleep_stop {
+            SleepStop::Prepare => spec.sleep_sram.is_some(),
+            SleepStop::Commit => {
+                (spec.hal_gen == 200
+                    && spec.is_classic_g16()
+                    && spec.has_flag(CHIP_F_AXI2AF))
+                    || (spec.hal_gen == 100
+                        && spec.is_classic_g15()
+                        && !spec.is_multicluster_host_block())
+            }
+        }
+    } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+        spec.hal_gen == 200
+            && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+                || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
-            && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+    } else if spec.is_sksm_v26b123() {
+        // Same firmware protocol on T6041: off there until one has slept with this code.
+        spec.chip_id == 0x6040
+            && spec.hal_gen == 200
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && !spec.has_flag(CHIP_F_DUAL_ASC)
+    } else {
+        spec.is_m5_family()
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
+            && spec.has_flag(CHIP_F_DUAL_ASC)
+            && spec.has_flag(CHIP_F_M5_FW_PREP)
+            && !spec.has_flag(CHIP_F_PSD_POWER)
     }
 }
 
@@ -38,10 +105,24 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
+    if spec.is_tier3() {
+        return asc >= (regs::ASC_CPU_STATUS + 4) as u64;
+    }
     if spec.is_classic() {
-        asc >= (regs::ASC_CPU_STATUS + 4) as u64 && FabricSnapshot::supported(spec, sgx)
+        let asc_ok = asc >= (regs::ASC_CPU_STATUS + 4) as u64;
+        if let Some(sram) = spec.sleep_sram {
+            asc_ok && sram.is_valid(sgx)
+        } else if spec.has_flag(CHIP_F_AXI2AF) {
+            asc_ok && FabricSnapshot::supported(spec, sgx)
+        } else {
+            asc_ok
+        }
     } else {
-        let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
+        let last = if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL)
+        } else {
+            regs::SGX_G17_GATING_CTRL
+        };
         sgx >= (last + 4) as u64
     }
 }
@@ -68,22 +149,31 @@ pub(crate) enum WakeStep {
 }
 
 /// Both RTKit handshakes must complete before either POWER_ON_DONE notification.
-pub(crate) fn wake_g17p(mut run: impl FnMut(WakeStep) -> Result) -> Result {
+pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
+    let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+    let dual = spec.has_flag(CHIP_F_DUAL_ASC);
+    let power_on_done = !spec.is_sksm_v26b123();
 
-    for step in [
-        Raise,
-        Bridge,
-        Auto,
-        Pmp,
-        Gating,
-        Rings,
-        Restart(Asc::Gfx1),
-        Restart(Asc::Gfx),
-        PowerOnDone(Asc::Gfx),
-        PowerOnDone(Asc::Gfx1),
-    ] {
-        run(step)?;
+    run(Raise)?;
+    if bridge {
+        run(Bridge)?;
+    }
+    run(Auto)?;
+    run(Pmp)?;
+    run(Gating)?;
+    if bridge {
+        run(Rings)?;
+    }
+    if dual {
+        run(Restart(Asc::Gfx1))?;
+    }
+    run(Restart(Asc::Gfx))?;
+    if power_on_done {
+        run(PowerOnDone(Asc::Gfx))?;
+        if dual {
+            run(PowerOnDone(Asc::Gfx1))?;
+        }
     }
     Ok(())
 }
@@ -147,6 +237,48 @@ impl FabricSnapshot {
             // Drain posted writes before automatic power management can gate the fabric.
             read(FABRIC_BASE);
         }
+    }
+}
+
+/// Per-device SGX SRAM snapshot for `SleepStop::Prepare` devices (e.g. T6030).
+pub(crate) struct SramSnapshot {
+    words: KVVec<u64>,
+    restore_words: usize,
+}
+
+impl SramSnapshot {
+    pub(crate) fn save(
+        sgx_size: u64,
+        sram: SleepSram,
+        mut read64: impl FnMut(usize) -> u64,
+    ) -> Result<Self> {
+        if !sram.is_valid(sgx_size) {
+            return Err(EINVAL);
+        }
+        let n_save = sram.save_len / 8;
+        let mut words = KVVec::with_capacity(n_save, GFP_KERNEL)?;
+        for i in 0..n_save {
+            words.push(read64(sram.offset + i * 8), GFP_KERNEL)?;
+        }
+        Ok(Self {
+            words,
+            restore_words: sram.restore_len / 8,
+        })
+    }
+
+    pub(crate) fn restore(
+        &self,
+        sgx_size: u64,
+        sram: SleepSram,
+        mut write64: impl FnMut(usize, u64),
+    ) -> Result {
+        if !sram.is_valid(sgx_size) || self.restore_words > self.words.len() {
+            return Err(EINVAL);
+        }
+        for i in 0..self.restore_words {
+            write64(sram.offset + i * 8, self.words[i]);
+        }
+        Ok(())
     }
 }
 
@@ -314,6 +446,13 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
+    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
+    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    #[inline]
+    pub(crate) const fn is_parked(&self) -> bool {
+        matches!(self.state, StageAState::Stopped { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
@@ -330,16 +469,29 @@ impl StageAController {
     }
 
     /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
+    #[cfg(CONFIG_KUNIT = "y")]
     #[inline]
     pub(crate) const fn holds_genpd_noirq(&self, via_firmware: bool) -> bool {
+        self.holds_genpd_noirq_for(via_firmware, false)
+    }
+
+    /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
+    /// Devices that stop firmware in `.prepare()` already lowered GFX and do not hold genpd.
+    #[inline]
+    pub(crate) const fn holds_genpd_noirq_for(
+        &self,
+        via_firmware: bool,
+        stop_in_prepare: bool,
+    ) -> bool {
         if !via_firmware {
             return true;
         }
-        matches!(self.state, StageAState::Quiesced { .. })
+        !stop_in_prepare && matches!(self.state, StageAState::Quiesced { .. })
     }
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
-        supported(spec) && (!spec.is_classic() || self.fabric.is_valid())
+        supported(spec)
+            && (!spec.is_classic() || !spec.has_flag(CHIP_F_AXI2AF) || self.fabric.is_valid())
     }
 
     /// Arm a one-shot controlled restart across the next genuine deep sleep.
@@ -390,6 +542,12 @@ impl StageAController {
         cur_resume_count: u64,
     ) -> Result<PrepareAction> {
         self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
+    }
+
+    /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
+    /// `can_stop` is its `allow_auto_live`.
+    pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
+        self.allows_open() && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
@@ -443,18 +601,10 @@ impl StageAController {
                 self.last_outcome = "quiesced";
                 Ok(PrepareAction::ArmCommitStop { generation })
             }
-            StageAState::Stopped {
-                generation,
-                auto_live,
-                ..
-            } => {
+            StageAState::Stopped { .. } => {
                 if via_firmware {
-                    // A previous dark wake cannot vouch for the next sleep.
-                    self.state = StageAState::Stopped {
-                        generation,
-                        pre_resume_count: cur_resume_count,
-                        auto_live,
-                    };
+                    // Preserve `pre_resume_count` from before firmware stopped so an aborted
+                    // dark-wake re-entry still sees that a physical sleep already occurred.
                     Ok(PrepareAction::KeepParked)
                 } else {
                     Err(EBUSY)
@@ -497,6 +647,7 @@ impl StageAController {
     }
 
     /// Called from `.complete` (or post-dark-wake completion) with commit-stop and wake evidence.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn on_complete(
         &mut self,
         commit_ran: bool,
@@ -504,6 +655,29 @@ impl StageAController {
         resumed_via_firmware: bool,
         post_resume_count: u64,
         dark_wake: bool,
+    ) -> CompleteAction {
+        self.on_complete_for(
+            commit_ran,
+            commit_ok,
+            resumed_via_firmware,
+            post_resume_count,
+            dark_wake,
+            false,
+        )
+    }
+
+    /// Called from `.complete` (or post-dark-wake completion) with stop and wake evidence.
+    /// When `stop_in_prepare` is true, firmware was already stopped in `.prepare()` before any
+    /// later device could abort suspend, so a non-dark `.complete()` must warm-restart even if
+    /// the sleep aborted before reaching hardware.
+    pub(crate) fn on_complete_for(
+        &mut self,
+        commit_ran: bool,
+        commit_ok: bool,
+        resumed_via_firmware: bool,
+        post_resume_count: u64,
+        dark_wake: bool,
+        stop_in_prepare: bool,
     ) -> CompleteAction {
         let (generation, pre_resume_count, already_stopped, auto_live) = match self.state {
             StageAState::Quiesced {
@@ -540,6 +714,16 @@ impl StageAController {
             return CompleteAction::PinFailed { reason };
         }
 
+        let physical_wake_proven = stop_in_prepare
+            || (post_resume_count > pre_resume_count
+                && (already_stopped || resumed_via_firmware));
+        if !physical_wake_proven {
+            let reason = "no_physical_wake";
+            self.state = StageAState::FailedPinned { reason };
+            self.last_outcome = reason;
+            return CompleteAction::PinFailed { reason };
+        }
+
         if dark_wake {
             self.state = StageAState::Stopped {
                 generation,
@@ -548,13 +732,6 @@ impl StageAController {
             };
             self.last_outcome = "dark_wake_parked";
             return CompleteAction::DeferDarkWake;
-        }
-
-        if !resumed_via_firmware || post_resume_count <= pre_resume_count {
-            let reason = "no_physical_wake";
-            self.state = StageAState::FailedPinned { reason };
-            self.last_outcome = reason;
-            return CompleteAction::PinFailed { reason };
         }
 
         self.state = StageAState::Restarting { generation };
@@ -578,4 +755,73 @@ impl StageAController {
             self.last_outcome = reason;
         }
     }
+}
+
+/// Hibernation lifecycle state for `drm/aurora` (atomic-safe representation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HibState {
+    Running = 0,
+    Frozen = 1,
+    Contained = 2,
+}
+
+impl HibState {
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Frozen,
+            2 => Self::Contained,
+            _ => Self::Running,
+        }
+    }
+}
+
+/// Outcome decided for hibernation freeze/poweroff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HibFreezeAction {
+    Noop,
+    Quiesce,
+}
+
+/// Outcome decided for hibernation thaw or restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HibRestoreAction {
+    Noop,
+    ThawInPlace,
+    ContainCold,
+}
+
+/// Decide hibernation freeze/poweroff action from current state and firmware health.
+pub(crate) const fn hib_freeze_action(state: HibState, healthy: bool) -> HibFreezeAction {
+    match state {
+        HibState::Running if healthy => HibFreezeAction::Quiesce,
+        HibState::Running | HibState::Frozen | HibState::Contained => HibFreezeAction::Noop,
+    }
+}
+
+/// Whether `freeze_noirq` must hold the GPU power domain so firmware stays live across snapshot.
+pub(crate) const fn hib_holds_genpd_noirq(state: HibState, healthy: bool) -> bool {
+    matches!(state, HibState::Frozen) && healthy
+}
+
+/// Decide hibernation thaw action; never revives a contained or unhealthy GPU.
+pub(crate) const fn hib_thaw_action(state: HibState, healthy: bool) -> HibRestoreAction {
+    match state {
+        HibState::Frozen if healthy => HibRestoreAction::ThawInPlace,
+        HibState::Running | HibState::Frozen | HibState::Contained => HibRestoreAction::Noop,
+    }
+}
+
+/// Decide hibernation restore action from `pm_hibernate_restored_cold()`.
+/// Any non-zero return (cold restore `> 0` or `-ENODATA` from KASLR relocation) fails safe to
+/// cold containment; only `0` permits in-place `test_resume` thaw, and containment is sticky.
+pub(crate) const fn hib_restore_action(
+    state: HibState,
+    restored_cold: i32,
+    healthy: bool,
+) -> HibRestoreAction {
+    if matches!(state, HibState::Contained) || restored_cold != 0 {
+        return HibRestoreAction::ContainCold;
+    }
+    hib_thaw_action(state, healthy)
 }

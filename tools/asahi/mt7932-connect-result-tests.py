@@ -154,10 +154,10 @@ int main(void){struct net_device n={1};struct cfg80211_bss b={.beacon_interval=1
  // Already-known IEEE AP status is preserved by the complete netlink encoder.
  struct cfg80211_registered_device r={};struct cfg80211_connect_resp_params ap={.status=17};
  nl80211_send_connect_result(&r,&n,&ap,0);assert(encoded.values[NL80211_ATTR_STATUS_CODE]==17&&!encoded.seen[NL80211_ATTR_TIMED_OUT]);
- // A cancelled connect reports the cancel's reason and applies no deferral.
+ // A cancelled connect reports the cancel's reason and applies the rules that waited for it.
  m=(struct mt7932){.connecting=true,.rf_ready=true,.netdev=&n,.connect_bss=&b,.connect_cancelled=true,.connect_error=-ECANCELED,.disconnect_reason=8};
  notifications=disconnections=retirements=authorizations=carrier=carrier_offs=deferred=0;
- report_worker(&m,0,false,true);assert(notifications==0&&disconnections==1&&last_reason==8&&last_local&&!deferred);
+ report_worker(&m,0,false,true);assert(notifications==0&&disconnections==1&&last_reason==8&&last_local&&deferred==1);
  // A move that lands takes over the connection through one connect result.
  m=(struct mt7932){.connecting=true,.rf_ready=true,.netdev=&n,.connect_bss=&b,.data_ready=true,.roam_moving=true};
  notifications=disconnections=retirements=authorizations=carrier=carrier_offs=deferred=0;info_logs=err_logs=0;

@@ -42,8 +42,10 @@
 		      <0x3 0x99100000 0x0 0x4000>;
 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "sram-parity";
+		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "sram-parity", "dpin0", "dpin1";
 		mboxes = <&usb4_3_mbox>;
 		resets = <&cio_reset 3>;
 		pinctrl-names = "lstx";

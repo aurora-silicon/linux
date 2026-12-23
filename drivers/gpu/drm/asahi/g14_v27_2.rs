@@ -194,43 +194,12 @@ impl FirmwareWait {
     }
 }
 
-#[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-unsafe extern "C" {
-    fn apple_pmgr_gpu_tracking_start();
-    fn apple_pmgr_gpu_tracking_stop();
-    fn apple_pmgr_gpu_busy_get() -> kernel::ffi::c_int;
-    fn apple_pmgr_gpu_busy_put();
-}
-
-fn pmgr_gpu_tracking_start() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Exported symbol from reachable apple-pmgr-misc with no pointer arguments.
-    unsafe { apple_pmgr_gpu_tracking_start() };
-}
-
-fn pmgr_gpu_tracking_stop() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_tracking_start`.
-    unsafe { apple_pmgr_gpu_tracking_stop() };
-}
-
-fn pmgr_gpu_busy_get() -> Result {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    {
-        // SAFETY: Exported symbol from reachable apple-pmgr-misc; lock order is state -> pmgr_misc.
-        let ret = unsafe { apple_pmgr_gpu_busy_get() };
-        if ret < 0 {
-            return Err(Error::from_errno(ret));
-        }
-    }
-    Ok(())
-}
-
-fn pmgr_gpu_busy_put() {
-    #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
-    // SAFETY: Matches `pmgr_gpu_busy_get`.
-    unsafe { apple_pmgr_gpu_busy_put() };
-}
+use crate::pmgr::{
+    pmgr_gpu_busy_get,
+    pmgr_gpu_busy_put,
+    pmgr_gpu_tracking_start,
+    pmgr_gpu_tracking_stop,
+};
 
 extern "C" {
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
@@ -383,13 +352,26 @@ impl FaultStatus {
         };
         u64::from(lo) | (u64::from(hi) << 32)
     }
-    fn log(&self, dev: &device::Device) {
+    fn read_if_powered(&self, fender: u32) -> Option<(u64, u64)> {
+        if !gpu_powered(fender) {
+            return None;
+        }
         let info = self.read64(self.info);
+        let addr = if info & 1 != 0 {
+            self.addr.map_or(info >> 30, |at| self.read64(at))
+        } else {
+            0
+        };
+        Some((info, addr))
+    }
+    fn log(&self, dev: &device::Device, fender: u32) {
+        let Some((info, addr)) = self.read_if_powered(fender) else {
+            return;
+        };
         if info & 1 == 0 {
             dev_err!(dev, "GPU: no MMU fault pending at the timeout (FAULT_INFO={:#x})\n", info);
             return;
         }
-        let addr = self.addr.map_or(info >> 30, |at| self.read64(at));
         dev_err!(dev, "GPU: MMU fault pending at the timeout: FAULT_INFO={:#x} {:?}\n", info,
                  crate::regs::decode_fault(info, addr, self.g14x));
     }
@@ -692,7 +674,7 @@ pub(crate) fn start<'a>(
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
     let layout = family_layout(cfg)?;
-    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    if sgx.size().into_raw() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
     let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
                               sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
@@ -716,7 +698,7 @@ pub(crate) fn start<'a>(
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        sgx: sgx.start(), sgx_size: sgx.size().into_raw(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
         id_clusters: resources.id_clusters(),
     };
@@ -783,9 +765,7 @@ pub(crate) fn start<'a>(
             if step == "boot job" {
                 root.log_boot_job(dev);
                 root.log_dispatch_state(dev);
-                if gpu_powered(asc.fender()) {
-                    fault.log(dev);
-                }
+                fault.log(dev, asc.fender());
             }
             halt_unowned(dev, peer, root, asc, booted);
             core::mem::forget(window);
@@ -1347,9 +1327,16 @@ impl Runtime {
     }
 
     /// Finds unlinked slots without moving any publication cursor.
+    ///
+    /// The last free slots are taken only once every other slot has settled
+    /// (`g14_v27_2_abi::pool_admission`): otherwise the firmware's retirement scans can all run
+    /// before the other cursors advance, every slot stays linked, and with nothing left to
+    /// publish no scan ever unlinks them again.
     fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {
         let mut slots = [0; 2];
         let mut found = 0;
+        // Free slots seen: one more than needed is enough to know these are not the last.
+        let mut free = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
             if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
@@ -1362,12 +1349,45 @@ impl Runtime {
                 state.skipped += 1;
                 continue;
             }
-            slots[found] = slot;
-            found += 1;
-            if found == count {
+            if found < count {
+                slots[found] = slot;
+                found += 1;
+            }
+            free += 1;
+            if free > count {
+                break;
+            }
+        }
+        let unsettled = (state.busy | state.unacked) != 0;
+        match g14_v27_2_abi::pool_admission(free, count, unsettled) {
+            g14_v27_2_abi::PoolAdmission::Take => {
                 state.waiting_unlink = None;
                 return Ok(Some(slots));
             }
+            g14_v27_2_abi::PoolAdmission::Settle if state.busy != 0 => {
+                // Running work retires and notifies; its own command timeout bounds it.
+                state.waiting_unlink = None;
+                self.notify.retry();
+                return Ok(None);
+            }
+            g14_v27_2_abi::PoolAdmission::Settle => {
+                // Only records are missing: they come with the firmware's post-processing.
+                // Kick as for an unlink wait, and if the records never come, take the slots
+                // anyway rather than fail the device.
+                match FirmwareWait::kick_due(&mut state.waiting_unlink) {
+                    Ok(_) => {
+                        self.notify.retry();
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        dev_warn!(self.dev, "GPU: command pool records late (unacked={:#x}); using the last free slots\n",
+                                  state.unacked);
+                        state.waiting_unlink = None;
+                        return Ok(Some(slots));
+                    }
+                }
+            }
+            g14_v27_2_abi::PoolAdmission::Unlink => {}
         }
         if FirmwareWait::kick_due(&mut state.waiting_unlink)? {
             state.peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
@@ -1986,14 +2006,14 @@ impl Runtime {
     /// and the last event ring kinds with the report and round counts.
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
-        state.fault.log(&self.dev);
+        let fender = state.asc.fender();
+        state.fault.log(&self.dev, fender);
         if !state.rendering.is_empty() {
             self.log_render_recovery(state);
         }
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
-        dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
-                 state.asc.fender());
+        dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work, fender);
         let (events, seen) = state.recent_events();
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
@@ -2090,7 +2110,7 @@ impl Runtime {
                 if rounds > 0 { return Err(EPROTO); }
                 return Ok(false);
             }
-            let now = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            let now = <Monotonic as kernel::time::ClockId>::ktime_get() as u64;
             if !recovery_logic::admit(now, &mut state.recovery_window, &mut state.recovery_count) {
                 dev_err!(self.dev, "GPU: {} recoveries in {} s; not answering more\n",
                          recovery_logic::WINDOW_LIMIT, recovery_logic::WINDOW_NS / 1_000_000_000);
@@ -2298,15 +2318,13 @@ impl Runtime {
                     dev_err!(self.dev, "GPU firmware timed out a command (slot {})\n", slot);
                     // G14 27.2 reports page faults with this record too (it never posts kind
                     // 0), so the fault status tells a stall from a fault.
-                    if gpu_powered(state.asc.fender()) {
-                        state.fault.log(&self.dev);
-                    }
+                    state.fault.log(&self.dev, state.asc.fender());
                     state.firmware_error.get_or_insert((ETIMEDOUT, slot));
                     if !core::mem::replace(&mut reported, true) { state.ledger.report(); }
                 }
                 FirmwareEvent::Fault => {
                     dev_err!(self.dev, "GPU firmware reported a GPU fault\n");
-                    state.fault.log(&self.dev);
+                    state.fault.log(&self.dev, state.asc.fender());
                     state.firmware_error.get_or_insert((EIO, -1));
                     if !core::mem::replace(&mut reported, true) { state.ledger.report(); }
                 }
@@ -3152,5 +3170,45 @@ mod tests {
             t6022_layout.sensor_entries,
             t6022_layout.die1_words.is_some(),
         ));
+    }
+
+    #[test]
+    fn fault_status_skips_mmio_when_gpu_not_powered() {
+        // Null page proves read_if_powered() never issues SGX MMIO reads when Fender says off or
+        // mid-transition; an unguarded readl(null) would fault immediately.
+        let unmapped = core::mem::ManuallyDrop::new(FaultStatus {
+            page: core::ptr::null_mut(),
+            info: 0,
+            addr: Some(8),
+            g14x: false,
+        });
+        assert_eq!(unmapped.read_if_powered(0x0), None);
+        assert_eq!(unmapped.read_if_powered(0x10), None);
+        assert_eq!(unmapped.read_if_powered(0x11), None);
+
+        // When Fender reports a settled nonzero state, read_if_powered() reads FAULT_INFO and
+        // FAULT_ADDR (when bit 0 is set).
+        let mut regs: [u32; 4] = [0x1234_5679, 0x0000_00ab, 0xdead_beef, 0x0000_0001];
+        let mapped = core::mem::ManuallyDrop::new(FaultStatus {
+            page: regs.as_mut_ptr().cast(),
+            info: 0,
+            addr: Some(8),
+            g14x: false,
+        });
+        assert_eq!(
+            mapped.read_if_powered(0x1),
+            Some((0x0000_00ab_1234_5679, 0x0000_0001_dead_beef)),
+        );
+
+        // When bit 0 is clear, no fault is pending and FAULT_ADDR is not read.
+        regs[0] = 0x0;
+        regs[1] = 0x0;
+        let no_addr = core::mem::ManuallyDrop::new(FaultStatus {
+            page: regs.as_mut_ptr().cast(),
+            info: 0,
+            addr: None,
+            g14x: false,
+        });
+        assert_eq!(no_addr.read_if_powered(0x2), Some((0, 0)));
     }
 }

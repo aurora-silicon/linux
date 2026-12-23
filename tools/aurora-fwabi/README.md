@@ -37,16 +37,20 @@ that must fail.
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet. On 27.2 the G17P driver encodes the common
+  driver table carries yet. Run `--check-aurora drivers/gpu/drm/aurora` to
+  verify that driver's InitData root words separately. It checks the shared
+  G17P and G16X words against both GPU profiles, including the second G16X
+  copy in the 27.2 root writer. Coverage here refers only to root words.
+  On 27.2 the G17P driver encodes the common
   policy, so its 23-entry table takes the G18G policy extent from the same
   build. The generator preserves the G17P region C size and omits the AON
   PTD. Both checks reject a different policy extent. A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
   (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
   structures, not an allocation table (`"model": "struct"`), so their facts
-  are the root version word only; the check binds it to the `version` of the
-  G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
-  layout uses it yet.
+  contain only the root version word. The check compares that word with
+  the G15G, G15S, G15C and G16G layouts in `g16/fw/initdata.rs`. The G15C
+  check covers T6031. T6034 shares the image but needs its own topology.
 - `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
   images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
   header, both segments, the five `__rtk_patch` record addresses and the ASC
@@ -85,6 +89,10 @@ that must fail.
   default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
+  For the G17P common graph, both GPU drivers must place the nine
+  SGX-relative windows at the same slots, offsets and sizes as the 27.2
+  facts. The zero-offset window is included. This check excludes fixed
+  physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
   `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
@@ -271,6 +279,27 @@ that must fail.
   ranges fixed and shift the other 43 by the member's `gkts` minus the
   G15C b000 GKTS offset. CI has no firmware inputs. These identities
   describe the images only and do not enable GPU startup.
+
+## Variants of one chip
+
+Apple sells most chips with different CPU and GPU core counts under one chip
+id, and often in one board: an M5 Pro has 18 CPU and 20 GPU cores, or 15 and
+16. The restore image lists only the full chip. `variants.json` pairs its
+cluster slots with the counts on Apple's specification pages, and
+`variants.py` works on that:
+
+- `variants.py t6050` prints the variants of a chip and what differs.
+- `variants.py all --json` prints one object per board and variant.
+- `variants.py --check --dtb-dir DIR` fails unless every variant has a device
+  tree with its cores, a sleep profile that takes its CPU count and a GPU
+  driver with enough core slots. `dt-checks` runs it on the compiled trees,
+  the `fwabi-variants` suite without them.
+- `--adt DIR` and `--aura DIR` also compare with adt-collection and with
+  aura's CPU start code. CI does not run these two.
+
+The check covers what the sources say, not that a Mac has started.
+`KNOWN_GAPS` lists variants known not to be covered. A new Mac needs a row in
+`variants.json`; a device tree without one fails the check.
 
 ## Adding a release
 
@@ -593,3 +622,42 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
   old tags have other sizes on H17P, so the check tells a missed
   renumbering apart. On other firmware T8140 stays on its pinned H17P
   backend.
+
+## Can this kernel start a given Mac?
+
+`start-proof-kernel.py` (suite `fwabi-start-proof-kernel`) answers without the
+hardware. For each board it reads the compiled device tree, the resolved
+configuration, the sources that configuration builds and the board's public ADT
+dump, and prints one JSON object per check:
+
+- every CPU, the interrupt controller, timer, watchdog and NVMe controller is
+  there, and everything each one refers to (clocks, power domains, DARTs,
+  mailboxes, SART, pins, parents) exists, is enabled and has a built driver;
+- the same for the keyboard, USB, Wi-Fi and SMC, and for the display and GPU;
+- registers, interrupts and DART streams of those devices are the ADT's;
+- the display gate serves this SoC and the GPU driver has a chip entry for it.
+
+`level` says what a failure costs (start, input, graphics, extra). `needs` lists
+the nodes the boot loader must enable, for the boot loader's half of the proof.
+`null` means the inputs cannot answer, which is not a pass. `soc-list` lines name
+files that mention a SoC's cousin but not the SoC: read those by hand. Ones already
+read carry the reason (`READ` in the program).
+
+`--variants variants.json` proves every board once per CPU and GPU core count it is
+sold with, and `variant` names it (`14c-30g`). iBoot leaves out the last cores of a
+cluster; what remains must be described, have a frequency domain and fit the sleep
+profile, nothing may still point at a removed CPU, and the GPU driver's core and
+memory controller counts must be this variant's. The controller count is inferred
+from the memory bandwidth.
+
+`--adt-raw DIR` compares the power-domain offsets with unredacted trees
+(`j516cap.bin`). Those are private: keep them and anything printed from them out of
+this repository. A board without one there is not proven to start.
+
+    make O=out LLVM=1 ARCH=arm64 aurora_dist_defconfig asahi.config aurora-dist.config
+    make O=out LLVM=1 ARCH=arm64 dtbs
+    tools/aurora-fwabi/start-proof-kernel.py --config out/.config \
+        --dtb-dir out/arch/arm64/boot/dts/apple --adt-dir adt-collection --summary
+
+It does not see timing, firmware behaviour, or an error the ADT shares; nor, without
+`--adt-raw`, power-domain offsets (the public dumps leave out `/arm-io/pmgr`'s tables).
