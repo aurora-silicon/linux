@@ -4880,7 +4880,7 @@ mod tests {
         let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
         let pipe_b = pipe_a.wrapping_add(1);
         ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
-        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1, now));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
         eqs!(ok!(local).raw() => f_pipe_a.raw());
         let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
         checks!(own.is_none());
@@ -4922,7 +4922,7 @@ mod tests {
         let slot_rt = stamp_slot!(10);
         let (f_non_rt, _) = ok!(slot_rt.push(true));
         ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
-        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1, now));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
         eqs!(ok!(local_rt).raw() => f_non_rt.raw());
         let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
         checks!(own.is_none());
@@ -6465,7 +6465,7 @@ mod tests {
         use kernel::dma_fence::{Fence, RawDmaFence};
         let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
-        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (vm, other_vm) = (1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
         let pipe = ctx(&ok!(ring.ended_fence(EIO)));
         let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
@@ -6475,17 +6475,17 @@ mod tests {
         /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
         let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
         ok!(tr.note_compute_for_test(vm, a1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         ok!(tr.note_compute_for_test(vm, b1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         let (a2, sa2) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, a2.clone(), false));
 
         /* A pipe of its own would wait for them, except where the VM may run two. */
-        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
-                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2).is_none());
         /* Another VM is not held back. */
-        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1).is_none());
 
         /* The stamps rise over both queues, and the fences signal in that order. */
         checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
@@ -6499,12 +6499,12 @@ mod tests {
         /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
         let (plain, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, plain.clone(), false));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1)));
         eqs!(wait.raw() => plain.raw());
         ring.abort_all(ECANCELED);
         let (traced, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, traced.clone(), true));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1)));
         eqs!(wait.raw() => traced.raw());
         ring.abort_all(ECANCELED);
     }
@@ -16447,7 +16447,7 @@ mod tests {
         tr0.note_contention(t0);
         ok!(tr0.note_compute_for_test(1, f1.clone(), false));
         ok!(tr0.note_compute_for_test(1, f2.clone(), false));
-        let g0 = ok!(tr0.register_waiter_ewma(turn, 1, kind, 0, None, t0));
+        let g0 = ok!(tr0.register_waiter(turn, 1, kind, None, t0));
         let (n0, _) = tr0.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n0, 0);
         assert!(!shim::fence_is_signaled(g0.raw()));
@@ -16457,7 +16457,8 @@ mod tests {
         tr1.note_contention(t0);
         ok!(tr1.note_compute_for_test(1, f1, false));
         ok!(tr1.note_compute_for_test(1, f2, false));
-        let g1 = ok!(tr1.register_waiter_ewma(turn, 1, kind, 1, None, t0));
+        let light = fw::ClassicComputeAsk { ewma_us: 1, ..fw::ClassicComputeAsk::ANY_PIPE };
+        let g1 = ok!(tr1.register_compute_waiter(turn, 1, kind, light, None, t0));
         let (n1, _) = tr1.take_next_wakes(t0 + 1_000, &mut wakes);
         assert_eq!(n1, 1);
         if let Some(f) = wakes[0].as_ref() {
@@ -16832,16 +16833,109 @@ mod tests {
         assert!(matches!(tr.compute_share_blocker(1, false, false, 0, now), Some(None)));
         assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
 
-        // RT cannot stack even when a claim reuses the same pipe.
+        // RT stacks behind RT on its own pipe only, contended or not.
         let slot = stamp_slot!(2);
         let (rt, _) = ok!(slot.push(true));
         let pipe = shim::fence_context_seqno(rt.raw()).0;
         ok!(tr.note_compute_for_test(2, rt.clone(), true));
         assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
-        let local = ok!(tr.compute_local_blocker(2, pipe, true, 1, now));
-        eqs!(ok!(local).raw() => rt.raw());
+        assert!(tr.compute_local_blocker(2, pipe, true, 1).is_none());
+        for (other_pipe, other_rt) in [(pipe.wrapping_add(1), true), (pipe, false)] {
+            let local = ok!(tr.compute_local_blocker(2, other_pipe, other_rt, 1));
+            eqs!(ok!(local).raw() => rt.raw());
+        }
         eqs!(slot.retire_hardirq(1, 1) => 1);
-        assert!(tr.compute_local_blocker(2, pipe, true, 1, now).is_none());
+        assert!(tr.compute_local_blocker(2, pipe.wrapping_add(1), true, 1).is_none());
+        assert!(tr.compute_local_blocker(2, pipe, false, 1).is_none());
+    }
+
+    /// Ray tracing gets the time budget of other compute while VMs contend, and hands the engine
+    /// over as soon as one of them waits for it.
+    #[test]
+    fn test_classic_contended_rt_budget() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let t0 = 1_000_000_000u64;
+        let (vm, peer_vm) = (1u32, 2u32);
+        for (ewma_us, depth) in [(0u32, 2usize), (1_300, 3), (2_000, 2), (4_000, 1), (15_000, 1)] {
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            tr.note_contention(t0);
+            let slot = stamp_slot!(1);
+            let mut flights = KVec::new();
+            for _ in 0..depth {
+                let (f, _) = ok!(slot.push(true));
+                let pipe = shim::fence_context_seqno(f.raw()).0;
+                checks!(tr.compute_share_blocker(vm, false, false, ewma_us, t0).is_none(),
+                        tr.compute_local_blocker(vm, pipe, true, 1).is_none());
+                ok!(tr.note_compute_for_test(vm, f.clone(), true));
+                ok!(flights.push(f, GFP_KERNEL));
+            }
+            /* The budget is full: the first to finish makes room for the next. */
+            let full = ok!(tr.compute_share_blocker(vm, false, false, ewma_us, t0));
+            eqs!(ok!(full).raw() => flights[0].raw());
+
+            /* A compositor waits: nothing more goes in, however short, until the last is done. */
+            let rend = fw::ClassicTurn { queue: 2, prio: 2 };
+            let kind = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+            let gate = ok!(tr.register_waiter(rend, peer_vm, kind, None, t0));
+            let ray = fw::ClassicTurn { queue: 1, prio: 2 };
+            let peer = tr.compute_yields_to_waiter(ray, vm, false, t0);
+            checks!(peer);
+            let drain = ok!(tr.compute_share_blocker(vm, peer, false, 1, t0));
+            eqs!(ok!(drain).raw() => flights[depth - 1].raw());
+            let mut wakes: [Option<Fence>; 2] = [None, None];
+            for n in 1..=depth as u64 {
+                eqs!(tr.take_next_wakes(t0, &mut wakes).0 => 0);
+                eqs!(slot.retire_hardirq(n, n) => 1);
+            }
+            /* Its turn comes before the ray tracing gets another. */
+            checks!(tr.compute_yields_to_waiter(ray, vm, false, t0));
+            eqs!(tr.take_next_wakes(t0, &mut wakes).0 => 1);
+            let woken = ok!(wakes[0].take());
+            eqs!(woken.raw() => gate.raw());
+            woken.signal();
+        }
+    }
+
+    /// A parked compute command wakes exactly when it could be admitted. Woken earlier it would
+    /// find the same command in its way, park again, and wake itself at once.
+    #[test]
+    fn test_classic_compute_waiter_matches_admission() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let (t0, vm) = (1_000_000_000u64, 1u32);
+        let (ring, other) = (stamp_slot!(1), stamp_slot!(2));
+        let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
+        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
+        let other_pipe = ctx(&ok!(other.ended_fence(EIO)));
+        /* In flight on `pipe`, asked for on, pipes the VM may use, admitted beside it. */
+        for (flying_rt, rt, on, limit, admitted) in [
+            (true, true, pipe, 1usize, true),
+            (true, true, other_pipe, 1, false),
+            (true, false, pipe, 1, false),
+            (true, false, other_pipe, 2, false),
+            (false, true, pipe, 1, false),
+            (false, false, pipe, 1, true),
+            (false, false, other_pipe, 1, false),
+            (false, false, other_pipe, 2, true),
+        ] {
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            tr.note_contention(t0);
+            let (f, stamp) = ok!(ring.push(true));
+            ok!(tr.note_compute_for_test(vm, f, flying_rt));
+            eqs!(tr.compute_local_blocker(vm, on, rt, limit).is_none() => admitted);
+            let turn = fw::ClassicTurn { queue: 2, prio: 2 };
+            let kind = fw::ClassicWaitKind::Compute { rt };
+            let ask = fw::ClassicComputeAsk { ewma_us: 1_000, pipe: on, limit };
+            let gate = ok!(tr.register_compute_waiter(turn, vm, kind, ask, None, t0));
+            let mut wakes: [Option<Fence>; 2] = [None, None];
+            eqs!(tr.take_next_wakes(t0, &mut wakes).0 => usize::from(admitted));
+            eqs!(ring.retire_hardirq(stamp, 1) => 1);
+            if !admitted {
+                eqs!(tr.take_next_wakes(t0, &mut wakes).0 => 1);
+            }
+            let woken = ok!(wakes[0].take());
+            eqs!(woken.raw() => gate.raw());
+            woken.signal();
+        }
     }
 
     #[test]
