@@ -1271,6 +1271,7 @@ pub(crate) mod tvb {
     }
 
     impl Layout {
+        #[cfg(CONFIG_KUNIT = "y")]
         pub(crate) fn new(pb: cmd::PbLayout) -> Self {
             Self::new_for(pb, false)
         }

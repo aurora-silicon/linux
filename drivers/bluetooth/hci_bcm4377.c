@@ -1216,9 +1216,11 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	memset(ring->ring, 0,
 	       ring->n_entries * (sizeof(struct bcm4377_completion_ring_entry) +
 				  ring->payload_size));
-	ring->tail = 0;
-	bcm4377->ring_state->completion_ring_head[ring->ring_id] = 0;
-	bcm4377->ring_state->completion_ring_tail[ring->ring_id] = 0;
+	/*
+	 * Keep the consumer index: running firmware does not restart its
+	 * producer index when a ring is destroyed and created again. Only
+	 * bcm4377_reset_ring_state() clears both, for freshly booted firmware.
+	 */
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_type = BCM4377_CONTROL_MSG_CREATE_COMPLETION_RING;
 	msg.id = cpu_to_le16(ring->ring_id);
@@ -1575,6 +1577,17 @@ static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
 	return ret;
 }
 
+/* Only for firmware that has not booted yet: it then starts all rings at 0. */
+static void bcm4377_reset_ring_state(struct bcm4377_data *bcm4377)
+{
+	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377->control_ack_ring.tail = 0;
+	bcm4377->hci_acl_ack_ring.tail = 0;
+	bcm4377->hci_acl_event_ring.tail = 0;
+	bcm4377->sco_ack_ring.tail = 0;
+	bcm4377->sco_event_ring.tail = 0;
+}
+
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -1646,10 +1659,9 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	WRITE_ONCE(bcm4377->bootstage, 0);
 	WRITE_ONCE(bcm4377->rti_status, 0);
 
-	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377_reset_ring_state(bcm4377);
 	bcm4377->control_h2d_ring.head = 0;
 	bcm4377->control_h2d_ring.generation = 0;
-	bcm4377->control_ack_ring.tail = 0;
 	WRITE_ONCE(bcm4377->control_ack_ring.enabled, false);
 	bitmap_zero(bcm4377->control_h2d_ring.msgids,
 		    bcm4377->control_h2d_ring.n_entries);

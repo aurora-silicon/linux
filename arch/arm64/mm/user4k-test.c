@@ -13565,7 +13565,7 @@ static void user64k_anon_swap_extent_test(struct kunit *test)
 		{
 			struct swap_io_ctx ctx = {};
 
-			__swap_writepage(&ctx, folio);
+			__swap_writeout(&ctx, folio);
 			swap_write_submit(&ctx);
 		}
 		folio_wait_writeback(folio);

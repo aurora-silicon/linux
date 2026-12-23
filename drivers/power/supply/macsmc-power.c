@@ -72,7 +72,6 @@
 /* Hold the charge at the CHLS limit instead of charging through to full */
 #define CHLS_HOLD			0x200
 #define CHLS_LIMIT_MASK			0xff
-#define CHLS_MAX_HOLD_LIMIT		99
 /* CH0J: 1 cuts external power inflow, the system runs from the battery */
 #define CH0J_INFLOW_OFF			1
 /* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
@@ -113,8 +112,8 @@ struct macsmc_power {
 	bool has_ch0j; /* Inflow off: force discharge where CH0I is absent */
 	bool has_chie; /* External inflow enable/disable key (0x08 cuts inflow) */
 	/*
-	 * Where neither CHTE nor CH0C exists, inhibit-charge holds the charge
-	 * at the current level with CHLS_HOLD; the user's own CHLS limit is
+	 * Where neither CHTE nor CH0C exists, inhibit-charge stops charging
+	 * with CHLS_HOLD and a low limit; the user's own CHLS limit is
 	 * kept here meanwhile and restored when the hold ends. It is kept in
 	 * RAM only: the SMC has no spare key for it. If the driver binds while
 	 * a hold from an earlier boot or binding is still set, the earlier
@@ -559,14 +558,15 @@ static bool macsmc_b0nc_key_usable(const struct apple_smc_key_info *info)
 }
 
 /*
- * Stop charging where the SMC has no plain inhibit key: hold the charge at
- * its current level (CHLS limit = the reported charge, CHLS_HOLD set, no
- * drain). The user's own limit is kept and restored when the hold ends.
+ * Stop charging where the SMC has no plain inhibit key: set CHLS_HOLD with the
+ * lowest CHLS limit. A battery above the limit is neither charged nor drained.
+ * The reported charge (BUIC) is no limit to use here: it can stay several
+ * percent above the charge that the SMC compares, which then goes on charging.
+ * The user's own limit is kept and restored when the hold ends.
  */
 static int macsmc_battery_hold_charge(struct macsmc_power *power)
 {
 	u16 chls;
-	u8 level;
 	int ret;
 
 	lockdep_assert_held(&power->charge_lock);
@@ -574,16 +574,12 @@ static int macsmc_battery_hold_charge(struct macsmc_power *power)
 	ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &chls);
 	if (ret)
 		return ret;
-	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &level);
-	if (ret)
-		return ret;
 	ret = macsmc_battery_inflow_on(power);
 	if (ret < 0)
 		return ret;
 	if (!(chls & CHLS_HOLD))
 		power->chls_user_limit = chls & CHLS_LIMIT_MASK;
-	level = clamp_t(u8, level, CHLS_MIN_END_THRESHOLD, CHLS_MAX_HOLD_LIMIT);
-	return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), CHLS_HOLD | level);
+	return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), CHLS_HOLD | CHLS_MIN_END_THRESHOLD);
 }
 
 static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int val)
@@ -1354,6 +1350,16 @@ static int macsmc_read_identity(struct apple_smc *smc, smc_key key,
 	return 0;
 }
 
+static bool macsmc_power_smc_quirk(const struct device_node *smc_np,
+				   const char *prop)
+{
+	if (!smc_np)
+		return false;
+
+	return of_property_read_bool(smc_np, prop) ||
+	       of_device_is_compatible(smc_np, "apple,t8140-smc");
+}
+
 static int macsmc_power_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1434,17 +1440,15 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		props[nprops++] = POWER_SUPPLY_PROP_MODEL_NAME;
 		props[nprops++] = POWER_SUPPLY_PROP_SERIAL_NUMBER;
 		/*
-		 * BMDT is the manufacture date as YYMMDD from 1992. On the
-		 * J700 it does not follow that layout (it decodes to 2082) and
-		 * macOS reports no manufacture date for the battery: leave the
-		 * date out there rather than report a wrong one.
-		 *
-		 * The J700 is matched by machine because the key does not tell
-		 * the layouts apart: it reads as six ASCII digits there too,
-		 * and its type, size and flags are the same as on a J516s and
-		 * a J714s.
+		 * BMDT is normally the manufacture date as YYMMDD from 1992.
+		 * Where the SMC does not follow that layout (described by
+		 * apple,no-battery-mfg-date on the SMC node, or legacy
+		 * apple,t8140-smc DTBs), leave the date out rather than report
+		 * a wrong one: the key reads as six ASCII digits with the same
+		 * type, size and flags as on standard machines.
 		 */
-		if (!of_machine_is_compatible("apple,j700")) {
+		if (!macsmc_power_smc_quirk(dev->parent->of_node,
+					    "apple,no-battery-mfg-date")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_MONTH;
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_DAY;
@@ -1501,7 +1505,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		}
 
 		power->b0rm_native = power->fw_ge_27 ||
-				     of_machine_is_compatible("apple,j700");
+				     macsmc_power_smc_quirk(dev->parent->of_node,
+							    "apple,b0rm-native");
 		/*
 		 * CURRENT_NOW reports B0AC as a signed 16-bit mA value, negative
 		 * while the battery discharges. Let its sign decide the

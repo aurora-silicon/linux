@@ -1524,7 +1524,7 @@ static bool dcp_mode_same_size(const struct dcp_display_mode *a,
  * so a timing with only unsafe SDR elements is the default only when the
  * firmware prefers no usable timing of the native resolution.  With one, the
  * unsafe timings are left out and the usable ones rank among themselves.
- * When @dsc_default is set (clocked DSC-capable external pipes), safe
+ * When @dsc_default is set (DSC-capable external pipes), safe
  * DSC-required SDR timings count as usable so native high-refresh timings
  * such as 3840x2160@120 Hz rank ahead of 60 Hz.
  */

@@ -399,13 +399,17 @@ static void asc_emit_image(struct asc_emit *e, const struct asc_dma_regs *r,
 	}
 }
 
-/* Per-plane memory request words, as the engine is driven on macOS. */
+/*
+ * Per-plane memory request words, as the engine is driven on macOS. Bit 1 of
+ * the 0x13810 (read) and 0x13c10 (write) words marks 16-bit samples: macOS
+ * sets it for a P010 source, and the write words have the same layout.
+ */
 static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 {
 	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
 	u32 rdma_base = job->msr10 ? 0x1e0 : 0x204;
 	u32 wdma_base = job->msr10 ? 0x2cc : 0x2e4;
-	u32 wide = s->wide ? BIT(1) : 0;
+	u32 rwide = s->wide ? BIT(1) : 0, wwide = d->wide ? BIT(1) : 0;
 	unsigned int i;
 
 	for (i = 0; i < 4; i++) {
@@ -423,14 +427,14 @@ static void asc_emit_memory(struct asc_emit *e, const struct asc_job *job)
 
 	for (i = 0; i < 4; i++)
 		asc_emit(e, 0x13800 + 4 * i, 0);
-	asc_emit(e, 0x13810, 0x8 | wide);
-	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | wide);
-	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | wide);
+	asc_emit(e, 0x13810, 0x8 | rwide);
+	asc_emit(e, 0x13814, (s->yuv ? 0x28 : 0x8) | rwide);
+	asc_emit(e, 0x13818, (s->yuv ? 0x28 : 0x8) | rwide);
 	asc_emit(e, 0x1381c, s->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c04, 0);
-	asc_emit(e, 0x13c10, 0x8);
-	asc_emit(e, 0x13c14, d->yuv ? 0x28 : 0x8);
-	asc_emit(e, 0x13c18, d->yuv ? 0x28 : 0x8);
+	asc_emit(e, 0x13c10, 0x8 | wwide);
+	asc_emit(e, 0x13c14, (d->yuv ? 0x28 : 0x8) | wwide);
+	asc_emit(e, 0x13c18, (d->yuv ? 0x28 : 0x8) | wwide);
 	asc_emit(e, 0x13c1c, d->yuv ? 0x20 : 0x8);
 	asc_emit(e, 0x13c00, 1);
 }

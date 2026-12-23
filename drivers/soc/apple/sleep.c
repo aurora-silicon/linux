@@ -785,7 +785,7 @@ struct apple_sleep_soc {
 	unsigned int cpu_clusters;
 	unsigned int cpu_cores_per_cluster;
 	bool (*cpu_valid)(u64 mpidr);
-	const char *machine;
+	bool check_cpu_inventory;
 	u64 boot_mpidr;
 	unsigned int cpu_count;
 	struct apple_sleep_domains ps;
@@ -3202,7 +3202,7 @@ static int apple_sleep_validate_cpu_topology(struct apple_sleep *s)
 	 * (its spin-table prepare failed), would leave started cores out of the sleep, so it is
 	 * refused. The loop below checks every core.
 	 */
-	if (soc->machine) {
+	if (soc->check_cpu_inventory) {
 		struct device_node *cpu_np;
 		unsigned int dt_cpus = 0;
 

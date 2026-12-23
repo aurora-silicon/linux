@@ -29,11 +29,12 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
+const SPLIT_EMPTY_TILES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
 /// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
 /// g17/command.rs:65-72).
 const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
 /// Render flags every SKSM tier takes.
-const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT;
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT | SPLIT_EMPTY_TILES;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -122,6 +123,8 @@ pub(crate) struct RenderLimits {
     /// G17P HAL200 compute packets take `DRM_AURORA_SUB_ATTACHMENTS` for the hardware MCache
     /// write table (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`, up to 16 ranges).
     pub(crate) compute_attachments: bool,
+    /// Render packets count back to an exact render (`DRM_AURORA_FEAT_EXACT_RENDER_PRIOR`). The
+    /// kernel may wait for later renders too. From HAL300 on, one render pair takes 0 and 1 only.
     pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
@@ -186,7 +189,7 @@ impl RenderLimits {
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
-            render_prior: spec.render_pairs() > 1,
+            render_prior: spec.m5.is_none() || spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
             g18_compute_uscs: if spec.is_hal400() {
@@ -205,8 +208,8 @@ impl RenderLimits {
     pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
         let mut limits = Self::of(spec);
         if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
-            limits.render_prior = pairs > 1;
-            limits.attachments &= limits.render_prior;
+            /* Without a second pair nothing tracks a HAL200 render's attachment ranges. */
+            limits.attachments &= pairs > 1;
         }
         limits
     }
@@ -223,6 +226,12 @@ impl RenderLimits {
             limits.g18_compute_dir_lanes = dir_lanes;
         }
         limits
+    }
+
+    /// Render packets take `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`
+    /// (`DRM_AURORA_FEAT_SPLIT_EMPTY_TILES`).
+    pub(crate) fn takes_split_empty_tiles(&self) -> bool {
+        self.render_flags & SPLIT_EMPTY_TILES != 0
     }
 
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {

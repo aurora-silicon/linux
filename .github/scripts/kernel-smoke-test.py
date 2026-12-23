@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -242,9 +243,81 @@ class SmokeGate(unittest.TestCase):
                 results.write_text(good.replace(old, new))
                 self.assertTrue(self.report())
         results.write_text(good)
+        self.assertEqual(self.report(), [])
         with self.order.open('a') as order:
             order.write('kernel/drivers/omitted.ko\n')
         self.assertTrue(self.report())
+
+    def test_expected_failure_does_not_excuse_a_hang(self):
+        # tcrypt is on the expected-failure list: it returns -EAGAIN on success.
+        for module, problems in (('FAIL tcrypt', 0), ('HANG tcrypt', 1), ('OK tcrypt', 0)):
+            with self.subTest(module=module):
+                self.order.write_text('kernel/crypto/tcrypt.ko\nkernel/drivers/example.ko\n')
+                for i, line in enumerate((module, 'OK example')):
+                    name = line.split()[1]
+                    path = 'crypto/tcrypt' if name == 'tcrypt' else 'drivers/example'
+                    (self.shards / f'modules.{i}').write_text(f'kernel/{path}.ko\n')
+                    (self.shards / f'console.{i}.log').write_text('boot\n')
+                    (self.shards / f'results.{i}.log').write_text(
+                        f'SMOKE-SHARD {i}/2\nSMOKE-BEGIN test 1 modules\nSMOKE-{line}\n'
+                        'SMOKE-DMESG-BEGIN\nSMOKE-DMESG-END\nSMOKE-END\n')
+                self.assertEqual(len(self.report()), problems)
+
+
+class SmokeTimeLimit(unittest.TestCase):
+    def test_slow_modules_get_a_longer_limit(self):
+        script = (HERE / 'kernel-smoke-qemu.sh').read_text()
+        start = script.index('cat > "$R/init" <<EOF\n')
+        init = script[script.index('\n', start) + 1:script.index('\nEOF\n', start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = subprocess.run(['bash', '-c', f'MOD_TIMEOUT=300 SHARDS=1\ncat <<EOF\n{init}\nEOF'],
+                                      capture_output=True, text=True, check=True, cwd=tmp).stdout
+        lines = rendered.splitlines()
+        first = next(i for i, l in enumerate(lines) if 'limit=' in l)
+        last = max(i for i, l in enumerate(lines) if 'limit=' in l)
+        while lines[last].strip() not in ('esac',) and 'fi' not in lines[last].split():
+            last += 1
+        choose = '\n'.join(lines[first:last + 1])
+        for module, limit in (('tcrypt', '900'), ('iommu_pt_kunit_test', '900'),
+                              ('afk-service-test', '900'), ('example', '300')):
+            with self.subTest(module=module):
+                got = subprocess.run(['sh', '-c', f'm={module}\n{choose}\necho $limit'],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(got, limit)
+        self.assertIn('read -r -t "$limit" status', rendered)
+
+
+class PublishedCommit(unittest.TestCase):
+    """The hosted publish job checks the commit itself."""
+    MAIN, OTHER = 'a' * 40, 'b' * 40
+
+    def may_publish(self, channel, ref, sha, status='unused'):
+        workflow = (HERE.parent / 'workflows/kernel-release.yml').read_text()
+        publish = workflow.split('\n  publish:\n', 1)[1]
+        step = publish.split('      - name: Check that this run may publish the commit\n', 1)
+        self.assertEqual(len(step), 2, 'the publish job does not check the commit')
+        self.assertNotIn('- uses:', step[0])
+        script = textwrap.dedent(step[1].split('run: |\n', 1)[1].split('\n      - ', 1)[0])
+        with tempfile.TemporaryDirectory() as root:
+            gh = Path(root, 'gh')
+            gh.write_text(f'#!/bin/sh\n[ {status} != error ] && echo {status}\n')
+            gh.chmod(0o755)
+            return subprocess.run(['bash', '-c', script], capture_output=True, env={
+                **os.environ, 'PATH': f'{root}:{os.environ["PATH"]}', 'CHANNEL': channel, 'SHA': sha,
+                'GH_REPO': 'o/r', 'GITHUB_REF': ref, 'GITHUB_SHA': self.MAIN}).returncode == 0
+
+    def test_only_the_commit_of_the_event(self):
+        for channel, ref in (('edge', 'refs/heads/main'), ('stable', 'refs/tags/v7.2-aurora1')):
+            self.assertTrue(self.may_publish(channel, ref, self.MAIN))
+            self.assertFalse(self.may_publish(channel, ref, self.OTHER))
+        self.assertFalse(self.may_publish('stable', 'refs/heads/main', self.MAIN))
+        self.assertFalse(self.may_publish('edge', 'refs/heads/topic', self.MAIN))
+
+    def test_nightly_is_on_main(self):
+        for status, want in (('ahead', True), ('identical', True), ('behind', False),
+                             ('diverged', False), ('error', False)):
+            with self.subTest(status=status):
+                self.assertEqual(self.may_publish('nightly', 'refs/heads/main', self.OTHER, status), want)
 
 
 if __name__ == '__main__':

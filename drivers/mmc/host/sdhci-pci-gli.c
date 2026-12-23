@@ -14,6 +14,8 @@
 #include <linux/delay.h>
 #include <linux/of.h>
 #include <linux/iopoll.h>
+#include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include "sdhci.h"
 #include "sdhci-cqhci.h"
 #include "sdhci-pci.h"
@@ -868,6 +870,8 @@ struct gl9755_tuning {
 struct gl9755_host {
 	unsigned int		sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 	bool			sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
+	bool			rpm_card_held;		/* runtime PM ref held while slot powered */
+	bool			rpm_card_present;	/* PRESENT_STATE snapshot before D3hot */
 	struct gl9755_tuning	tuning;
 };
 
@@ -1493,6 +1497,28 @@ static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool ena
 	sdhci_writel(host, mask, SDHCI_INT_ENABLE);
 }
 
+static void gl9755_rpm_bus_on(struct sdhci_host *host)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	if (!slot->chip->allow_runtime_pm || gl9755->rpm_card_held)
+		return;
+	gl9755->rpm_card_held = true;
+	pm_runtime_get_noresume(&slot->chip->pdev->dev);
+}
+
+static void gl9755_rpm_bus_off(struct sdhci_host *host)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	if (!gl9755->rpm_card_held)
+		return;
+	gl9755->rpm_card_held = false;
+	pm_runtime_put_noidle(&slot->chip->pdev->dev);
+}
+
 static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
@@ -1534,7 +1560,14 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 		 */
 		if (prev_pwr & SDHCI_VDD2_POWER_180)
 			msleep(150);
+		gl9755_rpm_bus_off(host);
 	} else {
+		/*
+		 * Keep the controller in D0 while slot power is on so runtime
+		 * suspend/resume neither power-cycles an initialized card nor
+		 * tears down an active UHS-II PHY link.
+		 */
+		gl9755_rpm_bus_on(host);
 		sdhci_gli_overcurrent_event_enable(host, false);
 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
 
@@ -1653,8 +1686,11 @@ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
 	if ((mask & SDHCI_RESET_CMD) | (mask & SDHCI_RESET_DATA))
 		sdhci_gli_uhs2_reset_sd_tran(host);
 
-	if (mask & SDHCI_RESET_ALL)
+	if (mask & SDHCI_RESET_ALL) {
 		host->clock = 0;
+		/* Reset-all turns off SD bus power. */
+		gl9755_rpm_bus_off(host);
+	}
 
 	sdhci_gli_wait_software_reset_done(host, mask);
 
@@ -2213,6 +2249,7 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 
 static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
+	struct pci_dev *pdev = slot->chip->pdev;
 	struct sdhci_host *host = slot->host;
 
 	gl9755_parse_dt(slot);
@@ -2223,7 +2260,25 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
 
+	/*
+	 * Entering D3hot on an empty slot requires either PCIe PME wake
+	 * capability or an external CD GPIO so card insertion still wakes it.
+	 * Disallow direct_complete across system sleep so a port power cut
+	 * during S2R always runs gl9755_resume() to restore vendor registers
+	 * and MSI state instead of leaving the chip uninitialized.
+	 */
+	if (!pci_dev_run_wake(pdev) &&
+	    !device_property_present(&pdev->dev, "cd-gpios"))
+		slot->chip->allow_runtime_pm = false;
+	else if (slot->chip->allow_runtime_pm)
+		dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+
 	return 0;
+}
+
+static void gli_remove_slot_gl9755(struct sdhci_pci_slot *slot, int dead)
+{
+	gl9755_rpm_bus_off(slot->host);
 }
 
 static int gli_probe_slot_gl9767(struct sdhci_pci_slot *slot)
@@ -2521,6 +2576,81 @@ static void gl9763e_hw_setting(struct sdhci_pci_slot *slot)
 }
 
 #ifdef CONFIG_PM
+static int gl9755_runtime_suspend(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct sdhci_host *host = slot->host;
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+	unsigned long flags;
+	bool present;
+	u8 wake;
+
+	gl9755->rpm_card_present =
+		!!(sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CARD_PRESENT);
+
+	sdhci_runtime_suspend_host(host);
+
+	if (chip->rpm_retune && host->tuning_mode != SDHCI_TUNING_MODE_3)
+		mmc_retune_needed(host->mmc);
+
+	/*
+	 * Arm SDHCI card-insert/remove wakeup bits (leaving signal interrupts
+	 * masked) so GL9755 asserts PCIe PME from D3hot when media is inserted
+	 * without an external CD GPIO.
+	 */
+	if (slot->cd_idx < 0 &&
+	    !(host->mmc->caps & (MMC_CAP_NONREMOVABLE | MMC_CAP_NEEDS_POLL))) {
+		spin_lock_irqsave(&host->lock, flags);
+		sdhci_writel(host, SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE,
+			     SDHCI_INT_STATUS);
+		wake = sdhci_readb(host, SDHCI_WAKE_UP_CONTROL);
+		wake |= SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE;
+		sdhci_writeb(host, wake, SDHCI_WAKE_UP_CONTROL);
+		sdhci_writel(host, host->ier | SDHCI_INT_CARD_INSERT |
+			     SDHCI_INT_CARD_REMOVE, SDHCI_INT_ENABLE);
+		present = !!(sdhci_readl(host, SDHCI_PRESENT_STATE) &
+			     SDHCI_CARD_PRESENT);
+		spin_unlock_irqrestore(&host->lock, flags);
+
+		if (present != gl9755->rpm_card_present) {
+			wake &= ~(SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE);
+			sdhci_writeb(host, wake, SDHCI_WAKE_UP_CONTROL);
+			sdhci_runtime_resume_host(host, 0);
+			mmc_detect_change(host->mmc, msecs_to_jiffies(200));
+			return -EBUSY;
+		}
+	}
+
+	return 0;
+}
+
+static int gl9755_runtime_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct sdhci_host *host = slot->host;
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+	u32 intstatus;
+	bool present;
+	u8 wake;
+
+	intstatus = sdhci_readl(host, SDHCI_INT_STATUS);
+	wake = sdhci_readb(host, SDHCI_WAKE_UP_CONTROL);
+	if (wake & (SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE)) {
+		wake &= ~(SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE);
+		sdhci_writeb(host, wake, SDHCI_WAKE_UP_CONTROL);
+	}
+
+	sdhci_runtime_resume_host(host, 0);
+
+	present = !!(sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CARD_PRESENT);
+	if ((intstatus != U32_MAX &&
+	     (intstatus & (SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE))) ||
+	    present != gl9755->rpm_card_present)
+		mmc_detect_change(host->mmc, msecs_to_jiffies(200));
+
+	return 0;
+}
+
 static int gl9763e_runtime_suspend(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2746,12 +2876,18 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.quirks		= SDHCI_QUIRK_NO_ENDATTR_IN_NOPDESC,
 	.quirks2	= SDHCI_QUIRK2_BROKEN_DDR50,
 	.probe_slot	= gli_probe_slot_gl9755,
+	.remove_slot	= gli_remove_slot_gl9755,
 	.add_host	= sdhci_pci_uhs2_add_host,
 	.remove_host	= sdhci_pci_uhs2_remove_host,
 	.ops            = &sdhci_gl9755_ops,
 	.priv_size	= sizeof(struct gl9755_host),
 #ifdef CONFIG_PM_SLEEP
 	.resume         = gl9755_resume,
+#endif
+#ifdef CONFIG_PM
+	.runtime_suspend = gl9755_runtime_suspend,
+	.runtime_resume  = gl9755_runtime_resume,
+	.allow_runtime_pm = true,
 #endif
 };
 
