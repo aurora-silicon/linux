@@ -210,8 +210,8 @@ static inline int mt7932_data_header(u8 out[64], const u8 *ethernet, size_t leng
 struct mt7932_duplicate {
 	u16 sequence;
 	bool valid, retry_amsdu;
-	/* Drop the rest of an A-MSDU that began with a forged subframe. */
-	bool amsdu_forged;
+	/* A good first subframe has come, the rest of its A-MSDU may follow. */
+	bool amsdu_open;
 };
 
 /* Unicast QoS data is numbered per TID; the last entry is for the rest. */
@@ -223,17 +223,22 @@ static inline unsigned int mt7932_rx_domain(const struct mt7932_rx_frame *frame)
 }
 
 /* Subframes arrive as records of their own: 3 is the first of an A-MSDU, 2 one
- * in the middle and 1 the last. A first one or an ordinary frame (0) begins
- * something new.
+ * in the middle and 1 the last. Only the first shows whether the A-MSDU was
+ * forged, so the others are good only after a good first one. That also covers a
+ * first one that mt7932_rx_frame() has refused.
  */
-static inline bool mt7932_rx_amsdu_forged(struct mt7932_duplicate cache[17],
-					  const struct mt7932_rx_frame *frame)
+static inline bool mt7932_rx_amsdu_ok(struct mt7932_duplicate cache[17],
+				      const struct mt7932_rx_frame *frame)
 {
 	struct mt7932_duplicate *entry = &cache[mt7932_rx_domain(frame)];
+	bool ok;
 
-	if (!frame->amsdu || frame->amsdu == 3)
-		entry->amsdu_forged = frame->amsdu_forged;
-	return entry->amsdu_forged;
+	if (frame->amsdu == 3)
+		entry->amsdu_open = !frame->amsdu_forged;
+	ok = !frame->amsdu || entry->amsdu_open;
+	if (frame->amsdu < 2)
+		entry->amsdu_open = false;
+	return ok;
 }
 
 /* RX consumer alone owns this association-local cache. */
@@ -247,7 +252,7 @@ static inline bool mt7932_rx_duplicate(struct mt7932_duplicate cache[17],
 	if (!frame->group4) {
 		cache[16] = (struct mt7932_duplicate) {
 			.valid = true,
-			.amsdu_forged = cache[16].amsdu_forged,
+			.amsdu_open = cache[16].amsdu_open,
 		};
 		return false;
 	}
@@ -270,7 +275,7 @@ static inline bool mt7932_rx_duplicate(struct mt7932_duplicate cache[17],
 enum mt7932_rx_verdict {
 	MT7932_RX_ACCEPT,
 	MT7932_RX_UNPROTECTED,
-	MT7932_RX_AMSDU_FORGED,
+	MT7932_RX_AMSDU_REFUSED,
 	MT7932_RX_DUPLICATE,
 };
 
@@ -284,8 +289,8 @@ mt7932_rx_filter(struct mt7932_duplicate cache[17],
 {
 	if (!mt7932_rx_protection_ok(frame, open))
 		return MT7932_RX_UNPROTECTED;
-	if (mt7932_rx_amsdu_forged(cache, frame))
-		return MT7932_RX_AMSDU_FORGED;
+	if (!mt7932_rx_amsdu_ok(cache, frame))
+		return MT7932_RX_AMSDU_REFUSED;
 	if (mt7932_rx_duplicate(cache, frame))
 		return MT7932_RX_DUPLICATE;
 	return MT7932_RX_ACCEPT;
