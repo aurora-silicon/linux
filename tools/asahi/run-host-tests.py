@@ -824,6 +824,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-quirk',), []),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
+    'brcmf-awdl-toggle-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-create-gate', 'gate-destroy', 'readonly-param', 'boot-hide-cmd'), out()),
     'brcmf-bss-tests.py': [(out(), PASS)],
     'brcmf-cipher-tests.py': [(out(), PASS)]
         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
@@ -880,7 +882,10 @@ ASAHI_TESTS = {
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                    's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'), out()),
+                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
+                                   'd3-timeout-refuse', 'd3-timeout-wowl',
+                                   'd3-timeout-dma', 'd3-timeout-hot',
+                                   'd3-timeout-reset', 'd3-timeout-irq'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -951,7 +956,9 @@ ASAHI_TESTS = {
     'sio-engine-reset-tests.py': [([], PASS)],
     'pmp-t8103-sram-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
-                                   'ignore-sram-keep', 'read-u64'), []),
+                                   'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
+                                   'skip-noreply-poll', 'skip-noreply-room',
+                                   'drop-resume-error-latch'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1651,7 +1658,9 @@ ASAHI_TESTS = {
                                    'noirq-port-failed-no-disconnect',
                                    'noirq-rc-stopped-keep-hib-saved',
                                    'skip-save-port-cfg',
-                                   'resume-port-up-noirq'), []),
+                                   'resume-port-up-noirq',
+                                   'irq-on-for-dead-port',
+                                   'irq-on-after-refusal'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1794,7 +1803,8 @@ ASAHI_TESTS = {
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
-                                   'cold-restore-keeps-enclave', 'acio-silent'), []),
+                                   'cold-restore-keeps-enclave', 'pmp-error-ignored',
+                                   'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',

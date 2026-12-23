@@ -2449,7 +2449,7 @@ static void apple_jpeg_release_unsubscribes_ctrl_events_before_ctrl_free_test(st
 	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
 	KUNIT_ASSERT_NOT_NULL(test, jpeg);
 	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, (void (*)(void *))aj_kunit_free_dev, jpeg),
+			kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg),
 			0);
 	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
 

@@ -2566,7 +2566,7 @@ static void apr_test_release_unsubscribes_ctrl_events_before_ctrl_free(struct ku
 	apr = apr_kunit_alloc_dev(dev, m2m_dev);
 	KUNIT_ASSERT_NOT_NULL(test, apr);
 	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, (void (*)(void *))apr_kunit_free_dev, apr),
+			kunit_add_action_or_reset(test, apr_test_free_dev_action, apr),
 			0);
 
 	KUNIT_EXPECT_EQ(test, apr_kunit_release_with_ctrl_event(apr), 0);

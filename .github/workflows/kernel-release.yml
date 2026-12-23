@@ -507,7 +507,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
 
       - name: Test the smoke gate with offline fixtures
         run: python3 .github/scripts/kernel-smoke-test.py
@@ -595,6 +597,21 @@ jobs:
       TAG_NAME: ${{ github.ref_name }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      # The plan job names the commit; check it here against the event itself.
+      - name: Check that this run may publish the commit
+        run: |
+          set -euo pipefail
+          case "$CHANNEL:$GITHUB_REF" in
+          edge:refs/heads/main|stable:refs/tags/v*) [ "$SHA" = "$GITHUB_SHA" ] && ok=true || ok=false ;;
+          nightly:refs/heads/main)
+            case "$(gh api "repos/$GH_REPO/compare/$SHA...main?per_page=1" -q .status)" in
+            ahead|identical) ok=true ;;
+            *) ok=false ;;
+            esac ;;
+          *) ok=false ;;
+          esac
+          [ "$ok" = true ] || { echo "::error::$SHA is not the commit $GITHUB_REF may publish to $CHANNEL"; exit 1; }
+
       - uses: actions/download-artifact@v4
         with:
           name: kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}

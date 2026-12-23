@@ -1841,6 +1841,19 @@ mod tests {
             frag_prior_render: 1, frag_prior_compute: 3, ..good };
         checks!(dr(&older, &m5).is_ok(), dr(&prior, &m5).is_ok());
         eqs!(dr(&older, &single).err() => Some(EINVAL));
+        for id in [0x8122, 0x6030, 0x8132, 0x6040, 0x8140] {
+            let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
+            checks!(dr(&older, &one).is_ok());
+        }
+        /* The M5 command set takes exact counts only on two render pairs. */
+        let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+            eqs!(spec.render_pairs() => 1);
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
+            eqs!(dr(&older, &one).err() => Some(EINVAL));
+        }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
             Pkt { frag_prior_render: u64::MAX, ..good },
@@ -5756,7 +5769,7 @@ mod tests {
         for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
             eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
             let lim = ring::RenderLimits::for_queue(&wide, pairs);
-            eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
+            eqs!(lim.render_prior => true, lim.attachments => pairs == 2);
         }
         wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
         eqs!(wide.queue_render_pairs(4, 32) => 1);
@@ -5811,7 +5824,14 @@ mod tests {
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
-        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments);
+        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
+            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+        for spec in &chip::CHIPS {
+            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
+            let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
+            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+        }
     }
     #[test]
     fn test_compute_ti_spill_launch_profile() {
@@ -6905,6 +6925,29 @@ mod tests {
         eqs!(slot.retire_hardirq(s4, 1) => 4, c4_fence_err(&f1) => 0,
             c4_fence_err(&f2) => ENODATA.to_errno(), c4_fence_err(&f3) => ENODATA.to_errno(),
             c4_fence_err(&f4) => 0);
+    }
+    #[test]
+    fn test_retire_times_in_firmware_ticks() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        let slot = stamp_slot!(9);
+
+        /* No firmware times: the pass ends at the host counter, here at 1000 s. */
+        let before = fence::now_ns();
+        let (_f1, s1) = ok!(slot.push(true));
+        let mut pass = None;
+        eqs!(slot.retire_hardirq_with_feed(s1, 1000 * shim::timer_freq(), |start, end| {
+            pass = Some((start, end));
+        }) => 1);
+        let elapsed = shim::ns_to_counter(fence::now_ns() - before, HZ).max(1);
+        let (start, end) = ok!(pass);
+        eqs!(end => 1000 * HZ);
+        checks!(start < end, end - start <= elapsed);
+
+        /* Firmware times: a 60 ms compute. */
+        let slot = stamp_slot!(10);
+        let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
+        let (_f2, s2) = ok!(c4_slot_push(&slot, true, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, slot.compute_ewma_us() => 60_000);
     }
     #[test]
     fn test_stamp_rollback_before_publish() {
@@ -8241,6 +8284,192 @@ mod tests {
             c.render.ta_prior_render = ta;
             eqs!(queue::cross_pair_prior(&c, cross) => want);
         }
+    }
+
+    /// Classic tiling that names a render waits for the later of the two stages', and for the
+    /// pair's newest whenever the log cannot name one the pair will reach.
+    #[test]
+    fn test_classic_ta_fs_wait() {
+        use queue::{RenderLog, RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        /* No earlier tiling on the pair named a render. */
+        let mut wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                        initbm: bool| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, &mut TilingWaits::default(), retired, initbm)
+        };
+        /* The queues of a VM share the pair: its kicks run ahead of this queue's renders. */
+        let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
+        let at = |seq: u32| Some((seq + 5) * 0x100);
+        let mut log = ok!(RenderLog::new());
+        let own = RenderMark { kick: 100, ..mark(10, 3) };
+        eqs!(wait(&log, 2, 2, own, 0, false) => None);
+        for seq in 1..=9 { log.note(mark(seq, 3)); }
+        log.note(own);
+        let newest = Some(0x6300);
+        let far = u64::from(u32::MAX);
+        for (ta, frag, retired, initbm, want) in [
+            (0, 0, 0, false, None), (0, 0, 0, true, None), (0, 1, 0, false, None),
+            (0, 3, 0, false, None), (1, 0, 0, false, newest), (1, 1, 0, false, newest),
+            (2, 0, 0, false, at(8)), (3, 3, 0, false, at(7)), (9, 9, 0, false, at(1)),
+            /* A partial render needs the fragment stage's render too. */
+            (3, 1, 0, false, newest), (3, 2, 0, false, at(8)), (2, 3, 0, false, at(8)),
+            (1, 3, 0, false, newest), (3, 1, 13, false, newest),
+            /* The named render retired (kick 13), a later one still runs. */
+            (2, 2, 12, false, at(8)), (2, 2, 13, false, None), (3, 2, 13, false, None),
+            /* InitBM in flight keeps the full wait. */
+            (2, 2, 0, true, newest), (2, 2, 13, true, newest),
+            /* Past the start of the queue. */
+            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, newest),
+        ] {
+            eqs!(wait(&log, ta, frag, own, retired, initbm) => want);
+        }
+        /* A render of an earlier pipe, one the pair cannot have kicked, an InitBM producer. */
+        let old_kick = RenderMark { kick: 14, ..own };
+        log.note(mark(8, 4));
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest, wait(&log, 3, 3, own, 0, false) => at(7),
+            wait(&log, 3, 2, own, 0, false) => newest);
+        log.note(RenderMark { kick: 14, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, old_kick, 0, false) => Some(0xd00));
+        log.note(RenderMark { initbm: true, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest);
+        /* Renders the log dropped. */
+        for seq in 11..=200 { log.note(mark(seq, 3)); }
+        let own = RenderMark { kick: 300, ..mark(200, 3) };
+        let last = Some(299 * 0x100);
+        eqs!(wait(&log, 127, 127, own, 0, false) => at(73),
+            wait(&log, 128, 128, own, 0, false) => last,
+            wait(&log, 150, 150, own, 0, false) => last,
+            wait(&log, 150, 127, own, 0, false) => at(73));
+    }
+    /// A fragment wait stands in for the tilemap owner's tiling only at or past its render.
+    #[test]
+    fn test_classic_ct_wait() {
+        use queue::classic_ct_wait as ct;
+        eqs!(ct(None, None) => None, ct(None, Some(0x500)) => None,
+            ct(Some(0x500), None) => Some(0x500), ct(Some(0x500), Some(0x400)) => Some(0x500),
+            ct(Some(0x500), Some(0x500)) => None, ct(Some(0x500), Some(0x900)) => None,
+            ct(Some(0xffff_ff00), Some(0x100)) => None,
+            ct(Some(0x100), Some(0xffff_ff00)) => Some(0x100));
+    }
+    /// Tiling that names a render on HAL200's only pair waits for the later of the two stages'.
+    #[test]
+    fn test_hal200_one_pair_ta_wait() {
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=9 {
+            log.note(queue::RenderMark { seq, kick: seq * 10, stamp: seq, pair: 0, initbm: false });
+        }
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 10;
+        for (ta, frag, retired, want) in [
+            (0, 0, 0, None), (0, 1, 0, None), (0, 3, 0, None), (1, 0, 0, Some(90)),
+            (1, 1, 0, Some(90)), (3, 1, 0, Some(90)), (3, 2, 0, Some(80)), (3, 0, 0, Some(70)),
+            (2, 2, 7, Some(80)), (2, 2, 8, None), (3, 0, 8, None), (10, 0, 0, Some(90)),
+            (40, 0, 0, Some(90)), (3, 40, 0, Some(90)),
+        ] {
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let through = queue::hal200_ta_through(&log, &c, 0, retired);
+            /* No earlier tiling on the pair named a render. */
+            let mut tiling = queue::TilingWaits::default();
+            eqs!(queue::hal200_ta_fs_wait(&c, through, &mut tiling, (90, 9), retired) => want);
+        }
+    }
+    /// The fragment kick the tiling of each of a pair's renders waits for, on Classic and on a
+    /// HAL200 queue's only pair. A step is a render's `ta_prior_render` and `frag_prior_render`,
+    /// what the pair had retired by then and the wait, both as the render's place from 1. Kicks
+    /// start past `base`.
+    fn check_tiling_waits(base: u64, steps: &[(u64, u64, u64, u64)]) {
+        use queue::RenderMark;
+        for classic in [true, false] {
+            let mut log = ok!(queue::RenderLog::new());
+            let mut tiling = queue::TilingWaits::default();
+            let mut c = ring::DecodedCmd::zeroed();
+            for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
+                c.rseq = seq;
+                c.render.ta_prior_render = ta;
+                c.render.frag_prior_render = frag;
+                /* A Classic kick is its stamp and the mark names the pipe. HAL200 has both. */
+                let stamp = if classic { 3 } else { 40 + seq };
+                let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
+                let at = |n: u64| (n != 0).then_some(base + n);
+                if classic {
+                    let got = queue::classic_ta_fs_wait(
+                        &log, &c, own, &mut tiling, base + retired, false,
+                    );
+                    eqs!(got => at(want).map(|kick| (kick as u32) << 8));
+                } else {
+                    let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
+                    let newest = (own.kick - 1, stamp - 1);
+                    let got = queue::hal200_ta_fs_wait(
+                        &c, through, &mut tiling, newest, 40 + retired,
+                    );
+                    eqs!(got => at(want));
+                }
+                log.note(own);
+            }
+        }
+    }
+    /// Tiling that names no render waits for the one its fragment stage names if an earlier
+    /// render's tiling skipped it, and for nothing past what that tiling could have waited for.
+    #[test]
+    fn test_inherited_tiling_wait() {
+        /* The Classic stamp wraps at the 2nd, 3rd and 4th render, HAL200's kick passes 32 bits. */
+        for base in [0, 0xff_fffe, 0xff_fffd, 0xff_fffc, 0xffff_fffd] {
+            let run = |steps: &[_]| check_tiling_waits(base, steps);
+            /* Render 3 needs only render 1, and render 4 samples what render 2 writes. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 2, 0, 2)]);
+            /* No tiling named a render. */
+            run(&[(0, 0, 0, 0), (0, 1, 0, 0), (0, 2, 0, 0), (0, 1, 0, 0)]);
+            /* Renders 3 and 4 came after the tiling that could have waited for them. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 1, 0, 2), (0, 1, 0, 0)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 0, 0, 0), (0, 1, 0, 2)]);
+            /* The next tiling that names a render moves that bound. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (3, 3, 0, 1), (0, 2, 0, 3)]);
+            /* The ring already waits for the render, or for a later one. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 3, 0, 0), (0, 3, 0, 2)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (1, 1, 0, 2), (0, 2, 0, 0), (0, 4, 0, 0)]);
+            /* A wait for the render before leaves the later one to wait for. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (3, 3, 0, 1), (0, 3, 0, 2),
+                (0, 3, 0, 3)]);
+            /* The render retired, or did after render 3 skipped it. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 2, 2, 0)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 1, 0), (0, 2, 1, 2), (0, 3, 2, 0)]);
+            /* What it names still runs, but all that tiling could have waited for retired. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 1, 2, 0)]);
+        }
+    }
+    /// InitBM takes the place of its render's own fragment wait, so the tiling behind it keeps
+    /// what earlier tiling skipped and no more. The pair's other queues share both.
+    #[test]
+    fn test_classic_initbm_tiling_wait() {
+        use queue::{RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        let mut wait = |log: &queue::RenderLog, tiling: &mut TilingWaits, own: RenderMark,
+                        ta: u64, frag: u64| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, tiling, 0, own.initbm)
+        };
+        let mark = |seq, kick, initbm| RenderMark { seq, kick, stamp: 3, pair: 0, initbm };
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=2 { log.note(mark(seq, seq, false)); }
+        for (ta, frag, want) in [(0, 0, None), (0, 1, Some(0x200)), (2, 2, Some(0x200))] {
+            let mut tiling = TilingWaits::default();
+            eqs!(wait(&log, &mut tiling, mark(3, 3, true), 2, 2) => None,
+                tiling => TilingWaits::default(),
+                wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100),
+                wait(&log, &mut tiling, mark(4, 4, true), ta, frag) => want);
+        }
+        /* Kicks 1 to 3 are another queue's. */
+        let mut tiling = TilingWaits::default();
+        let mut other = ok!(queue::RenderLog::new());
+        eqs!(wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100));
+        other.note(mark(1, 4, false));
+        eqs!(wait(&other, &mut tiling, mark(2, 5, false), 0, 1) => Some(0x200));
     }
 
     /// M5 same-pair ordering: selective `(class 1, 0x0a741=0)` for fragment-dependent renders,
@@ -12220,6 +12449,21 @@ mod tests {
         assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
         e.reset();
         assert_eq!(m5_submission_effort(true, &e), 0);
+    }
+
+    /// The A18 Pro runs the M5 firmware protocol from 27.2 on, but its GPU stalls at effort 0.
+    #[test]
+    fn test_demand_effort_chips() {
+        let base = ok!(chip::lookup_by_id(0x8140));
+        for ver in [[26, 6, 2], [27, 2, 0]] {
+            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+        }
+        for id in [0x6050, 0x8142] {
+            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
+        for id in [0x6040, 0x6041, 0x8132] {
+            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
     }
 
     #[test]

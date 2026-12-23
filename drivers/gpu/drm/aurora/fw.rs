@@ -367,6 +367,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) next_slot: usize,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    pub(crate) tiling: crate::queue::TilingWaits,
     pub(crate) tilemaps: crate::queue::ClassicTilemaps,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [Option<u32>; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -10366,7 +10367,7 @@ impl Firmware {
                         } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
-                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.is_m5_family());
+                    shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
         }
@@ -10472,7 +10473,7 @@ impl Firmware {
     }
 
     fn m5_desired_effort(&self) -> (u32, u64) {
-        if !self.spec.is_m5_family() {
+        if !self.spec.has_demand_effort() {
             return (power::FULL_EFFORT, 0);
         }
         let now = crate::fence::now_ns();
@@ -12531,6 +12532,7 @@ impl Firmware {
                 pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
                 ta_head: 0,
                 fs_head: 0, submitted: 0, next_slot: 0, stamp_base: 0, last_target: 0,
+                tiling: crate::queue::TilingWaits::default(),
                 tilemaps: crate::queue::ClassicTilemaps::new(), last_rgen: 0,
                 slot_target: [None; crate::vm::CLASSIC_RENDER_SLOTS],
                 slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],

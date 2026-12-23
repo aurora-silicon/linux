@@ -2117,12 +2117,13 @@ impl StampSlot {
                             on_pass(start, end);
                         } else if gpu_ts != 0 {
                             let started = inner.ring[idx].published_ns.max(prev_retired_ns);
-                            let freq = shim::timer_freq();
-                            if started != 0 && freq != 0 {
+                            if started != 0 {
                                 let dur_ns = cur_now_ns.saturating_sub(started).max(1);
-                                let delta_ticks = shim::ns_to_counter(dur_ns, freq).max(1);
-                                let end = gpu_ts;
-                                let start = gpu_ts.saturating_sub(delta_ticks);
+                                let delta_ticks =
+                                    shim::ns_to_counter(dur_ns, COMMAND_TIMESTAMP_HZ).max(1);
+                                /* `on_pass` takes firmware ticks, `gpu_ts` is the host counter. */
+                                let end = crate::qos::firmware_time(gpu_ts, shim::timer_freq());
+                                let start = end.saturating_sub(delta_ticks);
                                 if start != 0 && end > start {
                                     on_pass(start, end);
                                 }
@@ -2131,7 +2132,7 @@ impl StampSlot {
                         if is_compute {
                             let dur_us = match pass {
                                 Some((start, end)) => {
-                                    (shim::counter_to_ns(end - start, shim::timer_freq()) / 1000)
+                                    (shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) / 1000)
                                         .max(1)
                                         .min(u64::from(u32::MAX)) as u32
                                 }
