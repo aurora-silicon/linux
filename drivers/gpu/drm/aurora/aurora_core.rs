@@ -10751,11 +10751,47 @@ mod tests {
         ctl.park_failed();
         checks!(matches!(ctl.state(), St::FailedPinned { reason: "park_failed" }),
                 !ctl.allows_open());
-        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY),
-             fw::kick_gate_sleep_step(false, false) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(false, true) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(true, false) => fw::KickGateStep::Keep,
-             fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
+        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
+    }
+
+    /// The first release times out while a recovery starts: no second one may follow it.
+    #[test]
+    fn test_pool_owner_pass_stops_for_a_recovery() {
+        use core::cell::Cell;
+        let recovering = Cell::new(false);
+        let mut owners = kbuf!(25);
+        let mut releases = 0;
+        queue::for_each_pool_owner(&mut owners, || recovering.get(), |_, _| {
+            releases += 1;
+            recovering.set(true);
+            true
+        });
+        eqs!(releases => 1, owners.len() => 25);
+
+        /* Without one, every entry is visited once, also when entries go. */
+        recovering.set(false);
+        let mut owners = kbuf!(0);
+        for n in 0u8..5 { ok!(owners.push(n, GFP_KERNEL)); }
+        let mut seen = 0u32;
+        queue::for_each_pool_owner(&mut owners, || recovering.get(), |owners, i| {
+            let n = owners[i];
+            seen += 1u32 << (4 * n);
+            if n % 2 == 0 { let _ = owners.swap_remove(i); }
+            n % 2 != 0
+        });
+        eqs!(seen => 0x11111, owners.len() => 2);
+    }
+
+    #[test]
+    fn test_kick_gate_during_sleep() {
+        use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
+        for drained in [false, true] {
+            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
+                 s(false, drained, A::ServeDrain) => K::Enter,
+                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+        }
+        // The drain waits for a render that waits for its tiler memory reply.
+        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
     }
 
     #[test]
