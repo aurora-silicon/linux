@@ -1917,83 +1917,9 @@ pub(crate) fn sensor_coefficient<T: Copy>(
     row.get((sid % per_cluster).checked_sub(7)?).copied()
 }
 
-/// One word of the 27.2 power controller's operating-point decision (directory +0x485 on G14G,
-/// +0x475 on G14X): its name in the log, and its G14G controller offset, which
-/// [`Layout::controller_at`] maps to the family's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PerfWord {
-    pub(crate) name: &'static str,
-    pub(crate) offset: usize,
-}
-
-const fn perf_word(name: &'static str, offset: usize) -> PerfWord {
-    PerfWord { name, offset }
-}
-
-/// The words in which the firmware's power thread leaves its last operating-point decision.
-/// Operating points are scaled by 100 (800 is state 8).
-///
-/// Each power tick runs the power estimate, the limiters, the utilization governor, the
-/// arbiter and the operating-point switch (the GPU state, then the CS state through the PRC),
-/// and then cleans the whole controller to memory (0x9c68 bytes on G14S). The host reads the
-/// decision from memory, without MMIO. The G14G and G14S
-/// arbiters differ only in the family's layout shifts (and the G14S power sub-state check).
-pub(crate) const PERF_WORDS: [PerfWord; 18] = [
-    // The operating-point switch's mode: 0 runs `floor`, 1 alternates `floor` and `ceiling` by
-    // the fraction of `target`, 2 duty-cycles state 1 for a `target` below 100.
-    perf_word("mode", 0x0c),
-    perf_word("floor", 0x2c),
-    perf_word("ceiling", 0x30),
-    // The GPU (VCM) operating point the firmware last set.
-    perf_word("state", 0x38),
-    // The arbiter's utilization side (reason, value), its cap side (the lowest cap) and the
-    // result: `target` = min(utilization side, cap side, Globals +0x98 (G14G)).
-    perf_word("util_reason", 0x3c),
-    perf_word("util_value", 0x40),
-    perf_word("cap_reason", 0x44),
-    perf_word("cap_value", 0x48),
-    perf_word("reason", 0x4c),
-    perf_word("target", 0x50),
-    // The CS (PRC) operating point (G14X only).
-    perf_word("cs_state", 0x78),
-    // The GPU power of the last period in mW, from the GCPMS energy counters or the state
-    // residency model.
-    perf_word("power_mw", 0x218),
-    // Limiter outputs: the power controller, the average-power (PPM) controller, the PTD
-    // limit (G14X +0x30b8).
-    perf_word("power_cap", 0xa48),
-    perf_word("ppm_cap", 0xb00),
-    perf_word("ptd_cap", 0x2cb0),
-    // The utilization governor: its PI output (f32 percent of its range) and the operating
-    // point it asks for.
-    perf_word("governor_pi", 0xbc8),
-    perf_word("governor", 0xbd0),
-    // The GPU-busy percentage of the last period (G14X +0x9ae0).
-    perf_word("busy_pct", 0x6ac0),
-];
-
-/// The index of `name` in [`PERF_WORDS`].
-pub(crate) const fn perf_index(name: &str) -> usize {
-    let mut index = 0;
-    while index < PERF_WORDS.len() {
-        let (a, b) = (PERF_WORDS[index].name.as_bytes(), name.as_bytes());
-        if a.len() == b.len() {
-            let mut i = 0;
-            while i < a.len() && a[i] == b[i] {
-                i += 1;
-            }
-            if i == a.len() {
-                return index;
-            }
-        }
-        index += 1;
-    }
-    panic!("no such operating-point word");
-}
-
 /// The Globals performance ceilings (G14G offsets), in hundredths of a performance state: the
-/// arbiter caps its choice at each (`perf_reason` 7, 6 and 0). The root sets all three to the
-/// top state; the host lowers them together for the low-power GPU cap ([`clpc_ceiling`]).
+/// arbiter caps its choice at each. The root sets all three to the top state; the host lowers
+/// them together for the low-power GPU cap ([`clpc_ceiling`]).
 pub(crate) const GLOBALS_PERF_CEILINGS: [usize; 3] = [0x88, 0x8c, 0x98];
 
 /// The performance-state ceiling for the CLPC low-power GPU cap's reduction `level` of
@@ -2012,39 +1938,8 @@ pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
     if top - drop < 1 { 1 } else { top - drop }
 }
 
-/// What limited the arbiter's choice (`reason`, `util_reason`, `cap_reason`): the codes the
-/// arbiter stores with each candidate, named by the word they come from in G14G offsets. 0 is
-/// the governor on the utilization side and the Globals +0x98 cap in `reason`.
-pub(crate) const fn perf_reason(code: u32) -> &'static str {
-    match code {
-        0 => "governor/globals+0x98",
-        1 => "power",
-        2 => "power+0x2a64",
-        3 => "host+0x2308",
-        4 => "top",
-        6 => "globals+0x8c",
-        7 => "globals+0x88",
-        8 => "ppm",
-        9 => "util-floor",
-        11 => "governor-boost",
-        12 => "ptd",
-        13 => "power-substate",
-        14 => "util-cap",
-        _ => "?",
-    }
-}
-
-/// The 27.2 power record (InitData +0xb8, 0x6a0 bytes, the same on G14G and G14S), and the
-/// words the firmware keeps there for the host:
-/// - +0x5c4: a sequence count the power tick sets odd while it updates the controller and
-///   makes even when done;
-/// - +0x558: the share of the governor's request the limiters took away, percent of the top
-///   state;
-/// - +0x5e4: the average-power controller's filtered GPU power, mW.
+/// Size of the 27.2 power record (InitData +0xb8), the same on G14G and G14S.
 pub(crate) const POWER_RECORD_BYTES: usize = 0x6a0;
-pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
-pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
-pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 
 #[cfg_attr(not(test), kunit_tests(aurora_v27_2_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
@@ -3661,50 +3556,6 @@ mod tests {
         assert!(!encode_registers(&mut untouched, 1, &many, &[0; REGISTER_LIST_ENTRIES + 1]));
         assert!(!encode_registers(&mut untouched, 1, &[0x1739], &[]));
         assert!(untouched.iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn perf_words_map_onto_the_firmware_offsets() {
-        for layout in [&LAYOUT_G14G, &LAYOUT_G14X] {
-            for word in PERF_WORDS {
-                let at = layout.controller_at(word.offset);
-                assert!(at.is_some_and(|at| at % 4 == 0 && at + 4 <= layout.controller_bytes));
-            }
-            assert_eq!(PERF_WORDS.iter().filter(|w| w.name == "state").count(), 1);
-        }
-        // G14G: the controller is the identity; G14X: the G14S firmware's own offsets (the
-        // governor's busy percentage at ctrl+0x9000+0xae0, the PTD cap at +0x30b8); the
-        // decision block before +0x2280 does not move.
-        let at = |name: &str| LAYOUT_G14X.controller_at(PERF_WORDS[perf_index(name)].offset);
-        assert_eq!(at("busy_pct"), Some(0x9ae0));
-        assert_eq!(at("ptd_cap"), Some(0x30b8));
-        for (name, offset) in [("mode", 0x0c), ("state", 0x38), ("target", 0x50),
-                               ("cs_state", 0x78), ("power_mw", 0x218), ("power_cap", 0xa48),
-                               ("ppm_cap", 0xb00), ("governor_pi", 0xbc8), ("governor", 0xbd0)] {
-            assert_eq!(at(name), Some(offset));
-            assert_eq!(LAYOUT_G14G.controller_at(offset), Some(offset));
-        }
-        assert_eq!(LAYOUT_G14G.controller_at(0x6ac0), Some(0x6ac0));
-        assert_eq!(perf_index("mode"), 0);
-        assert_eq!(perf_index("busy_pct"), PERF_WORDS.len() - 1);
-    }
-
-    #[test]
-    fn perf_reasons_name_the_arbiter_codes() {
-        for code in [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14] {
-            assert_ne!(perf_reason(code), "?");
-        }
-        for code in [5, 10, 15, u32::MAX] {
-            assert_eq!(perf_reason(code), "?");
-        }
-    }
-
-    #[test]
-    fn power_record_words_are_inside_the_record() {
-        for at in [POWER_SEQUENCE, POWER_LIMIT_LOSS, POWER_AVERAGE_MW] {
-            assert_eq!(at % 4, 0);
-            assert!(at + 4 <= POWER_RECORD_BYTES);
-        }
     }
 
     #[test]
