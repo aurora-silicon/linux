@@ -68,7 +68,7 @@ struct centauri {
 /*
  * The N1's PCIe root port on each SoC (centauri_port.c): the addresses of port 0,
  * its PHY and its PERST# pad, and the link tuning. The N1 is on port 0, with the
- * same pad on both boards of each SoC, on every board known so far.
+ * same pad on all boards of a SoC, on every board known so far.
  *
  * keep_port_tables: on platforms where port+0x3000/0x3800 hold the
  * PCIe RID2SID and MSIMAP tables programmed by pcie-apple, save and
@@ -108,7 +108,7 @@ static inline const struct centauri_soc *centauri_soc(void)
  *
  * old_requests: the board still sends two older values. TLV 385 for the link addresses is from
  * the macOS 26 firmware it was brought up with; the macOS 27 firmware takes them in TLV 386.
- * Join mode 0 is what the driver sent on every board before it got mode 5 on the other three.
+ * Join mode 0 is what the driver sent on every board before it got mode 5 on the others.
  * This is no hardware difference: the J813 and J815 load the same image. It stays until a J813
  * has joined with mode 5.
  */
@@ -126,6 +126,7 @@ static inline const struct centauri_board *centauri_board(void)
 		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142 },
 		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152 },
 		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152 },
+		{ "apple,j833ct", "apple/centauri/j833ct-ftab.bin", 0x00268152 },
 	};
 	int i;
 

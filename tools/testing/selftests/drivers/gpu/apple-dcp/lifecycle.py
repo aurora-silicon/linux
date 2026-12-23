@@ -394,7 +394,7 @@ struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; e
  void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
- struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
+ struct typec_mux_state state; bool state_valid, safe_due, display_route_active, cur_partner_is_pd;
  /* A wake's first port state, applied without the debounce until a retry clears it */
  bool sleep_plug, wake_apply;
  bool dp_irq_hpd, dp_sink_reported,dp_sid_valid;
