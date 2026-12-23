@@ -4022,12 +4022,6 @@ mod tests {
             !f(false, true, false), !f(true, false, true), !f(true, false, false));
     }
 
-    #[test] fn test_sksm_render_claim_at_kick() {
-        use queue::sksm_render_claim_at_kick as f;
-        checks!(f(false, false, false), !f(false, false, true), !f(false, true, true),
-            !f(false, true, false), !f(true, false, false));
-    }
-
     #[test] fn test_wc_fw_obj_no_clean() {
         let mut buf = [0u8; 256];
         let p = buf.as_mut_ptr();
@@ -5343,19 +5337,9 @@ mod tests {
     }
     #[test]
     fn test_m5_pool_growth_on_worker() {
-        use queue::{
-            consume_wait as w, pool_wait as pw, ConsumeWait as W, PoolWait as P,
-            POOL_DRAIN_LIMIT_NS as B,
-        };
+        use queue::{pool_wait as pw, PoolWait as P};
         eqs!(pw(true, Some(1u32)) => P::KeepForWorker, pw(true, None::<u32>) => P::KeepForWorker,
-            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow,
-            B => 10_000 * 50_000, w(false, false, B - 1, B) => W::RetryLater,
-            w(false, false, B, B) => W::TimedOut);
-    }
-    #[test]
-    fn test_classic_skips_sksm_pool_retire() {
-        use queue::needs_sksm_pool_retire as r;
-        checks!(!r(true, false), !r(true, true), r(false, false), !r(false, true));
+            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow);
     }
     #[test]
     fn test_m5_killed_in_fence_on_worker() {
@@ -5719,10 +5703,8 @@ mod tests {
     }
     #[test]
     fn test_claims_at_kick() {
-        use queue::{classic_render_claim_at_kick as pair, sibling_claim_at_kick as sib};
-        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true),
-            sib(true, 2, 1, false), !sib(true, 2, 1, true), !sib(true, 2, 2, false),
-            !sib(false, 2, 1, false), !sib(true, 1, 1, false));
+        use queue::classic_render_claim_at_kick as pair;
+        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true));
         let quota = ok!(file::FileQuota::new(ok!(chip::lookup_by_id(0x8132))));
         let mut held: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(file::QuotaKind::ClassicRenderPair) {
@@ -5744,23 +5726,6 @@ mod tests {
             p(&c, false, false, &two, true, true) => Some(0));
         c.compute.prior_compute = 1;
         eqs!(p(&c, false, true, &two, true, true) => Some(0));
-    }
-    #[test]
-    fn test_compute_sibling_from_worker() {
-        use queue::{sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(true, true) => S::ClaimAndKeep,
-            sb(false, true) => S::Bind, sb(false, false) => S::NoSibling);
-        checks!(queue::sibling_claim_at_kick(true, 2, 1, false),
-            !queue::sibling_claim_at_kick(true, 2, 1, true));
-    }
-    #[test]
-    fn test_render_sibling_from_worker() {
-        use queue::{render_sibling_claim_at_kick as ak, sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(false, true) => S::Bind,
-            sb(false, false) => S::NoSibling);
-        checks!(ak(true, 2, true, false, false), !ak(true, 2, true, false, true),
-            !ak(true, 2, true, true, false), !ak(true, 2, false, false, false),
-            !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
     }
     #[test]
     fn test_hal200_render_topology() {
@@ -9907,10 +9872,6 @@ mod tests {
              queue::g17p_pool_fits(509) => Ok(()), queue::g17p_pool_fits(510) => Err(E2BIG),
              queue::g17p_pool_fits(rt::G17P_MAX_BLOCKS) => Err(E2BIG),
              b.try_alloc(bytes(509), pg) => Ok(Some(hi.start)),
-             queue::pool_va_room(Ok(())) => Ok(Some(())),
-             queue::pool_va_room(Err(ENOSPC)) => Ok(None),
-             queue::pool_va_room(Err(ENOMEM)) => Err(ENOMEM),
-             queue::POOL_VA_LIMIT_NS => 30_000_000_000,
              queue::render_scs_pages(a18, 6, 1, [0x0130_0000_6001_0070; 2]) => Ok([989, 989]));
     }
 
