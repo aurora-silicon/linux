@@ -5160,6 +5160,8 @@ pub(crate) struct AgxStatsSnapshot {
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
     pub(crate) busy_ns: u64,
+    pub(crate) power_mw: Option<u32>,
+    pub(crate) temperature_raw: Option<u32>,
     pub(crate) util_supported: bool,
     pub(crate) util_samples: u64,
     pub(crate) util_host_ns: u64,
@@ -5204,8 +5206,16 @@ impl AgxStatsSnapshot {
         } else {
             writeln!(w, "busy_ns unsupported")?;
         }
-        writeln!(w, "power_mw unsupported")?;
-        writeln!(w, "temperature_raw unsupported")?;
+        if let Some(mw) = self.power_mw {
+            writeln!(w, "power_mw {}", mw)?;
+        } else {
+            writeln!(w, "power_mw unsupported")?;
+        }
+        if let Some(raw) = self.temperature_raw {
+            writeln!(w, "temperature_raw {}", raw)?;
+        } else {
+            writeln!(w, "temperature_raw unsupported")?;
+        }
         writeln!(
             w,
             "utilisation_source {}",
@@ -5392,6 +5402,8 @@ impl AgxStats {
                 achieved_frequency_hz: 0,
                 busy_status: STATS_UNSUPPORTED,
                 busy_ns: 0,
+                power_mw: None,
+                temperature_raw: None,
                 util_supported: false,
                 util_samples: 0,
                 util_host_ns: 0,
@@ -5439,6 +5451,8 @@ impl AgxStats {
                 STATS_UNSUPPORTED
             },
             busy_ns: self.busy_ns,
+            power_mw: None,
+            temperature_raw: None,
             util_supported: true,
             util_samples,
             util_host_ns: self.util_host_ns,
@@ -5520,6 +5534,8 @@ pub(crate) struct Firmware {
     pstate: FwPstate,
     #[pin]
     agx_stats: SpinLockIrq<KBox<AgxStats>>,
+    v26_temp_epoch_gen: AtomicU32,
+    v26_temp_need_bump: AtomicBool,
     priv_cpu_ptr: AtomicU64,
     priv_gpu_va: AtomicU64,
     classic_sched_ctx_va: AtomicU64,
@@ -6250,6 +6266,8 @@ impl Firmware {
                 opp_mhz_len: AtomicU32::new(0),
                 pstate: FwPstate::new(),
                 agx_stats <- new_spinlock_irq!(agx_stats_init),
+                v26_temp_epoch_gen: AtomicU32::new(0),
+                v26_temp_need_bump: AtomicBool::new(false),
                 priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0), classic_sched_ctx_va: AtomicU64::new(0),
                 sksm_zero_cpu: AtomicU64::new(0), sksm_csched_va: AtomicU64::new(0), sksm_qos,
@@ -6662,6 +6680,7 @@ impl Firmware {
             let priv_buf = data.priv_cluster.as_mut_slice();
             put_u32(priv_buf, v26::STATUS_A_OFF + 0x04, 1);
             put_u32(priv_buf, v26::STATUS_B_OFF + 0x04, 1);
+            put_u32(priv_buf, v26::CONFIG_TEMP_GEN_OFF, 1);
             put_u64(priv_buf, v26::STATUS_B_OFF + v26::STATUS_B_FWCTL_STATE_OFF, data.fwctl.gpu_va);
             put_u64(
                 priv_buf, v26::STATUS_B_OFF + v26::STATUS_B_FWCTL_RING_OFF,
@@ -7462,6 +7481,8 @@ impl Firmware {
         self.pstate.view.store(v, Ordering::Release);
         st.invalidate();
         self.last_report_drain_ns.store(0, Ordering::Relaxed);
+        self.v26_temp_epoch_gen.store(0, Ordering::Release);
+        self.v26_temp_need_bump.store(true, Ordering::Release);
     }
 
     fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
@@ -7562,6 +7583,9 @@ impl Firmware {
             owned.data.sec_event_state, &self.sec_trace_state_ptr, &self.sec_stats_state_ptr,
         );
         self.reset_statistics();
+        if self.spec.is_sksm_v26b123() {
+            self.v26_temp_need_bump.store(false, Ordering::Release);
+        }
         *self.init_store.lock() = Some(owned);
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
@@ -8227,6 +8251,8 @@ impl Firmware {
         let powered = live != 0;
         let prev = self.pstate.powered.swap(powered, Ordering::AcqRel);
         if prev == powered { return live; }
+        self.v26_temp_epoch_gen.store(0, Ordering::Release);
+        self.v26_temp_need_bump.store(true, Ordering::Release);
         {
             let mut st = self.agx_stats.lock();
             let v = st.pstate_epoch.end_epoch(!powered);
@@ -8315,6 +8341,110 @@ impl Firmware {
         }
     }
 
+    fn sample_sksm_telemetry(
+        &self, mhz: &[u32], live: u32,
+    ) -> (Option<u64>, Option<u32>, Option<u32>) {
+        if self.spec.is_sksm_v26b123() {
+            if live == 0 {
+                return (Some(0), Some(0), None);
+            }
+            let store = self.init_store.lock();
+            let Some(owned) = store.as_deref() else { return (None, None, None); };
+            let Some(v26) = owned._v26.as_deref() else { return (None, None, None); };
+            if v26.power_state.cpu.is_null()
+                || v26.power_state.size < v26::V26B123_POWER_STATE_SIZE
+                || v26.power_cfg.cpu.is_null()
+                || v26.power_cfg.size < v26::V26B123_POWER_CONFIG_SIZE
+                || owned.data.priv_cluster.cpu.is_null()
+                || owned.data.priv_cluster.size < v26::CONFIG_TEMP_GEN_OFF + 4
+            {
+                return (None, None, None);
+            }
+            let mut sampled = None;
+            for _ in 0..8 {
+                // SAFETY: bounds checked above against live WC-mapped firmware objects.
+                unsafe {
+                    let seq_ptr =
+                        v26.power_state.cpu.add(v26::V26B123_POWER_STATE_SEQ_OFF).cast::<u32>();
+                    let s1 = u32::from_le(core::ptr::read_volatile(seq_ptr));
+                    if s1 == 0 {
+                        break;
+                    }
+                    if (s1 & 1) != 0 {
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    shim::dsb_ld();
+                    let target = u32::from_le(core::ptr::read_volatile(
+                        v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TARGET_OFF).cast::<u32>(),
+                    ));
+                    let pwr_mw = u32::from_le(core::ptr::read_volatile(
+                        v26.power_state
+                            .cpu
+                            .add(v26::V26B123_POWER_STATE_FILTERED_POWER_OFF)
+                            .cast::<u32>(),
+                    ));
+                    shim::dsb_ld();
+                    let s2 = u32::from_le(core::ptr::read_volatile(seq_ptr));
+                    if s1 == s2 {
+                        sampled = Some((target, pwr_mw));
+                        break;
+                    }
+                }
+            }
+            let requested_hz =
+                sampled.and_then(|(target, _)| v26::v26b123_target_freq_hz(target, mhz));
+            let power_mw = sampled.and_then(|(_, raw_mw)| v26::v26b123_power_mw(raw_mw));
+            // SAFETY: bounds checked above against live WC-mapped `priv_cluster` and `power_cfg`.
+            let temp_raw = unsafe {
+                let gen_ptr =
+                    owned.data.priv_cluster.cpu.add(v26::CONFIG_TEMP_GEN_OFF).cast::<u32>();
+                let req_gen = u32::from_le(core::ptr::read_volatile(gen_ptr));
+                let fw_gen = u32::from_le(core::ptr::read_volatile(
+                    v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TEMP_GEN_OFF).cast::<u32>(),
+                ));
+                if self.v26_temp_need_bump.swap(false, Ordering::AcqRel) {
+                    if req_gen == 0 || req_gen == fw_gen {
+                        let next = v26::v26b123_next_temp_gen(fw_gen);
+                        core::ptr::write_volatile(gen_ptr, next.to_le());
+                        shim::dsb_sy();
+                    }
+                    None
+                } else {
+                    shim::dsb_ld();
+                    let temp_c = i32::from_le(core::ptr::read_volatile(
+                        v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TEMP_MAX_OFF).cast::<i32>(),
+                    ));
+                    let epoch_gen = self.v26_temp_epoch_gen.load(Ordering::Acquire);
+                    let (raw, next_req, next_epoch) =
+                        v26::v26b123_temp_step(temp_c, req_gen, fw_gen, epoch_gen);
+                    self.v26_temp_epoch_gen.store(next_epoch, Ordering::Release);
+                    if let Some(next) = next_req {
+                        core::ptr::write_volatile(gen_ptr, next.to_le());
+                        shim::dsb_sy();
+                    }
+                    raw
+                }
+            };
+            return (requested_hz, power_mw, temp_raw);
+        }
+        if self.spec.has_m5_policy_gpu_power() {
+            let store = self.init_store.lock();
+            let Some(owned) = store.as_deref() else { return (None, None, None); };
+            let off = M5_BUNDLE_POLICY_OFF + M5_POLICY_GPU_POWER;
+            if !owned.data.bundle.cpu.is_null() && owned.data.bundle.size >= off + 4 {
+                // SAFETY: `bundle` is a live coherent mapping with `off + 4 <= size`.
+                let mw = unsafe {
+                    u32::from_le(core::ptr::read_volatile(
+                        owned.data.bundle.cpu.add(off).cast::<u32>(),
+                    ))
+                };
+                return (None, Some(mw), None);
+            }
+        }
+        (None, None, None)
+    }
+
     pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
         let (mhz, len) = self.copy_state_mhz();
         let now_ns = crate::fence::now_ns();
@@ -8339,7 +8469,18 @@ impl Firmware {
                         power.ready.then_some(power.effective)
                     })
                     .flatten();
-                return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+                let mut snap =
+                    self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+                if !self.spec.is_classic() {
+                    let (req_hz, power_mw, temp_raw) =
+                        self.sample_sksm_telemetry(&mhz[..len], live);
+                    if req_hz.is_some() {
+                        snap.requested_frequency_hz = req_hz;
+                    }
+                    snap.power_mw = power_mw;
+                    snap.temperature_raw = temp_raw;
+                }
+                return snap;
             }
         }
         let pstate_view = self.pstate.view.load(Ordering::Acquire);
@@ -14302,6 +14443,8 @@ impl Firmware {
         const DRAIN_BUDGET_MS: u32 = 3_000;
         const DRAIN_TICK_MS: u32 = 5;
         self.sleep_paused.store(true, Ordering::Release);
+        self.v26_temp_epoch_gen.store(0, Ordering::Release);
+        self.v26_temp_need_bump.store(true, Ordering::Release);
         {
             let mut st = self.agx_stats.lock();
             let v = st.pstate_epoch.end_epoch(false);

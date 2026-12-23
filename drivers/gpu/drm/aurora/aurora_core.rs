@@ -7654,6 +7654,72 @@ mod tests {
         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
         checks!(!unsup.util_supported);
+
+        /* Verify populated power_mw and temperature_raw formatting. */
+        let mut with_pt = snap;
+        with_pt.requested_frequency_hz = Some(1_578_000_000);
+        with_pt.power_mw = Some(14_250);
+        with_pt.temperature_raw = Some(48);
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(with_pt.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("requested_frequency_hz 1578000000\n"));
+        checks!(text.contains("power_mw 14250\n"));
+        checks!(text.contains("temperature_raw 48\n"));
+    }
+    #[test]
+    fn test_v26b123_telemetry_decoders() {
+        use t6040_v26b123::{
+            v26b123_next_temp_gen, v26b123_power_mw, v26b123_target_freq_hz, v26b123_temp_step,
+            V26B123_MAX_SANE_POWER_MW, V26B123_TEMP_INVALID_SENTINEL,
+        };
+
+        /* Filtered GPU power in mW from power_state + 0x05e0. */
+        eqs!(
+            v26b123_power_mw(0) => Some(0),
+            v26b123_power_mw(14_250) => Some(14_250),
+            v26b123_power_mw(70_000) => Some(70_000),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW) => Some(V26B123_MAX_SANE_POWER_MW),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW + 1) => None,
+            v26b123_power_mw(u32::MAX) => None,
+        );
+
+        /* Arbitrated target operating point (hundredths of a pstate) -> Hz. */
+        let mhz = [0, 338, 618, 796, 924, 1056, 1188, 1296, 1398, 1488, 1578];
+        eqs!(
+            v26b123_target_freq_hz(0, &mhz) => Some(0),
+            v26b123_target_freq_hz(50, &mhz) => Some(169_000_000),
+            v26b123_target_freq_hz(100, &mhz) => Some(338_000_000),
+            v26b123_target_freq_hz(150, &mhz) => Some(478_000_000),
+            v26b123_target_freq_hz(525, &mhz) => Some(1_089_000_000),
+            v26b123_target_freq_hz(1000, &mhz) => Some(1_578_000_000),
+            v26b123_target_freq_hz(1001, &mhz) => None,
+            v26b123_target_freq_hz(u32::MAX, &mhz) => None,
+            v26b123_target_freq_hz(100, &[0]) => None,
+            v26b123_target_freq_hz(100, &[0, 0]) => None,
+        );
+
+        /* Temperature generation handshake and epoch freshness. */
+        eqs!(
+            v26b123_next_temp_gen(0) => 1,
+            v26b123_next_temp_gen(1) => 2,
+            v26b123_next_temp_gen(u32::MAX) => 1,
+            v26b123_temp_step(45, 0, 0, 0) => (None, Some(1), 0),
+            v26b123_temp_step(45, 1, 0, 0) => (None, None, 0),
+            v26b123_temp_step(45, 1, 1, 0) => (Some(45), Some(2), 1),
+            /* Back-to-back read before firmware echoes gen 2 keeps same-epoch value. */
+            v26b123_temp_step(45, 2, 1, 1) => (Some(45), None, 1),
+            /* New power epoch with cleared epoch_gen rejects stale prior-epoch gen 1. */
+            v26b123_temp_step(45, 2, 1, 0) => (None, None, 0),
+            /* Invalid sentinel and out-of-range values fail closed but still advance gen. */
+            v26b123_temp_step(V26B123_TEMP_INVALID_SENTINEL, 2, 2, 1) => (None, Some(3), 0),
+            v26b123_temp_step(0, 3, 3, 0) => (None, Some(4), 0),
+            v26b123_temp_step(-5, 4, 4, 0) => (None, Some(5), 0),
+            v26b123_temp_step(201, 5, 5, 0) => (None, Some(6), 0),
+            /* Wraparound across u32::MAX skips 0. */
+            v26b123_temp_step(52, u32::MAX, u32::MAX, 0) => (Some(52), Some(1), u32::MAX),
+            v26b123_temp_step(52, 1, u32::MAX, u32::MAX) => (Some(52), None, u32::MAX),
+        );
     }
     #[test]
     fn test_m5_compute_record_ticks() {
