@@ -5162,6 +5162,16 @@ impl SksmRenderGraph {
         });
     }
     fn heap_words(&self) -> tvb::HeapWords { tvb::HeapWords::read(&self.pb_graph, self.pb_layout) }
+    /// Warns that a drained heap of `blocks` blocks lists only `listed` of them. `inventory` holds
+    /// its total, committed, read and reset words before it grows.
+    fn warn_missing_blocks(&self, listed: usize, blocks: usize, inventory: [u32; 4]) {
+        if !self.fw.allow_fw_event_log() { return; }
+        let Some(dev) = self.fw.dev() else { return; };
+        dev_warn!(dev,
+            "tiler heap {} of asid {} lists only {} of its {} blocks: {:?}\n",
+            self.slot_id, self.mapped_asid, listed, blocks, inventory,
+        );
+    }
     fn publish_tvb(&self, vm: &Arc<Vm>) {
         self.fw.register_tvb(
             self.pb_slot,
@@ -5300,6 +5310,7 @@ impl SksmRenderGraph {
     }
     fn install_tvb_growth(&self, blocks: usize, added: &[u64], idle: bool) -> Result {
         let size = self.pb_graph.size;
+        let before = self.heap_words();
         self.pb_graph.sync_for_cpu(cmd::G17P_PB_CONTROL, 64);
         self.pb_graph.sync_for_cpu(cmd::G17P_PB_BLOCK_TABLE, cmd::G17P_PB_BLOCK_SLOTS * 8);
         // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
@@ -5320,6 +5331,11 @@ impl SksmRenderGraph {
         shim::dsb_sy();
         if let Some(pages) = grown.pages {
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+            let listed = pages as usize / cmd::G17P_PB_BLOCK_PAGES - added.len();
+            if listed < blocks {
+                let inventory = [before.total, before.committed, before.read, before.reset];
+                self.warn_missing_blocks(listed, blocks, inventory);
+            }
         }
         Ok(())
     }
