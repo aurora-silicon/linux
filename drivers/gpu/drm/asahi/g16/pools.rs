@@ -198,7 +198,6 @@ pub(crate) struct AllocatorRefs {
     pub(crate) uma_gpu: u64,
     pub(crate) pb_mgr: u64,
     pub(crate) mgr_misc: u64,
-    pub(crate) init_blocks: u32,
     pub(crate) parameter_id: u32,
     #[allow(dead_code)]
     pub(crate) submitted_fw: u64,
@@ -310,6 +309,7 @@ fn write_records<const N: usize>(
 }
 impl Allocator {
     /// Render allocator at per-VM VA index `k` and matching device-wide hardware slot `k`.
+    #[cfg(test)]
     pub(crate) fn new(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -487,7 +487,6 @@ impl Allocator {
             uma_gpu: gva(&self.auxiliary)?,
             pb_mgr: 0,
             mgr_misc: 0,
-            init_blocks: buffer::MAX_BLOCKS,
             parameter_id: self.id,
             submitted_fw: self.submitted.va,
             counter_completed_fw: self.descriptor.va + 0x54,
@@ -822,12 +821,13 @@ pub(crate) fn alloc_pb_heap_chunk(
 }
 
 impl PoolSet {
+    #[cfg(test)]
     pub(crate) fn new(o: &mut Objects, fw_factory: &Factory) -> Result<Self> {
         Self::new_with_slots(o, fw_factory, [0, 1])
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,
