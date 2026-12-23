@@ -3114,10 +3114,16 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
         rw.finish_hal200(a.fs_desc_low_va);
     }
 
+    // When the tiler heap runs out, the pass is rendered in segments, and every later segment
+    // loads depth and stencil from memory. What the pass itself doesn't load from there, the
+    // first segment has to write in every tile, also where there is no geometry yet.
+    let first_fills_zs = (p.depth_base != 0 && p.zls_ctrl & (1 << 15) == 0)
+        || (p.stencil_base != 0 && p.zls_ctrl & (1 << 14) == 0);
     {
         let mut rw = RegWriter::new(fs, 0x7c0);
         regs!(rw;
-            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va, 0x10039 => d.tile_config,
+            0x15379 => p.partial_eot.rsrc_spec, 0x15381 => d.peot_va,
+            0x10039 => d.tile_config | (u64::from(first_fills_zs) << 16),
             0x15359 => 0x20, 0x15331 => p.depth_base, 0x153c9 => p.depth_comp_base,
             0x15341 => p.stencil_base, 0x153d9 => p.stencil_comp_base,
             0x15421 => u64::from(p.depth_stride_bytes),
