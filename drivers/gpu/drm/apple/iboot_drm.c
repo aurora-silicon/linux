@@ -16,6 +16,7 @@
 #include <kunit/static_stub.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/iosys-map.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
@@ -399,6 +400,8 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 
 #define IBOOT_HDMI_REPROBE_DELAY	(2 * HZ)
 #define IBOOT_HDMI_REPROBE_MAX		5
+/* DisplayPort: HPD low for up to 2 ms is IRQ_HPD */
+#define IBOOT_IRQ_HPD_MAX_US		2000
 
 static int iboot_hpd_gpio_value(struct gpio_desc *hpd_gpio)
 {
@@ -557,6 +560,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	if (hpd < 0) {
 		status = connector_status_unknown;
 		goto out;
+	}
+	/*
+	 * HDMI: the sink was gone and is back before anyone looked. It expects
+	 * the link anew: release it now, and take the plug at the next look.
+	 */
+	if ((disp->hdmi || disp->on_hdmi) &&
+	    xchg(&disp->hpd_bounced, false) && hpd && disp->hpd) {
+		hpd = 0;
+		dcp_iboot_hpd_event(ib);
 	}
 	if (!hpd) {
 		ib->hpd_bounce_count = 0;
@@ -1429,8 +1441,8 @@ static void iboot_hpd_work(struct work_struct *work)
 		return;
 	drm_helper_hpd_irq_event(&ib->drm);
 	/*
-	 * USB-C changes come from the ports' display switches. The HDMI port's
-	 * HPD line has no interrupt: poll it while this DCP can take the port.
+	 * USB-C changes come from the ports' display switches. Look at the HDMI
+	 * port while this DCP can take it: that also depends on the other DCPs.
 	 */
 	if (READ_ONCE(ib->ready) && ib->disp.hdmi_port)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
@@ -1447,6 +1459,52 @@ void dcp_iboot_hpd_event(struct dcp_iboot *ib)
 	if (READ_ONCE(ib->ready))
 		mod_delayed_work(system_freezable_wq, &ib->hpd_work,
 				 msecs_to_jiffies(100));
+}
+
+/*
+ * Both edges of the HDMI port's HPD line. A sink that wants the link anew, as
+ * a TV waking up does, pulls HPD low for a moment and gives up on the source
+ * if nothing happens; polling misses that. Up to 2 ms is a DisplayPort service
+ * request of the converter instead, not an unplug.
+ */
+static void iboot_hdmi_hpd_edge(struct dcp_iboot *ib, bool high, ktime_t now)
+{
+	if (!high)
+		ib->hpd_fell = now;
+	else if (ktime_us_delta(now, ib->hpd_fell) <= IBOOT_IRQ_HPD_MAX_US)
+		return;
+	/* On a shared port, the sink of this DCP may be a USB-C display. */
+	else if (ib->disp.hdmi || READ_ONCE(ib->disp.on_hdmi))
+		WRITE_ONCE(ib->disp.hpd_bounced, true);
+	dcp_iboot_hpd_event(ib);
+}
+
+static irqreturn_t iboot_hpd_irq(int irq, void *data)
+{
+	struct dcp_iboot *ib = data;
+
+	iboot_hdmi_hpd_edge(ib, gpiod_get_value(ib->hpd_line), ktime_get());
+	return IRQ_HANDLED;
+}
+
+/* Without the interrupt, the line is still polled. */
+static void iboot_request_hpd_irq(struct dcp_iboot *ib)
+{
+	struct device *dev = ib->dcp->dev;
+	int irq, ret;
+
+	ib->hpd_line = t8152_hdmi_hpd_line(&ib->disp);
+	if (!ib->hpd_line || gpiod_cansleep(ib->hpd_line))
+		return;
+	irq = gpiod_to_irq(ib->hpd_line);
+	if (irq < 0)
+		return;
+	/* Every DCP that may take a shared port watches its line. */
+	ret = devm_request_irq(dev, irq, iboot_hpd_irq,
+			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+			       IRQF_SHARED, "hdmi-hpd", ib);
+	if (ret)
+		dev_warn(dev, "HDMI: no HPD interrupt: %d\n", ret);
 }
 
 void dcp_iboot_kms_stop(struct dcp_iboot *ib)
@@ -1488,6 +1546,7 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	ret = devm_add_action_or_reset(ib->dcp->dev, iboot_swap_stop, ib);
 	if (ret)
 		return ret;
+	iboot_request_hpd_irq(ib);
 
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		max_w = max(max_w, le32_to_cpu(ib->tmodes[i].width));
@@ -2458,6 +2517,80 @@ static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 0U);
 }
 
+/* Gone and back between two looks: the link is released, then connected anew. */
+static void iboot_test_hdmi_bounce(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-hdmi-bounce", &st);
+	struct dcp_iboot *ib = tctx->ib;
+
+	st->hpd_gpio_val = 1;
+	ib->disp.hpd = 1;
+	ib->disp.hpd_bounced = true;
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->nr_tmodes = 1;
+	ib->nr_cmodes = 1;
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 0U);
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	/* Nothing else looks again: the line is high and stays high. */
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_hpd_highs, 1U);
+
+	/* The rise of an ordinary plug is no bounce. */
+	ib->disp.hpd = 0;
+	ib->disp.hpd_bounced = true;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	cancel_delayed_work_sync(&ib->hpd_work);
+}
+
+static void iboot_test_hdmi_hpd_edge(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-hdmi-edge", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	ktime_t t = ms_to_ktime(1000);
+
+	/* A service request of the converter */
+	iboot_hdmi_hpd_edge(ib, false, t);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_us(t, 1000));
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_FALSE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* The sink asks for the link anew */
+	iboot_hdmi_hpd_edge(ib, false, t);
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_TRUE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* The same on a shared port, while this DCP drives a USB-C display */
+	ib->disp.hpd_bounced = false;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	iboot_hdmi_hpd_edge(ib, false, t);
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* ... and once it has the port */
+	ib->disp.on_hdmi = true;
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_TRUE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+}
+
 static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
 {
 	struct iboot_hdmi_test_state *st;
@@ -2834,6 +2967,8 @@ static struct kunit_case iboot_drm_test_cases[] = {
 #endif
 	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
+	KUNIT_CASE(iboot_test_hdmi_bounce),
+	KUNIT_CASE(iboot_test_hdmi_hpd_edge),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
 	KUNIT_CASE(iboot_test_hdmi_recovery_without_hpd_gpio),

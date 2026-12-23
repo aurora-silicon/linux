@@ -602,6 +602,12 @@ void t8152_hdmi_port_reset(struct t8152_display *disp)
 	}
 }
 
+/* The HPD line of the HDMI port this DCP has or may take, or NULL. */
+struct gpio_desc *t8152_hdmi_hpd_line(struct t8152_display *disp)
+{
+	return disp->hdmi_port ? disp->hdmi_port->hpd : disp->hpd_gpio;
+}
+
 /*
  * Return the shared HPD sample used for arbitration. Only the DCP that
  * owns the port after this poll may use it for connector detection.

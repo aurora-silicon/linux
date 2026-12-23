@@ -89,10 +89,10 @@ struct t8152_display {
 
 	const struct t8152_phy_ops *phy;
 	void *phy_priv;
-	/* optional sink HPD line (HDMI), polled; the last level seen */
+	/* optional sink HPD line (HDMI); the last level seen */
 	struct gpio_desc *hpd_gpio;
 	int hpd;
-	/* USB-C: partner pulsed HPD low->high while connected (e.g. wake from sleep) */
+	/* the sink pulsed HPD low->high while connected (e.g. wake from sleep) */
 	bool hpd_bounced;
 	/* USB-C: plug and HPD come from the ports' display switches */
 	bool usbc;
@@ -124,6 +124,7 @@ int t8152_hdmi_source(struct device_node *np);
 int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_poll(struct t8152_display *disp);
+struct gpio_desc *t8152_hdmi_hpd_line(struct t8152_display *disp);
 void t8152_hdmi_port_reset(struct t8152_display *disp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
