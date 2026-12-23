@@ -577,12 +577,12 @@ struct apple_dcp_hw_data {
 	bool only_120hz_modes;
 	/*
 	 * Firmware 27 blends the X byte of an XRGB primary as alpha
-	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
-	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
-	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 * (linux#4453, linux#7089). fw27_xrgb_alpha_only marks primaries that
+	 * offer alpha formats only unless opaque-X is verified for the build;
+	 * all firmware 27 internal panels send the opaque-X property
+	 * (iomfb_v27_opaque_x_id()).
 	 */
 	bool fw27_xrgb_alpha_only;
-	bool fw27_xrgb_x_alpha;
 	/*
 	 * Firmware 27 sleep with the DCP stopped at its own suspend (T6030), see
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
@@ -1095,9 +1095,9 @@ struct apple_dcp {
 	 */
 	bool xrgb_alpha_only;
 	/*
-	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
-	 * alpha-only primaries above, and the T6050 panel on firmware 27
-	 * (linux#4453). Where the opaque-X property is sent on firmware 27.
+	 * This pipe's firmware blends XRGB's X byte as alpha (alpha-only
+	 * primaries above, and all firmware 27 internal panels: linux#4453,
+	 * linux#7089). Where the opaque-X property is sent on firmware 27.
 	 */
 	bool xrgb_x_alpha;
 	bool external;

@@ -11611,15 +11611,16 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 /*
  * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
  * dcp->xrgb_x_alpha), from the final method profile, the firmware and the
- * match data (hw.fw27_xrgb_alpha_only, hw.fw27_xrgb_x_alpha).
+ * match data (hw.fw27_xrgb_alpha_only, hw.external_processor).
  *
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
- * and cyans black on the panel): their primaries offer alpha formats only.
- * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
- * CRC of X = 0 is opaque black (linux#4453). These are the DCPs that send
- * the opaque-X property (iomfb_v27_opaque_x_id()).
+ * and cyans black on the panel): their primaries offer alpha formats only
+ * unless opaque-X is verified for the build. Every firmware 27 internal
+ * panel blends X as alpha whenever a second surface is in the swap
+ * (linux#4453, linux#7089), so every non-external firmware 27 pipe sends
+ * the opaque-X property when it has a panel (iomfb_v27_opaque_x_id()).
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -11630,7 +11631,7 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
 		(fw27 && dcp->hw.fw27_xrgb_alpha_only);
 	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
-		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
+		(fw27 && !dcp->hw.external_processor);
 }
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
@@ -19798,7 +19799,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
 	 */
 	.v27_idle_cache = true,
-	.fw27_xrgb_x_alpha = true,
 	.v27_sleep_transport = true,
 };
 
