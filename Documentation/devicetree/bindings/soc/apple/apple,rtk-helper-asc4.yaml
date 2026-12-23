@@ -66,6 +66,14 @@ properties:
     minItems: 1
     maxItems: 2
 
+  power-domains:
+    maxItems: 1
+    description: The SRAM domain, which also holds the CPU domain on.
+
+  resets:
+    maxItems: 1
+    description: CPU reset that leaves the firmware in SRAM intact.
+
   apple,rtkit-handoff:
     enum:
       - mtp-live-v1
@@ -141,7 +149,21 @@ required:
   - mboxes
   - iommus
 
+dependencies:
+  resets: [ power-domains ]
+
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8140-mtp
+    then:
+      properties:
+        power-domains: false
+        resets: false
+
   - if:
       properties:
         compatible:
@@ -169,5 +191,7 @@ examples:
             reg-names = "asc", "sram";
             mboxes = <&mtp_mbox>;
             iommus = <&mtp_dart 0>;
+            power-domains = <&ps_mtp_sram>;
+            resets = <&ps_mtp_cpu>;
         };
     };
