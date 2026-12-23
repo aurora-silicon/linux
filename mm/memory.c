@@ -5912,10 +5912,13 @@ static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
 	entry = softleaf_from_pte(vmf->orig_pte);
 	/*
 	 * Get a list of all the (large) orders below PMD_ORDER that are enabled
-	 * and suitable for swapping THP.
+	 * and suitable for swapping THP. A folio in the swap cache can't be
+	 * larger than a swap cluster, which without CONFIG_THP_SWAP can be
+	 * smaller than the largest of these orders.
 	 */
 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
 					  BIT(PMD_ORDER) - 1);
+	orders &= GENMASK(ilog2(SWAPFILE_CLUSTER), 0);
 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
 	orders = thp_swap_suitable_orders(swp_offset(entry),
 					  vmf->address, orders);
