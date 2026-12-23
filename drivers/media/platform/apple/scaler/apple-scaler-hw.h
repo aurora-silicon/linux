@@ -251,6 +251,8 @@ int asc_runtime_resume(struct device *dev);
 int asc_force_suspend(struct device *dev);
 int asc_suspend(struct device *dev);
 int asc_resume(struct device *dev);
+unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now);
+int asc_watch_ase(struct device *dev, struct device *ase_dev);
 int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	      const struct msr23_job *job,
 	      struct vb2_buffer *src, struct vb2_buffer *dst);
