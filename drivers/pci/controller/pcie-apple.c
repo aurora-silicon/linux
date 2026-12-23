@@ -307,6 +307,8 @@ struct hw_info {
 	bool root_bus_only;
 	bool tunneled;
 	bool tunnel_intr2axi;
+	/* Endpoint BARs behind the tunnel take posted writes. */
+	bool posted_endpoint_bars;
 	bool t8132_reset;
 	/* Set up again after a deep sleep, see apple_pcie_t8132_resume_noirq() */
 	bool t8132_sleep;
@@ -490,6 +492,7 @@ static const struct hw_info t8103_pciec_hw = {
 	.port_rid2sid		= PORT_RID2SID,
 	.max_rid2sid		= 64,
 	.tunneled		= true,
+	.posted_endpoint_bars	= true,
 	.s2idle_hold_domain	= true,
 };
 
@@ -4751,7 +4754,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 	 * T6020 endpoint BARs fault unless they are mapped non-posted.
 	 * t8103 BARs are posted; a non-posted map there is the SError risk.
 	 */
-	if (pcie->hw->tunneled && !of_machine_is_compatible("apple,t8103"))
+	if (pcie->hw->tunneled && !pcie->hw->posted_endpoint_bars)
 		pci_dev_for_each_resource(pdev, res)
 			if (res->flags & IORESOURCE_MEM)
 				res->flags |= IORESOURCE_MEM_NONPOSTED;
