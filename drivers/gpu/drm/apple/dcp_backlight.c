@@ -348,17 +348,6 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 	return ret;
 }
 
-bool dcp_backlight_seed(struct apple_dcp *dcp, u32 nits)
-{
-	unsigned long flags;
-	bool seeded;
-
-	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	seeded = dcp_bl_seed(&dcp->backlight.state, nits);
-	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
-	return seeded;
-}
-
 static void dcp_backlight_kick(struct apple_dcp *dcp)
 {
 	void (*kick)(struct apple_dcp *dcp) = READ_ONCE(dcp->backlight.kick);

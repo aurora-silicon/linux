@@ -4464,11 +4464,6 @@ static int t6040_cio_call(struct phy *phy,
 	return fn(tphy, arg);
 }
 
-static int t6040_cio_state_fn(struct t6040_usb2_phy *tphy, unsigned long arg)
-{
-	return tphy->cio_up ? 1 : 0;
-}
-
 static int t6040_cio_router_fn(struct t6040_usb2_phy *tphy, unsigned long running)
 {
 	if (running) {
@@ -4496,12 +4491,6 @@ static int t6040_cio_usb3_fn(struct t6040_usb2_phy *tphy, unsigned long on)
 	t6040_cio_pipe_update_locked(tphy);
 	return 0;
 }
-
-int apple_t6040_cio_state(struct phy *phy)
-{
-	return t6040_cio_call(phy, t6040_cio_state_fn, 0);
-}
-EXPORT_SYMBOL_GPL(apple_t6040_cio_state);
 
 int apple_t6040_cio_router_started(struct phy *phy)
 {

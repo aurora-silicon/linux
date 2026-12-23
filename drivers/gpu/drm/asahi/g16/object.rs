@@ -381,13 +381,17 @@ struct Private {
 ///
 /// Dropping an `Arc<FwLease>` offloads unmap to `cleanup::Deferred`, so replacing a lease under
 /// `Shared::state` never sleeps or blocks fence producers.
-pub(crate) struct FwLease(crate::cleanup::Deferred<Objects>);
+pub(crate) struct FwLease {
+    _objects: crate::cleanup::Deferred<Objects>,
+}
 
 impl FwLease {
     pub(crate) fn new(mut objects: Objects) -> Result<Arc<Self>> {
         objects.finish_private()?;
         Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(objects)?),
+            Self {
+                _objects: crate::cleanup::Deferred::new(objects)?,
+            },
             GFP_KERNEL,
         )?)
     }

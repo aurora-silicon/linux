@@ -10376,15 +10376,6 @@ static void atcphy_sleep_finish(struct apple_atcphy *atcphy, bool kept)
 	atcphy_sleep_ss_up(atcphy);
 }
 
-void apple_atcphy_sleep_finish(struct phy *usb2_phy, bool kept)
-{
-	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
-
-	if (atcphy)
-		atcphy_sleep_finish(atcphy, kept);
-}
-EXPORT_SYMBOL_GPL(apple_atcphy_sleep_finish);
-
 static void atcphy_sleep_finish_work(struct work_struct *work)
 {
 	struct apple_atcphy *atcphy = container_of(work, struct apple_atcphy, sleep_finish_work);
