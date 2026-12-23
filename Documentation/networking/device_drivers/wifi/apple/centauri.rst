@@ -252,4 +252,4 @@ live under ``tools/asahi/``:
    python3 tools/asahi/centauri-physical-recovery-tests.py
 
 In-kernel KUnit tests are available via ``CONFIG_APPLE_CENTAURI_KUNIT_TEST``
-and ``CONFIG_APPLE_CENTAURI_T6050_RECOVERY_KUNIT``.
+and ``CONFIG_APPLE_CENTAURI_T6050_KUNIT_TEST``.

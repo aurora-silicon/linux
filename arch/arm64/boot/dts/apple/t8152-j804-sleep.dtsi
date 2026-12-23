@@ -9,19 +9,6 @@
  * cycles are qualified on J804 hardware (no apple,sleep-tested).
  */
 
-&{/soc} {
-	/*
-	 * Disabled ASC reference for internal display coprocessor inventory until
-	 * internal DCP lands on T8152. External displays (dcpext_iboot, dcpext1_iboot)
-	 * are already described in t8152-j804-dcpext.dtsi.
-	 */
-	dcp_sleep: display-sleep@286e00000 {
-		reg = <0x2 0x86e00000 0x0 0x4000>;
-		reg-names = "coproc";
-		status = "disabled";
-	};
-};
-
 #include "t8152-sleep.dtsi"
 
 &sleep {
@@ -31,7 +18,7 @@
 	 * SMC.OutboxNotEmpty (237), MTP.OutboxNotEmpty (48).
 	 */
 	apple,wake-enable = <165 181 237 48>;
-	apple,display-coprocessors = <&dcp_sleep>, <&dcpext_iboot>, <&dcpext1_iboot>;
+	apple,display-coprocessors = <&dcp>, <&dcpext_iboot>, <&dcpext1_iboot>;
 	/* J804 ADT /arm-io/gpio0 no-restore-gpio-pins */
 	apple,pinctrl-skip-pins = <78 140 141 198 208>;
 };

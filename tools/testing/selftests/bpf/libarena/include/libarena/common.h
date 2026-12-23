@@ -31,7 +31,7 @@ struct {
 	__uint(map_flags, BPF_F_MMAPABLE);
 	__uint(max_entries, ARENA_PAGES); /* number of pages */
 #if defined(__TARGET_ARCH_arm64) || defined(__aarch64__)
-	__ulong(map_extra, (1ull << 32)); /* start of mmap() region */
+	__ulong(map_extra, (1ull << 35)); /* start of mmap() region */
 #else
 	__ulong(map_extra, (1ull << 44)); /* start of mmap() region */
 #endif

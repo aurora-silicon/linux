@@ -14,8 +14,7 @@
  * come from the boot loader. The CIO RX_TOP tunables differ between chassis: the board files set
  * them where they are known.
  *
- * Everything here starts disabled. A board file enables the port, or hands it to its boot
- * loader to enable (t6050-j714s-left-back.dtsi).
+ * Everything here starts disabled. A board file enables the port (t6050-atc0-enable.dtsi).
  */
 
 &ps_atc0_common {

@@ -1775,9 +1775,14 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 		return false;
 	if (!phys->hdisplay || !phys->vdisplay)
 		return false;
+	/*
+	 * The surface must fill the mode. For a smaller one the firmware writes
+	 * outside the cache surface, takes a DART fault and crashes.
+	 */
 	return mode->hdisplay == phys->hdisplay &&
 	       mode->vdisplay == phys->vdisplay &&
-	       src_rect->w && src_rect->h &&
+	       dst_rect->w == mode->hdisplay &&
+	       dst_rect->h == mode->vdisplay &&
 	       src_rect->w == dst_rect->w &&
 	       src_rect->h == dst_rect->h;
 }

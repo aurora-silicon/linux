@@ -34,6 +34,7 @@ on:
       - 'drivers/perf/apple_m1_cpu_pmu*'
       - 'drivers/phy/apple/**'
       - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-apple-pmu*'
       - 'drivers/rtc/rtc-macsmc*'
       - 'drivers/tty/serial/apple_dockchannel_uart*'
       - 'drivers/video/backlight/apple_dwi_bl*'
