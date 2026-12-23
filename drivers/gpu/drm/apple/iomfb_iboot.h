@@ -137,10 +137,6 @@ static inline struct dcp_iboot *to_dcp_iboot(struct drm_device *drm)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
-/* t8152_typec.c */
-void t8152_typec_register(struct device *dev);
-void t8152_typec_unregister(void);
-
 /* iomfb_iboot.c */
 int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
@@ -173,8 +169,6 @@ int dcp_iboot_s2r_rtkit_stop(struct apple_rtkit *rtk, void __iomem *ctrl);
 int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk, void __iomem *ctrl);
 #endif
 #else
-static inline void t8152_typec_register(struct device *dev) { }
-static inline void t8152_typec_unregister(void) { }
 static inline int dcp_iboot_probe(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void dcp_iboot_remove(struct apple_dcp *dcp) { }
 static inline int dcp_iboot_suspend(struct apple_dcp *dcp) { return 0; }

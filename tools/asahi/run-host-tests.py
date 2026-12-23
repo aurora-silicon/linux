@@ -44,6 +44,7 @@ GPU = ROOT / 'tools/testing/selftests/drivers/gpu'
 APPLE = ROOT / 'tools/testing/selftests/drivers/apple'
 AVE_TESTS = ROOT / 'drivers/media/platform/apple/ave/tests'
 FWABI = ROOT / 'tools/aurora-fwabi'
+SEP_TESTS = ROOT / 'tools/aurora-sep/tests'
 
 PASS = 'pass'
 KILL = 'kill'
@@ -946,7 +947,7 @@ ASAHI_TESTS = {
                                    'host-reset-reused', 'host-reset-not-recorded',
                                    'sleep-keeps-reset-used', 'unordered-pm-notifier'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
-    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
+    'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug', 'no-void-limit'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]
@@ -1957,6 +1958,13 @@ SUITES = [
     ('fwabi-mt7932-join-size', FWABI, ['python3', '-I', '-B', 'mt7932-join-gen-tests.py', '--mutation', 'size'], KILL),
     ('fwabi-mt7932-join-base', FWABI, ['python3', '-I', '-B', 'mt7932-join-gen-tests.py', '--mutation', 'base'], KILL),
     ('fwabi-mt7932-join-extra', FWABI, ['python3', '-I', '-B', 'mt7932-join-gen-tests.py', '--mutation', 'extra'], KILL),
+    ('fwabi-variants', FWABI, ['python3', '-I', '-B', 'variants-tests.py']),
+    ('fwabi-variants-gpu-cores', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'gpu-cores'], KILL),
+    ('fwabi-variants-new-chip', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'new-chip'], KILL),
+    ('fwabi-variants-no-tree', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'no-tree'], KILL),
+    ('fwabi-variants-no-entry', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'no-entry'], KILL),
+    ('fwabi-variants-controllers', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'controllers'], KILL),
+    ('fwabi-variants-stale-gap', FWABI, ['python3', '-I', '-B', 'variants-tests.py', '--mutation', 'stale-gap'], KILL),
     ('fwabi-pmp-window', FWABI, ['python3', '-I', '-B', 'pmp-window-check-tests.py']),
     ('fwabi-pmp-window-base-size', FWABI, ['python3', '-I', '-B', 'pmp-window-check-tests.py', '--mutation', 'base-size'], KILL),
     ('fwabi-pmp-window-fixed-size', FWABI, ['python3', '-I', '-B', 'pmp-window-check-tests.py', '--mutation', 'fixed-size'], KILL),
@@ -2024,6 +2032,7 @@ SUITES = [
     ('fwabi-gpu-regslot-aurora-relative', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-relative'], KILL),
     ('fwabi-gpu-regslot-aurora-duplicate', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-duplicate'], KILL),
     ('fwabi-gpu-regslot-aurora-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-offset'], KILL),
+    ('fwabi-start-proof-kernel', FWABI, ['python3', '-I', '-B', 'start-proof-kernel-tests.py']),
     ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
     ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
     ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),
@@ -2498,6 +2507,24 @@ SUITES = [
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]
 
+# Host tests kept next to their tool or driver. -E -s rather than -I where a test imports its neighbour.
+SUITES += [
+    ('afk-admission', GPU / 'apple-afkv2', ['python3', '-I', '-B', 'test-admission.py']),
+    ('dcp-early-hpd', GPU, ['python3', '-I', '-B', 'apple-dcp-early-hpd.py']),
+    ('avd-vp9', ROOT / 'drivers/media/platform/apple/avd/tests', ['python3', '-E', '-s', '-B', 'vp9-test.py', '{out}']),
+    ('spi-apple-clock', ROOT, ['python3', '-I', '-B', 'tools/spi/apple-spi-clock-test.py']),
+    ('display-notifier', ROOT / 'tools/aurora-display-notifier/tests', ['python3', '-I', '-B', 'test_notifier.py']),
+    ('aurora-tb-pr14', ROOT / 'tools/aurora-tb', ['python3', '-I', '-B', 'pr14-regression.py', '--negative-controls']),
+    ('s2idle-rtc-args', ROOT / 'tools/aurora-wake', ['bash', 'test-s2idle-rtc-regression.sh']),
+    ('asahi-m3-gem-size', ROOT / 'tools/asahi-m3', ['python3', '-I', '-B', 'test-gem-object-size.py']),
+    ('asahi-m3-completion', ROOT / 'tools/asahi-m3', ['python3', '-E', '-s', '-B', 'test_completion_progress.py']),
+    ('asahi-m3-retirement', ROOT / 'tools/asahi-m3', ['python3', '-E', '-s', '-B', 'test-retirement-progress.py']),
+    # sep-source.yml runs the other tests in SEP_TESTS. These read the asahi driver and the device trees.
+    ('air-gpu-kernel-names', SEP_TESTS, ['python3', '-E', '-s', '-B', '-m', 'unittest', '-k', 'test_knobs_are_the_kernels',
+                                         '-k', 'test_the_table_covers_the_kernels_labels', 'test_air_gpu']),
+] + [(f'sep-{path.stem}', SEP_TESTS, ['env', 'DTC={dtc}', 'python3', '-I', '-B', path.name])
+     for path in sorted(SEP_TESTS.glob('test_t[0-9]*.py'))]
+
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
 APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-sleep-pd.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
@@ -2542,7 +2569,7 @@ def jobs(work, conf, dtc):
         d = work / name
         # Only ASan catches an unbounded legacy reply copy, so keep it on.
         env = {'AFKV2_SANITIZERS': '1', 'HOSTCC': name.rsplit('-', 1)[1]} if name.startswith('apple-afkv2') else {}
-        result.append((name, [a.replace('{out}', str(d / 'out')) for a in cmd], cwd,
+        result.append((name, [a.replace('{out}', str(d / 'out')).replace('{dtc}', str(dtc)) for a in cmd], cwd,
                        expect[0] if expect else PASS, d, env))
     for name, runs in ASAHI_TESTS.items():
         for index, (args, expect) in enumerate(runs):

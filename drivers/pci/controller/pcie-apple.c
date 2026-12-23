@@ -8456,6 +8456,7 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel)
 	if (pcie->hw == &t8122_pciec_hw &&
 	    !of_machine_is_compatible("apple,t6030") &&
 	    !of_machine_is_compatible("apple,t6031") &&
+	    !of_machine_is_compatible("apple,t6034") &&
 	    of_device_is_compatible(dev->of_node, "apple,t8103-pciec"))
 		pcie->hw = &t8103_pciec_hw;
 	pcie->kernel_init = kernel_init;
@@ -10290,17 +10291,24 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	}
 
 	/*
-	 * Link Control is put back only after an L1SS teardown or an ASPM
-	 * rollback; without either there is nothing to save. After its warm
-	 * reset the T6050 radio can answer only on function 0 until its other
-	 * functions are probed again after thaw. A dark wake suspends again
-	 * before that, with the restore of the first sleep still pending, so
-	 * the bits merged from that record must not count as a teardown.
+	 * Only a teardown changes Link Control, so only a teardown has to read
+	 * it. After its warm reset the T6050 radio can answer only on function
+	 * 0 until its other functions are probed again after thaw. A dark wake
+	 * suspends again before that, with the restore of the first sleep still
+	 * pending, so what that record puts back must not count as a teardown.
+	 * That includes an ASPM rollback: take its Link Control over as it is.
 	 */
-	if (live || dhw->pend_rollback) {
+	if (live) {
 		ret = apple_pcie_hib_save_lnkctl(parent, saved);
 		if (ret)
 			return ret;
+	} else if (dhw->pend_rollback) {
+		saved->pl_lnkctl = dhw->pend.pl_lnkctl;
+		memcpy(saved->fn_lnkctl, dhw->pend.fn_lnkctl,
+		       sizeof(saved->fn_lnkctl));
+		memcpy(saved->fn_devfn, dhw->pend.fn_devfn,
+		       sizeof(saved->fn_devfn));
+		saved->nfn = dhw->pend.nfn;
 	}
 
 	if (dhw->pend_rollback) {

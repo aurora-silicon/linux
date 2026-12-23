@@ -2709,6 +2709,36 @@ pub(crate) struct Uat {
 }
 
 impl Handoff {
+    /// Lock the handoff region from firmware access, returning `Err(ETIMEDOUT)`
+    /// if the firmware holds it past `timeout`.
+    fn try_lock(&self, timeout: Delta) -> Result {
+        let start = Instant::<Monotonic>::now();
+        self.lock_ap.store(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+
+        while self.lock_fw.load(Ordering::Relaxed) != 0 {
+            if start.elapsed() >= timeout {
+                self.lock_ap.store(0, Ordering::Release);
+                pr_err!("Handoff: timed out waiting for firmware lock\n");
+                return Err(ETIMEDOUT);
+            }
+            if self.turn.load(Ordering::Relaxed) != 0 {
+                self.lock_ap.store(0, Ordering::Relaxed);
+                while self.turn.load(Ordering::Relaxed) != 0 {
+                    if start.elapsed() >= timeout {
+                        pr_err!("Handoff: timed out waiting for firmware turn\n");
+                        return Err(ETIMEDOUT);
+                    }
+                    core::hint::spin_loop()
+                }
+                self.lock_ap.store(1, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+            }
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
     /// Lock the handoff region from firmware access
     fn lock(&self) {
         self.lock_ap.store(1, Ordering::Relaxed);
@@ -2776,15 +2806,16 @@ impl Handoff {
     fn wait_for_firmware(&self) -> Result {
         let start = Instant::<Monotonic>::now();
         const TIMEOUT: Delta = Delta::from_millis(1000);
+        const LOCK_TIMEOUT: Delta = Delta::from_millis(200);
 
-        self.lock();
+        self.try_lock(LOCK_TIMEOUT)?;
         while start.elapsed() < TIMEOUT {
             if self.magic_fw.load(Ordering::Relaxed) == PPL_MAGIC {
                 break;
             } else {
                 self.unlock();
                 fsleep(Delta::from_millis(10));
-                self.lock();
+                self.try_lock(LOCK_TIMEOUT)?;
             }
         }
 

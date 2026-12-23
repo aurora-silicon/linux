@@ -973,6 +973,35 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/*
+	 * Firmware 27: the engine lent to this display that a USB-C display
+	 * asked for, until it is lent again or this display leaves, and on that
+	 * engine, the display it was lent to. The pair's external display IDs
+	 * are kept meanwhile. Under dcp_peer_lock.
+	 */
+	struct apple_dcp *peer_recalled;
+	struct apple_dcp *peer_recaller;
+	/*
+	 * The engine given back while this display is blanked, and on that
+	 * engine, the display: taken by a port meanwhile, it counts as recalled.
+	 */
+	struct apple_dcp *peer_parked;
+	struct apple_dcp *peer_parker;
+	u32 peer_recall_ids[2];
+	bool peer_recall_ids_valid;
+	/*
+	 * The display is reported unplugged until its CRTC is off, or until this
+	 * time, for the desktop to choose its mode again without the pair. Once
+	 * more when the pair is back, if that was so or if the display came up
+	 * without it. Under dcp_peer_lock.
+	 */
+	bool peer_replug, peer_replug_back;
+	unsigned long peer_replug_until;
+	/* On that engine: not lent before this time (0: none). Under dcp_peer_lock. */
+	unsigned long peer_wanted_until;
+	/* A USB-C route is being set up on this engine. Under dcp_peer_lock. */
+	bool typec_claiming;
+	struct delayed_work peer_recall_wq;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	u32 peer_transition_seq;
@@ -981,6 +1010,7 @@ struct apple_dcp {
 	u32 peer_endpoint;
 	/* Paired DRM scanout on the primary; under dcp_peer_lock. */
 	bool peer_active, peer_failed;
+	bool pair_slept_26_6;	/* stopped for a deep sleep under way */
 	/* The DRM mode the pair was set to (timing, color mode IDs, minRR). */
 	u32 peer_mode_timing, peer_mode_color, peer_min_vrr;
 	/* On the peer: its first completion since the pair was set was logged. */
@@ -1156,6 +1186,8 @@ struct apple_dcp {
 	 * CRTC while the lid is closed (see dcp_lid_*()).
 	 */
 	bool clamshell;
+	/* It needs the lid state (dcp_lid_get()). */
+	bool lid_user;
 	struct work_struct clamshell_start_work;
 	/*
 	 * The lid is closed and the panel and its CRTC off: the route may

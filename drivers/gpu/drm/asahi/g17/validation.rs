@@ -166,15 +166,6 @@ pub(crate) struct Proof {
 }
 
 impl Proof {
-    #[cfg_attr(not(CONFIG_KUNIT), allow(dead_code))]
-    pub(crate) const fn new() -> Self {
-        Self {
-            epoch: None,
-            requests: Requests::new(),
-            scratch: Requests::new(),
-        }
-    }
-
     /// Initializes the proof directly in place so its cached range arrays never sit on the stack.
     pub(crate) fn init() -> impl Init<Self> {
         // SAFETY: Every field is initialized in place; `slot` is valid for writes per
@@ -244,7 +235,7 @@ impl Proof {
         }
     }
 
-    #[cfg_attr(not(CONFIG_KUNIT), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     fn record(&mut self, epoch: Option<u64>, requests: Requests) {
         Self::record_into(&mut self.epoch, &mut self.requests, epoch, &requests);
     }
@@ -346,9 +337,13 @@ mod tests {
         result
     }
 
+    fn empty_proof() -> KBox<Proof> {
+        KBox::init(Proof::init(), GFP_KERNEL).unwrap()
+    }
+
     #[test]
     fn different_offsets_share_the_already_validated_page() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         proof.record(Some(7), requests((PAGE + 4, 4, 3)));
         assert!(proof.covers(Some(7), &requests((PAGE + 0x100, 8, 1))));
         assert!(proof.covers(Some(7), &requests((2 * PAGE - 8, 8, 2))));
@@ -370,7 +365,7 @@ mod tests {
 
     #[test]
     fn adjacent_permissions_never_grant_access_to_another_page() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         let mut ranges = requests((PAGE, 1, 1));
         ranges.insert((2 * PAGE, 1, 3));
         proof.record(Some(1), ranges);
@@ -390,7 +385,7 @@ mod tests {
 
     #[test]
     fn persistent_cache_retains_a_deep_rotating_working_set() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         for index in 0..64 {
             proof.record(Some(7), requests((index * 2 * PAGE, 8, 1)));
         }
@@ -403,7 +398,7 @@ mod tests {
 
     #[test]
     fn persistent_overflow_keeps_only_a_new_complete_proof() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         for index in 0..=MAX_CACHED_RANGES {
             proof.record(Some(7), requests((index as u64 * 2 * PAGE, 8, 1)));
         }
@@ -415,7 +410,7 @@ mod tests {
 
     #[test]
     fn only_uncovered_ranges_are_walked_again() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         let mut proven = requests((PAGE, 4 * PAGE, 1));
         proven.insert((8 * PAGE, PAGE, 3));
         proof.record(Some(5), proven);
@@ -434,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_partial_walk_extends_the_proof() {
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         proof.record(Some(5), requests((PAGE, PAGE, 1)));
         let mut next = requests((PAGE, 8, 1));
         next.insert((10 * PAGE, 8, 1));
@@ -451,7 +446,7 @@ mod tests {
     fn invalid_rounding_and_full_cache_disable_reuse() {
         for range in [(0, 0, 1), (u64::MAX - 1, 1, 1), (0, 1, 0), (0, 1, 4)] {
             assert!(pages(range).is_none());
-            let mut proof = Proof::new();
+            let mut proof = empty_proof();
             proof.record(Some(1), requests(range));
             assert!(!proof.covers(Some(1), &requests((0, 1, 1))));
         }
@@ -460,7 +455,7 @@ mod tests {
             ranges.insert(((2 * index) as u64 * PAGE, PAGE, 1));
         }
         assert!(ranges.overflow);
-        let mut proof = Proof::new();
+        let mut proof = empty_proof();
         proof.record(Some(1), ranges);
         assert!(!proof.covers(Some(1), &requests((0, PAGE, 1))));
     }

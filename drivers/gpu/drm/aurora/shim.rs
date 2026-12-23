@@ -201,10 +201,6 @@ extern "C" {
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
     fn aurora_shim_timeline_node_alloc() -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
-    #[cfg(CONFIG_KUNIT)]
-    fn aurora_shim_timeline_arm(
-        timeline: *mut c_void, node: *mut c_void, fence: *mut bindings::dma_fence, point: u64,
-    );
     fn aurora_shim_timeline_arm_syncobj(
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
         chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
@@ -1221,25 +1217,6 @@ impl ProgressTimeline {
         // SAFETY: caller guarantees `completed_ptr` stays valid until `detach()`.
         let p = unsafe { aurora_shim_timeline_alloc(completed_ptr) };
         (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
-    }
-
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
-        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
-        if tl.is_null() {
-            return;
-        }
-        let raw_node = node.0.as_ptr();
-        core::mem::forget(node);
-        // SAFETY: `tl` is live until `detach()`; `raw_node` moves ownership; `fence` is live.
-        unsafe {
-            aurora_shim_timeline_arm(
-                tl,
-                raw_node,
-                kernel::dma_fence::RawDmaFence::raw(fence),
-                point,
-            )
-        };
     }
 
     pub(crate) fn arm_syncobj(
