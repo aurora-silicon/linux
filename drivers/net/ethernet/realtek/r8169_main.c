@@ -505,6 +505,11 @@ enum rtl8125_registers {
 #define MSIX_ID_VEC_MAP_LINKCHG	29
 #define LEDSEL_MASK_8125	0x23f
 
+#define RTL8127_DOUBLE_VLAN_CFG	0x1000
+#define RTL8127_OUTER_CTAG	BIT(12)
+#define RTL8127_OUTER_STAG	BIT(15)
+#define RTL8127_DOUBLE_VLAN	BIT(1)
+
 #define RX_VLAN_INNER_8125	BIT(22)
 #define RX_VLAN_OUTER_8125	BIT(23)
 #define RX_VLAN_8125		(RX_VLAN_INNER_8125 | RX_VLAN_OUTER_8125)
@@ -2109,6 +2114,12 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 	return features;
 }
 
+static bool rtl8127_outer_ctag(const struct rtl8169_private *tp)
+{
+	return tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+	       tp->init_rx_desc_type == RX_DESC_TYPE_RSS;
+}
+
 static void rtl_set_rx_config_features(struct rtl8169_private *tp,
 				       netdev_features_t features)
 {
@@ -2120,10 +2131,25 @@ static void rtl_set_rx_config_features(struct rtl8169_private *tp,
 		rx_config &= ~RX_CONFIG_ACCEPT_ERR_MASK;
 
 	if (rtl_is_8125(tp)) {
+		rx_config &= ~RX_VLAN_8125;
 		if (features & NETIF_F_HW_VLAN_CTAG_RX)
-			rx_config |= RX_VLAN_8125;
-		else
-			rx_config &= ~RX_VLAN_8125;
+			rx_config |= rtl8127_outer_ctag(tp) ? RX_VLAN_OUTER_8125 : RX_VLAN_8125;
+	}
+
+	/* The v4 descriptor reports an outer TCI without a TPID. Limit
+	 * recognition to C-tags before turning stripping on. Conversely,
+	 * stop stripping before allowing the parser to look through
+	 * S-tags for checksums and RSS. Both headers then stay inline.
+	 */
+	if (rtl8127_outer_ctag(tp)) {
+		u16 parser = RTL8127_DOUBLE_VLAN | RTL8127_OUTER_CTAG;
+
+		if (!(features & NETIF_F_HW_VLAN_CTAG_RX)) {
+			RTL_W32(tp, RxConfig, rx_config);
+			RTL_W16(tp, RTL8127_DOUBLE_VLAN_CFG, parser | RTL8127_OUTER_STAG);
+			return;
+		}
+		RTL_W16(tp, RTL8127_DOUBLE_VLAN_CFG, parser);
 	}
 
 	RTL_W32(tp, RxConfig, rx_config);
@@ -2173,7 +2199,13 @@ static void rtl8169_rx_vlan_tag(struct rtl8169_private *tp,
 
 	switch (tp->init_rx_desc_type) {
 	case RX_DESC_TYPE_RSS:
-		opts2 = le32_to_cpu(desc->rss_opts2);
+		/* The v4 outer TCI and valid bit share a word with the
+		 * hash type. The inner VLAN stays in the packet.
+		 */
+		if (rtl8127_outer_ctag(tp))
+			opts2 = le32_to_cpu(desc->rss_dword.rss_info);
+		else
+			opts2 = le32_to_cpu(desc->rss_opts2);
 		break;
 	default:
 		opts2 = le32_to_cpu(desc->opts2);
@@ -6383,6 +6415,8 @@ static void rtl8169_down(struct rtl8169_private *tp)
 		r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT,
 				     RTL8127_TX_DESC_MASK, 0);
 		r8168_mac_ocp_modify(tp, RTL8127_TX_Q_CTRL, RTL8127_TX_Q_NUM_MASK, 0);
+		if (rtl8127_outer_ctag(tp))
+			RTL_W16(tp, RTL8127_DOUBLE_VLAN_CFG, 0);
 		RTL_W32(tp, TxConfig, RTL_R32(tp, TxConfig) & ~RTL8127_TX_NO_CLOSE);
 	}
 
