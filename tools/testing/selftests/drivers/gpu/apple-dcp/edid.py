@@ -1639,6 +1639,7 @@ static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
 static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp->has_panel; }
 static bool dcp_is_retained_external(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_is_t8132_ext(struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_typec_sessionless(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dptx_service_available(struct dcp_dptxport *p) { return p->available && p->service; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 gen, bool conn)

@@ -3073,6 +3073,8 @@ int dcp_get_connector_type(struct platform_device *pdev)
 
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 #define DPTX_TUNNEL_CONNECT_TIMEOUT msecs_to_jiffies(8000)
+/* Some DP Alt Mode sinks get their link configuration about 3 s after the connect. */
+#define DPTX_ALTMODE_CONNECT_TIMEOUT msecs_to_jiffies(8000)
 #define DPTX_RECONNECT_DELAY msecs_to_jiffies(1000)
 #define DPTX_RECONNECT_RETRIES 5
 /* How long a T8132 dcpext's connect waits for late teardown answers. */
@@ -3728,13 +3730,22 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * only when this connect runs from the Type-C reconnect work, off
 	 * the fabric lock (see dcp_tb_external()), and the firmware can
 	 * train before the wait ends. Late HPD and compact paths can
-	 * intentionally time out here.
+	 * intentionally time out here. A DP Alt Mode connect from that work
+	 * gets a longer wait too: a connect that times out is released and
+	 * tried again, so a sink slower than the wait never links. An unplug
+	 * ends that wait (see dcp_dptx_drop_oob()) only for a connect with a
+	 * session, so a sessionless one keeps the short wait.
 	 */
 	if (dcp_uses_t6020_tunnel_flow(dcp) ||
 	    (dcp_is_usb4_output(dcp) &&
 	     (dcp->external || dcp_t8132_ext_hw(dcp)) &&
 	     !late_hpd && !compact))
 		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
+	else if (dcp_is_typec_output(dcp) && !dcp->dptx_tunnel &&
+		 !dcp_typec_sessionless(dcp) &&
+		 current_work() == &dcp->typec_reconnect_wq.work &&
+		 !late_hpd && !compact && !dp2hdmi)
+		timeout = DPTX_ALTMODE_CONNECT_TIMEOUT;
 	else
 		timeout = DPTX_CONNECT_TIMEOUT;
 	/*
@@ -5871,10 +5882,12 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		/*
 		 * A connect of the revoked session in the reconnect work ends
 		 * its waits at once: the link wait (on a tunnel, whose link
-		 * comes from nothing else) and the wait for an earlier
-		 * release's answers. Each finds its session revoked.
+		 * comes from nothing else, and on any output whose connect
+		 * checks its session after the wait) and the wait for an
+		 * earlier release's answers. Each finds its session revoked.
+		 * A sessionless connect would take the wake-up for a link.
 		 */
-		if (dcp->dptx_tunnel)
+		if (dcp->dptx_tunnel || !dcp_typec_sessionless(dcp))
 			complete(&dcp->dptxport[0].linkcfg_completion);
 		if (dcp->dptxep)
 			afk_late_replies_wake(dcp->dptxep);
