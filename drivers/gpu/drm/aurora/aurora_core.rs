@@ -17682,14 +17682,9 @@ mod tests {
             plan.dir_bytes => 0x1d9_0000,
             plan.dir_resv => 0x1d9_4000,
             plan.dir_gpu_off => 0x3c00,
-            plan.init_pages => 23,
             plan.block_count => 2048,
             plan.block_list_off => 0x1d9_4000,
             plan.table_bytes => 0x1e0_0000,
-            plan.page_offset(0) => Some(0),
-            plan.page_offset(21) => Some(21 * 0x15_8000),
-            plan.page_offset(22) => Some(0x1d9_0000),
-            plan.page_offset(23) => None,
         );
         /* Cluster-1 SMA lanes (bits 16..21) must stay strictly below block_list_off. */
         checks!(
@@ -17700,7 +17695,6 @@ mod tests {
         eqs!(
             single_plan.dir_bytes => 0x102_0000,
             single_plan.dir_resv => 0x102_4000,
-            single_plan.init_pages => 13,
             single_plan.table_bytes => 0x110_0000,
         );
         checks!(

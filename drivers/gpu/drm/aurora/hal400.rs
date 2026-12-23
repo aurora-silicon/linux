@@ -99,7 +99,6 @@ pub(crate) struct UmaPlan {
     pub(crate) dir_bytes: u64,
     pub(crate) dir_resv: u64,
     pub(crate) dir_gpu_off: u64,
-    pub(crate) init_pages: u32,
     pub(crate) block_list_off: usize,
     pub(crate) table_bytes: usize,
 }
@@ -132,19 +131,9 @@ impl UmaPlan {
             dir_bytes,
             dir_resv,
             dir_gpu_off: page - 0x400,
-            init_pages: dir_lanes + 1,
             block_list_off,
             table_bytes,
         })
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn page_offset(&self, idx: u32) -> Option<u64> {
-        if idx >= self.init_pages {
-            return None;
-        }
-        let off = self.dir_stride.checked_mul(u64::from(idx))?;
-        (off.checked_add(PAGE_SIZE as u64)? <= self.dir_resv).then_some(off)
     }
 }
 
