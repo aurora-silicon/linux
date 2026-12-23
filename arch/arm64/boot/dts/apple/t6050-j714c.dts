@@ -349,6 +349,7 @@
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
 #include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-max-media.dtsi"
 
 /* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
 &dcp_dart {
