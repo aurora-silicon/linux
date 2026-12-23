@@ -540,8 +540,8 @@ mod tests {
     #[test]
     fn test_idle_power_off_and_powered_access() {
         use chip::PoweredAccess as P;
-        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`. */
-        const IDLE_OFF: &[u32] = &[0x8122, 0x8132];
+        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`, which holds T6030 powered. */
+        const IDLE_OFF: &[u32] = &[0x8122, 0x6030, 0x8132];
         for spec in chip::CHIPS.iter() {
             let idle = IDLE_OFF.contains(&spec.chip_id);
             let access = match (idle, spec.chip_id) {
@@ -610,6 +610,36 @@ mod tests {
         eqs!(run(&[3, 3], 2, false) => (None, 0x12));
         /* Automatic PM not on: nothing can gate the GPU, read after the look. */
         eqs!(run(&[3, 3], 1, false) => (Some(Ok(7)), 0x1213));
+    }
+
+    /// Automatic PM is never turned on under a live hold: the last hold to end does it.
+    #[test]
+    fn test_enable_auto_pm_waits_for_holds() {
+        use core::cell::Cell;
+        let sets = Cell::new(0u32);
+        let set = || { sets.set(sets.get() + 1); Ok(()) };
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 0 };
+        checks!(pm.enable(set).is_ok());
+        eqs!((pm.enabled, sets.get()) => (true, 1));
+
+        /* Enabled again after a sleep, with two register reads still under way. */
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 2 };
+        sets.set(0);
+        checks!(pm.enable(set).is_ok());
+        eqs!((pm.enabled, sets.get()) => (true, 0));
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (1, 0));
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (0, 1));
+
+        /* Paused or withdrawn under a hold: the hold leaves it off. */
+        let mut pm = fw::ClassicAutoPm { enabled: false, holds: 1 };
+        sets.set(0);
+        checks!(pm.release(set).is_ok());
+        eqs!((pm.holds, sets.get()) => (0, 0));
+
+        /* PMGR refused: not on. */
+        checks!(pm.enable(|| Err(EBUSY)).is_err(), !pm.enabled);
     }
 
     type AuxTable<'a> = (&'a [u64], &'a [[u32; chip::M5_PERF_TABLES]], u32);
@@ -11098,7 +11128,7 @@ mod tests {
         );
         checks!(rd64(&bundle_s, rt + 0x008) != 0);
         check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
-        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 2, 0x09c0 => 40);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
 
         /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
@@ -11157,6 +11187,27 @@ mod tests {
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
             Err(EOPNOTSUPP)
         );
+    }
+
+    /// The GPU is held powered across a sleep that saves the SGX SRAM when its firmware may power
+    /// it off while idle, wherever the firmware is stopped, and across no other sleep.
+    #[test]
+    fn test_sram_save_holds_gpu() {
+        let mut saving = 0;
+        for spec in chip::CHIPS.iter().filter(|s| s.is_classic()) {
+            let saves = spec.sleep_sram.is_some();
+            for stop in [chip::SleepStop::Prepare, chip::SleepStop::Commit] {
+                let mut held_on = *spec;
+                held_on.sleep_stop = stop;
+                held_on.flags &= !chip::CHIP_F_IDLE_POWER_OFF;
+                let mut idle_off = held_on;
+                idle_off.flags |= chip::CHIP_F_IDLE_POWER_OFF;
+                eqs!(sleep::stop_holds_gpu(&held_on) => false,
+                    sleep::stop_holds_gpu(&idle_off) => saves);
+            }
+            saving += u32::from(saves);
+        }
+        assert!(saving > 0);
     }
 
     /// A deep sleep that prepare is sure to refuse is vetoed first, and no other one is.
