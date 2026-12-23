@@ -4993,11 +4993,14 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
-        let tvb_exts = {
+        let (grown, tvb_exts) = {
             let mut tg = self.tvb_growth.lock();
-            tg.grown = 0;
-            core::mem::take(&mut tg.exts)
+            (core::mem::take(&mut tg.grown), core::mem::take(&mut tg.exts))
         };
+        self.note_heap(
+            tvb::HeapEventKind::Reclaim, shim::timer_ns(), self.tvb_blocks + grown, 0, true,
+            self.heap_words(),
+        );
         self.tvb_deferred = None;
         self.tvb_last_pub_ns = 0;
         self.pb_initialized = false;
@@ -5169,6 +5172,15 @@ impl SksmRenderGraph {
     fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
     }
+    fn note_heap(
+        &self, kind: tvb::HeapEventKind, since: u64, blocks: usize, added: usize, granted: bool,
+        words: tvb::HeapWords,
+    ) {
+        self.fw.note_heap(self.pb_slot, since, tvb::HeapEvent {
+            kind, blocks: blocks as u16, added: added as u16, granted, words, ..Default::default()
+        });
+    }
+    fn heap_words(&self) -> tvb::HeapWords { tvb::HeapWords::read(&self.pb_graph, self.pb_layout) }
     fn publish_tvb(&self, vm: &Arc<Vm>) {
         self.fw.register_tvb(
             self.pb_slot,
@@ -5445,6 +5457,20 @@ impl SksmRenderGraph {
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
         self.tvb_last_pub_ns = shim::coarse_now_ns();
+        let words = self.heap_words();
+        let desc_pages = self.fw.sksm_pb_desc_pages(self.pb_slot);
+        let base = (self.tvb_blocks * self.pb_layout.block_pages()) as u32;
+        if (words.pages != base || desc_pages != base) && self.fw.allow_fw_event_log() {
+            if let Some(dev) = self.fw.dev() {
+                dev_warn!(dev,
+                    "tiler heap {} bound to asid {} with {} pages in its header and {} in its descriptor, not {}: {:?}\n",
+                    self.slot_id, self.mapped_asid, words.pages, desc_pages, base, words,
+                );
+            }
+        }
+        self.note_heap(
+            tvb::HeapEventKind::Bind, shim::timer_ns(), self.tvb_blocks, 0, true, words,
+        );
         Ok(())
     }
     fn set_cluster_affinity(&mut self, affinity: u32) {
@@ -5897,6 +5923,11 @@ impl SksmRenderGraph {
         if self.queues_published() {
             if let Some(old) = self.previous_queues.take() { self.retire_queues(old); }
         }
+        let grown = self.tvb_growth.lock().grown;
+        self.note_heap(
+            tvb::HeapEventKind::Close, shim::timer_ns(), self.tvb_blocks + grown, 0, true,
+            self.heap_words(),
+        );
         if self.is_m5 && self.tvb_growth.lock().grown != 0 {
             let primary = (0..self.tvb_blocks).map(|i| self.tvb_gva + i as u64 * self.tvb_stride);
             self.install_idle_heap(0, primary, 0);
@@ -5976,6 +6007,10 @@ impl SksmRenderGraph {
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             (freed_blocks, freed_exts)
         };
+        self.note_heap(
+            tvb::HeapEventKind::Shrink, shim::timer_ns(), self.tvb_blocks + freed_blocks, 0, true,
+            self.heap_words(),
+        );
         self.tvb_published = meta.tvb_published;
         self.pb_initialized = meta.pb_initialized;
         self.needs_reconfig = meta.needs_reconfig;
@@ -15013,6 +15048,7 @@ impl Queue {
                 sr.tvb_stride, before, mesh && idle && !is_m5,
             )
         };
+        let since = shim::timer_ns();
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
         let admitted = |bytes| {
@@ -15069,6 +15105,9 @@ impl Queue {
             Ok(())
         });
         let grew = installed.is_ok();
+        sr.note_heap(
+            tvb::HeapEventKind::IdleGrow, since, blocks, added.len(), grew, sr.heap_words(),
+        );
         if should_defer_tvb(&installed, added.len(), want) {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
