@@ -75,7 +75,7 @@ struct macaudio_snd_data {
  struct snd_ctl_file *spk_owner; struct snd_soc_card card;
  struct snd_kcontrol **spk_hpfs; unsigned int *spk_hpf_granted;
  unsigned int spk_nr_hpfs, spk_hpf_safe; struct snd_ctl_elem_value *spk_uval;
- bool spk_granted; int spk_iface;
+ bool spk_granted, spk_route_moved; int spk_iface;
 };
 /* MACAUDIO_SPK_IFACE_LEASE: the sense switches are the lease owner's */
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma) { return ma->spk_iface == 1; }
@@ -93,7 +93,6 @@ static struct snd_soc_card *snd_soc_dapm_to_card(struct snd_soc_dapm_context *d)
 static int enum_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 { v->value.enumerated.item[0] = k->component->reg; return 0; }
 
-static int please_blow_up_my_speakers;
 #define snd_soc_card_get_drvdata(card) ((card)->data)
 #define down_write(x) ((void)0)
 #define up_write(x) ((void)0)
@@ -134,7 +133,7 @@ MAIN = r'''
 static int failures, attempts;
 static void check(bool ok, const char *what, const char *name)
 {
- if (!ok) { failures++; fprintf(stderr, "FAIL validation=%d param=%d %s: %s\n", VALIDATE, please_blow_up_my_speakers, name, what); }
+ if (!ok) { failures++; fprintf(stderr, "FAIL validation=%d %s: %s\n", VALIDATE, name, what); }
 }
 static void scenario(int amp, const char *prefix, bool tweeter, bool stereo)
 {
@@ -327,21 +326,17 @@ static void hpf_scenario(void)
 }
 int main(void)
 {
- int values[] = {0, 1, 2, 3, -1}; unsigned int p;
  sense_scenario();
  route_scenario();
  hpf_scenario();
- for (p = 0; p < sizeof(values) / sizeof(values[0]); p++) {
-  please_blow_up_my_speakers = values[p];
-  scenario(AMP_SN012776, "* Tweeter ", true, true);
-  scenario(AMP_SN012776, "* Woofer ", false, true);
-  scenario(AMP_SN012776, "* ", false, true);
-  scenario(AMP_SN012776, "", false, false);
-  scenario(AMP_TAS5770, "* ", false, true);
-  /* SSM3515 is refused at admission; keep its dormant fixed setup locked too. */
-  scenario(AMP_SSM3515, "* ", false, true);
-  scenario(AMP_MAX98360A, "* ", false, true);
- }
+ scenario(AMP_SN012776, "* Tweeter ", true, true);
+ scenario(AMP_SN012776, "* Woofer ", false, true);
+ scenario(AMP_SN012776, "* ", false, true);
+ scenario(AMP_SN012776, "", false, false);
+ scenario(AMP_TAS5770, "* ", false, true);
+ /* SSM3515 is refused at admission; keep its dormant fixed setup locked too. */
+ scenario(AMP_SSM3515, "* ", false, true);
+ scenario(AMP_MAX98360A, "* ", false, true);
  printf("validation=%d attempts=%d failures=%d\n", VALIDATE, attempts, failures);
  return failures ? 1 : 0;
 }
