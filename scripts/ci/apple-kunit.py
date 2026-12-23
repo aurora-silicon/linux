@@ -302,30 +302,42 @@ def print_kernel_log(path, head=2000, tail=1000):
     print('::endgroup::', flush=True)
 
 
+def counted_errors(path):
+    """kunit.py exits with 0 if it only counted errors, such as a missing result line. -> what is wrong, or ''."""
+    if not os.path.exists(path):
+        return 'kunit.py exited with 0 but wrote no results'
+    with open(path) as fh:
+        errors = json.load(fh)['misc']['errors']
+    return f'kunit.py exited with 0 but counted errors: {errors}. Look for [ERROR] in its output' if errors else ''
+
+
 def run(names, build_dir, jobs):
     failed, rows = [], []
     for n in names:
         _, kunitconfig, _, _, extra = BY_NAME[n]
         opts = [a for a in extra if a.startswith('--')]
         timeout = [] if any(a.startswith('--timeout') for a in opts) else ['--timeout=900']
+        out = ([build_dir] + [a.partition('=')[2] for a in opts if a.startswith('--build_dir=')])[-1]
+        log, results = f'{out}/test.log', f'{out}/results.json'
         cmd = ['./tools/testing/kunit/kunit.py', 'run', '--arch=arm64', '--make_options', 'LLVM=1',
-               f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}',
+               f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}', f'--json={results}',
                # The hardware memset of Ubuntu 24.04's QEMU 8.2.2 can write past its end (QEMU bab209af).
                '--kernel_args=arm64.nomops',
                *timeout, *opts, *[a for a in extra if not a.startswith('--')]]
         print(f'::group::KUnit {n}: {" ".join(cmd)}', flush=True)
-        # The last --build_dir counts. Remove the log of the suite before.
-        log = [a for a in cmd if a.startswith('--build_dir=')][-1].partition('=')[2] + '/test.log'
-        if os.path.exists(log):
-            os.remove(log)
+        # Remove the files of the suite before.
+        for path in log, results:
+            if os.path.exists(path):
+                os.remove(path)
         # UML maps its memory file executable. It would put it in /dev/shm, which is noexec on our runners.
         env = {**os.environ, 'TMPDIR': '/tmp'} if '--arch=um' in opts else None
         t = time.monotonic()
         rc = subprocess.run(cmd, env=env).returncode
-        rows.append(f'| {n} | {"pass" if rc == 0 else "FAIL"} | {time.monotonic() - t:.0f} s |')
+        why = f'kunit.py exited with {rc}' if rc else counted_errors(results)
+        rows.append(f'| {n} | {"FAIL" if why else "pass"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
-        if rc:
-            print(f'::error::KUnit {n} ({kunitconfig}) failed')
+        if why:
+            print(f'::error::KUnit {n} ({kunitconfig}) failed: {why}')
             print_kernel_log(log)
             failed.append(n)
     summary = '\n'.join(['| suite | result | time |', '| --- | --- | --- |', *rows])
