@@ -28,6 +28,9 @@
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -87,6 +90,8 @@ struct apple_pmgr_ps {
 	/* apple,sleep-driver-owned: the driver behind it brings it back after a sleep */
 	bool sleep_driver_owned;
 	bool sleep_wakeup_path;
+	/* A domain of the enclave the boot loader left running (aurora,sep-handoff) */
+	bool sep_handoff_domain;
 	/* Never enable automatic power management (apple,no-auto-pm). */
 	bool no_auto_pm;
 	/* Opt-in automatic power management (apple,auto-pm): check PS_AUTO, two-step lower. */
@@ -507,6 +512,20 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	return ret;
 }
 
+/*
+ * Whether this kernel is about to be replaced by a hibernation image. A resume
+ * that is only pending does not count in a system sleep: it stays pending for
+ * the whole boot when the resume device never shows up.
+ */
+static bool apple_pmgr_ps_restoring(const struct apple_pmgr_ps *ps)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_ps_restoring, ps);
+#endif
+	return pm_hibernate_is_loading() ||
+	       (!ps->system_sleep && pm_hibernate_resume_pending());
+}
+
 static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 {
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -518,6 +537,9 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 		return -EBUSY;
 	/* A live coprocessor keeps this domain through system sleep. */
 	if (ps->sleep_retained && ps->system_sleep)
+		return -EBUSY;
+	/* The restored kernel takes over the enclave this boot's loader started. */
+	if (ps->sep_handoff_domain && apple_pmgr_ps_restoring(ps))
 		return -EBUSY;
 	/*
 	 * Its driver took it down for the sleep and raises it in its own order. Gating it
@@ -1115,10 +1137,8 @@ static bool apple_pmgr_t6030_atc3_usb_needs_always_on(struct device_node *node,
 
 /*
  * When Aura Stage 2 already attached to the SEP before Linux booted, the
- * enclave is live from boot even before apple_sep loads (including in a
- * hibernation-resume initramfs). Keep every power domain listed on apple,sep
- * (such as ps_gpio) powered across quiesce/freeze and driver rebind so the
- * enclave never stops reading its mailbox.
+ * enclave runs before apple_sep loads and holds its domains. It stops reading
+ * its mailbox for good once one of them (such as ps_gpio) is switched off.
  */
 static bool apple_pmgr_sep_handoff_domain(struct device_node *node)
 {
@@ -1153,7 +1173,6 @@ static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
 				    const char *name)
 {
 	return of_property_read_bool(node, "apple,always-on") ||
-	       apple_pmgr_sep_handoff_domain(node) ||
 	       (of_device_is_compatible(node, "apple,t8122-pmgr-pwrstate") &&
 		offset == APPLE_PMGR_T8122_PMS_C1PPT &&
 		!strcmp(name, "pms_c1ppt")) ||
@@ -1516,6 +1535,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ps->sleep_retained = of_property_read_bool(node, "apple,sleep-retained");
 	ps->sleep_driver_owned = of_property_read_bool(node, "apple,sleep-driver-owned");
 	ps->sleep_wakeup_path = of_property_read_bool(node, "apple,sleep-wakeup-path");
+	ps->sep_handoff_domain = apple_pmgr_sep_handoff_domain(node);
 	/* A cold-started coprocessor CPU must not be gated behind its firmware. */
 	ps->no_auto_pm = of_property_read_bool(node, "apple,no-auto-pm");
 	ps->auto_pm_opt_in = of_property_read_bool(node, "apple,auto-pm");
