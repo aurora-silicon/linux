@@ -192,10 +192,13 @@ SUITES = [
     ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
      ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',
       'drivers/vfio/vfio_iommu_type1*'], []),
+    # The suite writes the live wakeup state, so Kconfig allows it on UML only. It gets a build dir of its own.
+    ('pm-wakeup', 'drivers/base/power/wakeup.kunitconfig', False, ['drivers/base/power/wakeup*'],
+     ['--arch=um', '--build_dir=.kunit-um']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Suites of generic files, which include almost any header.
-GENERIC = ['core', 'arm64-user4k']
+GENERIC = ['core', 'arm64-user4k', 'pm-wakeup']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
@@ -314,8 +317,10 @@ def run(names, build_dir, jobs):
         log = [a for a in cmd if a.startswith('--build_dir=')][-1].partition('=')[2] + '/test.log'
         if os.path.exists(log):
             os.remove(log)
+        # UML maps its memory file executable. It would put it in /dev/shm, which is noexec on our runners.
+        env = {**os.environ, 'TMPDIR': '/tmp'} if '--arch=um' in opts else None
         t = time.monotonic()
-        rc = subprocess.run(cmd).returncode
+        rc = subprocess.run(cmd, env=env).returncode
         rows.append(f'| {n} | {"pass" if rc == 0 else "FAIL"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
         if rc:

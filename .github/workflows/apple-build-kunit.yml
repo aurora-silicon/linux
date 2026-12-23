@@ -82,6 +82,7 @@ on:
       - 'arch/arm64/kernel/process.c'
       - 'arch/arm64/kernel/tpidrro*'
       - 'arch/arm64/mm/user4k*'
+      - 'drivers/base/power/wakeup*'
       - 'drivers/bus/simple-pm-bus.c'
       - 'drivers/iio/common/aop_sensors/**'
       - 'drivers/md/dm-inlinecrypt*'
