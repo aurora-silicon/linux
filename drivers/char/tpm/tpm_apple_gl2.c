@@ -1175,7 +1175,7 @@ static int gl2_ftpm_ratchet_sep_xart(void)
 #if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
 	u8 *rec;
 	u8 uuid[16];
-	size_t rec_len = 0;
+	size_t rec_len = APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE;
 	int rc, ret_rc;
 
 	rec = kzalloc(APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE, GFP_KERNEL);
