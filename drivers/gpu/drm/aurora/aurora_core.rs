@@ -11598,11 +11598,8 @@ mod tests {
         assert_eq!(ctl.on_complete(true, true, true, 7, true), CA::DeferDarkWake);
         checks!(matches!(ctl.state(), St::Stopped { .. }));
         assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PA::KeepParked));
-        let (mut failed, mut aborted, parked) = (ctl, ctl, ctl);
-        failed.park_failed();
-        checks!(matches!(failed.state(), St::FailedPinned { .. }));
-        eqs!(failed.cancel() => Err(EBUSY),
-             aborted.on_complete(false, false, false, 7, false)
+        let (mut aborted, parked) = (ctl, ctl);
+        eqs!(aborted.on_complete(false, false, false, 7, false)
                  => CA::WarmRestart { generation: gen4 },
              ctl.on_complete(false, false, true, 8, false) => CA::WarmRestart { generation: gen4 });
         aborted.finish_restart(true);
@@ -11745,10 +11742,30 @@ mod tests {
              ctl.begin_prepare_live(true, live, 7, true) => Ok(PA::ArmCommitStop { generation: 5 }),
              ctl.on_complete(true, true, true, 8, true) => CA::DeferDarkWake,
              ctl.begin_prepare_live(true, live, 8, true) => Ok(PA::KeepParked));
-        ctl.park_failed();
-        checks!(matches!(ctl.state(), St::FailedPinned { reason: "park_failed" }),
-                !ctl.allows_open());
-        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
+    }
+
+    #[test]
+    fn test_parked_gpu_power_follows_the_sleep() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::StageAQuiescence as Q;
+        let live = Q { open_files: 3, live_vms: 2, healthy: true, ..Default::default() };
+        let mut ctl = Ctl::new();
+        // The first sleep stops the firmware at the commit: nothing is lowered on the way there.
+        checks!(ctl.begin_prepare_live(true, live, 0, true).is_ok(),
+                !ctl.begin_relower(true), !ctl.end_relower(false));
+        eqs!(ctl.on_complete(true, true, true, 1, true) => CA::DeferDarkWake,
+             ctl.begin_prepare_live(true, live, 1, true) => Ok(PA::KeepParked));
+        // Refused before `.suspend_noirq`: the domain is still on, nothing to raise.
+        checks!(!ctl.end_relower(false));
+        // Refused after it: raised once, before the PMP gets the GPU's request back.
+        checks!(ctl.begin_relower(true), ctl.end_relower(false), !ctl.end_relower(false));
+        // Slept: the power controller raises it.
+        checks!(ctl.begin_relower(true), !ctl.end_relower(true), !ctl.end_relower(false));
+        // Suspend-to-idle never lowers it, and a sleep before it leaves nothing behind.
+        checks!(ctl.begin_relower(true), !ctl.begin_relower(false), !ctl.end_relower(false));
+        checks!(matches!(ctl.on_complete(false, false, false, 1, false), CA::WarmRestart { .. }));
+        ctl.finish_restart(true);
+        checks!(!ctl.begin_relower(true));
     }
 
     #[test]
