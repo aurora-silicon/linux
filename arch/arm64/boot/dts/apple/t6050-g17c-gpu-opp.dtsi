@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The M5 Max GPU's (G17C) operating points, which the loader fills from the ADT: for the J714c and
- * J716c (t6050-gpu-g17c.dtsi) and the J775c (t6050-j775c.dts). The J775c boots with an older
- * installed loader, and a change made here for the other two also reaches that Mac.
+ * The M5 Max GPU's (G17C) operating points, which the loader fills from the ADT
+ * (t6050-gpu-g17c.dtsi includes this).
  */
 
 / {
@@ -92,6 +91,155 @@
 			opp-hz = /bits/ 64 <0>;
 			opp-microvolt = <0 0 0 0>;
 			opp-microvolt-sram = <0 0 0 0>;
+		};
+	};
+
+	/* The AFR and CS clock domains' */
+	gpu_afr_opp: opp-table-gpuafr {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp08 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp09 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp10 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp11 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp12 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp13 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+	};
+
+	gpu_cs_opp: opp-table-gpucs {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp08 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp09 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp10 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp11 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp12 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
+		};
+
+		opp13 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <0>;
 		};
 	};
 };

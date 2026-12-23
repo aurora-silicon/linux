@@ -64,7 +64,6 @@
 };
 
 #include "t6050-g17c-gpu-opp.dtsi"
-#include "t6050-g17c-gpu-aux-opp.dtsi"
 
 / {
 	soc@2300000000 {
