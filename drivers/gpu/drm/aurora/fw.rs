@@ -14240,8 +14240,15 @@ impl Firmware {
         Ok(())
     }
 
+    /// Jobs firmware has not finished, and the number of queues they are on.
+    fn work_left(&self) -> (usize, usize) {
+        let slots = self.slots.lock();
+        self.active_slots.snapshot().iter().filter_map(|idx| slots[idx].as_ref())
+            .map(|ent| ent.slot.in_flight()).filter(|&n| n > 0)
+            .fold((0, 0), |(jobs, queues), n| (jobs + n, queues + 1))
+    }
+
     fn stage_c_drain(&self) -> Result {
-        const DRAIN_BUDGET_MS: u32 = 3_000;
         const DRAIN_TICK_MS: u32 = 5;
         self.sleep_paused.store(true, Ordering::Release);
         {
@@ -14252,7 +14259,7 @@ impl Firmware {
         }
         /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
         core::sync::atomic::fence(Ordering::SeqCst);
-        let mut waited_ms: u32 = 0;
+        let mut wait = crate::sleep::DrainWait::new();
         loop {
             if !self.is_healthy() || self.stopped() {
                 self.unpause_sleep();
@@ -14261,12 +14268,19 @@ impl Firmware {
             if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
                 return Ok(());
             }
-            if waited_ms >= DRAIN_BUDGET_MS {
+            let (jobs, queues) = self.work_left();
+            if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
+                if let Some(dev) = self.dev() {
+                    dev_warn!(
+                        dev,
+                        "not going to sleep: {} jobs on {} queues still on the GPU after {} ms\n",
+                        jobs, queues, wait.waited_ms()
+                    );
+                }
                 self.unpause_sleep();
                 return Err(EBUSY);
             }
             fsleep(Delta::from_millis(i64::from(DRAIN_TICK_MS)));
-            waited_ms += DRAIN_TICK_MS;
         }
     }
 

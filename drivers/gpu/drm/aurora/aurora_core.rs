@@ -11031,6 +11031,26 @@ mod tests {
     }
 
     #[test]
+    fn test_sleep_drain_waits_while_jobs_finish() {
+        use crate::sleep::DrainWait;
+        // `jobs` of `job_ms` each, one after the other: how long the sleep waits, and whether
+        // the GPU is done by then.
+        let run = |jobs: usize, job_ms: u32| {
+            let (mut w, mut t) = (DrainWait::new(), 0);
+            loop {
+                let left = jobs.saturating_sub((t / job_ms) as usize);
+                if left == 0 { return (t, true); }
+                if !w.keep_waiting(left, 5) { return (w.waited_ms(), false); }
+                t += 5;
+            }
+        };
+        eqs!(run(1, 120) => (120, true), run(25, 120) => (3_000, true),
+             run(64, 120) => (7_680, true), run(1, 2_900) => (2_900, true));
+        checks!(!run(1, 60_000).1, run(1, 60_000).0 <= DrainWait::STALL_MS + 5,
+                run(64, 1_000) == (DrainWait::LIMIT_MS, false));
+    }
+
+    #[test]
     fn test_hibernation_lifecycle_and_fail_safe_containment() {
         use sleep::{
             hib_freeze_action, hib_holds_genpd_noirq, hib_restore_action, hib_thaw_action,
