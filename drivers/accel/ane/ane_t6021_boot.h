@@ -56,12 +56,10 @@
 #define ANE_T6021_BOOT_ACK		0x08042006U
 
 /* Init suballocation geometry (legacy init path). */
-#define ANE_T6021_INIT_STRUCT_SIZE	0x174
 #define ANE_T6021_INIT_FW_DVA_OFF	0x00	/* u64, legacy branch */
 #define ANE_T6021_INIT_COUNT_OFF	0x68	/* u32 = 64 */
 #define ANE_T6021_INIT_COUNT		0x40
 #define ANE_T6021_INIT_TEMPLATE_OFF	0x6c	/* 256 B at [0x6C,0x16C) */
-#define ANE_T6021_INIT_TEMPLATE_SIZE	0x100
 #define ANE_T6021_INIT_TBIT_OFF		0xc0	/* template-relative */
 /* The init path ORs 4 into this template word, whose initial value
  * is zero; the conditional |=0x10 is a separate, not understood
@@ -98,20 +96,6 @@ static inline u64 ane_t6021_rvbar_entry_bits(u64 rd)
 static inline bool ane_t6021_rvbar_entry_ok(u64 iova)
 {
 	return (iova & (u64)~ANE_T6021_RVBAR_ADDR_MASK) == 0;
-}
-
-/* Publication convention: low32 → SCRATCH0 (0x01840048) first, then
- * high32 → SCRATCH1, after dsb st.
- */
-static inline void ane_t6021_scratch64_split(u64 v, u32 *lo, u32 *hi)
-{
-	*lo = (u32)(v & 0xffffffffU);
-	*hi = (u32)(v >> 32);
-}
-
-static inline u64 ane_t6021_scratch64_join(u32 lo, u32 hi)
-{
-	return ((u64)hi << 32) | lo;
 }
 
 /* Linux sources for the init-suballocation fields. EVERY fw-read
