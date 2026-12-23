@@ -1349,8 +1349,6 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
-	/* last_swap_id is only meaningful after the first swap completes */
-	bool have_swap_complete;
 	/* swap id of the last started swap */
 	u32 started_swap_id;
 	/*

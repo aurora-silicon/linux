@@ -577,7 +577,7 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 18 ok, 5 no-fact, 1 not-compiled |
 | `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
 | `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
-| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
+| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 31: 28 ok, 3 not-in-table (2 run-time tags, the helper's own push) on both |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 42 ok, 3 MISMATCH (the same three swap submissions), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 43 ok, 3 MISMATCH (above) |
@@ -591,8 +591,8 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
   passed to a renumbering peer helper) to the engine table, as
   `iomfb_v27_tag()` does. An entry declared with a character tag is sent as
   written and compared as written. On 27.3 the peer
-  methods are not in the table (37 of 38 not-in-table), so the driver
-  refuses them there.
+  methods are not in the table (30 of 31 not-in-table, all but A453), so
+  the driver refuses them there.
 - no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
