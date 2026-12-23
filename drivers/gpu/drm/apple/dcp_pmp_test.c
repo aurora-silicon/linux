@@ -77,6 +77,7 @@ static struct dcp_pmp_dcp_test_ctx *dcp_pmp_dcp_init(struct kunit *test,
 	mutex_init(&ctx->dcp.hpd_mutex);
 	mutex_init(&ctx->dcp.iomfb.lock);
 	spin_lock_init(&ctx->dcp.mode_state.lock);
+	spin_lock_init(&ctx->dcp.hdr.lock);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_pmp_dcp_noop_work);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_pmp_dcp_noop_work);
 	INIT_DELAYED_WORK(&ctx->dcp.swap_watchdog_wq, dcp_pmp_dcp_noop_work);
@@ -188,6 +189,9 @@ static void dcp_retained_external_suspend_error_unwinds_test(struct kunit *test)
 	struct dcp_pmp_dcp_test_ctx *ctx = dcp_pmp_dcp_init(test, false);
 	struct apple_dcp *dcp = &ctx->dcp;
 	u32 *coproc_regs;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
 
 	coproc_regs = kunit_kcalloc(test, (APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)) + 1,
 				    sizeof(u32), GFP_KERNEL);

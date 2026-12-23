@@ -139,8 +139,6 @@
 	apple,sleep-ssps-rules;
 };
 
-/delete-node/ &dart_isp_companion5;
-
 &isp_dart0 {
 	reg = <0x2 0xca4a8000 0x0 0x4000>,
 	      <0x2 0xca4ac000 0x0 0x4000>;

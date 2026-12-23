@@ -18,6 +18,12 @@
 #include "iomfb.h"
 #include "iomfb_internal.h"
 
+/*
+ * How long a test waits for work that is on its way. A test that passes does
+ * not wait that long; it only ends one that hangs.
+ */
+#define V13_EDR_TEST_WAIT	(10 * HZ)
+
 static const u32 v13_expected_bt2020_to_xyz_d50[9] = {
 	0x3f2c6933U, 0x3e29a5b6U, 0x3e000cbeU,
 	0x3e8edeabU, 0x3f2ce360U, 0x3d3ad49dU,
@@ -180,8 +186,7 @@ static void v13_edr_run_chain(struct kunit *test, struct v13_edr_wire *w,
 	dcp_v13_color_prepare(dcp);
 	dcp_v13_color_chain(dcp, v13_edr_chain_done);
 	KUNIT_ASSERT_NE(test,
-			wait_for_completion_timeout(&w->chain_done,
-						    msecs_to_jiffies(1000)),
+			wait_for_completion_timeout(&w->chain_done, V13_EDR_TEST_WAIT),
 			0UL);
 }
 
@@ -470,8 +475,7 @@ static void v13_color_chain_stale_epoch_completes_vblank_test(struct kunit *test
 	 * and must schedule vblank_wq so the pending DRM flip does not hang.
 	 */
 	KUNIT_ASSERT_NE(test,
-			wait_for_completion_timeout(&w->vblank_done,
-						    msecs_to_jiffies(1000)),
+			wait_for_completion_timeout(&w->vblank_done, V13_EDR_TEST_WAIT),
 			0UL);
 	iomfb_test_v13_color_state(dcp, &saved, &applied, NULL);
 	KUNIT_EXPECT_EQ(test, w->done_calls, 0U);

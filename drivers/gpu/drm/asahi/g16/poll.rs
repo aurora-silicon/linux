@@ -1048,6 +1048,9 @@ impl Firmware {
         while let Ok(Some((index, receipt))) = ret {
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
+            if let Some(error) = self.recovery.failed() {
+                return Err(error);
+            }
             retired_any = true;
             if self.engine.flights.is_empty() {
                 break;
@@ -1748,6 +1751,15 @@ impl Firmware {
                 self.pools.stats.released,
             );
             if let Err(error) = self.slots.retire(&mut f.claims) {
+                dev_err!(
+                    self.graph.dev.as_ref(),
+                    "G16: retirement slot-ledger failure ({:?}, computes={}, renders={}, pipe={}, pair={})\n",
+                    error,
+                    f.computes,
+                    f.renders,
+                    f.compute_pipe,
+                    f.render_pair
+                );
                 self.slots.quarantine(&mut f.claims);
                 self.sync_quarantine_hints();
                 self.retain(&f.job);
@@ -1800,6 +1812,14 @@ impl Firmware {
                     )
                 });
                 if let Err(error) = committed {
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement PB-ledger failure ({:?}, pb_slot={}, renders={}, pair={})\n",
+                        error,
+                        f.pb_slot,
+                        f.renders,
+                        f.render_pair
+                    );
                     self.retain(&f.job);
                     complete(done, &f.job, Err(error));
                     for j2 in f.group.iter() {
@@ -1851,6 +1871,14 @@ impl Firmware {
             Ok(())
         })();
         if let Err(error) = retired_ok {
+            dev_err!(
+                self.graph.dev.as_ref(),
+                "G16: retirement receipt-accounting failure ({:?}, first={}, count={}, group={})\n",
+                error,
+                f.first,
+                f.count,
+                f.group.len()
+            );
             self.retain(&f.job);
             complete(done, &f.job, Err(error));
             for j2 in f.group.iter() {
@@ -1869,6 +1897,13 @@ impl Firmware {
         }
         if result.is_ok() {
             if let Err(error) = self.publish_timestamps(&f, &timestamp_claims) {
+                dev_err!(
+                    self.graph.dev.as_ref(),
+                    "G16: retirement timestamp-publish failure ({:?}, computes={}, renders={})\n",
+                    error,
+                    f.computes,
+                    f.renders
+                );
                 self.retain(&f.job);
                 complete(done, &f.job, Err(error));
                 for j2 in f.group.iter() {
@@ -1883,6 +1918,34 @@ impl Firmware {
             // receipt and owner-ledger retirement succeeded. No callbacks or allocations.
             for index in f.first..f.first + f.count {
                 if let Err(error) = f.job.command_retired(index as u32) {
+                    let (engine, seq) = f
+                        .job
+                        .command_order(index as u32)
+                        .map_or((usize::MAX, 0), |o| (o.engine, o.sequence));
+                    let completed = f
+                        .job
+                        .queue
+                        .completed
+                        .get(engine)
+                        .map_or(0, |v| v.load(Ordering::Acquire));
+                    let published = f
+                        .job
+                        .queue
+                        .published
+                        .get(engine)
+                        .map_or(0, |v| v.load(Ordering::Acquire));
+                    let ooo = f.job.queue.compute_ooo.load(Ordering::Acquire);
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement command-ordinal failure ({:?}, engine={}, seq={}, completed={}, published={}, compute_ooo={:#x}, pipe={})\n",
+                        error,
+                        engine,
+                        seq,
+                        completed,
+                        published,
+                        ooo,
+                        f.compute_pipe
+                    );
                     self.retain(&f.job);
                     complete(done, &f.job, Err(error));
                     for j2 in f.group.iter() {
@@ -1897,6 +1960,31 @@ impl Firmware {
             for j2 in f.group.iter() {
                 for index in 0..j2.progress.count() {
                     if let Err(error) = j2.command_retired(index) {
+                        let (engine, seq) = j2
+                            .command_order(index)
+                            .map_or((usize::MAX, 0), |o| (o.engine, o.sequence));
+                        let completed = j2
+                            .queue
+                            .completed
+                            .get(engine)
+                            .map_or(0, |v| v.load(Ordering::Acquire));
+                        let published = j2
+                            .queue
+                            .published
+                            .get(engine)
+                            .map_or(0, |v| v.load(Ordering::Acquire));
+                        let ooo = j2.queue.compute_ooo.load(Ordering::Acquire);
+                        dev_err!(
+                            self.graph.dev.as_ref(),
+                            "G16: retirement horizon command-ordinal failure ({:?}, engine={}, seq={}, completed={}, published={}, compute_ooo={:#x}, pipe={})\n",
+                            error,
+                            engine,
+                            seq,
+                            completed,
+                            published,
+                            ooo,
+                            f.compute_pipe
+                        );
                         self.retain(&f.job);
                         complete(done, &f.job, Err(error));
                         for j3 in f.group.iter() {
@@ -1976,6 +2064,13 @@ impl Firmware {
                     && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
             }) {
                 if let Err(proof_error) = job.mark_terminal_retired() {
+                    dev_err!(
+                        self.graph.dev.as_ref(),
+                        "G16: retirement terminal-proof failure ({:?}, sent={}, next={})\n",
+                        proof_error,
+                        job.progress.sent(),
+                        job.progress.next()
+                    );
                     self.retain(&job);
                     complete(done, &job, Err(proof_error));
                     for j2 in f.group.iter() {
@@ -2011,6 +2106,13 @@ impl Firmware {
                             && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
                     }) {
                         if let Err(proof_error) = j2.mark_terminal_retired() {
+                            dev_err!(
+                                self.graph.dev.as_ref(),
+                                "G16: retirement horizon terminal-proof failure ({:?}, sent={}, next={})\n",
+                                proof_error,
+                                j2.progress.sent(),
+                                j2.progress.next()
+                            );
                             self.retain(j2);
                             complete(done, j2, Err(proof_error));
                             self.fail_stop(proof_error, done);
