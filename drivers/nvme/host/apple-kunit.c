@@ -3,6 +3,7 @@
  * Included by apple.c: KUnit tests for Apple NVMe request handling.
  */
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
 
@@ -1429,6 +1430,101 @@ static void apple_nvme_test_inline_crypto_tcb(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(tcb._aes_unk, 0, sizeof(tcb._aes_unk)), NULL);
 }
 
+/*
+ * Two disables with no reset in between, as when a request times out on a
+ * controller that died: the one unfreeze of the reset lets I/O in again.
+ */
+static void apple_nvme_test_freeze_once(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct nvme_ctrl *ctrl = &ctx->anv->ctrl;
+	struct nvme_ns *ns = kunit_kzalloc(test, sizeof(*ns), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ns);
+	KUNIT_ASSERT_EQ(test, init_srcu_struct(&ctrl->srcu), 0);
+	INIT_LIST_HEAD(&ctrl->namespaces);
+	ns->queue = ctx->q;
+	list_add_tail_rcu(&ns->list, &ctrl->namespaces);
+
+	WRITE_ONCE(ctrl->state, NVME_CTRL_LIVE);
+	apple_nvme_start_freeze(ctx->anv);
+	WRITE_ONCE(ctrl->state, NVME_CTRL_RESETTING);
+	apple_nvme_start_freeze(ctx->anv);
+	KUNIT_EXPECT_EQ(test, ctx->q->mq_freeze_depth, 1);
+
+	nvme_unfreeze(ctrl);
+	KUNIT_EXPECT_EQ(test, ctx->q->mq_freeze_depth, 0);
+	/* Let the queue go away even if the count was wrong. */
+	while (ctx->q->mq_freeze_depth)
+		blk_mq_unfreeze_queue_non_owner(ctx->q);
+
+	list_del_rcu(&ns->list);
+	cleanup_srcu_struct(&ctrl->srcu);
+}
+
+struct apple_nvme_test_sleep {
+	struct apple_nvme anv;
+	enum nvme_ctrl_state end_state;
+	bool reset_done;
+	bool stopped;
+	bool stopped_early;
+};
+
+static void apple_nvme_test_slow_reset(struct work_struct *work)
+{
+	struct apple_nvme_test_sleep *s =
+		container_of(work, struct apple_nvme_test_sleep, anv.ctrl.reset_work);
+
+	msleep(100);
+	WRITE_ONCE(s->anv.ctrl.state, s->end_state);
+	WRITE_ONCE(s->reset_done, true);
+}
+
+/* Ends the suspend here: the rest of it needs the coprocessor. */
+static int apple_nvme_test_sleep_disable(struct apple_nvme *anv, bool shutdown)
+{
+	struct apple_nvme_test_sleep *s =
+		container_of(anv, struct apple_nvme_test_sleep, anv);
+
+	s->stopped = true;
+	s->stopped_early = !READ_ONCE(s->reset_done);
+	return -EIO;
+}
+
+/*
+ * Pre-M4: a sleep right after a wake lets the reset of that wake finish
+ * before it stops the controller, and is refused if the reset left it down.
+ */
+static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
+{
+	struct apple_nvme_test_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "nvme-apple-sleep");
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	s->anv.hw = &apple_nvme_t8103_hw;
+	s->anv.dev = dev;
+	dev_set_drvdata(dev, &s->anv);
+	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_sleep_disable);
+
+	s->end_state = NVME_CTRL_LIVE;
+	WRITE_ONCE(s->anv.ctrl.state, NVME_CTRL_RESETTING);
+	queue_work(system_dfl_wq, &s->anv.ctrl.reset_work);
+	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, s->stopped);
+	KUNIT_EXPECT_FALSE(test, s->stopped_early);
+	flush_work(&s->anv.ctrl.reset_work);
+
+	s->stopped = false;
+	s->end_state = NVME_CTRL_CONNECTING;
+	queue_work(system_dfl_wq, &s->anv.ctrl.reset_work);
+	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, s->stopped);
+	flush_work(&s->anv.ctrl.reset_work);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -1450,6 +1546,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
 	KUNIT_CASE(apple_nvme_test_detach_genpd_null_and_idempotent),
 	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
+	KUNIT_CASE(apple_nvme_test_freeze_once),
+	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
 	{}
 };
 
