@@ -1797,7 +1797,8 @@ ASAHI_TESTS = {
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't604x-pcie-port-setup-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-restore', 'ignore-busy', 'accept-missing-table',
-                                   'leave-writes-open', 'drop-port-words'), []),
+                                   'leave-writes-open', 'drop-port-table',
+                                   'drop-port-words'), []),
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]

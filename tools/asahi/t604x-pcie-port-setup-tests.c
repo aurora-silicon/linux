@@ -204,7 +204,8 @@ static const struct hw_info hw = { .s2r_rc_setup = true, .port_perst = 0x82c };
 static struct pci_config_window cfg = { (char *)ecam };
 static struct apple_pcie pcie = { &host, &hw, &cfg };
 
-static struct apple_pcie_port cycle(void)
+/* @t6041: its sleep driver brings the clocks and PERST back, but not the setup words */
+static struct apple_pcie_port cycle_as(bool t6041)
 {
 	struct apple_pcie_port port = { .pcie = &pcie, .base = (char *)regs, .phy = (char *)phy,
 					.idx = 1 };
@@ -218,9 +219,17 @@ static struct apple_pcie_port cycle(void)
 	t6040_gp_port_stop(&s, 0);
 	assert(!(PORT(0x82c) & 1) && !(PORT(0x800) & 1));
 	power_loss();
+	if (t6041)
+		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
+			s.gp_words_saved[0][w] = PORT(t6040_gp_port_words[w]);
 	t6040_gp_pcie_clk(&s);
 	assert(!s.gp_clk_timeouts && !late_words);
 	return port;
+}
+
+static struct apple_pcie_port cycle(void)
+{
+	return cycle_as(false);
 }
 
 int main(void)
@@ -237,6 +246,12 @@ int main(void)
 	assert(((DBI(0x80c) >> 8) & 0x1f) == 1 && (DBI(0x8c4) & 0x3000000) == 0x3000000);
 	assert(DBI(0xb80) == 0x1f0000 && (DBI(0xa0) & 0xf) == 2 && ((DBI(0x9c) >> 1) & 0x3f) == 3);
 	assert((eq[0] & 0xffff0f) == 1 && (eq[1] & 0xffff0f) == 1 && !(DBI(0x8bc) & 1));
+
+	/* T6041: the host writes the port's own table */
+	port = cycle_as(true);
+	assert(!(PORT(0x140) & 1));
+	assert(!apple_pcie_hib_port_start(&pcie, &port) && started && !limits_after_start);
+	assert(!warned && (PORT(0x140) & 1) && (DBI(0x7c) & 0x3ff) == 0x12);
 
 	/* Link busy: nothing written to the root port */
 	port = cycle();
@@ -261,6 +276,6 @@ int main(void)
 	assert(!port.saved_rc_valid && !apple_pcie_hib_port_start(&pcie, &port) && started);
 	assert(warned == 1 && (DBI(0x7c) & 0x3ff) == 0x44);
 
-	puts("T604x PCIe port setup: 5 cases passed");
+	puts("T604x PCIe port setup: 6 cases passed");
 	return 0;
 }

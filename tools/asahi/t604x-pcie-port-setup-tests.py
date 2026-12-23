@@ -27,6 +27,9 @@ MUTATIONS = {
                     "!(val & PORT_LINKSTS_BUSY), 100, NEO_RC_POLL_US);\n\tif (0)\n"),
     "accept-missing-table": (PCIE, "\t\tif (!port->sleep_tables[i])\n\t\t\treturn;\n", ""),
     "leave-writes-open": (PCIE, "\trmw_clear(NEO_DBI_RO_WR_EN, dbi + NEO_DBI_RO_WR);\n}\n\n/*", "}\n\n/*"),
+    "drop-port-table": (PCIE, "\tapple_tunable_apply(port->base, port->sleep_tables[0]);\n"
+                        "\tapple_pcie_t8132_port_limits(port);\n",
+                        "\tapple_pcie_t8132_port_limits(port);\n"),
     "drop-port-words": (T6040, WORDS, "\t\t\t;\n"),
 }
 
@@ -73,7 +76,8 @@ def main() -> None:
         subprocess.run(
             ["cc", "-std=gnu11", "-Wall", "-Werror", *flags, str(c), "-o", str(exe)], check=True
         )
-        subprocess.run([str(exe)], check=True)
+        # The failed assertion is the result; a traceback here would read as a broken test.
+        sys.exit(1 if subprocess.run([str(exe)]).returncode else 0)
 
 
 if __name__ == "__main__":

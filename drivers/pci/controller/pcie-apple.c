@@ -6541,6 +6541,11 @@ static int apple_pcie_s2r_restore_rc(struct apple_pcie_port *port)
 		return ret;
 	if (readl(dbi) == U32_MAX)
 		return -ENODEV;
+	/*
+	 * The port's own table. The T6040 sleep driver has put its words back by now and this
+	 * writes nothing; T6041's doesn't.
+	 */
+	apple_tunable_apply(port->base, port->sleep_tables[0]);
 	apple_pcie_t8132_port_limits(port);
 	/*
 	 * The Gen3 table can't be read back here: the Gen4 one has switched the registers
@@ -6549,6 +6554,7 @@ static int apple_pcie_s2r_restore_rc(struct apple_pcie_port *port)
 	if (((readl(dbi + NEO_DBI_CAP_LNKCAP) ^ port->saved_lnkcap) &
 	     (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)) ||
 	    (readl(dbi + NEO_DBI_RO_WR) & NEO_DBI_RO_WR_EN) ||
+	    !apple_pcie_table_holds(port->base, port->sleep_tables[0]) ||
 	    !apple_pcie_table_holds(dbi, port->sleep_tables[1]) ||
 	    !apple_pcie_table_holds(dbi, port->sleep_tables[3]))
 		return -EIO;
