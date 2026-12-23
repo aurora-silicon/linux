@@ -2053,15 +2053,17 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
 
-	if (dev->mtu > TD_MSS_MAX)
-		features &= ~NETIF_F_ALL_TSO;
+	if (dev->mtu <= ETH_DATA_LEN)
+		return features;
 
-	if (dev->mtu > ETH_DATA_LEN) {
-		if (tp->mac_version > RTL_GIGA_MAC_VER_06)
-			features &= ~NETIF_F_ALL_TSO;
-		if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
-			features &= ~NETIF_F_CSUM_MASK;
-	}
+	/* The v3 path checks the actual MSS in rtl8169_features_check().
+	 * Small-MSS connections can still use TSO on a jumbo interface.
+	 */
+	if (tp->mac_version != RTL_GIGA_MAC_VER_80 &&
+	    (dev->mtu > TD_MSS_MAX || tp->mac_version > RTL_GIGA_MAC_VER_06))
+		features &= ~NETIF_F_ALL_TSO;
+	if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
+		features &= ~NETIF_F_CSUM_MASK;
 
 	return features;
 }
