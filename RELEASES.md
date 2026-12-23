@@ -35,7 +35,8 @@ For kernel release `<krel>` (also in the `kernel.release` asset):
 - `dtbs-<krel>.tar.zst`: all device trees built by the configuration
 - `config-<krel>`, `System.map-<krel>`
 - `module-signing-cert-<krel>.der`: the certificate the modules are signed with
-- `linux-aurora*-bin-*.pkg.tar.zst`: Arch Linux packages from `make pacman-pkg`
+- `linux-aurora*-bin-*.pkg.tar.zst`: Arch Linux packages from `make pacman-pkg`,
+  with the plain `Image` as `vmlinuz`
 - `source.commit`, `SHA256SUMS`
 
 The configuration is the fleet configuration: `make aurora_defconfig asahi.config`
