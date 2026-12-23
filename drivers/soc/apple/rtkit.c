@@ -2010,14 +2010,6 @@ static int apple_rtkit_m5_saved_recv(struct apple_rtkit *rtk, struct apple_mbox_
 	return apple_mbox_recv_nowait(rtk->mbox, msg);
 }
 
-static int apple_rtkit_m5_saved_waiting(struct apple_rtkit *rtk)
-{
-#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
-	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_m5_saved_waiting, rtk);
-#endif
-	return apple_mbox_recv_waiting(rtk->mbox);
-}
-
 static int apple_rtkit_m5_saved_post(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
 {
 #if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
@@ -2135,22 +2127,12 @@ int apple_rtkit_m5_saved_send(struct apple_rtkit *rtk, u64 message)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_send);
 
-/* With @keep, and a notification taken in this scope: 1 once a message waits, and it is left. */
-static int apple_rtkit_m5_saved_wait_ap(struct apple_rtkit *rtk, u64 *ack, bool keep)
+static int apple_rtkit_m5_saved_wait_ap(struct apple_rtkit *rtk, u64 *ack)
 {
 	int i, ret;
 
 	for (i = 0; i < APPLE_RTKIT_M5_LOOPS; i++) {
-		if (keep && rtk->m5_saved.notification) {
-			ret = apple_rtkit_m5_saved_waiting(rtk);
-			if (ret > 0) {
-				if (ack)
-					*ack = rtk->m5_saved.stamp();
-				return 1;
-			}
-		} else {
-			ret = apple_rtkit_m5_saved_poll(rtk);
-		}
+		ret = apple_rtkit_m5_saved_poll(rtk);
 		if (ret < 0) {
 			dev_err(rtk->dev, "RTKit: AP power state %u: poll error %d after %d polls\n",
 				rtk->m5_saved.ap_target, ret, i);
@@ -2171,7 +2153,8 @@ static int apple_rtkit_m5_saved_wait_ap(struct apple_rtkit *rtk, u64 *ack, bool 
 	return -ETIMEDOUT;
 }
 
-static int apple_rtkit_m5_saved_ap_post(struct apple_rtkit *rtk, bool on, u64 *sent)
+int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
+				u64 *sent, u64 *ack)
 {
 	unsigned int target = on ? APPLE_RTKIT_PWR_STATE_ON : APPLE_RTKIT_PWR_STATE_IDLE;
 	struct apple_mbox_msg msg = {
@@ -2186,7 +2169,7 @@ static int apple_rtkit_m5_saved_ap_post(struct apple_rtkit *rtk, bool on, u64 *s
 		return -EINVAL;
 	/* A timeout is not cancellation. Reconcile the old target first. */
 	if (rtk->m5_saved.ap_pending) {
-		ret = apple_rtkit_m5_saved_wait_ap(rtk, NULL, false);
+		ret = apple_rtkit_m5_saved_wait_ap(rtk, NULL);
 		if (ret)
 			return ret;
 	}
@@ -2201,31 +2184,9 @@ static int apple_rtkit_m5_saved_ap_post(struct apple_rtkit *rtk, bool on, u64 *s
 		smp_store_release(&rtk->m5_saved.ap_pending, false);
 		return ret;
 	}
-	return 0;
-}
-
-int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
-				  u64 *sent, u64 *ack)
-{
-	int ret = apple_rtkit_m5_saved_ap_post(rtk, on, sent);
-
-	return ret ?: apple_rtkit_m5_saved_wait_ap(rtk, ack, false);
+	return apple_rtkit_m5_saved_wait_ap(rtk, ack);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_ap_power);
-
-/*
- * What wakes the SoC is a message that waits in the outbox. A notification this scope has taken
- * can't do that any more, and with it still pending the answer to AP IDLE is left there instead.
- * A log word the firmware put in front of the answer does as well. The next AP power request
- * takes whatever was left before it posts.
- */
-int apple_rtkit_m5_saved_ap_idle(struct apple_rtkit *rtk, u64 *sent, u64 *ack)
-{
-	int ret = apple_rtkit_m5_saved_ap_post(rtk, false, sent);
-
-	return ret ?: apple_rtkit_m5_saved_wait_ap(rtk, ack, true);
-}
-EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_ap_idle);
 
 static int apple_rtkit_poll_handshake(struct apple_rtkit *rtk, unsigned int timeout_ms)
 {
