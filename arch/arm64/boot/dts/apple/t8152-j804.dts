@@ -572,21 +572,12 @@
 	status = "okay";
 };
 
-/* The headphone jack codec. */
-&i2c1 {
-	power-domains = <&ps_i2c1>;
-	resets = <&ps_i2c1>;
-	status = "okay";
+/* The headphone jack. */
+#include "t8152-jack.dtsi"
 
-	/* Disabled until the sound card that uses it is described. */
-	jack_codec: codec@4b {
-		compatible = "cirrus,cs42l84";
-		reg = <0x4b>;
-		reset-gpios = <&pinctrl_ap 204 GPIO_ACTIVE_HIGH>;
-		interrupts-extended = <&pinctrl_ap 203 IRQ_TYPE_LEVEL_LOW>;
-		#sound-dai-cells = <0>;
-		status = "disabled";
-	};
+&sound_jack {
+	compatible = "apple,j804-macaudio-jack", "apple,macaudio";
+	model = "MacBook Pro J804 Jack";
 };
 
 /* The speaker amplifiers, described with the audio support. */
