@@ -2031,6 +2031,7 @@ SUITES = [
     ('fwabi-gpu-regslot-aurora-relative', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-relative'], KILL),
     ('fwabi-gpu-regslot-aurora-duplicate', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-duplicate'], KILL),
     ('fwabi-gpu-regslot-aurora-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-offset'], KILL),
+    ('fwabi-start-proof-kernel', FWABI, ['python3', '-I', '-B', 'start-proof-kernel-tests.py']),
     ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
     ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
     ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),
