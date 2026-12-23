@@ -11309,11 +11309,19 @@ mod tests {
         ctl.park_failed();
         checks!(matches!(ctl.state(), St::FailedPinned { reason: "park_failed" }),
                 !ctl.allows_open());
-        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY),
-             fw::kick_gate_sleep_step(false, false) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(false, true) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(true, false) => fw::KickGateStep::Keep,
-             fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
+        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
+    }
+
+    #[test]
+    fn test_kick_gate_during_sleep() {
+        use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
+        for drained in [false, true] {
+            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
+                 s(false, drained, A::ServeDrain) => K::Enter,
+                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+        }
+        // The drain waits for a render that waits for its tiler memory reply.
+        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
     }
 
     #[test]
