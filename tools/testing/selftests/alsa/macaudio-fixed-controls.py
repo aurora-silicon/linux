@@ -75,7 +75,7 @@ struct macaudio_snd_data {
  struct snd_ctl_file *spk_owner; struct snd_soc_card card;
  struct snd_kcontrol **spk_hpfs; unsigned int *spk_hpf_granted;
  unsigned int spk_nr_hpfs, spk_hpf_safe; struct snd_ctl_elem_value *spk_uval;
- bool spk_granted; int spk_iface;
+ bool spk_granted, spk_route_moved; int spk_iface;
 };
 /* MACAUDIO_SPK_IFACE_LEASE: the sense switches are the lease owner's */
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma) { return ma->spk_iface == 1; }
