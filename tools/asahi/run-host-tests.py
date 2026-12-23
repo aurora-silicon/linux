@@ -739,6 +739,11 @@ ASAHI_TESTS = {
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
     'sio-engine-reset-tests.py': [([], PASS)],
+    'pmp-t8103-sram-tests.py': [([], PASS)]
+        + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
+                                   'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
+                                   'skip-noreply-poll', 'skip-noreply-room',
+                                   'drop-resume-error-latch'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
@@ -1534,7 +1539,9 @@ ASAHI_TESTS = {
                                    'fallback-any-error', 'drop-precheck-priority'), []),
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
-        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
+        + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
+                                   'pmp-error-ignored', 'pmp-stopped-ignored',
+                                   'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
