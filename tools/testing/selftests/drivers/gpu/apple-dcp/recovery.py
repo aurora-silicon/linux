@@ -28,7 +28,7 @@ def check(root, output):
     corrected=corrected.replace('    old->cmd_tag=1;\n','')
 
     afk=(root/'drivers/gpu/drm/apple/afk.c').read_text()
-    sender=extract(afk,'static int afk_send_command_timeout_len(')
+    sender=extract(afk,'int afk_send_command_timeout_len(')
     # The legacy reply-length variant moved the sender body into
     # afk_send_command_common(); afk_send_command_timeout_len() wraps it.
     if 'static int afk_send_command_common(' in afk:

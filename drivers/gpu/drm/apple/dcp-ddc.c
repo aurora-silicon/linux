@@ -195,10 +195,11 @@ struct i2c_adapter *apple_ddc_create(struct drm_device *drm,
 	ddc->adapter.algo = &apple_ddc_algorithm;
 	ddc->adapter.dev.parent = drm->dev;
 	/*
-	 * Informational for i2c-dev users: the DCPAV call has its own timeout
-	 * (a call the sink does not answer takes about a second).
+	 * Informational for i2c-dev users: the DCPAV call waits up to
+	 * DCPAV_I2C_TIMEOUT_MS so it does not undercut firmware's DP AUX
+	 * retry timeout (~6.1 s on T8122 fw 27.2) when a sink does not answer.
 	 */
-	ddc->adapter.timeout = 2 * HZ;
+	ddc->adapter.timeout = msecs_to_jiffies(DCPAV_I2C_TIMEOUT_MS);
 	ddc->adapter.retries = 0;
 	snprintf(ddc->adapter.name, sizeof(ddc->adapter.name), "apple-dcp DDC %s", port);
 	i2c_set_adapdata(&ddc->adapter, ddc);

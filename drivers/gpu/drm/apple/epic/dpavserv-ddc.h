@@ -32,6 +32,19 @@
 /* DDC/CI messages are at most 39 bytes; an EDID block is 128. */
 #define DCPAV_I2C_MAX_DATA		128
 #define DCPAV_I2C_MSG_MAX		(DCPAV_I2C_HEADER + DCPAV_I2C_MAX_DATA)
+/*
+ * An unanswered DDC/CI transfer over DP AUX can take up to ~6.1 s in DCP
+ * firmware (measured via AFK traces on T8122 fw 27.2) before returning a
+ * non-zero firmware status; keep the host AFK wait well above that so slow
+ * or unanswered transfers do not time out at 1 s and leak AFK slots.
+ */
+#define DCPAV_I2C_TIMEOUT_MS		10000
+
+static inline unsigned int dcpav_i2c_timeout_ms(unsigned int service_timeout_ms)
+{
+	return service_timeout_ms > DCPAV_I2C_TIMEOUT_MS ?
+	       service_timeout_ms : DCPAV_I2C_TIMEOUT_MS;
+}
 
 #define DCPAV_I2C_W_STATUS		0x40
 #define DCPAV_I2C_W_CHIP		0x50

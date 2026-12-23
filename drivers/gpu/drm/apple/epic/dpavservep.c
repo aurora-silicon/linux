@@ -860,6 +860,7 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 	size_t received = 0;
 	u32 retcode = 0;
 	u64 epoch;
+	unsigned int timeout_ms;
 	int size, transport, ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcpavserv_i2c, dcp, read, chip, offset, data, len);
@@ -885,15 +886,21 @@ int dcpavserv_i2c(struct apple_dcp *dcp, bool read, u8 chip, u8 offset,
 	if (!service)
 		return -ENODEV;
 
+	timeout_ms = dcpav_i2c_timeout_ms(afk_service_timeout_ms(service));
 	if (service->ep->wire_v2)
-		transport = afk_send_command_len(service, EPIC_SUBTYPE_STD_SERVICE,
-						 msg, size, reply, size, &retcode,
-						 &received);
+		transport = afk_send_command_timeout_len(service,
+							 EPIC_SUBTYPE_STD_SERVICE,
+							 msg, size, reply, size,
+							 &retcode, timeout_ms,
+							 &received);
 	else
-		transport = afk_send_command_with_reply_len(service,
-							    EPIC_SUBTYPE_STD_SERVICE,
-							    msg, size, reply, size,
-							    &retcode, &received);
+		transport = afk_send_command_timeout_with_reply_len(service,
+								    EPIC_SUBTYPE_STD_SERVICE,
+								    msg, size,
+								    reply, size,
+								    &retcode,
+								    timeout_ms,
+								    &received);
 	ret = dcpav_i2c_result(transport, retcode, reply, received, read, data, len);
 
 	scoped_guard(mutex, &dcp->dcpavserv.lock) {

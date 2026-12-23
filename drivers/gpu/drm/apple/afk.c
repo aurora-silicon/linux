@@ -4001,10 +4001,10 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				   size_t *reply_len, struct afk_ticket *ticket,
 				   bool service_call, bool nowait);
 
-static int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
-					const void *payload, size_t payload_len,
-					void *output, size_t output_len, u32 *retcode,
-					unsigned int timeout_ms, size_t *received)
+int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
+				 const void *payload, size_t payload_len,
+				 void *output, size_t output_len, u32 *retcode,
+				 unsigned int timeout_ms, size_t *received)
 {
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, timeout_ms,
@@ -4683,15 +4683,29 @@ int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
 	return ret;
 }
 
-int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
-		const void *payload, size_t payload_len, void *output,
-		size_t output_len, u32 *retcode, size_t *reply_len)
+int afk_send_command_timeout_with_reply_len(struct apple_epic_service *service,
+					    u8 type, const void *payload,
+					    size_t payload_len, void *output,
+					    size_t output_len, u32 *retcode,
+					    unsigned int timeout_ms,
+					    size_t *reply_len)
 {
 	if (!reply_len)
 		return -EINVAL;
 	return afk_send_command_common(service, type, payload, payload_len,
-				       output, output_len, retcode, MSEC_PER_SEC,
+				       output, output_len, retcode, timeout_ms,
 				       NULL, reply_len, NULL, false, false);
+}
+
+int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
+				    const void *payload, size_t payload_len,
+				    void *output, size_t output_len,
+				    u32 *retcode, size_t *reply_len)
+{
+	return afk_send_command_timeout_with_reply_len(service, type, payload,
+						       payload_len, output,
+						       output_len, retcode,
+						       MSEC_PER_SEC, reply_len);
 }
 
 int afk_service_call_with_reply_len(struct apple_epic_service *service,

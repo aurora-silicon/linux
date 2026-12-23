@@ -310,6 +310,22 @@ static void dpavddc_xfer_drm_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.calls, 1U);
 }
 
+static void dpavddc_timeout_budget(struct kunit *test)
+{
+	struct drm_device *drm;
+	struct apple_connector *con;
+	struct i2c_adapter *adap = dpavddc_setup_adapter(test, &drm, &con);
+
+	KUNIT_EXPECT_GT(test, DCPAV_I2C_TIMEOUT_MS, MSEC_PER_SEC);
+	KUNIT_EXPECT_EQ(test, dcpav_i2c_timeout_ms(0), DCPAV_I2C_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, dcpav_i2c_timeout_ms(MSEC_PER_SEC),
+			DCPAV_I2C_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, dcpav_i2c_timeout_ms(DCPAV_I2C_TIMEOUT_MS + 1000),
+			DCPAV_I2C_TIMEOUT_MS + 1000);
+	KUNIT_EXPECT_EQ(test, adap->timeout,
+			(int)msecs_to_jiffies(DCPAV_I2C_TIMEOUT_MS));
+}
+
 static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_write_layout),
 	KUNIT_CASE(dpavddc_read_layout),
@@ -318,6 +334,7 @@ static struct kunit_case dpavddc_test_cases[] = {
 	KUNIT_CASE(dpavddc_xfer_zero_msgs),
 	KUNIT_CASE(dpavddc_xfer_null_dcp),
 	KUNIT_CASE(dpavddc_xfer_drm_unplug),
+	KUNIT_CASE(dpavddc_timeout_budget),
 	{}
 };
 
