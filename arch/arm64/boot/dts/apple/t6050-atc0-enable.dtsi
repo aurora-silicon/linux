@@ -6,7 +6,8 @@
  * right ports are. For K114c, K114s, K116c, K116s and J716s; J714s hands the port over with its
  * own group instead. The nodes are in t6050-atc0.dtsi; the K114sAP and K116sAP ADTs have the
  * J714sAP's values for every ATC0 node except the PHY's PLL calibration tables, which the boot
- * loader exports for this machine, and the 16-inch boards' CIO RX_TOP tunables (below).
+ * loader exports for this machine, and the CIO RX_TOP tunables, which the board files set where
+ * they are known.
  *
  * This is also Apple's debug (DFU) port and the boot loader's debug link (the DockChannel
  * console and, on request, its USB proxy). On a debug boot the boot loader keeps the port for
@@ -125,14 +126,3 @@
 	gpio-reserved-ranges = <0 77>, <78 7>;
 	status = "okay";
 };
-
-#if defined(T6050_K116C) || defined(T6050_K116S)
-/*
- * The 16-inch boards' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0
- * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.
- */
-&atc0_phy {
-	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
-	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
-};
-#endif

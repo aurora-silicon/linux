@@ -4,6 +4,8 @@
 #ifndef __APPLE_DCP_H__
 #define __APPLE_DCP_H__
 
+#include <linux/of.h>
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
@@ -248,10 +250,42 @@ void dcp_unregister(void);
 int __init dcp_audio_register(void);
 void dcp_audio_unregister(void);
 
-int apple_j613_25g83_coldplug(void);
 unsigned int apple_j613_25g83_clock_hz(void);
-/* A J613, or a J615 whose boot loader carries the experimental opt-in. */
-bool apple_t8122_25g83_board(void);
+
+enum t8122_25g83_panel {
+	T8122_25G83_PANEL_13,
+	T8122_25G83_PANEL_15,
+};
+
+int apple_t8122_25g83_panel(struct device_node *np, enum t8122_25g83_panel *panel);
+bool apple_t8122_25g83_mapped(struct device_node *display, struct device_node *piodma,
+			      struct device_node *dcp);
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
+int apple_j613_25g83_coldplug(void);
+bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+				enum dcp_firmware_version *version);
+bool dcp_ext26_admitted(struct device_node *np);
+#else
+static inline int apple_j613_25g83_coldplug(void)
+{
+	return 0;
+}
+
+/* Refuse the profile here, or its DCP would be driven with another ABI. */
+static inline bool apple_t8122_25g83_firmware(struct device_node *np, const char *compat,
+					      enum dcp_firmware_version *version)
+{
+	if (!of_property_present(np, "apple,j613-25g83-profile"))
+		return false;
+	*version = DCP_FIRMWARE_UNKNOWN;
+	return true;
+}
+
+static inline bool dcp_ext26_admitted(struct device_node *np)
+{
+	return false;
+}
+#endif
 
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
@@ -281,6 +315,7 @@ bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 swap_id);
 int dcp_peer_stop_26_6(struct apple_dcp *dcp);
 void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
+void dcp_peer_drop(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 

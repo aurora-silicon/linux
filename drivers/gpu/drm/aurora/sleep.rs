@@ -22,9 +22,15 @@ pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
 pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
+// Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
+pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
 
 /// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
 pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
+    if spec.is_tier3() {
+        return SLEEP_F_CLASSIC | SLEEP_F_IDLE_OFF;
+    }
     let mut flags = 0u32;
     if spec.is_classic() {
         flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
@@ -40,12 +46,20 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         } else if spec.is_m5_family() {
             flags |= SLEEP_F_COMMIT_RAISES;
         }
+        // The PMGR may still gate this GPU on its own: hold it on until its ASC has stopped.
+        if spec.is_sksm_v26b123() {
+            flags |= SLEEP_F_PREPARE_DISABLE_AUTO;
+        }
     }
     flags
 }
 
 /// Whether deep-sleep warm firmware restart is supported on `spec`.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
+    if spec.is_tier3() {
+        return spec.sleep_stop == SleepStop::Commit
+            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE);
+    }
     if spec.is_classic() {
         if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
             return false;
@@ -66,6 +80,12 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
                 || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
+    } else if spec.is_sksm_v26b123() {
+        // Same firmware protocol on T6041: off there until one has slept with this code.
+        spec.chip_id == 0x6040
+            && spec.hal_gen == 200
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && !spec.has_flag(CHIP_F_DUAL_ASC)
     } else {
         spec.is_m5_family()
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
@@ -85,6 +105,9 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
+    if spec.is_tier3() {
+        return asc >= (regs::ASC_CPU_STATUS + 4) as u64;
+    }
     if spec.is_classic() {
         let asc_ok = asc >= (regs::ASC_CPU_STATUS + 4) as u64;
         if let Some(sram) = spec.sleep_sram {
@@ -129,6 +152,8 @@ pub(crate) enum WakeStep {
 pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
     let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+    let dual = spec.has_flag(CHIP_F_DUAL_ASC);
+    let power_on_done = !spec.is_sksm_v26b123();
 
     run(Raise)?;
     if bridge {
@@ -140,10 +165,17 @@ pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result
     if bridge {
         run(Rings)?;
     }
-    run(Restart(Asc::Gfx1))?;
+    if dual {
+        run(Restart(Asc::Gfx1))?;
+    }
     run(Restart(Asc::Gfx))?;
-    run(PowerOnDone(Asc::Gfx))?;
-    run(PowerOnDone(Asc::Gfx1))
+    if power_on_done {
+        run(PowerOnDone(Asc::Gfx))?;
+        if dual {
+            run(PowerOnDone(Asc::Gfx1))?;
+        }
+    }
+    Ok(())
 }
 
 const FABRIC_BASE: usize = 0x0100_0000;
@@ -414,6 +446,13 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
+    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
+    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    #[inline]
+    pub(crate) const fn is_parked(&self) -> bool {
+        matches!(self.state, StageAState::Stopped { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
@@ -503,6 +542,12 @@ impl StageAController {
         cur_resume_count: u64,
     ) -> Result<PrepareAction> {
         self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
+    }
+
+    /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
+    /// `can_stop` is its `allow_auto_live`.
+    pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
+        self.allows_open() && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine

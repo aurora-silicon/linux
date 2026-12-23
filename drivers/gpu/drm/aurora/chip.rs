@@ -8,9 +8,12 @@ use crate::regs;
 use crate::shim;
 use crate::t6040_v26b123 as v;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use kernel::alloc::flags::GFP_KERNEL;
+use kernel::alloc::KBox;
 use kernel::bindings;
 use kernel::error::code::{EINVAL, ENODEV};
-use kernel::prelude::CStr;
+use kernel::init::InPlaceInit;
+use kernel::prelude::{init, CStr};
 use kernel::uapi;
 
 pub(crate) const PAGE_SHIFT: u32 = 14;
@@ -29,6 +32,10 @@ pub(crate) const MAX_QUEUE_POOL: u32 =
     } else {
         crate::fw::SKSM_COMP_GRAPH_SLOTS
     } as u32;
+/// Tier 3 (G13/G14 firmware 27.2) multiplexes all open queues over shared firmware rings
+/// rather than holding a per-queue hardware compute QID, so it is bounded by host ring memory
+/// rather than `MAX_QUEUE_POOL`.
+pub(crate) const TIER3_QUEUE_LIMIT: u32 = 256;
 pub(crate) const MAX_IN_FLIGHT: u32 = 64;
 pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
@@ -110,6 +117,9 @@ pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
+/// Enable Classic multi-cluster vertex clustering (mode 1: 32x32 1x utiles) by default when
+/// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster only).
+pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u32 = 1 << 31;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
 /// powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -244,7 +254,7 @@ pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 8;
 pub(crate) struct ClassicHandoff {
     pub(crate) property: &'static CStr,
     pub(crate) version: u32,
-    pub(crate) compat: [u32; 2],
+    pub(crate) compat: Option<[u32; 2]>,
     pub(crate) seg_flags: [u32; 3],
 }
 
@@ -255,6 +265,8 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Native display supplier, if described by this family of device trees.
+    pub(crate) display_compatible: Option<&'static CStr>,
     /// Where on the PPL handoff page a firmware that powers the GPU off while idle records
     /// whether it is powered; `None` where it publishes no such byte (stock g16/hw.rs
     /// `FwLayout::powered`).
@@ -294,6 +306,8 @@ pub(crate) struct ClassicLayout {
     pub(crate) supports_render_scs: bool,
     /// Base compute UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C).
     pub(crate) compute_seeds: u32,
+    /// Base render UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C/D).
+    pub(crate) render_seeds: u32,
     /// Preemption buffer saved-state tail offset (`0xd80 + 0x700 * clusters`).
     pub(crate) compute_preempt_tail: u64,
     /// Compute preemption buffer size (`0x4000` for <=4 clusters, `0x8000` for 8 clusters).
@@ -312,9 +326,21 @@ pub(crate) struct ClassicLayout {
     pub(crate) fs_uma_ptc: u64,
 }
 
+const G16_HANDOFF: ClassicHandoff = ClassicHandoff {
+    property: c"apple,g16-handoff-version",
+    version: 2,
+    compat: Some([27, 2]),
+    seg_flags: [0x1, 0x10, 0x0],
+};
+
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
-    handoff: None,
+    // Aura's M4 loader publishes the segment layout without apple,firmware-compat.
+    handoff: Some(ClassicHandoff {
+        compat: None,
+        ..G16_HANDOFF
+    }),
+    display_compatible: Some(c"apple,t8132-display-subsystem"),
     handoff_powered: Some(CLASSIC_HANDOFF_POWERED),
     tx_ring_header: false,
     main_core_slots: None,
@@ -332,6 +358,7 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1480,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0xf400, 0x1e800, 0x1f000],
@@ -352,10 +379,9 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: Some(ClassicHandoff {
         property: c"apple,m3-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
+        ..G16_HANDOFF
     }),
+    display_compatible: Some(c"apple,t8122-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: false,
     main_core_slots: None,
@@ -373,6 +399,7 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 128,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -385,7 +412,8 @@ pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
 
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
-    handoff: None,
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6030-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(20),
@@ -403,6 +431,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 1024,
     supports_render_scs: true,
     compute_seeds: 8192,
+    render_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -419,12 +448,8 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
 /// +0x3020 total power object size), and four-cluster compute/FS scaling words.
 pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15C_27_2,
-    handoff: Some(ClassicHandoff {
-        property: c"apple,g16-handoff-version",
-        version: 2,
-        compat: [27, 2],
-        seg_flags: [0x1, 0x10, 0x0],
-    }),
+    handoff: Some(G16_HANDOFF),
+    display_compatible: Some(c"apple,t6031-display-subsystem"),
     handoff_powered: None,
     tx_ring_header: true,
     main_core_slots: Some(40),
@@ -442,6 +467,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     max_mesh_workgroups: 0,
     supports_render_scs: false,
     compute_seeds: 32768,
+    render_seeds: 32768,
     compute_preempt_tail: 0x2980,
     compute_preempt_bytes: 0x4000,
     compute_ctx_offs: [0, 0x3c400, 0x78800, 0x7a800],
@@ -457,6 +483,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
 /// Eight cluster voltage lanes, two-die CS/AFR tables, 8-cluster preemption tail
 /// (0xd80 + 8 * 0x700 = 0x4580, 32 KiB buffer) and 1 MiB compute context store.
 pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
+    display_compatible: None,
     main_core_slots: Some(80),
     voltage_lanes: 8,
     aux_dies: 2,
@@ -498,10 +525,16 @@ pub(crate) struct ChipSpec {
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
     /// Classic: compute pipes one VM may have compute in flight on at once, stock's
-    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on the T6030, where a VM's compute
-    /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
-    /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
+    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on multi-cluster Classic G15
+    /// GPUs (T6030/T6031/T6032/T6034), where a VM's compute on two pipes at once stalls one of
+    /// them and firmware recovers the GPU about half a second later (linux#5416); stock's
+    /// `MAX_VM_COMPUTE_PIPES`, 2, on single-cluster Classic GPUs (T8122, T8132). 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Whether a render can overlap a long compute dispatch in the same VM.
+    /// Matches the Classic scheduler policy in drm/asahi/g16/hw.rs.
+    pub(crate) render_beside_long_compute: bool,
+    /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
+    pub(crate) fault_banks: u8,
     pub(crate) max_power_budget: u32,
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
@@ -1414,8 +1447,10 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
 ];
 
 /// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// and detailed TA/CL progress sampler (0x232 at +0x9ac).
-static J873_REGION_C_WORDS: [(usize, u32); 8] = [
+/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
+/// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
+static J873_REGION_C_WORDS: [(usize, u32); 9] = [
     (0x0030, 0),
     (0x0088, 0x8f16),
     (0x008c, 1300),
@@ -1423,6 +1458,7 @@ static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x009c, 1300),
     (0x07c8, 1500),
     (0x07e4, 0x3f4c_cccd),
+    (0x09a4, 1000),
     (0x09ac, 0x0232),
 ];
 
@@ -1596,6 +1632,11 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    const fn with_render_beside_long_compute(mut self) -> Self {
+        self.render_beside_long_compute = true;
+        self
+    }
+
     pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
         self.sleep_stop = SleepStop::Prepare;
         self.sleep_sram = Some(sram);
@@ -1643,9 +1684,28 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
     }
 
+    /// Whether the queues of a VM share one Classic compute pipe. Where the firmware runs one
+    /// compute pipe per VM (`vm_compute_pipes`), work on a second pipe has to wait on the host
+    /// until the first is empty; on one pipe the ring orders it (stock `choose_compute_pipe`,
+    /// g16/engine.rs).
+    #[inline]
+    pub(crate) const fn shares_vm_compute_pipe(&self) -> bool {
+        self.is_classic() && self.vm_compute_pipes == 1
+    }
+
     #[inline]
     pub(crate) const fn is_tier3(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
+    }
+
+    /// Device-wide queue pool size for `FileQuota` and `GET_INFO.max_queues`.
+    #[inline]
+    pub(crate) const fn queue_pool(&self) -> u32 {
+        if self.is_tier3() {
+            TIER3_QUEUE_LIMIT
+        } else {
+            MAX_QUEUE_POOL
+        }
     }
 
     /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
@@ -1663,7 +1723,10 @@ impl ChipSpec {
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {
-        self.is_classic_or_tier3() || matches!(self.cmd_abi, CmdAbi::SksmHal200 | CmdAbi::SksmHal300)
+        match self.cmd_abi {
+            CmdAbi::Classic => self.is_classic_or_tier3(),
+            CmdAbi::SksmHal200 | CmdAbi::SksmHal300 | CmdAbi::SksmHal400 => true,
+        }
     }
 
     #[inline]
@@ -1743,8 +1806,25 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn classic_render_seeds(&self) -> u32 {
+        self.classic_layout().render_seeds
+    }
+
+    #[inline]
     pub(crate) const fn classic_fs_uma_ptc(&self) -> u64 {
         self.classic_layout().fs_uma_ptc
+    }
+
+    /// Effective Classic multi-cluster vertex-clustering mode: negative parameter values (`-1`,
+    /// default) select this GPU's qualified default (`1` when `CHIP_F_DEFAULT_VERTEX_CLUSTERING`
+    /// is set, `0` otherwise), while non-negative values (`0..=3`) override it at boot or runtime.
+    #[inline]
+    pub(crate) const fn classic_vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            if self.has_flag(CHIP_F_DEFAULT_VERTEX_CLUSTERING) { 1 } else { 0 }
+        } else {
+            param as u32
+        }
     }
 
     /// Whether the GPU speaks the HAL300 / common 26B123 SKSM firmware protocol
@@ -1756,6 +1836,14 @@ impl ChipSpec {
         self.sched_tier == TIER_HAL300
     }
 
+    /// Whether the driver lowers the firmware's performance effort for work nobody waits for.
+    /// Not on G17P: at effort 0 its firmware takes loaded work down to the base state, where
+    /// concurrent geometry and tessellation work stalled until the firmware restarted the GPU.
+    #[inline]
+    pub(crate) const fn has_demand_effort(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
     /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
     #[inline]
     pub(crate) const fn is_g17p_silicon(&self) -> bool {
@@ -1763,6 +1851,22 @@ impl ChipSpec {
             Some(board) => board.g17p_regs,
             None => false,
         }
+    }
+
+    /// Whether the GPU exposes the M5 Region C host power budget and shared power-policy
+    /// primary limiter for the host thermal governor (real M5/G18G silicon, excluding G17P
+    /// silicon running the common 26B123 graph).
+    #[inline]
+    pub(crate) const fn has_m5_thermal_governor(&self) -> bool {
+        self.is_m5_family() && !self.is_g17p_silicon()
+    }
+
+    /// Whether the M5 shared power-policy block carries the GPU power draw word at
+    /// `M5_POLICY_GPU_POWER` (`0xad4`, multi-cluster M5 Pro/Max/Ultra only; single-cluster
+    /// common26 policy layouts omit it).
+    #[inline]
+    pub(crate) const fn has_m5_policy_gpu_power(&self) -> bool {
+        self.has_m5_thermal_governor() && !self.is_j813_forms()
     }
 
     /// Whether the GPU uses the J813 / Common 26B123 mailbox-only SKSM wire forms.
@@ -1810,20 +1914,20 @@ impl ChipSpec {
     }
 
     /// Whether renders participate in cross-queue firmware waits (both exporting fragment
-    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards only,
-    /// g17/runtime/backend.rs:187-203).
+    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards and chips with
+    /// `CHIP_F_RENDER_CROSS_WAITS`, g17/runtime/backend.rs:187-203).
     pub(crate) fn firmware_render_cross_waits(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
             || self.has_flag(CHIP_F_RENDER_CROSS_WAITS)
     }
 
     /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
-    /// G17P HAL200 (compute-to-compute, without M5's visible-completion requirement) and the
-    /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// Classic 27.2 (G15/G16), G17P HAL200 (compute-to-compute, without M5's visible-completion
+    /// requirement), and the M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
         if self.is_classic_or_tier3() {
-            return false;
+            return self.is_classic();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
     }
@@ -1833,6 +1937,23 @@ impl ChipSpec {
     /// (`compute_channels_per_owner`, g17/pairs.rs:69-92).
     pub(crate) fn compute_channels(&self) -> usize {
         self.m5.map_or(1, |board| usize::from(board.compute_channels))
+    }
+
+    /// Select the large parameter buffer profile shared by the four-cluster graphs.
+    pub(crate) fn wide_pb(&self, clusters: u32, cores: u32) -> bool {
+        self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
+    }
+
+    /// A physical second pair needs both the firmware wait path and attachment
+    /// tracking. Keep the capability off until the complete graph is qualified.
+    pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
+        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
+            && cores == 32 && clusters == 4 {
+            2
+        } else {
+            self.render_pairs()
+        }
     }
 
     /// Render pairs one command queue may run its renders on: its M5 board's
@@ -2439,6 +2560,7 @@ const fn classic_42(
     max_tile: u32,
     extra_flags: u32,
     vm_compute_pipes: u8,
+    fault_banks: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
     classic: &'static ClassicLayout,
@@ -2465,6 +2587,7 @@ const fn classic_42(
             | CHIP_F_PPL_MAGIC_V3
             | CHIP_F_CLASSIC_PM
             | CHIP_F_ADT_OPPS
+            | CHIP_F_ZLS_DEPTH_ONLY
             | extra_flags,
         feed_floor_pct: 100,
         gpu_bound_rx_util_min: None,
@@ -2476,6 +2599,8 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
+        render_beside_long_compute: false,
+        fault_banks,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2522,6 +2647,13 @@ const fn sksm_spec(
     aon_ptd_records: &'static [[u32; 3]],
     m5: Option<&'static M5Board>,
 ) -> ChipSpec {
+    /* The scratch model follows the register file: G17P registers under the HAL300 command layout
+     * take the Gen1 resource-list tier, and nothing else does. */
+    let g17p_regs = match m5 {
+        Some(board) => board.g17p_regs,
+        None => false,
+    };
+    assert!(matches!(rt_tier, crate::rt::Tier::Gen1Resources) == g17p_regs);
     ChipSpec {
         name,
         chip_id,
@@ -2547,6 +2679,8 @@ const fn sksm_spec(
         max_tile_buffer_bytes,
         max_mesh_workgroups,
         vm_compute_pipes: 0,
+        render_beside_long_compute: false,
+        fault_banks: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -2615,6 +2749,8 @@ const fn tier3_39(
         max_tile_buffer_bytes: 32768,
         max_mesh_workgroups: 0,
         vm_compute_pipes: 1,
+        render_beside_long_compute: false,
+        fault_banks: 0,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_39BIT,
@@ -2670,6 +2806,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         32768,
         CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
+        1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
         &CLASSIC_LAYOUT_G15G,
@@ -2683,12 +2820,14 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
+        2,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
         &CLASSIC_LAYOUT_G15S,
     )
+    .with_render_beside_long_compute()
     .with_sleep_prepare(SleepSram {
         offset: 0xd6_0000,
         save_len: 0x2_0000,
@@ -2704,12 +2843,14 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         HostBlockMode::MultiCluster3,
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        CHIP_F_NO_VERTEX_CLUSTERING,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G15D (M3 Ultra)",
         0x6032,
@@ -2719,8 +2860,9 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        CHIP_F_NO_VERTEX_CLUSTERING,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15D,
         &CLASSIC_LAYOUT_G15D,
@@ -2734,12 +2876,14 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         32768,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
-        CLASSIC_VM_COMPUTE_PIPES as u8,
+        CHIP_F_NO_VERTEX_CLUSTERING,
+        1,
+        2,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
-    ),
+    )
+    .with_render_beside_long_compute(),
     classic_42(
         "Apple G16G (M4)",
         0x8132,
@@ -2754,9 +2898,9 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_PMP_GPU_PREP
             | CHIP_F_IDLE_POWER_OFF
             | CHIP_F_INC_PER_BINDING
-            | CHIP_F_SOFT_FAULTS_DEFAULT
-            | CHIP_F_ZLS_DEPTH_ONLY,
+            | CHIP_F_SOFT_FAULTS_DEFAULT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
+        8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
         &CLASSIC_LAYOUT_G16G,
@@ -2783,7 +2927,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_MERGED,
         u32::MAX,
         0,
-        32768,
+        /* 48 KiB tile buffer, matching G16G (M4), G16C (M4 Max), and G17P. */
+        49152,
         256,
         5,
         62,
@@ -2869,7 +3014,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         200,
         TIER_HAL300,
         CmdAbi::SksmHal300,
-        crate::rt::Tier::M5,
+        crate::rt::Tier::Gen1Resources,
         CHIP_F_DUAL_ASC
             | CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES
@@ -3012,7 +3157,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &AON_PTD_J813,
         Some(&M5_J813),
     ),
-    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    /* M5 (T8142, G17G, 13-state profile) selected when `operating-points-v2` has 14 entries. */
     sksm_spec(
         "Apple G17G (M5, J704)",
         0x8142,
@@ -3059,7 +3204,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         &KLPT_PREALLOC_M5,
         0xffff,
         1,
-        65536,
+        131072,
         0,
         5,
         62,
@@ -3116,14 +3261,16 @@ pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &
     spec
 }
 
-/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
-/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
-pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
-    if is_j704 {
-        &CHIPS[T8142_J704_IDX]
-    } else {
-        &CHIPS[T8142_J813_IDX]
-    }
+/// Select the T8142 GPU spec whose M5 profile matches `opp_count` entries in the GPU node's
+/// `operating-points-v2` table (including the off state: 13 for the 12-state fanless profile,
+/// 14 for the 13-state higher-current profile). Unsupported tables return `None` so probe fails
+/// closed.
+pub(crate) fn select_t8142_for_opp_count(opp_count: usize) -> Option<&'static ChipSpec> {
+    [&CHIPS[T8142_J813_IDX], &CHIPS[T8142_J704_IDX]]
+        .into_iter()
+        .find(|c| {
+            c.m5.is_some_and(|b| b.perf_state_count as usize + 1 == opp_count)
+        })
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
@@ -3164,6 +3311,15 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+        let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+        if spec.private_heap() {
+            limits.with_private_heap(self.total_system_ram)
+        } else {
+            limits
+        }
+    }
+
     pub(crate) fn discover(
         spec: &ChipSpec,
         sgx_base: *mut u8,
@@ -3318,7 +3474,7 @@ impl Topology {
             vm_kernel_min_size: spec.vm_kernel_min_size,
             sparse_ro_offset: spec.sparse_ro_offset,
             /* What one process can always hold (`file::may_take`). */
-            max_queues: MAX_QUEUE_POOL / 2,
+            max_queues: spec.queue_pool() / 2,
             max_in_flight: MAX_IN_FLIGHT,
             max_mesh_workgroups: spec.max_mesh_workgroups,
             min_submit_ring_bytes: MIN_RING_BYTES,
@@ -3358,7 +3514,7 @@ fn unpack_core_masks(t: &mut Topology, gpu_gen: u32, raw: &[u32; 3]) {
 
 /// Complete DT operating-point table (preserves all states including state 0 = off),
 /// including optional dual-lane M5 core/SRAM voltages and CS/AFR auxiliary OPP table.
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct OppTable {
     pub(crate) count: usize,
     pub(crate) lanes: usize,
@@ -3379,6 +3535,9 @@ pub(crate) struct OppTable {
     pub(crate) aux_freq_mhz: [u32; 16],
     pub(crate) aux_volt0_mv: [u32; 16],
     pub(crate) aux_volt1_mv: [u32; 16],
+    /// Whether `freq_mhz`..`sram1_mv` came from populated live DT `operating-points-v2` rows
+    /// rather than unfilled placeholders or the generic fallback table.
+    pub(crate) from_live_dt: bool,
     /// Classic ADT `cs-perf-states` and `afr-perf-states` tables (when present; 1 or 2 dies).
     pub(crate) cs_dies: usize,
     pub(crate) cs_count: usize,
@@ -3397,9 +3556,9 @@ pub(crate) struct OppTable {
     /// Machine ADT average power filter time constant in ms (`cpu-avg-limiter-input-tc`).
     pub(crate) avg_power_filter_tc_ms: u32,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
-    pub(crate) m5_rows: Option<M5PerfRows>,
+    pub(crate) m5_rows: Option<KBox<M5PerfRows>>,
     /// Validated v2 loader calibration for single-ASC T6040 (26B123) GPUs.
-    pub(crate) t6040_cal: Option<T6040Calibration>,
+    pub(crate) t6040_cal: Option<KBox<T6040Calibration>>,
 }
 
 /// Validated per-chip v2 calibration supplied by the boot loader for two-cluster T6040 GPUs
@@ -3450,11 +3609,13 @@ impl T6040Calibration {
     }
 
     /// Read and validate mandatory v2 calibration for a two-cluster T6040 GPU (stock
-    /// `Calibration::read` + `check_cores` + `check_perf_opps`, g17/calibration.rs).
-    pub(crate) fn load(
+    /// `Calibration::read` + `check_cores` + `check_perf_opps`, g17/calibration.rs),
+    /// populating the heap-allocated struct in place to keep probe stack usage small.
+    #[inline(never)]
+    pub(crate) fn load_boxed(
         dev: *mut bindings::device,
         topo: &Topology,
-    ) -> Result<Self, kernel::error::Error> {
+    ) -> Result<KBox<Self>, kernel::error::Error> {
         fn read<const N: usize>(
             dev: *mut bindings::device,
             name: &CStr,
@@ -3520,7 +3681,31 @@ impl T6040Calibration {
             return Err(EINVAL);
         }
 
-        let mut leakage = [0; 56];
+        let mut cal = KBox::init(
+            init!(Self {
+                clusters,
+                states_a,
+                states_b,
+                relative_a,
+                relative_b,
+                sram_min_mv: 810,
+                leakage: [0; 56],
+                max_power_mw,
+                core_mask,
+                active_mcc_mask: None,
+                aon_table: None,
+                opp_freq_mhz: [0; 16],
+                opp_volt_mv: [[0; 4]; 16],
+                cs_count: 0,
+                cs_freq_mhz: [0; 16],
+                cs_volt_mv: [0; 16],
+                afr_count: 0,
+                afr_freq_mhz: [0; 16],
+                afr_volt_mv: [0; 16],
+            }),
+            GFP_KERNEL,
+        )?;
+
         let mut valid = true;
         for (name, range) in [
             (c"apple,core-leak-coef", 0..clusters),
@@ -3528,7 +3713,7 @@ impl T6040Calibration {
             (c"apple,cs-leak-coef", 52..53),
             (c"apple,afr-leak-coef", 54..55),
         ] {
-            let values = &mut leakage[range];
+            let values = &mut cal.leakage[range];
             if shim::of_read_u32_array(dev, name, values) != 0 {
                 return Err(EINVAL);
             }
@@ -3540,7 +3725,7 @@ impl T6040Calibration {
             return Err(EINVAL);
         }
 
-        let (active_mcc_mask, aon_table) = if clusters == 4 {
+        if clusters == 4 {
             let [mask] = read(dev, c"apple,active-mcc-bit-vector")?;
             if mask == 0 || (mask & !0xff) != 0 {
                 return Err(EINVAL);
@@ -3549,10 +3734,9 @@ impl T6040Calibration {
             if !v::v26b123_check_aon_keys(&table) {
                 return Err(EINVAL);
             }
-            (Some(mask), Some(table))
-        } else {
-            (None, None)
-        };
+            cal.active_mcc_mask = Some(mask);
+            cal.aon_table = Some(table);
+        }
 
         /* Main 16-state `clusters`-cell OPP table (operating-points-v2). */
         let main = LoaderOppsBuf::read(dev, c"operating-points-v2")?;
@@ -3560,17 +3744,13 @@ impl T6040Calibration {
         {
             return Err(EINVAL);
         }
-        let opp_freq_mhz = core::array::from_fn(|i| (main.hz[i] / 1_000_000) as u32);
-        let opp_volt_mv = core::array::from_fn(|i| {
-            core::array::from_fn(|lane| {
-                if lane < clusters {
-                    main.core_uv[i][lane] / 1000
-                } else {
-                    0
-                }
-            })
-        });
-        for sel in [&states_a, &states_b] {
+        for i in 0..16 {
+            cal.opp_freq_mhz[i] = (main.hz[i] / 1_000_000) as u32;
+            for lane in 0..clusters {
+                cal.opp_volt_mv[i][lane] = main.core_uv[i][lane] / 1000;
+            }
+        }
+        for sel in [&cal.states_a, &cal.states_b] {
             let mut prev = 0u64;
             for &idx in &sel[1..] {
                 let i = usize::from(idx);
@@ -3585,12 +3765,12 @@ impl T6040Calibration {
                 prev = mhz;
             }
         }
-        let freq = |idx: u8| u64::from(opp_freq_mhz[usize::from(idx)]);
-        let (base, top) = (freq(states_a[1]), freq(states_a[10]));
+        let freq = |idx: u8| u64::from(cal.opp_freq_mhz[usize::from(idx)]);
+        let (base, top) = (freq(cal.states_a[1]), freq(cal.states_a[10]));
         if top <= base {
             return Err(EINVAL);
         }
-        for (&idx, &relative) in states_a[1..].iter().zip(&relative_b[1..]) {
+        for (&idx, &relative) in cal.states_a[1..].iter().zip(&cal.relative_b[1..]) {
             if u64::from(relative) != 100 * (freq(idx) - base) / (top - base) {
                 return Err(EINVAL);
             }
@@ -3598,29 +3778,25 @@ impl T6040Calibration {
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;
-
-        Ok(Self {
-            clusters,
-            states_a,
-            states_b,
-            relative_a,
-            relative_b,
-            sram_min_mv: 810,
-            leakage,
-            max_power_mw,
-            core_mask,
-            active_mcc_mask,
-            aon_table,
-            opp_freq_mhz,
-            opp_volt_mv,
-            cs_count,
-            cs_freq_mhz,
-            cs_volt_mv,
-            afr_count,
-            afr_freq_mhz,
-            afr_volt_mv,
-        })
+        cal.cs_count = cs_count;
+        cal.cs_freq_mhz = cs_freq_mhz;
+        cal.cs_volt_mv = cs_volt_mv;
+        cal.afr_count = afr_count;
+        cal.afr_freq_mhz = afr_freq_mhz;
+        cal.afr_volt_mv = afr_volt_mv;
+        Ok(cal)
     }
+}
+
+/// Returns `true` when `n >= 2` DT OPP entries carry populated non-zero active frequencies and
+/// voltages (allowing an optional state-0 OFF entry with `freqs[0] == 0`). Rejects unfilled
+/// all-zero DT placeholder tables (e.g. `t6050-g17s-gpu-opp.dtsi` before boot-loader fill).
+pub(crate) fn dt_opp_states_populated(freqs: &[u32], volts: &[u32], n: usize) -> bool {
+    if n < 2 || n > freqs.len() || n > volts.len() {
+        return false;
+    }
+    let start = usize::from(freqs[0] == 0);
+    (start..n).all(|i| freqs[i] > 0 && freqs[i] <= 3000 && volts[i] > 0)
 }
 
 /// Why the boot loader's operating points were not taken (stock `g17/fw/m5/initdata.rs`
@@ -3661,6 +3837,22 @@ pub(crate) struct LoaderOpps<'a> {
 }
 
 impl LoaderOpps<'_> {
+    /// Validate the unmodified loader table before the generic reader can fill missing lanes.
+    fn complete_main(&self, lanes: usize) -> bool {
+        let n = M5_STATE_MHZ.len();
+        self.states() == Ok(n)
+            && (1..=M5_PERF_TABLES).contains(&lanes)
+            && M5_STATE_MHZ.iter().enumerate().all(|(i, &mhz)| {
+                self.hz[i] == u64::from(mhz) * 1_000_000
+                    && self.cells[i] as usize == lanes
+                    && self.sram_cells[i] as usize == lanes
+                    && self.core_uv[i][..lanes]
+                        .iter()
+                        .chain(&self.sram_uv[i][..lanes])
+                        .all(|&uv| (100_000..=1_100_000).contains(&uv) && uv % 1000 == 0)
+            })
+    }
+
     /// The table's states, all its columns having one each.
     fn states(&self) -> Result<usize, LoaderOppError> {
         let n = self.hz.len();
@@ -3698,54 +3890,83 @@ pub(crate) struct M5PerfRows {
 }
 
 impl M5PerfRows {
+    /// The board's own rows on the heap, for [`Self::apply_loader_voltages`]. `why` stands as the
+    /// outcome until that takes the loader's voltages.
+    #[inline(never)]
+    pub(crate) fn boxed_board_rows(
+        board: &M5Board,
+        table: &'static [M5PerfState; 14],
+        why: LoaderOppError,
+    ) -> Option<KBox<Self>> {
+        let mut out = KBox::init(
+            init!(Self {
+                states: [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14],
+                aux: None,
+                loader: Err(why),
+            }),
+            GFP_KERNEL,
+        )
+        .ok()?;
+        out.states.copy_from_slice(table);
+        if let Some(a) = board.aux_perf_states {
+            let dst = out.aux.insert([(0, [0; 2], [0; 2]); 14]);
+            dst.copy_from_slice(a);
+        }
+        Some(out)
+    }
+
     /// Stock `M5PerfRows::with_loader_voltages` over the loader's main table `main` (one row of
     /// [`M5_PERF_TABLES`] cells per state) and its CS/AFR table and SRAM floor (µV) `aux`.
     /// Every frequency must be the board's: only voltages are per part. Any mismatch keeps the
     /// board's tables whole, both domains'.
-    pub(crate) fn with_loader_voltages(
+    #[inline(never)]
+    pub(crate) fn apply_loader_voltages(
+        &mut self,
         board: &M5Board,
         table: &'static [M5PerfState; 14],
         main: LoaderOpps<'_>,
         aux: Option<(LoaderOpps<'_>, u32)>,
-    ) -> Self {
-        let loader = if main.unfilled() {
-            Err(LoaderOppError::NotFilled)
-        } else {
-            Self::take(board, table, main, aux)
-        };
-        match loader {
-            Ok(rows) => rows,
-            Err(why) => Self {
-                states: *table,
-                aux: board.aux_perf_states.copied(),
-                loader: Err(why),
-            },
+    ) {
+        if main.unfilled() {
+            self.loader = Err(LoaderOppError::NotFilled);
+            return;
+        }
+        if let Err(why) = self.take_in_place(board, table, main, aux) {
+            self.states.copy_from_slice(table);
+            if let Some(a) = board.aux_perf_states {
+                let dst = self.aux.insert([(0, [0; 2], [0; 2]); 14]);
+                dst.copy_from_slice(a);
+            } else {
+                self.aux = None;
+            }
+            self.loader = Err(why);
         }
     }
 
-    fn take(
+    fn take_in_place(
+        &mut self,
         board: &M5Board,
         table: &[M5PerfState; 14],
         main: LoaderOpps<'_>,
         aux: Option<(LoaderOpps<'_>, u32)>,
-    ) -> Result<Self, LoaderOppError> {
-        let mut rows = *table;
+    ) -> Result<(), LoaderOppError> {
+        self.states.copy_from_slice(table);
         let main_n = main.states()?;
-        let used = (board.perf_state_count as usize + 1).min(rows.len());
+        let used = (board.perf_state_count as usize + 1).min(self.states.len());
         let slack = if board.loader_required {
             LOADER_REQUIRED_SLACK_MV
         } else {
             LOADER_VOLTAGE_SLACK_MV
         };
         if let Some(pick) = board.loader_rows {
-            if pick.is_empty() || pick.len() > rows.len() {
+            if pick.is_empty() || pick.len() > self.states.len() {
                 return Err(LoaderOppError::Shape);
             }
             for (state, &src) in pick.iter().enumerate() {
                 if src >= main_n {
                     return Err(LoaderOppError::Shape);
                 }
-                let row = &mut rows[state];
+                let row = &mut self.states[state];
                 /* One core and one SRAM cell a voltage table: the loader fills both from this
                  * machine's ADT, and an SRAM cell it left at zero fails as a voltage. */
                 if main.cells[src] as usize != board.perf_tables
@@ -3765,16 +3986,19 @@ impl M5PerfRows {
                     row.2[t] = sram;
                 }
             }
-            /* Pad rows past the active table with the top active state (stock J700_GPU_PERF_STATES). */
-            let top = rows[pick.len() - 1];
-            for row in rows.iter_mut().skip(pick.len()) {
+            /*
+             * Pad rows past the active table with the top active state
+             * (stock J700_GPU_PERF_STATES).
+             */
+            let top = self.states[pick.len() - 1];
+            for row in self.states.iter_mut().skip(pick.len()) {
                 *row = top;
             }
         } else {
             if main_n != used {
                 return Err(LoaderOppError::Shape);
             }
-            for (state, row) in rows.iter_mut().enumerate().take(used) {
+            for (state, row) in self.states.iter_mut().enumerate().take(used) {
                 if main.cells[state] as usize != board.perf_tables
                     || main.sram_cells[state] as usize != board.perf_tables
                 {
@@ -3791,21 +4015,20 @@ impl M5PerfRows {
                 }
             }
         }
-        let mut changed = rows[..used]
+        let mut changed = self.states[..used]
             .iter()
             .zip(&table[..used])
             .filter(|(a, b)| a != b)
             .count();
 
         let Some(board_aux) = board.aux_perf_states else {
-            return Ok(Self {
-                states: rows,
-                aux: None,
-                loader: Ok(changed),
-            });
+            self.aux = None;
+            self.loader = Ok(changed);
+            return Ok(());
         };
         let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;
-        let mut aux_rows = *board_aux;
+        let aux_rows = self.aux.insert([(0, [0; 2], [0; 2]); 14]);
+        aux_rows.copy_from_slice(board_aux);
         if opps.states()? != aux_rows.len() || floor_uv % 1000 != 0 {
             return Err(LoaderOppError::Shape);
         }
@@ -3837,11 +4060,25 @@ impl M5PerfRows {
             .zip(board_aux.iter())
             .filter(|(a, b)| a != b)
             .count();
-        Ok(Self {
-            states: rows,
-            aux: Some(aux_rows),
-            loader: Ok(changed),
-        })
+        self.loader = Ok(changed);
+        Ok(())
+    }
+
+    /// [`Self::apply_loader_voltages`] on fresh board rows, for the KUnit cases.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn with_loader_voltages(
+        board: &M5Board,
+        table: &'static [M5PerfState; 14],
+        main: LoaderOpps<'_>,
+        aux: Option<(LoaderOpps<'_>, u32)>,
+    ) -> Self {
+        let mut rows = Self {
+            states: *table,
+            aux: board.aux_perf_states.copied(),
+            loader: Err(LoaderOppError::NotFilled),
+        };
+        rows.apply_loader_voltages(board, table, main, aux);
+        rows
     }
 }
 
@@ -3860,24 +4097,28 @@ struct LoaderOppsBuf {
 
 impl LoaderOppsBuf {
     /// The operating-point table the phandle property `table` names, read as stock reads it
-    /// (`m5_loader_opps`).
-    fn read(dev: *mut bindings::device, table: &CStr) -> kernel::error::Result<Self> {
-        let mut buf = Self {
-            n: 0,
-            hz: [0; LOADER_OPPS_MAX],
-            core_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
-            sram_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
-            cells: [0; LOADER_OPPS_MAX],
-            sram_cells: [0; LOADER_OPPS_MAX],
-        };
-        buf.n = shim::of_read_opp_cells(
+    /// (`m5_loader_opps`). Heap-allocated so callers stay within the kernel stack budget.
+    fn read(dev: *mut bindings::device, table: &CStr) -> kernel::error::Result<KBox<Self>> {
+        let mut buf = KBox::init(
+            init!(Self {
+                n: 0,
+                hz: [0; LOADER_OPPS_MAX],
+                core_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+                sram_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+                cells: [0; LOADER_OPPS_MAX],
+                sram_cells: [0; LOADER_OPPS_MAX],
+            }),
+            GFP_KERNEL,
+        )?;
+        let b = &mut *buf;
+        b.n = shim::of_read_opp_cells(
             dev,
             table,
-            &mut buf.hz,
-            &mut buf.core_uv,
-            &mut buf.sram_uv,
-            &mut buf.cells,
-            &mut buf.sram_cells,
+            &mut b.hz,
+            &mut b.core_uv,
+            &mut b.sram_uv,
+            &mut b.cells,
+            &mut b.sram_cells,
         )?;
         Ok(buf)
     }
@@ -3898,29 +4139,31 @@ impl OppTable {
     /// the voltages the loader read from this part's ADT into the DT operating points, when
     /// every state and cell of both domains checks out (stock `g17/initdata/m5.rs:43-89`
     /// `m5_perf_rows`, `m5_loader_perf_rows`).
+    #[inline(never)]
     pub(crate) fn load_m5_rows(&mut self, dev: *mut bindings::device, board: &M5Board) {
         let Some(table) = board.perf_states else {
             return;
         };
-        let board_rows = |why| M5PerfRows {
-            states: *table,
-            aux: board.aux_perf_states.copied(),
-            loader: Err(why),
+        let Some(mut out) = M5PerfRows::boxed_board_rows(board, table, LoaderOppError::NotFilled)
+        else {
+            return;
         };
         let main = match LoaderOppsBuf::read(dev, c"operating-points-v2") {
             Ok(main) => main,
             Err(e) if e == ENODEV => {
-                self.m5_rows = Some(board_rows(LoaderOppError::NotFilled));
+                out.loader = Err(LoaderOppError::NotFilled);
+                self.m5_rows = Some(out);
                 return;
             }
             Err(_) => {
-                self.m5_rows = Some(board_rows(LoaderOppError::Shape));
+                out.loader = Err(LoaderOppError::Shape);
+                self.m5_rows = Some(out);
                 return;
             }
         };
         /* The AFR domain's table, which the CS domain's must equal (the HW data has one table
          * for both), and their SRAM floor. */
-        let aux = (|| -> Result<Option<(LoaderOppsBuf, u32)>, LoaderOppError> {
+        let aux = (|| -> Result<Option<(KBox<LoaderOppsBuf>, u32)>, LoaderOppError> {
             let afr = match LoaderOppsBuf::read(dev, c"apple,afr-opp") {
                 Ok(afr) => afr,
                 Err(e) if e == ENODEV => return Ok(None),
@@ -3942,16 +4185,16 @@ impl OppTable {
             }
             Ok(Some((afr, floor[0])))
         })();
-        let rows = match aux {
-            Ok(aux) => M5PerfRows::with_loader_voltages(
+        match aux {
+            Ok(aux) => out.apply_loader_voltages(
                 board,
                 table,
                 main.opps(),
                 aux.as_ref().map(|(afr, floor)| (afr.opps(), *floor)),
             ),
-            Err(why) => board_rows(why),
-        };
-        self.m5_rows = Some(rows);
+            Err(why) => out.loader = Err(why),
+        }
+        self.m5_rows = Some(out);
     }
 
     /// Core and SRAM mV for Classic MAIN voltage lane `lane` at firmware row `row`:
@@ -3968,28 +4211,110 @@ impl OppTable {
 
     /// Load mandatory v2 loader calibration for T6040 (26B123), failing closed on any missing or
     /// invalid property.
+    #[inline(never)]
     pub(crate) fn load_t6040_calibration(
         &mut self,
         dev: *mut bindings::device,
         topo: &Topology,
     ) -> Result<(), kernel::error::Error> {
-        self.t6040_cal = Some(T6040Calibration::load(dev, topo)?);
+        self.t6040_cal = Some(T6040Calibration::load_boxed(dev, topo)?);
         Ok(())
     }
 
-    pub(crate) fn load_for_spec(
+    #[inline(never)]
+    pub(crate) fn load_for_spec_boxed(
         dev: *mut bindings::device,
         spec: &ChipSpec,
         sram_floor_mv: u32,
-    ) -> Self {
-        Self::load(dev, spec.has_flag(CHIP_F_ADT_OPPS), sram_floor_mv)
+    ) -> kernel::error::Result<KBox<Self>> {
+        let mut opp = KBox::init(
+            init!(Self {
+                count: 0,
+                lanes: 1,
+                tables: 1,
+                freq_mhz: [0; MAX_OPPS],
+                main_aux_freq_mhz: [0; MAX_OPPS],
+                volt_mv: [0; MAX_OPPS],
+                sram_mv: [0; MAX_OPPS],
+                volt1_mv: [0; MAX_OPPS],
+                sram1_mv: [0; MAX_OPPS],
+                cluster_volt_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+                cluster_sram_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+                aux_count: 0,
+                aux_lanes: 1,
+                aux_sram_floor_mv: 0,
+                aux_freq_mhz: [0; 16],
+                aux_volt0_mv: [0; 16],
+                aux_volt1_mv: [0; 16],
+                from_live_dt: false,
+                cs_dies: 0,
+                cs_count: 0,
+                cs_sram_floor_mv: [0; 2],
+                cs_freq_mhz: [0; 16],
+                cs_volt_mv: [[0; 16]; 2],
+                afr_dies: 0,
+                afr_count: 0,
+                afr_sram_floor_mv: [0; 2],
+                afr_freq_mhz: [0; 16],
+                afr_volt_mv: [[0; 16]; 2],
+                memory_controllers: 0,
+                power_sample_clks: 0,
+                avg_power_filter_tc_ms: 0,
+                m5_rows: None,
+                t6040_cal: None,
+            }),
+            GFP_KERNEL,
+        )?;
+        let required_lanes = spec
+            .m5
+            .filter(|board| board.perf_states.is_none())
+            .map(|board| board.perf_tables);
+        opp.populate(
+            dev,
+            spec.has_flag(CHIP_F_ADT_OPPS),
+            sram_floor_mv,
+            required_lanes,
+        );
+        Ok(opp)
     }
 
-    pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
-        const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
-        const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
-        const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
+    /// Without fallback rows, each firmware state needs its original DT index.
+    /// Validate both voltage columns before publishing any part of the table.
+    pub(super) fn load_main_rows(&mut self, rows: LoaderOpps<'_>, lanes: usize, floor: u32) {
+        self.from_live_dt = false;
+        self.count = 0;
+        if !rows.complete_main(lanes) {
+            return;
+        }
 
+        let second = usize::from(lanes > 1);
+        for (i, &mhz) in M5_STATE_MHZ.iter().enumerate() {
+            let voltage = |k: usize| {
+                let core = rows.core_uv[i][k] / 1000;
+                let sram = rows.sram_uv[i][k] / 1000;
+                (core, sram.max(core).max(floor).min(1100))
+            };
+            self.freq_mhz[i] = mhz;
+            (self.volt_mv[i], self.sram_mv[i]) = voltage(0);
+            (self.volt1_mv[i], self.sram1_mv[i]) = voltage(second);
+        }
+        self.lanes = lanes.min(2);
+        self.count = M5_STATE_MHZ.len();
+        self.from_live_dt = true;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
+        Self::load_with_lanes(dev, is_classic, sram_floor_mv, None)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn load_with_lanes(
+        dev: *mut bindings::device,
+        is_classic: bool,
+        sram_floor_mv: u32,
+        required_lanes: Option<usize>,
+    ) -> Self {
         let mut opp = Self {
             count: 0,
             lanes: 1,
@@ -4008,6 +4333,7 @@ impl OppTable {
             aux_freq_mhz: [0; 16],
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
+            from_live_dt: false,
             cs_dies: 0,
             cs_count: 0,
             cs_sram_floor_mv: [0; 2],
@@ -4024,51 +4350,78 @@ impl OppTable {
             m5_rows: None,
             t6040_cal: None,
         };
+        opp.populate(dev, is_classic, sram_floor_mv, required_lanes);
+        opp
+    }
+
+    #[inline(never)]
+    fn load_classic_adt(&mut self) -> bool {
+        let Ok(mut adt) = KBox::init(pin_init::zeroed::<shim::AdtGpuClassic>(), GFP_KERNEL) else {
+            return false;
+        };
+        if !shim::adt_read_gpu_classic_into(&mut adt) {
+            return false;
+        }
+        if adt.tables > 1 && adt.rows > 11 {
+            return false;
+        }
+        let n = (adt.rows as usize).min(11).min(MAX_OPPS);
+        let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
+        self.tables = tables;
+        for i in 0..n {
+            self.freq_mhz[i] = adt.freq_mhz[i];
+            self.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
+            for t in 0..tables {
+                let v = adt.volt_mv[t][i].clamp(100, 1100);
+                let s = adt.sram_mv[t][i].max(v).min(1100);
+                self.cluster_volt_mv[t][i] = v;
+                self.cluster_sram_mv[t][i] = s;
+            }
+            self.volt_mv[i] = self.cluster_volt_mv[0][i];
+            self.sram_mv[i] = self.cluster_sram_mv[0][i];
+            self.volt1_mv[i] = self.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
+            self.sram1_mv[i] = self.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
+        }
+        if (1..=2).contains(&adt.cs_dies) && (2..=16).contains(&adt.cs_count) {
+            self.cs_dies = adt.cs_dies as usize;
+            self.cs_count = adt.cs_count as usize;
+            self.cs_sram_floor_mv = adt.cs_sram_floor_mv;
+            self.cs_freq_mhz = adt.cs_freq_mhz;
+            self.cs_volt_mv = adt.cs_volt_mv;
+        }
+        if (1..=2).contains(&adt.afr_dies) && (2..=16).contains(&adt.afr_count) {
+            self.afr_dies = adt.afr_dies as usize;
+            self.afr_count = adt.afr_count as usize;
+            self.afr_sram_floor_mv = adt.afr_sram_floor_mv;
+            self.afr_freq_mhz = adt.afr_freq_mhz;
+            self.afr_volt_mv = adt.afr_volt_mv;
+        }
+        self.memory_controllers = adt.memory_controllers;
+        self.power_sample_clks = adt.power_sample_clks;
+        self.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
+        self.count = n;
+        self.from_live_dt = true;
+        true
+    }
+
+    #[inline(never)]
+    fn populate(
+        &mut self,
+        dev: *mut bindings::device,
+        is_classic: bool,
+        sram_floor_mv: u32,
+        required_lanes: Option<usize>,
+    ) {
+        const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
+        const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
+        const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
+        let opp = self;
 
         /* Classic 27.2 (G15/G16): prefer preserved bootloader ADT `/arm-io/sgx` first so
          * equal-voltage (aux, main) pairs (14->9 rows on G15S/G15C, 16->10/11 rows on G16G)
          * and per-cluster voltages, CS/AFR tables and MCC count are decoded directly. */
-        if is_classic {
-            if let Some(adt) = shim::adt_read_gpu_classic() {
-                if adt.tables <= 1 || adt.rows <= 11 {
-                    let n = (adt.rows as usize).min(11).min(MAX_OPPS);
-                    let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
-                    opp.tables = tables;
-                    for i in 0..n {
-                        opp.freq_mhz[i] = adt.freq_mhz[i];
-                        opp.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
-                        for t in 0..tables {
-                            let v = adt.volt_mv[t][i].clamp(100, 1100);
-                            let s = adt.sram_mv[t][i].max(v).min(1100);
-                            opp.cluster_volt_mv[t][i] = v;
-                            opp.cluster_sram_mv[t][i] = s;
-                        }
-                        opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
-                        opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
-                        opp.volt1_mv[i] = opp.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
-                        opp.sram1_mv[i] = opp.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
-                    }
-                    if (1..=2).contains(&adt.cs_dies) && (2..=16).contains(&adt.cs_count) {
-                        opp.cs_dies = adt.cs_dies as usize;
-                        opp.cs_count = adt.cs_count as usize;
-                        opp.cs_sram_floor_mv = adt.cs_sram_floor_mv;
-                        opp.cs_freq_mhz = adt.cs_freq_mhz;
-                        opp.cs_volt_mv = adt.cs_volt_mv;
-                    }
-                    if (1..=2).contains(&adt.afr_dies) && (2..=16).contains(&adt.afr_count) {
-                        opp.afr_dies = adt.afr_dies as usize;
-                        opp.afr_count = adt.afr_count as usize;
-                        opp.afr_sram_floor_mv = adt.afr_sram_floor_mv;
-                        opp.afr_freq_mhz = adt.afr_freq_mhz;
-                        opp.afr_volt_mv = adt.afr_volt_mv;
-                    }
-                    opp.memory_controllers = adt.memory_controllers;
-                    opp.power_sample_clks = adt.power_sample_clks;
-                    opp.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
-                    opp.count = n;
-                    return opp;
-                }
-            }
+        if is_classic && opp.load_classic_adt() {
+            return;
         }
 
         let (aux_n, aux_lanes, aux_floor) = shim::of_read_aux_opps(
@@ -4077,10 +4430,23 @@ impl OppTable {
             &mut opp.aux_volt0_mv,
             &mut opp.aux_volt1_mv,
         );
-        if aux_n >= 2 {
-            opp.aux_count = aux_n.min(16);
+        let aux_used = aux_n.min(16);
+        if dt_opp_states_populated(&opp.aux_freq_mhz, &opp.aux_volt0_mv, aux_used) {
+            opp.aux_count = aux_used;
             opp.aux_lanes = aux_lanes;
             opp.aux_sram_floor_mv = aux_floor;
+        } else {
+            opp.aux_freq_mhz.fill(0);
+            opp.aux_volt0_mv.fill(0);
+            opp.aux_volt1_mv.fill(0);
+        }
+
+        if let Some(lanes) = required_lanes {
+            // A partial table must never fall through to the generic sort and filter.
+            if let Ok(buf) = LoaderOppsBuf::read(dev, c"operating-points-v2") {
+                opp.load_main_rows(buf.opps(), lanes, sram_floor_mv);
+            }
+            return;
         }
 
         let mut raw_f = [0u32; MAX_OPPS];
@@ -4098,29 +4464,31 @@ impl OppTable {
         );
         opp.lanes = lanes;
 
-        if raw_n >= 2 {
-            /* Preserve exact DT order when state 0 is already 0 MHz (e.g. T8140 16-OPP / M5 14-OPP) */
+        let raw_used = raw_n.min(MAX_OPPS);
+        if raw_used >= 2 {
+            /* Preserve DT order when the table already starts with the OFF state,
+             * provided the active states are actually populated (not zero placeholders). */
             let has_off = raw_f[0] == 0;
-            if has_off {
-                let n = raw_n.min(MAX_OPPS);
-                for i in 0..n {
+            if has_off && dt_opp_states_populated(&raw_f, &raw_v, raw_used) {
+                for i in 0..raw_used {
                     opp.freq_mhz[i] = raw_f[i];
                     opp.volt_mv[i] = raw_v[i].clamp(100, 1100);
                     opp.sram_mv[i] = raw_s[i].max(opp.volt_mv[i]).max(sram_floor_mv).min(1100);
                     opp.volt1_mv[i] = raw_v1[i].clamp(100, 1100);
                     opp.sram1_mv[i] = raw_s1[i].max(opp.volt1_mv[i]).max(sram_floor_mv).min(1100);
                 }
-                opp.count = n;
-                return opp;
+                opp.count = raw_used;
+                opp.from_live_dt = true;
+                return;
             }
 
             /* Otherwise prepend state 0 (off) and sort active states ascending */
             let mut n = 1usize;
-            for i in 0..raw_n {
+            for i in 0..raw_used {
                 if n >= MAX_OPPS {
                     break;
                 }
-                if raw_f[i] == 0 || raw_f[i] > 3000 {
+                if raw_f[i] == 0 || raw_f[i] > 3000 || raw_v[i] == 0 {
                     continue;
                 }
                 let mv = raw_v[i].clamp(100, 1100);
@@ -4158,7 +4526,8 @@ impl OppTable {
                         .max(opp.sram1_mv[i - 1]);
                 }
                 opp.count = n;
-                return opp;
+                opp.from_live_dt = true;
+                return;
             }
         }
 
@@ -4179,7 +4548,7 @@ impl OppTable {
                 opp.sram1_mv[i] = opp.sram_mv[i];
             }
             opp.count = n;
-            return opp;
+            return;
         }
 
         opp.count = DEF_FREQ.len();
@@ -4190,7 +4559,16 @@ impl OppTable {
             opp.volt1_mv[i] = DEF_VOLT[i];
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
-        opp
+    }
+
+    /// M5 firmware requires both a populated main GPU OPP table and a CS/AFR auxiliary table
+    /// (from the boot loader's live DT/ADT handoff or validated `m5_rows`); booting M5 firmware
+    /// with the generic fallback OPPs or an empty auxiliary table crashes firmware on probe.
+    pub(crate) fn m5_has_valid_opps(&self) -> bool {
+        self.m5_rows.is_some()
+            || (self.from_live_dt
+                && self.count == M5_STATE_MHZ.len()
+                && self.aux_count == M5_STATE_MHZ.len())
     }
 
     /// Derive Classic power-sampling wire parameters `(power_sample_clks, power_sample_us,

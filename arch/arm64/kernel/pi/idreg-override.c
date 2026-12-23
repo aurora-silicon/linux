@@ -222,6 +222,7 @@ static const struct ftr_set_desc isar1 __prel64_initconst = {
 	.name		= "id_aa64isar1",
 	.override	= &id_aa64isar1_override,
 	.fields		= {
+		FIELD("ls64", ID_AA64ISAR1_EL1_LS64_SHIFT, NULL),
 		FIELD("gpi", ID_AA64ISAR1_EL1_GPI_SHIFT, NULL),
 		FIELD("gpa", ID_AA64ISAR1_EL1_GPA_SHIFT, NULL),
 		FIELD("api", ID_AA64ISAR1_EL1_API_SHIFT, NULL),
@@ -302,6 +303,7 @@ static const struct {
 	  "id_aa64isar1.gpi=0 id_aa64isar1.gpa=0 "
 	  "id_aa64isar1.api=0 id_aa64isar1.apa=0 "
 	  "id_aa64isar2.gpa3=0 id_aa64isar2.apa3=0"	   },
+	{ "arm64.nols64",		"id_aa64isar1.ls64=0" },
 	{ "arm64.nomops",		"id_aa64isar2.mops=0" },
 	{ "arm64.nowfxt",		"id_aa64isar2.wfxt=0" },
 	{ "arm64.nomte",		"id_aa64pfr1.mte=0" },
@@ -482,10 +484,33 @@ static __init bool apple_mte_storage_unreserved(const void *fdt)
 	return true;
 }
 
+/*
+ * Apple M4 and newer SoCs implement SME without non-streaming SVE, which
+ * triggers SIGILL in prebuilt userspace binaries that assume SME implies SVE.
+ * Keep SME off by default on such hardware unless explicitly overridden on the
+ * command line (for example with id_aa64pfr1.sme=2).
+ */
+static __init bool apple_sme_without_sve(const void *fdt)
+{
+	static const char platform[] __initconst = "apple,arm-platform";
+	u64 sve, sme;
+
+	if (id_aa64pfr1_override.mask & ID_AA64PFR1_EL1_SME_MASK)
+		return false;
+
+	sve = cpuid_feature_extract_unsigned_field(read_sysreg(id_aa64pfr0_el1),
+						   ID_AA64PFR0_EL1_SVE_SHIFT);
+	sme = cpuid_feature_extract_unsigned_field(read_sysreg(id_aa64pfr1_el1),
+						   ID_AA64PFR1_EL1_SME_SHIFT);
+
+	return !sve && sme && !fdt_node_check_compatible(fdt, 0, platform);
+}
+
 void __init init_feature_override(u64 boot_status, const void *fdt,
 				  int chosen)
 {
 	static const char nomte[] __initconst = "arm64.nomte";
+	static const char nosme[] __initconst = "arm64.nosme";
 	struct arm64_ftr_override *override;
 	const struct ftr_set_desc *reg;
 	int i;
@@ -504,6 +529,9 @@ void __init init_feature_override(u64 boot_status, const void *fdt,
 
 	if (apple_mte_storage_unreserved(fdt))
 		__parse_cmdline(nomte, true);
+
+	if (apple_sme_without_sve(fdt))
+		__parse_cmdline(nosme, true);
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		reg = prel64_pointer(regs[i].reg);

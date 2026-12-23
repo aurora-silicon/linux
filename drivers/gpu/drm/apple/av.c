@@ -10,6 +10,7 @@
 #include <kunit/static_stub.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
@@ -183,9 +184,11 @@ static void av_interface_init(struct apple_epic_service *service, const char *na
 static void av_interface_teardown(struct apple_epic_service *service)
 {
 	struct apple_dcp *dcp = service->ep->dcp;
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 
 	afk_service_disable(service);
+	if (!asrv)
+		return;
 
 	mutex_lock(&asrv->plug_lock);
 
@@ -225,9 +228,12 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 			     const char *class, s64 unit)
 {
 	struct apple_dcp *dcp = service->ep->dcp;
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 	struct apple_epic_service *old;
 	bool queue_start, was_open;
+
+	if (!asrv)
+		return;
 
 	/* The owner pin keeps the slot from being recycled while published. */
 	service = afk_service_get(service);
@@ -283,8 +289,11 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 static void av_audiosrv_teardown(struct apple_epic_service *service)
 {
 	struct apple_dcp *dcp = service->ep->dcp;
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 	bool owned;
+
+	if (!asrv)
+		return;
 
 	mutex_lock(&asrv->plug_lock);
 
@@ -793,6 +802,23 @@ int dcp_audiosrv_link(struct device *dev, enum dcp_audio_link op,
 }
 #endif
 
+static int av_osobject_transport_call(struct apple_epic_service *service,
+				      u16 group, u32 command, void *bfr,
+				      size_t hdr_len, size_t output_maxsize,
+				      size_t bfr_len, size_t *received)
+{
+	KUNIT_STATIC_STUB_REDIRECT(av_osobject_transport_call, service, group,
+				   command, bfr, hdr_len, output_maxsize,
+				   bfr_len, received);
+	if (READ_ONCE(service->ep->compact))
+		return afk_service_call_with_reply_len(service, group, command,
+						       bfr, hdr_len,
+						       output_maxsize, bfr,
+						       bfr_len, 0, received);
+	return afk_service_call(service, group, command, bfr, hdr_len,
+				output_maxsize, bfr, bfr_len, 0);
+}
+
 static int
 dcp_audiosrv_osobject_call(struct apple_epic_service *service, u16 group,
 			   u32 command, void *output, size_t output_maxsize,
@@ -805,33 +831,34 @@ dcp_audiosrv_osobject_call(struct apple_epic_service *service, u16 group,
 		u8 _pad2[8];
 	} __attribute__((packed)) *hdr;
 	static_assert(sizeof(*hdr) == 48);
-	size_t received = 0, used;
-	size_t bfr_len = output_maxsize + sizeof(*hdr);
+	size_t received = 0, used, bfr_len;
+	u64 used_raw;
 	void *bfr __free(kvfree) = NULL;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_osobject_call, service, group, command, output,
 				   output_maxsize, output_size);
+	if (check_add_overflow(output_maxsize, sizeof(*hdr), &bfr_len))
+		return -EOVERFLOW;
+
 	bfr = kvzalloc(bfr_len, GFP_KERNEL);
 	if (!bfr)
 		return -ENOMEM;
 
 	hdr = bfr;
 	hdr->max_size = cpu_to_le64(output_maxsize);
-	if (READ_ONCE(service->ep->compact))
-		ret = afk_service_call_with_reply_len(service, group, command, hdr,
-						    sizeof(*hdr), output_maxsize, bfr,
-						    bfr_len, 0, &received);
-	else
-		ret = afk_service_call(service, group, command, hdr, sizeof(*hdr),
-				       output_maxsize, bfr, bfr_len, 0);
+	ret = av_osobject_transport_call(service, group, command, bfr,
+					 sizeof(*hdr), output_maxsize, bfr_len,
+					 &received);
 	if (ret)
 		return ret;
 
-	used = le64_to_cpu(hdr->used_size);
+	used_raw = le64_to_cpu(hdr->used_size);
+	if (used_raw > output_maxsize)
+		return -EMSGSIZE;
+	used = used_raw;
 	if (READ_ONCE(service->ep->compact)) {
-		if (used > output_maxsize || received < sizeof(*hdr) ||
-		    used > received - sizeof(*hdr))
+		if (received < sizeof(*hdr) || used > received - sizeof(*hdr))
 			return -EMSGSIZE;
 		if (output) {
 			memset(output, 0, output_maxsize);
@@ -883,6 +910,8 @@ int dcp_audiosrv_get_elements(struct device *dev, void *elements, size_t maxsize
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_get_elements, dev, elements, maxsize);
+	if (!elements && maxsize)
+		return -EINVAL;
 	asrv = av_audiosrv_from_dev(dev);
 	if (!asrv)
 		return -ENODEV;
@@ -904,11 +933,12 @@ int dcp_audiosrv_get_elements(struct device *dev, void *elements, size_t maxsize
 			break;
 		dev_dbg(dev, "audiosrv: elements do not fit %zu bytes (%d, %zu used), asking for more\n",
 			cap, ret, size);
-		cap = min(cap * AV_COMPACT_ELEMENTS_GROWTH, maxsize);
+		cap = min(size_mul(cap, AV_COMPACT_ELEMENTS_GROWTH), maxsize);
 	}
 	if (compact && !ret) {
 		/* The call cleared the capacity it asked with; the rest goes too. */
-		memset(elements + cap, 0, maxsize - cap);
+		if (elements && cap < maxsize)
+			memset(elements + cap, 0, maxsize - cap);
 		/* A smaller display's catalog goes back to a smaller capacity. */
 		if (!size && cap >= maxsize)
 			WRITE_ONCE(asrv->elements_empty, true);
@@ -1019,8 +1049,11 @@ static int av_audiosrv_report(struct apple_epic_service *service, u32 idx,
 	 * with it. A later publication brings the new instance.
 	 */
 	if (dcp_audiosrv_native_link(dcp->dev) && av_report_terminate(data, data_size)) {
-		struct audiosrv_data *asrv = dcp->audiosrv;
+		struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 		bool published;
+
+		if (!asrv)
+			return 0;
 
 		/* The work acts on this instance only, not on a later one. */
 		scoped_guard(rwsem_read, &asrv->srv_rwsem) {
@@ -2083,4 +2116,206 @@ unsupported:
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 #include "av-v14-test.c"
 #include "av-lifetime-test.c"
+#endif
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct av_bounds_test_ctx {
+	struct apple_dcp *dcp;
+	struct audiosrv_data *asrv;
+	struct apple_dcp_afkep ep;
+	struct apple_epic_service svc;
+	unsigned int transport_calls;
+	size_t last_bfr_len;
+	int transport_ret;
+	u64 reply_used_size;
+	size_t reply_received;
+	unsigned int osobject_calls;
+	size_t prev_cap;
+	size_t target_maxsize;
+};
+
+static int av_bounds_transport_stub(struct apple_epic_service *service,
+				    u16 group, u32 command, void *bfr,
+				    size_t hdr_len, size_t output_maxsize,
+				    size_t bfr_len, size_t *received)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct av_bounds_test_ctx *ctx = test->priv;
+
+	ctx->transport_calls++;
+	ctx->last_bfr_len = bfr_len;
+	if (ctx->transport_ret)
+		return ctx->transport_ret;
+
+	if (bfr_len >= hdr_len) {
+		put_unaligned_le64(ctx->reply_used_size, (u8 *)bfr + 32);
+		if (bfr_len > hdr_len)
+			memset((u8 *)bfr + hdr_len, 0x5a, bfr_len - hdr_len);
+	}
+	if (received)
+		*received = ctx->reply_received;
+	return 0;
+}
+
+static int av_bounds_osobject_growth_stub(struct apple_epic_service *service,
+					  u16 group, u32 command, void *output,
+					  size_t output_maxsize,
+					  size_t *output_size)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct av_bounds_test_ctx *ctx = test->priv;
+
+	ctx->osobject_calls++;
+	if (ctx->prev_cap && output_maxsize <= ctx->prev_cap)
+		return -EIO;
+	ctx->prev_cap = output_maxsize;
+
+	if (output_maxsize < ctx->target_maxsize)
+		return -EMSGSIZE;
+
+	if (output_size)
+		*output_size = output_maxsize;
+	return 0;
+}
+
+static int av_bounds_osobject_ok_stub(struct apple_epic_service *service,
+				      u16 group, u32 command, void *output,
+				      size_t output_maxsize,
+				      size_t *output_size)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct av_bounds_test_ctx *ctx = test->priv;
+
+	ctx->osobject_calls++;
+	if (output_size)
+		*output_size = min_t(size_t, 64, output_maxsize);
+	return 0;
+}
+
+static struct av_bounds_test_ctx *av_bounds_setup(struct kunit *test,
+						  bool compact)
+{
+	struct av_bounds_test_ctx *ctx;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dcp = kunit_kzalloc(test, sizeof(*ctx->dcp), GFP_KERNEL);
+	ctx->asrv = kunit_kzalloc(test, sizeof(*ctx->asrv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->asrv);
+
+	dev = kunit_device_register(test, "apple-dcp-av-bounds");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev_set_drvdata(dev, ctx->dcp);
+	ctx->dcp->dev = dev;
+	ctx->dcp->audiosrv = ctx->asrv;
+
+	init_rwsem(&ctx->asrv->srv_rwsem);
+	init_rwsem(&ctx->asrv->audio_cb_rwsem);
+	mutex_init(&ctx->asrv->plug_lock);
+	ctx->asrv->cmds = dcp_av_audio_cmds_v13_5;
+
+	ctx->ep.dcp = ctx->dcp;
+	ctx->ep.compact = compact;
+	spin_lock_init(&ctx->svc.lock);
+	ctx->svc.ep = &ctx->ep;
+	ctx->svc.enabled = true;
+	ctx->asrv->srv = &ctx->svc;
+
+	test->priv = ctx;
+	return ctx;
+}
+
+static void av_osobject_call_size_overflow_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, false);
+	size_t out_size = 0x55;
+
+	ctx->transport_ret = -EIO;
+	kunit_activate_static_stub(test, av_osobject_transport_call,
+				   av_bounds_transport_stub);
+
+	/*
+	 * SIZE_MAX - 7 + 48 wraps to 40 bytes on unpatched code (keeping
+	 * hdr->max_size at bytes 0..7 in bounds while proving wraparound).
+	 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_audiosrv_osobject_call(&ctx->svc, 1, 16, NULL,
+						   SIZE_MAX - 7, &out_size),
+			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, ctx->transport_calls, 0U);
+	KUNIT_EXPECT_EQ(test, out_size, (size_t)0x55);
+}
+
+static void av_osobject_call_noncompact_used_bounds_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, false);
+	u8 out_buf[32];
+	size_t out_size = 0x55;
+
+	memset(out_buf, 0xaa, sizeof(out_buf));
+	ctx->reply_used_size = sizeof(out_buf) + 64;
+	kunit_activate_static_stub(test, av_osobject_transport_call,
+				   av_bounds_transport_stub);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_audiosrv_osobject_call(&ctx->svc, 1, 16, out_buf,
+						   sizeof(out_buf), &out_size),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, out_size, (size_t)0x55);
+	KUNIT_EXPECT_EQ(test, out_buf[0], (u8)0xaa);
+}
+
+static void av_get_elements_cap_growth_no_overflow_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, true);
+	const size_t start_cap = (SIZE_MAX / AV_COMPACT_ELEMENTS_GROWTH) + 1;
+	const size_t target = start_cap + SZ_64K;
+	u8 dummy[1] = {};
+
+	ctx->asrv->elements_cap = start_cap;
+	ctx->target_maxsize = target;
+	kunit_activate_static_stub(test, dcp_audiosrv_osobject_call,
+				   av_bounds_osobject_growth_stub);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_audiosrv_get_elements(ctx->dcp->dev, dummy, target),
+			0);
+	KUNIT_EXPECT_EQ(test, ctx->osobject_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->prev_cap, target);
+}
+
+static void av_get_elements_null_buf_rejected_test(struct kunit *test)
+{
+	struct av_bounds_test_ctx *ctx = av_bounds_setup(test, true);
+
+	ctx->asrv->elements_cap = SZ_16K;
+	kunit_activate_static_stub(test, dcp_audiosrv_osobject_call,
+				   av_bounds_osobject_ok_stub);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_audiosrv_get_elements(ctx->dcp->dev, NULL, SZ_16K),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->osobject_calls, 0U);
+}
+
+static struct kunit_case av_bounds_test_cases[] = {
+	KUNIT_CASE(av_osobject_call_size_overflow_test),
+	KUNIT_CASE(av_osobject_call_noncompact_used_bounds_test),
+	KUNIT_CASE(av_get_elements_cap_growth_no_overflow_test),
+	KUNIT_CASE(av_get_elements_null_buf_rejected_test),
+	{}
+};
+
+static struct kunit_suite av_bounds_test_suite = {
+	.name = "apple-dcp-av-bounds",
+	.test_cases = av_bounds_test_cases,
+};
+
+kunit_test_suite(av_bounds_test_suite);
 #endif

@@ -130,6 +130,7 @@ pub(crate) fn encode_classic_notifier(dst: &mut [u8], threshold_va: u64, context
     put_u32(dst, 0x114, 1);
 }
 
+#[inline(never)]
 pub(crate) fn encode_classic_qinfo(
     dst: &mut [u8], is_g15s: bool, qstate_va: u64, ring_va: u64, job_list_va: u64, qinfo_va: u64,
     sched_ctx_va: u64,
@@ -225,16 +226,20 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) matrix_ops: bool,
     pub(crate) resource_control: u64,
     pub(crate) resource_policy: u64,
+    pub(crate) g18_resource_word: u64,
+    pub(crate) g18_sma_units: u64,
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
     pub(crate) ray: crate::rt::ComputeRay,
 }
 
+#[inline(never)]
 pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     encode_sksm_compute_hal200::<false>(d, a);
 }
 
+#[inline(never)]
 pub(crate) fn encode_sksm_compute_v25f84(d: &mut [u8], a: &SksmComputeArgs) {
     encode_sksm_compute_hal200::<true>(d, a);
 }
@@ -419,6 +424,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
 
 /// Shared HAL300 (M5) / HAL400 (M6) compute command descriptor encoder.
 /// Returns the main register checkpoint count for HAL400 kick entries.
+#[inline(never)]
 pub(crate) fn encode_sksm_compute_m5_for(
     d: &mut [u8], a: &SksmComputeArgs, hal400: bool, cores_per_cluster: u32,
 ) -> u16 {
@@ -475,43 +481,48 @@ pub(crate) fn encode_sksm_compute_m5_for(
         };
 
     let scratch = a.ray.gen2;
-    let scs = scratch.enabled();
+    /* G17P's register file takes the Gen1 scratch, whose enablement decode matched to Gen2. */
+    let scs = if a.g17p_regs { a.ray.gen1.enabled() } else { scratch.enabled() };
     let ift = a.ray.tables.m5_words();
     let window_disp = (if hal400 && !scs { 0x00ff_0000 } else { scratch.window_word() })
         | (u64::from(a.matrix_ops) << 25);
     let driver_val = if hal400 {
-        let next = scratch.driver_word().wrapping_add(1);
-        if next < 32 { next } else { 0 }
+        let next = scratch.levels().wrapping_add(1);
+        u64::from(if next < 32 { next } else { 0 })
     } else {
         scratch.driver_word()
     };
+    let size_val = if hal400 {
+        (scratch.size_word() & 0xffff_ffff_c00f_ffff)
+            | (u64::from(a.ray.auxiliary & 0x3ff) << 20)
+    } else {
+        scratch.size_word()
+    };
     let stack_val = if hal400 { scratch.stack_word() & 0xffff_fff8 } else { scratch.stack_word() };
     let fl_slot_val = if hal400 {
-        i64::from(a.free_list_slot as i32) as u64
+        (i64::from(a.free_list_slot as i32) as u64) | (a.g18_sma_units << 16)
     } else {
         u64::from(a.free_list_slot)
     };
 
     let (ckpt, total) = if a.g17p_regs {
+        /* The Gen1 register file under the M5 layout (stock g17/fw/m5/compute.rs `populate`):
+         * the Gen1 table words, scratch size, tail, stack and window. Decode refused an
+         * auxiliary override and a layout the two scratch models disagree on. */
+        let gen1 = a.ray.gen1;
+        let ift = a.ray.tables.gen1_words();
         let mut rw = RegWriter::new(d, 0x040);
         if scs {
             rw.push(0x17d9, 1);
         }
-        let aux_word = if a.ray.auxiliary != 0 {
-            u64::from(a.ray.auxiliary)
-        } else if scs {
-            8
-        } else {
-            0
-        };
         regs!(rw;
             0x1a510 => pre, 0x1a420 => a.cdm_base_va, 0x1a4d0 => pre + preempt_state,
             0x1a4d8 => pre + preempt_state + 8, 0x1a4e0 => pre + preempt_state + 16,
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201, 0x1a458 => dispatch,
             0x101d9 => 0x1c, 0x1a089 => ift[0], 0x1a091 => ift[1], 0x1a059 => ift[2],
             0x1a061 => ift[3], 0x1a0b9 => ift[4], 0x1a0c1 => ift[5],
-            0x101d1 => scratch.size_word(), 0x0d479 => aux_word,
-            0x1a0e9 => scratch.stack_word(), 0x107a1 => scratch.window_word(),
+            0x101d1 => gen1.size_word(), 0x0d479 => gen1.tail_word(crate::rt::G17P_TAIL),
+            0x1a0e9 => gen1.stack_word(), 0x107a1 => gen1.window_word(),
             0x0a599 => a.resource_policy, 0x0d411 => 0x0002_0000_0001, 0x1a540 => obj_ids,
             0x014a9 => obj_ids, 0x0a351 => obj_ids, 0x10201 => key, 0x10428 => key,
             0x14028 => u64::from(a.free_list_slot), 0x14070 => a.usage_gva | 1,
@@ -532,7 +543,12 @@ pub(crate) fn encode_sksm_compute_m5_for(
             0x1a4e8 => pre + preempt_state + 24, 0x1a440 => 0x1_5402_4201,
         );
         if hal400 {
-            rw.push(0xa5e1, crate::hal400::DEFAULT_RESOURCE_WORD);
+            let res_word = if a.g18_resource_word != 0 {
+                a.g18_resource_word
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5e1, res_word);
             if a.sampler_heap_va != 0 { rw.push(0xa0f1, a.sampler_heap_va & !0xfff); }
         } else {
             regs!(rw;
@@ -548,7 +564,7 @@ pub(crate) fn encode_sksm_compute_m5_for(
         regs!(rw;
             hr.ift[0] => ift[0], hr.ift[1] => ift[1], hr.ift[2] => ift[2],
             hr.ift[3] => ift[3], hr.ift[4] => ift[4], hr.ift[5] => ift[5],
-            0x101d1 => scratch.size_word(),
+            0x101d1 => size_val,
         );
         if !hal400 { rw.push(0x0d479, u64::from(a.ray.auxiliary)); }
         regs!(rw;
@@ -613,8 +629,8 @@ pub(crate) fn encode_sksm_compute_m5_for(
 
     if hal400 {
         wr!(d;
+            q 0xfac => a.free_list_control_va,
             b 0xfb4 => u8::from(a.free_list_control_va != 0),
-            q 0xfb5 => a.free_list_control_va,
             q 0x1006 => window_disp,
         );
     } else {
@@ -647,6 +663,7 @@ pub(crate) fn encode_sksm_kick_entry(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_kick_entry_for(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, parent_pipelined: bool,
@@ -660,6 +677,7 @@ pub(crate) fn encode_sksm_kick_entry_for(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_kick_entry_g18(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64,
@@ -673,6 +691,7 @@ pub(crate) fn encode_sksm_kick_entry_g18(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_kick_entry_v25f84(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, extra_deps: &[(u32, u64, u64)],
@@ -894,6 +913,7 @@ pub(crate) fn encode_sksm_queue_config(
 
 /// Shared tag-15 queue configuration encoder for HAL200/HAL300 (`pb_off = 0x6e`)
 /// and HAL400 (`pb_off = 0x7a`, 12-byte extension slot at `+0x6e..+0x7a`).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_queue_config_for(
     dst: &mut [u8], kick_ring_va: u64, kick_ring_fw_va: u64, qid: u32, install: bool, prio: u8,
@@ -1197,7 +1217,7 @@ pub(crate) fn isp_bgobjvals(pkt: &uapi::drm_aurora_pkt_render) -> u32 {
     }
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicRenderRefs {
     pub(crate) ta_notifier: u64,
     pub(crate) fs_notifier: u64,
@@ -1219,7 +1239,7 @@ pub(crate) struct ClassicRenderRefs {
     pub(crate) binding_generation: u8,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicPassRefs {
     pub(crate) ta_work: u64,
     pub(crate) ta_work_gva: u64,
@@ -1239,7 +1259,7 @@ pub(crate) struct ClassicPassRefs {
     pub(crate) aux_gva: u64,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClassicGeometry {
     pub(crate) pixels: u32,
     pub(crate) screen: u32,
@@ -1492,6 +1512,7 @@ pub(crate) fn classic_cluster_eligible(
     }
 }
 
+#[inline(never)]
 pub(crate) fn encode_classic_scene(
     scene: &mut [u8], r: &ClassicRenderRefs, p: &ClassicPassRefs, ctx: u32, target: u32,
     init_bm: bool,
@@ -1670,6 +1691,7 @@ const _: () = {
 };
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn encode_classic_ta_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,
     pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, cl: Option<&ClassicClusterLayout>,
@@ -1799,6 +1821,7 @@ pub(crate) fn encode_classic_fs_attachments(q: &mut [u8], is_g15s: bool, ranges:
     }
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_fs_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,
@@ -1815,6 +1838,7 @@ pub(crate) fn encode_classic_fs_v26(
 
 /// Wire-exact Classic 27.2 Fragment descriptor + microsequence with layout-supplied FS UMA PTC word.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn encode_classic_fs_v26_for(
     w: &mut [u8],
     q: &mut [u8],
@@ -2497,6 +2521,7 @@ pub(crate) fn encode_sksm_pb_graph(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_render_kick_entry(
     dst: &mut [u8], is_m5: bool, is_frag: bool, qid: u32, prio: u8, ts: u64, parent_ts: u64,
@@ -2526,6 +2551,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_render_kick_entry_with_parent_class(
     dst: &mut [u8],
@@ -2652,6 +2678,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) g17d: bool,
     pub(crate) j813: bool,
     pub(crate) g17p_regs: bool,
+    pub(crate) g18_has_resources: bool,
     pub(crate) mesh_class: u8,
     pub(crate) mesh_storage: u64,
     pub(crate) ray: [crate::rt::StageRay; 2],
@@ -2838,6 +2865,7 @@ pub(crate) const fn v25g83_ta_segment_words(clusters: u32, ta_mode_1: bool) -> (
     }
 }
 
+#[inline(never)]
 pub(crate) fn encode_sksm_render_g17p(
     ta: &mut [u8],
     fs: &mut [u8],
@@ -2855,6 +2883,7 @@ pub(crate) fn encode_sksm_render_v25g83(
     encode_sksm_render_hal200::<true>(ta, fs, a, false)
 }
 
+#[inline(never)]
 pub(crate) fn encode_sksm_render_v25g83_with(
     ta: &mut [u8],
     fs: &mut [u8],
@@ -3172,11 +3201,16 @@ pub(crate) struct SksmRenderDynamic {
 }
 
 impl SksmRenderDynamic {
-    pub(crate) fn new(a: &SksmRenderArgs<'_>, is_m5: bool) -> Self {
-        Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5)
+    pub(crate) fn new(a: &SksmRenderArgs<'_>, is_m5: bool, is_v26b123: bool) -> Self {
+        Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5, is_v26b123)
     }
 
-    pub(crate) fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
+    pub(crate) fn with(
+        a: &SksmRenderArgs<'_>,
+        d: &SksmRenderPassDerived,
+        is_m5: bool,
+        is_v26b123: bool,
+    ) -> Self {
         let p = a.pkt;
         let (deflake_base, deflake_aux, deflake_stream) = if is_m5 {
             let (aux_off, stream_off): (u64, u64) = match a.num_clusters.max(1) {
@@ -3187,10 +3221,15 @@ impl SksmRenderDynamic {
             let base = compact_va(a.deflake_va);
             (base, base + aux_off, base + stream_off)
         } else {
+            let (aux_off, stream_off) = if is_v26b123 {
+                v25g83_deflake_offsets(a.num_clusters)
+            } else {
+                (0x20, 0x2a0)
+            };
             (
                 compact_va(a.deflake_va) & 0xffff_ffff,
-                compact_va(a.deflake_va + 0x20) & 0xffff_ffff,
-                compact_va(a.deflake_va + 0x2a0) & 0xffff_ffff,
+                compact_va(a.deflake_va + aux_off) & 0xffff_ffff,
+                compact_va(a.deflake_va + stream_off) & 0xffff_ffff,
             )
         };
         let layermeta = if is_m5 && p.layers == 1 { a.heapmeta_va } else { a.layermeta_va };
@@ -3231,23 +3270,19 @@ pub(crate) fn encode_sksm_render_m5(
     encode_sksm_render_m5_for(ta, fs, a, false)
 }
 
-/// Shared HAL300 (M5) / HAL400 (M6) TA + 3D render command descriptor encoder.
-pub(crate) fn encode_sksm_render_m5_for(
+#[inline(never)]
+fn encode_sksm_render_m5_ta(
     ta: &mut [u8],
-    fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
+    d: &SksmRenderPassDerived,
+    v: &SksmRenderDynamic,
     hal400: bool,
-) -> (KickSlots, KickSlots) {
+) -> KickSlots {
     let p = a.pkt;
-    let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
-    let v = SksmRenderDynamic::with(a, &d, true);
     ta[..if hal400 { crate::hal400::TA_CMD_BYTES } else { 0x9a0 }].fill(0);
-    fs[..if hal400 { crate::hal400::FS_CMD_BYTES } else { 0x2240 }].fill(0);
     if a.g17d {
         put_u32(ta, 0x892, 1);
-        put_u32(fs, 0x20fc, 1);
     }
-
     let key = v.key;
     let ctx_token = (u64::from(a.context_id) << 58) | u64::from(a.context_generation);
     let clusters = a.num_clusters.max(1);
@@ -3269,8 +3304,6 @@ pub(crate) fn encode_sksm_render_m5_for(
     } else {
         0x10c0_8860
     };
-    let frag_disp: u64 = if clusters > 4 { 0x88fc } else { 0x8860 };
-
     let tilemap = v.tilemap;
     let layermeta = v.ta_layermeta;
     let heapmeta = v.heapmeta;
@@ -3285,65 +3318,19 @@ pub(crate) fn encode_sksm_render_m5_for(
     let deflake_aux = v.deflake_aux;
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
-
-    let samples = 1u32 << d.samples_log2;
-    let isp_sample_ctrl: u64 = if a.g17p_regs {
-        let uw = if p.utile_width_px == 16 { 16u64 } else { 32u64 };
-        let uh = if p.utile_height_px == 16 { 16u64 } else { 32u64 };
-        (u64::from(p.sample_size_bytes) * uw * uh * u64::from(samples)).div_ceil(2048)
-    } else if samples <= 1 {
-        0
-    } else if hal400 {
-        u64::from(samples) << 16
-    } else {
-        let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
-        let groups = sb.div_ceil(32);
-        let uw = if p.utile_width_px == 16 { 16u32 } else { 32u32 };
-        let uh = if p.utile_height_px == 16 { 16u32 } else { 32u32 };
-        let units = (uw >> 3) * (uh >> 2) * groups;
-        let v = match samples {
-            2 => units.max(8) >> 3,
-            4 => units >> 1,
-            8 => units,
-            _ => 0,
-        };
-        let v = if samples == 2 && uw == 16 && uh == 16 { v } else { v >> 1 };
-        u64::from(v & 0x1f) << 16
-    };
-    let m5_aux_flags: u64 = (if a.g17p_regs { 0xc000 } else { 0x10_c000 })
-        | u64::from(few_primitives)
-        | (u64::from(
-            (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT) != 0,
-        ) << 18);
-    let empty_flag =
-        (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES) != 0;
-    let m5_main_tile_cfg = d.tile_config
-        | (u64::from(!empty_flag) << 17)
-        | (u64::from(
-            p.depth_base != 0 && ((p.zls_ctrl & (1 << 15)) != 0 || (p.zls_ctrl & (1 << 19)) == 0),
-        ) << 18)
-        | (u64::from(
-            p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0),
-        ) << 19);
-
-    let m5_tile_state: u64 = if a.g17p_regs {
-        0x3717fu64
-            | (1u64 << 37)
-            | ((d.utile_config & 0xf000) << 28)
-            | ((d.tiles_x - 1) << 44)
-            | ((d.tiles_y - 1) << 53)
-            | if p.layers > 1 { 1u64 << 32 } else { 0 }
-    } else {
-        0x20_0003_6011
-            | ((d.tiles_x - 1) << 42)
-            | ((d.tiles_y - 1) << 52)
-            | ((d.utile_config & 0xf000) << 26)
-            | if p.layers > 1 { 1u64 << 32 } else { 0 }
-    };
     let emit_gtp = !a.j813 || hal400;
+    /* The vertex stage's ray queries: only the Gen1 register file runs them in renders (stock
+     * `build_ta_registers_len_into` and `tiling_with_scratch_into`,
+     * g17/fw/m5/render_registers.rs:219-310, 457-508). */
+    let ray = if a.g17p_regs { a.ray[0] } else { Default::default() };
+    let scs = ray.scratch.enabled();
+    let ift = ray.tables.gen1_words();
 
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
+        if scs {
+            rw.push(0x17e1, 1);
+        }
         if a.j813 && !hal400 {
             rw.push(0x1748, 1);
         }
@@ -3374,7 +3361,12 @@ pub(crate) fn encode_sksm_render_m5_for(
             0x10151 => 0, 0x1c199 => 0, 0x1c1a1 => 0, 0x1c1a9 => 0, 0x1c1b1 => 0, 0x1c1b9 => 0,
         );
         if hal400 {
-            rw.push(0xa5e9, crate::hal400::DEFAULT_RESOURCE_WORD);
+            let ta_rw = if a.g18_has_resources {
+                a.stages[0].resource_flags
+            } else {
+                crate::hal400::DEFAULT_RESOURCE_WORD
+            };
+            rw.push(0xa5e9, ta_rw);
         } else {
             regs!(rw;
                 0x0d499 => a.stages[0].resource_flags, 0x0d419 => 0x2_0000_0001,
@@ -3413,9 +3405,11 @@ pub(crate) fn encode_sksm_render_m5_for(
             );
         } else {
             regs!(rw;
-                0x1a099 => 0, 0x1a0a1 => 0, 0x1a069 => 0, 0x1a071 => 0, 0x1a0c9 => 0,
-                0x1a0d1 => 0, 0x101c9 => 0, 0x0d471 => 0, 0x1a0f1 => 8, 0x1a149 => 0,
-                0x10799 => 0x00ff_0000,
+                0x1a099 => ift[0], 0x1a0a1 => ift[1], 0x1a069 => ift[2], 0x1a071 => ift[3],
+                0x1a0c9 => ift[4], 0x1a0d1 => ift[5], 0x101c9 => ray.scratch.size_word(),
+                0x0d471 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
+                0x1a0f1 => ray.scratch.stack_word(), 0x1a149 => 0,
+                0x10799 => ray.scratch.window_word(),
             );
         }
         if a.mesh_storage != 0 {
@@ -3434,6 +3428,9 @@ pub(crate) fn encode_sksm_render_m5_for(
             regs!(rw;
                 0x14320 => key, 0x14308 => u64::from(a.fl_slot), 0x14318 => a.ta_status_va | 1,
             );
+            if scs {
+                rw.push(0x17d9, 1);
+            }
             if a.j813 {
                 rw.push(0x1740, 1);
             }
@@ -3469,15 +3466,107 @@ pub(crate) fn encode_sksm_render_m5_for(
         wr!(ta; d 0x892 => 1, q 0x91e => crate::hal400::RENDER_USC_REQUIRED[0]);
     } else {
         wr!(ta; q 0x93f => a.ta_usage_fw_va, q 0x947 => ctx_token);
+        if a.j813 {
+            /* Common 26A428/26B123 inserts 6 zero bytes before the UMA pointer in both tails. */
+            ta.copy_within(0x92e..0x990, 0x934);
+            ta[0x92e..0x934].fill(0);
+        }
     }
+    [Some((0x060, ta_rce as u8)), None, None, None]
+}
 
+#[inline(never)]
+fn encode_sksm_render_m5_fs(
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+    d: &SksmRenderPassDerived,
+    v: &SksmRenderDynamic,
+    hal400: bool,
+) -> KickSlots {
+    let p = a.pkt;
+    fs[..if hal400 { crate::hal400::FS_CMD_BYTES } else { 0x2240 }].fill(0);
+    if a.g17d {
+        put_u32(fs, 0x20fc, 1);
+    }
+    let key = v.key;
+    let ctx_token = (u64::from(a.context_id) << 58) | u64::from(a.context_generation);
+    let clusters = a.num_clusters.max(1);
+    let few_primitives =
+        (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0;
+    let frag_disp: u64 = if clusters > 4 { 0x88fc } else { 0x8860 };
+    let samples = 1u32 << d.samples_log2;
+    let isp_sample_ctrl: u64 = if a.g17p_regs {
+        let uw = if p.utile_width_px == 16 { 16u64 } else { 32u64 };
+        let uh = if p.utile_height_px == 16 { 16u64 } else { 32u64 };
+        (u64::from(p.sample_size_bytes) * uw * uh * u64::from(samples)).div_ceil(2048)
+    } else if samples <= 1 {
+        0
+    } else if hal400 {
+        /* G18G MSAA samples occupy ceil(sample_size_bytes / 32) 32-byte partitions
+         * (1 for 8/16 B samples, 2 for 48 B MRT samples). */
+        let partitions = u64::from(p.sample_size_bytes).max(1).div_ceil(32);
+        (u64::from(samples) * partitions) << 16
+    } else {
+        let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
+        let groups = sb.div_ceil(32);
+        let uw = if p.utile_width_px == 16 { 16u32 } else { 32u32 };
+        let uh = if p.utile_height_px == 16 { 16u32 } else { 32u32 };
+        let units = (uw >> 3) * (uh >> 2) * groups;
+        let v = match samples {
+            2 => units.max(8) >> 3,
+            4 => units >> 1,
+            8 => units,
+            _ => 0,
+        };
+        let v = if samples == 2 && uw == 16 && uh == 16 { v } else { v >> 1 };
+        u64::from(v & 0x1f) << 16
+    };
+    let m5_aux_flags: u64 = (if a.g17p_regs { 0xc000 } else { 0x10_c000 })
+        | u64::from(few_primitives)
+        | (u64::from(
+            (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT) != 0,
+        ) << 18);
+    let empty_flag =
+        (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES) != 0;
+    let m5_main_tile_cfg = d.tile_config
+        | (u64::from(!empty_flag) << 17)
+        | (u64::from(
+            p.depth_base != 0 && ((p.zls_ctrl & (1 << 15)) != 0 || (p.zls_ctrl & (1 << 19)) == 0),
+        ) << 18)
+        | (u64::from(
+            p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0),
+        ) << 19);
+    let m5_tile_state: u64 = if a.g17p_regs {
+        0x3717fu64
+            | (1u64 << 37)
+            | ((d.utile_config & 0xf000) << 28)
+            | ((d.tiles_x - 1) << 44)
+            | ((d.tiles_y - 1) << 53)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    } else {
+        0x20_0003_6011
+            | ((d.tiles_x - 1) << 42)
+            | ((d.tiles_y - 1) << 52)
+            | ((d.utile_config & 0xf000) << 26)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    };
+    let emit_gtp = !a.j813 || hal400;
     let stencil_word = v.stencil_word;
+    /* The fragment stage's ray queries, as the vertex stage's (stock
+     * `build_fragment_registers_into` and `fragment_main_silicon_into`,
+     * g17/fw/m5/render_registers.rs:304-400, 523-556). */
+    let ray = if a.g17p_regs { a.ray[1] } else { Default::default() };
+    let scs = ray.scratch.enabled();
+    let ift = ray.tables.gen1_words();
 
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
+        rw.push(if hal400 { 0x8139 } else { 0x01739 }, 1);
+        if scs {
+            rw.push(0x17e1, 1);
+        }
         regs!(rw;
-            if hal400 { 0x8139 } else { 0x01739 } => 1, 0x10009 => d.utile_config,
-            0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
+            0x10009 => d.utile_config, 0x15379 => p.eot.rsrc_spec, 0x15381 => v.eot_va,
         );
         if !a.g17p_regs {
             regs!(rw; 0x153b1 => p.eot.rsrc_spec << 32, 0x153b9 => v.eot_va);
@@ -3497,7 +3586,8 @@ pub(crate) fn encode_sksm_render_m5_for(
                 0x10791 => 0x2000_00ff_03ef,
             );
         } else {
-            rw.push(0x10791, if a.g17p_regs { 0x00ff_0200 } else { 0x2000_00ff_0200 });
+            let raster = if a.g17p_regs { 0x200 } else { 0x2000_0000_0200 };
+            rw.push(0x10791, raster | ray.scratch.window_word());
         }
         rw.push(0x16098, a.heapmeta_va);
         if a.g17p_regs {
@@ -3509,7 +3599,9 @@ pub(crate) fn encode_sksm_render_m5_for(
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
         );
         if hal400 {
-            let fs_rw = if samples >= 4 {
+            let fs_rw = if a.g18_has_resources {
+                a.stages[1].resource_flags
+            } else if samples > 1 {
                 crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
             } else {
                 crate::hal400::DEFAULT_RESOURCE_WORD
@@ -3551,8 +3643,10 @@ pub(crate) fn encode_sksm_render_m5_for(
             );
         } else {
             regs!(rw;
-                0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0, 0x1a081 => 0, 0x1a0d9 => 0,
-                0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8, 0x1a151 => 0,
+                0x1a0a9 => ift[0], 0x1a0b1 => ift[1], 0x1a079 => ift[2], 0x1a081 => ift[3],
+                0x1a0d9 => ift[4], 0x1a0e1 => ift[5], 0x101c1 => ray.scratch.size_word(),
+                0x0d469 => ray.scratch.tail_word(crate::rt::G17P_TAIL),
+                0x1a0f9 => ray.scratch.stack_word(), 0x1a151 => 0,
             );
         }
         let pm_scratch = if hal400 { a.pm_scratch & !15 } else { a.pm_scratch };
@@ -3568,6 +3662,9 @@ pub(crate) fn encode_sksm_render_m5_for(
             regs!(rw;
                 0x14048 => u64::from(a.fl_slot), 0x14080 => a.fs_status_va | 1, 0x01731 => 1,
             );
+            if scs {
+                rw.push(0x17d9, 1);
+            }
         }
         regs!(rw; 0x0a741 => 0, 0x16020 => 1);
         if emit_gtp {
@@ -3718,20 +3815,30 @@ pub(crate) fn encode_sksm_render_m5_for(
         );
         if a.j813 {
             /* Common 26A428/26B123 inserts 6 zero bytes before the UMA pointer in both tails. */
-            ta.copy_within(0x92e..0x990, 0x934);
-            ta[0x92e..0x934].fill(0);
             fs.copy_within(0x21c8..0x2233, 0x21ce);
             fs[0x21c8..0x21ce].fill(0);
         }
     }
 
-    (
-        [Some((0x060, ta_rce as u8)), None, None, None],
-        [
-            Some((0x0a0, (n_f0 - 4) as u8)),
-            Some((0x7c0, n_f1 as u8)),
-            Some((0xee0, n_f2 as u8)),
-            Some((0x1600, n_f3 as u8)),
-        ],
-    )
+    [
+        Some((0x0a0, (n_f0 - 4) as u8)),
+        Some((0x7c0, n_f1 as u8)),
+        Some((0xee0, n_f2 as u8)),
+        Some((0x1600, n_f3 as u8)),
+    ]
+}
+
+/// Shared HAL300 (M5) / HAL400 (M6) TA + 3D render command descriptor encoder.
+#[inline(never)]
+pub(crate) fn encode_sksm_render_m5_for(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+    hal400: bool,
+) -> (KickSlots, KickSlots) {
+    let d = SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base);
+    let v = SksmRenderDynamic::with(a, &d, true, false);
+    let ta_slots = encode_sksm_render_m5_ta(ta, a, &d, &v, hal400);
+    let fs_slots = encode_sksm_render_m5_fs(fs, a, &d, &v, hal400);
+    (ta_slots, fs_slots)
 }

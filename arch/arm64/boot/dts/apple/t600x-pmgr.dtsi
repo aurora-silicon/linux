@@ -1422,6 +1422,8 @@
 		apple,always-on; /* LPDDR5 interface */
 	};
 
+#if DIE_NO == 0
+	/* disp0 is only used on die 0 of the M1 Ultra */
 	DIE_NODE(ps_disp0_fe): power-controller@328 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x328 4>;
@@ -1440,6 +1442,7 @@
 		power-domains = <&DIE_NODE(ps_disp0_fe)>;
 		apple,min-state = <4>;
 	};
+#endif
 
 	DIE_NODE(ps_dispdfr_fe): power-controller@378 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -2122,6 +2125,8 @@
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
+#if DIE_NO == 0
+	/* ATC2 and ATC3 are only connected on die 0 of the M1 Ultra */
 	DIE_NODE(ps_atc2_usb_aon): power-controller@98 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x98 4>;
@@ -2139,6 +2144,7 @@
 		label = DIE_LABEL(atc3_usb_aon);
 		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
+#endif
 
 	DIE_NODE(ps_gp_usb_aon): power-controller@a8 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -2204,6 +2210,7 @@
 		power-domains = <&DIE_NODE(ps_atc1_usb_aon)>, <&DIE_NODE(ps_atc1_common)>;
 	};
 
+#if DIE_NO == 0
 	DIE_NODE(ps_atc2_usb): power-controller@e0 {
 		compatible = "apple,t6000-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0xe0 4>;
@@ -2223,4 +2230,5 @@
 		apple,sleep-wakeup-path;
 		power-domains = <&DIE_NODE(ps_atc3_usb_aon)>, <&DIE_NODE(ps_atc3_common)>;
 	};
+#endif
 };

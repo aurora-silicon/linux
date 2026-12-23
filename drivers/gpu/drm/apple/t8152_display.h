@@ -123,8 +123,14 @@ struct device_node *t8152_hdmi_node(void);
 int t8152_hdmi_source(struct device_node *np);
 int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np);
-void t8152_hdmi_port_poll(struct t8152_display *disp);
+int t8152_hdmi_port_poll(struct t8152_display *disp);
 void t8152_hdmi_port_reset(struct t8152_display *disp);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+struct kunit;
+void t8152_hdmi_test_bind_owner(struct kunit *test, struct t8152_display *disp,
+				int (*read_hpd)(struct gpio_desc *));
+#endif
 
 /* t8152_aux.c */
 void t8152_aux_probe(struct t8152_display *disp, struct t8152_aux *aux,

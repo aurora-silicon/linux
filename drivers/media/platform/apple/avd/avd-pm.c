@@ -233,8 +233,6 @@ static void avd_pm_perf_reset_demand(struct avd_pm *pm)
 	pm->perf_idle = false;
 	pm->perf_rate_high = false;
 	pm->perf_window_valid = false;
-	pm->perf_window_multi = false;
-	pm->perf_window_stream = NULL;
 	pm->perf_window_start_ns = 0;
 	pm->perf_window_pixels = 0;
 	pm->perf_hold_until_ns = 0;
@@ -286,13 +284,12 @@ int avd_pm_attach_perf(struct avd_dev *avd, unsigned int index)
 
 /*
  * Engage the optional "perf" floor only when active decode demand requires it:
- * frames larger than 4K, multiple concurrent active streams, queue backlog,
- * or sustained high pixel throughput with Schmitt-trigger hysteresis and a
- * hold-down window to prevent floor thrashing.
+ * frames larger than 4K, queue backlog, or sustained high aggregate pixel
+ * throughput (across one or more concurrent streams) with Schmitt-trigger
+ * hysteresis and a hold-down window to prevent floor thrashing.
  */
-void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
-			     u32 width, u32 height, unsigned int inflight,
-			     unsigned int concurrent_streams)
+void avd_pm_perf_frame_start(struct avd_dev *avd, u32 width, u32 height,
+			     unsigned int inflight)
 {
 	const struct avd_pm_perf_ops *ops;
 	struct avd_pm *pm = &avd->pm;
@@ -316,8 +313,6 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 		pm->perf_window_valid = true;
 		pm->perf_window_start_ns = now_ns;
 		pm->perf_window_pixels = frame_pixels;
-		pm->perf_window_stream = stream_id;
-		pm->perf_window_multi = false;
 		pm->perf_rate_high = false;
 		pm->perf_hold_until_ns = 0;
 	} else {
@@ -327,8 +322,6 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 			pm->perf_rate_high = false;
 			pm->perf_window_start_ns = now_ns;
 			pm->perf_window_pixels = frame_pixels;
-			pm->perf_window_stream = stream_id;
-			pm->perf_window_multi = false;
 		} else if (dt_ns >= AVD_PERF_WINDOW_NS) {
 			u64 dt_ms = div_u64(dt_ns, NSEC_PER_MSEC);
 			u64 px_per_ms = div_u64(pm->perf_window_pixels, dt_ms);
@@ -340,23 +333,14 @@ void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
 
 			pm->perf_window_start_ns = now_ns;
 			pm->perf_window_pixels = frame_pixels;
-			pm->perf_window_stream = stream_id;
-			pm->perf_window_multi = false;
 		} else {
 			pm->perf_window_pixels += frame_pixels;
-			if (pm->perf_window_stream && stream_id &&
-			    pm->perf_window_stream != stream_id)
-				pm->perf_window_multi = true;
-			else if (!pm->perf_window_stream)
-				pm->perf_window_stream = stream_id;
 			if (pm->perf_window_pixels >= AVD_PERF_WINDOW_ENTER_PIXELS)
 				pm->perf_rate_high = true;
 		}
 	}
 
 	high_demand = frame_pixels > AVD_PERF_FRAME_PIXELS ||
-		      concurrent_streams > 1 ||
-		      pm->perf_window_multi ||
 		      inflight >= AVD_PERF_INFLIGHT_HIGH ||
 		      pm->perf_rate_high;
 

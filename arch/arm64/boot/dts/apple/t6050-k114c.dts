@@ -61,6 +61,7 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+#include "t6050-macbook-pro-14-rx-top.dtsi"
 
 /*
  * The touchscreen (kiwi). It sequences its own power: power method 2 with
