@@ -38,6 +38,16 @@ config PCI_SYSFS_KUNIT_TEST
 	  descendants under independent host bridges. The synthetic objects are separately
 	  allocated and never registered or passed to a sysfs callback.
 
+config PCI_OF_IRQ_KUNIT_TEST
+	tristate "KUnit test for INTx routing in the device tree" if !KUNIT_ALL_TESTS
+	depends on KUNIT && OF_IRQ && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Test that INTA to INTD of devices behind up to three PCI bridges
+	  reach the right input of a root port that is an interrupt controller
+	  with an interrupt-map to itself, with and without
+	  PCI_DYNAMIC_OF_NODES. The devices are emulated in config space.
+
 config PCI_DOMAINS
 	bool
 
