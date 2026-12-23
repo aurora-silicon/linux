@@ -2552,8 +2552,11 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 {
 	int ret = ptmon_hib_flush_hash_batch();
 
-	ptmon_hib_restore_user_mm();
-	if (!ret && ptmon_hib_total_hashed) {
+	if (ret) {
+		ptmon_hib_restore_user_mm();
+		return ret;
+	}
+	if (ptmon_hib_total_hashed) {
 		u64 dt = arch_timer_read_counter() - ptmon_hib_hash_start_ticks;
 		u64 freq = arch_timer_get_cntfrq();
 		u64 ms = freq ? div64_u64(dt * 1000ULL, freq) : 0;
@@ -2564,7 +2567,7 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 			ptmon_hib_total_hashed, bytes >> 20, ptmon_hib_save_runs,
 			ms, mibs);
 	}
-	return ret;
+	return 0;
 }
 
 struct ptmon_hib_finalize_ctx {
@@ -2601,10 +2604,14 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 	u32 hdr_sz = ptmon_hib_hdr_size();
 	int smp_ret;
 
-	if (!hdr_buf || !len_out || max_len < hdr_sz)
+	if (!hdr_buf || !len_out || max_len < hdr_sz) {
+		ptmon_hib_restore_user_mm();
 		return -EOVERFLOW;
-	if (!ptmon_hib_hdr_buf)
+	}
+	if (!ptmon_hib_hdr_buf) {
+		ptmon_hib_restore_user_mm();
 		return -ENOMEM;
+	}
 
 	memset(ptmon_hib_hdr_buf, 0, sizeof(*ptmon_hib_hdr_buf));
 	ptmon_hib_hdr_buf->target_ttbr1 = (u64)target_ttbr1;
@@ -2615,7 +2622,15 @@ static int ptmon_hibernate_snapshot_finalize(void *hdr_buf, size_t max_len,
 
 	ctx.hdr_pa = virt_to_phys(ptmon_hib_hdr_buf);
 	ctx.rc = -EIO;
-	smp_ret = smp_call_function_single(0, ptmon_hib_finalize_cpu0, &ctx, 1);
+	if (raw_smp_processor_id() == 0) {
+		ptmon_hib_finalize_cpu0(&ctx);
+		smp_ret = 0;
+	} else if (irqs_disabled()) {
+		smp_ret = -EINVAL;
+	} else {
+		smp_ret = smp_call_function_single(0, ptmon_hib_finalize_cpu0, &ctx, 1);
+	}
+	ptmon_hib_restore_user_mm();
 	if (smp_ret) {
 		pr_err("hibernate: failed to dispatch HIBERNATE_FINALIZE on CPU 0 (%d)\n",
 		       smp_ret);

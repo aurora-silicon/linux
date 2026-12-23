@@ -103,6 +103,8 @@ struct arm64_hib_vmsa_ext {
 };
 
 static struct arm64_hib_vmsa_ext resume_vmsa_hib_ext;
+static struct arm64_hib_vmsa_ext save_vmsa_hib_ext __nosavedata;
+static u64 save_boot_layout __nosavedata;
 static struct arch_hibernate_hdr save_hdr_copy;
 
 static inline bool arm64_vmsa_forbids_hibernate(void)
@@ -129,7 +131,23 @@ int arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 
 int arch_hibernate_snapshot_hash_end(void)
 {
-	return arm64_vmsa_hibernate_snapshot_hash_end();
+	int ret;
+
+	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+	ret = arm64_vmsa_hibernate_snapshot_hash_end();
+	if (ret || !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE))
+		return ret;
+
+	ret = arm64_vmsa_hibernate_snapshot_finalize(save_vmsa_hib_ext.data,
+						     sizeof(save_vmsa_hib_ext.data),
+						     &save_vmsa_hib_ext.len,
+						     __pa_symbol(swapper_pg_dir),
+						     (u64)cpu_resume_vmsa_ready,
+						     __pa_symbol(reserved_pg_dir),
+						     save_boot_layout);
+	if (ret)
+		pr_err("VMSA backend refused hibernate finalize (%d)\n", ret);
+	return ret;
 }
 
 int arch_hibernate_image_ranges_begin(void)
@@ -373,6 +391,19 @@ int arch_hibernation_header_ext_save(void *ext, unsigned int max_size)
 		return 0;
 	if (max_size < sizeof(*vmsa_ext))
 		return -EOVERFLOW;
+
+	if (save_vmsa_hib_ext.len) {
+		if (save_vmsa_hib_ext.len > sizeof(vmsa_ext->data) ||
+		    save_hdr_copy.ttbr1_el1 != __pa_symbol(swapper_pg_dir) ||
+		    (u64)save_hdr_copy.reenter_kernel != (u64)cpu_resume_vmsa_ready ||
+		    save_hdr_copy.boot_layout != save_boot_layout) {
+			memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+			return -EINVAL;
+		}
+		*vmsa_ext = save_vmsa_hib_ext;
+		memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
+		return 0;
+	}
 
 	memset(vmsa_ext, 0, sizeof(*vmsa_ext));
 	ret = arm64_vmsa_hibernate_snapshot_finalize(vmsa_ext->data,
@@ -649,6 +680,9 @@ int swsusp_arch_suspend(void)
 		pr_err("Can't hibernate: no mechanism to offline secondary CPUs.\n");
 		return -EBUSY;
 	}
+
+	save_boot_layout = hibernate_boot_layout();
+	memset(&save_vmsa_hib_ext, 0, sizeof(save_vmsa_hib_ext));
 
 	flags = local_daif_save();
 
