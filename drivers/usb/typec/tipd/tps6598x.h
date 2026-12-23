@@ -760,6 +760,7 @@ int cd321x_tbt_watch_late(struct cd321x *cd321x, struct fwnode_handle *fwnode);
 bool sn201202x_macos_entry(struct sn201202x *sn);
 int sn201202x_prepare(struct device *dev);
 void sn201202x_complete(struct device *dev);
+int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused);
 int sn201202x_suspend(struct device *dev);
 int sn201202x_resume(struct device *dev);
 int sn201202x_runtime_suspend(struct device *dev);
