@@ -7119,6 +7119,21 @@ int aurora_shim_classic_vertex_clustering(void)
 	return READ_ONCE(classic_vertex_clustering);
 }
 
+/*
+ * TEST ONLY, never for main. 1: an idle M5 tiler heap loses all but one listed block just before
+ * it grows. 2: the same, and its header gets the page count from before the fix.
+ */
+int aurora_shim_growtest(void);
+
+static int growtest;
+module_param(growtest, int, 0644);
+
+int aurora_shim_growtest(void)
+{
+	/* Only for the test program, so that no other GPU client is affected. */
+	return strcmp(current->group_leader->comm, "heapreuse") ? 0 : READ_ONCE(growtest);
+}
+
 static int aurora_sysfs_register(struct device *dev, const char *name,
 				 void *ctx, aurora_stage_a_show_fn show,
 				 aurora_stage_a_store_fn store)

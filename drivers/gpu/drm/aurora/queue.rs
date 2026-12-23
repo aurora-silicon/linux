@@ -5262,6 +5262,28 @@ impl SksmRenderGraph {
         shim::dsb_sy();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
     }
+    /// Test only: leaves one listed block in a drained heap, as if the others had been lost.
+    fn growtest_drop_blocks(&self, [total, _, read, _]: [u32; 4]) {
+        if self.pb_layout.m5_listed_blocks(total, read) < 2 { return; }
+        let left = (read + 1) % self.pb_layout.slots as u32;
+        for off in [0x300, 0x304] {
+            // SAFETY: aligned control words of the drained graph under the kick gate.
+            unsafe {
+                core::ptr::write_volatile(self.pb_graph.cpu.add(off).cast::<u32>(), left.to_le())
+            }
+        }
+    }
+    /// Test only: the page count from before the fix, for all `owned` blocks.
+    fn growtest_old_count(&self, owned: usize) {
+        let pages = (owned * cmd::M5_PB_BLOCK_PAGES) as u32;
+        for (off, v) in [(0x34, pages), (0x54, pages - 1)] {
+            // SAFETY: aligned header words of the drained graph under the kick gate.
+            unsafe { core::ptr::write_volatile(self.pb_graph.cpu.add(off).cast::<u32>(), v.to_le()) }
+        }
+        self.pb_graph.clean_range(0, 0xc0);
+        shim::dsb_sy();
+        self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+    }
     fn g17p_auto_tvb_target(&self) -> Option<usize> {
         let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         let max_blocks = self.pb_layout.normal_blocks;
@@ -15063,7 +15085,10 @@ impl Queue {
             if !idle && !admitted(0) { return Err(ENOMEM); }
             if let Some(inventory) = before {
                 if !idle || sr.m5_inventory() != inventory { return Err(EAGAIN); }
+                let growtest = shim::growtest();
+                if growtest != 0 { sr.growtest_drop_blocks(inventory); }
                 sr.install_idle_heap(blocks, added.iter().copied(), inventory[2] as usize);
+                if growtest == 2 { sr.growtest_old_count(blocks + added.len()); }
                 // SAFETY: aligned control word of the drained graph under the kick gate.
                 unsafe {
                     let reset = sr.pb_graph.cpu.add(SksmRenderGraph::M5_PB_RESET);

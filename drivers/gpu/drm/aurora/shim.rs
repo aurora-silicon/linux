@@ -125,6 +125,7 @@ extern "C" {
     ) -> *mut c_void;
     fn aurora_shim_pm_post_unregister(ptr: *mut c_void);
     fn aurora_shim_classic_vertex_clustering() -> i32;
+    fn aurora_shim_growtest() -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
@@ -2370,4 +2371,10 @@ pub(crate) unsafe fn pm_post_unregister(ptr: *mut c_void) {
 pub(crate) fn classic_vertex_clustering() -> i32 {
     // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
     unsafe { aurora_shim_classic_vertex_clustering() }
+}
+
+/// Test only: which heap fault to make for the calling program, 0 for none.
+pub(crate) fn growtest() -> i32 {
+    // SAFETY: Reads a module parameter and the name of the current process; no other effect.
+    unsafe { aurora_shim_growtest() }
 }
