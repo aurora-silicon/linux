@@ -172,7 +172,8 @@
  * @warned: the fast limit has been reported unavailable
  * @per_cpu: the per-CPU deferrable timers sample while the limit is at @max
  * @stopping: ->exit() is tearing the limit down; do not arm @poll again
- * @suspended: system sleep paused sampling; do not sample or arm @poll
+ * @suspended: system sleep or ->offline() paused sampling; do not sample or
+ *	arm @poll
  * @max: frequency of the fastest state, in kHz
  * @fallback: limit while the PMP is not running, in kHz
  * @start: jiffies when the limit was set up
@@ -1936,18 +1937,43 @@ static int apple_soc_cpufreq_hibernate_restored_cold(void)
 }
 
 /*
+ * Takes the state the cluster is in as the expected one, before the governor
+ * starts, and lets requests that had stopped start again. A cluster that is
+ * still busy has no state to take yet: the next request then follows it, and
+ * stops if it does not end in the expected state. The verify timer is idle.
+ */
+static void apple_soc_cpufreq_adopt_state(struct apple_cpu_priv *priv)
+{
+	unsigned long flags;
+	u64 reg;
+
+	raw_spin_lock_irqsave(&priv->lock, flags);
+	reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
+	if (!(reg & APPLE_DVFS_CMD_BUSY)) {
+		unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
+
+		if (now != priv->expected_pstate)
+			dev_info(priv->cpu_dev,
+				 "DVFS state %u after sleep or hotplug, %u before\n",
+				 now, priv->expected_pstate);
+		priv->expected_pstate = now;
+		priv->transition_failed = false;
+	}
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+/*
  * A firmware-driven sleep or cold hibernation restore powers the cluster down,
  * and it comes back in a performance state of the hardware's choosing, not the
- * one asked for at suspend. Take what it reads as the expected state again,
- * before the governor starts, rather than stopping every request as if someone
- * else owned it.
+ * one asked for at suspend. Adopt that state, rather than stopping every
+ * request as if someone else owned the cluster. The core skips a cluster that
+ * is offline, see apple_soc_cpufreq_online().
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 	bool hibernation = READ_ONCE(apple_soc_cpufreq_hibernation);
 	unsigned long flags;
-	u64 reg;
 
 	if (hibernation && apple_soc_cpufreq_hibernate_is_restored() &&
 	    priv->fast_die) {
@@ -1961,21 +1987,8 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 
 	if (priv->info->verify_transition &&
 	    (pm_resume_via_firmware() ||
-	     (hibernation && apple_soc_cpufreq_hibernate_restored_cold()))) {
-		raw_spin_lock_irqsave(&priv->lock, flags);
-		reg = readq_relaxed(priv->reg_base + APPLE_DVFS_CMD);
-		if (!(reg & APPLE_DVFS_CMD_BUSY)) {
-			unsigned int now = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
-
-			if (now != priv->expected_pstate)
-				dev_info(priv->cpu_dev,
-					 "DVFS state %u after the sleep, %u before\n",
-					 now, priv->expected_pstate);
-			priv->expected_pstate = now;
-			priv->transition_failed = false;
-		}
-		raw_spin_unlock_irqrestore(&priv->lock, flags);
-	}
+	     (hibernation && apple_soc_cpufreq_hibernate_restored_cold())))
+		apple_soc_cpufreq_adopt_state(priv);
 
 	apple_fast_die_resume(priv->fast_die);
 
@@ -2433,7 +2446,10 @@ err_put:
 	return ret;
 }
 
-/* Pause the non-deferrable sampling timer and pending QoS work across sleep. */
+/*
+ * Pause the non-deferrable sampling timer and pending QoS work across sleep,
+ * and while the cluster is offline.
+ */
 static void apple_fast_die_suspend(struct apple_fast_die *fd)
 {
 	if (!fd)
@@ -2457,7 +2473,7 @@ static void apple_fast_die_suspend(struct apple_fast_die *fd)
 	}
 }
 
-/* Resume fast die-temperature sampling after sleep or a failed suspend. */
+/* Resume fast die-temperature sampling after sleep, offline or a failed suspend. */
 static void apple_fast_die_resume(struct apple_fast_die *fd)
 {
 	if (!fd)
@@ -2828,14 +2844,38 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
+	u64 reg;
 
-	if (priv)
-		apple_fast_die_resume(priv->fast_die);
+	if (!priv)
+		return 0;
+
+	/*
+	 * The cluster may have been through a deep sleep that ->resume() did
+	 * not see, and be in another state than the last one asked for: read it
+	 * again, as ->init() does on other SoCs, with the same time to settle.
+	 * No request or sample runs yet. If the CPUs were offline only for the
+	 * sleep itself, ->resume() still follows and reads the state once more.
+	 */
+	if (priv->info->verify_transition) {
+		readq_poll_timeout_atomic(priv->reg_base + APPLE_DVFS_CMD, reg,
+					  !(reg & APPLE_DVFS_CMD_BUSY), 2,
+					  apple_soc_cpufreq_timeout(priv->info));
+		apple_soc_cpufreq_adopt_state(priv);
+	}
+	apple_fast_die_resume(priv->fast_die);
 	return 0;
 }
 
+/*
+ * The governor has stopped, as for ->exit(). ->suspend() skips a cluster that
+ * is offline, so leave no timer or work running for it.
+ */
 static int apple_soc_cpufreq_offline(struct cpufreq_policy *policy)
 {
+	struct apple_cpu_priv *priv = policy->driver_data;
+
+	apple_soc_cpufreq_drain(priv);
+	apple_fast_die_suspend(priv->fast_die);
 	return 0;
 }
 

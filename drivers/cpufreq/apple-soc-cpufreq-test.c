@@ -1625,6 +1625,20 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
 	spin_unlock_bh(&fd->lock);
 
+	/* Offline pauses the limit as well, and online starts it again. */
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_TRUE(test, fd->suspended);
+	KUNIT_EXPECT_FALSE(test, fd->polling);
+	KUNIT_EXPECT_FALSE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+	KUNIT_ASSERT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	spin_lock_bh(&fd->lock);
+	KUNIT_EXPECT_FALSE(test, fd->suspended);
+	KUNIT_EXPECT_TRUE(test, fd->polling);
+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&fd->poll));
+	spin_unlock_bh(&fd->lock);
+
 	/* Failed suspend must restore fast-die polling instead of leaving it paused. */
 	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 4);
 	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_suspend(ctx->policy), -EIO);
@@ -1635,6 +1649,62 @@ static void cft_test_fast_die_suspend_resume(struct kunit *test)
 
 	apple_fast_die_exit(ctx->priv);
 	KUNIT_EXPECT_NULL(test, ctx->priv->fast_die);
+}
+
+/*
+ * The core neither suspends nor resumes a cluster that is offline. Offline must
+ * leave nothing pending for it, and online must take requests again from the
+ * state in which a deep sleep left it.
+ */
+static void cft_test_offline_online(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8132_info, 4);
+	struct apple_cpu_priv *priv = ctx->priv;
+	bool queued, active;
+	unsigned long flags;
+	unsigned int freq;
+	int ret;
+
+	/* A request that waits for a busy cluster is dropped, with its timer. */
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 4);
+	local_irq_save(flags);
+	apple_soc_cpufreq_lazy_request(ctx->policy, 4);
+	queued = hrtimer_is_queued(&priv->verify_timer);
+	ret = apple_soc_cpufreq_offline(ctx->policy);
+	active = hrtimer_active(&priv->verify_timer);
+	local_irq_restore(flags);
+	KUNIT_EXPECT_TRUE(test, queued);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, active);
+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 4U);
+
+	/* The register changed while the cluster was offline. */
+	cft_set_cmd(ctx->regs, 10);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10U);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+
+	/* Requests that had stopped start again. */
+	priv->transition_failed = true;
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	cft_set_cmd(ctx->regs, 7);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7U);
+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+
+	/* A cluster that stays busy comes online, but its state is not guessed. */
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_offline(ctx->policy), 0);
+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 10);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_online(ctx->policy), 0);
+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7U);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	cft_set_cmd(ctx->regs, 10);
+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
 }
 
 /*
@@ -3287,6 +3357,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_fast_die_init_described),
 	KUNIT_CASE(cft_test_fast_die_init_invalid),
 	KUNIT_CASE(cft_test_fast_die_suspend_resume),
+	KUNIT_CASE(cft_test_offline_online),
 	KUNIT_CASE(cft_test_exit_opp_cpus),
 	{}
 };
