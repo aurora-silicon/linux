@@ -1893,10 +1893,8 @@ static void dpav_ctrl_bind(struct apple_epic_service *service, const char *name,
 	dev_info(dcp->dev,
 		 "DPAV service %s class %s unit %lld channel %u\n",
 		 name ? name : "", class ? class : "", unit, service->channel);
-	if (name && !strcmp(name, "dcpav-controller-epic")) {
-		dcp->dpav_ctrl = service;
+	if (name && !strcmp(name, "dcpav-controller-epic"))
 		complete_all(&dcp->dpav_ctrl_ready);
-	}
 }
 
 static const struct apple_epic_service_ops dpav_ctrl_ops[] = {

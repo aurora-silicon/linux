@@ -1852,9 +1852,7 @@ struct apple_dcp {
 	struct completion dptx_controller_ready;
 
 	struct apple_dcp_afkep *dpavctrlep;
-	struct apple_epic_service *dpav_ctrl;
 	struct completion dpav_ctrl_ready;
-	bool dpav_ctrl_open;
 
 	struct dptx_port dptxport[2];
 	/* The last link report, and the connection it was for; DSC as the firmware last named it */
