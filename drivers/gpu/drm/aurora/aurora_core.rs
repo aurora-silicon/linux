@@ -10383,7 +10383,7 @@ mod tests {
         let feed = |fd: &fw::FeedDetector, id, n, dur, dt, dn, t: &mut u64, now: &mut u64| {
             for _ in 0..n { fd.note(id, *t, *t + dur, *now); *t += dt; *now += dn; }
         };
-        let d = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let d = fw::FeedDetector::new_gated(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t, mut now) = (24_000, 1_000_000_000);
         feed(&d, 1, 12, 1_200, 240_000, 10_000_000, &mut t, &mut now);
         checks!(!d.wanted(now), !d.bound(now), !d.take_pending());
@@ -10391,7 +10391,7 @@ mod tests {
         checks!(!d.wanted(now));
         feed(&d, 1, 50, 1_200, 3_600, 150_000, &mut t, &mut now);
         checks!(d.wanted(now), d.take_pending(), !d.take_pending());
-        let d2 = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let d2 = fw::FeedDetector::new_gated(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t2, mut now2) = (24_000, 2_000_000_000);
         feed(&d2, 2, 10, 240_000, 240_240, 10_010_000, &mut t2, &mut now2);
         checks!(!d2.wanted(now2), d2.gpu_bound(now2));
