@@ -719,6 +719,9 @@ pub(crate) struct M5Board {
     /// over (stock `Board::compute_channels`, g17/fw/m5/initdata.rs:3958-3966): three on the M5
     /// Pro, one where the board's own macOS driver keeps a command queue on one.
     pub(crate) compute_channels: u8,
+    /// Whether an idle client's render graph and compute QID go to a client that needs one while
+    /// every one is taken (`queue::park_idle_queue`): the boards it was tested on.
+    pub(crate) parks_idle_queues: bool,
     /// Optional row indices selecting the main performance table from a loader-filled DT table
     /// containing multiple tables (e.g. J700's 16-row table A + B -> 11 table-A rows).
     pub(crate) loader_rows: Option<&'static [usize]>,
@@ -861,6 +864,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     /* macOS runs an M5 Pro command queue on up to three firmware compute queues of one context
      * (stock initdata.rs:2990-2992). */
     compute_channels: 3,
+    parks_idle_queues: false,
     loader_rows: None,
     loader_required: false,
     common26_graph: false,
@@ -965,6 +969,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     rel_power: None,
     /* One (stock initdata.rs:3029). */
     compute_channels: 1,
+    parks_idle_queues: true,
     loader_rows: None,
     loader_required: false,
     common26_graph: false,
@@ -1137,6 +1142,7 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     rel_power: Some(&J775D_RELATIVE_POWER),
     /* One (stock initdata.rs:3080). */
     compute_channels: 1,
+    parks_idle_queues: false,
     loader_rows: None,
     loader_required: false,
     common26_graph: false,
@@ -1227,6 +1233,7 @@ pub(crate) static M5_J700_26B123: M5Board = M5Board {
     region_c_words: &[],
     rel_power: Some(&J700_RELATIVE_POWER),
     compute_channels: 1,
+    parks_idle_queues: false,
     perf_state_count: 10,
     loader_rows: Some(&J700_LOADER_ROWS),
     loader_required: true,
@@ -1356,6 +1363,7 @@ pub(crate) static M5_J813: M5Board = M5Board {
     region_c_words: &[],
     rel_power: Some(&J813_RELATIVE_POWER),
     compute_channels: 1,
+    parks_idle_queues: false,
     loader_rows: None,
     loader_required: false,
     common26_graph: false,
@@ -1504,6 +1512,7 @@ pub(crate) static M5_J873: M5Board = M5Board {
     region_c_words: &J873_REGION_C_WORDS,
     rel_power: Some(&J873_RELATIVE_POWER),
     compute_channels: 1,
+    parks_idle_queues: false,
     loader_rows: None,
     loader_required: false,
     common26_graph: false,
@@ -1930,6 +1939,13 @@ impl ChipSpec {
             return self.is_classic();
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether idle open queues give their render graph and compute QID back under pressure
+    /// (`queue::park_idle_queue`), so that more queues than either can stay open: on HAL200, and
+    /// on the M5 boards tested (`M5Board::parks_idle_queues`).
+    pub(crate) fn parks_idle_queues(&self) -> bool {
+        !self.is_classic_or_tier3() && self.m5.is_none_or(|board| board.parks_idle_queues)
     }
 
     /// Firmware compute queues one command queue may spread its compute over: the board's on M5

@@ -461,9 +461,10 @@ pub(crate) fn pick_qid(
 }
 
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
-/// Open SKSM queues a G17P device takes. A queue holds a compute QID and a render graph only
-/// while it uses them: an idle client's are parked (`queue::park_idle_queue`) when another
-/// client needs one, so more clients than slots can stay open.
+/// Open queues a device that parks idle ones takes (`ChipSpec::parks_idle_queues`). A queue
+/// holds a compute QID and a render graph only while it uses them: an idle client's are parked
+/// (`queue::park_idle_queue`) when another client needs one, so more clients than slots can stay
+/// open.
 pub(crate) const SKSM_QUEUE_LIMIT: usize = 3 * SKSM_COMP_GRAPH_SLOTS;
 
 pub(crate) fn tier3_queue_try_inc(count: &AtomicU32, limit: u32) -> Result {
@@ -5692,7 +5693,7 @@ pub(crate) struct Firmware {
     /// `queue::vacate_open_g17p_render_pools`).
     #[pin]
     g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open G17P queues, whose idle render graph or compute QID another client may park
+    /// Open queues whose idle render graph or compute QID another client may park
     /// (`queue::park_idle_queue`).
     #[pin]
     sksm_park_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
@@ -11328,6 +11329,9 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Whether the kick gate is closed because the device goes to sleep.
+    pub(crate) fn sleep_paused(&self) -> bool { self.sleep_paused.load(Ordering::Acquire) }
+
     fn classic_recovery_phase(&self) -> u32 {
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() || !self.spec.is_classic() { return 0; }
@@ -12757,7 +12761,7 @@ impl Firmware {
     ) {
         ctx.poison();
         let now = crate::fence::now_ns();
-        if self.kill_decision(ctx.qid_mask(), failed, 0, now) == KillNow::Hold {
+        if self.kill_decision(ctx.held_qids(), failed, 0, now) == KillNow::Hold {
             let kill = HeldKill { ctx: ctx.clone(), cookie, failed, since: now };
             if self.held_kills.lock().push(kill, GFP_KERNEL).is_ok() { return; }
         }
@@ -12773,7 +12777,7 @@ impl Firmware {
                 let mut pick = None;
                 for (i, k) in held.iter().enumerate() {
                     let held_ns = now.saturating_sub(k.since);
-                    let why = self.kill_decision(k.ctx.qid_mask(), k.failed, held_ns, now);
+                    let why = self.kill_decision(k.ctx.held_qids(), k.failed, held_ns, now);
                     if why != KillNow::Hold {
                         pick = Some((i, why, held_ns));
                         break;
