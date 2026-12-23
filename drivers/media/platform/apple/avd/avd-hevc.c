@@ -72,6 +72,8 @@ struct avd_hevc_run {
 
 	int num_entry_point_offsets;
 	int num_slices;
+	/* No slice predicts from another picture; see avd_hevc_pic_is_intra(). */
+	bool intra;
 
 	struct run_addr {
 		dma_addr_t mv_color;
@@ -125,6 +127,33 @@ struct avd_hevc_ctx {
 		size_t tile_ctbs_cap;
 	} scratch;
 };
+
+/*
+ * The reference table is loaded with the picture header, for the slices of
+ * the whole picture: an I slice can come first in a picture whose later
+ * slices are P or B.
+ */
+static bool avd_hevc_pic_is_intra(const struct v4l2_ctrl_hevc_slice_params *sl,
+				  int num_slices)
+{
+	for (int i = 0; i < num_slices; i++)
+		if (sl[i].slice_type != V4L2_HEVC_SLICE_TYPE_I)
+			return false;
+	return true;
+}
+
+/*
+ * stream_refs() loads the first num_active_dpb_entries reference slots. The
+ * VP must not be sent to any other: they hold what an earlier job left, or
+ * nothing. Clients mark a reference they do not have with an index past the
+ * DPB; predict from the first reference then. avd_hevc_check_slices() has
+ * refused P and B slices of a picture without references.
+ */
+static u8 avd_hevc_ref_slot(const struct v4l2_ctrl_hevc_decode_params *decode,
+			    u8 idx)
+{
+	return idx < decode->num_active_dpb_entries ? idx : 0;
+}
 
 static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
@@ -328,7 +357,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	u32 dma_config = avd->variant->quirks & AVD_QUIRK_HEVC_V5_HEADER ?
 			 HEVC_DMA_CONFIG : 0;
 
-	bool is_intra = run->sl[0].slice_type == V4L2_HEVC_SLICE_TYPE_I;
+	bool is_intra = run->intra;
 
 	push(AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
 		     AVD_OP_HDR_FLAG_INTRA(is_intra) | AVD_OP_HDR_CONST |
@@ -548,6 +577,7 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_hevc_run *run,
 static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 				const struct v4l2_ctrl_hevc_slice_params *sl)
 {
+	const struct v4l2_ctrl_hevc_decode_params *decode = run->decode;
 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
 
@@ -598,7 +628,8 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 		for (int i = 0; i < sl->num_ref_idx_l0_active_minus1 + 1; i++)
 			push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(0) |
 				     AVD_OP_REF_LOOP_IDX(i) |
-				     AVD_OP_REF_DBP_IDX(sl->ref_idx_l0[i]),
+				     AVD_OP_REF_DBP_IDX(
+					     avd_hevc_ref_slot(decode, sl->ref_idx_l0[i])),
 			     "reference_frames_l0");
 		if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B)
 			for (int i = 0;
@@ -606,7 +637,8 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 				push(AVD_OP_REF | AVD_OP_REF_LIST_IDX(1) |
 					     AVD_OP_REF_LOOP_IDX(i) |
 					     AVD_OP_REF_DBP_IDX(
-						     sl->ref_idx_l1[i]),
+						     avd_hevc_ref_slot(decode,
+								       sl->ref_idx_l1[i])),
 				     "reference_frames_l1");
 
 		stream_weights(ctx, run, sl);
@@ -1045,10 +1077,9 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	return 0;
 }
 
-static void update_dec_buf_info(struct avd_decoded_buffer *buf,
-				const struct v4l2_ctrl_hevc_slice_params *sl)
+static void update_dec_buf_info(struct avd_decoded_buffer *buf, bool intra)
 {
-	buf->hevc.is_intra = sl->slice_type == V4L2_HEVC_SLICE_TYPE_I;
+	buf->hevc.is_intra = intra;
 }
 
 static void avd_hevc_adjust_decoded_fmt(struct avd_ctx *ctx,
@@ -1148,7 +1179,8 @@ EXPORT_SYMBOL_IF_KUNIT(avd_hevc_check_tiles);
 
 /*
  * Check what the slice builder takes from the slice parameters before it
- * uses them: the slice address must be a CTB of the picture, the collocated
+ * uses them: the slice address must be a CTB of the picture, a P or B slice
+ * needs a picture with references, the collocated
  * reference must be an entry of its reference list (H.265 7.4.7.1), and
  * every slice segment's data must lie in the payload. The
  * segment layout is the one stream_slices() programs.
@@ -1177,6 +1209,11 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		s64 bytes = sl->bit_size / 8;
 
 		if (sl->slice_segment_addr >= width * height)
+			return -EINVAL;
+
+		/* The header cannot encode an empty reference table. */
+		if (sl->slice_type != V4L2_HEVC_SLICE_TYPE_I &&
+		    !decode->num_active_dpb_entries)
 			return -EINVAL;
 
 		if (sl->slice_type != V4L2_HEVC_SLICE_TYPE_I) {
@@ -1630,6 +1667,108 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_compute_tiles);
+
+static void *avd_hevc_kunit_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops avd_hevc_kunit_mem_ops = {
+	.cookie = avd_hevc_kunit_cookie,
+};
+
+/*
+ * Build the program of an untiled 64x64 picture. @hdr_words gets the length
+ * of the header segment, which ends with the reference table, and @ref_slots
+ * the reference slots its slices name, one bit each.
+ */
+int avd_hevc_kunit_build(const struct v4l2_ctrl_hevc_decode_params *decode,
+			 const struct v4l2_ctrl_hevc_slice_params *sl,
+			 int num_slices, size_t *hdr_words, u32 *ref_slots)
+{
+	static const struct v4l2_ctrl_hevc_sps sps = {
+		.pic_width_in_luma_samples = 64,
+		.pic_height_in_luma_samples = 64,
+		.log2_diff_max_min_luma_coding_block_size = 1,
+		.chroma_format_idc = 1,
+	};
+	static const struct v4l2_ctrl_hevc_pps pps = {};
+	static const struct avd_variant variant = { .revision = 4 };
+	dma_addr_t dst_dma = 0x230000000ULL;
+	struct vb2_queue *vq;
+	struct avd_decoded_buffer *dst;
+	struct avd_hevc_ctx *hevc_ctx;
+	struct avd_hevc_run *run;
+	struct avd_frame *frame;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	int ret = -ENOMEM;
+
+	vq = kzalloc_obj(*vq);
+	dst = kzalloc_obj(*dst);
+	hevc_ctx = kzalloc_obj(*hevc_ctx);
+	run = kzalloc_obj(*run);
+	frame = kzalloc_obj(*frame);
+	avd = kzalloc_obj(*avd);
+	ctx = kzalloc_obj(*ctx);
+	if (!vq || !dst || !hevc_ctx || !run || !frame || !avd || !ctx)
+		goto out;
+
+	vq->mem_ops = &avd_hevc_kunit_mem_ops;
+	dst->base.vb.vb2_buf.vb2_queue = vq;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_dma;
+	dst->base.vb.vb2_buf.planes[0].length = SZ_64K;
+
+	frame->ctx = ctx;
+	avd->variant = &variant;
+	avd->building = frame;
+	hevc_ctx->b = &hevc_ctx->bank[0];
+	ctx->dev = avd;
+	ctx->priv = hevc_ctx;
+	ctx->coded_fmt.fmt.pix_mp.width = 64;
+	ctx->coded_fmt.fmt.pix_mp.height = 64;
+	spin_lock_init(&ctx->ref_lock);
+	init_waitqueue_head(&ctx->ref_wait);
+	INIT_LIST_HEAD(&ctx->refs);
+
+	run->base.bufs.dst = &dst->base.vb;
+	run->decode = decode;
+	run->sps = &sps;
+	run->pps = &pps;
+	run->sl = sl;
+	run->num_slices = num_slices;
+	run->intra = avd_hevc_pic_is_intra(sl, num_slices);
+
+	ret = avd_init_job(ctx, AVD_CODEC_HEVC, num_slices + 1);
+	if (ret)
+		goto out;
+	set_header(ctx, run);
+	*hdr_words = ctx->job.segments[0].num;
+	ret = stream_slices(ctx, run);
+	if (!ret && ctx->job.overflow)
+		ret = -EOVERFLOW;
+	*ref_slots = 0;
+	for (size_t i = 1; !ret && i <= ctx->job.num; i++) {
+		const struct avd_segment *seg = &ctx->job.segments[i];
+
+		for (size_t j = 0; j < seg->num; j++)
+			if ((seg->instructions[j] & GENMASK(31, 20)) == AVD_OP_REF)
+				*ref_slots |= BIT(seg->instructions[j] & 0xf);
+	}
+	avd_frame_put_refs(frame);
+	kvfree(ctx->job.segments);
+out:
+	kfree(ctx);
+	kfree(avd);
+	kfree(frame);
+	kfree(run);
+	kfree(hevc_ctx);
+	kfree(dst);
+	kfree(vq);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_kunit_build);
 #endif
 
 /*
@@ -1817,7 +1956,8 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 	if (ret)
 		goto complete;
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
-	update_dec_buf_info(dst, &run.sl[0]);
+	run.intra = avd_hevc_pic_is_intra(run.sl, run.num_slices);
+	update_dec_buf_info(dst, run.intra);
 
 	ret = avd_hevc_pick_bank(ctx, dst);
 	if (ret)

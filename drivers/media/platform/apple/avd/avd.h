@@ -479,6 +479,9 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
+int avd_hevc_kunit_build(const struct v4l2_ctrl_hevc_decode_params *decode,
+			 const struct v4l2_ctrl_hevc_slice_params *sl,
+			 int num_slices, size_t *hdr_words, u32 *ref_slots);
 int avd_av1_check_tiles(struct device *dev, unsigned int tile_rows,
 			unsigned int tile_cols,
 			const struct v4l2_ctrl_av1_tile_group_entry *tile_group,

@@ -390,6 +390,7 @@ static void avd_hevc_weights_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sl);
 
 	avd_hevc_test_sps(&sps);
+	decode->num_active_dpb_entries = 1;
 	sl->slice_type = c->type;
 	sl->bit_size = 100 * 8;
 	sl->pred_weight_table.luma_log2_weight_denom = c->luma;
@@ -397,6 +398,66 @@ static void avd_hevc_weights_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 1,
 						    &ep, 1, 100), c->ret);
+}
+
+/*
+ * The slices of a picture may only name reference slots that its header
+ * loads: the VP would read the address of any other slot from an earlier job.
+ */
+static void avd_hevc_ref_slots_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_sps sps;
+	struct v4l2_ctrl_hevc_pps pps = {};
+	size_t intra_words, words;
+	u32 slots, ep = 0;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+	avd_hevc_test_sps(&sps);
+	decode->num_active_dpb_entries = 2;
+	decode->dpb[0].timestamp = 1000;
+	decode->dpb[1].timestamp = 2000;
+	for (int i = 0; i < 2; i++) {
+		sl[i].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+		sl[i].slice_segment_addr = 8 * i;
+		sl[i].bit_size = 50 * 8;
+		sl[i].num_ref_idx_l0_active_minus1 = 3;
+		sl[i].num_ref_idx_l1_active_minus1 = 3;
+	}
+	KUNIT_ASSERT_EQ(test, avd_hevc_kunit_build(decode, sl, 2, &intra_words, &slots), 0);
+	KUNIT_EXPECT_EQ(test, slots, 0U);
+
+	/* An I slice first does not make the picture intra. */
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[1].ref_idx_l0[1] = 1;
+	KUNIT_ASSERT_EQ(test, avd_hevc_kunit_build(decode, sl, 2, &words, &slots), 0);
+	KUNIT_EXPECT_EQ(test, slots, 0x3U);
+	KUNIT_EXPECT_GT_MSG(test, words, intra_words, "no reference table in the header");
+
+	/* References the client does not have, and stale DPB entries. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[0].ref_idx_l0[2] = 0xff;
+	sl[0].ref_idx_l1[0] = 2;
+	sl[1].ref_idx_l0[3] = 15;
+	sl[1].ref_idx_l1[3] = 0xff;
+	KUNIT_ASSERT_EQ(test, avd_hevc_kunit_build(decode, sl, 2, &words, &slots), 0);
+	KUNIT_EXPECT_EQ(test, slots, 0x3U);
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), 0);
+
+	/* A P or B slice needs at least one reference; an I slice does not. */
+	decode->num_active_dpb_entries = 0;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), -EINVAL);
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl, 2,
+						    &ep, 1, 100), 0);
 }
 
 /* A slice only fits after the ones before it. */
@@ -697,6 +758,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE(avd_hevc_no_tiles_test),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_weights_test, avd_hevc_weights_gen_params),
+	KUNIT_CASE(avd_hevc_ref_slots_test),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
