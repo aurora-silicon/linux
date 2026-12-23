@@ -86,6 +86,10 @@ Parameters::
     selects how the block layer interprets the bytes, independently of
     whether the table supplies them directly or by reference.
 
+    The hardware takes a wrapped key only until it is reset. While a table
+    with one is loaded, active or not, hibernation fails with ``EBUSY``. Once
+    hibernation has begun, loading such a table fails with ``EBUSY``.
+
 allow_discards
     Block discard requests (a.k.a. TRIM) are passed through the inlinecrypt
     device. The default is to ignore discard requests.
