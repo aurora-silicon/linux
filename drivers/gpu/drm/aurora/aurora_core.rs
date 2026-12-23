@@ -2318,10 +2318,10 @@ mod tests {
     }
     #[test]
     fn test_admission_job_ends_with_its_command() {
-        let (slot, dropped) = (stamp_slot!(3), ok!(admission::Job::new()));
+        let (slot, dropped) = (stamp_slot!(3), ok!(admission::Job::new(GFP_KERNEL)));
         drop(admission::Ticket::new(dropped.clone()));
         checks!(dropped.ended(), dropped.wait_committed(1).is_ok());
-        let job = ok!(admission::Job::new());
+        let job = ok!(admission::Job::new(GFP_KERNEL));
         let ticket = admission::Ticket::new(job.clone());
         checks!(!job.ended(), job.fence().is_none());
         eqs!(job.wait_committed(1).err() => Some(ETIMEDOUT));
@@ -5481,7 +5481,8 @@ mod tests {
     #[test]
     fn test_mesh_admission_on_worker() {
         use fw::{mesh_behind as mb, MeshAdmission::Behind};
-        let (job, other) = (ok!(admission::Job::new()), ok!(admission::Job::new()));
+        let job = ok!(admission::Job::new(GFP_KERNEL));
+        let other = ok!(admission::Job::new(GFP_KERNEL));
         let ticket = admission::Ticket::new(job.clone());
         checks!(job.fence().is_none(), matches!(mb(job.fence(), true), Some(Behind(None))),
             mb(job.fence(), false).is_none());

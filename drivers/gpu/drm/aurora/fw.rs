@@ -11535,16 +11535,23 @@ impl Firmware {
         }
     }
 
+    /// Whether `admit_mesh` needs a job for a command: always for an exclusive one, and for a
+    /// compute command while an exclusive one is admitted or waits.
+    pub(crate) fn needs_mesh_job(&self, exclusive: bool) -> bool {
+        exclusive || self.mesh_busy.load(Ordering::Acquire)
+    }
+
     #[inline(never)]
     pub(crate) fn admit_mesh(
         &self, vm_id: u32, exclusive: bool, ticket: &mut Option<Ticket>, wait_ms: u32,
         from_kick: bool,
     ) -> Result<MeshAdmission> {
         if ticket.is_none() {
-            if !exclusive && !self.mesh_busy.load(Ordering::Acquire) {
+            if !self.needs_mesh_job(exclusive) {
                 return Ok(MeshAdmission::Admitted);
             }
-            *ticket = Some(Ticket::new(Job::new()?));
+            // Callers hold the queue mutex.
+            *ticket = Some(Ticket::new(Job::new(GFP_NOWAIT)?));
         }
         let job = ticket.as_ref().and_then(Ticket::job).ok_or(EINVAL)?.clone();
         loop {

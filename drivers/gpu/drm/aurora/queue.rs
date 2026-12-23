@@ -18,7 +18,7 @@ use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
 use crate::abi::{put_u32, put_u64};
-use crate::admission::Ticket;
+use crate::admission::{Job, Ticket};
 use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, PAGE_SIZE};
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams, SksmComputeArgs,
@@ -553,6 +553,8 @@ pub(crate) const fn sksm_comp_cfg_at(is_m5: bool, rslot: usize) -> CompCfgAt {
 
 const COMPUTE_CHANNELS_MAX: usize = 3;
 const RENDER_PAIRS_MAX: usize = 2;
+/// A queue has no more commands in flight than its stamp slots hold.
+const IN_FLIGHT_MAX: usize = (COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX) * fence::STAMP_RING_SIZE;
 const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + FOREIGN_TS_MAX;
 const _: () = assert!(OUT_LEAVES == 8);
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
@@ -7036,26 +7038,35 @@ pub(crate) struct KeepPlan {
     pub(crate) held: [bool; LANES],
     /// Memory for the fences of the commands this kick publishes.
     pub(crate) fences: KVVec<StampMemory>,
+    /// Jobs for those of them that go through `Firmware::admit_mesh`.
+    jobs: KVVec<Job>,
 }
 
 impl KeepPlan {
     pub(crate) fn new(held: [bool; LANES]) -> Self {
         Self {
             parts: KVVec::new(), classic_cmds: None, open: [None; LANES],
-            newest: [None; LANES], held, fences: KVVec::new(),
+            newest: [None; LANES], held, fences: KVVec::new(), jobs: KVVec::new(),
         }
     }
     // Commands are published under the queue mutex, where reclaim could wait for an earlier
     // fence of the same queue. Allocate during the unlocked scan, while a refusal still leaves
-    // the kick untouched. The fences are made later, in the order of publication. A queue has
-    // no more commands in flight than its stamp slots hold, so do not allocate for more.
+    // the kick untouched. The fences are made later, in the order of publication.
     #[inline(never)]
     pub(crate) fn reserve_fences(&mut self, count: usize) -> Result {
-        let count = count.min((COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX) * fence::STAMP_RING_SIZE);
+        let count = count.min(IN_FLIGHT_MAX);
         self.fences.reserve(count, GFP_KERNEL)?;
         for _ in 0..count {
             self.fences.push(StampMemory::new(GFP_KERNEL)?, GFP_KERNEL)?;
         }
+        Ok(())
+    }
+    // As above, but a job has no sequence number, so it can be made here.
+    #[inline(never)]
+    fn reserve_jobs(&mut self, count: usize) -> Result {
+        let count = count.min(IN_FLIGHT_MAX);
+        self.jobs.reserve(count, GFP_KERNEL)?;
+        for _ in 0..count { self.jobs.push(Job::new(GFP_KERNEL)?, GFP_KERNEL)?; }
         Ok(())
     }
     // Both Classic engines share a single part. Reserve large kicks during the unlocked
@@ -12550,13 +12561,13 @@ impl Queue {
                             }
                         }
                     } else { None };
-                    let exclusive = cmd.traces_rays() || (!is_compute && cmd.render.render_flags
-                                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0);
-                    if (exclusive || is_compute) && self.spec.sched_tier
-                            == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 {
+                    if let Some(exclusive) = self.mesh_admission(cmd) {
                         let lane = self.lane(cmd);
                         let mut ticket = g.mesh_ticket.get_mut(lane).and_then(Option::take)
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
+                        if ticket.is_none() && self.fw.needs_mesh_job(exclusive) {
+                            ticket = plan.jobs.pop().map(Ticket::new);
+                        }
                         let admitted = self.fw.admit_mesh(
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
                         );
@@ -12857,6 +12868,16 @@ impl Queue {
             && cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
             LANE_COMPUTE
         } else { LANE_RENDER }
+    }
+    /// `None` if `cmd` does not go through `Firmware::admit_mesh`, else whether it is exclusive.
+    fn mesh_admission(&self, cmd: &DecodedCmd) -> Option<bool> {
+        if self.spec.sched_tier != uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 {
+            return None;
+        }
+        let is_compute = cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let exclusive = cmd.traces_rays() || (!is_compute && cmd.render.render_flags
+                    & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0);
+        (exclusive || is_compute).then_some(exclusive)
     }
     fn cross_hold(
         &self, g: &QueueInner, cmd: &DecodedCmd, lane: usize, replay_from: Option<u64>,
@@ -13623,6 +13644,7 @@ impl Queue {
             return Ok(prepared_ts);
         }
         let mut cmd_count = 0usize;
+        let mut jobs = 0usize;
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
@@ -13654,6 +13676,10 @@ impl Queue {
             if is_nop { continue; }
             decoded.push(cmd);
             cmd_count += 1;
+            if let Some(exclusive) = self.mesh_admission(cmd) {
+                // The compute commands behind an exclusive one need a job too.
+                jobs += usize::from(jobs != 0 || self.fw.needs_mesh_job(exclusive));
+            }
             let is_compute = cmd.pkt_type == compute_pkt;
             if cmd.has_timestamps {
                 if let Some(writes) = self.resolve_timestamps(cmd, is_compute)? {
@@ -13731,7 +13757,10 @@ impl Queue {
         if !computes { pool_claim[0] = None; }
         if !renders { pool_claim[1] = None; }
         if classic { plan.reserve_classic(cmd_count)?; }
-        if publishes { plan.reserve_fences(cmd_count)?; }
+        if publishes {
+            plan.reserve_fences(cmd_count)?;
+            plan.reserve_jobs(jobs)?;
+        }
         let min_room = cmd_count.max(1);
         for l in 0..LANES {
             let grow_cap = self.inner.lock().backlog[l].needs_grow(min_room);

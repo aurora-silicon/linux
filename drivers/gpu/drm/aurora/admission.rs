@@ -153,8 +153,8 @@ impl PartialEq for Job {
 }
 
 impl Job {
-    pub(crate) fn new() -> Result<Self> {
-        Ok(Self(Arc::new(SetOnce::new(), GFP_NOWAIT)?))
+    pub(crate) fn new(flags: kernel::alloc::Flags) -> Result<Self> {
+        Ok(Self(Arc::new(SetOnce::new(), flags)?))
     }
 
     fn outcome(&self) -> Option<&Outcome> {
@@ -236,8 +236,8 @@ mod tests {
     fn blocker_keeps_outcome_after_sweep() -> Result {
         for commit in [false, true] {
             let mut admission = Admission::new();
-            let owner = Job::new()?;
-            let waiter = Job::new()?;
+            let owner = Job::new(GFP_KERNEL)?;
+            let waiter = Job::new(GFP_KERNEL)?;
             let ticket = Ticket::new(owner.clone());
             assert!(admission.exclusive(1, &owner, Job::ended).is_none());
             let blocker = admission.exclusive(2, &waiter, Job::ended).ok_or(EINVAL)?;
