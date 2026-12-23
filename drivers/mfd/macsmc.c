@@ -1007,6 +1007,8 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
  *
  * SMC.OutboxNotEmpty wakes the SoC while anything waits in the outbox. An event that arrives
  * during the sleep's entry (the lid, a key) is left there, so the sleep returns at once.
+ * One the saved lane had to read, for a reply behind it, is made up for: the answer to AP IDLE is
+ * left there in its place.
  *
  * The debug link's cut, on a debug cable only, makes the SMC see a cable pulled and plugged
  * back. With the cut after slpw, the SMC woke the AP right after the commit, for USB-C_plug
@@ -1657,13 +1659,51 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us)
 #define SMC_SAVED_STEP_US	10
 #define SMC_SAVED_LOOPS		50000
 
+/* The saved lane's transport, which the tests replace with a model. */
+static int apple_smc_saved_recv(struct apple_smc *smc)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_recv, smc);
+
+	ret = apple_rtkit_m5_saved_poll(smc->rtk);
+	if (ret >= 0 && apple_rtkit_is_crashed(smc->rtk))
+		return -EIO;
+	return ret;
+}
+
+static int apple_smc_saved_send(struct apple_smc *smc, u64 msg)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_send, smc, msg);
+
+	return apple_rtkit_m5_saved_send(smc->rtk, msg);
+}
+
+static int apple_smc_saved_ap_idle(struct apple_smc *smc, u64 *sent, u64 *ack)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_ap_idle, smc, sent, ack);
+
+	return apple_rtkit_m5_saved_ap_idle(smc->rtk, sent, ack);
+}
+
+static bool apple_smc_saved_event(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_saved_event, smc);
+
+	return apple_rtkit_m5_saved_notification_pending(smc->rtk);
+}
+
 static int apple_smc_saved_poll(struct apple_smc *smc)
 {
-	int ret = apple_rtkit_m5_saved_poll(smc->rtk);
+	int ret = apple_smc_saved_recv(smc);
 
 	if (ret < 0)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED || apple_rtkit_is_crashed(smc->rtk))
+	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	return READ_ONCE(smc->saved_fault);
 }
@@ -1708,13 +1748,12 @@ static int apple_smc_saved_drain(struct apple_smc *smc)
 	int i, ret;
 
 	for (i = 0; i < 64; i++) {
-		ret = apple_rtkit_m5_saved_poll(smc->rtk);
+		ret = apple_smc_saved_recv(smc);
 		if (ret < 0)
 			return ret;
 		if (smc->saved_fault)
 			return smc->saved_fault;
-		if (!smc->saved_committed &&
-		    apple_rtkit_m5_saved_notification_pending(smc->rtk))
+		if (!smc->saved_committed && apple_smc_saved_event(smc))
 			return -ECANCELED; /* replay in process context; not protocol poison */
 		if (!ret)
 			return 0;
@@ -1745,7 +1784,7 @@ static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void 
 		FIELD_PREP(SMC_SIZE, size) |
 		FIELD_PREP(SMC_ID, smc->msg_id) | FIELD_PREP(SMC_DATA, key);
 	smp_store_release(&smc->saved_pending, true);
-	ret = apple_rtkit_m5_saved_send(smc->rtk, msg);
+	ret = apple_smc_saved_send(smc, msg);
 	if (ret) {
 		smp_store_release(&smc->saved_pending, false); /* negative TX: never posted */
 		return ret;
@@ -1982,10 +2021,17 @@ static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 	smc->ap_notified = true;
 	step = "AP IDLE";
 	asked = __arch_counter_get_cntpct();
-	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
-	if (!ret) {
-		step = "messages after AP IDLE";
-		ret = apple_smc_saved_drain(smc);
+	/*
+	 * Nothing is read behind its answer: from there on, an event has to find the outbox to
+	 * itself and wake the SoC. One that came earlier, in front of a reply this lane needed,
+	 * is out of it already. Then the answer stays in, and the sleep ends as it begins.
+	 */
+	ret = apple_smc_saved_ap_idle(smc, sent, ack);
+	if (ret > 0 && smc->saved_committed) {
+		dev_info(smc->dev, "an SMC event came in the sleep's last steps: waking for it at once\n");
+		ret = 0;
+	} else if (ret > 0) {
+		ret = -ECANCELED;
 	}
 out:
 	smc->saved_notice_error = ret;
@@ -2002,23 +2048,26 @@ out:
 }
 
 /* All returning checks and the irreversible peer stops are behind us.
- * A newly arriving wake notification is retained for replay, not a cancellation.
- * Actual transport/protocol errors still reach the caller's fatal disposition.
+ * A newly arriving wake notification is retained for replay, not a cancellation; the
+ * AP IDLE step makes the sleep return for it. Actual transport/protocol errors still
+ * reach the caller's fatal disposition.
  */
 static int apple_smc_sleep_commit_notice(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
 
 	lockdep_assert_held(&smc->mutex);
-	if (!smc->saved_scope || smc->saved_committed)
+	if (!smc->saved_scope || smc->ap_notified)
 		return -EINVAL;
+	/* Already set if .pmvc ran. */
 	smc->saved_committed = true;
 	return apple_smc_sleep_late_notice(data, sent, ack);
 }
 
 /*
  * pmVC again after ANS's stop, once after each USB_AON power-down, before slpa. Only after
- * the irreversible stops; slpa's wait counts from the last one.
+ * the irreversible stops, so an event no longer keeps it from being written; slpa's wait
+ * counts from the last one.
  */
 static int apple_smc_sleep_saved_pmvc(void *data)
 {
@@ -2026,9 +2075,10 @@ static int apple_smc_sleep_saved_pmvc(void *data)
 	int ret;
 
 	lockdep_assert_held(&smc->mutex);
-	if (!smc->sleep_policy || !smc->saved_scope || smc->saved_committed ||
-	    !irqs_disabled() || !smc->sleep_warned || smc->ap_notified)
+	if (!smc->sleep_policy || !smc->saved_scope || !irqs_disabled() ||
+	    !smc->sleep_warned || smc->ap_notified)
 		return -EINVAL;
+	smc->saved_committed = true;
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(pmVC), smc->sleep_policy->pmvc);
 	if (ret)
 		return ret;
