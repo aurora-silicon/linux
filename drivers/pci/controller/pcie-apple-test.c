@@ -241,6 +241,20 @@ static void apple_pcie_pme_turn_off_offset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8152->port_pme_turn_off, 0x00088U);
 }
 
+/* On every other tunnel an endpoint's BARs fault unless mapped non-posted. */
+static void apple_pcie_pciec_posted_bars_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		const struct hw_info *hw = id->data;
+
+		KUNIT_EXPECT_EQ_MSG(test, hw->posted_endpoint_bars,
+				    !strcmp(id->compatible, "apple,t8103-pciec"),
+				    "%s", id->compatible);
+	}
+}
+
 static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -612,6 +626,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_adopted_link_up_test),
 	KUNIT_CASE(apple_pcie_is_t6050_n1_control_test),
 	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
+	KUNIT_CASE(apple_pcie_pciec_posted_bars_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
