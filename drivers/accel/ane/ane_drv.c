@@ -390,17 +390,25 @@ static void ane_iommu_unmap_pages(struct ane_device *ane, struct ane_bo *bo)
 /*
  * All files share one DART domain, and the task descriptors of a job
  * address memory as a tile base plus an offset the kernel cannot check.
- * So the DART is the bound: before the engine starts, every BO that is
- * not part of this job leaves the DART and every BO of the job is put
- * in. A descriptor that leaves the job's buffers then lands in a hole
- * and faults (see ane_dart_drain_fault()) instead of reaching another
- * file's buffer. Jobs run one at a time under engine_lock, and a job's
+ * So the DART is the bound: before the engine starts, every BO that
+ * another client created and this job does not name leaves the DART, and
+ * every BO of the job is put in. A descriptor that leaves the job's
+ * buffers then reaches its own client's memory or lands in a hole and
+ * faults (see ane_dart_drain_fault()), but never another client's
+ * buffer. Jobs run one at a time under engine_lock, and a job's
  * lookup references keep its BOs alive until it completed, so the set
- * cannot change under a running job. A BO that the next job names again
- * stays mapped, so repeated jobs on the same buffers cost no remapping.
+ * cannot change under a running job. The client's other BOs stay mapped,
+ * so a client that alternates between programs does not remap them.
  */
-static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
-			    int count)
+VISIBLE_IF_KUNIT bool ane_bo_stays_mapped(const struct ane_bo *bo, u64 job_seq,
+					  u64 client_id)
+{
+	return bo->job_seq == job_seq || bo->client_id == client_id;
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_bo_stays_mapped);
+
+static int ane_dart_confine(struct ane_device *ane, u64 client_id,
+			    struct ane_bo **job, int count)
 {
 	struct ane_bo *bo, *tmp;
 	u64 seq;
@@ -412,7 +420,7 @@ static int ane_dart_confine(struct ane_device *ane, struct ane_bo **job,
 		job[i]->job_seq = seq;
 
 	list_for_each_entry_safe(bo, tmp, &ane->mapped_list, mapped_node)
-		if (bo->job_seq != seq)
+		if (!ane_bo_stays_mapped(bo, seq, client_id))
 			ane_bo_dart_unmap(ane, bo);
 
 	for (int i = 0; i < count; i++) {
@@ -683,6 +691,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		return -ENOMEM;
 	INIT_LIST_HEAD(&bo->node);
 	INIT_LIST_HEAD(&bo->mapped_node);
+	bo->client_id = file->client_id;
 
 	gem = &bo->base;
 	gem->funcs = &ane_gem_object_funcs;
@@ -886,7 +895,7 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto unlock;
 	}
 
-	err = ane_dart_confine(ane, job, njob);
+	err = ane_dart_confine(ane, file->client_id, job, njob);
 	if (err) {
 		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n", err);
 		goto unlock;

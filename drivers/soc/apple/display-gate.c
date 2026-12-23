@@ -68,6 +68,10 @@
  * T6031 boot the gate also logs what the boot loader handed over, so that
  * a boot whose handoff is refused still records what was missing.
  *
+ * T6034 (the M3 Max with 14 CPU cores) is served as T6031 is, with the same
+ * nodes and marker, its PMP values in /chosen/aurora,t6034-pmp, and only on
+ * the 27.2 images. Its external displays stay off.
+ *
  * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) aura hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
  * subsystem and the DCP's piodma child with apple,t6041-handoff and names
@@ -322,6 +326,36 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.fw_uuids = "t6031-fw-uuids",
 };
 
+/*
+ * T6034 (M3 Max with 14 CPU cores): the T6031 display block, PMP and power
+ * states at the same addresses, described by the T6031 device tree nodes and
+ * marked with the T6031 marker. The boot loader names its PMP values and
+ * image list after the chip. Only the 27.2 PMP image is taken. External
+ * displays stay off: the boot loader does not mark their firmware.
+ */
+static const struct gate_soc gate_t6034 __initconst = {
+	.machine = "apple,t6034",
+	.prefix = "apple-t6034-display: ",
+	.name = "T6034",
+	.dcp_compat = "apple,t6031-dcp",
+	.display_compat = "apple,t6031-display-subsystem",
+	.marker = "apple,t6031-handoff",
+	.pwrstate_compat = "apple,t6031-pmgr-pwrstate",
+	.dcp_full_name = "dcp@386c00000",
+	.pmp_values = "t6034-pmp",
+	.pmp_uuid = gate_t6031_pmp_uuid_27_2,
+	.report_compat = "apple,t6031-pmp-v2-report",
+	.disp_entry = "report@10",
+	.reuse_pmp = true,
+	.pmp_compat = "apple,t6031-pmp-v2",
+	.ans_entry = "report@21",
+	.dispext_entry = "report@11",
+	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
+	.pmp_ps_any_pmgr = true,
+	.describe = true,
+	.fw_uuids = "t6034-fw-uuids",
+};
+
 static void __init gate_t6041_run(void);
 
 /*
@@ -375,6 +409,7 @@ static const struct gate_soc *const gate_socs[] __initconst = {
 	&gate_t6030,
 	&gate_t8122,
 	&gate_t6031,
+	&gate_t6034,
 	&gate_t6041,
 	&gate_t6041_max,
 	&gate_t8132,

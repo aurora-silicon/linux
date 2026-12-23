@@ -386,11 +386,6 @@ impl ForeignTsWriters {
         self.prune();
         core::array::from_fn(|i| self.fences[i].clone())
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn has_pending(&mut self) -> bool {
-        self.prune();
-        self.fences.iter().any(Option::is_some)
-    }
 }
 
 pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[DecodedCmd]) -> bool {
@@ -597,10 +592,6 @@ pub(crate) fn compute_channel(
 pub(crate) const fn sksm_graph_from_worker(
     classic: bool, has_graph: bool, from_kick: bool,
 ) -> bool { !classic && !has_graph && from_kick }
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sksm_render_claim_at_kick(
-    classic: bool, has_graph: bool, has_claim: bool,
-) -> bool { !classic && !has_graph && !has_claim }
 pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
@@ -1008,27 +999,8 @@ pub(crate) fn find_live_render_overlap(
         .max_by_key(|(_, e)| e.seq).map(|(p, e)| (p, e.fs_kick, e.ord))
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sibling_claim_at_kick(
-    computes: bool, channels: usize, bound: usize, has_claim: bool,
-) -> bool { computes && bound < channels && !has_claim }
 pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool) -> bool {
     !has_pair && !has_claim
-}
-
-#[cfg(CONFIG_KUNIT)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SiblingBind {
-    ClaimAndKeep,
-    Bind,
-    NoSibling,
-}
-
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBind {
-    if from_kick {
-        SiblingBind::ClaimAndKeep
-    } else if has_claim { SiblingBind::Bind } else { SiblingBind::NoSibling }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1694,11 +1666,6 @@ pub(crate) enum PoolWait<F> {
     Retire(F),
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn needs_sksm_pool_retire(is_classic: bool, covers: bool) -> bool {
-    !is_classic && !covers
-}
-
 pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     match (from_kick, retire) {
         (true, _) => PoolWait::KeepForWorker,
@@ -1751,15 +1718,6 @@ pub(crate) fn pool_keep<F>(
     }
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
-    match grown {
-        Ok(()) => Ok(Some(())),
-        Err(e) if e == ENOSPC => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// Whether render graphs of this GPU grow their USC render pool to the GPU-shape floor instead
 /// of keeping the fixed 44-block pool in their slot: G17P parts with more than two clusters
 /// (T6041). Four-cluster tiling runs vertex work on every cluster beside fragment work; with 44
@@ -1789,10 +1747,6 @@ pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     Ok(())
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const POOL_VA_LIMIT_NS: u64 = 30_000_000_000;
 /// Idle window after which an open G17P compute queue's grown lower-VA pool is vacated.
 pub(crate) const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
 /// How long a G17P pool placement that found the pool window full waits for another client's
@@ -1848,10 +1802,6 @@ enum Install {
     Pending(Option<Fence>),
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn render_sibling_claim_at_kick(
-    renders: bool, pairs: usize, claimed: bool, bound: bool, has_claim: bool,
-) -> bool { renders && pairs > 1 && claimed && !bound && !has_claim }
 pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
     if is_m5 { 64 } else { 32 }
 }
@@ -2623,6 +2573,10 @@ pub(crate) struct BulkReclaimState {
     pub(crate) m5_install_pending: bool,
 }
 
+pub(crate) const fn sksm_idle_shrink_deferred(sleep_paused: bool, sksm_parked: bool) -> bool {
+    sleep_paused || sksm_parked
+}
+
 pub(crate) const fn sksm_bulk_reclaim_due(
     s: BulkReclaimState,
     now_ns: u64,
@@ -2742,9 +2696,11 @@ pub(crate) struct SksmRenderLayout {
 }
 
 impl SksmRenderLayout {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(pb: cmd::PbLayout, pair_idx: u32) -> Self {
         Self::new_for(pb, pb.m5, pair_idx)
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_for(pb: cmd::PbLayout, has_gtp: bool, pair_idx: u32) -> Self {
         Self::new_for_compact(pb, false, has_gtp, pair_idx)
     }
@@ -4025,10 +3981,18 @@ impl SksmComputeGraph {
     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedComputeBulk>> {
         if self.bulk.is_none() || !self.is_drained() || !self.pool_settled()
             || !self.fw.is_healthy() || self.fw.stopped() || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
         {
             return None;
         }
         let slot = KBox::<ReclaimedComputeBulk>::new_uninit(GFP_KERNEL).ok()?;
+        let fw = self.fw.clone();
+        // Hold the kick gate across `release_freelist()` so `stage_c_drain()` waits
+        // for completion instead of stopping firmware mid-release and poisoning the ctx.
+        let _gate = fw.try_enter_kick_gate()?;
+        if fw.is_sleep_paused_or_parked() {
+            return None;
+        }
         if self.pool_used {
             if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
                 return None;
@@ -4037,6 +4001,7 @@ impl SksmComputeGraph {
             self.needs_reconfig = true;
             self.pool_used = false;
         }
+        drop(_gate);
         let bulk = self.bulk.take()?;
         let grown_pool = self.grown_pool.take();
         self.g18_hwm = None;
@@ -4971,13 +4936,28 @@ impl SksmRenderGraph {
     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedRenderBulk>> {
         if self.bulk.is_none() || !self.is_drained() || !self.fw.is_healthy()
             || self.fw.stopped() || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
         {
             return None;
         }
         let slot = KBox::<ReclaimedRenderBulk>::new_uninit(GFP_KERNEL).ok()?;
+        let fw = self.fw.clone();
         // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
-        // commit an extension concurrently.
-        self.unpublish_tvb();
+        // commit an extension concurrently, and hold the kick gate across freelist release
+        // so `stage_c_drain()` waits instead of stopping firmware mid-release. Lock order
+        // matches `reply_tvb` and `shrink_grown_tvb_take`: `tvb_growth` -> nonblocking gate.
+        let _gate = {
+            let _growth = self.tvb_growth.lock();
+            let gate = fw.try_enter_kick_gate()?;
+            if fw.is_sleep_paused_or_parked() {
+                return None;
+            }
+            if self.tvb_published {
+                fw.unregister_tvb(self.pb_slot, self.pb_token);
+                self.tvb_published = false;
+            }
+            gate
+        };
         if self.plan_pool_used {
             if !self.release_freelist_if_needed() {
                 return None;
@@ -4986,6 +4966,7 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.plan_pool_used = false;
         }
+        drop(_gate);
         let (grown, tvb_exts) = {
             let mut tg = self.tvb_growth.lock();
             (core::mem::take(&mut tg.grown), core::mem::take(&mut tg.exts))
@@ -6016,20 +5997,6 @@ impl SksmRenderGraph {
         self.tvb_last_pub_ns = 0;
         Some((freed_blocks, freed_exts))
     }
-    /// Shrink grown SKSM TVB extensions back to `self.tvb_blocks` when the render graph
-    /// is drained and immediately discard all extension BOs from `vm`. Callers holding
-    /// `Queue::inner` use [`Self::shrink_grown_tvb_take`] and discard outside `Queue::inner`
-    /// to preserve lock ordering with `Vm::inner`.
-    #[allow(dead_code)]
-    pub(crate) fn shrink_grown_tvb(&mut self, vm: &Vm) -> usize {
-        let Some((freed_blocks, exts)) = self.shrink_grown_tvb_take() else {
-            return 0;
-        };
-        for ext in exts {
-            ext.discard(vm);
-        }
-        freed_blocks
-    }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
         match quarantine_exit(stopped, || g.items_consumed()) {
@@ -6978,7 +6945,7 @@ impl QueueBudget {
     }
 
     /// Sleep interruptibly until the queue has room or closes.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn wait_for_room(&self) -> Result {
         self.wait_for_room_while(|| true)
     }
@@ -7720,11 +7687,6 @@ impl<T> Fifo<T> {
         self.head += 1;
         v
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn take_all(&mut self) -> impl Iterator<Item = T> {
-        self.head = 0;
-        core::mem::take(&mut self.slots).into_iter().flatten()
-    }
 }
 
 const ABANDON_GRACE_NS: u64 = 2_000_000;
@@ -7734,7 +7696,7 @@ const REPLAY_STALL_NS: u64 = 10_000_000_000;
 /// Tier 3 kicks submit synchronously: an empty backlog pass always ends idle.
 const TIER3_EMPTY_BACKLOG_NEXT: Next = Next::Idle;
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn tier3_empty_backlog_terminates() -> bool {
     matches!(TIER3_EMPTY_BACKLOG_NEXT, Next::Idle)
 }
@@ -15158,6 +15120,17 @@ impl Queue {
         self.tvb_idle_armed.store(false, Ordering::Release);
         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
             || self.ledger_pressed();
+        // Per-queue delayed work runs on the non-freezable system workqueue and
+        // can fire on deep-sleep wake before `stage_a_complete()` restarts RTKit.
+        // Back off while sleep is paused or SKSM is parked so we never touch the
+        // device-control ring or ring EP_DOORBELL (0x21) against a stopped ASC.
+        if self.fw.is_sleep_paused_or_parked() {
+            if pressed {
+                self.tvb_pressure_shrink.store(true, Ordering::Release);
+            }
+            self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+            return;
+        }
         // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
         // unmapping outside `self.inner` can never race a concurrent restore of the same fixed VA.
         let Some(_kick_guard) = self.pending_kick.try_lock() else {
@@ -15183,6 +15156,13 @@ impl Queue {
                 self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
                 return;
             };
+            if self.fw.is_sleep_paused_or_parked() {
+                if pressed {
+                    self.tvb_pressure_shrink.store(true, Ordering::Release);
+                }
+                self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+                return;
+            }
             let inner = &mut *g;
             let open = inner.closed == Closed::Open && !inner.destroyed;
             if !open {
@@ -15282,6 +15262,9 @@ impl Queue {
                         if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
                             *bulk_out = Some(reclaimed);
                             any_shrunk = true;
+                            return;
+                        } else if sr.bulk.is_some() {
+                            bump_next(TVB_SHRINK_RETRY_MS);
                             return;
                         }
                     }
@@ -16944,6 +16927,10 @@ mod sksm_base_mem_tests {
                 BulkReclaimDecision::Skip,
             );
         }
+        assert!(!sksm_idle_shrink_deferred(false, false));
+        assert!(sksm_idle_shrink_deferred(true, false));
+        assert!(sksm_idle_shrink_deferred(false, true));
+        assert!(sksm_idle_shrink_deferred(true, true));
     }
 }
 
