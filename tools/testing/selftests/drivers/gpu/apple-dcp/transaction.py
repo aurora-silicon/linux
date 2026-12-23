@@ -152,6 +152,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
         # No pipeline in these scenarios has an HDMI converter to power down.
         extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
+    # The HDMI HPD's level, which deactivation reads: the real helper over the GPIO leaf.
+    hpd_value=apple_function(ROOT,'dcp_hdmi_hpd_value')
+    if hpd_value:
+        extra+='#ifndef KUNIT_STATIC_STUB_REDIRECT\n#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)\n#endif\n'+hpd_value
     actual=actual[:pos]+extra+actual[pos:]
     # The fabric core split: availability is the real dcp_fabric_available() over
     # the real ownership (SAFE lease included) and HDMI presence of the pipeline.
@@ -162,6 +166,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
         'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
+    # An HDMI display that waited through a firmware sleep does not keep the released USB-C
+    # display's own route away: the real helpers. No scenario here sleeps, so no route is noted.
+    available+=''.join(apple_function(ROOT,name) for name in (
+        'dcp_fabric_sleep_hdmi_waits','dcp_typec_route_returns','dcp_typec_route_presence'))
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -170,7 +178,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     if hybrid_first:
         available='static int typec_hybrid_first=-1;\n    static bool typec_hybrid_first_dt;\n    '+hybrid_first+available
     if available:
-        actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct dcp_fabric_presence hdmi_presence; int hdmi_presence_lock; unsigned nr_typec_routes;',1)
+        actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct dcp_fabric_presence hdmi_presence; int hdmi_presence_lock; unsigned nr_typec_routes; struct apple_dcp_typec_route *sleep_hdmi_route;',1)
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))

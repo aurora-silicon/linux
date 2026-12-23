@@ -90,7 +90,9 @@ static bool dcp_typec_safe_held(struct apple_dcp *d)
 {
 	return false;
 }
-static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *d)
+/* Production: the pipeline's HDMI presence, as far as it counts for the route. */
+static enum dcp_fabric_presence_state
+dcp_typec_route_presence(struct apple_dcp_typec_route *r)
 {
 	return DCP_FABRIC_ABSENT;
 }
