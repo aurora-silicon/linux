@@ -2445,23 +2445,11 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
-/// What a publisher at the kick gate does while the driver drains for sleep.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum KickSleep {
-    /// New work that can stay queued: keep it until the wake.
-    Keep,
-    /// New work that cannot: wait for the wake.
-    Wait,
-    /// A reply that a render in flight needs to finish: the drain waits for that render, so the
-    /// reply may not wait for the drain.
-    Ignore,
-}
-
-pub(crate) const fn kick_gate_sleep_step(sleeping: bool, on_sleep: KickSleep) -> KickGateStep {
-    match (sleeping, on_sleep) {
-        (false, _) | (true, KickSleep::Ignore) => KickGateStep::Enter,
-        (true, KickSleep::Keep) => KickGateStep::Keep,
-        (true, KickSleep::Wait) => KickGateStep::Wait,
+pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
+    match (sleeping, wait_for_sleep) {
+        (false, _) => KickGateStep::Enter,
+        (true, false) => KickGateStep::Keep,
+        (true, true) => KickGateStep::Wait,
     }
 }
 
@@ -11053,9 +11041,9 @@ impl Firmware {
         let mut polls = 0;
         loop {
             let mut growth = owner.map(|o| o.growth.lock());
-            let Ok(Some(gate)) = self.tvb_reply_gate(true) else {
+            let Ok(Some(gate)) = self.kick_gate(true) else {
                 drop(growth);
-                if !matches!(self.tvb_reply_gate(false), Ok(Some(_)))
+                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
                     || !self.tvb_current(req) { return; }
                 continue;
             };
@@ -11074,8 +11062,6 @@ impl Firmware {
             match result {
                 Ok(_) => return,
                 Err(_) if !self.tvb_current(req) => return,
-                // Parked only after the drain: no render is left that waits for this reply.
-                Err(_) if self.sksm_parked.load(Ordering::Acquire) => return,
                 Err(EBUSY) if !posted && polls < 4000 => {
                     polls += 1;
                     fsleep(Delta::from_micros(50));
@@ -11308,31 +11294,28 @@ impl Firmware {
     }
 
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate_inner(false, KickSleep::Wait)?.ok_or(EIO)
+        self.kick_gate_inner(false, true)?.ok_or(EIO)
     }
 
     pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
-        self.kick_gate_inner(true, KickSleep::Keep).ok().flatten()
+        self.kick_gate_inner(true, false).ok().flatten()
     }
 
-    /// The gate for a tiler heap grow reply. It stays open while the driver drains for sleep,
-    /// and is counted in `kick_in_flight` and closed by a recovery as for any other publisher.
-    fn tvb_reply_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(from_kick, KickSleep::Ignore)
+    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(false, false)
     }
 
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
-        let on_sleep = if from_kick { KickSleep::Keep } else { KickSleep::Wait };
-        self.kick_gate_inner(from_kick, on_sleep)
+        self.kick_gate_inner(from_kick, !from_kick)
     }
 
     fn kick_gate_inner(
-        &self, from_kick: bool, on_sleep: KickSleep,
+        &self, from_kick: bool, wait_for_sleep: bool,
     ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
             let sleeping = self.sleep_paused.load(Ordering::Acquire);
-            match kick_gate_sleep_step(sleeping, on_sleep) {
+            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -11356,9 +11339,8 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
-            let recovering = self.classic_recovery_active.load(Ordering::Acquire);
-            let sleeping = self.sleep_paused.load(Ordering::Acquire);
-            if !recovering && kick_gate_sleep_step(sleeping, on_sleep) == KickGateStep::Enter {
+            if !self.classic_recovery_active.load(Ordering::Acquire)
+                && !self.sleep_paused.load(Ordering::Acquire) {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
