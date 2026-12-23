@@ -5622,11 +5622,12 @@ mod tests {
     }
     #[test]
     fn test_classic_uma_seed_pinned() {
-        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB, COMPUTE_STATE_BYTES as SB};
+        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB};
         const GVA: u64 = 0x70_0400_0000;
+        const SB: usize = 0x2_0000;
         let state = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), SB));
         let list = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), LB));
-        checks!(vm::Vm::seed_uma_tables(&state, &list, GVA).is_ok());
+        checks!(vm::Vm::seed_uma_pool(&state, &list, GVA, rt::classic::BASE_SEEDS).is_ok());
         let (sp, lp) = (ok!(state.cpu()), ok!(list.cpu()));
         // SAFETY: both objects are mapped whole at `sp` and `lp` while they live.
         let qw = |p: *mut u8, i: usize| unsafe {
@@ -7223,9 +7224,12 @@ mod tests {
 
         /* Firmware times: a 60 ms compute. */
         let slot = stamp_slot!(10);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut prep = ok!(slot.prepare(true));
+        prep.owner = Some(owner.clone());
         let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
-        let (_f2, s2) = ok!(c4_slot_push(&slot, true, times));
-        eqs!(slot.retire_hardirq(s2, 1) => 1, slot.compute_ewma_us() => 60_000);
+        let (_f2, s2) = ok!(slot.push_full(&mut prep, None, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, owner.ewma_us() => 60_000);
     }
     #[test]
     fn test_stamp_rollback_before_publish() {
@@ -7650,6 +7654,72 @@ mod tests {
         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
         checks!(!unsup.util_supported);
+
+        /* Verify populated power_mw and temperature_raw formatting. */
+        let mut with_pt = snap;
+        with_pt.requested_frequency_hz = Some(1_578_000_000);
+        with_pt.power_mw = Some(14_250);
+        with_pt.temperature_raw = Some(48);
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(with_pt.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("requested_frequency_hz 1578000000\n"));
+        checks!(text.contains("power_mw 14250\n"));
+        checks!(text.contains("temperature_raw 48\n"));
+    }
+    #[test]
+    fn test_v26b123_telemetry_decoders() {
+        use t6040_v26b123::{
+            v26b123_next_temp_gen, v26b123_power_mw, v26b123_target_freq_hz, v26b123_temp_step,
+            V26B123_MAX_SANE_POWER_MW, V26B123_TEMP_INVALID_SENTINEL,
+        };
+
+        /* Filtered GPU power in mW from power_state + 0x05e0. */
+        eqs!(
+            v26b123_power_mw(0) => Some(0),
+            v26b123_power_mw(14_250) => Some(14_250),
+            v26b123_power_mw(70_000) => Some(70_000),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW) => Some(V26B123_MAX_SANE_POWER_MW),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW + 1) => None,
+            v26b123_power_mw(u32::MAX) => None,
+        );
+
+        /* Arbitrated target operating point (hundredths of a pstate) -> Hz. */
+        let mhz = [0, 338, 618, 796, 924, 1056, 1188, 1296, 1398, 1488, 1578];
+        eqs!(
+            v26b123_target_freq_hz(0, &mhz) => Some(0),
+            v26b123_target_freq_hz(50, &mhz) => Some(169_000_000),
+            v26b123_target_freq_hz(100, &mhz) => Some(338_000_000),
+            v26b123_target_freq_hz(150, &mhz) => Some(478_000_000),
+            v26b123_target_freq_hz(525, &mhz) => Some(1_089_000_000),
+            v26b123_target_freq_hz(1000, &mhz) => Some(1_578_000_000),
+            v26b123_target_freq_hz(1001, &mhz) => None,
+            v26b123_target_freq_hz(u32::MAX, &mhz) => None,
+            v26b123_target_freq_hz(100, &[0]) => None,
+            v26b123_target_freq_hz(100, &[0, 0]) => None,
+        );
+
+        /* Temperature generation handshake and epoch freshness. */
+        eqs!(
+            v26b123_next_temp_gen(0) => 1,
+            v26b123_next_temp_gen(1) => 2,
+            v26b123_next_temp_gen(u32::MAX) => 1,
+            v26b123_temp_step(45, 0, 0, 0) => (None, Some(1), 0),
+            v26b123_temp_step(45, 1, 0, 0) => (None, None, 0),
+            v26b123_temp_step(45, 1, 1, 0) => (Some(45), Some(2), 1),
+            /* Back-to-back read before firmware echoes gen 2 keeps same-epoch value. */
+            v26b123_temp_step(45, 2, 1, 1) => (Some(45), None, 1),
+            /* New power epoch with cleared epoch_gen rejects stale prior-epoch gen 1. */
+            v26b123_temp_step(45, 2, 1, 0) => (None, None, 0),
+            /* Invalid sentinel and out-of-range values fail closed but still advance gen. */
+            v26b123_temp_step(V26B123_TEMP_INVALID_SENTINEL, 2, 2, 1) => (None, Some(3), 0),
+            v26b123_temp_step(0, 3, 3, 0) => (None, Some(4), 0),
+            v26b123_temp_step(-5, 4, 4, 0) => (None, Some(5), 0),
+            v26b123_temp_step(201, 5, 5, 0) => (None, Some(6), 0),
+            /* Wraparound across u32::MAX skips 0. */
+            v26b123_temp_step(52, u32::MAX, u32::MAX, 0) => (Some(52), Some(1), u32::MAX),
+            v26b123_temp_step(52, 1, u32::MAX, u32::MAX) => (Some(52), None, u32::MAX),
+        );
     }
     #[test]
     fn test_m5_compute_record_ticks() {
@@ -9931,17 +10001,6 @@ mod tests {
     }
 
     #[test]
-    fn test_classic_base_manager_per_vm() {
-        let mut page = [0xffu8; 0x108];
-        for va in [fw_va(0x40_0000), fw_va(0x40_4000)] {
-            vm::init_classic_base_manager(&mut page, va);
-            check_words!(rd64, &page; 0 => va, 0x14 => 0x70_0600_0000, 0x30 => 0x70_0602_0000,
-                         0x4c => va + 0x100, 0x54 => 0, 0x100 => 0);
-            page.fill(0xaa);
-        }
-    }
-
-    #[test]
     fn test_classic_scs_units() {
         let seeds = 95 * 512;
         let r = vm::classic_scs_ranges(0, seeds);
@@ -9960,13 +10019,13 @@ mod tests {
             let l = i % 8 == 0 && i < 16 * 8;
             eqs!(vm::classic_uma_seed_qword(l, i, pool) => vm::classic_uma_qword(l, i, pool, 8192));
         }
-        let mut d = [0u8; 0xa0];
+        let mut d = [0xffu8; 0xa0];
         vm::encode_classic_compute_uma_manager(
             &mut d, fw_va(0x40_0000), 2, r[1].0, r[2].0, fw_va(0x40_0100), seeds,
             rt::classic::freelist_records(seeds),
         );
         check_words!(rd64, &d; 0x00 => fw_va(0x40_0000), 0x14 => r[1].0,
-                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100));
+                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100), 0x54 => 0);
         check_words!(rd32, &d; 0x08 => 2, 0x10 => 2, 0x1c => 0x80000, 0x24 => seeds, 0x2c => seeds,
                      0x40 => 4, 0x48 => 760, 0x5c => 1, 0x84 => 1, 0x94 => 2);
     }
@@ -17373,7 +17432,7 @@ mod tests {
 
     #[test]
     fn test_uat_reserved_region_oas_bounds() {
-        let oas = uat::UAT_OAS_BITS;
+        let oas = 42u32;
         let lim = 1u64 << oas;
         checks!(
             /* Valid extents up to 1u64 << uat_oas (including 32/64 GiB+ RAM addresses). */

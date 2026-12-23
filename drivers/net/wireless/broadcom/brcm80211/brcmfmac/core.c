@@ -1925,6 +1925,8 @@ static void brcmf_multicast_snapshot_test(struct kunit *test)
 			    NET_NAME_UNKNOWN, ether_setup);
 	KUNIT_ASSERT_NOT_NULL(test, ndev);
 
+	/* Registering the device would do this. */
+	spin_lock_init(&ndev->addr_list_lock);
 	ndev->flags |= IFF_ALLMULTI | IFF_PROMISC;
 	KUNIT_ASSERT_EQ(test, dev_mc_add(ndev, addr1), 0);
 	KUNIT_ASSERT_EQ(test, dev_mc_add(ndev, addr2), 0);
