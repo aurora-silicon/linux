@@ -6673,8 +6673,9 @@ impl Firmware {
             v26::populate_v26b123_power_config(
                 core::slice::from_raw_parts_mut(power_cfg.cpu, power_cfg.size),
                 &v26::V26b123PowerConfigArgs {
-                    config_va, aon_va: aon.gpu_va, startup_word, max_power_mw: cal.max_power_mw,
-                    leakage: &cal.leakage, legacy_power_overlay: profile.power_overlay,
+                    config_va, aon_va: aon.gpu_va, startup_word, base_state: cal_chip.base_state,
+                    max_power_mw: cal.max_power_mw, leakage: &cal.leakage,
+                    legacy_power_overlay: profile.power_overlay,
                 },
             )?;
             v26::populate_v26b123_power_state(

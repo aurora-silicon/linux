@@ -779,8 +779,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     if let Some(ref cal) = opp.t6040_cal {
                         dev_info!(
                             dev,
-                            "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                            "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, base_state={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
                             cal.clusters,
+                            cal.base_state,
                             cal.max_power_mw,
                             cal.core_mask,
                             cal.cs_count,

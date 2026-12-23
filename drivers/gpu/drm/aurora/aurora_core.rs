@@ -12285,11 +12285,45 @@ mod tests {
         let mut relative = [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100];
         let mhz: [u32; v::V26B123_RAW_OPPS] = core::array::from_fn(|i| i as u32 * 100);
         checks!(
-            v::v26b123_check_relative(&map, &relative, &mhz).is_ok(),
-            v::v26b123_check_relative(&map, &relative, &[100; v::V26B123_RAW_OPPS]).is_err()
+            v::v26b123_check_relative(&map, &relative, &mhz, 1, 2).is_ok(),
+            v::v26b123_check_relative(&map, &relative, &[100; v::V26B123_RAW_OPPS], 1, 2).is_err()
         );
         relative[5] = 36;
-        checks!(v::v26b123_check_relative(&map, &relative, &mhz).is_err());
+        checks!(v::v26b123_check_relative(&map, &relative, &mhz, 1, 2).is_err());
+        relative[5] = 35;
+        /* The base state itself is 0, even if the table still rises. */
+        relative[1] = 1;
+        checks!(
+            v::v26b123_relative_valid(&relative),
+            v::v26b123_check_relative(&map, &relative, &mhz, 1, 2).is_err()
+        );
+    }
+
+    /// The rules for the state that the performance controllers run from.
+    #[test]
+    fn test_v26b123_base_state_rules() {
+        let map = [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        let mhz = [
+            0, 338, 618, 796, 924, 952, 1056, 1062, 1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578,
+        ];
+        /* The M4 Max has base state 1 on the J616c, and 3 on the J575c (Mac Studio). */
+        let base3 = [0, 0, 0, 0, 16, 33, 49, 65, 74, 86, 100];
+        for (own, relative) in [
+            (0, [0, 21, 39, 50, 58, 66, 74, 83, 87, 93, 100]),
+            (1, [0, 0, 22, 36, 47, 57, 68, 78, 84, 91, 100]),
+            (3, base3),
+            (9, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100]),
+        ] {
+            /* A table is good for its own base state only, and none for off. */
+            for base in [0, 1, 2, 3, 4, 8, 9, 10, 11, u32::MAX] {
+                let good = |n| v::v26b123_check_relative(&map, &relative, &mhz, base, n).is_ok();
+                eqs!(good(4) => base == own && base != 0, good(2) => base == own && base == 1);
+            }
+        }
+        /* No state up to the base state may be above 0. */
+        let mut relative = base3;
+        relative[3] = 1;
+        checks!(v::v26b123_check_relative(&map, &relative, &mhz, 3, 4).is_err());
     }
 
     #[test]
@@ -12341,10 +12375,18 @@ mod tests {
                      0x19e4 + 10 * 4 => 0x42c8_0000, 0x1a24 + 10 * 4 => 0x42c8_0000, 0x268c => 20,
                      0x271c => 150, 0x2734 => 1, 0x2844 => 0x10000, 0x2848 => 0x10000);
         let mut pwr = wire_buf(v::V26B123_POWER_CONFIG_ALLOC_SIZE);
-        ok!(v::populate_v26b123_power_config(&mut pwr, &v::V26b123PowerConfigArgs {
+        let power_args = |base_state| v::V26b123PowerConfigArgs {
             config_va: fw_va(0x100_0000), aon_va: fw_va(0xc050_0000), startup_word: 0xdead_beef,
-            max_power_mw: 70_000, leakage: &leakage, legacy_power_overlay: &[],
-        }));
+            base_state, max_power_mw: 70_000, leakage: &leakage, legacy_power_overlay: &[],
+        };
+        /* The slope is (10 - base) / 0.95. The first states and the limits stay. */
+        for (base, slope) in [(3, 0x40eb_ca1b), (1, 0x4117_9436)] {
+            ok!(v::populate_v26b123_power_config(&mut pwr, &power_args(base)));
+            check_words!(rd32, &pwr; 0x0040 => base * 100, 0x0080 => base * 100, 0x0b84 => slope,
+                         0x0b88 => base * 100, 0x0b90 => base * 100, 0x0bd0 => base * 100,
+                         0x002c => 1, 0x0030 => 1, 0x006c => 1, 0x0070 => 1, 0x00a4 => 1,
+                         0x0048 => 1000, 0x0050 => 100, 0x0088 => 1000, 0x0b8c => 1000);
+        }
         check_words!(rd32, &pwr; 0x0004 => 200_000, 0x009c => 1, 0x00d0 => 0x3f82_8f5c,
                      0x09f0 => v::u32_to_f32_bits(70_000),
                      0x09fc => v::neg_1000_div_u32_f32_bits(70_000), 0x0a14 => 70_000, 0x0ac8 => 0,

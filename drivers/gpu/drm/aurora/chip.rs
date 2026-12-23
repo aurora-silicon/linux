@@ -3566,6 +3566,8 @@ pub(crate) struct OppTable {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct T6040Calibration {
     pub(crate) clusters: usize,
+    /// The lowest state that the performance controllers run from.
+    pub(crate) base_state: u32,
     pub(crate) states_a: [u8; 11],
     pub(crate) states_b: [u8; 11],
     pub(crate) relative_a: [u32; 11],
@@ -3656,11 +3658,10 @@ impl T6040Calibration {
         };
         v::v26b123_check_cores(core_mask, &topo.core_masks[..clusters])?;
         let [max_power_mw] = read(dev, c"apple,max-power-mw")?;
-        if !(1..=max_power_ceiling).contains(&max_power_mw)
-            || read(dev, c"apple,perf-base-pstate")? != [1]
-        {
+        if !(1..=max_power_ceiling).contains(&max_power_mw) {
             return Err(EINVAL);
         }
+        let [base_state] = read(dev, c"apple,perf-base-pstate")?;
 
         let map_a = read(dev, c"apple,perf-map-a")?;
         let map_b = read(dev, c"apple,perf-map-b")?;
@@ -3670,16 +3671,14 @@ impl T6040Calibration {
         let states_b = v::v26b123_parse_perf_map(&map_b)?;
         let relative_a = v::v26b123_active_11(&rel_a)?;
         let relative_b = v::v26b123_active_11(&rel_b)?;
-        if !v::v26b123_relative_valid(&relative_a)
-            || !v::v26b123_relative_valid(&relative_b)
-            || relative_b[1] != 0
-        {
+        if !v::v26b123_relative_valid(&relative_a) || !v::v26b123_relative_valid(&relative_b) {
             return Err(EINVAL);
         }
 
         let mut cal = KBox::init(
             init!(Self {
                 clusters,
+                base_state,
                 states_a,
                 states_b,
                 relative_a,
@@ -3749,7 +3748,13 @@ impl T6040Calibration {
         for map in [&cal.states_a, &cal.states_b] {
             v::v26b123_check_states(map, &main.hz, &main.core_uv, clusters)?;
         }
-        v::v26b123_check_relative(&cal.states_a, &cal.relative_b, &cal.opp_freq_mhz)?;
+        v::v26b123_check_relative(
+            &cal.states_a,
+            &cal.relative_b,
+            &cal.opp_freq_mhz,
+            base_state,
+            clusters,
+        )?;
 
         let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
         let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;
