@@ -74,10 +74,9 @@ The platform device's ``firmware_stage`` attribute reports ``unverified``,
 ``probe``, ``map``, ``boot``, ``startup``, ``program`` or ``quarantined``. The
 driver goes through them by itself.
 
-Root can also write a stage. Do not do that while the accel node exists. Until
-the first request the attribute still reads ``probe``, and the driver then
-accepts ``map``. After that, the first request skips the first start, and a
-write of ``program`` initializes the session a second time, under the open node.
+Root can also write a stage, but only while there is no accel node. Once there
+is one, the driver refuses every write with ``-EBUSY``, because the first
+request starts the firmware from ``probe``.
 
 The engine block and its DARTs sit behind ANE_SYS, and an access to them while
 it is off stalls the bus. ANE_SYS is no cold marker: it can read on while genpd
