@@ -336,14 +336,22 @@ void __init arm64_memblock_init(void)
 					win[0] = be64_to_cpu(prop[0]);
 					win[1] = be64_to_cpu(prop[1]);
 					if (win[0] > layout[0])
-						memblock_mark_nomap(layout[0],
-								    win[0] - layout[0]);
+						WARN_ON_ONCE(memblock_mark_nomap(
+							layout[0], win[0] - layout[0]));
 					if (layout[1] > win[0] + win[1])
-						memblock_mark_nomap(win[0] + win[1],
-								    layout[1] - (win[0] + win[1]));
+						WARN_ON_ONCE(memblock_mark_nomap(
+							win[0] + win[1],
+							layout[1] - (win[0] + win[1])));
 				} else {
-					memblock_mark_nomap(layout[0],
-							    layout[1] - layout[0]);
+					WARN_ON_ONCE(memblock_mark_nomap(
+						layout[0], layout[1] - layout[0]));
+				}
+				{
+					phys_addr_t kbase = __pa_symbol(_text) & PAGE_MASK;
+					resource_size_t ksize =
+						PAGE_ALIGN(__pa_symbol(_end)) - kbase;
+
+					memblock_clear_nomap(kbase, ksize);
 				}
 				if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
 					phys_addr_t ibase = phys_initrd_start & PAGE_MASK;

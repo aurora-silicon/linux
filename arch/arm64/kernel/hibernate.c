@@ -111,6 +111,11 @@ static inline bool arm64_vmsa_forbids_hibernate(void)
 	       !arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE);
 }
 
+bool arch_hibernate_snapshot_hash_active(void)
+{
+	return arm64_vmsa_has_cap(ARM64_VMSA_CAP_MEDIATED_HIBERNATE);
+}
+
 int arch_hibernate_snapshot_begin(void)
 {
 	return arm64_vmsa_hibernate_snapshot_begin();

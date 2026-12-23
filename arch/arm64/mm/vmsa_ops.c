@@ -633,10 +633,12 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 		static_branch_enable(&arm64_vmsa_no_hw_dbm);
 
 #ifdef CONFIG_EFI
-	if ((ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) &&
-	    efi_enabled(EFI_RUNTIME_SERVICES)) {
-		pr_info("arm64_vmsa_ops: disabling EFI runtime services\n");
-		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+	if (ops->caps & ARM64_VMSA_CAP_NO_EFI_RUNTIME) {
+		efi_disable_runtime();
+		if (efi_enabled(EFI_RUNTIME_SERVICES)) {
+			pr_info("arm64_vmsa_ops: disabling EFI runtime services\n");
+			clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+		}
 	}
 #endif
 out:

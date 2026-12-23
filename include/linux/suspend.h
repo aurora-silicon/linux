@@ -493,6 +493,7 @@ int arch_hibernation_header_restore(void *addr);
 bool arch_hibernation_available(void);
 int arch_hibernation_header_ext_save(void *ext, unsigned int max_size);
 int arch_hibernation_header_ext_restore(const void *ext, unsigned int max_size);
+bool arch_hibernate_snapshot_hash_active(void);
 int arch_hibernate_snapshot_begin(void);
 int arch_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 				      unsigned long data_pfn);

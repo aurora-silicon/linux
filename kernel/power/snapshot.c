@@ -2121,6 +2121,11 @@ int __weak arch_hibernation_header_ext_restore(const void *ext,
 	return 0;
 }
 
+bool __weak arch_hibernate_snapshot_hash_active(void)
+{
+	return false;
+}
+
 int __weak arch_hibernate_snapshot_begin(void)
 {
 	return 0;
@@ -2185,35 +2190,37 @@ asmlinkage __visible int swsusp_save(void)
 
 	/*
 	 * Stream the exact ascending-PFN image contents (with 0 for zero
-	 * pages) to any architecture-level authenticated hibernation backend
-	 * while copy_bm and orig_bm hold the quiescent snapshot.
+	 * pages) to any active architecture-level authenticated hibernation
+	 * backend while copy_bm and orig_bm hold the quiescent snapshot.
 	 */
-	memory_bm_position_reset(&orig_bm);
-	memory_bm_position_reset(&copy_bm);
-	for (;;) {
-		unsigned long data_pfn = 0;
+	if (arch_hibernate_snapshot_hash_active()) {
+		memory_bm_position_reset(&orig_bm);
+		memory_bm_position_reset(&copy_bm);
+		for (;;) {
+			unsigned long data_pfn = 0;
 
-		pfn = memory_bm_next_pfn(&orig_bm);
-		if (unlikely(pfn == BM_END_OF_MAP))
-			break;
-		if (!memory_bm_test_bit(&zero_bm, pfn)) {
-			data_pfn = memory_bm_next_pfn(&copy_bm);
-			if (WARN_ON_ONCE(data_pfn == BM_END_OF_MAP)) {
-				error = -EFAULT;
+			pfn = memory_bm_next_pfn(&orig_bm);
+			if (unlikely(pfn == BM_END_OF_MAP))
 				break;
+			if (!memory_bm_test_bit(&zero_bm, pfn)) {
+				data_pfn = memory_bm_next_pfn(&copy_bm);
+				if (WARN_ON_ONCE(data_pfn == BM_END_OF_MAP)) {
+					error = -EFAULT;
+					break;
+				}
 			}
+			error = arch_hibernate_snapshot_hash_page(pfn, data_pfn);
+			if (error)
+				break;
 		}
-		error = arch_hibernate_snapshot_hash_page(pfn, data_pfn);
-		if (error)
-			break;
-	}
-	memory_bm_position_reset(&orig_bm);
-	memory_bm_position_reset(&copy_bm);
-	if (!error)
-		error = arch_hibernate_snapshot_hash_end();
-	if (error) {
-		swsusp_free();
-		return error;
+		memory_bm_position_reset(&orig_bm);
+		memory_bm_position_reset(&copy_bm);
+		if (!error)
+			error = arch_hibernate_snapshot_hash_end();
+		if (error) {
+			swsusp_free();
+			return error;
+		}
 	}
 
 	/*

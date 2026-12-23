@@ -65,6 +65,12 @@
 #define GL2_FTPM_OP_UNSEAL	5ULL
 #define GL2_FTPM_OP_ATTEST_QUOTE 6ULL
 
+/* Hardware-rooted secret availability flags in GL2_PT_CAP_HW_ROOT_FLAGS */
+#define GL2_FTPM_HW_FLAG_SLOT1_LOCKED	BIT(0)
+#define GL2_FTPM_HW_FLAG_SLOT0_ACTIVE	BIT(1)
+#define GL2_FTPM_HW_FLAG_HMAC_ISOLATED	BIT(2)
+#define GL2_FTPM_HW_FLAG_UID1_LOCKED	BIT(3)
+
 struct gl2_ftpm_event {
 	u32 pcr_index;
 	u32 event_type;

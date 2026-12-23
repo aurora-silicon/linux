@@ -405,7 +405,6 @@ static struct cpumask ptmon_cpus_hib_parked;
 static struct cpumask ptmon_cpus_held;
 static struct cpumask ptmon_cpus_unpark;
 static struct cpumask ptmon_cpus_off;
-static struct cpumask ptmon_cpus_off_entering;
 static struct cpumask ptmon_cpus_early;
 static int ptmon_hold_error[GL2_PT_MAX_CPUS];
 static u32 ptmon_hold_generation, ptmon_held_generation[GL2_PT_MAX_CPUS];
@@ -1919,7 +1918,6 @@ void apple_gl2_ptmon_stop_finished(void)
 	WRITE_ONCE(ptmon_stop_requested, false);
 	WRITE_ONCE(ptmon_stop_released, false);
 	cpumask_clear(&ptmon_cpus_early);
-	cpumask_clear(&ptmon_cpus_off_entering);
 	cpumask_or(&ptmon_cpus_off, &ptmon_cpus_off, &ptmon_cpus_parked);
 	cpumask_clear(&ptmon_cpus_parked);
 	cpumask_clear(&ptmon_cpus_held);
@@ -2013,9 +2011,6 @@ static void ptmon_cluster_hold(unsigned int cpu, u64 mpidr)
 		sev();
 		while (READ_ONCE(*phase) == PTMON_STOPPED)
 			wfe();
-		cpumask_set_cpu(cpu, &ptmon_cpus_off_entering);
-		dsb(ish);
-		sev();
 		ops->cpu_off(mpidr);
 	} else {
 		dsb(ish);
@@ -2259,6 +2254,10 @@ static struct gl2_pt_hib_header *ptmon_hib_hdr_buf;
 static u32 ptmon_hib_hash_cnt;
 static u64 ptmon_hib_total_hashed;
 static u64 ptmon_hib_hash_start_ticks;
+static struct mm_struct *ptmon_hib_saved_mm;
+static unsigned long ptmon_hib_save_next_pfn;
+static u32 ptmon_hib_save_runs;
+static bool ptmon_hib_save_has_pfn;
 
 static struct gl2_pt_hib_range *ptmon_hib_range_va[GL2_PT_HIB_MAX_RANGE_PAGES];
 static u32 ptmon_hib_range_page_cnt;
@@ -2365,6 +2364,17 @@ static int ptmon_hib_flush_hash_batch(void)
 	return 0;
 }
 
+static void ptmon_hib_restore_user_mm(void)
+{
+	struct mm_struct *mm = ptmon_hib_saved_mm;
+
+	ptmon_hib_saved_mm = NULL;
+	if (mm && mm != &init_mm && !system_uses_ttbr0_pan()) {
+		cpu_set_mm_tg0(mm);
+		cpu_switch_mm(mm->pgd, mm);
+	}
+}
+
 static int ptmon_hibernate_snapshot_begin(void)
 {
 	struct mm_struct *mm = current->active_mm;
@@ -2379,14 +2389,18 @@ static int ptmon_hibernate_snapshot_begin(void)
 
 	/*
 	 * Detach CPU 0 to reserved_pg_dir with native 16 KiB TG0 before
-	 * snapshotting monitor state so no user root stays pinned in the
-	 * saved frame table across resume.
+	 * snapshotting monitor state and keep it detached across page copy
+	 * and hashing so no user root is pinned or touched until hashing ends.
 	 */
+	ptmon_hib_saved_mm = mm;
 	cpu_set_mm_tg0(&init_mm);
 	cpu_set_reserved_ttbr0();
 
 	ptmon_hib_hash_cnt = 0;
 	ptmon_hib_total_hashed = 0;
+	ptmon_hib_save_next_pfn = 0;
+	ptmon_hib_save_runs = 0;
+	ptmon_hib_save_has_pfn = false;
 	memset(ptmon_hib_begin_req, 0, sizeof(*ptmon_hib_begin_req));
 	ptmon_hib_begin_req->snap_page_count = ptmon_hib_snap_count;
 	for (i = 0; i < ptmon_hib_snap_count; i++)
@@ -2397,13 +2411,8 @@ static int ptmon_hibernate_snapshot_begin(void)
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_HIBERNATE_BEGIN,
 				   virt_to_phys(ptmon_hib_begin_req),
 				   0, 0, 0, 0);
-
-	if (mm && mm != &init_mm && !system_uses_ttbr0_pan()) {
-		cpu_set_mm_tg0(mm);
-		cpu_switch_mm(mm->pgd, mm);
-	}
-
 	if (ret.rc < 0) {
+		ptmon_hib_restore_user_mm();
 		pr_err("hibernate: HIBERNATE_BEGIN failed (%lld)\n", ret.rc);
 		return (int)ret.rc;
 	}
@@ -2417,16 +2426,39 @@ static int ptmon_hibernate_snapshot_begin(void)
 static int ptmon_hibernate_snapshot_hash_page(unsigned long orig_pfn,
 					      unsigned long data_pfn)
 {
-	if (!ptmon_hib_hash_batch)
+	int rc;
+
+	if (!ptmon_hib_hash_batch) {
+		ptmon_hib_restore_user_mm();
 		return -ENOMEM;
+	}
+
+	if (!ptmon_hib_save_has_pfn || orig_pfn != ptmon_hib_save_next_pfn) {
+		if (ptmon_hib_save_runs >=
+		    GL2_PT_HIB_MAX_RANGE_PAGES * GL2_PT_HIB_RANGES_PER_PAGE) {
+			ptmon_hib_restore_user_mm();
+			pr_err("hibernate: snapshot PFN fragmentation (%u+ runs) exceeds restore range table limit (%zu)\n",
+			       ptmon_hib_save_runs + 1U,
+			       (size_t)(GL2_PT_HIB_MAX_RANGE_PAGES *
+					GL2_PT_HIB_RANGES_PER_PAGE));
+			return -E2BIG;
+		}
+		ptmon_hib_save_runs++;
+	}
+	ptmon_hib_save_next_pfn = orig_pfn + 1UL;
+	ptmon_hib_save_has_pfn = true;
 
 	ptmon_hib_hash_batch[ptmon_hib_hash_cnt].orig_pa = PFN_PHYS(orig_pfn);
 	ptmon_hib_hash_batch[ptmon_hib_hash_cnt].data_pa =
 		data_pfn ? PFN_PHYS(data_pfn) : 0ULL;
 	ptmon_hib_hash_cnt++;
 
-	if (ptmon_hib_hash_cnt == PTMON_HIB_HASH_BATCH_CAP)
-		return ptmon_hib_flush_hash_batch();
+	if (ptmon_hib_hash_cnt == PTMON_HIB_HASH_BATCH_CAP) {
+		rc = ptmon_hib_flush_hash_batch();
+		if (rc)
+			ptmon_hib_restore_user_mm();
+		return rc;
+	}
 	return 0;
 }
 
@@ -2434,6 +2466,7 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 {
 	int ret = ptmon_hib_flush_hash_batch();
 
+	ptmon_hib_restore_user_mm();
 	if (!ret && ptmon_hib_total_hashed) {
 		u64 dt = arch_timer_read_counter() - ptmon_hib_hash_start_ticks;
 		u64 freq = arch_timer_get_cntfrq();
@@ -2441,8 +2474,9 @@ static int ptmon_hibernate_snapshot_hash_end(void)
 		u64 bytes = ptmon_hib_total_hashed << PAGE_SHIFT;
 		u64 mibs = (ms > 0) ? div64_u64((bytes >> 20) * 1000ULL, ms) : 0;
 
-		pr_info("hibernate: HIBERNATE_HASH done: %llu pages (%llu MiB) in %llu ms (%llu MiB/s)\n",
-			ptmon_hib_total_hashed, bytes >> 20, ms, mibs);
+		pr_info("hibernate: HIBERNATE_HASH done: %llu pages (%llu MiB, %u runs) in %llu ms (%llu MiB/s)\n",
+			ptmon_hib_total_hashed, bytes >> 20, ptmon_hib_save_runs,
+			ms, mibs);
 	}
 	return ret;
 }
@@ -2738,7 +2772,6 @@ static void ptmon_hibernate_restored(void)
 	WRITE_ONCE(ptmon_stop_requested, false);
 	WRITE_ONCE(ptmon_stop_released, false);
 	cpumask_clear(&ptmon_cpus_early);
-	cpumask_clear(&ptmon_cpus_off_entering);
 	cpumask_clear(&ptmon_cpus_hib_parked);
 	cpumask_clear(&ptmon_cpus_held);
 	cpumask_clear(&ptmon_cpus_unpark);
@@ -2752,10 +2785,12 @@ static void ptmon_hibernate_restored(void)
 	for_each_present_cpu(i) {
 		if (i == 0 || i >= GL2_PT_MAX_CPUS)
 			continue;
-		if (hib_parked & BIT_ULL(i))
+		if (hib_parked & BIT_ULL(i)) {
+			cpumask_clear_cpu(i, &ptmon_cpus_off);
 			cpumask_set_cpu(i, &ptmon_cpus_hib_parked);
-		else if (cpumask_test_cpu(i, &ptmon_cpus_parked))
+		} else if (cpumask_test_cpu(i, &ptmon_cpus_parked)) {
 			cpumask_set_cpu(i, &ptmon_cpus_off);
+		}
 	}
 	cpumask_clear(&ptmon_cpus_parked);
 	for (i = 0; i < GL2_PT_MAX_CPUS; i++)
@@ -3682,27 +3717,32 @@ static int __init apple_gl2_ptmon_early_init(void)
 	if (IS_ENABLED(CONFIG_HIBERNATION) &&
 	    ptmon_mode == GL2_PT_MODE_FULL &&
 	    (ptmon_features & GL2_PT_FEAT_HIBERNATE)) {
-		apple_gl2_vmsa_ops.caps |= ARM64_VMSA_CAP_MEDIATED_HIBERNATE;
+		if (!(ptmon_hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED)) {
+			pr_warn("hibernate: refusing mediated S4 without locked UID1 hardware root (hw_root=%#llx)\n",
+				ptmon_hw_root_flags);
+		} else {
+			apple_gl2_vmsa_ops.caps |= ARM64_VMSA_CAP_MEDIATED_HIBERNATE;
 #ifdef CONFIG_HIBERNATION
-		apple_gl2_vmsa_ops.hibernate_snapshot_begin =
-			ptmon_hibernate_snapshot_begin;
-		apple_gl2_vmsa_ops.hibernate_snapshot_hash_page =
-			ptmon_hibernate_snapshot_hash_page;
-		apple_gl2_vmsa_ops.hibernate_snapshot_hash_end =
-			ptmon_hibernate_snapshot_hash_end;
-		apple_gl2_vmsa_ops.hibernate_snapshot_finalize =
-			ptmon_hibernate_snapshot_finalize;
-		apple_gl2_vmsa_ops.hibernate_image_ranges_begin =
-			ptmon_hibernate_image_ranges_begin;
-		apple_gl2_vmsa_ops.hibernate_image_range =
-			ptmon_hibernate_image_range;
-		apple_gl2_vmsa_ops.hibernate_cpu_disable =
-			ptmon_hibernate_cpu_disable;
-		apple_gl2_vmsa_ops.hibernate_restore =
-			ptmon_hibernate_restore;
-		apple_gl2_vmsa_ops.hibernate_restored =
-			ptmon_hibernate_restored;
+			apple_gl2_vmsa_ops.hibernate_snapshot_begin =
+				ptmon_hibernate_snapshot_begin;
+			apple_gl2_vmsa_ops.hibernate_snapshot_hash_page =
+				ptmon_hibernate_snapshot_hash_page;
+			apple_gl2_vmsa_ops.hibernate_snapshot_hash_end =
+				ptmon_hibernate_snapshot_hash_end;
+			apple_gl2_vmsa_ops.hibernate_snapshot_finalize =
+				ptmon_hibernate_snapshot_finalize;
+			apple_gl2_vmsa_ops.hibernate_image_ranges_begin =
+				ptmon_hibernate_image_ranges_begin;
+			apple_gl2_vmsa_ops.hibernate_image_range =
+				ptmon_hibernate_image_range;
+			apple_gl2_vmsa_ops.hibernate_cpu_disable =
+				ptmon_hibernate_cpu_disable;
+			apple_gl2_vmsa_ops.hibernate_restore =
+				ptmon_hibernate_restore;
+			apple_gl2_vmsa_ops.hibernate_restored =
+				ptmon_hibernate_restored;
 #endif
+		}
 	}
 	apple_gl2_vmsa_ops.reserved_asid = (u16)ptmon_mon_asid;
 	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_CAPS;
