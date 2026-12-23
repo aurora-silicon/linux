@@ -234,6 +234,7 @@
  * temperature key discovery in t6050-die0.dtsi.
  */
 #include "t6050-hwmon-laptop.dtsi"
+#include "t6050-j714c-hwmon-rails.dtsi"
 
 &smc_hwmon {
 	/*
@@ -348,6 +349,7 @@
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
 #include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-max-media.dtsi"
 
 /* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
 &dcp_dart {
@@ -588,30 +590,6 @@
  * hands them over.
  */
 #include "t6050-j714s-display.dtsi"
-
-/*
- * The J714s file leaves the left-back port's DP crossbar and tunnel clock gates off; this
- * board enables them with the port (t6050-atc0-enable.dtsi), so keep them on.
- */
-&atc0_dpxbar {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_0 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_1 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_2 {
-	status = "okay";
-};
-
-&ps_atc0_common_dp_3 {
-	status = "okay";
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 

@@ -1146,8 +1146,21 @@ pub(crate) const fn sksm_render_cfg_identity_update(is_first: bool, needs_reconf
 }
 
 pub(crate) fn may_defer_doorbell(
-    m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
-) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
+    batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
+) -> bool {
+    batch && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run }
+}
+
+/// Whether `next` rings the same SKSM doorbell as this kick where render (`dm = 0`) and
+/// compute (`dm = 2`) are separate messages (G17P, J813 compute): only same-engine runs merge.
+pub(crate) fn next_shares_split_doorbell(compute: bool, next: Option<&DecodedCmd>) -> bool {
+    let kind = if compute {
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+    } else {
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+    };
+    next.is_some_and(|cmd| cmd.pkt_type == kind as u16)
+}
 
 pub(crate) fn check_classic_target(
     geo: &ClassicGeometry, warn: impl FnOnce(&shim::RenderTargetBytes),
@@ -2651,6 +2664,13 @@ struct TvbShrinkMeta {
     pb_initialized: bool,
     needs_reconfig: bool,
     pb_token: u64,
+}
+
+/// Readies a retained M5 heap for its next VM. An owner that closes after its grown heap was
+/// reclaimed leaves the header and block table at the grown size, so the page list alone is not
+/// enough.
+fn rebind_m5_heap(pb: &mut [u8], layout: cmd::PbLayout, base_blocks: &[u64]) -> Result {
+    cmd::encode_sksm_pb_shrink(pb, layout, base_blocks).map(|_| ())
 }
 
 fn apply_tvb_shrink<E>(
@@ -4967,11 +4987,14 @@ impl SksmRenderGraph {
             self.plan_pool_used = false;
         }
         drop(_gate);
-        let tvb_exts = {
+        let (grown, tvb_exts) = {
             let mut tg = self.tvb_growth.lock();
-            tg.grown = 0;
-            core::mem::take(&mut tg.exts)
+            (core::mem::take(&mut tg.grown), core::mem::take(&mut tg.exts))
         };
+        self.note_heap(
+            tvb::HeapEventKind::Reclaim, shim::timer_ns(), self.tvb_blocks + grown, 0, true,
+            self.heap_words(),
+        );
         self.tvb_deferred = None;
         self.tvb_last_pub_ns = 0;
         self.pb_initialized = false;
@@ -5020,14 +5043,7 @@ impl SksmRenderGraph {
                 return Err(e);
             }
         };
-        let blocks_off = self.pb_layout.blocks_off();
-        let control_off = self.pb_layout.control_off();
-        self.pb_graph.clean_range(0, 0xc0);
-        self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-        self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-        shim::dsb_sy();
-        self.pb_graph.clean_range(control_off, 0x80);
-        shim::dsb_sy();
+        self.clean_reset_heap();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         if let Some(pool) = lay.pool() {
             let mut submitted = [0u8; 8];
@@ -5149,6 +5165,25 @@ impl SksmRenderGraph {
     }
     fn plan_pool_holds(&self, geometry: &PoolGeometry) -> bool {
         self.plan_pool.as_ref().is_some_and(|p| p.blocks >= geometry.blocks)
+    }
+    fn note_heap(
+        &self, kind: tvb::HeapEventKind, since: u64, blocks: usize, added: usize, granted: bool,
+        words: tvb::HeapWords,
+    ) {
+        self.fw.note_heap(self.pb_slot, since, tvb::HeapEvent {
+            kind, blocks: blocks as u16, added: added as u16, granted, words, ..Default::default()
+        });
+    }
+    fn heap_words(&self) -> tvb::HeapWords { tvb::HeapWords::read(&self.pb_graph, self.pb_layout) }
+    /// Warns that a drained heap of `blocks` blocks lists only `listed` of them. `inventory` holds
+    /// its total, committed, read and reset words before it grows.
+    fn warn_missing_blocks(&self, listed: usize, blocks: usize, inventory: [u32; 4]) {
+        if !self.fw.allow_fw_event_log() { return; }
+        let Some(dev) = self.fw.dev() else { return; };
+        dev_warn!(dev,
+            "tiler heap {} of asid {} lists only {} of its {} blocks: {:?}\n",
+            self.slot_id, self.mapped_asid, listed, blocks, inventory,
+        );
     }
     fn publish_tvb(&self, vm: &Arc<Vm>) {
         self.fw.register_tvb(
@@ -5288,6 +5323,7 @@ impl SksmRenderGraph {
     }
     fn install_tvb_growth(&self, blocks: usize, added: &[u64], idle: bool) -> Result {
         let size = self.pb_graph.size;
+        let before = self.heap_words();
         self.pb_graph.sync_for_cpu(cmd::G17P_PB_CONTROL, 64);
         self.pb_graph.sync_for_cpu(cmd::G17P_PB_BLOCK_TABLE, cmd::G17P_PB_BLOCK_SLOTS * 8);
         // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
@@ -5308,6 +5344,11 @@ impl SksmRenderGraph {
         shim::dsb_sy();
         if let Some(pages) = grown.pages {
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+            let listed = pages as usize / cmd::G17P_PB_BLOCK_PAGES - added.len();
+            if listed < blocks {
+                let inventory = [before.total, before.committed, before.read, before.reset];
+                self.warn_missing_blocks(listed, blocks, inventory);
+            }
         }
         Ok(())
     }
@@ -5358,7 +5399,17 @@ impl SksmRenderGraph {
         zero_fw_obj(&bulk.target_rec);
         Ok(())
     }
-    fn scrub_retained(&mut self) {
+    /// Writes back everything `encode_sksm_pb_shrink` resets, the control words last.
+    fn clean_reset_heap(&self) {
+        let layout = self.pb_layout;
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(layout.blocks_off(), layout.slots * 8);
+        self.pb_graph.clean_range(layout.pages_off, layout.page_bytes);
+        shim::dsb_sy();
+        self.pb_graph.clean_range(layout.control_off(), 0x80);
+        shim::dsb_sy();
+    }
+    fn scrub_retained(&mut self) -> Result {
         if self.is_m5 {
             let parent = kick_entry_off(self.fw.qid_last_ts(self.ta_qid));
             zero_fw_obj_except(&self.ta_kick_ring, parent, 0x200);
@@ -5378,8 +5429,8 @@ impl SksmRenderGraph {
         // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes, the PB graph `create` encoded.
         let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
         if self.is_m5 {
-            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+            rebind_m5_heap(pb, self.pb_layout, &block_gvas[..n])?;
+            self.clean_reset_heap();
         } else {
             cmd::encode_sksm_pb_graph(
                 pb, self.pb_layout, self.pb_graph.gpu_va, self.pb_page_list_client,
@@ -5389,20 +5440,20 @@ impl SksmRenderGraph {
             self.pb_graph.clean_all();
             self.cluster_affinity = 0;
         }
+        Ok(())
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id { return Ok(()); }
         if !self.bulk_scrub.usable() { return Err(EINVAL); }
-        self.scrub_retained();
+        self.scrub_retained()?;
         self.bulk_scrub.mapped();
         self.map_ranges(vm, false)?;
-        if self.is_m5 {
-        } else {
-            let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
-            self.fw.sksm_install_pb_desc(
-                self.pb_slot, self.pb_page_list_client,
-                (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
-            );
+        let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
+        self.fw.sksm_install_pb_desc(
+            self.pb_slot, self.pb_page_list_client,
+            (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
+        );
+        if !self.is_m5 {
             if let Some(pool) = self.layout().pool() {
                 pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             }
@@ -5416,6 +5467,20 @@ impl SksmRenderGraph {
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
         self.tvb_last_pub_ns = shim::coarse_now_ns();
+        let words = self.heap_words();
+        let desc_pages = self.fw.sksm_pb_desc_pages(self.pb_slot);
+        let base = (self.tvb_blocks * self.pb_layout.block_pages()) as u32;
+        if (words.pages != base || desc_pages != base) && self.fw.allow_fw_event_log() {
+            if let Some(dev) = self.fw.dev() {
+                dev_warn!(dev,
+                    "tiler heap {} bound to asid {} with {} pages in its header and {} in its descriptor, not {}: {:?}\n",
+                    self.slot_id, self.mapped_asid, words.pages, desc_pages, base, words,
+                );
+            }
+        }
+        self.note_heap(
+            tvb::HeapEventKind::Bind, shim::timer_ns(), self.tvb_blocks, 0, true, words,
+        );
         Ok(())
     }
     fn set_cluster_affinity(&mut self, affinity: u32) {
@@ -5868,6 +5933,11 @@ impl SksmRenderGraph {
         if self.queues_published() {
             if let Some(old) = self.previous_queues.take() { self.retire_queues(old); }
         }
+        let grown = self.tvb_growth.lock().grown;
+        self.note_heap(
+            tvb::HeapEventKind::Close, shim::timer_ns(), self.tvb_blocks + grown, 0, true,
+            self.heap_words(),
+        );
         if self.is_m5 && self.tvb_growth.lock().grown != 0 {
             let primary = (0..self.tvb_blocks).map(|i| self.tvb_gva + i as u64 * self.tvb_stride);
             self.install_idle_heap(0, primary, 0);
@@ -5943,17 +6013,14 @@ impl SksmRenderGraph {
                 &mut growth.grown,
                 || self.fw.next_pb_token(),
             )?;
-            let blocks_off = self.pb_layout.blocks_off();
-            let control_off = self.pb_layout.control_off();
-            self.pb_graph.clean_range(0, 0xc0);
-            self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-            shim::dsb_sy();
-            self.pb_graph.clean_range(control_off, 0x80);
-            shim::dsb_sy();
+            self.clean_reset_heap();
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             (freed_blocks, freed_exts)
         };
+        self.note_heap(
+            tvb::HeapEventKind::Shrink, shim::timer_ns(), self.tvb_blocks + freed_blocks, 0, true,
+            self.heap_words(),
+        );
         self.tvb_published = meta.tvb_published;
         self.pb_initialized = meta.pb_initialized;
         self.needs_reconfig = meta.needs_reconfig;
@@ -6182,6 +6249,20 @@ impl Drop for G17pCompPoolClaim<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
 
+/// Calls `visit` for each of `owners`, which returns whether the entry stays in the list; it takes
+/// one that goes out with `swap_remove`. Stops once `recovering`: a visit may wait 200 ms for the
+/// firmware to take a free list release, and a recovery waits only `KICK_GATE_DRAIN_MS` for the
+/// kick gate that the caller holds. The recovery runs the idle pass again when it ends.
+pub(crate) fn for_each_pool_owner<T>(
+    owners: &mut KVec<T>, recovering: impl Fn() -> bool,
+    mut visit: impl FnMut(&mut KVec<T>, usize) -> bool,
+) {
+    let mut i = 0usize;
+    while i < owners.len() && !recovering() {
+        if visit(owners, i) { i += 1; }
+    }
+}
+
 pub(crate) fn vacate_idle_open_g17p_compute_pools(
     fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
 ) -> (usize, Option<Delta>) {
@@ -6196,11 +6277,9 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
     let now = shim::coarse_now_ns();
     {
         let mut owners = fw.g17p_comp_pool_owners().lock();
-        let mut i = 0usize;
-        while i < owners.len() {
+        for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
             if exclude.is_some_and(|ex| core::ptr::eq(owners[i].0, ex)) {
-                i += 1;
-                continue;
+                return true;
             }
             // SAFETY: a queue in `g17p_comp_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
@@ -6210,20 +6289,19 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                     let retry_ns = 1_000_000_000u64;
                     next_wait_ns = Some(next_wait_ns.map_or(retry_ns, |w| w.min(retry_ns)));
                 }
-                i += 1;
-                continue;
+                return true;
             };
             let open = g.closed == Closed::Open && !g.destroyed;
             let has_backlog = g.kept_any();
             let Some(sc) = g.sksm_compute.as_mut() else {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             };
             if sc.grown_pool.is_none() {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             }
             let state = OpenComputePoolVacateState {
                 has_grown_pool: true,
@@ -6251,15 +6329,11 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                             drop(old);
                         }
                         vacated_len += 1;
-                    } else {
-                        drop(g);
-                        i += 1;
+                        return false;
                     }
                 }
                 OpenPoolVacate::Wait(rem_ns) => {
                     next_wait_ns = Some(next_wait_ns.map_or(rem_ns, |w| w.min(rem_ns)));
-                    drop(g);
-                    i += 1;
                 }
                 OpenPoolVacate::Skip => {
                     if require_idle {
@@ -6268,11 +6342,10 @@ pub(crate) fn vacate_idle_open_g17p_compute_pools(
                                 .map_or(COMPUTE_OPEN_IDLE_NS, |w| w.min(COMPUTE_OPEN_IDLE_NS)),
                         );
                     }
-                    drop(g);
-                    i += 1;
                 }
             }
-        }
+            true
+        });
     }
     for (old, vm) in vacated {
         vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
@@ -6353,29 +6426,26 @@ pub(crate) fn vacate_open_g17p_render_pools(
             true
         };
         let mut pressure: Option<(u64, *const Queue)> = None;
-        let mut i = 0usize;
-        while i < owners.len() {
+        for_each_pool_owner(&mut *owners, || fw.is_classic_recovering(), |owners, i| {
             let qp = owners[i].0;
             if exclude.is_some_and(|ex| core::ptr::eq(qp, ex)) {
-                i += 1;
-                continue;
+                return true;
             }
             // SAFETY: a queue in `g17p_render_pool_owners` stays alive until it removes itself
             // under this same lock in `Queue::drop` (`unclaim_g17p_pools`).
             let q = unsafe { &*qp };
             let Some(mut g) = q.inner.try_lock() else {
                 if require_idle { wait(1_000_000_000); }
-                i += 1;
-                continue;
+                return true;
             };
             let Some((state, last_pub)) = g17p_render_pool_vacate_state(fw, q, &g) else {
                 drop(g);
                 owners.swap_remove(i);
-                continue;
+                return false;
             };
             match g17p_open_compute_pool_vacate_due(state, now, last_pub, require_idle) {
                 OpenPoolVacate::VacateNow if require_idle => {
-                    if !take(&mut *owners, i, q, &mut *g) { i += 1; }
+                    return !take(owners, i, q, &mut *g);
                 }
                 OpenPoolVacate::VacateNow => {
                     pressure = g17p_render_pool_pressure_pick(
@@ -6384,19 +6454,16 @@ pub(crate) fn vacate_open_g17p_render_pools(
                             [(last_pub, (last_pub, qp))],
                         ),
                     );
-                    i += 1;
                 }
                 OpenPoolVacate::Wait(rem_ns) => {
                     wait(rem_ns);
-                    i += 1;
                 }
                 OpenPoolVacate::Skip => {
                     if require_idle { wait(COMPUTE_OPEN_IDLE_NS); }
-                    i += 1;
                 }
             }
-            drop(g);
-        }
+            true
+        });
         /* Pressure: look at the least recently used candidate again, under its lock. */
         if let Some((_, qp)) = pressure {
             if let Some(i) = owners.iter().position(|o| core::ptr::eq(o.0, qp)) {
@@ -9507,6 +9574,7 @@ impl Queue {
         } else {
             if !is_m5 {
                 if is_v26b123 && sc.registered != Some(prio) {
+                    db.flush();
                     self.register_mailbox(
                         comp_qid, sc.kick_gva, 2, prio, "compute KSM mailbox register refused",
                     );
@@ -9527,12 +9595,12 @@ impl Queue {
             sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
             !m5_host && sc.started & ring == 0,
         );
-        if !m5_host {
+        let next = cmds.get(ci + 1);
+        let defer = if !m5_host {
             sc.started |= ring;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
-            self.fw.published_or_lost(
-                self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
-            );
+            let busy = !parent_retired && next_shares_split_doorbell(true, next);
+            may_defer_doorbell(true, busy, next, false)
         } else {
             self.fw.published_or_lost(
                 self.fw.sksm_submit_m5_compute(
@@ -9541,11 +9609,9 @@ impl Queue {
                 "M5 compute host port refused",
             );
             self.fw.note_m5_submission_history(1);
-            db.publish(
-                DoorbellKey { compute: true, dm: 2, prio },
-                may_defer_doorbell(is_m5, !parent_retired, cmds.get(ci + 1), drained),
-            );
-        }
+            may_defer_doorbell(is_m5, !parent_retired, next, drained)
+        };
+        db.publish(DoorbellKey { compute: true, dm: 2, prio }, defer);
         g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
         g.published_compute(
             cmd, ComputeMark { seq: cmd.cseq, kick: kick_ts, stamp: stamp_val, ch: comp_ch as u8 },
@@ -10591,6 +10657,7 @@ impl Queue {
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
+                db.flush();
                 if is_v26b123 {
                     self.register_mailbox(
                         sr.fs_qid, sr.fs_kick_gva, 1, prio, "FS KSM mailbox register refused",
@@ -10641,9 +10708,12 @@ impl Queue {
             } else {
                 shim::dsb_st();
             }
-            self.fw.published_or_lost(
-                self.fw.ring_sksm_mailbox_doorbell(sksm_render_doorbell_dm(false, false), prio),
-                "render doorbell refused",
+            let next = cmds.get(ci + 1);
+            db.publish(
+                DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(false, false), prio },
+                may_defer_doorbell(
+                    true, rend_busy && next_shares_split_doorbell(false, next), next, false,
+                ),
             );
         } else if j813 {
             shim::dsb_sy();
@@ -12492,8 +12562,12 @@ impl Queue {
                                     continue 'cmds;
                                 }
                                 if sr.registered != Some(self.policy.prio) {
+                                    db.flush();
                                     render_power = Some(self.fw.hold_render_power()?);
-                                } else { self.fw.retry_render_power_release(); }
+                                } else if waits {
+                                    db.flush();
+                                    self.fw.retry_render_power_release();
+                                }
                             }
                         }
                     }
@@ -12583,6 +12657,7 @@ impl Queue {
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
                         let admitted = self.fw.admit_mesh(
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
+                            || db.flush(),
                         );
                         if let Some(slot) = g.mesh_ticket.get_mut(lane) {
                             *slot = ticket.map(|t| (cmd.end_cons, t));
@@ -14384,8 +14459,9 @@ impl Queue {
             let plan = sr.targets
                 .plan_growth_unlocked(&self.fw, &self.vm, layout).map_err(|r| r.err)?;
             if let Some(plan) = plan {
-                let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
+                // First: a grown object that is dropped, not discarded, stays mapped in the VM.
                 let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
+                let alloc = plan.allocate(ddev, &self.fw, &self.vm).map_err(|r| r.err)?;
                 sr.targets.install_growth(alloc, None, &mut discard_out);
                 for obj in discard_out { obj.discard(&self.vm); }
             }
@@ -14806,6 +14882,8 @@ impl Queue {
                 return Err(r.err);
             }
         };
+        // First: a grown object that is dropped, not discarded, stays mapped in the VM.
+        let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
         let alloc = match plan.allocate(ddev, &self.fw, &self.vm) {
             Ok(a) => a,
             Err(r) => {
@@ -14820,7 +14898,6 @@ impl Queue {
                 return Err(r.err);
             }
         };
-        let mut discard_out = KVec::with_capacity(3, GFP_KERNEL)?;
         let leftover = {
             let mut g = self.inner.lock();
             let sr = match pair {
@@ -14972,6 +15049,7 @@ impl Queue {
                 sr.tvb_stride, before, mesh && idle && !is_m5,
             )
         };
+        let since = shim::timer_ns();
         let mut made = PendingExtensions { vm: &self.vm, exts: KVec::new() };
         let mut added = KVec::new();
         let admitted = |bytes| {
@@ -15028,6 +15106,9 @@ impl Queue {
             Ok(())
         });
         let grew = installed.is_ok();
+        sr.note_heap(
+            tvb::HeapEventKind::IdleGrow, since, blocks, added.len(), grew, sr.heap_words(),
+        );
         if should_defer_tvb(&installed, added.len(), want) {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
@@ -16575,6 +16656,36 @@ mod sksm_tvb_shrink_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_m5_heap_rebind_after_reclaim() {
+        let lay = cmd::PbLayout::new(true, 24 << 30);
+        let n = cmd::M5_TVB_BLOCKS;
+        let base = make_base_blocks(true);
+        let mut fresh = alloc_pb(lay.bytes());
+        init_pb(&mut fresh, lay, &base[..n]);
+        let mut pb = alloc_pb(lay.bytes());
+        pb.copy_from_slice(&fresh);
+
+        // A large render grows the idle heap by 61 blocks.
+        let added = (0..61usize).map(|i| 0x10_8200_0000u64 + (i as u64) * 0x88000);
+        let (h, list) = pb.split_at_mut(lay.pages_off);
+        let (total, pages) = lay.m5_idle_heap(h, n, added, 0, |i, p| put_u32(list, i * 4, p));
+        assert_eq!((total, pages), (77, 77 * 16));
+
+        // The idle reclaim takes the extensions, then the close resets only the control words.
+        let control = lay.control_off();
+        pb[control..control + 0x80].fill(0);
+        put_u32(&mut pb, control, n as u32);
+        put_u32(&mut pb, control + 4, n as u32);
+        put_u32(&mut pb, control + 0x60, 1);
+
+        // The next VM must get the base heap in the header, block table, page list and control.
+        assert!(rebind_m5_heap(&mut pb, lay, &base[..n]).is_ok());
+        assert_eq!(rd32(&pb, 0x34), (n * 16) as u32);
+        assert_eq!(rd32(&pb, 0x54), (n * 16 - 1) as u32);
+        assert!(pb[..] == fresh[..]);
     }
 
     #[test]

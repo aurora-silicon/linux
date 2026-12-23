@@ -56,7 +56,8 @@ fn main() {
             tilemap_gva:g+0x100000,heap_gva:g+0x300000,scene_user_gva:g+0x900000,scratch_fw:f+0x200000,
             pre_gva:[g+0x600000,g+0x700000,g+0x800000],aux_gva:g+0xb00000,..Default::default()
         };
-        let geo=encode::Geometry::new(&u,p.heap_gva);let ctx=[1,2,63,7][v];let target=0x100+v as u32*0x100;
+        let geo=encode::Geometry::new_for(&u,p.heap_gva,1,16);
+        let ctx=[1,2,63,7][v];let target=0x100+v as u32*0x100;
         let mut ta=[0xa5;fw::work::ta::WORK_SIZE];let mut fs=[0xa5;fw::work::fs::WORK_SIZE];
         let mut tq=[0xa5;fw::work::ta::SEQ_SIZE];let mut fq=[0xa5;fw::work::fs::SEQ_SIZE];
         encode::encode_ta(&r,&p,&u,&[0;4],ctx,target,&geo,None,&mut ta,&mut tq);

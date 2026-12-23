@@ -185,7 +185,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	ret = apple_smc_saved_guard(smc);
 	if (ret)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
@@ -425,7 +425,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
 
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
@@ -1405,7 +1405,12 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 	return apple_rtkit_rx_irq(smc->rtk);
 }
 
-#define SMC_DARK_WAKES_MAX		128
+/*
+ * One until the cause is known: an M5 Pro that sleeps again after its second dark wake in a row
+ * resets some seconds later, also with minutes between the two. No other chip has been seen doing
+ * a second one at all. The next wake is a full one, which starts the count again.
+ */
+#define SMC_DARK_WAKES_MAX		1
 #define SMC_RADIO_DARK_WAKES_MAX	8
 
 /*
@@ -1529,7 +1534,7 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->radio_dark_wakes++;
 	dev_info(smc->dev, "woken for %s alone after %lld.%03lld s asleep: dark wake %u (at most %u in a row)\n",
 		 why, asleep_ms / 1000, asleep_ms % 1000, smc->dark_wakes,
-		 is_radio ? SMC_RADIO_DARK_WAKES_MAX : SMC_DARK_WAKES_MAX);
+		 is_radio ? min(SMC_RADIO_DARK_WAKES_MAX, SMC_DARK_WAKES_MAX) : SMC_DARK_WAKES_MAX);
 	pm_set_dark_wake_irq(apple_smc_wake_irq(smc));
 }
 
@@ -2495,6 +2500,16 @@ static int apple_smc_resume_noirq(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	bool woken;
 
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * Fence out SMC commands as soon as device IRQs wake on a cold restore:
+	 * the boot kernel quiesced the SMC before jumping into the image, while
+	 * the restored image still has boot_stage == APPLE_SMC_INITIALIZED.
+	 */
+	if (pm_hibernate_is_restored() && smc)
+		WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
+#endif
+
 	if (!pm_suspend_via_firmware())
 		return 0;
 
@@ -2581,21 +2596,26 @@ static int apple_smc_restore(struct device *dev)
 
 	/* Even a failed restart must invalidate metadata saved in the image. */
 	smc->bind_gen = 0;
+	WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
 
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
 	 * state a wake is refused: back to the state probe starts from first.
+	 * Keep smc->mutex unlocked across apple_rtkit_reinit() because it flushes the RTKit wq.
 	 */
 	ret = apple_rtkit_reinit(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to reinit RTKit on restore");
 
-	smc->boot_stage = APPLE_SMC_BOOTING;
+	mutex_lock(&smc->mutex);
 	ret = apple_rtkit_wake(smc->rtk);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&smc->mutex);
 		return dev_err_probe(dev, ret, "Failed to wake up SMC on restore");
+	}
 
 	ret = apple_smc_start(smc);
+	mutex_unlock(&smc->mutex);
 	if (ret)
 		return ret;
 

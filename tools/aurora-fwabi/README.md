@@ -295,7 +295,7 @@ cluster slots with the counts on Apple's specification pages, and
   driver with enough core slots. `dt-checks` runs it on the compiled trees,
   the `fwabi-variants` suite without them.
 - `--adt DIR` and `--aura DIR` also compare with adt-collection and with
-  aura's CPU start code. CI does not run these two.
+  aura's number of CPU stacks. CI does not run these two.
 
 The check covers what the sources say, not that a Mac has started.
 `KNOWN_GAPS` lists variants known not to be covered. A new Mac needs a row in

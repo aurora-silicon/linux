@@ -131,14 +131,6 @@
 &cpu9 { capacity-dmips-mhz = <1024>; };
 
 /*
- * Keep PMP power domain on across s2idle while PMP firmware remains running,
- * matching t8142-j813-peripherals.dtsi.
- */
-&ps_pmp {
-	apple,always-on;
-};
-
-/*
  * SoC-invariant SIO/SEP PMGR and DART properties matching t8142-j813-j815.dtsi
  * and t8142-j813-sep.dtsi; all three nodes remain disabled on J704.
  */
