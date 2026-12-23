@@ -3935,8 +3935,15 @@ static ssize_t firmware_stage_store(struct device *dev, struct device_attribute 
 				    const char *buf, size_t count)
 {
 	unsigned int sleep_flags = lock_system_sleep();
-	ssize_t ret = ane_fw_stage_action(dev, buf, count);
+	ssize_t ret = -EBUSY;
 
+	/*
+	 * With an accel node its first request starts the firmware, from the
+	 * probe stage. A stage run from here would leave it a parked engine
+	 * that has power.
+	 */
+	if (!READ_ONCE(ane_backend->session.accel))
+		ret = ane_fw_stage_action(dev, buf, count);
 	unlock_system_sleep(sleep_flags);
 	return ret;
 }
@@ -4695,4 +4702,71 @@ static struct kunit_suite ane_fw_cold_attach_suite = {
 };
 
 kunit_test_suite(ane_fw_cold_attach_suite);
+#endif
+
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && \
+	!defined(MODULE)
+#include <kunit/test.h>
+
+static const struct ane_fw_platform ane_fw_stage_test_soc = {
+	.macos_sleep = true,
+};
+
+static void ane_fw_stage_test_drop(void *data)
+{
+	ane_backend = NULL;
+}
+
+/*
+ * The firmware_stage file runs a stage only while there is no accel node. The
+ * power word here is not cold, so a map that does run ends at its first check.
+ */
+static void ane_fw_stage_write_test(struct kunit *test)
+{
+	static const char * const stages[] = {
+		"probe", "map", "boot", "startup", "program",
+	};
+	struct ane_fw_backend *b;
+	struct device *dev;
+	u32 *word;
+
+	if (ane_backend)
+		kunit_skip(test, "a real engine is bound");
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	b->pdev = kunit_kzalloc(test, sizeof(*b->pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, b->pdev);
+	word = kunit_kzalloc(test, sizeof(*word), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, word);
+	dev = &b->pdev->dev;
+	b->pmgr = (void __iomem __force *)word;
+	b->soc = &ane_fw_stage_test_soc;
+	b->stage = ANE_STAGE_PROBED;
+	mutex_init(&b->lock);
+	ane_backend = b;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_fw_stage_test_drop, NULL), 0);
+
+	/* No node: the write reaches the stage. */
+	KUNIT_EXPECT_EQ(test, firmware_stage_store(dev, NULL, "map", 3), -EPERM);
+
+	/* As ane_h16_accel_register() leaves it; only compared with NULL here. */
+	b->session.accel = b;
+	for (unsigned int i = 0; i < ARRAY_SIZE(stages); i++)
+		KUNIT_EXPECT_EQ(test, firmware_stage_store(dev, NULL, stages[i],
+							   strlen(stages[i])), -EBUSY);
+	KUNIT_EXPECT_EQ(test, b->stage, ANE_STAGE_PROBED);
+}
+
+static struct kunit_case ane_fw_stage_test_cases[] = {
+	KUNIT_CASE(ane_fw_stage_write_test),
+	{}
+};
+
+static struct kunit_suite ane_fw_stage_test_suite = {
+	.name = "ane-fw-cold-stage",
+	.test_cases = ane_fw_stage_test_cases,
+};
+
+kunit_test_suite(ane_fw_stage_test_suite);
 #endif
