@@ -1238,6 +1238,17 @@ struct apple_sleep {
 	/* An untested SoC's sleep that stops before the commit, as .begin found the switch. */
 	bool dry_run;
 	u64 smc_idle_sent, smc_idle_ack, timer_at;
+	/* The SMC's commit notice had to read an event: nothing is left to wake the SoC for it. */
+	bool smc_event_taken;
+	/*
+	 * The PMU's RTC as this entry read it: its counter in 1/65536 s, the arch counter just
+	 * before, and the alarm's registers. @ours: this sleep has an alarm of its own in them.
+	 */
+	struct {
+		u64 ticks, at;
+		u8 ctl, mask, compare[4];
+		bool read, ours;
+	} rtc;
 	struct {
 		struct device *dev;
 		const struct apple_sleep_smc_saved_ops *saved_ops;
@@ -8107,11 +8118,16 @@ static int apple_sleep_smc_pmvc(struct apple_sleep *s)
 
 static int apple_sleep_smc_commit_notice(struct apple_sleep *s)
 {
+	int ret;
+
+	s->smc_event_taken = false;
 	if (!s->smc.dev || !s->smc.held || !s->smc.saved_ops ||
 	    !s->smc.saved_ops->commit_notice)
 		return -ENODEV;
-	return s->smc.saved_ops->commit_notice(s->smc.data,
+	ret = s->smc.saved_ops->commit_notice(s->smc.data,
 		&s->smc_idle_sent, &s->smc_idle_ack);
+	s->smc_event_taken = ret > 0;
+	return min(ret, 0);
 }
 
 static void apple_sleep_smc_until_before_slpa(struct apple_sleep *s, u32 us)

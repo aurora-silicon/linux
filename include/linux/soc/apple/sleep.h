@@ -94,7 +94,11 @@ struct apple_sleep_smc_saved_ops {
 	int (*begin)(void *data);
 	/* No TX/SRAM mutation: last returning check under the held scope. */
 	int (*check)(void *data);
-	/* Only after irreversible stops; nonzero is fatal, never cancellation. */
+	/*
+	 * Only after irreversible stops; negative is fatal, never cancellation. 1: the SMC has
+	 * answered, but an event had to be read on the way there. It can't wake the SoC any
+	 * more, so the sleep driver has to.
+	 */
 	int (*commit_notice)(void *data, u64 *sent, u64 *ack);
 	int (*late_notice)(void *data, u64 *sent, u64 *ack);
 	int (*end)(void *data);
