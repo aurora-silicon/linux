@@ -155,6 +155,11 @@ struct sep_fv_ops {
 				 const u8 *record, size_t record_len);
 	int (*new_media_key)(void *context, const u8 container_uuid[16],
 			     u8 *wrapped);
+	int (*new_sealed_volume_key)(void *context, const u8 binding[16],
+				     const u8 *secret, size_t secret_len,
+				     u8 *unlock_record,
+				     size_t *unlock_record_len,
+				     u8 *volume_key, size_t *volume_key_len);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);

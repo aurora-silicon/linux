@@ -385,6 +385,88 @@ unverified until macOS Touch ID unlock and keychain access have been checked
 there. The other cold-boot SoCs (T8103, T6001, T6002) probably behave the
 same way; that is untested.
 
+## Making a volume key rewrites a pre-Linux record (2026-12)
+
+`aurora-sep-luks probe create` ran once on a MacBook Neo (T8140, J700) with
+`xart_guard=1` and `xarm_trace=1`. It asks the enclave for a key encryption key
+that a secret opens (`NEW_KEK`), and then for a volume key under it (`NEW_VEK`).
+The enclave asked for these writes during `NEW_KEK`:
+
+| Record | Value | Answer |
+| --- | --- | --- |
+| kind-1 root | 1860 bytes, was 1763 | written |
+| new kind-3 record | 90 bytes | adopted, written |
+| kind-1 root | 1860 bytes | written |
+| kind-2 root | 854 bytes | written |
+| existing kind-4 record, not on Linux's list | 1405 bytes, was 1334 | refused |
+
+`NEW_KEK` then failed with status -1, and `NEW_VEK` was not sent. The ten session
+records from before kept their slot, length, revision and checksum.
+
+This is what creating a keybag does on an M1 Pro (above): a new session record,
+the roots, and 71 bytes more in one kind-4 record that was there before Linux. So
+the growth goes with making a key that has replay protection, and not with
+keybags. Presumably that kind-4 record is a register of such keys, with 71 bytes
+for each. That is a guess from the lengths; nobody has read the record.
+
+Touch ID's unused re-arm code sends the same `NEW_KEK`. When it made its pair on
+the Neo there was no guard, so it probably grew the record without a trace.
+
+### What the refused attempt left behind
+
+- One kind-3 record of 90 bytes. It is on Linux's list and takes one of 170
+  slots. No key uses it. No way to remove it is known, so every further attempt
+  adds one.
+- Newer roots. The enclave wrote them before it asked for the kind-4 record, so
+  they may already count on its new value.
+
+No other system's record changed, and no record was malformed. An M2 Pro (T6020,
+J414s) restored its fingerprints at the next start after the guard had refused
+kind-4 rewrites (aurora-silicon/linux#7745), so it is probably harmless. Whether
+it is on the Neo, only a restart into Linux and then macOS shows. Do not write an
+older copy of the gigalocker back; the enclave may not accept it.
+
+### What the driver does
+
+It changes nothing about the guard. Before the enclave starts, it refuses to make
+a sealed volume key unless `xart_guard` is 1, has its list and has refused nothing
+since the start. Without a guard, the default on the M1 Macs and the Neo, the
+rewrite would go through unseen and unsaved. If the guard refuses a write while a
+key is made, the caller gets `ECANCELED` and not the enclave's error.
+
+### What a rule that allows it would have to look like
+
+There is none yet. Letting the enclave change a record that macOS may use is a
+decision of its own. The existing windows are no model as they are: the keybag
+window takes the first kind-4 record that comes, and the ones of
+aurora-silicon/linux#7745 cover only COPY_KEYBAG, for a record that keybag's setup
+rewrote under the guard. The Neo's keybag is older than its list. A window for
+volume keys should let a write through only if all of this holds:
+
+- It comes while the driver waits for the `NEW_KEK` or `NEW_VEK` of one request
+  by root, with the key store's exchange lock held. The window closes with the
+  answer or the timeout. It is never open in the initramfs or for the Touch ID
+  re-arm.
+- It rewrites a kind-4 record. No delete, no kind-3 record, and the roots stay
+  subject to the level.
+- The enclave has read that record since the start. The first one rewritten is
+  the only one for that request; a second record is refused.
+- The value grows by exactly 71 bytes. Anything else is something not seen yet.
+- The old value is saved in `/var/lib/aurora-sep-xart-policy-previous.bin` first,
+  durably. If that fails, so does the write.
+- One rewrite for each of the two requests at most. Whether `NEW_VEK` makes one
+  is not known.
+- The record does not go on Linux's list, and is not pinned. Outside the window
+  it is as protected as before.
+
+The other session records then stay as protected as they are now. Before such a
+rule goes in, one supervised run has to show that macOS still starts, unlocks and
+takes a fingerprint after the record has grown. `aurora-sep-policy-change` without
+arguments can allow that single run: right after a refusal it backs up the
+gigalocker and lets the next boot rewrite the refused record, by its id, once. If
+`NEW_VEK` rewrites it a second time, that is refused. Never use `--expect` for
+this; it takes the first kind-4 record that comes.
+
 ## Earlier deployment policy
 
 The iBoot APFS container and its XART `.gl` file are shared with macOS. At
