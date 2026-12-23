@@ -3046,7 +3046,7 @@ mod tests {
             pb_graph_enc(&mut fresh, lay, 0x10_0202_0000, blks);
             graph.copy_from_slice(&fresh);
             ok!(graph.get_mut(lay.pages_off..lay.pages_off + lay.page_bytes)).fill(0xee);
-            cmd::encode_sksm_pb_page_list(&mut graph, lay, blks); checks!(graph[..] == fresh[..]);
+            ok!(cmd::encode_sksm_pb_shrink(&mut graph, lay, blks)); checks!(graph[..] == fresh[..]);
             graph.fill(0xee); pb_graph_enc(&mut graph, lay, 0x10_0202_0000, blks);
             checks!(graph[..] == fresh[..]);
         }
