@@ -10281,6 +10281,51 @@ mod tests {
         }
     }
 
+    /// The process-empty-tiles flag reaches every segment of a split pass that can use it, and
+    /// nothing else in the fragment work changes with it.
+    #[test]
+    fn test_classic_render_segment_empty_tiles() {
+        const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+        const TILE_MODE_REG: u32 = 0x10039;
+        let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
+        let (mut w_skip, mut q_skip) = (kbuf!(0xca0), kbuf!(0x380));
+        let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
+        let none = rt::StageRay::default();
+        for g15s in [false, true] {
+            for (flags, skip) in [(0, true), (EMPTY, false)] {
+                let pkt = uapi::drm_aurora_pkt_render {
+                    width_px: 256, height_px: 256, layers: 1, samples: 1, sample_size_bytes: 16,
+                    utile_width_px: 32, utile_height_px: 32, render_flags: flags,
+                    ..Default::default()
+                };
+                let geo = cmd::ClassicGeometry::new(&pkt, 0, 1, if g15s { 15 } else { 16 });
+                let (w, q) = if skip { (&mut w_skip, &mut q_skip) } else { (&mut w, &mut q) };
+                w.fill(0xa5);
+                cmd::encode_classic_fs_v26(w, q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &none);
+                let (on, mode) = (u32::from(!skip), 0x280 | (u64::from(!skip) << 16));
+                let v = desc_regs_at(w, 0x80, 0x788);
+                eqs!(
+                    // Pass that isn't split, and the copy the segments start from.
+                    rt_reg(&v, TILE_MODE_REG) => Some(mode), rd64(w, 0x9d8) => mode,
+                    // First and last segment. The word before them is left at zero, its
+                    // meaning is unknown.
+                    rd32(w, 0xba4) => 0, rd32(w, 0xba8) => on, rd32(w, 0xbac) => on
+                );
+            }
+            // One bit each in the register list, its copy and the two words.
+            let mut diffs = KVec::new();
+            for (at, (a, b)) in w.iter().zip(w_skip.iter()).enumerate() {
+                if a != b {
+                    ok!(diffs.push((at, a ^ b), GFP_KERNEL));
+                }
+            }
+            eqs!(diffs.len() => 4, diffs.get(1).copied() => Some((0x9da, 1)),
+                 diffs.get(2).copied() => Some((0xba8, 1)),
+                 diffs.get(3).copied() => Some((0xbac, 1)));
+            checks!(q.iter().eq(q_skip.iter()));
+        }
+    }
+
     #[test]
     fn test_classic_render_scs() {
         use rt::classic::Seeds;
