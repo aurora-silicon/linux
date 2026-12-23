@@ -3,7 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};

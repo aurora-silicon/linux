@@ -3108,9 +3108,8 @@ impl Tier3Runtime {
             GFP_KERNEL,
         )?;
         /* A failed command retires by its cursor, before its last stores are in memory. */
-        for slot in comp_slots.iter().chain([&render_slot]) {
-            slot.expect_reached();
-        }
+        comp_slots.iter().for_each(|slot| slot.expect_reached());
+        render_slot.expect_reached();
 
         let (submit_inner, comp_preempt_bytes) = Tier3SubmitInner::new_boxed(
             raw_dev,
