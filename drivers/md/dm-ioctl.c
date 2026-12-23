@@ -2365,6 +2365,54 @@ out:
 EXPORT_SYMBOL_GPL(dm_copy_name_and_uuid);
 
 /**
+ * dm_load_single_target - load a table with one target into the inactive slot
+ * @dev: number of an existing mapped device
+ * @target_type: name of the target
+ * @len: length of the table in sectors
+ * @params: parameters of the target
+ * @read_only: whether to load a read-only table
+ *
+ * What a DM_TABLE_LOAD ioctl does, for a kernel user whose target parameters
+ * must not pass through userspace. The target is constructed on the calling
+ * thread. The caller resumes the device to make the table live.
+ */
+int dm_load_single_target(dev_t dev, const char *target_type, sector_t len,
+			  const char *params, bool read_only)
+{
+	const size_t spec_start = ALIGN(sizeof(struct dm_ioctl),
+					__alignof__(struct dm_target_spec));
+	const size_t params_start = spec_start + sizeof(struct dm_target_spec);
+	const size_t params_len = strlen(params) + 1;
+	const size_t size = params_start + params_len;
+	struct dm_target_spec *spec;
+	struct dm_ioctl *param;
+	int r;
+
+	param = kzalloc(size, GFP_KERNEL);
+	if (!param)
+		return -ENOMEM;
+	param->data_size = size;
+	param->data_start = spec_start;
+	param->target_count = 1;
+	param->dev = huge_encode_dev(dev);
+	if (read_only)
+		param->flags = DM_READONLY_FLAG;
+
+	spec = (void *)param + spec_start;
+	spec->length = len;
+	r = -EINVAL;
+	if (strscpy(spec->target_type, target_type) < 0)
+		goto out;
+	memcpy((char *)param + params_start, params, params_len);
+
+	r = table_load(NULL, param, size);
+out:
+	kfree_sensitive(param);
+	return r;
+}
+EXPORT_SYMBOL_GPL(dm_load_single_target);
+
+/**
  * dm_early_create - create a mapped device in early boot.
  *
  * @dmi: Contains main information of the device mapping to be created.
