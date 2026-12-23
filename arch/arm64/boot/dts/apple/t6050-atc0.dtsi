@@ -13,8 +13,7 @@
  * (tunable_AUSPLL_CORE, tunable_AUS40CMN_SHM, tunable_CIO4PLL_CORE) are per machine, and those
  * come from the boot loader. The K116s's CIO RX_TOP tunables differ (its board file sets them).
  *
- * Everything here starts disabled. A board file enables the port, or hands it to its boot
- * loader to enable (t6050-j714s-left-back.dtsi).
+ * Everything here starts disabled. A board file enables the port (t6050-atc0-enable.dtsi).
  */
 
 &ps_atc0_common {
