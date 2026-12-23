@@ -1194,6 +1194,7 @@ static void rtk_test_crashlog_retained_reinit_then_crash(struct kunit *test)
 
 	mutex_init(&mbox.lifecycle_lock);
 	spin_lock_init(&mbox.rx_lock);
+	raw_spin_lock_init(&mbox.rx_hw_lock);
 	rtk->mbox = &mbox;
 
 	/* Initial boot allocates and replies with the crashlog buffer. */
@@ -1258,6 +1259,7 @@ static void rtk_test_crashlog_retained_cleared_on_iop_on(struct kunit *test)
 
 	mutex_init(&mbox.lifecycle_lock);
 	spin_lock_init(&mbox.rx_lock);
+	raw_spin_lock_init(&mbox.rx_hw_lock);
 	rtk->mbox = &mbox;
 
 	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
