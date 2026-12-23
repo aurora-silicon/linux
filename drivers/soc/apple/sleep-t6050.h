@@ -844,6 +844,35 @@ static int t6050_sleep_pmu_write(struct apple_sleep *s, u16 address, const u8 *v
  */
 static u8 t6050_note_attempt;
 
+/*
+ * TEST: the power words that this entry found in another state than the entry before it, as
+ * their number and the first three's index in the profile's list, at 0x8318. A re-entry after a
+ * dark wake starts where the last one did, so any difference is something the wake left behind.
+ */
+#define T6050_NOTE_WORDS	512
+static u32 t6050_note_words[T6050_NOTE_WORDS];
+static u8 t6050_note_diff[7];
+static bool t6050_note_words_valid;
+
+static void t6050_note_compare(struct apple_sleep *s)
+{
+	const u32 mask = PS_TARGET | PS_ACTUAL | PS_AUTO_ENABLE | PS_DEV_DISABLE | PS_BUSY;
+	unsigned int i, n = 0, count = min(s->soc->regions->power.count, T6050_NOTE_WORDS);
+	const u32 *now = s->region->saved;
+
+	memset(t6050_note_diff, 0xff, sizeof(t6050_note_diff));
+	for (i = 0; i < count; i++) {
+		if (t6050_note_words_valid && ((now[i] ^ t6050_note_words[i]) & mask)) {
+			if (n < 3)
+				put_unaligned_le16(i, t6050_note_diff + 1 + 2 * n);
+			n++;
+		}
+		t6050_note_words[i] = now[i];
+	}
+	t6050_note_diff[0] = t6050_note_words_valid ? min(n, 254) : 0xff;
+	t6050_note_words_valid = true;
+}
+
 static void t6050_sleep_note(struct apple_sleep *s, u8 step)
 {
 	u8 head[3] = { 0xa5, step, t6050_note_attempt };
@@ -3790,6 +3819,8 @@ static void t6050_sleep_commit_regs(struct apple_sleep *s)
 static void t6050_sleep_pre_commit(struct apple_sleep *s)
 {
 	t6050_note_attempt++;
+	t6050_note_compare(s);
+	t6050_sleep_pmu_write(s, 0x8318, t6050_note_diff, sizeof(t6050_note_diff));
 	t6050_sleep_note(s, 0x60);
 	t6050_sleep_schedule(s);
 }
@@ -4459,6 +4490,8 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
 		return;
 	r->pmu_wake_pending = false;
 	t6050_sleep_note(s, 0x7a);
+	dev_info(s->dev, "TEST: sleep %u: power words other than in the entry before: %7ph\n",
+		 t6050_note_attempt, t6050_note_diff);
 	r->pmu_wake_rtc_ctl = 0;
 	r->pmu_wake_rtc_ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL,
 						   &r->pmu_wake_rtc_ctl, 1);
