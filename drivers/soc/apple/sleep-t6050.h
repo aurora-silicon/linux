@@ -836,6 +836,22 @@ static int t6050_sleep_pmu_write(struct apple_sleep *s, u16 address, const u8 *v
 	return t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_WRITEL, address, val, NULL, len);
 }
 
+/*
+ * TEST (linux#7477, linux#7759): where the last sleeps got to, in the main PMU's scratch, which
+ * a reset leaves alone. 0x8308: 0xa5, the step, the attempt since boot. 0x8310 + attempt % 8:
+ * that attempt's last step. 0x60: before the commit's steps, 0x6a: after the timer, 0x70: the
+ * first wake code of Linux that can write, 0x7a: the resume's PMU steps.
+ */
+static u8 t6050_note_attempt;
+
+static void t6050_sleep_note(struct apple_sleep *s, u8 step)
+{
+	u8 head[3] = { 0xa5, step, t6050_note_attempt };
+
+	t6050_sleep_pmu_write(s, 0x8308, head, sizeof(head));
+	t6050_sleep_pmu_write(s, 0x8310 + t6050_note_attempt % 8, &step, 1);
+}
+
 /* Before the shared last-stop/enclave boundary: failure must leave ANS running. */
 static int t6050_sleep_check_alarm(struct apple_sleep *s)
 {
@@ -921,6 +937,7 @@ static void t6050_sleep_post_timer(struct apple_sleep *s)
 	r->pmu_errors = 0;
 	if (!r->alarm_valid || !r->alarm_rearm_valid) {
 		r->pmu_errors++;
+		t6050_sleep_note(s, 0x6a);
 		return;
 	}
 	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1);
@@ -944,6 +961,7 @@ static void t6050_sleep_post_timer(struct apple_sleep *s)
 	ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_WRITEL, T6050_RTC_CTL, &value, NULL, 1);
 failed:
 	r->pmu_errors += !!ret;
+	t6050_sleep_note(s, 0x6a);
 }
 
 static bool t6050_sleep_cpu_valid(u64 mpidr)
@@ -3771,6 +3789,8 @@ static void t6050_sleep_commit_regs(struct apple_sleep *s)
 
 static void t6050_sleep_pre_commit(struct apple_sleep *s)
 {
+	t6050_note_attempt++;
+	t6050_sleep_note(s, 0x60);
 	t6050_sleep_schedule(s);
 }
 
@@ -4308,6 +4328,7 @@ static void t6050_sleep_wake_regs(struct apple_sleep *s)
 		r->spmi_masked = false;
 		r->spmi_post_timer = false;
 	}
+	t6050_sleep_note(s, 0x70);
 
 	if (r->aic_gfx) {
 		r->gfx_aic[1] = readl(r->aic_gfx + 0x14);
@@ -4437,6 +4458,7 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
 	if (!r->pmu_wake_pending)
 		return;
 	r->pmu_wake_pending = false;
+	t6050_sleep_note(s, 0x7a);
 	r->pmu_wake_rtc_ctl = 0;
 	r->pmu_wake_rtc_ret = t6050_sleep_pmu_xfer(s, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL,
 						   &r->pmu_wake_rtc_ctl, 1);
