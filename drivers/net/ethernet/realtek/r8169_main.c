@@ -853,7 +853,15 @@ struct rtl8169_rx_buffer {
 	dma_addr_t dma;
 };
 
+struct rtl8127_queue_stats {
+	struct u64_stats_sync syncp;
+	u64_stats_t packets;
+	u64_stats_t bytes;
+	u64_stats_t offloaded;
+};
+
 struct rtl8169_rx_ring {
+	struct rtl8127_queue_stats qstats;
 	u32 cur_rx;
 	struct RxDesc *rx_desc_array;
 	struct rtl8169_rx_buffer *buf;
@@ -883,6 +891,7 @@ struct rtl8169_rss_data {
 };
 
 struct rtl8169_tx_ring {
+	struct rtl8127_queue_stats qstats;
 	u32 cur_tx;
 	u32 dirty_tx;
 	struct TxDesc *tx_desc_array;	/* 256-aligned Tx descriptor ring */
@@ -5722,11 +5731,58 @@ static void rtl8169_pcierr_interrupt(struct net_device *dev)
 	rtl_schedule_task(tp, RTL_FLAG_TASK_RESET_PENDING);
 }
 
+static void rtl8127_account(struct rtl8127_queue_stats *stats, u32 packets,
+			    u32 bytes, u32 offloaded)
+{
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_add(&stats->packets, packets);
+	u64_stats_add(&stats->bytes, bytes);
+	u64_stats_add(&stats->offloaded, offloaded);
+	u64_stats_update_end(&stats->syncp);
+}
+
+static void rtl8127_read_stats(struct rtl8127_queue_stats *stats,
+			       u64 *packets, u64 *bytes, u64 *offloaded)
+{
+	unsigned int start;
+
+	do {
+		start = u64_stats_fetch_begin(&stats->syncp);
+		*packets = u64_stats_read(&stats->packets);
+		*bytes = u64_stats_read(&stats->bytes);
+		*offloaded = u64_stats_read(&stats->offloaded);
+	} while (u64_stats_fetch_retry(&stats->syncp, start));
+}
+
+static void rtl8127_read_rx_stats(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_rx *stats)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	rtl8127_read_stats(&tp->rx_ring[idx].qstats, &stats->packets,
+			   &stats->bytes, &stats->csum_unnecessary);
+}
+
+static void rtl8127_read_tx_stats(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_tx *stats)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	rtl8127_read_stats(&tp->tx_ring[idx].qstats, &stats->packets,
+			   &stats->bytes, &stats->hw_gso_packets);
+}
+
+static const struct netdev_stat_ops rtl8127_stat_ops = {
+	.get_queue_stats_rx = rtl8127_read_rx_stats,
+	.get_queue_stats_tx = rtl8127_read_tx_stats,
+};
+
 static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 			   unsigned int q, int budget)
 {
 	struct rtl8169_tx_ring *ring = &tp->tx_ring[q];
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
+	unsigned int extra = 0, headers = 0, gso = 0;
 	struct sk_buff *skb;
 
 	dirty_tx = ring->dirty_tx;
@@ -5743,6 +5799,13 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		rtl8169_unmap_tx_skb(tp, ring, entry);
 
 		if (skb) {
+			if (dev->stat_ops && skb_is_gso(skb)) {
+				u32 segs = skb_shinfo(skb)->gso_segs - 1;
+
+				headers += segs * skb_tcp_all_headers(skb);
+				extra += segs;
+				gso++;
+			}
 			pkts_compl++;
 			bytes_compl += skb->len;
 			napi_consume_skb(skb, budget);
@@ -5751,6 +5814,9 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 	}
 
 	if (ring->dirty_tx != dirty_tx) {
+		if (dev->stat_ops)
+			rtl8127_account(&ring->qstats, pkts_compl + extra,
+					bytes_compl + headers, gso);
 		dev_sw_netstats_tx_add(dev, pkts_compl, bytes_compl);
 		WRITE_ONCE(ring->dirty_tx, dirty_tx);
 
@@ -5875,6 +5941,7 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 		  struct napi_struct *napi)
 {
 	struct device *d = tp_to_dev(tp);
+	unsigned int good = 0, bytes = 0, csum = 0;
 	int count;
 
 	for (count = 0; count < budget; count++, ring->cur_rx++) {
@@ -5968,6 +6035,9 @@ static int rtl_rx(struct net_device *dev, struct rtl8169_private *tp,
 			u64_stats_update_end(&ring->stats.syncp);
 		}
 
+		good++;
+		bytes += pkt_size;
+		csum += skb->ip_summed == CHECKSUM_UNNECESSARY;
 		napi_gro_receive(napi, skb);
 
 		dev_sw_netstats_rx_add(dev, pkt_size);
@@ -5977,6 +6047,8 @@ release_descriptor:
 		rtl8169_mark_to_asic(tp, desc);
 	}
 
+	if (good && dev->stat_ops)
+		rtl8127_account(&ring->qstats, good, bytes, csum);
 	return count;
 }
 
@@ -7510,6 +7582,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		/* Stay below the default 20 us software deferral window. */
 		tp->rx_miti = rtl8127_miti_ticks(RTL8127_MITI_DEFAULT_US);
 		tp->tx_miti = tp->rx_miti;
+		dev->stat_ops = &rtl8127_stat_ops;
 		dev->ethtool_ops = &rtl8127_msix_ethtool_ops;
 	} else {
 		dev->ethtool_ops = &rtl8127_ethtool_ops;
@@ -7619,8 +7692,12 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_destroy_phylink;
 	}
 
-	for (int i = 0; i < tp->hw_supp_num_rx_queues; i++)
+	for (int i = 0; i < dev->num_tx_queues; i++)
+		u64_stats_init(&tp->tx_ring[i].qstats.syncp);
+	for (int i = 0; i < tp->hw_supp_num_rx_queues; i++) {
 		u64_stats_init(&tp->rx_ring[i].stats.syncp);
+		u64_stats_init(&tp->rx_ring[i].qstats.syncp);
+	}
 
 	tp->rtl8169_napi = kzalloc_objs(struct napi_struct, tp->irq_nvecs);
 	if (!tp->rtl8169_napi) {
