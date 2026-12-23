@@ -689,6 +689,10 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         }
+        if render_limits.takes_split_empty_tiles() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
             args.feat_compat |= u64::from(

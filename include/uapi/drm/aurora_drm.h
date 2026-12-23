@@ -194,6 +194,10 @@ enum drm_aurora_cap_flags {
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
  * colour output; userspace must exclude logical colour attachments and shader
  * memory writes. On Classic leave bit 0 clear unless advertised.
+ *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
+ * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
+ * with EINVAL.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -247,6 +251,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
 	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 };
 
 enum drm_aurora_sched_tier {
@@ -623,7 +628,17 @@ struct drm_aurora_usc_stage {
  * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
  *   vertex work on one cluster anyway.
+ * - SPLIT_EMPTY_TILES: tiers that report DRM_AURORA_FEAT_SPLIT_EMPTY_TILES.
  * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
+ *
+ * If the tiler heap runs out, the hardware renders in segments. Each one stores
+ * all attachments and the next one loads them. With SPLIT_EMPTY_TILES the first
+ * segment also processes tiles that have no geometry yet, so that attachments
+ * the render clears are in memory for all of them. A render that isn't split
+ * ignores the flag. Set it if a later draw may need such a clear and
+ * PROCESS_EMPTY_TILES isn't set, which includes it. Every attachment is stored in
+ * these tiles, so the render has to load or clear each one, unless its old
+ * contents don't matter.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
@@ -638,6 +653,7 @@ enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
 	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
 	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
+	DRM_AURORA_RENDER_SPLIT_EMPTY_TILES	= 1U << 8, /* Empty tiles only if split */
 };
 
 /**

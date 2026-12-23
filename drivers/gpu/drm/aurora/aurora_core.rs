@@ -2377,6 +2377,7 @@ mod tests {
             drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING as NO_CLUSTER,
             drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES as EMPTY,
             drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES as WRITES,
+            drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES as SPLIT,
             drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH,
             drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE,
         };
@@ -2404,12 +2405,18 @@ mod tests {
             (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
-            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
+            (0x8132, COMMON, AS_BUILD | NO_QUERY),
+            (0x8140, COMMON | SPLIT, AS_BUILD | NO_QUERY),
+            (
+                0x6050, COMMON | SPLIT | WRITES | WHOLE,
+                MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK,
+            ),
         ] {
             let spec = ok!(chip::lookup_by_id(id));
             let lim = ring::RenderLimits::of(spec);
             checks!(render(takes, &lim).is_ok());
+            /* `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where the flag is taken. */
+            eqs!(lim.takes_split_empty_tiles() => takes & SPLIT != 0);
             for bit in 0..32 {
                 let f = 1u32 << bit;
                 let rexp = if takes & f != 0 { Ok(()) }
@@ -10329,49 +10336,59 @@ mod tests {
                 fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
     }
 
-    /// The first segment of a split pass visits empty tiles if it has to write depth or stencil
-    /// that the pass doesn't load. The other segments and an unsplit pass don't depend on that.
+    /// `SPLIT_EMPTY_TILES` makes the first segment of a split render visit empty tiles. It doesn't
+    /// change the other segments, an unsplit render or the tiler's commands.
     #[test]
-    fn test_hal200_split_render_fills_depth_stencil() {
+    fn test_split_empty_tiles_flag() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+        const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
-        const Z: u64 = 0x5a_ff00_0000;
-        const S: u64 = 0x5a_ff80_0000;
-        const Z_LOAD: u64 = 1 << 15;
-        const S_LOAD: u64 = 1 << 14;
-        let (mut ta, mut fs) = (kbuf!(0x9c0), kbuf!(0x2240));
-        for encode in [cmd::encode_sksm_render_g17p, cmd::encode_sksm_render_v25g83] {
-            for (render_flags, depth_base, stencil_base, zls_ctrl, fills) in [
-                (0, 0, 0, 0, false),
-                (0, Z, 0, 0, true),
-                (0, Z, 0, Z_LOAD, false),
-                (0, 0, S, 0, true),
-                (0, 0, S, S_LOAD, false),
-                (0, Z, S, Z_LOAD, true),
-                (0, Z, S, S_LOAD, true),
-                (0, Z, S, Z_LOAD | S_LOAD, false),
-                (EMPTY, 0, 0, 0, true),
-                (EMPTY, Z, 0, Z_LOAD, true),
+        const FIRST: usize = 1;
+        type Encode = fn(&mut [u8], &mut [u8], &cmd::SksmRenderArgs<'_>);
+        let encoders: [(bool, Encode); 4] = [
+            (false, |ta, fs, a| { cmd::encode_sksm_render_g17p(ta, fs, a); }),
+            (false, |ta, fs, a| { cmd::encode_sksm_render_v25g83(ta, fs, a); }),
+            (true, |ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, false); }),
+            (true, |ta, fs, a| { cmd::encode_sksm_render_m5_for(ta, fs, a, true); }),
+        ];
+        let modes = |fs: &[u8]| {
+            [(0x0a0, 0x7a8), (0x7c0, 0xec8), (0xee0, 0x15e8), (0x1600, 0x1d08)].map(|(at, count)| {
+                let regs = desc_regs_at(fs, at, count);
+                let mut tile_modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
+                let mode = tile_modes.next();
+                checks!(mode.is_some(), tile_modes.next().is_none());
+                mode.unwrap_or_default()
+            })
+        };
+        let visits = |modes: [u64; 4]| modes.map(|m| m & (1 << 16) != 0);
+        for (m5_format, encode) in encoders {
+            for (layers, samples, depth_base) in [
+                (1, 1, 0), (1, 4, 0), (3, 1, 0), (3, 4, 0), (1, 4, 0x5a_ff00_0000u64),
             ] {
-                let pkt = uapi::drm_aurora_pkt_render {
-                    width_px: 256, height_px: 256, layers: 1, samples: 4, sample_size_bytes: 4,
-                    utile_width_px: 32, utile_height_px: 32, render_flags, depth_base,
-                    stencil_base, zls_ctrl, ..Default::default()
+                let run = |render_flags| {
+                    let pkt = uapi::drm_aurora_pkt_render {
+                        width_px: 256, height_px: 256, layers, samples, sample_size_bytes: 4,
+                        utile_width_px: 32, utile_height_px: 32, render_flags, depth_base,
+                        ..Default::default()
+                    };
+                    let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+                    encode(&mut ta, &mut fs, &render_args(&pkt));
+                    (ta, modes(&fs))
                 };
-                encode(&mut ta, &mut fs, &render_args(&pkt));
-                let empty = |start, count_at| {
-                    let regs = desc_regs_at(&fs, start, count_at);
-                    let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
-                    let mode = modes.next();
-                    checks!(modes.next().is_none());
-                    mode.map(|m| (m & !(1 << 16), m & (1 << 16) != 0))
-                };
-                eqs!(
-                    empty(0x0a0, 0x7a8) => Some((0x280, render_flags == EMPTY)), // not split
-                    empty(0x7c0, 0xec8) => Some((0x280, fills)),                 // first
-                    empty(0xee0, 0x15e8) => Some((0x280, false)),                // in between
-                    empty(0x1600, 0x1d08) => Some((0x280, true))                 // last
-                );
+                let ((ta, plain), (ta_split, split)) = (run(0), run(SPLIT));
+                let (_, empty) = run(EMPTY);
+                let (_, both) = run(EMPTY | SPLIT);
+
+                checks!(ta == ta_split);
+                for i in 0..plain.len() {
+                    if i == FIRST {
+                        eqs!(split[i] => plain[i] | (1 << 16), both[i] => empty[i] | (1 << 16));
+                    } else {
+                        eqs!(split[i] => plain[i], both[i] => empty[i]);
+                    }
+                }
+                /* The M5 format visits them for every depth or stencil image already. */
+                eqs!(&visits(plain)[..3] => &[false, m5_format && depth_base != 0, false]);
             }
         }
     }
