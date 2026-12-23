@@ -15042,6 +15042,15 @@ impl Queue {
                     || !sr.pb_layout.m5_idle_inventory(inventory, blocks) {
                     return Ok(());
                 }
+                let listed = sr.pb_layout.m5_listed_blocks(inventory[0], inventory[2]);
+                if listed < blocks && self.fw.allow_fw_event_log() {
+                    if let Some(dev) = self.fw.dev() {
+                        dev_warn!(dev,
+                            "tiler heap {} of asid {} lists only {} of its {} blocks: {:?}\n",
+                            sr.slot_id, sr.mapped_asid, listed, blocks, inventory,
+                        );
+                    }
+                }
                 Some(inventory)
             } else { None };
             (

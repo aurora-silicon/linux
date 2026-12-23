@@ -2258,6 +2258,8 @@ impl PbLayout {
         )
     }
 
+    /// Whether a drained heap of `blocks` blocks can grow. Its inventory may hold fewer blocks than
+    /// the heap owns: [`Self::m5_idle_heap`] counts only those.
     pub(crate) fn m5_idle_inventory(
         self,
         [total, committed, read, reset]: [u32; 4],
@@ -2268,7 +2270,12 @@ impl PbLayout {
             && total == committed
             && total < slots
             && read < slots
-            && (total + slots - read) % slots <= blocks as u32
+            && self.m5_listed_blocks(total, read) <= blocks
+    }
+
+    /// The number of blocks in a heap's inventory. Both counters are below `slots`.
+    pub(crate) fn m5_listed_blocks(self, total: u32, read: u32) -> usize {
+        (total as usize + self.slots - read as usize) % self.slots
     }
 
     pub(crate) fn m5_idle_heap(
@@ -2295,7 +2302,8 @@ impl PbLayout {
                 page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
             }
         }
-        let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+        // Only what the page list holds: entries past its end are 0 or left from an older list.
+        let pages = (available * M5_PB_BLOCK_PAGES) as u32;
         if blocks == 0 {
             for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {
                 page(i, 0);
