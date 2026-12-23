@@ -2742,9 +2742,11 @@ pub(crate) struct SksmRenderLayout {
 }
 
 impl SksmRenderLayout {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(pb: cmd::PbLayout, pair_idx: u32) -> Self {
         Self::new_for(pb, pb.m5, pair_idx)
     }
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_for(pb: cmd::PbLayout, has_gtp: bool, pair_idx: u32) -> Self {
         Self::new_for_compact(pb, false, has_gtp, pair_idx)
     }
@@ -6929,7 +6931,7 @@ impl QueueBudget {
     }
 
     /// Sleep interruptibly until the queue has room or closes.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn wait_for_room(&self) -> Result {
         self.wait_for_room_while(|| true)
     }

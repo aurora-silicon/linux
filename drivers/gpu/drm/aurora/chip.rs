@@ -4436,7 +4436,7 @@ impl OppTable {
         Self::load_with_lanes(dev, is_classic, sram_floor_mv, None)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     fn load_with_lanes(
         dev: *mut bindings::device,
         is_classic: bool,

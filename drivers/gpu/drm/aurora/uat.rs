@@ -332,7 +332,7 @@ unsafe impl Send for PgTable {}
 
 impl PgTable {
     /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
         Self::new_inner(dev, L1_ENTRIES, false)
     }
@@ -343,7 +343,7 @@ impl PgTable {
 
     /// A client VM's tables: every table page is charged to the caller's memory cgroup.
     /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
         Self::new_inner(dev, L1_ENTRIES, true)
     }

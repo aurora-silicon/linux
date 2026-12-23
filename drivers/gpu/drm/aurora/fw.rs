@@ -550,7 +550,7 @@ pub(crate) struct IdleFlTable {
 }
 
 impl IdleFlTable {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn new() -> Self {
         Self { slots: [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS] }
     }
@@ -684,7 +684,7 @@ pub(crate) enum ShrinkStep {
 }
 
 impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn new() -> Self {
         const_assert!(N <= u64::BITS as usize);
         Self {
@@ -962,6 +962,7 @@ pub(crate) fn cached_pair_step_ex(
     due.map_or(CachedPairStep::Wait(next), CachedPairStep::Trim)
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn cached_pair_step(pairs: &[Option<(u64, Delta)>], trim: bool) -> CachedPairStep {
     cached_pair_step_ex(pairs, trim, true)
 }
@@ -1006,7 +1007,7 @@ pub(crate) struct TvbGrowQueue {
 }
 
 impl TvbGrowQueue {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Self {
         Self {
             owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS], ring: [TvbGrowReq::default(); 32],
@@ -12642,8 +12643,8 @@ impl Firmware {
     }
 
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
-    /// ([`cached_pair_step`]). None is freed while a render pair is quarantined after a hang. The
-    /// kick gate keeps GPU recovery and system sleep out meanwhile.
+    /// ([`cached_pair_step_ex`]). None is freed while a render pair is quarantined after a hang.
+    /// The kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
         let mut pressed = false;
         let next = loop {
