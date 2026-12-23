@@ -4,7 +4,7 @@
  * (privateartifacts/omarchy-m4-unit/adt.bin): AXI2AF converted entry by entry; every other table is
  * byte-identical to atc-phy0 in the ADT, so the atcphy0 values of t6040-j616s-usb3.dtsi are reused
  * (AUS40CMN_SHM differs: 0x50). Only the first six (axi2af..lane1) are applied in DP mode; those
- * are in t604x-extdisp.dtsi, as J616c has the same values.
+ * are in t604x-atc3-dp.dtsi, as J616c has the same values.
  */
 &atcphy3 {
 	apple,tunable-aus40cmn-shm =
