@@ -364,6 +364,7 @@ Code  Seq#    Include File                                             Comments
                                                                        <mailto:vgo@ratio.de>
 0xB1  00-1F                                                            PPPoX
                                                                        <mailto:mostrows@styx.uwaterloo.ca>
+0xB1  50-53  linux/apple-sep-ans.h                                     Secure Enclave volume keys
 0xB2  00     arch/powerpc/include/uapi/asm/papr-vpd.h                  powerpc/pseries VPD API
                                                                        <mailto:linuxppc-dev@lists.ozlabs.org>
 0xB2  01-02  arch/powerpc/include/uapi/asm/papr-sysparm.h              powerpc/pseries system parameter API
