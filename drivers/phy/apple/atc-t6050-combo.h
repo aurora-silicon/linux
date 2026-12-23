@@ -266,6 +266,25 @@ static int combo_start(struct t6050_dp *dp, enum combo_mode mode)
 	return 0;
 }
 
+/*
+ * A port wired to a hub on the board has no port controller to ask for a mode: start USB 3 for
+ * it at probe, and again after a sleep that took the PHY's power. A failed start leaves the PHY
+ * faulted, and its USB controller's start then fails.
+ */
+static void combo_fixed_usb3_start(struct t6050_dp *dp)
+{
+	int ret;
+
+	lockdep_assert_held(&dp->lock);
+	if (dp->faulted || dp->combo_mode != COMBO_SAFE)
+		return;
+	dp->orientation = TYPEC_ORIENTATION_NORMAL;
+	dp->reverse = false;
+	ret = combo_start(dp, COMBO_USB);
+	if (ret)
+		dev_err(dp->dev, "USB 3 for the on-board hub did not start (%d)\n", ret);
+}
+
 static int combo_orientation(struct t6050_dp *dp, enum typec_orientation orientation)
 {
 	int ret;
@@ -431,6 +450,11 @@ static void combo_resume(struct t6050_dp *dp, bool power_lost)
 	int ret;
 
 	guard(mutex)(&dp->lock);
+	if (dp->fixed_usb3) {
+		dp->sleep_stopped = false;
+		combo_fixed_usb3_start(dp);
+		return;
+	}
 	if (!dp->sleep_stopped)
 		return;
 	dp->sleep_stopped = false;
