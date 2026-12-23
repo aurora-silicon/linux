@@ -438,11 +438,9 @@ struct ane_t6021 {
 	 */
 	u64 fw_alias_iova;
 	/* Per-window mapped extents (iova, bytes) — teardown unmaps
-	 * exactly these (up to three firmware windows plus the IOVA == PA
-	 * PMU page), because the windows are not assumed adjacent (there
-	 * can be a hole between SEG0 and SEGi) and unmapping a page that
-	 * was never mapped trips a WARN in dart_unmap_pages
-	 * (io-pgtable-dart.c). Set only on successful map.
+	 * exactly these (the entry alias plus the IOVA == PA PMU page),
+	 * because unmapping a page that was never mapped trips a WARN in
+	 * dart_unmap_pages (io-pgtable-dart.c). Set only on successful map.
 	 */
 #define ANE_FW_ALIAS_MAX_WIN	4
 	u64 fw_alias_ext_iova[ANE_FW_ALIAS_MAX_WIN];
@@ -768,8 +766,6 @@ int ane_t6021_fwload_reload(struct ane_t6021 *ane);
 bool ane_t6021_fwload_recoverable(struct ane_t6021 *ane);
 void ane_t6021_boot_release_pin(struct ane_t6021 *ane);
 void ane_t6021_fwload_remove(struct ane_t6021 *ane);
-bool ane_t6021_fwload_options_ok(void);
-bool ane_t6021_fwload_placement_ok(struct device *dev);
 
 struct ane_fw_platform;
 struct ane_fw_image;
@@ -779,9 +775,6 @@ struct ane_asc_tunables;
  *  soc, soc_revision: what iBoot writes to RTK_soc and RTK_soc_revision.
  *    revision_fuse: read the revision from the DT "fuse" window as iBoot
  *    does instead (T8112).
- *  preload_placement: the iBoot SEG0/SEGi physical placement is recorded
- *    for this SoC (T6021 only), so fw_alias_reserved=1 may map it; the
- *    other SoCs always run the firmware from driver-owned memory.
  *  ps_cpu_off: the ANE CPU ps word in the DT "pmgr" window (probe guard).
  *  pwgate_off: the power gate word in the DT "set" window. The driver
  *    opens it before ane_sys_cpu powers on, closes it after that state
@@ -802,7 +795,6 @@ struct ane_t602x_soc {
 	u32 soc;
 	u32 soc_revision;
 	bool revision_fuse;
-	bool preload_placement;
 	const struct ane_fw_image *fw;
 	const struct ane_asc_tunables *tunables;
 	u32 ps_cpu_off;
