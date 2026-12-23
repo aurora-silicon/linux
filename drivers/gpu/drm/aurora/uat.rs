@@ -19,8 +19,6 @@ pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
 /// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
-/// Default 42-bit UAT output address space width (G13/G14 base SoCs use 40-bit via `ChipSpec::uat_oas_bits`).
-pub(crate) const UAT_OAS_BITS: u32 = 42;
 
 /// Check a single reserved-memory extent against 16 KiB UAT page alignment and
 /// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.

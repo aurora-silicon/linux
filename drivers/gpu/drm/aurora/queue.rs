@@ -5981,20 +5981,6 @@ impl SksmRenderGraph {
         self.tvb_last_pub_ns = 0;
         Some((freed_blocks, freed_exts))
     }
-    /// Shrink grown SKSM TVB extensions back to `self.tvb_blocks` when the render graph
-    /// is drained and immediately discard all extension BOs from `vm`. Callers holding
-    /// `Queue::inner` use [`Self::shrink_grown_tvb_take`] and discard outside `Queue::inner`
-    /// to preserve lock ordering with `Vm::inner`.
-    #[allow(dead_code)]
-    pub(crate) fn shrink_grown_tvb(&mut self, vm: &Vm) -> usize {
-        let Some((freed_blocks, exts)) = self.shrink_grown_tvb_take() else {
-            return 0;
-        };
-        for ext in exts {
-            ext.discard(vm);
-        }
-        freed_blocks
-    }
     pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
         let slot_id = g.slot_id;
         match quarantine_exit(stopped, || g.items_consumed()) {

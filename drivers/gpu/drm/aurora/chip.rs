@@ -4431,24 +4431,6 @@ impl OppTable {
         self.from_live_dt = true;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn load_for_spec(
-        dev: *mut bindings::device,
-        spec: &ChipSpec,
-        sram_floor_mv: u32,
-    ) -> Self {
-        let required_lanes = spec
-            .m5
-            .filter(|board| board.perf_states.is_none())
-            .map(|board| board.perf_tables);
-        Self::load_with_lanes(
-            dev,
-            spec.has_flag(CHIP_F_ADT_OPPS),
-            sram_floor_mv,
-            required_lanes,
-        )
-    }
-
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
         Self::load_with_lanes(dev, is_classic, sram_floor_mv, None)

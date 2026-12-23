@@ -795,28 +795,6 @@ pub(crate) struct ClassicScsFw {
     counter: FwObj,
 }
 
-const UMA_COUNTER_OFF: usize = 0x100;
-
-pub(crate) fn init_classic_base_manager_with_counter(
-    bytes: &mut [u8], desc_va: u64, counter_va: u64,
-) {
-    encode_classic_compute_uma_manager(
-        bytes,
-        desc_va,
-        1,
-        C_STATE_GVA,
-        C_LIST_GVA,
-        counter_va,
-        UMA_SEEDS as u32,
-        crate::rt::classic::freelist_records(UMA_SEEDS as u32),
-    );
-}
-
-#[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
-    init_classic_base_manager_with_counter(bytes, va, va + UMA_COUNTER_OFF as u64);
-}
-
 struct ClassicScsUnit {
     fw: Arc<ClassicScsFw>,
     its_fw: FwObj,
