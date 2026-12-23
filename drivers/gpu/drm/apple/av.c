@@ -1265,6 +1265,31 @@ enum av_iboot_service_kind {
 	AV_IBOOT_CEC = 3,
 };
 
+/*
+ * The firmware announces the video and CEC interfaces again for every sink,
+ * without closing the previous ones: retire those, or the endpoint runs out of
+ * slots. All interfaces share one ops here, so go by the cookie. The audio
+ * interface's owner does this itself (av_audiosrv_init()).
+ */
+static void av_iboot_retire_previous(struct apple_epic_service *service)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+
+	for (u32 i = 0; i < ep->num_channels; i++) {
+		struct apple_epic_service *old = &ep->services[i];
+
+		if (old == service)
+			continue;
+		guard(spinlock_irqsave)(&old->lock);
+		if (!old->enabled || old->ops != service->ops ||
+		    old->cookie != service->cookie)
+			continue;
+		old->enabled = false;
+		old->torndown = true;
+		afk_service_abort_waiters_locked(old);
+	}
+}
+
 static void av_iboot_init(struct apple_epic_service *service, const char *name,
 			  const char *class, s64 unit)
 {
@@ -1276,11 +1301,13 @@ static void av_iboot_init(struct apple_epic_service *service, const char *name,
 
 		service->cookie = (void *)AV_IBOOT_VIDEO;
 		av_video_init(service, name, class, unit);
+		av_iboot_retire_previous(service);
 		if (ib)
 			dcp_iboot_av_started(ib);
 	} else if (name && strstr(name, "dcpav-cec-interface")) {
 		service->cookie = (void *)AV_IBOOT_CEC;
 		dcp_cec_service_init(service, name, class, unit);
+		av_iboot_retire_previous(service);
 	} else {
 		service->cookie = (void *)AV_IBOOT_NONE;
 	}

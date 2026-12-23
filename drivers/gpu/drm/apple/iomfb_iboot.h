@@ -119,6 +119,9 @@ struct dcp_iboot {
 	 */
 	struct delayed_work av_work;
 	struct delayed_work hpd_work;
+	/* The HDMI port's HPD line; when it fell, for its interrupt only. */
+	struct gpio_desc *hpd_line;
+	ktime_t hpd_fell;
 
 	struct drm_plane plane;
 	struct drm_crtc crtc;

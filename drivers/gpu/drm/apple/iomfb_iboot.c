@@ -592,10 +592,16 @@ int dcp_iboot_get_modes(struct dcp_iboot *ib)
  * Wait until the firmware reports a sink with modes, as the bootloader does.
  * Nothing on the iBoot interface announces the sink, so GET_HPD is asked
  * every 100 ms; the J873g ports took 268 to 328 ms after power on.
+ *
+ * The HDMI converter needs the firmware's help while it trains an FRL link to
+ * the sink (HDMI 2.1). Its requests do not show on the HPD line, so pass one on
+ * each time once the DP link runs at HBR3, as dcp-hdmi.c does: without them
+ * every training fails, and the modes come only after 6 s, for TMDS.
  */
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	struct t8152_display *disp = &ib->disp;
 	u32 timings = 0, colors = 0;
 	int hpd;
 
@@ -607,6 +613,9 @@ int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
 			return 0;
 		}
 		msleep(100);
+		if ((disp->hdmi || disp->on_hdmi) &&
+		    READ_ONCE(disp->port[0].link_rate) == LINK_RATE_HBR3)
+			t8152_dptx_sink_irq(disp, 0);
 	} while (time_before(jiffies, timeout));
 
 	dev_err(ib->dcp->dev, "no sink (hpd %d, %u timing, %u color modes)\n", hpd,
