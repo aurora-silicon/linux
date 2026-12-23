@@ -113,6 +113,18 @@ const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
 pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
 pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_SHARED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
+
+/// Leaf attributes of the memory of a Classic render pair that only the GPU touches while a VM
+/// maps it: no firmware mapping, and no CPU write before the pair is unmapped. Generation 15 keeps
+/// it in the GPU's L2 and the SLC, as `drm/asahi` does (g15/vm.rs, `LEAF_CACHED`). Its generation
+/// 16 allocator maps it uncached, so that stays as it is.
+pub(crate) const fn classic_gpu_only_pte(g15_abi: bool) -> u64 {
+    if g15_abi {
+        PTE_GPU_CACHED_RW
+    } else {
+        PTE_GPU_SHARED_RW
+    }
+}
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
 const R_LIST_GVA: u64 = 0x70_1202_0000;
@@ -4046,8 +4058,14 @@ impl Vm {
         let ranges = classic_render_client_ranges(rp.uma_seeds);
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
-            for (&range, pages) in ranges.iter().zip([
+            Self::map_within_attr(
+                &mut g.pt,
+                ranges[0],
+                ranges[0].0,
                 rp.pb_heap.pages(),
+                classic_gpu_only_pte(rp.is_g15_abi),
+            )?;
+            for (&range, pages) in ranges[1..].iter().zip([
                 rp.uma_pool.pages(),
                 rp.uma_state.pages(),
                 rp.uma_list.pages(),
