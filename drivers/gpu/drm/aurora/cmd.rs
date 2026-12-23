@@ -1551,23 +1551,25 @@ const CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES: usize = 0xba8;
 /// Whether the last segment of a split pass visits tiles without geometry. Must be 0 or 1.
 const CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES: usize = 0xbac;
 
-/// Pass the process-empty-tiles flag on to the segments of a split pass.
+/// Pass the two empty-tile flags on to the segments of a split pass.
 ///
 /// When the tiler heap fills up, the firmware renders the pass in segments. The empty-tile bit of
 /// `tile_mode` only holds for a pass that isn't split; the segments take it from these words. If
 /// they are zero, a tile without geometry is neither cleared (first segment) nor resolved or
 /// stored at the end (last segment). The segments in between always skip such tiles.
 ///
+/// `PROCESS_EMPTY_TILES` asks for both. `SPLIT_EMPTY_TILES` asks for the first one only, so that
+/// what the pass clears is in memory for the segments after it.
+///
 /// Template reuse scrubs this range, so write it again for every submission.
 #[inline]
 pub(crate) fn classic_put_segment_empty_tiles(w: &mut [u8], pkt: &uapi::drm_aurora_pkt_render) {
-    let empty = u32::from(
-        (pkt.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
-            != 0,
-    );
+    let empty = pkt.render_flags
+        & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
+        != 0;
     wr!(w;
-        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => empty,
-        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => empty,
+        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => u32::from(empty || split_empty_tiles(pkt)),
+        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => u32::from(empty),
     );
 }
 
@@ -2365,7 +2367,8 @@ pub(crate) fn encode_sksm_pb_growth(
             put_u32(pb, G17P_PB_PAGE_LIST + (ordinal * PAGES + p) * 4, first + p as u32);
         }
     }
-    let pages = (target * PAGES) as u32;
+    // Only what the page list holds: entries past its end are 0 or left from an older list.
+    let pages = (available.min(target) * PAGES) as u32;
     wr!(pb; d 0x34 => pages, d 0x3c => total, d 0x40 => read as u32, d 0x54 => pages - 1);
     Ok(SksmPbGrowth {
         total,

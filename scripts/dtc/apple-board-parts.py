@@ -61,7 +61,6 @@ KNOWN = {
     ("fans", "j180d"): "not described yet",
     ("fans", "j833ct"): "not described yet, linux#4122",
     ("cpu-cooling", "t8132"): "the power processor's driver limits the CPU",
-    ("cpu-cooling", "j415"): "needs this Mac's own limits, see linux#2260",
     ("keyboard-light", "j700"): "this Mac has none",
     ("video-decoder", "j833ct"): "switched off until the board has been started",
     ("deep-sleep", "j416c"): "switched off, light sleep only",

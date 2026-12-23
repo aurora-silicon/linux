@@ -2400,12 +2400,12 @@ mod tests {
             lim,
         );
         for (id, takes, ctakes) in [
-            (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6031, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6032, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x6034, BASE_COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON, AS_BUILD | NO_QUERY),
+            (0x8122, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6030, COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6032, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, BASE_COMMON | SPLIT | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x8132, COMMON | SPLIT, AS_BUILD | NO_QUERY),
             (0x8140, COMMON | SPLIT, AS_BUILD | NO_QUERY),
             (
                 0x6050, COMMON | SPLIT | WRITES | WHOLE,
@@ -2424,13 +2424,13 @@ mod tests {
                     compute(f, &lim) => if ctakes & f != 0 { Ok(()) } else { Err(EINVAL) });
             }
         }
-        /* M1 to M4 refuse `SPLIT_EMPTY_TILES`; M4 Pro and Max, A18 Pro, M5 and M6 take it on every
-         * firmware. `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
-        let refuse = [
-            0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022, 0x8122, 0x6030, 0x6031,
-            0x6032, 0x6034, 0x8132,
+        /* M1 and M2 refuse `SPLIT_EMPTY_TILES`; M3 and later and A18 Pro take it on every firmware.
+         * `DRM_AURORA_FEAT_SPLIT_EMPTY_TILES` is reported exactly where it is taken. */
+        let refuse = [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022];
+        let take = [
+            0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142,
+            0x8152,
         ];
-        let take = [0x6040, 0x6041, 0x8140, 0x6050, 0x8142, 0x8152];
         for spec in &chip::CHIPS {
             let takes = take.contains(&spec.chip_id);
             checks!(takes != refuse.contains(&spec.chip_id));
@@ -2944,6 +2944,54 @@ mod tests {
             eqs!(cmd::encode_sksm_pb_growth(&mut g, 48, &added, true) => Err(err));
             checks!(g[..] == want[..]);
         }
+    }
+
+    #[test]
+    fn test_pb_growth_counts_listed_blocks() {
+        const BASE: usize = cmd::G17P_TVB_BLOCKS;
+        const CTL: usize = cmd::G17P_PB_CONTROL;
+        let lay = cmd::PbLayout::new(false, 24 << 30);
+        let base: [u64; BASE] = core::array::from_fn(|i| 0x10_02e0_0000 + i as u64 * 0x28000);
+        let added: [u64; 64] = core::array::from_fn(|i| 0x10_4200_8000 + i as u64 * 0x28000);
+        /* Firmware took `taken` blocks of the drained heap. Growth accepts that, so the header has
+         * to count the blocks in the page list, not the blocks the heap owns. */
+        for taken in 0..=BASE as u32 {
+            let mut pb = wire_buf(lay.bytes());
+            pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &base);
+            abi::put_u32(&mut pb, CTL + 8, taken);
+            let pages = (BASE as u32 + 64 - taken) * 4;
+            eqs!(ok!(cmd::encode_sksm_pb_growth(&mut pb, BASE, &added, true)) =>
+                cmd::SksmPbGrowth { total: BASE as u32 + 64, pages: Some(pages) });
+            check_words!(rd32, &pb; 0x34 => pages, 0x54 => pages - 1);
+            let entry = |i: u32| rd32(&pb, cmd::G17P_PB_PAGE_LIST + i as usize * 4);
+            checks!((0..pages).all(|i| entry(i) != 0));
+            eqs!(entry(pages - 1) => ((added[63] - 0x10_0000_0000) / 0x8000) as u32 + 3);
+        }
+    }
+
+    #[test]
+    fn test_pb_growth_leaves_out_older_list() {
+        const BASE: usize = cmd::G17P_TVB_BLOCKS;
+        const CTL: usize = cmd::G17P_PB_CONTROL;
+        let lay = cmd::PbLayout::new(false, 24 << 30);
+        let base: [u64; BASE] = core::array::from_fn(|i| 0x10_02e0_0000 + i as u64 * 0x28000);
+        let first: [u64; 64] = core::array::from_fn(|i| 0x10_4200_8000 + i as u64 * 0x28000);
+        let second: [u64; 19] = core::array::from_fn(|i| 0x10_6000_8000 + i as u64 * 0x28000);
+        let mut pb = wire_buf(lay.bytes());
+        pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &base);
+        /* Before the second growth, firmware took 30 of the 96 blocks. Growth adds only 19, so the
+         * new page list is shorter than the older one and doesn't overwrite its last entries. */
+        for (blocks, added, taken) in [(BASE, &first[..], 0), (BASE + 64, &second[..], 30)] {
+            abi::put_u32(&mut pb, CTL + 8, taken);
+            let grown = ok!(cmd::encode_sksm_pb_growth(&mut pb, blocks, added, true));
+            let entry = |i: u32| rd32(&pb, cmd::G17P_PB_PAGE_LIST + i as usize * 4);
+            /* The blocks are in address order, so a page that is listed twice breaks the order. */
+            checks!((1..rd32(&pb, 0x34)).all(|i| entry(i) > entry(i - 1)));
+            let total = (blocks + added.len()) as u32;
+            eqs!(grown => cmd::SksmPbGrowth { total, pages: Some((total - taken) * 4) });
+            for o in [CTL, CTL + 4] { abi::put_u32(&mut pb, o, total); }
+        }
+        checks!(rd32(&pb, cmd::G17P_PB_PAGE_LIST + 85 * 4 * 4) != 0);
     }
 
     #[test]
@@ -5522,6 +5570,41 @@ mod tests {
             matches!(mb(job.fence(), false), Some(Behind(Some(_)))),
             job.wait_committed(0).is_ok(), job.ended(), other.ended(),
             other.wait_committed(0).is_ok());
+    }
+    #[test]
+    fn test_mesh_admission_flushes_before_wait() {
+        use admission::{Admission, Job, Ticket};
+        use fw::{admit_or_wait as admit, MeshAdmission::{Admitted, Behind}};
+        let (slot, key) = (stamp_slot!(3), doorbell(true, 1));
+        let (fence, stamp) = ok!(slot.push(false));
+        let (theirs, mine) = (ok!(Job::new()), ok!(Job::new()));
+        let (mut ticket, mut st) = (Some(Ticket::new(theirs.clone())), Admission::new());
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        db.publish(key, true);
+        /* Nothing in the way, and a KICK that never waits: the ring stays deferred. */
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(1, &theirs, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)));
+        let r = admit(0, true, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(None))));
+        eqs!(mb.rh() => (0, 1));
+        /* The other VM commits only once the gate is free: a wait before the flush times out. */
+        let mut waits = 0;
+        let r = admit(0, false, || {
+            waits += 1;
+            db.flush();
+            if mb.holds.get() == 0 { if let Some(t) = ticket.take() { t.commit(&fence); } }
+        }, || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), !db.is_pending());
+        eqs!(waits => 1, mb.rh() => (1, 0), mb.rang(0) => Some((key, 1)));
+        /* A committed command has a fence to wait for: no flush either. */
+        db.publish(key, true);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), db.is_pending());
+        eqs!(slot.retire_hardirq(stamp, 1) => 1);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)), db.is_pending());
+        eqs!(mb.rh() => (1, 1));
     }
     #[test]
     fn test_classic_pass_slot_on_worker() {
@@ -9221,6 +9304,63 @@ mod tests {
         eqs!(mb.rang_len.get() => 2);
     }
     #[test]
+    fn test_g17p_split_doorbell_coalesces() {
+        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        checks!(
+            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
+            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
+        );
+        let comp = doorbell(true, 1);
+        let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
+        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
+            defer(true, busy && shares(compute, next), next, false)
+        };
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(false, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
+            drop(g);
+        }
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(rend, kick(true, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
+            drop(g);
+        }
+        eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(comp, kick(true, true, Some(&cc)));
+            db.publish(comp, kick(true, true, Some(&rc)));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+            db.publish(rend, kick(true, false, Some(&cc)));
+            db.publish(comp, kick(true, true, None));
+        }
+        eqs!(
+            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+        );
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.flush();
+            eqs!(mb.rh() => (1, 0));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            mb.fail.set(true);
+        }
+        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
+    }
+    #[test]
     fn test_doorbell_last_with_recovery() {
         let key = doorbell(true, 0);
         let mb = FakeMailbox::new();
@@ -10281,48 +10421,85 @@ mod tests {
         }
     }
 
-    /// The process-empty-tiles flag reaches every segment of a split pass that can use it, and
-    /// nothing else in the fragment work changes with it.
+    /// Which segments of a split pass visit tiles without geometry on M3 and M4, for each
+    /// combination of the two empty-tile flags. Nothing else in the fragment work changes with
+    /// them, and `SPLIT_EMPTY_TILES` doesn't change the tiler's work.
     #[test]
     fn test_classic_render_segment_empty_tiles() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+        const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
-        let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
-        let (mut w_skip, mut q_skip) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
-        for g15s in [false, true] {
-            for (flags, skip) in [(0, true), (EMPTY, false)] {
+        let check = |g15s: bool, layers: u16, samples: u16| {
+            let (mut plain_w, mut plain_q) = (kbuf!(0xca0), kbuf!(0x380));
+            let (mut plain_ta_w, mut plain_ta_q) = (kbuf!(0xca0), kbuf!(0x380));
+            for (flags, unsplit, first, last) in [
+                (0, false, false, false),
+                (SPLIT, false, true, false),
+                (EMPTY, true, true, true),
+                (EMPTY | SPLIT, true, true, true),
+            ] {
                 let pkt = uapi::drm_aurora_pkt_render {
-                    width_px: 256, height_px: 256, layers: 1, samples: 1, sample_size_bytes: 16,
+                    width_px: 256, height_px: 256, layers, samples, sample_size_bytes: 8,
                     utile_width_px: 32, utile_height_px: 32, render_flags: flags,
                     ..Default::default()
                 };
                 let geo = cmd::ClassicGeometry::new(&pkt, 0, 1, if g15s { 15 } else { 16 });
-                let (w, q) = if skip { (&mut w_skip, &mut q_skip) } else { (&mut w, &mut q) };
-                w.fill(0xa5);
-                cmd::encode_classic_fs_v26(w, q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &none);
-                let (on, mode) = (u32::from(!skip), 0x280 | (u64::from(!skip) << 16));
-                let v = desc_regs_at(w, 0x80, 0x788);
+                let (mut w, mut q) = (kbuf!(0xca0, 0xa5u8), kbuf!(0x380));
+                cmd::encode_classic_fs_v26(
+                    &mut w, &mut q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &none,
+                );
+                let mode = 0x280 | u64::from(layers > 1) | (u64::from(unsplit) << 16);
+                let v = desc_regs_at(&w, 0x80, 0x788);
                 eqs!(
                     // Pass that isn't split, and the copy the segments start from.
-                    rt_reg(&v, TILE_MODE_REG) => Some(mode), rd64(w, 0x9d8) => mode,
+                    rt_reg(&v, TILE_MODE_REG) => Some(mode), rd64(&w, 0x9d8) => mode,
                     // First and last segment. The word before them is left at zero, its
                     // meaning is unknown.
-                    rd32(w, 0xba4) => 0, rd32(w, 0xba8) => on, rd32(w, 0xbac) => on
+                    rd32(&w, 0xba4) => 0, rd32(&w, 0xba8) => u32::from(first),
+                    rd32(&w, 0xbac) => u32::from(last)
                 );
-            }
-            // One bit each in the register list, its copy and the two words.
-            let mut diffs = KVec::new();
-            for (at, (a, b)) in w.iter().zip(w_skip.iter()).enumerate() {
-                if a != b {
-                    ok!(diffs.push((at, a ^ b), GFP_KERNEL));
+
+                if flags == 0 {
+                    plain_w.copy_from_slice(&w);
+                    plain_q.copy_from_slice(&q);
+                }
+                // One bit each in the register list, its copy and the two words.
+                let reg = ok!(v.iter().position(|x| x.0 == TILE_MODE_REG).ok_or(EINVAL));
+                let mut want = KVec::new();
+                for (on, at) in [
+                    (unsplit, 0x80 + 12 * reg + 4 + 2), (unsplit, 0x9d8 + 2), (first, 0xba8),
+                    (last, 0xbac),
+                ] {
+                    if on {
+                        ok!(want.push((at, 1u8), GFP_KERNEL));
+                    }
+                }
+                let mut diffs = KVec::new();
+                for (at, (a, b)) in w.iter().zip(plain_w.iter()).enumerate() {
+                    if a != b {
+                        ok!(diffs.push((at, a ^ b), GFP_KERNEL));
+                    }
+                }
+                checks!(diffs[..] == want[..], q[..] == plain_q[..]);
+
+                let (mut ta_w, mut ta_q) = (kbuf!(0xca0), kbuf!(0x380));
+                cmd::encode_classic_ta_v26(
+                    &mut ta_w, &mut ta_q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none,
+                );
+                if flags & SPLIT == 0 {
+                    plain_ta_w.copy_from_slice(&ta_w);
+                    plain_ta_q.copy_from_slice(&ta_q);
+                } else {
+                    checks!(ta_w[..] == plain_ta_w[..], ta_q[..] == plain_ta_q[..]);
                 }
             }
-            eqs!(diffs.len() => 4, diffs.get(1).copied() => Some((0x9da, 1)),
-                 diffs.get(2).copied() => Some((0xba8, 1)),
-                 diffs.get(3).copied() => Some((0xbac, 1)));
-            checks!(q.iter().eq(q_skip.iter()));
+        };
+        for g15s in [false, true] {
+            for (layers, samples) in [(1, 1), (1, 4), (4, 1), (4, 4)] {
+                check(g15s, layers, samples);
+            }
         }
     }
 
@@ -11471,11 +11648,19 @@ mod tests {
         ctl.park_failed();
         checks!(matches!(ctl.state(), St::FailedPinned { reason: "park_failed" }),
                 !ctl.allows_open());
-        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY),
-             fw::kick_gate_sleep_step(false, false) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(false, true) => fw::KickGateStep::Enter,
-             fw::kick_gate_sleep_step(true, false) => fw::KickGateStep::Keep,
-             fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
+        eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
+    }
+
+    #[test]
+    fn test_kick_gate_during_sleep() {
+        use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
+        for drained in [false, true] {
+            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
+                 s(false, drained, A::ServeDrain) => K::Enter,
+                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+        }
+        // The drain waits for a render that waits for its tiler memory reply.
+        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
     }
 
     /// The first release times out while a recovery starts: no second one may follow it.

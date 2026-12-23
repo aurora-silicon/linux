@@ -543,6 +543,24 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, saved->cl_ctl2, 0x29U);
 }
 
+static void apple_pcie_s2r_rc_setup_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	unsigned int found = 0;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		const struct hw_info *hw = id->data;
+
+		if (hw == &t6041_hw) {
+			KUNIT_EXPECT_TRUE(test, hw->s2r_rc_setup);
+			found++;
+		} else {
+			KUNIT_EXPECT_FALSE_MSG(test, hw->s2r_rc_setup, "%s", id->compatible);
+		}
+	}
+	KUNIT_EXPECT_GT(test, found, 0U);
+}
+
 /*
  * The same, after another port refused a sleep and the rollback could not
  * restore this link either: its record also asks for an ASPM rollback.
@@ -599,6 +617,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
+	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	{}
 };
