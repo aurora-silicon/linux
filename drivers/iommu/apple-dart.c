@@ -58,6 +58,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/swab.h>
+#include <asm/memory.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 
@@ -462,6 +463,11 @@ struct apple_dart {
 	/* J613 MTP keeps issuing DMA in the boot loader identity domain. */
 	bool live_mtp;
 	bool live_mtp_sleep;
+	/* Self-started live consumer (e.g., T8112 MTP) kept running across hibernation restore. */
+	bool hib_live_consumer;
+	bool hib_sink_parked;
+	bool hib_live_restored;
+	DECLARE_BITMAP(hib_live_sids, DART_MAX_STREAMS);
 	u32 four_level : 1;
 	u32 locked : 1;
 	u32 tunneled : 1;
@@ -9739,6 +9745,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 		return 0;
 
 	dart->tunnel_state_restored = false;
+	dart->hib_live_restored = false;
 	/* The display sleep's owner checks retained state before its firmware can run. */
 	if (dart->m5_sleep_owner || READ_ONCE(dart->display_dark))
 		return 0;
@@ -10191,6 +10198,12 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		return 0;
 	}
 
+	/* Glitchlessly restored in .restore_noirq for a live hibernation consumer. */
+	if (dart->hib_live_restored) {
+		dart->hib_live_restored = false;
+		return 0;
+	}
+
 	/* Restore host streams if system sleep or runtime ps_isp_sys power-off cleared them. */
 	if (dart->isp_host)
 		return (dart->isp_sleep_lost || !apple_dart_isp_host_retained(dart)) ?
@@ -10589,6 +10602,7 @@ static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	dart->hib_live_restored = false;
 	if (READ_ONCE(dart->sleep_passthrough_failed) &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
@@ -10688,6 +10702,195 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 }
 
 #ifdef CONFIG_HIBERNATION
+#if IS_BUILTIN(CONFIG_APPLE_DART)
+/*
+ * Universal __nosavedata sink page table for a live self-started coprocessor
+ * (such as T8112 MTP) whose CPU stays running across swsusp_arch_resume().
+ * All 2048 L1 entries point to sink_l2, and all 2048 L2 entries point to
+ * sink_page, covering the entire 36-bit IOVA space in 48 KiB of .data..nosave
+ * memory so DMA cannot touch restored kernel DRAM or trigger DART faults.
+ */
+static u64 apple_dart_hib_sink_l1[SZ_16K / sizeof(u64)] __nosavedata __aligned(SZ_16K);
+static u64 apple_dart_hib_sink_l2[SZ_16K / sizeof(u64)] __nosavedata __aligned(SZ_16K);
+static u8 apple_dart_hib_sink_page[SZ_16K] __nosavedata __aligned(SZ_16K);
+
+int apple_dart_hib_mark_live_consumer(struct device *consumer)
+{
+	struct apple_dart_master_cfg *cfg;
+	struct apple_dart_stream_map *stream_map;
+	int i, marked = 0;
+
+	if (!consumer)
+		return -EINVAL;
+	cfg = dev_iommu_priv_get(consumer);
+	if (!cfg)
+		return -ENODEV;
+
+	for_each_stream_map(i, cfg, stream_map) {
+		struct apple_dart *dart = stream_map->dart;
+
+		if (dart->hw->type != DART_T8110 || dart->hw->fmt != APPLE_DART2 ||
+		    dart->hw->gen3 || dart->pgsize != SZ_16K ||
+		    dart->locked || dart->four_level || dart->live_mtp)
+			continue;
+		bitmap_or(dart->hib_live_sids, dart->hib_live_sids,
+			  stream_map->sidmap, dart->num_streams);
+		dart->hib_live_consumer = true;
+		marked++;
+		dev_dbg(dart->dev, "marked live hibernation consumer %s\n",
+			dev_name(consumer));
+	}
+	return marked ? 0 : -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(apple_dart_hib_mark_live_consumer);
+
+static phys_addr_t apple_dart_hib_sink_init(void)
+{
+	phys_addr_t l1_pa = __pa_symbol(apple_dart_hib_sink_l1);
+	phys_addr_t l2_pa = __pa_symbol(apple_dart_hib_sink_l2);
+	phys_addr_t page_pa = __pa_symbol(apple_dart_hib_sink_page);
+	u64 l1_pte, l2_pte;
+	unsigned int i;
+
+	l2_pte = ((page_pa >> 4) & GENMASK_ULL(37, 10)) |
+		 FIELD_PREP(GENMASK_ULL(63, 52), 0) |
+		 FIELD_PREP(GENMASK_ULL(51, 40), 0xfff) |
+		 BIT_ULL(0);
+	l1_pte = ((l2_pa >> 4) & GENMASK_ULL(37, 10)) | BIT_ULL(0);
+
+	for (i = 0; i < ARRAY_SIZE(apple_dart_hib_sink_l2); i++)
+		WRITE_ONCE(apple_dart_hib_sink_l2[i], l2_pte);
+	for (i = 0; i < ARRAY_SIZE(apple_dart_hib_sink_l1); i++)
+		WRITE_ONCE(apple_dart_hib_sink_l1[i], l1_pte);
+	memset(apple_dart_hib_sink_page, 0, sizeof(apple_dart_hib_sink_page));
+
+	/* Ensure the nosave sink tables are visible before switching TTBR. */
+	dma_wmb();
+	return l1_pa;
+}
+
+static int apple_dart_hib_freeze_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	struct apple_dart_stream_map stream_map = { .dart = dart };
+	phys_addr_t l1_pa;
+	unsigned int sid;
+	u32 ttbr;
+	int ret;
+
+	dart->hib_live_restored = false;
+	if (!pm_hibernate_is_loading() || !dart->hib_live_consumer ||
+	    bitmap_empty(dart->hib_live_sids, dart->num_streams))
+		return apple_dart_sys_suspend_noirq(dev);
+
+	if (!dart->state_saved)
+		apple_dart_save_state(dart);
+
+	l1_pa = apple_dart_hib_sink_init();
+	ttbr = dart->hw->ttbr_valid |
+	       ((l1_pa >> dart->hw->ttbr_shift) << dart->hw->ttbr_addr_field_shift);
+
+	bitmap_copy(stream_map.sidmap, dart->hib_live_sids, dart->num_streams);
+	for_each_set_bit(sid, dart->hib_live_sids, dart->num_streams) {
+		apple_dart_writel(dart, ttbr, DART_TTBR(dart, sid, 0));
+		/* Order TTBR writes before readback flush and TCR enable. */
+		wmb();
+		(void)apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
+		apple_dart_writel(dart, dart->hw->tcr_enabled, DART_TCR(dart, sid));
+	}
+
+	ret = dart->hw->invalidate_tlb(&stream_map);
+	if (ret)
+		dev_warn(dev, "hibernation: live consumer sink TLB flush failed: %d\n", ret);
+	dart->hib_sink_parked = true;
+	dev_info(dev, "hibernation: parked live consumer stream(s) onto nosave sink\n");
+	return 0;
+}
+
+static int apple_dart_hib_thaw_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	struct apple_dart_stream_map stream_map = { .dart = dart };
+	unsigned int sid, idx;
+	int ret;
+
+	if (!dart->hib_sink_parked)
+		return apple_dart_sys_resume_noirq(dev);
+
+	dart->hib_sink_parked = false;
+	bitmap_copy(stream_map.sidmap, dart->hib_live_sids, dart->num_streams);
+	for_each_set_bit(sid, dart->hib_live_sids, dart->num_streams) {
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+					  DART_TTBR(dart, sid, idx));
+		/* Order restored TTBR writes before readback flush and TCR restore. */
+		wmb();
+		(void)apple_dart_readl(dart, DART_TTBR(dart, sid, 0));
+		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+	}
+	ret = dart->hw->invalidate_tlb(&stream_map);
+	if (ret)
+		dev_warn(dev, "hibernation: thaw unpark TLB flush failed: %d\n", ret);
+	return 0;
+}
+
+static int apple_dart_hib_restore_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	unsigned int sid, idx, i;
+	int ret;
+
+	if (!dart->hib_live_consumer || !dart->state_saved)
+		return apple_dart_sys_resume_noirq(dev);
+
+	/*
+	 * Glitchlessly switch the live consumer's DART from the boot kernel's
+	 * nosave sink back to the restored image's page tables without calling
+	 * apple_dart_hw_reset() under a running coprocessor, then flush TLBs.
+	 */
+	for (sid = 0; sid < dart->num_streams; sid++)
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+			apple_dart_writel(dart, dart->save_ttbr[sid][idx],
+					  DART_TTBR(dart, sid, idx));
+	/* Order restored TTBR writes before readback flush and TCR restore. */
+	wmb();
+	(void)apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+
+	for (sid = 0; sid < dart->num_streams; sid++)
+		apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
+	apple_dart_hw_apply_remaps(dart);
+	for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+		apple_dart_writel(dart, U32_MAX, dart->hw->enable_streams + 4 * i);
+
+	if (!dart->tunneled && dart->tunables)
+		apple_dart_apply_own_tunables(dart);
+	ret = __apple_dart_hw_finish_reset(dart, true);
+	apple_dart_dapf_replay(dart, dart->restore_on_power_up);
+	if (dart->resume_tunables)
+		apple_dart_apply_tunables(dart, dart->resume_tunables);
+	dart->reset_incomplete = ret;
+	dart->hib_live_restored = true;
+	dev_info(dev, "hibernation: glitchlessly restored live consumer DART in noirq (%d)\n",
+		 ret);
+	return ret;
+}
+#else
+static int apple_dart_hib_freeze_noirq(struct device *dev)
+{
+	return apple_dart_sys_suspend_noirq(dev);
+}
+
+static int apple_dart_hib_thaw_noirq(struct device *dev)
+{
+	return apple_dart_sys_resume_noirq(dev);
+}
+
+static int apple_dart_hib_restore_noirq(struct device *dev)
+{
+	return apple_dart_sys_resume_noirq(dev);
+}
+#endif /* IS_BUILTIN(CONFIG_APPLE_DART) */
+
 /*
  * After a resume from disk through a boot, the boot loader has locked every
  * locked DART again with fresh firmware-owned roots, while the restored kernel
@@ -10827,6 +11030,7 @@ static int apple_dart_restore(struct device *dev)
 		return 0;
 	}
 	ret = apple_dart_system_resume(dev);
+	dart->hib_live_restored = false;
 	if (ret || !dart->locked)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
@@ -10963,10 +11167,17 @@ static const struct dev_pm_ops apple_dart_pm_ops = {
 #endif
 	.suspend_noirq = pm_sleep_ptr(apple_dart_pm_suspend_noirq),
 	.resume_noirq = pm_sleep_ptr(apple_dart_pm_resume_noirq),
+#ifdef CONFIG_HIBERNATION
+	.freeze_noirq = apple_dart_hib_freeze_noirq,
+	.thaw_noirq = apple_dart_hib_thaw_noirq,
+	.poweroff_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
+	.restore_noirq = apple_dart_hib_restore_noirq,
+#else
 	.freeze_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
 	.thaw_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
 	.poweroff_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
 	.restore_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
+#endif
 	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
 };
 
