@@ -2360,6 +2360,7 @@ rtl_coalesce_info(struct rtl8169_private *tp)
  * This limits the interrupt rate, without delaying an idle first IRQ.
  */
 #define RTL8127_MITI_NS			4096U
+#define RTL8127_MITI_DEFAULT_US		16U
 
 static u32 rtl8127_miti_usecs(u8 ticks)
 {
@@ -7220,6 +7221,9 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		dev->ethtool_ops = &rtl8169_ethtool_ops;
 	} else if (rtl8127_has_miti(tp)) {
 		spin_lock_init(&tp->miti_lock);
+		/* Stay below the default 20 us software deferral window. */
+		tp->rx_miti = rtl8127_miti_ticks(RTL8127_MITI_DEFAULT_US);
+		tp->tx_miti = tp->rx_miti;
 		dev->ethtool_ops = &rtl8127_msix_ethtool_ops;
 	} else {
 		dev->ethtool_ops = &rtl8127_ethtool_ops;
