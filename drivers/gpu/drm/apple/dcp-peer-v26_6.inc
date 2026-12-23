@@ -503,6 +503,7 @@ int dcp_peer_stop_26_6(struct apple_dcp *dcp)
 	struct apple_dcp *peer;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_stop_26_6, dcp);
 	scoped_guard(mutex, &dcp_peer_lock) {
 		peer = dcp->peer_reserved;
 		if (!peer || peer->peer_owner != dcp ||
@@ -1087,6 +1088,8 @@ int dcp_peer_drm_modeset_26_6(struct apple_dcp *dcp, u32 hdisplay,
 			return -EOPNOTSUPP;
 		dcp->peer_active = false;
 	}
+	if (READ_ONCE(peer->ext_relinking))
+		flush_work(&peer->ext_link_work);
 	if (hdisplay <= DCP_DESKTOP_PIPE_MAX_WIDTH || timing > U32_MAX - 10000 ||
 	    color > U32_MAX - 10000) {
 		if (dcp->peer_tiling.vftg || peer->peer_tiling.vftg)
