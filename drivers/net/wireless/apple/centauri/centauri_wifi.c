@@ -65,10 +65,6 @@ static bool host_setup = true;
 module_param(host_setup, bool, 0644);
 MODULE_PARM_DESC(host_setup, "Before a join, tell the firmware the host is awake (command 6) and apply the reference TX defaults (commands 43 and 52) when the tx_config files have not; 1 = on (default)");
 
-static bool verify_pmk;
-module_param(verify_pmk, bool, 0400);
-MODULE_PARM_DESC(verify_pmk, "Compare firmware PMK with the requested key without exposing either");
-
 static bool link_diagnostics;
 module_param(link_diagnostics, bool, 0644);
 MODULE_PARM_DESC(link_diagnostics, "Query non-secret firmware link status during association");
@@ -143,8 +139,7 @@ struct centauri_wifi {
 	u32 connect_pairwise, connect_group;
 	u32 mic_failure_pending;
 	u32 mic_failures;
-	bool associated, pmk_seen, pmk_matches;
-	u8 expected_pmk[32];
+	bool associated;
 	u16 connect_status, disconnect_reason;
 	bool disconnect_local;
 	struct ieee80211_channel *connect_channel;
@@ -1683,13 +1678,6 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 					record_link_status_reply(wifi, packet, size);
 				if (command == 0xb0001)
 					record_stats_reply(wifi, packet, size, status);
-				if (command == 0xf0025) {
-					wifi->pmk_seen = !status && size >= 60;
-					wifi->pmk_matches = wifi->pmk_seen &&
-						get_unaligned_le16(packet + 26) == 32 &&
-						!memcmp(packet + 28, wifi->expected_pmk, 32);
-					memzero_explicit(packet + 24, size - 24);
-				}
 			}
 		refill:
 			posted |= refill_receive(wifi, ring);
@@ -3072,8 +3060,6 @@ validate_done:
 	if (!open_net && !sae) {
 		put_unaligned_le16(32, payload + 0x4a);
 		memcpy(payload + 0x4c, params->crypto.psk, 32);
-		if (verify_pmk)
-			memcpy(wifi->expected_pmk, params->crypto.psk, 32);
 	}
 	append_tlv(payload, &size, 304, &join_mode, 1);
 	append_tlv(payload, &size, 63763, connection_timeouts, sizeof(connection_timeouts));
@@ -3120,7 +3106,7 @@ validate_done:
 	wifi->connect_status = 0;
 	wifi->disconnect_reason = 0;
 	wifi->disconnect_local = false;
-	wifi->associated = wifi->pmk_seen = wifi->pmk_matches = false;
+	wifi->associated = false;
 	wifi->connect_event = wifi->disconnect_event = false;
 	schedule_work(&wifi->connect_work);
 out:
@@ -3191,7 +3177,7 @@ static void connect_worker(struct work_struct *work)
 	struct centauri_wifi *wifi = container_of(work, struct centauri_wifi, connect_work);
 	unsigned long deadline;
 	u16 slot, status, command_status;
-	bool checked_pmk = false, queried_link = false;
+	bool queried_link = false;
 	int ret;
 
 	mutex_lock(&wifi->lock);
@@ -3248,14 +3234,6 @@ static void connect_worker(struct work_struct *work)
 						 "connection link %u: prime=%u channel=%u band=%u\n",
 						 i, wifi->link_prime[i], wifi->link_channel[i], wifi->link_band[i]);
 		}
-		if (verify_pmk && wifi->associated && !checked_pmk) {
-			int key_ret = command(wifi, 0xf0025, wifi->bssid, ETH_ALEN);
-
-			checked_pmk = true;
-			dev_info(&wifi->control->pdev->dev,
-				 "Wi-Fi firmware key check: rc=%d available=%d matches=%d\n",
-				 key_ret, wifi->pmk_seen, wifi->pmk_matches);
-		}
 		if (readl(wifi->a.bar + 8) != 2)
 			ret = -EIO;
 		usleep_range(1000, 2000);
@@ -3307,7 +3285,6 @@ static void connect_worker(struct work_struct *work)
 		dev_dbg(&wifi->control->pdev->dev, "roam scan off: rc=%d status=%u\n",
 			roam_ret, wifi->reply_status);
 	}
-	memzero_explicit(wifi->expected_pmk, sizeof(wifi->expected_pmk));
 	/* The command and connection completion have consumed the credential buffer. */
 	if (slot < ring_size[1])
 		memzero_explicit(wifi->a.window + TX_BUFFER + slot * BUFFER_SIZE, BUFFER_SIZE);
