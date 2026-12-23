@@ -11013,6 +11013,18 @@ static int apple_sleep_profile_check(struct apple_sleep *s)
 
 static int t6001_sleep_inventory(struct apple_sleep *s);
 
+/*
+ * M5 Pro and M5 Max start with s2idle for now: some of them reset in the middle of a long deep
+ * sleep, which loses whatever was open. mem_sleep_default=deep, or "deep" written to
+ * /sys/power/mem_sleep, still selects it.
+ */
+static bool apple_sleep_prefers_s2idle(const struct apple_sleep *s, suspend_state_t current_state,
+				       suspend_state_t chosen)
+{
+	return apple_sleep_t6050_full(s) && current_state == PM_SUSPEND_MEM &&
+	       chosen != PM_SUSPEND_MEM;
+}
+
 static int apple_sleep_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -11159,6 +11171,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	/* Not on an untested node: there it is asked for by name. */
 	if (s->untested && mem_sleep_current == PM_SUSPEND_MEM)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	if (apple_sleep_prefers_s2idle(s, mem_sleep_current, mem_sleep_default)) {
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+		dev_info(dev, "s2idle is the default on this SoC for now, deep sleep can be selected\n");
+	}
 	if (s->soc->derived) {
 		sleep_pmu_dump_notes(s);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
