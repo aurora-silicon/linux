@@ -9,6 +9,8 @@
 #include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <keys/user-type.h>
 
 #define DM_MSG_PREFIX	"inlinecrypt"
@@ -38,6 +40,7 @@ static const struct dm_inlinecrypt_cipher {
  * @key_type: type of the key -- either raw or hardware-wrapped
  * @key: the encryption key to use
  * @max_dun: the maximum DUN that may be used (computed from other params)
+ * @holds_wrapped: counted in inlinecrypt_wrapped_keys
  */
 struct inlinecrypt_ctx {
 	struct dm_dev *dev;
@@ -51,6 +54,67 @@ struct inlinecrypt_ctx {
 	enum blk_crypto_key_type key_type;
 	struct blk_crypto_key key;
 	u64 max_dun;
+	bool holds_wrapped;
+};
+
+/*
+ * The hardware takes a wrapped key only until it is reset. Hibernation resets
+ * it, and the restored kernel would go on with keys that are dead, and with
+ * writes in its page cache that can no longer reach the disk. Nothing here can
+ * have a key wrapped again. So there is no hibernation while a table holds
+ * one, and no such table from the start of hibernation to its end.
+ */
+struct inlinecrypt_wrapped_keys {
+	struct notifier_block nb;
+	/* protects what follows */
+	spinlock_t lock;
+	unsigned int count;
+	bool hibernating;
+};
+
+static bool inlinecrypt_hold_wrapped(struct inlinecrypt_wrapped_keys *keys)
+{
+	guard(spinlock)(&keys->lock);
+	if (keys->hibernating)
+		return false;
+	keys->count++;
+	return true;
+}
+
+static void inlinecrypt_release_wrapped(struct inlinecrypt_wrapped_keys *keys)
+{
+	guard(spinlock)(&keys->lock);
+	keys->count--;
+}
+
+static int inlinecrypt_pm_notify(struct notifier_block *nb, unsigned long event,
+				 void *unused)
+{
+	struct inlinecrypt_wrapped_keys *keys =
+		container_of(nb, struct inlinecrypt_wrapped_keys, nb);
+	unsigned int count;
+
+	switch (event) {
+	case PM_HIBERNATION_PREPARE:
+		scoped_guard(spinlock, &keys->lock) {
+			count = keys->count;
+			keys->hibernating = !count;
+		}
+		if (!count)
+			break;
+		DMWARN("not hibernating: %u table(s) hold a hardware-wrapped key", count);
+		return notifier_from_errno(-EBUSY);
+	case PM_POST_HIBERNATION:
+		scoped_guard(spinlock, &keys->lock)
+			keys->hibernating = false;
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct inlinecrypt_wrapped_keys inlinecrypt_wrapped_keys = {
+	.nb.notifier_call = inlinecrypt_pm_notify,
+	.lock = __SPIN_LOCK_UNLOCKED(inlinecrypt_wrapped_keys.lock),
 };
 
 static const struct dm_inlinecrypt_cipher *
@@ -74,6 +138,8 @@ static void inlinecrypt_dtr(struct dm_target *ti)
 			blk_crypto_evict_key(ctx->dev->bdev, &ctx->key);
 		dm_put_device(ti, ctx->dev);
 	}
+	if (ctx->holds_wrapped)
+		inlinecrypt_release_wrapped(&inlinecrypt_wrapped_keys);
 	kfree_sensitive(ctx->key_ref);
 	kfree_sensitive(ctx->cipher_string);
 	kfree_sensitive(ctx);
@@ -491,6 +557,16 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	if (ctx->key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED) {
+		ctx->holds_wrapped =
+			inlinecrypt_hold_wrapped(&inlinecrypt_wrapped_keys);
+		if (!ctx->holds_wrapped) {
+			ti->error = "No hardware-wrapped keys during hibernation";
+			err = -EBUSY;
+			goto bad;
+		}
+	}
+
 	err = blk_crypto_init_key(&ctx->key, key_bytes, ctx->key_size,
 				  ctx->key_type, cipher->mode_num,
 				  dun_bytes, ctx->sector_size,
@@ -703,7 +779,26 @@ static struct target_type inlinecrypt_target = {
 	.io_hints		= inlinecrypt_io_hints,
 };
 
-module_dm(inlinecrypt);
+static int __init dm_inlinecrypt_init(void)
+{
+	int err;
+
+	err = register_pm_notifier(&inlinecrypt_wrapped_keys.nb);
+	if (err)
+		return err;
+	err = dm_register_target(&inlinecrypt_target);
+	if (err)
+		unregister_pm_notifier(&inlinecrypt_wrapped_keys.nb);
+	return err;
+}
+module_init(dm_inlinecrypt_init);
+
+static void __exit dm_inlinecrypt_exit(void)
+{
+	dm_unregister_target(&inlinecrypt_target);
+	unregister_pm_notifier(&inlinecrypt_wrapped_keys.nb);
+}
+module_exit(dm_inlinecrypt_exit);
 
 #ifdef CONFIG_DM_INLINECRYPT_KUNIT_TEST
 #include "dm-inlinecrypt-kunit.c"

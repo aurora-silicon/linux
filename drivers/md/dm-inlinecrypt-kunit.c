@@ -306,6 +306,36 @@ static void inlinecrypt_short_table_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(hex, 0, sizeof(hex)), NULL);
 }
 
+static void inlinecrypt_hibernation_test(struct kunit *test)
+{
+	struct inlinecrypt_wrapped_keys keys = {};
+
+	spin_lock_init(&keys.lock);
+
+	/* A table with a wrapped key rules hibernation out, and still can be joined. */
+	KUNIT_EXPECT_TRUE(test, inlinecrypt_hold_wrapped(&keys));
+	KUNIT_EXPECT_EQ(test, inlinecrypt_pm_notify(&keys.nb, PM_HIBERNATION_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+	KUNIT_EXPECT_TRUE(test, inlinecrypt_hold_wrapped(&keys));
+	inlinecrypt_release_wrapped(&keys);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_pm_notify(&keys.nb, PM_HIBERNATION_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+
+	/* Without one it goes on, and none comes until it is over. */
+	inlinecrypt_release_wrapped(&keys);
+	KUNIT_EXPECT_EQ(test, inlinecrypt_pm_notify(&keys.nb, PM_HIBERNATION_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, inlinecrypt_hold_wrapped(&keys));
+	KUNIT_EXPECT_EQ(test, inlinecrypt_pm_notify(&keys.nb, PM_POST_HIBERNATION, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_TRUE(test, inlinecrypt_hold_wrapped(&keys));
+
+	/* Suspend keeps the hardware's keys as far as this target is concerned. */
+	KUNIT_EXPECT_EQ(test, inlinecrypt_pm_notify(&keys.nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, keys.count, 1);
+}
+
 static struct kunit_case inlinecrypt_test_cases[] = {
 	KUNIT_CASE(inlinecrypt_failed_load_test),
 	KUNIT_CASE(inlinecrypt_short_table_test),
@@ -320,6 +350,7 @@ static struct kunit_case inlinecrypt_test_cases[] = {
 	KUNIT_CASE(inlinecrypt_logon_lifetime_test),
 #endif
 	KUNIT_CASE(inlinecrypt_logon_status_test),
+	KUNIT_CASE(inlinecrypt_hibernation_test),
 	{}
 };
 
