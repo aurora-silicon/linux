@@ -3046,6 +3046,10 @@ static void rtl_setup_rx_params(struct rtl8169_private *tp)
 	tp->num_rx_rings = 1;
 	switch (tp->mac_version) {
 	case RTL_GIGA_MAC_VER_80:
+		/* At 10 Gb/s, 512 descriptors cover about 630 us of
+		 * full-size standard Ethernet frames on a single queue.
+		 */
+		tp->rx_entries = 2 * R8169_DEFAULT_DESC;
 		tp->hw_supp_num_rx_queues = R8169_MAX_RX_QUEUES;
 		tp->rss_data->hw_supp_indir_tbl_entries = RTL_MAX_INDIRECTION_TABLE_ENTRIES;
 		break;
