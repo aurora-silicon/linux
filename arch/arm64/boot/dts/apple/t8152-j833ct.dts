@@ -215,3 +215,12 @@
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j833ct-usb4-port2.dtsi"
 #include "t8152-j873-nvme.dtsi"
+#include "t8152-j873-qspi.dtsi"
+
+/*
+ * The partition is the J873g's. The boot loader does not check it against
+ * the ADT of this Mac, so nothing may write there until that is done.
+ */
+&nvram {
+	read-only;
+};
