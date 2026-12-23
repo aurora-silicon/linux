@@ -70,8 +70,12 @@ struct dcp_hdmi {
 	struct apple_dcp *dcp;
 	struct delayed_work work;
 	struct hrtimer pulse_timer;
-	/* Protects falling_ns, late_rising, claimed_ns, and enabled. */
-	spinlock_t lock;
+	/*
+	 * Protects falling_ns, late_rising, claimed_ns, thread_woken, enabled
+	 * and blink. Raw: the HPD GPIO's primary handler takes it, and
+	 * IRQF_ONESHOT keeps that in hard IRQ context on PREEMPT_RT too.
+	 */
+	raw_spinlock_t lock;
 	/* Time of the last falling HPD edge while link is up, or 0. */
 	u64 falling_ns;
 	/* Time when 2 ms timer counted a high pulse, bounding double-count skip. */
@@ -217,7 +221,7 @@ static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)
 	now = ktime_get_ns();
 	level = gpiod_get_value(dcp->hdmi_hpd);
 
-	spin_lock_irqsave(&hdmi->lock, flags);
+	raw_spin_lock_irqsave(&hdmi->lock, flags);
 	if (hdmi->enabled && hdmi->falling_ns) {
 		hdmi->falling_ns = 0;
 		if (level <= 0) {
@@ -231,7 +235,7 @@ static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)
 			short_pulse = true;
 		}
 	}
-	spin_unlock_irqrestore(&hdmi->lock, flags);
+	raw_spin_unlock_irqrestore(&hdmi->lock, flags);
 
 	if (real_unplug) {
 		dcp_dp2hdmi_record_edge(dcp);
@@ -263,14 +267,14 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 		return false;
 
 	if (!dcp_hdmi_link_up(dcp, false)) {
-		spin_lock_irqsave(&hdmi->lock, flags);
+		raw_spin_lock_irqsave(&hdmi->lock, flags);
 		if (hdmi->falling_ns || hdmi->late_rising || hdmi->claimed_ns) {
 			hdmi->falling_ns = 0;
 			hdmi->late_rising = false;
 			hdmi->claimed_ns = 0;
 			cancel_timer = true;
 		}
-		spin_unlock_irqrestore(&hdmi->lock, flags);
+		raw_spin_unlock_irqrestore(&hdmi->lock, flags);
 		if (cancel_timer)
 			hrtimer_try_to_cancel(&hdmi->pulse_timer);
 		return false;
@@ -279,9 +283,9 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 	now = ktime_get_ns();
 	level = gpiod_get_value(dcp->hdmi_hpd);
 
-	spin_lock_irqsave(&hdmi->lock, flags);
+	raw_spin_lock_irqsave(&hdmi->lock, flags);
 	if (!hdmi->enabled) {
-		spin_unlock_irqrestore(&hdmi->lock, flags);
+		raw_spin_unlock_irqrestore(&hdmi->lock, flags);
 		return false;
 	}
 	action = dcp_hdmi_classify_edge(&hdmi->falling_ns, &hdmi->late_rising,
@@ -290,7 +294,7 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 		hrtimer_start(&hdmi->pulse_timer,
 			      ns_to_ktime(DCP_HDMI_IRQ_HPD_MAX_NS),
 			      HRTIMER_MODE_REL);
-	spin_unlock_irqrestore(&hdmi->lock, flags);
+	raw_spin_unlock_irqrestore(&hdmi->lock, flags);
 
 	switch (action) {
 	case DCP_HDMI_PULSE_ARM_TIMER:
@@ -315,7 +319,7 @@ void dcp_hdmi_powered_on(struct apple_dcp *dcp)
 
 	if (!hdmi)
 		return;
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		dcp_hdmi_blink_poweron(&hdmi->blink, jiffies);
 }
 
@@ -326,7 +330,7 @@ void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced)
 
 	if (!hdmi || (high && !debounced))
 		return;
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		dcp_hdmi_blink_hpd(&hdmi->blink, high, jiffies);
 }
 
@@ -378,7 +382,7 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 	guard(mutex)(&hdmi->unplug_lock);
 	dcp_hdmi_attachment(dcp, &cur);
 	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		action = dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
 
 	switch (action) {
@@ -415,7 +419,7 @@ bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
 	dcp_hdmi_attachment(dcp, &cur);
 	if (cur.sink && !READ_ONCE(cur.sink->connected))
 		cur.sink = NULL;
-	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
 		again = hdmi->blink.held;
 		held = dcp_hdmi_blink_unplug(&hdmi->blink, jiffies, &cur);
 		again &= held;
@@ -444,7 +448,7 @@ bool dcp_hdmi_replugged(struct apple_dcp *dcp)
 
 	guard(mutex)(&hdmi->unplug_lock);
 	dcp_hdmi_attachment(dcp, &cur);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		held = dcp_hdmi_blink_replug(&hdmi->blink, &cur);
 	if (held) {
 		cancel_delayed_work(&hdmi->unplug_work);
@@ -470,7 +474,7 @@ void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 		return;
 
 	guard(mutex)(&hdmi->unplug_lock);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		held = dcp_hdmi_blink_drop(&hdmi->blink);
 	cancel_delayed_work(&hdmi->unplug_work);
 	if (held)
@@ -513,7 +517,7 @@ void dcp_hdmi_enable(struct apple_dcp *dcp)
 
 	enable_delayed_work(&hdmi->work);
 	enable_delayed_work(&hdmi->unplug_work);
-	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
 		hdmi->late_rising = false;
@@ -531,14 +535,14 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 	if (!hdmi)
 		return;
 
-	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
 		hdmi->enabled = false;
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
 		hdmi->late_rising = false;
 	}
 	hrtimer_cancel(&hdmi->pulse_timer);
-	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
 		wait_irq = hdmi->thread_woken;
 		hdmi->thread_woken = false;
 	}
@@ -547,7 +551,7 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 	disable_delayed_work_sync(&hdmi->work);
 	/* An unplug still held stays unreported: the connector keeps its state. */
 	disable_delayed_work_sync(&hdmi->unplug_work);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock)
 		dcp_hdmi_blink_reset(&hdmi->blink);
 }
 
@@ -557,7 +561,7 @@ static void dcp_hdmi_release(void *data)
 
 	/* The HPD IRQ was requested later, so it is already freed. */
 	hdmi->dcp->hdmi = NULL;
-	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+	scoped_guard(raw_spinlock_irqsave, &hdmi->lock) {
 		hdmi->enabled = false;
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
@@ -586,7 +590,7 @@ int dcp_hdmi_init(struct apple_dcp *dcp)
 		return -ENOMEM;
 
 	hdmi->dcp = dcp;
-	spin_lock_init(&hdmi->lock);
+	raw_spin_lock_init(&hdmi->lock);
 	atomic_set(&hdmi->pulses, 0);
 	hdmi->timed_edges = !gpiod_cansleep(dcp->hdmi_hpd);
 	hrtimer_setup(&hdmi->pulse_timer, dcp_hdmi_pulse_timer, CLOCK_MONOTONIC,
