@@ -871,6 +871,7 @@ enum rtl_sfp_mode {
 };
 
 struct rtl8169_rss_data {
+	spinlock_t lock; /* serialize updates with reset and resume */
 	u8 rss_key[RTL_RSS_KEY_SIZE];
 	u8 rss_indir_tbl[RTL_MAX_INDIRECTION_TABLE_ENTRIES];
 	unsigned int hw_supp_indir_tbl_entries;
@@ -3074,12 +3075,10 @@ static void rtl_hw_reset(struct rtl8169_private *tp)
 	rtl_loop_wait_low(tp, &rtl_chipcmd_cond, 100, 100);
 }
 
-static void rtl8169_init_rss(struct rtl8169_private *tp)
+static void rtl8127_default_indir(struct rtl8169_private *tp)
 {
 	for (int i = 0; i < tp->rss_data->hw_supp_indir_tbl_entries; i++)
 		tp->rss_data->rss_indir_tbl[i] = ethtool_rxfh_indir_default(i, tp->num_rx_rings);
-
-	netdev_rss_key_fill(tp->rss_data->rss_key, RTL_RSS_KEY_SIZE);
 }
 
 static void rtl_setup_rx_params(struct rtl8169_private *tp)
@@ -3272,9 +3271,79 @@ static void rtl8169_set_rss_hash_opt(struct rtl8169_private *tp)
 
 static void rtl_set_rss_config(struct rtl8169_private *tp)
 {
-	rtl8169_set_rss_hash_opt(tp);
+	guard(spinlock_bh)(&tp->rss_data->lock);
 	rtl8169_store_reta(tp);
 	rtl8169_store_rss_key(tp);
+	rtl8169_set_rss_hash_opt(tp);
+}
+
+static u32 rtl8127_get_rx_ring_count(struct net_device *dev)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+
+	return tp->num_rx_rings;
+}
+
+static u32 rtl8127_rss_key_size(struct net_device *dev)
+{
+	return RTL_RSS_KEY_SIZE;
+}
+
+static u32 rtl8127_indir_size(struct net_device *dev)
+{
+	return RTL_MAX_INDIRECTION_TABLE_ENTRIES;
+}
+
+static int rtl8127_get_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+	struct rtl8169_rss_data *rss = tp->rss_data;
+
+	if (rxfh->rss_context)
+		return -EOPNOTSUPP;
+
+	guard(spinlock_bh)(&rss->lock);
+	rxfh->hfunc = ETH_RSS_HASH_TOP;
+	rxfh->input_xfrm = 0;
+	if (rxfh->key)
+		memcpy(rxfh->key, rss->rss_key, sizeof(rss->rss_key));
+	if (rxfh->indir)
+		for (int i = 0; i < rss->hw_supp_indir_tbl_entries; i++)
+			rxfh->indir[i] = rss->rss_indir_tbl[i];
+
+	return 0;
+}
+
+static int rtl8127_set_rxfh(struct net_device *dev, struct ethtool_rxfh_param *rxfh,
+			    struct netlink_ext_ack *extack)
+{
+	struct rtl8169_private *tp = netdev_priv(dev);
+	struct rtl8169_rss_data *rss = tp->rss_data;
+
+	if (rxfh->rss_context ||
+	    (rxfh->hfunc != ETH_RSS_HASH_NO_CHANGE && rxfh->hfunc != ETH_RSS_HASH_TOP) ||
+	    (rxfh->input_xfrm && rxfh->input_xfrm != RXH_XFRM_NO_CHANGE))
+		return -EOPNOTSUPP;
+
+	if (rxfh->indir)
+		for (int i = 0; i < rss->hw_supp_indir_tbl_entries; i++)
+			if (rxfh->indir[i] >= tp->num_rx_rings)
+				return -EINVAL;
+
+	guard(spinlock_bh)(&rss->lock);
+	if (rxfh->indir)
+		for (int i = 0; i < rss->hw_supp_indir_tbl_entries; i++)
+			rss->rss_indir_tbl[i] = rxfh->indir[i];
+	if (rxfh->key)
+		memcpy(rss->rss_key, rxfh->key, sizeof(rss->rss_key));
+
+	if (netif_running(dev) && netif_device_present(dev) && tp->num_rx_rings > 1) {
+		if (rxfh->indir)
+			rtl8169_store_reta(tp);
+		if (rxfh->key)
+			rtl8169_store_rss_key(tp);
+	}
+	return 0;
 }
 
 static void rtl_set_rx_tx_desc_registers(struct rtl8169_private *tp)
@@ -7194,6 +7263,11 @@ static const struct ethtool_ops rtl8127_ethtool_ops = {
 };
 
 static const struct ethtool_ops rtl8127_msix_ethtool_ops = {
+	.get_rx_ring_count	= rtl8127_get_rx_ring_count,
+	.get_rxfh_key_size	= rtl8127_rss_key_size,
+	.get_rxfh_indir_size	= rtl8127_indir_size,
+	.get_rxfh		= rtl8127_get_rxfh,
+	.set_rxfh		= rtl8127_set_rxfh,
 	RTL8169_ETHTOOL_COMMON,
 	.set_ringparam		= rtl8127_set_ringparam,
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
@@ -7318,8 +7392,11 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	rtl8169_set_rx_ring_num(tp);
 
-	if (rtl_hw_support_rss(tp))
-		rtl8169_init_rss(tp);
+	if (rtl_hw_support_rss(tp)) {
+		spin_lock_init(&tp->rss_data->lock);
+		rtl8127_default_indir(tp);
+		get_random_bytes(tp->rss_data->rss_key, RTL_RSS_KEY_SIZE);
+	}
 
 	INIT_WORK(&tp->wk.work, rtl_task);
 	disable_work(&tp->wk.work);
