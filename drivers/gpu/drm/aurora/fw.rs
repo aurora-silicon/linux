@@ -2238,6 +2238,22 @@ pub(crate) fn mesh_behind(fence: Option<Fence>, from_kick: bool) -> Option<MeshA
     }
 }
 
+/// Asks `refused_by`, which names the job in the way, until the command is admitted or the caller
+/// has a fence to wait for. `before_wait` runs right before each sleep on a job that is not
+/// committed yet: its submitter may need what the caller holds, such as the kick gate of a
+/// deferred doorbell.
+pub(crate) fn admit_or_wait(
+    wait_ms: u32, from_kick: bool, mut before_wait: impl FnMut(),
+    mut refused_by: impl FnMut() -> Result<Option<Job>>,
+) -> Result<MeshAdmission> {
+    loop {
+        let Some(other) = refused_by()? else { return Ok(MeshAdmission::Admitted); };
+        if let Some(behind) = mesh_behind(other.fence(), from_kick) { return Ok(behind); }
+        before_wait();
+        other.wait_committed(wait_ms)?;
+    }
+}
+
 const CLASSIC_WAKE_BATCH: usize = 16;
 
 enum ClassicBegin {
@@ -11629,7 +11645,7 @@ impl Firmware {
     #[inline(never)]
     pub(crate) fn admit_mesh(
         &self, vm_id: u32, exclusive: bool, ticket: &mut Option<Ticket>, wait_ms: u32,
-        from_kick: bool,
+        from_kick: bool, before_wait: impl FnMut(),
     ) -> Result<MeshAdmission> {
         if ticket.is_none() {
             if !exclusive && !self.mesh_busy.load(Ordering::Acquire) {
@@ -11638,23 +11654,16 @@ impl Firmware {
             *ticket = Some(Ticket::new(Job::new()?));
         }
         let job = ticket.as_ref().and_then(Ticket::job).ok_or(EINVAL)?.clone();
-        loop {
+        admit_or_wait(wait_ms, from_kick, before_wait, || {
             if !self.is_healthy() { return Err(EIO); }
-            let blocker = {
-                let mut st = self.mesh_admission.lock();
-                let client = u64::from(vm_id);
-                let blocker = if exclusive {
-                    st.exclusive(client, &job, Job::ended)
-                } else { st.compute(client, &job, Job::ended) };
-                self.mesh_busy.store(st.busy(), Ordering::Release);
-                blocker
-            };
-            let Some(other) = blocker else { return Ok(MeshAdmission::Admitted); };
-            match mesh_behind(other.fence(), from_kick) {
-                Some(behind) => return Ok(behind),
-                None => other.wait_committed(wait_ms)?,
-            }
-        }
+            let mut st = self.mesh_admission.lock();
+            let client = u64::from(vm_id);
+            let blocker = if exclusive {
+                st.exclusive(client, &job, Job::ended)
+            } else { st.compute(client, &job, Job::ended) };
+            self.mesh_busy.store(st.busy(), Ordering::Release);
+            Ok(blocker)
+        })
     }
 
     fn arm_classic_waiter_grace(&self, delay_ns: Option<u64>) {

@@ -1146,8 +1146,21 @@ pub(crate) const fn sksm_render_cfg_identity_update(is_first: bool, needs_reconf
 }
 
 pub(crate) fn may_defer_doorbell(
-    m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
-) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
+    batch: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
+) -> bool {
+    batch && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run }
+}
+
+/// Whether `next` rings the same SKSM doorbell as this kick where render (`dm = 0`) and
+/// compute (`dm = 2`) are separate messages (G17P, J813 compute): only same-engine runs merge.
+pub(crate) fn next_shares_split_doorbell(compute: bool, next: Option<&DecodedCmd>) -> bool {
+    let kind = if compute {
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+    } else {
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+    };
+    next.is_some_and(|cmd| cmd.pkt_type == kind as u16)
+}
 
 pub(crate) fn check_classic_target(
     geo: &ClassicGeometry, warn: impl FnOnce(&shim::RenderTargetBytes),
@@ -9561,6 +9574,7 @@ impl Queue {
         } else {
             if !is_m5 {
                 if is_v26b123 && sc.registered != Some(prio) {
+                    db.flush();
                     self.register_mailbox(
                         comp_qid, sc.kick_gva, 2, prio, "compute KSM mailbox register refused",
                     );
@@ -9581,12 +9595,12 @@ impl Queue {
             sk_room, sc.graph.gpu_va, comp_qid, sc.item_prod as u16,
             !m5_host && sc.started & ring == 0,
         );
-        if !m5_host {
+        let next = cmds.get(ci + 1);
+        let defer = if !m5_host {
             sc.started |= ring;
             if !is_m5 && sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = pub_now; }
-            self.fw.published_or_lost(
-                self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
-            );
+            let busy = !parent_retired && next_shares_split_doorbell(true, next);
+            may_defer_doorbell(true, busy, next, false)
         } else {
             self.fw.published_or_lost(
                 self.fw.sksm_submit_m5_compute(
@@ -9595,11 +9609,9 @@ impl Queue {
                 "M5 compute host port refused",
             );
             self.fw.note_m5_submission_history(1);
-            db.publish(
-                DoorbellKey { compute: true, dm: 2, prio },
-                may_defer_doorbell(is_m5, !parent_retired, cmds.get(ci + 1), drained),
-            );
-        }
+            may_defer_doorbell(is_m5, !parent_retired, next, drained)
+        };
+        db.publish(DoorbellKey { compute: true, dm: 2, prio }, defer);
         g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
         g.published_compute(
             cmd, ComputeMark { seq: cmd.cseq, kick: kick_ts, stamp: stamp_val, ch: comp_ch as u8 },
@@ -10645,6 +10657,7 @@ impl Queue {
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
+                db.flush();
                 if is_v26b123 {
                     self.register_mailbox(
                         sr.fs_qid, sr.fs_kick_gva, 1, prio, "FS KSM mailbox register refused",
@@ -10695,9 +10708,12 @@ impl Queue {
             } else {
                 shim::dsb_st();
             }
-            self.fw.published_or_lost(
-                self.fw.ring_sksm_mailbox_doorbell(sksm_render_doorbell_dm(false, false), prio),
-                "render doorbell refused",
+            let next = cmds.get(ci + 1);
+            db.publish(
+                DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(false, false), prio },
+                may_defer_doorbell(
+                    true, rend_busy && next_shares_split_doorbell(false, next), next, false,
+                ),
             );
         } else if j813 {
             shim::dsb_sy();
@@ -12546,8 +12562,12 @@ impl Queue {
                                     continue 'cmds;
                                 }
                                 if sr.registered != Some(self.policy.prio) {
+                                    db.flush();
                                     render_power = Some(self.fw.hold_render_power()?);
-                                } else { self.fw.retry_render_power_release(); }
+                                } else if waits {
+                                    db.flush();
+                                    self.fw.retry_render_power_release();
+                                }
                             }
                         }
                     }
@@ -12637,6 +12657,7 @@ impl Queue {
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
                         let admitted = self.fw.admit_mesh(
                             self.vm.id, exclusive, &mut ticket, wait_ms, ring_prod.is_some(),
+                            || db.flush(),
                         );
                         if let Some(slot) = g.mesh_ticket.get_mut(lane) {
                             *slot = ticket.map(|t| (cmd.end_cons, t));

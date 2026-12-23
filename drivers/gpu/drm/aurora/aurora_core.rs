@@ -5572,6 +5572,41 @@ mod tests {
             other.wait_committed(0).is_ok());
     }
     #[test]
+    fn test_mesh_admission_flushes_before_wait() {
+        use admission::{Admission, Job, Ticket};
+        use fw::{admit_or_wait as admit, MeshAdmission::{Admitted, Behind}};
+        let (slot, key) = (stamp_slot!(3), doorbell(true, 1));
+        let (fence, stamp) = ok!(slot.push(false));
+        let (theirs, mine) = (ok!(Job::new()), ok!(Job::new()));
+        let (mut ticket, mut st) = (Some(Ticket::new(theirs.clone())), Admission::new());
+        let mb = FakeMailbox::new();
+        let mut db = queue::DoorbellBatch::new(&mb);
+        db.publish(key, true);
+        /* Nothing in the way, and a KICK that never waits: the ring stays deferred. */
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(1, &theirs, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)));
+        let r = admit(0, true, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(None))));
+        eqs!(mb.rh() => (0, 1));
+        /* The other VM commits only once the gate is free: a wait before the flush times out. */
+        let mut waits = 0;
+        let r = admit(0, false, || {
+            waits += 1;
+            db.flush();
+            if mb.holds.get() == 0 { if let Some(t) = ticket.take() { t.commit(&fence); } }
+        }, || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), !db.is_pending());
+        eqs!(waits => 1, mb.rh() => (1, 0), mb.rang(0) => Some((key, 1)));
+        /* A committed command has a fence to wait for: no flush either. */
+        db.publish(key, true);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Behind(Some(_)))), db.is_pending());
+        eqs!(slot.retire_hardirq(stamp, 1) => 1);
+        let r = admit(0, false, || db.flush(), || Ok(st.exclusive(2, &mine, Job::ended)));
+        checks!(matches!(r, Ok(Admitted)), db.is_pending());
+        eqs!(mb.rh() => (1, 1));
+    }
+    #[test]
     fn test_classic_pass_slot_on_worker() {
         use vm::classic_slot_gate as gate;
         checks!(matches!(gate(Some(shim::fence_stub()), true), Some(Some(_))),
@@ -9267,6 +9302,63 @@ mod tests {
             eqs!(mb.rh() => (2, 0), mb.rang(1) => Some((rend, 1)));
         }
         eqs!(mb.rang_len.get() => 2);
+    }
+    #[test]
+    fn test_g17p_split_doorbell_coalesces() {
+        use queue::{may_defer_doorbell as defer, next_shares_split_doorbell as shares};
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        checks!(
+            shares(true, Some(&cc)), !shares(true, Some(&rc)), !shares(true, None),
+            shares(false, Some(&rc)), !shares(false, Some(&cc)), !shares(false, None),
+        );
+        let comp = doorbell(true, 1);
+        let rend = queue::DoorbellKey { compute: false, dm: 0, prio: 1 };
+        let kick = |busy: bool, compute: bool, next: Option<&ring::DecodedCmd>| {
+            defer(true, busy && shares(compute, next), next, false)
+        };
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(false, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 0)));
+            drop(g);
+        }
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            eqs!(mb.rh() => (0, 1));
+            db.publish(rend, kick(true, false, None));
+            checks!(!db.is_pending(), mb.rang_locked(0));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((rend, 1)));
+            drop(g);
+        }
+        eqs!(mb.rang_len.get() => 1, mb.refused_len.get() => 0);
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(comp, kick(true, true, Some(&cc)));
+            db.publish(comp, kick(true, true, Some(&rc)));
+            eqs!(mb.rh() => (1, 0), mb.rang(0) => Some((comp, 1)));
+            db.publish(rend, kick(true, false, Some(&cc)));
+            db.publish(comp, kick(true, true, None));
+        }
+        eqs!(
+            mb.rh() => (3, 0), mb.rang(1) => Some((rend, 0)), mb.rang(2) => Some((comp, 0)),
+        );
+        let mb = FakeMailbox::new();
+        {
+            let mut db = queue::DoorbellBatch::new(&mb);
+            db.publish(rend, kick(true, false, Some(&rc)));
+            db.flush();
+            eqs!(mb.rh() => (1, 0));
+            db.publish(rend, kick(true, false, Some(&rc)));
+            mb.fail.set(true);
+        }
+        eqs!(mb.ref_st() => (1, Some((rend, EIO)), 0), mb.rang_len.get() => 1);
     }
     #[test]
     fn test_doorbell_last_with_recovery() {
