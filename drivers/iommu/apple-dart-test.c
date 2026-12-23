@@ -4580,7 +4580,7 @@ static void apple_dart_test_retained_mtp_translated_ias(struct kunit *test)
 	dart->version = 0x0204;
 	dart->num_streams = 16;
 	dart->supports_bypass = true;
-	/* Match t8142-j704-peripherals.dtsi apple,dma-range = <0 0x02000000 0 0x10000000>. */
+	/* The T8142 laptops' MTP DART: apple,dma-range = <0 0x02000000 0 0x10000000>. */
 	dart->dma_min = 0x02000000;
 	dart->dma_max = 0x11ffffff;
 	dart->retained_mtp_translated = true;
