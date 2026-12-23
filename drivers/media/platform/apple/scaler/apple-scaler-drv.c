@@ -31,6 +31,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -67,6 +68,14 @@
 #define ASC_JOB_TIMEOUT_MS	500
 #define ASC_IDLE_TIMEOUT_US	10000
 #define MSR23_WIN_SPAN		SZ_2G		/* block words hold offset >> 7 in 24 bits */
+#define ASC_PD_ASE		1		/* fw_fronted: index in power-domains */
+/*
+ * How long the ASE core domain stays off before it is turned on again. Turned
+ * on too soon it does not come up: PMGR reads target 0xf, actual state 0 until
+ * the request times out. Measured on T6050 (J714c): 5 of 30 power-ons failed
+ * 0 to 0.05 ms after the engine went off, none of 120 after 0.2 ms or more.
+ */
+#define ASC_ASE_MIN_OFF_US	500
 
 /**
  * struct apple_scaler_variant - per-SoC engine description
@@ -2880,6 +2889,64 @@ static void asc_detach_perf(void *data)
 	dev_pm_domain_detach(perf_dev, false);
 }
 
+struct asc_ase_pd {
+	struct notifier_block nb;
+	ktime_t off_at;		/* boot time the domain last went off, 0: not seen */
+};
+
+/* What is left at @now of the minimum off time of a domain that went off at @off_at. */
+VISIBLE_IF_KUNIT unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now)
+{
+	s64 off_us = ktime_us_delta(now, off_at);
+
+	if (!off_at || off_us >= ASC_ASE_MIN_OFF_US)
+		return 0;
+	return ASC_ASE_MIN_OFF_US - off_us;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_ase_off_left_us);
+
+/*
+ * genpd calls this under the domain's spinlock: nothing that sleeps. It waits
+ * only when the engine is needed again right after it went off, as by the job
+ * queued behind one that failed. A failed power-on ends with GENPD_NOTIFY_OFF
+ * as well, which keeps the next attempt away from its rollback.
+ */
+static int asc_ase_power_event(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct asc_ase_pd *ase = container_of(nb, struct asc_ase_pd, nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		ase->off_at = ktime_get_boottime();
+	else if (action == GENPD_NOTIFY_PRE_ON)
+		udelay(asc_ase_off_left_us(ase->off_at, ktime_get_boottime()));
+	return NOTIFY_OK;
+}
+
+static void asc_unwatch_ase(void *ase_dev)
+{
+	dev_pm_genpd_remove_notifier(ase_dev);
+}
+
+/*
+ * Runtime PM turns the domains on before it calls asc_runtime_resume(), so the
+ * minimum off time has to be kept from within genpd.
+ */
+VISIBLE_IF_KUNIT int asc_watch_ase(struct device *dev, struct device *ase_dev)
+{
+	struct asc_ase_pd *ase;
+	int ret;
+
+	ase = devm_kzalloc(dev, sizeof(*ase), GFP_KERNEL);
+	if (!ase)
+		return -ENOMEM;
+	ase->nb.notifier_call = asc_ase_power_event;
+	ret = dev_pm_genpd_add_notifier(ase_dev, &ase->nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to watch the ASE core domain\n");
+	return devm_add_action_or_reset(dev, asc_unwatch_ase, ase_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_watch_ase);
+
 static int asc_attach_power_domains(struct apple_scaler *asc)
 {
 	struct device *dev = asc->dev;
@@ -2915,6 +2982,9 @@ static int asc_attach_power_domains(struct apple_scaler *asc)
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
 					     "failed to attach functional power domains\n");
+		ret = asc_watch_ase(dev, asc->pd_list->pd_devs[ASC_PD_ASE]);
+		if (ret)
+			return ret;
 		perf_dev = dev_pm_domain_attach_by_id(dev, perf_idx);
 		if (IS_ERR(perf_dev))
 			return dev_err_probe(dev, PTR_ERR(perf_dev),
@@ -2939,6 +3009,8 @@ static int asc_attach_power_domains(struct apple_scaler *asc)
 		if (ret < 0)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
+	if (asc->variant->fw_fronted)
+		return asc_watch_ase(dev, asc->pd_list->pd_devs[ASC_PD_ASE]);
 	return 0;
 }
 
