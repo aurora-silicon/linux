@@ -10421,9 +10421,26 @@ mod tests {
         }
     }
 
+    /// The tiler's layer mode: keep layers without any geometry (bit 13) or not (bit 12).
+    fn classic_layer_mode(layers: u16, keep: bool) -> u32 {
+        match (layers, keep) {
+            (1, _) => 0x8000,
+            (n, true) => 0xe000 | u32::from(n - 1),
+            (n, false) => 0xd000 | u32::from(n - 1),
+        }
+    }
+
+    /// Whether bits 12 and 13 of one word are swapped between two commands and nothing else, or
+    /// nothing at all if `differs` is false.
+    fn only_layer_mode_differs(a: &[u8], b: &[u8], differs: bool) -> bool {
+        let mut xor = a.iter().zip(b.iter()).map(|(a, b)| a ^ b).filter(|x| *x != 0);
+        a.len() == b.len() && xor.next() == differs.then_some(0x30) && xor.next().is_none()
+    }
+
     /// Which segments of a split pass visit tiles without geometry on M3 and M4, for each
     /// combination of the two empty-tile flags. Nothing else in the fragment work changes with
-    /// them, and `SPLIT_EMPTY_TILES` doesn't change the tiler's work.
+    /// them. In the tiler's work, either flag changes the layer mode if there is more than one
+    /// layer, and nothing else.
     #[test]
     fn test_classic_render_segment_empty_tiles() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
@@ -10488,12 +10505,14 @@ mod tests {
                 cmd::encode_classic_ta_v26(
                     &mut ta_w, &mut ta_q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none,
                 );
-                if flags & SPLIT == 0 {
+                if flags == 0 {
                     plain_ta_w.copy_from_slice(&ta_w);
                     plain_ta_q.copy_from_slice(&ta_q);
-                } else {
-                    checks!(ta_w[..] == plain_ta_w[..], ta_q[..] == plain_ta_q[..]);
                 }
+                let keep = layers > 1 && flags != 0;
+                eqs!(geo.layer_mode => classic_layer_mode(layers, keep));
+                checks!(only_layer_mode_differs(&ta_w, &plain_ta_w, keep),
+                        ta_q[..] == plain_ta_q[..]);
             }
         };
         for g15s in [false, true] {
@@ -10573,12 +10592,14 @@ mod tests {
     /// Which parts of a render visit tiles without geometry, as the words the encoders write:
     /// an unsplit render, and the first, middle and last segment of a split one.
     /// `SPLIT_EMPTY_TILES` reaches the first segment always, and only that one.
-    /// `PROCESS_EMPTY_TILES` doesn't always reach it in the M5 and M6 formats.
+    /// `PROCESS_EMPTY_TILES` doesn't always reach it in the M5 and M6 formats. With more than one
+    /// layer, either flag also has the tiler keep layers without any geometry.
     #[test]
     fn test_split_empty_tiles_flag() {
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
         const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
         const TILE_MODE_REG: u32 = 0x10039;
+        const LAYER_MODE_REG: u32 = 0x10169;
         const VISIT: u64 = 1 << 16;
         const Z: u64 = 0x5a_ff00_0000;
         /* Mesa leaves it out if a multisampled render loads a colour. */
@@ -10607,7 +10628,7 @@ mod tests {
 
         let check = |encode: Encode, layers: u16, samples: u16, depth_base: u64, bg_spec: u64,
                      segment_mode: u64, first: [bool; 4], last: [bool; 4]| {
-            let mut plain_ta = None;
+            let mut plain_ta = kbuf!(0x1000);
             for (i, render_flags) in [0, SPLIT, EMPTY, EMPTY | SPLIT].into_iter().enumerate() {
                 let pkt = uapi::drm_aurora_pkt_render {
                     width_px: 256, height_px: 256, layers, samples, sample_size_bytes: 4,
@@ -10637,12 +10658,15 @@ mod tests {
                     let mut modes = regs.iter().filter(|r| r.0 == TILE_MODE_REG).map(|r| r.1);
                     eqs!(modes.next() => Some(want), modes.next() => None);
                 }
-                /* The tiler's commands don't change with the new flag. */
-                match render_flags {
-                    0 => plain_ta = Some(ta),
-                    SPLIT => { checks!(plain_ta.take() == Some(ta)); }
-                    _ => (),
+                /* In the tiler's commands, only the layer mode changes. */
+                if render_flags == 0 {
+                    plain_ta.copy_from_slice(&ta);
                 }
+                let keep = layers > 1 && render_flags != 0;
+                let regs = desc_regs_at(&ta, 0x60, 0x768);
+                eqs!(rt_reg(&regs, LAYER_MODE_REG)
+                    => Some(u64::from(classic_layer_mode(layers, keep))));
+                checks!(only_layer_mode_differs(&ta, &plain_ta, keep));
             }
         };
         for layers in [1, 3] {
