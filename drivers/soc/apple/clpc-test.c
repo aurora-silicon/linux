@@ -1546,9 +1546,13 @@ static void apple_clpc_sustained_power_test(struct kunit *test)
 	clpc->sustained_mw = 13500;
 	clpc->nr_sustained_keys = 2;
 	clpc->smc_np = dummy_smc;
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	clpc->clusters[1].power_khz = 3516000;
 	tops[1] = 3936000;
 	KUNIT_EXPECT_TRUE(test, apple_clpc_sustained_poll_needed(clpc, tops));
+	clpc->profile = PLATFORM_PROFILE_PERFORMANCE;
+	KUNIT_EXPECT_FALSE(test, apple_clpc_sustained_poll_needed(clpc, tops));
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
 	tops[1] = 0;
 	KUNIT_EXPECT_FALSE(test, apple_clpc_sustained_poll_needed(clpc, tops));
 }
@@ -1917,7 +1921,7 @@ static void apple_clpc_profile_reset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
 	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, -1);
 
-	/* Switching between non-low-power profiles leaves state untouched. */
+	/* Switching between balanced and performance resets sustained throttle state. */
 	for_each_possible_cpu(cpu)
 		clpc->win_wall[cpu] = 345678;
 	clpc->clusters[0].max_khz = 3936000;
@@ -1930,10 +1934,10 @@ static void apple_clpc_profile_reset_test(struct kunit *test)
 	for_each_possible_cpu(cpu)
 		KUNIT_EXPECT_EQ(test, clpc->win_wall[cpu], 345678ULL);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000u);
-	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 3516000u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0u);
 	KUNIT_EXPECT_TRUE(test, clpc->clusters[0].all_core_held);
 	KUNIT_EXPECT_EQ(test, clpc->power_mw, 14000);
-	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, 13800);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_power_mw, -1);
 
 	free_cpumask_var(clpc->covered);
 }

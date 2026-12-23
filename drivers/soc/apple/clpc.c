@@ -2748,7 +2748,8 @@ static bool apple_clpc_sustained_poll_needed(const struct apple_clpc *clpc,
 {
 	unsigned int i;
 
-	if (!clpc->sustained_mw || !clpc->nr_sustained_keys || !clpc->smc_np)
+	if (!clpc->sustained_mw || !clpc->nr_sustained_keys || !clpc->smc_np ||
+	    READ_ONCE(clpc->profile) == PLATFORM_PROFILE_PERFORMANCE)
 		return false;
 	for (i = 0; i < clpc->nr_clusters; i++) {
 		if (sustained_top[i])
@@ -3943,6 +3944,7 @@ static int apple_clpc_profile_get(struct device *dev, enum platform_profile_opti
 static int apple_clpc_profile_set(struct device *dev, enum platform_profile_option profile)
 {
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
+	enum platform_profile_option prev_profile;
 	bool high = clpc->high_power && profile == PLATFORM_PROFILE_PERFORMANCE;
 	bool low = clpc->low_power_notice && profile == PLATFORM_PROFILE_LOW_POWER;
 	bool low_profile = profile == PLATFORM_PROFILE_LOW_POWER;
@@ -3950,6 +3952,7 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 	unsigned int i;
 
 	mutex_lock(&clpc->sample_lock);
+	prev_profile = clpc->profile;
 	/*
 	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
 	 * balanced its Automatic. High Power mode is the SMC's alone, so without
@@ -3981,6 +3984,10 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		}
 		clpc->power_mw = -1;
 		clpc->smc_power_mw = -1;
+		clpc->sustained_power_mw = -1;
+	} else if (prev_profile != profile) {
+		for (i = 0; i < clpc->nr_clusters; i++)
+			clpc->clusters[i].power_khz = 0;
 		clpc->sustained_power_mw = -1;
 	}
 	/* Apply profile ceilings right away so userspace sees the change immediately. */
