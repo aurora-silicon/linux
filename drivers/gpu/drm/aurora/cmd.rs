@@ -2269,7 +2269,7 @@ impl PbLayout {
                 page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
             }
         }
-        // Only what the page list holds: the tiler would take page 0 from an entry past its end.
+        // Only what the page list holds: entries past its end are 0 or left from an older list.
         let pages = (available * M5_PB_BLOCK_PAGES) as u32;
         if blocks == 0 {
             for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {

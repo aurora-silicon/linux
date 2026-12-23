@@ -3085,6 +3085,31 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_growth_leaves_out_older_list() {
+        const BASE: usize = cmd::M5_TVB_BLOCKS;
+        let lay = cmd::PbLayout::new(true, 24 << 30);
+        let base: [u64; BASE] = core::array::from_fn(|i| 0x10_03c0_0000 + i as u64 * 0x88000);
+        let mut pb = wire_buf(lay.bytes());
+        pb_graph_enc(&mut pb, lay, 0x10_0202_0000, &base);
+        let (h, list) = pb.split_at_mut(lay.pages_off);
+        /* Before the second growth, firmware took 30 of the 77 blocks. Growth adds only 19, so the
+         * new page list is shorter than the older one and doesn't overwrite its last entries. */
+        for (blocks, gva, added, taken) in
+            [(BASE, 0x10_8200_0000, 61, 0), (77, 0x10_a000_0000u64, 19usize, 30u32)] {
+            for (o, v) in [(0x308, taken), (0x360, 0)] { abi::put_u32(h, o, v); }
+            checks!(lay.m5_idle_inventory([0x300, 0x304, 0x308, 0x360].map(|o| rd32(h, o)), blocks));
+            let new = (0..added).map(|i| gva + i as u64 * 0x88000);
+            let (total, pages) = lay.m5_idle_heap(h, blocks, new, taken as usize,
+                |i, p| abi::put_u32(list, i * 4, p));
+            for o in [0x300, 0x304] { abi::put_u32(h, o, total); }
+            /* The blocks are in address order, so a page that is listed twice breaks the order. */
+            checks!((1..rd32(h, 0x34) as usize).all(|i| rd32(list, i * 4) > rd32(list, i * 4 - 4)));
+            eqs!(pages => (blocks + added) as u32 * 16 - taken * 16);
+        }
+        checks!(rd32(list, 66 * 16 * 4) != 0);
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let lay = cmd::PbLayout::new(is_m5, 24 << 30);
