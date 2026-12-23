@@ -225,6 +225,7 @@ static struct {
 	u32 apcie_axi_ports;	/* The AXI bridge's word with each port's bits */
 	const char *apcie_step;	/* The step of the wake that is waited for */
 	bool apcie_clocked;	/* The wake got past power and clock generator */
+	bool apcie_phy_up;	/* The wake got the PHY its clocks and out of reset */
 	u32 notify_saved[2];
 	bool notify_staged;
 	bool matched;
@@ -1104,7 +1105,14 @@ static void t8122_port_lane_restore(unsigned int i)
 			       lane + t8122_phy_ip_words[w].off);
 }
 
-/* The shutdown of what the ports share: PHY, PHY IP, AXI bridge and CIO3PLL. */
+/* The PHY IP goes down first, while the PHY still has its clocks. */
+static void t8122_apcie_phy_ip_down(void)
+{
+	writel(readl(t8122.apcie_phy_ip + 0x6c) & ~0xcU, t8122.apcie_phy_ip + 0x6c);
+	writel(readl(t8122.apcie_phy_ip + 0x7c) | 0x0f000000U, t8122.apcie_phy_ip + 0x7c);
+}
+
+/* The shutdown of what else the ports share: PHY, AXI bridge and CIO3PLL. */
 static void t8122_apcie_shared_down(struct apple_sleep *s)
 {
 	void __iomem *axi600 = t8122.apcie_axi + 0x600;
@@ -1113,8 +1121,6 @@ static void t8122_apcie_shared_down(struct apple_sleep *s)
 	void __iomem *run = t8122.apcie_phy + APCIE_PHY_RUN;
 	u32 val;
 
-	writel(readl(t8122.apcie_phy_ip + 0x6c) & ~0xcU, t8122.apcie_phy_ip + 0x6c);
-	writel(readl(t8122.apcie_phy_ip + 0x7c) | 0x0f000000U, t8122.apcie_phy_ip + 0x7c);
 	writel(readl(ctrl) | T8122_APCIE_PHY_CTRL_RESET, ctrl);
 	writel(readl(ctrl) & ~APCIE_PHY_CTRL_CLK1REQ, ctrl);
 	readl_poll_timeout_atomic(ctrl, val, !(val & APCIE_PHY_CTRL_CLK1ACK), 1, APCIE_POLL_US);
@@ -1182,6 +1188,7 @@ static void t8122_apcie_down(struct apple_sleep *s)
 		writel(readl(axi600) | BIT(16), axi600);
 	}
 
+	t8122_apcie_phy_ip_down();
 	t8122_apcie_shared_down(s);
 	sleep_ps_raise_finish(s, T8122_PS_APCIE);
 	sleep_ps_raise_finish(s, T8122_PS_ANS);
@@ -1426,6 +1433,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 		return -ENODEV;
 
 	t8122.apcie_clocked = false;
+	t8122.apcie_phy_up = false;
 	t8122.apcie_step = "power";
 	ret = sleep_ps_raise_start(s, T8122_PS_APCIE);
 	ret |= sleep_ps_raise_start(s, T8122_PS_ANS);
@@ -1475,6 +1483,7 @@ static int t8122_raise_apcie(struct apple_sleep *s)
 		return ret;
 	writel(readl(ctrl) & ~T8122_APCIE_PHY_CTRL_RESET, ctrl);
 	writel(readl(run) | APCIE_PHY_RUN_EN, run);
+	t8122.apcie_phy_up = true;
 
 	for (i = 0; i < ARRAY_SIZE(t8122_phy_ip_words); i++)
 		writel(t8122_phy_ip_words[i].val, t8122.apcie_phy_ip + t8122_phy_ip_words[i].off);
@@ -1556,16 +1565,19 @@ static int t8122_port0_wake(struct apple_sleep *s)
 /*
  * Back to where the sleep's own shutdown leaves the shared part, with its PHY's domain off
  * and, from the second time on, the ports' as well. Port 0's registers are left alone, they
- * may have no clock: its setup starts with PERST# asserted. The disk's and the radio's
- * drivers are still asleep here.
+ * may have no clock: its setup starts with PERST# asserted. The lane and the PHY IP as well
+ * if the PHY never came up. The disk's and the radio's drivers are still asleep here.
  */
 static void t8122_apcie_wake_undo(struct apple_sleep *s, bool ports_off)
 {
 	void __iomem *phy = t8122.apcie_port[0].phy;
 
-	if (phy) {
-		writel(readl(phy) & ~T8122_APCIE_PHY_ON, phy);
-		writel(readl(phy) | APCIE_PHY_CTRL_RESET, phy);
+	if (t8122.apcie_phy_up) {
+		if (phy) {
+			writel(readl(phy) & ~T8122_APCIE_PHY_ON, phy);
+			writel(readl(phy) | APCIE_PHY_CTRL_RESET, phy);
+		}
+		t8122_apcie_phy_ip_down();
 	}
 	t8122_apcie_shared_down(s);
 	sleep_ps_lower(s, T8122_PS_APCIE_PHY_SW);
