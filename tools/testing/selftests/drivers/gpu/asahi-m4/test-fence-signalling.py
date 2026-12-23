@@ -1475,6 +1475,7 @@ static struct dma_fence *dma_fence_unwrap_next(struct dma_fence_unwrap *cursor)
 
 void asahi_g17_note_compute_waiter(void) {}
 void asahi_g17_unnote_compute_waiter(void) {}
+void asahi_g17_count_fence_error(const void *vm_status) { (void)vm_status; }
 
 /* Children are test-owned fences holding one reference of their own. */
 static void child_init(struct dma_fence *c, unsigned int n)
@@ -1541,7 +1542,7 @@ static bool race_signaled(struct dma_fence *f)
 		struct dma_fence *failed = race_failed;
 
 		race_failed = NULL;
-		asahi_g17_finish_fence(failed, -5, true);
+		asahi_g17_finish_fence(failed, -5, true, NULL);
 		asahi_g17_signal_fence(race_clean);
 		asahi_g17_signal_fence(f);
 	}
@@ -1566,7 +1567,7 @@ static void test_merged_leaves(void)
 	asahi_g17_signal_fence(&c[1]);
 	expect_leaves(b, { &c[0], 0 }, { &c[2], 0 });
 	/* A failed leaf is reported while the others are pending ... */
-	asahi_g17_finish_fence(&c[2], -5, true);
+	asahi_g17_finish_fence(&c[2], -5, true, NULL);
 	expect_leaves(b, { &c[0], 0 }, { &c[2], -5 });
 	/* ... and by the barrier once that has dropped its children. */
 	asahi_g17_signal_fence(&c[0]);
@@ -1619,7 +1620,7 @@ static void test_merged_leaves(void)
 	in[0] = &c[0];
 	in[1] = &c[1];
 	in[2] = &c[2];
-	asahi_g17_finish_fence(&c[2], -7, true);
+	asahi_g17_finish_fence(&c[2], -7, true, NULL);
 	for (i = 0; i < 2; ++i)
 		asahi_g17_signal_fence(&c[i]);
 	expect_leaves(chain, { scope, -7 }, { &c[3], 0 }, { &c[4], 0 });
@@ -1641,7 +1642,7 @@ static void test_merged_leaves(void)
 	expect_leaves(b, { &c[0], 0 }, { &c[1], 0 }, { &c[2], 0 }, { &c[3], 0 });
 	dma_fence_put(chain);
 	i = irq_queued_total;
-	asahi_g17_finish_fence(&c[0], -5, true);
+	asahi_g17_finish_fence(&c[0], -5, true, NULL);
 	expect_leaves(b, { &c[0], -5 }, { &c[1], 0 }, { &c[2], 0 }, { &c[3], 0 });
 	asahi_g17_signal_fence(&c[2]);
 	asahi_g17_signal_fence(&c[3]);

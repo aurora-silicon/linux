@@ -47,6 +47,18 @@ impl Backend for G16 {
     fn queue_limits(&self) -> Option<QueueLimits> { Some(QueueLimits) }
     __OVERRIDE__
 }
+struct G17;
+impl Backend for G17 {
+    __G17_STATUS__
+    __G17_FENCE_ERRORS__
+}
+#[test]
+fn only_the_counting_backend_advertises_the_fence_mirror() {
+    let count = uapi::DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT;
+    assert_eq!(count, 1u64 << 50);
+    assert_eq!(G16.feature_flags() & count, 0);
+    assert_eq!(G17.feature_flags() & count, count);
+}
 const SOFT: u64 = uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS as u64;
 #[test]
 fn g16_advertises_soft_faults_until_fault_control_opts_out() {
@@ -70,6 +82,7 @@ def soft_faults(kernel, header, out):
     """The production G16 SOFT_FAULTS advertisement: the shared defaults with G16's override."""
     gpu = (kernel / 'drivers/gpu/drm/asahi/gpu.rs').read_text()
     g16 = (kernel / 'drivers/gpu/drm/asahi/g16/mod.rs').read_text()
+    g17 = (kernel / 'drivers/gpu/drm/asahi/g17/mod.rs').read_text()
     # G16 keeps the shared fault_control opt-out: it overrides soft_faults() only.
     assert g16.count('fn soft_faults(&self) -> bool {') == 1
     assert 'fn supports_soft_faults(' not in g16
@@ -81,10 +94,17 @@ def soft_faults(kernel, header, out):
 
     names = ('SOFT_FAULTS', 'VM_STATUS', 'VM_STATUS_MIRROR', 'INDEPENDENT_QUEUES')
     uapi = '\n'.join(feature('DRM_ASAHI_FEATURE_' + n) for n in names)
+    count = 'DRM_ASAHI_FEATURE_VM_FENCE_ERROR_COUNT'
+    shift = re.search(r'#define ' + count + r' \(\(1ULL\) << (\d+)\)', text).group(1)
+    uapi += f'\npub const {count}: u64 = 1 << {shift};'
+    fence_errors = 'fn supports_vm_fence_error_count(&self) -> bool {'
+    assert fence_errors not in g16
     shared = '\n'.join(item(gpu, decl) for decl in ('fn supports_soft_faults(&self) -> bool {',
-                                                     'fn feature_flags(&self) -> u64 {',
+                                                     fence_errors, 'fn feature_flags(&self) -> u64 {',
                                                      'fn soft_faults(&self) -> bool {'))
     source = (SOFT_FAULTS_HARNESS.replace('__UAPI__', uapi).replace('__SHARED__', shared)
+              .replace('__G17_STATUS__', item(g17, 'fn supports_vm_status(&self) -> bool {'))
+              .replace('__G17_FENCE_ERRORS__', item(g17, fence_errors))
               .replace('__OVERRIDE__', item(g16, 'fn soft_faults(&self) -> bool {')))
     (out / 'soft-faults.rs').write_text(source)
     for command in [rustc() + ['--edition=2021', '--test', str(out / 'soft-faults.rs'), '-o',

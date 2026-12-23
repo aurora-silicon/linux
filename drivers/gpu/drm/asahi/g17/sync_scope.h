@@ -8,7 +8,10 @@ void asahi_g17_signal_fence(struct dma_fence *fence);
  * already signalled; @scoped drains ready queue scopes as above. Returns
  * whether this call signalled @fence.
  */
-bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped);
+bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped,
+			    const void *vm_status);
+/* Count only an error that wins the race with an early successful signal. */
+void asahi_g17_count_fence_error(const void *vm_status);
 /* Only for explicitly signalled driver completion fences, with no poll op. */
 int asahi_g17_completion_fence_status(struct dma_fence *fence);
 
