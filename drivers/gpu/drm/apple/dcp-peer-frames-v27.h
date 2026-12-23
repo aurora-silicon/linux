@@ -14,6 +14,23 @@ struct dcp_peer_frames_v27 {
 	bool output_hdr;
 	u32 first, submitted, engine[2], retired, shown[2];
 	bool active, armed, failed, have[2], have_retired, have_shown[2];
+	/* Dedicated pair: one outstanding present, one bit per endpoint. */
+	u8 acked, terminal, displayed;
+	bool publishing, aborted;
+	ktime_t terminal_time;
+};
+
+enum dcp_peer_event_v27 {
+	DCP_PEER_ACCEPT,
+	DCP_PEER_REJECT,
+	DCP_PEER_COMPLETE,
+	DCP_PEER_ABORT,
+};
+
+struct dcp_peer_result_v27 {
+	ktime_t time;
+	u32 id;
+	bool accepted, finished, aborted, shown;
 };
 
 static inline bool dcp_peer_vrr_only_v27(const struct dcp_peer_frames_v27 *frames,

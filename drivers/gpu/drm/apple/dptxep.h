@@ -114,6 +114,7 @@ struct afk_ticket;
 int dptxport_release_display_ticket(struct apple_epic_service *service,
 				    struct afk_ticket *ticket);
 int dptxport_set_hpd(struct apple_epic_service *service, bool hpd);
+int dptxport_send_hpd(struct apple_epic_service *service, bool hpd, unsigned int timeout_ms);
 int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 			     unsigned int timeout_ms);
 int dptxport_sink_irq(struct apple_epic_service *service);

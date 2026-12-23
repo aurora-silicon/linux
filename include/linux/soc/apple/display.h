@@ -156,6 +156,20 @@ static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
 }
 
 /*
+ * Only the dedicated, unrouted dcpext1 handoff was verified on 26B123.
+ * Ordinary external displays continue to use protocol compatibility.
+ */
+static inline bool apple_t6031_dcp_peer_image(const struct device_node *np)
+{
+	const char *uuid;
+
+	return apple_t6031_dcp_v27_2(np) &&
+	       of_property_count_strings(np, "apple,firmware-uuid") == 1 &&
+	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
+	       !strcmp(uuid, APPLE_T6031_DCP_26B123_UUID);
+}
+
+/*
  * A T6031 external display processor on a firmware-27.2 image. It shares the
  * internal processor's image (__TEXT); it qualifies when its own firmware
  * version is 27.2+, its compatibility is 27.2.0, and the internal DCP was

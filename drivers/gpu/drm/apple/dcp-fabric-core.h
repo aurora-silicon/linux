@@ -56,6 +56,8 @@ struct dcp_fabric_pipeline {
 	bool services_ready;
 	bool external;
 	bool t6030_dpin;
+	/* the second engine of another display's pair */
+	bool lent;
 };
 
 struct dcp_fabric_route {

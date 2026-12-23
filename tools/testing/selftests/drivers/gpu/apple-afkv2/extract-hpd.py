@@ -62,10 +62,21 @@ static u32 get_unaligned_le32(const void *p)
 struct epic_service_call {
  u8 pad0[2]; u16 group; u32 command, data_len, magic; u8 pad1[48];
 };
-struct dcp { void *dev; };
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
+struct apple_dcp {
+ void *dev;
+ struct { int v27_peer_role; } hw;
+ int dptxport[1];
+};
+static bool dcp_peer_link_busy_v27(struct apple_dcp *d) { (void)d; return false; }
+static int dcp_peer_hpd_v27(struct apple_dcp *d, bool high, unsigned int ms)
+{
+ (void)d; (void)high; (void)ms;
+ __builtin_trap();
+}
 struct ops { const char *name; };
-struct ep { struct dcp *dcp; int endpoint; bool inline_v2; bool compact; };
-struct apple_epic_service { struct ep *ep; struct ops *ops; u32 channel; };
+struct ep { struct apple_dcp *dcp; int endpoint; bool inline_v2; bool compact; };
+struct apple_epic_service { struct ep *ep; struct ops *ops; u32 channel; void *cookie; };
 struct afk_ticket;
 int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
  u32 command, const void *data, size_t data_len, size_t data_pad, void *output,
@@ -89,15 +100,15 @@ static bool wire_v2;
 static size_t declared, arrived;
 static u32 echo_flip, compact_status;
 /* An HPD low closes the 14.7 external AV client first; the stub counts it. */
-static struct dcp *expected_dcp;
+static struct apple_dcp *expected_dcp;
 static unsigned int v14_closes, cec_closes, closes_at_send, cec_closes_at_send;
 /* Kept even if a mutant drops the call, so the count check is what fails. */
-__attribute__((unused)) static void dcpavserv_v14_close(struct dcp *dcp)
+__attribute__((unused)) static void dcpavserv_v14_close(struct apple_dcp *dcp)
 {
  assert(dcp == expected_dcp);
  v14_closes++;
 }
-__attribute__((unused)) static void dcp_cec_close_port(struct dcp *dcp,
+__attribute__((unused)) static void dcp_cec_close_port(struct apple_dcp *dcp,
  struct apple_epic_service *service)
 {
  assert(dcp == expected_dcp && service != NULL);
@@ -173,7 +184,7 @@ static int set_hpd(struct apple_epic_service *service, int hpd)
 int main(void)
 {
  static const size_t lengths[] = { 0, 4, 8, 12, 16, 20, 32, 36, 65535 };
- struct dcp dcp = { 0 };
+ struct apple_dcp dcp = { 0 };
  struct ops ops = { "AppleDCPDPTXRemotePort" };
  struct ep ep = { .dcp = &dcp };
  struct apple_epic_service service = { .ep = &ep, .ops = &ops, .channel = 1 };
@@ -250,5 +261,6 @@ int main(void)
 unit = (prefix + "\n".join(call_ids) + "\n" + command.group(0) + "\n" + function(afk, "afk_service_call_ticket") + "\n" +
         function(afk, "afk_service_call_timeout_len") + "\n" +
         function(afk, "afk_service_call_timeout") + "\n" +
+        function(dptx, "dptxport_send_hpd") + "\n" +
         function(dptx, "dptxport_set_hpd_timeout") + suffix)
 pathlib.Path(sys.argv[3]).write_text(unit)

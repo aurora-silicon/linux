@@ -22,7 +22,7 @@ pre = r'''
 #include <stdbool.h>
 #include <errno.h>
 #define READ_ONCE(x) (x)
-struct mode { int id; };
+struct mode { int id; unsigned int hdisplay, clock; };
 struct drm_device { int unused; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc_state { bool active; struct mode mode; };
@@ -50,6 +50,8 @@ static bool dcp_is_ext26(struct apple_dcp *d) { return d->native; }
 static bool dcp_has_mode(struct apple_dcp *d, const struct mode *m) { return d->admitted && m->id == 1; }
 static bool dcp_ext_relinks(struct apple_dcp *d) { return t604x; }
 static bool dcp_mode_settable(struct apple_dcp *d, const struct mode *m) { return !unlisted; }
+static bool dropped;
+static bool dcp_peer_mode_dropped_v27(struct apple_dcp *d, unsigned int width, unsigned int clock) { return dropped; }
 static const struct mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) { return &cs->mode; }
 static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return follows; }
 static bool dcp_crtc_lost_route(struct drm_crtc *c, struct apple_connector *p) { return lost; }
@@ -105,6 +107,11 @@ int main(void) {
  follows=false; t604x=false;
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==4);
  unlisted=follows=false; t604x=true;
+ /* a mode withdrawn as its pair failed is not set again: user space picks another */
+ dropped=true; c.base.state->link_status=DRM_LINK_STATUS_GOOD;
+ assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==4 && toggles==2 &&
+        c.base.state->link_status==DRM_LINK_STATUS_BAD);
+ dropped=false;
  d.native=true; d.admitted=false; lost=true;
  assert(!dcp_retrain_active_crtc(&c,&d,false) && releases==1);
 }
@@ -118,4 +125,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS native26 retrain: lock-wait layout restart, fresh READY, completed commit, classic reset/power cycle, unlisted mode on T604x')
+print('PASS native26 retrain: lock-wait layout restart, fresh READY, completed commit, classic reset/power cycle, unlisted mode on T604x, failed pair')

@@ -454,6 +454,17 @@ static void fabric_scenario_test(struct kunit *test)
 		KUNIT_EXPECT_PTR_EQ(test,
 				    dcp_fabric_free_route(&f.port[0], &f.policy),
 				    &f.route[0][1]);
+		/* Lent to another display's pair: only while no other is free. */
+		f.pipeline[1].lent = true;
+		KUNIT_EXPECT_PTR_EQ(test,
+				    dcp_fabric_free_route(&f.port[0], &f.policy),
+				    &f.route[0][0]);
+		f.pipeline[0].owned = true;
+		KUNIT_EXPECT_PTR_EQ(test,
+				    dcp_fabric_free_route(&f.port[0], &f.policy),
+				    &f.route[0][1]);
+		f.pipeline[0].owned = false;
+		f.pipeline[1].lent = false;
 		f.pipeline[0].presence = DCP_FABRIC_SETTLING;
 		KUNIT_EXPECT_EQ(test, fabric_tunnel(&f, 1, 0), 0);
 		break;

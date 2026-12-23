@@ -425,9 +425,10 @@ static bool dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
 	return true;
 }
 
-static void dcp_t6041_desktop_pipe_on_stub(struct apple_dcp *dcp)
+static int dcp_t6041_desktop_pipe_on_stub(struct apple_dcp *dcp)
 {
 	dcp_t6041_desktop_dpms_cur->pipe_on_calls++;
+	return 0;
 }
 
 /*
