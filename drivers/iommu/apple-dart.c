@@ -12494,8 +12494,8 @@ int apple_dart_m5_display_rewrite(struct device *dev)
 			if (!differs)
 				continue;
 			if (readl(dart->regs + DART_TCR(dart, sid)) != dart->save_tcr[sid])
-				apple_dart_writel_addr(dart, dart->hw->tcr_disabled,
-					dart->regs + DART_TCR(dart, sid));
+				writel(dart->hw->tcr_disabled,
+				       dart->regs + DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				writel(dart->save_ttbr[sid][idx],
 				       dart->regs + DART_TTBR(dart, sid, idx));
