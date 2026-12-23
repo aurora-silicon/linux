@@ -10344,7 +10344,8 @@ mod tests {
                 eqs!(
                     // Pass that isn't split, and the copy the segments start from.
                     rt_reg(&v, TILE_MODE_REG) => Some(mode), rd64(w, 0x9d8) => mode,
-                    // First and last segment. The word before them is left at zero, its meaning is unknown.
+                    // First and last segment. The word before them is left at zero, its
+                    // meaning is unknown.
                     rd32(w, 0xba4) => 0, rd32(w, 0xba8) => on, rd32(w, 0xbac) => on
                 );
             }
