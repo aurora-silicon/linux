@@ -386,14 +386,21 @@ int of_irq_parse_raw(const __be32 *addr, struct of_phandle_args *out_irq)
 		intsize = out_irq->args_count;
 		addrsize = (imap - match_array) - intsize;
 
-		if (ipar == newpar) {
-			/*
-			 * We got @ipar's refcount, but the refcount was
-			 * gotten again by of_irq_parse_imap_parent() via its
-			 * alias @newpar.
-			 */
+		/*
+		 * The entry's parent specifier is one of the node it points
+		 * at. If that is an interrupt controller, the walk ends here:
+		 * an interrupt-map in the controller translates the interrupts
+		 * wired to it, not its own specifiers. An entry pointing back
+		 * at @ipar is one such case.
+		 *
+		 * @out_irq->np keeps the refcount of @newpar that was taken by
+		 * of_irq_parse_imap_parent(), so only drop the one of @ipar.
+		 */
+		if (ipar == newpar ||
+		    of_property_read_bool(newpar, "interrupt-controller")) {
+			pr_debug("%pOF interrupt-map entry to controller %pOF\n",
+				 ipar, newpar);
 			of_node_put(ipar);
-			pr_debug("%pOF interrupt-map entry to self\n", ipar);
 			return 0;
 		}
 
