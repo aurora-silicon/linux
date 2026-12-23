@@ -4370,6 +4370,10 @@ static void rtl_hw_start_8126a(struct rtl8169_private *tp)
 	rtl_hw_start_8125_common(tp);
 }
 
+/* MAC OCP descriptor selector on RTL8127A. */
+#define RTL8127_TX_DESC_FORMAT		0xeb58
+#define RTL8127_TX_DESC_MASK		GENMASK(1, 0)
+
 static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 {
 	rtl_set_def_aspm_entry_latency(tp);
@@ -5005,6 +5009,14 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 mss = shinfo->gso_size;
+
+	/* A segment produced by software GSO can still have a partial
+	 * checksum. The RTL8127A v2 and v3 encodings are incompatible.
+	 */
+	if (!mss && tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+	    skb->ip_summed == CHECKSUM_PARTIAL &&
+	    skb_csum_hwoffload_help(skb, 0))
+		return false;
 
 	/* Software GSO runs after ndo_features_check(). A small
 	 * segment can still carry CHECKSUM_PARTIAL on a jumbo MTU.
@@ -5779,6 +5791,14 @@ static void rtl8169_down(struct rtl8169_private *tp)
 	rtl_pci_commit(tp);
 
 	rtl8169_cleanup(tp);
+
+	/* The v3 selector survives MAC reset. Clear it once DMA has
+	 * stopped so a subsequent legacy driver can transmit safely.
+	 */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT,
+				     RTL8127_TX_DESC_MASK, 0);
+
 	rtl_disable_exit_l1(tp);
 	rtl_prepare_power_down(tp);
 
