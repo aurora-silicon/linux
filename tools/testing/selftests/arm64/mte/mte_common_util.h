@@ -25,6 +25,9 @@ enum mte_mode {
 	MTE_ASYNC_ERR,
 };
 
+/* mte_switch_mode() was asked for a mode that this CPU does not have. */
+extern bool mte_mode_unsupported;
+
 struct mte_fault_cxt {
 	/* Address start which triggers mte tag fault */
 	unsigned long trig_addr;
@@ -61,6 +64,7 @@ void *mte_insert_atag(void *ptr);
 void *mte_clear_atag(void *ptr);
 int mte_default_setup(void);
 void mte_restore_setup(void);
+bool mte_async_supported(void);
 int mte_switch_mode(int mte_option, unsigned long incl_mask, bool stonly);
 void mte_initialize_current_context(int mode, uintptr_t ptr, ssize_t range);
 
@@ -82,8 +86,16 @@ void mte_enable_pstate_tco(void);
 unsigned int mte_get_pstate_tco(void);
 
 /* Test framework static inline functions/macros */
+/*
+ * Whatever a check for a mode that this CPU does not have finds, it has not
+ * tested that mode: skip it.
+ */
 static inline void evaluate_test(int err, const char *msg)
 {
+	if (mte_mode_unsupported)
+		err = KSFT_SKIP;
+	mte_mode_unsupported = false;
+
 	switch (err) {
 	case KSFT_PASS:
 		ksft_test_result_pass("%s", msg);
