@@ -996,15 +996,16 @@ static int apple_wdt_restore(struct device *dev)
 
 	/*
 	 * The restore-kernel backstop keeps ticking across the image jump.
-	 * Adopt it so a successful restore is not reset once the timeout elapses.
+	 * Keep it armed through the rest of dpm_resume() and PM_POST_HIBERNATION
+	 * (disarmed by hibernation_backstop_disarm() at hibernate exit) so any
+	 * later restore hang still resets cleanly instead of hanging forever.
 	 */
 	wdt->hib_backstop = false;
 	if (apple_wdt_hw_armed(wdt)) {
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 		if (!watchdog_active(&wdt->wdd)) {
-			apple_wdt_stop(&wdt->wdd);
-			clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-			dev_info(dev, "adopted hibernation-restore backstop and stopped it\n");
+			wdt->hib_backstop = true;
+			dev_info(dev, "adopted hibernation-restore backstop; keeping armed until hibernate exit\n");
 			return 0;
 		}
 		dev_info(dev, "adopted hibernation-restore backstop; refreshing timeout\n");

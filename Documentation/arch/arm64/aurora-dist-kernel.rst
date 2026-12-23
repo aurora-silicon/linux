@@ -48,9 +48,10 @@ Release name
 ============
 
 ``uname -r`` is ``<version>-aurora<N>``, for example ``7.3.0-aurora1``. ``N``
-counts the published builds of that kernel version and starts at 1 again for the
-next version. The name is compiled into the image and into every module, so it
-is the same everywhere and cannot contain a distribution's package revision.
+counts the published builds of that kernel version, on ``main`` and the
+``release/`` branches together, and starts at 1 again for the next version. The
+name is compiled into the image and into every module, so it is the same
+everywhere and cannot contain a distribution's package revision.
 ``source.commit`` in the archive names the commit. ``N`` is 0 in pull request
 builds, which are not published.
 
@@ -62,12 +63,18 @@ Building and pinning
 
 ::
 
-   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha on main>
+   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha>
 
-The workflow builds on arm64, boots the result under QEMU, loads every module
-and publishes ``kernel-dist-<release>.tar.xz`` in the prerelease
-``dist-<release>``, with a build provenance attestation. Its summary shows the
-URL and SHA-256 to pin. A commit is published only once.
+The commit is on ``main`` or on a ``release/`` branch. The workflow builds it on
+arm64, boots the result under QEMU, loads every module and publishes
+``kernel-dist-<release>.tar.xz`` in the prerelease ``dist-<release>``, with a
+build provenance attestation. Its summary shows the URL and SHA-256 to pin. A
+commit is published only once.
+
+A build from a ``release/`` branch has the prerelease ``dist-release-<release>``
+instead, so that the trackers, which take the newest ``dist-<release>``, stay on
+``main``. Pin it by hand. A branch without ``.github/kernel-dist`` is built with
+the script and configuration on ``main``.
 
 Contents of the archive, below ``kernel-dist-<release>/``:
 

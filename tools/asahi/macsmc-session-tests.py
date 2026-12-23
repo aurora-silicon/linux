@@ -64,6 +64,9 @@ static const unsigned int apple_pmp_power_keys[] = { 0, 1, 2 };
 #define of_find_compatible_node(...) (&node)
 #define of_find_device_by_node(np) (&supplier)
 #define of_node_put(np) ((void)0)
+#define WRITE_ONCE(x, val) ((x) = (val))
+#define mutex_lock(m) do { assert(*(m) == 0); *(m) = 1; } while (0)
+#define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
 #define device_lock(dev) ((void)0)
 #define device_unlock(dev) ((void)0)
 #define put_device(dev) ((void)0)
@@ -133,6 +136,7 @@ int main(void)
 	start_error = -ETIMEDOUT;
 	assert(apple_smc_restore(&supplier.dev) == -ETIMEDOUT);
 	assert(chip.bind_gen == 0);
+	assert(chip.mutex == 0);
 	return 0;
 }
 '''

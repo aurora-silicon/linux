@@ -531,12 +531,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool link_changed = false;
 	bool hdmi_recover = false;
 	int prev_hpd;
+	int shared_hpd;
 	int hpd;
 
 	mutex_lock(&ib->lock);
-	t8152_hdmi_port_poll(disp);
+	shared_hpd = t8152_hdmi_port_poll(disp);
 	if (disp->hpd_gpio) {
-		hpd = iboot_hpd_gpio_value(disp->hpd_gpio);
+		/* A second read could see a different level after arbitration. */
+		hpd = disp->on_hdmi ? shared_hpd :
+			iboot_hpd_gpio_value(disp->hpd_gpio);
 	} else if (disp->phy->detect) {
 		hpd = disp->phy->detect(disp, &flipped);
 	} else if (disp->hdmi && ib->hdmi_link_needs_recovery) {
@@ -1302,8 +1305,18 @@ static const struct drm_encoder_funcs iboot_encoder_funcs = {
 
 static void iboot_atomic_commit_tail(struct drm_atomic_commit *state)
 {
-	drm_atomic_helper_commit_tail_rpm(state);
+	struct drm_device *dev = state->dev;
+
+	/* drm_atomic_helper_commit_tail_rpm() with one step more */
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	/* Once the hardware is done, the next commit may free this state. */
 	dcp_hdcp_iboot_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
 /* Modeset before the plane update, which copies at the new geometry. */
@@ -2008,6 +2021,41 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+static bool iboot_test_hdcp_after_hw_done;
+static unsigned int iboot_test_hdcp_commits;
+
+static void iboot_test_hdcp_commit(struct drm_atomic_commit *state)
+{
+	iboot_test_hdcp_commits++;
+	iboot_test_hdcp_after_hw_done = completion_done(&state->fake_commit->hw_done);
+}
+
+/* The next commit may free the state once this one says the hardware is done. */
+static void iboot_test_hdcp_commit_before_hw_done(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp-order");
+	struct drm_crtc_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct drm_atomic_commit *state;
+
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	init_completion(&commit->hw_done);
+	init_completion(&commit->flip_done);
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(tctx->ib), 0);
+	state = drm_atomic_commit_alloc(&tctx->ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->fake_commit = commit;
+
+	iboot_test_hdcp_commits = 0;
+	kunit_activate_static_stub(test, dcp_hdcp_iboot_commit, iboot_test_hdcp_commit);
+	iboot_atomic_commit_tail(state);
+	KUNIT_EXPECT_EQ(test, iboot_test_hdcp_commits, 1);
+	KUNIT_EXPECT_FALSE(test, iboot_test_hdcp_after_hw_done);
+	KUNIT_EXPECT_TRUE(test, completion_done(&commit->hw_done));
+
+	state->fake_commit = NULL;
+	drm_atomic_commit_put(state);
+}
+
 static void iboot_test_hdcp_atomic_check(struct kunit *test)
 {
 	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp");
@@ -2015,66 +2063,88 @@ static void iboot_test_hdcp_atomic_check(struct kunit *test)
 	struct drm_modeset_acquire_ctx acquire_ctx;
 	struct drm_atomic_commit *state;
 	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	unsigned int refs;
 	int ret;
 
 	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
 	ib->hdcp_attached = true;
+	refs = kref_read(&ib->connector.base.refcount);
 
-	drm_modeset_acquire_init(&acquire_ctx, 0);
 	state = drm_atomic_commit_alloc(&ib->drm);
 	KUNIT_ASSERT_NOT_NULL(test, state);
+	drm_modeset_acquire_init(&acquire_ctx, 0);
 	state->acquire_ctx = &acquire_ctx;
 
-	/* 1. Switching off the CRTC drops ENABLED -> DESIRED. */
+	/* 1. Without a CRTC, ENABLED drops to DESIRED. */
 	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
 	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = NULL;
-	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto out;
+
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_DESIRED);
 
-	/* 2. Changing HDCP Content Type while active drops ENABLED -> DESIRED. */
 	drm_atomic_commit_clear(state);
-	/* A state with a CRTC holds a reference, dropped with the state. */
+	/* The live state owns this reference independently of its copies. */
 	drm_connector_get(&ib->connector);
 	ib->connector.state->crtc = &ib->crtc;
-	ib->connector.state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
-	ib->connector.state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE0;
+
+	/* 2. The same type without a modeset keeps protection enabled. */
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = &ib->crtc;
-	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto detach;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, &ib->crtc);
+	KUNIT_EXPECT_NOT_NULL(test, crtc_state);
+	if (!crtc_state)
+		goto detach;
+	KUNIT_EXPECT_FALSE(test, drm_atomic_crtc_needs_modeset(crtc_state));
+	ret = iboot_connector_atomic_check(&ib->connector, state);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
+			DRM_MODE_CONTENT_PROTECTION_ENABLED);
+
+	/* 3. Changing only the type drops ENABLED to DESIRED. */
 	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
-	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_DESIRED);
 
-	/* 3. Explicit UNDESIRED is never overwritten back to DESIRED. */
+	/* 4. Explicit UNDESIRED is never overwritten back to DESIRED. */
 	drm_atomic_commit_clear(state);
 	conn_state = drm_atomic_get_connector_state(state, &ib->connector);
-	KUNIT_ASSERT_FALSE(test, IS_ERR(conn_state));
-	conn_state->crtc = &ib->crtc;
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, conn_state);
+	if (IS_ERR_OR_NULL(conn_state))
+		goto detach;
+
 	conn_state->content_protection = DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
 	conn_state->hdcp_content_type = DRM_MODE_HDCP_CONTENT_TYPE1;
-	KUNIT_ASSERT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(state, &ib->crtc)));
 	ret = iboot_connector_atomic_check(&ib->connector, state);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, conn_state->content_protection,
 			DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
 
+detach:
+	ib->connector.state->crtc = NULL;
+	drm_connector_put(&ib->connector);
+out:
 	drm_atomic_commit_put(state);
 	drm_modeset_drop_locks(&acquire_ctx);
 	drm_modeset_acquire_fini(&acquire_ctx);
+	KUNIT_EXPECT_EQ(test, kref_read(&ib->connector.base.refcount), refs);
 }
 #endif
 
 struct iboot_hdmi_test_state {
+	unsigned int hpd_reads;
+	bool hpd_pulse;
 	int hpd_gpio_val;
 	int wait_hpd_ret;
 	int get_modes_ret;
@@ -2127,6 +2197,10 @@ static int iboot_hdmi_stub_gpio(struct gpio_desc *hpd_gpio)
 {
 	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
 
+	/* A pulse can end between arbitration and a redundant read. */
+	st->hpd_reads++;
+	if (st->hpd_pulse && st->hpd_reads > 1)
+		return 1;
 	return st->hpd_gpio_val;
 }
 
@@ -2326,6 +2400,42 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	kunit_activate_static_stub(test, dcp_iboot_s2r_rtkit_return,
 				   iboot_hdmi_stub_rtkit_return);
 	return tctx;
+}
+
+static void iboot_test_hdmi_shared_sample(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx;
+	struct dcp_iboot *ib;
+
+	ctx = iboot_hdmi_test_setup(test, "iboot-shared-hpd", &st);
+	ib = ctx->ib;
+	ib->disp.dev = ib->dcp->dev;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->nr_tmodes = 1;
+	st->hpd_pulse = true;
+	t8152_hdmi_test_bind_owner(test, &ib->disp, iboot_hdmi_stub_gpio);
+
+	/* A read error must not turn into a successful detect on retry. */
+	st->hpd_gpio_val = -EIO;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_unknown);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+
+	/* A brief low still reaches the disconnect path of the owner. */
+	st->hpd_reads = 0;
+	st->hpd_gpio_val = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 0);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
 }
 
 static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
@@ -2720,7 +2830,9 @@ static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
+	KUNIT_CASE(iboot_test_hdcp_commit_before_hw_done),
 #endif
+	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),

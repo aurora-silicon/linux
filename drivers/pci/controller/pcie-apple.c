@@ -8456,6 +8456,7 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel)
 	if (pcie->hw == &t8122_pciec_hw &&
 	    !of_machine_is_compatible("apple,t6030") &&
 	    !of_machine_is_compatible("apple,t6031") &&
+	    !of_machine_is_compatible("apple,t6034") &&
 	    of_device_is_compatible(dev->of_node, "apple,t8103-pciec"))
 		pcie->hw = &t8103_pciec_hw;
 	pcie->kernel_init = kernel_init;
@@ -9583,6 +9584,19 @@ static void apple_pcie_disconnect_failed_t8122_ports(struct apple_pcie *pcie)
 	}
 }
 
+/*
+ * The sleep was called off and nothing has changed. A port given up on after an earlier
+ * sleep stays off: its interrupt can stay asserted with nothing pending.
+ */
+static void apple_pcie_hib_enable_irqs(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (!READ_ONCE(port->hib_config_blocked))
+			apple_pcie_port_enable_irq(port);
+}
+
 static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -9672,8 +9686,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			} else {
 				/* Refused before commit: registers are intact. */
 				pcie->hib_saved = false;
-				list_for_each_entry(port, &pcie->ports, entry)
-					apple_pcie_port_enable_irq(port);
+				apple_pcie_hib_enable_irqs(pcie);
 			}
 		}
 		return 0;
@@ -10248,6 +10261,7 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	struct pci_dev *parent = saved->parent;
 	struct pci_dev *child = saved->child;
 	struct apple_pcie_l1ss_hw_ctx hw;
+	bool live, pend;
 	unsigned int i;
 	int ret;
 
@@ -10261,6 +10275,10 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 				      &saved->cl_ctl1);
 	if (ret)
 		return ret;
+
+	/* Whether the link has L1SS on now, whatever a pending record puts back later. */
+	live = (saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK;
+	pend = dhw->pend_has_timing || dhw->pend_has_pcipm;
 
 	if (dhw->pend_has_timing) {
 		saved->pl_ctl2 = dhw->pend.pl_ctl2;
@@ -10276,10 +10294,11 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 	 * Link Control is put back only after an L1SS teardown or an ASPM
 	 * rollback; without either there is nothing to save. After its warm
 	 * reset the T6050 radio can answer only on function 0 until its other
-	 * functions are probed again after thaw.
+	 * functions are probed again after thaw. A dark wake suspends again
+	 * before that, with the restore of the first sleep still pending, so
+	 * the bits merged from that record must not count as a teardown.
 	 */
-	if (((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK) ||
-	    dhw->pend_rollback) {
+	if (live || dhw->pend_rollback) {
 		ret = apple_pcie_hib_save_lnkctl(parent, saved);
 		if (ret)
 			return ret;
@@ -10299,9 +10318,10 @@ static int apple_pcie_hib_disable_l1ss_hw(void *data)
 		saved->rollback_pending = true;
 	}
 
-	if (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {
-		saved->active = dhw->core_managed || dhw->pend_rollback;
-		saved->hw_cleared = dhw->pend_rollback;
+	if (!live) {
+		/* Already off: only take over what the pending record puts back. */
+		saved->active = dhw->core_managed || dhw->pend_rollback || pend;
+		saved->hw_cleared = dhw->pend_rollback || pend;
 		return 0;
 	}
 
@@ -11827,8 +11847,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	pcie->hib_saved = false;
 	if (!apple_pcie_s2r_reinit(pcie) ||
 	    (require_fw_resume && !pm_resume_via_firmware())) {
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 		return 0;
 	}
 	if (!apple_pcie_rc_running(pcie)) {
@@ -11851,7 +11870,9 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 		if (!port->hib_link_up) {
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-			apple_pcie_port_enable_irq(port);
+			/* Not on a port given up on, in this resume or an earlier one. */
+			if (!READ_ONCE(port->hib_config_blocked))
+				apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		if (!port->hib_cold) {
@@ -11873,7 +11894,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			WRITE_ONCE(port->hib_config_blocked, true);
 			apple_pcie_hib_disconnect_port(pcie, port);
 			port->hib_cold = false;
-			apple_pcie_port_enable_irq(port);
+			/* Its interrupt can stay asserted with nothing pending: leave it off. */
 			continue;
 		}
 		apple_pcie_port_enable_irq(port);
@@ -11936,12 +11957,10 @@ static int apple_pcie_freeze_noirq(struct device *dev)
 static int apple_pcie_thaw_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
-	struct apple_pcie_port *port;
 
 	if (!pcie->hw->tunneled && pcie->hib_saved) {
 		pcie->hib_saved = false;
-		list_for_each_entry(port, &pcie->ports, entry)
-			apple_pcie_port_enable_irq(port);
+		apple_pcie_hib_enable_irqs(pcie);
 	}
 	return 0;
 }

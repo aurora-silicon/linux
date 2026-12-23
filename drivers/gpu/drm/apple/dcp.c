@@ -860,6 +860,19 @@ MODULE_PARM_DESC(fw27_panel_boot_mode,
 		 "FW27 internal panel: -1 keep the boot mode for a single fixed timing (default), 0 always mode-set, 1 always keep the boot mode");
 
 /*
+ * Firmware 27 (H17G) internal panel SDR colorspace override.
+ * By default untagged internal SDR surfaces keep the BT.709 tag, as macOS
+ * does, so the display coprocessor maps sRGB content into the panel gamut.
+ * Setting this option tags untagged firmware-27 internal SDR surfaces as
+ * P3-D65, as older firmware does, so a compositor rendering directly in
+ * Display P3 is not compressed through sRGB first. Off by default.
+ */
+bool fw27_panel_p3_passthrough;
+module_param(fw27_panel_p3_passthrough, bool, 0644);
+MODULE_PARM_DESC(fw27_panel_p3_passthrough,
+		 "FW27 internal panel: pass untagged SDR through as P3-D65 for native P3 desktops (default: off)");
+
+/*
  * update_notify_clients_dcp (A031 on H17P, A033 on H17G) form in the H17
  * client-open sequence:
  *    0 client numbers in the first slots, 9 states (default)
@@ -3003,6 +3016,16 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 
 		if (ret)
 			return ret;
+		/*
+		 * Without the opaque-X property the overlay would make the
+		 * primary's X byte its alpha. Compositors try an overlay with
+		 * TEST_ONLY and compose when it is refused. Not so a cursor
+		 * plane, which such a pipe does not have for that reason
+		 * (apple_dcp_cursor_plane()).
+		 */
+		if (!iomfb_v27_opaque_x_offers_xrgb(dcp) &&
+		    apple_crtc_overlays_xrgb8888(crtc_state))
+			return -EINVAL;
 	}
 
 	/* DRM core only caps the blob size; the gamma update copies a full table. */
@@ -7256,6 +7279,7 @@ int dcp_start(struct platform_device *pdev)
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
 	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
 	atomic_set(&dcp->boot_scanout_state, 0);
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -7309,6 +7333,8 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
+			/* Before the HDCP endpoints start, which announce its services. */
+			WRITE_ONCE(dcp->adopted_dptx_up, true);
 			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
@@ -7632,6 +7658,8 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	    dptx_service_available(&dcp->dptxport[0]) &&
 	    !dcp_release_adopted_dptx(dcp))
 		dcp_boot_scanout_adopted_released(dcp);
+	/* What the firmware announces from here on is of a display connected here. */
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
@@ -10104,6 +10132,7 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 		dcp->panel_geom.corners = geo.corners;
 	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
+	dcp->notch_default = dcp->notch_policy;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
 		dcp->notch_height = dcp->notch_rows;
 	if (dcp->notch_rows)
@@ -11844,7 +11873,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	/* The display such a processor finds at boot is its first sink. */
 	if (dcp_sink_metadata(dcp))
 		dcp_desktop_metadata_new_sink(dcp);
-	if (of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26) &&
+	    of_device_is_compatible(dev->of_node, "apple,t8122-dcpext") &&
 	    fw_compat == DCP_FIRMWARE_H17P) {
 		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
 		dcp->hw.adopt_live_session = true;
@@ -12087,6 +12117,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
 	}
+	dcp_limit_iomfb_surfaces(dcp);
 
 	/*
 	 * A loader that names surface zero rather than enabling it: one surface,
@@ -19837,6 +19868,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27 = {
 	.s2r_layout = &dcp_s2r_t8140_ext,
 	/* "External display only supports linear formats" */
 	.linear_scanout_only = true,
+	/* "no blend support on external display", "full frame is required" */
+	.single_full_frame = true,
 	.ext_failsafe = true,
 };
 

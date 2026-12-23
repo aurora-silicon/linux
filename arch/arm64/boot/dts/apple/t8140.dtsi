@@ -1003,7 +1003,7 @@
 				reg = <0xe SPMI_USID>;
 
 				pmu_rtc: rtc {
-					compatible = "apple,j700-pmu-rtc";
+					compatible = "apple,t8140-pmu-rtc", "apple,j700-pmu-rtc";
 					interrupt-parent = <&nub_spmi0>;
 					interrupts = <2 IRQ_TYPE_EDGE_RISING>;
 					nvmem-cells = <&rtc_offset>;
@@ -1093,6 +1093,8 @@
 			      <0x3 0x0de00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			apple,no-battery-mfg-date;
+			apple,b0rm-native;
 			status = "disabled";
 
 			smc_gpio: gpio {
@@ -1844,7 +1846,11 @@
 			status = "disabled";
 		};
 
-		/* No devices on this bus on the J700. */
+		/*
+		 * Keep this disabled on the J700: the first register write of the SPI
+		 * driver hangs the machine until the watchdog resets it. The IPSW ADT
+		 * lists a DP855 panel controller here, but the live ADT does not.
+		 */
 		spi3: spi@38510c000 {
 			compatible = "apple,t8140-spi", "apple,t8103-spi";
 			reg = <0x3 0x8510c000 0x0 0x4000>;

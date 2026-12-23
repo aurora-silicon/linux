@@ -1295,6 +1295,19 @@ int main(void)
 		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
 		assert(mmio_regs[0x1c / 4] == BIT(2));
 
+		/* Restore with idle watchdog keeps WD1 armed until hibernation_backstop_disarm() */
+		clear_bit(WDOG_ACTIVE, &wdd->status);
+		hibernation_restore_timeout = 150;
+		assert(apple_wdt_hib_arm() == 0);
+		assert(apple_wdt_restore(&pdev.dev) == 0);
+		assert(wdt->hib_backstop);
+		assert(watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		apple_wdt_hib_disarm();
+		assert(!wdt->hib_backstop);
+		assert(!watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == 0);
+
 		hibernation_restore_timeout = APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
 		teardown_pdev(&pdev);
 	}

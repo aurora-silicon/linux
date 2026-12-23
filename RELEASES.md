@@ -56,9 +56,9 @@ the channel name and uses the source commit time for its package release.
 
 Fedora, Arch, Debian, Ubuntu and NixOS package a kernel that
 `kernel-dist.yml` builds once per commit, with their shared configuration.
-It is published as a `dist-<release>` prerelease, which is an input for
-packages and not a channel. The release is `<version>-aurora<N>`, where `N`
-counts the published builds of a version. See
+It is published as a `dist-<release>` prerelease (`dist-release-<release>` from
+a `release/` branch), which is an input for packages and not a channel. The
+release is `<version>-aurora<N>`, where `N` counts the published builds of a version. See
 [aurora-dist-kernel.rst](Documentation/arch/arm64/aurora-dist-kernel.rst).
 
 ## Cutting a stable release

@@ -1056,6 +1056,9 @@ static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
 static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
+/* The client's own notch choice: apple_notch_client_test.c. */
+static void apple_drm_notch_take(struct drm_device *d, struct drm_file *f) { (void)d; (void)f; }
+static void apple_drm_notch_leave(struct drm_device *d, struct drm_file *f) { (void)d; (void)f; }
 static int probes;
 static int drm_fbdev_dma_driver_fbdev_probe(struct drm_fb_helper *h,
                                             struct drm_fb_helper_surface_size *s)

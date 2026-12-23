@@ -108,7 +108,7 @@ FUNCTIONS = [
     ('tb', 'tb_dp_relink_activation'), ('tb', 'tb_dp_relink_settle'),
     ('tb', 'tb_dp_relink_settle_tunnel'), ('tb', 'tb_dp_host_drop_relink_up'),
     ('tb', 'tb_dp_host_shares_rate'), ('tb', 'tb_tunnel_is_host_dp'), ('tb', 'tb_dp_host_tunnels'),
-    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_out_cap_hbr3'), ('tb', 'tb_dp_host_tunnel_wide_hbr3'), ('tb', 'tb_dp_host_shared_hbr3'), ('tb', 'tb_dp_relink_wanted'),
+    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_out_cap_hbr3'), ('tb', 'tb_dp_host_shares_hbr3'), ('tb', 'tb_dp_host_tunnel_wide_hbr3'), ('tb', 'tb_dp_host_shared_hbr3'), ('tb', 'tb_dp_relink_wanted'),
     ('tb', 'tb_dp_tunnel_inactive'), ('tb', 'tb_dp_relink_kept'), ('tb', 'tb_dp_relink_held_on'),
     ('tb', 'tb_dp_host_clear_relink'), ('tb', 'tb_dp_host_cancel_relink_up'),
     ('tb', 'tb_dp_relink_arm'), ('tb', 'tb_dp_relink_enter'), ('tb', 'tb_dp_relink_exit'),
@@ -129,6 +129,9 @@ MUTATIONS = {
     'wide-hbr3-read-error-skips': ('tb',
                                    '\t\t\t\tif (!ok)\n\t\t\t\t\tshared_hbr3 = false;\n\t\t\t\telse if (!wide)\n\t\t\t\t\tcontinue;',
                                    '\t\t\t\tif (!wide)\n\t\t\t\t\tcontinue;'),
+    # M1 Pro/Max shares HBR3 again: its dock's two displays train at HBR3 and HBR2.
+    't600x-shares-hbr3': ('tb', '\tif (want < 2 || !tb_dp_host_shares_hbr3(tb))\n\t\treturn false;',
+                          '\tif (want < 2)\n\t\treturn false;'),
     'wide-hbr3-downgrades-hbr2': ('tb',
                                   '\tif (shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",',
                                   '\tif (false && shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",'),
@@ -438,6 +441,7 @@ static bool cancel_work(struct work_struct *w)
 #define TB_HOST_DP_INITIAL_BW_GRANT	BIT(5)
 #define TB_HOST_DP_BW_HELD_ACK		BIT(6)
 #define TB_HOST_DP_SHARED_RATE		BIT(7)
+#define TB_HOST_DP_SHARED_HBR3		BIT(8)
 #define TB_DP_HOST_RATE_ALONE	8100
 #define TB_DP_HOST_RATE_SHARED	5400
 #define TB_DP_RELINK_DELAY_MS	2500
@@ -627,12 +631,12 @@ static struct tb_tunnel *tb_find_tunnel(struct tb *tb, int type, struct tb_port 
             return t;
     return NULL;
 }
-/* tb_find_dp_out(): prefer a <= 2-lane HBR3 DP OUT on shared-rate hosts */
+/* tb_find_dp_out(): prefer a <= 2-lane HBR3 DP OUT on hosts that share HBR3 */
+static bool tb_dp_host_shares_hbr3(const struct tb *tb);
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
     struct tb_port *p, *fallback = NULL;
-    bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
-                         (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
+    bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb_dp_host_shares_hbr3(tb);
 
     list_for_each_entry(p, &domain_cm.dp_resources, list) {
         u32 rate, lanes;
@@ -1151,6 +1155,47 @@ static void case_shared_hbr3_wide_read_error(void)
     CHECK(t0->host_rate_limit == 5400 && t1->host_rate_limit == 5400);
     CHECK(logged("re-linking at up to 5400 Mb/s per lane (was 8100)") == 1);
     CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 0);
+}
+
+/*
+ * M1 Pro/Max (no TB_HOST_DP_SHARED_HBR3), a Dell WD19TB: a 4-lane HBR3 sink
+ * comes up alone at HBR3 x4, then the dock's 2-lane HBR3 DP OUT is plugged.
+ * The first tunnel is re-linked at HBR2 and both run HBR2; it is not torn
+ * down for an HBR3 re-pair, which its DCPs train at HBR3 and HBR2.
+ */
+static void case_t600x_narrow_keeps_hbr2(void)
+{
+    u32 hbr3_x4 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (3U << DP_COMMON_CAP_LANES_SHIFT);
+    u32 hbr3_x2 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (DP_COMMON_CAP_2_LANES << DP_COMMON_CAP_LANES_SHIFT);
+    struct tb_tunnel *a, *t0, *t1;
+
+    CHECK(!(anhi.nhi.host_dp_policy & TB_HOST_DP_SHARED_HBR3));
+    dock.generation = 2;
+    IN0->cap_adap = IN1->cap_adap = 1;
+    OUT0->cap_adap = OUT1->cap_adap = 1;
+    OUT0->dp_local_cap = hbr3_x4;
+    OUT1->dp_local_cap = hbr3_x2;
+
+    locked_plug(OUT0);
+    advance(10);
+    a = tunnel_on(IN0);
+    CHECK(a && a->dst_port == OUT0 && a->host_rate_limit == 8100);
+    IN0->dp_common_cap = hbr3_x4 | DP_COMMON_CAP_DPRX_DONE;
+    display_takes(DP0);
+    dprx_done(a);
+    advance(100);
+
+    locked_plug(OUT1);
+    advance(100);
+    t0 = tunnel_on(IN0);
+    t1 = tunnel_on(IN1);
+    CHECK(t0 && t1);
+    CHECK(t0->host_rate_limit == 5400 && t1->host_rate_limit == 5400);
+    CHECK(t0->dst_port == OUT0 && t1->dst_port == OUT1);
+    CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 0);
+    CHECK(logged("re-linking at up to 5400 Mb/s per lane (was 8100)") == 1);
 }
 
 static void case_cold_plug(void)
@@ -2176,6 +2221,7 @@ static const struct apple_dpin_policy *policy_for(const char *c)
     static const struct { const char *name; const struct apple_dpin_policy *p; } p[] = {
         { "retry-stalled-m1", &apple_dpin_m1 }, { "retry-stalled-m3", &apple_dpin_m3 },
         { "retry-stalled-m4", &apple_dpin_m4 }, { "retry-stalled-m5", &apple_dpin_m5 },
+        { "t600x-narrow-keeps-hbr2", &apple_dpin_m1_shared_rate },
     };
 
     for (unsigned int i = 0; i < sizeof(p) / sizeof(p[0]); i++)
@@ -2225,6 +2271,8 @@ int main(int argc, char **argv)
         case_shared_hbr3_wide_repair();
     else if (!strcmp(c, "shared-hbr3-wide-read-error"))
         case_shared_hbr3_wide_read_error();
+    else if (!strcmp(c, "t600x-narrow-keeps-hbr2"))
+        case_t600x_narrow_keeps_hbr2();
     else if (!strcmp(c, "cold-plug-replug"))
         case_cold_plug();
     else if (!strcmp(c, "pipeline-wait"))
@@ -2276,7 +2324,7 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 'cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
+CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 't600x-narrow-keeps-hbr2', 'cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
          'retire-before-retry', 'timeout-second-stays', 'timeout-second-gone', 'frozen-then-thaw',
          'stopping', 'relink-up-dprx-done', 'relink-up-pipeline-wait',
          'retry-stalled-m1', 'retry-stalled-m3', 'retry-stalled-m4', 'retry-stalled-m5',
@@ -2288,7 +2336,7 @@ CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 'cold-plug-re
          'fallback-sleep-gate', 'teardown-pairing-gate', 'retry-pass-gate', 'relink-up-gate-race',
          'relink-down-pairing-gate', 'fallback-retry', 'fallback-retry-gate',
          'plug-events-queued', 'hpd-ahead-of-plug']
-POLICIES = ['apple_dpin_m1', 'apple_dpin_m3', 'apple_dpin_m4', 'apple_dpin_m5']
+POLICIES = ['apple_dpin_m1', 'apple_dpin_m1_shared_rate', 'apple_dpin_m3', 'apple_dpin_m4', 'apple_dpin_m5']
 
 
 def build(tmp, name, sources):

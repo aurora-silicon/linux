@@ -482,7 +482,8 @@ void ane_h16_exec_stats_add(struct ane_h16_exec_stats *st,
  * Program memory given back by a program that the firmware unloaded. It
  * serves a later program's mapping of the same size and permission instead
  * of a new one, so loading the same model again and again uses no new
- * memory. With ops->unmap the oldest spares beyond ANE_H16_SPARES_KEEP
+ * memory. Code, weights and sections are served only by memory that already
+ * holds the same bytes. With ops->unmap the oldest spares beyond ANE_H16_SPARES_KEEP
  * entries or ANE_H16_SPARE_BYTES are freed, and all of them when a new
  * mapping finds no room; without it, they stay mapped until reset.
  */

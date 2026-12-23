@@ -185,7 +185,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	ret = apple_smc_saved_guard(smc);
 	if (ret)
 		return ret;
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
@@ -425,7 +425,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
 
-	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
+	if (READ_ONCE(smc->boot_stage) != APPLE_SMC_INITIALIZED)
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
@@ -2495,6 +2495,16 @@ static int apple_smc_resume_noirq(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	bool woken;
 
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * Fence out SMC commands as soon as device IRQs wake on a cold restore:
+	 * the boot kernel quiesced the SMC before jumping into the image, while
+	 * the restored image still has boot_stage == APPLE_SMC_INITIALIZED.
+	 */
+	if (pm_hibernate_is_restored() && smc)
+		WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
+#endif
+
 	if (!pm_suspend_via_firmware())
 		return 0;
 
@@ -2617,22 +2627,27 @@ static int apple_smc_restore(struct device *dev)
 
 	/* Even a failed restart must invalidate metadata saved in the image. */
 	smc->bind_gen = 0;
+	WRITE_ONCE(smc->boot_stage, APPLE_SMC_BOOTING);
 
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which
 	 * state a wake is refused: back to the state probe starts from first.
+	 * Keep smc->mutex unlocked across apple_rtkit_reinit() because it flushes the RTKit wq.
 	 */
 	apple_smc_reset_lane(smc);
 	ret = apple_rtkit_reinit(smc->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to reinit RTKit on restore");
 
-	smc->boot_stage = APPLE_SMC_BOOTING;
+	mutex_lock(&smc->mutex);
 	ret = apple_rtkit_wake(smc->rtk);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&smc->mutex);
 		return dev_err_probe(dev, ret, "Failed to wake up SMC on restore");
+	}
 
 	ret = apple_smc_start(smc);
+	mutex_unlock(&smc->mutex);
 	if (ret)
 		return ret;
 

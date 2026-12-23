@@ -2627,7 +2627,7 @@ static int j700_pma_idle(struct apple_atcphy *atcphy, unsigned int lane)
 
 static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
 
-#include "atc-j700-dp.h"
+#include "atc-t8140-dp.h"
 
 static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
@@ -10296,6 +10296,18 @@ static void atcphy_sleep_in_place_misses(const struct apple_atcphy *atcphy, char
 	ATCPHY_MISS(atcphy->tunnel_users, "tunnel_users");
 #undef ATCPHY_MISS
 }
+
+bool apple_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	if (!atcphy)
+		return false;
+
+	guard(mutex)(&atcphy->lock);
+	return atcphy_can_sleep_in_place(atcphy);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_can_sleep_in_place);
 
 int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {

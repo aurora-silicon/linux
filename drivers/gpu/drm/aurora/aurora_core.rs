@@ -1841,6 +1841,19 @@ mod tests {
             frag_prior_render: 1, frag_prior_compute: 3, ..good };
         checks!(dr(&older, &m5).is_ok(), dr(&prior, &m5).is_ok());
         eqs!(dr(&older, &single).err() => Some(EINVAL));
+        for id in [0x8122, 0x6030, 0x8132, 0x6040, 0x8140] {
+            let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
+            checks!(dr(&older, &one).is_ok());
+        }
+        /* The M5 command set takes exact counts only on two render pairs. */
+        let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+            eqs!(spec.render_pairs() => 1);
+            let one = ring::RenderLimits::for_queue(spec, 1);
+            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
+            eqs!(dr(&older, &one).err() => Some(EINVAL));
+        }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
             Pkt { frag_prior_render: u64::MAX, ..good },
@@ -2110,8 +2123,9 @@ mod tests {
         );
         // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
         for (f, v) in [(&f5, 5), (&f6, 6), (&f7, 7), (&f8, 8)] {
-            tl.arm(ok!(shim::TimelineNode::new()), f, v);
+            tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, f, f, v);
         }
         eqs!(page.completed_timeline => 0, sb.retire_hardirq(s7, 1) => 2,
             page.completed_timeline => 0, sa.retire_hardirq(s5, 1) => 1,
@@ -2132,11 +2146,11 @@ mod tests {
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
         let stub = shim::fence_stub();
         so.add_point(ok!(FenceChain::new()), &stub, 2);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, 2);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &stub, &stub, 2);
         let c2 = ok!(so.fence_get());
         checks!(!shim::fence_is_signaled(c2.raw())); eqs!(page.completed_timeline => 0);
         so.add_point(ok!(FenceChain::new()), &f3, 3);
-        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, 3);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &f3, &f3, 3);
         eqs!(page.completed_timeline => 0, slot.retire_hardirq(s1, 1) => 1);
         ok!(shim::fence_wait(c1.raw(), 1000)); ok!(shim::fence_wait(c2.raw(), 1000));
         eqs!(page.completed_timeline => 2, slot.retire_hardirq(s3, 1) => 1,
@@ -3596,7 +3610,7 @@ mod tests {
         let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
         eqs!(slot.mark_g17p_restart(false) => (0, 2)); checks!(slot.kept_since().is_some());
         eqs!(slot.retire_hardirq(s2, 1) => 0);
-        checks!(!sig(&f1) && !sig(&f2), !slot.front_finished(s2));
+        checks!(!sig(&f1) && !sig(&f2));
         eqs!(g17p_decide(&slot, &mut members) => D::Replay);
         slot.take_set(&mut parked);
         let p1 = ok!(parked.first());
@@ -3904,7 +3918,7 @@ mod tests {
         eqs!(q_w.take(false, 0, &mut deps) => 1);
         q_for.record(&q_w);
         let pending = q_for.first_pending();
-        checks!(pending.is_some(), q_for.has_pending(), !slot_q.host_timestamps_pending());
+        checks!(pending.is_some(), !slot_q.host_timestamps_pending());
         eqs!(pending.as_ref().map(|f| f.raw()) => Some(f_p.raw()));
         let (f_q1, s_q1) = ok!(slot_q.push(false));
         let exp_q = |f: &kernel::dma_fence::Fence, ts| {
@@ -3926,7 +3940,7 @@ mod tests {
         let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
         eqs!(slot_p.retire_hardirq(s_p, 1) => 1);
         checks!(shim::fence_is_signaled(out_q1.raw()), !shim::fence_is_signaled(out_q2.raw()),
-            q_for.first_pending().is_none(), !q_for.has_pending(),
+            q_for.first_pending().is_none(),
             untaken.settled(true, 0, src_p.gen), !untaken.has_host_ts(),
             q_w.settled(false, 0, src_p.gen), !q_w.has_host_ts(),
             r_w.adopt(&out_q2, VM, false), !r_w.has_host_ts());
@@ -4007,12 +4021,6 @@ mod tests {
         use queue::sksm_graph_from_worker as f;
         checks!(f(false, false, true), !f(false, false, false), !f(false, true, true),
             !f(false, true, false), !f(true, false, true), !f(true, false, false));
-    }
-
-    #[test] fn test_sksm_render_claim_at_kick() {
-        use queue::sksm_render_claim_at_kick as f;
-        checks!(f(false, false, false), !f(false, false, true), !f(false, true, true),
-            !f(false, true, false), !f(true, false, false));
     }
 
     #[test] fn test_wc_fw_obj_no_clean() {
@@ -5231,9 +5239,7 @@ mod tests {
         for i in 1000..1600u32 { push(&mut f, i); }
         for i in 500..1600u32 { eqs!(f.pop_front() => Some(i)); }
         checks!(f.is_empty()); ok!(f.reserve()); checks!(f.push_front(7).is_ok()); push(&mut f, 8);
-        let mut all = [0u32; 2];
-        for (slot, v) in all.iter_mut().zip(f.take_all()) { *slot = v; }
-        eqs!(all => [7, 8]); checks!(f.is_empty());
+        eqs!(f.pop_front() => Some(7), f.pop_front() => Some(8)); checks!(f.is_empty());
     }
 
     #[test] fn test_requeue_after_drain_keeps_kick() {
@@ -5330,19 +5336,9 @@ mod tests {
     }
     #[test]
     fn test_m5_pool_growth_on_worker() {
-        use queue::{
-            consume_wait as w, pool_wait as pw, ConsumeWait as W, PoolWait as P,
-            POOL_DRAIN_LIMIT_NS as B,
-        };
+        use queue::{pool_wait as pw, PoolWait as P};
         eqs!(pw(true, Some(1u32)) => P::KeepForWorker, pw(true, None::<u32>) => P::KeepForWorker,
-            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow,
-            B => 10_000 * 50_000, w(false, false, B - 1, B) => W::RetryLater,
-            w(false, false, B, B) => W::TimedOut);
-    }
-    #[test]
-    fn test_classic_skips_sksm_pool_retire() {
-        use queue::needs_sksm_pool_retire as r;
-        checks!(!r(true, false), !r(true, true), r(false, false), !r(false, true));
+            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow);
     }
     #[test]
     fn test_m5_killed_in_fence_on_worker() {
@@ -5609,11 +5605,12 @@ mod tests {
     }
     #[test]
     fn test_classic_uma_seed_pinned() {
-        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB, COMPUTE_STATE_BYTES as SB};
+        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB};
         const GVA: u64 = 0x70_0400_0000;
+        const SB: usize = 0x2_0000;
         let state = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), SB));
         let list = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), LB));
-        checks!(vm::Vm::seed_uma_tables(&state, &list, GVA).is_ok());
+        checks!(vm::Vm::seed_uma_pool(&state, &list, GVA, rt::classic::BASE_SEEDS).is_ok());
         let (sp, lp) = (ok!(state.cpu()), ok!(list.cpu()));
         // SAFETY: both objects are mapped whole at `sp` and `lp` while they live.
         let qw = |p: *mut u8, i: usize| unsafe {
@@ -5706,10 +5703,8 @@ mod tests {
     }
     #[test]
     fn test_claims_at_kick() {
-        use queue::{classic_render_claim_at_kick as pair, sibling_claim_at_kick as sib};
-        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true),
-            sib(true, 2, 1, false), !sib(true, 2, 1, true), !sib(true, 2, 2, false),
-            !sib(false, 2, 1, false), !sib(true, 1, 1, false));
+        use queue::classic_render_claim_at_kick as pair;
+        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true));
         let quota = ok!(file::FileQuota::new(ok!(chip::lookup_by_id(0x8132))));
         let mut held: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(file::QuotaKind::ClassicRenderPair) {
@@ -5733,30 +5728,13 @@ mod tests {
         eqs!(p(&c, false, true, &two, true, true) => Some(0));
     }
     #[test]
-    fn test_compute_sibling_from_worker() {
-        use queue::{sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(true, true) => S::ClaimAndKeep,
-            sb(false, true) => S::Bind, sb(false, false) => S::NoSibling);
-        checks!(queue::sibling_claim_at_kick(true, 2, 1, false),
-            !queue::sibling_claim_at_kick(true, 2, 1, true));
-    }
-    #[test]
-    fn test_render_sibling_from_worker() {
-        use queue::{render_sibling_claim_at_kick as ak, sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(false, true) => S::Bind,
-            sb(false, false) => S::NoSibling);
-        checks!(ak(true, 2, true, false, false), !ak(true, 2, true, false, true),
-            !ak(true, 2, true, true, false), !ak(true, 2, false, false, false),
-            !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
-    }
-    #[test]
     fn test_hal200_render_topology() {
         let mut wide = *ok!(chip::lookup_by_id(0x6041));
         wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
         for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
             eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
             let lim = ring::RenderLimits::for_queue(&wide, pairs);
-            eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
+            eqs!(lim.render_prior => true, lim.attachments => pairs == 2);
         }
         wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
         eqs!(wide.queue_render_pairs(4, 32) => 1);
@@ -5811,7 +5789,14 @@ mod tests {
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
-        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments);
+        checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
+            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+        for spec in &chip::CHIPS {
+            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
+            let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
+            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+        }
     }
     #[test]
     fn test_compute_ti_spill_launch_profile() {
@@ -6098,22 +6083,6 @@ mod tests {
         checks!(slot.sustained());
     }
     #[test]
-    fn test_compute_front_finished() {
-        let slot = stamp_slot!(40);
-        let push = |k, t| { let s = ok!(c4_slot_push(&slot, true, t)).1; slot.set_kick(s, k); s };
-        let m5 = fence::FwTimes::M5Compute([0; 2]);
-        let (s1, s2) = (push(0x101, m5), push(0x102, m5));
-        checks!(!slot.front_finished(0)); slot.note_compute_record(0x101, 5, 9);
-        checks!(!slot.front_finished(0), slot.front_finished(s1));
-        eqs!(slot.retire_hardirq(s1, 1) => 1);
-        checks!(!slot.front_finished(s1), slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s2, 1) => 1);
-        let s3 = push(0x103, fence::FwTimes::G17pCompute([0; 2]));
-        checks!(!slot.front_finished(s2)); slot.note_compute_record(0x103, 30, 40);
-        checks!(slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s3, 1) => 1); checks!(!slot.front_finished(s3));
-    }
-    #[test]
     fn test_active_slot_mask() {
         let mask = fw::ActiveSlotMask::new();
         checks!(mask.is_empty(), mask.snapshot().is_empty());
@@ -6389,6 +6358,284 @@ mod tests {
             let expected = if s.is_classic_g15() && s.is_multicluster_host_block() { 1 } else { 2 };
             eqs!(s.vm_compute_pipes => expected);
         }
+    }
+
+    /// The queues of a VM share a compute pipe exactly where the firmware runs one per VM.
+    #[test]
+    fn test_classic_shares_vm_compute_pipe() {
+        for s in chip::CHIPS.iter() {
+            let one = s.is_classic() && s.is_classic_g15() && s.is_multicluster_host_block();
+            eqs!(s.shares_vm_compute_pipe() => one);
+        }
+        for (id, shared) in [
+            (0x6030, true), (0x6031, true), (0x6032, true), (0x6034, true),
+            (0x8122, false), (0x8132, false), (0x6040, false), (0x8140, false), (0x6050, false),
+        ] {
+            eqs!(ok!(chip::lookup_by_id(id)).shares_vm_compute_pipe() => shared);
+        }
+    }
+
+    /// One pipe from a VM's first queue to its last, with the quota claim of the queue whose QID
+    /// names it, in every order the queues can go.
+    #[test]
+    fn test_classic_compute_share() {
+        let opens = core::cell::Cell::new(0u32);
+        let open = |pipe: u32| { opens.set(opens.get() + 1); Ok(pipe) };
+        let (mut vm, mut other) = (vm::ComputeShare::new(), vm::ComputeShare::<u32, u32>::new());
+        /* A failed open leaves nothing behind for the next queue. */
+        checks!(vm.attach(|| Err::<u32, Error>(ENOMEM)).is_err());
+        eqs!(ok!(vm.attach(|| open(5))) => 5, ok!(vm.attach(|| open(6))) => 5,
+             ok!(vm.attach(|| open(7))) => 5, opens.get() => 1);
+        /* Another VM opens its own. */
+        eqs!(ok!(other.attach(|| open(8))) => 8, opens.get() => 2);
+
+        /* The queue that opened it goes first: QID and claim stay with the pipe. */
+        let (mut a, mut b, mut c) = (Some(50u32), Some(60u32), Some(70u32));
+        eqs!(vm.detach(true, &mut a) => None, a => None);
+        eqs!(ok!(vm.attach(|| open(9))) => 5, opens.get() => 2);
+        eqs!(vm.detach(false, &mut b) => None, b => Some(60));
+        eqs!(vm.detach(false, &mut b) => None, b => Some(60));
+        /* The last one closes the pipe, gets its claim, and keeps its own. */
+        eqs!(vm.detach(false, &mut c) => Some(Some(50)), c => Some(70));
+        eqs!(ok!(other.attach(|| open(9))) => 8, opens.get() => 2);
+
+        /* The next queue opens a new pipe; the one that opened it goes last. */
+        let (mut d, mut e) = (Some(80u32), Some(90u32));
+        eqs!(ok!(vm.attach(|| open(10))) => 10, ok!(vm.attach(|| open(11))) => 10,
+             opens.get() => 3);
+        eqs!(vm.detach(false, &mut e) => None, e => Some(90));
+        eqs!(vm.detach(true, &mut d) => Some(Some(80)), d => None);
+    }
+
+    /// Two queues of a VM on one pipe never wait on the host for each other, and complete in
+    /// ring order; on two pipes the firmware limit still holds one of them back.
+    #[test]
+    fn test_classic_shared_compute_ring() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+        let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
+        let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
+        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
+        let pipe = ctx(&ok!(ring.ended_fence(EIO)));
+        let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
+        checks!(pipe != second_pipe);
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+
+        /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
+        let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ok!(tr.note_compute_for_test(vm, a1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        ok!(tr.note_compute_for_test(vm, b1.clone(), false));
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        let (a2, sa2) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, a2.clone(), false));
+
+        /* A pipe of its own would wait for them, except where the VM may run two. */
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        /* Another VM is not held back. */
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+
+        /* The stamps rise over both queues, and the fences signal in that order. */
+        checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
+        let seq = |f: &Fence| shim::fence_context_seqno(f.raw()).1;
+        checks!(seq(&a1) < seq(&b1), seq(&b1) < seq(&a2));
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        checks!(sig(&a1), !sig(&b1), !sig(&a2));
+        eqs!(ring.retire_hardirq(sa2, 1) => 2);
+        checks!(sig(&b1), sig(&a2));
+
+        /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
+        let (plain, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, plain.clone(), false));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        eqs!(wait.raw() => plain.raw());
+        ring.abort_all(ECANCELED);
+        let (traced, _) = ok!(ring.push(true));
+        ok!(tr.note_compute_for_test(vm, traced.clone(), true));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        eqs!(wait.raw() => traced.raw());
+        ring.abort_all(ECANCELED);
+    }
+
+    /// A queue on a shared pipe reports only its own compute as pending: a fence of the other
+    /// queue in its output would make its waiters wait for unrelated work.
+    #[test]
+    fn test_classic_own_compute() {
+        use kernel::dma_fence::RawDmaFence;
+        let ring = stamp_slot!(1);
+        let (mut a, mut b) = (queue::OwnCompute::default(), queue::OwnCompute::default());
+        checks!(a.pending(&ring).is_none(), a.timestamps_writer(&ring).is_none());
+        let (a1, sa1) = ok!(ring.push(true));
+        a.publish(sa1, true);
+        /* B has published nothing yet. */
+        checks!(b.pending(&ring).is_none(), b.timestamps_writer(&ring).is_none());
+        let (a2, sa2) = ok!(ring.push(true));
+        a.publish(sa2, false);
+        let (b1, sb1) = ok!(ring.push(true));
+        b.publish(sb1, false);
+        eqs!(a.pending(&ring).map(|f| f.raw()) => Some(a2.raw()),
+             b.pending(&ring).map(|f| f.raw()) => Some(b1.raw()),
+             a.timestamps_writer(&ring).map(|f| f.raw()) => Some(a1.raw()),
+             a.target() => (sa2 as u32) * 0x100, b.target() => (sb1 as u32) * 0x100);
+        checks!(b.timestamps_writer(&ring).is_none());
+
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        checks!(a.timestamps_writer(&ring).is_none(), a.pending(&ring).is_some());
+        /* A is done, while the ring is not. */
+        eqs!(ring.retire_hardirq(sa2, 1) => 1, ring.in_flight() => 1);
+        checks!(a.pending(&ring).is_none(), b.pending(&ring).is_some());
+
+        /* A reset ends the work of both; the ring then serves them again. */
+        let (a3, sa3) = ok!(ring.push(true));
+        a.publish(sa3, false);
+        ring.abort_all(EIO);
+        checks!(a.pending(&ring).is_none(), b.pending(&ring).is_none());
+        eqs!(shim::fence_error(a3.raw()) => EIO.to_errno(),
+             shim::fence_error(b1.raw()) => EIO.to_errno());
+        let (b2, sb2) = ok!(ring.push(true));
+        b.publish(sb2, false);
+        eqs!(b.pending(&ring).map(|f| f.raw()) => Some(b2.raw()),
+             ring.retire_hardirq(sb2, 1) => 1, shim::fence_error(b2.raw()) => 0);
+    }
+
+    /// Waits for one ring merge to the latest, which must not lose the timestamps that the host
+    /// has yet to write for a command of another queue before it.
+    #[test]
+    fn test_classic_shared_ring_host_ts() {
+        use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
+        const VM: u32 = 9;
+        let ring = stamp_slot!(1);
+        let submit = |own: &mut queue::OwnCompute, ts: bool| {
+            let mut prep = Value::value(ring.prepare(true))?;
+            let writes = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else { None };
+            let (f, stamp) = Value::value(ring.push_full(&mut prep, writes, fence::FwTimes::None))?;
+            own.publish(stamp, ts);
+            fence::export_source(&f, own.source(&ring, 15, VM, 4));
+            Some((f, stamp))
+        };
+        /* Whether a new command takes a wait for `f` in firmware, and with timestamps pending. */
+        let takes = |f: &Fence, no_query_access: bool| {
+            let mut w = queue::FwWaits::new();
+            (w.adopt(f, VM, no_query_access), w.has_host_ts())
+        };
+
+        let (mut a, mut b) = (queue::OwnCompute::default(), queue::OwnCompute::default());
+        let ((a1, sa1), (b1, _)) = (ok!(submit(&mut a, true)), ok!(submit(&mut b, false)));
+        checks!(b.timestamps_writer(&ring).is_none(), ring.host_timestamps_pending());
+        let src = ok!(sksm_fw_src(&b1));
+        eqs!((src.qid, src.ts, src.vm, src.gen) => (15, u64::from(b.target()), VM, 4));
+
+        /* C waits for B1, which came after A1 on the ring; for both in one fence; and for a
+         * timeline of both. If it reads queries, it must wait for the host each time. */
+        let both = ok!(shim::OutFence::new()).arm(&[a1.raw(), b1.raw()], None);
+        let tl = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        tl.add_point(ok!(FenceChain::new()), &a1, 1);
+        tl.add_point(ok!(FenceChain::new()), &b1, 2);
+        let line = ok!(tl.fence_get());
+        for f in [&b1, &both, &line] {
+            eqs!(takes(f, false) => (false, false), takes(f, true) => (true, true));
+        }
+
+        /* With them written, the ring's commands are waited for in firmware again. */
+        eqs!(ring.retire_hardirq(sa1, 1) => 1);
+        let (b2, _) = ok!(submit(&mut b, false));
+        eqs!(takes(&b2, false) => (true, false));
+        ring.abort_all(ECANCELED);
+    }
+
+    /// A failed command cancels one that waits for it from another queue on the same ring, and
+    /// no other command there or on another VM's ring.
+    #[test]
+    fn test_classic_shared_ring_failure() {
+        use kernel::dma_fence::RawDmaFence;
+        let (ring, other) = (stamp_slot!(1), stamp_slot!(2));
+        let ((a, sa), (o, so)) = (ok!(ring.push(true)), ok!(other.push(true)));
+        let ((b, sb), (c, sc)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        ring.set_producer(sb, &a);
+        checks!(ring.fail_entry(sa, EIO));
+        eqs!(ring.retire_hardirq(sc, 1) => 2, other.retire_hardirq(so, 1) => 1);
+        eqs!(shim::fence_error(a.raw()) => EIO.to_errno(),
+             shim::fence_error(b.raw()) => ECANCELED.to_errno(),
+             shim::fence_error(c.raw()) => 0, shim::fence_error(o.raw()) => 0);
+    }
+
+    /// The queues on a pipe keep separate duration histories and deadlines.
+    #[test]
+    fn test_classic_compute_owner() {
+        use kernel::time::{delay::fsleep, Delta};
+        let ring = stamp_slot!(1);
+        let (a, b) = (ok!(fence::ComputeOwner::new(500)), ok!(fence::ComputeOwner::new(9_000)));
+        eqs!(ring.head_timeout_ms() => None);
+        let ((_, sa), (_, sb)) = (ok!(ring.push_compute(&a)), ok!(ring.push_compute(&b)));
+        eqs!(ring.head_timeout_ms() => Some(500), a.ewma_us() => 0);
+        fsleep(Delta::from_millis(2));
+        eqs!(ring.retire_hardirq(sa, 1) => 1);
+        checks!(a.ewma_us() != 0);
+        /* The deadline is now that of B, whose history A's command did not touch. */
+        eqs!(b.ewma_us() => 0, ring.head_timeout_ms() => Some(9_000));
+        let before = a.ewma_us();
+        fsleep(Delta::from_millis(2));
+        eqs!(ring.retire_hardirq(sb, 1) => 1, ring.head_timeout_ms() => None,
+             a.ewma_us() => before);
+        checks!(b.ewma_us() != 0);
+        /* A slot that is not shared names no owner, and keeps its registered deadline. */
+        let _ = ok!(ring.push(true));
+        eqs!(ring.head_timeout_ms() => None);
+        ring.abort_all(ECANCELED);
+    }
+
+    /// On a shared pipe the fence context does not tell whose work a queue waits for.
+    #[test]
+    fn test_classic_published_by() {
+        let ring = stamp_slot!(1);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        let ((fa, _), (fb, _)) = (ok!(ring.push(true)), ok!(ring.push(true)));
+        for (queue, f) in [(1u32, &fa), (2, &fb)] {
+            ok!(tr.note_comp_timing_for_test(fw::ClassicCompTiming {
+                vm_id: 1,
+                queue,
+                fence: f.clone(),
+                slot: ring.clone(),
+                owner: owner.clone(),
+                published_ns: fence::now_ns(),
+            }));
+        }
+        checks!(tr.published_by(1, &fa), !tr.published_by(1, &fb),
+                tr.published_by(2, &fb), !tr.published_by(2, &fa), !tr.published_by(3, &fa));
+        ring.abort_all(ECANCELED);
+    }
+
+    /// Two queues batch records for one pipe. The later submission's head covers the earlier
+    /// one, whose own record must not move the head back once it is flushed.
+    #[test]
+    fn test_classic_shared_compute_tx() {
+        let rec = |head: u16, seq: u64, new_queue: bool| queue::ClassicComputeSubmit {
+            qinfo_va: 0x3000, head, event_id: 15, new_queue, entries: 1, pipe_id: 0, seq,
+        };
+        let mb = FakeMailbox::new();
+        let (mut a, mut b) = (queue::DoorbellBatch::new(&mb), queue::DoorbellBatch::new(&mb));
+        a.publish_classic_compute(rec(1, 1, true), 2, false, false);
+        /* A holds its next two back; B publishes after them, and rings at once. */
+        a.publish_classic_compute(rec(2, 2, false), 2, true, true);
+        a.publish_classic_compute(rec(3, 3, false), 2, true, true);
+        eqs!(mb.tx_len.get() => 1);
+        b.publish_classic_compute(rec(4, 4, false), 2, false, false);
+        eqs!(mb.tx_len.get() => 2, mb.tx_rec(1) => Some((2, 0x3000, 4, 15, false)));
+        a.flush();
+        eqs!(mb.tx_len.get() => 2, mb.holds.get() => 0);
+        /* A's next submission goes out as before. */
+        a.publish_classic_compute(rec(5, 5, false), 2, false, false);
+        eqs!(mb.tx_len.get() => 3, mb.tx_rec(2) => Some((2, 0x3000, 5, 15, false)));
+
+        let mut marks = fw::ClassicComputeTxMarks::new();
+        checks!(marks.admit(0, 1, true), marks.admit(0, 3, false), !marks.admit(0, 2, false),
+                !marks.admit(0, 3, false), marks.admit(0, 4, false),
+                /* Each pipe has its own order, and a new queue starts one again. */
+                marks.admit(1, 1, false), marks.admit(0, 2, true), marks.admit(0, 3, false));
     }
     #[test]
     fn test_leaf_error_during_signal_check() {
@@ -6907,6 +7154,32 @@ mod tests {
             c4_fence_err(&f4) => 0);
     }
     #[test]
+    fn test_retire_times_in_firmware_ticks() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        let slot = stamp_slot!(9);
+
+        /* No firmware times: the pass ends at the host counter, here at 1000 s. */
+        let before = fence::now_ns();
+        let (_f1, s1) = ok!(slot.push(true));
+        let mut pass = None;
+        eqs!(slot.retire_hardirq_with_feed(s1, 1000 * shim::timer_freq(), |start, end| {
+            pass = Some((start, end));
+        }) => 1);
+        let elapsed = shim::ns_to_counter(fence::now_ns() - before, HZ).max(1);
+        let (start, end) = ok!(pass);
+        eqs!(end => 1000 * HZ);
+        checks!(start < end, end - start <= elapsed);
+
+        /* Firmware times: a 60 ms compute. */
+        let slot = stamp_slot!(10);
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+        let mut prep = ok!(slot.prepare(true));
+        prep.owner = Some(owner.clone());
+        let times = fence::FwTimes::G17pCompute([HZ, HZ + HZ * 60 / 1000]);
+        let (_f2, s2) = ok!(slot.push_full(&mut prep, None, times));
+        eqs!(slot.retire_hardirq(s2, 1) => 1, owner.ewma_us() => 60_000);
+    }
+    #[test]
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
         let slot = stamp_slot!(9, 0x10);
@@ -7329,6 +7602,72 @@ mod tests {
         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
         checks!(!unsup.util_supported);
+
+        /* Verify populated power_mw and temperature_raw formatting. */
+        let mut with_pt = snap;
+        with_pt.requested_frequency_hz = Some(1_578_000_000);
+        with_pt.power_mw = Some(14_250);
+        with_pt.temperature_raw = Some(48);
+        let mut out = FixedBuf { buf: [0; 512], len: 0 };
+        checks!(with_pt.write(&mut out).is_ok());
+        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
+        checks!(text.contains("requested_frequency_hz 1578000000\n"));
+        checks!(text.contains("power_mw 14250\n"));
+        checks!(text.contains("temperature_raw 48\n"));
+    }
+    #[test]
+    fn test_v26b123_telemetry_decoders() {
+        use t6040_v26b123::{
+            v26b123_next_temp_gen, v26b123_power_mw, v26b123_target_freq_hz, v26b123_temp_step,
+            V26B123_MAX_SANE_POWER_MW, V26B123_TEMP_INVALID_SENTINEL,
+        };
+
+        /* Filtered GPU power in mW from power_state + 0x05e0. */
+        eqs!(
+            v26b123_power_mw(0) => Some(0),
+            v26b123_power_mw(14_250) => Some(14_250),
+            v26b123_power_mw(70_000) => Some(70_000),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW) => Some(V26B123_MAX_SANE_POWER_MW),
+            v26b123_power_mw(V26B123_MAX_SANE_POWER_MW + 1) => None,
+            v26b123_power_mw(u32::MAX) => None,
+        );
+
+        /* Arbitrated target operating point (hundredths of a pstate) -> Hz. */
+        let mhz = [0, 338, 618, 796, 924, 1056, 1188, 1296, 1398, 1488, 1578];
+        eqs!(
+            v26b123_target_freq_hz(0, &mhz) => Some(0),
+            v26b123_target_freq_hz(50, &mhz) => Some(169_000_000),
+            v26b123_target_freq_hz(100, &mhz) => Some(338_000_000),
+            v26b123_target_freq_hz(150, &mhz) => Some(478_000_000),
+            v26b123_target_freq_hz(525, &mhz) => Some(1_089_000_000),
+            v26b123_target_freq_hz(1000, &mhz) => Some(1_578_000_000),
+            v26b123_target_freq_hz(1001, &mhz) => None,
+            v26b123_target_freq_hz(u32::MAX, &mhz) => None,
+            v26b123_target_freq_hz(100, &[0]) => None,
+            v26b123_target_freq_hz(100, &[0, 0]) => None,
+        );
+
+        /* Temperature generation handshake and epoch freshness. */
+        eqs!(
+            v26b123_next_temp_gen(0) => 1,
+            v26b123_next_temp_gen(1) => 2,
+            v26b123_next_temp_gen(u32::MAX) => 1,
+            v26b123_temp_step(45, 0, 0, 0) => (None, Some(1), 0),
+            v26b123_temp_step(45, 1, 0, 0) => (None, None, 0),
+            v26b123_temp_step(45, 1, 1, 0) => (Some(45), Some(2), 1),
+            /* Back-to-back read before firmware echoes gen 2 keeps same-epoch value. */
+            v26b123_temp_step(45, 2, 1, 1) => (Some(45), None, 1),
+            /* New power epoch with cleared epoch_gen rejects stale prior-epoch gen 1. */
+            v26b123_temp_step(45, 2, 1, 0) => (None, None, 0),
+            /* Invalid sentinel and out-of-range values fail closed but still advance gen. */
+            v26b123_temp_step(V26B123_TEMP_INVALID_SENTINEL, 2, 2, 1) => (None, Some(3), 0),
+            v26b123_temp_step(0, 3, 3, 0) => (None, Some(4), 0),
+            v26b123_temp_step(-5, 4, 4, 0) => (None, Some(5), 0),
+            v26b123_temp_step(201, 5, 5, 0) => (None, Some(6), 0),
+            /* Wraparound across u32::MAX skips 0. */
+            v26b123_temp_step(52, u32::MAX, u32::MAX, 0) => (Some(52), Some(1), u32::MAX),
+            v26b123_temp_step(52, 1, u32::MAX, u32::MAX) => (Some(52), None, u32::MAX),
+        );
     }
     #[test]
     fn test_m5_compute_record_ticks() {
@@ -7695,9 +8034,9 @@ mod tests {
             queue::m5_render_pool_fits(&g)
         };
         let policy = ok!(j714s_policy());
-        let empty = ok!(policy.plan_render(core::iter::empty(), 2));
+        let empty = ok!(policy.plan_render(core::iter::empty(), 2, 0));
         let max = ok!(resources::M5Policy::new(&chip::M5_J716C, &[0x3ff; 4], 10));
-        let max_e = ok!(max.plan_render(core::iter::empty(), 2));
+        let max_e = ok!(max.plan_render(core::iter::empty(), 2, 0));
         eqs!(
             empty.stages => [stg(0x54b, 122), stg(0x54b, 122)],
             (empty.minimum_bytes, empty.ideal_bytes) => (mib(44), mib(72)),
@@ -7715,9 +8054,10 @@ mod tests {
             FragmentStorage { primary_bytes: p, auxiliary_count: aux, ..Default::default() },
             TileStorage { threadgroup_bytes: tg, imageblock_bytes: ib, multisample_bytes: ms },
         ));
-        let plan = ok!(policy.plan_render([vtx(4096, 64), frag(256, 0, 8, 0, 0)].into_iter(), 2));
+        let programs = [vtx(4096, 64), frag(256, 0, 8, 0, 0)];
+        let plan = ok!(policy.plan_render(programs.into_iter(), 2, 0));
         let hvy = ok!(policy.plan_render(
-            [vtx(16384, 0), frag(2048, 4096, 128, 512, 3)].into_iter(), 2,
+            [vtx(16384, 0), frag(2048, 4096, 128, 512, 3)].into_iter(), 2, 0,
         ));
         eqs!(
             plan.stages => [stg(0x4_0d4b, 512), stg(0x100_054b, 173)],
@@ -7753,9 +8093,9 @@ mod tests {
             entry(0, 32, 0, 0, 0), entry(0, 32, mesh, 0, 64), entry(0, 0, 0, 0x100, 0),
         ] { eqs!(class(bad) => Err(EINVAL)); }
         let policy = ok!(j714s_policy());
-        let empty = ok!(policy.plan_render(core::iter::empty(), 2));
+        let empty = ok!(policy.plan_render(core::iter::empty(), 2, 0));
         let (staged, _) = ok!(RenderProgram::from_uapi_v2(&entry(0, 128, mesh, 0x1_0000, 0)));
-        let plan = ok!(policy.plan_render([Ok(staged)].into_iter(), 2));
+        let plan = ok!(policy.plan_render([Ok(staged)].into_iter(), 2, 0));
         eqs!(
             (plan.stages[0].resource_flags >> 22) & 3 => 1,
             (empty.stages[0].resource_flags >> 22) & 3 => 0,
@@ -7933,7 +8273,7 @@ mod tests {
         let n = rpkt(&mut buf, sub_res, &bytes, 2);
         let cmd = ok!(dec(ok!(buf.get(..n)), Some(&res)));
         let want_r1 = ok!(policy.plan_render(
-            entries.iter().map(resources::RenderProgram::from_uapi), 2,
+            entries.iter().map(resources::RenderProgram::from_uapi), 2, 0,
         ));
         let comp_only = ring::PlanResources { render: false, ..res };
         checks!(cmd.has_resources);
@@ -7972,7 +8312,7 @@ mod tests {
         let cmd = ok!(dec(ok!(buf.get(..n)), Some(&res_v2)));
         let want_v2 = ok!(policy.plan_render(
             entries_v2.iter().map(|e| resources::RenderProgram::from_uapi_v2(e).map(|(p, _)| p)),
-            2,
+            2, 0,
         ));
         checks!(cmd.has_resources);
         eqs!(
@@ -8242,6 +8582,192 @@ mod tests {
         }
     }
 
+    /// Classic tiling that names a render waits for the later of the two stages', and for the
+    /// pair's newest whenever the log cannot name one the pair will reach.
+    #[test]
+    fn test_classic_ta_fs_wait() {
+        use queue::{RenderLog, RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        /* No earlier tiling on the pair named a render. */
+        let mut wait = |log: &RenderLog, ta: u64, frag: u64, own: RenderMark, retired: u64,
+                        initbm: bool| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, &mut TilingWaits::default(), retired, initbm)
+        };
+        /* The queues of a VM share the pair: its kicks run ahead of this queue's renders. */
+        let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
+        let at = |seq: u32| Some((seq + 5) * 0x100);
+        let mut log = ok!(RenderLog::new());
+        let own = RenderMark { kick: 100, ..mark(10, 3) };
+        eqs!(wait(&log, 2, 2, own, 0, false) => None);
+        for seq in 1..=9 { log.note(mark(seq, 3)); }
+        log.note(own);
+        let newest = Some(0x6300);
+        let far = u64::from(u32::MAX);
+        for (ta, frag, retired, initbm, want) in [
+            (0, 0, 0, false, None), (0, 0, 0, true, None), (0, 1, 0, false, None),
+            (0, 3, 0, false, None), (1, 0, 0, false, newest), (1, 1, 0, false, newest),
+            (2, 0, 0, false, at(8)), (3, 3, 0, false, at(7)), (9, 9, 0, false, at(1)),
+            /* A partial render needs the fragment stage's render too. */
+            (3, 1, 0, false, newest), (3, 2, 0, false, at(8)), (2, 3, 0, false, at(8)),
+            (1, 3, 0, false, newest), (3, 1, 13, false, newest),
+            /* The named render retired (kick 13), a later one still runs. */
+            (2, 2, 12, false, at(8)), (2, 2, 13, false, None), (3, 2, 13, false, None),
+            /* InitBM in flight keeps the full wait. */
+            (2, 2, 0, true, newest), (2, 2, 13, true, newest),
+            /* Past the start of the queue. */
+            (10, 10, 0, false, newest), (far, 0, 0, false, newest), (3, 10, 0, false, newest),
+        ] {
+            eqs!(wait(&log, ta, frag, own, retired, initbm) => want);
+        }
+        /* A render of an earlier pipe, one the pair cannot have kicked, an InitBM producer. */
+        let old_kick = RenderMark { kick: 14, ..own };
+        log.note(mark(8, 4));
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest, wait(&log, 3, 3, own, 0, false) => at(7),
+            wait(&log, 3, 2, own, 0, false) => newest);
+        log.note(RenderMark { kick: 14, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, old_kick, 0, false) => Some(0xd00));
+        log.note(RenderMark { initbm: true, ..mark(8, 3) });
+        eqs!(wait(&log, 2, 2, own, 0, false) => newest);
+        /* Renders the log dropped. */
+        for seq in 11..=200 { log.note(mark(seq, 3)); }
+        let own = RenderMark { kick: 300, ..mark(200, 3) };
+        let last = Some(299 * 0x100);
+        eqs!(wait(&log, 127, 127, own, 0, false) => at(73),
+            wait(&log, 128, 128, own, 0, false) => last,
+            wait(&log, 150, 150, own, 0, false) => last,
+            wait(&log, 150, 127, own, 0, false) => at(73));
+    }
+    /// A fragment wait stands in for the tilemap owner's tiling only at or past its render.
+    #[test]
+    fn test_classic_ct_wait() {
+        use queue::classic_ct_wait as ct;
+        eqs!(ct(None, None) => None, ct(None, Some(0x500)) => None,
+            ct(Some(0x500), None) => Some(0x500), ct(Some(0x500), Some(0x400)) => Some(0x500),
+            ct(Some(0x500), Some(0x500)) => None, ct(Some(0x500), Some(0x900)) => None,
+            ct(Some(0xffff_ff00), Some(0x100)) => None,
+            ct(Some(0x100), Some(0xffff_ff00)) => Some(0x100));
+    }
+    /// Tiling that names a render on HAL200's only pair waits for the later of the two stages'.
+    #[test]
+    fn test_hal200_one_pair_ta_wait() {
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=9 {
+            log.note(queue::RenderMark { seq, kick: seq * 10, stamp: seq, pair: 0, initbm: false });
+        }
+        let mut c = ring::DecodedCmd::zeroed();
+        c.rseq = 10;
+        for (ta, frag, retired, want) in [
+            (0, 0, 0, None), (0, 1, 0, None), (0, 3, 0, None), (1, 0, 0, Some(90)),
+            (1, 1, 0, Some(90)), (3, 1, 0, Some(90)), (3, 2, 0, Some(80)), (3, 0, 0, Some(70)),
+            (2, 2, 7, Some(80)), (2, 2, 8, None), (3, 0, 8, None), (10, 0, 0, Some(90)),
+            (40, 0, 0, Some(90)), (3, 40, 0, Some(90)),
+        ] {
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            let through = queue::hal200_ta_through(&log, &c, 0, retired);
+            /* No earlier tiling on the pair named a render. */
+            let mut tiling = queue::TilingWaits::default();
+            eqs!(queue::hal200_ta_fs_wait(&c, through, &mut tiling, (90, 9), retired) => want);
+        }
+    }
+    /// The fragment kick the tiling of each of a pair's renders waits for, on Classic and on a
+    /// HAL200 queue's only pair. A step is a render's `ta_prior_render` and `frag_prior_render`,
+    /// what the pair had retired by then and the wait, both as the render's place from 1. Kicks
+    /// start past `base`.
+    fn check_tiling_waits(base: u64, steps: &[(u64, u64, u64, u64)]) {
+        use queue::RenderMark;
+        for classic in [true, false] {
+            let mut log = ok!(queue::RenderLog::new());
+            let mut tiling = queue::TilingWaits::default();
+            let mut c = ring::DecodedCmd::zeroed();
+            for (seq, &(ta, frag, retired, want)) in (1u64..).zip(steps) {
+                c.rseq = seq;
+                c.render.ta_prior_render = ta;
+                c.render.frag_prior_render = frag;
+                /* A Classic kick is its stamp and the mark names the pipe. HAL200 has both. */
+                let stamp = if classic { 3 } else { 40 + seq };
+                let own = RenderMark { seq, kick: base + seq, stamp, pair: 0, initbm: false };
+                let at = |n: u64| (n != 0).then_some(base + n);
+                if classic {
+                    let got = queue::classic_ta_fs_wait(
+                        &log, &c, own, &mut tiling, base + retired, false,
+                    );
+                    eqs!(got => at(want).map(|kick| (kick as u32) << 8));
+                } else {
+                    let through = queue::hal200_ta_through(&log, &c, 0, 40 + retired);
+                    let newest = (own.kick - 1, stamp - 1);
+                    let got = queue::hal200_ta_fs_wait(
+                        &c, through, &mut tiling, newest, 40 + retired,
+                    );
+                    eqs!(got => at(want));
+                }
+                log.note(own);
+            }
+        }
+    }
+    /// Tiling that names no render waits for the one its fragment stage names if an earlier
+    /// render's tiling skipped it, and for nothing past what that tiling could have waited for.
+    #[test]
+    fn test_inherited_tiling_wait() {
+        /* The Classic stamp wraps at the 2nd, 3rd and 4th render, HAL200's kick passes 32 bits. */
+        for base in [0, 0xff_fffe, 0xff_fffd, 0xff_fffc, 0xffff_fffd] {
+            let run = |steps: &[_]| check_tiling_waits(base, steps);
+            /* Render 3 needs only render 1, and render 4 samples what render 2 writes. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 2, 0, 2)]);
+            /* No tiling named a render. */
+            run(&[(0, 0, 0, 0), (0, 1, 0, 0), (0, 2, 0, 0), (0, 1, 0, 0)]);
+            /* Renders 3 and 4 came after the tiling that could have waited for them. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 1, 0, 2), (0, 1, 0, 0)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 0, 0, 0), (0, 1, 0, 2)]);
+            /* The next tiling that names a render moves that bound. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (3, 3, 0, 1), (0, 2, 0, 3)]);
+            /* The ring already waits for the render, or for a later one. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 3, 0, 0), (0, 3, 0, 2)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (1, 1, 0, 2), (0, 2, 0, 0), (0, 4, 0, 0)]);
+            /* A wait for the render before leaves the later one to wait for. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (3, 3, 0, 1), (0, 3, 0, 2),
+                (0, 3, 0, 3)]);
+            /* The render retired, or did after render 3 skipped it. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 2, 2, 0)]);
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 1, 0), (0, 2, 1, 2), (0, 3, 2, 0)]);
+            /* What it names still runs, but all that tiling could have waited for retired. */
+            run(&[(0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 1), (0, 1, 2, 0)]);
+        }
+    }
+    /// InitBM takes the place of its render's own fragment wait, so the tiling behind it keeps
+    /// what earlier tiling skipped and no more. The pair's other queues share both.
+    #[test]
+    fn test_classic_initbm_tiling_wait() {
+        use queue::{RenderMark, TilingWaits};
+        let mut c = ring::DecodedCmd::zeroed();
+        let mut wait = |log: &queue::RenderLog, tiling: &mut TilingWaits, own: RenderMark,
+                        ta: u64, frag: u64| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = ta;
+            c.render.frag_prior_render = frag;
+            queue::classic_ta_fs_wait(log, &c, own, tiling, 0, own.initbm)
+        };
+        let mark = |seq, kick, initbm| RenderMark { seq, kick, stamp: 3, pair: 0, initbm };
+        let mut log = ok!(queue::RenderLog::new());
+        for seq in 1..=2 { log.note(mark(seq, seq, false)); }
+        for (ta, frag, want) in [(0, 0, None), (0, 1, Some(0x200)), (2, 2, Some(0x200))] {
+            let mut tiling = TilingWaits::default();
+            eqs!(wait(&log, &mut tiling, mark(3, 3, true), 2, 2) => None,
+                tiling => TilingWaits::default(),
+                wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100),
+                wait(&log, &mut tiling, mark(4, 4, true), ta, frag) => want);
+        }
+        /* Kicks 1 to 3 are another queue's. */
+        let mut tiling = TilingWaits::default();
+        let mut other = ok!(queue::RenderLog::new());
+        eqs!(wait(&log, &mut tiling, mark(3, 3, false), 2, 2) => Some(0x100));
+        other.note(mark(1, 4, false));
+        eqs!(wait(&other, &mut tiling, mark(2, 5, false), 0, 1) => Some(0x200));
+    }
+
     /// M5 same-pair ordering: selective `(class 1, 0x0a741=0)` for fragment-dependent renders,
     /// `(class 3, 0x0a741=3)` preserved for independent renders, and exact `ta_prior_render > 1`
     /// resolution through `RenderLog::through`.
@@ -8318,6 +8844,7 @@ mod tests {
         tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
         tx_len: core::cell::Cell<usize>,
         render_marks: core::cell::RefCell<fw::ClassicRenderTxMarks>,
+        compute_marks: core::cell::RefCell<fw::ClassicComputeTxMarks>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
@@ -8366,16 +8893,19 @@ mod tests {
         }
         fn enqueue_classic(
             &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
-            render_order: Option<(u32, u64)>,
+            order: Option<(u32, u64)>,
         ) -> Result<u32> {
             if self.fail.get() { return Err(EIO); }
             let ch = *room;
-            if let Some((pair_id, seq)) = render_order {
-                if !self.render_marks.borrow_mut().admit(
-                    ch as usize, pair_id as usize, qinfo_va, seq, new_queue,
-                ) {
-                    return Ok(ch);
-                }
+            if let Some((unit, seq)) = order {
+                let newest = if ch == 2 {
+                    self.compute_marks.borrow_mut().admit(unit as usize, seq, new_queue)
+                } else {
+                    self.render_marks.borrow_mut().admit(
+                        ch as usize, unit as usize, qinfo_va, seq, new_queue,
+                    )
+                };
+                if !newest { return Ok(ch); }
             }
             let n = self.tx_len.get();
             let mut recs = self.tx_recs.get();
@@ -8997,6 +9527,7 @@ mod tests {
         let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
         let mk = |head: u16, new_q: bool, entries: u32| ClassicComputeSubmit {
             qinfo_va: 0x3000, head, event_id: 0x42, new_queue: new_q, entries,
+            pipe_id: 0, seq: 1,
         };
 
         let mb = FakeMailbox::new();
@@ -9105,9 +9636,13 @@ mod tests {
         }
         let (mut aux, mut lone, zero) = (q, q, uapi::drm_aurora_ray_query::default());
         aux.auxiliary = 32; lone.scs_layout = 0;
-        checks!(ok!(rt::StageRay::new(&q)).enabled(), rt::StageRay::new(&aux).is_ok(),
-                !ok!(rt::StageRay::new(&zero)).enabled());
-        assert_eq!(rt::StageRay::new(&lone).err(), Some(EINVAL));
+        for tier in [rt::Tier::G17p, rt::Tier::Classic] {
+            let stage = ok!(rt::StageRay::new(&q, tier));
+            checks!(stage.enabled(), rt::StageRay::new(&aux, tier).is_ok(),
+                    !ok!(rt::StageRay::new(&zero, tier)).enabled());
+            eqs!(stage.pool_pages => 0,
+                 rt::StageRay::new(&lone, tier).err() => Some(EINVAL));
+        }
     }
 
     #[test]
@@ -9199,11 +9734,14 @@ mod tests {
         }));
         checks!(tables.traces() && !tables.scratch(), lone.scratch() && !lone.tables.enabled());
         assert_eq!(lone.tables.m5_words(), [0; 6]);
-        let mut m5 = 0;
+        let mut tiers = [0; 2];
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            assert_eq!(ring::rt_tier(s), rt::Tier::M5); checks!(!ring::render_ray(s)); m5 += 1;
+            let gen1 = s.is_g17p_silicon();
+            let want = if gen1 { rt::Tier::Gen1Resources } else { rt::Tier::M5 };
+            eqs!(ring::rt_tier(s) => want, ring::render_ray(s) => gen1);
+            tiers[usize::from(gen1)] += 1;
         }
-        assert_eq!(m5, 7);
+        assert_eq!(tiers, [6, 1]);
     }
 
     #[test]
@@ -9357,6 +9895,8 @@ mod tests {
         eqs!(queue::render_scs_pages(a18, 5, 1, [layout, 0]) => Ok([989, 0]),
              queue::render_scs_pages(m5, 20, 2, [0, 0]) => Ok([0, 0]),
              queue::render_scs_pages(m5, 20, 2, [layout, layout]).err() => Some(EOPNOTSUPP),
+             queue::render_scs_pages(j700_27_2(), 5, 1, [0, 0]) => Ok([0, 0]),
+             queue::render_scs_pages(j700_27_2(), 5, 1, [layout, 0]).err() => Some(EOPNOTSUPP),
              queue::render_scs_pages(a18, 5, 1, [0xffff_ffff_ffff_ffff, 0]).err() => Some(EINVAL));
     }
 
@@ -9382,10 +9922,6 @@ mod tests {
              queue::g17p_pool_fits(509) => Ok(()), queue::g17p_pool_fits(510) => Err(E2BIG),
              queue::g17p_pool_fits(rt::G17P_MAX_BLOCKS) => Err(E2BIG),
              b.try_alloc(bytes(509), pg) => Ok(Some(hi.start)),
-             queue::pool_va_room(Ok(())) => Ok(Some(())),
-             queue::pool_va_room(Err(ENOSPC)) => Ok(None),
-             queue::pool_va_room(Err(ENOMEM)) => Err(ENOMEM),
-             queue::POOL_VA_LIMIT_NS => 30_000_000_000,
              queue::render_scs_pages(a18, 6, 1, [0x0130_0000_6001_0070; 2]) => Ok([989, 989]));
     }
 
@@ -9409,17 +9945,6 @@ mod tests {
     }
 
     #[test]
-    fn test_classic_base_manager_per_vm() {
-        let mut page = [0xffu8; 0x108];
-        for va in [fw_va(0x40_0000), fw_va(0x40_4000)] {
-            vm::init_classic_base_manager(&mut page, va);
-            check_words!(rd64, &page; 0 => va, 0x14 => 0x70_0600_0000, 0x30 => 0x70_0602_0000,
-                         0x4c => va + 0x100, 0x54 => 0, 0x100 => 0);
-            page.fill(0xaa);
-        }
-    }
-
-    #[test]
     fn test_classic_scs_units() {
         let seeds = 95 * 512;
         let r = vm::classic_scs_ranges(0, seeds);
@@ -9438,13 +9963,13 @@ mod tests {
             let l = i % 8 == 0 && i < 16 * 8;
             eqs!(vm::classic_uma_seed_qword(l, i, pool) => vm::classic_uma_qword(l, i, pool, 8192));
         }
-        let mut d = [0u8; 0xa0];
+        let mut d = [0xffu8; 0xa0];
         vm::encode_classic_compute_uma_manager(
             &mut d, fw_va(0x40_0000), 2, r[1].0, r[2].0, fw_va(0x40_0100), seeds,
             rt::classic::freelist_records(seeds),
         );
         check_words!(rd64, &d; 0x00 => fw_va(0x40_0000), 0x14 => r[1].0,
-                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100));
+                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100), 0x54 => 0);
         check_words!(rd32, &d; 0x08 => 2, 0x10 => 2, 0x1c => 0x80000, 0x24 => seeds, 0x2c => seeds,
                      0x40 => 4, 0x48 => 760, 0x5c => 1, 0x84 => 1, 0x94 => 2);
     }
@@ -9705,7 +10230,8 @@ mod tests {
         let (r, p, geo) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default(),
                            cmd::ClassicGeometry::default());
         let pkt = ring::DecodedCmd::zeroed().render;
-        let ray = ok!(rt::StageRay::new(&mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000)));
+        let ray = ok!(rt::StageRay::new(
+            &mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000), rt::Tier::Classic));
         let (none, tbl) = (rt::StageRay::default(), ray.tables.gen1_words());
         for g15s in [false, true] {
             let base_n = if g15s { 74 } else { 66 };
@@ -9742,7 +10268,7 @@ mod tests {
         let layout = 0x0130_0000_6001_0070;
         for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
             let supported = spec.classic_layout().supports_render_scs;
-            assert_eq!(ring::render_ray(spec), supported);
+            eqs!(ring::render_ray(spec) => supported, ring::render_scs_reserved(spec) => supported);
             if supported {
                 assert_eq!(
                     queue::render_scs_pages(spec, 18, 3, [layout, layout]),
@@ -9815,7 +10341,8 @@ mod tests {
             width_px: 256, height_px: 256, layers: 1, samples: 1, sample_size_bytes: 4,
             utile_width_px: 32, utile_height_px: 32, ..Default::default()
         };
-        let stage = ok!(rt::StageRay::new(&mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000)));
+        let stage = ok!(rt::StageRay::new(
+            &mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000), rt::Tier::G17p));
         let (mut ta, mut fs, base) = (kbuf!(0x9c0), kbuf!(0x2240), render_args(&pkt));
         let (ta0, fs0) = cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &base);
         let (ta_plain, fs_plain) = (desc_regs_at(&ta, 0x60, 0x768), desc_regs_at(&fs, 0xa0, 0x7a8));
@@ -10275,6 +10802,11 @@ mod tests {
         );
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
+        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6040))), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6041))), quiet, 0), Err(EOPNOTSUPP)
+        );
         for spec in chip::CHIPS
             .iter()
             .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
@@ -10286,6 +10818,31 @@ mod tests {
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
             Err(EOPNOTSUPP)
         );
+    }
+
+    /// A deep sleep that prepare is sure to refuse is vetoed first, and no other one is.
+    #[test]
+    fn test_deep_veto_matches_prepare() {
+        let live = sleep::StageAQuiescence { open_files: 2, healthy: true, ..Default::default() };
+        let mut vetoed = 0;
+        for spec in &chip::CHIPS {
+            let mut ctl = sleep::StageAController::new();
+            let can_stop = sleep::live_clients_supported(spec);
+            let veto = ctl.vetoes_deep(can_stop);
+            assert_eq!(veto, !can_stop);
+            vetoed += u32::from(veto);
+            /* The s2idle it goes to instead is one prepare lets through. */
+            assert!(ctl.begin_prepare_live(false, live, 0, can_stop).is_ok());
+            assert_eq!(veto, ctl.begin_prepare_live(true, live, 0, can_stop).is_err());
+            /* Quiesced for a deep sleep: nothing to veto any more. */
+            assert!(veto || !ctl.vetoes_deep(false));
+        }
+        assert!(vetoed > 0);
+        for id in [0x8152, 0x6041] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(sleep::StageAController::new()
+                .vetoes_deep(sleep::live_clients_supported(spec)));
+        }
     }
 
     #[test]
@@ -10320,11 +10877,14 @@ mod tests {
             ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6030)),
             ok!(chip::lookup_by_id(0x6031)),
         );
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
                 sleep::supported(t8122), !sleep::supported(t6031),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
+                sleep::supported(t6040), !sleep::supported(t6041),
                 sleep::supported(t6030));
+        let mut t6040_dual = *t6040;
+        t6040_dual.flags |= CHIP_F_DUAL_ASC;
+        checks!(!sleep::supported(&t6040_dual));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
         checks!(!sleep::supported(&t6030_no_sram));
@@ -10359,6 +10919,8 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(14))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(t6040) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
+            sleep::policy_flags(t6041) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
         );
     }
 
@@ -10386,6 +10948,7 @@ mod tests {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
         let t8122 = ok!(chip::lookup_by_id(0x8122));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
+        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
@@ -10395,6 +10958,8 @@ mod tests {
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
                 sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
+                sleep::mmio_supported(t6040, 0, gate), !sleep::mmio_supported(t6040, 0, gate - 1),
+                sleep::mmio_supported(t6041, 0, gate), !sleep::mmio_supported(t6041, 0, gate - 1),
                 sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab));
     }
 
@@ -10455,6 +11020,17 @@ mod tests {
                 Ok(())
             }));
             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        }
+        let v26_expected = [Raise, Auto, Pmp, Gating, Restart(Gfx)];
+        for id in [0x6040, 0x6041] {
+            let (mut v26_seen, mut v26_count) = ([None; 10], 0);
+            ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(id)), |step| {
+                if let Some(slot) = v26_seen.get_mut(v26_count) { *slot = Some(step); }
+                v26_count += 1;
+                Ok(())
+            }));
+            eqs!(v26_count => v26_expected.len(),
+                 &v26_seen[..v26_count] => &v26_expected.map(Some)[..]);
         }
     }
 
@@ -10633,6 +11209,15 @@ mod tests {
                  ce.begin_prepare(true, quiet, 11) => Err(EBUSY));
             checks!(!ce.allows_open());
         }
+        // Parked by a dark wake, and the sleep after it failed before `.prepare`: restarted once
+        // the suspend is over, although that attempt saw no firmware resume of its own.
+        let mut dw = armed_prep(10);
+        checks!(!dw.is_parked());
+        eqs!(dw.on_complete(true, true, true, 11, true) => CA::DeferDarkWake);
+        checks!(dw.is_parked(), matches!(dw.on_complete(false, false, false, 11, false),
+                                         CA::WarmRestart { .. }), !dw.is_parked());
+        dw.finish_restart(true);
+        eqs!(dw.state() => St::Running);
         let mut wf = armed_prep(10);
         checks!(matches!(wf.on_complete(true, true, true, 11, false), CA::WarmRestart { .. }));
         wf.finish_restart(false);
@@ -10674,7 +11259,9 @@ mod tests {
         }
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
                 sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(13))),
-                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))));
+                sleep::live_clients_supported(ok!(chip::select_t8142_for_opp_count(14))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6040))),
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
@@ -10727,6 +11314,26 @@ mod tests {
              fw::kick_gate_sleep_step(false, true) => fw::KickGateStep::Enter,
              fw::kick_gate_sleep_step(true, false) => fw::KickGateStep::Keep,
              fw::kick_gate_sleep_step(true, true) => fw::KickGateStep::Wait);
+    }
+
+    #[test]
+    fn test_sleep_drain_waits_while_jobs_finish() {
+        use crate::sleep::DrainWait;
+        // `jobs` of `job_ms` each, one after the other: how long the sleep waits, and whether
+        // the GPU is done by then.
+        let run = |jobs: usize, job_ms: u32| {
+            let (mut w, mut t) = (DrainWait::new(), 0);
+            loop {
+                let left = jobs.saturating_sub((t / job_ms) as usize);
+                if left == 0 { return (t, true); }
+                if !w.keep_waiting(left, 5) { return (w.waited_ms(), false); }
+                t += 5;
+            }
+        };
+        eqs!(run(1, 120) => (120, true), run(25, 120) => (3_000, true),
+             run(64, 120) => (7_680, true), run(1, 2_900) => (2_900, true));
+        checks!(!run(1, 60_000).1, run(1, 60_000).0 <= DrainWait::STALL_MS + 5,
+                run(64, 1_000) == (DrainWait::LIMIT_MS, false));
     }
 
     #[test]
@@ -11970,7 +12577,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Classic G15S, G15C, G15D and G16G advertise and admit depth-only ZLS control bit 0. */
+        /* Every Classic G15 and G16 advertises and admits depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -11980,7 +12587,7 @@ mod tests {
                 )
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
-        let supported = [0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
+        let supported = [0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132];
         for spec in &chip::CHIPS {
             let want = supported.contains(&spec.chip_id);
             eqs!(
@@ -11990,6 +12597,7 @@ mod tests {
         }
         let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
         let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+        let g15g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8122)));
         let depth_only = uapi::drm_aurora_pkt_render {
             width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 0,
             utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
@@ -12011,7 +12619,7 @@ mod tests {
                 &g15s
             ).err() => Some(EINVAL)
         );
-        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
+        /* Every depth-only precondition violation is refused with EINVAL on G15G and G16G. */
         let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
             &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
             &|r| r.stencil_base = 0x10_3000_0000, &|r| r.zls_ctrl = 1,
@@ -12020,7 +12628,8 @@ mod tests {
         for edit in bad {
             let mut pkt = depth_only;
             edit(&mut pkt);
-            eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
+            eqs!(decode(&pkt, &g15g).err() => Some(EINVAL),
+                decode(&pkt, &g16g).err() => Some(EINVAL));
         }
     }
 
@@ -12106,6 +12715,295 @@ mod tests {
             zb.sample(now + power::ZONE_CONFIRM_NS, seq + 1, 105_000, Some(limits), false),
             power::COOLING_MAX
         );
+    }
+
+    #[test]
+    fn test_m5_demand_effort() {
+        use power::{m5_submission_effort, M5Effort, EFFORT_IDLE_HOLD_NS, FULL_EFFORT};
+
+        let mut e = M5Effort::new();
+        let t0 = 1_000_000_000u64;
+
+        // Light paced compositing: no waiters, not GPU-bound -> 0 on M5, FULL_EFFORT on non-M5.
+        assert!(!e.note_bound(false));
+        assert!(!e.note_waiters(t0, (0, 0)));
+        assert!(!e.note_compute_waiters(t0, (0, 0)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+        assert_eq!(m5_submission_effort(false, &e), FULL_EFFORT);
+
+        // Active host waiter lifts M5 effort to FULL_EFFORT and holds for EFFORT_IDLE_HOLD_NS.
+        assert!(e.note_waiters(t0 + 1_000_000, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t0 + 1_000_000 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // A wait that began and completed between polls still lifts via seen_waits delta.
+        let t1 = t0 + 50_000_000;
+        assert!(e.note_waiters(t1, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_waiters(t1 + EFFORT_IDLE_HOLD_NS, (0, 2)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Pure-compute waiter lifts M5 effort independently and decays after 16 ms.
+        let t2 = t1 + 50_000_000;
+        assert!(e.note_compute_waiters(t2, (1, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(!e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS - 1, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_compute_waiters(t2 + EFFORT_IDLE_HOLD_NS, (0, 1)));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Sustained GPU-bound loop lifts without host waiters and drops once unbound.
+        assert!(e.note_bound(true));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        assert!(e.note_bound(false));
+        assert_eq!(m5_submission_effort(true, &e), 0);
+
+        // Reset clears latched state (suspend / quiesce).
+        assert!(e.note_bound(true));
+        assert!(e.note_waiters(t2 + 100_000_000, (1, 3)));
+        assert_eq!(m5_submission_effort(true, &e), FULL_EFFORT);
+        e.reset();
+        assert_eq!(m5_submission_effort(true, &e), 0);
+    }
+
+    /// The A18 Pro runs the M5 firmware protocol from 27.2 on, but its GPU stalls at effort 0.
+    #[test]
+    fn test_demand_effort_chips() {
+        let base = ok!(chip::lookup_by_id(0x8140));
+        for ver in [[26, 6, 2], [27, 2, 0]] {
+            assert!(!chip::select_sksm_for_fw(base, ver).has_demand_effort());
+        }
+        for id in [0x6050, 0x8142] {
+            assert!(ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
+        for id in [0x6040, 0x6041, 0x8132] {
+            assert!(!ok!(chip::lookup_by_id(id)).has_demand_effort());
+        }
+    }
+
+    #[test]
+    fn test_m5_exported_out_fence_waiter_tracking() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let slot = stamp_slot!(24, 0);
+        let (w0, c0) = shim::out_waiters();
+        let (cw0, cc0) = shim::out_compute_waiters();
+
+        // 1) Exported render fence: host wait increments out_waiters, not out_compute_waiters.
+        let (f_rend, s_rend) = ok!(slot.push(false));
+        let out_rend = ok!(shim::OutFence::new()).arm_exported(&[f_rend.raw()], None, false);
+        eqs!(shim::out_waiters() => (w0, c0), shim::out_compute_waiters() => (cw0, cc0));
+        // SAFETY: `out_rend` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_rend.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+        eqs!(slot.retire_hardirq(s_rend, 1) => 1);
+        ok!(shim::fence_wait(out_rend.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 1),
+            shim::out_compute_waiters() => (cw0, cc0)
+        );
+
+        // 2) Exported pure-compute fence: host wait increments both waiter pairs.
+        let (f_comp, s_comp) = ok!(slot.push(true));
+        let out_comp = ok!(shim::OutFence::new()).arm_exported(&[f_comp.raw()], None, true);
+        // SAFETY: `out_comp` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_comp.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 2),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 1)
+        );
+        eqs!(slot.retire_hardirq(s_comp, 1) => 1);
+        ok!(shim::fence_wait(out_comp.raw(), 1000));
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+
+        // 3) Internal scope chaining over an exported fence unwraps to inner non-exported
+        //    children: it does not count as a host waiter AND leaves out_prev un-signaled so a
+        //    subsequent host wait on out_prev still counts and lifts effort.
+        let (f_prev, s_prev) = ok!(slot.push(true));
+        let (f_next, s_next) = ok!(slot.push(true));
+        let out_prev = ok!(shim::OutFence::new()).arm_exported(&[f_prev.raw()], None, true);
+        let out_chained = ok!(shim::OutFence::new()).arm_exported(
+            &[out_prev.raw(), f_next.raw()], None, true,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 2),
+            shim::out_compute_waiters() => (cw0, cc0 + 1)
+        );
+        // Host wait on out_prev AFTER out_chained was armed over it still increments by 1.
+        // SAFETY: `out_prev` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_prev.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 3),
+            shim::out_compute_waiters() => (cw0 + 1, cc0 + 2)
+        );
+        // Waiting on the chained fence itself also counts.
+        // SAFETY: `out_chained` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(out_chained.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 2, c0 + 4),
+            shim::out_compute_waiters() => (cw0 + 2, cc0 + 3)
+        );
+        eqs!(slot.retire_hardirq(s_next, 1) => 2);
+        ok!(shim::fence_wait(out_prev.raw(), 1000));
+        ok!(shim::fence_wait(out_chained.raw(), 1000));
+        let _ = s_prev;
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+
+        // 4) Idle queue submits frame N (anchor_fence_N on cumulative timeline), then frame N+1
+        //    builds its scope via ProgressTimeline::scope_prev() (inner chain). A subsequent host
+        //    wait on frame N's anchor fence must still count and lift effort.
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let (fn0, sn0) = ok!(slot.push(false));
+        let anchor_n = ok!(shim::OutFence::new()).arm_exported(&[fn0.raw()], None, false);
+        so.add_point(ok!(FenceChain::new()), &anchor_n, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_n, &fn0, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fn1, sn1) = ok!(slot.push(false));
+        let scope_n1 = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fn1.raw()], None, false,
+        );
+        eqs!(
+            shim::out_waiters() => (w0, c0 + 4),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        // Host waits on frame N's anchor fence AFTER frame N+1 armed its scope.
+        // SAFETY: `anchor_n` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_n.raw()) };
+        eqs!(
+            shim::out_waiters() => (w0 + 1, c0 + 5),
+            shim::out_compute_waiters() => (cw0, cc0 + 3)
+        );
+        eqs!(slot.retire_hardirq(sn0, 1) => 1);
+        ok!(shim::fence_wait(anchor_n.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 5), page.completed_timeline => 1);
+        eqs!(slot.retire_hardirq(sn1, 1) => 1);
+        ok!(shim::fence_wait(scope_n1.raw(), 1000));
+        tl.detach();
+
+        // 5) Unwrapping exported inputs must never drop sibling fences when AURORA_OUT_CHILDREN
+        //    (8) would overflow: an 8-child exported fence plus a live sibling keeps the sibling
+        //    attached so the combined fence cannot signal before the sibling finishes.
+        let (f0, _s0) = ok!(slot.push(false));
+        let (f1, _s1) = ok!(slot.push(false));
+        let (f2, _s2) = ok!(slot.push(false));
+        let (f3, _s3) = ok!(slot.push(false));
+        let (f4, _s4) = ok!(slot.push(false));
+        let (f5, _s5) = ok!(slot.push(false));
+        let (f6, _s6) = ok!(slot.push(false));
+        let (f7, s7) = ok!(slot.push(false));
+        let (f_sib, s_sib) = ok!(slot.push(false));
+        let out_full = ok!(shim::OutFence::new()).arm_exported(
+            &[
+                f0.raw(), f1.raw(), f2.raw(), f3.raw(),
+                f4.raw(), f5.raw(), f6.raw(), f7.raw(),
+            ],
+            None,
+            false,
+        );
+        let out_with_sib = ok!(shim::OutFence::new()).arm_exported(
+            &[out_full.raw(), f_sib.raw()], None, false,
+        );
+        eqs!(slot.retire_hardirq(s7, 1) => 8);
+        ok!(shim::fence_wait(out_full.raw(), 1000));
+        // SAFETY: `out_with_sib` is a live `dma_fence` reference owned by this test.
+        assert!(!unsafe { kernel::bindings::dma_fence_is_signaled(out_with_sib.raw()) });
+        eqs!(slot.retire_hardirq(s_sib, 1) => 1);
+        ok!(shim::fence_wait(out_with_sib.raw(), 1000));
+
+        // 6) Repeated cumulative-only timeline submissions must garbage-collect signaled
+        //    inner_chain nodes instead of pinning every finished hardware fence until detach.
+        let mut page2 = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so2 = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page2` outlives `tl2` and `tl2.detach()` runs before `page2` drops.
+        let tl2 = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page2.completed_timeline) });
+        let (f_first, s_first) = ok!(slot.push(false));
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &a1, &f_first, 1);
+            eqs!(slot.retire_hardirq(s_first, 1) => 1);
+            ok!(shim::fence_wait(a1.raw(), 1000));
+        }
+        for pt in 2u64..=16 {
+            let (fk, sk) = ok!(slot.push(false));
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, false);
+            so2.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl2.arm_syncobj(ok!(shim::TimelineNode::new()), &so2, &ak, &fk, pt);
+            eqs!(slot.retire_hardirq(sk, 1) => 1);
+            ok!(shim::fence_wait(ak.raw(), 1000));
+        }
+        // Only this test's local `f_first` handle should remain; inner_chain GC dropped the rest.
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        assert_eq!(first_refs, 1);
+        tl2.detach();
+    }
+
+    #[test]
+    fn test_out_fence_signalled_drops_children() {
+        use kernel::dma_fence::RawDmaFence;
+        // SAFETY: the caller passes a live `dma_fence` reference.
+        let refs = |f: *mut kernel::bindings::dma_fence| unsafe {
+            (*f).refcount.refcount.refs.counter
+        };
+        let lock = ok!(kernel::sync::Arc::pin_init(
+            kernel::sync::new_spinlock_irq!(()), GFP_KERNEL,
+        ));
+        let slot = stamp_slot!(25, 0);
+        let (f, s) = ok!(slot.push(false));
+        let inner = ok!(shim::OutFence::new()).arm(&[f.raw()], None);
+        let outer = ok!(shim::OutFence::new()).arm(&[inner.raw()], None);
+        {
+            /* Stamps retire with interrupts off under the firmware's slot table lock. */
+            let _guard = lock.lock();
+            eqs!(slot.retire_hardirq(s, 1) => 1);
+        }
+        ok!(shim::fence_wait(outer.raw(), 1000));
+        /* Without a retiring stamp on this CPU the completion runs from irq_work: let it end. */
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+        eqs!(refs(inner.raw()) => 1, refs(f.raw()) => 1);
+    }
+
+    #[test]
+    fn test_out_fence_nested_release() {
+        use kernel::dma_fence::RawDmaFence;
+        const DEPTH: usize = 4096;
+        for exported in [false, true] {
+            let first = ok!(shim::OutFence::new()).defer();
+            let mut last = first.clone();
+            for _ in 0..DEPTH {
+                let out = ok!(shim::OutFence::new());
+                last = if exported {
+                    out.arm_exported(&[last.raw()], None, false)
+                } else {
+                    out.arm(&[last.raw()], None)
+                };
+            }
+            assert!(!shim::fence_is_signaled(last.raw()));
+            shim::out_resolve(&first, &[], None);
+            ok!(shim::fence_wait(last.raw(), 30_000));
+            drop(first);
+            drop(last);
+        }
     }
 
     #[test]
@@ -12559,6 +13457,419 @@ mod tests {
         check_initdata(j700, prof, rows);
         check_compute();
         check_render_templates();
+    }
+
+    fn j700_27_2() -> &'static chip::ChipSpec {
+        chip::select_sksm_for_fw(chip::lookup_by_id(0x8140).unwrap(), [27, 2, 0])
+    }
+
+    /* The A18 Pro on 27.2 runs the M5 command layout over G17P's Gen1 register file (#5996):
+     * its compute ray registers take the Gen1 table words, scratch size, tail, stack and window
+     * (drm/asahi #6127), while every other M5 board keeps the M5 words. */
+    #[test]
+    fn test_j700_27_2_compute_ray_gen1_registers() {
+        let hal200 = ok!(chip::lookup_by_id(0x8140));
+        let limits = ring::RenderLimits::of(j700_27_2());
+        checks!(limits.ray == rt::Tier::Gen1Resources, limits.render_ray,
+                ring::RenderLimits::of(hal200).ray == rt::Tier::G17p);
+
+        /* Both models from one layout: the Gen2 pool envelope stays, the registers take Gen1. */
+        let layout = 0x0130_0000_6001_0070;
+        let q = mesa_ray_query(layout, 0x10_0040_0000);
+        let gen1 = |q: &uapi::drm_aurora_ray_query| {
+            rt::ComputeRay::new(q, rt::Tier::Gen1Resources)
+        };
+        let m5 = ok!(rt::ComputeRay::new(&q, rt::Tier::M5));
+        let ray = ok!(gen1(&q));
+        checks!(ray.gen1 == ok!(rt::Gen1Scratch::new(layout)), ray.gen2 == m5.gen2,
+                ray.tables == m5.tables, ray.scratch() && ray.traces());
+        eqs!((ray.gen1.pages(), ray.gen2.pages(), ray.auxiliary) => (989, 0x3f3, 0));
+
+        let mut d = [0u8; 0x1000];
+        let args = cmd::SksmComputeArgs {
+            num_clusters: 1, j813: true, g17p_regs: true, ray, ..compute_args()
+        };
+        cmd::encode_sksm_compute_m5(&mut d, &args);
+        let rq = desc_regs_at(&d, 0x40, 0x748);
+        eqs!(rq.first().copied() => Some((0x17d9, 1)), compute_checkpoints(&d) => [35, 36, 36, 37],
+             rq.len() => 37, rt_reg(&rq, 0x1a141) => None);
+        check_rt_tbl(&rq, [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1],
+                     ray.tables.gen1_words());
+        check_rt_regs(&rq, &[
+            (0x1a089, 0x10_0040_0080), (0x1a091, 0xc000_3800), (0x1a059, 0x6f_0000_0000),
+            (0x1a061, 0x3feff), (0x1a0b9, 0x100_1002_0000), (0x1a0c1, 0x160_0000_0000),
+            (0x101d1, 0x403dd), (0x0d479, rt::G17P_TAIL), (0x1a0e9, 0x70), (0x107a1, 0x160_0000),
+        ]);
+
+        /* Without scratch: the native disabled words, no SCS bracket. */
+        let tables = ok!(gen1(&mesa_ray_query(0, 0x10_0040_0000)));
+        checks!(tables.traces() && !tables.scratch());
+        let args = cmd::SksmComputeArgs { ray: tables, ..args };
+        cmd::encode_sksm_compute_m5(&mut d, &args);
+        let plain = desc_regs_at(&d, 0x40, 0x748);
+        eqs!(compute_checkpoints(&d) => [34, 35, 35, 36], plain.len() => 36);
+        check_rt_regs(&plain, &[
+            (0x1a089, 0x10_0040_0080), (0x101d1, 0), (0x0d479, 0), (0x1a0e9, 8),
+            (0x107a1, 0xff_0000),
+        ]);
+        checks!(plain.iter().all(|&(r, _)| r != 0x17d9));
+
+        /* Gen1 owns its tail, so an auxiliary allocation is refused, with scratch or without; so
+         * are cliques without a payload, which enable Gen2 storage but no Gen1 scratch. */
+        let mut aux_q = q;
+        aux_q.auxiliary = 16;
+        let mut lone_aux = mesa_ray_query(0, 0x10_0040_0000);
+        lone_aux.auxiliary = 16;
+        let mut padded = q;
+        padded.pad = 1;
+        let cliques = mesa_ray_query((1 << 24) | 8, 0x10_0040_0000);
+        checks!(ok!(rt::ComputeRay::new(&cliques, rt::Tier::M5)).gen2.enabled());
+        for bad in [aux_q, lone_aux, padded, cliques] {
+            eqs!(gen1(&bad).err() => Some(EINVAL));
+        }
+
+        /* Other M5 boards keep the M5 table words, Gen2 scratch and auxiliary word. */
+        let aux = ok!(rt::ComputeRay::new(&aux_q, rt::Tier::M5));
+        cmd::encode_sksm_compute_m5(&mut d, &cmd::SksmComputeArgs { ray: aux, ..compute_args() });
+        check_rt_regs(&desc_regs_at(&d, 0x40, 0x748), &[
+            (0x1a089, 0x8_0010_0040_0080), (0x1a059, 0x10_0040_0000), (0x1a061, 1),
+            (0x101d1, 0x403f3), (0x0d479, 16), (0x1a141, 0x13e_c000),
+        ]);
+    }
+
+    /* Ray-query features follow the tier: one bit set for each model, never both render bits, and
+     * the resource-list bit only while the planner sizes the pools. */
+    #[test]
+    fn test_ray_query_features_follow_the_tier() {
+        const C: u64 = uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY as u64;
+        const R: u64 = uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY as u64;
+        const L: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RAY_QUERY_RESOURCES as u64;
+        eqs!((C, R, L) => (1 << 9, 1 << 10, 1 << 28));
+        let mut lists = 0;
+        for s in chip::CHIPS.iter() {
+            let (want, bare) = match ring::rt_tier(s) {
+                rt::Tier::None => (0, 0),
+                rt::Tier::G17p => (C | R, C | R),
+                rt::Tier::Classic if s.classic_layout().supports_render_scs => (C | R, C | R),
+                rt::Tier::Classic | rt::Tier::M5 => (C, C),
+                rt::Tier::Gen1Resources => { lists += 1; (C | L, C) }
+            };
+            eqs!(ring::ray_query_features(s, true) => want,
+                 ring::ray_query_features(s, false) => bare);
+        }
+        eqs!(lists => 1, ring::ray_query_features(j700_27_2(), true) => C | L);
+    }
+
+    #[test]
+    fn test_rt_gen1_resources_stage_rules() {
+        let new = |q: &uapi::drm_aurora_ray_query| rt::StageRay::new(q, rt::Tier::Gen1Resources);
+        let q = mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000);
+        let stage = ok!(new(&q));
+        /* The registers take the Gen1 scratch of HAL200's stages, the pool the Gen2 envelope. */
+        let hal200 = ok!(rt::StageRay::new(&q, rt::Tier::G17p));
+        checks!(stage.enabled(), stage.scratch == hal200.scratch, stage.tables == hal200.tables,
+                !ok!(new(&uapi::drm_aurora_ray_query::default())).enabled());
+        eqs!((stage.scratch.pages(), stage.pool_pages, hal200.pool_pages) => (989, 0x3f3, 0));
+        let edits: [&dyn Fn(&mut uapi::drm_aurora_ray_query); 9] = [
+            &|b| b.auxiliary = 8, &|b| b.auxiliary = 4, &|b| b.pad = 1,
+            /* Tables without scratch, scratch without tables. */
+            &|b| b.scs_layout = 0,
+            &|b| *b = uapi::drm_aurora_ray_query { scs_layout: b.scs_layout, ..Default::default() },
+            /* Cliques without a payload; a layout without cliques; one no pool holds. */
+            &|b| b.scs_layout = (1 << 24) | 8,
+            &|b| *b = uapi::drm_aurora_ray_query { scs_layout: 0x1_0070, ..Default::default() },
+            &|b| b.scs_layout = 0x0001_0000_0100_ffff,
+            &|b| b.intersection_count = 0,
+        ];
+        for edit in edits {
+            let mut b = q; edit(&mut b);
+            eqs!(new(&b).err() => Some(EINVAL));
+        }
+        /* The envelope holds every enabled layout's Gen1 region and its tail. */
+        for layout in [0x0130_0000_6001_0070, (1 << 32) | (1 << 24) | 8, 0x0028_0000_6000_0070,
+                       0x0080_0000_2801_00e8, 0x0058_0000_6001_0070] {
+            let s = ok!(new(&mesa_ray_query(layout, 0x10_0040_0000)));
+            checks!(u64::from(s.pool_pages)
+                        >= u64::from(s.scratch.pages()) + rt::GEN2_ENVELOPE_PAGES,
+                    rt::GEN2_ENVELOPE_PAGES >= rt::G17P_TAIL);
+        }
+    }
+
+    /* The A18 Pro's render stages on 27.2 (drm/asahi #6127, `build_ta_registers_len_into`,
+     * `build_fragment_registers_into`): Gen1 words in the M5 register arrays, bracketed by
+     * 0x17e1 and 0x17d9, and bit 61 of each traced stage's kick. */
+    #[test]
+    fn test_j700_27_2_render_ray_gen1_registers() {
+        use cmd::SksmRenderArgs as RA;
+        use template::Path as TP;
+        const TA_TBL: [u32; 6] = [0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1];
+        const FS_TBL: [u32; 6] = [0x1a0a9, 0x1a0b1, 0x1a079, 0x1a081, 0x1a0d9, 0x1a0e1];
+        let pkt = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x5a_fd00_0000, isp_scissor_base: 0x5a_fe00_0000,
+            width_px: 256, height_px: 256, layers: 1, samples: 1, sample_size_bytes: 4,
+            utile_width_px: 32, utile_height_px: 32, ..Default::default()
+        };
+        let stage = ok!(rt::StageRay::new(
+            &mesa_ray_query(0x0130_0000_6001_0070, 0x10_0040_0000), rt::Tier::Gen1Resources));
+        let none = rt::StageRay::default();
+        let base = RA { j813: true, g17p_regs: true, ..render_args(&pkt) };
+        let (mut ta, mut fs) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let (ta0, fs0) = cmd::encode_sksm_render_m5(&mut ta, &mut fs, &base);
+        let (ta_plain, fs_plain) = (desc_regs_at(&ta, 0x60, 0x768), desc_regs_at(&fs, 0xa0, 0x7a8));
+        check_rt_tbl(&ta_plain, TA_TBL, [0; 6]);
+        check_rt_tbl(&fs_plain, FS_TBL, [0; 6]);
+        check_rt_regs(&ta_plain, &[
+            (0x101c9, 0), (0x0d471, 0), (0x1a0f1, 8), (0x1a149, 0), (0x10799, 0xff_0000)]);
+        check_rt_regs(&fs_plain, &[
+            (0x101c1, 0), (0x0d469, 0), (0x1a0f9, 8), (0x1a151, 0), (0x10791, 0xff_0200)]);
+
+        /* Each stage is encoded on its own: the other one's array does not change. */
+        for (vertex, fragment) in [(true, true), (true, false), (false, true)] {
+            let ray = [if vertex { stage } else { none }, if fragment { stage } else { none }];
+            let (ta1, fs1) = cmd::encode_sksm_render_m5(&mut ta, &mut fs, &RA { ray, ..base });
+            let ta_rq = desc_regs_at(&ta, 0x60, 0x768);
+            let fs_rq = desc_regs_at(&fs, 0xa0, 0x7a8);
+            let (v, f) = (usize::from(vertex), usize::from(fragment));
+            eqs!((ta_rq.len(), fs_rq.len()) => (ta_plain.len() + 2 * v, fs_plain.len() + 2 * f),
+                 [0x38, 0x3a, 0x3c].map(|o| usize::from(rd16(&ta, o)))
+                     => [ta_rq.len() - 3, ta_rq.len(), ta_rq.len()],
+                 [0x80, 0x82, 0x84, 0x88].map(|o| usize::from(rd16(&fs, o)))
+                     => [fs_rq.len() - 4, fs_rq.len() - 2, fs_rq.len() - 2, fs_rq.len()],
+                 (ta1[0], fs1[0]) => (
+                     ta0[0].map(|(o, n)| (o, n + 2 * v as u8)),
+                     fs0[0].map(|(o, n)| (o, n + 2 * f as u8)),
+                 ),
+                 fs1[1..] => fs0[1..]);
+            let at = |regs: &KVec<(u32, u64)>, r: u32| regs.iter().position(|&(x, _)| x == r);
+            /* The brackets, and no register but them moves. */
+            for (rq, plain, on, open, close) in [
+                (&ta_rq, &ta_plain, vertex, 0, 0x1740), (&fs_rq, &fs_plain, fragment, 1, 0x1731),
+            ] {
+                let (enter, leave) = (at(rq, 0x17e1), at(rq, 0x17d9));
+                let edge = ok!(at(rq, close));
+                eqs!(enter => on.then_some(open),
+                     leave => on.then_some(if close == 0x1740 { edge - 1 } else { edge + 1 }));
+                checks!(rq.iter().map(|r| r.0).filter(|r| !matches!(r, 0x17e1 | 0x17d9))
+                            .eq(plain.iter().map(|r| r.0)),
+                        on || rq.iter().eq(plain.iter()));
+            }
+            eqs!(at(&ta_rq, 0x1748) => Some(v), at(&fs_rq, 0x1739) => Some(0));
+            if vertex {
+                check_rt_tbl(&ta_rq, TA_TBL, stage.tables.gen1_words());
+                check_rt_regs(&ta_rq, &[
+                    (0x1a099, 0x10_0040_0080), (0x1a0a1, 0xc000_3800), (0x1a069, 0x6f_0000_0000),
+                    (0x1a071, 0x3feff), (0x1a0c9, 0x100_1002_0000), (0x1a0d1, 0x160_0000_0000),
+                    (0x101c9, 0x403dd), (0x0d471, 8), (0x1a0f1, 0x70), (0x1a149, 0),
+                    (0x10799, 0x160_0000), (0x17e1, 1), (0x17d9, 1),
+                ]);
+            }
+            if fragment {
+                check_rt_tbl(&fs_rq, FS_TBL, stage.tables.gen1_words());
+                check_rt_regs(&fs_rq, &[
+                    (0x101c1, 0x403dd), (0x0d469, 8), (0x1a0f9, 0x70), (0x1a151, 0),
+                    (0x10791, 0x160_0200), (0x17e1, 1), (0x17d9, 1),
+                ]);
+            }
+        }
+
+        /* The mesh rendering buffer keeps its place after the window. */
+        let mesh = RA { ray: [stage, none], mesh_storage: 0x10_0250_0001, ..base };
+        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &mesh);
+        let regs = desc_regs_at(&ta, 0x60, 0x768);
+        let window = ok!(regs.iter().position(|&(r, _)| r == 0x10799));
+        eqs!(regs.get(window + 1).copied() => Some((0x1ca48, 0x10_0250_0001)));
+
+        /* An M5 board's renders encode no ray state, whatever they carry. */
+        let m5 = RA { j813: true, ..render_args(&pkt) };
+        let (mut ta2, mut fs2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &m5);
+        cmd::encode_sksm_render_m5(&mut ta2, &mut fs2, &RA { ray: [stage, stage], ..m5 });
+        checks!(ta.as_slice() == ta2.as_slice(), fs.as_slice() == fs2.as_slice());
+
+        /* Both kicks carry the scratch bit, and name the array ends above. */
+        let (ta1, fs1) =
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &RA { ray: [stage, stage], ..base });
+        let mut ke = [0u8; 0x200];
+        for (is_frag, rce) in [(false, ta1), (true, fs1)] {
+            for scs in [false, true] {
+                cmd::encode_sksm_render_kick_entry(
+                    &mut ke, true, is_frag, 1, 2, 1, 0, &[], fw_va(0x10_0000), 0x70_0404_0000,
+                    fw_va(0x20_0000), 32, rce, false, None, scs,
+                );
+                eqs!(rd64(&ke, 0) >> 61 & 1 => u64::from(scs),
+                     rd64(&ke, 0x150) >> 43 => u64::from(ok!(rce[0]).1));
+            }
+        }
+
+        /* Traced renders take templates of their own, which patch to the full encoding. */
+        let mut tpl = ok!(template::TemplateSlot::new_for(true));
+        let traced = RA { ray: [stage, stage], ..base };
+        let mut enc = |args: &RA<'_>, ta: &mut KVec<u8>, fs: &mut KVec<u8>| {
+            Some(template::encode(
+                ta.as_mut_slice().try_into().ok()?, fs.as_mut_slice().try_into().ok()?, 0, args,
+                &mut tpl,
+            ))
+        };
+        for (n, args, want) in [
+            (0u64, &base, TP::Full), (1, &traced, TP::Full), (2, &traced, TP::Verified),
+            (3, &traced, TP::Patched), (4, &base, TP::Verified), (5, &traced, TP::Patched),
+        ] {
+            let args = RA {
+                ordinal: n, stamp_val: 0x100 * (n as u32 + 1), pass_seq: n as u8,
+                ta_kick_ts: 0x100 + n, fs_kick_ts: 0x100 + n,
+                tilemap_va: 0x10_0210_0000 + 0x4000 * n, ..*args
+            };
+            let (rce, path) = ok!(enc(&args, &mut ta, &mut fs));
+            let full = cmd::encode_sksm_render_m5(&mut ta2, &mut fs2, &args);
+            eqs!(path => want, rce => full);
+            checks!(ta.as_slice() == ta2.as_slice(), fs.as_slice() == fs2.as_slice());
+        }
+    }
+
+    /* A packet of `body` and `subs`, each sub-block a type, a count and its payload. */
+    fn packet_of(buf: &mut [u8], type_: u32, body: &[u8], subs: &[(u32, u16, &[u8])]) -> usize {
+        let mut off = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        ok!(buf.get_mut(off..off + body.len())).copy_from_slice(body);
+        off += body.len();
+        for &(ty, count, payload) in subs {
+            let size_bytes = core::mem::size_of::<uapi::drm_aurora_sub_hdr>() + payload.len();
+            off = put_pod(buf, off, &uapi::drm_aurora_sub_hdr {
+                type_: ty as u16, count, size_bytes: size_bytes as u32,
+            });
+            ok!(buf.get_mut(off..off + payload.len())).copy_from_slice(payload);
+            off += payload.len();
+        }
+        put_pod(buf, 0, &pkt_hdr(type_ as u16, off));
+        off
+    }
+
+    #[test]
+    fn test_j700_27_2_ray_resources_decode() {
+        use core::mem::size_of;
+        use uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as RAY;
+        use uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RENDER_PROGRAMS_V2 as V2;
+        use uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as V1;
+        const RENDER: u32 = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+        const COMPUTE: u32 = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+        const RQ: usize = rt::RAY_QUERY_SIZE;
+        let board = &chip::M5_J700_26B123;
+        let policy = ok!(resources::M5Policy::new(board, &[0x1f], 6));
+        let res = ring::PlanResources {
+            policy: &policy, priority: 2, render: true, render_v2: true,
+        };
+        let limits = ring::RenderLimits::of(j700_27_2());
+        let mut buf = kbuf!(uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
+        let layout = 0x0130_0000_6001_0070;
+        let (small, zero) = ((1u64 << 32) | (1 << 24) | 8, uapi::drm_aurora_ray_query::default());
+        let q = mesa_ray_query(layout, 0x10_0040_0000);
+        let stages = |v: &uapi::drm_aurora_ray_query, f: &uapi::drm_aurora_ray_query| {
+            let mut b = [0u8; 2 * RQ];
+            put_pod(&mut b, 0, v);
+            put_pod(&mut b, RQ, f);
+            b
+        };
+
+        /* Renders: the program list plans the pool with the larger stage's Gen2 envelope,
+         * whichever sub-block comes first. */
+        let mut render = [0u8; size_of::<uapi::drm_aurora_pkt_render>()];
+        put_pod(&mut render, 0, &uapi::drm_aurora_pkt_render {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 8,
+            utile_width_px: 32, utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        });
+        let entries = [rprog(0, 512, 0, 0, 0, 0), rprog(1, 256, 2, 0, 128, 0)];
+        const V1_SZ: usize = size_of::<uapi::drm_aurora_render_program>();
+        const V2_SZ: usize = size_of::<uapi::drm_aurora_render_program_v2>();
+        let (mut v1, mut v2) = ([0u8; 2 * V1_SZ], [0u8; 2 * V2_SZ]);
+        for (i, legacy) in entries.iter().enumerate() {
+            put_pod(&mut v1, i * V1_SZ, legacy);
+            put_pod(&mut v2, i * V2_SZ, &uapi::drm_aurora_render_program_v2 {
+                legacy: *legacy, threads: 0, usage_flags: 0,
+            });
+        }
+        let plan = |pages| policy.plan_render(
+            entries.iter().map(resources::RenderProgram::from_uapi), 2, pages);
+        let (plain, traced) = (ok!(plan(0)), ok!(plan(0x3f3)));
+        checks!(traced.ideal_bytes > plain.ideal_bytes, traced.stages == plain.stages);
+        /* Stock's sizing: (pages + inventory) of scratch and twelve pages of spill state on each
+         * of the five cores, then whole blocks. */
+        let extra = (0x3f3 + 0x3f3u64.div_ceil(256) + 12) * 5 * 4096;
+        let block = board.block_bytes() as u64;
+        checks!((traced.ideal_bytes - plain.ideal_bytes).abs_diff(extra) < block);
+
+        let both = stages(&q, &q);
+        let mixed = stages(&mesa_ray_query(small, 0x10_0040_0000), &q);
+        for (subs, want, fragment_only) in [
+            (&[(V2, 2, &v2[..]), (RAY, 2, &both[..])][..], traced, false),
+            (&[(RAY, 2, &both[..]), (V2, 2, &v2[..])][..], traced, false),
+            (&[(RAY, 2, &both[..]), (V1, 2, &v1[..])][..], traced, false),
+            (&[(V2, 2, &v2[..]), (RAY, 2, &mixed[..])][..], traced, false),
+            (&[(V2, 2, &v2[..]), (RAY, 2, &stages(&zero, &q)[..])][..], traced, true),
+            (&[(V2, 2, &v2[..]), (RAY, 2, &stages(&zero, &zero)[..])][..], plain, true),
+            (&[(V2, 2, &v2[..])][..], plain, true),
+        ] {
+            let n = packet_of(&mut buf, RENDER, &render, subs);
+            let cmd = ok!(ring::decode_packet(ok!(buf.get(..n)), &limits, Some(&res)));
+            eqs!(cmd.render_plan => want, cmd.render_ray[0].enabled() => !fragment_only,
+                 cmd.traces_rays() => cmd.render_ray[1].enabled());
+        }
+        let n = packet_of(&mut buf, RENDER, &render, &[(V2, 2, &v2), (RAY, 2, &both)]);
+        /* Pools only: M5's own registers have no render-stage form, and HAL200 plans no list. */
+        for id in [0x6050, 0x8142, 0x8152] {
+            let m5 = ring::RenderLimits::of(ok!(chip::lookup_by_id(id)));
+            eqs!(ring::decode_packet(ok!(buf.get(..n)), &m5, Some(&res)).err()
+                     => Some(EOPNOTSUPP));
+        }
+
+        /* Malformed: scratch without a program list, on one stage only, two of the sub-block, a
+         * wrong count, an auxiliary allocation, and cliques without a payload. */
+        let one = |f: &dyn Fn(&mut uapi::drm_aurora_ray_query)| {
+            let mut b = q; f(&mut b); (stages(&b, &zero), stages(&zero, &b))
+        };
+        let (aux, empty) = (one(&|b| b.auxiliary = 8), one(&|b| b.scs_layout = (1 << 24) | 8));
+        for subs in [
+            &[(RAY, 2, &both[..])][..],
+            &[(V2, 2, &v2[..]), (RAY, 2, &both[..]), (RAY, 2, &both[..])][..],
+            &[(V2, 2, &v2[..]), (RAY, 1, &both[..RQ])][..],
+            &[(V2, 2, &v2[..]), (RAY, 2, &aux.0[..])][..],
+            &[(V2, 2, &v2[..]), (RAY, 2, &aux.1[..])][..],
+            &[(V2, 2, &v2[..]), (RAY, 2, &empty.0[..])][..],
+            &[(V2, 2, &v2[..]), (RAY, 2, &empty.1[..])][..],
+        ] {
+            let n = packet_of(&mut buf, RENDER, &render, subs);
+            eqs!(ring::decode_packet(ok!(buf.get(..n)), &limits, Some(&res)).err()
+                     => Some(EINVAL));
+        }
+
+        /* Dispatches: the Gen2 envelope with compute's eight-page tail. */
+        let mut compute = [0u8; size_of::<uapi::drm_aurora_pkt_compute>()];
+        put_pod(&mut compute, 0, &uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x40_0000_4000, cdm_ctrl_stream_end: 0x40_0000_8000,
+            ..Default::default()
+        });
+        let mut prog = [0u8; size_of::<uapi::drm_aurora_compute_program>()];
+        put_pod(&mut prog, 0, &program(512, 0, 0, 0, 0, 64));
+        let (mut cq, mut bad) = ([0u8; RQ], [0u8; RQ]);
+        put_pod(&mut cq, 0, &q);
+        put_pod(&mut bad, 0, &uapi::drm_aurora_ray_query { auxiliary: 8, ..q });
+        let mut demand = policy.demand();
+        ok!(demand.include_compute(
+            ok!(resources::ComputeStorage::from_uapi(&program(512, 0, 0, 0, 0, 64)))));
+        let want = ok!(policy.plan(&demand, 2, 0x3f3, 0));
+        for subs in [[(V1, 1, &prog[..]), (RAY, 1, &cq[..])],
+                     [(RAY, 1, &cq[..]), (V1, 1, &prog[..])]] {
+            let n = packet_of(&mut buf, COMPUTE, &compute, &subs);
+            let cmd = ok!(ring::decode_packet(ok!(buf.get(..n)), &limits, Some(&res)));
+            eqs!(cmd.compute_plan => want, cmd.compute_ray.gen1.pages() => 989);
+        }
+        checks!(want.ideal_bytes > ok!(policy.plan(&demand, 2, 0, 0)).ideal_bytes);
+        for subs in [&[(RAY, 1, &cq[..])][..], &[(V1, 1, &prog[..]), (RAY, 1, &bad[..])][..]] {
+            let n = packet_of(&mut buf, COMPUTE, &compute, subs);
+            eqs!(ring::decode_packet(ok!(buf.get(..n)), &limits, Some(&res)).err()
+                     => Some(EINVAL));
+        }
     }
 
     #[test]
@@ -14945,7 +16256,14 @@ mod tests {
         let (f_comp, _) = ok!(slot_c.push(true));
         let old_pub = fence::now_ns().saturating_sub(CLASSIC_LONG_COMPUTE_INFLIGHT_NS + 5_000_000);
         ok!(tr.note_compute_for_test(10, f_comp.clone(), false));
-        ok!(tr.note_comp_timing_for_test(10, f_comp.clone(), slot_c.clone(), old_pub));
+        ok!(tr.note_comp_timing_for_test(fw::ClassicCompTiming {
+            vm_id: 10,
+            queue: 1,
+            fence: f_comp.clone(),
+            slot: slot_c.clone(),
+            owner: ok!(fence::ComputeOwner::new(2_000)),
+            published_ns: old_pub,
+        }));
         let rend_turn = fw::ClassicTurn { queue: 2, prio: 2 };
         let gate_r = ok!(tr.register_waiter(
             rend_turn,
@@ -15695,7 +17013,7 @@ mod tests {
         eqs!(foreign_slot.retire_hardirq(s_for, 0) => 1);
         checks!(
             tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign).is_none(),
-            !foreign.has_pending(),
+            foreign.first_pending().is_none(),
         );
     }
 
@@ -16090,7 +17408,7 @@ mod tests {
 
     #[test]
     fn test_uat_reserved_region_oas_bounds() {
-        let oas = uat::UAT_OAS_BITS;
+        let oas = 42u32;
         let lim = 1u64 << oas;
         checks!(
             /* Valid extents up to 1u64 << uat_oas (including 32/64 GiB+ RAM addresses). */
@@ -17192,6 +18510,84 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_thermal_t8142_capability_and_budget_control() {
+        use fw::{M5PowerProfile, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+
+        let j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let j704 = ok!(chip::select_t8142_for_opp_count(14));
+        let m5_pro = ok!(chip::lookup_by_id(0x6050));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p_26 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [16, 4, 0]);
+        checks!(
+            j813.has_m5_thermal_governor(),
+            j704.has_m5_thermal_governor(),
+            m5_pro.has_m5_thermal_governor(),
+            g18.has_m5_thermal_governor(),
+            !g17p_26.has_m5_thermal_governor(),
+            !j813.has_m5_policy_gpu_power(),
+            !j704.has_m5_policy_gpu_power(),
+            !g18.has_m5_policy_gpu_power(),
+            m5_pro.has_m5_policy_gpu_power(),
+        );
+
+        /* T8142 passes power_mw = 0 (common26 policy omits 0xad4); ceiling clamps cleanly to
+         * the board's live Region C budget (24,240 mW J813/J815, 38,110 mW J704). */
+        for max_mw in [j813.max_power_budget, j704.max_power_budget] {
+            let mut st = M5ThermalState::new();
+            let mut live = max_mw;
+
+            /* Below engage (target - 4 C = 96 C): Region C stays untouched. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(95_000), false, T,
+            );
+            eqs!(pub_mw => None);
+
+            /* At engage (96 C): PI engages below max_mw in 250 mW steps. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(96_000), false,
+                2 * T,
+            );
+            let engaged = ok!(pub_mw);
+            checks!(engaged >= 10_000 && engaged < max_mw && engaged % 250 == 0);
+            live = engaged;
+
+            /* Sustained heat above target drives budget further down, never below 10 W floor. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, Some(103_000), false,
+                3 * T,
+            );
+            let hot = ok!(pub_mw);
+            checks!(hot >= 10_000 && hot < engaged && hot % 250 == 0);
+            live = hot;
+
+            /* Firmware emergency clamp holds the live budget steady without releasing. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, true, 0, M5PowerProfile::Balanced, Some(101_000), false,
+                4 * T,
+            );
+            eqs!(pub_mw => None);
+
+            /* CLPC low-power cap below current budget clamps further. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 11_000, M5PowerProfile::LowPower, Some(92_000),
+                false, 5 * T,
+            );
+            let capped = ok!(pub_mw);
+            checks!(capped <= 11_000 && capped % 250 == 0);
+            live = capped;
+
+            /* Idle restores exact calibrated maximum budget. */
+            let (pub_mw, _) = st.step(
+                TARGET, live, max_mw, 0, false, 0, M5PowerProfile::Balanced, None, true, 6 * T,
+            );
+            eqs!(pub_mw => Some(max_mw));
+        }
+    }
+
+    #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(
             fw::m5_status_cfg_target_offsets(true) => [0x128, 0x12c, 0x144],
@@ -17364,6 +18760,65 @@ mod tests {
     }
 
     #[test]
+    fn test_ksm_slot_descriptor_matches_masks_hw_state() {
+        eqs!(
+            fw::KSM_SLOT_STATE_MASK => 0x1f,
+            fw::KSM_SLOT_ADDRESS_MASK & fw::KSM_SLOT_STATE_MASK => 0,
+            fw::KSM_SLOT_ADDRESS_MASK | fw::KSM_SLOT_STATE_MASK => 0x0000_07ff_ffff_ffff,
+        );
+
+        /* Exact live J616C post-recovery readback on TA qid=6 (dm=0, prio=2). */
+        let live_expected = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+        let live_readback = 0x1100_0070_6060_000c;
+        eqs!(live_expected => 0x1100_0070_6060_0000);
+        /* Negative control: raw equality fails on hardware-owned low-5-bit state 0x0c. */
+        checks!(
+            live_readback != live_expected,
+            fw::ksm_slot_descriptor_matches(live_expected, live_readback),
+        );
+
+        /* All low-5-bit hardware slot state values match across all valid (dm, prio, gva). */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                for gva in [0x20u64, 0x70_6060_0000, fw::KSM_SLOT_ADDRESS_MASK] {
+                    let expected = fw::ksm_slot_descriptor(gva, dm, prio);
+                    eqs!(expected & fw::KSM_SLOT_STATE_MASK => 0);
+                    for state in 0u64..=fw::KSM_SLOT_STATE_MASK {
+                        checks!(fw::ksm_slot_descriptor_matches(expected, expected | state));
+                    }
+                }
+            }
+        }
+
+        /* Every software-defined bit [63:5] (kick_gva, reserved, prio, dm) must match. */
+        for state in [0u64, 0x0c, fw::KSM_SLOT_STATE_MASK] {
+            for bit in 5u32..64 {
+                let flipped = (live_expected | state) ^ (1u64 << bit);
+                checks!(!fw::ksm_slot_descriptor_matches(live_expected, flipped));
+            }
+        }
+
+        /* Cross-dm and cross-prio mismatches must still fail even with low-5-bit state. */
+        for dm in 0u64..=2 {
+            for prio in 0u8..=3 {
+                let other = fw::ksm_slot_descriptor(0x70_6060_0000, dm, prio) | 0x0c;
+                eqs!(
+                    fw::ksm_slot_descriptor_matches(live_expected, other) => (dm == 0 && prio == 2),
+                );
+            }
+        }
+
+        /* Bus-fault, zero, and misaligned expected values must be rejected. */
+        checks!(
+            !fw::ksm_slot_descriptor_matches(live_expected, 0),
+            !fw::ksm_slot_descriptor_matches(live_expected, 0x0c),
+            !fw::ksm_slot_descriptor_matches(live_expected, u64::MAX),
+            !fw::ksm_slot_descriptor_matches(live_expected | 1, live_expected | 1),
+            !fw::ksm_slot_descriptor_matches(live_expected | 0x0c, live_expected | 0x0c),
+        );
+    }
+
+    #[test]
     fn test_classic_tx_remaining_mask_order() {
         let all = (1u32 << 1) | (1u32 << 0) | (1u32 << 2);
         let render = (1u32 << 1) | (1u32 << 0);
@@ -17377,6 +18832,164 @@ mod tests {
             // Render pair failing at FS retries both FS and TA; failing at TA retries only TA.
             fw::classic_tx_remaining_mask(render, 1) => render,
             fw::classic_tx_remaining_mask(render, 0) => 1u32 << 0
+        );
+    }
+
+    #[test]
+    fn test_ksm_program_slot_descriptor_poll_and_fallback() {
+        use core::cell::Cell;
+
+        struct MockKsm {
+            running: [Cell<u64>; 2],
+            clear_hi: Cell<u64>,
+            clear_polls_left: Cell<u32>,
+            stuck_running: bool,
+            mbox_tag: Cell<u64>,
+            mbox_takes: bool,
+            direct_takes: bool,
+            hw_state: u64,
+            slot_desc: Cell<u64>,
+            select: Cell<u64>,
+            direct_writes: Cell<u32>,
+            run_sets: Cell<u32>,
+            barriers: Cell<u32>,
+            delays: Cell<u32>,
+            clear_before_mbox: Cell<bool>,
+            saw_mbox_write: Cell<bool>,
+        }
+
+        impl MockKsm {
+            fn new(
+                running: [u64; 2], clear_polls_left: u32, stuck_running: bool, mbox_takes: bool,
+                direct_takes: bool, hw_state: u64, initial_desc: u64,
+            ) -> Self {
+                Self {
+                    running: [Cell::new(running[0]), Cell::new(running[1])],
+                    clear_hi: Cell::new(0),
+                    clear_polls_left: Cell::new(clear_polls_left),
+                    stuck_running,
+                    mbox_tag: Cell::new(0),
+                    mbox_takes,
+                    direct_takes,
+                    hw_state,
+                    slot_desc: Cell::new(initial_desc),
+                    select: Cell::new(u64::MAX),
+                    direct_writes: Cell::new(0),
+                    run_sets: Cell::new(0),
+                    barriers: Cell::new(0),
+                    delays: Cell::new(0),
+                    clear_before_mbox: Cell::new(false),
+                    saw_mbox_write: Cell::new(false),
+                }
+            }
+
+            fn run(&self, qid: u32, desc: u64) -> core::result::Result<(), u64> {
+                let desc_tag = regs::KSM_SLOT_DESCRIPTOR | regs::KSM_MAILBOX_FLAGS
+                    | (u64::from(qid) << 43);
+                fw::ksm_program_slot_descriptor(
+                    qid,
+                    desc,
+                    |off| {
+                        if off == regs::KSM_RUNNING[0] {
+                            self.running[0].get()
+                        } else if off == regs::KSM_RUNNING[1] {
+                            self.running[1].get()
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            if self.mbox_tag.get() == desc_tag {
+                                self.slot_desc.get()
+                            } else {
+                                0
+                            }
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.slot_desc.get()
+                        } else {
+                            0
+                        }
+                    },
+                    |off, val| {
+                        if off == regs::KSM_RUN_CLEAR + 8 {
+                            self.clear_hi.set(val);
+                        } else if off == regs::KSM_RUN_CLEAR {
+                            if !self.saw_mbox_write.get() {
+                                self.clear_before_mbox.set(true);
+                            }
+                            if !self.stuck_running && self.clear_polls_left.get() == 0 {
+                                self.running[0].set(self.running[0].get() & !val);
+                                self.running[1].set(self.running[1].get() & !self.clear_hi.get());
+                            }
+                        } else if off == regs::KSM_MAILBOX_TAG {
+                            self.mbox_tag.set(val);
+                        } else if off == regs::KSM_MAILBOX_DATA {
+                            self.saw_mbox_write.set(true);
+                            if self.mbox_tag.get() == desc_tag && self.mbox_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_SELECT {
+                            self.select.set(val);
+                        } else if off == regs::KSM_SLOT_DESCRIPTOR as usize {
+                            self.direct_writes.set(self.direct_writes.get() + 1);
+                            if self.direct_takes {
+                                self.slot_desc.set(val | self.hw_state);
+                            }
+                        } else if off == regs::KSM_RUN_SET + 8 {
+                            self.running[1].set(self.running[1].get() | val);
+                        } else if off == regs::KSM_RUN_SET {
+                            self.run_sets.set(self.run_sets.get() + 1);
+                            self.running[0].set(self.running[0].get() | val);
+                        }
+                    },
+                    || self.barriers.set(self.barriers.get() + 1),
+                    || {
+                        self.delays.set(self.delays.get() + 1);
+                        let left = self.clear_polls_left.get();
+                        if !self.stuck_running && left > 0 {
+                            self.clear_polls_left.set(left - 1);
+                            if left == 1 {
+                                self.running[0].set(0);
+                                self.running[1].set(0);
+                            }
+                        }
+                    },
+                )
+            }
+        }
+
+        let desc = fw::ksm_slot_descriptor(0x70_6060_0000, 0, 2);
+
+        /* 1. Running slot stops after 3 us poll; mailbox readback retains 0x0c and succeeds. */
+        let m1 = MockKsm::new([1u64 << 6, 0], 3, false, true, true, 0x0c, desc | 0x0c);
+        checks!(m1.run(6, desc).is_ok(), m1.clear_before_mbox.get());
+        eqs!(
+            m1.delays.get() => 3,
+            m1.barriers.get() => 2,
+            m1.direct_writes.get() => 0,
+            m1.run_sets.get() => 1,
+            m1.running[0].get() => 1u64 << 6,
+        );
+
+        /* 2. Mailbox ignored -> direct KSM_SELECT fallback accepts descriptor | 0x0c. */
+        let m2 = MockKsm::new([0, 0], 0, false, false, true, 0x0c, 0);
+        checks!(m2.run(6, desc).is_ok());
+        eqs!(
+            m2.select.get() => 6,
+            m2.direct_writes.get() => 1,
+            m2.run_sets.get() => 1,
+            m2.running[0].get() => 1u64 << 6,
+        );
+
+        /* 3. Genuine refusal (upper bits wrong) returns Err(readback) without KSM_RUN_SET. */
+        let wrong = (desc ^ (1u64 << 5)) | 0x0c;
+        let m3 = MockKsm::new([0, 0], 0, false, false, false, 0x0c, wrong);
+        eqs!(m3.run(6, desc) => Err(wrong), m3.direct_writes.get() => 1, m3.run_sets.get() => 0);
+
+        /* 4. High qid >= 64 with stuck KSM_RUNNING bounds poll to KSM_RUN_CLEAR_POLL_US. */
+        let m4 = MockKsm::new([0, 1u64 << 6], 0, true, true, true, 0x0c, 0);
+        checks!(m4.run(70, desc).is_ok());
+        eqs!(
+            m4.clear_hi.get() => 1u64 << 6,
+            m4.delays.get() => fw::KSM_RUN_CLEAR_POLL_US,
+            m4.barriers.get() => 2,
+            m4.run_sets.get() => 0,
         );
     }
 }

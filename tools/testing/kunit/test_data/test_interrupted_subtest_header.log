@@ -1,0 +1,20 @@
+[    1.010000] KTAP version 1
+[    1.010000] 1..2
+[    1.010000]     KTAP version 1
+[    1.020000] faux_driver regulatory: Direct firmware load for regulatory.db failed with error -2
+[    1.020000] cfg80211: failed to load regulatory.db
+[    1.030000]     # Subtest: first_suite
+[    1.030000]     # module: first
+[    1.030000]     1..2
+[    1.040000]     ok 1 first_case_1
+[    1.040000]     ok 2 first_case_2
+[    1.050000] # first_suite: pass:2 fail:0 skip:0 total:2
+[    1.050000] # Totals: pass:2 fail:0 skip:0 total:2
+[    1.050000] ok 1 first_suite
+[    1.060000]     KTAP version 1
+[    1.060000]     # Subtest: second_suite
+[    1.060000]     # module: second
+[    1.060000]     1..1
+[    1.070000]     ok 1 second_case
+[    1.070000] ok 2 second_suite
+[    1.090000] reboot: Restarting system

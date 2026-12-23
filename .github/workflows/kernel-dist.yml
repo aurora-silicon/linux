@@ -5,16 +5,19 @@
 # (Documentation/arch/arm64/aurora-dist-kernel.rst).
 #
 # Before moving a distribution's kernel pin, build the commit:
-#   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha on main>
-# and pin the URL and SHA-256 that the run's summary prints.
+#   gh workflow run kernel-dist.yml -R aurora-silicon/linux -f commit=<sha>
+# and pin the URL and SHA-256 that the run's summary prints. The commit must be
+# on main or on a release/ branch; the workflow always runs from main.
 #
-# A commit is published once, as the prerelease dist-<release>. The release is
-# <version>-aurora<N>: N counts the published builds of that version. Later runs
-# for the same commit stop at the plan job, because a second build has another
-# signing key and would not match the pins. The build signs the modules with a
-# key it deletes, boots the kernel under QEMU, loads every module, and attests
-# the payload. Pull requests that touch this machinery build <version>-aurora0
-# without publishing.
+# A commit is published once, as the prerelease dist-<release>, or
+# dist-release-<release> from a release/ branch: the distributions' trackers take
+# the newest dist-<release>, which has to stay a build of main. The release is
+# <version>-aurora<N>: N counts the published builds of that version on every
+# branch, so no two kernels share a name. Later runs for the same commit stop at
+# the plan job, because a second build has another signing key and would not
+# match the pins. The build signs the modules with a key it deletes, boots the
+# kernel under QEMU, loads every module, and attests the payload. Pull requests
+# that touch this machinery build <version>-aurora0 without publishing.
 
 name: kernel-dist
 
@@ -22,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Commit on main to build (empty = head of main)
+        description: Commit on main or a release/ branch to build (empty = head of main)
         type: string
   pull_request:
     branches: [main]
@@ -60,6 +63,8 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
       revision: ${{ steps.plan.outputs.revision }}
+      branch: ${{ steps.plan.outputs.branch }}
+      prefix: ${{ steps.plan.outputs.prefix }}
     steps:
       - id: plan
         env:
@@ -71,11 +76,17 @@ jobs:
         run: |
           set -euo pipefail
           [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA"; exit 1; }
-          build=true publish=false revision=0
+          build=true publish=false revision=0 branch=main prefix=dist-
           if [[ $EVENT == workflow_dispatch && $REF == refs/heads/main ]]; then
             # GitHub also serves commits of forks under this repository's name.
-            status=$(gh api "repos/$GH_REPO/compare/main...$SHA" -q .status)
-            [[ $status == behind || $status == identical ]] || { echo "::error::$SHA is not on main ($status)"; exit 1; }
+            releases=$(gh api "repos/$GH_REPO/git/matching-refs/heads/release/" --paginate -q '.[].ref | ltrimstr("refs/heads/")')
+            branch=
+            for b in main $releases; do
+              status=$(gh api "repos/$GH_REPO/compare/${b//\//%2F}...$SHA" -q .status)
+              if [[ $status == behind || $status == identical ]]; then branch=$b; break; fi
+            done
+            [[ -n $branch ]] || { echo "::error::$SHA is not on main or a release/ branch"; exit 1; }
+            [[ $branch == main ]] || prefix=dist-release-
             publish=true
             # The release job creates the tag on the commit it built.
             tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/dist-" --paginate -q '.[] | .object.sha + " " + .ref')
@@ -87,10 +98,11 @@ jobs:
               awk -F' *= *' '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *=/ && !($1 in v) { v[$1] = $2 }
                 END { print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"] v["EXTRAVERSION"] }')
             [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "::error::unexpected version $version"; exit 1; }
-            last=$(sed -n "s|^.* refs/tags/dist-${version//./\\.}-aurora\([0-9]\{1,\}\)$|\1|p" <<<"$tags" | sort -n | tail -1)
+            last=$(sed -nE "s/^.* refs\/tags\/dist-(release-)?${version//./\\.}-aurora([0-9]+)$/\2/p" <<<"$tags" | sort -n | tail -1)
             revision=$(( ${last:-0} + 1 ))
           fi
           printf 'sha=%s\nbuild=%s\npublish=%s\nrevision=%s\n' "$SHA" "$build" "$publish" "$revision" | tee -a "$GITHUB_OUTPUT"
+          printf 'branch=%s\nprefix=%s\n' "$branch" "$prefix" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -104,7 +116,7 @@ jobs:
           github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+          'nscloud-ubuntu-24.04-arm64-32x64' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +124,17 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
+
+      # A release branch can be older than the shared build.
+      - name: Take the build script and configuration from main if the commit has none
+        run: |
+          set -euo pipefail
+          if [[ ! -e .github/kernel-dist/build.sh ]]; then
+            git fetch -q --depth=1 --filter=blob:none origin "$GITHUB_WORKFLOW_SHA"
+            git restore --source=FETCH_HEAD --worktree -- .github/kernel-dist \
+              arch/arm64/configs/aurora_dist_defconfig arch/arm64/configs/aurora-dist.config
+            echo "::notice::the build script and configuration come from $GITHUB_WORKFLOW_SHA"
+          fi
 
       - name: Check the toolchain pins match kernel-release.yml
         run: |
@@ -180,8 +203,10 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-dist-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
-          restore-keys: kernel-dist-${{ env.LLVM_SHA256 }}-
+          key: kernel-dist-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.branch }}-${{ needs.plan.outputs.sha }}
+          restore-keys: |
+            kernel-dist-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.branch }}-
+            kernel-dist-${{ env.LLVM_SHA256 }}-
 
       - name: Fetch apfs
         run: |
@@ -227,7 +252,7 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save kernel compiler objects from main
+      - name: Save kernel compiler objects of a published build
         if: needs.plan.outputs.publish == 'true' && steps.objects.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
@@ -241,10 +266,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          # The scripts of a release branch may not know this kernel.
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - name: Use the expected failures from the exact kernel revision
+        if: github.workflow_sha != needs.plan.outputs.sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+        run: |
+          file=.github/scripts/kernel-smoke-expected.txt
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$file?ref=$REVISION" > "$file"
       - uses: actions/download-artifact@v4
         with:
           name: kernel-dist-${{ needs.plan.outputs.sha }}
@@ -291,14 +325,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ needs.plan.outputs.sha }}
+          BRANCH: ${{ needs.plan.outputs.branch }}
+          PREFIX: ${{ needs.plan.outputs.prefix }}
         run: |
           set -euo pipefail
           krel=$(cat dist/kernel.release)
           file=kernel-dist-$krel.tar.xz
-          tag=dist-$krel
+          tag=$PREFIX$krel
           sum=$(sha256sum "dist/$file" | cut -d' ' -f1)
           {
-            echo "Kernel \`$krel\` for the Aurora distributions, built once from \`$SHA\`."
+            echo "Kernel \`$krel\` for the Aurora distributions, built once from \`$SHA\` on \`$BRANCH\`."
             echo
             echo "This is an input for distribution packages. To install a kernel, use your distribution's package."
             echo
