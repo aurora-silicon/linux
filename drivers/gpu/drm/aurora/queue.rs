@@ -2699,6 +2699,13 @@ struct TvbShrinkMeta {
     pb_token: u64,
 }
 
+/// Readies a retained M5 heap for its next VM. An owner that closes after its grown heap was
+/// reclaimed leaves the header and block table at the grown size, so the page list alone is not
+/// enough.
+fn rebind_m5_heap(pb: &mut [u8], layout: cmd::PbLayout, base_blocks: &[u64]) -> Result {
+    cmd::encode_sksm_pb_shrink(pb, layout, base_blocks).map(|_| ())
+}
+
 fn apply_tvb_shrink<E>(
     pb: &mut [u8],
     meta: &mut TvbShrinkMeta,
@@ -5380,7 +5387,7 @@ impl SksmRenderGraph {
         self.pb_graph.clean_range(layout.control_off(), 0x80);
         shim::dsb_sy();
     }
-    fn scrub_retained(&mut self) {
+    fn scrub_retained(&mut self) -> Result {
         if self.is_m5 {
             let parent = kick_entry_off(self.fw.qid_last_ts(self.ta_qid));
             zero_fw_obj_except(&self.ta_kick_ring, parent, 0x200);
@@ -5400,8 +5407,8 @@ impl SksmRenderGraph {
         // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes, the PB graph `create` encoded.
         let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
         if self.is_m5 {
-            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+            rebind_m5_heap(pb, self.pb_layout, &block_gvas[..n])?;
+            self.clean_reset_heap();
         } else {
             cmd::encode_sksm_pb_graph(
                 pb, self.pb_layout, self.pb_graph.gpu_va, self.pb_page_list_client,
@@ -5411,11 +5418,12 @@ impl SksmRenderGraph {
             self.pb_graph.clean_all();
             self.cluster_affinity = 0;
         }
+        Ok(())
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id { return Ok(()); }
         if !self.bulk_scrub.usable() { return Err(EINVAL); }
-        self.scrub_retained();
+        self.scrub_retained()?;
         self.bulk_scrub.mapped();
         self.map_ranges(vm, false)?;
         if self.is_m5 {
@@ -16588,6 +16596,36 @@ mod sksm_tvb_shrink_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_m5_heap_rebind_after_reclaim() {
+        let lay = cmd::PbLayout::new(true, 24 << 30);
+        let n = cmd::M5_TVB_BLOCKS;
+        let base = make_base_blocks(true);
+        let mut fresh = alloc_pb(lay.bytes());
+        init_pb(&mut fresh, lay, &base[..n]);
+        let mut pb = alloc_pb(lay.bytes());
+        pb.copy_from_slice(&fresh);
+
+        // A large render grows the idle heap by 61 blocks.
+        let added = (0..61usize).map(|i| 0x10_8200_0000u64 + (i as u64) * 0x88000);
+        let (h, list) = pb.split_at_mut(lay.pages_off);
+        let (total, pages) = lay.m5_idle_heap(h, n, added, 0, |i, p| put_u32(list, i * 4, p));
+        assert_eq!((total, pages), (77, 77 * 16));
+
+        // The idle reclaim takes the extensions, then the close resets only the control words.
+        let control = lay.control_off();
+        pb[control..control + 0x80].fill(0);
+        put_u32(&mut pb, control, n as u32);
+        put_u32(&mut pb, control + 4, n as u32);
+        put_u32(&mut pb, control + 0x60, 1);
+
+        // The next VM must get the base heap in the header, block table, page list and control.
+        assert!(rebind_m5_heap(&mut pb, lay, &base[..n]).is_ok());
+        assert_eq!(rd32(&pb, 0x34), (n * 16) as u32);
+        assert_eq!(rd32(&pb, 0x54), (n * 16 - 1) as u32);
+        assert!(pb[..] == fresh[..]);
     }
 
     #[test]
