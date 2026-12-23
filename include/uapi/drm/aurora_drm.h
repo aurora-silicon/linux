@@ -637,18 +637,20 @@ struct drm_aurora_usc_stage {
  * geometry yet, so that what the render clears is in memory for them too. A render
  * that isn't split ignores the flag.
  * - Set it if the render clears an attachment and that clear may still be needed in
- *   such a tile after a split. That goes for renders with PROCESS_EMPTY_TILES too,
- *   which doesn't reach the first segment of every split render.
+ *   such a tile after a split, by a later draw or because the render stores it.
+ *   That goes for renders with PROCESS_EMPTY_TILES too, which doesn't reach the
+ *   first segment of every split render.
  * - With more than one layer, set PROCESS_EMPTY_TILES as well. SPLIT_EMPTY_TILES
  *   alone doesn't promise to process a layer that has no geometry at all.
- * - The first segment then stores every attachment in every tile of width_px x
- *   height_px and of all layers; scissors don't limit that. Any depth_base or
+ * - The first segment can then store every attachment in any tile of width_px x
+ *   height_px, in any layer; scissors don't limit that. Any depth_base or
  *   stencil_base that isn't 0 counts, even if no draw uses it or draws only read
  *   it. So the render has to load or clear each attachment, unless its old
  *   contents don't matter.
- * - On A18 Pro, M4 Pro and M4 Max, loading isn't enough for multisampled colours
- *   of more than 8 bytes a sample in total: a tile without geometry can lose what
- *   lies beyond. Don't set the flag if that would damage an attachment.
+ * - On A18 Pro, M4 Pro and M4 Max, neither loading nor clearing is enough for
+ *   multisampled colours of more than 8 bytes a sample in total: a tile without
+ *   geometry can lose what lies beyond. Don't set the flag if that would damage an
+ *   attachment.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
