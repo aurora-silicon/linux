@@ -302,7 +302,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r)
 	con.dcp = NULL;
 	return 0;
 }
-static bool of_machine_is_compatible(const char *s) { (void)s; return false; }
+static bool dcp_typec_fixed_crtcs(void) { return false; }
 static unsigned int dcp_fabric_dpin_slot(unsigned int n) { return n; }
 static void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *p, struct apple_dcp_typec_route **s)
 { (void)p; *s = NULL; }
