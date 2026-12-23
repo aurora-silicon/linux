@@ -72,6 +72,10 @@ ifeq ($(CONFIG_APPLE_SEP_KUNIT_TEST),y)
 obj-$(CONFIG_KUNIT) += ans_logon_test.o
 endif
 
+obj-$(CONFIG_APPLE_SEP_ANS_VOLUME) += apple-sep-ans.o
+apple-sep-ans-y := ans_volume.o
+apple-sep-ans-$(CONFIG_APPLE_SEP_ANS_VOLUME_KUNIT_TEST) += ans_volume_test.o
+
 obj-$(CONFIG_APPLE_PMP) += apple-pmp.o
 apple-pmp-y := pmp.o pmp-export.o pmp-display.o pmp-telemetry.o
 obj-$(CONFIG_APPLE_PMP_T8103) += pmp-t8103.o
