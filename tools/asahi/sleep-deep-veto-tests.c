@@ -292,7 +292,33 @@ static bool sep_keystore_only(void)
 }
 
 /* The built-in half: it also refuses once apple_sep is unloaded again. */
-static bool aura_restored_cold;
+static bool aura_restored_cold, aura_sep_claimed;
+static bool hibernate_loading, resume_pending, transition_locked;
+
+static bool pm_hibernate_is_loading(void)
+{
+	assert(transition_locked);
+	return hibernate_loading;
+}
+
+static bool pm_hibernate_resume_pending(void)
+{
+	assert(transition_locked);
+	return resume_pending;
+}
+
+static unsigned int lock_system_sleep(void)
+{
+	assert(!transition_locked);
+	transition_locked = true;
+	return 0x5a;
+}
+
+static void unlock_system_sleep(unsigned int flags)
+{
+	assert(transition_locked && flags == 0x5a);
+	transition_locked = false;
+}
 
 static bool aura_hibernate_sep_used(void)
 {
@@ -507,6 +533,28 @@ int main(void)
 	assert(!aura_restored_cold);
 	sep_used = false;
 	printf("ok - a used enclave refuses the restore\n");
+
+	/* Before a resume is decided, only an initramfs that unlocks the disk gets the enclave. */
+	resume_pending = true;
+	assert(aura_hibernate_claim_sep(false) == -EBUSY && !transition_locked);
+	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
+	printf("ok - a pending resume keeps the enclave for the image\n");
+	hibernate_loading = true;
+	assert(aura_hibernate_claim_sep(true) == -EBUSY);
+	resume_pending = false;
+	assert(aura_hibernate_claim_sep(false) == -EBUSY && !aura_sep_claimed);
+	hibernate_loading = false;
+	printf("ok - nothing takes the enclave while an image loads\n");
+	resume_pending = true;
+	assert(aura_hibernate_claim_sep(true) == 0 && !transition_locked);
+	/* The claim alone refuses: the driver's probe may have failed after it. */
+	assert(!sep_used && aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	aura_sep_claimed = false;
+	resume_pending = false;
+	assert(aura_hibernate_claim_sep(false) == 0 && aura_sep_claimed);
+	aura_sep_claimed = false;
+	printf("ok - a claimed enclave refuses the restore without a bound driver\n");
 
 	hibernate_restored_cold = true;
 	last_hib_phase = -1;

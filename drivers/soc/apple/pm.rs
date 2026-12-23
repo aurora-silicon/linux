@@ -58,6 +58,7 @@ extern "C" {
         shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
+    fn sep_pm_claim() -> c_int;
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
     fn sep_pm_clear_dev_disable(dev: *mut c_void) -> c_int;
     fn sep_pm_dart_restore(dev: *mut c_void);
@@ -193,6 +194,13 @@ pub(crate) fn clear_dev_disable(dev: &kernel::device::Device) -> Result<()> {
         return Err(Error::from_errno(rc));
     }
     Ok(())
+}
+
+/// Claims the enclave for this boot; see `pm_shim.c`. Fails while the boot may
+/// still resume from hibernation. Must run before the SEP's DART is enabled.
+pub(crate) fn claim() -> Result<()> {
+    // SAFETY: takes no arguments; module init may sleep.
+    kernel::error::to_result(unsafe { sep_pm_claim() })
 }
 
 /// Attaches every power domain of a multi-domain SEP node and keeps them on

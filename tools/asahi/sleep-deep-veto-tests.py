@@ -31,6 +31,22 @@ MUTATIONS = {
         "return notifier_from_errno(-EBUSY);",
         "return NOTIFY_OK;",
     ),
+    # The module takes the enclave's DART from a boot that may still resume.
+    "claim-while-pending": (
+        "aura_hibernate_claim_sep",
+        "(pm_hibernate_resume_pending() && !before_resume)",
+        "(0 && pm_hibernate_resume_pending() && !before_resume)",
+    ),
+    "claim-while-loading": (
+        "aura_hibernate_claim_sep",
+        "pm_hibernate_is_loading()",
+        "(0 && pm_hibernate_is_loading())",
+    ),
+    # An initramfs that unlocks the disk with the enclave.
+    "claim-refuses-unlock": ("aura_hibernate_claim_sep", " && !before_resume", ""),
+    # The driver failed to bind after its DART was taken over.
+    "claim-not-recorded": ("aura_hibernate_claim_sep", "WRITE_ONCE(aura_sep_claimed, true);", ";"),
+    "restore-over-claimed": ("aura_hibernate_pm_notify", "READ_ONCE(aura_sep_claimed)", "false"),
     # An image the next boot will refuse to restore.
     "hibernate-keystore-only": ("sep_pm_notify", "if (sep_keystore_only())", "if (0 && sep_keystore_only())"),
     # A failed M1 PMP recovery is known before tasks freeze.
@@ -75,9 +91,9 @@ functions |= {
         "sep_pm_unregister",
     )
 }
-functions["aura_hibernate_pm_notify"] = function(
-    (root / "drivers/soc/apple/aura-hibernate.c").read_text(), "aura_hibernate_pm_notify"
-)
+aura = (root / "drivers/soc/apple/aura-hibernate.c").read_text()
+for name in ("aura_hibernate_pm_notify", "aura_hibernate_claim_sep"):
+    functions[name] = function(aura, name)
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
 for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
     functions[name] = function(pmp, name)
@@ -88,6 +104,12 @@ if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
     assert functions[name].count(old) == 1, args.mutation
     functions[name] = functions[name].replace(old, new)
+
+# The module claims the enclave before it enables the DART, and says who may claim early.
+sep = (root / "drivers/soc/apple/sep.rs").read_text()
+init = sep[sep.index("impl kernel::InPlaceModule for SepModule") :]
+assert 0 < init.index("pm::claim()?;") < init.index("dt::enable_sep_and_dart(")
+assert "aura_hibernate_claim_sep(sep_keystore_only())" in function(pm_shim, "sep_pm_claim")
 
 # Both of the sleep driver's tables answer the PM core.
 for table in ("apple_sleep_ops", "apple_sleep_early_ops"):
