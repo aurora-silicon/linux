@@ -212,7 +212,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return ret;
 	}
 
-	if (smc->polled) {
+	if (smc->polled_count) {
 		bool done;
 
 		ret = read_poll_timeout(apple_smc_reply_arrived, done, done, 100,
@@ -850,12 +850,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 	bool described;
 	int ret;
 
-	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
+	smc = devm_kzalloc_obj(dev, *smc);
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
 	smc->wake_reasons_described = !!smc->wake_reasons;
 	if (!smc->wake_reasons) {
+		dev_warn_once(dev,
+			      "DT missing apple,wake-reasons; using legacy fallback wake table\n");
 		if (of_device_is_compatible(dev->of_node, "apple,t6000-smc"))
 			smc->wake_reasons = apple_smc_t6000_wake_reasons;
 		else if (of_device_is_compatible(dev->of_node, "apple,t8132-smc"))
@@ -1027,11 +1029,17 @@ MODULE_DEVICE_TABLE(of, apple_smc_of_match);
 
 static int apple_smc_ap_power(struct apple_smc *smc, bool on)
 {
+	bool polled;
+
 	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
 		KUNIT_STATIC_STUB_REDIRECT(apple_smc_ap_power, smc, on);
 
-	return smc->polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
-			     apple_rtkit_ap_power(smc->rtk, on);
+	mutex_lock(&smc->mutex);
+	polled = smc->polled_count > 0;
+	mutex_unlock(&smc->mutex);
+
+	return polled ? apple_rtkit_ap_power_noirq(smc->rtk, on) :
+			apple_rtkit_ap_power(smc->rtk, on);
 }
 
 static void apple_smc_set_ap_notified(struct apple_smc *smc, bool notified)
@@ -1045,7 +1053,10 @@ static void apple_smc_set_polled(struct apple_smc *smc, bool polled)
 {
 	guard(mutex)(&smc->mutex);
 
-	smc->polled = polled;
+	if (polled)
+		smc->polled_count++;
+	else if (!WARN_ON_ONCE(!smc->polled_count))
+		smc->polled_count--;
 }
 
 /*
@@ -1460,12 +1471,13 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
  * - USB-C_plug alone (MBSW bit 42): the SMC wakes the AP for it about 31 s into many sleeps with a
  *   display, a dock and a charger on the ports (36 of 45 sleeps on 11-18, none of them a cable
  *   plugged or pulled), and nothing changes on any port.
- * - wifibt alone (MBSW bit 13): the N1 radio asking for the AP. No Wi-Fi or Bluetooth wake can be
- *   armed on the T6050 (its drivers offer no WoWLAN and take the Bluetooth controller down for the
- *   sleep, and the radio is reset before each sleep), so such a wake is never one a user asked for;
- *   it comes within about a second of the entry in some sleeps, most of them the first after a
- *   boot. macOS takes the same SMC wake as a DarkWake. Each re-entry resets the radio again, so at
- *   most SMC_RADIO_DARK_WAKES_MAX of them in a row.
+ * - wifibt alone (MBSW bit 13): the radio asking for the AP when neither Wi-Fi WoWLAN
+ *   nor Bluetooth wake was armed for this sleep. Without an armed radio wake such a wake
+ *   is never one a user asked for; it comes within about a second of the entry in some
+ *   sleeps, most of them the first after a boot. macOS takes the same SMC wake as a
+ *   DarkWake. When a radio driver has armed WoWLAN or Bluetooth wake
+ *   (apple_sleep_radio_wake_armed()), wifibt is promoted to a full wake instead. Each
+ *   re-entry resets an unarmed radio again, so at most SMC_RADIO_DARK_WAKES_MAX in a row.
  *
  * Only a named bit alone: any other bit (the lid, the power button, the keyboard and trackpad, a
  * charger or a plug change of another kind, one this table doesn't name), more than one, or none
@@ -1497,6 +1509,9 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 	/* One reason alone, and one the board names */
 	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
 	    !(smc->wake_record & smc->dark_wake_mask))
+		return;
+	/* Never swallow a wifibt wake when Wi-Fi WoWLAN or Bluetooth wake is armed. */
+	if (is_radio && apple_sleep_radio_wake_armed())
 		return;
 	for (r = smc->wake_reasons; r->name; r++)
 		if (smc->wake_record == BIT_ULL(r->bit))
@@ -2354,6 +2369,7 @@ static void apple_smc_pm_post_suspend(struct apple_smc *smc)
 	if (pm_dark_wake())
 		return;
 
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_ALL, false);
 	smc->dark_wakes = 0;
 	smc->radio_dark_wakes = 0;
 
@@ -2634,7 +2650,18 @@ static struct platform_driver apple_smc_driver = {
 	.probe = apple_smc_probe,
 	.remove = apple_smc_remove,
 };
-module_platform_driver(apple_smc_driver);
+
+static int __init apple_smc_driver_init(void)
+{
+	return platform_driver_register(&apple_smc_driver);
+}
+fs_initcall_sync(apple_smc_driver_init);
+
+static void __exit apple_smc_driver_exit(void)
+{
+	platform_driver_unregister(&apple_smc_driver);
+}
+module_exit(apple_smc_driver_exit);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");

@@ -76,8 +76,6 @@ struct avd_pm {
 	bool perf_idle;
 	bool perf_rate_high;
 	bool perf_window_valid;
-	bool perf_window_multi;
-	const void *perf_window_stream;
 	u64 perf_window_start_ns;
 	u64 perf_window_pixels;
 	u64 perf_hold_until_ns;
@@ -91,9 +89,8 @@ bool avd_pm_can_suspend(const struct avd_frame *frames, unsigned int draining);
 void avd_pm_init(struct avd_dev *avd, const struct avd_backend_ops *backend,
 		 const struct avd_queue_pm_ops *queue);
 int avd_pm_attach_perf(struct avd_dev *avd, unsigned int index);
-void avd_pm_perf_frame_start(struct avd_dev *avd, const void *stream_id,
-			     u32 width, u32 height, unsigned int inflight,
-			     unsigned int concurrent_streams);
+void avd_pm_perf_frame_start(struct avd_dev *avd, u32 width, u32 height,
+			     unsigned int inflight);
 void avd_pm_perf_idle(struct avd_dev *avd);
 void avd_pm_perf_suspend(struct avd_dev *avd);
 void avd_pm_enable(struct avd_dev *avd);

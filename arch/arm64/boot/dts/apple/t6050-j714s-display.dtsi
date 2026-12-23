@@ -2,7 +2,8 @@
 /*
  * J714s external displays: DisplayPort alt mode and USB4 DisplayPort tunnels on all three
  * ports. dcpext0 and dcpext2 drive the DP alt mode and tunnel routes, dcpext1 a third tunnel on
- * any port; dcpext3 is the pair for modes that need two pipelines. Each DCP's routes are the
+ * any port; dcpext3 is the pair for modes that need two pipelines. dcpext0's routes are in
+ * t6050-j714s.dts, as on the J714c that engine drives the HDMI port. Each DCP's routes are the
  * right port (typec0, route@0), the left-front port (typec1, route@1) and the left-back port
  * (typec2, route@2). The left-back routes were added last: connector group 1 gives their
  * connectors the names after the other ports' (DP-7..DP-9), so DP-1..DP-6 keep theirs.
@@ -147,63 +148,12 @@
 	apple,dptx-die = <0>;
 };
 
-&dcpext0 {
-	apple,typec-dptx-phys = <2 1 0>;
-	apple,typec-mux-indices = <0 0 0>;
-	phys = <&atc2_phy 6>, <&atc1_phy 6>, <&atc0_phy 6>;
-	phy-names = "typec0", "typec1", "typec2";
-	mux-controls = <&atc2_xbar 0>, <&atc2_xbar 1>, <&atc2_xbar 2>, <&atc2_xbar 3>,
-		       <&atc2_xbar 4>, <&atc1_dpxbar 0>, <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
-		       <&atc1_dpxbar 3>, <&atc1_dpxbar 4>, <&atc0_dpxbar 0>, <&atc0_dpxbar 1>,
-		       <&atc0_dpxbar 2>, <&atc0_dpxbar 3>, <&atc0_dpxbar 4>;
-	mux-control-names = "typec0", "typec0-dpin0", "typec0-dpin1", "typec0-dpin2",
-			    "typec0-dpin3", "typec1", "typec1-dpin0", "typec1-dpin1",
-			    "typec1-dpin2", "typec1-dpin3", "typec2", "typec2-dpin0",
-			    "typec2-dpin1", "typec2-dpin2", "typec2-dpin3";
-
-	typec-routes {
-		route@0 {
-			status = "okay";
-		};
-
-		route@1 {
-			reg = <1>;
-			mode-switch;
-
-			port {
-				dcpext0_left: endpoint {
-					remote-endpoint = <&typec1_dp0>;
-				};
-			};
-		};
-
-		route@2 {
-			reg = <2>;
-			mode-switch;
-			apple,connector-group = <1>;
-
-			port {
-				dcpext0_left_back: endpoint {
-					remote-endpoint = <&typec2_dp0>;
-				};
-			};
-		};
-	};
-};
-
 &hpm2 {
 	connector {
 		ports {
 			port@2 {
 				#address-cells = <1>;
 				#size-cells = <0>;
-
-				/delete-node/ endpoint;
-
-				hpm2_dp: endpoint@0 {
-					reg = <0>;
-					remote-endpoint = <&dcpext0_typec>;
-				};
 
 				hpm2_dp1: endpoint@1 {
 					reg = <1>;
@@ -226,11 +176,6 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			typec1_dp0: endpoint@0 {
-				reg = <0>;
-				remote-endpoint = <&dcpext0_left>;
-			};
-
 			typec1_dp1: endpoint@1 {
 				reg = <1>;
 				remote-endpoint = <&dcpext2_left>;
@@ -250,11 +195,6 @@
 			reg = <2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-
-			typec2_dp0: endpoint@0 {
-				reg = <0>;
-				remote-endpoint = <&dcpext0_left_back>;
-			};
 
 			typec2_dp1: endpoint@1 {
 				reg = <1>;

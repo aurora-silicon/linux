@@ -404,7 +404,7 @@ VISIBLE_IF_KUNIT int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
 				goto err;
 			}
 
-			data = kcalloc(data_len, sizeof(u32), GFP_KERNEL);
+			data = kzalloc_objs(u32, data_len);
 			if (!data) {
 				ret = -ENOMEM;
 				goto err;
@@ -515,8 +515,8 @@ tb_xdp_properties_changed_response(struct tb_ctl *ctl, u64 route, u8 sequence)
 
 	memset(&res, 0, sizeof(res));
 	tb_xdp_fill_header(&res.hdr, route, sequence,
-			   PROPERTIES_CHANGED_RESPONSE, sizeof(res));
-	return __tb_xdomain_response(ctl, &res, sizeof(res),
+			   PROPERTIES_CHANGED_RESPONSE, sizeof(res.hdr));
+	return __tb_xdomain_response(ctl, &res.hdr, sizeof(res.hdr),
 				     TB_CFG_PKG_XDOMAIN_RESP);
 }
 
@@ -716,7 +716,7 @@ static void update_property_block(struct tb_xdomain *xd)
 		}
 
 		block_len = ret;
-		block = kcalloc(block_len, sizeof(*block), GFP_KERNEL);
+		block = kzalloc_objs(*block, block_len);
 		if (!block) {
 			tb_property_free_dir(dir);
 			goto out_unlock;
@@ -1407,7 +1407,7 @@ static int tb_xdomain_get_uuid(struct tb_xdomain *xd)
 			return -EAGAIN;
 		}
 		dev_dbg(&xd->dev, "failed to read remote UUID\n");
-		return ret;
+		return ret != -EAGAIN ? ret : -ETIMEDOUT;
 	}
 
 	atomic64_inc(&tb->remote_activity);
@@ -1463,7 +1463,7 @@ static int tb_xdomain_get_link_status(struct tb_xdomain *xd)
 			return -EAGAIN;
 		}
 		dev_dbg(&xd->dev, "failed to receive remote link status\n");
-		return ret;
+		return ret != -EAGAIN ? ret : -ETIMEDOUT;
 	}
 
 	dev_dbg(&xd->dev, "remote link supports width %#x speed %#x\n", slw, sls);
@@ -1510,7 +1510,7 @@ static int tb_xdomain_link_state_change(struct tb_xdomain *xd,
 			return -EAGAIN;
 		}
 		dev_err(&xd->dev, "failed request link state change, aborting\n");
-		return ret;
+		return ret != -EAGAIN ? ret : -ETIMEDOUT;
 	}
 
 	dev_dbg(&xd->dev, "received link state change response\n");
@@ -1602,7 +1602,7 @@ static int tb_xdomain_get_properties(struct tb_xdomain *xd)
 		dev_err(&xd->dev, "failed read XDomain properties from %pUb\n",
 			xd->remote_uuid);
 
-		return ret;
+		return ret != -EAGAIN ? ret : -ETIMEDOUT;
 	}
 
 	atomic64_inc(&tb->remote_activity);
@@ -2110,7 +2110,18 @@ static int __maybe_unused tb_xdomain_suspend(struct device *dev)
 
 static int __maybe_unused tb_xdomain_resume(struct device *dev)
 {
-	start_handshake(tb_to_xdomain(dev));
+	struct tb_xdomain *xd = tb_to_xdomain(dev);
+
+	/*
+	 * The domain's noirq resume removes a host that went away during the
+	 * sleep, but unregisters it only later. Queuing @state_work here would
+	 * leave its timer pending in freed memory.
+	 */
+	mutex_lock(&xd->lock);
+	if (!xd->removing)
+		start_handshake(xd);
+	mutex_unlock(&xd->lock);
+
 	return 0;
 }
 

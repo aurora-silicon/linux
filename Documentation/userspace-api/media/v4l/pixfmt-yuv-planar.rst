@@ -117,6 +117,13 @@ All components are stored with the same number of bits per component.
       - Cb, Cr
       - Yes
       - Linear
+    * - V4L2_PIX_FMT_P010M
+      - 'PM10'
+      - 10
+      - 4:2:0
+      - Cb, Cr
+      - No
+      - Linear
     * - V4L2_PIX_FMT_P210
       - 'P210'
       - 10
@@ -889,14 +896,17 @@ number of lines as the luma plane.
       - Cr\ :sub:`33`
 
 .. _V4L2_PIX_FMT_P010:
+.. _V4L2-PIX-FMT-P010M:
 .. _V4L2-PIX-FMT-P010-4L4:
 .. _V4L2-PIX-FMT-P210:
 
-P010, tiled P010 and P210
--------------------------
+P010, P010M, tiled P010 and P210
+--------------------------------
 
 P010 is like NV12 with 10 bits per component, expanded to 16 bits.
 Data in the 10 high bits, zeros in the 6 low bits, arranged in little endian order.
+P010M is the non-contiguous two-plane variant of P010, using two separate memory
+planes for Y and interleaved CbCr.
 
 P210 is the same as P010 but the chroma plane is only subsampled by 2 in the
 horizontal direction.

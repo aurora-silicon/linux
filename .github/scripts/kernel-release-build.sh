@@ -35,7 +35,9 @@ REVISION=${KBUILD_BUILD_VERSION:-$(git -C "$S" log -1 --format=%ct HEAD)}
 export KBUILD_BUILD_VERSION=$REVISION
 
 make_compiler=()
-if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler=("CC=$KBUILD_CC"); fi
+if [[ -n "${KBUILD_CC:-}" ]]; then make_compiler+=("CC=$KBUILD_CC"); fi
+if [[ -n "${KBUILD_HOSTCC:-}" ]]; then make_compiler+=("HOSTCC=$KBUILD_HOSTCC"); fi
+if [[ -n "${KBUILD_HOSTCXX:-}" ]]; then make_compiler+=("HOSTCXX=$KBUILD_HOSTCXX"); fi
 mk() { make -C "$S" O="$O" LOCALVERSION="$LV" -j"$JOBS" "${make_compiler[@]}" "$@"; }
 
 mkdir -p "$O" "$D"
@@ -92,7 +94,13 @@ echo "::endgroup::"
 trap 'rm -f "$O/certs/signing_key.pem"' EXIT
 echo "::group::build"
 build_started=$SECONDS
-mk Image.gz modules dtbs
+# Use a single boot target. Parallel Image.gz and vmlinuz.efi builds
+# would run separate sub-makes that both write arch/arm64/boot/Image.
+image_target=Image
+if grep -qx 'CONFIG_EFI_ZBOOT=y' "$O/.config" && grep -qx 'CONFIG_KERNEL_ZSTD=y' "$O/.config"; then
+	image_target=vmlinuz.efi
+fi
+mk "$image_target" modules dtbs
 printf 'Kernel compile and link: %s seconds\n' "$((SECONDS - build_started))"
 echo "::endgroup::"
 
@@ -136,6 +144,10 @@ tar --zstd -xOf "${headers[0]}" "$member/.config" > "$D/config-$KREL"
 tar --zstd -xOf "${headers[0]}" "$member/System.map" > "$D/System.map-$KREL"
 bash "$S/.github/scripts/kernel-release-stage-arch.sh" \
 	"${runtimes[0]}" "$KREL" "$D/System.map-$KREL" "$D"
+if [[ $image_target == vmlinuz.efi ]]; then
+	python3 "$S/.github/scripts/kernel-release-zboot.py" "$O/arch/arm64/boot" \
+		"$D/Image-$KREL.gz" "$D/zboot-$KREL.efi"
+fi
 cp "$O/certs/signing_key.x509" "$D/module-signing-cert-$KREL.der"
 git -C "$S" rev-parse HEAD > "$D/source.commit"
 echo "$KREL" > "$D/kernel.release"

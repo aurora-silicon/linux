@@ -19,13 +19,11 @@ static void dcpaud_card_unbound_test(struct kunit *test)
 	dcpaud->port_name = "Test";
 	dcpaud->port_id = "Test";
 	mutex_init(&dcpaud->data_lock);
-	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
 	dcpaud->native_link = true;
 #endif
-	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	KUNIT_ASSERT_EQ(test, dcpaud_init_snd_card(dcpaud), 0);
 
 	dcpaud_connect(pdev, true);
@@ -48,20 +46,20 @@ static void dcpaud_card_unbound_test(struct kunit *test)
 }
 
 struct dcpaud_void_free_probe {
-	struct dcp_audio *dcpaud;
 	void (*orig_free)(struct snd_card *card);
-	void *orig_data;
 	bool freed;
 	bool pending_at_free;
 };
 
+static struct dcpaud_void_free_probe *dcpaud_void_free_current;
+
 static void dcpaud_void_card_free(struct snd_card *card)
 {
-	struct dcpaud_void_free_probe *probe = card->private_data;
+	struct dcpaud_void_free_probe *probe = dcpaud_void_free_current;
+	struct dcpaud_card *cpriv = card->private_data;
 
 	probe->freed = true;
-	probe->pending_at_free = delayed_work_pending(&probe->dcpaud->void_work);
-	card->private_data = probe->orig_data;
+	probe->pending_at_free = delayed_work_pending(&cpriv->void_work);
 	if (probe->orig_free)
 		probe->orig_free(card);
 }
@@ -82,13 +80,11 @@ static struct dcp_audio *dcpaud_card_test_setup(struct kunit *test,
 	dcpaud->port_name = "Test";
 	dcpaud->port_id = "Test";
 	mutex_init(&dcpaud->data_lock);
-	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
 	dcpaud->native_link = true;
 #endif
-	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	KUNIT_ASSERT_EQ(test, dcpaud_init_snd_card(dcpaud), 0);
 	*pdev_out = pdev;
 	return dcpaud;
@@ -98,7 +94,8 @@ static void dcpaud_disconnect_after_close_test(struct kunit *test)
 {
 	struct platform_device *pdev;
 	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
-	struct snd_pcm_substream *sub = dcpaud->substream;
+	struct dcpaud_card *cpriv = dcpaud->card->private_data;
+	struct snd_pcm_substream *sub = cpriv->substream;
 	struct snd_pcm_runtime *runtime;
 
 	runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
@@ -130,43 +127,41 @@ static void dcpaud_unbind_cancels_void_work_test(struct kunit *test)
 {
 	struct platform_device *pdev;
 	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
-	struct dcpaud_void_free_probe probe = { .dcpaud = dcpaud };
+	struct dcpaud_card *cpriv = dcpaud->card->private_data;
+	struct dcpaud_void_free_probe probe = { };
 
-	probe.orig_data = dcpaud->card->private_data;
 	probe.orig_free = dcpaud->card->private_free;
-	dcpaud->card->private_data = &probe;
+	dcpaud_void_free_current = &probe;
 	dcpaud->card->private_free = dcpaud_void_card_free;
-	schedule_delayed_work(&dcpaud->void_work, msecs_to_jiffies(60000));
-	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcpaud->void_work));
+	schedule_delayed_work(&cpriv->void_work, msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&cpriv->void_work));
 
 	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
 
 	KUNIT_EXPECT_TRUE(test, probe.freed);
 	KUNIT_EXPECT_FALSE(test, probe.pending_at_free);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcpaud->void_work));
-	cancel_delayed_work_sync(&dcpaud->void_work);
+	dcpaud_void_free_current = NULL;
 }
 
 static void dcpaud_quiesce_standalone_cancels_void_work_before_free_test(struct kunit *test)
 {
 	struct platform_device *pdev;
 	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
-	struct dcpaud_void_free_probe probe = { .dcpaud = dcpaud };
+	struct dcpaud_card *cpriv = dcpaud->card->private_data;
+	struct dcpaud_void_free_probe probe = { };
 
-	probe.orig_data = dcpaud->card->private_data;
 	probe.orig_free = dcpaud->card->private_free;
-	dcpaud->card->private_data = &probe;
+	dcpaud_void_free_current = &probe;
 	dcpaud->card->private_free = dcpaud_void_card_free;
-	schedule_delayed_work(&dcpaud->void_work, msecs_to_jiffies(60000));
-	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcpaud->void_work));
+	schedule_delayed_work(&cpriv->void_work, msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&cpriv->void_work));
 
 	dcpaud_quiesce_standalone(dcpaud, pdev, true);
 
 	KUNIT_EXPECT_TRUE(test, probe.freed);
 	KUNIT_EXPECT_FALSE(test, probe.pending_at_free);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcpaud->void_work));
 	KUNIT_EXPECT_NULL(test, dcpaud->card);
-	cancel_delayed_work_sync(&dcpaud->void_work);
+	dcpaud_void_free_current = NULL;
 }
 
 struct dcpaud_bind_test_ctx {
@@ -339,8 +334,13 @@ static void dcpaud_unbind_open_card_lifetime_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcpaud_bind(&pdev->dev), 0);
 	card = dcpaud->card;
 	KUNIT_ASSERT_NOT_NULL(test, card);
-	substream = dcpaud->substream;
-	eld_ctl = dcpaud->eld_ctl;
+	{
+		struct dcpaud_card *cpriv = card->private_data;
+
+		KUNIT_ASSERT_NOT_NULL(test, cpriv);
+		substream = cpriv->substream;
+		eld_ctl = cpriv->eld_ctl;
+	}
 	KUNIT_ASSERT_NOT_NULL(test, substream);
 	KUNIT_ASSERT_NOT_NULL(test, eld_ctl);
 
@@ -473,6 +473,9 @@ struct dcpaud_close_test_ctx {
 	unsigned int dma_get_calls;
 	unsigned int dma_put_calls;
 	unsigned int ext_idle_audio_users;
+	struct device *get_elements_dev;
+	unsigned int get_elements_calls;
+	int get_elements_ret;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	struct device *srv_open_dev;
 	struct device *srv_close_dev;
@@ -545,6 +548,16 @@ static void dcpaud_card_dma_put_stub(struct device *dev)
 	t->dma_put_calls++;
 	if (dev && t->ext_idle_audio_users)
 		t->ext_idle_audio_users--;
+}
+
+static int dcpaud_card_legacy_get_elements_stub(struct device *dev,
+						void *elements, size_t maxsize)
+{
+	struct dcpaud_close_test_ctx *t = dcpaud_close_current;
+
+	t->get_elements_dev = dev;
+	t->get_elements_calls++;
+	return t->get_elements_ret;
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -683,7 +696,7 @@ static void dcpaud_unbind_legacy_pcm_close_puts_dma_test(struct kunit *test)
 	cpriv = card->private_data;
 	KUNIT_ASSERT_NOT_NULL(test, cpriv);
 	KUNIT_ASSERT_PTR_EQ(test, cpriv->dcp_dev, &ctx.dcp_pdev->dev);
-	substream = dcpaud->substream;
+	substream = cpriv->substream;
 	KUNIT_ASSERT_NOT_NULL(test, substream);
 
 	t->dcpaud = dcpaud;
@@ -719,6 +732,145 @@ static void dcpaud_unbind_legacy_pcm_close_puts_dma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->dma_put_calls, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
 	KUNIT_EXPECT_EQ(test, t->ext_idle_audio_users, 0U);
+
+	substream->runtime = NULL;
+	put_device(&card->card_dev);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dcp_pdev->dev.kobj.kref), dcp_base);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dma_pdev->dev.kobj.kref), dma_base);
+}
+
+/*
+ * Opening a legacy PCM after dcpaud_unbind() cleared dcpaud->dcp_dev must
+ * resolve card-owned cpriv->dcp_dev for DMA and audiosrv calls rather than
+ * passing NULL.
+ */
+static void dcpaud_unbind_legacy_pcm_open_uses_card_dcp_dev_test(struct kunit *test)
+{
+	struct dcpaud_bind_test_ctx ctx = { };
+	struct dcpaud_close_test_ctx *t;
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud;
+	struct snd_card *card;
+	struct dcpaud_card *cpriv;
+	struct snd_pcm_substream *substream;
+	struct snd_pcm_runtime *runtime;
+	unsigned int dcp_base, dma_base;
+	void *group;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+
+	dcpaud_bind_test_setup_devs(test, &ctx, &pdev);
+
+	group = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	dcpaud = dcpaud_alloc(&pdev->dev);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcpaud);
+	platform_set_drvdata(pdev, dcpaud);
+
+	dcp_base = kref_read(&ctx.dcp_pdev->dev.kobj.kref);
+	dma_base = kref_read(&ctx.dma_pdev->dev.kobj.kref);
+
+	KUNIT_ASSERT_EQ(test, dcpaud_bind(&pdev->dev), 0);
+	card = dcpaud->card;
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	cpriv = card->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv);
+	substream = cpriv->substream;
+	KUNIT_ASSERT_NOT_NULL(test, substream);
+
+	t->get_elements_ret = -ENODEV;
+	dcpaud_close_current = t;
+	kunit_activate_static_stub(test, dcp_audio_dma_get,
+				   dcpaud_card_dma_get_stub);
+	kunit_activate_static_stub(test, dcp_audio_dma_put,
+				   dcpaud_card_dma_put_stub);
+	kunit_activate_static_stub(test, dcp_audiosrv_get_elements,
+				   dcpaud_card_legacy_get_elements_stub);
+
+	get_device(&card->card_dev);
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+	devres_release_group(&pdev->dev, group);
+	device_link_wait_removal();
+
+	KUNIT_ASSERT_NULL(test, dcpaud->dcp_dev);
+	KUNIT_ASSERT_PTR_EQ(test, cpriv->dcp_dev, &ctx.dcp_pdev->dev);
+
+	dcpaud->connected = true;
+	dcpaud_card_init_runtime(test, runtime);
+	substream->runtime = runtime;
+
+	/*
+	 * dcpaud_init_dma() fails with -ENODEV once dma_dev is gone, so
+	 * dcp_pcm_open() exercises dcp_audio_dma_get() and its err_put_dma
+	 * unwind on card-owned cpriv->dcp_dev.
+	 */
+	KUNIT_EXPECT_EQ(test, dcp_pcm_open(substream), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->dma_get_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->dma_get_dev, &ctx.dcp_pdev->dev);
+	KUNIT_EXPECT_EQ(test, t->dma_put_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
+
+	/* With a real requested channel, dcp_pcm_open() reaches dcpaud_read_remote_info_dev(). */
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DMADEVICES)
+	{
+		struct platform_device *dma_pdev;
+
+		t->channel.device = &t->dma;
+		t->dma.device_terminate_all = dcpaud_card_dma_terminate;
+		t->dma.device_synchronize = dcpaud_card_dma_sync;
+		t->dma.device_tx_status = dcpaud_card_dma_status;
+		t->dma.device_prep_dma_cyclic = dcpaud_card_dma_prep;
+		t->dma.device_issue_pending = dcpaud_card_dma_issue;
+		dma_pdev = kunit_platform_device_alloc(test, "dcpaud-card-dma",
+						       PLATFORM_DEVID_AUTO);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dma_pdev);
+		KUNIT_ASSERT_EQ(test,
+				dma_coerce_mask_and_coherent(&dma_pdev->dev,
+							     DMA_BIT_MASK(64)),
+				0);
+		t->dma.dev = &dma_pdev->dev;
+		KUNIT_ASSERT_EQ(test,
+				kunit_platform_driver_register(test,
+							       &dcpaud_card_dma_driver),
+				0);
+		KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, dma_pdev), 0);
+		dma_cap_set(DMA_PRIVATE, t->dma.cap_mask);
+		dma_cap_set(DMA_SLAVE, t->dma.cap_mask);
+		dma_cap_set(DMA_CYCLIC, t->dma.cap_mask);
+		t->dma.directions = BIT(DMA_MEM_TO_DEV);
+		t->dma.dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+		t->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
+		INIT_LIST_HEAD(&t->dma.channels);
+		list_add_tail(&t->channel.device_node, &t->dma.channels);
+		KUNIT_ASSERT_EQ(test, dma_async_device_register(&t->dma), 0);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  dcpaud_card_dma_unreg,
+							  &t->dma),
+				0);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  dcpaud_card_dma_release,
+							  dcpaud),
+				0);
+		dcpaud->chan = dma_request_channel(t->dma.cap_mask,
+						   dcpaud_card_dma_filter,
+						   &t->channel);
+		KUNIT_ASSERT_PTR_EQ(test, dcpaud->chan, &t->channel);
+
+		KUNIT_EXPECT_EQ(test, dcp_pcm_open(substream), 0);
+		KUNIT_EXPECT_EQ(test, t->get_elements_calls, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, t->get_elements_dev, &ctx.dcp_pdev->dev);
+		KUNIT_EXPECT_EQ(test, t->dma_put_calls, 2U);
+		KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
+		KUNIT_EXPECT_TRUE(test, cpriv->open_unplugged);
+		dcpaud_free_void_buffer(substream);
+		kunit_release_action(test, dcpaud_card_dma_release, dcpaud);
+	}
+#endif
 
 	substream->runtime = NULL;
 	put_device(&card->card_dev);
@@ -766,7 +918,7 @@ static void dcpaud_unbind_native_pcm_close_test(struct kunit *test)
 	cpriv = card->private_data;
 	KUNIT_ASSERT_NOT_NULL(test, cpriv);
 	KUNIT_ASSERT_PTR_EQ(test, cpriv->dcp_dev, &ctx.dcp_pdev->dev);
-	substream = dcpaud->substream;
+	substream = cpriv->substream;
 	KUNIT_ASSERT_NOT_NULL(test, substream);
 
 	t->dcpaud = dcpaud;
@@ -925,6 +1077,239 @@ static void dcpaud_unbind_native_pcm_close_test(struct kunit *test)
 }
 #endif
 
+static bool dcpaud_test_card_null_before_register;
+
+static int dcpaud_test_create_eld_fail(struct dcp_audio *dcpaud,
+				       struct snd_card *card)
+{
+	dcpaud_test_card_null_before_register = !dcpaud->card;
+	return -ENOMEM;
+}
+
+/*
+ * Unbind clears dcpaud->card after void_work drains so a subsequent sleep
+ * callback cannot dereference a freed card/substream.
+ */
+static void dcpaud_sleep_quiesce_after_unbind_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
+	struct dcpaud_card *cpriv;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->card);
+	cpriv = dcpaud->card->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv->substream);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv->eld_ctl);
+	if (IS_ENABLED(CONFIG_SND_JACK))
+		KUNIT_ASSERT_NOT_NULL(test, cpriv->jack);
+
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+
+	dcpaud_sleep_quiesce(dcpaud);
+	KUNIT_EXPECT_EQ(test, dcpaud_pm_prepare(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_system_suspend(&pdev->dev), 0);
+}
+
+static void dcpaud_sleep_quiesce_after_standalone_quiesce_test(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_card_test_setup(test, &pdev);
+	struct dcpaud_card *cpriv;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud->card);
+	cpriv = dcpaud->card->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv->substream);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv->eld_ctl);
+	if (IS_ENABLED(CONFIG_SND_JACK))
+		KUNIT_ASSERT_NOT_NULL(test, cpriv->jack);
+
+	dcpaud_quiesce_standalone(dcpaud, pdev, true);
+
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+
+	dcpaud_sleep_quiesce(dcpaud);
+	KUNIT_EXPECT_EQ(test, dcpaud_pm_prepare(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_system_suspend(&pdev->dev), 0);
+}
+
+static void dcpaud_init_snd_card_err_clears_ptrs_test(struct kunit *test)
+{
+	struct dcp_audio *dcpaud = kunit_kzalloc(test, sizeof(*dcpaud), GFP_KERNEL);
+	struct platform_device *pdev;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcpaud);
+	pdev = kunit_platform_device_alloc(test, "dcpaud-card-err", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	platform_set_drvdata(pdev, dcpaud);
+	kref_init(&dcpaud->refcount);
+	dcpaud->dev = &pdev->dev;
+	dcpaud->port_name = "Test";
+	dcpaud->port_id = "Test";
+	mutex_init(&dcpaud->data_lock);
+
+	dcpaud_test_card_null_before_register = false;
+	kunit_activate_static_stub(test, dcpaud_create_eld_ctl,
+				   dcpaud_test_create_eld_fail);
+
+	KUNIT_EXPECT_EQ(test, dcpaud_init_snd_card(dcpaud), -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, dcpaud_test_card_null_before_register);
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+
+	dcpaud_sleep_quiesce(dcpaud);
+}
+
+/*
+ * Unbind while a userspace client still holds card1 open returns immediately
+ * via snd_card_free_when_closed(). Rebind then creates card2 on the same
+ * struct dcp_audio. Closing card1's stream must not cancel card2's void_work
+ * or free card2's void_dmab out from under card2's live runtime->dma_area.
+ */
+static void dcpaud_rebind_open_void_stream_isolated_test(struct kunit *test)
+{
+	struct dcpaud_bind_test_ctx ctx = { };
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud;
+	struct snd_card *card1, *card2;
+	struct dcpaud_card *cpriv1, *cpriv2;
+	struct snd_pcm_substream *sub1, *sub2;
+	struct snd_pcm_runtime *rt1, *rt2;
+	struct snd_pcm_hw_params *params;
+	struct snd_interval *buf_bytes;
+	unsigned int dcp_base, dma_base;
+	void *group;
+
+	rt1 = kunit_kzalloc(test, sizeof(*rt1), GFP_KERNEL);
+	rt2 = kunit_kzalloc(test, sizeof(*rt2), GFP_KERNEL);
+	params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rt1);
+	KUNIT_ASSERT_NOT_NULL(test, rt2);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+
+	dcpaud_bind_test_setup_devs(test, &ctx, &pdev);
+
+	group = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	dcpaud = dcpaud_alloc(&pdev->dev);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcpaud);
+	platform_set_drvdata(pdev, dcpaud);
+
+	dcp_base = kref_read(&ctx.dcp_pdev->dev.kobj.kref);
+	dma_base = kref_read(&ctx.dma_pdev->dev.kobj.kref);
+
+	/* Bind card1 and open an unplugged void stream (P1). */
+	KUNIT_ASSERT_EQ(test, dcpaud_bind(&pdev->dev), 0);
+	card1 = dcpaud->card;
+	KUNIT_ASSERT_NOT_NULL(test, card1);
+	cpriv1 = card1->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv1);
+	sub1 = cpriv1->substream;
+	KUNIT_ASSERT_NOT_NULL(test, sub1);
+
+	dcpaud_card_init_runtime(test, rt1);
+	rt1->rate = 48000;
+	rt1->period_size = 480000;
+	rt1->buffer_size = 960000;
+	sub1->runtime = rt1;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub1), 0);
+	KUNIT_EXPECT_TRUE(test, cpriv1->open_unplugged);
+	KUNIT_EXPECT_TRUE(test, cpriv1->runtime_live);
+
+	buf_bytes = hw_param_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_BYTES);
+	buf_bytes->min = SZ_8K;
+	buf_bytes->max = SZ_8K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub1, params), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv1->void_dmab);
+	KUNIT_ASSERT_PTR_EQ(test, rt1->dma_buffer_p, cpriv1->void_dmab);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub1, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_TRUE(test, cpriv1->void_running);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&cpriv1->void_work));
+
+	/* Hold card1 alive across unbind, then rebind card2 on the same dcpaud. */
+	get_device(&card1->card_dev);
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+	KUNIT_EXPECT_NULL(test, dcpaud->card);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&cpriv1->void_work));
+	KUNIT_ASSERT_NOT_NULL(test, cpriv1->void_dmab);
+
+	KUNIT_ASSERT_EQ(test, dcpaud_bind(&pdev->dev), 0);
+	card2 = dcpaud->card;
+	KUNIT_ASSERT_NOT_NULL(test, card2);
+	KUNIT_ASSERT_PTR_NE(test, card2, card1);
+	cpriv2 = card2->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv2);
+	KUNIT_ASSERT_PTR_NE(test, cpriv2, cpriv1);
+	sub2 = cpriv2->substream;
+	KUNIT_ASSERT_NOT_NULL(test, sub2);
+
+	/* Open and start a new void stream (P2) on card2. */
+	dcpaud_card_init_runtime(test, rt2);
+	rt2->rate = 48000;
+	rt2->period_size = 480000;
+	rt2->buffer_size = 960000;
+	sub2->runtime = rt2;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_open(sub2), 0);
+	KUNIT_EXPECT_TRUE(test, cpriv2->open_unplugged);
+	KUNIT_EXPECT_TRUE(test, cpriv2->runtime_live);
+
+	buf_bytes->min = SZ_16K;
+	buf_bytes->max = SZ_16K;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_hw_params(sub2, params), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cpriv2->void_dmab);
+	KUNIT_ASSERT_PTR_NE(test, cpriv2->void_dmab, cpriv1->void_dmab);
+	KUNIT_ASSERT_PTR_EQ(test, rt2->dma_buffer_p, cpriv2->void_dmab);
+	KUNIT_ASSERT_NOT_NULL(test, rt2->dma_area);
+	memset(rt2->dma_area, 0x5a, SZ_16K);
+
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub2, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_TRUE(test, cpriv2->void_running);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&cpriv2->void_work));
+
+	/* Now P1 closes its stale fd on card1; card2's void stream must stay intact. */
+	KUNIT_EXPECT_EQ(test, dcp_pcm_sync_stop(sub1), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_hw_free(sub1), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_close(sub1), 0);
+	KUNIT_EXPECT_NULL(test, cpriv1->void_dmab);
+	KUNIT_EXPECT_NULL(test, rt1->dma_area);
+	KUNIT_EXPECT_FALSE(test, cpriv1->runtime_live);
+
+	KUNIT_ASSERT_NOT_NULL(test, cpriv2->void_dmab);
+	KUNIT_EXPECT_PTR_EQ(test, rt2->dma_buffer_p, cpriv2->void_dmab);
+	KUNIT_EXPECT_PTR_EQ(test, rt2->dma_area, cpriv2->void_dmab->area);
+	KUNIT_EXPECT_TRUE(test, cpriv2->void_running);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&cpriv2->void_work));
+	KUNIT_EXPECT_TRUE(test, cpriv2->runtime_live);
+	KUNIT_EXPECT_EQ(test, rt2->dma_area[0], 0x5a);
+	KUNIT_EXPECT_EQ(test, rt2->dma_area[SZ_16K - 1], 0x5a);
+	memset(rt2->dma_area, 0xa5, SZ_16K);
+
+	/* Drop card1's final ref while card2 keeps playing. */
+	sub1->runtime = NULL;
+	put_device(&card1->card_dev);
+
+	KUNIT_EXPECT_EQ(test, rt2->dma_area[0], 0xa5);
+	KUNIT_EXPECT_EQ(test, rt2->dma_area[SZ_16K - 1], 0xa5);
+
+	/* Tear down P2 and card2 cleanly. */
+	KUNIT_EXPECT_EQ(test, dcp_pcm_trigger(sub2, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_sync_stop(sub2), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_hw_free(sub2), 0);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_close(sub2), 0);
+	KUNIT_EXPECT_NULL(test, cpriv2->void_dmab);
+	KUNIT_EXPECT_NULL(test, rt2->dma_area);
+	sub2->runtime = NULL;
+
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+	devres_release_group(&pdev->dev, group);
+	device_link_wait_removal();
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dcp_pdev->dev.kobj.kref), dcp_base);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dma_pdev->dev.kobj.kref), dma_base);
+}
+
 static struct kunit_case dcpaud_card_cases[] = {
 	KUNIT_CASE(dcpaud_card_unbound_test),
 	KUNIT_CASE(dcpaud_disconnect_after_close_test),
@@ -934,9 +1319,14 @@ static struct kunit_case dcpaud_card_cases[] = {
 	KUNIT_CASE(dcpaud_unbind_open_card_lifetime_test),
 	KUNIT_CASE(dcpaud_bind_pm_runtime_balance_test),
 	KUNIT_CASE(dcpaud_unbind_legacy_pcm_close_puts_dma_test),
+	KUNIT_CASE(dcpaud_unbind_legacy_pcm_open_uses_card_dcp_dev_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(dcpaud_unbind_native_pcm_close_test),
 #endif
+	KUNIT_CASE(dcpaud_sleep_quiesce_after_unbind_test),
+	KUNIT_CASE(dcpaud_sleep_quiesce_after_standalone_quiesce_test),
+	KUNIT_CASE(dcpaud_init_snd_card_err_clears_ptrs_test),
+	KUNIT_CASE(dcpaud_rebind_open_void_stream_isolated_test),
 	{}
 };
 

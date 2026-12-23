@@ -29,14 +29,15 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
+    bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
     struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
-    struct { bool enabled; } control_ack_ring;
+    struct { unsigned tail; bool enabled; } control_ack_ring, hci_acl_ack_ring, hci_acl_event_ring,
+        sco_ack_ring, sco_event_ring;
 };
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots, bar2_bootstage;
@@ -78,7 +79,8 @@ static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
 /* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
-static int pci_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
+static int pci_try_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
+static void usleep_range(unsigned min, unsigned max) { (void)min; (void)max; }
 /* A PM callback already holds the device lock: taking it again would deadlock. */
 static int pci_reset_function_locked(struct pci_dev *p)
 {
@@ -94,6 +96,8 @@ static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
 '''
     body = definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')
+    body += definition(source, 'static int bcm4377_reset_function(')
+    body += definition(source, 'static void bcm4377_reset_ring_state(')
     body += definition(source, 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
     tests = r'''
 int main(void)
@@ -132,8 +136,13 @@ int main(void)
     assert(b.needs_reset && ring.value==99);
     b.dma_window_base=0;b.control_h2d_ring.n_entries=4;
     b.control_h2d_ring.head=3;
+    b.control_ack_ring.tail=b.hci_acl_ack_ring.tail=b.hci_acl_event_ring.tail=5;
+    b.sco_ack_ring.tail=b.sco_event_ring.tail=5;
     assert(!bcm4377_pci_reset(&b) && pci_resets==1 && irq_disables==1 && irq_enables==1);
     assert(b.control_h2d_ring.head==0);
+    /* New firmware starts every completion ring at 0. */
+    assert(!b.control_ack_ring.tail && !b.hci_acl_ack_ring.tail && !b.hci_acl_event_ring.tail);
+    assert(!b.sco_ack_ring.tail && !b.sco_event_ring.tail);
     assert(!b.own_reset);
     assert(!b.needs_reset && !ring.value && boots==1);
     reset_error=-EIO;
@@ -227,14 +236,13 @@ static void wake_up_all(wait_queue_head_t *q)
     wakes++;
 }
 static int inject_tick(void);
-#define wait_event_interruptible_timeout(q,condition,budget) ({ \
-    (void)&(q); long left=(budget), result=0; \
+#define wait_event_timeout(q,condition,budget) ({ \
+    (void)&(q); unsigned long left=(budget), result=0; \
     while (!(condition) && left) { \
-        int signal=inject_tick(); \
-        if (signal) { result=signal; break; } \
+        (void)inject_tick(); \
         left--; \
     } \
-    if (!result && (condition)) result=left ? left : 1; \
+    if (condition) result=left ? left : 1; \
     result; \
 })
 '''
@@ -298,11 +306,14 @@ int main(void)
     assert(bcm4377_wait_for_state(&b,true,2,5)==-ETIMEDOUT && ticks==5);
 
     reset(&b,2,1);
-    count++; steps[count++]=(struct step){.signal=-ERESTARTSYS};
-    assert(bcm4377_wait_for_state(&b,true,2,5)==-ERESTARTSYS && ticks==2);
+    count++; steps[count++]=(struct step){.signal=-ERESTARTSYS}; update(2,2);
+    assert(bcm4377_wait_for_state(&b,true,2,5)==0 && ticks==3);
+    reset(&b,2,1);
+    steps[count++]=(struct step){.signal=-ERESTARTSYS};
+    assert(bcm4377_wait_for_state(&b,true,2,5)==-ETIMEDOUT && ticks==5);
     reset(&b,2,2);
     assert(bcm4377_wait_for_state(&b,true,2,5)==0 && !ticks);
-    puts("BCM4377 state waits: publication order, stale/spurious/intermediate events, terminal states, fixed deadline and signals PASS");
+    puts("BCM4377 state waits: publication order, stale/spurious/intermediate events, terminal states, fixed deadline and ignored signals PASS");
 }
 '''
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

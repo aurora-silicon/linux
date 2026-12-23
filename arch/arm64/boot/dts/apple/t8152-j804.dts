@@ -26,15 +26,22 @@
 		atcphy0 = &atc0_phy;
 		atcphy1 = &atc1_phy;
 		atcphy3 = &atc3_phy;
+		dcp = &dcp;
+		disp0 = &display;
+		disp0-piodma = &disp0_piodma;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
 		/* aura's dt_setup_sio(): firmware segments and high-window tables */
 		sio = &sio;
-		/* Filled by the loader from ADT /chosen mac-address-*. */
-		wifi0 = &n1_alpha;
-		bluetooth0 = &n1_beta;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,t8152-display-subsystem", "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		phandle = <&display>;
+		status = "disabled";
 	};
 
 	/* Keyboard backlight: ADT fpwm0 kbd-backlight, 25 kHz. */
@@ -49,6 +56,21 @@
 			max-brightness = <255>;
 			default-state = "keep";
 		};
+	};
+
+	/* ADT /arm-io/disp0 clock-ids (361, 433) from clock-frequencies. */
+	dcp_fw_clk361: clock-dcp-firmware-361 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "dcp_firmware_361";
+	};
+
+	dcp_fw_clk433: clock-dcp-firmware-433 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <402280000>;
+		clock-output-names = "dcp_firmware_433";
 	};
 
 	/*
@@ -997,6 +1019,26 @@
 		label = "spi2";
 		power-domains = <&ps_spi_p>;
 	};
+
+	ps_disp_cpu: power-controller@14000 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x14000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "disp_cpu";
+		apple,firmware-owned;
+	};
+};
+
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_disp_cpu>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_disp_cpu>;
 };
 
 /*
@@ -1045,91 +1087,115 @@
  *  - port 2: Genesys Logic GL9755 SDXC card reader (ADT pci-bridge2/pcie-sdreader),
  *    power on SMC pcIO line 1, PERST# on AP GPIO 5, pcie2_dart stream 1.
  */
-&{/soc} {
-	pcie: pcie@1cb0000000 {
-		compatible = "apple,t8152-pcie";
+#include "t8152-pcie-n1.dtsi"
+
+&n1_control {
+	firmware-name = "apple/centauri/j804-ftab.bin";
+};
+
+&pcie {
+	reg = <0x1c 0xb0000000 0x0 0x1000000>,
+	      <0x3 0x8c000000 0x0 0x4000>,
+	      <0x3 0x88028000 0x0 0x4000>,
+	      <0x3 0x8f010000 0x0 0x4000>,
+	      <0x3 0x8a028000 0x0 0x4000>,
+	      <0x3 0x8f018000 0x0 0x4000>;
+	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
+	interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 1579 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 1587 IRQ_TYPE_LEVEL_HIGH>;
+	iommu-map = <0x100 &pcie0_dart 1 1>,
+		    <0x101 &pcie0_dart 2 1>,
+		    <0x102 &pcie0_dart 3 1>,
+		    <0x200 &pcie2_dart 1 1>;
+	bus-range = <0 7>;
+
+	port02: pci@2,0 {
 		device_type = "pci";
-		reg = <0x1c 0xb0000000 0x0 0x1000000>,
-		      <0x3 0x8c000000 0x0 0x4000>,
-		      <0x3 0x88028000 0x0 0x4000>,
-		      <0x3 0x8f010000 0x0 0x4000>,
-		      <0x3 0x8a028000 0x0 0x4000>,
-		      <0x3 0x8f018000 0x0 0x4000>;
-		reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
-		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1579 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1587 IRQ_TYPE_LEVEL_HIGH>;
-		msi-controller;
-		msi-parent = <&pcie>;
-		msi-ranges = <&aic AIC_IRQ 1879 IRQ_TYPE_EDGE_RISING 32>;
-		iommu-map = <0x100 &pcie0_dart 1 1>,
-			    <0x101 &pcie0_dart 2 1>,
-			    <0x102 &pcie0_dart 3 1>,
-			    <0x200 &pcie2_dart 1 1>;
-		iommu-map-mask = <0xffff>;
-		bus-range = <0 7>;
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
+		bus-range = <2 2>;
 		#address-cells = <3>;
 		#size-cells = <2>;
-		ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
-			 <0x02000000 0x0 0x80000000 0xb 0x80000000 0x0 0x40000000>;
+		ranges;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
+				<0 0 0 2 &port02 0 0 0 1>,
+				<0 0 0 3 &port02 0 0 0 2>,
+				<0 0 0 4 &port02 0 0 0 3>;
+	};
+};
+
+&{/soc} {
+
+	/*
+	 * Internal display pipeline: iBoot leaves DCP running with its firmware
+	 * mapped through locked Gen3 display DARTs. The loader verifies those
+	 * mappings, publishes apple,firmware-uuid, apple,firmware-compat and
+	 * reserved-memory regions, and enables dcp, display, disp0-piodma,
+	 * and both DARTs atomically.
+	 */
+	/* disp0 reg[4] + 0x20000: PMC BWR agent 0 (DISP_INT) scratch slot. */
+	dcp_pmc: pmc-metadata@302820000 {
+		reg = <0x3 0x02820000 0x0 0x8>;
+		#apple,bw-scratch-cells = <3>;
+	};
+
+	dcp_mbox: mailbox@316020500 {
+		compatible = "apple,t8152-ascwrap-v8-mailbox";
+		reg = <0x3 0x16020500 0x0 0x80>;
+		interrupts = <AIC_IRQ 304 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 264 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	dcp: dcp@286e00000 {
+		compatible = "apple,t8152-dcp", "apple,dcp";
+		reg = <0x2 0x86e00000 0x0 0x74000>,
+		      <0x2 0x84000000 0x0 0xd14000>,
+		      <0x2 0x86240000 0x0 0x10000>,
+		      <0x2 0x863ac000 0x0 0x4000>,
+		      <0x2 0x86800000 0x0 0x7f4000>,
+		      <0x3 0x02800000 0x0 0x1d4000>,
+		      <0x2 0x86850000 0x0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+			    "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcp_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcp_dart 23>;
+		power-domains = <&ps_disp_cpu>;
 		dma-coherent;
+		/* ADT pmgr bwr-agent DISP_INT (BIRQ 0x2b, agent 0 -> +0x20000). */
+		apple,bw-scratch = <&dcp_pmc 0 5 0>;
+		apple,iomfb-surfaces = <1 1 0 0>;
+		apple,clock-ids = <361 433>;
+		clocks = <&dcp_fw_clk361>, <&dcp_fw_clk433>;
+		clock-names = "firmware-0", "firmware-1";
+		apple,notch-height = <74>;
+		phandle = <&dcp>;
+		/* Required bus properties for 'piodma' subdevice iommu-addresses. */
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
 
-		port00: pci@0,0 {
-			device_type = "pci";
-			reg = <0x0 0x0 0x0 0x0 0x0>;
-			reset-gpios = <&pinctrl_ap 3 GPIO_ACTIVE_LOW>;
-			bus-range = <1 1>;
-			#address-cells = <3>;
-			#size-cells = <2>;
-			ranges;
-			/* ADT pci-bridge0 function-warm_reset: pKW4('bpli', 0x01000000) */
-			apple,function-warm-reset = <&smc 0x62706c69 0x1000000>;
-			apple,warm-reset-writes = <0x00010001 17000>, <0x00010001 20000>;
-			interrupt-controller;
-			#interrupt-cells = <1>;
-			interrupt-map-mask = <0 0 0 7>;
-			interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
-					<0 0 0 2 &port00 0 0 0 1>,
-					<0 0 0 3 &port00 0 0 0 2>,
-					<0 0 0 4 &port00 0 0 0 3>;
-
-			n1_control: control@0,0 {
-				compatible = "apple,t8152-centauri-control", "pci106b,1900";
-				reg = <0x10000 0x0 0x0 0x0 0x0>;
-				firmware-name = "apple/centauri/j804-ftab.bin";
-			};
-
-			n1_alpha: wifi@0,1 {
-				compatible = "pci106b,1902";
-				reg = <0x10100 0x0 0x0 0x0 0x0>;
-				/* Filled by the loader */
-				local-mac-address = [00 00 00 00 00 00];
-			};
-
-			n1_beta: bluetooth@0,2 {
-				compatible = "pci106b,1903";
-				reg = <0x10200 0x0 0x0 0x0 0x0>;
-				/* Filled by the loader */
-				local-bd-address = [00 00 00 00 00 00];
-			};
+		disp0_piodma: piodma {
+			iommus = <&disp0_dart 16>;
+			phandle = <&disp0_piodma>;
+			status = "disabled";
 		};
 
-		port02: pci@2,0 {
-			device_type = "pci";
-			reg = <0x1000 0x0 0x0 0x0 0x0>;
-			pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
-			reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
-			bus-range = <2 2>;
-			#address-cells = <3>;
-			#size-cells = <2>;
-			ranges;
-			interrupt-controller;
-			#interrupt-cells = <1>;
-			interrupt-map-mask = <0 0 0 7>;
-			interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
-					<0 0 0 2 &port02 0 0 0 1>,
-					<0 0 0 3 &port02 0 0 0 2>,
-					<0 0 0 4 &port02 0 0 0 3>;
+		/* 14.2-inch 3024x1964 Liquid Retina XDR mini-LED panel. */
+		panel: panel {
+			compatible = "apple,panel-j804", "apple,panel-mini-led", "apple,panel";
+			width-mm = <302>;
+			height-mm = <196>;
+			adj-height-mm = <189>;
+			apple,max-brightness = <600>;
 		};
 	};
 };
@@ -1182,6 +1248,7 @@
 
 	sep: sep@28a600000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x2 0x8a600000 0x0 0x74000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -1234,6 +1301,7 @@
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j804-dcpext.dtsi"
 #include "t8152-j804-sleep.dtsi"
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 &stockholm {
 	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;

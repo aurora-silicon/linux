@@ -330,6 +330,9 @@ struct vb2_v4l2_buffer;
 void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   const struct apr_prores_info *info, unsigned int count,
+			   struct v4l2_pix_format_mplane *raw);
 struct apr_bounce;
 struct apr_dev;
 struct apr_job;
@@ -384,6 +387,7 @@ void apr_kunit_get_quarantine_state(struct apr_dev *apr,
 int apr_kunit_job_err(const struct apr_job *job);
 void apr_kunit_set_ctx_file(struct apr_dev *apr, bool decode, struct file *file);
 unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode);
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr);
 #endif
 
 #endif

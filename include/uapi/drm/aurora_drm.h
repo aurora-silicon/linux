@@ -37,6 +37,7 @@ extern "C" {
 #define DRM_AURORA_QUEUE_CREATE		0x08
 #define DRM_AURORA_QUEUE_DESTROY	0x09
 #define DRM_AURORA_KICK			0x0a
+#define DRM_AURORA_GEM_MADVISE		0x0b
 
 /* =========================================================================
  * Device Info (GET_INFO)
@@ -101,8 +102,10 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_RENDER_ATTACHMENTS: DRM_AURORA_PKT_RENDER packets accept one
  * DRM_AURORA_SUB_ATTACHMENTS sub-block listing the ranges the render's tile
  * stores may write (struct drm_aurora_attachment entries). The kernel orders
- * renders of a queue that run on different render pairs by them. Without this
- * bit, the sub-block is refused with EOPNOTSUPP.
+ * renders of a queue that run on different render pairs by them. Attachment
+ * ranges and DRM_AURORA_RENDER_WHOLE_ATTACHMENTS do not synchronize separate
+ * queues. Use explicit syncobjs for dependencies across queues. Without
+ * this feature bit the sub-block is refused with EOPNOTSUPP.
  *
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY: DRM_AURORA_PKT_COMPUTE packets accept one
  * DRM_AURORA_SUB_RAY_QUERY sub-block holding one struct drm_aurora_ray_query:
@@ -115,6 +118,18 @@ enum drm_aurora_cap_flags {
  * the vertex and the fragment stage (stock's drm_asahi_cmd_render ray_query),
  * and QUEUE_CREATE accepts render_scs_layout. Only reported with
  * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (stock's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY).
+ *
+ * DRM_AURORA_FEAT_RAY_QUERY_RESOURCES: HAL300 firmware on a GPU with Gen1 ray
+ * query registers (A18 Pro on 27.2): compute and render packets run Gen1 ray
+ * queries whose scratch the kernel sizes from the packet's own program list, as
+ * stock's DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES. DRM_AURORA_PKT_RENDER packets
+ * accept the two-entry DRM_AURORA_SUB_RAY_QUERY sub-block of
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY beside a DRM_AURORA_SUB_RESOURCES or
+ * DRM_AURORA_SUB_RENDER_PROGRAMS_V2 one. QUEUE_CREATE takes no reservation:
+ * render_scs_layout must be zero. Only reported with
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, DRM_AURORA_FEAT_COMPUTE_RESOURCES and
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2, and never with
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY.
  *
  * DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH: firmware on a HAL100 device
  * accepts the HAL200 direct compute launch layout, including the
@@ -131,9 +146,23 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. Tiling still
- * waits for the previous fragment on its own pair. Only the other pair
- * may skip newer work, and overlapping attachment writes remain ordered.
+ * earlier render on this queue, as a compute packet does: the stage waits for
+ * that render and those before it, and can start while later ones still run.
+ * The kernel may wait for more. On Classic and HAL200, a render that fills the
+ * tiler heap runs fragment work (a partial render) while it still tiles, so
+ * tiling with a non-zero ta_prior_render waits for the later of the renders
+ * the two counts name. With a ta_prior_render of 0, tiling there waits for the
+ * render frag_prior_render names only when a render with a non-zero
+ * ta_prior_render came between the two, except on a HAL200 queue with two
+ * render pairs. Otherwise a partial render can run before the render
+ * frag_prior_render names has ended. On Classic, a queue's fragment stages
+ * otherwise run in order. On HAL300, tiling honors its own render count on the
+ * same render pair while fragment dependencies and overlapping attachment
+ * writes remain ordered on the fragment stage. On the other pair, overlapping
+ * attachment writes remain ordered. From HAL300 on, a queue with one render
+ * pair does not report this bit. On Tier 3, tiling waits for the previous
+ * render when ta_prior_render is not 0, whatever the count, and for no render
+ * when it is 0.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
@@ -159,6 +188,12 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
+ *
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G15/G16 render packets accept ZLS_CTRL
+ * bit 0 for single-sample depth loads and/or stores with no colour or stencil
+ * attachment and zero tilebuffer bytes per sample. This mode can suppress
+ * colour output; userspace must exclude logical colour attachments and shader
+ * memory writes. On Classic leave bit 0 clear unless advertised.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -181,6 +216,37 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
+	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
+	/* Render and compute packets accept DRM_AURORA_SUB_SCRATCH_HELPERS. */
+	DRM_AURORA_FEAT_SCRATCH_HELPERS			= 1ULL << 22,
+	/* DRM_IOCTL_AURORA_GEM_MADVISE accepts WILLNEED/DONTNEED on private BOs. */
+	DRM_AURORA_FEAT_GEM_MADVISE			= 1ULL << 23,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets accept one
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES sub-block holding one
+	 * struct drm_aurora_g18_compute_resources. The kernel sizes the
+	 * compute private-memory pool and dispatch resource words from it.
+	 * Without this bit, the sub-block is refused with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES		= 1ULL << 24,
+	/*
+	 * HAL400: DRM_AURORA_PKT_RENDER packets accept one
+	 * DRM_AURORA_SUB_G18_RENDER_RESOURCES sub-block holding one
+	 * struct drm_aurora_g18_render_resources. The kernel sizes both
+	 * TA and 3D launch resource words from it within the queue's
+	 * owned render pool. Without this bit, the sub-block is refused
+	 * with EOPNOTSUPP.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH		= 1ULL << 25,
+	/*
+	 * HAL400: DRM_AURORA_PKT_COMPUTE packets carrying both
+	 * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES and Gen2 ray-query SCS storage
+	 * are planned and encoded natively on HAL400 compute queues. Without
+	 * this bit, such packets are refused with EINVAL.
+	 */
+	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
+	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
+	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 };
 
 enum drm_aurora_sched_tier {
@@ -320,6 +386,11 @@ enum drm_aurora_sync_type {
 	DRM_AURORA_SYNC_TIMELINE_CUMULATIVE	= 2,
 };
 
+/*
+ * An in-sync names work that was already submitted: a syncobj without a fence,
+ * or a timeline point beyond the last one submitted, is refused with EINVAL.
+ * Point 0 of a timeline is always reached and waits for nothing.
+ */
 struct drm_aurora_sync {
 	__u32 sync_type;		/* enum drm_aurora_sync_type */
 	__u32 handle;			/* drm_syncobj handle */
@@ -368,6 +439,18 @@ struct drm_aurora_gem_mmap_offset {
 	__u32 handle;
 	__u32 flags;			/* MBZ */
 	__u64 offset;			/* Output: mmap offset */
+};
+
+enum drm_aurora_gem_madv {
+	DRM_AURORA_GEM_MADV_WILLNEED = 0,
+	DRM_AURORA_GEM_MADV_DONTNEED = 1,
+};
+
+struct drm_aurora_gem_madvise {
+	__u32 handle;			/* Input: VM-private, non-exportable GEM handle */
+	__u32 madv;			/* Input: enum drm_aurora_gem_madv */
+	__u32 retained;			/* Output: 1 if contents retained, 0 if purged */
+	__u32 pad;			/* MBZ */
 };
 
 /* =========================================================================
@@ -504,6 +587,21 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
 	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
 	DRM_AURORA_SUB_RAY_QUERY	= 5, /* Ray-query scratch and intersection tables */
+	DRM_AURORA_SUB_SCRATCH_HELPERS	= 6, /* Tier 3 shader spill helpers */
+	DRM_AURORA_SUB_G18_COMPUTE_RESOURCES = 7, /* HAL400 compute dispatch resources */
+	DRM_AURORA_SUB_G18_RENDER_RESOURCES = 8, /* HAL400 render scratch resources */
+};
+
+/*
+ * With DRM_AURORA_FEAT_SCRATCH_HELPERS, at most one such sub-block per
+ * packet. Compute carries one entry. Render carries vertex then fragment,
+ * with an all-zero entry for an unused stage. At least one stage is active.
+ * The vertex entry is active exactly when VERTEX_SCRATCH is set.
+ */
+struct drm_aurora_scratch_helper {
+	__u32 binary;	/* USC-relative helper program offset with bit 0 set */
+	__u32 config;	/* Bit 16 for preamble scratch, other bits zero */
+	__u64 data;	/* Page-aligned scratch buffer GPU VA in the user VM */
 };
 
 struct drm_aurora_sub_hdr {
@@ -525,8 +623,7 @@ struct drm_aurora_usc_stage {
  * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
  *   vertex work on one cluster anyway.
- * VERTEX_SCRATCH is never taken (EOPNOTSUPP on Classic): the packet carries no vertex
- * helper program to set up the scratch.
+ * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
@@ -798,10 +895,14 @@ struct drm_aurora_attachment {
  * sub-block header's count long: 1 on a DRM_AURORA_PKT_COMPUTE packet of a
  * device reporting DRM_AURORA_FEAT_COMPUTE_RAY_QUERY, 2 (vertex, then
  * fragment) on a DRM_AURORA_PKT_RENDER packet of a device reporting
- * DRM_AURORA_FEAT_RENDER_RAY_QUERY. At most one per packet; it describes that
- * packet only. An all-zero entry runs no ray queries. Malformed values are
- * refused with EINVAL; the sub-block on any other packet type or device is
- * refused with EOPNOTSUPP.
+ * DRM_AURORA_FEAT_RENDER_RAY_QUERY or DRM_AURORA_FEAT_RAY_QUERY_RESOURCES. At
+ * most one per packet; it describes that packet only. An all-zero entry runs no
+ * ray queries. Malformed values are refused with EINVAL; the sub-block on any
+ * other packet type or device is refused with EOPNOTSUPP.
+ *
+ * With DRM_AURORA_FEAT_RAY_QUERY_RESOURCES, scratch on a packet without a
+ * program list is refused with EINVAL, as are a nonzero auxiliary and a
+ * scs_layout with cliques but neither user nor driver bytes.
  */
 
 /**
@@ -817,7 +918,8 @@ struct drm_aurora_ray_query {
 	__u64 scs_layout;
 	/* HAL300 compute: per-USC pages of the scratch's auxiliary storage, 0 or
 	 * 8..32. Render stage: the intersection table's auxiliary word, 0 or 8..32.
-	 * Zero otherwise. */
+	 * Zero otherwise, and with DRM_AURORA_FEAT_RAY_QUERY_RESOURCES.
+	 */
 	__u32 auxiliary;
 	__u32 pad;			/* MBZ */
 	__u64 intersection_pool;	/* 16 KiB aligned GPU VA of the table pool, 0 = none */
@@ -826,6 +928,61 @@ struct drm_aurora_ray_query {
 	__u32 intersection_count;	/* Entries, less than 2^18 */
 	__u64 intersection_default_program;
 	__u64 intersection_default_control;
+};
+
+/*
+ * DRM_AURORA_SUB_G18_COMPUTE_RESOURCES payload: one struct
+ * drm_aurora_g18_compute_resources (sub-block header count == 1) on a
+ * DRM_AURORA_PKT_COMPUTE packet of a HAL400 device reporting
+ * DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES. At most one per packet; it
+ * describes that packet only. Version 1 scales local_bytes +
+ * variable_shared_bytes by 4 for legacy shaders using byte offsets in
+ * element-index fields; version 2 uses actual byte footprints.
+ *
+ * Flags: bit 0 main staging known, bit 1 constant program present,
+ * bit 2 constant staging known, bit 3 local geometry unknown
+ * (local_size must then be zero). All other flag bits and reserved
+ * must be zero. Mirrors struct drm_asahi_g18_compute_resources.
+ */
+struct drm_aurora_g18_compute_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 registers_16;
+	__u32 scratch_bytes;
+	__u32 spectpr_scratch_bytes;
+	__u32 staging_16;
+	__u32 constant_registers_16;
+	__u32 constant_scratch_bytes;
+	__u32 constant_staging_16;
+	__u32 local_bytes;
+	__u32 imageblock_stride;
+	__u32 variable_shared_bytes;
+	__u32 local_size[3];
+	__u32 reserved;
+};
+
+/*
+ * DRM_AURORA_SUB_G18_RENDER_RESOURCES payload: one struct
+ * drm_aurora_g18_render_resources (sub-block header count == 1) on a
+ * DRM_AURORA_PKT_RENDER packet of a HAL400 device reporting
+ * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH. At most one per packet; it
+ * describes that packet only. Version must be 1, flags must be 3
+ * (vertex and fragment stages present), reserved must be zero, and at
+ * least one of vertex or fragment scratch_bytes must be non-zero.
+ * Mirrors struct drm_asahi_g18_render_resources.
+ */
+struct drm_aurora_g18_render_resources {
+	__u32 version;
+	__u32 flags;
+	__u32 vertex_registers_16;
+	__u32 vertex_scratch_bytes;
+	__u32 vertex_staging_16;
+	__u32 fragment_registers_16;
+	__u32 fragment_scratch_bytes;
+	__u32 fragment_staging_16;
+	__u32 tile_registers_16[4];
+	__u32 tile_staging_16[4];
+	__u32 reserved[4];
 };
 
 /* =========================================================================
@@ -856,6 +1013,8 @@ enum {
 		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_DESTROY, struct drm_aurora_queue_destroy),
 	DRM_IOCTL_AURORA_KICK =
 		DRM_IOW(DRM_COMMAND_BASE + DRM_AURORA_KICK, struct drm_aurora_kick),
+	DRM_IOCTL_AURORA_GEM_MADVISE =
+		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_MADVISE, struct drm_aurora_gem_madvise),
 };
 
 #if defined(__cplusplus)

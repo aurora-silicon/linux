@@ -50,6 +50,7 @@ static void host_log(const char *format, ...)
 #define dev_err(dev, ...) ((void)(dev), host_log(__VA_ARGS__))
 #define dev_info dev_err
 #define dev_warn dev_err
+#define dev_warn_once dev_err
 #define dev_err_probe(dev, err, ...) ((void)(dev), (err))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define max_t(type, x, y) ({ type __x = (x); type __y = (y); __x > __y ? __x : __y; })
@@ -348,6 +349,13 @@ static void msleep(unsigned int n)
 {
 	jiffies += n ? n : 1;
 }
+
+/* The bind poll sleeps 5-10 ms a turn; advance simulated time the same way. */
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	(void)max;
+	msleep(min / 1000);
+}
 static void init_completion(struct completion *c)
 {
 	c->done = false;
@@ -475,13 +483,25 @@ static bool of_device_is_available(const struct device_node *n)
 {
 	return n && n->available;
 }
+
+struct of_device_id {
+	const char *compatible;
+};
+
 static bool of_device_is_compatible(const struct device_node *n, const char *s)
 {
 	return n && n->compatible && !strcmp(n->compatible, s);
 }
-static bool of_machine_is_compatible(const char *s)
+
+static const struct of_device_id *
+of_match_node(const struct of_device_id *matches, const struct device_node *n)
 {
-	return !strcmp(s, "apple,t6030");
+	if (!matches || !n)
+		return NULL;
+	for (; matches->compatible && matches->compatible[0]; matches++)
+		if (of_device_is_compatible(n, matches->compatible))
+			return matches;
+	return NULL;
 }
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {

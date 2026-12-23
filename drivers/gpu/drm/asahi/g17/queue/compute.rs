@@ -199,7 +199,7 @@ pub(crate) struct ParkedRing {
     _owner: Option<crate::g17::context::FirmwarePages>,
     qid: u8,
     newest_kick: u64,
-    work: Option<Arc<WorkStateLease>>,
+    work: Option<WorkStateRef>,
 }
 
 impl ParkedRing {
@@ -648,7 +648,7 @@ impl Graph {
 }
 
 use crate::g17::{
-    completion::Deferred, context::WorkStateLease,
+    completion::Deferred, fence::WorkStateRef,
     freelist::{ComputeCapacity, ComputePool, PoolDescriptor}, job::Packet, kick, qos,
     recovery, status::VmStatus,
 };
@@ -746,7 +746,7 @@ impl<T> Fifo<T> {
 struct Active {
     packet: Arc<Packet>,
     published: u64,
-    work: Arc<WorkStateLease>,
+    work: WorkStateRef,
     ticket: Option<Ticket>,
     observed: Option<Observation>,
     /// Host time the completion record was first observed.
@@ -907,7 +907,7 @@ pub(crate) struct Queue {
     /// node: until both are settled the firmware may still store through the ring (`ring_owed`).
     /// The lease goes at the first retirement pass that finds its stamps due.
     newest_kick: Option<u64>,
-    newest_work: Option<Arc<WorkStateLease>>,
+    newest_work: Option<WorkStateRef>,
     replay_prepared: bool,
     /// Since when the replay front waits for its render consumers (see compute_replay).
     consumer_wait_since: Option<u64>,
@@ -1225,6 +1225,9 @@ impl Queue {
     }
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
+    }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
     }
     /// Per-queue consumer wait (see compute_replay).
     pub(crate) fn consumer_wait(&mut self, now: u64) -> u64 {

@@ -193,9 +193,17 @@ pub mod g16 {
                 Arc::new(Self(crate::cleanup::Deferred::new(objects)?), 0)
             }
         }
-        pub struct Factory { pub wide_render_scs: bool }
+        pub struct Factory {
+            pub supports_render_scs: bool,
+            pub wide_render_scs: bool,
+            pub render_seeds: u32,
+        }
         #[allow(non_upper_case_globals)]
-        pub const Factory: Factory = Factory { wide_render_scs: false };
+        pub const Factory: Factory = Factory {
+            supports_render_scs: true,
+            wide_render_scs: false,
+            render_seeds: super::hw::sizes::BASE_RENDER_SEEDS,
+        };
         std::thread_local!{
             pub static RENDER_UMA_POOL: std::cell::RefCell<Option<Arc<super::resources::RenderUmaPool>>> = const { std::cell::RefCell::new(None) };
             pub static PB_RECORD_POOL: std::cell::RefCell<Option<Arc<super::resources::PbRecordPool>>> = const { std::cell::RefCell::new(None) };
@@ -203,6 +211,7 @@ pub mod g16 {
             pub static FAIL_FW_ALLOC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         impl Factory{
+            pub fn compute_layout(&self)->&'static super::fw::work::compute::Layout{&super::fw::work::compute::V26B123}
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
             pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
             pub fn fw_objects(&self)->Objects{Objects::new()}
@@ -440,7 +449,7 @@ pub mod g16 {
         use super::engine;
         __SHARED_COMPUTE_UMA__
         __COMPUTE_UMA_OCCUPANCY__
-        pub struct PassDirty<'a>{pub tpc:&'a AtomicU64,pub tilemap:&'a AtomicU64,pub tilemap_last:&'a AtomicU64,pub tilemap_clean:&'a AtomicU64,pub heap:&'a AtomicU64}
+        pub struct PassDirty<'a>{pub tpc:&'a AtomicU64,pub tilemap:&'a AtomicU64,pub tilemap_last:&'a AtomicU64,pub tilemap_clean:&'a AtomicU64,pub heap:&'a AtomicU64,pub ct_meta:&'a AtomicU64}
         pub struct ComputeArena{pub compute:KVec<super::slots::ComputeSlot>,pub render:Option<crate::sync::Arc<RenderArena>>,pub hw_slots:Option<[usize;super::hw::sizes::SCS_COMPUTE_UNITS]>,pub shared_uma:Option<crate::sync::Arc<SharedComputeUma>>}
         // A job's compute units; here one arena.
         pub type Prepared=ComputeArena;
@@ -451,7 +460,7 @@ pub mod g16 {
         pub enum PbOwnerArena{Base(crate::sync::Arc<RenderArena>),Ext(crate::sync::Arc<RenderArena>,crate::sync::Arc<PoolExtArena>)}
         impl PassOwnerArena{
             pub fn pass_and_dirty(&self,k:usize)->Option<(&super::slots::PassSlot,PassDirty<'_>)>{
-                match self{Self::Base(a)=>Some((a.passes.get(k)?,PassDirty{tpc:a.tpc_dirty.get(k)?,tilemap:a.tilemap_dirty.get(k)?,tilemap_last:a.tilemap_last.get(k)?,tilemap_clean:a.tilemap_clean.get(k)?,heap:a.heap_dirty.get(k)?}))}
+                match self{Self::Base(a)=>Some((a.passes.get(k)?,PassDirty{tpc:a.tpc_dirty.get(k)?,tilemap:a.tilemap_dirty.get(k)?,tilemap_last:a.tilemap_last.get(k)?,tilemap_clean:a.tilemap_clean.get(k)?,heap:a.heap_dirty.get(k)?,ct_meta:a.ct_meta_dirty.get(k)?}))}
             }
         }
         std::thread_local!{
@@ -505,11 +514,11 @@ pub mod g16 {
             pub fn render_arena(&self)->Option<crate::sync::Arc<RenderArena>>{self.render.clone()}
             pub fn render_passes(&self)->Result<usize>{self.render.as_deref().map(|r|r.passes.len()).ok_or(EINVAL)}
             pub fn render_pass(&self,k:usize)->Result<&super::slots::PassSlot>{self.render.as_deref().and_then(|r|r.passes.get(k)).ok_or(EINVAL)}
-            pub fn render_pass_dirty(&self,k:usize)->Result<PassDirty<'_>>{let r=self.render.as_deref().ok_or(EINVAL)?;if k>=r.passes.len(){return Err(EINVAL);}Ok(PassDirty{tpc:&r.tpc_dirty[k],tilemap:&r.tilemap_dirty[k],tilemap_last:&r.tilemap_last[k],tilemap_clean:&r.tilemap_clean[k],heap:&r.heap_dirty[k]})}
+            pub fn render_pass_dirty(&self,k:usize)->Result<PassDirty<'_>>{let r=self.render.as_deref().ok_or(EINVAL)?;if k>=r.passes.len(){return Err(EINVAL);}Ok(PassDirty{tpc:&r.tpc_dirty[k],tilemap:&r.tilemap_dirty[k],tilemap_last:&r.tilemap_last[k],tilemap_clean:&r.tilemap_clean[k],heap:&r.heap_dirty[k],ct_meta:&r.ct_meta_dirty[k]})}
             pub fn set_pass_dirty(&self,k:usize,tpc:u64,tilemap:u64,heap:u64)->Result{let p=self.render_pass(k)?;if tpc>p.tpc.size as u64||tilemap>p.tilemap.size as u64||heap>p.heap.size as u64{return Err(E2BIG);}let d=self.render_pass_dirty(k)?;d.tpc.fetch_max(tpc,Ordering::Relaxed);d.tilemap.fetch_max(tilemap,Ordering::Relaxed);d.tilemap_last.store(tilemap,Ordering::Relaxed);d.tilemap_clean.store(0,Ordering::Relaxed);d.heap.fetch_max(heap,Ordering::Relaxed);Ok(())}
             pub fn pass_owner_arena(&self,_k:usize)->Option<PassOwnerArena>{self.render.as_ref().map(|r|PassOwnerArena::Base(r.clone()))}
         }
-        pub struct RenderArena{pub passes:KVec<super::slots::PassSlot>,pub tpc_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_last:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_clean:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub heap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS]}
+        pub struct RenderArena{pub passes:KVec<super::slots::PassSlot>,pub tpc_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_last:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub tilemap_clean:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub heap_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS],pub ct_meta_dirty:[AtomicU64;super::hw::sizes::RENDER_SLOTS]}
         impl RenderArena{ __SET_DIRTY__ }
         pub(crate) const BASE_COMPUTE_UNITS: usize = 2;
         pub(crate) const BASE_RENDER_SLOTS: usize = super::hw::sizes::BASE_RENDER_SLOTS;
@@ -856,6 +865,7 @@ pub mod g16 {
             tilemap_last:[const{std::sync::atomic::AtomicU64::new(0)};g16::hw::sizes::RENDER_SLOTS],
             tilemap_clean:[const{std::sync::atomic::AtomicU64::new(0)};g16::hw::sizes::RENDER_SLOTS],
             heap_dirty:[const{std::sync::atomic::AtomicU64::new(0)};g16::hw::sizes::RENDER_SLOTS],
+            ct_meta_dirty:[const{std::sync::atomic::AtomicU64::new(0)};g16::hw::sizes::RENDER_SLOTS],
         }
     }
     fn find_va(va:u64)->sync::Arc<g16::object::FwObject>{
@@ -864,7 +874,7 @@ pub mod g16 {
     fn arenas(o:&mut Objects)->Arenas{
         let mut compute=KVec::new();let mut passes=KVec::new();
         let f=g16::object::Factory;
-        for k in 0..2{compute.push(g16::slots::ComputeSlot::new(o,&f,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();passes.push(g16::slots::PassSlot::new(o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();}
+        for k in 0..2{compute.push(g16::slots::ComputeSlot::new(o,&f,k,&crate::g16::object::test_unit_cmds(k)).unwrap(),0).unwrap();passes.push(g16::slots::PassSlot::new(o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap(),0).unwrap();}
         Arenas{compute:g16::resources::ComputeArena{compute,render:None,hw_slots:None,shared_uma:None},render:render_arena(passes)}
     }
     fn retire_render(s:&mut Slots,k:usize){let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1<<k;s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();}
@@ -934,8 +944,8 @@ pub mod g16 {
         assert!(dev.alloc(req(Class::FwCoherent,None,Some(0x70f1000000))).is_ok());
         // Two VMs' pass slot 3 share index 3's records; neither VM arena owns any of them.
         let (mut a,mut b)=(Objects::new(),Objects::new());
-        let pa=g16::slots::PassSlot::new(&mut a,3,1,&crate::g16::object::test_cmds(3)).unwrap();
-        let pb=g16::slots::PassSlot::new(&mut b,3,1,&crate::g16::object::test_cmds(3)).unwrap();
+        let pa=g16::slots::PassSlot::new(&mut a,3,1,&crate::g16::object::test_cmds(3), 0).unwrap();
+        let pb=g16::slots::PassSlot::new(&mut b,3,1,&crate::g16::object::test_cmds(3), 0).unwrap();
         let records=|p:&g16::slots::PassSlot|[p.ta_seq.clone(),p.fs_seq.clone(),p.own_barrier.clone(),p.prev_barrier.clone(),p.ta_fs_barrier.clone(),p.fs_dep.clone(),p.compute_barrier.clone(),p.fs_compute_barrier.clone(),p.ta_work.clone(),p.fs_work.clone()];
         let (ra,rb)=(records(&pa),records(&pb));
         for (i,(x,y)) in ra.iter().zip(rb.iter()).enumerate(){
@@ -950,7 +960,7 @@ pub mod g16 {
         assert_eq!((pa.refs().ta_work,pa.refs().ta_work_gva),(ra[8].va,ra[8].lower_gva.unwrap()));
         assert!(a.objects.iter().chain(b.objects.iter()).all(|o|o.class!=Class::FwCoherent));
         assert!(a.objects.iter().chain(b.objects.iter()).all(|o|ra.iter().all(|r|!crate::sync::Arc::ptr_eq(o,r))));
-        let pc=g16::slots::PassSlot::new(&mut b,4,1,&crate::g16::object::test_cmds(4)).unwrap();
+        let pc=g16::slots::PassSlot::new(&mut b,4,1,&crate::g16::object::test_cmds(4), 0).unwrap();
         assert!(!crate::sync::Arc::ptr_eq(&pc.ta_seq,&pa.ta_seq)&&!crate::sync::Arc::ptr_eq(&pc.own_barrier,&pa.own_barrier));
         // Microsequences keep whole pages; the barrier records are disjoint 0x40-aligned
         // records of one page; the encoders name the shared records.
@@ -1438,7 +1448,7 @@ pub mod g16 {
             assert_eq!(ext.refs().unwrap().parameter_id,hw_slot);
         }
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
-            g16::slots::ComputeSlot::new_shared_in(&mut o,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+            g16::slots::ComputeSlot::new_shared_in(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
         }
         let pl=g16::slots::Placement::Base;
         for w in 0..g16::hw::sizes::COMPUTE_UMA_WINDOWS as u64 {
@@ -1449,7 +1459,7 @@ pub mod g16 {
         let mut scene_lists=Vec::new();
         let count_client=|objs:&Objects|objs.objects.iter().filter(|a|a.gva.is_some()).count();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
-            let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap();
+            let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap();
             let va=pass.refs().scene_list;
             assert_ne!(va,0);
             assert!(!scene_lists.contains(&va),"each pass slot must own a distinct scene_list");
@@ -1459,7 +1469,7 @@ pub mod g16 {
         for &(start, end) in &g16::resources::EXT_RENDER_TIERS {
             let mut ot = Objects::new();
             for k in start..end {
-                g16::slots::PassSlot::new(&mut ot, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap();
+                g16::slots::PassSlot::new(&mut ot, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap();
             }
             let tier_maps = count_client(&ot);
             assert!(
@@ -1599,7 +1609,7 @@ pub mod g16 {
         let large = c::large_compute_pool(0)..c::large_compute_pool(sizes::LARGE_COMPUTE_UMA_WINDOWS as u64);
         for (width, collision) in [(stride, false), (2 * stride, true)] {
             let pair = |start: u64, n: u64| start..start.checked_add(n.checked_mul(width).unwrap()).unwrap();
-            assert_eq!(overlaps(pair(compute_pair.start, count), ct.clone()), collision);
+            assert_eq!(overlaps(pair(render_pair.start, render), ct.clone()), collision);
             assert_eq!(overlaps(pair(compute_pair.start, count), large.clone()), collision);
             assert_eq!(overlaps(pair(render_pair.start, render), lower.clone()), collision);
             assert_eq!(pair(render_pair.start, render).end > c::CLIENT_APERTURE.end, collision);
@@ -1989,7 +1999,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
-            let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap();
+            let pass=g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap();
             if k < g16::hw::sizes::BASE_RENDER_SLOTS as u64 {
                 assert_eq!(pass.tpc.size as u64, g16::hw::client::TPC_SIZE);
                 assert_eq!(pass.tilemap.size as u64, g16::hw::client::TILEMAP_SIZE);
@@ -2051,7 +2061,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
-            passes.push(g16::slots::PassSlot::new(&mut o,k,1,&crate::g16::object::test_cmds(k)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o,k,1,&crate::g16::object::test_cmds(k), 0).unwrap(),0).unwrap();
         }
         let arena=render_arena(passes);
         let a=vm(1);let b=vm(2);
@@ -2724,7 +2734,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..20 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap(), 0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes), 0).unwrap();
         let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
@@ -2897,7 +2907,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
         let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None,shared_uma:None};
@@ -2965,7 +2975,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let mut passes=KVec::new();
         for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
         let prep=g16::resources::Prepared{compute:arena.compute.compute,render:Some(render),hw_slots:None,shared_uma:None};
@@ -3111,12 +3121,12 @@ pub mod g16 {
 
         // Verify exact per-slot mapped backing bytes for Base vs Ext slots.
         let mut o_base = Objects::new();
-        g16::slots::PassSlot::new(&mut o_base, 0, 1, &crate::g16::object::test_cmds((0) as u64)).unwrap();
+        g16::slots::PassSlot::new(&mut o_base, 0, 1, &crate::g16::object::test_cmds((0) as u64), 0).unwrap();
         let base_slot_bytes: usize = o_base.objects.iter().map(|obj| obj.mapped).sum();
         // Microsequences and barrier records are the device-lifetime records of the index.
         assert_eq!(base_slot_bytes, (16 * 1024 + 8 * 1024 + 448) * 1024);
         let mut o_ext = Objects::new();
-        g16::slots::PassSlot::new(&mut o_ext, 2, 1, &crate::g16::object::test_cmds((2) as u64)).unwrap();
+        g16::slots::PassSlot::new(&mut o_ext, 2, 1, &crate::g16::object::test_cmds((2) as u64), 0).unwrap();
         let ext_slot_bytes: usize = o_ext.objects.iter().map(|obj| obj.mapped).sum();
         assert_eq!(ext_slot_bytes, (2 * 1024 + 1024 + 448) * 1024);
         // Each index's device-lifetime records: two work image pages, two microsequence pages
@@ -3332,7 +3342,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..4u64 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
         let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render),hw_slots:None,shared_uma:None};
@@ -3376,7 +3386,7 @@ pub mod g16 {
     fn all_passes(n:usize)->g16::resources::Prepared{
         let mut o=Objects::new();let mut passes=KVec::new();
         for k in 0..n {
-            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds(k as u64)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds(k as u64), 0).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
         g16::resources::Prepared{compute:KVec::new(),render:Some(render),hw_slots:None,shared_uma:None}
@@ -3539,7 +3549,7 @@ pub mod g16 {
         let mut o=Objects::new();let mut s=Slots::new().unwrap();
         let mut passes=KVec::new();
         for k in 0..3u64 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64)).unwrap(),0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds((k) as u64), 0).unwrap(),0).unwrap();
         }
         let render=sync::Arc::new(render_arena(passes),0).unwrap();
         let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
@@ -3602,6 +3612,89 @@ pub mod g16 {
         assert_eq!(render.passes[0].tilemap.fills.lock().unwrap().last(),Some(&(0,0x10000)));
         assert_eq!(render.passes[0].heap.fills.lock().unwrap().last(),Some(&(0,0x4000)));
         assert!(render.passes[0].tilemap.snapshot()[..0x10000].iter().all(|&x|x==0));
+    }
+    #[test]fn pick_pass_in_for_minimizes_sync_scrub_bytes_when_no_full_clean_slot(){
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let mut passes=KVec::new();
+        for k in 0..4u64 {
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds(k), 0).unwrap(),0).unwrap();
+        }
+        let render=sync::Arc::new(render_arena(passes),0).unwrap();
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
+        let a=vm(1);
+        let pub_retire=|s:&mut Slots,k:usize,vm:&sync::Arc<g16::vm::VmState>|{
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1u64<<k;
+            s.hold_vm(&c,vm).unwrap();s.hold_arenas(&c,&prep);s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
+        };
+        // Slot 0: dirty 0x10000 (cursor starts at 0 after slot 3 retires).
+        s.claim_pass_in(&prep,0,Some(a.id),0x10000).unwrap();
+        prep.set_pass_dirty(0,0x1000,0x10000,0x200).unwrap();
+        render.passes[0].tilemap.fill(0,0x55,0x10000).unwrap();
+        pub_retire(&mut s,0,&a);
+        // Slot 1: dirty 0x10000, then small sync pass 0x2000 -> after off-lock scrub, partial clean
+        // (clean=0x2000, heap=0), so for 0x8000 pass sync delta = 0x6000.
+        s.claim_pass_in(&prep,1,Some(a.id),0x10000).unwrap();
+        prep.set_pass_dirty(1,0x1000,0x10000,0x200).unwrap();
+        pub_retire(&mut s,1,&a);
+        // Slot 2: dirty 0x2000 + heap 0x200 -> for 0x8000 pass sync cost = 0x2200 (< slot 1's 0x6000
+        // and < slot 0's 0x8200).
+        s.claim_pass_in(&prep,2,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(2,0x1000,0x2000,0x200).unwrap();
+        render.passes[2].tilemap.fill(0,0xaa,0x2000).unwrap();
+        pub_retire(&mut s,2,&a);
+        // Re-run small pass on slot 1 so tilemap_last=0x2000 while high-water=0x10000, then displace with slot 3.
+        s.claim_pass_in(&prep,1,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(1,0x1000,0x2000,0x200).unwrap();
+        pub_retire(&mut s,1,&a);
+        s.claim_pass_in(&prep,3,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(3,0x1000,0x2000,0x200).unwrap();
+        pub_retire(&mut s,3,&a);
+        // Only slots 0, 1, 2 are displaced; stage scrub only for slot 1 by marking 0 & 2 dirty without scrubbing.
+        let geo_big = g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x8000};
+        // Before any off-lock scrub: slot 0 needs 0x8200, slot 1 needs 0x8200, slot 2 needs 0x2200 -> picks slot 2!
+        assert_eq!(s.pick_pass_in_for(&prep,&geo_big,0,Some(a.id)),Some(2));
+        // Claiming slot 2 still scrubs all 0x2000 dirty bytes synchronously.
+        s.claim_pass_in(&prep,2,Some(a.id),0x8000).unwrap();
+        assert!(render.passes[2].tilemap.snapshot()[..0x2000].iter().all(|&b|b==0));
+        assert_eq!(render.tilemap_dirty[2].load(std::sync::atomic::Ordering::Acquire),0);
+    }
+    #[test]fn pick_pass_in_for_requires_clean_ct_meta_for_full_clean(){
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let mut passes=KVec::new();
+        for k in 0..3u64 {
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds(k), g16::hw::client::CT_META_2C_SIZE as usize).unwrap(),0).unwrap();
+        }
+        let render=sync::Arc::new(render_arena(passes),0).unwrap();
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
+        let a=vm(1);
+        let pub_retire=|s:&mut Slots,k:usize,vm:&sync::Arc<g16::vm::VmState>|{
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1u64<<k;
+            s.hold_vm(&c,vm).unwrap();s.hold_arenas(&c,&prep);s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
+        };
+        // Own slots 0..3 for VM a; slot 2 displaces slots 0 and 1 so off-lock scrub cleans both
+        // (including ct_meta_dirty on slot 1).
+        for k in 0..3 {
+            s.claim_pass_in(&prep,k,Some(a.id),0x4000).unwrap();
+            prep.set_pass_dirty(k,0x1000,0x4000,0x200).unwrap();
+            render.ct_meta_dirty[k].store(0x2800, std::sync::atomic::Ordering::Release);
+            render.passes[k].ct_meta.as_deref().unwrap().fill(0, 0xbb, 0x2800).unwrap();
+            pub_retire(&mut s,k,&a);
+        }
+        s.stage_displaced_pass_scrubs();
+        let _=drain_scrubs(s.take_staged_scrubs());
+        assert_eq!(render.ct_meta_dirty[0].load(std::sync::atomic::Ordering::Acquire),0);
+        assert_eq!(render.ct_meta_dirty[1].load(std::sync::atomic::Ordering::Acquire),0);
+        assert!(render.passes[1].ct_meta.as_deref().unwrap().snapshot()[..0x2800].iter().all(|&b|b==0));
+        // Now dirty ct_meta on slot 0 while scrub.is_clean(0) is true: cursor starts at 0,
+        // so slot 0 must NOT be treated as full_clean and pick_pass_in_for must select slot 1.
+        render.ct_meta_dirty[0].store(0x2800, std::sync::atomic::Ordering::Release);
+        render.passes[0].ct_meta.as_deref().unwrap().fill(0, 0xaa, 0x2800).unwrap();
+        let geo = g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x4000};
+        assert_eq!(s.pick_pass_in_for(&prep,&geo,0,Some(a.id)),Some(1));
+        // Claiming slot 0 synchronously scrubs dirty ct_meta bytes and clears ct_meta_dirty.
+        s.claim_pass_in(&prep,0,Some(a.id),0x4000).unwrap();
+        assert!(render.passes[0].ct_meta.as_deref().unwrap().snapshot()[..0x2800].iter().all(|&b|b==0));
+        assert_eq!(render.ct_meta_dirty[0].load(std::sync::atomic::Ordering::Acquire),0);
     }
     #[test]fn queue_graph_objects_cache_only_firmware_owned_records(){
         use g16::object::Class;
@@ -3890,7 +3983,7 @@ pub mod g16 {
         let mut s = Slots::new().unwrap();
         let mut passes = KVec::new();
         for k in 0..EXT_RENDER_TIERS[1].1 {
-            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
+            passes.push(g16::slots::PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap(), 0).unwrap();
         }
         let render = sync::Arc::new(render_arena(passes), 0).unwrap();
         let prep = g16::resources::ComputeArena {
@@ -4223,7 +4316,7 @@ pub mod g16 {
         }
         let mut passes = KVec::new();
         for k in 0..18 {
-            passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
+            passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap(), 0).unwrap();
         }
         let shared_prep_compute = ComputeArena { compute: compute_slots, render: None, hw_slots: None, shared_uma: None };
         let geo = g16::encode::Geometry { tpc_bytes: 0x1000, tilemap_bytes: 0x2000 };
@@ -4240,7 +4333,7 @@ pub mod g16 {
             let pb_arena = sync::Arc::new(render_arena(KVec::new()), 0).unwrap();
             let mut r_passes = KVec::new();
             for k in 0..18 {
-                r_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
+                r_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap(), 0).unwrap();
             }
             let r_arena = sync::Arc::new(render_arena(r_passes), 0).unwrap();
             let r_prep = ComputeArena { compute: KVec::new(), render: Some(r_arena.clone()), hw_slots: None, shared_uma: None };
@@ -4407,7 +4500,7 @@ pub mod g16 {
         let mut s2 = Slots::new().unwrap();
         let mut sc_passes = KVec::new();
         for k in 0..2 {
-            sc_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64)).unwrap(), 0).unwrap();
+            sc_passes.push(PassSlot::new(&mut o, k as u64, 1, &crate::g16::object::test_cmds((k as u64) as u64), 0).unwrap(), 0).unwrap();
         }
         let sc_arena = sync::Arc::new(render_arena(sc_passes), 0).unwrap();
         let sc_prep = ComputeArena { compute: KVec::new(), render: Some(sc_arena.clone()), hw_slots: None, shared_uma: None };
@@ -4469,7 +4562,7 @@ pub mod g16 {
         let mut prep = |n: usize| {
             let mut passes = KVec::new();
             for k in 0..n {
-                passes.push(PassSlot::new(&mut o, k as u64, 1, &g16::object::test_cmds(k as u64)).unwrap(), 0).unwrap();
+                passes.push(PassSlot::new(&mut o, k as u64, 1, &g16::object::test_cmds(k as u64), 0).unwrap(), 0).unwrap();
             }
             let arena = sync::Arc::new(render_arena(passes), 0).unwrap();
             (ComputeArena { compute: KVec::new(), render: Some(arena.clone()), hw_slots: None, shared_uma: None }, arena)
@@ -5825,6 +5918,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut oa,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )
@@ -5847,6 +5941,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut ob,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )
@@ -6140,7 +6235,7 @@ pub mod g16 {
                     g16::pools::Allocator::new_at(&mut o, &g16::object::Factory, local, hw_slot, pools.heap(), g16::slots::Placement::Base).unwrap();
                 }
                 for k in 0..sizes::RENDER_SLOTS as u64 {
-                    g16::slots::PassSlot::new(&mut o, k, 1, &g16::object::test_cmds(k)).unwrap();
+                    g16::slots::PassSlot::new(&mut o, k, 1, &g16::object::test_cmds(k), 0).unwrap();
                 }
                 // Each unit's records, with the largest (four-cluster) context store.
                 for k in 0..sizes::COMPUTE_UNITS as u64 {
@@ -6573,7 +6668,7 @@ pub mod g16 {
             let mut units = KVec::new();
             for k in 0..COMPUTE_UNITS {
                 let cmds = g16::object::test_unit_cmds(k as u64);
-                units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &cmds).unwrap(), 0).unwrap();
+                units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, &g16::object::Factory, k as u64, &cmds).unwrap(), 0).unwrap();
             }
             let prep_a = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(a.clone()) };
             let scs01 = scs_arena(&mut o, [0, 1]);
@@ -6651,7 +6746,7 @@ pub mod g16 {
                 let mut o = Objects::new();
                 let mut units = KVec::new();
                 for k in 0..COMPUTE_UNITS {
-                    units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
+                    units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, &g16::object::Factory, k as u64, &g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
                 }
                 let prep = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(u.clone()) };
                 let mut c = Claims::new();
@@ -7049,6 +7144,9 @@ assert 'pub(crate) struct ComputeCmds {' in resources_source, 'resources.rs must
 assert 'let cmds = factory.compute_cmds(hw_slot)?;' in resources_source, 'ComputeArena::new must fetch hardware-slot UnitCmds'
 for chip, seeds in [('t8132', 'BASE'), ('t6030', 'BASE'), ('t6031', 'T6031'), ('t8122', 'BASE')]:
     assert f'compute_seeds: super::sizes::{seeds}_COMPUTE_SEEDS,' in module(hw, chip), f'{chip} shared compute UMA pool'
+    assert f'render_seeds: super::sizes::{seeds}_RENDER_SEEDS,' in module(hw, chip), f'{chip} base render UMA pool'
+assert 'default_vertex_clustering: 0,' in module(hw, 't6031'), 't6031 must retain #6733 default-off stopgap until qualified'
+assert 'if !factory.supports_render_scs {' in item(resources_source, 'fn ensure_scs('), 'ensure_scs must refuse GPUs without render SCS'
 assert 'pub(crate) struct SharedComputeUma(' in resources_source, 'resources.rs must share one compute UMA descriptor/pool per VM'
 assert 'ComputeArena::new(factory, bind, vm, live, k, k, placement, shared_uma)?' in resources_source, 'ComputeUnitSet::new must allocate one ComputeArena per unit'
 assert 'for (local, &hw_slot) in hw_slots.iter().enumerate()' in resources_source, 'ComputeUnitSet::new_scs must bind UnitCmds by hw_slot'
@@ -7308,7 +7406,9 @@ limits = '\n'.join(line for line in hw.splitlines() if match(
     r'pub\(crate\) const (USER_RANGE|UPPER|HOST|HOST_SIZE):', line))
 backend = (production / 'mod.rs').read_text()
 assert backend.count('check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;') == 2
+assert 'cfg.supports_render_scs,' in item(backend, 'fn start_backend(')
 assert 'cfg.wide_render_scs(),' in item(backend, 'fn start_backend(')
+assert 'cfg.render_seeds,' in item(backend, 'fn start_backend(')
 assert 'Some(hw::client::dynamic(wide))' in item(object_source, 'pub(crate) fn alloc_dynamic_client(')
 source += f'''
 mod scs_inputs {{
@@ -7385,7 +7485,7 @@ mod render_scs {
         assert_eq!((z::BASE_RENDER_SLOTS, z::RENDER_SLOTS), (2, 48));
         for i in 0..z::RENDER_SLOTS as u64 {
             let mut o = Objects::new();
-            let pass = PassSlot::new(&mut o, i, 1, &test_cmds(i)).unwrap();
+            let pass = PassSlot::new(&mut o, i, 1, &test_cmds(i), 0).unwrap();
             let (stride, tpc, tilemap) = if i < 2 { (32, 16, 8) } else { (8, 2, 1) };
             let slot = c::pass_base(i)..c::pass_base(i + 1);
             assert_eq!(slot.end - slot.start, stride << 20);
@@ -7407,6 +7507,7 @@ mod render_scs {
     fn compute(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         assert_eq!(z::COMPUTE_UNITS, 64);
         assert_eq!((z::SCS_COMPUTE_UNITS, z::CT_BUFS), (2, 0));
@@ -7414,15 +7515,13 @@ mod render_scs {
             c::scs_compute_pool(0)..c::scs_compute_pool(2),
             0x7060000000..0x7080000000
         );
-        assert_eq!(c::CT, c::scs_compute_pool(2));
-        // CT has no active buffers. Its first hypothetical buffer would overlap UMA.
-        for k in 0..z::CT_BUFS as u64 {
-            let start = c::CT + k * c::CT_STRIDE;
-            map.push(start..start + c::CT_SIZE);
-        }
+        // Per-VM clustered tilemap sits between render SCS pools and context-0 work aperture.
+        assert!(c::CT >= c::scs_render_pool(z::BASE_PB_SLOTS as u64));
+        assert!(c::CT + c::CT_SIZE <= 0x70f1000000);
+        map.push(c::CT..c::CT + c::CT_SIZE);
         let mut ordinary = Objects::new();
         for k in 0..z::COMPUTE_UNITS as u64 {
-            ComputeSlot::new_shared_in(&mut ordinary, k, &test_unit_cmds(k)).unwrap();
+            ComputeSlot::new_shared_in(&mut ordinary, &factory, k, &test_unit_cmds(k)).unwrap();
         }
         assert_eq!(objects(&ordinary).len(), 3 * z::COMPUTE_UNITS);
         map.extend(objects(&ordinary));
@@ -7484,6 +7583,7 @@ mod render_scs {
         assert!(!valid(range.clone(), &mut lists));
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         let records = PbRecordPool::new().unwrap();
         let (first, _) = records.take(&factory).unwrap();
@@ -7498,6 +7598,7 @@ mod render_scs {
     fn render(map: &mut Vec<Span>, wide: bool) {
         let factory = Factory {
             wide_render_scs: wide,
+            ..Factory
         };
         let mut base = Objects::new();
         let pools = PoolSet::new(&mut base, &factory).unwrap();
@@ -7646,7 +7747,7 @@ mod render_scs {
 
     #[test]
     fn queue_replacement() {
-        let factory = Factory { wide_render_scs: true };
+        let factory = Factory { wide_render_scs: true, ..Factory };
         let vm = mmu::Vm::new();
         let mut base = factory.objects(&vm);
         let arena = Arena {
@@ -7693,6 +7794,7 @@ mod render_scs {
 
         let factory = Factory {
             wide_render_scs: true,
+            ..Factory
         };
         let mut base = Objects::new();
         let pools = PoolSet::new_with_slots(&mut base, &factory, [5, 9]).unwrap();
@@ -7761,6 +7863,180 @@ mod render_scs {
         assert!(!pair.retired(0).unwrap());
         pair.note_retired(0, a.uma_submitted, 1).unwrap();
         assert!(pair.retired(0).unwrap());
+    }
+
+    #[test]
+    fn t6031_base_render_uma_128m_layout_both_slots_and_no_shrink() {
+        let factory = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+            render_seeds: z::T6031_RENDER_SEEDS,
+        };
+        let vm = mmu::Vm::new();
+        let mut o = factory.objects(&vm);
+        let pools = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &vm, [3, 7]).unwrap();
+        assert_eq!(pools.seeds(), z::T6031_RENDER_SEEDS);
+
+        // Verify both base allocators occupy the exact standard render SCS windows and
+        // scs_render_records without colliding with PB_HEAP, CT, or recovery ext slots 2..5.
+        let at = |gva| o.objects.iter().find(|x| x.gva == Some(gva)).unwrap();
+        for (i, (pool_start, hw_slot)) in [(0x70d0000000u64, 3u32), (0x70e0000000u64, 7u32)]
+            .into_iter()
+            .enumerate()
+        {
+            let freelist = pool_start + (128 << 20);
+            let list = c::scs_render_records(i as u64) + c::RENDER_LIST_OFF;
+            let aux = c::scs_render_records(i as u64) + c::RENDER_DESCRIPTOR_OFF;
+            assert_eq!(at(pool_start).size, 128 << 20);
+            assert_eq!(at(freelist).size, 4 << 20);
+            assert_eq!(at(list).size, PAGE as usize);
+            assert_eq!(at(aux).size, PAGE as usize);
+            assert!(freelist + (4 << 20) <= c::CT);
+
+            let unit = pools.unit(i).unwrap();
+            assert_eq!(unit.id(), hw_slot);
+            assert!(!unit.uma_can_shrink());
+            assert!(!unit.uma_is_shrunk());
+            let lease = unit.uma_lease();
+            let d = &lease.descriptor;
+            assert_eq!(d.r64(0x14).unwrap(), freelist);
+            assert_eq!(d.r32(0x1c).unwrap(), rt::SCS_FREELIST_RECORDS);
+            assert_eq!(d.r32(0x24).unwrap(), z::T6031_RENDER_SEEDS);
+            assert_eq!(d.r32(0x2c).unwrap(), z::T6031_RENDER_SEEDS);
+            assert_eq!(d.r64(0x30).unwrap(), list);
+            assert_eq!(d.r32(0x48).unwrap(), 512);
+
+            for row in 0..64 {
+                let addr = pool_start + ((row as u64) << 21);
+                assert_eq!(at(list).r64(row * 64).unwrap(), addr | (1 << 61));
+            }
+            assert_eq!(at(list).r64(64 * 64).unwrap(), 0);
+            assert_eq!(at(freelist).r64(0).unwrap(), pool_start);
+            assert_eq!(
+                at(freelist).r64((z::T6031_RENDER_SEEDS as usize - 1) * 8).unwrap(),
+                freelist - 4096
+            );
+            assert_eq!(
+                at(freelist).r64(z::T6031_RENDER_SEEDS as usize * 8).unwrap(),
+                0
+            );
+        }
+
+        // Verify extensions 2..5 stay untouched in Placement::Base without any VA collision.
+        for k in z::BASE_PB_SLOTS..z::MAX_VM_PB_SLOTS {
+            Allocator::new(&mut o, &factory, k as u64, pools.heap(), Placement::Base).unwrap();
+        }
+        let mut all_spans = objects(&o);
+        all_spans.push(c::CT..c::CT + c::CT_SIZE);
+        assert!(valid(c::CLIENT_APERTURE, &mut all_spans));
+
+        // Exercise both base slots independently through prepare -> publish -> retire.
+        let r0 = pools.prepare(0, 1).unwrap();
+        let r1 = pools.prepare(1, 2).unwrap();
+        assert_eq!([r0.parameter_id, r1.parameter_id], [3, 7]);
+        assert_ne!(r0.uma_mgr, r1.uma_mgr);
+        pools.publish_batch(0, r0.uma_submitted, 1).unwrap();
+        pools.publish_batch(1, r1.uma_submitted, 1).unwrap();
+        pools.note_retired(0, r0.uma_submitted, 1).unwrap();
+        pools.note_retired(1, r1.uma_submitted, 1).unwrap();
+        assert!(pools.retired(0).unwrap() && pools.retired(1).unwrap());
+
+        // Defense-in-depth: ensure_scs must reject any SCS request when !supports_render_scs.
+        let arena = Arena {
+            pools,
+            scs: SetOnce::new(),
+        };
+        let seeds = rt::ScsSeeds {
+            needed: z::T6031_RENDER_SEEDS,
+            pool: z::T6031_RENDER_SEEDS,
+        };
+        assert_eq!(arena.ensure_scs(&factory, &vm, seeds), Err(EINVAL));
+        assert!(arena.scs.as_ref().is_none());
+
+        // Stock 8192-seed GPUs keep shrinkable Placement::Base unchanged.
+        let mut stock_o = Factory.objects(&vm);
+        let stock = PoolSet::new_with_slots_shrinkable(&mut stock_o, &Factory, &vm, [0, 1]).unwrap();
+        assert_eq!(stock.seeds(), z::BASE_RENDER_SEEDS);
+        assert!(stock.unit(0).unwrap().uma_can_shrink());
+        assert!(stock.unit(1).unwrap().uma_can_shrink());
+    }
+
+    #[test]
+    fn t6031_base_render_uma_oom_rollback_and_invalid_caps() {
+        use crate::g16::object::FAIL_FW_ALLOC;
+
+        let vm = mmu::Vm::new();
+        // Invalid capability / seed combinations must fail cleanly with zero objects allocated.
+        for bad in [
+            Factory {
+                supports_render_scs: true,
+                wide_render_scs: false,
+                render_seeds: z::T6031_RENDER_SEEDS,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: true,
+                render_seeds: z::T6031_RENDER_SEEDS,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: 0,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: 4096,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: z::T6031_RENDER_SEEDS + 1,
+            },
+            Factory {
+                supports_render_scs: false,
+                wide_render_scs: false,
+                render_seeds: rt::MAX_SCS_SEEDS + 512,
+            },
+        ] {
+            let mut o = bad.objects(&vm);
+            assert_eq!(
+                PoolSet::new_with_slots_shrinkable(&mut o, &bad, &vm, [0, 1]).err(),
+                Some(EINVAL)
+            );
+            assert!(o.objects.is_empty());
+        }
+
+        // Warm descriptor leases, then fail every allocation step (heap + 4 objects x 2 units):
+        // must fail cleanly with ENOMEM, return leases to the pool, and never fall back to 8192.
+        let t6031 = Factory {
+            supports_render_scs: false,
+            wide_render_scs: false,
+            render_seeds: z::T6031_RENDER_SEEDS,
+        };
+        let mut warm = t6031.objects(&vm);
+        let warmed = PoolSet::new_with_slots_shrinkable(&mut warm, &t6031, &vm, [2, 6]).unwrap();
+        let desc0 = warmed.unit(0).unwrap().uma_lease().descriptor.va;
+        let desc1 = warmed.unit(1).unwrap().uma_lease().descriptor.va;
+        drop(warmed);
+        drop(warm);
+        for n in 1..=9 {
+            let mut partial = t6031.objects(&vm);
+            FAIL_FW_ALLOC.with(|f| f.set(n));
+            assert_eq!(
+                PoolSet::new_with_slots_shrinkable(&mut partial, &t6031, &vm, [2, 6]).err(),
+                Some(ENOMEM)
+            );
+        }
+        // Subsequent allocation succeeds at full 32768 seeds and reuses the returned leases.
+        let mut ok_o = t6031.objects(&vm);
+        let recovered = PoolSet::new_with_slots_shrinkable(&mut ok_o, &t6031, &vm, [2, 6]).unwrap();
+        assert_eq!(recovered.seeds(), z::T6031_RENDER_SEEDS);
+        let got = [
+            recovered.unit(0).unwrap().uma_lease().descriptor.va,
+            recovered.unit(1).unwrap().uma_lease().descriptor.va,
+        ];
+        assert!(got.contains(&desc0) && got.contains(&desc1));
     }
 }
 '''

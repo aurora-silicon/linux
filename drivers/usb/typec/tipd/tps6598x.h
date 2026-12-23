@@ -399,6 +399,7 @@ struct tipd_data {
 	u64 irq_mask1;
 	size_t tps_struct_size;
 	bool apple_pd_contract;
+	bool no_mode_control;
 	int (*remove)(struct tps6598x *tps);
 	int (*register_port)(struct tps6598x *tps, struct fwnode_handle *node);
 	void (*unregister_port)(struct tps6598x *tps);
@@ -461,6 +462,9 @@ struct tps6598x {
 	int contract_current_max_ua;
 
 	int wakeup;
+	bool irq_wake_armed;
+	/* INT_MASK1 lets only the wake events through, see cd321x_sleep_mask() */
+	bool sleep_masked;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */
@@ -543,6 +547,8 @@ struct cd321x {
 	struct typec_mux *mux;
 	struct typec_mux_state state;
 	bool state_valid;
+	/* A connection is to be taken down through SAFE before anything else is set */
+	bool safe_due;
 	u32 dp_status;
 	u32 dp_conf;
 	/* SN201202x: the partner's DP status is current for this DP connection */
@@ -681,6 +687,8 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+bool cd321x_sleep_mask(struct tps6598x *tps);
+void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
 /* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
 #define CD321X_WAKE_EVENT_LEN	13
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
@@ -738,6 +746,9 @@ int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
 void tipd_shutdown_usb4(struct tps6598x *tps);
+void tipd_port_list_add(struct tps6598x *tps);
+void tipd_port_list_del(struct tps6598x *tps);
+int tipd_replug_enqueue(struct tps6598x *tps, u8 seconds);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);

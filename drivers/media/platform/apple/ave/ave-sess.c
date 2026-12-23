@@ -85,7 +85,7 @@ static int ave_pick_level(const struct ave_params *p, u32 requested)
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
 	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
-	u64 side = hevc ? max(p->cw, p->ch) : p->cw / 16;
+	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u64 rate = DIV_ROUND_UP_ULL(size * p->fps_num, p->fps_den);
 	u32 kbps = DIV_ROUND_UP(p->bitrate, 1000);
 
@@ -239,7 +239,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->cw = ALIGN(p->width, 16);
 	p->ch = ALIGN(p->height, 16);
 	p->stride = ctx->src_fmt.plane_fmt[0].bytesperline;
-	p->sample_bytes = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+	p->uv_stride = ctx->src_fmt.num_planes > 1 ?
+		       ctx->src_fmt.plane_fmt[1].bytesperline : p->stride;
+	p->sample_bytes = (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010 ||
+			   ctx->src_fmt.pixelformat == V4L2_PIX_FMT_P010M) ? 2 : 1;
 	p->mbs = (p->cw / 16) * (p->ch / 16);
 	p->fps_num = ctx->timeperframe.denominator;
 	p->fps_den = ctx->timeperframe.numerator;
@@ -290,13 +293,6 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
 		return -EINVAL;
 	}
-	/*
-	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
-	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
-	 * widths are not yet supported.
-	 */
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
-		return -EOPNOTSUPP;
 	p->bit_depth = 8;
 	if (p->sample_bytes == 2) {
 		p->profile = AVE_HEVC_MAIN_10;
@@ -498,9 +494,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		if (p->bit_depth == 10)
 			ref_a = ref_a * 5 / 4;
 		ref_a_alloc = ref_a * 3 / 2;
-		ref_b = roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
-		if (fw == &ave_layout_t6050_26b123 && !hevc)
-			ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
+		ref_b = ave_6070_recon_layout(w, h, p->bit_depth).luma_metadata;
 		ref_b_alloc = ref_b * 5 / 4;
 		ref_e = ref_a / 2;
 		ref_f = ref_b / 4;
@@ -892,8 +886,10 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->slot[s].aux);
 		ave_free(ave, &sess->slot[s].extra);
 		ave_free(ave, &sess->slot[s].bounce);
-		ave_vb2_put(sess->slot[s].input_mem);
-		sess->slot[s].input_mem = NULL;
+		for (unsigned int i = 0; i < ARRAY_SIZE(sess->slot[s].input_mem); i++) {
+			ave_vb2_put(sess->slot[s].input_mem[i]);
+			sess->slot[s].input_mem[i] = NULL;
+		}
 		ave_vb2_put(sess->slot[s].output_mem);
 		sess->slot[s].output_mem = NULL;
 	}
@@ -924,7 +920,7 @@ static void ave_note_copy(struct ave_ctx *ctx, u32 stride, const char *how)
  * has that much memory behind it.
  */
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffer *src,
-		   dma_addr_t *input)
+		   dma_addr_t *y, dma_addr_t *uv)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_params *p = &sess->p;
@@ -939,7 +935,40 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 	u8 *to;
 	int ret;
 
-	*input = vb2_dma_contig_plane_dma_addr(vb, 0) + off;
+	if (vb->num_planes == 2) {
+		u32 off_uv = vb->planes[1].data_offset;
+		u32 uv_stride = p->uv_stride ?: p->stride;
+		size_t y_bytes = (size_t)p->stride * p->ch;
+		size_t uv_bytes = (size_t)uv_stride * (p->ch / 2);
+
+		if ((size_t)off + y_bytes > vb2_plane_size(vb, 0)) {
+			dev_err_ratelimited(ctx->ave->dev,
+					    "OUTPUT Y plane has no %zu byte frame after offset %u\n",
+					    y_bytes, off);
+			return -EINVAL;
+		}
+		if ((size_t)off_uv + uv_bytes > vb2_plane_size(vb, 1)) {
+			dev_err_ratelimited(ctx->ave->dev,
+					    "OUTPUT UV plane has no %zu byte frame after offset %u\n",
+					    uv_bytes, off_uv);
+			return -EINVAL;
+		}
+		*y = vb2_dma_contig_plane_dma_addr(vb, 0) + off;
+		*uv = vb2_dma_contig_plane_dma_addr(vb, 1) + off_uv;
+		if (!IS_ALIGNED(*y, 64)) {
+			dev_err(ctx->ave->dev, "OUTPUT Y plane at %pad is not 64-byte aligned\n",
+				y);
+			return -EINVAL;
+		}
+		if (!IS_ALIGNED(*uv, 64)) {
+			dev_err(ctx->ave->dev, "OUTPUT UV plane at %pad is not 64-byte aligned\n",
+				uv);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	*y = vb2_dma_contig_plane_dma_addr(vb, 0) + off;
 	if (!used || used >= p->stride * rows || used % rows || used / rows < width) {
 		if ((size_t)off + frame > vb2_plane_size(vb, 0)) {
 			dev_err_ratelimited(ctx->ave->dev,
@@ -947,9 +976,11 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 					    frame, off);
 			return -EINVAL;
 		}
-		if (IS_ALIGNED(*input, 64))
+		if (IS_ALIGNED(*y, 64)) {
+			*uv = *y + (u64)p->stride * p->height;
 			return 0;
-		dev_err(ctx->ave->dev, "OUTPUT plane at %pad is not 64-byte aligned\n", input);
+		}
+		dev_err(ctx->ave->dev, "OUTPUT plane at %pad is not 64-byte aligned\n", y);
 		return -EINVAL;
 	}
 	stride = used / rows;
@@ -969,12 +1000,13 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 	 * with other users and get a copy instead, and so does a buffer whose
 	 * data_offset leaves the picture off the encoder's 64-byte alignment.
 	 */
-	if (vb->memory == VB2_MEMORY_MMAP && IS_ALIGNED(*input, 64) &&
+	if (vb->memory == VB2_MEMORY_MMAP && IS_ALIGNED(*y, 64) &&
 	    vb2_plane_size(vb, 0) >= (size_t)off + frame) {
 		to = (u8 *)from;
-		for (u32 y = rows; y-- > 0;)
-			memmove(to + y * p->stride, from + y * stride, width);
+		for (u32 row = rows; row-- > 0;)
+			memmove(to + row * p->stride, from + row * stride, width);
 		ave_note_copy(ctx, stride, "in place");
+		*uv = *y + (u64)p->stride * p->height;
 		return 0;
 	}
 
@@ -984,10 +1016,11 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 		return ret;
 	}
 	to = b->cpu;
-	for (u32 y = 0; y < rows; y++)
-		memcpy(to + y * p->stride, from + y * stride, width);
+	for (u32 row = 0; row < rows; row++)
+		memcpy(to + row * p->stride, from + row * stride, width);
 	ave_note_copy(ctx, stride, "to a copy");
-	*input = b->dma;
+	*y = b->dma;
+	*uv = b->dma + (u64)p->stride * p->height;
 	return 0;
 }
 
@@ -1207,6 +1240,16 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 		return;
 	}
 	s = &sess->slot[slot];
+	if (ave->variant && ave->variant->strict_reply &&
+	    (reply->status ||
+	     !ave_slot_reply_fresh(s->issue_gen, s->drained_gen))) {
+		dev_err(ave->dev,
+			"refusing frame reply in slot %u: status %#x gen %llu/%llu\n",
+			slot, reply->status,
+			(unsigned long long)s->issue_gen,
+			(unsigned long long)s->drained_gen);
+		return;
+	}
 	sess->progress = jiffies;
 	s->status = reply->status;
 	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
@@ -1220,6 +1263,7 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	s->busy = false;
 	s->done = true;
 	sess->busy--;
+	ave_usage_frame_done(&ave->usage);
 	sess->done_fifo[(sess->done_head + sess->done_count) % AVE_MAX_SLOTS] =
 		slot;
 	sess->done_count++;

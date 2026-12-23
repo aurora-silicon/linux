@@ -176,6 +176,67 @@ static void afk_send(struct apple_dcp_afkep *ep, u64 message)
 	afk_send_ret(ep, message);
 }
 
+static void afk_remove_service_debugfs(struct apple_epic_service *srv)
+{
+	debugfs_remove_recursive(srv->debugfs.entry);
+	srv->debugfs.entry = NULL;
+}
+
+static void afk_free_bfr(struct apple_dcp_afkep *ep)
+{
+	if (!ep->bfr || !ep->bfr_owned)
+		return;
+	ep->rxbfr.ready = false;
+	ep->txbfr.ready = false;
+	dma_free_coherent(ep->dcp->dev, ep->bfr_size, ep->bfr, ep->bfr_dma);
+	ep->bfr = NULL;
+	ep->bfr_dma = 0;
+	ep->bfr_size = 0;
+	ep->bfr_owned = false;
+}
+
+static void afk_reclaim_orphaned_cmds(struct apple_dcp_afkep *ep)
+{
+	u32 chan;
+
+	for (chan = 0; chan < AFK_MAX_CHANNEL; chan++) {
+		struct apple_epic_service *service = &ep->services[chan];
+		unsigned int idx;
+
+		for (idx = 0; idx < MAX_PENDING_CMDS; idx++) {
+			void *rxbuf = NULL, *txbuf = NULL;
+			dma_addr_t rxbuf_dma = 0, txbuf_dma = 0;
+			size_t rxlen = 0, txlen = 0;
+			unsigned long flags;
+
+			spin_lock_irqsave(&service->lock, flags);
+			if (test_bit(idx, service->cmd_map) &&
+			    service->cmds[idx].free_on_ack &&
+			    !service->cmds[idx].completion) {
+				rxbuf = service->cmds[idx].rxbuf;
+				txbuf = service->cmds[idx].txbuf;
+				rxlen = service->cmds[idx].rxlen;
+				txlen = service->cmds[idx].txlen;
+				rxbuf_dma = service->cmds[idx].rxbuf_dma;
+				txbuf_dma = service->cmds[idx].txbuf_dma;
+				service->cmds[idx].rxbuf = NULL;
+				service->cmds[idx].txbuf = NULL;
+				service->cmds[idx].rxlen = 0;
+				service->cmds[idx].txlen = 0;
+				service->cmds[idx].free_on_ack = false;
+				service->cmds[idx].ticket = NULL;
+				bitmap_release_region(service->cmd_map, idx, 0);
+			}
+			spin_unlock_irqrestore(&service->lock, flags);
+
+			if (rxbuf && rxlen)
+				dma_free_coherent(ep->dcp->dev, rxlen, rxbuf, rxbuf_dma);
+			if (txbuf && txlen)
+				dma_free_coherent(ep->dcp->dev, txlen, txbuf, txbuf_dma);
+		}
+	}
+}
+
 static void afk_release_context(void *data)
 {
 	struct apple_dcp_afkep *afkep = data;
@@ -185,7 +246,11 @@ static void afk_release_context(void *data)
 	if (afkep->dcp->v27_sleep_transport &&
 	    afkep->endpoint >= 0x20 && afkep->endpoint < 0x40)
 		cmpxchg(&afkep->dcp->sleep_v27_ep[afkep->endpoint - 0x20], afkep, NULL);
-	if (!afkep->dcp->retain_dma) {
+	if (!READ_ONCE(afkep->dcp->retain_dma)) {
+		if (!afkep->dcp->rtk) {
+			afk_reclaim_orphaned_cmds(afkep);
+			afk_free_bfr(afkep);
+		}
 		kvfree(afkep->command_tags);
 		kfree(afkep);
 	}
@@ -240,6 +305,7 @@ out_free_afkep:
 	kfree(afkep);
 	return ERR_PTR(ret);
 }
+EXPORT_SYMBOL_IF_KUNIT(afk_init);
 
 void afk_quiesce(struct apple_dcp_afkep *afkep)
 {
@@ -266,19 +332,27 @@ void afk_quiesce(struct apple_dcp_afkep *afkep)
 	/* Drain any external TX sender that passed stopping before it was set. */
 	mutex_lock(&afkep->tx_lock);
 	mutex_unlock(&afkep->tx_lock);
+	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
+		afk_service_abort_waiters(&afkep->services[i]);
+		if (i < afkep->num_channels && afkep->services[i].pending_open)
+			afk_discard_pending_open(&afkep->services[i]);
+		afk_remove_service_debugfs(&afkep->services[i]);
+	}
+	if (afkep->quiesce)
+		afkep->quiesce(afkep);
 	kvfree(afkep->compact_rx_data);
 	afkep->compact_rx_data = NULL;
-	for (i = 0; i < afkep->num_channels; i++)
-		if (afkep->services[i].pending_open)
-			afk_discard_pending_open(&afkep->services[i]);
-	debugfs_remove_recursive(afkep->debugfs_entry);
+	kfree(afkep->rx_scratch);
+	afkep->rx_scratch = NULL;
+	/* debugfs_entry is borrowed from dcp->ep_debugfs[]; only drop children. */
 	afkep->debugfs_entry = NULL;
 }
+EXPORT_SYMBOL_IF_KUNIT(afk_quiesce);
 
 void afk_shutdown(struct apple_dcp_afkep *afkep)
 {
 	unsigned long flags;
-
+	bool fw_stopped = false;
 	int ret;
 
 	/*
@@ -286,11 +360,17 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	 * lost in a deep sleep) is never acknowledged; don't wait it out.
 	 */
 	if (READ_ONCE(afkep->dcp->crashed) ||
-	    afk_send_ret(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN)))
+	    READ_ONCE(afkep->dcp->s2r_fw_down)) {
+		fw_stopped = true;
 		ret = 1;
-	else
+	} else if (afk_send_ret(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN))) {
+		ret = 1;
+	} else {
 		ret = wait_for_completion_timeout(&afkep->stopped,
 						  msecs_to_jiffies(afk_timeout_ms(afkep)));
+		if (ret > 0)
+			fw_stopped = true;
+	}
 	if (ret <= 0) {
 		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
 			afkep->endpoint);
@@ -300,11 +380,12 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	afkep->stopping = true;
 	spin_unlock_irqrestore(&afkep->lock, flags);
 	afk_quiesce(afkep);
-	if (afkep->rx_scratch) {
-		devm_kfree(afkep->dcp->dev, afkep->rx_scratch);
-		afkep->rx_scratch = NULL;
+	if (fw_stopped && !READ_ONCE(afkep->dcp->retain_dma)) {
+		afk_reclaim_orphaned_cmds(afkep);
+		afk_free_bfr(afkep);
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(afk_shutdown);
 
 /*
  * A processor that Linux starts itself with 14.7 firmware (the T8122
@@ -435,10 +516,10 @@ static void afk_getbuf(struct apple_dcp_afkep *ep, u64 message)
 		ep->bfr = ep->dcp->afk_alloc(ep->dcp, size, &ep->bfr_dma);
 		if (IS_ERR(ep->bfr))
 			ep->bfr = NULL;
-	} else if (READ_ONCE(ep->dcp->retain_dma)) {
-		ep->bfr = dma_alloc_coherent(ep->dcp->dev, size, &ep->bfr_dma, GFP_KERNEL);
+		ep->bfr_owned = false;
 	} else {
-		ep->bfr = dmam_alloc_coherent(ep->dcp->dev, size, &ep->bfr_dma, GFP_KERNEL);
+		ep->bfr = dma_alloc_coherent(ep->dcp->dev, size, &ep->bfr_dma, GFP_KERNEL);
+		ep->bfr_owned = !!ep->bfr;
 	}
 	if (!ep->bfr) {
 		dev_err(ep->dcp->dev, "Failed to allocate %d bytes buffer\n",
@@ -506,7 +587,7 @@ static void afk_init_rxtx(struct apple_dcp_afkep *ep, u64 message,
 	}
 	if (bfr == &ep->rxbfr) {
 		/* Receive dispatch cannot recurse on the ordered endpoint queue. */
-		ep->rx_scratch = devm_kmalloc(ep->dcp->dev, bufsz, GFP_KERNEL);
+		ep->rx_scratch = kmalloc(bufsz, GFP_KERNEL);
 		if (!ep->rx_scratch)
 			return;
 	}
@@ -524,12 +605,8 @@ static void afk_init_rxtx(struct apple_dcp_afkep *ep, u64 message,
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DEBUG)
 static void afk_populate_service_debugfs(struct apple_epic_service *srv);
-static void afk_remove_service_debugfs(struct apple_epic_service *srv);
 #else
 static void afk_populate_service_debugfs(struct apple_epic_service *srv)
-{
-}
-static void afk_remove_service_debugfs(struct apple_epic_service *srv)
 {
 }
 #endif
@@ -2164,6 +2241,12 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
+		} else if (ret == -ENOENT && ep->endpoint == SYSTEM_ENDPOINT) {
+			/* Firmware 27 on T8112 and T600x reports services without one. */
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: %s has no EPIC identity; ignored\n",
+				ep->endpoint, name);
+			return;
 		} else if (ret) {
 			dev_err(ep->dcp->dev,
 				"AFK[ep:%02x]: failed to extract init props: %d\n",
@@ -2215,9 +2298,18 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (!ops)
 		ops = ep->unmatched_ops;
 	if (!ops) {
-		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: unable to match service %s on channel %d\n",
-			ep->endpoint, service_name, channel);
+		if (!strcmp(service_name, "test-service") ||
+		    !strcmp(service_name, "aop-test") ||
+		    !strcmp(service_name, "dcpexpert-service") ||
+		    !strcmp(service_name, "md-manager") ||
+		    !strcmp(service_name, "AppleDCPDPTXController"))
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: ignoring unmatched service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
+		else
+			dev_err(ep->dcp->dev,
+				"AFK[ep:%02x]: unable to match service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
 		goto free;
 	}
 
@@ -2327,7 +2419,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (ops->init)
 		ops->init(service, epic_name, epic_class, epic_unit);
 	wake_up_all(&ep->service_wq);
-	dev_info(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
+	dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
 		 ep->endpoint, service_name, channel);
 
 	afk_populate_service_debugfs(service);
@@ -3413,6 +3505,7 @@ int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(afk_receive_message);
 
 /*
  * Write one message to the TX ring and publish its write pointer: *@published
@@ -4806,14 +4899,6 @@ static void afk_populate_service_debugfs(struct apple_epic_service *srv)
 	}
 }
 
-static void afk_remove_service_debugfs(struct apple_epic_service *srv)
-{
-	if (srv->debugfs.entry) {
-		debugfs_remove_recursive(srv->debugfs.entry);
-		srv->debugfs.entry = NULL;
-	}
-}
-
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
@@ -4958,6 +5043,15 @@ void afk_pause_rx(struct apple_dcp_afkep *ep)
 		flush_workqueue(ep->tx_wq);
 }
 
+static bool afk_pause_rx_workers_busy_locked(struct apple_dcp_afkep *ep)
+{
+	/* Pairs with release decrements in RX and compact reply workers. */
+	return ep->rx_admitted || ep->tx_active ||
+	       atomic_read_acquire(&ep->sleep_jobs) ||
+	       ep->compact_rx.received ||
+	       work_busy(&ep->service_work);
+}
+
 int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 {
 	unsigned long flags;
@@ -4967,13 +5061,53 @@ int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 		return 0;
 
 	spin_lock_irqsave(&ep->lock, flags);
-	/* Pairs with release decrements in RX and compact reply workers. */
-	busy = ep->late_rx || ep->rx_count || ep->tx_active ||
-	       atomic_read_acquire(&ep->sleep_jobs) ||
-	       ep->compact_rx.received ||
-	       work_busy(&ep->service_work);
+	busy = ep->late_rx || ep->rx_count ||
+	       afk_pause_rx_workers_busy_locked(ep);
 	spin_unlock_irqrestore(&ep->lock, flags);
 	return busy ? -EBUSY : 0;
+}
+
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	busy = ep->rx_failed || afk_pause_rx_workers_busy_locked(ep);
+	for (u32 i = ep->rx_admitted; !busy && i < ep->rx_count; i++) {
+		u64 msg = ep->rx_ring[(ep->rx_head + i) % ARRAY_SIZE(ep->rx_ring)];
+
+		if (FIELD_GET(RBEP_TYPE, msg) != RBEP_RECV)
+			busy = true;
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return busy ? -EBUSY : 0;
+}
+
+void afk_discard_rx_ring(struct apple_dcp_afkep *ep)
+{
+	u32 rptr, wptr;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	if (!ep->rxbfr.ready || !ep->rxbfr.rptr || !ep->rxbfr.wptr)
+		return;
+
+	rptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.rptr));
+	wptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.wptr));
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->rxbfr.bufsz, ep->rxbfr.stride))
+		return;
+
+	if (rptr == wptr)
+		return;
+
+	dma_rmb();
+	WRITE_ONCE(*ep->rxbfr.rptr, cpu_to_le32(wptr));
+	dma_wmb();
 }
 
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep)

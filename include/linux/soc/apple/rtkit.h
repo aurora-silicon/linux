@@ -253,6 +253,15 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk);
 int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
 
 /*
+ * Cold restart of a co-processor whose RTKit shared buffers must remain mapped
+ * in place (e.g. cold hibernation restore while UAT tables are restored after
+ * starting the CPU). Like apple_rtkit_reinit_retaining_buffers(), but also
+ * expects the freshly booted firmware to re-request its host-allocated
+ * crashlog buffer on the restarted crashlog endpoint once before IOP_PWR_ON.
+ */
+int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk);
+
+/*
  * A co-processor idled with its context and buffers kept, whose power was then
  * cut: apple_rtkit_reinit() without freeing anything. Call it with the CPU
  * stopped; then start the CPU, apple_rtkit_wake_defer_ap(),
@@ -486,6 +495,14 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
+ * apple_rtkit_sleep_return() for a caller that knows by itself that the power was lost since
+ * the stop. After a dark wake the PM core clears pm_resume_via_firmware() for the next sleep,
+ * so when that one fails the flag says nothing about a co-processor the first sleep stopped.
+ */
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
 /*
  * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
  * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A
@@ -550,6 +567,8 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint);
  */
 void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
+/* Between begin and end, drain pending echoes and send a message without waiting for a reply. */
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
 /* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */
