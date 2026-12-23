@@ -16,6 +16,9 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 
+/* The priority apple_wdt gives its restart handler */
+#define MACSMC_WATCHDOG_PRIO	128
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/macsmc_reboot.h>
 
@@ -168,8 +171,10 @@ static int macsmc_power_off(struct sys_off_data *data)
  * The fifth ordinary restart in a few minutes then ends on the "needs to be
  * reinstalled" screen. A restart through the SMC is not counted.
  *
- * Limited to the M4 Pro and M5 Pro laptops. The M4 Max and M5 Max and the
- * desktops with these SoCs may need it too, but have not been tested.
+ * The "priority" property says so for the M4 Pro and M5 Pro laptops. The M4 Max
+ * and M5 Max and the desktops with these SoCs may need it too, but have not been
+ * tested. The list is for device trees from before the property: the boot loader
+ * supplies the tree, and an update can install a kernel and keep the old one.
  */
 static const char * const macsmc_smc_restart_boards[] = {
 	"apple,j614s",
@@ -181,9 +186,18 @@ static const char * const macsmc_smc_restart_boards[] = {
 	NULL
 };
 
-static bool macsmc_wants_smc_restart(const struct device_node *root)
+static int macsmc_restart_priority(struct device *dev, const struct device_node *root)
 {
-	return of_device_compatible_match(root, macsmc_smc_restart_boards);
+	u32 priority;
+
+	if (!of_property_read_u32(dev->of_node, "priority", &priority)) {
+		if (priority <= 255)
+			return priority;
+		dev_err(dev, "Invalid priority property: %u\n", priority);
+	}
+
+	return of_device_compatible_match(root, macsmc_smc_restart_boards) ?
+		SYS_OFF_PRIO_HIGH : SYS_OFF_PRIO_DEFAULT;
 }
 
 static int macsmc_restart(struct sys_off_data *data)
@@ -401,7 +415,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_reboot *reboot;
 	struct macsmc_mess mess;
-	int ret, i;
+	int ret, i, priority;
 
 	/*
 	 * MFD will probe this device even without a node in the device tree,
@@ -417,7 +431,8 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 
 	reboot->dev = &pdev->dev;
 	reboot->smc = smc;
-	reboot->smc_restart_first = macsmc_wants_smc_restart(ops->root);
+	priority = macsmc_restart_priority(&pdev->dev, ops->root);
+	reboot->smc_restart_first = priority > MACSMC_WATCHDOG_PRIO;
 
 	platform_set_drvdata(pdev, reboot);
 
@@ -488,11 +503,9 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	 * handles power-off.
 	 *
 	 * Where a watchdog reset counts as a crash the order is the other way
-	 * round, see macsmc_wants_smc_restart().
+	 * round, see macsmc_restart_priority().
 	 */
-	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
-				    reboot->smc_restart_first ? SYS_OFF_PRIO_HIGH :
-								SYS_OFF_PRIO_DEFAULT,
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART, priority,
 				    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
