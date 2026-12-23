@@ -70,6 +70,7 @@ static inline u64 mul_u32_u32(u32 a,u32 b) {return (u64)a*b;}
 #define IOMFB_OPAQUE_X_WAITING 0
 #define IOMFB_OPAQUE_X_NEEDED 1
 #define DCP_FIRMWARE_V_27_0 27
+#define SWAP_SURFACES 4
 #define list_for_each_entry_safe(p,n,h,m) for((void)(n),(p)=NULL;(p)&&(h)->empty;)
 #define list_del(x) ((void)(x))
 struct iomfb_scanout_h17p {int link;};
@@ -78,7 +79,7 @@ struct work_struct {int id;};struct delayed_work {struct work_struct work;};
 struct list_head {int empty;};
 struct iomfb_transaction {
  struct dcp_backlight_present backlight;
- bool backlight_reserved,backlight_failed,brightness_only,completed;
+ bool backlight_reserved,backlight_failed,brightness_only,completed,shown;
  void (*release)(struct iomfb_transaction *);
 };
 struct apple_dcp {
@@ -89,11 +90,15 @@ struct apple_dcp {
   struct delayed_work timeout,backlight_retry;struct work_struct work;
   struct list_head pending,dropped;int opaque_x_state,callback_count;
   struct iomfb_scanout_h17p *scanout;
+  u32 sent_swap_id;u8 sent_peer;
  } iomfb;
 };
 static unsigned delay,scheduled,released,discarded,warned;static bool idle=true;
-static unsigned retired_indicators;
 static void *system_dfl_wq;
+static bool dcp_is_ext26(struct apple_dcp *d) {(void)d;return false;}
+static u32 iomfb_present_slots_h17p(struct apple_dcp *d,u32 id) {(void)d;(void)id;return 0;}
+static void iomfb_retire_slot_h17p(struct apple_dcp *d,struct iomfb_scanout_h17p *s,unsigned int slot) {(void)d;(void)s;(void)slot;}
+static void iomfb_settle_dropped_h17p(struct apple_dcp *d,u32 slots,u8 peer) {(void)d;(void)slots;(void)peer;}
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
 static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
@@ -108,12 +113,6 @@ static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
 }
 #define dev_warn_ratelimited(d,...) do { (void)(d);warned++; } while(0)
 static void iomfb_scanout_complete_h17p(struct apple_dcp *d, bool shown) { (void)shown;(void)d;}
-static void iomfb_retire_indicator_h17p(struct apple_dcp *d,
-                                        struct iomfb_scanout_h17p *scanout)
-{
- assert(scanout && scanout == d->iomfb.scanout);
- retired_indicators++;
-}
 static void atomic_cmpxchg(int *p,int old,int value) {if(*p==old)*p=value;}
 static void release(struct iomfb_transaction *t) {(void)t;released++;}
 '''
@@ -128,7 +127,6 @@ static void init(struct apple_dcp *d) {
  assert(dcp_bl_seed(&d->backlight.state,36));assert(!dcp_bl_dpms(&d->backlight.state,true));
  assert(!dcp_bl_request(&d->backlight.state,140,false,false));
  delay=scheduled=released=discarded=warned=0;idle=true;
- retired_indicators=0;
 }
 static void reserve(struct apple_dcp *d,struct iomfb_transaction *t) {
  memset(t,0,sizeof(*t));t->brightness_only=true;t->release=release;
@@ -147,12 +145,13 @@ int main(void) {
  reserve(&d,&t);reject(&d);
  assert(delay==100&&!d.iomfb.active&&!d.iomfb.backlight_queued&&released==1);
  assert(d.backlight.state.actual==36&&d.backlight.state.dirty&&!t.completed);
- assert(retired_indicators == 0);
+ assert(d.iomfb.scanout == &scanout);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
- reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, true));iomfb_queue_advance(&d);
+ reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, 0, true));iomfb_queue_advance(&d);
  assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
- assert(retired_indicators == 1);
+ /* A replay re-presents the retained scanout as it is, indicator slot included. */
+ assert(d.iomfb.scanout == &scanout);
  init(&d);
  for(unsigned i=0;i<4;i++) {
   reserve(&d,&t);delay=0;reject(&d);assert(delay==(i<3?(100U<<i):0));

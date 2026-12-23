@@ -59,15 +59,12 @@
 
 /* The harvested die exposes six AMCC register windows. */
 &mcc {
-	reg = <0x2 0x903c0000 0x0 0x20000>,
-	      <0x2 0x904d0000 0x0 0x149c>,
-	      <0x2 0x92818000 0x0 0x4000>,
-	      <0x2 0x20000000 0x0 0x2000000>,
-	      <0x2 0x22000000 0x0 0x2000000>,
-	      <0x2 0x24000000 0x0 0x2000000>,
-	      <0x2 0x26000000 0x0 0x2000000>,
-	      <0x2 0x28000000 0x0 0x2000000>,
-	      <0x2 0x2a000000 0x0 0x2000000>;
+	reg = <0x2 0x20000000 0x0 0x200000>,
+	      <0x2 0x22000000 0x0 0x200000>,
+	      <0x2 0x24000000 0x0 0x200000>,
+	      <0x2 0x26000000 0x0 0x200000>,
+	      <0x2 0x28000000 0x0 0x200000>,
+	      <0x2 0x2a000000 0x0 0x200000>;
 };
 
 /* Error sources for the harvested CPU and memory topology. */
@@ -326,4 +323,24 @@
 	             <AIC_IRQ 0 249 IRQ_TYPE_LEVEL_HIGH>,
 	             <AIC_IRQ 0 234 IRQ_TYPE_LEVEL_HIGH>,
 	             <AIC_IRQ 0 235 IRQ_TYPE_LEVEL_HIGH>;
+};
+
+/*
+ * Both T6034 boards (J514m and J516m) expose the same H15 Neural Engine
+ * and three DARTs as T6031 in the 27.3 ADT (/arm-io/ane0, dart-ane0).
+ */
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
 };

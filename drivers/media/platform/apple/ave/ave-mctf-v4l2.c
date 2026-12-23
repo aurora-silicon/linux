@@ -366,8 +366,10 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 		sess->done_count--;
 		atomic_dec(&ctx->ready);
 		s->done = false;
-		ave_vb2_put(s->input_mem);
-		s->input_mem = NULL;
+		for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mem); i++) {
+			ave_vb2_put(s->input_mem[i]);
+			s->input_mem[i] = NULL;
+		}
 		ave_vb2_put(s->output_mem);
 		s->output_mem = NULL;
 		v4l2_m2m_buf_done(s->src, state);
@@ -547,34 +549,20 @@ static int ave_mctf_open(struct file *file)
 	return 0;
 
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
 	return ret;
 }
 
-static int ave_mctf_release(struct file *file)
-{
-	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct ave_dev *ave = ctx->ave;
-
-	mutex_lock(&ave->vdev_lock);
-	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
-	mutex_unlock(&ave->vdev_lock);
-	cancel_delayed_work_sync(&ctx->poll_work);
-	cancel_work_sync(&ctx->run_work);
-	v4l2_ctrl_handler_free(&ctx->hdl);
-	v4l2_fh_del(&ctx->fh, file);
-	v4l2_fh_exit(&ctx->fh);
-	kfree(ctx);
-	return 0;
-}
-
 static const struct v4l2_file_operations ave_mctf_fops = {
 	.owner = THIS_MODULE,
 	.open = ave_mctf_open,
-	.release = ave_mctf_release,
+	.release = ave_release,
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
@@ -589,8 +577,11 @@ int ave_mctf_register(struct ave_dev *ave)
 	if (ave_mctf_check_build(ave))
 		return 0;
 	ave->mctf_m2m = v4l2_m2m_init(&ave_mctf_m2m_ops);
-	if (IS_ERR(ave->mctf_m2m))
-		return PTR_ERR(ave->mctf_m2m);
+	if (IS_ERR(ave->mctf_m2m)) {
+		ret = PTR_ERR(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
+		return ret;
+	}
 
 	strscpy(vdev->name, "apple-ave-mctf", sizeof(vdev->name));
 	vdev->fops = &ave_mctf_fops;
@@ -605,6 +596,7 @@ int ave_mctf_register(struct ave_dev *ave)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret) {
 		v4l2_m2m_release(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
 		return ret;
 	}
 	ave->mctf_registered = true;
@@ -698,8 +690,67 @@ static void ave_mctf_dma_fault_pair_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
 }
 
+static void ave_mctf_release_ctrl_event_test_cleanup(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void ave_mctf_release_unsubscribes_ctrl_events_before_ctrl_free_test(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_APPLE_AVE_MCTF_LEVEL,
+	};
+	int ret;
+
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	mutex_init(&ave->vdev_lock);
+	spin_lock_init(&ave->mctf_vdev.fh_lock);
+	INIT_LIST_HEAD(&ave->mctf_vdev.fh_list);
+	v4l2_prio_init(&ave->v4l2_dev.prio);
+	ave->mctf_vdev.prio = &ave->v4l2_dev.prio;
+	ave->mctf_m2m = v4l2_m2m_init(&ave_mctf_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->mctf_m2m));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_mctf_release_ctrl_event_test_cleanup,
+						  ave->mctf_m2m),
+			0);
+
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->ave = ave;
+	ctx->mctf = true;
+	spin_lock_init(&ctx->queue_lock);
+	INIT_WORK(&ctx->run_work, ave_mctf_run_work);
+	INIT_DELAYED_WORK(&ctx->poll_work, ave_mctf_poll_work);
+	ave_mctf_fill(&ctx->src_fmt);
+	ave_mctf_fill(&ctx->dst_fmt);
+
+	v4l2_fh_init(&ctx->fh, &ave->mctf_vdev);
+	ret = ave_mctf_init_ctrls(ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(ave->mctf_m2m, ctx, ave_mctf_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->fh.m2m_ctx));
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = v4l2_ctrl_subscribe_event(&ctx->fh, &sub);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ret = ave_release(&file);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, file.private_data, NULL);
+#ifdef CONFIG_DEBUG_MUTEXES
+	KUNIT_EXPECT_NE(test, debug_locks, 0);
+#endif
+}
+
 static struct kunit_case ave_mctf_dma_test_cases[] = {
 	KUNIT_CASE(ave_mctf_dma_fault_pair_test),
+	KUNIT_CASE(ave_mctf_release_unsubscribes_ctrl_events_before_ctrl_free_test),
 	{}
 };
 

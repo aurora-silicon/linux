@@ -270,89 +270,100 @@ static const struct apr_tunable apr_t6000_engine_tunables[] = {
  * wrapper. Each row replaces the whole register with the value macOS 27.0
  * writes before its first ProRes job, from an MMIO trace on a J616s.
  */
+#define APR_ROW(o, v)	{ (o), 0xffffffff, (v) }
+
+/*
+ * Shared SCODEC-system (aux) power-up table for T6041, T6050, and T8142:
+ * eight configuration words (differing only in the value written at 0x01c
+ * and 0x024), followed by the 0x1000-0x1130 table cleared except for
+ * 0x10f0-0x10f8, with words 0 (0x1000) and 30 (0x1078) set to 0x7f00.
+ */
+#define APR_AUX_TUNABLES(cfg)				\
+	APR_ROW(0x008, 0x00000001),	\
+	APR_ROW(0x00c, 0x7f7f0001),	\
+	APR_ROW(0x014, 0x01100110),	\
+	APR_ROW(0x018, 0x7f007f00),	\
+	APR_ROW(0x01c, (cfg)),	\
+	APR_ROW(0x020, 0x001c0090),	\
+	APR_ROW(0x024, (cfg)),	\
+	APR_ROW(0x028, 0x08000002),	\
+	APR_ROW(0x1000, 0x00007f00),	\
+	APR_ROW(0x1004, 0x00000000),	\
+	APR_ROW(0x1008, 0x00000000),	\
+	APR_ROW(0x100c, 0x00000000),	\
+	APR_ROW(0x1010, 0x00000000),	\
+	APR_ROW(0x1014, 0x00000000),	\
+	APR_ROW(0x1018, 0x00000000),	\
+	APR_ROW(0x101c, 0x00000000),	\
+	APR_ROW(0x1020, 0x00000000),	\
+	APR_ROW(0x1024, 0x00000000),	\
+	APR_ROW(0x1028, 0x00000000),	\
+	APR_ROW(0x102c, 0x00000000),	\
+	APR_ROW(0x1030, 0x00000000),	\
+	APR_ROW(0x1034, 0x00000000),	\
+	APR_ROW(0x1038, 0x00000000),	\
+	APR_ROW(0x103c, 0x00000000),	\
+	APR_ROW(0x1040, 0x00000000),	\
+	APR_ROW(0x1044, 0x00000000),	\
+	APR_ROW(0x1048, 0x00000000),	\
+	APR_ROW(0x104c, 0x00000000),	\
+	APR_ROW(0x1050, 0x00000000),	\
+	APR_ROW(0x1054, 0x00000000),	\
+	APR_ROW(0x1058, 0x00000000),	\
+	APR_ROW(0x105c, 0x00000000),	\
+	APR_ROW(0x1060, 0x00000000),	\
+	APR_ROW(0x1064, 0x00000000),	\
+	APR_ROW(0x1068, 0x00000000),	\
+	APR_ROW(0x106c, 0x00000000),	\
+	APR_ROW(0x1070, 0x00000000),	\
+	APR_ROW(0x1074, 0x00000000),	\
+	APR_ROW(0x1078, 0x00007f00),	\
+	APR_ROW(0x107c, 0x00000000),	\
+	APR_ROW(0x1080, 0x00000000),	\
+	APR_ROW(0x1084, 0x00000000),	\
+	APR_ROW(0x1088, 0x00000000),	\
+	APR_ROW(0x108c, 0x00000000),	\
+	APR_ROW(0x1090, 0x00000000),	\
+	APR_ROW(0x1094, 0x00000000),	\
+	APR_ROW(0x1098, 0x00000000),	\
+	APR_ROW(0x109c, 0x00000000),	\
+	APR_ROW(0x10a0, 0x00000000),	\
+	APR_ROW(0x10a4, 0x00000000),	\
+	APR_ROW(0x10a8, 0x00000000),	\
+	APR_ROW(0x10ac, 0x00000000),	\
+	APR_ROW(0x10b0, 0x00000000),	\
+	APR_ROW(0x10b4, 0x00000000),	\
+	APR_ROW(0x10b8, 0x00000000),	\
+	APR_ROW(0x10bc, 0x00000000),	\
+	APR_ROW(0x10c0, 0x00000000),	\
+	APR_ROW(0x10c4, 0x00000000),	\
+	APR_ROW(0x10c8, 0x00000000),	\
+	APR_ROW(0x10cc, 0x00000000),	\
+	APR_ROW(0x10d0, 0x00000000),	\
+	APR_ROW(0x10d4, 0x00000000),	\
+	APR_ROW(0x10d8, 0x00000000),	\
+	APR_ROW(0x10dc, 0x00000000),	\
+	APR_ROW(0x10e0, 0x00000000),	\
+	APR_ROW(0x10e4, 0x00000000),	\
+	APR_ROW(0x10e8, 0x00000000),	\
+	APR_ROW(0x10ec, 0x00000000),	\
+	APR_ROW(0x10fc, 0x00000000),	\
+	APR_ROW(0x1100, 0x00000000),	\
+	APR_ROW(0x1104, 0x00000000),	\
+	APR_ROW(0x1108, 0x00000000),	\
+	APR_ROW(0x110c, 0x00000000),	\
+	APR_ROW(0x1110, 0x00000000),	\
+	APR_ROW(0x1114, 0x00000000),	\
+	APR_ROW(0x1118, 0x00000000),	\
+	APR_ROW(0x111c, 0x00000000),	\
+	APR_ROW(0x1120, 0x00000000),	\
+	APR_ROW(0x1124, 0x00000000),	\
+	APR_ROW(0x1128, 0x00000000),	\
+	APR_ROW(0x112c, 0x00000000),	\
+	APR_ROW(0x1130, 0x00000000),
+
 static const struct apr_tunable apr_t6041_aux_tunables[] = {
-	{ 0x008, 0xffffffff, 0x00000001 },
-	{ 0x00c, 0xffffffff, 0x7f7f0001 },
-	{ 0x014, 0xffffffff, 0x01100110 },
-	{ 0x018, 0xffffffff, 0x7f007f00 },
-	{ 0x01c, 0xffffffff, 0xa000003f },
-	{ 0x020, 0xffffffff, 0x001c0090 },
-	{ 0x024, 0xffffffff, 0xa000003f },
-	{ 0x028, 0xffffffff, 0x08000002 },
-	{ 0x1000, 0xffffffff, 0x00007f00 },
-	{ 0x1004, 0xffffffff, 0x00000000 },
-	{ 0x1008, 0xffffffff, 0x00000000 },
-	{ 0x100c, 0xffffffff, 0x00000000 },
-	{ 0x1010, 0xffffffff, 0x00000000 },
-	{ 0x1014, 0xffffffff, 0x00000000 },
-	{ 0x1018, 0xffffffff, 0x00000000 },
-	{ 0x101c, 0xffffffff, 0x00000000 },
-	{ 0x1020, 0xffffffff, 0x00000000 },
-	{ 0x1024, 0xffffffff, 0x00000000 },
-	{ 0x1028, 0xffffffff, 0x00000000 },
-	{ 0x102c, 0xffffffff, 0x00000000 },
-	{ 0x1030, 0xffffffff, 0x00000000 },
-	{ 0x1034, 0xffffffff, 0x00000000 },
-	{ 0x1038, 0xffffffff, 0x00000000 },
-	{ 0x103c, 0xffffffff, 0x00000000 },
-	{ 0x1040, 0xffffffff, 0x00000000 },
-	{ 0x1044, 0xffffffff, 0x00000000 },
-	{ 0x1048, 0xffffffff, 0x00000000 },
-	{ 0x104c, 0xffffffff, 0x00000000 },
-	{ 0x1050, 0xffffffff, 0x00000000 },
-	{ 0x1054, 0xffffffff, 0x00000000 },
-	{ 0x1058, 0xffffffff, 0x00000000 },
-	{ 0x105c, 0xffffffff, 0x00000000 },
-	{ 0x1060, 0xffffffff, 0x00000000 },
-	{ 0x1064, 0xffffffff, 0x00000000 },
-	{ 0x1068, 0xffffffff, 0x00000000 },
-	{ 0x106c, 0xffffffff, 0x00000000 },
-	{ 0x1070, 0xffffffff, 0x00000000 },
-	{ 0x1074, 0xffffffff, 0x00000000 },
-	{ 0x1078, 0xffffffff, 0x00007f00 },
-	{ 0x107c, 0xffffffff, 0x00000000 },
-	{ 0x1080, 0xffffffff, 0x00000000 },
-	{ 0x1084, 0xffffffff, 0x00000000 },
-	{ 0x1088, 0xffffffff, 0x00000000 },
-	{ 0x108c, 0xffffffff, 0x00000000 },
-	{ 0x1090, 0xffffffff, 0x00000000 },
-	{ 0x1094, 0xffffffff, 0x00000000 },
-	{ 0x1098, 0xffffffff, 0x00000000 },
-	{ 0x109c, 0xffffffff, 0x00000000 },
-	{ 0x10a0, 0xffffffff, 0x00000000 },
-	{ 0x10a4, 0xffffffff, 0x00000000 },
-	{ 0x10a8, 0xffffffff, 0x00000000 },
-	{ 0x10ac, 0xffffffff, 0x00000000 },
-	{ 0x10b0, 0xffffffff, 0x00000000 },
-	{ 0x10b4, 0xffffffff, 0x00000000 },
-	{ 0x10b8, 0xffffffff, 0x00000000 },
-	{ 0x10bc, 0xffffffff, 0x00000000 },
-	{ 0x10c0, 0xffffffff, 0x00000000 },
-	{ 0x10c4, 0xffffffff, 0x00000000 },
-	{ 0x10c8, 0xffffffff, 0x00000000 },
-	{ 0x10cc, 0xffffffff, 0x00000000 },
-	{ 0x10d0, 0xffffffff, 0x00000000 },
-	{ 0x10d4, 0xffffffff, 0x00000000 },
-	{ 0x10d8, 0xffffffff, 0x00000000 },
-	{ 0x10dc, 0xffffffff, 0x00000000 },
-	{ 0x10e0, 0xffffffff, 0x00000000 },
-	{ 0x10e4, 0xffffffff, 0x00000000 },
-	{ 0x10e8, 0xffffffff, 0x00000000 },
-	{ 0x10ec, 0xffffffff, 0x00000000 },
-	{ 0x10fc, 0xffffffff, 0x00000000 },
-	{ 0x1100, 0xffffffff, 0x00000000 },
-	{ 0x1104, 0xffffffff, 0x00000000 },
-	{ 0x1108, 0xffffffff, 0x00000000 },
-	{ 0x110c, 0xffffffff, 0x00000000 },
-	{ 0x1110, 0xffffffff, 0x00000000 },
-	{ 0x1114, 0xffffffff, 0x00000000 },
-	{ 0x1118, 0xffffffff, 0x00000000 },
-	{ 0x111c, 0xffffffff, 0x00000000 },
-	{ 0x1120, 0xffffffff, 0x00000000 },
-	{ 0x1124, 0xffffffff, 0x00000000 },
-	{ 0x1128, 0xffffffff, 0x00000000 },
-	{ 0x112c, 0xffffffff, 0x00000000 },
-	{ 0x1130, 0xffffffff, 0x00000000 },
+	APR_AUX_TUNABLES(0xa000003f)
 };
 
 static const struct apr_tunable apr_t6041_engine_tunables[] = {
@@ -512,88 +523,7 @@ static const struct apr_tunable apr_t6041_wrapper_tunables[] = {
  * T6041's offsets; the wrapper rows do not.
  */
 static const struct apr_tunable apr_t6050_aux_tunables[] = {
-	{ 0x008, 0xffffffff, 0x00000001 },
-	{ 0x00c, 0xffffffff, 0x7f7f0001 },
-	{ 0x014, 0xffffffff, 0x01100110 },
-	{ 0x018, 0xffffffff, 0x7f007f00 },
-	{ 0x01c, 0xffffffff, 0xa0000041 },
-	{ 0x020, 0xffffffff, 0x001c0090 },
-	{ 0x024, 0xffffffff, 0xa0000041 },
-	{ 0x028, 0xffffffff, 0x08000002 },
-	{ 0x1000, 0xffffffff, 0x00007f00 },
-	{ 0x1004, 0xffffffff, 0x00000000 },
-	{ 0x1008, 0xffffffff, 0x00000000 },
-	{ 0x100c, 0xffffffff, 0x00000000 },
-	{ 0x1010, 0xffffffff, 0x00000000 },
-	{ 0x1014, 0xffffffff, 0x00000000 },
-	{ 0x1018, 0xffffffff, 0x00000000 },
-	{ 0x101c, 0xffffffff, 0x00000000 },
-	{ 0x1020, 0xffffffff, 0x00000000 },
-	{ 0x1024, 0xffffffff, 0x00000000 },
-	{ 0x1028, 0xffffffff, 0x00000000 },
-	{ 0x102c, 0xffffffff, 0x00000000 },
-	{ 0x1030, 0xffffffff, 0x00000000 },
-	{ 0x1034, 0xffffffff, 0x00000000 },
-	{ 0x1038, 0xffffffff, 0x00000000 },
-	{ 0x103c, 0xffffffff, 0x00000000 },
-	{ 0x1040, 0xffffffff, 0x00000000 },
-	{ 0x1044, 0xffffffff, 0x00000000 },
-	{ 0x1048, 0xffffffff, 0x00000000 },
-	{ 0x104c, 0xffffffff, 0x00000000 },
-	{ 0x1050, 0xffffffff, 0x00000000 },
-	{ 0x1054, 0xffffffff, 0x00000000 },
-	{ 0x1058, 0xffffffff, 0x00000000 },
-	{ 0x105c, 0xffffffff, 0x00000000 },
-	{ 0x1060, 0xffffffff, 0x00000000 },
-	{ 0x1064, 0xffffffff, 0x00000000 },
-	{ 0x1068, 0xffffffff, 0x00000000 },
-	{ 0x106c, 0xffffffff, 0x00000000 },
-	{ 0x1070, 0xffffffff, 0x00000000 },
-	{ 0x1074, 0xffffffff, 0x00000000 },
-	{ 0x1078, 0xffffffff, 0x00007f00 },
-	{ 0x107c, 0xffffffff, 0x00000000 },
-	{ 0x1080, 0xffffffff, 0x00000000 },
-	{ 0x1084, 0xffffffff, 0x00000000 },
-	{ 0x1088, 0xffffffff, 0x00000000 },
-	{ 0x108c, 0xffffffff, 0x00000000 },
-	{ 0x1090, 0xffffffff, 0x00000000 },
-	{ 0x1094, 0xffffffff, 0x00000000 },
-	{ 0x1098, 0xffffffff, 0x00000000 },
-	{ 0x109c, 0xffffffff, 0x00000000 },
-	{ 0x10a0, 0xffffffff, 0x00000000 },
-	{ 0x10a4, 0xffffffff, 0x00000000 },
-	{ 0x10a8, 0xffffffff, 0x00000000 },
-	{ 0x10ac, 0xffffffff, 0x00000000 },
-	{ 0x10b0, 0xffffffff, 0x00000000 },
-	{ 0x10b4, 0xffffffff, 0x00000000 },
-	{ 0x10b8, 0xffffffff, 0x00000000 },
-	{ 0x10bc, 0xffffffff, 0x00000000 },
-	{ 0x10c0, 0xffffffff, 0x00000000 },
-	{ 0x10c4, 0xffffffff, 0x00000000 },
-	{ 0x10c8, 0xffffffff, 0x00000000 },
-	{ 0x10cc, 0xffffffff, 0x00000000 },
-	{ 0x10d0, 0xffffffff, 0x00000000 },
-	{ 0x10d4, 0xffffffff, 0x00000000 },
-	{ 0x10d8, 0xffffffff, 0x00000000 },
-	{ 0x10dc, 0xffffffff, 0x00000000 },
-	{ 0x10e0, 0xffffffff, 0x00000000 },
-	{ 0x10e4, 0xffffffff, 0x00000000 },
-	{ 0x10e8, 0xffffffff, 0x00000000 },
-	{ 0x10ec, 0xffffffff, 0x00000000 },
-	{ 0x10fc, 0xffffffff, 0x00000000 },
-	{ 0x1100, 0xffffffff, 0x00000000 },
-	{ 0x1104, 0xffffffff, 0x00000000 },
-	{ 0x1108, 0xffffffff, 0x00000000 },
-	{ 0x110c, 0xffffffff, 0x00000000 },
-	{ 0x1110, 0xffffffff, 0x00000000 },
-	{ 0x1114, 0xffffffff, 0x00000000 },
-	{ 0x1118, 0xffffffff, 0x00000000 },
-	{ 0x111c, 0xffffffff, 0x00000000 },
-	{ 0x1120, 0xffffffff, 0x00000000 },
-	{ 0x1124, 0xffffffff, 0x00000000 },
-	{ 0x1128, 0xffffffff, 0x00000000 },
-	{ 0x112c, 0xffffffff, 0x00000000 },
-	{ 0x1130, 0xffffffff, 0x00000000 },
+	APR_AUX_TUNABLES(0xa0000041)
 };
 
 static const struct apr_tunable apr_t6050_engine_tunables[] = {
@@ -773,96 +703,13 @@ struct apr_stats_regs {
  * so they belong to the SoC, not to the machine. An
  * apple/prores-t8142-init.bin replaces them.
  */
-#define APR_ROW(o, v)	{ (o), 0xffffffff, (v) }
-
 /*
  * SCODEC system: eight configuration words (T6041 writes 0xa000003f at
  * 0x01c), then the table at 0x1000-0x1130 cleared but for 0x10f0-0x10f8,
  * with its words 0 and 30 set to 0x7f00.
  */
 static const struct apr_tunable apr_t8142_aux_tunables[] = {
-	APR_ROW(0x008, 0x00000001),
-	APR_ROW(0x00c, 0x7f7f0001),
-	APR_ROW(0x014, 0x01100110),
-	APR_ROW(0x018, 0x7f007f00),
-	APR_ROW(0x01c, 0xa000003b),
-	APR_ROW(0x020, 0x001c0090),
-	APR_ROW(0x024, 0xa000003b),
-	APR_ROW(0x028, 0x08000002),
-	APR_ROW(0x1000, 0x00007f00),
-	APR_ROW(0x1004, 0x00000000),
-	APR_ROW(0x1008, 0x00000000),
-	APR_ROW(0x100c, 0x00000000),
-	APR_ROW(0x1010, 0x00000000),
-	APR_ROW(0x1014, 0x00000000),
-	APR_ROW(0x1018, 0x00000000),
-	APR_ROW(0x101c, 0x00000000),
-	APR_ROW(0x1020, 0x00000000),
-	APR_ROW(0x1024, 0x00000000),
-	APR_ROW(0x1028, 0x00000000),
-	APR_ROW(0x102c, 0x00000000),
-	APR_ROW(0x1030, 0x00000000),
-	APR_ROW(0x1034, 0x00000000),
-	APR_ROW(0x1038, 0x00000000),
-	APR_ROW(0x103c, 0x00000000),
-	APR_ROW(0x1040, 0x00000000),
-	APR_ROW(0x1044, 0x00000000),
-	APR_ROW(0x1048, 0x00000000),
-	APR_ROW(0x104c, 0x00000000),
-	APR_ROW(0x1050, 0x00000000),
-	APR_ROW(0x1054, 0x00000000),
-	APR_ROW(0x1058, 0x00000000),
-	APR_ROW(0x105c, 0x00000000),
-	APR_ROW(0x1060, 0x00000000),
-	APR_ROW(0x1064, 0x00000000),
-	APR_ROW(0x1068, 0x00000000),
-	APR_ROW(0x106c, 0x00000000),
-	APR_ROW(0x1070, 0x00000000),
-	APR_ROW(0x1074, 0x00000000),
-	APR_ROW(0x1078, 0x00007f00),
-	APR_ROW(0x107c, 0x00000000),
-	APR_ROW(0x1080, 0x00000000),
-	APR_ROW(0x1084, 0x00000000),
-	APR_ROW(0x1088, 0x00000000),
-	APR_ROW(0x108c, 0x00000000),
-	APR_ROW(0x1090, 0x00000000),
-	APR_ROW(0x1094, 0x00000000),
-	APR_ROW(0x1098, 0x00000000),
-	APR_ROW(0x109c, 0x00000000),
-	APR_ROW(0x10a0, 0x00000000),
-	APR_ROW(0x10a4, 0x00000000),
-	APR_ROW(0x10a8, 0x00000000),
-	APR_ROW(0x10ac, 0x00000000),
-	APR_ROW(0x10b0, 0x00000000),
-	APR_ROW(0x10b4, 0x00000000),
-	APR_ROW(0x10b8, 0x00000000),
-	APR_ROW(0x10bc, 0x00000000),
-	APR_ROW(0x10c0, 0x00000000),
-	APR_ROW(0x10c4, 0x00000000),
-	APR_ROW(0x10c8, 0x00000000),
-	APR_ROW(0x10cc, 0x00000000),
-	APR_ROW(0x10d0, 0x00000000),
-	APR_ROW(0x10d4, 0x00000000),
-	APR_ROW(0x10d8, 0x00000000),
-	APR_ROW(0x10dc, 0x00000000),
-	APR_ROW(0x10e0, 0x00000000),
-	APR_ROW(0x10e4, 0x00000000),
-	APR_ROW(0x10e8, 0x00000000),
-	APR_ROW(0x10ec, 0x00000000),
-	APR_ROW(0x10fc, 0x00000000),
-	APR_ROW(0x1100, 0x00000000),
-	APR_ROW(0x1104, 0x00000000),
-	APR_ROW(0x1108, 0x00000000),
-	APR_ROW(0x110c, 0x00000000),
-	APR_ROW(0x1110, 0x00000000),
-	APR_ROW(0x1114, 0x00000000),
-	APR_ROW(0x1118, 0x00000000),
-	APR_ROW(0x111c, 0x00000000),
-	APR_ROW(0x1120, 0x00000000),
-	APR_ROW(0x1124, 0x00000000),
-	APR_ROW(0x1128, 0x00000000),
-	APR_ROW(0x112c, 0x00000000),
-	APR_ROW(0x1130, 0x00000000),
+	APR_AUX_TUNABLES(0xa000003b)
 };
 
 /* SCODEC control: eleven configuration words and one at 0x1000. */
@@ -1818,6 +1665,7 @@ struct apr_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *profile;
 	struct v4l2_pix_format_mplane src_fmt;
+	struct v4l2_pix_format_mplane client_fmt;	/* decoder: OUTPUT as set */
 	struct v4l2_pix_format_mplane dst_fmt;
 	const struct apr_fmt *raw;
 	bool decode;
@@ -2451,7 +2299,7 @@ static irqreturn_t apr_irq(int irq, void *data)
 		cancel_delayed_work(&apr->watchdog);
 	spin_unlock(&apr->hw_lock);
 	if (hung)
-		mod_delayed_work(system_wq, &apr->watchdog, 0);
+		mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	apr_retire(apr, done, n);
 	if (held)
 		v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
@@ -2960,6 +2808,26 @@ static const struct apr_fmt *apr_find_raw(u32 fourcc)
 	return NULL;
 }
 
+static void apr_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
+		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
+		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+}
+
+static void apr_fill_bayer_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
 /*
  * One contiguous plane: Y rows, then interleaved CbCr rows. The engine
  * reads whole 16-row macroblocks, so space for the rows that round the
@@ -2997,14 +2865,7 @@ static void apr_fill_raw(struct v4l2_pix_format_mplane *pix, const struct apr_fm
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = (stride + cstride) * ALIGN(height, 16);
-	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
-		pix->colorspace = V4L2_COLORSPACE_REC709;
-	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
-		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
-	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
-		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
-	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
-		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	apr_fill_colorimetry(pix);
 }
 
 static void apr_fill_coded(struct v4l2_pix_format_mplane *dst,
@@ -3041,10 +2902,7 @@ static void apr_fill_raw_bayer(struct v4l2_pix_format_mplane *pix)
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = apr_raw_bayer_plane_size(stride, height) * 4;
-	pix->colorspace = V4L2_COLORSPACE_RAW;
-	pix->xfer_func = V4L2_XFER_FUNC_NONE;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	apr_fill_bayer_colorimetry(pix);
 }
 
 static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
@@ -3071,7 +2929,112 @@ static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].sizeimage = clamp_t(u32, size, SZ_4K, SZ_256M);
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_bayer_colorimetry(pix);
+	else
+		apr_fill_colorimetry(pix);
 }
+
+static void apr_copy_colorimetry(struct v4l2_pix_format_mplane *dst,
+				 const struct v4l2_pix_format_mplane *src)
+{
+	dst->colorspace = src->colorspace;
+	dst->xfer_func = src->xfer_func;
+	dst->ycbcr_enc = src->ycbcr_enc;
+	dst->quantization = src->quantization;
+}
+
+/* The decoder does not convert colours: CAPTURE has those of the stream. */
+static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
+			     const struct v4l2_pix_format_mplane *src,
+			     const struct apr_fmt *fmt)
+{
+	apr_copy_colorimetry(dst, src);
+	apr_fill_raw(dst, fmt);
+}
+
+/*
+ * Take over what a frame header says of the colours, in the codes of ITU-T
+ * H.273. Code 2 (unspecified), and codes V4L2 has no name for, leave what the
+ * client set, not what the stream before said.
+ */
+static void apr_stream_colorimetry(struct v4l2_pix_format_mplane *pix,
+				   const struct v4l2_pix_format_mplane *client,
+				   const struct apr_prores_info *info)
+{
+	u32 colorspace = V4L2_COLORSPACE_DEFAULT;
+
+	apr_copy_colorimetry(pix, client);
+	switch (info->primaries) {
+	case 1:
+		colorspace = V4L2_COLORSPACE_REC709;
+		break;
+	case 5:
+		colorspace = V4L2_COLORSPACE_470_SYSTEM_BG;
+		break;
+	case 6:
+		colorspace = V4L2_COLORSPACE_SMPTE170M;
+		break;
+	case 9:
+		colorspace = V4L2_COLORSPACE_BT2020;
+		break;
+	case 11:
+	case 12:
+		colorspace = V4L2_COLORSPACE_DCI_P3;
+		break;
+	}
+	if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+		/* The usual ones for it, unless the header says more. */
+		pix->colorspace = colorspace;
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	}
+
+	switch (info->transfer) {
+	case 1:
+		pix->xfer_func = V4L2_XFER_FUNC_709;
+		break;
+	case 16:
+		pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+		break;
+	}
+
+	switch (info->matrix) {
+	case 1:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+		break;
+	case 6:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		break;
+	case 9:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+		break;
+	}
+	apr_fill_colorimetry(pix);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/*
+ * What a decoder makes of an OUTPUT format, of the frame headers of @count
+ * streams, and then of a CAPTURE format.
+ */
+void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   const struct apr_prores_info *info, unsigned int count,
+			   struct v4l2_pix_format_mplane *raw)
+{
+	struct v4l2_pix_format_mplane client;
+
+	apr_fill_decode_coded(coded);
+	client = *coded;
+	while (count--)
+		apr_stream_colorimetry(coded, &client, info++);
+	if (coded->pixelformat == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_raw_bayer(raw);
+	else
+		apr_fill_decoded(raw, coded, &apr_raw_fmts[1]);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_decode_fmts_kunit);
+#endif
 
 static void apr_reset_fmts(struct apr_ctx *ctx)
 {
@@ -3083,6 +3046,7 @@ static void apr_reset_fmts(struct apr_ctx *ctx)
 		ctx->src_fmt.plane_fmt[0].sizeimage =
 			apr_coded_size(1920, 1080, false);
 		apr_fill_decode_coded(&ctx->src_fmt);
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->dst_fmt = ctx->src_fmt;
 		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 	} else {
@@ -3214,6 +3178,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	const struct apr_fmt *fmt;
 
 	if (ctx->decode) {
+		struct v4l2_pix_format_mplane src;
 		unsigned long flags;
 		bool valid, is444, is_raw;
 
@@ -3221,9 +3186,10 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		valid = ctx->source_valid;
 		is444 = ctx->decode_444;
 		is_raw = ctx->raw_decode;
-		f->fmt.pix_mp.width = ctx->src_fmt.width;
-		f->fmt.pix_mp.height = ctx->src_fmt.height;
+		src = ctx->src_fmt;
 		spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+		f->fmt.pix_mp.width = src.width;
+		f->fmt.pix_mp.height = src.height;
 		if (is_raw) {
 			apr_fill_raw_bayer(&f->fmt.pix_mp);
 			return 0;
@@ -3231,7 +3197,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		fmt = apr_find_raw(f->fmt.pix_mp.pixelformat);
 		if (!fmt || (valid && fmt->is444 != is444))
 			fmt = &apr_raw_fmts[is444 ? 3 : 1];
-		apr_fill_raw(&f->fmt.pix_mp, fmt);
+		apr_fill_decoded(&f->fmt.pix_mp, &src, fmt);
 		return 0;
 	}
 	apr_fill_coded(&f->fmt.pix_mp, &ctx->src_fmt, ctx->raw->is444);
@@ -3249,6 +3215,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	apr_try_fmt_out(file, priv, f);
 	ctx->src_fmt = f->fmt.pix_mp;
 	if (ctx->decode) {
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->raw_decode = ctx->src_fmt.pixelformat ==
 				  V4L2_PIX_FMT_PRORES_RAW;
 		ctx->source_valid = false;
@@ -3258,7 +3225,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		if (ctx->raw_decode)
 			apr_fill_raw_bayer(&ctx->dst_fmt);
 		else
-			apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+			apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
 		return 0;
 	}
 	ctx->raw = apr_find_raw(ctx->src_fmt.pixelformat);
@@ -3534,10 +3501,12 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
 	ctx->dst_fmt.width = info->width;
 	ctx->dst_fmt.height = info->height;
-	if (ctx->raw_decode)
+	if (ctx->raw_decode) {
 		apr_fill_raw_bayer(&ctx->dst_fmt);
-	else
-		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+	} else {
+		apr_stream_colorimetry(&ctx->src_fmt, &ctx->client_fmt, info);
+		apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
+	}
 }
 
 /*
@@ -3724,11 +3693,42 @@ static int apr_init_ctrls(struct apr_ctx *ctx)
 	return 0;
 }
 
+static int apr_alloc_dma(struct apr_dev *apr)
+{
+	dma_addr_t ring_dma, stats_dma;
+	void *ring, *stats;
+
+	lockdep_assert_held(&apr->vdev_lock);
+	if (apr->ring)
+		return 0;
+
+	ring = dma_alloc_coherent(apr->dev, apr->variant->ring_bytes, &ring_dma,
+				  GFP_KERNEL);
+	if (!ring)
+		return -ENOMEM;
+
+	stats = dma_alloc_coherent(apr->dev, apr->stats_size, &stats_dma, GFP_KERNEL);
+	if (!stats) {
+		dma_free_coherent(apr->dev, apr->variant->ring_bytes, ring, ring_dma);
+		return -ENOMEM;
+	}
+
+	apr->ring = ring;
+	apr->ring_dma = ring_dma;
+	apr->stats = stats;
+	apr->stats_dma = stats_dma;
+	return 0;
+}
+
 static int apr_open(struct file *file)
 {
 	struct apr_dev *apr = video_drvdata(file);
 	struct apr_ctx *ctx;
 	int ret;
+
+	guard(mutex)(&apr->vdev_lock);
+	if (!video_is_registered(video_devdata(file)))
+		return -ENODEV;
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
@@ -3746,11 +3746,19 @@ static int apr_open(struct file *file)
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		goto err_ctrls;
 	}
+	ret = apr_alloc_dma(apr);
+	if (ret)
+		goto err_m2m;
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
 
+err_m2m:
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
@@ -3765,9 +3773,9 @@ static int apr_release(struct file *file)
 	mutex_lock(&apr->vdev_lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&apr->vdev_lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -3926,11 +3934,11 @@ VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
 {
 	video_unregister_device(&apr->dec_vdev);
 	video_unregister_device(&apr->enc_vdev);
-	/* Ioctls check registration under the lock, so this fences them. */
+	/* Open and ioctls check registration under the lock, so this fences them. */
 	mutex_lock(&apr->vdev_lock);
 	mutex_unlock(&apr->vdev_lock);
 	v4l2_m2m_suspend(apr->m2m_dev);
-	mod_delayed_work(system_wq, &apr->watchdog, 0);
+	mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding));
 	/* A hung ring with no job left still gets its reset. */
 	flush_delayed_work(&apr->watchdog);
@@ -4096,15 +4104,7 @@ static int apr_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apr_dma_cleanup, apr);
 	if (ret)
 		return ret;
-	apr->ring = dma_alloc_coherent(dev, apr->variant->ring_bytes,
-				       &apr->ring_dma, GFP_KERNEL);
-	if (!apr->ring)
-		return -ENOMEM;
 	apr->stats_size = APR_STATS_BYTES;
-	apr->stats = dma_alloc_coherent(dev, apr->stats_size, &apr->stats_dma,
-					GFP_KERNEL);
-	if (!apr->stats)
-		return -ENOMEM;
 
 	for (i = 0; i < apr->variant->num_irqs; i++) {
 		apr->irq[i] = platform_get_irq_optional(pdev, i);
@@ -4189,6 +4189,8 @@ static int apr_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		apr_unbind(apr);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 
@@ -4276,7 +4278,7 @@ void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
 	apr->job_first = 0;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
 	if (arm_watchdog)
-		mod_delayed_work(system_wq, &apr->watchdog,
+		mod_delayed_work(system_percpu_wq, &apr->watchdog,
 				 msecs_to_jiffies(60000));
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_watchdog_state);
@@ -4371,7 +4373,13 @@ EXPORT_SYMBOL_IF_KUNIT(apr_kunit_queue_job);
 
 void apr_kunit_run_watchdog(struct apr_dev *apr)
 {
+	/*
+	 * With a job left, the watchdog arms itself again. That run would be on
+	 * a workqueue, where the test's static stubs do not apply.
+	 */
+	disable_delayed_work_sync(&apr->watchdog);
 	apr_watchdog(&apr->watchdog.work);
+	enable_delayed_work(&apr->watchdog);
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_run_watchdog);
 
@@ -4460,6 +4468,55 @@ unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
+
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+{
+	struct apr_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
+	};
+	int ret;
+
+	spin_lock_init(&apr->enc_vdev.fh_lock);
+	INIT_LIST_HEAD(&apr->enc_vdev.fh_list);
+	v4l2_prio_init(&apr->v4l2_dev.prio);
+	apr->enc_vdev.prio = &apr->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->apr = apr;
+	ctx->file = &file;
+	apr_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &apr->enc_vdev);
+
+	ret = apr_init_ctrls(ctx);
+	if (ret) {
+		v4l2_fh_exit(&ctx->fh);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(apr->m2m_dev, ctx, apr_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = apr_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		apr_release(&file);
+		return ret;
+	}
+
+	return apr_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id apr_of_match[] = {

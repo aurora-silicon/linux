@@ -7,10 +7,12 @@
 #include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pm_qos.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_mm.h>
 
 #include <drm/ane_accel.h>
@@ -94,10 +96,11 @@ struct ane_device {
 	struct list_head bo_list;
 
 	/*
-	 * BOs whose pages are in the DART now. Between jobs this is the last
-	 * job's set; ane_submit() unmaps every other BO before the engine
-	 * starts, so a job reaches only the buffers it names. job_seq tags
-	 * the BOs of the job being set up. Both under engine_lock.
+	 * BOs whose pages are in the DART now. Before the engine starts,
+	 * ane_submit() unmaps every BO that another client created and the
+	 * job does not name, so a job reaches only its own client's buffers
+	 * and the ones it names. job_seq tags the BOs of the job being set
+	 * up. Both under engine_lock.
 	 */
 	struct list_head mapped_list;
 	u64 job_seq;
@@ -198,12 +201,14 @@ struct ane_device {
 	 * until it gets a clock level instead.
 	 */
 	struct ane_boost {
-		struct mutex lock;	/* protects the fields below */
+		struct mutex lock;	/* protects slots and boost state */
 		struct delayed_work off;
-		struct freq_qos_request *legs;
-		int nlegs;
-		int held;
+		struct notifier_block nb;
+		struct ane_boost_slot *slots;
+		int nslots;
 		unsigned long last_end;
+		atomic_t stopping;
+		bool nb_registered;
 		bool busy;
 		bool on;
 	} boost;
@@ -217,6 +222,35 @@ struct ane_device {
 	struct ane_stats_counters stats_ctrs;
 	struct ane_stats_ring stats_ring;
 	struct ane_stats_ring_entry *stats_slots;
+};
+
+/*
+ * A BO owns its IOVA range (mm, iova) from BO_INIT to its free, but its
+ * pages are in the DART only while @mapped: from the first SUBMIT that
+ * names it until another client's SUBMIT that does not (see
+ * ane_dart_confine()).
+ */
+struct ane_bo {
+	struct drm_gem_object base;
+	struct list_head node;
+	struct list_head mapped_node;
+	struct drm_mm_node *mm;
+	u32 npages;
+	struct page **pages;
+	dma_addr_t iova;
+	u64 job_seq;
+	/* drm_file.client_id of the creator; ids are never reused. */
+	u64 client_id;
+	int prot;
+	bool mapped;
+};
+
+struct cpufreq_policy;
+
+struct ane_boost_slot {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request req;
+	u32 max_freq;
 };
 
 struct ane_request {
@@ -257,13 +291,20 @@ static inline bool ane_tm_failure_recoverable(bool tm_retention,
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct file_operations;
+
+extern const struct drm_gem_object_funcs ane_gem_object_funcs;
+extern const struct file_operations ane_drm_fops;
+
 u64 ane_bo_iova_size(u32 npages, unsigned int shift);
 int ane_bo_check_size(u64 size, u64 iova_span);
+bool ane_bo_stays_mapped(const struct ane_bo *bo, u64 job_seq, u64 client_id);
 struct page *ane_dart_alloc_scratch_page(void);
 int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
 			  struct drm_mm_node **host);
 int ane_submit_check_sizes(const struct drm_ane_submit *args, size_t cmd_size,
 			   size_t btsp_size);
+void ane_release_preserved_pages(struct page **pages, u32 npages);
 #endif
 
 /*
@@ -283,6 +324,7 @@ int ane_boost_init(struct ane_device *ane);
 void ane_boost_exit(struct ane_device *ane);
 void ane_boost_begin(struct ane_device *ane);
 void ane_boost_end(struct ane_device *ane);
+void ane_boost_suspend(struct ane_device *ane);
 
 int ane_dart_init(struct ane_device *ane);
 void ane_dart_mask(struct ane_device *ane);

@@ -93,7 +93,7 @@ int main(void){
 '''
 run('native first-session order',pre+fn(dcp,'dcp_ext26_start_resident')+fn(dcp,'dcp_ext26_start_services')+checks)
 # The complete observed callback shape set, tested against the real validators.
-s=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()
+s=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()+(R/'drivers/gpu/drm/apple/iomfb_ext26.inc').read_text()
 a=s.index('struct dcp_callback_size {');b=s.index('\nstruct dcp_h17p_hotplug_request',a)
 cb=s[a:b]
 corpus={0:(0,4),1:(0,4),2:(0,0),3:(4,60),6:(84,80),100:(0,0),101:(0,4),102:(68,0),104:(68,0),107:(64,0),108:(0,4),109:(0,4),110:(0,4),111:(0,4),112:(0,4),113:(0,4),114:(4164,4100),115:(16,8),116:(16,4),121:(0,4),123:(0,4),125:(100,36),127:(4,4),128:(4104,4),129:(64,4),134:(0,4),201:(12,16),206:(0,4),207:(0,4),209:(0,8),300:(16,0),401:(80,12),408:(8,8),413:(4168,4),414:(80,4),415:(76,4),451:(20,28),454:(4,4),552:(4164,4),561:(4164,4),563:(76,4),565:(72,4),567:(128,4),572:(4,4),575:(88,76),576:(4,0),582:(8,4),585:(228,224),588:(0,0),590:(1840,0),593:(4,0),599:(0,0)}
@@ -177,7 +177,7 @@ int main(void){struct apple_dcp d={0};struct apple_epic_service_ops ops={.init=i
  puts("native deferred OPEN survives absent revalidate/init hooks, opens after A401 once, rejects failed transport");}
 ''')
 # Native property transfer's sentinel count and replacing a prior transfer.
-s=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()
+s=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()+(R/'drivers/gpu/drm/apple/iomfb_ext26.inc').read_text()
 # fn() also accepts the u8 return type for this small callback.
 m=re.search(r'^static u8 ext26_prop_start\([^;]*?\)\n\{',s,re.M|re.S);a=m.start();i=m.end();depth=1
 while depth:depth+=(s[i]=='{')-(s[i]=='}');i+=1
@@ -204,7 +204,7 @@ int main(void){struct apple_dcp d={0};assert(!ext26_prop_start(&d,0));assert(!ex
 # native branch, plus the native wire admission, rather than a model allocator.
 s=(R/'drivers/gpu/drm/apple/iomfb_template.c').read_text();pos=s.index('dcpep_cb_allocate_buffer(struct');a=s.rfind('static struct ',0,pos);i=s.index('\n}',pos)+2
 alloc=s[a:i]
-h=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()
+h=(R/'drivers/gpu/drm/apple/iomfb_h17p.c').read_text()+(R/'drivers/gpu/drm/apple/iomfb_ext26.inc').read_text()
 pre4=pre[:pre.index('struct device {')]+r'''
 #define SZ_16K 16384UL
 #define DCP_MAX_MAPPINGS 128

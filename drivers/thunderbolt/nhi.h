@@ -320,6 +320,15 @@ struct tb_nhi_ops {
  * the request.
  */
 #define TB_HOST_DP_BW_HELD_ACK		BIT(7)
+/*
+ * With TB_HOST_DP_SHARED_RATE: the host's DP IN streams may share HBR3 as
+ * well. When every DP OUT adapter taking part supports HBR3 and one of them
+ * is capped at <= 2 lanes, more than one DP tunnel offers HBR3, the <= 2-lane
+ * DP OUT adapter is paired first, and an HBR3 tunnel up on more than 2 lanes
+ * is set up again so that both run HBR3 x2. Without it, more than one DP
+ * tunnel always offers HBR2 at most.
+ */
+#define TB_HOST_DP_SHARED_HBR3		BIT(8)
 
 /*
  * Minimal number of vectors when we use MSI-X. Two for control channel

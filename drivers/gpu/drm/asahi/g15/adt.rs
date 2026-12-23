@@ -415,7 +415,7 @@ fn from_device_tree(dev: &device::Device) -> Result<GpuAdt> {
             .reserved_mem_region_to_resource_byname(name)
             .inspect_err(|_| dev_err!(dev, "GPU node has no {} memory region\n", REGION_NAMES[i]))?;
         let start = r.start() as u64;
-        let size = r.size() as u64;
+        let size = r.size().into_raw();
         region[i] = start..start.checked_add(size).ok_or(EINVAL)?;
     }
     // Firmware ABI: TEXT at the base of the upper half, DATA right after it.

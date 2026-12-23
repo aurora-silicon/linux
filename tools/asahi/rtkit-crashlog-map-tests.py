@@ -204,6 +204,20 @@ static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg, voi
 {
 	(void)rtk; (void)ep; (void)msg; (void)c; (void)a; acks++; return 0;
 }
+
+/* This fixture always accepts the echo. A successful mapping must stay live. */
+static int apple_rtkit_ack_placed_buffer(struct apple_rtkit *rtk, u8 ep,
+					 struct apple_rtkit_shmem *bfr, u64 msg)
+{
+	assert(ep == APPLE_RTKIT_EP_CRASHLOG);
+	assert(bfr == &rtk->crashlog_buffer);
+	return apple_rtkit_send_message(rtk, ep, msg, NULL, false);
+}
+
+static void apple_rtkit_free_buffer(struct apple_rtkit *rtk, struct apple_rtkit_shmem *bfr)
+{
+	assert(0);
+}
 '''
 
 MAIN = r'''

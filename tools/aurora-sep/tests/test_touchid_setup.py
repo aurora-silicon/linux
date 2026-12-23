@@ -136,7 +136,7 @@ IDENTITY = (CHIP, ECID, SERIAL)
 # FSCl comb records as carved: a full one, and the looser layout the extractor
 # accepts (a secb holding only its name, manifest markers after the IM4P).
 FSCL_RECORDS = [
-    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}})), TRUST),
+    comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'), im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
     der(0x30, text(b'comb')
         + der(0x30, text(b'fdrd') + der(0x04, der(0x30, text(b'IMG4') + im4p(b'CALB' + bytes(40), b'FSCl')
                                                 + text(b'IM4M') + text(b'FSCl'))))
@@ -186,7 +186,7 @@ def fs_key(oid, kind, rest=b''):
 
 
 def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=None,
-         hashed=True, extra_volume=True, newer=None):
+         hashed=True, extra_volume=True, newer=None, fragment=False):
     """A container whose Hardware volume holds `files` in its factory cache.
     `newer` maps to a second, newer checkpoint superblock pointing at another
     container built from those files."""
@@ -206,11 +206,18 @@ def apfs(files, *, role=helper.APFS_ROLE_HARDWARE, flags=1, bsd_flags=0, path=No
         entries.append((fs_key(oid, 3), inode(oid, len(data), bsd_flags)))
         if data:
             count = (len(data) + BS - 1) // BS
-            for index in range(count):
-                blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
-            entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
-                            struct.pack('<QQQ', count * BS, next_block, 0)))
-            next_block += count
+            if fragment and count > 1:
+                for index in range(count):
+                    blocks[next_block] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                    entries.append((fs_key(oid, 8, struct.pack('<Q', index * BS)),
+                                    struct.pack('<QQQ', BS, next_block, 0)))
+                    next_block += 2  # leave a zeroed gap block between extents
+            else:
+                for index in range(count):
+                    blocks[next_block + index] = data[index * BS:(index + 1) * BS].ljust(BS, b'\0')
+                entries.append((fs_key(oid, 8, struct.pack('<Q', 0)),
+                                struct.pack('<QQQ', count * BS, next_block, 0)))
+                next_block += count
     entries.sort(key=lambda e: e[0])
     blocks[10] = node(entries, False, oid=1027)
     blocks[9] = node([(struct.pack('<QQ', 1027, 1), struct.pack('<IIQ', 0, BS, 10))], True, oid=9)
@@ -567,6 +574,7 @@ class SetupTests(unittest.TestCase):
         self.firmware = self.root / 'firmware'
         self.target = self.firmware / 'apple' / 'mesacal-j713.bin'
         self.root_key = self.firmware / 'apple' / 'msrk-j700.bin'
+        self.device = self.root / 'device'
         self.carved = self.root / 'carved.bin'
         self.extractor = self.root / 'extract'
         self.extractor.write_text('#!/bin/sh\n[ -f "$CARVED" ] || { echo "error: nothing" >&2; exit 1; }\n'
@@ -580,9 +588,10 @@ class SetupTests(unittest.TestCase):
     def setup(self, **options):
         options.setdefault('sep_bio', self.root / 'no-sep-bio')
         options.setdefault('devices', self.root / 'no-devices')
-        with contextlib.redirect_stderr(io.StringIO()) as out:
-            result = helper.setup(reader(self.image), self.root / 'device', self.extractor,
-                                  self.tree, self.firmware, self.state, self.run, **options)
+        self.device.write_bytes(self.image)
+        with self.device.open('rb') as source, contextlib.redirect_stderr(io.StringIO()) as out:
+            result = helper.setup(source.fileno(), self.extractor, self.tree,
+                                  self.firmware, self.state, self.run, **options)
         self.output = out.getvalue()
         return result
 
@@ -699,6 +708,91 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(self.actions(result), {'calibration': 'install'})
                 self.assertEqual(self.target.read_bytes(), fscl)
                 self.assertEqual(result['files'][0]['source'], 'carved from the iBoot System Container')
+
+    def test_fragmented_fscl_in_factory_cache_is_read_via_apfs(self):
+        # Valid multi-block synthetic FSCl comb record (CALB header + IM4M/FSCl
+        # manifest markers): linear carving finds it when contiguous, misses it
+        # when split across non-contiguous APFS extents, and aurora-touchid-setup
+        # installs it directly from the APFS factory cache without calling carve().
+        fscl = comb(img4(im4p(b'CALB' + bytes(2 * BS), b'FSCl'),
+                         im4m({b'MANP': {}, b'FSCl': {}})), TRUST)
+        self.assertGreater(len(fscl), 2 * BS)
+        files = {f'FSCl-{SENSOR}': fscl, 'HmCA-0': b'unrelated'}
+        contiguous = apfs(files, fragment=False)
+        fragmented = apfs(files, fragment=True)
+
+        extractor = load('extract-mesa-calibration.py', 'extract_mesa_calibration_test')
+        self.assertEqual(
+            [contiguous[start:end] for start, end in extractor.find_calibrations(contiguous)],
+            [fscl],
+        )
+        self.assertEqual(extractor.find_calibrations(fragmented), [])
+
+        self.image = fragmented
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            result = self.setup()
+        self.assertEqual(result['status'], 'changed')
+        self.assertEqual(self.actions(result), {'calibration': 'install'})
+        self.assertEqual(result['files'][0]['source'], 'read from the factory records')
+        self.assertEqual(self.target.read_bytes(), fscl)
+        # Re-running keeps the installed FSCl record cleanly without calling carve().
+        with patch.object(helper, 'carve', side_effect=AssertionError('carve should not be called')):
+            again = self.setup()
+        self.assertEqual(again['status'], 'ok')
+        self.assertEqual(self.actions(again), {'calibration': 'keep'})
+
+    def test_multiple_fscl_records_in_factory_cache_are_refused(self):
+        fscl = FSCL_RECORDS[0]
+        self.image = apfs({'FSCl-A': fscl, 'FSCl-B': fscl})
+        self.carved.write_bytes(fscl)
+        result = self.setup()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(self.actions(result), {'calibration': 'fail'})
+        self.assertIn('expected exactly one FSCl record, found 2', result['files'][0]['reason'])
+        self.assertFalse(self.target.exists())
+
+    def test_malformed_fscl_in_factory_cache_is_refused(self):
+        cases = {
+            'bare image': (img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                im4m({b'MANP': {}, b'FSCl': {}})),
+                           'not a combined record'),
+            'missing CALB header': (comb(img4(im4p(b'NOPE' + bytes(40), b'FSCl'),
+                                              im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                    'FSCl payload lacks its CALB header'),
+            'CALB past first 64 bytes': (comb(img4(im4p(bytes(64) + b'CALB', b'FSCl'),
+                                                   im4m({b'MANP': {}, b'FSCl': {}})), TRUST),
+                                         'FSCl payload lacks its CALB header'),
+            'missing FSCl manifest marker': (comb(img4(im4p(b'CALB' + bytes(40), b'FSCl'),
+                                                       im4m({b'MANP': {}})), TRUST),
+                                             'IMG4 lacks an FSCl manifest'),
+            'missing IM4M marker': (der(0x30, text(b'comb')
+                                        + der(0x30, text(b'fdrd')
+                                              + der(0x04, der(0x30, text(b'IMG4')
+                                                              + im4p(b'CALB' + bytes(40), b'FSCl')
+                                                              + text(b'FSCl'))))
+                                        + der(0x30, text(b'secb'))),
+                                    'IMG4 lacks an FSCl manifest'),
+        }
+        for name, (bad, expected_reason) in cases.items():
+            with self.subTest(name):
+                self.target.unlink(missing_ok=True)
+                self.image = apfs({f'FSCl-{SENSOR}': bad})
+                self.carved.write_bytes(FSCL_RECORDS[0])
+                result = self.setup()
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(self.actions(result), {'calibration': 'fail'})
+                self.assertIn(expected_reason, result['files'][0]['reason'])
+                self.assertFalse(self.target.exists())
+
+    def test_fscl_extractor_reads_the_verified_container_after_path_replacement(self):
+        self.image, decoy = FSCL_RECORDS
+        self.carved.write_bytes(decoy)
+        self.extractor.write_text('#!/bin/sh\n'
+                                  'mv "$CARVED" "$DEVICE" && cp "$1" "$3" && chmod 600 "$3"\n')
+        with patch.dict(os.environ, DEVICE=str(self.device)):
+            self.assertEqual(self.setup()['status'], 'changed')
+        self.assertEqual(self.device.read_bytes(), decoy)
+        self.assertEqual(self.target.read_bytes(), self.image)
 
     def test_no_carvable_record_fails_without_writing(self):
         self.image = apfs({'HmCA-0': b'unrelated'})
@@ -1013,6 +1107,14 @@ class InternalIscDiscoveryTests(unittest.TestCase):
             device, rdev = helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
             self.assertEqual(device, ans)
             self.assertEqual(rdev, (259, 1))
+
+    def test_find_internal_isc_requires_device_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(root, 'nvme0n1p1', 'platform/nvme/disk/part', 'platform/nvme',
+                       'nvme-apple', minor='invalid')
+            with self.assertRaisesRegex(ValueError, 'device number'):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
 
     def test_find_internal_isc_refuses_decoy_only_and_rdev_swap(self):
         with tempfile.TemporaryDirectory() as d:

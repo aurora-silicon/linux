@@ -35,6 +35,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 70 % duty */
+			max-duty-cycle-bp = <7000>;
 			default-state = "keep";
 		};
 	};
@@ -112,6 +114,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		apple,sleep-ssps;
 	};
 };
 
@@ -193,6 +196,8 @@
 &aop_audio {
 	apple,chassis-name = "J413";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -300,6 +305,8 @@
 &isp {
 	apple,platform-id = <14>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {

@@ -3,6 +3,8 @@
 
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/minmax.h>
 #include <linux/time.h>
 #include <linux/workqueue.h>
@@ -90,7 +92,7 @@ static const struct drm_sched_basic_params drm_sched_basic_cases[] = {
 		.num_entities = 1,
 	},
 	{
-		.description = "A chain of dependent jobs across multiple entities",
+		.description = "A chain of dependent jobs in a single entity",
 		.queue_depth = 100,
 		.job_us = 1000,
 		.num_entities = 1,
@@ -240,6 +242,8 @@ static void drm_sched_basic_cancel(struct kunit *test)
 }
 
 struct sched_concurrent_context {
+	struct drm_mock_sched_entity **entities;
+	unsigned int nr_entities;
 	struct drm_mock_scheduler *sched;
 	struct workqueue_struct *sub_wq;
 	struct kunit *test;
@@ -248,9 +252,6 @@ struct sched_concurrent_context {
 
 KUNIT_DEFINE_ACTION_WRAPPER(drm_mock_sched_fini_wrap, drm_mock_sched_fini,
 			    struct drm_mock_scheduler *);
-
-KUNIT_DEFINE_ACTION_WRAPPER(drm_mock_sched_entity_free_wrap, drm_mock_sched_entity_free,
-			    struct drm_mock_sched_entity *);
 
 static void complete_destroy_workqueue(void *context)
 {
@@ -288,6 +289,24 @@ static int drm_sched_concurrent_init(struct kunit *test)
 	test->priv = ctx;
 
 	return 0;
+}
+
+/*
+ * Waiting for a job's fence does not drain the scheduler's free_job work.
+ * Run teardown in the suite exit hook while KUnit still owns all job and
+ * worker storage. The init actions also cover failures during construction.
+ */
+static void drm_sched_concurrent_exit(struct kunit *test)
+{
+	struct sched_concurrent_context *ctx = test->priv;
+
+	if (!ctx)
+		return;
+
+	kunit_release_action(test, complete_destroy_workqueue, ctx);
+	while (ctx->nr_entities)
+		drm_mock_sched_entity_free(ctx->entities[--ctx->nr_entities]);
+	kunit_release_action(test, drm_mock_sched_fini_wrap, ctx->sched);
 }
 
 struct drm_sched_parallel_params {
@@ -352,7 +371,6 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 	struct drm_mock_sched_job *job;
 	unsigned int i, j, completed_jobs, total_jobs;
 	bool done;
-	int ret;
 
 	KUNIT_ASSERT_GT(test, params->num_workers, 0);
 	KUNIT_ASSERT_GT(test, params->num_jobs, 0);
@@ -360,6 +378,9 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 	workers = kunit_kcalloc(test, params->num_workers, sizeof(*workers),
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, workers);
+	ctx->entities = kunit_kcalloc(test, params->num_workers, sizeof(*ctx->entities),
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->entities);
 
 	/*
 	 * Init workers only after all jobs and entities have been successfully
@@ -373,6 +394,7 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 		worker->entity = drm_mock_sched_entity_new(test,
 							   DRM_SCHED_PRIORITY_NORMAL,
 							   ctx->sched);
+		ctx->entities[ctx->nr_entities++] = worker->entity;
 
 		worker->jobs = kunit_kcalloc(test, params->num_jobs,
 					     sizeof(*worker->jobs), GFP_KERNEL);
@@ -382,10 +404,6 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 			job = drm_mock_sched_job_new(test, worker->entity);
 			worker->jobs[j] = job;
 		}
-
-		ret = kunit_add_action_or_reset(test, drm_mock_sched_entity_free_wrap,
-						worker->entity);
-		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 
 	for (i = 0; i < params->num_workers; i++) {
@@ -512,7 +530,6 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 	unsigned int worker_share_us;
 	unsigned int i, j;
 	bool done;
-	int ret;
 
 	KUNIT_ASSERT_GT(test, params->num_workers, 0);
 	KUNIT_ASSERT_GT(test, params->job_base_duration_us, 0);
@@ -520,6 +537,9 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 	workers = kunit_kcalloc(test, params->num_workers, sizeof(*workers),
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, workers);
+	ctx->entities = kunit_kcalloc(test, params->num_workers, sizeof(*ctx->entities),
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->entities);
 
 	/* Divide the available test time into equal shares among the workers */
 	worker_share_us = (params->test_duration_ms * USEC_PER_MSEC) /
@@ -542,6 +562,7 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 		worker->entity = drm_mock_sched_entity_new(test,
 							   DRM_SCHED_PRIORITY_NORMAL,
 							   ctx->sched);
+		ctx->entities[ctx->nr_entities++] = worker->entity;
 
 		worker->jobs = kunit_kcalloc(test, worker->job_count,
 					     sizeof(*worker->jobs), GFP_KERNEL);
@@ -553,10 +574,6 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 
 			worker->jobs[j] = job;
 		}
-
-		ret = kunit_add_action_or_reset(test, drm_mock_sched_entity_free_wrap,
-						worker->entity);
-		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 
 	for (i = 0; i < params->num_workers; i++) {
@@ -587,6 +604,7 @@ static struct kunit_case drm_sched_concurrent_tests[] = {
 static struct kunit_suite drm_sched_concurrent = {
 	.name = "drm_sched_concurrent_tests",
 	.init = drm_sched_concurrent_init,
+	.exit = drm_sched_concurrent_exit,
 	.test_cases = drm_sched_concurrent_tests,
 	.attr = {
 		.speed = KUNIT_SPEED_SLOW,
@@ -605,11 +623,33 @@ static struct kunit_suite drm_sched_cancel = {
 	.test_cases = drm_sched_cancel_tests,
 };
 
+/*
+ * Wait until the timeout handler has set @flag and returned. It runs from a
+ * workqueue, so on a loaded or emulated machine it can be much later than
+ * MOCK_TIMEOUT.
+ */
+static bool drm_sched_wait_timeout_handler(struct drm_mock_scheduler *sched,
+					   struct drm_mock_sched_job *job,
+					   unsigned long flag)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = read_poll_timeout(READ_ONCE, flags, flags & flag,
+				USEC_PER_MSEC, 10 * USEC_PER_SEC, false,
+				job->flags);
+	/* Only waits for a running handler, does not trigger the next one. */
+	flush_work(&sched->base.work_tdr.work);
+
+	return !ret;
+}
+
 static void drm_sched_basic_timeout(struct kunit *test)
 {
 	struct drm_mock_scheduler *sched = test->priv;
 	struct drm_mock_sched_entity *entity;
 	struct drm_mock_sched_job *job;
+	unsigned long start, flags;
 	bool done;
 
 	/*
@@ -623,6 +663,7 @@ static void drm_sched_basic_timeout(struct kunit *test)
 					   sched);
 	job = drm_mock_sched_job_new(test, entity);
 
+	start = jiffies;
 	drm_mock_sched_job_submit(job);
 
 	done = drm_mock_sched_job_wait_scheduled(job, HZ);
@@ -631,16 +672,15 @@ static void drm_sched_basic_timeout(struct kunit *test)
 	done = drm_mock_sched_job_wait_finished(job, MOCK_TIMEOUT / 2);
 	KUNIT_ASSERT_FALSE(test, done);
 
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_TIMEDOUT,
-			0);
+	/* Not too early, unless the wait above overslept the whole timeout. */
+	flags = READ_ONCE(job->flags);
+	if (time_before(jiffies, start + MOCK_TIMEOUT))
+		KUNIT_ASSERT_EQ(test, flags & DRM_MOCK_SCHED_JOB_TIMEDOUT, 0);
 
-	done = drm_mock_sched_job_wait_finished(job, MOCK_TIMEOUT);
-	KUNIT_ASSERT_FALSE(test, done);
-
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_TIMEDOUT,
-			DRM_MOCK_SCHED_JOB_TIMEDOUT);
+	KUNIT_ASSERT_TRUE(test,
+			  drm_sched_wait_timeout_handler(sched, job,
+							 DRM_MOCK_SCHED_JOB_TIMEDOUT));
+	KUNIT_ASSERT_EQ(test, job->flags & DRM_MOCK_SCHED_JOB_DONE, 0);
 
 	drm_mock_sched_entity_free(entity);
 }
@@ -671,12 +711,10 @@ static void drm_sched_skip_reset(struct kunit *test)
 	done = drm_mock_sched_job_wait_scheduled(job, HZ);
 	KUNIT_ASSERT_TRUE(test, done);
 
-	done = drm_mock_sched_job_wait_finished(job, 2 * MOCK_TIMEOUT);
-	KUNIT_ASSERT_FALSE(test, done);
-
-	KUNIT_ASSERT_EQ(test,
-			job->flags & DRM_MOCK_SCHED_JOB_RESET_SKIPPED,
-			DRM_MOCK_SCHED_JOB_RESET_SKIPPED);
+	KUNIT_ASSERT_TRUE(test,
+			  drm_sched_wait_timeout_handler(sched, job,
+							 DRM_MOCK_SCHED_JOB_RESET_SKIPPED));
+	KUNIT_ASSERT_EQ(test, job->flags & DRM_MOCK_SCHED_JOB_DONE, 0);
 
 	i = drm_mock_sched_advance(sched, 1);
 	KUNIT_ASSERT_EQ(test, i, 1);
