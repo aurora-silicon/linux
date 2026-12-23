@@ -11872,6 +11872,7 @@ static void brcmf_owe_akm_rejected_test(struct kunit *test)
 {
 	struct cfg80211_crypto_settings crypto = {};
 	struct cfg80211_connect_params params = {};
+	struct brcmf_cfg80211_profile *saved_profile;
 	struct brcmf_cfg80211_info *cfg;
 	struct brcmf_cfg80211_vif *vif;
 	struct brcmf_pub *drvr;
@@ -11879,6 +11880,8 @@ static void brcmf_owe_akm_rejected_test(struct kunit *test)
 	struct net_device *ndev;
 	struct wiphy *wiphy;
 	static const u8 ssid[] = "guest-owe";
+	static const u8 old_bssid[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const u8 old_ssid[] = "prior-net";
 
 	KUNIT_EXPECT_FALSE(test, brcmf_has_unsupported_akm(&crypto));
 
@@ -11918,6 +11921,15 @@ static void brcmf_owe_akm_rejected_test(struct kunit *test)
 	vif->wdev.iftype = NL80211_IFTYPE_STATION;
 	set_bit(BRCMF_VIF_STATUS_READY, &vif->sme_state);
 
+	saved_profile = kunit_kzalloc(test, sizeof(*saved_profile), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_profile);
+
+	memcpy(vif->profile.bssid, old_bssid, ETH_ALEN);
+	memcpy(vif->profile.ssid, old_ssid, sizeof(old_ssid) - 1);
+	vif->profile.ssid_len = sizeof(old_ssid) - 1;
+	vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_PSK;
+	memcpy(saved_profile, &vif->profile, sizeof(*saved_profile));
+
 	params.ssid = ssid;
 	params.ssid_len = sizeof(ssid) - 1;
 	params.crypto.wpa_versions = NL80211_WPA_VERSION_2;
@@ -11928,6 +11940,8 @@ static void brcmf_owe_akm_rejected_test(struct kunit *test)
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_FALSE(test, test_bit(BRCMF_VIF_STATUS_CONNECTING,
 					  &vif->sme_state));
+	KUNIT_EXPECT_MEMEQ(test, &vif->profile, saved_profile,
+			   sizeof(*saved_profile));
 }
 
 static void brcmf_alloc_ie_with_ssid_test(struct kunit *test)
