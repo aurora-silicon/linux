@@ -200,14 +200,18 @@ static unsigned int aux_eeodb_extensions(const u8 *edid)
 /*
  * The EDID over DDC, the base block and its extensions; the sink answers
  * AUX only some time after the path is up, and a sink just plugged in a
- * little later still.
+ * little later still. A request can time out or fail later on, too: start
+ * over then, whichever block it was for.
  */
 int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size)
 {
 	u8 d0 = DP_SET_POWER_D0;
-	unsigned int ext, max_ext = size / EDID_LENGTH - 1;
+	unsigned int ext, all, max_ext = size / EDID_LENGTH - 1;
 	int ret = -EIO;
+
+	if (size < EDID_LENGTH)
+		return -EINVAL;
 
 	for (int i = 0; i < 30 && (ret == -EIO || ret == -ETIMEDOUT); i++) {
 		msleep(i ? 100 : 20);
@@ -219,19 +223,19 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		if (ret < 0)
 			continue;
 		usleep_range(1000, 2000);
-		ret = aux_ddc_read(aux, 0, buf, min_t(size_t, size, EDID_LENGTH));
+		ret = aux_ddc_read(aux, 0, buf, EDID_LENGTH);
+		if (ret < 0)
+			continue;
+		ext = min_t(unsigned int, buf[0x7e], max_ext);
+		if (!ext)
+			break;
+		ret = aux_read_blocks(aux, buf, 1 + ext);
+		if (ret < 0)
+			continue;
+		all = min(aux_eeodb_extensions(buf), max_ext);
+		if (all > ext)
+			ret = aux_read_blocks(aux, buf, 1 + all);
 	}
-	if (ret != EDID_LENGTH)
-		return ret < 0 ? ret : -EIO;
-	ext = min_t(unsigned int, buf[0x7e], max_ext);
-	if (!ext)
-		return ret;
-	ret = aux_read_blocks(aux, buf, 1 + ext);
-	if (ret < 0)
-		return ret;
-	if (min(aux_eeodb_extensions(buf), max_ext) > ext)
-		ret = aux_read_blocks(aux, buf,
-				      1 + min(aux_eeodb_extensions(buf), max_ext));
 	return ret;
 }
 
@@ -264,6 +268,9 @@ struct aux_test_sink {
 	bool no_segment;
 	u8 segment;
 	u8 offset;
+	/* Request number @fail_at fails with @error, and the next @fail_more ones. */
+	unsigned int requests, fail_at, fail_more;
+	int error;
 };
 
 static int aux_test_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
@@ -271,6 +278,10 @@ static int aux_test_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 {
 	struct aux_test_sink *sink = kunit_get_current_test()->priv;
 
+	sink->requests++;
+	if (sink->fail_at && sink->requests >= sink->fail_at &&
+	    sink->requests - sink->fail_at <= sink->fail_more)
+		return sink->error;
 	if (cmd == AUX_NATIVE_WRITE)
 		return len;
 	if (addr == DDC_SEGMENT_ADDR) {
@@ -379,10 +390,48 @@ static void aux_edid_short_test(struct kunit *test)
 	aux_test_read(test, aux_test_sink_init(test, 0, 0), EDID_LENGTH);
 }
 
+/* Whichever request of a read fails, the EDID is complete all the same. */
+static void aux_edid_survives_an_error_test(struct kunit *test)
+{
+	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 2);
+	unsigned int requests;
+
+	aux_test_read(test, sink, 3 * EDID_LENGTH);
+	/* One block, then two, then three of them, 16 bytes at a time */
+	requests = sink->requests;
+	KUNIT_ASSERT_GT(test, requests, 48U);
+	for (unsigned int i = 1; i <= requests; i++) {
+		sink->requests = 0;
+		sink->fail_at = i;
+		sink->error = i % 2 ? -EIO : -ETIMEDOUT;
+		aux_test_read(test, sink, 3 * EDID_LENGTH);
+	}
+}
+
+/* A sink that refuses is not asked again, and one that never answers not forever. */
+static void aux_edid_gives_up_test(struct kunit *test)
+{
+	struct aux_test_sink *sink = aux_test_sink_init(test, 1, 0);
+
+	sink->fail_at = 2;
+	sink->fail_more = UINT_MAX;
+	sink->error = -ENXIO;
+	aux_test_read(test, sink, -ENXIO);
+	KUNIT_EXPECT_LE(test, sink->requests, 3U);
+
+	sink->requests = 0;
+	sink->fail_at = 1;
+	sink->error = -EIO;
+	aux_test_read(test, sink, -EIO);
+	KUNIT_EXPECT_EQ(test, sink->requests, 30U);
+}
+
 static struct kunit_case t8152_aux_test_cases[] = {
 	KUNIT_CASE(aux_edid_extension_override_test),
 	KUNIT_CASE(aux_edid_second_segment_test),
 	KUNIT_CASE(aux_edid_short_test),
+	KUNIT_CASE_SLOW(aux_edid_survives_an_error_test),
+	KUNIT_CASE_SLOW(aux_edid_gives_up_test),
 	{}
 };
 
