@@ -94,6 +94,8 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
+ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
+ *	so an absent apple,cpu-memory-floor property is expected
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
 	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
+	bool clpc_memory_floor;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 };
@@ -2521,14 +2524,16 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
 	.dvfs_count = 16,
 	.fast_die = PMP_FLOOR_READ(0x1c1),
 	.fast_die_lanes = 2,
+	.clpc_memory_floor = true,
 };
 
 /*
  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
  * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
  * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
- * the base, writes 8 bytes per entry from base + 0x10000. Any set bit of
- * PMP-STATUS indicates running, and no request is written before the PMP starts.
+ * the base, writes 8 bytes per entry from base + 0x10000; PTD words are read
+ * 64 bits wide. Any set bit of PMP-STATUS indicates running, and no request is
+ * written before the PMP starts.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	PMP_PTD_OFFSETS(480, 488),
@@ -2537,8 +2542,10 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.dvfs_count = 48,
 	.fast_die = PMP_FLOOR_READ(600),
 	.fast_die_lanes = 3,
+	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2561,6 +2568,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 /*
@@ -2579,6 +2587,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
 	.fast_die_wide = true,
 	.running_any = true,
 	.defer_requests = true,
+	.clpc_memory_floor = true,
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {

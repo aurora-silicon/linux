@@ -72,6 +72,7 @@ SUITES = [
     ('macsmc-reboot', 'drivers/power/reset/macsmc-reboot.kunitconfig', False,
      ['drivers/power/reset/macsmc-reboot*', 'drivers/mfd/macsmc*'], []),
     ('rtc-macsmc', 'drivers/rtc/rtc-macsmc.kunitconfig', False, ['drivers/rtc/rtc-macsmc*', 'drivers/mfd/macsmc*'], []),
+    ('rtc-apple-pmu', 'drivers/rtc/rtc-apple-pmu.kunitconfig', False, ['drivers/rtc/rtc-apple-pmu*'], []),
     ('macsmc-hwmon', 'drivers/hwmon/macsmc-hwmon.kunitconfig', False,
      ['drivers/hwmon/macsmc-hwmon*', 'drivers/mfd/macsmc*'], []),
     ('apple-aon-ptd', 'drivers/hwmon/apple-aon-ptd.kunitconfig', False, ['drivers/hwmon/apple-aon-ptd*'], []),
@@ -136,7 +137,7 @@ SUITES = [
     ('dwc3-apple', 'drivers/usb/dwc3/dwc3-apple.kunitconfig', False,
      ['drivers/usb/dwc3/dwc3-apple*', 'drivers/usb/dwc3/dwc3-host-test.c', 'drivers/usb/dwc3/host.c'], []),
     ('tipd', 'drivers/usb/typec/tipd/tipd.kunitconfig', False, ['drivers/usb/typec/tipd/'], []),
-    ('apple-dpin', 'drivers/thunderbolt/.kunitconfig.apple-dpin', False, ['drivers/thunderbolt/apple-dpin*'], []),
+    ('apple-dpin', 'drivers/thunderbolt/.kunitconfig.apple-dpin', False, ['drivers/thunderbolt/'], []),
     ('apple-dockchannel-uart', 'drivers/tty/serial/apple_dockchannel_uart.kunitconfig', False,
      ['drivers/tty/serial/apple_dockchannel_uart*'], []),
     ('apple-dwi-bl', 'drivers/video/backlight/apple_dwi_bl.kunitconfig', False,
@@ -278,6 +279,8 @@ def run(names, build_dir, jobs):
         timeout = [] if any(a.startswith('--timeout') for a in opts) else ['--timeout=900']
         cmd = ['./tools/testing/kunit/kunit.py', 'run', '--arch=arm64', '--make_options', 'LLVM=1',
                f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}',
+               # The hardware memset of Ubuntu 24.04's QEMU 8.2.2 can write past its end (QEMU bab209af).
+               '--kernel_args=arm64.nomops',
                *timeout, *opts, *[a for a in extra if not a.startswith('--')]]
         print(f'::group::KUnit {n}: {" ".join(cmd)}', flush=True)
         t = time.monotonic()

@@ -14,7 +14,9 @@
 #include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "qspi-nvram.dtsi"
+#include "t6031-spi1-nvram.dtsi"
 #include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
@@ -217,7 +219,9 @@
 };
 
 &smc_gpio {
-	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
+	/* NFC (0xe), WLAN (19) and the HDMI converter's two power lines (t6031-hdmi.dtsi). */
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
+				 <19 0x00800000>, <0x1a 0>;
 };
 
 &nub_spmi {

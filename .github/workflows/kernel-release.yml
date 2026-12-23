@@ -46,6 +46,7 @@ on:
       - '.github/scripts/kernel-release-stage-arch.sh'
       - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
+      - '.github/oci-cache/**'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
     - cron: '30 15 * * *'
@@ -185,6 +186,11 @@ jobs:
     needs: plan
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      packed: ${{ steps.packed.outcome == 'success' && steps.registry.outputs.image || '' }}
+    permissions:
+      attestations: read
+      contents: read
+      packages: read
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     # Test builds are cross-compiled on x86 while AURORA_TEST_KERNELS_X64 is on.
     # Their headers package holds x86 programs, so it can't build modules on a Mac.
@@ -285,9 +291,39 @@ jobs:
             bindgen-cli --version "$BINDGEN_VERSION"
 
       # Restore only compiler objects. Each build still creates its own output
-      # tree and module signing key. Only successful main pushes seed later runs.
+      # tree and module signing key. The registry has no 10 GB limit, so it holds a
+      # cache for each architecture, and save-objects replaces one as soon as a build
+      # finds it out of date. Only a cache that this workflow attested on main is
+      # used. Without one, a build on main compiles everything and stores the result.
+      - name: Restore kernel compiler objects from the registry
+        id: registry
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/aurora-silicon/linux-build-cache:kernel-${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          gh --version || true
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          # The commit to build can be older than this script.
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/oci-cache/oci-cache?ref=$GITHUB_WORKFLOW_SHA" > "$RUNNER_TEMP/oci-cache"
+          # timeout-minutes ends only this shell. The download would go on beside the build.
+          timeout 9m python3 "$RUNNER_TEMP/oci-cache" restore "$IMAGE" "$RUNNER_TEMP/kernel-ccache" \
+            --repo "$GITHUB_REPOSITORY" --workflow kernel-release.yml --source-ref refs/heads/main || {
+            echo "::warning::no compiler objects from the registry (exit $?)"
+            rm -rf "${RUNNER_TEMP:?}"/kernel-ccache.restore.*
+          }
+          if [ -d "$RUNNER_TEMP/kernel-ccache" ]; then echo "restored=true" >> "$GITHUB_OUTPUT"; fi
+
+      # Nothing stores this cache any more. It only helps test builds until the
+      # registry has one. Nobody attests it, so main, whose objects are attested for
+      # later builds, and arm64 builds, which can be published, never use it.
       - name: Restore kernel compiler objects
         id: objects
+        if: steps.registry.outputs.restored != 'true' && github.ref != 'refs/heads/main' && needs.plan.outputs.native != 'true'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
@@ -297,6 +333,7 @@ jobs:
             kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
 
       - name: Build
+        id: compile
         env:
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
           CCACHE_MAXSIZE: 5G
@@ -325,6 +362,13 @@ jobs:
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats
+          # A change to a common header makes nearly all objects new. Until the cache
+          # has them, every later build compiles them again: 35 to 45 minutes, not 12.
+          ccache --print-stats | awk '
+            $1 == "cache_miss" { miss = $2 }
+            $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hit += $2 }
+            END { print "outdated=" (miss * 20 > hit + miss ? "true" : "false") }' | tee -a "$GITHUB_OUTPUT"
+          echo "seconds=$SECONDS" >> "$GITHUB_OUTPUT"
           df -h /
 
       - id: upload
@@ -335,12 +379,73 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save kernel compiler objects from main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      - name: Pack the compiler objects if over 5 % of them are new
+        id: pack
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.compile.outputs.outdated == 'true'
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          BUILD_SECONDS: ${{ steps.compile.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          # Hits refresh an object's timestamp, so this keeps what this build used.
+          ccache --evict-older-than "$((BUILD_SECONDS + 600))s"
+          python3 "$RUNNER_TEMP/oci-cache" pack "$CCACHE_DIR" "$RUNNER_TEMP/kernel-ccache-packed"
+          test -f "$RUNNER_TEMP/kernel-ccache-packed/manifest.json"
+      - name: Hand the packed objects to save-objects
+        id: packed
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: ${{ steps.objects.outputs.cache-primary-key }}
+          name: kernel-ccache-${{ runner.arch }}
+          path: ${{ runner.temp }}/kernel-ccache-packed/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+
+  # The build runs the kernel's own scripts, so it may only read the registry. This
+  # job can write to it, and runs nothing from the repository except oci-cache.
+  save-objects:
+    needs: build
+    if: ${{ !cancelled() && needs.build.outputs.packed != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Without it, later builds are only slower. That is no reason to fail this one.
+    continue-on-error: true
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/oci-cache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernel-ccache-*
+          merge-multiple: true
+          path: packed
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: packed/manifest.json
+      - name: Save the compiler objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.build.outputs.packed }}
+        run: |
+          set -euo pipefail
+          .github/oci-cache/oci-cache push packed "$IMAGE"
+          # Keep both tags and the last two they replaced: a running build may still
+          # download one of those.
+          versions=orgs/aurora-silicon/packages/container/linux-build-cache/versions
+          gh api "$versions?per_page=100" \
+            -q '[.[] | select(.metadata.container.tags == [])] | sort_by(.updated_at) | reverse | .[2:][].id' |
+            while read -r id; do gh api -X DELETE "$versions/$id" || echo "version $id is still there"; done
 
   smoke-shard:
     needs: [plan, build]
@@ -507,7 +612,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
 
       - name: Test the smoke gate with offline fixtures
         run: python3 .github/scripts/kernel-smoke-test.py
@@ -595,6 +702,21 @@ jobs:
       TAG_NAME: ${{ github.ref_name }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      # The plan job names the commit; check it here against the event itself.
+      - name: Check that this run may publish the commit
+        run: |
+          set -euo pipefail
+          case "$CHANNEL:$GITHUB_REF" in
+          edge:refs/heads/main|stable:refs/tags/v*) [ "$SHA" = "$GITHUB_SHA" ] && ok=true || ok=false ;;
+          nightly:refs/heads/main)
+            case "$(gh api "repos/$GH_REPO/compare/$SHA...main?per_page=1" -q .status)" in
+            ahead|identical) ok=true ;;
+            *) ok=false ;;
+            esac ;;
+          *) ok=false ;;
+          esac
+          [ "$ok" = true ] || { echo "::error::$SHA is not the commit $GITHUB_REF may publish to $CHANNEL"; exit 1; }
+
       - uses: actions/download-artifact@v4
         with:
           name: kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}

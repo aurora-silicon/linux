@@ -1574,17 +1574,6 @@
 	};
 #endif
 
-	acio_phy_cpu0: phy-coproc@2a3148000 {
-		compatible = "apple,t6050-phy-coproc", "apple,phy-coproc";
-		reg = <0x2 0xa3148000 0x0 0x4000>,
-		      <0x2 0xa3140000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 842 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 841 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 844 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 843 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
