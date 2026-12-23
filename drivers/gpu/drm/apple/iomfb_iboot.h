@@ -97,6 +97,13 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	bool dp_hdr;
+	bool hdr_active;
+	/* Snapshot for SET_MODE replay after an asynchronous AV start. */
+	struct hdr_output_metadata hdr_metadata;
+	bool hdr_failed;
+	bool hdr_notify;
+	bool hdr_reprobe;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */

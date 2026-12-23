@@ -10,6 +10,7 @@
  * EDID on T8152.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -18,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 
+#include <drm/display/drm_dp_helper.h>
 #include <drm/drm_edid.h>
 
 #include "t8152_display.h"
@@ -51,8 +53,6 @@
 #define AUX_I2C_READ	0x10
 #define AUX_I2C_MOT	0x40
 #define DDC_ADDR	0x50
-#define DPCD_SET_POWER	0x600
-#define DP_SET_POWER_D0	1
 
 static void aux_update(void __iomem *reg, u32 mask, u32 value)
 {
@@ -120,12 +120,60 @@ static int aux_xfer(struct t8152_aux *aux, u32 cmd, u32 addr, u8 *buf,
 		}
 		if (write)
 			return len;
-		n = min(readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT, len);
+		n = readl(aux->regs + AUX_BUF_CTL) & AUX_BUF_COUNT;
+		if (n > len && cmd == (DP_AUX_NATIVE_READ << 4))
+			return -EIO;
+		n = min(n, len);
 		for (i = 0; i < n; i++)
 			buf[i] = readl(aux->regs + AUX_DATA + 4 * i);
 		return n;
 	}
 	return -EBUSY;
+}
+
+/* Called under the existing AP AUX lock, with the firmware off the link. */
+int t8152_aux_read_receiver(struct t8152_aux *aux, u8 *caps)
+{
+	u8 ext[DP_RECEIVER_CAP_SIZE];
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(t8152_aux_read_receiver, aux, caps);
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DPCD_REV, caps, sizeof(ext), false);
+	if (ret != sizeof(ext))
+		return ret < 0 ? ret : -EIO;
+
+	if (caps[DP_TRAINING_AUX_RD_INTERVAL] & DP_EXTENDED_RECEIVER_CAP_FIELD_PRESENT) {
+		ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DP13_DPCD_REV,
+			       ext, sizeof(ext), false);
+		if (ret != sizeof(ext) || ext[DP_DPCD_REV] < caps[DP_DPCD_REV])
+			return ret < 0 ? ret : -EIO;
+		memcpy(caps, ext, sizeof(ext));
+	}
+	return 0;
+}
+
+/* The route already belongs to the AP for DDC. Never borrow it for a poll. */
+static void aux_read_dp_caps(struct t8152_display *disp, struct t8152_aux *aux)
+{
+	u8 caps[DP_RECEIVER_CAP_SIZE], dsc[DP_DSC_RECEIVER_CAP_SIZE], fec;
+	int ret;
+
+	if (t8152_aux_read_receiver(aux, caps))
+		return;
+	memcpy(disp->dpcd, caps, sizeof(caps));
+	if (!disp->probe_dsc || caps[DP_DPCD_REV] < DP_DPCD_REV_14 ||
+	    (caps[DP_DOWNSTREAMPORT_PRESENT] & DP_DWN_STRM_PORT_PRESENT))
+		return;
+
+	/* Publish the pair only after both complete reads on this connection. */
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_DSC_SUPPORT, dsc, sizeof(dsc), false);
+	if (ret != sizeof(dsc) || !(dsc[0] & DP_DSC_DECOMPRESSION_IS_SUPPORTED))
+		return;
+	ret = aux_xfer(aux, DP_AUX_NATIVE_READ << 4, DP_FEC_CAPABILITY, &fec, 1, false);
+	if (ret != 1)
+		return;
+	memcpy(disp->dsc, dsc, sizeof(dsc));
+	disp->fec = fec;
 }
 
 /* DDC over I2C-over-AUX: offset 0, then 16-byte reads up to @size. */
@@ -167,7 +215,7 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 		 * A sink left in D3 (after an unplug) NACKs DDC: wake it
 		 * first, as the DP spec asks before AUX use.
 		 */
-		ret = aux_xfer(aux, AUX_NATIVE_WRITE, DPCD_SET_POWER, &d0, 1, true);
+		ret = aux_xfer(aux, AUX_NATIVE_WRITE, DP_SET_POWER, &d0, 1, true);
 		if (ret < 0)
 			continue;
 		usleep_range(1000, 2000);
@@ -176,7 +224,11 @@ int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 	if (ret != EDID_LENGTH)
 		return ret < 0 ? ret : -EIO;
 	ext = min_t(size_t, buf[0x7e], size / EDID_LENGTH - 1);
-	return ext ? aux_ddc_read(aux, buf, (1 + ext) * EDID_LENGTH) : ret;
+	if (ext)
+		ret = aux_ddc_read(aux, buf, (1 + ext) * EDID_LENGTH);
+	if (disp->probe_dp && ret == (1 + ext) * EDID_LENGTH)
+		aux_read_dp_caps(disp, aux);
+	return ret;
 }
 
 /*

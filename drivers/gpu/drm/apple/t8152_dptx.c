@@ -29,6 +29,26 @@
 #define KIO_RETURN_UNSUPPORTED	0xe00002c7U
 #define KIO_RETURN_NOT_READY	0xe00002d8U
 
+static u32 dptx_max_link_rate(struct t8152_display *disp, struct t8152_port *port)
+{
+	if (port == &disp->port[0] && t8152_hbr3_enabled(disp))
+		return LINK_RATE_HBR3;
+	return disp->phy ? disp->phy->max_link_rate : LINK_RATE_HBR;
+}
+
+/* Never claim that a lower rate satisfied an HBR3 request. The DCP retries. */
+void t8152_block_hbr3(struct t8152_display *disp, const char *reason)
+{
+	enum t8152_hbr3_state state = READ_ONCE(disp->hbr3);
+
+	while (state == T8152_HBR3_READY || state == T8152_HBR3_SET) {
+		if (try_cmpxchg(&disp->hbr3, &state, T8152_HBR3_FAILED)) {
+			dev_dbg(disp->dev, "HBR3 disabled until disconnect: %s\n", reason);
+			break;
+		}
+	}
+}
+
 static bool dptx_needs_port(u32 command)
 {
 	switch (command) {
@@ -72,21 +92,28 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 	case DPTX_APCALL_ACTIVATE:
 		if (phy->activate(disp))
 			return KIO_RETURN_ERROR;
-		port->link_rate = LINK_RATE_HBR;
+		if (port == &disp->port[0])
+			cmpxchg(&disp->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
+		WRITE_ONCE(port->link_rate, LINK_RATE_HBR);
 		return 0;
 	case DPTX_APCALL_DEACTIVATE:
 		if (phy->deactivate(disp))
 			return KIO_RETURN_ERROR;
-		port->link_rate = 0;
+		WRITE_ONCE(port->link_rate, 0);
+		if (port == &disp->port[0])
+			cmpxchg(&disp->hbr3, T8152_HBR3_SET, T8152_HBR3_READY);
 		WRITE_ONCE(port->needs_retrain, false);
 		return 0;
 	case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
 	case DPTX_APCALL_DID_CHANGE_LINK_CONFIG:
-		return phy->set_route(disp, command ==
-				      DPTX_APCALL_DID_CHANGE_LINK_CONFIG) ?
-			       KIO_RETURN_ERROR : 0;
+		if (phy->set_route(disp, command == DPTX_APCALL_DID_CHANGE_LINK_CONFIG)) {
+			if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
+				t8152_block_hbr3(disp, "crossbar rejected route");
+			return KIO_RETURN_ERROR;
+		}
+		return 0;
 	case DPTX_APCALL_GET_MAX_LINK_RATE:
-		value = phy ? phy->max_link_rate : LINK_RATE_HBR;
+		value = dptx_max_link_rate(disp, port);
 		break;
 	case DPTX_APCALL_GET_LINK_RATE:
 		value = port->link_rate;
@@ -95,11 +122,24 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		if (data_size < 17)
 			return KIO_RETURN_BAD_ARG;
 		arg = ((const u8 *)data)[16];
-		if (arg > phy->max_link_rate)
+		if (t8152_hbr3_enabled(disp) && arg && arg != LINK_RATE_RBR &&
+		    arg != LINK_RATE_HBR && arg != LINK_RATE_HBR2 && arg != LINK_RATE_HBR3)
 			return KIO_RETURN_UNSUPPORTED;
-		if (phy->set_link_rate(disp, arg))
+		if (arg > dptx_max_link_rate(disp, port) ||
+		    (arg > phy->max_link_rate && arg != LINK_RATE_HBR3))
+			return KIO_RETURN_UNSUPPORTED;
+		if (phy->set_link_rate(disp, arg)) {
+			if (port == &disp->port[0] && arg == LINK_RATE_HBR3)
+				t8152_block_hbr3(disp, "PHY rejected rate");
 			return KIO_RETURN_ERROR;
-		port->link_rate = arg;
+		}
+		if (port == &disp->port[0] && t8152_hbr3_enabled(disp)) {
+			if (arg == LINK_RATE_HBR3)
+				cmpxchg(&disp->hbr3, T8152_HBR3_READY, T8152_HBR3_SET);
+			else if (arg && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
+				t8152_block_hbr3(disp, "DCP selected a lower rate");
+		}
+		WRITE_ONCE(port->link_rate, arg);
 		return 0;
 	case DPTX_APCALL_GET_MAX_LANE_COUNT:
 		value = phy && phy->max_lane_count ? phy->max_lane_count(disp) : 4;
@@ -116,7 +156,7 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		dev_info(disp->dev, "DPTX: %u active lanes\n", arg);
 		if (phy->set_lane_count && phy->set_lane_count(disp, arg))
 			return KIO_RETURN_ERROR;
-		port->lanes = arg;
+		WRITE_ONCE(port->lanes, arg);
 		return 0;
 	case DPTX_APCALL_GET_MAX_DRIVE_SETTINGS: {
 		const struct t8152_drive_settings maximum = {
@@ -139,8 +179,11 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		if (arg > 4 || data_size < 32 + arg * sizeof(settings[0]))
 			return KIO_RETURN_BAD_ARG;
 		memcpy(settings, data + 32, arg * sizeof(settings[0]));
-		if (phy->set_drive(disp, settings, arg))
+		if (phy->set_drive(disp, settings, arg)) {
+			if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
+				t8152_block_hbr3(disp, "PHY rejected drive");
 			return KIO_RETURN_ERROR;
+		}
 		memcpy(port->drive, settings, arg * sizeof(settings[0]));
 		port->drive_count = arg;
 		WRITE_ONCE(port->needs_retrain, false);
@@ -189,6 +232,8 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 	case DPTX_APCALL_DEVICE_NOT_RESPONDING:
 	case DPTX_APCALL_DEVICE_BUSY_TIMEOUT:
 	case DPTX_APCALL_DEVICE_NOT_STARTED:
+		if (port == &disp->port[0] && READ_ONCE(disp->hbr3) == T8152_HBR3_SET)
+			t8152_block_hbr3(disp, "DCP reported a link fault");
 		/* Link fault reports: acknowledged with a zero status. */
 		dev_info(disp->dev, "DPTX: firmware reports link fault %u\n",
 			 command);
@@ -336,3 +381,104 @@ int t8152_dptx_disconnect(struct t8152_display *disp, unsigned int port)
 		return ret ?: -EIO;
 	return t8152_dptx_set_hpd(disp, port, false);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct hbr3_phy_test {
+	u32 attempted;
+	int error;
+};
+
+static int hbr3_test_rate(struct t8152_display *disp, u32 rate)
+{
+	struct hbr3_phy_test *state = disp->phy_priv;
+
+	state->attempted = rate;
+	return state->error;
+}
+
+static u32 hbr3_request(struct t8152_display *disp, u8 rate)
+{
+	u8 msg[17] = { [16] = rate };
+
+	return dptx_apcall(disp, &disp->port[0], 0, DPTX_APCALL_SET_LINK_RATE,
+			   msg, sizeof(msg), NULL, 0);
+}
+
+static void dptx_hbr3_test(struct kunit *test)
+{
+	struct t8152_phy_ops ops = {
+		.set_link_rate = hbr3_test_rate,
+		.max_link_rate = LINK_RATE_HBR2,
+	};
+	struct hbr3_phy_test state = {};
+	struct t8152_display d = { .phy = &ops, .phy_priv = &state, .usbc = true };
+	u8 reply[24];
+
+	d.dev = kunit_device_register(test, "hbr3-dptx");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, d.dev);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_UNSUPPORTED);
+	d.hbr3 = T8152_HBR3_READY;
+	KUNIT_EXPECT_EQ(test, dptx_max_link_rate(&d, &d.port[1]), (u32)LINK_RATE_HBR2);
+	d.on_hdmi = true;
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_UNSUPPORTED);
+	d.on_hdmi = false;
+	KUNIT_ASSERT_EQ(test, dptx_apcall(&d, &d.port[0], 0, DPTX_APCALL_GET_MAX_LINK_RATE,
+					  NULL, 0, reply, sizeof(reply)), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(reply + 16), (u64)LINK_RATE_HBR3);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR2 - 1), KIO_RETURN_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3 - 1), KIO_RETURN_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_UHBR10), KIO_RETURN_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, state.attempted, 0U);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	d.port[0].lanes = 2;
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	d.port[0].lanes = 4;
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR3);
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, 0), 0U);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_SET);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR2), 0U);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_FAILED);
+	KUNIT_EXPECT_EQ(test, t8152_mode_rate(&d), (u32)LINK_RATE_HBR2);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_UNSUPPORTED);
+	KUNIT_EXPECT_EQ(test, state.attempted, (u32)LINK_RATE_HBR2);
+	t8152_hbr3_reset(&d, false);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_FAILED);
+	t8152_hbr3_reset(&d, true);
+	KUNIT_EXPECT_EQ(test, d.hbr3, T8152_HBR3_OFF);
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_UNSUPPORTED);
+	d.hbr3 = T8152_HBR3_READY;
+	state.error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), KIO_RETURN_ERROR);
+	KUNIT_EXPECT_EQ(test, d.port[0].link_rate, (u32)LINK_RATE_HBR2);
+	KUNIT_EXPECT_EQ(test, dptx_max_link_rate(&d, &d.port[0]), (u32)LINK_RATE_HBR2);
+	state.error = 0;
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR2), 0U);
+	d.hbr3 = T8152_HBR3_READY;
+	KUNIT_ASSERT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+	KUNIT_ASSERT_EQ(test, dptx_apcall(&d, &d.port[0], 0, DPTX_APCALL_DEVICE_NOT_RESPONDING,
+					  NULL, 0, NULL, 0), 0U);
+	KUNIT_EXPECT_EQ(test, dptx_max_link_rate(&d, &d.port[0]), (u32)LINK_RATE_HBR2);
+	d.on_hdmi = true;
+	ops.max_link_rate = LINK_RATE_HBR3;
+	KUNIT_EXPECT_EQ(test, hbr3_request(&d, LINK_RATE_HBR3), 0U);
+}
+
+static struct kunit_case hbr3_cases[] = {
+	KUNIT_CASE(dptx_hbr3_test),
+	{}
+};
+
+static struct kunit_suite hbr3_suite = {
+	.name = "apple-t8152-hbr3",
+	.test_cases = hbr3_cases,
+};
+
+kunit_test_suite(hbr3_suite);
+#endif

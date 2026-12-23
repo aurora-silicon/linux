@@ -18,6 +18,7 @@
 #define __APPLE_T8152_DISPLAY_H__
 
 #include <linux/types.h>
+#include <drm/display/drm_dp.h>
 
 struct apple_dcp;
 struct apple_epic_service_ops;
@@ -78,6 +79,13 @@ struct t8152_aux {
 };
 
 /* The DisplayPort side of one DCP */
+enum t8152_hbr3_state {
+	T8152_HBR3_OFF,
+	T8152_HBR3_READY,
+	T8152_HBR3_SET,
+	T8152_HBR3_FAILED,
+};
+
 struct t8152_display {
 	struct apple_dcp *dcp;
 	struct device *dev;
@@ -111,7 +119,49 @@ struct t8152_display {
 	u32 usbc_output;
 
 	struct t8152_port port[2];
+
+	/* Receiver caps from the current, unpowered USB-C EDID probe. */
+	bool probe_dp;
+	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	bool probe_dsc;
+	u8 dsc[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec;
+
+	/* KMS qualifies the receiver, DPTX programs the PHY asynchronously. */
+	enum t8152_hbr3_state hbr3;
 };
+
+static inline bool t8152_hbr3_enabled(const struct t8152_display *d)
+{
+	enum t8152_hbr3_state state = READ_ONCE(d->hbr3);
+
+	return (state == T8152_HBR3_READY || state == T8152_HBR3_SET) &&
+	       d->usbc && !d->hdmi && !d->on_hdmi;
+}
+
+/* A rate request alone cannot qualify the higher payload budget. */
+static inline u32 t8152_mode_rate(const struct t8152_display *d)
+{
+	if (READ_ONCE(d->hbr3) == T8152_HBR3_SET && d->usbc && !d->hdmi && !d->on_hdmi &&
+	    READ_ONCE(d->port[0].link_rate) == DP_LINK_BW_8_1 &&
+	    READ_ONCE(d->port[0].lanes) == 4)
+		return DP_LINK_BW_8_1;
+	return d->phy->max_link_rate;
+}
+
+/* HPD pulses and software-initiated retries must not reopen a failed rate. */
+static inline void t8152_hbr3_reset(struct t8152_display *d, bool unplugged)
+{
+	enum t8152_hbr3_state state = READ_ONCE(d->hbr3);
+
+	while (unplugged || state != T8152_HBR3_FAILED)
+		if (try_cmpxchg(&d->hbr3, &state, T8152_HBR3_OFF))
+			break;
+}
+
+void t8152_block_hbr3(struct t8152_display *disp, const char *reason);
+void t8152_atc_probe_hbr3(struct t8152_display *disp);
+int t8152_aux_read_receiver(struct t8152_aux *aux, u8 *caps);
 
 /* t8152_atc.c */
 int t8152_atc_boot_link(struct device *dev);

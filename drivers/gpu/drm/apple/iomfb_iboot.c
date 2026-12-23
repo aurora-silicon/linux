@@ -15,6 +15,7 @@
 
 #include <kunit/static_stub.h>
 #include <linux/aperture.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
@@ -48,6 +49,8 @@
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
+#include "iomfb_internal.h"
+#include "parser.h"
 #include "t8152_display.h"
 
 #define DCP_IBOOT_HPD_TIMEOUT_MS	10000
@@ -82,6 +85,10 @@ static void dcp_iboot_rtk_recv(void *cookie, u8 endpoint, u64 message)
 		break;
 	case DPTX_ENDPOINT:
 		ep = READ_ONCE(dcp->dptxep);
+		break;
+	case DPAVSERV_ENDPOINT:
+		/* Pairs with publication before afk_start() in iboot_hdr_start(). */
+		ep = smp_load_acquire(&dcp->dcpavservep);
 		break;
 	case AV_ENDPOINT:
 		/* Pairs with smp_store_release() in avep_init(). */
@@ -558,7 +565,7 @@ static int dcp_iboot_boot_surface(struct dcp_iboot *ib)
 	if (ret)
 		return ret;
 	ib->front = 0;
-	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride);
+	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride, false);
 	dev_info(ib->dcp->dev, "boot surface %ux%u at %pad: %d\n", width, height,
 		 &ib->scan_dva[0], ret);
 	return ret;
@@ -696,6 +703,144 @@ static int dcp_iboot_start_ep(struct apple_dcp *dcp, u32 endpoint,
 	return dcp_iboot_wait_services(dcp, ep, expected);
 }
 
+/*
+ * The DPAV controller at 0x24 drives hotplug. The separate DCPAV sink
+ * service carries the HDR InfoFrame. A bare name needs a DP provider and
+ * unit in the service properties.
+ */
+static bool iboot_hdr_provider(const char *name, const char *class, s64 unit)
+{
+	return name && !strcmp(name, "dcpav-service-epic") && !unit && class &&
+	       (!strcmp(class, "DCPDP13Service") || !strcmp(class, "DCPDPService") ||
+		!strcmp(class, "DCPDP2XService"));
+}
+
+static void iboot_hdr_service_changed(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
+
+	if (!ib || !READ_ONCE(ib->ready) || READ_ONCE(dcp->quiescing))
+		return;
+	/* The connector may already have been probed while the service opened. */
+	if (READ_ONCE(ib->hdr_active))
+		WRITE_ONCE(ib->hdr_notify, true);
+	else
+		WRITE_ONCE(ib->hdr_reprobe, true);
+	dcp_iboot_hpd_event(ib);
+}
+
+/*
+ * AFKv2 on T8152 announces the interface name itself, including the
+ * display index and unit. Admit only a complete external AV name before
+ * OPEN. In particular the same endpoint announces a dcpdp sibling.
+ */
+static int iboot_hdr_prepare(struct apple_epic_service *service, const char *name,
+			     const char *class, s64 unit)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+	const char *id;
+
+	if (!ep->wire_v2 || !ep->dcp->hw.afk_announced_names ||
+	    ep->endpoint != DPAVSERV_ENDPOINT || !service->channel ||
+	    service->channel > U16_MAX || READ_ONCE(ep->dcp->quiescing) ||
+	    !name || !strstarts(name, "dispext"))
+		return -EOPNOTSUPP;
+
+	/* A full 31-character field may have lost a suffix in transit. */
+	id = name + strlen("dispext");
+	if (strlen(name) >= sizeof(service->ops->name) - 1 || !isdigit(*id) ||
+	    (*id == '0' && isdigit(id[1])))
+		return -EOPNOTSUPP;
+	while (isdigit(*id))
+		id++;
+	return strcmp(id, ":dcpav-service-epic:0") ? -EOPNOTSUPP : 0;
+}
+
+static void iboot_hdr_bind(struct apple_epic_service *service, const char *name,
+			   const char *class, s64 unit)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	if (READ_ONCE(dcp->quiescing))
+		return;
+	dcp_hdr_service_bind(service);
+	if (READ_ONCE(dcp->hdr.service) == service)
+		iboot_hdr_service_changed(dcp);
+}
+
+static void iboot_hdr_service_init(struct apple_epic_service *service, s64 unit,
+				   const void *props, size_t size)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_parse_ctx ctx;
+	const char *name, *class;
+
+	if (READ_ONCE(dcp->quiescing) || !service->channel || service->channel > U16_MAX ||
+	    !props || !size || parse(props, size, &ctx) ||
+	    parse_epic_service_init(&ctx, &name, &class, &unit, true, true))
+		return;
+
+	if (iboot_hdr_provider(name, class, unit))
+		iboot_hdr_bind(service, name, class, unit);
+	kfree(name);
+	kfree(class);
+}
+
+static void iboot_hdr_service_teardown(struct apple_epic_service *service)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	/* AFK also calls teardown for rejected announcements and failed OPEN. */
+	if (READ_ONCE(dcp->hdr.service) != service)
+		return;
+	dcp_hdr_service_unbind(service);
+	if (!READ_ONCE(dcp->hdr.service))
+		iboot_hdr_service_changed(dcp);
+}
+
+static const struct apple_epic_service_ops iboot_hdr_announced_ops = {
+	.name = "dcpav-service-epic",
+	.reusable = true,
+	.singleton = true,
+	.optional = true,
+	.prepare = iboot_hdr_prepare,
+	.init = iboot_hdr_bind,
+	.teardown = iboot_hdr_service_teardown,
+};
+
+static const struct apple_epic_service_ops iboot_hdr_ops[] = {
+	{
+		.name = "dcpav-service-epic",
+		.reusable = true,
+		.init_props = iboot_hdr_service_init,
+		.teardown = iboot_hdr_service_teardown,
+	},
+	{},
+};
+
+static bool iboot_hdr_start(struct dcp_iboot *ib)
+{
+	struct apple_dcp *dcp = ib->dcp;
+	struct apple_dcp_afkep *ep;
+	int ret;
+
+	/* An adopted session can lack a map. Never synthesize this endpoint. */
+	if (!ib->disp.usbc || ib->disp.hdmi ||
+	    !apple_rtkit_has_endpoint(dcp->rtk, DPAVSERV_ENDPOINT))
+		return false;
+
+	ep = afk_init(dcp, DPAVSERV_ENDPOINT, iboot_hdr_ops);
+	if (IS_ERR(ep))
+		return false;
+	ep->unmatched_ops = &iboot_hdr_announced_ops;
+	/* The first reply may arrive during afk_start(). Publish the initialized ep. */
+	smp_store_release(&dcp->dcpavservep, ep);
+	ret = afk_start(ep);
+	if (ret)
+		dev_dbg(dcp->dev, "DP HDR endpoint unavailable: %d\n", ret);
+	return !ret;
+}
+
 /* The iBoot service is ready once its init callback has run. */
 static int dcp_iboot_start_iboot(struct apple_dcp *dcp)
 {
@@ -728,6 +873,9 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
 	afk_quiesce(dcp->avep);
+	afk_quiesce(dcp->dcpavservep);
+	if (dcp->hdr.service)
+		dcp_hdr_service_unbind(dcp->hdr.service);
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
@@ -979,6 +1127,8 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 		 ib->nr_cmodes);
 
 register_kms:
+	spin_lock_init(&dcp->hdr.lock);
+	ib->dp_hdr = iboot_hdr_start(ib);
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
@@ -1780,7 +1930,83 @@ static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
 		cancel_delayed_work_sync(&ib->av_work);
 }
 
+static void iboot_hdr_announcement_test(struct kunit *test)
+{
+	static const char * const reject[] = {
+		NULL, "dispext0:dcpdp-service-epic:0", "dispext0:dcpav-service-epic:1",
+		"dispext0:dcpav-service-epic", "dispext0:dcpav-service-epic:0x",
+		"disp0:dcpav-service-epic:0", "dispext:dcpav-service-epic:0",
+		"dispext01:dcpav-service-epic:0", "dispext-1:dcpav-service-epic:0",
+		"dispext123:dcpav-service-epic:0", "dcpav-service-epic",
+	};
+	const char *av = "dispext0:dcpav-service-epic:0";
+	const struct apple_epic_service_ops *ops = &iboot_hdr_announced_ops;
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_epic_service *a, *b;
+
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	afk_ep_init_state(ep);
+	spin_lock_init(&dcp->hdr.lock);
+	ep->dcp = dcp;
+	ep->endpoint = DPAVSERV_ENDPOINT;
+	ep->wire_v2 = true;
+	dcp->hw.afk_announced_names = true;
+	a = &ep->services[0];
+	b = &ep->services[1];
+
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(a, ep, ops, 1));
+	KUNIT_ASSERT_EQ(test, ops->prepare(a, av, NULL, -1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, NULL);
+	afk_service_publish(a);
+	ops->init(a, av, NULL, -1);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->hdr.service, a);
+
+	/* A rejected sibling cannot supersede or unbind a working service. */
+	for (int i = 0; i < ARRAY_SIZE(reject); i++) {
+		KUNIT_ASSERT_TRUE(test, afk_service_reinit(b, ep, ops, 3));
+		KUNIT_EXPECT_EQ(test, ops->prepare(b, reject[i], NULL, -1), -EOPNOTSUPP);
+		afk_service_discard(b);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, a);
+	}
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(b, ep, ops, 5));
+	ep->endpoint = DPAV_CTRL_ENDPOINT;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, av, NULL, -1), -EOPNOTSUPP);
+	ep->endpoint = DPAVSERV_ENDPOINT;
+	dcp->hw.afk_announced_names = false;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, av, NULL, -1), -EOPNOTSUPP);
+	dcp->hw.afk_announced_names = true;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, "dispext1:dcpav-service-epic:0", NULL, -1), 0);
+	KUNIT_ASSERT_EQ(test, ops->prepare(b, av, NULL, -1), 0);
+	KUNIT_ASSERT_TRUE(test, afk_service_supersede(a, ops, 5));
+	afk_service_publish(b);
+	ops->init(b, av, NULL, -1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, b);
+	KUNIT_EXPECT_EQ(test, a->users, 0U);
+	ops->teardown(a);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, b);
+	ops->teardown(b);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, NULL);
+	KUNIT_EXPECT_EQ(test, b->users, 0U);
+}
+
+static void iboot_hdr_provider_test(struct kunit *test)
+{
+	const char *name = "dcpav-service-epic";
+
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_provider(name, "DCPDP13Service", 0));
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_provider(name, "DCPDPService", 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, "DCPDPService", 1));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, "AppleDCPPS190", 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, NULL, 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider("dcpav-video-interface",
+						    "DCPDPService", 0));
+}
+
 static struct kunit_case iomfb_iboot_test_cases[] = {
+	KUNIT_CASE(iboot_hdr_provider_test),
+	KUNIT_CASE(iboot_hdr_announcement_test),
 	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
 	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
 	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
