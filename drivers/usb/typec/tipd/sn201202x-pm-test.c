@@ -2435,19 +2435,33 @@ static void sn201202x_macos_entry_gating_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_wakeup_off,
 							t->dev), 0);
 	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+}
 
-	/* Wired with apple,sleep-ssps alone -> disabled; polled with it -> enabled. */
-	t = sn201202x_test_macos_port(test, sn201202x_test_ssps_only_props);
+/* Wired with apple,sleep-ssps alone -> disabled; polled with it -> enabled. */
+static void sn201202x_macos_entry_ssps_only_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_macos_port(test, sn201202x_test_ssps_only_props);
+
 	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
 	t->sn.polled = true;
 	KUNIT_EXPECT_TRUE(test, sn201202x_macos_entry(&t->sn));
+}
 
-	/* apple,usb-remote-wake -> disabled. */
-	t = sn201202x_test_macos_port(test, sn201202x_test_usb_remote_wake_props);
+/* apple,usb-remote-wake -> disabled. */
+static void sn201202x_macos_entry_remote_wake_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_macos_port(test, sn201202x_test_usb_remote_wake_props);
+
 	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
+}
 
-	/* Missing apple,sleep-ssps -> disabled even when polled. */
-	t = sn201202x_test_macos_port(test, NULL);
+/* Missing apple,sleep-ssps -> disabled even when polled. */
+static void sn201202x_macos_entry_no_ssps_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_macos_port(test, NULL);
+
 	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
 	t->sn.polled = true;
 	KUNIT_EXPECT_FALSE(test, sn201202x_macos_entry(&t->sn));
@@ -2496,7 +2510,8 @@ static void sn201202x_macos_irq_sleep_cycle_test(struct kunit *test)
 
 	sn201202x_complete(t->dev);
 	KUNIT_EXPECT_EQ(test, t->ssps_s0_count, 1U);
-	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 1U);
+	/* One update of a dry port: read again once its mitigation is removed */
+	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 2U);
 	KUNIT_EXPECT_FALSE(test, t->sn.macos_sleep);
 	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
 	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
@@ -2579,7 +2594,8 @@ static void sn201202x_macos_irq_prepare_s3_fail_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->sn.irq_disabled);
 	KUNIT_EXPECT_FALSE(test, t->sn.entry_rpm_held);
 	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
-	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 1U);
+	/* One update of a dry port: read again once its mitigation is removed */
+	KUNIT_EXPECT_EQ(test, t->ldcm_reads, 2U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
 
 	/* Failed wakeup from idle sleep at prepare also rolls back cleanly. */
@@ -2752,6 +2768,9 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
 	KUNIT_CASE(sn201202x_macos_entry_gating_test),
+	KUNIT_CASE(sn201202x_macos_entry_ssps_only_test),
+	KUNIT_CASE(sn201202x_macos_entry_remote_wake_test),
+	KUNIT_CASE(sn201202x_macos_entry_no_ssps_test),
 	KUNIT_CASE(sn201202x_macos_irq_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_macos_irq_from_idle_test),
 	KUNIT_CASE(sn201202x_macos_irq_aborted_after_prepare_test),
