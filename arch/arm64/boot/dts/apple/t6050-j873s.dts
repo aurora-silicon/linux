@@ -37,6 +37,8 @@
 		 * describes that session through this alias, and stops the boot without it.
 		 */
 		dcpext0 = &dcpext0;
+		/* asahi-bless and the boot loader find the NVRAM partition by this alias */
+		nvram = &nvram;
 	};
 
 	chosen {
@@ -206,6 +208,8 @@
  * PHY driver skips an absent CIO80 tunable).
  */
 #include "t6050-desktop-usb4.dtsi"
+
+#include "t6050-qspi-nvram.dtsi"
 
 &atc0_typec {
 	label = "USB-C Back-middle";
