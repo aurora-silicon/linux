@@ -622,7 +622,7 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 	isp->data_surf = isp_alloc_surface_vmap(isp, ISP_FIRMWARE_DATA_SIZE);
 	if (!isp->data_surf) {
 		isp_err(isp, "failed to alloc shared surface for data files\n");
-		isp_free_surface(isp, isp->ipc_surf);
+		apple_isp_free_firmware_surface(isp);
 		return -ENOMEM;
 	}
 	dev_dbg(isp->dev, "Data surface iova: 0x%llx\n",
@@ -636,8 +636,7 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 		if (!isp->main_tail_surf) {
 			isp_err(isp, "failed to back main memory 0x%llx-0x%llx\n",
 				isp->fw.data_top, isp->fw.heap_top);
-			isp_free_surface(isp, isp->data_surf);
-			isp_free_surface(isp, isp->ipc_surf);
+			apple_isp_free_firmware_surface(isp);
 			return -ENOMEM;
 		}
 	}
@@ -647,10 +646,18 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 
 void apple_isp_free_firmware_surface(struct apple_isp *isp)
 {
-	if (isp->main_tail_surf)
+	if (isp->main_tail_surf) {
 		isp_free_surface(isp, isp->main_tail_surf);
-	isp_free_surface(isp, isp->data_surf);
-	isp_free_surface(isp, isp->ipc_surf);
+		isp->main_tail_surf = NULL;
+	}
+	if (isp->data_surf) {
+		isp_free_surface(isp, isp->data_surf);
+		isp->data_surf = NULL;
+	}
+	if (isp->ipc_surf) {
+		isp_free_surface(isp, isp->ipc_surf);
+		isp->ipc_surf = NULL;
+	}
 }
 
 static void isp_firmware_shutdown_stage2(struct apple_isp *isp)
@@ -715,7 +722,6 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 	u32 args_offset = isp_gpio_read32(isp, ISP_GPIO_1);
 	u32 desc_flags = isp_gpio_read32(isp, ISP_GPIO_2);
 	u32 extra_size = isp_gpio_read32(isp, ISP_GPIO_3);
-	isp->num_ipc_chans = num_ipc_chans;
 
 	if (!num_ipc_chans || num_ipc_chans > ISP_IPC_MAX_CHANNELS) {
 		dev_err(isp->dev, "invalid IPC channel count %u\n",
@@ -723,8 +729,8 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 		return -ENODEV;
 	}
 
-	if (isp->num_ipc_chans != 7)
-		dev_warn(isp->dev, "unexpected channel count (%d)\n",
+	if (num_ipc_chans != 7)
+		dev_warn(isp->dev, "unexpected channel count (%u)\n",
 			 num_ipc_chans);
 
 	/* Only hand the H16 descriptor to firmware that asks for it. */
@@ -791,6 +797,7 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 			"never received second magic number from firmware\n");
 		return -ENODEV;
 	}
+	isp->num_ipc_chans = num_ipc_chans;
 	isp_dbg(isp, "got second magic number from firmware\n");
 
 	return 0;
@@ -808,19 +815,27 @@ static inline struct isp_channel *isp_get_chan_index(struct apple_isp *isp,
 
 static void isp_free_channel_info(struct apple_isp *isp)
 {
-	if (!isp->ipc_chans)
-		return;
+	if (isp->ipc_chans) {
+		for (int i = 0; i < isp->num_ipc_chans; i++) {
+			struct isp_channel *chan = isp->ipc_chans[i];
 
-	for (int i = 0; i < isp->num_ipc_chans; i++) {
-		struct isp_channel *chan = isp->ipc_chans[i];
-		if (!chan)
-			continue;
-		kfree(chan->name);
-		kfree(chan);
-		isp->ipc_chans[i] = NULL;
+			if (!chan)
+				continue;
+			kfree(chan->name);
+			kfree(chan);
+			isp->ipc_chans[i] = NULL;
+		}
+		kfree(isp->ipc_chans);
+		isp->ipc_chans = NULL;
 	}
-	kfree(isp->ipc_chans);
-	isp->ipc_chans = NULL;
+	isp->chan_tm = NULL;
+	isp->chan_io = NULL;
+	isp->chan_dg = NULL;
+	isp->chan_bh = NULL;
+	isp->chan_bt = NULL;
+	isp->chan_sm = NULL;
+	isp->chan_it = NULL;
+	isp->num_ipc_chans = 0;
 }
 
 static int isp_fill_channel_info(struct apple_isp *isp)
@@ -1526,3 +1541,263 @@ bool apple_isp_firmware_halt(struct apple_isp *isp)
 				 msecs_to_jiffies(500));
 	return forced;
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST) && !defined(MODULE)
+/*
+ * KUnit tests for Apple ISP firmware channel and surface lifecycle cleanup,
+ * built into isp-fw.c.
+ */
+
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/iommu.h>
+#include <linux/sizes.h>
+
+struct isp_fw_test_iommu {
+	struct iommu_domain domain;
+};
+
+static int isp_fw_test_map_pages(struct iommu_domain *domain,
+				 unsigned long iova, phys_addr_t paddr,
+				 size_t pgsize, size_t pgcount, int prot,
+				 gfp_t gfp, size_t *mapped)
+{
+	*mapped = pgsize * pgcount;
+	return 0;
+}
+
+static size_t isp_fw_test_unmap_pages(struct iommu_domain *domain,
+				      unsigned long iova, size_t pgsize,
+				      size_t pgcount,
+				      struct iommu_iotlb_gather *gather)
+{
+	return pgsize * pgcount;
+}
+
+static const struct iommu_domain_ops isp_fw_test_iommu_ops = {
+	.map_pages = isp_fw_test_map_pages,
+	.unmap_pages = isp_fw_test_unmap_pages,
+};
+
+static const struct apple_isp_hw isp_fw_test_hw = {
+	.gen = ISP_GEN_T8103,
+	.fw_abi = ISP_FW_ABI_LEGACY,
+};
+
+static void isp_fw_test_destroy_iovas(void *data)
+{
+	mtree_destroy(data);
+}
+
+static struct apple_isp *isp_fw_test_alloc(struct kunit *test, u32 **gpio_regs,
+					   struct isp_surf **ipc_surf_out)
+{
+	struct isp_fw_test_iommu *fake;
+	struct apple_isp *isp;
+	struct isp_surf *ipc_surf;
+	u32 *gpio;
+
+	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+
+	isp->dev = kunit_device_register(test, "apple-isp-fw-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	isp->hw = &isp_fw_test_hw;
+	isp->shift = PAGE_SHIFT;
+	isp->fw_iova_mask = GENMASK_ULL(31, 0);
+	isp->fw.heap_top = SZ_1M;
+	isp->iova_size = SZ_1M;
+	mt_init_flags(&isp->iovas, MT_FLAGS_ALLOC_RANGE);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, isp_fw_test_destroy_iovas,
+						  &isp->iovas),
+			0);
+	INIT_LIST_HEAD(&isp->gc);
+	INIT_LIST_HEAD(&isp->gc_released);
+	mutex_init(&isp->gc_lock);
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+	fake->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	fake->domain.ops = &isp_fw_test_iommu_ops;
+	fake->domain.pgsize_bitmap = PAGE_SIZE | SZ_16K;
+	fake->domain.geometry.aperture_end = ~0ULL;
+	isp->domain = &fake->domain;
+
+	gpio = kunit_kcalloc(test, 16, sizeof(*gpio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, gpio);
+	isp->gpio = (void __iomem *)gpio;
+	if (gpio_regs)
+		*gpio_regs = gpio;
+
+	if (ipc_surf_out) {
+		ipc_surf = kunit_kzalloc(test, sizeof(*ipc_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ipc_surf);
+		ipc_surf->iova = 0x100000;
+		ipc_surf->size = ISP_FIRMWARE_IPC_SIZE;
+		ipc_surf->virt = kunit_kzalloc(test, ipc_surf->size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ipc_surf->virt);
+		isp->ipc_surf = ipc_surf;
+		isp->ipc_boot_iova = ipc_surf->iova + 0x1000;
+		isp->ipc_boot_size = 0x1000;
+		*ipc_surf_out = ipc_surf;
+	}
+
+	return isp;
+}
+
+static void isp_fw_test_populate_chans(struct isp_surf *ipc_surf,
+				       unsigned int count)
+{
+	static const char *const names[7] = {
+		"TERMINAL", "IO", "DEBUG", "BUF_H2T",
+		"BUF_T2H", "SHAREDMALLOC", "IO_T2H",
+	};
+	static const u32 types[7] = {
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_COMMAND,
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_REPORT,
+		ISP_IPC_CHAN_TYPE_REPLY,
+	};
+	struct isp_chan_desc *table = ipc_surf->virt;
+
+	for (unsigned int i = 0; i < count; i++) {
+		strscpy(table[i].name, names[i], sizeof(table[i].name));
+		table[i].type = types[i];
+		table[i].src = i;
+		table[i].num = 4;
+		table[i].iova = ipc_surf->iova + 0x4000 + i * 0x1000;
+	}
+}
+
+static void isp_fw_test_free_channel_info_clears_ptrs(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct cmd_stop_key key;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	isp->num_ipc_chans = 7;
+	isp_fw_test_populate_chans(ipc_surf, 7);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = lower_32_bits(ipc_surf->iova);
+	gpio[ISP_GPIO_1 / sizeof(u32)] = upper_32_bits(ipc_surf->iova);
+
+	KUNIT_ASSERT_EQ(test, isp_fill_channel_info(isp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_tm);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_io);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_dg);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_sm);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_it);
+
+	isp_free_channel_info(isp);
+
+	KUNIT_EXPECT_NULL(test, isp->ipc_chans);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+	KUNIT_EXPECT_NULL(test, isp->chan_tm);
+	KUNIT_EXPECT_NULL(test, isp->chan_io);
+	KUNIT_EXPECT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_NULL(test, isp->chan_bh);
+	KUNIT_EXPECT_NULL(test, isp->chan_bt);
+	KUNIT_EXPECT_NULL(test, isp->chan_sm);
+	KUNIT_EXPECT_NULL(test, isp->chan_it);
+
+	/* Only call stop_key_get once chan_dg is cleared to avoid UAF. */
+	KUNIT_ASSERT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_EQ(test, isp_cmd_stop_key_get(isp, &key), -ENODEV);
+}
+
+static void isp_fw_test_fill_channel_partial_failure_clears_ptrs(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	isp->num_ipc_chans = 6;
+	isp_fw_test_populate_chans(ipc_surf, 6);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = lower_32_bits(ipc_surf->iova);
+	gpio[ISP_GPIO_1 / sizeof(u32)] = upper_32_bits(ipc_surf->iova);
+
+	KUNIT_EXPECT_EQ(test, isp_fill_channel_info(isp), -EIO);
+	KUNIT_EXPECT_NULL(test, isp->ipc_chans);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+	KUNIT_EXPECT_NULL(test, isp->chan_tm);
+	KUNIT_EXPECT_NULL(test, isp->chan_io);
+	KUNIT_EXPECT_NULL(test, isp->chan_dg);
+	KUNIT_EXPECT_NULL(test, isp->chan_bh);
+	KUNIT_EXPECT_NULL(test, isp->chan_bt);
+	KUNIT_EXPECT_NULL(test, isp->chan_sm);
+	KUNIT_EXPECT_NULL(test, isp->chan_it);
+}
+
+static void isp_fw_test_stage2_invalid_count_preserves_state(struct kunit *test)
+{
+	struct isp_surf *ipc_surf;
+	struct apple_isp *isp;
+	u32 *gpio;
+
+	isp = isp_fw_test_alloc(test, &gpio, &ipc_surf);
+	gpio[ISP_GPIO_0 / sizeof(u32)] = ISP_IPC_MAX_CHANNELS + 1;
+	gpio[ISP_GPIO_1 / sizeof(u32)] = 0;
+
+	KUNIT_EXPECT_EQ(test, isp_firmware_boot_stage2(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+
+	/* Valid count but out-of-range args_offset must not leave num_ipc_chans set. */
+	gpio[ISP_GPIO_0 / sizeof(u32)] = 7;
+	gpio[ISP_GPIO_1 / sizeof(u32)] = 0xffffffff;
+
+	KUNIT_EXPECT_EQ(test, isp_firmware_boot_stage2(isp), -EIO);
+	KUNIT_EXPECT_EQ(test, isp->num_ipc_chans, 0);
+}
+
+static void isp_fw_test_surface_cleanup_clears_ptrs(struct kunit *test)
+{
+	struct apple_isp *isp;
+
+	isp = isp_fw_test_alloc(test, NULL, NULL);
+
+	KUNIT_ASSERT_EQ(test, apple_isp_alloc_firmware_surface(isp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ipc_surf);
+	KUNIT_ASSERT_NOT_NULL(test, isp->data_surf);
+
+	apple_isp_free_firmware_surface(isp);
+
+	KUNIT_EXPECT_NULL(test, isp->ipc_surf);
+	KUNIT_EXPECT_NULL(test, isp->data_surf);
+	KUNIT_EXPECT_NULL(test, isp->main_tail_surf);
+
+	/* Safe idempotent free once pointers are cleared. */
+	KUNIT_ASSERT_NULL(test, isp->ipc_surf);
+	KUNIT_ASSERT_NULL(test, isp->data_surf);
+	apple_isp_free_firmware_surface(isp);
+
+	/* Force data_surf allocation failure after ipc_surf succeeds. */
+	isp->iova_size = ISP_FIRMWARE_IPC_SIZE;
+	KUNIT_EXPECT_EQ(test, apple_isp_alloc_firmware_surface(isp), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, isp->ipc_surf);
+	KUNIT_EXPECT_NULL(test, isp->data_surf);
+	KUNIT_EXPECT_NULL(test, isp->main_tail_surf);
+}
+
+static struct kunit_case apple_isp_fw_test_cases[] = {
+	KUNIT_CASE(isp_fw_test_free_channel_info_clears_ptrs),
+	KUNIT_CASE(isp_fw_test_fill_channel_partial_failure_clears_ptrs),
+	KUNIT_CASE(isp_fw_test_stage2_invalid_count_preserves_state),
+	KUNIT_CASE(isp_fw_test_surface_cleanup_clears_ptrs),
+	{}
+};
+
+static struct kunit_suite apple_isp_fw_test_suite = {
+	.name = "apple-isp-fw",
+	.test_cases = apple_isp_fw_test_cases,
+};
+
+kunit_test_suite(apple_isp_fw_test_suite);
+#endif

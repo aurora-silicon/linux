@@ -14,6 +14,7 @@
 #include "t6050-atc2-usb4.dtsi"
 #include "t6050-studio-audio.dtsi"
 #include "t6050-j775d-front.dtsi"
+#include "t6050-j775d-front-display.dtsi"
 
 / {
 	compatible = "apple,j775d", "apple,t6050", "apple,arm-platform";
@@ -95,6 +96,8 @@
  */
 #define T6050_DESKTOP_HPM1_LABEL "USB-C Back-right-middle"
 #define T6050_DESKTOP_HPM2_LABEL "USB-C Back-left-middle"
+/* The boot loader writes every engine's USB-C routes, dcpext0's included (below). */
+#define T6050_DESKTOP_LOADER_ROUTES
 #include "t6050-desktop.dtsi"
 
 /*
@@ -440,6 +443,22 @@
 
 /* Rear USB-C port 4 (HPM3, "back-left"): ATC3, and its USB4/Thunderbolt router */
 &atc3_phy {
+	/* t6050-die0.dtsi's windows, and the DP IN pixel clock sources for the USB4 tunnels */
+	reg = <0x3 0x8b000000 0x0 0x2c000>,
+	      <0x3 0x8aa90000 0x0 0x4000>,
+	      <0x3 0x8a800000 0x0 0x4000>,
+	      <0x3 0x8b200000 0x0 0x4000>,
+	      <0x3 0x8b244000 0x0 0x4000>,
+	      <0x3 0x88000000 0x0 0x8000>,
+	      <0x3 0x88020000 0x0 0x4000>,
+	      <0x3 0x8b250000 0x0 0x4000>,
+	      <0x3 0x8b140000 0x0 0x4000>,
+	      <0x3 0x8b0c0000 0x0 0x10000>,
+	      <0x3 0x8aa84000 0x0 0x4000>,
+	      <0x2 0x80000078 0x0 0x10>;
+	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
+		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
+		    "dp-clock-source";
 	power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>, <&ps_atc3_phymxwrap>,
 			<&ps_atc3_usb>, <&ps_atc3_common_dp_0>, <&ps_atc3_common_dp_1>,
 			<&ps_atc3_common_dp_2>, <&ps_atc3_common_dp_3>;
@@ -636,10 +655,19 @@
 };
 
 /*
- * The other three die-0 external display engines (dcpext1..3). The shared
- * properties live in t6050-peripherals.dtsi; each empty typec-routes container
- * asks the boot loader to write the engine's USB-C display routes from the ADT.
+ * The four die-0 external display engines (dcpext0..3), which reach the four rear USB-C ports. The
+ * shared properties live in t6050-peripherals.dtsi; each empty typec-routes container asks the
+ * boot loader to write the engine's USB-C display routes from the ADT.
  */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
 &dcpext1 {
 	apple,connector-type = "USB-C";
 
@@ -667,7 +695,12 @@
 	};
 };
 
-#include "t6050-j775d-gpu.dtsi"
+#include "t6050-gpu.dtsi"
+
+/* The M5 Ultra's GPU is the G17D (J775DAP 27.0 ADT). */
+&sgx {
+	compatible = "apple,agx-g17d", "apple,agx-g17s";
+};
 
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
@@ -681,16 +714,6 @@
 
 &atc0_typec {
 	label = "USB-C Back-right";
-};
-
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
 &ps_atc3_cio {

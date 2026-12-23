@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	kunit-dart-clients {
+		input: input-iommu {
+			#iommu-cells = <1>;
+		};
+
+		radio: radio-iommu {
+			#iommu-cells = <1>;
+		};
+
+		other: other-iommu {
+			#iommu-cells = <1>;
+		};
+
+		firmware: firmware-iommu {
+			#iommu-cells = <1>;
+			apple,dma-range = <0x100 0 0x10 0>;
+		};
+
+		display: display-iommu {
+			#iommu-cells = <1>;
+			apple,dma-range = <0x100 0 0x10 0>;
+		};
+
+		dcp {
+			compatible = "apple,dcp";
+			iommus = <&firmware 23>;
+
+			piodma {
+				iommus = <&display 16>;
+			};
+		};
+
+		legacy {
+			dcp {
+				compatible = "apple,dcp";
+				iommus = <&firmware 23>;
+
+				piodma {
+					iommus = <&other 16>;
+				};
+			};
+		};
+
+		mtp {
+			compatible = "apple,t8132-mtp";
+			iommus = <&input 0>;
+		};
+
+		inactive-mtp {
+			compatible = "apple,t8132-mtp";
+			iommus = <&other 0>;
+			status = "disabled";
+		};
+
+		host {
+			compatible = "apple,t8132-pcie";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			iommu-map = <0x200 &other 1 1>, <0x300 &radio 1 2>;
+			iommu-map-mask = <0xffff>;
+
+			port@800 {
+				reg = <0x800 0 0 0 0>;
+				bus-range = <2 2>;
+			};
+
+			port@0 {
+				reg = <0 0 0 0 0>;
+				bus-range = <3 3>;
+			};
+		};
+	};
+};

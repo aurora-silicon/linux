@@ -25,6 +25,9 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
+#include <media/media-device.h>
+#include <media/media-request.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-v4l2.h>
@@ -133,8 +136,8 @@ static void asc_test_ratio(struct kunit *test)
 
 static void asc_test_formats(struct kunit *test)
 {
-	const struct asc_format *f;
-	unsigned int i;
+	const struct asc_format *f, *other;
+	unsigned int i, j;
 
 	f = asc_find_format(V4L2_PIX_FMT_NV12M);
 	KUNIT_ASSERT_NOT_NULL(test, f);
@@ -143,10 +146,33 @@ static void asc_test_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->sampling, 0x6);
 	KUNIT_EXPECT_EQ(test, f->swizzle, 0x03000102);
 
-	f = asc_find_format(V4L2_PIX_FMT_ARGB32);
+	f = asc_find_format(V4L2_PIX_FMT_ABGR32);
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_EXPECT_EQ(test, f->code, 0x1e);
 	KUNIT_EXPECT_EQ(test, f->swizzle, 0x03020100);
+	KUNIT_EXPECT_TRUE(test, f->alpha);
+	KUNIT_EXPECT_FALSE(test, f->msr23_only);
+
+	f = asc_find_format(V4L2_PIX_FMT_XBGR32);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, f->code, 0x1e);
+	KUNIT_EXPECT_EQ(test, f->swizzle, 0x03020100);
+	KUNIT_EXPECT_FALSE(test, f->alpha);
+	KUNIT_EXPECT_FALSE(test, f->msr23_only);
+
+	f = asc_find_format(V4L2_PIX_FMT_ARGB32);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, f->code, 0x1e);
+	KUNIT_EXPECT_EQ(test, f->swizzle, 0x00010203);
+	KUNIT_EXPECT_TRUE(test, f->alpha);
+	KUNIT_EXPECT_FALSE(test, f->msr23_only);
+
+	f = asc_find_format(V4L2_PIX_FMT_XRGB32);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, f->code, 0x1e);
+	KUNIT_EXPECT_EQ(test, f->swizzle, 0x00010203);
+	KUNIT_EXPECT_FALSE(test, f->alpha);
+	KUNIT_EXPECT_FALSE(test, f->msr23_only);
 
 	KUNIT_EXPECT_NULL(test, asc_find_format(V4L2_PIX_FMT_YUYV));
 
@@ -155,17 +181,34 @@ static void asc_test_formats(struct kunit *test)
 		KUNIT_EXPECT_LE(test, f->planes, 2);
 		KUNIT_EXPECT_EQ(test, f->yuv, f->layout != 0x1);
 		KUNIT_EXPECT_EQ(test, f->planes == 2, f->yuv);
+
+		/* Direct-MMIO swizzle words must be valid 4-channel bijections. */
+		if (!f->msr23_only) {
+			u32 seen = 0;
+
+			for (j = 0; j < 4; j++) {
+				u32 ch = (f->swizzle >> (8 * j)) & 0xff;
+
+				KUNIT_EXPECT_LT(test, ch, 4U);
+				if (ch < 4)
+					seen |= BIT(ch);
+			}
+			KUNIT_EXPECT_EQ(test, seen, 0xfU);
+		}
+
+		for (j = i + 1; (other = asc_format_by_index(j)); j++)
+			KUNIT_EXPECT_NE(test, f->fourcc, other->fourcc);
 	}
 }
 
 
 /*
  * Final register state of three jobs as the engine was driven on macOS
- * (1920x1080, same size): NV12 BT.709 limited -> ARGB32, ARGB32 -> NV12
- * BT.709 limited, P010 BT.2020 limited -> ARGB32. The CSC matrix words
+ * (1920x1080, same size): NV12 BT.709 limited -> ABGR32 (B,G,R,A), ABGR32 ->
+ * NV12 BT.709 limited, P010 BT.2020 limited -> ABGR32. The CSC matrix words
  * (0x3814..0x3834) are covered by asc_test_csc.
  */
-static const struct asc_reg asc_expect_nv12_709_argb[] = {
+static const struct asc_reg asc_expect_nv12_709_abgr[] = {
 	{ 0x00080, 0x00000001 }, { 0x0008c, 0x8000ffff }, { 0x00098, 0xfffffffe },
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00110, 0x00000094 },
 	{ 0x00124, 0x00000000 }, { 0x00180, 0x0000000c }, { 0x00184, 0x00000001 },
@@ -224,7 +267,7 @@ static const struct asc_reg asc_expect_nv12_709_argb[] = {
 	{ 0x2e310, 0x00000000 }, { 0x2e314, 0x00100008 }, { 0x2e318, 0x02550000 },
 };
 
-static const struct asc_reg asc_expect_argb_nv12_709[] = {
+static const struct asc_reg asc_expect_abgr_nv12_709[] = {
 	{ 0x00080, 0x00000001 }, { 0x0008c, 0x0000ffff }, { 0x00098, 0xfffffffe },
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00110, 0x000000b4 },
 	{ 0x00124, 0x00000000 }, { 0x00180, 0x00000001 }, { 0x00184, 0x0000001e },
@@ -281,7 +324,7 @@ static const struct asc_reg asc_expect_argb_nv12_709[] = {
 	{ 0x2e318, 0x02550000 },
 };
 
-static const struct asc_reg asc_expect_p010_2020_argb[] = {
+static const struct asc_reg asc_expect_p010_2020_abgr[] = {
 	{ 0x00080, 0x00000001 }, { 0x0008c, 0x8000ffff }, { 0x00098, 0xfffffffe },
 	{ 0x000e4, 0x00000000 }, { 0x000e8, 0x00000038 }, { 0x00110, 0x000000bc },
 	{ 0x00124, 0x00000000 }, { 0x00180, 0x0000000c }, { 0x00184, 0x00000002 },
@@ -359,12 +402,12 @@ struct asc_job_case {
 	{ _n, _s, _d, _e, _x, ARRAY_SIZE(_x) }
 
 static const struct asc_job_case asc_job_cases[] = {
-	ASC_JOB_CASE("NV12 BT.709 to ARGB32", V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_ARGB32,
-		     V4L2_YCBCR_ENC_709, asc_expect_nv12_709_argb),
-	ASC_JOB_CASE("ARGB32 to NV12 BT.709", V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_NV12M,
-		     V4L2_YCBCR_ENC_709, asc_expect_argb_nv12_709),
-	ASC_JOB_CASE("P010 BT.2020 to ARGB32", V4L2_PIX_FMT_P010, V4L2_PIX_FMT_ARGB32,
-		     V4L2_YCBCR_ENC_BT2020, asc_expect_p010_2020_argb),
+	ASC_JOB_CASE("NV12 BT.709 to ABGR32", V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_ABGR32,
+		     V4L2_YCBCR_ENC_709, asc_expect_nv12_709_abgr),
+	ASC_JOB_CASE("ABGR32 to NV12 BT.709", V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_NV12M,
+		     V4L2_YCBCR_ENC_709, asc_expect_abgr_nv12_709),
+	ASC_JOB_CASE("P010 BT.2020 to ABGR32", V4L2_PIX_FMT_P010, V4L2_PIX_FMT_ABGR32,
+		     V4L2_YCBCR_ENC_BT2020, asc_expect_p010_2020_abgr),
 };
 
 static void asc_job_case_desc(const struct asc_job_case *c, char *desc)
@@ -643,7 +686,7 @@ static void asc_test_job_rejects(struct kunit *test)
 	struct asc_job job = {
 		.src = { .fmt = asc_find_format(V4L2_PIX_FMT_NV12M), .width = 64, .height = 64,
 			 .stride = { 64, 64 } },
-		.dst = { .fmt = asc_find_format(V4L2_PIX_FMT_ARGB32), .width = 64, .height = 64,
+		.dst = { .fmt = asc_find_format(V4L2_PIX_FMT_ABGR32), .width = 64, .height = 64,
 			 .stride = { 256 * 4 } },
 	};
 
@@ -744,9 +787,9 @@ struct asc_scale_case {
 static const struct asc_scale_case asc_scale_cases[] = {
 	{ "NV12 1080p to NV12 720p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
 	  1920, 1080, 1280, 720, 0x1e3, 0x600000, 0x2aaaa8, 0x100000, 0x200000, 0xd, 0x10103 },
-	{ "NV12 1080p to ARGB32 720p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_ARGB32,
+	{ "NV12 1080p to ABGR32 720p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_ABGR32,
 	  1920, 1080, 1280, 720, 0x1e3, 0x600000, 0x2aaaa8, 0x100000, 0x100000, 0xd, 0 },
-	{ "ARGB32 360p to ARGB32 1080p", V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_ARGB32,
+	{ "ABGR32 360p to ABGR32 1080p", V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_ABGR32,
 	  640, 360, 1920, 1080, 0x61, 0x155554, 0xc00000, 0x6aaaab, 0x6aaaa8, 0xc, 0 },
 	{ "NV12 720p to NV12 1080p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
 	  1280, 720, 1920, 1080, 0x63, 0x2aaaa8, 0x600000, 0x755555, 0x6aaaa8, 0xd, 0x10103 },
@@ -860,15 +903,23 @@ static void asc_test_job_one_axis(struct kunit *test)
 }
 
 /*
- * An XRGB32 destination is programmed write for write like ARGB32: the
- * engine writes both four bytes per pixel, and a source without alpha has
- * the fill on, as macOS drives every Y'CbCr to R'G'B' job.
+ * An XBGR32/XRGB32 destination is programmed write for write like ABGR32/ARGB32
+ * respectively: the engine writes four bytes per pixel, and a source without
+ * alpha has the fill on (0x8000ffff), while an alpha-carrying source clears
+ * BIT(31) to pass alpha through.
  */
 static void asc_test_job_xrgb(struct kunit *test)
 {
 	static const u32 sources[] = {
 		V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_P010,
+		V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_XBGR32,
 		V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_XRGB32,
+	};
+	static const struct {
+		u32 alpha_dst, x_dst, swizzle;
+	} pairs[] = {
+		{ V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_XBGR32, 0x03020100 },
+		{ V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_XRGB32, 0x00010203 },
 	};
 	struct asc_reg *a, *x;
 	struct asc_csc csc;
@@ -880,42 +931,224 @@ static void asc_test_job_xrgb(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709, V4L2_QUANTIZATION_LIM_RANGE,
 					      true, &csc), 0);
 
-	for (unsigned int i = 0; i < ARRAY_SIZE(sources); i++) {
+	for (unsigned int p = 0; p < ARRAY_SIZE(pairs); p++) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(sources); i++) {
+			struct asc_job job = {
+				.src = {
+					.fmt = asc_find_format(sources[i]),
+					.width = 1280, .height = 720,
+					.dva = { 0x100000000ULL, 0x100400000ULL },
+					.stride = { 5120, 2560 },
+				},
+				.dst = {
+					.width = 1280, .height = 720,
+					.dva = { 0x200000000ULL }, .stride = { 5120 },
+				},
+				.transform_id = 0x94,
+				.msr20 = true,
+			};
+			int na, nx;
+			u32 fill = 0, wsw = 0;
+
+			KUNIT_ASSERT_NOT_NULL(test, job.src.fmt);
+			job.csc = job.src.fmt->yuv ? &csc : NULL;
+			job.dst.fmt = asc_find_format(pairs[p].alpha_dst);
+			na = asc_job_build(&job, a, ASC_JOB_MAX_WRITES);
+			job.dst.fmt = asc_find_format(pairs[p].x_dst);
+			nx = asc_job_build(&job, x, ASC_JOB_MAX_WRITES);
+			KUNIT_ASSERT_GT(test, na, 0);
+			KUNIT_ASSERT_EQ(test, nx, na);
+			for (int j = 0; j < na; j++) {
+				KUNIT_EXPECT_EQ_MSG(test, x[j].off, a[j].off,
+						    "source %p4cc -> %p4cc, write %d",
+						    &sources[i], &pairs[p].x_dst, j);
+				KUNIT_EXPECT_EQ_MSG(test, x[j].val, a[j].val,
+						    "source %p4cc -> %p4cc, reg %#x",
+						    &sources[i], &pairs[p].x_dst, a[j].off);
+				if (x[j].off == 0x8c)
+					fill = x[j].val;
+				if (x[j].off == 0x2d8)
+					wsw = x[j].val;
+			}
+			KUNIT_EXPECT_EQ_MSG(test, fill,
+					    job.src.fmt->alpha ? 0x0000ffffU : 0x8000ffffU,
+					    "source %p4cc -> %p4cc",
+					    &sources[i], &pairs[p].x_dst);
+			KUNIT_EXPECT_EQ_MSG(test, wsw, pairs[p].swizzle,
+					    "source %p4cc -> %p4cc",
+					    &sources[i], &pairs[p].x_dst);
+		}
+	}
+}
+
+/*
+ * Each side's memory words follow its own sample size: a P010 picture is
+ * marked as 16-bit samples when it is written, as it is when it is read.
+ */
+static void asc_test_job_sample_size(struct kunit *test)
+{
+	static const struct {
+		u32 src, dst;
+		u32 read[4], write[4];
+	} jobs[] = {
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
+		  { 0x08, 0x28, 0x28, 0x20 }, { 0x08, 0x28, 0x28, 0x20 } },
+		{ V4L2_PIX_FMT_P010, V4L2_PIX_FMT_NV12,
+		  { 0x0a, 0x2a, 0x2a, 0x20 }, { 0x08, 0x28, 0x28, 0x20 } },
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_P010,
+		  { 0x08, 0x28, 0x28, 0x20 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+		{ V4L2_PIX_FMT_P010, V4L2_PIX_FMT_P010,
+		  { 0x0a, 0x2a, 0x2a, 0x20 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+		{ V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_P010,
+		  { 0x08, 0x08, 0x08, 0x08 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+	};
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_csc csc;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_BT2020, V4L2_QUANTIZATION_LIM_RANGE,
+					      false, &csc), 0);
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(jobs); i++) {
+		unsigned int j = i / 2;
 		struct asc_job job = {
 			.src = {
-				.fmt = asc_find_format(sources[i]),
-				.width = 1280, .height = 720,
-				.dva = { 0x100000000ULL, 0x100400000ULL },
-				.stride = { 5120, 2560 },
+				.fmt = asc_find_format(jobs[j].src),
+				.width = 640, .height = 480,
+				.dva = { 0xf0000000U, 0xf0200000U },
+				.stride = { 2560, 2560 },
 			},
 			.dst = {
-				.width = 1280, .height = 720,
-				.dva = { 0x200000000ULL }, .stride = { 5120 },
+				.fmt = asc_find_format(jobs[j].dst),
+				.width = 640, .height = 480,
+				.dva = { 0xf1000000U, 0xf1200000U },
+				.stride = { 2560, 2560 },
 			},
-			.transform_id = 0x94,
-			.msr20 = true,
+			.msr10 = i % 2,
 		};
-		int na, nx;
-		u32 fill = 0;
+		int n;
 
-		KUNIT_ASSERT_NOT_NULL(test, job.src.fmt);
-		job.csc = job.src.fmt->yuv ? &csc : NULL;
-		job.dst.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32);
-		na = asc_job_build(&job, a, ASC_JOB_MAX_WRITES);
-		job.dst.fmt = asc_find_format(V4L2_PIX_FMT_XRGB32);
-		nx = asc_job_build(&job, x, ASC_JOB_MAX_WRITES);
-		KUNIT_ASSERT_GT(test, na, 0);
-		KUNIT_ASSERT_EQ(test, nx, na);
-		for (int j = 0; j < na; j++) {
-			KUNIT_EXPECT_EQ_MSG(test, x[j].off, a[j].off, "source %p4cc, write %d",
-					    &sources[i], j);
-			KUNIT_EXPECT_EQ_MSG(test, x[j].val, a[j].val, "source %p4cc, register %#x",
-					    &sources[i], a[j].off);
-			if (x[j].off == 0x8c)
-				fill = x[j].val;
+		if (!job.src.fmt->yuv)
+			job.csc = &csc;
+		n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		for (unsigned int k = 0; k < 4; k++) {
+			bool found;
+
+			KUNIT_EXPECT_EQ_MSG(test, t_final(w, n, 0x13810 + 4 * k, &found),
+					    jobs[j].read[k], "%p4cc -> %p4cc read word %u",
+					    &jobs[j].src, &jobs[j].dst, k);
+			KUNIT_EXPECT_TRUE(test, found);
+			KUNIT_EXPECT_EQ_MSG(test, t_final(w, n, 0x13c10 + 4 * k, &found),
+					    jobs[j].write[k], "%p4cc -> %p4cc write word %u",
+					    &jobs[j].src, &jobs[j].dst, k);
+			KUNIT_EXPECT_TRUE(test, found);
 		}
-		KUNIT_EXPECT_EQ_MSG(test, fill, job.src.fmt->alpha ? 0x0000ffffU : 0x8000ffffU,
-				    "source %p4cc", &sources[i]);
+	}
+}
+
+/*
+ * Direct-MMIO RGB byte-order crossbar swizzle (ABGR32/XBGR32 vs ARGB32/XRGB32)
+ * on both MSR10 and MSR12+, plus format negotiation isolation against MSR23.
+ */
+static void asc_test_rgb_swizzle_and_negotiation(struct kunit *test)
+{
+	static const struct {
+		u32 src, dst;
+		u32 rsw, wsw, fill;
+	} jobs[] = {
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_ABGR32, 0x03000102, 0x03020100, 0x8000ffff },
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_ARGB32, 0x03000102, 0x00010203, 0x8000ffff },
+		{ V4L2_PIX_FMT_P010, V4L2_PIX_FMT_ARGB32, 0x03000102, 0x00010203, 0x8000ffff },
+		{ V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_NV12, 0x00010203, 0x03000102, 0x0000ffff },
+		{ V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_ARGB32, 0x03020100, 0x00010203, 0x0000ffff },
+		{ V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_ABGR32, 0x00010203, 0x03020100, 0x0000ffff },
+		{ V4L2_PIX_FMT_XBGR32, V4L2_PIX_FMT_ARGB32, 0x03020100, 0x00010203, 0x8000ffff },
+		{ V4L2_PIX_FMT_XRGB32, V4L2_PIX_FMT_ABGR32, 0x00010203, 0x03020100, 0x8000ffff },
+	};
+	static const u32 mmio_rgbs[] = {
+		V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_XBGR32,
+		V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_XRGB32,
+	};
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct v4l2_pix_format_mplane pix;
+	struct asc_csc csc;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+
+	for (unsigned int msr10 = 0; msr10 < 2; msr10++) {
+		u32 rsw_reg = msr10 ? 0x1d4 : 0x1f8;
+		u32 wsw_reg = msr10 ? 0x2c0 : 0x2d8;
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(jobs); i++) {
+			struct asc_job job = {
+				.src = {
+					.fmt = asc_find_format(jobs[i].src),
+					.width = 640, .height = 480,
+					.dva = { 0xf0000000U, 0xf0200000U },
+					.stride = { 2560, 2560 },
+				},
+				.dst = {
+					.fmt = asc_find_format(jobs[i].dst),
+					.width = 640, .height = 480,
+					.dva = { 0xf1000000U, 0xf1200000U },
+					.stride = { 2560, 2560 },
+				},
+				.msr10 = !!msr10,
+			};
+			bool found;
+			int n;
+
+			KUNIT_ASSERT_NOT_NULL(test, job.src.fmt);
+			KUNIT_ASSERT_NOT_NULL(test, job.dst.fmt);
+			if (job.src.fmt->yuv != job.dst.fmt->yuv) {
+				KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709,
+								      V4L2_QUANTIZATION_LIM_RANGE,
+								      job.src.fmt->yuv, &csc), 0);
+				job.csc = &csc;
+			}
+			n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+			KUNIT_ASSERT_GT(test, n, 0);
+			KUNIT_EXPECT_EQ(test, t_final(w, n, rsw_reg, &found), jobs[i].rsw);
+			KUNIT_EXPECT_TRUE(test, found);
+			KUNIT_EXPECT_EQ(test, t_final(w, n, wsw_reg, &found), jobs[i].wsw);
+			KUNIT_EXPECT_TRUE(test, found);
+			KUNIT_EXPECT_EQ(test, t_final(w, n, 0x8c, &found), jobs[i].fill);
+			KUNIT_EXPECT_TRUE(test, found);
+		}
+	}
+
+	/* Direct-MMIO accepts all four 32-bit RGB formats; default CAPTURE is ABGR32. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(mmio_rgbs); i++) {
+		pix = (struct v4l2_pix_format_mplane){
+			.width = 640, .height = 480, .pixelformat = mmio_rgbs[i],
+		};
+		KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_ABGR32, false),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.pixelformat, mmio_rgbs[i]);
+	}
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 640, .height = 480, .pixelformat = V4L2_PIX_FMT_YUYV,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_ABGR32, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_ABGR32);
+
+	/* MSR23 keeps only ABGR32 and falls back unsupported RGB formats cleanly. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(mmio_rgbs); i++) {
+		pix = (struct v4l2_pix_format_mplane){
+			.width = 640, .height = 480, .pixelformat = mmio_rgbs[i],
+		};
+		KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_ABGR32, true),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_ABGR32);
+
+		pix = (struct v4l2_pix_format_mplane){
+			.width = 640, .height = 480, .pixelformat = mmio_rgbs[i],
+		};
+		KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12M, true), 0);
+		KUNIT_EXPECT_EQ(test, pix.pixelformat,
+				mmio_rgbs[i] == V4L2_PIX_FMT_ABGR32 ?
+				(u32)V4L2_PIX_FMT_ABGR32 : (u32)V4L2_PIX_FMT_NV12);
 	}
 }
 
@@ -1290,7 +1523,6 @@ static void asc_test_msr23_height_and_enc_rejects(struct kunit *test)
 static void asc_test_job_msr23_only_and_scale_overflow(struct kunit *test)
 {
 	static const u32 msr23_fourccs[] = {
-		V4L2_PIX_FMT_ABGR32,
 		V4L2_PIX_FMT_NV16,
 		V4L2_PIX_FMT_NV24,
 		V4L2_PIX_FMT_GREY,
@@ -1305,7 +1537,7 @@ static void asc_test_job_msr23_only_and_scale_overflow(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(msr23_fourccs); i++) {
 		const struct asc_format *f = asc_find_format(msr23_fourccs[i]);
-		const struct asc_format *rgb = asc_find_format(V4L2_PIX_FMT_ARGB32);
+		const struct asc_format *rgb = asc_find_format(V4L2_PIX_FMT_ABGR32);
 		struct asc_job job = {
 			.src = { .fmt = f, .width = 64, .height = 64, .stride = { 256, 256 } },
 			.dst = { .fmt = rgb, .width = 64, .height = 64, .stride = { 256 } },
@@ -1444,7 +1676,7 @@ static void asc_test_msr23_stride_and_region_bounds(struct kunit *test)
 static void asc_test_job_stride_and_align_bounds(struct kunit *test)
 {
 	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
-	const struct asc_format *argb = asc_find_format(V4L2_PIX_FMT_ARGB32);
+	const struct asc_format *argb = asc_find_format(V4L2_PIX_FMT_ABGR32);
 	const struct asc_format *nv12 = asc_find_format(V4L2_PIX_FMT_NV12);
 	const struct asc_format *p010 = asc_find_format(V4L2_PIX_FMT_P010);
 	const struct asc_format *l8v0 = asc_find_format(V4L2_PIX_FMT_APPLE_L8V0);
@@ -1616,7 +1848,7 @@ static void asc_test_fill_al8v_yuv_colorimetry(struct kunit *test)
 	ref = (struct v4l2_pix_format_mplane){
 		.width = 640,
 		.height = 360,
-		.pixelformat = V4L2_PIX_FMT_ARGB32,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
 		.colorspace = V4L2_COLORSPACE_REC709,
 		.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT,
 		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
@@ -1748,6 +1980,223 @@ static void asc_test_msr23_lossless(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 }
 
+/*
+ * Apple Interchange (AX12, AX03) as an MSR23 source: the layout AVD writes
+ * (fill_ix_comp(): 7680x4320 10-bit has Y metadata at 41472000, CbCr at
+ * 43569152, CbCr metadata at 64305152 and ends at 64829440), the OUTPUT-only
+ * negotiation, and the RDMA format words, which take the compressed read
+ * path of the lossless formats.
+ */
+static void asc_test_msr23_interchange(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct v4l2_pix_format_mplane pix, ref;
+	struct asc_interchange_geom g;
+	struct msr23_job job = {};
+	struct msr23_built out;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	asc_interchange_geom(7680, 4320, true, &g);
+	KUNIT_EXPECT_EQ(test, g.y_pitch, 240U * 1280);
+	KUNIT_EXPECT_EQ(test, g.y_meta, 41472000U);
+	KUNIT_EXPECT_EQ(test, g.c, 43569152U);
+	KUNIT_EXPECT_EQ(test, g.c_pitch, 240U * 640);
+	KUNIT_EXPECT_EQ(test, g.c_meta, 64305152U);
+	KUNIT_EXPECT_EQ(test, g.bytes, 64829440U);
+
+	/* 1080p 8-bit: 60x34 luma tiles of 1024 bytes, metadata on a 64x64 grid */
+	asc_interchange_geom(1920, 1080, false, &g);
+	KUNIT_EXPECT_EQ(test, g.y_pitch, 61440U);
+	KUNIT_EXPECT_EQ(test, g.y_meta, 2088960U);
+	KUNIT_EXPECT_EQ(test, g.c, 2220032U);
+	KUNIT_EXPECT_EQ(test, g.c_pitch, 30720U);
+	KUNIT_EXPECT_EQ(test, g.c_meta, 3264512U);
+	KUNIT_EXPECT_EQ(test, g.bytes, 3297280U);
+	asc_interchange_geom(1920, 1080, false, NULL);
+
+	KUNIT_EXPECT_TRUE(test, msr23_format_ok(V4L2_PIX_FMT_APPLE_AX12));
+	KUNIT_EXPECT_TRUE(test, msr23_format_ok(V4L2_PIX_FMT_APPLE_AX03));
+
+	/* OUTPUT: one buffer with the whole layout */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 1920,
+		.height = 1080,
+		.pixelformat = V4L2_PIX_FMT_APPLE_AX12,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_APPLE_AX12);
+	KUNIT_EXPECT_EQ(test, pix.num_planes, (u8)1);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, g.y_pitch);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, g.bytes);
+
+	/* CAPTURE: no Interchange writer, so the default takes its place */
+	ref = pix;
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 1920,
+		.height = 1080,
+		.pixelformat = V4L2_PIX_FMT_APPLE_AX12,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_NV12);
+
+	/* the MMIO engines never offer it */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 1920,
+		.height = 1080,
+		.pixelformat = V4L2_PIX_FMT_APPLE_AX12,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12M, false), 0);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, (u32)V4L2_PIX_FMT_NV12M);
+
+	/* AX12 -> NV12: RDMA codes and compression words, tile-row pitches */
+	job.src = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.width = 1920,
+		.height = 1080,
+		.stride = { g.y_pitch, g.c_pitch },
+	};
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.planes[0], (u8)2);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x4), 0x78U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x8), 0x46U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0xc), 0x40U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x10), 0x40U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x58), g.y_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x5c), g.c_pitch);
+
+	/* a linear stride is not the tile layout */
+	job.src.stride[0] = 1920;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* AX03 -> P010: the 10-bit codes */
+	memset(img, 0, MSR23_IMG_LEN);
+	asc_interchange_geom(1920, 1080, true, &g);
+	job.src = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03,
+		.width = 1920,
+		.height = 1080,
+		.stride = { g.y_pitch, g.c_pitch },
+	};
+	msr23_pic(&job.dst, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x4), 0x7cU);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x8), 0x61U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x58), g.y_pitch);
+
+	/* never a destination */
+	job.dst = job.src;
+	msr23_pic(&job.src, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+}
+
+/* block 4, the film grain stage */
+#define T_MSR23_B4	0x1e80
+
+/*
+ * AV1 film grain on an NV12 job: the bypass bits every job had before, the
+ * parameter words, the luma scaling LUT, a luma-only grain leaving the
+ * chroma templates empty, and the AV1 ranges msr23_check() enforces.
+ */
+static void asc_test_msr23_film_grain(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct v4l2_ctrl_av1_film_grain *fg;
+	struct msr23_job job = {};
+	struct msr23_built out;
+	unsigned int i;
+	bool any = false;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+
+	/* no film grain: the stage is bypassed */
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(19) | BIT(20) | BIT(21)));
+
+	/* luma grain, flat scaling 32 to 64 over the whole range */
+	job.film_grain_en = true;
+	fg = &job.film_grain;
+	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN | V4L2_AV1_FILM_GRAIN_FLAG_OVERLAP;
+	fg->grain_seed = 0x1234;
+	fg->num_y_points = 2;
+	fg->point_y_value[0] = 0;
+	fg->point_y_value[1] = 255;
+	fg->point_y_scaling[0] = 32;
+	fg->point_y_scaling[1] = 64;
+	fg->grain_scaling_minus_8 = 3;
+	fg->ar_coeff_lag = 0;
+	fg->ar_coeff_shift_minus_6 = 1;
+	fg->cb_offset = 256;
+	fg->cr_offset = 256;
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+	/* grain_scaling_minus_8, on, cb_offset, cr_offset, luma */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6300),
+			3U | BIT(3) | 256U << 6 | 256U << 15 | BIT(25));
+	/* full range at 8 bits: 0 to 255 in the top byte of 16 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6308), 0xff00U << 16);
+	/* 15 - BitDepth, grain_seed, overlap */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6314), 7U | 0x1234U << 4 | BIT(20));
+	/* GrainMin -128, GrainMax 127 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6318), 0xff80U | 127U << 16);
+	/* LUT: 32 at 0, 64 from 255 */
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6000), 0x20202020U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x60fc) >> 24, 64U);
+	for (i = 0; i < 64 * 32; i++) {
+		any |= msr23_word(img, T_MSR23_B4 + 4 * i) != 0;
+		KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x2000 + 4 * i), 0U);
+	}
+	KUNIT_EXPECT_TRUE(test, any);
+
+	/* restricted range clipping, 10-bit: 16 to 235 and 240, GrainMin -512 */
+	memset(img, 0, MSR23_IMG_LEN);
+	msr23_pic(&job.src, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_P010, 1920, 1080, 2, 2);
+	fg->flags |= V4L2_AV1_FILM_GRAIN_FLAG_CLIP_TO_RESTRICTED_RANGE;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6308), 0x1000U | 0xeb00U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x630c), 0xf000U | 0xf000U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6310), 0x1000U | 0x1000U << 16);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6314) & GENMASK(2, 0), 5U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x6318), 0xfe00U | 511U << 16);
+
+	/* chroma scaled from luma: both chroma bits */
+	memset(img, 0, MSR23_IMG_LEN);
+	fg->flags |= V4L2_AV1_FILM_GRAIN_FLAG_CHROMA_SCALING_FROM_LUMA;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(17) | BIT(19) | BIT(20) | BIT(21)));
+
+	/* Chroma offsets have nine bits in the AV1 syntax and MSR23. */
+	fg->cb_offset = 511;
+	fg->cr_offset = 511;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+	fg->cb_offset = 512;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->cb_offset = 256;
+	fg->cr_offset = 512;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->cr_offset = 256;
+
+	/* the scaling points must strictly increase */
+	fg->point_y_value[1] = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->point_y_value[1] = 255;
+	fg->num_y_points = V4L2_AV1_MAX_NUM_Y_POINTS + 1;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->num_y_points = 2;
+	fg->ar_coeff_lag = 4;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* without APPLY_GRAIN the parameters are not looked at */
+	fg->flags = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+}
+
 static void t_expect_reg(struct kunit *test, const struct asc_reg *w, int n,
 			 u32 off, u32 val)
 {
@@ -1772,7 +2221,7 @@ static void asc_test_job_msr10(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709,
 					      V4L2_QUANTIZATION_LIM_RANGE, true, &csc), 0);
 
-	/* NV12 BT.709 -> ARGB32 (640x480, 1:1): 32-bit DMA layout shifted vs MSR12+. */
+	/* NV12 BT.709 -> ABGR32 (640x480, 1:1): 32-bit DMA layout shifted vs MSR12+. */
 	job = (struct asc_job){
 		.src = {
 			.fmt = asc_find_format(V4L2_PIX_FMT_NV12M),
@@ -1781,7 +2230,7 @@ static void asc_test_job_msr10(struct kunit *test)
 			.stride = { 640, 640 },
 		},
 		.dst = {
-			.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32),
+			.fmt = asc_find_format(V4L2_PIX_FMT_ABGR32),
 			.width = 640, .height = 480,
 			.dva = { 0xffa00000U },
 			.stride = { 640 * 4 },
@@ -1865,7 +2314,7 @@ static void asc_test_job_msr10(struct kunit *test)
 
 	/* 1-plane RGB -> RGB writes 3 plane/stride slots per side in 32-bit layout. */
 	job.src = (struct asc_image){
-		.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32),
+		.fmt = asc_find_format(V4L2_PIX_FMT_ABGR32),
 		.width = 640, .height = 480,
 		.dva = { 0xffc00000U },
 		.stride = { 2560 },
@@ -2542,6 +2991,7 @@ static void asc_test_stub_msr23_restart(struct msr23 *m)
 }
 
 static int asc_test_stub_msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+				   const struct msr23_job *job,
 				   struct vb2_buffer *src, struct vb2_buffer *dst)
 {
 	struct kunit *test = kunit_get_current_test();
@@ -2929,6 +3379,328 @@ static void asc_test_unbind_drains_job_and_defers_free(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
 }
 
+static void asc_test_free_ctrls_action(void *ctx)
+{
+	asc_kunit_free_ctrls(ctx);
+}
+
+static const struct media_device_ops asc_test_mdev_ops = {};
+
+/*
+ * Three consecutive frames on one MSR23 context: the first supplies AV1 film
+ * grain with APPLY_GRAIN, the second uses a real queued media request that
+ * omits the grain control (exercising v4l2_ctrl_request_setup/complete), and
+ * the third re-supplies the identical grain payload. Frame 1 enables block 4,
+ * frame 2 bypasses the grain stage, and frame 3 enables block 4 again.
+ */
+static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
+{
+	struct v4l2_ctrl_av1_film_grain fg = {
+		.flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN,
+		.grain_seed = 0x1234,
+		.num_y_points = 2,
+		.point_y_value = { 0, 255 },
+		.point_y_scaling = { 32, 64 },
+		.grain_scaling_minus_8 = 3,
+		.ar_coeff_lag = 0,
+		.ar_coeff_shift_minus_6 = 1,
+		.cb_offset = 256,
+		.cr_offset = 256,
+	};
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct media_device mdev = { .ops = &asc_test_mdev_ops };
+	struct v4l2_ctrl_handler *hdl;
+	struct apple_scaler_ctx *ctx;
+	struct media_request *req;
+	struct apple_scaler *asc;
+	struct v4l2_ctrl *ctrl;
+	struct msr23_job job;
+	struct msr23_built out;
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	dev = kunit_device_register(test, "asc-fg-per-frame");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	mdev.dev = dev;
+	asc = asc_kunit_alloc_dev(dev, NULL, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx = asc_kunit_alloc_ctx(asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	hdl = asc_kunit_init_msr23_ctx(ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdl);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_ctrls_action, ctx), 0);
+
+	/* Clients list the controls of a class under its heading. */
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_CODEC_STATELESS_CLASS);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	KUNIT_EXPECT_EQ(test, ctrl->type, V4L2_CTRL_TYPE_CTRL_CLASS);
+
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+
+	/* Frame 1: APPLY_GRAIN supplied -> grain stage enabled */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN, &fg),
+			0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.flags,
+			(u32)V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+
+	/* Frame 1b: non-request control persists across subsequent jobs without req */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+
+	/* Frame 2: real queued media request omitting grain control -> grain stage bypassed */
+	memset(img, 0, MSR23_IMG_LEN);
+	req = kzalloc_obj(*req);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	req->mdev = &mdev;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	atomic_inc(&mdev.num_requests);
+	INIT_LIST_HEAD(&req->objects);
+	init_waitqueue_head(&req->poll_wait);
+	spin_lock_init(&req->lock);
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	KUNIT_EXPECT_EQ(test, asc_kunit_msr23_prepare_job(ctx, req, &job), 0);
+	KUNIT_EXPECT_EQ(test, req->state, MEDIA_REQUEST_STATE_COMPLETE);
+	media_request_put(req);
+	KUNIT_EXPECT_EQ(test, atomic_read(&mdev.num_requests), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&mdev.num_request_objects), 0);
+	KUNIT_EXPECT_FALSE(test, job.film_grain_en);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
+			(u32)(BIT(19) | BIT(20) | BIT(21)));
+
+	/* Frame 2b: non-request control remains active after a grain-omitting request */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+
+	/* Invalid non-request film grain is rejected at S_EXT_CTRLS without poisoning state */
+	{
+		struct v4l2_ctrl_av1_film_grain bad = fg;
+
+		bad.ar_coeff_lag = 4;
+		KUNIT_EXPECT_EQ(test,
+				v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN,
+							  &bad),
+				-EINVAL);
+		KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+		KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+		KUNIT_EXPECT_EQ(test, (u32)job.film_grain.grain_seed, 0x1234U);
+	}
+
+	/* Frame 3: identical APPLY_GRAIN payload re-supplied -> grain stage enabled again */
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_AV1_FILM_GRAIN, &fg),
+			0);
+	KUNIT_ASSERT_EQ(test, asc_kunit_msr23_prepare_job(ctx, NULL, &job), 0);
+	KUNIT_EXPECT_TRUE(test, job.film_grain_en);
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17), (u32)BIT(17));
+}
+
+static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
+{
+	struct msr23_job job = {};
+	struct msr23_built out = {};
+	struct v4l2_ctrl_av1_film_grain *fg = &job.film_grain;
+	u32 *img;
+	u32 w;
+
+	img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1920, 1080, 1, 1);
+	job.film_grain_en = true;
+	fg->flags = V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN;
+
+	/*
+	 * Verify AV1 7.18.3.4 fixed-point reciprocal slope + bias before shift:
+	 *  - Y:  (0, 2) -> (2, 1) at x = 1 must round to 2 (not 1)
+	 *  - Cb: (0, 0) -> (12, 1) at x = 6 must round to 0 (not 1)
+	 *  - Cr: (0, 2) -> (3, 0) at x = 1 exercises negative-numerator >> 16
+	 *        (delta = -43690, (1 * delta + 32768) >> 16 = -1 -> 2 - 1 = 1)
+	 */
+	fg->num_y_points = 2;
+	fg->point_y_value[0] = 0;
+	fg->point_y_scaling[0] = 2;
+	fg->point_y_value[1] = 2;
+	fg->point_y_scaling[1] = 1;
+
+	fg->num_cb_points = 2;
+	fg->point_cb_value[0] = 0;
+	fg->point_cb_scaling[0] = 0;
+	fg->point_cb_value[1] = 12;
+	fg->point_cb_scaling[1] = 1;
+
+	fg->num_cr_points = 2;
+	fg->point_cr_value[0] = 0;
+	fg->point_cr_scaling[0] = 2;
+	fg->point_cr_value[1] = 3;
+	fg->point_cr_scaling[1] = 0;
+
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+
+	/* With no AR feedback the seed alone fixes all three windows.
+	 * Set the luma contribution to zero in both chroma predictors.
+	 */
+	fg->grain_seed = 0x1234;
+	fg->ar_coeffs_cb_plus_128[0] = 128;
+	fg->ar_coeffs_cr_plus_128[0] = 128;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4), 0xfffbffd9U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x2000), 0x00200020U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x4000), 0xfff0fff0U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x1ffc) >> 16, 0xffe8U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x3ffc), 0x000e000eU);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x5ffc), 0x003a003aU);
+
+	/* Y LUT word 0 packs entries 0..3; entry 1 is byte 1 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6000);
+	KUNIT_EXPECT_EQ(test, (w >> 0) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 8) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 1U);
+
+	/* Cb LUT word 1 packs entries 4..7; entry 6 is byte 2 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6100 + 4);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 0U);
+
+	/* Cr LUT word 0 packs entries 0..3; entry 1 is byte 1 */
+	w = msr23_word(img, T_MSR23_B4 + 0x6200);
+	KUNIT_EXPECT_EQ(test, (w >> 0) & 0xff, 2U);
+	KUNIT_EXPECT_EQ(test, (w >> 8) & 0xff, 1U);
+	KUNIT_EXPECT_EQ(test, (w >> 16) & 0xff, 1U);
+	KUNIT_EXPECT_EQ(test, (w >> 24) & 0xff, 0U);
+}
+
+static void asc_test_msr23_unaligned_linear_stride(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct v4l2_pix_format_mplane pix;
+	struct msr23_job job = {};
+	struct msr23_built out;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	/* Default (bytesperline=0) aligns up to 16 bytes on MSR23 */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	/* Caller-supplied unaligned NV12 width*1 stride is preserved */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 854 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 854U * 480U * 3U / 2U);
+
+	/* Too-small, odd, or >2 GiB NV12 stride falls back to aligned default */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 800 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 855 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.plane_fmt = { { .bytesperline = 4U * 1024U * 1024U } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 864U);
+
+	/* Caller-supplied unaligned P010 width*2 stride is preserved; non-4B falls back */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_P010,
+		.plane_fmt = { { .bytesperline = 1708 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1708U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 1708U * 480U * 3U / 2U);
+
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_P010,
+		.plane_fmt = { { .bytesperline = 1710 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 1712U);
+
+	/* ABGR32 requires 4-byte pixel alignment */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_ABGR32,
+		.plane_fmt = { { .bytesperline = 3418 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 3424U);
+
+	/* Multi-planar NV12M unaligned strides are preserved */
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 854,
+		.height = 480,
+		.pixelformat = V4L2_PIX_FMT_NV12M,
+		.plane_fmt = { { .bytesperline = 854 }, { .bytesperline = 854 } },
+	};
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&pix, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 854U * 480U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].bytesperline, 854U);
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[1].sizeimage, 854U * 240U);
+
+	/* msr23_build accepts unaligned 854-wide NV12 and P010 strides */
+	job.src = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_NV12,
+		.width = 854,
+		.height = 480,
+		.stride = { 854, 854 },
+	};
+	job.dst = (struct msr23_pic){
+		.fourcc = V4L2_PIX_FMT_P010,
+		.width = 854,
+		.height = 480,
+		.stride = { 1708, 1708 },
+	};
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+}
+
 /* buf_prepare: OUTPUT data_offset and payload checks, all planes before any update. */
 struct asc_prep_case {
 	const char *name;
@@ -2939,6 +3711,11 @@ struct asc_prep_case {
 };
 
 static const struct asc_prep_case asc_prep_cases[] = {
+	{ "ABGR32 MMAP", V4L2_PIX_FMT_ABGR32, false, VB2_MEMORY_MMAP, 2568 },
+	{ "ABGR32 DMABUF", V4L2_PIX_FMT_ABGR32, false, VB2_MEMORY_DMABUF, 2568 },
+	{ "ABGR32 MSR23 MMAP", V4L2_PIX_FMT_ABGR32, true, VB2_MEMORY_MMAP, 2568 },
+	{ "XBGR32 MMAP", V4L2_PIX_FMT_XBGR32, false, VB2_MEMORY_MMAP, 2568 },
+	{ "XBGR32 DMABUF", V4L2_PIX_FMT_XBGR32, false, VB2_MEMORY_DMABUF, 2568 },
 	{ "ARGB32 MMAP", V4L2_PIX_FMT_ARGB32, false, VB2_MEMORY_MMAP, 2568 },
 	{ "ARGB32 DMABUF", V4L2_PIX_FMT_ARGB32, false, VB2_MEMORY_DMABUF, 2568 },
 	{ "XRGB32 MMAP", V4L2_PIX_FMT_XRGB32, false, VB2_MEMORY_MMAP, 2568 },
@@ -3335,6 +4112,118 @@ static void asc_test_prepare_vb2_padded(struct kunit *test)
 	}
 }
 
+static void asc_test_msr23_live_selection(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-scaler-sel");
+	struct asc_test_m2m_priv *priv;
+	struct apple_scaler *asc;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct v4l2_pix_format_mplane *src, *dst;
+	struct vb2_queue *src_vq;
+	struct v4l2_selection s;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+
+	src = asc_kunit_q_fmt(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	dst = asc_kunit_q_fmt(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	src->width = 1920;
+	src->height = 1080;
+	src->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(src, NULL, V4L2_PIX_FMT_NV12, true), 0);
+	dst->width = 1920;
+	dst->height = 1080;
+	dst->pixelformat = V4L2_PIX_FMT_NV12;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(dst, src, V4L2_PIX_FMT_NV12, true), 0);
+
+	/* Reset crop and compose to full 1080p before streaming. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 0, 0, 1920, 1080 },
+	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.target = V4L2_SEL_TGT_COMPOSE,
+		.r = { 0, 0, 1920, 1080 },
+	};
+	KUNIT_ASSERT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* Mark OUTPUT queue streaming: live crop updates must work. */
+	src_vq = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_vq->streaming = 1;
+
+	/* 1.5x zoom crop (1280x720) with odd input rounded to even. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 321, 181, 1279, 719 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 320);
+	KUNIT_EXPECT_EQ(test, s.r.top, 180);
+	KUNIT_EXPECT_EQ(test, s.r.width, 1280U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 720U);
+
+	/* 4x zoom crop (480x270) is at the MSR23 ratio limit and succeeds. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 720, 404, 480, 270 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), 0);
+
+	/* >4x zoom crop (400x224) is rejected and keeps the previous 480x270 crop. */
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+		.r = { 760, 428, 400, 224 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -EINVAL);
+
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.target = V4L2_SEL_TGT_CROP,
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_g_selection(ctx, &s), 0);
+	KUNIT_EXPECT_EQ(test, s.r.left, 720);
+	KUNIT_EXPECT_EQ(test, s.r.top, 404);
+	KUNIT_EXPECT_EQ(test, s.r.width, 480U);
+	KUNIT_EXPECT_EQ(test, s.r.height, 270U);
+
+	/* Partial compose on lossless AL8V output is rejected while streaming. */
+	dst->pixelformat = V4L2_PIX_FMT_APPLE_L8V0;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(dst, src, V4L2_PIX_FMT_APPLE_L8V0, true), 0);
+	s = (struct v4l2_selection){
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.target = V4L2_SEL_TGT_COMPOSE,
+		.r = { 64, 64, 1280, 720 },
+	};
+	KUNIT_EXPECT_EQ(test, asc_kunit_s_selection(ctx, &s), -EINVAL);
+	src_vq->streaming = 0;
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -3346,6 +4235,8 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_lossless_geom),
 	KUNIT_CASE(asc_test_job_lossless),
 	KUNIT_CASE(asc_test_job_xrgb),
+	KUNIT_CASE(asc_test_job_sample_size),
+	KUNIT_CASE(asc_test_rgb_swizzle_and_negotiation),
 	KUNIT_CASE(asc_test_filters),
 	KUNIT_CASE_PARAM(asc_test_job_scaled, asc_scale_gen_params),
 	KUNIT_CASE(asc_test_job_one_axis),
@@ -3361,6 +4252,11 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_job_stride_and_align_bounds),
 	KUNIT_CASE(asc_test_fill_al8v_yuv_colorimetry),
 	KUNIT_CASE(asc_test_msr23_lossless),
+	KUNIT_CASE(asc_test_msr23_interchange),
+	KUNIT_CASE(asc_test_msr23_film_grain),
+	KUNIT_CASE(asc_test_msr23_film_grain_per_frame),
+	KUNIT_CASE(asc_test_msr23_film_grain_scaling_lut),
+	KUNIT_CASE(asc_test_msr23_unaligned_linear_stride),
 	KUNIT_CASE(asc_test_job_msr10),
 	KUNIT_CASE(asc_test_watchdog_armed_before_start),
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
@@ -3373,6 +4269,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
+	KUNIT_CASE(asc_test_msr23_live_selection),
 	{}
 };
 

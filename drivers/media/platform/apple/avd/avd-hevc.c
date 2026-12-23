@@ -440,18 +440,22 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
 		push(0, "cm3_mark_end_section");
 }
 
+static bool avd_hevc_slice_weighted(const struct v4l2_ctrl_hevc_pps *pps,
+				    const struct v4l2_ctrl_hevc_slice_params *sl)
+{
+	return ((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED) &&
+		sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) ||
+	       ((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED) &&
+		sl->slice_type == V4L2_HEVC_SLICE_TYPE_B);
+}
+
 static void stream_weights(struct avd_ctx *ctx, struct avd_hevc_run *run,
 			   const struct v4l2_ctrl_hevc_slice_params *sl)
 {
 	int luma_weight_denom, chroma_weight_denom;
 	u8 chroma_log2_weight_denom;
-	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	const struct v4l2_hevc_pred_weight_table *pred = &sl->pred_weight_table;
-	bool has_luma_weights =
-		((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED) &&
-		 sl->slice_type == V4L2_HEVC_SLICE_TYPE_P) ||
-		((pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED) &&
-		 sl->slice_type == V4L2_HEVC_SLICE_TYPE_B);
+	bool has_luma_weights = avd_hevc_slice_weighted(run->pps, sl);
 
 	const s8(*delta_chroma_weights)[2];
 	const s8(*chroma_offsets)[2];
@@ -1190,6 +1194,18 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 				return -EINVAL;
 		}
 
+		/* Both denominators are 0 to 7 (7.4.7.3); the core does not check. */
+		if (avd_hevc_slice_weighted(pps, sl)) {
+			const struct v4l2_hevc_pred_weight_table *pred =
+				&sl->pred_weight_table;
+			int chroma = pred->luma_log2_weight_denom +
+				     pred->delta_chroma_log2_weight_denom;
+
+			if (pred->luma_log2_weight_denom > 7 || chroma < 0 ||
+			    chroma > 7)
+				return -EINVAL;
+		}
+
 		to = tiles ? sl->num_entry_point_offsets + 1 : 1;
 		if (tiles && (sl->num_entry_point_offsets >
 				      num_entry_points - ep ||
@@ -1225,7 +1241,11 @@ VISIBLE_IF_KUNIT int
 avd_hevc_validate_sps_fmt(struct avd_ctx *ctx,
 			  const struct v4l2_ctrl_hevc_sps *sps)
 {
-	if (!sps->pic_width_in_luma_samples || !sps->pic_height_in_luma_samples)
+	/*
+	 * 0x0 is the value the control starts with. A client may write it
+	 * back; avd_hevc_check_sps_geometry() refuses to decode with it.
+	 */
+	if (!sps->pic_width_in_luma_samples != !sps->pic_height_in_luma_samples)
 		return -EINVAL;
 	if (sps->pic_width_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.width ||
 	    sps->pic_height_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.height)

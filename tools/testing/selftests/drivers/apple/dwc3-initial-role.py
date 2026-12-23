@@ -105,7 +105,7 @@ struct dwc3 {
     u32 current_dr_role, gctl, dctl;
     unsigned num_usb2_ports, num_usb3_ports;
 };
-struct properties { bool xhci_run_in_s2idle; };
+struct properties { bool xhci_run_in_s2idle, usb3_hub_no_u1; };
 struct dwc3_probe_data {
     struct dwc3 *dwc;
     void *res;
@@ -128,7 +128,7 @@ struct dwc3_apple {
     enum dwc3_apple_sleep_phase sleep_phase;
 };
 enum phy_mode { PHY_MODE_INVALID, PHY_MODE_USB_HOST, PHY_MODE_USB_DEVICE };
-static bool j713=true, stall_reset=true, io_ready;
+static bool stall_reset=true, io_ready;
 static unsigned role_writes, dctl_writes, core_calls, releases, mode_at_init, dr_mode_at_init;
 static u32 cio[64];
 static unsigned cio_writes, tunable_calls, rpm_gets;
@@ -136,7 +136,6 @@ static bool syscore;
 static int stop_error;
 static int fake_dev_err_probe(int error) { return error; }
 static void fake_guard(void *p) { (void)p; }
-static bool of_machine_is_compatible(const char *s) { return j713 && !strcmp(s,"apple,j713"); }
 static void msleep(unsigned n) { (void)n; }
 static void udelay(unsigned n) { (void)n; }
 static u32 dwc3_readl(struct dwc3 *d,u32 off)
@@ -201,11 +200,6 @@ err_free_event_buffers:
     return ret;
 }
 '''
-    # The board selection comes from <linux/soc/apple/t8132.h>.
-    t8132 = (root / "include/linux/soc/apple/t8132.h").read_text()
-    for name in ["apple_t8132_air", "apple_t8132_pro_mini_imac",
-                 "apple_t8132_usb_host_first"]:
-        program += function(t8132,name)
     for name in ["dwc3_apple_syscore", "dwc3_apple_set_ptrcap", "dwc3_apple_host_before_core_init",
                  "dwc3_apple_core_probe", "dwc3_apple_core_init"]:
         program += function(apple,name)
@@ -221,7 +215,7 @@ static void clean(void)
     dev=(struct device){ .of_node="apple,t8132-dwc3", .host_only=true };
     a=(struct dwc3_apple){ .dev=&dev, .hw=&dwc3_apple_t8132_hw, .state=DWC3_APPLE_PROBE_PENDING, .apple_regs=cio };
     a.dwc.gctl=0xa5a50000;
-    j713=stall_reset=true; io_ready=false;
+    stall_reset=true; io_ready=false;
     role_writes=dctl_writes=core_calls=releases=mode_at_init=dr_mode_at_init=0;
     cio_writes=tunable_calls=rpm_gets=0; syscore=false; stop_error=0; memset(cio,0xa5,sizeof(cio));
 }
@@ -241,8 +235,9 @@ int main(void)
     puts("ok 2 - subsequent physical-reset session restores HOST before core init");
     clean(); dev.of_node="apple,t8103-dwc3"; a.hw=&dwc3_apple_t8103_hw; stall_reset=false;
     assert(!dwc3_apple_core_init(&a,DWC3_APPLE_HOST) && !role_writes && dctl_writes==1);
-    clean(); j713=false; stall_reset=false;
-    assert(!dwc3_apple_core_init(&a,DWC3_APPLE_HOST) && !role_writes && dctl_writes==1);
+    /* The matched controller alone selects the sequence, even in dual-role mode. */
+    clean(); dev.host_only=false;
+    assert(!dwc3_apple_core_init(&a,DWC3_APPLE_HOST) && role_writes==1 && !dctl_writes);
     clean(); dev.host_only=false;
     assert(dwc3_apple_core_init(&a,DWC3_APPLE_DEVICE)==-ETIMEDOUT);
     assert(!role_writes && dctl_writes==1 && releases==1 && a.state==DWC3_APPLE_PROBE_PENDING);
@@ -277,11 +272,11 @@ int main(void)
     assert(dwc3_apple_core_start(&a,DWC3_APPLE_DEVICE)==-ETIMEDOUT && !cio_writes);
     clean(); dev.host_only=false; stall_reset=false;
     assert(!dwc3_apple_core_start(&a,DWC3_APPLE_DEVICE) && !cio_writes);
-    clean(); j713=false; stall_reset=false;
-    assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && !cio_writes);
+    clean(); dev.host_only=false;
+    assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && cio_writes==5);
     clean(); dev.of_node="apple,t8103-dwc3"; a.hw=&dwc3_apple_t8103_hw; stall_reset=false;
     assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && cio_writes==5);
-    puts("ok 6 - J713 native CIO values after core admission, old and device paths preserved");
+    puts("ok 6 - host-first CIO values after core admission, old and device paths preserved");
     return 0;
 }
 '''

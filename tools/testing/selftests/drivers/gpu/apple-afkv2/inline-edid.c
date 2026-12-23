@@ -121,7 +121,7 @@ int main(void)
 	afkv2_put64(edid + 32, 0);
 	CHECK(dpavserv_edid_size(edid, sizeof(edid), &length) == -ENODATA);
 	afkv2_put64(edid + 32, 8);
-	CHECK(dpavserv_edid_size(edid, sizeof(edid), &length) == -EIO);
+	CHECK(dpavserv_edid_size(edid, sizeof(edid), &length) == -EBADMSG);
 	printf("PASS: inline AFKV2 and EDID validation (%u checks)\n", assertions);
 	return 0;
 }

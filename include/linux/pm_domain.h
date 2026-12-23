@@ -121,13 +121,21 @@ struct dev_pm_domain_list {
  *				powered-off until the ->sync_state() callback is
  *				invoked. This flag informs genpd to allow a
  *				power-off without waiting for ->sync_state().
+ *
  * GENPD_FLAG_DEFER_OFF:	Defer powerdown if there are any consumer
  *				device fwlinks indicating that some consumer
  *				devices have not yet probed. This is useful
  *				for power domains which are active at boot and
  *				must not be shut down until all consumers
  *				complete their probe sequence.
-
+ *
+ * GENPD_FLAG_POWER_UNKNOWN:	Use this flag to inform	genpd that its initial
+ *				status for the PM domain is set to powered off,
+ *				which may not correctly reflect the state of the
+ *				HW, as it's unknown. If the PM domain becomes
+ *				powered on during boot, genpd will prevent it
+ *				from being powered off until the ->sync_state
+ *				callback is invoked for it.
  */
 #define GENPD_FLAG_PM_CLK	 (1U << 0)
 #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
@@ -140,7 +148,8 @@ struct dev_pm_domain_list {
 #define GENPD_FLAG_DEV_NAME_FW	 (1U << 8)
 #define GENPD_FLAG_NO_SYNC_STATE (1U << 9)
 #define GENPD_FLAG_NO_STAY_ON	 (1U << 10)
-#define GENPD_FLAG_DEFER_OFF	 (1U << 11)
+#define GENPD_FLAG_POWER_UNKNOWN (1U << 11)
+#define GENPD_FLAG_DEFER_OFF	 (1U << 12)
 
 enum gpd_status {
 	GENPD_STATE_ON = 0,	/* PM domain is on */
@@ -471,6 +480,12 @@ int of_genpd_add_subdomain(const struct of_phandle_args *parent_spec,
 			   const struct of_phandle_args *subdomain_spec);
 int of_genpd_add_subdomains(struct device_node *np,
 			    struct generic_pm_domain *subdomain);
+int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+			       const struct of_phandle_args *specs,
+			       unsigned int count);
+void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+				const struct of_phandle_args *specs,
+				unsigned int count);
 int of_genpd_remove_subdomain(const struct of_phandle_args *parent_spec,
 			      const struct of_phandle_args *subdomain_spec);
 struct generic_pm_domain *of_genpd_remove_last(struct device_node *np);
@@ -518,6 +533,19 @@ static inline int of_genpd_add_subdomains(struct device_node *np,
 					  struct generic_pm_domain *subdomain)
 {
 	return -ENODEV;
+}
+
+static inline int of_genpd_attach_subdomains(struct generic_pm_domain *parent,
+					     const struct of_phandle_args *specs,
+					     unsigned int count)
+{
+	return -ENODEV;
+}
+
+static inline void of_genpd_detach_subdomains(struct generic_pm_domain *parent,
+					      const struct of_phandle_args *specs,
+					      unsigned int count)
+{
 }
 
 static inline int of_genpd_remove_subdomain(const struct of_phandle_args *parent_spec,

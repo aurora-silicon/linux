@@ -684,7 +684,17 @@
 #include "t604x-j575-j773-hdmi.dtsi"
 #include "t604x-dcpext1-mem.dtsi"
 #include "t6040-extdisp-usbc.dtsi"
-#include "t6040-j773s-usbc-dcpext2.dtsi"
+
+/*
+ * This board's live ADT has dcpext0, dcpext1 and dcpext2, all three loaded
+ * and left running by iBoot. dcpext0 drives HDMI through the LPDPTX PHY and
+ * dcpext1 the Type-C ports. A display wider than one pipe (above 6720 px)
+ * takes a second, idle processor as its peer, so with HDMI and one USB-C
+ * display in use a third processor is what lets either of them be that wide
+ * or drive a second USB-C display alongside HDMI.
+ */
+#include "t6041-j616c-usbc-dcpext2.dtsi"
+#include "t6040-dispext2-power.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {

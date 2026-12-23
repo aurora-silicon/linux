@@ -36,7 +36,7 @@ obj-$(CONFIG_APPLE_SART) += apple-sart.o
 apple-sart-y = sart.o
 
 obj-$(CONFIG_APPLE_DISPLAY_GATE) += apple-display-gate.o
-apple-display-gate-y := display-gate.o t6030-pmp.dtbo.o t6030-j516s-pmp.dtbo.o
+apple-display-gate-y := display-gate.o t6030-pmp.dtbo.o
 apple-display-gate-$(CONFIG_APPLE_DISPLAY_GATE_KUNIT_TEST) += t6031-gate-test.dtbo.o \
 							t6030-gate-test.dtbo.o \
 							t8122-gate-test.dtbo.o \
@@ -44,7 +44,6 @@ apple-display-gate-$(CONFIG_APPLE_DISPLAY_GATE_KUNIT_TEST) += t6031-gate-test.dt
 							t8132-gate-test.dtbo.o
 # The gate adds the interrupt parent from the base tree at boot.
 DTC_FLAGS_t6030-pmp := -Wno-interrupts_property
-DTC_FLAGS_t6030-j516s-pmp := -Wno-interrupts_property
 # The KUnit trees add /chosen values and DCP nodes as fragments of /.
 DTC_FLAGS_t6031-gate-test := -Wno-interrupts_property -Wno-chosen_node_is_root \
 			     -Wno-avoid_unnecessary_addr_size
@@ -58,6 +57,7 @@ apple-tunable-y = tunable.o
 obj-$(CONFIG_APPLE_TUNABLE_KUNIT_TEST) += tunable-test.o
 
 obj-$(CONFIG_APPLE_AOP) += aop.o
+aop_voicetrigger-y := aop_voicetrigger_drv.o aop_voicetrigger_privacy.o
 obj-$(CONFIG_APPLE_AOP_VOICETRIGGER) += aop_voicetrigger.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
@@ -67,7 +67,11 @@ obj-$(CONFIG_APPLE_TOUCHID_BUSY) += touchid_busy.o
 obj-$(CONFIG_APPLE_SEP) += apple-sep.o
 apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \
 		crypto_shim.o sensor_shim.o p256_shim.o trusted_shim.o work_shim.o \
-		pm_shim.o diag_shim.o key_shim.o key_wait_shim.o key_context_shim.o attach_shim.o
+		pm_shim.o diag_shim.o key_shim.o key_wait_shim.o key_context_shim.o attach_shim.o \
+		handoff_shim.o
+ifeq ($(CONFIG_APPLE_SEP_KUNIT_TEST),y)
+obj-$(CONFIG_KUNIT) += ans_logon_test.o
+endif
 
 obj-$(CONFIG_APPLE_PMP) += apple-pmp.o
 apple-pmp-y := pmp.o pmp-export.o pmp-display.o pmp-telemetry.o

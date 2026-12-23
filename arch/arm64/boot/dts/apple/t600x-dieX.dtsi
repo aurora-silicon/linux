@@ -782,6 +782,8 @@
 		status = "disabled";
 	};
 
+#if DIE_NO == 0
+	/* ATC2 and ATC3 are only connected on die 0 of the M1 Ultra */
 	DIE_NODE(usb4_2_mbox): mailbox@f01100000 {
 		compatible = "apple,t6000-m3-mailbox",
 			"apple,m3-mailbox-v2";
@@ -1091,4 +1093,5 @@
 		power-domains = <&DIE_NODE(ps_atc3_usb)>;
 		status = "disabled";
 	};
+#endif
 };

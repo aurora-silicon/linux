@@ -2,7 +2,8 @@
 # macsmc-j713.py checks the J713 SMC GPIO callbacks against a mocked SMC transport.
 # atc-t8132-usb3.py runs on the build host against a CPU MMIO model.
 # atc-sleep-pd.py checks ATC sleep power-domain parent resolution against host mocks.
-# pmgr-inherited.py checks admission and lifecycle against host register mocks.
+# pinctrl-apple-gpio.py checks girq->parents lifetime against gpiolib mocks.
+# pinctrl-apple-gpio.py pmgr-inherited.py checks admission and lifecycle against host register mocks.
 # dwc3-initial-role.py checks initial host-role admission before core reset.
 # dwc3-sleep-gadget.py checks the device-role disconnect/reconnect around suspend-to-idle.
 # sn201202x-transport.py checks the production SPMI selection and payload path.

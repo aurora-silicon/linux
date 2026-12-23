@@ -163,10 +163,16 @@ properties:
 
     properties:
       compatible:
-        const: apple,j700-multitouch
+        oneOf:
+          # Kernels before apple,c1fe-multitouch match only the second name.
+          - items:
+              - const: apple,c1fe-multitouch
+              - const: apple,j700-multitouch
+          - const: apple,j700-multitouch
+            deprecated: true
         description:
-          The trackpad sends the report layout of the J700 (MacBook Neo), a
-          32-byte header followed by the contacts and an 8-byte trailer,
+          The trackpad sends the report layout of the C1FE touch controller,
+          a 32-byte header followed by the contacts and an 8-byte trailer,
           instead of the 38-byte header layout of the earlier laptops.
           It provides touch and tool ellipses and a physical button,
           with no force measurement.
@@ -462,7 +468,7 @@ examples:
         apple,afe-reset-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
 
         multi-touch {
-            compatible = "apple,j700-multitouch";
+            compatible = "apple,c1fe-multitouch", "apple,j700-multitouch";
             firmware-name = "apple/tpmtfw-j700.bin";
             apple,power-method = <2>;
         };

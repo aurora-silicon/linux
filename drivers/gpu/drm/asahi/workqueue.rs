@@ -202,15 +202,12 @@ impl WorkQueueOrder {
 
     /// Check whether `event_seq` from an earlier submission reached firmware.
     ///
-    /// A single high-water `published_event_seq` is exact here because every
-    /// `Queue` runs its `QueueJob`s strictly FIFO on one `drm_sched::Entity`
-    /// (and `can_submit_inline()` requires the prior job's fence to be
-    /// signaled and `submit_seq == cmd_seq`), while cross-submission explicit
-    /// barriers (`index == 0`) always capture `wait_target()` = the latest
-    /// committed `event_seq` under the queue lock. A dependent consumer waiting
-    /// on `event_seq = k` therefore always runs after producer `k` and before
-    /// any later producer `m > k` can publish, so `published_event_seq >= k`
-    /// holds if and only if producer `k` itself published.
+    /// On a single workqueue, `published_event_seq` advances strictly in
+    /// `submit_seq` order (`publish()` only runs after earlier jobs have
+    /// published or aborted). Cross-entity explicit barriers in `queue/mod.rs`
+    /// track each producer's exact [`PublishFence`] so a later independent
+    /// producer cannot mask an aborted earlier producer.
+    #[cfg(CONFIG_KUNIT)]
     fn has_published(&self, event_seq: u64) -> bool {
         self.published_event_seq >= event_seq
     }
@@ -776,7 +773,15 @@ impl Job::ver {
             return Err(EIO);
         }
 
-        inner.pending.reserve(command_count, GFP_KERNEL)?;
+        if inner.pending.capacity() - inner.pending.len() < command_count {
+            pr_err!(
+                "WorkQueue: pending queue capacity {} exhausted (len {}, need {})\n",
+                inner.pending.capacity(),
+                inner.pending.len(),
+                command_count
+            );
+            return Err(ENOMEM);
+        }
 
         mod_dev_dbg!(
             inner.dev,
@@ -797,11 +802,10 @@ impl Job::ver {
             inner.info_mut().ring[wptr as usize] = command.inner.gpu_va().get();
             wptr = next_wptr;
 
-            // Cannot fail, since we did a reserve(1) above
-            inner
-                .pending
-                .push(command, GFP_KERNEL)
-                .expect("push() failed after reserve()");
+            // Cannot fail: `pending` is pre-sized to `inner.size` and checked above.
+            if inner.pending.push_within_capacity(command).is_err() {
+                unreachable!("WorkQueue: push_within_capacity() failed after capacity check");
+            }
         }
 
         self.submitted = true;
@@ -995,9 +999,9 @@ impl WorkQueue::ver {
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
         let _ = cfg;
-        #[ver(G == G14X)]
+        #[ver(G == G13 || G == G14X)]
         let preempt_auto = true;
-        #[ver(G != G14X)]
+        #[ver(G != G13 && G != G14X)]
         let preempt_auto = false;
         let preempt = match module_parameters::compute_preempt.value() {
             -1 => preempt_auto || debug_enabled(DebugFlags::Debug0),
@@ -1076,7 +1080,10 @@ impl WorkQueue::ver {
             pipe_type,
             size,
             wptr: 0,
-            pending: KVec::with_capacity(8, GFP_KERNEL)?,
+            // Pre-size to the full ring capacity so `Job::submit()` never
+            // allocates while holding `WorkQueue::inner` (which `signal()`
+            // acquires under `dma_fence::SignallingGuard`).
+            pending: KVec::with_capacity(size as usize, GFP_KERNEL)?,
             last_completed_work: None,
             last_token: None,
             event: None,
@@ -1113,10 +1120,6 @@ impl WorkQueue::ver {
             event_seq,
             info_ptr: self.info_pointer,
         })
-    }
-
-    pub(crate) fn has_published(&self, event_seq: u64) -> bool {
-        self.inner.lock().order.has_published(event_seq)
     }
 
     pub(crate) fn new_job(
@@ -1645,5 +1648,41 @@ mod tests {
         q.publish(2, j3_end, j3_e + 1);
         assert!(q.has_published(j3_e + 1));
         assert_eq!(q.wait_target(false), Some((j3_end, j3_e + 1)));
+    }
+
+    #[test]
+    fn preallocated_pending_ring_fills_without_realloc() -> kernel::error::Result {
+        const RING_SIZE: usize = 0x500;
+        let mut pending: kernel::alloc::KVec<u32> =
+            kernel::alloc::KVec::with_capacity(RING_SIZE, kernel::alloc::flags::GFP_KERNEL)?;
+        let cap = pending.capacity();
+        assert!(cap >= RING_SIZE);
+
+        let signalling = kernel::dma_fence::SignallingGuard::new();
+        // Push up to the full `free_space()` bound (RING_SIZE - 1) in multi-command
+        // batches (> 8, exceeding the old initial capacity) without reallocating.
+        let mut next: u32 = 0;
+        while RING_SIZE - pending.len() - 1 > 0 {
+            let free_space = RING_SIZE - pending.len() - 1;
+            let batch = core::cmp::min(16, free_space);
+            assert!(pending.capacity() - pending.len() >= batch);
+            for _ in 0..batch {
+                assert!(pending.push_within_capacity(next).is_ok());
+                next += 1;
+            }
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+
+        // Drain half and refill across wrap-around, still with zero reallocations.
+        let _ = pending.drain(..640);
+        for _ in 0..640 {
+            assert!(pending.push_within_capacity(next).is_ok());
+            next += 1;
+        }
+        assert_eq!(pending.len(), RING_SIZE - 1);
+        assert_eq!(pending.capacity(), cap);
+        drop(signalling);
+        Ok(())
     }
 }

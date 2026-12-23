@@ -481,6 +481,7 @@ struct bcm4377_transfer_ring {
  * payload_size: optional payload size after each entry
  * delay: unknown delay
  * n_entries: number of entries in this ring
+ * tail: host-owned consumer index mirrored to ring_state
  * enabled: true once the ring has been created and can be used
  * ring: ring buffer for entries (struct bcm4377_completion_ring_entry)
  * ring_dma: DMA address of ring buffer
@@ -491,6 +492,7 @@ struct bcm4377_completion_ring {
 	u16 payload_size;
 	u16 delay;
 	u16 n_entries;
+	u16 tail;
 	bool enabled;
 
 	void *ring;
@@ -919,7 +921,8 @@ static void bcm4377_handle_completion(struct bcm4377_data *bcm4377,
 	msg_id = le16_to_cpu(entry->msg_id);
 	transfer_ring = le16_to_cpu(entry->ring_id);
 
-	if ((ring->transfer_rings & BIT(transfer_ring)) == 0) {
+	if (transfer_ring >= BCM4377_N_TRANSFER_RINGS ||
+	    (ring->transfer_rings & BIT(transfer_ring)) == 0) {
 		dev_warn(
 			&bcm4377->pdev->dev,
 			"invalid entry at offset %d for transfer ring %d in completion ring %d\n",
@@ -976,7 +979,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 	__le16 *tails = bcm4377->ring_state->completion_ring_tail;
 	u16 head, tail, i;
 
-	if (!ring->enabled)
+	if (!READ_ONCE(ring->enabled))
 		return;
 
 	/* Sample the producer index after the interrupt status read. */
@@ -989,7 +992,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		return;
 	}
 
-	tail = le16_to_cpu(tails[ring->ring_id]);
+	tail = ring->tail;
 	dev_dbg(&bcm4377->pdev->dev,
 		"completion ring #%d: head: %d, tail: %d\n", ring->ring_id,
 		head, tail);
@@ -1002,6 +1005,7 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 		bcm4377_handle_completion(bcm4377, ring, tail);
 
 		tail = (tail + 1) % ring->n_entries;
+		ring->tail = tail;
 		tails[ring->ring_id] = cpu_to_le16(tail);
 	}
 }
@@ -1025,14 +1029,12 @@ static void bcm4377_update_state(struct bcm4377_data *bcm4377,
 static int bcm4377_wait_for_state(struct bcm4377_data *bcm4377, bool rti,
 				  u32 state, unsigned long timeout)
 {
-	long ret;
+	unsigned long ret;
 	u32 observed;
 
-	ret = wait_event_interruptible_timeout(bcm4377->event,
-					       (rti ? READ_ONCE(bcm4377->rti_status) :
-						READ_ONCE(bcm4377->bootstage)) >= state, timeout);
-	if (ret < 0)
-		return ret;
+	ret = wait_event_timeout(bcm4377->event,
+				 (rti ? READ_ONCE(bcm4377->rti_status) :
+				  READ_ONCE(bcm4377->bootstage)) >= state, timeout);
 	if (!ret)
 		return -ETIMEDOUT;
 	observed = rti ? READ_ONCE(bcm4377->rti_status) : READ_ONCE(bcm4377->bootstage);
@@ -1187,15 +1189,12 @@ out:
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	if (ret == 0 && wait) {
-		ret = wait_for_completion_interruptible_timeout(
-			&event, BCM4377_TIMEOUT);
-		if (ret == 0)
+		if (!wait_for_completion_timeout(&event, BCM4377_TIMEOUT))
 			ret = -ETIMEDOUT;
-		else if (ret > 0)
-			ret = 0;
 
 		spin_lock_irqsave(&ring->lock, flags);
-		ring->events[msgid] = NULL;
+		if (ring->events[msgid] == &event)
+			ring->events[msgid] = NULL;
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 
@@ -1208,7 +1207,7 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	struct bcm4377_create_completion_ring_msg msg;
 	int ret;
 
-	if (ring->enabled) {
+	if (READ_ONCE(ring->enabled)) {
 		dev_warn(&bcm4377->pdev->dev,
 			 "completion ring %d already enabled\n", ring->ring_id);
 		return 0;
@@ -1217,6 +1216,11 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	memset(ring->ring, 0,
 	       ring->n_entries * (sizeof(struct bcm4377_completion_ring_entry) +
 				  ring->payload_size));
+	/*
+	 * Keep the consumer index: running firmware does not restart its
+	 * producer index when a ring is destroyed and created again. Only
+	 * bcm4377_reset_ring_state() clears both, for freshly booted firmware.
+	 */
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_type = BCM4377_CONTROL_MSG_CREATE_COMPLETION_RING;
 	msg.id = cpu_to_le16(ring->ring_id);
@@ -1231,7 +1235,7 @@ static int bcm4377_create_completion_ring(struct bcm4377_data *bcm4377,
 	ret = bcm4377_enqueue(bcm4377, &bcm4377->control_h2d_ring, &msg,
 			      sizeof(msg), true);
 	if (!ret)
-		ring->enabled = true;
+		WRITE_ONCE(ring->enabled, true);
 
 	return ret;
 }
@@ -1253,7 +1257,7 @@ static int bcm4377_destroy_completion_ring(struct bcm4377_data *bcm4377,
 			 "failed to destroy completion ring %d\n",
 			 ring->ring_id);
 
-	ring->enabled = false;
+	WRITE_ONCE(ring->enabled, false);
 	return ret;
 }
 
@@ -1285,6 +1289,10 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 	bcm4377_set_xfer_head(bcm4377, ring, 0);
 	bcm4377->ring_state->xfer_ring_tail[ring->ring_id] = 0;
 	ring->generation++;
+	bitmap_zero(ring->msgids, ring->n_entries);
+	if (ring->events)
+		memset(ring->events, 0,
+		       ring->n_entries * sizeof(*ring->events));
 	spin_unlock_irqrestore(&ring->lock, spinlock_flags);
 
 	ret = bcm4377_enqueue(bcm4377, &bcm4377->control_h2d_ring, &msg,
@@ -1327,11 +1335,19 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 	return 0;
 }
 
+static void bcm4377_disable_transfer_ring(struct bcm4377_transfer_ring *ring)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	ring->enabled = false;
+	spin_unlock_irqrestore(&ring->lock, flags);
+}
+
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 					 struct bcm4377_transfer_ring *ring)
 {
 	struct bcm4377_destroy_transfer_ring_msg msg;
-	unsigned long flags;
 	int ret;
 
 	memset(&msg, 0, sizeof(msg));
@@ -1344,9 +1360,7 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 		dev_warn(&bcm4377->pdev->dev,
 			 "failed to destroy transfer ring %d\n", ring->ring_id);
 
-	spin_lock_irqsave(&ring->lock, flags);
-	ring->enabled = false;
-	spin_unlock_irqrestore(&ring->lock, flags);
+	bcm4377_disable_transfer_ring(ring);
 	return ret;
 }
 
@@ -1563,6 +1577,17 @@ static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
 	return ret;
 }
 
+/* Only for firmware that has not booted yet: it then starts all rings at 0. */
+static void bcm4377_reset_ring_state(struct bcm4377_data *bcm4377)
+{
+	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377->control_ack_ring.tail = 0;
+	bcm4377->hci_acl_ack_ring.tail = 0;
+	bcm4377->hci_acl_event_ring.tail = 0;
+	bcm4377->sco_ack_ring.tail = 0;
+	bcm4377->sco_event_ring.tail = 0;
+}
+
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -1634,10 +1659,10 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	WRITE_ONCE(bcm4377->bootstage, 0);
 	WRITE_ONCE(bcm4377->rti_status, 0);
 
-	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	bcm4377_reset_ring_state(bcm4377);
 	bcm4377->control_h2d_ring.head = 0;
 	bcm4377->control_h2d_ring.generation = 0;
-	bcm4377->control_ack_ring.enabled = false;
+	WRITE_ONCE(bcm4377->control_ack_ring.enabled, false);
 	bitmap_zero(bcm4377->control_h2d_ring.msgids,
 		    bcm4377->control_h2d_ring.n_entries);
 	if (bcm4377->control_h2d_ring.events)
@@ -1933,6 +1958,7 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 	bcm4377->resume_blocked = true;
 	bcm4377->resume_epoch++;
 	bcm4377->resume_armed = false;
+	bcm4377->resume_guarded = false;
 	bcm4377->resume_pending = 0;
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 	cancel_work_sync(&bcm4377->resume_work);
@@ -1940,6 +1966,19 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 			     NULL, NULL);
 	/* A callback already removed from the queue must retire before PCI quiesces. */
 	flush_work(&bcm4377->hdev->cmd_sync_work);
+}
+
+static void bcm4377_resume_recovery_unblock(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	if (!bcm4377_resume_recovery_supported(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->resume_lock, flags);
+	if (!READ_ONCE(bcm4377->removing))
+		bcm4377->resume_blocked = false;
+	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
 static int bcm4377_hci_open(struct hci_dev *hdev)
@@ -2040,16 +2079,16 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		else
 			dev_warn(&bcm4377->pdev->dev,
 				 "transport needs hardware reset on next open\n");
-		bcm4377->acl_d2h_ring.enabled = false;
-		bcm4377->acl_h2d_ring.enabled = false;
-		bcm4377->sco_d2h_ring.enabled = false;
-		bcm4377->sco_h2d_ring.enabled = false;
-		bcm4377->hci_d2h_ring.enabled = false;
-		bcm4377->hci_h2d_ring.enabled = false;
-		bcm4377->sco_event_ring.enabled = false;
-		bcm4377->sco_ack_ring.enabled = false;
-		bcm4377->hci_acl_event_ring.enabled = false;
-		bcm4377->hci_acl_ack_ring.enabled = false;
+		WRITE_ONCE(bcm4377->sco_event_ring.enabled, false);
+		WRITE_ONCE(bcm4377->sco_ack_ring.enabled, false);
+		WRITE_ONCE(bcm4377->hci_acl_event_ring.enabled, false);
+		WRITE_ONCE(bcm4377->hci_acl_ack_ring.enabled, false);
+		bcm4377_disable_transfer_ring(&bcm4377->acl_d2h_ring);
+		bcm4377_disable_transfer_ring(&bcm4377->acl_h2d_ring);
+		bcm4377_disable_transfer_ring(&bcm4377->sco_d2h_ring);
+		bcm4377_disable_transfer_ring(&bcm4377->sco_h2d_ring);
+		bcm4377_disable_transfer_ring(&bcm4377->hci_d2h_ring);
+		bcm4377_disable_transfer_ring(&bcm4377->hci_h2d_ring);
 		WRITE_ONCE(bcm4377->unquiesce_pending, false);
 		bcm4377->hci_quiesced = false;
 	} else if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
@@ -2323,9 +2362,8 @@ static int bcm4377_alloc_transfer_ring(struct bcm4377_data *bcm4377,
 		return -ENOMEM;
 
 	if (ring->allow_wait) {
-		ring->events = devm_kcalloc(&bcm4377->pdev->dev,
-					    ring->n_entries,
-					    sizeof(*ring->events), GFP_KERNEL);
+		ring->events = devm_kzalloc_objs(&bcm4377->pdev->dev,
+						 *ring->events, ring->n_entries);
 		if (!ring->events)
 			return -ENOMEM;
 	}
@@ -2589,6 +2627,17 @@ static int bcm4377_prepare_rings(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static void bcm4377_stop_boot_dma(struct bcm4377_data *bcm4377)
+{
+	/*
+	 * Firmware DMA may still be reading the coherent boot buffer when boot
+	 * fails or times out. Disable bus mastering on low-window controllers
+	 * before dma_free_coherent() unmaps the buffer from DART.
+	 */
+	if (!bcm4377->dma_window_base)
+		pci_clear_master(bcm4377->pdev);
+}
+
 static int bcm4377_boot(struct bcm4377_data *bcm4377)
 {
 	const struct firmware *fw;
@@ -2648,6 +2697,7 @@ static int bcm4377_boot(struct bcm4377_data *bcm4377)
 	ret = bcm4377_wait_for_state(bcm4377, false, 2, BCM4377_BOOT_TIMEOUT);
 	if (ret) {
 		bcm4377_report_state_failure(bcm4377, "firmware boot", 2, ret, irq_before);
+		bcm4377_stop_boot_dma(bcm4377);
 		goto out_dma_free;
 	}
 
@@ -2704,7 +2754,7 @@ static int bcm4377_setup_rti(struct bcm4377_data *bcm4377)
 
 	dev_dbg(&bcm4377->pdev->dev,
 		 "RTI is in state 2; control ring is ready\n");
-	bcm4377->control_ack_ring.enabled = true;
+	WRITE_ONCE(bcm4377->control_ack_ring.enabled, true);
 
 	return 0;
 }
@@ -3047,6 +3097,11 @@ static void bcm4377_pci_free_irq_vectors(void *data)
 	pci_free_irq_vectors(data);
 }
 
+static void bcm4377_pci_clear_master(void *data)
+{
+	pci_clear_master(data);
+}
+
 static void bcm4377_hci_free_dev(void *data)
 {
 	hci_free_dev(data);
@@ -3301,7 +3356,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	bcm4377 = devm_kzalloc(&pdev->dev, sizeof(*bcm4377), GFP_KERNEL);
+	bcm4377 = devm_kzalloc_obj(&pdev->dev, *bcm4377);
 	if (!bcm4377)
 		return -ENOMEM;
 
@@ -3454,6 +3509,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
+	/*
+	 * Disable PCI bus mastering in devres LIFO teardown before
+	 * devm_free_irq() writes a zero MSI address and before
+	 * bcm4377_pci_free_irq_vectors() clears MSI Enable, so a live
+	 * controller cannot DMA to address 0x0 on remove or probe rollback.
+	 */
+	ret = devm_add_action_or_reset(&pdev->dev, bcm4377_pci_clear_master,
+				       pdev);
+	if (ret)
+		return ret;
+
 	ret = bcm4377_boot(bcm4377);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "firmware boot handshake failed\n");
@@ -3484,6 +3550,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+	bcm4377_resume_recovery_unblock(bcm4377);
 	bcm4377_queue_setup_retry(bcm4377);
 }
 
@@ -3594,6 +3661,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		bcm4377->resume_powered = false;
 		if (!apple_radio_sleep_owned(dev)) {
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+			bcm4377_resume_recovery_unblock(bcm4377);
 			bcm4377_queue_setup_retry(bcm4377);
 		}
 		return ret;
@@ -3818,6 +3886,7 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 	queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+	bcm4377_resume_recovery_unblock(bcm4377);
 	return 0;
 }
 
@@ -3901,6 +3970,7 @@ static int bcm4377_resume(struct device *dev)
 			bcm4377->rom_ready = true;
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 			queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+			bcm4377_resume_recovery_unblock(bcm4377);
 			apple_radio_sleep_endpoint_resumed(dev, 0);
 			return 0;
 		}
