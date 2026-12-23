@@ -73,11 +73,6 @@ struct iboot_query {
 	struct work_struct work;
 	atomic_t busy;
 	bool stopping;
-	bool timing_valid;
-	bool color_valid;
-	/* Preserve the exact queried records, including firmware-owned padding. */
-	u8 timing[IBOOT_MODE_SIZE];
-	u8 color[IBOOT_MODE_SIZE];
 };
 
 /* Small wire helpers kept separate so malformed replies can be host-tested. */
@@ -253,7 +248,7 @@ static int iboot_log_modes(struct iboot_query *query, u32 op, u8 *reply)
 	const u8 *payload;
 	size_t size;
 	u32 count, i, selected = U32_MAX;
-	int ret;
+	int ret, best = 0;
 
 	ret = iboot_read_query(query, op, reply, &payload, &size);
 	if (ret)
@@ -271,16 +266,12 @@ static int iboot_log_modes(struct iboot_query *query, u32 op, u8 *reply)
 			/* Best rank wins; among equals the last, since the monitor's own
 			 * timings follow the firmware's fixed list. */
 			rank = iboot_pattern_timing_rank(mode);
-			if (selected != U32_MAX &&
-			    rank < iboot_pattern_timing_rank(query->timing))
+			if (selected != U32_MAX && rank < best)
 				continue;
-			memcpy(query->timing, mode, IBOOT_MODE_SIZE);
-			query->timing_valid = true;
+			best = rank;
 			selected = i;
 			continue;
 		}
-		memcpy(query->color, mode, IBOOT_MODE_SIZE);
-		query->color_valid = true;
 		selected = i;
 		break;
 	}
@@ -320,8 +311,6 @@ static int iboot_refresh_modes(struct iboot_query *query, u8 *reply)
 	bool hpd;
 	int ret;
 
-	query->timing_valid = false;
-	query->color_valid = false;
 	ret = iboot_read_query(query, IBOOT_GET_HPD, reply, &payload, &size);
 	if (ret)
 		return ret;
