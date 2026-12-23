@@ -5434,7 +5434,8 @@ static bool rtl8127_tx_csum(struct sk_buff *skb, u32 *opts)
 	/* Software GSO can leave a short tail after ndo_features_check().
 	 * The NIC infers the checksum field from the protocol.
 	 */
-	if (skb->len < ETH_ZLEN || skb_csum_is_sctp(skb) ||
+	if (eth_type_vlan(skb->protocol) || skb->len < ETH_ZLEN ||
+	    skb_csum_is_sctp(skb) ||
 	    !skb_transport_header_was_set(skb) || nhoff < ETH_HLEN ||
 	    start > TCPHO_MAX || start > skb_headlen(skb) || nhoff > start ||
 	    start != skb_transport_offset(skb))
@@ -5676,6 +5677,17 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 						netdev_features_t features)
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
+
+	/* RTL8127A v3 expects L3 immediately after the Ethernet header.
+	 * validate_xmit_vlan() may still push a metadata tag into the
+	 * packet after this check. The hardware leaves a partial checksum
+	 * untouched for in-band tags, including the inner tag of QinQ.
+	 */
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80 &&
+	    (eth_type_vlan(skb->protocol) ||
+	     (skb_vlan_tag_present(skb) &&
+	      !vlan_hw_offload_capable(features, skb->vlan_proto))))
+		features &= ~(NETIF_F_ALL_TSO | NETIF_F_CSUM_MASK);
 
 	if (skb_is_gso(skb)) {
 		if (tp->mac_version == RTL_GIGA_MAC_VER_34)
