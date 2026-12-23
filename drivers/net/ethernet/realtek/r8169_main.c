@@ -314,6 +314,10 @@ enum rtl_registers {
 	TxConfig	= 0x40,
 	/* Extended chip version id */
 	TX_CONFIG_V2	= 0x60b0,
+#define RTL8127_TX_NO_CLOSE		BIT(6)
+#define RTL8127_TX_TAIL(q)		(0x0d30 + 8 * (q))
+#define RTL8127_TX_CLOSE(q)		(0x0d34 + 8 * (q))
+#define RTL8127_TX_PTR_MASK		GENMASK(30, 0)
 #define	TXCFG_AUTO_FIFO			(1 << 7)	/* 8111e-vl */
 #define	TXCFG_EMPTY			(1 << 11)	/* 8111e-vl */
 
@@ -3240,6 +3244,9 @@ static void rtl_set_tx_config_registers(struct rtl8169_private *tp)
 	if (rtl_is_8168evl_up(tp))
 		val |= TXCFG_AUTO_FIFO;
 
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		val |= RTL8127_TX_NO_CLOSE;
+
 	RTL_W32(tp, TxConfig, val);
 }
 
@@ -5552,7 +5559,9 @@ static bool rtl_chip_supports_csum_v2(struct rtl8169_private *tp)
 
 static void rtl8169_doorbell(struct rtl8169_private *tp, unsigned int q)
 {
-	if (rtl_is_8125(tp))
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		RTL_W32(tp, RTL8127_TX_TAIL(q), tp->tx_ring[q].cur_tx);
+	else if (rtl_is_8125(tp))
 		RTL_W16(tp, TxPoll_8125, BIT(q));
 	else
 		RTL_W8(tp, TxPoll, NPQ);
@@ -5795,16 +5804,29 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 	struct rtl8169_tx_ring *ring = &tp->tx_ring[q];
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
 	unsigned int extra = 0, headers = 0, gso = 0;
-	struct sk_buff *skb;
+	struct sk_buff *skb = NULL;
+	bool no_close = tp->mac_version == RTL_GIGA_MAC_VER_80;
+	u32 stop = 0;
 
 	dirty_tx = ring->dirty_tx;
+	if (no_close) {
+		/* The completion index advances per descriptor, wrapping at
+		 * 2^31 independently of ring length. Never reclaim beyond
+		 * what the producer published before ringing the doorbell.
+		 */
+		u32 closed = RTL_R32(tp, RTL8127_TX_CLOSE(q));
+		u32 count = (closed - dirty_tx) & RTL8127_TX_PTR_MASK;
 
-	while (READ_ONCE(ring->cur_tx) != dirty_tx) {
+		if (unlikely(count > READ_ONCE(ring->cur_tx) - dirty_tx))
+			return 0;
+		stop = dirty_tx + count;
+	}
+
+	while (dirty_tx != (no_close ? stop : READ_ONCE(ring->cur_tx))) {
 		unsigned int entry = rtl_tx_index(tp, dirty_tx);
-		u32 status;
+		struct TxDesc *desc = &ring->tx_desc_array[entry];
 
-		status = le32_to_cpu(READ_ONCE(ring->tx_desc_array[entry].opts1));
-		if (status & DescOwn)
+		if (!no_close && (READ_ONCE(desc->opts1) & cpu_to_le32(DescOwn)))
 			break;
 
 		skb = ring->tx_skb[entry].skb;
@@ -5843,7 +5865,7 @@ static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		 * If skb is NULL then we come here again once a tx irq is
 		 * triggered after the last fragment is marked transmitted.
 		 */
-		if (READ_ONCE(ring->cur_tx) != dirty_tx && skb)
+		if (!no_close && READ_ONCE(ring->cur_tx) != dirty_tx && skb)
 			rtl8169_doorbell(tp, q);
 	}
 
@@ -6350,6 +6372,7 @@ static void rtl8169_down(struct rtl8169_private *tp)
 		r8168_mac_ocp_modify(tp, RTL8127_TX_DESC_FORMAT,
 				     RTL8127_TX_DESC_MASK, 0);
 		r8168_mac_ocp_modify(tp, RTL8127_TX_Q_CTRL, RTL8127_TX_Q_NUM_MASK, 0);
+		RTL_W32(tp, TxConfig, RTL_R32(tp, TxConfig) & ~RTL8127_TX_NO_CLOSE);
 	}
 
 	rtl_disable_exit_l1(tp);
