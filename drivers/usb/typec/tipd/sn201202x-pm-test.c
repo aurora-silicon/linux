@@ -50,9 +50,13 @@ struct sn201202x_test {
 	__le32 status;
 	/* The controller refuses every command */
 	bool cmd_refused;
+	/* The USBw commands taken, and the last one's mode */
+	unsigned int usbws;
+	u8 data1, usbw_mode;
 };
 
 #define SN201202X_TEST_CMD1		0x08
+#define SN201202X_TEST_DATA1		0x09
 #define SN201202X_TEST_INT_EVENT1	0x14
 #define SN201202X_TEST_INT_MASK1	0x16
 #define SN201202X_TEST_INT_CLEAR1	0x18
@@ -130,6 +134,15 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 
 	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
 		t->selected = buf[0];
+	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && !t->asleep) {
+		if (t->selected == SN201202X_TEST_DATA1) {
+			t->data1 = buf[0];
+		} else if (t->selected == SN201202X_TEST_CMD1 && len == 4 &&
+			   !memcmp(buf, "USBw", 4)) {
+			t->usbws++;
+			t->usbw_mode = t->data1;
+		}
+	}
 	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
 	    len == sizeof(u64)) {
 		if (t->selected == SN201202X_TEST_INT_MASK1)
@@ -828,6 +841,75 @@ static void sn201202x_sleep_mask_not_armed_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
 	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+}
+
+/* A port with a partner, asleep since the prepare, at the USBw window after the PHYs' stop */
+static struct sn201202x_test *sn201202x_test_usbw_port(struct kunit *test, u32 data_status)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+
+	t->sn.macos_sleep = true;
+	t->sn.usbw_port = true;
+	t->sn.entry_asleep = true;
+	t->asleep = true;
+	/* Only looked at for being there */
+	t->sn.cd.tps.partner = (struct typec_partner *)t;
+	t->sn.cd.tps.data_status = data_status;
+	return t;
+}
+
+/* A Thunderbolt or USB4 partner gets USBw 0x09 also with no USB host asleep in place. */
+static void sn201202x_usbw_tunnel_test(struct kunit *test)
+{
+	static const u32 links[] = {
+		TPS_DATA_STATUS_TBT_CONNECTION, CD321X_DATA_STATUS_USB4_CONNECTION,
+	};
+	struct sn201202x_test *t = sn201202x_test_usbw_port(test, 0);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(links); i++) {
+		t->sn.cd.tps.data_status = TPS_DATA_STATUS_DATA_CONNECTION | links[i];
+		sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+		KUNIT_EXPECT_EQ(test, t->usbws, i + 1);
+		KUNIT_EXPECT_EQ(test, t->usbw_mode, 0x09);
+		/* To be handed back at the wake, and asleep again until then */
+		KUNIT_EXPECT_TRUE(test, t->sn.usbw_macos);
+		KUNIT_EXPECT_TRUE(test, t->asleep);
+		KUNIT_EXPECT_EQ(test, t->sleeps, i + 1);
+	}
+}
+
+/* A USB2 device plugged straight in gets none then: it would wake the Mac at once. */
+static void sn201202x_usbw_usb2_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_usbw_port(test, TPS_DATA_STATUS_DATA_CONNECTION |
+					       TPS_DATA_STATUS_USB2_CONNECTION);
+
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 0U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
+	KUNIT_EXPECT_FALSE(test, t->sn.usbw_macos);
+
+	/* With a USB host asleep in place it does. */
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 1, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 1U);
+	KUNIT_EXPECT_TRUE(test, t->sn.usbw_macos);
+}
+
+/* An empty port gets none, whatever its last status, nor does one without the macOS entry. */
+static void sn201202x_usbw_none_test(struct kunit *test)
+{
+	struct sn201202x_test *t =
+		sn201202x_test_usbw_port(test, TPS_DATA_STATUS_TBT_CONNECTION);
+
+	t->sn.macos_sleep = false;
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	t->sn.macos_sleep = true;
+	t->sn.cd.tps.partner = NULL;
+	sn201202x_usbw_notify(&t->sn.usbw_nb, 0, NULL);
+	KUNIT_EXPECT_EQ(test, t->usbws, 0U);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 0U);
 }
 
 /* As read on a J713, the dock aside */
@@ -2319,6 +2401,9 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
 	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
 	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
+	KUNIT_CASE(sn201202x_usbw_tunnel_test),
+	KUNIT_CASE(sn201202x_usbw_usb2_test),
+	KUNIT_CASE(sn201202x_usbw_none_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
 	{}
 };

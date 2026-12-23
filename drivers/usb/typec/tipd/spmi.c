@@ -1210,7 +1210,8 @@ static int sn201202x_init(struct sn201202x *sn)
 	return ret == -EBUSY ? -EPROBE_DEFER : ret;
 }
 
-static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused);
+VISIBLE_IF_KUNIT int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep,
+					   void *unused);
 
 VISIBLE_IF_KUNIT int sn201202x_select_irq_get(struct device_node *np,
 					      bool *select_polled)
@@ -1608,7 +1609,8 @@ EXPORT_SYMBOL_IF_KUNIT(sn201202x_suspend);
  * apple,usb-remote-wake). With the macOS entry, apple-sleep's .prepare_late (after every noirq
  * suspend) calls sn201202x_usbw_notify().
  */
-static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep, void *unused)
+VISIBLE_IF_KUNIT int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_asleep,
+					   void *unused)
 {
 	struct sn201202x *sn = container_of(nb, struct sn201202x, usbw_nb);
 	struct tps6598x *tps = &sn->cd.tps;
@@ -1619,13 +1621,19 @@ static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_as
 		return NOTIFY_DONE;
 	guard(mutex)(&tps->lock);
 	sn->usbw_macos = false;
+	if (!tps->partner)
+		return NOTIFY_DONE;
 	/*
 	 * Only arm USB2 remote wake when a USB host is suspended in place to
 	 * hold the bus quiet. When Linux tears xHCI down before sleep, a
 	 * bus-powered USB2 device still sees VBUS and drives D+ active, which
 	 * causes USBw 0x09 to fire an immediate USB2_wake or SMC -ECANCELED.
+	 * A Thunderbolt or USB4 partner is not such a device: it is told of the
+	 * sleep as macOS tells it, with or without a USB host asleep.
 	 */
-	if (!usb_asleep || !tps->partner)
+	if (!usb_asleep &&
+	    !(tps->data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+				  CD321X_DATA_STATUS_USB4_CONNECTION)))
 		return NOTIFY_DONE;
 	start = ktime_get();
 	WRITE_ONCE(sn->atomic, true);
@@ -1645,6 +1653,7 @@ static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_as
 		 TIPD_USBW_HIGH_SPEED, usb_asleep, ret, ktime_us_delta(ktime_get(), start));
 	return NOTIFY_DONE;
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_usbw_notify);
 
 /*
  * J714s: enter the sleep as macOS does (its sleeps traced on the J714s). There, each
