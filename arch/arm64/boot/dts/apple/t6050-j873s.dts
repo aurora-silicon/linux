@@ -165,6 +165,15 @@
 #define T6050_ATC1_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * Mac mini (M5 Pro, J873s) has no Touch ID sensor; enable SEP without
+ * biometrics for /aliases/sep, hwrng, and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
 
 /* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
 #include "t6050-jack.dtsi"
@@ -193,3 +202,11 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * M5 Pro (G17S) GPU and loader-filled OPP/voltage tables (matching K114s/K116s).
+ * GPU, mailbox, and reserved-memory nodes stay disabled until aura validates
+ * the ADT and GPU firmware digest at boot.
+ */
+#include "t6050-k114-k116-gpu.dtsi"
+#include "t6050-g17s-gpu-opp.dtsi"

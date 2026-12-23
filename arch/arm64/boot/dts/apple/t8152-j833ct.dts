@@ -214,3 +214,4 @@
 #include "t8152-j873-usb.dtsi"
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j833ct-usb4-port2.dtsi"
+#include "t8152-j873-nvme.dtsi"
