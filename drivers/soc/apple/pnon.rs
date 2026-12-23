@@ -397,9 +397,10 @@ impl Exchange {
         core::mem::replace(&mut self.reply, KVec::new())
     }
 
-    /// The exchange a message arriving now can answer, if one is waiting.
+    /// The exchange a message arriving now can answer, if one is waiting and
+    /// has no answer yet.
     pub(crate) fn current(&self) -> Option<u64> {
-        if self.waiting {
+        if self.waiting && self.outcome.is_none() {
             Some(self.generation)
         } else {
             None
@@ -603,7 +604,8 @@ impl SepData {
     /// or given up, so none is sent while the key store works on a request, or
     /// the other way round. Overlapping requests are a suspect in
     /// https://github.com/aurora-silicon/linux/issues/7193, where neither
-    /// service answered.
+    /// service answered. The control messages that register the buffers go
+    /// out earlier and don't take the lock.
     ///
     /// A request that makes the enclave rewrite its policy record (see
     /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
@@ -1096,8 +1098,10 @@ mod tests {
         x.sending();
         x.sending();
         assert!(x.arrived());
+        assert_eq!(x.current(), Some(generation));
         assert!(x.answer(generation, DIGEST));
         assert!(x.arrived());
+        assert_eq!(x.current(), None);
         assert!(!x.answer(generation, DIGEST));
         assert_eq!(x.take(), Some(DIGEST));
         assert!(!x.stray_pending());
