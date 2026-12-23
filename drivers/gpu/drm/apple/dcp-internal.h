@@ -118,6 +118,8 @@ struct iomfb_atomic_input {
 	u64 iova[SWAP_SURFACES];
 	/* The primary plane is in the commit, on the CRTC and visible with a framebuffer */
 	bool primary_shown;
+	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
+	bool primary_only;
 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
 	struct drm_display_mode mode;
 	struct drm_display_mode phys_mode;
