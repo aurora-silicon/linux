@@ -988,6 +988,29 @@ static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
 }
 
+/* KWin can put a cursor-sized framebuffer on the primary plane. */
+static void v27_idle_skips_partial_surface_test(struct kunit *test)
+{
+	struct dcp_rect full = { .w = 2560, .h = 1600 };
+	struct dcp_rect below_notch = { .y = 64, .w = 2560, .h = 1600 };
+	struct dcp_rect cursor_src = { .w = 55, .h = 55 };
+	struct dcp_rect cursor_dst = { .x = 1252, .y = 836, .w = 55, .h = 55 };
+	struct dcp_rect narrow = { .w = 2559, .h = 1600 };
+	struct dcp_rect low = { .w = 2560, .h = 1599 };
+	struct drm_crtc_state cs = {};
+
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1600;
+	cs.adjusted_mode = cs.mode;
+
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &full));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &below_notch));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &cursor_src,
+								    &cursor_dst));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &narrow, &narrow));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &low, &low));
+}
+
 struct v27_dirtyfb_test {
 	struct drm_device drm;
 	struct apple_dcp dcp;
@@ -3438,6 +3461,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
+	KUNIT_CASE(v27_idle_skips_partial_surface_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
 	KUNIT_CASE(v27_vrr_reselect_test),
