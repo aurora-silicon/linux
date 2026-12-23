@@ -444,6 +444,17 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
 			*val = (long)ioft;
 		break;
 	}
+	/* Whole millivolts: only voltage channels take this type. */
+	case __SMC_KEY('u', 'i', '1', '6'): {
+		u16 mv = 0;
+
+		ret = apple_smc_read_u16(smc, sensor->macsmc_key, &mv);
+		if (ret < 0)
+			return ret;
+
+		*val = mv;
+		break;
+	}
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -1801,9 +1812,10 @@ static int macsmc_hwmon_create_sensor(struct device *dev, struct apple_smc *smc,
 		return ret;
 
 	/*
-	 * macsmc_hwmon_read_key() decodes only these two types, so a key of any
+	 * macsmc_hwmon_read_key() decodes only these types, so a key of any
 	 * other type, or one the SMC does not let us read, could only ever
-	 * return an error: do not set up a channel for it.
+	 * return an error: do not set up a channel for it. The unit of an integer
+	 * depends on its key. The voltages of the battery's cells are in mV.
 	 */
 	if (!(sensor->info.flags & APPLE_SMC_READABLE))
 		return -EACCES;
@@ -1815,6 +1827,12 @@ static int macsmc_hwmon_create_sensor(struct device *dev, struct apple_smc *smc,
 		break;
 	case __SMC_KEY('i', 'o', 'f', 't'):
 		if (sensor->info.size != sizeof(u64))
+			return -EINVAL;
+		break;
+	case __SMC_KEY('u', 'i', '1', '6'):
+		if (!of_node_name_prefix(sensor_node, "voltage-"))
+			return -EOPNOTSUPP;
+		if (sensor->info.size != sizeof(u16))
 			return -EINVAL;
 		break;
 	default:
