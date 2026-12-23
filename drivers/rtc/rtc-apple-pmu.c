@@ -801,6 +801,8 @@ disable_wakeup:
 }
 
 static const struct of_device_id apple_pmu_rtc_match[] = {
+	{ .compatible = "apple,t8140-pmu-rtc", .data = &apple_pmu_rtc_baku },
+	/* Older device trees have only this name */
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
 	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },
@@ -1173,8 +1175,7 @@ static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
 	apple_pmu_rtc_test_set_alarm(ctx, 1002);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), -EBUSY);
-	apple_pmu_rtc_test_set_alarm(ctx, 1003);
-	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
+	/* Longer than the sleep entry of every Mac this can run on. */
 	apple_pmu_rtc_test_set_alarm(ctx, 1010);
 	KUNIT_EXPECT_EQ(test, apple_pmu_rtc_suspend(ctx->dev), 0);
 

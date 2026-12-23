@@ -1620,15 +1620,19 @@ static void centauri_t6050_s2idle_wake(struct centauri_t6050 *c)
 
 /*
  * Every Alpha MSI ends a WoWLAN-armed s2idle, so the firmware must first know that the host
- * sleeps: for an awake host it also signals routine events and data.
+ * sleeps: for an awake host it also signals routine events and data. If it can't be told,
+ * sleep with the MSIs unarmed: that costs the wake, not the sleep.
  */
 static int centauri_t6050_s2idle_sleep(struct centauri_t6050 *c)
 {
 	int ret;
 
 	ret = centauri_t6050_wifi_suspend(c);
-	if (ret)
-		return ret;
+	if (ret) {
+		dev_warn(&c->pdev->dev, "Alpha host sleep failed (%d); s2idle without WoWLAN\n",
+			 ret);
+		return 0;
+	}
 	ret = centauri_t6050_alpha_set_irq_wake(c, true);
 	/* Set the wake flag before reading the rings: an earlier event raised no wake. */
 	smp_mb();
@@ -1656,7 +1660,8 @@ static int centauri_t6050_suspend(struct device *dev)
 				ret = centauri_t6050_s2idle_sleep(c);
 				if (ret)
 					return ret;
-				device_set_awake_path(dev);
+				if (c->alpha_irq_wake)
+					device_set_awake_path(dev);
 			}
 			ret = pci_save_state(pdev);
 			if (ret && c->alpha_irq_wake)

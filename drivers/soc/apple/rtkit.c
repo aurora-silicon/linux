@@ -4203,6 +4203,19 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
 
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	int ret;
+
+	/* The atomic sender waits for TX space without servicing the receive FIFO. */
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_send_message(rtk, ep, msg, NULL, true);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_send);
+
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want)
 {
 	struct apple_mbox_msg m = { .msg0 = msg, .msg1 = ep };
@@ -4410,25 +4423,9 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_sleep_stop);
 
-int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
+int apple_rtkit_slept_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
 	int ret;
-
-	/*
-	 * No real sleep: a firmware that idled doesn't come back from that with its power kept,
-	 * and stays down until the next sleep restarts it. One whose idle failed still runs.
-	 */
-	if (!pm_resume_via_firmware()) {
-		if (apple_rtkit_private(rtk)->rx_held)
-			apple_rtkit_resume_rx(rtk);
-		if ((cpu_control && !(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN)) ||
-		    (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
-			return -EAGAIN;
-		/* Its AP idle took and its IOP idle didn't: endpoints stay shut until AP on. */
-		if ((rtk->ap_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
-			return apple_rtkit_ap_power(rtk, true);
-		return 0;
-	}
 
 	ret = apple_rtkit_warm_restart(rtk);
 	if (apple_rtkit_private(rtk)->rx_held)
@@ -4451,6 +4448,28 @@ int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 	}
 
 	return apple_rtkit_boot(rtk);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_slept_return);
+
+int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
+{
+	/*
+	 * No real sleep: a firmware that idled doesn't come back from that with its power kept,
+	 * and stays down until the next sleep restarts it. One whose idle failed still runs.
+	 */
+	if (!pm_resume_via_firmware()) {
+		if (apple_rtkit_private(rtk)->rx_held)
+			apple_rtkit_resume_rx(rtk);
+		if ((cpu_control && !(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN)) ||
+		    (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+			return -EAGAIN;
+		/* Its AP idle took and its IOP idle didn't: endpoints stay shut until AP on. */
+		if ((rtk->ap_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+			return apple_rtkit_ap_power(rtk, true);
+		return 0;
+	}
+
+	return apple_rtkit_slept_return(rtk, cpu_control);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_sleep_return);
 

@@ -33,12 +33,36 @@ static void avd_slots_and_tags(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[i], pool[i].tag, -EIO));
 	}
 	pool[0].state = AVD_FRAME_FREE;
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EOVERFLOW);
-	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, (u64)(U32_MAX >> 4) + 1),
-			-EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, avd_slot_reserve(&pool[0], ctx, 0), -EINVAL);
 	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, 100), 0);
 	pool[0].state = AVD_FRAME_SUBMITTED;
 	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[0], 16, 0));
+}
+
+/* The decoder keeps taking frames, in order, once the tag's counter wraps. */
+static void avd_tag_wrap(struct kunit *test)
+{
+	struct avd_ctx *ctx = (void *)test;
+	struct avd_frame *pool;
+	u64 seq = (U32_MAX >> 4) - 1;
+
+	pool = kunit_kcalloc(test, AVD_MAX_FRAMES, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	pool[1].idx = 1;
+
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[0], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[0].tag, 0xfffffff0U);
+	KUNIT_ASSERT_EQ(test, avd_slot_reserve(&pool[1], ctx, avd_seq_next(&seq)), 0);
+	KUNIT_EXPECT_EQ(test, pool[1].tag, 0x11U);
+
+	/* Order follows the full number, not the tag. */
+	KUNIT_EXPECT_TRUE(test, avd_slot_first(pool, &pool[0]));
+	KUNIT_EXPECT_FALSE(test, avd_slot_first(pool, &pool[1]));
+	pool[0].state = AVD_FRAME_SUBMITTED;
+	pool[1].state = AVD_FRAME_SUBMITTED;
+	KUNIT_EXPECT_FALSE(test, avd_slot_complete(&pool[1], 0xfffffff1U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[1], 0x11U, 0));
+	KUNIT_EXPECT_TRUE(test, avd_slot_complete(&pool[0], 0xfffffff0U, 0));
 }
 
 static void avd_retirement_order(struct kunit *test)
@@ -104,31 +128,48 @@ static void avd_watchdog_and_retry(struct kunit *test)
 
 static void avd_completion_parser(struct kunit *test)
 {
-	/* Synthetic layout for parser testing; never a claimed Borage wire ABI. */
-	struct avd_apple_reply_layout layout = {
-		.type_word = 0, .type_mask = 0x1f,
-		.client_word = 1, .client_shift = 16, .client_mask = 0x3ff,
-		.frame_word = 3, .status_word = 4, .done_type = 8, .verified = true,
-	};
+	struct avd_apple_reply_layout layout = avd_t6040_apple_hw.reply;
 	struct avd_apple_reply reply;
-	u32 record[AVD_APPLE_RESULT_WORDS] = { 7, 5 << 16, 0, 0x12340 };
+	u32 record[AVD_APPLE_RESULT_WORDS] = {
+		AVD_APPLE_CMD_VP_DONE | (5U << 22),
+		0x12340,
+		0x9999, /* Cycle counter word must not be treated as error status */
+	};
+
+	KUNIT_EXPECT_TRUE(test, avd_t6040_apple_hw.reply.verified);
+	KUNIT_EXPECT_TRUE(test, avd_borage_hw.reply.verified);
+	KUNIT_EXPECT_FALSE(test, avd_t6040_apple_hw.verified);
+	KUNIT_EXPECT_FALSE(test, avd_borage_hw.verified);
 
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 19, &layout, &reply), -EMSGSIZE);
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINPROGRESS);
-	record[0] = 8;
+	record[0] = AVD_APPLE_CMD_FRAME_DONE | (5U << 22);
 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
 	KUNIT_EXPECT_EQ(test, reply.client, 5U);
 	KUNIT_EXPECT_EQ(test, reply.frame, 0x12340U);
+	KUNIT_EXPECT_EQ(test, reply.ack, 0U);
 	KUNIT_EXPECT_EQ(test, reply.status, 0);
-	record[4] = 1;
+	record[0] = AVD_APPLE_CMD_FRAME_DONE | (2U << 5) | (5U << 22);
 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
+	KUNIT_EXPECT_EQ(test, reply.ack, 2U);
 	KUNIT_EXPECT_EQ(test, reply.status, -EIO);
+	record[0] = AVD_APPLE_CMD_START_SESSION | (5U << 22);
+	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
+	KUNIT_EXPECT_TRUE(test, avd_apple_reply_is_cmd_ack(reply.type));
 	record[0] = 3;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
+	KUNIT_EXPECT_FALSE(test, avd_apple_reply_is_cmd_ack(reply.type));
 	layout.frame_word = 20;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINVAL);
 	layout.verified = false;
 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EOPNOTSUPP);
+
+	/* Direct DMEM offset validation for completion mailbox records. */
+	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x01094000, 0x01094000, 0x12000));
+	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x010a5fb0, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x010a5fb4, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01094002, 0x01094000, 0x12000));
+	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01093ffc, 0x01094000, 0x12000));
 }
 
 static void avd_command_builders(struct kunit *test)
@@ -143,19 +184,27 @@ static void avd_command_builders(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(config); i++)
 		KUNIT_EXPECT_EQ(test, get_unaligned_le64(avd_borage_config + i * 8), config[i]);
-	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 3), 0);
+	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.inbox_base, 0x01096cf8U);
+	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.work_seq_mod, 6);
+	KUNIT_EXPECT_EQ(test, avd_borage_hw.inbox_base, 0x01482cf8U);
+	KUNIT_EXPECT_EQ(test, avd_borage_hw.work_seq_mod, 4);
+	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 5), 0);
 	KUNIT_EXPECT_EQ(test, f.cmd[0], 1U | (15U << 10) | (1023U << 22));
-	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (3U << 16));
+	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (5U << 16));
 	KUNIT_EXPECT_EQ(test, f.cmd[3], 0x1234U);
 	KUNIT_EXPECT_EQ(test, f.cmd[23], 0U);
 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 1024, 0, 0), -EINVAL);
 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 16, 0), -EINVAL);
-	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 4), -EINVAL);
+	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 6), -EINVAL);
 	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 2, 6, 17, 42), 0);
-	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 16));
+	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 22));
 	KUNIT_EXPECT_EQ(test, cmd[1], 17U);
 	KUNIT_EXPECT_EQ(test, cmd[2], 42U);
 	KUNIT_EXPECT_EQ(test, cmd[23], 0U);
+	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 0, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, cmd[0], 9U << 22);
+	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 5, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, cmd[0], 5U | (9U << 22));
 	KUNIT_EXPECT_EQ(test, avd_apple_session_command(cmd, 2, 3, 0, 0), -EINVAL);
 }
 
@@ -825,6 +874,7 @@ static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
 
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
+	KUNIT_CASE(avd_tag_wrap),
 	KUNIT_CASE(avd_retirement_order),
 	KUNIT_CASE(avd_watchdog_and_retry),
 	KUNIT_CASE(avd_completion_parser),

@@ -1,15 +1,16 @@
 .. SPDX-License-Identifier: GPL-2.0-or-later
 
-=================================
-Apple J700 C1FE multitouch report
-=================================
+============================
+Apple C1FE multitouch report
+============================
 
 The trackpad of the Apple J700 (MacBook Neo) is driven by Apple's C1FE
 controller. Its MTP firmware delivers touch data as HID report 0x75 over
 the DockChannel HID transport, in a layout that differs from the one the
 earlier Apple Silicon laptops use. hid-magicmouse selects this layout when
 the transport's ``multi-touch`` device tree node is compatible with
-``apple,j700-multitouch``.
+``apple,c1fe-multitouch``, or with ``apple,j700-multitouch``, the name older
+device trees use.
 
 Report layout
 =============
@@ -41,17 +42,17 @@ Contact records
 ===============
 
 A contact record has the layout of ``struct tp_finger`` in hid-magicmouse:
-signed 16-bit X at offset 4 and Y at offset 6 of the record. Y is negated,
-as for the other MTP trackpads, and the axis ranges come from the same
-dimensions query (feature report 0xd9). The touch area, tool area,
-orientation and pressure fields of the record are not known to carry
-meaningful values on this controller, which has no force sensor; they are
-not decoded, and the input device does not advertise them. The touch area
-field is zero on some genuine contacts, so unlike the earlier layout a
-record is never dropped because of it: every one of the N declared
-contacts is reported.
+the path ID at offset 0, the touch state at offset 1, and signed 16-bit X
+at offset 4 and Y at offset 6 of the record. Y is negated, as for the other
+MTP trackpads, and the axis ranges come from the same dimensions query
+(feature report 0xd9). The touch and tool areas are reported as for the
+other MTP trackpads. The controller has no force sensor, so orientation and
+pressure are not reported, and the input device does not advertise them.
 
-Contacts are matched to slots by position, as for the other MTP trackpads.
+A contact with a touch area of zero is not reported. If the ``multi-touch``
+node has ``apple,touch-states``, as on the J700, a contact is reported only in
+the states 3 and 4, in which the finger touches the pad, and keeps the slot of
+its path ID. Without the property, contacts are matched to slots by position.
 Each valid report is a complete frame, so a report with N = 0 releases
 every contact. The button is reported independently of the contact count.
 

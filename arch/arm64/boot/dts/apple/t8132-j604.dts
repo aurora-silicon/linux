@@ -94,7 +94,7 @@
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
-		apple,max-brightness = <1000>;
+		apple,max-brightness = <600>;
 	};
 };
 
@@ -370,6 +370,9 @@
 				  "ipd", "wifibt", "acattach", "acdetach",
 				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo",
 				  "rtc";
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 applies the mask; t8132_lower_io lowers ATC0. */
+	apple,sleep-pmvc = <0x100>;
 };
 
 &bluetooth0 {

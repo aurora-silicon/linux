@@ -67,7 +67,7 @@ static void apple_clpc_gpu_cold_wake_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	gpu->wake = &wake.work;
 	apple_clpc_gpu_set_active(gpu, true);
@@ -75,6 +75,7 @@ static void apple_clpc_gpu_cold_wake_test(struct kunit *test)
 	/* Model provider withdrawal before its work storage is destroyed. */
 	gpu->wake = NULL;
 	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
 	apple_clpc_gpu_put(gpu);
 }
 
@@ -453,7 +454,7 @@ static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ane);
 	kref_init(&ane->ref);
 	spin_lock_init(&ane->lock);
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	ane->wake = &wake.work;
 	kref_get(&ane->ref);
@@ -469,6 +470,7 @@ static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
 	KUNIT_EXPECT_FALSE(test, completion_done(&wake.done));
 	apple_clpc_ane_put(ane);
+	destroy_delayed_work_on_stack(&wake.work);
 }
 
 static void apple_clpc_cpu_busy_floor_test(struct kunit *test)
@@ -1963,7 +1965,7 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 	KUNIT_EXPECT_GT(test, gpu->wake_delay, 0ul);
 
 	/* Delayed wake fires both on cold active edge and repeated active submits. */
-	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	INIT_DELAYED_WORK_ONSTACK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
 	gpu->wake = &wake.work;
 	apple_clpc_gpu_set_active(gpu, true);
@@ -1975,6 +1977,7 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 
 	gpu->wake = NULL;
 	cancel_delayed_work_sync(&wake.work);
+	destroy_delayed_work_on_stack(&wake.work);
 
 	/* Non-gpu_demand SoCs keep immediate (delay 0) cold publication wakes. */
 	clpc->hw = &apple_clpc_hw_t8132;

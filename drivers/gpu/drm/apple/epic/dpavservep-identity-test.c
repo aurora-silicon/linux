@@ -173,6 +173,9 @@ static void dpavid_admission(struct kunit *test)
 	struct apple_dcp_afkep *ep;
 	struct apple_dcp *dcp;
 
+	if (c->role == DPAVID_EXT26 && !IS_ENABLED(CONFIG_APPLE_T8122_FW26))
+		kunit_skip(test, "needs CONFIG_APPLE_T8122_FW26");
+
 	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
 	svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);

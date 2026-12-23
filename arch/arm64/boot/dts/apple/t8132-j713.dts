@@ -196,37 +196,4 @@
 	apple,dp-alt-mode;
 };
 
-/*
- * The ADT iop-pmp-nub soc-device records 16 and 17 are DISPEXT0 and
- * DISPEXT1. Each external DCP needs its own acknowledged request for
- * the PMP to scale its display clock above the boot rate.
- */
-&pmp_report {
-	pmp_report_dispext0: report@10 {
-		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x10>;
-		label = "pmp-dispext0";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_dispext0_cpu>;
-		apple,always-on;
-	};
-
-	pmp_report_dispext1: report@11 {
-		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <0x11>;
-		label = "pmp-dispext1";
-		#power-domain-cells = <0>;
-		power-domains = <&ps_dispext1_cpu>;
-		apple,always-on;
-	};
-};
-
-&dcpext0 {
-	apple,pmp-report = <&pmp_report_dispext0>;
-};
-
-&dcpext1 {
-	apple,pmp-report = <&pmp_report_dispext1>;
-};
-
 #include "macbook-air-13-camera-cutout.dtsi"

@@ -2058,6 +2058,13 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) || !self.registered.load(Relaxed) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sleep refused: the enclave session is no longer active\n"
+            );
+            return Err(ENODEV);
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
@@ -3783,10 +3790,9 @@ impl SepData {
         // state `finish_bringup()` sets, so it follows the store.
         ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
-        // As macOS does once the enclave is up.
+        // As macOS does once the enclave is up. The boot-policy digest read
+        // follows when it is done, see the work item.
         Self::queue_stac_online(this.clone());
-        // The enclave's account of the LocalPolicy that admitted this boot.
-        Self::queue_pnon_digest(this.clone());
         // Record xars availability; OOL is registered lazily at shutdown.
         this.xars_attach();
         Self::arm_settle(this);
@@ -4412,6 +4418,12 @@ impl WorkItem<STAC_WORK_ID> for SepData {
 
     fn run(this: Arc<SepData>) {
         this.run_stac_online();
+        // The enclave's account of the LocalPolicy that admitted this boot,
+        // read once. Not at the same time as the report above: both register
+        // their buffers and send their first request right after the bring-up,
+        // and the digest read went unanswered at some starts
+        // (https://github.com/aurora-silicon/linux/issues/7193).
+        SepData::queue_pnon_digest(this);
     }
 }
 

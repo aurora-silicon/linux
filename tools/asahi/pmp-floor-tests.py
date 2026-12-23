@@ -548,6 +548,13 @@ def static_checks():
     # parameter, and the levels come from apple,cpu-memory-floor.
     probe = block(floor, 'static int pmp_floor_probe(')
     assert 'of_property_present(dev->of_node, "apple,cpu-memory-floor")' in probe
+    assert 'if (!rep->offsets->clpc_memory_floor)' in probe
+    for name in ('t8140', 't6041', 't8132', 't8142'):
+        m = re.search(rf'apple_pmp_offsets_{name} = \{{(.*?)\n\}};', src, re.S)
+        assert m and '.clpc_memory_floor = true,' in m.group(1), name
+    for name in ('t600x', 't602x', 't6030', 't6031', 't8112', 't8122', 'j613_25g83'):
+        m = re.search(rf'apple_pmp_offsets_{name} = \{{(.*?)\n\}};', src, re.S)
+        assert m and 'clpc_memory_floor' not in m.group(1), name
     assert 'pmp_floor_word_of(cells, n, &on)' in probe
     assert 'of_machine_is_compatible' not in floor and 'module_param' not in floor
     assert 'j613_floor' not in src and 'floor_default' not in src

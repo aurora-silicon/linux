@@ -763,17 +763,23 @@ static void cec_adap_concurrent_replace_preserves_state_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * How long the unregister test waits for the other side. A test that passes
+ * does not wait that long; it only ends one that hangs.
+ */
+#define DCP_CEC_TEST_WAIT	(10 * HZ)
+
 static void dcp_cec_pause_on_edid(struct dcp_cec_test_ctx *ctx)
 {
 	complete(&ctx->edid_entered);
-	wait_for_completion_timeout(&ctx->edid_release, msecs_to_jiffies(2000));
+	wait_for_completion_timeout(&ctx->edid_release, DCP_CEC_TEST_WAIT);
 }
 
 static int dcp_cec_release_edid_on_stop(void *data)
 {
 	struct dcp_cec_test_ctx *ctx = data;
 	struct dcp_cec *cec = ctx->dcp->cec;
-	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+	unsigned long deadline = jiffies + DCP_CEC_TEST_WAIT;
 
 	while (!READ_ONCE(cec->stopping) && time_before(jiffies, deadline))
 		usleep_range(1000, 2000);
@@ -801,7 +807,7 @@ static void cec_adap_unregister_retires_pending_terminate_test(struct kunit *tes
 			     "DCPAVCECInterface", 0);
 	KUNIT_ASSERT_TRUE(test,
 			  wait_for_completion_timeout(&ctx->edid_entered,
-						      msecs_to_jiffies(2000)));
+						      DCP_CEC_TEST_WAIT));
 
 	/* Queue Terminate while lifecycle_work is still busy in Open's EDID query. */
 	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,

@@ -982,6 +982,72 @@ static void asc_test_job_xrgb(struct kunit *test)
 }
 
 /*
+ * Each side's memory words follow its own sample size: a P010 picture is
+ * marked as 16-bit samples when it is written, as it is when it is read.
+ */
+static void asc_test_job_sample_size(struct kunit *test)
+{
+	static const struct {
+		u32 src, dst;
+		u32 read[4], write[4];
+	} jobs[] = {
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
+		  { 0x08, 0x28, 0x28, 0x20 }, { 0x08, 0x28, 0x28, 0x20 } },
+		{ V4L2_PIX_FMT_P010, V4L2_PIX_FMT_NV12,
+		  { 0x0a, 0x2a, 0x2a, 0x20 }, { 0x08, 0x28, 0x28, 0x20 } },
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_P010,
+		  { 0x08, 0x28, 0x28, 0x20 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+		{ V4L2_PIX_FMT_P010, V4L2_PIX_FMT_P010,
+		  { 0x0a, 0x2a, 0x2a, 0x20 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+		{ V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_P010,
+		  { 0x08, 0x08, 0x08, 0x08 }, { 0x0a, 0x2a, 0x2a, 0x20 } },
+	};
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_csc csc;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_BT2020, V4L2_QUANTIZATION_LIM_RANGE,
+					      false, &csc), 0);
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(jobs); i++) {
+		unsigned int j = i / 2;
+		struct asc_job job = {
+			.src = {
+				.fmt = asc_find_format(jobs[j].src),
+				.width = 640, .height = 480,
+				.dva = { 0xf0000000U, 0xf0200000U },
+				.stride = { 2560, 2560 },
+			},
+			.dst = {
+				.fmt = asc_find_format(jobs[j].dst),
+				.width = 640, .height = 480,
+				.dva = { 0xf1000000U, 0xf1200000U },
+				.stride = { 2560, 2560 },
+			},
+			.msr10 = i % 2,
+		};
+		int n;
+
+		if (!job.src.fmt->yuv)
+			job.csc = &csc;
+		n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		for (unsigned int k = 0; k < 4; k++) {
+			bool found;
+
+			KUNIT_EXPECT_EQ_MSG(test, t_final(w, n, 0x13810 + 4 * k, &found),
+					    jobs[j].read[k], "%p4cc -> %p4cc read word %u",
+					    &jobs[j].src, &jobs[j].dst, k);
+			KUNIT_EXPECT_TRUE(test, found);
+			KUNIT_EXPECT_EQ_MSG(test, t_final(w, n, 0x13c10 + 4 * k, &found),
+					    jobs[j].write[k], "%p4cc -> %p4cc write word %u",
+					    &jobs[j].src, &jobs[j].dst, k);
+			KUNIT_EXPECT_TRUE(test, found);
+		}
+	}
+}
+
+/*
  * Direct-MMIO RGB byte-order crossbar swizzle (ABGR32/XBGR32 vs ARGB32/XRGB32)
  * on both MSR10 and MSR12+, plus format negotiation isolation against MSR23.
  */
@@ -3365,6 +3431,11 @@ static void asc_test_msr23_film_grain_per_frame(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdl);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_ctrls_action, ctx), 0);
 
+	/* Clients list the controls of a class under its heading. */
+	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_CODEC_STATELESS_CLASS);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	KUNIT_EXPECT_EQ(test, ctrl->type, V4L2_CTRL_TYPE_CTRL_CLASS);
+
 	ctrl = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_AV1_FILM_GRAIN);
 	KUNIT_ASSERT_NOT_NULL(test, ctrl);
 
@@ -4164,6 +4235,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_lossless_geom),
 	KUNIT_CASE(asc_test_job_lossless),
 	KUNIT_CASE(asc_test_job_xrgb),
+	KUNIT_CASE(asc_test_job_sample_size),
 	KUNIT_CASE(asc_test_rgb_swizzle_and_negotiation),
 	KUNIT_CASE(asc_test_filters),
 	KUNIT_CASE_PARAM(asc_test_job_scaled, asc_scale_gen_params),
