@@ -92,7 +92,7 @@
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
-		apple,max-brightness = <1000>;
+		apple,max-brightness = <600>;
 	};
 };
 
