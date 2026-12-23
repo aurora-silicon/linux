@@ -135,6 +135,8 @@ int apple_mbox_poll_one(struct apple_mbox *mbox);
  */
 int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg);
 int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg);
+/* Whether a message waits in the receive FIFO, which it stays in: 1, 0 or an error. */
+int apple_mbox_recv_waiting(struct apple_mbox *mbox);
 /* Bit 0 of the receive control word, for firmware that powers itself down. */
 void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled);
 /* Whether the mailbox uses a counted-FIFO post-office window (no I2A control). */
