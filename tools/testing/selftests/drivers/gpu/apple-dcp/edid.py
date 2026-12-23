@@ -1492,6 +1492,7 @@ typedef uint64_t u64;
 #define dev_info(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define msecs_to_jiffies(ms) (ms)
+static unsigned long jiffies;
 
 enum {
     DCP_FIRMWARE_V_26_6_DESKTOP = 1,
@@ -1621,6 +1622,10 @@ struct apple_dcp {
     bool typec_work_enabled;
     bool typec_cable_connected;
     bool typec_unplug_pending;
+    bool typec_modeset_failed;
+    bool link_recovery_reconnect;
+    bool link_recovery_unplug;
+    unsigned long link_recovery_unplug_at;
     bool typec_reconnect_recovery;
     bool typec_hpd_held;
     bool typec_crtc_off;
@@ -1650,6 +1655,9 @@ static int dcp_external_disconnect(struct apple_dcp *dcp, bool physical)
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *dcp) { (void)dcp; }
 static void afk_late_replies_wake(void *ep) { (void)ep; }
 static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *dcp) { (void)dcp; }
+/* Only the link recovery's own drop checks; none here. */
+static bool dcp_link_recovery_drop_locked(struct apple_dcp *dcp, u64 generation)
+{ (void)dcp; (void)generation; return true; }
 static void iomfb_present_lost(struct apple_dcp *dcp, bool keep) { (void)dcp; (void)keep; }
 static void dcp_fabric_pmp_idle(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_peer_unplug_v27(struct apple_dcp *dcp) { (void)dcp; return 0; }
