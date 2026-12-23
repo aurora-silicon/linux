@@ -20,6 +20,7 @@ enum {
 	HCI_QUIRK_BROKEN_EXT_SCAN,
 	HCI_QUIRK_BROKEN_LE_CODED,
 	HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY,
+	HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED,
 	HCI_QUIRK_NO_SUSPEND_NOTIFIER,
 };
 
@@ -37,6 +38,7 @@ struct bcm4377_hw {
 	bool broken_ext_scan;
 	bool broken_le_coded;
 	bool broken_le_ext_adv_report_phy;
+	bool wideband_speech;
 };
 
 struct bcm4377_data {
@@ -75,8 +77,8 @@ SUFFIX = r'''
 int main(void)
 {
 	static const struct bcm4377_hw variants[] = {
-		{ false, false, false, false },
-		{ true, true, true, true },
+		{ false, false, false, false, false },
+		{ true, true, true, true, true },
 	};
 
 	for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
@@ -88,6 +90,8 @@ int main(void)
 		pm_notifier_registrations = 0;
 		/* QUIRKS */
 		assert(hci_register_suspend_notifier(hdev) == 0);
+		assert(hci_test_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED) ==
+		       variants[i].wideband_speech);
 		assert(pm_notifier_registrations == 0);
 		assert(hdev->suspend_notifier.notifier_call == NULL);
 	}
