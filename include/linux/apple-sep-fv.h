@@ -59,5 +59,9 @@ int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
 int apple_sep_fv_retire_volume_key(const u8 volume_uuid[16], const u8 *record,
 				   size_t record_len);
 int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped);
+int apple_sep_fv_new_sealed_volume_key(const u8 binding[16], const u8 *secret,
+				       size_t secret_len, u8 *unlock_record,
+				       size_t *unlock_record_len,
+				       u8 *volume_key, size_t *volume_key_len);
 
 #endif
