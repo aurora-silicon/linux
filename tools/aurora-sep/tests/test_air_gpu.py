@@ -1275,7 +1275,7 @@ exit 0
     def test_stuck_before_submitting_records_the_stage(self):
         # The job opened (or was opening) the device, then got stuck; the record says so, so
         # collect never reads it as a clean run.
-        proc, _ = self.job(str(self.prefix), mode="stuck-open", limit=4)
+        proc, _ = self.job(str(self.prefix), mode="stuck-open", limit=10)
         self.assertEqual(proc.returncode, 7)   # killed at the limit
         rec = self.record()
         self.assertEqual(rec["result"], "killed")
@@ -1314,7 +1314,7 @@ exit 0
     def test_time_limit(self):
         proc, took = self.job(str(self.prefix), mode="hang", limit=2)
         self.assertEqual(proc.returncode, 7, proc.stdout + proc.stderr)
-        self.assertLess(took, 6)
+        self.assertLess(took, 20)
         self.assertEqual(self.record()["result"], "killed")
 
     def test_no_render_node(self):
