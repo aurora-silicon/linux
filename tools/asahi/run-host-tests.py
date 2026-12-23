@@ -1881,7 +1881,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
                                    'panel-ignored',
-                                   'cold-restore-keeps-enclave', 'enclave-silent-ignored',
+                                   'cold-restore-keeps-enclave', 'restore-over-enclave',
+                                   'restore-over-unloaded', 'hibernate-keystore-only',
+                                   'enclave-silent-ignored',
                                    'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

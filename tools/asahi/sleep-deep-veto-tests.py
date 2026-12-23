@@ -28,6 +28,15 @@ MUTATIONS = {
     "unbound-coproc-ignored": ("apple_sleep_deep_vetoed", "sleep_gate_unbound_running(s)", "NULL"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # A restore over a kernel whose buffers the enclave holds.
+    "restore-over-enclave": ("sep_pm_notify", "return notifier_from_errno(-EBUSY);", "return NOTIFY_OK;"),
+    "restore-over-unloaded": (
+        "aura_hibernate_pm_notify",
+        "return notifier_from_errno(-EBUSY);",
+        "return NOTIFY_OK;",
+    ),
+    # An image the next boot will refuse to restore.
+    "hibernate-keystore-only": ("sep_pm_notify", "if (sep_keystore_only())", "if (0 && sep_keystore_only())"),
     # An enclave that no longer answers is told to sleep all the same.
     "enclave-silent-ignored": ("sep_pm_deep_vetoed", "sep_pm_silent()", "false"),
     # A failed M1 PMP recovery is known before tasks freeze.
@@ -77,6 +86,9 @@ functions |= {
         "sep_pm_veto_unregister",
     )
 }
+functions["aura_hibernate_pm_notify"] = function(
+    (root / "drivers/soc/apple/aura-hibernate.c").read_text(), "aura_hibernate_pm_notify"
+)
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
 for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
     functions[name] = function(pmp, name)
