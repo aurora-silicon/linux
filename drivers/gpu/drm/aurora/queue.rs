@@ -6525,6 +6525,19 @@ pub(crate) enum Park {
     Qid,
 }
 
+/// Whether what `park` names can come back from a queue that keeps working: a render graph, where
+/// queues hold a second one (`pairs`).
+pub(crate) const fn second_graph_serves(park: Park, pairs: usize) -> bool {
+    matches!(park, Park::Render) && pairs > 1
+}
+
+/// The render graphs a queue starts work on: also its second one if it has it (`claimed`), unless
+/// a queue waits for its first (`awaited`). That lets the second ones run dry, so that
+/// [`Queue::reclaim_render_siblings`] finds an idle one also among queues that never rest.
+pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
+    if claimed && !awaited { 2 } else { 1 }
+}
+
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_g17p_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
@@ -8336,7 +8349,7 @@ impl Queue {
         q.inner.lock().qid_claim = hold.keep();
         if !q.spec.is_classic_or_tier3() {
             q.fw.note_sksm_queue(true);
-            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
+            if q.render_pairs > 1 { q.reclaim_render_siblings(crate::fw::SKSM_RENDER_GRAPH_SLOTS); }
         }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
@@ -13606,7 +13619,9 @@ impl Queue {
         } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
             g.render_sibling_claimed = self.try_claim_render_sibling();
         }
-        let held = if g.render_sibling_claimed { 2 } else { 1 };
+        let held = usable_render_pairs(
+            g.render_sibling_claimed, self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
+        );
         let spread = spread && g.render_sibling.is_some();
         let mut pair =
             render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
@@ -14771,19 +14786,28 @@ impl Queue {
     /// as long as a submit may wait for the GPU (`wait_timeout_ms`, at least
     /// `G17P_PRESSURE_WAIT_NS`): with more clients rendering at once than slots, they take
     /// turns instead of failing.
+    ///
+    /// Where queues hold a second render graph, an idle one of any queue goes back first.
     fn park_retry<T>(
         &self, park: Park, full: impl Fn() -> bool, mut take: impl FnMut() -> Result<T>,
     ) -> Result<T> {
         let wait_ns = (u64::from(self.wait_timeout_ms()) * 1_000_000).max(G17P_PRESSURE_WAIT_NS);
         let deadline = fence::now_ns().saturating_add(wait_ns);
+        let siblings = second_graph_serves(park, self.render_pairs);
+        let mut awaited = None;
         let mut turn = None;
         let mut not_full = 0u32;
         loop {
             let e = match take() {
-                Err(e) if e == ENOSPC && self.fw.is_g17p() => e,
+                Err(e) if e == ENOSPC && (siblings || self.fw.is_g17p()) => e,
                 res => return res,
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
+            if siblings && awaited.is_none() {
+                let waits = self.fw.first_graph_waits();
+                waits.fetch_add(1, Ordering::AcqRel);
+                awaited = Some(G17pCompPoolClaim(waits));
+            }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
             let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
                 ParkStep::Retry => continue,
@@ -14792,7 +14816,10 @@ impl Queue {
                 ParkStep::Park => {
                     /* Parking releases a graph: a firmware request, never while it sleeps. */
                     let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* One second graph at a time: a GPU restart waits for the gate. */
+                    if siblings { self.reclaim_render_siblings(1); }
+                    (siblings && !full())
+                        || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
                 }
             };
             if !parked {
@@ -15441,7 +15468,9 @@ impl Queue {
             self.arm_tvb_idle_work(ms);
         }
     }
-    fn reclaim_render_siblings(&self) {
+    /// Gives idle second render graphs back while the open queues want more graphs than there are,
+    /// at most `max` of them.
+    fn reclaim_render_siblings(&self, max: usize) {
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
@@ -15450,8 +15479,9 @@ impl Queue {
             let mut owners = self.fw.render_sibling_owners().lock();
             'outer: for bound in [false, true] {
                 let mut i = 0;
-                while i < owners.len() && self.fw.render_pair_demand(owners.len())
-                        > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
+                while i < owners.len() && reclaimed.len() < max
+                    && self.fw.render_pair_demand(owners.len()) > crate::fw::SKSM_RENDER_GRAPH_SLOTS
+                {
                     // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
                     // and the list's lock is held.
                     let q = unsafe { &*owners[i].0 };
@@ -15464,6 +15494,13 @@ impl Queue {
                                     )
                                 })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
+                            // The firmware may still have to read an install item of a graph that
+                            // has no work yet.
+                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
+                            {
+                                i += 1;
+                                continue;
+                            }
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
@@ -16118,6 +16155,32 @@ mod render_overlap_tests {
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8132).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6050).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8142).unwrap()));
+    }
+    #[test]
+    fn test_first_graph_outranks_second_ones() {
+        /* The M5 Max waits for a second graph to come back, the M5 Pro has none. */
+        let serves = |cores_id, core_id| {
+            let pairs = crate::chip::select_t6050(cores_id, core_id).unwrap().render_pairs();
+            [Park::Render, Park::Qid].map(|park| second_graph_serves(park, pairs))
+        };
+        assert_eq!(serves(0x0b04_1100, 0x0011_040a), [true, false]);
+        assert_eq!(serves(0x0b03_1100, 0x0011_020a), [false, false]);
+        /* While a queue waits, a busy client starts nothing on its second graph, so it runs dry.
+         * It fills its first one as a queue does that never had a second. */
+        let depth = render_depth(true, 2);
+        let busy = [(depth, 5, true), (1, 6, true)];
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false)], depth, None, true), 1);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, Some(1), true), 0);
+        assert_eq!([usable_render_pairs(false, false), usable_render_pairs(false, true)], [1, 1]);
+        /* The idle shrink took a second graph's bulk memory, or a submit brings it back: the
+         * graph stays for now. With nothing being mapped it goes back, also from a queue that
+         * submits. */
+        assert_eq!(
+            [(false, true), (false, false), (true, true), (true, false)]
+                .map(|(has_bulk, claimed)| render_sibling_pinned(has_bulk, claimed)),
+            [true, false, false, false],
+        );
     }
     #[test]
     fn test_tvb_defer_ignores_eagain_race() {
