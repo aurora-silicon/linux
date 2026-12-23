@@ -2206,12 +2206,8 @@ static int t6040_sleep_display_off(struct apple_sleep *c)
 		t6040_disp_back(s);
 		return -EBUSY;
 	}
-	return 0;
-}
-
-/* Nothing to stage: marks the display and the wake masks as to be undone from here on. */
-static int t6040_sleep_stage(struct apple_sleep *c)
-{
+	/* A refusal from here on puts the display and the wake masks back. */
+	c->regs_staged = true;
 	return 0;
 }
 
@@ -2415,7 +2411,6 @@ static const struct apple_sleep_ops t6040_sleep_ops = {
 	.begin = t6040_sleep_begin,
 	.check = t6040_sleep_check,
 	.display_off = t6040_sleep_display_off,
-	.stage = t6040_sleep_stage,
 	.prepare_regs = t6040_sleep_prepare_regs,
 	.undo_regs = t6040_sleep_undo_regs,
 	.commit_regs = t6040_sleep_commit_regs,
