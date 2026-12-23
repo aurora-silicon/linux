@@ -127,6 +127,8 @@ struct apple_smc {
 	bool sleep_warned;
 	/* Told over the ordinary lane that the AP sleeps: an event now has to end the sleep. */
 	bool sleep_told;
+	/* Notifications taken out of the outbox. */
+	atomic_t notifications;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
 	u64 sleep_pmvc_at;
