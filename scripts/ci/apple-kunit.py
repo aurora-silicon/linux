@@ -278,6 +278,8 @@ def run(names, build_dir, jobs):
         timeout = [] if any(a.startswith('--timeout') for a in opts) else ['--timeout=900']
         cmd = ['./tools/testing/kunit/kunit.py', 'run', '--arch=arm64', '--make_options', 'LLVM=1',
                f'--build_dir={build_dir}', f'--kunitconfig={kunitconfig}', f'--jobs={jobs}',
+               # The hardware memset of Ubuntu 24.04's QEMU 8.2.2 can write past its end (QEMU bab209af).
+               '--kernel_args=arm64.nomops',
                *timeout, *opts, *[a for a in extra if not a.startswith('--')]]
         print(f'::group::KUnit {n}: {" ".join(cmd)}', flush=True)
         t = time.monotonic()
