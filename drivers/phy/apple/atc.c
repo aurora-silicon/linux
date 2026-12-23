@@ -47,6 +47,7 @@
 #include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/usb.h>
+#include <linux/usb/dwc3-pipe.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
@@ -8106,6 +8107,29 @@ static void atcphy_cio_dp_usb3_lane_down(struct apple_atcphy *atcphy, unsigned i
 	udelay(1);
 }
 
+/*
+ * The controller of a T8152 Type-C port runs on while its PIPE goes to the
+ * dummy PHY. From then on it ignores writes to the port registers of both its
+ * root ports, USB2 included: a partner that uses USB2 without USB3 next, like
+ * a monitor with DisplayPort on all four lanes, is not enumerated. Resetting
+ * the controller's PIPE side ends that. The dummy PHY that the loader selects
+ * gets this reset from the controller's own start.
+ *
+ * Called with the locks of atcphy_usb3_pm_get(), the SuperSpeed port off.
+ */
+static void atcphy_cio_pipe_parked(struct apple_atcphy *atcphy, struct atcphy_usb3_pm *pm)
+{
+	KUNIT_STATIC_STUB_REDIRECT(atcphy_cio_pipe_parked, atcphy, pm);
+
+	if (!pm->controller)
+		return;
+	scoped_guard(mutex, &atcphy->lock) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return;
+	}
+	dwc3_reset_usb3_pipe(&pm->controller->dev);
+}
+
 static bool atcphy_cio_dp_usb3_needs_pipe(const struct apple_atcphy *atcphy)
 {
 	return atcphy->host_active &&
@@ -8213,6 +8237,7 @@ unlock:
 				ret = err;
 		}
 	}
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (need_pm)
 		atcphy_usb3_pm_put(&pm);
 
@@ -8265,6 +8290,7 @@ static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
 		}
 	}
 
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (need_pm)
 		atcphy_usb3_pm_put(&pm);
 
@@ -8394,6 +8420,7 @@ unlock:
 		port_on = pm.root && atcphy->usb3_port_off && atcphy_usb3_port_ready(atcphy);
 	}
 
+	atcphy_cio_pipe_parked(atcphy, &pm);
 	if (port_on) {
 		int err = atcphy_usb3_port_on(atcphy, &pm);
 
