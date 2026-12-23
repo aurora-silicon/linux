@@ -933,6 +933,8 @@ struct apple_dcp {
 	bool rtkit_adopted;
 	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
 	bool adopted_dptx_release_pending;
+	/* From the deferral until that release is over: the loader's display is still up */
+	bool adopted_dptx_up;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.
