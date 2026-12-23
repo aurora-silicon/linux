@@ -20,10 +20,9 @@ description: |
   The T8142 and T8152 native transport uses the same PCI function IDs but is a
   different firmware profile. Its SoC-specific compatible identifies this
   binding profile; the generic PCI compatible is retained as the fallback.
-  Runtime driver selection continues to use the PCI ID and host SoC; the
-  native driver prefers firmware-name from this node when present (falling
-  back to its board table while older DTBs and firmware layouts transition)
-  rather than the T6050 wire-protocol properties.
+  Runtime driver selection continues to use the PCI ID and host SoC. The
+  native driver takes the firmware names and the platform ID from this node
+  and does not use the T6050 wire-protocol property.
 
   On T8142 and T8152 the root port above function zero may describe the N1's
   warm reset with apple,function-warm-reset and apple,warm-reset-writes, as in
@@ -51,8 +50,11 @@ properties:
     description: Standard five-cell PCI function address
 
   firmware-name:
-    $ref: /schemas/types.yaml#/definitions/string
-    description: Personalized FTAB including the required per-device calibration
+    minItems: 1
+    maxItems: 2
+    description:
+      Personalized FTAB including the required per-device calibration. A second
+      name is tried if there is no file with the first one.
 
   apple,centauri-platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -75,16 +77,18 @@ allOf:
               - apple,t8152-centauri-control
     then:
       properties:
-        apple,centauri-platform-id: false
         apple,centauri-protocol: false
     else:
+      properties:
+        firmware-name:
+          maxItems: 1
       required:
-        - firmware-name
-        - apple,centauri-platform-id
         - apple,centauri-protocol
 
 required:
   - compatible
   - reg
+  - firmware-name
+  - apple,centauri-platform-id
 
 additionalProperties: false
