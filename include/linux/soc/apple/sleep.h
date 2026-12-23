@@ -373,6 +373,14 @@ void apple_sleep_lid_closed_wake(unsigned int irq);
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq);
 
 /*
+ * From the SMC's driver, in its noirq resume: the SMC woke the AP for USB-C_plug alone, with the
+ * lid not closed. The wake is dark unless a port controller's driver calls
+ * apple_sleep_plug_changed() in its resume, because a cable came or went or it can't tell.
+ */
+void apple_sleep_plug_wake(unsigned int irq);
+void apple_sleep_plug_changed(struct device *dev);
+
+/*
  * From the SMC's driver, in its noirq resume: the lid as it reads now, after every
  * sleep the SMC was told of, whatever woke it.
  */
@@ -763,6 +771,14 @@ static inline void apple_sleep_lid_closed_wake(unsigned int irq)
 }
 
 static inline void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
+{
+}
+
+static inline void apple_sleep_plug_wake(unsigned int irq)
+{
+}
+
+static inline void apple_sleep_plug_changed(struct device *dev)
 {
 }
 

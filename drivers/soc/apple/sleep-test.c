@@ -1312,6 +1312,47 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
 }
 
+/* A plug wake is dark until a port reports a cable. With the lid closed it stays dark. */
+static void apple_sleep_test_plug_wake(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "plug-wake");
+	struct apple_sleep_test_ext_wake_saved *saved;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+	apple_sleep = NULL;
+	apple_sleep_reset_wake_state();
+	pm_suspend_clear_flags();
+	pm_wakeup_clear(0);
+
+	apple_sleep_plug_wake(42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	apple_sleep_plug_changed(dev);
+	pm_end_dark_wake();
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	pm_wakeup_clear(0);
+	apple_sleep_reset_wake_state();
+	apple_sleep_set_smc_woke_alone(true);
+	apple_sleep_port_wake(true, 42);
+	apple_sleep_plug_changed(dev);
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+	pm_end_dark_wake();
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	pm_suspend_clear_flags();
+}
+
 static void apple_sleep_test_lid_closed_mtp_dock_dark_wake(struct kunit *test)
 {
 	struct apple_sleep_test_ext_wake_saved *saved;
@@ -3753,6 +3794,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_plug_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
