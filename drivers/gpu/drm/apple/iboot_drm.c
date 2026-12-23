@@ -663,6 +663,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					}
 				}
 			}
+			if (!hpd && disp->phy->sink_gone)
+				disp->phy->sink_gone(disp);
 			/*
 			 * A plug while the display stayed on (unplug and plug
 			 * between two polls): start the PHY cold again, the
@@ -2216,6 +2218,7 @@ struct iboot_hdmi_test_state {
 	unsigned int nr_cmodes;
 	unsigned int phy_activates;
 	unsigned int phy_deactivates;
+	unsigned int phy_sink_gone;
 	unsigned int dptx_connects;
 	unsigned int dptx_disconnects;
 	unsigned int dptx_hpd_highs;
@@ -2245,9 +2248,20 @@ static int iboot_hdmi_test_phy_deactivate(struct t8152_display *disp)
 	return 0;
 }
 
+static void iboot_hdmi_test_phy_sink_gone(struct t8152_display *disp)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	/* Only once the firmware has let go of the link. */
+	KUNIT_EXPECT_GT(kunit_get_current_test(), st->dptx_disconnects,
+			st->phy_sink_gone);
+	st->phy_sink_gone++;
+}
+
 static const struct t8152_phy_ops iboot_hdmi_test_phy_ops = {
 	.activate = iboot_hdmi_test_phy_activate,
 	.deactivate = iboot_hdmi_test_phy_deactivate,
+	.sink_gone = iboot_hdmi_test_phy_sink_gone,
 	.max_lane_count = iboot_test_max_lanes_4,
 	.max_link_rate = 40,
 };
@@ -2536,6 +2550,7 @@ static void iboot_test_hdmi_bounce(struct kunit *test)
 			connector_status_disconnected);
 	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
 	KUNIT_EXPECT_EQ(test, st->dptx_connects, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_sink_gone, 1U);
 	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
 	/* Nothing else looks again: the line is high and stays high. */
 	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
@@ -2544,6 +2559,7 @@ static void iboot_test_hdmi_bounce(struct kunit *test)
 			connector_status_connected);
 	KUNIT_EXPECT_EQ(test, st->dptx_connects, 1U);
 	KUNIT_EXPECT_EQ(test, st->dptx_hpd_highs, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_sink_gone, 1U);
 
 	/* The rise of an ordinary plug is no bounce. */
 	ib->disp.hpd = 0;

@@ -56,6 +56,8 @@ struct t8152_phy_ops {
 	 */
 	int (*detect)(struct t8152_display *disp, bool *flipped);
 	int (*select)(struct t8152_display *disp);
+	/* optional: the sink is gone and its link released */
+	void (*sink_gone)(struct t8152_display *disp);
 	u32 max_link_rate;
 };
 
@@ -152,5 +154,6 @@ extern const struct apple_epic_service_ops t8152_dptx_port_ops;
 int t8152_dptx_connect(struct t8152_display *disp, unsigned int port);
 int t8152_dptx_disconnect(struct t8152_display *disp, unsigned int port);
 int t8152_dptx_set_hpd(struct t8152_display *disp, unsigned int port, bool hpd);
+int t8152_dptx_sink_irq(struct t8152_display *disp, unsigned int port);
 
 #endif
