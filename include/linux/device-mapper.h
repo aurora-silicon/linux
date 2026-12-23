@@ -558,6 +558,12 @@ int dm_report_zones(struct block_device *bdev, sector_t start, sector_t sector,
 #endif /* CONFIG_BLK_DEV_ZONED */
 
 /*
+ * Load a table with one target into the inactive slot of a mapped device.
+ */
+int dm_load_single_target(dev_t dev, const char *target_type, sector_t len,
+			  const char *params, bool read_only);
+
+/*
  * Device mapper functions to parse and create devices specified by the
  * parameter "dm-mod.create="
  */
