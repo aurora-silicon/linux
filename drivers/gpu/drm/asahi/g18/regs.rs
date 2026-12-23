@@ -402,13 +402,13 @@ pub(crate) fn t8152_read_psd(
     let resource = pdev
         .resource_by_name(service.resource_name())
         .ok_or(ENODEV)?;
-    if resource.start() != service.physical_base() || resource.size() != 0x100 {
+    if resource.start() != service.physical_base() || resource.size().into_raw() != 0x100 {
         dev_err!(
             pdev.as_ref(),
             "T8152: PSD service {} resource {:#x}+{:#x} does not match {:#x}+0x100\n",
             service.service_id(),
             resource.start(),
-            resource.size(),
+            resource.size().into_raw(),
             service.physical_base()
         );
         return Err(EINVAL);

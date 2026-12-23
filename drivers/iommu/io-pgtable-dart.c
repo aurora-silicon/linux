@@ -434,7 +434,8 @@ dart_alloc_pgtable(struct io_pgtable_cfg *cfg)
 }
 
 static struct io_pgtable *
-apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+apple_dart_alloc_pgtable_common(enum io_pgtable_fmt fmt,
+				struct io_pgtable_cfg *cfg, void *cookie)
 {
 	struct dart_io_pgtable *data;
 	int i;
@@ -442,13 +443,19 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	if (!cfg->coherent_walk)
 		return NULL;
 
-	if (cfg->oas != 36 && cfg->oas != 42)
-		return NULL;
+	if (fmt == APPLE_DART) {
+		if (cfg->oas != 36)
+			return NULL;
+		if (cfg->pgsize_bitmap != SZ_4K && cfg->pgsize_bitmap != SZ_16K)
+			return NULL;
+	} else {
+		if (cfg->oas != 36 && cfg->oas != 42)
+			return NULL;
+		if (cfg->pgsize_bitmap != SZ_16K)
+			return NULL;
+	}
 
 	if (cfg->ias > cfg->oas)
-		return NULL;
-
-	if (!(cfg->pgsize_bitmap == SZ_4K || cfg->pgsize_bitmap == SZ_16K))
 		return NULL;
 
 	data = dart_alloc_pgtable(cfg);
@@ -505,8 +512,25 @@ static void apple_dart_free_pgtable(struct io_pgtable *iop)
 	kfree(data);
 }
 
+static struct io_pgtable *
+apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+{
+	return apple_dart_alloc_pgtable_common(APPLE_DART, cfg, cookie);
+}
+
+static struct io_pgtable *
+apple_dart2_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
+{
+	return apple_dart_alloc_pgtable_common(APPLE_DART2, cfg, cookie);
+}
+
 struct io_pgtable_init_fns io_pgtable_apple_dart_init_fns = {
 	.alloc	= apple_dart_alloc_pgtable,
+	.free	= apple_dart_free_pgtable,
+};
+
+struct io_pgtable_init_fns io_pgtable_apple_dart2_init_fns = {
+	.alloc	= apple_dart2_alloc_pgtable,
 	.free	= apple_dart_free_pgtable,
 };
 

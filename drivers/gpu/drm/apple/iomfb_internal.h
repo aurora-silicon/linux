@@ -126,6 +126,7 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit);
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp);
+void dcp_hdr_metadata_replay(struct apple_dcp *dcp);
 void dcp_hdr_service_bind(struct apple_epic_service *service);
 void dcp_hdr_service_unbind(struct apple_epic_service *service);
 int iomfb_ext26_blank(struct apple_dcp *dcp);

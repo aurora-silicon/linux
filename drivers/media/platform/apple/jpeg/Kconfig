@@ -12,7 +12,8 @@ config VIDEO_APPLE_JPEG
 	  V4L2 memory-to-memory baseline JPEG encoder (and, where verified,
 	  decoder) for the JPEG engine in M1 Pro/Max/Ultra, M2 and later
 	  Apple SoCs and the A18 Pro.
-	  The encoder takes full-range NV12 (4:2:0) or NV16 (4:2:2). The
+	  The encoder takes full-range NV12 (4:2:0), NV16 (4:2:2), NV24
+	  (4:4:4) or GREY (greyscale). The
 	  device compatible selects the register layout and address width;
 	  unrecognized revisions are refused. On M4 Pro/Max (and M4) and
 	  A18 Pro engines a second video device decodes baseline JPEG to

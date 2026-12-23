@@ -294,6 +294,108 @@ static void centauri_removing_refuses_recovery_and_boot_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->recover_work));
 }
 
+static void centauri_ftab_put_entry(u8 *img, unsigned int index, const char tag[4],
+				    u32 offset, u32 length)
+{
+	u8 *entry = img + 0x30 + 16 * index;
+
+	memcpy(entry, tag, 4);
+	put_unaligned_le32(offset, entry + 4);
+	put_unaligned_le32(length, entry + 8);
+}
+
+static void centauri_ftab_entry_test(struct kunit *test)
+{
+	/* An odd start, so every field read is unaligned. */
+	u8 buf[0x81] = {};
+	u8 *img = buf + 1;
+	const size_t size = 0x80;
+	u32 offset = 0x1234, length = 0x5678;
+
+	/* Too small, or no "ftab" directory magic. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, 0x2f, "abcd", &offset, &length, false),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+	memcpy(img + 0x24, "ftab", 4);
+
+	/* Empty, oversized, or past-the-end directories. */
+	put_unaligned_le32(0, img + 0x28);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+	put_unaligned_le32(257, img + 0x28);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, SZ_64M, "abcd", &offset, &length, false),
+			-EINVAL);
+	put_unaligned_le32(4, img + 0x28);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, 0x6f, "abcd", &offset, &length, false),
+			-EINVAL);
+
+	/* Two entries: the directory ends at 0x50. */
+	put_unaligned_le32(2, img + 0x28);
+	centauri_ftab_put_entry(img, 0, "abcd", 0x50, 0x10);
+	centauri_ftab_put_entry(img, 1, "wxyz", 0x60, 0x20);
+
+	/* A missing tag leaves the outputs alone. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "none", &offset, &length, false),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test, offset, 0x1234U);
+	KUNIT_EXPECT_EQ(test, length, 0x5678U);
+
+	/* Entries starting right after the directory and ending at the image end. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false), 0);
+	KUNIT_EXPECT_EQ(test, offset, 0x50U);
+	KUNIT_EXPECT_EQ(test, length, 0x10U);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "wxyz", &offset, &length, false), 0);
+	KUNIT_EXPECT_EQ(test, offset, 0x60U);
+	KUNIT_EXPECT_EQ(test, length, 0x20U);
+
+	/* The first entry with the tag decides, even when it is bad. */
+	centauri_ftab_put_entry(img, 1, "abcd", 0x60, 0x20);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false), 0);
+	KUNIT_EXPECT_EQ(test, offset, 0x50U);
+	centauri_ftab_put_entry(img, 0, "abcd", 0x50, 0);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+
+	/* Inside the directory, empty, or one byte past the end. */
+	centauri_ftab_put_entry(img, 0, "abcd", 0x4f, 0x10);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+	centauri_ftab_put_entry(img, 0, "abcd", 0x50, 0x31);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+
+	/* A sparse image may extend past the data up to 64 MiB, and no further. */
+	centauri_ftab_put_entry(img, 0, "abcd", 0x50, SZ_64M - 0x50);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, false),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, true), 0);
+	KUNIT_EXPECT_EQ(test, length, (u32)(SZ_64M - 0x50));
+	centauri_ftab_put_entry(img, 0, "abcd", 0x50, SZ_64M - 0x4f);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, true),
+			-EINVAL);
+
+	/* offset + length must not wrap in 32 bits. */
+	centauri_ftab_put_entry(img, 0, "abcd", 0xfffffff0U, 0x20);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_entry(img, size, "abcd", &offset, &length, true),
+			-EINVAL);
+}
+
+static void centauri_aspm_sync_null_pdev_test(struct kunit *test)
+{
+	struct centauri *c = centauri_test_alloc(test);
+
+	/* Must be a safe no-op without a PCI device (synthetic test state). */
+	centauri_aspm_sync(NULL);
+	centauri_aspm_sync(c);
+	centauri_aspm_suspend(NULL);
+	centauri_aspm_suspend(c);
+	KUNIT_EXPECT_FALSE(test, c->aspm_sleep_held);
+	centauri_aspm_resume(NULL);
+	centauri_aspm_resume(c);
+	KUNIT_EXPECT_NULL(test, c->pdev);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
@@ -303,6 +405,8 @@ static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_preserves_retry_backoff_test),
 	KUNIT_CASE(centauri_removing_refuses_recovery_and_boot_test),
 	KUNIT_CASE(centauri_ftab_validate_test),
+	KUNIT_CASE(centauri_ftab_entry_test),
+	KUNIT_CASE(centauri_aspm_sync_null_pdev_test),
 	{}
 };
 

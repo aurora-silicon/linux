@@ -20,6 +20,7 @@ use kernel::{
         gpuvm::{
             DriverGpuVm,
             GpuVaAlloc,
+            GpuVaFlags,
             GpuVm,
             GpuVmBo,
             OpMap,
@@ -450,8 +451,11 @@ impl<'drm> Vm<'drm> {
                     addr: pt_upd.region.start,
                     range: pt_upd.region.end - pt_upd.region.start,
                     gem_offset: args.bo_offset,
+                    // Only used for repeated mappings.
+                    gem_range: 0,
                     vm_bo: &args.vm_bo,
                     context: &mut pt_upd,
+                    flags: GpuVaFlags::empty(),
                 })
                 //PtUpdateContext drops here flushing the page table
             }
@@ -644,7 +648,6 @@ impl<'drm> DriverGpuVm for GpuVmData<'drm> {
             // Expressly convert to u64 to work with arm 32-bit builds.
             #[allow(clippy::useless_conversion)]
             let mut paddr = u64::from(sgt_entry.dma_address());
-            #[allow(clippy::useless_conversion)]
             let mut sgt_entry_length = u64::from(sgt_entry.dma_len());
 
             if bytes_left_to_map == 0 {

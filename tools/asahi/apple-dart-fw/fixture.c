@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <errno.h>
 typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t phys_addr_t;typedef uint64_t dma_addr_t;
+#define BIT(n) (1UL << (n))
 #define BIT_ULL(n) (1ULL<<(n))
+#define GENMASK(h, l) ((~0UL >> (63 - (h))) & (~0UL << (l)))
 #define GENMASK_ULL(h,l) ((~0ULL>>(63-(h)))&(~0ULL<<(l)))
 #define SZ_16K 16384
 #define IOMMU_READ 1
@@ -47,6 +49,8 @@ static unsigned lock_depth;
 #define atomic_long_read(p) (*(p))
 #define DECLARE_BITMAP(n,b) unsigned long n[((b)+63)/64]
 #define bitmap_zero(p,n) memset(p,0,(((n)+63)/64)*sizeof(unsigned long))
+#define bitmap_copy(d, s, n) \
+	memcpy((d), (s), (((n) + 63) / 64) * sizeof(unsigned long))
 #define __set_bit(n,p) ((p)[BIT_WORD(n)]|=BIT_MASK(n))
 #define __clear_bit(n,p) ((p)[BIT_WORD(n)]&=~BIT_MASK(n))
 #define for_each_set_bit(n,p,b) for((n)=0;(n)<(b);(n)++) if(test_bit(n,p))
@@ -69,6 +73,11 @@ struct apple_dart {
 	struct io_pgtable_cfg *locked_cfg[2];
 	bool display_dark, display_tlb_stale;
 	DECLARE_BITMAP(display_tcr_four, 64);
+	/* The TCR format a locked root was adopted with (apple_dart_cached_tcr_4level()). */
+	DECLARE_BITMAP(locked_tcr_valid, 64);
+	DECLARE_BITMAP(locked_tcr_four, 64);
+	bool display_tcr_cached, commands_gated, pmp_wake_gated, host_off, display_unpowered;
+	void *regs;
 	int lock, locked_retire_err[2];
 	/* A J713 sleep's, never set here. */
 	void *sleep_record;
@@ -76,10 +85,19 @@ struct apple_dart {
 	/* A J714s display sleep's and its firmware 27 provider's, never set here. */
 	struct device *m5_sleep_owner;
 	bool v27_provider, v27_lost, isp_host;
+	bool retained_mtp_translated;
+	bool retained_mtp_narrowed;
 };
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
-struct apple_dart_dcp;struct apple_dart_domain {struct apple_dart_atomic_stream_map stream_maps[2];unsigned long fw_sidmap[2][1];void*pgtbl_ops;struct apple_dart_dcp*dcp;};
+struct apple_dart_dcp;
+struct apple_dart_domain {
+	struct apple_dart_atomic_stream_map stream_maps[2];
+	unsigned long fw_sidmap[2][1];
+	u8 fw_mapped_ttbrs[2];
+	void *pgtbl_ops;
+	struct apple_dart_dcp *dcp;
+};
 struct apple_dart_dcp {struct apple_dart*dart;struct apple_dart_domain*domain;};
 struct apple_dart_master_cfg {struct apple_dart_stream_map stream_maps[2];};
 #define for_each_stream_map(i,d,m) for((i)=0;(i)<2 && ((m)=&(d)->stream_maps[i])->dart;(i)++)
@@ -130,6 +148,12 @@ static u64 compare(u64*p,u64 old,u64 next){u64 before=*p;if(before==old)*p=next;
 static int pm_gets,pm_puts,errors_logged,pgtable_frees,warnings_logged;
 static int pm_runtime_resume_and_get(struct device*d){pm_gets++;return 0;}
 static void pm_runtime_put(struct device*d){pm_puts++;}
+static int pm_runtime_get_if_active(struct device *d)
+{
+	(void)d;
+	pm_gets++;
+	return 1;
+}
 #define dev_err_ratelimited(d,...) (errors_logged++,fprintf(stderr,__VA_ARGS__))
 #define dev_warn(d,...) (warnings_logged++,fprintf(stderr,__VA_ARGS__))
 static void free_io_pgtable_ops(void*ops){assert(ops);pgtable_frees++;}

@@ -55,10 +55,7 @@ use kernel::{
         Registered, //
     },
     error::Result,
-    io::{
-        self,
-        ResourceSize, //
-    },
+    io,
     new_mutex,
     prelude::*,
     // scatterlist::SGTable,
@@ -133,7 +130,7 @@ mod t8152;
 pub(crate) use bind::PreparedUserBindBatch;
 pub(crate) use lifetime::{RenderPoolMappings, VmJobGuard};
 #[cfg(CONFIG_DRM_ASAHI_G18)]
-pub(crate) use t8152::G18ExecutionContext;
+pub(crate) use t8152::{validate_t8152_reserved_region, G18ExecutionContext};
 /// The module-1134 name of the job guard G18 holds while a job uses a VM.
 #[cfg(CONFIG_DRM_ASAHI_G18)]
 pub(crate) type T8140VmJobGuard = VmJobGuard;
@@ -251,10 +248,9 @@ pub(crate) struct UatQuirks {
     /// PXN (read) and UXN (write), the form the firmware itself uses, instead of AP 2.
     pub(crate) native_gpu_permissions: bool,
     /// Keep the shared pool window and the client-private window at their original split
-    /// (`hw::t8140::dynamic::LOWER`, `CLIENT_LOWER`) instead of the A18 Pro's
+    /// (`hw::t8140::dynamic::LOWER`, `CLIENT_LOWER`) instead of the wider split
     /// (`WIDE_LOWER`, `WIDE_CLIENT_LOWER`), which holds the render pools of every execution
-    /// context at once. The M4 Max uses the wider pool window too: with 40 cores its compute
-    /// pools outgrow the largest free range of the narrow one. The M4 Pro could too.
+    /// context at once. A18 Pro, M4 Pro and M4 Max all use the wider pool window.
     pub(crate) narrow_pool_window: bool,
 }
 
@@ -388,6 +384,9 @@ const KERNEL_WINDOW_TABLE: usize = 1;
 pub(crate) struct ReservedCopy {
     ttbs: KVVec<u8>,
     tables: KVec<KVVec<u8>>,
+    /// Saved linear-mapped `pagetables` root page for `UatFirmware::Handoff` (G13/G14),
+    /// where `self.inner.reserved` is `None`.
+    kernel_root: Option<KVVec<u8>>,
 }
 
 /// Entries of one reserved table after a cold boot, compared with the copy.
@@ -689,17 +688,17 @@ struct VmBoData {
 /// Copied DMA addresses and the lease covering every alias of this VM/BO association.
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
-    segments: KVVec<(DmaAddress, ResourceSize)>,
+    segments: KVVec<(DmaAddress, u32)>,
     seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
-    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
+    fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, u32)> {
         self.segments.iter()
     }
 
-    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, u32)], usize) {
         let (start, local) =
             self.seek_index
                 .locate(&self.segments, offset, |&(dma_address, dma_len)| {
@@ -2295,7 +2294,12 @@ impl Drop for KernelMapping {
 
         // Firmware that does not use the handoff protocol cannot be asked to flush its cache.
         // Such firmware only caches kernel mappings that live until its coprocessors stop.
-        if self.0.prot.is_cached_noncoherent() && self.0.uat_inner.firmware == UatFirmware::Handoff
+        // Once legacy G13/G14 teardown has quiesced RTKit and halted the ASC CPU, no
+        // coprocessor can read or cache these mappings either, so skip the FwCtl flush and
+        // unmap the page tables cleanly on unbind/removal.
+        if self.0.prot.is_cached_noncoherent()
+            && self.0.uat_inner.firmware == UatFirmware::Handoff
+            && !self.0.uat_inner.is_asc_stopped()
         {
             mod_pr_debug!(
                 "MMU: remap as uncached {:#x}:{:#x}\n",
@@ -2542,6 +2546,9 @@ struct UatInner {
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
+    /// Legacy G13/G14 teardown has quiesced RTKit and halted the ASC CPU, so cached
+    /// handoff mappings can unmap directly without an FwCtl cache flush.
+    asc_stopped: AtomicBool,
     /// Moves on when the firmware boots afresh knowing none of the clients' address spaces:
     /// the VMs created before then run nothing any more ([`Vm::outlived_firmware`]).
     firmware_epoch: AtomicU32,
@@ -2634,6 +2641,10 @@ pub(crate) struct M4HandoffGuard<'a> {
 }
 
 impl UatInner {
+    fn is_asc_stopped(&self) -> bool {
+        self.asc_stopped.load(Ordering::Acquire)
+    }
+
     /// Take the lock on the shared data and return the guard.
     fn lock(&self) -> Guard<'_, UatShared, MutexBackend> {
         self.shared.lock()
@@ -4331,6 +4342,7 @@ impl Uat {
                 firmware: UatFirmware::Handoff,
                 m4_adopted: !map_kernel_to_user,
                 failed: AtomicBool::new(false),
+                asc_stopped: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
                 client_epoch: AtomicU32::new(0),
                 // The G15 UAT walker does not snoop the CPU caches.
@@ -4963,9 +4975,15 @@ impl Uat {
                 tables.push(KVVec::from_elem(0u8, map.size(), GFP_KERNEL)?, GFP_KERNEL)?;
             }
         }
+        let kernel_root = if self.inner.reserved.is_none() {
+            Some(KVVec::from_elem(0u8, UAT_PGSZ, GFP_KERNEL)?)
+        } else {
+            None
+        };
         Ok(ReservedCopy {
             ttbs: KVVec::from_elem(0u8, SLOTS_SIZE, GFP_KERNEL)?,
             tables,
+            kernel_root,
         })
     }
 
@@ -4987,6 +5005,28 @@ impl Uat {
                 unsafe { core::ptr::copy_nonoverlapping(map.ptr(), buf.as_mut_ptr(), size) };
             }
         }
+        if let Some(buf) = copy.kernel_root.as_mut() {
+            let count = UAT_PGSZ / size_of::<u64>();
+            // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
+            // page in linear-mapped RAM when `self.inner.reserved` is `None`.
+            let res = unsafe {
+                pgtable::with_root_entries(None, self.kernel_vm.ttb(), count, |entries| {
+                    pgtable::clean_invalidate_poc(entries.as_ptr().cast::<u8>(), UAT_PGSZ);
+                    pgtable::poc_barrier();
+                    for (index, entry) in entries.iter().enumerate() {
+                        let val = entry.load(Ordering::Relaxed);
+                        // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
+                        buf.as_mut_ptr()
+                            .cast::<u64>()
+                            .add(index)
+                            .write_unaligned(val);
+                    }
+                })
+            };
+            if res.is_err() {
+                copy.kernel_root = None;
+            }
+        }
     }
 
     /// The firmware boots afresh and keeps none of the clients' address spaces: every VM
@@ -4994,6 +5034,11 @@ impl Uat {
     pub(crate) fn outlive_client_vms(&self) {
         self.inner.client_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.firmware_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current firmware boot epoch for client contexts.
+    pub(crate) fn firmware_epoch(&self) -> u32 {
+        self.inner.firmware_epoch.load(Ordering::Acquire)
     }
 
     /// The firmware boots afresh and keeps the clients' address spaces: their VMs stay, but
@@ -5005,9 +5050,14 @@ impl Uat {
 
     /// Before a cold boot on a restored image: the handoff starts afresh, the context table and
     /// the kernel window's table go back as the image left them, and contexts 0 and 1 name the
-    /// kernel roots again, as [`Uat::new`] leaves them for a boot. The roots stay as this boot
-    /// handed them over: the firmware builds them while booting.
+    /// kernel roots again, as [`Uat::new`] leaves them for a boot. On `UatFirmware::Handoff`
+    /// backends without `reserved` regions, kernel-VA top-level entries
+    /// (`IOVA_KERN_TOP_LEVEL_INDEX..`) are restored into the kernel root before unlocking the
+    /// handoff, while firmware-owned lower entries stay as this boot handed them over.
     pub(crate) fn restore_reserved(&self, copy: &ReservedCopy) -> Result {
+        if self.inner.reserved.is_none() && copy.kernel_root.is_none() {
+            return Err(EINVAL);
+        }
         let ttb0 = self.kernel_lower_vm.ttb();
         let ttb1 = self.kernel_vm.ttb();
         let inner = self.inner.lock();
@@ -5045,8 +5095,33 @@ impl Uat {
             pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
             pgtable::poc_barrier();
         }
+        let root_res = if let Some(buf) = copy.kernel_root.as_ref() {
+            let count = UAT_PGSZ / size_of::<u64>();
+            let first = IOVA_KERN_TOP_LEVEL_INDEX as usize;
+            // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
+            // page in linear-mapped RAM (`self.inner.reserved` is `None`). Restored under
+            // `handoff_lock()` before unlocking so firmware sees the kernel-VA L1 entries
+            // `[first..]` already in place alongside its own lower entries `[..first]`.
+            unsafe {
+                pgtable::with_root_entries(None, self.kernel_vm.ttb(), count, |entries| {
+                    for (offset, entry) in entries.iter().enumerate().skip(first) {
+                        // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
+                        let val = buf.as_ptr().cast::<u64>().add(offset).read_unaligned();
+                        entry.store(val, Ordering::Relaxed);
+                    }
+                    pgtable::clean_poc(
+                        entries[first..].as_ptr().cast::<u8>(),
+                        (count - first) * size_of::<u64>(),
+                    );
+                    pgtable::poc_barrier();
+                })
+            }
+        } else {
+            Ok(())
+        };
         inner.handoff_unlock();
         core::mem::drop(inner);
+        root_res?;
         if let Some(reserved) = self.inner.reserved.as_deref() {
             if let (Some(map), Some(buf)) =
                 (reserved.regions().nth(KERNEL_WINDOW_TABLE), copy.tables.get(KERNEL_WINDOW_TABLE))
@@ -5195,7 +5270,7 @@ impl Uat {
         // and the region is at least large enough per the size specified above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
-        dev_info!(dev.as_ref(), "MMU: Initializing kernel page table\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing kernel page table\n");
         let shared_quirks = quirks;
 
         Arc::pin_init(
@@ -5203,6 +5278,7 @@ impl Uat {
                 firmware,
                 m4_adopted: false,
                 failed: AtomicBool::new(false),
+                asc_stopped: AtomicBool::new(false),
                 firmware_epoch: AtomicU32::new(0),
                 client_epoch: AtomicU32::new(0),
                 clean_poc: quirks.clean_tables,
@@ -5254,7 +5330,7 @@ impl Uat {
         firmware: UatFirmware,
         quirks: UatQuirks,
     ) -> Result<Self> {
-        dev_info!(dev.as_ref(), "MMU: Initializing...\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing...\n");
 
         mem::set_page_tlbi(quirks.page_tlbi);
         let of_node = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
@@ -5298,7 +5374,7 @@ impl Uat {
             return Err(ENOMEM);
         }
 
-        dev_info!(dev.as_ref(), "MMU: Creating kernel page tables\n");
+        dev_dbg!(dev.as_ref(), "MMU: Creating kernel page tables\n");
         let kernel_lower_vm = Vm::new(
             dev.clone(),
             inner.clone(),
@@ -5316,7 +5392,7 @@ impl Uat {
             0,
         )?;
 
-        dev_info!(dev.as_ref(), "MMU: Kernel page tables created\n");
+        dev_dbg!(dev.as_ref(), "MMU: Kernel page tables created\n");
 
         let ttb0 = kernel_lower_vm.ttb();
 
@@ -5352,7 +5428,7 @@ impl Uat {
             pgtable::poc_barrier();
         }
 
-        dev_info!(dev.as_ref(), "MMU: Initializing TTBs\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing TTBs\n");
 
         inner.handoff_lock();
 
@@ -5384,7 +5460,7 @@ impl Uat {
 
         core::mem::drop(inner);
 
-        dev_info!(dev.as_ref(), "MMU: initialized\n");
+        dev_dbg!(dev.as_ref(), "MMU: initialized\n");
 
         Ok(uat)
     }
@@ -5404,6 +5480,11 @@ impl Vm {
     /// address spaces from before it, so nothing of this VM runs any more.
     pub(crate) fn outlived_firmware(&self) -> bool {
         self.uat_inner.client_epoch.load(Ordering::Acquire) != self.firmware_epoch
+    }
+
+    /// Current firmware boot epoch on the owning UAT for client contexts.
+    pub(crate) fn current_firmware_epoch(&self) -> u32 {
+        self.uat_inner.firmware_epoch.load(Ordering::Acquire)
     }
 
     /// Diagnostic reservation occupancy (including guards), not a placement promise.
@@ -5426,7 +5507,42 @@ impl Vm {
         Ok((used, largest))
     }
 }
+/// Returns `true` if a legacy G13/G14 handoff page already carries a prior
+/// session's PPL handshake magic.
+///
+/// The bootloader loads the GPU ASC firmware's mutable DRAM image once at cold
+/// boot and leaves the handoff page zeroed. Once a legacy session has booted
+/// and subsequently shut down (saving S2R state in firmware DRAM and unmapping
+/// its RTKit/InitData buffers), restarting the ASC CPU without a reboot fails
+/// endpoint discovery (`-ETIME`) because Linux cannot reload the bootloader's
+/// pristine firmware image.
+fn handoff_has_prior_session(magic_ap: u64, magic_fw: u64) -> bool {
+    magic_ap == PPL_MAGIC || magic_fw == PPL_MAGIC
+}
+
 impl Uat {
+    /// Checks whether the reserved `handoff` page already carries a prior
+    /// legacy PPL session before starting the ASC CPU.
+    pub(crate) fn check_legacy_handoff_clean(dev: &device::Device) -> Result {
+        let handoff = Self::map_region(dev, c"handoff", HANDOFF_SIZE, true)?;
+        // SAFETY: `map_region()` validated `HANDOFF_SIZE`; `Handoff` only
+        // contains aligned atomic fields.
+        let h = unsafe { &*handoff.map.ptr().cast::<Handoff>() };
+        if handoff_has_prior_session(
+            h.magic_ap.load(Ordering::Acquire),
+            h.magic_fw.load(Ordering::Acquire),
+        ) {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Record that the legacy ASC coprocessor has been quiesced and halted,
+    /// allowing cached handoff mappings to unmap cleanly without an FwCtl flush.
+    pub(crate) fn mark_asc_stopped(&self) {
+        self.inner.asc_stopped.store(true, Ordering::Release);
+    }
+
     pub(crate) fn execution_contexts_used(&self) -> u32 {
         (self.inner.lock().execution_contexts & EXECUTION_CONTEXT_MASK).count_ones()
     }
@@ -6147,6 +6263,14 @@ mod flush_teardown_tests {
 
         assert_eq!(result, Err(ENODEV));
         assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn prior_session_magic_detected() {
+        assert!(!handoff_has_prior_session(0, 0));
+        assert!(handoff_has_prior_session(PPL_MAGIC, 0));
+        assert!(handoff_has_prior_session(0, PPL_MAGIC));
+        assert!(handoff_has_prior_session(PPL_MAGIC, PPL_MAGIC));
     }
 }
 

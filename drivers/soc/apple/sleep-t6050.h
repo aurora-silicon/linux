@@ -80,6 +80,99 @@ struct t6050_ops {
 #define T6050_SPMI_BUSES	7
 #define T6050_SPMI_CTRLS	(1 + T6050_SPMI_BUSES)
 
+#define T6050_EARLY_CPUS_US		2000
+#define T6050_EARLY_SETTLE_US		50
+#define T6050_EARLY_SEQ_US		5000
+#define T6050_EARLY_SEQ1_DONE		0x1aU
+#define T6050_EARLY_SEQ2_DONE		0x1c01aU
+
+/* Dynamic runtime power-down of offlined secondary CPU clusters */
+#define T6050_ACC_DVFS_CMD		0x20
+#define T6050_ACC_DVFS_PS1		GENMASK_ULL(4, 0)
+#define T6050_ACC_DVFS_APSC_BUSY	BIT_ULL(7)
+#define T6050_ACC_DVFS_APSC_OFF		BIT_ULL(23)
+#define T6050_ACC_DVFS_SET		BIT_ULL(25)
+#define T6050_ACC_DVFS_BUSY		BIT_ULL(31)
+#define T6050_ACC_DVFS_QUIESCE_PS	2ULL
+#define T6050_ACC_DVFS_TIMEOUT_US	5000
+
+#define T6050_CLUSTER_SEQ_US		10000
+#define T6050_CLUSTER_SEQ_ON_DONE	0x100U
+#define T6050_DYN_CLUSTERS_MAX		2
+
+enum t6050_cluster_state {
+	T6050_CLUSTER_ON = 0,
+	T6050_CLUSTER_OFF,
+	T6050_CLUSTER_FAULTED,
+};
+
+enum t6050_clpd_decision {
+	T6050_CLPD_OK = 0,
+	T6050_CLPD_NOT_READY,
+	T6050_CLPD_DISABLED,
+	T6050_CLPD_ALREADY_OFF,
+	T6050_CLPD_FAULTED,
+	T6050_CLPD_SUSPENDING,
+	T6050_CLPD_ANE_ACTIVE,
+	T6050_CLPD_PMP_NOT_READY,
+	T6050_CLPD_CPUS_ONLINE,
+	T6050_CLPD_CPUS_PENNED,
+	T6050_CLPD_CPUS_UNTRACKED,
+	T6050_CLPD_NO_CORES_TO_STOP,
+};
+
+struct t6050_cluster_hw {
+	unsigned int cluster;
+	u32 ps_offset;
+	u32 seq_offset;
+	u32 seq_off_done;
+	u32 seq_on_done;
+	u32 pwrgate_offset;
+	bool ane_guarded;
+};
+
+static const struct t6050_cluster_hw t6050_dyn_clusters[T6050_DYN_CLUSTERS_MAX] = {
+	{
+		.cluster = 1,
+		.ps_offset = 0x04,
+		.seq_offset = 0x18,
+		.seq_off_done = T6050_EARLY_SEQ1_DONE,
+		.seq_on_done = T6050_CLUSTER_SEQ_ON_DONE,
+		.pwrgate_offset = 0x128,
+		.ane_guarded = false,
+	},
+	{
+		.cluster = 2,
+		.ps_offset = 0x08,
+		.seq_offset = 0x1c,
+		.seq_off_done = T6050_EARLY_SEQ2_DONE,
+		.seq_on_done = T6050_CLUSTER_SEQ_ON_DONE,
+		.pwrgate_offset = 0x130,
+		.ane_guarded = true,
+	},
+};
+
+struct t6050_cluster_rt {
+	const struct t6050_cluster_hw *hw;
+	struct cpumask cpus;
+	void __iomem *acc_dvfs;
+	u32 saved_dvfs_ps;
+	enum t6050_cluster_state state;
+	bool ready;
+	bool cores_stopped_since_on;
+	u64 power_off_count;
+	u64 power_on_count;
+	u64 power_off_errors;
+	u64 power_on_errors;
+	u64 skipped_ane;
+	u64 skipped_suspend;
+	u64 skipped_disabled;
+	u32 last_off_us;
+	u32 last_on_us;
+	u32 last_seq;
+	int last_err;
+};
+
 struct apple_sleep_region_state {
 	void __iomem *base[T6050_REGIONS];
 	struct resource resource[T6050_REGIONS];
@@ -214,6 +307,23 @@ struct apple_sleep_region_state {
 	bool early_done, early_dropped;
 	int early_ret[3];
 	u32 early_seq[2], early_us[2];
+	/* Dynamic hotplug-backed secondary cluster power-down state */
+	spinlock_t cluster_lock;
+	struct t6050_cluster_rt dyn_cluster[T6050_DYN_CLUSTERS_MAX];
+	struct cpumask dyn_cpus_off;
+	struct device_node *pmp_report_np;
+	u32 ane_sys_word;
+	bool ane_present;
+	bool ane_ok;
+	bool ane_genpd_on;
+	struct device *ane_pd_dev;
+	struct notifier_block ane_nb;
+	bool ane_genpd_attached;
+	bool ane_nb_added;
+	bool suspend_in_progress;
+	struct notifier_block pm_nb;
+	bool pm_nb_registered;
+	struct dentry *debugfs_dir;
 };
 
 static const struct apple_sleep_region_desc t6050_regions[] = {
@@ -825,7 +935,7 @@ static int t6050_sleep_cpu_prepare(u64 mpidr)
 
 	/* Only for a kernel running at EL2 with VHE */
 	if (!is_kernel_in_hyp_mode() ||
-	    (read_sysreg(hcr_el2) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE))
+	    (read_sysreg(hcr_el2) & (HCR_EL2_E2H | HCR_EL2_TGE)) != (HCR_EL2_E2H | HCR_EL2_TGE))
 		return -EOPNOTSUPP;
 	if (!c->changed) {
 		c->saved = read_sysreg_s(M5_C1_6);
@@ -841,6 +951,8 @@ static void t6050_sleep_cpu_restore(u64 mpidr)
 {
 	struct t6050_cpu_control *c = this_cpu_ptr(&t6050_cpu_control);
 
+	if (apple_sleep && apple_sleep->region)
+		cpumask_clear_cpu(smp_processor_id(), &apple_sleep->region->dyn_cpus_off);
 	if (!c->changed)
 		return;
 	write_sysreg_s(c->saved, M5_C1_6);
@@ -1013,6 +1125,34 @@ static void t6050_sleep_boot_auto(struct apple_sleep *s)
 		r->spmi_runtime_mask = readl(s->spmi + M5_SPMI_IRQ_EN);
 }
 
+static void __iomem *t6050_ioremap(struct device *dev, resource_size_t start,
+				   resource_size_t size)
+{
+	void __iomem *base = ioremap(start, size);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static void __iomem *t6050_of_iomap(struct device *dev, struct device_node *np, int index)
+{
+	void __iomem *base = of_iomap(np, index);
+
+	if (base && devm_add_action_or_reset(dev, apple_sleep_iounmap, (void __force *)base))
+		return NULL;
+	return base;
+}
+
+static struct platform_device *t6050_find_device(struct device *dev, struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+
+	if (pdev && devm_add_action_or_reset(dev, apple_sleep_put_device, &pdev->dev))
+		return NULL;
+	return pdev;
+}
+
 /* A block an op names: the radio's and the PHY's, an SPMI bus, or one of this node's reg entries */
 static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 {
@@ -1034,7 +1174,7 @@ static bool t6050_ops_block(struct apple_sleep *s, u32 b)
 		of_node_put(bus);
 	} else if (b >= T6050_RBLK_NODE && !of_address_to_resource(np, b - T6050_RBLK_NODE, &res)) {
 		/* Shared with the drivers of those blocks: not claimed */
-		r->rblk[b] = of_iomap(np, b - T6050_RBLK_NODE);
+		r->rblk[b] = t6050_of_iomap(s->dev, np, b - T6050_RBLK_NODE);
 		r->rblk_size[b] = r->rblk[b] ? resource_size(&res) : 0;
 	}
 	return r->rblk[b];
@@ -1335,7 +1475,9 @@ static void __iomem *t6050_radio_block(struct apple_sleep *s, struct device_node
 	if (idx < 0 || of_address_to_resource(np, idx, &res))
 		return NULL;
 	r->rblk_size[blk] = size ?: resource_size(&res);
-	r->rblk[blk] = ioremap(res.start, r->rblk_size[blk]);
+	r->rblk[blk] = t6050_ioremap(s->dev, res.start, r->rblk_size[blk]);
+	if (!r->rblk[blk])
+		r->rblk_size[blk] = 0;
 	return r->rblk[blk];
 }
 
@@ -1364,12 +1506,12 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	/* The four ports' PHY words from phy0, and the PHY's common page below them */
 	if (!of_address_to_resource(np, of_property_match_string(np, "reg-names", "phy0"), &res) &&
 	    (res.start & 0xfffff) == 0x10000) {
-		r->rblk[T6050_RBLK_LANES] = ioremap(res.start, 0x10000);
-		r->rblk_size[T6050_RBLK_LANES] = 0x10000;
-		r->rblk[T6050_RBLK_PHY_CMN] = ioremap(res.start - 0xc000, 0x4000);
-		r->rblk_size[T6050_RBLK_PHY_CMN] = 0x4000;
+		r->rblk[T6050_RBLK_LANES] = t6050_ioremap(s->dev, res.start, 0x10000);
+		r->rblk_size[T6050_RBLK_LANES] = r->rblk[T6050_RBLK_LANES] ? 0x10000 : 0;
+		r->rblk[T6050_RBLK_PHY_CMN] = t6050_ioremap(s->dev, res.start - 0xc000, 0x4000);
+		r->rblk_size[T6050_RBLK_PHY_CMN] = r->rblk[T6050_RBLK_PHY_CMN] ? 0x4000 : 0;
 	}
-	r->radio_host = of_find_device_by_node(np);
+	r->radio_host = t6050_find_device(s->dev, np);
 	port = of_get_next_child(np, NULL);
 	if (port && !of_parse_phandle_with_args(port, "reset-gpios", "#gpio-cells", 0, &args)) {
 		r->n1_perst = args.args[0];
@@ -1378,12 +1520,18 @@ static int t6050_sleep_map_radio(struct apple_sleep *s)
 	of_node_put(port);
 	if (!of_map_iommu_id(np, 0x100, &dart)) {
 		pdev = of_find_device_by_node(dart.np);
-		r->dart[T6050_DART_APCIE0] = of_iomap(dart.np, 0);
-		of_node_put(dart.np);
 		if (!pdev) {
+			of_node_put(dart.np);
 			ret = -EPROBE_DEFER;
 			goto out;
 		}
+		ret = devm_add_action_or_reset(s->dev, apple_sleep_put_device, &pdev->dev);
+		if (ret) {
+			of_node_put(dart.np);
+			goto out;
+		}
+		r->dart[T6050_DART_APCIE0] = t6050_of_iomap(s->dev, dart.np, 0);
+		of_node_put(dart.np);
 		r->radio_dart = pdev;
 	}
 	if (!r->n1_ecam || !r->n1_port || !r->n1_phy || !r->n1_perst)
@@ -1425,6 +1573,10 @@ static void t6050_ans_chain(struct apple_sleep *s)
 	of_node_put(np);
 }
 
+static int t6050_cluster_ane_preinit(struct apple_sleep *s);
+static int t6050_cluster_rt_init(struct apple_sleep *s);
+static void t6050_cluster_sync_hw_on(struct apple_sleep *s, bool no_ack, bool all_reset);
+
 static int t6050_sleep_map_regs(struct apple_sleep *s)
 {
 	static const struct { const char *name; size_t offset; u32 minimum; } regs[] = {
@@ -1444,6 +1596,13 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 	int ret = sleep_region_map(s);
 
 	BUILD_BUG_ON(T6050_RBLK_SPMI + ARRAY_SIZE(s->region->spmi_bus) > T6050_RBLK_NODE);
+	if (ret)
+		return ret;
+	/*
+	 * Attach the ANE genpd guard early so -EPROBE_DEFER unwinds before
+	 * mapping the remaining register blocks and radio devices.
+	 */
+	ret = t6050_cluster_ane_preinit(s);
 	if (ret)
 		return ret;
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
@@ -1469,7 +1628,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Shared with the DART driver, so not claimed. */
-		s->region->dart[i] = of_iomap(np, 0);
+		s->region->dart[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	for (i = 0; i < ARRAY_SIZE(s->region->spmi_bus); i++) {
@@ -1478,7 +1637,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		if (!np)
 			break;
 		/* Each has its own driver, or none: not claimed. */
-		s->region->spmi_bus[i] = of_iomap(np, 0);
+		s->region->spmi_bus[i] = t6050_of_iomap(s->dev, np, 0);
 		of_node_put(np);
 	}
 	{
@@ -1492,7 +1651,7 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 		for_each_compatible_node(np, NULL, "apple,t8142-spmi") {
 			if (!own || of_address_to_resource(np, 0, &res) || res.start != own->start)
 				continue;
-			bus = of_find_device_by_node(np);
+			bus = t6050_find_device(s->dev, np);
 			if (bus)
 				s->region->pmu_bus = &bus->dev;
 			of_node_put(np);
@@ -1526,14 +1685,14 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 			idx = of_property_match_string(s->dev->of_node, "reg-names", opt[i].name);
 			if (idx >= 0)
 				*(void __iomem **)((u8 *)s->region + opt[i].off) =
-					of_iomap(s->dev->of_node, idx);
+					t6050_of_iomap(s->dev, s->dev->of_node, idx);
 		}
 	}
 	{
 		struct device_node *np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
 
 		if (np) {
-			s->region->ap_gpio = of_iomap(np, 0);
+			s->region->ap_gpio = t6050_of_iomap(s->dev, np, 0);
 			of_node_put(np);
 		}
 	}
@@ -1548,6 +1707,9 @@ static int t6050_sleep_map_regs(struct apple_sleep *s)
 	if (ret)
 		return ret;
 	ret = t6050_sleep_map_radio(s) ?: t6050_sleep_map_ops(s) ?: t6050_sleep_map_data(s);
+	if (ret)
+		return ret;
+	ret = t6050_cluster_rt_init(s);
 	if (ret)
 		return ret;
 	t6050_sleep_boot_auto(s);
@@ -2866,20 +3028,74 @@ static void t6050_sleep_before_enclave(struct apple_sleep *s)
 	t6050_sleep_dart_stop(s, T6050_DART_SEP);
 }
 
+static struct t6050_cluster_rt *
+t6050_cluster_rt_find(struct apple_sleep_region_state *r, unsigned int cluster)
+{
+	unsigned int i;
+
+	if (!r)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(r->dyn_cluster); i++)
+		if (r->dyn_cluster[i].hw && r->dyn_cluster[i].hw->cluster == cluster)
+			return &r->dyn_cluster[i];
+	return NULL;
+}
+
+static bool t6050_cluster_is_off(struct apple_sleep *s, unsigned int cluster)
+{
+	struct t6050_cluster_rt *cl = s ? t6050_cluster_rt_find(s->region, cluster) : NULL;
+
+	return cl && cl->state == T6050_CLUSTER_OFF;
+}
+
+static bool t6050_early_cpu_allowed(bool tracked_off, bool dyn_off)
+{
+	return !tracked_off || dyn_off;
+}
+
 /*
  * The early secondary-cluster step counts each present core entering its
- * last WFI. A core left off by a failed restart cannot acknowledge it.
- * Parked cores, including intentionally offline ones, still take part.
+ * last WFI. A core left off by a failed restart cannot acknowledge it,
+ * whereas cores cleanly powered off by dynamic cluster power-down are
+ * already off in hardware and are skipped by t6050_clusters_down_first().
  */
 static int t6050_check_early_cpus(struct apple_sleep *s)
 {
-	unsigned int cpu, cluster;
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i, cpu, cluster;
 
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+
+		if (!cl->hw)
+			continue;
+		if (cl->state == T6050_CLUSTER_FAULTED) {
+			dev_warn(s->dev, "refused: cluster %u is faulted\n", cl->hw->cluster);
+			return -EIO;
+		}
+		/*
+		 * A cluster woken back to ON (by ANE or a prior deep-S2R wake)
+		 * while all of its CPUs remain in dyn_cpus_off has had no core
+		 * enter deep-WFI since power-on; dropping its PS in
+		 * t6050_clusters_down_first() would stall its sequencer at 0x101.
+		 */
+		if (cl->state == T6050_CLUSTER_ON &&
+		    !cl->cores_stopped_since_on &&
+		    !cpumask_empty(&cl->cpus) &&
+		    cpumask_subset(&cl->cpus, &r->dyn_cpus_off)) {
+			dev_warn(s->dev,
+				 "refused: cluster %u is on with all CPUs still dynamically off\n",
+				 cl->hw->cluster);
+			return -EBUSY;
+		}
+	}
 	if (!s->soc->clusters_down_first)
 		return 0;
 	for_each_present_cpu(cpu) {
 		cluster = sleep_cpu_cluster(s, cpu_logical_map(cpu));
-		if ((cluster == 1 || cluster == 2) && spin_table_cpu_tracked_off(cpu)) {
+		if ((cluster == 1 || cluster == 2) &&
+		    !t6050_early_cpu_allowed(spin_table_cpu_tracked_off(cpu),
+					     cpumask_test_cpu(cpu, &r->dyn_cpus_off))) {
 			dev_warn(s->dev, "refused: early cluster CPU%u still tracked off\n", cpu);
 			return -EBUSY;
 		}
@@ -3147,11 +3363,25 @@ static int t6050_cnt_poll(void __iomem *reg, u32 want, u32 limit_us, u32 *last, 
 	return v == want ? 0 : -ETIMEDOUT;
 }
 
-#define T6050_EARLY_CPUS_US	2000
-#define T6050_EARLY_SETTLE_US	50
-#define T6050_EARLY_SEQ_US	5000
-#define T6050_EARLY_SEQ1_DONE	0x1a
-#define T6050_EARLY_SEQ2_DONE	0x1c01a
+/*
+ * Plan which CPUs in secondary cluster @c need to be released to their final
+ * WFI during t6050_clusters_down_first(). An already-powered-off cluster needs
+ * no core release; an on cluster only releases cores not already dynamically
+ * powered off.
+ */
+static unsigned int t6050_early_plan_cluster(bool cluster_off,
+					     const struct cpumask *cluster_cpus,
+					     const struct cpumask *dyn_cpus_off,
+					     struct cpumask *release_cpus)
+{
+	struct cpumask pending;
+
+	if (cluster_off)
+		return 0;
+	cpumask_andnot(&pending, cluster_cpus, dyn_cpus_off);
+	cpumask_or(release_cpus, release_cpus, &pending);
+	return cpumask_weight(&pending);
+}
 
 /*
  * The clusters other than the boot cluster (MPIDR affinity 1 of 1 and 2) taken down at the
@@ -3165,9 +3395,10 @@ static int t6050_cnt_poll(void __iomem *reg, u32 want, u32 limit_us, u32 *last, 
  *
  * Their cores are released to their last WFI (spin_table_release_cpus()) and counted there,
  * then each cluster's PTD bit and request drop (t6050_mcc_release()), then each cluster's
- * sequencer is polled until its program is done. Nothing in the commit may touch those
- * clusters' own blocks (0x211xxxxxx, 0x212xxxxxx) after this. The results are kept for the
- * report after the wake: nothing is printed this late.
+ * sequencer is polled until its program is done. Clusters already powered off dynamically
+ * before suspend are skipped cleanly. Nothing in the commit may touch those clusters' own
+ * blocks (0x211xxxxxx, 0x212xxxxxx) after this. The results are kept for the report after the
+ * wake: nothing is printed this late.
  *
  * This runs past the point of no return, so nothing here refuses the sleep. Every wait is
  * bounded on the CPU's counter (2 ms for the cores, 5 ms for each sequencer), well inside the
@@ -3179,51 +3410,76 @@ static int t6050_cnt_poll(void __iomem *reg, u32 want, u32 limit_us, u32 *last, 
 static void t6050_clusters_down_first(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
-	static struct cpumask cpus;
+	static struct cpumask cpus, cl_cpus[3];
 	unsigned int cpu, c, want[3] = {};
+	bool cl_off[3] = {
+		false,
+		t6050_cluster_is_off(s, 1),
+		t6050_cluster_is_off(s, 2),
+	};
 	u64 end;
 
 	memset(r->early_seq, 0, sizeof(r->early_seq));
 	memset(r->early_us, 0, sizeof(r->early_us));
 	r->early_done = true;
 	cpumask_clear(&cpus);
+	cpumask_clear(&cl_cpus[1]);
+	cpumask_clear(&cl_cpus[2]);
 	for_each_present_cpu(cpu) {
 		c = sleep_cpu_cluster(s, cpu_logical_map(cpu));
-		if (c == 1 || c == 2) {
-			cpumask_set_cpu(cpu, &cpus);
-			want[c]++;
-		}
+		if (c == 1 || c == 2)
+			cpumask_set_cpu(cpu, &cl_cpus[c]);
 	}
+	want[1] = t6050_early_plan_cluster(cl_off[1], &cl_cpus[1], &r->dyn_cpus_off, &cpus);
+	want[2] = t6050_early_plan_cluster(cl_off[2], &cl_cpus[2], &r->dyn_cpus_off, &cpus);
 	atomic_set(&r->cpus_down[1], 0);
 	atomic_set(&r->cpus_down[2], 0);
-	spin_table_release_cpus(&cpus);
-	end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_CPUS_US);
-	r->early_ret[0] = -ETIMEDOUT;
-	do {
-		if (atomic_read(&r->cpus_down[1]) == want[1] &&
-		    atomic_read(&r->cpus_down[2]) == want[2]) {
-			r->early_ret[0] = 0;
-			break;
+	if (!cpumask_empty(&cpus)) {
+		spin_table_release_cpus(&cpus);
+		end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_CPUS_US);
+		r->early_ret[0] = -ETIMEDOUT;
+		do {
+			if (atomic_read(&r->cpus_down[1]) == want[1] &&
+			    atomic_read(&r->cpus_down[2]) == want[2]) {
+				r->early_ret[0] = 0;
+				break;
+			}
+			cpu_relax();
+		} while (__arch_counter_get_cntpct() < end);
+		if (r->early_ret[0]) {
+			/* The requests stay up: the commit's own step drops them, as before */
+			r->early_ret[1] = cl_off[1] ? 0 : -ECANCELED;
+			r->early_ret[2] = cl_off[2] ? 0 : -ECANCELED;
+			return;
 		}
-		cpu_relax();
-	} while (__arch_counter_get_cntpct() < end);
-	if (r->early_ret[0]) {
-		/* The requests stay up: the commit's own step drops them, as before */
-		r->early_ret[1] = -ECANCELED;
-		r->early_ret[2] = -ECANCELED;
-		return;
+		/* Counted on the way in: let the last ones reach the WFI itself */
+		end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_SETTLE_US);
+		while (__arch_counter_get_cntpct() < end)
+			cpu_relax();
+	} else {
+		r->early_ret[0] = 0;
 	}
-	/* Counted on the way in: let the last ones reach the WFI itself */
-	end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_SETTLE_US);
-	while (__arch_counter_get_cntpct() < end)
-		cpu_relax();
-	t6050_mcc_release(s, 0);
-	t6050_mcc_release(s, 1);
+	if (!cl_off[1])
+		t6050_mcc_release(s, 0);
+	if (!cl_off[2])
+		t6050_mcc_release(s, 1);
 	r->early_dropped = true;
-	r->early_ret[1] = t6050_cnt_poll(s->cluster + 0x18, T6050_EARLY_SEQ1_DONE,
-					 T6050_EARLY_SEQ_US, &r->early_seq[0], &r->early_us[0]);
-	r->early_ret[2] = t6050_cnt_poll(s->cluster + 0x1c, T6050_EARLY_SEQ2_DONE,
-					 T6050_EARLY_SEQ_US, &r->early_seq[1], &r->early_us[1]);
+	if (cl_off[1]) {
+		r->early_seq[0] = readl(s->cluster + 0x18);
+		r->early_ret[1] = 0;
+	} else {
+		r->early_ret[1] = t6050_cnt_poll(s->cluster + 0x18, T6050_EARLY_SEQ1_DONE,
+						 T6050_EARLY_SEQ_US, &r->early_seq[0],
+						 &r->early_us[0]);
+	}
+	if (cl_off[2]) {
+		r->early_seq[1] = readl(s->cluster + 0x1c);
+		r->early_ret[2] = 0;
+	} else {
+		r->early_ret[2] = t6050_cnt_poll(s->cluster + 0x1c, T6050_EARLY_SEQ2_DONE,
+						 T6050_EARLY_SEQ_US, &r->early_seq[1],
+						 &r->early_us[1]);
+	}
 }
 
 /* After the wake: how the early cluster step went, in one line */
@@ -3305,7 +3561,7 @@ static void t6050_sleep_commit_regs(struct apple_sleep *s)
 		writel(PWRGATE_ON, s->pwrgate + 0x128);
 		readl(s->pwrgate + 0x130);
 		writel(PWRGATE_ON, s->pwrgate + 0x130);
-		if (!r->early_dropped)
+		if (!r->early_dropped && !t6050_cluster_is_off(s, i + 1))
 			t6050_mcc_release(s, i);
 	}
 	/* Only after ANS's registered driver stop. Never stop ANS here. */
@@ -3364,7 +3620,7 @@ static void t6050_sleep_commit_regs(struct apple_sleep *s)
 		 * CPMn's counters read, then pwrgate's three R/W. Clusters 1 and 2's CPM blocks
 		 * are gone once t6050_clusters_down_first() took them down.
 		 */
-		if (r->cpm[i] && !(i && r->early_dropped)) {
+		if (r->cpm[i] && !(i && (r->early_dropped || t6050_cluster_is_off(s, i)))) {
 			readq(r->cpm[i] + 0x8000);
 			readq(r->cpm[i] + 0x8008);
 		}
@@ -3945,10 +4201,15 @@ static void t6050_sleep_wake_regs(struct apple_sleep *s)
 		writel(r->gfx_aic[0], r->aic_gfx + 0x14);
 		r->gfx_aic[2] = readl(r->aic_gfx + 0x14);
 	}
-	/* The complexes' requests back, in macOS's early wake order */
+	/*
+	 * The complexes' requests back, in macOS's early wake order. Always
+	 * raise all three complexes out of post-sleep reset (leaving a
+	 * dynamically powered-off cluster at 0 strands its sequencer at 0x101);
+	 * t6050_sleep_finish() syncs state back to ON before dpm_resume_early().
+	 */
 	t6050_sleep_wake_wdt(s);
 	for (i = 0; i < 3; i++)
-		writel(r->cluster_saved[i], s->cluster + 4 * i);
+		writel(r->cluster_saved[i] | CLUSTER_ON, s->cluster + 4 * i);
 	writel(PWRGATE_ON, s->pwrgate);
 	writel(PWRGATE_ON, s->pwrgate + 0xc0);
 	value = readl(r->base[T6050_PS1] + 0x298);
@@ -3970,13 +4231,22 @@ static void t6050_sleep_wake_regs(struct apple_sleep *s)
 	}
 	t6050_wake_report(s);
 	t6050_sleep_restore_pmc(s);
-	/* Request word is Linux's saved state; report ownership remains until finish. */
+	/*
+	 * Request word is Linux's saved state, plus any dynamically off
+	 * cluster that wake just raised back to ON; report ownership remains
+	 * until finish.
+	 */
 	if (r->ptd_valid) {
 		u64 owned = BIT_ULL(r->ptd_bit[0]) | BIT_ULL(r->ptd_bit[1]) |
 			    BIT_ULL(r->ptd_bit[2]) | BIT_ULL(r->ptd_bit[3]);
 		u64 request = readq(s->ptd + M5_PTD_READ(r->ptd_req));
+		u64 restore = r->ptd_saved;
 
-		writeq((request & ~owned) | (r->ptd_saved & owned),
+		for (i = 1; i < 3; i++) {
+			if (t6050_cluster_is_off(s, i))
+				restore |= BIT_ULL(r->ptd_bit[i]);
+		}
+		writeq((request & ~owned) | (restore & owned),
 		       s->ptd + M5_PTD_WRITE(r->ptd_req));
 	}
 	t6050_sleep_restore_display(s);
@@ -4011,6 +4281,16 @@ static void t6050_sleep_finish(struct apple_sleep *s)
 	 */
 	ret = 0;
 	if (r->committed) {
+		unsigned long flags;
+
+		/*
+		 * Reconcile clusters raised by t6050_sleep_wake_regs() before
+		 * dpm_resume_early() replays pmp-report's shadow and before any
+		 * dark-wake re-entry bypasses PM_POST_SUSPEND.
+		 */
+		spin_lock_irqsave(&r->cluster_lock, flags);
+		t6050_cluster_sync_hw_on(s, true, true);
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
 		r->pmu_wake_pending = true;
 	} else {
 		value = r->pmu_wake_stage;
@@ -4066,6 +4346,933 @@ static void t6050_sleep_pmu_wake(struct apple_sleep *s)
 	r->wake_status_fresh = false;
 }
 
+/*
+ * Dynamic hotplug-backed power-down and power-on for offlined secondary CPU
+ * clusters (MACC1 cluster 1 and PACC cluster 2).
+ *
+ * When the last online CPU of an eligible cluster finishes cpu_kill(), its
+ * parked cores are stopped through spin_table_power_off_cpus(), core power
+ * status is verified while the cluster is still powered, ACC DVFS/APSC is
+ * quiesced, the cluster's PTD vote is withdrawn through pmp-report, and the
+ * cluster power-gate and PS registers are dropped until the sequencer finishes.
+ *
+ * When the first CPU of a powered-off cluster is brought back online,
+ * t6050_cluster_on() raises cluster PS, polls the sequencer back to 0x100,
+ * replays that cluster's apple,cpm-boot register writes, resumes ACC DVFS, and
+ * re-asserts the cluster's PTD vote before sleep_cpu_on() pulses the core.
+ */
+static bool t6050_ane_active(struct apple_sleep *s)
+{
+	struct apple_sleep_region_state *r = s->region;
+
+	return r->ane_present && (r->ane_genpd_on || t6050_late_word_on(s, r->ane_sys_word));
+}
+
+static enum t6050_clpd_decision
+t6050_cluster_can_power_off(const struct t6050_cluster_rt *cl,
+			    bool global_en, bool suspending,
+			    bool ane_active, bool pmp_ready,
+			    const struct cpumask *online,
+			    const struct cpumask *parked,
+			    const struct cpumask *off,
+			    const struct cpumask *penned,
+			    struct cpumask *to_stop)
+{
+	struct cpumask accounted;
+
+	if (to_stop)
+		cpumask_clear(to_stop);
+	if (!cl || !cl->ready || cpumask_empty(&cl->cpus))
+		return T6050_CLPD_NOT_READY;
+	if (cl->state == T6050_CLUSTER_FAULTED)
+		return T6050_CLPD_FAULTED;
+	if (!global_en)
+		return T6050_CLPD_DISABLED;
+	if (cl->state == T6050_CLUSTER_OFF)
+		return T6050_CLPD_ALREADY_OFF;
+	if (suspending)
+		return T6050_CLPD_SUSPENDING;
+	if (cl->hw->ane_guarded && ane_active)
+		return T6050_CLPD_ANE_ACTIVE;
+	if (!pmp_ready)
+		return T6050_CLPD_PMP_NOT_READY;
+	if (cpumask_intersects(&cl->cpus, online))
+		return T6050_CLPD_CPUS_ONLINE;
+	if (cpumask_intersects(&cl->cpus, penned))
+		return T6050_CLPD_CPUS_PENNED;
+
+	cpumask_or(&accounted, parked, off);
+	if (!cpumask_subset(&cl->cpus, &accounted))
+		return T6050_CLPD_CPUS_UNTRACKED;
+
+	/*
+	 * At least one core must transition through cpu_stop()/cpu_off() deep
+	 * WFI since the last cluster power-on; dropping cluster PS with zero
+	 * cores stopped stalls the T6050 power-down sequencer at 0x101.
+	 */
+	if (to_stop) {
+		cpumask_and(to_stop, &cl->cpus, parked);
+		if (cpumask_empty(to_stop))
+			return T6050_CLPD_NO_CORES_TO_STOP;
+	} else if (!cpumask_intersects(&cl->cpus, parked)) {
+		return T6050_CLPD_NO_CORES_TO_STOP;
+	}
+	return T6050_CLPD_OK;
+}
+
+static int t6050_cluster_dvfs_quiesce(struct t6050_cluster_rt *cl)
+{
+	void __iomem *cmd = cl->acc_dvfs ? cl->acc_dvfs + T6050_ACC_DVFS_CMD : NULL;
+	u64 val, cur_ps, target_ps;
+	int ret;
+
+	if (!cmd)
+		return 0;
+
+	ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_BUSY),
+					1, T6050_ACC_DVFS_TIMEOUT_US);
+	if (ret)
+		return ret;
+
+	cur_ps = FIELD_GET(T6050_ACC_DVFS_PS1, val);
+	if (cur_ps)
+		cl->saved_dvfs_ps = cur_ps;
+	target_ps = cur_ps ? min_t(u64, cur_ps, T6050_ACC_DVFS_QUIESCE_PS) :
+			     T6050_ACC_DVFS_QUIESCE_PS;
+
+	val &= ~T6050_ACC_DVFS_PS1;
+	val |= FIELD_PREP(T6050_ACC_DVFS_PS1, target_ps) | T6050_ACC_DVFS_SET;
+	writeq(val, cmd);
+
+	ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_BUSY),
+					1, T6050_ACC_DVFS_TIMEOUT_US);
+	if (ret)
+		return ret;
+
+	writeq(val | T6050_ACC_DVFS_APSC_OFF, cmd);
+	ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_APSC_BUSY),
+					1, T6050_ACC_DVFS_TIMEOUT_US);
+	if (ret) {
+		writeq(val & ~T6050_ACC_DVFS_APSC_OFF, cmd);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int t6050_cluster_dvfs_resume(const struct t6050_cluster_rt *cl)
+{
+	void __iomem *cmd = cl->acc_dvfs ? cl->acc_dvfs + T6050_ACC_DVFS_CMD : NULL;
+	u64 val, cur_ps, restore_ps;
+	int ret;
+
+	if (!cmd)
+		return 0;
+
+	val = readq(cmd);
+	if (val & T6050_ACC_DVFS_APSC_OFF) {
+		writeq(val & ~T6050_ACC_DVFS_APSC_OFF, cmd);
+		ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_APSC_BUSY),
+						1, T6050_ACC_DVFS_TIMEOUT_US);
+		if (ret)
+			return ret;
+	}
+
+	cur_ps = FIELD_GET(T6050_ACC_DVFS_PS1, val);
+	restore_ps = cl->saved_dvfs_ps ? cl->saved_dvfs_ps : T6050_ACC_DVFS_QUIESCE_PS;
+	if (!cur_ps || (cl->saved_dvfs_ps && cur_ps != cl->saved_dvfs_ps)) {
+		ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_BUSY),
+						1, T6050_ACC_DVFS_TIMEOUT_US);
+		if (ret)
+			return ret;
+		val &= ~T6050_ACC_DVFS_PS1;
+		val |= FIELD_PREP(T6050_ACC_DVFS_PS1, restore_ps) | T6050_ACC_DVFS_SET;
+		writeq(val, cmd);
+		ret = readq_poll_timeout_atomic(cmd, val, !(val & T6050_ACC_DVFS_BUSY),
+						1, T6050_ACC_DVFS_TIMEOUT_US);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static void t6050_replay_cpm_boot(struct apple_sleep *s, unsigned int cluster)
+{
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+	bool wrote = false;
+	u64 last_off = 0;
+
+	if (cluster >= ARRAY_SIZE(r->cpm) || !r->cpm[cluster])
+		return;
+
+	for (i = 0; i < r->ncpm_boot; i++) {
+		const u64 *w = &r->cpm_boot[3 * i];
+
+		if (w[0] == cluster) {
+			writeq(w[2], r->cpm[cluster] + w[1]);
+			last_off = w[1];
+			wrote = true;
+		}
+	}
+	if (wrote)
+		(void)readq(r->cpm[cluster] + last_off);
+}
+
+static int t6050_cluster_ptd_set(struct apple_sleep *s, unsigned int cluster,
+				 bool enable, bool no_ack)
+{
+	struct apple_sleep_region_state *r = s->region;
+	u64 req, bit;
+
+	if (!r->ptd_valid || cluster >= ARRAY_SIZE(r->ptd_bit))
+		return -ENODEV;
+
+	if (r->pmp_report_np)
+		return apple_pmp_report_set_request(r->pmp_report_np,
+						    r->ptd_bit[cluster],
+						    enable, no_ack);
+
+	if (!s->ptd)
+		return -ENODEV;
+
+	bit = BIT_ULL(r->ptd_bit[cluster]);
+	req = readq(s->ptd + M5_PTD_READ(r->ptd_req));
+	if (enable)
+		req |= bit;
+	else
+		req &= ~bit;
+	writeq(req, s->ptd + M5_PTD_WRITE(r->ptd_req));
+	return 0;
+}
+
+static int t6050_cluster_power_on_hw(struct apple_sleep *s,
+				     struct t6050_cluster_rt *cl)
+{
+	const struct t6050_cluster_hw *hw = cl->hw;
+	void __iomem *ps = s->cluster + hw->ps_offset;
+	void __iomem *seq = s->cluster + hw->seq_offset;
+	u32 val, last_seq = 0, us = 0;
+	int ret;
+
+	/*
+	 * PWRGATE_ON in s->pwrgate + hw->pwrgate_offset stays set across on/off
+	 * cycles (it enables gating when PS drops, matching T6050 commit/wake).
+	 */
+	val = readl(ps);
+	writel(val | CLUSTER_ON, ps);
+
+	ret = readl_poll_timeout_atomic(ps, val,
+					!(val & CLUSTER_PENDING) &&
+					(val & CLUSTER_ON) == CLUSTER_ON,
+					1, T6050_CLUSTER_SEQ_US);
+	if (ret) {
+		cl->state = T6050_CLUSTER_FAULTED;
+		cl->cores_stopped_since_on = false;
+		cl->last_seq = readl(seq);
+		cl->last_err = ret;
+		cl->power_on_errors++;
+		dev_err(s->dev, "cluster %u PS on timeout (%#x, seq %#x); marking faulted\n",
+			hw->cluster, val, cl->last_seq);
+		return ret;
+	}
+
+	ret = t6050_cnt_poll(seq, hw->seq_on_done, T6050_CLUSTER_SEQ_US,
+			     &last_seq, &us);
+	cl->last_seq = last_seq;
+	cl->last_on_us = us;
+	if (ret) {
+		cl->state = T6050_CLUSTER_FAULTED;
+		cl->cores_stopped_since_on = false;
+		cl->last_err = ret;
+		cl->power_on_errors++;
+		dev_err(s->dev,
+			"cluster %u power-on sequencer timeout (%#x in %u us); marking faulted\n",
+			hw->cluster, last_seq, us);
+		return ret;
+	}
+
+	/*
+	 * Replay CPM and un-quiesce ACC DVFS while the cluster is powered and
+	 * clocked, before re-asserting its PTD active vote to PMP.
+	 */
+	t6050_replay_cpm_boot(s, hw->cluster);
+
+	ret = t6050_cluster_dvfs_resume(cl);
+	if (ret)
+		dev_warn(s->dev, "cluster %u DVFS resume failed (%d)\n",
+			 hw->cluster, ret);
+
+	ret = t6050_cluster_ptd_set(s, hw->cluster, true, false);
+	if (ret) {
+		cl->state = T6050_CLUSTER_FAULTED;
+		cl->cores_stopped_since_on = false;
+		cl->last_err = ret;
+		cl->power_on_errors++;
+		dev_err(s->dev, "cluster %u PTD re-assert failed (%d); marking faulted\n",
+			hw->cluster, ret);
+		return ret;
+	}
+
+	cl->state = T6050_CLUSTER_ON;
+	cl->cores_stopped_since_on = false;
+	cl->power_on_count++;
+	cl->last_err = 0;
+	return 0;
+}
+
+static int t6050_cluster_power_off_hw(struct apple_sleep *s,
+				      struct t6050_cluster_rt *cl)
+{
+	const struct t6050_cluster_hw *hw = cl->hw;
+	void __iomem *ps = s->cluster + hw->ps_offset;
+	void __iomem *seq = s->cluster + hw->seq_offset;
+	void __iomem *pwrgate = s->pwrgate + hw->pwrgate_offset;
+	u32 val, last_seq = 0, us = 0;
+	int ret, rb;
+
+	/* Let the last stopped cores finish entering deep WFI, matching early S2R. */
+	udelay(T6050_EARLY_SETTLE_US);
+
+	ret = t6050_cluster_dvfs_quiesce(cl);
+	if (ret) {
+		cl->last_err = ret;
+		cl->power_off_errors++;
+		dev_warn(s->dev, "cluster %u DVFS quiesce failed (%d)\n",
+			 hw->cluster, ret);
+		return ret;
+	}
+
+	if (hw->ane_guarded && t6050_ane_active(s)) {
+		t6050_cluster_dvfs_resume(cl);
+		cl->skipped_ane++;
+		return -EAGAIN;
+	}
+
+	ret = t6050_cluster_ptd_set(s, hw->cluster, false, false);
+	if (ret) {
+		t6050_cluster_ptd_set(s, hw->cluster, true, true);
+		t6050_cluster_dvfs_resume(cl);
+		cl->last_err = ret;
+		cl->power_off_errors++;
+		dev_warn(s->dev, "cluster %u PTD withdraw failed (%d)\n",
+			 hw->cluster, ret);
+		return ret;
+	}
+
+	/*
+	 * Arm cluster power-gating and drop only the PS target bits (3:0);
+	 * hardware status bits clear as the sequencer completes.
+	 */
+	val = readl(pwrgate);
+	writel(val | PWRGATE_ON, pwrgate);
+	writel(readl(ps) & ~CLUSTER_ON, ps);
+
+	ret = t6050_cnt_poll(seq, hw->seq_off_done, T6050_CLUSTER_SEQ_US,
+			     &last_seq, &us);
+	cl->last_seq = last_seq;
+	cl->last_off_us = us;
+	if (ret) {
+		cl->power_off_errors++;
+		dev_err(s->dev, "cluster %u power-off sequencer timeout (%#x in %u us); restoring\n",
+			hw->cluster, last_seq, us);
+		rb = t6050_cluster_power_on_hw(s, cl);
+		if (rb) {
+			cl->state = T6050_CLUSTER_FAULTED;
+			dev_err(s->dev,
+				"cluster %u rollback failed (%d, ps %#x, seq %#x); marking faulted\n",
+				hw->cluster, rb, readl(ps), readl(seq));
+		}
+		cl->last_err = ret;
+		return ret;
+	}
+
+	cl->state = T6050_CLUSTER_OFF;
+	cl->power_off_count++;
+	cl->last_err = 0;
+	return 0;
+}
+
+static void t6050_cluster_record_skip(struct t6050_cluster_rt *cl,
+				      enum t6050_clpd_decision dec)
+{
+	if (dec == T6050_CLPD_ANE_ACTIVE)
+		cl->skipped_ane++;
+	else if (dec == T6050_CLPD_SUSPENDING)
+		cl->skipped_suspend++;
+	else if (dec == T6050_CLPD_DISABLED)
+		cl->skipped_disabled++;
+}
+
+static void t6050_cluster_cpu_killed(struct apple_sleep *s, u64 mpidr)
+{
+	struct apple_sleep_region_state *r = s->region;
+	struct t6050_cluster_rt *cl;
+	struct cpumask parked, off, penned, to_stop;
+	enum t6050_clpd_decision dec;
+	unsigned long flags;
+	unsigned int cpu, want;
+	bool pmp_ready;
+	u64 end;
+	int ret;
+
+	if (!r)
+		return;
+	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	if (!cl)
+		return;
+
+	spin_lock_irqsave(&r->cluster_lock, flags);
+
+	spin_table_parked_mask(&parked);
+	cpumask_clear(&off);
+	cpumask_clear(&penned);
+	for_each_cpu(cpu, &cl->cpus) {
+		if (spin_table_cpu_tracked_off(cpu))
+			cpumask_set_cpu(cpu, &off);
+		if (spin_table_cpu_penned(cpu))
+			cpumask_set_cpu(cpu, &penned);
+	}
+
+	pmp_ready = !r->pmp_report_np || apple_pmp_report_is_ready(r->pmp_report_np);
+	dec = t6050_cluster_can_power_off(cl, READ_ONCE(sleep_cluster_power_down),
+					  r->suspend_in_progress,
+					  t6050_ane_active(s), pmp_ready,
+					  cpu_online_mask, &parked, &off,
+					  &penned, &to_stop);
+	if (dec != T6050_CLPD_OK) {
+		t6050_cluster_record_skip(cl, dec);
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
+		return;
+	}
+
+	want = cpumask_weight(&to_stop);
+
+	/*
+	 * Release cluster_lock across the potentially slow core-stop waits;
+	 * cpus_write_lock still serializes this path against cluster_on().
+	 */
+	spin_unlock_irqrestore(&r->cluster_lock, flags);
+
+	atomic_set(&r->cpus_down[cl->hw->cluster], 0);
+	ret = spin_table_power_off_cpus(&to_stop);
+	if (ret) {
+		/*
+		 * Record any CPUs already visible in spin_table_cpus_off; any
+		 * late-stopping CPU missed here is conservatively caught by
+		 * t6050_check_early_cpus() before deep S2R.
+		 */
+		spin_lock_irqsave(&r->cluster_lock, flags);
+		for_each_cpu(cpu, &to_stop) {
+			if (spin_table_cpu_tracked_off(cpu))
+				cpumask_set_cpu(cpu, &r->dyn_cpus_off);
+		}
+		cl->cores_stopped_since_on = false;
+		cl->last_err = ret;
+		cl->power_off_errors++;
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
+		dev_warn(s->dev, "cluster %u core stop failed (%d)\n",
+			 cl->hw->cluster, ret);
+		return;
+	}
+
+	end = __arch_counter_get_cntpct() + t6050_cnt_ticks(T6050_EARLY_CPUS_US);
+	ret = -ETIMEDOUT;
+	do {
+		if (atomic_read(&r->cpus_down[cl->hw->cluster]) == want) {
+			ret = 0;
+			break;
+		}
+		cpu_relax();
+	} while (__arch_counter_get_cntpct() < end);
+
+	spin_lock_irqsave(&r->cluster_lock, flags);
+	cpumask_or(&r->dyn_cpus_off, &r->dyn_cpus_off, &to_stop);
+	if (ret) {
+		cl->cores_stopped_since_on = false;
+		cl->last_err = ret;
+		cl->power_off_errors++;
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
+		dev_warn(s->dev, "cluster %u cores down wait timed out (%d/%u)\n",
+			 cl->hw->cluster,
+			 atomic_read(&r->cpus_down[cl->hw->cluster]), want);
+		return;
+	}
+
+	cl->cores_stopped_since_on = true;
+
+	/* Re-validate under cluster_lock in case ANE or suspend started during stop. */
+	pmp_ready = !r->pmp_report_np || apple_pmp_report_is_ready(r->pmp_report_np);
+	if (!READ_ONCE(sleep_cluster_power_down))
+		cl->skipped_disabled++;
+	else if (r->suspend_in_progress)
+		cl->skipped_suspend++;
+	else if (cl->hw->ane_guarded && t6050_ane_active(s))
+		cl->skipped_ane++;
+	else if (cl->state == T6050_CLUSTER_ON && pmp_ready)
+		t6050_cluster_power_off_hw(s, cl);
+	spin_unlock_irqrestore(&r->cluster_lock, flags);
+}
+
+static int t6050_cluster_on(struct apple_sleep *s, u64 mpidr)
+{
+	struct apple_sleep_region_state *r = s->region;
+	struct t6050_cluster_rt *cl;
+
+	if (!r)
+		return 0;
+	cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+	if (!cl)
+		return 0;
+
+	guard(spinlock_irqsave)(&r->cluster_lock);
+
+	if (cl->state == T6050_CLUSTER_FAULTED)
+		return -EIO;
+	if (cl->state != T6050_CLUSTER_OFF)
+		return 0;
+
+	return t6050_cluster_power_on_hw(s, cl);
+}
+
+static int t6050_ane_genpd_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct apple_sleep_region_state *r =
+		container_of(nb, struct apple_sleep_region_state, ane_nb);
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+	int ret;
+
+	if (!s || s->region != r)
+		return NOTIFY_DONE;
+
+	/*
+	 * apple-pmgr-pwrstate genpds set GENPD_FLAG_IRQ_SAFE, so this notifier
+	 * runs under genpd's spinlock with IRQs off. cluster_lock is a spinlock
+	 * and all helpers below use atomic polls only.
+	 */
+	guard(spinlock_irqsave)(&r->cluster_lock);
+
+	switch (action) {
+	case GENPD_NOTIFY_PRE_ON:
+		r->ane_genpd_on = true;
+		for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+			struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+
+			if (!cl->hw || !cl->hw->ane_guarded)
+				continue;
+			if (cl->state == T6050_CLUSTER_FAULTED) {
+				r->ane_genpd_on = false;
+				return notifier_from_errno(-EIO);
+			}
+			if (cl->state != T6050_CLUSTER_OFF)
+				continue;
+			ret = t6050_cluster_power_on_hw(s, cl);
+			if (ret) {
+				r->ane_genpd_on = false;
+				return notifier_from_errno(ret);
+			}
+		}
+		return NOTIFY_OK;
+	case GENPD_NOTIFY_OFF:
+		r->ane_genpd_on = false;
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+/*
+ * Reconcile dynamically powered-off clusters whose hardware PS is back to ON.
+ *
+ * Called from t6050_sleep_finish() (inside platform_resume_noirq, before
+ * dpm_resume_early() replays pmp-report's shadow and before any dark-wake
+ * re-entry) with @no_ack=true, @all_reset=true, and from
+ * t6050_cluster_sync_after_restore() on cold hibernation restore
+ * (PM_POST_HIBERNATION with pm_hibernate_restored_cold() != 0) with
+ * @no_ack=false, @all_reset=true.
+ */
+static void t6050_cluster_sync_hw_on(struct apple_sleep *s, bool no_ack,
+				     bool all_reset)
+{
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+
+	if (!s->cluster)
+		return;
+
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+		u32 ps;
+
+		if (!cl->hw)
+			continue;
+		ps = readl(s->cluster + cl->hw->ps_offset);
+		if ((ps & CLUSTER_ON) != CLUSTER_ON)
+			continue;
+		if (cl->state == T6050_CLUSTER_OFF) {
+			cl->state = T6050_CLUSTER_ON;
+			cl->cores_stopped_since_on = false;
+			t6050_replay_cpm_boot(s, cl->hw->cluster);
+			t6050_cluster_dvfs_resume(cl);
+			t6050_cluster_ptd_set(s, cl->hw->cluster, true, no_ack);
+		} else if (all_reset) {
+			cl->cores_stopped_since_on = false;
+		}
+	}
+}
+
+/*
+ * Reconcile software cluster state with hardware after suspend/hibernation.
+ *
+ * Across s2idle (when ANE did not wake it), a dynamically powered-off cluster
+ * remains off (PS reads 0). Deep S2R wakes are already reconciled in
+ * t6050_sleep_finish() before dpm_resume_early(); this covers cold hibernation
+ * restore (PM_POST_HIBERNATION with pm_hibernate_restored_cold() != 0) and
+ * refreshes dyn_cpus_off against spin_table.
+ */
+static void t6050_cluster_sync_after_restore(struct apple_sleep *s,
+					     const struct cpumask *tracked_off,
+					     bool cold_restore)
+{
+	struct apple_sleep_region_state *r = s->region;
+
+	cpumask_and(&r->dyn_cpus_off, &r->dyn_cpus_off, tracked_off);
+	t6050_cluster_sync_hw_on(s, false, cold_restore);
+}
+
+static int t6050_cluster_pm_notify(struct notifier_block *nb,
+				   unsigned long action, void *data)
+{
+	struct apple_sleep_region_state *r =
+		container_of(nb, struct apple_sleep_region_state, pm_nb);
+	struct apple_sleep *s = apple_sleep;
+	struct cpumask tracked_off;
+	unsigned long flags;
+	unsigned int cpu;
+	bool cold_restore;
+
+	if (!s || s->region != r)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		spin_lock_irqsave(&r->cluster_lock, flags);
+		r->suspend_in_progress = true;
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		cold_restore = action == PM_POST_RESTORE ||
+			       (action == PM_POST_HIBERNATION &&
+				pm_hibernate_restored_cold() != 0);
+		cpus_read_lock();
+		spin_lock_irqsave(&r->cluster_lock, flags);
+		cpumask_clear(&tracked_off);
+		for_each_possible_cpu(cpu) {
+			if (spin_table_cpu_tracked_off(cpu))
+				cpumask_set_cpu(cpu, &tracked_off);
+		}
+		t6050_cluster_sync_after_restore(s, &tracked_off, cold_restore);
+		r->suspend_in_progress = false;
+		spin_unlock_irqrestore(&r->cluster_lock, flags);
+		cpus_read_unlock();
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static const char *t6050_cluster_state_name(enum t6050_cluster_state state)
+{
+	switch (state) {
+	case T6050_CLUSTER_ON:
+		return "on";
+	case T6050_CLUSTER_OFF:
+		return "off";
+	case T6050_CLUSTER_FAULTED:
+		return "faulted";
+	default:
+		return "unknown";
+	}
+}
+
+static int t6050_clusters_show(struct seq_file *m, void *unused)
+{
+	struct apple_sleep *s = m->private;
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+
+	guard(spinlock_irqsave)(&r->cluster_lock);
+
+	seq_printf(m, "global_enabled: %d\n", READ_ONCE(sleep_cluster_power_down));
+	seq_printf(m, "suspend_in_progress: %d\n", r->suspend_in_progress);
+	seq_printf(m, "ane_present: %d ane_active: %d ane_genpd_on: %d\n",
+		   r->ane_present, t6050_ane_active(s), r->ane_genpd_on);
+	seq_printf(m, "pmp_ready: %d\n",
+		   !r->pmp_report_np || apple_pmp_report_is_ready(r->pmp_report_np));
+	seq_printf(m, "dyn_cpus_off: %*pbl\n", cpumask_pr_args(&r->dyn_cpus_off));
+
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		const struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+		const struct t6050_cluster_hw *hw = cl->hw;
+		u32 ps = s->cluster ? readl(s->cluster + hw->ps_offset) : 0;
+		u32 seq = s->cluster ? readl(s->cluster + hw->seq_offset) : 0;
+
+		seq_printf(m,
+			   "cluster %u: state=%s ready=%d stopped=%d cpus=%*pbl ps=%#x seq=%#x off=%llu on=%llu off_err=%llu on_err=%llu skip_ane=%llu skip_susp=%llu skip_dis=%llu last_off_us=%u last_on_us=%u last_seq=%#x last_err=%d\n",
+			   hw->cluster,
+			   t6050_cluster_state_name(cl->state),
+			   cl->ready,
+			   cl->cores_stopped_since_on,
+			   cpumask_pr_args(&cl->cpus),
+			   ps, seq,
+			   cl->power_off_count, cl->power_on_count,
+			   cl->power_off_errors, cl->power_on_errors,
+			   cl->skipped_ane, cl->skipped_suspend,
+			   cl->skipped_disabled,
+			   cl->last_off_us, cl->last_on_us,
+			   cl->last_seq, cl->last_err);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(t6050_clusters);
+
+static void t6050_ane_pd_dev_release(struct device *dev)
+{
+	kfree(dev);
+}
+
+static void t6050_cluster_rt_release(void *data)
+{
+	struct apple_sleep *s = data;
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int i;
+
+	debugfs_remove_recursive(r->debugfs_dir);
+	r->debugfs_dir = NULL;
+	if (r->pm_nb_registered) {
+		unregister_pm_notifier(&r->pm_nb);
+		r->pm_nb_registered = false;
+	}
+	if (r->ane_nb_added) {
+		dev_pm_genpd_remove_notifier(r->ane_pd_dev);
+		r->ane_nb_added = false;
+	}
+	if (r->ane_genpd_attached) {
+		pm_genpd_remove_device(r->ane_pd_dev);
+		r->ane_genpd_attached = false;
+	}
+	if (r->ane_pd_dev) {
+		pm_runtime_disable(r->ane_pd_dev);
+		device_unregister(r->ane_pd_dev);
+		r->ane_pd_dev = NULL;
+	}
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+
+		if (cl->acc_dvfs) {
+			iounmap(cl->acc_dvfs);
+			cl->acc_dvfs = NULL;
+		}
+	}
+	of_node_put(r->pmp_report_np);
+	r->pmp_report_np = NULL;
+}
+
+static bool t6050_has_cpm_boot_for(const struct apple_sleep_region_state *r,
+				   unsigned int cluster)
+{
+	unsigned int i;
+
+	for (i = 0; i < r->ncpm_boot; i++) {
+		if (r->cpm_boot[3 * i] == cluster)
+			return true;
+	}
+	return false;
+}
+
+static int t6050_ane_guard_init(struct apple_sleep *s, struct device_node *pd)
+{
+	struct apple_sleep_region_state *r = s->region;
+	struct of_phandle_args spec = { .np = pd, .args_count = 0 };
+	struct device *dev;
+	int ret;
+
+	dev = kzalloc_obj(*dev);
+	if (!dev)
+		return -ENOMEM;
+
+	device_initialize(dev);
+	dev->parent = s->dev;
+	dev->release = t6050_ane_pd_dev_release;
+	ret = dev_set_name(dev, "%s-ane-guard", dev_name(s->dev));
+	if (ret) {
+		put_device(dev);
+		return ret;
+	}
+	ret = device_add(dev);
+	if (ret) {
+		put_device(dev);
+		return ret;
+	}
+
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+	r->ane_pd_dev = dev;
+
+	ret = of_genpd_add_device(&spec, dev);
+	if (ret) {
+		if ((ret == -ENOENT || ret == -EPROBE_DEFER) && of_device_is_available(pd))
+			return -EPROBE_DEFER;
+		return ret;
+	}
+	r->ane_genpd_attached = true;
+
+	r->ane_nb.notifier_call = t6050_ane_genpd_notify;
+	ret = dev_pm_genpd_add_notifier(dev, &r->ane_nb);
+	if (ret)
+		return ret;
+	r->ane_nb_added = true;
+
+	return 0;
+}
+
+static int t6050_cluster_ane_preinit(struct apple_sleep *s)
+{
+	struct apple_sleep_region_state *r = s->region;
+	struct device_node *np, *pd;
+	unsigned int i;
+	int ret;
+
+	spin_lock_init(&r->cluster_lock);
+	cpumask_clear(&r->dyn_cpus_off);
+	r->ane_ok = true;
+
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+
+		cl->hw = &t6050_dyn_clusters[i];
+		cl->state = T6050_CLUSTER_ON;
+		cl->cores_stopped_since_on = false;
+		cpumask_clear(&cl->cpus);
+	}
+
+	ret = devm_add_action_or_reset(s->dev, t6050_cluster_rt_release, s);
+	if (ret)
+		return ret;
+
+	np = of_find_compatible_node(NULL, NULL, "apple,t6050-ane");
+	if (np && of_device_is_available(np)) {
+		pd = of_parse_phandle(np, "power-domains", 0);
+		ret = pd ? sleep_region_domain_offset(s, pd) : -EINVAL;
+		if (ret >= 0) {
+			r->ane_sys_word = ret;
+			r->ane_present = true;
+			ret = t6050_ane_guard_init(s, pd);
+			if (ret == -EPROBE_DEFER) {
+				of_node_put(pd);
+				of_node_put(np);
+				return -EPROBE_DEFER;
+			}
+			if (ret) {
+				r->ane_ok = false;
+				dev_warn(s->dev,
+					 "ANE genpd guard unavailable (%d); PACC dynamic power-down disabled\n",
+					 ret);
+			}
+		} else {
+			r->ane_ok = false;
+			dev_warn(s->dev,
+				 "ANE power domain unresolved (%d); PACC dynamic power-down disabled\n",
+				 ret);
+		}
+		of_node_put(pd);
+	}
+	of_node_put(np);
+
+	return 0;
+}
+
+static int t6050_cluster_rt_init(struct apple_sleep *s)
+{
+	struct apple_sleep_region_state *r = s->region;
+	struct device_node *np;
+	unsigned int i, cpu;
+	bool pmp_ok = true;
+	int ret;
+
+	for_each_present_cpu(cpu) {
+		u64 mpidr = cpu_logical_map(cpu);
+		struct t6050_cluster_rt *cl;
+
+		if (!t6050_sleep_cpu_valid(mpidr))
+			continue;
+		cl = t6050_cluster_rt_find(r, sleep_cpu_cluster(s, mpidr));
+		if (cl)
+			cpumask_set_cpu(cpu, &cl->cpus);
+	}
+
+	np = of_find_compatible_node(NULL, NULL, "apple,t6050-pmp-v2-report");
+	if (np && of_device_is_available(np)) {
+		r->pmp_report_np = np;
+	} else {
+		of_node_put(np);
+		if (!s->soc->pmp_unstarted)
+			pmp_ok = false;
+	}
+
+	for (i = 0; i < T6050_DYN_CLUSTERS_MAX; i++) {
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[i];
+		unsigned int c = cl->hw->cluster;
+		struct device_node *cpu_np, *dvfs_np;
+
+		if (!cpumask_empty(&cl->cpus)) {
+			cpu_np = of_get_cpu_node(cpumask_first(&cl->cpus), NULL);
+			if (cpu_np) {
+				dvfs_np = of_parse_phandle(cpu_np, "performance-domains", 0);
+				if (dvfs_np) {
+					cl->acc_dvfs = of_iomap(dvfs_np, 0);
+					of_node_put(dvfs_np);
+				}
+				of_node_put(cpu_np);
+			}
+		}
+
+		cl->ready = is_kernel_in_hyp_mode() &&
+			    s->cluster && s->pwrgate && r->ptd_valid && pmp_ok &&
+			    (!cl->hw->ane_guarded || r->ane_ok) &&
+			    c < ARRAY_SIZE(r->cpm) && r->cpm[c] &&
+			    t6050_has_cpm_boot_for(r, c) &&
+			    !cpumask_empty(&cl->cpus) &&
+			    !cpumask_test_cpu(0, &cl->cpus) &&
+			    cl->acc_dvfs;
+
+		if (cl->ready)
+			dev_info(s->dev,
+				 "dynamic cluster %u power-down ready (cpus %*pbl)\n",
+				 c, cpumask_pr_args(&cl->cpus));
+	}
+
+	r->pm_nb.notifier_call = t6050_cluster_pm_notify;
+	ret = register_pm_notifier(&r->pm_nb);
+	if (!ret)
+		r->pm_nb_registered = true;
+
+	r->debugfs_dir = debugfs_create_dir("apple-sleep", NULL);
+	debugfs_create_file("clusters", 0444, r->debugfs_dir, s, &t6050_clusters_fops);
+
+	return 0;
+}
+
 static const struct apple_sleep_ops t6050_sleep_ops = {
 	/* As T8140's */
 	.deep_wfi_arm = t8140_deep_wfi_arm,
@@ -4095,6 +5302,8 @@ static const struct apple_sleep_ops t6050_sleep_ops = {
 	.pmu_wake = t6050_sleep_pmu_wake,
 	.cpu_prepare = t6050_sleep_cpu_prepare,
 	.cpu_restore = t6050_sleep_cpu_restore,
+	.cpu_killed = t6050_cluster_cpu_killed,
+	.cluster_on = t6050_cluster_on,
 };
 
 static const struct apple_sleep_soc t6050_sleep_soc = {
@@ -4107,7 +5316,7 @@ static const struct apple_sleep_soc t6050_sleep_soc = {
 	.smc_policy = &t6050_smc_policy,
 	.early_context = true,
 	.own_wake = true,
-	.machine = "apple,j714s",
+	.check_cpu_inventory = true,
 	/* The interrupt mask every SPMI bus has through the sleep, as on T8140 and T8132 */
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
@@ -4220,6 +5429,8 @@ static const struct apple_sleep_ops t6050_j716c_sleep_ops = {
 	.pmu_wake = t6050_sleep_pmu_wake,
 	.cpu_prepare = t6050_sleep_cpu_prepare,
 	.cpu_restore = t6050_sleep_cpu_restore,
+	.cpu_killed = t6050_cluster_cpu_killed,
+	.cluster_on = t6050_cluster_on,
 };
 
 /*
@@ -4241,7 +5452,7 @@ static const struct apple_sleep_soc t6050_j716c_sleep_soc = {
 	.pmp_unstarted = true,
 	.clusters_down_first = true,
 	.lower_venc0 = true,
-	.machine = "apple,j716c",
+	.check_cpu_inventory = true,
 	.spmi_notify_sleep = 0x2000001,
 	.boot_mpidr = 0x040000,
 	.cpu_count = 18,

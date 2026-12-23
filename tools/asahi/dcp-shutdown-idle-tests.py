@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP_C = ROOT / "drivers/gpu/drm/apple/dcp.c"
+IOMFB_C = ROOT / "drivers/gpu/drm/apple/iomfb.c"
 IOMFB_T = ROOT / "drivers/gpu/drm/apple/iomfb_template.c"
 
 MUTATIONS: dict[str, tuple[str, str, str]] = {
@@ -31,6 +32,16 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "\tif (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down)) {",
         "\tif (READ_ONCE(dcp->crashed)) {",
     ),
+    "drop-coproc-running-guard": (
+        "dcp.c",
+        "\tif (!retain && dcp_coproc_running(dcp)) {",
+        "\tif (false && !retain && dcp_coproc_running(dcp)) {",
+    ),
+    "drop-sleep-cold-stopped-guard": (
+        "dcp.c",
+        "\tif (READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->sleep_cold_stopped) ||",
+        "\tif (READ_ONCE(dcp->s2r_fw_down) ||",
+    ),
 }
 
 HARNESS = r"""
@@ -41,8 +52,16 @@ HARNESS = r"""
 #include <stdlib.h>
 
 typedef uint32_t u32;
+typedef uint64_t dma_addr_t;
+#define DCP_SHMEM_SIZE 0x100000
+#define APPLE_DCP_COPROC_CPU_CONTROL 0x44
+#define APPLE_DCP_COPROC_CPU_CONTROL_RUN (1U << 4)
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define IS_ERR_OR_NULL(ptr) (!(ptr) || (uintptr_t)(ptr) >= (uintptr_t)-4095L)
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
+#define readl_relaxed(addr) (*(const volatile u32 *)(addr))
 #define dev_info(dev, fmt, ...) do { (void)(dev); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); } while (0)
 #define msecs_to_jiffies(ms) (ms)
@@ -66,8 +85,11 @@ enum system_states {
 
 static enum system_states system_state = SYSTEM_RUNNING;
 static bool fake_hibernating;
+static int fake_sleep_domain_check_ret;
+static bool fake_sleep_domain_full = true;
 
-struct device { int dummy; };
+struct device_node { int dummy; };
+struct device { struct device_node *of_node; };
 struct apple_rtkit { int id; };
 struct completion { int done; };
 struct kref { int ref; };
@@ -84,21 +106,51 @@ struct apple_dcp {
 	bool dpms_powered_off;
 	bool ext_idle_domains_off;
 	bool s2r_fw_down;
+	bool sleep_cold_stopped;
 	bool crashed;
 	bool t6041_ext_idle;
 	bool retain_dma;
 	bool quiescing;
+	void *coproc_reg;
 	struct apple_rtkit *rtk;
+	void *shmem;
+	dma_addr_t shmem_iova;
 };
 
 static int free_calls;
 static int retain_free_calls;
+static int retain_session_calls;
+static int shmem_free_calls;
 static int set_power_state_calls;
 
 static bool dcp_hibernating(void) { return fake_hibernating; }
+static struct device_node fake_cpu_pd;
+static struct device_node *of_parse_phandle(const struct device_node *np, const char *name, int index)
+{
+	(void)name;
+	(void)index;
+	return np ? &fake_cpu_pd : NULL;
+}
+static void of_node_put(struct device_node *np) { (void)np; }
+static int apple_sleep_domain_check(struct device_node *pd) { (void)pd; return fake_sleep_domain_check_ret; }
+static bool apple_sleep_domain_full(struct device_node *pd) { (void)pd; return fake_sleep_domain_full; }
 static void dcp_ext272_unbind_native(struct apple_dcp *dcp) { (void)dcp; }
+static int dcp_retain_live_session(struct apple_dcp *dcp)
+{
+	retain_session_calls++;
+	dcp->retain_dma = true;
+	return 0;
+}
 static void apple_rtkit_free(struct apple_rtkit *rtk) { (void)rtk; free_calls++; }
 static void apple_rtkit_free_retaining_buffers(struct apple_rtkit *rtk) { (void)rtk; retain_free_calls++; }
+static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t iova)
+{
+	(void)dev;
+	assert(size == DCP_SHMEM_SIZE);
+	assert(cpu_addr != NULL);
+	assert(iova != 0);
+	shmem_free_calls++;
+}
 static void init_completion(struct completion *c) { c->done = 0; }
 static void kref_init(struct kref *k) { k->ref = 1; }
 static void kref_get(struct kref *k) { k->ref++; }
@@ -129,29 +181,35 @@ int main(void)
 	struct apple_rtkit rtk = { .id = 1 };
 	struct apple_dcp dcp = { .dev = &dev };
 
-	/* 1. Runtime unbind wakes idle-off external DCP and frees RTKit buffers. */
+	/* 1. Runtime unbind wakes idle-off external DCP and frees RTKit + shmem buffers. */
 	system_state = SYSTEM_RUNNING;
 	dcp.t6041_ext_idle = false;
 	dcp.ext_idle_domains_off = true;
 	dcp.s2r_fw_down = true;
 	dcp.rtk = &rtk;
+	dcp.shmem = &dev;
+	dcp.shmem_iova = 0x100000;
 	assert(dcp_unbind_wakes_ext_idle(&dcp));
 	assert(!dcp_shutdown_domains_off(&dcp));
 	dcp_release_rtkit(&dcp);
 	assert(free_calls == 1 && retain_free_calls == 0);
+	assert(shmem_free_calls == 1 && !dcp.shmem && !dcp.shmem_iova);
 
-	/* 2. Shutdown keeps non-t6041 idle-off external DCP powered off and retains RTKit buffers. */
-	free_calls = retain_free_calls = 0;
+	/* 2. Shutdown keeps non-t6041 idle-off external DCP powered off and retains RTKit + shmem buffers. */
+	free_calls = retain_free_calls = shmem_free_calls = 0;
 	system_state = SYSTEM_RESTART;
 	dcp.t6041_ext_idle = false;
 	dcp.dpms_powered_off = false;
 	dcp.ext_idle_domains_off = true;
 	dcp.s2r_fw_down = true;
 	dcp.rtk = &rtk;
+	dcp.shmem = &dev;
+	dcp.shmem_iova = 0x200000;
 	assert(!dcp_unbind_wakes_ext_idle(&dcp));
 	assert(dcp_shutdown_domains_off(&dcp));
 	dcp_release_rtkit(&dcp);
 	assert(free_calls == 0 && retain_free_calls == 1);
+	assert(shmem_free_calls == 0 && dcp.shmem == &dev && dcp.shmem_iova == 0x200000);
 
 	/* 3. t6041_ext_idle still wakes on non-hibernation shutdown, skips on hibernation. */
 	dcp.t6041_ext_idle = true;
@@ -167,18 +225,94 @@ int main(void)
 	iomfb_shutdown_test(&dcp);
 	assert(set_power_state_calls == 0);
 
-	/* 5. Live DCP still sends scanout stop and frees RTKit buffers. */
-	free_calls = retain_free_calls = set_power_state_calls = 0;
+	/* 5. Live DCP still sends scanout stop and frees RTKit + shmem buffers. */
+	free_calls = retain_free_calls = shmem_free_calls = set_power_state_calls = 0;
 	dcp.crashed = false;
 	dcp.s2r_fw_down = false;
 	dcp.ext_idle_domains_off = false;
 	dcp.dpms_powered_off = false;
 	dcp.rtk = &rtk;
+	dcp.shmem = &dev;
+	dcp.shmem_iova = 0x300000;
 	iomfb_shutdown_test(&dcp);
 	assert(set_power_state_calls == 1);
 	assert(!dcp_shutdown_domains_off(&dcp));
 	dcp_release_rtkit(&dcp);
 	assert(free_calls == 1 && retain_free_calls == 0);
+	assert(shmem_free_calls == 1 && !dcp.shmem && !dcp.shmem_iova);
+
+	/* 6. Retained live DMA keeps shmem mapped across dcp_release_rtkit(). */
+	free_calls = retain_free_calls = shmem_free_calls = retain_session_calls = 0;
+	system_state = SYSTEM_RUNNING;
+	dcp.retain_dma = true;
+	dcp.rtk = &rtk;
+	dcp.shmem = &dev;
+	dcp.shmem_iova = 0x400000;
+	dcp_release_rtkit(&dcp);
+	assert(free_calls == 0 && retain_free_calls == 1);
+	assert(shmem_free_calls == 0 && dcp.shmem == &dev && dcp.shmem_iova == 0x400000);
+
+	/* 7. Running coprocessor forces retain_live_session and keeps RTKit + shmem mapped. */
+	{
+		u32 fake_coproc[0x50 / sizeof(u32)] = { 0 };
+
+		free_calls = retain_free_calls = shmem_free_calls = retain_session_calls = 0;
+		system_state = SYSTEM_RUNNING;
+		dcp.retain_dma = false;
+		dcp.quiescing = false;
+		dcp.s2r_fw_down = false;
+		dcp.dpms_powered_off = false;
+		dcp.ext_idle_domains_off = false;
+		dcp.coproc_reg = fake_coproc;
+		fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+		dcp.rtk = &rtk;
+		dcp.shmem = &dev;
+		dcp.shmem_iova = 0x500000;
+		dcp_release_rtkit(&dcp);
+		assert(retain_session_calls == 1 && dcp.retain_dma && dcp.quiescing);
+		assert(free_calls == 0 && retain_free_calls == 1);
+		assert(shmem_free_calls == 0 && dcp.shmem == &dev &&
+		       dcp.shmem_iova == 0x500000);
+
+		/* 8. Halted coprocessor (RUN clear) releases RTKit + shmem cleanly. */
+		free_calls = retain_free_calls = shmem_free_calls = retain_session_calls = 0;
+		dcp.retain_dma = false;
+		dcp.quiescing = false;
+		fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+		dcp.rtk = &rtk;
+		dcp.shmem = &dev;
+		dcp.shmem_iova = 0x600000;
+		dcp_release_rtkit(&dcp);
+		assert(retain_session_calls == 0 && !dcp.retain_dma);
+		assert(free_calls == 1 && retain_free_calls == 0);
+		assert(shmem_free_calls == 1 && !dcp.shmem && !dcp.shmem_iova);
+
+		/* 9. sleep_cold_stopped skips coproc MMIO read even if RUN bit would read 1. */
+		fake_coproc[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+		dcp.sleep_cold_stopped = true;
+		assert(!dcp_coproc_running(&dcp));
+		dcp.sleep_cold_stopped = false;
+
+		/* 10. ERR_PTR coproc_reg returns false without dereferencing. */
+		dcp.coproc_reg = ERR_PTR(-19);
+		assert(!dcp_coproc_running(&dcp));
+
+		/* 11. Powered-down DISP_CPU domain skips coproc MMIO read. */
+		{
+			struct device_node np = {};
+			dev.of_node = &np;
+			dcp.coproc_reg = fake_coproc;
+			fake_sleep_domain_check_ret = 0;
+			fake_sleep_domain_full = false;
+			assert(!dcp_coproc_running(&dcp));
+			fake_sleep_domain_full = true;
+			assert(dcp_coproc_running(&dcp));
+			dev.of_node = NULL;
+		}
+		dcp.coproc_reg = NULL;
+	}
 
 	return 0;
 }
@@ -205,6 +339,7 @@ def main() -> int:
     args = parser.parse_args()
 
     dcp_src = DCP_C.read_text()
+    iomfb_c_src = IOMFB_C.read_text()
     iomfb_src = IOMFB_T.read_text()
 
     if args.mutation:
@@ -217,8 +352,12 @@ def main() -> int:
             iomfb_src = iomfb_src.replace(old, new, 1)
 
     extracted = "\n\n".join([
+        function(iomfb_c_src, r"^void iomfb_free_shmem\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_shutdown_domains_off\([^\n]*\n\{"),
+        function(dcp_src, r"^static bool dcp_coproc_reg_readable\([^\n]*\n\{"),
+        function(dcp_src, r"^static bool dcp_coproc_running\([^\n]*\n\{"),
         function(dcp_src, r"^static bool dcp_unbind_wakes_ext_idle\([^\n]*\n\{"),
+        function(dcp_src, r"^static void dcp_rtkit_free\([^\n]*\n\{"),
         function(dcp_src, r"^static void dcp_release_rtkit\([^\n]*\n\{"),
         function(iomfb_src, r"^void DCP_FW_NAME\(iomfb_shutdown\)\([^\n]*\n\{"),
     ])

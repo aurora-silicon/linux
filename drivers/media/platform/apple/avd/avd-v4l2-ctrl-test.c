@@ -272,6 +272,39 @@ static void avd_same_codec_reselect_10bit_test(struct kunit *test)
 			V4L2_PIX_FMT_P010);
 }
 
+/* Each codec accepts the values its format controls start with. */
+static void avd_initial_values_accepted_test(struct kunit *test)
+{
+	static const struct {
+		u32 fourcc;
+		u32 id;
+	} codecs[] = {
+		{ V4L2_PIX_FMT_H264_SLICE, V4L2_CID_STATELESS_H264_SPS },
+		{ V4L2_PIX_FMT_HEVC_SLICE, V4L2_CID_STATELESS_HEVC_SPS },
+		{ V4L2_PIX_FMT_VP9_FRAME, V4L2_CID_STATELESS_VP9_FRAME },
+		{ V4L2_PIX_FMT_AV1_FRAME, V4L2_CID_STATELESS_AV1_SEQUENCE },
+	};
+	struct avd_v4l2_test *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(codecs); i++) {
+		const struct avd_coded_fmt_desc *desc;
+		struct v4l2_ctrl *ctrl;
+
+		desc = avd_find_coded_fmt_desc(&t->ctx, codecs[i].fourcc);
+		KUNIT_ASSERT_NOT_NULL(test, desc);
+		ctrl = v4l2_ctrl_find(&t->ctx.ctrl_hdl, codecs[i].id);
+		KUNIT_ASSERT_NOT_NULL(test, ctrl);
+		memcpy(ctrl->p_new.p, ctrl->p_cur.p,
+		       ctrl->elems * ctrl->elem_size);
+		KUNIT_EXPECT_EQ_MSG(test, desc->ops->try_ctrl(&t->ctx, ctrl), 0,
+				    "%s", ctrl->name);
+		/* They select no format: every CAPTURE format stays available. */
+		KUNIT_EXPECT_EQ(test, avd_test_select(test, codecs[i].fourcc),
+				AVD_IMG_FMT_ANY);
+	}
+}
+
 static struct kunit_case avd_v4l2_ctrl_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_before_switch_test),
 	KUNIT_CASE(avd_vp9_frame_default_test),
@@ -280,6 +313,7 @@ static struct kunit_case avd_v4l2_ctrl_test_cases[] = {
 	KUNIT_CASE(avd_hevc_sps_before_switch_test),
 	KUNIT_CASE(avd_av1_seq_before_switch_test),
 	KUNIT_CASE(avd_same_codec_reselect_10bit_test),
+	KUNIT_CASE(avd_initial_values_accepted_test),
 	{}
 };
 

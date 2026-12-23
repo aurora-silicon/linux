@@ -4428,6 +4428,84 @@ static void tb_test_dp_shared_rate_arrival(struct kunit *test, bool bw_mode, boo
  * gets HBR2 x4 and the debounce timer is stopped, whether the tunnel left
  * alone is counted from its caps or from its allocated bandwidth.
  */
+static bool tb_test_cm_dp_listed(struct tb_test_cm *cm, struct tb_port *port)
+{
+	struct tb_port *p;
+
+	list_for_each_entry(p, tb_test_cm_dp_resources(cm->tb), list) {
+		if (p == port)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE, through the connection manager: a dock with two
+ * displays sends the plug event of DP OUT 13 first. Pairing is left to the
+ * queued pass each time. With no display on DP OUT 14 that pass has one pair
+ * and HBR3. With DP OUT 14 reporting HPD ahead of its own plug event, both
+ * are listed and the pass has two pairs and HBR2: no tunnel is set up alone
+ * and re-linked. The second event finds its adapter listed, and an adapter
+ * that is paired already is not listed again.
+ */
+static void tb_test_dp_shared_rate_sibling_hpd(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_port *first = &cm->dev->ports[13];
+	struct tb_port *second = &cm->dev->ports[14];
+	u32 *regs = cm->regs[1][second->port];
+
+	/* The queued pass runs on this queue and stops at the missing root switch. */
+	cm->tb->wq = alloc_ordered_workqueue("tb-cm-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, cm->tb->wq);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+
+	/* No display on DP OUT 14: one pair, HBR3 */
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+	list_del_init(&first->list);
+
+	/* DP OUT 14 reports HPD, its plug event is still to come: two pairs, HBR2 */
+	regs[ADP_DP_CS_2] = ADP_DP_CS_2_HPD;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* Its own plug event finds it listed */
+	tb_test_cm_dp_plug(cm->tb, second);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(resources), 4U);
+
+	/* Paired already when the first event is handled: left alone */
+	list_del_init(&first->list);
+	list_del_init(&second->list);
+	regs[ADP_DP_CS_0] = ADP_DP_CS_0_VE | ADP_DP_CS_0_AE;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+
+	tb_test_cm_set_state(cm->tb, false, true);
+	mutex_unlock(&cm->tb->lock);
+
+	/* Outside the domain lock, which the pass takes: drain the queue */
+	flush_workqueue(cm->tb->wq);
+	tb_test_cm_stop(cm->tb);
+	destroy_workqueue(cm->tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&cm->tb->dev.kobj.kref), 1U);
+	INIT_LIST_HEAD(resources);
+	put_device(&cm->tb->dev);
+}
+
 static void tb_test_dp_shared_rate_debounce(struct kunit *test)
 {
 	tb_test_dp_shared_rate_arrival(test, false, false);
@@ -4769,7 +4847,7 @@ static void tb_test_dp_shared_rate_hold_frozen(struct kunit *test)
 }
 
 /*
- * TB_HOST_DP_SHARED_RATE: when two HBR3 DP OUT sinks share a host router and
+ * TB_HOST_DP_SHARED_HBR3: when two HBR3 DP OUT sinks share a host router and
  * at least one is capped at <= 2 lanes, pairing shares HBR3 (8100 Mb/s) so
  * both streams can run HBR3 x2 instead of starving the 2-lane sink at HBR2 x2.
  * Two 4-lane sinks, any HBR2-only sink, an active 4-lane HBR3 tunnel, or an
@@ -4781,6 +4859,7 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
 	struct tb_tunnel *a, *b;
 
+	cm->nhi.host_dp_policy |= TB_HOST_DP_SHARED_HBR3;
 	list_add_tail(&cm->host->ports[5].list, resources);
 	list_add_tail(&cm->host->ports[6].list, resources);
 	list_add_tail(&cm->dev->ports[13].list, resources);
@@ -4840,6 +4919,41 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 
 	INIT_LIST_HEAD(resources);
 	tb_test_cm_dp_tunnel_put(b);
+	put_device(&cm->tb->dev);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE without TB_HOST_DP_SHARED_HBR3 (M1 Pro/Max): the
+ * sinks that share HBR3 above get HBR2, whatever their lanes. A dock with a
+ * 2-lane HBR3 DP OUT next to a 4-lane one keeps both tunnels at HBR2.
+ */
+static void tb_test_dp_shared_rate_no_hbr3(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+
+	KUNIT_ASSERT_FALSE(test, cm->nhi.host_dp_policy & TB_HOST_DP_SHARED_HBR3);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+
+	cm->regs[1][13][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X4;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* The same sinks share HBR3 once the host may. */
+	cm->nhi.host_dp_policy |= TB_HOST_DP_SHARED_HBR3;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	mutex_unlock(&cm->tb->lock);
+
+	INIT_LIST_HEAD(resources);
 	put_device(&cm->tb->dev);
 }
 
@@ -5958,6 +6072,46 @@ static void tb_test_cfg_seq_roll(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rec->seqs[4], 0U);
 }
 
+static void tb_test_xdomain_state_work(struct work_struct *work)
+{
+	container_of(work, struct tb_xdomain, state_work.work)->state_retries++;
+}
+
+/* A host removed by the noirq resume must not get its handshake restarted. */
+static void tb_test_xdomain_resume_removed(struct kunit *test)
+{
+	int (*resume)(struct device *dev) = tb_xdomain_type.pm->resume;
+	struct tb_xdomain *xd;
+	struct tb *tb;
+
+	if (!resume)
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	xd = kunit_kzalloc(test, sizeof(*xd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, xd);
+	tb->wq = alloc_ordered_workqueue("tb-xdomain-resume-test", WQ_FREEZABLE);
+	KUNIT_ASSERT_NOT_NULL(test, tb->wq);
+
+	xd->tb = tb;
+	xd->dev.type = &tb_xdomain_type;
+	mutex_init(&xd->lock);
+	INIT_DELAYED_WORK(&xd->state_work, tb_test_xdomain_state_work);
+
+	xd->removing = true;
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+	flush_delayed_work(&xd->state_work);
+	KUNIT_EXPECT_EQ(test, xd->state_retries, 0);
+
+	xd->removing = false;
+	KUNIT_EXPECT_EQ(test, resume(&xd->dev), 0);
+	flush_delayed_work(&xd->state_work);
+	KUNIT_EXPECT_EQ(test, xd->state_retries, 1);
+
+	destroy_workqueue(tb->wq);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -5971,12 +6125,14 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce_deferred),
 	KUNIT_CASE(tb_test_dp_shared_rate_settle),
+	KUNIT_CASE(tb_test_dp_shared_rate_sibling_hpd),
 	KUNIT_CASE(tb_test_dp_shared_rate_dprx_hold),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_pipeline_wait),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_retry_admitted),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_handoff),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_frozen),
 	KUNIT_CASE(tb_test_dp_shared_rate_narrow_hbr3),
+	KUNIT_CASE(tb_test_dp_shared_rate_no_hbr3),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),
@@ -5992,6 +6148,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_noirq_retain_decision),
 	KUNIT_CASE(tb_test_noirq_suspend_resume_retained),
 	KUNIT_CASE(tb_test_noirq_xdomain_filter),
+	KUNIT_CASE(tb_test_xdomain_resume_removed),
 	KUNIT_CASE(tb_test_pci_host_teardown),
 	KUNIT_CASE(tb_test_pci_host_daisy_chain),
 	KUNIT_CASE(tb_test_usb3_host_daisy_chain),

@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
@@ -68,6 +69,7 @@ static const u8 ac_power_mode_bits[] = {
 struct macsmc_reboot {
 	struct device *dev;
 	struct apple_smc *smc;
+	bool smc_restart_first;
 	struct notifier_block reboot_notify;
 	struct nvmem_cell *pm_setting;
 	struct mutex pm_setting_lock;
@@ -160,6 +162,30 @@ static int macsmc_power_off(struct sys_off_data *data)
 	return NOTIFY_OK;
 }
 
+/*
+ * On the M4 Pro and M5 Pro a watchdog reset is recorded as a crash: the PMU
+ * panic count is set at the next boot and iBoot adds the time to its crash list.
+ * The fifth ordinary restart in a few minutes then ends on the "needs to be
+ * reinstalled" screen. A restart through the SMC is not counted.
+ *
+ * Limited to the M4 Pro and M5 Pro laptops. The M4 Max and M5 Max and the
+ * desktops with these SoCs may need it too, but have not been tested.
+ */
+static const char * const macsmc_smc_restart_boards[] = {
+	"apple,j614s",
+	"apple,j616s",
+	"apple,j714s",
+	"apple,j716s",
+	"apple,k114s",
+	"apple,k116s",
+	NULL
+};
+
+static bool macsmc_wants_smc_restart(const struct device_node *root)
+{
+	return of_device_compatible_match(root, macsmc_smc_restart_boards);
+}
+
 static int macsmc_restart(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
@@ -169,7 +195,12 @@ static int macsmc_restart(struct sys_off_data *data)
 	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(phra)) < 0) {
 		dev_err(reboot->dev, "Failed to issue MBSE = phra (restart)\n");
 	} else {
-		mdelay(100);
+		/*
+		 * The watchdog is next; do not let it cut an accepted restart
+		 * short. It only helps if the SMC did nothing: a Mac that went
+		 * down and stayed down is out of its reach.
+		 */
+		mdelay(reboot->smc_restart_first ? 3000 : 100);
 		WARN_ONCE(1, "Unable to restart system\n");
 	}
 
@@ -361,6 +392,7 @@ struct macsmc_reboot_ops {
 	int (*register_handler)(struct device *dev, enum sys_off_mode mode, int priority,
 				int (*callback)(struct sys_off_data *data), void *cb_data);
 	int (*register_notifier)(struct device *dev, struct notifier_block *nb);
+	const struct device_node *root;
 };
 
 static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
@@ -379,12 +411,13 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	if (!pdev->dev.of_node)
 		return -ENODEV;
 
-	reboot = devm_kzalloc(&pdev->dev, sizeof(*reboot), GFP_KERNEL);
+	reboot = devm_kzalloc_obj(&pdev->dev, *reboot);
 	if (!reboot)
 		return -ENOMEM;
 
 	reboot->dev = &pdev->dev;
 	reboot->smc = smc;
+	reboot->smc_restart_first = macsmc_wants_smc_restart(ops->root);
 
 	platform_set_drvdata(pdev, reboot);
 
@@ -396,8 +429,8 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 		if (IS_ERR(cell)) {
 			if (PTR_ERR(cell) == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
-			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%ld)\n",
-				 nvmem_names[i], PTR_ERR(cell));
+			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%pe)\n",
+				 nvmem_names[i], cell);
 			/* Non fatal, we'll deal with it */
 			cell = NULL;
 		}
@@ -453,8 +486,13 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	 * restarting through the watchdog bite instead, 0 of 70. The SMC is
 	 * still told a restart is coming (macsmc_reboot_notify()) and still
 	 * handles power-off.
+	 *
+	 * Where a watchdog reset counts as a crash the order is the other way
+	 * round, see macsmc_wants_smc_restart().
 	 */
-	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
+				    reboot->smc_restart_first ? SYS_OFF_PRIO_HIGH :
+								SYS_OFF_PRIO_DEFAULT,
 				    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
@@ -476,9 +514,11 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
-	static const struct macsmc_reboot_ops ops = {
+	struct device_node *root __free(device_node) = of_find_node_by_path("/");
+	const struct macsmc_reboot_ops ops = {
 		.register_handler = devm_register_sys_off_handler,
 		.register_notifier = devm_register_reboot_notifier,
+		.root = root,
 	};
 
 	return macsmc_reboot_probe_with_ops(pdev, &ops);

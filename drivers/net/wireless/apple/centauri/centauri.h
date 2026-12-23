@@ -53,6 +53,7 @@ struct centauri {
 	unsigned int recover_active;	/* N1 recovery or debugfs boot step currently running */
 	bool pm_nb_registered;
 	bool pm_sleeping;	/* system sleep or hibernation transition active */
+	bool aspm_sleep_held;	/* ASPM L0s/L1 suppressed across system sleep */
 	bool recover_deferred;	/* pending recovery deferred until PM_POST_* */
 	bool boot_deferred;	/* pending one-shot boot deferred until PM_POST_* */
 	u8 boot_retries;	/* one-shot boot retries after a missing FTAB */
@@ -85,6 +86,7 @@ struct centauri_board {
 	bool keep_port_tables;
 	u16 link_tlv;
 	bool scan_tlvs;
+	u8 join_mode;
 };
 
 static inline const struct centauri_board *centauri_board(void)
@@ -92,16 +94,16 @@ static inline const struct centauri_board *centauri_board(void)
 	static const struct centauri_board boards[] = {
 		{ "apple,j813", "apple/centauri/j813-ftab.bin", 0x00248142,
 		  0x488028000ULL, 0x48f010000ULL, 0x39a000300ULL, 0x03020000, 0x100c, false,
-		  385, false },
+		  385, true, 0 },
 		{ "apple,j815", "apple/centauri/j815-ftab.bin", 0x00268142,
 		  0x488028000ULL, 0x48f010000ULL, 0x39a000300ULL, 0x03020000, 0x100c, false,
-		  386, true },
+		  386, true, 5 },
 		{ "apple,j873g", "apple/centauri/j873-ftab.bin", 0x00248152,
 		  0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
-		  386, true },
+		  386, true, 5 },
 		{ "apple,j804", "apple/centauri/j804-ftab.bin", 0x00228152,
 		  0x388028000ULL, 0x38f010000ULL, 0x31a00000cULL, 0x208, 0, true,
-		  386, true },
+		  386, true, 5 },
 	};
 	int i;
 

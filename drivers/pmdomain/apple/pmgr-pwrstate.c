@@ -350,10 +350,13 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 			timeout);
 	}
 	if (ps->strict_state) {
-		dev_info(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
-			 pstate, reg, cur, ret);
-		if (ret)
+		if (ret) {
+			dev_err(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+				pstate, reg, cur, ret);
 			return ret;
+		}
+		dev_dbg(ps->dev, "GFX target=%#x written=%#x actual=%#x error=%d\n",
+			pstate, reg, cur, ret);
 	}
 
 	/*
@@ -1414,10 +1417,10 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	 * access. The platform handoff supplies the explicit status and
 	 * ownership of every one before population, on any firmware: fail
 	 * closed on a state it did not mark. Keep the same protection for
-	 * qualified firmware and the Airs even without the handoff.
+	 * qualified firmware even without the handoff.
 	 */
 	if (t8132 && (IS_ENABLED(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) ||
-		      apple_t8132_firmware_path()) &&
+		      apple_t8132_qualified_firmware()) &&
 	    !of_property_present(node, "status"))
 		return dev_err_probe(dev, -ENODEV, "missing M4 power-domain policy\n");
 
@@ -1426,7 +1429,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		strict_state = of_device_is_compatible(tvm, "apple,t8132-gfx-tvm");
 	of_node_put(tvm);
 
-	ps = devm_kzalloc(dev, sizeof(*ps), GFP_KERNEL);
+	ps = devm_kzalloc_obj(dev, *ps);
 	if (!ps)
 		return -ENOMEM;
 
@@ -2294,7 +2297,11 @@ static struct platform_driver apple_pmgr_ps_driver = {
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-builtin_platform_driver(apple_pmgr_ps_driver);
+static int __init apple_pmgr_ps_driver_init(void)
+{
+	return platform_driver_register(&apple_pmgr_ps_driver);
+}
+subsys_initcall_sync(apple_pmgr_ps_driver_init);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"
