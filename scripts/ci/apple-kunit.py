@@ -279,6 +279,25 @@ def matrix(names, full):
     return {'include': [{'suite': ' '.join(g), 'rust': any(BY_NAME[n][2] for n in g)} for g in groups]}
 
 
+def print_kernel_log(path, head=2000, tail=1000):
+    """kunit.py shows only the results it can parse. Print what the kernel wrote."""
+    if not os.path.exists(path):
+        print(f'{path}: no such file, the kernel was not started')
+        return
+    with open(path, errors='replace') as fh:
+        lines = fh.read().splitlines()
+    if not lines:
+        print(f'{path}: empty, the kernel printed nothing')
+        return
+    print(f'::group::{path}: {len(lines)} lines')
+    cut = len(lines) - head - tail
+    if cut > 0:
+        lines[head:-tail] = [f'[{cut} lines left out]']
+    # The prefix keeps the runner from reading a line as a workflow command.
+    print('\n'.join(f'| {line}' for line in lines))
+    print('::endgroup::', flush=True)
+
+
 def run(names, build_dir, jobs):
     failed, rows = [], []
     for n in names:
@@ -291,12 +310,17 @@ def run(names, build_dir, jobs):
                '--kernel_args=arm64.nomops',
                *timeout, *opts, *[a for a in extra if not a.startswith('--')]]
         print(f'::group::KUnit {n}: {" ".join(cmd)}', flush=True)
+        # The last --build_dir counts. Remove the log of the suite before.
+        log = [a for a in cmd if a.startswith('--build_dir=')][-1].partition('=')[2] + '/test.log'
+        if os.path.exists(log):
+            os.remove(log)
         t = time.monotonic()
         rc = subprocess.run(cmd).returncode
         rows.append(f'| {n} | {"pass" if rc == 0 else "FAIL"} | {time.monotonic() - t:.0f} s |')
         print('::endgroup::', flush=True)
         if rc:
             print(f'::error::KUnit {n} ({kunitconfig}) failed')
+            print_kernel_log(log)
             failed.append(n)
     summary = '\n'.join(['| suite | result | time |', '| --- | --- | --- |', *rows])
     print(summary)
