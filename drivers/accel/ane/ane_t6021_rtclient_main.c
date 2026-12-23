@@ -931,31 +931,14 @@ out:
 }
 
 /*
- * Extra sleep after a CALL's finish event. 0 by default: the finish event
- * already marks the output in DRAM (ane_rtclient_call_wait). The 1 ms
- * default it replaces dated from a wait on dispatch signals; set it only
- * to test a suspected late output write.
- */
-static unsigned int call_settle_us;
-module_param(call_settle_us, uint, 0644);
-MODULE_PARM_DESC(call_settle_us,
-		 "Microseconds to sleep after a CALL's finish event (default 0: the event marks the output in DRAM)");
-
-/*
  * The finish-event wait polls the coherent IO_T2H ring, so the poll cadence is
  * the whole detection lag: a uniform 50..100 us sleep adds 0..100 us of pure
- * wait to every CALL. call_poll_us is how long the head of the wait sleeps
- * only 1..2 us between looks (the real period is the hrtimer wake latency)
- * before it falls back to the 50..100 us sleep, which keeps long programs (the
- * Parakeet encoder, about 254 ms) from spending the wait on hrtimer wakeups.
- * 0 restores the uniform 50..100 us cadence. A very large value makes the
- * whole wait 1..2 us sleeps. Writable at run time (0644), so both cadences can
- * be compared in one boot.
+ * wait to every CALL. The head of the wait sleeps only 1..2 us between looks
+ * (the real period is the hrtimer wake latency) before it falls back to the
+ * 50..100 us sleep, which keeps long programs (the Parakeet encoder, about
+ * 254 ms) from spending the wait on hrtimer wakeups.
  */
-static unsigned int call_poll_us = 1000;
-module_param(call_poll_us, uint, 0644);
-MODULE_PARM_DESC(call_poll_us,
-		 "Microseconds at the head of the CALL finish-event wait that sleep only 1..2 us between looks, then 50..100 us (default 1000; 0 = uniform 50..100 us; a very large value makes the whole wait 1..2 us sleeps)");
+#define ANE_CALL_TIGHT_POLL_US	1000
 
 /* trace_td: a read-only timeline of each CALL for performance work. Off
  * by default; switch it at runtime with
@@ -1268,9 +1251,7 @@ static int ane_rtclient_call_wait_traced(struct ane_rtclient *ane,
 static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 				  unsigned long deadline)
 {
-	unsigned int poll_us = ane->soc->platform ? 0 : READ_ONCE(call_poll_us);
-	ktime_t tight_end = ktime_add_ns(ktime_get(),
-					 (u64)poll_us * NSEC_PER_USEC);
+	ktime_t tight_end = ktime_add_us(ktime_get(), ANE_CALL_TIGHT_POLL_US);
 
 	if (ane_t6021_tracing)
 		return ane_rtclient_call_wait_traced(ane, deadline);
@@ -1294,7 +1275,7 @@ static int ane_rtclient_call_wait(struct ane_rtclient *ane,
 			 */
 			return -EPROTO;
 		}
-		if (poll_us && ktime_before(ktime_get(), tight_end))
+		if (ktime_before(ktime_get(), tight_end))
 			usleep_range(1, 2);
 		else
 			usleep_range(50, 100);
@@ -1379,8 +1360,6 @@ static int ane_rtclient_command(struct ane_rtclient *ane,
 		ane_t6021_tracing = false;
 		if (!ret)
 			dma_rmb();
-		if (!ret && !ane->soc->platform && call_settle_us)
-			usleep_range(call_settle_us, call_settle_us + 100);
 		if (ret) {
 			if (stats_call)
 				ane_stats_complete(&ane->stats_ctrs,
