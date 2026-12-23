@@ -71,6 +71,15 @@
 //! still writing could.
 //! An unfinished create is sent again only if Linux's list shows it left no
 //! record behind ([`may_retry_create`]).
+//!
+//! The enclave rewrites a shared kind-4 locker each time it copies the
+//! identity keybag out (COPY_KEYBAG): first while the keybag is set up, then
+//! after every enrolment, match and deletion, on later boots too. So once a
+//! new keybag is saved, the lockers its own COPY_KEYBAG rewrote are pinned in
+//! Linux's list ([`Guard::pin_setup_lockers`]). While the identity keybag is
+//! copied again ([`SnapshotWindow`]), the enclave may rewrite a pinned locker
+//! it has read this boot. It may rewrite no other record in that window and
+//! delete none, and outside it a pinned locker is as protected as any other.
 
 use crate::shim::StoreFile;
 use crate::xart_store::{crc32_ieee, Key};
@@ -100,6 +109,8 @@ pub(crate) enum Rewrite {
     BootPolicy = 3,
     /// First-time identity keybag setup (COPY_KEYBAG and initial activation).
     KeybagSetup = 4,
+    /// A later copy of the identity keybag, of a locker its setup pinned.
+    KeybagSnapshot = 5,
 }
 
 impl Rewrite {
@@ -109,6 +120,7 @@ impl Rewrite {
             2 => Some(Rewrite::KeybagCreate),
             3 => Some(Rewrite::BootPolicy),
             4 => Some(Rewrite::KeybagSetup),
+            5 => Some(Rewrite::KeybagSnapshot),
             _ => None,
         }
     }
@@ -120,6 +132,7 @@ impl Rewrite {
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
             Rewrite::BootPolicy => "for a boot-policy request from root",
             Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
+            Rewrite::KeybagSnapshot => "while Linux's identity keybag was copied",
         }
     }
 }
@@ -228,6 +241,32 @@ impl Drop for FirstActivationWindow {
     }
 }
 
+/// Whether the enclave is copying the identity keybag out now.
+static SNAPSHOT_OPEN: Atomic<bool> = Atomic::new(false);
+
+fn snapshot_open() -> bool {
+    SNAPSHOT_OPEN.load(Relaxed)
+}
+
+/// The window of one COPY_KEYBAG of the designated identity keybag. Only the
+/// lockers that keybag's setup pinned may be rewritten in it. It closes when
+/// dropped, and does not use up the boot's one window.
+pub(crate) struct SnapshotWindow(());
+
+impl SnapshotWindow {
+    /// Opens the window. The caller opens one at a time.
+    pub(crate) fn open() -> SnapshotWindow {
+        SNAPSHOT_OPEN.store(true, Relaxed);
+        SnapshotWindow(())
+    }
+}
+
+impl Drop for SnapshotWindow {
+    fn drop(&mut self) {
+        SNAPSHOT_OPEN.store(false, Relaxed);
+    }
+}
+
 /// Until when (boot time, ns) a boot-policy request's window is open; 0
 /// when closed.
 static BOOT_POLICY_UNTIL: Atomic<u64> = Atomic::new(0);
@@ -312,6 +351,11 @@ pub(crate) fn save_previous(key: &Key, value: &[u8]) -> Result<()> {
 
 const ENTRY_SIZE: usize = 32;
 const ENTRY_MAGIC: &[u8; 4] = b"AXGO";
+/// Marks a list entry as a pinned locker's, in a byte an owned entry keeps
+/// zero: a driver without pins skips the entry and protects the record.
+const ENTRY_PINNED: u8 = 1;
+/// The most lockers the list may pin: as many as one setup may rewrite.
+const MAX_PINS: usize = MAX_KEYBAG_SETUP_REWRITES as usize;
 const ALLOW_MAGIC: &[u8; 4] = b"AXGA";
 /// Bounds the file the driver reads at probe, counted in entries the file
 /// holds, torn and repeated ones included. The gigalocker has at most a few
@@ -431,6 +475,24 @@ fn decode_with(magic: &[u8; 4], entry: &[u8]) -> Option<Key> {
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&entry[8..24]);
     Some(Key::new(entry[4], uuid))
+}
+
+/// Encodes the entry that pins `key`. [`decode`] reads it as no entry, so it
+/// never lists the record as Linux's.
+fn encode_pin(key: &Key) -> [u8; ENTRY_SIZE] {
+    let mut entry = encode(key);
+    entry[5] = ENTRY_PINNED;
+    let crc = crc32_ieee(&entry[..24]);
+    entry[24..28].copy_from_slice(&crc.to_le_bytes());
+    entry
+}
+
+/// Decodes a pin; `None` for anything else.
+fn decode_pin(entry: &[u8; ENTRY_SIZE]) -> Option<Key> {
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&entry[8..24]);
+    let key = Key::new(POLICY_KIND, uuid);
+    (*entry == encode_pin(&key)).then_some(key)
 }
 
 /// A session id, printed the way `aurora-sep-policy-change` takes it.
@@ -606,6 +668,13 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     existed: KVec<Key>,
     /// Pre-Linux keys the enclave has read since probe (bounded by `existed`).
     read_keys: KVec<Key>,
+    /// Lockers the setup window let the enclave rewrite this boot.
+    setup_lockers: KVec<Key>,
+    /// Lockers the identity keybag's setup pinned, on this boot or an earlier
+    /// one (at most [`MAX_PINS`]).
+    pinned: KVec<Key>,
+    /// Pinned lockers whose previous value a snapshot saved this boot.
+    saved_pins: KVec<Key>,
     refused: usize,
     /// Whether refusals reach the device's diagnostics. Only the guard of the
     /// live store reports; the tests' guards must not move its counters.
@@ -621,6 +690,8 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     save_previous: Option<Rewrite>,
     /// The window open now; the tests set their own.
     window: fn() -> Option<Rewrite>,
+    /// Whether the identity keybag is being copied now; likewise.
+    snapshot: fn() -> bool,
     /// Whether a boot-policy request's window is open now; likewise.
     boot_policy: fn() -> bool,
     /// Rewrites boot-policy windows let through so far.
@@ -655,6 +726,9 @@ impl<F: ListFile> Guard<F> {
             owned: KVec::new(),
             existed: existing,
             read_keys: KVec::new(),
+            setup_lockers: KVec::new(),
+            pinned: KVec::new(),
+            saved_pins: KVec::new(),
             refused: 0,
             report: false,
             allowance: None,
@@ -662,6 +736,7 @@ impl<F: ListFile> Guard<F> {
             setup_rewrites: 0,
             save_previous: None,
             window: open_window,
+            snapshot: snapshot_open,
             boot_policy: boot_policy_open,
             boot_policy_rewrites: 0,
         };
@@ -673,6 +748,8 @@ impl<F: ListFile> Guard<F> {
         match file {
             Ok(file) => {
                 if let Err(e) = guard.load(&file) {
+                    // A pin from a partial read counts for nothing.
+                    guard.pinned = KVec::new();
                     pr_warn_ratelimited!(
                         "xART guard: the list of Linux's records is unreadable ({:?}); every existing session record is protected and none can be adopted\n",
                         e
@@ -721,7 +798,15 @@ impl<F: ListFile> Guard<F> {
             match decode(&entry) {
                 Some(key) if !self.owned.contains(&key) => self.owned.push(key, GFP_KERNEL)?,
                 Some(_) => {}
-                None => torn += 1,
+                None => match decode_pin(&entry) {
+                    // Past the bound a pin is ignored: its record stays
+                    // protected.
+                    Some(key) if !self.pinned.contains(&key) && self.pinned.len() < MAX_PINS => {
+                        self.pinned.push(key, GFP_KERNEL)?
+                    }
+                    Some(_) => {}
+                    None => torn += 1,
+                },
             }
         }
         // Fail-closed: an entry that does not decode lists nothing as
@@ -757,25 +842,55 @@ impl<F: ListFile> Guard<F> {
         self.file.as_ref().map(|_| self.loaded_entries)
     }
 
-    fn adopt(&mut self, key: &Key) -> Result<()> {
+    /// Appends one entry to the list, durably.
+    fn append(&mut self, entry: &[u8; ENTRY_SIZE]) -> Result<()> {
         let file = self.file.as_ref().ok_or(ENOENT)?;
         // The file's length, not the number of distinct keys: a torn or
         // repeated entry still counts against what load() accepts.
         if usize::try_from(self.end).map_or(true, |end| end / ENTRY_SIZE >= MAX_ENTRIES) {
             return Err(ENOSPC);
         }
+        file.write_all(self.end, entry)?;
+        file.sync()?;
+        // Only now that the entry is written and flushed. A failed write or
+        // flush above leaves the end unchanged, so the next entry overwrites
+        // this slot, which holds no record the enclave kept.
+        self.end += ENTRY_SIZE as u64;
+        Ok(())
+    }
+
+    fn adopt(&mut self, key: &Key) -> Result<()> {
         // Reserve room for the in-memory key before writing, so an entry made
         // durable is always listed in memory as well: no allocation can fail
         // after a record is written.
         self.owned.reserve(1, GFP_KERNEL)?;
-        file.write_all(self.end, &encode(key))?;
-        file.sync()?;
-        // Only now that the entry is written and flushed: list it (into the
-        // reserved slot, which cannot fail) and then advance the end. A failed
-        // write or flush above leaves the end unchanged, so the next adoption
-        // overwrites this slot, which holds no record the enclave kept.
-        self.owned.push_within_capacity(*key).map_err(|_| ENOMEM)?;
-        self.end += ENTRY_SIZE as u64;
+        self.append(&encode(key))?;
+        self.owned.push_within_capacity(*key).map_err(|_| ENOMEM)
+    }
+
+    /// Pins the lockers COPY_KEYBAG rewrote while the new identity keybag was
+    /// set up. Called once that keybag is saved on the host, and not before:
+    /// an entry added while its create is unfinished would count as a record
+    /// the create left ([`may_retry_create`]). What the first activation
+    /// rewrites after this is not pinned.
+    pub(crate) fn pin_setup_lockers(&mut self) -> Result<()> {
+        let lockers = core::mem::replace(&mut self.setup_lockers, KVec::new());
+        for key in lockers.iter() {
+            if self.pinned.contains(key) {
+                continue;
+            }
+            if self.pinned.len() >= MAX_PINS {
+                return Err(ENOSPC);
+            }
+            self.pinned.reserve(1, GFP_KERNEL)?;
+            self.append(&encode_pin(key))?;
+            self.pinned.push_within_capacity(*key).map_err(|_| ENOMEM)?;
+            pr_info_ratelimited!(
+                "xART guard: Linux's identity keybag shares kind-{} record {}; copying the keybag may rewrite it\n",
+                key.kind,
+                Id(&key.uuid)
+            );
+        }
         Ok(())
     }
 
@@ -815,6 +930,15 @@ impl<F: ListFile> Guard<F> {
                     e
                 )
             }),
+            // Before the allowance and the other windows, which a snapshot
+            // must not use up. The previous value is saved once per boot:
+            // after that, this boot's enclave wrote what is replaced.
+            Verdict::Refuse if write && self.snapshot_covers(key) => {
+                if !self.saved_pins.contains(key) {
+                    self.save_previous = Some(Rewrite::KeybagSnapshot);
+                }
+                Ok(())
+            }
             Verdict::Refuse if write => match self.take_allowance_for(key) {
                 Some(why) => {
                     self.save_previous = Some(why);
@@ -845,6 +969,12 @@ impl<F: ListFile> Guard<F> {
             );
         }
         EPERM
+    }
+
+    /// Whether copying the identity keybag lets the enclave rewrite `key` now:
+    /// a pinned locker, read since probe.
+    fn snapshot_covers(&self, key: &Key) -> bool {
+        (self.snapshot)() && self.pinned.contains(key) && self.was_read(key)
     }
 
     /// Uses up the allowance if it covers `key`, else this boot's window
@@ -881,9 +1011,13 @@ impl<F: ListFile> Guard<F> {
                 }
                 self.window_used = true;
                 self.setup_rewrites += 1;
+                if !self.setup_lockers.contains(key) {
+                    // Without room it is not pinned, so it stays protected.
+                    let _ = self.setup_lockers.push(*key, GFP_KERNEL);
+                }
                 Some(Rewrite::KeybagSetup)
             }
-            Rewrite::BootPolicy => None,
+            Rewrite::BootPolicy | Rewrite::KeybagSnapshot => None,
         }
     }
 
@@ -892,9 +1026,18 @@ impl<F: ListFile> Guard<F> {
         self.save_previous.take()
     }
 
+    /// The previous value of `key` is durable.
+    pub(crate) fn note_saved(&mut self, key: &Key, why: Rewrite) {
+        if why == Rewrite::KeybagSnapshot && !self.saved_pins.contains(key) {
+            // Without room the next snapshot saves it again.
+            let _ = self.saved_pins.push(*key, GFP_KERNEL);
+        }
+    }
+
     /// The previous value could not be saved: the rewrite is refused after
     /// all.
     pub(crate) fn refuse_unsaved(&mut self, key: &Key, why: Rewrite, e: Error) {
+        self.setup_lockers.retain(|locker| locker != key);
         self.report_refusal();
         self.refused += 1;
         pr_warn_ratelimited!(
@@ -1697,6 +1840,230 @@ mod tests {
         WINDOW_STARTED.store(false, Relaxed);
         WINDOW_OPEN.store(0, Relaxed);
         SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+    }
+
+    /// First-time identity keybag setup on a J414s (M2 Pro, 13.5 sepOS): the
+    /// enclave rewrites the shared `locker` at CREATE_KEYBAG and again at
+    /// COPY_KEYBAG, and the keybag is then saved.
+    fn set_up_keybag<F: ListFile>(guard: &mut Guard<F>, locker: &Key) -> Result<()> {
+        guard.note_read(locker);
+        for why in [Rewrite::KeybagCreate, Rewrite::KeybagSetup] {
+            guard.window = match why {
+                Rewrite::KeybagCreate => || Some(Rewrite::KeybagCreate),
+                _ => || Some(Rewrite::KeybagSetup),
+            };
+            guard.check(locker, true)?;
+            assert_eq!(guard.take_save_previous(), Some(why));
+        }
+        guard.window = || None;
+        guard.pin_setup_lockers()
+    }
+
+    #[test]
+    fn an_enrolment_snapshot_rewrites_the_locker_setup_did() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, other) = (session(1), session(2));
+        let mut guard = Guard::with_file(1, keys(&[locker, other])?, Ok(mem(&bytes)));
+        guard.note_read(&other);
+        set_up_keybag(&mut guard, &locker)?;
+
+        // Each enrolment and match copies the identity keybag, and each copy
+        // rewrites the same locker.
+        for _ in 0..2 * MAX_KEYBAG_SETUP_REWRITES {
+            guard.snapshot = || true;
+            assert_eq!(guard.check(&locker, true), Ok(()));
+            // Never a delete, and never a record setup did not rewrite.
+            assert_eq!(guard.check(&locker, false), Err(EPERM));
+            assert_eq!(guard.check(&other, true), Err(EPERM));
+            // Between copies the locker is protected again.
+            guard.snapshot = || false;
+            assert_eq!(guard.check(&locker, true), Err(EPERM));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_boot_snapshots_the_pinned_locker_only() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, other, kind3) = (session(1), session(2), Key::new(3, [1; 16]));
+        let mut guard = Guard::with_file(1, keys(&[locker, other, kind3])?, Ok(mem(&bytes)));
+        set_up_keybag(&mut guard, &locker)?;
+        drop(guard);
+        // The pin does not list the locker as Linux's.
+        assert_eq!(listed(&bytes).as_slice(), &[None]);
+
+        for level in [1, 2] {
+            let existing = keys(&[locker, other, kind3])?;
+            let mut guard = Guard::with_file(level, existing, Ok(mem(&bytes)));
+            guard.snapshot = || true;
+            // Not before the enclave has read it this boot.
+            assert_eq!(guard.check(&locker, true), Err(EPERM));
+            for key in [locker, other, kind3] {
+                guard.note_read(&key);
+            }
+            assert_eq!(guard.check(&locker, true), Ok(()));
+            assert_eq!(guard.check(&locker, false), Err(EPERM));
+            assert_eq!(guard.check(&other, true), Err(EPERM));
+            assert_eq!(guard.check(&kind3, true), Err(EPERM));
+            guard.snapshot = || false;
+            assert_eq!(guard.check(&locker, true), Err(EPERM));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_saves_the_previous_value_once_per_boot() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let locker = session(1);
+        let mut guard = Guard::with_file(1, keys(&[locker])?, Ok(mem(&bytes)));
+        set_up_keybag(&mut guard, &locker)?;
+        drop(guard);
+
+        let mut guard = Guard::with_file(1, keys(&[locker])?, Ok(mem(&bytes)));
+        guard.note_read(&locker);
+        guard.snapshot = || true;
+        let why = Rewrite::KeybagSnapshot;
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(why));
+        // It could not be saved: the next copy has to save it.
+        guard.refuse_unsaved(&locker, why, EIO);
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(why));
+        guard.note_saved(&locker, why);
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_allowance_and_the_window_unused() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, a, b) = (session(1), session(2), session(3));
+        let mut guard = Guard::with_file(1, keys(&[locker, a, b])?, Ok(mem(&bytes)));
+        set_up_keybag(&mut guard, &locker)?;
+        drop(guard);
+
+        let mut guard = Guard::with_file(1, keys(&[locker, a, b])?, Ok(mem(&bytes)));
+        guard.note_read(&locker);
+        guard.allowance = Some(Allowance::FirstOfKind(4));
+        guard.window = || Some(Rewrite::PolicyChange);
+        guard.snapshot = || true;
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSnapshot));
+        // The allowance, then the boot's one window.
+        assert_eq!(guard.check(&a, true), Ok(()));
+        assert_eq!(guard.check(&b, true), Ok(()));
+        assert_eq!(guard.check(&a, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_that_did_not_finish_pins_nothing() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let locker = session(1);
+        let mut guard = Guard::with_file(1, keys(&[locker])?, Ok(faulty(&bytes, &faults)));
+        guard.note_read(&locker);
+        guard.window = || Some(Rewrite::KeybagSetup);
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        guard.window = || None;
+        guard.snapshot = || true;
+        // The keybag is not saved yet: the list has not grown, so the create
+        // may be sent again, and a copy may not rewrite the locker.
+        assert_eq!(guard.listed_now(), guard.listed_at_load());
+        assert_eq!(guard.check(&locker, true), Err(EPERM));
+        // Nor when the pin cannot be made durable.
+        faults.sync.set(true);
+        assert_eq!(guard.pin_setup_lockers(), Err(EIO));
+        assert_eq!(guard.check(&locker, true), Err(EPERM));
+        assert_eq!(guard.listed_now(), guard.listed_at_load());
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_the_setup_copy_rewrote_is_pinned() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (created, copied, activated) = (session(1), session(2), session(3));
+        let all = [created, copied, activated];
+        let mut guard = Guard::with_file(1, keys(&all)?, Ok(mem(&bytes)));
+        guard.note_reads(&all);
+        guard.window = || Some(Rewrite::KeybagCreate);
+        assert_eq!(guard.check(&created, true), Ok(()));
+        guard.window = || Some(Rewrite::KeybagSetup);
+        assert_eq!(guard.check(&copied, true), Ok(()));
+        guard.pin_setup_lockers()?;
+        // The first activation, after the keybag is saved.
+        assert_eq!(guard.check(&activated, true), Ok(()));
+        guard.window = || None;
+        guard.snapshot = || true;
+        assert_eq!(guard.check(&copied, true), Ok(()));
+        assert_eq!(guard.check(&created, true), Err(EPERM));
+        assert_eq!(guard.check(&activated, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewrite_refused_during_setup_is_not_pinned() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (locker, unsaved) = (session(1), session(2));
+        let mut guard = Guard::with_file(1, keys(&[locker, unsaved])?, Ok(mem(&bytes)));
+        guard.note_reads(&[locker, unsaved]);
+        guard.window = || Some(Rewrite::KeybagSetup);
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.check(&unsaved, true), Ok(()));
+        // Its previous value could not be saved, so it was not rewritten.
+        guard.refuse_unsaved(&unsaved, Rewrite::KeybagSetup, EIO);
+        guard.window = || None;
+        guard.pin_setup_lockers()?;
+        guard.snapshot = || true;
+        assert_eq!(guard.check(&locker, true), Ok(()));
+        assert_eq!(guard.check(&unsaved, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_and_extra_pins_are_ignored() -> Result<()> {
+        let locker = session(1);
+        assert_eq!(decode_pin(&encode_pin(&locker)), Some(locker));
+        assert_eq!(decode(&encode_pin(&locker)), None);
+        assert_eq!(decode_pin(&encode(&locker)), None);
+        assert_eq!(decode_pin(&encode_pin(&Key::new(3, [1; 16]))), None);
+        let mut damaged = encode_pin(&locker);
+        damaged[9] ^= 1;
+        assert_eq!(decode_pin(&damaged), None);
+
+        // One damaged pin, then one more than the bound and a repeat.
+        let mut list = KVec::new();
+        list.extend_from_slice(&damaged, GFP_KERNEL)?;
+        for i in [0, 0, 1, 2, 3] {
+            list.extend_from_slice(&encode_pin(&numbered(i)), GFP_KERNEL)?;
+        }
+        let bytes = RefCell::new(list);
+        let existing = keys(&[numbered(0), numbered(1), numbered(2), numbered(3), locker])?;
+        let mut guard = Guard::with_file(1, existing, Ok(mem(&bytes)));
+        guard.snapshot = || true;
+        for key in [numbered(0), numbered(1), numbered(2), numbered(3), locker] {
+            guard.note_read(&key);
+        }
+        for i in 0..MAX_PINS {
+            assert_eq!(guard.check(&numbered(i), true), Ok(()));
+        }
+        assert_eq!(guard.check(&numbered(MAX_PINS), true), Err(EPERM));
+        assert_eq!(guard.check(&locker, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn the_snapshot_window_closes_and_keeps_the_boots_one_window() {
+        WINDOW_STARTED.store(false, Relaxed);
+        assert!(!snapshot_open());
+        {
+            let _snapshot = SnapshotWindow::open();
+            assert!(snapshot_open());
+            assert_eq!(open_window(), None);
+        }
+        assert!(!snapshot_open());
+        assert!(!WINDOW_STARTED.load(Relaxed));
     }
 
     #[test]
