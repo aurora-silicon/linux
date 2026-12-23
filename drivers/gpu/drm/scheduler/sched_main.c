@@ -66,7 +66,12 @@
  * This implies waiting for previously executed jobs.
  */
 
+#include <linux/atomic.h>
+#include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/export.h>
+#include <linux/string.h>
+#include <linux/workqueue.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
 #include <linux/completion.h>
@@ -152,6 +157,58 @@ static void drm_sched_run_free_queue(struct drm_gpu_scheduler *sched)
 		queue_work(sched->submit_wq, &sched->work_free_job);
 }
 
+/*
+ * TEST ONLY, never merge. Makes the race of the mock scheduler's timer callback
+ * with free_job happen on purpose, for the first WS76_WAITS completions.
+ */
+#define WS76_WAITS	100
+
+static atomic_t ws76_waits = ATOMIC_INIT(0);
+static atomic_t ws76_blocked = ATOMIC_INIT(0);
+
+static bool ws76_is_mock(struct drm_gpu_scheduler *sched)
+{
+	return !strcmp(sched->name, "drm-mock-scheduler");
+}
+
+/* Start the timers on one CPU and run free_job on another one. */
+static void ws76_pin(struct drm_gpu_scheduler *sched, int cpu)
+{
+	if (!ws76_is_mock(sched))
+		return;
+
+	set_cpus_allowed_ptr(current, atomic_read(&ws76_waits) < WS76_WAITS ?
+			     cpumask_of(cpu) : cpu_possible_mask);
+}
+
+/* Give free_job up to 3 ms to drop its references before the caller does. */
+static void ws76_wait(struct drm_sched_fence *s_fence)
+{
+	struct drm_gpu_scheduler *sched = s_fence->sched;
+	int i, n;
+
+	/* free_job cannot run while run_job does, they share one ordered queue. */
+	if (!in_hardirq() || !ws76_is_mock(sched) ||
+	    work_busy(&sched->work_run_job))
+		return;
+
+	n = atomic_inc_return(&ws76_waits);
+	if (n > WS76_WAITS)
+		return;
+
+	for (i = 0; i < 300 && kref_read(&s_fence->finished.refcount) > 1; i++)
+		udelay(10);
+
+	if (i < 300)
+		pr_err("ws76: wait %d: the timer callback holds the last reference\n", n);
+	else if (work_busy(&sched->work_free_job) & WORK_BUSY_RUNNING)
+		atomic_inc(&ws76_blocked);
+
+	if (n == WS76_WAITS)
+		pr_err("ws76: %d waits done, free_job still ran at the end of %d\n",
+		       n, atomic_read(&ws76_blocked));
+}
+
 /**
  * drm_sched_job_done - complete a job
  * @s_job: pointer to the job which is done
@@ -171,6 +228,7 @@ static void drm_sched_job_done(struct drm_sched_job *s_job, int result)
 
 	dma_fence_get(&s_fence->finished);
 	drm_sched_fence_finished(s_fence, result);
+	ws76_wait(s_fence);
 	dma_fence_put(&s_fence->finished);
 	drm_sched_run_free_queue(sched);
 }
@@ -1014,6 +1072,8 @@ static void drm_sched_free_job_work(struct work_struct *w)
 		container_of(w, struct drm_gpu_scheduler, work_free_job);
 	struct drm_sched_job *job;
 
+	ws76_pin(sched, 1);
+
 	while ((job = drm_sched_get_finished_job(sched))) {
 		ktime_t duration = drm_sched_entity_stats_job_add_gpu_time(job);
 
@@ -1074,7 +1134,9 @@ static void drm_sched_run_job_work(struct work_struct *w)
 		 * The run_job() callback must by definition return a fence whose
 		 * refcount has been incremented for the scheduler already.
 		 */
+		ws76_pin(sched, 2);
 		fence = sched->ops->run_job(sched_job);
+		ws76_pin(sched, 1);
 		complete_all(&entity->entity_idle);
 		drm_sched_fence_scheduled(s_fence, fence);
 
