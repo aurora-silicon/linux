@@ -714,6 +714,7 @@
 		     <19 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
+	apple,sleep-at-prepare;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
@@ -724,6 +725,7 @@
 		     <45 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
+	apple,sleep-at-prepare;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
@@ -734,6 +736,7 @@
 		     <19 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
+	apple,sleep-at-prepare;
 	apple,reset-on-failed-probe;
 	apple,debug-lock-key = "417J";
 };
@@ -744,6 +747,7 @@
 		     <71 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
+	apple,sleep-at-prepare;
 	apple,reset-on-failed-probe;
 };
 
