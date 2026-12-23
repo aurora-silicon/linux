@@ -501,33 +501,74 @@ static void ane_cold_hung_gone_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_fw_sys_off(0x23ff));
 	KUNIT_EXPECT_FALSE(test, ane_fw_sys_off(0x10));
 
-	KUNIT_EXPECT_TRUE(test, ane_fw_hung_gone(&proven, &off));
+	KUNIT_EXPECT_TRUE(test, ane_fw_hung_gone(&proven, &off, &ane_cold_t8140));
 	/* No power-down of ours, so an OFF proves nothing about the hung firmware. */
 	p = proven;
 	p.down = false;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8140));
 	/* ANE_SYS never reported off (runtime DARTs held it, or no genpd notifier). */
 	p = proven;
 	p.sys_off = false;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8140));
 	/* Powered again, or a reference still held. */
 	p = proven;
 	p.held = true;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8140));
 	/* The ANE CPU power state targets or reads on. */
 	s = off;
 	s.cpu |= 0xf;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8140));
 	s = off;
 	s.cpu |= 0xf0;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8140));
 	/* A sub-block word left on, or BUSY latched as a stuck power-down leaves it. */
 	s = off;
 	s.subblock = 0x3ff;
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8140));
 	s = off;
 	s.subblock = 0x300 | BIT(11);
-	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s));
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8140));
+}
+
+/*
+ * The same on T8152, where ANE_SYS takes the CPU down: the power-down clears
+ * only the auto-enable bit of the CPU word and leaves its target set.
+ */
+static void ane_cold_hung_gone_with_sys_test(struct kunit *test)
+{
+	const struct ane_fw_hung_proof proven = { .down = true, .sys_off = true };
+	const struct ane_fw_cold_state off = {
+		.sys = 0x0f000300, .cpu = 0x0f00030f, .subblock = 0x300,
+	};
+	struct ane_fw_hung_proof p = proven;
+	struct ane_fw_cold_state s = off;
+
+	KUNIT_EXPECT_TRUE(test, ane_fw_hung_gone(&proven, &off, &ane_cold_t8152));
+	/* The same word where the driver itself turns the CPU off is not off. */
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &off, &ane_cold_t8140));
+	/* The target may read clear as well. */
+	s.cpu = 0x0f000300;
+	KUNIT_EXPECT_TRUE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8152));
+	/* The CPU still on, half on, or on again with ANE_SYS: no proof. */
+	s.cpu = 0x0f0000ff;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8152));
+	s.cpu = 0x0f00034f;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8152));
+	s.sys = 0x0f0000ff;
+	s.cpu = 0x0f0000ff;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8152));
+	/* The rest of the proof is as everywhere. */
+	s = off;
+	s.subblock = 0x3ff;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&proven, &s, &ane_cold_t8152));
+	p.sys_off = false;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8152));
+	p = proven;
+	p.down = false;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8152));
+	p = proven;
+	p.held = true;
+	KUNIT_EXPECT_FALSE(test, ane_fw_hung_gone(&p, &off, &ane_cold_t8152));
 }
 
 #define REC_S(x) ((u64)(x) * NSEC_PER_SEC)
@@ -713,6 +754,7 @@ static struct kunit_case ane_cold_cases[] = {
 	KUNIT_CASE(ane_cold_recover_storm_test),
 	KUNIT_CASE(ane_cold_recover_backoff_test),
 	KUNIT_CASE(ane_cold_hung_gone_test),
+	KUNIT_CASE(ane_cold_hung_gone_with_sys_test),
 	KUNIT_CASE(ane_cold_no_clpc_test),
 	KUNIT_CASE(ane_cold_restartable_test),
 	KUNIT_CASE(ane_cold_rvbar_test),

@@ -161,11 +161,19 @@ struct ane_fw_hung_proof {
  * when ANE_SYS really went off after our power-down and the ANE CPU and
  * sub-block power states read off now (@pmgr, read from PMGR, which is
  * readable in any power state). Anything less keeps the quarantine.
+ *
+ * Where the CPU has power together with ANE_SYS, our power-down leaves the
+ * CPU's target set: ANE_SYS takes it down. Only its actual state counts there.
  */
 static inline bool ane_fw_hung_gone(const struct ane_fw_hung_proof *p,
-				    const struct ane_fw_cold_state *pmgr)
+				    const struct ane_fw_cold_state *pmgr,
+				    const struct ane_fw_platform *soc)
 {
-	return p->down && p->sys_off && !p->held && ane_fw_cold_pmgr_valid(pmgr, true);
+	if (!p->down || !p->sys_off || p->held)
+		return false;
+	if (soc->cpu_with_sys)
+		return !(pmgr->cpu & 0xf0) && pmgr->subblock == 0x300;
+	return ane_fw_cold_pmgr_valid(pmgr, true);
 }
 
 /*
