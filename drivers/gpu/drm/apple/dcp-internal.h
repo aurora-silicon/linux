@@ -2489,6 +2489,8 @@ struct dcp_s2r_test_ops {
 struct dcp_swap_v27;
 void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
 			 bool carries, u32 sdr);
+ktime_t dcp_flip_latch_v27(struct apple_dcp *dcp, const struct dcp_flip_clock *swap,
+			   ktime_t presented);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
