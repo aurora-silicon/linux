@@ -2933,6 +2933,16 @@ pub(crate) const fn m5_status_cfg_target_offsets(j813_forms: bool) -> [usize; 3]
     }
 }
 
+/// Offset in SKSM Region C of the performance effort word the driver publishes.
+pub(crate) fn region_c_effort_offset(spec: &ChipSpec) -> usize {
+    if spec.is_m5_family() || spec.is_sksm_v26b123() { 0xe8 } else { 0xe4 }
+}
+
+/// Offset in Region C of the effort word the debugfs `power` file shows.
+pub(crate) fn debugfs_effort_offset(spec: &ChipSpec) -> usize {
+    region_c_effort_offset(spec)
+}
+
 /// Length of the non-zero prefix of a firmware buffer (trailing zero bytes omitted).
 pub(crate) fn debugfs_used_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)
@@ -3083,16 +3093,19 @@ impl kernel::debugfs::Writer for PowerDebugView {
         if !spec.is_m5_family() {
             return Ok(());
         }
-        if !g.policy_ptr.is_null() && g.policy_len >= 0x94 {
+        let effort_off = debugfs_effort_offset(spec);
+        if !g.policy_ptr.is_null() && g.policy_len >= effort_off + 4 {
             // SAFETY: `g` holds `inner` preventing detach while `policy_ptr` covers `policy_len`.
             let (budget_mw, effort) = unsafe {
                 if g.policy_cacheable {
-                    shim::flush_inval_range(g.policy_ptr.add(0x80), 64);
+                    // The budget (0x88) and the effort (0xe8) are in two cache lines.
+                    shim::flush_inval_range(g.policy_ptr.add(0x80), 128);
                 }
                 let budget_mw = u32::from_le(
                     g.policy_ptr.add(M5_REGION_C_POWER_BUDGET).cast::<u32>().read_volatile(),
                 );
-                let effort = u32::from_le(g.policy_ptr.add(0x90).cast::<u32>().read_volatile());
+                let effort =
+                    u32::from_le(g.policy_ptr.add(effort_off).cast::<u32>().read_volatile());
                 (budget_mw, effort)
             };
             writeln!(f, "region_c_budget_mw={} region_c_effort={:#x}", budget_mw, effort)?;
@@ -10596,12 +10609,8 @@ impl Firmware {
             if !self.spec.is_classic() {
                 let pol = load_ptr::<u8>(&self.sksm_policy_cpu);
                 if !pol.is_null() {
-                    let effort_off: usize =
-                        if self.spec.is_m5_family() || self.spec.is_sksm_v26b123() {
-                            0xe8
-                        } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
-                    let effort_ptr = unsafe { pol.add(effort_off) };
+                    let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
                     shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
