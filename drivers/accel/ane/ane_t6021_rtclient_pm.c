@@ -595,7 +595,7 @@ static int ane_rtclient_rs_boot(void *ctx)
 	ret = ane_t6021_fwload_reload(a);
 	if (ret)
 		return ret;
-	ret = ane_t6021_boot_start(a, 0, ane_t6021_fw_start_table_mode);
+	ret = ane_t6021_boot_start(a);
 	ane->held = a->cpu_started;
 	if (ret || !a->fw_alive || !a->booted)
 		return ret ?: -ETIMEDOUT;
@@ -654,8 +654,7 @@ static int ane_rtclient_rs_prepare(struct ane_rtclient_restart *rs)
 	/* Only the qualified, Linux-owned legacy boot profile can restart.
 	 * Borrowed firmware stays fenced.
 	 */
-	if (!a || !ane_t6021_scratch3_ack || !ane_t6021_legacy_query ||
-	    ane_t6021_fw_start_table_mode != 2 || !ane_t6021_fwload_recoverable(a))
+	if (!a || !ane_t6021_fwload_recoverable(a))
 		return -EOPNOTSUPP;
 	/* Keep failed-boot retention bounded and charged against existing caps. */
 	if (ane->retired_count >= 2 || ane_t6021_bo_epoch == U64_MAX)

@@ -251,9 +251,6 @@ static inline struct ane_t6021_drm *to_ane_t6021_drm(struct drm_device *drm)
 /* Shared synchronization and state (ane_t6021_rtclient_main.c) */
 extern struct mutex ane_t6021_fw_lock;
 extern atomic_t ane_t6021_quarantined;
-extern int ane_t6021_fw_start_table_mode;
-extern bool ane_t6021_scratch3_ack;
-extern bool ane_t6021_legacy_query;
 
 const struct ane_fw_platform *
 ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc);

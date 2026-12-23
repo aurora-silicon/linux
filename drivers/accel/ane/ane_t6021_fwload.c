@@ -2,7 +2,7 @@
 /*
  * T602x/T8112 ANE firmware loader.
  *
- * Implements, behind fw_load=1 (default on):
+ * Implements:
  *   1. request_firmware() of the SoC's pinned 13.5 image
  *      (ane_t602x_soc.fw: selene on T602x, bia on T8112)
  *   2. Validation via ane_fw_validate.h: sha256 pin, strict
@@ -83,11 +83,6 @@
 MODULE_FIRMWARE(ANE_FW_SELENE_NAME);
 MODULE_FIRMWARE(ANE_FW_BIA_NAME);
 
-static bool fw_load = true;
-module_param(fw_load, bool, 0444);
-MODULE_PARM_DESC(fw_load,
-		 "Validate + DART-map the 13.5 PRELOAD payload (default on).");
-
 static unsigned int fw_extra_ram = 0x200000;
 module_param(fw_extra_ram, uint, 0444);
 MODULE_PARM_DESC(fw_extra_ram,
@@ -154,13 +149,8 @@ bool ane_t6021_fwload_placement_ok(struct device *dev)
 	/* BINDING probe-top predicate, as ane_t6021_fwload_options_ok():
 	 * reserved mode never maps RAM the kernel may own.
 	 */
-	return !fw_load || !ane_t6021_fw_alias_is_reserved(dev) ||
+	return !ane_t6021_fw_alias_is_reserved(dev) ||
 	       ane_t6021_fw_preload_reserved();
-}
-
-bool ane_t6021_fwload_requested(void)
-{
-	return fw_load;
 }
 
 /* DART page size on t6021 (apple_dart probe line: "pagesize 4000");
@@ -631,8 +621,6 @@ int ane_t6021_fwload_check(struct device *dev)
 	const char *reason = NULL;
 	int ret;
 
-	if (!fw_load)
-		return 0;
 	/*
 	 * The image is installed on the machine itself from Apple's files, so
 	 * a missing file is the normal state of a system that has not fetched
@@ -676,8 +664,6 @@ int ane_t6021_fwload_probe(struct ane_t6021 *ane)
 	int ret;
 	bool reserved = ane_t6021_fw_alias_is_reserved(ane->dev);
 
-	if (!fw_load)
-		return 0;
 	if (fw_extra_ram > SZ_16M || !IS_ALIGNED(fw_extra_ram, ANE_T6021_FW_ALIAS_PAGE))
 		return -EINVAL;
 	/* The 64-bit coherent mask is set once in ane_t6021_probe,
@@ -741,7 +727,7 @@ int ane_t6021_fwload_probe(struct ane_t6021 *ane)
 
 bool ane_t6021_fwload_recoverable(struct ane_t6021 *ane)
 {
-	return fw_load && ane->fw_buf && ane->fw_image &&
+	return ane->fw_buf && ane->fw_image &&
 	       ane->fw_size >= ANE_FW_BUF_SIZE &&
 	       !ane_t6021_fw_alias_is_reserved(ane->dev);
 }

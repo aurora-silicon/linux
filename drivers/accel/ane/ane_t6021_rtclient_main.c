@@ -16,11 +16,6 @@
  *     firmware's finish event on the IO_T2H ring. EXEC also returns the
  *     fw's target-to-host slots (drained after every exchange).
  *
- * The compiled defaults are the configuration that boots the firmware:
- * a bare `insmod ane_t6021.ko` runs the whole sequence (fw_load=1
- * legacy_query=1 scratch3_ack=1 ...).
- * Remaining parameters are overridable from sysfs for bisection only.
- *
  * Division of labor:
  *  - CPU start: from kernel context — the m1n1 RTBuddy path stays
  *    dormant (no MGMT session comes up) and the 13.5 (22G74) selene
@@ -30,10 +25,9 @@
  *  - genpd/pmgr: Runtime PM + the DT power-domains binding owns the
  *    raise; probe verifies ACTUAL on ane_cpu (pmgr window) before
  *    the first engine read (G1 gate). The pre-CPU engine table block
- *    is NOT written by default (preboot_table_mode = 2 = SKIP: the
- *    block has wedged the machine). The macOS-form mpm_off step is
- *    skipped: the boot-raised ane_sys_mpm stays on; the boot writes do
- *    not depend on it.
+ *    is NOT written (it has wedged the machine). The macOS-form
+ *    mpm_off step is skipped: the boot-raised ane_sys_mpm stays on; the
+ *    boot writes do not depend on it.
  *  - mailbox: ane_rtclient_validate_chman sees the 'IPC ' surface the
  *    fw published during boot; the three load-time commands travel
  *    the IO ring (channel 1) over ane_rtclient_legacy_exchange. Each
@@ -74,28 +68,6 @@
 
 #include "ane_fw_cold.h"
 #include "ane_t6021_rtclient.h"
-
-/* Boot-time module parameters — defaults are the configuration that
- * boots the firmware, with fw_alias_reserved defaulting to own memory.
- * fw_load, fw_extra_ram and fw_alias_reserved live in
- * ane_t6021_fwload.c and boot_prevent_nap in ane_t6021_boot.c (single
- * registration each). Remaining knobs are overridable from sysfs for
- * bisection only.
- */
-int ane_t6021_fw_start_table_mode = 2;
-module_param_named(fw_start_table_mode, ane_t6021_fw_start_table_mode, int, 0444);
-MODULE_PARM_DESC(fw_start_table_mode,
-		 "Pre-CPU engine table block: 0 abort, 1 write, 2 skip (default).");
-
-bool ane_t6021_scratch3_ack = true;
-module_param_named(scratch3_ack, ane_t6021_scratch3_ack, bool, 0444);
-MODULE_PARM_DESC(scratch3_ack,
-		 "After DONE, write SCRATCH3 = 0x08042006 (host ack). Default on; 0 withholds.");
-
-bool ane_t6021_legacy_query = true;
-module_param_named(legacy_query, ane_t6021_legacy_query, bool, 0444);
-MODULE_PARM_DESC(legacy_query,
-		 "Service bounded startup allocations and CONFIG_GET; default on.");
 
 /*
  * Producer-side stats (ane_stats sysfs, ane_timeline debugfs), read
@@ -170,27 +142,25 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		return -ENODEV;
 	}
 
-	if (ane_t6021_fwload_requested()) {
-		ret = ane_t6021_fwload_check(dev);
-		/*
-		 * Missing firmware is normal before omarchy-ane-firmware-fetch
-		 * has run. ane_t6021_fwload_check() already logged an info
-		 * note and touched no hardware; bind quietly with NULL drvdata
-		 * so fw_devlink lets our PMGR power-domain suppliers reach
-		 * sync_state() instead of keeping boot-on domains pinned on.
-		 *
-		 * The DARTs' device links hold them active until this device
-		 * runtime suspends for the first time. It never will, so
-		 * release them here. Otherwise they, ane_sys and ane_cpu stay
-		 * powered although nothing uses the ANE.
-		 */
-		if (ret == -ENODEV) {
-			pm_runtime_set_suspended(dev);
-			return 0;
-		}
-		if (ret)
-			return dev_err_probe(dev, ret, "firmware preflight failed\n");
+	ret = ane_t6021_fwload_check(dev);
+	/*
+	 * Missing firmware is normal before omarchy-ane-firmware-fetch
+	 * has run. ane_t6021_fwload_check() already logged an info
+	 * note and touched no hardware; bind quietly with NULL drvdata
+	 * so fw_devlink lets our PMGR power-domain suppliers reach
+	 * sync_state() instead of keeping boot-on domains pinned on.
+	 *
+	 * The DARTs' device links hold them active until this device
+	 * runtime suspends for the first time. It never will, so
+	 * release them here. Otherwise they, ane_sys and ane_cpu stay
+	 * powered although nothing uses the ANE.
+	 */
+	if (ret == -ENODEV) {
+		pm_runtime_set_suspended(dev);
+		return 0;
 	}
+	if (ret)
+		return dev_err_probe(dev, ret, "firmware preflight failed\n");
 
 	ane = devm_kzalloc(dev, sizeof(*ane), GFP_KERNEL);
 	if (!ane)
@@ -295,16 +265,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		cpu_status, rvbar, (u32)(rvbar & 1));
 
 	if (!(cpu_status & ANE_ASC_CPU_STATUS_RUNNING)) {
-		/* Staging requires fw_load and an
-		 * IOMMU-mapped device BEFORE any allocation/staging.
+		/* Staging requires an IOMMU-mapped device BEFORE any
+		 * allocation/staging.
 		 */
-		if (!ane_t6021_fwload_requested()) {
-			dev_err(dev,
-				"fw_start: requires fw_load=1 (no staged firmware)\n");
-			pm_runtime_put_sync_suspend(dev);
-			pm_runtime_disable(dev);
-			return -EINVAL;
-		}
 		if (!device_iommu_mapped(dev)) {
 			dev_err(dev,
 				"fw_start: device not IOMMU-mapped — a staged DVA/entry alias would be untranslated; refusing\n");
@@ -345,11 +308,9 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 			return -EINVAL;
 		}
 
-		dev_dbg(dev, "BOOT-PHASE dispatch (table_mode=%d)\n",
-			ane_t6021_fw_start_table_mode);
-		ret = ane_t6021_boot_start(a, 0, ane_t6021_fw_start_table_mode);
-		if (ret == -ENODATA || ret == -EAGAIN ||
-		    ret == -EBUSY || ret == -ECANCELED) {
+		dev_dbg(dev, "BOOT-PHASE dispatch\n");
+		ret = ane_t6021_boot_start(a);
+		if (ret) {
 			ane_t6021_fwload_remove(a);
 			ane->fw = NULL;
 			pm_runtime_put_sync_suspend(dev);
@@ -371,8 +332,7 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	}
 
 	ane_rtclient_validate_chman(ane);
-	if (ane->fw && ane->fw->booted && ane_t6021_scratch3_ack &&
-	    ane->chman_ok &&
+	if (ane->fw && ane->fw->booted && ane->chman_ok &&
 	    ane_t6021_chman_host_init(ane->fw->boot_ipc,
 				      ane->fw->boot_ipc_size,
 				     ane->fw->boot_ipc_iova)) {
@@ -384,9 +344,8 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		       ane->engine + ANE_MBI_SCRATCH0 + 4 * 3);
 	} else {
 		dev_warn(dev,
-			 "LEGACY ack withheld (booted=%u scratch3_ack=%u chman_ok=%u)\n",
-			 ane->fw ? ane->fw->booted : 0,
-			 ane_t6021_scratch3_ack, ane->chman_ok);
+			 "LEGACY ack withheld (booted=%u chman_ok=%u)\n",
+			 ane->fw ? ane->fw->booted : 0, ane->chman_ok);
 	}
 	if (ane->chman_ok) {
 		/* One reusable command buffer for the transport
@@ -402,7 +361,7 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		else
 			cfg_err = -ENOMEM;
 	}
-	if (!cfg_err && ane_t6021_legacy_query && ane->chman_ok) {
+	if (!cfg_err && ane->chman_ok) {
 		/* CONFIG_GET (opcode 0x03) keeps the legacy ChMan
 		 * transport armed for the ioctls; the reply's
 		 * word +0x08 must be nonzero. The

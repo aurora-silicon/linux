@@ -422,7 +422,7 @@ struct ane_t6021 {
 
 	struct ane_t6021_ep ep[ANE_T6021_EP_COUNT];
 
-	/* fw surface (fw_load=1): coherent, DART-mapped via the
+	/* fw surface: coherent, DART-mapped via the
 	 * device's iommu group. NULL unless loaded.
 	 */
 	void *fw_buf;
@@ -454,8 +454,8 @@ struct ane_t6021 {
 	 */
 	struct reset_control *cpu_rst;
 
-	/* Boot allocations (gate-gated: never exist until the
-	 * preflight opens and the sequence passes poll A). Ownership per
+	/* Boot allocations (never exist until the sequence passes
+	 * poll A). Ownership per
 	 * the wedged-pin rule: held, never freed, while cpu_started.
 	 */
 	void *boot_pool;		/* 'DDM ' pool, 0x40000 (Params word0) */
@@ -528,16 +528,11 @@ static inline bool ane_t6021_fw_alias_iova_ok(const struct ane_t6021 *ane,
 				       ane->fw_size);
 }
 
-/* ane_t6021_boot.c — boot state resolution (fw_boot=1). An
- * explicit boot request fails the probe while the prerequisites in
- * ane_t6021_boot.c hold (-ENODATA); fw_boot=0 binds status-only.
- * ane_t6021_boot_start() is the sequence dispatcher proper (all gates
- * must already hold): it owns the wedged-pin module lifetime once the
- * CPU is released; stop_after = 0 full run, 1..4 = fw-start-debug
- * step bisect (stop after that step, -ECANCELED, clean unwind while
- * no CPU started).
+/* ane_t6021_boot.c. ane_t6021_boot_start() is the sequence dispatcher
+ * proper: it owns the wedged-pin module lifetime once the CPU is
+ * released. An error means that no CPU was started.
  */
-int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode);
+int ane_t6021_boot_start(struct ane_t6021 *ane);
 
 /* ---- CSNE_CMD wire structs (host->fw on the INIT channel) ----
  *
@@ -763,7 +758,7 @@ int ane_t6021_csne_submit(struct ane_t6021 *ane, const void *cmd, size_t size);
 void ane_t6021_csne_ping_attempt(struct ane_t6021 *ane);
 
 /* Firmware loader (ane_t6021_fwload.c): validate + stage +
- * dart-ane0-map the 13.5 PRELOAD payload behind fw_load=1. This is
+ * dart-ane0-map the 13.5 PRELOAD payload. This is
  * the staging half of the boot sequence: it provides the fw DVA that
  * the RVBAR fold uses; ane_t6021_boot.c consumes the staged surface.
  */
@@ -775,7 +770,6 @@ void ane_t6021_boot_release_pin(struct ane_t6021 *ane);
 void ane_t6021_fwload_remove(struct ane_t6021 *ane);
 bool ane_t6021_fwload_options_ok(void);
 bool ane_t6021_fwload_placement_ok(struct device *dev);
-bool ane_t6021_fwload_requested(void);
 
 struct ane_fw_platform;
 struct ane_fw_image;
