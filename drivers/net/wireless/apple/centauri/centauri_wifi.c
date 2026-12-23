@@ -69,25 +69,9 @@ static bool verify_pmk;
 module_param(verify_pmk, bool, 0400);
 MODULE_PARM_DESC(verify_pmk, "Compare firmware PMK with the requested key without exposing either");
 
-static bool eapol_after_assoc;
-module_param(eapol_after_assoc, bool, 0644);
-MODULE_PARM_DESC(eapol_after_assoc, "One EAPOL-Start probe at the next successful association event");
-
 static bool link_diagnostics;
 module_param(link_diagnostics, bool, 0644);
 MODULE_PARM_DESC(link_diagnostics, "Query non-secret firmware link status during association");
-
-static bool eapol_control_profile;
-module_param(eapol_control_profile, bool, 0644);
-MODULE_PARM_DESC(eapol_control_profile, "Use the measured control TX profile for the EAPOL-Start probe");
-
-static bool eapol_unicast;
-module_param(eapol_unicast, bool, 0644);
-MODULE_PARM_DESC(eapol_unicast, "Address the bounded EAPOL-Start probe to the associated AP");
-
-static bool eapol_relative_lifetime;
-module_param(eapol_relative_lifetime, bool, 0644);
-MODULE_PARM_DESC(eapol_relative_lifetime, "Use a measured two-second relative expiration for the probe");
 
 static bool data_tx_broadcast;
 module_param(data_tx_broadcast, bool, 0400);
@@ -216,7 +200,6 @@ struct centauri_wifi {
 	unsigned long cqm_rssi_next;
 	struct net_device_stats station_start;
 	struct dentry *station_stats_file;
-	struct dentry *eapol_start_file;
 	struct dentry *country_file;
 	struct dentry *link_status_file;
 	struct dentry *tx_config_file;
@@ -262,8 +245,6 @@ struct centauri_wifi {
 };
 
 /* These helpers require wifi->lock, including from the connect worker. */
-static int transmit_eapol_start(struct centauri_wifi *wifi);
-static int query_station_stats(struct centauri_wifi *wifi);
 static int query_link_status(struct centauri_wifi *wifi);
 static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason);
 static int fw_disconnect_locked(struct centauri_wifi *wifi,
@@ -1643,14 +1624,6 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 				if (command == 0x80000001) {
 					wifi->associated = status == 0;
 					dev_info(&wifi->control->pdev->dev, "Wi-Fi association event: status=%u\n", status);
-					if (eapol_after_assoc && wifi->associated && wifi->connecting &&
-					    !wifi->connect_event) {
-						int probe_ret = transmit_eapol_start(wifi);
-
-						eapol_after_assoc = false;
-						dev_info(&wifi->control->pdev->dev,
-							 "association-event EAPOL-Start: rc=%d\n", probe_ret);
-					}
 				}
 				/* ACI event 0x50 carries fixed, non-secret supplicant
 				 * diagnostics: result, phase and handshake timestamps.
@@ -3218,7 +3191,7 @@ static void connect_worker(struct work_struct *work)
 	struct centauri_wifi *wifi = container_of(work, struct centauri_wifi, connect_work);
 	unsigned long deadline;
 	u16 slot, status, command_status;
-	bool checked_pmk = false, probed_eapol = false, queried_link = false;
+	bool checked_pmk = false, queried_link = false;
 	int ret;
 
 	mutex_lock(&wifi->lock);
@@ -3274,25 +3247,6 @@ static void connect_worker(struct work_struct *work)
 					dev_info(&wifi->control->pdev->dev,
 						 "connection link %u: prime=%u channel=%u band=%u\n",
 						 i, wifi->link_prime[i], wifi->link_channel[i], wifi->link_band[i]);
-		}
-		if (eapol_after_assoc && wifi->associated && !probed_eapol) {
-			unsigned int i;
-			int probe_ret;
-
-			probed_eapol = true;
-			probe_ret = query_station_stats(wifi);
-			dev_info(&wifi->control->pdev->dev,
-				 "connection counters: complete=%d rc=%d valid=%d length=%u\n",
-				 wifi->connect_event, probe_ret, wifi->station_stats_valid,
-				 wifi->station_stats_len);
-			if (!probe_ret && wifi->station_stats_valid)
-				for (i = 0; i < wifi->station_stats_len; i += 4) {
-					u32 value = get_unaligned_le32(wifi->station_stats + i);
-
-					if (value)
-						dev_info(&wifi->control->pdev->dev,
-							 "station counter %03x=%u\n", i, value);
-				}
 		}
 		if (verify_pmk && wifi->associated && !checked_pmk) {
 			int key_ret = command(wifi, 0xf0025, wifi->bssid, ETH_ALEN);
@@ -5013,93 +4967,6 @@ static ssize_t data_probe_write(struct file *file, const char __user *input,
 	return ret ?: count;
 }
 
-static int transmit_eapol_start(struct centauri_wifi *wifi)
-{
-	u16 head = index_read(wifi, 3, 24);
-	u8 *descriptor = wifi->a.window + 0x500000 + head * 32;
-	u8 *packet = wifi->a.window + 0xf00000 + head * 64;
-	u64 metadata = 0;
-	unsigned int attempt;
-
-	if (READ_ONCE(wifi->transport_paused))
-		return -EBUSY;
-	if (readl(wifi->a.bar + 8) != 2 || !(wifi->data_probe_done & BIT(3)))
-		return -ENETDOWN;
-	/* Eight independent buffers bound the probe without ring reuse. */
-	if (head >= 8 || index_read(wifi, 1, 24) != head)
-		return -EBUSY;
-	if (eapol_unicast && (!wifi->associated || !is_valid_ether_addr(wifi->bssid)))
-		return -ENOTCONN;
-	/* A standards-defined EAPOL-Start, with no credential/key material.
-	 * Descriptor flags 3 mean a DMA buffer plus the 16-byte WLAN footer.
-	 * Interface zero and default TX policy have a zero footer.
-	 */
-	memset(packet, 0, 64);
-	if (eapol_unicast)
-		memcpy(packet, wifi->bssid, ETH_ALEN);
-	else
-		memcpy(packet, "\x01\x80\xc2\x00\x00\x03", ETH_ALEN);
-	memcpy(packet + ETH_ALEN, wifi->netdev->dev_addr, ETH_ALEN);
-	put_unaligned_be16(ETH_P_PAE, packet + 12);
-	packet[14] = 2;
-	packet[15] = 1;
-	memset(descriptor, 0, 32);
-	put_unaligned_le32(3 | (18 << 8), descriptor);
-	put_unaligned_le64(wifi->a.window_dma + 0xf00000 + head * 64, descriptor + 4);
-	put_unaligned_le16(head + 1, descriptor + 12);
-	if (eapol_control_profile)
-		metadata |= BIT_ULL(60) | BIT_ULL(48);
-	if (eapol_relative_lifetime) {
-		/* A relative expiration time is mode 6 in
-		 * bits 29:27 and microseconds in the second metadata word.
-		 */
-		metadata |= 6ULL << 27;
-		put_unaligned_le64(2000000, descriptor + 24);
-	}
-	put_unaligned_le64(metadata, descriptor + 16);
-	dma_wmb();
-	index_write(wifi, 3, 24, head + 1);
-	dma_wmb();
-	writel(1, wifi->a.bar + 0x1030);
-	for (attempt = 0; attempt < 20; attempt++) {
-		if (index_read(wifi, 1, 24) == head + 1 || readl(wifi->a.bar + 8) != 2)
-			break;
-		usleep_range(5000, 6000);
-	}
-	dev_info(&wifi->control->pdev->dev,
-		 "EAPOL-Start DMA probe: slot=%u associated=%d unicast=%d relative_expiry=%d stage=%u tr_tail=%u cr_head=%u\n",
-		 head, wifi->associated, eapol_unicast, eapol_relative_lifetime, readl(wifi->a.bar + 8),
-		 index_read(wifi, 1, 24), index_read(wifi, 0, 192));
-	return readl(wifi->a.bar + 8) == 2 ? 0 : -EIO;
-}
-
-static ssize_t eapol_start_write(struct file *file, const char __user *input,
-				size_t count, loff_t *position)
-{
-	struct centauri_wifi *wifi = file->private_data;
-	bool enabled;
-	int ret;
-
-	ret = kstrtobool_from_user(input, count, &enabled);
-	if (ret || !enabled)
-		return ret ?: -EINVAL;
-	mutex_lock(&wifi->lock);
-	if (wifi->connecting || wifi->scan_request) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = transmit_eapol_start(wifi);
-out:
-	mutex_unlock(&wifi->lock);
-	return ret ?: count;
-}
-
-static const struct file_operations eapol_start_ops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = eapol_start_write,
-};
-
 static const struct file_operations data_probe_ops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
@@ -5747,7 +5614,6 @@ int centauri_wifi_register(struct centauri *c)
 		c->debug, wifi, &dot11_mib_stats_ops);
 	wifi->tx_power_report_file = debugfs_create_file("tx_power_report", 0400,
 		c->debug, wifi, &tx_power_report_ops);
-	wifi->eapol_start_file = debugfs_create_file("eapol_start", 0200, c->debug, wifi, &eapol_start_ops);
 	wifi->country_file = debugfs_create_file("country", 0400, c->debug, wifi, &country_ops);
 	wifi->link_status_file = debugfs_create_file("link_status", 0400, c->debug, wifi, &link_status_ops);
 	wifi->tx_config_file = debugfs_create_file("tx_config", 0600, c->debug, wifi, &tx_config_ops);
@@ -6401,7 +6267,6 @@ void centauri_wifi_unregister(struct centauri *c)
 	debugfs_remove(wifi->rx_crypto_stats_file);
 	debugfs_remove(wifi->dot11_mib_stats_file);
 	debugfs_remove(wifi->tx_power_report_file);
-	debugfs_remove(wifi->eapol_start_file);
 	debugfs_remove(wifi->country_file);
 	debugfs_remove(wifi->link_status_file);
 	debugfs_remove(wifi->tx_config_file);
