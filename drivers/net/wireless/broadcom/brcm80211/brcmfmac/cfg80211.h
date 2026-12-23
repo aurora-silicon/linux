@@ -173,6 +173,8 @@ enum brcmf_mgmt_tx_status {
  */
 struct brcmf_cfg80211_profile {
 	u8 bssid[ETH_ALEN];
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	u32 ssid_len;
 	struct brcmf_cfg80211_security sec;
 	struct brcmf_wsec_key key[BRCMF_MAX_DEFAULT_KEYS];
 	enum brcmf_profile_fwsup use_fwsup;
