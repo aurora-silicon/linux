@@ -1617,9 +1617,6 @@
 
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &mtp {
@@ -2328,6 +2325,7 @@
 };
 
 #include "t604x-extdisp.dtsi"
+#include "t604x-atc3-dp.dtsi"
 
 #include "t6041-j616c-hdmi.dtsi"
 #include "t6041-j616c-usbc.dtsi"
@@ -2348,6 +2346,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 35 % duty */
+			max-duty-cycle-bp = <3500>;
 			default-state = "keep";
 		};
 	};

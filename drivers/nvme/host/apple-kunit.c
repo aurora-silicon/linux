@@ -4,6 +4,7 @@
  */
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/ioremap.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
 
@@ -1207,6 +1208,233 @@ static void apple_nvme_test_shn_poll(struct kunit *test)
 	}
 }
 
+/* A crash ends the wait for the controller to stop, but doesn't count as a stop. */
+static void apple_nvme_test_stop_crashed(struct kunit *test)
+{
+	struct apple_nvme_test_shn shn = { .crash_at = 1 };
+	struct apple_nvme *anv = apple_nvme_test_shn_init(test, &shn);
+	ktime_t start;
+	s64 ms;
+
+	anv->dev = kunit_device_register(test, "nvme-apple-stop");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	anv->ctrl.device = anv->dev;
+	anv->ctrl.cap = 12ULL << 24;	/* 6 s */
+
+	/* Crashed before the stop, and during it. */
+	for (; shn.crash_at <= 21; shn.crash_at += 20) {
+		shn.checks = 0;
+		anv->ctrl.ctrl_config = NVME_CC_ENABLE | NVME_CC_IOSQES;
+		start = ktime_get();
+		KUNIT_EXPECT_NE(test, apple_nvme_stop_ctrl(anv), 0);
+		ms = ktime_ms_delta(ktime_get(), start);
+		KUNIT_EXPECT_LT(test, ms, 4000);
+		KUNIT_EXPECT_EQ(test, apple_nvme_test_reg(anv, NVME_REG_CC), NVME_CC_IOSQES);
+	}
+
+	/* Without a crash, the controller gets all of its time. */
+	anv->ctrl.cap = 4ULL << 24;	/* 2 s */
+	shn.checks = 0;
+	shn.crash_at = 0;
+	start = ktime_get();
+	KUNIT_EXPECT_EQ(test, apple_nvme_stop_ctrl(anv), -ENODEV);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), start), 1900);
+
+	/* Stopped is stopped, crashed or not. */
+	shn.checks = 0;
+	shn.crash_at = 1;
+	apple_nvme_test_set_reg(anv, NVME_REG_CSTS, 0);
+	KUNIT_EXPECT_EQ(test, apple_nvme_stop_ctrl(anv), 0);
+}
+
+struct apple_nvme_test_range {
+	phys_addr_t sart_base;
+	size_t sart_size;
+	/* The SART allows everything, to test the checks behind it. */
+	bool sart_any;
+	/* Pages that count as nomap. */
+	unsigned long nomap_pfn;
+	unsigned long nomap_pages;
+};
+
+static bool apple_nvme_test_sart_inherited(struct apple_nvme *anv, phys_addr_t paddr,
+					   size_t size)
+{
+	struct apple_nvme_test_range *r = kunit_get_current_test()->priv;
+
+	return r->sart_any ||
+	       (paddr >= r->sart_base && size <= r->sart_size &&
+		paddr - r->sart_base <= r->sart_size - size);
+}
+
+static bool apple_nvme_test_pfn_is_nomap(unsigned long pfn)
+{
+	struct apple_nvme_test_range *r = kunit_get_current_test()->priv;
+
+	return pfn >= r->nomap_pfn && pfn - r->nomap_pfn < r->nomap_pages;
+}
+
+static struct apple_nvme *apple_nvme_test_range_anv(struct kunit *test,
+						    struct apple_nvme_test_range *r)
+{
+	struct apple_nvme *anv = apple_nvme_test_anv(test, &apple_nvme_t8140_hw);
+
+	anv->dev = kunit_device_register(test, "nvme-apple-crashlog");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, anv->dev);
+	anv->inherited_rtkit = true;
+	test->priv = r;
+	kunit_activate_static_stub(test, apple_nvme_sart_inherited,
+				   apple_nvme_test_sart_inherited);
+	return anv;
+}
+
+static int apple_nvme_test_range_setup(struct apple_nvme *anv,
+				       struct apple_rtkit_shmem *bfr,
+				       dma_addr_t iova, size_t size)
+{
+	*bfr = (struct apple_rtkit_shmem){ .iova = iova, .size = size };
+	return apple_nvme_sart_dma_setup(anv, bfr);
+}
+
+/* A physical range without memory or devices: it can be mapped, but never read. */
+static phys_addr_t apple_nvme_test_free_range(struct kunit *test, size_t size)
+{
+	phys_addr_t base;
+
+	for (base = BIT_ULL(38); base < BIT_ULL(40); base += SZ_1G) {
+		if (region_intersects(base, size, IORESOURCE_MEM, IORES_DESC_NONE) ==
+		    REGION_DISJOINT && !pfn_valid(PHYS_PFN(base)))
+			return base;
+	}
+	kunit_skip(test, "no free physical range");
+}
+
+/* A nomap crashlog buffer is mapped, without the DMA API, and unmapped again. */
+static void apple_nvme_test_crashlog_nomap(struct kunit *test)
+{
+	phys_addr_t base = apple_nvme_test_free_range(test, 4 * PAGE_SIZE);
+	struct apple_nvme_test_range r = {
+		.sart_base = base,
+		.sart_size = 4 * PAGE_SIZE,
+		.nomap_pfn = PHYS_PFN(base),
+		.nomap_pages = 2,
+	};
+	struct apple_nvme *anv = apple_nvme_test_range_anv(test, &r);
+	struct apple_rtkit_shmem bfr;
+
+	kunit_activate_static_stub(test, apple_nvme_pfn_is_nomap,
+				   apple_nvme_test_pfn_is_nomap);
+
+	/* Need not end on a page boundary. */
+	KUNIT_ASSERT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, PAGE_SIZE + SZ_1K), 0);
+	KUNIT_EXPECT_TRUE(test, is_ioremap_addr(bfr.buffer));
+	KUNIT_EXPECT_TRUE(test, bfr.is_mapped);
+	KUNIT_EXPECT_FALSE(test, bfr.needs_dma_sync);
+	KUNIT_EXPECT_EQ(test, bfr.iova, (dma_addr_t)base);
+	apple_nvme_sart_dma_destroy(anv, &bfr);
+
+	/* Only partly nomap, at either end, down to the page a last byte is in. */
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, 3 * PAGE_SIZE), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, 2 * PAGE_SIZE + SZ_1K),
+			-EINVAL);
+	r.nomap_pfn++;
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, 2 * PAGE_SIZE), -EINVAL);
+	r.nomap_pfn--;
+
+	/* Outside the inherited SART entry, or partly so. */
+	r.sart_size = PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, 2 * PAGE_SIZE), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base + PAGE_SIZE, PAGE_SIZE),
+			-EINVAL);
+
+	/* A session this kernel started has no inherited buffers. */
+	anv->inherited_rtkit = false;
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, base, PAGE_SIZE), -EINVAL);
+}
+
+/* Whatever the SART allows, these are never mapped. */
+static void apple_nvme_test_crashlog_refused(struct kunit *test)
+{
+	struct apple_nvme_test_range r = { .sart_any = true };
+	struct apple_nvme *anv = apple_nvme_test_range_anv(test, &r);
+	void *ram = kunit_kzalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
+	struct apple_rtkit_shmem bfr;
+
+	KUNIT_ASSERT_NOT_NULL(test, ram);
+	/* Memory the kernel allocated. */
+	KUNIT_EXPECT_FALSE(test, apple_nvme_pfn_is_nomap(PHYS_PFN(virt_to_phys(ram))));
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, virt_to_phys(ram), PAGE_SIZE),
+			-EINVAL);
+	/* No memory at all. */
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr,
+						    apple_nvme_test_free_range(test, PAGE_SIZE),
+						    PAGE_SIZE),
+			-EINVAL);
+
+	/* Even if every page passed as nomap: wrapping and empty ranges. */
+	r.nomap_pages = ULONG_MAX;
+	kunit_activate_static_stub(test, apple_nvme_pfn_is_nomap,
+				   apple_nvme_test_pfn_is_nomap);
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, -(dma_addr_t)PAGE_SIZE,
+						    2 * PAGE_SIZE),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, SZ_1G, -(size_t)SZ_4K), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_nvme_test_range_setup(anv, &bfr, SZ_1G, 0), -EINVAL);
+}
+
+static int apple_nvme_test_find_nomap(struct resource *res, void *data)
+{
+	struct resource *found = data;
+
+	if (resource_size(res) < 2 * PAGE_SIZE || !pfn_valid(PHYS_PFN(res->start)) ||
+	    !apple_nvme_pfn_is_nomap(PHYS_PFN(res->start)))
+		return 0;
+	*found = *res;
+	return 1;
+}
+
+/* The same with real nomap memory, where the machine has some. */
+static void apple_nvme_test_crashlog_nomap_memory(struct kunit *test)
+{
+	struct apple_nvme_test_range r = { .sart_any = true };
+	struct apple_nvme *anv = apple_nvme_test_range_anv(test, &r);
+	struct resource res = {};
+	struct apple_rtkit_shmem bfr;
+	u8 *copy = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	if (walk_iomem_res_desc(IORES_DESC_NONE, IORESOURCE_MEM, 0, -1, &res,
+				apple_nvme_test_find_nomap) != 1)
+		kunit_skip(test, "no nomap memory");
+
+	KUNIT_ASSERT_EQ(test,
+			apple_nvme_test_range_setup(anv, &bfr, res.start, PAGE_SIZE + SZ_1K), 0);
+	KUNIT_EXPECT_TRUE(test, is_ioremap_addr(bfr.buffer));
+	KUNIT_EXPECT_FALSE(test, bfr.needs_dma_sync);
+	memcpy(copy, bfr.buffer, PAGE_SIZE);
+	apple_nvme_sart_dma_destroy(anv, &bfr);
+
+	/* It ends where the kernel's own memory begins. */
+	if (region_intersects(res.end + 1, PAGE_SIZE, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) == REGION_INTERSECTS)
+		KUNIT_EXPECT_EQ(test,
+				apple_nvme_test_range_setup(anv, &bfr,
+							    res.end + 1 - PAGE_SIZE,
+							    2 * PAGE_SIZE),
+				-EINVAL);
+}
+
 struct apple_nvme_test_pd {
 	struct dev_pm_domain domain;
 	unsigned int detach_calls;
@@ -1625,6 +1853,10 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
 	KUNIT_CASE(apple_nvme_test_shn_poll),
+	KUNIT_CASE_SLOW(apple_nvme_test_stop_crashed),
+	KUNIT_CASE(apple_nvme_test_crashlog_nomap),
+	KUNIT_CASE(apple_nvme_test_crashlog_refused),
+	KUNIT_CASE(apple_nvme_test_crashlog_nomap_memory),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_key_size),
 	KUNIT_CASE(apple_nvme_test_inline_crypto_tcb),
 	KUNIT_CASE(apple_nvme_test_inval_status),

@@ -394,7 +394,7 @@ struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; e
  void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
- struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
+ struct typec_mux_state state; bool state_valid, safe_due, display_route_active, cur_partner_is_pd;
  /* A wake's first port state, applied without the debounce until a retry clears it */
  bool sleep_plug, wake_apply;
  bool dp_irq_hpd, dp_sink_reported,dp_sid_valid;
@@ -795,7 +795,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272, dptx_tunnel;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -832,6 +832,11 @@ typedef uint8_t u8;
 #define DCP_FIRMWARE_V_13_5 2
 #define DPTX_CONNECT_TIMEOUT 2000
 #define DPTX_TUNNEL_CONNECT_TIMEOUT 8000
+#define DPTX_ALTMODE_CONNECT_TIMEOUT 8000
+/* These connects run outside the reconnect work. */
+static void *current_work(void) { return NULL; }
+/* An H17P link has no session. */
+static bool dcp_typec_sessionless(struct apple_dcp *d) { (void)d; return true; }
 static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { (void)d; return false; }

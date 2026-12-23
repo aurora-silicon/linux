@@ -866,6 +866,8 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	bool saw_sep = false, saw_aop = false;
 	unsigned int i;
 
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(soc, true));
 	KUNIT_EXPECT_TRUE(test, soc->strict_gate_inventory);
 	KUNIT_ASSERT_EQ(test, soc->ngate_coprocs, 2u);
 	for (i = 0; i < soc->ngate_coprocs; i++) {
@@ -2822,6 +2824,26 @@ static void apple_sleep_test_t6031_ane(struct kunit *test)
 	unlock_system_sleep(flags);
 }
 
+static void apple_sleep_test_t8103_pmp_stopped(struct kunit *test)
+{
+	struct apple_sleep_coproc pmp = { .stopped = true };
+	u32 *asc;
+
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc = kunit_kzalloc(test, T8103_ASC_CPU_CONTROL + sizeof(*asc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	pmp.asc = (void __iomem __force *)asc;
+	KUNIT_EXPECT_TRUE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = T8103_ASC_CPU_RUN;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	asc[T8103_ASC_CPU_CONTROL / sizeof(*asc)] = 0;
+	pmp.stop_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+	pmp.stop_ret = 0;
+	pmp.stopped = false;
+	KUNIT_EXPECT_FALSE(test, t8103_pmp_stopped(&pmp));
+}
+
 static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 {
 	/* Boards without a bound AOP (e.g. J274 Mac mini) keep DRAM powered. */
@@ -3696,6 +3718,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t8103_pmp_stopped),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_t6050_cluster_eligibility),

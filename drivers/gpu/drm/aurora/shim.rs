@@ -201,10 +201,6 @@ extern "C" {
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
     fn aurora_shim_timeline_node_alloc() -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
-    #[cfg(CONFIG_KUNIT)]
-    fn aurora_shim_timeline_arm(
-        timeline: *mut c_void, node: *mut c_void, fence: *mut bindings::dma_fence, point: u64,
-    );
     fn aurora_shim_timeline_arm_syncobj(
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
         chain_fence: *mut bindings::dma_fence, cb_fence: *mut bindings::dma_fence, point: u64,
@@ -836,12 +832,12 @@ pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
     opts: MemOpts,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
-    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    let mut pages = KVVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
     for _ in 0..nr_pages {
         pages.push(0, GFP_KERNEL).ok()?;
     }
@@ -874,7 +870,7 @@ pub(crate) fn mem_alloc(
 pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteBack,
         max_order: 0,
@@ -886,7 +882,7 @@ pub(crate) fn fw_alloc(
 pub(crate) fn fw_alloc_wc(
     dev: *mut bindings::device,
     size: usize,
-) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+) -> Option<(*mut u8, KVVec<u64>, *mut FwMemHandle)> {
     let opts = MemOpts {
         map: MemMap::WriteCombined,
         max_order: 0,
@@ -899,7 +895,7 @@ pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
 
 pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
-    pages: KVec<u64>,
+    pages: KVVec<u64>,
     cpu: *mut u8,
 }
 
@@ -1221,25 +1217,6 @@ impl ProgressTimeline {
         // SAFETY: caller guarantees `completed_ptr` stays valid until `detach()`.
         let p = unsafe { aurora_shim_timeline_alloc(completed_ptr) };
         (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
-    }
-
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
-        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
-        if tl.is_null() {
-            return;
-        }
-        let raw_node = node.0.as_ptr();
-        core::mem::forget(node);
-        // SAFETY: `tl` is live until `detach()`; `raw_node` moves ownership; `fence` is live.
-        unsafe {
-            aurora_shim_timeline_arm(
-                tl,
-                raw_node,
-                kernel::dma_fence::RawDmaFence::raw(fence),
-                point,
-            )
-        };
     }
 
     pub(crate) fn arm_syncobj(
