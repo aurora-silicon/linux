@@ -6704,6 +6704,7 @@ static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
 	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
@@ -7129,6 +7130,7 @@ int dcp_start(struct platform_device *pdev)
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
 	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -7179,6 +7181,8 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
+			/* Before the HDCP endpoints start, which announce its services. */
+			WRITE_ONCE(dcp->adopted_dptx_up, true);
 			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
@@ -7486,6 +7490,8 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
 	    dptx_service_available(&dcp->dptxport[0]))
 		dcp_release_adopted_dptx(dcp);
+	/* What the firmware announces from here on is of a display connected here. */
+	WRITE_ONCE(dcp->adopted_dptx_up, false);
 
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))

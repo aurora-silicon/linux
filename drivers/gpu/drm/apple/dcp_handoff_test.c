@@ -6,6 +6,7 @@
  * applies to /chosen, on nodes of the test's own. Nothing here reads or
  * writes the device tree, so the suite is safe next to a probing display.
  */
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/of.h>
 
@@ -200,12 +201,57 @@ static void dcp_handoff_adopted_release_order(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
 }
 
+static bool dcp_handoff_up_in_release;
+static unsigned int dcp_handoff_releases;
+
+static void dcp_handoff_release_stub(struct apple_dcp *dcp)
+{
+	dcp_handoff_up_in_release = READ_ONCE(dcp->adopted_dptx_up);
+	dcp_handoff_releases++;
+}
+
+/*
+ * The loader's display counts as up through its whole release, so that nothing
+ * is sent to its services meanwhile, and no longer once a display is connected.
+ */
+static void dcp_handoff_adopted_up_until_released(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_epic_service *svc = kunit_kzalloc(test, sizeof(*svc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, svc);
+	svc->enabled = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].service = svc;
+	dcp->adopted_dptx_up = true;
+	dcp->adopted_dptx_release_pending = true;
+	dcp_handoff_up_in_release = false;
+	dcp_handoff_releases = 0;
+	kunit_activate_static_stub(test, dcp_release_adopted_dptx, dcp_handoff_release_stub);
+
+	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_handoff_releases, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp_handoff_up_in_release);
+	KUNIT_EXPECT_FALSE(test, dcp->adopted_dptx_up);
+
+	/* A port whose service is gone is not released, and holds nothing back. */
+	dcp->adopted_dptx_up = true;
+	dcp->adopted_dptx_release_pending = true;
+	dcp->dptxport[0].enabled = false;
+	KUNIT_EXPECT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_handoff_releases, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->adopted_dptx_up);
+}
+
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
 	KUNIT_CASE(dcp_handoff_boot_notch_names),
 	KUNIT_CASE(dcp_handoff_live_rtkit_buf_valid),
 	KUNIT_CASE(dcp_handoff_adopted_release_order),
+	KUNIT_CASE(dcp_handoff_adopted_up_until_released),
 	{}
 };
 
