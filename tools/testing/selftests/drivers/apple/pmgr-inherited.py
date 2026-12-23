@@ -104,6 +104,7 @@ struct regmap { u32 value; int error; unsigned reads, writes; };
 static struct regmap map;
 static unsigned init_count, provider_count, reset_count;
 static bool initialized_off;
+static bool apple_pmgr_sep_handoff_domain(struct device_node *n) { (void)n; return false; }
 static int apple_pmgr_reset_ops;
 static int (*apple_pmgr_genpd_runtime_suspend)(struct device *dev);
 static unsigned parent_attach_count;

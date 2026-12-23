@@ -45,6 +45,7 @@ struct of_phandle_iterator { struct device_node *node; };
     for ((np) = !strcmp(phy.compatible, compat) ? &phy : NULL; (np); (np) = NULL)
 #define of_for_each_phandle(it, err, np, prop, cells, count) \
     for ((err) = 0; (err) < 2 && ((it)->node = (err) ? &common : &aon); (err)++)
+static bool apple_pmgr_sep_handoff_domain(struct device_node *n) { (void)n; return false; }
 static bool of_device_is_available(struct device_node *n)
 { assert(n == &phy); return phy_enabled; }
 static struct device_node *of_parse_phandle(struct device_node *n, const char *p, int i)
