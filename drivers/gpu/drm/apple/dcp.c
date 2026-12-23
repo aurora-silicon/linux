@@ -9549,6 +9549,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
+	disable_delayed_work_sync(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
@@ -9569,6 +9570,8 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_work(&dcp->t8132_port_work);
 	enable_delayed_work(&dcp->hotplug_retrain_retry_wq);
 	enable_delayed_work(&dcp->hybrid_wq);
+	enable_delayed_work(&dcp->peer_recall_wq);
+	dcp_peer_recall_resume(dcp);
 	enable_delayed_work(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_start(dcp);
 	dcp_hdmi_enable(dcp);
@@ -10714,6 +10717,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
@@ -18449,6 +18453,7 @@ static void dcp_hib_peer_reset(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	peer = dcp->peer_reserved;
 	owner = dcp->peer_owner;
+	dcp_peer_recall_forget_locked(dcp);
 	if (peer || owner)
 		dev_dbg(dcp->dev, "hibernation restore: dual-pipe pairing with %s dropped\n",
 			dev_name((peer ?: owner)->dev));
