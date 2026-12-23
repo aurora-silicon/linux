@@ -7603,6 +7603,8 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	dev->hw_features = NETIF_F_IP_CSUM | NETIF_F_RXCSUM |
 			   NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_RX;
 	dev->vlan_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_TSO;
+	if (tp->mac_version == RTL_GIGA_MAC_VER_80)
+		dev->vlan_features |= NETIF_F_IPV6_CSUM | NETIF_F_TSO6;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 
 	if (rtl_hw_support_rss(tp) && tp->irq_nvecs > 1) {
