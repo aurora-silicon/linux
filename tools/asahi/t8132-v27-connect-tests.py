@@ -467,7 +467,7 @@ struct apple_dcp {
 	struct { bool stopped; } announce;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq,
-			    hdmi_converter_off_wq;
+			    hdmi_converter_off_wq, peer_recall_wq;
 	struct work_struct external_stop_work, tb_event_work;
 	struct mutex tb_event_lock;
 	unsigned int tb_events;
@@ -499,6 +499,7 @@ static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
 static inline void dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }
+static void dcp_peer_recall_resume(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];
