@@ -139,8 +139,9 @@ int t8152_aux_init(struct t8152_display *disp, struct t8152_aux *aux);
 int t8152_aux_read_edid(struct t8152_display *disp, struct t8152_aux *aux,
 			u8 *buf, size_t size);
 
-/* t8152_typec.c, see also iomfb_iboot.h */
-int t8152_typec_init(struct t8152_display *disp);
+/* t8152_typec.c, a module of its own */
+int t8152_typec_init(struct t8152_display *disp,
+		     void (*changed)(struct t8152_display *disp));
 int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 		     u32 *lanes);
 u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index);
