@@ -2077,6 +2077,25 @@ static const u8 t6050_disp_nchildren[5] = { 16, 7, 7, 7, 7 };
 
 static int t6050_sleep_entry_lower(struct apple_sleep *s);
 
+/* The ADT's device-check-ps-b4-sleep children of a display set: any that reads on goes down. */
+static void t6050_sleep_display_children_off(struct apple_sleep *s, unsigned int d)
+{
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int j;
+
+	for (j = 0; j < t6050_disp_nchildren[d]; j++) {
+		u32 child = t6050_no_ps[t6050_disp_children[d][j]].word;
+		u32 cv = readl(sleep_region_reg(s, child));
+
+		if (!FIELD_GET(PS_TARGET, cv) && !FIELD_GET(PS_ACTUAL, cv))
+			continue;
+		r->disp_child_saved[d][j] = cv;
+		sleep_ps_lower(s, child);
+		r->disp_children_lowered[d] |= BIT(j);
+		r->late_timeouts += !!sleep_ps_wait_off(s, child);
+	}
+}
+
 /*
  * Driver-provided readiness is required; never clear a running DCP's RUN bit. One set's words,
  * right after its own firmware stop, as macOS lowers each set's after its idle.
@@ -2089,27 +2108,21 @@ static int t6050_sleep_display_off_one(struct apple_sleep *s, unsigned int d)
 	unsigned int j;
 	int ret;
 
-	if (!FIELD_GET(PS_TARGET, val) && !FIELD_GET(PS_ACTUAL, val))
+	if (!FIELD_GET(PS_TARGET, val) && !FIELD_GET(PS_ACTUAL, val)) {
+		/*
+		 * apple_sleep_m5_dispext_power() turns an idle external set off, but only its own
+		 * three words: its children can still be on.
+		 */
+		if (d && s->entry_committed)
+			t6050_sleep_display_children_off(s, d);
 		return 0;
+	}
 	if (!s->display[d].bound || !READ_ONCE(s->display[d].quiesced) || !s->display[d].asc ||
 	    (readl(s->display[d].asc + ASC_CPU_CONTROL) & ASC_CPU_CONTROL_RUN))
 		return -EBUSY;
 	if (!s->entry_committed)
 		return -EPERM;
-	/*
-	 * The ADT's device-check-ps-b4-sleep children of this set: any that reads on goes down first.
-	 */
-	for (j = 0; j < t6050_disp_nchildren[d]; j++) {
-		u32 child = t6050_no_ps[t6050_disp_children[d][j]].word;
-		u32 cv = readl(sleep_region_reg(s, child));
-
-		if (!FIELD_GET(PS_TARGET, cv) && !FIELD_GET(PS_ACTUAL, cv))
-			continue;
-		r->disp_child_saved[d][j] = cv;
-		sleep_ps_lower(s, child);
-		r->disp_children_lowered[d] |= BIT(j);
-		r->late_timeouts += !!sleep_ps_wait_off(s, child);
-	}
+	t6050_sleep_display_children_off(s, d);
 	/* Snapshot belongs to the returning pre-SEP phase. */
 	r->display_lowered |= BIT(d);
 	for (j = 0; j < 3; j++) {
@@ -3674,6 +3687,20 @@ static void t6050_sleep_pre_commit(struct apple_sleep *s)
 	t6050_sleep_schedule(s);
 }
 
+static void t6050_sleep_display_children_restore(struct apple_sleep *s, unsigned int d)
+{
+	struct apple_sleep_region_state *r = s->region;
+	unsigned int j;
+
+	for (j = 0; j < t6050_disp_nchildren[d]; j++) {
+		if (!(r->disp_children_lowered[d] & BIT(j)))
+			continue;
+		r->late_errors += !!sleep_ps_restore(sleep_region_reg(s,
+			t6050_no_ps[t6050_disp_children[d][j]].word), r->disp_child_saved[d][j]);
+	}
+	r->disp_children_lowered[d] = 0;
+}
+
 static void t6050_sleep_restore_display(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
@@ -3682,8 +3709,13 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 	void __iomem *cpu;
 
 	for (d = s->soc->ndisp - 1; d >= 0; d--) {
-		if (!(r->display_lowered & BIT(d)))
+		if (!(r->display_lowered & BIT(d))) {
+			if (r->disp_children_lowered[d])
+				dev_info(s->dev, "display %d was off, its sub-blocks %#x were still on\n",
+					 d, r->disp_children_lowered[d]);
+			t6050_sleep_display_children_restore(s, d);
 			continue;
+		}
 		for (j = 2; j >= 1; j--)
 			r->late_errors += !!sleep_ps_restore(sleep_region_reg(s,
 				s->soc->ps.disp[d][j]), r->display_saved[d][j]);
@@ -3710,13 +3742,7 @@ static void t6050_sleep_restore_display(struct apple_sleep *s)
 		 * go back to what they read before: nothing else raises them, and the display firmware
 		 * stalls at its first link access without them.
 		 */
-		for (j = 0; j < t6050_disp_nchildren[d]; j++) {
-			if (!(r->disp_children_lowered[d] & BIT(j)))
-				continue;
-			r->late_errors += !!sleep_ps_restore(sleep_region_reg(s,
-				t6050_no_ps[t6050_disp_children[d][j]].word), r->disp_child_saved[d][j]);
-		}
-		r->disp_children_lowered[d] = 0;
+		t6050_sleep_display_children_restore(s, d);
 	}
 	r->display_lowered = 0;
 	bitmap_zero(r->manager_down, s->soc->regions->power.count);

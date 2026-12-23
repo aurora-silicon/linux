@@ -2866,6 +2866,64 @@ static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
 }
 
+/*
+ * An external display set that is off, as an idle engine leaves it, with sub-blocks still on:
+ * the sleep lowers those, and the wake puts them back as they were.
+ */
+static void apple_sleep_test_t6050_idle_display_children(struct kunit *test)
+{
+	/* DISPEXT0's DBE and DSC, on without and with automatic power */
+	static const struct { u32 offset, on; } child[] = {
+		{ 0x308, 0x0f0000ff }, { 0x428, 0x1f0000ff },
+	};
+	/* DPEXT0, which reads off already, and DISPEXT2's DBE, another set's */
+	static const u32 untouched[][2] = { { 0x310, 0x0f000300 }, { 0x368, 0x0f0000ff } };
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct apple_sleep_region_state *r;
+	void __iomem *ps0;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6050_sleep_soc;
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	s->region = r;
+	ps0 = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ps0);
+	r->base[T6050_PS0] = ps0;
+	r->manager_down = kunit_kcalloc(test, BITS_TO_LONGS(s->soc->regions->power.count),
+					sizeof(long), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->manager_down);
+	KUNIT_ASSERT_EQ(test, SLEEP_REGION(s->soc->ps.disp[1][0]), T6050_PS0);
+	for (i = 0; i < ARRAY_SIZE(child); i++)
+		writel(child[i].on, ps0 + child[i].offset);
+	for (i = 0; i < ARRAY_SIZE(untouched); i++)
+		writel(untouched[i][1], ps0 + untouched[i][0]);
+
+	/* Nothing is lowered before the sleep is committed. */
+	KUNIT_EXPECT_EQ(test, t6050_sleep_display_off_one(s, 1), 0);
+	KUNIT_EXPECT_EQ(test, r->disp_children_lowered[1], 0);
+	KUNIT_EXPECT_EQ(test, readl(ps0 + child[0].offset), child[0].on);
+
+	s->entry_committed = true;
+	KUNIT_EXPECT_EQ(test, t6050_sleep_display_off_one(s, 1), 0);
+	KUNIT_EXPECT_EQ(test, r->disp_children_lowered[1], BIT(0) | BIT(6));
+	KUNIT_EXPECT_EQ(test, r->display_lowered, 0U);
+	for (i = 0; i < ARRAY_SIZE(child); i++)
+		KUNIT_EXPECT_EQ(test, readl(ps0 + child[i].offset) &
+				(PS_TARGET | PS_AUTO_ENABLE), 0U);
+
+	t6050_sleep_restore_display(s);
+	KUNIT_EXPECT_EQ(test, r->disp_children_lowered[1], 0);
+	/* Memory has no actual state that follows the target, so the waits are not looked at. */
+	for (i = 0; i < ARRAY_SIZE(child); i++)
+		KUNIT_EXPECT_EQ(test, readl(ps0 + child[i].offset) &
+				(PS_TARGET | PS_AUTO_ENABLE),
+				child[i].on & (PS_TARGET | PS_AUTO_ENABLE));
+	for (i = 0; i < ARRAY_SIZE(untouched); i++)
+		KUNIT_EXPECT_EQ(test, readl(ps0 + untouched[i][0]), untouched[i][1]);
+}
+
 static void apple_sleep_test_t6050_cluster_eligibility(struct kunit *test)
 {
 	struct t6050_cluster_rt pacc = {
@@ -3743,6 +3801,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
 	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
+	KUNIT_CASE(apple_sleep_test_t6050_idle_display_children),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
