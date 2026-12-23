@@ -1821,6 +1821,7 @@ pub(crate) fn encode_classic_fs_attachments(q: &mut [u8], is_g15s: bool, ranges:
     }
 }
 
+#[cfg(CONFIG_KUNIT = "y")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_fs_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,

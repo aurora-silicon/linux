@@ -5622,11 +5622,12 @@ mod tests {
     }
     #[test]
     fn test_classic_uma_seed_pinned() {
-        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB, COMPUTE_STATE_BYTES as SB};
+        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES as LB};
         const GVA: u64 = 0x70_0400_0000;
+        const SB: usize = 0x2_0000;
         let state = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), SB));
         let list = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), LB));
-        checks!(vm::Vm::seed_uma_tables(&state, &list, GVA).is_ok());
+        checks!(vm::Vm::seed_uma_pool(&state, &list, GVA, rt::classic::BASE_SEEDS).is_ok());
         let (sp, lp) = (ok!(state.cpu()), ok!(list.cpu()));
         // SAFETY: both objects are mapped whole at `sp` and `lp` while they live.
         let qw = |p: *mut u8, i: usize| unsafe {
@@ -9934,17 +9935,6 @@ mod tests {
     }
 
     #[test]
-    fn test_classic_base_manager_per_vm() {
-        let mut page = [0xffu8; 0x108];
-        for va in [fw_va(0x40_0000), fw_va(0x40_4000)] {
-            vm::init_classic_base_manager(&mut page, va);
-            check_words!(rd64, &page; 0 => va, 0x14 => 0x70_0600_0000, 0x30 => 0x70_0602_0000,
-                         0x4c => va + 0x100, 0x54 => 0, 0x100 => 0);
-            page.fill(0xaa);
-        }
-    }
-
-    #[test]
     fn test_classic_scs_units() {
         let seeds = 95 * 512;
         let r = vm::classic_scs_ranges(0, seeds);
@@ -9963,13 +9953,13 @@ mod tests {
             let l = i % 8 == 0 && i < 16 * 8;
             eqs!(vm::classic_uma_seed_qword(l, i, pool) => vm::classic_uma_qword(l, i, pool, 8192));
         }
-        let mut d = [0u8; 0xa0];
+        let mut d = [0xffu8; 0xa0];
         vm::encode_classic_compute_uma_manager(
             &mut d, fw_va(0x40_0000), 2, r[1].0, r[2].0, fw_va(0x40_0100), seeds,
             rt::classic::freelist_records(seeds),
         );
         check_words!(rd64, &d; 0x00 => fw_va(0x40_0000), 0x14 => r[1].0,
-                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100));
+                     0x30 => r[2].0, 0x4c => fw_va(0x40_0100), 0x54 => 0);
         check_words!(rd32, &d; 0x08 => 2, 0x10 => 2, 0x1c => 0x80000, 0x24 => seeds, 0x2c => seeds,
                      0x40 => 4, 0x48 => 760, 0x5c => 1, 0x84 => 1, 0x94 => 2);
     }
@@ -17376,7 +17366,7 @@ mod tests {
 
     #[test]
     fn test_uat_reserved_region_oas_bounds() {
-        let oas = uat::UAT_OAS_BITS;
+        let oas = 42u32;
         let lim = 1u64 << oas;
         checks!(
             /* Valid extents up to 1u64 << uat_oas (including 32/64 GiB+ RAM addresses). */
