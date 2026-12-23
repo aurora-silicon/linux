@@ -259,6 +259,9 @@ static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_
 /* The SEP PM shim around sep_pm_register(), sep_pm_unregister() and sep_pm_notify(). */
 #define NOTIFY_DONE 0x0000
 #define NOTIFY_OK 0x0001
+#define NOTIFY_STOP_MASK 0x8000
+#define notifier_from_errno(err) (NOTIFY_STOP_MASK | (NOTIFY_OK - (err)))
+#define pr_err(fmt, ...) log_line("err", fmt, ##__VA_ARGS__)
 #define PM_HIBERNATION_PREPARE 0x0001
 #define PM_POST_HIBERNATION 0x0002
 #define PM_SUSPEND_PREPARE 0x0003
@@ -281,6 +284,20 @@ static int pm_notifier_err, reboot_notifier_err;
 static bool pm_notifier_registered, reboot_notifier_registered;
 static bool hibernate_restored_cold, sep_diag_sleeping, last_sep_event;
 static int last_hib_phase = -1;
+static bool keystore_only, sep_used;
+
+static bool sep_keystore_only(void)
+{
+	return keystore_only;
+}
+
+/* The built-in half: it also refuses once apple_sep is unloaded again. */
+static bool aura_restored_cold;
+
+static bool aura_hibernate_sep_used(void)
+{
+	return sep_used;
+}
 
 static int register_pm_notifier(struct notifier_block *nb)
 {
@@ -461,6 +478,35 @@ int main(void)
 	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
 	assert(last_hib_phase == 1 && !last_sep_event && !sep_diag_sleeping);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "in-place hibernate resume keeps enclave: deep");
+
+	/* An initramfs that uses the enclave: refused before anything is held back. */
+	keystore_only = true;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_HIBERNATION_PREPARE, NULL) ==
+	       notifier_from_errno(-EOPNOTSUPP));
+	assert(last_hib_phase == -1 && !last_sep_event && !sep_diag_sleeping);
+	keystore_only = false;
+	assert(sep_pm_notify(&sep_pm_nb, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 0 && last_sep_event && sep_diag_sleeping);
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(sep_pm_notify(&sep_pm_nb, PM_SUSPEND_PREPARE, NULL) == NOTIFY_OK);
+	assert(last_sep_event && sep_diag_sleeping);
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_SUSPEND, NULL) == NOTIFY_OK);
+	printf("ok - keystore_only refuses hibernation, not suspend\n");
+
+	/* A bound driver has given the enclave this kernel's buffers. */
+	assert(sep_pm_notify(&sep_pm_nb, PM_RESTORE_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	assert(!last_sep_event && !sep_diag_sleeping);
+	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
+	sep_used = true;
+	assert(aura_hibernate_pm_notify(NULL, PM_RESTORE_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	assert(aura_hibernate_pm_notify(NULL, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
+	assert(aura_hibernate_pm_notify(NULL, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(!aura_restored_cold);
+	sep_used = false;
+	printf("ok - a used enclave refuses the restore\n");
 
 	hibernate_restored_cold = true;
 	last_hib_phase = -1;

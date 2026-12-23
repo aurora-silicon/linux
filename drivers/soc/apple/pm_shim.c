@@ -83,13 +83,28 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+		/*
+		 * This boot started the enclave's driver before its root was there, so the boot
+		 * that resumes would too, and the restore refuses that (below). Say so while
+		 * nothing is lost yet.
+		 */
+		if (sep_keystore_only()) {
+			pr_err("apple_sep: not hibernating: the initramfs of this system uses the enclave (keystore_only), so the image could not be resumed\n");
+			return notifier_from_errno(-EOPNOTSUPP);
+		}
 		sep_diag_sleep(true);
 		event(true);
 		if (hib)
 			hib(0);
 		return NOTIFY_OK;
-	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
+		/*
+		 * The enclave holds the addresses of this kernel's buffers, which the image would
+		 * overwrite, and the restored kernel cannot take over the same handoff again.
+		 */
+		pr_err("apple_sep: not resuming from hibernation: this boot already uses the enclave\n");
+		return notifier_from_errno(-EBUSY);
+	case PM_SUSPEND_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;

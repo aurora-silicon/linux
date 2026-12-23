@@ -82,9 +82,27 @@ static bool aura_hibernate_blocked(void)
 		(!aura_layout_fixed || (aura_sep_handoff && !aura_boot_dt));
 }
 
+/*
+ * apple_sep leaves this marker on the enclave's node once it has registered its buffers or taken
+ * over the boot loader's session, and it stays there when the module is unloaded.
+ */
+static bool aura_hibernate_sep_used(void)
+{
+	struct device_node *sep = of_find_compatible_node(NULL, NULL, "apple,sep");
+	bool used = of_property_present(sep, "apple,sep-shmem-registered-iova");
+
+	of_node_put(sep);
+	return used;
+}
+
 static int aura_hibernate_pm_notify(struct notifier_block *nb, unsigned long action,
 				    void *data)
 {
+	/* An image restored now would find the enclave using memory of this kernel. */
+	if (action == PM_RESTORE_PREPARE && aura_hibernate_sep_used()) {
+		pr_err("not resuming from hibernation: this boot already used the secure enclave\n");
+		return notifier_from_errno(-EBUSY);
+	}
 	if (action == PM_POST_HIBERNATION && pm_hibernate_restored_cold())
 		WRITE_ONCE(aura_restored_cold, true);
 	return NOTIFY_OK;
