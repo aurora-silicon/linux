@@ -1408,6 +1408,11 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 #define SMC_DARK_WAKES_MAX		128
 #define SMC_RADIO_DARK_WAKES_MAX	8
 
+static bool apple_smc_dark_wakes_on = true;
+module_param_named(dark_wakes, apple_smc_dark_wakes_on, bool, 0644);
+MODULE_PARM_DESC(dark_wakes,
+		 "Sleep again after a wake that needs nothing from user space (test, default Y; N makes every wake a full one)");
+
 /*
  * Tell the sleep driver where the lid is now, for the display. Woken for the lid alone,
  * which the SMC reports for the lid opening and for it closing: also if it's closed now.
@@ -1436,7 +1441,7 @@ static void apple_smc_lid_wake(struct apple_smc *smc)
 	if (!lid_alone)
 		return;
 	dev_info(smc->dev, "woken for the lid, which is %s\n", lid ? "closed" : "open");
-	if (lid) {
+	if (lid && READ_ONCE(apple_smc_dark_wakes_on)) {
 		if (smc->dark_wakes >= SMC_DARK_WAKES_MAX)
 			dev_warn(smc->dev, "woken for the lid closed, %u dark wakes in a row: a full wake\n",
 				 smc->dark_wakes);
@@ -1516,6 +1521,10 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 	for (r = smc->wake_reasons; r->name; r++)
 		if (smc->wake_record == BIT_ULL(r->bit))
 			why = r->name;
+	if (!READ_ONCE(apple_smc_dark_wakes_on)) {
+		dev_info(smc->dev, "woken for %s alone: a full wake, dark wakes are off\n", why);
+		return;
+	}
 	asleep_ms = ktime_ms_delta(ktime_get_boottime(), smc->sleep_entry_boot) -
 		    ktime_ms_delta(ktime_get(), smc->sleep_entry_mono);
 	if (smc->dark_wakes >= SMC_DARK_WAKES_MAX ||
@@ -1618,7 +1627,8 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	smc->sleep_warned = false;
 	apple_smc_lid_wake(smc);
-	if (apple_smc_port_reasons_only(smc, smc->wake_record) &&
+	if (READ_ONCE(apple_smc_dark_wakes_on) &&
+	    apple_smc_port_reasons_only(smc, smc->wake_record) &&
 	    apple_sleep_lid_closed_at_wake() > 0) {
 		if (smc->dark_wakes >= SMC_DARK_WAKES_MAX)
 			dev_warn(smc->dev, "woken for a port with the lid closed, %u dark wakes in a row: a full wake\n",
@@ -1626,7 +1636,8 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 		else
 			apple_sleep_port_wake(true, apple_smc_wake_irq(smc));
 	}
-	if (!smc->sleep_policy && !pm_dark_wake() && smc->dark_wakes < SMC_DARK_WAKES_MAX &&
+	if (READ_ONCE(apple_smc_dark_wakes_on) && !smc->sleep_policy && !pm_dark_wake() &&
+	    smc->dark_wakes < SMC_DARK_WAKES_MAX &&
 	    apple_smc_port_reasons_only(smc, smc->wake_record))
 		apple_sleep_debug_link_cut_wake(apple_smc_wake_irq(smc));
 	apple_smc_dark_wake(smc);
