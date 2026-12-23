@@ -389,7 +389,7 @@ static void ane_t6021_boot_progress_dump(struct ane_t6021 *ane)
 		tick1 != tick0 ? "24MHz domain clocked" : "tick STATIC");
 }
 
-int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, int rtb_mode)
+int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode)
 {
 	struct ane_t6021_boot_mmio mm = { .ane = ane };
 	struct ane_t6021_boot_io io = {
@@ -405,7 +405,6 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 		.preboot_table_mode = table_mode,
 		.fw_dva = ane->fw_iova,
 		.stop_after = stop_after,
-		.rtb_mode = rtb_mode,
 	};
 	int cs = 0, fa = 0, bo = 0;
 	u64 sres = 0;
@@ -436,9 +435,8 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 	ane->booted = bo;
 	ane->boot_scratch_result = sres;
 
-	/* Released CPU without READY (poll-A timeout, either transport
-	 * mode): capture the 13.5 execution-progress observables NOW,
-	 * while the islands are powered.
+	/* Released CPU without READY (poll-A timeout): capture the 13.5
+	 * execution-progress observables NOW, while the islands are powered.
 	 */
 	if (cs && !fa)
 		ane_t6021_boot_progress_dump(ane);
@@ -471,11 +469,8 @@ int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode, 
 	}
 	if (!r)
 		dev_info(ane->dev,
-			 "boot: run returned 0 (booted=%u fw_alive=%u) — %s; scratch_result=%016llx (raw device address, semantics UNSOURCED — not a success claim; transport stays fenced until response validation)\n",
-			 bo, fa,
-			 bo ? "DONE observed — handshake complete" :
-			 "rc 0 WITHOUT DONE (rtb_mode: HELLO-gated; DONE not part of this mode)",
-			 sres);
+			 "boot: run returned 0 (booted=%u fw_alive=%u) — DONE observed — handshake complete; scratch_result=%016llx (raw device address, semantics UNSOURCED — not a success claim; transport stays fenced until response validation)\n",
+			 bo, fa, sres);
 	return r;
 }
 

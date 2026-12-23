@@ -528,12 +528,6 @@ static inline bool ane_t6021_fw_alias_iova_ok(const struct ane_t6021 *ane,
 				       ane->fw_size);
 }
 
-/* ane_t6021_rtkit.c */
-int ane_t6021_rtkit_init(struct ane_t6021 *ane);
-void ane_t6021_rtkit_shutdown(struct ane_t6021 *ane);
-void ane_t6021_rtkit_drain(struct ane_t6021 *ane);
-irqreturn_t ane_t6021_rtkit_irq_thread(int irq, void *data);
-
 /* ane_t6021_boot.c — boot state resolution (fw_boot=1). An
  * explicit boot request fails the probe while the prerequisites in
  * ane_t6021_boot.c hold (-ENODATA); fw_boot=0 binds status-only.
@@ -543,8 +537,7 @@ irqreturn_t ane_t6021_rtkit_irq_thread(int irq, void *data);
  * step bisect (stop after that step, -ECANCELED, clean unwind while
  * no CPU started).
  */
-int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode,
-			 int rtb_mode);
+int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode);
 
 /* ---- CSNE_CMD wire structs (host->fw on the INIT channel) ----
  *
