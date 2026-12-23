@@ -4573,8 +4573,10 @@ static void rtl_hw_start_8125_common(struct rtl8169_private *tp)
 	    tp->mac_version == RTL_GIGA_MAC_VER_80)
 		RTL_W8(tp, 0xD8, RTL_R8(tp, 0xD8) & ~0x02);
 
-	/* enable rx descriptor type v4 and set queue num for rss */
-	if (tp->num_rx_rings > 1) {
+	/* The RTL8127A v4 descriptor also reports checksums with one
+	 * RX queue. The hash and indirection engine are independent.
+	 */
+	if (tp->init_rx_desc_type == RX_DESC_TYPE_RSS) {
 		rtl8125_set_rx_q_num(tp);
 		RTL_W8(tp, RTL_DESC_TYPE_CTRL,
 		       RTL_R8(tp, RTL_DESC_TYPE_CTRL) | RTL_DESC_TYPE_RSS);
@@ -6752,7 +6754,7 @@ static void rtl8169_set_rx_ring_num(struct rtl8169_private *tp)
 
 		tp->num_rx_rings = rounddown_pow_of_two(min(rss_queue_num,
 							    tp->hw_supp_num_rx_queues));
-		if (tp->num_rx_rings >= 2)
+		if (tp->irq_nvecs > 1)
 			tp->init_rx_desc_type = RX_DESC_TYPE_RSS;
 	}
 }
@@ -7412,7 +7414,6 @@ static int rtl8127_set_channels(struct net_device *dev, struct ethtool_channels 
 	r8169_del_napi(tp);
 	tp->num_tx_rings = ch->tx_count;
 	tp->num_rx_rings = ch->rx_count;
-	tp->init_rx_desc_type = ch->rx_count > 1 ? RX_DESC_TYPE_RSS : RX_DESC_TYPE_DEFAULT;
 	if (!netif_is_rxfh_configured(dev))
 		rtl8127_default_indir(tp);
 	rtl_set_irq_mask(tp);
