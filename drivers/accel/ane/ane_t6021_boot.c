@@ -189,12 +189,6 @@ static const struct ane_t6021_init_sources boot_sources = {
 					 */
 };
 
-/* Poll A/B bound: up to 1000 polls with a 1 ms sleep, the same bound
- * the firmware's own handshake loop uses.
- */
-#define ANE_BOOT_ACK_POLL_US	1000
-#define ANE_BOOT_POLL_MS	1000
-
 /* The COMPLETE resolved legacy-boot sequence is implemented ONCE in
  * ane_t6021_boot.h (ane_t6021_boot_run) against an io backend, so a
  * fake-MMIO trace test can exercise the exact code the device runs.

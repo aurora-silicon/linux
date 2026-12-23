@@ -571,35 +571,6 @@ struct ane_csne_hdr {
 
 static_assert(sizeof(struct ane_csne_hdr) == 8);
 
-static inline void ane_csne_hdr_init(struct ane_csne_hdr *h, u16 id)
-{
-	memset(h, 0, sizeof(*h));
-	h->id = id;
-}
-
-/* Header-only CSNE_CMDs: BOOT (0x10 — boot-arg surfaces ride
- * SCRATCH0-7 / the firmware init boot args, not the command),
- * PING (0x11), BUILDINFO (0x06). sizeof(struct ane_csne_hdr) bytes.
- */
-
-/* REG_FILE_LOAD (0x05) payload: the 1456 B blob is the fw's own
- * _rtk_tunables section (0x5b0 bytes) — its transport
- * (inline vs shared-memory iova) is [INFERENCE].
- */
-struct ane_csne_cmd_reg_file_load {
-	struct ane_csne_hdr hdr;
-	u8 blob[];
-};
-
-/* IPC_ENDPOINT_SET (0x15) payload: binds a host RTBuddy endpoint to a
- * fw channel. No field parsed by the fw processor — layout
- * [INFERENCE].
- */
-struct ane_csne_cmd_ipc_endpoint_set {
-	struct ane_csne_hdr hdr;
-	u8 payload[];
-};
-
 /* PROCEDURE_CALL (0x204) / INFERENCE_CALL (0x404) — the procedure-call
  * command family. Field offsets follow what the firmware accepts;
  * field names (programId, procedureId, numIoBuffers) are given
@@ -640,20 +611,6 @@ static_assert(offsetof(struct ane_csne_cmd_procedure_call, field_18) == 0x18);
 static_assert(offsetof(struct ane_csne_cmd_procedure_call, num_io_buffers) == 0x28);
 static_assert(offsetof(struct ane_csne_cmd_procedure_call, io) == 0x60);
 
-static inline size_t
-ane_csne_cmd_procedure_call_size(unsigned int num_io_buffers)
-{
-	return sizeof(struct ane_csne_cmd_procedure_call) +
-	       num_io_buffers * sizeof(struct ane_csne_io_elem);
-}
-
-/* Fw-side bound: the firmware rejects work items of
- * 0x1b89 bytes and above. That the bound applies to the whole command
- * and not to some other size is [INFERENCE] — enforced here as a
- * fail-fast so an oversized command cannot enter the ring.
- */
-#define ANE_CSNE_CMD_MAX_SIZE	0x1b88
-
 /* ---- LOAD_PROGRAM (0x200) wire format: the payload is NINE 0x30-byte
  * named section records at +0x08. Loading publishes "<name>.bin" for
  * each section into the fw program-info symbol table, with value =
@@ -693,81 +650,6 @@ struct ane_csne_cmd_load_program {
 
 static_assert(sizeof(struct ane_csne_cmd_load_program) ==
 	      0x08 + 9 * 0x30);
-
-/* Section-record wire accessors over the 0x30-byte io_elem (the only
- * bytes the firmware reads; the rest is unread pass-through):
- * +0x00 u8 flags — bit0 present; +0x18 u64 obj — fw-addressable
- * pointer, which the firmware checks lands inside a registered program
- * object's entry table; +0x20 u64 key — per-section lookup key.
- */
-#define ANE_SEC_F_PRESENT	BIT(0)
-
-static inline void ane_sec_record_init(void *rec, u64 obj, u64 key)
-{
-	u8 *r = rec;
-
-	memset(r, 0, 0x30);
-	r[0] |= ANE_SEC_F_PRESENT;
-	*(u64 *)(r + 0x18) = obj;
-	*(u64 *)(r + 0x20) = key;
-}
-
-/* Host-authored PROGRAM OBJECT (the thing section records point at;
- * the firmware validates: magic 1 @+0, count <= 0x10 @+4, table entry
- * count in [0x201, 0x400] @+0x204, 0x30-byte entry table @+0x208 with
- * the recorded pointer bounded inside it). Minimum object = header +
- * 0x201 zeroed entries; entries are the same 0x30-byte shape.
- */
-#define ANE_PROGOBJ_MIN_ENTRIES	0x201
-#define ANE_PROGOBJ_MAX_ENTRIES	0x400
-#define ANE_PROGOBJ_TABLE_OFF	0x208
-#define ANE_PROGOBJ_HDR_SZ	0x208
-
-static inline size_t ane_progobj_size(u32 entries)
-{
-	return ANE_PROGOBJ_TABLE_OFF + (size_t)entries * 0x30;
-}
-
-static inline void ane_progobj_init(void *obj, u32 entries)
-{
-	struct { u32 magic; u32 count; u32 rsvd[2]; u32 entries; } *h = obj;
-
-	h->magic = 1;
-	h->count = 0;
-	h->rsvd[0] = 0;
-	h->rsvd[1] = 0;
-	h->entries = entries;
-	/* caller zeroes the tail: entries table starts at +0x208 */
-}
-
-/* Host-authored OPERATION-SECTION image (u32 op_count @+0,
- * <= 0x80; then op_count 0x40c-byte operation records at +4; the
- * section KEY is an offset past the array, >= op_count*0x40c + 4).
- * Operation record fields decoded: +0x00 u32 type <= 4; +0x04 u16
- * <= 0x10; +0x08 u32 procedure_count <= 0x80 (non-zero); +0x0c..
- * u32 procedure indices, each <= 0x3c.
- */
-#define ANE_OPSEC_OP_REC_SIZE	0x40c
-#define ANE_OPSEC_MAX_OPS	0x80
-
-static inline size_t ane_opsec_size(u32 ops)
-{
-	return 4 + (size_t)ops * ANE_OPSEC_OP_REC_SIZE;
-}
-
-/* Submit one CSNE command block on the INIT (EP1) ring: RTBuddy
- * endpoint send semantics — slot alloc with wrap,
- * memcpy into the ring, 54-bit doorbell word, cursor
- * advanced only on doorbell success. No synchronous response matching:
- * fw->host responses arrive on the T2F* channels and are not walked
- * yet. Sleeps (mutex) — process context only.
- */
-int ane_t6021_csne_submit(struct ane_t6021 *ane, const void *cmd, size_t size);
-
-/* Probe-time one-shot CSNE_CMD_PING on EP1, behind
- * mbi_doorbell=1 only; watches the fw response surfaces for 3 s.
- */
-void ane_t6021_csne_ping_attempt(struct ane_t6021 *ane);
 
 /* Firmware loader (ane_t6021_fwload.c): validate + stage +
  * dart-ane0-map the 13.5 PRELOAD payload behind fw_load=1. This is
