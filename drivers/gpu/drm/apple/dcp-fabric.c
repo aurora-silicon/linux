@@ -852,7 +852,7 @@ void dcp_fabric_init(struct apple_dcp *dcp)
 	mutex_init(&dcp->pmp_req_lock);
 	INIT_DELAYED_WORK(&dcp->pmp_req_wq, dcp_pmp_work);
 	disable_delayed_work(&dcp->pmp_req_wq);
-	spin_lock_init(&dcp->hdmi_presence_lock);
+	raw_spin_lock_init(&dcp->hdmi_presence_lock);
 	dcp->hdmi_presence.state = DCP_FABRIC_ABSENT;
 	dcp->hdmi_presence_prev = DCP_FABRIC_ABSENT;
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, dcp_hdmi_settle_work);
