@@ -1091,6 +1091,7 @@
 
 &n1_control {
 	firmware-name = "apple/centauri/j804-ftab.bin";
+	apple,centauri-platform-id = <0x00228152>;
 };
 
 &pcie {

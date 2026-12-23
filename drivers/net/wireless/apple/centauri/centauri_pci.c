@@ -24,7 +24,7 @@ static struct dentry *centauri_debug;
 
 static unsigned int board_word;
 module_param(board_word, uint, 0644);
-MODULE_PARM_DESC(board_word, "Diagnostic: word written to BAR0+0x807c before the ROM boot, 0 = per-machine table value");
+MODULE_PARM_DESC(board_word, "Diagnostic: word written to BAR0+0x807c before the ROM boot, 0 = the device tree's value");
 
 static int centauri_status_show(struct seq_file *s, void *unused)
 {
@@ -77,42 +77,67 @@ static bool centauri_free_boot(struct centauri *c)
 	return true;
 }
 
+/*
+ * The word that tells the N1's boot ROM which Mac it is in, (board ID << 16) | chip ID, or 0 if
+ * the device tree gives none or a wrong one. @board stands in for a tree without the property.
+ */
+static u32 centauri_board_word(struct device *dev, const struct centauri_soc *soc,
+			       const struct centauri_board *board)
+{
+	static const char prop[] = "apple,centauri-platform-id";
+	u32 word;
+
+	if (!soc)
+		return 0;
+	if (!device_property_present(dev, prop))
+		return board ? board->board_word : 0;
+	if (device_property_read_u32(dev, prop, &word) || (word & 0xffff) != soc->chip_id ||
+	    (board && word != board->board_word))
+		return 0;
+	return word;
+}
+
+#define CENTAURI_FW_NAMES 3
+
+/* The firmware names to try, the device tree's first and then @board's. Returns their number. */
+static int centauri_firmware_names(struct device *dev, const struct centauri_board *board,
+				   const char *names[CENTAURI_FW_NAMES])
+{
+	int count = device_property_read_string_array(dev, "firmware-name", names,
+						      CENTAURI_FW_NAMES - 1);
+
+	if (count < 0)
+		count = 0;
+	if (board && match_string(names, count, board->firmware) < 0)
+		names[count++] = board->firmware;
+	return count;
+}
+
 static int centauri_request_firmware(struct device *dev,
 				     const struct centauri_board *board,
 				     const struct firmware **fw_out,
 				     const char **name_out)
 {
-	const char *dt_fw = NULL;
-	const char *fallback = board->firmware;
-	bool has_distinct_fallback;
-	int ret;
+	const char *names[CENTAURI_FW_NAMES];
+	int count = centauri_firmware_names(dev, board, names);
+	int i, ret;
 
-	if (!device_property_read_string(dev, "firmware-name", &dt_fw) &&
-	    dt_fw && *dt_fw) {
-		has_distinct_fallback = fallback && *fallback &&
-					strcmp(fallback, dt_fw);
-		if (has_distinct_fallback)
-			ret = firmware_request_nowarn(fw_out, dt_fw, dev);
-		else
-			ret = request_firmware(fw_out, dt_fw, dev);
-		if (!ret) {
-			*name_out = dt_fw;
-			return 0;
-		}
-		if (ret != -ENOENT || !has_distinct_fallback)
-			return ret;
-		dev_warn(dev, "firmware %s not found, falling back to %s\n",
-			 dt_fw, fallback);
-	}
-
-	if (!fallback || !*fallback) {
+	if (!count) {
 		dev_err(dev, "missing firmware-name in device tree\n");
 		return -ENOENT;
 	}
-	ret = request_firmware(fw_out, fallback, dev);
-	if (!ret)
-		*name_out = fallback;
-	return ret;
+	for (i = 0; ; i++) {
+		bool last = i == count - 1;
+
+		ret = last ? request_firmware(fw_out, names[i], dev) :
+			     firmware_request_nowarn(fw_out, names[i], dev);
+		if (!ret)
+			*name_out = names[i];
+		if (ret != -ENOENT || last)
+			return ret;
+		dev_warn(dev, "firmware %s not found, falling back to %s\n",
+			 names[i], names[i + 1]);
+	}
 }
 
 static int centauri_rom_boot(struct centauri *c)
@@ -121,11 +146,18 @@ static int centauri_rom_boot(struct centauri *c)
 	const struct centauri_board *board = centauri_board();
 	struct device *dev = &c->pdev->dev;
 	const char *fw_name = NULL, *reason = NULL;
-	u32 stage;
+	u32 stage, word;
 	int ret;
 
-	if ((c->pdev->device != 0x1900 && c->pdev->device != 0x1901) || !board)
+	if (c->pdev->device != 0x1900 && c->pdev->device != 0x1901)
 		return -ENODEV;
+	word = centauri_board_word(dev, centauri_soc(), board);
+	if (!word) {
+		dev_err(dev, "ROM boot: no valid platform ID for this Mac in the device tree\n");
+		return -ENODEV;
+	}
+	if (board_word)
+		word = board_word;
 	if (!c->link_ready || c->boot_attempted)
 		return -EBUSY;
 	stage = readl(c->bar + 0x8000);
@@ -171,9 +203,8 @@ static int centauri_rom_boot(struct centauri *c)
 	pci_write_config_word(c->pdev, c->msi_cap + PCI_MSI_FLAGS,
 		(c->msi_original & ~PCI_MSI_FLAGS_QSIZE) | PCI_MSI_FLAGS_ENABLE);
 	pci_set_master(c->pdev);
-	dev_info(dev, "ROM boot: %s, %zu bytes, board word %#x\n", fw_name, fw->size,
-		 board_word ?: board->board_word);
-	writel(board_word ?: board->board_word, c->bar + 0x807c);
+	dev_info(dev, "ROM boot: %s, %zu bytes, board word %#x\n", fw_name, fw->size, word);
+	writel(word, c->bar + 0x807c);
 	writel(0, c->bar + 0x803c);
 	writel(lower_32_bits(c->descriptor_dma), c->bar + 0x8044);
 	writel(upper_32_bits(c->descriptor_dma), c->bar + 0x8048);
