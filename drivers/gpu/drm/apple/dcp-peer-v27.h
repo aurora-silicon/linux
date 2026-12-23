@@ -78,4 +78,32 @@ dcp_peer_recall_step(bool reserved, bool paired, bool wanted, bool routed, bool 
 	return wanted || busy ? DCP_PEER_RECALL_WAIT : DCP_PEER_RECALL_RETURN;
 }
 
+/* Whether to report a display unplugged for the desktop to set its mode again. */
+enum dcp_peer_replug_step {
+	DCP_PEER_REPLUG_NONE,
+	DCP_PEER_REPLUG_HIDE,
+	DCP_PEER_REPLUG_SHOW,
+	DCP_PEER_REPLUG_FORGET,	/* not to be done, now or later */
+};
+
+/*
+ * @hidden: it is reported unplugged. @done: its CRTC is off, or was to be by
+ * now. @recalled: its second engine was asked back. @back: it is to be hidden
+ * once more when it has a pair again. @fast: its mode needs a pair. @paired: it
+ * has one. @alone: the machine may go to sleep without it (the lid is closed
+ * and no other external display is connected), so it stays connected.
+ */
+static inline enum dcp_peer_replug_step
+dcp_peer_replug_step(bool hidden, bool done, bool recalled, bool back, bool fast, bool paired,
+		     bool alone)
+{
+	if (hidden)
+		return done || alone ? DCP_PEER_REPLUG_SHOW : DCP_PEER_REPLUG_NONE;
+	if (recalled)
+		return !back && fast && !alone ? DCP_PEER_REPLUG_HIDE : DCP_PEER_REPLUG_NONE;
+	if (!back || !paired)
+		return DCP_PEER_REPLUG_NONE;
+	return alone ? DCP_PEER_REPLUG_FORGET : DCP_PEER_REPLUG_HIDE;
+}
+
 #endif

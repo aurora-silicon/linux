@@ -57,6 +57,39 @@ static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *display
 	return !dcp_fabric_merged_fits(present, 1, count);
 }
 
+/* Does systemd-logind count @con as an external display, now and at its next probe? */
+static bool dcp_peer_docks(struct drm_connector *con)
+{
+	struct platform_device *pdev = READ_ONCE(to_apple_connector(con)->dcp);
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	/* The encoder is what sysfs calls enabled: a CRTC is set, blanked or not. */
+	return con->connector_type != DRM_MODE_CONNECTOR_eDP &&
+	       READ_ONCE(con->status) == connector_status_connected &&
+	       READ_ONCE(con->encoder) && !(dcp && dcp->peer_replug);
+}
+
+/*
+ * With the lid closed, systemd-logind puts the machine to sleep as soon as no
+ * external display is connected and enabled. Is there none but @con?
+ */
+static bool dcp_peer_alone(struct apple_connector *con)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *other;
+	bool alone = true;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!dcp_lid_is_closed())
+		return false;
+	drm_connector_list_iter_begin(con->base.dev, &iter);
+	drm_for_each_connector_iter(other, &iter)
+		if (other != &con->base && dcp_peer_docks(other))
+			alone = false;
+	drm_connector_list_iter_end(&iter);
+	return alone;
+}
+
 /* More than the display processors of any board with the limit. */
 #define DCP_PEER_LIMIT_DISPLAYS	8
 
@@ -67,7 +100,8 @@ static bool dcp_peer_limited_locked(struct apple_dcp *dcp, unsigned int *display
  * offered only while a pair fits (dcp_mode_valid()). A display that runs a
  * pair when the limit takes it away is also reported with a bad link, for the
  * compositor to set one of the modes it is left with. A recalled engine goes
- * through dcp_peer_replug_run_v27() instead.
+ * through dcp_peer_replug_run_v27() instead, if its display can do without the
+ * desktop seeing it for a moment.
  */
 void dcp_peer_limit_update_v27(struct drm_device *drm)
 {
@@ -108,7 +142,8 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 					 "no pair, modes beyond one engine withdrawn" :
 					 "a pair fits, modes beyond one engine offered again");
 			probe[n] = con;
-			bad[n++] = limited && !p->peer_recalled && (p->peer_frames.active || p->peer_tiling.vftg);
+			bad[n++] = limited && (!p->peer_recalled || dcp_peer_alone(con)) &&
+				   (p->peer_frames.active || p->peer_tiling.vftg);
 		}
 	}
 	/* Outside dcp_peer_lock: atomic check takes it under the modeset locks. */
@@ -493,11 +528,15 @@ static bool dcp_peer_crtc_enabled(struct apple_connector *con, bool *needs_pair)
  * from a connected display nor a bad link make every compositor do that
  * (Hyprland reads both only on a plug), so report the display unplugged until
  * its CRTC is off. The link itself stays up. Returns whether to look again.
+ *
+ * Not while the machine could go to sleep for it (dcp_peer_alone()). A recall
+ * then has the bad link only, until the lid is open or another display is
+ * there; when the engine is back, the fast modes are just offered again.
  */
 bool dcp_peer_replug_run_v27(struct apple_dcp *dcp)
 {
 	struct apple_connector *con = READ_ONCE(dcp->connector);
-	bool enabled, needs_pair, again, changed = false;
+	bool enabled, needs_pair, alone, again, changed = false, bad = false;
 
 	if (!con || !con->base.dev)
 		return false;
@@ -517,22 +556,40 @@ bool dcp_peer_replug_run_v27(struct apple_dcp *dcp)
 			return false;
 	enabled = dcp_peer_crtc_enabled(con, &needs_pair);
 	scoped_guard(mutex, &dcp_peer_lock) {
-		if (dcp->peer_replug) {
-			/* A desktop that keeps the CRTC on gets its display back. */
-			if (!enabled || time_after(jiffies, dcp->peer_replug_until)) {
-				WRITE_ONCE(dcp->peer_replug, false);
-				changed = true;
-			}
-		} else if (dcp->peer_recalled ?
-			   !dcp->peer_replug_back && (needs_pair || dcp->peer_frames.active) :
-			   dcp->peer_replug_back && dcp->peer_reserved) {
+		bool fast = needs_pair || dcp->peer_frames.active;
+
+		alone = dcp_peer_alone(con);
+		/* A desktop that keeps the CRTC on gets its display back. */
+		switch (dcp_peer_replug_step(dcp->peer_replug,
+					     !enabled || time_after(jiffies, dcp->peer_replug_until),
+					     dcp->peer_recalled, dcp->peer_replug_back, fast,
+					     dcp->peer_reserved, alone)) {
+		case DCP_PEER_REPLUG_HIDE:
 			dcp->peer_replug_back = !!dcp->peer_recalled;
 			dcp->peer_replug_until = jiffies + msecs_to_jiffies(DCP_PEER_REPLUG_MS);
 			WRITE_ONCE(dcp->peer_replug, true);
 			changed = true;
+			break;
+		case DCP_PEER_REPLUG_SHOW:
+			WRITE_ONCE(dcp->peer_replug, false);
+			/* Cut short, to no avail: again when it is not alone. */
+			bad = alone && enabled && fast && dcp->peer_recalled;
+			if (bad)
+				dcp->peer_replug_back = false;
+			changed = true;
+			break;
+		case DCP_PEER_REPLUG_FORGET:
+			dcp->peer_replug_back = false;
+			break;
+		case DCP_PEER_REPLUG_NONE:
+			break;
 		}
-		again = dcp->peer_replug;
+		/* Nothing else looks again when it is not alone any more. */
+		again = dcp->peer_replug ||
+			(alone && fast && dcp->peer_recalled && !dcp->peer_replug_back);
 	}
+	if (bad)
+		drm_connector_set_link_status_property(&con->base, DRM_MODE_LINK_STATUS_BAD);
 	if (changed)
 		dcp_queue_hotplug(con);
 	return again;

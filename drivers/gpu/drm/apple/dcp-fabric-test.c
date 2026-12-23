@@ -2545,6 +2545,49 @@ static void fabric_peer_recall_test(struct kunit *test)
 			DCP_PEER_RECALL_RETURN);
 }
 
+static void fabric_peer_replug_test(struct kunit *test)
+{
+	/* Recalled with the fast mode on: hidden until the CRTC is off. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, false, true, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(true, true, true, true, false, false, false),
+			DCP_PEER_REPLUG_SHOW);
+	/* Once only, and not at all for a mode that one engine shows. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, true, true, true, true, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, true, true, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+
+	/* The engine is on its way back, then there: hidden once more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, false, false),
+			DCP_PEER_REPLUG_NONE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, false),
+			DCP_PEER_REPLUG_HIDE);
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, false, false, true, false),
+			DCP_PEER_REPLUG_NONE);
+}
+
+/* The lid is closed and there is no other display: it never goes, or comes back. */
+static void fabric_peer_replug_alone_test(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < 64; i++) {
+		bool hidden = i & 1, done = i & 2, recalled = i & 4;
+		bool back = i & 8, fast = i & 16, paired = i & 32;
+		enum dcp_peer_replug_step step;
+
+		step = dcp_peer_replug_step(hidden, done, recalled, back, fast, paired, true);
+		KUNIT_EXPECT_NE(test, step, DCP_PEER_REPLUG_HIDE);
+		KUNIT_EXPECT_EQ(test, step == DCP_PEER_REPLUG_SHOW, hidden);
+	}
+	/* The engine is back: the fast modes are offered again, no more. */
+	KUNIT_EXPECT_EQ(test, dcp_peer_replug_step(false, false, false, true, false, true, true),
+			DCP_PEER_REPLUG_FORGET);
+}
+
 static void fabric_t6030_follow_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -3874,6 +3917,8 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_lent_test),
 	KUNIT_CASE(fabric_peer_preferred_test),
 	KUNIT_CASE(fabric_peer_recall_test),
+	KUNIT_CASE(fabric_peer_replug_test),
+	KUNIT_CASE(fabric_peer_replug_alone_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),
 	KUNIT_CASE_PARAM(fabric_shared_wiring_test, fabric_wiring_gen_params),
 	KUNIT_CASE(fabric_binding_cookie_test),
