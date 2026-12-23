@@ -1239,6 +1239,7 @@ pub(crate) struct ScrubQueue {
 }
 
 impl ScrubQueue {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             slots: [const { None }; sizes::RENDER_SLOTS],

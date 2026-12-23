@@ -309,6 +309,7 @@ fn write_records<const N: usize>(
 }
 impl Allocator {
     /// Render allocator at per-VM VA index `k` and matching device-wide hardware slot `k`.
+    #[cfg(test)]
     pub(crate) fn new(
         o: &mut Objects,
         fw_factory: &Factory,
@@ -820,12 +821,13 @@ pub(crate) fn alloc_pb_heap_chunk(
 }
 
 impl PoolSet {
+    #[cfg(test)]
     pub(crate) fn new(o: &mut Objects, fw_factory: &Factory) -> Result<Self> {
         Self::new_with_slots(o, fw_factory, [0, 1])
     }
     /// Base render allocator units mapped at per-VM local VA indices `0..BASE_PB_SLOTS` and
     /// bound to device-wide physical PB/UMA slots `slots`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new_with_slots(
         o: &mut Objects,
         fw_factory: &Factory,

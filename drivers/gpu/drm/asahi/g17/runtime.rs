@@ -2769,6 +2769,7 @@ impl DeferredBatch {
         Ok(batch)
     }
     /// No room at all: allocates nothing.
+    #[cfg(CONFIG_KUNIT = "y")]
     fn empty() -> Self {
         Self {
             object_pool: None,
