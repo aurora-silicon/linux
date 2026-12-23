@@ -629,7 +629,12 @@ struct apple_sleep_ops {
 	/* Optional: the SoC's own register map, in place of the common one */
 	int (*map_regs)(struct apple_sleep *s);
 	int (*begin)(struct apple_sleep *s);
+	/*
+	 * Optional: what the sleep lowers before the first stop. It comes after every check, as
+	 * the PMP still runs and a refusal can't put all of it back.
+	 */
 	int (*stage)(struct apple_sleep *s);
+	/* Optional: the last returning checks. Nothing is staged yet. */
 	int (*final_check)(struct apple_sleep *s);
 	/* After final peer stops: errors are fatal, never a veto. */
 	int (*commit_notice)(struct apple_sleep *s);
@@ -2661,8 +2666,11 @@ static int apple_sleep_coprocs_check(struct apple_sleep *s)
  */
 static int apple_sleep_cpus_hold(struct apple_sleep *s)
 {
-	int ret = spin_table_hold_parked();
+	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_cpus_hold, s);
+
+	ret = spin_table_hold_parked();
 	if (ret)
 		dev_err(s->dev, "refused: a CPU didn't answer the hold: %d\n", ret);
 
@@ -4889,6 +4897,8 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	const struct apple_sleep_domains *d = &s->soc->ps;
 	bool refused = false, idled = false;
 	int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_refuse, s);
 
 	sleep_note(s, 0x20);
 	for (i = 0; i < SLEEP_COPROCS; i++) {
@@ -8040,7 +8050,7 @@ static int apple_sleep_enter_dry(struct apple_sleep *s)
 
 /*
  * The entry of a SoC with early_context, called with the boot core's context saved. All
- * returning checks precede enclave/final-stop.
+ * returning checks precede the stage and enclave/final-stop.
  */
 static int apple_sleep_enter_prepare(struct apple_sleep *s)
 {
@@ -8068,11 +8078,6 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (s->soc->regions)
 			s->regs_staged = true;
 		ret = s->soc->ops->display_off(s);
-	}
-	if (!ret && s->soc->ops->stage) {
-		step = "stage";
-		s->regs_staged = true; /* Partial stage must also be undone on failure. */
-		ret = s->soc->ops->stage(s);
 	}
 	if (!ret) {
 		step = "coprocessor checks";
@@ -8102,6 +8107,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		/* The next sleep, from a lid or idle, is a dry run again until asked anew. */
 		WRITE_ONCE(sleep_untested_commit, false);
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
+	}
+	if (!ret && s->soc->ops->stage) {
+		step = "stage";
+		s->regs_staged = true; /* Partial stage must also be undone on failure. */
+		ret = s->soc->ops->stage(s);
 	}
 	if (ret && s->soc->regions)
 		dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
