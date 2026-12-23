@@ -2338,7 +2338,8 @@ pub(crate) fn encode_sksm_pb_growth(
             put_u32(pb, G17P_PB_PAGE_LIST + (ordinal * PAGES + p) * 4, first + p as u32);
         }
     }
-    let pages = (target * PAGES) as u32;
+    // Only what the page list holds: the tiler would take page 0 from an entry past its end.
+    let pages = (available.min(target) * PAGES) as u32;
     wr!(pb; d 0x34 => pages, d 0x3c => total, d 0x40 => read as u32, d 0x54 => pages - 1);
     Ok(SksmPbGrowth {
         total,
