@@ -2590,6 +2590,14 @@ pub(crate) const fn sksm_idle_shrink_deferred(sleep_paused: bool, sksm_parked: b
     sleep_paused || sksm_parked
 }
 
+/// When an engine's graphs last published a job. A kick restores the bulk memory of every graph
+/// of its engine, so none of them is idle before the whole engine is.
+pub(crate) fn engine_last_pub_ns(
+    first: Option<u64>, siblings: impl Iterator<Item = u64>,
+) -> u64 {
+    siblings.fold(first.unwrap_or(0), u64::max)
+}
+
 pub(crate) const fn sksm_bulk_reclaim_due(
     s: BulkReclaimState,
     now_ns: u64,
@@ -15222,6 +15230,14 @@ impl Queue {
             let claimed = self.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0;
             let has_comp_backlog = !inner.backlog[LANE_COMPUTE].is_empty();
             let has_render_backlog = !inner.backlog[LANE_RENDER].is_empty();
+            let comp_last_pub_ns = engine_last_pub_ns(
+                inner.sksm_compute.as_ref().map(|sc| sc.comp_last_pub_ns),
+                inner.sksm_siblings.iter().map(|sib| sib.graph.comp_last_pub_ns),
+            );
+            let render_last_pub_ns = engine_last_pub_ns(
+                inner.sksm_render.as_ref().map(|sr| sr.tvb_last_pub_ns),
+                inner.render_sibling.iter().map(|sib| sib.graph.tvb_last_pub_ns),
+            );
             let healthy =
                 self.fw.is_healthy() && !self.fw.stopped() && !self.fw.is_classic_recovering();
             let mut bump_next = |ms: u32| {
@@ -15249,7 +15265,7 @@ impl Queue {
                     restart_pending: slot.kept_since().is_some(),
                     m5_install_pending: sc.m5_install_end.is_some(),
                 };
-                match sksm_bulk_reclaim_due(state, now, sc.comp_last_pub_ns, pressed) {
+                match sksm_bulk_reclaim_due(state, now, comp_last_pub_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sc.reclaim_open_bulk_take() {
                             *out = Some(reclaimed);
@@ -15308,7 +15324,7 @@ impl Queue {
                     restart_pending,
                     m5_install_pending,
                 };
-                match sksm_bulk_reclaim_due(bulk_state, now, sr.tvb_last_pub_ns, pressed) {
+                match sksm_bulk_reclaim_due(bulk_state, now, render_last_pub_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
                             *bulk_out = Some(reclaimed);
@@ -16979,6 +16995,21 @@ mod sksm_base_mem_tests {
             sksm_bulk_reclaim_due(active_render, t0 + SKSM_BULK_RECLAIM_IDLE_NS, t0, true),
             BulkReclaimDecision::Skip,
         );
+
+        // A graph that no job picks stays while another graph of its engine works, because the
+        // next kick would restore it. It goes once the whole engine is idle.
+        let busy = t0 + SKSM_BULK_RECLAIM_IDLE_NS;
+        let last = engine_last_pub_ns(Some(busy), [t0].into_iter());
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy, last, false),
+            BulkReclaimDecision::Wait(SKSM_BULK_RECLAIM_IDLE_NS),
+        );
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy + SKSM_BULK_RECLAIM_IDLE_NS, last, false),
+            BulkReclaimDecision::ReclaimNow,
+        );
+        assert_eq!(engine_last_pub_ns(Some(t0), [0, busy].into_iter()), busy);
+        assert_eq!(engine_last_pub_ns(None, core::iter::empty()), 0);
 
         // Every safety guard blocks both idle expiry and pressure reclaim.
         let guards: [&dyn Fn(&mut BulkReclaimState); 13] = [
