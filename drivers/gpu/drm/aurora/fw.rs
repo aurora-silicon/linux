@@ -2454,11 +2454,25 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
-pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
-    match (sleeping, wait_for_sleep) {
+/// What a caller of the kick gate does while the driver stops the GPU for a system sleep.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum AtSleep {
+    Leave,
+    Wait,
+    /// Answers firmware for work it already has. The drain waits for that work, so the gate stays
+    /// open to this caller until the drain is over.
+    ServeDrain,
+}
+
+/// `paused`: no new work goes to firmware. `drained`: firmware has none left either.
+pub(crate) const fn kick_gate_sleep_step(
+    paused: bool, drained: bool, at_sleep: AtSleep,
+) -> KickGateStep {
+    match (paused, at_sleep) {
         (false, _) => KickGateStep::Enter,
-        (true, false) => KickGateStep::Keep,
-        (true, true) => KickGateStep::Wait,
+        (true, AtSleep::ServeDrain) if !drained => KickGateStep::Enter,
+        (true, AtSleep::Leave | AtSleep::ServeDrain) => KickGateStep::Keep,
+        (true, AtSleep::Wait) => KickGateStep::Wait,
     }
 }
 
@@ -5767,6 +5781,7 @@ pub(crate) struct Firmware {
     stage_a_commit: AtomicU64,
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
+    sleep_drained: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
     hib_state: AtomicU8,
@@ -6427,7 +6442,8 @@ impl Firmware {
                 stage_a <- new_mutex!(stage_a_init),
                 stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
-                sleep_paused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
+                sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
+                s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
             }),
@@ -11309,9 +11325,9 @@ impl Firmware {
         let mut polls = 0;
         loop {
             let mut growth = owner.map(|o| o.growth.lock());
-            let Ok(Some(gate)) = self.kick_gate(true) else {
+            let Ok(Some(gate)) = self.serve_kick_gate(true) else {
                 drop(growth);
-                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
+                if !matches!(self.serve_kick_gate(false), Ok(Some(_)))
                     || !self.tvb_current(req) { return; }
                 continue;
             };
@@ -11573,28 +11589,36 @@ impl Firmware {
     }
 
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate_inner(false, true)?.ok_or(EIO)
+        self.kick_gate_inner(false, AtSleep::Wait)?.ok_or(EIO)
     }
 
     pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
-        self.kick_gate_inner(true, false).ok().flatten()
+        self.kick_gate_inner(true, AtSleep::Leave).ok().flatten()
     }
 
-    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(false, false)
+    /// For a reply that work in flight waits for: `None` once a system sleep has drained the GPU.
+    fn serve_kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(from_kick, AtSleep::ServeDrain)
     }
 
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(from_kick, !from_kick)
+        self.kick_gate_inner(from_kick, if from_kick { AtSleep::Leave } else { AtSleep::Wait })
+    }
+
+    fn sleep_step(&self, at_sleep: AtSleep) -> KickGateStep {
+        kick_gate_sleep_step(
+            self.sleep_paused.load(Ordering::Acquire),
+            self.sleep_drained.load(Ordering::Acquire),
+            at_sleep,
+        )
     }
 
     fn kick_gate_inner(
-        &self, from_kick: bool, wait_for_sleep: bool,
+        &self, from_kick: bool, at_sleep: AtSleep,
     ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
-            let sleeping = self.sleep_paused.load(Ordering::Acquire);
-            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
+            match self.sleep_step(at_sleep) {
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -11618,8 +11642,10 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
+            /* Pairs with the fences in `stage_c_drain`. */
+            core::sync::atomic::fence(Ordering::SeqCst);
             if !self.classic_recovery_active.load(Ordering::Acquire)
-                && !self.sleep_paused.load(Ordering::Acquire) {
+                && self.sleep_step(at_sleep) == KickGateStep::Enter {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -14545,6 +14571,7 @@ impl Firmware {
 
     fn stage_c_drain(&self) -> Result {
         const DRAIN_TICK_MS: u32 = 5;
+        self.sleep_drained.store(false, Ordering::Release);
         self.sleep_paused.store(true, Ordering::Release);
         self.v26_temp_epoch_gen.store(0, Ordering::Release);
         self.v26_temp_need_bump.store(true, Ordering::Release);
@@ -14554,7 +14581,7 @@ impl Firmware {
             self.pstate.view.store(v, Ordering::Release);
             st.invalidate();
         }
-        /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
+        /* Pairs with the fence in `kick_gate_inner`. */
         core::sync::atomic::fence(Ordering::SeqCst);
         let mut wait = crate::sleep::DrainWait::new();
         loop {
@@ -14563,7 +14590,11 @@ impl Firmware {
                 return Err(EIO);
             }
             if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
-                return Ok(());
+                self.sleep_drained.store(true, Ordering::Release);
+                /* A reply that passed the gate before this is counted in `kick_in_flight`. */
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
+                self.sleep_drained.store(false, Ordering::Release);
             }
             let (jobs, queues) = self.work_left();
             if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
