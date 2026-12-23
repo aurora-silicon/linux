@@ -2148,6 +2148,163 @@ static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+/* A processor with an HDMI output and one USB-C route, whose sleep the watch follows. */
+struct dcp_test_v27_hdmi_ctx {
+	struct apple_dcp dcp;
+	struct dcp_v27_sleep sleep;
+	struct apple_dcp_typec_route route;
+	enum dcp_sleep_hdmi_state state;
+	bool claim_ret;
+	unsigned int claims;
+	int hpd;
+};
+
+static int dcp_test_v27_hdmi_hpd_stub(struct apple_dcp *dcp)
+{
+	return container_of(dcp, struct dcp_test_v27_hdmi_ctx, dcp)->hpd;
+}
+
+static enum dcp_sleep_hdmi_state dcp_test_v27_hdmi_state_stub(struct apple_dcp *dcp)
+{
+	return container_of(dcp, struct dcp_test_v27_hdmi_ctx, dcp)->state;
+}
+
+static bool dcp_test_v27_hdmi_claim_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_hdmi_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_hdmi_ctx, dcp);
+
+	ctx->claims++;
+	return ctx->claim_ret;
+}
+
+/*
+ * An HDMI display that only waits for the processor a USB-C display had does not refuse the
+ * sleep. One that came in without the release or the wait accounting for it does, and so
+ * does a USB-C cable.
+ */
+static void dcp_v27_sleep_hdmi_wait_cabled(struct kunit *test)
+{
+	struct dcp_test_v27_hdmi_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp = &ctx->dcp;
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_test_v27_hdmi_hpd_stub);
+
+	/* No HDMI output: only the USB-C cable counts. */
+	ctx->hpd = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_cabled(dcp));
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_cabled(dcp));
+	dcp->typec_cable_connected = false;
+
+	/* Never dereferenced: the HPD read is stubbed. */
+	dcp->hdmi_hpd = (struct gpio_desc *)dcp;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_cabled(dcp));
+	ctx->hpd = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_cabled(dcp));
+	ctx->hpd = 1;
+
+	/* Released for the sleep. */
+	dcp->sleep_v27_hdmi = true;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_cabled(dcp));
+	dcp->sleep_v27_hdmi = false;
+
+	/* Waiting: the USB-C display that had the processor was released. */
+	dcp->sleep_hdmi_route = &ctx->route;
+	KUNIT_EXPECT_FALSE(test, dcp_v27_ext_cabled(dcp));
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_cabled(dcp));
+	dcp->typec_cable_connected = false;
+	/* Driven after all: it does not wait. */
+	dcp->dptxport[0].connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_v27_ext_cabled(dcp));
+}
+
+/* One poll of the watch. Its work is disabled, so that it never runs by itself. */
+static void dcp_test_v27_watch_poll(struct dcp_test_v27_hdmi_ctx *ctx,
+				    enum dcp_sleep_hdmi_state state)
+{
+	ctx->state = state;
+	dcp_v27_ext_watch(&ctx->sleep.ext_watch.work);
+}
+
+static void dcp_test_v27_watch_reset(struct dcp_test_v27_hdmi_ctx *ctx, bool claim_ret)
+{
+	ctx->claims = 0;
+	ctx->claim_ret = claim_ret;
+	ctx->sleep.ext_hdmi = false;
+	ctx->sleep.ext_polls = 0;
+	ctx->sleep.ext_free = 0;
+}
+
+/* After the wake: when the waiting HDMI display gets the processor, and when it does not. */
+static void dcp_v27_sleep_hdmi_wait_watch(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-v27-hdmi-wait-test");
+	struct dcp_test_v27_hdmi_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct dcp_v27_sleep *s;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	s = &ctx->sleep;
+	s->dcp = &ctx->dcp;
+	s->phase = V27_LIVE;
+	ctx->dcp.dev = dev;
+	ctx->dcp.sleep_v27 = s;
+	INIT_DELAYED_WORK(&s->ext_watch, dcp_v27_ext_watch);
+	disable_delayed_work(&s->ext_watch);
+	kunit_activate_static_stub(test, dcp_fabric_sleep_hdmi_state,
+				   dcp_test_v27_hdmi_state_stub);
+	kunit_activate_static_stub(test, dcp_fabric_sleep_hdmi_claim,
+				   dcp_test_v27_hdmi_claim_stub);
+
+	/* The USB-C display is gone: the HDMI display is connected once that is certain. */
+	dcp_test_v27_watch_reset(ctx, true);
+	for (i = 1; i < V27_EXT_FREE_POLLS; i++)
+		dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_FREE);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 0U);
+	/* The port was only being set up again: the count starts anew. */
+	dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_WAITS);
+	for (i = 1; i < V27_EXT_FREE_POLLS; i++)
+		dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_FREE);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 0U);
+	KUNIT_EXPECT_FALSE(test, s->ext_hdmi);
+	dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_FREE);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 1U);
+	/* From here on the watch follows the HDMI display, for its full time. */
+	KUNIT_EXPECT_TRUE(test, s->ext_hdmi);
+	KUNIT_EXPECT_EQ(test, s->ext_polls, 0U);
+
+	/* The port says nothing certain: the HDMI display does not wait beyond the watch. */
+	dcp_test_v27_watch_reset(ctx, true);
+	for (i = 1; i < V27_EXT_WATCH_POLLS; i++)
+		dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_WAITS);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 0U);
+	dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_WAITS);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 1U);
+	KUNIT_EXPECT_TRUE(test, s->ext_hdmi);
+
+	/* The HDMI display is gone as well: the watch goes on for the USB-C display. */
+	dcp_test_v27_watch_reset(ctx, false);
+	for (i = 0; i < V27_EXT_FREE_POLLS; i++)
+		dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_FREE);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 1U);
+	KUNIT_EXPECT_FALSE(test, s->ext_hdmi);
+	KUNIT_EXPECT_EQ(test, s->ext_polls, (unsigned int)V27_EXT_FREE_POLLS);
+
+	/* No HDMI display waits, or the USB-C display has its processor again: no claim. */
+	dcp_test_v27_watch_reset(ctx, true);
+	for (i = 1; i < V27_EXT_WATCH_POLLS; i++)
+		dcp_test_v27_watch_poll(ctx, DCP_SLEEP_HDMI_NONE);
+	KUNIT_EXPECT_EQ(test, ctx->claims, 0U);
+	KUNIT_EXPECT_FALSE(test, s->ext_hdmi);
+}
+#endif
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -2174,6 +2331,8 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_v27_sleep_hdmi_wait_cabled),
+	KUNIT_CASE(dcp_v27_sleep_hdmi_wait_watch),
 #endif
 	{}
 };

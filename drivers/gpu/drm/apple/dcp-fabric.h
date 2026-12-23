@@ -171,6 +171,21 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_sleep_withdraw(struct apple_dcp *dcp, s64 ms[2]);
 void dcp_fabric_sleep_done(struct apple_dcp *dcp);
+
+/* An HDMI display that waited for a pipeline whose USB-C display a sleep released. */
+enum dcp_sleep_hdmi_state {
+	/* None waits, or the pipeline has a display again. */
+	DCP_SLEEP_HDMI_NONE,
+	/* The USB-C display has not returned, but still may. */
+	DCP_SLEEP_HDMI_WAITS,
+	/* The USB-C port shows no display, or its display has another pipeline. */
+	DCP_SLEEP_HDMI_FREE,
+};
+
+bool dcp_fabric_sleep_hdmi_waits(struct apple_dcp *dcp);
+enum dcp_sleep_hdmi_state dcp_fabric_sleep_hdmi_state(struct apple_dcp *dcp);
+bool dcp_fabric_sleep_hdmi_claim(struct apple_dcp *dcp);
+void dcp_fabric_sleep_hdmi_drop(struct apple_dcp *dcp);
 void dcp_typec_routes_disable(struct apple_dcp *dcp);
 void dcp_typec_routes_disable_dev(struct device *dev);
 const char *dcp_typec_route_supplier_disabled(struct device *dev, const char *name);
