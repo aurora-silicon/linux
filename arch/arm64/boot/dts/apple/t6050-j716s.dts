@@ -870,3 +870,5 @@
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
 
 #include "t6050-qspi-nvram.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

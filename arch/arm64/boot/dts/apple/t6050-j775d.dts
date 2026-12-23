@@ -787,3 +787,5 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+#include "t6050-desktop-wake-reasons.dtsi"

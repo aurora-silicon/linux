@@ -6127,3 +6127,5 @@
 };
 
 #include "t6050-cpu-thermal.dtsi"
+
+#include "t6050-desktop-wake-reasons.dtsi"

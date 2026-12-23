@@ -373,6 +373,7 @@
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
