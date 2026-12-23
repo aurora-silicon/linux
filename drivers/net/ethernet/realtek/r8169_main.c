@@ -2078,6 +2078,9 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 {
 	struct rtl8169_private *tp = netdev_priv(dev);
 
+	if (tp->num_rx_rings == 1)
+		features &= ~NETIF_F_RXHASH;
+
 	if (dev->mtu <= ETH_DATA_LEN)
 		return features;
 
@@ -6385,7 +6388,7 @@ rtl8169_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
 	netdev_stats_to_stats64(stats, &dev->stats);
 	dev_fetch_sw_netstats(stats, dev->tstats);
 
-	for (int i = 0; i < tp->num_rx_rings; i++) {
+	for (int i = 0; i < tp->hw_supp_num_rx_queues; i++) {
 		u64 errors, dropped, length_errors, crc_errors, multicast;
 		struct rtl8169_rx_ring *ring = &tp->rx_ring[i];
 		unsigned int start;
@@ -7276,9 +7279,15 @@ static int rtl8127_set_channels(struct net_device *dev, struct ethtool_channels 
 	if (netif_running(dev))
 		return -EBUSY;
 	if (ch->combined_count || ch->other_count != 1 ||
-	    ch->rx_count != tp->num_rx_rings ||
+	    !is_power_of_2(ch->rx_count) || ch->rx_count > tp->hw_supp_num_rx_queues ||
 	    !is_power_of_2(ch->tx_count) || ch->tx_count > dev->num_tx_queues)
 		return -EINVAL;
+
+	/* Never silently redirect an explicitly configured bucket. */
+	if (ch->rx_count < tp->num_rx_rings && netif_is_rxfh_configured(dev))
+		for (int i = 0; i < tp->rss_data->hw_supp_indir_tbl_entries; i++)
+			if (tp->rss_data->rss_indir_tbl[i] >= ch->rx_count)
+				return -EINVAL;
 
 	err = netif_set_real_num_queues(dev, ch->tx_count, ch->rx_count);
 	if (err)
@@ -7286,8 +7295,14 @@ static int rtl8127_set_channels(struct net_device *dev, struct ethtool_channels 
 
 	r8169_del_napi(tp);
 	tp->num_tx_rings = ch->tx_count;
+	tp->num_rx_rings = ch->rx_count;
+	tp->init_rx_desc_type = ch->rx_count > 1 ? RX_DESC_TYPE_RSS : RX_DESC_TYPE_DEFAULT;
+	if (!netif_is_rxfh_configured(dev))
+		rtl8127_default_indir(tp);
 	rtl_set_irq_mask(tp);
 	r8169_init_napi(tp);
+	netdev_update_features(dev);
+
 	return 0;
 }
 
@@ -7505,7 +7520,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	dev->vlan_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_TSO;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 
-	if (rtl_hw_support_rss(tp) && tp->num_rx_rings > 1) {
+	if (rtl_hw_support_rss(tp) && tp->irq_nvecs > 1) {
 		dev->hw_features |= NETIF_F_RXHASH;
 		dev->features |= NETIF_F_RXHASH;
 	}
@@ -7598,13 +7613,13 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_destroy_phylink;
 	}
 
-	tp->rx_ring = kzalloc_objs(struct rtl8169_rx_ring, tp->num_rx_rings);
+	tp->rx_ring = kzalloc_objs(struct rtl8169_rx_ring, tp->hw_supp_num_rx_queues);
 	if (!tp->rx_ring) {
 		rc = -ENOMEM;
 		goto err_destroy_phylink;
 	}
 
-	for (int i = 0; i < tp->num_rx_rings; i++)
+	for (int i = 0; i < tp->hw_supp_num_rx_queues; i++)
 		u64_stats_init(&tp->rx_ring[i].stats.syncp);
 
 	tp->rtl8169_napi = kzalloc_objs(struct napi_struct, tp->irq_nvecs);
