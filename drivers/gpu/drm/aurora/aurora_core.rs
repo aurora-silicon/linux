@@ -4010,12 +4010,6 @@ mod tests {
             pick(true, &[(2, 3)], false) => Some(0));
     }
 
-    #[test] fn test_sksm_graph_from_worker() {
-        use queue::sksm_graph_from_worker as f;
-        checks!(f(false, false, true), !f(false, false, false), !f(false, true, true),
-            !f(false, true, false), !f(true, false, true), !f(true, false, false));
-    }
-
     #[test] fn test_wc_fw_obj_no_clean() {
         let mut buf = [0u8; 256];
         let p = buf.as_mut_ptr();

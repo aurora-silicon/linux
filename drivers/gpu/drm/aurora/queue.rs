@@ -588,10 +588,6 @@ pub(crate) fn compute_channel(
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sksm_graph_from_worker(
-    classic: bool, has_graph: bool, from_kick: bool,
-) -> bool { !classic && !has_graph && from_kick }
 pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
