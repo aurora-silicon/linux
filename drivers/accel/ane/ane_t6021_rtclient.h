@@ -21,9 +21,6 @@
 
 #include "ane_fw_platform.h"
 #include "ane_fw_protocol.h"
-#include "ane_h16_pending.h"
-#include "ane_h16_protocol.h"
-#include "ane_h16_resources.h"
 #include "ane_stats.h"
 #include "ane_t6021.h"
 #include "ane_t6021_boot.h"
@@ -80,20 +77,6 @@ struct ane_t6021_sec_copy;
 
 struct ane_t6021_fd;
 struct ane_rtclient_restart;
-
-/* Populated only by an original-container loader and decoded process reply.
- * Those interfaces remain refused until their complete wire contract exists.
- * The firmware mutex protects this list and every pending UUID operation.
- */
-struct ane_h16_process {
-	struct list_head node;
-	struct list_head owner_node;
-	struct ane_h16_hwx_snapshot original;
-	struct ane_h16_request_key key;
-	struct ane_h16_resource resources[ANE_H16_LEGACY_SURFACES];
-	struct ane_legacy_buffer mappings[ANE_H16_LEGACY_SURFACES];
-	u32 resource_count;
-};
 
 /* Retain every old arena until a fresh firmware boot is validated. */
 struct ane_rtclient_retired {
@@ -184,12 +167,7 @@ struct ane_rtclient {
 	/* ChMan descriptor table validated against the 'IPC ' surface. */
 	bool chman_ok;
 	struct ane_fw_channel channels[ANE_FW_CHANNELS];
-	u8 channel_snapshot[ANE_FW_TABLE_SIZE];
-	u64 channel_table_offset;
-	struct ane_h16_pending_table pending;
-	struct ane_h16_pending *waiting;
 	u64 call_cookie; /* current legacy CALL, under ane_t6021_fw_lock */
-	struct list_head h16_processes;
 	struct ane_legacy_buffer *legacy_buffers;
 	u32 legacy_allocated;	/* high-water mark of the table */
 	u32 legacy_live;	/* slots in use now */
@@ -223,7 +201,6 @@ struct ane_rtclient {
  */
 struct ane_t6021_fd {
 	struct list_head bos;
-	struct list_head h16_processes;
 	/* H14 programs this file loaded; under ane_t6021_fw_lock. */
 	struct ane_t6021_fdprogs progs;
 };

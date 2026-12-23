@@ -138,7 +138,7 @@ static int ane_rtclient_pwgate_add(struct ane_rtclient *ane,
 {
 	int ret;
 
-	if ((!ane->soc->pwgate_off && ane->soc->platform) || pd->pwgate_nb_added)
+	if (pd->pwgate_nb_added)
 		return 0;
 	if (ane->soc->pwgate_off && !pd->pwgate_base) {
 		pd->pwgate_base = of_iomap(ane->dev->of_node, 2);
@@ -586,7 +586,6 @@ static int ane_rtclient_rs_boot(void *ctx)
 	ane->legacy_malloc_cursor = 0;
 	memset(ane->legacy_cmd_cursor, 0, sizeof(ane->legacy_cmd_cursor));
 	memset(ane->channels, 0, sizeof(ane->channels));
-	memset(ane->channel_snapshot, 0, sizeof(ane->channel_snapshot));
 	ane->cmd_buf = NULL;
 	ane->chman_ok = false;
 	ane->held = false;

@@ -371,7 +371,6 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	if (!ane->legacy_buffers)
 		return -ENOMEM;
 	ane->dev = dev;
-	INIT_LIST_HEAD(&ane->h16_processes);
 	ane->soc = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, ane);
 	INIT_DELAYED_WORK(&ane->poll_work, ane_rtclient_post_boot);
@@ -766,9 +765,8 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 			drm_debugfs_add_file(&adrm->drm, "ane_timeline",
 					     ane_timeline_show,
 					     &ane->stats_ring);
-		if (!ane->soc->platform)
-			drm_debugfs_add_file(&adrm->drm, "fw_memory",
-					     ane_t6021_fw_memory_show, ane);
+		drm_debugfs_add_file(&adrm->drm, "fw_memory",
+				     ane_t6021_fw_memory_show, ane);
 		drmret = drm_dev_register(&adrm->drm, 0);
 		if (!drmret)
 			ane->registered = true;
