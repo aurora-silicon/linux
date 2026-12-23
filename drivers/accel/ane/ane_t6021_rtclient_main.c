@@ -36,9 +36,8 @@
  *  - non-posted MMIO (DT "nonposted-mmio" -> IORESOURCE_MEM_NONPOSTED)
  *    is mandatory throughout the ANE aperture; posted writel hangs the
  *    machine.
- *  - Firmware alias: the staged copy (own memory, default) or, with
- *    fw_alias_reserved=1, the iBoot-reserved SEG0/SEGi phys
- *    is aliased at the latched RVBAR entry; the subsequent kernel writes
+ *  - Firmware alias: the staged copy (own memory) is aliased at the
+ *    latched RVBAR entry; the subsequent kernel writes
  *    into the entry region translate through dart-ane0 instead of
  *    faulting.
  */
@@ -3884,18 +3883,6 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	u64 rvbar;
 	int cfg_err = 0;
 	int ret;
-
-	if (!ane_t6021_fwload_options_ok()) {
-		dev_err(dev,
-			"invalid firmware RAM-grant options; refusing before power access\n");
-		return -EINVAL;
-	}
-
-	if (!ane_t6021_fwload_placement_ok(dev)) {
-		dev_err(dev,
-			"fw_alias_reserved=1, but no no-map /reserved-memory node covers the iBoot firmware windows (this aura does not reserve them); refusing before power access, ANE off\n");
-		return -ENODEV;
-	}
 
 	ret = ane_t6021_fwload_check(dev);
 	/*
