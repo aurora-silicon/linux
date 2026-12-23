@@ -660,19 +660,62 @@ static void apple_nvme_rtkit_crashed(void *cookie, const void *crashlog, size_t 
 	spin_unlock_irqrestore(&anv->event_lock, flags);
 }
 
-static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
-						struct apple_rtkit_shmem *bfr)
+static bool apple_nvme_sart_inherited(struct apple_nvme *anv, phys_addr_t paddr,
+				      size_t size)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_sart_inherited, anv, paddr, size);
+
+	return apple_sart_is_inherited_region(anv->sart, paddr, size);
+}
+
+/* The coprocessor chose this range: nothing about it can be trusted. */
+static bool apple_nvme_inherited_range_valid(struct apple_nvme *anv,
+					     struct apple_rtkit_shmem *bfr)
 {
 	phys_addr_t last;
-	unsigned long pfn, last_pfn;
 
-	if (!anv->inherited_rtkit || !bfr->size ||
-	    check_add_overflow((phys_addr_t)bfr->iova,
-			       (phys_addr_t)bfr->size - 1, &last) ||
-	    !IS_ALIGNED(bfr->iova, dma_get_cache_alignment()) ||
-	    !IS_ALIGNED(bfr->size, dma_get_cache_alignment()) ||
-	    !apple_sart_is_inherited_region(anv->sart, bfr->iova, bfr->size))
-		return false;
+	return anv->inherited_rtkit && bfr->size &&
+	       !check_add_overflow((phys_addr_t)bfr->iova,
+				   (phys_addr_t)bfr->size - 1, &last) &&
+	       IS_ALIGNED(bfr->iova, dma_get_cache_alignment()) &&
+	       IS_ALIGNED(bfr->size, dma_get_cache_alignment()) &&
+	       apple_nvme_sart_inherited(anv, bfr->iova, bfr->size);
+}
+
+/* DRAM the kernel knows of, but neither maps nor allocates from. */
+static bool apple_nvme_pfn_is_nomap(unsigned long pfn)
+{
+	phys_addr_t page = PFN_PHYS(pfn);
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_nvme_pfn_is_nomap, pfn);
+
+	return pfn_valid(pfn) && PageReserved(pfn_to_page(pfn)) &&
+	       region_intersects(page, PAGE_SIZE, IORESOURCE_SYSTEM_RAM,
+				 IORES_DESC_NONE) == REGION_DISJOINT &&
+	       region_intersects(page, PAGE_SIZE, IORESOURCE_MEM,
+				 IORES_DESC_NONE) == REGION_INTERSECTS;
+}
+
+/*
+ * With EFI, the boot loader's reservations are nomap: outside System RAM and the
+ * linear map. A mapping covers whole pages, so each page touched must be nomap.
+ */
+static bool apple_nvme_inherited_range_nomap(struct apple_rtkit_shmem *bfr)
+{
+	unsigned long last_pfn = PHYS_PFN(bfr->iova + bfr->size - 1);
+	unsigned long pfn;
+
+	for (pfn = PHYS_PFN(bfr->iova); pfn <= last_pfn; pfn++) {
+		if (!apple_nvme_pfn_is_nomap(pfn))
+			return false;
+	}
+	return true;
+}
+
+static bool apple_nvme_inherited_range_ram(struct apple_rtkit_shmem *bfr)
+{
+	unsigned long last_pfn = PHYS_PFN(bfr->iova + bfr->size - 1);
+	unsigned long pfn;
 
 	/*
 	 * A range property or a partial System RAM intersection does not prove
@@ -682,7 +725,6 @@ static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
 	if (region_intersects(bfr->iova, bfr->size, IORESOURCE_SYSTEM_RAM,
 			      IORES_DESC_NONE) != REGION_INTERSECTS)
 		return false;
-	last_pfn = PHYS_PFN(last);
 	for (pfn = PHYS_PFN(bfr->iova); pfn <= last_pfn; pfn++) {
 		struct page *page;
 
@@ -699,6 +741,8 @@ static bool apple_nvme_in_inherited_rtkit_range(struct apple_nvme *anv,
 /* A retained DMA mapping must also retain its device context. */
 struct apple_nvme_rtkit_mapping {
 	struct device *dev;
+	/* Outside the linear map: no DMA mapping, and nothing to synchronize. */
+	bool nomap;
 };
 
 static int apple_nvme_sart_dma_setup(void *cookie,
@@ -715,12 +759,26 @@ static int apple_nvme_sart_dma_setup(void *cookie,
 		struct apple_nvme_rtkit_mapping *mapping;
 		dma_addr_t dma;
 		void *buffer;
+		bool nomap;
 
-		if (!apple_nvme_in_inherited_rtkit_range(anv, bfr))
+		if (!apple_nvme_inherited_range_valid(anv, bfr))
+			return -EINVAL;
+		nomap = apple_nvme_inherited_range_nomap(bfr);
+		if (!nomap && !apple_nvme_inherited_range_ram(bfr))
 			return -EINVAL;
 		mapping = kzalloc_obj(*mapping);
 		if (!mapping)
 			return -ENOMEM;
+		if (nomap) {
+			/* Uncached: the DMA API cannot do cache maintenance here. */
+			buffer = memremap(bfr->iova, bfr->size, MEMREMAP_WC);
+			if (!buffer) {
+				kfree(mapping);
+				return -ENOMEM;
+			}
+			mapping->nomap = true;
+			goto mapped;
+		}
 		buffer = memremap(bfr->iova, bfr->size, MEMREMAP_WB);
 		if (!buffer) {
 			kfree(mapping);
@@ -745,10 +803,11 @@ static int apple_nvme_sart_dma_setup(void *cookie,
 			goto unmap_buffer;
 		}
 		dma_sync_single_for_device(anv->dev, dma, bfr->size, DMA_FROM_DEVICE);
+mapped:
 		mapping->dev = get_device(anv->dev);
 		bfr->buffer = buffer;
 		bfr->is_mapped = true;
-		bfr->needs_dma_sync = true;
+		bfr->needs_dma_sync = !nomap;
 		bfr->private = mapping;
 		return 0;
 
@@ -783,7 +842,9 @@ static void apple_nvme_shmem_free(struct apple_nvme *anv,
 	struct apple_nvme_rtkit_mapping *mapping = bfr->private;
 
 	if (mapping) {
-		dma_unmap_single(mapping->dev, bfr->iova, bfr->size, DMA_FROM_DEVICE);
+		if (!mapping->nomap)
+			dma_unmap_single(mapping->dev, bfr->iova, bfr->size,
+					 DMA_FROM_DEVICE);
 		memunmap(bfr->buffer);
 		put_device(mapping->dev);
 		kfree(mapping);
