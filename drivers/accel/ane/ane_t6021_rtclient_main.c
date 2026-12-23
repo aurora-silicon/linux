@@ -3998,8 +3998,6 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 		}
 		a->dev = dev;
 		a->base[ANE_T6021_REG_ENGINE] = ane->engine;
-		a->irq = -1;
-		a->power_gated = true;
 		ane->fw = a;
 
 		dev_dbg(dev, "BOOT-PHASE fwload stage+alias begin\n");
