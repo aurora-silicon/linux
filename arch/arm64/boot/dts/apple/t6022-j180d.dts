@@ -611,6 +611,13 @@
 			#address-cells = <0x03>;
 			#size-cells = <0x02>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00 0 0 0 0>,
+					<0 0 0 2 &port_ge00 0 0 0 1>,
+					<0 0 0 3 &port_ge00 0 0 0 2>,
+					<0 0 0 4 &port_ge00 0 0 0 3>;
 		};
 
 		/* pci-slot2-dsp, PCIe slot-2 */
@@ -623,6 +630,13 @@
 			#address-cells = <0x03>;
 			#size-cells = <0x02>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00 0 0 0 1>,
+					<0 0 0 2 &port_ge00 0 0 0 2>,
+					<0 0 0 3 &port_ge00 0 0 0 3>,
+					<0 0 0 4 &port_ge00 0 0 0 0>;
 		};
 
 		/* pci-slot3-dsp, PCIe slot-3 */
@@ -635,6 +649,13 @@
 			#address-cells = <0x03>;
 			#size-cells = <0x02>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00 0 0 0 2>,
+					<0 0 0 2 &port_ge00 0 0 0 3>,
+					<0 0 0 3 &port_ge00 0 0 0 0>,
+					<0 0 0 4 &port_ge00 0 0 0 1>;
 		};
 
 		/* pci-slot4-dsp, PCIe slot-4 */
@@ -647,6 +668,13 @@
 			#address-cells = <0x03>;
 			#size-cells = <0x02>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00 0 0 0 3>,
+					<0 0 0 2 &port_ge00 0 0 0 0>,
+					<0 0 0 3 &port_ge00 0 0 0 1>,
+					<0 0 0 4 &port_ge00 0 0 0 2>;
 		};
 
 		/* pci-slot5-dsp, PCIe slot-5 */
@@ -659,6 +687,13 @@
 			#address-cells = <0x03>;
 			#size-cells = <0x02>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00 0 0 0 0>,
+					<0 0 0 2 &port_ge00 0 0 0 1>,
+					<0 0 0 3 &port_ge00 0 0 0 2>,
+					<0 0 0 4 &port_ge00 0 0 0 3>;
 		};
 
 	};
@@ -894,6 +929,13 @@
 			#address-cells = <3>;
 			#size-cells = <2>;
 			ranges;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port_ge00_die1 0 0 0 2>,
+					<0 0 0 2 &port_ge00_die1 0 0 0 3>,
+					<0 0 0 3 &port_ge00_die1 0 0 0 0>,
+					<0 0 0 4 &port_ge00_die1 0 0 0 1>;
 		};
 	};
 };
