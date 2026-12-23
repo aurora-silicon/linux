@@ -386,11 +386,6 @@ impl ForeignTsWriters {
         self.prune();
         core::array::from_fn(|i| self.fences[i].clone())
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn has_pending(&mut self) -> bool {
-        self.prune();
-        self.fences.iter().any(Option::is_some)
-    }
 }
 
 pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[DecodedCmd]) -> bool {
@@ -597,10 +592,6 @@ pub(crate) fn compute_channel(
 pub(crate) const fn sksm_graph_from_worker(
     classic: bool, has_graph: bool, from_kick: bool,
 ) -> bool { !classic && !has_graph && from_kick }
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sksm_render_claim_at_kick(
-    classic: bool, has_graph: bool, has_claim: bool,
-) -> bool { !classic && !has_graph && !has_claim }
 pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
@@ -1008,27 +999,8 @@ pub(crate) fn find_live_render_overlap(
         .max_by_key(|(_, e)| e.seq).map(|(p, e)| (p, e.fs_kick, e.ord))
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sibling_claim_at_kick(
-    computes: bool, channels: usize, bound: usize, has_claim: bool,
-) -> bool { computes && bound < channels && !has_claim }
 pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool) -> bool {
     !has_pair && !has_claim
-}
-
-#[cfg(CONFIG_KUNIT)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SiblingBind {
-    ClaimAndKeep,
-    Bind,
-    NoSibling,
-}
-
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBind {
-    if from_kick {
-        SiblingBind::ClaimAndKeep
-    } else if has_claim { SiblingBind::Bind } else { SiblingBind::NoSibling }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1694,11 +1666,6 @@ pub(crate) enum PoolWait<F> {
     Retire(F),
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn needs_sksm_pool_retire(is_classic: bool, covers: bool) -> bool {
-    !is_classic && !covers
-}
-
 pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     match (from_kick, retire) {
         (true, _) => PoolWait::KeepForWorker,
@@ -1751,15 +1718,6 @@ pub(crate) fn pool_keep<F>(
     }
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
-    match grown {
-        Ok(()) => Ok(Some(())),
-        Err(e) if e == ENOSPC => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// Whether render graphs of this GPU grow their USC render pool to the GPU-shape floor instead
 /// of keeping the fixed 44-block pool in their slot: G17P parts with more than two clusters
 /// (T6041). Four-cluster tiling runs vertex work on every cluster beside fragment work; with 44
@@ -1789,10 +1747,6 @@ pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     Ok(())
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const POOL_VA_LIMIT_NS: u64 = 30_000_000_000;
 /// Idle window after which an open G17P compute queue's grown lower-VA pool is vacated.
 pub(crate) const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
 /// How long a G17P pool placement that found the pool window full waits for another client's
@@ -1848,10 +1802,6 @@ enum Install {
     Pending(Option<Fence>),
 }
 
-#[cfg(CONFIG_KUNIT)]
-pub(crate) const fn render_sibling_claim_at_kick(
-    renders: bool, pairs: usize, claimed: bool, bound: bool, has_claim: bool,
-) -> bool { renders && pairs > 1 && claimed && !bound && !has_claim }
 pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
     if is_m5 { 64 } else { 32 }
 }
@@ -7673,11 +7623,6 @@ impl<T> Fifo<T> {
         self.head += 1;
         v
     }
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) fn take_all(&mut self) -> impl Iterator<Item = T> {
-        self.head = 0;
-        core::mem::take(&mut self.slots).into_iter().flatten()
-    }
 }
 
 const ABANDON_GRACE_NS: u64 = 2_000_000;
@@ -7687,7 +7632,7 @@ const REPLAY_STALL_NS: u64 = 10_000_000_000;
 /// Tier 3 kicks submit synchronously: an empty backlog pass always ends idle.
 const TIER3_EMPTY_BACKLOG_NEXT: Next = Next::Idle;
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn tier3_empty_backlog_terminates() -> bool {
     matches!(TIER3_EMPTY_BACKLOG_NEXT, Next::Idle)
 }

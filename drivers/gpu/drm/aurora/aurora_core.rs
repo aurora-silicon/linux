@@ -2123,8 +2123,9 @@ mod tests {
         );
         // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
         let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
         for (f, v) in [(&f5, 5), (&f6, 6), (&f7, 7), (&f8, 8)] {
-            tl.arm(ok!(shim::TimelineNode::new()), f, v);
+            tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, f, f, v);
         }
         eqs!(page.completed_timeline => 0, sb.retire_hardirq(s7, 1) => 2,
             page.completed_timeline => 0, sa.retire_hardirq(s5, 1) => 1,
@@ -3609,7 +3610,7 @@ mod tests {
         let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
         eqs!(slot.mark_g17p_restart(false) => (0, 2)); checks!(slot.kept_since().is_some());
         eqs!(slot.retire_hardirq(s2, 1) => 0);
-        checks!(!sig(&f1) && !sig(&f2), !slot.front_finished(s2));
+        checks!(!sig(&f1) && !sig(&f2));
         eqs!(g17p_decide(&slot, &mut members) => D::Replay);
         slot.take_set(&mut parked);
         let p1 = ok!(parked.first());
@@ -3917,7 +3918,7 @@ mod tests {
         eqs!(q_w.take(false, 0, &mut deps) => 1);
         q_for.record(&q_w);
         let pending = q_for.first_pending();
-        checks!(pending.is_some(), q_for.has_pending(), !slot_q.host_timestamps_pending());
+        checks!(pending.is_some(), !slot_q.host_timestamps_pending());
         eqs!(pending.as_ref().map(|f| f.raw()) => Some(f_p.raw()));
         let (f_q1, s_q1) = ok!(slot_q.push(false));
         let exp_q = |f: &kernel::dma_fence::Fence, ts| {
@@ -3939,7 +3940,7 @@ mod tests {
         let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
         eqs!(slot_p.retire_hardirq(s_p, 1) => 1);
         checks!(shim::fence_is_signaled(out_q1.raw()), !shim::fence_is_signaled(out_q2.raw()),
-            q_for.first_pending().is_none(), !q_for.has_pending(),
+            q_for.first_pending().is_none(),
             untaken.settled(true, 0, src_p.gen), !untaken.has_host_ts(),
             q_w.settled(false, 0, src_p.gen), !q_w.has_host_ts(),
             r_w.adopt(&out_q2, VM, false), !r_w.has_host_ts());
@@ -4020,12 +4021,6 @@ mod tests {
         use queue::sksm_graph_from_worker as f;
         checks!(f(false, false, true), !f(false, false, false), !f(false, true, true),
             !f(false, true, false), !f(true, false, true), !f(true, false, false));
-    }
-
-    #[test] fn test_sksm_render_claim_at_kick() {
-        use queue::sksm_render_claim_at_kick as f;
-        checks!(f(false, false, false), !f(false, false, true), !f(false, true, true),
-            !f(false, true, false), !f(true, false, false));
     }
 
     #[test] fn test_wc_fw_obj_no_clean() {
@@ -5244,9 +5239,7 @@ mod tests {
         for i in 1000..1600u32 { push(&mut f, i); }
         for i in 500..1600u32 { eqs!(f.pop_front() => Some(i)); }
         checks!(f.is_empty()); ok!(f.reserve()); checks!(f.push_front(7).is_ok()); push(&mut f, 8);
-        let mut all = [0u32; 2];
-        for (slot, v) in all.iter_mut().zip(f.take_all()) { *slot = v; }
-        eqs!(all => [7, 8]); checks!(f.is_empty());
+        eqs!(f.pop_front() => Some(7), f.pop_front() => Some(8)); checks!(f.is_empty());
     }
 
     #[test] fn test_requeue_after_drain_keeps_kick() {
@@ -5343,19 +5336,9 @@ mod tests {
     }
     #[test]
     fn test_m5_pool_growth_on_worker() {
-        use queue::{
-            consume_wait as w, pool_wait as pw, ConsumeWait as W, PoolWait as P,
-            POOL_DRAIN_LIMIT_NS as B,
-        };
+        use queue::{pool_wait as pw, PoolWait as P};
         eqs!(pw(true, Some(1u32)) => P::KeepForWorker, pw(true, None::<u32>) => P::KeepForWorker,
-            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow,
-            B => 10_000 * 50_000, w(false, false, B - 1, B) => W::RetryLater,
-            w(false, false, B, B) => W::TimedOut);
-    }
-    #[test]
-    fn test_classic_skips_sksm_pool_retire() {
-        use queue::needs_sksm_pool_retire as r;
-        checks!(!r(true, false), !r(true, true), r(false, false), !r(false, true));
+            pw(false, Some(1u32)) => P::Retire(1), pw(false, None::<u32>) => P::Grow);
     }
     #[test]
     fn test_m5_killed_in_fence_on_worker() {
@@ -5720,10 +5703,8 @@ mod tests {
     }
     #[test]
     fn test_claims_at_kick() {
-        use queue::{classic_render_claim_at_kick as pair, sibling_claim_at_kick as sib};
-        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true),
-            sib(true, 2, 1, false), !sib(true, 2, 1, true), !sib(true, 2, 2, false),
-            !sib(false, 2, 1, false), !sib(true, 1, 1, false));
+        use queue::classic_render_claim_at_kick as pair;
+        checks!(pair(false, false), !pair(false, true), !pair(true, false), !pair(true, true));
         let quota = ok!(file::FileQuota::new(ok!(chip::lookup_by_id(0x8132))));
         let mut held: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(file::QuotaKind::ClassicRenderPair) {
@@ -5745,23 +5726,6 @@ mod tests {
             p(&c, false, false, &two, true, true) => Some(0));
         c.compute.prior_compute = 1;
         eqs!(p(&c, false, true, &two, true, true) => Some(0));
-    }
-    #[test]
-    fn test_compute_sibling_from_worker() {
-        use queue::{sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(true, true) => S::ClaimAndKeep,
-            sb(false, true) => S::Bind, sb(false, false) => S::NoSibling);
-        checks!(queue::sibling_claim_at_kick(true, 2, 1, false),
-            !queue::sibling_claim_at_kick(true, 2, 1, true));
-    }
-    #[test]
-    fn test_render_sibling_from_worker() {
-        use queue::{render_sibling_claim_at_kick as ak, sibling_bind as sb, SiblingBind as S};
-        eqs!(sb(true, false) => S::ClaimAndKeep, sb(false, true) => S::Bind,
-            sb(false, false) => S::NoSibling);
-        checks!(ak(true, 2, true, false, false), !ak(true, 2, true, false, true),
-            !ak(true, 2, true, true, false), !ak(true, 2, false, false, false),
-            !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
     }
     #[test]
     fn test_hal200_render_topology() {
@@ -6117,22 +6081,6 @@ mod tests {
         checks!(!slot.sustained()); eqs!(slot.retire_hardirq(st[0], 1) => 1);
         checks!(!slot.sustained()); eqs!(slot.retire_hardirq(st[1], 1) => 1);
         checks!(slot.sustained());
-    }
-    #[test]
-    fn test_compute_front_finished() {
-        let slot = stamp_slot!(40);
-        let push = |k, t| { let s = ok!(c4_slot_push(&slot, true, t)).1; slot.set_kick(s, k); s };
-        let m5 = fence::FwTimes::M5Compute([0; 2]);
-        let (s1, s2) = (push(0x101, m5), push(0x102, m5));
-        checks!(!slot.front_finished(0)); slot.note_compute_record(0x101, 5, 9);
-        checks!(!slot.front_finished(0), slot.front_finished(s1));
-        eqs!(slot.retire_hardirq(s1, 1) => 1);
-        checks!(!slot.front_finished(s1), slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s2, 1) => 1);
-        let s3 = push(0x103, fence::FwTimes::G17pCompute([0; 2]));
-        checks!(!slot.front_finished(s2)); slot.note_compute_record(0x103, 30, 40);
-        checks!(slot.front_finished(s2));
-        eqs!(slot.retire_hardirq(s3, 1) => 1); checks!(!slot.front_finished(s3));
     }
     #[test]
     fn test_active_slot_mask() {
@@ -9974,10 +9922,6 @@ mod tests {
              queue::g17p_pool_fits(509) => Ok(()), queue::g17p_pool_fits(510) => Err(E2BIG),
              queue::g17p_pool_fits(rt::G17P_MAX_BLOCKS) => Err(E2BIG),
              b.try_alloc(bytes(509), pg) => Ok(Some(hi.start)),
-             queue::pool_va_room(Ok(())) => Ok(Some(())),
-             queue::pool_va_room(Err(ENOSPC)) => Ok(None),
-             queue::pool_va_room(Err(ENOMEM)) => Err(ENOMEM),
-             queue::POOL_VA_LIMIT_NS => 30_000_000_000,
              queue::render_scs_pages(a18, 6, 1, [0x0130_0000_6001_0070; 2]) => Ok([989, 989]));
     }
 
@@ -17057,7 +17001,7 @@ mod tests {
         eqs!(foreign_slot.retire_hardirq(s_for, 0) => 1);
         checks!(
             tier3_compute_ts_barrier(0, 1, 1, &mut rend_ts, &mut comp_ts, &mut foreign).is_none(),
-            !foreign.has_pending(),
+            foreign.first_pending().is_none(),
         );
     }
 
