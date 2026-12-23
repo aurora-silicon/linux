@@ -503,6 +503,7 @@ int dcp_peer_stop_26_6(struct apple_dcp *dcp)
 	struct apple_dcp *peer;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_stop_26_6, dcp);
 	scoped_guard(mutex, &dcp_peer_lock) {
 		peer = dcp->peer_reserved;
 		if (!peer || peer->peer_owner != dcp ||

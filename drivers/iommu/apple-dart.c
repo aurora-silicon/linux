@@ -1202,23 +1202,31 @@ static bool apple_dart_display_scanout(struct device_node *np, bool available)
  */
 static bool apple_dart_hib_defer_reimport(struct device_node *np)
 {
+	static const char *const compats[] = {
+		"apple,dcp",
+		"apple,dcpext",
+		"apple,t6000-pmp-v2",
+	};
 	struct of_phandle_args args;
+	unsigned int c;
 	int i;
 
 	if (apple_dart_display_scanout(np, true))
 		return true;
 
-	for_each_compatible_node_scoped(pmp, NULL, "apple,t6000-pmp-v2") {
-		if (!of_device_is_available(pmp))
-			continue;
-		for (i = 0; !of_parse_phandle_with_args(pmp, "iommus",
-							"#iommu-cells", i,
-							&args); i++) {
-			bool match = args.np == np;
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		for_each_compatible_node_scoped(consumer, NULL, compats[c]) {
+			if (!of_device_is_available(consumer))
+				continue;
+			for (i = 0; !of_parse_phandle_with_args(consumer, "iommus",
+								"#iommu-cells", i,
+								&args); i++) {
+				bool match = args.np == np;
 
-			of_node_put(args.np);
-			if (match)
-				return true;
+				of_node_put(args.np);
+				if (match)
+					return true;
+			}
 		}
 	}
 	return false;
