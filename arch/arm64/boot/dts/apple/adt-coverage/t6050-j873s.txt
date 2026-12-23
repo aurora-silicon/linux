@@ -1219,7 +1219,7 @@
 /arm-io/uart0/debug-console - -> /soc/serial@505200000
 /arm-io/dockchannel-uart 0x288e28000 -> MISSING
 /arm-io/qspi 0x505118000 -> /soc@200000000/spi@505118000
-/arm-io/qspi/spinor /arm-io/qspi@0x0 -> MISSING
+/arm-io/qspi/spinor /arm-io/qspi@0x0 -> /soc@200000000/spi@505118000/flash@0
 /arm-io/qspi/spinor/firmware - -> WAIVED: Firmware flash partition; parent flash hardware is inventoried separately.
 /arm-io/qspi/spinor/anvram - -> WAIVED: Firmware NVRAM partition; parent flash hardware is inventoried separately.
 /arm-io/qspi/spinor/syscfg - -> WAIVED: Firmware configuration partition; parent flash hardware is inventoried separately.

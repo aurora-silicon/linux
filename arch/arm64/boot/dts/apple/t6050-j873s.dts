@@ -37,6 +37,8 @@
 		 * describes that session through this alias, and stops the boot without it.
 		 */
 		dcpext0 = &dcpext0;
+		/* asahi-bless and the boot loader find the NVRAM partition by this alias */
+		nvram = &nvram;
 	};
 
 	chosen {
@@ -207,6 +209,8 @@
 		apple,fan-manual-control;
 	};
 };
+
+#include "t6050-qspi-nvram.dtsi"
 
 #define T6050_J873S
 /* ADT /arm-io/acio0 and acio1: rear ports 1 and 2's USB4/Thunderbolt routers (end of file) */
