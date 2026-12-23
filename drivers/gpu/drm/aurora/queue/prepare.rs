@@ -119,12 +119,72 @@ impl Queue {
             SLOT_REUSE_LIMIT_NS,
             || {
                 self.fw.log_kick_timeout(
-                    what, qid, self.vm.asid(), in_flight, (SLOT_REUSE_LIMIT_NS / 1_000_000) as u32,
+                    what, qid, self.vm.asid(), in_flight, SLOT_REUSE_LIMIT_MS,
                 );
                 ETIMEDOUT
             },
             db,
         )
+    }
+    /// Turns the timeout `e` of a wait for firmware to read items into the error to return.
+    #[inline(never)]
+    fn items_timed_out(
+        &self, stall: &mut ItemStall, slot: &StampSlot, qid: u32,
+        (prod, done): ((u32, u32), (u32, u32)), e: Error, ms: u32,
+    ) -> Error {
+        if e != ETIMEDOUT { return e; }
+        let read = (!self.fw.rings_paused()).then(|| ItemsRead {
+            rgen: self.fw.reset_generation(), sleep_epoch: self.fw.sleep_epoch(), done,
+        });
+        let asid = self.vm.asid();
+        let e = stall.timed_out(slot, read, ms, || self.fw.kick_asid_workers(asid));
+        if e != ETIMEDOUT {
+            self.fw.log_items_unread(qid, asid, prod, done, stall.waited_ms);
+        }
+        e
+    }
+    fn compute_items_timed_out(
+        &self, sc: &mut SksmComputeGraph, slot: &StampSlot, e: Error, ms: u32,
+    ) -> Error {
+        let items = ((sc.item_prod, 0), (sc.read_item_done(), 0));
+        self.items_timed_out(&mut sc.item_stall, slot, sc.qid, items, e, ms)
+    }
+    fn render_items_timed_out(
+        &self, sr: &mut SksmRenderGraph, slot: &StampSlot, e: Error, ms: u32,
+    ) -> Error {
+        let items = ((sr.ta_item_prod, sr.fs_item_prod), sr.read_pair_done());
+        self.items_timed_out(&mut sr.item_stall, slot, sr.fs_qid, items, e, ms)
+    }
+    /// Waits until firmware has read the items of the command that last used the next slot.
+    #[inline(never)]
+    pub(super) fn await_compute_slot(
+        &self, sc: &mut SksmComputeGraph, slot: &StampSlot, from_kick: bool,
+        db: &mut KickDoorbells<'_>,
+    ) -> Result<Awaited<()>> {
+        let dslot = (sc.submitted as usize) % sc.desc_slots;
+        let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+        let (consumed, since) = self.await_consumed(
+            || sc.slot_consumed(dslot, rslot), sc.consume_since, from_kick, "comp_slot_reuse",
+            sc.qid, slot.in_flight() as u32, db,
+        );
+        sc.consume_since = since;
+        if matches!(consumed, Ok(Awaited::Ready(()))) { sc.item_stall = ItemStall::default(); }
+        consumed.map_err(|e| self.compute_items_timed_out(sc, slot, e, SLOT_REUSE_LIMIT_MS))
+    }
+    /// As [`Self::await_compute_slot`], for a render.
+    #[inline(never)]
+    pub(super) fn await_render_slot(
+        &self, sr: &mut SksmRenderGraph, slot: &StampSlot, from_kick: bool,
+        db: &mut KickDoorbells<'_>,
+    ) -> Result<Awaited<()>> {
+        let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
+        let (consumed, since) = self.await_consumed(
+            || sr.rec_consumed(rec_slot), sr.consume_since, from_kick, "rend_slot_reuse",
+            sr.fs_qid, slot.in_flight() as u32, db,
+        );
+        sr.consume_since = since;
+        if matches!(consumed, Ok(Awaited::Ready(()))) { sr.item_stall = ItemStall::default(); }
+        consumed.map_err(|e| self.render_items_timed_out(sr, slot, e, SLOT_REUSE_LIMIT_MS))
     }
     pub(super) fn await_room(
         &self, ring: SubmitRing, n: u32, since: Option<u64>, from_kick: bool,
@@ -194,7 +254,7 @@ impl Queue {
                 from_kick, db,
             );
             sc.m5_install_end = end;
-            match waited? {
+            match waited.map_err(|e| self.compute_items_timed_out(sc, slot, e, wait_ms))? {
                 Some(Ok(inst)) => return Ok(inst),
                 Some(Err(_)) => {
                     sc.m5_installed = true;
@@ -250,7 +310,7 @@ impl Queue {
                 wait_ms, from_kick, db,
             );
             sr.m5_install_end = end;
-            match waited? {
+            match waited.map_err(|e| self.render_items_timed_out(sr, slot, e, wait_ms))? {
                 Some(Ok(inst)) => return Ok(inst),
                 Some(Err(_)) => {
                     sr.m5_installed = true;

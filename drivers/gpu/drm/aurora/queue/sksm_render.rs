@@ -88,6 +88,7 @@ pub(crate) struct SksmRenderGraph {
     pub(super) m5_cfg_published: bool,
     pub(super) m5_install_end: Option<((u32, u32), u64, u64)>,
     pub(super) consume_since: Option<u64>,
+    pub(super) item_stall: ItemStall,
     pub(super) policy: SksmPolicy,
     pub(super) owner_pid: u32,
     pub(super) started: u8,
@@ -660,6 +661,7 @@ impl SksmRenderGraph {
             self.wn_since = None;
             self.room_since = None;
             self.consume_since = None;
+            self.item_stall = ItemStall::default();
         }
     }
     pub(super) fn support_stamps(&self) -> (u32, u32) {
@@ -1323,7 +1325,7 @@ impl SksmRenderGraph {
                 submitted: 0, tiling: TilingWaits::default(), wn_since: None, room_since: None,
                 obj_pred, cluster_affinity: 0,
                 m5_installed: false, m5_cfg_published: false, m5_install_end: None,
-                consume_since: None,
+                consume_since: None, item_stall: ItemStall::default(),
                 policy: *policy, owner_pid, started: 0, registered: None,
                 registered_sleep_epoch,
                 aux_fb_dirty <- pin_init::init_array_from_fn(|_| true),

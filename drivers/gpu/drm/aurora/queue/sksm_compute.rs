@@ -64,6 +64,7 @@ pub(crate) struct SksmComputeGraph {
     pub(super) m5_cfg_published: bool,
     pub(super) m5_install_end: Option<(u32, u64, u64)>,
     pub(super) consume_since: Option<u64>,
+    pub(super) item_stall: ItemStall,
     pub(super) policy: SksmPolicy,
     pub(super) owner_pid: u32,
     pub(super) started: u8,
@@ -799,6 +800,7 @@ impl SksmComputeGraph {
             self.wn_since = None;
             self.room_since = None;
             self.consume_since = None;
+            self.item_stall = ItemStall::default();
         }
     }
     pub(crate) fn unbind_pinned_vm(&mut self) {
@@ -1117,7 +1119,8 @@ impl SksmComputeGraph {
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
                 last_target_stamp: None, submitted: 0, binding_start: 0, wn_since: None,
                 room_since: None, m5_installed: false, m5_cfg_published: false,
-                m5_install_end: None, consume_since: None, policy: *policy,
+                m5_install_end: None, consume_since: None, item_stall: ItemStall::default(),
+                policy: *policy,
                 owner_pid, started: 0, kick_parent: KickParent::none(), kill_cookie: 0,
                 kill_acked: AtomicBool::new(false), kill_ack_rgen: AtomicU64::new(0),
                 quarantine_rgen: 0, quarantined_undrained: false, pinned_vm: None,

@@ -49,8 +49,54 @@ pub(crate) const fn consume_wait(
     } else { ConsumeWait::RetryLater }
 }
 
-pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = 500_000_000;
+pub(crate) const SLOT_REUSE_LIMIT_MS: u32 = 500;
+pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = SLOT_REUSE_LIMIT_MS as u64 * 1_000_000;
 pub(crate) const RING_ROOM_LIMIT_NS: u64 = 10_000_000;
+
+/// How long firmware may leave the items of a queue with nothing in flight unread. A command of
+/// another client may hold the GPU for as long as the watchdog lets it. Its polls run late and the
+/// kill takes time, so two polls are added.
+pub(crate) const ITEM_STALL_LIMIT_MS: u32 = SKSM_COMMAND_LIMIT_MS + 2 * SKSM_POLL_MS;
+
+/// How far firmware has read a queue's items, and in which life of the firmware. `sleep_epoch`
+/// counts its restarts after a sleep, not an s2idle that keeps it running.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) struct ItemsRead {
+    pub(crate) rgen: u64,
+    pub(crate) sleep_epoch: u64,
+    pub(crate) done: (u32, u32),
+}
+
+/// The timeouts in a row of a queue's waits for firmware to read its items. The progress watchdog
+/// sees only commands in flight, so once all of them have retired nothing else ends such a wait.
+#[derive(Default)]
+pub(crate) struct ItemStall {
+    pub(super) at: Option<ItemsRead>,
+    pub(super) waited_ms: u32,
+}
+
+impl ItemStall {
+    /// Counts a wait of `ms` that ended with firmware at `read`, or `None` if it is paused now.
+    /// Returns `ETIMEDOUT` to wait again. After [`ITEM_STALL_LIMIT_MS`] without a read it marks
+    /// the VM of `slot` faulted, runs `wake_asid` to wake the backlog workers of that VM, and
+    /// returns `EIO`.
+    pub(crate) fn timed_out(
+        &mut self, slot: &StampSlot, read: Option<ItemsRead>, ms: u32, wake_asid: impl FnOnce(),
+    ) -> Error {
+        let at = read.filter(|_| slot.in_flight() == 0);
+        if at.is_none() || at != self.at {
+            *self = Self { at, waited_ms: 0 };
+            return ETIMEDOUT;
+        }
+        self.waited_ms = self.waited_ms.saturating_add(ms);
+        if self.waited_ms < ITEM_STALL_LIMIT_MS { return ETIMEDOUT; }
+        slot.note_fault_errno_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT, ETIMEDOUT.to_errno(),
+        );
+        wake_asid();
+        EIO
+    }
+}
 pub(crate) const fn classic_room_rings(is_compute: bool) -> (SubmitRing, Option<SubmitRing>) {
     if is_compute {
         (SubmitRing::Classic(2), None)
