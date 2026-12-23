@@ -895,7 +895,7 @@ ASAHI_TESTS = {
     'macsmc-session-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('fallback-table',), out()),
+        + mutations('--mutation', ('always-relay',), out()),
     'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
