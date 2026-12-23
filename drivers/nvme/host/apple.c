@@ -4019,10 +4019,41 @@ static int apple_nvme_panic_notify(struct notifier_block *nb, unsigned long acti
 	return NOTIFY_DONE;
 }
 
+static void apple_nvme_unlink_smc(void *data)
+{
+	device_link_del(data);
+}
+
+static void apple_nvme_link_smc(struct device *dev)
+{
+	struct device_node *smc_np;
+	struct platform_device *smc_pdev;
+	struct device_link *link;
+
+	smc_np = of_find_compatible_node(NULL, NULL, "apple,smc");
+	if (!smc_np)
+		return;
+
+	smc_pdev = of_find_device_by_node(smc_np);
+	of_node_put(smc_np);
+	if (!smc_pdev)
+		return;
+
+	link = device_link_add(dev, &smc_pdev->dev, DL_FLAG_STATELESS);
+	put_device(&smc_pdev->dev);
+	if (!link)
+		return;
+
+	if (devm_add_action_or_reset(dev, apple_nvme_unlink_smc, link))
+		dev_warn(dev, "could not register SMC device link cleanup\n");
+}
+
 static int apple_nvme_probe(struct platform_device *pdev)
 {
 	struct apple_nvme *anv;
 	int ret;
+
+	apple_nvme_link_smc(&pdev->dev);
 
 	anv = apple_nvme_alloc(pdev);
 	if (IS_ERR(anv))
