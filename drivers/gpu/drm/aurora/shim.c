@@ -2604,8 +2604,12 @@ bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence)
 		if (!atomic_read_acquire(&w->fired)) {
 			if (w->fence == fence)
 				return true;
-			if (!dma_fence_remove_callback(w->fence, &w->cb))
-				return true;
+			/*
+			 * If the fence signalled, its callback has returned:
+			 * the signaller holds the fence lock across it. The
+			 * pass it queued may be this one, so arm @fence too.
+			 */
+			dma_fence_remove_callback(w->fence, &w->cb);
 		}
 		dma_fence_put(w->fence);
 		w->fence = NULL;
@@ -2666,6 +2670,75 @@ void aurora_shim_backlog_free(void *backlog)
 {
 	kfree(backlog);
 }
+
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static const char *aurora_backlog_test_name(struct dma_fence *fence)
+{
+	return "aurora-backlog-test";
+}
+
+static const struct dma_fence_ops aurora_backlog_test_ops = {
+	.get_driver_name = aurora_backlog_test_name,
+	.get_timeline_name = aurora_backlog_test_name,
+};
+
+static DEFINE_SPINLOCK(aurora_backlog_test_lock);
+
+static struct dma_fence *aurora_backlog_test_fence(struct kunit *test, u64 seqno)
+{
+	struct dma_fence *fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	dma_fence_init(fence, &aurora_backlog_test_ops,
+		       &aurora_backlog_test_lock, 1, seqno);
+	return fence;
+}
+
+static void aurora_backlog_test_fn(void *ctx)
+{
+	complete(ctx);
+}
+
+static void aurora_backlog_arm_signalled_test(struct kunit *test)
+{
+	DECLARE_COMPLETION_ONSTACK(ran);
+	struct dma_fence *first = aurora_backlog_test_fence(test, 1);
+	struct dma_fence *second = aurora_backlog_test_fence(test, 2);
+	struct aurora_backlog *b;
+
+	b = aurora_shim_backlog_alloc(aurora_backlog_test_fn, &ran, 0);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+
+	KUNIT_EXPECT_TRUE(test, aurora_shim_backlog_arm(b, 0, first));
+	dma_fence_signal(first);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ran, HZ), 0);
+	reinit_completion(&ran);
+
+	/* The pass runs before the callback that queued it stores this. */
+	atomic_set(&b->wait[0].fired, 0);
+	KUNIT_EXPECT_TRUE(test, aurora_shim_backlog_arm(b, 0, second));
+	KUNIT_EXPECT_PTR_EQ(test, b->wait[0].fence, second);
+	dma_fence_signal(second);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ran, HZ), 0);
+
+	aurora_shim_backlog_stop(b);
+	aurora_shim_backlog_free(b);
+	dma_fence_put(second);
+	dma_fence_put(first);
+}
+
+static struct kunit_case aurora_backlog_cases[] = {
+	KUNIT_CASE(aurora_backlog_arm_signalled_test),
+	{}
+};
+
+static struct kunit_suite aurora_backlog_suite = {
+	.name = "aurora_backlog",
+	.test_cases = aurora_backlog_cases,
+};
+
+kunit_test_suite(aurora_backlog_suite);
+#endif
 
 struct aurora_progress {
 	spinlock_t lock;
