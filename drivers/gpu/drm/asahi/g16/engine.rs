@@ -737,8 +737,8 @@ pub(crate) struct Engine {
     /// The device's shared state, for the transport-error latch; set by the first poll or
     /// submission.
     pub(crate) shared: Option<Arc<Shared>>,
-    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot`] for the oldest
-    /// flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
+    /// Authenticated GPU tick tuple captured by [`Firmware::retired_snapshot_at`] for the
+    /// oldest flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
     /// render), reused by accounting without re-reading WC cells.
     pub(crate) retired_ticks: [u64; 4],
     /// Host compute ordinal, per-pipe compute ordinals, draw ordinal and per-render-pair draw
