@@ -404,7 +404,7 @@ static bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
 
-	return dcp_typec_route_fixed_output_busy(route) ||
+	return dcp_typec_route_fixed_output_busy(route) || dcp_peer_unusable_v27(dcp) ||
 	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
 }
 
@@ -801,8 +801,8 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_take(struct apple_dcp_typec_route *route,
+				struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -972,6 +972,19 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	/* Lent to another display's pair: this one waits until the pair stopped. */
+	if (dcp_peer_recall_v27(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_take(route, xbar);
+	dcp_peer_taken_v27(route->dcp, !ret);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -1072,6 +1085,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	if (dcp->active_typec_route == route)
 		WRITE_ONCE(dcp->active_typec_route, NULL);
 	dcp_ext_idle_kick(dcp);
+	dcp_peer_freed_v27(dcp);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
 		/*
@@ -1398,14 +1412,25 @@ static bool dcp_typec_move_starved_locked(void)
 			continue;
 
 		dcp = owner->dcp;
-		dev_info(dcp->dev, "display wider than one pipe moves to the free %s\n",
+		dev_info(dcp->dev, "display too large or fast for one pipe moves to the free %s\n",
 			 dev_name(to->dcp->dev));
-		if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0))
+		if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0)) {
+			/* Not let go of: bring it up again where it is. */
+			if (dcp->hw.v27_peer_role == DCP_PEER_SHARED) {
+				WRITE_ONCE(dcp->peer_starved, false);
+				dcp_typec_port_attach(port);
+			}
 			continue;
+		}
 		port->preferred_route = to;
 		port->hpd = false;
-		if (dcp_typec_route_deactivate(owner))
+		if (dcp_typec_route_deactivate(owner)) {
+			if (dcp->hw.v27_peer_role == DCP_PEER_SHARED) {
+				port->preferred_route = owner;
+				dcp_typec_port_attach(port);
+			}
 			continue;
+		}
 		port->owner = NULL;
 		if (dcp_typec_route_activate(to, to->xbar)) {
 			dev_warn(dcp->dev, "hybrid not taken, the display stays on its pipeline\n");
@@ -3274,6 +3299,9 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			return dcp_typec_port_busy(port, route->dcp);
 
 		ret = dcp_typec_route_activate(best, best->xbar);
+		/* Recalled from another display's pair: routed when that stopped. */
+		if (ret == -EBUSY && READ_ONCE(best->dcp->peer_owner))
+			return dcp_typec_port_busy(port, best->dcp);
 		if (ret)
 			return ret;
 		port->owner = best;
@@ -4898,10 +4926,16 @@ void dcp_tb_event_work(struct work_struct *work)
 		return;
 	}
 	if (changed) {
+		u64 generation = READ_ONCE(dcp->typec_generation);
+
 		dcp->tb_hpd_count++;
 		ret = dptxport_set_hpd(service, hpd);
 		dev_info(dcp->dev, "DP tunnel: HPD %s (#%u) passed to the firmware: %d\n",
 			 hpd ? "high" : "low", dcp->tb_hpd_count, ret);
+		if (ret && hpd && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			dcp_peer_retry_hpd_v27(dcp, generation);
+			return;
+		}
 	}
 	if (irq && hpd) {
 		s64 since = dcp->tb_irq_hpd_count ?
@@ -7062,6 +7096,38 @@ void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms)
 	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, msecs_to_jiffies(delay_ms));
 }
 
+/* @dcp's pair gave its second engine back: route the display that waits. */
+void dcp_fabric_peer_returned_after(struct apple_dcp *dcp, unsigned long delay)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_peer_returned_after, dcp, delay);
+	mod_delayed_work(system_freezable_wq, &dcp->hybrid_wq, delay);
+}
+
+void dcp_fabric_peer_returned(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_peer_returned, dcp);
+	dcp_fabric_peer_returned_after(dcp, 0);
+}
+
+#define DCP_PEER_MOVES	3
+
+/*
+ * A Type-C display too fast for one engine sits on one that can't lead a pair.
+ * Move it to the free hybrid, as on 26.x. That is an unplug and replug, so not
+ * again and again if the hybrid doesn't take it.
+ */
+static void dcp_typec_move_to_lead_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!READ_ONCE(dcp->peer_starved) || dcp->peer_moves >= DCP_PEER_MOVES)
+		return;
+	if (dcp_typec_move_starved_locked())
+		dcp->peer_moves = 0;
+	else if (!READ_ONCE(dcp->peer_starved))	/* tried: its route was let go of */
+		dcp->peer_moves++;
+	WRITE_ONCE(dcp->peer_starved, false);
+}
+
 /* typec_hybrid_first was written: apply it now, past any cooldown. */
 static void dcp_fabric_hybrid_policy_changed(void)
 {
@@ -7109,6 +7175,16 @@ static void dcp_hybrid_work(struct work_struct *work)
 	bool unyielded = false;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
+	if (self->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		unsigned long delay;
+
+		dcp_typec_pipeline_freed();
+		dcp_typec_move_to_lead_locked(self);
+		delay = dcp_peer_lend_check_v27(self);
+		if (delay)
+			mod_delayed_work(system_freezable_wq, &self->hybrid_wq, delay);
+		return;
+	}
 	if (dcp_hybrid_moved && time_before(jiffies, dcp_hybrid_moved + cooldown)) {
 		mod_delayed_work(system_freezable_wq, &self->hybrid_wq,
 				 dcp_hybrid_moved + cooldown - jiffies);

@@ -435,6 +435,8 @@ static bool dcp_typec_route_no_dp_alt(struct apple_dcp_typec_route *r) { (void)r
 static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
+static bool dcp_peer_recall_v27(struct apple_dcp *dcp) { (void)dcp; return false; }
+static void dcp_peer_taken_v27(struct apple_dcp *dcp, bool routed) { (void)dcp; (void)routed; }
 static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
 static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { (void)d; (void)why; return 0; }
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
@@ -1233,6 +1235,7 @@ def main():
         function(session, 'dcp_fabric_callback_valid'),
         function(session, 'dcp_fabric_clock_refused'),
         function(effects, 'dcp_fabric_run_attach'),
+        function(fabric, 'dcp_typec_route_take'),
         function(fabric, 'dcp_typec_route_activate'),
         function(fabric, 'dcp_tunnel_prepare'),
         function(fabric, 'dcp_tunnel_set_rate'),

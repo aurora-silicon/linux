@@ -86,7 +86,7 @@ struct apple_crtc {struct drm_crtc base;};
 struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,shown,backlight_failed;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
- void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
+ void *dev;bool peer_quarantined,s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
  struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,peer_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
  struct {bool pending;} present_state_h17p;struct {bool valid;} mode_state;struct {bool connected;} *connector;
  struct {void *data;} chunks;bool native,crashed,ext26_control_pending,ext26_blanked,ext26_normal,ext26_early_complete;
@@ -95,6 +95,7 @@ struct apple_dcp {
  bool cursor_has_surf,cursor_off,cursor_resync;u32 cursor_surf;u64 cursor_seq_done;
  u8 cursor_retries;struct apple_crtc *crtc;
 };
+static bool dcp_peer_present_allowed_v27(struct apple_dcp *d) { return !d->peer_quarantined; }
 static unsigned cursor_resyncs;
 static void apple_cursor_resync_later(struct drm_crtc *c){cursor_resyncs++;}
 static void iomfb_v27_sleep_start(struct apple_dcp *d, struct iomfb_transaction *t) { }

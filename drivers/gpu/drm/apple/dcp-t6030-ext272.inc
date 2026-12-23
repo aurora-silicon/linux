@@ -978,6 +978,8 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 lost:
 	x->running = false;
 	WRITE_ONCE(dcp->crashed, true);
+	/* The other engine's display goes on without this one. */
+	dcp_peer_drop(dcp);
 	if (!dcp->external) {
 		WRITE_ONCE(dcp->ext_plug_wait, false);
 		WRITE_ONCE(dcp->ext_relinking, false);

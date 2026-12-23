@@ -182,6 +182,16 @@
 						status = "disabled";
 					};
 
+					peer_report: report@12 {
+						compatible = "apple,t6031-pmp-v2-report-entry",
+							     "apple,t6000-pmp-v2-report-entry";
+						reg = <0x12>;
+						label = "pmp-dispext1";
+						#power-domain-cells = <0>;
+						power-domains = <&peer_fe>;
+						status = "disabled";
+					};
+
 					pmp_report_ans: report@21 {
 						compatible = "apple,t6031-pmp-v2-report-entry",
 							     "apple,t6000-pmp-v2-report-entry";
@@ -233,6 +243,166 @@
 					piodma {
 						iommus = <&disp0_dart 4>;
 						apple,t6031-handoff = <1>;
+					};
+				};
+
+				/* Synthetic four-control external path on the 27.2 image. */
+				ext_cpu: ext-cpu {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "dispext0_cpu";
+				};
+
+				ext_fe: ext-fe {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "dispext0_fe";
+					power-domains = <&ext_cpu>;
+				};
+
+				ext_common: ext-common {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "atc0_common";
+				};
+
+				ext_usb: ext-usb {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "atc0_usb";
+					power-domains = <&ext_common>;
+				};
+
+				ext_mux0: ext-mux0 {
+					compatible = "apple,t6020-display-crossbar";
+					#mux-control-cells = <1>;
+					power-domains = <&ext_usb>;
+					status = "disabled";
+				};
+
+				ext_mux1: ext-mux1 {
+					compatible = "apple,t6020-display-crossbar";
+					#mux-control-cells = <1>;
+					power-domains = <&ext_usb>;
+					status = "disabled";
+				};
+
+				ext_mux2: ext-mux2 {
+					compatible = "apple,t6020-display-crossbar";
+					#mux-control-cells = <1>;
+					power-domains = <&ext_usb>;
+					status = "disabled";
+				};
+
+				ext_mux3: ext-mux3 {
+					compatible = "apple,t6020-display-crossbar";
+					#mux-control-cells = <1>;
+					power-domains = <&ext_usb>;
+					status = "disabled";
+				};
+
+				ext_dart: ext-dart {
+					compatible = "apple,t8110-dart";
+					#iommu-cells = <1>;
+					status = "disabled";
+				};
+
+				ext_disp: ext-disp {
+					compatible = "apple,t8110-dart";
+					#iommu-cells = <1>;
+					status = "disabled";
+				};
+
+				ext_mbox: ext-mbox {
+					compatible = "apple,asc-mailbox-v4";
+					#mbox-cells = <0>;
+					status = "disabled";
+				};
+
+				ext_mem: ext-firmware {
+				};
+
+				/* Put the peer first to exercise order-independent admission. */
+				peer_cpu: peer-cpu {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "dispext1_cpu";
+				};
+
+				peer_fe: peer-fe {
+					compatible = "apple,t6031-pmgr-pwrstate";
+					#power-domain-cells = <0>;
+					label = "dispext1_fe";
+					power-domains = <&peer_cpu>;
+				};
+
+				peer_dart: iommu@44930c000 {
+					compatible = "apple,t6031-dart", "apple,t8110-dart";
+					reg = <0x4 0x4930c000 0 0x4000>;
+					#iommu-cells = <1>;
+					apple,dma-range = <0x100 0 0x10 0>;
+					power-domains = <&peer_fe>;
+					status = "disabled";
+				};
+
+				peer_disp: iommu@449304000 {
+					compatible = "apple,t6031-dart", "apple,t8110-dart";
+					reg = <0x4 0x49304000 0 0x4000>;
+					#iommu-cells = <1>;
+					apple,dma-range = <0x100 0 0x10 0>;
+					power-domains = <&peer_fe>;
+					status = "disabled";
+				};
+
+				peer_mbox: peer-mbox {
+					compatible = "apple,asc-mailbox-v4";
+					#mbox-cells = <0>;
+					status = "disabled";
+				};
+
+				dcp@44ac00000 {
+					compatible = "apple,t6031-dcpext", "apple,dcpext";
+					reg = <0x4 0x4ac00000 0 0x4000>;
+					apple,dcp-index = <2>;
+					mboxes = <&peer_mbox>;
+					iommus = <&peer_dart 5>;
+					power-domains = <&peer_fe>;
+					apple,pmp-report = <&peer_report>;
+					memory-region = <&ext_mem>;
+					apple,firmware-version = <27 2 0>;
+					apple,firmware-compat = <27 2 0>;
+					status = "disabled";
+
+					piodma {
+						iommus = <&peer_disp 4>;
+					};
+				};
+
+				dcp@306c00000 {
+					apple,dcp-index = <1>;
+					compatible = "apple,t6031-dcpext";
+					reg = <0x3 0x06c00000 0 0x4000>;
+					mboxes = <&ext_mbox>;
+					iommus = <&ext_dart 5>;
+					power-domains = <&ext_fe>;
+					mux-controls = <&ext_mux0 0>, <&ext_mux1 0>,
+						       <&ext_mux2 0>, <&ext_mux3 0>;
+					apple,pmp-report = <&pmp_report_dispext0>;
+					memory-region = <&ext_mem>;
+					apple,firmware-version = <27 2 0>;
+					apple,firmware-compat = <27 2 0>;
+					/* A valid prefix with one trailing byte. */
+					apple,t6031-dcpext-firmware-ready = [00 00 00 01 a5];
+					status = "disabled";
+
+					piodma {
+						iommus = <&ext_disp 4>;
+					};
+
+					typec-routes {
+						route {
+							status = "disabled";
+						};
 					};
 				};
 
