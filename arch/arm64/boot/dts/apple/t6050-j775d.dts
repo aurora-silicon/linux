@@ -110,9 +110,8 @@
  *
  * Port 1 carries the SD card reader (t6050-sdreader.dtsi), as on the MacBook Pros. From this
  * board's ADT: port1, phy1 and intr2axi1 are apcie0 reg[22], reg[24] and reg[25], its interrupt
- * 1531 (apcie0 interrupts[1]). The kernel does not train it here: the bus it would number the
- * port is port 3's. Like port 0, it stays disabled with its DART until a boot loader that powers
- * and trains it enables both and renumbers the buses.
+ * 1531 (apcie0 interrupts[1]). The boot loader leaves it down and the kernel trains it on the bus
+ * given here, after the other three, as on the J775c.
  */
 &pcie0 {
 	reg = <0x1c 0xb0000000 0x0 0x10000000>,
@@ -128,11 +127,13 @@
 	      <0x4 0x10024000 0x0 0x4000>,
 	      <0x4 0x11028000 0x0 0x8000>,
 	      <0x4 0x17014000 0x0 0x4000>,
-	      <0x4 0x11024000 0x0 0x4000>;
+	      <0x4 0x11024000 0x0 0x4000>,
+	      <0x4 0x17020000 0x0 0x4000>;
 	reg-names = "config", "rc", "port2", "phy2", "intr2axi2",
 		    "port3", "phy3", "intr2axi3",
 		    "port0", "phy0", "intr2axi0",
-		    "port1", "phy1", "intr2axi1";
+		    "port1", "phy1", "intr2axi1",
+		    "phy-shared";
 	interrupts = <AIC_IRQ 0 1539 IRQ_TYPE_LEVEL_HIGH>,
 		     <AIC_IRQ 0 1547 IRQ_TYPE_LEVEL_HIGH>,
 		     <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>,
@@ -150,6 +151,8 @@
 		    <0x300 &dart_apcie0 1 3>,
 		    <0x400 &dart_apcie1 1 1>;
 	bus-range = <0 4>;
+	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
+	post-init-providers = <&dart_apcie1>;
 
 	port03: pci@3,0 {
 		device_type = "pci";
@@ -230,13 +233,27 @@
 #define T6050_SDREADER_BUS 4
 #include "t6050-sdreader.dtsi"
 
-/* Down at boot: a boot loader that powers and trains port 1 enables both */
 &port01 {
-	status = "disabled";
-};
-
-&dart_apcie1 {
-	status = "disabled";
+	/* Down at boot: the kernel trains it, powering the reader first */
+	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+	/* pci-bridge1's link tunables */
+	apple,apcie-config-tunables = <0x140 4 0x1 0x1>,
+		<0x144 4 0xffffff 0x253770>,
+		<0x8a8 4 0x1 0x1>,
+		<0x8ac 4 0x1 0x1>;
+	apple,pcie-rc-tunables = <0x78 4 0x7000 0x0>,
+		<0x194 4 0x2 0x2>,
+		<0xb80 4 0x7f3f3f 0x7f1e1e>,
+		<0xb88 4 0x7f3f3f 0x7f1e1e>;
+	apple,pcie-rc-gen3-shadow-tunables = <0x154 4 0xf0f0f0f 0x5050505>,
+		<0x890 4 0x3000000 0x0>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen4-shadow-tunables = <0x178 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x1000000>,
+		<0x8a8 4 0xffff0f 0x1>;
+	apple,pcie-rc-gen5-shadow-tunables = <0x1ac 4 0xffff 0x5555>,
+		<0x890 4 0x3000000 0x2000000>,
+		<0x8a8 4 0xffff0f 0x1>;
 };
 
 /* The pins this board's nodes name, and no others */
@@ -304,10 +321,12 @@
 /*
  * The HDMI converter's two power outputs (ADT dp2hdmi-gpio1): line 0 hdmi_pwr_en ('pcIO',
  * 0x800000, 0xf0000), line 1 dp2hdmi_pwr_en ('pcIO', 0x0, 0x1a0000). Nothing drives them until
- * the HDMI output does.
+ * the HDMI output does. Line 2 is sd_pwr_en ('pcIO', 0x0, 0x190000), the SD reader's power on
+ * PCIe port 1 (ADT pcie-sdreader function-sd_pwr_en).
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x000f000000800000 0x001a000000000000>;
+	apple,output-commands = /bits/ 64 <0x000f000000800000 0x001a000000000000
+					   0x0019000000000000>;
 };
 
 /*
