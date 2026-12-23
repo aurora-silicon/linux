@@ -8,9 +8,6 @@
  *  - ASC cpu block (+0x1400000 h14g) + MBI transport (SCRATCH, channel
  *    table, +0x1844000 doorbell): register reads and the handshake
  *    described below; m1n1 ASCRegs = t8103 cross-ref only.
- *  - RTKit MGMT protocol: Asahi rtkit.c semantics, u64 message halves.
- *  - RTBuddy endpoint table + doorbell word: the per-endpoint ring sizes,
- *    fourccs and doorbell bits listed with ane_t6021_eps below.
  *
  * DT binding (Documentation/devicetree/bindings/npu/apple,ane.yaml):
  *  compatible    = "apple,t6021-ane" (also "apple,t6020-ane", the
@@ -170,28 +167,7 @@ enum {
  * SCRATCH0/1; the table holds per-channel {type,bit,size,phys}
  * entries, and a channel is signalled by writing (1 << bit) to the
  * +0x1844000 doorbell.
- * Host ack = SCRATCH3 = 0x08042006.  This driver runs the handshake
- * only behind the transport opt-in (struct ane_t6021, transport).
- *
- * RTBuddy mode: each ANE channel is an RTBuddy endpoint.  A message to
- * an endpoint is sent by copying it into that endpoint's shared ring
- * and then ringing the AP mailbox doorbell (+0x1844000) with the
- * endpoint's bit; the firmware's mailbox block has inbox and outbox
- * control registers and refuses a message while its inbox is not
- * ready or would overflow.
- *
- * Endpoint number = doorbell bit: EP0 is RTBuddy management (hello,
- * endpoint roll call, power acknowledgement), EP1..5 are the ANE data
- * channels.  The host side of each endpoint is a ring allocated by
- * this driver (struct ane_t6021_ep below), with the write cursor
- * advanced as described further down.
- *
- * Responses travel the other way on the fw->host channels (T2F*,
- * see ane_t6021_eps), which this driver does not walk yet.
- *
- * [INFERENCE: the fw->host doorbell/IRQ bit numbering mirrors the
- * host->fw SET bit per Asahi rtkit semantics.]
- *
+ * Host ack = SCRATCH3 = 0x08042006.
  */
 #define ANE_MBI_SCRATCH0	0x1840048	/* SCRATCH0..7 = +0x48..+0x64 */
 #define ANE_MBI_SCRATCH6	0x1840060
@@ -217,98 +193,6 @@ enum {
 #define ANE_MBI_MSG_A2I_RD	0x184c000	/* host->fw message read peer */
 #define ANE_MBI_MSG_A2I_WR	0x1850000	/* host->fw message write */
 
-/* Per-message MBI word (48-bit ring notification, sent once for every
- * endpoint message): offset = ring write
- * cursor [23:0], length [47:24].  NOT the 54-bit surface-announce
- * word (ane_ep_doorbell_encode below) — that one rides the endpoint
- * buffer setup; this one is sent once per command, after the command
- * bytes are already copied into the shared ring at ring_base +
- * cursor.
- * Length is capped at 0xffffff by the encoder field.
- */
-#define ANE_MBI_MSG48_OFF	GENMASK_ULL(23, 0)
-#define ANE_MBI_MSG48_LEN	GENMASK_ULL(47, 24)
-
-static inline u64 ane_mbi_msg48_encode(u32 cursor, u32 len)
-{
-	return (cursor & ANE_MBI_MSG48_OFF) |
-	       FIELD_PREP(ANE_MBI_MSG48_LEN, len);
-}
-
-/* Host->fw TX sequence (RTBuddy mode):
- *   1. fail if len > ring_size
- *   2. cursor = write_cursor; if (cursor + len >= ring_size) cursor = 0
- *      (an exact fit wraps too)
- *   3. memcpy(ring + cursor, cmd, len)   (DMA-coherent ring)
- *   4. dma_wmb()                          (ring visible before bell)
- *   5. write32(ANE_MBI_MSG_A2I_WR, lo) + write32(+4, hi) — 32-bit
- *      halves (the AKF message register is word-shaped; a host write
- *      there aborts with 32-bit halves as well as with a 64-bit writeq)
- *   6. write32(ANE_MBI_DOORBELL, 1 << ep)
- *   7. on send success only: write_cursor = cursor + len, so a
- *      failed send leaves the cursor at the last
- *      issued slot.
- * CSNE_CMD_PING = header-only 0x11 on EP1 (INIT) -> doorbell bit
- * 1 << 1 = 0x2.  Only the a2i message register + doorbell are
- * touched, and only behind the mbi_doorbell opt-in (both stay
- * host-write-fatal even after the grant tunables; the SCRATCH family
- * is host-writable after them: a nonzero write latches).
- */
-
-/* MBI channel-table entry as the firmware publishes it (stride 0x100):
- * type @+0x40, doorbell bit @+0x44, size @+0x48, phys @+0x50 within
- * each entry.
- */
-#define ANE_MBI_CHAN_STRIDE	0x100
-#define ANE_MBI_CHAN_MAX_DUMP	8
-
-/* RTKit MGMT (EP 0); type bits [59:52], u64 message halves */
-#define ANE_RTKIT_TYPE			GENMASK_ULL(59, 52)
-#define ANE_RTKIT_MGMT_HELLO		1
-#define ANE_RTKIT_MGMT_HELLO_REPLY	2
-#define ANE_RTKIT_MGMT_STARTEP		5
-#define ANE_RTKIT_MGMT_SET_IOP_PWR_STATE	6
-#define ANE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK	7
-#define ANE_RTKIT_MGMT_EPMAP		8
-#define ANE_RTKIT_MGMT_SET_AP_PWR_STATE		0xb
-#define ANE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK	0xb
-
-#define ANE_RTKIT_HELLO_MINVER		GENMASK_ULL(15, 0)
-#define ANE_RTKIT_HELLO_MAXVER		GENMASK_ULL(31, 16)
-#define ANE_RTKIT_EPMAP_LAST		BIT_ULL(51)
-#define ANE_RTKIT_EPMAP_BASE		GENMASK_ULL(34, 32)
-#define ANE_RTKIT_EPMAP_BITMAP		GENMASK_ULL(31, 0)
-#define ANE_RTKIT_EPMAP_REPLY_MORE	BIT_ULL(0)
-#define ANE_RTKIT_STARTEP_EP		GENMASK_ULL(39, 32)
-#define ANE_RTKIT_STARTEP_FLAG		BIT_ULL(1)
-#define ANE_RTKIT_PWR_STATE		GENMASK_ULL(15, 0)
-#define ANE_RTKIT_PWR_STATE_ON		0x20
-
-#define ANE_RTKIT_VER_MIN	11
-#define ANE_RTKIT_VER_MAX	12
-
-/* RTKit system endpoints rtkit.c starts when announced */
-#define ANE_RTKIT_EP_CRASHLOG	1
-#define ANE_RTKIT_EP_SYSLOG	2
-#define ANE_RTKIT_EP_DEBUG	3
-#define ANE_RTKIT_EP_IOREPORT	4
-#define ANE_RTKIT_EP_OSLOG	8
-#define ANE_RTKIT_EP_TRACEKIT	0xa
-
-/* RTBuddy app endpoints — the host opens ids 1..6;
- * ring sizes + fourccs from the firmware's per-EP config table. fourcc
- * is byte-reversed in the table (0x54324643 = "T2FC").
- */
-enum ane_t6021_eps {
-	ANE_T6021_EP_INIT = 1,	/* INIT — CSNE_CMD controller channel */
-	ANE_T6021_EP_T2FC,	/* fw->host commands */
-	ANE_T6021_EP_T2FH,	/* fw->host commands */
-	ANE_T6021_EP_T2HS,
-	ANE_T6021_EP_T2HC,
-	ANE_T6021_EP_T2HT,	/* polled on the host */
-	ANE_T6021_EP_COUNT = ANE_T6021_EP_T2HT + 1	/* arrays index by id */
-};
-
 /* CSNE command ids — the firmware knows 96 of them. The
  * fw parses the id as u16 at wire offset +4 (not at offset 0); the
  * controller header for the fw->host direction is a different shape
@@ -332,97 +216,25 @@ enum ane_t6021_csne_cmd {
 	CSNE_CMD_BACK_CHANNEL_RPC	= 0x7000,
 };
 
-/* fw buffer word (the firmware encodes and decodes buffer words this
- * way, and the endpoint setup word has the same shape): addr[43:0] |
- * size_code[51:44] | unit[53:52], unit 0 = no size, 1 = code*4K,
- * 2 = code*1M, 3 = code*2M. The fw encoder picks unit 1 below 1 MiB
- * and unit 2 at or above, size code = CEILING division (rounded up,
- * never down), so the decoded size is the rounded-up value. rtkit.c's
- * BUFFER_REQUEST is this word with unit 1.
- */
-#define ANE_EP_DOORBELL_OFFSET	GENMASK_ULL(43, 0)
-#define ANE_EP_DOORBELL_SIZE	GENMASK_ULL(51, 44)
-#define ANE_EP_DOORBELL_UNIT	GENMASK_ULL(53, 52)
-
-static const u8 ane_ep_doorbell_shift[] = { 0, 12, 20, 21 };
-
-static inline u64 ane_ep_doorbell_encode(u64 offset, u32 size)
-{
-	u64 unit = (size >= SZ_1M) ? 2 : 1;
-	u32 code = DIV_ROUND_UP(size, 1u << ane_ep_doorbell_shift[unit]);
-
-	return (offset & ANE_EP_DOORBELL_OFFSET) |
-	       FIELD_PREP(ANE_EP_DOORBELL_SIZE, code) |
-	       FIELD_PREP(ANE_EP_DOORBELL_UNIT, unit);
-}
-
-static inline u32 ane_ep_doorbell_size(u64 msg)
-{
-	u32 unit = FIELD_GET(ANE_EP_DOORBELL_UNIT, msg);
-
-	return FIELD_GET(ANE_EP_DOORBELL_SIZE, msg) << ane_ep_doorbell_shift[unit];
-}
-
-struct ane_t6021_ep {
-	u8 id;
-	const char *name;
-	u32 fourcc;
-	u32 ring_size;
-	u32 write_cursor;	/* next ring slot */
-	void *ring;			/* dma_alloc_coherent, ring_size */
-	dma_addr_t ring_iova;
-	bool started;
-};
-
-struct reset_control;
 struct firmware;
 
 struct ane_t6021 {
 	struct device *dev;
 	void __iomem *base[ANE_T6021_REG_COUNT];
-	int irq;
-
-	struct device **pd_dev;
-	struct device_link **pd_link;
-	int pd_count;
-
-	/* Single MBI consumer (threaded IRQ + probe drain serialize
-	 * here)
-	 */
-	struct mutex mbox_lock;
 
 	/* Bring-up state machine:
-	 * power_gated: first_resume passed (eight-island gate +
-	 *              whitelist; block access safe),
 	 * cpu_started: RVBAR programmed + CPU RUN released (fw_boot=1),
 	 * fw_alive:    fw first-alive ack observed on SCRATCH7 — NOT
 	 *              the init handshake,
 	 * booted:      full init handshake observed. CSNE/MGMT sessions
 	 *              gate on this flag only.
 	 */
-	bool power_gated;
 	bool cpu_started;
 	bool boot_pin;
 	bool fw_alive;
 	bool booted;
 
-	/* The mailbox does exist — at +0x1408xxx, not the h16g
-	 * +0x1608xxx, which read-aborts — and it reads a
-	 * live, enabled, permanently-empty ASC v4 control pair.  It is
-	 * empty because the ASC CPU is STOPPED with RUN clear and RVBAR
-	 * entry 0, i.e. no firmware was ever started.  Default off =
-	 * status-only bring-up.  Opt-in runs the documented MBI
-	 * handshake (SCRATCH wake -> fw channel table), capture-only.
-	 */
-	bool transport;
-	bool doorbell;	/* mbi_doorbell=1: EP rings may write the +0x1844000
-			 * doorbell + a2i message register
-			 */
-	bool irq_requested;
-
-	struct ane_t6021_ep ep[ANE_T6021_EP_COUNT];
-
-	/* fw surface (fw_load=1): coherent, DART-mapped via the
+	/* fw surface: coherent, DART-mapped via the
 	 * device's iommu group. NULL unless loaded.
 	 */
 	void *fw_buf;
@@ -438,24 +250,17 @@ struct ane_t6021 {
 	 */
 	u64 fw_alias_iova;
 	/* Per-window mapped extents (iova, bytes) — teardown unmaps
-	 * exactly these (up to three firmware windows plus the IOVA == PA
-	 * PMU page), because the windows are not assumed adjacent (there
-	 * can be a hole between SEG0 and SEGi) and unmapping a page that
-	 * was never mapped trips a WARN in dart_unmap_pages
-	 * (io-pgtable-dart.c). Set only on successful map.
+	 * exactly these (the entry alias plus the IOVA == PA PMU page),
+	 * because unmapping a page that was never mapped trips a WARN in
+	 * dart_unmap_pages (io-pgtable-dart.c). Set only on successful map.
 	 */
 #define ANE_FW_ALIAS_MAX_WIN	4
 	u64 fw_alias_ext_iova[ANE_FW_ALIAS_MAX_WIN];
 	size_t fw_alias_ext_len[ANE_FW_ALIAS_MAX_WIN];
 	int fw_alias_extn;
-	/* ane_cpu reset controller (ps RESET via the pmgr
-	 * pwrstate reset_controller ops); NULL when the DT carries no
-	 * resets property.
-	 */
-	struct reset_control *cpu_rst;
 
-	/* Boot allocations (gate-gated: never exist until the
-	 * preflight opens and the sequence passes poll A). Ownership per
+	/* Boot allocations (never exist until the sequence passes
+	 * poll A). Ownership per
 	 * the wedged-pin rule: held, never freed, while cpu_started.
 	 */
 	void *boot_pool;		/* 'DDM ' pool, 0x40000 (Params word0) */
@@ -466,22 +271,10 @@ struct ane_t6021 {
 	void *boot_heap;		/* fw-requested HEAP surface or NULL */
 	dma_addr_t boot_heap_iova;
 	u64 boot_heap_size;
-	u32 prev_fw_len;		/* [0x30]: previous fw image length
-					 * (0 first boot; updated per reload)
-					 */
 	u64 boot_scratch_result;	/* SCRATCH1<<32 | SCRATCH0 captured
 					 * at DONE — raw; success semantics
 					 * UNSOURCED (never inferred)
 					 */
-	bool response_validated;
-	bool hybrid_pinned;	/* FALSE until the DONE response
-				 * semantics are sourced AND the
-				 * raw address is range/length
-				 * validated against owned
-				 * windows — transport/CSNE
-				 * sessions stay fenced on first
-				 * boot regardless of booted
-				 */
 };
 
 /* Enforced alias-window invariant: the DMA allocator has no
@@ -528,23 +321,11 @@ static inline bool ane_t6021_fw_alias_iova_ok(const struct ane_t6021 *ane,
 				       ane->fw_size);
 }
 
-/* ane_t6021_rtkit.c */
-int ane_t6021_rtkit_init(struct ane_t6021 *ane);
-void ane_t6021_rtkit_shutdown(struct ane_t6021 *ane);
-void ane_t6021_rtkit_drain(struct ane_t6021 *ane);
-irqreturn_t ane_t6021_rtkit_irq_thread(int irq, void *data);
-
-/* ane_t6021_boot.c — boot state resolution (fw_boot=1). An
- * explicit boot request fails the probe while the prerequisites in
- * ane_t6021_boot.c hold (-ENODATA); fw_boot=0 binds status-only.
- * ane_t6021_boot_start() is the sequence dispatcher proper (all gates
- * must already hold): it owns the wedged-pin module lifetime once the
- * CPU is released; stop_after = 0 full run, 1..4 = fw-start-debug
- * step bisect (stop after that step, -ECANCELED, clean unwind while
- * no CPU started).
+/* ane_t6021_boot.c. ane_t6021_boot_start() is the sequence dispatcher
+ * proper: it owns the wedged-pin module lifetime once the CPU is
+ * released. An error means that no CPU was started.
  */
-int ane_t6021_boot_start(struct ane_t6021 *ane, int stop_after, int table_mode,
-			 int rtb_mode);
+int ane_t6021_boot_start(struct ane_t6021 *ane);
 
 /* ---- CSNE_CMD wire structs (host->fw on the INIT channel) ----
  *
@@ -770,7 +551,7 @@ int ane_t6021_csne_submit(struct ane_t6021 *ane, const void *cmd, size_t size);
 void ane_t6021_csne_ping_attempt(struct ane_t6021 *ane);
 
 /* Firmware loader (ane_t6021_fwload.c): validate + stage +
- * dart-ane0-map the 13.5 PRELOAD payload behind fw_load=1. This is
+ * dart-ane0-map the 13.5 PRELOAD payload. This is
  * the staging half of the boot sequence: it provides the fw DVA that
  * the RVBAR fold uses; ane_t6021_boot.c consumes the staged surface.
  */
@@ -780,9 +561,6 @@ int ane_t6021_fwload_reload(struct ane_t6021 *ane);
 bool ane_t6021_fwload_recoverable(struct ane_t6021 *ane);
 void ane_t6021_boot_release_pin(struct ane_t6021 *ane);
 void ane_t6021_fwload_remove(struct ane_t6021 *ane);
-bool ane_t6021_fwload_options_ok(void);
-bool ane_t6021_fwload_placement_ok(struct device *dev);
-bool ane_t6021_fwload_requested(void);
 
 struct ane_fw_platform;
 struct ane_fw_image;
@@ -792,9 +570,6 @@ struct ane_asc_tunables;
  *  soc, soc_revision: what iBoot writes to RTK_soc and RTK_soc_revision.
  *    revision_fuse: read the revision from the DT "fuse" window as iBoot
  *    does instead (T8112).
- *  preload_placement: the iBoot SEG0/SEGi physical placement is recorded
- *    for this SoC (T6021 only), so fw_alias_reserved=1 may map it; the
- *    other SoCs always run the firmware from driver-owned memory.
  *  ps_cpu_off: the ANE CPU ps word in the DT "pmgr" window (probe guard).
  *  pwgate_off: the power gate word in the DT "set" window. The driver
  *    opens it before ane_sys_cpu powers on, closes it after that state
@@ -815,7 +590,6 @@ struct ane_t602x_soc {
 	u32 soc;
 	u32 soc_revision;
 	bool revision_fuse;
-	bool preload_placement;
 	const struct ane_fw_image *fw;
 	const struct ane_asc_tunables *tunables;
 	u32 ps_cpu_off;

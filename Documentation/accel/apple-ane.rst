@@ -531,7 +531,7 @@ and attempts one reset under the firmware lock. Operator retry uses the same
 
 The supported reset profile is the Linux-owned 13.5 legacy firmware path:
 the complete SoC power-domain binding, an owned staged image, and the fenced
-boot sequence. Borrowed firmware, RTKit mode, later generations and incomplete
+boot sequence. Borrowed firmware, later generations and incomplete
 initial boots remain fenced. A second H14 binding is refused because the
 firmware cache and BO pool have one owner.
 

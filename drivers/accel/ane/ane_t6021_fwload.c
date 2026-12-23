@@ -2,7 +2,7 @@
 /*
  * T602x/T8112 ANE firmware loader.
  *
- * Implements, behind fw_load=1 (default on):
+ * Implements:
  *   1. request_firmware() of the SoC's pinned 13.5 image
  *      (ane_t602x_soc.fw: selene on T602x, bia on T8112)
  *   2. Validation via ane_fw_validate.h: sha256 pin, strict
@@ -17,17 +17,11 @@
  *      fw_iova and at the entry alias (ane_t6021_fw_prot(), selected by
  *      the pinned segment table); DATA and the rest stay read-write.
  *      The kernel writes TEXT through its CPU mapping only.
- *   4. Which copy runs. By default the staged copy (own memory). The
- *      option fw_alias_reserved=1 (T6021 only) maps the copy iBoot
- *      preloaded at SEG0/SEGi; probe refuses it unless no-map
- *      /reserved-memory nodes cover both windows (m1n1 1.6.1 adds
- *      none). The staged copy runs: ane_fw_apply_boot_patches() first
- *      writes iBoot's runtime patches into it (DATA base, RTK_soc,
- *      revision, ASC addresses, stack guard, ASC tunables), and then it
- *      equals the preload byte for byte except the random guard. That
- *      needs no reserved memory and no preload address, so it is the
- *      only mode on SoCs without a recorded placement (T6020, T6022,
- *      T8112).
+ *   4. ane_fw_apply_boot_patches() writes iBoot's runtime patches into
+ *      the staged copy (DATA base, RTK_soc, revision, ASC addresses,
+ *      stack guard, ASC tunables), and then it equals the copy iBoot
+ *      preloads byte for byte except the random guard. That needs no
+ *      reserved memory and no preload address.
  *   5. Entry alias: the staged fw pages are ALIASED at the latched
  *      RVBAR entry on the device's default DMA domain. Placement:
  *        - RVBAR read64 = 0x10000000001 (bit0 latched, entry
@@ -66,9 +60,8 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
-#include <linux/moduleparam.h>
+#include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
@@ -83,102 +76,15 @@
 MODULE_FIRMWARE(ANE_FW_SELENE_NAME);
 MODULE_FIRMWARE(ANE_FW_BIA_NAME);
 
-static bool fw_load = true;
-module_param(fw_load, bool, 0444);
-MODULE_PARM_DESC(fw_load,
-		 "Validate + DART-map the 13.5 PRELOAD payload (default on).");
-
-static unsigned int fw_extra_ram = 0x200000;
-module_param(fw_extra_ram, uint, 0444);
-MODULE_PARM_DESC(fw_extra_ram,
-		 "Page-aligned owned RAM after the 5 MiB firmware allocation (default 0x200000; maximum 16 MiB).");
-
-/* Preloaded-placement alias: map the iBoot-reserved SEG0/SEGi
- * phys at the entry IOVAs (the preload, with iBoot's patches in place).
- * Default off: the own-memory copy needs no reserved RAM, so it runs with
- * a stock m1n1. Only SoCs whose placement is recorded honor it
- * (ane_t602x_soc.preload_placement), and only over reserved RAM
- * (ane_t6021_fwload_placement_ok).
+/* Owned RAM after the 5 MiB firmware allocation, where the firmware keeps
+ * per-process state. A multiple of the DART page size.
  */
-static bool fw_alias_reserved;
-module_param(fw_alias_reserved, bool, 0444);
-MODULE_PARM_DESC(fw_alias_reserved,
-		 "T6021: map reserved SEG0 0x10000848000+0xc4000 at entry and SEG1 0x10001400000+0x438000 after it (probe refuses unless no-map /reserved-memory nodes cover both); 0 (default) = run the staged copy with iBoot's patches replayed (own memory, the only mode on T6020/T6022).");
-
-static bool ane_t6021_fw_alias_is_reserved(struct device *dev)
-{
-	const struct ane_t602x_soc *soc = of_device_get_match_data(dev);
-
-	return fw_alias_reserved && soc->preload_placement;
-}
-
-/* iBoot's T6021 SEG0/SEGi placement (pinned ADT segment-ranges record):
- * the physical pages fw_alias_reserved=1 hands to the ASC.
- */
-static const struct { u64 phys, len; } ane_t6021_fw_preload[] = {
-	{ 0x10000848000ull, 0xc4000ull },
-	{ 0x10001400000ull, 0x438000ull },
-};
-
-/* Only a no-map /reserved-memory node that the kernel took at boot keeps
- * it off those pages. m1n1 1.6.1 adds none, so this mode needs a boot
- * loader that reserves both windows (e.g. as ane-firmware@ nodes).
- */
-static bool ane_t6021_fw_preload_reserved(void)
-{
-	struct device_node *parent = of_find_node_by_path("/reserved-memory");
-	unsigned int i, covered = 0;
-
-	for (i = 0; parent && i < ARRAY_SIZE(ane_t6021_fw_preload); i++) {
-		u64 phys = ane_t6021_fw_preload[i].phys;
-		u64 end = phys + ane_t6021_fw_preload[i].len;
-		struct device_node *np;
-
-		for_each_available_child_of_node(parent, np) {
-			struct reserved_mem *rmem = of_reserved_mem_lookup(np);
-
-			if (rmem && of_property_read_bool(np, "no-map") &&
-			    rmem->base <= phys && end <= rmem->base + rmem->size) {
-				covered++;
-				of_node_put(np);
-				break;
-			}
-		}
-	}
-	of_node_put(parent);
-	return covered == ARRAY_SIZE(ane_t6021_fw_preload);
-}
-
-bool ane_t6021_fwload_placement_ok(struct device *dev)
-{
-	/* BINDING probe-top predicate, as ane_t6021_fwload_options_ok():
-	 * reserved mode never maps RAM the kernel may own.
-	 */
-	return !fw_load || !ane_t6021_fw_alias_is_reserved(dev) ||
-	       ane_t6021_fw_preload_reserved();
-}
-
-bool ane_t6021_fwload_requested(void)
-{
-	return fw_load;
-}
+#define ANE_T6021_FW_EXTRA_RAM	SZ_2M
 
 /* DART page size on t6021 (apple_dart probe line: "pagesize 4000");
- * fw_size is a multiple. Shared with the probe-top predicate below.
+ * fw_size is a multiple.
  */
 #define ANE_T6021_FW_ALIAS_PAGE	0x4000
-
-bool ane_t6021_fwload_options_ok(void)
-{
-	/* BINDING probe-top predicate. MUST be called before
-	 * devm_kzalloc / power / CPU release at every probe site.
-	 * The alloc-time check below runs as defense in depth.
-	 * fw_extra_ram must be 16 KiB-aligned and <= 16 MiB. Both alias
-	 * modes map the whole allocation, so the bound needs no mode.
-	 */
-	return fw_extra_ram <= SZ_16M &&
-	       IS_ALIGNED(fw_extra_ram, ANE_T6021_FW_ALIAS_PAGE);
-}
 
 /* Per-SoC data. RTK_soc_revision on T602x is a measured constant: m1n1
  * gives Linux no chip-revision. T6021: 0x11, as in the preloaded images;
@@ -204,7 +110,7 @@ const struct ane_t602x_soc ane_t6020_soc = {
 };
 
 const struct ane_t602x_soc ane_t6021_soc = {
-	.soc = 0x6021, .soc_revision = 0x11, .preload_placement = true,
+	.soc = 0x6021, .soc_revision = 0x11,
 	.fw = &ane_fw_selene, .tunables = &ane_t602x_asc_tunables,
 	.ps_cpu_off = 0x2e0, .pmu_pa = 0x28e084000ull,
 	.trace_td_off = 0x1c20458,
@@ -325,7 +231,7 @@ hole:
 	return -EIO;
 }
 
-static int ane_t6021_fw_alias_map(struct ane_t6021 *ane, bool reserved)
+static int ane_t6021_fw_alias_map(struct ane_t6021 *ane)
 {
 	const struct ane_t602x_soc *soc = of_device_get_match_data(ane->dev);
 	struct iommu_domain *dom = iommu_get_domain_for_dev(ane->dev);
@@ -364,114 +270,6 @@ static int ane_t6021_fw_alias_map(struct ane_t6021 *ane, bool reserved)
 	}
 	if (dev_is_dma_coherent(ane->dev))
 		prot |= IOMMU_CACHE;
-
-	if (reserved) {
-		/* Preloaded placement: the two reserved windows mapped at
-		 * the entry IOVAs. SEG0 0xc4000 is TEXT and SEG1 0x438000
-		 * is DATA (the 13.5 layout, ane_fw_selene.segs).
-		 * The windows are adjacent, so the mapping is one
-		 * contiguous run of `mapped` bytes starting at entry —
-		 * tracked exactly, because teardown must never unmap a
-		 * page that was not mapped (dart_unmap_pages WARNs on holes).
-		 * SEG1 IOVA = entry + 0xc4000 = 0x100000c4000 per the
-		 * pinned ADT segment-ranges record (0x10000000000 ->
-		 * 0x10000848000 0xc4000; 0x100000c4000 -> 0x10001400000
-		 * 0x438000). Note 0x100000c4000, not 0x1000000c4000:
-		 * one hex digit more maps DATA at 16 TiB and leaves the
-		 * fw DATA section unmapped past the SEG0 head.
-		 */
-		struct { u64 iova, phys, len; } win[] = {
-			{ 0x10000000000ull, ane_t6021_fw_preload[0].phys,
-			  ane_t6021_fw_preload[0].len },
-			{ 0, ane_t6021_fw_preload[1].phys, ane_t6021_fw_preload[1].len },
-			{ entry + 0x4fc000, 0, fw_extra_ram ? ane->fw_size - 0x4fc000 : 0 },
-		};
-		unsigned int w, windows = fw_extra_ram ? ARRAY_SIZE(win) : 2;
-
-		/* The remap is contiguous: SEG1 base = SEG0 base + SEG0
-		 * len (segment-ranges order). Derived, never hand-written:
-		 * a standalone literal is easy to get one digit off.
-		 * The remap base must also equal the latched entry, or
-		 * the fetch head is not where we mapped.
-		 */
-		win[1].iova = win[0].iova + win[0].len;
-		if (win[0].iova != entry) {
-			dev_err(ane->dev,
-				"fwalias: remap base %#llx != latched entry %#llx\n",
-				win[0].iova, entry);
-			return -EINVAL;
-		}
-
-		for (w = 0; w < windows; w++) {
-			u64 o;
-
-			for (o = 0; o < win[w].len; o += ANE_T6021_FW_ALIAS_PAGE) {
-				phys_addr_t pa = w < 2 ? win[w].phys + o :
-					iommu_iova_to_phys(dom, ane->fw_iova +
-							   win[w].iova + o - entry);
-				if (!pa || !IS_ALIGNED(pa, ANE_T6021_FW_ALIAS_PAGE)) {
-					ret = -EFAULT;
-					goto err_unmap_mapped;
-				}
-				if (iommu_iova_to_phys(dom, win[w].iova + o)) {
-					dev_err(ane->dev,
-						"fwalias: reserved entry +%#llx mapped — refusing\n",
-						win[w].iova + o - entry);
-					ret = -EEXIST;
-					goto err_unmap_mapped;
-				}
-				ret = iommu_map(dom, win[w].iova + o,
-						pa,
-						ANE_T6021_FW_ALIAS_PAGE,
-						ane_t6021_fw_prot(soc->fw->segs,
-								  ANE_FW_NSEGS,
-								  win[w].iova + o - entry,
-								  ANE_T6021_FW_ALIAS_PAGE,
-								  prot),
-						GFP_KERNEL);
-				if (ret) {
-					dev_err(ane->dev,
-						"fwalias: reserved map +%#llx: %d\n",
-						win[w].iova + o - entry, ret);
-					goto err_unmap_mapped;
-				}
-				/* per-window successfully mapped bytes */
-				ane->fw_alias_ext_len[w] = o + ANE_T6021_FW_ALIAS_PAGE;
-				ane->fw_alias_ext_iova[w] = win[w].iova;
-				if (iommu_iova_to_phys(dom, win[w].iova + o) != pa) {
-					ret = -EIO;
-					goto err_unmap_mapped;
-				}
-			}
-		}
-		ane->fw_alias_extn = windows;
-		ane->fw_alias_iova = entry;
-		dev_dbg(ane->dev,
-			"fwalias: reserved SEG0/SEGi at entry %#llx (%llx+%zx %llx+%zx, preloaded placement)\n",
-			entry,
-			ane->fw_alias_ext_iova[0], ane->fw_alias_ext_len[0],
-			ane->fw_alias_ext_iova[1], ane->fw_alias_ext_len[1]);
-		if (fw_extra_ram)
-			dev_dbg(ane->dev, "fwalias: owned heap [%#llx,%#llx) roundtrip verified\n",
-				win[2].iova, win[2].iova + win[2].len);
-		return ane_t6021_pmu_map(ane, dom);
-
-err_unmap_mapped:
-		/* Cleanup exactly the per-window bytes we mapped; windows
-		 * are not assumed adjacent (there can be a hole between
-		 * SEG0 and SEGi), and foreign collision mappings are
-		 * never touched.
-		 */
-		for (w = 0; w < windows; w++)
-			if (ane->fw_alias_ext_len[w])
-				iommu_unmap(dom, ane->fw_alias_ext_iova[w],
-					    ane->fw_alias_ext_len[w]);
-		memset(ane->fw_alias_ext_iova, 0,
-		       sizeof(ane->fw_alias_ext_iova));
-		memset(ane->fw_alias_ext_len, 0, sizeof(ane->fw_alias_ext_len));
-		ane->fw_alias_extn = 0;
-		return ret;
-	}
 
 	for (off = 0; off < ane->fw_size; off += ANE_T6021_FW_ALIAS_PAGE) {
 		phys_addr_t pa = iommu_iova_to_phys(dom, ane->fw_iova + off);
@@ -530,8 +328,7 @@ err_unmap_mapped:
 		entry, ane->fw_size / ANE_T6021_FW_ALIAS_PAGE,
 		&ane->fw_iova, &pa0);
 	/* The firmware's power service needs the pmgr sub-block mapped
-	 * IOVA == PA in every mode, this staged-DMA alias branch
-	 * included; without it the firmware faults (NO PMD FOR IOVA
+	 * IOVA == PA; without it the firmware faults (NO PMD FOR IOVA
 	 * 0x28e084008) and halts.
 	 */
 	return ane_t6021_pmu_map(ane, dom);
@@ -631,8 +428,6 @@ int ane_t6021_fwload_check(struct device *dev)
 	const char *reason = NULL;
 	int ret;
 
-	if (!fw_load)
-		return 0;
 	/*
 	 * The image is installed on the machine itself from Apple's files, so
 	 * a missing file is the normal state of a system that has not fetched
@@ -672,17 +467,8 @@ int ane_t6021_fwload_probe(struct ane_t6021 *ane)
 	dma_addr_t iova;
 	unsigned int i;
 	const char *reason = NULL;
-	u32 alloc_size = ANE_FW_BUF_SIZE + fw_extra_ram;
+	u32 alloc_size = ANE_FW_BUF_SIZE + ANE_T6021_FW_EXTRA_RAM;
 	int ret;
-	bool reserved = ane_t6021_fw_alias_is_reserved(ane->dev);
-
-	if (!fw_load)
-		return 0;
-	if (fw_extra_ram > SZ_16M || !IS_ALIGNED(fw_extra_ram, ANE_T6021_FW_ALIAS_PAGE))
-		return -EINVAL;
-	/* The 64-bit coherent mask is set once in ane_t6021_probe,
-	 * BEFORE rtkit_init allocates the rings.
-	 */
 
 	ret = request_firmware(&fw, img->name, ane->dev);
 	if (ret) {
@@ -725,10 +511,10 @@ int ane_t6021_fwload_probe(struct ane_t6021 *ane)
 		img->name, entry, &iova, alloc_size);
 
 	ret = ane_t6021_fw_staged_protect(ane);
-	if (!ret && !reserved)
+	if (!ret)
 		ret = ane_t6021_fw_patch(ane, buf);
 	if (!ret)
-		ret = ane_t6021_fw_alias_map(ane, reserved);
+		ret = ane_t6021_fw_alias_map(ane);
 	if (ret) {
 		ane_t6021_fwload_remove(ane);
 		release_firmware(fw);
@@ -741,9 +527,8 @@ int ane_t6021_fwload_probe(struct ane_t6021 *ane)
 
 bool ane_t6021_fwload_recoverable(struct ane_t6021 *ane)
 {
-	return fw_load && ane->fw_buf && ane->fw_image &&
-	       ane->fw_size >= ANE_FW_BUF_SIZE &&
-	       !ane_t6021_fw_alias_is_reserved(ane->dev);
+	return ane->fw_buf && ane->fw_image &&
+	       ane->fw_size >= ANE_FW_BUF_SIZE;
 }
 
 /* Restore the validated image in its existing owned mappings. The caller
@@ -790,11 +575,9 @@ void ane_t6021_fwload_remove(struct ane_t6021 *ane)
 		struct iommu_domain *dom = iommu_get_domain_for_dev(ane->dev);
 		int i;
 
-		/* Unmap exactly the per-window recorded extents: the
-		 * reserved-alias windows are not assumed adjacent (there
-		 * can be a hole between SEG0 and SEGi) and unmapping bytes
-		 * that were never mapped trips a WARN in dart_unmap_pages
-		 * (io-pgtable-dart.c).
+		/* Unmap exactly the per-window recorded extents: unmapping
+		 * bytes that were never mapped trips a WARN in
+		 * dart_unmap_pages (io-pgtable-dart.c).
 		 */
 		if (dom)
 			for (i = 0; i < ane->fw_alias_extn; i++)
@@ -821,7 +604,6 @@ void ane_t6021_fwload_remove(struct ane_t6021 *ane)
 	!defined(MODULE)
 #include <kunit/test.h>
 #include <linux/limits.h>
-#include <linux/module.h>
 
 #define ANE_FWLOAD_TEST_MAX_MAPS	8
 #define ANE_FWLOAD_TEST_DEV_NAME	"ane-t6021-fwload-test"
