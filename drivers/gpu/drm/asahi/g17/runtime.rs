@@ -6661,7 +6661,7 @@ mod shared_capacity_tests {
         let status_e = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (comp_e, fence_e) = Completion::test_pair(&contexts, &status_e).unwrap();
         let mut e = PublicationBatch::lazy(&spare);
-        assert!(e.push(Deferred::FailedOwned(comp_e, EIO)).is_ok());
+        assert!(e.events.push(Deferred::FailedOwned(comp_e, EIO)).is_ok());
         assert!(!e.is_untouched());
         assert_eq!(status_e.get(), EIO.to_errno());
         assert_eq!(fence_status(&fence_e), 0);
@@ -6669,7 +6669,7 @@ mod shared_capacity_tests {
         let status_f = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (comp_f, fence_f) = Completion::test_pair(&contexts, &status_f).unwrap();
         let mut f = PublicationBatch::lazy(&spare);
-        assert!(f.push(Deferred::FailedOwned(comp_f, EIO)).is_ok());
+        assert!(f.events.push(Deferred::FailedOwned(comp_f, EIO)).is_ok());
         assert_eq!(spare.lock().overflow.len(), 2);
 
         // Finishing `f` settles only `f`'s completion and leaves `e`'s entry
@@ -6689,11 +6689,11 @@ mod shared_capacity_tests {
         for _ in 0..overflow_cap {
             let s = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
             let (comp, _) = Completion::test_pair(&contexts, &s).unwrap();
-            assert!(e.push(Deferred::FailedOwned(comp, EIO)).is_ok());
+            assert!(e.events.push(Deferred::FailedOwned(comp, EIO)).is_ok());
         }
         let extra_status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (extra_comp, _) = Completion::test_pair(&contexts, &extra_status).unwrap();
-        assert_eq!(e.push(Deferred::FailedOwned(extra_comp, EIO)), Err(EIO));
+        assert_eq!(e.events.push(Deferred::FailedOwned(extra_comp, EIO)), Err(EIO));
         assert_eq!(extra_status.get(), EIO.to_errno());
         e.finish_batch();
         assert!(spare.lock().overflow.is_empty());
