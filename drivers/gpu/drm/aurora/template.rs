@@ -1914,7 +1914,15 @@ mod tests {
             (0xc8c, 0xca0),
         ];
         const EMPTY: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
-        for (is_g15s, render_flags) in [(false, 0), (true, 0), (false, EMPTY), (true, EMPTY)] {
+        const SPLIT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
+        // The words for the first and the last segment of a split pass.
+        let segments = |flags: u32| {
+            [flags & (EMPTY | SPLIT) != 0, flags & EMPTY != 0].map(|on| u32::from(on).to_ne_bytes())
+        };
+        for (is_g15s, render_flags) in [
+            (false, 0), (false, SPLIT), (false, EMPTY), (false, EMPTY | SPLIT),
+            (true, 0), (true, SPLIT), (true, EMPTY), (true, EMPTY | SPLIT),
+        ] {
             let mut tpl = ClassicRenderTemplate::new()?;
             let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
             let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
@@ -2064,9 +2072,9 @@ mod tests {
             assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
             assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
             // The scrubbed span holds the empty-tile words of a split pass: they must be back.
-            let empty = u32::from(render_flags != 0).to_ne_bytes();
-            assert_eq!(&fs_w[0xba8..0xbac], &empty[..]);
-            assert_eq!(&fs_w[0xbac..0xbb0], &empty[..]);
+            let [first, last] = segments(render_flags);
+            assert_eq!(&fs_w[0xba8..0xbac], &first[..]);
+            assert_eq!(&fs_w[0xbac..0xbb0], &last[..]);
             assert_eq!(fs_s.as_slice(), ref_fs_s.as_slice());
             for &(a, b) in &TA_DIRTY {
                 assert!(ranges_cover(&ta_cleans, a, b));
@@ -2075,21 +2083,24 @@ mod tests {
                 assert!(ranges_cover(&fs_cleans, a, b));
             }
 
-            // The other flag value in the same slot is another template, not a patch of this one.
-            let pkt3 = uapi::drm_aurora_pkt_render { render_flags: render_flags ^ EMPTY, ..pkt2 };
-            let geo3 = cmd::ClassicGeometry::new(&pkt3, prefs.heap_gva, 1, 16);
-            let r3 = cmd::ClassicRenderRefs { uuid: 103, ..r2 };
-            assert_eq!(
-                tpl.encode(
-                    0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
-                    is_g15s, fs_uma_ptc, &r3, &prefs, &pkt3, &geo3, None, 5, 0x400, false, &ray,
-                    atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
-                ),
-                Path::Full
-            );
-            let empty = u32::from(render_flags == 0).to_ne_bytes();
-            assert_eq!(&fs_w[0xba8..0xbac], &empty[..]);
-            assert_eq!(&fs_w[0xbac..0xbb0], &empty[..]);
+            // Other flags in the same slot are another template, not a patch of this one.
+            for (uuid, change) in [(103, SPLIT), (104, EMPTY), (105, EMPTY | SPLIT)] {
+                let render_flags = render_flags ^ change;
+                let pkt3 = uapi::drm_aurora_pkt_render { render_flags, ..pkt2 };
+                let geo3 = cmd::ClassicGeometry::new(&pkt3, prefs.heap_gva, 1, 16);
+                let r3 = cmd::ClassicRenderRefs { uuid, ..r2 };
+                assert_eq!(
+                    tpl.encode(
+                        0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                        is_g15s, fs_uma_ptc, &r3, &prefs, &pkt3, &geo3, None, 5, 0x400, false,
+                        &ray, atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+                    ),
+                    Path::Full
+                );
+                let [first, last] = segments(render_flags);
+                assert_eq!(&fs_w[0xba8..0xbac], &first[..]);
+                assert_eq!(&fs_w[0xbac..0xbb0], &last[..]);
+            }
         }
         Ok(())
     }

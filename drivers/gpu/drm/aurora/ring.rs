@@ -163,9 +163,10 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
+                /* Tier 3 has its own render encoder, which doesn't know SPLIT_EMPTY_TILES. */
+                let tier = if spec.is_tier3() { VERTEX_SCRATCH } else { SPLIT_EMPTY_TILES };
                 (
-                    BASE_RENDER_FLAGS | mesh | clustering | scratch,
+                    BASE_RENDER_FLAGS | mesh | clustering | tier,
                     as_build | NO_QUERY_ACCESS | visible,
                 )
             }
