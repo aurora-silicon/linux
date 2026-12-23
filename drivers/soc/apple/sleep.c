@@ -1155,6 +1155,7 @@ struct apple_sleep {
 	void __iomem *apcie_clkgen;
 	void __iomem *apcie_phy;
 	void __iomem *apcie_rc;
+	u32 apcie_lane_cfg;	/* See sleep_apcie_lane_cfg() */
 #define APCIE_SLEEP_PORTS_MAX 4
 
 	bool apcie_port_stopped;
@@ -5769,6 +5770,15 @@ static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 	}
 }
 
+/*
+ * How the block's lanes are split between its ports: the board's choice, which the boot
+ * loader writes and the power loss clears. Read with the block on; else the last one stays.
+ */
+static u32 sleep_apcie_lane_cfg(void __iomem *rc, bool on, u32 last)
+{
+	return rc && on ? readl(rc + APCIE_RC_ZERO) : last;
+}
+
 static int sleep_apcie_phy_clock(void __iomem *phy)
 {
 	u32 val;
@@ -5979,6 +5989,9 @@ static void apple_sleep_lower_apcie(struct apple_sleep *s)
 	gp_on = sleep_ps_wait_on(s, d->apcie_sys_gp, gp_val);
 	phy_val = sleep_ps_lower_start(s, d->apcie_phy_sw);
 	phy_on = sleep_ps_wait_on(s, d->apcie_phy_sw, phy_val);
+
+	s->apcie_lane_cfg = sleep_apcie_lane_cfg(s->apcie_rc, st_on && gp_on && phy_on,
+						 s->apcie_lane_cfg);
 
 	if (phy_on)
 		sleep_apcie_port_stop_once(s);
@@ -6389,7 +6402,7 @@ static int apple_sleep_raise_apcie(struct apple_sleep *s)
 	writel(readl(s->apcie_phy + APCIE_PHY_COMMON) | BIT(0), s->apcie_phy + APCIE_PHY_COMMON);
 	writel(readl(ctrl) | APCIE_PHY_CTRL_UP, ctrl);
 
-	writel(0, s->apcie_rc + APCIE_RC_ZERO);
+	writel(s->apcie_lane_cfg, s->apcie_rc + APCIE_RC_ZERO);
 	writel(0x140, s->apcie_rc + APCIE_RC_READY_CFG);
 	writel(1, s->apcie_rc + APCIE_RC_READY_START);
 
