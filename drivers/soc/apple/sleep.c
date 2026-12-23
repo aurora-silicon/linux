@@ -5564,6 +5564,32 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
 
+/* This wake is dark only as long as no port controller reports a cable. */
+static bool sleep_plug_unconfirmed;
+
+/*
+ * The SMC wakes the AP for USB-C_plug also when nothing changed on any port. With the lid open,
+ * or on a Mac without one, somebody may have plugged something in: the wake starts dark, and the
+ * port controllers' resume tells which it was.
+ */
+void apple_sleep_plug_wake(unsigned int irq)
+{
+	WRITE_ONCE(sleep_plug_unconfirmed, true);
+	pm_set_dark_wake_irq(irq);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_wake);
+
+void apple_sleep_plug_changed(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_plug_changed, dev);
+
+	if (!pm_dark_wake() || !READ_ONCE(sleep_plug_unconfirmed))
+		return;
+	dev_info(dev, "a cable came or went during the sleep: a full wake\n");
+	pm_system_wakeup();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_plug_changed);
+
 /* Read in the SMC's noirq resume. Forgotten as each sleep begins. */
 static int sleep_lid_closed = -ENODATA;
 
@@ -5599,6 +5625,7 @@ void apple_sleep_reset_wake_state(void)
 	WRITE_ONCE(sleep_lid_closed, -ENODATA);
 	WRITE_ONCE(sleep_radio_woke, -ENODATA);
 	WRITE_ONCE(sleep_smc_woke_alone, false);
+	WRITE_ONCE(sleep_plug_unconfirmed, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
 

@@ -407,3 +407,11 @@
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/* The SMC PMU's event names (J504 ADT, smc-pmu event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "sdconn", "charger",
+				  "wifibt", "trackpadkeyboard", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};

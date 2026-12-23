@@ -610,6 +610,7 @@
 /* The sleep overlays refer to the port controllers defined above. */
 #include "t6050-j714c-sleep.dtsi"
 #include "t6050-j714c-sleep-devices.dtsi"
+#include "t6050-laptop-wake-reasons.dtsi"
 
 /* Keep the 14-inch panel dimensions after the Max device overlay. */
 &panel {
