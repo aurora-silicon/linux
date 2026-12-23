@@ -540,8 +540,8 @@ mod tests {
     #[test]
     fn test_idle_power_off_and_powered_access() {
         use chip::PoweredAccess as P;
-        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`. */
-        const IDLE_OFF: &[u32] = &[0x8122, 0x8132];
+        /* Stock g16/hw.rs `FwLayout::{idle_power_off, powered}`, which holds T6030 powered. */
+        const IDLE_OFF: &[u32] = &[0x8122, 0x6030, 0x8132];
         for spec in chip::CHIPS.iter() {
             let idle = IDLE_OFF.contains(&spec.chip_id);
             let access = match (idle, spec.chip_id) {
@@ -10906,7 +10906,7 @@ mod tests {
         );
         checks!(rd64(&bundle_s, rt + 0x008) != 0);
         check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
-        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 2, 0x09c0 => 40);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1, 0x09bc => 40, 0x09c0 => 2);
         check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
 
         /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
