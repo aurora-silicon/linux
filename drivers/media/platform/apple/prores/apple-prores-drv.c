@@ -4373,7 +4373,13 @@ EXPORT_SYMBOL_IF_KUNIT(apr_kunit_queue_job);
 
 void apr_kunit_run_watchdog(struct apr_dev *apr)
 {
+	/*
+	 * With a job left, the watchdog arms itself again. That run would be on
+	 * a workqueue, where the test's static stubs do not apply.
+	 */
+	disable_delayed_work_sync(&apr->watchdog);
 	apr_watchdog(&apr->watchdog.work);
+	enable_delayed_work(&apr->watchdog);
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_run_watchdog);
 
