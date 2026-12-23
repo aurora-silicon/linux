@@ -1525,6 +1525,102 @@ static void apple_nvme_test_suspend_waits_for_reset(struct kunit *test)
 	flush_work(&s->anv.ctrl.reset_work);
 }
 
+static bool apple_nvme_test_ans_on;
+
+static int apple_nvme_test_disable_ok(struct apple_nvme *anv, bool shutdown)
+{
+	return 0;
+}
+
+static bool apple_nvme_test_ans_running(struct apple_nvme *anv)
+{
+	return apple_nvme_test_ans_on;
+}
+
+/* ANS acknowledges the first half of the shutdown and then nothing. */
+static int apple_nvme_test_shutdown_fails(struct apple_nvme *anv)
+{
+	apple_nvme_test_ans_on = false;
+	return -ETIME;
+}
+
+/*
+ * Pre-M4: no resume follows a sleep that this driver refused, so the suspend
+ * itself has to bring the controller back that it stopped.
+ */
+static void apple_nvme_test_refused_sleep_restarts(struct kunit *test)
+{
+	struct apple_nvme_test_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "nvme-apple-refused");
+	void *coproc = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, coproc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	s->anv.hw = &apple_nvme_t8103_hw;
+	s->anv.dev = dev;
+	s->anv.mmio_coproc = (__force void __iomem *)coproc;
+	s->anv.ctrl.device = dev;
+	spin_lock_init(&s->anv.ctrl.lock);
+	init_waitqueue_head(&s->anv.ctrl.state_wq);
+	dev_set_drvdata(dev, &s->anv);
+	INIT_WORK(&s->anv.ctrl.reset_work, apple_nvme_test_slow_reset);
+	WRITE_ONCE(s->anv.ctrl.state, NVME_CTRL_LIVE);
+	s->end_state = NVME_CTRL_LIVE;
+	apple_nvme_test_ans_on = true;
+	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_disable_ok);
+	kunit_activate_static_stub(test, apple_nvme_ans_running, apple_nvme_test_ans_running);
+	kunit_activate_static_stub(test, apple_nvme_rtkit_shutdown,
+				   apple_nvme_test_shutdown_fails);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_suspend(dev), -ETIME);
+	flush_work(&s->anv.ctrl.reset_work);
+	KUNIT_EXPECT_TRUE(test, s->reset_done);
+	KUNIT_EXPECT_FALSE(test, s->anv.fw_sleep_restart);
+}
+
+struct apple_nvme_test_remove {
+	struct work_struct work;
+	struct completion done;
+	struct apple_nvme *anv;
+};
+
+static void apple_nvme_test_remove_work(struct work_struct *work)
+{
+	struct apple_nvme_test_remove *r =
+		container_of(work, struct apple_nvme_test_remove, work);
+
+	apple_nvme_remove_ioq(r->anv, false);
+	complete(&r->done);
+}
+
+/*
+ * The disable after an admin timeout runs while the command that timed out
+ * still has its tag: it must not wait for a tag to delete the I/O queues.
+ */
+static void apple_nvme_test_remove_ioq_no_tag(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme_test_remove *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	ctx->anv->ctrl.admin_q = ctx->admin_q;
+	for (i = 0; i < ctx->anv->admin_tagset.queue_depth; i++)
+		apple_nvme_test_start_admin(test, ctx);
+
+	r->anv = ctx->anv;
+	init_completion(&r->done);
+	INIT_WORK(&r->work, apple_nvme_test_remove_work);
+	queue_work(system_dfl_wq, &r->work);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&r->done, 2 * HZ), 0);
+
+	/* Free the tags, so that the work ends even if it did wait. */
+	apple_nvme_test_release_all(ctx->anv);
+	flush_work(&r->work);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_shutdown_timeout),
 	KUNIT_CASE(apple_nvme_test_shn_skip),
@@ -1548,6 +1644,8 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_remove_dead_ctrl_work_order),
 	KUNIT_CASE(apple_nvme_test_freeze_once),
 	KUNIT_CASE(apple_nvme_test_suspend_waits_for_reset),
+	KUNIT_CASE(apple_nvme_test_refused_sleep_restarts),
+	KUNIT_CASE(apple_nvme_test_remove_ioq_no_tag),
 	{}
 };
 
