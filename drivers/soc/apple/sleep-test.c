@@ -3700,6 +3700,218 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
 }
 
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+/* A Mac's display in the device tree, and a sleep driver that has probed on it. */
+struct apple_sleep_test_mac {
+	struct apple_sleep_test_coproc_state st;
+	struct apple_sleep_test_cs tree;
+	struct apple_sleep_test_cs handoff;
+	struct device_node *dcp;
+	struct device_node *fb;
+	suspend_state_t saved_current;
+	suspend_state_t saved_default;
+};
+
+static struct apple_sleep_test_mac *sleep_test_mac;
+
+static void apple_sleep_test_display_nodes(struct device_node **dcp, struct device_node **fb)
+{
+	*dcp = of_node_get(sleep_test_mac->dcp);
+	*fb = of_node_get(sleep_test_mac->fb);
+}
+
+static void apple_sleep_test_mac_restore(void *data)
+{
+	struct apple_sleep_test_mac *mac = data;
+
+	mem_sleep_current = mac->saved_current;
+	mem_sleep_default = mac->saved_default;
+	sleep_test_mac = NULL;
+}
+
+enum apple_sleep_test_panel {
+	SLEEP_TEST_NO_PANEL,
+	SLEEP_TEST_DCP_PANEL,
+	SLEEP_TEST_FB_PANEL,
+};
+
+/* The coprocessor is disabled, as in the trees whose display is handed over at boot. */
+static struct apple_sleep_test_mac *apple_sleep_test_mac_init(struct kunit *test,
+							      enum apple_sleep_test_panel panel,
+							      bool late_handoff)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *panel_np = NULL;
+	struct apple_sleep_test_mac *mac;
+	struct of_changeset *cs;
+	char name[48];
+	u32 phandle;
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	mac = kunit_kzalloc(test, sizeof(*mac), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mac);
+
+	cs = &mac->tree.cs;
+	of_changeset_init(cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							&mac->tree), 0);
+	of_changeset_init(&mac->handoff.cs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_cs_release,
+							&mac->handoff), 0);
+
+	id = atomic_inc_return(&instance);
+	phandle = 0x7f300000U + id;
+	snprintf(name, sizeof(name), "kunit-sleep-mac-%d", id);
+	box = apple_sleep_test_node(test, cs, of_root, name);
+	mac->fb = apple_sleep_test_node(test, cs, box, "framebuffer@0");
+	mac->dcp = apple_sleep_test_node(test, cs, box, "dcp@7f300000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, mac->dcp, "status", "disabled"), 0);
+	if (late_handoff)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, mac->dcp,
+								"apple,j613-25g83-profile", 1), 0);
+	/* Both kinds of panel node may be disabled themselves. */
+	if (panel != SLEEP_TEST_NO_PANEL) {
+		panel_np = apple_sleep_test_node(test, cs, panel == SLEEP_TEST_DCP_PANEL ?
+						 mac->dcp : box, "panel");
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, panel_np, "status",
+								   "disabled"), 0);
+	}
+	if (panel == SLEEP_TEST_FB_PANEL)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, mac->fb, "panel", phandle), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(cs), 0);
+	mac->tree.applied = true;
+	if (panel_np)
+		panel_np->phandle = phandle;
+
+	mac->saved_current = mem_sleep_current;
+	mac->saved_default = mem_sleep_default;
+	sleep_test_mac = mac;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_mac_restore,
+							mac), 0);
+	kunit_activate_static_stub(test, sleep_display_nodes, apple_sleep_test_display_nodes);
+	/* What suspend_set_ops() leaves without mem_sleep_default= on the command line */
+	mem_sleep_current = PM_SUSPEND_MEM;
+	mem_sleep_default = PM_SUSPEND_MAX;
+
+	/* Has .begin stop with -EOPNOTSUPP once it is past the panel, before any hardware */
+	mac->st.soc.unavailable_reason = "test profile";
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		mac->st.saved_sleep = apple_sleep;
+		memcpy(mac->st.saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		mac->st.sleep.dev = &mac->st.dummy_dev;
+		mac->st.sleep.soc = &mac->st.soc;
+		apple_sleep = &mac->st.sleep;
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore,
+							&mac->st), 0);
+	return mac;
+}
+
+/* What the display gate does once it has checked the boot loader's handoff. */
+static void apple_sleep_test_mac_hand_over(struct kunit *test, struct apple_sleep_test_mac *mac)
+{
+	KUNIT_ASSERT_EQ(test, of_changeset_update_prop_string(&mac->handoff.cs, mac->dcp, "status",
+							      "okay"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&mac->handoff.cs), 0);
+	mac->handoff.applied = true;
+}
+
+/* A laptop whose display handoff was refused: s2idle by default, and never a deep sleep. */
+static void apple_sleep_test_panel_refused_handoff(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     false);
+	unsigned int dcp_refs = kref_read(&mac->dcp->kobj.kref);
+	unsigned int fb_refs = kref_read(&mac->fb->kobj.kref);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_TO_IDLE);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_TO_IDLE), 0);
+
+	/* Asked for on the command line it stays selected, and is still refused. */
+	mem_sleep_current = PM_SUSPEND_MEM;
+	mem_sleep_default = PM_SUSPEND_MEM;
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	/* An opt-in on an untested node is the tester's to make. */
+	mac->st.sleep.untested = true;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->dcp->kobj.kref), dcp_refs);
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->fb->kobj.kref), fb_refs);
+}
+
+/* The same laptop with its display handed over: a deep sleep by default, and not refused. */
+static void apple_sleep_test_panel_handed_over(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     false);
+	unsigned int refs;
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	refs = kref_read(&mac->dcp->kobj.kref);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, kref_read(&mac->dcp->kobj.kref), refs);
+}
+
+/* A desktop keeps its internal display coprocessor disabled and has no panel to lose. */
+static void apple_sleep_test_panel_desktop(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_NO_PANEL,
+								     false);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+	KUNIT_EXPECT_EQ(test, apple_sleep_begin(PM_SUSPEND_MEM), -EOPNOTSUPP);
+
+	/* Nor does a tree without the coprocessor say anything about a panel. */
+	mac->dcp = NULL;
+	mac->fb = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
+/* An iMac's tree has its panel on the boot framebuffer only. */
+static void apple_sleep_test_panel_framebuffer(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_FB_PANEL,
+								     false);
+
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_TO_IDLE);
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+
+/* A handoff that comes after the sleep driver's probe leaves the default to it. */
+static void apple_sleep_test_panel_late_handoff(struct kunit *test)
+{
+	struct apple_sleep_test_mac *mac = apple_sleep_test_mac_init(test, SLEEP_TEST_DCP_PANEL,
+								     true);
+
+	apple_sleep_panel_default(mac->st.sleep.dev);
+	KUNIT_EXPECT_TRUE(test, mem_sleep_current == PM_SUSPEND_MEM);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_deep_vetoed());
+
+	apple_sleep_test_mac_hand_over(test, mac);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_deep_vetoed());
+}
+#endif
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -3715,6 +3927,11 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_map_apcie_fallback_and_unwind),
 	KUNIT_CASE(apple_sleep_test_map_pins_and_debug_port_unwind),
 	KUNIT_CASE(apple_sleep_test_gate_prepare_refcount_and_release),
+	KUNIT_CASE(apple_sleep_test_panel_refused_handoff),
+	KUNIT_CASE(apple_sleep_test_panel_handed_over),
+	KUNIT_CASE(apple_sleep_test_panel_desktop),
+	KUNIT_CASE(apple_sleep_test_panel_framebuffer),
+	KUNIT_CASE(apple_sleep_test_panel_late_handoff),
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
