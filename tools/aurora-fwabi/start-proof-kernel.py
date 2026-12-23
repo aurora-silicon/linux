@@ -282,27 +282,38 @@ class Tree:
     }
 
     def __init__(self, data):
-        import libfdt
-
-        fdt = libfdt.Fdt(data)
+        magic, _, structure, strings, _, version = struct.unpack_from(">6I", data)
+        if magic != 0xd00dfeed or version < 16:
+            raise ValueError("not a flattened device tree")
         self.nodes, self.phandles = [], {}
+        open_nodes, at = [], structure
 
-        def walk(offset, parent, path):
-            props, p = {}, fdt.first_property_offset(offset, [libfdt.NOTFOUND])
-            while p >= 0:
-                prop = fdt.get_property_by_offset(p)
-                props[prop.name] = bytes(prop)
-                p = fdt.next_property_offset(p, [libfdt.NOTFOUND])
-            node = Node(path, parent, props)
-            self.nodes.append(node)
-            if "phandle" in props:
+        def text(start):
+            return data[start:data.index(b"\0", start)].decode()
+
+        while True:
+            token, = struct.unpack_from(">I", data, at)
+            at += 4
+            if token == 1:  # FDT_BEGIN_NODE
+                name = text(at)
+                at += (len(name.encode()) + 4) & ~3
+                parent = open_nodes[-1] if open_nodes else None
+                node = Node(parent.path + "/" + name if parent else "", parent, {})
+                self.nodes.append(node)
+                open_nodes.append(node)
+            elif token == 2:  # FDT_END_NODE
+                open_nodes.pop()
+            elif token == 3:  # FDT_PROP
+                size, name = struct.unpack_from(">2I", data, at)
+                open_nodes[-1].props[text(strings + name)] = bytes(data[at + 8:at + 8 + size])
+                at += 8 + ((size + 3) & ~3)
+            elif token == 9:  # FDT_END
+                break
+            elif token != 4:  # FDT_NOP
+                raise ValueError(f"bad device tree token {token:#x}")
+        for node in self.nodes:
+            if "phandle" in node.props:
                 self.phandles[node.cell("phandle")] = node
-            child = fdt.first_subnode(offset, [libfdt.NOTFOUND])
-            while child >= 0:
-                walk(child, node, path + "/" + fdt.get_name(child))
-                child = fdt.next_subnode(child, [libfdt.NOTFOUND])
-
-        walk(0, None, "")
         self.root = self.nodes[0]
 
     def references(self, node, prop, count):

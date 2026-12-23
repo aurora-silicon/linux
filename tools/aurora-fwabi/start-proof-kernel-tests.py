@@ -8,8 +8,6 @@ import struct
 import tempfile
 import unittest
 
-import libfdt
-
 spec = importlib.util.spec_from_file_location(
     "proof", Path(__file__).with_name("start-proof-kernel.py"))
 proof = importlib.util.module_from_spec(spec)
@@ -107,21 +105,27 @@ def mac(**change):
 
 
 def blob(tree):
-    fdt = libfdt.FdtSw()
-    fdt.finish_reservemap()
+    strings, body = b"", b""
     children = {p: [c for c in tree if c.rpartition("/")[0] == p and c != p] for p in tree}
 
+    def pad(value):
+        return value + bytes(-len(value) % 4)
+
     def emit(path):
-        with fdt.add_node(path.rpartition("/")[2]):
-            for name, value in tree[path].items():
-                fdt.property(name, value)
-            for child in children[path]:
-                emit(child)
+        nonlocal strings, body
+        body += struct.pack(">I", 1) + pad(path.rpartition("/")[2].encode() + b"\0")
+        for name, value in tree[path].items():
+            body += struct.pack(">3I", 3, len(value), len(strings)) + pad(value)
+            strings += name.encode() + b"\0"
+        for child in children[path]:
+            emit(child)
+        body += struct.pack(">I", 2)
 
     emit("")
-    out = fdt.as_fdt()
-    out.pack()
-    return bytes(out.as_bytearray())
+    body += struct.pack(">I", 9)
+    header = struct.pack(">10I", 0xd00dfeed, 56 + len(body) + len(strings), 56, 56 + len(body), 40,
+                         17, 16, 0, len(strings), len(body))
+    return header + bytes(16) + body + strings
 
 
 class SmallMac(unittest.TestCase):
