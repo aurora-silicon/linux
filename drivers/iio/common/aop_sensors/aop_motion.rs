@@ -25,7 +25,7 @@ use kernel::{
     device::{self, Bound, Core},
     devres, module_platform_driver, new_delayed_work, new_mutex, new_spinlock, of, platform,
     prelude::*,
-    soc::apple::aop::{EPICService, FakehidListener, FakehidRegistration, AOP},
+    soc::apple::aop::{self, EPICService, FakehidListener, FakehidRegistration, AOP},
     sync::{
         aref::ARef,
         atomic::{Atomic, Relaxed},
@@ -83,12 +83,15 @@ struct Protocol {
     interval_us: u32,
     /// Send the companion properties around the interval.
     companions: bool,
+    /// The packets are known to give the time of the sample.
+    packet_time: bool,
 }
 
 /// Calibration, then the interval: 50 Hz.
 static PROTOCOL_V1: Protocol = Protocol {
     interval_us: 20_000,
     companions: false,
+    packet_time: false,
 };
 
 /// The M5 (T8142) firmware: the companion properties, and 100 Hz, the
@@ -96,6 +99,7 @@ static PROTOCOL_V1: Protocol = Protocol {
 static PROTOCOL_T8142: Protocol = Protocol {
     interval_us: 10_000,
     companions: true,
+    packet_time: true,
 };
 /// How long a direct read waits for the first report of a fresh start.
 const FIRST_SAMPLE_MS: i64 = 200;
@@ -715,12 +719,13 @@ unsafe impl Send for IioPtr {}
 // SAFETY: See above.
 unsafe impl Sync for IioPtr {}
 
-impl FakehidListener for State {
-    fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
+impl State {
+    /// Takes the sample of a report that was taken `age` nanoseconds ago.
+    fn push(&self, data: &[u8], age: i64) -> Result<()> {
         let xyz = decode(data).ok_or(EMSGSIZE)?;
         *self.sample.lock() = Sample { xyz, valid: true };
         // SAFETY: The listener is removed before the IIO device is freed.
-        let timestamp = unsafe { bindings::iio_get_time_ns(self.iio.0) };
+        let timestamp = unsafe { bindings::iio_get_time_ns(self.iio.0) } - age;
         let scan = Scan {
             xyz,
             pad: 0,
@@ -731,6 +736,24 @@ impl FakehidListener for State {
         // timestamp. The core copies what the enabled buffers take.
         unsafe { bindings::iio_push_to_buffers(self.iio.0, ptr::from_ref(&scan).cast()) };
         Ok(())
+    }
+}
+
+impl FakehidListener for State {
+    fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
+        self.push(data, 0)
+    }
+
+    /// Stamps the sample with the time it was taken, on the clock the user chose for the
+    /// device. The AOP passes a sample on up to 9 ms later, and the report arrives with the
+    /// jitter of the interrupt and the worker. Without a packet time it is the arrival time.
+    fn process_timed_report(&self, data: &[u8], sampled_us: u64) -> Result<()> {
+        let age = if self.kind.protocol.packet_time {
+            aop::age_ns(sampled_us).unwrap_or(0)
+        } else {
+            0
+        };
+        self.push(data, age)
     }
 }
 
