@@ -675,20 +675,20 @@ static void apple_pcie_disk_test_unlink(void *data)
 
 static void apple_pcie_disk_test_park(struct apple_pcie *pcie)
 {
-	pcie->t6050_parked |= BIT(1);
+	pcie->t6050_parked |= BIT(1) | BIT(2);
 }
 
 /* A card behind a port that a deep sleep parks makes it a light one only while it is in use. */
 static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 {
 	struct platform_device *host, *reader;
-	struct apple_pcie_port *port, *radio;
+	struct apple_pcie_port *port, *radio, *idle;
 	struct pci_host_bridge *bridge;
 	struct apple_pcie *pcie;
 	struct gendisk *disk;
 	struct pci_dev *rp;
 	struct pci_bus *bus;
-	struct file *file;
+	struct file *file, *second;
 
 	bridge = pci_alloc_host_bridge(sizeof(*pcie));
 	KUNIT_ASSERT_NOT_NULL(test, bridge);
@@ -703,10 +703,16 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, port);
 	radio = kunit_kzalloc(test, sizeof(*radio), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, radio);
+	idle = kunit_kzalloc(test, sizeof(*idle), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, idle);
 	/* Only compared with NULL */
 	port->pwren = (struct gpio_desc *)port;
 	port->idx = 1;
+	idle->pwren = (struct gpio_desc *)idle;
+	idle->idx = 2;
 	list_add_tail(&radio->entry, &pcie->ports);
+	/* An empty candidate is visited before the reader. Neither may be parked. */
+	list_add_tail(&idle->entry, &pcie->ports);
 	list_add_tail(&port->entry, &pcie->ports);
 	pcie->t6050_port = radio;
 
@@ -771,12 +777,27 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 	port->pwren = (struct gpio_desc *)port;
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	/* A second user keeps the veto across the first close. */
+	second = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(second)) {
+		bdev_fput(file);
+		flush_delayed_fput();
+		KUNIT_FAIL_AND_ABORT(test, "second open failed");
+	}
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
 	bdev_fput(file);
+	flush_delayed_fput();
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
+	bdev_fput(second);
 	/* A kernel thread's last fput is deferred. */
 	flush_delayed_fput();
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), 0);
-	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, BIT(1));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, BIT(1) | BIT(2));
 }
 #endif
 
