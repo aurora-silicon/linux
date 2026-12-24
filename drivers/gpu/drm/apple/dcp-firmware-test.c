@@ -1888,6 +1888,907 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 	dcp_ext272_unbind_native(dcp);
 	KUNIT_EXPECT_FALSE(test, x->dark_held);
 }
+
+enum dcp_test_ext272_ev {
+	EXT272_EV_A539 = 1,
+	EXT272_EV_A534_SLEEP,
+	EXT272_EV_A115_SLEEP,
+	EXT272_EV_A550_SLEEP,
+	EXT272_EV_CHANNELS,
+	EXT272_EV_RTKIT_IDLE,
+	EXT272_EV_STOP_COLD,
+	EXT272_EV_RUN_OFF,
+	EXT272_EV_DART_DCP_OFF,
+	EXT272_EV_DART_DISP_OFF,
+	EXT272_EV_DOM_OFF_0,
+	EXT272_EV_DOM_OFF_1,
+	EXT272_EV_DOM_OFF_2,
+	EXT272_EV_DOM_ON_0,
+	EXT272_EV_DOM_ON_1,
+	EXT272_EV_DOM_ON_2,
+	EXT272_EV_DART_DCP_ON,
+	EXT272_EV_DART_DISP_ON,
+	EXT272_EV_PMP,
+	EXT272_EV_RTKIT_RESTART,
+	EXT272_EV_A550_WAKE,
+	EXT272_EV_WAKE_CYCLE,
+	EXT272_EV_A534_WAKE,
+	EXT272_EV_A115_WAKE,
+};
+
+struct dcp_test_ext272_ctx {
+	struct kunit *test;
+	struct apple_dcp dcp;
+	struct dcp_ext272 x;
+	struct device dev;
+	struct device dcp_dart;
+	struct device disp_dart;
+	struct device_node dcp_np;
+	struct device_node pd_np[EXT272_NPS];
+	struct property sleep_props[2];
+	u8 sleep_power_args[8];
+	u8 sleep_a500_args[8];
+	u32 coproc_regs[0x40];
+	u32 ps_regs[EXT272_NPS];
+	u32 gate_regs[4];
+	unsigned long dummy_rtk;
+	struct apple_dart_v27_cycle *dcp_cycle_tok;
+	struct apple_dart_v27_cycle *disp_cycle_tok;
+	int hpd_level;
+	bool rtkit_live;
+	int a539_ret;
+	int a534_sleep_ret;
+	int a115_sleep_ret;
+	int a550_sleep_ret;
+	int channels_ret;
+	int rtkit_idle_ret;
+	int run_off_ret;
+	int dart_dcp_off_ret;
+	int dart_disp_off_ret;
+	int dart_on_ret;
+	int fail_dom_off_idx;
+	int dom_off_ret;
+	int cpu_active_ret;
+	int pmp_ret;
+	int rtkit_restart_ret;
+	int wake_cycle_ret;
+	bool stop_clears_run;
+	unsigned int quiesce_calls;
+	unsigned int dart_off_calls;
+	unsigned int dart_on_calls;
+	unsigned int dom_off_calls;
+	unsigned int dom_on_calls;
+	unsigned int pmp_calls;
+	unsigned int restart_calls;
+	enum dcp_test_ext272_ev events[48];
+	unsigned int nr_events;
+};
+
+static struct dcp_test_ext272_ctx *dcp_test_ext272_cur;
+
+static void dcp_test_ext272_noop_work(struct work_struct *work)
+{
+}
+
+static void dcp_test_ext272_rec(struct dcp_test_ext272_ctx *ctx, enum dcp_test_ext272_ev ev)
+{
+	if (ctx->nr_events < ARRAY_SIZE(ctx->events))
+		ctx->events[ctx->nr_events++] = ev;
+}
+
+static void dcp_test_ext272_cleanup(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+	cancel_delayed_work_sync(&dcp->ext_plug_wq);
+	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	pm_suspend_clear_flags();
+}
+
+static int dcp_test_ext272_hpd_stub(struct apple_dcp *dcp)
+{
+	return dcp_test_ext272_cur->hpd_level;
+}
+
+static void dcp_test_ext272_quiesce_stub(struct apple_dcp *dcp)
+{
+	dcp_test_ext272_cur->quiesce_calls++;
+}
+
+static void dcp_test_ext272_find_darts_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	if (!dcp->s2r_dcp_dart)
+		dcp->s2r_dcp_dart = &ctx->dcp_dart;
+	if (!dcp->s2r_disp_dart)
+		dcp->s2r_disp_dart = &ctx->disp_dart;
+}
+
+static void dcp_test_ext272_put_darts_stub(struct apple_dcp *dcp)
+{
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static bool dcp_test_ext272_rtkit_live_stub(struct apple_dcp *dcp)
+{
+	return dcp_test_ext272_cur->rtkit_live;
+}
+
+static int dcp_test_ext272_sleep_call_stub(struct apple_dcp *dcp, const char *name,
+					   const void *in, u32 in_size, u32 out_size)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	dcp_test_ext272_rec(ctx, EXT272_EV_A539);
+	return ctx->a539_ret;
+}
+
+static int dcp_test_ext272_sleep_rpc_stub(struct apple_dcp *dcp, bool a500, bool wake)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	if (a500 && !wake) {
+		dcp_test_ext272_rec(ctx, EXT272_EV_A550_SLEEP);
+		return ctx->a550_sleep_ret;
+	}
+	if (!a500 && !wake) {
+		dcp_test_ext272_rec(ctx, EXT272_EV_A534_SLEEP);
+		return ctx->a534_sleep_ret;
+	}
+	if (a500 && wake) {
+		dcp_test_ext272_rec(ctx, EXT272_EV_A550_WAKE);
+		return 0;
+	}
+	dcp_test_ext272_rec(ctx, EXT272_EV_A534_WAKE);
+	return 0;
+}
+
+static int dcp_test_ext272_sleep_a115_stub(struct apple_dcp *dcp, bool wake)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	if (!wake) {
+		dcp_test_ext272_rec(ctx, EXT272_EV_A115_SLEEP);
+		return ctx->a115_sleep_ret;
+	}
+	dcp_test_ext272_rec(ctx, EXT272_EV_A115_WAKE);
+	return 0;
+}
+
+static int dcp_test_ext272_channels_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	dcp_test_ext272_rec(ctx, EXT272_EV_CHANNELS);
+	return ctx->channels_ret;
+}
+
+static int dcp_test_ext272_rtkit_idle_stub(struct apple_dcp *dcp, u32 *status)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	dcp_test_ext272_rec(ctx, EXT272_EV_RTKIT_IDLE);
+	if (ctx->rtkit_idle_ret)
+		return ctx->rtkit_idle_ret;
+	*status = APPLE_DCP_COPROC_CPU_STATUS_IDLE;
+	if (ctx->stop_clears_run)
+		dcp_s2r_cpu_stop(dcp);
+	return 0;
+}
+
+static void dcp_test_ext272_stop_cold_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	dcp_test_ext272_rec(ctx, EXT272_EV_STOP_COLD);
+	if (ctx->stop_clears_run)
+		dcp_s2r_cpu_stop(dcp);
+	dcp->ext272->stopped = true;
+	dcp->ext272->cold = true;
+}
+
+static int dcp_test_ext272_wait_run_off_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+	u32 run = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	dcp_test_ext272_rec(ctx, EXT272_EV_RUN_OFF);
+	if (ctx->run_off_ret)
+		return ctx->run_off_ret;
+	return (run & APPLE_DCP_COPROC_CPU_CONTROL_RUN) ? -ETIMEDOUT : 0;
+}
+
+static int dcp_test_ext272_dart_off_stub(struct device *dart_dev, struct device *owner,
+					 struct apple_dart_v27_cycle **cycle)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+	u32 ctrl = readl(ctx->dcp.coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	/* Hardware invariant: never hold a DART while RUN is still set. */
+	KUNIT_EXPECT_EQ(ctx->test, ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_TRUE(ctx->test, ctx->x.stopped);
+	KUNIT_EXPECT_TRUE(ctx->test, READ_ONCE(ctx->dcp.s2r_fw_down));
+
+	ctx->dart_off_calls++;
+	if (dart_dev == &ctx->dcp_dart) {
+		dcp_test_ext272_rec(ctx, EXT272_EV_DART_DCP_OFF);
+		if (ctx->dart_dcp_off_ret)
+			return ctx->dart_dcp_off_ret;
+		*cycle = ctx->dcp_cycle_tok;
+		return 0;
+	}
+	dcp_test_ext272_rec(ctx, EXT272_EV_DART_DISP_OFF);
+	if (ctx->dart_disp_off_ret)
+		return ctx->dart_disp_off_ret;
+	*cycle = ctx->disp_cycle_tok;
+	return 0;
+}
+
+static int dcp_test_ext272_dart_on_stub(struct apple_dart_v27_cycle *cycle)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+	u32 ctrl = readl(ctx->dcp.coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	/* Hardware invariant: domains up and coprocessor still stopped when restoring DARTs. */
+	KUNIT_EXPECT_FALSE(ctx->test, ctx->x.powered_off);
+	KUNIT_EXPECT_EQ(ctx->test, ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+
+	ctx->dart_on_calls++;
+	if (cycle == ctx->dcp_cycle_tok)
+		dcp_test_ext272_rec(ctx, EXT272_EV_DART_DCP_ON);
+	else
+		dcp_test_ext272_rec(ctx, EXT272_EV_DART_DISP_ON);
+	return ctx->dart_on_ret;
+}
+
+static int dcp_test_ext272_domain_set_stub(struct device_node *np, bool on)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+	int idx = -1, i;
+
+	for (i = 0; i < EXT272_NPS; i++) {
+		if (np == &ctx->pd_np[i]) {
+			idx = i;
+			break;
+		}
+	}
+	KUNIT_ASSERT_GE(ctx->test, idx, 0);
+
+	if (!on) {
+		u32 ctrl = readl(ctx->dcp.coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+		/* Hardware invariant: both DARTs held and RUN==0 before lowering PMGR domains. */
+		KUNIT_EXPECT_EQ(ctx->test, ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+		KUNIT_EXPECT_NOT_NULL(ctx->test, ctx->x.dart);
+		KUNIT_EXPECT_NOT_NULL(ctx->test, ctx->x.disp_dart);
+		ctx->dom_off_calls++;
+		dcp_test_ext272_rec(ctx, EXT272_EV_DOM_OFF_0 + idx);
+		if (idx == ctx->fail_dom_off_idx)
+			return ctx->dom_off_ret;
+		return 0;
+	}
+	ctx->dom_on_calls++;
+	dcp_test_ext272_rec(ctx, EXT272_EV_DOM_ON_0 + idx);
+	return 0;
+}
+
+static int dcp_test_ext272_wait_cpu_active_stub(struct dcp_ext272 *x, unsigned int cpu_idx,
+						u32 *now)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	if (ctx->cpu_active_ret) {
+		*now = 0;
+		return ctx->cpu_active_ret;
+	}
+	*now = FIELD_PREP(DCP_PS_ACTUAL, DCP_PS_ACTIVE) | DCP_PS_ACTIVE;
+	writel(*now, x->ps[cpu_idx]);
+	return 0;
+}
+
+static int dcp_test_ext272_pmp_stub(struct apple_dcp *dcp, unsigned int ms)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	ctx->pmp_calls++;
+	dcp_test_ext272_rec(ctx, EXT272_EV_PMP);
+	return ctx->pmp_ret;
+}
+
+static int dcp_test_ext272_rtkit_restart_stub(struct apple_dcp *dcp, const char **step)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	/* Hardware invariant: domains up, both DARTs restored, and PMP acked before RUN=1. */
+	KUNIT_EXPECT_FALSE(ctx->test, ctx->x.powered_off);
+	KUNIT_EXPECT_NULL(ctx->test, ctx->x.dart);
+	KUNIT_EXPECT_NULL(ctx->test, ctx->x.disp_dart);
+	KUNIT_EXPECT_GT(ctx->test, ctx->pmp_calls, 0U);
+
+	*step = "RTKit";
+	ctx->restart_calls++;
+	dcp_test_ext272_rec(ctx, EXT272_EV_RTKIT_RESTART);
+	if (ctx->rtkit_restart_ret)
+		return ctx->rtkit_restart_ret;
+	writel(readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) |
+	       APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+	       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	return 0;
+}
+
+static int dcp_test_ext272_wake_cycle_stub(struct apple_dcp *dcp, bool quiesce_hotplug,
+					   bool track_ext_idle)
+{
+	struct dcp_test_ext272_ctx *ctx = dcp_test_ext272_cur;
+
+	KUNIT_EXPECT_FALSE(ctx->test, quiesce_hotplug);
+	KUNIT_EXPECT_TRUE(ctx->test, track_ext_idle);
+	dcp_test_ext272_rec(ctx, EXT272_EV_WAKE_CYCLE);
+	return ctx->wake_cycle_ret;
+}
+
+static void dcp_test_ext272_init(struct kunit *test, struct dcp_test_ext272_ctx *ctx,
+				 bool fe_first)
+{
+	unsigned int i;
+
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->test = test;
+	ctx->dev.init_name = "dcp-ext272-idle-test";
+	ctx->dcp_dart.init_name = "dcp-ext272-dcp-dart";
+	ctx->disp_dart.init_name = "dcp-ext272-disp-dart";
+	ctx->sleep_props[0].name = "apple,sleep-power-args";
+	ctx->sleep_props[0].length = sizeof(ctx->sleep_power_args);
+	ctx->sleep_props[0].value = ctx->sleep_power_args;
+	ctx->sleep_props[0].next = &ctx->sleep_props[1];
+	ctx->sleep_props[1].name = "apple,sleep-a500-args";
+	ctx->sleep_props[1].length = sizeof(ctx->sleep_a500_args);
+	ctx->sleep_props[1].value = ctx->sleep_a500_args;
+	of_node_init(&ctx->dcp_np);
+	ctx->dcp_np.name = "dcpext0";
+	ctx->dcp_np.full_name = "dcpext0";
+	ctx->dcp_np.properties = ctx->sleep_props;
+	ctx->dev.of_node = &ctx->dcp_np;
+
+	ctx->dcp.dev = &ctx->dev;
+	ctx->dcp.hw = fe_first ? apple_dcp_hw_t6031_dcpext : apple_dcp_hw_t6030_dcpext;
+	ctx->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp.ext272 = &ctx->x;
+	ctx->dcp.rtk = (struct apple_rtkit *)&ctx->dummy_rtk;
+	ctx->dcp.coproc_reg = (void __iomem *)ctx->coproc_regs;
+	ctx->dcp.active = true;
+	ctx->dcp.typec_work_enabled = true;
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	ctx->dcp.hdmi_hpd = (struct gpio_desc *)1;
+	ctx->dcp.hdmi_hpd_irq = 42;
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+	       ctx->dcp.coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	ctx->x.running = true;
+	ctx->x.fe_first = fe_first;
+	ctx->x.has_ret_mem = fe_first;
+	ctx->x.gates = (void __iomem *)ctx->gate_regs;
+	ctx->x.ret_ff = 0;
+	ctx->x.ret_mem = sizeof(u32);
+	for (i = 0; i < EXT272_NPS; i++) {
+		of_node_init(&ctx->pd_np[i]);
+		ctx->pd_np[i].name = i == 0 ? "cpu" : (i == 1 ? "fe" : "sys");
+		ctx->pd_np[i].full_name = ctx->pd_np[i].name;
+		ctx->x.np[i] = &ctx->pd_np[i];
+		ctx->x.ps[i] = (void __iomem *)&ctx->ps_regs[i];
+		ctx->ps_regs[i] = DCP_PS_ACTIVE | FIELD_PREP(DCP_PS_ACTUAL, DCP_PS_ACTIVE) |
+				  DCP_PS_AUTO_ENABLE | FIELD_PREP(DCP_PS_MIN, 0x4);
+	}
+	ctx->dcp_cycle_tok = (struct apple_dart_v27_cycle *)&ctx->dcp_dart;
+	ctx->disp_cycle_tok = (struct apple_dart_v27_cycle *)&ctx->disp_dart;
+	ctx->rtkit_live = true;
+	ctx->stop_clears_run = true;
+	ctx->fail_dom_off_idx = -1;
+
+	iomfb_queue_init(&ctx->dcp);
+	mutex_init(&ctx->dcp.hpd_mutex);
+	mutex_init(&ctx->dcp.ext_idle_lock);
+	mutex_init(&ctx->dcp.tb_lock);
+	mutex_init(&ctx->dcp.tb_event_lock);
+	mutex_init(&ctx->dcp.pmp_req_lock);
+	mutex_init(&ctx->dcp.hdmi_converter_lock);
+	spin_lock_init(&ctx->dcp.relink_lock);
+	spin_lock_init(&ctx->dcp.metadata.lock);
+	spin_lock_init(&ctx->dcp.hdmi_presence_lock);
+	INIT_DELAYED_WORK(&ctx->dcp.ext_idle_wq, dcp_ext_idle_off_work);
+	INIT_DELAYED_WORK(&ctx->dcp.ext_plug_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.swap_watchdog_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_reconnect_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.placeholder_edid_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_relink_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.typec_dropped_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.announce_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_settle_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_recheck_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.link_recovery_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hotplug_retrain_retry_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hybrid_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.peer_recall_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.hdmi_converter_off_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.pmp_req_wq, dcp_test_ext272_noop_work);
+	INIT_DELAYED_WORK(&ctx->dcp.external_stop_retry_wq, dcp_test_ext272_noop_work);
+	INIT_WORK(&ctx->dcp.external_stop_work, dcp_test_ext272_noop_work);
+	INIT_WORK(&ctx->dcp.tb_event_work, dcp_test_ext272_noop_work);
+	INIT_WORK(&ctx->dcp.t8132_port_work, dcp_test_ext272_noop_work);
+	ctx->dcp.ext_idle_initialized = true;
+	dcp_ext_idle_open(&ctx->dcp);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_test_ext272_cleanup, &ctx->dcp),
+			0);
+}
+
+/*
+ * Native T6030/T6031 27.2 external DCPs (both pure Type-C and hybrid HDMI)
+ * admit runtime ext_idle once running with DT sleep arguments, while idle-only
+ * sessions, unbound pipes, no_ext_idle overrides, and missing DT args do not.
+ */
+static void dcp_ext272_ext_idle_capability(struct kunit *test)
+{
+	struct dcp_test_ext272_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp_test_ext272_init(test, ctx, false);
+
+	/* Neither T6030 nor T6031 native hw data disables ext_idle. */
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t6030_dcpext.no_ext_idle);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_hw_t6031_dcpext.no_ext_idle);
+
+	/* Hybrid HDMI+Type-C native ext272 pipe is capable. */
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(&ctx->dcp));
+
+	/* Pure Type-C native ext272 pipe (e.g. J516s dcpext1) is capable. */
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.hdmi_hpd = NULL;
+	ctx->dcp.hdmi_hpd_irq = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(&ctx->dcp));
+
+	/* T6031 M3 Max hw data is capable too. */
+	ctx->dcp.hw = apple_dcp_hw_t6031_dcpext;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(&ctx->dcp));
+
+	/* Idle-only test mode (dcp->external) is excluded. */
+	ctx->dcp.external = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(&ctx->dcp));
+	ctx->dcp.external = false;
+
+	/* Unbound / not-yet-started pipe is excluded. */
+	ctx->x.running = false;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(&ctx->dcp));
+	ctx->x.running = true;
+
+	/* Explicit no_ext_idle flag still disables it. */
+	ctx->dcp.hw.no_ext_idle = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(&ctx->dcp));
+	ctx->dcp.hw.no_ext_idle = false;
+
+	/* Missing DT sleep arguments disables it. */
+	ctx->sleep_props[0].next = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(&ctx->dcp));
+	ctx->sleep_props[0].next = &ctx->sleep_props[1];
+
+	/* Absent ext272 state disables it. */
+	ctx->dcp.ext272 = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_capable(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(&ctx->dcp));
+}
+
+/*
+ * Busy and HDMI-plugged conditions must defer ext272 idle power-off while
+ * unplugged hybrid HDMI and pure Type-C pipes remain eligible.
+ */
+static void dcp_ext272_ext_idle_busy_and_hdmi_deferral(struct kunit *test)
+{
+	struct dcp_test_ext272_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct apple_connector *fixed_con = kunit_kzalloc(test, sizeof(*fixed_con), GFP_KERNEL);
+	struct apple_dcp_typec_route *dummy_route = (void *)1;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, fixed_con);
+	dcp_test_ext272_init(test, ctx, false);
+	dcp_test_ext272_cur = ctx;
+	ctx->dcp.fixed_connector = fixed_con;
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_test_ext272_hpd_stub);
+
+	/* Unplugged hybrid HDMI with live HPD IRQ is eligible. */
+	ctx->hpd_level = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(&ctx->dcp));
+
+	/* HDMI HPD high defers idle. */
+	ctx->hpd_level = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+
+	/* Unreadable HPD GPIO is never treated as unplugged. */
+	ctx->hpd_level = -EIO;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->hpd_level = 0;
+
+	/* Absent or masked HPD IRQ blocks idle (cannot wake on plug). */
+	ctx->dcp.hdmi_hpd_irq = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.hdmi_hpd_irq = 42;
+
+	ctx->dcp.s2r_hdmi_irq_disabled = true;
+	KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.s2r_hdmi_irq_disabled = false;
+
+	/* Connected fixed connector, held HDMI CRTC-off, valid mode, relink, or plug wait. */
+	fixed_con->connected = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	fixed_con->connected = false;
+
+	ctx->dcp.hdmi_crtc_off = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.hdmi_crtc_off = false;
+
+	ctx->dcp.mode_state.valid = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.mode_state.valid = false;
+
+	ctx->dcp.ext_relinking = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.ext_relinking = false;
+
+	ctx->dcp.ext_plug_wait = true;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.ext_plug_wait = false;
+
+	/* Active Type-C route or audio DMA user blocks idle. */
+	ctx->dcp.active_typec_route = dummy_route;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.active_typec_route = NULL;
+
+	ctx->dcp.ext_idle_audio_users = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_eligible(&ctx->dcp));
+	ctx->dcp.ext_idle_audio_users = 0;
+
+	/* Pure Type-C pipe without HDMI HPD GPIO/IRQ is eligible. */
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.hdmi_hpd = NULL;
+	ctx->dcp.hdmi_hpd_irq = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_ext272_ext_idle_busy(&ctx->dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_eligible(&ctx->dcp));
+}
+
+static void dcp_test_ext272_activate_stubs(struct kunit *test)
+{
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_test_ext272_hpd_stub);
+	kunit_activate_static_stub(test, dcp_s2r_ext_quiesce_endpoints,
+				   dcp_test_ext272_quiesce_stub);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_test_ext272_find_darts_stub);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_test_ext272_put_darts_stub);
+	kunit_activate_static_stub(test, dcp_ext272_rtkit_live, dcp_test_ext272_rtkit_live_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_call, dcp_test_ext272_sleep_call_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_rpc, dcp_test_ext272_sleep_rpc_stub);
+	kunit_activate_static_stub(test, iomfb_v27_sleep_a115, dcp_test_ext272_sleep_a115_stub);
+	kunit_activate_static_stub(test, dcp_ext272_channels_wait, dcp_test_ext272_channels_stub);
+	kunit_activate_static_stub(test, dcp_ext272_rtkit_idle_stop,
+				   dcp_test_ext272_rtkit_idle_stub);
+	kunit_activate_static_stub(test, dcp_ext272_stop_cold, dcp_test_ext272_stop_cold_stub);
+	kunit_activate_static_stub(test, dcp_ext272_wait_run_off,
+				   dcp_test_ext272_wait_run_off_stub);
+	kunit_activate_static_stub(test, dcp_ext272_dart_off, dcp_test_ext272_dart_off_stub);
+	kunit_activate_static_stub(test, dcp_ext272_dart_on, dcp_test_ext272_dart_on_stub);
+	kunit_activate_static_stub(test, dcp_ext272_domain_set, dcp_test_ext272_domain_set_stub);
+	kunit_activate_static_stub(test, dcp_ext272_wait_cpu_active,
+				   dcp_test_ext272_wait_cpu_active_stub);
+	kunit_activate_static_stub(test, dcp_ext272_pmp, dcp_test_ext272_pmp_stub);
+	kunit_activate_static_stub(test, dcp_ext272_rtkit_restart,
+				   dcp_test_ext272_rtkit_restart_stub);
+	kunit_activate_static_stub(test, dcp_ext272_wake_cycle, dcp_test_ext272_wake_cycle_stub);
+}
+
+/*
+ * Verify ext272 runtime idle-off and wake hardware ordering, failure recovery,
+ * and power-state tracking:
+ * - Off stops coprocessor (A539/A534/A115/A550 -> RTKit idle -> RUN==0) BEFORE
+ *   holding DARTs or lowering PMGR domains.
+ * - Wake raises PMGR domains and restores DARTs BEFORE starting RTKit/RUN.
+ * - RUN timeout never touches DARTs or PMGR domains.
+ * - Mid-stop failures cold-stop and power down cleanly to failed_dark.
+ * - Power-down domain rollback restores ON or latches UNCERTAIN accurately.
+ */
+static void dcp_ext272_ext_idle_off_wake_ordering(struct kunit *test)
+{
+	static const enum dcp_test_ext272_ev expected_off[] = {
+		EXT272_EV_A539,
+		EXT272_EV_A534_SLEEP,
+		EXT272_EV_A115_SLEEP,
+		EXT272_EV_A550_SLEEP,
+		EXT272_EV_CHANNELS,
+		EXT272_EV_RTKIT_IDLE,
+		EXT272_EV_RUN_OFF,
+		EXT272_EV_DART_DCP_OFF,
+		EXT272_EV_DART_DISP_OFF,
+		EXT272_EV_DOM_OFF_0,
+		EXT272_EV_DOM_OFF_1,
+		EXT272_EV_DOM_OFF_2,
+	};
+	static const enum dcp_test_ext272_ev expected_wake[] = {
+		EXT272_EV_DOM_ON_2,
+		EXT272_EV_DOM_ON_1,
+		EXT272_EV_DOM_ON_0,
+		EXT272_EV_DART_DCP_ON,
+		EXT272_EV_DART_DISP_ON,
+		EXT272_EV_PMP,
+		EXT272_EV_RTKIT_RESTART,
+		EXT272_EV_A550_WAKE,
+		EXT272_EV_WAKE_CYCLE,
+		EXT272_EV_A539,
+		EXT272_EV_A534_WAKE,
+		EXT272_EV_A115_WAKE,
+	};
+	struct dcp_test_ext272_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp_test_ext272_cur = ctx;
+	dcp_test_ext272_activate_stubs(test);
+
+	/* 1. Happy path idle-off -> wake on T6031 (fe_first + ret_mem) and T6030. */
+	for (unsigned int fe_first = 0; fe_first < 2; fe_first++) {
+		dcp_test_ext272_init(test, ctx, !!fe_first);
+		ctx->dcp.ext_idle_armed = true;
+
+		dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+		KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 1U);
+		KUNIT_ASSERT_EQ(test, ctx->nr_events, ARRAY_SIZE(expected_off));
+		for (i = 0; i < ARRAY_SIZE(expected_off); i++)
+			KUNIT_EXPECT_EQ(test, (int)ctx->events[i], (int)expected_off[i]);
+
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+		KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+		KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_fw_down);
+		KUNIT_EXPECT_TRUE(test, ctx->x.stopped);
+		KUNIT_EXPECT_TRUE(test, ctx->x.powered_off);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_armed);
+		KUNIT_EXPECT_TRUE(test, dcp_ext272_ext_idle_dark(&ctx->dcp));
+		KUNIT_EXPECT_EQ(test, ctx->gate_regs[0], DCP_RET_FF_GATED);
+		if (fe_first)
+			KUNIT_EXPECT_EQ(test, ctx->gate_regs[1], DCP_RET_MEM_GATED);
+
+		/* Now wake on hotplug/display attach. */
+		ctx->nr_events = 0;
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_wake(&ctx->dcp), 0);
+		KUNIT_ASSERT_EQ(test, ctx->nr_events, ARRAY_SIZE(expected_wake));
+		for (i = 0; i < ARRAY_SIZE(expected_wake); i++)
+			KUNIT_EXPECT_EQ(test, (int)ctx->events[i], (int)expected_wake[i]);
+
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+		KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_fw_down);
+		KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_paused);
+		KUNIT_EXPECT_FALSE(test, ctx->x.stopped);
+		KUNIT_EXPECT_FALSE(test, ctx->x.powered_off);
+		KUNIT_EXPECT_TRUE(test, ctx->dcp.ext272_pipe_off);
+		KUNIT_EXPECT_EQ(test, ctx->gate_regs[0], DCP_RET_FF_ON);
+		if (fe_first)
+			KUNIT_EXPECT_EQ(test, ctx->gate_regs[1], DCP_RET_MEM_ON);
+		KUNIT_EXPECT_NE(test,
+				readl(ctx->dcp.coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+				APPLE_DCP_COPROC_CPU_CONTROL_RUN, 0U);
+	}
+
+	/* 2. Transient A539 -EBUSY leaves firmware running and defers without touching DARTs. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->a539_ret = -EBUSY;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_ON);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_paused);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.s2r_fw_down);
+	KUNIT_EXPECT_EQ(test, ctx->dart_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dom_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&ctx->dcp.ext_idle_wq));
+	cancel_delayed_work_sync(&ctx->dcp.ext_idle_wq);
+
+	/* 3. Mid-stop A534 failure cold-stops and powers down cleanly to failed_dark. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->a534_sleep_ret = -ETIMEDOUT;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.crashed);
+	KUNIT_EXPECT_TRUE(test, ctx->x.cold);
+	KUNIT_EXPECT_FALSE(test, ctx->x.running);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+
+	/* 4. RUN timeout after stop NEVER touches DARTs or lowers PMGR domains. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->stop_clears_run = false;
+	ctx->run_off_ret = -ETIMEDOUT;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->dart_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dom_off_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.crashed);
+
+	/* 5. Domain power-off failure with successful rollback restores DARTs and POWER_ON. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->fail_dom_off_idx = 1;
+	ctx->dom_off_ret = -ETIMEDOUT;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->dart_off_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->dart_on_calls, 2U);
+	KUNIT_EXPECT_NULL(test, ctx->x.dart);
+	KUNIT_EXPECT_NULL(test, ctx->x.disp_dart);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_ON);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+
+	/* 6. Domain power-off failure with failed rollback latches POWER_UNCERTAIN safely. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.ext_idle_armed = true;
+	ctx->fail_dom_off_idx = 1;
+	ctx->dom_off_ret = -ETIMEDOUT;
+	ctx->cpu_active_ret = -ETIMEDOUT;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_EXPECT_EQ(test, ctx->dart_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_FAILED);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_UNCERTAIN);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), -ETIMEDOUT);
+}
+
+/*
+ * System sleep (deep sleep, s2idle, dark wake) and shutdown handoffs for an
+ * ext272 pipe already powered off by runtime idle gating.
+ */
+static void dcp_ext272_ext_idle_suspend_and_shutdown(struct kunit *test)
+{
+	struct dcp_test_ext272_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp_test_ext272_cur = ctx;
+	dcp_test_ext272_activate_stubs(test);
+	dcp_test_ext272_init(test, ctx, false);
+
+	/* Pure Type-C idle-off (no HDMI IRQ/GPIO hardware calls in resume). */
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.hdmi_hpd = NULL;
+	ctx->dcp.hdmi_hpd_irq = 0;
+	ctx->dcp.ext_idle_armed = true;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_ASSERT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	/* 1. Deep sleep while DCP_EXT_IDLE_OFF stays dark without waking. */
+	ctx->dom_on_calls = 0;
+	ctx->restart_calls = 0;
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	ctx->dev.power.wakeup_path = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->dev.power.wakeup_path);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->restart_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(&ctx->dcp), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->x.dark_held);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->restart_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_power, (int)DCP_EXT_POWER_OFF);
+
+	/* 2. s2idle while DCP_EXT_IDLE_OFF also stays dark without waking. */
+	pm_suspend_clear_flags();
+	ctx->dev.power.wakeup_path = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->dev.power.wakeup_path);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(&ctx->dcp), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	/* 3. Dark wake while idle_dark holds dark_held and dark_finish clears without wake. */
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+
+	pm_set_dark_wake();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.dark_held);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+
+	/* Dark re-suspend keeps idle_dark and wakeup_path set. */
+	ctx->dev.power.wakeup_path = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->dev.power.wakeup_path);
+
+	/* Sleep ends without resuming: dark_finish restores monitors without waking pipe. */
+	pm_suspend_clear_flags();
+	dcp_ext272_dark_finish(&ctx->dcp);
+	KUNIT_EXPECT_FALSE(test, ctx->x.dark_held);
+	KUNIT_EXPECT_FALSE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+
+	/* 4. Shutdown close (wake=false) leaves domains off; live unbind wakes first. */
+	dcp_ext_idle_close(&ctx->dcp, false);
+	dcp_ext272_unbind_native(&ctx->dcp);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_CLOSED);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp.s2r_fw_down);
+
+	/* Live unbind path: wake=true wakes ext272 before unbind_native clears running. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.hdmi_hpd = NULL;
+	ctx->dcp.hdmi_hpd_irq = 0;
+	ctx->dcp.ext_idle_armed = true;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_ASSERT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+	ctx->restart_calls = 0;
+	dcp_ext_idle_close(&ctx->dcp, true);
+	dcp_ext272_unbind_native(&ctx->dcp);
+	KUNIT_EXPECT_EQ(test, ctx->restart_calls, 1U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->dcp.ext_idle_state, (int)DCP_EXT_IDLE_CLOSED);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp.ext_idle_domains_off);
+	KUNIT_EXPECT_FALSE(test, ctx->x.running);
+
+	/* 5. failed_dark pipe stays dark across system sleep without waking. */
+	dcp_test_ext272_init(test, ctx, false);
+	ctx->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	ctx->dcp.hdmi_hpd = NULL;
+	ctx->dcp.hdmi_hpd_irq = 0;
+	ctx->a534_sleep_ret = -EIO;
+	ctx->dcp.ext_idle_armed = true;
+	dcp_ext_idle_off_work(&ctx->dcp.ext_idle_wq.work);
+	KUNIT_ASSERT_TRUE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+	ctx->dom_on_calls = 0;
+	ctx->restart_calls = 0;
+	pm_suspend_clear_flags();
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(&ctx->dcp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_TRUE(test, ctx->dev.power.wakeup_path);
+	pm_set_resume_via_firmware();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(&ctx->dcp), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->x.idle_dark);
+	KUNIT_EXPECT_EQ(test, ctx->dom_on_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->restart_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_failed_dark(&ctx->dcp));
+}
 #endif
 
 /*
@@ -2174,6 +3075,10 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_ext272_ext_idle_capability),
+	KUNIT_CASE(dcp_ext272_ext_idle_busy_and_hdmi_deferral),
+	KUNIT_CASE(dcp_ext272_ext_idle_off_wake_ordering),
+	KUNIT_CASE(dcp_ext272_ext_idle_suspend_and_shutdown),
 #endif
 	{}
 };
