@@ -210,34 +210,70 @@ static u32 apple_spmi_fault_readl(void __iomem *reg)
 	return readl(reg);
 }
 
-/* Ack the fault interrupt, then pop and log every queued fault record */
-static void apple_spmi_drain_faults(struct device *dev, struct apple_spmi *spmi)
+static unsigned int apple_spmi_pop_faults(struct apple_spmi *spmi, u32 *faults,
+					  unsigned int max, bool count_faults,
+					  unsigned int *first_seq)
 {
-	void __iomem *ack = spmi->regs + APPLE_SPMI_GEN4_IRQ_ACK + (APPLE_SPMI_GEN4_FAULT_IRQ / 32) * 4;
-	u32 bit = BIT(APPLE_SPMI_GEN4_FAULT_IRQ % 32);
-	u32 faults[SPMI_FAULT_QUEUE_MAX];
-	unsigned int count = 0, first_seq;
+	void __iomem *ack = spmi->regs +
+			    apple_spmi_irq_reg(APPLE_SPMI_GEN4_IRQ_ACK,
+					       APPLE_SPMI_GEN4_FAULT_IRQ);
+	u32 bit = apple_spmi_irq_bit(APPLE_SPMI_GEN4_FAULT_IRQ);
+	unsigned int count = 0;
 	unsigned long flags;
 	unsigned int i;
 
 	if (!spmi->faults)
-		return;
+		return 0;
 
 	raw_spin_lock_irqsave(&spmi->fault_lock, flags);
 	if (readl(ack) & bit)
 		writel(bit, ack);
-	first_seq = spmi->nfaults;
-	for (i = 0; i < SPMI_FAULT_QUEUE_MAX; i++) {
-		if (apple_spmi_fault_readl(spmi->faults + spmi->hw->status) & spmi->hw->rx_empty)
+	if (first_seq)
+		*first_seq = spmi->nfaults;
+	for (i = 0; i < max; i++) {
+		if (apple_spmi_fault_readl(spmi->faults + spmi->hw->status) &
+		    spmi->hw->rx_empty)
 			break;
-		faults[count++] = apple_spmi_fault_readl(spmi->faults + spmi->hw->reply);
-		spmi->nfaults++;
+		faults[count++] = apple_spmi_fault_readl(spmi->faults +
+							 spmi->hw->reply);
+		if (count_faults)
+			spmi->nfaults++;
 	}
 	raw_spin_unlock_irqrestore(&spmi->fault_lock, flags);
 
+	return count;
+}
+
+/* Ack the fault interrupt, then pop and log every queued fault record */
+static void apple_spmi_drain_faults(struct device *dev, struct apple_spmi *spmi)
+{
+	u32 faults[SPMI_FAULT_QUEUE_MAX];
+	unsigned int count, first_seq = 0;
+	unsigned int i;
+
+	count = apple_spmi_pop_faults(spmi, faults, ARRAY_SIZE(faults), true,
+				      &first_seq);
 	for (i = 0; i < count; i++)
 		dev_warn_ratelimited(dev, "fault %#010x (%u so far)\n",
 				     faults[i], first_seq + i + 1);
+}
+
+/*
+ * Firmware leaves pre-boot records queued on generation 4 USB-PD controllers
+ * before Linux starts using the bus (seen under macOS too). Ack and empty the
+ * queue at probe without warning or counting them against runtime faults.
+ */
+static void apple_spmi_drain_boot_faults(struct device *dev,
+					 struct apple_spmi *spmi)
+{
+	u32 faults[SPMI_FAULT_QUEUE_MAX];
+	unsigned int count, i;
+
+	count = apple_spmi_pop_faults(spmi, faults, ARRAY_SIZE(faults), false,
+				      NULL);
+	for (i = 0; i < count; i++)
+		dev_dbg(dev, "discarded pre-boot fault %#010x (%u/%u)\n",
+			faults[i], i + 1, count);
 }
 
 /* Wait for Rx FIFO to have something */
@@ -964,7 +1000,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
 		spmi->faults = devm_platform_ioremap_resource(pdev, 1);
 		if (IS_ERR(spmi->faults))
 			return PTR_ERR(spmi->faults);
-		apple_spmi_drain_faults(&pdev->dev, spmi);
+		apple_spmi_drain_boot_faults(&pdev->dev, spmi);
 	}
 
 	ctrl->dev.of_node = pdev->dev.of_node;
@@ -1302,11 +1338,19 @@ struct apple_spmi_fault_test_ctx {
 	struct device *dev;
 	u32 *regs;
 	u32 *fault_regs;
+	const u32 *records;
+	unsigned int nrecords;
+	unsigned int popped;
 	unsigned int queued;
 	unsigned int underflows;
 	bool injected_reentry;
 	bool saw_irqs_disabled;
 };
+
+static void apple_spmi_test_clear_fault_stub(void *unused)
+{
+	WRITE_ONCE(apple_spmi_fault_readl_stub, NULL);
+}
 
 static u32 apple_spmi_test_fault_readl(void __iomem *reg)
 {
@@ -1340,12 +1384,17 @@ static u32 apple_spmi_test_fault_readl(void __iomem *reg)
 		return st;
 	}
 	if (off == ctx->spmi->hw->reply) {
+		u32 word = 0x12340001;
+
 		if (!ctx->queued) {
 			ctx->underflows++;
 			return 0xdeadbeef;
 		}
+		if (ctx->records && ctx->popped < ctx->nrecords)
+			word = ctx->records[ctx->popped];
+		ctx->popped++;
 		ctx->queued--;
-		return 0x12340001;
+		return word;
 	}
 	return readl(reg);
 }
@@ -1381,14 +1430,98 @@ static void apple_spmi_drain_faults_serialized_test(struct kunit *test)
 	ctx->queued = 1;
 	test->priv = ctx;
 
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_spmi_test_clear_fault_stub,
+						  NULL),
+			0);
 	WRITE_ONCE(apple_spmi_fault_readl_stub, apple_spmi_test_fault_readl);
 	apple_spmi_drain_faults(dev, spmi);
-	WRITE_ONCE(apple_spmi_fault_readl_stub, NULL);
 
 	KUNIT_EXPECT_TRUE(test, ctx->saw_irqs_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
 	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+}
+
+static void apple_spmi_drain_boot_faults_test(struct kunit *test)
+{
+	static const u32 records[] = {
+		0x6a100f00,
+		0x6a100f00,
+		0x6a100f01,
+		0x65000c60,
+	};
+	const u32 ack_idx = apple_spmi_irq_reg(APPLE_SPMI_GEN4_IRQ_ACK,
+					       APPLE_SPMI_GEN4_FAULT_IRQ) / 4;
+	const u32 fault_bit = apple_spmi_irq_bit(APPLE_SPMI_GEN4_FAULT_IRQ);
+	const u32 other_bit = BIT(0);
+	struct apple_spmi_fault_test_ctx *ctx;
+	struct apple_spmi *spmi;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->regs);
+	ctx->fault_regs = kunit_kzalloc(test, APPLE_SPMI_TEST_FAULTS_SIZE,
+					GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->fault_regs);
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+
+	dev = kunit_device_register(test, "apple-spmi-boot-fault-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	spmi->dev = dev;
+	spmi->regs = (__force void __iomem *)ctx->regs;
+	spmi->faults = (__force void __iomem *)ctx->fault_regs;
+	spmi->hw = &apple_spmi_gen4;
+	spmi->num_irqs = 256;
+	raw_spin_lock_init(&spmi->fault_lock);
+
+	ctx->spmi = spmi;
+	ctx->dev = dev;
+	ctx->records = records;
+	ctx->nrecords = ARRAY_SIZE(records);
+	ctx->queued = 3;
+	ctx->regs[ack_idx] = fault_bit | other_bit;
+	test->priv = ctx;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_spmi_test_clear_fault_stub,
+						  NULL),
+			0);
+	WRITE_ONCE(apple_spmi_fault_readl_stub, apple_spmi_test_fault_readl);
+
+	/* Probe-time drain must ack and empty the FIFO without counting faults. */
+	apple_spmi_drain_boot_faults(dev, spmi);
+
+	KUNIT_EXPECT_TRUE(test, ctx->saw_irqs_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->popped, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], fault_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 0U);
+
+	/* A later runtime fault must start counting from 1, not after the boot backlog. */
+	ctx->queued = 1;
+	ctx->regs[ack_idx] = other_bit;
+	apple_spmi_drain_faults(dev, spmi);
+
+	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->queued, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->popped, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], other_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
+
+	/* Controllers without a mapped fault window must be a safe no-op. */
+	spmi->faults = NULL;
+	ctx->regs[ack_idx] = fault_bit | other_bit;
+	apple_spmi_drain_boot_faults(dev, spmi);
+	KUNIT_EXPECT_EQ(test, ctx->regs[ack_idx], fault_bit | other_bit);
+	KUNIT_EXPECT_EQ(test, spmi->nfaults, 1U);
 }
 
 struct apple_spmi_wake_test_ctx {
@@ -1600,6 +1733,7 @@ static struct kunit_case apple_spmi_test_cases[] = {
 	KUNIT_CASE(apple_spmi_teardown_irq_order_test),
 	KUNIT_CASE(apple_spmi_teardown_irq_drains_inflight_test),
 	KUNIT_CASE(apple_spmi_drain_faults_serialized_test),
+	KUNIT_CASE(apple_spmi_drain_boot_faults_test),
 	KUNIT_CASE(apple_spmi_wake_armed_respects_num_irqs_test),
 	KUNIT_CASE(apple_spmi_cmd_bounds_validation_test),
 	KUNIT_CASE(apple_spmi_cmd_null_buf_test),
