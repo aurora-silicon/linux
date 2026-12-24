@@ -434,6 +434,14 @@ static void apple_pcie_t6050_plan_keep_test(struct kunit *test)
 
 static void apple_pcie_t6050_first_cfg_failure_test(struct kunit *test)
 {
+	static const struct {
+		u32 status;
+		bool clkreq;
+	} cases[] = {
+		{ PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, false },
+		{ PORT_LINKSTS_UP | PORT_LINKSTS_L2, true },
+		{ U32_MAX, false },
+	};
 	struct pci_config_window cfg = {};
 	struct pci_host_bridge *bridge;
 	struct apple_pcie_port *sd;
@@ -462,26 +470,45 @@ static void apple_pcie_t6050_first_cfg_failure_test(struct kunit *test)
 	pcie->t6050_keep = BIT(1);
 	pcie->t6050_parked = BIT(1);
 	apple_pcie_t6050_watch_kept(pcie);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
 
 	pcie->t6050_parked = 0;
 	apple_pcie_t6050_watch_kept(pcie);
 	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, PCI_DEVFN(1, 0), 0));
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_ARMED);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), T6050_CFG_ARMED);
 	/* A zero link status closes the gate. The following failure must not replace it. */
 	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0x44));
 	KUNIT_EXPECT_TRUE(test, sd->link_failed);
 	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0x48));
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_LINK_DOWN | 0x44);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), T6050_CFG_LINK_DOWN | 0x44);
 	apple_pcie_t6050_pm_notify(&pcie->t6050_pm_nb, PM_POST_SUSPEND, NULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
 	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0));
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
 
 	apple_pcie_t6050_watch_kept(pcie);
 	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, PCI_VENDOR_ID));
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_LATCHED);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), T6050_CFG_LATCHED);
 	apple_pcie_t6050_pm_notify(&pcie->t6050_pm_nb, PM_POST_SUSPEND, NULL);
+
+	/* Keep the sampled status even if the register changes before reporting. */
+	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+		u32 status = cases[i].status;
+		u64 failure;
+
+		sd->supports_clkreq = cases[i].clkreq;
+		sd->link_failed = false;
+		apple_pcie_port_writel(sd, status, PORT_LINKSTS);
+		apple_pcie_t6050_watch_kept(pcie);
+		KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0xffc));
+		apple_pcie_port_writel(sd, PORT_LINKSTS_UP, PORT_LINKSTS);
+		KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0));
+		failure = atomic64_read(&sd->kept_cfg_failure);
+		KUNIT_EXPECT_EQ(test, upper_32_bits(failure), status);
+		KUNIT_EXPECT_EQ(test, lower_32_bits(failure), T6050_CFG_LINK_DOWN | 0xffc);
+		apple_pcie_t6050_report_kept(pcie);
+		KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
+	}
 }
 
 static void apple_pcie_t6050_kept_config_test(struct kunit *test)

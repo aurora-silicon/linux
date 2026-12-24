@@ -861,7 +861,7 @@ struct apple_pcie_port {
 	bool			started;
 	bool			needs_stop;
 	bool			link_failed;
-	atomic_t		kept_cfg_failure;
+	atomic64_t		kept_cfg_failure;
 	bool			sleep_clock_failed;
 	bool			irq_disabled;
 	/* Parent masked for a while: asserted with nothing pending, see apple_pcie_port_note_empty() */
@@ -5013,14 +5013,19 @@ static bool apple_pcie_hib_config_blocked(struct apple_pcie *pcie,
  * Record the first endpoint config access refused by the link check
  * while keeping a port over suspend. No extra MMIO or logging under
  * the config lock. Offset zero (vendor ID) is a valid observation.
+ * The upper word holds the sampled PORT_LINKSTS only for LINK_DOWN.
+ * An all-ones status is distinct from an armed or disarmed observation.
  */
 #define T6050_CFG_ARMED		(-1)
 #define T6050_CFG_LATCHED	BIT(12)
 #define T6050_CFG_LINK_DOWN	BIT(13)
 
-static void apple_pcie_t6050_note_cfg_failure(struct apple_pcie_port *port, int where, int reason)
+static void apple_pcie_t6050_note_cfg_failure(struct apple_pcie_port *port, int where,
+					      int reason, u32 status)
 {
-	atomic_cmpxchg(&port->kept_cfg_failure, T6050_CFG_ARMED, reason | where);
+	u64 failure = ((u64)status << 32) | reason | where;
+
+	atomic64_cmpxchg(&port->kept_cfg_failure, T6050_CFG_ARMED, failure);
 }
 
 static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
@@ -5029,6 +5034,7 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 	struct pci_config_window *cfg = bus->sysdata;
 	struct apple_pcie *pcie = apple_pcie_lookup(cfg->parent);
 	struct apple_pcie_port *port;
+	u32 status;
 
 	if (READ_ONCE(pcie->cio_changed))
 		return NULL;
@@ -5057,14 +5063,15 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 			if (PCI_SLOT(devfn))
 				return NULL;
 			if (READ_ONCE(port->link_failed)) {
-				apple_pcie_t6050_note_cfg_failure(port, where, T6050_CFG_LATCHED);
+				apple_pcie_t6050_note_cfg_failure(port, where, T6050_CFG_LATCHED,
+								  0);
 				return NULL;
 			}
-			if (!apple_pcie_adopted_link_up(port->supports_clkreq,
-							apple_pcie_port_readl(port,
-									      PORT_LINKSTS))) {
+			status = apple_pcie_port_readl(port, PORT_LINKSTS);
+			if (!apple_pcie_adopted_link_up(port->supports_clkreq, status)) {
 				WRITE_ONCE(port->link_failed, true);
-				apple_pcie_t6050_note_cfg_failure(port, where, T6050_CFG_LINK_DOWN);
+				apple_pcie_t6050_note_cfg_failure(port, where, T6050_CFG_LINK_DOWN,
+								  status);
 				return NULL;
 			}
 			return pci_ecam_map_bus(bus, devfn, where);
@@ -7394,7 +7401,7 @@ static void apple_pcie_t6050_watch_kept(struct apple_pcie *pcie)
 
 	list_for_each_entry(port, &pcie->ports, entry)
 		if (pcie->t6050_keep & ~pcie->t6050_parked & BIT(port->idx))
-			atomic_set(&port->kept_cfg_failure, T6050_CFG_ARMED);
+			atomic64_set(&port->kept_cfg_failure, T6050_CFG_ARMED);
 }
 
 static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
@@ -7402,13 +7409,19 @@ static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
 	struct apple_pcie_port *port;
 
 	list_for_each_entry(port, &pcie->ports, entry) {
-		int failure = atomic_xchg(&port->kept_cfg_failure, 0);
+		u64 failure = atomic64_xchg(&port->kept_cfg_failure, 0);
+		int offset = failure & (PCI_CFG_SPACE_EXP_SIZE - 1);
 
-		if (failure > 0)
+		if (!failure || failure == (u64)T6050_CFG_ARMED)
+			continue;
+		if (failure & T6050_CFG_LATCHED)
 			dev_info(pcie->dev,
-				 "port %d: first config offset blocked by link check %#x (%s)\n",
-				 port->idx, failure & (PCI_CFG_SPACE_EXP_SIZE - 1),
-				 failure & T6050_CFG_LATCHED ? "already latched" : "link status");
+				 "port %d: first config offset blocked by link check %#x (already latched)\n",
+				 port->idx, offset);
+		else
+			dev_info(pcie->dev,
+				 "port %d: first config offset blocked by link check %#x (link status %#x, clkreq %d)\n",
+				 port->idx, offset, upper_32_bits(failure), port->supports_clkreq);
 	}
 }
 
