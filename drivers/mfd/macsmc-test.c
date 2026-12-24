@@ -334,6 +334,47 @@ static void macsmc_notice_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->seen[3], SMC_KEY(MBSW));
 }
 
+static int macsmc_test_partial_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	if (key != SMC_KEY(MBSW)) {
+		memset(buf, 0, size);
+		return size;
+	}
+	if (ctx->result > 0)
+		memcpy(buf, ctx->shmem, min_t(size_t, size, ctx->result));
+	return ctx->result;
+}
+
+static void macsmc_partial_wake_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	u64 mixed = BIT_ULL(42) | BIT_ULL(56);
+	bool mbsw;
+	int len;
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_partial_read);
+	put_unaligned_le64(mixed, ctx->shmem);
+	for (len = 0; len < 8; len++) {
+		ctx->result = len;
+		ctx->smc.wake_record = BIT_ULL(10);
+		mbsw = true;
+		KUNIT_EXPECT_EQ(test, apple_smc_notice_on(&ctx->smc, &mbsw, false), -EIO);
+		KUNIT_EXPECT_FALSE(test, mbsw);
+		KUNIT_EXPECT_EQ(test, ctx->smc.wake_record, 0ULL);
+	}
+
+	ctx->result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_smc_notice_on(&ctx->smc, &mbsw, true), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, mbsw);
+	ctx->result = 8;
+	KUNIT_EXPECT_EQ(test, apple_smc_notice_on(&ctx->smc, &mbsw, false), 0);
+	KUNIT_EXPECT_TRUE(test, mbsw);
+	KUNIT_EXPECT_EQ(test, ctx->smc.wake_record, mixed);
+}
+
 /* MBSW reads ctx->record, MSLD reads closed. */
 static int macsmc_test_lid_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
 {
@@ -1368,6 +1409,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_sleep_refused_test),
 	KUNIT_CASE(macsmc_sleep_pmvc_refused_test),
 	KUNIT_CASE(macsmc_notice_test),
+	KUNIT_CASE(macsmc_partial_wake_test),
 	KUNIT_CASE(macsmc_lid_wake_test),
 	KUNIT_CASE(macsmc_wake_reason_test),
 	KUNIT_CASE(macsmc_wifibt_wake_bit_test),

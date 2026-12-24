@@ -1295,16 +1295,16 @@ static int apple_smc_notice_on(struct apple_smc *smc, bool *mbsw, bool later)
 			dev_warn(smc->dev, "Failed to read MBSE after a wake: %d\n", ret);
 	}
 	ret = apple_smc_read(smc, SMC_KEY(MBSW), record, sizeof(record));
-	if (ret < 0) {
-		error = error ?: ret;
+	/* A partial mask can turn a mixed wake into a single dark wake reason. */
+	*mbsw = ret == sizeof(record);
+	if (!*mbsw) {
+		smc->wake_record = 0;
 		if (!later)
 			dev_warn(smc->dev, "Failed to read MBSW after a wake: %d\n", ret);
-	} else if (ret != sizeof(record)) {
-		error = error ?: -EIO;
+		return error ?: (ret < 0 ? ret : -EIO);
 	}
 
 	smc->wake_record = get_unaligned_le64(record);
-	*mbsw = ret >= 0;
 	if (error && later)
 		return error;
 	if (!smc->wake_reasons->name)
