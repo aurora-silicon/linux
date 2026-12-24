@@ -6872,6 +6872,16 @@ static void sleep_spmi_sources_report(struct apple_sleep *s)
 	s->pmu_busy = s->pmu_busy_forced = 0;
 }
 
+/*
+ * TEST ONLY. The reset vector runs with the MMU off. Give its single
+ * store a private, clean cache line. This sample survives a normal wake
+ * only. The PMU substep below is the first persistent observation.
+ */
+static u64 t8132_return_ticks[256 / sizeof(u64)] __aligned(256) __used;
+static u64 t8132_begin_ticks, t8132_begin_ns, t8132_commit_ticks;
+static u64 t8132_c_ticks;
+void t8132_timed_resume(void);
+
 static const struct apple_sleep_ops t8132_sleep_ops;
 
 static bool sleep_notes_on(struct apple_sleep *s)
@@ -7498,12 +7508,25 @@ static int apple_sleep_commit(unsigned long unused)
 
 	/* aura reads this with the MMU off. */
 	s->resumes_before = READ_ONCE(s->mbox->resumes);
-	WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(s->soc->ops->resume));
+	if (s->soc->ops == &t8132_sleep_ops && sleep_notes_on(s)) {
+		WRITE_ONCE(t8132_return_ticks[0], 0);
+		dcache_clean_poc((unsigned long)t8132_return_ticks,
+				 (unsigned long)(t8132_return_ticks + 1));
+		WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(t8132_timed_resume));
+	} else {
+		WRITE_ONCE(s->mbox->resume_pa, __pa_symbol(s->soc->ops->resume));
+	}
 	dcache_clean_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
 	if (s->soc->ops->pre_commit)
 		s->soc->ops->pre_commit(s);
 	dsb(sy);
 
+	if (s->soc->ops == &t8132_sleep_ops && sleep_notes_on(s)) {
+		t8132_commit_ticks = read_sysreg(cntpct_el0);
+		dcache_clean_poc((unsigned long)&t8132_commit_ticks,
+				 (unsigned long)(&t8132_commit_ticks + 1));
+		dsb(sy);
+	}
 	writel(1, s->commit);
 	/* TEST: SPMI after the commit, as T6050's .post_timer has it */
 	sleep_note(s, 0x64);
@@ -7870,6 +7893,14 @@ static void t8140_wake(struct apple_sleep *s)
  */
 asm(
 "	.pushsection .text, \"ax\"\n"
+"	.type	t8132_timed_resume, %function\n"
+"t8132_timed_resume:\n"
+"	mrs	x10, cntpct_el0\n"
+"	adrp	x9, t8132_return_ticks\n"
+"	str	x10, [x9, :lo12:t8132_return_ticks]\n"
+"	dsb	sy\n"
+"	b	t8132_resume_stub\n"
+"	.size	t8132_timed_resume, . - t8132_timed_resume\n"
 "	.type	t8132_resume_stub, %function\n"
 "t8132_resume_stub:\n"
 "	movz	x9, #0x882b, lsl #16\n"
@@ -8597,7 +8628,15 @@ static int apple_sleep_enter(suspend_state_t state)
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	pm_set_resume_via_firmware();
 	sleep_note(s, 0x4a);
+	if (s->soc->ops == &t8132_sleep_ops)
+		sleep_note_at(s, 4, 0);
 	ret = cpu_suspend(0, apple_sleep_commit);
+	if (!ret && s->soc->ops == &t8132_sleep_ops && sleep_notes_on(s)) {
+		t8132_c_ticks = read_sysreg(cntpct_el0);
+		sleep_note_at(s, 4, 0x4f);
+		dcache_inval_poc((unsigned long)t8132_return_ticks,
+				 (unsigned long)(t8132_return_ticks + 1));
+	}
 	if (ret)
 		panic("Apple committed sleep returned without physical wake: %d", ret);
 	apple_sleep_return(s);
@@ -8624,6 +8663,10 @@ static int apple_sleep_begin(suspend_state_t state)
 	/* apple_sleep_s2idle_begin() needs no more than that. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
+	if (apple_sleep->soc->ops == &t8132_sleep_ops && sleep_notes_on(apple_sleep)) {
+		t8132_begin_ns = ktime_get_real_ns();
+		t8132_begin_ticks = read_sysreg(cntpct_el0);
+	}
 	/* Before the PM core takes the other CPUs down: the wake's burst starts only these. */
 	cpumask_copy(&sleep_cpus_awake, cpu_online_mask);
 
@@ -9236,6 +9279,10 @@ static void apple_sleep_report(void)
 	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
 	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
 
+	if (s->soc->ops == &t8132_sleep_ops && sleep_notes_on(s))
+		dev_info(s->dev, "TEST real_ns=%llu hz=%llu begin=%llu precommit=%llu stub=%llu C=%llu\n",
+			 t8132_begin_ns, (u64)read_sysreg(cntfrq_el0), t8132_begin_ticks,
+			 t8132_commit_ticks, READ_ONCE(t8132_return_ticks[0]), t8132_c_ticks);
 	dev_info(s->dev, "back from sleep, boot object resumes %llu -> %llu\n",
 		 s->resumes_before, s->resumes_after);
 	for (i = 0; i < s->ps_unlatched_count; i++)
