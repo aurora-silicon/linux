@@ -1782,6 +1782,36 @@ static void dcpep_cb_unmap_piodma(struct apple_dcp *dcp,
 	dcpep_unmap_piodma(dcp, request);
 }
 
+#if DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)
+/*
+ * unmap_piodma (D202): the buffer id, the id again, the DVA (unaligned) and a
+ * trailing word, on desktop 26.x and on 27.x. The older firmware and H17P 26.x
+ * send the DVA after a virtual address.
+ */
+struct dcp_unmap_buf_req_v26_6 {
+	__le64 buffer;
+	__le32 id;
+	__le64 dva;
+	__le32 unk;
+} __packed;
+static_assert(sizeof(struct dcp_unmap_buf_req_v26_6) == 24);
+
+static bool trampoline_unmap_piodma_v26_6(struct apple_dcp *dcp, int tag,
+					  void *out, void *in)
+{
+	const struct dcp_unmap_buf_req_v26_6 *wire = in;
+	struct dcp_unmap_buf_resp request = {
+		.buffer = get_unaligned_le64(&wire->buffer),
+		.dva = get_unaligned_le64(&wire->dva),
+	};
+
+	trace_iomfb_callback(dcp, tag, "dcpep_cb_unmap_piodma");
+	dcpep_unmap_piodma(dcp, &request);
+
+	return true;
+}
+#endif
+
 /*
  * Allocate an IOVA contiguous buffer mapped to the DCP. The buffer need not be
  * physically contiguous, however we should save the sgtable in case the
