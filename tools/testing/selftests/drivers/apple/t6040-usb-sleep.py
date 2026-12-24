@@ -83,7 +83,14 @@ static void mutex_drop(int **l) { assert(**l); **l = 0; }
 #define guard_mutex(l) int *__attribute__((cleanup(mutex_drop))) CAT(_g, __LINE__) = mutex_take(l)
 #define scoped_guard(t, l) \
     for (int *__attribute__((cleanup(mutex_drop))) _sg = mutex_take(l), *_once = _sg; _once; _once = NULL)
-struct device { void *drvdata; bool wakeup, driver, locked; };
+struct device_type { const char *name; };
+struct device {
+    void *drvdata;
+    bool wakeup, driver, locked;
+    const struct device_type *type;
+    struct device *child, *next;
+    int openers;
+};
 struct platform_device { struct device dev; };
 struct phy_ops { int unused; };
 struct phy { const struct phy_ops *ops; void *drvdata; int count; };
@@ -172,7 +179,7 @@ static const typeof(*((struct dwc3_apple *)0)->hw) t6040_hw;
 static struct platform_device xhci;
 static struct device glue_dev;
 static struct dwc3_apple A;
-static bool s2idle_stop = true, disk_open;
+static bool s2idle_stop = true;
 static struct usb_device usb2_root, usb3_root, usb2_hub;
 struct usb_hcd {
     struct { struct usb_device *root_hub; } self;
@@ -190,7 +197,24 @@ static void device_unlock(struct device *d) { assert(d->locked); d->locked = fal
         if (((child) = (root)->children[(port) - 1]) != NULL)
 static unsigned lost;
 static struct dwc3_apple *to_dwc3_apple(void *d) { return d; }
-static int dwc3_apple_disk_in_use(struct device *d, void *data) { (void)d; (void)data; return disk_open; }
+#define CONFIG_BLOCK 1
+#define dev_to_disk(d) (d)
+static const struct device_type disk_type = { "disk" }, partition_type = { "partition" };
+static struct device block_disk, other_disk, partition;
+static int disk_openers(struct device *d)
+{
+    assert(d->type == &disk_type);
+    return d->openers;
+}
+static int device_for_each_child(struct device *d, void *data, int (*fn)(struct device *, void *))
+{
+    for (struct device *child = d->child; child; child = child->next) {
+        int ret = fn(child, data);
+        if (ret)
+            return ret;
+    }
+    return 0;
+}
 static void flush_work(struct work_struct *w) { (void)w; }
 static bool device_may_wakeup(struct device *d) { return d->wakeup; }
 static void device_set_wakeup_enable(struct device *d, bool on) { d->wakeup = on; }
@@ -341,7 +365,18 @@ static void plug_hub(bool open)
     device_init(&hub, USB_CLASS_HUB, 0x0bda, 0x5423, NULL);
     device_init(&disk, 0, 0x04e8, 0x61f5, "S5SY");
     dwc3_apple_start_after_sleep(&A, DWC3_APPLE_HOST);
-    disk_open = open; lost = 0; after_prepare = NULL;
+    lost = 0; after_prepare = NULL;
+    /* Two roots. The target disk follows an idle disk on the second hub. */
+    xhci.dev.child = &usb2_root.dev;
+    usb2_root.dev.next = &usb3_root.dev;
+    usb2_root.dev.child = &usb2_hub.dev;
+    usb2_hub.dev.child = NULL;
+    usb3_root.dev.child = &hub.dev;
+    hub.dev.child = &disk.dev;
+    disk.dev.child = &other_disk;
+    other_disk = (struct device){ .type = &disk_type, .next = &block_disk };
+    block_disk = (struct device){ .type = &disk_type, .openers = open, .child = &partition };
+    partition = (struct device){ .type = &partition_type };
     xhci.dev.driver = true; xhci.dev.drvdata = &primary;
     primary.self.root_hub = &usb2_root; primary.shared_hcd = &shared;
     shared.self.root_hub = &usb3_root;
@@ -447,7 +482,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..12");
+    puts("TAP version 13\n1..13");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -553,9 +588,10 @@ int main(void)
         plug_hub(!opened_late);
         if (opened_late)
             hdmi_monitor_comes();
-        assert(!dwc3_apple_vetoes_deep(&glue_dev));
+        if (dwc3_apple_vetoes_deep(&glue_dev))
+            failed = true;
         if (opened_late)
-            disk_open = true;
+            block_disk.openers = 1;
         else
             hdmi_monitor_comes();
         A.sleep_deep = true;
@@ -573,10 +609,14 @@ int main(void)
         plug_hub(true);
         struct phy other_phy = {0};
         A.usb2_phy = &other_phy;
-        if (primary_only)
+        if (primary_only) {
             usb3_root.children[1] = NULL;
-        else
+            usb3_root.dev.child = NULL;
+            usb2_hub.dev.child = &disk.dev;
+        } else {
             usb2_root.children[1] = NULL;
+            usb2_root.dev.child = NULL;
+        }
         for (int i = 0; i < 3; i++) {
             check("disk veto with a populated root", mac_sleep(false), LIGHT, 0);
             if (lost || A.sleep_stopped || A.dwc.xhci != &xhci) {
@@ -592,6 +632,7 @@ int main(void)
     for (int i = EMPTY; i <= SINGLE_HCD; i++) {
         plug_hub(false);
         usb2_root.children[1] = usb3_root.children[1] = NULL;
+        usb2_root.dev.child = usb3_root.dev.child = NULL;
         if (i == UNBOUND)
             xhci.dev.driver = false;
         if (i == NO_HCD)
@@ -612,6 +653,19 @@ int main(void)
         assert(!xhci.dev.locked && !usb2_root.dev.locked && !usb3_root.dev.locked);
     }
     result(12, "light sleep stops only a known empty host with stopping enabled");
+    plug_hub(false);
+    hdmi_monitor_comes();
+    /* Keep the same host as users close one disk and open another. */
+    block_disk.openers = 2;
+    check("two openers", mac_sleep(false), LIGHT, 0);
+    block_disk.openers--;
+    check("one remaining opener", mac_sleep(false), LIGHT, 0);
+    other_disk.openers = 1;
+    block_disk.openers--;
+    check("only the sibling in use", mac_sleep(false), LIGHT, 0);
+    other_disk.openers = 0;
+    check("last close", mac_sleep(false), DEEP, 1);
+    result(13, "either disk below a hub vetoes deep sleep until its last close");
     return any_failed;
 }
 '''
@@ -659,7 +713,7 @@ def main():
     ], ["__t6040_can_sleep_in_place", "t6040_sleep_enter_locked",
         "apple_t6040_atcphy_dp_leaves", "t6040_sleep_enter_after_dp"])
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
-        "dwc3_apple_host_has_devices",
+        "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
@@ -678,6 +732,12 @@ def main():
     program += TESTS
 
     mutants = {
+        "skip-descendants": ("return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);",
+                             "return 0;", "not ok 13 "),
+        "ignore-multiple-openers": ("disk_openers(dev_to_disk(dev)))",
+                                    "disk_openers(dev_to_disk(dev)) == 1)", "not ok 13 "),
+        "closed-disk-vetoes": ("disk_openers(dev_to_disk(dev)))",
+                               "disk_openers(dev_to_disk(dev)) >= 0)", "not ok 13 "),
         "skip-shared-root": ("{ hcd, hcd->shared_hcd }", "{ hcd }", "not ok 11 "),
         "skip-primary-root": ("{ hcd, hcd->shared_hcd }", "{ hcd->shared_hcd }", "not ok 11 "),
         "ignore-stop-option": ("!READ_ONCE(s2idle_stop)", "false", "not ok 12 "),
