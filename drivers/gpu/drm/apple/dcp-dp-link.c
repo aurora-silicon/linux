@@ -11,14 +11,19 @@
  * its DP device service reads the DPCD for the AP while the link runs. HDCP
  * moves its messages the same way (dcp-hdcp-wire.h). Behind the built-in HDMI
  * port the sink is the on-board DP to HDMI converter.
+ *
+ * A built-in panel's processor has the same service. Nothing in Linux opens it
+ * on most Macs, so the first read of the panel's file does.
  */
 
 #include <kunit/static_stub.h>
 #include <linux/debugfs.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
 
 #include <drm/display/drm_dp.h>
@@ -40,6 +45,90 @@
 #define DPCD_SYMBOL_ERROR_COUNT_VALID	0x8000
 #define DPCD_SYMBOL_ERROR_COUNT_MASK	0x7fff
 #define DPCD_MAX_LANES			4
+
+/* From the endpoint's start to the announcement of its services. */
+#define DCP_PANEL_DP_DEVICE_WAIT_US	(500 * USEC_PER_MSEC)
+
+static void dcp_panel_dp_device_init(struct apple_epic_service *service, const char *name,
+				     const char *class, s64 unit)
+{
+	dev_dbg(service->ep->dcp->dev, "panel DP device service on interface %u\n",
+		service->channel);
+}
+
+/* Announced afresh on every power-on of the panel; only the latest instance counts. */
+static const struct apple_epic_service_ops dcp_panel_dp_device_ops[] = {
+	{
+		.name = "dcpdp-device-epic",
+		.singleton = true,
+		.reusable = true,
+		.init = dcp_panel_dp_device_init,
+	},
+	{},
+};
+
+static struct apple_epic_service *dcp_panel_dp_device_get(struct apple_dcp *dcp)
+{
+	struct apple_dcp_afkep *ep = READ_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20]);
+
+	if (!ep || ep->ops != dcp_panel_dp_device_ops)
+		return NULL;
+	for (u32 i = 0; i < READ_ONCE(ep->num_channels); i++) {
+		struct apple_epic_service *service = afk_service_get(&ep->services[i]);
+
+		if (service)
+			return service;
+	}
+	return NULL;
+}
+
+/*
+ * Firmware 27 announces the panel's DP device on AV_ENDPOINT. Once started, the
+ * endpoint is one the display's sleep closes and opens like the others
+ * (v27_sleep_endpoints[]). The lock keeps that sleep and DPMS out meanwhile.
+ */
+static int dcp_panel_dp_device_start(struct apple_dcp *dcp)
+{
+	struct apple_dcp_afkep *ep;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	ep = READ_ONCE(dcp->sleep_v27_ep[AV_ENDPOINT - 0x20]);
+	/* Another reader was faster, or the panel was off since. */
+	if (ep && ep->ops == dcp_panel_dp_device_ops)
+		return 0;
+	if (ep || dcp->external || !dcp_has_panel(dcp) || !dcp->v27_sleep_transport ||
+	    !apple_rtkit_has_endpoint(dcp->rtk, AV_ENDPOINT) ||
+	    dcp_endpoint_routed(dcp, AV_ENDPOINT))
+		return -ENODEV;
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    dcp->dpms_powered_off || READ_ONCE(dcp->v27_dpms_soft_off))
+		return -EAGAIN;
+
+	ep = afk_init(dcp, AV_ENDPOINT, dcp_panel_dp_device_ops);
+	if (IS_ERR(ep))
+		return PTR_ERR(ep);
+	ep->match_epic_name = true;
+	ep->inline_v2 = true;
+	ep->v27_closed_teardown = true;
+	return afk_start(ep);
+}
+
+/* The panel's service, opened by the first reader. */
+static struct apple_epic_service *dcp_panel_dp_device_open(struct apple_dcp *dcp)
+{
+	struct apple_epic_service *service = dcp_panel_dp_device_get(dcp);
+	int ret;
+
+	if (service)
+		return service;
+	ret = dcp_panel_dp_device_start(dcp);
+	if (ret)
+		return ERR_PTR(ret);
+	read_poll_timeout(dcp_panel_dp_device_get, service, service, 1000,
+			  DCP_PANEL_DP_DEVICE_WAIT_US, false, dcp);
+	return service ?: ERR_PTR(-ENODEV);
+}
 
 int dcp_dpcd_reply(const void *body, size_t received, u32 addr, void *buf, size_t len)
 {
@@ -68,9 +157,9 @@ int dcp_dpcd_read(struct apple_dcp *dcp, u32 addr, void *buf, size_t len)
 				     DCP_HDCP_REG_TIMEOUT_MS);
 	if (n < 0)
 		return n;
-	service = dcp_hdcp_dp_device_get(dcp);
-	if (!service)
-		return -ENODEV;
+	service = dcp_hdcp_dp_device_get(dcp) ?: dcp_panel_dp_device_open(dcp);
+	if (IS_ERR(service))
+		return PTR_ERR(service);
 	ret = afk_service_call_timeout_len(service, DCP_HDCP_REG_GROUP, DCP_HDCP_REG_READ,
 					   body, n, 0, body, n, 0, DCP_DPCD_CALL_MS,
 					   &received);

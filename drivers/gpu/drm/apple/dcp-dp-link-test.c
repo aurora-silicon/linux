@@ -107,6 +107,7 @@ static void dp_link_needs_service(struct kunit *test)
 	u8 value;
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	mutex_init(&dcp->s2r_prewarm_lock);
 	kunit_deactivate_static_stub(test, dcp_dpcd_read);
 	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value, 1), -ENODEV);
 	KUNIT_EXPECT_EQ(test, dcp_dpcd_read(dcp, DP_LINK_BW_SET, &value, 0), -EINVAL);

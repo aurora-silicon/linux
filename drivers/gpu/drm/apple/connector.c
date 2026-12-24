@@ -330,6 +330,9 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 		dcp_afk_debugfs_root(READ_ONCE(apple_con->dcp), AV_ENDPOINT, root);
 		dcp_dp_link_debugfs_init(apple_con, root);
 		break;
+	case DRM_MODE_CONNECTOR_eDP:
+		dcp_dp_link_debugfs_init(apple_con, root);
+		break;
 	default:
 		break;
 	}
