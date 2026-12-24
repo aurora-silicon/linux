@@ -8827,8 +8827,8 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 	}
-	dcp->edr_present_sdr = present.nits;
-	iomfb_encode_backlight_h17p(wire, present.nits,
+	dcp->edr_present_sdr = present.nits_q16;
+	iomfb_encode_backlight_h17p(wire, present.nits_q16,
 				    dcp->brightness.maximum, !ret);
 	return true;
 }
@@ -10048,6 +10048,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		}
 		return;
 	}
+
+	if (!to_apple_atomic_state(commit)->brightness_only)
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 
 	/* Before the present is queued, in the order of the commit tails. */
 	cursor_seq = iomfb_cursor_seq_h17p(dcp, crtc, commit, &cursor_off);

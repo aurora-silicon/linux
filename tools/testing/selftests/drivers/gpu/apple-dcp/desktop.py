@@ -237,7 +237,7 @@ def brightness_fixture(root):
 static const bool v27_keep_level = true;
 static bool firmware_sleep;
 static bool pm_suspend_via_firmware(void) {return firmware_sleep;}
-#define MAX_BRIGHTNESS_PART2 510U
+#define MAX_BRIGHTNESS_PART2 (510 * DCP_BL_NIT)
 #define BACKLIGHT_PLATFORM 1
 #define BACKLIGHT_SCALE_LINEAR 1
 #define BACKLIGHT_POWER_ON 0
@@ -245,11 +245,10 @@ static bool pm_suspend_via_firmware(void) {return firmware_sleep;}
 #define BL_CORE_SUSPENDED 1
 #define BL_CORE_FBBLANK 2
 #define devm_add_action_or_reset(...) (0)
-#define DCP_BL_FADE_STEP_MS 16
 #define system_dfl_wq NULL
 #define IS_ERR(p) false
 #define PTR_ERR(p) (-EINVAL)
-#define msecs_to_jiffies(n) (n)
+#define clamp(v,lo,hi) ((v)<(lo)?(lo):(v)>(hi)?(hi):(v))
 #define spin_lock_irqsave(p,f) do {assert(!*(p));*(p)=true;(f)=0;} while(0)
 #define spin_unlock_irqrestore(p,f) do {assert(*(p));*(p)=false;(void)(f);} while(0)
 struct device {int unused;};
@@ -259,16 +258,19 @@ static void device_enable_async_suspend(struct device *dev) {(void)dev;}
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
-        u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
+    struct dcp_brightness {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
+        struct dcp_bl_ramp ramp;u32 fade_to,level_q16;int fade_work;
         struct dcp_bl_presented presented;} brightness;
-    struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;
+    struct {bool lock;struct dcp_backlight_state state;
         int fade_work;void (*kick)(struct apple_dcp *);} backlight;
     struct {bool inherited_brightness_valid;u32 inherited_brightness;} *desktop;
     struct {struct {struct {struct device *dev;} *dev;int mutex;} base;} *crtc;
     struct device *dev;
 };
-static unsigned long jiffies;
+/* The time in us, which a test moves on. */
+static u64 now=1000000;
+static u64 ktime_get(void) {return now;}
+static u64 ktime_to_us(u64 time) {return time;}
 static bool inject_hint,inject_user;
 static void mutex_lock(bool *p)
 {
@@ -292,7 +294,7 @@ static void dcp_backlight_desktop_kick(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_kick(struct apple_dcp *d) {(void)d;}
 static unsigned fades;
 static void queue_delayed_work(void *q,int *work,unsigned delay)
-{assert(!q && delay==16);(void)work;fades++;}
+{assert(!q && !delay);(void)work;fades++;}
 static struct backlight_device *devm_backlight_device_register(struct device *dev,
     const char *name,struct device *parent,void *data,const int *ops,
     const struct backlight_properties *props)
@@ -305,14 +307,11 @@ static struct backlight_device *devm_backlight_device_register(struct device *de
  return &registered;}
 ''' + block(core, 'static inline bool backlight_is_blank(') + '\n' + \
         block(core, 'static inline int backlight_get_brightness(') + r'''
-static u32 calculate_dac(struct apple_dcp *d,int nits) {(void)d;(void)nits;assert(false);return 0;}
-static int drm_modeset_lock_single_interruptible(int *p) {(void)p;assert(false);return 0;}
-static void drm_modeset_unlock(int *p) {(void)p;assert(false);}
+static u32 calculate_dac(struct apple_dcp *d,u32 level) {(void)d;(void)level;assert(false);return 0;}
 static int dcp_backlight_update(struct apple_dcp *d) {(void)d;assert(false);return 0;}
 /* The DAC fade (M1/M2 firmware) never runs on the desktop panel. */
 #define system_freezable_wq NULL
 static bool dcp_dac_fade_starts(struct apple_dcp *d,u32 nits) {(void)d;(void)nits;assert(false);return false;}
-static void mod_delayed_work(void *q,int *w,unsigned delay) {(void)q;(void)w;(void)delay;assert(false);}
 ''' + functions + '\n'
 
 
@@ -336,8 +335,8 @@ int main(void)
     assert(dcp_get_brightness(&registered)==300);
     /* A different explicit target takes over the unknown inherited level. */
     registered.props.brightness=250;assert(!dcp_set_brightness(&registered));
-    assert(d.backlight.state.controlled && d.backlight.state.fading && !d.backlight.state.dirty && fades==1);
-    assert(!dcp_bl_fade_step(&d.backlight.state,250,250));
+    assert(d.backlight.state.controlled && d.backlight.state.ramp.running && !d.backlight.state.dirty && fades==1);
+    now+=250000;assert(!dcp_bl_fade_step(&d.backlight.state,now));
     assert(dcp_backlight_controls_device(&registered,NULL));
     struct dcp_backlight_present present;
     assert(!dcp_bl_prepare(&d.backlight.state,true,&present) && present.nits==250);
@@ -346,7 +345,7 @@ int main(void)
     assert(dcp_get_brightness(&registered)==250);
     /* Even the former midpoint is an ordinary faded target after takeover. */
     registered.props.brightness=300;assert(!dcp_set_brightness(&registered));
-    assert(d.backlight.state.fading && fades==2 && d.backlight.state.target==300);
+    assert(d.backlight.state.ramp.running && fades==2 && d.backlight.state.target==300);
     /* A real loader hint seeds registration without needing a present. */
     d.brightness.bl_dev=NULL;d.backlight.state=(struct dcp_backlight_state){0};
     inject_hint=true;
@@ -365,11 +364,11 @@ int main(void)
     struct apple_dcp dac={.fw_compat=0,.brightness={.maximum=500,.nits=140}};
     struct backlight_device dac_bl={.data=&dac};
     assert(dcp_get_brightness(&dac_bl)==140);
-    dcp_backlight_presented(&dac,500);
+    dcp_backlight_presented(&dac,500*DCP_BL_NIT);
     assert(dcp_get_brightness(&dac_bl)==500);
     dcp_backlight_presented(&dac,0);dac.brightness.nits=0;
     assert(dcp_get_brightness(&dac_bl)==0);
-    dcp_backlight_presented(&dac,500);
+    dcp_backlight_presented(&dac,500*DCP_BL_NIT);
     assert(dcp_get_brightness(&dac_bl)==500 && !dac.backlight.lock);
     /*
      * A crashed processor discards every present: no level is reported, and
@@ -401,7 +400,7 @@ static void present(struct dcp_backlight_state *s, u32 expected)
 {
     struct dcp_backlight_present p;
     assert(!dcp_bl_prepare(s, true, &p) && p.nits == expected);
-    assert(dcp_bl_complete(s, p.sequence, true) && s->actual == expected);
+    assert(dcp_bl_complete(s, p.sequence, true) && s->actual_q16 == p.nits_q16);
 }
 
 static void inherited_resume(bool firmware, bool blank, bool toggle, bool early)
@@ -513,16 +512,18 @@ int main(int argc, char **argv)
         s->fade = true;
         assert(!backlight_device_set_brightness(bd, 500));
         assert(fades == 1);
-        assert(dcp_bl_fade_step(s, 125, 250));
-        present(s, 310);
-        assert(!dcp_bl_dpms(s, false) && !s->fading);
+        /* Halfway in lightness, the cube root of the level. */
+        assert(step(s, now, 125));
+        present(s, 266);
+        assert(!dcp_bl_dpms(s, false) && !s->ramp.running);
         present(s, 0);
         assert(!backlight_device_set_brightness(bd, 240));
         assert(!dcp_bl_effective(s) && !dcp_bl_report(s, 0));
         assert(!dcp_bl_dpms(s, true));
         present(s, 240);
-        assert(!backlight_device_set_brightness(bd, 0));
-        assert(!dcp_bl_fade_step(s, 250, 250));
+        now += 1000000;
+        assert(!backlight_device_set_brightness(bd, 0) && s->ramp.running);
+        assert(!step(s, now, 250));
         present(s, 0);
         assert(!dcp_bl_dpms(s, false));
         assert(!dcp_backlight_wake_lit(&d));
@@ -916,19 +917,20 @@ def keys_and_reports(root):
     prefix = display.backlight(root).split('static void completed(')[0]
     prefix = prefix.replace('static inline ', 'static inline __attribute__((unused)) ')
     return prefix + r'''
+#include <string.h>
 static void report(struct dcp_backlight_state *s,u32 nits)
 {
     struct dcp_backlight_state before=*s;
     assert(!dcp_bl_report(s,nits));
-    assert(s->target==before.target && s->level==before.level && s->actual==before.actual);
-    assert(s->fade_from==before.fade_from && s->fading==before.fading);
+    assert(s->target==before.target && s->level_q16==before.level_q16 && s->actual_q16==before.actual_q16);
+    assert(!memcmp(&s->ramp,&before.ramp,sizeof(s->ramp)));
     assert(s->dirty==before.dirty && s->in_flight==before.in_flight && s->sequence==before.sequence);
     assert(s->report_valid && s->reported==nits);
 }
-static void step(struct dcp_backlight_state *s,u32 elapsed,u32 *id,u32 *previous,bool up)
+static void swap(struct dcp_backlight_state *s,u64 now,u32 *id,u32 *previous,bool up)
 {
     struct dcp_backlight_swap p;
-    dcp_bl_fade_step(s,elapsed,250);
+    dcp_bl_fade_step(s,now);
     report(s,(*id & 1)?50:550);
     if(!s->dirty)return;
     assert(!dcp_bl_swap_prepare(s,&p,(*id)++,true));
@@ -942,31 +944,39 @@ static void step(struct dcp_backlight_state *s,u32 elapsed,u32 *id,u32 *previous
         report(s,160);
         assert(dcp_bl_swap_finish(s,&p,p.id,true,true));
     }
-    assert(up?s->actual>=*previous:s->actual<=*previous);
-    *previous=s->actual;
+    assert(up?s->actual_q16>=*previous:s->actual_q16<=*previous);
+    *previous=s->actual_q16;
 }
 int main(void)
 {
     for(unsigned direction=0;direction<2;direction++) {
-        bool up=!direction;u32 initial=up?100:600,previous=initial,id=1;
+        bool up=!direction;u32 initial=up?100:600,previous=initial*DCP_BL_NIT,id=1;
+        u64 now=1000000;
         struct dcp_backlight_state s;
         assert(!dcp_bl_init(&s,600,false,0,true,300));
         s.fade=true;s.preserve_inherited=true;
-        assert(dcp_bl_report(&s,initial) && s.actual==initial && !s.dirty);
+        assert(dcp_bl_report(&s,initial) && s.actual_q16==previous && !s.dirty);
         report(&s,up?550:50); /* Only the first hint can establish takeover. */
         for(unsigned key=1;key<=10;key++) {
             u32 target=up?100+key*50:600-key*50;
-            assert(!dcp_bl_request(&s,target,false,false));
+            u32 before=previous;
+            assert(!request(&s,target,now));
             report(&s,up?50:550);
-            /* Key repeat retargets before any fade can finish. */
-            step(&s,16,&id,&previous,up);step(&s,32,&id,&previous,up);
-            assert(s.target==target);
+            /* Key repeat retargets before any fade can finish, and the panel moves on each. */
+            for(unsigned present=0;present<2;present++) {
+                now+=16000;swap(&s,now,&id,&previous,up);
+            }
+            assert(s.target==target && previous!=before);
         }
         u32 last=up?600:100;
-        for(u32 time=48;time<=256;time+=16)step(&s,time,&id,&previous,up);
-        assert(s.target==last && s.actual==last && s.level==last && !s.fading && !s.dirty);
+        /* It is at the last level one and a half key intervals later. */
+        for(unsigned present=0;present<2;present++) {
+            now+=16000;swap(&s,now,&id,&previous,up);
+        }
+        assert(s.target==last && s.actual_q16==last*DCP_BL_NIT && s.level_q16==last*DCP_BL_NIT);
+        assert(!s.ramp.running && !s.dirty);
         for(unsigned late=0;late<64;late++)report(&s,late&1?0:600);
-        assert(s.target==last && s.actual==last && !s.dirty);
+        assert(s.target==last && s.actual_q16==last*DCP_BL_NIT && !s.dirty);
     }
     return 0;
 }

@@ -853,6 +853,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 {
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
+	to_apple_atomic_state(state)->brightness_only = false;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
