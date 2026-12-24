@@ -491,6 +491,52 @@ pub(crate) const fn sksm_render_pair_qids(pair: u32) -> (u32, u32) {
     (ta, ta + 1)
 }
 
+/// Kicks of one client that the next client's work waits for.
+pub(crate) const J813_ORDER_KICKS: usize = 8;
+
+/// A kick of `qid` as [`J813Order`] keeps it: its queue, its timestamp, and whether it is compute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OrderedKick {
+    pub(crate) qid: u32,
+    pub(crate) ts: u64,
+    pub(crate) compute: bool,
+}
+
+/// The J813 forms run one client's work at a time: a fragment kick that runs beside another
+/// client's tiling or compute can fetch its tile data through the wrong address space. Clients
+/// take turns. Every kick of a turn waits for the last kick of each queue in the turn before, so
+/// it is also behind all earlier turns. The kicks of one turn are not ordered here.
+#[derive(Default)]
+pub(crate) struct J813Order {
+    vm: u32,
+    turn: [Option<OrderedKick>; J813_ORDER_KICKS],
+    before: [Option<OrderedKick>; J813_ORDER_KICKS],
+}
+
+impl J813Order {
+    /// Adds a kick of client `vm`, which the caller publishes before it gives back the lock.
+    /// Returns the kicks it has to wait for.
+    pub(crate) fn add(
+        &mut self, vm: u32, kick: OrderedKick,
+    ) -> [Option<OrderedKick>; J813_ORDER_KICKS] {
+        let slot = |turn: &[Option<OrderedKick>; J813_ORDER_KICKS]| {
+            turn.iter().position(|k| k.is_some_and(|k| k.qid == kick.qid))
+                .or_else(|| turn.iter().position(Option::is_none))
+        };
+        let slot = match slot(&self.turn) {
+            Some(slot) if self.vm == vm => slot,
+            // Another client, or more queues than a turn holds.
+            _ => {
+                self.before = core::mem::take(&mut self.turn);
+                self.vm = vm;
+                0
+            }
+        };
+        self.turn[slot] = Some(kick);
+        self.before
+    }
+}
+
 pub(crate) const fn sksm_render_pair_of(ta_qid: u32) -> u32 {
     if ta_qid < SKSM_COMP_QID_BASE {
         ta_qid / 2
@@ -5795,11 +5841,9 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
-    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
-    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
-    /// Taken before `sksm_tx`.
+    /// The order of the clients' work on a board with the J813 forms. Taken before `sksm_tx`.
     #[pin]
-    pub(crate) j813_last_fragment: Mutex<u64>,
+    pub(crate) j813_order: Mutex<J813Order>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -6485,7 +6529,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
-                j813_last_fragment <- new_mutex!(0),
+                j813_order <- new_mutex!(J813Order::default()),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),

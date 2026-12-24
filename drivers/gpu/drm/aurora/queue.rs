@@ -9466,7 +9466,7 @@ impl Queue {
             }
         };
         let mut comp_deps = [(0u32, 0u64, 0u64);
-            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS + crate::fw::J813_ORDER_KICKS];
         let mut comp_deps_len = 0;
         for dep in comp_prior_render.iter().flatten() {
             comp_deps[comp_deps_len] = *dep;
@@ -9480,6 +9480,21 @@ impl Queue {
             true, comp_ch, own_qid, &mut comp_deps[comp_deps_len..],
         );
         comp_deps_len += fw_taken;
+        // As for renders, see `J813Order`. Not on HAL400, which has the forms but runs clients'
+        // compute beside renders.
+        let mut order = (j813 && !is_hal400).then(|| self.fw.j813_order.lock());
+        if let Some(order) = order.as_mut() {
+            let ts = kick_ts & ((1u64 << 40) - 1);
+            let kick = crate::fw::OrderedKick { qid: comp_qid, ts, compute: true };
+            for last in order.add(self.vm.id, kick).iter().flatten().filter(|k| k.qid != comp_qid) {
+                if let Some(dep) = comp_deps[..comp_deps_len].iter_mut().find(|d| d.0 == last.qid) {
+                    if last.ts.wrapping_sub(dep.1) < (1u64 << 39) { dep.1 = last.ts; }
+                } else if comp_deps_len < comp_deps.len() {
+                    comp_deps[comp_deps_len] = (last.qid, last.ts, m5_dependency_class(true));
+                    comp_deps_len += 1;
+                }
+            }
+        }
         let ke_off = kick_entry_off(kick_ts);
         let j813 = is_m5 && crate::chip::m5_board().j813_forms;
         let g17p_regs = is_m5 && crate::chip::m5_board().g17p_regs;
@@ -9616,6 +9631,7 @@ impl Queue {
             may_defer_doorbell(is_m5, !parent_retired, next, drained)
         };
         db.publish(DoorbellKey { compute: true, dm: 2, prio }, defer);
+        drop(order);
         g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
         g.published_compute(
             cmd, ComputeMark { seq: cmd.cseq, kick: kick_ts, stamp: stamp_val, ch: comp_ch as u8 },
@@ -10531,11 +10547,13 @@ impl Queue {
             hazards: &[Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
             j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
             ke_off: usize, ta_desc_fw_va: u64, ta_desc_low_va: u64, qos_slot: u32,
-            ta_rce: cmd::KickSlots, ray_scratch: bool, last: u64,
+            ta_rce: cmd::KickSlots, ray_scratch: bool,
+            before: &[Option<crate::fw::OrderedKick>],
         ) {
             let is_m5 = sr.is_m5;
             let mut ta_deps = [(0u32, 0u64, 0u64);
-                1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
+                1 + RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS
+                    + crate::fw::J813_ORDER_KICKS];
             let mut ta_deps_len = 0usize;
             if let Some(wait_ts) = m5_order.ta_wait_ts {
                 ta_deps[ta_deps_len] = (sr.fs_qid, wait_ts, 2u64);
@@ -10567,19 +10585,16 @@ impl Queue {
                 for dep in &mut ta_deps[..ta_deps_len] {
                     dep.2 = 1;
                 }
-                if last != 0 {
-                    let lqid = (last >> 40) as u32;
-                    let lts = last & ((1u64 << 40) - 1);
-                    if lqid != sr.fs_qid && lqid != sr.ta_qid {
-                        if let Some(slot) = (0..ta_deps_len).find(|&i| ta_deps[i].0 == lqid) {
-                            if lts.wrapping_sub(ta_deps[slot].1) < (1u64 << 39) {
-                                ta_deps[slot].1 = lts;
-                            }
-                            ta_deps[slot].2 = 2;
-                        } else if ta_deps_len < ta_deps.len() {
-                            ta_deps[ta_deps_len] = (lqid, lts, 2);
-                            ta_deps_len += 1;
+                for last in before.iter().flatten().filter(|k| k.qid != sr.fs_qid) {
+                    let class = if last.compute { 1 } else { 2 };
+                    if let Some(slot) = (0..ta_deps_len).find(|&i| ta_deps[i].0 == last.qid) {
+                        if last.ts.wrapping_sub(ta_deps[slot].1) < (1u64 << 39) {
+                            ta_deps[slot].1 = last.ts;
                         }
+                        ta_deps[slot].2 = class;
+                    } else if ta_deps_len < ta_deps.len() {
+                        ta_deps[ta_deps_len] = (last.qid, last.ts, class);
+                        ta_deps_len += 1;
                     }
                 }
             }
@@ -10634,17 +10649,19 @@ impl Queue {
                 qos_share,
             );
         };
-        // The next render's tiling waits for this one's fragment kick, whoever submits it. Held from
-        // reading the last kick until this one is published, so that two queues cannot both wait
-        // for the same older kick and then overlap each other.
-        let mut last_fragment = j813.then(|| self.fw.j813_last_fragment.lock());
-        let last = last_fragment.as_ref().map_or(0, |last| **last);
+        // Held until this render is published, so that two clients cannot both wait for the same
+        // older kicks and then overlap each other.
+        let mut order = j813.then(|| self.fw.j813_order.lock());
+        let before = order.as_mut().map_or([None; crate::fw::J813_ORDER_KICKS], |order| {
+            let ts = kick_ts & ((1u64 << 40) - 1);
+            order.add(self.vm.id, crate::fw::OrderedKick { qid: sr.fs_qid, ts, compute: false })
+        });
         if is_m5 {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch.enabled(), &before,
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
@@ -10661,7 +10678,7 @@ impl Queue {
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(), last,
+                cmd.render_ray[0].scratch.enabled(), &before,
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
@@ -10760,9 +10777,7 @@ impl Queue {
                 DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, !is_hal400), prio },
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
-            if let Some(mut last) = last_fragment.take() {
-                *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));
-            }
+            drop(order.take());
         } else {
             shim::dsb_sy();
             publish_qos(sr);
