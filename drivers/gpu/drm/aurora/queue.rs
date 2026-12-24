@@ -856,43 +856,27 @@ pub(crate) struct Footprint {
 }
 
 impl Footprint {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
-        (cmd.attachments.count != 0).then_some(Self {
-            ranges: cmd.attachments,
-            whole: cmd.render.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
-            objects: crate::vm::ObjectSpans::empty(),
-        })
-    }
-
-    pub(crate) fn empty() -> Self {
-        Self {
-            ranges: ring::Attachments {
-                ranges: [(0, 0); ring::MAX_ATTACHMENTS],
-                count: 0,
-            },
-            whole: false,
-            objects: crate::vm::ObjectSpans::empty(),
-        }
-    }
-
-    #[inline(never)]
-    pub(crate) fn fill_in_vm(&mut self, cmd: &ring::DecodedCmd, vm: &Vm) {
-        self.ranges = cmd.attachments;
-        self.whole = cmd.render.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0;
-        self.objects = vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]);
-    }
-
-    #[inline(never)]
-    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
+    /// `None` if the render names no attachment. `objects` finds what backs the named ranges.
+    #[inline]
+    fn from_cmd(
+        cmd: &ring::DecodedCmd, objects: impl FnOnce(&[(u64, u64)]) -> crate::vm::ObjectSpans,
+    ) -> Option<Self> {
         (cmd.attachments.count != 0).then(|| Self {
             ranges: cmd.attachments,
             whole: cmd.render.render_flags
                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS != 0,
-            objects: vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]),
+            objects: objects(&cmd.attachments.ranges[..cmd.attachments.count]),
         })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
+        Self::from_cmd(cmd, |_| crate::vm::ObjectSpans::empty())
+    }
+
+    #[inline(never)]
+    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
+        Self::from_cmd(cmd, |ranges| vm.attachment_objects(ranges))
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -2306,18 +2290,6 @@ pub(crate) struct SksmComputeLayout {
 }
 
 impl SksmComputeLayout {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
-        Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
-    }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for_clusters(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> Self {
-        let (ctrl_base, user_base, pool_base) = Self::bases(is_m5, is_v26b123, clusters, qid);
-        let pool = SksmPoolLayout::new(is_m5, false, pool_base);
-        Self { is_m5, is_v26b123, is_hal400: false, clusters, ctrl_base, user_base, pool }
-    }
     fn bases(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> (u64, u64, u64) {
         let slot = u64::from(qid) & 31;
         if is_m5 {
@@ -10988,9 +10960,8 @@ impl Queue {
             return None;
         }
         let after = cross_pair_prior(cmd, true)?;
-        let mut footprint = Footprint::empty();
-        footprint.fill_in_vm(cmd, &self.vm);
-        self.render_overlap(g, &footprint, None, after).map(|(pair, _, _)| pair)
+        let footprint = Footprint::of_in_vm(cmd, &self.vm);
+        self.render_overlap(g, footprint.as_ref()?, None, after).map(|(pair, _, _)| pair)
     }
     #[inline(never)]
     fn choose_sksm_render_pair(
@@ -16887,7 +16858,9 @@ mod sksm_base_mem_tests {
 
         // Bulk client ranges cover ONLY bulk objects and never touch retained control objects.
         for is_m5 in [false, true] {
-            let clay = SksmComputeLayout::new(is_m5, 32);
+            let clay = SksmComputeLayout::new_for_spec(is_m5, false, false, 2, 0, 0, 32);
+            assert!(clay.is_ok());
+            let Ok(clay) = clay else { return };
             let c_all = clay.client_ranges();
             let c_bulk = clay.bulk_client_ranges();
             for ((all, bulk), map) in c_all.iter().zip(c_bulk.iter()).zip(SKSM_COMPUTE_MAPS.iter())
