@@ -10,6 +10,7 @@ the role switch and dwc3_apple_exit() against host mocks. Verifies:
   without setting sleep_gadget_off) and never leaves the gadget down on wake.
 - The reconnect after wake runs under gadget->dev + connect_mutex while the sleep
   epoch still defers role changes and refuses a new sleep.
+- A start that failed after a sleep doesn't leave later role changes recorded only.
 """
 from pathlib import Path
 import re
@@ -117,8 +118,8 @@ static struct dwc3_apple A;
 static int dwc3_apple_exit(struct dwc3_apple *appledwc);
 static struct usb_gadget G;
 static struct device dev;
-static unsigned suspends, resumes, gadget_exits, stops, starts, inits, finishes;
-static int suspend_err;
+static unsigned suspends, resumes, gadget_exits, stops, starts, inits, finishes, core_stops;
+static int suspend_err, start_err, init_err;
 static bool hw_pullup_on;
 static enum usb_role role_in_resume = (enum usb_role)-1;
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role);
@@ -238,14 +239,27 @@ static void dwc3_gadget_exit(struct dwc3 *d) { assert(A.lock); d->gadget->freed 
 static void dwc3_host_exit(struct dwc3 *d) { (void)d; }
 static void dwc3_apple_host_exit(struct dwc3_apple *a) { a->dwc.dis_u2_susphy_quirk = a->dt_dis_u2_susphy; dwc3_host_exit(&a->dwc); }
 static void apple_sleep_usb_slp_ddr(bool on) { (void)on; }
-static int dwc3_apple_core_stop(struct dwc3_apple *a) { a->core_active = false; return 0; }
+static int dwc3_apple_core_stop(struct dwc3_apple *a)
+{ core_stops++; a->core_active = false; return 0; }
 static int dwc3_apple_init(struct dwc3_apple *a, enum dwc3_apple_state s)
-{ inits++; a->state = s; a->core_active = true; return 0; }
+{
+    inits++;
+    if (init_err)
+        return init_err;
+    a->state = s; a->core_active = true;
+    return 0;
+}
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a) { (void)a; }
 static void dwc3_apple_syscore(struct dwc3_apple *a, bool on) { (void)a; (void)on; }
 static void dwc3_apple_sleep_finish(struct dwc3_apple *a, bool kept)
 { assert(a->lock); (void)kept; finishes++; }
-static int dwc3_apple_sleep_start(struct dwc3_apple *a) { (void)a; starts++; return 0; }
+static int dwc3_apple_sleep_start(struct dwc3_apple *a)
+{
+    starts++;
+    if (!start_err)
+        a->sleep_stopped = false;
+    return start_err;
+}
 static int dwc3_apple_sleep_stop(struct dwc3_apple *a)
 { stops++; a->sleep_stopped = true; return dwc3_apple_exit(a); }
 static void dwc3_apple_sleep_take_role(struct dwc3_apple *a)
@@ -288,8 +302,8 @@ static void device_role(bool connected)
     A.dwc.softconnect = connected;
     A.dwc.pullups_connected = connected;
     hw_pullup_on = connected;
-    suspends = resumes = gadget_exits = stops = starts = inits = finishes = warns = 0;
-    suspend_err = 0;
+    suspends = resumes = gadget_exits = stops = starts = inits = finishes = core_stops = warns = 0;
+    suspend_err = start_err = init_err = 0;
     role_in_resume = (enum usb_role)-1;
 }
 static int prepare(bool deep, void (*before_freezer)(void))
@@ -316,9 +330,19 @@ static void late_soft_connect(void)
     A.dwc.pullups_connected = true;
     hw_pullup_on = true;
 }
+/* The host was stopped for a sleep and its start after it failed. */
+static void failed_start(void)
+{
+    device_role(false);
+    A.state = DWC3_APPLE_NO_CABLE; A.core_active = false;
+    A.sleep_stopped = true; A.sleep_state = DWC3_APPLE_HOST;
+    start_err = -EIO;
+    finish();
+    assert(starts == 1 && A.sleep_stopped && !inits);
+}
 int main(void)
 {
-    printf("TAP version 13\n1..11\n");
+    printf("TAP version 13\n1..14\n");
     /* Off the bus for suspend-to-idle, back on before the epoch ends. */
     for (int round = 0; round < 3; round++) {
         if (!round) device_role(true);
@@ -440,6 +464,42 @@ int main(void)
     A.dwc.gadget_driver = &G;
     assert(!udc_connect(&G) && G.connected && hw_pullup_on && A.dwc.pullups_connected);
     puts("ok 11 - unbinding before finish still clears gadget_suspended for a subsequent bind");
+    /* An unplug and a replug after a failed start reach the controller. */
+    failed_start();
+    assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_NONE));
+    assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST));
+    assert(inits == 1);
+    assert(!A.sleep_stopped && A.state == DWC3_APPLE_HOST);
+    /* So does a role set again without an unplug, and it drops a stale deferred role. */
+    failed_start();
+    A.sleep_role_pending = true; A.sleep_role = DWC3_APPLE_DEVICE;
+    assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST));
+    assert(inits == 1 && !A.sleep_role_pending && A.state == DWC3_APPLE_HOST);
+    puts("ok 12 - a role change after a failed start brings the controller up");
+    /* Its error goes back to the port controller, which tries again. */
+    for (int c = 0; c < 2; c++) {
+        failed_start();
+        init_err = c ? -EIO : -ENOLINK;
+        assert(dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST) == init_err && inits == 1);
+        init_err = 0;
+        assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST) && inits == 2);
+        assert(A.state == DWC3_APPLE_HOST);
+    }
+    /* A dead core is refused without touching it. */
+    failed_start();
+    A.sleep_dead = true;
+    assert(dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST) == -ENODEV && !inits && !core_stops);
+    puts("ok 13 - a start that fails again is reported and a dead core left alone");
+    /* Until the sleep's own start has run, the role is only recorded for it. */
+    for (int p = DWC3_APPLE_SLEEP_PREPARING; p <= DWC3_APPLE_SLEEP_FINISHING; p++) {
+        device_role(false);
+        A.state = DWC3_APPLE_NO_CABLE; A.core_active = false;
+        A.sleep_stopped = true; A.sleep_state = DWC3_APPLE_HOST;
+        A.sleep_phase = p;
+        assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_DEVICE));
+        assert(A.sleep_stopped && A.sleep_state == DWC3_APPLE_DEVICE && !inits && !core_stops);
+    }
+    puts("ok 14 - a role change before the start after a sleep is recorded for it");
     return 0;
 }
 '''
@@ -504,6 +564,12 @@ def main():
         "no-apple-suspend-gate": ("\t\t\tappledwc->dwc.gadget_suspended = true;\n", ""),
         "skip-clear-suspended-on-unbind": ("!appledwc->core_active || !appledwc->dwc.gadget)",
                                            "!appledwc->core_active || !appledwc->dwc.gadget_driver)"),
+        "start-before-sleep-ends": ("\t\tif (READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE) {\n"
+                                    "\t\t\tappledwc->sleep_state",
+                                    "\t\tif (0) {\n\t\t\tappledwc->sleep_state"),
+        "failed-start-only-records": ("\t\tif (READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE) {\n"
+                                      "\t\t\tappledwc->sleep_state",
+                                      "\t\tif (1) {\n\t\t\tappledwc->sleep_state"),
     }
     with tempfile.TemporaryDirectory(prefix="dwc3-sleep-gadget-") as directory:
         directory = Path(directory)
