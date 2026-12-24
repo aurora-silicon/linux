@@ -1103,7 +1103,7 @@ ASAHI_TESTS = {
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
-                                   'early-empty-retire'), out()),
+                                   'early-empty-retire', 'keep-pmp-floor-on-failure'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
