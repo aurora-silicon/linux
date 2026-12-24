@@ -461,6 +461,17 @@ u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
 }
 
 /*
+ * Firmware 27 runtime property id that turns the dither of the display output
+ * off (0) and on (1, the firmware's default). Only known for 27.2.
+ */
+u32 iomfb_v27_dither_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 31;
+	return 0;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come
@@ -1092,7 +1103,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[132] = trampoline_apply_suppression_v27,
 	[133] = trampoline_display_identity_v27,
 	[201] = trampoline_map_piodma,
-	[202] = trampoline_unmap_piodma,
+	[202] = trampoline_unmap_piodma_v26_6,
 	[206] = iomfbep_cb_match_pmu_service_2,
 	[207] = iomfbep_cb_match_backlight_service,
 	[204] = trampoline_ideal_screen_space_v27,
@@ -1269,3 +1280,7 @@ void iomfb_start_v27(struct apple_dcp *dcp)
 
 #undef DCP_FW_VER
 #undef DCP_FW
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb-v27-piodma-test.c"
+#endif

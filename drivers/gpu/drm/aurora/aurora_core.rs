@@ -2353,6 +2353,18 @@ mod tests {
             (ADM_CO, ADM_C, 5, c | 1 << 2 | 1 << 4, None)]).busy());
     }
     #[test]
+    fn test_admission_the_turn_s_client_passes_the_next_one_once() {
+        let (a, c, m) = (1 << 1, 1 << 3, 1 << 4);
+        /* C's queue offers its exclusive command 4 before its compute command 3, which B waits
+         * for: C goes on. A's compute command 5 then takes no turn before B has gone. */
+        adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
+            (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_EX, ADM_C, 4, 0, Some(1)),
+            (ADM_EX, ADM_B, 2, a, Some(3)), (ADM_EX, ADM_C, 4, a, None),
+            (ADM_CO, ADM_C, 3, a, None), (ADM_CO, ADM_A, 5, a | c, Some(4)),
+            (ADM_EX, ADM_B, 2, a | c | m, None), (ADM_CO, ADM_A, 5, a | c | m, Some(2)),
+            (ADM_EX, ADM_C, 6, a | c | m, Some(5))]);
+    }
+    #[test]
     fn test_admission_everything_ended_leaves_nothing_behind() {
         checks!(!adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
             (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_CO, ADM_C, 3, 0b1110, None)]).busy());
@@ -4342,6 +4354,27 @@ mod tests {
         checks!(!gate.closed(), gate.close_idle().is_none());
         drop(retry);
         eqs!(gate.close_idle() => Some(true));
+
+        /* A scan that moved nothing gives the gate back. */
+        gate.finish_idle(true, false);
+        checks!(!gate.closed());
+
+        /* PTEs displaced but no page freed: the next submit must still restore. */
+        eqs!(gate.close_idle() => Some(true));
+        gate.finish_idle(true, true);
+        checks!(gate.closed());
+        let restored = core::cell::Cell::new(false);
+        drop(ok!(gate.enter(|| {
+            restored.set(true);
+            gate.reopen();
+            Ok(())
+        })));
+        checks!(restored.get(), !gate.closed());
+
+        /* A later scan never opens a gate that an earlier one left shut. */
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        gate.finish_idle(false, false);
+        checks!(gate.closed());
     }
 
     #[test]
@@ -5228,6 +5261,37 @@ mod tests {
         checks!(shim::fence_wait(h.raw(), 1000).is_ok());
     }
 
+    /// A completion event, handled as the mailbox's interrupt handler does it.
+    #[test] fn test_sksm_event_in_mailbox_irq() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::RawDmaFence;
+        struct Event {
+            slot: kernel::sync::Arc<fence::StampSlot>, stamp: u64, progress: shim::Progress,
+            retired: AtomicU32,
+        }
+        /// # Safety
+        /// `ctx` points to the test's `Event`, which outlives the call.
+        unsafe extern "C" fn handle(ctx: *mut core::ffi::c_void) {
+            // SAFETY: `ctx` is the test's event, which outlives the call.
+            let e = unsafe { &*ctx.cast::<Event>() };
+            shim::allow_spinlocks(|| {
+                e.retired.store(e.slot.retire_hardirq(e.stamp, 1), Ordering::Release);
+                e.progress.notify();
+            });
+        }
+        // There the mailbox's interrupt thread calls the driver.
+        if cfg!(CONFIG_PREEMPT_RT) { return; }
+        let (slot, progress) = (stamp_slot!(1), ok!(shim::Progress::new()));
+        let (done, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).arm(&[done.raw()], None);
+        let pass = ok!(ok!(progress.wait(progress.observe(), 1_000_000_000_000)));
+        let e = Event { slot, stamp, progress, retired: AtomicU32::new(0) };
+        // SAFETY: `handle` takes an `Event` and does not sleep.
+        let ran = unsafe { shim::mbox_irq_selftest(handle, (&raw const e).cast_mut().cast()) };
+        eqs!(ran => Ok(()), e.retired.load(Ordering::Acquire) => 1);
+        for f in [&done, &out, &pass] { checks!(shim::fence_is_signaled(f.raw())); }
+    }
+
     #[test] fn test_classic_lease_on_worker() {
         use fw::{classic_pair_pick as pick, classic_pair_ready as ready, pair_lease, PairLease::*};
         use vm::classic_ready_inline as inline;
@@ -5302,6 +5366,41 @@ mod tests {
         checks!(!drained());
         drop(guard);
         checks!(drained());
+    }
+
+    #[test] fn test_classic_open_pair_step() {
+        use kernel::time::Delta;
+        use vm::OpenPairStep::{self, *};
+        let ms = Delta::from_millis;
+        let step = |pool, since| OpenPairStep::new(pool, ms(since), fw::WARM_POOL_IDLE);
+        eqs!(step(false, 60_000) => Skip, step(true, 0) => Wait(ms(30_000)),
+            step(true, 29_999) => Wait(ms(1)), step(true, 30_000) => Trim,
+            Skip.earliest(Skip) => Skip, Skip.earliest(Wait(ms(7))) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Skip) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Wait(ms(3))) => Wait(ms(3)));
+    }
+
+    #[test] fn test_classic_hold_idle_pair() {
+        use vm::{hold_idle_pair as hold, Residency};
+        let gate = Residency::new();
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        // A submit that has prepared the pair and not yet published on it holds a lease.
+        let submit = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(submit);
+        // A pair with work, or one being prepared or returned, stays.
+        checks!(hold(&gate, &prep, || false).is_none(), !gate.closed());
+        let preparing = prep.lock();
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(preparing);
+        // Submits wait at the gate during the check, and for the preparation lock after it.
+        let held = hold(&gate, &prep, || gate.closed());
+        checks!(held.is_some(), !gate.closed(), prep.try_lock().is_none());
+        drop(held);
+        checks!(prep.try_lock().is_some());
+        // Buffers evicted earlier are still to be restored by the next submit.
+        eqs!(gate.close_idle() => Some(true));
+        checks!(hold(&gate, &prep, || true).is_some(), gate.closed());
     }
 
     #[test] fn test_classic_kick_during_preparation() {
@@ -6007,8 +6106,10 @@ mod tests {
     fn test_firmware_ownership() {
         for base in chip::CHIPS.iter() {
             for ver in [[26, 6, 2], [27, 0, 0], [27, 1, 9], [27, 2, 0], [27, 3, 0]] {
-                let spec = chip::select_sksm_for_fw(base, ver);
-                let prof = abi::select_profile(spec, Some(ver));
+                let Some((spec, prof)) = abi::select_firmware(base, Some(ver), true) else {
+                    checks!(matches!(base.chip_id, 0x8140 | 0x8142), ver == [27, 3, 0]);
+                    continue;
+                };
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
                     && !abi::firmware_predates_profile(spec, prof, ver)
                     && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
@@ -6351,6 +6452,8 @@ mod tests {
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
         checks!(vm::CLASSIC_RENDER_SLOTS >= 48);
         checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
+        checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_FS_RING_ENTRIES as usize) < 0x100);
+        eqs!(vm::CLASSIC_MAX_FS_RING_ENTRIES => 4);
         checks!(
             vm::Vm::classic_ring_slot_ready(230, 10, 5, 5),
             vm::Vm::classic_ring_slot_ready(230, 10, 10, 5),
@@ -6358,7 +6461,9 @@ mod tests {
             !vm::Vm::classic_ring_slot_ready(251, 0, 0, 5),
             vm::Vm::classic_ring_slot_ready(200, 240, 230, 5),
             !vm::Vm::classic_ring_slot_ready(200, 240, 250, 5),
-            !vm::Vm::classic_ring_slot_ready(200, 240, 10, 5)
+            !vm::Vm::classic_ring_slot_ready(200, 240, 10, 5),
+            vm::Vm::classic_ring_slot_ready(251, 0, 0, 4),
+            !vm::Vm::classic_ring_slot_ready(252, 0, 0, 4)
         );
         eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
@@ -8850,6 +8955,122 @@ mod tests {
             wait(&log, 128, 128, own, 0, false) => last,
             wait(&log, 150, 150, own, 0, false) => last,
             wait(&log, 150, 127, own, 0, false) => at(73));
+    }
+    /// Classic fragment-only render dependencies (`ta_prior_render == 0`, `frag_prior_render != 0`)
+    /// emit an explicit `rrefs.fw_stamp[1]` barrier on `CL_R_FS_RING_OFF` unless TA already waited
+    /// at or past that render or the target render has retired.
+    #[test]
+    fn test_classic_fs_prior_wait() {
+        use queue::{RenderLog, RenderMark};
+        let mut c = ring::DecodedCmd::zeroed();
+        let mut wait = |log: &RenderLog, frag: u64, own: RenderMark, fs_wait: Option<u32>,
+                        retired: u64, initbm: bool| {
+            c.rseq = own.seq;
+            c.render.ta_prior_render = 0;
+            c.render.frag_prior_render = frag;
+            queue::classic_fs_prior_wait(log, &c, own, fs_wait, retired, initbm)
+        };
+        let mark = |seq, stamp| RenderMark { seq, kick: seq + 5, stamp, pair: 0, initbm: false };
+        let at = |seq: u32| Some((seq + 5) * 0x100);
+        let mut log = ok!(RenderLog::new());
+        let own = RenderMark { kick: 100, ..mark(10, 3) };
+        let newest = Some(99 * 0x100);
+        eqs!(wait(&log, 0, own, None, 0, false) => None,
+            wait(&log, 2, own, None, 0, false) => None,
+            wait(&log, 1, own, None, 0, false) => newest,
+            wait(&log, 1, own, None, 99, false) => None);
+        for seq in 1..=9 { log.note(mark(seq, 3)); }
+        log.note(own);
+        for (frag, fs_wait, retired, initbm, want) in [
+            (0, None, 0, false, None),
+            (0, None, 0, true, None),
+            (1, None, 0, false, newest),
+            (2, None, 0, false, at(8)),
+            (3, None, 0, false, at(7)),
+            (9, None, 0, false, at(1)),
+            /* Already covered by TA's fragment wait (equal or newer, including wrap). */
+            (1, newest, 0, false, None),
+            (2, at(8), 0, false, None),
+            (2, at(9), 0, false, None),
+            /* Older TA fragment wait does not cover a newer fragment dependency. */
+            (2, at(7), 0, false, at(8)),
+            (1, at(8), 0, false, newest),
+            /* Target render retired. */
+            (2, None, 12, false, at(8)),
+            (2, None, 13, false, None),
+            /* InitBM in flight conservatively waits on newest unless retired or covered. */
+            (2, None, 0, true, newest),
+            (2, newest, 0, true, None),
+            (2, None, 99, true, None),
+            /* Past the start of the queue falls back to newest. */
+            (10, None, 0, false, newest),
+        ] {
+            eqs!(wait(&log, frag, own, fs_wait, retired, initbm) => want);
+        }
+        /* Earlier pipe, invalid kick, and InitBM producer fall back to newest. */
+        log.note(mark(8, 4));
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        log.note(RenderMark { kick: own.kick, ..mark(8, 3) });
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        log.note(RenderMark { initbm: true, ..mark(8, 3) });
+        eqs!(wait(&log, 2, own, None, 0, false) => newest);
+        /* Wraparound deduplication against `fs_wait`. */
+        let wrap_own = RenderMark { seq: 10, kick: 0x0100_0001, stamp: 3, pair: 0, initbm: false };
+        eqs!(
+            wait(&log, 1, wrap_own, Some(0x0000_0100), 0, false) => None,
+            wait(&log, 1, wrap_own, Some(0xffff_ff00), 0, false) => Some(0x0000_0000)
+        );
+    }
+    /// `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` is advertised on Classic (where
+    /// `classic_fs_prior_wait()` orders fragment-only render priors on `CL_R_FS_RING_OFF` and
+    /// firmware serializes OOM partial renders) and HAL300/HAL400, and withheld on HAL200 and
+    /// Tier 3.
+    #[test]
+    fn test_ordered_partial_renders_feature_tiers() {
+        const BIT: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS as u64;
+        const PRIOR: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR as u64
+                | uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RAY_QUERY_RESOURCES as u64
+                | uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64;
+        eqs!(BIT => 1u64 << 30, BIT & PRIOR => 0);
+
+        let (mut classic, mut hal300_400, mut hal200, mut tier3) = (0usize, 0usize, 0usize, 0usize);
+        for spec in &chip::CHIPS {
+            let want = if spec.is_classic() {
+                classic += 1;
+                true
+            } else if matches!(
+                spec.cmd_abi,
+                chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400
+            ) {
+                hal300_400 += 1;
+                true
+            } else if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                hal200 += 1;
+                false
+            } else {
+                checks!(spec.is_tier3());
+                tier3 += 1;
+                false
+            };
+            eqs!(
+                spec.ordered_partial_renders() => want,
+                file::ordered_partial_renders_feat(spec) => if want { BIT } else { 0 },
+            );
+        }
+        checks!(classic >= 6, hal300_400 >= 7, hal200 >= 3, tier3 >= 8);
+        eqs!(
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8132))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6030))) => BIT,
+            file::ordered_partial_renders_feat(j700_27_2()) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6050))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8152))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6040))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6041))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8140))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8103))) => 0,
+        );
     }
     /// A fragment wait stands in for the tilemap owner's tiling only at or past its render.
     #[test]
@@ -11394,6 +11615,28 @@ mod tests {
         }
     }
 
+    /// Prepare refuses every deep sleep of a crashed or halted GPU, so each is vetoed first.
+    #[test]
+    fn test_crashed_gpu_vetoes_deep() {
+        let mut can_sleep = 0;
+        for spec in &chip::CHIPS {
+            let supported = sleep::live_clients_supported(spec);
+            for (healthy, stopped) in [(true, false), (false, false), (false, true), (true, true)] {
+                let q = sleep::StageAQuiescence {
+                    open_files: 2, healthy, stopped, ..Default::default()
+                };
+                let mut ctl = sleep::StageAController::new();
+                let can_stop = sleep::can_stop_for_deep(supported, healthy, stopped);
+                let veto = ctl.vetoes_deep(can_stop);
+                /* The s2idle it goes to instead is one prepare lets through. */
+                assert!(ctl.begin_prepare_live(false, q, 0, supported).is_ok());
+                assert_eq!(veto, ctl.begin_prepare_live(true, q, 0, supported).is_err());
+                can_sleep += u32::from(!veto);
+            }
+        }
+        assert!(can_sleep > 0);
+    }
+
     #[test]
     fn test_tier3_sleep_policy() {
         let asc = (regs::ASC_CPU_STATUS + 4) as u64;
@@ -11772,6 +12015,12 @@ mod tests {
         wf.finish_restart(false);
         checks!(matches!(wf.state(), St::FailedPinned { reason: "warm_restart_failed" }),
                 !wf.allows_open());
+        // The GPU is lost, but the Mac still sleeps lightly instead of not at all.
+        checks!(wf.vetoes_deep(sleep::can_stop_for_deep(true, false, true)));
+        eqs!(wf.begin_prepare(false, quiet, 11) => Ok(PA::SkipNonFirmware),
+             wf.begin_prepare(true, quiet, 11) => Err(EBUSY),
+             wf.on_complete(false, false, false, 11, false) => CA::Noop);
+        checks!(matches!(wf.state(), St::FailedPinned { .. }), !wf.allows_open());
     }
 
     #[test]
@@ -16919,6 +17168,49 @@ mod tests {
         assert!(!tr.outranked(low, 20));
     }
 
+    /// A long compute held by the gap and a render it outranks sleep on their gates while the
+    /// engine is idle: only the waiter timer can end that.
+    #[test]
+    fn test_classic_long_compute_gap_arms_timer() {
+        use kernel::dma_fence::RawDmaFence;
+
+        let now = 1_000_000_000u64;
+        let long = fw::ClassicTurn { queue: 1, prio: 2 };
+        let low = fw::ClassicTurn { queue: 2, prio: 3 };
+        let render = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_sep_long_for_test(true);
+        let kind = fw::ClassicWaitKind::LongCompute { rt: false };
+        let gate_long = ok!(tr.register_waiter(long, 1, kind, None, now));
+        let gate_low = ok!(tr.register_waiter(low, 2, render, None, now));
+
+        // Inside the gap nobody wakes, so the timer has to be armed, without spinning.
+        tr.set_long_compute_gap_for_test(fence::now_ns() + 10_000_000_000);
+        let mut wakes = [None, None];
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 0);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+
+        // Work in flight or being published wakes the waiters itself.
+        ok!(tr.claim_render(3, false));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+        tr.release_render(3, false);
+
+        // Once the gap is over the long compute runs first, then the render.
+        tr.set_long_compute_gap_for_test(fence::now_ns().saturating_sub(1));
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 1);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_long.raw()));
+        assert!(!shim::fence_is_signaled(gate_low.raw()));
+        let (_, n, _) = tr.forget_waiter_batch(long.queue, now, &mut wakes);
+        assert_eq!(n, 1);
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_low.raw()));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+    }
+
     #[test]
     fn test_classic_long_compute_render_separation() {
         use fence::note_compute_ewma_us;
@@ -18040,6 +18332,51 @@ mod tests {
         check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 0);
         check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
         check_words!(rd64, &cfg_steady; 0x2a => 0);
+    }
+
+    #[test]
+    fn test_unknown_firmware_is_refused() {
+        use abi::FwAbiId::{V26_6_2, V27_0, V27_2, V27_3};
+
+        /* What the boot loader writes for a release without a layout is not a version. */
+        eqs!(
+            crate::fw_compat::parse_os_fw_version(b"unknown\0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.3 beta\0") => None,
+        );
+        /* Chip, parsed release, whether anything was reported, and the layout (None: refused). */
+        for (id, ver, reported, want) in [
+            /* Unknown, or a beta that is only named in text. */
+            (0x6050, None, true, None),
+            (0x8140, None, true, None),
+            (0x8142, None, true, None),
+            /* The 27.3 beta by number: runs on T6050 with the 27.2 layout. */
+            (0x6050, Some([27, 2, 98]), true, Some(V27_2)),
+            /* 27.3 has a layout on T6050 only. */
+            (0x6050, Some([27, 3, 0]), true, Some(V27_3)),
+            (0x8140, Some([27, 3, 0]), true, None),
+            (0x8142, Some([27, 3, 0]), true, None),
+            /* The releases in use. */
+            (0x6050, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x6050, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x6050, Some([27, 2, 1]), true, Some(V27_2)),
+            (0x8140, Some([26, 6, 2]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 0, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 1, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x8142, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x8142, Some([27, 2, 0]), true, Some(V27_2)),
+            /* No version property at all keeps the default. */
+            (0x6050, None, false, Some(V27_0)),
+            (0x8140, None, false, Some(V26_6_2)),
+            (0x8142, None, false, Some(V27_0)),
+            /* Fixed layouts and T8152 do not depend on it. */
+            (0x8132, None, true, Some(V27_2)),
+            (0x6041, None, true, Some(V27_2)),
+            (0x8152, None, true, Some(V27_2)),
+        ] {
+            let got = abi::select_firmware(ok!(chip::lookup_by_id(id)), ver, reported);
+            eqs!(got.map(|(_, prof)| prof.abi_id) => want);
+        }
     }
 
     #[test]

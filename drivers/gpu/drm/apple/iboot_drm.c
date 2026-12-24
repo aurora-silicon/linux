@@ -1114,26 +1114,43 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 }
 
 /*
- * The boot mode again: a display powered on without SET_MODE counts as idle
- * to the firmware's AV stack, which powers the link off after 30 s.
+ * The mode the bootloader set: the fastest of the boot picture's size, up to
+ * 60 Hz. One that a converter added on its own (see iboot_preferred()) is not
+ * the sink's, and the bootloader skips it too, so it is the last choice.
  */
-int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
+static const struct iboot_timing_mode *iboot_boot_mode(struct dcp_iboot *ib)
 {
 	const struct iboot_timing_mode *best = NULL;
-	const struct iboot_color_mode *c;
-	int ret = -ENOENT;
 
-	mutex_lock(&ib->lock);
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		const struct iboot_timing_mode *t = &ib->tmodes[i];
+		bool added = t->flags[0] & 0x40;
+		bool best_added = best && (best->flags[0] & 0x40);
 
 		if (!t->valid || le32_to_cpu(t->width) != ib->boot_w ||
 		    le32_to_cpu(t->height) != ib->boot_h ||
 		    iboot_refresh(t) > 60)
 			continue;
-		if (!best || le32_to_cpu(t->fps) > le32_to_cpu(best->fps))
+		if (!best || (best_added && !added) ||
+		    (best_added == added &&
+		     le32_to_cpu(t->fps) > le32_to_cpu(best->fps)))
 			best = t;
 	}
+	return best;
+}
+
+/*
+ * The boot mode again: a display powered on without SET_MODE counts as idle
+ * to the firmware's AV stack, which powers the link off after 30 s.
+ */
+int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
+{
+	const struct iboot_timing_mode *best;
+	const struct iboot_color_mode *c;
+	int ret = -ENOENT;
+
+	mutex_lock(&ib->lock);
+	best = iboot_boot_mode(ib);
 	c = iboot_find_color(ib);
 	if (best && c)
 		ret = iboot_set_mode_locked(ib, best, c);
@@ -1803,6 +1820,39 @@ static int iboot_test_slow_relink_release(struct dcp_iboot *ib)
 		complete(&tctx->relink_entered);
 	msleep(50);
 	return 0;
+}
+
+static void iboot_test_boot_mode(struct kunit *test)
+{
+	/* What a J873g's converter lists for a 4K TV, rates in 16.16 */
+	struct iboot_timing_mode modes[] = {
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(1920), .height = cpu_to_le32(1080),
+		  .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(60 << 16), .flags = { 0x40 } },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(30 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32((60 << 16) - 200) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(120 << 16) },
+	};
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	ib->tmodes = modes;
+	ib->nr_tmodes = ARRAY_SIZE(modes);
+	ib->boot_w = 3840;
+	ib->boot_h = 2160;
+	/* The sink's own 59.997 Hz, not the converter's 60 Hz */
+	KUNIT_EXPECT_PTR_EQ(test, iboot_boot_mode(ib), &modes[3]);
+	/* The converter's, if the sink has none that fits */
+	modes[2].valid = 0;
+	modes[3].valid = 0;
+	KUNIT_EXPECT_PTR_EQ(test, iboot_boot_mode(ib), &modes[1]);
+	ib->boot_w = 2560;
+	ib->boot_h = 1440;
+	KUNIT_EXPECT_NULL(test, iboot_boot_mode(ib));
 }
 
 static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
@@ -2975,6 +3025,7 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
+	KUNIT_CASE(iboot_test_boot_mode),
 	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)

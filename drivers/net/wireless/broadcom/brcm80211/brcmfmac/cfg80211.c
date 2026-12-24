@@ -9082,6 +9082,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
 			brcmf_net_setcarrier(ifp, true);
+		} else if (ifp->is_awdl) {
+			/*
+			 * The firmware starts AWDL without a cfg80211 connect:
+			 * there is no join to report or to have given up.
+			 */
+			brcmf_net_setcarrier(ifp, true);
 		} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {
 			/*
 			 * The watchdog already gave this join up and reported
@@ -9142,6 +9148,9 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			     &ifp->vif->sme_state)) {
 			brcmf_bss_roaming_done(cfg, ifp->ndev, e);
+		} else if (ifp->is_awdl) {
+			/* No join to report, see brcmf_notify_connect_status(). */
+			brcmf_net_setcarrier(ifp, true);
 		} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {
 			/* Not when the watchdog already reported it failed. */
 			brcmf_net_setcarrier(ifp, true);
@@ -11283,7 +11292,7 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	err = brcmf_setup_wiphybands(cfg);
 	if (err) {
 		bphy_err(drvr, "Setting wiphy bands failed (%d)\n", err);
-		goto wiphy_unreg_out;
+		goto priv_out;
 	}
 
 	err = wiphy_register(wiphy);

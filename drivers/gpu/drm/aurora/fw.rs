@@ -10,7 +10,7 @@ use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
+use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SetOnce, SpinLockIrq};
 use kernel::time::{
     delay::{fsleep, udelay},
     Delta, Instant, Monotonic,
@@ -41,6 +41,7 @@ use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
     PTE_GPU_SHARED_RW,
 };
+use crate::vm::OpenPairStep;
 
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 /// Tier 3 (G13/G14, 39-bit TTB1) RTKit buffer IOVA window, above the 39-bit host VA base.
@@ -384,9 +385,19 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) render_template: KVBox<crate::template::ClassicRenderTemplate>,
 }
 
+impl ClassicRenderPipe {
+    /// Keeps the managers of the pool that was taken out and trimmed, for the next pool.
+    pub(crate) fn keep_managers(&mut self, managers: KBox<crate::vm::ClassicRenderManagers>) {
+        self.managers = Some(managers);
+        self.next_slot = 0;
+        self.render_template.invalidate_all();
+    }
+}
+
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 
-/// The lowest returned pair or unheld graph gets a longer reuse window than the others.
+/// The lowest returned pair or unheld graph gets a longer reuse window than the others, and so
+/// does the pool of a pair that an open VM still holds.
 pub(crate) const WARM_POOL_IDLE: Delta = Delta::from_millis(30_000);
 pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
 
@@ -1821,6 +1832,8 @@ impl ClassicEngineTrack {
     /// `Some(0)` if a sleeping waiter is already unblocked (for example after a
     /// bounded wake batch). Returns `None` when no waiter is sleeping on a gate
     /// or every sleeping waiter is blocked solely by active hardware/publish work.
+    /// While the long-compute gap alone keeps an idle engine from a sleeping `LongCompute`
+    /// waiter, returns the time left in the gap (at most one grace period).
     pub(crate) fn next_grace_delay_ns(&self, now: u64) -> Option<u64> {
         if !self.has_pending_waiters() {
             return None;
@@ -1849,6 +1862,8 @@ impl ClassicEngineTrack {
         if min_rem.is_some() {
             return min_rem;
         }
+        // Read before the check below, so a gap that ends in between is not missed.
+        let gap = self.long_compute_gap_ns.saturating_sub(crate::fence::now_ns());
         if self
             .waiting
             .iter()
@@ -1856,7 +1871,19 @@ impl ClassicEngineTrack {
         {
             return Some(0);
         }
-        None
+        // With the engine idle, nothing retires to end the long-compute gap for a sleeping
+        // LongCompute waiter. Capped, so a pending gap timer never delays a grace expiry.
+        let idle = self.active_comps.is_empty()
+            && self.active_renders.is_empty()
+            && self.pub_comps.is_empty()
+            && self.pub_renders.is_empty();
+        (idle
+            && gap != 0
+            && self
+                .waiting
+                .iter()
+                .any(|w| w.gate.is_some() && matches!(w.kind, ClassicWaitKind::LongCompute { .. })))
+        .then(|| gap.min(CLASSIC_WAITER_GRACE_NS))
     }
 
     fn take_one_wake_locked(&mut self, now: u64) -> Option<Fence> {
@@ -2032,6 +2059,11 @@ impl ClassicEngineTrack {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_sep_long_for_test(&mut self, sep_long: bool) {
         self.sep_long = sep_long;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn set_long_compute_gap_for_test(&mut self, deadline_ns: u64) {
+        self.long_compute_gap_ns = deadline_ns;
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -4308,7 +4340,7 @@ extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool
     let c = unsafe { &*(cookie as *const RtkitCookie) };
     // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
-    fw.handle_msg_irq(c.is_secondary, ep, msg)
+    shim::allow_spinlocks(|| fw.handle_msg_irq(c.is_secondary, ep, msg))
 }
 
 extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
@@ -4418,8 +4450,11 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
 /* Classic 27.2: NO APPLE_RTKIT_RECV_EARLY_RAW (proven on M4 mini + M3 Pro!) */
 static CLASSIC_RTKIT_OPS: bindings::apple_rtkit_ops =
     rtkit_ops(bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS);
+/* Handling events takes `spinlock_t` locks. They sleep with PREEMPT_RT, so there the events come
+ * from the mailbox's interrupt thread (see `shim::allow_spinlocks`). */
 static SKSM_RTKIT_OPS: bindings::apple_rtkit_ops = rtkit_ops(
-    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS | bindings::APPLE_RTKIT_RECV_EARLY_RAW,
+    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
+        | if cfg!(CONFIG_PREEMPT_RT) { 0 } else { bindings::APPLE_RTKIT_RECV_EARLY_RAW },
 );
 
 const COMP_RECORDS: usize = 0x800;
@@ -5646,6 +5681,8 @@ pub(crate) struct Firmware {
     classic_cooling: Mutex<ClassicCooling>,
     classic_power_work: AtomicU64,
     classic_scrub_work: AtomicU64,
+    /// The open VMs whose idle render pools the scrub work frees.
+    idle_vms: SetOnce<crate::file::Candidates>,
     classic_waiter_work: AtomicU64,
     classic_power_steady: AtomicU64,
     classic_globals_cpu: AtomicU64,
@@ -6090,6 +6127,13 @@ impl Firmware {
         self.sleep_paused.store(false, Ordering::Release);
         self.progress.notify();
         self.classic_wake_all_waiters();
+        /* A run that met the closed gate returned without arming the work again. */
+        if self.spec.is_classic()
+            && self.is_healthy()
+            && !self.shutdown_done.load(Ordering::Acquire)
+        {
+            self.arm_classic_trim();
+        }
     }
 
     fn pri_ctrl_state(&self) -> *mut FwRingState {
@@ -6400,6 +6444,7 @@ impl Firmware {
                     long_poll_queued: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
+                idle_vms: SetOnce::new(),
                 classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
@@ -12469,7 +12514,7 @@ impl Firmware {
             && !self.sleep_paused.load(Ordering::Acquire)
         {
             if self.spec.is_classic() {
-                shim::delayed_work_arm(self.classic_scrub_work(), 1);
+                shim::delayed_work_mod(self.classic_scrub_work(), 1);
             } else if !self.spec.is_tier3() {
                 self.arm_sksm_idle_shrink(Delta::from_millis(1));
             }
@@ -12930,11 +12975,19 @@ impl Firmware {
                 let delay = ms(crate::vm::CLASSIC_REINIT_IDLE);
                 shim::delayed_work_mod(self.classic_scrub_work(), delay);
             }
-            Some(_) => {
-                shim::delayed_work_arm(self.classic_scrub_work(), ms(CLASSIC_RENDER_TRIM_IDLE));
-            }
+            Some(_) => self.arm_classic_trim(),
             None => {}
         }
+    }
+
+    /// Has the scrub work look for render pools that open VMs no longer use.
+    pub(crate) fn arm_classic_trim(&self) {
+        let ms = CLASSIC_RENDER_TRIM_IDLE.as_millis_ceil() as u32;
+        shim::delayed_work_arm(self.classic_scrub_work(), ms);
+    }
+
+    pub(crate) fn set_idle_vms(&self, vms: crate::file::Candidates) {
+        self.idle_vms.populate(vms);
     }
 
     fn classic_render_quarantined(&self) -> bool {
@@ -12962,11 +13015,12 @@ impl Firmware {
     }
 
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
-    /// ([`cached_pair_step_ex`]). None is freed while a render pair is quarantined after a hang.
-    /// The kick gate keeps GPU recovery and system sleep out meanwhile.
+    /// ([`cached_pair_step_ex`]), then those of open VMs that stopped submitting
+    /// ([`crate::vm::Vm::trim_idle_classic_render`]). None is freed while a render pair is
+    /// quarantined after a hang. The kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
         let mut pressed = false;
-        let next = loop {
+        let mut next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             pressed |= self.pressure_shrink.swap(false, Ordering::AcqRel);
@@ -12992,9 +13046,7 @@ impl Firmware {
             };
             if let CachedPairStep::Trim(_) = step {
                 if let Some(rp) = pipe.pool.take() {
-                    pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
-                    pipe.next_slot = 0;
-                    pipe.render_template.invalidate_all();
+                    pipe.keep_managers(crate::vm::ClassicRenderPool::trim(rp));
                 }
             } else if pipe.pool.is_some() {
                 if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
@@ -13012,9 +13064,27 @@ impl Firmware {
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
         };
+        next = next.map(|n| n.min(CLASSIC_RENDER_TRIM_IDLE));
+        let idle = if pressed { CLASSIC_RENDER_TRIM_IDLE } else { WARM_POOL_IDLE };
+        while let Some(vms) = self.idle_vms.as_ref() {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
+            let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            let step = if self.classic_render_quarantined() {
+                OpenPairStep::Wait(CLASSIC_RENDER_TRIM_IDLE)
+            } else {
+                crate::file::trim_idle_render_pool(self, vms, idle)
+            };
+            match step {
+                OpenPairStep::Trim => {}
+                OpenPairStep::Wait(w) => {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                    break;
+                }
+                OpenPairStep::Skip => break,
+            }
+        }
         if let Some(delay) = next {
-            let ms = delay.min(CLASSIC_RENDER_TRIM_IDLE).as_millis_ceil() as u32;
-            shim::delayed_work_arm(self.classic_scrub_work(), ms);
+            shim::delayed_work_arm(self.classic_scrub_work(), delay.as_millis_ceil() as u32);
         }
     }
 
@@ -14239,10 +14309,13 @@ impl Firmware {
         self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
-    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one.
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one, or it has
+    /// crashed.
     pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
-        let can_stop =
+        let supported =
             crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        let can_stop =
+            crate::sleep::can_stop_for_deep(supported, self.is_healthy(), self.stopped());
         self.stage_a.lock().vetoes_deep(can_stop)
     }
 

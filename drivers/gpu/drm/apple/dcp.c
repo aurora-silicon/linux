@@ -6889,6 +6889,13 @@ static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
 }
 
 /*
+ * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
+ * sink was not reported or its pipe is already off; share the 15 s bound with
+ * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
+ */
+#define DCP_V27_EXT_WITHDRAW_MS	15000
+
+/*
  * A boot stage that handed this DCP over running (dcp-live-v1) left the port's
  * display up on a link it trained. Release it, so that the next connect trains
  * the link and reads the sink again: until then the firmware only has its
@@ -6900,7 +6907,13 @@ static int dcp_release_adopted_dptx(struct apple_dcp *dcp)
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
-	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false,
+					       DCP_V27_EXT_WITHDRAW_MS);
+	else
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
@@ -14115,13 +14128,6 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
 	}
 	return 0;
 }
-
-/*
- * Firmware 27 external DCPs can hold an HPD-low answer for up to 10 s when a
- * sink was not reported or its pipe is already off; share the 15 s bound with
- * dcp-v27-sleep.inc's V27_EXT_WITHDRAW_MS.
- */
-#define DCP_V27_EXT_WITHDRAW_MS	15000
 
 static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 {

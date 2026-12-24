@@ -242,7 +242,7 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
 
 /// Maximum TA/FS ring entries a single Classic render pass can append.
 pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
-pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 3;
+pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 4;
 
 const _: () = {
     assert!(CLASSIC_RENDER_SLOTS >= 16);
@@ -251,6 +251,7 @@ const _: () = {
         R_PASS_BASE_GVA + (CLASSIC_RENDER_SLOTS as u64) * R_PASS_STRIDE_GVA <= 0x70_6000_0000
     );
     assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
+    assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_FS_RING_ENTRIES as usize) < 0x100);
 };
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
@@ -554,6 +555,51 @@ pub(crate) fn classic_render_drained<T>(
     pipe.as_ref().is_none_or(idle)
 }
 
+/// Keeps renders off a VM whose render pair is `idle` while the result is held: no submit is
+/// inside `gate` and none left a command behind, so the next render first prepares the pair,
+/// which takes `prep`. The caller holds the VM lock.
+pub(crate) fn hold_idle_pair<'a>(
+    gate: &Residency, prep: &'a Mutex<()>, idle: impl FnOnce() -> bool,
+) -> Option<MutexGuard<'a, ()>> {
+    let newly_closed = gate.close_idle()?;
+    let held = if idle() { prep.try_lock() } else { None };
+    if newly_closed {
+        gate.reopen();
+    }
+    held
+}
+
+/// What the scrub work did with the pool of a render pair that an open VM holds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPairStep {
+    /// The VM has no pool to give back.
+    Skip,
+    /// Look again after this long.
+    Wait(Delta),
+    /// The pool can be freed, or was.
+    Trim,
+}
+
+impl OpenPairStep {
+    pub(crate) fn new(has_pool: bool, since_submit: Delta, idle: Delta) -> Self {
+        if !has_pool {
+            Self::Skip
+        } else if since_submit < idle {
+            Self::Wait(idle - since_submit)
+        } else {
+            Self::Trim
+        }
+    }
+
+    /// The step for several VMs that were all left alone.
+    pub(crate) fn earliest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Wait(a), Self::Wait(b)) => Self::Wait(a.min(b)),
+            (Self::Skip, step) | (step, _) => step,
+        }
+    }
+}
+
 pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scrub: bool) -> bool {
     pool && mapped && !recovery_scrub
 }
@@ -630,11 +676,11 @@ impl ClassicRenderPool {
         }
     }
 
-    /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
-    /// its managers for the pair's next pool. The pass slots, PB heap and UMA pool (about
-    /// 250 MiB) reach the GPU only through the VM that holds the pair, which unmapped them
-    /// before the pair was returned; firmware reads a pass slot's scene and TPC only for a render
-    /// queued on it, and the pair came back only after its stamp slot was finished.
+    /// Frees a pool that no VM maps and firmware has finished with, keeping its managers for the
+    /// pair's next pool. The pass slots, PB heap and UMA pool (up to about 450 MiB) reach the GPU
+    /// only through the VM that holds the pair, which unmapped them before it returned the pair
+    /// or gave back the pool; firmware reads a pass slot's scene and TPC only for a render queued
+    /// on it, and both happen only once every render of the pair has retired.
     #[inline(never)]
     pub(crate) fn trim(pool: KBox<Self>) -> KBox<ClassicRenderManagers> {
         KBox::into_inner(pool).managers
@@ -971,7 +1017,10 @@ impl Mappings {
                 downgraded = true;
             }
         }
-        if downgraded { flush(); }
+        if downgraded {
+            flush();
+            let _ = pt.take_need_full_tlbi();
+        }
 
         let mut cleared = false;
         for (&va, m) in self.tree.iter() {
@@ -982,6 +1031,7 @@ impl Mappings {
         }
         if !cleared { return; }
         flush();
+        let _ = pt.take_need_full_tlbi();
         for (&va, m) in self.tree.iter_mut() {
             if !m.evicted && selected(m) {
                 pt.write_user(va, m.size, rw, |_| scratch);
@@ -989,6 +1039,7 @@ impl Mappings {
             }
         }
         flush();
+        let _ = pt.take_need_full_tlbi();
     }
 
     pub(crate) fn new() -> Self {
@@ -1737,6 +1788,12 @@ impl Residency {
 
     pub(crate) fn reopen(&self) { self.0.fetch_and(!RESTORE, Ordering::Release); }
 
+    /// End an idle scan. The gate stays shut when any PTE was displaced, even if
+    /// no page was freed: only the next submitter's restore repairs those PTEs.
+    pub(crate) fn finish_idle(&self, newly_closed: bool, displaced: bool) {
+        if newly_closed && !displaced { self.reopen(); }
+    }
+
     pub(crate) fn enter(&self, slow: impl FnOnce() -> Result) -> Result<GpuLease<'_>> {
         // There can be at most one holder per running task, below PID_MAX_LIMIT.
         let old = self.0.fetch_add(1, Ordering::Acquire);
@@ -2044,14 +2101,22 @@ impl Vm {
                 })?;
                 let mut stream = pages.stream();
                 pt.clear_range(va, m.size);
-                self.tlbi_range_or_dsb(asid, va, m.size);
+                if pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, m.size);
+                }
                 if m.single_page {
                     let page = stream.page(0);
                     pt.write_user(va, m.size, m.prot, |_| page);
                 } else {
                     pt.write_user(va, m.size, m.prot, |i| stream.page(i));
                 }
-                self.tlbi_range_or_dsb(asid, va, m.size);
+                if pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, m.size);
+                }
                 self.ledger.restored.fetch_add(m.size, Ordering::Relaxed);
                 m.evicted = false;
             }
@@ -2233,6 +2298,7 @@ impl Vm {
         let mut skipped = [0usize; 8];
         let mut skipped_n = 0usize;
         let mut bo_freed = 0u64;
+        let mut displaced = false;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
             if bo_freed.saturating_add(spare_freed) >= target {
@@ -2260,6 +2326,7 @@ impl Vm {
                 }
                 break;
             }
+            displaced = true;
             mappings.displace(pt, self.scratch_page_dma,
                 |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
                 || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
@@ -2278,9 +2345,7 @@ impl Vm {
                 }
             }
         }
-        if bo_freed == 0 && newly_closed {
-            self.residency.reopen();
-        }
+        self.residency.finish_idle(newly_closed, displaced);
         bo_freed.saturating_add(spare_freed)
     }
 
@@ -2305,6 +2370,7 @@ impl Vm {
             self.asid_generation.store(asid_generation, Ordering::Release);
             self.binding_generation.store(binding_generation, Ordering::Release);
         }
+        pt.live_asid = asid as u8;
         self.asid.store(asid, Ordering::Release);
         self.active_queues.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -2321,6 +2387,7 @@ impl Vm {
             {
                 return;
             }
+            g.pt.live_asid = 0;
             self.asid.store(0, Ordering::Release);
             g.binding_claim.take()
         };
@@ -2552,6 +2619,73 @@ impl Vm {
         }
     }
 
+    /// Frees the pool of this VM's render pair once the VM has submitted nothing for `idle`. The
+    /// VM keeps the pair, so its next render only builds a new pool and never waits for a pair.
+    pub(crate) fn trim_idle_classic_render(
+        &self, idle: Delta, drained: impl FnOnce(u32) -> bool,
+    ) -> OpenPairStep {
+        let has_pool = match self.classic_render_pipe.try_lock() {
+            /* The preparation has the pair and may have armed the work before this run. */
+            Some(pipe) if pipe.is_none()
+                && self.classic_render_preparing.load(Ordering::Acquire) =>
+            {
+                return OpenPairStep::Wait(idle);
+            }
+            Some(pipe) => pipe.as_ref().is_some_and(|st| st.pipe.pool.is_some()),
+            None => return OpenPairStep::Wait(idle),
+        };
+        let since_submit = shim::counter_to_ns(
+            shim::timer_counter().saturating_sub(self.last_submit.load(Ordering::Relaxed)),
+            shim::timer_freq(),
+        );
+        let step = OpenPairStep::new(has_pool, Delta::from_nanos(since_submit as i64), idle);
+        if step != OpenPairStep::Trim {
+            return step;
+        }
+        let held = {
+            let Some(_inner) = self.inner.try_lock() else { return OpenPairStep::Wait(idle) };
+            hold_idle_pair(&self.residency, &self.classic_render_prep, || {
+                self.idle_reclaim_eligible(drained)
+            })
+        };
+        let Some(_prep) = held else { return OpenPairStep::Wait(idle) };
+        let pool = {
+            /* Only try: a submit that has this lock can be waiting at the kick gate, held here. */
+            let Some(mut pipe) = self.classic_render_pipe.try_lock() else {
+                return OpenPairStep::Wait(idle);
+            };
+            /* The last queue can have closed meanwhile. A pair it quarantined stays mapped. */
+            let Some(st) = (*pipe).as_mut() else { return OpenPairStep::Skip };
+            /* A ring that userspace rewrote after its preparation can publish a render without
+             * the preparation lock. Look again; it finds no pool once this lock is dropped. */
+            if st.stamp_slot.in_flight() != 0
+                || !st.fw.is_healthy()
+                || st.fw.stopped()
+                || !Self::classic_render_idle(st)
+            {
+                return OpenPairStep::Wait(idle);
+            }
+            /* A long render can have ended just now: keep the quiet time of a returned pair. */
+            let quiet = crate::fence::now_ns().saturating_sub(st.stamp_slot.retired_at_ns());
+            if quiet < CLASSIC_REINIT_IDLE.as_nanos() as u64 {
+                return OpenPairStep::Wait(CLASSIC_REINIT_IDLE);
+            }
+            st.pipe.pool.take()
+        };
+        let Some(pool) = pool else { return OpenPairStep::Skip };
+        /* The unmap and freeing the pages take a while, so not under the pipe lock. */
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+            self.unmap_classic_render_ranges();
+            self.classic_render_mapped_pair.store(u32::MAX, Ordering::Release);
+        }
+        let managers = ClassicRenderPool::trim(pool);
+        if let Some(st) = (*self.classic_render_pipe.lock()).as_mut() {
+            st.pipe.keep_managers(managers);
+            st.pipe.idle_since = Some(Instant::now());
+        }
+        OpenPairStep::Trim
+    }
+
     fn reclaim_before_lease(&self, fw: &Firmware) -> Result {
         fw.reclaim_quarantined_classic();
         while self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
@@ -2609,10 +2743,14 @@ impl Vm {
                 if asid == 0 {
                     shim::dsb_sy();
                 }
+                let _ = g.pt.take_need_full_tlbi();
             }
             let scratch = self.scratch_page_dma;
             for (&va, m) in old.iter() {
                 g.pt.write_user(va, m.size, rw, |_| scratch);
+            }
+            if !old.is_empty() {
+                let _ = g.pt.take_need_full_tlbi();
             }
             (old, asid)
         };
@@ -2794,7 +2932,8 @@ impl Vm {
             let reclaimed_l2 = reclaim_bind_batch_pt(&mut g.pt, ops, res.is_err());
             stage(6, 0, None);
             let asid = g.binding.asid();
-            tlbi_bind_batch(&self.uat, asid, ops, total_pages, reclaimed_l2);
+            let need_full = reclaimed_l2 || g.pt.take_need_full_tlbi();
+            tlbi_bind_batch(&self.uat, asid, ops, total_pages, need_full);
             stage(7, u64::from(asid), None);
             let freed = g.pt.take_freed_pt();
             (res, g.pt.keep_spare(freed))
@@ -2874,7 +3013,11 @@ impl Vm {
                 }
             }
             if dg_lo < dg_hi {
-                self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
+                if g.pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
+                }
             }
         }
 
@@ -2887,13 +3030,21 @@ impl Vm {
                     if let Some((lo, hi)) =
                         downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                     {
-                        self.tlbi_range_or_dsb(asid, lo, hi - lo);
+                        if g.pt.take_need_full_tlbi() {
+                            self.tlbi_bound(asid);
+                        } else {
+                            self.tlbi_range_or_dsb(asid, lo, hi - lo);
+                        }
                     }
                 }
             }
             let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
             if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
-                self.tlbi_range_or_dsb(asid, va, size);
+                if g.pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, size);
+                }
             }
             let mapped_bo = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
@@ -3789,6 +3940,9 @@ impl Vm {
         if st.pipe.pool.is_none() {
             let pair_id = st.pipe.pair_id;
             let initial = classic_render_target_slots(0, min_slots);
+            if st.pipe.managers.is_some() {
+                Self::wait_classic_reinit_idle(st.pipe.idle_since);
+            }
             match Self::create_classic_render_pool(
                 ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
@@ -3841,6 +3995,7 @@ impl Vm {
             st.pipe.render_template.invalidate_all();
         }
         let mapped = self.map_classic_pair(&st);
+        fw.arm_classic_trim();
         (Some(st), mapped)
     }
 
