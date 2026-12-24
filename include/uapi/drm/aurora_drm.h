@@ -146,12 +146,23 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. On HAL200, tiling
- * still waits for the previous fragment on its own pair. On HAL300, tiling
- * honors its own render count on the same render pair while fragment
- * dependencies and overlapping attachment writes remain ordered on the
- * fragment stage. On the other pair, overlapping attachment writes remain
- * ordered.
+ * earlier render on this queue, as a compute packet does: the stage waits for
+ * that render and those before it, and can start while later ones still run.
+ * The kernel may wait for more. On Classic and HAL200, a render that fills the
+ * tiler heap runs fragment work (a partial render) while it still tiles, so
+ * tiling with a non-zero ta_prior_render waits for the later of the renders
+ * the two counts name. With a ta_prior_render of 0, tiling there waits for the
+ * render frag_prior_render names only when a render with a non-zero
+ * ta_prior_render came between the two, except on a HAL200 queue with two
+ * render pairs. Otherwise a partial render can run before the render
+ * frag_prior_render names has ended. On Classic, a queue's fragment stages
+ * otherwise run in order. On HAL300, tiling honors its own render count on the
+ * same render pair while fragment dependencies and overlapping attachment
+ * writes remain ordered on the fragment stage. On the other pair, overlapping
+ * attachment writes remain ordered. From HAL300 on, a queue with one render
+ * pair does not report this bit. On Tier 3, tiling waits for the previous
+ * render when ta_prior_render is not 0, whatever the count, and for no render
+ * when it is 0.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
@@ -183,6 +194,10 @@ enum drm_aurora_cap_flags {
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
  * colour output; userspace must exclude logical colour attachments and shader
  * memory writes. On Classic leave bit 0 clear unless advertised.
+ *
+ * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
+ * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
+ * with EINVAL.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -236,6 +251,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY		= 1ULL << 26,
 	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
+	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 };
 
 enum drm_aurora_sched_tier {
@@ -611,8 +627,30 @@ struct drm_aurora_usc_stage {
  * - PROCESS_EMPTY_TILES, DBIAS_IS_INT, FEW_PRIMITIVES and MESH_OUTPUT: every tier;
  * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
  * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
- *   vertex work on one cluster anyway.
+ *   vertex work on one cluster anyway;
+ * - SPLIT_EMPTY_TILES: tiers that report DRM_AURORA_FEAT_SPLIT_EMPTY_TILES.
  * VERTEX_SCRATCH requires DRM_AURORA_FEAT_SCRATCH_HELPERS and a vertex helper.
+ *
+ * SPLIT_EMPTY_TILES: if the tiler heap runs out, the hardware renders in segments.
+ * Every segment but the last stores all attachments, and every one but the first
+ * loads them. With this flag the first one also processes tiles that have no
+ * geometry yet, so that what the render clears is in memory for them too. A render
+ * that isn't split ignores the flag.
+ * - Set it if the render clears an attachment and that clear may still be needed in
+ *   such a tile after a split, by a later draw or because the render stores it.
+ *   That goes for renders with PROCESS_EMPTY_TILES too, which doesn't reach the
+ *   first segment of every split render.
+ * - With more than one layer, set PROCESS_EMPTY_TILES as well. SPLIT_EMPTY_TILES
+ *   alone doesn't promise to process a layer that has no geometry at all.
+ * - The first segment can then store every attachment in any tile of width_px x
+ *   height_px, in any layer; scissors don't limit that. Any depth_base or
+ *   stencil_base that isn't 0 counts, even if no draw uses it or draws only read
+ *   it. So the render has to load or clear each attachment, unless its old
+ *   contents don't matter.
+ * - On A18 Pro and on every M3 and M4 variant, neither loading nor clearing is
+ *   enough for multisampled colours of more than 8 bytes a sample in total: a tile
+ *   without geometry can lose what lies beyond. Don't set the flag if that would
+ *   damage an attachment.
  *
  * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM. On
  * HAL200, MESH_OUTPUT renders run for one VM at a time, and another VM's compute waits for
@@ -627,6 +665,7 @@ enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
 	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
 	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
+	DRM_AURORA_RENDER_SPLIT_EMPTY_TILES	= 1U << 8, /* Empty tiles only if split */
 };
 
 /**

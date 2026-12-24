@@ -95,6 +95,13 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
     }
 }
 
+/// Whether the GPU is held powered from the SGX SRAM save until the restarted firmware is back.
+/// Saving the SRAM and writing it back take an SError while the GPU is off, and a firmware that
+/// powers the GPU off while idle can have it off at both.
+pub(crate) const fn stop_holds_gpu(spec: &ChipSpec) -> bool {
+    spec.sleep_sram.is_some() && spec.idle_power_off()
+}
+
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
 /// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
 /// queues in DRAM across warm RTKit restart, requiring only submission quiescence and
@@ -346,11 +353,13 @@ pub(crate) enum StageAState {
         pre_resume_count: u64,
         auto_live: bool,
     },
-    /// Commit-time stop ran; dark wake deferred restart until a full physical resume.
+    /// Firmware is stopped until a real wake restarts it. `refused`: the sleep it stopped for
+    /// did not happen and user space runs again. Otherwise a dark wake deferred the restart.
     Stopped {
         generation: u64,
         pre_resume_count: u64,
         auto_live: bool,
+        refused: bool,
     },
     /// Physical wake verified; warm RTKit restart + ASC RUN handshake in flight.
     Restarting { generation: u64 },
@@ -378,6 +387,9 @@ pub(crate) enum CompleteAction {
     AbortedBeforeStop,
     /// Commit-time stop ran, but wake is a dark wake: stay parked without restarting yet.
     DeferDarkWake,
+    /// `.prepare` stopped the firmware and the sleep was refused after that: stay parked until
+    /// the next real sleep, whose wake restarts the firmware.
+    ParkRefused,
     /// Commit-time stop ran, but physical wake evidence is missing or commit stop failed: pin.
     PinFailed { reason: &'static str },
     /// Verified physical S2R wake after clean commit stop: perform warm RTKit restart.
@@ -446,11 +458,12 @@ impl StageAController {
         matches!(self.state, StageAState::Running)
     }
 
-    /// Firmware is stopped and nothing has restarted it. After a system suspend has ended this
-    /// means a dark wake parked the GPU and the sleep after it failed before `.prepare`.
+    /// A dark wake left the firmware stopped and nothing has restarted it. After a system suspend
+    /// has ended this means the sleep after that dark wake failed before `.prepare`. False after
+    /// a refused sleep, which gives the firmware no wake to restart from.
     #[inline]
     pub(crate) const fn is_parked(&self) -> bool {
-        matches!(self.state, StageAState::Stopped { .. })
+        matches!(self.state, StageAState::Stopped { refused: false, .. })
     }
 
     /// True while the current suspend cycle entered via automatic live-client Stage C.
@@ -616,7 +629,8 @@ impl StageAController {
         }
     }
 
-    /// The domain could not be lowered again after a dark wake.
+    /// The parked GPU's domain could not be lowered for the next sleep, or raised after a refused
+    /// one.
     pub(crate) fn park_failed(&mut self) {
         if matches!(self.state, StageAState::Stopped { .. }) {
             let reason = "park_failed";
@@ -668,8 +682,8 @@ impl StageAController {
 
     /// Called from `.complete` (or post-dark-wake completion) with stop and wake evidence.
     /// When `stop_in_prepare` is true, firmware was already stopped in `.prepare()` before any
-    /// later device could abort suspend, so a non-dark `.complete()` must warm-restart even if
-    /// the sleep aborted before reaching hardware.
+    /// later device could abort suspend. It answers no restart until a real wake, so without one
+    /// it stays parked.
     pub(crate) fn on_complete_for(
         &mut self,
         commit_ran: bool,
@@ -679,6 +693,7 @@ impl StageAController {
         dark_wake: bool,
         stop_in_prepare: bool,
     ) -> CompleteAction {
+        let after_dark_wake = self.is_parked();
         let (generation, pre_resume_count, already_stopped, auto_live) = match self.state {
             StageAState::Quiesced {
                 generation,
@@ -689,6 +704,7 @@ impl StageAController {
                 generation,
                 pre_resume_count,
                 auto_live,
+                ..
             } => (generation, pre_resume_count, true, auto_live),
             _ => return CompleteAction::Noop,
         };
@@ -714,9 +730,23 @@ impl StageAController {
             return CompleteAction::PinFailed { reason };
         }
 
-        let physical_wake_proven = stop_in_prepare
-            || (post_resume_count > pre_resume_count
-                && (already_stopped || resumed_via_firmware));
+        let physical_wake_proven = if stop_in_prepare {
+            // The flag is set past the last refusal only. A dark wake was a real one, whatever
+            // became of the sleep after it.
+            resumed_via_firmware || after_dark_wake
+        } else {
+            post_resume_count > pre_resume_count && (already_stopped || resumed_via_firmware)
+        };
+        if !physical_wake_proven && stop_in_prepare {
+            self.state = StageAState::Stopped {
+                generation,
+                pre_resume_count,
+                auto_live,
+                refused: true,
+            };
+            self.last_outcome = "sleep_refused";
+            return CompleteAction::ParkRefused;
+        }
         if !physical_wake_proven {
             let reason = "no_physical_wake";
             self.state = StageAState::FailedPinned { reason };
@@ -729,6 +759,7 @@ impl StageAController {
                 generation,
                 pre_resume_count,
                 auto_live,
+                refused: false,
             };
             self.last_outcome = "dark_wake_parked";
             return CompleteAction::DeferDarkWake;
@@ -777,6 +808,39 @@ impl HibState {
 }
 
 /// Outcome decided for hibernation freeze/poweroff.
+/// How long a sleep waits for the work firmware already has. No new work goes there meanwhile, so
+/// the wait lasts as long as jobs keep finishing, up to a limit.
+pub(crate) struct DrainWait {
+    left: usize,
+    stalled_ms: u32,
+    waited_ms: u32,
+}
+
+impl DrainWait {
+    /// Without a finished job. A single job longer than this refuses the sleep.
+    pub(crate) const STALL_MS: u32 = 3_000;
+    /// In all: a full queue on M3 holds 64 jobs.
+    pub(crate) const LIMIT_MS: u32 = 10_000;
+
+    pub(crate) const fn new() -> Self {
+        Self { left: 0, stalled_ms: 0, waited_ms: 0 }
+    }
+
+    pub(crate) const fn waited_ms(&self) -> u32 { self.waited_ms }
+
+    /// `left` jobs are in flight `tick_ms` after the last call. False once the wait is over.
+    pub(crate) fn keep_waiting(&mut self, left: usize, tick_ms: u32) -> bool {
+        if left != self.left {
+            self.left = left;
+            self.stalled_ms = 0;
+        } else {
+            self.stalled_ms += tick_ms;
+        }
+        self.waited_ms += tick_ms;
+        self.stalled_ms < Self::STALL_MS && self.waited_ms < Self::LIMIT_MS
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HibFreezeAction {
     Noop,

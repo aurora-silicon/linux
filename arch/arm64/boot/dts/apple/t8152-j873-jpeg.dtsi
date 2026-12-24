@@ -20,3 +20,7 @@
 &jpeg1 {
 	status = "okay";
 };
+
+&pmp_report_jpg {
+	status = "okay";
+};

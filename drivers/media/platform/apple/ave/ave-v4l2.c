@@ -1831,6 +1831,7 @@ static void ave_session_end_quiesces_poll_work_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sess);
 
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	ave->fw_state = AVE_FW_OFF;
 	ave->wq = alloc_ordered_workqueue("ave-kunit-sess", 0);
 	KUNIT_ASSERT_NOT_NULL(test, ave->wq);

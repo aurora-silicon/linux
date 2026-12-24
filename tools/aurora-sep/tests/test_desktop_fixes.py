@@ -179,7 +179,9 @@ shutil.copyfile(src,dst)
  def install(self,old=False,frozen=False):
   self.save();source=ROOT/'install-aurora-sep.sh'
   if old:
-   source=self.base/'old-installer.sh';source.write_bytes(subprocess.check_output(['git','show','05d6db:tools/aurora-sep/install-aurora-sep.sh'],cwd=ROOT))
+   shown=subprocess.run(['git','show','05d6db3921de:tools/aurora-sep/install-aurora-sep.sh'],cwd=ROOT,capture_output=True)
+   if shown.returncode:self.skipTest("git can't show the installer before the desktop packages (05d6db3921de)")
+   source=self.base/'old-installer.sh';source.write_bytes(shown.stdout)
   names=re.findall(r'^([a-zA-Z0-9_]+)\(\) \{',source.read_text(),re.M)
   keep={'install_all','fetch_release_file','m3_install_packages','m3_install_cleanup','say','warn','die'}|{n for n in names if n.startswith('desktop_fixes_')}
   stubs='\n'.join(n+'() { :; }' for n in names if n not in keep)

@@ -690,10 +690,10 @@ static void apple_clpc_profile_choices_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 
-	/* A CPU ceiling works without an SMC. */
+	/* A CPU ceiling works without an SMC and still advertises performance. */
 	clpc->low_power_khz = 1960000;
 	KUNIT_ASSERT_EQ(test, apple_clpc_profile_probe(clpc, &choices), 0);
-	KUNIT_EXPECT_EQ(test, choices, low | balanced);
+	KUNIT_EXPECT_EQ(test, choices, low | balanced | high);
 
 	/* An SMC may support High Power with or without a CPU ceiling. */
 	clpc->high_power = true;
@@ -790,6 +790,11 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->smc_np = NULL;
 	clpc->low_power_mw = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
+	KUNIT_EXPECT_EQ(test, prof, PLATFORM_PROFILE_PERFORMANCE);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
 
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
@@ -2327,7 +2332,6 @@ static void apple_clpc_smc_profile_test(struct kunit *test)
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct device_node smc = {}, other = {};
 	struct device dev = {};
-	bool high_power = false;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	clpc->dev = &dev;
@@ -2336,23 +2340,22 @@ static void apple_clpc_smc_profile_test(struct kunit *test)
 	scoped_guard(mutex, &apple_clpc_clients_lock)
 		list_add_tail(&clpc->list, &apple_clpc_providers);
 
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc, &high_power), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc), -ENODEV);
 	scoped_guard(mutex, &apple_clpc_clients_lock)
 		clpc->profile_registered = true;
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(NULL, &high_power), -ENODEV);
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&other, &high_power), -ENODEV);
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc, &high_power),
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&other), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
 			PLATFORM_PROFILE_BALANCED);
-	KUNIT_EXPECT_FALSE(test, high_power);
-	scoped_guard(mutex, &apple_clpc_clients_lock)
-		clpc->high_power = true;
 	WRITE_ONCE(clpc->profile, PLATFORM_PROFILE_LOW_POWER);
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc, &high_power),
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
 			PLATFORM_PROFILE_LOW_POWER);
+	WRITE_ONCE(clpc->profile, PLATFORM_PROFILE_PERFORMANCE);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc),
+			PLATFORM_PROFILE_PERFORMANCE);
 	scoped_guard(mutex, &apple_clpc_clients_lock)
 		list_del_init(&clpc->list);
-	KUNIT_EXPECT_TRUE(test, high_power);
-	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc, &high_power), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_clpc_smc_profile(&smc), -ENODEV);
 }
 
 static void apple_clpc_gpu_profile_test(struct kunit *test)
