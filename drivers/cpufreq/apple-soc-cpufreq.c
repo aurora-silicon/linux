@@ -2829,7 +2829,7 @@ static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 
-	if (priv)
+	if (priv && !policy->suspended)
 		apple_fast_die_resume(priv->fast_die);
 	return 0;
 }
