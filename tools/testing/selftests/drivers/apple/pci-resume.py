@@ -31,13 +31,14 @@ struct pci_dev {
 };
 struct apple_pcie_port {
   int idx;
-  bool cold_rp_state;
+  bool cold_rp_state, powered, cold_dart;
 };
 struct apple_pcie {
   struct apple_pcie_port *t6050_port;
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
   unsigned long t6050_cold_lost, t6050_keep, t6050_parked;
   bool t6050_keep_early;
+  unsigned long t6050_cold_noirq, t6050_rescan;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
 struct pci_host_bridge {
@@ -49,14 +50,33 @@ static struct apple_pcie host;
 static struct pci_host_bridge bridge;
 #define list_for_each_entry(p, head, field) for (p = ports; p < ports + 2; p++)
 #define dev_warn(...) ((void)0)
-enum apple_pcie_t6050_wake_phase { T6050_WAKE_NOIRQ, T6050_WAKE_EARLY };
-static int wakes, failures;
-static int apple_pcie_t6050_cold_wake(struct apple_pcie *p, struct apple_pcie_port *port,
-                                      enum apple_pcie_t6050_wake_phase phase) {
+enum apple_pcie_t6050_wake_phase { T6050_WAKE_NOIRQ, T6050_WAKE_EARLY, T6050_WAKE_LATE };
+static int wakes, failures, restores, irqs;
+static bool dark, fail_link;
+typedef unsigned int u32;
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define pm_dark_wake() dark
+#define ktime_t int
+#define ktime_get() 0
+#define dev_info(...) ((void)start)
+#define dev_err(...) ((void)0)
+#define mutex_lock(x) ((void)0)
+#define mutex_unlock(x) ((void)0)
+#define msleep(ms) assert((ms) == 100)
+#define apple_dart_quiesce_commands(x) assert(0)
+#define apple_pcie_t6050_port_park(x, y) assert(0)
+static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status) {
   assert(port->idx == 1);
   wakes++;
-  p->t6050_cold_lost = p->t6050_parked = 0;
-  return 0;
+  return fail_link ? -ENOLINK : 0;
+}
+static void apple_pcie_t6050_restore_cold_root(struct apple_pcie *p, struct apple_pcie_port *port) {
+  assert(port->idx == 1 && !p->t6050_cold_lost && !irqs);
+  restores++;
+}
+static void apple_pcie_port_enable_irq(struct apple_pcie_port *port) {
+  assert(port->idx == 1 && !host.t6050_cold_lost);
+  irqs++;
 }
 static void apple_pcie_t6050_kept_failed(struct apple_pcie *p, struct apple_pcie_port *port) {
   failures++;
@@ -111,6 +131,37 @@ int main(void) {
   assert(failures == 1 && wakes == 1 && pci_pm_config_unavailable(&reader));
   host.t6050_keep = 0;
   ports[1].cold_rp_state = true;
+  /* Mode 5: the link can train in noirq, but the root image and IRQ wait. */
+  for (unsigned v = 0; v < 1024; v++) {
+    host.t6050_woke = !(v & 1);
+    host.t6050_down = !!(v & 2);
+    host.t6050_lost = !!(v & 4);
+    dark = !!(v & 8);
+    host.t6050_keep = v & 16 ? 2 : 0;
+    host.t6050_parked = v & 32 ? 0 : 2;
+    host.t6050_cold_lost = v & 512 ? 0 : 2;
+    host.t6050_cold_noirq = v & 64 ? 0 : 2;
+    ports[1].cold_rp_state = !(v & 128);
+    fail_link = !!(v & 256);
+    host.t6050_rescan = 0;
+    wakes = restores = irqs = 0;
+    apple_pcie_t6050_train_removed(&host);
+    assert(wakes == !(v & ~256U) && !restores && !irqs);
+    assert(host.t6050_rescan == (v ? 0 : 2));
+    assert(host.t6050_parked == (v && !(v & 32) ? 2 : 0));
+    if (!(v & (512 | 128)))
+      assert(pci_pm_config_unavailable(&sd));
+    apple_pcie_t6050_finish_removed(&host);
+    apple_pcie_t6050_finish_removed(&host);
+    assert(restores == !v && irqs == !v);
+    if (!v)
+      assert(!pci_pm_config_unavailable(&sd));
+    if (v == 256)
+      assert(pci_pm_config_unavailable(&sd));
+  }
+  ports[1].cold_rp_state = true;
+  host.t6050_keep = 0;
+  puts("PASS 1024 removed-port wake combinations");
   unsigned checked = 0, matched = 0;
   for (int v = 0; v < 128; v++) {
     host.t6050_woke = !!(v & 1);
@@ -175,6 +226,9 @@ def main():
     host = function(source, "static bool apple_pcie_t6050_config_unavailable(")
     if "apple_pcie_t6050_kept_unreachable(" in host:
         host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
+    host += function(source, "static int apple_pcie_t6050_cold_wake(")
+    host += function(source, "static void apple_pcie_t6050_train_removed(")
+    host += function(source, "static void apple_pcie_t6050_finish_removed(")
     host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     with tempfile.TemporaryDirectory() as directory:

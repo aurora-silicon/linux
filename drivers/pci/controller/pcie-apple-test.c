@@ -341,7 +341,7 @@ static void apple_pcie_t6050_cold_keeps_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, false, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, true, true));
-	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(5, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_COLD_NOIRQ, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(-1, true, false));
 	KUNIT_EXPECT_EQ(test, t6050_sd_port_wake, T6050_SD_WAKE_LATE);
 }
@@ -387,8 +387,21 @@ static void apple_pcie_t6050_plan_keep_test(struct kunit *test)
 	sd->pwren = (struct gpio_desc *)sd;
 	sd->cold_ordered = true;
 
+	t6050_sd_port_wake = T6050_SD_COLD_NOIRQ;
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_cold_noirq, BIT(1));
+	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, 0UL);
+	apple_pcie_t6050_plan_keep(pcie, true);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_cold_noirq, 0UL);
+	pcie->t6050_parked = BIT(1);
+	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_cold_noirq, 0UL);
+	pcie->t6050_parked = 0;
+	apple_pcie_t6050_plan_keep(pcie, false);
+
 	t6050_sd_port_wake = T6050_SD_WAKE_KEEP;
 	apple_pcie_t6050_plan_keep(pcie, false);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_cold_noirq, 0UL);
 	KUNIT_EXPECT_EQ(test, pcie->t6050_keep, BIT(1));
 
 	/* The radio's port lost: removed before the freeze, as before */
