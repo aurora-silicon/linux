@@ -32,6 +32,7 @@ struct cd321x_test_ctrl {
 	unsigned int failing_event_reads;
 	unsigned int failing_clear_writes;
 	unsigned int failing_mask_reads;
+	unsigned int failing_state_reads;
 	unsigned int failing_status_reads;
 	unsigned int failing_identity_reads;
 	u32 status;
@@ -99,6 +100,10 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, ctrl->cmd1, min(val_size, sizeof(ctrl->cmd1)));
 		break;
 	case TEST_REG_SYSTEM_POWER_STATE:
+		if (ctrl->failing_state_reads) {
+			ctrl->failing_state_reads--;
+			return -ETIMEDOUT;
+		}
 		memcpy(val, &ctrl->power_state, 1);
 		break;
 	case TEST_REG_INT_MASK1:
@@ -543,6 +548,30 @@ static void cd321x_resume_restores_wiped_int_mask_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)0);
 }
 
+/* A valid interrupt mask does not mean the port made it back to S0. */
+static void cd321x_resume_s0_error_recovers_test(struct kunit *test)
+{
+	static const struct property_entry props[] = {
+		PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+		{}
+	};
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct device *dev = t->cd.tps.dev;
+
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(dev, props, NULL), 0);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->cd.ssps_s3_sent = true;
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	t->ctrl.failing_state_reads = 1;
+	tipd_complete(dev);
+	cd321x_test_recover(test, t);
+
+	KUNIT_EXPECT_EQ(test, t->ctrl.failing_state_reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, t->cd.tps.data->irq_mask1);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+}
+
 /* A transient INT_MASK1 read error in complete() falls back to setup recovery. */
 static void cd321x_resume_mask_read_error_recovers_test(struct kunit *test)
 {
@@ -839,6 +868,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_acknowledges_events_test),
 	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
+	KUNIT_CASE(cd321x_resume_s0_error_recovers_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),

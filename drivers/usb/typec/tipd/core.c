@@ -2573,15 +2573,19 @@ static void cd321x_complete(struct tps6598x *tps)
 		ktime_t start = ktime_get();
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
-		/* After a sleep or a refused one: never waited for in silence, and never longer */
-		if (!tipd_sleep_ssps_rules(tps))
-			ret = 0;
-		else if (ret)
+		/* An intact interrupt mask below cannot rule out a port still in S3. */
+		if (!tipd_sleep_ssps_rules(tps)) {
+			if (ret)
+				dev_warn_ratelimited(tps->dev,
+						     "S0 failed: %d, scheduling setup recovery\n",
+						     ret);
+		} else if (ret) {
 			dev_warn(tps->dev, "didn't take system power state S0: %d after %lld ms; set up again by its next event\n",
 				 ret, ktime_ms_delta(ktime_get(), start));
-		else
+		} else {
 			dev_info(tps->dev, "system power state S0 in %lld ms\n",
 				 ktime_ms_delta(ktime_get(), start));
+		}
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
