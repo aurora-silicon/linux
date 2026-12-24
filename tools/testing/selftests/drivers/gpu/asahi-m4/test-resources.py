@@ -37,6 +37,8 @@ graph_source = (production/'graph.rs').read_text()
 # Qualified J713 noncached read/write leaf attributes, pinned independently
 # of the production allocator and page-table implementation.
 private_rw = 0x00c0000000000c8b
+# The PB heap, which only the GPU touches, has the same leaf with the cached attribute.
+heap_rw = 0x00c0000000000c83
 source = r'''
 #![allow(dead_code, unused_imports, private_interfaces)]
 extern crate self as kernel;
@@ -925,10 +927,10 @@ pub mod g16 {
         let mut o=Objects::new();let slots=Slots::new().unwrap();let arena=arenas(&mut o);
         let pools=PoolSet::new(&mut o,&g16::object::Factory).unwrap();
         let mut aliases=Vec::new();
-        for a in &o.objects{if let Some(g)=a.gva{assert_eq!(a.client_leaf,Some(__PRIVATE_RW__),"private GPU alias must match qualified J713 NC RW PTE");let base=g-a.offset as u64;assert_eq!(base&0x3fff,0);assert_eq!(a.mapped&0x3fff,0);assert!(base>=0x7000000000);assert!(base+a.mapped as u64<=0x7100000000);aliases.push((base,base+a.mapped as u64));}}
+        for a in &o.objects{if let Some(g)=a.gva{let heap=a.gva==pools.heap().gva;assert_eq!(a.client_leaf,Some(if heap{__HEAP_RW__}else{__PRIVATE_RW__}),"private GPU alias must match qualified J713 NC RW PTE, or the cached one for the PB heap");assert!(!heap||a.data.lock().unwrap().is_empty(),"the cached PB heap must have no CPU mapping");let base=g-a.offset as u64;assert_eq!(base&0x3fff,0);assert_eq!(a.mapped&0x3fff,0);assert!(base>=0x7000000000);assert!(base+a.mapped as u64<=0x7100000000);aliases.push((base,base+a.mapped as u64));}}
         aliases.push((0x1000000000,0x1000010000)); // Per-VM context store.
         aliases.sort();for a in aliases.windows(2){assert!(a[0].1<=a[1].0,"overlap {:x?} {:x?}",a[0],a[1]);}
-        for (k,s) in arena.compute.compute.iter().enumerate(){let u=s.private_uma().unwrap();assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(u.pool.size,0x2000000);assert_eq!(u.pool_state.size,0x20000);assert_eq!(u.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(u.pool_state.r32(0).unwrap()as u64 |((u.pool_state.r32(4).unwrap()as u64)<<32),u.pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
+        for (k,s) in arena.compute.compute.iter().enumerate(){let u=s.private_uma().unwrap();assert_eq!(s.work.lower_gva.unwrap()&0x3fff,0);assert_eq!(s.work.size,0x2000);assert_eq!(u._pool.size,0x2000000);assert_eq!(u.pool_state.size,0x20000);assert_eq!(u.page_list.size,0x4000);assert_eq!(s.context_store.size,0x40000);assert_eq!(u.pool_state.r32(0).unwrap()as u64 |((u.pool_state.r32(4).unwrap()as u64)<<32),u._pool.gva.unwrap());assert_eq!(pools.allocator_refs_for(k).unwrap().parameter_id,k as u32);}
         // One PB heap per VM, shared by both render allocators.
         assert_eq!(aliases.len(),42);
     }
@@ -1118,7 +1120,7 @@ pub mod g16 {
         }
         for s in arena.compute.compute.iter() {
             let u = s.private_uma().unwrap();
-            for object in [&s.preempt,&u.pool,&u.pool_state,&u.page_list,&s.context_store,&s.aux] {
+            for object in [&s.preempt,&u._pool,&u.pool_state,&u.page_list,&s.context_store,&s.aux] {
                 assert_eq!(object.client_leaf,Some(0x00c0000000000c8b));
                 assert!(object.gva.is_some());
             }
@@ -3771,6 +3773,8 @@ pub mod g16 {
         assert_eq!(tier0.size, 512 * buffer::BLOCK_BYTES as usize);
         assert_eq!(tier1.gva, Some(client::pb_heap(0) + 1024 * buffer::BLOCK_BYTES));
         assert_eq!(tier1.size, 1024 * buffer::BLOCK_BYTES as usize);
+        // The tiler sees one range, so they have the base heap's leaf.
+        assert_eq!((tier0.client_leaf, tier1.client_leaf), (Some(__HEAP_RW__), Some(__HEAP_RW__)));
         assert!(alloc_pb_heap_chunk(&mut o, 512, 0).is_err());
         assert!(alloc_pb_heap_chunk(&mut o, 1024, 1025).is_err());
 
@@ -7386,7 +7390,7 @@ graph_types = '\n'.join(
 ).replace('fn new(', 'pub(crate) fn new(').replace('fn init(', 'pub(crate) fn init(')
 source = source.replace('__GRAPH_TYPES__', graph_types)
 source = source.replace('__ALLOC__',item(graph_source,'pub(crate) fn alloc(')).replace('__ALLOC_WORK__',item(graph_source,'pub(crate) fn alloc_work('))
-source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','sizes','engine','tuning','pte')] + [l for l in hw.splitlines() if l.startswith('pub(crate) const PAGE: u64')])).replace('__ROOT__',str(production)).replace('__PRIVATE_RW__',hex(private_rw)+'u64').replace('__CLIENT__', '#[derive(Copy,Clone)]\n'+item(graph_source, 'pub(crate) struct Client {')+'\n'+item(graph_source, 'impl Client {'))
+source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','sizes','engine','tuning','pte')] + [l for l in hw.splitlines() if l.startswith('pub(crate) const PAGE: u64')])).replace('__ROOT__',str(production)).replace('__PRIVATE_RW__',hex(private_rw)+'u64').replace('__HEAP_RW__',hex(heap_rw)+'u64').replace('__CLIENT__', '#[derive(Copy,Clone)]\n'+item(graph_source, 'pub(crate) struct Client {')+'\n'+item(graph_source, 'impl Client {'))
 vm_rs = (production/'vm.rs').read_text()
 max_vms_per_file = next(line for line in vm_rs.splitlines() if line.startswith('const MAX_VMS_PER_FILE: u32 = ')).split('=')[1].strip().rstrip(';')
 source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)

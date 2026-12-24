@@ -20,12 +20,10 @@
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 
-#define LID_WAKE_SETTLE_MS_J716S	2000
-
 static int lid_wake_settle_ms = -1;
 module_param(lid_wake_settle_ms, int, 0444);
 MODULE_PARM_DESC(lid_wake_settle_ms,
-		 "A lid-open report this many ms or less after system sleep starts does not wake the system (0 = always wake, default: 2000 on the J716s, 0 elsewhere)");
+		 "A lid-open report this many ms or less after system sleep starts does not wake the system (0 = always wake, default: device tree apple,lid-wake-settle-ms or 0)");
 
 /**
  * struct macsmc_input
@@ -313,6 +311,18 @@ static void macsmc_input_unregister_notifier(void *data)
 	blocking_notifier_chain_unregister(&smcin->smc->event_handlers, &smcin->nb);
 }
 
+static unsigned int macsmc_input_lid_settle_ms(int param_ms,
+					       const struct device_node *smc_np)
+{
+	u32 settle_ms = 0;
+
+	if (param_ms >= 0)
+		return param_ms;
+	if (!of_property_read_u32(smc_np, "apple,lid-wake-settle-ms", &settle_ms))
+		return settle_ms;
+	return 0;
+}
+
 static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -338,11 +348,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	if (error)
 		return error;
 
-	/* No OF node of its own: the false report has been seen on the J716s only. */
-	if (lid_wake_settle_ms >= 0)
-		smcin->lid_settle_ms = lid_wake_settle_ms;
-	else if (of_machine_is_compatible("apple,j716s"))
-		smcin->lid_settle_ms = LID_WAKE_SETTLE_MS_J716S;
+	smcin->lid_settle_ms = macsmc_input_lid_settle_ms(lid_wake_settle_ms,
+							  pdev->dev.parent->of_node);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
 	if (!smcin->input)

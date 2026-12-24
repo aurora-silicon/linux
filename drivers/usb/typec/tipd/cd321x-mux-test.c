@@ -18,6 +18,7 @@
 #include "tps6598x.h"
 
 #define TEST_REG_INT_EVENT1	0x14
+#define TEST_REG_INT_MASK1	0x16
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
 #define TEST_REG_POWER_STATUS	0x3f
@@ -89,12 +90,19 @@ struct cd321x_mux_test;
  * cannot park the PIPE, it fails every change with @held_ret. @log records the
  * states asked for: s(afe), u(sb) or o(ther), in capitals when refused, and
  * @refused counts the refusals. The display route also fails to quiesce,
- * before any provider changes, while @prepare_held.
+ * before any provider changes, while @prepare_held. For its next @quiescing
+ * requests for SAFE it is still busy putting the display down, and until one
+ * went through it takes nothing else, as dcp_typec_route_prepare() does.
+ * While @no_usb, the driver of the USB controller behind the PHY is not bound
+ * yet, and the PHY takes nothing but SAFE, as atcphy_usb3_pm_get() has it.
  */
 struct cd321x_mux_test_phy {
 	struct cd321x_mux_test *test;
 	bool held;
 	bool prepare_held;
+	unsigned int quiescing;
+	bool safe_pending;
+	bool no_usb;
 	int held_ret;
 	char log[64];
 	unsigned int refused;
@@ -104,6 +112,7 @@ struct cd321x_mux_test_phy {
 struct cd321x_mux_test {
 	struct cd321x cd;
 	u64 latched;
+	u64 int_mask;
 	u32 status;
 	u32 data_status;
 	u16 pwr_status;
@@ -138,6 +147,9 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 	case TEST_REG_INT_EVENT1:
 		memcpy(val, &t->latched, min(val_size, sizeof(t->latched)));
 		break;
+	case TEST_REG_INT_MASK1:
+		memcpy(val, &t->int_mask, min(val_size, sizeof(t->int_mask)));
+		break;
 	case TEST_REG_STATUS:
 		memcpy(val, &t->status, min(val_size, sizeof(t->status)));
 		break;
@@ -161,6 +173,9 @@ static int cd321x_mux_test_write(void *context, const void *data, size_t count)
 	if (buf[0] == TEST_REG_INT_CLEAR1) {
 		memcpy(&clear, buf + 1, min(count - 1, sizeof(clear)));
 		t->latched &= ~clear;
+	} else if (buf[0] == TEST_REG_INT_MASK1) {
+		t->int_mask = 0;
+		memcpy(&t->int_mask, buf + 1, min(count - 1, sizeof(t->int_mask)));
 	}
 
 	return 0;
@@ -176,6 +191,7 @@ static const struct regmap_bus cd321x_mux_test_bus = {
 static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct cd321x_mux_test_phy *phy = typec_mux_get_drvdata(mux);
+	bool not_ready = phy->no_usb && state->mode != TYPEC_STATE_SAFE;
 	size_t len = strlen(phy->log);
 	char step;
 
@@ -185,7 +201,7 @@ static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state
 		step = 'u';
 	else
 		step = 'o';
-	if (phy->held) {
+	if (phy->held || not_ready) {
 		step = toupper(step);
 		phy->refused++;
 		phy->last_refused_ms = phy->test->now_ms;
@@ -193,6 +209,8 @@ static int cd321x_mux_test_set(struct typec_mux_dev *mux, struct typec_mux_state
 	if (len < sizeof(phy->log) - 1)
 		phy->log[len] = step;
 
+	if (not_ready)
+		return -EAGAIN;
 	return phy->held ? phy->held_ret : 0;
 }
 
@@ -200,6 +218,13 @@ static int cd321x_mux_test_prepare(struct typec_mux_dev *mux, struct typec_mux_s
 {
 	struct cd321x_mux_test_phy *phy = typec_mux_get_drvdata(mux);
 
+	if (state->mode == TYPEC_STATE_SAFE) {
+		phy->safe_pending = phy->quiescing;
+		if (phy->quiescing)
+			phy->quiescing--;
+	}
+	if (phy->safe_pending)
+		return -EAGAIN;
 	return phy->prepare_held ? phy->held_ret : 0;
 }
 
@@ -330,6 +355,7 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 	mutex_init(&t->cd.tps.lock);
 	t->cd.tps.dev = dev;
 	t->cd.tps.data = tipd_hw_variants[TIPD_VARIANT_CD321X];
+	t->int_mask = t->cd.tps.data->irq_mask1;
 	t->cd.tps.regmap = devm_regmap_init(dev, &cd321x_mux_test_bus, t,
 					    &tps6598x_regmap_config);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.tps.regmap);
@@ -1156,6 +1182,79 @@ static void cd321x_mux_charger_drops_to_safe_test(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, t->phy.log, "sus");
 }
 
+/*
+ * A cable that came back while the display route still puts the display down:
+ * the change ends with SAFE refused, after the partner is gone and the change
+ * of the plug is used up. The retry has to ask for SAFE again, as the route
+ * takes no other state before it.
+ */
+static void cd321x_mux_j700_replug_route_busy_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_j700_port(test);
+
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+
+	memset(t->phy.log, 0, sizeof(t->phy.log));
+	memset(t->display.log, 0, sizeof(t->display.log));
+	t->display.quiescing = 2;
+	t->status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	KUNIT_EXPECT_STREQ(test, t->display.log, "su");
+	KUNIT_EXPECT_FALSE(test, t->cd.safe_due);
+	cd321x_mux_test_expect_usb(test, t);
+}
+
+/*
+ * A dock attached at boot, with the driver of the port's USB controller loaded
+ * only from the root file system: the state is applied once the driver is
+ * there, with no further controller event and without taking the connection
+ * down again.
+ */
+static void cd321x_mux_j700_usb_driver_late_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_j700_port(test);
+
+	cd321x_mux_test_count_reports(test, t);
+	t->phy.no_usb = true;
+	cd321x_mux_test_attach(t);
+	while (t->now_ms < TEST_ELECTIONS_MS) {
+		KUNIT_ASSERT_TRUE(test, cd321x_mux_test_next(t));
+		KUNIT_ASSERT_NE(test, cd321x_mux_test_phase(t), CD321X_PM_STALE);
+	}
+	KUNIT_EXPECT_GT(test, t->phy.refused, (unsigned int)CD321X_RESUME_ATTEMPTS);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+
+	t->phy.no_usb = false;
+	memset(t->phy.log, 0, sizeof(t->phy.log));
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "u");
+	KUNIT_EXPECT_EQ(test, t->warned, 0U);
+	cd321x_mux_test_expect_usb(test, t);
+}
+
+/*
+ * A port with a router waits for the router's report instead. An error pointer
+ * stands in for it here, which the requests to a router pass over.
+ */
+static void cd321x_mux_router_port_not_ready_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_j700_port(test);
+
+	t->cd.tbt_switch = ERR_PTR(-ENODEV);
+	t->phy.no_usb = true;
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_EQ(test, cd321x_mux_test_phase(t), CD321X_PM_STALE);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.provider_busy);
+	KUNIT_EXPECT_EQ(test, cd321x_mux_test_backoff_ms(t), 0);
+}
+
 static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
 {
 	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
@@ -1218,6 +1317,9 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_held_recovers_quietly_test),
 	KUNIT_CASE(cd321x_mux_held_gives_up_warns_once_test),
 	KUNIT_CASE(cd321x_mux_unretried_timeout_warns_test),
+	KUNIT_CASE(cd321x_mux_j700_replug_route_busy_test),
+	KUNIT_CASE(cd321x_mux_j700_usb_driver_late_test),
+	KUNIT_CASE(cd321x_mux_router_port_not_ready_test),
 	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),

@@ -19,8 +19,6 @@ pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
 /// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
-/// Default 42-bit UAT output address space width (G13/G14 base SoCs use 40-bit via `ChipSpec::uat_oas_bits`).
-pub(crate) const UAT_OAS_BITS: u32 = 42;
 
 /// Check a single reserved-memory extent against 16 KiB UAT page alignment and
 /// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.
@@ -299,6 +297,12 @@ pub(crate) struct PgTable {
     spare: KVec<(*mut u8, u64)>,
     /// The constant tables (`ConstL3`) of `MAP_ZERO` and `MAP_SCRATCH`, made on first use.
     const_l3: [Option<ConstL3>; 2],
+    #[cfg(CONFIG_KUNIT = "y")]
+    clean_calls: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    last_clean_addr: usize,
+    #[cfg(CONFIG_KUNIT = "y")]
+    last_clean_len: usize,
 }
 
 /// An L3 table every entry of which is one user leaf, `MAP_ZERO`'s or `MAP_SCRATCH`'s. A sparse
@@ -328,7 +332,7 @@ unsafe impl Send for PgTable {}
 
 impl PgTable {
     /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
         Self::new_inner(dev, L1_ENTRIES, false)
     }
@@ -339,7 +343,7 @@ impl PgTable {
 
     /// A client VM's tables: every table page is charged to the caller's memory cgroup.
     /// Full 42-bit IAS geometry (64 L1 entries); probe paths size by `ChipSpec`.
-    #[allow(dead_code)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
         Self::new_inner(dev, L1_ENTRIES, true)
     }
@@ -390,6 +394,12 @@ impl PgTable {
             freed_pt: KVec::new(),
             spare,
             const_l3: [None; 2],
+            #[cfg(CONFIG_KUNIT = "y")]
+            clean_calls: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            last_clean_addr: 0,
+            #[cfg(CONFIG_KUNIT = "y")]
+            last_clean_len: 0,
         })
     }
 
@@ -696,6 +706,9 @@ impl PgTable {
     /// constant table `kind` (made and filled on first use), the L2 tables of the range, and an
     /// L3 table of its own for each slot the range covers only in part. A whole slot needs none.
     pub(crate) fn prepare_const(&mut self, va: u64, size: u64, kind: usize, pte: u64) -> Result {
+        if (pte & PTE_VALID) == 0 {
+            return Err(EINVAL);
+        }
         let pte = self.store_pte(pte);
         match self.const_l3.get(kind).ok_or(EINVAL)? {
             /* One leaf per kind, for the life of the table. */
@@ -756,7 +769,10 @@ impl PgTable {
         prot: u32,
         mut phys: impl FnMut(usize) -> u64,
     ) {
-        self.write_leaves(va, size, None, |i| encode_user_pte(phys(i), prot));
+        let leaf_template = self.store_pte(encode_user_pte(0, prot));
+        self.write_leaves(va, size, None, |i| {
+            (phys(i) & PTE_ADDR_MASK) | leaf_template
+        });
     }
 
     /// Map every page of `[va, va + size)`, which `prepare_const` covered, to the leaf of
@@ -771,11 +787,11 @@ impl PgTable {
         self.write_leaves(va, size, Some(c), |_| c.pte);
     }
 
-    /// Write leaf entries `pte(i)` over `[va, va + size)`, which `prepare` has covered: each L3
-    /// table's run of entries at once, cleaned once without a barrier (the caller's barrier and
-    /// TLB invalidation follow). With `link`, a whole slot without a table of its own links that
-    /// constant table instead, its L2 entries cleaned once per L2 table. Never fails and never
-    /// stops on a signal.
+    /// Write valid leaf entries `pte(i)` (already converted with `store_pte`, with `PTE_VALID`
+    /// set) over `[va, va + size)`, which `prepare` has covered: each L3 table's run of entries
+    /// at once, cleaned once without a barrier (the caller's barrier and TLB invalidation follow).
+    /// With `link`, a whole slot without a table of its own links that constant table instead, its
+    /// L2 entries cleaned once per L2 table. Never fails and never stops on a signal.
     fn write_leaves(
         &mut self,
         va: u64,
@@ -819,9 +835,9 @@ impl PgTable {
                     continue;
                 }
             }
-            let tbl = match self.l2[l1].as_ref() {
-                Some(entry) => entry.l3_cpu[l2],
-                None => core::ptr::null_mut(),
+            let (tbl, prev_mapped) = match self.l2[l1].as_ref() {
+                Some(entry) => (entry.l3_cpu[l2], entry.l3_mapped[l2]),
+                None => (core::ptr::null_mut(), 0),
             };
             if tbl.is_null() {
                 /* `prepare` allocated every table of the range. */
@@ -829,19 +845,39 @@ impl PgTable {
                 idx += run;
                 continue;
             }
-            let mut newly_mapped = 0u16;
-            for j in 0..run {
-                let pte = self.store_pte(pte(idx + j));
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
-                if (old & PTE_VALID) == 0 {
-                    newly_mapped += 1;
+            /* `entry.l3_mapped[l2]` tracks the exact count of valid leaves in `tbl`.
+             * When `prev_mapped == 0` every slot is empty (`newly_mapped = run`); when
+             * `prev_mapped == PT_ENTRIES` every slot is already valid (`newly_mapped = 0`).
+             * Both cases avoid per-entry volatile reads. */
+            let newly_mapped = if prev_mapped == 0 || prev_mapped == PT_ENTRIES as u16 {
+                for j in 0..run {
+                    let val = pte(idx + j);
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), val) };
                 }
-            }
-            if let Some(ref mut entry) = self.l2[l1] {
-                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
+                if prev_mapped == 0 {
+                    run as u16
+                } else {
+                    0
+                }
+            } else {
+                let mut count = 0u16;
+                for j in 0..run {
+                    let val = pte(idx + j);
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), val) };
+                    if (old & PTE_VALID) == 0 {
+                        count += 1;
+                    }
+                }
+                count
+            };
+            if newly_mapped != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = prev_mapped.saturating_add(newly_mapped);
+                }
             }
             if self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
@@ -867,6 +903,12 @@ impl PgTable {
     /// while `trace_clean` is set.
     #[inline]
     fn clean_leaves(&mut self, addr: *const u8, len: usize) {
+        #[cfg(CONFIG_KUNIT = "y")]
+        {
+            self.clean_calls += 1;
+            self.last_clean_addr = addr as usize;
+            self.last_clean_len = len;
+        }
         if !self.trace_clean {
             shim::clean_range_nodsb(addr, len);
             return;
@@ -926,6 +968,7 @@ impl PgTable {
             let _ = self.reclaim_empty(va, size);
             return Err(e);
         }
+        let attrs = self.store_pte(attrs);
         self.write_leaves(va, size, None, |i| {
             encode_fw_pte(phys + (i as u64) * (PAGE_SIZE as u64), attrs)
         });
@@ -962,7 +1005,16 @@ impl PgTable {
             let _ = self.reclaim_empty(va, size);
             return Err(e);
         }
-        self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attr_for(i)));
+        let native_gpu = self.native_gpu;
+        self.write_leaves(va, size, None, |i| {
+            let attrs = attr_for(i);
+            let attrs = if native_gpu {
+                to_native_gpu_pte(attrs)
+            } else {
+                attrs
+            };
+            encode_fw_pte(pages[i], attrs)
+        });
         shim::dsb_sy();
         Ok(())
     }
@@ -978,14 +1030,15 @@ impl PgTable {
 
     /// Rewrite the valid user leaves of `[va, va + size)` with `prot`, keeping the pages they map,
     /// as stock's `reprot_pages` (pgtable.rs:1338-1360) does for the uncached downgrade of a
-    /// GPU-cached leaf before it is unmapped. Each L3 table's run is cleaned once, without a
-    /// barrier: the caller's TLB invalidation brings one. Returns the leaves rewritten. Never fails
-    /// and never stops on a signal.
+    /// GPU-cached leaf before it is unmapped. Each L3 table's modified span is cleaned once,
+    /// without a barrier: the caller's TLB invalidation brings one. Returns the leaves rewritten.
+    /// Never fails and never stops on a signal.
     pub(crate) fn reprot_user(&mut self, va: u64, size: u64, prot: u32) -> u64 {
         let mask = (PAGE_SIZE as u64) - 1;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
         }
+        let leaf_template = self.store_pte(encode_user_pte(0, prot));
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         let mut rewritten = 0u64;
@@ -999,28 +1052,46 @@ impl PgTable {
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
             idx += run;
-            let tbl = match self.l2[l1].as_ref() {
-                Some(entry) => entry.l3_cpu[l2],
-                None => core::ptr::null_mut(),
+            let Some((tbl, prev_mapped)) = self.l2[l1]
+                .as_ref()
+                .map(|entry| (entry.l3_cpu[l2], entry.l3_mapped[l2]))
+            else {
+                continue;
             };
-            if tbl.is_null() {
+            if tbl.is_null() || prev_mapped == 0 {
                 continue;
             }
-            let mut any = false;
+            let mut rewritten_in_l3 = 0u16;
+            let mut first_dirty = 0usize;
+            let mut last_dirty = 0usize;
             for j in 0..run {
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                let slot = l3 + j;
+                // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
                 if (old & PTE_VALID) != 0 {
-                    let pte = self.store_pte(encode_user_pte(old & PTE_ADDR_MASK, prot));
-                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
-                    rewritten += 1;
-                    any = true;
+                    let pte = (old & PTE_ADDR_MASK) | leaf_template;
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
+                    if rewritten_in_l3 == 0 {
+                        first_dirty = slot;
+                    }
+                    last_dirty = slot;
+                    rewritten_in_l3 += 1;
+                    if rewritten_in_l3 == prev_mapped {
+                        break;
+                    }
                 }
             }
-            if any && self.clean_tables {
-                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            if rewritten_in_l3 != 0 {
+                rewritten += u64::from(rewritten_in_l3);
+                if self.clean_tables {
+                    // SAFETY: `[first_dirty ..= last_dirty]` lies within `[l3 .. l3 + run)` inside
+                    // the L3 page.
+                    self.clean_leaves(
+                        unsafe { tbl.add(first_dirty).cast::<u8>() },
+                        (last_dirty - first_dirty + 1) * 8,
+                    );
+                }
             }
         }
         rewritten
@@ -1047,28 +1118,50 @@ impl PgTable {
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
             idx += run;
-            let tbl = match self.l2[l1].as_ref() {
-                Some(entry) => entry.l3_cpu[l2],
-                None => core::ptr::null_mut(),
+            let Some((tbl, prev_mapped)) = self.l2[l1]
+                .as_ref()
+                .map(|entry| (entry.l3_cpu[l2], entry.l3_mapped[l2]))
+            else {
+                continue;
             };
-            if tbl.is_null() {
+            if tbl.is_null() || prev_mapped == 0 {
                 continue;
             }
-            let mut any = false;
+            let mut seen_valid = 0u16;
+            let mut dirty_in_l3 = 0u16;
+            let mut first_dirty = 0usize;
+            let mut last_dirty = 0usize;
             for j in 0..run {
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
-                if (old & PTE_VALID) != 0 && (old & ATTR_MASK) == PTE_ATTR_CACHED {
-                    let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
-                    rewritten += 1;
-                    any = true;
+                let slot = l3 + j;
+                // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
+                if (old & PTE_VALID) != 0 {
+                    if (old & ATTR_MASK) == PTE_ATTR_CACHED {
+                        let pte = (old & !ATTR_MASK) | PTE_ATTR_UNCACHED;
+                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                        unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
+                        if dirty_in_l3 == 0 {
+                            first_dirty = slot;
+                        }
+                        last_dirty = slot;
+                        dirty_in_l3 += 1;
+                    }
+                    seen_valid += 1;
+                    if seen_valid == prev_mapped {
+                        break;
+                    }
                 }
             }
-            if any && self.clean_tables {
-                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            if dirty_in_l3 != 0 {
+                rewritten += u64::from(dirty_in_l3);
+                if self.clean_tables {
+                    // SAFETY: `[first_dirty ..= last_dirty]` lies within `[l3 .. l3 + run)` inside
+                    // the L3 page.
+                    self.clean_leaves(
+                        unsafe { tbl.add(first_dirty).cast::<u8>() },
+                        (last_dirty - first_dirty + 1) * 8,
+                    );
+                }
             }
         }
         rewritten
@@ -1120,25 +1213,53 @@ impl PgTable {
                 entry.l3_mapped[l2] = 0;
                 continue;
             }
-            if entry.l3_mapped[l2] == 0 {
+            let prev_mapped = entry.l3_mapped[l2];
+            if prev_mapped == 0 {
                 continue;
             }
-            let mut cleared = 0u16;
-            for j in 0..run {
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
-                if (old & PTE_VALID) != 0 {
+            if prev_mapped == PT_ENTRIES as u16 {
+                for j in 0..run {
                     // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
                     unsafe { core::ptr::write_volatile(tbl.add(l3 + j), 0) };
-                    cleared += 1;
                 }
-            }
-            if cleared != 0 {
-                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
-                unmapped += u64::from(cleared);
+                entry.l3_mapped[l2] = prev_mapped.saturating_sub(run as u16);
+                unmapped += run as u64;
                 if self.clean_tables {
                     // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
                     self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                }
+                continue;
+            }
+            let mut cleared = 0u16;
+            let mut first_dirty = 0usize;
+            let mut last_dirty = 0usize;
+            for j in 0..run {
+                let slot = l3 + j;
+                // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
+                if (old & PTE_VALID) != 0 {
+                    // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(slot), 0) };
+                    if cleared == 0 {
+                        first_dirty = slot;
+                    }
+                    last_dirty = slot;
+                    cleared += 1;
+                    if cleared == prev_mapped {
+                        break;
+                    }
+                }
+            }
+            if cleared != 0 {
+                entry.l3_mapped[l2] = prev_mapped.saturating_sub(cleared);
+                unmapped += u64::from(cleared);
+                if self.clean_tables {
+                    // SAFETY: `[first_dirty ..= last_dirty]` lies within `[l3 .. l3 + run)` inside
+                    // the L3 page.
+                    self.clean_leaves(
+                        unsafe { tbl.add(first_dirty).cast::<u8>() },
+                        (last_dirty - first_dirty + 1) * 8,
+                    );
                 }
             }
         }
@@ -1211,6 +1332,29 @@ impl PgTable {
         let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
         let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
         self.l2[l1].as_ref().map_or(0, |e| e.l3_dma(l2))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn l3_cpu_of(&self, va: u64) -> *mut u64 {
+        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        self.l2[l1]
+            .as_ref()
+            .map_or(core::ptr::null_mut(), |e| e.l3_cpu[l2])
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn l3_mapped_of(&self, va: u64) -> u16 {
+        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        self.l2[l1].as_ref().map_or(0, |e| e.l3_mapped[l2])
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn reset_clean_stats(&mut self) {
+        self.clean_calls = 0;
+        self.last_clean_addr = 0;
+        self.last_clean_len = 0;
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -2421,5 +2565,323 @@ impl PinnedDrop for Uat {
                 self.ttbat_dma,
             );
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_uat_fastpath)]
+mod tests {
+    use super::{
+        encode_user_pte, PgTable, CONST_ZERO, L2_SHIFT, PTE_ADDR_MASK, PTE_VALID, PT_ENTRIES,
+    };
+    use crate::chip::PAGE_SIZE;
+    use kernel::uapi;
+
+    const PG: u64 = PAGE_SIZE as u64;
+    const SLOT: u64 = 1u64 << L2_SHIFT;
+    const VM_RO: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+    const VM_WO: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+    const VM_RW: u32 = VM_RO | VM_WO;
+    const VM_CA: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+
+    fn free_pt(pt: &mut PgTable) {
+        let freed = pt.take_freed_pt();
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+    }
+
+    #[test]
+    fn test_leaf_template_equivalence() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let addrs = [
+            0u64,
+            0x4000,
+            0x4000_0000,
+            0x3ff_ffff_c000,
+            0xffff_ffff_c000,
+            0xdead_beef_1234,
+            0xffff_0000_4000_1fff,
+        ];
+        for native_gpu in [false, true] {
+            pt.native_gpu = native_gpu;
+            for bits in 0u32..8 {
+                let mut prot = 0u32;
+                if (bits & 1) != 0 {
+                    prot |= VM_RO;
+                }
+                if (bits & 2) != 0 {
+                    prot |= VM_WO;
+                }
+                if (bits & 4) != 0 {
+                    prot |= VM_CA;
+                }
+                let template = pt.store_pte(encode_user_pte(0, prot));
+                assert_eq!(template & PTE_ADDR_MASK, 0);
+                assert_ne!(template & PTE_VALID, 0);
+                for &phys in &addrs {
+                    let via_template = (phys & PTE_ADDR_MASK) | template;
+                    let direct = pt.store_pte(encode_user_pte(phys, prot));
+                    assert_eq!(via_template, direct);
+                }
+            }
+
+            let va = 0x10_0000_0000u64;
+            let phys = |i: u64| 0x4000_0000 + i * PG;
+            assert!(pt.prepare(va, 4 * PG).is_ok());
+            pt.write_user(va, 4 * PG, VM_RW | VM_CA, |i| phys(i as u64));
+            for i in 0..4u64 {
+                assert_eq!(
+                    pt.lookup(va + i * PG),
+                    pt.store_pte(encode_user_pte(phys(i), VM_RW | VM_CA))
+                );
+            }
+            assert_eq!(pt.reprot_user(va, 4 * PG, VM_RO | VM_CA), 4);
+            for i in 0..4u64 {
+                assert_eq!(
+                    pt.lookup(va + i * PG),
+                    pt.store_pte(encode_user_pte(phys(i), VM_RO | VM_CA))
+                );
+            }
+            assert_eq!(pt.downgrade_cached_range(va, 4 * PG), 4);
+            for i in 0..4u64 {
+                assert_eq!(
+                    pt.lookup(va + i * PG),
+                    pt.store_pte(encode_user_pte(phys(i), VM_RO))
+                );
+            }
+            assert_eq!(pt.unmap_range(va, 4 * PG), 4);
+            free_pt(&mut pt);
+        }
+    }
+
+    #[test]
+    fn test_l3_mapped_fastpath_write_overwrite_clear() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let base = 0x10_0000_0000u64;
+        let phys_a = |i: u64| 0x4000_0000 + i * PG;
+        let phys_b = |i: u64| 0x8000_0000 + i * PG;
+
+        /* Fresh L3 (prev_mapped == 0): partial write, then overlapping partial extend. */
+        assert!(pt.prepare(base, SLOT).is_ok());
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        pt.write_user(base + 3 * PG, 5 * PG, VM_RW, |i| phys_a(i as u64));
+        assert_eq!(pt.l3_mapped_of(base), 5);
+        assert_eq!(pt.lookup(base + 2 * PG), 0);
+        assert_eq!(pt.lookup(base + 3 * PG), encode_user_pte(phys_a(0), VM_RW));
+        assert_eq!(pt.lookup(base + 7 * PG), encode_user_pte(phys_a(4), VM_RW));
+        assert_eq!(pt.lookup(base + 8 * PG), 0);
+
+        /* Overlap slots 6..8 and add slots 8..12 (partial read-check-write path). */
+        pt.write_user(base + 6 * PG, 6 * PG, VM_RO, |i| phys_b(i as u64));
+        assert_eq!(pt.l3_mapped_of(base), 9);
+        assert_eq!(pt.lookup(base + 5 * PG), encode_user_pte(phys_a(2), VM_RW));
+        assert_eq!(pt.lookup(base + 6 * PG), encode_user_pte(phys_b(0), VM_RO));
+        assert_eq!(pt.lookup(base + 11 * PG), encode_user_pte(phys_b(5), VM_RO));
+        assert_eq!(pt.unmap_range(base, SLOT), 9);
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        free_pt(&mut pt);
+
+        /* Fresh L3 full write (prev_mapped == 0 -> PT_ENTRIES), then full-L3 overwrite fast path. */
+        assert!(pt.prepare(base, 2 * SLOT).is_ok());
+        pt.write_user(base, SLOT, VM_RW, |i| phys_a(i as u64));
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        assert_eq!(pt.lookup(base), encode_user_pte(phys_a(0), VM_RW));
+        assert_eq!(
+            pt.lookup(base + (PT_ENTRIES as u64 - 1) * PG),
+            encode_user_pte(phys_a(PT_ENTRIES as u64 - 1), VM_RW)
+        );
+
+        /* Overwrite subrange while prev_mapped == PT_ENTRIES (write-only fast path). */
+        pt.write_user(base + 100 * PG, 16 * PG, VM_RO, |i| phys_b(i as u64));
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        assert_eq!(pt.lookup(base + 99 * PG), encode_user_pte(phys_a(99), VM_RW));
+        assert_eq!(pt.lookup(base + 100 * PG), encode_user_pte(phys_b(0), VM_RO));
+        assert_eq!(pt.lookup(base + 115 * PG), encode_user_pte(phys_b(15), VM_RO));
+        assert_eq!(pt.lookup(base + 116 * PG), encode_user_pte(phys_a(116), VM_RW));
+
+        /* Partial clear inside full L3 (prev_mapped == PT_ENTRIES write-only zero fast path). */
+        let tbl0 = pt.l3_cpu_of(base);
+        assert!(!tbl0.is_null());
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base + 50 * PG, 10 * PG), 10);
+        assert_eq!(pt.l3_mapped_of(base), (PT_ENTRIES - 10) as u16);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl0.wrapping_add(50) as usize);
+        assert_eq!(pt.last_clean_len, 10 * 8);
+        assert_eq!(pt.lookup(base + 49 * PG), encode_user_pte(phys_a(49), VM_RW));
+        assert_eq!(pt.lookup(base + 50 * PG), 0);
+        assert_eq!(pt.lookup(base + 59 * PG), 0);
+        assert_eq!(pt.lookup(base + 60 * PG), encode_user_pte(phys_a(60), VM_RW));
+
+        /* Refill hole back to PT_ENTRIES and map 4 pages in slot 1, then clear across boundary. */
+        pt.write_user(base + 50 * PG, 10 * PG, VM_RW, |i| phys_a(50 + i as u64));
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        pt.write_user(base + SLOT, 4 * PG, VM_RW, |i| phys_b(i as u64));
+        assert_eq!(pt.l3_mapped_of(base + SLOT), 4);
+        assert_eq!(pt.clear_range(base + (PT_ENTRIES as u64 - 8) * PG, 12 * PG), 12);
+        assert_eq!(pt.l3_mapped_of(base), (PT_ENTRIES - 8) as u16);
+        assert_eq!(pt.l3_mapped_of(base + SLOT), 0);
+
+        /* Refill slot 0 to full, clear entire L3 via full fast path, then repeat on empty L3. */
+        pt.write_user(base + (PT_ENTRIES as u64 - 8) * PG, 8 * PG, VM_RW, |i| {
+            phys_a(i as u64)
+        });
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base, SLOT), PT_ENTRIES as u64);
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl0 as usize);
+        assert_eq!(pt.last_clean_len, PT_ENTRIES * 8);
+
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base, SLOT), 0);
+        assert_eq!(pt.clean_calls, 0);
+
+        assert!(pt.reclaim_empty(base, 2 * SLOT));
+        free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_sparse_dirty_span_clear_reprot_downgrade() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let base = 0x10_0000_0000u64;
+        assert!(pt.prepare(base, SLOT).is_ok());
+        let tbl = pt.l3_cpu_of(base);
+        assert!(!tbl.is_null());
+
+        /* Sparse reprot_user: only slots 10 and 25 mapped in a 32 MiB L3 table. */
+        pt.write_user(base + 10 * PG, PG, VM_RW | VM_CA, |_| 0x4001_0000);
+        pt.write_user(base + 25 * PG, PG, VM_RW | VM_CA, |_| 0x4002_0000);
+        assert_eq!(pt.l3_mapped_of(base), 2);
+
+        pt.reset_clean_stats();
+        assert_eq!(pt.reprot_user(base, SLOT, VM_RO | VM_CA), 2);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl.wrapping_add(10) as usize);
+        assert_eq!(pt.last_clean_len, (25 - 10 + 1) * 8);
+        assert_eq!(pt.lookup(base + 10 * PG), encode_user_pte(0x4001_0000, VM_RO | VM_CA));
+        assert_eq!(pt.lookup(base + 25 * PG), encode_user_pte(0x4002_0000, VM_RO | VM_CA));
+        assert_eq!(pt.lookup(base + 11 * PG), 0);
+        assert_eq!(pt.l3_mapped_of(base), 2);
+
+        /* Subrange with no valid entries inside non-empty L3 must skip clean_leaves. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.reprot_user(base + 30 * PG, 100 * PG, VM_RW), 0);
+        assert_eq!(pt.clean_calls, 0);
+
+        /* Sparse downgrade_cached_range: uncached at 5 & 30, cached at 12 & 19. */
+        assert_eq!(pt.clear_range(base, SLOT), 2);
+        pt.write_user(base + 5 * PG, PG, VM_RW, |_| 0x5000_0000);
+        pt.write_user(base + 12 * PG, PG, VM_RW | VM_CA, |_| 0x5001_0000);
+        pt.write_user(base + 19 * PG, PG, VM_RO | VM_CA, |_| 0x5002_0000);
+        pt.write_user(base + 30 * PG, PG, VM_RO, |_| 0x5003_0000);
+        assert_eq!(pt.l3_mapped_of(base), 4);
+
+        pt.reset_clean_stats();
+        assert_eq!(pt.downgrade_cached_range(base, SLOT), 2);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl.wrapping_add(12) as usize);
+        assert_eq!(pt.last_clean_len, (19 - 12 + 1) * 8);
+        assert_eq!(pt.lookup(base + 5 * PG), encode_user_pte(0x5000_0000, VM_RW));
+        assert_eq!(pt.lookup(base + 12 * PG), encode_user_pte(0x5001_0000, VM_RW));
+        assert_eq!(pt.lookup(base + 19 * PG), encode_user_pte(0x5002_0000, VM_RO));
+        assert_eq!(pt.lookup(base + 30 * PG), encode_user_pte(0x5003_0000, VM_RO));
+
+        /* Second downgrade finds 0 cached leaves and skips clean_leaves. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.downgrade_cached_range(base, SLOT), 0);
+        assert_eq!(pt.clean_calls, 0);
+
+        /* Sparse clear_range: subrange 10..25 clears only 12 and 19, cleaning 12..=19. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base + 10 * PG, 15 * PG), 2);
+        assert_eq!(pt.l3_mapped_of(base), 2);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl.wrapping_add(12) as usize);
+        assert_eq!(pt.last_clean_len, (19 - 12 + 1) * 8);
+
+        /* Repeating clear_range on empty subrange skips clean_leaves. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base + 10 * PG, 15 * PG), 0);
+        assert_eq!(pt.clean_calls, 0);
+
+        /* Full-slot clear hits remaining slots 5 and 30 and early-breaks at 30. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base, SLOT), 2);
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl.wrapping_add(5) as usize);
+        assert_eq!(pt.last_clean_len, (30 - 5 + 1) * 8);
+
+        /* Empty L3 table (l3_mapped == 0) skips reads and cleans in all three ops. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.reprot_user(base, SLOT, VM_RW), 0);
+        assert_eq!(pt.downgrade_cached_range(base, SLOT), 0);
+        assert_eq!(pt.clear_range(base, SLOT), 0);
+        assert_eq!(pt.clean_calls, 0);
+
+        assert!(pt.reclaim_empty(base, SLOT));
+        free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_const_l3_split_overwrite_and_clear() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let base = 0x10_0000_0000u64;
+        let zero = encode_user_pte(0x4000_0000, VM_RO);
+
+        /* prepare_const must reject an invalid (non-PTE_VALID) leaf. */
+        assert!(pt.prepare_const(base, SLOT, CONST_ZERO, 0).is_err());
+
+        /* Link two whole 32 MiB slots to CONST_ZERO. */
+        assert!(pt.prepare_const(base, 2 * SLOT, CONST_ZERO, zero).is_ok());
+        pt.write_const(base, 2 * SLOT, CONST_ZERO);
+        assert!(pt.l3_cpu_of(base).is_null());
+        assert!(pt.l3_cpu_of(base + SLOT).is_null());
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        assert_eq!(pt.l3_mapped_of(base + SLOT), PT_ENTRIES as u16);
+
+        /* Split slot 0 for a partial clear: l3_mapped stays PT_ENTRIES until clear_range runs. */
+        assert!(pt.prepare_clear(base + 7 * PG, 3 * PG, false).is_ok());
+        let tbl0 = pt.l3_cpu_of(base);
+        assert!(!tbl0.is_null());
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+
+        /* Partial clear on split ConstL3 takes the prev_mapped == PT_ENTRIES write-only path. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base + 7 * PG, 3 * PG), 3);
+        assert_eq!(pt.l3_mapped_of(base), (PT_ENTRIES - 3) as u16);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl0.wrapping_add(7) as usize);
+        assert_eq!(pt.last_clean_len, 3 * 8);
+        assert_eq!(pt.lookup(base + 6 * PG), zero);
+        assert_eq!(pt.lookup(base + 7 * PG), 0);
+        assert_eq!(pt.lookup(base + 9 * PG), 0);
+        assert_eq!(pt.lookup(base + 10 * PG), zero);
+
+        /* Refill the cleared hole, then overwrite inside the full split table. */
+        pt.write_user(base + 7 * PG, 3 * PG, VM_RW, |i| 0x6000_0000 + (i as u64) * PG);
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        pt.write_user(base + 100 * PG, 4 * PG, VM_RW, |i| {
+            0x7000_0000 + (i as u64) * PG
+        });
+        assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
+        assert_eq!(pt.lookup(base + 100 * PG), encode_user_pte(0x7000_0000, VM_RW));
+        assert_eq!(pt.lookup(base + 103 * PG), encode_user_pte(0x7000_c000, VM_RW));
+        assert_eq!(pt.lookup(base + 104 * PG), zero);
+
+        /* Clear the entire split slot 0 and unlink the unsplit const slot 1. */
+        pt.reset_clean_stats();
+        assert_eq!(pt.clear_range(base, SLOT), PT_ENTRIES as u64);
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        assert_eq!(pt.clean_calls, 1);
+        assert_eq!(pt.last_clean_addr, tbl0 as usize);
+        assert_eq!(pt.last_clean_len, PT_ENTRIES * 8);
+
+        assert_eq!(pt.clear_range(base + SLOT, SLOT), PT_ENTRIES as u64);
+        assert_eq!(pt.l3_mapped_of(base + SLOT), 0);
+        assert_eq!(pt.l3_dma_of(base + SLOT), 0);
+
+        assert!(pt.reclaim_empty(base, 2 * SLOT));
+        free_pt(&mut pt);
     }
 }

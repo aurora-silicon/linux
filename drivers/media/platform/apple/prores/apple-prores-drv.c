@@ -1291,6 +1291,26 @@ static const struct apr_variant apr_t8132 = {
 	.apri = &apri_t8132,
 };
 
+/*
+ * T6050 apr1 (M5 Max), outside the SCODEC block: core and wrapper windows
+ * only, as on T6041, with its own core rows too. No built-in rows, so it runs
+ * only with its file.
+ */
+static const struct apr_variant apr_t6050_standalone = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6050_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6050_standalone,
+};
+
 /* T6041's engine plus the SCODEC control window. */
 static const struct apr_variant apr_t6050 = {
 	.build_desc = apr_build_desc,
@@ -1313,6 +1333,7 @@ static const struct apr_variant apr_t6050 = {
 	.desc_bytes = APR_DESC_BYTES,
 	.firmware_name = APRI_T6050_FIRMWARE_NAME,
 	.apri = &apri_t6050,
+	.standalone = &apr_t6050_standalone,
 };
 
 /* T6050's engine and windows, with built-in rows (a Mac's own file replaces them). */
@@ -1665,6 +1686,7 @@ struct apr_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *profile;
 	struct v4l2_pix_format_mplane src_fmt;
+	struct v4l2_pix_format_mplane client_fmt;	/* decoder: OUTPUT as set */
 	struct v4l2_pix_format_mplane dst_fmt;
 	const struct apr_fmt *raw;
 	bool decode;
@@ -2807,6 +2829,26 @@ static const struct apr_fmt *apr_find_raw(u32 fourcc)
 	return NULL;
 }
 
+static void apr_fill_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
+		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
+		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+}
+
+static void apr_fill_bayer_colorimetry(struct v4l2_pix_format_mplane *pix)
+{
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
 /*
  * One contiguous plane: Y rows, then interleaved CbCr rows. The engine
  * reads whole 16-row macroblocks, so space for the rows that round the
@@ -2844,14 +2886,7 @@ static void apr_fill_raw(struct v4l2_pix_format_mplane *pix, const struct apr_fm
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = (stride + cstride) * ALIGN(height, 16);
-	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
-		pix->colorspace = V4L2_COLORSPACE_REC709;
-	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
-		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
-	if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
-		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
-	if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
-		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	apr_fill_colorimetry(pix);
 }
 
 static void apr_fill_coded(struct v4l2_pix_format_mplane *dst,
@@ -2888,10 +2923,7 @@ static void apr_fill_raw_bayer(struct v4l2_pix_format_mplane *pix)
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = apr_raw_bayer_plane_size(stride, height) * 4;
-	pix->colorspace = V4L2_COLORSPACE_RAW;
-	pix->xfer_func = V4L2_XFER_FUNC_NONE;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	apr_fill_bayer_colorimetry(pix);
 }
 
 static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
@@ -2918,7 +2950,112 @@ static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].sizeimage = clamp_t(u32, size, SZ_4K, SZ_256M);
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_bayer_colorimetry(pix);
+	else
+		apr_fill_colorimetry(pix);
 }
+
+static void apr_copy_colorimetry(struct v4l2_pix_format_mplane *dst,
+				 const struct v4l2_pix_format_mplane *src)
+{
+	dst->colorspace = src->colorspace;
+	dst->xfer_func = src->xfer_func;
+	dst->ycbcr_enc = src->ycbcr_enc;
+	dst->quantization = src->quantization;
+}
+
+/* The decoder does not convert colours: CAPTURE has those of the stream. */
+static void apr_fill_decoded(struct v4l2_pix_format_mplane *dst,
+			     const struct v4l2_pix_format_mplane *src,
+			     const struct apr_fmt *fmt)
+{
+	apr_copy_colorimetry(dst, src);
+	apr_fill_raw(dst, fmt);
+}
+
+/*
+ * Take over what a frame header says of the colours, in the codes of ITU-T
+ * H.273. Code 2 (unspecified), and codes V4L2 has no name for, leave what the
+ * client set, not what the stream before said.
+ */
+static void apr_stream_colorimetry(struct v4l2_pix_format_mplane *pix,
+				   const struct v4l2_pix_format_mplane *client,
+				   const struct apr_prores_info *info)
+{
+	u32 colorspace = V4L2_COLORSPACE_DEFAULT;
+
+	apr_copy_colorimetry(pix, client);
+	switch (info->primaries) {
+	case 1:
+		colorspace = V4L2_COLORSPACE_REC709;
+		break;
+	case 5:
+		colorspace = V4L2_COLORSPACE_470_SYSTEM_BG;
+		break;
+	case 6:
+		colorspace = V4L2_COLORSPACE_SMPTE170M;
+		break;
+	case 9:
+		colorspace = V4L2_COLORSPACE_BT2020;
+		break;
+	case 11:
+	case 12:
+		colorspace = V4L2_COLORSPACE_DCI_P3;
+		break;
+	}
+	if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+		/* The usual ones for it, unless the header says more. */
+		pix->colorspace = colorspace;
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	}
+
+	switch (info->transfer) {
+	case 1:
+		pix->xfer_func = V4L2_XFER_FUNC_709;
+		break;
+	case 16:
+		pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+		break;
+	}
+
+	switch (info->matrix) {
+	case 1:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+		break;
+	case 6:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		break;
+	case 9:
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+		break;
+	}
+	apr_fill_colorimetry(pix);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/*
+ * What a decoder makes of an OUTPUT format, of the frame headers of @count
+ * streams, and then of a CAPTURE format.
+ */
+void apr_decode_fmts_kunit(struct v4l2_pix_format_mplane *coded,
+			   const struct apr_prores_info *info, unsigned int count,
+			   struct v4l2_pix_format_mplane *raw)
+{
+	struct v4l2_pix_format_mplane client;
+
+	apr_fill_decode_coded(coded);
+	client = *coded;
+	while (count--)
+		apr_stream_colorimetry(coded, &client, info++);
+	if (coded->pixelformat == V4L2_PIX_FMT_PRORES_RAW)
+		apr_fill_raw_bayer(raw);
+	else
+		apr_fill_decoded(raw, coded, &apr_raw_fmts[1]);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_decode_fmts_kunit);
+#endif
 
 static void apr_reset_fmts(struct apr_ctx *ctx)
 {
@@ -2930,6 +3067,7 @@ static void apr_reset_fmts(struct apr_ctx *ctx)
 		ctx->src_fmt.plane_fmt[0].sizeimage =
 			apr_coded_size(1920, 1080, false);
 		apr_fill_decode_coded(&ctx->src_fmt);
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->dst_fmt = ctx->src_fmt;
 		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 	} else {
@@ -3061,6 +3199,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	const struct apr_fmt *fmt;
 
 	if (ctx->decode) {
+		struct v4l2_pix_format_mplane src;
 		unsigned long flags;
 		bool valid, is444, is_raw;
 
@@ -3068,9 +3207,10 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		valid = ctx->source_valid;
 		is444 = ctx->decode_444;
 		is_raw = ctx->raw_decode;
-		f->fmt.pix_mp.width = ctx->src_fmt.width;
-		f->fmt.pix_mp.height = ctx->src_fmt.height;
+		src = ctx->src_fmt;
 		spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+		f->fmt.pix_mp.width = src.width;
+		f->fmt.pix_mp.height = src.height;
 		if (is_raw) {
 			apr_fill_raw_bayer(&f->fmt.pix_mp);
 			return 0;
@@ -3078,7 +3218,7 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		fmt = apr_find_raw(f->fmt.pix_mp.pixelformat);
 		if (!fmt || (valid && fmt->is444 != is444))
 			fmt = &apr_raw_fmts[is444 ? 3 : 1];
-		apr_fill_raw(&f->fmt.pix_mp, fmt);
+		apr_fill_decoded(&f->fmt.pix_mp, &src, fmt);
 		return 0;
 	}
 	apr_fill_coded(&f->fmt.pix_mp, &ctx->src_fmt, ctx->raw->is444);
@@ -3096,6 +3236,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	apr_try_fmt_out(file, priv, f);
 	ctx->src_fmt = f->fmt.pix_mp;
 	if (ctx->decode) {
+		ctx->client_fmt = ctx->src_fmt;
 		ctx->raw_decode = ctx->src_fmt.pixelformat ==
 				  V4L2_PIX_FMT_PRORES_RAW;
 		ctx->source_valid = false;
@@ -3105,7 +3246,7 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		if (ctx->raw_decode)
 			apr_fill_raw_bayer(&ctx->dst_fmt);
 		else
-			apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+			apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
 		return 0;
 	}
 	ctx->raw = apr_find_raw(ctx->src_fmt.pixelformat);
@@ -3381,10 +3522,12 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
 	ctx->dst_fmt.width = info->width;
 	ctx->dst_fmt.height = info->height;
-	if (ctx->raw_decode)
+	if (ctx->raw_decode) {
 		apr_fill_raw_bayer(&ctx->dst_fmt);
-	else
-		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+	} else {
+		apr_stream_colorimetry(&ctx->src_fmt, &ctx->client_fmt, info);
+		apr_fill_decoded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw);
+	}
 }
 
 /*
@@ -3571,11 +3714,42 @@ static int apr_init_ctrls(struct apr_ctx *ctx)
 	return 0;
 }
 
+static int apr_alloc_dma(struct apr_dev *apr)
+{
+	dma_addr_t ring_dma, stats_dma;
+	void *ring, *stats;
+
+	lockdep_assert_held(&apr->vdev_lock);
+	if (apr->ring)
+		return 0;
+
+	ring = dma_alloc_coherent(apr->dev, apr->variant->ring_bytes, &ring_dma,
+				  GFP_KERNEL);
+	if (!ring)
+		return -ENOMEM;
+
+	stats = dma_alloc_coherent(apr->dev, apr->stats_size, &stats_dma, GFP_KERNEL);
+	if (!stats) {
+		dma_free_coherent(apr->dev, apr->variant->ring_bytes, ring, ring_dma);
+		return -ENOMEM;
+	}
+
+	apr->ring = ring;
+	apr->ring_dma = ring_dma;
+	apr->stats = stats;
+	apr->stats_dma = stats_dma;
+	return 0;
+}
+
 static int apr_open(struct file *file)
 {
 	struct apr_dev *apr = video_drvdata(file);
 	struct apr_ctx *ctx;
 	int ret;
+
+	guard(mutex)(&apr->vdev_lock);
+	if (!video_is_registered(video_devdata(file)))
+		return -ENODEV;
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
@@ -3593,11 +3767,19 @@ static int apr_open(struct file *file)
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		goto err_ctrls;
 	}
+	ret = apr_alloc_dma(apr);
+	if (ret)
+		goto err_m2m;
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
 
+err_m2m:
+	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 err_ctrls:
+	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->hdl);
+	kfree(ctx);
+	return ret;
 err_fh:
 	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
@@ -3612,9 +3794,9 @@ static int apr_release(struct file *file)
 	mutex_lock(&apr->vdev_lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mutex_unlock(&apr->vdev_lock);
-	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
 }
@@ -3773,7 +3955,7 @@ VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
 {
 	video_unregister_device(&apr->dec_vdev);
 	video_unregister_device(&apr->enc_vdev);
-	/* Ioctls check registration under the lock, so this fences them. */
+	/* Open and ioctls check registration under the lock, so this fences them. */
 	mutex_lock(&apr->vdev_lock);
 	mutex_unlock(&apr->vdev_lock);
 	v4l2_m2m_suspend(apr->m2m_dev);
@@ -3943,15 +4125,7 @@ static int apr_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, apr_dma_cleanup, apr);
 	if (ret)
 		return ret;
-	apr->ring = dma_alloc_coherent(dev, apr->variant->ring_bytes,
-				       &apr->ring_dma, GFP_KERNEL);
-	if (!apr->ring)
-		return -ENOMEM;
 	apr->stats_size = APR_STATS_BYTES;
-	apr->stats = dma_alloc_coherent(dev, apr->stats_size, &apr->stats_dma,
-					GFP_KERNEL);
-	if (!apr->stats)
-		return -ENOMEM;
 
 	for (i = 0; i < apr->variant->num_irqs; i++) {
 		apr->irq[i] = platform_get_irq_optional(pdev, i);
@@ -4220,7 +4394,13 @@ EXPORT_SYMBOL_IF_KUNIT(apr_kunit_queue_job);
 
 void apr_kunit_run_watchdog(struct apr_dev *apr)
 {
+	/*
+	 * With a job left, the watchdog arms itself again. That run would be on
+	 * a workqueue, where the test's static stubs do not apply.
+	 */
+	disable_delayed_work_sync(&apr->watchdog);
 	apr_watchdog(&apr->watchdog.work);
+	enable_delayed_work(&apr->watchdog);
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_run_watchdog);
 
@@ -4309,6 +4489,55 @@ unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
+
+int apr_kunit_release_with_ctrl_event(struct apr_dev *apr)
+{
+	struct apr_ctx *ctx;
+	struct file file = {};
+	struct v4l2_event_subscription sub = {
+		.type = V4L2_EVENT_CTRL,
+		.id = V4L2_CID_MPEG_VIDEO_PRORES_PROFILE,
+	};
+	int ret;
+
+	spin_lock_init(&apr->enc_vdev.fh_lock);
+	INIT_LIST_HEAD(&apr->enc_vdev.fh_list);
+	v4l2_prio_init(&apr->v4l2_dev.prio);
+	apr->enc_vdev.prio = &apr->v4l2_dev.prio;
+
+	ctx = kzalloc_obj(*ctx, GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->apr = apr;
+	ctx->file = &file;
+	apr_reset_fmts(ctx);
+	v4l2_fh_init(&ctx->fh, &apr->enc_vdev);
+
+	ret = apr_init_ctrls(ctx);
+	if (ret) {
+		v4l2_fh_exit(&ctx->fh);
+		kfree(ctx);
+		return ret;
+	}
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(apr->m2m_dev, ctx, apr_queue_init);
+	if (IS_ERR(ctx->fh.m2m_ctx)) {
+		ret = PTR_ERR(ctx->fh.m2m_ctx);
+		v4l2_fh_exit(&ctx->fh);
+		v4l2_ctrl_handler_free(&ctx->hdl);
+		kfree(ctx);
+		return ret;
+	}
+	v4l2_fh_add(&ctx->fh, &file);
+
+	ret = apr_subscribe_event(&ctx->fh, &sub);
+	if (ret) {
+		apr_release(&file);
+		return ret;
+	}
+
+	return apr_release(&file);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_release_with_ctrl_event);
 #endif
 
 static const struct of_device_id apr_of_match[] = {
@@ -4347,6 +4576,7 @@ MODULE_FIRMWARE(APRI_T6031_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6050_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8142_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8152_FIRMWARE_NAME);

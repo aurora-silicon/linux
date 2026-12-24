@@ -24,15 +24,11 @@ typedef unsigned long long u64;
 typedef long long ktime_t;
 
 #define BIT_ULL(nr) (1ULL << (nr))
-#define SMC_DARK_WAKES_MAX 128
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define SMC_DARK_WAKES_MAX 1
 #define SMC_RADIO_DARK_WAKES_MAX 8
 #define dev_info(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
-
-static bool is_power_of_2(u64 n)
-{
-	return n != 0 && (n & (n - 1)) == 0;
-}
 
 struct apple_smc_wake_reason {
 	unsigned char bit;
@@ -43,7 +39,6 @@ struct apple_smc {
 	void *dev;
 	const struct apple_smc_wake_reason *wake_reasons;
 	u64 wake_record;
-	u64 dark_wake_mask;
 	unsigned int dark_wakes;
 	unsigned int radio_dark_wakes;
 	ktime_t sleep_entry_boot;
@@ -56,6 +51,7 @@ static bool fake_radio_armed;
 static unsigned int fake_wake_irq;
 static unsigned int dark_wake_set_calls;
 static unsigned int last_dark_wake_irq;
+static unsigned int plug_wake_calls;
 
 static bool pm_dark_wake(void) { return fake_dark_wake; }
 static bool apple_sleep_wake_smc_only(void) { return fake_smc_only; }
@@ -70,6 +66,12 @@ static void pm_set_dark_wake_irq(unsigned int irq)
 	fake_dark_wake = true;
 	dark_wake_set_calls++;
 	last_dark_wake_irq = irq;
+}
+
+static void apple_sleep_plug_wake(unsigned int irq)
+{
+	plug_wake_calls++;
+	pm_set_dark_wake_irq(irq);
 }
 '''
 
@@ -88,7 +90,6 @@ int main(void)
 	/* 1. Unarmed wifibt wake stays a dark wake. */
 	memset(&smc, 0, sizeof(smc));
 	smc.wake_reasons = j714s;
-	smc.dark_wake_mask = BIT_ULL(13) | BIT_ULL(42);
 	smc.wake_record = BIT_ULL(13);
 	fake_dark_wake = false;
 	fake_smc_only = true;
@@ -106,7 +107,6 @@ int main(void)
 	/* 2. Armed WoWLAN or Bluetooth wake promotes wifibt to a full wake. */
 	memset(&smc, 0, sizeof(smc));
 	smc.wake_reasons = j714s;
-	smc.dark_wake_mask = BIT_ULL(13) | BIT_ULL(42);
 	smc.wake_record = BIT_ULL(13);
 	fake_dark_wake = false;
 	fake_smc_only = true;
@@ -118,12 +118,44 @@ int main(void)
 	assert(smc.dark_wakes == 0 && smc.radio_dark_wakes == 0);
 	cases++;
 
-	/* 3. Unrelated dark-wake reason (USB-C_plug) still dark-wakes while radio wake is armed. */
+	assert(plug_wake_calls == 0);
+
+	/*
+	 * 3. USB-C_plug still dark-wakes while radio wake is armed, but only until a port
+	 * controller reports a cable.
+	 */
 	smc.wake_record = BIT_ULL(42);
 	apple_smc_dark_wake(&smc);
 	assert(fake_dark_wake);
 	assert(dark_wake_set_calls == 1);
+	assert(plug_wake_calls == 1);
 	assert(smc.dark_wakes == 1 && smc.radio_dark_wakes == 0);
+	cases++;
+
+	/* 4. The next wake in a row is a full one, even for wifibt with its higher limit. */
+	smc.wake_record = BIT_ULL(13);
+	fake_dark_wake = false;
+	fake_radio_armed = false;
+	dark_wake_set_calls = 0;
+	apple_smc_dark_wake(&smc);
+	assert(!fake_dark_wake);
+	assert(dark_wake_set_calls == 0);
+	cases++;
+
+	/* 5. The lid, two reasons at once, or a board that names none: a full wake. */
+	memset(&smc, 0, sizeof(smc));
+	smc.wake_reasons = j714s;
+	smc.wake_record = BIT_ULL(8);
+	apple_smc_dark_wake(&smc);
+	smc.wake_record = BIT_ULL(13) | BIT_ULL(42);
+	apple_smc_dark_wake(&smc);
+	smc.wake_reasons = &j714s[3];
+	smc.wake_record = BIT_ULL(42);
+	apple_smc_dark_wake(&smc);
+	smc.wake_record = 0;
+	apple_smc_dark_wake(&smc);
+	assert(!fake_dark_wake);
+	assert(smc.dark_wakes == 0);
 	cases++;
 
 	printf("%u macsmc dark-wake radio controls passed\n", cases);
@@ -139,6 +171,7 @@ def main():
     args = parser.parse_args()
     source = (ROOT / 'drivers/mfd/macsmc.c').read_text()
     body = (function(source, 'apple_smc_wake_reason_bit') +
+            function(source, 'apple_smc_woken_for') +
             function(source, 'apple_smc_dark_wake'))
     if args.mutation == 'ignore-radio-armed':
         old = '\tif (is_radio && apple_sleep_radio_wake_armed())\n\t\treturn;\n'

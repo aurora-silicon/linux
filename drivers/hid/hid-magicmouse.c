@@ -397,7 +397,7 @@ struct effect_job {
  * @query_dimensions: Whether to query and update dimensions on first open
  * @mtp_tp26: Whether the MTP trackpad sends the Trackpad26 frame format.
  * @tp26_button: Button state of the last Trackpad26 frame.
- * @mtp_c1fe: Whether the MTP trackpad sends the J700 C1FE report layout.
+ * @mtp_c1fe: Whether the MTP trackpad sends the C1FE report layout.
  * @mtp_tool_res: Tool ellipse units per mm in the raw report, zero if unknown.
  * @mtp_paths: Slot matching method for an unconfigured contact sequence.
  * @mtp_touch_states: The controller declares stable path IDs and touch states.
@@ -847,6 +847,14 @@ static int __magicmouse_raw_event_usb(struct hid_device *hdev,
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
 	int x = 0, y = 0, ii, clicks = 0, npoints;
+
+	/*
+	 * This driver also binds interfaces that hid-input does not create an
+	 * input device for, so msc->input can legitimately be NULL here. Leave
+	 * their reports to the generic HID paths instead of dereferencing it.
+	 */
+	if (!input)
+		return 0;
 
 	/* Protect against zero sized recursive calls from DOUBLE_REPORT_ID */
 	if (size < 1)
@@ -1699,6 +1707,10 @@ static int magicmouse_event(struct hid_device *hdev, struct hid_field *field,
 		struct hid_usage *usage, __s32 value)
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
+
+	if (!msc || !msc->input)
+		return 0;
+
 	if ((msc->input->id.product == USB_DEVICE_ID_APPLE_MAGICMOUSE2 ||
 	     msc->input->id.product == USB_DEVICE_ID_APPLE_MAGICMOUSE2_USBC) &&
 	    field->report->id == MOUSE2_REPORT_ID) {
@@ -3304,7 +3316,12 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
 	return 0;
 }
 
-static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+/*
+ * Stop everything of ours that queues work on the haptics workqueue. To be
+ * called before hid_hw_stop(): unregistering the input device destroys its
+ * force feedback device, and apple_taptic_destroy() the workqueue with it.
+ */
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
 {
 	if (!msc->haptics)
 		return;
@@ -3316,11 +3333,18 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 	magicmouse_cancel_clicks(msc);
 	cancel_work_sync(&msc->haptic_deep_work);
 	cancel_work_sync(&msc->haptic_deep_release_work);
+}
+
+static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
+{
+	if (!msc->haptics)
+		return;
+
+	magicmouse_quiesce_haptics(msc);
 
 	/*
-	 * Tear the force feedback device down while msc is still valid: an
-	 * open evdev fd would otherwise run it from input_dev_release() after
-	 * devres has freed the driver state.
+	 * Unregistering the input device has destroyed its force feedback
+	 * device. This covers an input device that was never registered.
 	 */
 	if (msc->haptics->input_dev) {
 		input_ff_destroy(msc->haptics->input_dev);
@@ -3343,6 +3367,10 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc,
 	return 0;
 }
 
+static void magicmouse_quiesce_haptics(struct magicmouse_sc *msc)
+{
+}
+
 static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 {
 }
@@ -3359,7 +3387,9 @@ static void magicmouse_parse_mtp_dt(struct magicmouse_sc *msc, struct device_nod
 	    resolution > 0 && resolution <= S16_MAX)
 		msc->mtp_tool_res = resolution;
 
-	msc->mtp_c1fe = of_device_is_compatible(np, "apple,j700-multitouch");
+	/* Older device trees have only the second name. */
+	msc->mtp_c1fe = of_device_is_compatible(np, "apple,c1fe-multitouch") ||
+			of_device_is_compatible(np, "apple,j700-multitouch");
 	msc->mtp_touch_states = of_property_read_bool(np, "apple,touch-states");
 }
 
@@ -3386,7 +3416,7 @@ static int magicmouse_probe(struct hid_device *hdev,
 	    hdev->type != HID_TYPE_SPI_MOUSE)
 		return -ENODEV;
 
-	msc = devm_kzalloc(&hdev->dev, sizeof(*msc), GFP_KERNEL);
+	msc = devm_kzalloc_obj(&hdev->dev, *msc);
 	if (msc == NULL) {
 		hid_err(hdev, "can't alloc magicmouse descriptor\n");
 		return -ENOMEM;
@@ -3577,6 +3607,7 @@ err_stop_hw:
 	    is_usb_magictrackpad2(id->vendor, id->product))
 		timer_delete_sync(&msc->battery_timer);
 
+	magicmouse_quiesce_haptics(msc);
 	hid_hw_stop(hdev);
 	magicmouse_teardown_haptics(msc);
 
@@ -3592,6 +3623,7 @@ static void magicmouse_remove(struct hid_device *hdev)
 		if (is_usb_magicmouse2(hdev->vendor, hdev->product) ||
 		    is_usb_magictrackpad2(hdev->vendor, hdev->product))
 			timer_delete_sync(&msc->battery_timer);
+		magicmouse_quiesce_haptics(msc);
 	}
 
 	hid_hw_stop(hdev);
@@ -4366,6 +4398,33 @@ static void test_mtp_contact_properties(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
 }
 
+static void check_mtp_c1fe(struct kunit *test, const char *names, int length, bool c1fe)
+{
+	struct property compatible = {
+		.name = "compatible", .length = length, .value = (void *)names,
+	};
+	struct device_node node = { .properties = &compatible };
+	struct magicmouse_sc *msc;
+
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	magicmouse_parse_mtp_dt(msc, &node);
+	KUNIT_EXPECT_EQ_MSG(test, msc->mtp_c1fe, c1fe, "%s", names);
+}
+
+static void test_mtp_c1fe_compatible(struct kunit *test)
+{
+	static const char both[] = "apple,c1fe-multitouch\0apple,j700-multitouch";
+	static const char current_name[] = "apple,c1fe-multitouch";
+	static const char older_name[] = "apple,j700-multitouch";
+	static const char other[] = "apple,other-multitouch";
+
+	check_mtp_c1fe(test, both, sizeof(both), true);
+	check_mtp_c1fe(test, current_name, sizeof(current_name), true);
+	check_mtp_c1fe(test, older_name, sizeof(older_name), true);
+	check_mtp_c1fe(test, other, sizeof(other), false);
+}
+
 static void check_mtp_light_palm_landing(struct kunit *test, u16 legacy)
 {
 	/* An older DTB must not override the common two-report rule. */
@@ -4617,6 +4676,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
 #if IS_ENABLED(CONFIG_OF)
 	KUNIT_CASE(test_mtp_contact_properties),
+	KUNIT_CASE(test_mtp_c1fe_compatible),
 	KUNIT_CASE(test_mtp_light_palm_landing),
 	KUNIT_CASE(test_mtp_legacy_high_floor),
 	KUNIT_CASE(test_mtp_default_landing),

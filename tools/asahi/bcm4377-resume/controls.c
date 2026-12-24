@@ -39,6 +39,7 @@ int main(int argc,char **argv) {
 	active = &b;
 	pci.data = &b;
 	pthread_mutex_init(&b.resume_lock, NULL);
+	pthread_mutex_init(&b.sleep_lock, NULL);
 	pthread_mutex_init(&b.acl_d2h_ring.lock, NULL);
 	pthread_mutex_init(&b.acl_h2d_ring.lock, NULL);
 	pthread_mutex_init(&b.sco_d2h_ring.lock, NULL);

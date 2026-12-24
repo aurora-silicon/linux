@@ -31,7 +31,10 @@ pub(crate) const FRAGMENT_JOB_PARAMETERS3: usize = 0x4b8;
 /// Sub-allocations inside a render command slot buffer.
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
+pub(crate) const FS_BARRIER_AT: usize = 0xf80;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+
+const _: () = assert!(FS_BARRIER_AT + OWN_BARRIER_SIZE <= abi::COMMAND_STRIDE);
 
 /// 13.5 offset of the sampler array (encoder_params), where the 27.2 +0x10 band starts.
 const FRAG_SAMPLERS13: usize = 0x8ac;
@@ -266,6 +269,11 @@ pub(crate) struct Attachments {
     pub(crate) count: u8,
 }
 
+pub(crate) static EMPTY_ATTACHMENTS: Attachments = Attachments {
+    bytes: [0; 0x100],
+    count: 0,
+};
+
 impl Default for Attachments {
     fn default() -> Self {
         Self {
@@ -298,6 +306,29 @@ const fn align_up(a: u32, b: u32) -> u32 {
     (a + b - 1) & !(b - 1)
 }
 
+/// Encodes a firmware opcode-4 stamp dependency barrier record (64 bytes).
+///
+/// The caller must zero `record[..OWN_BARRIER_SIZE]` before calling so reserved
+/// words remain zeroed across command-pool slot reuse.
+pub(crate) fn encode_barrier(
+    record: &mut [u8],
+    wait_fw_stamp: u64,
+    wait_target: u32,
+    wait_slot: u32,
+    own_target: u32,
+) -> Result<(), EncodeError> {
+    if record.len() < OWN_BARRIER_SIZE {
+        return Err(EncodeError::BufferTooSmall);
+    }
+    put32(record, 0x00, 4);
+    put64(record, 0x04, wait_fw_stamp);
+    put64(record, 0x0c, wait_fw_stamp);
+    put32(record, 0x14, wait_target);
+    put32(record, 0x20, wait_slot);
+    put32(record, 0x24, own_target);
+    Ok(())
+}
+
 /// Encodes the G14 stamp dependency queued on the fragment queue immediately before RunFragment.
 pub(crate) fn encode_own_barrier(
     record: &mut [u8],
@@ -305,16 +336,7 @@ pub(crate) fn encode_own_barrier(
     ta_target: u32,
     fs_target: u32,
 ) -> Result<(), EncodeError> {
-    if record.len() < OWN_BARRIER_SIZE {
-        return Err(EncodeError::BufferTooSmall);
-    }
-    put32(record, 0x00, 4);
-    put64(record, 0x04, ta.fw_stamp);
-    put64(record, 0x0c, ta.fw_stamp);
-    put32(record, 0x14, ta_target);
-    put32(record, 0x20, ta.slot);
-    put32(record, 0x24, fs_target);
-    Ok(())
+    encode_barrier(record, ta.fw_stamp, ta_target, ta.slot, fs_target)
 }
 
 /// Encodes a parameter-buffer Rebuild (op 6) or Grow (op 5) record.

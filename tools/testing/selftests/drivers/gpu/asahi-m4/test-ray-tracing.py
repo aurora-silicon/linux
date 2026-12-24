@@ -485,7 +485,7 @@ fn render_refs() -> (encode::RenderRefs, encode::PassRefs, uapi::drm_asahi_cmd_r
 #[test]
 fn render_stage_words_land_in_the_ta_and_fs_register_slots_only() {
     let (r, p, u) = render_refs();
-    let geo = encode::Geometry::new(&u, p.heap_gva);
+    let geo = encode::Geometry::new_for(&u, p.heap_gva, 1, 16);
     let ta_rt = |words: &StageRt, layout: &ta::Layout| {
         let mut w = [0xa5; ta::WORK_SIZE]; let mut q = [0xa5; ta::SEQ_SIZE];
         encode::encode_ta_rt(layout, &r, &p, &u, &[0; 4], 1, 0x100, &geo, None, words, &mut w, &mut q); (w, q)

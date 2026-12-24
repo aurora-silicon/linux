@@ -2902,7 +2902,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
-	u8 join_mode = (board && board->scan_tlvs) ? 5 : 0;
+	u8 join_mode = board ? board->join_mode : 0;
 	u8 roaming = 0;
 	u8 password[2 + SAE_PASSWORD_MAX_LEN];
 	int ret = 0, offset, band, fw_cipher = CONNECT_CIPHER_NONE;
@@ -5718,9 +5718,9 @@ int centauri_wifi_register(struct centauri *c)
 			    &wifi->system_caps_blob);
 	debugfs_create_file("data_stats", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &data_stats_fops);
-	rtnl_lock();
+	wiphy_lock(wifi->wiphy);
 	channels_apply(wifi);
-	rtnl_unlock();
+	wiphy_unlock(wifi->wiphy);
 	wifi_hint_country(wifi);
 	wifi->wdev.wiphy = wifi->wiphy;
 	wifi->wdev.iftype = NL80211_IFTYPE_STATION;

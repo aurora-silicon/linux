@@ -260,6 +260,19 @@ impl TpcGeometry {
     pub(crate) fn holds(&self, layout: &SksmTargetLayout, is_m5: bool) -> bool {
         layout.tpc <= self.tpc && (!is_m5 || layout.segment <= self.segment)
     }
+
+    /// Whether `self` strictly grows `current` without shrinking any active dimension.
+    /// Checking both `tpc` and `segment` when `has_gtp` is set keeps `self.geometry`
+    /// component-wise monotonic even if a caller ever passes a non-dominating plan.
+    pub(crate) const fn strictly_covers(&self, current: &Self, has_gtp: bool) -> bool {
+        if has_gtp {
+            self.tpc >= current.tpc
+                && self.segment >= current.segment
+                && (self.tpc > current.tpc || self.segment > current.segment)
+        } else {
+            self.tpc > current.tpc
+        }
+    }
 }
 
 /// M5 compute graphs' default pools, in the canonical range every M5 VM keeps from user binds
@@ -1087,24 +1100,27 @@ impl SksmTargets {
         busy: Option<u32>,
         discard_out: &mut KVec<GrownObj>,
     ) {
+        kernel::warn_on!(busy.is_some() && alloc.retired_buf.capacity() < self.retired.len() + 2);
+        kernel::warn_on!(discard_out.capacity().saturating_sub(discard_out.len()) < 3);
+
         if busy.is_some() && alloc.retired_buf.capacity() >= self.retired.len() + 2 {
             let mut new_retired = core::mem::take(&mut alloc.retired_buf);
             for item in self.retired.drain_all() {
                 if let Err(PushError(item)) = new_retired.push_within_capacity(item) {
+                    kernel::warn_on!(true);
                     core::mem::forget(item.0);
                 }
             }
             self.retired = new_retired;
         }
         if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
-            let need_tpc = geometry.bytes(self.has_gtp) > self.geometry.bytes(self.has_gtp);
-            if need_tpc {
+            if geometry.strictly_covers(&self.geometry, self.has_gtp) {
                 if let Some(old) = self.tpc.replace(obj) {
                     self.retire_noalloc(old, busy, discard_out);
                 }
                 self.geometry = geometry;
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
         }
         if let (Some(stride), Some(obj)) = (alloc.stride, alloc.records.take()) {
@@ -1114,15 +1130,25 @@ impl SksmTargets {
                 }
                 self.stride = stride;
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
         }
         if let Some(obj) = alloc.meta.take() {
             if self.per_render_meta && self.meta.is_none() {
                 self.meta = Some(obj);
             } else {
-                let _ = discard_out.push_within_capacity(obj);
+                Self::push_discard_or_forget(discard_out, obj);
             }
+        }
+    }
+
+    /// Push an unconsumed or retired `GrownObj` onto `discard_out` for off-lock `discard(vm)`.
+    /// If `discard_out` ever lacks capacity, WARN and leak instead of running `GrownObj`'s drop
+    /// while its GPU UAT PTEs are still mapped.
+    fn push_discard_or_forget(discard_out: &mut KVec<GrownObj>, obj: GrownObj) {
+        if let Err(PushError(obj)) = discard_out.push_within_capacity(obj) {
+            kernel::warn_on!(true);
+            core::mem::forget(obj);
         }
     }
 
@@ -1135,14 +1161,11 @@ impl SksmTargets {
         match busy {
             Some(st) => {
                 if let Err(PushError((obj, _))) = self.retired.push_within_capacity((old, st)) {
+                    kernel::warn_on!(true);
                     core::mem::forget(obj);
                 }
             }
-            None => {
-                if let Err(PushError(obj)) = discard_out.push_within_capacity(old) {
-                    core::mem::forget(obj);
-                }
-            }
+            None => Self::push_discard_or_forget(discard_out, old),
         }
     }
 
@@ -1227,6 +1250,141 @@ pub(crate) mod tvb {
         pub(crate) growth: Arc<Mutex<Growth>>,
     }
 
+    /// The words of a heap that say how large it is and how far firmware has used it.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct HeapWords {
+        pub(crate) pages: u32,
+        pub(crate) producer: u32,
+        pub(crate) consumer: u32,
+        pub(crate) last_page: u32,
+        pub(crate) total: u32,
+        pub(crate) committed: u32,
+        pub(crate) read: u32,
+        pub(crate) peak_pages: u32,
+        pub(crate) reset: u32,
+    }
+
+    fn pb_word(pb: &FwObj, off: usize) -> u32 {
+        if pb.cpu.is_null() || off % 4 != 0 || off + 4 > pb.size {
+            return 0;
+        }
+        // SAFETY: an aligned word inside the allocation, which `pb` keeps alive.
+        unsafe { u32::from_le(core::ptr::read_volatile(pb.cpu.add(off).cast())) }
+    }
+
+    impl HeapWords {
+        pub(crate) fn read(pb: &FwObj, layout: cmd::PbLayout) -> Self {
+            let control = layout.control_off();
+            if pb.cpu.is_null() || control + 0x80 > pb.size {
+                return Self::default();
+            }
+            shim::flush_inval_range(pb.cpu, 0xc0);
+            // SAFETY: the control words end inside the allocation, checked above.
+            shim::flush_inval_range(unsafe { pb.cpu.add(control) }, 0x80);
+            let w = |off| pb_word(pb, off);
+            Self {
+                pages: w(0x34),
+                producer: w(0x3c),
+                consumer: w(0x40),
+                last_page: w(0x54),
+                total: w(control),
+                committed: w(control + 4),
+                read: w(control + 8),
+                peak_pages: w(control + 0x40),
+                reset: w(control + 0x60),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) enum HeapEventKind {
+        #[default]
+        Bind,
+        FirmwareGrow,
+        IdleGrow,
+        Shrink,
+        Reclaim,
+        Close,
+    }
+
+    /// One change of a heap. `words` are read after the change, except at `Close`, where they are
+    /// what the last owner left. `added` is the number of block table slots written.
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct HeapEvent {
+        pub(crate) at_ns: u64,
+        pub(crate) took_us: u32,
+        pub(crate) pair: u8,
+        pub(crate) kind: HeapEventKind,
+        pub(crate) blocks: u16,
+        pub(crate) added: u16,
+        pub(crate) granted: bool,
+        pub(crate) words: HeapWords,
+    }
+
+    /// The last heap changes of the device, for the report of a GPU page fault.
+    pub(crate) struct HeapHistory {
+        pub(crate) events: [HeapEvent; Self::LEN],
+        pub(crate) next: usize,
+    }
+
+    impl HeapHistory {
+        pub(crate) const LEN: usize = 64;
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new() -> Self {
+            Self {
+                events: [HeapEvent::default(); Self::LEN],
+                next: 0,
+            }
+        }
+
+        pub(crate) fn push(&mut self, event: HeapEvent) {
+            self.events[self.next % Self::LEN] = event;
+            self.next = self.next.wrapping_add(1);
+        }
+
+        /// Copies the last events of `pair` to `out`, newest first, and returns their number.
+        pub(crate) fn last(&self, pair: usize, out: &mut [HeapEvent]) -> usize {
+            let mut n = 0;
+            for back in 1..=self.next.min(Self::LEN) {
+                let event = self.events[(self.next - back) % Self::LEN];
+                if n == out.len() {
+                    break;
+                }
+                if usize::from(event.pair) == pair {
+                    out[n] = event;
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
+
+    /// The parts of a heap that a page fault report prints besides `HeapWords`.
+    pub(crate) struct HeapTables {
+        /// Block table slots from two before `read`.
+        pub(crate) at_read: [u32; 8],
+        /// Block table slots from four before `total`.
+        pub(crate) at_total: [u32; 8],
+        /// The page list entries of the last block that the header counts.
+        pub(crate) last_pages: [u32; 16],
+    }
+
+    impl HeapTables {
+        pub(crate) fn read(pb: &FwObj, layout: cmd::PbLayout, words: &HeapWords) -> Self {
+            let slot = |i: usize| pb_word(pb, layout.blocks_off() + i % layout.slots * 8);
+            let from = |at: u32, back: usize| at as usize % layout.slots + layout.slots - back;
+            let list = (words.last_page as usize & !15).min(layout.page_bytes / 4 - 16);
+            Self {
+                at_read: core::array::from_fn(|i| slot(from(words.read, 2) + i)),
+                at_total: core::array::from_fn(|i| slot(from(words.total, 4) + i)),
+                last_pages: core::array::from_fn(|i| {
+                    pb_word(pb, layout.pages_off + (list + i) * 4)
+                }),
+            }
+        }
+    }
+
     /// The first two PB descriptors are reserved. Pair numbers are independent of pool slots.
     pub(crate) fn pair(slot: u32) -> Option<usize> {
         let index = slot.checked_sub(2)? as usize;
@@ -1248,6 +1406,7 @@ pub(crate) mod tvb {
     }
 
     impl Layout {
+        #[cfg(CONFIG_KUNIT = "y")]
         pub(crate) fn new(pb: cmd::PbLayout) -> Self {
             Self::new_for(pb, false)
         }
@@ -1478,6 +1637,11 @@ pub(crate) mod tvb {
     }
 
     impl Prepared<'_> {
+        /// Blocks before this growth and the number of slots it writes.
+        pub(crate) fn step(&self) -> (usize, usize) {
+            (self.blocks, self.n)
+        }
+
         /// Called only for the still registered binding, with the growth lock, kick gate
         /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
         pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
@@ -1517,6 +1681,26 @@ pub(crate) mod tvb {
         use super::*;
 
         #[test]
+        fn test_heap_history_keeps_the_newest_per_pair() {
+            let mut history = HeapHistory::new();
+            let mut out = [HeapEvent::default(); 4];
+            assert_eq!(history.last(0, &mut out), 0);
+            for i in 0..HeapHistory::LEN + 10 {
+                history.push(HeapEvent {
+                    at_ns: i as u64,
+                    pair: (i % 3) as u8,
+                    ..Default::default()
+                });
+            }
+            let newest = (HeapHistory::LEN + 9) as u64;
+            assert_eq!(history.last(newest as usize % 3, &mut out), 4);
+            for (i, event) in out.iter().enumerate() {
+                assert_eq!(event.at_ns, newest - 3 * i as u64);
+            }
+            assert_eq!(history.last(7, &mut out), 0);
+        }
+
+        #[test]
         fn test_tvb_firmware_step_and_commit_race() {
             for m5 in [true, false] {
                 let pb = cmd::PbLayout::new(m5, 24 << 30);
@@ -1530,5 +1714,45 @@ pub(crate) mod tvb {
             assert_eq!(commit_action(48, 48), CommitAction::Install);
             assert_eq!(commit_action(40, 48), CommitAction::Stale);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_target_growth)]
+mod target_growth_tests {
+    use super::*;
+
+    #[test]
+    fn test_tpc_geometry_strictly_covers_no_shrink() {
+        let base = TpcGeometry {
+            tpc: 0x8_0000,
+            segment: 0x1_0000,
+        };
+        let wider_tpc = TpcGeometry {
+            tpc: 0x20_0000,
+            segment: 0x1_0000,
+        };
+        let wider_seg = TpcGeometry {
+            tpc: 0x8_0000,
+            segment: 0x2_0000,
+        };
+        let both = TpcGeometry {
+            tpc: 0x20_0000,
+            segment: 0x2_0000,
+        };
+
+        assert!(wider_tpc.strictly_covers(&base, true));
+        assert!(wider_seg.strictly_covers(&base, true));
+        assert!(!base.strictly_covers(&base, true));
+        // Total bytes of `wider_seg` exceed `wider_tpc`, but installing `wider_seg` over
+        // `wider_tpc` would shrink `tpc` from 2 MiB to 512 KiB.
+        assert!(wider_seg.bytes(true) > wider_tpc.bytes(true));
+        assert!(!wider_seg.strictly_covers(&wider_tpc, true));
+        assert!(!wider_tpc.strictly_covers(&wider_seg, true));
+        assert!(both.strictly_covers(&wider_tpc, true));
+        assert!(both.strictly_covers(&wider_seg, true));
+
+        // Without GTP (G17P), only `tpc` matters.
+        assert!(wider_tpc.strictly_covers(&base, false));
+        assert!(!wider_seg.strictly_covers(&base, false));
     }
 }

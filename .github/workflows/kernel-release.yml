@@ -46,6 +46,7 @@ on:
       - '.github/scripts/kernel-release-stage-arch.sh'
       - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
+      - '.github/oci-cache/**'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
     - cron: '30 15 * * *'
@@ -56,6 +57,10 @@ on:
         type: choice
         options: [none, edge, nightly]
         default: none
+      cross:
+        description: 'Cross-compile on x86 like the test builds (publish: none only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +74,7 @@ concurrency:
 env:
   LLVM_VERSION: '22.1.6'
   LLVM_SHA256: 'b67817634e8e1c2632dfc056af14d61b94f8e6502f4e557560eea227aa22ce37'
+  LLVM_X64_SHA256: 'c5ac8ef89ca39d30cb32e9b83772f995dd891c685ebc188d593c943a64d5f8b5'
   RUST_VERSION: '1.97.1'
   BINDGEN_VERSION: '0.73.2'
   PAHOLE_VERSION: 'v1.31'
@@ -93,6 +99,7 @@ jobs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
       build: ${{ steps.plan.outputs.build }}
+      native: ${{ steps.plan.outputs.native }}
       localversion: ${{ steps.plan.outputs.localversion }}
       pkgbase: ${{ steps.plan.outputs.pkgbase }}
       smoke_shards: '[0,1,2,3,4,5,6,7,8,9,10,11]'
@@ -106,6 +113,9 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PUBLISH: ${{ inputs.publish }}
+          CROSS: ${{ inputs.cross }}
+          BOOT_SHA: ${{ vars.AURORA_EDGE_J473_BOOT_SHA }}
+          GPU_SHA: ${{ vars.AURORA_EDGE_J413_GPU_SHA }}
         run: |
           set -euo pipefail
           build=true
@@ -155,7 +165,19 @@ jobs:
           nightly) lv=-aurora-nightly; pkg=linux-aurora-nightly-bin ;;
           *) lv=-aurora-ci; pkg=linux-aurora-ci-bin ;;
           esac
+          # A kernel that can be published is always built on arm64. Pull
+          # requests and main commits that are not cleared for Edge are test
+          # builds, which may be cross-compiled. So may a manual build that
+          # asks for it; others go on lab Macs and stay on arm64.
+          native=true
+          case "$EVENT:$channel" in
+          pull_request:none) native=false ;;
+          push:edge)
+            if [ "$sha" != "$BOOT_SHA" ] || [ "$sha" != "$GPU_SHA" ]; then native=false; fi ;;
+          workflow_dispatch:none) if [ "$CROSS" = true ]; then native=false; fi ;;
+          esac
           {
+            echo "native=$native"
             echo "channel=$channel"; echo "sha=$sha"; echo "build=$build"
             echo "localversion=$lv"; echo "pkgbase=$pkg"
           } | tee -a "$GITHUB_OUTPUT"
@@ -164,12 +186,23 @@ jobs:
     needs: plan
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      packed: ${{ steps.packed.outcome == 'success' && steps.registry.outputs.image || '' }}
+    permissions:
+      attestations: read
+      contents: read
+      packages: read
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
+    # Test builds are cross-compiled on x86 while AURORA_TEST_KERNELS_X64 is on.
+    # Their headers package holds x86 programs, so it can't build modules on a Mac.
+    # Every other build, and every build while it is off, runs on arm64:
+    # Ubicloud with AURORA_UBICLOUD_ARM64 on, else Namespace.
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+          (needs.plan.outputs.native == 'false' && vars.AURORA_TEST_KERNELS_X64 == 'on' && 'do-aurora-x64-16x32' ||
+           vars.AURORA_UBICLOUD_ARM64 == 'on' && 'ubicloud-standard-30-arm' ||
+           'nscloud-ubuntu-24.04-arm64-32x64') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
@@ -198,6 +231,12 @@ jobs:
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             ccache cpio kmod rsync zstd xz-utils python3 \
             fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            # The arm64 C library keeps CONFIG_CC_CAN_LINK, and so the
+            # configuration, as in a native build.
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+              build-essential curl git libxml2 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          fi
           command -v hexdump
           command -v makepkg
           command -v pacman
@@ -228,9 +267,14 @@ jobs:
           scratch="$(mktemp -d "$RUNNER_TEMP/kernel-toolchain.XXXXXX")"
           trap 'rm -rf -- "$scratch"' EXIT
           mkdir -p "$tc/llvm"
+          case "$RUNNER_ARCH" in
+          ARM64) arch=ARM64 sha256=$LLVM_SHA256 ;;
+          X64) arch=X64 sha256=$LLVM_X64_SHA256 ;;
+          *) echo "::error::no toolchain for $RUNNER_ARCH"; exit 1 ;;
+          esac
           curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-ARM64.tar.xz"
-          printf '%s  %s\n' "$LLVM_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-$arch.tar.xz"
+          printf '%s  %s\n' "$sha256" "$scratch/llvm.tar.xz" | sha256sum -c -
           # The whole release is 11.8 GB. Unpack only what the kernel build and
           # bindgen use (about 1 GB); tar fails if a pattern matches nothing.
           tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
@@ -247,9 +291,39 @@ jobs:
             bindgen-cli --version "$BINDGEN_VERSION"
 
       # Restore only compiler objects. Each build still creates its own output
-      # tree and module signing key. Only successful main pushes seed later runs.
+      # tree and module signing key. The registry has no 10 GB limit, so it holds a
+      # cache for each architecture, and save-objects replaces one as soon as a build
+      # finds it out of date. Only a cache that this workflow attested on main is
+      # used. Without one, a build on main compiles everything and stores the result.
+      - name: Restore kernel compiler objects from the registry
+        id: registry
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/aurora-silicon/linux-build-cache:kernel-${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          gh --version || true
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          # The commit to build can be older than this script.
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/oci-cache/oci-cache?ref=$GITHUB_WORKFLOW_SHA" > "$RUNNER_TEMP/oci-cache"
+          # timeout-minutes ends only this shell. The download would go on beside the build.
+          timeout 9m python3 "$RUNNER_TEMP/oci-cache" restore "$IMAGE" "$RUNNER_TEMP/kernel-ccache" \
+            --repo "$GITHUB_REPOSITORY" --workflow kernel-release.yml --source-ref refs/heads/main || {
+            echo "::warning::no compiler objects from the registry (exit $?)"
+            rm -rf "${RUNNER_TEMP:?}"/kernel-ccache.restore.*
+          }
+          if [ -d "$RUNNER_TEMP/kernel-ccache" ]; then echo "restored=true" >> "$GITHUB_OUTPUT"; fi
+
+      # Nothing stores this cache any more. It only helps test builds until the
+      # registry has one. Nobody attests it, so main, whose objects are attested for
+      # later builds, and arm64 builds, which can be published, never use it.
       - name: Restore kernel compiler objects
         id: objects
+        if: steps.registry.outputs.restored != 'true' && github.ref != 'refs/heads/main' && needs.plan.outputs.native != 'true'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/kernel-ccache
@@ -259,6 +333,7 @@ jobs:
             kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
 
       - name: Build
+        id: compile
         env:
           CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
           CCACHE_MAXSIZE: 5G
@@ -287,6 +362,13 @@ jobs:
           ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           ccache --show-stats
+          # A change to a common header makes nearly all objects new. Until the cache
+          # has them, every later build compiles them again: 35 to 45 minutes, not 12.
+          ccache --print-stats | awk '
+            $1 == "cache_miss" { miss = $2 }
+            $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hit += $2 }
+            END { print "outdated=" (miss * 20 > hit + miss ? "true" : "false") }' | tee -a "$GITHUB_OUTPUT"
+          echo "seconds=$SECONDS" >> "$GITHUB_OUTPUT"
           df -h /
 
       - id: upload
@@ -297,12 +379,73 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save kernel compiler objects from main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      - name: Pack the compiler objects if over 5 % of them are new
+        id: pack
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.compile.outputs.outdated == 'true'
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          BUILD_SECONDS: ${{ steps.compile.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          # Hits refresh an object's timestamp, so this keeps what this build used.
+          ccache --evict-older-than "$((BUILD_SECONDS + 600))s"
+          python3 "$RUNNER_TEMP/oci-cache" pack "$CCACHE_DIR" "$RUNNER_TEMP/kernel-ccache-packed"
+          test -f "$RUNNER_TEMP/kernel-ccache-packed/manifest.json"
+      - name: Hand the packed objects to save-objects
+        id: packed
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: ${{ steps.objects.outputs.cache-primary-key }}
+          name: kernel-ccache-${{ runner.arch }}
+          path: ${{ runner.temp }}/kernel-ccache-packed/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+
+  # The build runs the kernel's own scripts, so it may only read the registry. This
+  # job can write to it, and runs nothing from the repository except oci-cache.
+  save-objects:
+    needs: build
+    if: ${{ !cancelled() && needs.build.outputs.packed != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Without it, later builds are only slower. That is no reason to fail this one.
+    continue-on-error: true
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/oci-cache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernel-ccache-*
+          merge-multiple: true
+          path: packed
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: packed/manifest.json
+      - name: Save the compiler objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.build.outputs.packed }}
+        run: |
+          set -euo pipefail
+          .github/oci-cache/oci-cache push packed "$IMAGE"
+          # Keep both tags and the last two they replaced: a running build may still
+          # download one of those.
+          versions=orgs/aurora-silicon/packages/container/linux-build-cache/versions
+          gh api "$versions?per_page=100" \
+            -q '[.[] | select(.metadata.container.tags == [])] | sort_by(.updated_at) | reverse | .[2:][].id' |
+            while read -r id; do gh api -X DELETE "$versions/$id" || echo "version $id is still there"; done
 
   smoke-shard:
     needs: [plan, build]
@@ -310,7 +453,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.smoke_shards) }}
+        # Three guests of four CPUs per machine. Together these are the guests
+        # of smoke_shards; the smoke gate fails if one is missing.
+        guests: ['0 1 2', '3 4 5', '6 7 8', '9 10 11']
     outputs:
       part_0: ${{ steps.receipt.outputs.part_0 }}
       part_1: ${{ steps.receipt.outputs.part_1 }}
@@ -324,8 +469,11 @@ jobs:
       part_9: ${{ steps.receipt.outputs.part_9 }}
       part_10: ${{ steps.receipt.outputs.part_10 }}
       part_11: ${{ steps.receipt.outputs.part_11 }}
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 180
+    # The guests are emulated, so they need no arm64 host. GitHub's arm64
+    # runners are shared by every repository; these jobs took 40% of their time.
+    # Not Namespace's arm64: guests run 2-3x slower there and tests time out.
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -349,45 +497,101 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
-      - name: Install QEMU
+      - name: Install packages
         run: |
-          if [ -d /etc/apt/sources.list.d ]; then
-            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
-          fi
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio
-          qemu-system-aarch64 --version
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            zstd cpio curl xz-utils build-essential ninja-build pkg-config python3-venv \
+            flex bison libglib2.0-dev libpixman-1-dev
 
-      - name: Boot under QEMU and load this partition
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/smoke-tools
+          key: kernel-smoke-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/kernel-smoke-tools.sh') }}
+
+      - name: Build QEMU unless it is cached
+        run: .github/scripts/kernel-smoke-tools.sh ~/smoke-tools
+
+      - id: guests
         env:
-          SMOKE_SHARDS: ${{ strategy.job-total }}
-          SMOKE_SHARD_INDEX: ${{ matrix.shard }}
+          GUESTS: ${{ matrix.guests }}
+        run: |
+          read -r g0 g1 g2 <<<"$GUESTS"
+          printf 'g0=%s\ng1=%s\ng2=%s\n' "$g0" "$g1" "$g2" >> "$GITHUB_OUTPUT"
+
+      - name: Boot under QEMU and load these partitions
+        env:
+          MATRIX: ${{ needs.plan.outputs.smoke_shards }}
+          GUESTS: ${{ matrix.guests }}
           REVISION: ${{ needs.plan.outputs.sha }}
         run: |
           test "$(cat dist/source.commit)" = "$REVISION"
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
-          .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" /bin/busybox smoke
+          SMOKE_SHARDS=$(jq -e 'length' <<<"$MATRIX")
+          export SMOKE_SHARDS PATH="$HOME/smoke-tools/bin:$PATH"
+          mkdir -p smoke/shards
+          declare -A guest
+          for i in $GUESTS; do
+            SMOKE_SHARD_INDEX=$i .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" \
+              ~/smoke-tools/busybox "smoke/$i" > "smoke/$i.log" 2>&1 &
+            guest[$i]=$!
+          done
+          failed=0
+          for i in $GUESTS; do
+            wait "${guest[$i]}" || failed=1
+            cat "smoke/$i.log"
+            cp "smoke/$i/shards/console.$i.log" "smoke/$i/shards/results.$i.log" smoke/shards/ || failed=1
+          done
+          exit "$failed"
 
-      - id: raw
+      - id: raw0
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g0 }}-${{ github.run_attempt }}
           path: |
-            smoke/shards/console.${{ matrix.shard }}.log
-            smoke/shards/results.${{ matrix.shard }}.log
+            smoke/shards/console.${{ steps.guests.outputs.g0 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g0 }}.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: raw1
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g1 }}-${{ github.run_attempt }}
+          path: |
+            smoke/shards/console.${{ steps.guests.outputs.g1 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g1 }}.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: raw2
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ steps.guests.outputs.g2 }}-${{ github.run_attempt }}
+          path: |
+            smoke/shards/console.${{ steps.guests.outputs.g2 }}.log
+            smoke/shards/results.${{ steps.guests.outputs.g2 }}.log
           if-no-files-found: error
           retention-days: 7
 
       - id: receipt
-        if: ${{ !cancelled() && steps.raw.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         env:
-          INDEX: ${{ matrix.shard }}
           BUILD: ${{ needs.build.outputs.artifact }}
-          ARTIFACT: ${{ steps.raw.outputs.artifact-id }}
-          DIGEST: ${{ steps.raw.outputs.artifact-digest }}
-        run: printf 'part_%s=%s:%s:%s\n' "$INDEX" "$BUILD" "$ARTIFACT" "$DIGEST" >> "$GITHUB_OUTPUT"
+          PARTS: |
+            ${{ steps.guests.outputs.g0 }}:${{ steps.raw0.outputs.artifact-id }}:${{ steps.raw0.outputs.artifact-digest }}
+            ${{ steps.guests.outputs.g1 }}:${{ steps.raw1.outputs.artifact-id }}:${{ steps.raw1.outputs.artifact-digest }}
+            ${{ steps.guests.outputs.g2 }}:${{ steps.raw2.outputs.artifact-id }}:${{ steps.raw2.outputs.artifact-digest }}
+        run: |
+          # A guest whose logs were not uploaded gets no receipt, and the gate fails.
+          while IFS=: read -r index artifact digest; do
+            [[ -n $index && -n $artifact && -n $digest ]] || continue
+            printf 'part_%s=%s:%s:%s\n' "$index" "$BUILD" "$artifact" "$digest" >> "$GITHUB_OUTPUT"
+          done <<<"$PARTS"
 
   smoke:
     needs: [plan, build, smoke-shard]
@@ -408,7 +612,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
 
       - name: Test the smoke gate with offline fixtures
         run: python3 .github/scripts/kernel-smoke-test.py
@@ -471,6 +677,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
       needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
+      needs.plan.outputs.native == 'true' &&
       needs.plan.outputs.build == 'true' &&
       (needs.plan.outputs.channel != 'edge' ||
        (needs.plan.outputs.sha != '' &&
@@ -495,6 +702,21 @@ jobs:
       TAG_NAME: ${{ github.ref_name }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      # The plan job names the commit; check it here against the event itself.
+      - name: Check that this run may publish the commit
+        run: |
+          set -euo pipefail
+          case "$CHANNEL:$GITHUB_REF" in
+          edge:refs/heads/main|stable:refs/tags/v*) [ "$SHA" = "$GITHUB_SHA" ] && ok=true || ok=false ;;
+          nightly:refs/heads/main)
+            case "$(gh api "repos/$GH_REPO/compare/$SHA...main?per_page=1" -q .status)" in
+            ahead|identical) ok=true ;;
+            *) ok=false ;;
+            esac ;;
+          *) ok=false ;;
+          esac
+          [ "$ok" = true ] || { echo "::error::$SHA is not the commit $GITHUB_REF may publish to $CHANNEL"; exit 1; }
+
       - uses: actions/download-artifact@v4
         with:
           name: kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}

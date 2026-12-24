@@ -1279,12 +1279,12 @@ static void dcp_v27_sleep_unpublish(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 
+	iomfb_pause_presentation(dcp, true);
+	s->paused = true;
 	/* Set with queue admission's mutex; callbacks/replies remain deliverable. */
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
-	iomfb_pause_presentation(dcp, true);
-	s->paused = true;
 	dcp_disable_typec_work(dcp, false);
 	s->workers_disabled = true;
 	/* Only H17P external DCPs have the 180 Hz retry work (dcp_180hz_init()). */
@@ -3518,11 +3518,11 @@ static void dcp_v27_early_inventory(struct apple_dcp *dcp)
 static void dcp_v27_early_close(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
 	WRITE_ONCE(dcp->v27_keep_mode, false);
+	iomfb_pause_presentation(dcp, true);
 	mutex_lock(&dcp->iomfb.lock);
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	mutex_unlock(&dcp->iomfb.lock);
 	e->closed = true;
-	iomfb_pause_presentation(dcp, true);
 	dcp_disable_typec_work(dcp, false);
 	if (dcp->rate_retry_initialized)
 		disable_delayed_work_sync(&dcp->rate_retry_wq);

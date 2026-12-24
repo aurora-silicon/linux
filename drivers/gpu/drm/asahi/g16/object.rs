@@ -368,6 +368,21 @@ pub(crate) struct Request {
     pub(crate) cpu: bool,
 }
 
+/// Whether a VM's private object may have the client leaf word `leaf`. The GPU may keep lines of
+/// a cached leaf, and a CPU store does not reach them, so that leaf is only for objects without a
+/// CPU mapping (`cpu` false).
+const fn private_client_leaf(leaf: u64, cpu: bool) -> bool {
+    match leaf {
+        pte::LEAF_NC | pte::LEAF_PB_LIST => true,
+        pte::LEAF_CACHED => !cpu,
+        _ => false,
+    }
+}
+// Dropping a cached client alias is a downgrade and an unmap (`KernelMapping::drop`). It takes no
+// firmware cache flush, which an adopted UAT could not do.
+const _: () = assert!(mmu::Prot::from_pte(pte::LEAF_CACHED).is_gpu_cached());
+const _: () = assert!(!mmu::Prot::from_pte(pte::LEAF_CACHED).is_cached_noncoherent());
+
 /// Private allocation coordinates. Only normal non-cacheable objects may be reclaimed.
 struct Private {
     wide_render_scs: bool,
@@ -381,13 +396,17 @@ struct Private {
 ///
 /// Dropping an `Arc<FwLease>` offloads unmap to `cleanup::Deferred`, so replacing a lease under
 /// `Shared::state` never sleeps or blocks fence producers.
-pub(crate) struct FwLease(crate::cleanup::Deferred<Objects>);
+pub(crate) struct FwLease {
+    _objects: crate::cleanup::Deferred<Objects>,
+}
 
 impl FwLease {
     pub(crate) fn new(mut objects: Objects) -> Result<Arc<Self>> {
         objects.finish_private()?;
         Ok(Arc::new(
-            Self(crate::cleanup::Deferred::new(objects)?),
+            Self {
+                _objects: crate::cleanup::Deferred::new(objects)?,
+            },
             GFP_KERNEL,
         )?)
     }
@@ -749,7 +768,7 @@ impl Objects {
                 if gva < hw::client::CLIENT_APERTURE.start
                     || end > hw::client::CLIENT_APERTURE.end
                     || gva & (hw::PAGE - 1) != 0
-                    || leaf != pte::LEAF_NC && leaf != pte::LEAF_PB_LIST
+                    || !private_client_leaf(leaf, req.cpu)
                 {
                     return Err(EINVAL);
                 }
@@ -1023,7 +1042,7 @@ impl Objects {
         let sgt = gem::held_sg_table(&backing.gem, bound)?;
         for range in sgt.iter() {
             let pa = range.dma_address();
-            let len = range.dma_len();
+            let len = u64::from(range.dma_len());
             // EPERM for a page the UAT cannot name.
             if pa == 0
                 || (pa | len) & (hw::PAGE - 1) != 0
@@ -1290,5 +1309,22 @@ impl Objects {
             count
         );
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g16_object)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cached_client_leaf_needs_an_object_without_cpu_mapping() {
+        assert!(private_client_leaf(pte::LEAF_CACHED, false));
+        assert!(!private_client_leaf(pte::LEAF_CACHED, true));
+        for cpu in [false, true] {
+            assert!(private_client_leaf(pte::LEAF_NC, cpu));
+            assert!(private_client_leaf(pte::LEAF_PB_LIST, cpu));
+            assert!(!private_client_leaf(pte::SHARED, cpu));
+            assert!(!private_client_leaf(0, cpu));
+        }
     }
 }

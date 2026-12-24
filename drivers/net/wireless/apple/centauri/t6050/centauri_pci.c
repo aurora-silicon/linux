@@ -36,6 +36,10 @@ struct centauri_t6050_rewake {
 	struct pci_dev *bridge;
 	unsigned int slot;
 	bool active, rerun, force_recycle, fault_only, fault_gave_up, teardown_active;
+	/* beta_fault: reported, not yet checked; fault_beta: the queued restart is for it */
+	bool beta_fault, fault_beta;
+	/* Counts Bluetooth unbinds, so a report from before one is dropped */
+	unsigned int beta_unbinds;
 	unsigned int fault_count, fault_gen;
 	unsigned long fault_at[3];
 	unsigned int generation, work_generation;
@@ -159,6 +163,12 @@ void apple_centauri_sleep_unregister(struct pci_dev *fn)
 			break;
 		}
 	}
+	/* A Beta fault report not yet acted on goes with the driver. */
+	if (found && found->beta == fn && found->ops) {
+		found->beta_fault = false;
+		found->fault_beta = false;
+		found->beta_unbinds++;
+	}
 	mutex_unlock(&cen_recovery_lock);
 	if (!found || found->beta != fn || !found->ops)
 		return;
@@ -190,6 +200,7 @@ void apple_centauri_sleep_recovery_needed(struct pci_dev *fn, int error)
 			continue;
 		rw->force_recycle = false;
 		rw->fault_only = false;
+		rw->fault_beta = false;
 		rw->fault_gave_up = false;
 		if (error && !rw->error)
 			rw->error = error;
@@ -988,7 +999,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 	mutex_lock(&cen_recovery_lock);
 	if (rw->fault_only) {
 		unsigned int expected = rw->fault_gen;
-		bool stalled = false;
+		bool stalled = false, beta = rw->fault_beta || rw->beta_fault;
 
 		mutex_unlock(&cen_recovery_lock);
 		if (!c) {
@@ -998,7 +1009,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 		mutex_lock(&c->boot_lock);
 		if (!READ_ONCE(c->removing) && !c->pm_prepared &&
 		    !c->firmware_sleep && !c->firmware_kept)
-			stalled = (c->boot_hw_failed && c->link_ready) ||
+			stalled = beta || (c->boot_hw_failed && c->link_ready) ||
 				  centauri_t6050_wifi_stalled(c);
 		mutex_unlock(&c->boot_lock);
 		wifi_dead = stalled;
@@ -1021,7 +1032,8 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 				rw->fault_gave_up = true;
 				mutex_unlock(&cen_recovery_lock);
 				pci_err(rw->bridge,
-					"N1 firmware stopped again after 3 restarts in 30 min; leaving Wi-Fi down\n");
+					"N1 firmware stopped again after 3 restarts in 30 min; leaving %s down\n",
+					beta ? "Bluetooth" : "Wi-Fi");
 				ret = -ECANCELED;
 				goto out;
 			}
@@ -1047,6 +1059,12 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 	/* F0 may have unbound already; the independent owner holds its resources. */
 	if (!ret)
 		ret = centauri_t6050_beta_call(rw, false);
+	/* Bluetooth is torn down and comes back with the new enumeration. */
+	if (!ret) {
+		mutex_lock(&cen_recovery_lock);
+		rw->beta_fault = false;
+		mutex_unlock(&cen_recovery_lock);
+	}
 	/* The independent owner needs a fence only for tuples it still holds. */
 	if (!ret && (rw->ipc || rw->firmware || rw->descriptor || rw->arena) &&
 	    (!centauri_t6050_domain_fence(rw) ||
@@ -1160,6 +1178,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	rw->teardown_active = false;
 	rw->force_recycle = false;
 	rw->fault_only = false;
+	rw->fault_beta = false;
 	rw->host_reset_used = true;
 	mutex_unlock(&cen_recovery_lock);
 	/*
@@ -1263,8 +1282,17 @@ out:
 	rw->teardown_active = false;
 	rw->force_recycle = false;
 	rw->fault_only = false;
+	rw->fault_beta = false;
 	rw->active = false;
 	rw->error = 0;
+	/* A Beta fault reported during this run and not acted on: check it now. */
+	if (rw->beta_fault && !cen_exiting && !rw->fault_gave_up) {
+		kref_get(&rw->ref);
+		if (!mod_delayed_work(cen_rewake_wq, &rw->fault_work, 0))
+			pci_warn(rw->bridge, "Bluetooth firmware fault during recovery; checking the N1 now\n");
+		else
+			kref_put(&rw->ref, centauri_t6050_owner_free);
+	}
 	mutex_unlock(&cen_recovery_lock);
 	kref_put(&rw->ref, centauri_t6050_owner_free);
 }
@@ -1302,6 +1330,42 @@ void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 	dev_warn(&c->pdev->dev, "N1 firmware fault (%s); checking again in 2 s\n", why);
 }
 
+/*
+ * Bluetooth's transport saw Beta's firmware leave execution state 2. Beta's
+ * registers belong to its driver, which has already checked again 2 s later,
+ * so the fault worker runs now and counts the report as a stall: the same
+ * warm reset and the same limit of 3 restarts in 30 min as a Wi-Fi fault.
+ */
+void apple_centauri_beta_fault(struct pci_dev *fn, const char *why)
+{
+	struct centauri_t6050_rewake *rw;
+
+	guard(mutex)(&cen_recovery_lock);
+	if (cen_exiting || !fn->bus->self)
+		return;
+	list_for_each_entry(rw, &cen_recovery_owners, node) {
+		if (rw->bridge != fn->bus->self || rw->slot != PCI_SLOT(fn->devfn))
+			continue;
+		if (rw->fault_gave_up) {
+			pci_err(fn, "Bluetooth firmware fault (%s); N1 restart limit reached, leaving Bluetooth down\n",
+				why);
+			return;
+		}
+		rw->beta_fault = true;
+		/* A running recovery takes the report or checks it when it ends. */
+		if (rw->active)
+			return;
+		kref_get(&rw->ref);
+		/* A Wi-Fi fault check already pending picks the report up. */
+		if (!mod_delayed_work(cen_rewake_wq, &rw->fault_work, 0))
+			pci_warn(fn, "Bluetooth firmware fault (%s); checking the N1 now\n", why);
+		else
+			kref_put(&rw->ref, centauri_t6050_owner_free);
+		return;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_centauri_beta_fault);
+
 static void centauri_t6050_fault_worker(struct work_struct *work)
 {
 	struct centauri_t6050_rewake *rw =
@@ -1309,13 +1373,17 @@ static void centauri_t6050_fault_worker(struct work_struct *work)
 	struct pci_bus *bus;
 	struct pci_dev *fn;
 	struct centauri_t6050 *c;
-	bool stalled = false, active_driver = false, exiting;
-	unsigned int checked_gen = 0, sleep_flags;
+	bool stalled = false, wifi_stalled = false, active_driver = false;
+	bool exiting, beta;
+	unsigned int checked_gen = 0, sleep_flags, unbinds;
 
 	sleep_flags = lock_system_sleep();
 	mutex_lock(&cen_active_lock);
 	mutex_lock(&cen_recovery_lock);
 	exiting = cen_exiting;
+	beta = rw->beta_fault;
+	rw->beta_fault = false;
+	unbinds = rw->beta_unbinds;
 	mutex_unlock(&cen_recovery_lock);
 	if (exiting)
 		goto put_sleep;
@@ -1334,8 +1402,9 @@ static void centauri_t6050_fault_worker(struct work_struct *work)
 			    !c->firmware_sleep && !c->firmware_kept) {
 				active_driver = true;
 				checked_gen = c->generation;
-				stalled = (c->boot_hw_failed && c->link_ready) ||
-					  centauri_t6050_wifi_stalled(c);
+				wifi_stalled = (c->boot_hw_failed && c->link_ready) ||
+					       centauri_t6050_wifi_stalled(c);
+				stalled = beta || wifi_stalled;
 			}
 			mutex_unlock(&c->boot_lock);
 		}
@@ -1353,13 +1422,26 @@ static void centauri_t6050_fault_worker(struct work_struct *work)
 	}
 
 	mutex_lock(&cen_recovery_lock);
+	/* Bluetooth unbound since its report: only a Wi-Fi stall restarts. */
+	if (beta && rw->beta_unbinds != unbinds) {
+		beta = false;
+		if (!wifi_stalled) {
+			mutex_unlock(&cen_recovery_lock);
+			dev_info(&fn->dev, "Bluetooth unbound; no restart for its fault\n");
+			goto put_fn;
+		}
+	}
 	if (cen_exiting || rw->active || rw->fault_gave_up ||
 	    rw->generation != checked_gen) {
+		/* The running recovery checks the Beta report when it ends. */
+		if (beta && rw->active)
+			rw->beta_fault = true;
 		mutex_unlock(&cen_recovery_lock);
 		goto put_fn;
 	}
 	rw->force_recycle = true;
 	rw->fault_only = true;
+	rw->fault_beta = beta;
 	rw->fault_gen = checked_gen;
 	rw->active = true;
 	rw->work_generation = rw->generation;
@@ -1522,6 +1604,45 @@ static int centauri_t6050_alpha_set_irq_wake(struct centauri_t6050 *c, bool enab
 	return 0;
 }
 
+static void centauri_t6050_s2idle_wake(struct centauri_t6050 *c)
+{
+	int ret;
+
+	centauri_t6050_alpha_set_irq_wake(c, false);
+	ret = centauri_t6050_wifi_resume(c);
+	if (!ret)
+		return;
+	dev_err(&c->pdev->dev,
+		"Alpha host wake failed after s2idle (%d); scheduling warm-reset recovery\n",
+		ret);
+	apple_centauri_sleep_recovery_needed(c->pdev, ret);
+}
+
+/*
+ * Every Alpha MSI ends a WoWLAN-armed s2idle, so the firmware must first know that the host
+ * sleeps: for an awake host it also signals routine events and data. If it can't be told,
+ * sleep with the MSIs unarmed: that costs the wake, not the sleep.
+ */
+static int centauri_t6050_s2idle_sleep(struct centauri_t6050 *c)
+{
+	int ret;
+
+	ret = centauri_t6050_wifi_suspend(c);
+	if (ret) {
+		dev_warn(&c->pdev->dev, "Alpha host sleep failed (%d); s2idle without WoWLAN\n",
+			 ret);
+		return 0;
+	}
+	ret = centauri_t6050_alpha_set_irq_wake(c, true);
+	/* Set the wake flag before reading the rings: an earlier event raised no wake. */
+	smp_mb();
+	if (!ret && centauri_t6050_wifi_event_pending(c))
+		ret = -EBUSY;
+	if (ret)
+		centauri_t6050_s2idle_wake(c);
+	return ret;
+}
+
 static int centauri_t6050_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1536,14 +1657,15 @@ static int centauri_t6050_suspend(struct device *dev)
 			if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 			    device_may_wakeup(dev) &&
 			    centauri_t6050_wifi_wowlan_armed(c)) {
-				ret = centauri_t6050_alpha_set_irq_wake(c, true);
+				ret = centauri_t6050_s2idle_sleep(c);
 				if (ret)
 					return ret;
-				device_set_awake_path(dev);
+				if (c->alpha_irq_wake)
+					device_set_awake_path(dev);
 			}
 			ret = pci_save_state(pdev);
-			if (ret)
-				centauri_t6050_alpha_set_irq_wake(c, false);
+			if (ret && c->alpha_irq_wake)
+				centauri_t6050_s2idle_wake(c);
 			return ret;
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
@@ -1767,7 +1889,8 @@ static int centauri_t6050_resume(struct device *dev)
 	}
 
 	if (!c->firmware_sleep) {
-		centauri_t6050_alpha_set_irq_wake(c, false);
+		if (c->alpha_irq_wake)
+			centauri_t6050_s2idle_wake(c);
 		/*
 		 * Across s2idle Alpha stays running while suspend_device_irqs()
 		 * disables its MSI vectors. Kick NAPI and the link worker on

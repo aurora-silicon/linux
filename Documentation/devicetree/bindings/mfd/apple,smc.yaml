@@ -60,6 +60,19 @@ properties:
       sub-devices on SoCs that default to the telemetry-only profile (such as
       apple,t8152-smc).
 
+  apple,no-battery-mfg-date:
+    type: boolean
+    description:
+      The SMC battery manufacture date key (BMDT) does not use the standard
+      YYMMDD-from-1992 layout, so the power supply driver omits the battery
+      manufacture date properties instead of reporting an invalid date.
+
+  apple,b0rm-native:
+    type: boolean
+    description:
+      The SMC reports battery remaining capacity (B0RM) in native little-endian
+      byte order even when BCF0 is four bytes wide.
+
   apple,sleep-wake-type:
     type: boolean
     description:
@@ -121,6 +134,14 @@ properties:
       transport for the SMC's saved state. Without the property the SMC is
       told when the sleep controller's SoC sequence says so.
 
+  apple,lid-wake-settle-ms:
+    default: 0
+    description:
+      Duration in milliseconds after system sleep starts during which a
+      lid-open notification from the SMC is held rather than waking the
+      system, for platforms whose SMC can emit a transient lid-open event
+      while entering sleep.
+
   apple,wake-reasons:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     minItems: 1
@@ -130,21 +151,13 @@ properties:
     description: |
       The bits of the SMC's wake record that have a name on this board, as the
       ADT's smc-pmu node numbers them (event_name-bitN).
+      Without them no wake reason is recognised, and every wake is a full one.
 
   apple,wake-reason-names:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
     maxItems: 64
     description: The names of the bits in apple,wake-reasons, in the same order.
-
-  apple,dark-wake-reasons:
-    $ref: /schemas/types.yaml#/definitions/string-array
-    minItems: 1
-    maxItems: 64
-    description: |
-      Names from apple,wake-reason-names whose wake, when it is the only bit in
-      the wake record, needs nothing from user space: the system goes back to
-      sleep with user space frozen and the outputs off.
 
 additionalProperties: false
 

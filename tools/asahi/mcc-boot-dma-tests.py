@@ -273,7 +273,8 @@ static void device_initial_probe(struct device *d) { }
 static void put_device(struct device *d) { }
 struct work_struct { int unused; };
 #define DECLARE_WORK(n, f) struct work_struct n
-static void schedule_work(struct work_struct *w) { }
+static int scheduled;
+static void schedule_work(struct work_struct *w) { scheduled++; }
 struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
 #define NOTIFY_DONE 0
 #define NOTIFY_OK 1
@@ -337,6 +338,17 @@ int main(void)
 	enable();
 	apple_mcc_boot_dma_unregister(&c);
 	assert(detach(&dcp) == 0 && detach(&mcc) == 0);
+	/* Deferred consumer wakes once boot scanout retires (e.g. headless DCP). */
+	assert(apple_mcc_boot_scanout_reserve(&dcp) == 0);
+	assert(apple_mcc_boot_scanout_ready(&dev, &dcp) == -EPROBE_DEFER);
+	assert(scheduled == 0 && !list_empty(&waiting_consumers));
+	apple_mcc_boot_scanout_retired(&dcp);
+	assert(scheduled == 1 && list_empty(&waiting_consumers) && !list_empty(&retry_consumers));
+	assert(apple_mcc_boot_scanout_ready(&dev, &dcp) == 0);
+	apple_mcc_retry(&retry_work);
+	assert(list_empty(&retry_consumers));
+	/* Clean up the scanout record before remaining detach checks. */
+	assert(detach(&dcp) == 0);
 	assert(dcp.refs == 0 && mcc.refs == 0);
 	return 0;
 }

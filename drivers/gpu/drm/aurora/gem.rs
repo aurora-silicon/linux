@@ -626,6 +626,9 @@ pub(crate) struct AuroraGemData {
     /// Lazy O(log n) scatterlist seek index for repeated offset VM_BINDs (linux#5438).
     #[pin]
     sg_seek: Mutex<shim::SgSeekCache>,
+    /// Bumped before every release or purge of the shmem SG table, so `sg_seek` never reuses an
+    /// index over a freed table whose address and entry count a rebuild happened to reuse.
+    sg_backing_gen: AtomicU64,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -663,6 +666,7 @@ impl gem::DriverObject for AuroraGemData {
             reservation: args.reservation,
             exportable: args.exportable,
             sg_seek <- new_mutex!(shim::SgSeekCache::new()),
+            sg_backing_gen: AtomicU64::new(0),
         })
     }
 
@@ -811,6 +815,7 @@ pub(crate) unsafe fn purge_advised(
         return Err(PurgeOutcome::Busy);
     }
     displace();
+    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
     // SAFETY: Reservation lock is held, all GPU aliases were invalidated by `displace`,
     // and the owning VM lock excludes new bindings or restores.
     let res = unsafe { bo.purge_locked() };
@@ -860,6 +865,8 @@ pub(crate) unsafe fn release_idle(bo: &AuroraBo) -> u64 {
         return 0;
     }
     let bytes = bo.reservation.resident.load(Ordering::Relaxed);
+    /* Before the table can be freed: a bind that leases the rebuilt table sees the new value. */
+    bo.sg_backing_gen.fetch_add(1, Ordering::Release);
     // SAFETY: The VM holds off device access as required above, and we hold the reservation.
     let released = bytes != 0 && unsafe { bo.release_idle_pages_locked() }.is_ok();
     // SAFETY: Acquired above.
@@ -904,12 +911,26 @@ pub(crate) fn create_user_bo(
     )
 }
 
+/// Align `size` and reserve client/device unreclaimable memory for a driver-internal
+/// shmem BO (queue ring, progress page, VM status page) owned by `file_mem`.
+pub(crate) fn internal_bo_reservation(
+    size: usize,
+    ledger: &Arc<Ledger>,
+    file_mem: &Arc<FileMem>,
+) -> Result<(usize, MemReservation)> {
+    let aligned = align_bo_size(size)?;
+    let reservation = MemReservation::user(ledger, aligned as u64, file_mem)?;
+    Ok((aligned, reservation))
+}
+
 pub(crate) fn create_internal_bo(
     ddev: &AuroraDrmDevice,
     size: usize,
     readonly_mmap: bool,
+    ledger: &Arc<Ledger>,
+    file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
-    let aligned = align_bo_size(size)?;
+    let (aligned, reservation) = internal_bo_reservation(size, ledger, file_mem)?;
     let bo = AuroraBo::new(
         ddev,
         aligned,
@@ -922,7 +943,7 @@ pub(crate) fn create_internal_bo(
             owner_vm_id: 0,
             readonly_mmap,
             userptr: None,
-            reservation: MemReservation::none(),
+            reservation,
             exportable: false,
         },
     )?;
@@ -932,29 +953,61 @@ pub(crate) fn create_internal_bo(
     Ok(bo)
 }
 
+/// Maximum pages a single userptr BO may pin (`aurora_shim_userptr_pin` caps at `INT_MAX`
+/// kernel pages, using `kernel::page::PAGE_SHIFT`).
+const MAX_USERPTR_PAGES: u64 = i32::MAX as u64;
+
+/// Validate user-supplied `(userptr, size)` for `DRM_IOCTL_AURORA_GEM_USERPTR`:
+/// non-zero, device-page-aligned, non-wrapping in 64-bit address space, within `INT_MAX`
+/// kernel pages, and representable as `usize`.
+pub(crate) fn validate_userptr_range(userptr: u64, size: u64) -> Result<usize> {
+    let mask = (PAGE_SIZE as u64) - 1;
+    if size == 0 || (userptr & mask) != 0 || (size & mask) != 0 {
+        return Err(EINVAL);
+    }
+    if userptr.checked_add(size).is_none() {
+        return Err(EINVAL);
+    }
+    if (size >> kernel::page::PAGE_SHIFT) > MAX_USERPTR_PAGES {
+        return Err(EINVAL);
+    }
+    usize::try_from(size).map_err(|_| EINVAL)
+}
+
+/// Validate `(userptr, size)` and acquire the `MemReservation` before running `reclaim`.
+/// Requests that cannot be admitted against the client/device memory limits fail with
+/// `EINVAL`/`ENOMEM` without triggering device-wide idle-VM reclaim.
+pub(crate) fn admit_userptr_and_reclaim(
+    userptr: u64,
+    size: u64,
+    ledger: &Arc<Ledger>,
+    file_mem: &Arc<FileMem>,
+    reclaim: impl FnOnce(),
+) -> Result<(usize, MemReservation)> {
+    let size_usize = validate_userptr_range(userptr, size)?;
+    /* Bounded by the file's and the device's share of RAM, not RLIMIT_MEMLOCK, as stock bounds
+     * userptr pins: checked before idle reclaim and before pinning. */
+    let reservation = MemReservation::user_pinned(ledger, size, file_mem)?;
+    reclaim();
+    Ok((size_usize, reservation))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_userptr_bo(
     ddev: &AuroraDrmDevice,
     raw_dev: *mut bindings::device,
     userptr: u64,
     size: u64,
+    size_usize: usize,
     flags: u32,
     owner_vm_id: u32,
-    ledger: &Arc<Ledger>,
-    file_mem: &Arc<FileMem>,
+    reservation: MemReservation,
 ) -> Result<ARef<AuroraBo>> {
-    let mask = (PAGE_SIZE as u64) - 1;
-    if size == 0 || (userptr & mask) != 0 || (size & mask) != 0 {
-        return Err(EINVAL);
-    }
-    /* Bounded by the file's and the device's share of RAM, not RLIMIT_MEMLOCK, as stock bounds
-     * userptr pins (gem.rs:493-501, file.rs:894-898, 1299-1307): checked before pinning. */
-    let reservation = MemReservation::user_pinned(ledger, size, file_mem)?;
     let readonly = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;
     let pin = UserptrPin::pin(raw_dev, userptr, size, readonly)?;
     AuroraBo::new(
         ddev,
-        size as usize,
+        size_usize,
         shmem::ObjectConfig {
             map_wc: false,
             ..Default::default()
@@ -1050,7 +1103,7 @@ pub(crate) fn bo_pages<'a>(
 
     if let Some(ref up) = bo.userptr {
         /* Pinned and mapped for the life of the BO. */
-        let cursor = bo.sg_seek.lock().cursor(up.sgt, start_page, count)?;
+        let cursor = bo.sg_seek.lock().cursor(up.sgt, 0, start_page, count)?;
         return Ok(BoPages {
             cursor,
             count,
@@ -1071,10 +1124,112 @@ pub(crate) fn bo_pages<'a>(
     let raw = core::ptr::from_ref::<kernel::scatterlist::SGTable>(&sgt)
         .cast_mut()
         .cast::<bindings::sg_table>();
-    let cursor = bo.sg_seek.lock().cursor(raw, start_page, count)?;
+    /* Read under the lease, which excludes release: a later release bumps it first. */
+    let backing_gen = bo.sg_backing_gen.load(Ordering::Acquire);
+    let cursor = bo.sg_seek.lock().cursor(raw, backing_gen, start_page, count)?;
     Ok(BoPages {
         cursor,
         count,
         _lease: Some(sgt),
     })
+}
+
+#[kernel::macros::kunit_tests(aurora_gem_userptr)]
+mod userptr_tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_userptr_range_bounds() {
+        let page = PAGE_SIZE as u64;
+        assert_eq!(validate_userptr_range(0x10_0000, 0), Err(EINVAL));
+        assert_eq!(validate_userptr_range(0x10_0001, page), Err(EINVAL));
+        assert_eq!(validate_userptr_range(0x10_0000, page + 1), Err(EINVAL));
+
+        // 64-bit wraparound must be rejected with EINVAL before reclaim or pinning.
+        assert_eq!(
+            validate_userptr_range(u64::MAX - page + 1, page * 2),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_userptr_range(0xffff_ffff_f000_0000, 0x1000_0000),
+            Err(EINVAL)
+        );
+
+        // Page count above INT_MAX kernel pages must be rejected with EINVAL.
+        let over_int_max = (i32::MAX as u64 + 1) << kernel::page::PAGE_SHIFT;
+        assert_eq!(validate_userptr_range(0x10_0000, over_int_max), Err(EINVAL));
+
+        // Valid ranges succeed, including up to the exact top of u64 space without wrapping.
+        assert_eq!(validate_userptr_range(0x10_0000, page), Ok(PAGE_SIZE));
+        let max_valid = ((i32::MAX as u64) << kernel::page::PAGE_SHIFT) & !((PAGE_SIZE as u64) - 1);
+        assert_eq!(
+            validate_userptr_range(0x10_0000, max_valid),
+            Ok(max_valid as usize)
+        );
+        assert_eq!(
+            validate_userptr_range(u64::MAX - page * 2 + 1, page),
+            Ok(PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn test_admit_userptr_blocks_reclaim_on_oversized_and_bad_requests() {
+        let page = PAGE_SIZE as u64;
+        let client_limit = page * 16;
+        let device_limit = page * 32;
+        let ledger = Arc::new(
+            Ledger::new(device_limit, client_limit).with_private_heap(page * 64),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let file_mem = Arc::new(FileMem::new(), GFP_KERNEL).unwrap();
+
+        // 1. Non-wrapping, page-aligned oversized request (> client_limit, < INT_MAX pages)
+        //    must fail with ENOMEM and never invoke reclaim().
+        let mut reclaimed = false;
+        let res = admit_userptr_and_reclaim(0x10_0000, 1u64 << 30, &ledger, &file_mem, || {
+            reclaimed = true;
+        });
+        assert!(res.is_err());
+        assert_eq!(res.err(), Some(ENOMEM));
+        assert!(!reclaimed);
+        assert_eq!(ledger.totals(), (0, 0));
+
+        // 2. Wrapping range fails with EINVAL without invoking reclaim().
+        let mut reclaimed = false;
+        let res = admit_userptr_and_reclaim(
+            u64::MAX - page + 1,
+            page * 2,
+            &ledger,
+            &file_mem,
+            || reclaimed = true,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.err(), Some(EINVAL));
+        assert!(!reclaimed);
+
+        // 3. Admitted request charges ledger before invoking reclaim().
+        let mut reclaimed = false;
+        let mut used_during_reclaim = 0u64;
+        let hold = admit_userptr_and_reclaim(0x10_0000, page * 12, &ledger, &file_mem, || {
+            reclaimed = true;
+            used_during_reclaim = ledger.totals().0;
+        })
+        .unwrap();
+        assert!(reclaimed);
+        assert_eq!(hold.0, (page * 12) as usize);
+        assert_eq!(used_during_reclaim, page * 12);
+
+        // 4. A second request exceeding the file's remaining headroom fails without reclaim().
+        let mut reclaimed = false;
+        let res = admit_userptr_and_reclaim(0x20_0000, page * 8, &ledger, &file_mem, || {
+            reclaimed = true;
+        });
+        assert!(res.is_err());
+        assert_eq!(res.err(), Some(ENOMEM));
+        assert!(!reclaimed);
+
+        drop(hold);
+        assert_eq!(ledger.totals(), (0, 0));
+    }
 }

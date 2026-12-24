@@ -213,12 +213,8 @@
 	};
 };
 
-/* As on the J616s: the AOP firmware owns this bank's interrupts. */
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 /* Boot NOR; the partition is the ADT /arm-io/qspi/spinor/anvram. */
@@ -658,33 +654,26 @@
 #include "t604x-extdisp.dtsi"
 
 /*
- * ATC3 is the front USB hub's PHY (t6040-j773s-usb-front.dtsi), not a fixed
- * DP PHY, and this ADT has no atc3-dpxbar: drop those descriptions and keep
- * ATC3's power as it was. HDMI runs through the LPDPTX PHY instead.
+ * ATC3 is the front USB hub's PHY (t6040-j773s-usb-front.dtsi), and this ADT
+ * has no atc3-dpxbar. HDMI runs through the LPDPTX PHY.
  */
-/delete-node/ &atcphy3;
-/delete-node/ &atcphy3_mbox;
-/delete-node/ &atcphy3_xbar;
-
-&ps_atc3_common {
-	/delete-property/ apple,always-on;
-};
-
-&ps_atc3_usb_aon {
-	/delete-property/ apple,always-on;
-};
-
-&ps_atc3_common_dp {
-	/delete-property/ power-domains;
-};
-
 #include "t6040-j773s-usb3.dtsi"
 #include "t6040-j773s-usb-front.dtsi"
 #include "t6040-dispext0.dtsi"
 #include "t604x-j575-j773-hdmi.dtsi"
 #include "t604x-dcpext1-mem.dtsi"
 #include "t6040-extdisp-usbc.dtsi"
-#include "t6040-j773s-usbc-dcpext2.dtsi"
+
+/*
+ * This board's live ADT has dcpext0, dcpext1 and dcpext2, all three loaded
+ * and left running by iBoot. dcpext0 drives HDMI through the LPDPTX PHY and
+ * dcpext1 the Type-C ports. A display wider than one pipe (above 6720 px)
+ * takes a second, idle processor as its peer, so with HDMI and one USB-C
+ * display in use a third processor is what lets either of them be that wide
+ * or drive a second USB-C display alongside HDMI.
+ */
+#include "t6041-j616c-usbc-dcpext2.dtsi"
+#include "t6040-dispext2-power.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {

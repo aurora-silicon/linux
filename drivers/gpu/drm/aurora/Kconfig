@@ -8,12 +8,14 @@ config DRM_AURORA
 	depends on ARM64_16K_PAGES || !ARM64
 	depends on MMU
 	depends on APPLE_RTKIT
+	depends on DRM_APPLE || !DRM_APPLE
 	depends on APPLE_PMGR_MISC || !APPLE_PMGR_MISC
 	depends on APPLE_PMP || !APPLE_PMP
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_PMP_REPORT if OF && PM
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	select WANT_DEV_COREDUMP
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M1 and
 	  M2 families on firmware 27.2 (G13 / t8103, t6000, t6001 and G14 /
@@ -26,9 +28,11 @@ config DRM_AURORA
 
 	  DRM_AURORA and DRM_ASAHI may both be enabled in the same kernel.
 	  When both are enabled, drm_aurora is the default driver on M3 and
-	  later (G15/G16/G17/G18) while aurora (drm/asahi) remains the default
-	  on M1 and M2 (G13/G14). Standalone builds (DRM_ASAHI=n) still bind
-	  all G13-G18 GPUs. The drm_aurora.g13_g14_support and
+	  later (G15/G16/G17/G18). The aurora driver (drm/asahi) remains
+	  the default on M1/M2 and handles older M3/M4 firmware
+	  and the M5 25G76 firmware when those backends are enabled.
+	  Standalone builds require compatible firmware for each GPU.
+	  The drm_aurora.g13_g14_support and
 	  drm_aurora.g15_plus_support module parameters override the default
 	  per-generation binding at boot.
 

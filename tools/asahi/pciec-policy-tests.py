@@ -1985,6 +1985,72 @@ int main(void)
     assert(fn0.cfg[(0x160 + PCI_L1SS_CTL2) >> 2] == 0x28);
     assert(rp0.refs == 1 && fn0.refs == 1 && rp1.refs == 1 && ep1.refs == 1);
 
+    /*
+     * Dark wake: after the warm reset only function 0 answers, so the first
+     * sleep's restore stays pending. Suspending again takes the record over,
+     * also after another port refused a sleep and its rollback failed here.
+     */
+    for (int managed = 0; managed < 2; managed++) {
+        RESET_L1SS(true);
+        if (managed)
+            ATTACH_LINK(link0, &rp0, &fn0, ALL_L1_STATES, ALL_L1_STATES, ALL_L1_STATES, 0);
+        else
+            aspm_disabled = true;
+        assert(apple_pcie_prepare(&dev) == 0);
+        fn1.lnkctl = 0xffff;
+        apple_pcie_complete(&dev);
+        assert(atomic_read(&pcie.hib_l1ss_pending_cnt) == 1);
+        assert(apple_pcie_prepare(&dev) == 0);
+        assert(apple_pcie_suspend(&dev) == 0);
+        apple_pcie_complete(&dev);
+        assert(atomic_read(&pcie.hib_l1ss_pending_cnt) == 1);
+        /* rp1 refuses: 1=clear ASPM, 2=put it back. */
+        rp1.lnkctl_write_calls = 0;
+        rp1.fail_lnkctl_write_on_call = 2;
+        assert(apple_pcie_prepare(&dev) == -EIO);
+        assert(atomic_read(&pcie.hib_l1ss_pending_cnt) == 1);
+        rp1.fail_lnkctl_write_on_call = 0;
+        for (int i = 0; i < 2; i++) {
+            assert(apple_pcie_prepare(&dev) == 0);
+            assert(apple_pcie_suspend(&dev) == 0);
+            apple_pcie_complete(&dev);
+            assert(atomic_read(&pcie.hib_l1ss_pending_cnt) == 1);
+        }
+        /* The functions are probed again after thaw. */
+        fn1.lnkctl = 0x0043;
+        apple_pcie_pm_state_change(&bridge, &fn0);
+        run_queued_work();
+        assert(list_empty(&pcie.hib_l1ss_pending) && atomic_read(&pcie.hib_l1ss_pending_cnt) == 0);
+        /* A core-managed link gets its ASPM from the policy, here L1 only. */
+        assert(rp0.lnkctl == 0x0042 && fn0.lnkctl == 0x0042);
+        assert(fn1.lnkctl == (managed ? 0x0042 : 0x0043));
+        assert(rp0.cfg[(0x150 + PCI_L1SS_CTL1) >> 2] == 0x000000ff);
+        assert(fn0.cfg[(0x160 + PCI_L1SS_CTL1) >> 2] == 0x000000ff);
+        assert(rp0.cfg[(0x150 + PCI_L1SS_CTL2) >> 2] == 0x28);
+        assert(fn0.cfg[(0x160 + PCI_L1SS_CTL2) >> 2] == 0x28);
+        assert(rp0.refs == 1 && fn0.refs == 1 && fn1.refs == 1 && rp1.refs == 1 && ep1.refs == 1);
+    }
+
+    /* An ASPM rollback pending from a failed prepare survives such a sleep. */
+    RESET_L1SS(false);
+    aspm_disabled = true;
+    rp0.lnkctl_write_calls = 0;
+    rp0.fail_lnkctl_write_on_call = 2; /* 1=clear ASPM, 2=prepare restore_aspm fails */
+    fn0.cfg_read_calls = 0;
+    fn0.fail_cfg_read_on_call = 4; /* 1=prepare VID, 2=CTL2, 3=CTL1, 4=rollback VID fails */
+    assert(apple_pcie_prepare(&dev) == -EIO);
+    assert(rp0.lnkctl == 0x0040 && atomic_read(&pcie.hib_l1ss_pending_cnt) == 1);
+    fn0.fail_cfg_read_on_call = 0;
+    rp0.fail_lnkctl_write_on_call = 0;
+    fn1.lnkctl = 0xffff;
+    assert(apple_pcie_prepare(&dev) == 0);
+    fn1.lnkctl = 0x0040;
+    apple_pcie_complete(&dev);
+    assert(list_empty(&pcie.hib_l1ss_pending) && atomic_read(&pcie.hib_l1ss_pending_cnt) == 0);
+    assert(rp0.lnkctl == 0x0042 && fn0.lnkctl == 0x0042 && fn1.lnkctl == 0x0043);
+    assert(rp0.cfg[(0x150 + PCI_L1SS_CTL1) >> 2] == 0x000000ff);
+    assert(fn0.cfg[(0x160 + PCI_L1SS_CTL1) >> 2] == 0x000000ff);
+
     /* Core-managed timing restore failure keeps aspm_sleep_disable armed and retains recovery record! */
     RESET_L1SS(false);
     ATTACH_LINK(link0, &rp0, &fn0, ALL_L1_STATES, ALL_L1_STATES, ALL_L1_STATES, 0);
@@ -2752,7 +2818,6 @@ static void apple_rtkit_mailbox_off(void *rtk) { (void)rtk; }
 static void apple_rtkit_free(void *rtk) { (void)rtk; freed++; }
 static void apple_cio_cpu_halt(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_lstx_hold(struct apple_cio *acio, bool high) { (void)acio; (void)high; }
-static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_release_domains(struct apple_cio *acio) { (void)acio; released++; }
 static void apple_cio_power_down(struct apple_cio *acio) { apple_cio_release_domains(acio); }
 /* The PHY hears of the stop only once the domains are released. */
@@ -3732,12 +3797,12 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
     s2idle_code = S2IDLE_FIXTURE.replace('/* PRODUCTION */', s2idle_prod)
-    t8103_old = '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
+    t8103_old = '\t.posted_endpoint_bars\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     t6050_old = ('\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
                  '\t.egpu_max_mrrs\t\t= 128,\n')
     t8152_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     s2idle_muts = {
-        'drop-t8103-hold': (t8103_old, '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n};'),
+        'drop-t8103-hold': (t8103_old, '\t.posted_endpoint_bars\t= true,\n};'),
         'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n\t.egpu_max_mrrs\t\t= 128,\n'),
         'drop-t8152-hold': (t8152_old, '\t.mps_timers\t\t= true,\n};'),
         'drop-prepare-guard': (
@@ -4139,10 +4204,25 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\t\t\t    READ_ONCE(child->current_state) == PCI_D0)\n'
             '\t\t\t\trequeue_d0 = true;',
             ''),
+        'pending-record-counts-as-teardown': (
+            '\tif (live) {\n'
+            '\t\tret = apple_pcie_hib_save_lnkctl(parent, saved);',
+            '\tif (live || pend) {\n'
+            '\t\tret = apple_pcie_hib_save_lnkctl(parent, saved);'),
+        'pending-rollback-counts-as-teardown': (
+            '\tif (live) {\n'
+            '\t\tret = apple_pcie_hib_save_lnkctl(parent, saved);',
+            '\tif (live || dhw->pend_rollback) {\n'
+            '\t\tret = apple_pcie_hib_save_lnkctl(parent, saved);'),
+        'drop-pending-rollback-lnkctl': (
+            '\t\tsaved->nfn = dhw->pend.nfn;\n',
+            ''),
         'drop-zero-l1ss-sleep-suppress': (
-            '\tif (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {\n'
-            '\t\tsaved->active = dhw->core_managed || dhw->pend_rollback;',
-            '\tif (!((saved->pl_ctl1 | saved->cl_ctl1) & PCI_L1SS_CTL1_L1SS_MASK)) {\n'
+            '\tif (!live) {\n'
+            '\t\t/* Already off: only take over what the pending record puts back. */\n'
+            '\t\tsaved->active = dhw->core_managed || dhw->pend_rollback || pend;',
+            '\tif (!live) {\n'
+            '\t\t/* Already off: only take over what the pending record puts back. */\n'
             '\t\tsaved->active = false;'),
     }
     s2idle_cases = {'s2idle-production': s2idle_code}
