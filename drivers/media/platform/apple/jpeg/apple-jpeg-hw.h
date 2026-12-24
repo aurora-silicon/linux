@@ -391,6 +391,7 @@ struct file;
 enum v4l2_buf_type;
 struct v4l2_m2m_dev;
 struct v4l2_m2m_ctx;
+struct v4l2_selection;
 struct v4l2_device;
 
 void aj_write(struct apple_jpeg *jpeg, u32 reg, u32 val);
@@ -430,6 +431,10 @@ void aj_kunit_set_dec_state(struct apple_jpeg_ctx *ctx, bool stalled,
 void aj_kunit_stop_streaming(struct vb2_queue *q);
 void aj_kunit_get_dec_state(struct apple_jpeg_ctx *ctx, bool *stalled,
 			    bool *cap_restart, bool *change_last);
+int aj_kunit_queue_init(struct apple_jpeg_ctx *ctx, bool dec,
+			struct vb2_queue *src, struct vb2_queue *dst);
+int aj_kunit_dec_selection(struct apple_jpeg_ctx *ctx, u32 width, u32 height,
+			   struct v4l2_selection *s);
 int aj_kunit_release_with_ctrl_event(struct apple_jpeg *jpeg);
 #endif
 

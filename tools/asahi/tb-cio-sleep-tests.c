@@ -17,12 +17,6 @@ static ktime_t ktime_get(void)
 }
 #define ktime_ms_delta(a, b) ((s64)((a) - (b)))
 #define ktime_us_delta(a, b) ((s64)((a) - (b)))
-/* Only J714s reports its sleep against macOS's; these hooks stay off here. */
-static bool of_machine_is_compatible(const char *compat)
-{
-	assert(!strcmp(compat, "apple,j714s"));
-	return false;
-}
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -554,25 +548,6 @@ static int tb_switch_cio_pm_roles(struct tb_switch *s)
 	assert(physical && ctl && s == &child && cm.hotplug_active && !cm.cio_prepared);
 	pm_roles++;
 	return fail(11) ? -EIO : 0;
-}
-/* The J714s reports against macOS's frames; never reached here. */
-static int usb4_pci_port_ltssm_state(struct tb_port *p)
-{
-	assert(false);
-	return -EIO;
-}
-static void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret)
-{
-	assert(false);
-}
-static void tb_switch_cio_test_host(struct tb *t, bool slept)
-{
-	assert(false);
-}
-static int tb_ctl_frames_sleep_check(void *c, char *buf, size_t size)
-{
-	assert(false);
-	return 0;
 }
 void tb_cio_sleep_complete(struct tb *t);
 /*

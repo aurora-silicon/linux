@@ -225,16 +225,11 @@
 	};
 
 	/*
-	 * Four SN012776: left woofer (0x38, carries the shared shutdown and
-	 * interrupt lines), left tweeter, right woofer, right tweeter. The ADT
-	 * speaker-config lists them as 0x38, then its speaker1..3 (right
-	 * woofer, left tweeter, right tweeter): playback slots 0-3 and V/I
-	 * sense in 8-bit slots 0/2, 4/6, 8/10, 12/14 in that order. The sense
-	 * returns on two lines, the left pair and the right pair; the woofers
-	 * drive the other pair's slots to zero (ADT amp-tx-zd-config, see the
-	 * speaker dai-link). The firmware's speaker frame is 250 BCLKs of
-	 * 12 MHz (ADT audio-speaker stream), which the amplifiers' ratio
-	 * detection rejects.
+	 * The speaker amplifiers' bus. This file is not complete without the
+	 * board's amplifiers: t8142-speakers-quad.dtsi on the J813 and J815,
+	 * t8142-j704-audio.dtsi on the J704. They also give
+	 * apple,speaker-amps and the Speaker link's codecs; without those the
+	 * speakers stay off.
 	 */
 	i2c3: i2c@3a501c000 {
 		compatible = "apple,t8142-i2c", "apple,t8103-i2c";
@@ -245,51 +240,6 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		power-domains = <&ps_i2c3>;
-
-		speaker_left_woofer: codec@38 {
-			compatible = "ti,sn012776", "ti,tas2764";
-			reg = <0x38>;
-			shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
-			interrupts-extended = <&pinctrl_ap 150 IRQ_TYPE_LEVEL_LOW>;
-			#sound-dai-cells = <0>;
-			sound-name-prefix = "Left Woofer";
-			ti,imon-slot-no = <2>;
-			ti,vmon-slot-no = <0>;
-			ti,bclk-ratio = <250>;
-		};
-
-		speaker_left_tweeter: codec@39 {
-			compatible = "ti,sn012776", "ti,tas2764";
-			reg = <0x39>;
-			shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
-			#sound-dai-cells = <0>;
-			sound-name-prefix = "Left Tweeter";
-			ti,imon-slot-no = <10>;
-			ti,vmon-slot-no = <8>;
-			ti,bclk-ratio = <250>;
-		};
-
-		speaker_right_woofer: codec@3b {
-			compatible = "ti,sn012776", "ti,tas2764";
-			reg = <0x3b>;
-			shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
-			#sound-dai-cells = <0>;
-			sound-name-prefix = "Right Woofer";
-			ti,imon-slot-no = <6>;
-			ti,vmon-slot-no = <4>;
-			ti,bclk-ratio = <250>;
-		};
-
-		speaker_right_tweeter: codec@3c {
-			compatible = "ti,sn012776", "ti,tas2764";
-			reg = <0x3c>;
-			shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
-			#sound-dai-cells = <0>;
-			sound-name-prefix = "Right Tweeter";
-			ti,imon-slot-no = <14>;
-			ti,vmon-slot-no = <12>;
-			ti,bclk-ratio = <250>;
-		};
 	};
 };
 
@@ -299,7 +249,6 @@
 		/* The microphone card's id: AppleJ813Mic. */
 		apple,chassis-name = "J813";
 		apple,machine-kind = "MacBook Air";
-		apple,speaker-amps = <4>;
 		/* hpai: leap-s RX0 (Linux channel 1, odd = DEV_TO_MEM). */
 		dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
 		       <&admac_base_ns 0>, <&admac_base_ns 1>,
@@ -340,11 +289,6 @@
 		dai-link@1 {
 			reg = <1>;
 			link-name = "Speaker";
-			/*
-			 * Codecs in ADT speaker-config order, so that macaudio
-			 * gives them playback slots 0-3 as macOS does (left
-			 * channels in slots 0 and 2, right in 1 and 3).
-			 */
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
 			dai-tdm-idle-mode-1 = "zero";
@@ -352,11 +296,6 @@
 
 			cpu {
 				sound-dai = <&aop_audio 3>;
-			};
-
-			codec {
-				sound-dai = <&speaker_left_woofer>, <&speaker_right_woofer>,
-					    <&speaker_left_tweeter>, <&speaker_right_tweeter>;
 			};
 		};
 	};

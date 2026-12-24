@@ -882,6 +882,61 @@ static unsigned int ave_session_count(struct ave_dev *ave)
 	return n;
 }
 
+/* With B-frames the firmware holds frames, so in-flight time does not mean busy. */
+static bool ave_perf_busy_valid(struct ave_dev *ave)
+{
+	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
+		if (ave->sessions[i] && ave->sessions[i]->sess &&
+		    ave->sessions[i]->sess->p.bframes)
+			return false;
+	return true;
+}
+
+/*
+ * Request the performance floor for AVE_PERF_WINDOW_MS when load or backlog
+ * warrants it; autosuspend drops the vote once load subsides.
+ * Caller holds hw_lock.
+ */
+void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
+{
+	struct ave_dev *ave = ctx->ave;
+	u32 pixels = ctx->src_fmt.width * ctx->src_fmt.height * passes;
+	u64 now_ns, busy_ns;
+	int ret;
+
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	now_ns = ktime_get_ns();
+	busy_ns = ave_usage_busy_ns_at(&ave->usage, now_ns);
+	if (!ave_perf_rate_high(&ave->perf_rate, now_ns, busy_ns,
+				ave_perf_busy_valid(ave), pixels,
+				v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx)))
+		return;
+	ret = pm_runtime_resume_and_get(ave->perf_dev);
+	if (ret) {
+		dev_warn_once(ave->dev, "perf domain resume failed (%d); encoding may be slower\n",
+			      ret);
+		return;
+	}
+	pm_runtime_put_autosuspend(ave->perf_dev);
+}
+
+/*
+ * Drop the performance vote after halting: on SoCs where the perf domain
+ * is a child of the encoder's, holding it blocks the power cycle needed to
+ * restart a halted coprocessor. During system sleep the PM core holds a
+ * usage reference and genpd powers the domain off in noirq instead.
+ */
+static void ave_perf_stop(struct ave_dev *ave)
+{
+	lockdep_assert_held(&ave->hw_lock);
+	if (!ave->perf_dev)
+		return;
+	pm_runtime_suspend(ave->perf_dev);
+	ave->perf_rate = (struct ave_perf_rate){};
+}
+
 /*
  * Drain normally, or Flush an aborted 6070 stream, then Stop and Close. The
  * last session to go halts the firmware. Caller holds hw_lock.
@@ -926,8 +981,11 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 		}
 	}
 	ave->sessions[idx] = NULL;
-	if (!ave_session_count(ave))
+	ave_usage_session_end(&ave->usage, sess->busy);
+	if (!ave_session_count(ave)) {
 		ave_fw_halt(ave);
+		ave_perf_stop(ave);
+	}
 }
 
 /*
@@ -984,6 +1042,7 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	sess->frames = 0;
 	sess->nudged = false;
 	ave->sessions[idx] = ctx;
+	ave_usage_session_begin(&ave->usage);
 	ret = ctx->mctf ? ave_sess_mctf_borrow(ctx) : 0;
 	if (!ret)
 		ret = ave_cmd_open(ctx);
@@ -1369,6 +1428,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 		return 0;
 	last = src == ctx->drain_src;
 	src->sequence = ctx->src_sequence++;
+	ave_perf_frame(ctx, 1);
 
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)
@@ -1829,6 +1889,7 @@ static void ave_session_end_quiesces_poll_work_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sess);
 
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	ave->fw_state = AVE_FW_OFF;
 	ave->wq = alloc_ordered_workqueue("ave-kunit-sess", 0);
 	KUNIT_ASSERT_NOT_NULL(test, ave->wq);
@@ -1883,11 +1944,12 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	tw.m2m_alive = false;
 	tw.mctf_alive = false;
 	init_completion(&tw.started);
-	INIT_WORK(&tw.work, ave_teardown_test_work_fn);
+	INIT_WORK_ONSTACK(&tw.work, ave_teardown_test_work_fn);
 	queue_work(ave->wq, &tw.work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&tw.started, HZ) > 0);
 
 	ave_v4l2_quiesce_and_release(ave, false);
+	destroy_work_on_stack(&tw.work);
 
 	KUNIT_EXPECT_TRUE(test, tw.m2m_alive);
 	KUNIT_EXPECT_TRUE(test, tw.mctf_alive);

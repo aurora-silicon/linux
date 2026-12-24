@@ -17,11 +17,13 @@
  * @xhci_run_in_s2idle: the controller stays powered in suspend-to-idle and has no
  *			wake signal of its own, so xHCI has to keep running for
  *			USB devices to wake the system
+ * @usb3_hub_no_u1: links from the host to USB3 hubs use U2 without U1
  */
 struct dwc3_properties {
 	u32 gsbuscfg0_reqinfo;
 	unsigned needs_full_reinit:1;
 	unsigned xhci_run_in_s2idle:1;
+	unsigned usb3_hub_no_u1:1;
 };
 
 #define DWC3_DEFAULT_PROPERTIES ((struct dwc3_properties){		\

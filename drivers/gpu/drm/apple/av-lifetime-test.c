@@ -163,6 +163,7 @@ static struct av_life_test *av_life_setup(struct kunit *test, work_func_t owner_
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	KUNIT_ASSERT_NOT_NULL(test, t->ep);
 	t->dcp->dev = t->dev;
+	dcp_indicator_init(t->dcp);
 	spin_lock_init(&t->dcp->afk_tx_lock);
 	dev_set_drvdata(t->dev, t->dcp);
 	afk_ep_init_state(t->ep);
@@ -1315,12 +1316,62 @@ static void av_lifetime_classic_replaced_waits_for_open_test(struct kunit *test)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+static struct apple_epic_service *
+av_lifetime_iboot_announce(struct av_life_test *t, const char *name, u32 channel)
+{
+	for (u32 i = 0; i < AFK_MAX_CHANNEL; i++) {
+		struct apple_epic_service *service = &t->ep->services[i];
+
+		if (!afk_service_reinit(service, t->ep, &av_iboot_ops, channel))
+			continue;
+		t->ep->num_channels = max(t->ep->num_channels, i + 1);
+		av_iboot_init(service, name, "test", 0);
+		return service;
+	}
+	return NULL;
+}
+
+/* Every sink brings new video and CEC interfaces; the slots must not run out. */
+static void av_lifetime_iboot_reannounced(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct apple_epic_service *none, *video, *cec, *old_video = NULL;
+
+	t->dcp->fw_compat = DCP_FIRMWARE_IBOOT;
+	t->ep->dcp = t->dcp;
+	none = av_lifetime_iboot_announce(t, "dispext0:other", 1);
+	KUNIT_ASSERT_NOT_NULL(test, none);
+	for (u32 i = 1; i <= 2 * AFK_MAX_CHANNEL; i++) {
+		cec = av_lifetime_iboot_announce(t, "dispext0:dcpav-cec-interface-ep", 2 * i);
+		KUNIT_ASSERT_NOT_NULL(test, cec);
+		/* The previous video interface is not a predecessor of this one. */
+		if (old_video)
+			KUNIT_EXPECT_TRUE(test, old_video->enabled);
+		video = av_lifetime_iboot_announce(t, "dispext0:dcpav-video-interface-", 2 * i + 1);
+		KUNIT_ASSERT_NOT_NULL(test, video);
+		KUNIT_EXPECT_TRUE(test, cec->enabled);
+		KUNIT_EXPECT_TRUE(test, video->enabled);
+		KUNIT_EXPECT_PTR_EQ(test, t->asrv->video_srv, video);
+		old_video = video;
+	}
+	KUNIT_EXPECT_TRUE(test, none->enabled);
+	KUNIT_EXPECT_LE(test, t->ep->num_channels, 5U);
+
+	av_video_teardown(video);
+	KUNIT_EXPECT_NULL(test, t->asrv->video_srv);
+}
+#endif
+
 static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_v27_sink_needs_link),
 	KUNIT_CASE(av_lifetime_unbind_null_drvdata_test),
 	KUNIT_CASE(av_lifetime_concurrent_disconnect_single_close_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(av_lifetime_classic_replaced_waits_for_open_test),
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+	KUNIT_CASE(av_lifetime_iboot_reannounced),
 #endif
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),

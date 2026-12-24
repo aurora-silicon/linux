@@ -12,6 +12,7 @@
 #include <kunit/test.h>
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <linux/platform_device.h>
 
 #include "../connector.h"
@@ -543,7 +544,8 @@ static void av14_edid_failure_cap(struct kunit *test)
 	drm = __drm_kunit_helper_alloc_drm_device(test, t->dcp->dev, sizeof(*drm), 0,
 						  DRIVER_MODESET | DRIVER_ATOMIC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
-	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	/* The connector is cleaned up with the DRM device, after the test's own allocations. */
+	con = drmm_kzalloc(drm, sizeof(*con), GFP_KERNEL);
 	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, con);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);

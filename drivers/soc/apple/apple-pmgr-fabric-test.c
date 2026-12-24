@@ -27,6 +27,7 @@ struct pf_test {
 	u32 *votes;
 	bool cpus_min;
 	bool published;
+	unsigned int idle_runs;
 	struct apple_pmgr_gov_sample sample;
 	bool sample_primed;
 	unsigned int saved_idle_pstate;
@@ -69,6 +70,25 @@ static void pf_gpu_reset(void)
 	apple_pmgr_gpu.wake = NULL;
 	apple_pmgr_gpu.owner = NULL;
 	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+}
+
+static struct pf_test *pf_idle_work_test;
+
+static void pf_idle_work_ran(struct work_struct *work)
+{
+	guard(mutex)(&pf_idle_work_test->misc.lock);
+	pf_idle_work_test->idle_runs++;
+}
+
+/*
+ * The governor's workers run outside the test, without its stubs, at any time
+ * after they are queued. Only count them where the test drives the rails itself.
+ */
+static void pf_count_idle_work(struct pf_test *f)
+{
+	pf_idle_work_test = f;
+	INIT_DEFERRABLE_WORK(&f->misc.idle_work, pf_idle_work_ran);
+	INIT_DELAYED_WORK(&f->misc.idle_work_prompt, pf_idle_work_ran);
 }
 
 static int pf_test_init(struct kunit *test)
@@ -460,14 +480,13 @@ static void pf_param_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, idle_fabric_pstate, 15U);
 	KUNIT_EXPECT_EQ(test, idle_fabric_pstate_set("0", NULL), 0);
 
+	pf_count_idle_work(f);
 	pf_publish(f);
-	/*
-	 * Setting it runs the governor at once. The worker runs outside the
-	 * test, without the CPU stub, so only that it ran is checked.
-	 */
+	/* Setting it runs the governor at once. */
 	KUNIT_EXPECT_EQ(test, idle_fabric_pstate_set("1", NULL), 0);
 	KUNIT_EXPECT_EQ(test, idle_fabric_pstate, 1U);
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	flush_delayed_work(&misc->idle_work);
+	KUNIT_EXPECT_EQ(test, f->idle_runs, 1U);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
@@ -490,6 +509,7 @@ static void pf_prepare_complete_test(struct kunit *test)
 	struct pf_test *f = test->priv;
 	struct apple_pmgr_misc *misc = &f->misc;
 
+	pf_count_idle_work(f);
 	WRITE_ONCE(idle_fabric_pstate, 1);
 	pf_set_low(f, 0xa5000071);
 	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
@@ -502,7 +522,8 @@ static void pf_prepare_complete_test(struct kunit *test)
 	apple_pmgr_misc_complete(misc->dev);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
 	/* The governor restarts at once. */
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	flush_delayed_work(&misc->idle_work);
+	KUNIT_EXPECT_EQ(test, f->idle_runs, 1U);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
@@ -627,6 +648,7 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 
 	/* Without DT floors, both fabric and DCS retain boot states untouched. */
 	pf_setup_t8103(test, f, false);
+	pf_count_idle_work(f);
 	pf_publish(f);
 
 	/* Parameter writes below the board fabric floor are rejected, and eval enforces it too. */
@@ -1839,6 +1861,7 @@ static void pf_complete_recovers_unconfirmed_disp_test(struct kunit *test)
 	misc->devices[DEV_DISP].suspend_state = 3;
 	misc->disp_now = U32_MAX;
 	misc->sleeping = true;
+	pf_count_idle_work(f);
 
 	/*
 	 * Even with all idle scaling disabled, complete() must schedule
@@ -1846,7 +1869,8 @@ static void pf_complete_recovers_unconfirmed_disp_test(struct kunit *test)
 	 */
 	apple_pmgr_misc_complete(misc->dev);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	flush_delayed_work(&misc->idle_work);
+	KUNIT_EXPECT_EQ(test, f->idle_runs, 1U);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 }

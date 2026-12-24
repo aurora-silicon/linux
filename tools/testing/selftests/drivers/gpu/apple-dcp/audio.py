@@ -385,7 +385,8 @@ def held_close(root):
         'struct apple_epic_service *afk_service_get', 'void afk_service_put',
         'struct apple_epic_service *afk_service_pin', 'void afk_service_disable',
         'void afk_service_retire_channel', 'void afk_service_abort_waiters_locked',
-        'void afk_service_abort_waiters', 'bool afk_service_supersede', 'bool afk_service_held'))
+        'void afk_service_replaced_locked', 'void afk_service_abort_waiters',
+        'bool afk_service_supersede', 'bool afk_service_held'))
     classic = ''
     if 'static int av_audiosrv_classic_call(' in av:
         classic = block(av, 'static int av_audiosrv_classic_call(') + '\n'

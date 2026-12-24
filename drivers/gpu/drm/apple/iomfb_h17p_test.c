@@ -379,11 +379,15 @@ static void h17p_single_full_frame_surfaces_test(struct kunit *test)
 	set_bit(1, dcp->iomfb_surfaces);
 	dcp_limit_iomfb_surfaces(dcp);
 	KUNIT_EXPECT_EQ(test, bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES), 2);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_scaling_supported(dcp));
 
 	dcp->hw.single_full_frame = true;
 	dcp_limit_iomfb_surfaces(dcp);
 	KUNIT_EXPECT_TRUE(test, test_bit(0, dcp->iomfb_surfaces));
 	KUNIT_EXPECT_EQ(test, bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES), 1);
+	/* Underscan and aspect scaling would shrink the image below the frame. */
+	KUNIT_EXPECT_FALSE(test, dcp_scaling_supported(dcp));
 }
 
 static struct kunit_case h17p_present_cases[] = {
