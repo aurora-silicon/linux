@@ -1375,7 +1375,7 @@ void av_service_connect(struct apple_dcp *dcp)
 	struct apple_epic_service *service;
 	struct audiosrv_data *asrv = dcp->audiosrv;
 	u64 commits;
-	bool opened, plugged;
+	bool opened;
 	int ret;
 
 	/*
@@ -1397,13 +1397,13 @@ void av_service_connect(struct apple_dcp *dcp)
 			 asrv->srv_adopted || READ_ONCE(dcp->adopted_dptx_up) ||
 			 !av_audiosrv_published(asrv, service);
 		commits = asrv->open_commits;
-		plugged = asrv->plugged;
+		if (!opened)
+			dev_info(dcp->dev,
+				 "%s: starting audio service, plugged:%d\n",
+				 __func__, asrv->plugged);
 	}
 	if (opened)
 		goto out;
-
-	/* open AV audio service */
-	dev_info(dcp->dev, "%s: starting audio service, plugged:%d\n", __func__, plugged);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/*

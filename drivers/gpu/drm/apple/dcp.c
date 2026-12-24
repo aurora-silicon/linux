@@ -6877,14 +6877,16 @@ static void dcp_boot_scanout_adopted_released(struct apple_dcp *dcp)
  */
 static int dcp_release_adopted_dptx(struct apple_dcp *dcp)
 {
-	unsigned int hpd_ms = dcp->fw_compat == DCP_FIRMWARE_V_27_0 ?
-			      DCP_V27_EXT_WITHDRAW_MS : MSEC_PER_SEC;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_release_adopted_dptx, dcp);
 	if (dcp->avep)
 		av_service_disconnect(dcp);
-	ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false, hpd_ms);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		ret = dptxport_set_hpd_timeout(dcp->dptxport[0].service, false,
+					       DCP_V27_EXT_WITHDRAW_MS);
+	else
+		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 	if (!ret)
 		ret = dptxport_release_display(dcp->dptxport[0].service);
 	if (ret)
