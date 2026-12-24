@@ -429,16 +429,20 @@ pub(crate) fn settle_inputs(
     )
 }
 
+fn drop_signalled(fences: &mut KVec<Fence>, failed: &mut bool) {
+    fences.retain(|f| {
+        let signalled = shim::fence_is_signaled(f.raw());
+        *failed |= signalled && shim::fence_error(f.raw()) < 0;
+        !signalled
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs_max(
     inputs: &mut KVec<Fence>, waits: &mut KVec<Fence>, failed: &mut bool, max_waits: usize,
     own_qid: Option<u32>, no_query_access: bool, fw_waits: &mut FwWaits, vm: u32, rgen: u64,
 ) -> Result {
-    inputs.retain(|f| {
-        let signalled = shim::fence_is_signaled(f.raw());
-        *failed |= signalled && shim::fence_error(f.raw()) < 0;
-        !signalled
-    });
+    drop_signalled(inputs, failed);
     if inputs.is_empty() { return Ok(()); }
     if max_waits > 0 {
         let before = waits.len();
@@ -7162,9 +7166,62 @@ pub(crate) enum After {
     Seq(u64),
 }
 
+/// What the parts of one kept kick share.
+#[pin_data]
 pub(crate) struct KickParts {
     left: core::sync::atomic::AtomicU32,
     error: core::sync::atomic::AtomicI32,
+    #[pin]
+    waits: Mutex<KickWaits>,
+    /// The budget units of `waits`, which live as long as the last part.
+    _charge: BudgetCharge,
+}
+
+/// The fences every part of one kick waits for. One list for all parts: a kick can have thousands
+/// of both, so a copy per part would be their product.
+struct KickWaits {
+    waits: KVec<Fence>,
+    inputs: KVec<Fence>,
+    failed: bool,
+}
+
+impl KickParts {
+    pub(crate) fn new(
+        parts: usize, waits: KVec<Fence>, inputs: KVec<Fence>, budget: &Arc<QueueBudget>,
+    ) -> Result<Arc<Self>> {
+        let charge = budget.charge(waits.len() + inputs.len());
+        Arc::pin_init(
+            pin_init!(Self {
+                left: core::sync::atomic::AtomicU32::new(parts as u32),
+                error: core::sync::atomic::AtomicI32::new(0),
+                waits <- new_mutex!(KickWaits { waits, inputs, failed: false }),
+                _charge: charge,
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The next host wait of the kick. A wait that is over is dropped for all parts, its error
+    /// kept for the parts that ask later.
+    pub(crate) fn next_wait(&self, failed: &mut bool) -> Option<Fence> {
+        let mut shared = self.waits.lock();
+        let KickWaits { waits, failed: any, .. } = &mut *shared;
+        let next = next_wait(&mut None, waits, any);
+        *failed |= *any;
+        next
+    }
+
+    /// Gives a part that is about to run its own list of the inputs still pending. It may hand
+    /// them to the firmware or turn them into host waits, which differs from part to part.
+    pub(crate) fn copy_inputs(&self, into: &mut KVec<Fence>, failed: &mut bool) -> Result {
+        let mut shared = self.waits.lock();
+        let KickWaits { inputs, failed: any, .. } = &mut *shared;
+        drop_signalled(inputs, any);
+        into.reserve(inputs.len(), GFP_KERNEL)?;
+        for f in inputs.iter() { let _ = into.push_within_capacity(f.clone()); }
+        *failed |= *any;
+        Ok(())
+    }
 }
 
 pub(crate) struct PlannedPart {
@@ -7181,13 +7238,14 @@ pub(crate) struct KeepPlan {
     open: [Option<usize>; LANES],
     newest: [Option<usize>; LANES],
     pub(crate) held: [bool; LANES],
+    kept: usize,
 }
 
 impl KeepPlan {
     pub(crate) fn new(held: [bool; LANES]) -> Self {
         Self {
             parts: KVVec::new(), classic_cmds: None, open: [None; LANES],
-            newest: [None; LANES], held,
+            newest: [None; LANES], held, kept: 0,
         }
     }
     // Both Classic engines share a single part. Reserve large kicks during the unlocked
@@ -7215,6 +7273,9 @@ impl KeepPlan {
         &mut self, lane: usize, cmd: &DecodedCmd, gate: Option<Fence>, why: (KeepReason, usize),
         after: Option<After>,
     ) -> Result {
+        // `prepare_kick_unlocked` refused larger kicks, but userspace can rewrite the ring since.
+        if self.kept >= BUDGET_COMMANDS { return Err(EINVAL); }
+        self.kept += 1;
         let open = self.open.get(lane).copied().flatten().filter(|_| after.is_none());
         let i = match open {
             Some(i) => i,
@@ -7278,6 +7339,8 @@ struct Deferred {
     nowait_retries: u8,
     ts_writes: KVec<(u32, KBox<TsDropNode>)>,
     parts: Option<Arc<KickParts>>,
+    /// The waits and inputs in `parts` still apply to this part.
+    shared_waits: bool,
     /// Per-queue pending command/fence budget units released when this deferred entry drops.
     _charge: BudgetCharge,
 }
@@ -7397,7 +7460,17 @@ impl Deferred {
     }
 
     fn pending_wait(&mut self) -> Option<Fence> {
-        next_wait(&mut self.gate, &mut self.waits, &mut self.failed)
+        let own = next_wait(&mut self.gate, &mut self.waits, &mut self.failed);
+        if own.is_some() || !self.shared_waits { return own; }
+        self.parts.as_ref()?.next_wait(&mut self.failed)
+    }
+
+    /// Call once `pending_wait` has nothing left.
+    fn take_shared_inputs(&mut self) -> Result {
+        if !self.shared_waits { return Ok(()); }
+        if let Some(p) = self.parts.as_ref() { p.copy_inputs(&mut self.inputs, &mut self.failed)?; }
+        self.shared_waits = false;
+        Ok(())
     }
 }
 
@@ -7412,7 +7485,7 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
         waits: KVec::new(), inputs: KVec::new(), gate: part.gate, failed: false,
         no_query_access: false, cmds: part.cmds, next: 0, out: None, replay: KVec::new(),
         parked_at: 0, lane: part.lane, seq: 0, after: None, nowait_retries: 0,
-        ts_writes: KVec::new(), parts: None, _charge: budget.charge(units),
+        ts_writes: KVec::new(), parts: None, shared_waits: false, _charge: budget.charge(units),
     };
     backlog.push_back(d).map_err(|_| EINVAL)?;
     let mut head = backlog.pop_front().ok_or(EINVAL)?;
@@ -7435,6 +7508,29 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
     drop(head);
     if budget.used() != 0 { return Err(EINVAL); }
     Ok((first, total))
+}
+
+/// A kept part of a kick with several, as the backlog worker sees it.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) struct PartForTest(Deferred);
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl PartForTest {
+    pub(crate) fn new(parts: &Arc<KickParts>, budget: &Arc<QueueBudget>) -> Self {
+        Self(Deferred {
+            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            no_query_access: false, cmds: KVVec::new(), next: 0, out: None, replay: KVec::new(),
+            parked_at: 0, lane: 0, seq: 0, after: None, nowait_retries: 0, ts_writes: KVec::new(),
+            parts: Some(parts.clone()), shared_waits: true, _charge: budget.charge(0),
+        })
+    }
+    pub(crate) fn wait(&mut self) -> Option<Fence> { self.0.pending_wait() }
+    pub(crate) fn failed(&self) -> bool { self.0.failed }
+    /// Takes the shared inputs and returns how many the part holds.
+    pub(crate) fn take_inputs(&mut self) -> Result<usize> {
+        self.0.take_shared_inputs()?;
+        Ok(self.0.inputs.len())
+    }
 }
 
 pub(crate) const RENDER_LOG: usize = 128;
@@ -10984,10 +11080,10 @@ impl Queue {
             let own_qid = if is_first_compute { g17p_own_qid } else { None };
             let no_query_access =
                 deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
-            if settle_inputs_max(
+            if first.take_shared_inputs().and_then(|()| settle_inputs_max(
                 &mut first.inputs, &mut first.waits, &mut first.failed, max_waits, own_qid,
                 no_query_access, fw_waits, self.vm.id, self.fw.reset_generation(),
-            ).is_err() {
+            )).is_err() {
                 first.nowait_retries = first.nowait_retries.saturating_add(1);
                 if first.nowait_retries < 4 { return Ok(Err((Next::Later, None))); }
                 if backlog.is_empty() { return Err(EINVAL); }
@@ -11587,6 +11683,7 @@ impl Queue {
             nowait_retries: 0,
             ts_writes,
             parts: None,
+            shared_waits: false,
             _charge: self.budget.charge(units),
         };
         let _ = g.backlog[0].push_back(d);
@@ -11663,6 +11760,8 @@ impl Queue {
                     &mut scratch.cmd,
                 )? {
                     if !is_nop {
+                        // As in `KeepPlan::keep`: more than the first scan let through.
+                        if cmds.len() >= BUDGET_COMMANDS { return Err(EINVAL); }
                         ring::number(&mut scratch.cmd, &mut renders, &mut computes);
                         DecodedCmd::push_growing(&mut cmds, &scratch.cmd)?;
                     }
@@ -13118,7 +13217,8 @@ impl Queue {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn keep_parts(
-        &self, g: &mut QueueInner, plan: &mut KeepPlan, waits: KVec<Fence>, mut inputs: KVec<Fence>,
+        &self, g: &mut QueueInner, plan: &mut KeepPlan, mut waits: KVec<Fence>,
+        mut inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
         no_query_access: bool, out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
@@ -13134,23 +13234,12 @@ impl Queue {
             if n > 0 { b.reserve_for(n)?; }
         }
         let n = plan.parts.len();
+        let mut shared_wait = None;
         let shared = if n > 1 {
-            Some(Arc::new(
-                KickParts {
-                    left: core::sync::atomic::AtomicU32::new(n as u32),
-                    error: core::sync::atomic::AtomicI32::new(0),
-                },
-                GFP_KERNEL,
-            )?)
+            shared_wait = waits.last().or(inputs.last()).cloned();
+            let (w, i) = (core::mem::take(&mut waits), core::mem::take(&mut inputs));
+            Some(KickParts::new(n, w, i, &self.budget)?)
         } else { None };
-        let mut copies = KVVec::with_capacity(n.saturating_sub(1), GFP_KERNEL)?;
-        for _ in 1..n {
-            let mut w = KVec::with_capacity(waits.len(), GFP_KERNEL)?;
-            let mut i = KVec::with_capacity(inputs.len(), GFP_KERNEL)?;
-            for f in waits.iter() { let _ = w.push_within_capacity(f.clone()); }
-            for f in inputs.iter() { let _ = i.push_within_capacity(f.clone()); }
-            let _ = copies.push_within_capacity((w, i));
-        }
         // One part has no intra-kick edges and can take the timestamp vector directly.
         let split = if n > 1 { n } else { 0 };
         let mut seqs = KVVec::with_capacity(split, GFP_KERNEL)?;
@@ -13176,11 +13265,10 @@ impl Queue {
         }
         let was_idle: [bool; LANES] =
             core::array::from_fn(|l| g.backlog.get(l).is_none_or(Fifo::is_empty));
-        let mut last = Some((waits, inputs));
-        let mut copies = copies.into_iter();
         let mut ts_vecs = ts_vecs.into_iter();
         for p in plan.parts.drain_all() {
-            let (w, i) = copies.next().or_else(|| last.take()).ok_or(EINVAL)?;
+            // Empty if the parts share them.
+            let (w, i) = (core::mem::take(&mut waits), core::mem::take(&mut inputs));
             let mut ts_writes = ts_vecs.next().unwrap_or_else(|| core::mem::take(prepared_ts));
             let seq = g.lane_seq.get(p.lane).copied().ok_or(EINVAL)?;
             if let Some(s) = g.lane_seq.get_mut(p.lane) {
@@ -13191,7 +13279,8 @@ impl Queue {
                 After::Seq(s) => Some((LANES - 1 - p.lane, s)),
             });
             if n > 1 { let _ = seqs.push_within_capacity((p.lane, seq)); }
-            self.trace_keep(p.cmds.first(), p.why, p.gate.as_ref().or(w.last()).or(i.last()));
+            let wait = p.gate.as_ref().or(w.last()).or(i.last()).or(shared_wait.as_ref());
+            self.trace_keep(p.cmds.first(), p.why, wait);
             if !prepared_ts.is_empty() {
                 for cmd in p.cmds.iter() {
                     if cmd.has_timestamps {
@@ -13212,6 +13301,7 @@ impl Queue {
                 waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
                 seq, after, nowait_retries: 0, ts_writes, parts: shared.clone(),
+                shared_waits: shared.is_some(),
                 _charge: self.budget.charge(units),
             };
             if let Some(backlog) = g.backlog.get_mut(p.lane) { let _ = backlog.push_back(d); }
@@ -13469,6 +13559,7 @@ impl Queue {
             waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
             no_query_access: false, cmds, next: 0, out: None, replay, parked_at: now, lane, seq,
             after: None, nowait_retries: 0, ts_writes: KVec::new(), parts: None,
+            shared_waits: false,
             _charge: self.budget.charge(n.saturating_mul(BUDGET_COMMAND_UNITS)),
         };
         let pushed = match g.backlog.get_mut(lane) { Some(b) => b.push_front(d), None => Err(d), };
@@ -13767,6 +13858,7 @@ impl Queue {
         let mut prepared_ts = core::mem::take(prepared_ts);
         prepared_ts.clear();
         decoded.begin(cons_start, prod_bytes);
+        let mut cmd_count = 0usize;
         if self.spec.is_tier3() {
             /* Tier 3 plans nothing ahead: resolve timestamps and retain the decoded batch so
              * `kick_tier3` does not re-read the ring for kicks up to `KICK_BATCH` commands. */
@@ -13779,11 +13871,12 @@ impl Queue {
                     prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
                 }
                 decoded.push(cmd);
+                cmd_count += 1;
             }
+            if cmd_count > BUDGET_COMMANDS { return Err(ENOSPC); }
             decoded.finish(cons);
             return Ok(prepared_ts);
         }
-        let mut cmd_count = 0usize;
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
@@ -13886,6 +13979,8 @@ impl Queue {
                 }
             }
         }
+        // Such a kick could fill the whole backlog budget on its own.
+        if cmd_count > BUDGET_COMMANDS { return Err(ENOSPC); }
         decoded.finish(cons);
         /* Claim only the engines this submit uses: an engine it leaves alone may give back its
          * idle graph, pool or QID meanwhile (`park_idle_queue`). */

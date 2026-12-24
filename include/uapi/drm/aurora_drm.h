@@ -552,7 +552,9 @@ struct drm_aurora_queue_destroy {
  *   really hangs ends in EIO.
  * - ENOMEM, ENOSPC: a refusal. No packet of the submission was committed
  *   and no out_sync was changed; userspace may report the error and submit
- *   again. Once anything was committed, these are reported as EIO.
+ *   again. Once anything was committed, these are reported as EIO. A
+ *   submission of more than 2048 render and compute packets is always
+ *   refused with ENOSPC: split it.
  * - Any other error: unless the syncs themselves were refused, every
  *   out_sync gets a fence that signals once the work committed before the
  *   error has completed, with an error status, never plain success.
