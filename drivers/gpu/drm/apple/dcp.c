@@ -14836,6 +14836,8 @@ static int dcp_s2r_wake_darts(struct apple_dcp *dcp)
 	return 0;
 }
 
+#define DCP_S2R_EXT_CYCLE_HOLD_MS	1000
+
 /*
  * DCPEXT back after a real sleep, the same way in every macOS wake measured: its domains,
  * its DART's streams, and a warm restart, with no secure port and no display-on call. After
@@ -14849,14 +14851,42 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
+	WRITE_ONCE(dcp->s2r_dart_parked, false);
 	dcp_s2r_forget_crash(dcp);
 	if (!dcp->s2r_dcp_dart)
 		return -ENODEV;
+retry:
 	ret = dcp_s2r_dart_gapf_ready(dcp->s2r_dcp_dart);
 	if (!ret)
 		ret = dcp_s2r_ext_domains_on(dcp);
-	if (!ret)
-		ret = dcp_s2r_wake_darts(dcp);
+	if (ret)
+		return ret;
+	ret = dcp_s2r_wake_darts(dcp);
+	if (ret == -EIO && dcp->hw.s2r_layout == &dcp_s2r_t8122_ext &&
+	    dcp->hw.s2r_dart_save_restore && dcp->s2r_disp_dart &&
+	    READ_ONCE(dcp->s2r_fw_down)) {
+		/*
+		 * RUN is still clear. The firmware DART may already be live
+		 * when the display DART refuses restore. Drain both before
+		 * cycling DISPEXT once. Never run with an unverified table.
+		 */
+		if (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)
+			return ret;
+		ret = dcp_s2r_stop_streams(dcp);
+		if (ret)
+			return ret;
+		if (cycled) {
+			WRITE_ONCE(dcp->s2r_dart_parked, true);
+			return -EIO;
+		}
+		dev_warn(dcp->dev, "DART restore failed, cycling DISPEXT before RUN\n");
+		ret = dcp_s2r_domains_off(dcp);
+		if (ret)
+			return ret;
+		msleep(DCP_S2R_EXT_CYCLE_HOLD_MS);
+		cycled = true;
+		goto retry;
+	}
 	if (ret)
 		return ret;
 	if (dcp_t8132_fw27(dcp)) {
@@ -14940,8 +14970,6 @@ static int dcp_s2r_ext_domains_off(struct apple_dcp *dcp)
 
 	return ret;
 }
-
-#define DCP_S2R_EXT_CYCLE_HOLD_MS	1000
 
 static bool dcp_s2r_ext_cpu_on(struct apple_dcp *dcp)
 {
@@ -15235,7 +15263,10 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 	if (ret) {
 		WRITE_ONCE(dcp->crashed, true);
 		/* Firmware stays stopped/crashed, so hdmi_hpd_irq intentionally stays disabled. */
-		dev_warn(dcp->dev, "firmware stopped for sleep, display stays off until reboot\n");
+		if (READ_ONCE(dcp->s2r_dart_parked))
+			dev_warn(dcp->dev, "external DART unavailable, retry on next wake\n");
+		else
+			dev_warn(dcp->dev, "firmware stopped for sleep, display stays off until reboot\n");
 		return;
 	}
 	/* Back from a full restart, even after a failed start had marked it crashed. */
@@ -15965,11 +15996,14 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * An external display processor that has crashed cannot take its sleep calls, and
 	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
 	 * freeze and before any device or port controller is told of it, so nothing has to be
-	 * brought back. The processor stays as it is until a reboot.
+	 * brought back. A parked DART failure happened before RUN with both
+	 * streams stopped. The fw_down suspend path can handle it again.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
 	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
-	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
+	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp) &&
+	    !(READ_ONCE(dcp->s2r_dart_parked) && READ_ONCE(dcp->s2r_fw_down) &&
+	      !dcp->s2r_start_stuck)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}
