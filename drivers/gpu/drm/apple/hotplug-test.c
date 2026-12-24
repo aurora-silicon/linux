@@ -458,7 +458,58 @@ static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
 }
 
+static void hotplug_external_restart(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+	struct apple_dcp *dcp = &fixture->dcp;
+
+	/* The timed-out output has already been reported disconnected. */
+	connector->base.status = connector_status_disconnected;
+	connector->connected = false;
+	dcp->crashed = true;
+	dcp_s2r_forget_crash(dcp);
+	dcp_s2r_restart_done(dcp, -EIO);
+	flush_work(&connector->hotplug_wq);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp_connector_connected(connector));
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 0U);
+
+	/* A successful restart alone cannot establish external HPD. */
+	dcp_s2r_forget_crash(dcp);
+	dcp_s2r_restart_done(dcp, 0);
+	flush_work(&connector->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(connector->connected));
+	hotplug_expect_notification(test, connector_status_disconnected);
+
+	/* A later healthy restart must not replay the crash notification. */
+	dcp_s2r_restart_done(dcp, 0);
+	flush_work(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 1U);
+}
+
+static void hotplug_external_replug_during_restart(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+	struct apple_dcp *dcp = &fixture->dcp;
+
+	connector->base.status = connector_status_disconnected;
+	dcp->crashed = true;
+	dcp_s2r_forget_crash(dcp);
+	/* The link returned while the firmware was starting. */
+	WRITE_ONCE(connector->connected, true);
+	dcp_s2r_restart_done(dcp, 0);
+	flush_work(&connector->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, dcp_connector_connected(connector));
+	hotplug_expect_notification(test, connector_status_connected);
+}
+
 static struct kunit_case hotplug_test_cases[] = {
+	KUNIT_CASE(hotplug_external_restart),
+	KUNIT_CASE(hotplug_external_replug_during_restart),
 	KUNIT_CASE(hotplug_route_failure_notify),
 	KUNIT_CASE(hotplug_coalesced_ready),
 	KUNIT_CASE(hotplug_connected),
