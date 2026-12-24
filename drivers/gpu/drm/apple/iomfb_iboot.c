@@ -255,7 +255,8 @@ static int dcp_iboot_boot(struct dcp_iboot *ib)
 	struct apple_rtkit *rtk;
 	int ret;
 
-	if ((!ib->disp.hdmi && wake) || dcp_iboot_handoff_quiesced(ib)) {
+	if ((!ib->disp.hdmi && wake) || ib->untouched ||
+	    dcp_iboot_handoff_quiesced(ib)) {
 		if (wake) {
 			ret = dcp_iboot_check_wake(dcp);
 			if (ret)
@@ -1043,9 +1044,22 @@ register_kms:
 }
 
 /*
- * A main DCP that iBoot left running without a display cannot power one, so
- * the DCPEXTs own all outputs. Keep it bound without a DRM device and adopt
- * its live RTKit session so deep sleep can stop it and drop its PSD votes.
+ * When iBoot lit nothing, it leaves the main DCP quiesced like the DCPEXTs.
+ * The loader reports a state only if it started that DCP. Without a report
+ * it has to be woken: until then it answers, but never completes SET_POWER.
+ */
+static bool dcp_iboot_main_untouched(struct apple_dcp *dcp)
+{
+	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
+
+	return chosen && !of_property_present(chosen, "apple,dcp-rtkit-running") &&
+	       !dcp_iboot_check_wake(dcp);
+}
+
+/*
+ * A main DCP that the loader started, but left running without a display: the
+ * DCPEXTs own all outputs. Keep it bound without a DRM device and adopt its
+ * live RTKit session so deep sleep can stop it and drop its PSD votes.
  */
 static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 {
@@ -1057,7 +1071,6 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	u32 live = 0;
 	int ret;
 
-	dcp_iboot_drop_boot_fbs();
 	ret = of_property_read_u32(dev->of_node, "apple,afk-active-endpoints", &live);
 	if (ret || (live & ~GENMASK(15, 0)))
 		live = 0;
@@ -1209,7 +1222,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	struct t8152_display *disp;
 	struct dcp_iboot *ib;
 	u32 dp_source = 0;
-	bool main_dcp;
+	bool main_dcp, untouched = false;
 	u32 live;
 	int ret;
 
@@ -1225,17 +1238,21 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		return ret;
 
 	/*
-	 * A main DCP that the bootloader left without a display cannot power
-	 * one: its SET_POWER never completes, on HDMI or USB-C. It has one
-	 * when it drives HDMI or the bootloader's link on a USB-C port; none
-	 * when iBoot found no monitor on back-right, with HDMI alone too. Then
-	 * leave its outputs to the DCPEXTs, which start cold, and the shared
-	 * HDMI port with them. If the ports could not be read, bind as before.
+	 * The main DCP has a display when it drives HDMI or the bootloader's
+	 * link on a USB-C port; none when iBoot found no monitor on back-right,
+	 * with HDMI alone too. Without one, it is woken like a DCPEXT if nobody
+	 * started it. If the loader did, leave its outputs to the DCPEXTs, and
+	 * the shared HDMI port with them. If the ports could not be read, bind
+	 * as before.
 	 */
 	of_property_read_u32(dev->of_node, "apple,dp-source", &dp_source);
 	main_dcp = dev->of_node != hdmi_np && !dp_source;
-	if (main_dcp && source != 0 && boot_link == 0)
-		return dcp_iboot_probe_dormant(dcp);
+	if (main_dcp && source != 0 && boot_link == 0) {
+		dcp_iboot_drop_boot_fbs();
+		untouched = dcp_iboot_main_untouched(dcp);
+		if (!untouched)
+			return dcp_iboot_probe_dormant(dcp);
+	}
 
 	/*
 	 * The bootloader's AFK endpoint hand-off: without it there is no
@@ -1255,6 +1272,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	if (IS_ERR(ib))
 		return PTR_ERR(ib);
 	ib->dcp = dcp;
+	ib->untouched = untouched;
 	disp = &ib->disp;
 	disp->dcp = dcp;
 	disp->dev = dev;

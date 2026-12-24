@@ -52,6 +52,8 @@ struct dcp_iboot {
 	bool ready;
 	bool kms_work_ready;
 	bool dormant;
+	/* The main DCP as iBoot quiesced it: to be woken, not adopted */
+	bool untouched;
 	bool s2r_stopped;
 	bool s2r_was_ready;
 	/*
