@@ -1655,11 +1655,21 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
+
+	/* STOP or SUSPEND without a sink; sync_stop waits for the work */
+	if (cpriv->void_running) {
+		cpriv->void_running = false;
+		return 0;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (cpriv->open_unplugged)
+			return dcpaud_void_start(substream);
+
 		/*
 		 * Balanced by STOP, which the PCM core also sends after a
 		 * failed start; sync_stop then drains the DMA and completes
@@ -1701,7 +1711,13 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret = 0;
+
+	cancel_delayed_work_sync(&cpriv->void_work);
+	/* Such a stream has no DMA or link: one held now is a later sink's. */
+	if (cpriv->open_unplugged)
+		return 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {

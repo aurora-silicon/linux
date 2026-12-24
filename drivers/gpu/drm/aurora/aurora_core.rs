@@ -2351,6 +2351,18 @@ mod tests {
             (ADM_CO, ADM_C, 5, c | 1 << 2 | 1 << 4, None)]).busy());
     }
     #[test]
+    fn test_admission_the_turn_s_client_passes_the_next_one_once() {
+        let (a, c, m) = (1 << 1, 1 << 3, 1 << 4);
+        /* C's queue offers its exclusive command 4 before its compute command 3, which B waits
+         * for: C goes on. A's compute command 5 then takes no turn before B has gone. */
+        adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
+            (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_EX, ADM_C, 4, 0, Some(1)),
+            (ADM_EX, ADM_B, 2, a, Some(3)), (ADM_EX, ADM_C, 4, a, None),
+            (ADM_CO, ADM_C, 3, a, None), (ADM_CO, ADM_A, 5, a | c, Some(4)),
+            (ADM_EX, ADM_B, 2, a | c | m, None), (ADM_CO, ADM_A, 5, a | c | m, Some(2)),
+            (ADM_EX, ADM_C, 6, a | c | m, Some(5))]);
+    }
+    #[test]
     fn test_admission_everything_ended_leaves_nothing_behind() {
         checks!(!adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
             (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_CO, ADM_C, 3, 0b1110, None)]).busy());
@@ -4340,6 +4352,27 @@ mod tests {
         checks!(!gate.closed(), gate.close_idle().is_none());
         drop(retry);
         eqs!(gate.close_idle() => Some(true));
+
+        /* A scan that moved nothing gives the gate back. */
+        gate.finish_idle(true, false);
+        checks!(!gate.closed());
+
+        /* PTEs displaced but no page freed: the next submit must still restore. */
+        eqs!(gate.close_idle() => Some(true));
+        gate.finish_idle(true, true);
+        checks!(gate.closed());
+        let restored = core::cell::Cell::new(false);
+        drop(ok!(gate.enter(|| {
+            restored.set(true);
+            gate.reopen();
+            Ok(())
+        })));
+        checks!(restored.get(), !gate.closed());
+
+        /* A later scan never opens a gate that an earlier one left shut. */
+        eqs!(gate.close_idle() => Some(true), gate.close_idle() => Some(false));
+        gate.finish_idle(false, false);
+        checks!(gate.closed());
     }
 
     #[test]
@@ -5226,6 +5259,37 @@ mod tests {
         checks!(shim::fence_wait(h.raw(), 1000).is_ok());
     }
 
+    /// A completion event, handled as the mailbox's interrupt handler does it.
+    #[test] fn test_sksm_event_in_mailbox_irq() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::RawDmaFence;
+        struct Event {
+            slot: kernel::sync::Arc<fence::StampSlot>, stamp: u64, progress: shim::Progress,
+            retired: AtomicU32,
+        }
+        /// # Safety
+        /// `ctx` points to the test's `Event`, which outlives the call.
+        unsafe extern "C" fn handle(ctx: *mut core::ffi::c_void) {
+            // SAFETY: `ctx` is the test's event, which outlives the call.
+            let e = unsafe { &*ctx.cast::<Event>() };
+            shim::allow_spinlocks(|| {
+                e.retired.store(e.slot.retire_hardirq(e.stamp, 1), Ordering::Release);
+                e.progress.notify();
+            });
+        }
+        // There the mailbox's interrupt thread calls the driver.
+        if cfg!(CONFIG_PREEMPT_RT) { return; }
+        let (slot, progress) = (stamp_slot!(1), ok!(shim::Progress::new()));
+        let (done, stamp) = ok!(slot.push(true));
+        let out = ok!(shim::OutFence::new()).arm(&[done.raw()], None);
+        let pass = ok!(ok!(progress.wait(progress.observe(), 1_000_000_000_000)));
+        let e = Event { slot, stamp, progress, retired: AtomicU32::new(0) };
+        // SAFETY: `handle` takes an `Event` and does not sleep.
+        let ran = unsafe { shim::mbox_irq_selftest(handle, (&raw const e).cast_mut().cast()) };
+        eqs!(ran => Ok(()), e.retired.load(Ordering::Acquire) => 1);
+        for f in [&done, &out, &pass] { checks!(shim::fence_is_signaled(f.raw())); }
+    }
+
     #[test] fn test_classic_lease_on_worker() {
         use fw::{classic_pair_pick as pick, classic_pair_ready as ready, pair_lease, PairLease::*};
         use vm::classic_ready_inline as inline;
@@ -6041,8 +6105,10 @@ mod tests {
     fn test_firmware_ownership() {
         for base in chip::CHIPS.iter() {
             for ver in [[26, 6, 2], [27, 0, 0], [27, 1, 9], [27, 2, 0], [27, 3, 0]] {
-                let spec = chip::select_sksm_for_fw(base, ver);
-                let prof = abi::select_profile(spec, Some(ver));
+                let Some((spec, prof)) = abi::select_firmware(base, Some(ver), true) else {
+                    checks!(matches!(base.chip_id, 0x8140 | 0x8142), ver == [27, 3, 0]);
+                    continue;
+                };
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
                     && !abi::firmware_predates_profile(spec, prof, ver)
                     && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
@@ -11735,6 +11801,12 @@ mod tests {
         wf.finish_restart(false);
         checks!(matches!(wf.state(), St::FailedPinned { reason: "warm_restart_failed" }),
                 !wf.allows_open());
+        // The GPU is lost, but the Mac still sleeps lightly instead of not at all.
+        checks!(wf.vetoes_deep(sleep::can_stop_for_deep(true, false, true)));
+        eqs!(wf.begin_prepare(false, quiet, 11) => Ok(PA::SkipNonFirmware),
+             wf.begin_prepare(true, quiet, 11) => Err(EBUSY),
+             wf.on_complete(false, false, false, 11, false) => CA::Noop);
+        checks!(matches!(wf.state(), St::FailedPinned { .. }), !wf.allows_open());
     }
 
     #[test]
@@ -16882,6 +16954,49 @@ mod tests {
         assert!(!tr.outranked(low, 20));
     }
 
+    /// A long compute held by the gap and a render it outranks sleep on their gates while the
+    /// engine is idle: only the waiter timer can end that.
+    #[test]
+    fn test_classic_long_compute_gap_arms_timer() {
+        use kernel::dma_fence::RawDmaFence;
+
+        let now = 1_000_000_000u64;
+        let long = fw::ClassicTurn { queue: 1, prio: 2 };
+        let low = fw::ClassicTurn { queue: 2, prio: 3 };
+        let render = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_sep_long_for_test(true);
+        let kind = fw::ClassicWaitKind::LongCompute { rt: false };
+        let gate_long = ok!(tr.register_waiter(long, 1, kind, None, now));
+        let gate_low = ok!(tr.register_waiter(low, 2, render, None, now));
+
+        // Inside the gap nobody wakes, so the timer has to be armed, without spinning.
+        tr.set_long_compute_gap_for_test(fence::now_ns() + 10_000_000_000);
+        let mut wakes = [None, None];
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 0);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+
+        // Work in flight or being published wakes the waiters itself.
+        ok!(tr.claim_render(3, false));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+        tr.release_render(3, false);
+
+        // Once the gap is over the long compute runs first, then the render.
+        tr.set_long_compute_gap_for_test(fence::now_ns().saturating_sub(1));
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 1);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_long.raw()));
+        assert!(!shim::fence_is_signaled(gate_low.raw()));
+        let (_, n, _) = tr.forget_waiter_batch(long.queue, now, &mut wakes);
+        assert_eq!(n, 1);
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_low.raw()));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+    }
+
     #[test]
     fn test_classic_long_compute_render_separation() {
         use fence::note_compute_ewma_us;
@@ -18003,6 +18118,51 @@ mod tests {
         check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 0);
         check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
         check_words!(rd64, &cfg_steady; 0x2a => 0);
+    }
+
+    #[test]
+    fn test_unknown_firmware_is_refused() {
+        use abi::FwAbiId::{V26_6_2, V27_0, V27_2, V27_3};
+
+        /* What the boot loader writes for a release without a layout is not a version. */
+        eqs!(
+            crate::fw_compat::parse_os_fw_version(b"unknown\0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.3 beta\0") => None,
+        );
+        /* Chip, parsed release, whether anything was reported, and the layout (None: refused). */
+        for (id, ver, reported, want) in [
+            /* Unknown, or a beta that is only named in text. */
+            (0x6050, None, true, None),
+            (0x8140, None, true, None),
+            (0x8142, None, true, None),
+            /* The 27.3 beta by number: runs on T6050 with the 27.2 layout. */
+            (0x6050, Some([27, 2, 98]), true, Some(V27_2)),
+            /* 27.3 has a layout on T6050 only. */
+            (0x6050, Some([27, 3, 0]), true, Some(V27_3)),
+            (0x8140, Some([27, 3, 0]), true, None),
+            (0x8142, Some([27, 3, 0]), true, None),
+            /* The releases in use. */
+            (0x6050, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x6050, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x6050, Some([27, 2, 1]), true, Some(V27_2)),
+            (0x8140, Some([26, 6, 2]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 0, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 1, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x8142, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x8142, Some([27, 2, 0]), true, Some(V27_2)),
+            /* No version property at all keeps the default. */
+            (0x6050, None, false, Some(V27_0)),
+            (0x8140, None, false, Some(V26_6_2)),
+            (0x8142, None, false, Some(V27_0)),
+            /* Fixed layouts and T8152 do not depend on it. */
+            (0x8132, None, true, Some(V27_2)),
+            (0x6041, None, true, Some(V27_2)),
+            (0x8152, None, true, Some(V27_2)),
+        ] {
+            let got = abi::select_firmware(ok!(chip::lookup_by_id(id)), ver, reported);
+            eqs!(got.map(|(_, prof)| prof.abi_id) => want);
+        }
     }
 
     #[test]

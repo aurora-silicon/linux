@@ -4,6 +4,8 @@
  * which ports it takes through a sleep with the host kept.
  */
 
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 static void t6040_recovery_missed_ack_test(struct kunit *test)
@@ -618,5 +620,145 @@ static struct kunit_suite t6040_usb3_region_test_suite = {
 	.test_cases = t6040_usb3_region_test_cases,
 };
 
+/*
+ * A USB2-only node returns 0 from t6040_dp_probe() with tphy->dp left NULL.
+ * of_phy_get() treats only IS_ERR() as failure and immediately dereferences
+ * phy->ops->owner on NULL, so xlate must return ERR_PTR(-ENODEV) instead.
+ */
+static void t6040_usb2_xlate_missing_phy_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-xlate-test");
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+	struct phy *usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+	struct phy *usb3 = kunit_kzalloc(test, sizeof(*usb3), GFP_KERNEL);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	struct of_phandle_args args = { .args_count = 1 };
+	struct phy *res;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+	KUNIT_ASSERT_NOT_NULL(test, usb3);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+
+	dev_set_drvdata(dev, tphy);
+	tphy->phy = usb2;
+
+	args.args[0] = PHY_TYPE_USB2;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), usb2);
+
+	args.args[0] = PHY_TYPE_DP;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+
+	args.args[0] = PHY_TYPE_USB3;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+
+	tphy->usb3 = usb3;
+	tphy->dp = dp;
+	args.args[0] = PHY_TYPE_USB3;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), usb3);
+	args.args[0] = PHY_TYPE_DP;
+	KUNIT_EXPECT_PTR_EQ(test, t6040_usb2_xlate(dev, &args), dp);
+
+	tphy->phy = NULL;
+	args.args[0] = PHY_TYPE_USB2;
+	res = t6040_usb2_xlate(dev, &args);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(res));
+	if (IS_ERR(res))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(res), -ENODEV);
+}
+
+static int t6040_dp_set_rate_timeout_stub(struct t6040_usb2_phy *tphy, int idx)
+{
+	return -ETIMEDOUT;
+}
+
+/*
+ * A failing pin-D link-down during DP power_off must still finish teardown and
+ * return 0 so phy_power_off() releases power_count and runtime PM, and the port
+ * is not left wedged with dp_up/dp_mode_two_lanes stuck set.
+ */
+static void t6040_dp_power_off_pin_d_timeout_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-dp-off-test");
+	struct t6040_usb2_phy *tphy = t6040_sleep_test_phy(test);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	phy_set_drvdata(dp, tphy);
+
+	tphy->dp_up = true;
+	tphy->dp_mode_two_lanes = true;
+	tphy->dp_rate = 2;
+	tphy->usb3_on = false;
+	tphy->usb3_up = false;
+
+	kunit_activate_static_stub(test, t6040_dp_set_rate,
+				   t6040_dp_set_rate_timeout_stub);
+
+	KUNIT_EXPECT_EQ(test, t6040_dp_power_off(dp), 0);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_up);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_mode_two_lanes);
+	KUNIT_EXPECT_EQ(test, tphy->dp_rate, -1);
+	KUNIT_EXPECT_TRUE(test, t6040_can_sleep_in_place(tphy));
+}
+
+/*
+ * If 4-lane DP PHY bring-up fails in t6040_usb3_wake(), t6040_dp_phy_init()
+ * must put CFG back to sleep and t6040_dp_power_on() must reclaim USB3 lanes
+ * rather than leaving CFG unclamped and usb3_lent stuck set.
+ */
+static void t6040_dp_power_on_wake_fail_cleanup_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "t6040-dp-on-test");
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+	struct phy *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	u32 *fake_cfg = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+	KUNIT_ASSERT_NOT_NULL(test, fake_cfg);
+
+	tphy->dev = dev;
+	mutex_init(&tphy->lock);
+	phy_set_drvdata(dp, tphy);
+	tphy->regs[T6040_USB3_CFG] = (void __iomem *)fake_cfg;
+	tphy->usb3_ok = true;
+	tphy->dp_ok = true;
+
+	KUNIT_EXPECT_EQ(test, t6040_dp_power_on(dp), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, tphy->dp_up);
+	KUNIT_EXPECT_FALSE(test, tphy->usb3_lent);
+
+	ctrl = fake_cfg[T6040_CFG_CTRL / sizeof(u32)];
+	KUNIT_EXPECT_EQ(test, ctrl & T6040_CFG_CTRL_SLEEP_B_SML, 0U);
+	KUNIT_EXPECT_NE(test, ctrl & T6040_CFG_CTRL_CLAMP, 0U);
+}
+
+static struct kunit_case t6040_dp_xlate_test_cases[] = {
+	KUNIT_CASE(t6040_usb2_xlate_missing_phy_test),
+	KUNIT_CASE(t6040_dp_power_off_pin_d_timeout_test),
+	KUNIT_CASE(t6040_dp_power_on_wake_fail_cleanup_test),
+	{}
+};
+
+static struct kunit_suite t6040_dp_xlate_test_suite = {
+	.name = "phy-apple-t6040-dp-xlate",
+	.test_cases = t6040_dp_xlate_test_cases,
+};
+
 kunit_test_suites(&t6040_recovery_test_suite, &t6040_sleep_test_suite,
-		  &t6040_usb2_mode_test_suite, &t6040_usb3_region_test_suite);
+		  &t6040_usb2_mode_test_suite, &t6040_usb3_region_test_suite,
+		  &t6040_dp_xlate_test_suite);

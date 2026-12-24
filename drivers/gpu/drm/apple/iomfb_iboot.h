@@ -54,6 +54,13 @@ struct dcp_iboot {
 	bool dormant;
 	bool s2r_stopped;
 	bool s2r_was_ready;
+	/*
+	 * The bootloader's picture stays on a USB-C monitor until the port
+	 * driver has reported it: dcp_iboot_start_work().
+	 */
+	bool start_pending;
+	unsigned long start_deadline;
+	struct delayed_work start_work;
 	void __iomem *coproc;
 	void __iomem *coproc_psd;
 
