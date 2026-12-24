@@ -8296,16 +8296,22 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 
 	/*
-	 * A Type-C CRTC turned off after its display was unplugged (see
-	 * below, where its own connection is left alone): a present in flight
-	 * for that display may never complete, and the power-off waits behind
-	 * it on the queue's firmware. Its watchdog retires it
-	 * (iomfb_present_lost()). Any other power-off stops the watchdog, as
-	 * the display that is still there completes its present.
+	 * A Type-C CRTC turned off after its display was unplugged — either by
+	 * the Type-C mux (see below, where its own connection is left alone)
+	 * or by the firmware with cable HPD still high (for instance a dock
+	 * HPD bounce where the firmware closed the pipe and swallowed an
+	 * in-flight present): a present in flight for that display may never
+	 * complete, and the power-off or next power-on waits behind it on the
+	 * queue's firmware. Its watchdog retires it (iomfb_present_lost()).
+	 * Any other power-off stops the watchdog, as the display that is still
+	 * there completes its present.
 	 */
 	if (dcp_is_typec_output(dcp)) {
 		scoped_guard(mutex, &dcp->hpd_mutex)
 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
+		if (!display_gone)
+			display_gone = dcp_typec_fw_unplugs(dcp) !=
+				       READ_ONCE(dcp->crtc_fw_unplugs);
 	}
 	if (display_gone)
 		iomfb_present_lost(dcp, true);
