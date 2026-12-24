@@ -453,6 +453,10 @@ pub(crate) struct ClassicRenderManagers {
     pb_ring_fw: FwObj,
     pb_counter_fw: FwObj,
     pb_mgr_fw: FwObj,
+    /* Extension PB managers and ASC-cached block lists live here (not on ClassicRenderPool) so
+     * `ClassicRenderPool::trim()` never frees a manager that firmware last bound on this pair. */
+    pb_mgr_ext: [Option<FwObj>; 2],
+    pb_blocks_ext: [Option<FwObj>; 2],
 }
 
 impl ClassicRenderManagers {
@@ -469,6 +473,8 @@ impl ClassicRenderManagers {
                 pb_ring_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
                 pb_counter_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
                 pb_mgr_fw: fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?,
+                pb_mgr_ext: [None, None],
+                pb_blocks_ext: [None, None],
             }? Error),
             GFP_KERNEL,
         )
@@ -480,8 +486,6 @@ pub(crate) struct ClassicRenderPool {
     pb_heap: PinnedPages,
     pb_heap_ext: [Option<PinnedPages>; 2],
     pb_ext_charges: [Option<gem::MemReservation>; 2],
-    pb_mgr_ext: [Option<FwObj>; 2],
-    pb_blocks_ext: [Option<FwObj>; 2],
     active_pb_mgr_va: AtomicU64,
     pb_mapped_blocks: AtomicU32,
     pb_active_blocks: AtomicU32,
@@ -650,16 +654,16 @@ impl ClassicRenderPool {
 
     fn pb_mgr_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
         match blocks {
-            PB_HEAP_TIER1_BLOCKS => self.pb_mgr_ext[0].as_ref(),
-            PB_HEAP_MAX_BLOCKS => self.pb_mgr_ext[1].as_ref(),
+            PB_HEAP_TIER1_BLOCKS => self.managers.pb_mgr_ext[0].as_ref(),
+            PB_HEAP_MAX_BLOCKS => self.managers.pb_mgr_ext[1].as_ref(),
             _ => None,
         }
     }
 
     fn pb_blocks_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
         match blocks {
-            PB_HEAP_TIER1_BLOCKS => self.pb_blocks_ext[0].as_ref(),
-            PB_HEAP_MAX_BLOCKS => self.pb_blocks_ext[1].as_ref(),
+            PB_HEAP_TIER1_BLOCKS => self.managers.pb_blocks_ext[0].as_ref(),
+            PB_HEAP_MAX_BLOCKS => self.managers.pb_blocks_ext[1].as_ref(),
             _ => None,
         }
     }
@@ -676,7 +680,7 @@ impl ClassicRenderPool {
     }
 
     /// Frees a pool that no VM maps and firmware has finished with, keeping its managers for the
-    /// pair's next pool. The pass slots, PB heap and UMA pool (up to about 450 MiB) reach the GPU
+    /// pair's next pool. The pass slots, PB heap and UMA pool (up to about 640 MiB) reach the GPU
     /// only through the VM that holds the pair, which unmapped them before it returned the pair
     /// or gave back the pool; firmware reads a pass slot's scene and TPC only for a render queued
     /// on it, and both happen only once every render of the pair has retired.
@@ -4063,11 +4067,9 @@ impl Vm {
                 }
             }
         }
-        if !is_g15_abi {
-            let eff_slots = target.max(old_len);
-            let want_tier = classic_pb_target_tier(in_flight, eff_slots);
-            self.grow_classic_pb_heap_mapped(ddev, fw, want_tier, pb_mapped);
-        }
+        let eff_slots = target.max(old_len);
+        let want_tier = classic_pb_target_tier(in_flight, eff_slots);
+        self.grow_classic_pb_heap_mapped(ddev, fw, want_tier, pb_mapped, is_g15_abi);
     }
 
     fn grow_classic_pb_heap_mapped(
@@ -4076,6 +4078,7 @@ impl Vm {
         fw: &Arc<Firmware>,
         want_tier: usize,
         cur_mapped: u32,
+        is_g15_abi: bool,
     ) {
         if want_tier == 0 || want_tier >= PB_HEAP_TIER_BLOCKS.len() {
             return;
@@ -4089,10 +4092,16 @@ impl Vm {
         for ext_idx in 0..want_tier {
             let end_block = PB_HEAP_TIER_BLOCKS[ext_idx + 1];
             let range = PB_HEAP_EXT_RANGES[ext_idx];
-            let already = {
+            let (already, has_mgr, has_blocks) = {
                 let guard = self.classic_render_pipe.lock();
-                guard.as_ref().and_then(|st| st.pipe.pool.as_deref())
-                    .is_some_and(|rp| rp.pb_heap_ext[ext_idx].is_some())
+                match guard.as_ref().and_then(|st| st.pipe.pool.as_deref()) {
+                    Some(rp) => (
+                        rp.pb_heap_ext[ext_idx].is_some(),
+                        rp.managers.pb_mgr_ext[ext_idx].is_some(),
+                        rp.managers.pb_blocks_ext[ext_idx].is_some(),
+                    ),
+                    None => return,
+                }
             };
             if already {
                 continue;
@@ -4111,21 +4120,34 @@ impl Vm {
             let Some(charge) = charge else { return; };
             let Ok(ext_bytes) = usize::try_from(range.1) else { return; };
             let Ok(pages) = PinnedPages::new(dev, ext_bytes) else { return; };
-            // Allocate a brand-new PB manager page and ASC-cached block list per growth tier
-            // so ASC firmware never sees a mutated non-coherent D-cache line at a reused VA.
-            let Ok(fresh_mgr) = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false) else { return; };
-            let Ok(fresh_blocks) = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000) else {
-                drop(fresh_mgr);
-                return;
+            // Allocate a per-tier PB manager page and ASC-cached block list once per pair (kept
+            // in `ClassicRenderManagers` across trims) so firmware never sees a freed manager or
+            // a mutated non-coherent D-cache line at a reused VA.
+            let fresh_mgr = if has_mgr {
+                None
+            } else {
+                let Ok(m) = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false) else { return; };
+                Some(m)
             };
-            // SAFETY: `fresh_blocks` is an exclusively owned 0x8000-byte DMA object,
-            // not yet visible to firmware; seed it once so it is never mutated after exposure.
-            unsafe {
-                let bb = core::slice::from_raw_parts_mut(fresh_blocks.cpu, 0x8000);
-                Self::encode_classic_pb_block_list_range(bb, 0, end_block);
+            let fresh_blocks = if has_blocks {
+                None
+            } else {
+                let Ok(b) = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000) else {
+                    drop(fresh_mgr);
+                    return;
+                };
+                // SAFETY: `b` is an exclusively owned 0x8000-byte DMA object,
+                // not yet visible to firmware; seed it once so it is never mutated after exposure.
+                unsafe {
+                    let bb = core::slice::from_raw_parts_mut(b.cpu, 0x8000);
+                    Self::encode_classic_pb_block_list_range(bb, 0, end_block);
+                }
+                b.clean_all();
+                Some(b)
+            };
+            if fresh_mgr.is_some() || fresh_blocks.is_some() {
+                fw.sync_and_tlbi_fw();
             }
-            fresh_blocks.clean_all();
-            fw.sync_and_tlbi_fw();
             let mut guard = self.classic_render_pipe.lock();
             let Some(st) = (*guard).as_mut() else {
                 drop(guard);
@@ -4143,7 +4165,10 @@ impl Vm {
                 drop(pages);
                 return;
             };
-            if rp.pb_heap_ext[ext_idx].is_some() {
+            if rp.pb_heap_ext[ext_idx].is_some()
+                || (rp.managers.pb_mgr_ext[ext_idx].is_none() && fresh_mgr.is_none())
+                || (rp.managers.pb_blocks_ext[ext_idx].is_none() && fresh_blocks.is_none())
+            {
                 drop(guard);
                 drop(fresh_blocks);
                 drop(fresh_mgr);
@@ -4153,7 +4178,13 @@ impl Vm {
             }
             let map_res: Result<u32> = (|| {
                 let mut g = self.inner.lock();
-                Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                Self::map_within_attr(
+                    &mut g.pt,
+                    range,
+                    range.0,
+                    pages.pages(),
+                    classic_gpu_only_pte(is_g15_abi),
+                )?;
                 Ok(g.binding.asid())
             })();
             match map_res {
@@ -4170,12 +4201,20 @@ impl Vm {
             }
             // Do not mutate `pb_blocks_fw`, `pb_pages_fw`, `pb_ring_fw`, `pb_counter_fw`,
             // or `pb_mgr_fw` while renders are in flight; `classic_render_acquire()` reseeds
-            // the uncached tables and swaps to `fresh_mgr` / `fresh_blocks` on the next idle
+            // the uncached tables and swaps to `pb_mgr_ext` / `pb_blocks_ext` on the next idle
             // InitBM.
             rp.pb_heap_ext[ext_idx] = Some(pages);
             rp.pb_ext_charges[ext_idx] = Some(charge);
-            rp.pb_mgr_ext[ext_idx] = Some(fresh_mgr);
-            rp.pb_blocks_ext[ext_idx] = Some(fresh_blocks);
+            if let Some(m) = fresh_mgr {
+                if rp.managers.pb_mgr_ext[ext_idx].is_none() {
+                    rp.managers.pb_mgr_ext[ext_idx] = Some(m);
+                }
+            }
+            if let Some(b) = fresh_blocks {
+                if rp.managers.pb_blocks_ext[ext_idx].is_none() {
+                    rp.managers.pb_blocks_ext[ext_idx] = Some(b);
+                }
+            }
             rp.pb_mapped_blocks.store(end_block, Ordering::Release);
         }
     }
@@ -4213,7 +4252,13 @@ impl Vm {
             }
             for (ext, &range) in rp.pb_heap_ext.iter().zip(PB_HEAP_EXT_RANGES.iter()) {
                 if let Some(pages) = ext.as_ref() {
-                    Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                    Self::map_within_attr(
+                        &mut g.pt,
+                        range,
+                        range.0,
+                        pages.pages(),
+                        classic_gpu_only_pte(rp.is_g15_abi),
+                    )?;
                 }
             }
             for (sl, &span) in rp
@@ -4805,8 +4850,6 @@ impl Vm {
                 pb_heap,
                 pb_heap_ext: [None, None],
                 pb_ext_charges: [None, None],
-                pb_mgr_ext: [None, None],
-                pb_blocks_ext: [None, None],
                 active_pb_mgr_va: AtomicU64::new(initial_pb_mgr_va),
                 pb_mapped_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
                 pb_active_blocks: AtomicU32::new(PB_HEAP_BLOCKS),
