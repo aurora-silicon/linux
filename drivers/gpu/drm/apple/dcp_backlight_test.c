@@ -1225,6 +1225,18 @@ static void edr_ceiling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_edr_ceiling(U32_MAX), 65535999U);
 }
 
+/* HDR on the built-in panel: by default only where the picture was seen to be right. */
+static void dcp_panel_hdr_offer_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, dcp_panel_hdr_offer(-1, true, true));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(-1, true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(0, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_panel_hdr_offer(1, true, false));
+	/* A panel without headroom, or firmware without EDR: never. */
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(-1, false, true));
+	KUNIT_EXPECT_FALSE(test, dcp_panel_hdr_offer(1, false, true));
+}
+
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
@@ -1461,6 +1473,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_fade_presents_test),
 	KUNIT_CASE(backlight_binary64_test),
 	KUNIT_CASE(edr_ceiling_test),
+	KUNIT_CASE(dcp_panel_hdr_offer_test),
 	KUNIT_CASE(edr_target_test),
 	KUNIT_CASE(edr_low_end_steady_test),
 	KUNIT_CASE(edr_fade_monotonic_test),
