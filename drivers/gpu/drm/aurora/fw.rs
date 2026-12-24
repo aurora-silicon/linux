@@ -1713,6 +1713,20 @@ impl ClassicEngineTrack {
         )
     }
 
+    fn rt_pub_conflict(&self, vm_id: u32, rt: bool) -> bool {
+        if rt {
+            self.pub_comps.iter().filter(|&&id| id == vm_id).count()
+                > self.pub_rt.iter().filter(|&&id| id == vm_id).count()
+        } else {
+            self.pub_rt.contains(&vm_id)
+        }
+    }
+
+    fn rt_mode_blocked(&self, vm_id: u32, rt: bool) -> bool {
+        rt_compute_blocker(&self.active_comps, &self.active_rt, vm_id, rt).is_some()
+            || self.rt_pub_conflict(vm_id, rt)
+    }
+
     fn waiter_blocked(&self, w: &ClassicWaiter, now: u64) -> bool {
         if self.initbm.is_some() {
             return true;
@@ -1753,12 +1767,7 @@ impl ClassicEngineTrack {
                 if self.compute_waiter_blocked(w.vm_id, contended_blocker, false, w.ewma_us, now) {
                     return true;
                 }
-                if rt {
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
-                } else {
-                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
-                        || self.pub_rt.contains(&w.vm_id)
-                }
+                self.rt_mode_blocked(w.vm_id, rt)
             }
             ClassicWaitKind::LongCompute { rt } => {
                 if other_fences(&self.active_comps)
@@ -1786,12 +1795,7 @@ impl ClassicEngineTrack {
                 {
                     return true;
                 }
-                if rt {
-                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
-                } else {
-                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
-                        || self.pub_rt.contains(&w.vm_id)
-                }
+                self.rt_mode_blocked(w.vm_id, rt)
             }
             ClassicWaitKind::Render { mesh, initbm } => {
                 if initbm
@@ -2011,20 +2015,13 @@ impl ClassicEngineTrack {
         pipe: u64,
         rt: bool,
         limit: usize,
-        now: u64,
     ) -> Option<Option<Fence>> {
         sweep_signaled(&mut self.active_comps);
         sweep_signaled(&mut self.active_rt);
-        // The pipe limit allows reuse of the same pipe. Keep contended RT at one flight.
-        if rt && self.is_contended(now) {
-            if let Some((_, f)) = self.active_comps.iter().find(|(id, _)| *id == vm_id) {
-                return Some(Some(f.clone()));
-            }
-        }
         if let Some(f) = rt_compute_blocker(&self.active_comps, &self.active_rt, vm_id, rt) {
             return Some(Some(f));
         }
-        if !rt && self.pub_rt.contains(&vm_id) {
+        if self.rt_pub_conflict(vm_id, rt) {
             return Some(None);
         }
         vm_pipe_blocker(&self.active_comps, &self.pub_comps, vm_id, pipe, limit)
@@ -11929,7 +11926,7 @@ impl Firmware {
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
                 let blocker = tr
                     .compute_share_blocker(vm_id, peer_waiting, is_long, ewma_us, now)
-                    .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit, now));
+                    .or_else(|| tr.compute_local_blocker(vm_id, pipe, rt, limit));
                 if let Some(wait_fence) = blocker {
                     // Keep a different queue's place in the same-VM rotation. A stream
                     // waiting for its own work can sleep directly on the retiring fence.
