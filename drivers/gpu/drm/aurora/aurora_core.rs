@@ -2351,6 +2351,18 @@ mod tests {
             (ADM_CO, ADM_C, 5, c | 1 << 2 | 1 << 4, None)]).busy());
     }
     #[test]
+    fn test_admission_the_turn_s_client_passes_the_next_one_once() {
+        let (a, c, m) = (1 << 1, 1 << 3, 1 << 4);
+        /* C's queue offers its exclusive command 4 before its compute command 3, which B waits
+         * for: C goes on. A's compute command 5 then takes no turn before B has gone. */
+        adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
+            (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_EX, ADM_C, 4, 0, Some(1)),
+            (ADM_EX, ADM_B, 2, a, Some(3)), (ADM_EX, ADM_C, 4, a, None),
+            (ADM_CO, ADM_C, 3, a, None), (ADM_CO, ADM_A, 5, a | c, Some(4)),
+            (ADM_EX, ADM_B, 2, a | c | m, None), (ADM_CO, ADM_A, 5, a | c | m, Some(2)),
+            (ADM_EX, ADM_C, 6, a | c | m, Some(5))]);
+    }
+    #[test]
     fn test_admission_everything_ended_leaves_nothing_behind() {
         checks!(!adm_run(&[(ADM_EX, ADM_A, 1, 0, None), (ADM_EX, ADM_B, 2, 0, Some(1)),
             (ADM_CO, ADM_C, 3, 0, Some(1)), (ADM_CO, ADM_C, 3, 0b1110, None)]).busy());
