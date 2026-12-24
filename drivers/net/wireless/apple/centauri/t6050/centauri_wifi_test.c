@@ -327,7 +327,7 @@ static void rx_poll_recheck_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
 							true, false, true, false));
 
-	/* Early-stopped drains (bad descriptor / full post ring) must not spin NAPI. */
+	/* Early-stopped drains (full post ring) must not spin NAPI. */
 	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
 							false, true, false, false));
 	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
@@ -732,6 +732,124 @@ static void drain_late_tail_test(struct kunit *test)
 	mutex_unlock(&wifi->lock);
 }
 
+/* Put an entry of 64 bytes for @cookie in @slot of completion ring 15. */
+static void rx_test_completion(struct centauri_t6050_wifi *wifi, u16 slot,
+			       u16 ring, u16 cookie, u32 status)
+{
+	u8 *entry = wifi->a.window + 0x240000 + slot * 32;
+
+	put_unaligned_le32(ring << 16, entry);
+	put_unaligned_le32(cookie | 64 << 16, entry + 4);
+	put_unaligned_le32(status, entry + 8);
+	put_unaligned_le32(BIT(7), entry + 12);
+}
+
+static u32 rx_test_posted(struct centauri_t6050_wifi *wifi, u16 slot)
+{
+	return get_unaligned_le32(wifi->a.window + 0x520000 + slot * 16 + 12);
+}
+
+static int rx_test_collect(struct centauri_t6050_wifi *wifi, int budget,
+			   bool *drained)
+{
+	struct sk_buff_head frames;
+	int done;
+
+	__skb_queue_head_init(&frames);
+	spin_lock_bh(&wifi->data_rx_lock);
+	done = data_rx_collect(wifi, NULL, budget, &frames, drained);
+	spin_unlock_bh(&wifi->data_rx_lock);
+	return done;
+}
+
+/* A bad entry does not hold up the good one behind it, nor lose its buffer. */
+static void data_rx_bad_completion_skipped_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	const u16 last = DATA_RX_SLOTS - 1;
+	bool drained;
+
+	wifi->data_rings_open = BIT(4);
+	/* A bad status, no buffer, another ring's entry, then a good one. */
+	rx_test_completion(wifi, 0, 12, 1, 1);
+	rx_test_completion(wifi, 1, 12, 0, 0);
+	rx_test_completion(wifi, 2, 13, 3, 0);
+	rx_test_completion(wifi, 3, 12, 2, 0);
+	index_write(wifi, 0, 207, 4);
+	/* Every buffer but one is posted, as after the ring is opened. */
+	index_write(wifi, 3, 12, last);
+
+	/* While the post ring is full, a bad entry waits, not counted yet. */
+	KUNIT_EXPECT_EQ(test, rx_test_collect(wifi, 64, &drained), 0);
+	KUNIT_EXPECT_FALSE(test, drained);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_bad, 0);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), 0);
+
+	/* Bad entries use up the budget like good ones. */
+	index_write(wifi, 1, 12, 4);
+	KUNIT_EXPECT_EQ(test, rx_test_collect(wifi, 2, &drained), 2);
+	KUNIT_EXPECT_FALSE(test, drained);
+	KUNIT_EXPECT_EQ(test, rx_test_collect(wifi, 64, &drained), 2);
+	KUNIT_EXPECT_TRUE(test, drained);
+	KUNIT_EXPECT_EQ(test, rx_test_collect(wifi, 64, &drained), 0);
+
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), 4);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_bad, 3);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.rx_errors, 3);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_received, 1);
+
+	/* Buffers 1 and 2 are posted once each; the other two name none. */
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_reposted, 2);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 3, 12), 1);
+	KUNIT_EXPECT_EQ(test, rx_test_posted(wifi, last), 1);
+	KUNIT_EXPECT_EQ(test, rx_test_posted(wifi, 0), 2);
+	KUNIT_EXPECT_EQ(test, rx_test_posted(wifi, 1), 0);
+}
+
+/* Put a completion of ring 25 in @slot of completion ring 76. */
+static void tx_test_completion(struct centauri_t6050_wifi *wifi, u16 slot,
+			       u16 cookie, u16 count)
+{
+	u8 *entry = wifi->a.window + 0x200000 + slot * 32;
+
+	put_unaligned_le32(25 << 16, entry);
+	entry[1] = count ? BIT(0) : 0;
+	put_unaligned_le16(cookie, entry + 4);
+	put_unaligned_le16(count, entry + 9);
+}
+
+/* A bad completion does not hold up the good one behind it. */
+static void data_tx_bad_completion_skipped_test(struct kunit *test)
+{
+	struct centauri_t6050_wifi *wifi = ring_test_alloc(test);
+	bool drained;
+
+	wifi->data_rings_open = BIT(5);
+	wifi->data_tx_busy[0] = true;
+	wifi->data_tx_busy[2] = true;
+	wifi->data_tx_submitted = 2;
+	/* No slot, slots 0 and 1 of which only 0 is busy, then slot 2. */
+	tx_test_completion(wifi, 0, 0, 0);
+	tx_test_completion(wifi, 1, 2, 2);
+	tx_test_completion(wifi, 2, 3, 0);
+	index_write(wifi, 0, 192, 3);
+
+	spin_lock_bh(&wifi->data_tx_lock);
+	data_tx_run(wifi, false, &drained);
+	spin_unlock_bh(&wifi->data_tx_lock);
+
+	KUNIT_EXPECT_TRUE(test, drained);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 192), 3);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_bad, 2);
+	KUNIT_EXPECT_FALSE(test, wifi->data_tx_busy[0]);
+	KUNIT_EXPECT_FALSE(test, wifi->data_tx_busy[2]);
+	/* Slot 0 is given up as failed, and nothing stays in flight. */
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_completed, 2);
+	KUNIT_EXPECT_EQ(test, wifi->data_tx_failed, 1);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_errors, 1);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.tx_packets, 1);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(ps_unicast_policy_test),
 	KUNIT_CASE(ps_invalidate_test),
@@ -748,6 +866,8 @@ static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE(rx_poll_recheck_test),
 	KUNIT_CASE(refill_tail_test),
 	KUNIT_CASE(drain_late_tail_test),
+	KUNIT_CASE(data_rx_bad_completion_skipped_test),
+	KUNIT_CASE(data_tx_bad_completion_skipped_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),
 	{}
