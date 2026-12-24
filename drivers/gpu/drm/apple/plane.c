@@ -2934,6 +2934,7 @@ static int apple_plane_atomic_check_v26_6(struct drm_plane *plane,
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(commit, plane);
 	struct drm_crtc_state *crtc_state;
 	struct dcp_m4_frame frame;
+	struct apple_dcp *dcp;
 	int ret;
 
 	if (!new->crtc)
@@ -2948,8 +2949,10 @@ static int apple_plane_atomic_check_v26_6(struct drm_plane *plane,
 		return ret;
 	if (!new->visible)
 		return crtc_state->active ? -EINVAL : 0;
+	dcp = platform_get_drvdata(to_apple_crtc(new->crtc)->dcp);
 	return iomfb_m4_plane_frame(new, crtc_state->mode.hdisplay,
-				     crtc_state->mode.vdisplay, &frame);
+				    crtc_state->mode.vdisplay,
+				    dcp_m4_scanout_y(dcp, &crtc_state->mode), &frame);
 }
 
 static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs_v26_6 = {

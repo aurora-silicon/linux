@@ -31,13 +31,14 @@
  * baseline, so the driver keeps one per cell, picks local maxima of
  * (baseline - raw), and centroids 3x3.
  *
- * The sensor covers the whole panel, notch rows included, and so do the ABS
- * ranges. While the display hides the notch rows the picture is shorter
- * than the panel, and a compositor maps the whole ABS range onto it: the
- * driver then maps the panel below the notch onto the whole range
- * (panel-notch.h). A contact in the notch band is not reported until it
- * first reaches the picture (an edge swipe then starts at its top edge);
- * once reported, a contact that slides into the band stays on the top edge.
+ * The sensor covers the whole panel, notch rows and rounded corners included,
+ * and so do the ABS ranges. While the display hides the notch rows or those of
+ * the bottom corners the picture is shorter than the panel, and a compositor
+ * maps the whole ABS range onto it: the driver then maps the part of the panel
+ * that shows the picture onto the whole range (panel-notch.h). A contact in a
+ * hidden band is not reported until it first reaches the picture (an edge
+ * swipe then starts at the picture's edge); once reported, a contact that
+ * slides into a band stays on that edge.
  * When the geometry changes, every contact lifts and touches down again
  * under the new one.
  */
@@ -115,7 +116,7 @@ struct kiwi {
 	struct input_dev *input;
 	int size_x, size_y;
 	int res_x, res_y;
-	u32 notch_band;	/* ABS_Y positions hidden above the picture, 0: none */
+	struct apple_panel_band band;	/* ABS_Y positions hidden around the picture */
 	spinlock_t lock;	/* serialises kiwi_raw_event() against kiwi_input_open() */
 	bool input_ready;	/* protected by lock: input device is registered */
 	bool have_base;
@@ -631,13 +632,13 @@ static void kiwi_report(struct kiwi *k)
 	struct apple_panel_notch notch = apple_panel_notch_get();
 	struct input_dev *input = k->input;
 	bool relift = false;
-	u32 band;
+	struct apple_panel_band band;
 	int j, j2;
 
 	/* a new picture: lift every contact, they touch down again next frame */
 	band = apple_panel_notch_band(&notch, k->size_y);
-	if (band != k->notch_band) {
-		k->notch_band = band;
+	if (band.top != k->band.top || band.bottom != k->band.bottom) {
+		k->band = band;
 		relift = true;
 	}
 
@@ -717,7 +718,7 @@ static void kiwi_report(struct kiwi *k)
 			/* Row 0 is the bottom edge of the panel. */
 			x = clamp(x, 0, k->size_x - 1);
 			y = clamp(k->size_y - 1 - y, 0, k->size_y - 1);
-			on_picture = apple_panel_notch_map(k->notch_band, k->size_y, y, &py);
+			on_picture = apple_panel_notch_map(&k->band, k->size_y, y, &py);
 			y = py;
 			if (relift)
 				c->shown = false;

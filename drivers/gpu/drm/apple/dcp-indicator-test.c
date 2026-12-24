@@ -67,11 +67,17 @@ static void indicator_image_matches_request(struct kunit *test)
 /* A modeset to another size or notch offset needs a new image. */
 static void indicator_geometry_change_redraws(struct kunit *test)
 {
-	struct dcp_ind_geometry a = { 3024, 1890, 74, true, false };
+	struct dcp_ind_geometry a = {
+		.mode_width = 3024, .mode_height = 1890, .scanout_y = 74,
+		.premultiplied = true,
+	};
 	struct dcp_ind_geometry b = a;
 
 	KUNIT_EXPECT_TRUE(test, dcp_ind_same_geometry(a, b));
 	b.scanout_y = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_same_geometry(a, b));
+	b = a;
+	b.hidden_bottom = 54;
 	KUNIT_EXPECT_FALSE(test, dcp_ind_same_geometry(a, b));
 	b = a;
 	b.mode_width = 1512;
@@ -889,7 +895,9 @@ static void indicator_v3_cache_keys_and_custom_style(struct kunit *test)
 {
 	struct dcp_ind_presentation want = { .gen = 4, .theme_seq = 2, .mask = CAM };
 	struct dcp_ind_presentation have = want;
-	struct dcp_ind_geometry g1 = { 2560, 1600, 0, true, false };
+	struct dcp_ind_geometry g1 = {
+		.mode_width = 2560, .mode_height = 1600, .premultiplied = true,
+	};
 	struct dcp_ind_geometry g2 = g1;
 	struct dcp_ind_visible custom;
 

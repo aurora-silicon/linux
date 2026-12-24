@@ -230,9 +230,9 @@ struct dcp_display_mode {
 	u64 automatic_catalog_sequence;
 	bool automatic_service_pending;
 	bool has_bootstrap;
-	/* The notch-free twin of a full-panel timing (dcp-notch.h). */
-	bool notch_free;
-	/* A full-panel timing that has one. */
+	/* The edges this twin of a full-panel timing hides (dcp-notch.h). */
+	u8 hidden;
+	/* A full-panel timing that has twins. */
 	bool notch_twin;
 	/* Immutable receipt provenance; never retag a cached exception. */
 	struct dcp_metadata_ticket unsafe_rgb8_ticket;

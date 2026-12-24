@@ -4263,8 +4263,8 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		}
 		return;
 	}
-	/* A rejected swap above keeps the previous frame's notch geometry. */
-	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->notch_swap_y));
+	/* A rejected swap above keeps the previous frame's geometry. */
+	dcp_notch_scanned_out(dcp, READ_ONCE(dcp->swap_hidden));
 	if (dcp_is_ext26(dcp) && dcp->ext26_early_complete && dcp->ext26_early_id == swap_id) {
 		u64 received = dcp->ext26_rx_ns;
 
@@ -5568,7 +5568,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	u64 iova;
 	int l;
 	int has_surface = 0;
-	u32 notch_y;
+	struct dcp_edges edges = dcp_edges(dcp);
+	u32 hidden;
 
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
 	bool update_brightness;
@@ -5697,13 +5698,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.surf_ids[apl_plane->iomfb_surf] = plane->base.id;
 #endif
 
-		/* A notch-free mode is scanned out below the notch rows. */
-		notch_y = dcp_notch_offset(phys_mode,
-					   READ_ONCE(dcp->notch_panel_rows),
-					   dcp->notch_rows);
+		/* Scanned out below the notch rows if the mode hides them. */
+		hidden = dcp_notch_hidden(phys_mode,
+					  READ_ONCE(dcp->notch_panel_rows), &edges);
 		/* Published once the firmware takes the swap (dcp_swapped()). */
-		WRITE_ONCE(dcp->notch_swap_y, notch_y);
-		req->swap.dst_rect[l].y += dcp->notch_height + notch_y;
+		WRITE_ONCE(dcp->swap_hidden, hidden);
+		req->swap.dst_rect[l].y += dcp->notch_height + dcp_edges_top(&edges, hidden);
 
 		req->surf_iova[l] = iova;
 		req->surf[l].base = *surf;
@@ -5824,7 +5824,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		/* Native scanout coordinates, placed like the planes' (see above). */
 		req->swap.dst_rect[l].y += dcp->notch_height +
 			dcp_notch_offset(phys_mode,
-					 READ_ONCE(dcp->notch_panel_rows), dcp->notch_rows);
+					 READ_ONCE(dcp->notch_panel_rows), &edges);
 		req->surf_iova[l] = ind->iova;
 		req->surf[l].base = ind->surf;
 #if DCP_FW_H17(DCP_FW_VER)

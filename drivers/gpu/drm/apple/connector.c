@@ -286,15 +286,21 @@ static void dcp_afk_debugfs_root(struct platform_device *pdev, int ep, struct de
 #endif
 }
 
-/* The panel's notch state (dcp-notch.h), for checking what is on screen. */
+/* The panel's geometry (dcp-notch.h), for checking what is on screen. */
 static int notch_show(struct seq_file *m, void *v)
 {
 	struct apple_dcp *dcp = m->private;
+	struct dcp_edges edges = dcp_edges(dcp);
+	u32 policy = READ_ONCE(dcp->hidden_policy);
+	u32 hidden = READ_ONCE(dcp->scanout_hidden);
 
-	seq_printf(m, "rows %u\npanel_rows %u\npolicy %s\nowned %u\nscanout_y %u\n",
+	seq_printf(m, "rows %u\npanel_rows %u\npolicy %s\nowned %u\nscanout_y %u\n"
+		   "bottom_rows %u\nbottom_policy %s\nscanout_bottom %u\n",
 		   dcp->notch_rows, READ_ONCE(dcp->notch_panel_rows),
-		   READ_ONCE(dcp->notch_policy) == DCP_NOTCH_SHOWN ? "shown" : "hidden",
-		   READ_ONCE(dcp->notch_owned), READ_ONCE(dcp->notch_scanout_y));
+		   policy & BIT(DCP_EDGE_TOP) ? "hidden" : "shown",
+		   READ_ONCE(dcp->notch_owned), dcp_edges_top(&edges, hidden),
+		   dcp->bottom_rows, policy & BIT(DCP_EDGE_BOTTOM) ? "hidden" : "shown",
+		   dcp_edges_bottom(&edges, hidden));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(notch);
@@ -309,7 +315,7 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 		iomfb_m4_debugfs_init(dcp, root);
 	if (dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->main_display)
 		iomfb_v27_debugfs_init(dcp, root);
-	if (dcp && dcp->notch_rows && dcp_notch_dynamic(dcp))
+	if (dcp && dcp_hideable(dcp))
 		debugfs_create_file("notch", 0444, root, dcp, &notch_fops);
 
         debugfs_create_file("ColorElements", 0444, root, apple_con,

@@ -1797,7 +1797,7 @@ struct apple_dcp {
 	struct mutex modes_lock;
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes;
-	/* Of them, notch-free twins of the panel's timings (dcp-notch.h), last. */
+	/* Of them, twins of the panel's timings with hidden edges (dcp-notch.h), last. */
 	unsigned int nr_notch_twins;
 	u64 modes_generation;
 	u64 dimensions_generation;
@@ -1825,23 +1825,25 @@ struct apple_dcp {
 	unsigned notch_height;
 	/* The panel's notch rows (apple,notch-height), shown or not; 0: no notch. */
 	u32 notch_rows;
+	/* The rows its rounded bottom corners cut into, shown or not; 0: none. */
+	u32 bottom_rows;
 	struct dcp_panel_cutout cutout;
 	struct dcp_panel_geometry panel_geom;
 	bool camera_above_active_area;
 	/* Active rows of the full panel, notch rows included (from its modes). */
 	u32 notch_panel_rows;
-	/* enum dcp_notch_policy: the geometry asked for while a client owns the panel. */
-	u8 notch_policy;
-	/* What a new client starts from: the boot loader's choice, or the last sysfs write. */
-	u8 notch_default;
+	/* The edges to hide (BIT(enum dcp_edge)) while a client owns the panel. */
+	u8 hidden_policy;
+	/* What a new client starts from: the choice at boot, or the last sysfs writes. */
+	unsigned long hidden_default;
 	/* A DRM master owns the device (apple_drm_master_set/drop()). */
 	bool notch_owned;
-	/* Panel rows above the last frame swapped in: the notch rows, or 0. */
-	u32 notch_scanout_y;
+	/* The edges the last frame swapped in hides. */
+	u8 scanout_hidden;
 	/* The same for the swap being submitted, until the firmware takes it. */
-	u32 notch_swap_y;
-	/* The notch-free geometry is what a compositor is offered now. */
-	bool notch_free_offered;
+	u8 swap_hidden;
+	/* The edges hidden in the geometry a compositor is offered now. */
+	u8 offered_hidden;
 
 	/* Workqueue for sending vblank events when a dcp swap is not possible */
 	struct work_struct vblank_wq;
@@ -2308,14 +2310,14 @@ static inline bool dcp_hib_busy(const struct apple_dcp *dcp)
 }
 
 /* T8132 firmware uses its own wire codec, with the common DRM/KMS owner. */
-/* The display's own timings: the catalogue less the notch-free twins. */
+/* The display's own timings: the catalogue less the twins with hidden edges. */
 static inline unsigned int dcp_nr_timings(const struct apple_dcp *dcp)
 {
 	return READ_ONCE(dcp->nr_modes) - READ_ONCE(dcp->nr_notch_twins);
 }
 
 /*
- * Pipes whose modes carry both notch geometries (dcp-notch.h).  The
+ * Pipes whose modes carry every geometry (dcp-notch.h).  The
  * standalone firmware 14.7/26.6 pipes build one mode from the boot
  * framebuffer and keep the boot loader's geometry for the boot.
  */
@@ -2325,16 +2327,40 @@ static inline bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
 }
 
+/* The rows this panel's edges can hide at run time; none on the other pipes. */
+static inline struct dcp_edges dcp_edges(const struct apple_dcp *dcp)
+{
+	struct dcp_edges edges = {};
+
+	if (dcp_notch_dynamic(dcp)) {
+		edges.rows[DCP_EDGE_TOP] = dcp->notch_rows;
+		edges.rows[DCP_EDGE_BOTTOM] = dcp->bottom_rows;
+	}
+	return edges;
+}
+
+/* The edges this panel can hide at run time. */
+static inline u32 dcp_hideable(const struct apple_dcp *dcp)
+{
+	struct dcp_edges edges = dcp_edges(dcp);
+
+	return dcp_edges_all(&edges);
+}
+
 /*
- * A frame was swapped in @rows below the notch rows' top (dcp-notch.h): keep
- * it for debugfs and publish the panel's picture to the touch screen
+ * A frame that hides the edges @hidden was swapped in (dcp-notch.h): keep it
+ * for sysfs and debugfs and publish the panel's picture to the touch screen
  * (panel-notch.h), which maps its whole-panel coordinates onto it.
  */
-static inline void dcp_notch_scanned_out(struct apple_dcp *dcp, u32 rows)
+static inline void dcp_notch_scanned_out(struct apple_dcp *dcp, u32 hidden)
 {
-	WRITE_ONCE(dcp->notch_scanout_y, rows);
-	if (dcp->notch_rows)
-		apple_panel_notch_publish(READ_ONCE(dcp->notch_panel_rows), rows);
+	struct dcp_edges edges = dcp_edges(dcp);
+
+	WRITE_ONCE(dcp->scanout_hidden, hidden);
+	if (dcp_edges_all(&edges))
+		apple_panel_notch_publish(READ_ONCE(dcp->notch_panel_rows),
+					  dcp_edges_top(&edges, hidden),
+					  dcp_edges_bottom(&edges, hidden));
 }
 
 static inline bool iomfb_is_m4(const struct apple_dcp *dcp)

@@ -100,7 +100,8 @@ Description:
 			Horizontal inset in native pixels from the left and
 			right panel edges required at the bottom edge to clear
 			the bottom-left and bottom-right rounded display
-			corners. Zero on panels with sharp bottom corners.
+			corners. Zero on panels with sharp bottom corners, and
+			while the rows those corners cut into are hidden.
 		safe_area_top_left <x> <y> <width> <height>
 			Unobstructed top-bar band rectangle in full-panel native
 			pixels clear of both the top-left corner arc and any
@@ -129,6 +130,13 @@ Description:
 			Current vertical crop offset of the active scanout in
 			full-panel native pixels (0 in full-panel mode or on
 			non-notched displays; notch_rows in notch-hidden mode).
+		bottom_corner_rows <px>
+			Number of rows at the bottom edge omitted when the
+			rounded bottom corners are hidden (0 on panels where
+			that is not possible).
+		scanout_bottom_rows <px>
+			Rows hidden below the active scanout now: 0 or
+			bottom_corner_rows.
 
 What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
 Date:		December 2026

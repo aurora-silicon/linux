@@ -1,23 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Runtime notch geometry of a built-in panel.
+ * Runtime geometry of a built-in panel: its notch and its rounded bottom.
  *
  * A panel with a camera housing has apple,notch-height rows at its top that
- * are only partly visible.  The panel always runs its native timing; what
- * changes is how much of it the OS draws on:
+ * are only partly visible.  One with rounded bottom corners has rows at its
+ * bottom that the corners cut into (dcp_panel_bottom_rows()).  The panel
+ * always runs its native timing; what changes is how much of it the OS draws
+ * on:
  *
- *  - full:       the mode covers the whole panel, notch rows included;
- *  - notch-free: the mode leaves out the notch rows.  They are folded into
- *                the vertical sync, so the timing (clock, totals, rate) is
- *                the same, and the frame is scanned out below them; the
- *                rows stay black.
+ *  - full: the mode covers the whole panel;
+ *  - with an edge hidden, or both: the mode leaves out that edge's rows.  They
+ *    are folded into the vertical blanking, so the timing (clock, totals,
+ *    rate) is the same, and the frame is scanned out below the notch rows,
+ *    above the bottom ones, or between the two; hidden rows stay black.
  *
- * Both geometries of a timing are in the mode catalogue, so the mode a commit
- * carries chooses one, and switching between the two needs no mode set on the
- * panel.  Which one is offered to userspace follows a policy (the boot
- * loader's choice, then the "notch" connector property or the connector's
- * notch sysfs attribute) and, when no DRM master owns the device, the
- * console: the console never draws under the notch.
+ * All geometries of a timing are in the mode catalogue, so the mode a commit
+ * carries chooses one, and switching between them needs no mode set on the
+ * panel.  Which one is offered to userspace follows a policy for each edge
+ * (its connector property, or the connector's sysfs attribute of the same
+ * purpose; the boot loader chooses the notch's first value, and the bottom
+ * starts shown) and, when no DRM master owns the device, the console: the
+ * console never draws under the notch or into the corners.
  */
 #ifndef APPLE_DCP_NOTCH_H
 #define APPLE_DCP_NOTCH_H
@@ -254,12 +257,13 @@ static inline u32 dcp_panel_corner_x_inset(u32 radius, u32 y)
 
 /*
  * Derive per-edge corner clearance insets and unobstructed top-bar rectangles
- * (in full-panel native pixels) for the active scanout starting at @scanout_y.
+ * (in full-panel native pixels) for the active scanout starting at @scanout_y,
+ * and, if @bottom_hidden, ending above the rounded bottom corners.
  */
 static inline void
 dcp_panel_compute_safe_bands(const struct dcp_panel_geometry *geo,
 			     const struct dcp_panel_cutout *cutout,
-			     u32 notch_rows, u32 scanout_y,
+			     u32 notch_rows, u32 scanout_y, bool bottom_hidden,
 			     struct dcp_panel_safe_bands *out)
 {
 	u32 tl, tr, br, bl;
@@ -277,8 +281,8 @@ dcp_panel_compute_safe_bands(const struct dcp_panel_geometry *geo,
 
 	out->top_left_inset = dcp_panel_corner_x_inset(tl, scanout_y);
 	out->top_right_inset = dcp_panel_corner_x_inset(tr, scanout_y);
-	out->bottom_left_inset = bl;
-	out->bottom_right_inset = br;
+	out->bottom_left_inset = bottom_hidden ? 0 : bl;
+	out->bottom_right_inset = bottom_hidden ? 0 : br;
 
 	if (notch_rows > scanout_y)
 		band_end = notch_rows;
@@ -343,120 +347,220 @@ static inline u32 dcp_panel_ppi(u32 panel_width, int width_mm)
 	return ppi > ~(u32)0 ? ~(u32)0 : (u32)ppi;
 }
 
-/* Values of the "notch" connector property. */
+/* Values of the "notch" and "bottom corners" connector properties. */
 enum dcp_notch_policy {
 	DCP_NOTCH_HIDDEN = 0,
 	DCP_NOTCH_SHOWN = 1,
 };
 
+/* The panel edges whose rows can be left out of the picture. */
+enum dcp_edge {
+	DCP_EDGE_TOP,		/* the notch rows */
+	DCP_EDGE_BOTTOM,	/* the rows the rounded bottom corners cut into */
+	DCP_NR_EDGES
+};
+
 /*
- * Turn the full-panel @mode into its notch-free twin: @rows fewer active
- * rows, folded into the vertical sync pulse.  Returns false if the mode has
- * no room for it.
+ * A geometry is the set of edges it hides: a mask of BIT(enum dcp_edge), 0
+ * for the full panel.
  */
-static inline bool dcp_notch_free_mode(struct drm_display_mode *mode, u32 rows)
+#define DCP_NR_GEOMETRIES	(1U << DCP_NR_EDGES)	/* host tests have no BIT() */
+
+/* The rows each edge hides; 0: the panel has nothing to hide there. */
+struct dcp_edges {
+	u32 rows[DCP_NR_EDGES];
+};
+
+/* The geometry that hides everything the panel can hide. */
+static inline u32 dcp_edges_all(const struct dcp_edges *edges)
 {
-	if (!rows || mode->vdisplay <= (int)rows || mode->vsync_start < mode->vdisplay)
+	u32 edge, all = 0;
+
+	for (edge = 0; edge < DCP_NR_EDGES; edge++)
+		if (edges->rows[edge])
+			all |= 1U << edge;
+	return all;
+}
+
+/* The rows above the picture in the geometry @hidden. */
+static inline u32 dcp_edges_top(const struct dcp_edges *edges, u32 hidden)
+{
+	return hidden & (1U << DCP_EDGE_TOP) ? edges->rows[DCP_EDGE_TOP] : 0;
+}
+
+/* The rows below the picture in the geometry @hidden. */
+static inline u32 dcp_edges_bottom(const struct dcp_edges *edges, u32 hidden)
+{
+	return hidden & (1U << DCP_EDGE_BOTTOM) ? edges->rows[DCP_EDGE_BOTTOM] : 0;
+}
+
+/* All rows the geometry @hidden leaves out. */
+static inline u32 dcp_edges_rows(const struct dcp_edges *edges, u32 hidden)
+{
+	return dcp_edges_top(edges, hidden) + dcp_edges_bottom(edges, hidden);
+}
+
+/*
+ * The rows to hide at the bottom so that the picture ends in a straight line
+ * with square corners: the fewest after which a corner arc of @radius takes
+ * less than half a pixel off the picture's last row (62 pixels: 54 rows, not
+ * the radius, whose last rows are straight to the eye).  With n rows hidden,
+ * the last row's centre is n + 1/2 above the edge, and the arc is less than
+ * 1/2 in from the side there if
+ *
+ *	(R - 1/2)^2 + (R - n - 1/2)^2 < R^2.
+ *
+ * Even, as mode heights are, and never as many as @notch_rows, so that the
+ * height of a mode alone tells its geometry.
+ */
+static inline u32 dcp_panel_bottom_rows(const struct dcp_panel_corner_radius *corners,
+					u32 notch_rows)
+{
+	u32 radius, rows = 0;
+
+	if (!corners->valid)
+		return 0;
+	radius = corners->bottom_left > corners->bottom_right ?
+		 corners->bottom_left : corners->bottom_right;
+	if (radius > DCP_PANEL_MAX_CORNER_RADIUS)
+		return 0;
+	while (rows < radius) {
+		u32 x = 2 * radius - 1, y = 2 * (radius - rows) - 1;
+
+		if (x * x + y * y < 4 * radius * radius)
+			break;
+		rows++;
+	}
+	rows += rows & 1;
+	return rows && rows == notch_rows ? rows + 2 : rows;
+}
+
+/*
+ * Turn the full-panel @mode into its twin of the geometry @hidden.  The rows
+ * hidden at the top go into the vertical sync pulse, the ones at the bottom
+ * into the front porch.  Returns false if there is nothing to hide or the
+ * mode has no room for it.
+ */
+static inline bool dcp_notch_free_mode(struct drm_display_mode *mode,
+				       const struct dcp_edges *edges, u32 hidden)
+{
+	u32 rows = dcp_edges_rows(edges, hidden);
+
+	if (!hidden || hidden & ~dcp_edges_all(edges) ||
+	    mode->vdisplay <= (int)rows || mode->vsync_start < mode->vdisplay)
 		return false;
 	mode->vdisplay -= rows;
-	mode->vsync_start -= rows;
+	mode->vsync_start -= dcp_edges_top(edges, hidden);
 	return true;
 }
 
 /*
- * True if @free is the notch-free twin of the full-panel mode @full.  DCP
- * timings carry no skew or scan doubling, so those are not compared.
+ * True if @a and @b are the geometries @hidden_a and @hidden_b of one timing.
+ * DCP timings carry no skew or scan doubling, so those are not compared.
  */
-static inline bool dcp_notch_twin_of(const struct drm_display_mode *full,
-				     const struct drm_display_mode *free, u32 rows)
+static inline bool dcp_notch_same_timing(const struct drm_display_mode *a, u32 hidden_a,
+					 const struct drm_display_mode *b, u32 hidden_b,
+					 const struct dcp_edges *edges)
 {
-	return rows && full->clock == free->clock &&
-	       full->hdisplay == free->hdisplay &&
-	       full->hsync_start == free->hsync_start &&
-	       full->hsync_end == free->hsync_end &&
-	       full->htotal == free->htotal &&
-	       full->vdisplay == free->vdisplay + (int)rows &&
-	       full->vsync_start == free->vsync_start + (int)rows &&
-	       full->vsync_end == free->vsync_end &&
-	       full->vtotal == free->vtotal &&
-	       full->flags == free->flags;
+	return a->clock == b->clock &&
+	       a->hdisplay == b->hdisplay &&
+	       a->hsync_start == b->hsync_start &&
+	       a->hsync_end == b->hsync_end &&
+	       a->htotal == b->htotal &&
+	       a->vdisplay + (int)dcp_edges_rows(edges, hidden_a) ==
+	       b->vdisplay + (int)dcp_edges_rows(edges, hidden_b) &&
+	       a->vsync_start + (int)dcp_edges_top(edges, hidden_a) ==
+	       b->vsync_start + (int)dcp_edges_top(edges, hidden_b) &&
+	       a->vsync_end == b->vsync_end &&
+	       a->vtotal == b->vtotal &&
+	       a->flags == b->flags;
 }
 
-/* True if @a and @b are the two geometries of one timing (either order). */
+/* The geometry @mode is of the full-panel mode @full; 0 if it is no twin of it. */
+static inline u32 dcp_notch_twin_of(const struct drm_display_mode *full,
+				    const struct drm_display_mode *mode,
+				    const struct dcp_edges *edges)
+{
+	u32 hidden, all = dcp_edges_all(edges);
+
+	for (hidden = 1; hidden < DCP_NR_GEOMETRIES; hidden++)
+		if (!(hidden & ~all) &&
+		    dcp_notch_same_timing(full, 0, mode, hidden, edges))
+			return hidden;
+	return 0;
+}
+
+/* True if @a and @b are two geometries of one timing. */
 static inline bool dcp_notch_twins(const struct drm_display_mode *a,
-				   const struct drm_display_mode *b, u32 rows)
+				   const struct drm_display_mode *b,
+				   const struct dcp_edges *edges)
 {
-	return dcp_notch_twin_of(a, b, rows) || dcp_notch_twin_of(b, a, rows);
+	u32 ha, hb, all = dcp_edges_all(edges);
+
+	for (ha = 0; ha < DCP_NR_GEOMETRIES; ha++)
+		for (hb = 0; hb < DCP_NR_GEOMETRIES; hb++)
+			if (ha != hb && !((ha | hb) & ~all) &&
+			    dcp_notch_same_timing(a, ha, b, hb, edges))
+				return true;
+	return false;
 }
 
-/*
- * Rows to scan a frame of @mode out below: the notch rows for a notch-free
- * mode of a panel @panel_rows high, 0 for a full one.
- */
+/* The geometry a frame of @mode has on a panel @panel_rows high. */
+static inline u32 dcp_notch_hidden(const struct drm_display_mode *mode,
+				   u32 panel_rows, const struct dcp_edges *edges)
+{
+	u32 hidden, all = dcp_edges_all(edges);
+
+	for (hidden = 1; hidden < DCP_NR_GEOMETRIES; hidden++)
+		if (!(hidden & ~all) && panel_rows > dcp_edges_rows(edges, hidden) &&
+		    mode->vdisplay == (int)(panel_rows - dcp_edges_rows(edges, hidden)))
+			return hidden;
+	return 0;
+}
+
+/* Rows to scan a frame of @mode out below: the notch rows if they are hidden. */
 static inline u32 dcp_notch_offset(const struct drm_display_mode *mode,
-				   u32 panel_rows, u32 rows)
+				   u32 panel_rows, const struct dcp_edges *edges)
 {
-	return rows && panel_rows > rows &&
-	       mode->vdisplay == (int)(panel_rows - rows) ? rows : 0;
+	return dcp_edges_top(edges, dcp_notch_hidden(mode, panel_rows, edges));
 }
 
 /*
- * The geometry userspace and the console are offered: the policy while a
- * DRM master (a compositor, a boot splash) owns the device, notch-free
- * otherwise, so that the text console never draws under the notch.
+ * The geometry userspace and the console are offered: the policy @hidden
+ * while a DRM master (a compositor, a boot splash) owns the device, else the
+ * one with every edge hidden, so that the text console never draws under the
+ * notch or into a rounded corner.  A probe limited to @max_y rows (0: none)
+ * that cannot take the policy's geometry gets the latter too, whoever owns
+ * the device: it is the console's, whose surface has that size, so the size
+ * in its screen info does not change with the compositor's geometry.
  */
-static inline enum dcp_notch_policy
-dcp_notch_effective(enum dcp_notch_policy policy, bool owned)
+static inline u32 dcp_notch_effective(const struct dcp_edges *edges, u32 hidden,
+				      bool owned, u32 max_y, u32 panel_rows)
 {
-	return owned ? policy : DCP_NOTCH_HIDDEN;
+	u32 all = dcp_edges_all(edges);
+
+	hidden &= all;
+	if (!owned || (max_y && panel_rows &&
+		       max_y + dcp_edges_rows(edges, hidden) < panel_rows))
+		return all;
+	return hidden;
 }
 
 /*
- * Whether a catalogue mode is offered, and as preferred: the modes of the
- * effective geometry, so that a compositor follows a change of policy, and
- * the notch-free ones also to a client that cannot take the full panel
- * (@full_fits false: the console, whose surface is notch-free, re-probing
- * while a compositor owns the device).  The firmware's preferred timing
- * stays preferred among what is offered.
+ * The physical height of the geometry @hidden: the panel's adj-height-mm for
+ * the one without the notch rows if it gives one, else the full height scaled
+ * by the rows.
  */
-static inline bool dcp_notch_offer(bool notch_free, enum dcp_notch_policy effective,
-				   bool full_fits, bool *preferred)
+static inline int dcp_notch_free_mm(int height_mm, u32 adj_mm, u32 full_rows,
+				    const struct dcp_edges *edges, u32 hidden)
 {
-	bool offered = notch_free ? effective == DCP_NOTCH_HIDDEN || !full_fits :
-				    effective == DCP_NOTCH_SHOWN && full_fits;
+	u32 rows = dcp_edges_rows(edges, hidden);
 
-	*preferred = *preferred && offered;
-	return offered;
-}
-
-/*
- * Whether a probe offers only the notch-free geometry, which then sets the
- * physical height it reports.  A bounded probe (the console) gets the
- * notch-free size whatever the policy, so that the size it keeps in its
- * screen info does not change with the compositor's geometry.
- */
-static inline bool dcp_notch_free_only(enum dcp_notch_policy effective, bool full_fits)
-{
-	return effective == DCP_NOTCH_HIDDEN || !full_fits;
-}
-
-/*
- * The physical height of the notch-free geometry: the panel's adj-height-mm
- * if it gives one, else the full height scaled by the rows.
- */
-static inline int dcp_notch_free_mm(int height_mm, u32 adj_mm, u32 full_rows, u32 free_rows)
-{
-	if (adj_mm)
+	if (hidden == 1U << DCP_EDGE_TOP && adj_mm)
 		return adj_mm;
-	if (!full_rows)
+	if (!full_rows || rows >= full_rows)
 		return height_mm;
-	return (int)(((u64)height_mm * free_rows + full_rows / 2) / full_rows);
-}
-
-/* A probe limited to @max_y rows (0: none) can take the @panel_rows panel. */
-static inline bool dcp_notch_full_fits(u32 max_y, u32 panel_rows)
-{
-	return !max_y || !panel_rows || max_y >= panel_rows;
+	return (int)(((u64)height_mm * (full_rows - rows) + full_rows / 2) / full_rows);
 }
 
 #endif

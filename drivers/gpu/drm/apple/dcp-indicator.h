@@ -78,7 +78,8 @@ static inline enum dcp_ind_shape dcp_ind_shape(unsigned int style, enum dcp_ind_
 /* The geometry an image was drawn for. A modeset that changes it needs a new image. */
 struct dcp_ind_geometry {
 	u16 mode_width, mode_height;
-	u16 scanout_y;
+	/* Panel rows above and below the picture. */
+	u16 scanout_y, hidden_bottom;
 	bool premultiplied;
 	bool force_default;
 };
@@ -86,7 +87,8 @@ struct dcp_ind_geometry {
 static inline bool dcp_ind_same_geometry(struct dcp_ind_geometry a, struct dcp_ind_geometry b)
 {
 	return a.mode_width == b.mode_width && a.mode_height == b.mode_height &&
-	       a.scanout_y == b.scanout_y && a.premultiplied == b.premultiplied &&
+	       a.scanout_y == b.scanout_y && a.hidden_bottom == b.hidden_bottom &&
+	       a.premultiplied == b.premultiplied &&
 	       a.force_default == b.force_default;
 }
 
