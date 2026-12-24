@@ -13330,6 +13330,13 @@ impl Firmware {
         self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one.
+    pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
+        let can_stop =
+            crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        self.stage_a.lock().vetoes_deep(can_stop)
+    }
+
     pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
         fn count_some<T, S, const N: usize>(m: &Mutex<S>) -> u32
         where
