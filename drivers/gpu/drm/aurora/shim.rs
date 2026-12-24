@@ -417,6 +417,10 @@ shim_pass!(
     fn tlbi_aside1os => aurora_shim_tlbi_aside1os(asid: u32);
     fn tlbi_rvae1os_range => aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
+    fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
+    fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
+    fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
+    fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
     fn available_bytes => aurora_shim_available_bytes() -> u64;

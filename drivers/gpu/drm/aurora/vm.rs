@@ -1017,7 +1017,10 @@ impl Mappings {
                 downgraded = true;
             }
         }
-        if downgraded { flush(); }
+        if downgraded {
+            flush();
+            let _ = pt.take_need_full_tlbi();
+        }
 
         let mut cleared = false;
         for (&va, m) in self.tree.iter() {
@@ -1028,6 +1031,7 @@ impl Mappings {
         }
         if !cleared { return; }
         flush();
+        let _ = pt.take_need_full_tlbi();
         for (&va, m) in self.tree.iter_mut() {
             if !m.evicted && selected(m) {
                 pt.write_user(va, m.size, rw, |_| scratch);
@@ -1035,6 +1039,7 @@ impl Mappings {
             }
         }
         flush();
+        let _ = pt.take_need_full_tlbi();
     }
 
     pub(crate) fn new() -> Self {
@@ -2096,14 +2101,22 @@ impl Vm {
                 })?;
                 let mut stream = pages.stream();
                 pt.clear_range(va, m.size);
-                self.tlbi_range_or_dsb(asid, va, m.size);
+                if pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, m.size);
+                }
                 if m.single_page {
                     let page = stream.page(0);
                     pt.write_user(va, m.size, m.prot, |_| page);
                 } else {
                     pt.write_user(va, m.size, m.prot, |i| stream.page(i));
                 }
-                self.tlbi_range_or_dsb(asid, va, m.size);
+                if pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, m.size);
+                }
                 self.ledger.restored.fetch_add(m.size, Ordering::Relaxed);
                 m.evicted = false;
             }
@@ -2357,6 +2370,7 @@ impl Vm {
             self.asid_generation.store(asid_generation, Ordering::Release);
             self.binding_generation.store(binding_generation, Ordering::Release);
         }
+        pt.live_asid = asid;
         self.asid.store(asid, Ordering::Release);
         self.active_queues.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -2373,6 +2387,7 @@ impl Vm {
             {
                 return;
             }
+            g.pt.live_asid = 0;
             self.asid.store(0, Ordering::Release);
             g.binding_claim.take()
         };
@@ -2728,10 +2743,14 @@ impl Vm {
                 if asid == 0 {
                     shim::dsb_sy();
                 }
+                let _ = g.pt.take_need_full_tlbi();
             }
             let scratch = self.scratch_page_dma;
             for (&va, m) in old.iter() {
                 g.pt.write_user(va, m.size, rw, |_| scratch);
+            }
+            if !old.is_empty() {
+                let _ = g.pt.take_need_full_tlbi();
             }
             (old, asid)
         };
@@ -2913,7 +2932,8 @@ impl Vm {
             let reclaimed_l2 = reclaim_bind_batch_pt(&mut g.pt, ops, res.is_err());
             stage(6, 0, None);
             let asid = g.binding.asid();
-            tlbi_bind_batch(&self.uat, asid, ops, total_pages, reclaimed_l2);
+            let need_full = reclaimed_l2 || g.pt.take_need_full_tlbi();
+            tlbi_bind_batch(&self.uat, asid, ops, total_pages, need_full);
             stage(7, u64::from(asid), None);
             let freed = g.pt.take_freed_pt();
             (res, g.pt.keep_spare(freed))
@@ -2993,7 +3013,11 @@ impl Vm {
                 }
             }
             if dg_lo < dg_hi {
-                self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
+                if g.pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
+                }
             }
         }
 
@@ -3006,13 +3030,21 @@ impl Vm {
                     if let Some((lo, hi)) =
                         downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                     {
-                        self.tlbi_range_or_dsb(asid, lo, hi - lo);
+                        if g.pt.take_need_full_tlbi() {
+                            self.tlbi_bound(asid);
+                        } else {
+                            self.tlbi_range_or_dsb(asid, lo, hi - lo);
+                        }
                     }
                 }
             }
             let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
             if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
-                self.tlbi_range_or_dsb(asid, va, size);
+                if g.pt.take_need_full_tlbi() {
+                    self.tlbi_bound(asid);
+                } else {
+                    self.tlbi_range_or_dsb(asid, va, size);
+                }
             }
             let mapped_bo = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
