@@ -245,7 +245,7 @@ struct apple_dcp {
     struct apple_dcp_typec_route *active_typec_route;
     struct { bool active; } split;
     int fw_compat, hdmi_hpd_irq, tb_lock;
-    bool ext_relinking, fixed_phy_off, sleep_host_stop, crashed;
+    bool desktop_external, ext_relinking, fixed_phy_off, sleep_host_stop, crashed;
 };
 static struct apple_dcp D;
 static struct apple_dcp_typec_route R = { &D, &dp_phy };
@@ -256,7 +256,6 @@ static int phy_power_on(struct phy *p)
 static int phy_power_off(struct phy *p)
 { int ret = p->count == 1 ? t6040_dp_power_off(p) : 0; if (!ret) p->count--; return ret; }
 static bool dcp_ext_relinks(struct apple_dcp *d) { (void)d; return true; }
-static bool dcp_t6041_ext_v27(const struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->active_typec_route; }
 static bool dcp_fixed_hdmi(struct apple_dcp *d) { return d->fixed_phy && !d->active_typec_route; }
 static void dcp_disable_typec_work(struct apple_dcp *d, bool x) { (void)d; (void)x; }
@@ -319,6 +318,8 @@ static void plug_hub(bool open)
     T.mode = PHY_MODE_USB_HOST; T.usb3_ok = T.dp_ok = true; T.dp_rate = -1;
     A.dev = &glue_dev; glue_dev.drvdata = &A;
     A.usb2_phy = &usb2_phy; A.hw = (const void *)&t6040_hw;
+    D.fw_compat = DCP_FIRMWARE_V_27_0;
+    D.desktop_external = true;
     D.dev = &glue_dev; D.active_typec_route = &R; R.phy_powered = false; dp_phy.count = 0;
     device_init(&hub, USB_CLASS_HUB, 0x0bda, 0x5423, NULL);
     device_init(&disk, 0, 0x04e8, 0x61f5, "S5SY");
@@ -556,10 +557,11 @@ def main():
         "dwc3_apple_sleep_prepare_work", "dwc3_apple_suspend",
     ])
     program += DISPLAY_MOCKS
-    program += functions(fabric, ["dcp_typec_route_phy_on", "dcp_typec_route_phy_off",
+    program += functions(fabric, ["dcp_t6041_ext_v27", "dcp_typec_route_phy_on",
+                                  "dcp_typec_route_phy_off",
                                   "dcp_typec_phy_release"],
                          ["dcp_typec_phy_leaves", "dcp_typec_phy_tell_leaves"])
-    program += functions(dcp, ["dcp_ext_link_down"])
+    program += functions(dcp, ["dcp_ext_link_down"], ["dcp_desktop_external"])
     program += USB_MOCKS + "".join(
         re.findall(r"^#define USB_VENDOR_REALTEK\w*\s+0x[0-9a-f]{4}\n", hub, re.M))
     program += functions(hub, ["descriptors_changed"],
