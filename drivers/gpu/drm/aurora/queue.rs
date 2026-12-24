@@ -3439,6 +3439,40 @@ impl CtxReturnMark {
     }
 }
 
+/// The QIDs whose queue records ever named a context's scheduler page, and those of them it gave
+/// back. An open queue gives a QID back when it is parked ([`park_idle_queue`]) or loses its second
+/// render pair; another context may run on that QID from then on.
+pub(crate) struct CtxQids {
+    named: [AtomicU64; 2],
+    returned: [AtomicU64; 2],
+}
+
+impl CtxQids {
+    pub(crate) fn new() -> Self {
+        Self {
+            named: [const { AtomicU64::new(0) }; 2], returned: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+    pub(crate) fn note(&self, qid: u32) {
+        if qid < 128 {
+            let (word, bit) = ((qid / 64) as usize, 1u64 << (qid % 64));
+            self.returned[word].fetch_and(!bit, Ordering::Relaxed);
+            self.named[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn give_back(&self, qid: u32) {
+        if qid < 128 {
+            self.returned[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
+        }
+    }
+    fn mask(words: &[AtomicU64; 2]) -> u128 {
+        u128::from(words[0].load(Ordering::Relaxed))
+            | (u128::from(words[1].load(Ordering::Relaxed)) << 64)
+    }
+    pub(crate) fn named(&self) -> u128 { Self::mask(&self.named) }
+    pub(crate) fn held(&self) -> u128 { self.named() & !Self::mask(&self.returned) }
+}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct SksmContext {
     fw: Arc<Firmware>,
@@ -3446,7 +3480,7 @@ pub(crate) struct SksmContext {
     mark: CtxReturnMark,
     poisoned: AtomicBool,
     _charge: gem::MemReservation,
-    qids: [core::sync::atomic::AtomicU64; 2],
+    qids: CtxQids,
     qos_id: u8,
     #[pin]
     kill_lock: Mutex<()>,
@@ -3481,9 +3515,7 @@ impl SksmContext {
                 poisoned: AtomicBool::new(false),
                 _charge: charge,
                 qos_id,
-                qids: [
-                    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-                ],
+                qids: CtxQids::new(),
                 kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 released: AtomicBool::new(false),
@@ -3501,14 +3533,11 @@ impl SksmContext {
     fn cpu(&self) -> *mut u8 { self.page.cpu }
     fn note_qid(&self, qid: u32) {
         self.mark.expose();
-        if qid < 128 {
-            self.qids[(qid / 64) as usize].fetch_or(1u64 << (qid % 64), Ordering::Relaxed);
-        }
+        self.qids.note(qid);
     }
-    pub(crate) fn qid_mask(&self) -> u128 {
-        u128::from(self.qids[0].load(Ordering::Relaxed))
-            | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
-    }
+    pub(crate) fn qid_mask(&self) -> u128 { self.qids.named() }
+    /// The QIDs whose pending work is this context's own.
+    pub(crate) fn held_qids(&self) -> u128 { self.qids.held() }
     fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         let _guard = self.kill_lock.lock();
         if self.released.load(Ordering::Acquire) { return 0; }
@@ -3675,6 +3704,28 @@ impl BulkScrubJob {
 }
 
 pub(crate) fn release_after_unmap<B>(unmap: impl FnOnce(), bulk: B) { unmap(); drop(bulk); }
+/// Brings a queue's `slot` and the idle graph it takes to one stamp: the graph's (`base`), or the
+/// queue's where that is ahead, as it is once a parked queue ([`park_idle_queue`]) takes another
+/// graph. The graph's stamp cells, in `supports`, then hold the stamp before the next command's, as
+/// they do after a queue close. Left behind, they read as a command still running and, from 2^23
+/// stamps on, as every later command done. Returns whether the cells moved.
+pub(crate) fn carry_stamp(slot: &StampSlot, base: u64, supports: &[&FwObj]) -> bool {
+    slot.set_base(base);
+    let stamp = slot.current_stamp();
+    if stamp == base { return false; }
+    for support in supports {
+        // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`, and no command writes the cell of an
+        // idle graph.
+        unsafe {
+            core::ptr::write_volatile(
+                support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                (stamp as u32).wrapping_mul(0x100).to_le(),
+            );
+        }
+        support.clean_range(SKSM_SUPPORT_STAMP_OFF, 64);
+    }
+    true
+}
 fn zero_fw_obj(obj: &FwObj) { zero_fw_obj_except(obj, 0, 0); }
 fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
     if obj.cpu.is_null() || obj.size == 0 { return; }
@@ -4192,7 +4243,9 @@ impl SksmComputeGraph {
             sc.set_policy(policy);
             sc.set_owner(owner_pid);
             sc.set_context(ctx);
-            stamp_slot.set_base(sc.stamp_base);
+            if carry_stamp(stamp_slot, sc.stamp_base, &[&sc.support]) {
+                sc.last_target_stamp = None;
+            }
             fw.register_slot(
                 qid, stamp_slot.clone(), (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(), u32::MAX, Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
@@ -4382,6 +4435,7 @@ impl SksmComputeGraph {
         ctx.note_qid(qid);
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
+        carry_stamp(stamp_slot, g.stamp_base, &[&g.support]);
         g.fw.register_slot(
             qid, stamp_slot.clone(), (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(),
             u32::MAX, Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
@@ -4580,6 +4634,7 @@ impl SksmComputeGraph {
                 g.kill_ack_rgen.store(0, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 drop(g.ctx.consumed());
+                g.ctx.qids.give_back(qid);
                 fw.return_sksm_comp_graph(g);
                 fw.release_killed_sched_page(qid);
                 fw.free_qid(qid);
@@ -5561,7 +5616,9 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_cluster_affinity(affinity);
-            render_stamp_slot.set_base(sr.stamp_base);
+            if carry_stamp(render_stamp_slot, sr.stamp_base, &[&sr.ta_support, &sr.fs_support]) {
+                sr.last_target_stamp = None;
+            }
             fw.register_slot(
                 sr.fs_qid, render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF, vm.asid(), sr.ta_qid,
@@ -5582,6 +5639,7 @@ impl SksmRenderGraph {
     ) -> Result {
         let context_changed = !Arc::ptr_eq(self.ctx.current(), ctx);
         if self.policy == *policy && self.owner_pid == owner_pid && !context_changed {
+            for qid in self.qids() { ctx.note_qid(qid); }
             return Ok(());
         }
         let queues = self.fw.alloc_render_queues_nosync()?;
@@ -5903,6 +5961,7 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
+        carry_stamp(render_stamp_slot, g.stamp_base, &[&g.ta_support, &g.fs_support]);
         fw.register_slot(
             fs_qid, render_stamp_slot.clone(), (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(), ta_qid, Some(sksm_render_watch(&g)),
@@ -6538,11 +6597,11 @@ pub(crate) const NO_QID: u32 = u32::MAX;
 pub(crate) enum ParkStep {
     /// Check out again at once.
     Retry,
-    /// Give up: the failure is not slot exhaustion.
+    /// Give up: the failure is not slot exhaustion, or the device goes to sleep.
     Fail,
     /// Park an idle queue of another client, then check out again.
     Park,
-    /// Wait for the park turn or an idle queue, then check out again.
+    /// Wait for the park turn, an idle queue or the end of a GPU restart, then check out again.
     Wait,
 }
 
@@ -6551,10 +6610,20 @@ pub(crate) enum ParkStep {
 /// close, another park, a peer giving one back): check out again. Only `not_full` such failures
 /// in a row while holding the turn, so that no other parking client took the slot, are not
 /// slot exhaustion; without the turn they wait, and a full pool starts the count again.
-pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> ParkStep {
+///
+/// Parking asks the firmware to release a graph's free list. That cannot be done while the
+/// device goes to `sleep`, and has to wait while the GPU `restarts`, which ends by itself.
+pub(crate) fn park_retry_step(
+    full: bool, turn: bool, sleep: bool, restarts: bool, not_full: &mut u32,
+) -> ParkStep {
     if full {
         *not_full = 0;
-        return if turn { ParkStep::Park } else { ParkStep::Wait };
+        return match (turn, sleep, restarts) {
+            (false, _, _) => ParkStep::Wait,
+            (true, true, _) => ParkStep::Fail,
+            (true, false, true) => ParkStep::Wait,
+            (true, false, false) => ParkStep::Park,
+        };
     }
     if !turn { return ParkStep::Wait; }
     *not_full += 1;
@@ -6566,7 +6635,8 @@ pub(crate) fn park_retry_step(full: bool, turn: bool, not_full: &mut u32) -> Par
 pub(crate) enum Park {
     /// Its render graph (pair 0): a render graph slot.
     Render,
-    /// Its compute QID, with its compute graph if it has one.
+    /// Its compute QID, with its compute graph if it has one, or first those of the extra
+    /// channels it spread its compute over, one at a time.
     Qid,
 }
 
@@ -6586,27 +6656,32 @@ pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
 /// back now: under the gates [`vacate_open_g17p_render_pools`] uses for a pool, on an open queue
 /// with no submit claim and no backlog whose graph is drained and whose stamps all retired, with
-/// no pending kill, channel ack, timestamp query or restart, and no sibling of that engine.
+/// no pending install, kill, channel ack, timestamp query or restart, and no second render graph.
+/// Of a queue with extra compute channels, [`Park::Qid`] names the last one.
 fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Option<u64> {
     if q.vm.is_faulted() { return None; }
+    let extra = g.sksm_siblings.last();
     let (slot, pending_ts) = match park {
         Park::Render => (&q.render_stamp_slot, g.pending_render_ts),
-        Park::Qid => (&q.stamp_slot, g.pending_comp_ts),
+        Park::Qid => (extra.map_or(&q.stamp_slot, |sib| &sib.slot), g.pending_comp_ts),
     };
     let idle = slot.in_flight() == 0 && !pending_ts;
     let (drained, killed, acks) = match park {
         Park::Render => {
             if g.render_sibling.is_some() || g.render_sibling_claimed { return None; }
             let sr = g.sksm_render.as_deref()?;
-            (idle && sr.is_drained(), sr.ctx.killed(), fw.channel_ack_pending(&sr.qids(), true))
+            (
+                idle && sr.m5_install_end.is_none() && sr.is_drained(), sr.ctx.killed(),
+                fw.channel_ack_pending(&sr.qids(), true),
+            )
         }
         Park::Qid => {
-            if q.qid() == NO_QID || !g.sksm_siblings.is_empty() { return None; }
-            match g.sksm_compute.as_deref() {
+            if q.qid() == NO_QID { return None; }
+            match extra.map(|sib| &*sib.graph).or(g.sksm_compute.as_deref()) {
                 None => (idle, false, false),
                 Some(sc) => (
-                    idle && sc.is_drained() && sc.pool_settled(), sc.ctx.killed(),
-                    fw.channel_ack_pending(&[sc.qid], true),
+                    idle && sc.m5_install_end.is_none() && sc.is_drained() && sc.pool_settled(),
+                    sc.ctx.killed(), fw.channel_ack_pending(&[sc.qid], true),
                 ),
             }
         }
@@ -6642,7 +6717,9 @@ fn park_candidate(fw: &Firmware, q: &Queue, g: &QueueInner, park: Park) -> Optio
 /// and its kick.
 /// The caller holds the kick gate. Returns whether a render graph slot or QID came free.
 pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) -> bool {
-    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() { return false; }
+    if !fw.spec().parks_idle_queues() || !fw.is_healthy() || fw.is_classic_recovering() {
+        return false;
+    }
     let owners = fw.sksm_park_owners().lock();
     let mut pick: Option<(u64, *const Queue)> = None;
     for o in owners.iter() {
@@ -6660,6 +6737,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     let q = unsafe { &*qp };
     let Some(mut g) = q.inner.try_lock() else { return false; };
     if park_candidate(fw, q, &g, park).is_none() { return false; }
+    let mut extra_slot = None;
     let quarantined = match park {
         Park::Render => {
             if !g.sksm_render.as_deref_mut().is_some_and(|sr| sr.settle_for_park()) {
@@ -6677,6 +6755,21 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             );
             drop(claim);
             kept
+        }
+        Park::Qid if !g.sksm_siblings.is_empty() => {
+            if !g.sksm_siblings.last_mut().is_some_and(|sib| sib.graph.settle_for_park()) {
+                return false;
+            }
+            let Some(sib) = g.sksm_siblings.pop() else { return false; };
+            /* The queue may add this channel again, with another QID and stamps of its own. */
+            let ch = g.sksm_siblings.len() + 1;
+            g.last_comp_kick[ch] = None;
+            g.comp_order[ch] = 0;
+            g.comp_visibility[ch] = ComputeVisibility::default();
+            g.comp_log.clear_channel(ch);
+            q.sync_has_sibling_stamps(&g);
+            extra_slot = Some(sib.slot.clone());
+            q.unbuild_compute_sibling(sib)
         }
         Park::Qid => {
             if !g.sksm_compute.as_deref_mut().is_none_or(|sc| sc.settle_for_park()) {
@@ -6699,6 +6792,7 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
     if quarantined { q.vm.note_quarantine(); }
     drop(g);
     drop(owners);
+    if let Some(slot) = extra_slot { slot.drain_retired_timestamps(); }
     fw.note_queue_parked(park == Park::Render);
     /* A quarantined graph keeps its slot (and its QID) until it leaves the quarantine: nothing
      * came free for the caller. */
@@ -7672,6 +7766,13 @@ impl ComputeLog {
         }
         self.newest = self.newest.max(m.seq);
     }
+    /// Forgets a channel that gave its QID back: kick numbers count per QID and stamps per
+    /// channel, so an old mark could hide a command of the channel's next QID.
+    pub(crate) fn clear_channel(&mut self, ch: usize) {
+        for m in self.marks.iter_mut() {
+            if m.seq != 0 && usize::from(m.ch) == ch { *m = ComputeMark::EMPTY; }
+        }
+    }
     pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
         if back == 1 { return CompThrough::Newest; }
         match ring::compute_target(back, seq.saturating_sub(1)) {
@@ -8369,14 +8470,14 @@ impl Queue {
                 .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
         let comp_log = ComputeLog::new()?;
-        /* A G17P queue opened while every compute QID is taken gets one at its first compute
+        /* A parkable queue opened while every compute QID is taken gets one at its first compute
          * (`Queue::compute_qid`), so the device takes more open queues than QIDs. */
         let tier3_lease = if spec.is_tier3() {
             Some(Tier3QueueLease::acquire(fw.clone())?)
         } else {
             None
         };
-        let parkable = fw.is_g17p();
+        let parkable = spec.parks_idle_queues();
         if parkable && fw.sksm_queue_count() >= crate::fw::SKSM_QUEUE_LIMIT { return Err(ENOSPC); }
         let qid = if spec.is_tier3() {
             NO_QID
@@ -8507,7 +8608,7 @@ impl Queue {
             }
         }
         q.inner.lock().worker = Some(worker);
-        if q.fw.is_g17p() {
+        if q.spec.parks_idle_queues() {
             /* The park list holds `SKSM_QUEUE_LIMIT` queues: it is the hard limit, as the count
              * checked above may let concurrent opens past it. A queue not on it could never
              * be parked. */
@@ -14901,8 +15002,8 @@ impl Queue {
             let _ = owners.push_within_capacity(SiblingOwner(me));
         }
     }
-    /// The compute QID this queue holds, or (G17P) one taken now: a free one, or one an idle
-    /// client parks for it. Called under the queue's submit claim, which keeps
+    /// The compute QID this queue holds, or one taken now: a free one, or one an idle client
+    /// parks for it. Called under the queue's submit claim, which keeps
     /// [`park_idle_queue`] away from it until the QID's graph is installed and kicked.
     ///
     /// The QID is published only under the queue lock and only on an open queue whose VM has not
@@ -14953,7 +15054,7 @@ impl Queue {
         let mut not_full = 0u32;
         loop {
             let e = match take() {
-                Err(e) if e == ENOSPC && (siblings || self.fw.is_g17p()) => e,
+                Err(e) if e == ENOSPC && (siblings || self.spec.parks_idle_queues()) => e,
                 res => return res,
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
@@ -14963,17 +15064,23 @@ impl Queue {
                 awaited = Some(G17pCompPoolClaim(waits));
             }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
-            let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
+            let step = park_retry_step(
+                full(), turn.is_some(), self.fw.sleep_paused(), self.fw.is_classic_recovering(),
+                &mut not_full,
+            );
+            let parked = match step {
                 ParkStep::Retry => continue,
                 ParkStep::Fail => return Err(e),
                 ParkStep::Wait => false,
                 ParkStep::Park => {
-                    /* Parking releases a graph: a firmware request, never while it sleeps. */
-                    let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    /* One second graph at a time: a GPU restart waits for the gate. */
-                    if siblings { self.reclaim_render_siblings(1); }
-                    (siblings && !full())
-                        || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* Closed since the step was chosen: the next step looks again. */
+                    self.fw.try_enter_kick_gate().is_some_and(|_gate| {
+                        /* One second graph at a time: a GPU restart waits for the gate. It may be
+                         * enough, and a queue that holds one is not parked. */
+                        if siblings { self.reclaim_render_siblings(1); }
+                        (siblings && !full())
+                            || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    })
                 }
             };
             if !parked {
@@ -15718,11 +15825,13 @@ impl Queue {
         };
         Ok(ComputeSibling { graph, slot, claim: Some(claim) })
     }
-    fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
+    /// Gives back a compute channel. Returns whether its graph went to the quarantine, which keeps
+    /// the QID until the graph leaves it.
+    fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) -> bool {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
-            self.fw.free_qid(qid);
-        }
+        let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false);
+        if !kept { self.fw.free_qid(qid); }
+        kept
     }
     fn sksm_ctx(&self) -> Result<&Arc<SksmContext>> { self.sksm_ctx.as_ref().ok_or(ENODEV) }
     fn release_context(
@@ -15772,6 +15881,7 @@ impl Queue {
                 self.fw.finish_slot(qid);
                 sc.restore_default_pool();
                 sc.unbind_vm(&self.vm);
+                sc.ctx.qids.give_back(qid);
                 self.fw.return_sksm_comp_graph(sc);
                 return false;
             }
@@ -15782,6 +15892,7 @@ impl Queue {
                     sc.reset_for_pool();
                     sc.unbind_vm(&self.vm);
                     drop(sc.ctx.consumed());
+                    sc.ctx.qids.give_back(qid);
                     self.fw.return_sksm_comp_graph(sc);
                     self.fw.release_killed_sched_page(qid);
                     return false;
@@ -15835,6 +15946,7 @@ impl Queue {
                 fw.clear_idle_fl_slot(slot_id);
                 fw.finish_slot(sr.fs_qid);
                 sr.unbind_vm(vm);
+                for qid in sr.qids() { sr.ctx.qids.give_back(qid); }
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return false;
             }
@@ -15846,6 +15958,7 @@ impl Queue {
                     sr.unbind_vm(vm);
                     drop(sr.ctx.consumed());
                     let qids = sr.qids();
+                    for qid in qids { sr.ctx.qids.give_back(qid); }
                     fw.return_sksm_render_graph(slot_id, Some(sr));
                     for qid in qids { fw.release_killed_sched_page(qid); }
                     return false;
@@ -16256,21 +16369,121 @@ mod render_overlap_tests {
     }
     #[test]
     fn test_park_retry_step() {
+        let step = |full, turn, n: &mut u32| park_retry_step(full, turn, false, false, n);
         let mut n = 0;
         /* Slots full: park under the turn, wait without it. */
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        assert_eq!(park_retry_step(true, false, &mut n), ParkStep::Wait);
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        assert_eq!(step(true, false, &mut n), ParkStep::Wait);
         /* Transient frees seen without the turn never fail, however many. */
-        for _ in 0..16 { assert_eq!(park_retry_step(false, false, &mut n), ParkStep::Wait); }
+        for _ in 0..16 { assert_eq!(step(false, false, &mut n), ParkStep::Wait); }
         assert_eq!(n, 0);
         /* Under the turn: three retries, then not slot exhaustion. */
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Fail);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(false, true, &mut n), ParkStep::Fail);
         /* A full pool in between starts the count again. */
         n = 0;
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
-        assert_eq!(park_retry_step(true, true, &mut n), ParkStep::Park);
-        for _ in 0..3 { assert_eq!(park_retry_step(false, true, &mut n), ParkStep::Retry); }
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+        assert_eq!(step(true, true, &mut n), ParkStep::Park);
+        for _ in 0..3 { assert_eq!(step(false, true, &mut n), ParkStep::Retry); }
+    }
+    #[test]
+    fn test_park_waits_out_a_restart() {
+        let mut n = 0;
+        /* Another client's GPU restart: wait for its end, as for an idle queue. */
+        assert_eq!(park_retry_step(true, true, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, false, false, true, &mut n), ParkStep::Wait);
+        assert_eq!(park_retry_step(true, true, false, false, &mut n), ParkStep::Park);
+        /* Going to sleep: give up at once, also while a restart runs. */
+        assert_eq!(park_retry_step(true, true, true, false, &mut n), ParkStep::Fail);
+        assert_eq!(park_retry_step(true, true, true, true, &mut n), ParkStep::Fail);
+    }
+    #[test]
+    fn test_parked_channel_is_forgotten() {
+        let mut log = ComputeLog::new().unwrap();
+        let mark = |seq, kick, stamp, ch| ComputeMark { seq, kick, stamp, ch };
+        /* Channel 1 ran computes 1 and 3 on a QID with high kick numbers. */
+        for m in [mark(1, 5001, 11, 1), mark(2, 70, 40, 0), mark(3, 5002, 12, 1)] { log.note(m); }
+        log.clear_channel(1);
+        assert_eq!(log.through(3, 1), CompThrough::Nothing);
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(2, 70, 40, 0)));
+        /* Added again on a QID with low ones: a wait for compute 5 has to find compute 5, not
+         * compute 3, whose stamp reads as retired. */
+        log.note(mark(5, 45, 90, 1));
+        assert_eq!(log.through(5, 1), CompThrough::At(mark(5, 45, 90, 1)));
+    }
+    #[test]
+    fn test_render_sibling_pinned() {
+        /* The idle shrink took the bulk memory, or a submit brings it back: the graph stays. */
+        assert!(render_sibling_pinned(false, true));
+        /* Nothing is being mapped: an idle graph goes back, also from a queue that submits. */
+        assert!(!render_sibling_pinned(false, false));
+        assert!(!render_sibling_pinned(true, true));
+        assert!(!render_sibling_pinned(true, false));
+    }
+    #[test]
+    fn test_parked_queue_carries_its_stamp() {
+        let slot = |base| {
+            Arc::pin_init(StampSlot::new_with_base(1, base, core::ptr::null_mut()), GFP_KERNEL)
+                .unwrap()
+        };
+        let word = SKSM_SUPPORT_STAMP_OFF / 4;
+        let graph = |stamp: u32| {
+            let mut cells = KVec::from_elem(0u32, word + 16, GFP_KERNEL).unwrap();
+            cells[word] = (stamp << 8).to_le();
+            cells
+        };
+        let carry = |s: &StampSlot, base: u32, ta: &mut KVec<u32>, fs: &mut KVec<u32>| {
+            let view = |c: &mut KVec<u32>| {
+                FwObj::kunit_view(c.as_mut_ptr().cast(), c.len() * 4, true)
+            };
+            carry_stamp(s, u64::from(base), &[&view(ta), &view(fs)])
+        };
+        let read = |c: &KVec<u32>| u32::from_le(c[word]);
+        /* A new queue takes over the graph's stamp and leaves its cells alone. */
+        let (new, mut ta, mut fs) = (slot(0), graph(7), graph(7));
+        assert!(!carry(&new, 7, &mut ta, &mut fs));
+        assert_eq!((new.current_stamp(), read(&ta), read(&fs)), (7, 0x700, 0x700));
+        /* A parked queue is ahead of the graph it takes next: its last render must not read as
+         * still running there (`fragment_busy`), and its next one not as done. */
+        for (at, base) in [(40u32, 7u32), (40, 0), (0x90_0000, 7), (0xff_ffff, 0)] {
+            let (parked, mut ta, mut fs) = (slot(u64::from(at)), graph(base), graph(base));
+            assert!(carry(&parked, base, &mut ta, &mut fs));
+            assert_eq!(parked.current_stamp(), u64::from(at));
+            for cell in [read(&ta), read(&fs)] {
+                assert!(crate::target::stamp_passed(cell, at << 8, true));
+                assert!(crate::target::stamp_passed(cell, at << 8, false));
+            }
+            let (fence, _) = parked.push(false).unwrap();
+            let done = fence::m5_render_stamp(read(&ta), read(&fs), u64::from(at));
+            assert_eq!(parked.retire_hardirq(done, 0), 0);
+            assert_eq!(parked.retire_hardirq(u64::from(read(&fs) >> 8), 0), 0);
+            assert!(!shim::fence_is_signaled(fence.raw()));
+            assert_eq!(parked.retire_hardirq(u64::from(at.wrapping_add(1) & 0xff_ffff), 0), 1);
+        }
+    }
+    #[test]
+    fn test_context_gives_back_qids() {
+        let qids = CtxQids::new();
+        for qid in [40, 64, 65, u32::MAX] { qids.note(qid); }
+        let all = (1u128 << 40) | (1 << 64) | (1 << 65);
+        assert_eq!((qids.named(), qids.held()), (all, all));
+        /* Another context's work on a QID given back is not this context's own, but the QID's
+         * record may still name its page. */
+        for qid in [64, 65, u32::MAX] { qids.give_back(qid); }
+        assert_eq!((qids.named(), qids.held()), (all, 1 << 40));
+        qids.note(65);
+        assert_eq!((qids.named(), qids.held()), (all, (1 << 40) | (1 << 65)));
+    }
+    #[test]
+    fn test_parking_boards() {
+        /* HAL200 and the M5 Max park; no other M5 or later part, no Classic and no Tier 3 one. */
+        for spec in crate::chip::CHIPS.iter() {
+            let m5_max = spec.m5.is_some_and(|b| core::ptr::eq(b, &crate::chip::M5_J716C));
+            assert_eq!(
+                spec.parks_idle_queues(), crate::fw::Firmware::spec_is_g17p(spec) || m5_max
+            );
+        }
+        assert!(crate::chip::CHIPS.iter().any(|s| s.is_m5_family() && s.parks_idle_queues()));
     }
     #[test]
     fn test_g17p_parking_gate() {
