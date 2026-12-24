@@ -596,7 +596,8 @@ struct apple_isp {
 	bool ane_set;
 	/*
 	 * ane_untested: the endpoint was set and no stream has started since.
-	 * ane_failed: a stream failed that way, so no endpoint until reload.
+	 * ane_failed: a stream failed that way, or the firmware never answered
+	 * the endpoint command, so no endpoint until reload.
 	 */
 	bool ane_untested;
 	bool ane_failed;
