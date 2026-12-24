@@ -11917,8 +11917,8 @@ static void t8142_lower_io(struct apple_sleep *s)
  * 0x41. T6050's post-timer step at the same addresses (apple,pmu-alarm-rearm 0x43 0x41). The
  * opcode carries the byte count (his follow-up fix). The compare and the counter are read here,
  * before the cores' window, with the notes, and the compare is written back as read: a sleep
- * lasts until a key, the trackpad, the lid, the power button or an alarm already in the
- * compare wakes it.
+ * lasts until a key, the trackpad, the lid, the power button or an alarm still armed in the
+ * PMU wakes it.
  * J813 still resets with it (PMU took all four commands), so this is parity, not the fix.
  */
 static bool sleep_pmu_alarm = true;
@@ -11932,20 +11932,28 @@ static u64 t8142_alarm_counter;
 static int t8142_pmu(struct apple_sleep *s, u32 mask, u8 opcode, u16 address, const u8 *wr,
 		     u8 *rd, unsigned int len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(t8142_pmu, s, mask, opcode, address, wr, rd, len);
 	return t6050_sleep_pmu_xfer_post(s, mask, opcode | (len - 1), address, wr, rd, len);
 }
 
 static void t8142_alarm_prepare(struct apple_sleep *s)
 {
 	u32 mask = s->soc->spmi_notify_sleep;
-	u8 ticks[8] = {};
+	u8 ticks[8] = {}, control, masked;
 
 	t8142_alarm_ok = false;
 	t8142_post_ret = -ENODATA;
 	if (!s->spmi || !READ_ONCE(sleep_pmu_alarm))
 		return;
 	t6050_sleep_pmu_drain(s);
-	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
+	/*
+	 * A cancelled alarm keeps its compare: only the control and the mask say that it is off.
+	 * Armed again after the timer, it would wake the Mac at a time nobody asked for.
+	 */
+	if (!t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_CTL, NULL, &control, 1) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_MASK, NULL, &masked, 1) &&
+	    t6050_rtc_alarm_armed(control, masked) &&
+	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COMPARE, NULL, t8142_alarm, 4) &&
 	    !t8142_pmu(s, mask, T6050_SPMI_EXT_READL, T6050_RTC_COUNTER, NULL, ticks, 6)) {
 		t8142_alarm_counter = get_unaligned_le64(ticks) >> 16;
 		t8142_alarm_ok = true;
@@ -12148,7 +12156,7 @@ static void t8142_commit_note(struct apple_sleep *s)
 		flags |= 0x20;
 	t8142_commit_digest(s);
 	t8142_alarm_prepare(s);
-	/* +20: the alarm read (1 = ready, 0 = off or failed) */
+	/* +20: the alarm read (1 = ready, 0 = none armed, off or failed) */
 	sleep_note_at(s, 20, t8142_alarm_ok);
 	/* +21: mem_boot (bit 0 asked, bit 1 replayed, bit 2 floor stepped), +22 fingerprint mismatches */
 	sleep_note_at(s, 21, (READ_ONCE(sleep_mem_boot) ? 1 : 0) | (s->mem_boot_done ? 2 : 0) |
