@@ -697,9 +697,14 @@ impl GrownObj {
             }
             e
         };
-        /* A kernel object: counted, never refused (`gem::Ledger`). */
-        let charge =
-            ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes));
+        let charge = match place {
+            /* Blocks of a tile heap: a render can't do without them, or the caller asked
+             * `Ledger::growth_fits`. The number of graphs bounds them. */
+            Place::Blocks { .. } => {
+                ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
+            }
+            Place::Whole { .. } => vm.charge_grown(bytes).map_err(release)?,
+        };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if cpu {
             PinnedPages::new_mapped(bound_dev.as_raw(), size)
