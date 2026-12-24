@@ -6631,9 +6631,6 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, 
 	gpiod_direction_output(port->sleep_perst, 1);
 	if (touch_mmio)
 		apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
-	else
-		/* Keep later device enable and disable off the unpowered RID table. */
-		port->sleep_clock_failed = true;
 	WRITE_ONCE(port->link_failed, true);
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
 	if (rp) {
@@ -6668,9 +6665,12 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 
 	if (apple_sleep_apcie_raise_failed() ||
 	    (s2idle_lowered && apple_sleep_s2idle_ans_failed())) {
-		list_for_each_entry(port, &pcie->ports, entry)
+		list_for_each_entry(port, &pcie->ports, entry) {
+			/* Even a previously lost port can still have a RID slot to release. */
+			port->sleep_clock_failed = true;
 			if (!READ_ONCE(port->link_failed))
 				apple_pcie_t8132_port_failed(port, -EIO, false);
+		}
 		return 0;
 	}
 

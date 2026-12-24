@@ -621,6 +621,36 @@ static void sleep_and_wake(void)
 	check_next_stop();
 }
 
+/* A shared power failure must also cover the port lost on the preceding cycle. */
+static void check_lost_then_raise_failure(int bad, bool deep)
+{
+	boot();
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = 0;
+	fail_port = bad;
+	fail_poll = 5;
+	sleep_and_wake();
+	check_lost(bad);
+	check_up(!bad);
+
+	fail_port = -1;
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	lose_power();
+	via_firmware = deep;
+	s2idle_apcie_lowered = !deep;
+	s2idle_ans_failed = !deep;
+	wake.pcie_ans_on_ret = deep ? -ETIMEDOUT : 0;
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	for (int i = 0; i < PORTS; i++) {
+		check_lost(i);
+		check_disable(i, false);
+		assert(!reads[i] && !writes[i] && !dbi_writes[i]);
+	}
+	s2idle_apcie_lowered = false;
+	s2idle_ans_failed = false;
+	wake.pcie_ans_on_ret = 0;
+}
+
 int main(void)
 {
 	unsigned int before;
@@ -754,6 +784,11 @@ int main(void)
 	}
 	s2idle_apcie_lowered = false;
 	s2idle_ans_failed = false;
+
+	for (int bad = 0; bad < PORTS; bad++) {
+		check_lost_then_raise_failure(bad, true);
+		check_lost_then_raise_failure(bad, false);
+	}
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
 	return 0;
