@@ -433,6 +433,8 @@ struct avd_ctx {
 	int fifo_idx;
 	/* Pictures of this context the queue may hold at once (0 or 1: one). */
 	unsigned int max_frames;
+	/* Remaining frames to keep AVDQ_FLAG_VP_DONE armed after pipelined demand. */
+	unsigned int vp_overlap_hold;
 	/* VP to PP FIFO for the job being built; 0 means ctx->inst. */
 	dma_addr_t job_fifo;
 	struct avd_job job;
@@ -651,6 +653,11 @@ void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where);
 bool avd_backend_is_qfw(const struct avd_dev *avd);
 bool avd_backend_is_open(const struct avd_dev *avd);
 bool avd_qfw_has_vp_done(const struct avd_dev *avd);
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
+int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
+			       bool qfw_vp_done, u32 *flags_out);
+void avd_queue_kunit_retire_vp(struct avd_dev *avd);
+#endif
 unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec);
 int avd_backend_select(struct avd_dev *avd);
 bool avd_mbox_pop(struct avd_dev *avd, u32 *msg);
