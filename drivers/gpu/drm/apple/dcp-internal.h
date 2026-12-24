@@ -770,6 +770,8 @@ struct dcp_desktop_state {
 	struct iomfb_gamma_table_req *gamma_fw, *gamma_out;
 	struct drm_color_lut gamma_lut[IOMFB_GAMMA_ENTRIES];
 	bool gamma_fw_read, gamma_user, gamma_pending, gamma_unusable;
+	struct dcp_iomfb_set_block_req *curve_req;
+	u32 curve_type;
 	/*
 	 * Endpoints 0x20..0x3f this processor's start brought up beside the
 	 * system endpoint (bit = endpoint - 0x20), and those it skipped.
@@ -2651,6 +2653,47 @@ struct dcp_iomfb_set_block_req {
 
 static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
 static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
+
+#define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
+#define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
+#define DCP_IOMFB_COLOR_CURVE_VERSION	1U
+
+struct dcp_iomfb_get_block_req {
+	struct dcp_iomfb_block_args args;
+	__le64 data_size;
+} __packed;
+
+struct dcp_iomfb_get_block_resp {
+	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
+	__le32 status;
+} __packed;
+
+static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
+static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
+
+/* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
+static inline void dcp_layer0_curve_args(struct dcp_iomfb_block_args *args, u64 mask)
+{
+	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
+	args->params[2] = cpu_to_le64(mask);
+	args->param_count = cpu_to_le32(4);
+}
+
+/* A write of an empty curve, its version word alone, to the channels in @mask. */
+static inline void dcp_layer0_curve_empty(struct dcp_iomfb_set_block_req *req, u64 mask)
+{
+	dcp_layer0_curve_args(&req->args, mask);
+	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
+}
+
+/* The type of the active curve that @resp holds, 0 if it holds none. */
+static inline u32 dcp_layer0_curve_type(const struct dcp_iomfb_get_block_resp *resp)
+{
+	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION)
+		return 0;
+	return get_unaligned_le32(resp->data + 8);
+}
 
 int dcp_v27_load_prc_cal(struct apple_dcp *dcp);
 void dcp_v27_prc_cal_load_work(struct work_struct *work);

@@ -1304,6 +1304,7 @@ static void *memchr_inv(const void *p, int c, size_t n)
 #define dev_dbg(dev, ...) ((void)(dev), debug++)
 static void do_swap(struct apple_dcp *dcp, void *out, void *cookie)
 { assert(dcp && !out && !cookie); swaps++; }
+#define dcp_swap_tail do_swap
 static const int dcp_set_gamma_table_method;
 static struct iomfb_gamma_table_req sent;
 static void dcp_push(struct apple_dcp *dcp, bool oob, const int *method,
@@ -1407,6 +1408,159 @@ int main(void)
         assert(!memcmp(sent.table, reply.table, sizeof(sent.table)));
     }
     puts("gamma RPC status, admission, composition and restoration passed");
+    return 0;
+}
+'''
+    return prefix + production + suffix
+
+
+def curve(root):
+    base = root / 'drivers/gpu/drm/apple'
+    internal = (base / 'dcp-internal.h').read_text()
+    template = (base / 'iomfb_template.c').read_text()
+    prefix = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32, __le32;
+typedef uint64_t u64, __le64;
+#define __packed __attribute__((packed))
+#define static_assert _Static_assert
+#define cpu_to_le32(v) (v)
+#define cpu_to_le64(v) (v)
+#define le32_to_cpu(v) (v)
+#define le64_to_cpu(v) (v)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+static u32 get_unaligned_le32(const void *p) { u32 v; memcpy(&v, p, sizeof(v)); return v; }
+static void put_unaligned_le32(u32 v, void *p) { memcpy(p, &v, sizeof(v)); }
+static u64 get_unaligned_le64(const void *p) { u64 v; memcpy(&v, p, sizeof(v)); return v; }
+#define DCP_IOMFB_BLOCK_MAX_DATA 0x1000U
+'''
+    for line in internal.splitlines():
+        if line.startswith('#define DCP_IOMFB_BLOCK_COLOR_CURVE') or \
+           line.startswith('#define DCP_IOMFB_COLOR_CURVE_'):
+            prefix += line + '\n'
+    for sig in ('struct dcp_iomfb_block_args {', 'struct dcp_iomfb_set_block_req {',
+                'struct dcp_iomfb_get_block_req {', 'struct dcp_iomfb_get_block_resp {'):
+        prefix += block(internal, sig) + ' __packed;\n'
+    for sig in ('static inline void dcp_layer0_curve_args(',
+                'static inline void dcp_layer0_curve_empty(',
+                'static inline u32 dcp_layer0_curve_type('):
+        prefix += block(internal, sig) + '\n'
+    prefix += r'''
+struct dcp_desktop_state {
+    struct dcp_iomfb_set_block_req *curve_req;
+    u32 curve_type;
+};
+struct apple_dcp {
+    struct dcp_desktop_state *desktop;
+    bool panel, output_edr, panel_curve_checked;
+    void *dev;
+};
+static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp->panel; }
+static unsigned warnings, infos, swaps, gets, sets;
+static u32 reply_ver, reply_type, get_status, set_status;
+static bool null_get, null_set;
+static u64 masks[4];
+#define dev_warn(dev, ...) ((void)(dev), warnings++)
+#define dev_info(dev, ...) ((void)(dev), infos++)
+static void do_swap(struct apple_dcp *dcp, void *out, void *cookie)
+{ assert(dcp && !out && !cookie); swaps++; }
+static const int dcp_desktop_get_block_method, dcp_desktop_set_block_method;
+static void dcp_push(struct apple_dcp *dcp, bool oob, const int *method,
+                     size_t in_size, size_t out_size, void *in,
+                     void (*cb)(struct apple_dcp *, void *, void *), void *cookie)
+{
+    const struct dcp_iomfb_block_args *args = in;
+    assert(!oob && le32_to_cpu(args->block_type) == 0x34 && le32_to_cpu(args->param_count) == 4);
+    if (method == &dcp_desktop_get_block_method) {
+        struct dcp_iomfb_get_block_resp resp = {0};
+        assert(in_size == 92 && out_size == 4100 && le64_to_cpu(args->params[2]) == 7);
+        assert(get_unaligned_le64((const u8 *)in + 84) == 0x290);
+        gets++;
+        if (null_get) { cb(dcp, NULL, cookie); return; }
+        put_unaligned_le32(reply_ver, resp.data);
+        put_unaligned_le32(reply_type, resp.data + 8);
+        resp.status = cpu_to_le32(get_status);
+        cb(dcp, &resp, cookie);
+        return;
+    }
+    assert(method == &dcp_desktop_set_block_method && in_size == 4204 && out_size == 4);
+    assert(get_unaligned_le32((const u8 *)in + 84) == 1);
+    assert(get_unaligned_le32((const u8 *)in + 92) == 0);
+    assert(get_unaligned_le64((const u8 *)in + 0x1054) == 0x290);
+    if (sets < 4) masks[sets] = le64_to_cpu(args->params[2]);
+    sets++;
+    if (null_set) { cb(dcp, NULL, cookie); return; }
+    __le32 st = cpu_to_le32(set_status);
+    cb(dcp, &st, cookie);
+}
+'''
+    production = '\n'.join(block(template, 'static ' + sig) for sig in (
+        'void dcp_desktop_curve_set_done(',
+        'void dcp_desktop_curve_read(',
+        'void dcp_desktop_curve_then_swap('))
+    suffix = r'''
+static struct dcp_iomfb_set_block_req req_buf;
+static struct dcp_desktop_state state;
+static struct apple_dcp dcp;
+static void reset(bool panel, bool edr)
+{
+    memset(&req_buf, 0, sizeof(req_buf));
+    memset(&state, 0, sizeof(state));
+    state.curve_req = &req_buf;
+    dcp = (struct apple_dcp){ .desktop = &state, .panel = panel, .output_edr = edr };
+    warnings = infos = swaps = gets = sets = 0;
+    reply_ver = 1; reply_type = 4; get_status = set_status = 0;
+    null_get = null_set = false;
+    memset(masks, 0, sizeof(masks));
+}
+int main(void)
+{
+    /* SDR or external display: straight to swap, no RPCs. */
+    reset(true, false);
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 0 && sets == 0 && !dcp.panel_curve_checked);
+    reset(false, true);
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 0 && sets == 0 && !dcp.panel_curve_checked);
+
+    /* Active curve: A120 then A119(7) then A119(1), once per session. */
+    reset(true, true);
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 2 && infos == 1 && !warnings);
+    assert(masks[0] == 7 && masks[1] == 1 && dcp.panel_curve_checked);
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 2 && gets == 1 && sets == 2);
+
+    /* Absent or unknown version: read-only, still swaps. */
+    reset(true, true); reply_type = 0;
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 0 && !warnings && !infos);
+    reset(true, true); reply_ver = 2;
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 0 && !warnings && !infos);
+
+    /* Refusal or lost reply: warns once, still swaps, does not repeat. */
+    reset(true, true); set_status = 1;
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 1 && warnings == 1 && dcp.panel_curve_checked);
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 2 && gets == 1 && sets == 1);
+    reset(true, true); get_status = 1;
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 0 && warnings == 1);
+    reset(true, true); null_get = true;
+    dcp_desktop_curve_then_swap(&dcp, NULL, NULL);
+    assert(swaps == 1 && gets == 1 && sets == 0 && warnings == 1);
+
+    puts("desktop 26.x layer-0 colour curve clear passed");
     return 0;
 }
 '''

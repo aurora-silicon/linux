@@ -353,6 +353,16 @@ static const struct dcp_method_entry dcp_max_panel_brightness_method = {
 	.tag = { 'A', '1', '2', '8' },
 };
 
+static const struct dcp_method_entry dcp_desktop_set_block_method = {
+	.name = "iomfbep_set_block_a119",
+	.tag = { 'A', '1', '1', '9' },
+};
+
+static const struct dcp_method_entry dcp_desktop_get_block_method = {
+	.name = "iomfbep_get_block_a120",
+	.tag = { 'A', '1', '2', '0' },
+};
+
 static_assert(sizeof(struct DCP_FW_NAME(dcp_swap)) == 0x588);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), swap_id) == 0x98);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_update) == 0x354);
@@ -4422,6 +4432,87 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 /*
+ * Clear a leftover layer-0 SDR colour curve before the first PQ swap of a
+ * firmware session, inline on ch_cmd ahead of do_swap(): see
+ * dcp_panel_clear_layer0_curve().  A refusal or error is logged once and
+ * still proceeds to the swap.
+ */
+static void dcp_desktop_curve_set_done(struct apple_dcp *dcp, void *out,
+				       void *cookie)
+{
+	struct dcp_desktop_state *d = dcp->desktop;
+	const __le32 *status = out;
+	uintptr_t mask = (uintptr_t)cookie;
+
+	if (!status || *status) {
+		dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n",
+			 status ? -EREMOTEIO : -EIO);
+		do_swap(dcp, NULL, NULL);
+		return;
+	}
+	if (mask == 7) {
+		memset(d->curve_req, 0, sizeof(*d->curve_req));
+		dcp_layer0_curve_empty(d->curve_req, 1);
+		dcp_push(dcp, false, &dcp_desktop_set_block_method,
+			 sizeof(*d->curve_req), sizeof(__le32), d->curve_req,
+			 dcp_desktop_curve_set_done, (void *)1);
+		return;
+	}
+	dev_info(dcp->dev,
+		 "cleared inherited layer-0 color curve (type %u) for panel EDR\n",
+		 d->curve_type);
+	do_swap(dcp, NULL, NULL);
+}
+
+static void dcp_desktop_curve_read(struct apple_dcp *dcp, void *out,
+				   void *cookie)
+{
+	struct dcp_desktop_state *d = dcp->desktop;
+	const struct dcp_iomfb_get_block_resp *resp = out;
+	u32 type;
+
+	if (!resp || resp->status) {
+		dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n",
+			 resp ? -EREMOTEIO : -EIO);
+		do_swap(dcp, NULL, NULL);
+		return;
+	}
+	type = dcp_layer0_curve_type(resp);
+	if (!type) {
+		do_swap(dcp, NULL, NULL);
+		return;
+	}
+	d->curve_type = type;
+	memset(d->curve_req, 0, sizeof(*d->curve_req));
+	dcp_layer0_curve_empty(d->curve_req, 7);
+	dcp_push(dcp, false, &dcp_desktop_set_block_method,
+		 sizeof(*d->curve_req), sizeof(__le32), d->curve_req,
+		 dcp_desktop_curve_set_done, (void *)7);
+}
+
+static void dcp_desktop_curve_then_swap(struct apple_dcp *dcp, void *out,
+					void *cookie)
+{
+	struct dcp_desktop_state *d = dcp->desktop;
+	struct dcp_iomfb_get_block_req get = {
+		.data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE),
+	};
+
+	if (!dcp_has_panel(dcp) || !READ_ONCE(dcp->output_edr) ||
+	    READ_ONCE(dcp->panel_curve_checked) || !d->curve_req) {
+		do_swap(dcp, NULL, NULL);
+		return;
+	}
+	WRITE_ONCE(dcp->panel_curve_checked, true);
+	dcp_layer0_curve_args(&get.args, 7);
+	dcp_push(dcp, false, &dcp_desktop_get_block_method, sizeof(get),
+		 sizeof(struct dcp_iomfb_get_block_resp), &get,
+		 dcp_desktop_curve_read, NULL);
+}
+
+#define dcp_swap_tail dcp_desktop_curve_then_swap
+
+/*
  * GAMMA_LUT.  The scale of the firmware's gamma table is not documented, so
  * the LUT is applied through the firmware's own table, read once: entry i of
  * the result is that table at LUT[i].  This keeps whatever the firmware's
@@ -4444,7 +4535,7 @@ static void dcp_gamma_set_done(struct apple_dcp *dcp, void *out, void *cookie)
 	if (resp)
 		dev_dbg(dcp->dev, "A421 gamma table status %u\n",
 			le32_to_cpu(resp->ret));
-	do_swap(dcp, NULL, NULL);
+	dcp_swap_tail(dcp, NULL, NULL);
 }
 
 static void dcp_gamma_set(struct apple_dcp *dcp)
@@ -4492,7 +4583,7 @@ static void dcp_gamma_read(struct apple_dcp *dcp, void *out, void *cookie)
 		else
 			dev_warn(dcp->dev, "unusable firmware gamma table, GAMMA_LUT ignored\n");
 		d->gamma_unusable = true;
-		do_swap(dcp, NULL, NULL);
+		dcp_swap_tail(dcp, NULL, NULL);
 		return;
 	}
 	memset(d->gamma_fw, 0, sizeof(*d->gamma_fw));
@@ -4509,7 +4600,7 @@ static void dcp_gamma_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 	struct dcp_desktop_state *d = dcp->desktop;
 
 	if (!d->gamma_pending || d->gamma_unusable) {
-		do_swap(dcp, NULL, NULL);
+		dcp_swap_tail(dcp, NULL, NULL);
 		return;
 	}
 	d->gamma_pending = false;
@@ -4572,7 +4663,7 @@ static void dcp_v13_color_then_swap(struct apple_dcp *dcp, void *out, void *cook
 	dcp_v13_color_chain(dcp, do_swap);
 }
 #define dcp_swap_tail dcp_v13_color_then_swap
-#else
+#elif !DCP_FW_DESKTOP_26(DCP_FW_VER)
 #define dcp_swap_tail do_swap
 #endif
 
@@ -5986,6 +6077,14 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	}
 	dcp_v13_color_prepare(dcp);
 #endif
+#endif
+
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	if (dcp_has_panel(dcp) && READ_ONCE(dcp->output_edr) &&
+	    !READ_ONCE(dcp->panel_curve_checked) && !dcp->desktop->curve_req)
+		dcp->desktop->curve_req = devm_kzalloc(dcp->dev,
+						       sizeof(*dcp->desktop->curve_req),
+						       GFP_KERNEL);
 #endif
 
 	if (color_mgmt_changed) {
