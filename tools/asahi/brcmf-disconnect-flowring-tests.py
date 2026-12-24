@@ -296,6 +296,12 @@ static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *c, const struct brcmf
 	return notify_nonetwork;
 }
 static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ap; }
+/* brcmf-old-link-tests.py covers the link an earlier join left. */
+static bool brcmf_is_old_link_event(struct brcmf_cfg80211_vif *v, const struct brcmf_event_msg *e)
+{
+	(void)v; (void)e;
+	return false;
+}
 /* No case here has the firmware run the PSK handshake. */
 static bool brcmf_fwsup_runs_psk(const struct brcmf_cfg80211_profile *p) { (void)p; return false; }
 static bool brcmf_fwsup_roam_keyed(struct brcmf_cfg80211_profile *p) { (void)p; return false; }
