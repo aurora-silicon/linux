@@ -303,11 +303,11 @@ pub(crate) struct PgTable {
     pub(crate) accounted: bool,
     pub(crate) pt_pages: usize,
     /// Live hardware ASID bound to this table (0 when detached), used for BBM TLBI.
-    pub(crate) live_asid: u32,
+    pub(crate) live_asid: u8,
     /// Set whenever a `PTE_CONT` group is modified/cleared so callers widen to a full ASID TLBI.
     need_full_tlbi: bool,
     /// Number of live 2 MiB `PTE_CONT` groups in this table.
-    pub(crate) cont_blocks: u64,
+    pub(crate) cont_blocks: u32,
     l2: KVec<Option<L2Entry>>,
     freed_pt: KVec<(*mut u8, u64)>,
     /// Emptied tables kept for reuse (`keep_spare`): every entry zero, cleaned, and invalidated
@@ -357,6 +357,15 @@ impl PgTable {
         Self::new_inner(dev, L1_ENTRIES, false)
     }
 
+    #[inline(never)]
+    pub(crate) fn new_boxed_with_l1(
+        dev: *mut bindings::device,
+        l1_count: usize,
+    ) -> Result<KBox<Self>> {
+        KBox::new(Self::new_inner(dev, l1_count, false)?, GFP_KERNEL).map_err(|_| ENOMEM)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
         Self::new_inner(dev, l1_count, false)
     }
@@ -372,6 +381,7 @@ impl PgTable {
         Self::new_inner(dev, l1_count, true)
     }
 
+    #[inline(never)]
     fn new_inner(dev: *mut bindings::device, l1_count: usize, accounted: bool) -> Result<Self> {
         if !l1_count.is_power_of_two() || l1_count < 4 || l1_count > L1_ENTRIES {
             return Err(EINVAL);
@@ -448,7 +458,7 @@ impl PgTable {
     #[inline]
     fn bbm_tlbi(&self) {
         if self.live_asid != 0 {
-            shim::tlbi_aside1os(self.live_asid);
+            shim::tlbi_aside1os(u32::from(self.live_asid));
             shim::uat_stat_add(UAT_STAT_BBM_TLBI, 1);
         } else {
             shim::dsb_sy();
@@ -1438,30 +1448,32 @@ impl PgTable {
                     // SAFETY: `g_base < PT_ENTRIES` and `tbl` is valid.
                     let g0 = unsafe { core::ptr::read_volatile(tbl.add(g_base)) };
                     if (g0 & (PTE_VALID | PTE_CONT)) == (PTE_VALID | PTE_CONT) {
+                        if (g0 & ATTR_MASK) != PTE_ATTR_CACHED {
+                            pos = g_end;
+                            continue;
+                        }
                         if whole {
-                            if (g0 & ATTR_MASK) == PTE_ATTR_CACHED {
-                                let new0 = (g0 & !ATTR_MASK) | PTE_ATTR_UNCACHED;
-                                self.bbm_break_cont_group(tbl, g_base);
-                                for k in 0..CONT_PAGES {
-                                    // SAFETY: `g_base + k < PT_ENTRIES`.
-                                    unsafe {
-                                        core::ptr::write_volatile(
-                                            tbl.add(g_base + k),
-                                            new0 + (k as u64) * (PAGE_SIZE as u64),
-                                        )
-                                    };
-                                }
-                                if self.clean_tables {
-                                    // SAFETY: inside L3 page.
-                                    self.clean_leaves(
-                                        unsafe { tbl.add(g_base).cast::<u8>() },
-                                        CONT_PAGES * 8,
-                                    );
-                                }
-                                shim::dsb_sy();
-                                self.need_full_tlbi = true;
-                                rewritten += CONT_PAGES as u64;
+                            let new0 = (g0 & !ATTR_MASK) | PTE_ATTR_UNCACHED;
+                            self.bbm_break_cont_group(tbl, g_base);
+                            for k in 0..CONT_PAGES {
+                                // SAFETY: `g_base + k < PT_ENTRIES`.
+                                unsafe {
+                                    core::ptr::write_volatile(
+                                        tbl.add(g_base + k),
+                                        new0 + (k as u64) * (PAGE_SIZE as u64),
+                                    )
+                                };
                             }
+                            if self.clean_tables {
+                                // SAFETY: inside L3 page.
+                                self.clean_leaves(
+                                    unsafe { tbl.add(g_base).cast::<u8>() },
+                                    CONT_PAGES * 8,
+                                );
+                            }
+                            shim::dsb_sy();
+                            self.need_full_tlbi = true;
+                            rewritten += CONT_PAGES as u64;
                             pos = g_end;
                             continue;
                         }
@@ -2010,9 +2022,9 @@ pub(crate) struct Uat {
     #[pin]
     asids: SpinLockIrq<AsidState>,
     #[pin]
-    pub(crate) kernel_pt: Mutex<PgTable>,
+    pub(crate) kernel_pt: Mutex<KBox<PgTable>>,
     #[pin]
-    pub(crate) kernel_lower_pt: Mutex<PgTable>,
+    pub(crate) kernel_lower_pt: Mutex<KBox<PgTable>>,
     pub(crate) tlbi_count: AtomicU64,
     /// One bit per ASID: a command naming its root's current incarnation went to firmware
     /// (`mark_binding_published`; stock `binding_published`).
@@ -2201,8 +2213,8 @@ impl Uat {
         };
         let mut empty_ttb1_guard = EmptyTtb1Guard::new(dev, empty_ttb1_cpu, empty_ttb1_dma);
 
-        let mut kpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
-        let mut klpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
+        let mut kpt = PgTable::new_boxed_with_l1(dev, spec.uat_l1_entries())?;
+        let mut klpt = PgTable::new_boxed_with_l1(dev, spec.uat_l1_entries())?;
         klpt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
         /* Firmware samples these kernel-lower links at startup: compact render and tables,
          * plus the canonical queue arena on M5. */
@@ -3369,6 +3381,12 @@ mod tests {
         assert_ne!(pt.lookup(va) & PTE_CONT, 0);
         assert_eq!(pt.lookup(va) & ATTR_MASK, PTE_ATTR_UNCACHED);
         assert!(pt.take_need_full_tlbi());
+
+        /* Partial downgrade on an already-uncached PTE_CONT group is a no-op without splitting. */
+        assert_eq!(pt.downgrade_cached_range(va + PG, 4 * PG), 0);
+        assert_eq!(pt.cont_blocks, 2);
+        assert_ne!(pt.lookup(va) & PTE_CONT, 0);
+        assert!(!pt.take_need_full_tlbi());
 
         /* Overwriting a live PTE_CONT group with force_cont=true stays contiguous. */
         pt.write_user(va, CONT_SIZE, VM_RW | VM_CA, |i| pa2 + (i as u64) * PG);

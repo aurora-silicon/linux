@@ -419,7 +419,7 @@ shim_pass!(
     fn tlbi_pages => aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
     fn uat_cont_enabled => aurora_shim_uat_cont_enabled() -> bool;
     fn uat_stat_add => aurora_shim_uat_stat_add(id: u32, delta: i64);
-    fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
+    #[cfg(CONFIG_KUNIT = "y")] fn uat_stat_get => aurora_shim_uat_stat_get(id: u32) -> i64;
     fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
