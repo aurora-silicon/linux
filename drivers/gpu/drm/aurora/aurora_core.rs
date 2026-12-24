@@ -6150,8 +6150,10 @@ mod tests {
     fn test_firmware_ownership() {
         for base in chip::CHIPS.iter() {
             for ver in [[26, 6, 2], [27, 0, 0], [27, 1, 9], [27, 2, 0], [27, 3, 0]] {
-                let spec = chip::select_sksm_for_fw(base, ver);
-                let prof = abi::select_profile(spec, Some(ver));
+                let Some((spec, prof)) = abi::select_firmware(base, Some(ver), true) else {
+                    checks!(matches!(base.chip_id, 0x8140 | 0x8142), ver == [27, 3, 0]);
+                    continue;
+                };
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
                     && !abi::firmware_predates_profile(spec, prof, ver)
                     && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
@@ -18175,6 +18177,51 @@ mod tests {
         check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 0);
         check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
         check_words!(rd64, &cfg_steady; 0x2a => 0);
+    }
+
+    #[test]
+    fn test_unknown_firmware_is_refused() {
+        use abi::FwAbiId::{V26_6_2, V27_0, V27_2, V27_3};
+
+        /* What the boot loader writes for a release without a layout is not a version. */
+        eqs!(
+            crate::fw_compat::parse_os_fw_version(b"unknown\0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.3 beta\0") => None,
+        );
+        /* Chip, parsed release, whether anything was reported, and the layout (None: refused). */
+        for (id, ver, reported, want) in [
+            /* Unknown, or a beta that is only named in text. */
+            (0x6050, None, true, None),
+            (0x8140, None, true, None),
+            (0x8142, None, true, None),
+            /* The 27.3 beta by number: runs on T6050 with the 27.2 layout. */
+            (0x6050, Some([27, 2, 98]), true, Some(V27_2)),
+            /* 27.3 has a layout on T6050 only. */
+            (0x6050, Some([27, 3, 0]), true, Some(V27_3)),
+            (0x8140, Some([27, 3, 0]), true, None),
+            (0x8142, Some([27, 3, 0]), true, None),
+            /* The releases in use. */
+            (0x6050, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x6050, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x6050, Some([27, 2, 1]), true, Some(V27_2)),
+            (0x8140, Some([26, 6, 2]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 0, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 1, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x8142, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x8142, Some([27, 2, 0]), true, Some(V27_2)),
+            /* No version property at all keeps the default. */
+            (0x6050, None, false, Some(V27_0)),
+            (0x8140, None, false, Some(V26_6_2)),
+            (0x8142, None, false, Some(V27_0)),
+            /* Fixed layouts and T8152 do not depend on it. */
+            (0x8132, None, true, Some(V27_2)),
+            (0x6041, None, true, Some(V27_2)),
+            (0x8152, None, true, Some(V27_2)),
+        ] {
+            let got = abi::select_firmware(ok!(chip::lookup_by_id(id)), ver, reported);
+            eqs!(got.map(|(_, prof)| prof.abi_id) => want);
+        }
     }
 
     #[test]
