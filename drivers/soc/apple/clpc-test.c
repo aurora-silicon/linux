@@ -2798,90 +2798,158 @@ static void apple_clpc_adapter_profile_limit_test(struct kunit *test)
 static void apple_clpc_ecluster_map_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
-	struct apple_clpc_cluster e_cl = { .capacity_dmips = 668 };
-	struct apple_clpc_cluster p_cl = { .capacity_dmips = 1024 };
-	struct apple_clpc_cluster m_cl = { .capacity_dmips = 794 };
-	struct apple_clpc_cluster t8152_e_cl = { .capacity_dmips = 800 };
-	struct apple_clpc_cluster zero_cl = { .capacity_dmips = 0 };
+	struct apple_clpc_hw *zero_fabric_hw = kunit_kzalloc(test, sizeof(*zero_fabric_hw),
+							     GFP_KERNEL);
+	struct apple_clpc_cluster *cl = kunit_kzalloc(test, sizeof(*cl), GFP_KERNEL);
+	unsigned int q;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, zero_fabric_hw);
+	KUNIT_ASSERT_NOT_NULL(test, cl);
 	clpc->hw = &apple_clpc_hw_t6041;
 	clpc->max_capacity_dmips = 1024;
+	cl->capacity_dmips = 668;
 
 	/* T6041 true E-cluster keeps the 3-sample sustain streak even at 80%. */
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, e_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 0u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, e_cl.streak, 2u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 0u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	/* On the 3rd busy sample, E-cluster uses gentler DCS {1,2,3,3} / SOC {0,0,1,1}. */
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 20);
-	KUNIT_EXPECT_EQ(test, e_cl.streak, 3u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 1u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 20);
+	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 40);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 2u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 1u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
 
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 1u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	/* Opted-in SoCs with a 0 fabric map are never raised above hw->map. */
+	*zero_fabric_hw = apple_clpc_hw_t6041;
+	for (q = 0; q < APPLE_CLPC_LEVELS; q++)
+		zero_fabric_hw->map[APPLE_CLPC_SOC][q] = 0;
+	clpc->hw = zero_fabric_hw;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	/* Sibling opted-in SoCs (T8132, T6040, T8142) keep E-cluster clamping. */
+	clpc->hw = &apple_clpc_hw_t6040;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 754;
+	clpc->hw = &apple_clpc_hw_t8132;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
+
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 671;
+	clpc->hw = &apple_clpc_hw_t8142;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 1u);
 
 	/* P-cluster stays completely untouched: 1-sample lift and full DCS 5 / SOC 3. */
-	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 5u);
-	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 3u);
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 1024;
+	clpc->hw = &apple_clpc_hw_t6041;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
 
 	/* Missing or symmetric capacity stays on the full table. */
-	apple_clpc_cluster_step(clpc, &zero_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, zero_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, zero_cl.request[APPLE_CLPC_DCS], 5u);
-	KUNIT_EXPECT_EQ(test, zero_cl.request[APPLE_CLPC_SOC], 3u);
+	memset(cl, 0, sizeof(*cl));
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
 
-	/* SoCs with a 0 fabric map (T8140) are never raised above hw->map. */
+	/*
+	 * T8140 (2P+4E, map DCS {1,2,3,4} / SOC {0,0,0,0}, pmp_backoff=true)
+	 * is opted out so its 4-core E-cluster (712 vs 1024) still reaches
+	 * DCS 4 at top frequency while keeping the 3-sample sustain streak in
+	 * the lower half and leaving fabric at 0.
+	 */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 712;
 	clpc->hw = &apple_clpc_hw_t8140;
-	e_cl.capacity_dmips = 712;
-	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
-	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 4u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 60);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
+
+	cl->streak = 0;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 0u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 40);
+	KUNIT_EXPECT_EQ(test, cl->streak, 3u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 2u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 0u);
 
 	/*
 	 * T6050 M-cluster (794 vs 1024) is opted out of the E-cluster map:
 	 * it lifts on the 1st busy sample, uses the full P/M table, and
 	 * honors apple,cpu-busy-floor (e.g. J775c DCS 6 / SOC 3).
 	 */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 794;
 	clpc->hw = &apple_clpc_hw_t6050;
-	apple_clpc_cluster_step(clpc, &m_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, m_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, m_cl.request[APPLE_CLPC_DCS], 5u);
-	KUNIT_EXPECT_EQ(test, m_cl.request[APPLE_CLPC_SOC], 2u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 5u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 2u);
 
 	clpc->cpu_top_set = true;
 	clpc->cpu_top[APPLE_CLPC_DCS] = 6;
 	clpc->cpu_top[APPLE_CLPC_SOC] = 3;
-	m_cl.streak = 0;
-	apple_clpc_cluster_step(clpc, &m_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, m_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, m_cl.request[APPLE_CLPC_DCS], 6u);
-	KUNIT_EXPECT_EQ(test, m_cl.request[APPLE_CLPC_SOC], 3u);
+	cl->streak = 0;
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 6u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 3u);
 	clpc->cpu_top_set = false;
 
 	/* T8152 (800 vs 1024) is opted out and stays on the full table. */
+	memset(cl, 0, sizeof(*cl));
+	cl->capacity_dmips = 800;
 	clpc->hw = &apple_clpc_hw_t8152;
-	apple_clpc_cluster_step(clpc, &t8152_e_cl, APPLE_CLPC_BUSY_PCT, 80);
-	KUNIT_EXPECT_EQ(test, t8152_e_cl.streak, 1u);
-	KUNIT_EXPECT_EQ(test, t8152_e_cl.request[APPLE_CLPC_DCS], 7u);
-	KUNIT_EXPECT_EQ(test, t8152_e_cl.request[APPLE_CLPC_SOC], 4u);
+	apple_clpc_cluster_step(clpc, cl, APPLE_CLPC_BUSY_PCT, 80);
+	KUNIT_EXPECT_EQ(test, cl->streak, 1u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_DCS], 7u);
+	KUNIT_EXPECT_EQ(test, cl->request[APPLE_CLPC_SOC], 4u);
 }
 
 static struct kunit_case apple_clpc_policy_cases[] = {

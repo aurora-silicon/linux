@@ -4759,7 +4759,12 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 /*
  * T8140: DCS states 0-4 on rail 0, fabric states 0-3 on rail 1. A busy
  * cluster raises the DCS one state per frequency quartile and leaves the
- * fabric alone.
+ * fabric alone. Leave e_cluster_max_capacity unset (0) so the 4-core
+ * E-cluster (capacity-dmips-mhz 712, two-thirds of the 2P+4E cores) stays on
+ * this table: map[SOC] is already zero, lower-half bursts still require the
+ * 3-sample sustain streak, and under sustained GPU load pmp_backoff releases
+ * the GPU floor, leaving a busy top-quartile E-cluster to hold DCS 4 for full
+ * 64-bit LPDDR5X bandwidth.
  *
  * GPU work needs both rails at their top states: the GPU firmware takes up
  * and completes every command over the fabric. With the fabric left at
@@ -4793,7 +4798,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 4 },
 		[APPLE_CLPC_SOC] = { 0, 0, 0, 0 },
 	},
-	.e_cluster_max_capacity = 720,
 	.sustain = 3,
 	.gpu_demand = true,
 	.gpu = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
