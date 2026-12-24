@@ -149,6 +149,8 @@ static void disconnected_hpd_event(struct apple_connector *c)
 
 static void dcp_mode_invalidate(int *s) { (void)s; }
 static void schedule_work(int *w) { (void)w; }
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *d) { (void)d; return false; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 
 #define DCP_HDMI_OFF_UNPLUG_MS @UNPLUG@
 #define DCP_HDMI_OFF_RETRY_MS @RETRY@

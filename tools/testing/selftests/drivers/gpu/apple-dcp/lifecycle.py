@@ -1103,7 +1103,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
+ bool t6041_dpms, dpms_stop_ok, t6041_ext_idle, ext272_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1170,6 +1170,10 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
 static int idle_kicks;
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *d)
+{
+ return d->ext272_ext_idle;
+}
 static void dcp_ext_idle_kick(struct apple_dcp *d)
 {
  assert(!d->dptxport[0].connected && disconnects == 1);
@@ -1251,12 +1255,13 @@ int main(void)
  assert(dpms_offs == 1 && poweroffs == 1);
  /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
   * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
- for (int enabled = 0; enabled <= 1; enabled++) {
+ for (int enabled = 0; enabled <= 2; enabled++) {
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
    dcp.typec_output = false;
    dcp.hdmi_hpd = &hpd;
-   dcp.t6041_ext_idle = enabled;
+   dcp.t6041_ext_idle = enabled == 1;
+   dcp.ext272_ext_idle = enabled == 2;
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
@@ -1363,9 +1368,9 @@ struct apple_dcp {
  void *dev;
  struct gpio *dp2hdmi_pwren, *hdmi_hpd;
  int hdmi_hpd_irq, fw_compat, hdmi_converter_lock;
- bool external_native, rtkit_adopted, typec, hdmi_converter_on;
+ bool external, external_native, rtkit_adopted, typec, hdmi_converter_on;
  struct delayed_work hdmi_converter_off_wq;
- void *active_typec_route;
+ void *active_typec_route, *ext272;
  struct { bool connected; } dptxport[1];
 };
 static struct workqueue_struct *system_freezable_wq;
@@ -1382,6 +1387,7 @@ static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending;
 static int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why)
 { (void)d; (void)why; pmp_asserts++; if (pmp_error) return pmp_error; pmp_asserted = 1; return 0; }
 static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; pmp_idles++; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 /* A call to the firmware: only with the PMP request asserted. It idles it, as the driver's. */
 static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 {

@@ -86,7 +86,10 @@ MUTATIONS = {
     'no-suspend-check': ('dcp', '\t\tdcp_hdmi_suspend(dcp);\n', ''),
     # Leave a stale DPTX link connected when HPD is low without a DRM connector.
     'no-stale-dptx-release': ('release',
-                              '\tif (!connected) {\n\t\tdcp_dptx_disconnect(dcp, 0);\n\t\treturn;\n\t}\n',
+                              '\tif (!connected) {\n'
+                              '\t\tif (!dcp_dptx_disconnect(dcp, 0) && dcp->ext272 && !dcp->external)\n'
+                              '\t\t\tdcp_ext_idle_kick(dcp);\n'
+                              '\t\treturn;\n\t}\n',
                               '\tif (!connected)\n\t\treturn;\n'),
 }
 
@@ -118,10 +121,12 @@ struct dptx_port { bool connected; };
 struct apple_dcp {
 	struct device *dev;
 	void *active_typec_route;
+	void *ext272;
 	struct apple_connector *connector;
 	struct dptx_port dptxport[1];
 	struct gpio_desc *hdmi_hpd;
 	int hdmi_hpd_irq;
+	bool external;
 	bool external_native;
 };
 static unsigned hpd_events, disconnects, fabric_unplugs, irq_off;
@@ -146,6 +151,7 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, int port)
 	disconnects++;
 	return 0;
 }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int *hold_lock(int *lock)
 {
 	assert(!*lock);
