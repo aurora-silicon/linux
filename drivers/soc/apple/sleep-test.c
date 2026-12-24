@@ -4050,6 +4050,294 @@ static void apple_sleep_test_panel_late_handoff(struct kunit *test)
 }
 #endif
 
+static void apple_sleep_test_look(void *data)
+{
+	unsigned int *events = data;
+
+	if (*events) {
+		(*events)--;
+		pm_system_wakeup();
+	}
+}
+
+/* .enter's last check hears of an event the SMC posted with interrupts off. */
+static void apple_sleep_test_smc_look(struct kunit *test)
+{
+	unsigned int events = 0;
+
+	KUNIT_ASSERT_FALSE(test, pm_wakeup_pending());
+	apple_sleep_set_smc_look(apple_sleep_test_look, &events);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_wakeup_pending());
+
+	events = 1;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_wakeup_pending());
+	KUNIT_EXPECT_EQ(test, events, 0U);
+	pm_system_cancel_wakeup();
+
+	/* The SMC knows of the wake: its outbox is nobody's business here. */
+	apple_sleep_set_smc_look(NULL, NULL);
+	events = 1;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_wakeup_pending());
+	KUNIT_EXPECT_EQ(test, events, 1U);
+}
+
+/*
+ * An SMC event read past the last refusal, on each SoC whose SMC is told there: from the SMC
+ * driver's word for it to the PMU's registers, which are a model here.
+ */
+#define SLEEP_TEST_RTC_SECS	1000000
+
+struct apple_sleep_test_rtc {
+	struct apple_sleep s;
+	struct apple_sleep_soc soc;
+	struct apple_sleep_region_state region;
+	struct apple_sleep_smc_policy policy;
+	u8 regs[16];
+	unsigned int writes;
+	bool unread;
+	int notice;
+	u32 *mmio;
+};
+
+static int apple_sleep_test_rtc_xfer(struct apple_sleep *s, u8 opcode, u16 address,
+				     const u8 *wr, u8 *rd, unsigned int len)
+{
+	struct apple_sleep_test_rtc *t = container_of(s, struct apple_sleep_test_rtc, s);
+	unsigned int off = address - T6050_RTC_CTL;
+	u8 fired = t->regs[0] & T6050_RTC_CTL_FIRED;
+
+	if (off + len > sizeof(t->regs) || !wr == !rd ||
+	    opcode != (wr ? T6050_SPMI_EXT_WRITEL : T6050_SPMI_EXT_READL))
+		return -EINVAL;
+	if (rd) {
+		if (t->unread)
+			return -EIO;
+		memcpy(rd, t->regs + off, len);
+		return 0;
+	}
+	t->writes++;
+	memcpy(t->regs + off, wr, len);
+	/* The event is cleared by writing it, and by nothing else. */
+	if (!off)
+		t->regs[0] = (*wr & ~T6050_RTC_CTL_FIRED) | (fired & ~*wr);
+	return 0;
+}
+
+static int apple_sleep_test_rtc_xfer_m3(struct apple_sleep *s, u32 mask, u8 opcode, u16 address,
+					const u8 *wr, u8 *rd, unsigned int len)
+{
+	return apple_sleep_test_rtc_xfer(s, opcode, address, wr, rd, len);
+}
+
+static int apple_sleep_test_rtc_notice(void *data, u64 *sent, u64 *ack)
+{
+	struct apple_sleep_test_rtc *t = data;
+
+	*sent = __arch_counter_get_cntpct();
+	if (t->notice >= 0)
+		*ack = __arch_counter_get_cntpct();
+	return t->notice;
+}
+
+static int apple_sleep_test_rtc_t6050(struct apple_sleep_test_rtc *t)
+{
+	int ret = t6050_sleep_check_alarm(&t->s) ?: t6050_sleep_commit_notice(&t->s);
+
+	if (!ret)
+		t6050_sleep_post_timer(&t->s);
+	return ret;
+}
+
+/* The M3s' commit notices around the SMC's part touch blocks a test has no model of. */
+static int apple_sleep_test_rtc_t6030(struct apple_sleep_test_rtc *t)
+{
+	struct apple_sleep *s = &t->s;
+	int ret;
+
+	t6030_alarm_snapshot(s, 0);
+	if (t6030.alarm_valid)
+		t6030_last_alarm_disarm(s);
+	ret = apple_sleep_smc_commit_notice(s);
+	if (ret)
+		return ret;
+	s->timer_at = t6030_sleep_timer_at(s);
+	sleep_rtc_wake_soon(s, s->timer_at, t6030.alarm_compare, &t6030.alarm_valid);
+	t6030_sleep_post_timer(s);
+	return 0;
+}
+
+static int apple_sleep_test_rtc_t6031(struct apple_sleep_test_rtc *t)
+{
+	struct apple_sleep *s = &t->s;
+	int ret;
+
+	t6031_alarm_snapshot(s, 0);
+	if (t6031.alarm_valid)
+		t6031_last_alarm_disarm(s);
+	ret = apple_sleep_smc_commit_notice(s);
+	if (ret)
+		return ret;
+	s->timer_at = t6030_sleep_timer_at(s);
+	sleep_rtc_wake_soon(s, s->timer_at, t6031.alarm_compare, &t6031.alarm_valid);
+	t6031_sleep_post_timer(s);
+	return 0;
+}
+
+static const struct apple_sleep_test_rtc_soc {
+	const char *name;
+	int (*enter)(struct apple_sleep_test_rtc *t);
+	int (*write)(struct apple_sleep *s, u16 address, const u8 *val, unsigned int len);
+	/* What comes of an RTC that can't be read */
+	int unread;
+} apple_sleep_test_rtc_socs[] = {
+	{ "T6030", apple_sleep_test_rtc_t6030, t6030_pmu_wake_write },
+	{ "T6031", apple_sleep_test_rtc_t6031, t6030_pmu_wake_write },
+	{ "T6050", apple_sleep_test_rtc_t6050, t6050_sleep_pmu_write, -EIO },
+};
+
+static void apple_sleep_test_rtc_desc(const struct apple_sleep_test_rtc_soc *soc, char *desc)
+{
+	strscpy(desc, soc->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(apple_sleep_test_rtc, apple_sleep_test_rtc_socs, apple_sleep_test_rtc_desc);
+
+static u32 apple_sleep_test_rtc_compare(struct apple_sleep_test_rtc *t)
+{
+	return get_unaligned_le32(t->regs + T6050_RTC_COMPARE - T6050_RTC_CTL);
+}
+
+/* Late in second SLEEP_TEST_RTC_SECS, with an alarm at second @alarm (0: none) */
+static void apple_sleep_test_rtc_set(struct apple_sleep_test_rtc *t, u32 alarm, int notice)
+{
+	u64 ticks = ((u64)SLEEP_TEST_RTC_SECS << 16) + 0xfff0;
+
+	put_unaligned_le64(ticks, t->regs + T6050_RTC_COUNTER - T6050_RTC_CTL);
+	put_unaligned_le32(alarm ?: 5, t->regs + T6050_RTC_COMPARE - T6050_RTC_CTL);
+	t->regs[0] = alarm ? 0x41 : 0x01;
+	t->regs[T6050_RTC_MASK - T6050_RTC_CTL] = !alarm;
+	t->notice = notice;
+	t->writes = 0;
+}
+
+static struct apple_sleep_test_rtc *apple_sleep_test_rtc_setup(struct kunit *test)
+{
+	static const struct apple_sleep_smc_saved_ops ops = {
+		.commit_notice = apple_sleep_test_rtc_notice,
+	};
+	struct apple_sleep_test_rtc *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "sleep-test-rtc");
+	void __iomem *mmio;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	t->mmio = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->mmio);
+	mmio = (void __iomem __force *)t->mmio;
+	t->s.dev = dev;
+	t->s.soc = &t->soc;
+	t->s.region = &t->region;
+	t->s.spmi = mmio;
+	t->s.spmi_a0 = mmio;
+	t->s.cllt = mmio;
+	t->s.commit = mmio;
+	t->s.smc.dev = dev;
+	t->s.smc.held = true;
+	t->s.smc.saved_ops = &ops;
+	t->s.smc.data = t;
+	t->soc.smc_policy = &t->policy;
+	t->policy.idle_to_timer_us = 9510;
+	t->region.runway_us = 48000;
+	t->region.alarm_rearm[0] = 0x43;
+	t->region.alarm_rearm[1] = 0x41;
+	t->region.alarm_rearm_valid = true;
+	kunit_activate_static_stub(test, t6050_sleep_pmu_xfer, apple_sleep_test_rtc_xfer);
+	kunit_activate_static_stub(test, t6030_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
+	kunit_activate_static_stub(test, t6031_pmu_xfer, apple_sleep_test_rtc_xfer_m3);
+	return t;
+}
+
+/* The alarm fires, and the wake puts back what the RTC's driver had: @alarm, or none. */
+static void apple_sleep_test_rtc_wake(struct kunit *test, struct apple_sleep_test_rtc *t, u32 alarm)
+{
+	const struct apple_sleep_test_rtc_soc *soc = test->param_value;
+
+	t->regs[0] |= T6050_RTC_CTL_FIRED;
+	sleep_rtc_restore(&t->s, soc->write);
+	KUNIT_EXPECT_EQ(test, t->regs[0], alarm ? 0x41 : 0x01);
+	KUNIT_EXPECT_EQ(test, t->regs[T6050_RTC_MASK - T6050_RTC_CTL], !alarm);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), alarm ?: 5);
+
+	/* Once. */
+	t->writes = 0;
+	sleep_rtc_restore(&t->s, soc->write);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+}
+
+/* Armed, more than 2 s after the timer and at most 3 s. */
+static void apple_sleep_test_rtc_expect_soon(struct kunit *test, struct apple_sleep_test_rtc *t)
+{
+	u64 timer = t->s.rtc.ticks + div_u64((t->s.timer_at - t->s.rtc.at) << 16,
+					     arch_timer_get_cntfrq());
+	u64 alarm = (u64)apple_sleep_test_rtc_compare(t) << 16;
+
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+	KUNIT_EXPECT_EQ(test, t->regs[T6050_RTC_MASK - T6050_RTC_CTL], 0);
+	KUNIT_EXPECT_GT(test, t->s.timer_at, t->s.rtc.at);
+	KUNIT_EXPECT_GT(test, alarm, timer + (2 << 16));
+	KUNIT_EXPECT_LE(test, alarm, timer + (3 << 16));
+}
+
+static void apple_sleep_test_event_alarm(struct kunit *test)
+{
+	const struct apple_sleep_test_rtc_soc *soc = test->param_value;
+	struct apple_sleep_test_rtc *t = apple_sleep_test_rtc_setup(test);
+	const u32 later = SLEEP_TEST_RTC_SECS + 3600;
+
+	/* No alarm of the user's: one of the sleep's own, and none after it. */
+	apple_sleep_test_rtc_set(t, 0, 1);
+	KUNIT_ASSERT_EQ(test, soc->enter(t), 0);
+	apple_sleep_test_rtc_expect_soon(test, t);
+	apple_sleep_test_rtc_wake(test, t, 0);
+
+	/* One in an hour: brought forward, and back in its place after the wake. */
+	apple_sleep_test_rtc_set(t, later, 1);
+	KUNIT_ASSERT_EQ(test, soc->enter(t), 0);
+	apple_sleep_test_rtc_expect_soon(test, t);
+	apple_sleep_test_rtc_wake(test, t, later);
+
+	/* One that is about to come is left to it, the wake included. */
+	apple_sleep_test_rtc_set(t, SLEEP_TEST_RTC_SECS + 5, 1);
+	KUNIT_ASSERT_EQ(test, soc->enter(t), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), SLEEP_TEST_RTC_SECS + 5U);
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0x41);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+
+	/* Without an event, and right after a sleep with one, nothing is different. */
+	apple_sleep_test_rtc_set(t, later, 0);
+	KUNIT_ASSERT_EQ(test, soc->enter(t), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_test_rtc_compare(t), later);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	apple_sleep_test_rtc_set(t, 0, 0);
+	KUNIT_ASSERT_EQ(test, soc->enter(t), 0);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0x01);
+
+	/* An RTC that can't be read isn't set by guess: no sleep, or one without the alarm. */
+	apple_sleep_test_rtc_set(t, 0, 1);
+	t->unread = true;
+	KUNIT_EXPECT_EQ(test, soc->enter(t), soc->unread);
+	KUNIT_EXPECT_FALSE(test, t->s.rtc.ours);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+	t->unread = false;
+
+	/* An SMC that didn't answer is fatal to the caller, not an event. */
+	apple_sleep_test_rtc_set(t, 0, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, soc->enter(t), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, t->s.smc_event_taken);
+	KUNIT_EXPECT_EQ(test, t->writes, 0U);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_state),
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
@@ -4118,6 +4406,8 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
 	KUNIT_CASE(apple_sleep_test_driver_veto),
 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
+	KUNIT_CASE(apple_sleep_test_smc_look),
+	KUNIT_CASE_PARAM(apple_sleep_test_event_alarm, apple_sleep_test_rtc_gen_params),
 	{}
 };
 

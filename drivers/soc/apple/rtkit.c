@@ -2001,6 +2001,23 @@ static bool apple_rtkit_log_word(struct apple_rtkit *rtk, u8 ep, u64 msg)
 	       FIELD_GET(APPLE_RTKIT_OSLOG_TYPE, msg) == APPLE_RTKIT_OSLOG_LOG && rtk->oslog_echo;
 }
 
+/* The saved lane's mailbox access, which the tests replace with a model. */
+static int apple_rtkit_m5_saved_recv(struct apple_rtkit *rtk, struct apple_mbox_msg *msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_m5_saved_recv, rtk, msg);
+#endif
+	return apple_mbox_recv_nowait(rtk->mbox, msg);
+}
+
+static int apple_rtkit_m5_saved_post(struct apple_rtkit *rtk, struct apple_mbox_msg msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_m5_saved_post, rtk, msg);
+#endif
+	return apple_mbox_send_nowait(rtk->mbox, msg);
+}
+
 int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 {
 	struct apple_mbox_msg msg;
@@ -2015,7 +2032,7 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 	/* Reserve a slot BEFORE consuming: overflow leaves the packet in HW. */
 	if (kfifo_is_full(&rtk->m5_saved.deferred))
 		return rtk->m5_saved.error = -ENOBUFS;
-	ret = apple_mbox_recv_nowait(rtk->mbox, &msg);
+	ret = apple_rtkit_m5_saved_recv(rtk, &msg);
 	if (ret <= 0)
 		return ret;
 	dma_rmb();
@@ -2027,7 +2044,7 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 		return 1;
 	/* Echoed here, its record unread: the firmware takes no AP idle notice with one owed. */
 	if (apple_rtkit_log_word(rtk, msg.msg1, msg.msg0) &&
-	    !apple_mbox_send_nowait(rtk->mbox, msg))
+	    !apple_rtkit_m5_saved_post(rtk, msg))
 		return 1;
 	/* SMC notifications remain ordered for the ordinary notifier worker.
 	 * Every other packet is retained, and refuses this attempt. In
@@ -2073,7 +2090,7 @@ static int apple_rtkit_m5_saved_tx_tries(struct apple_rtkit *rtk, struct apple_m
 		if (READ_ONCE(rtk->crashed) || READ_ONCE(rtk->shutting_down))
 			return -EIO;
 		dma_wmb();
-		ret = apple_mbox_send_nowait(rtk->mbox, msg);
+		ret = apple_rtkit_m5_saved_post(rtk, msg);
 		if (!ret) {
 			if (sent)
 				*sent = rtk->m5_saved.stamp();
