@@ -29,7 +29,7 @@ typedef uint32_t u32;typedef uint64_t u64;
 #define trace_iomfb_swap_submit(...) ((void)0)
 struct dcp_swap_submit_resp { u32 ret; };
 struct dcp_swap_start_resp { u32 swap_id,ret; };
-struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ext26_early_id,started_swap_id;u8 swap_hidden;
+struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ext26_early_id,started_swap_id,swap_hidden;
  u64 ext26_rx_ns,ext26_early_ns,swap_start,swap_submit_timestamp;void *dev,*crtc;
  struct { struct { struct {u32 swap_id;} swap; } h17p; } swap; };
 static int submit_result;static bool begin_allowed=true;
