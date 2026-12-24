@@ -705,7 +705,13 @@ static phys_addr_t apple_dart_dcp_translate(struct apple_dart_dcp *dcp, u64 iova
 
 	if (!apple_dart_dcp_iova(iova))
 		return 0;
-	spin_lock_irqsave(&dcp->lock, flags);
+	/* The panic screen asks too: a stopped CPU never drops the lock. */
+	if (unlikely(panic_in_progress())) {
+		if (!spin_trylock_irqsave(&dcp->lock, flags))
+			return 0;
+	} else {
+		spin_lock_irqsave(&dcp->lock, flags);
+	}
 	/* DMA teardown still needs the host-owned physical address after quarantine.
 	 * expected[] owns that provenance independently of failed hardware state.
 	 */
