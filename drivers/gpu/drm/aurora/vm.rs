@@ -1749,12 +1749,23 @@ impl WnTable {
 unsafe impl Send for WnTable {}
 
 struct VmTier3RenderScratch {
-    mem: PinnedPages,
-    ext_mem: Option<PinnedPages>,
+    mem: GrownPages,
+    ext_mem: Option<GrownPages>,
     mapped_slots: usize,
     multi_cluster: bool,
-    large_tpc: Option<PinnedPages>,
-    large_tilemap: Option<PinnedPages>,
+    large_tpc: Option<GrownPages>,
+    large_tilemap: Option<GrownPages>,
+}
+
+/// Pages charged to the client whose VM they are for ([`Vm::charge_grown`]).
+struct GrownPages {
+    mem: PinnedPages,
+    _charge: gem::MemReservation,
+}
+
+impl core::ops::Deref for GrownPages {
+    type Target = PinnedPages;
+    fn deref(&self) -> &PinnedPages { &self.mem }
 }
 
 /// Submitters take a counted lease before examining a queue. The high bit
@@ -1828,6 +1839,7 @@ pub(crate) struct Vm {
     residency: Residency,
     last_submit: AtomicU64,
     ledger: Arc<gem::Ledger>,
+    file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
     asid_fence: AtomicU64,
     user_released: AtomicBool,
@@ -1971,6 +1983,7 @@ impl Vm {
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
                 ledger: ledger.clone(),
+                file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
@@ -3308,12 +3321,9 @@ impl Vm {
         let pool_bytes = usize::try_from(base_ranges[0].1)?;
         let state_bytes = usize::try_from(base_ranges[1].1)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(
-                &reg.ledger,
-                classic_compute_vm_bytes(seeds, preempt_bytes, ctx_bytes, slot_count) as u64,
-            )
-        });
+        let charge = self.charge_grown(
+            classic_compute_vm_bytes(seeds, preempt_bytes, ctx_bytes, slot_count) as u64,
+        )?;
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, pool_bytes)?;
         let pool_state = PinnedPages::new(dev, state_bytes)?;
@@ -3510,10 +3520,7 @@ impl Vm {
             + COMPUTE_LIST_BYTES
             + preempt_bytes
             + ctx_bytes;
-        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(&reg.ledger, (unit_bytes * CLASSIC_SCS_UNITS) as u64)
-        });
+        let charge = self.charge_grown((unit_bytes * CLASSIC_SCS_UNITS) as u64)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let dev = bound_dev.as_raw();
         let mut units = KVec::with_capacity(CLASSIC_SCS_UNITS, GFP_KERNEL)?;
@@ -3714,12 +3721,8 @@ impl Vm {
         let [(pool_gva, pool_bytes), (_, freelist_bytes), ..] = classic_scs_render_ranges(seeds);
         let pool_bytes = usize::try_from(pool_bytes)?;
         let freelist_bytes = usize::try_from(freelist_bytes)?;
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(
-                &reg.ledger,
-                (pool_bytes + freelist_bytes + COMPUTE_LIST_BYTES) as u64,
-            )
-        });
+        let charge =
+            self.charge_grown((pool_bytes + freelist_bytes + COMPUTE_LIST_BYTES) as u64)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, pool_bytes)?;
@@ -5088,7 +5091,7 @@ impl Vm {
         use crate::v27_2_rt as t3;
         let base_slots = t3::RENDER_PASS_SLOTS_BASE;
         let base_bytes = t3::tier3_render_scratch_slots_bytes(multi_cluster, base_slots);
-        let mem = PinnedPages::new(self.raw_dev, base_bytes)?;
+        let mem = self.grown_pages(base_bytes)?;
         self.map_tier3_render_scratch_slots(&mem, 0, base_slots, multi_cluster)?;
         *slot = Some(VmTier3RenderScratch {
             mem,
@@ -5105,6 +5108,17 @@ impl Vm {
         Ok(recovery_epoch)
     }
 
+    /// Charge an object of this VM whose size its client's commands choose, before it is
+    /// allocated. ENOMEM refuses it.
+    pub(crate) fn charge_grown(&self, bytes: u64) -> Result<gem::MemReservation> {
+        gem::MemReservation::grown(&self.ledger, bytes, &self.file_mem, shim::available_bytes)
+    }
+
+    fn grown_pages(&self, bytes: usize) -> Result<GrownPages> {
+        let charge = self.charge_grown(bytes as u64)?;
+        Ok(GrownPages { mem: PinnedPages::new(self.raw_dev, bytes)?, _charge: charge })
+    }
+
     /// Lazily allocate and map the upper render scratch slots
     /// (`RENDER_PASS_SLOTS_BASE..RENDER_PASS_SLOTS`) for an already-live VM when a
     /// concurrent burst exceeds the initial 4 slots.
@@ -5119,7 +5133,7 @@ impl Vm {
         }
         let ext_slots = t3::RENDER_PASS_SLOTS - t3::RENDER_PASS_SLOTS_BASE;
         let ext_bytes = t3::tier3_render_scratch_slots_bytes(sc.multi_cluster, ext_slots);
-        let ext = PinnedPages::new(self.raw_dev, ext_bytes)?;
+        let ext = self.grown_pages(ext_bytes)?;
         self.map_tier3_render_scratch_slots(
             &ext,
             t3::RENDER_PASS_SLOTS_BASE,
@@ -5168,12 +5182,12 @@ impl Vm {
             return Ok(());
         }
         let new_tpc = if grow_tpc {
-            Some(PinnedPages::new(self.raw_dev, want_tpc)?)
+            Some(self.grown_pages(want_tpc)?)
         } else {
             None
         };
         let new_tilemap = if grow_tilemap {
-            Some(PinnedPages::new(self.raw_dev, want_tilemap)?)
+            Some(self.grown_pages(want_tilemap)?)
         } else {
             None
         };
