@@ -405,5 +405,6 @@
  */
 #include "t6050-k114-k116-gpu.dtsi"
 #include "t6050-g17s-gpu-opp.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 #include "t6050-desktop-wake-reasons.dtsi"

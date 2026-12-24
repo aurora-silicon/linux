@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * DRAM interface class for M5 Pro (T6050): 256-bit LPDDR5-9600, the 307 GB/s
+ * class (4 enabled AMCCs, amcc-enable-mask = 0xf across every M5 Pro SKU).
+ *
+ * Width and maximum rate are inferred from topology, the PMP dcs-bw-threshold
+ * table (t6050-pro-pmp-tunables.dtsi), and Apple's published 307 GB/s
+ * bandwidth class; lower-state rates remain unqualified. The PMP DVFS domain
+ * table (apple,tunable-dvfs-domain) lists seven DCS states (0..6). State IDs
+ * below describe firmware DCS states, not PMGR codes.
+ *
+ * The report only validates this description and publishes it read-only
+ * (its dram/ sysfs group); nothing else reads it.
+ *
+ * Include after t6050-peripherals.dtsi.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
+
+		opp-0 {
+			opp-level = <0>;
+		};
+
+		opp-1 {
+			opp-level = <1>;
+		};
+
+		opp-2 {
+			opp-level = <2>;
+		};
+
+		opp-3 {
+			opp-level = <3>;
+		};
+
+		opp-4 {
+			opp-level = <4>;
+		};
+
+		opp-5 {
+			opp-level = <5>;
+		};
+
+		opp-6 {
+			opp-level = <6>;
+			opp-hz = /bits/ 64 <4800000000>;
+			apple,data-rate = /bits/ 64 <9600000000>;
+		};
+	};
+};
+
+&pmp0_report {
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <256>;
+	apple,dcs-state-count = <7>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <307200000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <307000000000>;
+};
