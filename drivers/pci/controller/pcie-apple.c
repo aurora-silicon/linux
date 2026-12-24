@@ -7250,10 +7250,9 @@ static void apple_pcie_t6050_unpark_kept(struct apple_pcie *pcie,
 }
 
 /*
- * Once the resume is over, a kept port that did not come back: brought back now, its old
- * functions removed and new ones looked for, as when the functions are removed before the
- * sleep. With the port down the functions stay disconnected until a restart. Called with the
- * radio's recycle lock held and the radio's port up.
+ * The late retry brought the link back. Replace the disconnected functions.
+ * Radio recovery can take the recycle lock under the PCI rescan lock, so
+ * finish training and drop the recycle lock before enumerating here.
  */
 static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
@@ -7261,9 +7260,7 @@ static void apple_pcie_t6050_kept_recover(struct apple_pcie *pcie, struct apple_
 	struct pci_dev *rp, *dev, *tmp;
 	bool found = false;
 
-	if (apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_LATE))
-		return;
-	pcie->t6050_keep &= ~BIT(port->idx);
+	lockdep_assert_not_held(&pcie->t6050_recycle_lock);
 	rp = pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0, PCI_DEVFN(port->idx, 0));
 	if (!rp)
 		return;
@@ -7298,6 +7295,7 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		int wake_ret;
+		bool kept;
 
 		if (pcie->t6050_rescan & BIT(port->idx)) {
 			apple_pcie_t6050_cold_rescan(pcie, port);
@@ -7305,17 +7303,8 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 		}
 		if (!(pcie->t6050_parked & BIT(port->idx)))
 			continue;
-		if (pcie->t6050_keep & BIT(port->idx)) {
-			mutex_lock(&pcie->t6050_recycle_lock);
-			if (READ_ONCE(pcie->t6050_down) || pcie->t6050_lost)
-				dev_warn(pcie->dev, "port %d: stays parked, its functions disconnected: the radio's port is not back\n",
-					 port->idx);
-			else
-				apple_pcie_t6050_kept_recover(pcie, port);
-			mutex_unlock(&pcie->t6050_recycle_lock);
-			continue;
-		}
-		if (!t6050_sd_port_wake) {
+		kept = pcie->t6050_keep & BIT(port->idx);
+		if (!kept && !t6050_sd_port_wake) {
 			dev_info(pcie->dev, "port %d: stays parked after the sleep (t6050_sd_port_wake=0)\n",
 				 port->idx);
 			continue;
@@ -7332,8 +7321,14 @@ static void apple_pcie_t6050_unpark_cold(struct apple_pcie *pcie)
 			continue;
 		}
 		wake_ret = apple_pcie_t6050_cold_wake(pcie, port, T6050_WAKE_LATE);
+		if (!wake_ret && kept)
+			pcie->t6050_keep &= ~BIT(port->idx);
 		mutex_unlock(&pcie->t6050_recycle_lock);
-		if (!wake_ret)
+		if (wake_ret)
+			continue;
+		if (kept)
+			apple_pcie_t6050_kept_recover(pcie, port);
+		else
 			apple_pcie_t6050_cold_rescan(pcie, port);
 	}
 }
