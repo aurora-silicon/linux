@@ -10279,10 +10279,10 @@ mod tests {
             assert!(veto || !ctl.vetoes_deep(false));
         }
         assert!(vetoed > 0);
-        for id in [0x8152, 0x6041] {
+        for (id, veto) in [(0x8152, true), (0x6041, false)] {
             let spec = ok!(chip::lookup_by_id(id));
-            assert!(sleep::StageAController::new()
-                .vetoes_deep(sleep::live_clients_supported(spec)));
+            let can_stop = sleep::live_clients_supported(spec);
+            assert_eq!(sleep::StageAController::new().vetoes_deep(can_stop), veto);
         }
     }
 
