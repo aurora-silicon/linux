@@ -3455,6 +3455,22 @@ mod tests {
         checks!(r(&mut h4, 60_000, 2000, false, false, Some(false)));
     }
 
+    #[test] fn test_sksm_watchdog_full_time_after_a_stop() {
+        const MS: u64 = 1_000_000;
+        let base = 60_000 * MS;
+        let mut head = fw::sksm_head_watch(base, None, 2000 * MS);
+        // Deferred at 4013 ms, its next check is due 24 ms after the other VM was stopped.
+        head.next_expiry = base + 6013 * MS;
+        let stop = base + 5989 * MS;
+        head.grant_full_time(stop, 2000);
+        eqs!(head.next_expiry => stop + 2000 * MS, head.origin => base,
+            fw::sksm_renewal(&mut head, 7989, 2000, false, false, None) => None);
+        head.grant_full_time(stop, 1);
+        eqs!(head.next_expiry => stop + 2000 * MS);
+        head.grant_full_time(stop, 10_000);
+        eqs!(head.next_expiry => stop + 10_000 * MS);
+    }
+
     #[test] fn test_g17p_progress_rule_j700_row() {
         use fw::{g17p_progress_verdict as verdict, Progress};
         let (inn, hang, both) = (stamp_slot!(1), stamp_slot!(3), (1u64 << 5) | (1u64 << 6));

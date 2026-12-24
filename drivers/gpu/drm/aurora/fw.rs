@@ -4914,6 +4914,13 @@ impl HeadWatch {
             excused: self.excused, execution: self.execution,
         }
     }
+
+    /// Another VM's work was stopped, and this command may only have waited for it. Judge it no
+    /// sooner than after its full time from now.
+    pub(crate) fn grant_full_time(&mut self, now: u64, allowance_ms: u32) {
+        let full = now.saturating_add(u64::from(allowance_ms) * 1_000_000);
+        self.next_expiry = self.next_expiry.max(full);
+    }
 }
 
 pub(crate) fn sksm_head_watch(
@@ -13865,7 +13872,10 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
-            if let Some(t) = timed_out.as_mut() { Self::fail_sksm_vm(&slots, t); }
+            if let Some(t) = timed_out.as_mut() {
+                Self::fail_sksm_vm(&slots, t);
+                Self::grant_other_vms(&mut slots, t.asid, now);
+            }
         }
         self.post_held_kills();
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
@@ -13906,6 +13916,21 @@ impl Firmware {
         }
     }
 
+    fn current_head(e: &SlotEntry, since: u64) -> HeadWatch {
+        if e.head.since == since { return e.head; }
+        sksm_head_watch(since, e.slot.take_head_carry(), u64::from(SKSM_POLL_MS) * 1_000_000)
+    }
+
+    fn grant_other_vms(slots: &mut [Option<SlotEntry>; MAX_QIDS as usize], asid: u32, now: u64) {
+        for e in slots.iter_mut().flatten() {
+            if e.asid == asid || !e.watch.as_ref().is_some_and(|w| w.sksm.is_some()) { continue; }
+            let Some(since) = e.slot.progress_since() else { continue; };
+            let mut head = Self::current_head(e, since);
+            head.grant_full_time(now, sksm_allowance_ms(e.slot.allowance_ms()));
+            e.head = head;
+        }
+    }
+
     fn check_sksm_head(
         &self,
         slots: &mut [Option<SlotEntry>; MAX_QIDS as usize],
@@ -13920,9 +13945,7 @@ impl Firmware {
             if let Some(e) = slots[i].as_mut() { e.head = HeadWatch::default(); }
             return SksmHead::Idle;
         };
-        let mut head = if e.head.since == since {
-            e.head
-        } else { sksm_head_watch(since, e.slot.take_head_carry(), poll_ns) };
+        let mut head = Self::current_head(e, since);
         let decided = if now < head.next_expiry {
             None
         } else {
