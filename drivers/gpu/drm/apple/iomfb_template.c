@@ -5314,15 +5314,6 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	      (dcp_vrr_live(dcp) || crtc_state->vrr_enabled);
 	dcp->vrr_floor.on = 0;
 
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-	/* The PQ curves are for the mode they were set with. */
-	ret = dcp_clear_pq_curves(dcp);
-	if (ret) {
-		dev_warn(dcp->dev, "PQ output curves not cleared: %d\n", ret);
-		return ret;
-	}
-#endif
-
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;
@@ -5370,6 +5361,12 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		cookie->status = -EINVAL;
 		paired = true;
 		complete_set_digital_out_mode(dcp, NULL, cookie);
+	} else if ((ret = dcp_clear_pq_curves(dcp))) {
+		/* The PQ curves are for the mode they were set with. */
+		dev_warn(dcp->dev, "PQ output curves not cleared: %d\n", ret);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		kref_put(&cookie->refcount, release_wait_cookie);
+		return ret;
 	} else
 #endif
 	if ((mode->vrr || dcp->vrr_enabled) &&
