@@ -672,6 +672,22 @@ static void apple_sleep_test_apcie_children(struct kunit *test, struct apple_sle
 	}
 }
 
+/* The iMacs' lane setup is 2: it outlives a later try with the block off, and 0 stays 0. */
+static void apple_sleep_test_apcie_lane_cfg(struct kunit *test)
+{
+	u32 *regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	void __iomem *rc = (__force void __iomem *)regs;
+
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 0), 0U);
+	writel(2, rc + APCIE_RC_ZERO);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 0), 2U);
+	writel(0, rc + APCIE_RC_ZERO);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, false, 2), 2U);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(NULL, true, 2), 2U);
+	KUNIT_EXPECT_EQ(test, sleep_apcie_lane_cfg(rc, true, 2), 0U);
+}
+
 /*
  * Ports are keyed by the PCI slot, decoded as the PERST# lookup decodes it: two functions
  * of one slot are one port, mapped and stopped once, and a second function never takes
@@ -4002,6 +4018,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
+	KUNIT_CASE(apple_sleep_test_apcie_lane_cfg),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
