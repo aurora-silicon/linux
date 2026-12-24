@@ -291,7 +291,11 @@
 	status = "okay";
 };
 
-/* Dual-die Neural Engines (ADT /arm-io/ane0 and /arm-io/ane1). */
+/*
+ * Die 0 Neural Engine (ADT /arm-io/ane0). Die 1 (ultra_ane1) stays disabled
+ * until Aura's dt_set_ane_firmware() hands off a second preloaded ANE and the
+ * driver handles ultra_ane1 without die 0's aux-1 window.
+ */
 &ultra_ane0_dart0 {
 	status = "okay";
 };
@@ -309,26 +313,6 @@
 };
 
 &ultra_ane0 {
-	status = "okay";
-};
-
-&ultra_ane1_dart0 {
-	status = "okay";
-};
-
-&ultra_ane1_dart1 {
-	status = "okay";
-};
-
-&ultra_ane1_dart2 {
-	status = "okay";
-};
-
-&ultra_ane1_mbox {
-	status = "okay";
-};
-
-&ultra_ane1 {
 	status = "okay";
 };
 
