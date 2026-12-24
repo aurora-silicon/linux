@@ -2152,9 +2152,11 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	 * removed. Wait for that card to show up again.
 	 */
 	if (host->mmc->card) {
-		read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
-				  10000, 1500000, false, host,
-				  SDHCI_PRESENT_STATE);
+		ret = read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
+					10000, 1500000, false, host, SDHCI_PRESENT_STATE);
+		/* A card may have been removed while asleep. Leave detection to MMC. */
+		if (t6050 && ret)
+			pci_warn(chip->pdev, "GL9755 card absent after resume wait\n");
 		/* An inaccessible reader can also report the card-present bit. */
 		if (t6050 && PCI_POSSIBLE_ERROR(val)) {
 			pci_err(chip->pdev, "GL9755 invalid card status on resume\n");
