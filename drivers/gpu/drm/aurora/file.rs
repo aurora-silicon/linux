@@ -61,6 +61,9 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
     /// A live `Vm` object created via `VM_CREATE` (bounds unqueued VM allocations).
     VmObject,
+    /// A queue's second SKSM render graph, only there for speed: it has to fit into the share
+    /// beside the first ones, but never counts against one of them.
+    SksmSecondGraph,
 }
 
 impl QuotaKind {
@@ -72,7 +75,7 @@ impl QuotaKind {
     }
 }
 
-const QUOTA_KINDS: usize = 5;
+const QUOTA_KINDS: usize = 6;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -81,6 +84,17 @@ struct ProcessShare {
     /// Keeps the `mm_struct`, and with it `key`, from being reused while entries count.
     _mm: Option<ARef<Mm>>,
     held: [u32; QUOTA_KINDS],
+}
+
+impl ProcessShare {
+    /// The entries that count when a process asks for one more of `kind`.
+    fn counted(&self, kind: QuotaKind) -> u32 {
+        let first = match kind {
+            QuotaKind::SksmSecondGraph => self.held[QuotaKind::SksmRenderGraph as usize],
+            _ => 0,
+        };
+        self.held[kind as usize] + first
+    }
 }
 
 /// Entries kept free for the other processes once one process holds half of a `pool`.
@@ -130,6 +144,7 @@ impl FileQuota {
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
                     MAX_DEVICE_VMS,
+                    crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -158,11 +173,21 @@ impl FileQuota {
     /// refuses it. The entry is given back when the returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
         let (key, mm) = current_key();
+        self.claim_as(key, mm, kind)
+    }
+
+    /// As [`FileQuota::claim`], for the process `key` names.
+    pub(crate) fn claim_as(
+        self: &Arc<Self>,
+        key: usize,
+        mm: Option<ARef<Mm>>,
+        kind: QuotaKind,
+    ) -> Result<QuotaClaim> {
         let k = kind as usize;
         let mut procs = self.processes.lock();
-        let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
+        let total = procs.iter().map(|p| p.counted(kind)).sum::<u32>();
         let idx = procs.iter().position(|p| p.key == key);
-        let held = idx.map_or(0, |i| procs[i].held[k]);
+        let held = idx.map_or(0, |i| procs[i].counted(kind));
         if !may_take(held, total, self.pools[k], kind.kept()) {
             return Err(ENOSPC);
         }
@@ -194,6 +219,24 @@ pub(crate) struct QuotaClaim {
     quota: Arc<FileQuota>,
     key: usize,
     kind: QuotaKind,
+}
+
+impl QuotaClaim {
+    /// The claim of a graph that goes into the quarantine. A second render graph cannot come back
+    /// for a first one from there, so it counts as one from now on.
+    pub(crate) fn quarantined(mut self) -> Self {
+        if self.kind == QuotaKind::SksmSecondGraph {
+            let mut procs = self.quota.processes.lock();
+            if let Some(p) = procs.iter_mut().find(|p| p.key == self.key) {
+                let second = &mut p.held[QuotaKind::SksmSecondGraph as usize];
+                *second = second.saturating_sub(1);
+                p.held[QuotaKind::SksmRenderGraph as usize] += 1;
+            }
+            drop(procs);
+            self.kind = QuotaKind::SksmRenderGraph;
+        }
+        self
+    }
 }
 
 impl Drop for QuotaClaim {
@@ -648,7 +691,7 @@ impl AuroraFile {
             ) | u64::from(
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH,
             );
-            if crate::ring::rt_tier(reg.spec) != crate::rt::Tier::None {
+            if crate::ring::g18_ray_query(reg.spec, crate::ring::g18_ray_query_param()) {
                 args.feat_compat |= u64::from(
                     uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
                 );
@@ -688,6 +731,10 @@ impl AuroraFile {
         if render_limits.zls_depth_only {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        }
+        if render_limits.takes_split_empty_tiles() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
         }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {

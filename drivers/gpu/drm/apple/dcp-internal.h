@@ -343,19 +343,18 @@ struct dcp_brightness {
 	bool requested;
 	/*
 	 * Fade between levels where the firmware takes a DAC value in each
-	 * swap.  level is the one set last, in nits; crtc mutex.
+	 * swap.  level_q16 is the one set last, in 16.16 nits, fade_to the
+	 * running fade's target in nits.  Under the backlight lock.
 	 */
 	struct delayed_work fade_work;
-	unsigned long fade_start;
-	u32 level;
+	struct dcp_bl_ramp ramp;
+	u32 fade_to;
+	u32 level_q16;
 	/*
 	 * Level 0 was requested: the swap switches the backlight off (bl_power
 	 * 0), as the poweroff swap does.
 	 */
 	bool off;
-	u32 fade_from;
-	u32 fade_to;
-	bool fading;
 	/*
 	 * Without the present-coupled policy: the level the last present set
 	 * (struct dcp_bl_presented), while nits is the firmware's report.
@@ -973,6 +972,35 @@ struct apple_dcp {
 	 * dcp_peer_lock.
 	 */
 	bool peer_limited;
+	/*
+	 * Firmware 27: the engine lent to this display that a USB-C display
+	 * asked for, until it is lent again or this display leaves, and on that
+	 * engine, the display it was lent to. The pair's external display IDs
+	 * are kept meanwhile. Under dcp_peer_lock.
+	 */
+	struct apple_dcp *peer_recalled;
+	struct apple_dcp *peer_recaller;
+	/*
+	 * The engine given back while this display is blanked, and on that
+	 * engine, the display: taken by a port meanwhile, it counts as recalled.
+	 */
+	struct apple_dcp *peer_parked;
+	struct apple_dcp *peer_parker;
+	u32 peer_recall_ids[2];
+	bool peer_recall_ids_valid;
+	/*
+	 * The display is reported unplugged until its CRTC is off, or until this
+	 * time, for the desktop to choose its mode again without the pair. Once
+	 * more when the pair is back, if that was so or if the display came up
+	 * without it. Under dcp_peer_lock.
+	 */
+	bool peer_replug, peer_replug_back;
+	unsigned long peer_replug_until;
+	/* On that engine: not lent before this time (0: none). Under dcp_peer_lock. */
+	unsigned long peer_wanted_until;
+	/* A USB-C route is being set up on this engine. Under dcp_peer_lock. */
+	bool typec_claiming;
+	struct delayed_work peer_recall_wq;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
 	u32 peer_transition_seq;
@@ -981,6 +1009,7 @@ struct apple_dcp {
 	u32 peer_endpoint;
 	/* Paired DRM scanout on the primary; under dcp_peer_lock. */
 	bool peer_active, peer_failed;
+	bool pair_slept_26_6;	/* stopped for a deep sleep under way */
 	/* The DRM mode the pair was set to (timing, color mode IDs, minRR). */
 	u32 peer_mode_timing, peer_mode_color, peer_min_vrr;
 	/* On the peer: its first completion since the pair was set was logged. */
@@ -1158,6 +1187,8 @@ struct apple_dcp {
 	 * CRTC while the lid is closed (see dcp_lid_*()).
 	 */
 	bool clamshell;
+	/* It needs the lid state (dcp_lid_get()). */
+	bool lid_user;
 	struct work_struct clamshell_start_work;
 	/*
 	 * The lid is closed and the panel and its CRTC off: the route may
@@ -1468,7 +1499,7 @@ struct apple_dcp {
 	bool prc_disabled_in_fw;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
-	 * SDR white in nits it was given for, and a power off since, after
+	 * SDR white in 16.16 nits it was given for, and a power off since, after
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
 	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
@@ -1481,7 +1512,7 @@ struct apple_dcp {
 	bool edr_ramping;
 	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
 	bool edr_wind_down;
-	/* SDR white in nits of the present being built (H17P backlight) */
+	/* SDR white in 16.16 nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;
 	struct dcp_set_digital_out_mode_req mode;
 
@@ -1695,6 +1726,8 @@ struct apple_dcp {
 	bool s2r_pmc_restore;
 	/* A failed start left domains up undrained: no restart until the driver binds again. */
 	bool s2r_start_stuck;
+	/* The restart cleared @crashed: the connector's return is still to be announced. */
+	bool s2r_crash_forgotten;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 #endif
@@ -2043,11 +2076,12 @@ struct apple_dcp {
 		spinlock_t lock;
 		struct dcp_backlight_state state;
 		void (*kick)(struct apple_dcp *dcp);
-		/* Steps a running fade; fade_start is its start in jiffies. */
+		/* Steps a running fade when no frame does. */
 		struct delayed_work fade_work;
+		/* The last commit that was not for the level alone. */
+		ktime_t last_frame;
 		struct work_struct notify_work;
 		struct delayed_work retry_work;
-		unsigned long fade_start;
 		/* Rate limit for firmware re-send requests. */
 		unsigned long resent_at;
 		bool resent;
@@ -2481,6 +2515,7 @@ bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
 			    const unsigned long *iomfb_surfaces,
 			    unsigned long top_surf);
 void iomfb_queue_timeout(struct work_struct *work);
+void dcp_s2r_forget_crash(struct apple_dcp *dcp);
 void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
 void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			struct drm_atomic_commit *state, u64 cursor_seq,

@@ -197,6 +197,7 @@ struct apple_sleep {
 	struct device *dev;
 	bool apcie_ports_unowned;
 	bool mbox_lost;
+	bool untested;
 };
 
 static struct apple_sleep *apple_sleep;
@@ -205,6 +206,13 @@ static DEFINE_MUTEX(sleep_deep_veto_lock);
 static bool apcie_ports_host_owned;
 static bool enclave_bound;
 static unsigned int asked;
+static bool panel_dark;
+
+/* The device tree's part is in the driver's KUnit tests. */
+static bool __maybe_unused apple_sleep_panel_not_handed_over(void)
+{
+	return panel_dark;
+}
 
 struct apple_rtkit {
 	bool running;
@@ -424,6 +432,16 @@ int main(void)
 	assert(strstr(logged, "deep sleep vetoed: no S2R mailbox of this boot"));
 	s.mbox_lost = false;
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "S2R mailbox restored: deep");
+
+	/* A laptop whose display was not handed over at boot, then one handed over late. */
+	panel_dark = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "panel not handed over: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: the internal panel was not handed over"));
+	s.untested = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "the same on an untested node's opt-in: deep");
+	s.untested = false;
+	panel_dark = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "panel handed over: deep");
 
 	/* T8132 with no host that sets its PCIe ports up again after a deep sleep. */
 	s.soc = &t8132;

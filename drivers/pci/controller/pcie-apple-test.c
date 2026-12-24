@@ -241,6 +241,20 @@ static void apple_pcie_pme_turn_off_offset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8152->port_pme_turn_off, 0x00088U);
 }
 
+/* On every other tunnel an endpoint's BARs fault unless mapped non-posted. */
+static void apple_pcie_pciec_posted_bars_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		const struct hw_info *hw = id->data;
+
+		KUNIT_EXPECT_EQ_MSG(test, hw->posted_endpoint_bars,
+				    !strcmp(id->compatible, "apple,t8103-pciec"),
+				    "%s", id->compatible);
+	}
+}
+
 static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -477,14 +491,10 @@ static struct pci_dev *apple_pcie_test_fn(struct kunit *test, struct pci_bus *bu
 	return pdev;
 }
 
-/*
- * A dark wake suspends again with the first sleep's L1SS restore still pending
- * and the endpoint's other functions not answering. L1SS is already off then,
- * so the second teardown takes the record over without reading them.
- */
-static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
+/* A root port and its two-function endpoint, both backed by @cfg. */
+static struct apple_pcie_l1ss_disable_hw_ctx *
+apple_pcie_test_l1ss_link(struct kunit *test, struct apple_pcie_test_cfg *cfg)
 {
-	struct apple_pcie_test_cfg cfg = { .lnkctl = PCI_EXP_LNKCTL_ASPM_L1 };
 	struct apple_pcie_l1ss_disable_hw_ctx *dhw;
 	struct apple_pcie_hib_l1ss *saved;
 	struct pci_bus *root_bus, *bus;
@@ -501,8 +511,8 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 	INIT_LIST_HEAD(&bus->devices);
 	root_bus->ops = &apple_pcie_test_cfg_ops;
 	bus->ops = &apple_pcie_test_cfg_ops;
-	root_bus->sysdata = &cfg;
-	bus->sysdata = &cfg;
+	root_bus->sysdata = cfg;
+	bus->sysdata = cfg;
 
 	saved->parent = apple_pcie_test_fn(test, root_bus, PCI_DEVFN(0, 0),
 					   PCI_EXP_TYPE_ROOT_PORT);
@@ -511,6 +521,19 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 					  PCI_EXP_TYPE_ENDPOINT);
 	apple_pcie_test_fn(test, bus, PCI_DEVFN(0, 1), PCI_EXP_TYPE_ENDPOINT);
 	dhw->saved = saved;
+	return dhw;
+}
+
+/*
+ * A dark wake suspends again with the first sleep's L1SS restore still pending
+ * and the endpoint's other functions not answering. L1SS is already off then,
+ * so the second teardown takes the record over without reading them.
+ */
+static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
+{
+	struct apple_pcie_test_cfg cfg = { .lnkctl = PCI_EXP_LNKCTL_ASPM_L1 };
+	struct apple_pcie_l1ss_disable_hw_ctx *dhw = apple_pcie_test_l1ss_link(test, &cfg);
+	struct apple_pcie_hib_l1ss *saved = dhw->saved;
 
 	/* L1SS on: a teardown needs Link Control of every function. */
 	cfg.ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
@@ -534,6 +557,67 @@ static void apple_pcie_l1ss_dark_resuspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, saved->cl_ctl2, 0x29U);
 }
 
+static void apple_pcie_s2r_rc_setup_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	unsigned int found = 0;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		const struct hw_info *hw = id->data;
+
+		if (hw == &t6041_hw) {
+			KUNIT_EXPECT_TRUE(test, hw->s2r_rc_setup);
+			found++;
+		} else {
+			KUNIT_EXPECT_FALSE_MSG(test, hw->s2r_rc_setup, "%s", id->compatible);
+		}
+	}
+	KUNIT_EXPECT_GT(test, found, 0U);
+}
+
+/*
+ * The same, after another port refused a sleep and the rollback could not
+ * restore this link either: its record also asks for an ASPM rollback.
+ */
+static void apple_pcie_l1ss_rollback_resuspend_test(struct kunit *test)
+{
+	struct apple_pcie_test_cfg cfg = {};
+	struct apple_pcie_l1ss_disable_hw_ctx *dhw = apple_pcie_test_l1ss_link(test, &cfg);
+	struct apple_pcie_hib_l1ss *saved = dhw->saved;
+
+	/* A record taken over by a dark wake carries no Link Control. */
+	dhw->pend_has_timing = true;
+	dhw->pend_rollback = true;
+	dhw->pend.pl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	dhw->pend.cl_ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_disable_l1ss_hw(dhw), 0);
+	KUNIT_EXPECT_TRUE(test, saved->active);
+	KUNIT_EXPECT_TRUE(test, saved->hw_cleared);
+	KUNIT_EXPECT_TRUE(test, saved->rollback_pending);
+	KUNIT_EXPECT_EQ(test, saved->nfn, 0U);
+
+	/* One that does keeps the ASPM bits of every function. */
+	memset_startat(saved, 0, pl_ctl2);
+	dhw->pend.pl_lnkctl = PCI_EXP_LNKCTL_ASPM_L1;
+	dhw->pend.fn_lnkctl[0] = PCI_EXP_LNKCTL_ASPM_L1;
+	dhw->pend.fn_lnkctl[1] = PCI_EXP_LNKCTL_ASPMC;
+	dhw->pend.fn_devfn[1] = PCI_DEVFN(0, 1);
+	dhw->pend.nfn = 2;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_disable_l1ss_hw(dhw), 0);
+	KUNIT_EXPECT_TRUE(test, saved->rollback_pending);
+	KUNIT_EXPECT_EQ(test, saved->pl_lnkctl, PCI_EXP_LNKCTL_ASPM_L1);
+	KUNIT_EXPECT_EQ(test, saved->nfn, 2U);
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_orig_fn_lnkctl(saved, PCI_DEVFN(0, 0), 0),
+			PCI_EXP_LNKCTL_ASPM_L1);
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_orig_fn_lnkctl(saved, PCI_DEVFN(0, 1), 0),
+			PCI_EXP_LNKCTL_ASPMC);
+
+	/* L1SS on is still a teardown, and still needs every function. */
+	cfg.ctl1 = PCI_L1SS_CTL1_L1SS_MASK;
+	KUNIT_EXPECT_EQ(test, apple_pcie_hib_disable_l1ss_hw(dhw), -EIO);
+	KUNIT_EXPECT_EQ(test, cfg.writes, 0U);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -542,11 +626,14 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_adopted_link_up_test),
 	KUNIT_CASE(apple_pcie_is_t6050_n1_control_test),
 	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
+	KUNIT_CASE(apple_pcie_pciec_posted_bars_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
+	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
+	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	{}
 };
 

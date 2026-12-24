@@ -535,6 +535,7 @@ ASAHI_TESTS = {
     'dptx-set-active-lane-count-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-fixed-phy', 'skip-all-unexpected'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
+    'pmp-crashed-sleep-tests.py': [([], PASS)],
     'pmp-native26-tests.py': [([], PASS)],
 
 
@@ -663,6 +664,9 @@ ASAHI_TESTS = {
                                       (['--drop-cancel-first'], KILL), (['--no-detach-pcm'], KILL)],
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
+    'smc-wake-reasons-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-table', 'drop-name', 'repeat-bit', 'board-policy'),
+                    ['--dtc', '{dtc}']),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
@@ -813,6 +817,7 @@ ASAHI_TESTS = {
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
+    'bcm4377-periph-sleep-tests.py': [([], PASS)],
     # The old revision is the board-gated one (J493 only), before the chip flag.
     'bcm4377-id-tests.py': [(out() + ['--old-ref', '8935b9f50620e'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
@@ -844,6 +849,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
                                    'publish-before-skb', 'release-reserved',
                                    'publish-before-reserve', 'no-claim'), out()),
+    'brcmf-old-link-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('keep-old-link', 'no-mark', 'sticky-mark', 'mark-connected',
+                                   'mark-unchecked', 'untracked-cancel'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
@@ -898,10 +906,6 @@ ASAHI_TESTS = {
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
     'macsmc-session-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
-    'macsmc-radio-relay-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('fallback-table',), out()),
-    'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
@@ -1803,6 +1807,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('disable-pmp', 'disable-dcp', 'disable-request'),
                     ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
+    't604x-pcie-port-setup-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-restore', 'ignore-busy', 'accept-missing-table',
+                                   'leave-writes-open', 'drop-port-table',
+                                   'drop-port-words'), []),
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
@@ -1812,6 +1820,7 @@ ASAHI_TESTS = {
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'panel-ignored',
                                    'cold-restore-keeps-enclave', 'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

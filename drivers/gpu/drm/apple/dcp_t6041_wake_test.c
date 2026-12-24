@@ -799,12 +799,14 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
 	kunit_activate_static_stub(test, dcp_s2r_find_darts,
 				   dcp_t6041_opaque_x_noop_find_darts);
 
-	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
+	/* Firmware 27.2 panel: restart clears READY back to WAITING and resets curve check. */
 	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
 	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	WRITE_ONCE(host->panel_curve_checked, true);
 	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
 			IOMFB_OPAQUE_X_WAITING);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->panel_curve_checked));
 
 	/* Without a panel identity: state is left untouched. */
 	host->panel_identity = NULL;
@@ -910,16 +912,247 @@ static void dcp_t6041_ext_idle_host_stop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
 }
 
+static void dcp_t6041_pair_test_hotplug(struct work_struct *work)
+{
+}
+
+static int dcp_t6041_pair_test_stop_calls;
+static int dcp_t6041_pair_test_stop_ret;
+static bool dcp_t6041_pair_test_both_live;
+
+static bool dcp_t6041_rtkit_live_stub(struct apple_dcp *dcp)
+{
+	return !READ_ONCE(dcp->s2r_fw_down);
+}
+
+static int dcp_t6041_peer_stop_26_6_stub(struct apple_dcp *dcp)
+{
+	struct apple_dcp *peer = dcp->peer_reserved;
+
+	dcp_t6041_pair_test_stop_calls++;
+	dcp_t6041_pair_test_both_live = !READ_ONCE(dcp->s2r_fw_down) &&
+					!dcp->t6041_ext_seen &&
+					peer && !READ_ONCE(peer->s2r_fw_down) &&
+					!peer->t6041_ext_seen &&
+					dcp->iomfb.presentation_paused &&
+					peer->iomfb.presentation_paused;
+	if (dcp_t6041_pair_test_stop_ret > 0)
+		dcp->peer_active = false;
+	return dcp_t6041_pair_test_stop_ret;
+}
+
+/*
+ * A 26.6 dual-pipe pair stops once via its owner while both engines are still
+ * live, and a failed stop marks pair_slept_26_6 so refused-sleep unwind runs.
+ */
+static void dcp_t6041_26_6_pair_stop_order(struct kunit *test)
+{
+	struct platform_device *pdev = kunit_kcalloc(test, 2, sizeof(*pdev), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct apple_dcp *dcp[2];
+	bool down = false;
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	INIT_WORK(&con->hotplug_wq, dcp_t6041_pair_test_hotplug);
+	for (int i = 0; i < 2; i++) {
+		dcp[i] = kunit_kzalloc(test, sizeof(*dcp[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dcp[i]);
+		dcp[i]->dev = &pdev[i].dev;
+		platform_set_drvdata(&pdev[i], dcp[i]);
+		mutex_init(&dcp[i]->iomfb.lock);
+		INIT_LIST_HEAD(&dcp[i]->iomfb.pending);
+		spin_lock_init(&dcp[i]->mode_state.lock);
+		dcp[i]->mode_state.valid = true;
+		dcp[i]->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	}
+	dcp[0]->peer_reserved = dcp[1];
+	dcp[1]->peer_owner = dcp[0];
+	dcp[0]->peer_active = true;
+	dcp[0]->connector = con;
+
+	kunit_activate_static_stub(test, dcp_t6041_rtkit_live,
+				   dcp_t6041_rtkit_live_stub);
+	kunit_activate_static_stub(test, dcp_peer_stop_26_6,
+				   dcp_t6041_peer_stop_26_6_stub);
+
+	/* Peer device, non-26.6 firmware, or already-stopped engine: skipped. */
+	dcp_t6041_pair_test_stop_calls = 0;
+	dcp_t6041_pair_test_stop_ret = 1;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_26_6_pair_one(&pdev[1].dev, NULL), 0);
+	dcp[0]->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_26_6_pair_one(&pdev[0].dev, NULL), 0);
+	dcp[0]->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	dcp[0]->t6041_ext_seen = true;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_26_6_pair_one(&pdev[0].dev, NULL), 0);
+	dcp[0]->t6041_ext_seen = false;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_pair_test_stop_calls, 0);
+
+	/* Owner stops the pair while both engines are still up. */
+	dcp_t6041_pair_test_both_live = false;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_26_6_pair_one(&pdev[0].dev, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_pair_test_stop_calls, 1);
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_pair_test_both_live);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->pair_slept_26_6);
+
+	/* A failed pair stop still triggers refused-sleep unwind on both pipes. */
+	dcp[0]->pair_slept_26_6 = false;
+	dcp[0]->peer_active = true;
+	dcp[0]->iomfb.presentation_paused = false;
+	dcp[1]->iomfb.presentation_paused = false;
+	dcp_t6041_pair_test_stop_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_stop_26_6_pair_one(&pdev[0].dev, NULL), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->pair_slept_26_6);
+	dcp_t6041_end_26_6_pair_one(&pdev[0].dev, &down);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, dcp[0]->mode_state.valid);
+	KUNIT_EXPECT_FALSE(test, dcp[0]->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, dcp[1]->iomfb.presentation_paused);
+	KUNIT_EXPECT_NE(test, atomic_read(&con->hotplug_reasons), 0);
+}
+
+/* A sleep refused after a 26.6 pair was stopped for it has the display lit again. */
+static void dcp_t6041_26_6_pair_refused_sleep(struct kunit *test)
+{
+	struct platform_device *pdev = kunit_kcalloc(test, 2, sizeof(*pdev), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct apple_dcp *dcp[2];
+	bool down = false;
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	INIT_WORK(&con->hotplug_wq, dcp_t6041_pair_test_hotplug);
+	for (int i = 0; i < 2; i++) {
+		dcp[i] = kunit_kzalloc(test, sizeof(*dcp[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dcp[i]);
+		platform_set_drvdata(&pdev[i], dcp[i]);
+		mutex_init(&dcp[i]->iomfb.lock);
+		spin_lock_init(&dcp[i]->mode_state.lock);
+		dcp[i]->mode_state.valid = true;
+		dcp[i]->iomfb.presentation_paused = true;
+	}
+	dcp[0]->peer_reserved = dcp[1];
+	dcp[1]->peer_owner = dcp[0];
+	dcp[0]->connector = con;
+
+	/* Not stopped for the sleep: left alone. */
+	KUNIT_EXPECT_EQ(test, dcp_t6041_end_26_6_pair_one(&pdev[0].dev, &down), 0);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->mode_state.valid);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->iomfb.presentation_paused);
+
+	/* The sleep goes on: the wake lights it. */
+	dcp[0]->pair_slept_26_6 = true;
+	down = true;
+	dcp_t6041_end_26_6_pair_one(&pdev[0].dev, &down);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->mode_state.valid);
+	KUNIT_EXPECT_TRUE(test, dcp[0]->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, dcp[0]->pair_slept_26_6);
+
+	/* Refused with one engine already down: nothing may reach it. */
+	down = false;
+	dcp[0]->pair_slept_26_6 = true;
+	dcp[1]->s2r_fw_down = true;
+	dcp_t6041_end_26_6_pair_one(&pdev[0].dev, &down);
+	KUNIT_EXPECT_TRUE(test, dcp[1]->iomfb.presentation_paused);
+	KUNIT_EXPECT_EQ(test, atomic_read(&con->hotplug_reasons), 0);
+
+	/* Refused with both running. */
+	dcp[1]->s2r_fw_down = false;
+	dcp[0]->pair_slept_26_6 = true;
+	dcp_t6041_end_26_6_pair_one(&pdev[0].dev, &down);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, dcp[0]->mode_state.valid);
+	KUNIT_EXPECT_FALSE(test, dcp[0]->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, dcp[1]->iomfb.presentation_paused);
+	KUNIT_EXPECT_NE(test, atomic_read(&con->hotplug_reasons), 0);
+}
+
+#ifdef CONFIG_HIBERNATION
+/*
+ * Cold hibernation restore returns early from dcp_t6041_start_internal_hw()
+ * with DISP0's CPU power word manual (AUTO_ENABLE bit 28 clear) while clearing
+ * axi2af bridge-4 bit 0. dcp_t6041_hib_finish_internal(host, false) must
+ * restore disp_cpu's captured AUTO_ENABLE boot word before opening DRM
+ * admission so the first post-restore clamshell/DPMS power-off cannot hang.
+ */
+static void dcp_t6041_cold_hib_restores_boot_ps(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct device dev = {};
+	u32 rsys = 0xf0, rfe = 0xf0, rcpu = 0x100003ff;
+	u32 gapf = 0, pg_a = 0, pg_b = 0, pmc_reg = 0;
+	u32 axi2af[3] = { 0, 0x10001, 0x101331 };
+	void __iomem *domains[3] = {
+		(void __iomem *)&rsys,
+		(void __iomem *)&rfe,
+		(void __iomem *)&rcpu,
+	};
+	struct dcp_t6041_chain main_chain = {
+		.name = "disp0",
+		.is_main = true,
+		.gapf = (void __iomem *)&gapf,
+		.pg_a = (void __iomem *)&pg_a,
+		.pg_b = (void __iomem *)&pg_b,
+		.domains = domains,
+		.num_domains = ARRAY_SIZE(domains),
+	};
+	struct apple_dcp *saved_host = dcp_t6041_host;
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	mutex_init(&host->s2r_prewarm_lock);
+	iomfb_queue_init(host);
+	host->dev = &dev;
+	host->rtk = (struct apple_rtkit *)0x1;
+	host->sleep_host_stop = true;
+	host->pmc_up = true;
+	host->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	host->t6041_power.main_chain = &main_chain;
+	host->t6041_power.pmc_dcp = (void __iomem *)&pmc_reg;
+	host->t6041_power.axi2af = (void __iomem *)axi2af;
+	host->t6041_power.boot_ps[2] = rcpu;
+	host->t6041_power.boot_ps_valid = true;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+				   dcp_t6041_opaque_x_noop_find_darts);
+
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+
+	KUNIT_ASSERT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
+	/* Cold start clears bridge-4 bit 0 and leaves disp_cpu manual until handshake finishes. */
+	KUNIT_EXPECT_EQ(test, axi2af[1], 0x10000U);
+	KUNIT_EXPECT_EQ(test, axi2af[2], 0x101330U);
+	KUNIT_EXPECT_EQ(test, rcpu & BIT(28), 0U);
+
+	/* Post-handshake finish restores disp_cpu AUTO_ENABLE before recommit. */
+	WRITE_ONCE(host->crashed, false);
+	dcp_t6041_hib_finish_internal(host, false);
+	KUNIT_EXPECT_EQ(test, rcpu & (BIT(28) | GENMASK(3, 0)), 0x1000000fU);
+
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+}
+#endif
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
 	KUNIT_CASE(dcp_t6041_ext_idle_host_stop),
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
+	KUNIT_CASE(dcp_t6041_26_6_pair_stop_order),
+	KUNIT_CASE(dcp_t6041_26_6_pair_refused_sleep),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
 	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
 	KUNIT_CASE(dcp_t6041_ext_relink_policy),
 	KUNIT_CASE(dcp_t6041_start_internal_hw_resets_opaque_x),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_t6041_cold_hib_restores_boot_ps),
+#endif
 	{}
 };
 

@@ -1485,6 +1485,9 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 		/* Registered before xHCI, so this is before the root port resumes. */
 		tipd_usb_wake(tps, false);
 		err = tipd_resume(tps);
+	} else {
+		/* It can't say whether a cable came or went. */
+		apple_sleep_plug_changed(dev);
 	}
 	/* The resume revalidation acknowledges events latched while asleep. */
 	if (tps->irq)
@@ -1871,4 +1874,6 @@ static struct spmi_driver sn201202x_driver = {
 module_spmi_driver(sn201202x_driver);
 
 MODULE_LICENSE("GPL");
+/* A T8152 port waits for its display switch: have initramfs generators include it */
+MODULE_SOFTDEP("pre: apple-t8152-typec");
 MODULE_DESCRIPTION("TI SN201202x USB Power Delivery Controller Driver");

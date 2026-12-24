@@ -191,7 +191,8 @@ impl SleepSram {
 pub(crate) enum SleepStop {
     /// Stop firmware atomically at sleep commit (G16G / G17P).
     Commit,
-    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030).
+    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030). A sleep refused
+    /// after that leaves the firmware stopped: only a real wake restarts it.
     Prepare,
 }
 
@@ -2820,7 +2821,10 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING
+            | CHIP_F_IDLE_POWER_OFF,
         1,
         2,
         0x02_9000_0000,
