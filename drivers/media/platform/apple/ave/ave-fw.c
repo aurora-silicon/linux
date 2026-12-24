@@ -53,6 +53,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
 	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T6031_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6031 */
+	AVE_FW_TEXT_CRC_T6032_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6032 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000 */
@@ -485,6 +486,52 @@ int ave_t6031_check_resources(u64 codec_base, unsigned int n_darts,
 	return engine;
 }
 
+int ave_t6032_engine_index(u64 codec_base)
+{
+	switch (codec_base) {
+	case AVE_T6031_AVE0_CODEC_BASE:
+		return 0;
+	case AVE_T6031_AVE1_CODEC_BASE:
+		return 1;
+	case AVE_T6032_AVE2_CODEC_BASE:
+		return 2;
+	case AVE_T6032_AVE3_CODEC_BASE:
+		return 3;
+	default:
+		return -ENODEV;
+	}
+}
+
+bool ave_t6032_dart_matches_engine(int engine, u64 dart_phys)
+{
+	if (engine == 0 || engine == 1)
+		return ave_t6031_dart_matches_engine(engine, dart_phys);
+	if (engine == 2)
+		return dart_phys == AVE_T6032_AVE2_DART0_BASE ||
+		       dart_phys == AVE_T6032_AVE2_DART1_BASE;
+	if (engine == 3)
+		return dart_phys == AVE_T6032_AVE3_DART0_BASE ||
+		       dart_phys == AVE_T6032_AVE3_DART1_BASE;
+	return false;
+}
+
+int ave_t6032_check_resources(u64 codec_base, unsigned int n_darts,
+			      const phys_addr_t *dart_phys, bool dart_map_err)
+{
+	int engine = ave_t6032_engine_index(codec_base);
+
+	if (engine < 0)
+		return engine;
+	if (dart_map_err || n_darts != 2)
+		return -EINVAL;
+	if (dart_phys[0] == dart_phys[1])
+		return -EINVAL;
+	for (unsigned int d = 0; d < n_darts; d++)
+		if (!ave_t6032_dart_matches_engine(engine, dart_phys[d]))
+			return -EINVAL;
+	return engine;
+}
+
 /*
  * Find the firmware, check that it is a build we speak to and that DATA is
  * still as the bootloader left it, and keep a copy of DATA for restarts.
@@ -503,20 +550,29 @@ int ave_fw_probe(struct ave_dev *ave)
 					    of_machine_is_compatible("apple,t6031") &&
 					    !of_machine_is_compatible("apple,t6032"),
 					    of_machine_is_compatible("apple,t6034"));
-	if (ave->variant == &ave_t6031) {
+	if (ave->variant == &ave_t6032 &&
+	    !of_machine_is_compatible("apple,t6032"))
+		ave->variant = &ave_m3;
+	if (ave->variant == &ave_t6031 || ave->variant == &ave_t6032) {
 		struct platform_device *pdev = to_platform_device(dev);
 		struct resource *codec_res =
 			platform_get_resource_byname(pdev, IORESOURCE_MEM, "codec");
 
 		if (!codec_res)
 			return dev_err_probe(dev, -ENODEV,
-					     "missing T6031 codec resource\n");
-		ret = ave_t6031_check_resources(codec_res->start, ave->n_darts,
-						ave->dart_phys,
-						ave->dart_map_err);
+					     "missing T6031/T6032 codec resource\n");
+		ret = ave->variant == &ave_t6032
+			? ave_t6032_check_resources(codec_res->start,
+						    ave->n_darts,
+						    ave->dart_phys,
+						    ave->dart_map_err)
+			: ave_t6031_check_resources(codec_res->start,
+						    ave->n_darts,
+						    ave->dart_phys,
+						    ave->dart_map_err);
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
-					     "unexpected T6031 engine resources (codec %pa, %u DARTs)\n",
+					     "unexpected T6031/T6032 engine resources (codec %pa, %u DARTs)\n",
 					     &codec_res->start, ave->n_darts);
 		ave->engine_index = ret;
 	}

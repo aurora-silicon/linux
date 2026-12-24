@@ -296,14 +296,26 @@ enum ave_opcode {
  * DATA 0x134000.
  */
 #define AVE_FW_TEXT_CRC_T6031_26B123 0xd9f7ebdf
+/*
+ * The M3 Ultra (T6032, J575d) build preloaded by the macOS 27.2 (26B123;
+ * 27.2.1 26B131 ships it unchanged) stub: same TEXT 0x154000 and DATA
+ * 0x134000 sizes and command layout as T6031, device ID 20.
+ */
+#define AVE_FW_TEXT_CRC_T6032_26B123 0x869e8274
 
-/* Validated T6031 encoder MMIO and DART bases for engine identity checks. */
+/* Validated T6031/T6032 encoder MMIO and DART bases for engine identity checks. */
 #define AVE_T6031_AVE0_CODEC_BASE	0x285100000ULL
 #define AVE_T6031_AVE1_CODEC_BASE	0x3c5100000ULL
 #define AVE_T6031_AVE0_DART0_BASE	0x285030000ULL
 #define AVE_T6031_AVE0_DART1_BASE	0x285040000ULL
 #define AVE_T6031_AVE1_DART0_BASE	0x3c5030000ULL
 #define AVE_T6031_AVE1_DART1_BASE	0x3c5040000ULL
+#define AVE_T6032_AVE2_CODEC_BASE	0x2285100000ULL
+#define AVE_T6032_AVE3_CODEC_BASE	0x23c5100000ULL
+#define AVE_T6032_AVE2_DART0_BASE	0x2285030000ULL
+#define AVE_T6032_AVE2_DART1_BASE	0x2285040000ULL
+#define AVE_T6032_AVE3_DART0_BASE	0x23c5030000ULL
+#define AVE_T6032_AVE3_DART1_BASE	0x23c5040000ULL
 /*
  * Diagnostics-only T6031 (M3 Max) probe-only firmware identities:
  * 14.7 (7060.21.0, TEXT 0x104000 / DATA 0x134000, link cell at +0x4234)
@@ -799,14 +811,18 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
-	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
-	ave_t8122, ave_t8132, ave_t8140, ave_m3;
+	ave_t6031_probe_only, ave_t6032, ave_t6041, ave_t6050, ave_t8103,
+	ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
 int ave_t6031_engine_index(u64 codec_base);
 bool ave_t6031_dart_matches_engine(int engine, u64 dart_phys);
 int ave_t6031_check_resources(u64 codec_base, unsigned int n_darts,
+			      const phys_addr_t *dart_phys, bool dart_map_err);
+int ave_t6032_engine_index(u64 codec_base);
+bool ave_t6032_dart_matches_engine(int engine, u64 dart_phys);
+int ave_t6032_check_resources(u64 codec_base, unsigned int n_darts,
 			      const phys_addr_t *dart_phys, bool dart_map_err);
 int ave_fw_read_crc(const struct device_node *np,
 		    const struct device_node *chosen,
