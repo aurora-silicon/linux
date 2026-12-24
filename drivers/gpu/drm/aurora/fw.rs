@@ -14098,8 +14098,11 @@ impl Firmware {
         let primary = data.pri_ctrl_state;
         let secondary = data.sec_ctrl_state;
         drop(store);
+        /*
+         * `work_reserved` may be set: a kick reserves its room before it waits at the gate, and
+         * tries again after the sleep. Only a kick inside the gate writes to a ring.
+         */
         let tx = self.sksm_tx.lock();
-        if tx.work_reserved != [0; 12] { return Err(EBUSY); }
         let work = tx.work_states.iter().copied().zip(tx.work_prod);
         let ctrl_count = if dual { 2 } else { 1 };
         let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
