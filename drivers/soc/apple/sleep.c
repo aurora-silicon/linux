@@ -5863,6 +5863,9 @@ static void sleep_apcie_port_stop_once(struct apple_sleep *s)
 
 		if (!s->apcie_ports[i].idx || !s->apcie_ports[i].enabled)
 			continue;
+		/* A multi-port host reports each restored port before we can read it. */
+		if (READ_ONCE(apcie_ports_host_owned) && READ_ONCE(s->apcie_ports[i].down))
+			continue;
 		if (!(readl(port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN) ||
 		    !(readl(port + APCIE_PORT_LINKSTS) & APCIE_PORT_LINKSTS_UP))
 			continue;

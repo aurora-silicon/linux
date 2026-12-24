@@ -40,7 +40,14 @@ actual = [table.group(), define.group()] + [
 ]
 
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
-actual.insert(0, function(sleep, "apple_sleep_apcie_raise_failed"))
+actual[:0] = [
+    function(sleep, name)
+    for name in (
+        "apple_sleep_apcie_raise_failed",
+        "sleep_apcie_ports_mark_down",
+        "sleep_apcie_port_stop_once",
+    )
+]
 
 # The wake's hook: in the host's resume, outside the adopted-link hosts' block.
 resume = function(src, "apple_pcie_resume_noirq")
