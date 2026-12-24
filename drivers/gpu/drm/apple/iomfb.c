@@ -9543,6 +9543,8 @@ static void iomfb_edr_tick(struct work_struct *work)
  */
 void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 {
+	int ret;
+
 	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
 	    !dcp_has_panel(dcp) || !iomfb_uses_queue(dcp) ||
 	    READ_ONCE(dcp->crashed))
@@ -9553,9 +9555,18 @@ void iomfb_edr_wind_down_v27(struct apple_dcp *dcp)
 	if (dcp->edr_restart ||
 	    (dcp->edr_hm <= DCP_EDR_UNITY && !dcp->edr_sent))
 		return;
+	/*
+	 * The queue refuses a second brightness-only present while a ramp step
+	 * is queued or in flight: let that one end first. A present that starts
+	 * meanwhile takes the wind-down itself and clears the flag.
+	 */
 	WRITE_ONCE(dcp->edr_wind_down, true);
-	iomfb_backlight_kick(dcp);
-	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500)))
+	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+	if (!ret && READ_ONCE(dcp->edr_wind_down)) {
+		iomfb_backlight_kick(dcp);
+		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+	}
+	if (ret)
 		dev_warn(dcp->dev, "V27 EDR wind-down did not settle\n");
 	WRITE_ONCE(dcp->edr_wind_down, false);
 }
