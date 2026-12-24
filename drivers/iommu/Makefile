@@ -38,5 +38,6 @@ obj-$(CONFIG_SPRD_IOMMU) += sprd-iommu.o
 obj-$(CONFIG_APPLE_DART) += apple-dart.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_ave_text_test.dtbo.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_clients_test.dtbo.o
+obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_crash_display_test.dtbo.o
 obj-$(CONFIG_VSI_IOMMU) += vsi-iommu.o
 obj-$(CONFIG_IOMMU_DEBUG_PAGEALLOC) += iommu-debug-pagealloc.o

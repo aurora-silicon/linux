@@ -2847,6 +2847,7 @@ F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
 F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/apple_dart_clients_test.dtso
+F:	drivers/iommu/apple_dart_crash_display_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc*.c
