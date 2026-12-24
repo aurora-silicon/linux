@@ -564,6 +564,30 @@ static void macsmc_rtc_test_alarm_irq(struct kunit *test)
 	macsmc_rtc_test_expect_write(test, ctx, 2, RTC_TEST_CTRL, 1, RTC_CTRL_MONITOR);
 }
 
+/*
+ * An alarm that goes off while the system is on its way to sleep stops the suspend: it is
+ * disarmed by then and can't wake the system later.
+ */
+static void macsmc_rtc_test_alarm_irq_aborts_suspend(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "needs CONFIG_PM_SLEEP");
+
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(ctx->dev, true), 0);
+	/* As freeze_processes() does at the start of a suspend. */
+	pm_wakeup_clear(0);
+	KUNIT_EXPECT_FALSE(test, pm_wakeup_pending());
+
+	ctx->nvmem[RTC_TEST_CTRL] = RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR | RTC_CTRL_ALARM_EVENT;
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_alarm_irq(0, &ctx->rtc), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, pm_wakeup_pending());
+
+	pm_wakeup_clear(0);
+	device_init_wakeup(ctx->dev, false);
+}
+
 /* A failed mask write leaves the alarm unarmed and reports the error. */
 static void macsmc_rtc_test_alarm_write_error(struct kunit *test)
 {
@@ -893,6 +917,7 @@ static struct kunit_case macsmc_rtc_test_cases[] = {
 	KUNIT_CASE(macsmc_rtc_test_alarm_negative_offset),
 	KUNIT_CASE(macsmc_rtc_test_alarm_read),
 	KUNIT_CASE(macsmc_rtc_test_alarm_irq),
+	KUNIT_CASE(macsmc_rtc_test_alarm_irq_aborts_suspend),
 	KUNIT_CASE(macsmc_rtc_test_alarm_write_error),
 	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_tick),
 	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_secs),
