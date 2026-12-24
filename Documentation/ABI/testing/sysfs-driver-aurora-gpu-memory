@@ -31,3 +31,8 @@ Description:
 		Aliases, partial unmaps and rebindings can make these
 		cumulative counts differ. Releasing DMA backing preserves
 		contents and need not immediately free physical RAM.
+
+		waiting_for_jobs counts backing bytes that were unmapped or
+		purged, but are kept until the jobs running at that moment
+		are off the GPU. waiting_for_jobs_peak is the most that was
+		kept at one time since probe.
