@@ -318,9 +318,8 @@ USB_MOCKS = r'''
 #define USB_CLASS_HUB 9
 #define USB_DT_CONFIG 2
 #define GFP_NOIO 0
-struct usb_device_descriptor { u8 bDeviceClass; __le16 idVendor, idProduct, bcdDevice; u8 iSerialNumber, bNumConfigurations; } __attribute__((packed));
-struct usb_config_descriptor { __le16 wTotalLength; u8 bConfigurationValue; } __attribute__((packed));
-struct usb_bos_descriptor { __le16 wTotalLength; u8 capability; } __attribute__((packed));
+union config_reply { struct usb_config_descriptor desc; u8 bytes[41]; };
+union bos_reply { struct usb_bos_descriptor desc; u8 bytes[73]; };
 struct usb_host_bos { struct usb_bos_descriptor *desc; };
 struct usb_device {
     struct usb_device *children[2];
@@ -332,11 +331,15 @@ struct usb_device {
     char *rawdescriptors[1];
     /* What the device answers now. */
     struct usb_device_descriptor now;
-    struct usb_config_descriptor now_config;
+    union config_reply now_config;
     const char *now_serial;
 };
 static int usb_get_descriptor(struct usb_device *u, u8 type, u8 index, void *buf, int size)
-{ assert(type == USB_DT_CONFIG && !index); memcpy(buf, &u->now_config, size); return size; }
+{
+    assert(type == USB_DT_CONFIG && !index && size <= sizeof(u->now_config));
+    memcpy(buf, u->now_config.bytes, size);
+    return size;
+}
 static int usb_string(struct usb_device *u, int index, char *buf, size_t size)
 { (void)index; snprintf(buf, size, "%s", u->now_serial); return strlen(buf); }
 '''
@@ -352,11 +355,17 @@ static bool failed, any_failed;
 static void device_init(struct usb_device *u, u8 class, u16 vendor, u16 product, const char *serial)
 {
     memset(u, 0, sizeof(*u));
-    u->descriptor = (struct usb_device_descriptor){ class, vendor, product, 0x104, serial ? 3 : 0, 1 };
-    u->config[0].desc = (struct usb_config_descriptor){ sizeof(struct usb_config_descriptor), 1 };
+    u->descriptor = (struct usb_device_descriptor){
+        .bLength = 18, .bDescriptorType = 1, .bDeviceClass = class, .idVendor = vendor,
+        .idProduct = product, .bcdDevice = 0x104, .iSerialNumber = serial ? 3 : 0,
+        .bNumConfigurations = 1,
+    };
+    u->config[0].desc = (struct usb_config_descriptor){
+        .bLength = 9, .bDescriptorType = USB_DT_CONFIG, .wTotalLength = 9, .bConfigurationValue = 1,
+    };
     u->rawdescriptors[0] = (char *)&u->config[0].desc;
     u->serial = serial;
-    u->now = u->descriptor; u->now_config = u->config[0].desc; u->now_serial = serial;
+    u->now = u->descriptor; u->now_config.desc = u->config[0].desc; u->now_serial = serial;
 }
 
 /* The port of the 16-inch M4 Pro in the report: a USB3 hub with a disk, no monitor yet. */
@@ -487,16 +496,52 @@ static void result(int nr, const char *name)
     failed = false;
 }
 
+/* Each half can already answer 0b00 while the kernel caches 0bda.
+ * Use the lengths seen on J616s with synthetic payloads. */
+static void check_dock_half(u16 product, u16 length)
+{
+    union bos_reply saved = { .desc = { .bLength = 5, .bDescriptorType = 15,
+                                       .wTotalLength = sizeof(saved), .bNumDeviceCaps = 1 } };
+    union bos_reply reply = saved;
+    struct usb_host_bos old = { &saved.desc }, now = { &reply.desc };
+    union config_reply config = { 0 };
+    struct usb_device u;
+
+    device_init(&u, USB_CLASS_HUB, 0x0bda, product, NULL);
+    u.now.idVendor = 0x0b00;
+    u.bos = &now;
+    u.config[0].desc.wTotalLength = length;
+    config.desc = u.config[0].desc;
+    u.rawdescriptors[0] = (char *)config.bytes;
+    u.now_config = config;
+    if (descriptors_changed(&u, &u.now, &old))
+        failed = true;
+
+    /* Flip each byte separately, including the last byte of each payload. */
+    u8 *parts[] = { (u8 *)&u.now, u.now_config.bytes, reply.bytes };
+    size_t sizes[] = { sizeof(u.now), length, sizeof(reply) };
+    for (int n = 0; n < 3; n++) {
+        for (size_t i = 0; i < sizes[n]; i++) {
+            parts[n][i] ^= 1;
+            if (!descriptors_changed(&u, &u.now, &old)) {
+                printf("# %04x accepted change in part %d byte %zu\n", product, n, i);
+                failed = true;
+            }
+            parts[n][i] ^= 1;
+        }
+    }
+}
+
 static void monitor_comes(void) { plug_monitor(true, false); }
 static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..14");
+    puts("TAP version 13\n1..15");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
-            /* The hub of the report has another vendor ID from its first wake on. */
+            /* The live vendor ID may already differ before the first sleep. */
             hub.now.idVendor = 0x0b00;
             check("hub with a monitor, disk mounted", mac_sleep(display_first), DEEP, 0);
         }
@@ -570,11 +615,12 @@ int main(void)
     hub.descriptor.idVendor = 0x05e3; hub.now.idVendor = 0x0b00;
     check("another vendor's hub before the sleep", mac_sleep(false), DEEP, 1);
     plug_hub(true); plug_monitor(true, false);
-    hub.now.idVendor = 0x0b00; hub.now_config.bConfigurationValue = 2;
+    hub.now.idVendor = 0x0b00; hub.now_config.desc.bConfigurationValue = 2;
     check("another configuration of the hub", mac_sleep(false), DEEP, 1);
     result(8, "nor is another hub");
     /* The vendor exception must not bypass the BOS comparison. */
-    struct usb_bos_descriptor before = { sizeof(before), 1 }, after = before;
+    struct usb_bos_descriptor before = { .wTotalLength = sizeof(before), .bNumDeviceCaps = 1 };
+    struct usb_bos_descriptor after;
     struct usb_host_bos old = { &before }, now = { &after };
     for (int reverse = 0; reverse < 2; reverse++) {
         for (int change = 0; change < 5; change++) {
@@ -588,7 +634,7 @@ int main(void)
             if (change == 3)
                 after.wTotalLength--;
             if (change == 4)
-                after.capability++;
+                after.bNumDeviceCaps++;
             check("hub BOS comparison", mac_sleep(false), DEEP, change != 0);
         }
     }
@@ -706,6 +752,9 @@ int main(void)
     else
         failed = true;
     result(14, "native USB keeps the disk if opt-in is withdrawn or the PHY refuses");
+    check_dock_half(0x0423, 31);
+    check_dock_half(0x5423, 41);
+    result(15, "both dock halves reject every single-byte change to the expected reply");
     return any_failed;
 }
 '''
@@ -755,6 +804,11 @@ def main():
     default = re.search(r"^static bool t6050_sleep_keep[^;]*;", glue, re.M)
     assert default
     program += default.group() + "\n"
+    ch9 = (root / "include/uapi/linux/usb/ch9.h").read_text()
+    program += "typedef u8 __u8;\n"
+    for kind in ("device", "config", "bos"):
+        start = ch9.index("struct usb_" + kind + "_descriptor {")
+        program += ch9[start:ch9.index(";", ch9.index("}", start)) + 1] + "\n"
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
@@ -800,6 +854,12 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "short-device": ("memcmp(&same, new, sizeof(same))",
+                         "memcmp(&same, new, sizeof(same) - 1)", "not ok 15 "),
+        "config-header-only": ("memcmp(buf, udev->rawdescriptors[index], old_length)",
+                               "memcmp(buf, udev->rawdescriptors[index], 9)", "not ok 15 "),
+        "bos-header-only": ("memcmp(udev->bos->desc, old_bos->desc, len)",
+                            "memcmp(udev->bos->desc, old_bos->desc, 5)", "not ok 15 "),
         "ignored-bos-content": ("if (memcmp(udev->bos->desc, old_bos->desc, len))",
                                 "if (false)", "not ok 9 "),
         "any-device": ("\tif (old->bDeviceClass == USB_CLASS_HUB && ", "\tif (", "not ok 7 "),
