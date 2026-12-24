@@ -36,6 +36,14 @@
 #define CEN_CHANNELS (14 + 28 + 59)
 #define DATA_TX_BUFFER 0xd00000
 #define DATA_RX_BUFFER 0xe00000
+#define DATA_RX_SLOTS 128
+/*
+ * Frames copied out of the ring that rx_poll() has not taken yet: one ring's
+ * worth being delivered and one that arrived meanwhile. The buffers go back to
+ * the firmware as soon as they are copied, so the ring itself does not bound
+ * this queue when the stack falls behind.
+ */
+#define DATA_RX_QUEUE_LIMIT (2 * DATA_RX_SLOTS)
 #define DATA_TX_SLOTS 128
 #define DATA_TX_QUEUE_LIMIT 64
 #define DATA_TX_INFLIGHT_MAX 64
@@ -610,6 +618,13 @@ static bool drain_rx_ring(struct centauri_wifi *wifi, u16 vec, u32 off,
 				centauri_awdl_rx_frame(wifi->awdl,
 						       packet + offset,
 						       frame_length);
+			} else if (skb_queue_len_lockless(&wifi->rx_gro_queue) +
+				   skb_queue_len(frames) >= DATA_RX_QUEUE_LIMIT) {
+				/*
+				 * Drop the frame, not the buffer: the firmware
+				 * needs a free one to receive a missing frame.
+				 */
+				wifi->netdev->stats.rx_dropped++;
 			} else if (wifi->connected && netif_running(wifi->netdev)) {
 				struct sk_buff *skb =
 					netdev_alloc_skb_ip_align(wifi->netdev,
