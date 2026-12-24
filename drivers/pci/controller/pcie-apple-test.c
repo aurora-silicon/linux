@@ -5,6 +5,7 @@
  * is enabled.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static void apple_pcie_test_noop_work(struct work_struct *work)
@@ -431,6 +432,58 @@ static void apple_pcie_t6050_plan_keep_test(struct kunit *test)
 	t6050_sd_port_wake = saved_mode;
 }
 
+static void apple_pcie_t6050_first_cfg_failure_test(struct kunit *test)
+{
+	struct pci_config_window cfg = {};
+	struct pci_host_bridge *bridge;
+	struct apple_pcie_port *sd;
+	struct apple_pcie *pcie;
+	struct pci_bus *bus;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	pcie = pci_host_bridge_priv(bridge);
+	pcie->hw = &t6050_hw;
+	INIT_LIST_HEAD(&pcie->ports);
+	sd = apple_pcie_test_add_port(test, pcie, 1);
+	sd->base = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sd->base);
+	sd->adopted_bus = 2;
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	bus->number = sd->adopted_bus;
+	bus->sysdata = &cfg;
+	pcie->dev = kunit_device_register(test, "apple-pcie-cfg");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pcie->dev);
+	cfg.parent = pcie->dev;
+	dev_set_drvdata(cfg.parent, bridge);
+
+	/* A parked port from a failed wake is not a fresh observation. */
+	pcie->t6050_keep = BIT(1);
+	pcie->t6050_parked = BIT(1);
+	apple_pcie_t6050_watch_kept(pcie);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+
+	pcie->t6050_parked = 0;
+	apple_pcie_t6050_watch_kept(pcie);
+	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, PCI_DEVFN(1, 0), 0));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_ARMED);
+	/* A zero link status closes the gate. The following failure must not replace it. */
+	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0x44));
+	KUNIT_EXPECT_TRUE(test, sd->link_failed);
+	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0x48));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_LINK_DOWN | 0x44);
+	apple_pcie_t6050_pm_notify(&pcie->t6050_pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, 0));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), 0);
+
+	apple_pcie_t6050_watch_kept(pcie);
+	KUNIT_EXPECT_NULL(test, apple_pcie_map_bus(bus, 0, PCI_VENDOR_ID));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sd->kept_cfg_failure), T6050_CFG_LATCHED);
+	apple_pcie_t6050_pm_notify(&pcie->t6050_pm_nb, PM_POST_SUSPEND, NULL);
+}
+
 static void apple_pcie_t6050_kept_config_test(struct kunit *test)
 {
 #ifdef CONFIG_SUSPEND
@@ -707,6 +760,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_t6050_kept_unreachable_test),
 	KUNIT_CASE(apple_pcie_t6050_plan_keep_test),
 	KUNIT_CASE(apple_pcie_t6050_kept_config_test),
+	KUNIT_CASE(apple_pcie_t6050_first_cfg_failure_test),
 	KUNIT_CASE(apple_pcie_hib_l1ss_locking_test),
 	KUNIT_CASE(apple_pcie_l1ss_dark_resuspend_test),
 	{}
