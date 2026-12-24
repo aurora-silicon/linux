@@ -1012,6 +1012,7 @@ impl Mappings {
         let mut downgraded = false;
         for (&va, m) in self.tree.iter() {
             if !m.evicted && m.prot & cached != 0 && selected(m) {
+                pt.unfold_cont_edges(va, m.size, |_, _| flush());
                 pt.reprot_user(va, m.size, m.prot & !cached);
                 downgraded = true;
             }
@@ -1021,6 +1022,7 @@ impl Mappings {
         let mut cleared = false;
         for (&va, m) in self.tree.iter() {
             if !m.evicted && selected(m) {
+                pt.unfold_cont_edges(va, m.size, |_, _| flush());
                 pt.clear_range(va, m.size);
                 cleared = true;
             }
@@ -2712,11 +2714,29 @@ impl Vm {
             let mut downgraded = false;
             for (&va, m) in old.iter() {
                 if m.prot & cached != 0 {
+                    g.pt.unfold_cont_edges(va, m.size, |bva, bsz| {
+                        self.tlbi_range_or_dsb(asid, bva, bsz);
+                    });
                     g.pt.reprot_user(va, m.size, m.prot & !cached);
                     downgraded = true;
                 }
             }
             if downgraded {
+                self.tlbi_bound(asid);
+                if asid == 0 {
+                    shim::dsb_sy();
+                }
+            }
+            let mut cleared = false;
+            for (&va, m) in old.iter() {
+                g.pt.unfold_cont_edges(va, m.size, |bva, bsz| {
+                    self.tlbi_range_or_dsb(asid, bva, bsz);
+                });
+                if g.pt.clear_range(va, m.size) != 0 {
+                    cleared = true;
+                }
+            }
+            if cleared {
                 self.tlbi_bound(asid);
                 if asid == 0 {
                     shim::dsb_sy();
@@ -2978,6 +2998,9 @@ impl Vm {
             let mut dg_lo = u64::MAX;
             let mut dg_hi = 0u64;
             for (op, _) in ops {
+                g.pt.unfold_cont_edges(op.va, op.size, |bva, bsz| {
+                    self.tlbi_range_or_dsb(asid, bva, bsz);
+                });
                 if let Some((lo, hi)) =
                     downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                 {
@@ -2996,6 +3019,9 @@ impl Vm {
             if let Some((bc_lo, bc_hi)) = batch_cached {
                 let op_end = op.va + op.size;
                 if op.va < bc_hi && op_end > bc_lo {
+                    g.pt.unfold_cont_edges(op.va, op.size, |bva, bsz| {
+                        self.tlbi_range_or_dsb(asid, bva, bsz);
+                    });
                     if let Some((lo, hi)) =
                         downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                     {
@@ -3004,6 +3030,9 @@ impl Vm {
                 }
             }
             let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+            g.pt.unfold_cont_edges(op.va, op.size, |bva, bsz| {
+                self.tlbi_range_or_dsb(asid, bva, bsz);
+            });
             if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
                 self.tlbi_range_or_dsb(asid, va, size);
             }
@@ -5583,12 +5612,13 @@ impl PinnedDrop for Vm {
 #[kernel::macros::kunit_tests(aurora_vm_bind_batch)]
 mod tests {
     use super::{
-        coalesce_va_ranges, reclaim_bind_batch_pt, tlbi_bind_batch, MAX_COALESCED_TLBI_RANGES,
+        coalesce_va_ranges, downgrade_cached_range, reclaim_bind_batch_pt, tlbi_bind_batch,
+        BindBreaks, Mappings, VmMapping, MAX_COALESCED_TLBI_RANGES,
     };
     use crate::chip::PAGE_SIZE;
     use crate::uat::{
-        encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, L1_SHIFT, L2_SHIFT,
-        PTE_ADDR_MASK,
+        encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, CONT_PTES, CONT_SIZE, L1_SHIFT,
+        L2_SHIFT, PTE_ADDR_MASK, PTE_CONT,
     };
     use core::sync::atomic::Ordering;
     use kernel::prelude::*;
@@ -5886,6 +5916,71 @@ mod tests {
         assert_eq!(freed.len(), 2);
         assert_eq!(pt.pt_pages, clean_pages);
         assert_eq!(pt.l2_dma(4), 0);
+        PgTable::free_pt_pages(p, freed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_batch_pte_cont_partial_unmap_and_downgrade() -> Result {
+        const VM_CA: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let p = core::ptr::null_mut();
+        let mut pt = PgTable::new_user(p)?;
+        let mut maps = Mappings::new();
+        maps.reserve(4, GFP_KERNEL)?;
+
+        let va = 1u64 << L1_SHIFT; // 2 MiB aligned
+        let pa = 0x8000_0000u64; // 2 MiB aligned
+        pt.prepare(va, CONT_SIZE)?;
+        pt.write_user(va, CONT_SIZE, VM_RW | VM_CA, |i| pa + (i as u64) * PG);
+        maps.insert(
+            va,
+            VmMapping {
+                size: CONT_SIZE,
+                bo_offset: 0,
+                prot: VM_RW | VM_CA,
+                single_page: false,
+                evicted: false,
+                _bo: None,
+            },
+        );
+        assert_eq!(pt.lookup(va), encode_user_pte(pa, VM_RW | VM_CA) | PTE_CONT);
+
+        /* Partial unmap of a cached 2 MiB PTE_CONT mapping: unfold -> downgrade -> break -> clear. */
+        let cut_va = va + 4 * PG;
+        let cut_sz = 2 * PG;
+        let mut unfold_flushes = 0usize;
+        assert_eq!(
+            pt.unfold_cont_edges(cut_va, cut_sz, |bva, bsz| {
+                assert_eq!((bva, bsz), (va, CONT_SIZE));
+                unfold_flushes += 1;
+            }),
+            1
+        );
+        assert_eq!(unfold_flushes, 1);
+        assert_eq!(
+            downgrade_cached_range(&mut pt, &mut maps, cut_va, cut_sz),
+            Some((cut_va, cut_va + cut_sz))
+        );
+        assert_eq!(pt.lookup(va), encode_user_pte(pa, VM_RW | VM_CA));
+        assert_eq!(pt.lookup(cut_va), encode_user_pte(pa + 4 * PG, VM_RW));
+
+        let mut breaks = BindBreaks::default();
+        assert_eq!(breaks.clear(&mut pt, cut_va, cut_sz, true), None);
+        assert_eq!(pt.lookup(cut_va), 0);
+        assert_eq!(pt.lookup(cut_va + PG), 0);
+        assert_eq!(pt.lookup(va), encode_user_pte(pa, VM_RW | VM_CA));
+        assert_eq!(pt.lookup(va + 6 * PG), encode_user_pte(pa + 6 * PG, VM_RW | VM_CA));
+
+        /* Unmap the remainder and reclaim empty L3 + L2 cleanly. */
+        assert_eq!(pt.clear_range(va, CONT_SIZE), (CONT_PTES - 2) as u64);
+        let unmap_op = [(
+            make_op(uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP, va, CONT_SIZE),
+            None,
+        )];
+        assert!(reclaim_bind_batch_pt(&mut pt, &unmap_op, false));
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 2);
         PgTable::free_pt_pages(p, freed);
 
         Ok(())

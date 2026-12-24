@@ -17,6 +17,12 @@ pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
+/// ARMv8.1 `PTE_CONT` (16 KiB granule): 128 contiguous L3 leaves = 2 MiB.
+pub(crate) const CONT_PTE_SHIFT: u32 = 7;
+pub(crate) const CONT_PTES: usize = 1 << CONT_PTE_SHIFT;
+pub(crate) const CONT_SHIFT: u32 = L3_SHIFT + CONT_PTE_SHIFT;
+pub(crate) const CONT_SIZE: u64 = 1u64 << CONT_SHIFT;
+pub(crate) const CONT_MASK: u64 = !(CONT_SIZE - 1);
 /// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
 
@@ -112,6 +118,7 @@ const PTE_AP_GPU: u64 = 2 << 6;
 
 const PTE_AF: u64 = 1 << 10;
 pub(crate) const PTE_NG: u64 = 1 << 11;
+pub(crate) const PTE_CONT: u64 = 1 << 52;
 const PTE_PXN: u64 = 1 << 53;
 const PTE_UXN: u64 = 1 << 54;
 const PTE_GPU_ACCESS: u64 = 1 << 55;
@@ -758,10 +765,125 @@ impl PgTable {
         Ok(())
     }
 
+    /// Break-before-make unfold one 2 MiB (`CONT_SIZE`) `PTE_CONT` block at `block_va`
+    /// (must be `CONT_SIZE`-aligned): if the block's first leaf is valid with `PTE_CONT`,
+    /// zero all 128 leaves, clean them, run `tlbi(block_va, CONT_SIZE)` (which must issue
+    /// `dsb sy` and invalidate the active ASID over `[block_va, block_va + CONT_SIZE)`),
+    /// then restore all 128 leaves without `PTE_CONT`, clean them, and issue `dsb sy`.
+    fn unfold_cont_block(&mut self, block_va: u64, tlbi: &mut dyn FnMut(u64, u64)) -> bool {
+        let l1 = ((block_va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((block_va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let l3_base = ((block_va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let Some((tbl, mapped)) = self.l2[l1]
+            .as_ref()
+            .map(|entry| (entry.l3_cpu[l2], entry.l3_mapped[l2]))
+        else {
+            return false;
+        };
+        if tbl.is_null() || mapped < CONT_PTES as u16 {
+            return false;
+        }
+        // SAFETY: `l3_base < PT_ENTRIES` and `tbl` is a valid L3 page.
+        let pte0 = unsafe { core::ptr::read_volatile(tbl.add(l3_base)) };
+        if (pte0 & (PTE_VALID | PTE_CONT)) != (PTE_VALID | PTE_CONT) {
+            return false;
+        }
+        let base_pa = pte0 & PTE_ADDR_MASK;
+        let attrs = pte0 & !(PTE_ADDR_MASK | PTE_CONT);
+
+        /* Break: clear all 128 leaves of the contiguous block before TLBI. */
+        for k in 0..CONT_PTES {
+            // SAFETY: `l3_base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+            unsafe { core::ptr::write_volatile(tbl.add(l3_base + k), 0) };
+        }
+        if self.clean_tables {
+            // SAFETY: `[l3_base .. l3_base + CONT_PTES)` lies within the L3 page.
+            self.clean_leaves(unsafe { tbl.add(l3_base).cast::<u8>() }, CONT_PTES * 8);
+        }
+
+        /* Invalidate the 2 MiB contiguous TLB entry before installing 16 KiB leaves. */
+        tlbi(block_va, CONT_SIZE);
+
+        /* Make: repaint all 128 leaves with identical PA/attrs and `PTE_CONT` cleared. */
+        for k in 0..CONT_PTES {
+            let pa = base_pa + (k as u64) * (PAGE_SIZE as u64);
+            // SAFETY: `l3_base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+            unsafe {
+                core::ptr::write_volatile(tbl.add(l3_base + k), (pa & PTE_ADDR_MASK) | attrs)
+            };
+        }
+        if self.clean_tables {
+            // SAFETY: `[l3_base .. l3_base + CONT_PTES)` lies within the L3 page.
+            self.clean_leaves(unsafe { tbl.add(l3_base).cast::<u8>() }, CONT_PTES * 8);
+        }
+        shim::dsb_sy();
+        true
+    }
+
+    /// Break-before-make unfold any 2 MiB (`CONT_SIZE`) `PTE_CONT` block partially overlapped by
+    /// `[va, va + size)`: at most the starting and ending boundary blocks are touched when `va`
+    /// or `va + size` is not `CONT_SIZE`-aligned. Whole 2 MiB blocks fully contained in
+    /// `[va, va + size)` are left intact for the caller to clear or update together.
+    /// Returns the number of blocks unfolded (0, 1, or 2).
+    pub(crate) fn unfold_cont_edges(
+        &mut self,
+        va: u64,
+        size: u64,
+        mut tlbi: impl FnMut(u64, u64),
+    ) -> usize {
+        let mask = (PAGE_SIZE as u64) - 1;
+        let Some(end) = va.checked_add(size) else {
+            return 0;
+        };
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        let mut unfolded = 0usize;
+        let start_block = if (va & (CONT_SIZE - 1)) != 0 {
+            let b = va & CONT_MASK;
+            if self.unfold_cont_block(b, &mut tlbi) {
+                unfolded += 1;
+            }
+            Some(b)
+        } else {
+            None
+        };
+        if (end & (CONT_SIZE - 1)) != 0 {
+            let b = end & CONT_MASK;
+            if start_block != Some(b) && self.unfold_cont_block(b, &mut tlbi) {
+                unfolded += 1;
+            }
+        }
+        unfolded
+    }
+
+    /// Write `val` into L3 slot `slot`, returning `1` when `count_old` is set and the previous
+    /// slot was invalid (`PTE_VALID == 0`).
+    ///
+    /// # Safety
+    ///
+    /// `tbl` must point to a valid 16 KiB L3 page and `slot < PT_ENTRIES`.
+    #[inline(always)]
+    unsafe fn write_leaf_slot(tbl: *mut u64, slot: usize, val: u64, count_old: bool) -> u16 {
+        let added = if count_old {
+            // SAFETY: guaranteed by caller precondition.
+            u16::from((unsafe { core::ptr::read_volatile(tbl.add(slot)) } & PTE_VALID) == 0)
+        } else {
+            0
+        };
+        // SAFETY: guaranteed by caller precondition.
+        unsafe { core::ptr::write_volatile(tbl.add(slot), val) };
+        added
+    }
+
     /// Write user leaf entries over `[va, va + size)`, which `prepare` has covered. `phys`
     /// gives the physical address of page `i`, asked for in increasing order. Never fails and
     /// never stops on a signal, so a range is either written completely or, if `prepare` failed,
     /// not at all.
+    ///
+    /// Any 2 MiB (`CONT_SIZE`) VA-aligned subrange of 128 pages whose physical addresses are
+    /// 2 MiB-aligned and physically contiguous (`pa[k] == pa[0] + k * PAGE_SIZE`) is encoded
+    /// with ARMv8.1 `PTE_CONT` (bit 52).
     pub(crate) fn write_user(
         &mut self,
         va: u64,
@@ -770,9 +892,160 @@ impl PgTable {
         mut phys: impl FnMut(usize) -> u64,
     ) {
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
-        self.write_leaves(va, size, None, |i| {
-            (phys(i) & PTE_ADDR_MASK) | leaf_template
-        });
+        self.write_user_leaves(va, size, leaf_template, &mut phys);
+    }
+
+    fn write_user_leaves(
+        &mut self,
+        va: u64,
+        size: u64,
+        leaf_template: u64,
+        phys: &mut impl FnMut(usize) -> u64,
+    ) {
+        self.unfold_cont_edges(va, size, |_, _| shim::dsb_sy());
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            let (tbl, prev_mapped) = match self.l2[l1].as_ref() {
+                Some(entry) => (entry.l3_cpu[l2], entry.l3_mapped[l2]),
+                None => (core::ptr::null_mut(), 0),
+            };
+            if tbl.is_null() {
+                /* `prepare` allocated every table of the range. */
+                kernel::pr_warn_once!("drm_aurora: page-table write over an unprepared range\n");
+                idx += run;
+                continue;
+            }
+            let count_old = prev_mapped != 0 && prev_mapped != PT_ENTRIES as u16;
+            let mut counted = 0u16;
+            let mut pos = 0usize;
+            while pos < run {
+                let slot = l3 + pos;
+                let rem = run - pos;
+                if (slot & (CONT_PTES - 1)) == 0 && rem >= CONT_PTES {
+                    let pa0 = phys(idx + pos) & PTE_ADDR_MASK;
+                    if (pa0 & (CONT_SIZE - 1)) == 0 {
+                        let mut mismatch: Option<(usize, u64)> = None;
+                        for k in 1..CONT_PTES {
+                            let pa_k = phys(idx + pos + k) & PTE_ADDR_MASK;
+                            if pa_k != pa0 + (k as u64) * (PAGE_SIZE as u64) {
+                                mismatch = Some((k, pa_k));
+                                break;
+                            }
+                        }
+                        match mismatch {
+                            None => {
+                                let cont_template = leaf_template | PTE_CONT;
+                                for k in 0..CONT_PTES {
+                                    let pa = pa0 + (k as u64) * (PAGE_SIZE as u64);
+                                    // SAFETY: `slot + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                                    counted += unsafe {
+                                        Self::write_leaf_slot(
+                                            tbl,
+                                            slot + k,
+                                            (pa & PTE_ADDR_MASK) | cont_template,
+                                            count_old,
+                                        )
+                                    };
+                                }
+                            }
+                            Some((m_k, m_pa)) => {
+                                for k in 0..m_k {
+                                    let pa = pa0 + (k as u64) * (PAGE_SIZE as u64);
+                                    // SAFETY: `slot + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                                    counted += unsafe {
+                                        Self::write_leaf_slot(
+                                            tbl,
+                                            slot + k,
+                                            (pa & PTE_ADDR_MASK) | leaf_template,
+                                            count_old,
+                                        )
+                                    };
+                                }
+                                // SAFETY: `slot + m_k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                                counted += unsafe {
+                                    Self::write_leaf_slot(
+                                        tbl,
+                                        slot + m_k,
+                                        m_pa | leaf_template,
+                                        count_old,
+                                    )
+                                };
+                                for k in (m_k + 1)..CONT_PTES {
+                                    let pa = phys(idx + pos + k) & PTE_ADDR_MASK;
+                                    // SAFETY: `slot + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                                    counted += unsafe {
+                                        Self::write_leaf_slot(
+                                            tbl,
+                                            slot + k,
+                                            pa | leaf_template,
+                                            count_old,
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                    } else {
+                        // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
+                        counted += unsafe {
+                            Self::write_leaf_slot(tbl, slot, pa0 | leaf_template, count_old)
+                        };
+                        for k in 1..CONT_PTES {
+                            let pa = phys(idx + pos + k) & PTE_ADDR_MASK;
+                            // SAFETY: `slot + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                            counted += unsafe {
+                                Self::write_leaf_slot(
+                                    tbl,
+                                    slot + k,
+                                    pa | leaf_template,
+                                    count_old,
+                                )
+                            };
+                        }
+                    }
+                    pos += CONT_PTES;
+                } else {
+                    let step = if (slot & (CONT_PTES - 1)) != 0 {
+                        (CONT_PTES - (slot & (CONT_PTES - 1))).min(rem)
+                    } else {
+                        rem
+                    };
+                    for k in 0..step {
+                        let pa = phys(idx + pos + k) & PTE_ADDR_MASK;
+                        // SAFETY: `slot + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                        counted += unsafe {
+                            Self::write_leaf_slot(tbl, slot + k, pa | leaf_template, count_old)
+                        };
+                    }
+                    pos += step;
+                }
+            }
+            let newly_mapped = if prev_mapped == 0 {
+                run as u16
+            } else if prev_mapped == PT_ENTRIES as u16 {
+                0
+            } else {
+                counted
+            };
+            if newly_mapped != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = prev_mapped.saturating_add(newly_mapped);
+                }
+            }
+            if self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+            idx += run;
+        }
     }
 
     /// Map every page of `[va, va + size)`, which `prepare_const` covered, to the leaf of
@@ -799,6 +1072,7 @@ impl PgTable {
         link: Option<ConstL3>,
         mut pte: impl FnMut(usize) -> u64,
     ) {
+        self.unfold_cont_edges(va, size, |_, _| shim::dsb_sy());
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         /* The L2 entries linked and not yet cleaned: L2 table, first and last index. */
@@ -1038,6 +1312,7 @@ impl PgTable {
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
         }
+        self.unfold_cont_edges(va, size, |_, _| shim::dsb_sy());
         let leaf_template = self.store_pte(encode_user_pte(0, prot));
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
@@ -1069,7 +1344,7 @@ impl PgTable {
                 // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
                 let old = unsafe { core::ptr::read_volatile(tbl.add(slot)) };
                 if (old & PTE_VALID) != 0 {
-                    let pte = (old & PTE_ADDR_MASK) | leaf_template;
+                    let pte = (old & (PTE_ADDR_MASK | PTE_CONT)) | leaf_template;
                     // SAFETY: `slot < PT_ENTRIES` and `tbl` is a valid L3 page.
                     unsafe { core::ptr::write_volatile(tbl.add(slot), pte) };
                     if rewritten_in_l3 == 0 {
@@ -1105,6 +1380,7 @@ impl PgTable {
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
         }
+        self.unfold_cont_edges(va, size, |_, _| shim::dsb_sy());
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         let mut rewritten = 0u64;
@@ -1174,6 +1450,7 @@ impl PgTable {
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
         }
+        self.unfold_cont_edges(va, size, |_, _| shim::dsb_sy());
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         let mut unmapped = 0u64;
@@ -2571,7 +2848,8 @@ impl PinnedDrop for Uat {
 #[kernel::macros::kunit_tests(aurora_uat_fastpath)]
 mod tests {
     use super::{
-        encode_user_pte, PgTable, CONST_ZERO, L2_SHIFT, PTE_ADDR_MASK, PTE_VALID, PT_ENTRIES,
+        encode_user_pte, PgTable, CONST_ZERO, CONT_PTES, CONT_SIZE, L2_SHIFT, PTE_ADDR_MASK,
+        PTE_CONT, PTE_VALID, PT_ENTRIES,
     };
     use crate::chip::PAGE_SIZE;
     use kernel::uapi;
@@ -2683,19 +2961,23 @@ mod tests {
         assert!(pt.prepare(base, 2 * SLOT).is_ok());
         pt.write_user(base, SLOT, VM_RW, |i| phys_a(i as u64));
         assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
-        assert_eq!(pt.lookup(base), encode_user_pte(phys_a(0), VM_RW));
+        assert_eq!(pt.lookup(base), encode_user_pte(phys_a(0), VM_RW) | PTE_CONT);
         assert_eq!(
             pt.lookup(base + (PT_ENTRIES as u64 - 1) * PG),
-            encode_user_pte(phys_a(PT_ENTRIES as u64 - 1), VM_RW)
+            encode_user_pte(phys_a(PT_ENTRIES as u64 - 1), VM_RW) | PTE_CONT
         );
 
-        /* Overwrite subrange while prev_mapped == PT_ENTRIES (write-only fast path). */
+        /* Overwrite subrange while prev_mapped == PT_ENTRIES (unfolds block 0, keeps block 15). */
         pt.write_user(base + 100 * PG, 16 * PG, VM_RO, |i| phys_b(i as u64));
         assert_eq!(pt.l3_mapped_of(base), PT_ENTRIES as u16);
         assert_eq!(pt.lookup(base + 99 * PG), encode_user_pte(phys_a(99), VM_RW));
         assert_eq!(pt.lookup(base + 100 * PG), encode_user_pte(phys_b(0), VM_RO));
         assert_eq!(pt.lookup(base + 115 * PG), encode_user_pte(phys_b(15), VM_RO));
         assert_eq!(pt.lookup(base + 116 * PG), encode_user_pte(phys_a(116), VM_RW));
+        assert_eq!(
+            pt.lookup(base + (CONT_PTES as u64) * PG),
+            encode_user_pte(phys_a(CONT_PTES as u64), VM_RW) | PTE_CONT
+        );
 
         /* Partial clear inside full L3 (prev_mapped == PT_ENTRIES write-only zero fast path). */
         let tbl0 = pt.l3_cpu_of(base);
@@ -2882,6 +3164,249 @@ mod tests {
         assert_eq!(pt.l3_dma_of(base + SLOT), 0);
 
         assert!(pt.reclaim_empty(base, 2 * SLOT));
+        free_pt(&mut pt);
+    }
+
+    #[test]
+    fn test_pte_cont_encoding_and_rejection() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let base = 0x10_0000_0000u64; // 2 MiB aligned
+        let pa_aligned = 0x4000_0000u64; // 2 MiB aligned
+
+        for native_gpu in [false, true] {
+            pt.native_gpu = native_gpu;
+            let expect = |pa: u64, prot: u32, cont: bool| {
+                let pte = encode_user_pte(pa, prot);
+                let stored = if native_gpu { super::to_native_gpu_pte(pte) } else { pte };
+                stored | if cont { PTE_CONT } else { 0 }
+            };
+
+            /* 1. 2 MiB aligned VA + 2 MiB aligned contiguous PA -> all 128 PTEs get PTE_CONT. */
+            assert!(pt.prepare(base, CONT_SIZE).is_ok());
+            pt.write_user(base, CONT_SIZE, VM_RW | VM_CA, |i| pa_aligned + (i as u64) * PG);
+            assert_eq!(pt.l3_mapped_of(base), CONT_PTES as u16);
+            for i in 0..CONT_PTES as u64 {
+                assert_eq!(
+                    pt.lookup(base + i * PG),
+                    expect(pa_aligned + i * PG, VM_RW | VM_CA, true)
+                );
+            }
+            assert_eq!(pt.unmap_range(base, CONT_SIZE), CONT_PTES as u64);
+            free_pt(&mut pt);
+
+            /* 2. Misaligned VA (shifted by 16 KiB) -> zero PTE_CONT. */
+            let va_unaligned = base + PG;
+            assert!(pt.prepare(va_unaligned, CONT_SIZE).is_ok());
+            pt.write_user(va_unaligned, CONT_SIZE, VM_RW, |i| pa_aligned + (i as u64) * PG);
+            for i in 0..CONT_PTES as u64 {
+                assert_eq!(
+                    pt.lookup(va_unaligned + i * PG),
+                    expect(pa_aligned + i * PG, VM_RW, false)
+                );
+            }
+            assert_eq!(pt.unmap_range(va_unaligned, CONT_SIZE), CONT_PTES as u64);
+            free_pt(&mut pt);
+
+            /* 3. Misaligned PA (shifted by 16 KiB) -> zero PTE_CONT. */
+            let pa_unaligned = pa_aligned + PG;
+            assert!(pt.prepare(base, CONT_SIZE).is_ok());
+            pt.write_user(base, CONT_SIZE, VM_RW, |i| pa_unaligned + (i as u64) * PG);
+            for i in 0..CONT_PTES as u64 {
+                assert_eq!(
+                    pt.lookup(base + i * PG),
+                    expect(pa_unaligned + i * PG, VM_RW, false)
+                );
+            }
+            assert_eq!(pt.unmap_range(base, CONT_SIZE), CONT_PTES as u64);
+            free_pt(&mut pt);
+
+            /* 4. Discontiguous PA (break at index 1, 64, and 127) -> zero PTE_CONT, exact PAs. */
+            for break_at in [1usize, 64, CONT_PTES - 1] {
+                assert!(pt.prepare(base, CONT_SIZE).is_ok());
+                let pa_for = |i: usize| {
+                    if i < break_at {
+                        pa_aligned + (i as u64) * PG
+                    } else {
+                        pa_aligned + CONT_SIZE + (i as u64) * PG
+                    }
+                };
+                pt.write_user(base, CONT_SIZE, VM_RO, pa_for);
+                for i in 0..CONT_PTES {
+                    assert_eq!(
+                        pt.lookup(base + (i as u64) * PG),
+                        expect(pa_for(i), VM_RO, false)
+                    );
+                }
+                assert_eq!(pt.unmap_range(base, CONT_SIZE), CONT_PTES as u64);
+                free_pt(&mut pt);
+            }
+
+            /* 5. Repeated single page -> zero PTE_CONT. */
+            assert!(pt.prepare(base, CONT_SIZE).is_ok());
+            pt.write_user(base, CONT_SIZE, VM_RW, |_| pa_aligned);
+            for i in 0..CONT_PTES as u64 {
+                assert_eq!(pt.lookup(base + i * PG), expect(pa_aligned, VM_RW, false));
+            }
+            assert_eq!(pt.unmap_range(base, CONT_SIZE), CONT_PTES as u64);
+            free_pt(&mut pt);
+
+            /* 6. Mixed run: 16 KiB head + 2 x 2 MiB contiguous middle + 16 KiB tail. */
+            let mixed_va = base + CONT_SIZE - PG;
+            let mixed_pages = 2 * CONT_PTES + 2;
+            let mixed_size = (mixed_pages as u64) * PG;
+            let pa_for = |i: usize| {
+                if i == 0 {
+                    pa_aligned - PG
+                } else {
+                    pa_aligned + ((i - 1) as u64) * PG
+                }
+            };
+            assert!(pt.prepare(mixed_va, mixed_size).is_ok());
+            pt.write_user(mixed_va, mixed_size, VM_RW, pa_for);
+            assert_eq!(pt.lookup(mixed_va), expect(pa_for(0), VM_RW, false));
+            for i in 1..=2 * CONT_PTES {
+                assert_eq!(
+                    pt.lookup(mixed_va + (i as u64) * PG),
+                    expect(pa_for(i), VM_RW, true)
+                );
+            }
+            assert_eq!(
+                pt.lookup(mixed_va + ((mixed_pages - 1) as u64) * PG),
+                expect(pa_for(mixed_pages - 1), VM_RW, false)
+            );
+            assert_eq!(pt.unmap_range(mixed_va, mixed_size), mixed_pages as u64);
+            free_pt(&mut pt);
+        }
+    }
+
+    #[test]
+    fn test_pte_cont_bbm_unfold_and_partial_ops() {
+        let mut pt = PgTable::new(core::ptr::null_mut()).unwrap();
+        let base = 0x10_0000_0000u64;
+        let pa_base = 0x8000_0000u64;
+        let total = 4 * CONT_SIZE;
+
+        assert!(pt.prepare(base, total).is_ok());
+        pt.write_user(base, total, VM_RW | VM_CA, |i| pa_base + (i as u64) * PG);
+        let tbl = pt.l3_cpu_of(base);
+        assert!(!tbl.is_null());
+        assert_eq!(pt.l3_mapped_of(base), (4 * CONT_PTES) as u16);
+
+        /* 1. Partial clear inside block 0: BBM must zero all 128 leaves BEFORE invoking tlbi. */
+        let mut flushes = [(0u64, 0u64); 4];
+        let mut n_flushes = 0usize;
+        let unfolded = pt.unfold_cont_edges(base + 50 * PG, 10 * PG, |bva, bsz| {
+            let l3_base = ((bva - base) / PG) as usize;
+            for k in 0..CONT_PTES {
+                // SAFETY: `l3_base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let cur = unsafe { core::ptr::read_volatile(tbl.add(l3_base + k)) };
+                assert_eq!(cur, 0);
+            }
+            flushes[n_flushes] = (bva, bsz);
+            n_flushes += 1;
+        });
+        assert_eq!(unfolded, 1);
+        assert_eq!(n_flushes, 1);
+        assert_eq!(flushes[0], (base, CONT_SIZE));
+        assert_eq!(pt.l3_mapped_of(base), (4 * CONT_PTES) as u16);
+
+        /* All 128 leaves of block 0 are restored without PTE_CONT; blocks 1..3 keep PTE_CONT. */
+        for i in 0..CONT_PTES as u64 {
+            assert_eq!(
+                pt.lookup(base + i * PG),
+                encode_user_pte(pa_base + i * PG, VM_RW | VM_CA)
+            );
+        }
+        assert_eq!(
+            pt.lookup(base + CONT_SIZE),
+            encode_user_pte(pa_base + CONT_SIZE, VM_RW | VM_CA) | PTE_CONT
+        );
+
+        /* Second unfold on the already-unfolded block is a zero-flush no-op. */
+        assert_eq!(pt.unfold_cont_edges(base + 50 * PG, 10 * PG, |_, _| panic!()), 0);
+        assert_eq!(pt.clear_range(base + 50 * PG, 10 * PG), 10);
+        assert_eq!(pt.l3_mapped_of(base), (4 * CONT_PTES - 10) as u16);
+        assert_eq!(pt.lookup(base + 49 * PG), encode_user_pte(pa_base + 49 * PG, VM_RW | VM_CA));
+        assert_eq!(pt.lookup(base + 50 * PG), 0);
+        assert_eq!(pt.lookup(base + 59 * PG), 0);
+        assert_eq!(pt.lookup(base + 60 * PG), encode_user_pte(pa_base + 60 * PG, VM_RW | VM_CA));
+
+        /* 2. Cross-block partial clear straddling block 1 tail & block 2 head unfolds BOTH. */
+        n_flushes = 0;
+        let straddle_va = base + 2 * CONT_SIZE - PG;
+        let unfolded = pt.unfold_cont_edges(straddle_va, 2 * PG, |bva, bsz| {
+            let l3_base = ((bva - base) / PG) as usize;
+            for k in 0..CONT_PTES {
+                // SAFETY: `l3_base + k < PT_ENTRIES` and `tbl` is a valid L3 page.
+                assert_eq!(unsafe { core::ptr::read_volatile(tbl.add(l3_base + k)) }, 0);
+            }
+            flushes[n_flushes] = (bva, bsz);
+            n_flushes += 1;
+        });
+        assert_eq!(unfolded, 2);
+        assert_eq!(n_flushes, 2);
+        assert_eq!(flushes[0], (base + CONT_SIZE, CONT_SIZE));
+        assert_eq!(flushes[1], (base + 2 * CONT_SIZE, CONT_SIZE));
+        assert_eq!(pt.clear_range(straddle_va, 2 * PG), 2);
+        assert_eq!(pt.lookup(straddle_va), 0);
+        assert_eq!(pt.lookup(straddle_va + PG), 0);
+        assert_eq!(
+            pt.lookup(base + CONT_SIZE),
+            encode_user_pte(pa_base + CONT_SIZE, VM_RW | VM_CA)
+        );
+        assert_eq!(
+            pt.lookup(base + 2 * CONT_SIZE + PG),
+            encode_user_pte(pa_base + 2 * CONT_SIZE + PG, VM_RW | VM_CA)
+        );
+        /* Block 3 is still untouched with PTE_CONT intact. */
+        let block3 = base + 3 * CONT_SIZE;
+        let pa3 = pa_base + 3 * CONT_SIZE;
+        assert_eq!(pt.lookup(block3), encode_user_pte(pa3, VM_RW | VM_CA) | PTE_CONT);
+
+        /* 3. Whole-block reprot_user & downgrade_cached_range preserve PTE_CONT without unfold. */
+        assert_eq!(pt.unfold_cont_edges(block3, CONT_SIZE, |_, _| panic!()), 0);
+        assert_eq!(pt.reprot_user(block3, CONT_SIZE, VM_RO | VM_CA), CONT_PTES as u64);
+        for i in 0..CONT_PTES as u64 {
+            assert_eq!(
+                pt.lookup(block3 + i * PG),
+                encode_user_pte(pa3 + i * PG, VM_RO | VM_CA) | PTE_CONT
+            );
+        }
+        assert_eq!(pt.downgrade_cached_range(block3, CONT_SIZE), CONT_PTES as u64);
+        for i in 0..CONT_PTES as u64 {
+            assert_eq!(
+                pt.lookup(block3 + i * PG),
+                encode_user_pte(pa3 + i * PG, VM_RO) | PTE_CONT
+            );
+        }
+
+        /* 4. Partial reprot_user on block 3 head unfolds block 3 via BBM before updating. */
+        n_flushes = 0;
+        assert_eq!(
+            pt.unfold_cont_edges(block3, 2 * PG, |bva, bsz| {
+                flushes[n_flushes] = (bva, bsz);
+                n_flushes += 1;
+            }),
+            1
+        );
+        assert_eq!(n_flushes, 1);
+        assert_eq!(flushes[0], (block3, CONT_SIZE));
+        assert_eq!(pt.reprot_user(block3, 2 * PG, VM_RW), 2);
+        assert_eq!(pt.lookup(block3), encode_user_pte(pa3, VM_RW));
+        assert_eq!(pt.lookup(block3 + PG), encode_user_pte(pa3 + PG, VM_RW));
+        assert_eq!(pt.lookup(block3 + 2 * PG), encode_user_pte(pa3 + 2 * PG, VM_RO));
+
+        /* 5. Clean up all 4 blocks and verify whole-block unmap + reclaim on a fresh PTE_CONT. */
+        assert_eq!(pt.unmap_range(base, total), (4 * CONT_PTES - 12) as u64);
+        assert_eq!(pt.l3_mapped_of(base), 0);
+        free_pt(&mut pt);
+
+        assert!(pt.prepare(base, CONT_SIZE).is_ok());
+        pt.write_user(base, CONT_SIZE, VM_RW, |i| pa_base + (i as u64) * PG);
+        assert_eq!(pt.lookup(base) & PTE_CONT, PTE_CONT);
+        assert_eq!(pt.unfold_cont_edges(base, CONT_SIZE, |_, _| panic!()), 0);
+        assert_eq!(pt.unmap_range(base, CONT_SIZE), CONT_PTES as u64);
+        assert_eq!(pt.l3_dma_of(base), 0);
         free_pt(&mut pt);
     }
 }

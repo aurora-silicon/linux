@@ -871,6 +871,13 @@ impl platform::Driver for AuroraPlatformDriver {
             let reg_ledger = ledger.clone();
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
+                if let Err(e) = drm_unreg.create_huge_mnt(c"within_size") {
+                    dev_warn!(
+                        dev,
+                        "Aurora GPU: hugepage shmem mount unavailable ({:?}); falling back to base pages\n",
+                        e,
+                    );
+                }
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();

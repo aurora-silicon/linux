@@ -274,6 +274,26 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         // won't be called during its lifetime and that the device is unregistered.
         Ok(Self(unsafe { ARef::from_raw(raw_drm) }, NotThreadSafe))
     }
+
+    /// Create a dedicated shmem mount with the given `huge=` mount option (e.g. `c"within_size"`)
+    /// so GEM shmem objects can allocate transparent huge pages.
+    ///
+    /// No-op when `CONFIG_TRANSPARENT_HUGEPAGE` is disabled.
+    pub fn create_huge_mnt(&self, value: &CStr) -> Result {
+        #[cfg(CONFIG_TRANSPARENT_HUGEPAGE)]
+        {
+            // SAFETY: `self.as_raw()` is a valid unregistered `struct drm_device` and `value`
+            // is a NUL-terminated C string.
+            crate::error::to_result(unsafe {
+                bindings::drm_gem_huge_mnt_create(self.as_raw(), value.as_char_ptr())
+            })
+        }
+        #[cfg(not(CONFIG_TRANSPARENT_HUGEPAGE))]
+        {
+            let _ = value;
+            Ok(())
+        }
+    }
 }
 
 /// A typed DRM device with a specific [`drm::Driver`] implementation and [`DeviceContext`].
