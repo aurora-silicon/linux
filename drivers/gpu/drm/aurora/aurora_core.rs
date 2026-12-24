@@ -11654,7 +11654,7 @@ mod tests {
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
-        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, abort triggers restart. */
+        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, a real wake restarts. */
         let sram = ok!(t6030.sleep_sram);
         let mut mem = [0u64; 4];
         let small = chip::SleepSram { offset: 0x10, save_len: 32, restore_len: 16 };
@@ -11667,7 +11667,7 @@ mod tests {
         eqs!(pctl.begin_prepare_live(true, live_q, 9, true)
                  => Ok(PA::ArmCommitStop { generation: 1 }));
         checks!(!pctl.holds_genpd_noirq_for(true, true), pctl.holds_genpd_noirq_for(false, true));
-        assert_eq!(pctl.on_complete_for(true, true, false, 9, false, true),
+        assert_eq!(pctl.on_complete_for(true, true, true, 10, false, true),
                    CA::WarmRestart { generation: 1 });
         pctl.finish_restart(true);
         eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
@@ -11729,16 +11729,106 @@ mod tests {
         eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
     }
 
+    /// Firmware stopped in `.prepare` comes back only from a real wake (T6030). A refused sleep has
+    /// none, so the GPU stays parked until a later sleep brings one.
+    #[test]
+    fn test_refused_sleep_parks_prepare_stop() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        let stopped = || {
+            let mut c = Ctl::new();
+            checks!(c.begin_prepare_live(true, live, 9, true).is_ok());
+            c
+        };
+        let refused = || {
+            let mut c = stopped();
+            eqs!(c.on_complete_for(true, true, false, 9, false, true) => CA::ParkRefused);
+            c
+        };
+
+        let mut ctl = refused();
+        checks!(matches!(ctl.state(), St::Stopped { refused: true, pre_resume_count: 9, .. }),
+                !ctl.allows_open(), !ctl.holds_genpd_noirq_for(true, true));
+        eqs!(ctl.last_outcome() => "sleep_refused", ctl.restart_count() => 0);
+        /* The end of this suspend is no reason to restart, unlike after a dark wake. */
+        checks!(!ctl.is_parked());
+        /* Neither s2idle nor hibernation restarts the firmware: `.prepare` refuses both. */
+        eqs!(ctl.begin_prepare_live(false, live, 9, false) => Err(EBUSY),
+             ctl.arm(true, Q { healthy: true, ..Default::default() }, 9) => Err(EBUSY),
+             ctl.cancel() => Err(EBUSY));
+        checks!(!ctl.vetoes_deep(false));
+
+        /* Refused again, also with a stale dark-wake flag: still no wake. */
+        for dark in [false, true] {
+            eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 ctl.on_complete_for(false, false, false, 9, dark, true) => CA::ParkRefused);
+            checks!(!ctl.is_parked());
+        }
+
+        /* A real wake restarts, at once or later. The count reads 0 without the boot mailbox. */
+        for post in [10, 0] {
+            let (mut first, mut later) = (stopped(), ctl);
+            eqs!(first.on_complete_for(true, true, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 },
+                 later.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 later.on_complete_for(false, false, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+            later.finish_restart(true);
+            eqs!(later.state() => St::Running, later.restart_count() => 1);
+            checks!(later.allows_open());
+        }
+
+        /*
+         * A dark wake is a real one. If the sleep after it is refused, before or after `.prepare`,
+         * the firmware restarts.
+         */
+        eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+             ctl.on_complete_for(false, false, true, 10, true, true) => CA::DeferDarkWake);
+        checks!(ctl.is_parked());
+        for (prepared, post) in [(false, 10), (true, 10), (true, 0)] {
+            let mut dark = ctl;
+            if prepared {
+                eqs!(dark.begin_prepare_live(true, live, 10, true) => Ok(PA::KeepParked));
+            }
+            eqs!(dark.on_complete_for(false, false, false, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+        }
+
+        /* Not parked: a stop that failed, and a domain that does not come back. */
+        let (mut bad_stop, mut bad_power) = (stopped(), refused());
+        eqs!(bad_stop.on_complete_for(true, false, false, 9, false, true)
+                 => CA::PinFailed { reason: "commit_stop_failed" });
+        bad_power.park_failed();
+        eqs!(bad_power.state() => St::FailedPinned { reason: "park_failed" });
+
+        /* A stop at the commit is past every refusal, so no wake after it is still an error. */
+        for (via_fw, post) in [(false, 9), (true, 9), (false, 10)] {
+            let mut commit = stopped();
+            eqs!(commit.on_complete_for(true, true, via_fw, post, false, false)
+                     => CA::PinFailed { reason: "no_physical_wake" });
+        }
+    }
+
     #[test]
     fn test_kick_gate_during_sleep() {
         use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
         for drained in [false, true] {
-            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
-                 s(false, drained, A::ServeDrain) => K::Enter,
-                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+            for refused in [false, true] {
+                eqs!(s(false, drained, refused, A::Leave) => K::Enter,
+                     s(false, drained, refused, A::Wait) => K::Enter,
+                     s(false, drained, refused, A::ServeDrain) => K::Enter);
+            }
+            eqs!(s(true, drained, false, A::Leave) => K::Keep,
+                 s(true, drained, false, A::Wait) => K::Wait);
+            // Parked by a refused sleep: work fails, instead of waiting for a sleep.
+            eqs!(s(true, drained, true, A::Leave) => K::Refuse,
+                 s(true, drained, true, A::Wait) => K::Refuse,
+                 s(true, drained, true, A::ServeDrain) => K::Refuse);
         }
         // The drain waits for a render that waits for its tiler memory reply.
-        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
+        eqs!(s(true, false, false, A::ServeDrain) => K::Enter,
+             s(true, true, false, A::ServeDrain) => K::Keep);
     }
 
     /// The first release times out while a recovery starts: no second one may follow it.
