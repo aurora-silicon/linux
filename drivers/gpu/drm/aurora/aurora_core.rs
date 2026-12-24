@@ -7109,6 +7109,11 @@ mod tests {
             if en { w.entered(st); } else { w.left(st); } eqs!(w.sweep_due() => want);
         }
         w.entered(false); w.clear(); checks!(!w.sweep_due());
+        /* A graph kept over a deep sleep is no longer swept, and counts once. */
+        let (mut fresh, mut held) = (false, true);
+        w.entered(fresh); w.entered(held); w.hold(&mut held); checks!(w.sweep_due());
+        w.hold(&mut fresh); checks!(fresh, held, !w.sweep_due());
+        w.hold(&mut fresh); w.left(fresh); checks!(!w.sweep_due());
         let (mut claims, mut in_use) = (KVec::<file::QuotaClaim>::new(), 0u32);
         for _ in 0..fw::SKSM_RENDER_GRAPH_SLOTS {
             ok!(claims.push(ok!(quota.claim(RG)), GFP_KERNEL));
@@ -11986,7 +11991,19 @@ mod tests {
             eqs!(ctl.begin_prepare_live(true, busy, 5, true) => Err(EBUSY),
                  ctl.state() => St::Running, ctl.last_outcome() => "refused_busy");
         }
-        checks!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        /* Firmware killed two of three contexts. The third graph still refuses the sleep. */
+        let some = Q {
+            quarantined_sksm_comp: 2, quarantined_sksm_render: 1, settled_sksm: 2, ..live
+        };
+        let settled = Q { settled_sksm: 3, ..some };
+        eqs!(some.quarantined_total() => 3, some.unsettled_total() => 1,
+             ctl.begin_prepare_live(true, some, 5, true) => Err(EBUSY),
+             settled.quarantined_total() => 3, settled.unsettled_total() => 0);
+        checks!(!Q { held_kills: 1, ..settled }.is_quiescent_live(),
+                !Q { quarantined_classic_comp: 1, ..settled }.is_quiescent_live(),
+                settled.is_quiescent_live(),
+                !Q { open_files: 0, live_vms: 0, ..settled }.is_quiescent());
+        checks!(ctl.begin_prepare_live(true, settled, 5, true).is_ok());
         ctl.abort_prepare_before_commit();
         assert_eq!(ctl.state(), St::Running);
         checks!(ctl.allows_open(), ctl.begin_prepare_live(true, live, 5, true).is_ok());
