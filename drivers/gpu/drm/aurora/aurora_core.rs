@@ -11749,6 +11749,12 @@ mod tests {
         wf.finish_restart(false);
         checks!(matches!(wf.state(), St::FailedPinned { reason: "warm_restart_failed" }),
                 !wf.allows_open());
+        // The GPU is lost, but the Mac still sleeps lightly instead of not at all.
+        checks!(wf.vetoes_deep(sleep::can_stop_for_deep(true, false, true)));
+        eqs!(wf.begin_prepare(false, quiet, 11) => Ok(PA::SkipNonFirmware),
+             wf.begin_prepare(true, quiet, 11) => Err(EBUSY),
+             wf.on_complete(false, false, false, 11, false) => CA::Noop);
+        checks!(matches!(wf.state(), St::FailedPinned { .. }), !wf.allows_open());
     }
 
     #[test]

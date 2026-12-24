@@ -566,7 +566,7 @@ impl StageAController {
     /// Whether [`Self::begin_prepare_live`] would refuse every deep sleep, and s2idle not:
     /// `can_stop` is its `allow_auto_live` on a GPU that hasn't crashed, see [`can_stop_for_deep`].
     pub(crate) const fn vetoes_deep(&self, can_stop: bool) -> bool {
-        self.allows_open() && !can_stop
+        matches!(self.state, StageAState::Running | StageAState::FailedPinned { .. }) && !can_stop
     }
 
     /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
@@ -629,6 +629,8 @@ impl StageAController {
                     Err(EBUSY)
                 }
             }
+            // The GPU is lost until the next boot. s2idle leaves it and its power domain alone.
+            StageAState::FailedPinned { .. } if !via_firmware => Ok(PrepareAction::SkipNonFirmware),
             StageAState::Quiesced { .. }
             | StageAState::Restarting { .. }
             | StageAState::FailedPinned { .. } => Err(EBUSY),
