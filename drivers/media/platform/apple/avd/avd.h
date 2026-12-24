@@ -136,6 +136,14 @@ struct avd_hevc_decoded_buffer_info {
 	bool is_intra;
 };
 
+/* Bytes of the HEVC scratch buffers that depend on the tile layout */
+struct avd_hevc_tile_scratch {
+	size_t lf_left;
+	size_t lf_left_info;
+	size_t az_above;
+	size_t sw_left;
+};
+
 struct avd_comp {
 	u32 size;
 	/* offset to start of compressed data */
@@ -479,6 +487,9 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
+void avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height,
+				 u32 bit_depth,
+				 struct avd_hevc_tile_scratch *size);
 int avd_av1_check_tiles(struct device *dev, unsigned int tile_rows,
 			unsigned int tile_cols,
 			const struct v4l2_ctrl_av1_tile_group_entry *tile_group,
