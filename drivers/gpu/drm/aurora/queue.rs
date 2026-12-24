@@ -6805,6 +6805,8 @@ struct QueueInner {
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_siblings: KVec<ComputeSibling>,
     sibling_backoff_until: u64,
+    /// After memory for a second render graph was refused.
+    render_sibling_backoff_until: u64,
     comp_order: [u64; COMPUTE_CHANNELS_MAX],
     comp_visibility: [ComputeVisibility; COMPUTE_CHANNELS_MAX],
     comp_seq: u64,
@@ -8476,6 +8478,7 @@ impl Queue {
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
+                    render_sibling_backoff_until: 0,
                     render_sibling_claimed: false, render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,
@@ -14247,7 +14250,11 @@ impl Queue {
                             }
                             err
                         } else { Some(sib) }
-                    } else { Some(sib) };
+                    } else {
+                        self.inner.lock().sibling_backoff_until =
+                            shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                        Some(sib)
+                    };
                     if let Some(sib) = rejected { self.unbuild_compute_sibling(sib); }
                 } else {
                     self.inner.lock().sibling_backoff_until =
@@ -14261,6 +14268,7 @@ impl Queue {
                 g.closed == Closed::Open && !self.vm.is_faulted()
                     && g.sksm_render.is_some() && g.render_sibling.is_none()
                     && g.render_sibling_claimed
+                    && shim::timer_ns() >= g.render_sibling_backoff_until
             };
             if want_rsib {
                 if let Ok(claim) = self.quota.claim(QuotaKind::SksmSecondGraph) {
@@ -14281,7 +14289,11 @@ impl Queue {
                                 self.sync_has_sibling_stamps(&g);
                                 None
                             } else { Some(sib) }
-                        } else { Some(sib) };
+                        } else {
+                            self.inner.lock().render_sibling_backoff_until =
+                                shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            Some(sib)
+                        };
                         if let Some(mut sib) = rejected {
                             self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
                         }

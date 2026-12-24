@@ -4623,6 +4623,36 @@ mod tests {
         eqs!(file.bytes() => (client, 0), ledger.held_bytes() => 0, file.purgeable() => 0);
     }
 
+    /// What the kernel grows for one client stops at the client limit, whatever others hold.
+    #[test] fn test_mem_ledger_grown() {
+        use kernel::sync::Arc;
+        let mib = 1u64 << 20;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
+        let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
+            ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
+        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
+        let first = ok!(grow(&a, 30 * mib, 0));
+        eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
+            ledger.totals() => (20 * mib, 30 * mib));
+        /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let second = ok!(grow(&a, 20 * mib, 100 * mib));
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        /* The reserve is for a small client, as far as memory is there at all. */
+        eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
+            grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));
+        drop(ok!(grow(&b, 2 * mib, 2 * mib)));
+        let other = ok!(grow(&b, 2 * mib, 100 * mib));
+        eqs!((a.grown(), b.grown()) => (50 * mib, 2 * mib),
+            ledger.totals() => (20 * mib, 52 * mib));
+        drop((first, other));
+        eqs!((a.grown(), b.grown()) => (20 * mib, 0), ledger.totals() => (20 * mib, 20 * mib));
+        drop((second, own));
+        eqs!(a.grown() => 0, ledger.totals() => (0, 0));
+    }
+
     #[test] fn test_mem_ledger_unreclaimable() {
         use kernel::sync::Arc;
         let page = 1u64 << 14;
