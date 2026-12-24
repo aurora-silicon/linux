@@ -685,6 +685,39 @@ pub(crate) fn classic_ta_fs_wait(
         .map(|kick| RenderMark { kick, ..own }.classic_target())
 }
 
+/// The fragment stamp a Classic render's fragment stage explicitly waits for on `CL_R_FS_RING_OFF`,
+/// if any. When `ta_prior_render == 0` and `frag_prior_render != 0`, tiling can overlap prior
+/// fragment work (`classic_ta_fs_wait` returns `None` or an older inherited stamp), so the fragment
+/// ring carries an explicit barrier on `rrefs.fw_stamp[1]` unless `fs_wait` already holds tiling at
+/// or past that render.
+pub(crate) fn classic_fs_prior_wait(
+    log: &RenderLog, cmd: &DecodedCmd, own: RenderMark, fs_wait: Option<u32>, retired: u64,
+    initbm_live: bool,
+) -> Option<u32> {
+    if cmd.render.frag_prior_render == 0 {
+        return None;
+    }
+    let newest = own.kick.saturating_sub(1);
+    let kick = if initbm_live {
+        (newest > retired).then_some(newest)
+    } else {
+        match same_pair_log_through(log, cmd.rseq, cmd.render.frag_prior_render, 0) {
+            Through::Nothing => None,
+            // A mark of an earlier pipe names no stamp this one has to reach.
+            Through::At(m) if m.initbm || m.stamp != own.stamp || m.kick >= own.kick => {
+                (newest > retired).then_some(newest)
+            }
+            Through::At(m) => (m.kick > retired).then_some(m.kick),
+            Through::Newest => (newest > retired).then_some(newest),
+        }
+    }?;
+    let target = RenderMark { kick, ..own }.classic_target();
+    if fs_wait.is_some_and(|ta| ta.wrapping_sub(target) < 0x8000_0000) {
+        return None;
+    }
+    Some(target)
+}
+
 /// The tiling stamp a clustered Classic render waits for before it reuses an earlier render's
 /// tilemap range: none when the fragment wait already covers that render.
 pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Option<u32> {
@@ -9942,6 +9975,21 @@ impl Queue {
                 }
             }
         }
+        let fs_prior_bar = if render_in_flight && prev_submitted > 0 {
+            classic_fs_prior_wait(
+                &g.render_log, cmd, mark, fs_wait, st.stamp_slot.retired_lockless(), initbm_live,
+            )
+        } else { None };
+        if let Some(target) = fs_prior_bar {
+            // SAFETY: `fs_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    rw, fs_bar_off + 0x40, rgc, CL_R_FS_RING_OFF, &mut fs_head,
+                    rrefs.fw_stamp[1], target, pipe.fs_event_id, target_stamp,
+                    acq.init_buffer || initbm_live,
+                );
+            }
+        }
         // SAFETY: `CL_R_FS_RING_OFF` lies in `rgc`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
         unsafe {
             push_classic_ring(rgc, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
@@ -9979,7 +10027,10 @@ impl Queue {
             && !db.is_pending()
             && crate::fw::classic_ioctl_coalesce_eligible(
                 pending_renders, is_first_r, acq.init_buffer, false,
-                ct_wait.is_some() || ta_comp_bar.is_some() || frag_comp_bar.is_some(),
+                ct_wait.is_some()
+                    || ta_comp_bar.is_some()
+                    || frag_comp_bar.is_some()
+                    || fs_prior_bar.is_some(),
                 fw_waits.has_pending(), drained,
                 self.fw.classic_waiter_count(),
             );
