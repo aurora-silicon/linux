@@ -12579,16 +12579,17 @@ impl Queue {
                             }
                         }
                     }
+                    let jobs = Some(self.vm.jobs());
                     let mut stamp_prep: StampPrep = if let Some((f, n, w)) = replay.as_ref() {
                         let slot = if is_compute { &comp_slot } else { &rend_slot };
-                        slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
+                        slot.prepare_replay(f, is_compute, n.saturating_add(1), *w, jobs)
                     } else {
                         let prep = if is_compute {
-                            comp_slot.prepare_with_flags(true, GFP_NOWAIT)
+                            comp_slot.prepare_with_flags(true, jobs, GFP_NOWAIT)
                         } else if self.spec.is_classic() {
                             classic_render.as_ref().and_then(|(st, _)| st.as_ref()).ok_or(ENODEV)?
-                                .stamp_slot.prepare_with_flags(false, GFP_NOWAIT)
-                        } else { rend_slot.prepare_with_flags(false, GFP_NOWAIT) };
+                                .stamp_slot.prepare_with_flags(false, jobs, GFP_NOWAIT)
+                        } else { rend_slot.prepare_with_flags(false, jobs, GFP_NOWAIT) };
                         match prep {
                             Ok(p) => p,
                             Err(e) => {
