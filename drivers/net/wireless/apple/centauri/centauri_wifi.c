@@ -34,7 +34,6 @@
 #define REPLY_SIZE (BUFFER_SIZE - 24)
 /* The band plan: 2.4 GHz 1-14, 5 GHz 36-64, 100-144 and 149-177, 6 GHz 1-233. */
 #define CEN_CHANNELS (14 + 28 + 59)
-#define DATA_TX_BUFFER 0xd00000
 /*
  * The firmware holds received frames in these buffers while it waits for a
  * missing one to restore their order. It needs a free buffer to receive that
@@ -53,20 +52,28 @@
  * this queue when the stack falls behind.
  */
 #define DATA_RX_QUEUE_LIMIT (2 * DATA_RX_SLOTS)
-#define DATA_TX_SLOTS 128
-#define DATA_TX_QUEUE_LIMIT 64
-#define DATA_TX_INFLIGHT_MAX 64
+#define DATA_TX_BUFFER (SZ_16M + SZ_8M)
+#define DATA_TX_SLOTS 2048
+/*
+ * Frames waiting for a ring slot, and frames the firmware holds until it
+ * reports them sent. Too few in flight leave the radio idle between bursts;
+ * more than keep it busy only add delay, because every flow shares this queue.
+ * The values are the T6050 driver's.
+ */
+#define DATA_TX_QUEUE_LIMIT 128
+#define DATA_TX_INFLIGHT_MAX 512
 #define DATA_TX_PACING_SHIFT 7
 
 #define CEN_CMD_GET_WAKE_REASON 39
 
 /* The firmware owns window +8 MiB through +13 MiB as scratch memory. */
 static_assert(DATA_TX_BUFFER >= CEN_ALPHA_SCRATCH_OFFSET + CEN_ALPHA_SCRATCH_SIZE);
-static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_AWDL_TX_BUF_BASE);
+static_assert(DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE <= CEN_ALPHA_WINDOW_SIZE);
+static_assert(0x540000 + DATA_TX_SLOTS * 32 <= CEN_AWDL_TR_BASE);
 static_assert(CEN_AWDL_TX_BUF_BASE +
 	      CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TX_RING_BUF_SPAN <=
 	      DATA_RX_BUFFER);
-static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= CEN_ALPHA_WINDOW_SIZE);
+static_assert(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096 <= DATA_TX_BUFFER);
 static_assert(DATA_RX_SLOTS * 32 <= RING_SPAN);
 static_assert(CEN_AWDL_TR_BASE + CEN_AWDL_TOTAL_TX_RINGS * CEN_AWDL_TR_STRIDE <= TX_BUFFER);
 
@@ -803,7 +810,7 @@ static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
 static void drain_data_tx(struct centauri_wifi *wifi)
 {
 	u16 head, tail, post = 0;
-	unsigned int budget = 256;
+	unsigned int budget = DATA_TX_SLOTS;
 	bool posted = false, completed = false;
 	bool sta_ring = !!(wifi->data_probe_done & BIT(5));
 	bool awdl_active = centauri_awdl_is_active(wifi->awdl);
@@ -4933,7 +4940,7 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		transfer = true;
 		vector = id;
 		offset = id == 12 ? 0x520000 : id == 24 ? 0x500000 : 0x540000;
-		size = id == 12 ? DATA_RX_SLOTS : 128;
+		size = id == 12 ? DATA_RX_SLOTS : id == 25 ? DATA_TX_SLOTS : 128;
 		bit = id == 12 ? 4 : id == 24 ? 3 : 5;
 		doorbell = id == 12 ? 11 : 18;
 		irq = id == 12 ? 8 : 3;
