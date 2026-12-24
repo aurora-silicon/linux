@@ -2666,18 +2666,18 @@ static void macsmc_hwmon_die_unregister(void *data)
 }
 
 /*
- * Keep the full step-wise curve in the highest available profile and
- * when inputs are missing. Otherwise start balanced at the GPU policy's
- * ten-degree lead. In low power reserve the last four degrees (the GPU
- * power limiter's lead) for CPU and package cooling even with an idle GPU.
- * Lift the ceiling at the earlier of the passive trip and the fan guard.
- * Neither GPU requests nor the independent guard are subject to this limit.
+ * Keep the full step-wise curve in performance mode and when inputs are
+ * missing. Start balanced at the GPU policy's ten-degree lead. In low power
+ * reserve the last four degrees (the GPU power limiter's lead) for CPU and
+ * package cooling even with an idle GPU. Lift the ceiling at the earlier of
+ * the passive trip and the fan guard. Neither GPU requests nor the independent
+ * guard are subject to this limit.
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
 
 static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
-					     bool high_power, int temp)
+					     int temp)
 {
 	int target, lead;
 
@@ -2686,8 +2686,6 @@ static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int pro
 
 	switch (profile) {
 	case PLATFORM_PROFILE_BALANCED:
-		if (!high_power)
-			return 1000;
 		lead = MACSMC_FAN_BALANCED_LEAD_MC;
 		break;
 	case PLATFORM_PROFILE_LOW_POWER:
@@ -2710,7 +2708,6 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	long hottest;
-	bool high_power = false;
 	int profile = -ENODEV;
 	int ret;
 
@@ -2736,7 +2733,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	}
 
 	if (hwmon->die_limits_valid)
-		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node, &high_power);
+		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node);
 
 	/*
 	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
@@ -2751,7 +2748,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
 	*temp = hwmon->fan.temp_mc;
 	/* The watch reapplies demand even when the trip state stays fixed. */
-	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, high_power, *temp);
+	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, *temp);
 	hwmon->fan.temp_valid = true;
 	return 0;
 }

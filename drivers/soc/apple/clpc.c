@@ -676,12 +676,11 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 /**
  * apple_clpc_smc_profile() - Sample the platform profile for an SMC
  * @smc: SMC node referenced by the provider
- * @high_power: On success, whether the provider offers performance mode
  *
  * Return: The active platform profile, or -ENODEV without a registered
  * profile. The caller may sleep. No provider reference survives the lookup.
  */
-int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
+int apple_clpc_smc_profile(const struct device_node *smc)
 {
 	struct apple_clpc *clpc;
 
@@ -690,10 +689,8 @@ int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
 
 	guard(mutex)(&apple_clpc_clients_lock);
 	list_for_each_entry(clpc, &apple_clpc_providers, list)
-		if (clpc->smc_np == smc && clpc->profile_registered) {
-			*high_power = clpc->high_power;
+		if (clpc->smc_np == smc && clpc->profile_registered)
 			return READ_ONCE(clpc->profile);
-		}
 
 	return -ENODEV;
 }
@@ -3922,13 +3919,16 @@ static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 
 static int apple_clpc_profile_probe(void *drvdata, unsigned long *choices)
 {
-	const struct apple_clpc *clpc = drvdata;
-
-	/* Low Power also adjusts PMC policy without a CPU ceiling. */
+	/*
+	 * Always advertise all three profiles: desktop power stacks expect
+	 * performance alongside low-power and balanced. Low Power also adjusts
+	 * PMC policy without a CPU ceiling. Without SMC High Power mode,
+	 * performance still lifts low-power limits (effectively balanced on
+	 * fanless Macs) and selects the full active fan curve where present.
+	 */
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	if (clpc->high_power)
-		set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
 	return 0;
 }
 
@@ -3951,10 +3951,11 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 
 	mutex_lock(&clpc->sample_lock);
 	/*
-	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
-	 * balanced its Automatic. High Power mode is the SMC's alone, so without
-	 * the write the profile change fails; the Low Power notice is advisory,
-	 * and the profile's ceilings and limit apply without it.
+	 * Performance is macOS's High Power mode when supported, low-power its
+	 * Low Power Mode, balanced its Automatic. High Power mode is the SMC's
+	 * alone, so without the write the profile change fails; the Low Power
+	 * notice is advisory, and the profile's ceilings and limit apply
+	 * without it.
 	 */
 	if (high != clpc->high_power_sent || low != clpc->low_power_sent) {
 		int ret = apple_clpc_send_mode(clpc, low, high);
