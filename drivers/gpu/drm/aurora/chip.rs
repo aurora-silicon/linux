@@ -3057,8 +3057,8 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_MSAA_ZLS_COMP
             | CHIP_F_RENDER_ATTACHMENTS
             | CHIP_F_NONZERO_ASID_GEN,
-        100,
-        None,
+        50,
+        Some(256),
         &KLPT_PREALLOC_M5,
         0,
         0,
@@ -3258,10 +3258,10 @@ const _: () = {
             assert!(c.has_flag(CHIP_F_PAGE_TLBI) == b.page_tlbi);
         }
         // Check every entry independently of the order of the chip table.
-        let g17p_hal200 = c.gpu_gen == 17 && c.gpu_variant == 'P' as u32 && c.m5.is_none();
-        assert!(c.feed_floor_pct == if g17p_hal200 { 50 } else { 100 });
-        assert!(matches!(c.gpu_bound_rx_util_min, Some(256)) == g17p_hal200);
-        assert!(c.gpu_bound_rx_util_min.is_none() == !g17p_hal200);
+        let is_g17p = c.gpu_gen == 17 && c.gpu_variant == 'P' as u32;
+        assert!(c.feed_floor_pct == if is_g17p { 50 } else { 100 });
+        assert!(matches!(c.gpu_bound_rx_util_min, Some(256)) == is_g17p);
+        assert!(c.gpu_bound_rx_util_min.is_none() == !is_g17p);
         assert!(!c.is_tier3() || c.uat_ias_bits == 39);
         i += 1;
     }
