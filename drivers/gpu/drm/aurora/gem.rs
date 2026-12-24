@@ -303,7 +303,6 @@ impl Ledger {
         writeln!(w, "waiting_for_jobs_peak {}", read(&self.waiting_peak))
     }
 
-    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn waiting(&self) -> u64 {
         self.waiting.load(Ordering::Acquire)
     }
@@ -321,9 +320,38 @@ impl Ledger {
     /// outside DRM left those bytes free. Refuse a large extension before
     /// pinning its first page if it would exhaust the remaining OS reserve.
     pub(crate) fn fits(&self, bytes: u64, available: impl FnOnce() -> u64) -> bool {
-        self.capacity == 0 || bytes < LARGE_BO_BYTES as u64
-            || self.device_used().saturating_add(bytes) <= self.client_limit
-            || bytes.saturating_add(self.reserve()) <= available()
+        self.shortfall(bytes, available) == 0
+    }
+
+    /// How many bytes have to be freed before `bytes` fit.
+    pub(crate) fn shortfall(&self, bytes: u64, available: impl FnOnce() -> u64) -> u64 {
+        if self.capacity == 0 || bytes < LARGE_BO_BYTES as u64 {
+            return 0;
+        }
+        let over = self.device_used().saturating_add(bytes).saturating_sub(self.client_limit);
+        if over == 0 {
+            return 0;
+        }
+        over.min(bytes.saturating_add(self.reserve()).saturating_sub(available()))
+    }
+
+    /// Whether an object of `bytes` for `file`, private to a VM or not, is over a limit now, but no
+    /// longer once the memory that waits for jobs is free: that of `file` for its own limits, that
+    /// of all clients for the device's.
+    pub(crate) fn fits_after_jobs(&self, file: &FileMem, bytes: u64, private: bool) -> bool {
+        /* In this order: what is freed in between is no longer missing. */
+        let (own, all) = (file.waiting(), self.waiting());
+        let over = |used: &AtomicU64, limit: u64| match limit {
+            0 => 0,
+            _ => used.load(Ordering::Relaxed).saturating_add(bytes).saturating_sub(limit),
+        };
+        let mut client = over(&file.total, self.client_capacity());
+        let mut device = over(&self.committed, self.capacity);
+        if !private {
+            client = client.max(over(&file.unreclaimable, self.client_limit));
+            device = device.max(over(&self.user, self.device_limit));
+        }
+        (client != 0 || device != 0) && client <= own && device <= all
     }
 
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.

@@ -41,7 +41,7 @@ use crate::vm::VmMapping;
 /// It counts the bytes that lost their mapping. An object of which only a part was mapped counts
 /// with that part, although all of it stays; the client's own memory limit still has all of it.
 pub(crate) const HOLD_LIMIT: u64 = 256 << 20;
-/// How long an unmap waits for held memory. What is still held then stays held, and counts for the
+/// How long an ioctl waits for held memory. What is still held then stays held, and counts for the
 /// client. A job may hang, or wait for what the calling thread does next, so the wait has an end.
 const HOLD_WAIT: Delta = Delta::from_millis(100);
 /// How long a client whose wait was in vain unmaps without another one.
@@ -348,6 +348,14 @@ pub(crate) fn wait_below_limit(file: &FileMem) {
     }
 }
 
+/// Waits while `short` says that only memory which waits for jobs is missing, for a bounded time.
+pub(crate) fn wait_while(short: impl Fn() -> bool) {
+    let start = Instant::<Monotonic>::now();
+    while short() && start.elapsed() < HOLD_WAIT && !shim::cond_resched_or_fatal() {
+        fsleep(POLL);
+    }
+}
+
 /// A job that may be on the GPU. Dropping it says that it no longer is; that may happen in the
 /// interrupt handler.
 pub(crate) struct Job {
@@ -389,7 +397,7 @@ mod tests {
     use crate::chip::{self, ChipSpec, PAGE_SIZE};
     use crate::driver::AuroraDrmDriver;
     use crate::fence::{FwTimes, StampSlot};
-    use crate::file::{FileQuota, QuotaKind};
+    use crate::file::{reclaim_vms, FileQuota, QuotaKind};
     use crate::uat::Uat;
     use crate::v27_2_rt::{Tier3CursorGate, COMP_QUEUES, TIER3_LEFT_NS};
     use crate::vm::Vm;
@@ -457,10 +465,13 @@ mod tests {
 
     impl Rig {
         fn new() -> Result<Self> {
+            Self::with_ledger(Ledger::new(1 << 30, 1 << 30).with_private_heap(4 << 30))
+        }
+
+        fn with_ledger(ledger: Ledger) -> Result<Self> {
             let spec = chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
             let dev = TestDevice::new()?;
             let drm = drm::UnregisteredDevice::<AuroraDrmDriver>::new(dev.platform(), Ok(()))?;
-            let ledger = Ledger::new(1 << 30, 1 << 30).with_private_heap(4 << 30);
             Ok(Self {
                 reaper: HeldReaper::new()?,
                 ledger: Arc::new(ledger, GFP_KERNEL)?,
@@ -490,24 +501,32 @@ mod tests {
         fn map(
             &self, vm: &Vm, client: &Arc<FileMem>, va: u64, prot: u32,
         ) -> Result<ARef<AuroraBo>> {
+            self.map_sized(vm, client, va, SIZE, prot)
+        }
+
+        fn map_sized(
+            &self, vm: &Vm, client: &Arc<FileMem>, va: u64, size: u64, prot: u32,
+        ) -> Result<ARef<AuroraBo>> {
             let bo = gem::create_user_bo(
                 &self.drm,
-                SIZE as usize,
+                size as usize,
                 uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE,
                 1,
                 Some(vm.uid()),
                 &self.ledger,
                 client,
             )?;
-            vm.bind_bo(self.device(), &bo, va, 0, SIZE, prot, false)?;
+            vm.bind_bo(self.device(), &bo, va, 0, size, prot, false)?;
             Ok(bo)
         }
 
-        fn unmap(&self, vm: &Vm, va: u64) -> Result {
+        fn unmap(&self, vm: &Vm, va: u64) -> Result { self.unmap_sized(vm, va, SIZE) }
+
+        fn unmap_sized(&self, vm: &Vm, va: u64, size: u64) -> Result {
             let op = uapi::drm_aurora_vm_bind_op {
                 op: uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
                 va,
-                size: SIZE,
+                size,
                 ..Default::default()
             };
             vm.bind_batch(self.device(), &[(op, None)])
@@ -1141,6 +1160,101 @@ mod tests {
         assert!(all.pop().is_none());
         all.append(list(2)?);
         assert_eq!(all.pop().map(|n| n.bytes), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn an_allocation_waits_for_a_bounded_time() {
+        let start = Instant::<Monotonic>::now();
+        wait_while(|| false);
+        assert!(start.elapsed() < HOLD_WAIT);
+
+        let tries = core::cell::Cell::new(0);
+        wait_while(|| {
+            tries.set(tries.get() + 1);
+            tries.get() < 3
+        });
+        assert_eq!(tries.get(), 3);
+
+        let start = Instant::<Monotonic>::now();
+        wait_while(|| true);
+        assert!(start.elapsed() >= HOLD_WAIT);
+    }
+
+    /// The limits of the device refuse an allocation as well as those of the client.
+    #[test]
+    fn an_allocation_waits_only_for_memory_that_can_help() -> Result {
+        const MB: u64 = 1 << 20;
+        let rig = Rig::with_ledger(Ledger::new(8 * MB, 8 * MB).with_private_heap(8 * MB))?;
+        let (client, other) = (client()?, client()?);
+        let (vm, other_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let ledger = &rig.ledger;
+        assert_eq!(ledger.capacity, 7 * MB);
+        let _theirs = rig.map_sized(&other_vm, &other, VA, 4 * MB, UNCACHED)?;
+        let bo = rig.map_sized(&vm, &client, VA, 2 * MB, CACHED)?;
+        assert!(!ledger.fits_after_jobs(&client, 2 * MB, true));
+        let command = Command::start(&vm)?;
+        rig.unmap_sized(&vm, VA, 2 * MB)?;
+        drop(bo);
+
+        /* Both clients are far below their own limit. What waits is of one, and helps both. */
+        assert!(ledger.fits_after_jobs(&client, 2 * MB, true));
+        assert!(ledger.fits_after_jobs(&other, 2 * MB, true));
+        assert!(rig.map_sized(&vm, &client, VA, 2 * MB, CACHED).is_err());
+        /* It fits already, or not even then. */
+        assert!(!ledger.fits_after_jobs(&client, SIZE, true));
+        assert!(!ledger.fits_after_jobs(&client, 4 * MB, true));
+        /* The other client's own limit, for which only its own memory helps. */
+        assert!(!ledger.fits_after_jobs(&other, 3 * MB, true));
+
+        command.retire();
+        rig.reaper.flush();
+        assert!(!ledger.fits_after_jobs(&client, 2 * MB, true));
+        let _bo = rig.map_sized(&vm, &client, VA, 2 * MB, CACHED)?;
+
+        /* The device's limit on objects that are not private to a VM. */
+        let new = || Arc::new(FileMem::new(), GFP_KERNEL);
+        let (one, two) = (new()?, new()?);
+        let ledger = Arc::new(Ledger::new(2 * SIZE, 4 * SIZE), GFP_KERNEL)?;
+        let _theirs = gem::create_user_bo(&rig.drm, SIZE as usize, 0, 0, None, &ledger, &two)?;
+        assert!(!ledger.fits_after_jobs(&one, 2 * SIZE, false));
+        ledger.note_waiting(SIZE);
+        assert!(ledger.fits_after_jobs(&one, 2 * SIZE, false));
+        assert!(!ledger.fits_after_jobs(&one, SIZE, false));
+        ledger.note_freed(SIZE);
+        Ok(())
+    }
+
+    /// The shrinker counts purged pages that wait for jobs as freed. An allocation that cannot wait
+    /// longer gets idle memory in their place.
+    #[test]
+    fn idle_memory_is_evicted_in_place_of_memory_that_waits() -> Result {
+        const BIG: u64 = gem::SHRINK_BO_BYTES as u64;
+        let rig = Rig::new()?;
+        let (client, other) = (client()?, client()?);
+        let (vm, idle_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let one = rig.map_sized(&vm, &client, VA, BIG, CACHED)?;
+        let two = rig.map_sized(&vm, &client, VA + BIG, BIG, CACHED)?;
+        let idle = rig.map_sized(&idle_vm, &other, VA, BIG, CACHED)?;
+        assert_eq!((gem::madvise(&one, true)?, gem::madvise(&two, true)?), (1, 1));
+        let command = Command::start(&vm)?;
+
+        let vms = [(vm.clone(), ()), (idle_vm.clone(), ())];
+        let reclaim = |count_held: bool| {
+            reclaim_vms(&vms, Some(&vm), BIG, count_held, || {}, |_, _, _| true)
+        };
+        assert!(reclaim(true) >= BIG);
+        assert_eq!(client.waiting(), BIG);
+        assert_eq!(idle.resident_bytes(), BIG);
+
+        assert!(reclaim(false) >= BIG);
+        assert_eq!(client.waiting(), 2 * BIG);
+        assert_eq!(idle.resident_bytes(), 0);
+        assert_eq!(one.resident_bytes() + two.resident_bytes(), 2 * BIG);
+
+        command.retire();
+        rig.reaper.flush();
+        assert_eq!(one.resident_bytes() + two.resident_bytes(), 0);
         Ok(())
     }
 }
