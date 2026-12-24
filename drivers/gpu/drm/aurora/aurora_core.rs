@@ -1884,14 +1884,16 @@ mod tests {
             let one = ring::RenderLimits::for_queue(ok!(chip::lookup_by_id(id)), 1);
             checks!(dr(&older, &one).is_ok());
         }
-        /* The M5 command set takes exact counts only on two render pairs. */
+        /* Single-pair HAL300/HAL400 queues also accept exact render counts. */
         let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
         let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
-        for spec in [ok!(chip::lookup_by_id(0x8142)), m5_pro, a18] {
+        for spec in [
+            ok!(chip::lookup_by_id(0x8142)), m5_pro, a18, ok!(chip::lookup_by_id(0x8152)),
+        ] {
             eqs!(spec.render_pairs() => 1);
             let one = ring::RenderLimits::for_queue(spec, 1);
-            checks!(spec.m5.is_some(), dr(&prior, &one).is_ok());
-            eqs!(dr(&older, &one).err() => Some(EINVAL));
+            checks!(spec.m5.is_some(), one.render_prior, dr(&prior, &one).is_ok(),
+                dr(&older, &one).is_ok());
         }
         for bad in [
             Pkt { ta_prior_render: 1 << 32, ..good }, Pkt { ta_prior_compute: 1 << 32, ..good },
@@ -5967,12 +5969,11 @@ mod tests {
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
-            !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
-        /* Every other command set takes exact counts, M5's and later only on two pairs. */
+            ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
+        /* Every chip and render-pair topology accepts exact render counts. */
         for spec in &chip::CHIPS {
-            let m5 = matches!(spec.cmd_abi, chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400);
             let lim = ring::RenderLimits::for_queue(spec, spec.render_pairs());
-            eqs!(lim.render_prior => !m5 || spec.render_pairs() > 1);
+            checks!(lim.render_prior);
         }
     }
     #[test]
@@ -9022,6 +9023,99 @@ mod tests {
             queue::same_pair_log_through(&log, 11, 11, 0) => nw,
             queue::same_pair_log_through(&log, 11, 20, 0) => nw,
             queue::same_pair_log_through(&log, 11, 1, 0) => nw,
+        );
+    }
+    /// Single-pair HAL300/HAL400 exact render priors: `ta_prior_render > 1` is accepted and lets
+    /// tiling overlap the previous render's fragment stage while keeping `(class 1, 0x0a741=0)` for
+    /// fragment dependencies and attachment overlaps; `clear_pair(0)` drops pre-park kicks.
+    #[test]
+    fn test_m5_single_pair_exact_render_prior() {
+        use queue::{
+            cross_pair_prior, find_live_render_overlap, m5_same_pair_order, same_pair_log_through,
+            Footprint, LiveRender, M5SamePairOrder, RenderLog, RenderMark, Through, RENDER_LOG,
+        };
+        #[inline(never)]
+        fn check_decode() {
+            use uapi::drm_aurora_pkt_render as Pkt;
+            let split_ta = Pkt {
+                width_px: 64, height_px: 64, layers: 1, samples: 4, sample_size_bytes: 8,
+                utile_width_px: 32, utile_height_px: 16, vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000, ta_prior_render: 2, frag_prior_render: 1,
+                ..Default::default()
+            };
+            let a18 = chip::select_sksm_for_fw(ok!(chip::lookup_by_id(0x8140)), [27, 2, 0]);
+            let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+            for spec in [
+                ok!(chip::lookup_by_id(0x8142)), m5_pro, a18, ok!(chip::lookup_by_id(0x8152)),
+            ] {
+                let lim = ring::RenderLimits::for_queue(spec, 1);
+                let disabled = ring::RenderLimits { render_prior: false, ..lim };
+                checks!(lim.render_prior, pkt_decode_render(&split_ta, &lim).is_ok());
+                eqs!(pkt_decode_render(&split_ta, &disabled).err() => Some(EINVAL));
+            }
+        }
+        #[inline(never)]
+        fn check_overlap() -> bool {
+            let mut cmd = ring::DecodedCmd::zeroed();
+            cmd.rseq = 4;
+            (cmd.render.ta_prior_render, cmd.render.frag_prior_render) = (3, 3);
+            (cmd.attachments.ranges[0], cmd.attachments.count) = ((0x20_0000, 0x20_1000), 1);
+            let fp = ok!(Footprint::of(&cmd));
+            let target = ok!(cross_pair_prior(&cmd, true));
+            eqs!(target => 1);
+            let mut live = KVVec::new();
+            ok!(live.resize(queue::render_depth(true, 1), None, GFP_KERNEL));
+            live[3] = Some(LiveRender {
+                stamp: 3, seq: 3, ord: 3, fs_kick: (7, 103), footprint: fp,
+            });
+            find_live_render_overlap(&live, 1, [0, u64::MAX], &fp, Some(0), target).is_some()
+        }
+        check_decode();
+
+        let ord = |ta_wait_ts, fs_parent_class, fs_aux_control| M5SamePairOrder {
+            ta_wait_ts, skip_same_pair_hazard_ta: true, fs_parent_class, fs_aux_control,
+        };
+        let mut log = ok!(RenderLog::new());
+        for seq in 1..=3 {
+            log.note(RenderMark { seq, kick: 100 + seq, stamp: seq, pair: 0, initbm: false });
+        }
+        /* Collapsed ta_prior_render=1 serializes TA behind prev_ts=103; exact ta_prior_render=2
+         * waits on kick 102 (< 103) so TA overlaps render 3's 3D while 3D keeps (class 1, 0). */
+        let tt_legacy = same_pair_log_through(&log, 4, 1, 0);
+        let tt_exact = same_pair_log_through(&log, 4, 2, 0);
+        let ft_prev = same_pair_log_through(&log, 4, 1, 0);
+        eqs!(
+            m5_same_pair_order(3, 103, true, 1, 1, false, tt_legacy, ft_prev) =>
+                ord(Some(103), 1, 0),
+            m5_same_pair_order(3, 103, true, 2, 1, false, tt_exact, ft_prev) =>
+                ord(Some(102), 1, 0),
+        );
+
+        /* Exact both-stage count (ta=3, frag=3 -> render 1, kick 101): keeps (class 1, 0) while
+         * prev is in flight OR when a later live render on pair 0 overlaps attachments. */
+        let tt_r1 = same_pair_log_through(&log, 4, 3, 0);
+        let haz = check_overlap();
+        checks!(haz);
+        eqs!(
+            m5_same_pair_order(3, 103, true, 3, 3, false, tt_r1, tt_r1) => ord(Some(101), 1, 0),
+            m5_same_pair_order(3, 103, false, 3, 3, haz, tt_r1, tt_r1) => ord(Some(101), 1, 0),
+            m5_same_pair_order(3, 103, false, 3, 3, false, tt_r1, tt_r1) => ord(Some(101), 3, 3),
+        );
+
+        /* Parking pair 0 clears its log entries so a replacement graph's QID never sees stale
+         * pre-park kicks (Nothing while newest <= RENDER_LOG; conservative Newest once above). */
+        log.clear_pair(0);
+        log.note(RenderMark { seq: 4, kick: 10, stamp: 1, pair: 0, initbm: false });
+        eqs!(same_pair_log_through(&log, 5, 2, 0) => Through::Nothing);
+        let high = RENDER_LOG as u64 + 2;
+        log.note(RenderMark { seq: high, kick: 500, stamp: high, pair: 0, initbm: false });
+        log.clear_pair(0);
+        log.note(RenderMark { seq: high + 1, kick: 10, stamp: 1, pair: 0, initbm: false });
+        let post_park = same_pair_log_through(&log, high + 2, 2, 0);
+        eqs!(
+            post_park => Through::Newest,
+            m5_same_pair_order(1, 10, true, 2, 1, false, post_park, Through::Newest) =>
+                ord(Some(10), 1, 0),
         );
     }
     #[test]
