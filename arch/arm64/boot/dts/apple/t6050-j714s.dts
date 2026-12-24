@@ -505,6 +505,7 @@
 #include "t6050-media.dtsi"
 
 #include "t6050-pro-pmp-tunables.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 /* This board's own PMP properties, from the J714sAP 27.0 ADT */
 &pmp0 {
