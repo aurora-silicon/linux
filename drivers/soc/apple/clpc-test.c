@@ -690,10 +690,10 @@ static void apple_clpc_profile_choices_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 
-	/* A CPU ceiling works without an SMC. */
+	/* A CPU ceiling works without an SMC and still advertises performance. */
 	clpc->low_power_khz = 1960000;
 	KUNIT_ASSERT_EQ(test, apple_clpc_profile_probe(clpc, &choices), 0);
-	KUNIT_EXPECT_EQ(test, choices, low | balanced);
+	KUNIT_EXPECT_EQ(test, choices, low | balanced | high);
 
 	/* An SMC may support High Power with or without a CPU ceiling. */
 	clpc->high_power = true;
@@ -790,6 +790,11 @@ static void apple_clpc_profile_ops_test(struct kunit *test)
 	cancel_delayed_work_sync(&clpc->idle_work);
 	clpc->smc_np = NULL;
 	clpc->low_power_mw = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
+	KUNIT_EXPECT_EQ(test, prof, PLATFORM_PROFILE_PERFORMANCE);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
 
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_get(&dev, &prof), 0);
