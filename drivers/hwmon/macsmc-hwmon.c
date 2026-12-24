@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ctype.h>
@@ -3163,14 +3164,20 @@ static void macsmc_hwmon_cpu_release(void *data)
 	int cpu;
 
 	cancel_delayed_work_sync(&hwmon->cpu_owner_work);
+	/*
+	 * cpufreq_cpu_get() finds no policy for a CPU that is offline. Look it
+	 * up without that check, and without a reference: the lock keeps it.
+	 * cpufreq frees a policy only when its cluster fails to come online,
+	 * or with its driver, which this module's use of it keeps loaded.
+	 */
+	cpus_read_lock();
 	for_each_cpu(cpu, &hwmon->cpu_owned) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
 
-		if (policy) {
+		if (policy)
 			apple_soc_cpufreq_set_thermal_owner(policy, false);
-			cpufreq_cpu_put(policy);
-		}
 	}
+	cpus_read_unlock();
 	cpumask_clear(&hwmon->cpu_owned);
 }
 
