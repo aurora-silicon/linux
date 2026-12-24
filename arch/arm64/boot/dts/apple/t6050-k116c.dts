@@ -120,3 +120,6 @@
 #include "t6050-sn012776-speakers.dtsi"
 
 #include "t6050-laptop-wake-reasons.dtsi"
+
+/* Deep sleep, last: it changes nodes defined above */
+#include "t6050-k116c-sleep.dtsi"
