@@ -10,7 +10,7 @@ use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
+use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SetOnce, SpinLockIrq};
 use kernel::time::{
     delay::{fsleep, udelay},
     Delta, Instant, Monotonic,
@@ -41,6 +41,7 @@ use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
     PTE_GPU_SHARED_RW,
 };
+use crate::vm::OpenPairStep;
 
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 /// Tier 3 (G13/G14, 39-bit TTB1) RTKit buffer IOVA window, above the 39-bit host VA base.
@@ -384,9 +385,19 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) render_template: KVBox<crate::template::ClassicRenderTemplate>,
 }
 
+impl ClassicRenderPipe {
+    /// Keeps the managers of the pool that was taken out and trimmed, for the next pool.
+    pub(crate) fn keep_managers(&mut self, managers: KBox<crate::vm::ClassicRenderManagers>) {
+        self.managers = Some(managers);
+        self.next_slot = 0;
+        self.render_template.invalidate_all();
+    }
+}
+
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 
-/// The lowest returned pair or unheld graph gets a longer reuse window than the others.
+/// The lowest returned pair or unheld graph gets a longer reuse window than the others, and so
+/// does the pool of a pair that an open VM still holds.
 pub(crate) const WARM_POOL_IDLE: Delta = Delta::from_millis(30_000);
 pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
 
@@ -5646,6 +5657,8 @@ pub(crate) struct Firmware {
     classic_cooling: Mutex<ClassicCooling>,
     classic_power_work: AtomicU64,
     classic_scrub_work: AtomicU64,
+    /// The open VMs whose idle render pools the scrub work frees.
+    idle_vms: SetOnce<crate::file::Candidates>,
     classic_waiter_work: AtomicU64,
     classic_power_steady: AtomicU64,
     classic_globals_cpu: AtomicU64,
@@ -6090,6 +6103,13 @@ impl Firmware {
         self.sleep_paused.store(false, Ordering::Release);
         self.progress.notify();
         self.classic_wake_all_waiters();
+        /* A run that met the closed gate returned without arming the work again. */
+        if self.spec.is_classic()
+            && self.is_healthy()
+            && !self.shutdown_done.load(Ordering::Acquire)
+        {
+            self.arm_classic_trim();
+        }
     }
 
     fn pri_ctrl_state(&self) -> *mut FwRingState {
@@ -6400,6 +6420,7 @@ impl Firmware {
                     long_poll_queued: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
+                idle_vms: SetOnce::new(),
                 classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
@@ -12469,7 +12490,7 @@ impl Firmware {
             && !self.sleep_paused.load(Ordering::Acquire)
         {
             if self.spec.is_classic() {
-                shim::delayed_work_arm(self.classic_scrub_work(), 1);
+                shim::delayed_work_mod(self.classic_scrub_work(), 1);
             } else if !self.spec.is_tier3() {
                 self.arm_sksm_idle_shrink(Delta::from_millis(1));
             }
@@ -12930,11 +12951,19 @@ impl Firmware {
                 let delay = ms(crate::vm::CLASSIC_REINIT_IDLE);
                 shim::delayed_work_mod(self.classic_scrub_work(), delay);
             }
-            Some(_) => {
-                shim::delayed_work_arm(self.classic_scrub_work(), ms(CLASSIC_RENDER_TRIM_IDLE));
-            }
+            Some(_) => self.arm_classic_trim(),
             None => {}
         }
+    }
+
+    /// Has the scrub work look for render pools that open VMs no longer use.
+    pub(crate) fn arm_classic_trim(&self) {
+        let ms = CLASSIC_RENDER_TRIM_IDLE.as_millis_ceil() as u32;
+        shim::delayed_work_arm(self.classic_scrub_work(), ms);
+    }
+
+    pub(crate) fn set_idle_vms(&self, vms: crate::file::Candidates) {
+        self.idle_vms.populate(vms);
     }
 
     fn classic_render_quarantined(&self) -> bool {
@@ -12962,11 +12991,12 @@ impl Firmware {
     }
 
     /// Scrubs the cached render pairs VMs rendered on and frees the pools of the idle ones
-    /// ([`cached_pair_step_ex`]). None is freed while a render pair is quarantined after a hang.
-    /// The kick gate keeps GPU recovery and system sleep out meanwhile.
+    /// ([`cached_pair_step_ex`]), then those of open VMs that stopped submitting
+    /// ([`crate::vm::Vm::trim_idle_classic_render`]). None is freed while a render pair is
+    /// quarantined after a hang. The kick gate keeps GPU recovery and system sleep out meanwhile.
     fn run_classic_scrub(&self) {
         let mut pressed = false;
-        let next = loop {
+        let mut next = loop {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
             let Some(_gate) = self.try_enter_kick_gate() else { return; };
             pressed |= self.pressure_shrink.swap(false, Ordering::AcqRel);
@@ -12992,9 +13022,7 @@ impl Firmware {
             };
             if let CachedPairStep::Trim(_) = step {
                 if let Some(rp) = pipe.pool.take() {
-                    pipe.managers = Some(crate::vm::ClassicRenderPool::trim(rp));
-                    pipe.next_slot = 0;
-                    pipe.render_template.invalidate_all();
+                    pipe.keep_managers(crate::vm::ClassicRenderPool::trim(rp));
                 }
             } else if pipe.pool.is_some() {
                 if trim && pipe.pool.as_deref_mut().is_some_and(|rp| rp.trim_extra_slots()) {
@@ -13012,9 +13040,27 @@ impl Firmware {
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
         };
+        next = next.map(|n| n.min(CLASSIC_RENDER_TRIM_IDLE));
+        let idle = if pressed { CLASSIC_RENDER_TRIM_IDLE } else { WARM_POOL_IDLE };
+        while let Some(vms) = self.idle_vms.as_ref() {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() { return; }
+            let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            let step = if self.classic_render_quarantined() {
+                OpenPairStep::Wait(CLASSIC_RENDER_TRIM_IDLE)
+            } else {
+                crate::file::trim_idle_render_pool(self, vms, idle)
+            };
+            match step {
+                OpenPairStep::Trim => {}
+                OpenPairStep::Wait(w) => {
+                    next = Some(next.map_or(w, |n| n.min(w)));
+                    break;
+                }
+                OpenPairStep::Skip => break,
+            }
+        }
         if let Some(delay) = next {
-            let ms = delay.min(CLASSIC_RENDER_TRIM_IDLE).as_millis_ceil() as u32;
-            shim::delayed_work_arm(self.classic_scrub_work(), ms);
+            shim::delayed_work_arm(self.classic_scrub_work(), delay.as_millis_ceil() as u32);
         }
     }
 
