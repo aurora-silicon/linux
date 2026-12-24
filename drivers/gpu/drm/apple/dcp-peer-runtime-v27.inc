@@ -225,7 +225,8 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 			goto peer_unlock;
 		}
 	}
-	ret = dcp_peer_prepare_v27(dcp, peer, min_vrr);
+	/* The peer runs no iomfb_modeset() that would clear its last PQ mode's curves. */
+	ret = dcp_clear_pq_curves(peer) ?: dcp_peer_prepare_v27(dcp, peer, min_vrr);
 	if (ret)
 		goto peer_unlock;
 	ret = dcp_peer_install_video_v27(dcp, peer, timing, color, 4);
