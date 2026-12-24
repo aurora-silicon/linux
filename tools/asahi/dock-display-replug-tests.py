@@ -282,6 +282,7 @@ static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
 static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
 static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *d) { (void)d; return false; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

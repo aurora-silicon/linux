@@ -1554,7 +1554,8 @@ static void dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 		return;
 
 	if (!connected) {
-		dcp_dptx_disconnect(dcp, 0);
+		if (!dcp_dptx_disconnect(dcp, 0) && dcp->ext272 && !dcp->external)
+			dcp_ext_idle_kick(dcp);
 		return;
 	}
 
@@ -2095,6 +2096,8 @@ static void dcp_hdmi_converter_off_work(struct work_struct *work)
 					   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
 			return;
 		}
+		if (dcp->ext272 && !dcp->external)
+			dcp_ext_idle_kick(dcp);
 	}
 	if (dcp_hdmi_converter_down(dcp))
 		dev_info(dcp->dev, "HDMI: no display, converter powered down\n");
@@ -6818,7 +6821,7 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 	else
 		dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", high);
 	dcp_hdmi_hpd_observed(dcp, high, debounced);
-	if (!high && dcp->t6041_ext_idle)
+	if (!high && (dcp->t6041_ext_idle || (dcp->ext272 && !dcp->external)))
 		dcp_ext_idle_kick(dcp);
 }
 
@@ -6843,7 +6846,7 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return false;
 	}
-	if (dcp->t6041_ext_idle) {
+	if (dcp->t6041_ext_idle || (dcp->ext272 && !dcp->external)) {
 		ret = dcp_ext_idle_wake(dcp);
 		if (ret) {
 			dcp_fabric_pmp_idle(dcp);
@@ -6864,10 +6867,12 @@ static bool dcp_hdmi_connect_fixed(void *ctx)
 	was_connected = READ_ONCE(dcp->dptxport[0].connected);
 	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-		if (dcp->t6041_ext_idle)
+		if (dcp->t6041_ext_idle || (dcp->ext272 && !dcp->external))
 			dcp_ext_idle_kick(dcp);
 	} else {
 		ret = dcp_dptx_connect_report(dcp, 0, &released_low);
+		if (ret && dcp->ext272 && !dcp->external)
+			dcp_ext_idle_kick(dcp);
 	}
 	dcp_hdmi_connect_failed(dcp, ret);
 	if (!ret) {

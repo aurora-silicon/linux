@@ -470,7 +470,8 @@ int main(void)
 	assert(apple_sleep_domain_check(&f.pd_cpu) == -EOPNOTSUPP);
 	assert(run_t6030_dcpext_probe_block(&f.dcp, DCP_FIRMWARE_V_27_0) == 0);
 	assert(!f.dcp.ext272);
-	assert(f.dcp.hw.no_ext_idle);
+	assert(f.dcp.hw.afk_name_fallback);
+	assert(!f.dcp.hw.no_ext_idle);
 	assert(info_count == 1);
 	assert(strstr(last_info, "continuing without external S2R"));
 	devm_reset();
@@ -536,6 +537,7 @@ int main(void)
 	assert(f.dcp.ext272->gates == &fake_io_backing);
 	assert(f.dcp.ext272->ret_ff == 0x36c);
 	assert(f.dcp.ext272->has_gates);
+	assert(!f.dcp.hw.no_ext_idle);
 	assert(info_count == 0);
 	devm_reset();
 	assert_refs_zero(&f);

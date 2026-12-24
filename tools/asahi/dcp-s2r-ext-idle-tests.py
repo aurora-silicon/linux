@@ -94,6 +94,7 @@ typedef uint32_t u32;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define IS_ERR_OR_NULL(p) ((p) == NULL || (uintptr_t)(p) >= (uintptr_t)-4095)
 #define msecs_to_jiffies(ms) (ms)
+#define KUNIT_STATIC_STUB_REDIRECT(...) do { } while (0)
 
 #define APPLE_DCP_COPROC_CPU_CONTROL 0x00
 #define APPLE_DCP_COPROC_CPU_STATUS  0x04

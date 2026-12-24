@@ -107,6 +107,10 @@ static int dcp_v27_early_pmp_wait(struct apple_dcp *dcp);
 static int dcp_ext272_init_native(struct apple_dcp *dcp);
 static void dcp_ext272_mark_running(struct apple_dcp *dcp);
 static void dcp_ext272_unbind_native(struct apple_dcp *dcp);
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *dcp);
+static bool dcp_ext272_ext_idle_dark_locked(struct apple_dcp *dcp);
+static int dcp_ext272_ext_idle_off(struct apple_dcp *dcp);
+static int dcp_ext272_ext_idle_wake(struct apple_dcp *dcp);
 static int dcp_ext272_probe(struct apple_dcp *dcp);
 static int dcp_ext272_suspend(struct apple_dcp *dcp);
 static int dcp_ext272_resume(struct apple_dcp *dcp);
@@ -7708,6 +7712,8 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 		return;
 	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
 	disconnected_hpd_event(hdmi);
+	if (dcp_ext272_ext_idle_capable(dcp))
+		dcp_ext_idle_kick(dcp);
 }
 
 /*
@@ -7759,7 +7765,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
 	dcp_fabric_hdmi_converter_idle(dcp);
-	if (dcp->t6041_ext_idle)
+	if (dcp->t6041_ext_idle || dcp_ext272_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
 
 	return 0;
@@ -8440,7 +8446,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
-			if (dcp->t6041_ext_idle)
+			if (dcp->t6041_ext_idle || dcp_ext272_ext_idle_capable(dcp))
 				dcp_ext_idle_kick(dcp);
 		}
 	}
@@ -10702,7 +10708,6 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		return;
 	/* Before any return below: late firmware hotplugs must not queue the HDMI timeout. */
 	dcp_hdmi_off_hold_stop(dcp);
-	dcp_ext272_unbind_native(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
 	if (dcp->notch_rows)
 		apple_panel_notch_publish(0, 0);
@@ -10711,8 +10716,10 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	 * other DCP before its own platform shutdown runs. Match
 	 * dcp_platform_shutdown(): keep already idle-off external DCPs powered
 	 * down instead of booting their firmware only to tear it back down.
+	 * On live unbind, wake any idle-off ext272 pipe before clearing running.
 	 */
 	dcp_ext_idle_close(dcp, dcp_unbind_wakes_ext_idle(dcp));
+	dcp_ext272_unbind_native(dcp);
 	dcp_hdcp_fini(dcp);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
@@ -11874,7 +11881,6 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.afk_name_fallback = true;
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
-		dcp->hw.no_ext_idle = true;
 		ret = dcp_ext272_init_native(dcp);
 		if (ret == -EOPNOTSUPP)
 			dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
@@ -14219,13 +14225,17 @@ err_restore:
 
 static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 {
-	struct apple_connector *con = READ_ONCE(dcp->connector);
-	struct apple_connector *port = READ_ONCE(dcp->typec_connector);
+	struct apple_connector *con;
+	struct apple_connector *port;
 	struct apple_dcp_afkep *eps[] = {
 		dcp->systemep, dcp->ibootep, dcp->dptx_controller_ep,
 		dcp->dptxep, dcp->dcpavservep, dcp->avep, dcp->dpavctrlep,
 	};
 	unsigned int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_quiesce_endpoints, dcp);
+	con = READ_ONCE(dcp->connector);
+	port = READ_ONCE(dcp->typec_connector);
 
 	if (con)
 		flush_work(&con->hotplug_wq);
@@ -15676,7 +15686,8 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 
 static bool dcp_ext_idle_capable(struct apple_dcp *dcp)
 {
-	if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp))
+	if (dcp->t6041_ext_idle || dcp_v27_ext_idle_capable(dcp) ||
+	    dcp_ext272_ext_idle_capable(dcp))
 		return true;
 	return dcp_s2r_ext_capable(dcp) &&
 	       !dcp->hw.no_ext_idle &&
@@ -15699,10 +15710,30 @@ static bool dcp_t6041_ext_idle_busy(struct apple_dcp *dcp)
 				 gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0);
 }
 
+static bool dcp_ext272_ext_idle_busy(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->active) || dcp_hibernating() ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->ext_dead) ||
+	    READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait) ||
+	    READ_ONCE(dcp->hdmi_crtc_off) || READ_ONCE(dcp->mode_state.valid) ||
+	    READ_ONCE(dcp->split.active) ||
+	    (dcp->fixed_connector && READ_ONCE(dcp->fixed_connector->connected)))
+		return true;
+
+	/*
+	 * An unreadable HPD line, or one whose IRQ is absent or masked, is not
+	 * evidence of an unplugged HDMI sink that can wake us on attach.
+	 */
+	return dcp->hdmi_hpd && (!dcp->hdmi_hpd_irq ||
+				 READ_ONCE(dcp->s2r_hdmi_irq_disabled) ||
+				 dcp_fixed_hdmi_hpd_level(dcp) != 0);
+}
+
 static bool dcp_ext_idle_eligible(struct apple_dcp *dcp)
 {
 	return dcp_ext_idle_capable(dcp) &&
 	       (!dcp->t6041_ext_idle || !dcp_t6041_ext_idle_busy(dcp)) &&
+	       (!dcp_ext272_ext_idle_capable(dcp) || !dcp_ext272_ext_idle_busy(dcp)) &&
 	       !READ_ONCE(dcp->ext_idle_unsupported) &&
 	       !READ_ONCE(dcp->crashed) &&
 	       !IS_ERR_OR_NULL(dcp->rtk) &&
@@ -15748,6 +15779,8 @@ static int dcp_ext_idle_wake_locked(struct apple_dcp *dcp)
 		ret = dcp_t6041_ext_idle_wake(dcp);
 	else if (dcp->ext_idle_v27)
 		ret = dcp_v27_ext_idle_wake(dcp);
+	else if (dcp->ext272 && !dcp->external)
+		ret = dcp_ext272_ext_idle_wake(dcp);
 	else
 		ret = dcp_s2r_ext_start(dcp, true);
 	dcp_s2r_put_darts(dcp);
@@ -15797,9 +15830,10 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
 
 /*
  * Disarm and drain idle work before system suspend. When @keep_v27_dark is set
- * (V27 firmware deep sleep), an external DCP already powered off by V27 idle
- * gating keeps its firmware stopped, domains off, and DARTs power-dark across
- * the sleep instead of waking only to be stopped again.
+ * (V27 firmware or T6030/T6031 ext272 system sleep), an external DCP already
+ * powered off by runtime idle gating keeps its firmware stopped, domains off,
+ * and DARTs power-dark across the sleep instead of waking only to be stopped
+ * again.
  */
 static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
 {
@@ -15811,7 +15845,9 @@ static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
 
 	guard(mutex)(&dcp->ext_idle_lock);
 	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
-		if (keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp))
+		if (keep_v27_dark &&
+		    (dcp_v27_ext_idle_dark_locked(dcp) ||
+		     dcp_ext272_ext_idle_dark_locked(dcp)))
 			return 0;
 		return dcp_ext_idle_wake_locked(dcp);
 	}
@@ -15854,6 +15890,18 @@ static bool dcp_t6041_ext_idle_settled(struct apple_dcp *dcp)
 	return iomfb_channels_idle(dcp);
 }
 
+static bool dcp_ext272_ext_idle_settled(struct apple_dcp *dcp)
+{
+	struct apple_dcp_afkep *eps[] = { dcp->dptx_controller_ep, dcp->dptxep };
+	unsigned int i;
+
+	/* A timed-out DPTX request may still be using the PHY. */
+	for (i = 0; i < ARRAY_SIZE(eps); i++)
+		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq && !afk_host_idle(eps[i]))
+			return false;
+	return iomfb_channels_idle(dcp);
+}
+
 DEFINE_FREE(dcp_idle_xbar, struct apple_dcp *, dcp_fabric_release_fixed_xbar_idle(_T))
 
 static void dcp_ext_idle_off_work(struct work_struct *work)
@@ -15863,10 +15911,11 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	/* Drop ext_idle_lock before acquiring the fabric lock as attach does. */
 	struct apple_dcp *release_xbar __free(dcp_idle_xbar) = NULL;
 	ktime_t start = ktime_get();
-	bool defer = false, idle, use_v27;
+	bool defer = false, idle, use_v27, use_ext272;
 	int ret;
 
-	if (dcp->t6041_ext_idle) {
+	use_ext272 = dcp_ext272_ext_idle_capable(dcp);
+	if (dcp->t6041_ext_idle || use_ext272) {
 		/*
 		 * Hotplug and endpoint callbacks can take ext_idle_lock. Join
 		 * them without it, then recheck after any competing attach.
@@ -15885,6 +15934,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	    !dcp_ext_idle_eligible(dcp))
 		return;
 	use_v27 = dcp_v27_ext_idle_capable(dcp);
+	use_ext272 = dcp_ext272_ext_idle_capable(dcp);
 
 	/*
 	 * Once bound and suspended, the audio DMA only starts again through
@@ -15899,9 +15949,10 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	}
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
-		if ((!dcp->typec_work_enabled && !(dcp->t6041_ext_idle && dcp->hdmi_hpd)) ||
+		if ((!dcp->typec_work_enabled &&
+		     !((dcp->t6041_ext_idle || use_ext272) && dcp->hdmi_hpd)) ||
 		    dcp->ext_idle_paused ||
-		    (dcp->t6041_ext_idle && dcp->dptxport[1].connected) ||
+		    ((dcp->t6041_ext_idle || use_ext272) && dcp->dptxport[1].connected) ||
 		    dcp->typec_cable_connected ||
 		    dcp->dptxport[0].connected ||
 		    READ_ONCE(dcp->typec_hpd_held) ||
@@ -15909,7 +15960,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			return;
 		if (dcp_t8132_port_held_locked(dcp) ||
 		    dcp->dptxport[0].release_owed ||
-		    (dcp->t6041_ext_idle && dcp->dptxport[1].release_owed) ||
+		    ((dcp->t6041_ext_idle || use_ext272) && dcp->dptxport[1].release_owed) ||
 		    work_busy(&dcp->t8132_port_work) ||
 		    work_busy(&dcp->typec_reconnect_wq.work) ||
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
@@ -15944,11 +15995,12 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	}
 
 	dcp_s2r_find_darts(dcp);
-	if (!dcp->s2r_dcp_dart || ((use_v27 || dcp->t6041_ext_idle) && !dcp->s2r_disp_dart)) {
+	if (!dcp->s2r_dcp_dart ||
+	    ((use_v27 || dcp->t6041_ext_idle || use_ext272) && !dcp->s2r_disp_dart)) {
 		ret = -ENODEV;
 		goto err_defer_darts;
 	}
-	if (use_v27 || dcp->t6041_ext_idle) {
+	if (use_v27 || dcp->t6041_ext_idle || use_ext272) {
 		bool peer_busy;
 
 		scoped_guard(mutex, &dcp_peer_lock) {
@@ -15960,6 +16012,23 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 			ret = -EBUSY;
 			goto err_defer_darts;
 		}
+	}
+	if (use_ext272) {
+		if (dcp_ext272_ext_idle_busy(dcp) || !dcp_ext272_ext_idle_settled(dcp)) {
+			ret = -EBUSY;
+			goto err_defer_darts;
+		}
+		/*
+		 * Stop the ext272 coprocessor cleanly before holding either DART:
+		 * dcp_ext272_power_down() calls apple_dart_v27_cycle_off() (which
+		 * enters power_dark itself) only after RUN==0 is observed.
+		 */
+		ret = dcp_ext272_ext_idle_off(dcp);
+		if (ret > 0)
+			goto err_defer_darts;
+		if (ret)
+			goto err_latch_fail;
+		goto powered_off;
 	}
 	if (dcp->t6041_ext_idle) {
 		if (dcp_t6041_ext_idle_busy(dcp) || !dcp_t6041_ext_idle_settled(dcp)) {
@@ -16137,6 +16206,8 @@ err_rollback:
 		dcp->ext_idle_armed = false;
 	ret = -EAGAIN;
 err_defer_darts:
+	if (READ_ONCE(dcp->ext_idle_unsupported))
+		dcp->ext_idle_armed = false;
 	dcp_s2r_put_darts(dcp);
 	WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
 	iomfb_pause_presentation(dcp, false);
@@ -16249,8 +16320,11 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * dark wake that didn't resume it. Nothing else here is its path.
 	 */
 	if (dcp->ext272) {
-		if (action == PM_POST_SUSPEND)
+		if (action == PM_POST_SUSPEND) {
 			dcp_ext272_dark_finish(dcp);
+			if (dcp_ext_idle_capable(dcp))
+				dcp_ext_idle_kick(dcp);
+		}
 		return NOTIFY_DONE;
 	}
 	if (action == PM_POST_SUSPEND) {
@@ -19290,6 +19364,11 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
 		dcp_hib_darts(dcp, true);
 		return 0;
 	}
+	if (dcp->ext272 && dcp->ext_idle_initialized) {
+		ret = dcp_ext_idle_suspend(dcp);
+		if (ret)
+			return ret;
+	}
 	/* PM_HIBERNATION_PREPARE flushed it; a restart still running is refused. */
 	if (dcp_hib_busy(dcp))
 		return -EBUSY;
@@ -19362,6 +19441,8 @@ static int dcp_platform_thaw(struct device *dev)
 	if (dcp->external)
 		return dcp_platform_resume(dev);
 	dcp_fabric_pmp_idle(dcp);
+	if (dcp_ext272_ext_idle_capable(dcp))
+		dcp_ext_idle_kick(dcp);
 	return 0;
 }
 
@@ -19706,7 +19787,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
-	.no_ext_idle = true,
 	.ext_failsafe = true,
 	.ext_session_14_7 = true,
 	.fw27_no_clock_ids = true,

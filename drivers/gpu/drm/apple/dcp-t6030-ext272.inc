@@ -78,6 +78,8 @@ struct dcp_ext272 {
 	struct apple_dart_v27_cycle *disp_dart;
 	/* Started at probe/bind; stopped (RUN off) by a suspend; its domains lowered by it */
 	bool running, stopped, powered_off;
+	/* Already stopped and powered off by runtime ext_idle when system sleep began */
+	bool idle_dark;
 	/* Kept stopped through a dark wake; restarted on the next resume or sleep end */
 	bool dark_held;
 	/* Stopped without its idle: its transport is reset before it runs again */
@@ -238,10 +240,13 @@ static int dcp_ext272_map(struct apple_dcp *dcp, struct dcp_ext272 *x)
 /* The PMP's acknowledgment of this processor's DISPEXT request (apple,pmp-report) */
 static int dcp_ext272_pmp(struct apple_dcp *dcp, unsigned int ms)
 {
-	struct device_node *entry = of_parse_phandle(dcp->dev->of_node, "apple,pmp-report", 0);
-	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
+	struct device_node *entry;
+	unsigned long deadline;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_pmp, dcp, ms);
+	entry = of_parse_phandle(dcp->dev->of_node, "apple,pmp-report", 0);
+	deadline = jiffies + msecs_to_jiffies(ms);
 	if (!entry)
 		return -ENODEV;
 	for (;;) {
@@ -334,27 +339,114 @@ static unsigned int dcp_ext272_busy(struct apple_dcp *dcp, unsigned int ms)
 }
 
 /*
+ * Drain native AFK/HDCP endpoints and RTKit RX without flushing connector
+ * hotplug_wq, which can take ext_idle_lock through dcp_poweron().
+ */
+static void dcp_ext272_flush_native_endpoints(struct apple_dcp *dcp)
+{
+	struct apple_dcp_afkep *eps[] = {
+		dcp->systemep, dcp->ibootep, dcp->dptx_controller_ep,
+		dcp->dptxep, dcp->dcpavservep, dcp->avep, dcp->dpavctrlep,
+	};
+	unsigned int i;
+
+	if (IS_ERR_OR_NULL(dcp->rtk))
+		return;
+	apple_rtkit_poll(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+	for (i = 0; i < ARRAY_SIZE(eps); i++)
+		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
+			flush_workqueue(eps[i]->wq);
+	dcp_hdcp_flush_endpoints(dcp);
+	apple_rtkit_flush_rx(dcp->rtk);
+}
+
+static bool dcp_ext272_rtkit_live(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_rtkit_live, dcp);
+	return !IS_ERR_OR_NULL(dcp->rtk) && apple_rtkit_is_running(dcp->rtk);
+}
+
+static int dcp_ext272_channels_wait(struct apple_dcp *dcp)
+{
+	bool idle;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_channels_wait, dcp);
+	/* What the firmware sends after A550 is answered before the idle. */
+	usleep_range(5000, 6000);
+	return read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
+}
+
+static int dcp_ext272_wait_run_off(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	u32 run;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_wait_run_off, dcp);
+	return readl_poll_timeout(control, run,
+				  !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10, 10000);
+}
+
+static int dcp_ext272_dart_off(struct device *dart_dev, struct device *owner,
+			       struct apple_dart_v27_cycle **cycle)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_dart_off, dart_dev, owner, cycle);
+	return apple_dart_v27_cycle_off(dart_dev, owner, cycle);
+}
+
+static int dcp_ext272_dart_on(struct apple_dart_v27_cycle *cycle)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_dart_on, cycle);
+	return apple_dart_v27_cycle_on(cycle);
+}
+
+static int dcp_ext272_domain_set(struct device_node *np, bool on)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_domain_set, np, on);
+	return apple_sleep_domain_set(np, on);
+}
+
+static int dcp_ext272_wait_cpu_active(struct dcp_ext272 *x, unsigned int cpu_idx, u32 *now)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_wait_cpu_active, x, cpu_idx, now);
+	return readl_poll_timeout(x->ps[cpu_idx], *now,
+				  FIELD_GET(DCP_PS_ACTUAL, *now) == DCP_PS_ACTIVE,
+				  10, EXT272_POWER_US);
+}
+
+/*
  * The CPU's retention word set, then the CPU, the FE and the SYS lowered, each read off before
  * the next, as macOS's tail (CPU 0x0f0400ff, +0x6c = 3, CPU 0x0f0403f0, FE and SYS 0x23f0). The
  * floor the PMGR's driver set (apple,min-state, from the display gate) is kept aside until the
  * power-on puts it back. Only with the firmware DART held.
  */
-static int dcp_ext272_power_down(struct apple_dcp *dcp)
+static int dcp_ext272_power_down(struct apple_dcp *dcp, bool track_ext_idle)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 	unsigned int i;
 	u32 val;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_power_down, dcp, track_ext_idle);
 	if (!dcp->s2r_dcp_dart || (!dcp->external && !dcp->s2r_disp_dart))
 		dcp_s2r_find_darts(dcp);
-	ret = apple_dart_v27_cycle_off(dcp->s2r_dcp_dart, dcp->dev, &x->dart);
+	if (!dcp->s2r_dcp_dart)
+		return dcp_ext272_step(x, "dart", -ENODEV);
+	if (!dcp->external && !dcp->s2r_disp_dart)
+		return dcp_ext272_step(x, "disp-dart", -ENODEV);
+	ret = dcp_ext272_dart_off(dcp->s2r_dcp_dart, dcp->dev, &x->dart);
 	if (dcp_ext272_step(x, "dart", ret))
 		return ret;
-	if (!dcp->external && dcp->s2r_disp_dart) {
-		ret = apple_dart_v27_cycle_off(dcp->s2r_disp_dart, dcp->dev, &x->disp_dart);
-		if (dcp_ext272_step(x, "disp-dart", ret))
+	if (!dcp->external) {
+		ret = dcp_ext272_dart_off(dcp->s2r_disp_dart, dcp->dev, &x->disp_dart);
+		if (dcp_ext272_step(x, "disp-dart", ret)) {
+			int un_ret = dcp_ext272_dart_on(x->dart);
+
+			x->dart = NULL;
+			if (un_ret && track_ext_idle)
+				dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
 			return ret;
+		}
 	}
 	if (!x->min_saved) {
 		for (i = 0; i < EXT272_NPS; i++)
@@ -364,9 +456,13 @@ static int dcp_ext272_power_down(struct apple_dcp *dcp)
 	{
 		unsigned int cpu_idx = x->fe_first ? 1 : EXT272_CPU;
 		unsigned int lowered = 0, j;
-		bool ret_gated = false;
+		bool ret_gated = false, rollback_ok = true;
 		u32 now = 0;
 
+		if (track_ext_idle) {
+			dcp->ext_idle_domains_off = true;
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+		}
 		for (i = 0; !ret && i < EXT272_NPS; i++) {
 			val = readl(x->ps[i]);
 			if (val & (DCP_PS_AUTO_ENABLE | DCP_PS_MIN))
@@ -378,42 +474,45 @@ static int dcp_ext272_power_down(struct apple_dcp *dcp)
 					writel(DCP_RET_MEM_GATED, x->gates + x->ret_mem);
 				ret_gated = true;
 			}
-			ret = apple_sleep_domain_set(x->np[i], false);
+			ret = dcp_ext272_domain_set(x->np[i], false);
 			if (!ret)
 				lowered = i + 1;
 		}
 		x->off_at = ktime_get_boottime();
 		if (!ret) {
 			x->powered_off = true;
+			if (track_ext_idle)
+				dcp->ext_idle_power = DCP_EXT_POWER_OFF;
 			return dcp_ext272_step(x, "power-off", 0);
 		}
 		dev_err(dcp->dev, "ext272: %pOFn not off: %d\n", x->np[i - 1], ret);
 		if (ret_gated && lowered <= cpu_idx) {
 			val = readl(x->ps[cpu_idx]) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
 			writel(val | DCP_PS_ACTIVE, x->ps[cpu_idx]);
-			if (!readl_poll_timeout(x->ps[cpu_idx], now,
-						FIELD_GET(DCP_PS_ACTUAL, now) == DCP_PS_ACTIVE,
-						10, EXT272_POWER_US)) {
+			if (!dcp_ext272_wait_cpu_active(x, cpu_idx, &now)) {
 				writel(DCP_RET_FF_ON, x->gates + x->ret_ff);
 				if (x->has_ret_mem)
 					writel(DCP_RET_MEM_ON, x->gates + x->ret_mem);
+			} else {
+				rollback_ok = false;
 			}
-			apple_sleep_domain_set(x->np[cpu_idx], true);
+			if (dcp_ext272_domain_set(x->np[cpu_idx], true))
+				rollback_ok = false;
 		}
 		for (j = lowered; j-- > 0;) {
 			if (j == cpu_idx) {
 				val = readl(x->ps[cpu_idx]) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
 				writel(val | DCP_PS_ACTIVE, x->ps[cpu_idx]);
-				if (!readl_poll_timeout(x->ps[cpu_idx], now,
-							FIELD_GET(DCP_PS_ACTUAL, now) ==
-							DCP_PS_ACTIVE,
-							10, EXT272_POWER_US)) {
+				if (!dcp_ext272_wait_cpu_active(x, cpu_idx, &now)) {
 					writel(DCP_RET_FF_ON, x->gates + x->ret_ff);
 					if (x->has_ret_mem)
 						writel(DCP_RET_MEM_ON, x->gates + x->ret_mem);
+				} else {
+					rollback_ok = false;
 				}
 			}
-			apple_sleep_domain_set(x->np[j], true);
+			if (dcp_ext272_domain_set(x->np[j], true))
+				rollback_ok = false;
 		}
 		if (x->min_saved) {
 			for (j = 0; j < EXT272_NPS; j++)
@@ -421,37 +520,55 @@ static int dcp_ext272_power_down(struct apple_dcp *dcp)
 				       x->min[j], x->ps[j]);
 			x->min_saved = false;
 		}
+		if (rollback_ok) {
+			if (x->disp_dart) {
+				if (dcp_ext272_dart_on(x->disp_dart))
+					rollback_ok = false;
+				x->disp_dart = NULL;
+			}
+			if (x->dart) {
+				if (dcp_ext272_dart_on(x->dart))
+					rollback_ok = false;
+				x->dart = NULL;
+			}
+		}
+		if (track_ext_idle && rollback_ok) {
+			dcp->ext_idle_domains_off = false;
+			dcp->ext_idle_power = DCP_EXT_POWER_ON;
+		}
 		return dcp_ext272_step(x, "power-off", ret);
 	}
 }
 
 /* SYS, then FE, then the CPU (auto-enable once it reads on), its retention word, the floors */
-static int dcp_ext272_power_up(struct apple_dcp *dcp)
+static int dcp_ext272_power_up(struct apple_dcp *dcp, bool track_ext_idle)
 {
 	struct dcp_ext272 *x = dcp->ext272;
-	s64 off_ms = ktime_ms_delta(ktime_get_boottime(), x->off_at);
+	s64 off_ms;
 	unsigned int i;
 	u32 val, now = 0;
 	int ret = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_power_up, dcp, track_ext_idle);
+	off_ms = ktime_ms_delta(ktime_get_boottime(), x->off_at);
 	if (off_ms < EXT272_HOLD_MS)
 		msleep(EXT272_HOLD_MS - off_ms);
+	if (track_ext_idle)
+		dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
 	for (i = EXT272_NPS; !ret && i-- > 0;) {
 		unsigned int cpu_idx = x->fe_first ? 1 : EXT272_CPU;
 
 		if (i == cpu_idx) {
 			val = readl(x->ps[cpu_idx]) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
 			writel(val | DCP_PS_ACTIVE, x->ps[cpu_idx]);
-			ret = readl_poll_timeout(x->ps[cpu_idx], now,
-						 FIELD_GET(DCP_PS_ACTUAL, now) == DCP_PS_ACTIVE,
-						 10, EXT272_POWER_US);
+			ret = dcp_ext272_wait_cpu_active(x, cpu_idx, &now);
 			if (ret)
 				break;
 			writel(DCP_RET_FF_ON, x->gates + x->ret_ff);
 			if (x->has_ret_mem)
 				writel(DCP_RET_MEM_ON, x->gates + x->ret_mem);
 		}
-		ret = apple_sleep_domain_set(x->np[i], true);
+		ret = dcp_ext272_domain_set(x->np[i], true);
 	}
 	if (x->min_saved) {
 		for (i = 0; i < EXT272_NPS; i++)
@@ -459,10 +576,15 @@ static int dcp_ext272_power_up(struct apple_dcp *dcp)
 			       x->ps[i]);
 		x->min_saved = false;
 	}
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "ext272: power words not on: %d (CPU %#x)\n", ret, now);
-	else
+	} else {
 		x->powered_off = false;
+		if (track_ext_idle) {
+			dcp->ext_idle_domains_off = false;
+			dcp->ext_idle_power = DCP_EXT_POWER_ON;
+		}
+	}
 	return ret;
 }
 
@@ -498,9 +620,39 @@ static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
 		return;
 	x->running = false;
 	x->stopped = false;
+	x->idle_dark = false;
 	x->dark_held = false;
 	x->rpcs_sent = false;
 	WRITE_ONCE(dcp->ext272_pipe_off, false);
+}
+
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *dcp)
+{
+	return dcp && dcp->ext272 && !dcp->external &&
+	       dcp->ext272->running &&
+	       !dcp->hw.no_ext_idle &&
+	       iomfb_v27_sleep_described(dcp);
+}
+
+static bool dcp_ext272_ext_idle_dark_locked(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp ? dcp->ext272 : NULL;
+
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	return x && !dcp->external && x->running && x->stopped &&
+	       x->powered_off &&
+	       dcp->ext_idle_state == DCP_EXT_IDLE_OFF &&
+	       dcp->ext_idle_domains_off &&
+	       dcp->ext_idle_power == DCP_EXT_POWER_OFF &&
+	       READ_ONCE(dcp->s2r_fw_down);
+}
+
+static bool dcp_ext272_ext_idle_dark(struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->ext_idle_initialized)
+		return false;
+	guard(mutex)(&dcp->ext_idle_lock);
+	return dcp_ext272_ext_idle_dark_locked(dcp);
 }
 
 static int dcp_ext272_probe(struct apple_dcp *dcp)
@@ -631,6 +783,7 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_stop_cold, dcp);
 	if (!IS_ERR_OR_NULL(dcp->rtk)) {
 		apple_rtkit_mailbox_off(dcp->rtk);
 		dcp_ext272_drain(dcp);
@@ -640,14 +793,356 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
 	x->cold = true;
 }
 
+static int dcp_ext272_rtkit_idle_stop(struct apple_dcp *dcp, u32 *status)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	unsigned int busy;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_rtkit_idle_stop, dcp, status);
+	busy = dcp_ext272_busy(dcp, 250);
+	if (busy)
+		dev_warn(dcp->dev, "ext272: endpoint %#x has a command unanswered; idling anyway\n",
+			 busy);
+	if (!dcp->external)
+		dcp_ext272_flush_native_endpoints(dcp);
+	dcp_ext272_drain(dcp);
+	ret = apple_rtkit_idle(dcp->rtk);
+	if (ret) {
+		/* Answer what it still has queued, and ask once more. */
+		apple_rtkit_poll(dcp->rtk);
+		msleep(30);
+		ret = apple_rtkit_idle(dcp->rtk);
+	}
+	if (dcp_ext272_step(x, "idle", ret))
+		return ret;
+	dcp_ext272_gates_log(dcp, "after the idle acks");
+	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, *status,
+				 *status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
+	dcp_ext272_step(x, "cpu-idle", ret);
+	/* RX off, then RUN off twice, as macOS. */
+	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_ext272_drain(dcp);
+	dcp_s2r_cpu_stop(dcp);
+	return 0;
+}
+
+static int dcp_ext272_rtkit_restart(struct apple_dcp *dcp, const char **step)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_rtkit_restart, dcp, step);
+	*step = "RTKit";
+	if (x->cold)
+		iomfb_reset_transport(dcp);
+	dcp_s2r_forget_crash(dcp);
+	iomfb_v27_idle_cache_reset(dcp);
+	iomfb_opaque_x_restarted(dcp);
+	ret = apple_rtkit_warm_restart(dcp->rtk);
+	if (ret)
+		return ret;
+	writel(readl(control) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	*step = "boot";
+	ret = apple_rtkit_boot(dcp->rtk);
+	if (ret) {
+		dcp_s2r_cpu_stop(dcp);
+		return ret;
+	}
+	return 0;
+}
+
+/*
+ * Match macOS 27.2's single stop/restart cycle after A550-wake (as on J516s internal
+ * dcp_v27_early_rtkit_cycle() and T6050 external dcp_v27_rtkit_cycle()) so A539,
+ * A534(1), A115(1) and the subsequent hotplug run in a fresh firmware session.
+ */
+static int dcp_ext272_wake_cycle(struct apple_dcp *dcp, bool quiesce_hotplug, bool track_ext_idle)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	u32 status = 0;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext272_wake_cycle, dcp, quiesce_hotplug, track_ext_idle);
+	ret = dcp_ext272_step(x, "cyc-settle", iomfb_queue_settle(dcp, msecs_to_jiffies(250)));
+	if (ret)
+		return ret;
+	ret = dcp_ext272_channels_wait(dcp);
+	if (dcp_ext272_step(x, "cyc-ch", ret))
+		return ret;
+	if (!dcp->external) {
+		if (quiesce_hotplug)
+			dcp_s2r_ext_quiesce_endpoints(dcp);
+		else
+			dcp_ext272_flush_native_endpoints(dcp);
+	}
+	dcp_ext272_drain(dcp);
+	ret = apple_rtkit_idle(dcp->rtk);
+	if (ret) {
+		apple_rtkit_poll(dcp->rtk);
+		msleep(30);
+		ret = apple_rtkit_idle(dcp->rtk);
+	}
+	if (dcp_ext272_step(x, "cyc-idle", ret))
+		return ret;
+	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
+				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
+	dcp_ext272_step(x, "cyc-cpu", ret);
+	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_ext272_drain(dcp);
+	dcp_s2r_cpu_stop(dcp);
+	x->stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	ret = dcp_ext272_wait_run_off(dcp);
+	if (dcp_ext272_step(x, "cyc-run", ret))
+		return ret;
+	ret = dcp_ext272_power_down(dcp, track_ext_idle);
+	if (ret)
+		return ret;
+	ret = dcp_ext272_step(x, "cyc-pwr", dcp_ext272_power_up(dcp, track_ext_idle));
+	if (ret)
+		return ret;
+	if (x->dart) {
+		ret = dcp_ext272_step(x, "cyc-dart", dcp_ext272_dart_on(x->dart));
+		x->dart = NULL;
+		if (ret) {
+			if (track_ext_idle)
+				dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			return ret;
+		}
+	}
+	if (x->disp_dart) {
+		ret = dcp_ext272_step(x, "cyc-ddart", dcp_ext272_dart_on(x->disp_dart));
+		x->disp_dart = NULL;
+		if (ret) {
+			if (track_ext_idle)
+				dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			return ret;
+		}
+	}
+	ret = dcp_ext272_step(x, "cyc-pmp", dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS));
+	if (ret)
+		return ret;
+	dcp_s2r_forget_crash(dcp);
+	iomfb_v27_idle_cache_reset(dcp);
+	iomfb_opaque_x_restarted(dcp);
+	ret = dcp_ext272_step(x, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
+	if (ret)
+		return ret;
+	writel(readl(control) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	ret = dcp_ext272_step(x, "cyc-boot", apple_rtkit_boot(dcp->rtk));
+	if (ret) {
+		dcp_s2r_cpu_stop(dcp);
+		return ret;
+	}
+	x->stopped = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	return 0;
+}
+
+/*
+ * Runtime idle power-off for native T6030/T6031 27.2 external pipes.
+ * Stops the coprocessor cleanly (A539/A534/A115/A550 -> channels -> RTKit idle
+ * -> mailbox off -> RUN==0) BEFORE holding DARTs or lowering PMGR domains.
+ * Returns 0 on power-off, 1 on transient pre-stop deferral (firmware left live),
+ * or a negative errno on failure (coprocessor stopped).
+ */
+static int dcp_ext272_ext_idle_off(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	void __iomem *control;
+	u32 status = 0;
+	int stop_ret = 0, run_ret, pwr_ret = 0;
+
+	if (!x || dcp->external || !x->running || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
+		return -ENODEV;
+	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	x->steps_len = 0;
+	x->steps[0] = '\0';
+	x->steps_start = ktime_get();
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
+	dcp_ext272_gates_log(dcp, "before ext idle calls");
+	if (READ_ONCE(dcp->crashed) || !dcp_ext272_rtkit_live(dcp) ||
+	    !(readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
+		dcp_ext272_step(x, "live", -EHOSTDOWN);
+		x->running = false;
+		return -EHOSTDOWN;
+	}
+
+	x->rpcs_sent = false;
+	/* 27.0's names, sent under 27.2's tags: A539, A534, A115, A550. */
+	stop_ret = dcp_ext272_step(x, "A539", iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
+	if (stop_ret) {
+		if (!READ_ONCE(dcp->crashed) && dcp_ext272_rtkit_live(dcp) &&
+		    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
+			if (stop_ret == -EOPNOTSUPP) {
+				WRITE_ONCE(dcp->ext_idle_unsupported, true);
+				return 1;
+			}
+			if (stop_ret == -ENOMEM || stop_ret == -EAGAIN || stop_ret == -EBUSY)
+				return 1;
+		}
+		goto cold;
+	}
+	x->rpcs_sent = true;
+	stop_ret = dcp_ext272_step(x, "A534", iomfb_v27_sleep_rpc(dcp, false, false));
+	if (!stop_ret)
+		stop_ret = dcp_ext272_step(x, "A115", iomfb_v27_sleep_a115(dcp, false));
+	if (!stop_ret)
+		stop_ret = dcp_ext272_step(x, "A550", iomfb_v27_sleep_rpc(dcp, true, false));
+	if (stop_ret)
+		goto cold;
+	stop_ret = dcp_ext272_step(x, "channels", dcp_ext272_channels_wait(dcp));
+	if (stop_ret)
+		goto cold;
+	stop_ret = dcp_ext272_rtkit_idle_stop(dcp, &status);
+	if (stop_ret)
+		goto cold;
+	x->stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	goto teardown;
+cold:
+	dcp_ext272_stop_cold(dcp);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+teardown:
+	/*
+	 * Hold DARTs and lower DISPEXT domains ONLY after RUN==0 is observed:
+	 * power-gating or dark-gating a DART while the coprocessor still runs
+	 * risks DMA/MMIO faults on live transactions.
+	 */
+	run_ret = dcp_ext272_wait_run_off(dcp);
+	dcp_ext272_step(x, "run-off", run_ret);
+	if (!run_ret)
+		pwr_ret = dcp_ext272_power_down(dcp, true);
+	dcp_ext272_gates_log(dcp, "after ext idle teardown");
+	if (stop_ret || run_ret || pwr_ret) {
+		x->running = false;
+		dev_warn(dcp->dev,
+			 "dcpext idle: ext272 stop failed (stop=%d run=%d pwr=%d cold=%d status=%#x);%s\n",
+			 stop_ret, run_ret, pwr_ret, x->cold, status, x->steps);
+		return stop_ret ?: (run_ret ?: pwr_ret);
+	}
+	dev_dbg(dcp->dev, "dcpext idle: ext272 stop status %#x;%s\n", status, x->steps);
+	return 0;
+}
+
+/*
+ * Runtime idle wake for native T6030/T6031 27.2 external pipes.
+ * Caller holds ext_idle_lock and owns dcp_s2r_find_darts()/dcp_s2r_put_darts().
+ * Raises PMGR domains and restores DARTs FIRST, then restarts RTKit/RUN.
+ */
+static int dcp_ext272_ext_idle_wake(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	const char *step = "state";
+	int ret;
+
+	if (!x || dcp->external || !x->running || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
+		return -ENODEV;
+	x->steps_len = 0;
+	x->steps[0] = '\0';
+	x->steps_start = ktime_get();
+
+	step = "power-on";
+	if (x->powered_off) {
+		ret = dcp_ext272_power_up(dcp, true);
+		if (ret)
+			goto lost;
+	}
+	step = "DART";
+	if (x->dart) {
+		ret = dcp_ext272_dart_on(x->dart);
+		x->dart = NULL;
+		if (ret) {
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			goto lost;
+		}
+	}
+	if (x->disp_dart) {
+		ret = dcp_ext272_dart_on(x->disp_dart);
+		x->disp_dart = NULL;
+		if (ret) {
+			dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+			goto lost;
+		}
+	}
+	step = "PMP";
+	ret = dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS);
+	if (ret)
+		goto lost;
+	ret = dcp_ext272_rtkit_restart(dcp, &step);
+	if (ret)
+		goto lost;
+	x->stopped = false;
+	x->cold = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	if (x->rpcs_sent) {
+		x->rpcs_sent = false;
+		step = "wake-rpcs";
+		ret = dcp_ext272_step(x, "A550-wake", iomfb_v27_sleep_rpc(dcp, true, true));
+		if (!ret)
+			ret = dcp_ext272_wake_cycle(dcp, false, true);
+		if (!ret)
+			ret = dcp_ext272_step(x, "A539",
+					      iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
+		if (!ret)
+			ret = dcp_ext272_step(x, "A534(1)",
+					      iomfb_v27_sleep_rpc(dcp, false, true));
+		if (!ret)
+			ret = dcp_ext272_step(x, "A115(1)", iomfb_v27_sleep_a115(dcp, true));
+		if (!ret)
+			ret = dcp_ext272_step(x, "settle",
+					      iomfb_queue_settle(dcp, msecs_to_jiffies(1000)));
+		if (ret) {
+			if (!x->stopped) {
+				dcp_s2r_cpu_stop(dcp);
+				x->stopped = true;
+				WRITE_ONCE(dcp->s2r_fw_down, true);
+			}
+			goto lost;
+		}
+	}
+	WRITE_ONCE(dcp->mode_state.valid, false);
+	WRITE_ONCE(dcp->ext272_pipe_off, true);
+	dcp_ext272_gates_log(dcp, "after ext idle wake");
+	dev_dbg(dcp->dev, "dcpext idle: ext272 woke%s\n", x->steps);
+	return 0;
+lost:
+	x->running = false;
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
+	dcp_ext272_gates_log(dcp, "after failed ext idle wake");
+	dev_err(dcp->dev, "dcpext idle: ext272 wake failed at %s: %d;%s\n",
+		step, ret, x->steps);
+	return ret;
+}
+
 static int dcp_ext272_suspend(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 	void __iomem *control;
-	unsigned int busy;
-	u32 status = 0, run;
-	bool idle;
+	u32 status = 0;
 	int ret = 0;
+
+	if (!dcp->external && dcp->ext_idle_initialized) {
+		ret = __dcp_ext_idle_suspend(dcp, true);
+		if (ret)
+			return ret;
+		if (dcp_ext272_ext_idle_dark(dcp) || dcp_ext_idle_failed_dark(dcp)) {
+			if (!x->idle_dark) {
+				cancel_delayed_work_sync(&dcp->ext_plug_wq);
+				WRITE_ONCE(dcp->ext_plug_wait, false);
+				WRITE_ONCE(dcp->ext_relinking, false);
+				dcp_disable_typec_work(dcp, false);
+				dcp_s2r_hdmi_irq_disable(dcp);
+				dcp_typec_route_park(dcp);
+				x->idle_dark = true;
+			}
+			device_set_wakeup_path(dcp->dev);
+			return 0;
+		}
+	}
 
 	/* Never started, unbound, or left stopped by a resume that failed: as it is. */
 	if (!x->running || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
@@ -685,7 +1180,7 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 		dcp_edr_tick_stop(dcp);
 	}
 	dcp_ext272_gates_log(dcp, "before the calls");
-	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk) ||
+	if (READ_ONCE(dcp->crashed) || !dcp_ext272_rtkit_live(dcp) ||
 	    !(readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
 		ret = dcp_ext272_step(x, "live", -EHOSTDOWN);
 		goto cold;
@@ -705,34 +1200,12 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 			ret = dcp_ext272_step(x, "A550", iomfb_v27_sleep_rpc(dcp, true, false));
 		if (ret)
 			goto cold;
-		/* What the firmware sends after A550 is answered before the idle. */
-		usleep_range(5000, 6000);
-		ret = read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
+		ret = dcp_ext272_channels_wait(dcp);
 		if (dcp_ext272_step(x, "channels", ret))
 			goto cold;
 	}
-	busy = dcp_ext272_busy(dcp, 250);
-	if (busy)
-		dev_warn(dcp->dev, "ext272: endpoint %#x has a command unanswered; idling anyway\n",
-			 busy);
-	dcp_ext272_drain(dcp);
-	ret = apple_rtkit_idle(dcp->rtk);
-	if (ret) {
-		/* Answer what it still has queued, and ask once more. */
-		apple_rtkit_poll(dcp->rtk);
-		msleep(30);
-		ret = apple_rtkit_idle(dcp->rtk);
-	}
-	if (dcp_ext272_step(x, "idle", ret))
+	if (dcp_ext272_rtkit_idle_stop(dcp, &status))
 		goto cold;
-	dcp_ext272_gates_log(dcp, "after the idle acks");
-	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
-				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
-	dcp_ext272_step(x, "cpu-idle", ret);
-	/* RX off, then RUN off twice, as macOS. */
-	apple_rtkit_mailbox_off(dcp->rtk);
-	dcp_ext272_drain(dcp);
-	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;
 	WRITE_ONCE(dcp->s2r_fw_down, true);
 	goto teardown;
@@ -740,11 +1213,10 @@ cold:
 	dcp_ext272_stop_cold(dcp);
 	WRITE_ONCE(dcp->s2r_fw_down, true);
 teardown:
-	ret = readl_poll_timeout(control, run, !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10,
-				 10000);
+	ret = dcp_ext272_wait_run_off(dcp);
 	dcp_ext272_step(x, "run-off", ret);
 	if (!ret && READ_ONCE(ext272_power_off))
-		dcp_ext272_power_down(dcp);
+		dcp_ext272_power_down(dcp, false);
 	dcp_ext272_gates_log(dcp, "after the teardown");
 	dev_info(dcp->dev, "TEST ext272 stop%s: status %#x at the idle;%s\n",
 		 x->cold ? " (cold)" : "", status, x->steps);
@@ -753,98 +1225,53 @@ teardown:
 	return 0;
 }
 
-/*
- * Back from its stop, whether the sleep happened or was given up: the domains up, the DART
- * back, then the firmware restarted warm once the PMP has acknowledged its request again. One
- * that does not come back stays stopped, RUN off, until reboot; the next sleep leaves it so.
- */
-/*
- * Match macOS 27.2's single stop/restart cycle after A550-wake (as on J516s internal
- * dcp_v27_early_rtkit_cycle() and T6050 external dcp_v27_rtkit_cycle()) so A539,
- * A534(1), A115(1) and the subsequent hotplug run in a fresh firmware session.
- */
-static int dcp_ext272_wake_cycle(struct apple_dcp *dcp)
-{
-	struct dcp_ext272 *x = dcp->ext272;
-	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
-	u32 status = 0, run;
-	bool idle;
-	int ret;
-
-	ret = dcp_ext272_step(x, "cyc-settle", iomfb_queue_settle(dcp, msecs_to_jiffies(250)));
-	if (ret)
-		return ret;
-	usleep_range(5000, 6000);
-	ret = read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
-	if (dcp_ext272_step(x, "cyc-ch", ret))
-		return ret;
-	if (!dcp->external)
-		dcp_s2r_ext_quiesce_endpoints(dcp);
-	dcp_ext272_drain(dcp);
-	ret = apple_rtkit_idle(dcp->rtk);
-	if (ret) {
-		apple_rtkit_poll(dcp->rtk);
-		msleep(30);
-		ret = apple_rtkit_idle(dcp->rtk);
-	}
-	if (dcp_ext272_step(x, "cyc-idle", ret))
-		return ret;
-	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
-				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
-	dcp_ext272_step(x, "cyc-cpu", ret);
-	apple_rtkit_mailbox_off(dcp->rtk);
-	dcp_ext272_drain(dcp);
-	dcp_s2r_cpu_stop(dcp);
-	x->stopped = true;
-	WRITE_ONCE(dcp->s2r_fw_down, true);
-	ret = readl_poll_timeout(control, run, !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10,
-				 10000);
-	if (dcp_ext272_step(x, "cyc-run", ret))
-		return ret;
-	ret = dcp_ext272_power_down(dcp);
-	if (ret)
-		return ret;
-	ret = dcp_ext272_step(x, "cyc-pwr", dcp_ext272_power_up(dcp));
-	if (ret)
-		return ret;
-	if (x->dart) {
-		ret = dcp_ext272_step(x, "cyc-dart", apple_dart_v27_cycle_on(x->dart));
-		x->dart = NULL;
-		if (ret)
-			return ret;
-	}
-	if (x->disp_dart) {
-		ret = dcp_ext272_step(x, "cyc-ddart", apple_dart_v27_cycle_on(x->disp_dart));
-		x->disp_dart = NULL;
-		if (ret)
-			return ret;
-	}
-	ret = dcp_ext272_step(x, "cyc-pmp", dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS));
-	if (ret)
-		return ret;
-	dcp_s2r_forget_crash(dcp);
-	iomfb_v27_idle_cache_reset(dcp);
-	iomfb_opaque_x_restarted(dcp);
-	ret = dcp_ext272_step(x, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
-	if (ret)
-		return ret;
-	writel(readl(control) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
-	ret = dcp_ext272_step(x, "cyc-boot", apple_rtkit_boot(dcp->rtk));
-	if (ret) {
-		dcp_s2r_cpu_stop(dcp);
-		return ret;
-	}
-	x->stopped = false;
-	WRITE_ONCE(dcp->s2r_fw_down, false);
-	return 0;
-}
-
 static int dcp_ext272_resume(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
-	void __iomem *control;
 	const char *step;
 	int ret = 0;
+
+	if (x->idle_dark) {
+		if (pm_dark_wake()) {
+			x->dark_held = true;
+			dev_info(dcp->dev, "dark wake: ext272 idle pipe stays off\n");
+			return 0;
+		}
+		x->dark_held = false;
+		x->idle_dark = false;
+		if (!dcp->external) {
+			bool hpd = false;
+
+			dcp_typec_route_unpark(dcp);
+			if (!dcp_ext_idle_failed_dark(dcp) &&
+			    !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+			    !READ_ONCE(dcp->active_typec_route)) {
+				if (pm_resume_via_firmware() &&
+				    (dcp->external_native || dcp->fixed_phy))
+					dcp_fabric_hdmi_reinit(dcp,
+							       "after sleep while ext272 idle");
+				hpd = !READ_ONCE(dcp->hdmi_yielded) &&
+				      dcp_fixed_hdmi_hpd_level(dcp) > 0;
+			}
+			if (!READ_ONCE(dcp->typec_work_enabled))
+				dcp_enable_typec_work(dcp);
+			if (hpd && !dcp_ext_idle_wake(dcp)) {
+				WRITE_ONCE(dcp->ext_relinking, true);
+				WRITE_ONCE(dcp->ext_plug_wait, true);
+				scoped_guard(mutex, &dcp->hpd_mutex) {
+					dcp->dptxport[0].connected = false;
+					dcp->dptxport[1].connected = false;
+				}
+				dcp_fixed_hdmi_reconnect(dcp, false);
+				if (READ_ONCE(dcp->ext_plug_wait))
+					mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq,
+							 msecs_to_jiffies(EXT272_PLUG_MS));
+			}
+			dcp_s2r_hdmi_irq_enable(dcp);
+			dcp_fabric_hdmi_converter_idle(dcp);
+		}
+		return 0;
+	}
 
 	if (!x->running || !x->stopped || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
 		return 0;
@@ -861,22 +1288,21 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 		return 0;
 	}
 	x->dark_held = false;
-	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	step = "power-on";
 	if (x->powered_off) {
-		ret = dcp_ext272_power_up(dcp);
+		ret = dcp_ext272_power_up(dcp, false);
 		if (ret)
 			goto lost;
 	}
 	step = "DART";
 	if (x->dart) {
-		ret = apple_dart_v27_cycle_on(x->dart);
+		ret = dcp_ext272_dart_on(x->dart);
 		x->dart = NULL;
 		if (ret)
 			goto lost;
 	}
 	if (x->disp_dart) {
-		ret = apple_dart_v27_cycle_on(x->disp_dart);
+		ret = dcp_ext272_dart_on(x->disp_dart);
 		x->disp_dart = NULL;
 		if (ret)
 			goto lost;
@@ -885,25 +1311,12 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	ret = dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS);
 	if (ret)
 		goto lost;
-	step = "RTKit";
-	if (x->cold)
-		iomfb_reset_transport(dcp);
 	x->steps_len = 0;
 	x->steps[0] = '\0';
 	x->steps_start = ktime_get();
-	dcp_s2r_forget_crash(dcp);
-	iomfb_v27_idle_cache_reset(dcp);
-	iomfb_opaque_x_restarted(dcp);
-	ret = apple_rtkit_warm_restart(dcp->rtk);
+	ret = dcp_ext272_rtkit_restart(dcp, &step);
 	if (ret)
 		goto lost;
-	writel(readl(control) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
-	step = "boot";
-	ret = apple_rtkit_boot(dcp->rtk);
-	if (ret) {
-		dcp_s2r_cpu_stop(dcp);
-		goto lost;
-	}
 	x->stopped = false;
 	x->cold = false;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
@@ -912,7 +1325,7 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 		step = "wake-rpcs";
 		ret = dcp_ext272_step(x, "A550-wake", iomfb_v27_sleep_rpc(dcp, true, true));
 		if (!ret)
-			ret = dcp_ext272_wake_cycle(dcp);
+			ret = dcp_ext272_wake_cycle(dcp, true, false);
 		if (!ret)
 			ret = dcp_ext272_step(x, "A539",
 					      iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
@@ -945,7 +1358,7 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 		    !READ_ONCE(dcp->active_typec_route)) {
 			bool hpd = !READ_ONCE(dcp->hdmi_yielded) &&
-				   gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+				   dcp_fixed_hdmi_hpd_level(dcp) > 0;
 
 			if (hpd) {
 				WRITE_ONCE(dcp->ext_relinking, true);
@@ -969,6 +1382,8 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 		 * disabled: down again if no display is attached.
 		 */
 		dcp_fabric_hdmi_converter_idle(dcp);
+		if (dcp_ext272_ext_idle_capable(dcp))
+			dcp_ext_idle_kick(dcp);
 	}
 	dcp_ext272_gates_log(dcp, "after the restart");
 	dev_info(dcp->dev, "TEST ext272: firmware restarted warm (%s)%s\n",
@@ -1000,13 +1415,18 @@ static void dcp_ext272_dark_finish(struct apple_dcp *dcp)
 
 	if (!x || !x->dark_held || pm_dark_wake())
 		return;
-	dev_info(dcp->dev, "dark wake over without a resume: restarting firmware\n");
+	dev_info(dcp->dev, "dark wake over without a resume: %s\n",
+		 x->idle_dark ? "restoring idle hotplug monitors" : "restarting firmware");
 	dcp_ext272_resume(dcp);
 }
 #else
 static int dcp_ext272_init_native(struct apple_dcp *dcp) { return 0; }
 static void dcp_ext272_mark_running(struct apple_dcp *dcp) {}
 static void dcp_ext272_unbind_native(struct apple_dcp *dcp) {}
+static bool dcp_ext272_ext_idle_capable(struct apple_dcp *dcp) { return false; }
+static bool dcp_ext272_ext_idle_dark_locked(struct apple_dcp *dcp) { return false; }
+static int dcp_ext272_ext_idle_off(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
+static int dcp_ext272_ext_idle_wake(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
 static int dcp_ext272_probe(struct apple_dcp *dcp)
 {
 	dev_err(dcp->dev, "TEST ext272: needs CONFIG_APPLE_SOC_SLEEP\n");
