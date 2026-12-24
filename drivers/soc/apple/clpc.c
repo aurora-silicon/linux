@@ -676,12 +676,11 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 /**
  * apple_clpc_smc_profile() - Sample the platform profile for an SMC
  * @smc: SMC node referenced by the provider
- * @high_power: On success, whether the provider offers performance mode
  *
  * Return: The active platform profile, or -ENODEV without a registered
  * profile. The caller may sleep. No provider reference survives the lookup.
  */
-int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
+int apple_clpc_smc_profile(const struct device_node *smc)
 {
 	struct apple_clpc *clpc;
 
@@ -690,10 +689,8 @@ int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
 
 	guard(mutex)(&apple_clpc_clients_lock);
 	list_for_each_entry(clpc, &apple_clpc_providers, list)
-		if (clpc->smc_np == smc && clpc->profile_registered) {
-			*high_power = clpc->high_power;
+		if (clpc->smc_np == smc && clpc->profile_registered)
 			return READ_ONCE(clpc->profile);
-		}
 
 	return -ENODEV;
 }
