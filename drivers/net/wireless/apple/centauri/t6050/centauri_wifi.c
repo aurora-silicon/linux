@@ -661,10 +661,25 @@ static void ps_note(struct centauri_t6050_wifi *wifi,
 		    struct centauri_wifi_ps_window *window, unsigned int frames,
 		    bool unicast);
 
+/* Post the data RX buffer of @cookie in slot @post of ring 12. */
+static void data_rx_repost(struct centauri_t6050_wifi *wifi, u16 post,
+			   u16 cookie)
+{
+	u8 *descriptor = wifi->a.window + 0x520000 + post * 16;
+	u32 buffer = DATA_RX_BUFFER + (cookie - 1) * 4096;
+
+	put_unaligned_le32(1 | (4096 << 8), descriptor);
+	put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
+	put_unaligned_le32(cookie, descriptor + 12);
+	wifi->data_rx_reposted++;
+}
+
 /*
- * Take up to @budget frames off the data RX completion ring and post their
- * buffers back. With @napi the frames go to @frames for GRO; without (the
- * interface is down) they are dropped. Caller holds data_rx_lock.
+ * Take up to @budget entries off the data RX completion ring and post their
+ * buffers back. A bad entry is counted and skipped; its buffer goes back too
+ * if the entry names one of this ring. With @napi the frames go to @frames for
+ * GRO; without (the interface is down) they are dropped. Caller holds
+ * data_rx_lock.
  */
 static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 			   struct napi_struct *napi, int budget,
@@ -694,25 +709,34 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 		u8 *completion = wifi->a.window + 0x240000 + tail * 32;
 		u32 header = get_unaligned_le32(completion);
 		u32 info = get_unaligned_le32(completion + 4);
+		u32 status = get_unaligned_le32(completion + 8);
 		u16 cookie = info & 0xffff, length = info >> 16;
 		u16 next = (post + 1) % DATA_RX_SLOTS;
-		u8 *packet, *descriptor;
-		u32 buffer;
+		bool owned = (header >> 16) == 12 && cookie &&
+			     cookie < DATA_RX_SLOTS;
+		u8 *packet;
 
-		if ((header >> 16) != 12 || !cookie ||
-		    cookie > (DATA_RX_SLOTS - 1) || length > 4096 ||
-		    get_unaligned_le32(completion + 8)) {
+		/* No free slot for the buffer: the entry waits, good or bad. */
+		if (owned && next == index_read(wifi, 1, 12)) {
+			stopped_early = true;
+			break;
+		}
+		if (!owned || length > 4096 || status) {
 			wifi->data_rx_bad++;
-			stopped_early = true;
-			break;
+			wifi->netdev->stats.rx_errors++;
+			dev_warn_ratelimited(&wifi->control->pdev->dev,
+					     "Wi-Fi data RX bad completion: ring=%u cookie=%u len=%u status=%#x\n",
+					     header >> 16, cookie, length,
+					     status);
+			if (owned) {
+				data_rx_repost(wifi, post, cookie);
+				post = next;
+			}
+			tail = (tail + 1) % DATA_RX_SLOTS;
+			processed++;
+			continue;
 		}
-
-		if (next == index_read(wifi, 1, 12)) {
-			stopped_early = true;
-			break;
-		}
-		buffer = DATA_RX_BUFFER + (cookie - 1) * 4096;
-		packet = wifi->a.window + buffer;
+		packet = wifi->a.window + DATA_RX_BUFFER + (cookie - 1) * 4096;
 
 		wifi->data_rx_received++;
 		if (deliver) {
@@ -740,11 +764,7 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 		} else {
 			wifi->netdev->stats.rx_dropped++;
 		}
-		descriptor = wifi->a.window + 0x520000 + post * 16;
-		put_unaligned_le32(1 | (4096 << 8), descriptor);
-		put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
-		put_unaligned_le32(cookie, descriptor + 12);
-		wifi->data_rx_reposted++;
+		data_rx_repost(wifi, post, cookie);
 		tail = (tail + 1) % DATA_RX_SLOTS;
 		post = next;
 		processed++;
@@ -831,6 +851,57 @@ static void data_tx_doorbell(struct centauri_t6050_wifi *wifi)
 }
 
 /*
+ * Take one TX completion of ring 25. A bad one is counted and skipped; busy
+ * slots it names are given up as failed. Caller holds data_tx_lock.
+ */
+static void data_tx_complete(struct centauri_t6050_wifi *wifi, const u8 *entry)
+{
+	u16 cookie = get_unaligned_le16(entry + 4);
+	u16 count = get_unaligned_le16(entry + 9);
+	u8 status = entry[12];
+	unsigned int first, i;
+	bool owned;
+
+	if (!data_tx_completion_span(cookie, count, entry[1], &first, &count)) {
+		wifi->data_tx_bad++;
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Wi-Fi data TX bad completion: cookie=%u count=%u flags=%#x status=%#x\n",
+				     cookie, count, entry[1], status);
+		return;
+	}
+	for (i = 0; i < count; i++)
+		if (!wifi->data_tx_busy[(first + i) % DATA_TX_SLOTS])
+			break;
+	owned = i == count;
+	if (owned) {
+		if (count > 1)
+			wifi->data_tx_coalesced++;
+		wifi->data_tx_completed_at = jiffies;
+	} else {
+		wifi->data_tx_bad++;
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Wi-Fi data TX unexpected slot state: first=%u count=%u status=%#x\n",
+				     first, count, status);
+	}
+	for (i = 0; i < count; i++) {
+		unsigned int slot = (first + i) % DATA_TX_SLOTS;
+
+		if (!wifi->data_tx_busy[slot])
+			continue;
+		wifi->data_tx_completed++;
+		if (owned && (status == 0 || status == 0x83)) {
+			wifi->netdev->stats.tx_packets++;
+			wifi->netdev->stats.tx_bytes +=
+				wifi->data_tx_length[slot];
+		} else {
+			wifi->data_tx_failed++;
+			wifi->netdev->stats.tx_errors++;
+		}
+		wifi->data_tx_busy[slot] = false;
+	}
+}
+
+/*
  * Reap the TX completions, then post the queued frames that fit. With @defer
  * the doorbell waits for the next run, which the stack promises when it says
  * more frames follow (netdev_xmit_more()). Caller holds data_tx_lock. Every
@@ -841,7 +912,7 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 {
 	u16 head, tail, post;
 	unsigned int budget = DATA_TX_SLOTS;
-	bool posted = false, completed = false, stopped_early = false;
+	bool posted = false, completed = false;
 
 	if (drained)
 		*drained = false;
@@ -856,53 +927,15 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer,
 	dma_rmb();
 	while (tail != head && budget--) {
 		u8 *entry = wifi->a.window + 0x200000 + tail * 32;
-		u16 ring = get_unaligned_le32(entry) >> 16;
-		u16 cookie = get_unaligned_le16(entry + 4);
-		u16 count = get_unaligned_le16(entry + 9);
-		u8 status = entry[12];
 
-		if (ring == 25) {
-			unsigned int first, i;
-
-			if (!data_tx_completion_span(cookie, count, entry[1],
-						     &first, &count)) {
-				wifi->data_tx_bad++;
-				stopped_early = true;
-				break;
-			}
-			for (i = 0; i < count; i++)
-				if (!wifi->data_tx_busy[(first + i) %
-							DATA_TX_SLOTS])
-					break;
-			if (i != count) {
-				wifi->data_tx_bad++;
-				stopped_early = true;
-				break;
-			}
-			if (count > 1)
-				wifi->data_tx_coalesced++;
-			wifi->data_tx_completed_at = jiffies;
-			for (i = 0; i < count; i++) {
-				unsigned int slot = (first + i) % DATA_TX_SLOTS;
-
-				wifi->data_tx_completed++;
-				if (status == 0 || status == 0x83) {
-					wifi->netdev->stats.tx_packets++;
-					wifi->netdev->stats.tx_bytes +=
-						wifi->data_tx_length[slot];
-				} else {
-					wifi->data_tx_failed++;
-					wifi->netdev->stats.tx_errors++;
-				}
-				wifi->data_tx_busy[slot] = false;
-			}
-		}
+		if (get_unaligned_le32(entry) >> 16 == 25)
+			data_tx_complete(wifi, entry);
 		tail = (tail + 1) % 2048;
 		completed = true;
 	}
 	if (completed)
 		index_write(wifi, 2, 192, tail);
-	if (drained && !stopped_early && tail == head)
+	if (drained && tail == head)
 		*drained = true;
 	budget = DATA_TX_SLOTS - 1;
 	while (data_tx_open(wifi) && budget--) {
