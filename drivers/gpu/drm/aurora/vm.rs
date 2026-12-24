@@ -242,7 +242,7 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
 
 /// Maximum TA/FS ring entries a single Classic render pass can append.
 pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
-pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 3;
+pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 4;
 
 const _: () = {
     assert!(CLASSIC_RENDER_SLOTS >= 16);
@@ -251,6 +251,7 @@ const _: () = {
         R_PASS_BASE_GVA + (CLASSIC_RENDER_SLOTS as u64) * R_PASS_STRIDE_GVA <= 0x70_6000_0000
     );
     assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
+    assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_FS_RING_ENTRIES as usize) < 0x100);
 };
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
