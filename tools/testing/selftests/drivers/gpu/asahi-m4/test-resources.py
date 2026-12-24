@@ -533,8 +533,8 @@ pub mod g16 {
                 device::Device,
                 driver::AsahiDrmDevice,
                 g16::{budget::Budget, object::Factory, pools::{PbEpoch, Pools}, slots::Slots, vm::{MockVm, VmState}},
-                sync::{Arc, CondVar, Mutex, SetOnce},
-                EINVAL, KVec, Result,
+                sync::{Arc, CondVar, CondVarTimeoutResult, Mutex, SetOnce},
+                E2BIG, EBUSY, EINVAL, EIO, ERESTARTSYS, GFP_KERNEL, KVec, Result,
             };
             use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -571,6 +571,8 @@ pub mod g16 {
                 closed: AtomicBool,
                 active_render_passes: AtomicU32,
                 render_idle_since_ns: AtomicU64,
+                factory: Factory,
+                budget: Arc<Budget>,
                 shared: Arc<Shared>,
             }
             impl Standby {
@@ -591,6 +593,8 @@ pub mod g16 {
                         closed: AtomicBool::new(false),
                         active_render_passes: AtomicU32::new(0),
                         render_idle_since_ns: AtomicU64::new(0),
+                        factory: Factory,
+                        budget: Budget::new().unwrap(),
                         shared,
                     }
                 }
@@ -644,6 +648,8 @@ pub mod g16 {
                     closed: AtomicBool::new(false),
                     active_render_passes: AtomicU32::new(credits),
                     render_idle_since_ns: AtomicU64::new(0),
+                    factory: Factory,
+                    budget: Budget::new().unwrap(),
                     shared: shared.clone(),
                 }, 0).unwrap();
                 let (vm, released) = MockVm::tracked(cache.clone());
@@ -821,6 +827,194 @@ pub mod g16 {
                 cache.closed.store(true, Ordering::Release);
                 cache.release_reserved(1, 512);
                 assert_eq!(cache.standby.lock().epochs.len(), 0);
+            }
+
+            std::thread_local! {
+                // Runs in `Cache::prepare()`'s reservation loop with the pool unlocked, before it allocates.
+                static ON_ALLOC: core::cell::RefCell<Option<Box<dyn FnMut(&Cache)>>> =
+                    const { core::cell::RefCell::new(None) };
+            }
+            #[derive(Default)]
+            struct Status(AtomicU32);
+            impl Status {
+                fn get(&self) -> u32 {
+                    self.0.load(Ordering::Acquire)
+                }
+            }
+            impl Cache {
+                fn on_alloc(&self) {
+                    ON_ALLOC.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(self);
+                        }
+                    });
+                }
+                /// The reservation loop of the production `Cache::prepare()`.
+                fn prepare_standby(
+                    &self,
+                    vm: &Arc<VmState>,
+                    vm_status: &Status,
+                    render: bool,
+                    render_count: u32,
+                    target_heap_blocks: u32,
+                ) -> Result {
+                    __PREPARE_STANDBY__
+                    Ok(())
+                }
+            }
+
+            fn pool_of(epochs: usize, reserved: u32) -> Arc<Cache> {
+                let shared = Arc::new(Shared::default(), 0).unwrap();
+                let cache = Arc::new(Cache::test_new(shared), 0).unwrap();
+                let vm = crate::resources::vm(342);
+                let mut res = Budget::try_reserve(&cache.budget, epochs as u32).unwrap();
+                // `Cache::new()` allocates room for every permit.
+                cache.standby.lock().epochs =
+                    KVec::with_capacity(crate::g16::budget::LIMIT as usize, 0).unwrap();
+                for _ in 0..epochs {
+                    let credit = res.take().unwrap();
+                    let epoch = PbEpoch::new_for(&Factory, &vm, credit, Some(512)).unwrap();
+                    cache.standby.lock().push_epoch(epoch);
+                }
+                cache.standby.lock().add_reserved(512, reserved);
+                cache
+            }
+
+            fn reserve(cache: &Cache, count: u32) -> Result {
+                let vm = crate::resources::vm(341);
+                cache.prepare_standby(&vm, &Status::default(), true, count, 512)
+            }
+
+            fn wait_until(what: &str, done: impl Fn() -> bool) {
+                let start = std::time::Instant::now();
+                while !done() {
+                    assert!(start.elapsed().as_secs() < 5, "{what}");
+                    std::thread::yield_now();
+                }
+            }
+
+            #[test]
+            fn multi_render_reservation_finishes_while_surplus_is_trimmed() {
+                // 100 reserved, 7 surplus: 8 renders are one epoch short, and each trimmed epoch
+                // takes the place of the one just allocated.
+                let cache = pool_of(107, 100);
+                let mut passes = 0;
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    assert!(passes <= 8, "prepare lost epochs to the trim");
+                    let mut s = cache.standby.lock();
+                    if s.epochs.len() > (s.reserved as usize).max(SPARE_EPOCHS) {
+                        drop(s.pop_evictable(None));
+                    }
+                })));
+                reserve(&cache, 8).unwrap();
+                ON_ALLOC.set(None);
+                let s = cache.standby.lock();
+                assert_eq!((s.reserved, s.reserved_for(512), s.epochs.len()), (108, 108, 108));
+            }
+
+            // The mock tracks an epoch's mapping per thread: only the second submission, which
+            // creates and drops none, runs on another one.
+            #[test]
+            fn waiting_for_standby_room_holds_no_fresh_epochs() {
+                let cache = pool_of(156, 156);
+                let mut passes = 0;
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    if passes == 1 {
+                        // Another submission takes the room while this one allocates its epochs.
+                        cache.standby.lock().add_reserved(512, 1);
+                    }
+                })));
+                std::thread::scope(|scope| {
+                    let (standby, budget) = (&cache.standby, &cache.budget);
+                    let other = scope.spawn(|| {
+                        wait_until("prepare must wait for room", || standby.lock().waiters == 1);
+                        let free = Budget::try_reserve(budget, 100).is_ok();
+                        cache.release_reserved(1, 512);
+                        free
+                    });
+                    reserve(&cache, 100).unwrap();
+                    assert!(other.join().unwrap(), "prepare waited with fresh epochs");
+                });
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 256);
+            }
+
+            #[test]
+            fn waiting_for_permits_holds_no_fresh_epochs() {
+                let cache = pool_of(107, 100);
+                let rest = Arc::new(Mutex::new(None), 0).unwrap();
+                let (mut passes, hook_rest) = (0, rest.clone());
+                ON_ALLOC.set(Some(Box::new(move |cache: &Cache| {
+                    passes += 1;
+                    if passes == 1 {
+                        // Makes the first allocation fall one epoch short.
+                        drop(cache.standby.lock().pop_evictable(None));
+                    } else if passes == 2 {
+                        // Another submission takes the other permits: 106 in the pool, 1 fresh.
+                        *hook_rest.lock() = Some(Budget::try_reserve(&cache.budget, 149).unwrap());
+                    }
+                })));
+                std::thread::scope(|scope| {
+                    let other = scope.spawn(|| {
+                        wait_until("the other submission must run", || rest.lock().is_some());
+                        let start = std::time::Instant::now();
+                        let mut free = false;
+                        while !free && start.elapsed().as_secs() < 2 {
+                            free = Budget::try_reserve(&cache.budget, 1).is_ok();
+                            std::thread::yield_now();
+                        }
+                        drop(rest.lock().take());
+                        free
+                    });
+                    reserve(&cache, 8).unwrap();
+                    assert!(other.join().unwrap(), "prepare waited with fresh epochs");
+                });
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 108);
+            }
+
+            #[test]
+            fn failed_reservation_frees_fresh_epochs() {
+                let cache = pool_of(10, 10);
+                ON_ALLOC.set(Some(Box::new(|cache: &Cache| {
+                    cache.closed.store(true, Ordering::Release);
+                })));
+                assert_eq!(reserve(&cache, 4), Err(EIO));
+                ON_ALLOC.set(None);
+                assert_eq!(cache.standby.lock().reserved, 10);
+                assert!(Budget::try_reserve(&cache.budget, 246).is_ok());
+            }
+
+            #[test]
+            fn reservation_replaces_unreserved_epochs_of_another_heap_size() {
+                let cache = pool_of(4, 1);
+                let vm = crate::resources::vm(341);
+                cache.prepare_standby(&vm, &Status::default(), true, 2, 1024).unwrap();
+                let s = cache.standby.lock();
+                assert_eq!((s.reserved_for(512), s.reserved_for(1024)), (1, 2));
+                assert!(s.bound_count(512) + s.bound_count(0) + s.bound_count(1024) >= 3);
+            }
+
+            #[test]
+            fn reserve_with_keeps_unneeded_fresh_epochs_and_changes_nothing_when_short() {
+                let cache = pool_of(3, 2);
+                let vm = crate::resources::vm(343);
+                let budget = crate::g16::budget::Budget::new().unwrap();
+                let mut res = crate::g16::budget::Budget::reserve(&budget, 4).unwrap();
+                let mut fresh = KVec::new();
+                let mut s = cache.standby.lock();
+                assert_eq!(s.reserve_with(&mut fresh, 512, 3), 2);
+                for _ in 0..4 {
+                    let credit = res.take().unwrap();
+                    let epoch = PbEpoch::new_for(&Factory, &vm, credit, Some(512)).unwrap();
+                    fresh.push(epoch, 0).unwrap();
+                }
+                assert_eq!(s.reserve_with(&mut fresh, 512, 6), 1);
+                assert_eq!((s.reserved, s.epochs.len(), fresh.len()), (2, 3, 4));
+                assert_eq!(s.reserve_with(&mut fresh, 512, 3), 0);
+                assert_eq!((s.reserved, s.epochs.len(), fresh.len()), (5, 5, 2));
             }
         }
     }
@@ -7117,6 +7311,16 @@ for placeholder, source_text, declaration in (
         method = method.replace('fn take_standby_for(', 'pub(crate) fn take_standby_for(', 1)
     # The host Arc wrapper uses Deref without the kernel's arbitrary self types.
     source = source.replace(placeholder, method.replace('self: &Arc<Self>', '&self'))
+standby_loop = item(item(resources_source, 'pub(crate) fn prepare(\n        self: &Arc<Self>,'),
+                    'if render {\n            if render_count > super::budget::LIMIT {')
+for old, new in (
+    ('super::budget::', 'crate::g16::budget::'),
+    ('vm.status.get()', 'vm_status.get()'),
+    ('StandbyStep::Alloc(missing) => {', 'StandbyStep::Alloc(missing) => { self.on_alloc();'),
+):
+    assert old in standby_loop, old
+    standby_loop = standby_loop.replace(old, new)
+source = source.replace('__PREPARE_STANDBY__', standby_loop)
 source = source.replace('__MAX_PB_HEAP_SIZES__', next(
     line for line in resources_source.splitlines() if line.startswith('const MAX_PB_HEAP_SIZES:')))
 source = source.replace('__SPARE_EPOCHS__', next(
