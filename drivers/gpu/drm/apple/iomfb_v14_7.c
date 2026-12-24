@@ -56,6 +56,9 @@
  */
 #define DCP_V14_CTM_SET		A(421)
 #define DCP_V14_CTM_GET		A(420)
+/* The block set and get calls, with the IDs and sizes of the other firmware. */
+#define DCP_V14_BLOCK_SET	A(119)
+#define DCP_V14_BLOCK_GET	A(120)
 
 /* The images whose method and callback layouts this file implements. */
 #define DCP_V14_FIRMWARE_UUID	"DDF38191-93B3-324A-BC8F-643006F5AC82"	/* T6030 */
@@ -266,6 +269,8 @@ struct apple_dcp_v14 {
 	bool ctm_disabled;
 	/* The firmware refused the readback: matrices are sent, not read back. */
 	bool ctm_get_refused;
+	/* Layer 0 was looked at for a leftover colour curve in this session. */
+	bool curve_checked;
 	u64 ctm_calls;
 	/* The last firmware backlight correction notification; not a nits target. */
 	u32 backlight_factor;
@@ -2690,6 +2695,61 @@ static void dcp_v14_swap_nits_done(struct apple_dcp_v14 *v14,
 }
 
 /*
+ * The panel can come up with an SDR colour curve on layer 0, which turns PQ
+ * content above about 10 nits into full white: see
+ * dcp_panel_clear_layer0_curve().  Take it off before the first PQ frame, once
+ * per firmware session.  Without an active curve this only reads.  A refusal is
+ * reported and costs the HDR picture, not the frame.
+ */
+static int dcp_v14_clear_curve_locked(struct apple_dcp_v14 *v14)
+{
+	struct dcp_iomfb_get_block_resp *resp __free(kfree) = NULL;
+	struct dcp_iomfb_set_block_req *req __free(kfree) = NULL;
+	struct dcp_iomfb_get_block_req get = {
+		.data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE),
+	};
+	static const u64 masks[] = { 7, 1 };
+	__le32 status;
+	u32 type;
+	int ret;
+
+	lockdep_assert_held(&v14->lock);
+	if (v14->curve_checked)
+		return 0;
+	v14->curve_checked = true;
+	resp = kzalloc_obj(*resp);
+	req = kzalloc_obj(*req);
+	if (!resp || !req)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&get.args, 7);
+	ret = dcp_v14_call(v14, DCP_V14_BLOCK_GET, &get, sizeof(get), resp, sizeof(*resp), 0);
+	if (!ret && resp->status)
+		ret = -EREMOTEIO;
+	if (ret)
+		goto fail;
+	type = dcp_layer0_curve_type(resp);
+	if (!type)
+		return 0;
+	for (unsigned int i = 0; i < ARRAY_SIZE(masks); i++) {
+		dcp_layer0_curve_empty(req, masks[i]);
+		status = 0;
+		ret = dcp_v14_call(v14, DCP_V14_BLOCK_SET, req, sizeof(*req),
+				   &status, sizeof(status), 0);
+		if (!ret && status)
+			ret = -EREMOTEIO;
+		if (ret)
+			goto fail;
+	}
+	dev_info(v14->dev, "cleared inherited layer-0 color curve (type %u) for panel EDR\n",
+		 type);
+	return 0;
+
+fail:
+	dev_warn(v14->dev, "layer-0 color curve not cleared: %d\n", ret);
+	return ret;
+}
+
+/*
  * Swap start, then the swap; returns once the firmware completed that swap.
  * @ctm_state, if set, carries the colour matrix to send first.
  */
@@ -2734,6 +2794,10 @@ static int dcp_v14_swap_locked_flags(struct apple_dcp_v14 *v14, const u8 *surfac
 	 * frame: present anyway, and stop sending it (ctm_disabled).
 	 */
 	dcp_v14_ctm_locked(v14, ctm_state);
+	panel_edr = dcp && dcp_v14_board_nits(v14) && !v14->external && !typec &&
+		    READ_ONCE(dcp->panel.peak_nits) > 0;
+	if (panel_edr && READ_ONCE(dcp->output_edr))
+		dcp_v14_clear_curve_locked(v14);
 	ret = dcp_v14_call_guarded(v14, A(406), start, sizeof(start), started, sizeof(started),
 				  0, dcp_v14_swap_admit, &admission);
 	if (!ret && le32_to_cpu(started[1]))
@@ -2748,8 +2812,6 @@ static int dcp_v14_swap_locked_flags(struct apple_dcp_v14 *v14, const u8 *surfac
 		    v14->timed)
 			dcp_v14_swap_timestamps(swap);
 		nits = dcp_v14_swap_nits_prepare(v14, swap, &present, &sdr_q16);
-		panel_edr = dcp && dcp_v14_board_nits(v14) && !v14->external && !typec &&
-			    READ_ONCE(dcp->panel.peak_nits) > 0;
 		dcp_v14_plan_edr(dcp, panel_edr, !!surface, nits, sdr_q16, &edr);
 		if (edr.encode)
 			dcp_v14_encode_edr(swap, &edr.wire);
@@ -3059,6 +3121,8 @@ static int dcp_v14_power_call(struct apple_dcp_v14 *v14, bool on)
 	u8 in[12] = {}, out[8] = {};
 	int ret;
 
+	/* The firmware can restore its saved curve when the panel powers on. */
+	v14->curve_checked = false;
 	put_unaligned_le64(on, in);
 	ret = dcp_v14_call(v14, A(472), in, sizeof(in), out, sizeof(out), 0);
 	if (!ret && get_unaligned_le32(out + 4))
