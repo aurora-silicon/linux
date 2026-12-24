@@ -305,8 +305,7 @@ static int dcp_tunnel_split_up_locked(struct apple_dcp *dcp)
 	return dcp->split.set_active(dcp->split.binding, true);
 }
 
-static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp,
-				       struct apple_dcp_typec_route *route);
+static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp, bool link);
 
 /*
  * A T8132 dcpext with a timed-out teardown call outstanding: link callbacks
@@ -378,9 +377,7 @@ static int dcp_t8132_crossbar_up_locked(struct apple_dcp *dcp, u32 unit)
 		dev_warn(dcp->dev, "crossbar link-up refused: no tunnel pixel clock\n");
 		return -EIO;
 	}
-	ret = dcp_t8132_tunnel_route_xbar(dcp, route);
-	if (!ret)
-		ret = dcp_dpxbar_link(route->active_xbar, true);
+	ret = dcp_t8132_tunnel_route_xbar(dcp, true);
 	if (ret) {
 		dev_warn(dcp->dev, "crossbar dpin%u link-up (source %u) failed: %d\n",
 			 route->tunnel_dpin, route->mux_index, ret);
@@ -758,9 +755,10 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
  * value. The selection holds the ATC domain and writes the mux register only
  * (dpxbar +0x30); no clock is enabled. The route's deactivation deselects it.
  */
-static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp,
-				       struct apple_dcp_typec_route *route)
+static int dcp_t8132_select_admitted(void *arg)
 {
+	struct apple_dcp *dcp = arg;
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
 	int ret;
 
 	lockdep_assert_held(&dcp->tb_lock);
@@ -772,6 +770,36 @@ static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp,
 		route->tunnel_dpin, route->mux_index, ret);
 	if (!ret)
 		route->xbar_up = true;
+	return ret;
+}
+
+static int dcp_t8132_link_admitted(void *arg)
+{
+	struct apple_dcp *dcp = arg;
+	int ret = dcp_t8132_select_admitted(dcp);
+
+	return ret ?: dcp_dpxbar_link(dcp->active_typec_route->active_xbar, true);
+}
+
+/*
+ * The provider can revoke its token before fabric detach clears the route.
+ * Serialize selection and link-up with revocation. Drop the provider lock
+ * before the DP IN handshake, which takes the same lock.
+ */
+static int dcp_t8132_tunnel_route_xbar(struct apple_dcp *dcp, bool link)
+{
+	typeof(apple_dp_tunnel_binding_call) *call;
+	int ret;
+
+	lockdep_assert_held(&dcp->tb_lock);
+	if (!dcp->tb_dpin_ctx)
+		return -ESTALE;
+	call = symbol_get(apple_dp_tunnel_binding_call);
+	if (!call)
+		return -ESTALE;
+	ret = call(dcp->tb_dpin_ctx, link ? dcp_t8132_link_admitted :
+					    dcp_t8132_select_admitted, dcp);
+	symbol_put(apple_dp_tunnel_binding_call);
 	return ret;
 }
 
@@ -821,7 +849,7 @@ int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active)
 		}
 	}
 	if (active && t8132) {
-		ret = dcp_t8132_tunnel_route_xbar(dcp, route);
+		ret = dcp_t8132_tunnel_route_xbar(dcp, false);
 		if (ret)
 			return ret;
 	}
