@@ -160,7 +160,8 @@ struct dwc3_apple {
     struct dwc3 dwc;
     struct device *dev;
     struct phy *usb2_phy;
-    const struct { bool usb2_no_susphy; } *hw;
+    const struct { bool usb2_no_susphy, ss_port; } *hw;
+    bool role_sw;
     enum dwc3_apple_state state, sleep_state, sleep_role;
     int lock;
     bool fixed_hub, shutting_down, sleep_dead, sleep_stay_stopped, sleep_hibernate, sleep_deep;
@@ -225,9 +226,18 @@ static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; as
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
-static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
-static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
-static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (void)step; assert(0); return 0; }
+static bool native_supported;
+static unsigned native_prepares;
+static bool of_machine_is_compatible(const char *name)
+{ return native_supported && !strcmp(name, "apple,j714s"); }
+static bool dwc3_apple_t6050_phy_can_sleep(struct dwc3_apple *a)
+{ (void)a; return native_supported; }
+static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step)
+{
+    assert(a == &A && step == APPLE_T6050_USB_SLEEP_PREPARE);
+    native_prepares++;
+    return -EBUSY;
+}
 static int dwc3_apple_t6050_reinit(struct dwc3_apple *a) { (void)a; assert(0); return 0; }
 static bool apple_atcphy_can_sleep_in_place(struct phy *p) { (void)p; return false; }
 static int apple_atcphy_sleep_prepare(struct phy *p) { (void)p; return -EOPNOTSUPP; }
@@ -482,7 +492,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..13");
+    puts("TAP version 13\n1..14");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -666,6 +676,36 @@ int main(void)
     other_disk.openers = 0;
     check("last close", mac_sleep(false), DEEP, 1);
     result(13, "either disk below a hub vetoes deep sleep until its last close");
+    /* The actual parameter default, with every other retention condition met. */
+    struct phy native = {0};
+    const typeof(*A.hw) ss = { .ss_port = true };
+    plug_hub(true);
+    A.hw = &ss;
+    A.role_sw = native_supported = true;
+    A.usb2_phy = &native;
+    if (!dwc3_apple_vetoes_deep(&glue_dev))
+        failed = true;
+    else
+        check("native USB default", mac_sleep(false), LIGHT, 0);
+
+    /* Permission at veto time cannot guarantee the PHY will accept PREPARE. */
+    for (int enabled = 0; enabled < 2; enabled++) {
+        t6050_sleep_keep = true;
+        if (dwc3_apple_vetoes_deep(&glue_dev))
+            failed = true;
+        t6050_sleep_keep = enabled;
+        A.sleep_deep = true;
+        native_prepares = 0;
+        if (dwc3_apple_sleep_prepare_work(&A) != -EBUSY || lost || A.sleep_stopped ||
+            A.dwc.xhci != &xhci || A.sleep_in_place || native_prepares != (unsigned)enabled)
+            failed = true;
+    }
+    t6050_sleep_keep = false;
+    if (dwc3_apple_vetoes_deep(&glue_dev))
+        check("native USB retry", mac_sleep(false), LIGHT, 0);
+    else
+        failed = true;
+    result(14, "native USB keeps the disk if opt-in is withdrawn or the PHY refuses");
     return any_failed;
 }
 '''
@@ -712,7 +752,11 @@ def main():
         "t6040_usb2_resume",
     ], ["__t6040_can_sleep_in_place", "t6040_sleep_enter_locked",
         "apple_t6040_atcphy_dp_leaves", "t6040_sleep_enter_after_dp"])
+    default = re.search(r"^static bool t6050_sleep_keep[^;]*;", glue, re.M)
+    assert default
+    program += default.group() + "\n"
     program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
+        "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
@@ -732,6 +776,12 @@ def main():
     program += TESTS
 
     mutants = {
+        "native-opt-in-default": (default.group(), "static bool t6050_sleep_keep = true;",
+                                  "not ok 14 "),
+        "native-never-asks": ("return dwc3_apple_t6050_can_keep(appledwc) &&",
+                              "return false &&", "not ok 14 "),
+        "native-ignores-refusal": ("!dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_PREPARE)",
+                                   "true", "not ok 14 "),
         "skip-descendants": ("return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);",
                              "return 0;", "not ok 13 "),
         "ignore-multiple-openers": ("disk_openers(dev_to_disk(dev)))",
