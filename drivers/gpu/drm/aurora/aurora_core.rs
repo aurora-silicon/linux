@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro and M4 or later)",
+            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro, M3 Max and M4 or later)",
         },
         hang_timeout_ms: u32 {
             default: 5000,
@@ -520,9 +520,9 @@ mod tests {
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
             g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
-        /* Soft faults are on by default on the M3, the M3 Pro and every part from the M4 on. */
+        /* Soft faults are on by default on the M3, M3 Pro, M3 Max, and every part from the M4 on. */
         for spec in chip::CHIPS.iter() {
-            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8122 | 0x6030);
+            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8122 | 0x6030 | 0x6031 | 0x6034);
             eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
         }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
@@ -1921,17 +1921,14 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5,
-         * 32 KiB on G13/G14, G15G and G15C, 48 KiB on G15S, G16G, G16S, G16C and G17P. */
+        /* Tile buffers: 128 KiB on M6 (G18G), 64 KiB on M5, 32 KiB on G13/G14, G15G and G15D,
+         * 48 KiB on G15S, G15C, G16G, G16S, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.is_hal400() {
                 131072
             } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
-            } else if c.is_tier3()
-                || (c.is_classic() && !c.classic_layout().supports_render_scs)
-                || c.chip_id == 0x8122
-            {
+            } else if c.is_tier3() || matches!(c.chip_id, 0x8122 | 0x6032) {
                 32768
             } else {
                 49152
@@ -10384,19 +10381,20 @@ mod tests {
             g15s.classic_vertex_clustering_mode(-1) => 1,
             g15s.classic_vertex_clustering_mode(0) => 0,
             g15s.classic_vertex_clustering_mode(2) => 2,
-            g15c.classic_vertex_clustering_mode(-1) => 0,
+            g15c.classic_vertex_clustering_mode(-1) => 1,
+            g15c.classic_vertex_clustering_mode(0) => 0,
             g15c.classic_vertex_clustering_mode(1) => 1,
-            g15c_30.classic_vertex_clustering_mode(-1) => 0,
+            g15c_30.classic_vertex_clustering_mode(-1) => 1,
             g15d.classic_vertex_clustering_mode(-1) => 0
         );
         assert!(cmd::classic_cluster_eligible(
             &pkt, &geo, true, 2, g15s.classic_vertex_clustering_mode(-1),
         ));
-        assert!(!cmd::classic_cluster_eligible(
+        assert!(cmd::classic_cluster_eligible(
             &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(-1),
         ));
-        assert!(cmd::classic_cluster_eligible(
-            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(1),
+        assert!(!cmd::classic_cluster_eligible(
+            &pkt, &geo, true, 4, g15c.classic_vertex_clustering_mode(0),
         ));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
@@ -10429,7 +10427,7 @@ mod tests {
             0x70_8000_0000,
             0x70_2006_0000,
             4,
-            vm::PB_HEAP_BYTES as u64,
+            vm::PB_HEAP_MAX_BYTES as u64,
         )
         .ok_or(EINVAL));
         eqs!(cl4.segment_control => 0x0028_0540, cl4.segment_index => 4, cl4.pb_pages => 0x5c);
@@ -12023,7 +12021,7 @@ mod tests {
         assert!(spec.is_classic());
         assert!(spec.is_classic_g15());
         assert!(spec.is_multicluster_host_block());
-        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_tile_buffer_bytes, 49152);
         assert_eq!(spec.max_mesh_workgroups, 0);
         assert!(!ring::render_ray(spec));
         assert_eq!(spec.classic_compute_seeds(), 32768);
@@ -12376,7 +12374,7 @@ mod tests {
         assert!(spec.is_classic());
         assert!(spec.is_classic_g15());
         assert!(spec.is_multicluster_host_block());
-        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_tile_buffer_bytes, 49152);
         assert_eq!(spec.max_mesh_workgroups, 0);
         assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
@@ -17438,6 +17436,30 @@ mod tests {
             rd32(&pp, 512 * 4 * 4) => (base + 512 * 4) as u32,
             rd32(&pp, 1024 * 4 * 4) => (base + 1024 * 4) as u32,
             rd32(&pp, 8191 * 4) => (base + 8191) as u32
+        );
+
+        /* Verify Classic G15 PB manager encoding at 2048 blocks (256 MiB / 8192 pages). */
+        let mut mgr = [0u8; 0xc0];
+        cmd::encode_classic_pb_manager(
+            &mut mgr, true, 3, 0xffff_fc20_1000_0000, 0x70_1802_0000,
+            0xffff_fc20_2000_0000, 0xffff_fc20_3000_0000, 0xffff_fc20_4000_0000,
+            PB_HEAP_MAX_BLOCKS,
+        );
+        eqs!(
+            rd32(&mgr, 0x08) => 3,
+            rd64(&mgr, 0x1c) => 0xffff_fc20_1000_0000,
+            rd64(&mgr, 0x24) => 0x70_1802_0000,
+            rd32(&mgr, 0x2c) => 0x8000,
+            rd32(&mgr, 0x30) => 8192,
+            rd32(&mgr, 0x34) => 4096,
+            rd32(&mgr, 0x38) => 2048,
+            rd64(&mgr, 0x40) => 0xffff_fc20_2000_0000,
+            rd64(&mgr, 0x48) => 0xffff_fc20_3000_0000,
+            rd32(&mgr, 0x50) => 8191,
+            rd32(&mgr, 0x54) => 0x20000,
+            rd64(&mgr, 0x60) => 0xffff_fc20_4000_0000,
+            rd32(&mgr, 0x78) => 8192,
+            rd32(&mgr, 0x7c) => 8192
         );
     }
 

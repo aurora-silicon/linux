@@ -118,7 +118,7 @@ pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
 /// Power GPU blocks via PMGR2 PSD MMIO services (`psd-sgx`, `psd-gfx1-asc`, `psd-gfx-asc`).
 pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 30;
 /// Enable Classic multi-cluster vertex clustering (mode 1: 32x32 1x utiles) by default when
-/// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster only).
+/// `classic_vertex_clustering` is `-1` (per-GPU default; G15S 2-cluster and G15C 4-cluster).
 pub(crate) const CHIP_F_DEFAULT_VERTEX_CLUSTERING: u32 = 1 << 31;
 
 /// Where the G16G Classic 27.2 firmware records on the PPL handoff page whether the GPU is
@@ -2845,9 +2845,11 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
-        /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
-        32768,
-        CHIP_F_NO_VERTEX_CLUSTERING,
+        /* 48 KiB tile buffer (stock 26B123 defaults to 32 KiB on T6031; tracked in #5976/#8175). */
+        49152,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
@@ -2879,8 +2881,11 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
-        32768,
-        CHIP_F_NO_VERTEX_CLUSTERING,
+        /* 48 KiB tile buffer (stock 26B123 defaults to 32 KiB on T6031; tracked in #5976/#8175). */
+        49152,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_DEFAULT_VERTEX_CLUSTERING,
         1,
         2,
         0x04_0800_0000,
