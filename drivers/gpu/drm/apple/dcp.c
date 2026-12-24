@@ -21724,7 +21724,7 @@ static int dcp_t6041_start_externals(bool cold)
 static int dcp_t6041_start(bool cold)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
-	int ret;
+	int ret, ext_ret;
 
 	if (!host)
 		return -ENODEV;
@@ -21733,10 +21733,12 @@ static int dcp_t6041_start(bool cold)
 	WRITE_ONCE(dcp_t6041_down, false);
 	dcp_t6041_words = false;
 	ret = dcp_t6041_start_internal(cold);
-	/* The external DCPs once the internal display runs again. */
-	if (!ret)
-		ret = dcp_t6041_start_externals(cold);
-	return ret;
+	/*
+	 * The external DCPs after the internal display, also when that failed: nothing
+	 * starts them later, as dcp_t6041_down is clear.
+	 */
+	ext_ret = dcp_t6041_start_externals(cold);
+	return ret ?: ext_ret;
 }
 
 static int dcp_t6041_ext_idle_prepare_one(struct device *dev, void *data)
@@ -21950,7 +21952,17 @@ int dcp_t6041_s2r_all(bool start)
 		return 0;
 	ret = dcp_t6041_s2r_step(DCP_S2R_FW_STOP);
 	if (ret) {
-		if (READ_ONCE(dcp_t6041_down) && dcp_t6041_s2r_step(DCP_S2R_START))
+		int err;
+
+		/*
+		 * The external DCPs stop first. If a later one or the internal one then
+		 * refuses, dcp_t6041_down stays clear, and only they need a start.
+		 */
+		if (READ_ONCE(dcp_t6041_down))
+			err = dcp_t6041_s2r_step(DCP_S2R_START);
+		else
+			err = dcp_t6041_start_externals(false);
+		if (err)
 			pr_err("apple-dcp: T6041 S2R display unwind failed\n");
 		return ret;
 	}
