@@ -1785,6 +1785,12 @@ static int t6050_usb_sleep_result(struct t6050_dp *dp)
 	return APPLE_ATCPHY_SLEEP_RESET;
 }
 
+static bool t6050_usb_sleep_supported(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6050_usb_sleep_supported);
+	return of_machine_is_compatible("apple,j714s");
+}
+
 /*
  * A native USB3 host that the steps above can take through a deep sleep: USB mode, nothing else
  * on the lanes, the controller up, and none still down from an earlier sleep. PREPARE and
@@ -1793,7 +1799,7 @@ static int t6050_usb_sleep_result(struct t6050_dp *dp)
 static bool t6050_usb_can_sleep(const struct t6050_dp *dp)
 {
 	lockdep_assert_held(&dp->lock);
-	return of_machine_is_compatible("apple,j714s") && !dp->usb_sleep_down &&
+	return t6050_usb_sleep_supported() && !dp->usb_sleep_down &&
 	       !dp->usb_sleep_reset_tried && !dp->s2idle_frozen && !dp->faulted &&
 	       dp->combo_mode == COMBO_USB && dp->usb_prepared && !dp->enabled &&
 	       !dp->cio_prepared && dp->controller_active && !dp->pipe_tunnel &&
@@ -2115,8 +2121,78 @@ static void t6050_dp_hibernation_pm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.start_fixed_calls, 1U);
 }
 
+static bool t6050_dp_test_usb_supported(void)
+{
+	return *(bool *)kunit_get_current_test()->priv;
+}
+
+static void t6050_dp_check_usb_sleep(struct kunit *test, struct t6050_dp *dp, bool can)
+{
+	bool pending = dp->usb_sleep_down || dp->usb_sleep_reset_tried;
+	int ret;
+
+	/* The veto query must not arm or clear the sleep token. */
+	dp->usb_sleep = !can;
+	KUNIT_EXPECT_EQ(test, apple_t6050_phy_usb_can_sleep(dp->dev), can);
+	KUNIT_EXPECT_EQ(test, dp->usb_sleep, !can);
+	ret = apple_t6050_phy_usb_sleep(dp->dev, APPLE_T6050_USB_SLEEP_PREPARE);
+	KUNIT_EXPECT_EQ(test, ret, can ? 0 : -EBUSY);
+	KUNIT_EXPECT_EQ(test, dp->usb_sleep, pending || can);
+}
+
+static void t6050_dp_usb_sleep_test(struct kunit *test)
+{
+	struct t6050_dp *dp = kunit_kzalloc(test, sizeof(*dp), GFP_KERNEL);
+	bool supported = false;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dp);
+	dp->dev = kunit_kzalloc(test, sizeof(*dp->dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dp->dev);
+	dp->dev->driver = &t6050_dp_driver.driver;
+	dev_set_drvdata(dp->dev, dp);
+	mutex_init(&dp->lock);
+	test->priv = &supported;
+	kunit_activate_static_stub(test, t6050_usb_sleep_supported, t6050_dp_test_usb_supported);
+
+	dp->combo = true;
+	dp->combo_mode = COMBO_USB;
+	dp->orientation = TYPEC_ORIENTATION_NORMAL;
+	dp->usb_prepared = true;
+	dp->controller_active = true;
+	t6050_dp_check_usb_sleep(test, dp, false);
+	supported = true;
+	t6050_dp_check_usb_sleep(test, dp, true);
+	dp->orientation = TYPEC_ORIENTATION_NONE;
+	t6050_dp_check_usb_sleep(test, dp, false);
+	dp->orientation = TYPEC_ORIENTATION_REVERSE;
+	t6050_dp_check_usb_sleep(test, dp, true);
+
+	for (i = COMBO_SAFE; i <= COMBO_CIO; i++) {
+		dp->combo_mode = i;
+		t6050_dp_check_usb_sleep(test, dp, i == COMBO_USB);
+	}
+	dp->combo_mode = COMBO_USB;
+	{
+		bool *conditions[] = {
+			&dp->usb_sleep_down, &dp->usb_sleep_reset_tried, &dp->s2idle_frozen,
+			&dp->faulted, &dp->usb_prepared, &dp->enabled, &dp->cio_prepared,
+			&dp->controller_active, &dp->pipe_tunnel, &dp->cio_sleep, &dp->cio_usb_kept,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(conditions); i++) {
+			*conditions[i] = !*conditions[i];
+			t6050_dp_check_usb_sleep(test, dp, false);
+			*conditions[i] = !*conditions[i];
+		}
+	}
+	t6050_dp_check_usb_sleep(test, dp, true);
+	test->priv = NULL;
+}
+
 static struct kunit_case t6050_dp_pm_test_cases[] = {
 	KUNIT_CASE(t6050_dp_hibernation_pm_test),
+	KUNIT_CASE(t6050_dp_usb_sleep_test),
 	{}
 };
 
