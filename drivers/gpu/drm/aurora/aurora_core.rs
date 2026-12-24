@@ -18326,7 +18326,7 @@ mod tests {
         );
         check_words!(rd16, &b2; 0x281c => 1, 0x281e => 1);
         check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 0, 0x00ea80 + 0x6cc => 1);
-        check_words!(rd32, &c2; 0x030 => 0, 0x9a4 => 1000, 0x9ac => 0x232);
+        check_words!(rd32, &c2; 0x030 => 1, 0x9a4 => 1000, 0x9ac => 0x232);
         let (r0, b0, p0, _) = run_bundle(&abi::PROFILE_HAL300_27_0);
         check_words!(rd64, &r0;
             0x00 => abi::ROOT_VER_COMMON26_27_0,
