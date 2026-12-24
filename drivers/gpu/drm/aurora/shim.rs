@@ -223,6 +223,14 @@ extern "C" {
         cpus: *mut c_int, policy: *mut c_int, prio: *mut c_int, online: *mut c_int,
     ) -> c_int;
     #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_mbox_irq_selftest(
+        fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
+    ) -> c_int;
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    fn aurora_shim_recv_early_enter();
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    fn aurora_shim_recv_early_exit();
+    #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_max_cap_selftest(
         caps: *const core::ffi::c_ulong,
         nr: u32,
@@ -1361,6 +1369,33 @@ pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
         return Err(Error::from_errno(ret));
     }
     Ok((cpus, policy, prio, online))
+}
+
+/// Runs `f`, which handles a message in the mailbox's interrupt handler, and tells lockdep that the
+/// `spinlock_t` locks it takes are valid there. Just calls `f` in a kernel without that check.
+#[inline]
+pub(crate) fn allow_spinlocks<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    // SAFETY: no preconditions; the exit below pairs with it.
+    unsafe { aurora_shim_recv_early_enter() };
+    let r = f();
+    #[cfg(all(CONFIG_PROVE_RAW_LOCK_NESTING, not(CONFIG_PREEMPT_RT)))]
+    // SAFETY: pairs with the enter above, in the same context.
+    unsafe { aurora_shim_recv_early_exit() };
+    r
+}
+
+/// Calls `fn_cb` as the mailbox calls its client: in hard interrupt context, with a
+/// `raw_spinlock_t` held. Fails if lockdep reported a fault meanwhile.
+///
+/// # Safety
+/// `fn_cb` may be called with `ctx`, and neither sleeps.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) unsafe fn mbox_irq_selftest(
+    fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
+) -> Result {
+    // SAFETY: as this function's. The callback has returned when the call does.
+    to_result(unsafe { aurora_shim_mbox_irq_selftest(fn_cb, ctx) })
 }
 
 #[cfg(CONFIG_KUNIT = "y")]
