@@ -4033,12 +4033,12 @@ mod tests {
         let (mut ins, mut host, mut failed) = (KVec::new(), KVec::new(), false);
         ok!(ins.push(f.clone(), GFP_KERNEL));
         let (mut fw_nqa, mut fw_qa, mut pubs) = (FwWaits::new(), FwWaits::new(), KVec::new());
-        ok!(settle_inputs(&mut ins, &mut host, &mut failed, true, true, &mut fw_nqa, VM, src.gen));
+        settle_inputs(&mut ins, &mut host, &mut failed, true, true, &mut fw_nqa, VM, src.gen);
         checks!(host.is_empty() && !failed && fw_nqa.untaken() && fw_nqa.has_host_ts());
-        ok!(settle_inputs(&mut ins, &mut host, &mut failed, true, false, &mut fw_qa, VM, src.gen));
+        settle_inputs(&mut ins, &mut host, &mut failed, true, false, &mut fw_qa, VM, src.gen);
         eqs!((host.len(), ins.len()) => (1, 0));
         checks!(!fw_qa.untaken() && !fw_qa.has_host_ts(),
-            !ok!(publication_waits(&f, VM, false, &mut pubs)), pubs.is_empty());
+            !ok!(publication_waits(&f, VM, false, &mut pubs, GFP_KERNEL)), pubs.is_empty());
         slot.abort_all(ECANCELED);
     }
 
@@ -5394,6 +5394,23 @@ mod tests {
         push(&mut f, 210); f.trim(); eqs!(f.pop_front() => Some(210));
     }
 
+    #[test] fn test_unbox_keeps_memory() {
+        struct Part<'a>(u32, &'a core::cell::Cell<u32>);
+        impl Drop for Part<'_> { fn drop(&mut self) { self.1.set(self.1.get() + 1); } }
+        let drops = core::cell::Cell::new(0);
+        let mut slot = ok!(KBox::<Part<'_>>::new_uninit(GFP_KERNEL));
+        let at = slot.as_ptr();
+        for n in 1..=3u32 {
+            let (part, back) = queue::unbox(slot.write(Part(n, &drops)));
+            eqs!(part.0 => n, drops.get() => n - 1, back.as_ptr() => at);
+            drop(part);
+            eqs!(drops.get() => n);
+            slot = back;
+        }
+        drop(slot);
+        eqs!(drops.get() => 3);
+    }
+
     fn c4_fence_err(f: &kernel::dma_fence::Fence) -> i32 {
         use kernel::dma_fence::RawDmaFence;
         // SAFETY: `f` holds a live reference to the `dma_fence`.
@@ -5428,23 +5445,23 @@ mod tests {
         shim::out_keep(&kept, VM, 0x1000, 1);
         let (mut fw, mut waits) = (FwWaits::new(), KVec::new());
         checks!(shim::out_published(&kept, VM + 1).is_none(), !fw.adopt(&kept, VM, false),
-            ok!(pub_w(&kept, VM, false, &mut waits)));
+            ok!(pub_w(&kept, VM, false, &mut waits, GFP_KERNEL)));
         let published = ok!(waits.as_slice().first()).clone();
         let (mut inputs, mut failed, mut before) = (KVec::new(), false, KVec::new());
         ok!(inputs.push(kept.clone(), GFP_KERNEL));
-        ok!(settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw, VM, 0);
         checks!(!is_sig(published.raw()), !fw.untaken());
         eqs!((before.len(), inputs.len()) => (1, 1));
         shim::out_resolve(&kept, &[child.raw()], None);
         checks!(is_sig(published.raw()), shim::out_published(&kept, VM).is_none());
         let (mut after, mut fw2, mut host) = (KVec::new(), FwWaits::new(), KVec::new());
-        ok!(settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0);
         checks!(after.is_empty(), fw.untaken(), !failed);
-        ok!(settle(&mut inputs, &mut host, &mut failed, false, false, &mut fw2, VM, 0));
+        settle(&mut inputs, &mut host, &mut failed, false, false, &mut fw2, VM, 0);
         eqs!((host.len(), inputs.len()) => (1, 0));
         let (dropped, mut waits) = (ok!(shim::OutFence::new()).defer(), KVec::new());
         shim::out_keep(&dropped, VM, 0x1000, 2);
-        checks!(ok!(pub_w(&dropped, VM, false, &mut waits)));
+        checks!(ok!(pub_w(&dropped, VM, false, &mut waits, GFP_KERNEL)));
         shim::out_resolve(&dropped, &[], Some(ECANCELED));
         let mut gate = None;
         checks!(next_wait(&mut gate, &mut waits, &mut failed).is_none(), failed);
@@ -6462,7 +6479,7 @@ mod tests {
         let (mut fw, mut waits, mut lv) = (FwWaits::new(), KVec::new(), [const { None }; 8]);
         eqs!(leaves(&point, &mut lv) => Some(1), raw(&lv[0]) => Some(ok!(kept.get(11)).raw()));
         checks!(!fw.adopt(&point, VM, false), !fw.untaken(),
-            ok!(pub_w(&point, VM, false, &mut waits)));
+            ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)));
         eqs!(waits.len() => 1); let last = ok!(waits.first()).clone();
         let (mut ch, (c, s)) = (KVec::<(Fence, u64)>::new(), ok!(slot.push(true)));
         fence::export_source(&c, c4_fw_src(6, 0x100 + 12, VM));
@@ -6471,12 +6488,12 @@ mod tests {
         let want = [Some(ok!(ch.first()).0.raw()), Some(ok!(kept.get(10)).raw())];
         checks!(is_sig(last.raw())); eqs!(leaves(&point, &mut lv) => Some(2));
         checks!(want.contains(&raw(&lv[0])) && want.contains(&raw(&lv[1])),
-            !fw.adopt(&point, VM, false), ok!(pub_w(&point, VM, false, &mut waits)));
+            !fw.adopt(&point, VM, false), ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)));
         eqs!(waits.len() => 1);
         let mut inputs = KVec::new(); ok!(inputs.push(point.clone(), GFP_KERNEL));
         for i in 0..11usize {
             let (mut before, mut failed, mut fw2) = (KVec::new(), false, FwWaits::new());
-            ok!(settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw2, VM, 0));
+            settle(&mut inputs, &mut before, &mut failed, true, false, &mut fw2, VM, 0);
             eqs!((before.len(), inputs.len()) => (1, 1)); checks!(!fw2.untaken(), !failed);
             let (c, s) = ok!(slot.push(true));
             fence::export_source(&c, c4_fw_src(6, 0x100 + i as u64, VM));
@@ -6485,21 +6502,21 @@ mod tests {
         }
         let (mut lv, mut after, mut failed) = ([const { None }; 8], KVec::new(), false);
         eqs!(leaves(&point, &mut lv) => Some(1), raw(&lv[0]) => Some(ok!(ch.last()).0.raw()));
-        ok!(settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0));
+        settle(&mut inputs, &mut after, &mut failed, true, false, &mut fw, VM, 0);
         checks!(after.is_empty(), !failed, fw.untaken());
         let (two, point) = ok!(mk_tl(12, &|p| Some(if p % 2 == 0 { (B, p) } else { (A, 13 - p) })));
         let (mut lv, mut pubs) = ([const { None }; 8], KVec::new());
         let want = [Some(ok!(two.get(11)).raw()), Some(ok!(two.first()).raw())];
         eqs!(leaves(&point, &mut lv) => Some(2));
         checks!(want.contains(&raw(&lv[0])) && want.contains(&raw(&lv[1])),
-            raw(&lv[0]) != raw(&lv[1]), ok!(pub_w(&point, VM, false, &mut pubs)));
-        eqs!(pubs.len() => 2); checks!(!ok!(pub_w(&point, VM + 1, false, &mut pubs)));
+            raw(&lv[0]) != raw(&lv[1]), ok!(pub_w(&point, VM, false, &mut pubs, GFP_KERNEL)));
+        eqs!(pubs.len() => 2); checks!(!ok!(pub_w(&point, VM + 1, false, &mut pubs, GFP_KERNEL)));
         eqs!(pubs.len() => 2);
         let (loose, point) = ok!(mk_tl(9, &|_| None));
         let (mut lv, mut waits) = ([const { None }; 8], KVec::new());
         eqs!(leaves(&point, &mut lv) => None);
-        checks!(lv.iter().all(Option::is_none), !ok!(pub_w(&point, VM, false, &mut waits)),
-            waits.is_empty());
+        checks!(lv.iter().all(Option::is_none),
+            !ok!(pub_w(&point, VM, false, &mut waits, GFP_KERNEL)), waits.is_empty());
         for o in Iterator::chain(two.iter(), loose.iter()) { res(o, &[], Some(ECANCELED)); }
         let (mut gate, mut failed) = (None, false);
         checks!(is_sig(point.raw()),
@@ -6866,11 +6883,13 @@ mod tests {
             }
         }
         let mut failed = false;
-        ok!(queue::settle_inputs_max(
+        let list = inputs.as_ptr();
+        queue::settle_inputs_max(
             &mut inputs, &mut waits, &mut failed, 0, None, false, &mut fw, 7, 1,
-        ));
+        );
         checks!(inputs.is_empty(), !failed);
-        eqs!(waits.len() => 65);
+        // The list moves over as it is: the backlog worker needs no memory for it.
+        eqs!(waits.len() => 65, waits.as_ptr() => list);
         let mut gate = None;
         let waiting = ok!(queue::next_wait(&mut gate, &mut waits, &mut failed));
         eqs!(waiting.raw() => ok!(waits.last()).raw());
@@ -10832,8 +10851,8 @@ mod tests {
             let (mut ins, mut ws) = (KVec::new(), KVec::new());
             let (mut fail, mut fw) = (false, queue::FwWaits::new());
             checks!(ins.push(f, GFP_KERNEL).is_ok());
-            ok!(queue::settle_inputs_max(
-                &mut ins, &mut ws, &mut fail, 1, own, false, &mut fw, 7, gen));
+            queue::settle_inputs_max(
+                &mut ins, &mut ws, &mut fail, 1, own, false, &mut fw, 7, gen);
             checks!(ins.is_empty(), !fw.has_pending(), !fail);
             assert_eq!(ws.len(), 1);
         };
