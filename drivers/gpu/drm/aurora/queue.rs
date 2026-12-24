@@ -583,8 +583,9 @@ pub(crate) fn compute_channel(
     fans_out: bool, chans: &[(usize, u64)], can_add: bool,
 ) -> Option<usize> {
     if !fans_out || chans.first().is_none_or(|c| c.0 == 0) { return Some(0); }
-    if chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT { return Some(0); }
-    if can_add && chans.iter().all(|c| c.0 > 0) { return None; }
+    if can_add && chans.iter().all(|c| c.0 > 0) {
+        return (chans.iter().map(|c| c.0).sum::<usize>() < SIBLING_MIN_IN_FLIGHT).then_some(0);
+    }
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
@@ -718,7 +719,7 @@ pub(crate) fn hal200_ta_fs_wait(
 // M5 TA-over-3D hazard: dependent passes must gate TA on prior 3D (class 2) even on same pair.
 pub(crate) fn m5_same_pair_order(
     ordinal: u64, prev_ts: u64, prev_in_flight: bool, ta_prior_render: u64, frag_prior_render: u64,
-    same_pair_hazard: bool, ta_log_through: Through, frag_log_through: Through,
+    same_pair_hazard: bool, ta_log_through: Through, frag_log_through: Through, retired: u64,
 ) -> M5SamePairOrder {
     if ordinal == 0 || prev_ts == 0 {
         return M5SamePairOrder {
@@ -730,7 +731,9 @@ pub(crate) fn m5_same_pair_order(
         0 => None,
         1 => Some(prev_ts),
         _ => match ta_log_through {
-            Through::Nothing => None, Through::At(m) => Some(prev_ts.min(m.kick)),
+            Through::Nothing => None,
+            Through::At(m) if m.stamp <= retired => None,
+            Through::At(m) => Some(prev_ts.min(m.kick)),
             Through::Newest => Some(prev_ts),
         },
     };
@@ -738,7 +741,9 @@ pub(crate) fn m5_same_pair_order(
             0 => false,
             1 => true,
             _ => match frag_log_through {
-                Through::Nothing => false, Through::Newest => true,
+                Through::Nothing => false,
+                Through::Newest => true,
+                Through::At(m) if m.stamp <= retired => false,
                 Through::At(m) => m.kick >= prev_ts || prev_in_flight,
             },
         };
@@ -9298,10 +9303,15 @@ impl Queue {
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
             let dep_class = m5_dependency_class(self.spec.is_m5_family());
+            let retired_pairs = self.render_retired(g);
             for (pair, (dep, at)) in comp_prior_render.iter_mut()
                 .zip(through.iter_mut()).enumerate() {
                 if self.render_busy(g, pair) {
-                    *at = g.render_log.through(target, pair);
+                    let found = g.render_log.through(target, pair);
+                    if let Through::At(m) = found {
+                        if m.stamp <= retired_pairs[pair] { continue; }
+                    }
+                    *at = found;
                     *dep = fs_kick_through(g.last_fs_kick[pair], *at)
                         .map(|(fqid, fts)| (fqid, fts, dep_class));
                 }
@@ -9747,6 +9757,7 @@ impl Queue {
         if reset_changed {
             pipe.slot_target = [None; CLASSIC_RENDER_SLOTS];
             pipe.tilemaps = ClassicTilemaps::new();
+            pipe.tiling = TilingWaits::default();
             pipe.render_template.invalidate_all();
         }
         let ct_wait = if acq.ct_gva != 0 {
@@ -10259,7 +10270,7 @@ impl Queue {
             m5_same_pair_order(
                 ordinal, prev_ts, fragment_busy, cmd.render.ta_prior_render,
                 cmd.render.frag_prior_render, hazards[rend_pair].is_some(), ta_log_through,
-                frag_log_through,
+                frag_log_through, rend_slot.retired_lockless(),
             )
         } else {
             M5SamePairOrder {
