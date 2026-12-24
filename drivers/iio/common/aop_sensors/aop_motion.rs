@@ -15,9 +15,9 @@
 //! processor 50 times a second per sensor.
 
 use core::{
-    ffi::{c_int, c_void},
+    ffi::{c_char, c_int, c_void},
     marker::PhantomPinned,
-    ptr,
+    mem, ptr,
 };
 
 use kernel::{
@@ -46,15 +46,19 @@ const PROP_INTERVAL: u32 = 0;
 /// an M5 service takes the calibration and the interval and never reports.
 const PROP_MODE: u32 = 0x3d;
 const MODE_ON: u32 = 2;
+/// The batch interval, in microseconds: the firmware holds the reports back
+/// for this long and sends them together.
 const PROP_BATCH: u32 = 0x16;
 const PROP_RAW: u32 = 0x5c;
 
 /// A property write: the property and its value.
 type Write = (u32, u32);
 
-/// The M5's companion properties before the interval of a start, and before
-/// the zero interval of a stop.
-const START_COMPANIONS: [Write; 3] = [(PROP_MODE, MODE_ON), (PROP_BATCH, 1), (PROP_RAW, 0)];
+/// The most reports the firmware sends together. With a longer batch interval
+/// they still come 25 at a time, at 100 Hz as at 800 Hz (J714c).
+const BATCH_MAX: u32 = 25;
+
+/// The M5's companion properties before the zero interval of a stop.
 const STOP_COMPANIONS: [Write; 2] = [(PROP_BATCH, 0), (PROP_RAW, 0)];
 
 /// Makes the writes of a start with `set`: the companion properties, then
@@ -194,6 +198,16 @@ static GYRO_T8142: Kind = Kind {
 /// The report interval of a rate, in microseconds.
 fn interval_us(hz: i32) -> u32 {
     1_000_000 / hz.unsigned_abs().max(1)
+}
+
+/// The batch interval for `reports` at a time, in microseconds. 1 is what
+/// macOS writes and sends every report by itself.
+fn batch_us(reports: u32, hz: i32) -> u32 {
+    if reports > 1 {
+        reports * interval_us(hz)
+    } else {
+        1
+    }
 }
 
 /// Decodes a sample report into its X, Y and Z counts.
@@ -341,6 +355,9 @@ struct Control {
     protocol: &'static Protocol,
     /// The rate of the next start, in Hz: one of the protocol's. Changed under the stream lock.
     rate_hz: Atomic<i32>,
+    /// How many reports the next start for a buffer asks for at a time: the
+    /// buffer's watermark, at most `BATCH_MAX`, and 1 while no buffer is on.
+    batch: Atomic<u32>,
     /// Serializes starting and stopping the reports.
     #[pin]
     stream: Mutex<Stream<Instant<Monotonic>>>,
@@ -386,6 +403,7 @@ impl Control {
                 packets,
                 protocol,
                 rate_hz: Atomic::new(protocol.default_hz),
+                batch: Atomic::new(1),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
@@ -458,7 +476,7 @@ impl Control {
     }
 
     /// The companion properties this service takes around the interval.
-    fn companions(&self, writes: &'static [Write]) -> &'static [Write] {
+    fn companions<'a>(&self, writes: &'a [Write]) -> &'a [Write] {
         if self.protocol.companions {
             writes
         } else {
@@ -470,9 +488,15 @@ impl Control {
     /// silent, so it fails the start like a refused interval; a failed start
     /// is undone (see start_or_undo()).
     fn start_reports(&self) -> Result {
+        let hz = self.rate_hz.load(Relaxed);
+        let companions = [
+            (PROP_MODE, MODE_ON),
+            (PROP_BATCH, batch_us(self.batch.load(Relaxed), hz)),
+            (PROP_RAW, 0),
+        ];
         start_or_undo(
-            self.companions(&START_COMPANIONS),
-            (PROP_INTERVAL, interval_us(self.rate_hz.load(Relaxed))),
+            self.companions(&companions),
+            (PROP_INTERVAL, interval_us(hz)),
             |(prop, value)| self.set(prop, &value.to_le_bytes()),
             || self.undo_start(),
         )
@@ -593,11 +617,22 @@ impl Control {
         if on {
             s.direct_until = None;
             s.failed_until = None;
+        } else {
+            self.batch.store(1, Relaxed);
         }
-        let ret = self.sync_locked(&mut s);
+        // Reports that run for a direct read come one at a time.
+        let ret = if on && s.active && self.batch.load(Relaxed) > 1 {
+            self.stop_reports().and_then(|()| {
+                s.active = false;
+                self.sync_locked(&mut s)
+            })
+        } else {
+            self.sync_locked(&mut s)
+        };
         if on && ret.is_err() {
             // The IIO core does not call predisable after a failed enable.
             s.buffer_on = false;
+            self.batch.store(1, Relaxed);
         }
         ret
     }
@@ -901,6 +936,144 @@ unsafe extern "C" fn motion_write_raw(
     }
 }
 
+/// Takes the watermark of a buffer that is about to be enabled: the firmware
+/// gathers that many reports, as far as it can, so that the CPU wakes up once
+/// for all of them. Their times stay those of the samples.
+///
+/// # Safety
+///
+/// The IIO core calls it with a device registered by [`MotionIio`].
+unsafe extern "C" fn hwfifo_set_watermark(indio_dev: *mut bindings::iio_dev, val: u32) -> c_int {
+    // SAFETY: As in `buffer_postenable()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    state.control.batch.store(val.clamp(1, BATCH_MAX), Relaxed);
+    0
+}
+
+type ShowFn = unsafe extern "C" fn(
+    *mut bindings::device,
+    *mut bindings::device_attribute,
+    *mut c_char,
+) -> isize;
+
+/// A read-only attribute of the buffer.
+#[repr(transparent)]
+struct FifoAttr(bindings::iio_dev_attr);
+
+// SAFETY: The attributes are constant; the IIO core copies them.
+unsafe impl Sync for FifoAttr {}
+
+impl FifoAttr {
+    const fn new(name: &'static CStr, show: ShowFn) -> Self {
+        Self(bindings::iio_dev_attr {
+            dev_attr: bindings::device_attribute {
+                attr: bindings::attribute {
+                    name: name.as_ptr(),
+                    mode: 0o444,
+                    // SAFETY: Zeroes are valid for this C structure.
+                    ..unsafe { mem::zeroed() }
+                },
+                __bindgen_anon_1: bindings::device_attribute__bindgen_ty_1 { show: Some(show) },
+                // SAFETY: As above.
+                ..unsafe { mem::zeroed() }
+            },
+            // SAFETY: As above.
+            ..unsafe { mem::zeroed() }
+        })
+    }
+}
+
+/// The attributes that describe the FIFO, and the end of the list.
+struct FifoAttrs([*const bindings::iio_dev_attr; 5]);
+
+// SAFETY: The list and what it points to are constant.
+unsafe impl Sync for FifoAttrs {}
+
+static FIFO_WATERMARK: FifoAttr = FifoAttr::new(c"hwfifo_watermark", fifo_watermark_show);
+static FIFO_WATERMARK_MIN: FifoAttr = FifoAttr::new(c"hwfifo_watermark_min", fifo_min_show);
+static FIFO_WATERMARK_MAX: FifoAttr = FifoAttr::new(c"hwfifo_watermark_max", fifo_max_show);
+static FIFO_ENABLED: FifoAttr = FifoAttr::new(c"hwfifo_enabled", fifo_enabled_show);
+static FIFO_ATTRS: FifoAttrs = FifoAttrs([
+    &raw const FIFO_WATERMARK.0,
+    &raw const FIFO_WATERMARK_MIN.0,
+    &raw const FIFO_WATERMARK_MAX.0,
+    &raw const FIFO_ENABLED.0,
+    ptr::null(),
+]);
+
+/// Prints `value` into a sysfs page.
+///
+/// # Safety
+///
+/// `buf` is the page the driver core passed to a show function.
+unsafe fn emit(buf: *mut c_char, value: u32) -> isize {
+    // SAFETY: By the caller's contract; the format takes one unsigned int.
+    unsafe { bindings::sysfs_emit(buf, c"%u\n".as_char_ptr(), value) as isize }
+}
+
+/// How many reports the firmware gathers now.
+///
+/// # Safety
+///
+/// `dev` is the device of an IIO device registered by [`MotionIio`].
+unsafe fn batch_of(dev: *mut bindings::device) -> u32 {
+    // SAFETY: By the caller's contract `dev` is inside an `iio_dev`, whose
+    // private data is the `Arc<State>` stored by `MotionIio::new()`.
+    let state = unsafe {
+        let indio_dev = kernel::container_of!(dev, bindings::iio_dev, dev);
+        Arc::<State>::borrow((*indio_dev).priv_.cast())
+    };
+    state.control.batch.load(Relaxed)
+}
+
+/// # Safety
+///
+/// The driver core calls it for the buffer of a device registered by [`MotionIio`].
+unsafe extern "C" fn fifo_watermark_show(
+    dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, batch_of(dev)) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_enabled_show(
+    dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, (batch_of(dev) > 1).into()) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_min_show(
+    _dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, 1) }
+}
+
+/// # Safety
+///
+/// As [`fifo_watermark_show`].
+unsafe extern "C" fn fifo_max_show(
+    _dev: *mut bindings::device,
+    _attr: *mut bindings::device_attribute,
+    buf: *mut c_char,
+) -> isize {
+    // SAFETY: By the caller's contract.
+    unsafe { emit(buf, BATCH_MAX) }
+}
+
 /// Starts the reports for an enabled buffer.
 ///
 /// # Safety
@@ -1041,6 +1214,12 @@ impl MotionIio {
                     read_raw: Some(motion_read_raw),
                     read_avail: Some(motion_read_avail),
                     write_raw: Some(motion_write_raw),
+                    // Only the M5's firmware takes a batch interval.
+                    hwfifo_set_watermark: if kind.protocol.companions {
+                        Some(hwfifo_set_watermark)
+                    } else {
+                        None
+                    },
                     // The buffer fills from the AOP's reports, not from a
                     // trigger, so only the device's own trigger fits it.
                     validate_trigger: Some(bindings::iio_validate_own_trigger),
@@ -1141,7 +1320,11 @@ impl MotionIio {
                 Some(motion_trigger_handler),
                 bindings::iio_buffer_direction_IIO_BUFFER_DIRECTION_IN,
                 &BUFFER_OPS,
-                ptr::null_mut(),
+                if kind.protocol.companions {
+                    FIFO_ATTRS.0.as_ptr().cast_mut()
+                } else {
+                    ptr::null_mut()
+                },
             )
         };
         if ret < 0 {
@@ -1495,6 +1678,16 @@ mod tests {
         assert_eq!(interval_us(800), 1_250);
     }
 
+    /// One report at a time is macOS's value; more take as long as their samples.
+    #[test]
+    fn batches() {
+        assert_eq!(batch_us(0, 100), 1);
+        assert_eq!(batch_us(1, 100), 1);
+        assert_eq!(batch_us(2, 100), 20_000);
+        assert_eq!(batch_us(BATCH_MAX, 100), 250_000);
+        assert_eq!(batch_us(BATCH_MAX, 800), 31_250);
+    }
+
     /// A device resource registered after the IIO device is set up, so that
     /// it is released first: it notes whether the IIO device's private data
     /// was already freed when the release of the resources began.
@@ -1537,6 +1730,7 @@ mod tests {
                 packets: [KVec::new(), KVec::new(), KVec::new()],
                 protocol: ACCEL.protocol,
                 rate_hz: Atomic::new(ACCEL.protocol.default_hz),
+                batch: Atomic::new(1),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
