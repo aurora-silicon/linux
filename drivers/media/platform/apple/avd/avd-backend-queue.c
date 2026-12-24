@@ -162,10 +162,18 @@ int avd_qfw_probe(struct avd_dev *avd)
 	q = devm_kzalloc(avd->dev, sizeof(*q), GFP_KERNEL);
 	if (!q)
 		return -ENOMEM;
-	q->sram = devm_ioremap_resource(avd->dev, sram);
-	if (IS_ERR(q->sram))
-		return PTR_ERR(q->sram);
-	q->sram_size = resource_size(sram);
+	if (!avd->sram) {
+		avd->sram = devm_ioremap_resource(avd->dev, sram);
+		if (IS_ERR(avd->sram)) {
+			int ret = PTR_ERR(avd->sram);
+
+			avd->sram = NULL;
+			return ret;
+		}
+		avd->sram_size = resource_size(sram);
+	}
+	q->sram = avd->sram;
+	q->sram_size = avd->sram_size;
 	/* The code window sits at +0x80000 from the decoder base on every SoC. */
 	q->aperture = AVDQ_CM3_APERTURE(0x80000 + (u32)(sram->start - code->start));
 	avd->qfw = q;
@@ -332,7 +340,7 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	unsigned int i;
 	int ret;
 
-	if (ctx->coded_fmt_desc->frame_ops)
+	if (ctx->coded_fmt_desc->frame_ops && !ctx->coded_fmt_desc->ops)
 		return -EOPNOTSUPP;
 	if (codec > AVD_CODEC_AV1 || !words || !f->prog_words ||
 	    f->prog_words > f->prog->size / sizeof(u32))

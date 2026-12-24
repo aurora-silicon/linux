@@ -1721,6 +1721,17 @@ impl ChipSpec {
         self.is_classic() || self.is_tier3()
     }
 
+    /// Whether every fragment pass of a render command (including tiler-heap OOM partial
+    /// renders) stays ordered behind its fragment priors
+    /// (`DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS`): Classic (`submit_classic_render` with
+    /// `classic_fs_prior_wait` on `CL_R_FS_RING_OFF`, where Classic firmware serializes OOM
+    /// partial renders behind active prior GPU work) and HAL300/HAL400 SKSM firmware.
+    /// HAL200 and Tier 3 do not advertise this guarantee.
+    #[inline]
+    pub(crate) const fn ordered_partial_renders(&self) -> bool {
+        self.is_classic() || matches!(self.cmd_abi, CmdAbi::SksmHal300 | CmdAbi::SksmHal400)
+    }
+
     /// Idle reclaim needs a drain check for every engine using the VM.
     #[inline]
     pub(crate) const fn private_heap(&self) -> bool {

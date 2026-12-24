@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ctype.h>
@@ -129,8 +130,10 @@ struct macsmc_hwmon_fan {
 	bool manual;
 	/* The request ended, but the hardware mode is uncertain. */
 	bool release_pending;
-	/* The device tree allows a manual speed from userspace. */
+	/* The device tree says that the SMC takes a manual speed for this fan. */
 	bool manual_control;
+	/* Userspace may set it: manual_control, on a machine with guard keys. */
+	bool user_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
@@ -888,11 +891,32 @@ mode_result:
 
 /*
  * Whether userspace may set this fan's speed: only fans whose device tree
- * node has apple,fan-manual-control. On other fans fanX_target is read-only.
+ * node has apple,fan-manual-control, and only with apple,fan-guard-keys. On
+ * other fans fanX_target is read-only.
  */
 static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 {
-	return fan->mode.macsmc_key && fan->manual_control;
+	return fan->mode.macsmc_key && fan->user_control;
+}
+
+/*
+ * The SMC does no thermal management of a manual fan, so without guard keys
+ * nothing would raise a fan that userspace holds low on a hot machine. Kernel
+ * requests only ever add cooling and don't need the guard.
+ */
+static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
+{
+	bool refused = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		fan->user_control = fan->manual_control && hwmon->fan.guard_listed;
+		refused |= fan->manual_control && !fan->user_control;
+	}
+	if (refused)
+		dev_info(hwmon->dev, "no apple,fan-guard-keys: fan speeds are read-only\n");
 }
 
 /*
@@ -3140,14 +3164,20 @@ static void macsmc_hwmon_cpu_release(void *data)
 	int cpu;
 
 	cancel_delayed_work_sync(&hwmon->cpu_owner_work);
+	/*
+	 * cpufreq_cpu_get() finds no policy for a CPU that is offline. Look it
+	 * up without that check, and without a reference: the lock keeps it.
+	 * cpufreq frees a policy only when its cluster fails to come online,
+	 * or with its driver, which this module's use of it keeps loaded.
+	 */
+	cpus_read_lock();
 	for_each_cpu(cpu, &hwmon->cpu_owned) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
 
-		if (policy) {
+		if (policy)
 			apple_soc_cpufreq_set_thermal_owner(policy, false);
-			cpufreq_cpu_put(policy);
-		}
 	}
+	cpus_read_unlock();
 	cpumask_clear(&hwmon->cpu_owned);
 }
 
@@ -3607,8 +3637,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	}
 
 	/* Before the channels are described: the guard keys gain a tempN_crit. */
-	if (hwmon->fan.count)
+	if (hwmon->fan.count) {
 		macsmc_hwmon_parse_guard_keys(hwmon);
+		macsmc_hwmon_fans_init_user_control(hwmon);
+	}
 
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);

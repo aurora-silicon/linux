@@ -699,6 +699,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
                                    'wrong-dapf-addr', 'enable-j274', 'add-dapf-ranges'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't600x-ave-dart-dapf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dapf-reg', 'drop-reg-names', 'wrong-reg-names',
+                                   'wrong-dapf-addr', 'add-dapf-ranges', 'drop-die1-dapf'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8103-spmi-monitor-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('disable-monitor', 'restore-pmic1-irq',
                                    'wrong-compat', 'short-counter-reg',
@@ -884,7 +888,9 @@ ASAHI_TESTS = {
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
             'drop-worker-carrier-guard',
-            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
+            'drop-disconnect-wedge', 'drop-link-down-wedge',
+            'carrier-on-given-up', 'carrier-on-given-up-roam', 'drop-ibss-carrier',
+            'drop-awdl-carrier', 'drop-awdl-carrier-roam'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
