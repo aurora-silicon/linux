@@ -461,6 +461,17 @@ u32 iomfb_v27_prc_property(const struct dcp_method_entry *methods)
 }
 
 /*
+ * Firmware 27 runtime property id that turns the dither of the display output
+ * off (0) and on (1, the firmware's default). Only known for 27.2.
+ */
+u32 iomfb_v27_dither_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2)
+		return 31;
+	return 0;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come

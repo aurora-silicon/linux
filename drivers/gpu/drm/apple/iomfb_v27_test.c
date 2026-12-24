@@ -2910,6 +2910,13 @@ static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m273), 0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(NULL), 0U);
 
+	/* So is the dither's. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272), 31U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272_h17p), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m270), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m273), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(NULL), 0U);
+
 	/* Fallback path when no calibration has been uploaded. */
 	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
 	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));

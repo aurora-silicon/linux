@@ -3056,10 +3056,50 @@ static int iomfb_v27_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_v27_status);
 
+/* The value sent last; the firmware starts with the dither on. */
+static int iomfb_v27_dither_get(void *data, u64 *val)
+{
+	struct apple_dcp *dcp = data;
+
+	*val = !READ_ONCE(dcp->dither_off);
+	return 0;
+}
+
+/* Takes effect with the next picture. */
+static int iomfb_v27_dither_set(void *data, u64 val)
+{
+	struct apple_dcp *dcp = data;
+	struct dcp_apply_property_h17p prop = {
+		.property = iomfb_v27_dither_property(dcp->v27_methods),
+		.value = val,
+	};
+	int ret;
+
+	if (val > 1)
+		return -EINVAL;
+
+	guard(mutex)(&dcp->s2r_prewarm_lock);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    dcp->dpms_powered_off || READ_ONCE(dcp->v27_dpms_soft_off))
+		return -EAGAIN;
+
+	ret = iomfb_v27_call_status(dcp, "A352", &prop, sizeof(prop),
+				    sizeof(u32), false, 0, true);
+	if (!ret)
+		WRITE_ONCE(dcp->dither_off, !val);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(iomfb_v27_dither_fops, iomfb_v27_dither_get,
+			 iomfb_v27_dither_set, "%llu\n");
+
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
 {
 	if (!dcp || !root)
 		return;
+	if (dcp_has_panel(dcp) && iomfb_v27_dither_property(dcp->v27_methods))
+		debugfs_create_file_unsafe("dcp_dither_enable", 0600, root, dcp,
+					   &iomfb_v27_dither_fops);
 	debugfs_create_file("dcp_ioreport", 0400, root, dcp,
 			    &iomfb_v27_ioreport_fops);
 
@@ -6332,6 +6372,7 @@ void iomfb_v27_prc_restarted(struct apple_dcp *dcp)
 {
 	WRITE_ONCE(dcp->prc_cal_uploaded, false);
 	WRITE_ONCE(dcp->prc_disabled_in_fw, false);
+	WRITE_ONCE(dcp->dither_off, false);
 }
 
 /*
