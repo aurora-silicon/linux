@@ -1024,7 +1024,9 @@ impl ClassicRenderKey {
         };
         self.prefs = *prefs;
         self.geo = *geo;
-        self.cl = cl.copied();
+        // `cl.ct` rotates across slices of the shared CT buffer per pass; patch it in place
+        // instead of keying on it so clustered passes hit the template cache.
+        self.cl = cl.map(|c| cmd::ClassicClusterLayout { ct: 0, ..*c });
         self.ray = *ray;
         self.surfaces = [depth_base, depth_comp_base, stencil_base, stencil_comp_base];
         self.controls = [zls_ctrl, ppp_ctrl, ppp_multisamplectl];
@@ -1046,6 +1048,9 @@ impl ClassicRenderKey {
 
 #[derive(Clone, Copy, Default)]
 struct ClassicRenderOffsets {
+    ta_ct: [u16; 2],
+    ta_ct_min: u16,
+    ta_ct_len: u16,
     ta_vdm: u16,
     ta_uuid: [u16; 3],
     ta_uuid_min: u16,
@@ -1066,6 +1071,15 @@ impl ClassicRenderOffsets {
     fn discover(ta_w: &[u8], fs_w: &[u8]) -> Option<Self> {
         let [ta_vdm, tu0, tu1, tu2] =
             find_classic_reg(ta_w, 0x40, 0x748, [0x1c880, 0x1ca10, 0x14a1, 0xa349])?;
+        let (ta_ct, ta_ct_min, ta_ct_len) =
+            match find_classic_reg(ta_w, 0x40, 0x748, [0x1c041, 0x1c9d0]) {
+                Some([c0, c1]) => {
+                    let lo = c0.min(c1);
+                    let hi = c0.max(c1) + 8;
+                    ([c0, c1], lo, hi - lo)
+                }
+                None => ([0, 0], 0, 0),
+            };
         let [fs_sc, fs_db, fs_dclear, fs_bgobj, fs_oc, fu0, fu1, fu2] = find_classic_reg(
             fs_w,
             0x80,
@@ -1078,6 +1092,9 @@ impl ClassicRenderOffsets {
         let fs_dyn_min = fs_sc.min(fs_db).min(fs_dclear).min(fs_bgobj).min(fs_oc);
         let fs_dyn_end = fs_sc.max(fs_db).max(fs_dclear).max(fs_bgobj).max(fs_oc) + 8;
         Some(Self {
+            ta_ct,
+            ta_ct_min,
+            ta_ct_len,
             ta_vdm,
             ta_uuid: [tu0, tu1, tu2],
             ta_uuid_min,
@@ -1145,6 +1162,7 @@ impl ClassicRenderTemplate {
         r: &cmd::ClassicRenderRefs,
         prefs: &cmd::ClassicPassRefs,
         pkt: &uapi::drm_aurora_pkt_render,
+        cl: Option<&cmd::ClassicClusterLayout>,
         target: u32,
     ) {
         let uuid64 = u64::from(r.uuid);
@@ -1162,6 +1180,12 @@ impl ClassicRenderTemplate {
         sc[0x600..0x640].fill(0);
 
         put64(ta_w, 0x04, r.counter[0]);
+        if o.ta_ct_len != 0 {
+            let ct_word = cl.map_or(0, |c| cmd::compact_va(c.ct));
+            for &at in &o.ta_ct {
+                put64(ta_w, at as usize, ct_word);
+            }
+        }
         put64(ta_w, o.ta_vdm as usize, cmd::compact_va(pkt.vdm_ctrl_stream_base) & !3);
         for &at in &o.ta_uuid {
             put64(ta_w, at as usize, uuid64);
@@ -1308,7 +1332,9 @@ impl ClassicRenderTemplate {
         match self.states[slot] {
             State::Pending => {
                 let o = self.offs[slot];
-                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
+                Self::patch_render(
+                    sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, cl, target,
+                );
                 Self::encode_full(
                     &mut self.verify_sc, &mut self.verify_ta_w, &mut self.verify_ta_s,
                     &mut self.verify_fs_w, &mut self.verify_fs_s, is_g15s, fs_uma_ptc, r, prefs,
@@ -1387,10 +1413,15 @@ impl ClassicRenderTemplate {
                 .write_into(is_g15s, fs_uma_ptc, asid, r, prefs, pkt, geo, cl, ray, atts);
             if self.states[slot] == State::Admitted && self.keys[slot] == self.scratch_key {
                 let o = self.offs[slot];
-                Self::patch_render(sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, target);
+                Self::patch_render(
+                    sc, ta_w, ta_s, fs_w, fs_s, &o, is_g15s, r, prefs, pkt, cl, target,
+                );
                 let ts_start: usize = if is_g15s { 0x1e4 } else { 0x1ec };
                 let f: usize = if is_g15s { 0x280 } else { 0x288 };
                 clean_ta_w(0x04, 8);
+                if o.ta_ct_len != 0 {
+                    clean_ta_w(o.ta_ct_min as usize, o.ta_ct_len as usize);
+                }
                 clean_ta_w(o.ta_vdm as usize, 8);
                 clean_ta_w(o.ta_uuid_min as usize, o.ta_uuid_len as usize);
                 clean_ta_w(0x780, 0x1c0);
@@ -2510,6 +2541,156 @@ mod tests {
                 Path::Full
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn classic_render_template_patches_rotating_ct_slice() -> Result {
+        let mut tpl = ClassicRenderTemplate::new()?;
+        let mut sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+        let mut ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+        let mut ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+        let mut fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+        let mut fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+        let mut ref_sc = KVBox::new([0u8; CL_R_SCENE_BYTES], GFP_KERNEL)?;
+        let mut ref_ta_w = KVBox::new([0u8; CL_R_TA_WORK_BYTES], GFP_KERNEL)?;
+        let mut ref_ta_s = KVBox::new([0u8; CL_R_TA_SEQ_BYTES], GFP_KERNEL)?;
+        let mut ref_fs_w = KVBox::new([0u8; CL_R_FS_WORK_BYTES], GFP_KERNEL)?;
+        let mut ref_fs_s = KVBox::new([0u8; CL_R_FS_SEQ_BYTES], GFP_KERNEL)?;
+        let fs_uma_ptc = crate::chip::CLASSIC_LAYOUT_G15C.fs_uma_ptc;
+        let r0 = cmd::ClassicRenderRefs {
+            ta_notifier: 0xffff_fc20_0010_0000,
+            fs_notifier: 0xffff_fc20_0011_0000,
+            qinfo: [0xffff_fc20_0012_0000, 0xffff_fc20_0013_0000],
+            user_stamp: [0xffff_fc20_0014_0000, 0xffff_fc20_0015_0000],
+            fw_stamp: [0xffff_fc20_0016_0000, 0xffff_fc20_0017_0000],
+            uma_mgr: 0xffff_fc20_0018_0000,
+            uma_aux: [0xffff_fc20_0019_0000, 0xffff_fc20_001a_0000],
+            uma_gpu: 0x70_0400_0000,
+            pb_mgr: 0xffff_fc20_001b_0000,
+            pb_init_blocks: 2048,
+            parameter_id: 1,
+            activity: [0xffff_fc20_001c_0000, 0xffff_fc20_001d_0000],
+            counter: [2, 1],
+            uma_submitted: 2,
+            uuid: 200,
+            usc_base: 0x10_2000_0000,
+            event: [0x70, 0x71],
+            binding_generation: 3,
+        };
+        let prefs = cmd::ClassicPassRefs {
+            ta_work: 0xffff_fc20_0020_0000,
+            ta_work_gva: 0x70_0500_0000,
+            fs_work: 0xffff_fc20_0020_4000,
+            fs_work_gva: 0x70_0500_4000,
+            ta_seq: 0xffff_fc20_0020_2000,
+            fs_seq: 0xffff_fc20_0020_6000,
+            scene: 0xffff_fc20_0030_0000,
+            tpc_gva: 0x70_0600_0000,
+            tpc_fw: 0,
+            tilemap_gva: 0x70_0700_0000,
+            heap_gva: 0x70_0800_0000,
+            scene_user_gva: 0x70_0900_0000,
+            scene_list_gva: 0x70_0a00_0000,
+            scratch_fw: 0xffff_fc20_0050_0000,
+            pre_gva: [0x70_0b00_0000, 0x70_0b01_0000, 0x70_0b02_0000],
+            aux_gva: 0x70_0c00_0000,
+        };
+        let pkt = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x10_1100_0000,
+            isp_scissor_base: 0x10_1200_0000,
+            isp_dbias_base: 0x10_1300_0000,
+            isp_oclqry_base: 0x10_1400_0000,
+            depth_clear_value: 0x3f80_0000,
+            isp_bgobjvals: 0x3ff,
+            width_px: 1920,
+            height_px: 1200,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 40,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            ..uapi::drm_aurora_pkt_render::default()
+        };
+        let geo = cmd::ClassicGeometry::new(&pkt, prefs.heap_gva, 4, 15);
+        let ray = [crate::rt::StageRay::default(); 2];
+        let atts: &[(u64, u64)] = &[(0x10_5000_0000, 0x10_5001_0000)];
+        let cl0 = cmd::ClassicClusterLayout::new_for(
+            &geo, 0x70_8000_0000, 0x70_2006_0000, 4, crate::vm::PB_HEAP_MAX_BYTES as u64,
+        )
+        .ok_or(EINVAL)?;
+        let cl1 = cmd::ClassicClusterLayout { ct: cl0.ct + 0xf_0000, ..cl0 };
+        let cl2 = cmd::ClassicClusterLayout { ct: cl0.ct + 0x1e_0000, ..cl0 };
+
+        assert_eq!(
+            tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                true, fs_uma_ptc, &r0, &prefs, &pkt, &geo, Some(&cl0), 5, 0x100, false, &ray,
+                atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+            ),
+            Path::Full
+        );
+        let r1 = cmd::ClassicRenderRefs { counter: [4, 3], uma_submitted: 4, uuid: 201, ..r0 };
+        assert_eq!(
+            tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                true, fs_uma_ptc, &r1, &prefs, &pkt, &geo, Some(&cl1), 5, 0x200, false, &ray,
+                atts, |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+            ),
+            Path::Verified
+        );
+        let r2 = cmd::ClassicRenderRefs { counter: [6, 5], uma_submitted: 6, uuid: 202, ..r0 };
+        let ct_min = tpl.offs[0].ta_ct_min as usize;
+        let ct_len = tpl.offs[0].ta_ct_len as usize;
+        assert!(ct_len > 0);
+        let mut saw_ct_clean = false;
+        assert_eq!(
+            tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                true, fs_uma_ptc, &r2, &prefs, &pkt, &geo, Some(&cl2), 5, 0x300, false, &ray,
+                atts,
+                |off, len| {
+                    if off == ct_min && len == ct_len {
+                        saw_ct_clean = true;
+                    }
+                },
+                |_, _| {}, |_, _| {}, |_, _| {},
+            ),
+            Path::Patched
+        );
+        assert!(saw_ct_clean);
+        cmd::encode_classic_scene(&mut *ref_sc, &r2, &prefs, 5, 0x300, false);
+        cmd::encode_classic_ta_v26(
+            &mut *ref_ta_w, &mut *ref_ta_s, true, &r2, &prefs, &pkt, &geo, Some(&cl2), 5, 0x300,
+            &ray[0],
+        );
+        cmd::encode_classic_fs_v26_for(
+            &mut *ref_fs_w, &mut *ref_fs_s, true, fs_uma_ptc, &r2, &prefs, &pkt, &geo, 5, 0x300,
+            &ray[1],
+        );
+        cmd::encode_classic_fs_attachments(&mut *ref_fs_s, true, atts);
+        assert_eq!(sc.as_slice(), ref_sc.as_slice());
+        assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+        assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
+        assert_eq!(fs_w.as_slice(), ref_fs_w.as_slice());
+        assert_eq!(&fs_s[..0x340], &ref_fs_s[..0x340]);
+
+        // Switching from clustered to unclustered on the same slot must miss the key and match
+        // a full unclustered encode (0x1c041 and 0x1c9d0 cleared to 0).
+        let r3 = cmd::ClassicRenderRefs { counter: [8, 7], uma_submitted: 8, uuid: 203, ..r0 };
+        assert_eq!(
+            tpl.encode(
+                0, &mut *sc, &mut *ta_w, &mut *ta_s, &mut *fs_w, &mut *fs_s,
+                true, fs_uma_ptc, &r3, &prefs, &pkt, &geo, None, 5, 0x400, false, &ray, atts,
+                |_, _| {}, |_, _| {}, |_, _| {}, |_, _| {},
+            ),
+            Path::Full
+        );
+        cmd::encode_classic_ta_v26(
+            &mut *ref_ta_w, &mut *ref_ta_s, true, &r3, &prefs, &pkt, &geo, None, 5, 0x400, &ray[0],
+        );
+        assert_eq!(ta_w.as_slice(), ref_ta_w.as_slice());
+        assert_eq!(ta_s.as_slice(), ref_ta_s.as_slice());
         Ok(())
     }
 }
