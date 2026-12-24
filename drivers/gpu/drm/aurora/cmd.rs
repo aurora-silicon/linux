@@ -1541,6 +1541,31 @@ fn classic_put_render_meta(
     );
 }
 
+/// Whether the first segment of a split pass visits tiles without geometry when it stores.
+const CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES: usize = 0xba8;
+/// Whether the last segment of a split pass visits tiles without geometry. Must be 0 or 1.
+const CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES: usize = 0xbac;
+
+/// Pass the process-empty-tiles flag on to the segments of a split pass.
+///
+/// When the tiler heap fills up, the firmware renders the pass in segments. The empty-tile bit of
+/// `tile_mode` only holds for a pass that isn't split; the segments take it from these words. If
+/// they are zero, a tile without geometry is neither cleared (first segment) nor resolved or
+/// stored at the end (last segment). The segments in between always skip such tiles.
+///
+/// Template reuse scrubs this range, so write it again for every submission.
+#[inline]
+pub(crate) fn classic_put_segment_empty_tiles(w: &mut [u8], pkt: &uapi::drm_aurora_pkt_render) {
+    let empty = u32::from(
+        (pkt.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
+            != 0,
+    );
+    wr!(w;
+        d CLASSIC_FS_FIRST_SEGMENT_EMPTY_TILES => empty,
+        d CLASSIC_FS_LAST_SEGMENT_EMPTY_TILES => empty,
+    );
+}
+
 #[inline]
 fn classic_put_inline_uma(
     q: &mut [u8], off: usize, r: &ClassicRenderRefs, eng: usize, eng_byte: bool,
@@ -1945,6 +1970,7 @@ pub(crate) fn encode_classic_fs_v26_for(
         q 0xa1c => peot_va, q 0xa28 => (bgobjvals << 32) | u64::from(pkt.depth_clear_value),
         q 0xa50 => u64::from(pkt.isp_zls_pixels),
     );
+    classic_put_segment_empty_tiles(w, pkt);
     classic_put_render_meta(w, 0xbc0, r, 1, target);
     wr!(w;
         q 0xc10 => p.scene + 0x620, q 0xc18 => p.scene + 0x628, q 0xc46 => r.uma_mgr,
@@ -2341,7 +2367,7 @@ pub(crate) fn encode_sksm_pb_growth(
     })
 }
 
-pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
+fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
     let PbLayout {
         pages_off,
         page_bytes,

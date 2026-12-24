@@ -1798,10 +1798,6 @@ const _: () = {
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
-/// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
-/// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
-static LAST_J813_FRAGMENT: AtomicU64 = AtomicU64::new(0);
-
 fn m5_dependency_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
 }
@@ -2363,6 +2359,13 @@ struct TvbShrinkMeta {
     pb_initialized: bool,
     needs_reconfig: bool,
     pb_token: u64,
+}
+
+/// Readies a retained M5 heap for its next VM. An owner that closes after its grown heap was
+/// reclaimed leaves the header and block table at the grown size, so the page list alone is not
+/// enough.
+fn rebind_m5_heap(pb: &mut [u8], layout: cmd::PbLayout, base_blocks: &[u64]) -> Result {
+    cmd::encode_sksm_pb_shrink(pb, layout, base_blocks).map(|_| ())
 }
 
 fn apply_tvb_shrink<E>(
@@ -4679,14 +4682,7 @@ impl SksmRenderGraph {
                 return Err(e);
             }
         };
-        let blocks_off = self.pb_layout.blocks_off();
-        let control_off = self.pb_layout.control_off();
-        self.pb_graph.clean_range(0, 0xc0);
-        self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-        self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-        shim::dsb_sy();
-        self.pb_graph.clean_range(control_off, 0x80);
-        shim::dsb_sy();
+        self.clean_reset_heap();
         self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         if let Some(pool) = lay.pool() {
             let mut submitted = [0u8; 8];
@@ -5017,7 +5013,17 @@ impl SksmRenderGraph {
         zero_fw_obj(&bulk.target_rec);
         Ok(())
     }
-    fn scrub_retained(&mut self) {
+    /// Writes back everything `encode_sksm_pb_shrink` resets, the control words last.
+    fn clean_reset_heap(&self) {
+        let layout = self.pb_layout;
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(layout.blocks_off(), layout.slots * 8);
+        self.pb_graph.clean_range(layout.pages_off, layout.page_bytes);
+        shim::dsb_sy();
+        self.pb_graph.clean_range(layout.control_off(), 0x80);
+        shim::dsb_sy();
+    }
+    fn scrub_retained(&mut self) -> Result {
         if self.is_m5 {
             let parent = kick_entry_off(self.fw.qid_last_ts(self.ta_qid));
             zero_fw_obj_except(&self.ta_kick_ring, parent, 0x200);
@@ -5037,8 +5043,8 @@ impl SksmRenderGraph {
         // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes, the PB graph `create` encoded.
         let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
         if self.is_m5 {
-            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
+            rebind_m5_heap(pb, self.pb_layout, &block_gvas[..n])?;
+            self.clean_reset_heap();
         } else {
             cmd::encode_sksm_pb_graph(
                 pb, self.pb_layout, self.pb_graph.gpu_va, self.pb_page_list_client,
@@ -5048,20 +5054,20 @@ impl SksmRenderGraph {
             self.pb_graph.clean_all();
             self.cluster_affinity = 0;
         }
+        Ok(())
     }
     fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id { return Ok(()); }
         if !self.bulk_scrub.usable() { return Err(EINVAL); }
-        self.scrub_retained();
+        self.scrub_retained()?;
         self.bulk_scrub.mapped();
         self.map_ranges(vm, false)?;
-        if self.is_m5 {
-        } else {
-            let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
-            self.fw.sksm_install_pb_desc(
-                self.pb_slot, self.pb_page_list_client,
-                (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
-            );
+        let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
+        self.fw.sksm_install_pb_desc(
+            self.pb_slot, self.pb_page_list_client,
+            (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
+        );
+        if !self.is_m5 {
             if let Some(pool) = self.layout().pool() {
                 pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             }
@@ -5601,14 +5607,7 @@ impl SksmRenderGraph {
                 &mut growth.grown,
                 || self.fw.next_pb_token(),
             )?;
-            let blocks_off = self.pb_layout.blocks_off();
-            let control_off = self.pb_layout.control_off();
-            self.pb_graph.clean_range(0, 0xc0);
-            self.pb_graph.clean_range(blocks_off, self.pb_layout.slots * 8);
-            self.pb_graph.clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
-            shim::dsb_sy();
-            self.pb_graph.clean_range(control_off, 0x80);
-            shim::dsb_sy();
+            self.clean_reset_heap();
             self.fw.sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
             (freed_blocks, freed_exts)
         };
@@ -10032,7 +10031,7 @@ impl Queue {
             hazards: &[Option<(u32, u64)>; RENDER_PAIRS_MAX], ta_comp_deps: &[(u32, u64, u64)],
             j813: bool, g17d: bool, prio: u8, kick_ts: u64, prev_ts: u64,
             ke_off: usize, ta_desc_fw_va: u64, ta_desc_low_va: u64, qos_slot: u32,
-            ta_rce: cmd::KickSlots, ray_scratch: bool,
+            ta_rce: cmd::KickSlots, ray_scratch: bool, last: u64,
         ) {
             let is_m5 = sr.is_m5;
             let mut ta_deps = [(0u32, 0u64, 0u64);
@@ -10068,7 +10067,6 @@ impl Queue {
                 for dep in &mut ta_deps[..ta_deps_len] {
                     dep.2 = 1;
                 }
-                let last = LAST_J813_FRAGMENT.load(Ordering::Acquire);
                 if last != 0 {
                     let lqid = (last >> 40) as u32;
                     let lts = last & ((1u64 << 40) - 1);
@@ -10136,11 +10134,16 @@ impl Queue {
                 qos_share,
             );
         };
+        // The next render's tiling waits for this one's fragment kick, whoever submits it. Held from
+        // reading the last kick until this one is published, so that two queues cannot both wait
+        // for the same older kick and then overlap each other.
+        let mut last_fragment = j813.then(|| self.fw.j813_last_fragment.lock());
+        let last = last_fragment.as_ref().map_or(0, |last| **last);
         if is_m5 {
             encode_sksm_render_ta_kick(
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
-                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false,
+                ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce, false, last,
             );
             encode_sksm_render_fs_kick(
                 sr, &fs_comp_deps[..fs_comp_n], is_m5, j813, g17d, prio, kick_ts, prev_ts,
@@ -10157,7 +10160,7 @@ impl Queue {
                 sr, fw_waits, rend_pair, &m5_order, prior_render, other_fs_kick, &hazards,
                 &ta_comp_deps[..ta_comp_n], j813, g17d, prio, kick_ts, prev_ts, ke_off,
                 ta_desc_fw_va, ta_desc_low_va, qos_slot, ta_rce,
-                cmd.render_ray[0].scratch.enabled(),
+                cmd.render_ray[0].scratch.enabled(), last,
             );
             publish_qos(sr);
             if sr.registered != Some(prio) {
@@ -10252,10 +10255,9 @@ impl Queue {
                 DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, !is_hal400), prio },
                 may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
             );
-            LAST_J813_FRAGMENT.store(
-                (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
-                Ordering::Release,
-            );
+            if let Some(mut last) = last_fragment.take() {
+                *last = (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1));
+            }
         } else {
             shim::dsb_sy();
             publish_qos(sr);
@@ -11502,6 +11504,7 @@ impl Queue {
                 }
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
+                    let prep_sleep_epoch = self.fw.sleep_epoch();
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
                     let is_compute =
@@ -12106,7 +12109,13 @@ impl Queue {
                     };
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
-                    if self.fw.reset_generation() != prep_rgen {
+                    /*
+                     * A restart after a system sleep advances only the sleep epoch. A submission
+                     * that waited at the gate through one has to register its queue again.
+                     */
+                    if self.fw.reset_generation() != prep_rgen
+                        || self.fw.sleep_epoch() != prep_sleep_epoch
+                    {
                         db.flush();
                         continue 'retry;
                     }
@@ -15862,6 +15871,36 @@ mod sksm_tvb_shrink_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_m5_heap_rebind_after_reclaim() {
+        let lay = cmd::PbLayout::new(true, 24 << 30);
+        let n = cmd::M5_TVB_BLOCKS;
+        let base = make_base_blocks(true);
+        let mut fresh = alloc_pb(lay.bytes());
+        init_pb(&mut fresh, lay, &base[..n]);
+        let mut pb = alloc_pb(lay.bytes());
+        pb.copy_from_slice(&fresh);
+
+        // A large render grows the idle heap by 61 blocks.
+        let added = (0..61usize).map(|i| 0x10_8200_0000u64 + (i as u64) * 0x88000);
+        let (h, list) = pb.split_at_mut(lay.pages_off);
+        let (total, pages) = lay.m5_idle_heap(h, n, added, 0, |i, p| put_u32(list, i * 4, p));
+        assert_eq!((total, pages), (77, 77 * 16));
+
+        // The idle reclaim takes the extensions, then the close resets only the control words.
+        let control = lay.control_off();
+        pb[control..control + 0x80].fill(0);
+        put_u32(&mut pb, control, n as u32);
+        put_u32(&mut pb, control + 4, n as u32);
+        put_u32(&mut pb, control + 0x60, 1);
+
+        // The next VM must get the base heap in the header, block table, page list and control.
+        assert!(rebind_m5_heap(&mut pb, lay, &base[..n]).is_ok());
+        assert_eq!(rd32(&pb, 0x34), (n * 16) as u32);
+        assert_eq!(rd32(&pb, 0x54), (n * 16 - 1) as u32);
+        assert!(pb[..] == fresh[..]);
     }
 
     #[test]

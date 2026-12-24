@@ -3359,6 +3359,67 @@ static void program_h17_cycle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/*
+ * Two programs of the same shape with different weights, loaded in turn. The
+ * firmware can still hold what it read at an address before, so neither gets
+ * code or section memory that holds the other's bytes. Loading the program
+ * that left its memory last maps nothing.
+ */
+static void program_changed_code_moves_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 17);
+	struct ane_h16_hwx_snapshot *first, *other;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	struct ane_h16_program *p = NULL;
+	unsigned int i, r, code = ANE_H16_REGIONS, maps = 0;
+	u64 dva;
+	u8 *bytes;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	mobilenet_sections(test, aux, aux_size);
+	first = mobilenet_snapshot(test);
+	other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, first);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, first, aux, aux_size, &p), 0);
+	for (r = 0; r < p->plan.count; r++)
+		if (p->plan.regions[r].kind == ANE_H16_REGION_KERNEL)
+			code = r;
+	KUNIT_ASSERT_LT(test, code, p->plan.count);
+	bytes = kvmemdup(first->bytes, first->size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bytes);
+	bytes[p->plan.regions[code].file_offset + p->plan.regions[code].file_size / 2] ^= 0xff;
+	ret = ane_h16_hwx_snapshot_create(bytes, first->size, other);
+	kvfree(bytes);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, other), 0);
+	dva = p->regions[code].dva;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+
+	for (i = 0; i < 4; i++) {
+		p = NULL;
+		KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, i & 1 ? first : other, aux,
+							   aux_size, &p), 0);
+		if (!i)
+			KUNIT_EXPECT_NE(test, p->regions[code].dva, dva);
+		KUNIT_EXPECT_EQ(test, memcmp(p->regions[code].cpu,
+					     (const u8 *)(i & 1 ? first : other)->bytes +
+					     p->plan.regions[code].file_offset,
+					     p->plan.regions[code].file_size), 0);
+		KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+		ane_h16_session_put(&f->s, p);
+		if (!i)
+			maps = f->maps;
+	}
+	/* Both programs' memory is among the spares now. */
+	KUNIT_EXPECT_EQ(test, f->maps, maps);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
 /* A program whose teardown failed keeps its memory and is never freed. */
 static void program_failed_close_keeps_test(struct kunit *test)
 {
@@ -6778,6 +6839,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_sleep_restart_deferred_test),
 	KUNIT_CASE(program_cycle_test),
 	KUNIT_CASE(program_h17_cycle_test),
+	KUNIT_CASE(program_changed_code_moves_test),
 	KUNIT_CASE(program_failed_close_keeps_test),
 	KUNIT_CASE(program_busy_test),
 	KUNIT_CASE(program_cached_sync_test),

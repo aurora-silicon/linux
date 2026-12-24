@@ -5321,6 +5321,11 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
+    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
+    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
+    /// Taken before `sksm_tx`.
+    #[pin]
+    pub(crate) j813_last_fragment: Mutex<u64>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -5967,6 +5972,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
+                j813_last_fragment <- new_mutex!(0),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
@@ -13324,6 +13330,13 @@ impl Firmware {
         self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one.
+    pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
+        let can_stop =
+            crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        self.stage_a.lock().vetoes_deep(can_stop)
+    }
+
     pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
         fn count_some<T, S, const N: usize>(m: &Mutex<S>) -> u32
         where
@@ -13465,8 +13478,11 @@ impl Firmware {
         let primary = data.pri_ctrl_state;
         let secondary = data.sec_ctrl_state;
         drop(store);
+        /*
+         * `work_reserved` may be set: a kick reserves its room before it waits at the gate, and
+         * tries again after the sleep. Only a kick inside the gate writes to a ring.
+         */
         let tx = self.sksm_tx.lock();
-        if tx.work_reserved != [0; 12] { return Err(EBUSY); }
         let work = tx.work_states.iter().copied().zip(tx.work_prod);
         let ctrl_count = if dual { 2 } else { 1 };
         let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
@@ -13883,6 +13899,17 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    /// The system suspend is over and user space runs again. `.complete` has restarted the GPU
+    /// unless a dark wake parked it and the sleep after that failed before this device's
+    /// `.prepare`: then `.complete` did not run again, and every submission waits for the restart.
+    pub(crate) fn stage_a_post_suspend(&self) {
+        if !self.stage_a.lock().is_parked() { return; }
+        if let Some(dev) = self.dev() {
+            dev_warn!(dev, "dark wake over without a resume: restarting the GPU now\n");
+        }
+        self.stage_a_complete();
     }
 
     pub(crate) fn stage_a_complete(&self) {

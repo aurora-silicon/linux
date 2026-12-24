@@ -1632,6 +1632,25 @@ void apple_sleep_apcie_ports_owned(bool owned)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
+/* Kept out of struct apple_sleep so apple_sep and apple-sleep may probe in either order. */
+static bool enclave_bound;
+
+static bool sleep_enclave_missing_for(const struct apple_sleep_soc *soc, bool bound)
+{
+	return soc->require_enclave && !bound;
+}
+
+static bool sleep_enclave_missing(const struct apple_sleep *s)
+{
+	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound));
+}
+
+void apple_sleep_enclave_bound(bool bound)
+{
+	WRITE_ONCE(enclave_bound, bound);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_bound);
+
 /*
  * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
  * struct apple_sleep so that driver may probe before this one.
@@ -1669,6 +1688,22 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 }
 EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 
+/* Whether a driver objects to a deep sleep now. @dev is the sleep controller, for the log. */
+bool apple_sleep_driver_vetoes_deep(struct device *dev)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
  * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
@@ -1677,7 +1712,6 @@ EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
-	struct apple_sleep_deep_veto *veto;
 
 	/* No S2R mailbox for this boot after a cold hibernate restore: .begin would refuse. */
 	if (READ_ONCE(s->mbox_lost)) {
@@ -1691,15 +1725,13 @@ static bool apple_sleep_deep_vetoed(void)
 		return true;
 	}
 
-	guard(mutex)(&sleep_deep_veto_lock);
-	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
-		if (!veto->vetoes || veto->vetoes(veto->dev)) {
-			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
-			return true;
-		}
+	/* SEP must take a sleep request on this SoC: unbound, .enter would refuse. */
+	if (sleep_enclave_missing(s)) {
+		dev_info(s->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
+		return true;
 	}
 
-	return false;
+	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
@@ -8586,6 +8618,12 @@ static int apple_sleep_begin(suspend_state_t state)
 	if (sleep_apcie_ports_orphaned(apple_sleep)) {
 		dev_err(apple_sleep->dev, "refused: no host sets the PCIe ports up again after a deep sleep\n");
 		return -EBUSY;
+	}
+
+	/* Catch a concurrent SEP unbind before suspending devices; .enter keeps its check too. */
+	if (sleep_enclave_missing(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: apple_sep PM is not registered\n");
+		return -ENODEV;
 	}
 
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);

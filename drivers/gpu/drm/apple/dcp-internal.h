@@ -341,19 +341,18 @@ struct dcp_brightness {
 	bool requested;
 	/*
 	 * Fade between levels where the firmware takes a DAC value in each
-	 * swap.  level is the one set last, in nits; crtc mutex.
+	 * swap.  level_q16 is the one set last, in 16.16 nits, fade_to the
+	 * running fade's target in nits.  Under the backlight lock.
 	 */
 	struct delayed_work fade_work;
-	unsigned long fade_start;
-	u32 level;
+	struct dcp_bl_ramp ramp;
+	u32 fade_to;
+	u32 level_q16;
 	/*
 	 * Level 0 was requested: the swap switches the backlight off (bl_power
 	 * 0), as the poweroff swap does.
 	 */
 	bool off;
-	u32 fade_from;
-	u32 fade_to;
-	bool fading;
 	/*
 	 * Without the present-coupled policy: the level the last present set
 	 * (struct dcp_bl_presented), while nits is the firmware's report.
@@ -687,6 +686,13 @@ struct apple_dcp_hw_data {
 	 */
 	bool linear_scanout_only;
 	/*
+	 * The firmware takes exactly one surface per swap, unscaled and
+	 * covering the whole frame, and refuses the swap otherwise: it cannot
+	 * blend a cursor or overlay on top. Expose surface 0 only, see
+	 * dcp_limit_iomfb_surfaces().
+	 */
+	bool single_full_frame;
+	/*
 	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
 	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
@@ -924,6 +930,8 @@ struct apple_dcp {
 	bool rtkit_adopted;
 	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
 	bool adopted_dptx_release_pending;
+	/* From the deferral until that release is over: the loader's display is still up */
+	bool adopted_dptx_up;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.
@@ -1452,7 +1460,7 @@ struct apple_dcp {
 	bool prc_disabled_in_fw;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
-	 * SDR white in nits it was given for, and a power off since, after
+	 * SDR white in 16.16 nits it was given for, and a power off since, after
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
 	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
@@ -1465,7 +1473,7 @@ struct apple_dcp {
 	bool edr_ramping;
 	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
 	bool edr_wind_down;
-	/* SDR white in nits of the present being built (H17P backlight) */
+	/* SDR white in 16.16 nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;
 	struct dcp_set_digital_out_mode_req mode;
 
@@ -2019,11 +2027,12 @@ struct apple_dcp {
 		spinlock_t lock;
 		struct dcp_backlight_state state;
 		void (*kick)(struct apple_dcp *dcp);
-		/* Steps a running fade; fade_start is its start in jiffies. */
+		/* Steps a running fade when no frame does. */
 		struct delayed_work fade_work;
+		/* The last commit that was not for the level alone. */
+		ktime_t last_frame;
 		struct work_struct notify_work;
 		struct delayed_work retry_work;
-		unsigned long fade_start;
 		/* Rate limit for firmware re-send requests. */
 		unsigned long resent_at;
 		bool resent;
@@ -2439,6 +2448,9 @@ int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+bool apple_dcp_cursor_plane(struct device *dev, struct apple_dcp *dcp,
+			    const unsigned long *iomfb_surfaces,
+			    unsigned long top_surf);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -2780,6 +2792,18 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 }
 
 /*
+ * Whatever surfaces the device tree lists, a pipe whose firmware cannot blend
+ * gets its primary plane only. Compositors then draw the cursor themselves.
+ */
+static inline void dcp_limit_iomfb_surfaces(struct apple_dcp *dcp)
+{
+	if (!dcp->hw.single_full_frame)
+		return;
+	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
+	set_bit(0, dcp->iomfb_surfaces);
+}
+
+/*
  * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
  * scanout planes. Non-H17P profiles support Interchange across multi-surface
  * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
@@ -2882,11 +2906,12 @@ static inline u32 dcp_scaling_mode_mask(int connector_type)
 /*
  * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
  * rectangles on the swap path. The H17P external method profile, M4, ext26,
- * v14_7, v26_6 and iBoot require 1:1 scanout.
+ * v14_7, v26_6, iBoot and pipes marked single_full_frame require 1:1 scanout.
  */
 static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
 {
-	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp))
+	if (!dcp || dcp_is_ext26(dcp) || dcp_is_external_h17p(dcp) ||
+	    dcp->hw.single_full_frame)
 		return false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

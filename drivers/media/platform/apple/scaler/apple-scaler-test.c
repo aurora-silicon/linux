@@ -2975,6 +2975,112 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 }
 
 /*
+ * An engine that stays on (T6050): off until its first job, then on between jobs
+ * however long the pause. A failed job, a system sleep and unbind turn it off,
+ * and the next job turns it on again.
+ */
+static void asc_test_msr23_stay_on(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_buffer *src_buf, *dst_buf;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-msr23-stay-on");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	src_buf = kunit_kzalloc(test, sizeof(*src_buf), GFP_KERNEL);
+	dst_buf = kunit_kzalloc(test, sizeof(*dst_buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src_buf);
+	KUNIT_ASSERT_NOT_NULL(test, dst_buf);
+	src_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src_buf->vb.vb2_buf.num_planes = 1;
+	dst_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_dst_vq(m2m_ctx);
+	dst_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst_buf->vb.vb2_buf.num_planes = 1;
+	v4l2_m2m_buf_queue(m2m_ctx, &src_buf->vb);
+	v4l2_m2m_buf_queue(m2m_ctx, &dst_buf->vb);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	asc_kunit_stay_on(asc);
+	KUNIT_ASSERT_NOT_NULL(test, asc_kunit_attach_msr23(asc));
+	asc_kunit_msr23_set_state(asc, true, false);
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	dev->pm_domain = &asc_test_msr23_pm_domain;
+	pm_runtime_set_autosuspend_delay(dev, 20);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_msr23_pm_cleanup, dev), 0);
+
+	obs.dev = dev;
+	obs.asc = asc;
+	test->priv = &obs;
+	kunit_activate_static_stub(test, msr23_restart, asc_test_stub_msr23_restart);
+	kunit_activate_static_stub(test, msr23_run, asc_test_stub_msr23_run);
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_msr23_complete);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+
+	/* Two jobs with a pause of several autosuspend delays: one power-on. */
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_FALSE(test, asc_test_wait_rpm_suspended(dev, 200));
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_started(asc));
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_FALSE(test, asc_test_wait_rpm_suspended(dev, 200));
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 2U);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
+
+	/* A job that takes the core out of service still turns it off to restart it. */
+	obs.msr_run_fault = true;
+	obs.msr_run_err = -ETIMEDOUT;
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
+	obs.msr_run_fault = false;
+	obs.msr_run_err = 0;
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 2U);
+	KUNIT_EXPECT_FALSE(test, asc_test_wait_rpm_suspended(dev, 200));
+
+	/* System sleep: off, and not turned on by the wake. */
+	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
+	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_EQ(test, obs.restarts, 2U);
+
+	/* The next job holds it again; unbind lets go. */
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 3U);
+	KUNIT_EXPECT_FALSE(test, asc_test_wait_rpm_suspended(dev, 200));
+	asc_unbind(asc);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+}
+
+/*
  * Unbind must drain any live job, cancel work, disable direct-MMIO IRQ, and
  * keep asc + m2m_dev alive via v4l2_dev until the last open fd closes.
  */
@@ -3538,6 +3644,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
 	KUNIT_CASE(asc_test_msr23_rpm_lifecycle),
 	KUNIT_CASE(asc_test_msr23_rpm_failure_and_sleep),
+	KUNIT_CASE(asc_test_msr23_stay_on),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
