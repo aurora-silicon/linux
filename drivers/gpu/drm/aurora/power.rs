@@ -335,7 +335,7 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
-            let idle_window = now.wrapping_sub(self.window_ns);
+            let idle_window = now.saturating_sub(self.window_ns);
             if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
                 /* Close a stale empty idle window on burst entry so the incoming burst is
                  * measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a long
@@ -383,7 +383,7 @@ impl Governor {
                 self.burst_streak = 0;
             }
         }
-        let window = now.wrapping_sub(self.window_ns);
+        let window = now.saturating_sub(self.window_ns);
         if window >= WINDOW_NS {
             if let Some(since) = self.busy_since.as_mut() {
                 self.busy_ns += now.saturating_sub(*since);
@@ -414,11 +414,11 @@ impl Governor {
     /// publication before it can skip the service. `None` in any other state.
     pub(crate) fn steady_until(&self, limit: u32) -> Option<u64> {
         (self.is_busy() && self.demand >= self.top.min(limit))
-            .then(|| self.window_ns.wrapping_add(WINDOW_NS))
+            .then(|| self.window_ns.saturating_add(WINDOW_NS))
     }
 
     pub(crate) fn next_check(&self, now: u64, limit: u32) -> Option<u64> {
-        let into = now.wrapping_sub(self.window_ns);
+        let into = now.saturating_sub(self.window_ns);
         if self.is_busy() {
             if self.demand < self.top.min(limit) {
                 return Some(RAMP_WINDOW_NS.saturating_sub(into).max(1_000_000));
@@ -697,7 +697,7 @@ impl ClpcBusyShare {
     /// Timestamp until which hot-path publication can skip taking `classic_power.lock()`.
     pub(crate) fn steady_until(&self) -> Option<u64> {
         if self.busy_since.is_some() && !self.below_top {
-            self.window_start.map(|s| s.wrapping_add(CLPC_BUSY_WINDOW_NS))
+            self.window_start.map(|s| s.saturating_add(CLPC_BUSY_WINDOW_NS))
         } else {
             None
         }

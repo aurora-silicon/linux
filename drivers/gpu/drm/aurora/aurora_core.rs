@@ -19712,4 +19712,59 @@ mod tests {
             m4.run_sets.get() => 0,
         );
     }
+
+    #[test]
+    fn test_classic_governor_out_of_order_timestamp_no_wrap() {
+        use power::{ClpcBusyShare, Governor, FLOOR, WINDOW_NS as W};
+
+        const TOP: u32 = 10;
+        const T: u64 = 1_000_000_000;
+
+        /* 1. Busy at TOP: a stale timestamp older than `window_ns` must never underflow
+         *    `now - window_ns` to ~u64::MAX, wipe `average`, or drop `demand` to FLOOR. */
+        let mut g = Governor::new(TOP);
+        eqs!(g.govern(T, TOP, false) => FLOOR);
+        g.busy(T);
+        for n in 1..=8 {
+            eqs!(g.govern(T + n * W, TOP, true) => TOP);
+        }
+        let win = T + 8 * W;
+        let avg_before = g.average;
+        eqs!(g.demand => TOP, avg_before => 88);
+
+        let stale = win - 1_000;
+        eqs!(
+            g.govern(stale, TOP, true) => TOP,
+            g.demand => TOP,
+            g.average => avg_before,
+            g.steady_until(TOP) => Some(win + W),
+            g.next_check(stale, TOP) => Some(W)
+        );
+        /* Subsequent normal window close stays at TOP and advances the EMA cleanly. */
+        eqs!(g.govern(win + W, TOP, true) => TOP, g.average => 91);
+
+        /* 2. Idle at FLOOR with non-zero smoothed average: an out-of-order `busy(stale)`
+         *    must not treat `stale - window_ns` as a stale empty idle window and wipe `average`. */
+        let mut g2 = Governor::new(TOP);
+        eqs!(g2.govern(T, TOP, false) => FLOOR);
+        g2.busy(T);
+        g2.idle(T + W / 4);
+        eqs!(g2.govern(T + W, TOP, false) => FLOOR, g2.average => 6);
+        g2.busy(T + W - 1_000);
+        checks!(g2.is_busy());
+        eqs!(g2.average => 6);
+
+        /* 3. `steady_until` saturates instead of wrapping near `u64::MAX`. */
+        let mut g3 = Governor::new(TOP);
+        let near_max = u64::MAX - 1_000;
+        eqs!(g3.govern(near_max - 2 * W, TOP, false) => FLOOR);
+        g3.busy(near_max - 2 * W);
+        eqs!(g3.govern(near_max - W, TOP, true) => TOP);
+        eqs!(g3.govern(near_max, TOP, true) => TOP);
+        eqs!(g3.steady_until(TOP) => Some(u64::MAX));
+
+        let mut clpc = ClpcBusyShare::new();
+        eqs!(clpc.on_publish(near_max) => None);
+        eqs!(clpc.steady_until() => Some(u64::MAX));
+    }
 }

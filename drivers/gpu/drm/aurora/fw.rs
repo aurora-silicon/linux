@@ -5651,6 +5651,8 @@ pub(crate) struct Firmware {
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_reclaim_work: AtomicU64,
+    /// Lock order: `classic_cooling -> classic_power -> slots -> StampSlot::inner`
+    /// and `event_lock -> classic_power -> slots -> StampSlot::inner`.
     #[pin]
     classic_power: SpinLockIrq<KBox<ClassicPower>>,
     #[pin]
@@ -9264,8 +9266,11 @@ impl Firmware {
             }
         };
         if attach {
-            self.classic_power_steady.store(0, Ordering::Release);
-            let ready = self.classic_power.lock().ready;
+            let ready = {
+                let p = self.classic_power.lock();
+                self.classic_power_steady.store(0, Ordering::Release);
+                p.ready
+            };
             if ready {
                 shim::delayed_work_arm(self.classic_power_work(), 1);
             }
@@ -9286,9 +9291,26 @@ impl Firmware {
         self.clpc_poking.fetch_sub(1, Ordering::Release);
     }
 
+    fn refresh_classic_clpc_active(&self) {
+        if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_poke_effort(raw, power::FULL_EFFORT, 0);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     pub(crate) fn classic_power_service(&self, publishing: bool) {
-        let now = self.power_now();
-        if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
+        if publishing {
+            /* Pair with `classic_power_drained()`: order the caller's slot activation
+             * before testing `classic_power_steady` so a concurrent drain cannot mark
+             * the governor idle while this submission skips `classic_power_service`. */
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.power_now() < self.classic_power_steady.load(Ordering::Acquire) {
+                return;
+            }
+        }
         let mut c = self.classic_cooling.lock();
         let (ready, was_busy) = {
             let p = self.classic_power.lock();
@@ -9355,9 +9377,10 @@ impl Firmware {
         };
         let has_clpc = self.clpc_raw.load(Ordering::Relaxed) != 0;
         let cooling_due_ns = cooling_due_ns.or_else(|| has_clpc.then_some(power::SAMPLE_NS));
-        let (next, steady, clpc_action, was_busy_before) = {
+        let (next, clpc_action, was_busy_before, is_busy_after) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
+            let now = self.power_now();
             let busy = p.gov.is_busy();
             let cooling_ceil = if has_cooling {
                 power::cooling_ceiling(p.gov.top, cooling_level)
@@ -9377,11 +9400,12 @@ impl Firmware {
             } else {
                 p.clpc_busy.on_service(now, busy)
             };
+            let is_busy_after = p.gov.is_busy();
             let mut next = power::classic_next_check(
                 p.gov.next_check(now, limit),
                 p.clpc_busy.next_check(now),
             );
-            if p.gov.is_busy() {
+            if is_busy_after {
                 if let Some(ns) = cooling_due_ns {
                     next = Some(next.map_or(ns, |cur| cur.min(ns)));
                 }
@@ -9397,14 +9421,18 @@ impl Firmware {
                     .map(|(a, b)| a.min(b))
                     .map_or(0, |until| {
                         if let Some(ns) = cooling_due_ns {
-                            until.min(now.wrapping_add(ns))
+                            until.min(now.saturating_add(ns))
                         } else {
                             until
                         }
                     })
             };
-            (next, steady, clpc_action, busy)
+            self.classic_power_steady.store(steady, Ordering::Release);
+            (next, clpc_action, busy, is_busy_after)
         };
+        if !publishing && is_busy_after {
+            self.refresh_classic_clpc_active();
+        }
         self.apply_classic_clpc_busy(clpc_action);
         let sample_due = (has_cooling && power::read_due(c.last_cooling_ns, cooling_now))
             || (has_clpc && power::read_due(c.last_cap_ns, cooling_now));
@@ -9433,18 +9461,22 @@ impl Firmware {
                 shim::delayed_work_mod(self.classic_power_work(), delay_ms);
             }
         }
-        self.classic_power_steady.store(steady, Ordering::Release);
         drop(c);
     }
 
     fn classic_power_drained(&self) {
-        let now = self.power_now();
         let (next, clpc_action) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
+            /* Dekker pair with `classic_power_service(true)`: clear `classic_power_steady`
+             * before re-checking `any_work_in_flight()` so a concurrent submission cannot
+             * both take the steady fast path and be overwritten as idle here. */
+            self.classic_power_steady.store(0, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.any_work_in_flight() { return; }
+            let now = self.power_now();
             p.gov.idle(now);
             let clpc_action = p.clpc_busy.on_drain(now);
-            self.classic_power_steady.store(0, Ordering::Release);
             let next = power::classic_next_check(
                 p.gov.next_check(now, p.gov.top),
                 p.clpc_busy.next_check(now),
@@ -10721,9 +10753,9 @@ impl Firmware {
 
     fn sksm_clpc_busy_publish(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let now = self.power_now();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            let now = self.power_now();
             let action = p.clpc_busy.on_publish(now);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -10734,9 +10766,10 @@ impl Firmware {
 
     fn sksm_clpc_busy_drained(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let now = self.power_now();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            if self.any_work_in_flight() { return; }
+            let now = self.power_now();
             let action = p.clpc_busy.on_drain(now);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -10747,10 +10780,10 @@ impl Firmware {
 
     fn sksm_clpc_busy_service(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let now = self.power_now();
-        let active = self.any_work_in_flight();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            let now = self.power_now();
+            let active = self.any_work_in_flight();
             let action = p.clpc_busy.on_service(now, active);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -14169,9 +14202,9 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             p.ready = false;
             p.clpc_busy.clear_active();
+            self.classic_power_steady.store(0, Ordering::Release);
             p.effective
         };
-        self.classic_power_steady.store(0, Ordering::Release);
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
         let mut written = 0usize;
         if !globals.is_null() {
@@ -14742,8 +14775,11 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         if self.spec.is_classic() {
-            self.classic_power.lock().clpc_busy.clear_active();
-            self.classic_power_steady.store(0, Ordering::Release);
+            {
+                let mut p = self.classic_power.lock();
+                p.clpc_busy.clear_active();
+                self.classic_power_steady.store(0, Ordering::Release);
+            }
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         } else {
