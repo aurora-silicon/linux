@@ -19,6 +19,7 @@
 #include <linux/bitops.h>
 #include <linux/io-pgtable.h>
 #include <linux/kernel.h>
+#include <linux/processor.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/types.h>
@@ -471,10 +472,13 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 /*
  * Clear a contiguous run of leaf DART PTEs via the GL2 monitor. The monitor's
  * deferred-TLBI quarantine table may be smaller than APPLE_GL2_DART_MAX_RANGE
- * (e.g. 64 vs 512) or partially occupied by another DART, returning -EAGAIN
- * before mutating. Flush this domain's IOTLB and halve the chunk down to 1 on
- * repeated -EAGAIN so unmaps larger than the quarantine table complete.
+ * (e.g. 64 vs 512) or filled by prior chunks / other DARTs, returning -EAGAIN
+ * before mutating. Flush this domain's IOTLB on every -EAGAIN retry (up to a
+ * bounded count), retrying the same chunk once before halving down to 1, so
+ * large unmaps complete without leaking DMA-pinned pages.
  */
+#define DART_CLEAR_MAX_EAGAIN_FLUSHES	16
+
 static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 				     dart_iopte *leaf_table, u32 start_idx,
 				     u32 count, u32 *cleared_out)
@@ -487,7 +491,8 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 
 	while (done < count) {
 		u32 chunk = min_t(u32, count - done, max_chunk);
-		bool flushed = false;
+		unsigned int flushes = 0;
+		bool flushed_this_chunk = false;
 		int rc;
 
 		for (;;) {
@@ -496,14 +501,21 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 				0, 0, true, false, NULL);
 			if (rc != -EAGAIN)
 				break;
-			if (!flushed) {
-				io_pgtable_tlb_flush_all(&data->iop);
-				flushed = true;
+			if (flushes >= DART_CLEAR_MAX_EAGAIN_FLUSHES)
+				break;
+			io_pgtable_tlb_flush_all(&data->iop);
+			flushes++;
+			if (!flushed_this_chunk) {
+				/* Retry same chunk once after flushing quarantine. */
+				flushed_this_chunk = true;
 				continue;
 			}
-			if (chunk == 1)
-				break;
-			chunk >>= 1;
+			if (chunk > 1) {
+				chunk >>= 1;
+				flushed_this_chunk = false;
+			} else {
+				cpu_relax();
+			}
 		}
 		if (rc) {
 			if (cleared_out)

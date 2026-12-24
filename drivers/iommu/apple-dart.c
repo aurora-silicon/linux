@@ -863,8 +863,8 @@ static void __iomem *apple_dart_retained_ioremap(struct apple_dart *dart,
  * normal I/O ordering barrier on arm64, so add the barriers here for the
  * tunneled DART and leave all always-on DARTs on the normal fast path.
  */
-static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
-					 void __iomem *addr)
+static inline int __apple_dart_writel_addr(struct apple_dart *dart, u32 value,
+					   void __iomem *addr, bool log_eagain)
 {
 	int ret;
 
@@ -873,11 +873,18 @@ static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
 		return 0;
 	}
 	ret = apple_gl2_dma_dart_writel(value, addr);
-	if (unlikely(ret < 0) && dart->dev && dart->gl2_refuse_rs.interval &&
+	if (unlikely(ret < 0) && (log_eagain || ret != -EAGAIN) &&
+	    dart->dev && dart->gl2_refuse_rs.interval &&
 	    __ratelimit(&dart->gl2_refuse_rs))
 		dev_err(dart->dev, "GL2 MMIO write refused: off=%#tx val=%#x rc=%d\n",
 			addr - dart->regs, value, ret);
 	return ret;
+}
+
+static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
+					 void __iomem *addr)
+{
+	return __apple_dart_writel_addr(dart, value, addr, true);
 }
 
 static inline void apple_dart_writel(struct apple_dart *dart, u32 value,
@@ -893,8 +900,9 @@ static inline void apple_dart_writel(struct apple_dart *dart, u32 value,
 	}
 }
 
-static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
-					    u32 offset)
+static inline int __apple_dart_writel_checked(struct apple_dart *dart,
+					      u32 value, u32 offset,
+					      bool log_eagain)
 {
 	int ret;
 
@@ -904,12 +912,25 @@ static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
 		return 0;
 	}
 #endif
-	ret = apple_dart_writel_addr(dart, value, dart->regs + offset);
+	ret = __apple_dart_writel_addr(dart, value, dart->regs + offset,
+				       log_eagain);
 	if (unlikely(dart->tunneled)) {
 		mb();
 		isb();
 	}
 	return ret;
+}
+
+static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
+					    u32 offset)
+{
+	return __apple_dart_writel_checked(dart, value, offset, true);
+}
+
+static inline int apple_dart_writel_checked_quiet_eagain(struct apple_dart *dart,
+							 u32 value, u32 offset)
+{
+	return __apple_dart_writel_checked(dart, value, offset, false);
 }
 
 static inline u32 apple_dart_readl(struct apple_dart *dart, u32 offset)
@@ -1157,14 +1178,17 @@ static int apple_dart_invalidate_each_stream(struct apple_dart *dart);
 static int apple_dart_hw_write_ttbr_retry(struct apple_dart *dart, u32 val,
 					  u32 offset)
 {
-	int ret = apple_dart_writel_checked(dart, val, offset);
+	int ret;
 
-	if (ret == -EAGAIN && apple_gl2_dma_dart_active() &&
-	    !dart->gl2_unmediated) {
-		(void)apple_dart_invalidate_each_stream(dart);
-		ret = apple_dart_writel_checked(dart, val, offset);
+	if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
+		ret = apple_dart_writel_checked_quiet_eagain(dart, val, offset);
+		if (ret == -EAGAIN) {
+			(void)apple_dart_invalidate_each_stream(dart);
+			ret = apple_dart_writel_checked(dart, val, offset);
+		}
+		return ret;
 	}
-	return ret;
+	return apple_dart_writel_checked(dart, val, offset);
 }
 
 static int apple_dart_hw_set_ttbr(struct apple_dart_stream_map *stream_map,
@@ -3679,11 +3703,22 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 static void apple_dart_gl2_tlb_flush_all(void *cookie)
 {
 	struct iommu_domain *domain = cookie;
+	int ret;
 
 	if (!domain)
 		return;
-	(void)apple_dart_domain_flush_tlb_range(to_dart_domain(domain),
+	ret = apple_dart_domain_flush_tlb_range(to_dart_domain(domain),
 						false, 0, 0, NULL, false);
+	if (ret) {
+		struct apple_dart *dart = to_dart_domain(domain)->stream_maps[0].dart;
+
+		if (dart && dart->dev)
+			dev_err_ratelimited(dart->dev,
+					    "GL2 TLB flush-all failed: %d\n", ret);
+		else
+			pr_err_ratelimited("apple-dart: GL2 TLB flush-all failed: %d\n",
+					   ret);
+	}
 }
 
 static const struct iommu_flush_ops apple_dart_gl2_tlb_ops = {
@@ -10797,7 +10832,22 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * Drain any deferred GL2 TLB invalidations before hw_reset() clears
+	 * TTBRs (off=0x1400), otherwise the monitor refuses the clear with
+	 * -EAGAIN.
+	 */
+	ret = apple_dart_gl2_drain_pending(dart);
+	if (ret)
+		dev_warn(dev, "pre-reset GL2 TLB flush failed: %d\n", ret);
+
 	ret = apple_dart_hw_reset(dart);
+	if (ret && apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
+		dev_err(dev, "reset on resume failed (%d); skipping unchecked TTBR/TCR replay\n",
+			ret);
+		dart->reset_incomplete = ret;
+		return ret;
+	}
 
 	/*
 	 * Restore the translations even if the reset failed. It can only fail
