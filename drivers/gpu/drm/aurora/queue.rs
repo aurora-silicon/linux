@@ -4120,6 +4120,13 @@ impl SksmComputeGraph {
         persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
     }
 
+    /// Whether a deep sleep may stop firmware with this graph still in quarantine: its context is
+    /// dead there, even if the graph is not fit for reuse. Leaves `kill_ack_rgen` alone, which
+    /// only a sweep outside a recovery may set.
+    pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        self.held_until_stop || self.observe_kill_ack(was_killed)
+    }
+
     pub(crate) fn can_reclaim(
         &self, cur_rgen: u64, stopped: bool, was_killed: impl Fn(u64) -> bool,
     ) -> bool {
@@ -5400,6 +5407,13 @@ impl SksmRenderGraph {
     }
     fn observe_kill_ack(&self, was_killed: impl Fn(u64) -> bool) -> bool {
         persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
+    }
+
+    /// Whether a deep sleep may stop firmware with this graph still in quarantine: its context is
+    /// dead there, even if the graph is not fit for reuse. Leaves `kill_ack_rgen` alone, which
+    /// only a sweep outside a recovery may set.
+    pub(crate) fn lets_firmware_stop(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        self.held_until_stop || self.observe_kill_ack(was_killed)
     }
 
     pub(crate) fn can_reclaim(

@@ -825,6 +825,12 @@ impl QuarantineWaiting {
         if !held_until_stop { self.0.fetch_sub(1, Ordering::Relaxed); }
     }
 
+    /// A graph in quarantine stays there until firmware stops for good.
+    pub(crate) fn hold(&self, held_until_stop: &mut bool) {
+        self.left(*held_until_stop);
+        *held_until_stop = true;
+    }
+
     pub(crate) fn sweep_due(&self) -> bool { self.0.load(Ordering::Relaxed) != 0 }
 
     pub(crate) fn clear(&self) { self.0.store(0, Ordering::Relaxed); }
@@ -14319,6 +14325,47 @@ impl Firmware {
         self.stage_a.lock().vetoes_deep(can_stop)
     }
 
+    fn settled_quarantined_sksm(&self) -> u32 {
+        if self.spec.is_classic_or_tier3() { return 0; }
+        let killed = |c| self.was_cookie_killed(c);
+        let comp = self.quarantined_sksm_comp.lock().iter().flatten()
+            .filter(|g| g.lets_firmware_stop(killed))
+            .filter(|g| !self.channel_ack_pending(&[g.qid], false))
+            .count();
+        let render = self.quarantined_sksm_render.lock().iter().flatten()
+            .filter(|g| g.lets_firmware_stop(killed))
+            .filter(|g| !self.channel_ack_pending(&g.qids(), false))
+            .count();
+        (comp + render) as u32
+    }
+
+    /// Sends the kills held back for other programs and gives what is in quarantine a short time
+    /// to leave it, now that the GPU is drained. No sweep starts after the limit.
+    fn stage_a_settle_quarantine(&self) {
+        const TICK_MS: i64 = 5;
+        const LIMIT_NS: u64 = 250_000_000;
+        if self.spec.is_classic_or_tier3() { return; }
+        let start = shim::timer_ns();
+        while self.sksm_quarantine_waiting.sweep_due() || !self.held_kills.lock().is_empty() {
+            self.reclaim_quarantined_sksm();
+            fsleep(Delta::from_millis(TICK_MS));
+            if shim::timer_ns().saturating_sub(start) >= LIMIT_NS || !self.is_healthy() { return; }
+        }
+    }
+
+    /// Firmware stopped with these graphs unfit for reuse: kick items unread or the pool not
+    /// settled. Nothing after the restart can tell when they are, so they stay mapped and take
+    /// their slots until the driver stops firmware for good.
+    fn stage_a_hold_quarantine(&self) {
+        let waiting = &self.sksm_quarantine_waiting;
+        for g in self.quarantined_sksm_comp.lock().iter_mut().flatten() {
+            waiting.hold(&mut g.held_until_stop);
+        }
+        for g in self.quarantined_sksm_render.lock().iter_mut().flatten() {
+            waiting.hold(&mut g.held_until_stop);
+        }
+    }
+
     pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
         fn count_some<T, S, const N: usize>(m: &Mutex<S>) -> u32
         where
@@ -14326,7 +14373,9 @@ impl Firmware {
         {
             m.lock().iter().filter(|e| e.is_some()).count() as u32
         }
+        let settled_sksm = self.settled_quarantined_sksm();
         crate::sleep::StageAQuiescence {
+            settled_sksm,
             open_files: self.open_files.load(Ordering::Acquire), live_vms: self.uat.live_vms(),
             active_kicks: self.kick_in_flight.load(Ordering::Acquire),
             quarantined_classic_comp: count_some(&self.quarantined_classic_comp),
@@ -14623,6 +14672,7 @@ impl Firmware {
         }
         // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
+        self.stage_a_hold_quarantine();
         self.clear_idle_fl_slots();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
@@ -14851,6 +14901,7 @@ impl Firmware {
             && self.stage_a_available();
         let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {
             self.stage_c_drain()?;
+            self.stage_a_settle_quarantine();
             true
         } else { false };
         let action = {
