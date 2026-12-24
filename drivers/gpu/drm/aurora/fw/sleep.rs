@@ -857,9 +857,13 @@ impl Firmware {
         let rtk = guard.ptr;
         {
             let mut guard = self.classic_base_bound.lock();
-            *guard = ScsBinding::NONE;
-            self.classic_base_bound_ptr.store(0, Ordering::Release);
-            self.classic_base_has_replaced.store(false, Ordering::Release);
+            **guard = [const { ScsBinding::NONE }; crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+            for p in &self.classic_base_bound_ptr {
+                p.store(0, Ordering::Release);
+            }
+            for r in &self.classic_base_has_replaced {
+                r.store(false, Ordering::Release);
+            }
         }
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];

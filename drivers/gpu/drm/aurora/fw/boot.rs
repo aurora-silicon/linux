@@ -251,6 +251,10 @@ impl Firmware {
             }),
             GFP_KERNEL,
         )?;
+        let classic_base_bound_init = KBox::init(
+            pin_init::init_array_from_fn(|_| ScsBinding::NONE),
+            GFP_KERNEL,
+        )?;
         let classic_scs_bound_init = KBox::init(
             pin_init::init_array_from_fn(|_| ScsBinding::NONE),
             GFP_KERNEL,
@@ -488,9 +492,11 @@ impl Firmware {
                 sksm_queue_va: sksm_queue_va_init,
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
-                classic_base_bound <- new_mutex!(ScsBinding::NONE),
-                classic_base_bound_ptr: AtomicU64::new(0),
-                classic_base_has_replaced: AtomicBool::new(false),
+                classic_base_bound <- new_mutex!(classic_base_bound_init),
+                classic_base_bound_ptr:
+                    [const { AtomicU64::new(0) }; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
+                classic_base_has_replaced:
+                    [const { AtomicBool::new(false) }; crate::chip::CLASSIC_VM_COMPUTE_PIPES],
                 classic_comp_pipes <- new_mutex!(classic_comp_pipes_init),
                 classic_producers <- new_spinlock_irq!(classic_producers_init),
                 classic_render_pipes <- new_mutex!(classic_render_pipes_init),
