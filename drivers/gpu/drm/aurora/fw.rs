@@ -38,8 +38,8 @@ use crate::target::{
     target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
 use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_CACHED_RW,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 use crate::vm::OpenPairStep;
 
@@ -11146,15 +11146,23 @@ impl Firmware {
         ok
     }
 
-    pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
-        for (i, &pa) in pages.iter().enumerate() {
-            self.uat.map_lower_fw_range(
-                lower_gva + (i as u64) * (PAGE_SIZE as u64), pa, PAGE_SIZE as u64,
-                PTE_GPU_SHARED_RW,
-            )?;
+    fn map_lower_pages_with_prot(&self, lower_gva: u64, pages: &[u64], attrs: u64) -> Result {
+        if !pages.is_empty() {
+            self.uat.map_lower_fw_pages(lower_gva, pages, attrs)?;
         }
         self.uat.sync_and_mirror();
         Ok(())
+    }
+
+    pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
+        self.map_lower_pages_with_prot(lower_gva, pages, PTE_GPU_SHARED_RW)
+    }
+
+    /// Map GPU-only internal pages in the lower firmware page table with full GPU L2 + SLC
+    /// write-back caching (`PTE_ATTR_CACHED`). Must only be used for pages that neither the CPU
+    /// nor ASC firmware access while mapped, matching the client VM mapping's cacheability.
+    pub(crate) fn map_lower_cached_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
+        self.map_lower_pages_with_prot(lower_gva, pages, PTE_GPU_CACHED_RW)
     }
 
     #[inline(never)]
