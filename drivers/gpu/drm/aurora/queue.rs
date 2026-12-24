@@ -11473,7 +11473,10 @@ impl Queue {
                     } else {
                         &mut fs_waits
                     };
-                    if gen == 0 || !target.adopt_fence(f, self.vm.id, no_query_access, false) {
+                    if gen == 0
+                        || self.fw.tier3_render_waits_on_cpu()
+                        || !target.adopt_fence(f, self.vm.id, no_query_access, false)
+                    {
                         if let Some(ts) = ts_node {
                             let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                         }
@@ -11572,13 +11575,17 @@ impl Queue {
         }
         let d_no_query = deferred_no_query_access(d.no_query_access, &d.cmds[d.next..]);
         let (ext_waits, ext_fences) = match self.fw.tier3_source_gen().and_then(|gen| {
+            let has_render = Self::tier3_has_render_cmd(&d.cmds[d.next..]);
+            if has_render && self.fw.tier3_render_waits_on_cpu() {
+                return None;
+            }
             Self::try_adopt_tier3_waits(
                 &d.waits,
                 &d.inputs,
                 self.vm.id,
                 gen,
                 d_no_query,
-                !Self::tier3_has_render_cmd(&d.cmds[d.next..]),
+                !has_render,
             )
         }) {
             Some((hw, fences))
@@ -11820,13 +11827,17 @@ impl Queue {
         let mut must_defer = !g.backlog[0].is_empty();
         if !must_defer && (!waits.is_empty() || !inputs.is_empty()) {
             match self.fw.tier3_source_gen().and_then(|gen| {
+                let has_render = Self::tier3_has_render_cmd(&cmds);
+                if has_render && self.fw.tier3_render_waits_on_cpu() {
+                    return None;
+                }
                 Self::try_adopt_tier3_waits(
                     &waits,
                     &inputs,
                     self.vm.id,
                     gen,
                     k_no_query,
-                    !Self::tier3_has_render_cmd(&cmds),
+                    !has_render,
                 )
             }) {
                 Some((hw, fences))

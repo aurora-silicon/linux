@@ -899,7 +899,11 @@ pub(crate) fn tier3_pick_comp_queue(
     queue_id: u32,
     sticky_qi: Option<usize>,
     in_flight: &[usize; COMP_QUEUES],
+    single: bool,
 ) -> usize {
+    if single {
+        return 0;
+    }
     if let Some(q) = sticky_qi {
         return q.min(COMP_QUEUES - 1);
     }
@@ -1925,7 +1929,7 @@ impl Tier3Runtime {
         for qi in 0..COMP_QUEUES {
             in_flight[qi] = self.comp_slots[qi].in_flight();
         }
-        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight)
+        tier3_pick_comp_queue(queue_id, sticky_qi, &in_flight, self.soc.single_compute_queue())
     }
 
     /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
@@ -3283,6 +3287,13 @@ impl Tier3Runtime {
             Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[6])?,
             Tier3DmQueue::new(pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOTS[7])?,
         ])
+    }
+
+    /// Whether a render that waits for compute is held back on the CPU instead of being published
+    /// with a hardware wait. With one compute queue that wait can cover other programs' long jobs,
+    /// and a published render keeps their renders out (`tier3_vm_switch_blocked`).
+    pub(crate) const fn render_waits_on_cpu(&self) -> bool {
+        self.soc.single_compute_queue()
     }
 
     #[inline]
