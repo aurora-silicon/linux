@@ -911,8 +911,6 @@ void tb_switch_remove(struct tb_switch *sw);
 void tb_switch_suspend(struct tb_switch *sw, bool runtime);
 int tb_switch_suspend_cio(struct tb_switch *sw);
 int tb_switch_cio_pm_roles(struct tb_switch *sw);
-void tb_switch_cio_test_dock(u64 *route, ktime_t *bit, ktime_t *ready, int *ret);
-void tb_switch_cio_test_host(struct tb *tb, bool slept);
 int tb_switch_resume(struct tb_switch *sw, bool runtime);
 int tb_switch_reset(struct tb_switch *sw);
 int tb_switch_wait_for_bit(struct tb_switch *sw, u32 offset, u32 bit,
@@ -1139,7 +1137,6 @@ int tb_switch_clx_pm_roles(struct tb_switch *sw);
 int tb_switch_clx_macos_cycle(struct tb_switch *sw);
 void tb_clx_test_set_caller(void *caller);
 void tb_clx_test_fw_log(unsigned int from, unsigned int to);
-void tb_clx_test_sleep_report(struct tb *tb, ktime_t entry);
 
 /**
  * tb_switch_clx_is_enabled() - Checks if the CLx is enabled

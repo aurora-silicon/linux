@@ -714,12 +714,14 @@ static void __exception_irq_entry aic_handle_irq(struct pt_regs *regs)
 	}
 }
 
-static int aic_irq_set_affinity(struct irq_data *d,
-				const struct cpumask *mask_val, bool force)
+static int __aic_irq_set_affinity(struct irq_data *d,
+				  const struct cpumask *mask_val, bool force,
+				  const u32 *cpu_hwids, unsigned int nr_hwids)
 {
 	irq_hw_number_t hwirq = irqd_to_hwirq(d);
 	struct aic_irq_chip *ic = irq_data_get_irq_chip_data(d);
-	int cpu;
+	unsigned int cpu;
+	u32 hwid;
 
 	BUG_ON(!ic->info.target_cpu);
 
@@ -728,11 +730,28 @@ static int aic_irq_set_affinity(struct irq_data *d,
 	else
 		cpu = cpumask_any_and(mask_val, cpu_online_mask);
 
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	if (cpu_hwids) {
+		if (cpu >= nr_hwids)
+			return -EINVAL;
+		hwid = cpu_hwids[cpu];
+	} else {
+		hwid = per_cpu(aic_cpu_hwid, cpu);
+	}
+
 	aic_ic_write(ic, ic->info.target_cpu + AIC_HWIRQ_IRQ(hwirq) * 4,
-		     BIT(per_cpu(aic_cpu_hwid, cpu)));
+		     BIT(hwid));
 	irq_data_update_effective_affinity(d, cpumask_of(cpu));
 
 	return IRQ_SET_MASK_OK;
+}
+
+static int aic_irq_set_affinity(struct irq_data *d,
+				const struct cpumask *mask_val, bool force)
+{
+	return __aic_irq_set_affinity(d, mask_val, force, NULL, 0);
 }
 
 static int aic_irq_set_type(struct irq_data *d, unsigned int type)
@@ -770,18 +789,37 @@ static struct irq_chip aic2_chip = {
 };
 
 /*
- * AICv2 and later cannot be steered: the controller delivers each IRQ to one of
- * the CPUs that accept IRQs, whatever the requested mask. Where SIQ_CFG says
- * which CPUs those are, report them, so that threaded handlers run where the
- * hard IRQ is taken. The requested mask is accepted and kept only for
- * reporting.
+ * AICv2 and later cannot steer hard IRQs in hardware: the controller can still
+ * deliver hard IRQs to any CPU in @irq_cpus regardless of effective_affinity.
+ * Where SIQ_CFG records IRQ-accepting CPUs, intersect @mask_val with @irq_cpus
+ * when non-empty so effective_affinity reflects the requested subset for
+ * threaded IRQ handler placement, falling back to the full @irq_cpus set when
+ * disjoint (for example, CPU 0 only on T8140). When @irq_cpus is empty, report
+ * cpu_possible_mask directly without narrowing to @mask_val.
  */
+static int __aic2_routed_irq_set_affinity(struct irq_data *d,
+					  const struct cpumask *mask_val,
+					  const struct cpumask *irq_cpus)
+{
+	struct cpumask eff;
+
+	if (cpumask_empty(irq_cpus)) {
+		irq_data_update_effective_affinity(d, cpu_possible_mask);
+		return IRQ_SET_MASK_OK;
+	}
+
+	if (cpumask_and(&eff, mask_val, irq_cpus))
+		irq_data_update_effective_affinity(d, &eff);
+	else
+		irq_data_update_effective_affinity(d, irq_cpus);
+
+	return IRQ_SET_MASK_OK;
+}
+
 static int aic2_routed_irq_set_affinity(struct irq_data *d,
 					const struct cpumask *mask_val, bool force)
 {
-	irq_data_update_effective_affinity(d, cpumask_empty(&aic_irq_cpus) ?
-					   cpu_possible_mask : &aic_irq_cpus);
-	return IRQ_SET_MASK_OK;
+	return __aic2_routed_irq_set_affinity(d, mask_val, &aic_irq_cpus);
 }
 
 /* AICv2+ at EL2, where SIQ_CFG is read */
@@ -985,7 +1023,9 @@ static int aic_irq_domain_map(struct irq_domain *id, unsigned int irq,
 	return 0;
 }
 
-static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_info *info)
+static int __aic_irq_get_fwspec_info(const struct aic_irq_chip *ic,
+				     struct irq_fwspec *fwspec,
+				     struct irq_fwspec_info *info)
 {
 	const struct cpumask *mask;
 	u32 intid;
@@ -993,16 +1033,28 @@ static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_
 	info->flags = 0;
 	info->affinity = NULL;
 
+	if (fwspec->param_count < 3 || fwspec->param_count > 4)
+		return -EINVAL;
+
 	if (fwspec->param[0] != AIC_FIQ)
 		return 0;
 
-	if (fwspec->param_count == 3)
+	if (fwspec->param_count == 3) {
 		intid = fwspec->param[1];
-	else
+	} else {
+		if (fwspec->param[1] != 0)
+			return -EINVAL;
 		intid = fwspec->param[2];
+	}
 
-	if (aic_irqc->fiq_aff[intid])
-		mask = &aic_irqc->fiq_aff[intid]->aff;
+	if (intid >= AIC_NR_FIQ)
+		return -EINVAL;
+
+	if (!ic)
+		return -ENODEV;
+
+	if (ic->fiq_aff[intid])
+		mask = &ic->fiq_aff[intid]->aff;
 	else
 		mask = cpu_possible_mask;
 
@@ -1010,6 +1062,11 @@ static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_
 	info->flags = IRQ_FWSPEC_INFO_AFFINITY_VALID;
 
 	return 0;
+}
+
+static int aic_irq_get_fwspec_info(struct irq_fwspec *fwspec, struct irq_fwspec_info *info)
+{
+	return __aic_irq_get_fwspec_info(aic_irqc, fwspec, info);
 }
 
 static int aic_irq_domain_translate(struct irq_domain *id,
@@ -1083,14 +1140,26 @@ static int aic_irq_domain_translate(struct irq_domain *id,
 static int aic_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
 				unsigned int nr_irqs, void *arg)
 {
+	struct aic_irq_chip *ic = domain->host_data;
 	unsigned int type = IRQ_TYPE_NONE;
 	struct irq_fwspec *fwspec = arg;
 	irq_hw_number_t hwirq;
-	int i, ret;
+	unsigned int i;
+	int ret;
+
+	if (!nr_irqs)
+		return -EINVAL;
 
 	ret = aic_irq_domain_translate(domain, fwspec, &hwirq, &type);
 	if (ret)
 		return ret;
+
+	if (FIELD_GET(AIC_EVENT_TYPE, hwirq) == AIC_EVENT_TYPE_IRQ) {
+		if (nr_irqs > (unsigned int)ic->nr_irq - AIC_HWIRQ_IRQ(hwirq))
+			return -EINVAL;
+	} else if (nr_irqs != 1) {
+		return -EINVAL;
+	}
 
 	for (i = 0; i < nr_irqs; i++) {
 		ret = aic_irq_domain_map(domain, virq + i, hwirq + i);
@@ -1812,12 +1881,387 @@ static struct kunit_case apple_aic_sleep_test_cases[] = {
 	{}
 };
 
+static void aic_test_remove_domain(void *data)
+{
+	irq_domain_remove(data);
+}
+
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+static void aic_test_free_effective_affinity(void *data)
+{
+	struct irq_common_data *common = data;
+
+	free_cpumask_var(common->effective_affinity);
+}
+#endif
+
+static void aic_irq_get_fwspec_info_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct irq_fwspec fwspec;
+	struct irq_fwspec_info info;
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	ic->fiq_aff[AIC_CPU_PMU_E] = kunit_kzalloc(test, sizeof(*ic->fiq_aff[0]),
+						   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic->fiq_aff[AIC_CPU_PMU_E]);
+	cpumask_copy(&ic->fiq_aff[AIC_CPU_PMU_E]->aff, cpumask_of(0));
+
+	/* Reject out-of-range param_count before indexing fwspec->param[]. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param_count = 0;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	fwspec.param_count = 2;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	fwspec.param_count = 5;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	/* Non-FIQ specifiers return 0 with no affinity metadata. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 10;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Reject non-zero die for 4-cell FIQ specifiers. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 1;
+	fwspec.param[2] = AIC_CPU_PMU_E;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Reject out-of-bounds FIQ intid (3-cell and 4-cell). */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_NR_FIQ;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	fwspec.param[1] = 100;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = AIC_NR_FIQ;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), -EINVAL);
+
+	/* Reject FIQ lookup when no controller instance is initialized. */
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_E;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(NULL, &fwspec, &info), -ENODEV);
+	KUNIT_EXPECT_EQ(test, info.flags, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, NULL);
+
+	/* Valid 3-cell and 4-cell FIQ specifiers return per-FIQ or fallback affinity. */
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, IRQ_FWSPEC_INFO_AFFINITY_VALID);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, &ic->fiq_aff[AIC_CPU_PMU_E]->aff);
+
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.param_count = 4;
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = AIC_CPU_PMU_P;
+	fwspec.param[3] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, __aic_irq_get_fwspec_info(ic, &fwspec, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.flags, IRQ_FWSPEC_INFO_AFFINITY_VALID);
+	KUNIT_EXPECT_PTR_EQ(test, info.affinity, cpu_possible_mask);
+}
+
+static void aic_irq_set_affinity_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct irq_common_data *common;
+	struct irq_data d = {};
+	cpumask_t empty_mask;
+	unsigned int cpu;
+	u32 *hwid_map;
+	u32 live_hwid;
+	void *regs;
+
+	cpu = cpumask_first(cpu_online_mask);
+	KUNIT_ASSERT_LT(test, cpu, nr_cpu_ids);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	common = kunit_kzalloc(test, sizeof(*common), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, common);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&common->effective_affinity, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_free_effective_affinity,
+						  common),
+			0);
+#endif
+	regs = kunit_kzalloc(test, AIC_TARGET_CPU + 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ic->base = (void __iomem *)regs;
+	ic->info.version = 1;
+	ic->info.target_cpu = AIC_TARGET_CPU;
+
+	hwid_map = kunit_kcalloc(test, cpu + 1, sizeof(*hwid_map), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwid_map);
+
+	d.hwirq = AIC_IRQ_HWIRQ(0, 3);
+	d.chip_data = ic;
+	d.common = common;
+
+	writel_relaxed(0x5a5a5a5aU, ic->base + AIC_TARGET_CPU + 3 * 4);
+	cpumask_clear(&empty_mask);
+
+	/* Empty mask must fail with -EINVAL for both normal and forced paths. */
+	KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, &empty_mask, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), 0x5a5a5a5aU);
+	KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, &empty_mask, true), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), 0x5a5a5a5aU);
+
+	/* Valid target mask writes BIT(hwid) and updates effective affinity. */
+	hwid_map[cpu] = 3;
+	KUNIT_EXPECT_EQ(test,
+			__aic_irq_set_affinity(&d, cpumask_of(cpu), false,
+					       hwid_map, cpu + 1),
+			IRQ_SET_MASK_OK);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), BIT(3));
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpumask_of(cpu)));
+#endif
+
+	hwid_map[cpu] = 5;
+	KUNIT_EXPECT_EQ(test,
+			__aic_irq_set_affinity(&d, cpumask_of(cpu), true,
+					       hwid_map, cpu + 1),
+			IRQ_SET_MASK_OK);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4), BIT(5));
+
+	/* Production wrapper reads live per-CPU HWID without mutating global state. */
+	live_hwid = per_cpu(aic_cpu_hwid, cpu);
+	if (live_hwid < 32) {
+		KUNIT_EXPECT_EQ(test, aic_irq_set_affinity(&d, cpumask_of(cpu), false),
+				IRQ_SET_MASK_OK);
+		KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC_TARGET_CPU + 3 * 4),
+				BIT(live_hwid));
+	}
+}
+
+static void aic_irq_domain_alloc_bounds_test(struct kunit *test)
+{
+	struct aic_irq_chip *ic;
+	struct device_node *fake_node;
+	struct irq_domain *dom;
+	struct irq_fwspec fwspec;
+	int virq;
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	ic->info.version = 1;
+	ic->nr_die = 1;
+	ic->nr_irq = 16;
+
+	fake_node = kunit_kzalloc(test, sizeof(*fake_node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_node);
+	fake_node->name = "aic-kunit";
+	fake_node->full_name = "aic-kunit";
+	of_node_init(fake_node);
+
+	dom = irq_domain_create_tree(of_fwnode_handle(fake_node),
+				     &aic_irq_domain_ops, ic);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_remove_domain, dom),
+			0);
+
+	/* Zero nr_irqs must be rejected. */
+	memset(&fwspec, 0, sizeof(fwspec));
+	fwspec.fwnode = of_fwnode_handle(fake_node);
+	fwspec.param_count = 3;
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 0;
+	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 0, &fwspec), -EINVAL);
+
+	/* AIC_IRQ range running past ic->nr_irq or overflowing must be rejected. */
+	fwspec.param[1] = 15;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 2, &fwspec), -EINVAL);
+
+	fwspec.param[1] = 0;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 17, &fwspec), -EINVAL);
+
+	fwspec.param[1] = 1;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, UINT_MAX, &fwspec), -EINVAL);
+
+	/* AIC_FIQ only supports single-IRQ allocations. */
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_P;
+	KUNIT_EXPECT_EQ(test, aic_irq_domain_alloc(dom, 0, 2, &fwspec), -EINVAL);
+
+	/* Valid boundary allocations succeed and free cleanly. */
+	fwspec.param[0] = AIC_IRQ;
+	fwspec.param[1] = 14;
+	virq = irq_domain_alloc_irqs(dom, 2, NUMA_NO_NODE, &fwspec);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	irq_domain_free_irqs(virq, 2);
+
+	fwspec.param[0] = AIC_FIQ;
+	fwspec.param[1] = AIC_CPU_PMU_P;
+	virq = irq_domain_alloc_irqs(dom, 1, NUMA_NO_NODE, &fwspec);
+	KUNIT_ASSERT_GT(test, virq, 0);
+	irq_domain_free_irqs(virq, 1);
+}
+
+static void aic2_routed_irq_set_affinity_test(struct kunit *test)
+{
+	struct irq_common_data *common;
+	struct irq_data d = {};
+	struct cpumask irq_cpus, req;
+	unsigned int cpu;
+
+	cpu = cpumask_first(cpu_online_mask);
+	KUNIT_ASSERT_LT(test, cpu, nr_cpu_ids);
+
+	common = kunit_kzalloc(test, sizeof(*common), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, common);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&common->effective_affinity, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_free_effective_affinity,
+						  common),
+			0);
+#endif
+	d.common = common;
+
+	/* Empty irq_cpus reports cpu_possible_mask without narrowing to req. */
+	cpumask_clear(&irq_cpus);
+	cpumask_clear(&req);
+	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpu_possible_mask));
+#endif
+
+	KUNIT_EXPECT_EQ(test,
+			__aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      cpu_possible_mask));
+#endif
+
+	/* Empty request falls back to irq_cpus. */
+	cpumask_copy(&irq_cpus, cpumask_of(0));
+	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+					      &irq_cpus));
+#endif
+
+	if (nr_cpu_ids >= 2) {
+		/* Disjoint request preserves single-CPU irq_cpus (e.g. T8140 CPU 0). */
+		cpumask_copy(&irq_cpus, cpumask_of(0));
+		cpumask_copy(&req, cpumask_of(1));
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(0)));
+#endif
+
+		/* Subset of irq_cpus honours the requested mask. */
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, cpumask_of(1), &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(1)));
+#endif
+	}
+
+	if (nr_cpu_ids >= 4) {
+		/* Multi-CPU subset and partial overlap intersect cleanly. */
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		cpumask_set_cpu(2, &irq_cpus);
+		cpumask_set_cpu(3, &irq_cpus);
+		cpumask_clear(&req);
+		cpumask_set_cpu(1, &req);
+		cpumask_set_cpu(2, &req);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      &req));
+#endif
+
+		cpumask_clear(&irq_cpus);
+		cpumask_set_cpu(0, &irq_cpus);
+		cpumask_set_cpu(1, &irq_cpus);
+		cpumask_clear(&req);
+		cpumask_set_cpu(1, &req);
+		cpumask_set_cpu(2, &req);
+		cpumask_set_cpu(3, &req);
+		KUNIT_EXPECT_EQ(test,
+				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
+				IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
+						      cpumask_of(1)));
+#endif
+	}
+
+	/* Production wrapper reads live aic_irq_cpus without mutating it. */
+	KUNIT_EXPECT_EQ(test, aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), false),
+			IRQ_SET_MASK_OK);
+#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+	KUNIT_EXPECT_FALSE(test, cpumask_empty(irq_data_get_effective_affinity_mask(&d)));
+#endif
+}
+
+static struct kunit_case apple_aic_irq_test_cases[] = {
+	KUNIT_CASE(aic_irq_get_fwspec_info_bounds_test),
+	KUNIT_CASE(aic_irq_set_affinity_bounds_test),
+	KUNIT_CASE(aic2_routed_irq_set_affinity_test),
+	KUNIT_CASE(aic_irq_domain_alloc_bounds_test),
+	{}
+};
+
 static struct kunit_suite apple_aic_sleep_test_suite = {
 	.name = "apple_aic_sleep",
 	.test_cases = apple_aic_sleep_test_cases,
 };
 
-kunit_test_suite(apple_aic_sleep_test_suite);
+static struct kunit_suite apple_aic_irq_test_suite = {
+	.name = "apple_aic_irq",
+	.test_cases = apple_aic_irq_test_cases,
+};
+
+kunit_test_suites(&apple_aic_sleep_test_suite,
+		  &apple_aic_irq_test_suite);
 #endif
 #else
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)

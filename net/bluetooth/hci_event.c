@@ -793,6 +793,14 @@ static u8 hci_cc_read_enc_key_size(struct hci_dev *hdev, void *data,
 
 	hci_encrypt_cfm(conn, status);
 
+	/* The link was reported as encrypted but it can't be used if the key
+	 * size couldn't be read or is too small, so disconnect it as
+	 * hci_change_encrypt() does when the encryption fails, now that the
+	 * upper layers have been notified so they can cleanup.
+	 */
+	if (status && conn->state == BT_CONNECTED)
+		hci_disconnect(conn, HCI_ERROR_AUTH_FAILURE);
+
 	/* mgmt_security_level_changed() only reports the change for
 	 * connections already announced to userspace (it checks
 	 * HCI_CONN_MGMT_CONNECTED itself); otherwise it is a no-op here and
@@ -7213,9 +7221,21 @@ static void hci_le_cis_established_evt(struct hci_dev *hdev, void *data,
 
 	conn = hci_conn_hash_lookup_handle(hdev, handle);
 	if (!conn) {
-		bt_dev_err(hdev,
-			   "Unable to find connection with handle 0x%4.4x",
-			   handle);
+		if (!ev->status) {
+			struct hci_cp_disconnect cp = {
+				.handle = cpu_to_le16(handle),
+				.reason = HCI_ERROR_REMOTE_USER_TERM,
+			};
+
+			bt_dev_warn(hdev,
+				    "Disconnecting orphan CIS with handle 0x%4.4x",
+				    handle);
+			hci_send_cmd(hdev, HCI_OP_DISCONNECT, sizeof(cp), &cp);
+		} else {
+			bt_dev_err(hdev,
+				   "Unable to find connection with handle 0x%4.4x",
+				   handle);
+		}
 		goto unlock;
 	}
 

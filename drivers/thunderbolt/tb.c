@@ -11,7 +11,6 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/export.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/stringify.h>
 #include <linux/suspend.h>
@@ -1247,6 +1246,8 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 			    struct tb_port *dst_port, bool keep_asym)
 {
 	bool clx = false, clx_disabled = false, downstream;
+	int own_up = 0, own_down = 0;
+	struct tb_tunnel *tunnel;
 	struct tb_switch *sw;
 	struct tb_port *up;
 	int ret = 0;
@@ -1260,6 +1261,17 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 		sw = dst_port->sw;
 	else
 		sw = src_port->sw;
+
+	/*
+	 * tb_consumed_dp_bandwidth() leaves out the tunnel between @src_port
+	 * and @dst_port. If it is still there the link must carry it too.
+	 */
+	tunnel = tb_find_tunnel(tb, TB_TUNNEL_DP, src_port, dst_port);
+	if (tunnel) {
+		ret = tb_tunnel_consumed_bandwidth(tunnel, &own_up, &own_down);
+		if (ret)
+			return ret;
+	}
 
 	tb_for_each_upstream_port_on_path(src_port, dst_port, up) {
 		int consumed_up, consumed_down;
@@ -1275,6 +1287,9 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 					       &consumed_up, &consumed_down);
 		if (ret)
 			break;
+
+		consumed_up += own_up;
+		consumed_down += own_down;
 
 		if (downstream) {
 			/*
@@ -2062,12 +2077,20 @@ static bool tb_dp_out_cap_hbr3(struct tb_port *port, u32 *lanes)
 	return true;
 }
 
+/* The host's DP IN streams may share HBR3 (TB_HOST_DP_SHARED_HBR3). */
+static bool tb_dp_host_shares_hbr3(const struct tb *tb)
+{
+	const unsigned long both = TB_HOST_DP_SHARED_RATE | TB_HOST_DP_SHARED_HBR3;
+
+	return tb->nhi && (tb->nhi->host_dp_policy & both) == both;
+}
+
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
 	struct tb_port *host_port, *port, *fallback = NULL;
 	struct tb_cm *tcm = tb_priv(tb);
-	bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
-			     (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
+	bool prefer_narrow = tb_port_is_apple_host_dpin(in) &&
+			     tb_dp_host_shares_hbr3(tb);
 
 	host_port = tb_route(in->sw) ?
 		tb_port_at(tb_route(in->sw), tb->root_switch) : NULL;
@@ -2719,7 +2742,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
 }
 
 /*
- * TB_HOST_DP_SHARED_RATE: when two or more DP tunnels share a host router
+ * TB_HOST_DP_SHARED_HBR3: when two or more DP tunnels share a host router
  * and at least one participating DP OUT adapter is capped at <= 2 lanes while
  * every participating DP OUT adapter supports HBR3 (8100 Mb/s), sharing HBR3
  * lets both streams run HBR3 x2 (12.96 Gb/s payload each) instead of starving
@@ -2727,6 +2750,7 @@ static bool tb_dp_host_tunnel_wide_hbr3(struct tb_tunnel *tunnel, bool *ok,
  * HBR3 tunnel holds > 2 lanes (for example a 4-lane sink that plugged in
  * before a 2-lane sink on a dock replug), set @need_relink so the caller tears
  * it down and re-pairs both displays at HBR3 with the <= 2-lane sink first.
+ * A host without it keeps HBR2 for more than one tunnel.
  */
 static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 				   bool *need_relink)
@@ -2739,7 +2763,7 @@ static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want,
 
 	if (need_relink)
 		*need_relink = false;
-	if (want < 2)
+	if (want < 2 || !tb_dp_host_shares_hbr3(tb))
 		return false;
 
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {

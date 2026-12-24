@@ -41,6 +41,9 @@
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"
 
+/* The PMP, with its values from the boot loader */
+#include "t6050-pmp.dtsi"
+
 /* The internal panel, handed over by the boot loader */
 #include "t6050-k116-display.dtsi"
 
@@ -59,9 +62,14 @@
 #include "t6050-k114-usb.dtsi"
 
 /*
- * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
- * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ * The left ports' CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy0 and atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT (as J716c's ports), not the 14-inch boards' 0x200.
  */
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
 &atc1_phy {
 	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
 	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
@@ -110,3 +118,5 @@
 };
 
 #include "t6050-sn012776-speakers.dtsi"
+
+#include "t6050-laptop-wake-reasons.dtsi"

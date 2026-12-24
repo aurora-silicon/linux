@@ -542,28 +542,15 @@ int avd_queue_ready(void *priv)
 	return ready;
 }
 
-static void avd_active_stream_stats(struct avd_dev *avd, unsigned int *inflight,
-				    unsigned int *streams)
+static unsigned int avd_active_inflight(struct avd_dev *avd)
 {
-	struct avd_ctx *seen[AVD_MAX_FRAMES];
-	unsigned int i, j, count = 0;
+	unsigned int inflight;
 	unsigned long flags;
 
 	spin_lock_irqsave(&avd->queue_lock, flags);
-	*inflight = avd->inflight;
-	for (i = 0; i < AVD_MAX_FRAMES; i++) {
-		struct avd_ctx *ctx = avd->frames[i].ctx;
-
-		if (avd->frames[i].state == AVD_FRAME_FREE || !ctx)
-			continue;
-		for (j = 0; j < count; j++)
-			if (seen[j] == ctx)
-				break;
-		if (j == count)
-			seen[count++] = ctx;
-	}
+	inflight = avd->inflight;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
-	*streams = count;
+	return inflight;
 }
 
 static void avd_queue_submit_work(struct work_struct *work)
@@ -575,7 +562,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	struct avd_frame *f = NULL;
 	unsigned long flags;
-	unsigned int i, inflight, streams, n_dbufs;
+	unsigned int i, n_dbufs;
 	bool dst_pinned;
 	int ret;
 
@@ -624,7 +611,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		goto unlock;
 	}
-	ret = avd_slot_reserve(f, ctx, ++avd->frame_seq);
+	ret = avd_slot_reserve(f, ctx, avd_seq_next(&avd->frame_seq));
 	if (!ret)
 		avd->inflight++;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -771,11 +758,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 		f->state = AVD_FRAME_RESERVED;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 	}
-	if (READ_ONCE(avd->pm.perf_ops)) {
-		avd_active_stream_stats(avd, &inflight, &streams);
-		avd_pm_perf_frame_start(avd, ctx, fmt_width(ctx),
-					fmt_height(ctx), inflight, streams);
-	}
+	if (READ_ONCE(avd->pm.perf_ops))
+		avd_pm_perf_frame_start(avd, fmt_width(ctx), fmt_height(ctx),
+					avd_active_inflight(avd));
 	ret = avd_send_frame(avd, f);
 	if (ret && ret != -EBUSY) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
@@ -1035,11 +1020,14 @@ void avd_queue_cleanup(struct avd_dev *avd)
 	if (avd_has_preparing(avd))
 		wait_event_timeout(avd->pm.idle_wait, !avd_has_preparing(avd),
 				   AVD_FRAME_TIMEOUT + msecs_to_jiffies(1000));
+	mutex_lock(&avd->queue_mutex);
+	avd_retire(avd);
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		avd_buf_free(avd, avd->frames[i].prog);
 		if (avd->frame_fp[i])
 			avd_buf_free(avd, avd->frame_fp[i]);
 	}
+	mutex_unlock(&avd->queue_mutex);
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

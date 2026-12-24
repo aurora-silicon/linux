@@ -1302,7 +1302,116 @@ static void spihid_test_new_report_replaces_incomplete(struct kunit *test)
 			   sizeof(spihid_test_dimensions));
 }
 
+/*
+ * A controller boot packet signals a fresh firmware start, so any partial
+ * multi-packet report buffered beforehand must be discarded instead of
+ * splicing with a later continuation fragment.
+ */
+static void spihid_test_boot_packet_resets_partial_report(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_msg_hdr *hdr;
+	u8 msg[sizeof(*hdr) + sizeof(spihid_test_dimensions) + sizeof(__le16)];
+	size_t msg_len = sizeof(msg);
+	size_t first = 10;
+
+	memset(msg, 0, sizeof(msg));
+	hdr = (struct spihid_msg_hdr *)msg;
+	hdr->unknown0 = 0x32;
+	hdr->unknown1 = 0xd9;
+	hdr->id = 0x55;
+	hdr->length = cpu_to_le16(sizeof(spihid_test_dimensions));
+	memcpy(msg + sizeof(*hdr), spihid_test_dimensions,
+	       sizeof(spihid_test_dimensions));
+	put_unaligned_le16(crc16(0, msg, msg_len - sizeof(__le16)),
+			   msg + msg_len - sizeof(__le16));
+
+	/* Buffer the first fragment before controller reset. */
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, msg_len - first, msg, first);
+	KUNIT_ASSERT_EQ(test, spihid->report.offset, first);
+	KUNIT_ASSERT_EQ(test, spihid->report.length, msg_len);
+
+	/* Controller reboot announces itself with the boot packet. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     0, 0, spi_hid_apple_booted,
+			     sizeof(spi_hid_apple_booted));
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.device, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.flags, 0U);
+
+	/* A trailing continuation fragment after reboot must not splice. */
+	spihid->tp.reply_pending = true;
+	spihid->tp.reply_id = 0x55;
+	spihid->tp.reply_report = 0xd9;
+	spihid->tp.reply_len = 0;
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_TP,
+			     first, 0, msg + first, msg_len - first);
+	KUNIT_EXPECT_EQ(test, spihid->tp.reply_len, 0U);
+}
+
 #ifdef CONFIG_PM_SLEEP
+/*
+ * Powering the controller off during suspend/hibernation invalidates any
+ * in-flight fragmented report so a continuation packet after resume cannot
+ * splice pre-suspend bytes into a post-resume message.
+ */
+static void spihid_test_poweroff_resets_partial_report(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spi_device *spi = spihid->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	struct spihid_msg_hdr *hdr;
+	u8 msg[sizeof(*hdr) + sizeof(spihid_test_dimensions) + sizeof(__le16)];
+	size_t msg_len = sizeof(msg);
+	size_t first = 10;
+
+	spihid->ops = &t->ops;
+	spi_set_drvdata(spi, spihid);
+	spihid->irq_enabled = true;
+	t->irq_enabled = 1;
+	t->boot = true;
+
+	memset(msg, 0, sizeof(msg));
+	hdr = (struct spihid_msg_hdr *)msg;
+	hdr->unknown0 = 0x32;
+	hdr->unknown1 = 0xd9;
+	hdr->id = 0x56;
+	hdr->length = cpu_to_le16(sizeof(spihid_test_dimensions));
+	memcpy(msg + sizeof(*hdr), spihid_test_dimensions,
+	       sizeof(spihid_test_dimensions));
+	put_unaligned_le16(crc16(0, msg, msg_len - sizeof(__le16)),
+			   msg + msg_len - sizeof(__le16));
+
+	/* Buffer the first fragment before suspend power-off. */
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, msg_len - first, msg, first);
+	KUNIT_ASSERT_EQ(test, spihid->report.offset, first);
+	KUNIT_ASSERT_EQ(test, spihid->report.length, msg_len);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.freeze(&spi->dev), 0);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.device, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.flags, 0U);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.thaw(&spi->dev), 0);
+
+	/* Post-resume continuation fragment must not splice with pre-suspend data. */
+	spihid->tp.reply_pending = true;
+	spihid->tp.reply_id = 0x56;
+	spihid->tp.reply_report = 0xd9;
+	spihid->tp.reply_len = 0;
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_TP,
+			     first, 0, msg + first, msg_len - first);
+	KUNIT_EXPECT_EQ(test, spihid->tp.reply_len, 0U);
+}
+
 struct spihid_test_pm_log {
 	char log[96];
 	size_t len;
@@ -1449,7 +1558,9 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_probe_report_desc_timeout),
 	KUNIT_CASE(spihid_test_oversized_clears_partial_report),
 	KUNIT_CASE(spihid_test_new_report_replaces_incomplete),
+	KUNIT_CASE(spihid_test_boot_packet_resets_partial_report),
 #ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(spihid_test_poweroff_resets_partial_report),
 	KUNIT_CASE(spihid_test_aux_hid_suspend_resume),
 #endif
 	{}

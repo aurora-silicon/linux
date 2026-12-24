@@ -169,6 +169,11 @@ enum apple_clpc_rail {
  *	the first. A cluster in the upper half asks on its first busy sample.
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
+ * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
+ *	true efficiency clusters on this SoC to use the gentler low-capacity
+ *	DCS/fabric table and keep the full @sustain streak; 0 disables the
+ *	low-capacity table (leaving M-core and symmetric clusters on @map and
+ *	apple,cpu-busy-floor)
  * @gpu_demand: streaming GPU work requests @gpu
  * @gpu: state of each rail for streaming GPU work
  * @gpu_max: optional per-rail ceiling for DT GPU busy-share ladders when
@@ -212,14 +217,12 @@ enum apple_clpc_rail {
  * @low_power_mw: power (the SMC reading of apple,power-key-id, PHPC by
  *	default) the low-power profile holds the CPU clusters (and, with
  *	apple,low-power-gpu-cap, the GPU) to; 0 for none
- * @high_power_machine: the machine compatible that had High Power mode from
- *	this table before the board DT carried "apple,high-power-mode"; kept so
- *	that a DTB without the property keeps High Power mode. NULL for none
  */
 struct apple_clpc_hw {
 	unsigned int rail[APPLE_CLPC_RAILS];
 	unsigned int sustain;
 	u8 map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS];
+	u32 e_cluster_max_capacity;
 	bool gpu_demand;
 	u8 gpu[APPLE_CLPC_RAILS];
 	u8 gpu_max[APPLE_CLPC_RAILS];
@@ -239,7 +242,6 @@ struct apple_clpc_hw {
 	bool idle_on_time;
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
-	const char *high_power_machine;
 };
 
 struct apple_clpc_cluster {
@@ -418,6 +420,7 @@ struct apple_clpc {
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
 	struct device_node *smc_np;
+	bool profile_registered;
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
@@ -669,6 +672,29 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 	{ .compatible = "apple,t8152-clpc" },
 	{}
 };
+
+/**
+ * apple_clpc_smc_profile() - Sample the platform profile for an SMC
+ * @smc: SMC node referenced by the provider
+ *
+ * Return: The active platform profile, or -ENODEV without a registered
+ * profile. The caller may sleep. No provider reference survives the lookup.
+ */
+int apple_clpc_smc_profile(const struct device_node *smc)
+{
+	struct apple_clpc *clpc;
+
+	if (!smc)
+		return -ENODEV;
+
+	guard(mutex)(&apple_clpc_clients_lock);
+	list_for_each_entry(clpc, &apple_clpc_providers, list)
+		if (clpc->smc_np == smc && clpc->profile_registered)
+			return READ_ONCE(clpc->profile);
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_smc_profile);
 
 static struct apple_clpc *apple_clpc_find_locked(const struct device_node *np)
 {
@@ -1180,6 +1206,14 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
 {
+	static const u8 low_cap_map[APPLE_CLPC_RAILS][APPLE_CLPC_LEVELS] = {
+		[APPLE_CLPC_DCS] = { 1, 2, 3, 3 },
+		[APPLE_CLPC_SOC] = { 0, 0, 1, 1 },
+	};
+	bool low_cap = clpc->hw->e_cluster_max_capacity &&
+		       cl->capacity_dmips && clpc->max_capacity_dmips &&
+		       cl->capacity_dmips < clpc->max_capacity_dmips &&
+		       cl->capacity_dmips <= clpc->hw->e_cluster_max_capacity;
 	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
@@ -1187,20 +1221,31 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
 	/*
-	 * cpufreq takes a cluster to the upper half of its range for a burst,
+	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
 	 * not for background wakeups: such a cluster asks on its first busy
-	 * sample. Lower clocks, and the low-power profile, keep the streak.
+	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
+	 * profile keep the sustain streak.
 	 */
-	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))
-		sustain = min(sustain, 1U);
+	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
+		if (!low_cap)
+			sustain = min(sustain, 1U);
+	}
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
 	else if (cl->streak < clpc->hw->sustain)
 		cl->streak++;
-	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
-		cl->request[rail] = busy >= APPLE_CLPC_BUSY_PCT &&
-				    cl->streak >= sustain ?
-				    apple_clpc_cpu_state(clpc, rail, q) : 0;
+	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+		unsigned int state;
+
+		if (busy < APPLE_CLPC_BUSY_PCT || cl->streak < sustain) {
+			cl->request[rail] = 0;
+			continue;
+		}
+		state = low_cap ? min_t(unsigned int, low_cap_map[rail][q],
+					clpc->hw->map[rail][q]) :
+				  apple_clpc_cpu_state(clpc, rail, q);
+		cl->request[rail] = state;
+	}
 }
 
 static void apple_clpc_sample_cluster(struct apple_clpc *clpc,
@@ -3874,13 +3919,16 @@ static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 
 static int apple_clpc_profile_probe(void *drvdata, unsigned long *choices)
 {
-	const struct apple_clpc *clpc = drvdata;
-
-	/* Low Power also adjusts PMC policy without a CPU ceiling. */
+	/*
+	 * Always advertise all three profiles: desktop power stacks expect
+	 * performance alongside low-power and balanced. Low Power also adjusts
+	 * PMC policy without a CPU ceiling. Without SMC High Power mode,
+	 * performance still lifts low-power limits (effectively balanced on
+	 * fanless Macs) and selects the full active fan curve where present.
+	 */
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	if (clpc->high_power)
-		set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
 	return 0;
 }
 
@@ -3903,10 +3951,11 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 
 	mutex_lock(&clpc->sample_lock);
 	/*
-	 * Performance is macOS's High Power mode, low-power its Low Power Mode,
-	 * balanced its Automatic. High Power mode is the SMC's alone, so without
-	 * the write the profile change fails; the Low Power notice is advisory,
-	 * and the profile's ceilings and limit apply without it.
+	 * Performance is macOS's High Power mode when supported, low-power its
+	 * Low Power Mode, balanced its Automatic. High Power mode is the SMC's
+	 * alone, so without the write the profile change fails; the Low Power
+	 * notice is advisory, and the profile's ceilings and limit apply
+	 * without it.
 	 */
 	if (high != clpc->high_power_sent || low != clpc->low_power_sent) {
 		int ret = apple_clpc_send_mode(clpc, low, high);
@@ -4217,37 +4266,6 @@ static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 	}
 }
 
-/*
- * Standalone T6031 (M3 Max) Low Power Mode defaults from the 26B123 ADT
- * tables (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
- * DCS and fabric floors on T6031 are managed by PMP, so these tables carry no
- * PMC floor map. T6034 boards (J514m/J516m) share apple,t6031-clpc via
- * t6031.dtsi and stay on apple_clpc_hw_generic unless the boot loader injects
- * DT properties.
- */
-static const struct apple_clpc_hw apple_clpc_hw_j514c = {
-	.low_power_khz = 2616000,
-	.low_power_mw = 23000,
-};
-
-static const struct apple_clpc_hw apple_clpc_hw_t6031 = {
-	.low_power_khz = 2808000,
-	.low_power_mw = 30000,
-};
-
-static const struct apple_clpc_hw *
-apple_clpc_resolve_t6031_hw(const struct apple_clpc_hw *soc,
-			    bool is_t6031, bool is_j514c, bool is_j516c)
-{
-	if (!is_t6031)
-		return soc;
-	if (is_j514c)
-		return &apple_clpc_hw_j514c;
-	if (is_j516c)
-		return &apple_clpc_hw_t6031;
-	return soc;
-}
-
 static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 {
 	struct device *dev = clpc->dev;
@@ -4281,12 +4299,6 @@ static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 	 * own low-power CPU budget.
 	 */
 	high_power = of_property_read_bool(dev->of_node, "apple,high-power-mode");
-	/*
-	 * A DTB from before the property (the ESP copy can lag the kernel)
-	 * keeps High Power mode where this table already gave it.
-	 */
-	if (!high_power && clpc->hw->high_power_machine)
-		high_power = of_machine_is_compatible(clpc->hw->high_power_machine);
 	want_profile = (clpc->low_power_khz || high_power) &&
 		       IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE);
 	if (want_profile || clpc->nr_sustained_keys) {
@@ -4484,11 +4496,6 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&clpc->list);
 	clpc->dev = dev;
 	clpc->pmc = dev->parent;
-	soc = apple_clpc_resolve_t6031_hw(soc,
-					  of_device_is_compatible(dev->of_node,
-								  "apple,t6031-clpc"),
-					  of_machine_is_compatible("apple,j514c"),
-					  of_machine_is_compatible("apple,j516c"));
 	clpc->hw = apple_clpc_dt_hw(dev, soc);
 	if (IS_ERR(clpc->hw))
 		return PTR_ERR(clpc->hw);
@@ -4609,6 +4616,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			if (!clpc->has_pmc)
 				return PTR_ERR(ppdev);
 			dev_warn(dev, "no platform profile: %pe\n", ppdev);
+		} else {
+			clpc->profile_registered = true;
 		}
 	}
 
@@ -4723,6 +4732,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 0, 1, 3 },
 	},
+	.e_cluster_max_capacity = 760,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4777,6 +4787,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 4 },
 		[APPLE_CLPC_SOC] = { 0, 0, 0, 0 },
 	},
+	.e_cluster_max_capacity = 720,
 	.sustain = 3,
 	.gpu_demand = true,
 	.gpu = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
@@ -4817,6 +4828,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 5, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 2 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4869,6 +4881,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 4, 5 },
 		[APPLE_CLPC_SOC] = { 0, 1, 2, 3 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_demand = false,
 	.gpu_input = true,
@@ -4902,6 +4915,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8142 = {
 		[APPLE_CLPC_DCS] = { 1, 3, 6, 7 },
 		[APPLE_CLPC_SOC] = { 0, 1, 3, 4 },
 	},
+	.e_cluster_max_capacity = 700,
 	.sustain = 3,
 	.gpu_input = true,
 	.idle_on_time = true,
@@ -5024,11 +5038,6 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050 = {
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 	.low_power_mw = 15000,
-	/*
-	 * Only for DTBs without apple,high-power-mode: the 14-inch M5 Pro had
-	 * High Power mode here first. The record is as macOS 27.0 writes it there.
-	 */
-	.high_power_machine = "apple,j714s",
 };
 
 static const struct of_device_id apple_clpc_of_match[] = {
@@ -5039,7 +5048,6 @@ static const struct of_device_id apple_clpc_of_match[] = {
 	{ .compatible = "apple,t8152-clpc", .data = &apple_clpc_hw_t8152 },
 	{ .compatible = "apple,t6041-max-clpc", .data = &apple_clpc_hw_t6041 },
 	{ .compatible = "apple,t6041-clpc", .data = &apple_clpc_hw_t6040 },
-	{ .compatible = "apple,t6031-clpc", .data = &apple_clpc_hw_generic },
 	{ .compatible = "apple,clpc", .data = &apple_clpc_hw_generic },
 	{}
 };

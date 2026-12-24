@@ -12,6 +12,7 @@
 #include "t8112.dtsi"
 #include "t8112-jxxx.dtsi"
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "apple,j415", "apple,t8112", "apple,arm-platform";
@@ -33,6 +34,8 @@
 			function = LED_FUNCTION_KBD_BACKLIGHT;
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
+			/* Apple's brightness table tops out at 70 % duty */
+			max-duty-cycle-bp = <7000>;
 			default-state = "keep";
 		};
 	};
@@ -298,6 +301,52 @@
 };
 
 #include "hwmon-laptop.dtsi"
+
+/ {
+	/*
+	 * Fanless, and nothing else in Linux slows the CPUs down when the die gets
+	 * hot. The limit is this Mac's own: its ADT's iop-pmp-nub has the PMP hold
+	 * the average die temperature at 100 C (fast-die-ctrl-ts-avg-temp) and the
+	 * hottest sensor at 110 C (fast-die-ctrl-loop). Sensor 1000 is the hottest
+	 * of apple,soc-die-keys. No critical trip: the SMC keeps its own protection.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_passive: soc-die-passive {
+					temperature = <100000>;
+					hysteresis = <20000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
 /*
  * Mesa fingerprint sensor on spi2 (J415 ADT /arm-io/spi2/mesa): power on AP
  * GPIO 178, active high, and data-ready on AP GPIO 177. The data-ready edge
@@ -333,7 +382,7 @@
 };
 
 
-#include "t8112-j415-peripherals.dtsi"
+#include "t8112-nfc-d2.dtsi"
 #include "t8112-j413-j415-j493-sleep.dtsi"
 
 #include "macbook-air-15-camera-cutout.dtsi"

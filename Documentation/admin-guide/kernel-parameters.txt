@@ -591,6 +591,10 @@ Kernel parameters
 
 	arm64.nomte	[ARM64] Unconditionally disable Memory Tagging Extension
 			support
+			On Apple SoCs with MTE this also gives Linux the
+			memory that the boot loader set aside for the tags
+			(1/32 of the RAM). A kernel started with kexec, crash
+			kernels included, then needs this option as well.
 
 	arm64.nopauth	[ARM64] Unconditionally disable Pointer Authentication
 			support
