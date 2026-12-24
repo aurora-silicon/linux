@@ -31,6 +31,7 @@
 #include "dcp-fabric.h"
 #include "dcp-fabric-effects.h"
 #include "dcp-hdmi.h"
+#include "dcp-mst-probe.h"
 #include "ibootep.h"
 #include "dcp-internal.h"
 #include "dptx-service.h"
@@ -773,6 +774,21 @@ int dcp_typec_phy_on(struct apple_dcp *dcp)
 	    route->deactivate_xbar_done)
 		return -ENODEV;
 	return dcp_typec_route_phy_on(route);
+}
+
+/* appledrm.mst_probe: call after dcp_typec_phy_on(), before the firmware gets the sink. */
+void dcp_typec_mst_probe(struct apple_dcp *dcp, u8 dfp_port)
+{
+	struct apple_dcp_typec_route *route;
+	struct mux_control *xbar;
+
+	guard(mutex)(&dcp->tb_lock);
+	route = READ_ONCE(dcp->active_typec_route);
+	if (!route || route->tunnel || !route->selected)
+		return;
+	xbar = route->active_xbar ?: route->xbar;
+	if (xbar)
+		apple_mst_probe_atc(dcp->dev, xbar, route->dptx_phy, dfp_port);
 }
 
 static void dcp_typec_route_phy_off(struct apple_dcp_typec_route *route)

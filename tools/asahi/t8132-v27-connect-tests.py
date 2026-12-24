@@ -727,6 +727,8 @@ static bool dcpext_scanout_terminal(struct apple_dcp *d) { (void)d; return false
 static void dcpext_scanout_link_restored(struct apple_dcp *d) { (void)d; }
 static void dcpext_scanout_invalidate(struct apple_dcp *d) { (void)d; }
 static int dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }
+static bool apple_mst_probe_enabled(void) { return false; }
+static void dcp_typec_mst_probe(struct apple_dcp *d, unsigned int dfp) { (void)d; (void)dfp; }
 static bool dcp_is_ext26(struct apple_dcp *d) { (void)d; return false; }
 static int dcp_direct_crossbar_link(struct apple_dcp *d, bool up) { (void)d; (void)up; return 0; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }

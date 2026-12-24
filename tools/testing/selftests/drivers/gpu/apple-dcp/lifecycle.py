@@ -810,6 +810,8 @@ def bounce(root):
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
+         'static bool __attribute__((unused)) apple_mst_probe_enabled(void) { return false; }\n'
+         'static void __attribute__((unused)) dcp_typec_mst_probe(struct apple_dcp *d, unsigned int dfp) { (void)d; (void)dfp; }\n'
          'static void __attribute__((unused)) dcp_boot_scanout_clear_unplugged(struct apple_dcp *d) { (void)d; }\n'
          'static bool fw_hpd, fw_display, link_trains;\n'
          'static int hpd_drops, connects, release_error_once, assert_error;\n'
