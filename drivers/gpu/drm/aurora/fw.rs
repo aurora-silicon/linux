@@ -4308,7 +4308,7 @@ extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool
     let c = unsafe { &*(cookie as *const RtkitCookie) };
     // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
-    fw.handle_msg_irq(c.is_secondary, ep, msg)
+    shim::allow_spinlocks(|| fw.handle_msg_irq(c.is_secondary, ep, msg))
 }
 
 extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
@@ -4418,8 +4418,11 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
 /* Classic 27.2: NO APPLE_RTKIT_RECV_EARLY_RAW (proven on M4 mini + M3 Pro!) */
 static CLASSIC_RTKIT_OPS: bindings::apple_rtkit_ops =
     rtkit_ops(bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS);
+/* Handling events takes `spinlock_t` locks. They sleep with PREEMPT_RT, so there the events come
+ * from the mailbox's interrupt thread (see `shim::allow_spinlocks`). */
 static SKSM_RTKIT_OPS: bindings::apple_rtkit_ops = rtkit_ops(
-    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS | bindings::APPLE_RTKIT_RECV_EARLY_RAW,
+    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
+        | if cfg!(CONFIG_PREEMPT_RT) { 0 } else { bindings::APPLE_RTKIT_RECV_EARLY_RAW },
 );
 
 const COMP_RECORDS: usize = 0x800;
