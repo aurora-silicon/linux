@@ -139,6 +139,8 @@ class T8122SepTest(unittest.TestCase):
         # An AP GPIO, not the Airs' nub GPIO 29.
         ap = int(self.prop(dtb, PINCTRL_AP, "phandle")[0], 16)
         self.assertEqual(self.cells(dtb, SENSOR, "enable-gpios"), [ap, 200, 0])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupt-parent"), [ap])
+        self.assertEqual(self.cells(dtb, SENSOR, "interrupts"), [199, EDGE_RISING])
 
 
 if __name__ == "__main__":
