@@ -7,6 +7,7 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/property.h>
 
@@ -33,12 +34,23 @@ struct cp_fake {
 	/* That work first says the panel went dark (then reports the present). */
 	bool async_lose;
 	struct delayed_work lose, present;
+	/* Optional one-shot notification when show() is entered. */
+	bool notify_show;
+	struct completion show_entered;
+};
+
+struct cp_test_acq_work {
+	struct work_struct work;
+	struct cp_test_ctx *ctx;
+	u32 kind;
+	struct capture_privacy_handle *handle;
 };
 
 struct cp_test_ctx {
 	struct fwnode_handle *fw;
 	struct device *dev;
 	struct cp_fake fake;
+	struct cp_test_acq_work acq;
 	int saved_mode, saved_style, saved_panel_off, saved_dx, saved_dy;
 	unsigned long saved_timeout;
 	unsigned int revoked;
@@ -69,6 +81,10 @@ static int cp_fake_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 		f->frame[f->frames].gen = gen;
 		f->frame[f->frames].style = style;
 		f->frames++;
+	}
+	if (f->notify_show) {
+		f->notify_show = false;
+		complete(&f->show_entered);
 	}
 	if (f->async) {
 		if (f->async_lose)
@@ -150,6 +166,8 @@ static const struct capture_privacy_consumer_ops cp_test_consumer = {
 	.cover_changed = cp_test_cover,
 };
 
+static void cp_test_acq_fn(struct work_struct *work);
+
 static int cp_core_init(struct kunit *test)
 {
 	struct cp_test_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
@@ -165,6 +183,9 @@ static int cp_core_init(struct kunit *test)
 	ctx->fake.confirm = true;
 	INIT_DELAYED_WORK(&ctx->fake.present, cp_fake_present_work);
 	INIT_DELAYED_WORK(&ctx->fake.lose, cp_fake_lose_work);
+	init_completion(&ctx->fake.show_entered);
+	ctx->acq.ctx = ctx;
+	INIT_WORK(&ctx->acq.work, cp_test_acq_fn);
 	ctx->saved_mode = cp_mode;
 	ctx->saved_style = cp_style;
 	ctx->saved_timeout = cp_timeout;
@@ -184,6 +205,7 @@ static void cp_core_exit(struct kunit *test)
 {
 	struct cp_test_ctx *ctx = test->priv;
 
+	cancel_work_sync(&ctx->acq.work);
 	cancel_delayed_work_sync(&ctx->fake.present);
 	cancel_delayed_work_sync(&ctx->fake.lose);
 	capture_privacy_provider_unregister(&ctx->fake.p);
@@ -1151,6 +1173,222 @@ static void cp_core_theme_and_sprite(struct kunit *test)
 	capture_privacy_release(h);
 }
 
+static void cp_test_acq_fn(struct work_struct *work)
+{
+	struct cp_test_acq_work *w = container_of(work, struct cp_test_acq_work, work);
+
+	w->handle = cp_acq(w->ctx, w->kind);
+}
+
+static void cp_test_start_acq(struct cp_test_ctx *ctx, u32 kind)
+{
+	ctx->acq.kind = kind;
+	ctx->acq.handle = NULL;
+	reinit_completion(&ctx->fake.show_entered);
+	ctx->fake.notify_show = true;
+	queue_work(system_dfl_long_wq, &ctx->acq.work);
+}
+
+static bool cp_test_raise_pending(struct cp_panel *panel)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&panel->lock, flags);
+	pending = panel->raise_done != panel->raise_seq;
+	spin_unlock_irqrestore(&panel->lock, flags);
+	return pending;
+}
+
+static u32 cp_test_uncovered(struct cp_panel *panel)
+{
+	unsigned long flags;
+	u32 uncovered;
+
+	spin_lock_irqsave(&panel->lock, flags);
+	uncovered = panel->sm.uncovered;
+	spin_unlock_irqrestore(&panel->lock, flags);
+	return uncovered;
+}
+
+/*
+ * A mode raise while another admission is waiting is deferred until
+ * cp_finish(): if the pending admission times out, the previously uncovered
+ * capture is still re-armed and revoked when no present confirms it.
+ */
+static void cp_core_raise_during_pending_timeout(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam;
+	struct cp_panel *panel;
+
+	cp_mode = CP_MODE_OFF;
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(cam), CAPTURE_PRIVACY_COVER_NONE);
+	panel = ctx->fake.p.priv;
+
+	cp_timeout = msecs_to_jiffies(250);
+	ctx->fake.confirm = false;
+	cp_mode = CP_MODE_STRICT;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, cp_mode_set("2", NULL), 0);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_TRUE(test, cp_test_raise_pending(panel));
+
+	flush_work(&ctx->acq.work);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ctx->acq.handle), -ETIMEDOUT);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_FALSE(test, cp_test_raise_pending(panel));
+	msleep(jiffies_to_msecs(cp_timeout) + 50);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_TRUE(test, cam->revoked);
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, 0);
+	capture_privacy_release(cam);
+}
+
+/*
+ * A mode raise deferred during an admission that succeeds still runs after
+ * cp_finish(): the previously uncovered capture is promoted to kernel cover
+ * and later uncovered frames revoke both captures.
+ */
+static void cp_core_raise_during_pending_admit(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam;
+	struct cp_panel *panel;
+
+	cp_mode = CP_MODE_OFF;
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(cam), CAPTURE_PRIVACY_COVER_NONE);
+	panel = ctx->fake.p.priv;
+
+	cp_timeout = 2 * HZ;
+	ctx->fake.confirm = false;
+	cp_mode = CP_MODE_STRICT;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, cp_mode_set("2", NULL), 0);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_TRUE(test, cp_test_raise_pending(panel));
+
+	ctx->fake.confirm = true;
+	capture_privacy_presented(&ctx->fake.p, ctx->fake.gen);
+	flush_work(&ctx->acq.work);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->acq.handle));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(ctx->acq.handle),
+			CAPTURE_PRIVACY_COVER_KERNEL);
+
+	cp_drain(ctx);
+	KUNIT_EXPECT_FALSE(test, cp_test_raise_pending(panel));
+	KUNIT_EXPECT_EQ(test, cp_test_uncovered(panel), 0U);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(cam), CAPTURE_PRIVACY_COVER_KERNEL);
+	KUNIT_EXPECT_EQ(test, ctx->cover, CAPTURE_PRIVACY_COVER_KERNEL);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+
+	capture_privacy_uncovered(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 2);
+	KUNIT_EXPECT_TRUE(test, cam->revoked);
+	KUNIT_EXPECT_TRUE(test, ctx->acq.handle->revoked);
+	capture_privacy_release(ctx->acq.handle);
+	capture_privacy_release(cam);
+}
+
+/*
+ * A mode raise deferred during an admission that loses its panel still runs
+ * the dark-panel check once cp_finish() clears pending and revokes the
+ * uncovered capture.
+ */
+static void cp_core_raise_dark_during_pending(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam;
+	struct cp_panel *panel;
+	unsigned long start;
+
+	cp_mode = CP_MODE_OFF;
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	panel = ctx->fake.p.priv;
+
+	cp_timeout = 2 * HZ;
+	ctx->fake.confirm = false;
+	cp_mode = CP_MODE_STRICT;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, cp_mode_set("2", NULL), 0);
+	flush_work(&panel->event);
+	KUNIT_EXPECT_TRUE(test, cp_test_raise_pending(panel));
+
+	start = jiffies;
+	capture_privacy_output_lost(&ctx->fake.p);
+	flush_work(&ctx->acq.work);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ctx->acq.handle));
+	KUNIT_EXPECT_LT(test, jiffies - start, (unsigned long)HZ);
+
+	cp_drain(ctx);
+	KUNIT_EXPECT_FALSE(test, cp_test_raise_pending(panel));
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_TRUE(test, cam->revoked);
+	capture_privacy_release(cam);
+}
+
+/*
+ * Unregistering a provider during a pending admission keeps the running
+ * capture desktop-covered under the keep policy, wakes the waiter via the
+ * synchronized provider clear, and rebinding restores kernel cover on ready.
+ */
+static void cp_core_unregister_wakes_pending_and_rebind(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *cam;
+	struct cp_panel *panel;
+	unsigned long start;
+
+	cp_lit(test, ctx);
+	cam = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(cam));
+	panel = ctx->fake.p.priv;
+
+	cp_timeout = 2 * HZ;
+	ctx->fake.confirm = false;
+	cp_test_start_acq(ctx, CAPTURE_PRIVACY_MIC);
+
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->fake.show_entered, HZ), 0UL);
+	start = jiffies;
+	capture_privacy_provider_unregister(&ctx->fake.p);
+	KUNIT_EXPECT_TRUE(test, cp_admission_settled(panel));
+	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(cam), CAPTURE_PRIVACY_COVER_DESKTOP);
+
+	flush_work(&ctx->acq.work);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ctx->acq.handle));
+	KUNIT_EXPECT_LT(test, jiffies - start, (unsigned long)HZ);
+
+	ctx->fake.confirm = true;
+	ctx->fake.mask = 0;
+	KUNIT_ASSERT_EQ(test, capture_privacy_provider_register(&ctx->fake.p), 0);
+	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	capture_privacy_output_ready(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_TRUE(test, capture_privacy_kernel_covers(ctx->fw));
+	KUNIT_EXPECT_EQ(test, ctx->fake.mask, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(cam), CAPTURE_PRIVACY_COVER_KERNEL);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	capture_privacy_release(cam);
+}
+
 static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_no_provider),
 	KUNIT_CASE(cp_core_no_provider_by_design),
@@ -1192,6 +1430,10 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_uncovered_revokes),
 	KUNIT_CASE(cp_core_uncovered_mode_off),
 	KUNIT_CASE(cp_core_theme_and_sprite),
+	KUNIT_CASE(cp_core_raise_during_pending_timeout),
+	KUNIT_CASE(cp_core_raise_during_pending_admit),
+	KUNIT_CASE(cp_core_raise_dark_during_pending),
+	KUNIT_CASE(cp_core_unregister_wakes_pending_and_rebind),
 	{}
 };
 
