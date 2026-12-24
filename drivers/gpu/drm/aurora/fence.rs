@@ -3,7 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -14,6 +14,7 @@ use kernel::time::{ClockId, Monotonic};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
+use crate::hold::{Job, VmJobs};
 use crate::qos::{QosOwner, SksmQos};
 use crate::shim;
 
@@ -418,6 +419,8 @@ const DISCONTINUITY_S: u64 = 60;
 
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
+/// How many ranges of unproven stamps a slot can have: one per 3D queue of Tier 3.
+pub(crate) const UNPROVEN: usize = 8;
 
 pub(crate) struct AuroraFenceData {
     pub(crate) is_compute: bool,
@@ -571,6 +574,8 @@ struct StampEntry {
     firmware_consumer: bool,
     producers: [Option<Fence>; 2],
     classic_pins: [Option<crate::fw::ClassicPipePinGuard>; 2],
+    /// Keeps memory that the VM gave back while this command may still use it.
+    job: Option<Job>,
     initbm: bool,
     long: bool,
     traversal: bool,
@@ -610,6 +615,7 @@ impl StampEntry {
             firmware_consumer: false,
             producers: [None, None],
             classic_pins: [None, None],
+            job: None,
             initbm: false,
             long: false,
             traversal: false,
@@ -770,6 +776,7 @@ pub(crate) struct StampPrep {
     watch: Option<WatchAccount>,
     pub(crate) barriers: u8,
     pub(crate) owner: Option<Arc<ComputeOwner>>,
+    jobs: Option<Arc<VmJobs>>,
 }
 
 struct StampSlotInner {
@@ -794,6 +801,20 @@ struct StampSlotInner {
     held_qos_len: usize,
     initbm_live: Option<Arc<AtomicU32>>,
     held_traversal: u64,
+    /// Commands whose fence signalled although they may still be on the GPU, one entry per VM.
+    /// Only Tier 3 shares a slot between VMs, and a ring has commands of at most as many VMs.
+    aborted: [Option<AbortedJob>; STAMP_RING_SIZE],
+    any_aborted: bool,
+    /// Ranges of stamps, both ends included, that `StampSlot::reached` has passed although nothing
+    /// says that the GPU is done with them; `(0, 0)` for none.
+    unproven: [(u64, u64); UNPROVEN],
+}
+
+struct AbortedJob {
+    /// The stamps of the VM's oldest and newest aborted command.
+    first: u64,
+    last: u64,
+    job: Job,
 }
 
 #[derive(Copy, Clone)]
@@ -814,9 +835,12 @@ impl HeldQos {
 impl Drop for StampSlotInner {
     fn drop(&mut self) {
         while self.tail != self.head {
-            self.leaves(self.tail & STAMP_RING_MASK);
+            let idx = self.tail & STAMP_RING_MASK;
+            if let Some(job) = self.ring[idx].job.take() { job.keep(); }
+            self.leaves(idx);
             self.tail = self.tail.wrapping_add(1);
         }
+        for aborted in self.aborted.iter_mut().filter_map(Option::take) { aborted.job.keep(); }
         self.complete_held_qos(None);
     }
 }
@@ -835,6 +859,57 @@ impl StampSlotInner {
                 live.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        drop(self.ring[idx].job.take());
+    }
+
+    /// Whether the GPU is done with the commands `first..=last`, if it has reached `reached`.
+    fn done(&self, first: u64, last: u64, reached: u64) -> bool {
+        last <= reached && !self.unproven.iter().any(|u| u.1 != 0 && first <= u.1 && u.0 <= last)
+    }
+
+    /// Keeps the job of a command that leaves the ring before the GPU is done with it: it failed
+    /// or is aborted, and only its fence says that it is over.
+    fn hold_job(&mut self, idx: usize, reached: u64) {
+        let stamp = self.ring[idx].stamp_value;
+        if self.done(stamp, stamp, reached) {
+            return;
+        }
+        let Some(mut job) = self.ring[idx].job.take() else { return };
+        let (mut first, mut last) = (stamp, stamp);
+        self.any_aborted = true;
+        for slot in self.aborted.iter_mut() {
+            match slot.take() {
+                Some(old) if old.job.same_vm(&job) => {
+                    first = first.min(old.first);
+                    last = last.max(old.last);
+                    job = old.job.merge(job);
+                }
+                Some(old) => {
+                    *slot = Some(old);
+                    continue;
+                }
+                None => {}
+            }
+            *slot = Some(AbortedJob { first, last, job });
+            return;
+        }
+        job.keep();
+    }
+
+    /// Drops the aborted jobs that the GPU is done with, having reached `reached`; without a
+    /// stamp all of them.
+    fn settle_aborted(&mut self, reached: Option<u64>) {
+        let mut left = false;
+        for i in 0..self.aborted.len() {
+            let done = self.aborted[i]
+                .as_ref()
+                .is_some_and(|a| reached.is_none_or(|r| self.done(a.first, a.last, r)));
+            if done {
+                drop(self.aborted[i].take());
+            }
+            left |= self.aborted[i].is_some();
+        }
+        self.any_aborted = left;
     }
 
     fn hold_qos(&mut self, idx: usize) {
@@ -928,6 +1003,10 @@ pub(crate) struct StampSlot {
     inner: SpinLockIrq<StampSlotInner>,
     settled_unfinished: AtomicU64,
     retired_mirror: AtomicU64,
+    /// The newest stamp the GPU is done with. `retired_mirror` also counts commands that failed.
+    reached: AtomicU64,
+    /// Only `note_reached` moves `reached`, not the stamps that commands retire by.
+    reach_noted: AtomicBool,
     progress_ns: AtomicU64,
     newest_retired: AtomicU64,
     retired_at_ns: AtomicU64,
@@ -1032,9 +1111,14 @@ impl StampSlot {
                 held_qos_len: 0,
                 initbm_live: None,
                 held_traversal: 0,
+                aborted: [const { None }; STAMP_RING_SIZE],
+                any_aborted: false,
+                unproven: [(0, 0); UNPROVEN],
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
+            reached: AtomicU64::new(base_stamp),
+            reach_noted: AtomicBool::new(false),
             progress_ns: AtomicU64::new(0),
             newest_retired: AtomicU64::new(0),
             retired_at_ns: AtomicU64::new(0),
@@ -1071,6 +1155,36 @@ impl StampSlot {
         self.retired_mirror.load(Ordering::Acquire)
     }
 
+    /// The stamp in the M5 compute cell `raw`. A cell without news gives the newest stamp that was
+    /// there, not one that only a failed command retired by.
+    #[inline]
+    pub(crate) fn m5_compute_stamp(&self, raw: u32) -> u64 {
+        m5_compute_stamp(raw, self.reached.load(Ordering::Acquire))
+    }
+
+    /// As [`Self::m5_compute_stamp`], for the two cells of a render.
+    #[inline]
+    pub(crate) fn m5_render_stamp(&self, ta: u32, fs: u32) -> u64 {
+        m5_render_stamp(ta, fs, self.reached.load(Ordering::Acquire))
+    }
+
+    /// For a slot whose commands can retire by a stamp that also counts failed ones: from here on
+    /// only [`Self::note_reached`] says what the GPU is done with.
+    pub(crate) fn expect_reached(&self) {
+        self.reach_noted.store(true, Ordering::Release);
+    }
+
+    /// Says that the GPU is done with the commands up to `reached`, except for those in the
+    /// ranges `unproven`.
+    pub(crate) fn note_reached(&self, reached: u64, unproven: &[(u64, u64); UNPROVEN]) {
+        let mut g = self.inner.lock();
+        let reached = self.reached.fetch_max(reached, Ordering::AcqRel).max(reached);
+        g.unproven = *unproven;
+        if g.any_aborted {
+            g.settle_aborted(Some(reached));
+        }
+    }
+
     #[inline]
     pub(crate) fn settled_unfinished(&self, stamp: u64) -> bool {
         self.settled_unfinished.load(Ordering::Acquire) >= stamp
@@ -1090,6 +1204,9 @@ impl StampSlot {
         if g.head == g.tail && base_stamp > g.next_stamp {
             g.next_stamp = base_stamp;
             g.retired_stamp = base_stamp;
+            if !g.any_aborted {
+                self.reached.store(base_stamp, Ordering::Release);
+            }
             self.retired_mirror.store(base_stamp, Ordering::Release);
         }
     }
@@ -1132,12 +1249,14 @@ impl StampSlot {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
-        self.prepare_with_flags(is_compute, GFP_KERNEL)
+        self.prepare_with_flags(is_compute, None, GFP_KERNEL)
     }
 
+    /// `jobs` counts the running jobs of the command's VM; only tests have none.
     pub(crate) fn prepare_with_flags(
         &self,
         is_compute: bool,
+        jobs: Option<&Arc<VmJobs>>,
         flags: kernel::alloc::Flags,
     ) -> Result<StampPrep> {
         let fobj =
@@ -1152,11 +1271,13 @@ impl StampSlot {
             watch: None,
             barriers: 0,
             owner: None,
+            jobs: jobs.cloned(),
         })
     }
 
     pub(crate) fn prepare_replay(
         &self, fence: &Fence, is_compute: bool, replays: u8, watch: Option<WatchAccount>,
+        jobs: Option<&Arc<VmJobs>>,
     ) -> StampPrep {
         StampPrep {
             fence: Some(fence.clone()),
@@ -1165,6 +1286,7 @@ impl StampSlot {
             watch,
             barriers: 0,
             owner: None,
+            jobs: jobs.cloned(),
         }
     }
 
@@ -1173,6 +1295,7 @@ impl StampSlot {
     ) -> Result<(Fence, u64)> {
         let fence = prep.fence.take().ok_or(EINVAL)?;
         let is_compute = prep.is_compute;
+        let job = prep.jobs.take().map(|jobs| VmJobs::start(&jobs));
         let mut g = self.inner.lock();
         if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
             return Err(ENOSPC);
@@ -1211,6 +1334,7 @@ impl StampSlot {
                 firmware_consumer: false,
                 producers: [None, None],
                 classic_pins: [None, None],
+                job,
                 initbm: false,
                 long: false,
                 traversal: false,
@@ -2042,7 +2166,16 @@ impl StampSlot {
                     if delta != 0 && delta < 0x0080_0000 {
                         g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
                     }
+                    if !self.reach_noted.load(Ordering::Acquire) {
+                        let reached = self.reached.load(Ordering::Relaxed);
+                        let delta = (hw as u32).wrapping_sub(reached as u32) & 0x00ff_ffff;
+                        if delta != 0 && delta < 0x0080_0000 {
+                            let reached = reached.wrapping_add(u64::from(delta));
+                            self.reached.store(reached, Ordering::Release);
+                        }
+                    }
                 }
+                let reached = self.reached.load(Ordering::Acquire);
 
                 while g.tail != g.head {
                     if retired as usize == RETIRE_BATCH {
@@ -2212,6 +2345,7 @@ impl StampSlot {
                         executed = executed.max(g.ring[idx].published);
                     }
                     g.ring[idx].unstarted_at_restart = false;
+                    g.hold_job(idx, reached);
                     g.leaves(idx);
                     g.tail = g.tail.wrapping_add(1);
                     retired += 1;
@@ -2223,6 +2357,9 @@ impl StampSlot {
                 retired_hw = g.retired_stamp;
                 if !more && g.held_traversal != 0 && g.held_traversal <= g.retired_stamp {
                     g.held_traversal = 0;
+                }
+                if !more && g.any_aborted {
+                    g.settle_aborted(Some(reached));
                 }
                 self.retired_mirror.store(g.retired_stamp, Ordering::Release);
                 if (total_retired + retired) != 0 && !more && g.watch && !g.worker.is_null() {
@@ -2267,6 +2404,15 @@ impl StampSlot {
         self.inner.lock().held_traversal = 0;
     }
 
+    /// Says that no aborted command is on the GPU any more: it was restarted or stopped, or the
+    /// queue is drained.
+    pub(crate) fn settle_aborted(&self) {
+        let mut g = self.inner.lock();
+        if g.any_aborted {
+            g.settle_aborted(None);
+        }
+    }
+
     fn abort(&self, err: Error, hold_qos: bool) {
         const ABORT_BATCH: usize = 8;
         loop {
@@ -2301,6 +2447,7 @@ impl StampSlot {
                     if hold_qos {
                         g.hold_qos(idx);
                     }
+                    g.hold_job(idx, self.reached.load(Ordering::Acquire));
                     g.leaves(idx);
                     g.tail = g.tail.wrapping_add(1);
                     count += 1;
