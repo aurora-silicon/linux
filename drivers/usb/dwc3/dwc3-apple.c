@@ -2506,6 +2506,16 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			apple_sleep_usb_set_wake_ports(dwc3_apple_hub_wake_ports(appledwc));
 		return 0;
 	}
+	/*
+	 * The early veto may have seen a different display route or no
+	 * open disk. If prepare could not keep this host, refuse the
+	 * suspend before tearing down xHCI underneath a disk now in use.
+	 */
+	if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&
+	    dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL)) {
+		dev_info(appledwc->dev, "USB host cannot stay up with a disk in use, refusing sleep\n");
+		return -EBUSY;
+	}
 	ret = dwc3_apple_sleep_stop(appledwc);
 	dwc3_apple_sleep_take_role(appledwc);
 	return ret;

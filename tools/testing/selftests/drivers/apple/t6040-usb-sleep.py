@@ -425,7 +425,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..9");
+    puts("TAP version 13\n1..10");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -526,6 +526,26 @@ int main(void)
         }
     }
     result(9, "a hub vendor change still requires an identical BOS");
+    /* A change after the early veto but before the notifier worker. */
+    for (int opened_late = 0; opened_late < 2; opened_late++) {
+        plug_hub(!opened_late);
+        if (opened_late)
+            hdmi_monitor_comes();
+        assert(!dwc3_apple_vetoes_deep(&glue_dev));
+        if (opened_late)
+            disk_open = true;
+        else
+            hdmi_monitor_comes();
+        A.sleep_deep = true;
+        int ret = dwc3_apple_sleep_prepare_work(&A);
+        if (ret != -EBUSY || lost || A.sleep_stopped || !A.dwc.xhci || T.sleep_armed) {
+            printf("# late %s: prepare %d, lost %u\n", opened_late ? "open" : "monitor", ret, lost);
+            failed = true;
+        } else {
+            check("retry after refusal", mac_sleep(false), LIGHT, 0);
+        }
+    }
+    result(10, "a monitor or disk opener arriving between veto and prepare costs no disk");
     return any_failed;
 }
 '''
@@ -591,6 +611,8 @@ def main():
     program += TESTS
 
     mutants = {
+        "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
+                                "if (false &&", "not ok 10 "),
         # The veto asks whether the PHY could go down now, with the monitor still on.
         "veto-asks-too-early": ("\treturn __t6040_can_sleep_in_place(tphy, true);\n}\n",
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
