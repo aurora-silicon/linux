@@ -1465,7 +1465,7 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
         'static ssize_t panel_adaptation_store(',
         'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(',
         'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick(',
-        'static void iomfb_m4_backlight_kick_defer('))
+        'static void iomfb_m4_backlight_kick_defer(', 'void iomfb_m4_lid_opened('))
 
 
 def blank(root):
@@ -2190,6 +2190,42 @@ int main(void)
     assert(dcp.backlight_work.mods == m_before && !dcp.backlight_work.pending);
     owner.quiescing = false;
     mutex_unlock(&dcp.lock);
+
+    /* Lid-open resets resend budget and defer-kicks when scanning out. */
+    clock_ns += DCP_M4_BL_FLIP_WAIT_MS * 1000000LL;
+    run_bl_work(&dcp);
+    assert(!dcp_backlight_pending(&owner));
+    m_before = dcp.backlight_work.mods;
+    iomfb_m4_lid_opened(&owner);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    clock_ns += DCP_M4_BL_FLIP_WAIT_MS * 1000000LL;
+    run_bl_work(&dcp);
+    assert(!dcp_backlight_pending(&owner));
+
+    /* Lid-open is a no-op when inactive, gated, quiescing, external, or unframed. */
+    m_before = dcp.backlight_work.mods;
+    dcp.display_off = true;
+    iomfb_m4_lid_opened(&owner);
+    dcp.display_off = false;
+    dcp.powered_off = true;
+    iomfb_m4_lid_opened(&owner);
+    dcp.powered_off = false;
+    dcp.gated = true;
+    iomfb_m4_lid_opened(&owner);
+    dcp.gated = false;
+    owner.quiescing = true;
+    iomfb_m4_lid_opened(&owner);
+    owner.quiescing = false;
+    dcp.external = true;
+    iomfb_m4_lid_opened(&owner);
+    dcp.external = false;
+    u64 saved_dva = dcp.active_frame.dva;
+    dcp.active_frame.dva = 0;
+    iomfb_m4_lid_opened(&owner);
+    dcp.active_frame.dva = saved_dva;
+    assert(!dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before);
+
     puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
     return 0;
 }
