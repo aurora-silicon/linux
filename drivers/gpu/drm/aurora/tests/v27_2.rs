@@ -893,7 +893,6 @@ mod suite {
             },
         ];
         let pwr = V27_2PowerParams {
-            perf_states: &states,
             perf_base_pstate: 1,
             perf_max_pstate: 2,
             min_sram_microvolt: 750_000,
@@ -937,9 +936,6 @@ mod suite {
             se_kp: SoftF32::from_bits(0x3f80_0000),
             se_kp_1: SoftF32::from_bits(0x3f40_0000),
             se_reset_criteria: 2,
-            power_zones: &[],
-            aux_cs: Some(&states),
-            aux_afr: Some(&states),
         };
 
         let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -1002,6 +998,10 @@ mod suite {
                 id_clusters: id_cl,
                 copy_bytes: 0x10000,
                 has_sram_table: !soc.is_g13,
+                perf_states: &states,
+                power_zones: &[],
+                aux_cs: Some(&states),
+                aux_afr: Some(&states),
                 pwr: &pwr,
             };
 
@@ -1275,7 +1275,6 @@ mod suite {
         }
 
         let pwr = V27_2PowerParams {
-            perf_states: &states,
             perf_base_pstate: 1,
             perf_max_pstate: 2,
             min_sram_microvolt: 750_000,
@@ -1319,9 +1318,6 @@ mod suite {
             se_kp: SoftF32::from_bits(0x3f80_0000),
             se_kp_1: SoftF32::from_bits(0x3f40_0000),
             se_reset_criteria: 2,
-            power_zones: &[],
-            aux_cs: None,
-            aux_afr: None,
         };
         let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
 
@@ -1346,6 +1342,10 @@ mod suite {
                 id_clusters: id_cl,
                 copy_bytes: 0x10000,
                 has_sram_table: true,
+                perf_states: &states,
+                power_zones: &[],
+                aux_cs: None,
+                aux_afr: None,
                 pwr: &pwr,
             };
             let mut hw: KVec<u8> =
@@ -1384,10 +1384,6 @@ mod suite {
         bad_states[0].volt_count = V27_2_MAX_VOLT_RAILS + 1;
         assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut bad_states, 750).is_err());
 
-        let bad_pwr = V27_2PowerParams {
-            perf_states: &bad_states,
-            ..pwr
-        };
         let soc = ok!(lookup_v27_2_soc(0x6022));
         let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(0x6022));
         let bad_board = V27_2BoardInput {
@@ -1405,7 +1401,11 @@ mod suite {
             id_clusters: 0,
             copy_bytes: 0x10000,
             has_sram_table: true,
-            pwr: &bad_pwr,
+            perf_states: &bad_states,
+            power_zones: &[],
+            aux_cs: None,
+            aux_afr: None,
+            pwr: &pwr,
         };
         let mut hw: KVec<u8> = ok!(KVec::with_capacity(soc.layout.hardware_bytes, GFP_KERNEL));
         ok!(hw.resize(soc.layout.hardware_bytes, 0, GFP_KERNEL));
