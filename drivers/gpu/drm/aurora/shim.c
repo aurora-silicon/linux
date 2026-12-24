@@ -7240,6 +7240,7 @@ void aurora_shim_uat_stat_add(u32 id, s64 delta)
 		atomic64_add(delta, &uat_stats[id]);
 }
 
+#ifdef CONFIG_KUNIT
 s64 aurora_shim_uat_stat_get(u32 id);
 s64 aurora_shim_uat_stat_get(u32 id)
 {
@@ -7247,6 +7248,7 @@ s64 aurora_shim_uat_stat_get(u32 id)
 		return atomic64_read(&uat_stats[id]);
 	return 0;
 }
+#endif
 
 /*
  * Must be called single-threaded during device probe before drm_dev_register().

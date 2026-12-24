@@ -2363,7 +2363,7 @@ impl Vm {
             self.asid_generation.store(asid_generation, Ordering::Release);
             self.binding_generation.store(binding_generation, Ordering::Release);
         }
-        pt.live_asid = asid;
+        pt.live_asid = asid as u8;
         self.asid.store(asid, Ordering::Release);
         self.active_queues.fetch_add(1, Ordering::AcqRel);
         Ok(())
