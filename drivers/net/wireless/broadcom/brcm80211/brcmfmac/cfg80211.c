@@ -2771,6 +2771,60 @@ static void brcmf_connect_set_target(struct brcmf_cfg80211_profile *profile,
 		eth_zero_addr(profile->bssid);
 }
 
+/*
+ * When the handshake of a join fails, the host is told so while the firmware
+ * still has the link. The link down follows only when the next join replaces
+ * that link, and it names no BSS. Mark a join that starts with such a link, so
+ * that the end of the link is not taken for a failure of the join.
+ */
+static void brcmf_mark_old_link(struct brcmf_cfg80211_vif *vif)
+{
+	/* A reassociation does fail when the current link is lost. */
+	if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+		return;
+	}
+
+	set_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+	/*
+	 * Pairs with the barrier in brcmf_is_old_link_event(): either the link
+	 * down sees the mark, or the mark is removed here.
+	 */
+	smp_mb__after_atomic();
+	if (!test_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state))
+		clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+}
+
+/*
+ * Track the firmware's link. Returns true if @e is about the link that was up
+ * before the current join, which is so until that link goes down or the new one
+ * comes up.
+ */
+static bool brcmf_is_old_link_event(struct brcmf_cfg80211_vif *vif,
+				    const struct brcmf_event_msg *e)
+{
+	switch (e->event_code) {
+	case BRCMF_E_LINK:
+		if (e->flags & BRCMF_EVENT_MSG_LINK) {
+			set_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state);
+			clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+			return false;
+		}
+		clear_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state);
+		/* Pairs with the barrier in brcmf_mark_old_link(). */
+		smp_mb__after_atomic();
+		return test_and_clear_bit(BRCMF_VIF_STATUS_OLD_LINK,
+					  &vif->sme_state);
+	case BRCMF_E_DEAUTH:
+	case BRCMF_E_DEAUTH_IND:
+	case BRCMF_E_DISASSOC_IND:
+	case BRCMF_E_PSK_SUP:
+		return test_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+	default:
+		return false;
+	}
+}
+
 static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *vif)
 {
 	/* Pairs with brcmf_set_join_canceling(): observe completion setup. */
@@ -2958,6 +3012,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	else
 		brcmf_dbg(TRACE, "Applied Vndr IEs for Assoc request\n");
 
+	brcmf_mark_old_link(ifp->vif);
 	set_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 
 	if (chan) {
@@ -8964,7 +9019,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 	struct net_device *ndev = ifp->ndev;
 	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct ieee80211_channel *chan;
+	bool old_link = false;
 	s32 err = 0;
+
+	/* Before the cancel below returns, so that no link event is missed. */
+	if (!brcmf_is_apmode(ifp->vif))
+		old_link = brcmf_is_old_link_event(ifp->vif, e);
 
 	if ((e->event_code == BRCMF_E_DEAUTH) ||
 	    (e->event_code == BRCMF_E_DEAUTH_IND) ||
@@ -8984,6 +9044,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 
 		if (terminal)
 			complete(&ifp->vif->join_cancel_done);
+		return 0;
+	}
+
+	if (old_link) {
+		brcmf_dbg(CONN, "event %s (%u) is for the link before this join\n",
+			  brcmf_fweh_event_name(e->event_code), e->event_code);
 		return 0;
 	}
 
