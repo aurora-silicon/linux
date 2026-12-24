@@ -227,17 +227,30 @@ struct avd_hevc_tile_scratch_case {
 	u16 width;
 	u16 cols;
 	u16 tile_height;
+	u8 bit_depth;
+	/* highest sw_left offset seen to fault, 0 if none was */
+	u32 fault;
 	struct avd_hevc_tile_scratch size;
 };
 
-/* Tile columns only, 32x32 CTBs */
+/*
+ * Tile columns only, 32x32 CTBs. The faults are the DART faults of a T8152 that
+ * decoded these 10-bit pictures with sw_left at its 8-bit size. The mapping of
+ * that size ends at 0xc000, 0x10000 and 0x20000.
+ */
 static const struct avd_hevc_tile_scratch_case avd_hevc_tile_scratch_cases[] = {
-	{ "1280x720", 1280, 2, 736,
+	{ "8-bit 1280x720", 1280, 2, 736, 8, 0,
 	  { 6768, 1656, 3008, 39744 } },
-	{ "1920x1080", 1920, 3, 1088,
+	{ "8-bit 1920x1080", 1920, 3, 1088, 8, 0,
 	  { 9936, 2448, 4576, 58752 } },
-	{ "3840x2160", 3840, 5, 2176,
+	{ "8-bit 3840x2160", 3840, 5, 2176, 8, 0,
 	  { 19728, 4896, 9152, 117504 } },
+	{ "10-bit 1280x720", 1280, 2, 736, 10, 0xc000,
+	  { 8460, 1656, 3728, 49680 } },
+	{ "10-bit 1920x1080", 1920, 3, 1088, 10, 0x11a00,
+	  { 12420, 2448, 5656, 73440 } },
+	{ "10-bit 3840x2160", 3840, 5, 2176, 10, 0x22880,
+	  { 24660, 4896, 11312, 146880 } },
 };
 
 KUNIT_ARRAY_PARAM_DESC(avd_hevc_tile_scratch, avd_hevc_tile_scratch_cases,
@@ -248,8 +261,10 @@ static void avd_hevc_tile_scratch_test(struct kunit *test)
 	const struct avd_hevc_tile_scratch_case *c = test->param_value;
 	struct avd_hevc_tile_scratch size;
 
-	avd_hevc_tile_scratch_sizes(c->width, c->cols, c->tile_height, &size);
+	avd_hevc_tile_scratch_sizes(c->width, c->cols, c->tile_height,
+				    c->bit_depth, &size);
 
+	KUNIT_EXPECT_GT(test, size.sw_left, (size_t)c->fault);
 	KUNIT_EXPECT_EQ(test, size.lf_left, c->size.lf_left);
 	KUNIT_EXPECT_EQ(test, size.lf_left_info, c->size.lf_left_info);
 	KUNIT_EXPECT_EQ(test, size.az_above, c->size.az_above);
