@@ -111,6 +111,10 @@ static PROTOCOL_T8142: Protocol = Protocol {
     companions: true,
     packet_time: true,
 };
+/// The longest the reading of the two clocks may take to be used at once, and
+/// how often it is tried.
+const CLOCK_GAP_NS: i64 = 1_000;
+const CLOCK_TRIES: usize = 4;
 /// How long a direct read waits for the first report of a fresh start.
 const FIRST_SAMPLE_MS: i64 = 200;
 const FIRST_SAMPLE_POLL_MS: i64 = 5;
@@ -780,12 +784,35 @@ unsafe impl Send for IioPtr {}
 unsafe impl Sync for IioPtr {}
 
 impl State {
-    /// Takes the sample of a report that was taken `age` nanoseconds ago.
-    fn push(&self, data: &[u8], age: i64) -> Result<()> {
+    /// The time on the clock the user chose for the device.
+    fn now(&self) -> i64 {
+        // SAFETY: The listener is removed before the IIO device is freed.
+        unsafe { bindings::iio_get_time_ns(self.iio.0) }
+    }
+
+    /// The time on that clock when the AOP's clock showed `then_us`, or now if that is no time
+    /// of it. An interrupt between reading the two clocks would add its length to the result,
+    /// so they are read again when that took long.
+    fn time_of(&self, then_us: u64) -> i64 {
+        let mut now = self.now();
+        for _ in 0..CLOCK_TRIES {
+            let Some(before) = aop::age_ns(then_us) else {
+                return now;
+            };
+            now = self.now();
+            let after = aop::age_ns(then_us).unwrap_or(before);
+            now -= after;
+            if after - before <= CLOCK_GAP_NS {
+                break;
+            }
+        }
+        now
+    }
+
+    /// Takes the sample of a report, taken at `timestamp`.
+    fn push(&self, data: &[u8], timestamp: i64) -> Result<()> {
         let xyz = decode(data).ok_or(EMSGSIZE)?;
         *self.sample.lock() = Sample { xyz, valid: true };
-        // SAFETY: The listener is removed before the IIO device is freed.
-        let timestamp = unsafe { bindings::iio_get_time_ns(self.iio.0) } - age;
         let scan = Scan {
             xyz,
             pad: 0,
@@ -801,19 +828,19 @@ impl State {
 
 impl FakehidListener for State {
     fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
-        self.push(data, 0)
+        self.push(data, self.now())
     }
 
     /// Stamps the sample with the time it was taken, on the clock the user chose for the
     /// device. The AOP passes a sample on up to 9 ms later, and the report arrives with the
     /// jitter of the interrupt and the worker. Without a packet time it is the arrival time.
     fn process_timed_report(&self, data: &[u8], sampled_us: u64) -> Result<()> {
-        let age = if self.kind.protocol.packet_time {
-            aop::age_ns(sampled_us).unwrap_or(0)
+        let timestamp = if self.kind.protocol.packet_time {
+            self.time_of(sampled_us)
         } else {
-            0
+            self.now()
         };
-        self.push(data, age)
+        self.push(data, timestamp)
     }
 }
 
