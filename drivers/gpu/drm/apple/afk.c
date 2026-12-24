@@ -3899,6 +3899,13 @@ static u16 afk_command_tag(struct apple_epic_service *service, u8 slot)
 	return tag;
 }
 
+/* How many of @service's MAX_PENDING_CMDS slots unanswered commands take. */
+unsigned int afk_service_pending_cmds(struct apple_epic_service *service)
+{
+	guard(spinlock_irqsave)(&service->lock);
+	return bitmap_weight(service->cmd_map, MAX_PENDING_CMDS);
+}
+
 struct afk_unread_doorbell {
 	struct apple_dcp_afkep *ep;
 	u32 wptr;
