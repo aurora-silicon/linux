@@ -844,6 +844,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('publish-at-claim', 'reserved-is-ready', 'plain-read',
                                    'publish-before-skb', 'release-reserved',
                                    'publish-before-reserve', 'no-claim'), out()),
+    'brcmf-old-link-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('keep-old-link', 'no-mark', 'sticky-mark', 'mark-connected',
+                                   'mark-unchecked', 'untracked-cancel'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
     'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
