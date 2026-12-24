@@ -15,7 +15,17 @@ description: |
   report aperture via apple,pmp-report and child report nodes represent
   PMP-tracked device power domains.
 
+allOf:
+  - $ref: apple,pmp-dram.yaml#
+
 properties:
+  operating-points-v2: true
+  apple,dram-type: true
+  apple,data-bus-width: true
+  apple,dcs-state-count: true
+  apple,peak-bandwidth-bytes-per-second: true
+  apple,bandwidth-class-bytes-per-second: true
+
   compatible:
     oneOf:
       - const: apple,t8122-pmp-25g83-report
