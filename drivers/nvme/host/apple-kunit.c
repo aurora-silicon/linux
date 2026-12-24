@@ -1087,6 +1087,18 @@ static void apple_nvme_test_shutdown_timeout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_RESTART, now), 5000U);
 	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, SYSTEM_HALT, now), 5000U);
 
+	/* CAP of a J714s. A CAP.TO of 120 s must not use up the 20 s budget. */
+	anv->ctrl.cap = 0x20f00100fdULL;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 15000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, ktime_add_ms(now, 4000)),
+			11000U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, ktime_add_ms(now, 15000)),
+			0U);
+	anv->ctrl.cap = 255ULL << 24;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 15000U);
+	anv->ctrl.cap = 0;
+	KUNIT_EXPECT_EQ(test, apple_nvme_shn_timeout_ms(anv, true, off, now), 20000U);
+
 	/* CAP.TO of 5 half-seconds costs three whole seconds in core. */
 	anv->ctrl.cap = 5ULL << 24;
 	now = ktime_add_ms(now, 500);
