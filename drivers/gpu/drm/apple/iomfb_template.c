@@ -5314,6 +5314,15 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	      (dcp_vrr_live(dcp) || crtc_state->vrr_enabled);
 	dcp->vrr_floor.on = 0;
 
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	/* The PQ curves are for the mode they were set with. */
+	ret = dcp_clear_pq_curves(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "PQ output curves not cleared: %d\n", ret);
+		return ret;
+	}
+#endif
+
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;
@@ -5491,21 +5500,25 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
 	 *
-	 * The black picture was seen on the fixed HDMI output. A Type-C
-	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
-	 * firmware's own mode and shows it over-exposed since A007(0) is
-	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
+	 * Mode 0 clips a Type-C DisplayPort output (native or tunnelled) to
+	 * white. It keeps the firmware's mode and the BT.2020 tag, and gets
+	 * the PQ encoding as an output curve (dcp_set_pq_curves()).
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
-	    !dcp_is_typec_output(dcp) &&
-	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
-		ret = dcp_v27_set_cm_mode(dcp, 0);
-		if (ret && ret != -EOPNOTSUPP) {
-			dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
-			return ret;
+	    dcp->output_pq) {
+		if (dcp_is_typec_output(dcp)) {
+			ret = dcp_set_pq_curves(dcp);
+			if (ret)
+				return ret;
+		} else if (dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
+			ret = dcp_v27_set_cm_mode(dcp, 0);
+			if (ret && ret != -EOPNOTSUPP) {
+				dev_warn(dcp->dev, "PQ colour manager mode 0 not set: %d\n", ret);
+				return ret;
+			}
+			if (!ret)
+				WRITE_ONCE(dcp->pq_cm_mode0, true);
 		}
-		if (!ret)
-			WRITE_ONCE(dcp->pq_cm_mode0, true);
 	}
 #endif
 	dcp_link_report(dcp, phys);
