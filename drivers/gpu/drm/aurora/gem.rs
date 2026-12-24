@@ -335,15 +335,23 @@ impl Ledger {
         over.min(bytes.saturating_add(self.reserve()).saturating_sub(available()))
     }
 
-    /// How many bytes `file` has to free before its own limits admit an object of `bytes`, private
-    /// to a VM or not.
-    pub(crate) fn client_shortfall(&self, file: &FileMem, bytes: u64, private: bool) -> u64 {
+    /// Whether an object of `bytes` for `file`, private to a VM or not, is over a limit now, but no
+    /// longer once the memory that waits for jobs is free: that of `file` for its own limits, that
+    /// of all clients for the device's.
+    pub(crate) fn fits_after_jobs(&self, file: &FileMem, bytes: u64, private: bool) -> bool {
+        /* In this order: what is freed in between is no longer missing. */
+        let (own, all) = (file.waiting(), self.waiting());
         let over = |used: &AtomicU64, limit: u64| match limit {
             0 => 0,
             _ => used.load(Ordering::Relaxed).saturating_add(bytes).saturating_sub(limit),
         };
-        let total = over(&file.total, self.client_capacity());
-        if private { total } else { total.max(over(&file.unreclaimable, self.client_limit)) }
+        let mut client = over(&file.total, self.client_capacity());
+        let mut device = over(&self.committed, self.capacity);
+        if !private {
+            client = client.max(over(&file.unreclaimable, self.client_limit));
+            device = device.max(over(&self.user, self.device_limit));
+        }
+        (client != 0 || device != 0) && client <= own && device <= all
     }
 
     /// Half of RAM is a pressure signal, not a refusal for pageable buffers.

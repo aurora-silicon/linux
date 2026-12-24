@@ -7,9 +7,14 @@
 //! running job left dirty in the GPU's caches, so the pages may only be freed once that job is off
 //! the GPU.
 //!
-//! What says so is a stamp that the GPU has reached, a restart of the GPU or its stop. That dirty
-//! lines are in memory by then is an assumption, for a job that retires as much as for one that a
-//! restart ends: the driver relies on it, and nothing here can check it.
+//! What says so is a stamp that the GPU has reached, or that the GPU was restarted or stopped. On
+//! Tier 3 a command that failed or was aborted, also by a restart, may never get its stamp. There
+//! it counts as over one second after its queue has moved past it (`v27_2_rt::TIER3_LEFT_NS`). If
+//! the recovery of a Tier 3 GPU fails, nothing says so any more, and what is held then stays until
+//! the driver is unbound.
+//!
+//! That dirty lines are in memory by then is an assumption, for a job that retires as much as for
+//! one that failed or that a restart ended: the driver relies on it, and nothing here can check it.
 //!
 //! Each VM counts its running jobs in two groups. New jobs join the newest one. What is held waits
 //! for both groups. Once the older one is empty, new jobs join that one, and the group they leave
@@ -342,20 +347,10 @@ pub(crate) fn wait_below_limit(file: &FileMem) {
     }
 }
 
-/// Waits for a bounded time while `missing` bytes are short that the `waiting` ones can cover.
-pub(crate) fn wait_for_room(waiting: impl Fn() -> u64, missing: impl Fn() -> u64) {
+/// Waits while `short` says that only memory which waits for jobs is missing, for a bounded time.
+pub(crate) fn wait_while(short: impl Fn() -> bool) {
     let start = Instant::<Monotonic>::now();
-    loop {
-        /* In this order: what is freed in between is no longer missing. */
-        let waiting = waiting();
-        let missing = missing();
-        if missing == 0
-            || missing > waiting
-            || start.elapsed() >= HOLD_WAIT
-            || shim::cond_resched_or_fatal()
-        {
-            return;
-        }
+    while short() && start.elapsed() < HOLD_WAIT && !shim::cond_resched_or_fatal() {
         fsleep(POLL);
     }
 }
@@ -401,9 +396,9 @@ mod tests {
     use crate::chip::{self, ChipSpec, PAGE_SIZE};
     use crate::driver::AuroraDrmDriver;
     use crate::fence::{FwTimes, StampSlot};
-    use crate::file::{FileQuota, QuotaKind};
+    use crate::file::{reclaim_vms, FileQuota, QuotaKind};
     use crate::uat::Uat;
-    use crate::v27_2_rt::{Tier3CursorGate, COMP_QUEUES, FS_QUEUES};
+    use crate::v27_2_rt::{Tier3CursorGate, COMP_QUEUES, TIER3_LEFT_NS};
     use crate::vm::Vm;
     use kernel::device::{Bound, Device};
     use kernel::{bindings, drm, platform, uapi};
@@ -469,10 +464,13 @@ mod tests {
 
     impl Rig {
         fn new() -> Result<Self> {
+            Self::with_ledger(Ledger::new(1 << 30, 1 << 30).with_private_heap(4 << 30))
+        }
+
+        fn with_ledger(ledger: Ledger) -> Result<Self> {
             let spec = chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
             let dev = TestDevice::new()?;
             let drm = drm::UnregisteredDevice::<AuroraDrmDriver>::new(dev.platform(), Ok(()))?;
-            let ledger = Ledger::new(1 << 30, 1 << 30).with_private_heap(4 << 30);
             Ok(Self {
                 reaper: HeldReaper::new()?,
                 ledger: Arc::new(ledger, GFP_KERNEL)?,
@@ -502,24 +500,32 @@ mod tests {
         fn map(
             &self, vm: &Vm, client: &Arc<FileMem>, va: u64, prot: u32,
         ) -> Result<ARef<AuroraBo>> {
+            self.map_sized(vm, client, va, SIZE, prot)
+        }
+
+        fn map_sized(
+            &self, vm: &Vm, client: &Arc<FileMem>, va: u64, size: u64, prot: u32,
+        ) -> Result<ARef<AuroraBo>> {
             let bo = gem::create_user_bo(
                 &self.drm,
-                SIZE as usize,
+                size as usize,
                 uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE,
                 1,
                 Some(vm.uid()),
                 &self.ledger,
                 client,
             )?;
-            vm.bind_bo(self.device(), &bo, va, 0, SIZE, prot, false)?;
+            vm.bind_bo(self.device(), &bo, va, 0, size, prot, false)?;
             Ok(bo)
         }
 
-        fn unmap(&self, vm: &Vm, va: u64) -> Result {
+        fn unmap(&self, vm: &Vm, va: u64) -> Result { self.unmap_sized(vm, va, SIZE) }
+
+        fn unmap_sized(&self, vm: &Vm, va: u64, size: u64) -> Result {
             let op = uapi::drm_aurora_vm_bind_op {
                 op: uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
                 va,
-                size: SIZE,
+                size,
                 ..Default::default()
             };
             vm.bind_batch(self.device(), &[(op, None)])
@@ -914,7 +920,7 @@ mod tests {
             3 => (1, 1, 1),
             _ => (0, 0, 0),
         };
-        let (stamp, _) = gate.complete_render(slot, 2, queue(0), |_, _| {});
+        let (stamp, _) = gate.complete_render(slot, 0, 2, queue(0), |_, _| {});
         assert_eq!(stamp, next);
         slot.retire_hardirq(stamp, 1);
         assert_eq!(slot.in_flight(), 0);
@@ -925,7 +931,7 @@ mod tests {
 
         /* The stamp comes when no command is left in the slot. */
         assert!(gate.render_open());
-        let _ = gate.complete_render(slot, 2, queue(1), |_, _| {});
+        let _ = gate.complete_render(slot, 1, 2, queue(1), |_, _| {});
         rig.reaper.flush();
         assert_eq!(used(&client), before);
         assert!(!gate.render_open());
@@ -944,7 +950,7 @@ mod tests {
         let (failed, mut gate) = tier3(&vm)?;
         gate.push_compute(1, failed.stamp, 1);
         assert!(failed.slot.mark_entry_failed(failed.stamp, EIO));
-        let (stamp, _) = gate.complete_compute(1, &failed.slot, 0, 0);
+        let (stamp, _) = gate.complete_compute(1, &failed.slot, 0, 0, 0);
         failed.slot.retire_hardirq(stamp, 1);
         assert_eq!(failed.slot.in_flight(), 0);
         rig.unmap(&vm, VA)?;
@@ -952,46 +958,158 @@ mod tests {
         rig.reaper.flush();
         assert_eq!(used(&client), before + SIZE);
 
-        let _ = gate.complete_compute(1, &failed.slot, 1, failed.stamp);
+        let _ = gate.complete_compute(1, &failed.slot, 0, 1, failed.stamp);
         rig.reaper.flush();
         assert_eq!(used(&client), before);
         Ok(())
     }
 
-    /// A restart ends what was issued before it, and nothing that came after.
+    /// Firmware never writes the stamp of a failed command, and its queue gets no other one.
     #[test]
-    fn a_tier3_restart_ends_only_what_it_saw() -> Result {
+    fn failed_tier3_commands_without_a_stamp_are_over_after_a_while() -> Result {
         let rig = Rig::new()?;
         let client = client()?;
         let vm = rig.vm(&client)?;
         let before = used(&client);
 
-        let (hung, mut gate) = tier3(&vm)?;
-        let slot = &hung.slot;
-        gate.push_render_q(hung.stamp, 0, 1, 1, 1);
-        let late = Command::push(slot, &vm)?;
-        gate.push_render_q(late, 1, 1, 2, 1);
-        slot.abort_all(EIO);
-        let retired = slot.retired_lockless();
-        gate.reset_after_abort([0; COMP_QUEUES], 2, [1; FS_QUEUES], [0; COMP_QUEUES], retired);
+        let (render, mut gate) = tier3(&vm)?;
+        gate.push_render_q(render.stamp, 6, 1, 1, 1);
+        assert_eq!(gate.mark_render_flight_failed(6, 1), Some(render.stamp));
+        assert!(render.slot.mark_entry_failed(render.stamp, EIO));
+        let compute = Command::start(&vm)?;
+        compute.slot.expect_reached();
+        let slots = core::array::from_fn(|_| compute.slot.clone());
+        gate.push_compute(1, compute.stamp, 1);
+        assert!(compute.slot.mark_entry_failed(compute.stamp, EIO));
         let bo = rig.map(&vm, &client, VA, CACHED)?;
         rig.unmap(&vm, VA)?;
         drop(bo);
 
-        let compute = Command::start(&vm)?;
-        let slots = core::array::from_fn(|_| compute.slot.clone());
-        compute.retire();
-        gate.settle_through(&slots, slot, ([0; COMP_QUEUES], hung.stamp));
-        rig.reaper.flush();
-        assert_eq!(used(&client), before + SIZE);
+        let mut look = |now: u64, moved: u32| -> (u64, bool) {
+            let (cs, _) = gate.complete_compute(1, &compute.slot, now, moved, 0);
+            compute.slot.retire_hardirq(cs, 1);
+            let read = |_| (moved, 0, 0);
+            let (rs, _) = gate.complete_render(&render.slot, now, moved, read, |_, _| {});
+            render.slot.retire_hardirq(rs, 1);
+            rig.reaper.flush();
+            (used(&client) - before, gate.left_due(&slots, &render.slot, now, 1))
+        };
+        /* However long it takes the queues to move, the time only starts then. */
+        let start = 5 * TIER3_LEFT_NS;
+        let _ = look(1, 0);
+        assert_eq!(look(start - 1, 0).0, SIZE);
+        assert_eq!(look(start, 1), (SIZE, true));
+        assert_eq!(look(start + 1, 1), (SIZE, true));
+        assert_eq!(look(start + TIER3_LEFT_NS - 1, 1), (SIZE, true));
+        assert_eq!(look(start + TIER3_LEFT_NS, 1), (0, false));
+        assert_eq!(render.slot.in_flight() + compute.slot.in_flight(), 0);
+        Ok(())
+    }
 
-        /* The later one has a stamp of its own. */
-        let _ = gate.complete_render(slot, 2, |qi| (1, 0, u64::from(qi == 1)), |_, _| {});
-        rig.reaper.flush();
-        assert_eq!(used(&client), before + SIZE);
-        let _ = gate.complete_render(slot, 2, |qi| (1, 1, u64::from(qi == 1)), |_, _| {});
-        rig.reaper.flush();
+    /// Commands that go on failing do not keep the memory of an earlier one.
+    #[test]
+    fn later_failures_on_a_tier3_queue_do_not_extend_the_wait() -> Result {
+        let rig = Rig::new()?;
+        let (client, other) = (client()?, client()?);
+        let (vm, other_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let before = used(&client);
+
+        let (first, mut gate) = tier3(&vm)?;
+        let slot = &first.slot;
+        let mut fail = |stamp: u64, now: u64| {
+            gate.push_render_q(stamp, 2, stamp, stamp, stamp);
+            assert_eq!(gate.mark_render_flight_failed(2, stamp), Some(stamp));
+            assert!(slot.mark_entry_failed(stamp, EIO));
+            let at = stamp as u32;
+            let (rs, _) = gate.complete_render(slot, now, at, |_| (at, 0, 0), |_, _| {});
+            slot.retire_hardirq(rs, 1);
+            rig.reaper.flush();
+        };
+        let bo = rig.map(&vm, &client, VA, CACHED)?;
+        fail(first.stamp, 0);
+        rig.unmap(&vm, VA)?;
+        drop(bo);
+        for i in 1..5 {
+            assert_eq!(used(&client), before + SIZE);
+            fail(Command::push(slot, &other_vm)?, i * TIER3_LEFT_NS / 4);
+        }
         assert_eq!(used(&client), before);
+        assert!(other_vm.jobs().running());
+        /* Nor do the later ones extend it for each other without end. */
+        let _ = gate.complete_render(slot, 2 * TIER3_LEFT_NS, 5, |_| (5, 0, 0), |_, _| {});
+        assert!(!other_vm.jobs().running());
+        Ok(())
+    }
+
+    /// A restart that a queue did not drain after says nothing about the commands on that queue.
+    #[test]
+    fn a_tier3_restart_ends_only_what_left_its_queue() -> Result {
+        let rig = Rig::new()?;
+        let (client, other) = (client()?, client()?);
+        let (vm, other_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let (before, before_other) = (used(&client), used(&other));
+
+        let (ended, mut gate) = tier3(&vm)?;
+        let slot = &ended.slot;
+        gate.push_render_q(ended.stamp, 0, 1, 1, 1);
+        let stuck = Command::push(slot, &other_vm)?;
+        gate.push_render_q(stuck, 1, 1, 2, 1);
+        for (vm, client) in [(&vm, &client), (&other_vm, &other)] {
+            let bo = rig.map(vm, client, VA, CACHED)?;
+            rig.unmap(vm, VA)?;
+            drop(bo);
+        }
+
+        /* The restart. Compute has nothing to abort. */
+        let compute = Command::start(&vm)?;
+        compute.retire();
+        let slots = core::array::from_fn(|_| compute.slot.clone());
+        slot.abort_all(EIO);
+        gate.leave_all(&slots, slot, 0, ([0; COMP_QUEUES], stuck));
+        assert_eq!(slot.in_flight(), 0);
+
+        let mut look = |now: u64, moved: u32, stamp: u64| {
+            let read = |qi: usize| match qi {
+                0 => (1, 0, 0),
+                1 => (moved, stamp, stamp),
+                _ => (0, 0, 0),
+            };
+            let _ = gate.complete_render(slot, now, 2, read, |_, _| {});
+            rig.reaper.flush();
+            (used(&client) - before, used(&other) - before_other)
+        };
+        assert_eq!(look(1, 0, 0), (SIZE, SIZE));
+        assert_eq!(look(TIER3_LEFT_NS, 0, 0), (SIZE, SIZE));
+        assert_eq!(look(1 + TIER3_LEFT_NS, 0, 0), (0, SIZE));
+        assert_eq!(look(100 * TIER3_LEFT_NS, 0, 0), (0, SIZE));
+        /* The stuck one moves on after all, and even writes its stamp. */
+        assert_eq!(look(100 * TIER3_LEFT_NS + 1, 1, 0), (0, SIZE));
+        assert_eq!(look(100 * TIER3_LEFT_NS + 2, 1, 1), (0, 0));
+        Ok(())
+    }
+
+    /// An abort can meet a command that never gets to the GPU, and a sleep one without a stamp.
+    #[test]
+    fn a_tier3_abort_and_power_off_leave_nothing_behind() -> Result {
+        let rig = Rig::new()?;
+        let client = client()?;
+        let vm = rig.vm(&client)?;
+        let (lost, mut gate) = tier3(&vm)?;
+        let slot = &lost.slot;
+        let slots = core::array::from_fn(|_| slot.clone());
+        slot.abort_all(EIO);
+        assert!(vm.jobs().running());
+        gate.leave_all(&slots, slot, 0, ([0; COMP_QUEUES], lost.stamp));
+        assert!(!vm.jobs().running());
+
+        let stamp = Command::push(slot, &vm)?;
+        gate.push_render_q(stamp, 0, 1, 1, 1);
+        slot.abort_all(EIO);
+        gate.leave_all(&slots, slot, 0, ([0; COMP_QUEUES], stamp));
+        assert!(vm.jobs().running());
+        gate.power_off(&slots, slot, ([0; COMP_QUEUES], stamp));
+        assert!(!vm.jobs().running());
+        assert!(!gate.render_open());
         Ok(())
     }
 
@@ -1045,32 +1163,97 @@ mod tests {
     }
 
     #[test]
-    fn an_allocation_waits_only_for_memory_that_can_help() -> Result {
-        /* Nothing is missing, or more than what waits could cover. */
+    fn an_allocation_waits_for_a_bounded_time() {
         let start = Instant::<Monotonic>::now();
-        wait_for_room(|| SIZE, || 0);
-        wait_for_room(|| SIZE, || SIZE + 1);
+        wait_while(|| false);
         assert!(start.elapsed() < HOLD_WAIT);
 
-        /* It ends as soon as there is room, and for a job that hangs after a while. */
         let tries = core::cell::Cell::new(0);
-        wait_for_room(|| SIZE, || {
+        wait_while(|| {
             tries.set(tries.get() + 1);
-            if tries.get() < 3 { SIZE } else { 0 }
+            tries.get() < 3
         });
         assert_eq!(tries.get(), 3);
-        let start = Instant::<Monotonic>::now();
-        wait_for_room(|| SIZE, || SIZE);
-        assert!(start.elapsed() >= HOLD_WAIT);
 
-        /* What is missing by the client's limit. */
+        let start = Instant::<Monotonic>::now();
+        wait_while(|| true);
+        assert!(start.elapsed() >= HOLD_WAIT);
+    }
+
+    /// The limits of the device refuse an allocation as well as those of the client.
+    #[test]
+    fn an_allocation_waits_only_for_memory_that_can_help() -> Result {
+        const MB: u64 = 1 << 20;
+        let rig = Rig::with_ledger(Ledger::new(8 * MB, 8 * MB).with_private_heap(8 * MB))?;
+        let (client, other) = (client()?, client()?);
+        let (vm, other_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let ledger = &rig.ledger;
+        assert_eq!(ledger.capacity, 7 * MB);
+        let _theirs = rig.map_sized(&other_vm, &other, VA, 4 * MB, UNCACHED)?;
+        let bo = rig.map_sized(&vm, &client, VA, 2 * MB, CACHED)?;
+        assert!(!ledger.fits_after_jobs(&client, 2 * MB, true));
+        let command = Command::start(&vm)?;
+        rig.unmap_sized(&vm, VA, 2 * MB)?;
+        drop(bo);
+
+        /* Both clients are far below their own limit. What waits is of one, and helps both. */
+        assert!(ledger.fits_after_jobs(&client, 2 * MB, true));
+        assert!(ledger.fits_after_jobs(&other, 2 * MB, true));
+        assert!(rig.map_sized(&vm, &client, VA, 2 * MB, CACHED).is_err());
+        /* It fits already, or not even then. */
+        assert!(!ledger.fits_after_jobs(&client, SIZE, true));
+        assert!(!ledger.fits_after_jobs(&client, 4 * MB, true));
+        /* The other client's own limit, for which only its own memory helps. */
+        assert!(!ledger.fits_after_jobs(&other, 3 * MB, true));
+
+        command.retire();
+        rig.reaper.flush();
+        assert!(!ledger.fits_after_jobs(&client, 2 * MB, true));
+        let _bo = rig.map_sized(&vm, &client, VA, 2 * MB, CACHED)?;
+
+        /* The device's limit on objects that are not private to a VM. */
+        let new = || Arc::new(FileMem::new(), GFP_KERNEL);
+        let (one, two) = (new()?, new()?);
+        let ledger = Arc::new(Ledger::new(2 * SIZE, 4 * SIZE), GFP_KERNEL)?;
+        let _theirs = gem::create_user_bo(&rig.drm, SIZE as usize, 0, 0, None, &ledger, &two)?;
+        assert!(!ledger.fits_after_jobs(&one, 2 * SIZE, false));
+        ledger.note_waiting(SIZE);
+        assert!(ledger.fits_after_jobs(&one, 2 * SIZE, false));
+        assert!(!ledger.fits_after_jobs(&one, SIZE, false));
+        ledger.note_freed(SIZE);
+        Ok(())
+    }
+
+    /// The shrinker counts purged pages that wait for jobs as freed. An allocation that cannot wait
+    /// longer gets idle memory in their place.
+    #[test]
+    fn idle_memory_is_evicted_in_place_of_memory_that_waits() -> Result {
+        const BIG: u64 = gem::SHRINK_BO_BYTES as u64;
         let rig = Rig::new()?;
-        let client = client()?;
-        let limit = rig.ledger.client_capacity();
-        assert_eq!(rig.ledger.client_shortfall(&client, limit, true), 0);
-        let vm = rig.vm(&client)?;
-        assert_eq!(rig.ledger.client_shortfall(&client, limit, true), used(&client));
-        drop(vm);
+        let (client, other) = (client()?, client()?);
+        let (vm, idle_vm) = (rig.vm(&client)?, rig.vm(&other)?);
+        let one = rig.map_sized(&vm, &client, VA, BIG, CACHED)?;
+        let two = rig.map_sized(&vm, &client, VA + BIG, BIG, CACHED)?;
+        let idle = rig.map_sized(&idle_vm, &other, VA, BIG, CACHED)?;
+        assert_eq!((gem::madvise(&one, true)?, gem::madvise(&two, true)?), (1, 1));
+        let command = Command::start(&vm)?;
+
+        let vms = [(vm.clone(), ()), (idle_vm.clone(), ())];
+        let reclaim = |count_held: bool| {
+            reclaim_vms(&vms, Some(&vm), BIG, count_held, || {}, |_, _, _| true)
+        };
+        assert!(reclaim(true) >= BIG);
+        assert_eq!(client.waiting(), BIG);
+        assert_eq!(idle.resident_bytes(), BIG);
+
+        assert!(reclaim(false) >= BIG);
+        assert_eq!(client.waiting(), 2 * BIG);
+        assert_eq!(idle.resident_bytes(), 0);
+        assert_eq!(one.resident_bytes() + two.resident_bytes(), 2 * BIG);
+
+        command.retire();
+        rig.reaper.flush();
+        assert_eq!(one.resident_bytes() + two.resident_bytes(), 0);
         Ok(())
     }
 }

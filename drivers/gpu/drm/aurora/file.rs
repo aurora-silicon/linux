@@ -292,18 +292,19 @@ fn take_retired_timestamps(fw: &Firmware, vms: &[(Arc<Vm>, Queues)]) -> TsDropLi
 /// Frees up to `target` bytes of GPU memory and returns the bytes freed: first objects userspace
 /// advised `DONTNEED`, on any VM, then idle objects of the idle VMs other than `requester`.
 /// Direct reclaim gets here with any lock held, so this only tries the locks it needs and drops
-/// no reference to a VM, a queue or an object. `release` gets the retired timestamp mappings
-/// before the second pass, and must leave them to a work item if it runs in reclaim.
+/// no reference to a VM, a queue or an object. `release` lets go of the retired timestamp mappings
+/// before the second pass, and must leave them to a work item if it runs in reclaim. `drained`
+/// says whether the queues of a VM are idle.
 ///
 /// The pages of an advised object can have to wait for running jobs. If `count_held`, they count
 /// as freed, so that nothing else is evicted for what is about to be free.
-fn reclaim_vms(
-    fw: &Firmware,
-    vms: &[(Arc<Vm>, Queues)],
+pub(crate) fn reclaim_vms<Q>(
+    vms: &[(Arc<Vm>, Q)],
     requester: Option<&Arc<Vm>>,
     target: u64,
     count_held: bool,
-    release: impl FnOnce(TsDropList),
+    release: impl FnOnce(),
+    drained: impl Fn(&Arc<Vm>, &Q, u32) -> bool,
 ) -> u64 {
     let mut held = 0u64;
     let mut purged = free_from(vms.iter(), target, |(vm, _), want| {
@@ -317,14 +318,12 @@ fn reclaim_vms(
     if purged >= target {
         return purged;
     }
-    release(take_retired_timestamps(fw, vms));
+    release();
     let others = vms
         .iter()
         .filter(|(vm, _)| requester.is_none_or(|own| !Arc::ptr_eq(own, vm)));
     let evicted = free_from(others, target - purged, |(vm, queues), want| {
-        vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| {
-            queues_drained(fw, vm, queues, attached)
-        })
+        vm.reclaim_idle(want, gem::SHRINK_BO_BYTES, |attached| drained(vm, queues, attached))
     });
     purged.saturating_add(evicted)
 }
@@ -436,9 +435,14 @@ impl IdleShrinker {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            reclaim_vms(&owner.fw, &list, None, target, true, |retired| {
-                owner.reaper.defer(retired)
-            })
+            reclaim_vms(
+                &list,
+                None,
+                target,
+                true,
+                || owner.reaper.defer(take_retired_timestamps(&owner.fw, &list)),
+                |vm, queues, attached| queues_drained(&owner.fw, vm, queues, attached),
+            )
         };
         if total_freed < target {
             owner.fw.request_pressure_shrink();
@@ -502,7 +506,15 @@ impl IdleVms {
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
-        if reclaim_vms(&reg.fw, &snapshot, requester, target, count_held, drop) < target {
+        let freed = reclaim_vms(
+            &snapshot,
+            requester,
+            target,
+            count_held,
+            || drop(take_retired_timestamps(&reg.fw, &snapshot)),
+            |vm, queues, attached| queues_drained(&reg.fw, vm, queues, attached),
+        );
+        if freed < target {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -1041,8 +1053,8 @@ impl AuroraFile {
         let mem = &file.inner().mem;
         let private = private_uid.is_some();
         let size = gem::align_bo_size(args.size as usize)? as u64;
-        /* What the client gave back counts for it until its running jobs retired. */
-        hold::wait_for_room(|| mem.waiting(), || reg.ledger.client_shortfall(mem, size, private));
+        /* What was given back counts until the running jobs retired. */
+        hold::wait_while(|| reg.ledger.fits_after_jobs(mem, size, private));
         let bo = gem::create_user_bo(
             dev,
             args.size as usize,
@@ -1059,10 +1071,15 @@ impl AuroraFile {
         if private_uid.is_some() {
             reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size);
             let missing = || reg.ledger.shortfall(aligned_size, crate::shim::available_bytes);
+            let waits = || {
+                /* In this order: what is freed in between is no longer missing. */
+                let waiting = reg.ledger.waiting();
+                (1..=waiting).contains(&missing())
+            };
             /* What was just purged may still wait for jobs, of any client. Rather than fail, give
              * them a moment, and then evict idle memory in its place. */
-            if reg.ledger.waiting() != 0 && missing() != 0 {
-                hold::wait_for_room(|| reg.ledger.waiting(), missing);
+            if waits() {
+                hold::wait_while(waits);
                 let target = missing();
                 if target != 0 { reg.idle.evict(reg, vm_opt.as_ref(), target, false); }
             }
@@ -1151,9 +1168,7 @@ impl AuroraFile {
 
         /* As in gem_create(). */
         let mem = &file.inner().mem;
-        hold::wait_for_room(|| mem.waiting(), || {
-            reg.ledger.client_shortfall(mem, args.size, false)
-        });
+        hold::wait_while(|| reg.ledger.fits_after_jobs(mem, args.size, false));
         /* Charge the memory reservation before triggering idle-VM reclaim so oversized
          * or over-limit requests cannot evict other clients before failing with ENOMEM.
          * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
