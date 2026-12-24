@@ -300,7 +300,12 @@ fn reclaim_vms(
     target: u64,
     release: impl FnOnce(TsDropList),
 ) -> u64 {
-    let purged = free_from(vms.iter(), target, |(vm, _), want| vm.purge_advised_pages(want));
+    /* Pages that wait for running jobs count as freed, so that nothing else is evicted for what is
+     * about to be free. */
+    let purged = free_from(vms.iter(), target, |(vm, _), want| {
+        let (freed, waits) = vm.purge_advised_pages(want);
+        freed.saturating_add(waits)
+    });
     if purged >= target {
         return purged;
     }
@@ -771,6 +776,7 @@ impl AuroraFile {
             vm_claim,
             &reg.ledger,
             &inner.mem,
+            &reg.fw.held_reaper,
             vm_id,
             args.kernel_start,
             args.kernel_end,
