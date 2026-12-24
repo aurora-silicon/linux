@@ -488,6 +488,7 @@ int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);
 void avd_hevc_tile_scratch_sizes(u32 width, u32 cols, u32 tile_height,
+				 u32 bit_depth,
 				 struct avd_hevc_tile_scratch *size);
 int avd_av1_check_tiles(struct device *dev, unsigned int tile_rows,
 			unsigned int tile_cols,
