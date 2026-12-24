@@ -11,7 +11,6 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/export.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/stringify.h>
 #include <linux/suspend.h>

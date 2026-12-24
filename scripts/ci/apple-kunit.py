@@ -110,6 +110,8 @@ SUITES = [
      ['drivers/pmdomain/apple/pmp*'], []),
     ('apple-pmp-misc', 'drivers/pmdomain/apple/.kunitconfig.apple-pmp-misc', False,
      ['drivers/pmdomain/apple/pmp*', 'drivers/pmdomain/apple/pmc*'], []),
+    ('pinctrl-apple-gpio', 'drivers/pinctrl/pinctrl-apple-gpio.kunitconfig', False,
+     ['drivers/pinctrl/pinctrl-apple-*'], []),
     ('pwm-apple', 'drivers/pwm/pwm-apple.kunitconfig', False, ['drivers/pwm/pwm-apple*'], []),
     ('reset-apple-cio', 'drivers/reset/reset-apple-cio.kunitconfig', False, ['drivers/reset/reset-apple-cio*'], []),
     ('adt-sysfs', 'drivers/soc/apple/adt-sysfs.kunitconfig', False, ['drivers/soc/apple/adt-sysfs*'], []),
@@ -117,7 +119,8 @@ SUITES = [
     ('aurora-boot-security', 'drivers/soc/apple/aurora-boot-security.kunitconfig', False,
      ['drivers/soc/apple/aurora-boot-security*'], []),
     ('dbgview', 'drivers/soc/apple/dbgview.kunitconfig', False, ['drivers/soc/apple/dbgview*'], []),
-    ('dockchannel', 'drivers/soc/apple/dockchannel.kunitconfig', False, ['drivers/soc/apple/dockchannel*'], []),
+    ('dockchannel', 'drivers/soc/apple/dockchannel.kunitconfig', False, ['drivers/soc/apple/dockchannel*'],
+     ['--qemu_args=-smp 2']),
     ('regview', 'drivers/soc/apple/regview.kunitconfig', False, ['drivers/soc/apple/regview*'], []),
     ('rtkit-helper', 'drivers/soc/apple/rtkit-helper.kunitconfig', False, RTKIT, []),
     ('rtkit', 'drivers/soc/apple/rtkit.kunitconfig', False, RTKIT, []),
@@ -162,7 +165,7 @@ SUITES = [
     ('apple-sio', 'drivers/dma/apple-sio.kunitconfig', False, ['drivers/dma/apple-sio*'], []),
     ('spi-apple-qspi', 'drivers/spi/spi-apple-qspi.kunitconfig', False, ['drivers/spi/spi-apple-qspi*'], []),
     ('centauri', 'drivers/net/wireless/apple/centauri/centauri.kunitconfig', False,
-     ['drivers/net/wireless/apple/centauri/'], ['apple-centauri-*']),
+     ['drivers/net/wireless/apple/centauri/'], ['*centauri*']),
     ('mt7932', 'drivers/net/wireless/mediatek/mt7932/mt7932.kunitconfig', False,
      ['drivers/net/wireless/mediatek/mt7932/', 'drivers/pci/controller/pcie-apple*', 'include/linux/mt7932.h',
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
@@ -176,18 +179,24 @@ SUITES = [
     ('sep', 'drivers/soc/apple/sep.kunitconfig', True,
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple[_-]sep*']),
-    ('aop', 'drivers/soc/apple/aop.kunitconfig', True, ['drivers/soc/apple/aop*', 'rust/'], ['apple_aop*']),
+    ('aop', 'drivers/soc/apple/aop.kunitconfig', True,
+     ['drivers/soc/apple/aop*', 'drivers/iio/common/aop_sensors/', 'rust/'], ['*aop*']),
     ('aop-capture-gate', 'sound/soc/apple/aop_audio.kunitconfig', True,
-     ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
-      'rust/'], ['snd_soc_apple_aop_capture_gate']),
+     ['sound/soc/apple/aop_*', 'sound/soc/apple/t8152_aop_audio.rs', 'sound/soc/apple/*capture-indicator*',
+      'include/linux/soc/apple/display.h', 'rust/'], ['*aop*']),
     ('core', 'tools/testing/kunit/configs/apple_core.config', False,
      ['tools/testing/kunit/configs/apple_core.config', 'arch/arm64/kernel/cpuinfo*', 'arch/arm64/kernel/process.c',
-      'arch/arm64/kernel/tpidrro*', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
+      'arch/arm64/kernel/tpidrro*', 'kernel/dma/', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
       'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
       'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
       'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*'], []),
+    ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
+     ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',
+      'drivers/vfio/vfio_iommu_type1*'], []),
 ]
 SMOKE = ['dcp-topology', 'asahi']
+# Suites of generic files, which include almost any header.
+GENERIC = ['core', 'arm64-user4k']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
@@ -224,10 +233,10 @@ def mentioned_headers():
 
 
 def includers(header):
-    """Suites whose own sources #include this header. Not core: its files are generic and include almost anything."""
+    """Suites whose own sources #include this header, without the GENERIC ones."""
     name = header.split('/', 1)[1]
     name = name.split('/', 1)[1] if name.startswith('uapi/') else name
-    return [s for s, text in mentioned_headers().items() if name in text and s != 'core']
+    return [s for s, text in mentioned_headers().items() if name in text and s not in GENERIC]
 
 
 def plan(files, full=False):

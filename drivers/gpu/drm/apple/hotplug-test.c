@@ -444,7 +444,9 @@ static void hotplug_timeout_panel_recovers_after_restart(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_connector_connected(connector));
 	hotplug_expect_notification(test, connector_status_disconnected);
 
-	/* After deep-sleep firmware restart, the internal panel comes back. */
+	/* A deep sleep restarts the firmware, in this order, and the internal panel comes back. */
+	dcp_s2r_forget_crash(&fixture->dcp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->dcp.crashed));
 	dcp_s2r_restart_done(&fixture->dcp, 0);
 	flush_work(&connector->hotplug_wq);
 

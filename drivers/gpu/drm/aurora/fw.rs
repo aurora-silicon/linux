@@ -33,6 +33,7 @@ use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
+use crate::target::tvb::HeapHistory;
 use crate::target::{
     target_arena_end, target_arena_start, tvb, VaArena, M5_POOL_ARENA_START,
 };
@@ -1004,6 +1005,7 @@ pub(crate) struct TvbGrowQueue {
     head: usize,
     tail: usize,
     blocked: bool,
+    history: tvb::HeapHistory,
 }
 
 impl TvbGrowQueue {
@@ -1011,7 +1013,7 @@ impl TvbGrowQueue {
     pub(crate) fn new() -> Self {
         Self {
             owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS], ring: [TvbGrowReq::default(); 32],
-            blocked: false, head: 0, tail: 0,
+            blocked: false, head: 0, tail: 0, history: tvb::HeapHistory::new(),
         }
     }
 
@@ -1902,10 +1904,9 @@ impl ClassicEngineTrack {
     /// after releasing the lock.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn take_next_wake(&mut self, now: u64) -> Option<Fence> {
-        self.sweep_active();
-        self.prune_drain(now);
-        self.prune_waiters(now);
-        self.take_one_wake_locked(now)
+        let mut gate = [None];
+        self.take_next_wakes(now, &mut gate);
+        gate[0].take()
     }
 
     /// Broadcast drain for error/reset/recovery/S2R/shutdown: clears `drain_for`
@@ -1937,10 +1938,9 @@ impl ClassicEngineTrack {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn forget_waiter(&mut self, queue: u32, now: u64) -> (Option<Fence>, Option<Fence>) {
-        self.release_drain(queue);
-        let own = self.remove_waiter(queue);
-        let next = self.take_next_wake(now);
-        (own, next)
+        let mut gate = [None];
+        let (own, _, _) = self.forget_waiter_batch(queue, now, &mut gate);
+        (own, gate[0].take())
     }
 
     /// A publishing claim counts against the budget even before it has a fence.
@@ -2236,6 +2236,22 @@ pub(crate) fn mesh_behind(fence: Option<Fence>, from_kick: bool) -> Option<MeshA
     }
 }
 
+/// Asks `refused_by`, which names the job in the way, until the command is admitted or the caller
+/// has a fence to wait for. `before_wait` runs right before each sleep on a job that is not
+/// committed yet: its submitter may need what the caller holds, such as the kick gate of a
+/// deferred doorbell.
+pub(crate) fn admit_or_wait(
+    wait_ms: u32, from_kick: bool, mut before_wait: impl FnMut(),
+    mut refused_by: impl FnMut() -> Result<Option<Job>>,
+) -> Result<MeshAdmission> {
+    loop {
+        let Some(other) = refused_by()? else { return Ok(MeshAdmission::Admitted); };
+        if let Some(behind) = mesh_behind(other.fence(), from_kick) { return Ok(behind); }
+        before_wait();
+        other.wait_committed(wait_ms)?;
+    }
+}
+
 const CLASSIC_WAKE_BATCH: usize = 16;
 
 enum ClassicBegin {
@@ -2452,11 +2468,25 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
-pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
-    match (sleeping, wait_for_sleep) {
+/// What a caller of the kick gate does while the driver stops the GPU for a system sleep.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum AtSleep {
+    Leave,
+    Wait,
+    /// Answers firmware for work it already has. The drain waits for that work, so the gate stays
+    /// open to this caller until the drain is over.
+    ServeDrain,
+}
+
+/// `paused`: no new work goes to firmware. `drained`: firmware has none left either.
+pub(crate) const fn kick_gate_sleep_step(
+    paused: bool, drained: bool, at_sleep: AtSleep,
+) -> KickGateStep {
+    match (paused, at_sleep) {
         (false, _) => KickGateStep::Enter,
-        (true, false) => KickGateStep::Keep,
-        (true, true) => KickGateStep::Wait,
+        (true, AtSleep::ServeDrain) if !drained => KickGateStep::Enter,
+        (true, AtSleep::Leave | AtSleep::ServeDrain) => KickGateStep::Keep,
+        (true, AtSleep::Wait) => KickGateStep::Wait,
     }
 }
 
@@ -2901,6 +2931,16 @@ pub(crate) const fn m5_status_cfg_target_offsets(j813_forms: bool) -> [usize; 3]
     }
 }
 
+/// Offset in SKSM Region C of the performance effort word the driver publishes.
+pub(crate) fn region_c_effort_offset(spec: &ChipSpec) -> usize {
+    if spec.is_m5_family() || spec.is_sksm_v26b123() { 0xe8 } else { 0xe4 }
+}
+
+/// Offset in Region C of the effort word the debugfs `power` file shows.
+pub(crate) fn debugfs_effort_offset(spec: &ChipSpec) -> usize {
+    region_c_effort_offset(spec)
+}
+
 /// Length of the non-zero prefix of a firmware buffer (trailing zero bytes omitted).
 pub(crate) fn debugfs_used_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)
@@ -3051,16 +3091,19 @@ impl kernel::debugfs::Writer for PowerDebugView {
         if !spec.is_m5_family() {
             return Ok(());
         }
-        if !g.policy_ptr.is_null() && g.policy_len >= 0x94 {
+        let effort_off = debugfs_effort_offset(spec);
+        if !g.policy_ptr.is_null() && g.policy_len >= effort_off + 4 {
             // SAFETY: `g` holds `inner` preventing detach while `policy_ptr` covers `policy_len`.
             let (budget_mw, effort) = unsafe {
                 if g.policy_cacheable {
-                    shim::flush_inval_range(g.policy_ptr.add(0x80), 64);
+                    // The budget (0x88) and the effort (0xe8) are in two cache lines.
+                    shim::flush_inval_range(g.policy_ptr.add(0x80), 128);
                 }
                 let budget_mw = u32::from_le(
                     g.policy_ptr.add(M5_REGION_C_POWER_BUDGET).cast::<u32>().read_volatile(),
                 );
-                let effort = u32::from_le(g.policy_ptr.add(0x90).cast::<u32>().read_volatile());
+                let effort =
+                    u32::from_le(g.policy_ptr.add(effort_off).cast::<u32>().read_volatile());
                 (budget_mw, effort)
             };
             writeln!(f, "region_c_budget_mw={} region_c_effort={:#x}", budget_mw, effort)?;
@@ -4104,9 +4147,6 @@ impl FeedDetector {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) const fn new(counter_hz: u64) -> Self { Self::new_gated(counter_hz) }
-
     pub(crate) const fn new_gated(counter_hz: u64) -> Self {
         Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
@@ -4442,11 +4482,30 @@ struct OwnedInitData {
 
 /// PMGR automatic PM on the GFX domain, for a firmware that gates the GPU through it
 /// ([`PoweredAccess::AutoPmHold`]).
-struct ClassicAutoPm {
+pub(crate) struct ClassicAutoPm {
     /// Turned on once the firmware was ready, and not withdrawn since.
-    enabled: bool,
+    pub(crate) enabled: bool,
     /// Live [`AutoPmHold`]s; automatic PM is off while there is one.
-    holds: u32,
+    pub(crate) holds: u32,
+}
+
+impl ClassicAutoPm {
+    /// Turns automatic PM on through `set`. While a hold is live its holder still needs the GPU
+    /// powered, so the last [`Self::release`] does it instead.
+    pub(crate) fn enable(&mut self, set: impl FnOnce() -> Result) -> Result {
+        if self.holds == 0 {
+            set()?;
+        }
+        self.enabled = true;
+        Ok(())
+    }
+
+    /// Ends one hold. The last one turns automatic PM back on through `set`, unless it was
+    /// withdrawn or paused meanwhile.
+    pub(crate) fn release(&mut self, set: impl FnOnce() -> Result) -> Result {
+        self.holds -= 1;
+        if self.holds == 0 && self.enabled { set() } else { Ok(()) }
+    }
 }
 
 /// Whether a [`read_while_powered`] caller got automatic PM held off.
@@ -4489,12 +4548,9 @@ impl Drop for AutoPmHold<'_> {
     fn drop(&mut self) {
         let fw = self.0;
         let mut state = fw.classic_auto_pm.lock();
-        state.holds -= 1;
-        if state.holds == 0 && state.enabled {
-            if let Err(e) = shim::set_auto_pm(fw.raw_dev, true) {
-                if let Some(dev) = fw.dev() {
-                    dev_warn!(dev, "PMGR automatic PM not restored: {:?}\n", e);
-                }
+        if let Err(e) = state.release(|| shim::set_auto_pm(fw.raw_dev, true)) {
+            if let Some(dev) = fw.dev() {
+                dev_warn!(dev, "PMGR automatic PM not restored: {:?}\n", e);
             }
         }
     }
@@ -4628,17 +4684,6 @@ pub(crate) struct ClassicTxCoalescer {
 impl ClassicTxCoalescer {
     pub(crate) const fn new() -> Self {
         Self { pending: None }
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) const fn matches_event(&self, ev: u32) -> bool {
-        match self.pending {
-            Some(PendingClassicTx::Compute { event_id, .. }) => event_id as u32 == ev,
-            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, .. }) => {
-                fs_event_id as u32 == ev || ta_event_id as u32 == ev
-            }
-            None => false,
-        }
     }
 
     pub(crate) const fn should_drain_ahead(&self, ev: u32, left: usize) -> bool {
@@ -5734,6 +5779,11 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
+    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
+    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
+    /// Taken before `sksm_tx`.
+    #[pin]
+    pub(crate) j813_last_fragment: Mutex<u64>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -5765,6 +5815,7 @@ pub(crate) struct Firmware {
     stage_a_commit: AtomicU64,
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
+    sleep_drained: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
     hib_state: AtomicU8,
@@ -5879,7 +5930,7 @@ pub(crate) fn clear_classic_producer_vm(
 
 impl Firmware {
     #[inline(always)]
-    fn dev(&self) -> Option<&kernel::device::Device> {
+    pub(crate) fn dev(&self) -> Option<&kernel::device::Device> {
         (!self.raw_dev.is_null()).then(|| {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             unsafe { kernel::device::Device::from_raw(self.raw_dev) }
@@ -5902,8 +5953,8 @@ impl Firmware {
     /// the GPU off while idle.
     fn enable_auto_pm(&self) {
         let mut state = self.classic_auto_pm.lock();
-        match shim::set_auto_pm(self.raw_dev, true) {
-            Ok(()) => state.enabled = true,
+        match state.enable(|| shim::set_auto_pm(self.raw_dev, true)) {
+            Ok(()) => {}
             Err(e) if e == EOPNOTSUPP => {}
             Err(e) => {
                 if let Some(dev) = self.dev() {
@@ -5918,6 +5969,18 @@ impl Firmware {
         let mut state = self.classic_auto_pm.lock();
         state.enabled = false;
         let _ = shim::set_auto_pm(self.raw_dev, false);
+    }
+
+    /// Turns PMGR automatic PM off across a deep sleep, which powers the GPU up and keeps it up
+    /// for the stop and the restart. [`Self::enable_auto_pm`] ends it.
+    fn pause_auto_pm(&self) -> Result {
+        let mut state = self.classic_auto_pm.lock();
+        match shim::set_auto_pm(self.raw_dev, false) {
+            Ok(()) => state.enabled = false,
+            Err(e) if e == EOPNOTSUPP => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// Holds PMGR automatic PM off, which powers the GPU up and keeps it up. Process context.
@@ -6131,6 +6194,10 @@ impl Firmware {
                 blocked: false,
                 head: 0,
                 tail: 0,
+                history <- init!(HeapHistory {
+                    events <- pin_init::init_array_from_fn(|_| tvb::HeapEvent::default()),
+                    next: 0,
+                }),
             }),
             GFP_KERNEL,
         )?;
@@ -6402,6 +6469,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
+                j813_last_fragment <- new_mutex!(0),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
@@ -6421,7 +6489,8 @@ impl Firmware {
                 stage_a <- new_mutex!(stage_a_init),
                 stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
-                sleep_paused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
+                sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
+                s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
             }),
@@ -10558,12 +10627,8 @@ impl Firmware {
             if !self.spec.is_classic() {
                 let pol = load_ptr::<u8>(&self.sksm_policy_cpu);
                 if !pol.is_null() {
-                    let effort_off: usize =
-                        if self.spec.is_m5_family() || self.spec.is_sksm_v26b123() {
-                            0xe8
-                        } else { 0xe4 };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
-                    let effort_ptr = unsafe { pol.add(effort_off) };
+                    let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
                     shim::clpc_set_effort(cur.raw(), effort_ptr, self.spec.has_demand_effort());
                 }
             }
@@ -10807,27 +10872,46 @@ impl Firmware {
         (self.sgx_2104.load(Ordering::Relaxed), self.sgx_210c.load(Ordering::Relaxed))
     }
 
+    /// The page count in the parameter buffer descriptor of `pb_slot`.
+    pub(crate) fn sksm_pb_desc_pages(&self, pb_slot: u32) -> u32 {
+        let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
+        let off = (pb_slot as usize) * 0x10;
+        if pb_cpu.is_null() || off + 0x10 > PAGE_SIZE { return 0; }
+        // SAFETY: `off + 0x10 <= PAGE_SIZE` inside `pb_desc`.
+        unsafe {
+            shim::flush_inval_range(pb_cpu.add(off & !63), 64);
+            rd_u32(pb_cpu.add(off + 4)) & 0x003f_ffff
+        }
+    }
+
     pub(crate) fn sksm_install_pb_desc(&self, pb_slot: u32, page_list_client: u64, pages: u32) {
         let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
         let off = (pb_slot as usize) * 0x10;
         if pb_cpu.is_null() || off + 0x10 > PAGE_SIZE { return; }
-        const COUNT: u32 = 0x003f_ffff;
-        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
-        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
-            | ((page_list_client >> 3) & 0x80_0000_0000);
         // SAFETY: `off + 0x10 <= PAGE_SIZE` inside `pb_desc`.
         unsafe {
             shim::flush_inval_range(pb_cpu.add(off & !63), 64);
             let p = pb_cpu.add(off);
             let prev: [u32; 4] = core::array::from_fn(|i| rd_u32(p.add(i * 4)));
-            let next = [
-                (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
-                (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
-                prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
-            ];
+            let next = Self::sksm_pb_row(prev, page_list_client, pages);
             for (i, &w) in next.iter().enumerate() { wr_u32(p.add(i * 4), w); }
             shim::clean_range(pb_cpu.add(off & !63), 64);
         }
+    }
+
+    /// The parameter-buffer row for a page list, with the bits of `prev` that stay.
+    pub(crate) const fn sksm_pb_row(
+        prev: [u32; 4], page_list_client: u64, pages: u32,
+    ) -> [u32; 4] {
+        const COUNT: u32 = 0x003f_ffff;
+        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
+        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
+            | ((page_list_client >> 3) & 0x80_0000_0000);
+        [
+            (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
+            (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
+            prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
+        ]
     }
 
     /// # Safety
@@ -11216,6 +11300,56 @@ impl Firmware {
 
     fn tvb_bound(&self, req: TvbGrowReq) -> bool { self.sksm_tvb_queue.lock().owner(req).is_some() }
 
+    /// Notes a change of the tiler heap in PB slot `slot` that began at `since` (`timer_ns`).
+    pub(crate) fn note_heap(&self, slot: u32, since: u64, mut event: tvb::HeapEvent) {
+        let Some(pair) = tvb::pair(slot) else { return; };
+        event.pair = pair as u8;
+        event.at_ns = shim::timer_ns();
+        event.took_us = (event.at_ns.saturating_sub(since) / 1000).min(u64::from(u32::MAX)) as u32;
+        self.sksm_tvb_queue.lock().history.push(event);
+    }
+
+    /// Prints the tiler heaps of the VM in `asid` and their last changes, after a GPU page fault
+    /// in the address range of the heaps. Recovery waits for these lines, which are slow on a
+    /// serial console, so only the first heaps are printed.
+    fn report_heaps(&self, dev: &kernel::device::Device, asid: u32) {
+        const PRINTED: usize = 4;
+        let mut found = 0;
+        for pair in 0..SKSM_RENDER_GRAPH_SLOTS {
+            // Only the heap, not the VM: this must not drop the last reference to a VM.
+            let heap = self.sksm_tvb_queue.lock().owners[pair].as_ref()
+                .filter(|o| o.asid == asid)
+                .map(|o| (o.pb.clone(), o.pb_layout, o.growth.clone()));
+            let Some((pb, layout, growth)) = heap else { continue; };
+            found += 1;
+            if found > PRINTED { continue; }
+            let words = tvb::HeapWords::read(&pb, layout);
+            let tables = tvb::HeapTables::read(&pb, layout, &words);
+            // The worker that replies to growth requests may hold this lock.
+            let grown = growth.try_lock().map(|g| g.grown);
+            dev_warn!(dev,
+                "tiler heap {} of asid {}: grown {:?}, {:?}\n", pair, asid, grown, words,
+            );
+            dev_warn!(dev,
+                "tiler heap {}: block table from read-2 {:x?}, from total-4 {:x?}; last page block {:x?}\n",
+                pair, tables.at_read, tables.at_total, tables.last_pages,
+            );
+            let mut events = [tvb::HeapEvent::default(); 12];
+            let n = self.sksm_tvb_queue.lock().history.last(pair, &mut events);
+            let now = shim::timer_ns();
+            for e in &events[..n] {
+                dev_warn!(dev,
+                    "tiler heap {}: {} ms ago {:?} from {} blocks, {} slots written, granted {}, {} us, {:?}\n",
+                    pair, now.saturating_sub(e.at_ns) / 1_000_000, e.kind, e.blocks, e.added,
+                    e.granted, e.took_us, e.words,
+                );
+            }
+        }
+        if found > PRINTED {
+            dev_warn!(dev, "{} more tiler heaps of asid {} not shown\n", found - PRINTED, asid);
+        }
+    }
+
     fn run_sksm_tvb_grow(&self) {
         while self.is_healthy() {
             let (req, owner) = {
@@ -11230,33 +11364,46 @@ impl Firmware {
     }
 
     fn reply_tvb(&self, req: TvbGrowReq, owner: Option<&tvb::Owner>) {
+        let since = shim::timer_ns();
         let target = self.wedge_target.lock().clone();
         let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
         let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
             o.prepare(dev, || self.tvb_current(req) && self.tvb_bound(req)).ok()
         });
+        let (blocks, slots) = prepared.as_ref().map_or((0, 0), |p| p.step());
         // Lock order: growth -> nonblocking gate -> DevCtl TX -> registry (leaf).
         let mut polls = 0;
         loop {
             let mut growth = owner.map(|o| o.growth.lock());
-            let Ok(Some(gate)) = self.kick_gate(true) else {
+            let Ok(Some(gate)) = self.serve_kick_gate(true) else {
                 drop(growth);
-                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
+                if !matches!(self.serve_kick_gate(false), Ok(Some(_)))
                     || !self.tvb_current(req) { return; }
                 continue;
             };
             if !self.tvb_current(req) { return; }
             let mut posted = false;
+            let mut granted = false;
             let result = self.sksm_devctl_try_post(true, |r| {
                 if !self.tvb_current(req) { return Err(ECANCELED); }
                 let grew = self.tvb_bound(req) && prepared.as_mut().zip(growth.as_deref_mut())
                         .is_some_and(|(plan, state)| plan.commit(state));
                 req.reply(r, grew);
+                granted = grew;
                 posted = true;
                 Ok(())
             });
             drop(growth);
             drop(gate);
+            if posted {
+                self.note_heap(req.buffer_slot, since, tvb::HeapEvent {
+                    kind: tvb::HeapEventKind::FirmwareGrow,
+                    blocks: blocks as u16, added: slots as u16, granted,
+                    words: owner.map_or_else(Default::default,
+                        |o| tvb::HeapWords::read(&o.pb, o.pb_layout)),
+                    ..Default::default()
+                });
+            }
             match result {
                 Ok(_) => return,
                 Err(_) if !self.tvb_current(req) => return,
@@ -11492,28 +11639,36 @@ impl Firmware {
     }
 
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate_inner(false, true)?.ok_or(EIO)
+        self.kick_gate_inner(false, AtSleep::Wait)?.ok_or(EIO)
     }
 
     pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
-        self.kick_gate_inner(true, false).ok().flatten()
+        self.kick_gate_inner(true, AtSleep::Leave).ok().flatten()
     }
 
-    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(false, false)
+    /// For a reply that work in flight waits for: `None` once a system sleep has drained the GPU.
+    fn serve_kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(from_kick, AtSleep::ServeDrain)
     }
 
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
-        self.kick_gate_inner(from_kick, !from_kick)
+        self.kick_gate_inner(from_kick, if from_kick { AtSleep::Leave } else { AtSleep::Wait })
+    }
+
+    fn sleep_step(&self, at_sleep: AtSleep) -> KickGateStep {
+        kick_gate_sleep_step(
+            self.sleep_paused.load(Ordering::Acquire),
+            self.sleep_drained.load(Ordering::Acquire),
+            at_sleep,
+        )
     }
 
     fn kick_gate_inner(
-        &self, from_kick: bool, wait_for_sleep: bool,
+        &self, from_kick: bool, at_sleep: AtSleep,
     ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
-            let sleeping = self.sleep_paused.load(Ordering::Acquire);
-            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
+            match self.sleep_step(at_sleep) {
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -11537,8 +11692,10 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
+            /* Pairs with the fences in `stage_c_drain`. */
+            core::sync::atomic::fence(Ordering::SeqCst);
             if !self.classic_recovery_active.load(Ordering::Acquire)
-                && !self.sleep_paused.load(Ordering::Acquire) {
+                && self.sleep_step(at_sleep) == KickGateStep::Enter {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -11548,7 +11705,7 @@ impl Firmware {
     #[inline(never)]
     pub(crate) fn admit_mesh(
         &self, vm_id: u32, exclusive: bool, ticket: &mut Option<Ticket>, wait_ms: u32,
-        from_kick: bool,
+        from_kick: bool, before_wait: impl FnMut(),
     ) -> Result<MeshAdmission> {
         if ticket.is_none() {
             if !exclusive && !self.mesh_busy.load(Ordering::Acquire) {
@@ -11557,23 +11714,16 @@ impl Firmware {
             *ticket = Some(Ticket::new(Job::new()?));
         }
         let job = ticket.as_ref().and_then(Ticket::job).ok_or(EINVAL)?.clone();
-        loop {
+        admit_or_wait(wait_ms, from_kick, before_wait, || {
             if !self.is_healthy() { return Err(EIO); }
-            let blocker = {
-                let mut st = self.mesh_admission.lock();
-                let client = u64::from(vm_id);
-                let blocker = if exclusive {
-                    st.exclusive(client, &job, Job::ended)
-                } else { st.compute(client, &job, Job::ended) };
-                self.mesh_busy.store(st.busy(), Ordering::Release);
-                blocker
-            };
-            let Some(other) = blocker else { return Ok(MeshAdmission::Admitted); };
-            match mesh_behind(other.fence(), from_kick) {
-                Some(behind) => return Ok(behind),
-                None => other.wait_committed(wait_ms)?,
-            }
-        }
+            let mut st = self.mesh_admission.lock();
+            let client = u64::from(vm_id);
+            let blocker = if exclusive {
+                st.exclusive(client, &job, Job::ended)
+            } else { st.compute(client, &job, Job::ended) };
+            self.mesh_busy.store(st.busy(), Ordering::Release);
+            Ok(blocker)
+        })
     }
 
     fn arm_classic_waiter_grace(&self, delay_ns: Option<u64>) {
@@ -12164,6 +12314,11 @@ impl Firmware {
                             "M5 recovery record gen={} reason={} slots_walked={} slot_word={:#x} detail={:#x} slot_mask={:#x}\n",
                             fw_gen, rc, r0, r8, r10, r18,
                         );
+                    }
+                    let heaps = crate::cmd::COMPACT_USER_BASE
+                        ..target_arena_end(is_m5, self.spec.is_g17p_silicon());
+                    if finfo & 1 != 0 && heaps.contains(&fault_va) {
+                        self.report_heaps(dev, fault_asid);
                     }
                 }
                 let verdict = (!is_classic && !is_m5).then(|| {
@@ -14133,6 +14288,22 @@ impl Firmware {
         }
     }
 
+    /// Saves the SGX SRAM and stops the firmware in `.prepare`. An error means it still runs.
+    fn stage_a_stop_now(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
+        // The stop saves the GFX word with automatic PM off, so the restart raises the domain
+        // to stay on until the SRAM is back and the firmware runs.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.pause_auto_pm()?; }
+        if let Some(sram) = self.spec.sleep_sram {
+            if self.sgx_base.is_null() { return Err(ENODEV); }
+            let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                unsafe { shim::readq(self.sgx_base.add(off)) }
+            })?;
+            *self.stage_a_sram.lock() = Some(snap);
+        }
+        shim::sleep_stop_now(self.raw_dev, crate::sleep::policy_flags(self.spec), peers)
+    }
+
     fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
         if !self.stage_a_mmio_supported() { return Err(ENODEV); }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
@@ -14142,25 +14313,12 @@ impl Firmware {
                 return Err(EBUSY);
             }
             if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-                if let Some(sram) = self.spec.sleep_sram {
-                    if self.sgx_base.is_null() {
-                        return Err(ENODEV);
-                    }
-                    let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
-                        // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
-                        unsafe { shim::readq(self.sgx_base.add(off)) }
-                    })?;
-                    *self.stage_a_sram.lock() = Some(snap);
+                let stopped = self.stage_a_stop_now(peers);
+                if stopped.is_err() {
+                    *self.stage_a_sram.lock() = None;
+                    if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
                 }
-                match shim::sleep_stop_now(
-                    self.raw_dev, crate::sleep::policy_flags(self.spec), peers,
-                ) {
-                    Ok(c) => return Ok(c),
-                    Err(e) => {
-                        *self.stage_a_sram.lock() = None;
-                        return Err(e);
-                    }
-                }
+                return stopped;
             }
             let runtime = if self.spec.is_tier3() {
                 let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
@@ -14459,6 +14617,7 @@ impl Firmware {
 
     fn stage_c_drain(&self) -> Result {
         const DRAIN_TICK_MS: u32 = 5;
+        self.sleep_drained.store(false, Ordering::Release);
         self.sleep_paused.store(true, Ordering::Release);
         self.v26_temp_epoch_gen.store(0, Ordering::Release);
         self.v26_temp_need_bump.store(true, Ordering::Release);
@@ -14468,7 +14627,7 @@ impl Firmware {
             self.pstate.view.store(v, Ordering::Release);
             st.invalidate();
         }
-        /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
+        /* Pairs with the fence in `kick_gate_inner`. */
         core::sync::atomic::fence(Ordering::SeqCst);
         let mut wait = crate::sleep::DrainWait::new();
         loop {
@@ -14477,7 +14636,11 @@ impl Firmware {
                 return Err(EIO);
             }
             if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
-                return Ok(());
+                self.sleep_drained.store(true, Ordering::Release);
+                /* A reply that passed the gate before this is counted in `kick_in_flight`. */
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if self.kick_in_flight.load(Ordering::Acquire) == 0 { return Ok(()); }
+                self.sleep_drained.store(false, Ordering::Release);
             }
             let (jobs, queues) = self.work_left();
             if !wait.keep_waiting(jobs, DRAIN_TICK_MS) {
@@ -14837,6 +15000,8 @@ impl Firmware {
                 }
             }
         }
+        // As after a cold boot: only once the firmware is back and has its idle policy.
+        if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
         self.classic_doorbell_retry_mask.store(0, Ordering::Release);
         self.classic_coalesce_err.store(0, Ordering::Release);
         self.reset_gen.fetch_add(1, Ordering::AcqRel);

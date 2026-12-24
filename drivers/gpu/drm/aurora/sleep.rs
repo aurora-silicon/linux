@@ -95,6 +95,13 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
     }
 }
 
+/// Whether the GPU is held powered from the SGX SRAM save until the restarted firmware is back.
+/// Saving the SRAM and writing it back take an SError while the GPU is off, and a firmware that
+/// powers the GPU off while idle can have it off at both.
+pub(crate) const fn stop_holds_gpu(spec: &ChipSpec) -> bool {
+    spec.sleep_sram.is_some() && spec.idle_power_off()
+}
+
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
 /// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
 /// queues in DRAM across warm RTKit restart, requiring only submission quiescence and

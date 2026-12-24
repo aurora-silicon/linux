@@ -960,6 +960,10 @@
 };
 
 &smc {
+	/* The SMC PMU's event names (J575c ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 9 10 12 13 34 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "sdconn", "codec", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";

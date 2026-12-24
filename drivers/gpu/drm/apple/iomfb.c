@@ -1775,9 +1775,14 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 		return false;
 	if (!phys->hdisplay || !phys->vdisplay)
 		return false;
+	/*
+	 * The surface must fill the mode. For a smaller one the firmware writes
+	 * outside the cache surface, takes a DART fault and crashes.
+	 */
 	return mode->hdisplay == phys->hdisplay &&
 	       mode->vdisplay == phys->vdisplay &&
-	       src_rect->w && src_rect->h &&
+	       dst_rect->w == mode->hdisplay &&
+	       dst_rect->h == mode->vdisplay &&
 	       src_rect->w == dst_rect->w &&
 	       src_rect->h == dst_rect->h;
 }
@@ -3774,6 +3779,9 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	 * displays as well.
 	 */
 	if (dcp && READ_ONCE(dcp->crashed))
+		return false;
+	/* Gone for the desktop only, see dcp_peer_replug_run_v27(). */
+	if (dcp && READ_ONCE(dcp->peer_replug))
 		return false;
 
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
@@ -8932,8 +8940,8 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 	}
-	dcp->edr_present_sdr = present.nits;
-	iomfb_encode_backlight_h17p(wire, present.nits,
+	dcp->edr_present_sdr = present.nits_q16;
+	iomfb_encode_backlight_h17p(wire, present.nits_q16,
 				    dcp->brightness.maximum, !ret);
 	return true;
 }
@@ -9004,9 +9012,9 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 		*brightness_update = 1;
-		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+		*brightness_nits = dcp_nits_binary64(present.nits_q16);
 	}
-	dcp->edr_present_sdr = present.nits;
+	dcp->edr_present_sdr = present.nits_q16;
 	return true;
 }
 
@@ -10226,6 +10234,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		}
 		return;
 	}
+
+	if (!to_apple_atomic_state(commit)->brightness_only)
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
 
 	/* Before the present is queued, in the order of the commit tails. */
 	cursor_seq = iomfb_cursor_seq_h17p(dcp, crtc, commit, &cursor_off);
