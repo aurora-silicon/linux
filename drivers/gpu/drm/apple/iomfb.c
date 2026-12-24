@@ -6091,6 +6091,10 @@ bool dcp_edr_live(struct platform_device *pdev)
 #define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
 #define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
 #define DCP_IOMFB_COLOR_CURVE_VERSION	1U
+#define DCP_COLOR_CURVE_NONE		0U
+#define DCP_COLOR_CURVE_PARAMS		5U
+/* Curve slots. */
+#define DCP_COLOR_STAGE_LAYER		0U
 
 struct dcp_iomfb_get_block_req {
 	struct dcp_iomfb_block_args args;
@@ -6416,16 +6420,19 @@ int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
 	return dcp_v27_upload_prc_cal_locked(dcp, false);
 }
 
-/* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
-static void dcp_layer0_curve_args(struct dcp_iomfb_block_args *args, u64 mask)
+/* Slot @stage of the colour curve block, on layer 0, for the channels in @mask. */
+static void dcp_color_curve_args(struct dcp_iomfb_block_args *args, u32 stage,
+				 u64 mask)
 {
 	args->block_type = cpu_to_le32(DCP_IOMFB_BLOCK_COLOR_CURVE);
+	args->params[1] = cpu_to_le64(stage);
 	args->params[2] = cpu_to_le64(mask);
 	args->param_count = cpu_to_le32(4);
 }
 
-/* Write an empty curve, its version word alone, to the channels in @mask. */
-static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
+/* @params: DCP_COLOR_CURVE_PARAMS words, or NULL for a curve without any. */
+static int dcp_set_color_curve(struct apple_dcp *dcp, u32 stage, u64 mask,
+			       u32 type, const u32 *params)
 {
 	struct dcp_iomfb_set_block_req *req __free(kfree) = kzalloc_obj(*req);
 	__le32 status;
@@ -6433,8 +6440,11 @@ static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
 
 	if (!req)
 		return -ENOMEM;
-	dcp_layer0_curve_args(&req->args, mask);
+	dcp_color_curve_args(&req->args, stage, mask);
 	put_unaligned_le32(DCP_IOMFB_COLOR_CURVE_VERSION, req->data);
+	put_unaligned_le32(type, req->data + 8);
+	for (u32 i = 0; params && i < DCP_COLOR_CURVE_PARAMS; i++)
+		put_unaligned_le32(params[i], req->data + 0xc + i * sizeof(u32));
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
 			     &status, sizeof(status));
@@ -6444,15 +6454,24 @@ static int dcp_set_layer0_curve(struct apple_dcp *dcp, u64 mask)
 }
 
 /*
+ * Write an empty curve, its version word alone, to all three channels
+ * (mask 7) and then to the first alone (mask 1).  The firmware then treats
+ * the slot as having no curve.
+ */
+static int dcp_clear_color_curve(struct apple_dcp *dcp, u32 stage)
+{
+	return dcp_set_color_curve(dcp, stage, 7, DCP_COLOR_CURVE_NONE, NULL) ?:
+	       dcp_set_color_curve(dcp, stage, 1, DCP_COLOR_CURVE_NONE, NULL);
+}
+
+/*
  * A built-in panel with EDR headroom can come up with a colour curve on
  * layer 0, restored from persistent display settings.  While it is active
  * the firmware runs PQ surfaces through that SDR curve scaled by 100
  * instead of its own PQ EOTF, and HDR output above about 10 nits clips to
  * white.  Read layer 0 slot 0 of the curve block; if it holds an active
- * curve (version 1, non-zero type), write an empty curve to all three
- * channels (mask 7) and then to the first alone (mask 1).  The firmware
- * then treats the layer as having no curve and uses the surface's own
- * EOTF; the panel's calibration is left alone.
+ * curve (version 1, non-zero type), clear it.  The firmware then uses the
+ * surface's own EOTF; the panel's calibration is left alone.
  *
  * Done once per firmware session (dcp->panel_curve_checked), so a failing
  * call is not repeated on every frame.  Only queue pipes serialise the
@@ -6476,7 +6495,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	resp = kzalloc_obj(*resp);
 	if (!req || !resp)
 		return -ENOMEM;
-	dcp_layer0_curve_args(&req->args, 7);
+	dcp_color_curve_args(&req->args, DCP_COLOR_STAGE_LAYER, 7);
 	req->data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE);
 	ret = dcp_block_call(dcp, dcpep_v27_get_block_a120, req, sizeof(*req),
 			     resp, sizeof(*resp));
@@ -6489,7 +6508,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
 	    !curve_type)
 		return 0;
-	ret = dcp_set_layer0_curve(dcp, 7) ?: dcp_set_layer0_curve(dcp, 1);
+	ret = dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_LAYER);
 	if (ret)
 		goto fail;
 	dev_info(dcp->dev,
