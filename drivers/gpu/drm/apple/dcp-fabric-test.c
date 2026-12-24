@@ -1144,11 +1144,6 @@ static bool fabric_fake_keep_order(void *ctx)
 	return dcp_fabric_keep_order(f->f.policy.dual_stream, true, f->frozen);
 }
 
-static bool fabric_fake_dual(void *ctx)
-{
-	return ((struct fabric_fake *)ctx)->f.policy.dual_stream;
-}
-
 static int fabric_fake_hpd(void *ctx)
 {
 	struct fabric_fake *f = ctx;
@@ -1216,7 +1211,6 @@ static bool fabric_fake_select_connect(void *ctx)
 static const struct dcp_fabric_hdmi_ops fabric_fake_hdmi_ops = {
 	.borrowed = fabric_fake_borrowed,
 	.keep_order = fabric_fake_keep_order,
-	.dual_stream = fabric_fake_dual,
 	.read_hpd = fabric_fake_hpd,
 	.wait = fabric_fake_wait,
 	.rebalance = fabric_fake_rebalance,
@@ -1565,7 +1559,7 @@ static void fabric_effect_s32_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAIT);
 	KUNIT_EXPECT_EQ(test, f.trace[1], FX_REBALANCE);
 	KUNIT_EXPECT_EQ(test, f.wait_ms, 500U);
-	/* The post-debounce level and compositor gate both suppress reclaim. */
+	/* The post-debounce level suppresses rebalance; once frozen, HDMI reclaims/waits. */
 	f.count = 0;
 	f.reads = 0;
 	f.wait_ms = 0;
@@ -1576,6 +1570,12 @@ static void fabric_effect_s32_test(struct kunit *test)
 	f.count = 0;
 	f.reads = 0;
 	f.frozen = true;
+	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
+	KUNIT_ASSERT_EQ(test, f.count, 1U);
+	KUNIT_EXPECT_EQ(test, f.trace[0], FX_WAITING);
+	f.count = 0;
+	f.reads = 0;
+	f.levels[0] = 0;
 	dcp_fabric_run_hdmi(&fabric_fake_hdmi_ops, &f, true);
 	KUNIT_EXPECT_EQ(test, f.count, 0U);
 }
