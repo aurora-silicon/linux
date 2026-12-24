@@ -898,6 +898,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let reg_ledger = ledger.clone();
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
+                crate::shim::huge_mnt_create(drm_unreg.as_raw());
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();
