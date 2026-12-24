@@ -1651,16 +1651,57 @@ mod suite {
         assert!(matches!(tr.compute_share_blocker(1, false, false, 0, now), Some(None)));
         assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
 
-        // RT cannot stack even when a claim reuses the same pipe.
+        // Same-pipe RT-to-RT pipelines under contention within the share budget while still
+        // yielding to live peer waiters, >=4 ms EWMA, another pipe, or opposite-mode compute.
+        let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+        tr2.note_contention(now);
         let slot = stamp_slot!(2);
         let (rt, _) = ok!(slot.push(true));
         let pipe = shim::fence_context_seqno(rt.raw()).0;
-        ok!(tr.note_compute_for_test(2, rt.clone(), true));
-        assert!(tr.compute_share_blocker(2, false, false, 0, now).is_none());
-        let local = ok!(tr.compute_local_blocker(2, pipe, true, 1, now));
-        eqs!(ok!(local).raw() => rt.raw());
+        let other_pipe = pipe.wrapping_add(1);
+        ok!(tr2.note_compute_for_test(2, rt.clone(), true));
+        assert!(tr2.compute_share_blocker(2, false, false, 0, now).is_none());
+        assert!(tr2.compute_local_blocker(2, pipe, true, 1).is_none());
+        // Opposite mode and second pipe still block.
+        let opp = ok!(ok!(tr2.compute_local_blocker(2, pipe, false, 1)));
+        eqs!(opp.raw() => rt.raw());
+        let diff_pipe = ok!(ok!(tr2.compute_local_blocker(2, other_pipe, true, 1)));
+        eqs!(diff_pipe.raw() => rt.raw());
+        // Share budget caps contended RT on >=4 ms EWMA or live peer waiter.
+        let heavy = ok!(ok!(tr2.compute_share_blocker(2, false, false, 4_000, now)));
+        eqs!(heavy.raw() => rt.raw());
+        let peer = ok!(ok!(tr2.compute_share_blocker(2, true, false, 500, now)));
+        eqs!(peer.raw() => rt.raw());
+        // A sleeping RT waiter wakes behind its own VM's RT flight when within share budget,
+        // while staying blocked behind a non-RT publication of its own VM.
+        let mut wakes: [Option<kernel::dma_fence::Fence>; 2] = [None, None];
+        let g_rt = ok!(tr2.register_waiter_ewma(
+            fw::ClassicTurn { queue: 20, prio: 2 },
+            2,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now,
+        ));
+        eqs!(tr2.take_next_wakes(now, &mut wakes).0 => 1);
+        ok!(wakes[0].take()).signal();
+        checks!(shim::fence_is_signaled(g_rt.raw()));
+        let _ = tr2.forget_waiter_batch(20, now, &mut wakes);
+        ok!(tr2.claim_compute(2, false, false));
+        assert!(matches!(tr2.compute_local_blocker(2, pipe, true, 1), Some(None)));
+        let g_blocked = ok!(tr2.register_waiter_ewma(
+            fw::ClassicTurn { queue: 21, prio: 2 },
+            2,
+            fw::ClassicWaitKind::Compute { rt: true },
+            500,
+            None,
+            now,
+        ));
+        eqs!(tr2.take_next_wakes(now, &mut wakes).0 => 0);
+        checks!(!shim::fence_is_signaled(g_blocked.raw()));
         eqs!(slot.retire_hardirq(1, 1) => 1);
-        assert!(tr.compute_local_blocker(2, pipe, true, 1, now).is_none());
+        assert!(matches!(tr2.compute_local_blocker(2, pipe, true, 1), Some(None)));
+        assert!(tr2.compute_local_blocker(3, pipe, true, 1).is_none());
     }
 
     #[test]

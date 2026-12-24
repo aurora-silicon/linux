@@ -890,7 +890,7 @@ mod suite {
         use kernel::dma_fence::{Fence, RawDmaFence};
         let ctx = |f: &Fence| shim::fence_context_seqno(f.raw()).0;
         let sig = |f: &Fence| shim::fence_is_signaled(f.raw());
-        let (now, vm, other_vm) = (1_000u64, 1u32, 2u32);
+        let (vm, other_vm) = (1u32, 2u32);
         let (ring, second) = (stamp_slot!(1), stamp_slot!(2));
         let pipe = ctx(&ok!(ring.ended_fence(EIO)));
         let second_pipe = ctx(&ok!(second.ended_fence(EIO)));
@@ -900,17 +900,17 @@ mod suite {
         /* Queues A and B in turn: nothing blocks the next one, though A's work is in flight. */
         let ((a1, sa1), (b1, sb1)) = (ok!(ring.push(true)), ok!(ring.push(true)));
         ok!(tr.note_compute_for_test(vm, a1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         ok!(tr.note_compute_for_test(vm, b1.clone(), false));
-        checks!(tr.compute_local_blocker(vm, pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(vm, pipe, false, 1).is_none());
         let (a2, sa2) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, a2.clone(), false));
 
         /* A pipe of its own would wait for them, except where the VM may run two. */
-        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1, now).flatten().is_some(),
-                tr.compute_local_blocker(vm, second_pipe, false, 2, now).is_none());
+        checks!(tr.compute_local_blocker(vm, second_pipe, false, 1).flatten().is_some(),
+                tr.compute_local_blocker(vm, second_pipe, false, 2).is_none());
         /* Another VM is not held back. */
-        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1, now).is_none());
+        checks!(tr.compute_local_blocker(other_vm, second_pipe, false, 1).is_none());
 
         /* The stamps rise over both queues, and the fences signal in that order. */
         checks!(sa1 < sb1, sb1 < sa2, ctx(&a1) == ctx(&b1), ctx(&b1) == ctx(&a2));
@@ -924,12 +924,12 @@ mod suite {
         /* Ray tracing and other compute of a VM still do not overlap, whichever queue sends it. */
         let (plain, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, plain.clone(), false));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, true, 1)));
         eqs!(wait.raw() => plain.raw());
         ring.abort_all(ECANCELED);
         let (traced, _) = ok!(ring.push(true));
         ok!(tr.note_compute_for_test(vm, traced.clone(), true));
-        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1, now)));
+        let wait = ok!(ok!(tr.compute_local_blocker(vm, pipe, false, 1)));
         eqs!(wait.raw() => traced.raw());
         ring.abort_all(ECANCELED);
     }

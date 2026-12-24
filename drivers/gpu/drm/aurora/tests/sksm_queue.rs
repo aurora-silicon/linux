@@ -675,7 +675,7 @@ mod suite {
         let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
         let pipe_b = pipe_a.wrapping_add(1);
         ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
-        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1, now));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
         eqs!(ok!(local).raw() => f_pipe_a.raw());
         let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
         checks!(own.is_none());
@@ -717,7 +717,7 @@ mod suite {
         let slot_rt = stamp_slot!(10);
         let (f_non_rt, _) = ok!(slot_rt.push(true));
         ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
-        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1, now));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
         eqs!(ok!(local_rt).raw() => f_non_rt.raw());
         let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
         checks!(own.is_none());

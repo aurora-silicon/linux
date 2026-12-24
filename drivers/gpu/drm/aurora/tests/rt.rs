@@ -738,7 +738,10 @@ mod suite {
              fw::classic_long_deadline_ms(10_000) => 10_000,
              fw::classic_long_deadline_ms(30_000) => 30_000);
         checks!(fw::rt_compute_blocker(&active, &active_rt, 2, true).is_none(),
-                fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none());
+                fw::rt_compute_blocker(&only_rt, &active_rt, 1, true).is_none(),
+                !queue::classic_compute_uses_scs(0, false),
+                queue::classic_compute_uses_scs(128, false),
+                queue::classic_compute_uses_scs(0, true));
     }
 
     #[test]

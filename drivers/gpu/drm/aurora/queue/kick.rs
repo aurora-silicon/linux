@@ -1551,9 +1551,8 @@ impl Queue {
                         }
                     };
                     stamp_prep.barriers = ring::barrier_bits(cmd);
-                    let classic_rt = is_compute && (scs.needed != 0
-                            || cmd.compute_ray.traces() || cmd.compute.compute_flags
-                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD != 0);
+                    let classic_rt = is_compute
+                        && classic_compute_uses_scs(scs.needed, cmd.compute_ray.scratch());
                     let mut _manager_freed: Option<Arc<crate::vm::ClassicScsFw>> = None;
                     let mut classic_guard = if self.spec.is_classic() {
                         let turn = crate::fw::ClassicTurn {
