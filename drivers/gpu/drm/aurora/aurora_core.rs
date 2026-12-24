@@ -70,6 +70,10 @@ kernel::module_platform_driver! {
             default: -1,
             description: "M3+ (G15/G16/G17/G18) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
         },
+        g18_ray_query: u8 {
+            default: 0,
+            description: "Ray queries on G18, for development only (0=refused, 1=accepted)",
+        },
     },
 }
 
@@ -18648,6 +18652,35 @@ mod tests {
         checks!(dec.has_resources);
         eqs!(dec.compute_plan => plan);
         eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* Ray-query scratch beside the resources: refused unless the parameter allows it, and the
+         * feature bit follows the same condition. No other chip gets it from the parameter. */
+        let rq_sz = rt::RAY_QUERY_SIZE;
+        let ray_pkt = |layout: u64| {
+            let mut p = wire_buf(pkt_sz + sub_sz + rq_sz);
+            p[..pkt_sz].copy_from_slice(&pkt);
+            put_pod(&mut p, 0, &uapi::drm_aurora_pkt_hdr {
+                size_bytes: (pkt_sz + sub_sz + rq_sz) as u32, ..phdr
+            });
+            put_pod(&mut p, pkt_sz, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+                count: 1,
+                size_bytes: (sub_sz + rq_sz) as u32,
+            });
+            put_pod(&mut p, pkt_sz + sub_sz, &mesa_ray_query(layout, 0x10_0040_0000));
+            p
+        };
+        let rays = ray_pkt(0x0080_0000_4001_00e8);
+        checks!(!g18_lim.g18_ray_query);
+        eqs!(ring::decode_packet(&rays, &g18_lim, None).err() => Some(EINVAL));
+        let mut dev_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12, 22);
+        dev_lim.g18_ray_query = ring::g18_ray_query(g18_spec, true);
+        let dec = ok!(ring::decode_packet(&rays, &dev_lim, None));
+        checks!(dec.compute_ray.gen2.enabled(), dec.compute_plan != plan);
+        for s in chip::CHIPS.iter() {
+            eqs!(ring::g18_ray_query(s, false) => false,
+                 ring::g18_ray_query(s, true) => s.is_hal400());
+        }
 
         /* HAL400 compute descriptor encodes 0xa5e1 and 0x10241 from planned words. */
         let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
