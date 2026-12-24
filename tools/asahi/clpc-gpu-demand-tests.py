@@ -426,7 +426,9 @@ static void mod_timer(struct timer_list *t, unsigned long e) { t->expires = e; t
 #define time_after_eq(a,b) ((long)((a)-(b)) >= 0)
 #define time_after(a,b) ((long)((a)-(b)) > 0)
 #define time_before(a,b) ((long)((a)-(b)) < 0)
-#define msecs_to_jiffies(ms) (ms)
+// Rounds up, as the kernel does; one case changes the tick rate.
+static unsigned long test_hz = HZ;
+#define msecs_to_jiffies(ms) (((ms) * test_hz + 999) / 1000)
 #define system_freezable_power_efficient_wq NULL
 static int wake_mod_calls, wake_queue_calls;
 static unsigned long wake_last_delay;
@@ -1196,7 +1198,7 @@ static void check_t8140_dense(void) {
 // (not deferrably) while it builds them; so does the low-power profile.
 static u64 cold_wall[NR_CPUS], cold_idle[NR_CPUS];
 static struct apple_clpc_idle_timer cold_timers[NR_CPUS];
-static void cold_start(struct apple_clpc *c, unsigned int level, bool low_power) {
+static void cold_spell(struct apple_clpc *c, unsigned int level, bool low_power) {
  memset(c, 0, sizeof(*c));
  c->hw = &apple_clpc_hw_t6050; c->has_pmc = true; c->agent = 1; c->mask = 3;
  c->nr_clusters = 1; c->clusters[0].cpus[0] = 3; c->low_power = low_power;
@@ -1213,8 +1215,12 @@ static void cold_start(struct apple_clpc *c, unsigned int level, bool low_power)
  atomic_set(&c->idle_armed, APPLE_CLPC_IDLE_ARMED);
  // 10 s idle spell on both CPUs.
  for (unsigned int cpu = 0; cpu < NR_CPUS; cpu++) { fake_wall[cpu] += 10000000; fake_idle[cpu] += 10000000; }
+ cur_cpu = 0; jiffies = 20000;
+}
+static void cold_start(struct apple_clpc *c, unsigned int level, bool low_power) {
+ cold_spell(c, level, low_power);
  // CPU 0's timer runs on its first tick: the spell was idle, so it re-arms.
- cur_cpu = 0; apple_clpc_idle_timer_fn(&cold_timers[0].timer);
+ apple_clpc_idle_timer_fn(&cold_timers[0].timer);
  assert(wake_mod_calls == 0 && atomic_read(&c->idle_armed) == APPLE_CLPC_IDLE_ARMED);
  // 4 ms busy on CPU 0: its timer kicks sampling.
  fake_wall[0] += 4000; fake_wall[1] += 4000; fake_idle[1] += 4000;
@@ -1222,7 +1228,42 @@ static void cold_start(struct apple_clpc *c, unsigned int level, bool low_power)
  assert(wake_mod_calls == 1 && atomic_read(&c->idle_armed) == APPLE_CLPC_IDLE_WOKEN + 0);
  // The sample runs 1 ms later, still in the burst.
  fake_wall[0] += 1000; fake_wall[1] += 1000; fake_idle[1] += 1000;
- jiffies = 20000;
+}
+// Time from a wake just after a tick to the kick, on a CPU busy from there.
+// The timer wheel runs a timer on the first tick past its expiry. Each window
+// reads 1 us less than its ticks are apart.
+static unsigned int cold_kick_us(unsigned long hz) {
+ struct apple_clpc c;
+ struct timer_list *timer = &cold_timers[0].timer;
+ unsigned int us = 0;
+
+ cold_spell(&c, 80, false);
+ test_hz = hz; timer->expires = jiffies;
+ while (!wake_mod_calls) {
+  jiffies++; us += 1000000 / hz; fake_wall[0] += 1000000 / hz;
+  if (time_after(jiffies, timer->expires)) { fake_wall[0]--; apple_clpc_idle_timer_fn(timer); }
+  assert(us < 1000000);
+ }
+ test_hz = HZ;
+ return us;
+}
+static void check_cold_kick(void) {
+ struct apple_clpc c;
+ u64 start;
+
+ // One tick that sees the idle spell, then the first tick a sample later.
+ assert(cold_kick_us(1000) == 5000);
+ assert(cold_kick_us(250) == 8000);
+ assert(cold_kick_us(100) == 20000);
+
+ // A window under half a sample decides nothing and keeps growing.
+ cold_spell(&c, 80, false);
+ apple_clpc_idle_timer_fn(&cold_timers[0].timer);
+ start = cold_timers[0].last_wall; fake_wall[0] += 1000;
+ apple_clpc_idle_timer_fn(&cold_timers[0].timer);
+ assert(wake_mod_calls == 0 && cold_timers[0].last_wall == start);
+ fake_wall[0] += 1000; apple_clpc_idle_timer_fn(&cold_timers[0].timer);
+ assert(wake_mod_calls == 1 && cold_timers[0].wake_wall == start);
 }
 static void cold_busy_sample(struct apple_clpc *c) {
  fake_wall[0] += 4000; fake_wall[1] += 4000; fake_idle[1] += 4000; jiffies += 4;
@@ -1257,6 +1298,7 @@ static void check_t6050_cold_wake(void) {
  apple_clpc_sample(&c); assert(published == 0 && !queued_idle);
  cold_busy_sample(&c); assert(published == 0);
  cold_busy_sample(&c); assert(published == 0x25);
+ check_cold_kick();
  cluster_live = false;
 }
 
@@ -1488,6 +1530,12 @@ int main(void) {
             ('dt-busy-unordered', code.replace('cells[0] > cells[1] || ', '')),
             ('cold-wake-no-seed', code.replace('\tapple_clpc_seed_wake(clpc);\n', '\t(void)apple_clpc_seed_wake;\n')),
             ('cold-wake-seed-moves-back', code.replace('if (t->wake_wall > clpc->wall[cpu]) {', 'if (true) {')),
+            ('cold-kick-extra-tick', code.replace('return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS) - 1;',
+                                                  'return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS);')),
+            ('cold-kick-full-sample', code.replace('if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL / 2) {',
+                                                   'if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL) {')),
+            ('cold-kick-any-window', code.replace('if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL / 2) {',
+                                                  'if (false) {')),
             ('ramping-sampled-deferrably', code.replace('!floor && !ramping &&', '!floor && (ramping || true) &&')),
             ('lift-ignores-quartile', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                                    'if ((void)q, !READ_ONCE(clpc->low_power))')),

@@ -1479,6 +1479,12 @@ struct apple_dcp {
 	 */
 	bool panel_curve_checked;
 	/*
+	 * dcp_set_pq_curves() wrote output curves that the next mode set has
+	 * to clear.  Kept over power off, sleep and firmware restarts:
+	 * clearing an empty slot is harmless, SDR through a PQ curve is not.
+	 */
+	bool pq_curves;
+	/*
 	 * Panel refresh compensation (PRC) calibration state for firmware 27
 	 * mini-LED panels. prc_cal is loaded from firmware storage when
 	 * available and uploaded via A119 ahead of display power-on; when no
@@ -1495,6 +1501,8 @@ struct apple_dcp {
 	bool prc_cal_checked_running;
 	bool prc_cal_uploaded;
 	bool prc_disabled_in_fw;
+	/* dcp_dither_enable in debugfs switched the output's dither off. */
+	bool dither_off;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in 16.16 nits it was given for, and a power off since, after
@@ -2657,6 +2665,8 @@ void dcp_v27_prc_cal_load_work(struct work_struct *work);
 int dcp_v27_upload_prc_cal(struct apple_dcp *dcp);
 int dcp_v27_upload_prc_cal_locked(struct apple_dcp *dcp, bool during_wake);
 void iomfb_v27_prc_restarted(struct apple_dcp *dcp);
+int dcp_clear_pq_curves(struct apple_dcp *dcp);
+int dcp_set_pq_curves(struct apple_dcp *dcp);
 
 static inline bool dcp_v27_prc_cal_needed(const struct apple_dcp *dcp)
 {

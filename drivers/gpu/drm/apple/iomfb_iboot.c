@@ -1120,9 +1120,76 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	return 0;
 }
 
+/*
+ * dcp_iboot_start() switches the bootloader's picture off, and the link comes
+ * back once the port driver has reported the monitor, 0.8 s after it started
+ * on a J873g. Meanwhile the port has no known monitor, so this DCP gives it up
+ * and any DCP may take it. Leave the picture on until the report instead, but
+ * for no longer than this: the monitor may be gone, or the port driver absent.
+ */
+#define DCP_IBOOT_SINK_WAIT_MS	2000
+/* The port driver may report a port in several steps, see dcp_iboot_hpd_event() */
+#define DCP_IBOOT_SINK_SETTLE_MS	100
+
 static void dcp_iboot_typec_changed(struct t8152_display *disp)
 {
-	dcp_iboot_hpd_event(container_of(disp, struct dcp_iboot, disp));
+	struct dcp_iboot *ib = container_of(disp, struct dcp_iboot, disp);
+
+	if (READ_ONCE(ib->start_pending))
+		mod_delayed_work(system_percpu_wq, &ib->start_work,
+				 msecs_to_jiffies(DCP_IBOOT_SINK_SETTLE_MS));
+	else
+		dcp_iboot_hpd_event(ib);
+}
+
+/*
+ * Gate RX before draining endpoint work; keep RTKit available until every
+ * sender has stopped. Do not reclaim firmware-visible storage or let the
+ * driver core retry a partially started session.
+ */
+static void dcp_iboot_start_failed(struct dcp_iboot *ib, int ret)
+{
+	struct device *dev = ib->dcp->dev;
+
+	dcp_iboot_detach(ib);
+	dev_err(dev, "initialization failed (%d); live DMA resources retained until reboot\n",
+		ret);
+}
+
+/*
+ * Not in the probe: loading a module waits for all probes that run in the
+ * background, the port driver's module included.
+ */
+static void dcp_iboot_start_work(struct work_struct *work)
+{
+	struct dcp_iboot *ib = container_of(to_delayed_work(work), struct dcp_iboot,
+					    start_work);
+	unsigned long deadline = READ_ONCE(ib->start_deadline), now = jiffies;
+	int ret;
+
+	if (!READ_ONCE(ib->start_pending))
+		return;
+	if (time_before(now, deadline) && t8152_atc_boot_sink_unknown(&ib->disp)) {
+		/* Unless a change of the ports has queued it already */
+		queue_delayed_work(system_percpu_wq, &ib->start_work, deadline - now);
+		return;
+	}
+	WRITE_ONCE(ib->start_pending, false);
+	ret = dcp_iboot_start(ib);
+	if (ret)
+		dcp_iboot_start_failed(ib, ret);
+}
+
+/* A sleep does not wait for the monitor, only for a start that runs. */
+static void dcp_iboot_start_now(struct dcp_iboot *ib)
+{
+	/* 0: the probe has started the display */
+	if (!ib->start_deadline)
+		return;
+	do {
+		WRITE_ONCE(ib->start_deadline, jiffies);
+		flush_delayed_work(&ib->start_work);
+	} while (READ_ONCE(ib->start_pending));
 }
 
 /*
@@ -1199,6 +1266,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	dcp->afk_live_endpoints = live;
 	mutex_init(&ib->lock);
 	INIT_DELAYED_WORK(&ib->av_work, dcp_iboot_av_work);
+	INIT_DELAYED_WORK(&ib->start_work, dcp_iboot_start_work);
 
 	disp->hdmi = source >= 0 && source == disp->dp_source;
 	if (disp->hdmi && dev->of_node != hdmi_np)
@@ -1258,21 +1326,26 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	/* The device stays bound from here on: follow the USB-C ports. */
 	if (t8152_typec_init(disp, dcp_iboot_typec_changed))
 		dev_err(dev, "USB-C ports not followed, no USB-C display\n");
-	if (ret)
+	if (ret) {
 		dev_err(dev, "cannot adopt the DCP: %d\n", ret);
-	else
-		ret = dcp_iboot_start(ib);
-	if (!ret)
-		return 0;
+	} else if (t8152_atc_boot_sink_unknown(disp)) {
+		unsigned long wait = msecs_to_jiffies(DCP_IBOOT_SINK_WAIT_MS);
 
-	/*
-	 * Gate RX before draining endpoint work; keep RTKit available until
-	 * every sender has stopped. Do not reclaim firmware-visible storage
-	 * or let the driver core retry a partially started session.
-	 */
-	dcp_iboot_detach(ib);
-	dev_err(dev, "initialization failed (%d); live DMA resources retained until reboot\n",
-		ret);
+		dev_info(dev, "keeping the boot picture until the USB-C port is reported\n");
+		WRITE_ONCE(ib->start_deadline, jiffies + wait);
+		WRITE_ONCE(ib->start_pending, true);
+		/* A report from before start_pending was set has not queued it. */
+		if (t8152_atc_boot_sink_unknown(disp))
+			queue_delayed_work(system_percpu_wq, &ib->start_work, wait);
+		else
+			queue_delayed_work(system_percpu_wq, &ib->start_work,
+					   msecs_to_jiffies(DCP_IBOOT_SINK_SETTLE_MS));
+		return 0;
+	} else {
+		ret = dcp_iboot_start(ib);
+	}
+	if (ret)
+		dcp_iboot_start_failed(ib, ret);
 	return 0;
 }
 
@@ -1292,6 +1365,7 @@ void dcp_iboot_remove(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->rtk, NULL);
 		return;
 	}
+	disable_delayed_work_sync(&ib->start_work);
 	registered = READ_ONCE(ib->ready);
 	if (ib->drm.mode_config.poll_enabled)
 		drm_kms_helper_poll_disable(&ib->drm);
@@ -1476,6 +1550,9 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 		ib->s2r_stopped = true;
 		return 0;
 	}
+
+	if (ib)
+		dcp_iboot_start_now(ib);
 
 	if (!dcp_iboot_s2r_suspend_via_firmware() || !ib || !ib->coproc ||
 	    IS_ERR_OR_NULL(dcp->rtk)) {

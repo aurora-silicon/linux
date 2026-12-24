@@ -1832,6 +1832,8 @@ impl ClassicEngineTrack {
     /// `Some(0)` if a sleeping waiter is already unblocked (for example after a
     /// bounded wake batch). Returns `None` when no waiter is sleeping on a gate
     /// or every sleeping waiter is blocked solely by active hardware/publish work.
+    /// While the long-compute gap alone keeps an idle engine from a sleeping `LongCompute`
+    /// waiter, returns the time left in the gap (at most one grace period).
     pub(crate) fn next_grace_delay_ns(&self, now: u64) -> Option<u64> {
         if !self.has_pending_waiters() {
             return None;
@@ -1860,6 +1862,8 @@ impl ClassicEngineTrack {
         if min_rem.is_some() {
             return min_rem;
         }
+        // Read before the check below, so a gap that ends in between is not missed.
+        let gap = self.long_compute_gap_ns.saturating_sub(crate::fence::now_ns());
         if self
             .waiting
             .iter()
@@ -1867,7 +1871,19 @@ impl ClassicEngineTrack {
         {
             return Some(0);
         }
-        None
+        // With the engine idle, nothing retires to end the long-compute gap for a sleeping
+        // LongCompute waiter. Capped, so a pending gap timer never delays a grace expiry.
+        let idle = self.active_comps.is_empty()
+            && self.active_renders.is_empty()
+            && self.pub_comps.is_empty()
+            && self.pub_renders.is_empty();
+        (idle
+            && gap != 0
+            && self
+                .waiting
+                .iter()
+                .any(|w| w.gate.is_some() && matches!(w.kind, ClassicWaitKind::LongCompute { .. })))
+        .then(|| gap.min(CLASSIC_WAITER_GRACE_NS))
     }
 
     fn take_one_wake_locked(&mut self, now: u64) -> Option<Fence> {
@@ -2043,6 +2059,11 @@ impl ClassicEngineTrack {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn set_sep_long_for_test(&mut self, sep_long: bool) {
         self.sep_long = sep_long;
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn set_long_compute_gap_for_test(&mut self, deadline_ns: u64) {
+        self.long_compute_gap_ns = deadline_ns;
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -4319,7 +4340,7 @@ extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool
     let c = unsafe { &*(cookie as *const RtkitCookie) };
     // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
-    fw.handle_msg_irq(c.is_secondary, ep, msg)
+    shim::allow_spinlocks(|| fw.handle_msg_irq(c.is_secondary, ep, msg))
 }
 
 extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
@@ -4429,8 +4450,11 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
 /* Classic 27.2: NO APPLE_RTKIT_RECV_EARLY_RAW (proven on M4 mini + M3 Pro!) */
 static CLASSIC_RTKIT_OPS: bindings::apple_rtkit_ops =
     rtkit_ops(bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS);
+/* Handling events takes `spinlock_t` locks. They sleep with PREEMPT_RT, so there the events come
+ * from the mailbox's interrupt thread (see `shim::allow_spinlocks`). */
 static SKSM_RTKIT_OPS: bindings::apple_rtkit_ops = rtkit_ops(
-    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS | bindings::APPLE_RTKIT_RECV_EARLY_RAW,
+    bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
+        | if cfg!(CONFIG_PREEMPT_RT) { 0 } else { bindings::APPLE_RTKIT_RECV_EARLY_RAW },
 );
 
 const COMP_RECORDS: usize = 0x800;
