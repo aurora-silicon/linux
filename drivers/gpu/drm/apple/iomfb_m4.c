@@ -8,6 +8,7 @@
  * completion; an uncertain transaction stays pinned until reboot.
  */
 #include <linux/atomic.h>
+#include <linux/cleanup.h>
 #include <linux/completion.h>
 #include <linux/ctype.h>
 #include <linux/dma-mapping.h>
@@ -34,6 +35,7 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_rect.h>
+#include <kunit/static_stub.h>
 #include <linux/iopoll.h>
 #include <linux/iosys-map.h>
 
@@ -56,6 +58,7 @@
 #include "dcp.h"
 #include "dcp-display-metadata.h"
 #include "dcp-edr.h"
+#include "dcp-internal.h"
 #include "dcp-sdr-edid.h"
 #include "dptx-service.h"
 #include "dptxep.h"
@@ -285,6 +288,7 @@ struct iomfb_m4 {
 	struct work_struct adapt_work;
 	s64 adapt[9];
 	bool adapt_active, adapt_pending;
+	bool curve_checked;
 	struct delayed_work idle_cache;
 	/*
 	 * Framebuffer references a window let go of, put
@@ -2306,6 +2310,8 @@ finished:
 static int dcp_m4_runtime_call(void *cookie, unsigned int method, bool remote,
 			       const void *input, u32 input_size, void *output, u32 output_size)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_m4_runtime_call, cookie, method, remote,
+				   input, input_size, output, output_size);
 	return dcp_m4_runtime_call_stream(cookie, method, 0, remote, input, input_size,
 					  output, output_size);
 }
@@ -4072,6 +4078,69 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
 	mutex_unlock(&dcp->lock);
 }
 
+/*
+ * The panel can come up with an SDR colour curve on layer 0, which turns PQ
+ * content above about 10 nits into full white: see
+ * dcp_panel_clear_layer0_curve().  Take it off before the first PQ frame, once
+ * per firmware session.  Without an active curve this only reads.  A firmware
+ * status refusal is logged once and leaves the swap to proceed; a transport
+ * failure already failed the session and is returned.
+ */
+static int iomfb_m4_clear_curve(struct iomfb_m4 *dcp)
+{
+	struct dcp_iomfb_get_block_resp *resp __free(kfree) = NULL;
+	struct dcp_iomfb_set_block_req *req __free(kfree) = NULL;
+	struct dcp_iomfb_get_block_req get = {
+		.data_size = cpu_to_le64(DCP_IOMFB_COLOR_CURVE_SIZE),
+	};
+	static const u64 masks[] = { 7, 1 };
+	__le32 status;
+	u32 type;
+	int ret;
+
+	lockdep_assert_held(&dcp->lock);
+	if (dcp->curve_checked)
+		return 0;
+	dcp->curve_checked = true;
+	resp = kzalloc_obj(*resp);
+	req = kzalloc_obj(*req);
+	if (!resp || !req)
+		return -ENOMEM;
+	dcp_layer0_curve_args(&get.args, 7);
+	ret = dcp_m4_runtime_call(dcp->runtime, 120, false, &get, sizeof(get),
+				  resp, sizeof(*resp));
+	if (ret) {
+		dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n", ret);
+		return ret;
+	}
+	if (resp->status) {
+		dev_warn(dcp->dev, "layer-0 color curve not cleared: status %u\n",
+			 le32_to_cpu(resp->status));
+		return 0;
+	}
+	type = dcp_layer0_curve_type(resp);
+	if (!type)
+		return 0;
+	for (unsigned int i = 0; i < ARRAY_SIZE(masks); i++) {
+		dcp_layer0_curve_empty(req, masks[i]);
+		status = 0;
+		ret = dcp_m4_runtime_call(dcp->runtime, 119, false, req, sizeof(*req),
+					  &status, sizeof(status));
+		if (ret) {
+			dev_warn(dcp->dev, "layer-0 color curve not cleared: %d\n", ret);
+			return ret;
+		}
+		if (status) {
+			dev_warn(dcp->dev, "layer-0 color curve not cleared: status %u\n",
+				 le32_to_cpu(status));
+			return 0;
+		}
+	}
+	dev_info(dcp->dev, "cleared inherited layer-0 color curve (type %u) for panel EDR\n",
+		 type);
+	return 0;
+}
+
 /* dcp->lock is the single owner of swaps, active descriptors and brightness. */
 static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 {
@@ -4090,9 +4159,11 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits_q16, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
 	dcp->runtime->swap_done_ts = 0;
-	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
-					    !prepared, present.nits_q16,
-					    edr.active ? &edr : NULL);
+	ret = edr.tag_pq ? iomfb_m4_clear_curve(dcp) : 0;
+	if (!ret)
+		ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
+						     !prepared, present.nits_q16,
+						     edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
 	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
@@ -4118,13 +4189,14 @@ static s64 iomfb_m4_adapt_clamp(s64 v)
 	return clamp_t(s64, v, -(4LL << 32), 4LL << 32);
 }
 
-/* The firmware may have lost the panel's matrix: the next send carries it again. */
+/* The firmware may have lost panel colour state: re-send matrix and re-check curve. */
 static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
 {
 	if (dcp->ctm_set)
 		dcp->ctm_pending = true;
 	if (dcp->adapt_active)
 		dcp->adapt_pending = true;
+	dcp->curve_checked = false;
 }
 
 static void iomfb_m4_panel_power_off(struct iomfb_m4 *dcp)
@@ -7952,3 +8024,7 @@ void iomfb_m4_debugfs_init(struct apple_dcp *owner, struct dentry *root)
 	debugfs_create_file("iomfb_m4", 0400, root, owner, &iomfb_m4_status_fops);
 	debugfs_create_file("dcp_ioreport", 0444, root, owner, &iomfb_m4_ioreport_fops);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb_m4_curve_test.c"
+#endif
