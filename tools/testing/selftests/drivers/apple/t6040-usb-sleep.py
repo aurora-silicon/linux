@@ -537,7 +537,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..15");
+    puts("TAP version 13\n1..16");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -755,6 +755,42 @@ int main(void)
     check_dock_half(0x0423, 31);
     check_dock_half(0x5423, 41);
     result(15, "both dock halves reject every single-byte change to the expected reply");
+    /* Abort after prepare, before xHCI or either supplier has suspended.
+     * The finish worker gets no device resume callback on this path.
+     */
+    for (int wake = 0; wake < 2; wake++) {
+        for (int display_first = 0; display_first < 2; display_first++) {
+            bool kept = false;
+            const u32 original = 0x12345678;
+
+            plug_hub(true);
+            plug_monitor(true, false);
+            hw.guid = original;
+            xhci.dev.wakeup = wake;
+            A.sleep_deep = true;
+            if (dwc3_apple_vetoes_deep(&glue_dev) || dwc3_apple_sleep_prepare_work(&A) ||
+                !A.sleep_in_place || !A.sleep_restart || !T.sleep_armed ||
+                xhci.dev.wakeup || hw.guid != DWC3_APPLE_SLEEP_GUID) {
+                failed = true;
+                continue;
+            }
+            scoped_guard(mutex, &A.lock) {
+                if (dwc3_apple_sleep_kept(&A, &kept))
+                    failed = true;
+                dwc3_apple_sleep_finish(&A, kept);
+            }
+            if (!kept || lost || A.dwc.xhci != &xhci || A.sleep_in_place || A.sleep_restart ||
+                T.sleep_armed || T.sleep_no_keep || !T.dp_up || !T.usb3_up ||
+                xhci.dev.wakeup != wake || hw.guid != original) {
+                failed = true;
+                continue;
+            }
+            check("retry after early abort", mac_sleep(display_first), DEEP, 0);
+            if (xhci.dev.wakeup != wake || hw.guid == DWC3_APPLE_SLEEP_GUID)
+                failed = true;
+        }
+    }
+    result(16, "abort before device suspend restores wakeup and GUID for a deep retry");
     return any_failed;
 }
 '''
@@ -830,6 +866,12 @@ def main():
     program += TESTS
 
     mutants = {
+        "leave-wakeup-off": ("device_set_wakeup_enable(&xhci->dev, true);",
+                             "device_set_wakeup_enable(&xhci->dev, false);", "not ok 16 "),
+        "forget-wakeup-state": ("xhci && appledwc->sleep_xhci_wakeup)",
+                                "xhci)", "not ok 16 "),
+        "forget-original-guid": ("appledwc->sleep_guid = dwc3_readl(&appledwc->dwc, DWC3_GUID);",
+                                 "appledwc->sleep_guid = 0;", "not ok 16 "),
         "native-opt-in-default": (default.group(), "static bool t6050_sleep_keep = true;",
                                   "not ok 14 "),
         "native-never-asks": ("return dwc3_apple_t6050_can_keep(appledwc) &&",
