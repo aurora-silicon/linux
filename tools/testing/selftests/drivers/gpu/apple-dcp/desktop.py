@@ -111,8 +111,8 @@ static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void
     # Assert the table still binds the shared production mapper.
     assert '[452] = trampoline_map_physical,' in handlers
     binding += '\n[452] = trampoline_map_physical,'
-    wire = block(desktop, 'struct dcp_unmap_buf_req_v26_6 {') + ' __packed;\n'
-    production = (wire + '\n' + physical + '\n' + release + '\n' + block(desktop, 'static bool trampoline_release_mem_desc_v26_6(') + '\n' + mapping + '\n' + unmap + '\n' + block(desktop, 'static bool trampoline_unmap_piodma_v26_6(') +
+    wire = block(template, 'struct dcp_unmap_buf_req_v26_6 {') + ' __packed;\n'
+    production = (wire + '\n' + physical + '\n' + release + '\n' + block(desktop, 'static bool trampoline_release_mem_desc_v26_6(') + '\n' + mapping + '\n' + unmap + '\n' + block(template, 'static bool trampoline_unmap_piodma_v26_6(') +
                   '\n' + block(iomfb, 'static bool dcp_external_zero_reply(') +
                   '\n' + block(iomfb, 'static void dcpep_handle_cb(').replace('struct device *dev =', 'struct device *dev __attribute__((unused)) =') +
                   '\n' + block(iomfb, 'static void dcpep_handle_ack(') +
