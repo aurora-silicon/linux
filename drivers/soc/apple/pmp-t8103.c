@@ -142,6 +142,10 @@ struct t8103_pmp {
 
 	bool sleep_registered;
 	bool rx_held;
+
+	/* Where the last sleep's stop failed, for the log after the wake. */
+	unsigned int stop_step;
+	u32 stop_status;
 };
 
 static int t8103_pmp_send_init(struct t8103_pmp *p, u64 message)
@@ -582,7 +586,10 @@ static int t8103_pmp_commit_stop(void *data)
 			break;
 	}
 	apple_rtkit_polled_end(p->rtk);
+	/* One past the last message: the wait for the CPU. */
+	p->stop_step = i;
 	if (ret) {
+		p->stop_status = readl(p->asc + ASC_CPU_STATUS);
 		WRITE_ONCE(p->error, ret);
 		return ret;
 	}
@@ -591,6 +598,7 @@ static int t8103_pmp_commit_stop(void *data)
 					(status & ASC_CPU_STATUS_DOWN) == ASC_CPU_STATUS_DOWN,
 					1, PMP_SLEEP_IDLE_US);
 	if (ret) {
+		p->stop_status = status;
 		WRITE_ONCE(p->error, ret);
 		return ret;
 	}
@@ -675,6 +683,9 @@ static int t8103_pmp_resume_early(struct device *dev)
 	}
 
 	if (!pm_resume_via_firmware() || !p->sram_saved) {
+		if (p->error)
+			dev_err(dev, "PMP stop failed at step %u: %d, CPU status %#x; no deep sleep until a restart\n",
+				p->stop_step, p->error, p->stop_status);
 		WRITE_ONCE(p->error, -EPROTO);
 		p->sram_saved = false;
 		p->rx_held = false;
