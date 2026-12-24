@@ -10,6 +10,8 @@
 #define PS_MIN			GENMASK(19, 16)
 #define APCIE_PORT_STATUS	0x804
 #define APCIE_PORT_STATUS_READY	BIT(0)
+/* Set with the rest of the port's setup by the boot loader; its function is not known. */
+#define APCIE_PORT_APPCLK_SETUP	BIT(20)
 
 #define PS_STRIDE		8
 #define PS_MAX_PER_GROUP	16
@@ -232,6 +234,15 @@ enum {
 #define T6040_WDT_SIZE		(WDT_WD2_CTL + sizeof(u32))
 #define T6040_GP_PORTS		4	/* the GP PCIe host's port0 .. port3 */
 
+/*
+ * The words of a GP port's setup that the boot loader writes and nothing here does, but
+ * for the PERST guard bit in 0x13c, in the order T8122's wake restores them. What each of
+ * them does is not known.
+ */
+static const u16 t6040_gp_port_words[] = {
+	0x130, 0x13c, 0x144, 0x808, 0x834, 0x83c, 0x140,
+};
+
 struct t6040_sleep_group {
 	const char *name;
 	struct regmap *regmap;
@@ -349,6 +360,7 @@ struct t6040_sleep {
 	u32 apcie_wake_step;
 	u32 gp_phy_saved[T6040_GP_PORTS], gp_appclk_saved[T6040_GP_PORTS];
 	u32 gp_perst_saved[T6040_GP_PORTS];
+	u32 gp_words_saved[T6040_GP_PORTS][ARRAY_SIZE(t6040_gp_port_words)];
 	bool gp_saved[T6040_GP_PORTS];
 	unsigned int gp_clk_timeouts;
 	unsigned int aop_ps_timeouts;
@@ -1487,6 +1499,8 @@ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
 	s->gp_phy_saved[p] = readl(phy);
 	s->gp_appclk_saved[p] = readl(port + APCIE_PORT_APPCLK);
 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
+	for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
+		s->gp_words_saved[p][w] = readl(port + t6040_gp_port_words[w]);
 	s->gp_saved[p] = true;
 	writel(readl(port + APCIE_PORT_INTMSK) | APCIE_PORT_INT_LINK, port + APCIE_PORT_INTMSK);
 	writel(APCIE_PORT_INT_LINK, port + APCIE_PORT_INTSTAT);
@@ -1588,13 +1602,14 @@ static void t6040_apcie_gp_lower(struct t6040_sleep *s)
  * The GP PCIe host's ports (J616s: Wi-Fi/BT, SD): the boot loader set their clocks up, and
  * nobody does after a sleep. Without them the DART in port 0's block faults in its noirq
  * resume. t6040_gp_port_stop() backwards, short of the link: the lane reference clocks
- * requested and acknowledged, the PHY's enables and the port's application clock as saved,
- * the controller's PERST register as saved, then the port's ready bit polled. The link
- * itself stays down for the host driver.
+ * requested and acknowledged, the PHY's enables, the port's application clock and its setup
+ * words as saved, the controller's PERST register as saved, then the port's ready bit
+ * polled. The link itself stays down for the host driver.
  */
 static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 {
-	const u32 appclk = APCIE_PORT_APPCLK_EN | APCIE_PORT_APPCLK_CGDIS;
+	const u32 appclk = APCIE_PORT_APPCLK_EN | APCIE_PORT_APPCLK_CGDIS |
+			   APCIE_PORT_APPCLK_SETUP;
 	unsigned int timeouts = 0;
 	u32 val;
 	int i;
@@ -1626,6 +1641,9 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
 		writel(readl(phy) | (cfg & APCIE_PORT_PHY_LINK), phy);
 		writel((readl(port + APCIE_PORT_APPCLK) & ~appclk) | (app & appclk),
 		       port + APCIE_PORT_APPCLK);
+		/* The port's setup, while its core is still in reset, as at boot. */
+		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
+			writel(s->gp_words_saved[i][w], port + t6040_gp_port_words[w]);
 		/*
 		 * The stop also wrote the controller's PERST register 0, and without it the
 		 * port does not report ready. Put it back as it was (the endpoint's PERST# pin
@@ -2505,6 +2523,7 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	},
 	.early_context = true,
 	.own_wake = true,
+	.require_enclave = true,
 	.wake_words = AOP_WAKE_WORDS,
 	.wake_last_word = T6040_WAKE_LAST_WORD,
 	.wake_names = t6040_wake_names,

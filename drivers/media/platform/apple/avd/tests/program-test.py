@@ -677,6 +677,17 @@ int main(void) {
   assert(reference.h264_intra == intra);
  }
  puts("PASS: pipelined H.264 B program with submitted I/P, cancelled, expired and completed I references");
+ /* Reusing an unsubmitted bank clears old_dst->bank, and stale done() never releases a live DMA bank. */
+ assert(!avd_h264_pick_bank(&ctx, &dst[0].base.vb));
+ assert(dst[0].bank == 1 && hc.bank[0].dst == &dst[0] && hc.bank[0].busy && !hc.bank[0].submitted);
+ assert(!avd_h264_pick_bank(&ctx, &dst[1].base.vb));
+ assert(dst[0].bank == 0 && dst[1].bank == 1 && hc.bank[0].dst == &dst[1]);
+ hc.bank[0].submitted = &frames[0];
+ dst[0].bank = 1;
+ avd_h264_done(&ctx, &src, &dst[0].base.vb, VB2_BUF_STATE_ERROR);
+ assert(dst[0].bank == 0 && hc.bank[0].busy && hc.bank[0].submitted == &frames[0] && hc.bank[0].dst == &dst[1]);
+ avd_h264_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ assert(dst[1].bank == 0 && !hc.bank[0].busy && !hc.bank[0].submitted && !hc.bank[0].dst);
  for(unsigned int b=0;b<2;b++) {
   struct avd_h264_bufs *buf=&hc.bank[b].bufs;
   free(buf->inst.cpu);free(buf->pipe_state.cpu);free(buf->above_info.cpu);free(buf->ip_above.cpu);
@@ -706,7 +717,7 @@ def prepare_regressions(out):
     code = pre + helpers + parse_h + parse_c + inst + h264
     for name in ('avd_h264_alloc_bufs', 'avd_h264_validate_sps_fmt', 'avd_h264_validate_sps',
                  'avd_h264_validate_pps',
-                 'avd_h264_validate_slice', 'avd_h264_drop_bank_slices', 'avd_h264_pick_bank',
+                 'avd_h264_validate_slice', 'avd_h264_drop_bank_slices', 'avd_h264_release_bank', 'avd_h264_pick_bank',
                  'avd_h264_held_dst_kept', 'avd_h264_discard_held',
                  'avd_h264_abort_picture', 'avd_h264_refs_valid', 'avd_h264_refs_backed',
                  'avd_h264_done'):
@@ -1048,7 +1059,7 @@ def main():
     inst = inst.replace('u32 offsets[4])\n{', 'u32 offsets[4])\n{\n assert(addr);')
     inst = inst.replace('push(ctx, (addr + offsets[i]) >> 7);', '{ record_dma(ctx,addr+offsets[i],7,1); push(ctx, (addr + offsets[i]) >> 7); }')
     helpers = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-params.h').read_text(), flags=re.M)
-    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config +
+    code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config +
                     function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
                     function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'

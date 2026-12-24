@@ -25,6 +25,7 @@ const REGISTERED_PROP: &CStr = c"apple,sep-shmem-registered-iova";
 const CHOSEN_PATH: &CStr = c"/chosen";
 const PREBOOT_UUID_PROP: &CStr = c"apfs-preboot-uuid";
 const NO_SENSOR_PROP: &CStr = c"apple,no-biometric-sensor";
+const FIRMWARE_GATED_SENSOR_PROP: &CStr = c"apple,firmware-gated-biometric-sensor";
 
 pub(crate) struct DtNode(*mut bindings::device_node);
 
@@ -160,9 +161,11 @@ pub(crate) fn sep_node() -> Option<DtNode> {
 
 /// Whether the machine has no fingerprint sensor on the SEP: either the
 /// board's device tree carries `apple,no-biometric-sensor` on the SEP node,
-/// or the J700 firmware handoff withheld the sensor's SPI controller by
-/// leaving it disabled. On other platforms a disabled sensor node is still
-/// enabled at the first open of `/dev/sep-bio`.
+/// or the SEP node carries `apple,firmware-gated-biometric-sensor` (or the
+/// machine is a J700, whose older device trees lack it) and the firmware
+/// handoff withheld the sensor's SPI controller by leaving it disabled. On
+/// other platforms a disabled sensor node is still enabled at
+/// the first open of `/dev/sep-bio`.
 pub(crate) fn no_biometric_sensor() -> bool {
     let has_prop = sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP));
     biometric_sensor_absent(
@@ -483,17 +486,27 @@ unsafe fn add_u32(
     }
 }
 
-// The public J700 DTS enables SPI2. A disabled controller at handoff is a
-// firmware hardware-presence decision; older platforms still need activation.
-fn sensor_controller_refused_for(is_j700: bool, controller_available: bool) -> bool {
-    is_j700 && !controller_available
+// When the SEP node carries `apple,firmware-gated-biometric-sensor`, the board
+// DTS enables the sensor SPI controller by default and a disabled controller at
+// handoff is a firmware hardware-presence decision; older platforms still need
+// activation at first open.
+fn sensor_controller_refused_for(firmware_gated: bool, controller_available: bool) -> bool {
+    firmware_gated && !controller_available
+}
+
+// The device tree comes with the boot loader, which can be older than the
+// kernel. A J700's tree from before the property existed says nothing about
+// the gate, though the boot loader applies it all the same.
+fn sensor_firmware_gated_for(has_gated_prop: bool, is_j700: bool) -> bool {
+    has_gated_prop || is_j700
 }
 
 fn sensor_controller_refused(controller: &DtNode) -> bool {
-    sensor_controller_refused_for(
+    let firmware_gated = sensor_firmware_gated_for(
+        sep_node().is_some_and(|sep| sep.has_property(FIRMWARE_GATED_SENSOR_PROP)),
         crate::profile::machine_has(b"apple,j700"),
-        controller.is_available(),
-    )
+    );
+    sensor_controller_refused_for(firmware_gated, controller.is_available())
 }
 
 fn biometric_sensor_absent(has_no_sensor_prop: bool, controller_withheld: bool) -> bool {
@@ -507,7 +520,7 @@ fn sensor_controller_withheld(base: u64) -> bool {
     controller.is_some_and(|c| sensor_controller_refused(&c))
 }
 
-/// Returns false when the bootloader explicitly withheld J700's controller.
+/// Returns false when the bootloader explicitly withheld a firmware-gated controller.
 pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
     // A machine that describes the sensor in its own device tree (compatible
     // apple,mesa-fingerprint) is handled machine-agnostically: enable that node
@@ -628,19 +641,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn j700_disabled_controller_marks_sensor_absent() {
+    fn firmware_gated_disabled_controller_marks_sensor_absent() {
         assert!(sensor_controller_refused_for(true, false));
         assert!(biometric_sensor_absent(false, true));
     }
 
     #[test]
-    fn j700_enabled_controller_keeps_sensor_present() {
+    fn j700_tree_without_the_property_is_still_gated() {
+        assert!(sensor_firmware_gated_for(false, true));
+        assert!(sensor_firmware_gated_for(true, false));
+        assert!(!sensor_firmware_gated_for(false, false));
+        assert!(sensor_controller_refused_for(sensor_firmware_gated_for(false, true), false));
+        assert!(!sensor_controller_refused_for(sensor_firmware_gated_for(false, true), true));
+    }
+
+    #[test]
+    fn firmware_gated_enabled_controller_keeps_sensor_present() {
         assert!(!sensor_controller_refused_for(true, true));
         assert!(!biometric_sensor_absent(false, false));
     }
 
     #[test]
-    fn non_j700_disabled_controller_still_activates_at_open() {
+    fn non_firmware_gated_disabled_controller_still_activates_at_open() {
         assert!(!sensor_controller_refused_for(false, false));
         assert!(!sensor_controller_refused_for(false, true));
         assert!(biometric_sensor_absent(true, false));

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * A third USB-C DisplayPort processor on the J614c and J616c: dcpext3, with
- * a route to each of the three USB-C ports (typec0-2), next to dcpext1 and
- * dcpext2. Each USB-C port can then drive a display of its own.
+ * A third USB-C DisplayPort processor on the J614c, J616c and J575c: dcpext3,
+ * with a route to each of three USB-C ports (typec0-2), next to dcpext1 and
+ * dcpext2. Three USB-C displays then run at the same time, one on each
+ * processor. The J614c and J616c have just these ports; the J575c adds its
+ * fourth (t6041-j575c-usbc.dtsi).
  *
  * dcpext3 is dcpext2's block moved from 0x6xxxxxxxx to 0x3xxxxxxxx (ADT
  * /arm-io/dcpext3 at 0x106e00000 + 0x2_0000_0000, interrupts +0x48,

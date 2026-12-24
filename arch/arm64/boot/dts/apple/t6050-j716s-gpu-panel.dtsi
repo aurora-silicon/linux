@@ -32,3 +32,5 @@
 &ps_gfx {
 	apple,always-on;
 };
+
+#include "t6050-g17s-gpu-opp.dtsi"

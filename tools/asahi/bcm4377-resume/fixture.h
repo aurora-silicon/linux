@@ -34,8 +34,14 @@ static unsigned int warnings;
 #define GFP_KERNEL 0
 #define lockdep_assert_held(p) assert(req_locked)
 #define BCM4377_BAR0_SLEEP_CONTROL 0
-#define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 1
 #define BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE 0
+#define BCM4377_BAR0_SLEEP_CONTROL_PERIPH_SLEEP 1
+#define BCM4377_BAR0_SLEEP_CONTROL_AWAKE 2
+#define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE 3
+#define BCM4377_PERIPH_WAKE_TIMEOUT 50
+static unsigned long jiffies;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define wait_event_timeout(wq, cond, timeout) ({ (void)(wq); (void)(timeout); (cond) ? 1UL : 0UL; })
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define U16_MAX UINT16_MAX
@@ -57,6 +63,10 @@ static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
 struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+struct bcm4377_transfer_ring {
+	bool enabled;
+	pthread_mutex_t lock;
+};
 struct ring { bool enabled; };
 struct pci_dev;
 struct device { struct pci_dev *pci; };
@@ -75,13 +85,23 @@ struct bcm4377_data {
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
 	char *bar0, *bar2;
-	pthread_mutex_t resume_lock;
+	pthread_mutex_t resume_lock, sleep_lock;
+	u32 sleep_state;
+	bool periph_wake_pending;
+	bool periph_sleep_pinned;
+	unsigned long periph_wake_jiffies;
+	unsigned char pending_doorbells;
+	void *peripheral_info;
+	int event;
 	uint64_t resume_epoch, resume_pending;
 	bool resume_armed, resume_blocked, resume_powered;
 	uint64_t dma_window_base;
 	bool resume_guarded, resume_recovering;
 	struct work_struct resume_work, power_lost_work;
- struct ring acl_d2h_ring,acl_h2d_ring,sco_d2h_ring,sco_h2d_ring,hci_d2h_ring,hci_h2d_ring,sco_event_ring,sco_ack_ring,hci_acl_event_ring,hci_acl_ack_ring;
+	struct bcm4377_transfer_ring acl_d2h_ring, acl_h2d_ring, sco_d2h_ring,
+		sco_h2d_ring, hci_d2h_ring, hci_h2d_ring;
+	struct ring sco_event_ring, sco_ack_ring, hci_acl_event_ring,
+		hci_acl_ack_ring;
 };
 static int cal_count,ptb_count,reset_count,open_count,queued_count,addr_count,cal_failures,ptb_error,addr_error,reset_error,rings_error,close_error;
 static int rebind_count;
@@ -106,7 +126,12 @@ static void release_firmware(const struct firmware *f) { assert(f==&fw); }
 static int bcm4377_check_bdaddr(struct bcm4377_data *b) { return 0; }
 static unsigned int rom_cfg_calls;
 static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0; }
-static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
+static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,
+					 struct bcm4377_transfer_ring *r)
+{
+	r->enabled = false;
+	return close_error;
+}
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int locked_resets;
@@ -210,7 +235,7 @@ static bool flush_delayed_work(struct delayed_work *w) { flush_work(&w->work); r
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
-static unsigned int unquiesces;
+static unsigned int unquiesces, periph_wakes;
 /* bcm4377_hci_close() may quiesce the firmware while a recovery request
  * is still queued; controls.c increments in_close around every close. */
 static int in_close;
@@ -221,6 +246,10 @@ static void iowrite32(int val, void *addr)
 		quiesces++;
 	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
 		unquiesces++;
+	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_AWAKE) {
+		periph_wakes++;
+		active->sleep_state = BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE;
+		active->periph_wake_pending = false;
 	}
 }
 static bool fixture_wakeup;

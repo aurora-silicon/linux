@@ -26,6 +26,17 @@ static struct glue_fixture *glue_new(struct kunit *test, bool with_hdcp)
 	return g;
 }
 
+/*
+ * prop_work runs on the system workqueue, so flushing h->wq does not wait for
+ * it. Stop it before the test frees h.
+ */
+static void glue_stop_work(struct dcp_hdcp *h)
+{
+	flush_workqueue(h->wq);
+	cancel_work_sync(&h->prop_work);
+	destroy_workqueue(h->wq);
+}
+
 static void glue_match_by_name(struct kunit *test)
 {
 	struct glue_fixture *g = glue_new(test, true);
@@ -114,8 +125,7 @@ static void glue_declined_open_forgets_slot(struct kunit *test)
 						    &in, sizeof(in), &out, sizeof(out)), 0);
 	KUNIT_EXPECT_EQ(test, g->h.ev_bits, 0);
 	KUNIT_EXPECT_EQ(test, g->h.q_head, 0);
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* Sessions announced for HDCP 1.x are recorded, never taken, and forgotten on teardown. */
@@ -222,8 +232,7 @@ static void glue_held_session_reused(struct kunit *test)
 	mutex_lock(&h->lock);
 	KUNIT_EXPECT_FALSE(test, dcp_hdcp_held(h));
 	mutex_unlock(&h->lock);
-	flush_workqueue(h->wq);
-	destroy_workqueue(h->wq);
+	glue_stop_work(h);
 }
 
 /* Unbind stops all work and unpublishes the state. */
@@ -349,8 +358,7 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
 		}
 	}
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /*
@@ -418,8 +426,7 @@ static void glue_compact_session_pair_kept(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
 	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[4]);
 
-	flush_workqueue(g->h.wq);
-	destroy_workqueue(g->h.wq);
+	glue_stop_work(&g->h);
 }
 
 /* iBoot connector state drives dcp_hdcp_want() when dcp->connector is NULL. */
@@ -650,6 +657,64 @@ static void glue_init_fini_fixture(struct glue_fixture *g)
 	INIT_WORK(&g->h.caps_work, dcp_hdcp_caps_work);
 }
 
+static struct apple_epic_service *glue_info_service;
+static unsigned int glue_info_calls;
+
+static int glue_info_call_stub(struct apple_epic_service *service, u16 group,
+			       u32 command, size_t len, u32 value)
+{
+	if (group == DCP_HDCP_DEV_GROUP && command == DCP_HDCP_DEV_INFO) {
+		glue_info_service = service;
+		glue_info_calls++;
+	}
+	return 0;
+}
+
+/*
+ * The DP device service of a display the boot loader left up is bound and gets
+ * no information call, not even when that display's release ends before the
+ * work runs. The service announced after the release gets its call.
+ */
+static void glue_adopted_relay_gets_no_info_call(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	/* Heap, not stack: the service is large enough to break Clang's frame limit. */
+	struct apple_epic_service *next = kunit_kzalloc(test, sizeof(*next), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, next);
+	glue_init_fini_fixture(g);
+	spin_lock_init(&g->service.lock);
+	g->service.enabled = true;
+	next->ep = &g->ep;
+	next->channel = 7;
+	next->enabled = true;
+	spin_lock_init(&next->lock);
+	g->h.wq = alloc_ordered_workqueue("hdcp-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+	glue_info_service = NULL;
+	glue_info_calls = 0;
+	/* The stub only works in this test's context: the work is run here, not on the queue. */
+	disable_work_sync(&g->h.relay_work);
+	kunit_activate_static_stub(test, dcp_hdcp_plain_call, glue_info_call_stub);
+
+	g->dcp.adopted_dptx_up = true;
+	dcp_hdcp_relay_init(&g->service, "dcpdp-device-epic", NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.relay, &g->service);
+	g->dcp.adopted_dptx_up = false;
+	dcp_hdcp_relay_work(&g->h.relay_work);
+	KUNIT_EXPECT_EQ(test, glue_info_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, g->h.link.relay);
+
+	dcp_hdcp_relay_init(next, "dcpdp-device-epic", NULL, 0);
+	dcp_hdcp_relay_work(&g->h.relay_work);
+	KUNIT_EXPECT_EQ(test, glue_info_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, glue_info_service, next);
+
+	flush_workqueue(g->h.wq);
+	flush_work(&g->h.prop_work);
+	destroy_workqueue(g->h.wq);
+}
+
 /*
  * Unbind of a live DCP must keep HDCP-owned AFK endpoints routed in
  * dcp_hdcp_route() until afk_shutdown() finishes so RBEP_SHUTDOWN_ACK is not
@@ -789,14 +854,16 @@ static void glue_flush_endpoints_drains_wq(struct kunit *test)
 	g->h.dpdev_ep = dpdev_ep;
 	g->h.if_ep = if_ep;
 
-	INIT_WORK(&w1.work, glue_flush_work_fn);
-	INIT_WORK(&w2.work, glue_flush_work_fn);
+	INIT_WORK_ONSTACK(&w1.work, glue_flush_work_fn);
+	INIT_WORK_ONSTACK(&w2.work, glue_flush_work_fn);
 	queue_work(dpdev_ep->wq, &w1.work);
 	queue_work(if_ep->wq, &w2.work);
 
 	dcp_hdcp_flush_endpoints(&g->dcp);
 	destroy_workqueue(dpdev_ep->wq);
 	destroy_workqueue(if_ep->wq);
+	destroy_work_on_stack(&w1.work);
+	destroy_work_on_stack(&w2.work);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w1.ran), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w2.ran), 1);
 
@@ -911,6 +978,7 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_flush_endpoints_drains_wq),
 	KUNIT_CASE(glue_commit_and_check_skip_t8132_ext),
 	KUNIT_CASE(glue_run_without_relay_skips_stale_session),
+	KUNIT_CASE(glue_adopted_relay_gets_no_info_call),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),
 	KUNIT_CASE(glue_iboot_want_and_connector),

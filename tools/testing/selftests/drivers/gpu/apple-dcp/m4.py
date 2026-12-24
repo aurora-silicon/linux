@@ -487,10 +487,16 @@ int main(void)
 
 def prepare(root):
     source = (root / APPLE / 'plane.c').read_text()
+    hw = (root / APPLE / 'dcp-internal.h').read_text()
+    queue = (root / APPLE / 'iomfb.c').read_text()
     return PREFIX + r'''
 #include <stdlib.h>
 struct drm_framebuffer { unsigned refs; };
-struct apple_dcp { bool v26_6; };
+enum { DCP_IOMFB_METHODS_DEFAULT, DCP_IOMFB_METHODS_H17G, DCP_IOMFB_METHODS_H17P_EXTERNAL };
+enum { DCP_V27_VARIANT_COMMON, DCP_V27_VARIANT_H17P };
+enum { UNQUEUED, DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_27_0 };
+struct apple_dcp_hw_data { int iomfb_method_profile, v27_variant; bool external_processor; };
+struct apple_dcp { bool v26_6; int fw_compat; struct apple_dcp_hw_data hw; };
 struct drm_crtc { struct apple_dcp *dcp; };
 struct drm_atomic_commit;
 struct drm_plane_state {
@@ -509,6 +515,7 @@ struct apple_plane_state {
 #define to_apple_crtc(c) (c)
 static struct apple_dcp *platform_get_drvdata(struct apple_dcp *p) { return p; }
 static bool iomfb_is_m4(struct apple_dcp *dcp) { return dcp->v26_6; }
+''' + block(hw, 'static inline bool dcp_hw_is_h17p_external(') + '\n' + block(queue, 'bool iomfb_uses_queue(') + r'''
 static unsigned prepare_calls, allocations, frees;
 static int prepare_error;
 static bool fail_alloc;
@@ -553,8 +560,42 @@ int main(void)
     state.old=NULL;
     assert(!apple_plane_prepare_fb(&plane,&next.base) && !next.retirement);
     assert(prepare_calls==6);
+    /* Only the queued H17P external path owns its own scanout snapshots here. */
+    state.old=&old;
+    next.base.fb=&fb2;
+    dcp.hw.iomfb_method_profile=DCP_IOMFB_METHODS_H17P_EXTERNAL;
+    dcp.fw_compat=DCP_FIRMWARE_H17P;
+    unsigned before=allocations;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(prepare_calls==7 && allocations==before && !next.retirement && fb1.refs==1);
+    dcp.fw_compat=UNQUEUED;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    dcp.hw.iomfb_method_profile=DCP_IOMFB_METHODS_DEFAULT;
+    dcp.fw_compat=DCP_FIRMWARE_V_27_0;
+    dcp.hw.v27_variant=DCP_V27_VARIANT_H17P;
+    /* The internal panel shares the variant. */
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==9 && frees==3);
+    dcp.hw.external_processor=true;
+    fail_alloc=true;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==10 && allocations==4);
+    prepare_error=-EIO;
+    assert(apple_plane_prepare_fb(&plane,&next.base)==-EIO);
+    prepare_error=0;
+    fail_alloc=false;
+    dcp.hw.v27_variant=DCP_V27_VARIANT_COMMON;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==12 && frees==4);
     puts("PASS v26_6 keeps real GEM producer preparation without redundant old-FB retirement");
     puts("PASS legacy retirement keeps its reference, cleanup and allocation error behavior");
+    puts("PASS queued H17P external retirement on the legacy profile and firmware 27 variant");
     return 0;
 }
 '''
@@ -743,6 +784,7 @@ def ext_wake(root):
     """The stop and retained wake of an external DCP: the firmware keeps its
     AFK session, so the DPTX ports stay and the wake waits for no announcement."""
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    afk_src = (root / APPLE / 'afk.c').read_text()
     return PREFIX + r'''
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define READ_ONCE(x) (x)
@@ -764,10 +806,38 @@ static s64 ktime_us_delta(ktime_t later,ktime_t earlier) { return (later-earlier
 struct device { int unused; };
 struct apple_rtkit { int unused; };
 struct apple_dart_cio { int unused; };
-struct apple_dcp_afkep { int unused; };
+#define AFK_RX_RING_SIZE 16
+#define RBEP_TYPE (0xffffULL << 48)
+#define RBEP_GETBUF 0x80
+#define RBEP_RECV 0x85
+#define RBEP_WAIT_FOR_SPACE 0x8a
+#define FIELD_GET(mask, reg) (((reg) & (mask)) >> __builtin_ctzll(mask))
+#define FIELD_PREP(mask, val) (((u64)(val) << __builtin_ctzll(mask)) & (mask))
+#define IS_ERR_OR_NULL(p) (!(p))
+#define dma_rmb() do {} while (0)
+#define dma_wmb() do {} while (0)
+#define le32_to_cpu(x) (x)
+#define cpu_to_le32(x) (x)
+#define atomic_read_acquire(p) (*(p))
+static bool work_busy(int *w) { return *w != 0; }
+static bool afk_ring_ptrs_valid(u32 rptr, u32 wptr, u32 bufsz, u32 stride) {
+    return bufsz && stride && rptr < bufsz && wptr < bufsz && !(rptr % stride) && !(wptr % stride);
+}
+struct apple_dcp_afkep {
+    int lock;
+    bool rx_failed;
+    u64 rx_ring[AFK_RX_RING_SIZE];
+    u32 rx_head, rx_count, rx_admitted;
+    u32 tx_active;
+    int sleep_jobs;
+    struct { bool received; } compact_rx;
+    int service_work;
+    struct { bool ready; u32 *rptr, *wptr; u32 bufsz, stride; } rxbfr;
+};
 struct dptx_port { bool enabled,connected; void *service; };
 struct apple_dcp { bool t8132_release_late; struct dptx_port dptxport[2]; struct apple_dcp_afkep *dptxep; };
-struct dcp_m4_runtime { unsigned count; bool ext_qn, qualified; };
+struct dcp_m4_runtime { unsigned head, count; int received; bool ext_qn, qualified; };
+static void reinit_completion(int *c) { *c = 0; }
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
@@ -784,7 +854,12 @@ struct iomfb_m4 {
 };
 static char steps[512];
 static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
-static bool tx_open=true,rx_open=true,wake_fails;
+static bool tx_open=true,rx_open=true,wake_fails,late_afk_deferred,late_afk_worker,pmgr_is_off_val=true;
+static int pmgr_off_ret,pmgr_on_ret;
+static unsigned afk_rx_checks,late_msg_count,dart_off_fail_at,dart_off_calls,dart_on_calls[2];
+static bool dart_changed[2],dart_restored[2];
+static struct apple_dart_cio *g_darts[2];
+static struct dcp_m4_runtime *g_runtime;
 static void dcp_m4_failed(struct iomfb_m4 *d,int error) { if(!d->error) d->error=error; }
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r) { (void)r; return 0; }
 static int dcp_m4_runtime_health(struct dcp_m4_runtime *r) { (void)r; return 0; }
@@ -797,8 +872,17 @@ static struct apple_dcp_afkep *iomfb_m4_ext_afk_ep(struct iomfb_m4 *d,unsigned i
 static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *d,unsigned *n) { (void)d; tx_open=false; *n=DCP_M4_EXT_AFK_SLOTS; return 0; }
 static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *d,unsigned n,bool ungate) { (void)n; tx_open=true; if(ungate) d->gated=false; return 0; }
 static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *d) { (void)d; return 0; }
-static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d) { (void)d; return 0; }
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d,bool allow_deferred) {
+    (void)d;
+    afk_rx_checks++;
+    if (afk_rx_checks >= 2) {
+        if (late_afk_worker) return -EBUSY;
+        if (late_afk_deferred && !allow_deferred) return -EBUSY;
+    }
+    return 0;
+}
 static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *d) { (void)d; rx_open=false; }
+static void iomfb_m4_ext_afk_discard_rx(struct iomfb_m4 *d) { (void)d; trace("rx-discard"); }
 static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *d,bool replay) { (void)d; assert(replay); rx_open=true; }
 static void afk_compact_orphans_drop(struct apple_dcp_afkep *e) { (void)e; }
 static void afk_compact_rx_reset(struct apple_dcp_afkep *e) { (void)e; }
@@ -807,22 +891,53 @@ static int apple_rtkit_idle(struct apple_rtkit *r) { (void)r; trace("idle"); ret
 static void apple_rtkit_hold_rx(struct apple_rtkit *r) { (void)r; }
 static void apple_rtkit_resume_rx(struct apple_rtkit *r) { (void)r; }
 static int apple_rtkit_poll(struct apple_rtkit *r) { (void)r; return 0; }
-static void apple_rtkit_flush_rx(struct apple_rtkit *r) { (void)r; }
-static int apple_rtkit_wake(struct apple_rtkit *r) { (void)r; return 0; }
+static void apple_rtkit_flush_rx(struct apple_rtkit *r) {
+    (void)r;
+    if (late_msg_count && g_runtime) {
+        g_runtime->count = late_msg_count;
+        g_runtime->head = 3;
+        g_runtime->received = 1;
+        late_msg_count = 0;
+    }
+}
 static int iomfb_m4_cpu_run(struct iomfb_m4 *d,bool run) { (void)d; trace(run?"run":"stop"); return 0; }
 static int iomfb_m4_cpu_start(void *d) { return iomfb_m4_cpu_run(d,true); }
 static int apple_rtkit_wake_retained(struct apple_rtkit *r,int (*start)(void *),void *ctx)
 { (void)r; assert(!rx_open && !tx_open); trace("wake"); return wake_fails?-ETIMEDOUT:start(ctx); }
 static int apple_pmgr_ps_consumer_check(struct device *d) { (void)d; return 0; }
-static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; trace("cpu-off"); return 0; }
-static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; trace("cpu-on"); return 0; }
-static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return true; }
+static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; trace("cpu-off"); return pmgr_off_ret; }
+static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; trace("cpu-on"); return pmgr_on_ret; }
+static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return pmgr_is_off_val; }
 static int apple_dart_cio_prepare(struct apple_dart_cio *d) { (void)d; return 0; }
 static int apple_dart_cio_prepare_runtime(struct apple_dart_cio *d) { (void)d; return 0; }
-static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) { (void)d; trace("dart-off"); return 0; }
-static int apple_dart_cio_on(struct apple_dart_cio *d) { (void)d; trace("dart-on"); return 0; }
-static int apple_dart_cio_finish(struct apple_dart_cio *d) { (void)d; return 0; }
-''' + '\n'.join(block(backend, name) for name in (
+static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) {
+    int idx = (d == g_darts[1]) ? 1 : 0;
+    dart_off_calls++;
+    trace("dart-off");
+    if (dart_off_fail_at && dart_off_calls == dart_off_fail_at)
+        return -EBUSY;
+    dart_changed[idx] = true;
+    dart_restored[idx] = false;
+    return 0;
+}
+static int apple_dart_cio_on(struct apple_dart_cio *d) {
+    int idx = (d == g_darts[1]) ? 1 : 0;
+    dart_on_calls[idx]++;
+    dart_restored[idx] = true;
+    trace("dart-on");
+    return 0;
+}
+static int apple_dart_cio_finish(struct apple_dart_cio *d) {
+    int idx = (d == g_darts[1]) ? 1 : 0;
+    int ret = (dart_changed[idx] && !dart_restored[idx]) ? -EIO : 0;
+    dart_changed[idx] = false;
+    dart_restored[idx] = false;
+    return ret;
+}
+''' + '\n'.join(block(afk_src, name) for name in (
+        'static bool afk_pause_rx_workers_busy_locked(',
+        'int afk_pause_rx_quiescent(',
+        'void afk_discard_rx_ring(')) + '\n' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_ext_reset_finish(', 'static int iomfb_m4_ext_stop(',
         'static int iomfb_m4_ext_start(')) + r'''
 int main(void)
@@ -848,16 +963,137 @@ int main(void)
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         steps[0]=0;
         assert(!iomfb_m4_ext_start(&dcp,runtime));
-        assert(!strcmp(steps,"cpu-on dart-on dart-on wake run "));
+        assert(!strcmp(steps,"cpu-on dart-on dart-on rx-discard wake run "));
         assert(!dcp.ext_stopped && !dcp.gated && !dcp.ext_idle_stopped && !dcp.error);
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         assert(tx_open && rx_open);
     }
+    g_runtime = &r;
+    g_darts[0] = &darts[0];
+    g_darts[1] = &darts[1];
+
+    /* Deep sleep allows unadmitted deferred AFK words buffered while rx_paused. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true;
+    r.qualified=true;
+    assert(!iomfb_m4_ext_stop(&dcp,false));
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
+    assert(afk_rx_checks==2 && dcp.ext_stopped && dcp.gated && !dcp.error);
+    steps[0]=0; late_afk_deferred=false;
+    assert(!iomfb_m4_ext_start(&dcp,false));
+    assert(!strcmp(steps,"cpu-on dart-on dart-on rx-discard wake run "));
+    assert(!dcp.ext_stopped && !dcp.gated && !dcp.error && tx_open && rx_open);
+
+    /* Deep sleep aborts without touching DARTs or PMGR if an AFK worker is busy. */
+    steps[0]=0; afk_rx_checks=0; late_afk_worker=true;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-on dart-on "));
+    assert(!dcp.ext_stopped && dcp.gated && dcp.error==-EBUSY && !tx_open && !rx_open);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_worker=false;
+
+    /* Runtime idle interrupted by late deferred AFK unwinds via CPU-domain reset. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on rx-discard wake run "));
+    assert(!dcp.ext_stopped && !dcp.gated && !r.qualified && !dcp.error && tx_open && rx_open);
+    late_afk_deferred=false;
+
+    /* Late runtime message unwinds via CPU-domain reset and clears stale RX queue. */
+    steps[0]=0; afk_rx_checks=0; late_msg_count=2;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on rx-discard wake run "));
+    assert(!r.count && !r.head && !r.received);
+    assert(!dcp.ext_stopped && !dcp.gated && !r.qualified && !dcp.error && tx_open && rx_open);
+
+    /* Unwind DART-off failure keeps PMGR on, restores first DART, and fails subsequent ext_start. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; dart_off_calls=0; dart_off_fail_at=2;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off dart-on dart-on "));
+    assert(dart_on_calls[0]==1 && dart_on_calls[1]==1);
+    assert(dcp.error==-EBUSY && dcp.gated && !dcp.ext_stopped && !tx_open && !rx_open);
+    assert(iomfb_m4_ext_start(&dcp,true)==-EBUSY);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false; dart_off_fail_at=0;
+
+    /* Normal-path firmware DART failure uses the same unified failure policy. */
+    steps[0]=0; afk_rx_checks=0; dart_off_calls=0; dart_off_fail_at=2;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off dart-on dart-on "));
+    assert(dart_on_calls[0]==1 && dart_on_calls[1]==1 && dcp.error==-EBUSY && dcp.gated);
+    assert(iomfb_m4_ext_start(&dcp,false)==-EBUSY);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; dart_off_fail_at=0;
+
+    /* Unwind PMGR off failure with is_off=false preserves pmgr_off_err and does not wake. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; pmgr_off_ret=-EIO; pmgr_is_off_val=false;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EIO);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on "));
+    assert(dcp.error==-EIO && dcp.gated && !tx_open && !rx_open);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false;
+    pmgr_off_ret=0; pmgr_is_off_val=true;
+
+    /* Unwind PMGR on failure does not touch DART restore while PMGR is off. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; pmgr_on_ret=-ETIMEDOUT;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-ETIMEDOUT);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on "));
+    assert(dart_on_calls[0]==0 && dart_on_calls[1]==0 && dcp.error==-ETIMEDOUT && dcp.gated);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false; pmgr_on_ret=0;
+
     /* A wake that fails still ends the session. */
+    afk_rx_checks=0;
     assert(!iomfb_m4_ext_stop(&dcp,true));
     wake_fails=true;
     assert(iomfb_m4_ext_start(&dcp,true)==-ETIMEDOUT);
     assert(dcp.error==-ETIMEDOUT && dcp.gated && !tx_open && !rx_open);
+
+    /* Direct afk_pause_rx_quiescent() & afk_discard_rx_ring() checks from afk.c. */
+    {
+        u32 rptr = 0x40, wptr = 0x100;
+        struct apple_dcp_afkep qep = {0};
+
+        /* Unadmitted RBEP_RECV across ring wrap is allowed. */
+        qep.rx_head = AFK_RX_RING_SIZE - 1;
+        qep.rx_count = 2;
+        qep.rx_admitted = 0;
+        qep.rx_ring[AFK_RX_RING_SIZE - 1] = FIELD_PREP(RBEP_TYPE, RBEP_RECV);
+        qep.rx_ring[0] = FIELD_PREP(RBEP_TYPE, RBEP_RECV);
+        assert(afk_pause_rx_quiescent(&qep) == 0);
+
+        /* Non-RBEP_RECV unadmitted doorbells (GETBUF / WAIT_FOR_SPACE) fail with -EBUSY. */
+        qep.rx_ring[0] = FIELD_PREP(RBEP_TYPE, RBEP_GETBUF);
+        assert(afk_pause_rx_quiescent(&qep) == -EBUSY);
+        qep.rx_ring[0] = FIELD_PREP(RBEP_TYPE, RBEP_WAIT_FOR_SPACE);
+        assert(afk_pause_rx_quiescent(&qep) == -EBUSY);
+        qep.rx_ring[0] = FIELD_PREP(RBEP_TYPE, RBEP_RECV);
+
+        /* Overflowed RX ring (rx_failed) fails with -EBUSY. */
+        qep.rx_failed = true;
+        assert(afk_pause_rx_quiescent(&qep) == -EBUSY);
+        qep.rx_failed = false;
+
+        /* afk_discard_rx_ring() advances rptr to wptr only when ready and valid. */
+        qep.rxbfr.ready = false;
+        qep.rxbfr.rptr = &rptr;
+        qep.rxbfr.wptr = &wptr;
+        qep.rxbfr.bufsz = 0x1000;
+        qep.rxbfr.stride = 0x40;
+        afk_discard_rx_ring(&qep);
+        assert(rptr == 0x40);
+
+        qep.rxbfr.ready = true;
+        wptr = 0x2000; /* invalid: >= bufsz */
+        afk_discard_rx_ring(&qep);
+        assert(rptr == 0x40);
+
+        wptr = 0x100;
+        afk_discard_rx_ring(&qep);
+        assert(rptr == 0x100);
+    }
+
     puts("PASS an external DCP's DPTX ports stay across its stop and retained wake, idle or asleep");
     return 0;
 }
@@ -961,12 +1197,12 @@ def backend(root):
 #include <ctype.h>
 #include <stdarg.h>
 #define S64_MAX INT64_MAX
+#define U16_MAX 65535U
 #define min(x,y) ((x)<(y)?(x):(y))
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define clamp_t(t,v,lo,hi) ((t)(v) < (t)(lo) ? (t)(lo) : (t)(v) > (t)(hi) ? (t)(hi) : (t)(v))
 #define dev_warn_ratelimited(d, ...) ((void)(d), (void)fprintf(stderr, __VA_ARGS__))
 static u64 div_u64(u64 x,u32 y) { return x/y; }
-static u64 mul_u32_u32(u32 x,u32 y) { return (u64)x*y; }
 ''' + header_body((root / APPLE / 'dcp_backlight.h').read_text()) + '\n' + \
         block(iomfb_h, 'struct iomfb_set_matrix_req {') + ' __attribute__((packed));\n' + \
         block(iomfb_h, 'struct iomfb_set_matrix_resp {') + ' __attribute__((packed));\n' + r'''
@@ -1023,6 +1259,7 @@ static ktime_t clock_ns;
 static ktime_t ktime_get(void) { return clock_ns += 1000; }
 static s64 ktime_us_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000; }
 static s64 ktime_ms_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000000; }
+static s64 ktime_to_us(ktime_t time) { return time/1000; }
 struct iomfb_m4;
 struct apple_dcp {
     struct iomfb_m4 *v26_6;
@@ -1178,27 +1415,28 @@ static void d590_done(struct dcp_m4_runtime *r,struct dcp_m4_swap_state *swap)
 ''' + edr_helpers + '\n' + block(backend, 'struct dcp_m4_edr_plan {') + ';\n' + \
         block(backend, 'static void dcp_m4_plan_edr(') + r'''
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-    const struct dcp_m4_frame *frame,bool brightness,u32 nits,const struct dcp_m4_edr_plan *edr)
+    const struct dcp_m4_frame *frame,bool brightness,u32 nits_q16,const struct dcp_m4_edr_plan *edr)
 {
     u8 bytes[0x1bd8],reply[12]={0};
     struct dcp_m4_swap_state swap={0};
-    u32 before=r->dcp->owner->backlight.state.actual;
+    u32 before=r->dcp->owner->backlight.state.actual_q16;
     assert(r->dcp->lock==1);
     event('S');
     if (!r->dcp->owner->output_edr && !r->dcp->owner->edr_hm && !r->dcp->owner->edr_sent)
         assert(!edr);
     bool encode = edr && edr->encode;
-    assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,
-                               !encode && brightness,encode ? 0 : nits));
+    assert(!dcp_m4_swap_encode_on(bytes,sizeof(bytes),++publications,true,frame,NULL,0,
+                                  !encode && brightness,encode ? 0 : nits_q16,dcp_m4_frame_check,
+                                  DCP_M4_PANEL_WIDTH,DCP_M4_PANEL_HEIGHT));
     if (encode)
-        dcp_m4_swap_set_edr(bytes, edr->bri_nits, edr->scale_f64,
+        dcp_m4_swap_set_edr(bytes, edr->bri_q16, edr->scale_f64,
                             edr->set_headroom, edr->headroom_f64,
                             edr->set_limit, edr->limit_f64);
     else if (edr && edr->clear_edr)
         dcp_m4_swap_clear_edr(bytes);
     assert(!dcp_m4_swap_begin(&swap,publications));
     carried_brightness=bytes[DCP_M4_SWAP_BL_UPDATE];
-    carried_nits=encode ? edr->bri_nits : nits;
+    carried_nits=dcp_bl_nits(encode ? edr->bri_q16 : nits_q16);
     carried_edr_scale_flag=bytes[DCP_M4_SWAP_EDR_SCALE_FLAG];
     carried_edr_headroom_flag=bytes[DCP_M4_SWAP_EDR_HEADROOM_FLAG];
     memcpy(&carried_edr_scale, bytes + DCP_M4_SWAP_EDR_SCALE, 8);
@@ -1210,7 +1448,7 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     if(order) assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
     else d590_done(r,&swap);
     assert(!dcp_m4_swap_take_completion(&swap));
-    assert(r->dcp->owner->backlight.state.actual==before);
+    assert(r->dcp->owner->backlight.state.actual_q16==before);
     if(failure) return -ETIMEDOUT;
     if(order) d590_done(r,&swap);
     else assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
@@ -1247,11 +1485,11 @@ int main(void)
         assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
         assert(fb.refs==2 && dcp.active_fb==&fb && !dcp.uncertain_fb);
         assert(!dcp_backlight_dpms(&owner,false));
-        assert(deferred_kicks==kicks_before+1 && owner.backlight.state.actual==120);
+        assert(deferred_kicks==kicks_before+1 && owner.backlight.state.actual_q16==120*DCP_BL_NIT);
         unsigned offs_before=power_offs,ons_before=power_ons;
         /* No queued backlight worker has run: blank itself must carry zero. */
         assert(!iomfb_m4_blank(&owner));
-        assert(carried_brightness && carried_nits==0 && owner.backlight.state.actual==0);
+        assert(carried_brightness && carried_nits==0 && owner.backlight.state.actual_q16==0*DCP_BL_NIT);
         assert(fb.refs==1 && !dcp.active_fb && !dcp.active_frame.dva && dcp.blanks==1);
         /* The blank powered the display down, once. */
         assert(dcp.display_off && dcp.display_off_cycles==1 && power_offs==offs_before+1);
@@ -1268,7 +1506,7 @@ int main(void)
         assert(!dcp.display_off && power_ons==ons_before+1);
         /* Every shown frame restarts the idle-cache countdown. */
         assert(cache_kicks==2*order+2);
-        assert(carried_brightness && carried_nits==120 && owner.backlight.state.actual==120);
+        assert(carried_brightness && carried_nits==120 && owner.backlight.state.actual_q16==120*DCP_BL_NIT);
         assert(fb.refs==2 && dcp.active_fb==&fb);
         failure=1;
         assert(iomfb_m4_present(&owner,&next,0x10000300000ULL,0x2000000)==-ETIMEDOUT);
@@ -1664,7 +1902,7 @@ int main(void)
     assert(!dcp.backlight_work.mods && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     clock_ns += DCP_M4_BL_FLIP_WAIT_MS * 1000000LL;
     run_bl_work(&dcp);
-    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 220);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual_q16 == 220 * DCP_BL_NIT);
     assert(carried_brightness && carried_nits == 220 && !dcp.backlight_work.pending);
     assert(!dcp.last_flip); /* brightness-only swap never updates last_flip */
 
@@ -1677,7 +1915,7 @@ int main(void)
     assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     clock_ns += 16000000LL; /* +16 ms: next 60 Hz frame carries 300 nits */
     assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
-    assert(carried_brightness && carried_nits == 300 && owner.backlight.state.actual == 300);
+    assert(carried_brightness && carried_nits == 300 && owner.backlight.state.actual_q16 == 300 * DCP_BL_NIT);
     assert(dcp.brightness_swaps == 1);
     /* The stale delayed wakeup sees nothing pending and does nothing. */
     clock_ns += 9000000LL;
@@ -1689,33 +1927,75 @@ int main(void)
     assert(!dcp_bl_request(&owner.backlight.state, 350, false, false));
     iomfb_m4_backlight_kick(&owner);
     run_bl_work(&dcp);
-    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 300);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual_q16 == 300 * DCP_BL_NIT);
     assert(dcp.backlight_work.pending);
     assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS - 13);
     /* Next frame arrives 4 ms later and carries 350 nits before the re-armed timer. */
     clock_ns += 4000000LL;
     assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
-    assert(carried_brightness && carried_nits == 350 && owner.backlight.state.actual == 350);
+    assert(carried_brightness && carried_nits == 350 && owner.backlight.state.actual_q16 == 350 * DCP_BL_NIT);
     assert(dcp.brightness_swaps == 1);
 
     /* Sub-millisecond boundary (24.9 ms since last_flip): re-arms for 1 ms, never 0. */
     assert(!dcp_bl_request(&owner.backlight.state, 380, false, false));
     clock_ns = dcp.last_flip + (DCP_M4_BL_FLIP_WAIT_MS - 1) * 1000000LL + 900000LL;
     run_bl_work(&dcp);
-    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 350);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual_q16 == 350 * DCP_BL_NIT);
     assert(dcp.backlight_work.pending && dcp.backlight_work.delay == 1);
     /* Static fallback once DCP_M4_BL_FLIP_WAIT_MS has elapsed since last_flip. */
     clock_ns += 1000000LL;
     unsigned kicks_before = cache_kicks;
     run_bl_work(&dcp);
-    assert(dcp.brightness_swaps == 2 && owner.backlight.state.actual == 380);
+    assert(dcp.brightness_swaps == 2 && owner.backlight.state.actual_q16 == 380 * DCP_BL_NIT);
     assert(!dcp.backlight_work.pending && cache_kicks == kicks_before + 1);
     /* A second brightness write on the static screen is not deferred by the first swap. */
     assert(!dcp_bl_request(&owner.backlight.state, 400, false, false));
     iomfb_m4_backlight_kick(&owner);
     run_bl_work(&dcp);
-    assert(dcp.brightness_swaps == 3 && owner.backlight.state.actual == 400);
+    assert(dcp.brightness_swaps == 3 && owner.backlight.state.actual_q16 == 400 * DCP_BL_NIT);
     assert(!dcp.backlight_work.pending);
+
+    /*
+     * A fade, which dcp_backlight_fade_work() steps every 8 ms, rides on 60 Hz flips
+     * without a swap of its own. On a still screen every step waits
+     * DCP_M4_BL_FLIP_WAIT_MS for a flip, then goes out alone. Both end at the target.
+     */
+    owner.backlight.state.fade = true;
+    for (unsigned still = 0; still < 2; still++) {
+        struct dcp_backlight_state *state = &owner.backlight.state;
+        u32 target = still ? 400 : 15, last = state->actual_q16;
+        unsigned swaps = dcp.brightness_swaps, due = 0, carried = 0;
+        ktime_t start = clock_ns += 1000000000LL;
+
+        dcp_bl_fade_step(state, ktime_to_us(start));
+        assert(!dcp_bl_request(state, target, false, false) && state->ramp.running);
+        for (unsigned ms = 0; ms <= 320; ms++) {
+            clock_ns = start + ms * 1000000LL;
+            if (!still && ms % 16 == 5)
+                assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+            if (!(ms % 8)) {
+                bool pending = dcp.backlight_work.pending;
+                dcp_bl_fade_step(state, ktime_to_us(clock_ns));
+                if (dcp_backlight_pending(&owner))
+                    iomfb_m4_backlight_kick(&owner);
+                if (!pending)
+                    due = ms + dcp.backlight_work.delay;
+            }
+            if (dcp.backlight_work.pending && ms >= due) {
+                run_bl_work(&dcp);
+                due = ms + dcp.backlight_work.delay;
+            }
+            assert(still ? state->actual_q16 >= last : state->actual_q16 <= last);
+            carried += state->actual_q16 != last;
+            last = state->actual_q16;
+        }
+        assert(last == target * DCP_BL_NIT && !state->dirty && !state->ramp.running);
+        assert(carried >= (still ? 8 : 15) && carried <= 17);
+        assert(dcp.brightness_swaps - swaps == (still ? carried : 0));
+        dcp.brightness_swaps = swaps;
+        dcp.backlight_work.pending = false;
+    }
+    owner.backlight.state.fade = false;
 
     /* CRTC-only CTM swap also records last_flip so a following brightness write defers. */
     clock_ns += 50000000LL;
@@ -1770,7 +2050,7 @@ int main(void)
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(carried_brightness && !carried_nits && !owner.edr_ramping);
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
-    assert(!carried_brightness && !owner.backlight.state.actual);
+    assert(!carried_brightness && !owner.backlight.state.actual_q16);
 
     /* A dark flip after power loss leaves restart for the first lit swap. */
     owner.edr_restart = true;
@@ -1779,7 +2059,7 @@ int main(void)
     assert(!dcp_bl_request(&owner.backlight.state, 120, false, false));
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!owner.edr_restart && owner.edr_ramping);
-    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 125);
+    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 126);
 
     /* Clear swap winds raised EDR down to 1.0 without setting BL_UPDATE. */
     owner.edr_hm = 4000;
@@ -1815,7 +2095,7 @@ int main(void)
     assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!owner.edr_restart && owner.edr_ramping);
-    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 125);
+    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 126);
 
     /* D594 arriving while Swap #1 backlight is in flight latches and defers on completion. */
     jiffies += 2 * HZ;
@@ -1993,7 +2273,7 @@ def no_swap_seq(root):
         'static u64 dcp_crtc_next_flip_seq(',
         'static u64 dcp_crtc_flip_seq_at(',
         'static void dcp_crtc_send_page_flip_event(',
-        'void dcp_drm_crtc_page_flip(',
+        'void dcp_drm_crtc_page_flip_at(',
         'void dcp_drm_crtc_no_swap(',
     ))
     return r'''
@@ -2068,7 +2348,7 @@ static unsigned flip(ktime_t at)
 {
     struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
     crtc.event = &e;
-    dcp_drm_crtc_page_flip(&dcp, at);
+    dcp_drm_crtc_page_flip_at(&dcp, at, KTIME_MIN);
     assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1);
     return e.event.vbl.sequence;
 }
@@ -2116,6 +2396,15 @@ int main(void)
     crtc.base.mode.hz = 0;
     assert(no_swap(t0 + MS(20000)) == crtc.flip_seq);
     crtc.base.mode.hz = 60;
+    /* Scanout can precede the submit reply and needs no latency correction. */
+    {
+        struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+        ktime_t presented = t0 + MS(20000);
+        crtc.event = &e;
+        dcp.swap_start = presented + MS(1);
+        dcp_drm_crtc_page_flip_at(&dcp, presented + MS(3), presented);
+        assert(e.base.sent == 1 && e.base.at == presented && !crtc.event);
+    }
     /* Other event types and no pending event go the way they did. */
     {
         struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_VBLANK};

@@ -75,6 +75,21 @@ static void usb_quirks_other_via_hub_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, usb_hub_id_quirks(&t->intf), 0UL);
 }
 
+/*
+ * The internal front USB-C hub on the M6 Mac mini (J873g, 05ac:800f USB2 and
+ * 05ac:8010 USB3.1) signals a plug into a suspended port as any hub does. The
+ * host missed the USB 2.0 half's wakeup while it had no suspend clock in the
+ * device tree, so neither half is kept out of autosuspend.
+ */
+static void usb_quirks_apple_front_hub_test(struct kunit *test)
+{
+	struct usb_quirks_test *usb2 = usb_quirks_test_hub(test, 0x05ac, 0x800f);
+	struct usb_quirks_test *usb3 = usb_quirks_test_hub(test, 0x05ac, 0x8010);
+
+	KUNIT_EXPECT_EQ(test, usb_hub_id_quirks(&usb2->intf), 0UL);
+	KUNIT_EXPECT_EQ(test, usb_hub_id_quirks(&usb3->intf), 0UL);
+}
+
 /* A hub that no table names gets no quirks. */
 static void usb_quirks_generic_hub_test(struct kunit *test)
 {
@@ -88,6 +103,7 @@ static struct kunit_case usb_quirks_test_cases[] = {
 	KUNIT_CASE(usb_quirks_vl122_test),
 	KUNIT_CASE(usb_quirks_vl822_test),
 	KUNIT_CASE(usb_quirks_other_via_hub_test),
+	KUNIT_CASE(usb_quirks_apple_front_hub_test),
 	KUNIT_CASE(usb_quirks_generic_hub_test),
 	{}
 };

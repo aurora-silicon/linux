@@ -591,6 +591,7 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #define iomfb_modeset_h17p iomfb_modeset_v27
 #define iomfb_flush_h17p iomfb_flush_v27
+#define iomfb_flush_input_h17p iomfb_flush_input_v27
 #define iomfb_poweron_h17p iomfb_poweron_v27
 #define iomfb_poweroff_h17p iomfb_poweroff_v27
 #define iomfb_sleep_h17p iomfb_sleep_v27
@@ -1142,11 +1143,14 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[590] = trampoline_nop,
 
 	[592] = trampoline_nop,
+	/* 8-byte HDCP encryption-status notification, no reply. */
+	[593] = trampoline_nop,
 	[594] = trampoline_swap_complete,
 	[596] = trampoline_swap_complete_intent_gated,
 	[597] = trampoline_abort_swap_ap_gated,
 	[598] = trampoline_enable_backlight_message_ap_gated,
 	[599] = trampoline_nop,
+	[600] = trampoline_nop,
 	[601] = trampoline_false,
 	[602] = trampoline_false,
 	[603] = trampoline_nop,
@@ -1237,11 +1241,13 @@ static const struct {
 	[589] = { 0xe4, 0xe0 },
 	[590] = { 0x14, 0x0 },
 	[592] = { 0x0, 0x0 },
+	[593] = { 0x8, 0x0 },
 	[594] = { 0x730, 0x0 },
 	[596] = { 0x14, 0x0 },
 	[597] = { 0x4, 0x0 },
 	[598] = { 0x4, 0x0 },
 	[599] = { 0x4, 0x0 },
+	[600] = { 0x4, 0x0 },
 	[601] = { 0x0, 0x4 },
 	[602] = { 0x0, 0x4 },
 	[603] = { 0x0, 0x0 },

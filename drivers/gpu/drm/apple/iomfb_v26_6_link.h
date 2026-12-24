@@ -43,6 +43,7 @@ struct dcp_v26_link {
 	wait_queue_head_t wait;
 	struct list_head events;
 	unsigned int event_count;
+	unsigned int outer_replies;
 	unsigned int callback_count;
 	/* Callback handlers running on the caller's stack. */
 	unsigned int callback_depth;

@@ -58,7 +58,8 @@ struct dcp_parse_ctx {
 	bool pq_dsc;
 	/*
 	 * Safe DSC-required SDR timings may be chosen as the external default
-	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 * mode (DSC-capable external pipes; never one that refuses DSC, see
+	 * dcp_unclocked_refuses_dsc()).
 	 */
 	bool dsc_default;
 	/*
@@ -202,6 +203,12 @@ struct dcp_display_mode {
 	 * only, outside the external SDR path
 	 */
 	bool sdr_unsafe;
+	/*
+	 * The timing has SDR color elements and UnsafeColorElementIDs lists
+	 * every one of them, DSC or not: the firmware judges that the link to
+	 * the display cannot carry it. Outside the external SDR path.
+	 */
+	bool sdr_link_unsafe;
 	/*
 	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
 	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
@@ -377,5 +384,9 @@ struct dcp_timing_id {
 
 int dcp_parse_timing_ids(const void *blob, size_t len, struct dcp_timing_id *out,
 			 unsigned int max);
+
+#ifdef CONFIG_DRM_APPLE_PARSER_KUNIT_TEST
+void *dcp_parser_alloc_string(size_t size);
+#endif
 
 #endif

@@ -23,6 +23,20 @@
 		clock-output-names = "clkref";
 	};
 
+	/*
+	 * The USB controllers' suspend clock. The ADT does not give its rate.
+	 * macOS's driver sets 0xd as the number of its periods in a 16 kHz
+	 * period on T8140, T6040 and T6050, so it is above 192 kHz and at most
+	 * 208 kHz there. That number is right for the J873g too: with it, a
+	 * suspended port hears a wakeup that it misses with the reset value.
+	 */
+	clk_usb_suspend: clock-usb-suspend {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "clk_usb_suspend";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;

@@ -2908,7 +2908,7 @@ impl SndSocT8140AopDriver {
         // SAFETY: the descriptor, the DAI table and the controls are heap
         // allocations owned by `this.asoc`, which outlives the component.
         let ret = unsafe {
-            bindings::snd_soc_register_component_d(
+            bindings::snd_soc_register_component(
                 data.dev.as_raw(),
                 &this.asoc.component,
                 this.asoc.dais.get().cast(),

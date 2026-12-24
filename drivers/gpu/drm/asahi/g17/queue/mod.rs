@@ -1954,6 +1954,37 @@ mod tests {
     }
 
     #[test]
+    fn a_consumer_waits_for_the_newest_covered_scheduled_producer_only() {
+        let none = frontier([]);
+        let contexts = test_contexts!("asahi_q_newest_sched");
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (rend_a, _) = test_entry(&contexts, &status, None);
+        let (rend_b, _) = test_entry(&contexts, &status, None);
+        let (rend_c, _) = test_entry(&contexts, &status, None);
+        let rend_b_scheduled = rend_b.scheduled.raw();
+        let render_frontier = frontier([(1, rend_a), (2, rend_b), (3, rend_c)]);
+
+        // Compute covers Renders A and B but not C. B stands for A: both leave the same
+        // scheduler, in order.
+        let plan = EnqueueOrdering::build(
+            &none,
+            &render_frontier,
+            Order {
+                sequence: 1,
+                wait_through: [Some(2), None],
+                tiling_wait_through: [None, None],
+            },
+            Engine::Compute,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(plan.host_waits.is_empty());
+        assert!(plan.has_firmware_waits);
+        assert_eq!(plan.firmware_sched_wait.unwrap().raw(), rend_b_scheduled);
+    }
+
+    #[test]
     fn query_access_waits_while_timestamped_overlap_chains_in_both_directions() {
         let none = frontier([]);
         let contexts = test_contexts!("asahi_q_dir_test");

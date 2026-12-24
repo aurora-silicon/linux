@@ -241,6 +241,11 @@ static int centauri_recover(struct centauri *c)
 	if (!centauri_free_boot(c))
 		return -EBUSY;
 	/*
+	 * Take the link out of ASPM L1/L1SS before removing sibling functions
+	 * and cycling the root port.
+	 */
+	pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	/*
 	 * The warm reset puts the chip back in its single-function ROM personality and wipes
 	 * functions 1 and 2. Remove them now; the IPC start's rescan adds them again, as at
 	 * probe. A stale function's BAR read after the reset hangs the fabric.
@@ -352,6 +357,26 @@ static void centauri_recover_end(struct centauri *c)
 	spin_unlock(&c->recover_lock);
 }
 
+static void centauri_aspm_suspend(struct centauri *c)
+{
+	int ret;
+
+	if (!c || !c->pdev || READ_ONCE(c->aspm_sleep_held))
+		return;
+	ret = pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (ret)
+		dev_warn(&c->pdev->dev, "failed to suppress ASPM for sleep: %d\n", ret);
+	else
+		WRITE_ONCE(c->aspm_sleep_held, true);
+}
+
+static void centauri_aspm_resume(struct centauri *c)
+{
+	if (!c || !c->pdev || !xchg(&c->aspm_sleep_held, false))
+		return;
+	pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+}
+
 /*
  * Keep N1 recovery out of system sleep and hibernation transitions. A recovery
  * removes and rescans PCI functions 1/2, registers wiphy/netdev, and attaches
@@ -403,10 +428,20 @@ static int centauri_pm_notify(struct notifier_block *nb, unsigned long action,
 			c->boot_deferred = true;
 			spin_unlock(&c->recover_lock);
 		}
+		/*
+		 * Suppress ASPM L1/L1SS before device suspend saves config
+		 * state and apple-sleep tears down the radio port.
+		 */
+		centauri_aspm_suspend(c);
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
+		/*
+		 * Restore ASPM after all functions have resumed and while
+		 * pm_sleeping still blocks boot/recovery workers from racing.
+		 */
+		centauri_aspm_resume(c);
 		spin_lock(&c->recover_lock);
 		c->pm_sleeping = false;
 		requeue = c->recover_deferred && !READ_ONCE(c->removing);
@@ -475,6 +510,24 @@ static int centauri_attach_beta(struct centauri *c)
 	return ret;
 }
 
+/*
+ * Sibling functions 1 and 2 are enumerated by pci_rescan_bus() after the
+ * upstream link's pcie_link_state was already created for the single-function
+ * ROM personality, leaving them with ASPM disabled while link->aspm_enabled
+ * still caches the pre-rescan state. Per PCIe r6.2 sec 7.5.3.7, a
+ * multi-function upstream port cannot enter ASPM L1/L1SS while any function
+ * keeps ASPM disabled. Suppress and restore ASPM outside boot_lock so
+ * pcie_config_aspm_link_locked() reprograms L1/L1SS across all functions on
+ * the bus according to the active policy.
+ */
+static void centauri_aspm_sync(struct centauri *c)
+{
+	if (!c || !c->pdev)
+		return;
+	if (!pcie_aspm_sleep_disable(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1))
+		pcie_aspm_sleep_restore(c->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+}
+
 static void centauri_recover_worker(struct work_struct *work)
 {
 	struct centauri *c = container_of(to_delayed_work(work), struct centauri, recover_work);
@@ -522,6 +575,8 @@ static void centauri_recover_worker(struct work_struct *work)
 		goto out;
 	}
 	dev_info(dev, "restarted; Bluetooth function attach: %d\n", centauri_attach_beta(c));
+	if (!READ_ONCE(c->removing))
+		centauri_aspm_sync(c);
 out:
 	centauri_recover_end(c);
 }
@@ -569,6 +624,8 @@ static int centauri_boot_step(struct centauri *c, u32 value)
 			dev_info(&c->pdev->dev, "Bluetooth function attached\n");
 		else
 			dev_warn(&c->pdev->dev, "Bluetooth function not attached: %d\n", attached);
+		if (!READ_ONCE(c->removing))
+			centauri_aspm_sync(c);
 	}
 	centauri_recover_end(c);
 	return ret;
@@ -672,6 +729,8 @@ static void centauri_boot_worker(struct work_struct *work)
 	else
 		dev_warn(dev, "autoboot: Bluetooth function not attached: %d\n",
 			 attached);
+	if (!READ_ONCE(c->removing))
+		centauri_aspm_sync(c);
 	goto end;
 
 out:
@@ -769,6 +828,7 @@ static void centauri_remove(struct pci_dev *pdev)
 		unregister_pm_notifier(&c->pm_nb);
 		c->pm_nb_registered = false;
 	}
+	centauri_aspm_resume(c);
 	/*
 	 * Remove rom_boot before tearing down Wi-Fi and IPC so no concurrent
 	 * debugfs boot/recovery step can race centauri_wifi_unregister() or
@@ -892,6 +952,7 @@ MODULE_FIRMWARE("apple/centauri/j815-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873g-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j873-ftab.bin");
 MODULE_FIRMWARE("apple/centauri/j804-ftab.bin");
+MODULE_FIRMWARE("apple/centauri/j833ct-ftab.bin");
 
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_KUNIT_TEST)
 #include "centauri_pci_test.c"

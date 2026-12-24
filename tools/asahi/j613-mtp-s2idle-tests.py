@@ -26,7 +26,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,hib_live_restored;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -66,6 +66,7 @@ body=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'ap
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
 body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
+body+='\nstatic int apple_dart_hib_freeze_noirq(struct device *d){return apple_dart_sys_suspend_noirq(d);}\nstatic int apple_dart_hib_thaw_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\nstatic int apple_dart_hib_restore_noirq(struct device *d){return apple_dart_sys_resume_noirq(d);}\n'
 for callback in ('restore','pm_suspend','pm_resume','pm_suspend_noirq','pm_resume_noirq'):
  body+=fn(s,'apple_dart_'+callback)
 start=s.index('static const struct dev_pm_ops apple_dart_pm_ops = {')
@@ -81,6 +82,11 @@ int main(void){
  a.tcr=0;assert(apple_dart_system_suspend(&d)==-EIO);a.tcr=3;
  assert(!apple_dart_system_suspend(&d));a.tcr=0;assert(apple_dart_system_resume(&d)==-EIO&&a.tcr==0);
  a.live_mtp=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ // A failed sleep pass-through restore refuses non-s2idle sleeps while allowing s2idle.
+ a.sleep_passthrough_failed=true;
+ assert(apple_dart_system_suspend(&d)==7);
+ pm_suspend_target_state=2;assert(apple_dart_system_suspend(&d)==-EIO);
+ pm_suspend_target_state=1;a.sleep_passthrough_failed=false;forced_suspend=1;
  // A PMP DART left off by a failed wake keeps its runtime PM state; any other DART, or this one after a good wake, does not.
  a.pmp_sleep_managed=a.pmp_wake_gated=true;assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==1&&forced_resume==1);
  a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
@@ -112,8 +118,8 @@ int main(void){
  a.locked=true;hib_defer=true;
  assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==2&&forced_resume==2);
  a.locked=false;hib_defer=false;a.restore_pending=false;
- assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
- assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
+ assert(pm->freeze_noirq==apple_dart_hib_freeze_noirq&&pm->thaw_noirq==apple_dart_hib_thaw_noirq);
+ assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_hib_restore_noirq);
  a.keep_live=false;
  // A DART inside a system sleep's CIO transaction is its owner's: not forced down or up (linux#5299).
  {int fs=forced_suspend,fr=forced_resume;a.cio_sleep=true;

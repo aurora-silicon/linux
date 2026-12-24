@@ -2460,7 +2460,7 @@ struct dcp_m4_edr_plan {
 	bool clear_restart;
 	bool set_headroom;
 	bool set_limit;
-	u32 bri_nits;
+	u32 bri_q16;
 	u64 scale_f64;
 	u64 headroom_f64;
 	u64 limit_f64;
@@ -2470,8 +2470,9 @@ struct dcp_m4_edr_plan {
 	bool next_ramping;
 };
 
+/* @nits_q16, the level the swap carries, and @fallback_sdr are in 16.16 nits. */
 static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
-			    bool carries, u32 nits, u32 fallback_sdr,
+			    bool carries, u32 nits_q16, u32 fallback_sdr,
 			    struct dcp_m4_edr_plan *plan)
 {
 	struct apple_dcp *owner = dcp->owner;
@@ -2510,7 +2511,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 
-	sdr = carries ? nits : fallback_sdr;
+	sdr = carries ? nits_q16 : fallback_sdr;
 	if (!sdr)
 		return;
 	/*
@@ -2521,7 +2522,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	 */
 	if (restart && READ_ONCE(owner->edr_bl_off)) {
 		plan->encode = true;
-		plan->bri_nits = sdr;
+		plan->bri_q16 = sdr;
 		plan->scale_f64 = dcp_binary64_ratio(1, 1);
 		plan->set_headroom = true;
 		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
@@ -2531,7 +2532,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		return;
 	}
 	if (output_edr)
-		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, owner->panel.edr_ceiling);
 	if (restart && output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -2543,11 +2544,11 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	next = dcp_edr_next(cur, target, prev_sdr, sdr);
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
 	if (peak)
-		bri = min(bri, peak);
+		bri = min(bri, peak * DCP_BL_NIT);
 
 	plan->encode = true;
 	plan->clear_restart = true;
-	plan->bri_nits = bri;
+	plan->bri_q16 = bri;
 	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
 		plan->set_headroom = true;
@@ -2560,7 +2561,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	}
 	if (next != target && next != cur) {
 		plan->set_limit = true;
-		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10);
+		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT);
 	}
 	plan->next_hm = (!output_edr && next == DCP_EDR_UNITY) ? 0 : next;
 	plan->next_ramping = output_edr && next != target;
@@ -2573,7 +2574,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
  */
 static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, const struct dcp_m4_edr_plan *edr,
+		bool brightness_change, u32 nits_q16, const struct dcp_m4_edr_plan *edr,
 		u32 intent, u32 surface_id)
 {
 	struct iomfb_m4 *dcp = r->dcp;
@@ -2652,7 +2653,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, (edr && edr->encode) ? false : brightness_change,
-					    (edr && edr->encode) ? 0 : nits, check, width, height);
+					    (edr && edr->encode) ? 0 : nits_q16,
+					    check, width, height);
 	/* The backlight level, with a frame, when it changed or after an enable. */
 	if (!ret && ext && primary && frame) {
 		bl_nits = dcp_m4_ext_backlight_nits(dcp);
@@ -2670,7 +2672,7 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 						   DCP_COLORSPACE_BT2020);
 		}
 		if (edr->encode)
-			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
+			dcp_m4_swap_set_edr(input, edr->bri_q16, edr->scale_f64,
 					    edr->set_headroom, edr->headroom_f64,
 					    edr->set_limit, edr->limit_f64);
 		else if (edr->clear_edr)
@@ -2770,18 +2772,18 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 
 static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, u32 intent, u32 surface_id)
+		bool brightness_change, u32 nits_q16, u32 intent, u32 surface_id)
 {
 	return dcp_m4_runtime_swap_submit(r, primary, frame, upper, keep,
-					  brightness_change, nits, NULL, intent, surface_id);
+					  brightness_change, nits_q16, NULL, intent, surface_id);
 }
 
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits,
+		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits_q16,
 		const struct dcp_m4_edr_plan *edr)
 {
 	return dcp_m4_runtime_swap_submit(r, true, frame, NULL, 0,
-					  brightness_change, nits, edr, 0, 0);
+					  brightness_change, nits_q16, edr, 0, 0);
 }
 
 static int dcp_m4_runtime_swap(struct dcp_m4_runtime *r, const struct dcp_m4_frame *frame)
@@ -4083,13 +4085,13 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
-	fallback_sdr = prepared == -EALREADY ? present.nits :
-		       (dcp_m4_panel ? dcp_m4_panel->brightness_default : 0);
-	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits, fallback_sdr, &edr);
+	fallback_sdr = prepared == -EALREADY ? present.nits_q16 :
+		       (dcp_m4_panel ? dcp_m4_panel->brightness_default * DCP_BL_NIT : 0);
+	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits_q16, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
 	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
-					    !prepared, present.nits,
+					    !prepared, present.nits_q16,
 					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
@@ -6988,10 +6990,18 @@ static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *dcp)
 		afk_pause_rx(iomfb_m4_ext_afk_ep(dcp, i));
 }
 
-static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp)
+static void iomfb_m4_ext_afk_discard_rx(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_discard_rx_ring(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp, bool allow_deferred)
 {
 	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
-		int ret = afk_pause_rx_check(iomfb_m4_ext_afk_ep(dcp, i));
+		struct apple_dcp_afkep *ep = iomfb_m4_ext_afk_ep(dcp, i);
+		int ret = allow_deferred ? afk_pause_rx_quiescent(ep) :
+					   afk_pause_rx_check(ep);
 
 		if (ret)
 			return ret;
@@ -7057,11 +7067,12 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	struct dcp_m4_runtime *r = dcp->runtime;
 	ktime_t start = ktime_get();
 	bool prepared[2] = {}, rx_held = false, cpu_off = false, cpu_reset;
+	bool dart_failed = false;
 	unsigned int afk_paused = 0;
 	unsigned long flags;
 	__le32 zero = 0;
 	const char *step = "DART owner";
-	int ret, recover;
+	int ret, recover, dart_err = 0, pmgr_off_err = 0;
 
 	lockdep_assert_held(&dcp->lock);
 	if (dcp->ext_stopped || dcp->gated)
@@ -7124,7 +7135,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		 */
 		step = "AFK RX pause";
 		iomfb_m4_ext_afk_pause_rx(dcp);
-		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp, false);
 		if (ret)
 			iomfb_m4_ext_afk_resume_rx(dcp, true);
 	}
@@ -7154,9 +7165,17 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	} else {
 		goto fail;
 	}
+	/*
+	 * During a deep sleep (!runtime), the display was already released before
+	 * this stop and the CPU is about to power off and restart from reset on
+	 * wake. Keep checking AFK worker quiescence, but allow unadmitted deferred
+	 * RX words buffered while rx_paused (such as delayed replies to a timed-out
+	 * set_hpd(0)/release_display) that are discarded on wake. During runtime
+	 * idle, any late AFK word still interrupts the stop.
+	 */
 	if (!ret) {
 		step = "late AFK";
-		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp, !runtime);
 	}
 	if (ret)
 		goto unwind;
@@ -7171,12 +7190,14 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		step = "firmware DART";
 		ret = iomfb_m4_ext_dart_off(dcp->ext_darts[0]);
 	}
-	if (!ret) {
-		/* Its CPU domain off: the CPU then starts from reset, as after the sleep. */
-		step = "CPU domain";
-		cpu_off = true;
-		ret = apple_pmgr_ps_consumer_off(dcp->dev);
+	if (ret) {
+		dart_failed = true;
+		goto unwind;
 	}
+	/* Its CPU domain off: the CPU then starts from reset, as after the sleep. */
+	step = "CPU domain";
+	cpu_off = true;
+	ret = apple_pmgr_ps_consumer_off(dcp->dev);
 	if (ret)
 		goto unwind;
 	WRITE_ONCE(dcp->ext_idle_stopped, runtime);
@@ -7197,47 +7218,75 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	}
 	return 0;
 unwind:
-	if (runtime && ret == -EBUSY && !cpu_off)
+	if (runtime && ret == -EBUSY && !cpu_off && !dart_failed)
 		dev_dbg(dcp->dev, "external DCP idle stop interrupted at %s: %d; resuming it\n",
 			step, ret);
 	else
 		dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n",
 			step, ret);
+	/*
+	 * Once RTKit has idled and CPU_RUN is cleared, T8132 DCP firmware does not
+	 * answer an in-place apple_rtkit_wake(); it comes back only from a
+	 * CPU-domain reset through apple_rtkit_wake_retained(). Power both DARTs
+	 * and the CPU domain off first when unwinding before reaching them, unless
+	 * a DART itself failed to power off (never drop PMGR under an unsaved DART).
+	 */
+	if (!cpu_off && !dart_failed && !iomfb_m4_ext_afk_rx_check(dcp, true)) {
+		WRITE_ONCE(dcp->gated, true);
+		WRITE_ONCE(r->qualified, false);
+		dart_err = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
+		if (!dart_err)
+			dart_err = iomfb_m4_ext_dart_off(dcp->ext_darts[0]);
+		if (!dart_err) {
+			cpu_off = true;
+			pmgr_off_err = apple_pmgr_ps_consumer_off(dcp->dev);
+		}
+	}
 	/* Only a CPU whose own domain went off starts from reset. */
 	cpu_reset = cpu_off && apple_pmgr_ps_consumer_is_off(dcp->dev);
 	recover = cpu_off ? apple_pmgr_ps_consumer_on(dcp->dev) : 0;
-	recover = recover ?: apple_dart_cio_on(dcp->ext_darts[0]) ?:
-		  apple_dart_cio_on(dcp->ext_darts[1]);
+	if (!recover) {
+		int on0 = apple_dart_cio_on(dcp->ext_darts[0]);
+		int on1 = apple_dart_cio_on(dcp->ext_darts[1]);
+
+		recover = on0 ?: on1 ?: dart_err;
+	}
 	if (!recover && cpu_reset) {
+		/* Discard pre-reset runtime messages while RX is still held. */
+		spin_lock_irqsave(&dcp->state_lock, flags);
+		r->head = 0;
+		r->count = 0;
+		reinit_completion(&r->received);
+		spin_unlock_irqrestore(&dcp->state_lock, flags);
 		/* Start it as after the sleep; keep AFK RX deferred until RTKit is ON. */
 		iomfb_m4_ext_afk_pause_rx(dcp);
+		iomfb_m4_ext_afk_discard_rx(dcp);
 		recover = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	} else if (!recover) {
-		/* A CPU only stopped resumes where it idled. */
-		recover = iomfb_m4_cpu_run(dcp, true);
-		apple_rtkit_resume_rx(dcp->rtkit);
-		recover = recover ?: apple_rtkit_wake(dcp->rtkit);
+		/* CPU domain did not reset; T8132 DCP cannot wake in place. */
+		recover = pmgr_off_err ?: ret;
 	}
-	for (unsigned int i = 0; i < 2; i++)
-		recover = apple_dart_cio_finish(dcp->ext_darts[i]) ?: recover;
+	for (unsigned int i = 0; i < 2; i++) {
+		int finish = apple_dart_cio_finish(dcp->ext_darts[i]);
+
+		if (!recover)
+			recover = finish;
+	}
 	if (!recover) {
 		apple_rtkit_flush_rx(dcp->rtkit);
 		recover = READ_ONCE(dcp->error);
 	}
 	dcp->ext_stopped = false;
-	if (!recover) {
-		if (cpu_reset)
-			recover = iomfb_m4_ext_reset_finish(dcp);
-		else
-			iomfb_m4_ext_afk_resume_rx(dcp, true);
-	}
+	if (!recover)
+		recover = iomfb_m4_ext_reset_finish(dcp);
 	if (!recover)
 		recover = iomfb_m4_ext_afk_open_tx(dcp, afk_paused, true);
 	if (recover) {
+		WRITE_ONCE(dcp->gated, true);
 		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed: %d\n", recover);
 		dcp_m4_failed(dcp, recover);
-		return ret;
+		return recover;
 	}
 	return ret;
 fail:
@@ -7279,7 +7328,7 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ext_stopped)
-		return 0;
+		return READ_ONCE(dcp->error);
 	ret = READ_ONCE(dcp->error);
 	if (!ret)
 		ret = apple_pmgr_ps_consumer_on(dcp->dev);
@@ -7295,6 +7344,7 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 		step = "RTKit wake";
 		/* Keep AFK RX deferred through the management handshake until RTKit is ON. */
 		iomfb_m4_ext_afk_pause_rx(dcp);
+		iomfb_m4_ext_afk_discard_rx(dcp);
 		ret = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	}
 	for (unsigned int i = 0; i < 2; i++) {

@@ -44,19 +44,23 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct { unsigned value; } atomic_t;
 struct bcm4377_hw { u32 bar2_offset, bar2_context_addr_hi; };
+struct bcm4377_peripheral_info { u32 words[8]; };
 struct bcm4377_data {
     void *bar0, *bar2;
     const struct bcm4377_hw *hw;
+    struct bcm4377_peripheral_info *peripheral_info;
     u64 ctx_dma, dma_window_base;
     u32 dma_window_size;
     atomic_t irq_count;
     struct { bool enabled; } control_ack_ring;
 };
+static void bcm4377_sleep_reset_state(struct bcm4377_data *b) { (void)b; }
 struct write_event { uintptr_t addr; u32 value; };
 static struct write_event writes[16];
 static unsigned n_writes, fail_phase, failures, waits;
 static u32 capabilities;
 #define BCM4377_TIMEOUT 1000
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lower_32_bits(v) ((u32)(v))
 #define upper_32_bits(v) ((u32)((u64)(v)>>32))
 #define dev_dbg(...) ((void)0)

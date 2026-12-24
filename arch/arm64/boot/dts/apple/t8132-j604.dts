@@ -13,8 +13,12 @@
 
 #include "t8132.dtsi"
 #include "t8132-laptop.dtsi"
+#include "t8132-dp855.dtsi"
+#include "t8132-managed-radio.dtsi"
 #include "t8132-atc23.dtsi"
+#include "t8132-hdmi-pcon.dtsi"
 #include "t8132-apcie-port2.dtsi"
+#include "t8132-dispext-pmp.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
 
@@ -91,7 +95,7 @@
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;
-		apple,max-brightness = <1000>;
+		apple,max-brightness = <600>;
 	};
 };
 
@@ -123,14 +127,6 @@
 
 &disp0_dart {
 	apple,clock-protection = <&ps_prot 8>;
-};
-
-/*
- * The M4 PMGR policy disables ps_dptx_phy, which the shared boot
- * framebuffer lists; as on the J713, the loader keeps the display on.
- */
-&framebuffer0 {
-	/delete-property/ power-domains;
 };
 
 &i2c0 {
@@ -375,6 +371,9 @@
 				  "ipd", "wifibt", "acattach", "acdetach",
 				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo",
 				  "rtc";
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 applies the mask; t8132_lower_io lowers ATC0. */
+	apple,sleep-pmvc = <0x100>;
 };
 
 &bluetooth0 {
@@ -497,13 +496,12 @@
 
 /*
  * Touch ID: the ADT names the J604's Mesa sensor "R3", J613's generation, so
- * it runs in J613's SPI mode 1 (spi-cpha), not the mode 2 (spi-cpol) the
- * T8132 node defaults to for J713's V3 sensor. In mode 3 (both) every wake
- * read returns sixteen zero bytes and apple_sep gates the sensor.
+ * it runs in J613's SPI mode 1 (spi-cpha), not the mode 2 (spi-cpol) of the
+ * J713's V3 sensor. In mode 3 (both) every wake read returns sixteen zero
+ * bytes and apple_sep gates the sensor.
  */
 &mesa {
 	compatible = "apple,mesa-r3-fingerprint", "apple,mesa-fingerprint";
-	/delete-property/ spi-cpol;
 	spi-cpha;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j604.bin";
@@ -512,6 +510,7 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
+#include "t8132-fan-control.dtsi"
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*

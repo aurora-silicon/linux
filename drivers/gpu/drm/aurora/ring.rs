@@ -29,8 +29,12 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
-/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72).
-const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | MESH_OUTPUT;
+const SPLIT_EMPTY_TILES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
+/// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
+/// g17/command.rs:65-72).
+const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
+/// Render flags every SKSM tier takes.
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT | SPLIT_EMPTY_TILES;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -70,6 +74,10 @@ const RENDER_PROGRAM_V2_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_rend
 /// Most version-2 render programs one packet can carry within [`MAX_PKT_BYTES`].
 pub(crate) const MAX_RENDER_PROGRAMS_V2: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_V2_SIZE;
+const G18_COMPUTE_RESOURCES_SIZE: usize =
+    core::mem::size_of::<uapi::drm_aurora_g18_compute_resources>();
+const G18_RENDER_RESOURCES_SIZE: usize =
+    core::mem::size_of::<uapi::drm_aurora_g18_render_resources>();
 
 const _: () = {
     /* Every packet fits the smallest ring a queue can have. */
@@ -85,6 +93,8 @@ const _: () = {
     assert!(RENDER_PROGRAM_V2_SIZE == RENDER_PROGRAM_SIZE + 8);
     assert!(MAX_RENDER_PROGRAMS_V2 >= 1 && MAX_RENDER_PROGRAMS_V2 <= u16::MAX as usize);
     assert!(ATTACHMENT_SIZE == 24);
+    assert!(G18_COMPUTE_RESOURCES_SIZE == 64);
+    assert!(G18_RENDER_RESOURCES_SIZE == 80);
 };
 
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
@@ -97,9 +107,11 @@ pub(crate) struct RenderLimits {
     pub(crate) samples8: bool,
     /// Classic: the ISP scissor base is 4-byte aligned, `ppp_ctrl`, `zls_ctrl` and
     /// `isp_zls_pixels` carry only the bits stock passes, a compute stream spans at most
-    /// 2 GiB, and a render with vertex scratch is refused with EOPNOTSUPP.
+    /// 2 GiB, and vertex scratch requires Tier 3 helper support.
     pub(crate) classic: bool,
-    /// Classic G15S/G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+    /// Only Tier 3 wires helper programs into the firmware command.
+    pub(crate) scratch_va: Option<(u64, u64)>,
+    /// Classic G15/G16 depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
     pub(crate) zls_depth_only: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
@@ -111,12 +123,22 @@ pub(crate) struct RenderLimits {
     /// G17P HAL200 compute packets take `DRM_AURORA_SUB_ATTACHMENTS` for the hardware MCache
     /// write table (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`, up to 16 ranges).
     pub(crate) compute_attachments: bool,
+    /// Render packets count back to an exact render (`DRM_AURORA_FEAT_EXACT_RENDER_PRIOR`). The
+    /// kernel may wait for later renders too. From HAL300 on, one render pair takes 0 and 1 only.
     pub(crate) render_prior: bool,
     /// The command set compute packets' `DRM_AURORA_SUB_RAY_QUERY` is checked for
     /// (`DRM_AURORA_FEAT_COMPUTE_RAY_QUERY`); [`rt::Tier::None`] refuses it.
     pub(crate) ray: rt::Tier,
-    /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`).
+    /// Render packets take `DRM_AURORA_SUB_RAY_QUERY` (`DRM_AURORA_FEAT_RENDER_RAY_QUERY`, or
+    /// `DRM_AURORA_FEAT_RAY_QUERY_RESOURCES` beside their resource list).
     pub(crate) render_ray: bool,
+    /// HAL400 compute packets take `DRM_AURORA_SUB_G18_COMPUTE_RESOURCES` sized for this
+    /// live shader-core count and SMA directory lane span; 0 on non-HAL400 chips.
+    pub(crate) g18_compute_uscs: u32,
+    pub(crate) g18_compute_dir_lanes: u32,
+    /// HAL400 compute packets may bring ray-query scratch
+    /// (`DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY`, [`g18_ray_query`]).
+    pub(crate) g18_ray_query: bool,
 }
 
 impl RenderLimits {
@@ -131,7 +153,25 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
+                /* Unify Classic mesh-output admission with advertised max_mesh_workgroups
+                 * (linux#5972; g16/hw.rs `supports_mesh_output()`). RT AS builds start at gen 15. */
+                let mesh = if spec.gpu_gen >= 15 && spec.max_mesh_workgroups != 0 {
+                    MESH_OUTPUT
+                } else {
+                    0
+                };
+                let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
+                let visible = if spec.compute_visible_completion() {
+                    uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                } else {
+                    0
+                };
+                /* Tier 3 has its own render encoder, which doesn't know SPLIT_EMPTY_TILES. */
+                let tier = if spec.is_tier3() { VERTEX_SCRATCH } else { SPLIT_EMPTY_TILES };
+                (
+                    BASE_RENDER_FLAGS | mesh | clustering | tier,
+                    as_build | NO_QUERY_ACCESS | visible,
+                )
             }
             crate::chip::CmdAbi::SksmHal300 | crate::chip::CmdAbi::SksmHal400 => {
                 let hints = if spec.compute_visible_completion() {
@@ -147,15 +187,56 @@ impl RenderLimits {
             max_tile_buffer: spec.max_tile_buffer_bytes,
             samples8: spec.has_flag(crate::chip::CHIP_F_SAMPLES8),
             classic: spec.cmd_abi == crate::chip::CmdAbi::Classic,
+            scratch_va: spec.is_tier3().then_some((spec.vm_start, spec.vm_end)),
             zls_depth_only: spec.supports_zls_depth_only(),
             render_flags,
             compute_flags,
             attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
             compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
-            render_prior: spec.render_pairs() > 1,
+            render_prior: spec.m5.is_none() || spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
+            g18_compute_uscs: if spec.is_hal400() {
+                spec.m5.map_or(0, |b| b.gpu_cores)
+            } else {
+                0
+            },
+            g18_compute_dir_lanes: if spec.is_hal400() {
+                spec.m5.map_or(0, |b| b.gpu_cores)
+            } else {
+                0
+            },
+            g18_ray_query: g18_ray_query(spec, g18_ray_query_param()),
         }
+    }
+
+    pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
+        let mut limits = Self::of(spec);
+        if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
+            /* Without a second pair nothing tracks a HAL200 render's attachment ranges. */
+            limits.attachments &= pairs > 1;
+        }
+        limits
+    }
+
+    pub(crate) fn for_queue_uscs(
+        spec: &crate::chip::ChipSpec,
+        pairs: usize,
+        uscs: u32,
+        dir_lanes: u32,
+    ) -> Self {
+        let mut limits = Self::for_queue(spec, pairs);
+        if spec.is_hal400() {
+            limits.g18_compute_uscs = uscs;
+            limits.g18_compute_dir_lanes = dir_lanes;
+        }
+        limits
+    }
+
+    /// Render packets take `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`
+    /// (`DRM_AURORA_FEAT_SPLIT_EMPTY_TILES`).
+    pub(crate) fn takes_split_empty_tiles(&self) -> bool {
+        self.render_flags & SPLIT_EMPTY_TILES != 0
     }
 
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
@@ -168,11 +249,17 @@ impl RenderLimits {
             * u64::from(r.utile_width_px)
             * u64::from(r.utile_height_px)
             * u64::from(r.samples);
+        /* G18G (HAL400) admits 128 KiB single-sample utiles and 96 KiB 2x/4x MSAA utiles. */
+        let max_tile_buffer = if r.samples > 1 {
+            self.max_tile_buffer.min(98304)
+        } else {
+            self.max_tile_buffer
+        };
         let scissor_align = if self.classic { 3 } else { 7 };
         if !samples_ok
             || !utile_ok
             || r.layers == 0
-            || tile_buffer > u64::from(self.max_tile_buffer)
+            || tile_buffer > u64::from(max_tile_buffer)
             || r.vdm_ctrl_stream_base == 0
             || r.vdm_ctrl_stream_base & 3 != 0
             || r.isp_scissor_base == 0
@@ -207,13 +294,23 @@ impl RenderLimits {
         Ok(())
     }
 
-    /// A compute stream is a non-empty, 4-byte aligned range, as stock checks it.
+    /// A compute stream is a 4-byte aligned range, as stock checks it.
+    ///
+    /// Classic G15/G16 and SKSM encoders pass `end - 4` to firmware and require `end > base`.
+    /// Tier 3 (`scratch_va.is_some()`) passes `cdm_ctrl_stream_end` directly without subtracting
+    /// 4 (matching `drm/asahi/queue/compute.rs`), so a 0-dispatch AGX1/AGX2 stream whose
+    /// `CDM_STREAM_TERMINATE` sits at `base` validly has `end == base`.
     fn check_compute(&self, c: &uapi::drm_aurora_pkt_compute) -> Result {
         let (base, end) = (c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end);
+        let empty_bad = if self.scratch_va.is_some() {
+            end < base
+        } else {
+            end <= base
+        };
         if base == 0
             || base & 3 != 0
             || end & 3 != 0
-            || end <= base
+            || empty_bad
             || (self.classic && end - base > 1 << 31)
         {
             return Err(EINVAL);
@@ -229,6 +326,7 @@ impl RenderLimits {
         max_tile_buffer: 65536,
         samples8: true,
         classic: false,
+        scratch_va: None,
         zls_depth_only: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
@@ -237,7 +335,21 @@ impl RenderLimits {
         render_prior: true,
         ray: rt::Tier::None,
         render_ray: false,
+        g18_compute_uscs: 0,
+        g18_compute_dir_lanes: 0,
+        g18_ray_query: false,
     };
+}
+
+/// The `g18_ray_query` module parameter, set only while the module loads.
+pub(crate) fn g18_ray_query_param() -> bool {
+    crate::module_parameters::g18_ray_query.value() == 1
+}
+
+/// Whether `spec` is a HAL400 chip whose compute packets may bring ray-query scratch. The driver
+/// side isn't conformant yet, so it takes `param`, the `g18_ray_query` module parameter.
+pub(crate) fn g18_ray_query(spec: &crate::chip::ChipSpec, param: bool) -> bool {
+    param && spec.is_hal400() && rt_tier(spec) != rt::Tier::None
 }
 
 /// The command set `spec`'s compute ray queries are checked and encoded for: stock runs ray
@@ -247,16 +359,43 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
     spec.rt_tier
 }
 
-/// Whether `spec`'s renders take ray-query stages: stock's `RENDER_RAY_QUERY` (HAL200,
-/// g17/fw/variant.rs:182; Classic where the chip takes render scratch, g16/hw.rs
-/// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
-/// (`render_ray_query: false`).
+/// Whether `spec`'s renders take ray-query stages: where their queue reserves the scratch
+/// ([`render_scs_reserved`]) or their resource list sizes it ([`rt::Tier::Gen1Resources`]), never
+/// on M5 (`render_ray_query: false`).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
+    rt_tier(spec) == rt::Tier::Gen1Resources || render_scs_reserved(spec)
+}
+
+/// Whether `spec`'s queues reserve their renders' ray-query scratch at creation
+/// (`render_scs_layout`): stock's `RENDER_RAY_QUERY` (HAL200, g17/fw/variant.rs:182; Classic where
+/// the chip takes render scratch, g16/hw.rs `supports_render_scs`: the T6030 and T8132, 303, 495,
+/// every Classic GPU here). HAL300 pools are planned from each render's resource list instead.
+pub(crate) fn render_scs_reserved(spec: &crate::chip::ChipSpec) -> bool {
     match rt_tier(spec) {
         rt::Tier::G17p => true,
         rt::Tier::Classic => spec.classic_layout().supports_render_scs,
-        rt::Tier::M5 | rt::Tier::None => false,
+        rt::Tier::M5 | rt::Tier::Gen1Resources | rt::Tier::None => false,
     }
+}
+
+/// The ray-query `feat_compat` bits of `spec`: compute wherever the tier encodes ray state, as
+/// stock runs ray traversal on every firmware here (`Variant::ray_traversal`,
+/// g16/params.rs:97-104), and renders where their queue reserves the scratch (stock's
+/// `RENDER_RAY_QUERY`) or their resource list sizes it (stock's `RAY_QUERY_RESOURCES`,
+/// g17/mod.rs:3583-3587), which takes `resource_lists`, the device's planner.
+pub(crate) fn ray_query_features(spec: &crate::chip::ChipSpec, resource_lists: bool) -> u64 {
+    if rt_tier(spec) == rt::Tier::None {
+        return 0;
+    }
+    let render = if render_scs_reserved(spec) {
+        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RAY_QUERY
+    } else if render_ray(spec) && resource_lists {
+        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RAY_QUERY_RESOURCES
+    } else {
+        0
+    };
+    u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RAY_QUERY)
+        | u64::from(render)
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
@@ -286,6 +425,8 @@ pub(crate) struct DecodedCmd {
     pub(crate) end_cons: u32,
     pub(crate) render: uapi::drm_aurora_pkt_render,
     pub(crate) compute: uapi::drm_aurora_pkt_compute,
+    /// Compute uses slot zero. A render uses vertex then fragment.
+    pub(crate) helpers: [crate::v27_2_render::HelperProgram; 2],
     pub(crate) has_timestamps: bool,
     pub(crate) timestamps: uapi::drm_aurora_sub_timestamps,
     pub(crate) has_resources: bool,
@@ -320,6 +461,28 @@ impl DecodedCmd {
     /// `Validated::traces_rays`, g17/command.rs:744-757).
     pub(crate) fn traces_rays(&self) -> bool {
         self.compute_ray.traces() || self.render_ray.iter().any(rt::StageRay::enabled)
+    }
+
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Result<KBox<Self>> {
+        KBox::new(Self::zeroed(), GFP_KERNEL).map_err(Into::into)
+    }
+
+    #[inline(never)]
+    pub(crate) fn push_into_capacity(dst: &mut KVVec<Self>, src: &Self) -> Result {
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
+    #[inline(never)]
+    pub(crate) fn push_growing(dst: &mut KVVec<Self>, src: &Self) -> Result {
+        dst.reserve(1, GFP_KERNEL)?;
+        dst.push_within_capacity(src.clone()).map_err(|_| ENOMEM)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
+        // integers and booleans, for which zero is valid.
+        unsafe { core::ptr::write_bytes(self, 0, 1) }
     }
 
     pub(crate) fn zeroed() -> Self {
@@ -459,13 +622,15 @@ fn decode_compute_resources(
 }
 
 /// Validate one render packet's `DRM_AURORA_SUB_RESOURCES` payload, `count` render programs
-/// (stock's `SET_RENDER_RESOURCES` array), and plan the render from them.
+/// (stock's `SET_RENDER_RESOURCES` array), and plan the render from them with `scs_pages` of
+/// ray-query scratch per core.
 fn decode_render_resources(
     pkt: &[u8],
     pay_off: usize,
     pay_len: usize,
     count: u16,
     res: &PlanResources<'_>,
+    scs_pages: u16,
 ) -> Result<RenderPlan> {
     let n = usize::from(count);
     if n == 0 || n > MAX_RENDER_PROGRAMS || pay_len != n * RENDER_PROGRAM_SIZE {
@@ -476,18 +641,20 @@ fn decode_render_resources(
             read_pod(pkt, pay_off + i * RENDER_PROGRAM_SIZE).ok_or(EINVAL)?;
         RenderProgram::from_uapi(&entry)
     });
-    res.policy.plan_render(programs, res.priority)
+    res.policy.plan_render(programs, res.priority, scs_pages)
 }
 
 /// Validate one render packet's `DRM_AURORA_SUB_RENDER_PROGRAMS_V2` payload, `count` version-2
 /// render programs (stock's `SET_RENDER_RESOURCES_V2` array, `Programs::parse_v2`), and plan the
-/// render from them with its mesh class: a task stage, else a mesh stage, else none.
+/// render from them, `scs_pages` of ray-query scratch per core included, with its mesh class: a
+/// task stage, else a mesh stage, else none.
 fn decode_render_resources_v2(
     pkt: &[u8],
     pay_off: usize,
     pay_len: usize,
     count: u16,
     res: &PlanResources<'_>,
+    scs_pages: u16,
 ) -> Result<RenderPlan> {
     let n = usize::from(count);
     if n == 0 || n > MAX_RENDER_PROGRAMS_V2 || pay_len != n * RENDER_PROGRAM_V2_SIZE {
@@ -501,18 +668,29 @@ fn decode_render_resources_v2(
         mesh_class = mesh_class.max(class);
         Ok(program)
     });
-    let plan = res.policy.plan_render(programs, res.priority)?;
+    let plan = res.policy.plan_render(programs, res.priority, scs_pages)?;
     Ok(RenderPlan { mesh_class, ..plan })
 }
 
-/// Validate and decode a private kernel-copied command packet. `resources` is the queue's
-/// planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
+/// A render packet's program list, by where its payload is.
+#[derive(Clone, Copy)]
+struct RenderList {
+    off: usize,
+    len: usize,
+    count: u16,
+    v2: bool,
+}
+
+/// Validate and decode a private kernel-copied command packet into `out`. `resources` is the
+/// queue's planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
 /// `DRM_AURORA_FEAT_RENDER_RESOURCES`.
-pub(crate) fn decode_packet(
+#[inline(never)]
+pub(crate) fn decode_packet_into(
     pkt: &[u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
-) -> Result<DecodedCmd> {
+    out: &mut DecodedCmd,
+) -> Result {
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
         return Err(EINVAL);
     }
@@ -522,20 +700,21 @@ pub(crate) fn decode_packet(
         return Err(EINVAL);
     }
 
-    let mut out = DecodedCmd::zeroed();
+    out.clear();
     out.pkt_type = hdr.type_;
     out.flags = hdr.flags;
     let mut off = HDR_SIZE;
 
     match u32::from(hdr.type_) {
-        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP => return Ok(out),
+        uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP => return Ok(()),
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
             const MAX_FB_DIM: u32 = 16384;
             const MAX_FB_LAYERS: u16 = 2048;
             let r: uapi::drm_aurora_pkt_render = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* Nothing sets up vertex scratch: Classic refuses it as unsupported, as stock
-             * g16/command.rs:550-559 refuses helper programs. */
-            if r.render_flags & VERTEX_SCRATCH != 0 && limits.classic {
+            if r.render_flags & VERTEX_SCRATCH != 0
+                && limits.classic
+                && limits.scratch_va.is_none()
+            {
                 return Err(EOPNOTSUPP);
             }
             if r.width_px == 0
@@ -588,6 +767,8 @@ pub(crate) fn decode_packet(
     /* A compute packet's program storage, planned once every sub-block is read: the plan holds
      * its ray-query scratch whichever comes first (stock `plan_compute_scs`). */
     let mut compute_demand: Option<RenderDemand> = None;
+    /* A render packet's, for the same reason. */
+    let mut render_list: Option<RenderList> = None;
     while off < pkt.len() {
         let rem = pkt.len() - off;
         if rem < SUB_SIZE {
@@ -621,8 +802,12 @@ pub(crate) fn decode_packet(
                         pkt, pay_off, pay_len, sub.count, res,
                     )?);
                 } else if res.render {
-                    out.render_plan =
-                        decode_render_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                    render_list = Some(RenderList {
+                        off: pay_off,
+                        len: pay_len,
+                        count: sub.count,
+                        v2: false,
+                    });
                 } else {
                     return Err(EOPNOTSUPP);
                 }
@@ -638,8 +823,12 @@ pub(crate) fn decode_packet(
                 if out.has_resources {
                     return Err(EINVAL);
                 }
-                out.render_plan =
-                    decode_render_resources_v2(pkt, pay_off, pay_len, sub.count, res)?;
+                render_list = Some(RenderList {
+                    off: pay_off,
+                    len: pay_len,
+                    count: sub.count,
+                    v2: true,
+                });
                 out.has_resources = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS => {
@@ -670,6 +859,41 @@ pub(crate) fn decode_packet(
                     }
                 }
             }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_SCRATCH_HELPERS => {
+                let (start, end) = limits.scratch_va.ok_or(EOPNOTSUPP)?;
+                let render =
+                    u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER;
+                let count = if render { 2 } else { 1 };
+                let size = core::mem::size_of::<uapi::drm_aurora_scratch_helper>();
+                if usize::from(sub.count) != count
+                    || pay_len != count * size
+                    || out.helpers.iter().any(|h| h.binary != 0)
+                {
+                    return Err(EINVAL);
+                }
+                for (i, dst) in out.helpers.iter_mut().take(count).enumerate() {
+                    let h: uapi::drm_aurora_scratch_helper =
+                        read_pod(pkt, pay_off + i * size).ok_or(EINVAL)?;
+                    if h.binary == 0 && h.config == 0 && h.data == 0 {
+                        continue;
+                    }
+                    if h.binary & 1 == 0
+                        || h.config & !(1 << 16) != 0
+                        || !(start..end).contains(&h.data)
+                        || h.data & !crate::chip::PAGE_MASK != 0
+                    {
+                        return Err(EINVAL);
+                    }
+                    *dst = crate::v27_2_render::HelperProgram {
+                        binary: h.binary,
+                        config: h.config,
+                        data: h.data,
+                    };
+                }
+                if out.helpers.iter().all(|h| h.binary == 0) {
+                    return Err(EINVAL);
+                }
+            }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY => {
                 let compute =
                     u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
@@ -690,16 +914,64 @@ pub(crate) fn decode_packet(
                     out.compute_ray = rt::ComputeRay::new(&entry(0)?, limits.ray)?;
                 } else {
                     out.render_ray = [
-                        rt::StageRay::new(&entry(0)?)?,
-                        rt::StageRay::new(&entry(1)?)?,
+                        rt::StageRay::new(&entry(0)?, limits.ray)?,
+                        rt::StageRay::new(&entry(1)?, limits.ray)?,
                     ];
                 }
                 out.has_ray = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_COMPUTE_RESOURCES => {
+                if limits.g18_compute_uscs == 0
+                    || u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.has_resources
+                    || sub.count != 1
+                    || pay_len != G18_COMPUTE_RESOURCES_SIZE
+                {
+                    return Err(EINVAL);
+                }
+                let raw: uapi::drm_aurora_g18_compute_resources =
+                    read_pod(pkt, pay_off).ok_or(EINVAL)?;
+                out.compute_plan = crate::hal400::plan_compute_uapi(
+                    &raw,
+                    limits.g18_compute_uscs,
+                    limits.g18_compute_dir_lanes,
+                )?;
+                out.has_resources = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_G18_RENDER_RESOURCES => {
+                if limits.g18_compute_uscs == 0
+                    || u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.has_resources
+                    || sub.count != 1
+                    || pay_len != G18_RENDER_RESOURCES_SIZE
+                {
+                    return Err(EINVAL);
+                }
+                let raw: uapi::drm_aurora_g18_render_resources =
+                    read_pod(pkt, pay_off).ok_or(EINVAL)?;
+                out.render_plan = crate::hal400::plan_render_scratch_uapi(
+                    &raw,
+                    &out.render,
+                    limits.g18_compute_uscs,
+                )?;
+                out.has_resources = true;
             }
             _ => return Err(EINVAL),
         }
 
         off += sub_sz;
+    }
+
+    if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+        && (out.render.render_flags & VERTEX_SCRATCH != 0) != (out.helpers[0].binary != 0)
+    {
+        return Err(EINVAL);
     }
 
     /* M5: the pool is sized for the dispatch's scratch and its auxiliary allocation, from the
@@ -712,6 +984,32 @@ pub(crate) fn decode_packet(
             res.policy
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
+        if limits.g18_ray_query && limits.g18_compute_uscs != 0 && out.has_resources {
+            crate::hal400::add_compute_scs_to_plan(
+                &mut out.compute_plan,
+                out.compute_ray.gen2.pages(),
+                out.compute_ray.auxiliary,
+                limits.g18_compute_uscs,
+                limits.g18_compute_dir_lanes,
+            )?;
+        } else {
+            return Err(EINVAL);
+        }
+    }
+
+    /* A resource-list tier plans the render's pool for the larger scratch of its two stages (stock
+     * `plan_from_demands`, g17/render_resources.rs:460-470), from the render's list: scratch
+     * without one is refused, as a dispatch's is. */
+    let scs_pages = out.render_ray[0].pool_pages.max(out.render_ray[1].pool_pages);
+    if let Some(list) = render_list {
+        let res = resources.ok_or(EOPNOTSUPP)?;
+        let decode = if list.v2 {
+            decode_render_resources_v2
+        } else {
+            decode_render_resources
+        };
+        out.render_plan = decode(pkt, list.off, list.len, list.count, res, scs_pages)?;
+    } else if scs_pages != 0 {
         return Err(EINVAL);
     }
 
@@ -727,6 +1025,17 @@ pub(crate) fn decode_packet(
         }
     }
 
+    Ok(())
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn decode_packet(
+    pkt: &[u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<DecodedCmd> {
+    let mut out = DecodedCmd::zeroed();
+    decode_packet_into(pkt, limits, resources, &mut out)?;
     Ok(out)
 }
 
@@ -795,7 +1104,8 @@ pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
     (ta | frag) | ta << 2 | frag << 4
 }
 
-pub(crate) fn read_next(
+#[inline(never)]
+pub(crate) fn read_next_into(
     ring_data: RingView,
     ring_mask: u32,
     cons: &mut u32,
@@ -803,7 +1113,8 @@ pub(crate) fn read_next(
     pkt_buf: &mut [u8],
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
-) -> Result<Option<(DecodedCmd, bool)>> {
+    out: &mut DecodedCmd,
+) -> Result<Option<bool>> {
     let ring_size = ring_mask.wrapping_add(1);
     if ring_data.ptr.is_null() || ring_size == 0 || (ring_size as usize) > ring_data.len {
         return Err(EINVAL);
@@ -839,10 +1150,28 @@ pub(crate) fn read_next(
     if hdr2.size_bytes != pkt_size {
         return Err(EINVAL);
     }
-    let mut cmd = decode_packet(pkt, limits, resources)?;
+    decode_packet_into(pkt, limits, resources, out)?;
 
     *cons = cons.wrapping_add(pkt_size);
-    cmd.end_cons = *cons;
-    let is_nop = u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
-    Ok(Some((cmd, is_nop)))
+    out.end_cons = *cons;
+    let is_nop = u32::from(out.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
+    Ok(Some(is_nop))
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+#[inline(never)]
+pub(crate) fn read_next(
+    ring_data: RingView,
+    ring_mask: u32,
+    cons: &mut u32,
+    prod: u32,
+    pkt_buf: &mut [u8],
+    limits: &RenderLimits,
+    resources: Option<&PlanResources<'_>>,
+) -> Result<Option<(DecodedCmd, bool)>> {
+    let mut cmd = DecodedCmd::zeroed();
+    match read_next_into(ring_data, ring_mask, cons, prod, pkt_buf, limits, resources, &mut cmd)? {
+        Some(is_nop) => Ok(Some((cmd, is_nop))),
+        None => Ok(None),
+    }
 }
