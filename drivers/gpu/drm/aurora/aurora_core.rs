@@ -8954,6 +8954,57 @@ mod tests {
             wait(&log, 1, wrap_own, Some(0xffff_ff00), 0, false) => Some(0x0000_0000)
         );
     }
+    /// `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` is advertised on Classic (where
+    /// `classic_fs_prior_wait()` orders fragment-only render priors on `CL_R_FS_RING_OFF` and
+    /// firmware serializes OOM partial renders) and HAL300/HAL400, and withheld on HAL200 and
+    /// Tier 3.
+    #[test]
+    fn test_ordered_partial_renders_feature_tiers() {
+        const BIT: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS as u64;
+        const PRIOR: u64 =
+            uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR as u64
+                | uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RAY_QUERY_RESOURCES as u64
+                | uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES as u64;
+        eqs!(BIT => 1u64 << 30, BIT & PRIOR => 0);
+
+        let (mut classic, mut hal300_400, mut hal200, mut tier3) = (0usize, 0usize, 0usize, 0usize);
+        for spec in &chip::CHIPS {
+            let want = if spec.is_classic() {
+                classic += 1;
+                true
+            } else if matches!(
+                spec.cmd_abi,
+                chip::CmdAbi::SksmHal300 | chip::CmdAbi::SksmHal400
+            ) {
+                hal300_400 += 1;
+                true
+            } else if spec.cmd_abi == chip::CmdAbi::SksmHal200 {
+                hal200 += 1;
+                false
+            } else {
+                checks!(spec.is_tier3());
+                tier3 += 1;
+                false
+            };
+            eqs!(
+                spec.ordered_partial_renders() => want,
+                file::ordered_partial_renders_feat(spec) => if want { BIT } else { 0 },
+            );
+        }
+        checks!(classic >= 6, hal300_400 >= 7, hal200 >= 3, tier3 >= 8);
+        eqs!(
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8132))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6030))) => BIT,
+            file::ordered_partial_renders_feat(j700_27_2()) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6050))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8152))) => BIT,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6040))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x6041))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8140))) => 0,
+            file::ordered_partial_renders_feat(ok!(chip::lookup_by_id(0x8103))) => 0,
+        );
+    }
     /// A fragment wait stands in for the tilemap owner's tiling only at or past its render.
     #[test]
     fn test_classic_ct_wait() {
