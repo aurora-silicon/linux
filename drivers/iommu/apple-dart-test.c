@@ -3935,6 +3935,32 @@ static void apple_dart_test_client_links(struct kunit *test)
 	}
 }
 
+/* A crash kernel leaves alone the DARTs that serve only display processors. */
+static void apple_dart_test_display_only(struct kunit *test)
+{
+	static const struct {
+		const char *path;
+		bool display_only;
+	} darts[] = {
+		{ "/kunit-dart-crash-display/fw-iommu", true },
+		{ "/kunit-dart-crash-display/disp-iommu", true },
+		{ "/kunit-dart-crash-display/ext-fw-iommu", true },
+		{ "/kunit-dart-crash-display/ext-disp-iommu", true },
+		{ "/kunit-dart-crash-display/shared-iommu", false },
+		{ "/kunit-dart-crash-display/storage-iommu", false },
+		{ "/kunit-dart-crash-display/unused-iommu", false },
+	};
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_dart_crash_display_test), 0);
+	for (unsigned int i = 0; i < ARRAY_SIZE(darts); i++) {
+		struct device_node *np __free(device_node) = of_find_node_by_path(darts[i].path);
+
+		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", darts[i].path);
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_display_only(np), darts[i].display_only,
+				    "%s", darts[i].path);
+	}
+}
+
 /* Exercise the firmware-reservation callback, including the OF default prot. */
 static void apple_dart_test_ave_text_prot(struct kunit *test)
 {
@@ -5085,6 +5111,7 @@ static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_dcp_adt_target),
 	KUNIT_CASE(apple_dart_test_client_links),
+	KUNIT_CASE(apple_dart_test_display_only),
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_used),
