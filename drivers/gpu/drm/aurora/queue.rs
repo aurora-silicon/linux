@@ -3868,6 +3868,11 @@ impl SksmComputeGraph {
         let restarted = quarantine_restarted_since_kill(
             killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
         );
+        // On M5 and M6 a confirmed kill does not mean that the GPU has stopped the job. Keep the slot
+        // and its memory until the GPU was restarted after the kill.
+        if self.is_m5 && killed && !self.is_drained() {
+            return stopped || (acked && restarted);
+        }
         quarantine_settled(
             killed, acked,
             || self.is_drained() && self.pool_settled(), restarted, stopped,
@@ -5117,6 +5122,11 @@ impl SksmRenderGraph {
         let restarted = quarantine_restarted_since_kill(
             killed, acked, cur_rgen, self.quarantine_rgen, &self.kill_ack_rgen,
         );
+        // On M5 and M6 a confirmed kill does not mean that the GPU has stopped the job. Keep the slot
+        // and its memory until the GPU was restarted after the kill.
+        if self.is_m5 && killed && !self.is_drained() {
+            return stopped || (acked && restarted);
+        }
         quarantine_settled(killed, acked, || self.is_drained(), restarted, stopped)
             && compute_quarantine_pool_settled(
                 self.is_m5, self.queues_published() && self.plan_pool_used,
