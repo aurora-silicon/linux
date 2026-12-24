@@ -728,6 +728,14 @@ pub(crate) fn classic_ct_wait(owner: Option<u32>, fs_wait: Option<u32>) -> Optio
     owner.filter(|&ta| fs_wait.is_none_or(|fs| fs.wrapping_sub(ta) >= 0x8000_0000))
 }
 
+/// Whether a compute command's barrier on a Classic render also holds until firmware is done with
+/// the render's job, not only until its fragment stamp. The fragment stamp already covers what the
+/// render wrote, so only an InitBM holds, on the render waited for or on any in flight. The barrier
+/// from compute to render never holds on G15 outside an InitBM either.
+pub(crate) const fn classic_fs_compute_hold(producer_initbm: bool, initbm_live: bool) -> bool {
+    producer_initbm || initbm_live
+}
+
 /// The later of the renders the two stages of a HAL200 render name, unless it has retired.
 pub(crate) fn hal200_ta_through(
     log: &RenderLog, cmd: &DecodedCmd, pair: usize, retired: u64,
@@ -9270,12 +9278,12 @@ impl Queue {
         let c_head_before = pipe.head;
         let mut c_head = c_head_before;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
-            let initbm = is_g15_abi || fs_had_initbm || self.fw.classic_initbm_in_flight();
+            let hold = classic_fs_compute_hold(fs_had_initbm, self.fw.classic_initbm_in_flight());
             // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
             unsafe {
                 push_classic_barrier(
                     cwork, cb_off, cached, CL_RING_OFF, &mut c_head,
-                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, initbm,
+                    fs_user_stamp_va, fs_target, fs_ev, target_stamp, hold,
                 );
             }
         }
