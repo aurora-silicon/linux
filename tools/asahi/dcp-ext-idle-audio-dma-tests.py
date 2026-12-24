@@ -57,6 +57,7 @@ HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define FAIL_IF(c) do { if (c) { printf("FAIL line %%d\n", __LINE__); return 1; } } while (0)
 
 struct device_node;

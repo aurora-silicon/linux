@@ -1455,6 +1455,7 @@ def missing_edid_hpd_retry(root):
         block(dcp_c, 'static int dcp_dptx_drop_oob('),
         block(dcp_c, 'int dcp_dptx_disconnect_oob('),
         block(dcp_c, 'int dcp_dptx_unplug_oob('),
+        block(dcp_c, 'static void dcp_disable_typec_work_opts('),
         block(dcp_c, 'void dcp_disable_typec_work('),
     ])
 
@@ -1538,6 +1539,7 @@ static bool cancel_work_sync(struct work_struct *w)
     w->pending = false;
     return was;
 }
+static void disable_delayed_work(struct delayed_work *dw) { dw->work.pending = false; }
 static void disable_delayed_work_sync(struct delayed_work *dw) { dw->work.pending = false; }
 static void disable_work_sync(struct work_struct *w) { w->pending = false; }
 static void reinit_completion(struct completion *c) { c->done = 0; }
