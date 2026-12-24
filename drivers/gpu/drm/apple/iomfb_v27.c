@@ -1092,7 +1092,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[132] = trampoline_apply_suppression_v27,
 	[133] = trampoline_display_identity_v27,
 	[201] = trampoline_map_piodma,
-	[202] = trampoline_unmap_piodma,
+	[202] = trampoline_unmap_piodma_v26_6,
 	[206] = iomfbep_cb_match_pmu_service_2,
 	[207] = iomfbep_cb_match_backlight_service,
 	[204] = trampoline_ideal_screen_space_v27,
@@ -1269,3 +1269,7 @@ void iomfb_start_v27(struct apple_dcp *dcp)
 
 #undef DCP_FW_VER
 #undef DCP_FW
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb-v27-piodma-test.c"
+#endif
