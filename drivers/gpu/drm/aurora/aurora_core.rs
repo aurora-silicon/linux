@@ -15918,8 +15918,8 @@ mod tests {
         // Multi-queue FS gating: each pass slot uses its own 3D DM queue at depth <= 1 and
         // MUST NOT retire when fw_stamp + positions advance ahead of user_stamp.
         let mut mg = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
-        mg.push_render_q(1, 0, 1, 1, 2);
-        mg.push_render_q(2, 1, 1, 2, 3);
+        mg.push_render_q(1, 1, 0, 1, 1, 2);
+        mg.push_render_q(2, 2, 1, 1, 2, 3);
         let mut rfs = [0u32; v27_2_rt::FS_QUEUES];
         let mut ffw = [0u64; v27_2_rt::FS_QUEUES];
         let mut fusr = [0u64; v27_2_rt::FS_QUEUES];
@@ -15970,8 +15970,8 @@ mod tests {
 
         // ChannelError on a 3D queue marks only the matching flight failed and allows retirement
         // on cursor advance even when firmware does not advance user_stamp/fw_stamp.
-        mg.push_render_q(3, 2, 1, 3, 2);
-        mg.push_render_q(4, 3, 1, 4, 2);
+        mg.push_render_q(3, 3, 2, 1, 3, 2);
+        mg.push_render_q(4, 4, 3, 1, 4, 2);
         eqs!(mg.mark_render_flight_failed(2, 99) => None);
         eqs!(mg.mark_render_flight_failed(2, 1) => Some(3));
         rfs[2] = 2;
@@ -16017,6 +16017,69 @@ mod tests {
             !v27_2_rt::tier3_fs_q_stamp_aborted(4, 4, 5),
             v27_2_rt::tier3_fs_q_stamp_aborted(5, 4, 5),
             !v27_2_rt::tier3_fs_q_stamp_aborted(6, 4, 5)
+        );
+    }
+
+    #[test]
+    fn test_tier3_tiling_error_after_failed_submit() {
+        let slot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+
+        // Render 1 is submitted while both counters still agree.
+        let (f1, s1) = ok!(slot.push(false));
+        g.push_render_q(s1, 1, 0, 1, 1, 1);
+        eqs!(s1 => 1, g.render_stamp_of_ta(1) => Some(1));
+
+        // Two submissions fail. The first one fails before it has a flight, the second one after
+        // its TA command got into the queue. Each gives back its render stamp but not its TA stamp.
+        let (_, s) = ok!(slot.push(false));
+        checks!(slot.rollback(s, EINVAL));
+        let (_, s) = ok!(slot.push(false));
+        g.push_render_q(s, 3, 1, 1, 2, 1);
+        g.pop_back_render();
+        checks!(slot.rollback(s, EBUSY));
+
+        // The next renders carry TA stamps 4 to 6, with render stamps 2 to 4.
+        let (f2, s2) = ok!(slot.push(false));
+        g.push_render_q(s2, 4, 1, 2, 3, 2);
+        let (f3, s3) = ok!(slot.push(false));
+        g.push_render_q(s3, 5, 2, 1, 4, 1);
+        let (f4, s4) = ok!(slot.push(false));
+        g.push_render_q(s4, 6, 3, 1, 5, 1);
+        eqs!((s2, s3, s4) => (2, 3, 4));
+
+        // TA stamp 4 is render 2, and not render 4, which has that number as its render stamp.
+        let failed = g.render_stamp_of_ta(4);
+        eqs!(failed => Some(s2));
+        checks!(slot.mark_entry_failed(ok!(failed), EIO));
+
+        // A TA command of a failed submission belongs to no render.
+        eqs!(g.render_stamp_of_ta(2) => None, g.render_stamp_of_ta(3) => None);
+
+        // The flight of the failed render still waits for its 3D stamp.
+        let mut fs = [(1u32, 1u64, 1u64); 4];
+        fs[1].0 = 2;
+        eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s1, false));
+        fs[1] = (2, 2, 2);
+        eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s4, false));
+        eqs!(slot.retire_hardirq(s4, 1) => 4);
+        eqs!(
+            c4_fence_err(&f1) => 0,
+            c4_fence_err(&f2) => EIO.to_errno(),
+            c4_fence_err(&f3) => 0,
+            c4_fence_err(&f4) => 0
+        );
+        // Retired renders are no longer found.
+        eqs!(g.render_stamp_of_ta(6) => None);
+
+        // An event has only the low 24 bits of the TA stamp.
+        let wrap = 1u64 << 24;
+        g.push_render_q(5, wrap - 1, 0, 2, 6, 2);
+        g.push_render_q(6, wrap + 1, 1, 3, 7, 3);
+        eqs!(
+            g.render_stamp_of_ta(wrap - 1) => Some(5),
+            g.render_stamp_of_ta(0) => None,
+            g.render_stamp_of_ta(1) => Some(6)
         );
     }
 
