@@ -5559,6 +5559,54 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
     #[test]
+    fn test_kick_parts_share_waits() {
+        use kernel::dma_fence::RawDmaFence;
+        let wait = ok!(shim::OutFence::new()).defer();
+        let bad = ok!(shim::OutFence::new()).defer();
+        let input = ok!(shim::OutFence::new()).defer();
+        let (mut waits, mut inputs) = (KVec::new(), KVec::new());
+        ok!(waits.push(bad.clone(), GFP_KERNEL));
+        ok!(waits.push(wait.clone(), GFP_KERNEL));
+        ok!(inputs.push(input.clone(), GFP_KERNEL));
+        let budget = ok!(queue::QueueBudget::new());
+        let parts = ok!(queue::KickParts::new(1000, waits, inputs, &budget));
+        // Charged once, however many parts there are, and until the last one is gone.
+        let part = || queue::PartForTest::new(&parts, &budget);
+        let (mut a, mut b, mut c) = (part(), part(), part());
+        eqs!(budget.used() => 3);
+        eqs!(a.wait().map(|f| f.raw()) => Some(wait.raw()),
+            b.wait().map(|f| f.raw()) => Some(wait.raw()));
+        shim::out_resolve(&wait, &[], None);
+        eqs!(a.wait().map(|f| f.raw()) => Some(bad.raw()));
+        checks!(!a.failed());
+        // The first part takes the failed wait off the list. The second still fails.
+        shim::out_resolve(&bad, &[], Some(ECANCELED));
+        checks!(a.wait().is_none(), a.failed(), !b.failed());
+        checks!(b.wait().is_none(), b.failed());
+        // Each part gets the inputs still pending for itself, once.
+        eqs!(ok!(a.take_inputs()) => 1, ok!(a.take_inputs()) => 1, ok!(b.take_inputs()) => 1);
+        shim::out_resolve(&input, &[], None);
+        eqs!(ok!(c.take_inputs()) => 0);
+        checks!(c.failed());
+        drop((a, b, parts));
+        eqs!(budget.used() => 3);
+        drop(c);
+        eqs!(budget.used() => 0);
+    }
+    #[test]
+    fn test_keep_plan_command_limit() {
+        use queue::{After, KeepPlan, KeepReason, BUDGET_COMMANDS, LANES};
+        let (cmd, why) = (ok!(ring::DecodedCmd::new_boxed()), (KeepReason::Barrier, 0));
+        let mut plan = KeepPlan::new([true; LANES]);
+        // Alternating lanes that wait for each other: one part per command.
+        for i in 0..BUDGET_COMMANDS {
+            let after = i.checked_sub(1).map(After::Part);
+            ok!(plan.keep(i % LANES, &cmd, None, why, after));
+        }
+        eqs!(plan.parts.len() => BUDGET_COMMANDS,
+            plan.keep(0, &cmd, None, why, None).err() => Some(EINVAL));
+    }
+    #[test]
     fn test_sksm_wn_claim_on_worker() {
         use queue::{consume_wait as w, wn_wait_on as on, ConsumeWait as W, WnWaitOn as O};
         const B: u64 = 2_000_000_000;
