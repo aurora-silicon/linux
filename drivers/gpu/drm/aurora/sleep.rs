@@ -365,7 +365,7 @@ pub(crate) enum PrepareAction {
     SkipNonFirmware,
     /// Armed firmware-driven sleep verified quiescent: register commit-time stop.
     ArmCommitStop { generation: u64 },
-    /// Already parked from a dark wake: keep GFX lowered for the next sleep.
+    /// Already parked from a dark wake: `.suspend_noirq` lowers GFX again for the next sleep.
     KeepParked,
 }
 
@@ -393,6 +393,8 @@ pub(crate) struct StageAController {
     restart_count: u64,
     epoch: u64,
     last_outcome: &'static str,
+    /// A parked GPU's domain was lowered again in `.suspend_noirq`.
+    relowered: bool,
 }
 
 impl StageAController {
@@ -404,6 +406,7 @@ impl StageAController {
             restart_count: 0,
             epoch: 0,
             last_outcome: "init",
+            relowered: false,
         }
     }
 
@@ -609,13 +612,18 @@ impl StageAController {
         }
     }
 
-    /// The domain could not be lowered again after a dark wake.
-    pub(crate) fn park_failed(&mut self) {
-        if matches!(self.state, StageAState::Stopped { .. }) {
-            let reason = "park_failed";
-            self.state = StageAState::FailedPinned { reason };
-            self.last_outcome = reason;
-        }
+    /// Called from `.suspend_noirq`: whether the domain of a GPU parked by a dark wake has to be
+    /// lowered again, because that wake raised it. The PMP has dropped the GPU's request by then.
+    pub(crate) fn begin_relower(&mut self, via_firmware: bool) -> bool {
+        self.relowered = via_firmware && matches!(self.state, StageAState::Stopped { .. });
+        self.relowered
+    }
+
+    /// Called from `.resume_noirq`, and when lowering failed: whether the domain has to be raised
+    /// here. After a real sleep the power controller raises it; after a refused one nobody does,
+    /// and the PMP is about to be handed the GPU's request again.
+    pub(crate) fn end_relower(&mut self, resumed_via_firmware: bool) -> bool {
+        core::mem::replace(&mut self.relowered, false) && !resumed_via_firmware
     }
 
     /// Roll back `Quiesced` if registering the commit-time stop hook failed in `.prepare`:
