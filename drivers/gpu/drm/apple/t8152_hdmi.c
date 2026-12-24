@@ -421,8 +421,11 @@ static int hdmi_port_activate(struct t8152_display *disp)
 	struct t8152_hdmi *hdmi = disp->phy_priv;
 	int ret;
 
-	if (hdmi->active)
+	if (hdmi->active) {
+		/* Another DCP may have had the port, and the PHY, since. */
+		hdmi_apb_update(hdmi, HDMI_SOURCE_SELECT, 0xf, disp->dp_source);
 		return 0;
+	}
 	ret = hdmi_power_up(disp, hdmi);
 	if (ret)
 		return ret;
