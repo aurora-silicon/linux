@@ -128,7 +128,8 @@ static bool dcp_hdmi_link_up(struct apple_dcp *dcp, bool early)
 		return false;
 
 	/* A Type-C display that borrowed this pipeline has its own HPD. */
-	return !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->active_typec_route) &&
+	return !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->s2r_fw_down) &&
+	       !READ_ONCE(dcp->active_typec_route) &&
 	       READ_ONCE(dcp->dptxport[0].enabled) &&
 	       READ_ONCE(dcp->dptxport[0].connected);
 }

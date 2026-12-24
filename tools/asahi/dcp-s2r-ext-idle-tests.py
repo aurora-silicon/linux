@@ -33,19 +33,17 @@ MUTATIONS: dict[str, tuple[str, str]] = {
     ),
     "skip-post-a500-idle": (
         "\tif (iomfb_wait_channels_idle(dcp, 100))\n"
-        "\t\tdev_warn(dcp->dev, \"firmware calls still in flight before idle\\n\");\n"
-        "\tapple_rtkit_poll(dcp->rtk);\n",
-        "\t/* mutation: skip post-A500 iomfb_wait_channels_idle */\n"
-        "\tapple_rtkit_poll(dcp->rtk);\n",
+        "\t\tdev_warn(dcp->dev, \"firmware calls still in flight before idle\\n\");\n",
+        "\t/* mutation: skip post-A500 iomfb_wait_channels_idle */\n",
     ),
     "retry-on-refusal": (
-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tret = dcp_s2r_ext_rtkit_sleep_stop(dcp, control);\n"
         "\tif (!ret)\n"
         "\t\treturn 0;\n",
-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tret = dcp_s2r_ext_rtkit_sleep_stop(dcp, control);\n"
         "\tif (ret && !READ_ONCE(dcp->crashed) &&\n"
         "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))\n"
-        "\t\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\t\tret = dcp_s2r_ext_rtkit_sleep_stop(dcp, control);\n"
         "\tif (!ret)\n"
         "\t\treturn 0;\n",
     ),
@@ -89,6 +87,7 @@ HARNESS = r"""
 
 typedef uint32_t u32;
 #define __iomem
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -137,6 +136,8 @@ struct apple_dcp {
 	uint8_t *coproc_reg;
 	bool s2r_fw_down;
 	bool s2r_stopped;
+	bool s2r_domains_up;
+	bool dpms_powered_off;
 	bool crashed;
 	bool active_typec_route;
 	bool typec_cable_connected;
@@ -702,7 +703,10 @@ def main() -> int:
     source = DCP_C.read_text()
     extracted = "\n\n".join(
         [
+            function(source, "dcp_s2r_ext_quiesce_endpoints_opts"),
             function(source, "dcp_s2r_ext_quiesce_endpoints"),
+            function(source, "dcp_s2r_ext_rtkit_sleep_stop"),
+            function(source, "dcp_s2r_ext_idle_stop_locked"),
             function(source, "dcp_s2r_ext_idle_stop"),
             function(source, "dcp_s2r_ext_dptx_settle"),
             function(source, "dcp_s2r_ext_suspend"),

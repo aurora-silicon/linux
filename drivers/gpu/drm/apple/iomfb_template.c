@@ -3902,7 +3902,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		hdmi_replug = dcp_hdmi_replugged(dcp);
 	/* The firmware acted on a display change (dcp_typec_fw_display()). */
 	dcp_typec_fw_hotplug(dcp, !!(*connected));
-	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
+	if ((dcp_is_typec_output(dcp) || dcp->hdmi_hpd) && *connected && dcp->nr_modes)
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 
 	/* A firmware HPD loss can bypass disconnected_hpd_event(), for
@@ -3932,7 +3932,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	 * then makes wlroots replace the output, which powers the CRTC off and
 	 * on again, and the next wake does the same, forever.
 	 */
-	if (*connected && dcp_is_typec_output(dcp) && !poweron_hpd &&
+	if (*connected &&
+	    (dcp_is_typec_output(dcp) ||
+	     (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_crtc_off))) &&
+	    !poweron_hpd &&
 	    !READ_ONCE(dcp->mode_state.valid) &&
 	    !READ_ONCE(dcp->mode_state.changing)) {
 		dcp->swap_watchdog_retrains = 0;

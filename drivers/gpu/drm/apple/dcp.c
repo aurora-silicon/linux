@@ -5476,6 +5476,7 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 
+	KUNIT_STATIC_STUB_REDIRECT(disconnected_hpd_event, con);
 	if (!con)
 		return;
 
@@ -7807,6 +7808,10 @@ static bool dcp_h17g_panel(struct apple_dcp *dcp)
 }
 
 static bool dcp_t6041_dpms_capable(struct apple_dcp *dcp);
+static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
+static int dcp_ext_dpms_wake(struct apple_dcp *dcp, bool reinit_hdmi, bool enable_irq);
+static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp);
+static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *dcp);
 static bool dcp_dpms_power_off(struct apple_dcp *dcp);
 static bool dcp_dpms_power_on(struct apple_dcp *dcp);
 static void dcp_s2r_prewarm_work(struct work_struct *work);
@@ -7917,6 +7922,12 @@ int dcp_poweron(struct platform_device *pdev)
 
 	dcp_ext_hold(dcp);
 
+	ret = dcp_ext_dpms_wake(dcp, true, false);
+	if (ret) {
+		dcp_ext_release(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		return ret;
+	}
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret) {
 		dcp_ext_release(dcp);
@@ -7925,6 +7936,7 @@ int dcp_poweron(struct platform_device *pdev)
 	}
 	ret = dcp_fabric_pmp_crtc_on(dcp);
 	if (ret) {
+		dcp_s2r_hdmi_irq_enable(dcp);
 		dcp_ext_release(dcp);
 		return ret;
 	}
@@ -8059,15 +8071,40 @@ int dcp_poweron(struct platform_device *pdev)
 			WRITE_ONCE(dcp->typec_poweron_hpd, false);
 		}
 	} else if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+		bool dpms_disconnected = xchg(&dcp->hdmi_dpms_disconnected, false);
+		int hpd = dcp_fixed_hdmi_hpd_level(dcp);
+		bool connected = hpd > 0;
+
+		if (hpd < 0)
+			dev_warn(dcp->dev, "%s: failed to read DP2HDMI HPD: %d\n",
+				 __func__, hpd);
+		else
+			dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n",
+				 __func__, connected);
 
 		/* A yielded hybrid is about to take a Type-C display. */
 		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
 			/* The converter may blink HPD as it powers up now. */
 			dcp_hdmi_powered_on(dcp);
-			dcp_dptx_connect(dcp, 0);
+			if (dpms_disconnected) {
+				/* the modeset of this commit follows, see dcpep_cb_hotplug() */
+				WRITE_ONCE(dcp->typec_poweron_hpd, true);
+				ret = dcp_dptx_connect(dcp, 0);
+				if (!ret && !dcp_wait_hdmi_hpd_ready(dcp))
+					dev_warn(dcp->dev,
+						 "HDMI IOMFB hotplug not ready on wake\n");
+				WRITE_ONCE(dcp->typec_poweron_hpd, false);
+			} else {
+				dcp_dptx_connect(dcp, 0);
+			}
+		} else if (dpms_disconnected && hpd == 0) {
+			if (dcp->connector)
+				disconnected_hpd_event(dcp->connector);
+			dcp_fabric_hdmi_converter_idle(dcp);
+			dcp_s2r_hdmi_irq_enable(dcp);
+			return 0;
 		}
+		dcp_s2r_hdmi_irq_enable(dcp);
 	}
 
 	if (READ_ONCE(dcp->crashed))
@@ -8435,13 +8472,16 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 			dcp_dptx_disconnect(dcp, 1);
 		}
 	} else if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-		if (!connected) {
+		int hpd = dcp_fixed_hdmi_hpd_level(dcp);
+
+		if (hpd == 0) {
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
 			if (dcp->t6041_ext_idle)
 				dcp_ext_idle_kick(dcp);
+		} else if (hpd > 0 && !READ_ONCE(dcp->active_typec_route)) {
+			dcp_dpms_power_off(dcp);
 		}
 	}
 	return stop_confirmed;
@@ -9583,8 +9623,12 @@ static void dcp_release_fixed_route(void *data)
 	dcp->typec_mux = NULL;
 }
 
-VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
+static void dcp_disable_typec_work_opts(struct apple_dcp *dcp,
+					bool release_cable,
+					bool sync_peer_recall)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_disable_typec_work_opts, dcp,
+				   release_cable, sync_peer_recall);
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		dcp->typec_work_enabled = false;
 		if (release_cable) {
@@ -9636,13 +9680,23 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	}
 	disable_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
 	disable_delayed_work_sync(&dcp->hybrid_wq);
-	disable_delayed_work_sync(&dcp->peer_recall_wq);
+	if (sync_peer_recall)
+		disable_delayed_work_sync(&dcp->peer_recall_wq);
+	else
+		disable_delayed_work(&dcp->peer_recall_wq);
 	disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 	dcp_fabric_pmp_stop(dcp, release_cable ? "driver unbind" : "work disabled");
 }
 
+VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_disable_typec_work, dcp, release_cable);
+	dcp_disable_typec_work_opts(dcp, release_cable, true);
+}
+
 VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_enable_typec_work, dcp);
 	enable_delayed_work(&dcp->typec_reconnect_wq);
 	enable_delayed_work(&dcp->placeholder_edid_wq);
 	enable_delayed_work(&dcp->typec_relink_wq);
@@ -10712,6 +10766,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	 * dcp_platform_shutdown(): keep already idle-off external DCPs powered
 	 * down instead of booting their firmware only to tear it back down.
 	 */
+	if (system_state == SYSTEM_RUNNING && dcp->dpms_powered_off &&
+	    dcp_s2r_ext_capable(dcp))
+		dcp_ext_dpms_wake(dcp, false, false);
 	dcp_ext_idle_close(dcp, dcp_unbind_wakes_ext_idle(dcp));
 	dcp_hdcp_fini(dcp);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
@@ -10808,8 +10865,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 			dcp->drm_retained = true;
 		}
 		/* Its handler talks to the session this unbind leaves behind. */
-		if (dcp->hdmi_hpd_irq)
+		if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled)
 			disable_irq(dcp->hdmi_hpd_irq);
+		dcp->s2r_hdmi_irq_disabled = false;
 		disable_delayed_work_sync(&dcp->peer_recall_wq);
 		/* Its power-down releases the port over that session too. */
 		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
@@ -10851,8 +10909,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		return;
 	}
 
-	if (dcp->hdmi_hpd_irq)
+	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled)
 		disable_irq(dcp->hdmi_hpd_irq);
+	dcp->s2r_hdmi_irq_disabled = false;
 
 	dcp_disable_typec_work(dcp, true);
 	/* RTKit is released after this unbind callback, and can still deliver
@@ -12698,9 +12757,12 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 		cancel_delayed_work_sync(&dcp->dpms_ext_wq);
 		dcp_hdmi_off_hold_stop(dcp);
-		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
-		    dcp->dpms_powered_off)
-			dcp_dpms_power_on(dcp);
+		if (system_state == SYSTEM_RUNNING && dcp->dpms_powered_off) {
+			if (dcp->sleep_host_stop)
+				dcp_dpms_power_on(dcp);
+			else if (dcp_s2r_ext_capable(dcp))
+				dcp_ext_dpms_wake(dcp, false, false);
+		}
 		dcp_ext_idle_close(dcp, true);
 	}
 	/* Registration pins callback/provider lifetimes until same-task scope end. */
@@ -13472,6 +13534,7 @@ static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
 	struct device *dart;
 	bool busy = false;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audio_dma_busy, dcp);
 	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
 		audio = of_graph_get_remote_port_parent(ep);
 		if (!audio)
@@ -13999,6 +14062,7 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 
 static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_hdmi_irq_disable, dcp);
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
 		disable_irq(dcp->hdmi_hpd_irq);
 		dcp->s2r_hdmi_irq_disabled = true;
@@ -14007,9 +14071,24 @@ static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 
 static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_hdmi_irq_enable, dcp);
 	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
 		dcp->s2r_hdmi_irq_disabled = false;
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	}
+}
+
+/*
+ * Unmask hdmi_hpd_irq without calling dcp_fabric_hdmi_resume(), for wake
+ * callers that may already hold dcp_typec_fabric_lock (such as
+ * dcp_typec_route_take()).
+ */
+static void dcp_s2r_hdmi_irq_unmask(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_hdmi_irq_unmask, dcp);
+	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
+		dcp->s2r_hdmi_irq_disabled = false;
+		enable_irq(dcp->hdmi_hpd_irq);
 	}
 }
 
@@ -14106,6 +14185,7 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_pmc_preflight, dcp);
 	if (dcp->s2r_pmc_off)
 		return 0;
 	ret = apple_pmc_interface_consumer_check(dcp->dev);
@@ -14186,6 +14266,7 @@ static int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
 	bool prev_crtc_off = false;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);
 	if (dcp_is_retained_external(dcp))
 		return dcp_external_disconnect(dcp, false);
 
@@ -14217,7 +14298,7 @@ err_restore:
 	return ret;
 }
 
-static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
+static void dcp_s2r_ext_quiesce_endpoints_opts(struct apple_dcp *dcp, bool flush_hotplug)
 {
 	struct apple_connector *con = READ_ONCE(dcp->connector);
 	struct apple_connector *port = READ_ONCE(dcp->typec_connector);
@@ -14227,10 +14308,14 @@ static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	};
 	unsigned int i;
 
-	if (con)
-		flush_work(&con->hotplug_wq);
-	if (port && port != con)
-		flush_work(&port->hotplug_wq);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_quiesce_endpoints_opts, dcp, flush_hotplug);
+
+	if (flush_hotplug) {
+		if (con)
+			flush_work(&con->hotplug_wq);
+		if (port && port != con)
+			flush_work(&port->hotplug_wq);
+	}
 
 	apple_rtkit_poll(dcp->rtk);
 	apple_rtkit_flush_rx(dcp->rtk);
@@ -14243,7 +14328,20 @@ static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 		dev_warn(dcp->dev, "firmware calls still in flight before A500\n");
 }
 
-static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
+static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
+{
+	dcp_s2r_ext_quiesce_endpoints_opts(dcp, true);
+}
+
+static int dcp_s2r_ext_rtkit_sleep_stop(struct apple_dcp *dcp, void __iomem *control)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_rtkit_sleep_stop, dcp, control);
+	apple_rtkit_poll(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+	return apple_rtkit_sleep_stop(dcp->rtk, control);
+}
+
+static int dcp_s2r_ext_idle_stop_locked(struct apple_dcp *dcp, bool *still_running)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	void __iomem *status = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS;
@@ -14251,12 +14349,13 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 	bool running;
 	int ret;
 
+	if (still_running)
+		*still_running = false;
+
 	/* Firmware callbacks and log counters after A500 must be answered before idle. */
 	usleep_range(5000, 6000);
 	if (iomfb_wait_channels_idle(dcp, 100))
 		dev_warn(dcp->dev, "firmware calls still in flight before idle\n");
-	apple_rtkit_poll(dcp->rtk);
-	apple_rtkit_flush_rx(dcp->rtk);
 
 	/*
 	 * Do not retry apple_rtkit_sleep_stop() on failure: if AP idle was
@@ -14265,7 +14364,7 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 	 * ("Invalid AP power"). Fall straight into the undo path while the
 	 * firmware is still alive (matching dcp_s2r_quiesce()).
 	 */
-	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
+	ret = dcp_s2r_ext_rtkit_sleep_stop(dcp, control);
 	if (!ret)
 		return 0;
 
@@ -14275,7 +14374,6 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 		  (ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
 	dev_err(dcp->dev, "firmware did not go idle: %d, control %#x status %#x\n",
 		ret, ctrl, stat);
-	dcp_typec_route_unpark(dcp);
 	if (running) {
 		/*
 		 * Refused while the CPU still runs: leave the firmware alive
@@ -14284,11 +14382,8 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 		 */
 		dcp_s2r_idle_undo(dcp);
 		iomfb_pause_presentation(dcp, false);
-		dcp_enable_typec_work(dcp);
-		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
-		    !READ_ONCE(dcp->active_typec_route))
-			dcp_fixed_hdmi_reconnect(dcp, false);
-		dcp_s2r_hdmi_irq_enable(dcp);
+		if (still_running)
+			*still_running = true;
 		dev_warn(dcp->dev, "external firmware left running after refused idle\n");
 		return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
 	}
@@ -14296,6 +14391,26 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->crashed, true);
 	/* Keep typec work and hdmi_hpd_irq disabled while firmware is crashed. */
 	return ret == -ETIMEDOUT ? -EBUSY : ret;
+}
+
+static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
+{
+	bool running = false;
+	int ret;
+
+	ret = dcp_s2r_ext_idle_stop_locked(dcp, &running);
+	if (!ret)
+		return 0;
+
+	dcp_typec_route_unpark(dcp);
+	if (running) {
+		dcp_enable_typec_work(dcp);
+		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+		    !READ_ONCE(dcp->active_typec_route))
+			dcp_fixed_hdmi_reconnect(dcp, false);
+		dcp_s2r_hdmi_irq_enable(dcp);
+	}
+	return ret;
 }
 
 static bool dcp_ext_idle_failed_dark_locked(struct apple_dcp *dcp)
@@ -14352,6 +14467,7 @@ static void dcp_s2r_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline, con
 	unsigned int i;
 	int busy;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_dptx_settle, dcp, deadline, when);
 	for (;;) {
 		apple_rtkit_poll(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
@@ -14390,6 +14506,20 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	if (dcp_ext_idle_failed_dark(dcp)) {
 		dcp_s2r_hdmi_irq_disable(dcp);
 		dcp_s2r_stop_failed_start(dcp);
+		dcp->s2r_stopped = true;
+		dcp_pmc_forget(dcp);
+		device_set_wakeup_path(dcp->dev);
+		return 0;
+	}
+
+	/*
+	 * Already stopped and powered down by fixed-HDMI DPMS off: its DART
+	 * streams are stopped and dark behind powered-off display domains, so
+	 * do not touch DART registers here.
+	 */
+	if (dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down) &&
+	    !dcp->s2r_domains_up) {
+		dcp_s2r_hdmi_irq_disable(dcp);
 		dcp->s2r_stopped = true;
 		dcp_pmc_forget(dcp);
 		device_set_wakeup_path(dcp->dev);
@@ -15208,6 +15338,7 @@ static int dcp_s2r_ext_domains_off(struct apple_dcp *dcp)
 	void __iomem *ps = NULL, *pmc = NULL;
 	int ret = -ENODEV;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_domains_off, dcp);
 	if (dcp_s2r_ext_by_layout(dcp))
 		return dcp_s2r_domains_off(dcp);
 
@@ -15553,6 +15684,7 @@ VISIBLE_IF_KUNIT void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 				gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 		}
 		dcp_fixed_hdmi_reconnect(dcp, false);
+		WRITE_ONCE(dcp->hdmi_dpms_disconnected, false);
 		/* Powered up above, display or not: down again if none is attached. */
 		dcp_fabric_hdmi_converter_idle(dcp);
 	}
@@ -15646,7 +15778,7 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "dark wake: firmware and panel stay off\n");
 	}
 	/* DCPEXT too, its crossbar output parked: dcp_s2r_dark_finish() if no resume follows. */
-	if (pm_dark_wake() && dcp_s2r_ext_capable(dcp)) {
+	if (pm_dark_wake() && dcp_s2r_ext_capable(dcp) && !dcp->dpms_powered_off) {
 		dcp->s2r_dark_held = true;
 		dev_info(dcp->dev, "dark wake: firmware and output stay off\n");
 		return 0;
@@ -15654,6 +15786,10 @@ static int dcp_s2r_resume(struct apple_dcp *dcp)
 	dcp->s2r_dark_held = false;
 	/* Off by DPMS before the sleep: DPMS on, or this wake, brings it back. */
 	if (dcp->dpms_powered_off) {
+		if (dcp_s2r_ext_capable(dcp)) {
+			dcp_s2r_put_darts(dcp);
+			return 0;
+		}
 		/* Off after a refused idle, its power may be on: DPMS on needs it lowered. */
 		if (!real)
 			dcp_s2r_refused_domains_off(dcp);
@@ -15819,6 +15955,9 @@ static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
 	if (dcp->t6041_ext_idle && dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
 	if (dcp_ext_idle_failed_dark_locked(dcp))
+		return 0;
+	if (dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down) &&
+	    !dcp->s2r_domains_up && dcp->ext_idle_state == DCP_EXT_IDLE_ON)
 		return 0;
 	if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON)
 		return dcp->ext_idle_err ?: -EIO;
@@ -16161,26 +16300,398 @@ err_latch_fail:
 	WRITE_ONCE(dcp->crashed, true);
 }
 
+static void dcp_ext_dpms_reinit_hdmi(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_ext_dpms_reinit_hdmi, dcp);
+	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
+	    READ_ONCE(dcp->active_typec_route))
+		return;
+	if (dcp->external_native || dcp->fixed_phy) {
+		dcp_fabric_hdmi_reinit(dcp, "after DPMS off");
+	} else {
+		if (dcp->hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
+		if (dcp->dp2hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	}
+}
+
+static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_wait_hdmi_hpd_ready, dcp);
+	return wait_for_completion_timeout(&dcp->typec_iomfb_hpd_ready,
+					   msecs_to_jiffies(3000));
+}
+
+static int dcp_ext_dpms_wake_hw_locked(struct apple_dcp *dcp)
+{
+	ktime_t start = ktime_get();
+	int ret;
+
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	if (!dcp->dpms_powered_off || !READ_ONCE(dcp->s2r_fw_down)) {
+		dcp->dpms_powered_off = false;
+		return 0;
+	}
+
+	dcp_s2r_find_darts(dcp);
+	ret = dcp_s2r_ext_start(dcp, true);
+	dcp_s2r_put_darts(dcp);
+	if (ret) {
+		if (dcp->s2r_domains_up)
+			dcp->dpms_powered_off = false;
+		WRITE_ONCE(dcp->crashed, true);
+		dev_err(dcp->dev, "DPMS: external display power-on failed: %d\n", ret);
+		return ret;
+	}
+
+	dcp->dpms_powered_off = false;
+	WRITE_ONCE(dcp->crashed, false);
+	dcp->s2r_crash_forgotten = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	iomfb_pause_presentation(dcp, false);
+	dev_dbg(dcp->dev, "DPMS: external display powered on in %lld ms\n",
+		ktime_ms_delta(ktime_get(), start));
+	return 0;
+}
+
+static int dcp_ext_dpms_wake(struct apple_dcp *dcp, bool reinit_hdmi, bool enable_irq)
+{
+	bool woke = false;
+	int ret = 0;
+
+	if (!dcp || !dcp->ext_idle_initialized || !dcp_s2r_ext_capable(dcp))
+		return 0;
+
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		if (dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down)) {
+			ret = dcp_ext_dpms_wake_hw_locked(dcp);
+			if (ret)
+				return ret;
+			woke = true;
+		}
+	}
+	if (!woke)
+		return 0;
+
+	if (!READ_ONCE(dcp->typec_work_enabled))
+		dcp_enable_typec_work(dcp);
+	if (reinit_hdmi)
+		dcp_ext_dpms_reinit_hdmi(dcp);
+	if (enable_irq)
+		dcp_s2r_hdmi_irq_enable(dcp);
+	return 0;
+}
+
+/*
+ * Fixed-HDMI external DCPs with a known stop/start power sequence (such as
+ * T8132/T8142/T8112/T6000/T6020 on fw 27.2) can power down their firmware and
+ * display domains on DPMS off without suspend, then warm-restart and reconnect
+ * HDMI on DPMS on. Type-C outputs and active Type-C borrows keep their own
+ * link and idle lifecycle.
+ */
+static bool dcp_ext_hdmi_dpms_capable(struct apple_dcp *dcp)
+{
+	return dcp_s2r_ext_capable(dcp) &&
+	       !dcp_is_retained_external(dcp) &&
+	       !dcp_is_typec_output(dcp) &&
+	       dcp->hdmi_hpd &&
+	       !READ_ONCE(dcp->active_typec_route);
+}
+
+static bool dcp_ext_hdmi_dpms_power_cycles(struct apple_dcp *dcp)
+{
+	if (!dcp_ext_hdmi_dpms_capable(dcp))
+		return false;
+	return pm_suspend_target_state == PM_SUSPEND_ON ||
+	       !pm_suspend_via_firmware();
+}
+
+static bool dcp_ext_dpms_peer_busy(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->peer_reserved) ||
+	       READ_ONCE(dcp->peer_owner) ||
+	       READ_ONCE(dcp->peer_recalled) ||
+	       work_busy(&dcp->peer_recall_wq.work);
+}
+
+static bool dcp_ext_dpms_power_off_locked(struct apple_dcp *dcp,
+					  bool *dptx_withdrawn,
+					  bool *reinit_hdmi,
+					  bool *need_unwind)
+{
+	ktime_t start = ktime_get();
+	ktime_t settle;
+	bool disp_dart_dark = false;
+	bool dcp_dart_dark = false;
+	bool still_running = false;
+	int ret;
+
+	guard(mutex)(&dcp->ext_idle_lock);
+
+	if (dcp->dpms_powered_off || READ_ONCE(dcp->s2r_fw_down))
+		return true;
+
+	if (!dcp_ext_hdmi_dpms_power_cycles(dcp) ||
+	    READ_ONCE(dcp->hdmi_yielded) ||
+	    READ_ONCE(dcp->crashed) ||
+	    IS_ERR_OR_NULL(dcp->rtk) ||
+	    dcp->ext_idle_state != DCP_EXT_IDLE_ON ||
+	    dcp->ext_idle_audio_users ||
+	    dcp_ext_dpms_peer_busy(dcp) ||
+	    dcp_audio_dma_busy(dcp)) {
+		*need_unwind = true;
+		return false;
+	}
+
+	ret = dcp_s2r_pmc_preflight(dcp);
+	if (ret) {
+		*need_unwind = true;
+		return false;
+	}
+
+	settle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);
+	dcp_s2r_ext_dptx_settle(dcp, settle, "before DPMS withdrawal");
+	ret = dcp_s2r_ext_disconnect(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "DPMS: HDMI link withdrawal failed: %d\n", ret);
+		*need_unwind = true;
+		return false;
+	}
+	*dptx_withdrawn = true;
+	dcp_s2r_ext_dptx_settle(dcp, settle, "after DPMS withdrawal");
+
+	dcp_drain_for_sleep_opts(dcp, false);
+	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	iomfb_pause_presentation(dcp, true);
+	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
+		iomfb_pause_presentation(dcp, false);
+		dev_warn(dcp->dev, "DPMS: display updates still pending, keeping firmware up\n");
+		*need_unwind = true;
+		return false;
+	}
+
+	/*
+	 * Runs under DRM modeset locks during CRTC disable: never flush
+	 * connector->hotplug_wq, which takes mode_config.mutex.
+	 */
+	dcp_s2r_ext_quiesce_endpoints_opts(dcp, false);
+	if (dcp->hdmi_off_ready)
+		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	dcp_edr_tick_stop(dcp);
+
+	dcp_s2r_find_darts(dcp);
+	if (!dcp->s2r_dcp_dart) {
+		dcp_s2r_put_darts(dcp);
+		iomfb_pause_presentation(dcp, false);
+		*need_unwind = true;
+		return false;
+	}
+
+	if (dcp->s2r_disp_dart) {
+		ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, true);
+		if (ret) {
+			int un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
+
+			dcp_s2r_put_darts(dcp);
+			if (un_ret) {
+				dev_err(dcp->dev,
+					"DPMS: display DART reopen failed: %d\n", un_ret);
+				WRITE_ONCE(dcp->crashed, true);
+			} else {
+				iomfb_pause_presentation(dcp, false);
+				*need_unwind = true;
+			}
+			return false;
+		}
+		disp_dart_dark = true;
+	}
+
+	ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
+	if (ret) {
+		int un_ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
+
+		if (disp_dart_dark)
+			un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
+		dcp_s2r_put_darts(dcp);
+		if (un_ret) {
+			dev_err(dcp->dev, "DPMS: DART reopen failed: %d\n", un_ret);
+			WRITE_ONCE(dcp->crashed, true);
+		} else {
+			iomfb_pause_presentation(dcp, false);
+			*need_unwind = true;
+		}
+		return false;
+	}
+	dcp_dart_dark = true;
+
+	ret = dcp_s2r_500(dcp);
+	if (ret) {
+		int un_ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
+
+		if (disp_dart_dark)
+			un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
+		dcp_s2r_put_darts(dcp);
+		if (ret == -ENOMEM && !un_ret) {
+			iomfb_pause_presentation(dcp, false);
+			*need_unwind = true;
+		} else {
+			dev_err(dcp->dev, "DPMS: no reply to A500: %d\n", ret);
+			WRITE_ONCE(dcp->crashed, true);
+		}
+		return false;
+	}
+
+	ret = dcp_s2r_ext_idle_stop_locked(dcp, &still_running);
+	if (ret) {
+		int un_ret = 0;
+
+		if (dcp_dart_dark)
+			un_ret = dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
+		if (disp_dart_dark)
+			un_ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
+		dcp_s2r_put_darts(dcp);
+		if (still_running && !un_ret) {
+			*need_unwind = true;
+		} else {
+			if (un_ret)
+				dev_err(dcp->dev,
+					"DPMS: DART reopen failed after refused idle: %d\n",
+					un_ret);
+			WRITE_ONCE(dcp->crashed, true);
+		}
+		return false;
+	}
+
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	ret = dcp_s2r_stop_streams(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "DPMS: DART stream stop failed: %d\n", ret);
+		if (!dcp->hw.s2r_disp_dart_with_dcp && disp_dart_dark)
+			dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
+		dcp_s2r_put_darts(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		return false;
+	}
+
+	ret = dcp_s2r_ext_domains_off(dcp);
+	dcp_pmc_forget(dcp);
+	if (ret) {
+		dev_warn(dcp->dev,
+			 "DPMS: external domain power-off failed (%d), restarting\n", ret);
+		ret = dcp_s2r_ext_cycle(dcp);
+		dcp_s2r_put_darts(dcp);
+		if (ret) {
+			WRITE_ONCE(dcp->crashed, true);
+			return false;
+		}
+		WRITE_ONCE(dcp->s2r_fw_down, false);
+		WRITE_ONCE(dcp->crashed, false);
+		dcp->s2r_crash_forgotten = false;
+		iomfb_pause_presentation(dcp, false);
+		*reinit_hdmi = true;
+		*need_unwind = true;
+		return false;
+	}
+
+	dcp_s2r_put_darts(dcp);
+	dcp->dpms_powered_off = true;
+	WRITE_ONCE(dcp->hdmi_dpms_disconnected, true);
+	reinit_completion(&dcp->typec_iomfb_hpd_ready);
+	dev_dbg(dcp->dev, "DPMS: external display powered off in %lld ms\n",
+		ktime_ms_delta(ktime_get(), start));
+	return true;
+}
+
+static bool dcp_ext_dpms_power_off(struct apple_dcp *dcp)
+{
+	bool work_disabled = false;
+	bool dptx_withdrawn = false;
+	bool reinit_hdmi = false;
+	bool need_unwind = false;
+	bool powered_off;
+
+	if (!dcp_ext_hdmi_dpms_power_cycles(dcp) ||
+	    !dcp->ext_idle_initialized ||
+	    READ_ONCE(dcp->hdmi_yielded) ||
+	    READ_ONCE(dcp->crashed) ||
+	    IS_ERR_OR_NULL(dcp->rtk) ||
+	    dcp_ext_dpms_peer_busy(dcp) ||
+	    dcp->dpms_powered_off ||
+	    READ_ONCE(dcp->s2r_fw_down))
+		return dcp->dpms_powered_off || READ_ONCE(dcp->s2r_fw_down);
+
+	/*
+	 * Stop HDMI/Type-C workers and HPD IRQ outside ext_idle_lock so
+	 * dcp_typec_fabric_lock -> ext_idle_lock stays acyclic. Keep
+	 * peer_recall_wq non-sync because it acquires DRM modeset locks.
+	 */
+	if (READ_ONCE(dcp->typec_work_enabled)) {
+		dcp_disable_typec_work_opts(dcp, false, false);
+		work_disabled = true;
+	}
+	dcp_s2r_hdmi_irq_disable(dcp);
+
+	powered_off = dcp_ext_dpms_power_off_locked(dcp, &dptx_withdrawn,
+						    &reinit_hdmi, &need_unwind);
+	if (need_unwind) {
+		if (work_disabled)
+			dcp_enable_typec_work(dcp);
+		if (reinit_hdmi)
+			dcp_ext_dpms_reinit_hdmi(dcp);
+		if (dptx_withdrawn)
+			dcp_fixed_hdmi_reconnect(dcp, false);
+		dcp_fabric_hdmi_converter_idle(dcp);
+		dcp_s2r_hdmi_irq_enable(dcp);
+		return false;
+	}
+
+	return powered_off;
+}
+
 static int dcp_ext_idle_wake_internal(struct apple_dcp *dcp, bool pin_audio)
 {
+	bool dpms_woke = false;
 	int ret;
 
 	if (!dcp || !dcp->ext_idle_initialized)
 		return 0;
-	guard(mutex)(&dcp->ext_idle_lock);
-	dcp->ext_idle_armed = false;
-	cancel_delayed_work(&dcp->ext_idle_wq);
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_CLOSED)
-		return -ENODEV;
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
-		return dcp->ext_idle_err ?: -EIO;
-	if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
-		ret = dcp_ext_idle_wake_locked(dcp);
-		if (ret)
-			return ret;
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		dcp->ext_idle_armed = false;
+		cancel_delayed_work(&dcp->ext_idle_wq);
+		if (dcp->ext_idle_state == DCP_EXT_IDLE_CLOSED)
+			return -ENODEV;
+		if (dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
+			return dcp->ext_idle_err ?: -EIO;
+		if (dcp->dpms_powered_off && READ_ONCE(dcp->s2r_fw_down) &&
+		    dcp_s2r_ext_capable(dcp)) {
+			ret = dcp_ext_dpms_wake_hw_locked(dcp);
+			if (ret)
+				return ret;
+			dpms_woke = true;
+		} else if (dcp->ext_idle_state != DCP_EXT_IDLE_ON) {
+			ret = dcp_ext_idle_wake_locked(dcp);
+			if (ret)
+				return ret;
+		}
+		if (pin_audio)
+			dcp->ext_idle_audio_users++;
 	}
-	if (pin_audio)
-		dcp->ext_idle_audio_users++;
+	if (dpms_woke) {
+		if (!READ_ONCE(dcp->typec_work_enabled))
+			dcp_enable_typec_work(dcp);
+		if (pin_audio) {
+			dcp_ext_dpms_reinit_hdmi(dcp);
+			dcp_s2r_hdmi_irq_enable(dcp);
+		} else {
+			/*
+			 * Callers such as dcp_typec_route_take() may hold
+			 * dcp_typec_fabric_lock, so unmask without calling
+			 * dcp_fabric_hdmi_resume().
+			 */
+			dcp_s2r_hdmi_irq_unmask(dcp);
+		}
+	}
 	return 0;
 }
 
@@ -16743,6 +17254,12 @@ static void dcp_dpms_ext_work(struct work_struct *work)
 
 static bool dcp_dpms_power_off(struct apple_dcp *dcp)
 {
+	if (dcp_ext_hdmi_dpms_capable(dcp))
+		return dcp_ext_dpms_power_off(dcp);
+	if (dcp->hw.external_processor || dcp_s2r_primary_external(dcp) ||
+	    dcp->hdmi_hpd)
+		return false;
+
 	flush_work(&dcp->s2r_prewarm_work);
 	cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
 	cancel_delayed_work_sync(&dcp->dpms_ext_wq);
@@ -17653,12 +18170,17 @@ static int dcp_platform_suspend(struct device *dev)
 		return ret;
 	}
 	if (pm_suspend_via_firmware() && dcp_s2r_ext_capable(dcp)) {
-		int ret = dcp_fabric_pmp_assert(dcp, "system suspend");
+		bool dpms_dark = dcp->dpms_powered_off &&
+				 READ_ONCE(dcp->s2r_fw_down) &&
+				 !dcp->s2r_domains_up;
+		int ret = 0;
 
+		if (!dpms_dark)
+			ret = dcp_fabric_pmp_assert(dcp, "system suspend");
 		if (ret)
 			return ret;
 		ret = dcp_s2r_ext_suspend(dcp);
-		if (ret)
+		if (ret && !dpms_dark)
 			dcp_fabric_pmp_idle(dcp);
 		return ret;
 	}
@@ -17667,6 +18189,12 @@ static int dcp_platform_suspend(struct device *dev)
 
 		if (idle_ret)
 			return idle_ret;
+	}
+	if (dcp_s2r_ext_capable(dcp) && dcp->dpms_powered_off &&
+	    READ_ONCE(dcp->s2r_fw_down) && !dcp->s2r_domains_up) {
+		dcp->s2r_dpms_s2idle = true;
+		device_set_wakeup_path(dev);
+		return 0;
 	}
 	/*
 	 * A firmware-27 external display processor that none of the stops above took: a deep
@@ -18062,6 +18590,10 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->s2r_stopped) {
 		dcp_fabric_pmp_resume(dcp);
 		return dcp_s2r_resume(dcp);
+	}
+	if (dcp->s2r_dpms_s2idle) {
+		dcp->s2r_dpms_s2idle = false;
+		return 0;
 	}
 
 	/* The converter first, so that it is up by the time HPD is sampled below. */

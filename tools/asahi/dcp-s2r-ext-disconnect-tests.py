@@ -34,8 +34,8 @@ MUTATIONS = {
     ),
     # Old bug: route every s2r_ext pipe through dcp_external_disconnect().
     "always-external": (
-        "\tret = dcp_s2r_ext_disconnect(dcp);\n",
-        "\tret = dcp_external_disconnect(dcp, false);\n",
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n\tret = dcp_s2r_ext_disconnect(dcp);\n",
+        "\tdcp_s2r_ext_dptx_settle(dcp, settle, \"before the withdrawal\");\n\tret = dcp_external_disconnect(dcp, false);\n",
     ),
     # Cap firmware-27 HPD-low wait at 1 s instead of DCP_V27_EXT_WITHDRAW_MS.
     "short-timeout": (
@@ -59,8 +59,8 @@ MUTATIONS = {
     ),
     # Bypass retained-external routing for H17P.
     "skip-retained": (
-        "\tbool set_crtc_off = false;\n\tbool prev_crtc_off = false;\n\tint ret;\n\n\tif (dcp_is_retained_external(dcp))\n\t\treturn dcp_external_disconnect(dcp, false);\n",
-        "\tbool set_crtc_off = false;\n\tbool prev_crtc_off = false;\n\tint ret;\n",
+        "\tKUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);\n\tif (dcp_is_retained_external(dcp))\n\t\treturn dcp_external_disconnect(dcp, false);\n",
+        "\tKUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);\n",
     ),
     # Ignore tiled split port 1 during sleep link withdrawal.
     "skip-split": (
@@ -96,6 +96,7 @@ HARNESS = r"""
 #include <string.h>
 
 typedef uint32_t u32;
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define MSEC_PER_SEC 1000U
