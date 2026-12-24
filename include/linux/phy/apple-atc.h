@@ -245,7 +245,8 @@ int apple_t6040_atcphy_sleep_result(struct phy *usb2_phy);
  * routed: USB2 on, and USB3 up if it ran before the sleep. May sleep for the coprocessor's
  * boot. USB3 that doesn't come up leaves the port at USB2, as at a start of the host, and
  * is not an error. An error is USB2's, and leaves the controller out of reset for a restart
- * of the host.
+ * of the host. Success consumes the reset result, so a refused second suspend
+ * before finish reports no reset.
  */
 int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy);
 
