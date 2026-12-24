@@ -16,6 +16,7 @@ use kernel::mm::Mm;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::time::Delta;
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
@@ -27,7 +28,7 @@ use crate::fence::{
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
-use crate::vm::Vm;
+use crate::vm::{OpenPairStep, Vm};
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
@@ -255,8 +256,8 @@ impl Drop for QuotaClaim {
     }
 }
 
-type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
-type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
+pub(crate) type Queues = Arc<Mutex<KVec<Arc<Queue>>>>;
+pub(crate) type Candidates = Arc<Mutex<KVec<(Arc<Vm>, Queues)>>>;
 
 /// A scan borrows the list, but closing the file must still destroy its
 /// queues on the closing task, outside the list lock.
@@ -357,6 +358,26 @@ fn reclaim_vms(
         })
     });
     purged.saturating_add(evicted)
+}
+
+/// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
+/// when to look again. Walks the list in place, as `IdleShrinker::scan` does: with a reference of
+/// its own, the work item could be left to free a VM, and with it the firmware it runs for.
+pub(crate) fn trim_idle_render_pool(
+    fw: &Firmware, vms: &Candidates, idle: Delta,
+) -> OpenPairStep {
+    let Some(list) = vms.try_lock() else { return OpenPairStep::Wait(idle) };
+    let mut next = OpenPairStep::Skip;
+    for (vm, queues) in list.iter() {
+        let step = vm.trim_idle_classic_render(idle, |attached| {
+            queues_drained(fw, vm, queues, attached)
+        });
+        if step == OpenPairStep::Trim {
+            return step;
+        }
+        next = next.earliest(step);
+    }
+    next
 }
 
 /// Device-wide OS memory shrinker reclaiming idle private GPU VMs under host/CPU pressure.
@@ -498,7 +519,11 @@ pub(crate) struct IdleVms {
 impl IdleVms {
     pub(crate) fn new(fw: Arc<Firmware>, ledger: Arc<gem::Ledger>) -> Result<Self> {
         let candidates = Arc::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?;
+        /* Without a capacity, submits do not hold the VM's residency, which the trim relies on. */
         let shrinker = if ledger.capacity != 0 {
+            if fw.spec().is_classic() {
+                fw.set_idle_vms(candidates.clone());
+            }
             Some(IdleShrinker::new(candidates.clone(), fw, ledger)?)
         } else {
             None

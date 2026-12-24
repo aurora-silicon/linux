@@ -5302,6 +5302,41 @@ mod tests {
         checks!(drained());
     }
 
+    #[test] fn test_classic_open_pair_step() {
+        use kernel::time::Delta;
+        use vm::OpenPairStep::{self, *};
+        let ms = Delta::from_millis;
+        let step = |pool, since| OpenPairStep::new(pool, ms(since), fw::WARM_POOL_IDLE);
+        eqs!(step(false, 60_000) => Skip, step(true, 0) => Wait(ms(30_000)),
+            step(true, 29_999) => Wait(ms(1)), step(true, 30_000) => Trim,
+            Skip.earliest(Skip) => Skip, Skip.earliest(Wait(ms(7))) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Skip) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Wait(ms(3))) => Wait(ms(3)));
+    }
+
+    #[test] fn test_classic_hold_idle_pair() {
+        use vm::{hold_idle_pair as hold, Residency};
+        let gate = Residency::new();
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        // A submit that has prepared the pair and not yet published on it holds a lease.
+        let submit = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(submit);
+        // A pair with work, or one being prepared or returned, stays.
+        checks!(hold(&gate, &prep, || false).is_none(), !gate.closed());
+        let preparing = prep.lock();
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(preparing);
+        // Submits wait at the gate during the check, and for the preparation lock after it.
+        let held = hold(&gate, &prep, || gate.closed());
+        checks!(held.is_some(), !gate.closed(), prep.try_lock().is_none());
+        drop(held);
+        checks!(prep.try_lock().is_some());
+        // Buffers evicted earlier are still to be restored by the next submit.
+        eqs!(gate.close_idle() => Some(true));
+        checks!(hold(&gate, &prep, || true).is_some(), gate.closed());
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
