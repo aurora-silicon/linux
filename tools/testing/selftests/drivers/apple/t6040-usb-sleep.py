@@ -568,7 +568,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..19");
+    puts("TAP version 13\n1..20");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -897,6 +897,46 @@ int main(void)
             failed = true;
     }
     result(19, "a refused dark re-entry cannot replay the previous controller reset");
+    /* A successful first pass is no evidence about the next one. */
+    for (int fault = 0; fault < 3; fault++) {
+        bool kept = false;
+
+        plug_hub(true);
+        A.sleep_deep = true;
+        assert(!dwc3_apple_sleep_prepare_work(&A));
+        assert(!dwc3_apple_suspend(&glue_dev));
+        assert(!t6040_usb2_suspend(&phy_dev));
+        assert(!t6040_usb2_resume(&phy_dev));
+        assert(dwc3_apple_restart_resume(&A) == 1);
+        usb_reset_resume();
+        if (fault == 0) {
+            /* Re-entry aborted before glue suspend, but the marker was lost. */
+            hw.guid = 0;
+            if (dwc3_apple_restart_resume(&A) != -EIO)
+                failed = true;
+        } else {
+            assert(!dwc3_apple_suspend(&glue_dev));
+            assert(!t6040_usb2_suspend(&phy_dev));
+            assert(!t6040_usb2_resume(&phy_dev));
+            /* Either USB2 cannot come back or the xHCI resume never runs. */
+            if (fault == 1) {
+                T.shutdown_failed = true;
+                if (dwc3_apple_restart_resume(&A) != -EIO)
+                    failed = true;
+                T.shutdown_failed = false;
+            }
+        }
+        scoped_guard(mutex, &A.lock) {
+            assert(!dwc3_apple_sleep_kept(&A, &kept));
+            dwc3_apple_sleep_finish(&A, kept);
+        }
+        if (kept || lost != 1 || resets != 1 || T.sleep_armed || A.sleep_reinit ||
+            T.sleep_no_keep != (fault == 1)) {
+            printf("# second wake fault %d: kept %d, teardowns %u\n", fault, kept, lost);
+            failed = true;
+        }
+    }
+    result(20, "a failed second wake cannot inherit the first wake's success");
     return any_failed;
 }
 '''
@@ -1002,6 +1042,9 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "stale-reinit": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
+                         "dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID); "
+                         "appledwc->sleep_reinit = true;", "not ok 20 "),
         "stale-reset": ("tphy->sleep_ret = 0;\n\ttried =", "tried =", "not ok 19 "),
         "no-dark-marker": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
                            "(void)0;", "not ok 19 "),

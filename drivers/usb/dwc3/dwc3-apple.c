@@ -771,9 +771,12 @@ static int dwc3_apple_restart_resume(struct dwc3_apple *appledwc)
 			if (appledwc->sleep_t6050) {
 				WRITE_ONCE(appledwc->sleep_t6050_post_resume, true);
 			} else {
-				/* A dark wake may suspend again without another prepare. */
+				/*
+				 * A dark wake can suspend again without another prepare.
+				 * Check the marker at finish. A latched sleep_reinit would
+				 * hide a failed reset or a lost marker on the next pass.
+				 */
 				dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);
-				appledwc->sleep_reinit = true;
 			}
 			dev_dbg(appledwc->dev,
 				"host kept through the sleep: core and PHY set up again, xHCI starts over\n");
@@ -2247,7 +2250,7 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *appledwc, bool *kept)
 		return dwc3_apple_recover(appledwc);
 	if (appledwc->sleep_reinit) {
 		appledwc->sleep_reinit = false;
-		if (appledwc->sleep_restart)
+		if (appledwc->sleep_t6050)
 			dwc3_writel(dwc, DWC3_GUID, appledwc->sleep_guid);
 		*kept = true;
 		dwc3_apple_check_hub_later(appledwc);
