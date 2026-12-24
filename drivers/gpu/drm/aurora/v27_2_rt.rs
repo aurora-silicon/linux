@@ -4215,17 +4215,17 @@ impl Tier3Runtime {
                     .latest_pending()
                     .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
             }
-            if !s.render.handover.is_empty()
-                && s.render.handover.should_yield(
-                    vm_uid,
-                    s.render.active_scenes == 0 && dm_drained,
-                    crate::fence::now_ns(),
-                )
-            {
-                return Ok(self
-                    .render_slot
-                    .latest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            if !s.render.handover.is_empty() {
+                let render_idle = s.render.active_scenes == 0 && dm_drained;
+                if s.render
+                    .handover
+                    .should_yield(vm_uid, render_idle, crate::fence::now_ns())
+                {
+                    return Ok(self
+                        .render_slot
+                        .latest_pending()
+                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                }
             }
         } else if !s.render.handover.is_empty() {
             let render_idle = s.render.active_scenes == 0
