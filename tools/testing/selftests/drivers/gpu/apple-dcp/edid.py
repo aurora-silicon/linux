@@ -302,7 +302,7 @@ static void repeated_announcements(void)
     for(unsigned int variant=0;variant<2;variant++) {
         const char *provider=variant?native_class:class;
         assert(!prepare(0,0,name,provider));assert(!prepare(65536,65536,name,provider));
-        assert(!prepare(13,-1,name,provider));if(!variant)assert(!prepare(13,0,name,provider));
+        assert(!prepare(13,-1,name,provider));
         assert(!prepare(13,1,name,provider));assert(!prepare(13,13,NULL,provider));
         assert(!prepare(13,13,"dcpdp-service-epic",provider));
         announce(13,"wrong-compartment",provider,13);assert(opens==before && !d.dcpavserv.service);
@@ -333,7 +333,9 @@ static void repeated_announcements(void)
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
-    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,native_class));
+    usbc=prepare(5,0,name,"AppleDCPDP2HDMI"); /* M5 Pro USB-C to HDMI: unit 0 */
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,1,name,"AppleDCPDP2HDMI"));
     /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
     assert(!prepare(1,0,name,"DCPDP2XService"));
     d.dptx_tunnel=true;
@@ -839,7 +841,7 @@ int main(void)
     struct apple_epic_service s={.ep=&av,.users=1,.enabled=true,.channel=1};
     const char *name="dcpav-service-epic", *class="AppleDCPDP2HDMI";
     assert(!dcpavserv_prepare(&s,name,class,1));
-    assert(dcpavserv_prepare(&s,name,class,0)==-ENODEV);
+    assert(!dcpavserv_prepare(&s,name,class,0)); /* M5 Pro USB-C to HDMI */
     assert(dcpavserv_prepare(&s,name,class,3)==-ENODEV);
     assert(dcpavserv_prepare(&s,name,class,-1)==-ENODEV);
     assert(dcpavserv_prepare(&s,"dcpdp-service-epic",class,1)==-ENODEV);
