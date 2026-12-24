@@ -443,6 +443,7 @@ static void apple_pcie_t6050_root_pmcsr_test(struct kunit *test)
 	struct pci_dev *rp;
 	struct pci_bus *bus;
 	void __iomem *addr;
+	u64 first;
 	u32 val;
 
 	bridge = kunit_kzalloc(test, sizeof(*bridge) + sizeof(*pcie), GFP_KERNEL);
@@ -471,11 +472,11 @@ static void apple_pcie_t6050_root_pmcsr_test(struct kunit *test)
 
 	rp->pm_cap = 0x40;
 	apple_pcie_t6050_watch_roots(pcie, bus);
-	KUNIT_EXPECT_EQ(test, atomic_read(&radio->root_pmcsr), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&radio->root_pmcsr), 0);
 	rp->devfn = devfn;
 	pcie->t6050_parked = BIT(1);
 	apple_pcie_t6050_watch_roots(pcie, bus);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->root_pmcsr), 0);
 
 	pcie->t6050_parked = 0;
 	apple_pcie_t6050_watch_roots(pcie, bus);
@@ -488,28 +489,32 @@ static void apple_pcie_t6050_root_pmcsr_test(struct kunit *test)
 	writel(U32_MAX, addr + 4);
 	apple_pcie_config_read(bus, devfn, where, 1, &val);
 	apple_pcie_config_read(bus, devfn, where + 4, 2, &val);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), where);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->root_pmcsr), where);
 	KUNIT_EXPECT_EQ(test, apple_pcie_config_read(bus, devfn, where, 2, &val), 0);
 	KUNIT_EXPECT_EQ(test, val, (u32)U16_MAX);
+
+	first = atomic64_read(&sd->root_pmcsr);
+	KUNIT_EXPECT_NE(test, first >> T6050_RP_TIME_SHIFT, 0);
+	KUNIT_EXPECT_EQ(test, (u16)first, where | T6050_RP_ONES);
 
 	/* A later refusal cannot replace the mapped response. */
 	pcie->t6050_cold_lost = BIT(1);
 	KUNIT_EXPECT_EQ(test, apple_pcie_config_read(bus, devfn, where, 2, &val),
 			PCIBIOS_DEVICE_NOT_FOUND);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), where | T6050_RP_ONES);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->root_pmcsr), first);
 	apple_pcie_t6050_report_kept(pcie);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->root_pmcsr), 0);
 
 	pcie->t6050_keep = BIT(1);
 	apple_pcie_t6050_watch_roots(pcie, bus);
 	val = 0;
 	KUNIT_EXPECT_EQ(test, apple_pcie_config_read(bus, devfn, where, 2, &val),
 			PCIBIOS_DEVICE_NOT_FOUND);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), where | T6050_RP_REFUSED);
+	KUNIT_EXPECT_EQ(test, (u16)atomic64_read(&sd->root_pmcsr), where | T6050_RP_REFUSED);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->kept_cfg_failure), 0);
 	apple_pcie_t6050_report_kept(pcie);
 	apple_pcie_config_read(bus, devfn, where, 2, &val);
-	KUNIT_EXPECT_EQ(test, atomic_read(&sd->root_pmcsr), 0);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&sd->root_pmcsr), 0);
 }
 
 static void apple_pcie_t6050_first_cfg_failure_test(struct kunit *test)

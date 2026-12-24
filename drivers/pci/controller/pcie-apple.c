@@ -862,7 +862,7 @@ struct apple_pcie_port {
 	bool			needs_stop;
 	bool			link_failed;
 	atomic64_t		kept_cfg_failure;
-	atomic_t		root_pmcsr;
+	atomic64_t		root_pmcsr;
 	bool			sleep_clock_failed;
 	bool			irq_disabled;
 	/* Parent masked for a while: asserted with nothing pending, see apple_pcie_port_note_empty() */
@@ -5116,6 +5116,7 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
  */
 #define T6050_RP_REFUSED	BIT(12)
 #define T6050_RP_ONES		BIT(13)
+#define T6050_RP_TIME_SHIFT	16
 
 static void apple_pcie_t6050_note_root_pmcsr(struct apple_pcie *pcie, unsigned int devfn,
 					     int where, int ret)
@@ -5123,10 +5124,17 @@ static void apple_pcie_t6050_note_root_pmcsr(struct apple_pcie *pcie, unsigned i
 	struct apple_pcie_port *port;
 
 	list_for_each_entry(port, &pcie->ports, entry) {
+		u64 us, failure;
+
 		if (devfn != PCI_DEVFN(port->idx, 0))
 			continue;
-		atomic_cmpxchg(&port->root_pmcsr, where,
-			       where | (ret ? T6050_RP_REFUSED : T6050_RP_ONES));
+		if (atomic64_read(&port->root_pmcsr) != where)
+			break;
+
+		/* Publish the sample time and result together, even across a second failure. */
+		us = div_u64(ktime_get_mono_fast_ns(), NSEC_PER_USEC);
+		failure = where | (ret ? T6050_RP_REFUSED : T6050_RP_ONES);
+		atomic64_cmpxchg(&port->root_pmcsr, where, failure | (us << T6050_RP_TIME_SHIFT));
 		break;
 	}
 }
@@ -6945,7 +6953,7 @@ static void apple_pcie_t6050_watch_roots(struct apple_pcie *pcie, struct pci_bus
 		port = apple_pcie_port_from_root(pcie, rp);
 		if (port && port != pcie->t6050_port && port->pwren &&
 		    !(pcie->t6050_parked & BIT(port->idx)))
-			atomic_set(&port->root_pmcsr, rp->pm_cap + PCI_PM_CTRL);
+			atomic64_set(&port->root_pmcsr, rp->pm_cap + PCI_PM_CTRL);
 	}
 }
 
@@ -7457,12 +7465,13 @@ static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		u64 failure = atomic64_xchg(&port->kept_cfg_failure, 0);
 		int offset = failure & (PCI_CFG_SPACE_EXP_SIZE - 1);
-		int root = atomic_xchg(&port->root_pmcsr, 0);
+		u64 root = atomic64_xchg(&port->root_pmcsr, 0);
 
 		if (root & (T6050_RP_REFUSED | T6050_RP_ONES))
-			dev_info(pcie->dev, "port %d: first root PMCSR read failure at %#x (%s)\n",
-				 port->idx, root & (PCI_CFG_SPACE_EXP_SIZE - 1),
-				 root & T6050_RP_REFUSED ? "config refused" : "read all ones");
+			dev_info(pcie->dev, "port %d: first root PMCSR read failure at %#x (%s), mono %llu us\n",
+				 port->idx, (int)root & (PCI_CFG_SPACE_EXP_SIZE - 1),
+				 root & T6050_RP_REFUSED ? "config refused" : "read all ones",
+			 root >> T6050_RP_TIME_SHIFT);
 		if (!failure || failure == (u64)T6050_CFG_ARMED)
 			continue;
 		if (failure & T6050_CFG_LATCHED)
