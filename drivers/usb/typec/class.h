@@ -21,7 +21,8 @@ struct typec_plug {
 struct typec_cable {
 	struct device			dev;
 	enum typec_plug_type		type;
-	struct usb_pd_identity		*identity;
+	struct usb_pd_identity		identity;
+	unsigned int			has_identity:1;
 	unsigned int			active:1;
 	u16				pd_revision; /* 0300H = "3.0" */
 	enum usb_pd_svdm_ver		svdm_version;
@@ -30,7 +31,8 @@ struct typec_cable {
 struct typec_partner {
 	struct device			dev;
 	unsigned int			usb_pd:1;
-	struct usb_pd_identity		*identity;
+	unsigned int			has_identity:1;
+	struct usb_pd_identity		identity;
 	enum typec_accessory		accessory;
 	struct ida			mode_ids;
 	int				num_altmodes;
