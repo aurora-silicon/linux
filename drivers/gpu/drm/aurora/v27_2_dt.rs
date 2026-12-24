@@ -4,8 +4,6 @@
 //! power/thermal controller tuning, auxiliary CS/AFR tables, and loader SRAM
 //! calibration (`/chosen/aurora-gpu-resources/sgx/adt-perf-states-sram`).
 
-#![allow(dead_code)]
-
 use kernel::bindings;
 use kernel::prelude::*;
 
@@ -30,54 +28,12 @@ const DEF_SE_KP_1: SoftF32 = SoftF32::from_bits(0xc120_0000); /* -10.0 */
 /// Owned DT configuration loaded at probe for a G13/G14 firmware 27.2 GPU.
 pub(crate) struct V27_2DtConfig {
     pub(crate) states: KVec<V27_2PState>,
-    pub(crate) aux_cs: KVec<V27_2PState>,
-    pub(crate) aux_afr: KVec<V27_2PState>,
+    pub(crate) aux_cs: Option<KVec<V27_2PState>>,
+    pub(crate) aux_afr: Option<KVec<V27_2PState>>,
     pub(crate) zones: KVec<V27_2PowerZone>,
     pub(crate) copy_bytes: u32,
     pub(crate) has_sram_table: bool,
-    pub(crate) perf_base_pstate: u32,
-    pub(crate) perf_max_pstate: u32,
-    pub(crate) min_sram_microvolt: u32,
-    pub(crate) max_power_mw: u32,
-    pub(crate) max_freq_mhz: u32,
-    pub(crate) power_sample_period: u32,
-    pub(crate) pwr_sample_period_aic_clks: u32,
-    pub(crate) pwr_controller_from_dt: bool,
-    pub(crate) pwr_filter_time_constant: u32,
-    pub(crate) pwr_integral_gain: SoftF32,
-    pub(crate) pwr_integral_min_clamp: i32,
-    pub(crate) pwr_proportional_gain: SoftF32,
-    pub(crate) pwr_min_duty_cycle: u32,
-    pub(crate) ppm_filter_time_constant_ms: u32,
-    pub(crate) ppm_ki: SoftF32,
-    pub(crate) ppm_kp: SoftF32,
-    pub(crate) perf_tgt_utilization: u32,
-    pub(crate) perf_boost_min_util: u32,
-    pub(crate) perf_boost_ce_step: u32,
-    pub(crate) perf_reset_iters: u32,
-    pub(crate) perf_filter_drop_threshold: u32,
-    pub(crate) perf_filter_time_constant: u32,
-    pub(crate) perf_filter_time_constant2: u32,
-    pub(crate) perf_integral_gain: SoftF32,
-    pub(crate) perf_integral_gain2: SoftF32,
-    pub(crate) perf_integral_min_clamp: i32,
-    pub(crate) perf_proportional_gain: SoftF32,
-    pub(crate) perf_proportional_gain2: SoftF32,
-    pub(crate) fast_die0_release_temp_cc: u32,
-    pub(crate) fast_die0_integral_gain: SoftF32,
-    pub(crate) fast_die0_proportional_gain: SoftF32,
-    pub(crate) avg_power_target_filter_tc: u32,
-    pub(crate) avg_power_filter_tc_ms: u32,
-    pub(crate) avg_power_ki_only: SoftF32,
-    pub(crate) avg_power_kp: SoftF32,
-    pub(crate) avg_power_min_duty_cycle: u32,
-    pub(crate) se_filter_time_constant: u32,
-    pub(crate) se_filter_time_constant_1: u32,
-    pub(crate) se_ki: SoftF32,
-    pub(crate) se_ki_1: SoftF32,
-    pub(crate) se_kp: SoftF32,
-    pub(crate) se_kp_1: SoftF32,
-    pub(crate) se_reset_criteria: u32,
+    pub(crate) power: V27_2PowerParams,
 }
 
 fn read_u32_opt(dev: *mut bindings::device, prop: &CStr) -> Option<u32> {
@@ -258,9 +214,9 @@ impl V27_2DtConfig {
                     st.sram_mv[rail] = st.volt_mv[rail].max(csafr_min_sram_mv);
                 }
             }
-            (cs, afr)
+            (Some(cs), Some(afr))
         } else {
-            (KVec::new(), KVec::new())
+            (None, None)
         };
 
         let mut pz_raw = [0u32; MAX_ZONES * 3];
@@ -312,13 +268,7 @@ impl V27_2DtConfig {
         let release_temp = read_u32_opt(dev, c"apple,fast-die0-release-temp").unwrap_or(80);
         let default_aic_clks = (soc.base_clock_hz / 1000).saturating_mul(power_sample_period);
 
-        Ok(Self {
-            states,
-            aux_cs,
-            aux_afr,
-            zones,
-            copy_bytes,
-            has_sram_table,
+        let power = V27_2PowerParams {
             perf_base_pstate: read_u32_opt(dev, c"apple,perf-base-pstate").unwrap_or(1),
             perf_max_pstate: (state_count - 1) as u32,
             min_sram_microvolt,
@@ -367,66 +317,15 @@ impl V27_2DtConfig {
             se_kp: read_f32_opt(dev, c"apple,se-kp").unwrap_or(DEF_SE_KP),
             se_kp_1: read_f32_opt(dev, c"apple,se-kp-1").unwrap_or(DEF_SE_KP_1),
             se_reset_criteria: read_u32_opt(dev, c"apple,se-reset-criteria").unwrap_or(50),
+        };
+        Ok(Self {
+            states,
+            aux_cs,
+            aux_afr,
+            zones,
+            copy_bytes,
+            has_sram_table,
+            power,
         })
-    }
-
-    pub(crate) fn as_power_params(&self) -> V27_2PowerParams<'_> {
-        V27_2PowerParams {
-            perf_states: &self.states,
-            perf_base_pstate: self.perf_base_pstate,
-            perf_max_pstate: self.perf_max_pstate,
-            min_sram_microvolt: self.min_sram_microvolt,
-            max_power_mw: self.max_power_mw,
-            max_freq_mhz: self.max_freq_mhz,
-            power_sample_period: self.power_sample_period,
-            pwr_sample_period_aic_clks: self.pwr_sample_period_aic_clks,
-            pwr_controller_from_dt: self.pwr_controller_from_dt,
-            pwr_filter_time_constant: self.pwr_filter_time_constant,
-            pwr_integral_gain: self.pwr_integral_gain,
-            pwr_integral_min_clamp: self.pwr_integral_min_clamp,
-            pwr_proportional_gain: self.pwr_proportional_gain,
-            pwr_min_duty_cycle: self.pwr_min_duty_cycle,
-            ppm_filter_time_constant_ms: self.ppm_filter_time_constant_ms,
-            ppm_ki: self.ppm_ki,
-            ppm_kp: self.ppm_kp,
-            perf_tgt_utilization: self.perf_tgt_utilization,
-            perf_boost_min_util: self.perf_boost_min_util,
-            perf_boost_ce_step: self.perf_boost_ce_step,
-            perf_reset_iters: self.perf_reset_iters,
-            perf_filter_drop_threshold: self.perf_filter_drop_threshold,
-            perf_filter_time_constant: self.perf_filter_time_constant,
-            perf_filter_time_constant2: self.perf_filter_time_constant2,
-            perf_integral_gain: self.perf_integral_gain,
-            perf_integral_gain2: self.perf_integral_gain2,
-            perf_integral_min_clamp: self.perf_integral_min_clamp,
-            perf_proportional_gain: self.perf_proportional_gain,
-            perf_proportional_gain2: self.perf_proportional_gain2,
-            fast_die0_release_temp_cc: self.fast_die0_release_temp_cc,
-            fast_die0_integral_gain: self.fast_die0_integral_gain,
-            fast_die0_proportional_gain: self.fast_die0_proportional_gain,
-            avg_power_target_filter_tc: self.avg_power_target_filter_tc,
-            avg_power_filter_tc_ms: self.avg_power_filter_tc_ms,
-            avg_power_ki_only: self.avg_power_ki_only,
-            avg_power_kp: self.avg_power_kp,
-            avg_power_min_duty_cycle: self.avg_power_min_duty_cycle,
-            se_filter_time_constant: self.se_filter_time_constant,
-            se_filter_time_constant_1: self.se_filter_time_constant_1,
-            se_ki: self.se_ki,
-            se_ki_1: self.se_ki_1,
-            se_kp: self.se_kp,
-            se_kp_1: self.se_kp_1,
-            se_reset_criteria: self.se_reset_criteria,
-            power_zones: &self.zones,
-            aux_cs: if !self.aux_cs.is_empty() {
-                Some(&self.aux_cs)
-            } else {
-                None
-            },
-            aux_afr: if !self.aux_afr.is_empty() {
-                Some(&self.aux_afr)
-            } else {
-                None
-            },
-        }
     }
 }
