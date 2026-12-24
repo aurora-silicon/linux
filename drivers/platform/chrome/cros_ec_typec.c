@@ -1121,7 +1121,7 @@ static int cros_typec_handle_sop_disc(struct cros_typec_data *typec, int port_nu
 
 	cros_typec_parse_pd_identity(&port->p_identity, sop_disc);
 
-	ret = typec_partner_set_identity(port->partner);
+	ret = typec_partner_set_identity(port->partner, &port->p_identity);
 	if (ret < 0) {
 		dev_err(typec->dev, "Failed to update partner PD identity, port: %d\n", port_num);
 		goto disc_exit;
