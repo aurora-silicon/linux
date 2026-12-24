@@ -5684,6 +5684,11 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
+    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
+    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
+    /// Taken before `sksm_tx`.
+    #[pin]
+    pub(crate) j813_last_fragment: Mutex<u64>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -6346,6 +6351,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
+                j813_last_fragment <- new_mutex!(0),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
