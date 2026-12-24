@@ -14,18 +14,23 @@ description:
   wrapper resource contains the coprocessor control registers and mailbox
   FIFOs. A separate resource provides the coprocessor vector-base register.
   The firmware role identifies which GPU firmware instance uses the mailbox;
-  the T6040 runs a single one. The T6050 J775D profile describes the physical
-  GPU aperture shared by J775D and J716c; the other T6050 profiles describe
-  alias windows.
+  the T6040 runs a single one. The T6050 wrappers are described at their
+  physical addresses in the GPU aperture, the same on every T6050 Mac.
 
 properties:
   compatible:
-    enum:
-      - apple,t6040-ascwrap-v6
-      - apple,t8140-ascwrap-v6
-      - apple,t8142-ascwrap-v6
-      - apple,t6050-j775d-ascwrap-v6
-      - apple,t8152-gfx-ascwrap-v8
+    oneOf:
+      - enum:
+          - apple,t6040-ascwrap-v6
+          - apple,t8140-ascwrap-v6
+          - apple,t8142-ascwrap-v6
+          - apple,t8152-gfx-ascwrap-v8
+      - items:
+          - const: apple,t6050-gfx-ascwrap-v6
+          - const: apple,t6050-j775d-ascwrap-v6
+      - description: The T6050, in older device trees.
+        const: apple,t6050-j775d-ascwrap-v6
+        deprecated: true
 
   reg:
     minItems: 2

@@ -92,7 +92,7 @@
 		};
 
 		gfx_mbox: mailbox@2302600000 {
-			compatible = "apple,t6050-j775d-ascwrap-v6";
+			compatible = "apple,t6050-gfx-ascwrap-v6", "apple,t6050-j775d-ascwrap-v6";
 			reg = <0x23 0x02600000 0x0 0x88000>,
 			      <0x23 0x02050000 0x0 0x8>;
 			reg-names = "wrapper", "iop-vbar";
@@ -106,7 +106,7 @@
 		};
 
 		gfx1_mbox: mailbox@2302e00000 {
-			compatible = "apple,t6050-j775d-ascwrap-v6";
+			compatible = "apple,t6050-gfx-ascwrap-v6", "apple,t6050-j775d-ascwrap-v6";
 			reg = <0x23 0x02e00000 0x0 0x88000>,
 			      <0x23 0x02850000 0x0 0x8>;
 			reg-names = "wrapper", "iop-vbar";
