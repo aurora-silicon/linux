@@ -704,6 +704,7 @@ struct apple_pcie {
 	bool			t6050_smc_locked;
 	/* Ports Linux powers and trains, parked over a firmware sleep: their functions removed */
 	struct notifier_block	t6050_pm_nb;
+	struct notifier_block	t6050_check_nb;
 	/* Those ports back, and their functions looked for, once the resume is over */
 	struct work_struct	t6050_unpark_work;
 	/* Serializes radio port recycle against deferred sibling cold-port wake */
@@ -7208,6 +7209,27 @@ static int apple_pcie_t6050_prepare_cold(struct apple_pcie *pcie)
 	return busy ? -EBUSY : 0;
 }
 
+/*
+ * Check after sync, before USB can queue asynchronous stop work. Otherwise
+ * the immediate suspend-to-idle retry can race USB's rollback and fail.
+ * Keep parking and its final check at the original notifier priority.
+ */
+static int apple_pcie_t6050_check_notify(struct notifier_block *nb, unsigned long action,
+					 void *unused)
+{
+	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_check_nb);
+
+	if (action != PM_SUSPEND_PREPARE || pm_suspend_default_s2idle() || pm_suspend_no_platform())
+		return NOTIFY_DONE;
+
+	flush_work(&pcie->t6050_unpark_work);
+	if (!apple_pcie_t6050_vetoes_deep(pcie->dev))
+		return NOTIFY_DONE;
+
+	pm_set_suspend_fallback_s2idle();
+	return notifier_from_errno(-EBUSY);
+}
+
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_pm_nb);
@@ -7334,10 +7356,19 @@ static void apple_pcie_t6050_sleep_probe(struct platform_device *pdev, struct ap
 	mutex_init(&pcie->t6050_recycle_lock);
 	INIT_WORK(&pcie->t6050_unpark_work, apple_pcie_t6050_unpark_work);
 	pcie->t6050_pm_nb.notifier_call = apple_pcie_t6050_pm_notify;
-	if (register_pm_notifier(&pcie->t6050_pm_nb))
+	if (register_pm_notifier(&pcie->t6050_pm_nb)) {
 		pcie->t6050_pm_nb.notifier_call = NULL;
-	else if (devm_apple_sleep_deep_veto(&pdev->dev, apple_pcie_t6050_vetoes_deep))
-		dev_warn(&pdev->dev, "a deep sleep will remove a mounted SD card\n");
+	} else {
+		/* Alongside the CIO PCIe check, ahead of the USB session notifiers. */
+		pcie->t6050_check_nb.priority = 120;
+		pcie->t6050_check_nb.notifier_call = apple_pcie_t6050_check_notify;
+		if (register_pm_notifier(&pcie->t6050_check_nb)) {
+			pcie->t6050_check_nb.notifier_call = NULL;
+			dev_warn(&pdev->dev, "disk use will be rechecked only at parking\n");
+		}
+		if (devm_apple_sleep_deep_veto(&pdev->dev, apple_pcie_t6050_vetoes_deep))
+			dev_warn(&pdev->dev, "disk use will be checked only during prepare\n");
+	}
 	apple_pcie_t6050_warm_reset_probe(pdev, pcie, port);
 	/* The host can probe before its DART: the notifier looks again when a sleep starts */
 	pcie->t6050_dart = apple_pcie_neo_dart(&pdev->dev, !!pcie->t6050_pm_nb.notifier_call);
@@ -8734,6 +8765,10 @@ static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm
 		}
 	}
 
+	if (unregister_pm && pcie->t6050_check_nb.notifier_call) {
+		unregister_pm_notifier(&pcie->t6050_check_nb);
+		pcie->t6050_check_nb.notifier_call = NULL;
+	}
 	if (unregister_pm && pcie->t6050_pm_nb.notifier_call) {
 		unregister_pm_notifier(&pcie->t6050_pm_nb);
 		pcie->t6050_pm_nb.notifier_call = NULL;
