@@ -63,6 +63,7 @@ def main():
         ('audio', 'av-held-close', audio.held_close, ((),), ()),
         ('audio', 'hdmi-audio-rates', audio.hdmi_audio_rates, ((),), ()),
         ('display', 'desktop-gamma', desktop.gamma, ((),), ()),
+        ('display', 'desktop-curve', desktop.curve, ((),), ()),
         ('display', 'hdr-static-metadata', display.hdr_metadata, ((),), ()),
         ('display', 'color-mode-selection', display.color_selection, ((),), ()),
         ('display', 'ctm-encoding', colorimetry.ctm, ((),), ()),

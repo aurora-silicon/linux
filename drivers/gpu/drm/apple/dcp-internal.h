@@ -770,6 +770,8 @@ struct dcp_desktop_state {
 	struct iomfb_gamma_table_req *gamma_fw, *gamma_out;
 	struct drm_color_lut gamma_lut[IOMFB_GAMMA_ENTRIES];
 	bool gamma_fw_read, gamma_user, gamma_pending, gamma_unusable;
+	struct dcp_iomfb_set_block_req *curve_req;
+	u32 curve_type;
 	/*
 	 * Endpoints 0x20..0x3f this processor's start brought up beside the
 	 * system endpoint (bit = endpoint - 0x20), and those it skipped.
