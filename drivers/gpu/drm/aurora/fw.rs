@@ -97,7 +97,7 @@ use self::classic::{
 };
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) use self::debugfs::{
-    m5_status_cfg_target_offsets, debugfs_effort_offset, debugfs_used_len, DebugfsBuffers,
+    m5_status_cfg_target_offsets, debugfs_used_len, DebugfsBuffers,
 };
 pub(crate) use self::debugfs::region_c_effort_offset;
 use self::debugfs::{CachedPoolView, DebugfsState, DebugfsFiles, create_debugfs_files};
