@@ -5,7 +5,9 @@
  * is enabled.
  */
 
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <linux/file.h>
 
 static void apple_pcie_test_noop_work(struct work_struct *work)
 {
@@ -730,6 +732,140 @@ static void apple_pcie_l1ss_t6050_warm_reset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(pcie->t6050_retired_fns), (u8)0);
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_link_warm_reset(pcie, rp0, fn0));
 }
+#ifdef CONFIG_BLOCK
+static void apple_pcie_disk_test_submit_bio(struct bio *bio)
+{
+	bio_io_error(bio);
+}
+
+static const struct block_device_operations apple_pcie_disk_test_fops = {
+	.owner = THIS_MODULE,
+	.submit_bio = apple_pcie_disk_test_submit_bio,
+};
+
+static void apple_pcie_disk_test_remove(void *data)
+{
+	struct gendisk *disk = data;
+
+	del_gendisk(disk);
+	put_disk(disk);
+}
+
+static void apple_pcie_disk_test_free_bridge(void *data)
+{
+	pci_free_host_bridge(data);
+}
+
+static void apple_pcie_disk_test_release(struct device *dev)
+{
+}
+
+static void apple_pcie_disk_test_unregister(void *data)
+{
+	device_unregister(data);
+}
+
+/* The bus is the test's own, not one that the bridge's release knows. */
+static void apple_pcie_disk_test_unlink(void *data)
+{
+	struct pci_host_bridge *bridge = data;
+
+	bridge->bus = NULL;
+}
+
+/* A card behind a port that a deep sleep parks makes it a light one only while it is in use. */
+static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
+{
+	struct platform_device *host, *reader;
+	struct apple_pcie_port *port, *radio;
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct gendisk *disk;
+	struct pci_dev *rp;
+	struct pci_bus *bus;
+	struct file *file;
+
+	bridge = pci_alloc_host_bridge(sizeof(*pcie));
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_disk_test_free_bridge,
+							bridge), 0);
+	pcie = pci_host_bridge_priv(bridge);
+	INIT_LIST_HEAD(&pcie->ports);
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	INIT_LIST_HEAD(&bus->devices);
+	port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	radio = kunit_kzalloc(test, sizeof(*radio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, radio);
+	/* Only compared with NULL */
+	port->pwren = (struct gpio_desc *)port;
+	port->idx = 1;
+	list_add_tail(&radio->entry, &pcie->ports);
+	list_add_tail(&port->entry, &pcie->ports);
+	pcie->t6050_port = radio;
+
+	host = kunit_platform_device_alloc(test, "apple-pcie-disk-host", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	platform_set_drvdata(host, bridge);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+
+	/* The root port of slot 1: a device with the reader below it */
+	rp = kunit_kzalloc(test, sizeof(*rp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rp);
+	rp->devfn = PCI_DEVFN(1, 0);
+	device_initialize(&rp->dev);
+	rp->dev.release = apple_pcie_disk_test_release;
+	KUNIT_ASSERT_EQ(test, dev_set_name(&rp->dev, "apple-pcie-disk-rp"), 0);
+	KUNIT_ASSERT_EQ(test, device_add(&rp->dev), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_disk_test_unregister,
+							&rp->dev), 0);
+	list_add_tail(&rp->bus_list, &bus->devices);
+	bridge->bus = bus;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_disk_test_unlink,
+							bridge), 0);
+	reader = kunit_platform_device_alloc(test, "apple-pcie-disk-reader",
+					     PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, reader);
+	reader->dev.parent = &rp->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, reader), 0);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &apple_pcie_disk_test_fops;
+	strscpy(disk->disk_name, "applepcietest", DISK_NAME_LEN);
+	if (device_add_disk(&reader->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_disk_test_remove, disk),
+			0);
+	/* In the reader, not in use */
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	/* Ports that a deep sleep leaves alone, or that are parked already */
+	pcie->t6050_port = port;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	pcie->t6050_port = radio;
+	pcie->t6050_parked = BIT(1);
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	pcie->t6050_parked = 0;
+	port->pwren = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	port->pwren = (struct gpio_desc *)port;
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	bdev_fput(file);
+	/* A kernel thread's last fput is deferred. */
+	flush_delayed_fput();
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+}
+#endif
 
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
@@ -748,6 +884,9 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_s2r_rc_setup_match_test),
 	KUNIT_CASE(apple_pcie_l1ss_rollback_resuspend_test),
 	KUNIT_CASE(apple_pcie_l1ss_t6050_warm_reset_test),
+#ifdef CONFIG_BLOCK
+	KUNIT_CASE(apple_pcie_t6050_disk_in_use_veto_test),
+#endif
 	{}
 };
 

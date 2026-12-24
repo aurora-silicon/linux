@@ -7136,6 +7136,59 @@ static bool apple_pcie_t6050_ensure_dart(struct apple_pcie *pcie)
 	return ready;
 }
 
+/*
+ * Whether a disk somewhere below @dev is in use: a mount, LUKS, LVM and a program that has
+ * it open all count. A card that is only in the reader does not.
+ */
+static int apple_pcie_t6050_disk_in_use(struct device *dev, void *data)
+{
+#ifdef CONFIG_BLOCK
+	/* disk_type is not exported */
+	if (dev->type && dev->type->name && !strcmp(dev->type->name, "disk") &&
+	    disk_openers(dev_to_disk(dev)))
+		return 1;
+#endif
+	return device_for_each_child(dev, NULL, apple_pcie_t6050_disk_in_use);
+}
+
+/*
+ * Asked before a deep sleep starts. apple_pcie_t6050_park_cold() would remove the functions
+ * behind a port, and with them a disk in use, such as a mounted SD card: what was still being
+ * written to it is lost. Suspend-to-idle parks no port, so the sleep goes there instead.
+ */
+static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie_port *port;
+	struct apple_pcie *pcie;
+	struct pci_dev *pdev;
+	bool in_use = false;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	pcie = pci_host_bridge_priv(bridge);
+
+	pci_lock_rescan_remove();
+	list_for_each_entry(port, &pcie->ports, entry) {
+		/* The ports that apple_pcie_t6050_park_cold() takes */
+		if (port == pcie->t6050_port || !port->pwren ||
+		    (pcie->t6050_parked & BIT(port->idx)))
+			continue;
+		list_for_each_entry(pdev, &bridge->bus->devices, bus_list) {
+			if (PCI_SLOT(pdev->devfn) != port->idx ||
+			    !apple_pcie_t6050_disk_in_use(&pdev->dev, NULL))
+				continue;
+			dev_info(dev, "port %d: a disk is in use and would be lost in a deep sleep\n",
+				 port->idx);
+			in_use = true;
+			break;
+		}
+	}
+	pci_unlock_rescan_remove();
+
+	return in_use;
+}
+
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_pm_nb);
@@ -7261,6 +7314,8 @@ static void apple_pcie_t6050_sleep_probe(struct platform_device *pdev, struct ap
 	pcie->t6050_pm_nb.notifier_call = apple_pcie_t6050_pm_notify;
 	if (register_pm_notifier(&pcie->t6050_pm_nb))
 		pcie->t6050_pm_nb.notifier_call = NULL;
+	else if (devm_apple_sleep_deep_veto(&pdev->dev, apple_pcie_t6050_vetoes_deep))
+		dev_warn(&pdev->dev, "a deep sleep will remove a mounted SD card\n");
 	apple_pcie_t6050_warm_reset_probe(pdev, pcie, port);
 	/* The host can probe before its DART: the notifier looks again when a sleep starts */
 	pcie->t6050_dart = apple_pcie_neo_dart(&pdev->dev, !!pcie->t6050_pm_nb.notifier_call);
