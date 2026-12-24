@@ -67,7 +67,8 @@ typedef u16 __le16;
 #define dev_warn(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define msleep(ms) ((void)0)
-#define kmalloc(n, f) malloc(n)
+static bool fail_alloc;
+#define kmalloc(n, f) (fail_alloc ? NULL : malloc(n))
 #define kfree(p) free(p)
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define symbol_get(fn) (fn)
@@ -334,11 +335,14 @@ struct usb_device {
     union config_reply now_config;
     const char *now_serial;
 };
+static bool inject_reply;
+static int reply_length;
 static int usb_get_descriptor(struct usb_device *u, u8 type, u8 index, void *buf, int size)
 {
     assert(type == USB_DT_CONFIG && !index && size <= sizeof(u->now_config));
+    /* Matching stale bytes must not hide a short transfer or an error. */
     memcpy(buf, u->now_config.bytes, size);
-    return size;
+    return inject_reply ? reply_length : size;
 }
 static int usb_string(struct usb_device *u, int index, char *buf, size_t size)
 { (void)index; snprintf(buf, size, "%s", u->now_serial); return strlen(buf); }
@@ -498,7 +502,7 @@ static void result(int nr, const char *name)
 
 /* Each half can already answer 0b00 while the kernel caches 0bda.
  * Use the lengths seen on J616s with synthetic payloads. */
-static void check_dock_half(u16 product, u16 length)
+static void check_dock_half(u16 product, u16 length, bool faults)
 {
     union bos_reply saved = { .desc = { .bLength = 5, .bDescriptorType = 15,
                                        .wTotalLength = sizeof(saved), .bNumDeviceCaps = 1 } };
@@ -516,6 +520,27 @@ static void check_dock_half(u16 product, u16 length)
     u.now_config = config;
     if (descriptors_changed(&u, &u.now, &old))
         failed = true;
+
+    if (faults) {
+        inject_reply = true;
+        for (reply_length = 0; reply_length < length; reply_length++) {
+            if (!descriptors_changed(&u, &u.now, &old)) {
+                printf("# %04x accepted %d of %u bytes\n", product, reply_length, length);
+                failed = true;
+            }
+        }
+        reply_length = -ETIMEDOUT;
+        if (!descriptors_changed(&u, &u.now, &old))
+            failed = true;
+        inject_reply = false;
+        fail_alloc = true;
+        if (!descriptors_changed(&u, &u.now, &old))
+            failed = true;
+        fail_alloc = false;
+        if (descriptors_changed(&u, &u.now, &old))
+            failed = true;
+        return;
+    }
 
     /* Flip each byte separately, including the last byte of each payload. */
     u8 *parts[] = { (u8 *)&u.now, u.now_config.bytes, reply.bytes };
@@ -537,7 +562,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..16");
+    puts("TAP version 13\n1..17");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -752,8 +777,8 @@ int main(void)
     else
         failed = true;
     result(14, "native USB keeps the disk if opt-in is withdrawn or the PHY refuses");
-    check_dock_half(0x0423, 31);
-    check_dock_half(0x5423, 41);
+    check_dock_half(0x0423, 31, false);
+    check_dock_half(0x5423, 41, false);
     result(15, "both dock halves reject every single-byte change to the expected reply");
     /* Abort after prepare, before xHCI or either supplier has suspended.
      * The finish worker gets no device resume callback on this path.
@@ -791,6 +816,9 @@ int main(void)
         }
     }
     result(16, "abort before device suspend restores wakeup and GUID for a deep retry");
+    check_dock_half(0x0423, 31, true);
+    check_dock_half(0x5423, 41, true);
+    result(17, "a matching buffer cannot mask incomplete dock configuration reads");
     return any_failed;
 }
 '''
@@ -898,6 +926,11 @@ def main():
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
         "short-device": ("memcmp(&same, new, sizeof(same))",
                          "memcmp(&same, new, sizeof(same) - 1)", "not ok 15 "),
+        "accept-short": ("if (length != old_length)", "if (length < 0)", "not ok 17 "),
+        "accept-timeout": ("if (length != old_length)",
+                           "if (length >= 0 && length != old_length)", "not ok 17 "),
+        "accept-no-buffer": ("if (!buf)\n\t\t/* assume the worst */\n\t\treturn 1;",
+                             "if (!buf) return 0;", "not ok 17 "),
         "config-header-only": ("memcmp(buf, udev->rawdescriptors[index], old_length)",
                                "memcmp(buf, udev->rawdescriptors[index], 9)", "not ok 15 "),
         "bos-header-only": ("memcmp(udev->bos->desc, old_bos->desc, len)",
