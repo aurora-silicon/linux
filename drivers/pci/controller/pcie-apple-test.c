@@ -331,16 +331,19 @@ static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 
 static void apple_pcie_t6050_cold_keeps_test(struct kunit *test)
 {
-	/* Kept only in the default mode, with the noirq order made and the radio's port there */
+	/* Kept only in a keep mode, with the noirq order made and the radio's port there */
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, false, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_KEEP, true, true));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_LATE, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_EARLY, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_WAKE_PARKED, true, false));
-	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(4, true, false));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, true, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, false, false));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(T6050_SD_KEEP_EARLY, true, true));
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(5, true, false));
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_cold_keeps(-1, true, false));
-	KUNIT_EXPECT_EQ(test, t6050_sd_port_wake, T6050_SD_WAKE_KEEP);
+	KUNIT_EXPECT_EQ(test, t6050_sd_port_wake, T6050_SD_WAKE_LATE);
 }
 
 static void apple_pcie_t6050_kept_unreachable_test(struct kunit *test)

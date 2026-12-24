@@ -10,6 +10,7 @@ import tempfile
 PRELUDE = r"""
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,7 +36,8 @@ struct apple_pcie_port {
 struct apple_pcie {
   struct apple_pcie_port *t6050_port;
   bool t6050_woke, t6050_warm_done, t6050_keep_alive, t6050_lost, t6050_down;
-  unsigned long t6050_cold_lost, t6050_keep;
+  unsigned long t6050_cold_lost, t6050_keep, t6050_parked;
+  bool t6050_keep_early;
   unsigned int t6050_retired_fns, t6050_reset_slot;
 };
 struct pci_host_bridge {
@@ -45,6 +47,20 @@ struct pci_host_bridge {
 static struct apple_pcie_port ports[] = {{0, false}, {1, true}};
 static struct apple_pcie host;
 static struct pci_host_bridge bridge;
+#define list_for_each_entry(p, head, field) for (p = ports; p < ports + 2; p++)
+#define dev_warn(...) ((void)0)
+enum apple_pcie_t6050_wake_phase { T6050_WAKE_NOIRQ, T6050_WAKE_EARLY };
+static int wakes, failures;
+static int apple_pcie_t6050_cold_wake(struct apple_pcie *p, struct apple_pcie_port *port,
+                                      enum apple_pcie_t6050_wake_phase phase) {
+  assert(port->idx == 1);
+  wakes++;
+  p->t6050_cold_lost = p->t6050_parked = 0;
+  return 0;
+}
+static void apple_pcie_t6050_kept_failed(struct apple_pcie *p, struct apple_pcie_port *port) {
+  failures++;
+}
 static struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *bus) {
   return &bridge;
 }
@@ -74,6 +90,27 @@ int main(void) {
   pm_suspend_target_state = 0;
   assert(!pci_pm_config_unavailable(&sd));
   pm_suspend_target_state = PM_SUSPEND_MEM;
+  struct pci_dev reader = {&card, 0};
+  ports[1].cold_rp_state = false;
+  host.t6050_keep = 2;
+  for (int early = 0; early <= 1; early++) {
+    host.t6050_keep_early = early;
+    host.t6050_parked = host.t6050_cold_lost = 2;
+    wakes = 0;
+    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_NOIRQ);
+    assert(wakes == !early);
+    assert(pci_pm_config_unavailable(&sd) == early);
+    assert(pci_pm_config_unavailable(&reader) == early);
+    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_EARLY);
+    assert(wakes == 1 && !failures);
+    assert(!pci_pm_config_unavailable(&sd) && !pci_pm_config_unavailable(&reader));
+  }
+  host.t6050_down = true;
+  host.t6050_parked = host.t6050_cold_lost = 2;
+  apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_EARLY);
+  assert(failures == 1 && wakes == 1 && pci_pm_config_unavailable(&reader));
+  host.t6050_keep = 0;
+  ports[1].cold_rp_state = true;
   unsigned checked = 0, matched = 0;
   for (int v = 0; v < 128; v++) {
     host.t6050_woke = !!(v & 1);
@@ -138,6 +175,7 @@ def main():
     host = function(source, "static bool apple_pcie_t6050_config_unavailable(")
     if "apple_pcie_t6050_kept_unreachable(" in host:
         host = function(source, "static bool apple_pcie_t6050_kept_unreachable(") + host
+    host += function(source, "static void apple_pcie_t6050_unpark_kept(")
     core = function(pci / "pci-driver.c", "static bool pci_pm_config_unavailable(")
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "resume"
