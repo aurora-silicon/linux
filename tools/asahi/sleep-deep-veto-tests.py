@@ -26,6 +26,8 @@ MUTATIONS = {
     "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # An image that the next boot's initrd makes unresumable is written all the same.
+    "keystore-only-ignored": ("sep_pm_notify", "sep_keystore_only()", "sep_keystore_only() && false"),
     # A failed M1 PMP recovery is known before tasks freeze.
     "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
     "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),

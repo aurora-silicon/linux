@@ -27,6 +27,7 @@ typedef int suspend_state_t;
 #define EXPORT_SYMBOL(x)
 #define EXPORT_SYMBOL_GPL(x)
 #define __maybe_unused __attribute__((unused))
+#define fallthrough __attribute__((__fallthrough__))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 
 struct list_head {
@@ -158,6 +159,7 @@ static void log_line(const char *prefix, const char *fmt, ...)
 }
 
 #define pr_info(fmt, ...) log_line("PM", fmt, ##__VA_ARGS__)
+#define pr_err(fmt, ...) log_line("PM", fmt, ##__VA_ARGS__)
 #define dev_info(dev, fmt, ...) log_line(dev_name(dev), fmt, ##__VA_ARGS__)
 
 /* The PM core around pm_suspend(). */
@@ -267,6 +269,7 @@ static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_
 /* The SEP PM shim around sep_pm_register(), sep_pm_unregister() and sep_pm_notify(). */
 #define NOTIFY_DONE 0x0000
 #define NOTIFY_OK 0x0001
+#define NOTIFY_STOP_MASK 0x8000
 #define PM_HIBERNATION_PREPARE 0x0001
 #define PM_POST_HIBERNATION 0x0002
 #define PM_SUSPEND_PREPARE 0x0003
@@ -288,6 +291,7 @@ static struct notifier_block sep_pm_nb, sep_reboot_nb;
 static int pm_notifier_err, reboot_notifier_err;
 static bool pm_notifier_registered, reboot_notifier_registered;
 static bool hibernate_restored_cold, sep_diag_sleeping, last_sep_event;
+static bool keystore_only, handoff_taken;
 static int last_hib_phase = -1;
 
 static int register_pm_notifier(struct notifier_block *nb)
@@ -322,9 +326,24 @@ static int unregister_reboot_notifier(struct notifier_block *nb)
 	return 0;
 }
 
+static int notifier_from_errno(int err)
+{
+	return err ? NOTIFY_STOP_MASK | (NOTIFY_OK - err) : NOTIFY_OK;
+}
+
 static bool pm_hibernate_restored_cold(void)
 {
 	return hibernate_restored_cold;
+}
+
+static bool sep_keystore_only(void)
+{
+	return keystore_only;
+}
+
+static bool sep_handoff_taken(void)
+{
+	return handoff_taken;
 }
 
 static void sep_diag_sleep(bool sleeping)
@@ -474,11 +493,31 @@ int main(void)
 	assert(pm_notifier_registered && reboot_notifier_registered);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "registered enclave: deep");
 
+	/* The next boot's initrd would take the session: refused before an image is written. */
+	keystore_only = true;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_HIBERNATION_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	assert(last_hib_phase == -1 && !last_sep_event && !sep_diag_sleeping);
+	assert(strstr(logged, "keystore_only is set; refusing hibernation"));
+	keystore_only = false;
+	assert(sep_pm_notify(&sep_pm_nb, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 0 && last_sep_event && sep_diag_sleeping);
+
 	hibernate_restored_cold = false;
 	last_hib_phase = -1;
 	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
 	assert(last_hib_phase == 1 && !last_sep_event && !sep_diag_sleeping);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "in-place hibernate resume keeps enclave: deep");
+
+	/* A kernel that uses the boot's session can't hand it to an image. */
+	handoff_taken = true;
+	assert(sep_pm_notify(&sep_pm_nb, PM_RESTORE_PREPARE, NULL) ==
+	       notifier_from_errno(-EBUSY));
+	assert(!last_sep_event && !sep_diag_sleeping);
+	handoff_taken = false;
+	assert(sep_pm_notify(&sep_pm_nb, PM_RESTORE_PREPARE, NULL) == NOTIFY_OK);
+	assert(last_sep_event && sep_diag_sleeping);
 
 	hibernate_restored_cold = true;
 	last_hib_phase = -1;
