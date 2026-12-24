@@ -508,7 +508,6 @@ pub(crate) struct OrderedKick {
 /// it is also behind all earlier turns. The kicks of one turn are not ordered here.
 #[derive(Default)]
 pub(crate) struct J813Order {
-    vm: u32,
     turn: [Option<OrderedKick>; J813_ORDER_KICKS],
     before: [Option<OrderedKick>; J813_ORDER_KICKS],
 }
@@ -519,20 +518,10 @@ impl J813Order {
     pub(crate) fn add(
         &mut self, vm: u32, kick: OrderedKick,
     ) -> [Option<OrderedKick>; J813_ORDER_KICKS] {
-        let slot = |turn: &[Option<OrderedKick>; J813_ORDER_KICKS]| {
-            turn.iter().position(|k| k.is_some_and(|k| k.qid == kick.qid))
-                .or_else(|| turn.iter().position(Option::is_none))
-        };
-        let slot = match slot(&self.turn) {
-            Some(slot) if self.vm == vm => slot,
-            // Another client, or more queues than a turn holds.
-            _ => {
-                self.before = core::mem::take(&mut self.turn);
-                self.vm = vm;
-                0
-            }
-        };
-        self.turn[slot] = Some(kick);
+        // For a test: every kick is a turn of its own, also within one client.
+        self.before = core::mem::take(&mut self.turn);
+        let _ = vm;
+        self.turn[0] = Some(kick);
         self.before
     }
 }

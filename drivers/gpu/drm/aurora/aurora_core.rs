@@ -18065,32 +18065,19 @@ mod tests {
     }
 
     #[test]
-    fn test_j813_order_makes_clients_take_turns() {
+    fn test_j813_order_runs_one_kick_at_a_time() {
         use fw::OrderedKick;
         let kick = |qid, ts, compute| OrderedKick { qid, ts, compute };
         let waits = |before: [Option<OrderedKick>; fw::J813_ORDER_KICKS], want: &[OrderedKick]| {
             before.iter().flatten().eq(want.iter())
         };
         let mut order = fw::J813Order::default();
-        // One client's own kicks don't wait for each other here.
         assert!(waits(order.add(1, kick(3, 10, false)), &[]));
-        assert!(waits(order.add(1, kick(9, 20, true)), &[]));
-        assert!(waits(order.add(1, kick(3, 11, false)), &[]));
-        // The next client waits for the last kick of each queue, with every kick of its turn.
-        let first = [kick(3, 11, false), kick(9, 20, true)];
-        assert!(waits(order.add(2, kick(5, 30, false)), &first));
-        assert!(waits(order.add(2, kick(5, 31, false)), &first));
-        // A third one is behind the second, which is behind the first.
-        assert!(waits(order.add(3, kick(10, 40, true)), &[kick(5, 31, false)]));
-        assert!(waits(order.add(1, kick(3, 12, false)), &[kick(10, 40, true)]));
-        // More queues than a turn holds: the next one waits for all of them.
-        let mut order = fw::J813Order::default();
-        for qid in 1..=fw::J813_ORDER_KICKS as u32 {
-            assert!(waits(order.add(1, kick(qid, 1, true)), &[]));
-        }
-        let before = order.add(1, kick(60, 1, true));
-        assert_eq!(before.iter().flatten().count(), fw::J813_ORDER_KICKS);
-        assert!(waits(order.add(2, kick(61, 1, true)), &[kick(60, 1, true)]));
+        // Its own compute, the next render on the same queue, and another client.
+        assert!(waits(order.add(1, kick(40, 20, true)), &[kick(3, 10, false)]));
+        assert!(waits(order.add(1, kick(3, 11, false)), &[kick(40, 20, true)]));
+        assert!(waits(order.add(1, kick(3, 12, false)), &[kick(3, 11, false)]));
+        assert!(waits(order.add(2, kick(5, 30, false)), &[kick(3, 12, false)]));
     }
 
     #[test]

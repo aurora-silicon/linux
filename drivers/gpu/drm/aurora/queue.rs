@@ -10585,7 +10585,7 @@ impl Queue {
                 for dep in &mut ta_deps[..ta_deps_len] {
                     dep.2 = 1;
                 }
-                for last in before.iter().flatten().filter(|k| k.qid != sr.fs_qid) {
+                for last in before.iter().flatten() {
                     let class = if last.compute { 1 } else { 2 };
                     if let Some(slot) = (0..ta_deps_len).find(|&i| ta_deps[i].0 == last.qid) {
                         if last.ts.wrapping_sub(ta_deps[slot].1) < (1u64 << 39) {
