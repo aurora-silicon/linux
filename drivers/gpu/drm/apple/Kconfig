@@ -142,6 +142,10 @@ config DRM_APPLE_DCP_T8152
 	  with the AFK endpoints it left running. The adopted sessions cannot
 	  be stopped; their DMA stays retained until reboot.
 
+config DRM_APPLE_T8152_TYPEC
+	def_tristate DRM_APPLE
+	depends on DRM_APPLE_DCP_T8152
+
 config DRM_APPLE_DEBUG
 	bool "Enable additional driver debugging"
 	depends on DRM_APPLE

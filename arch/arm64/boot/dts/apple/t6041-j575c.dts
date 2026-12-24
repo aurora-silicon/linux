@@ -960,6 +960,10 @@
 };
 
 &smc {
+	/* The SMC PMU's event names (J575c ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 9 10 12 13 34 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "sdconn", "codec", "enet", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";
@@ -1147,9 +1151,6 @@
 
 &pinctrl_nub {
 	status = "okay";
-	/delete-property/ interrupt-controller;
-	/delete-property/ #interrupt-cells;
-	/delete-property/ interrupts;
 };
 
 &pcie_dart {
@@ -1610,7 +1611,6 @@
 };
 
 &dwc3_0 {
-	maximum-speed = "high-speed";
 	phys = <&atcphy0 PHY_TYPE_USB2>;
 	phy-names = "usb2-phy";
 	apple,tunable-gbl-host = <0x4 0x0001ef00 0x00002f00>, <0x1c 0x00000100 0x0>,
@@ -1648,7 +1648,6 @@
 };
 
 &dwc3_1 {
-	maximum-speed = "high-speed";
 	phys = <&atcphy1 PHY_TYPE_USB2>;
 	phy-names = "usb2-phy";
 	apple,tunable-gbl-host = <0x4 0x0001ef00 0x00002f00>, <0x1c 0x00000100 0x0>,
@@ -1686,7 +1685,6 @@
 };
 
 &dwc3_2 {
-	maximum-speed = "high-speed";
 	phys = <&atcphy2 PHY_TYPE_USB2>;
 	phy-names = "usb2-phy";
 	apple,tunable-gbl-host = <0x4 0x0001ef00 0x00002f00>, <0x1c 0x00000100 0x0>,
@@ -2016,19 +2014,9 @@
 
 #include "t604x-extdisp.dtsi"
 
-/*
- * ATC3 is the fourth back Type-C port, not the J616c's HDMI PHY: drop that
- * description, and t6041-j575c-atc3.dtsi describes the port instead. Its
- * display crossbar (atcphy3_xbar) is the port's and stays.
- */
-/delete-node/ &atcphy3;
-/delete-node/ &atcphy3_mbox;
-
 #include "t6041-j575c-atc3.dtsi"
 #include "t6041-j575c-usb3.dtsi"
 #include "t6041-j575c-usbc.dtsi"
-#include "t6041-j575c-usbc-dcpext2.dtsi"
-#include "t6041-j575c-usbc-dcpext3.dtsi"
 
 / {
 	/*

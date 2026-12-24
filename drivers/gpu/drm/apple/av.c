@@ -1265,6 +1265,29 @@ enum av_iboot_service_kind {
 	AV_IBOOT_CEC = 3,
 };
 
+/*
+ * The firmware announces the video and CEC interfaces again for every sink,
+ * without closing the previous ones: retire those, or the endpoint runs out of
+ * slots. All interfaces share one ops here, so go by the cookie. The audio
+ * interface's owner does this itself (av_audiosrv_init()).
+ */
+static void av_iboot_retire_previous(struct apple_epic_service *service)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+
+	for (u32 i = 0; i < ep->num_channels; i++) {
+		struct apple_epic_service *old = &ep->services[i];
+
+		if (old == service)
+			continue;
+		guard(spinlock_irqsave)(&old->lock);
+		if (!old->enabled || old->ops != service->ops ||
+		    old->cookie != service->cookie)
+			continue;
+		afk_service_replaced_locked(old);
+	}
+}
+
 static void av_iboot_init(struct apple_epic_service *service, const char *name,
 			  const char *class, s64 unit)
 {
@@ -1276,11 +1299,13 @@ static void av_iboot_init(struct apple_epic_service *service, const char *name,
 
 		service->cookie = (void *)AV_IBOOT_VIDEO;
 		av_video_init(service, name, class, unit);
+		av_iboot_retire_previous(service);
 		if (ib)
 			dcp_iboot_av_started(ib);
 	} else if (name && strstr(name, "dcpav-cec-interface")) {
 		service->cookie = (void *)AV_IBOOT_CEC;
 		dcp_cec_service_init(service, name, class, unit);
+		av_iboot_retire_previous(service);
 	} else {
 		service->cookie = (void *)AV_IBOOT_NONE;
 	}
@@ -1877,6 +1902,84 @@ static int av_audiosrv_register_cleanup(struct apple_dcp *dcp,
 		.ep = ep,
 	};
 	return av_audiosrv_add_action(dcp->dev, av_audiosrv_cleanup, &owner->cleanup);
+}
+
+/*
+ * Cold hibernation session drop: the previous firmware session died across the
+ * S4 boot, and dcp_hib_restore_work() will call avep_init() again for the new
+ * session. Drain owner works, disconnect any still-plugged audio card locally
+ * without RPCs to dead endpoints, drop stale service pins, and release the
+ * previous session's devres cleanup action so device links and references do
+ * not accumulate across hibernation cycles.
+ */
+void av_audiosrv_hib_reset(struct apple_dcp *dcp)
+{
+	struct apple_epic_service *srv = NULL, *closing_srv = NULL, *closing = NULL;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	struct apple_epic_service *open_srv = NULL, *video_srv = NULL;
+#endif
+	struct platform_device *audio_dev = NULL;
+	struct audiosrv_data *asrv;
+	bool was_plugged = false;
+
+	if (!dcp)
+		return;
+	asrv = READ_ONCE(dcp->audiosrv);
+	if (!asrv)
+		return;
+
+	WRITE_ONCE(asrv->ready, false);
+	if (asrv->works_live) {
+		av_audiosrv_block_owner_restart(asrv);
+		av_audiosrv_drain_owner(asrv);
+	}
+
+	scoped_guard(rwsem_read, &asrv->audio_cb_rwsem) {
+		scoped_guard(mutex, &asrv->plug_lock) {
+			down_write(&asrv->srv_rwsem);
+			srv = asrv->srv;
+			asrv->srv = NULL;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+			video_srv = asrv->video_srv;
+			asrv->video_srv = NULL;
+			WRITE_ONCE(asrv->gen, asrv->gen + 1);
+#endif
+			up_write(&asrv->srv_rwsem);
+
+			closing_srv = asrv->closing_srv;
+			asrv->closing_srv = NULL;
+			closing = asrv->closing;
+			asrv->closing = NULL;
+			was_plugged = asrv->plugged;
+			asrv->plugged = false;
+			WRITE_ONCE(asrv->is_open, false);
+			audio_dev = asrv->audio_dev;
+		}
+		if (was_plugged && audio_dev)
+			dcpaud_disconnect(audio_dev);
+	}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	scoped_guard(mutex, &asrv->open_lock) {
+		open_srv = asrv->open_srv;
+		asrv->open_srv = NULL;
+		asrv->open_gen = 0;
+		asrv->link_gen = 0;
+	}
+	wake_up_all(&asrv->gen_wq);
+	if (open_srv)
+		afk_service_put(open_srv);
+	if (video_srv)
+		afk_service_put(video_srv);
+#endif
+	if (srv)
+		afk_service_put(srv);
+	if (closing_srv)
+		afk_service_put(closing_srv);
+	if (closing)
+		afk_service_put(closing);
+
+	devm_release_action(dcp->dev, av_audiosrv_cleanup, &asrv->cleanup);
 }
 
 void av_audiosrv_reports_restart(struct apple_dcp *dcp)

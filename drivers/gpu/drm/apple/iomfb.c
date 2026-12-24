@@ -1775,9 +1775,14 @@ bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 		return false;
 	if (!phys->hdisplay || !phys->vdisplay)
 		return false;
+	/*
+	 * The surface must fill the mode. For a smaller one the firmware writes
+	 * outside the cache surface, takes a DART fault and crashes.
+	 */
 	return mode->hdisplay == phys->hdisplay &&
 	       mode->vdisplay == phys->vdisplay &&
-	       src_rect->w && src_rect->h &&
+	       dst_rect->w == mode->hdisplay &&
+	       dst_rect->h == mode->vdisplay &&
 	       src_rect->w == dst_rect->w &&
 	       src_rect->h == dst_rect->h;
 }
@@ -3774,6 +3779,9 @@ bool dcp_connector_connected(struct apple_connector *connector)
 	 * displays as well.
 	 */
 	if (dcp && READ_ONCE(dcp->crashed))
+		return false;
+	/* Gone for the desktop only, see dcp_peer_replug_run_v27(). */
+	if (dcp && READ_ONCE(dcp->peer_replug))
 		return false;
 
 	if (!dcp || !dcp_announce_gated(dcp, connector)) {
@@ -7056,21 +7064,21 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 }
 
 /*
- * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s (firmware 27.3) a USB-C display at 2560x1600@240 and
- * @260, which the firmware lists as DSC required for every color element,
- * while the same display runs uncompressed up to 180 Hz. Why is not known
- * (#5409). It is not the missing provider clock alone: the T6041 external
- * engines have no clock-ids either (in the ADT and here, num_firmware_clocks
- * 0), and a J616s runs a USB-C display at 2560x1440@280 with DSC. So the
- * check stays on the T6050 external engine, where the black picture was seen,
- * until the cause is found. Such an engine never selects a color element the
- * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
- * timing of the connected display (dcp_color_request.no_dsc), and offers a
- * timing only when one of its SDR elements is not on it. Over HDMI at
- * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate or lane count is assumed. The fixed HDMI port is left
- * out (dcp_unclocked_refuses_dsc()).
+ * A T6050 external engine leaves a DisplayPort alt mode display black when its
+ * firmware compresses the mode with DSC: on the J716s (firmware 27.3) a USB-C
+ * display at 2560x1600@240 and @260, which the firmware lists as DSC required
+ * for every color element, while the same display runs uncompressed up to 180
+ * Hz. Why is not known (#5409). It is not the missing provider clock alone:
+ * the T6041 external engines have no clock-ids either (in the ADT and here,
+ * num_firmware_clocks 0), and a J616s runs a USB-C display at 2560x1440@280
+ * with DSC. So the check stays on the T6050 external engine, where the black
+ * picture was seen, until the cause is found. Such an engine never selects a
+ * color element the firmware lists in DSCRequiredColorElementIDs, the list it
+ * sends with each timing of the connected display (dcp_color_request.no_dsc),
+ * and offers a timing only when one of its SDR elements is not on it. Over
+ * HDMI at 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB
+ * needs DSC; no link rate or lane count is assumed. A Thunderbolt DP tunnel
+ * and the fixed HDMI port are left out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
@@ -7080,7 +7088,8 @@ static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 								 "apple,t6050-dcpext"),
 					 dcp->fixed_connector_type ==
 						DRM_MODE_CONNECTOR_HDMIA,
-					 dcp->active_typec_route);
+					 dcp->active_typec_route,
+					 READ_ONCE(dcp->dptx_tunnel));
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -8931,8 +8940,8 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 	}
-	dcp->edr_present_sdr = present.nits;
-	iomfb_encode_backlight_h17p(wire, present.nits,
+	dcp->edr_present_sdr = present.nits_q16;
+	iomfb_encode_backlight_h17p(wire, present.nits_q16,
 				    dcp->brightness.maximum, !ret);
 	return true;
 }
@@ -9003,9 +9012,9 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 		transaction->backlight = present;
 		transaction->backlight_reserved = true;
 		*brightness_update = 1;
-		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+		*brightness_nits = dcp_nits_binary64(present.nits_q16);
 	}
-	dcp->edr_present_sdr = present.nits;
+	dcp->edr_present_sdr = present.nits_q16;
 	return true;
 }
 
@@ -10226,6 +10235,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
+	if (!to_apple_atomic_state(commit)->brightness_only)
+		WRITE_ONCE(dcp->backlight.last_frame, ktime_get());
+
 	/* Before the present is queued, in the order of the commit tails. */
 	cursor_seq = iomfb_cursor_seq_h17p(dcp, crtc, commit, &cursor_off);
 
@@ -10424,6 +10436,7 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 void iomfb_ext26_start(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->iomfb.lock);
@@ -10432,6 +10445,7 @@ void iomfb_ext26_start(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 }
+#endif
 
 /*
  * Resume from disk: the image restore wrote the arena's pages through the
@@ -10618,6 +10632,7 @@ static u64 ext26_scanout_bytes(struct iomfb_scanout_h17p *scanout)
 	return bytes;
 }
 
+#if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
 /* A release/transport boundary is not a backing-retirement witness. */
 int iomfb_ext26_retain_epoch(struct apple_dcp *dcp)
 {
@@ -10667,6 +10682,7 @@ bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb
 				return false;
 	return true;
 }
+#endif
 
 /*
  * Release one allocated firmware memory descriptor slot. Tear down any

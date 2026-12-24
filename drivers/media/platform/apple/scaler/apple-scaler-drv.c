@@ -31,6 +31,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -67,6 +68,14 @@
 #define ASC_JOB_TIMEOUT_MS	500
 #define ASC_IDLE_TIMEOUT_US	10000
 #define MSR23_WIN_SPAN		SZ_2G		/* block words hold offset >> 7 in 24 bits */
+#define ASC_PD_ASE		1		/* fw_fronted: index in power-domains */
+/*
+ * How long the ASE core domain stays off before it is turned on again. Turned
+ * on too soon it does not come up: PMGR reads target 0xf, actual state 0 until
+ * the request times out. Measured on T6050 (J714c): 5 of 30 power-ons failed
+ * 0 to 0.05 ms after the engine went off, none of 120 after 0.2 ms or more.
+ */
+#define ASC_ASE_MIN_OFF_US	500
 
 /**
  * struct apple_scaler_variant - per-SoC engine description
@@ -90,6 +99,7 @@ struct apple_scaler_variant {
 	bool msr20;
 	bool fw_fronted;
 	bool postoffice_mbox;
+	bool stay_on;		/* keep the engine powered once it has run a job */
 	const char *fw_name;
 	const struct msr23_wr *powerup;
 	unsigned int num_powerup;
@@ -149,6 +159,7 @@ struct apple_scaler_ctx {
 	bool hflip, vflip;
 	bool film_grain_set;
 	struct v4l2_ctrl_av1_film_grain film_grain;
+	struct msr23_fg_cache *fg_cache;
 };
 
 static struct apple_scaler_ctx *asc_file_to_ctx(struct file *file)
@@ -524,12 +535,10 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010, GREY and Apple lossless 4:2:0 (AL8V), and reads Apple Interchange
- * 4:2:0 (AX12, AX03) on the OUTPUT side only: it has no Interchange writer.
- * The older engines never offer the MSR23-only formats.
+ * P010, GREY, Apple lossless 4:2:0 (AL8V) and Apple Interchange 4:2:0
+ * (AX12, AX03). The older engines never offer the MSR23-only formats.
  */
-static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f,
-		       bool is_output)
+static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
 {
 	if (!f)
 		return false;
@@ -543,10 +552,9 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_P010:
 		case V4L2_PIX_FMT_GREY:
 		case V4L2_PIX_FMT_APPLE_L8V0:
-			return true;
 		case V4L2_PIX_FMT_APPLE_AX12:
 		case V4L2_PIX_FMT_APPLE_AX03:
-			return is_output;
+			return true;
 		}
 		return false;
 	}
@@ -613,14 +621,12 @@ static void asc_preserve_msr23_stride(struct v4l2_pix_format_mplane *pix,
 static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
 		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
-	/* the OUTPUT format is the one filled without a reference */
-	bool is_output = !ref;
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
 	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
 	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
-	if (!asc_fmt_ok(asc, f, is_output)) {
+	if (!asc_fmt_ok(asc, f)) {
 		if (asc->variant->fw_fronted && default_fourcc != V4L2_PIX_FMT_ABGR32)
 			f = asc_find_format(V4L2_PIX_FMT_NV12);
 		else
@@ -766,10 +772,9 @@ static int asc_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	const struct apple_scaler *asc = asc_file_to_ctx(file)->asc;
 	const struct asc_format *fmt;
 	unsigned int i, n = 0;
-	bool is_output = V4L2_TYPE_IS_OUTPUT(f->type);
 
 	for (i = 0; (fmt = asc_format_by_index(i)); i++) {
-		if (!asc_fmt_ok(asc, fmt, is_output))
+		if (!asc_fmt_ok(asc, fmt))
 			continue;
 		if (n++ == f->index) {
 			f->pixelformat = fmt->fourcc;
@@ -784,8 +789,7 @@ static int asc_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsiz
 	const struct apple_scaler *asc = asc_file_to_ctx(file)->asc;
 	const struct asc_format *f = asc_find_format(fs->pixel_format);
 
-	/* any format either side takes: the OUTPUT side takes them all */
-	if (fs->index || !asc_fmt_ok(asc, f, true))
+	if (fs->index || !asc_fmt_ok(asc, f))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	if (asc->variant->fw_fronted)
@@ -1270,11 +1274,13 @@ static int asc_ctrls_init(struct apple_scaler_ctx *ctx)
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 	struct v4l2_ctrl *ctrl;
 
-	v4l2_ctrl_handler_init(hdl, 4);
+	v4l2_ctrl_handler_init(hdl, 6);
 	ctx->rotate_ctrl = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->job_ctrl[0] = ctx->rotate_ctrl;
 	ctx->job_ctrl[1] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->job_ctrl[2] = v4l2_ctrl_new_std(hdl, &asc_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+	/* The core adds the class of a control by itself, but not of a compound one. */
+	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_CODEC_STATELESS_CLASS, 0, 0, 0, 0);
 	ctrl = v4l2_ctrl_new_custom(hdl, &film_grain, NULL);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
@@ -1345,6 +1351,7 @@ static int asc_release(struct file *file)
 	mutex_unlock(&asc->lock);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
+	kfree(ctx->fg_cache);
 	v4l2_ctrl_handler_free(&ctx->hdl);
 	kfree(ctx);
 	return 0;
@@ -1391,6 +1398,7 @@ VISIBLE_IF_KUNIT int asc_runtime_resume(struct device *dev)
 EXPORT_SYMBOL_IF_KUNIT(asc_runtime_resume);
 
 static void msr23_flush_work(struct msr23 *m);
+static void msr23_unhold(struct msr23 *m);
 
 VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
 {
@@ -1408,8 +1416,11 @@ VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
 	cancel_delayed_work_sync(&asc->watchdog);
-	if (asc->msr)
+	if (asc->msr) {
 		msr23_flush_work(asc->msr);
+		/* Nothing to resume at the wake: the next job turns it on. */
+		msr23_unhold(asc->msr);
+	}
 	if (asc->perf_dev)
 		pm_runtime_suspend(asc->perf_dev);
 	ret = asc_force_suspend(dev);
@@ -1646,6 +1657,19 @@ static const struct msr23_wr msr26_t8152_powerup[] = {
 #define MSR23_Q_SUB_DONE	0x30040
 #define MSR23_JOB_TIMEOUT_US	1000000
 #define MSR23_AUTOSUSPEND_MS	1000
+#define MSR23_JOB_INIT_DEFAULT_US	150
+#define MSR23_JOB_INIT_MIN_US		80
+#define MSR23_JOB_INIT_MAX_US		1500
+#define MSR23_JOB_INIT_LEAD_US		50
+#define MSR23_JOB_INIT_SLACK_US		25
+#define MSR23_JOB_EARLY_STEP_US		20
+#define MSR23_JOB_TAIL_STEP_US		5
+#define MSR23_JOB_TAIL_LOOPS		10
+#define MSR23_JOB_POLL_MIN_US		80
+#define MSR23_JOB_POLL_MAX_US		140
+#define MSR23_JOB_SLOW_AFTER_US		4000
+#define MSR23_JOB_SLOW_MIN_US		200
+#define MSR23_JOB_SLOW_MAX_US		400
 
 struct msr23 {
 	struct device *dev;
@@ -1657,8 +1681,10 @@ struct msr23 {
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
-	/* reusable per-job register image and high-water-mark NC spill buffer */
+	/* reusable per-job register image, cacheable shadow, spill buffer, and FG scratchpad */
 	u32 *img;
+	u32 *img_shadow;
+	struct msr23_fg_scratch *fg_scratch;
 	dma_addr_t img_iova;
 	void *spill;
 	dma_addr_t spill_iova;
@@ -1669,8 +1695,10 @@ struct msr23 {
 	bool window;		/* IOVAs are inside the 1 << 40 window */
 	bool probed;		/* probe bring-up finished; runtime resume restarts the core */
 	bool started;		/* core is powered up and S3 saw LIVE/STAR */
+	bool held;		/* stay_on: a runtime PM reference is held between jobs */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
+	u32 last_hw_us;
 	struct work_struct work;
 	struct apple_scaler_ctx *ctx;
 };
@@ -2213,6 +2241,93 @@ static void msr23_free_job_bufs(void *data)
 		dma_free_coherent(m->dev, MSR23_IMG_LEN, m->img, m->img_iova);
 		m->img = NULL;
 	}
+	kfree(m->img_shadow);
+	m->img_shadow = NULL;
+	kfree(m->fg_scratch);
+	m->fg_scratch = NULL;
+}
+
+/*
+ * Wait for a submitted job to write its status ring entry. Sleep once for the
+ * smoothed hardware duration minus a small lead with tight hrtimer slack, then
+ * run a brief bounded 5 us tail poll (at most 50 us) to catch on-time
+ * completions without a second timer wakeup before falling back to 80-140 us
+ * (and 200-400 us after 4 ms) sleeps for slower jobs.
+ */
+static int msr23_wait_job(struct msr23 *m)
+{
+	void __iomem *sts_reg = m->w[4] + MSR23_Q_STS_WRITE;
+	ktime_t submit_ts = ktime_get();
+	ktime_t deadline = ktime_add_us(submit_ts, MSR23_JOB_TIMEOUT_US);
+	u32 init_us;
+	unsigned int i;
+	s64 hw_us;
+
+	if (readq(sts_reg) != m->sts_rptr)
+		return 0;
+
+	if (m->last_hw_us)
+		init_us = clamp_t(u32,
+				  m->last_hw_us > MSR23_JOB_INIT_LEAD_US ?
+				  m->last_hw_us - MSR23_JOB_INIT_LEAD_US :
+				  MSR23_JOB_INIT_MIN_US,
+				  MSR23_JOB_INIT_MIN_US, MSR23_JOB_INIT_MAX_US);
+	else
+		init_us = MSR23_JOB_INIT_DEFAULT_US;
+
+	usleep_range(init_us, init_us + MSR23_JOB_INIT_SLACK_US);
+	if (readq(sts_reg) != m->sts_rptr) {
+		/*
+		 * Completed during initial sleep: seed last_hw_us on cold
+		 * start or nudge it down gently to avoid upward drift.
+		 */
+		if (!m->last_hw_us)
+			m->last_hw_us = clamp_t(u32,
+						ktime_us_delta(ktime_get(),
+							       submit_ts),
+						MSR23_JOB_INIT_MIN_US,
+						MSR23_JOB_INIT_MAX_US);
+		else if (m->last_hw_us > MSR23_JOB_INIT_MIN_US)
+			m->last_hw_us = max_t(u32,
+					      m->last_hw_us -
+					      MSR23_JOB_EARLY_STEP_US,
+					      MSR23_JOB_INIT_MIN_US);
+		return 0;
+	}
+
+	if (m->last_hw_us) {
+		for (i = 0; i < MSR23_JOB_TAIL_LOOPS; i++) {
+			udelay(MSR23_JOB_TAIL_STEP_US);
+			if (readq(sts_reg) != m->sts_rptr)
+				goto done;
+		}
+	}
+
+	for (;;) {
+		ktime_t now = ktime_get();
+
+		if (ktime_after(now, deadline))
+			return readq(sts_reg) != m->sts_rptr ? 0 : -ETIMEDOUT;
+
+		if (ktime_us_delta(now, submit_ts) < MSR23_JOB_SLOW_AFTER_US)
+			usleep_range(MSR23_JOB_POLL_MIN_US, MSR23_JOB_POLL_MAX_US);
+		else
+			usleep_range(MSR23_JOB_SLOW_MIN_US, MSR23_JOB_SLOW_MAX_US);
+
+		if (readq(sts_reg) != m->sts_rptr)
+			break;
+	}
+
+done:
+	hw_us = clamp_t(s64, ktime_us_delta(ktime_get(), submit_ts),
+			MSR23_JOB_INIT_MIN_US,
+			MSR23_JOB_INIT_MAX_US + MSR23_JOB_INIT_LEAD_US);
+	if (m->last_hw_us)
+		m->last_hw_us = (m->last_hw_us * 3 + (u32)hw_us) / 4;
+	else
+		m->last_hw_us = (u32)hw_us;
+
+	return 0;
 }
 
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
@@ -2221,6 +2336,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 			       struct vb2_buffer *src, struct vb2_buffer *dst)
 {
 	const struct asc_format *sf = asc_find_format(ctx->src.pixelformat);
+	const struct asc_format *df = asc_find_format(ctx->dst.pixelformat);
 	void __iomem *w4 = m->w[4], *w5 = m->w[5];
 	u32 *ring = m->page[2], *img, st[MSR23_STS_ENTRY], rec[4 + 2 * MSR23_NBLOCKS];
 	char id[40];
@@ -2228,7 +2344,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	dma_addr_t img_iova, spill_iova;
 	size_t spill_len;
 	u32 k, seq, err0, idx, nwords;
-	u64 wptr, sts;
+	u64 wptr;
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(msr23_run, m, ctx, job, src, dst);
@@ -2236,7 +2352,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	snprintf(id, sizeof(id), "%.4s %ux%u -> %.4s %ux%u", (char *)&ctx->src.pixelformat,
 		 ctx->src.width, ctx->src.height, (char *)&ctx->dst.pixelformat, ctx->dst.width,
 		 ctx->dst.height);
-	/* Reuse the coherent register image across jobs; zeroed so only set words remain. */
+	/* Reuse the coherent register image and cacheable shadow across jobs. */
 	if (!m->img) {
 		m->img = dma_alloc_coherent(m->dev, MSR23_IMG_LEN, &m->img_iova, GFP_KERNEL);
 		if (!m->img)
@@ -2248,12 +2364,29 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 					    "MSR23 job: image buffer is outside the 1 << 40 window\n");
 			return -ERANGE;
 		}
-	} else {
-		memset(m->img, 0, MSR23_IMG_LEN);
 	}
-	img = m->img;
+	if (!m->img_shadow) {
+		m->img_shadow = kmalloc(MSR23_IMG_LEN, GFP_KERNEL);
+		if (!m->img_shadow)
+			return -ENOMEM;
+	}
+	if (job->film_grain_en &&
+	    (job->film_grain.flags & V4L2_AV1_FILM_GRAIN_FLAG_APPLY_GRAIN)) {
+		if (!m->fg_scratch) {
+			m->fg_scratch = kmalloc_obj(*m->fg_scratch);
+			if (!m->fg_scratch)
+				return -ENOMEM;
+		}
+		if (!ctx->fg_cache) {
+			ctx->fg_cache = kzalloc_obj(*ctx->fg_cache);
+			if (!ctx->fg_cache)
+				return -ENOMEM;
+		}
+	}
 	img_iova = m->img_iova;
-	ret = msr23_build(job, img, &out);
+	img = m->img_shadow;
+	memset(img, 0, MSR23_IMG_LEN);
+	ret = msr23_build_cached(job, img, &out, ctx->fg_cache, m->fg_scratch);
 	if (ret)
 		return ret;
 	spill_len = (size_t)(out.nc0 + out.nc1) * MSR23_NC_PAGE;
@@ -2316,6 +2449,15 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
 		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
 		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
+	} else if (df && df->interchange) {
+		struct asc_interchange_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(dst, 0);
+
+		asc_interchange_geom(ctx->dst.width, ctx->dst.height, df->wide, &g);
+		msr23_ptr(img, MSR23_PTR_DST(0), base);
+		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
 	} else {
 		for (k = 0; k < out.planes[1]; k++)
 			msr23_ptr(img, MSR23_PTR_DST(k),
@@ -2345,6 +2487,8 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	for (k = 0; k < nwords; k++)
 		ring[(idx + k) % MSR23_RING_WORDS] = rec[k];
 
+	/* Single sequential copy from cacheable shadow RAM into WC DMA image. */
+	memcpy(m->img, img, MSR23_IMG_LEN);
 	err0 = m->dart ? readl(m->dart + 0x100) : 0;
 	dma_wmb();
 	m->ring_wptr = msr23_advance(wptr, nwords, MSR23_RING_WORDS);
@@ -2355,8 +2499,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	writel(1, w5 + 0x100178);
 	writel(0x80000000, w5 + 0x100178);
 
-	ret = readq_poll_timeout(w4 + MSR23_Q_STS_WRITE, sts, sts != m->sts_rptr, 200,
-				 MSR23_JOB_TIMEOUT_US);
+	ret = msr23_wait_job(m);
 	if (ret) {
 		dev_err(m->dev,
 			"MSR23 job %s seq %u: no status in 1 s (submit %#llx, firmware took %#llx, status %#llx/%#llx, dart error %#x, magic %#x)\n",
@@ -2373,6 +2516,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		m->img = NULL;
 		m->spill = NULL;
 		m->spill_len = 0;
+		m->last_hw_us = 0;
 		dev_err(m->dev,
 			"MSR23: job timed out; core out of service, job buffers kept (leaked) until reboot\n");
 		return ret;
@@ -2402,6 +2546,7 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 		m->img = NULL;
 		m->spill = NULL;
 		m->spill_len = 0;
+		m->last_hw_us = 0;
 		return -EIO;
 	}
 	if (st[0] != MSR23_STS_OK0 || st[2] != MSR23_STS_OK2) {
@@ -2422,6 +2567,28 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
+
+/*
+ * On T6050 the ASE core domain does not always come back after a power-off, and
+ * the job that needed it ends with an error. Why is not known. So let a job
+ * switch it on once, and off again only for a system sleep, for unbind, or to
+ * restart a core that failed.
+ */
+static void msr23_hold(struct msr23 *m)
+{
+	if (m->asc->variant->stay_on && !m->held) {
+		pm_runtime_get_noresume(m->dev);
+		m->held = true;
+	}
+}
+
+static void msr23_unhold(struct msr23 *m)
+{
+	if (m->held) {
+		m->held = false;
+		pm_runtime_put_noidle(m->dev);
+	}
+}
 
 static void msr23_work(struct work_struct *work)
 {
@@ -2485,9 +2652,11 @@ put_suspend:
 		 * Core is out of service (restart failed or job aborted/timed out):
 		 * power off synchronously before handing buffers back.
 		 */
+		msr23_unhold(m);
 		pm_runtime_put_sync_suspend(m->dev);
 		powered_off = true;
 	} else {
+		msr23_hold(m);
 		pm_runtime_mark_last_busy(m->dev);
 	}
 
@@ -2533,6 +2702,7 @@ VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 	m->ring_wptr = readq(m->w[4] + MSR23_Q_SUBMIT);
 	m->sts_rptr = readq(m->w[4] + MSR23_Q_STS_READ);
 	m->seq = 0;
+	m->last_hw_us = 0;
 	dev_dbg(m->dev, "MSR23: restarted after resume (submit %#llx, status %#llx)\n",
 		m->ring_wptr, m->sts_rptr);
 }
@@ -2703,24 +2873,28 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	m->probed = true;
+	ret = asc_init_m2m(asc);
+	if (ret)
+		goto put;
+	ret = asc_register_video(asc);
+	if (ret)
+		goto put;
+	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
 	/*
 	 * Drop probe's runtime-PM reference so the scaler and ASE core power
 	 * domains gate off at idle; asc_runtime_resume() restarts the core on
-	 * demand for the next job.
+	 * demand for the next job. Not before the nodes are registered: adding
+	 * the media node resumes this device, its parent, and an ASE core that
+	 * went off less than about 0.2 ms ago does not come up again.
 	 */
-	m->probed = true;
-	pm_runtime_put_sync_suspend(dev);
-	ret = asc_init_m2m(asc);
-	if (ret)
-		return ret;
-	ret = asc_register_video(asc);
-	if (ret)
-		return ret;
-	dev_info(dev, "MSR23: job path up: %s\n", video_device_node_name(&asc->vdev));
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
 
 out_put:
 	release_firmware(fw);
+put:
 	pm_runtime_put_sync_suspend(dev);
 	return ret;
 }
@@ -2770,6 +2944,7 @@ VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
 	cancel_delayed_work_sync(&asc->watchdog);
 	if (asc->msr) {
 		cancel_work_sync(&asc->msr->work);
+		msr23_unhold(asc->msr);
 		pm_runtime_dont_use_autosuspend(asc->dev);
 		pm_runtime_suspend(asc->dev);
 	}
@@ -2874,6 +3049,64 @@ static void asc_detach_perf(void *data)
 	dev_pm_domain_detach(perf_dev, false);
 }
 
+struct asc_ase_pd {
+	struct notifier_block nb;
+	ktime_t off_at;		/* boot time the domain last went off, 0: not seen */
+};
+
+/* What is left at @now of the minimum off time of a domain that went off at @off_at. */
+VISIBLE_IF_KUNIT unsigned int asc_ase_off_left_us(ktime_t off_at, ktime_t now)
+{
+	s64 off_us = ktime_us_delta(now, off_at);
+
+	if (!off_at || off_us >= ASC_ASE_MIN_OFF_US)
+		return 0;
+	return ASC_ASE_MIN_OFF_US - off_us;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_ase_off_left_us);
+
+/*
+ * genpd calls this under the domain's spinlock: nothing that sleeps. It waits
+ * only when the engine is needed again right after it went off, as by the job
+ * queued behind one that failed. A failed power-on ends with GENPD_NOTIFY_OFF
+ * as well, which keeps the next attempt away from its rollback.
+ */
+static int asc_ase_power_event(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct asc_ase_pd *ase = container_of(nb, struct asc_ase_pd, nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		ase->off_at = ktime_get_boottime();
+	else if (action == GENPD_NOTIFY_PRE_ON)
+		udelay(asc_ase_off_left_us(ase->off_at, ktime_get_boottime()));
+	return NOTIFY_OK;
+}
+
+static void asc_unwatch_ase(void *ase_dev)
+{
+	dev_pm_genpd_remove_notifier(ase_dev);
+}
+
+/*
+ * Runtime PM turns the domains on before it calls asc_runtime_resume(), so the
+ * minimum off time has to be kept from within genpd.
+ */
+VISIBLE_IF_KUNIT int asc_watch_ase(struct device *dev, struct device *ase_dev)
+{
+	struct asc_ase_pd *ase;
+	int ret;
+
+	ase = devm_kzalloc(dev, sizeof(*ase), GFP_KERNEL);
+	if (!ase)
+		return -ENOMEM;
+	ase->nb.notifier_call = asc_ase_power_event;
+	ret = dev_pm_genpd_add_notifier(ase_dev, &ase->nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to watch the ASE core domain\n");
+	return devm_add_action_or_reset(dev, asc_unwatch_ase, ase_dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_watch_ase);
+
 static int asc_attach_power_domains(struct apple_scaler *asc)
 {
 	struct device *dev = asc->dev;
@@ -2909,6 +3142,9 @@ static int asc_attach_power_domains(struct apple_scaler *asc)
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
 					     "failed to attach functional power domains\n");
+		ret = asc_watch_ase(dev, asc->pd_list->pd_devs[ASC_PD_ASE]);
+		if (ret)
+			return ret;
 		perf_dev = dev_pm_domain_attach_by_id(dev, perf_idx);
 		if (IS_ERR(perf_dev))
 			return dev_err_probe(dev, PTR_ERR(perf_dev),
@@ -2933,6 +3169,8 @@ static int asc_attach_power_domains(struct apple_scaler *asc)
 		if (ret < 0)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
+	if (asc->variant->fw_fronted)
+		return asc_watch_ase(dev, asc->pd_list->pd_devs[ASC_PD_ASE]);
 	return 0;
 }
 
@@ -3067,6 +3305,20 @@ static const struct apple_scaler_variant asc_kunit_fw_variant = {
 	.msr20 = true,
 	.fw_fronted = true,
 };
+
+static const struct apple_scaler_variant asc_kunit_stay_on_variant = {
+	.hw_version = 24,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+	.stay_on = true,
+};
+
+void asc_kunit_stay_on(struct apple_scaler *asc)
+{
+	asc->variant = &asc_kunit_stay_on_variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_stay_on);
 
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
@@ -3357,6 +3609,7 @@ static const struct apple_scaler_variant apple_scaler_t6050 = {
 	.num_reg = 10,
 	.msr20 = true,
 	.fw_fronted = true,
+	.stay_on = true,
 	.fw_name = "apple/msr-t6050.bin",
 	.powerup = msr23_t8142_powerup,
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),

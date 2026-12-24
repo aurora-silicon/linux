@@ -24,6 +24,7 @@
 #include <linux/of_platform.h>
 #include <linux/ratelimit.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
@@ -136,6 +137,7 @@ to_apple_connector_state(const struct drm_connector_state *state)
 
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
+static int apple_connector_commit_notch(struct drm_connector *connector, u8 notch);
 
 /* The internal panel pipeline behind @connector, if present. */
 static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
@@ -416,14 +418,70 @@ static void apple_drm_notch_owner(struct drm_device *drm, bool owned)
 		schedule_work(&to_apple_drm(drm)->notch_console);
 }
 
+/*
+ * "notch" is the choice of the client that set it, but connector properties
+ * outlive their client, and the next one may not know about the notch.  So a
+ * new master starts from the default, and one that had only dropped master
+ * (a VT switch) gets back what it had chosen: file->driver_priv keeps that,
+ * NULL if it was the default.
+ */
+static void apple_drm_notch_take(struct drm_device *drm, struct drm_file *file)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn;
+	int idx, ret;
+
+	if (!drm_dev_enter(drm, &idx))
+		return;
+	drm_connector_list_iter_begin(drm, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+
+		if (!dcp)
+			continue;
+		ret = apple_connector_commit_notch(conn, file->driver_priv ?
+						   xa_to_value(file->driver_priv) :
+						   READ_ONCE(dcp->notch_default));
+		if (ret)
+			drm_warn(drm, "notch choice kept after the DRM master changed (%d)\n",
+				 ret);
+	}
+	drm_connector_list_iter_end(&iter);
+	drm_dev_exit(idx);
+}
+
+static void apple_drm_notch_leave(struct drm_device *drm, struct drm_file *file)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn;
+
+	/* notch_policy can lag behind: the tail of a nonblocking commit sets it. */
+	drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
+	drm_connector_list_iter_begin(drm, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct apple_dcp *dcp = apple_connector_notch_dcp(conn);
+		u8 notch;
+
+		if (!dcp)
+			continue;
+		notch = to_apple_connector_state(conn->state)->notch;
+		file->driver_priv = notch != READ_ONCE(dcp->notch_default) ?
+				    xa_mk_value(notch) : NULL;
+	}
+	drm_connector_list_iter_end(&iter);
+	drm_modeset_unlock(&drm->mode_config.connection_mutex);
+}
+
 static void apple_drm_master_set(struct drm_device *drm, struct drm_file *file,
 				 bool from_open)
 {
+	apple_drm_notch_take(drm, file);
 	apple_drm_notch_owner(drm, true);
 }
 
 static void apple_drm_master_drop(struct drm_device *drm, struct drm_file *file)
 {
+	apple_drm_notch_leave(drm, file);
 	apple_drm_notch_owner(drm, false);
 }
 
@@ -853,6 +911,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 {
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
+	to_apple_atomic_state(state)->brightness_only = false;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
@@ -1688,9 +1747,12 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_fake_vblank(state);
 	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
-	drm_atomic_helper_commit_hw_done(state);
-	/* Content Protection requests go to the display processors' queues. */
+	/*
+	 * Content Protection requests go to the display processors' queues.
+	 * Once the hardware is done, the next commit may free this state.
+	 */
 	dcp_hdcp_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
@@ -1850,7 +1912,7 @@ static int apple_connector_commit_notch(struct drm_connector *connector, u8 notc
 retry:
 	cs = drm_atomic_get_connector_state(state, connector);
 	ret = PTR_ERR_OR_ZERO(cs);
-	if (!ret) {
+	if (!ret && to_apple_connector_state(cs)->notch != notch) {
 		to_apple_connector_state(cs)->notch = notch;
 		ret = drm_atomic_commit(state);
 	}
@@ -1868,7 +1930,8 @@ out_ctx:
 
 /*
  * /sys/class/drm/cardN-eDP-1/notch: "shown" or "hidden", the same policy as
- * the "notch" connector property, for scripts.
+ * the "notch" connector property, for scripts.  Unlike a client's choice, a
+ * write is also the default for the clients that come later.
  */
 static ssize_t notch_show(struct device *kdev, struct device_attribute *attr,
 			  char *buf)
@@ -1887,7 +1950,8 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 {
 	struct drm_connector *connector = dev_get_drvdata(kdev);
 	int ret = sysfs_match_string(apple_notch_words, buf);
-	int idx;
+	struct apple_dcp *dcp;
+	int idx, notch;
 
 	if (ret < 0) {
 		bool on;
@@ -1896,11 +1960,15 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 			return -EINVAL;
 		ret = on ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	}
-	if (!apple_connector_notch_dcp(connector))
+	notch = ret;
+	dcp = apple_connector_notch_dcp(connector);
+	if (!dcp)
 		return -ENODEV;
 	if (!drm_dev_enter(connector->dev, &idx))
 		return -ENODEV;
-	ret = apple_connector_commit_notch(connector, ret);
+	ret = apple_connector_commit_notch(connector, notch);
+	if (!ret)
+		WRITE_ONCE(dcp->notch_default, notch);
 	drm_dev_exit(idx);
 	return ret ? ret : len;
 }
@@ -2470,13 +2538,25 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	/*
 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
 	 * with the next swap, so a compositor turning HDR on at startup does
-	 * not blank it.  Other EOTFs still go through the mode set's check.
+	 * not blank it.  Pull affected planes in when EOTF or colorspace
+	 * changes on an active CRTC so a connector-only commit re-tags the
+	 * standing surfaces and starts or winds down EDR headroom immediately.
+	 * Other EOTFs still go through the mode set's check.
 	 */
 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
 	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
 	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084))
+	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
+		if (crtc_state->enable && crtc_state->active &&
+		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
+		     old->colorspace != new->colorspace)) {
+			ret = drm_atomic_add_affected_planes(state, new->crtc);
+			if (ret)
+				return ret;
+			crtc_state->planes_changed = true;
+		}
 		return 0;
+	}
 	crtc_state->mode_changed = true;
 	return 0;
 }
@@ -2840,7 +2920,8 @@ err_free:
  * (iomfb_v27_opaque_x_offers_xrgb()). Refusing cursor commits at atomic-check
  * time instead is not safe: compositors such as Hyprland/aquamarine keep
  * submitting the advertised cursor plane and freeze rather than falling back
- * to a software cursor.
+ * to a software cursor. Surface 1 is an overlay plane then, which compositors
+ * do test: dcp_crtc_atomic_check() refuses it over an XRGB primary only.
  */
 VISIBLE_IF_KUNIT bool apple_dcp_cursor_plane(struct device *dev,
 					     struct apple_dcp *dcp,
@@ -4420,4 +4501,6 @@ void apple_test_connector_destroy_state(struct drm_connector *connector,
 {
 	apple_connector_destroy_state(connector, state);
 }
+
+#include "apple_notch_client_test.c"
 #endif

@@ -22,6 +22,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
+#include <linux/sysfs.h>
 #include <linux/vmalloc.h>
 
 #include "ave.h"
@@ -921,15 +922,10 @@ static void ave_debugfs_init(struct ave_dev *ave)
 	ave_debugfs_mctf(ave);
 }
 
-/*
- * The encoder pipes, the DMA block and the motion engines, then optionally
- * "perf": a performance floor the encoder needs to run at full speed, such
- * as the SoC rail floor on the M4 Pro. It is held while the encoder is
- * powered, like the other domains, so it ends with the last session.
- */
+/* Power domains required whenever the encoder is active. */
 static const char *const ave_pd_names[] = { "dma", "pipe4", "pipe5", "me0",
-					    "me1", "perf" };
-static const char *const ave_core_pd_names[] = { "core", "perf" };
+					    "me1" };
+static const char *const ave_core_pd_names[] = { "core" };
 
 /*
  * Map the address filter a DART of the encoder names ("dapf"), read-only,
@@ -1072,18 +1068,39 @@ static int ave_attach_dma_faults(struct ave_dev *ave)
 					ave->dma_faults);
 }
 
+static void ave_detach_perf(void *perf_dev)
+{
+	pm_runtime_dont_use_autosuspend(perf_dev);
+	dev_pm_domain_detach(perf_dev, false);
+}
+
+/*
+ * Attach the optional "perf" domain independently rather than as a supplier,
+ * so the performance floor is only raised under heavy load instead of burning
+ * power whenever the encoder is open.
+ */
+static int ave_attach_perf(struct ave_dev *ave)
+{
+	struct device *perf_dev = dev_pm_domain_attach_by_name(ave->dev, "perf");
+
+	if (IS_ERR_OR_NULL(perf_dev))
+		return PTR_ERR_OR_ZERO(perf_dev);
+	pm_runtime_set_autosuspend_delay(perf_dev, AVE_PERF_WINDOW_MS);
+	pm_runtime_use_autosuspend(perf_dev);
+	ave->perf_dev = perf_dev;
+	return devm_add_action_or_reset(ave->dev, ave_detach_perf, perf_dev);
+}
+
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	bool core_pd = of_property_match_string(dev->of_node,
 						"power-domain-names",
 						"core") >= 0;
-	bool perf = of_property_match_string(dev->of_node, "power-domain-names",
-					     "perf") >= 0;
 	const struct dev_pm_domain_attach_data pd_data = {
 		.pd_names = core_pd ? ave_core_pd_names : ave_pd_names,
-		.num_pd_names = (core_pd ? ARRAY_SIZE(ave_core_pd_names) :
-				 ARRAY_SIZE(ave_pd_names)) - !perf,
+		.num_pd_names = core_pd ? ARRAY_SIZE(ave_core_pd_names) :
+				ARRAY_SIZE(ave_pd_names),
 		.pd_flags = PD_FLAG_DEV_LINK_ON,
 	};
 	struct ave_dev *ave;
@@ -1097,6 +1114,7 @@ static int ave_probe(struct platform_device *pdev)
 	if (!ave->variant)
 		return -ENODEV;
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	platform_set_drvdata(pdev, ave);
 
 	ave->codec = devm_platform_ioremap_resource_byname(pdev, "codec");
@@ -1124,6 +1142,10 @@ static int ave_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
 					     "cannot attach power domains\n");
+		ret = ave_attach_perf(ave);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "cannot attach the perf domain\n");
 	}
 
 	ret = ave_attach_dma_faults(ave);
@@ -1297,6 +1319,41 @@ static const struct of_device_id ave_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);
 
+static ssize_t busy_ns_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", ave_usage_busy_ns(&ave->usage));
+}
+static DEVICE_ATTR_RO(busy_ns);
+
+static ssize_t active_sessions_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", ave_usage_active_sessions(&ave->usage));
+}
+static DEVICE_ATTR_RO(active_sessions);
+
+static ssize_t frames_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct ave_dev *ave = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", ave_usage_frames(&ave->usage));
+}
+static DEVICE_ATTR_RO(frames);
+
+static struct attribute *ave_attrs[] = {
+	&dev_attr_busy_ns.attr,
+	&dev_attr_active_sessions.attr,
+	&dev_attr_frames.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(ave);
+
 static struct platform_driver ave_driver = {
 	.probe = ave_probe,
 	.remove = ave_remove,
@@ -1304,6 +1361,7 @@ static struct platform_driver ave_driver = {
 		.name = "apple-ave",
 		.of_match_table = ave_of_match,
 		.pm = pm_ptr(&ave_pm_ops),
+		.dev_groups = ave_groups,
 		/* A started coprocessor keeps its memory; do not unbind at will. */
 		.suppress_bind_attrs = true,
 	},

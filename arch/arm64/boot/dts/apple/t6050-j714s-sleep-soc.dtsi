@@ -480,7 +480,7 @@
  * boot loader supplies them.
  *
  * Include after t6050-j714s.dts's own includes, so that &sio is the node that
- * t6050-j714s-sleep.dtsi recreates.
+ * t6050-pro-sleep.dtsi recreates.
  */
 
 /* Each DMA channel's configuration words (previously sio_hw_t6050's fifo_threshold, cfg_word4) */

@@ -168,8 +168,8 @@ pre = pre.replace('struct ext26_control { struct dcpext26_exchange',life+'\nstru
 code = pre + '\n' + '\n'.join([
  body('drivers/gpu/drm/apple/afk.c','afk_host_idle'),
  body('drivers/gpu/drm/apple/iomfb.c','iomfb_ext26_backing_fresh'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','ext26_control_signal'),
- body('drivers/gpu/drm/apple/iomfb_h17p.c','iomfb_ext26_control_complete'),
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','ext26_control_signal'),
+ body('drivers/gpu/drm/apple/iomfb_ext26.inc','iomfb_ext26_control_complete'),
  body('drivers/gpu/drm/apple/dcp.c','dcp_external_stop_locked')]) + checks
 # dcp.c has a forward declaration; select the actual definition.
 s=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text();pos=s.index('static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)\n{');actual=s[pos:s.index('\n}',pos)+2]
