@@ -121,13 +121,13 @@ struct apple_pcie {
 	const struct hw_info *hw;
 	struct pci_config_window *cfg;
 	int nvecs;
-	bool t8132_sleep_down;
+	bool t8132_sleep, t8132_sleep_down;
 };
 
 struct apple_pcie_port {
 	struct apple_pcie *pcie;
 	char *base, *phy;
-	int idx, sid_map_sz;
+	int idx, sid_map_sz, lock;
 	bool link_failed, irq_disabled, sleep_clock_failed, managed;
 	u32 sid_map;
 	u32 saved_intmask, saved_rid2sid[RIDS];
@@ -464,6 +464,17 @@ static struct apple_pcie_port *apple_pcie_get_port(struct pci_dev *dev)
 	return &ports[dev - fns];
 }
 
+struct irq_data {
+	struct apple_pcie_port *port;
+	unsigned int hwirq;
+};
+
+#define PORT_INT_INTx_MASK 15
+#define PORT_INT_LINK_DOWN 14
+#define irq_data_get_irq_chip_data(data) ((data)->port)
+#define guard(type) mock_guard
+#define mock_guard(lock) ((void)(lock))
+
 /* ACTUAL_FUNCTIONS */
 
 static void check_disable(int i, bool available)
@@ -496,6 +507,7 @@ static void boot(void)
 	memset(fns, 0, sizeof(fns));
 	memset(ups, 0, sizeof(ups));
 	fail_port = -1;
+	pcie.t8132_sleep = true;
 	wake.napcie_ports = PORTS;
 	for (int i = 0; i < PORTS; i++) {
 		struct apple_pcie_port *p = &ports[i];
@@ -651,6 +663,33 @@ static void check_lost_then_raise_failure(int bad, bool deep)
 	wake.pcie_ans_on_ret = 0;
 }
 
+/* A link edge after suspend_device_irqs() can leave the child masked. */
+static void check_link_irq_after_raise(int i, bool failed)
+{
+	struct irq_data irq = { .port = &ports[i], .hwirq = PORT_INT_LINK_DOWN };
+	unsigned int before, written;
+
+	boot();
+	regs[i][PORT_INTMSK / 4] &= ~BIT(irq.hwirq);
+	apple_port_irq_mask(&irq);
+	apple_port_irq_ack(&irq);
+	assert(regs[i][PORT_INTMSK / 4] & BIT(irq.hwirq));
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = failed ? -ETIMEDOUT : 0;
+	sleep_and_wake();
+	before = reads[i];
+	written = writes[i];
+	/* resume_device_irqs() can unmask independently of the chained parent. */
+	apple_port_irq_unmask(&irq);
+	if (!failed)
+		assert(!(regs[i][PORT_INTMSK / 4] & BIT(irq.hwirq)));
+	apple_port_irq_ack(&irq);
+	apple_port_irq_mask(&irq);
+	assert(reads[i] == before + (failed ? 0 : 2));
+	assert(writes[i] == written + (failed ? 0 : 3));
+	wake.pcie_ans_on_ret = 0;
+}
+
 int main(void)
 {
 	unsigned int before;
@@ -788,6 +827,11 @@ int main(void)
 	for (int bad = 0; bad < PORTS; bad++) {
 		check_lost_then_raise_failure(bad, true);
 		check_lost_then_raise_failure(bad, false);
+	}
+
+	for (int i = 0; i < PORTS; i++) {
+		check_link_irq_after_raise(i, false);
+		check_link_irq_after_raise(i, true);
 	}
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");

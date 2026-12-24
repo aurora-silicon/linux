@@ -1119,10 +1119,22 @@ static const struct irq_domain_ops apple_msi_domain_ops = {
 	.free	= apple_msi_domain_free,
 };
 
+/*
+ * Disabling the chained parent does not stop the IRQ core from unmasking
+ * a child on resume. A T8132 port lost during noirq restore stays down
+ * until restart and its registers may no longer be accessible.
+ */
+static bool apple_port_irq_lost(struct apple_pcie_port *port)
+{
+	return READ_ONCE(port->link_failed) && port->pcie->t8132_sleep;
+}
+
 static void apple_port_irq_mask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
+	if (apple_port_irq_lost(port))
+		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_set(port, BIT(data->hwirq), PORT_INTMSK);
 }
@@ -1131,6 +1143,8 @@ static void apple_port_irq_unmask(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
+	if (apple_port_irq_lost(port))
+		return;
 	guard(raw_spinlock_irqsave)(&port->lock);
 	apple_pcie_port_rmw_clear(port, BIT(data->hwirq), PORT_INTMSK);
 }
@@ -1144,7 +1158,7 @@ static void apple_port_irq_ack(struct irq_data *data)
 {
 	struct apple_pcie_port *port = irq_data_get_irq_chip_data(data);
 
-	if (!hwirq_is_intx(data->hwirq))
+	if (!hwirq_is_intx(data->hwirq) && !apple_port_irq_lost(port))
 		apple_pcie_port_writel(port, BIT(data->hwirq), PORT_INTSTAT);
 }
 
