@@ -113,22 +113,44 @@ int main(void) {
   struct pci_dev reader = {&card, 0};
   ports[1].cold_rp_state = false;
   host.t6050_keep = 2;
-  for (int early = 0; early <= 1; early++) {
-    host.t6050_keep_early = early;
-    host.t6050_parked = host.t6050_cold_lost = 2;
-    wakes = 0;
-    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_NOIRQ);
-    assert(wakes == !early);
-    assert(pci_pm_config_unavailable(&sd) == early);
-    assert(pci_pm_config_unavailable(&reader) == early);
-    apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_EARLY);
-    assert(wakes == 1 && !failures);
-    assert(!pci_pm_config_unavailable(&sd) && !pci_pm_config_unavailable(&reader));
+  /* Modes 3 and 4: noirq may be skipped entirely on suspend abort. */
+  unsigned kept_cases = 0;
+  for (int mode = 3; mode <= 4; mode++) {
+    /* Eight combinations of radio and link state, plus absent noirq. */
+    for (int first = 0; first <= 8; first++) {
+      for (int second = 0; second < 8; second++) {
+        host.t6050_keep_early = mode == 4;
+        host.t6050_parked = host.t6050_cold_lost = 2;
+        wakes = failures = restores = irqs = 0;
+        int attempts = 0;
+        bool up = false;
+        for (int early = 0; early <= 1; early++) {
+          int state = early ? second : first;
+          host.t6050_down = !!(state & 1);
+          host.t6050_lost = !!(state & 2);
+          fail_link = !!(state & 4);
+          if (state != 8) {
+            if (!up && (early || mode == 3) && !(state & 3)) {
+              attempts++;
+              up = !fail_link;
+            }
+            apple_pcie_t6050_unpark_kept(&host, early ? T6050_WAKE_EARLY :
+                                                        T6050_WAKE_NOIRQ);
+          }
+          assert(wakes == attempts && failures == (early && !up));
+          assert(irqs == up && !restores && !host.t6050_rescan);
+          assert(host.t6050_parked == (up ? 0 : 2));
+          assert(host.t6050_cold_lost == (up ? 0 : 2));
+          assert(pci_pm_config_unavailable(&sd) == !up);
+          assert(pci_pm_config_unavailable(&reader) == !up);
+          assert(!pci_pm_config_unavailable(&fn));
+          assert(!pci_pm_config_unavailable(&other));
+        }
+        kept_cases++;
+      }
+    }
   }
-  host.t6050_down = true;
-  host.t6050_parked = host.t6050_cold_lost = 2;
-  apple_pcie_t6050_unpark_kept(&host, T6050_WAKE_EARLY);
-  assert(failures == 1 && wakes == 1 && pci_pm_config_unavailable(&reader));
+  printf("PASS %u kept-port resume sequences\n", kept_cases);
   host.t6050_keep = 0;
   ports[1].cold_rp_state = true;
   /* Mode 5: the link can train in noirq, but the root image and IRQ wait. */
