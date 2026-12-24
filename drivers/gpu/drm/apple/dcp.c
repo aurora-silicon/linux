@@ -6151,6 +6151,27 @@ bool dcp_caches_scanout(struct platform_device *pdev)
 	return dcp && (iomfb_is_m4(dcp) || dcp_v27_idle_cache_supported(dcp));
 }
 
+#ifdef CONFIG_DRM_PANIC
+/*
+ * The surface that @pdev's firmware shows instead of @fb, see
+ * dcp_caches_scanout(), for the panic handler to draw into as well. NULL if
+ * it shows @fb itself. Takes no locks.
+ */
+void *dcp_panic_idle_cache(struct platform_device *pdev, const struct drm_framebuffer *fb,
+			   u32 *pitch, size_t *size)
+{
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	if (!dcp)
+		return NULL;
+	if (iomfb_is_m4(dcp))
+		return iomfb_m4_panic_idle(dcp, fb, pitch, size);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+		return iomfb_v27_panic_idle(dcp, fb, pitch, size);
+	return NULL;
+}
+#endif
+
 static int panel_hdr = -1;
 module_param(panel_hdr, int, 0444);
 MODULE_PARM_DESC(panel_hdr,

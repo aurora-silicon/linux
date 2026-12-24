@@ -120,6 +120,9 @@ bool dcp_v14_7_is_internal(struct platform_device *pdev);
 bool dcp_v14_7_is_external(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
+struct drm_framebuffer;
+void *dcp_panic_idle_cache(struct platform_device *pdev, const struct drm_framebuffer *fb,
+			   u32 *pitch, size_t *size);
 bool dcp_panel_edr(struct platform_device *pdev);
 bool dcp_ext_color_props_supported(struct platform_device *pdev);
 bool dcp_pdev_scaling_supported(struct platform_device *pdev);

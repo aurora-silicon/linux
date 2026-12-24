@@ -46,6 +46,10 @@ appledrm-y += iomfb_v27.o
 appledrm-y += epic/dpavservep.o
 appledrm-y += epic/panelavep.o
 appledrm-y += plane.o
+appledrm-$(CONFIG_DRM_PANIC) += apple_panic.o
+ifdef CONFIG_DRM_PANIC
+appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += apple_panic_test.o
+endif
 appledrm-y += dcp-indicator.o
 appledrm-$(CONFIG_DRM_APPLE_HDCP) += dcp-hdcp.o dcp-hdcp-tx.o
 

@@ -48,6 +48,7 @@
 #include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 
+#include "apple_panic.h"
 #include "av.h"
 #include "cec.h"
 #include "dcp.h"
@@ -2291,6 +2292,31 @@ static bool iomfb_v27_idle_cache_dma_pinned(struct apple_dcp *dcp)
 	return pinned;
 }
 
+#ifdef CONFIG_DRM_PANIC
+/*
+ * The cache surface, if the firmware shows it or may soon, and it is the
+ * linear copy of @fb. For the panic handler: it cannot take v27_idle_lock,
+ * so a state that is changing just now can be missed. The object itself is
+ * replaced under the panic lock only.
+ */
+void *iomfb_v27_panic_idle(struct apple_dcp *dcp, const struct drm_framebuffer *fb,
+			   u32 *pitch, size_t *size)
+{
+	const struct dcp_surface *surf = &dcp->v27_idle_template_surf;
+	struct drm_gem_dma_object *obj = dcp->v27_idle_obj;
+	u32 stride = ALIGN(fb->width * 4, 64);
+
+	if (!obj || !obj->vaddr ||
+	    READ_ONCE(dcp->v27_idle_state) == DCP_V27_IDLE_STATE_OFF ||
+	    surf->width != fb->width || surf->height != fb->height ||
+	    surf->pix_size != 4 || (u64)stride * fb->height > dcp->v27_idle_obj_size)
+		return NULL;
+	*pitch = stride;
+	*size = (size_t)stride * fb->height;
+	return obj->vaddr;
+}
+#endif
+
 /*
  * Drop the cache GEM object only when the firmware has released it (D581) or
  * a confirmed stop/reset cleared ownership; otherwise unbind retains DMA.
@@ -2298,6 +2324,7 @@ static bool iomfb_v27_idle_cache_dma_pinned(struct apple_dcp *dcp)
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp)
 {
 	struct iomfb_v27_blm_refs refs = {};
+	struct drm_gem_dma_object *obj;
 	unsigned long flags;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
@@ -2313,9 +2340,10 @@ void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp)
 	if (!dcp->v27_idle_obj || dcp->retain_dma ||
 	    iomfb_v27_idle_cache_dma_pinned(dcp))
 		return;
-	drm_gem_object_put(&dcp->v27_idle_obj->base);
-	dcp->v27_idle_obj = NULL;
-	dcp->v27_idle_obj_size = 0;
+	obj = dcp->v27_idle_obj;
+	apple_panic_replace_obj(obj->base.dev, &dcp->v27_idle_obj, NULL,
+				&dcp->v27_idle_obj_size, 0);
+	drm_gem_object_put(&obj->base);
 }
 
 bool iomfb_v27_idle_cache_swap_complete(struct apple_dcp *dcp, u32 swap_id)
@@ -2893,8 +2921,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 			goto err_unlock_flag;
 		}
 		old = dcp->v27_idle_obj;
-		dcp->v27_idle_obj = obj;
-		dcp->v27_idle_obj_size = needed;
+		apple_panic_replace_obj(obj->base.dev, &dcp->v27_idle_obj, obj,
+					&dcp->v27_idle_obj_size, needed);
 		if (old)
 			drm_gem_object_put(&old->base);
 	}

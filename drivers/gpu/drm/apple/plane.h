@@ -12,6 +12,7 @@
 
 #include <linux/types.h>
 
+#include "apple_panic.h"
 #include "dcp-scale.h"
 #include "iomfb_plane.h"
 
@@ -22,11 +23,17 @@ struct apple_plane {
 	bool cursor;
 	/* Cursor only: the plane's copy job and its late publication. */
 	struct apple_cursor_queue *cursor_q;
+#ifdef CONFIG_DRM_PANIC
+	/* Primary only, under the panic lock: the state DCP was last given. */
+	struct drm_plane_state *panic_state;
+	struct apple_panic_target panic;
+#endif
 };
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
 
 struct dcp_fb_reference;
+struct drm_crtc_state;
 struct drm_framebuffer;
 struct drm_format_info;
 struct drm_mode_fb_cmd2;
@@ -148,6 +155,8 @@ const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool native26, u32 *num_fmts);
 #endif
 
+int apple_plane_get_fb_layout(struct drm_framebuffer *fb, bool element_geometry,
+			      struct apple_plane_layout *planes, u32 *buf_size);
 int apple_plane_fb_extent(const struct drm_format_info *fmt,
 			  const struct drm_mode_fb_cmd2 *mode_cmd, u64 *end);
 

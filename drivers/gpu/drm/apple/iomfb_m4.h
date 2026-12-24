@@ -50,6 +50,9 @@ int iomfb_m4_start(struct apple_dcp *dcp, struct device *scanout);
 int iomfb_m4_activate(struct apple_dcp *dcp);
 int iomfb_m4_get_mode(struct apple_dcp *dcp, struct drm_display_mode *mode);
 int iomfb_m4_health(struct apple_dcp *dcp);
+/* The idle cache for the panic handler (dcp_panic_idle_cache()). */
+void *iomfb_m4_panic_idle(struct apple_dcp *dcp, const struct drm_framebuffer *fb,
+			  u32 *pitch, size_t *size);
 int iomfb_m4_error(struct apple_dcp *dcp);
 bool iomfb_m4_external_ready(struct apple_dcp *dcp);
 void iomfb_m4_external_link_gone(struct apple_dcp *dcp);
@@ -240,6 +243,11 @@ static inline int iomfb_m4_suspend(struct apple_dcp *dcp) { return -ENODEV; }
 static inline int iomfb_m4_resume(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void iomfb_m4_configure_backlight(struct apple_dcp *dcp) { }
 static inline void iomfb_m4_quiesce(struct apple_dcp *dcp) { }
+static inline void *iomfb_m4_panic_idle(struct apple_dcp *dcp, const struct drm_framebuffer *fb,
+					u32 *pitch, size_t *size)
+{
+	return NULL;
+}
 static inline void iomfb_m4_debugfs_init(struct apple_dcp *dcp, struct dentry *root) { }
 #endif
 

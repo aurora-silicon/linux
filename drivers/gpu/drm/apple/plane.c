@@ -5,6 +5,7 @@
 
 #include <drm/drm_atomic_uapi.h>
 
+#include "apple_panic.h"
 #include "plane.h"
 #include "dcp.h"
 
@@ -339,10 +340,8 @@ int apple_plane_fb_extent(const struct drm_format_info *fmt,
 	return 0;
 }
 
-static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
-				     bool element_geometry,
-				     struct apple_plane_layout *planes,
-				     u32 *buf_size)
+int apple_plane_get_fb_layout(struct drm_framebuffer *fb, bool element_geometry,
+			      struct apple_plane_layout *planes, u32 *buf_size)
 {
 	const struct drm_format_info *fmt = fb->format;
 	struct drm_gem_dma_object *first;
@@ -1134,6 +1133,9 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 
 	if (!base)
 		return;
+
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+		apple_panic_set_state(to_apple_plane(plane), base);
 
 	new_state = to_apple_plane_state(base);
 	fb = apple_plane_scanout_fb(base);
@@ -2458,7 +2460,7 @@ VISIBLE_IF_KUNIT const struct drm_plane_helper_funcs apple_primary_plane_helper_
 	.cleanup_fb	= apple_plane_cleanup_fb,
 	.atomic_check	= apple_plane_atomic_check,
 	.atomic_update	= apple_plane_atomic_update,
-	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
+	APPLE_PANIC_PLANE_HELPER_FUNCS,
 };
 
 static const struct drm_plane_helper_funcs apple_plane_helper_funcs = {
@@ -2520,6 +2522,7 @@ apple_plane_duplicate_state(struct drm_plane *plane)
 static void apple_plane_destroy_state(struct drm_plane *plane,
 				      struct drm_plane_state *state)
 {
+	apple_panic_forget_state(to_apple_plane(plane), state);
 	apple_plane_cleanup_fb(plane, state);
 	apple_cursor_release_commit(to_apple_plane_state(state));
 	apple_plane_drop_shadow(to_apple_plane_state(state));
@@ -2957,7 +2960,7 @@ static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs_v26_
 	.cleanup_fb = apple_plane_cleanup_fb,
 	.atomic_check = apple_plane_atomic_check_v26_6,
 	.atomic_update = apple_plane_atomic_update,
-	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
+	APPLE_PANIC_PLANE_HELPER_FUNCS,
 };
 
 struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,

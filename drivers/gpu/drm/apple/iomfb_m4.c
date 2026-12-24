@@ -4006,6 +4006,32 @@ int iomfb_m4_health(struct apple_dcp *owner)
 	return ret;
 }
 
+#ifdef CONFIG_DRM_PANIC
+/*
+ * The cache surface, if the firmware is in an idle state, for a @fb with its
+ * pixel layout. Allocated once and never freed, so there is nothing to lock.
+ */
+void *iomfb_m4_panic_idle(struct apple_dcp *owner, const struct drm_framebuffer *fb,
+			  u32 *pitch, size_t *size)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct dcp_m4_runtime *r;
+
+	if (!dcp)
+		return NULL;
+	/* Pairs with the release store of dcp->runtime in startup. */
+	r = smp_load_acquire(&dcp->runtime);
+	if (!r || !r->idle_cpu || !READ_ONCE(r->idle_state) ||
+	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
+	     fb->format->format != DRM_FORMAT_ARGB8888) ||
+	    fb->width != r->idle_frame.width || fb->height != r->idle_frame.height)
+		return NULL;
+	*pitch = r->idle_frame.stride;
+	*size = r->idle_frame.backing_size;
+	return r->idle_cpu;
+}
+#endif
+
 /* Any surface ID other than the primary's 1 names a distinct surface object. */
 #define DCP_M4_IDLE_SURFACE_ID	2
 

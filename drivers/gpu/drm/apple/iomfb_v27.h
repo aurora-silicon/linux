@@ -201,6 +201,8 @@ apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
 #endif
 
 void iomfb_v27_idle_cache_release_obj(struct apple_dcp *dcp);
+void *iomfb_v27_panic_idle(struct apple_dcp *dcp, const struct drm_framebuffer *fb,
+			   u32 *pitch, size_t *size);
 bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb);
 bool iomfb_v27_idle_cache_modes_eligible(const struct drm_display_mode *mode,
 					 const struct drm_display_mode *phys,
