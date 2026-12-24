@@ -567,7 +567,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..18");
+    puts("TAP version 13\n1..19");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -853,6 +853,49 @@ int main(void)
             failed = true;
     }
     result(18, "both dock hubs survive repeated resets and detect independent changes");
+    /* A dark wake repeats device suspend without a second notifier prepare. */
+    for (int pass = 0; pass < 3; pass++) {
+        bool kept = false;
+        const u32 original = 0x70300;
+
+        plug_hub(true);
+        hub.now.idVendor = usb2_hub.now.idVendor = 0x0b00;
+        hw.guid = original;
+        A.sleep_deep = true;
+        assert(!dwc3_apple_vetoes_deep(&glue_dev));
+        assert(!dwc3_apple_sleep_prepare_work(&A));
+        for (int i = 0; i < 2; i++) {
+            bool refused = i && pass;
+            int resume;
+
+            if (!refused) {
+                assert(!dwc3_apple_suspend(&glue_dev));
+                assert(!t6040_usb2_suspend(&phy_dev) && hw.core_reset);
+                assert(!t6040_usb2_resume(&phy_dev));
+            } else if (pass == 2) {
+                /* A new link fails to leave after the glue suspended. */
+                plug_monitor(true, false);
+                assert(!dwc3_apple_suspend(&glue_dev));
+                assert(t6040_usb2_suspend(&phy_dev) == -EBUSY && !hw.core_reset);
+            }
+            /* Pass 1 aborts after xHCI suspended but before glue suspend. */
+            resume = dwc3_apple_restart_resume(&A);
+            if (resume != !refused) {
+                printf("# pass %d wake %d: restart %d, expected %d\n", pass, i, resume, !refused);
+                failed = true;
+            }
+            if (resume > 0)
+                usb_reset_resume();
+        }
+        scoped_guard(mutex, &A.lock) {
+            assert(!dwc3_apple_sleep_kept(&A, &kept));
+            dwc3_apple_sleep_finish(&A, kept);
+        }
+        if (!kept || lost || usb2_lost || resets != (pass ? 1U : 2U) ||
+            A.dwc.xhci != &xhci || T.sleep_armed || T.sleep_down || hw.guid != original)
+            failed = true;
+    }
+    result(19, "a refused dark re-entry cannot replay the previous controller reset");
     return any_failed;
 }
 '''
@@ -957,7 +1000,10 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
-        "skip-reset": ("usb_reset_resume();", "(void)0;", "not ok 18 "),
+        "stale-reset": ("tphy->sleep_ret = 0;\n\ttried =", "tried =", "not ok 19 "),
+        "no-dark-marker": ("dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_SLEEP_GUID);",
+                           "(void)0;", "not ok 19 "),
+        "skip-reset": ("usb_reset_resume();\n        else", "(void)0;\n        else", "not ok 18 "),
         "ignore-usb2-config": ("memcmp(buf, udev->rawdescriptors[index], old_length)",
                                "udev->descriptor.idProduct != 0x5423 && "
                                "memcmp(buf, udev->rawdescriptors[index], old_length)", "not ok 18 "),

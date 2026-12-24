@@ -4133,6 +4133,8 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
 	}
 	tphy->usb2_cold = false;
 	tphy->sleep_down = false;
+	/* A dark wake can suspend again before finish. This reset is consumed. */
+	tphy->sleep_ret = 0;
 	tried = t6040_sleep_wake_usb3(tphy);
 	if (tried) {
 		tphy->sleep_waking = true;
