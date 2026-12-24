@@ -715,8 +715,8 @@ struct apple_dcp {
     void *dev, *phy, *active_typec_route;
     bool dptx_tunnel, usb4, typec_cable_connected, quiescing, crashed, hpd_mutex;
     u64 typec_generation; unsigned int nr_modes;
-    /* No notched panel here: the notch-free twins are the panel tests'. */
-    unsigned int nr_notch_twins; u32 notch_rows, notch_panel_rows; u8 notch_policy; bool notch_owned, notch_free_offered;
+    /* No notched panel here: the twins with hidden edges are the panel tests'. */
+    unsigned int nr_notch_twins; u32 notch_rows, bottom_rows, notch_panel_rows; u8 hidden_policy, offered_hidden; bool notch_owned;
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
     bool ext_backlight, has_panel, iomfb_template_pq, fw27_vrr_live;
@@ -928,6 +928,9 @@ struct apple_connector {''')
                           '{ return m->clock > 0 && m->clock <= 655350 && !(m->clock % 10); }\n')
     stubs = r'''
 #define dcp_notch_dynamic(d) ((void)(d), true)
+''' + (block((base/'dcp-internal.h').read_text(), 'static inline struct dcp_edges dcp_edges(') + '\n' +
+       block((base/'dcp-internal.h').read_text(), 'static inline u32 dcp_hideable(')).replace(
+           'static inline ', 'static inline __attribute__((unused)) ') + r'''
 /* The rate/HPD fixture is an external H17P sink; it never selects M4. */
 #define iomfb_is_v26_6(dcp) false
 #define iomfb_v26_6_get_mode(dcp,mode) (-ENODEV)
