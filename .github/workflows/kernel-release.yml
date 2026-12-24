@@ -163,7 +163,7 @@ jobs:
             lv="-${sha:0:12}-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT-aurora-edge"
             pkg=linux-aurora-edge-bin ;;
           nightly) lv=-aurora-nightly; pkg=linux-aurora-nightly-bin ;;
-          *) lv=-aurora-ci; pkg=linux-aurora-ci-bin ;;
+          *) lv=-lane8031; pkg=linux-aurora-ci-bin ;;
           esac
           # A kernel that can be published is always built on arm64. Pull
           # requests and main commits that are not cleared for Edge are test

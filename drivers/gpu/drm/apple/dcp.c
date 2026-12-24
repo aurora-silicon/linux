@@ -2517,6 +2517,32 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	complete(&dcp->start_done);
 }
 
+/* TEST ONLY: echo 602e00000.dcp > /sys/module/<module>/parameters/test_crash */
+static int dcp_test_crash_set(const char *val, const struct kernel_param *kp)
+{
+	char name[32];
+	struct device *dev;
+	struct apple_dcp *dcp;
+	int ret = -ENODEV;
+
+	strscpy(name, val, sizeof(name));
+	dev = bus_find_device_by_name(&platform_bus_type, NULL, strim(name));
+	if (!dev)
+		return -ENODEV;
+	dcp = dev_get_drvdata(dev);
+	if (dev->driver == &apple_platform_driver.driver && dcp &&
+	    dcp->hw.external_processor) {
+		dev_warn(dev, "lane-test: marked as crashed\n");
+		dcp_rtk_crashed(dcp, NULL, 0);
+		ret = 0;
+	}
+	put_device(dev);
+	return ret;
+}
+
+static const struct kernel_param_ops dcp_test_crash_ops = { .set = dcp_test_crash_set };
+module_param_cb(test_crash, &dcp_test_crash_ops, NULL, 0200);
+
 /*
  * Check that every IOMMU page of [iova, iova + size) translates to the same
  * offset from @phys as it has from @iova.
