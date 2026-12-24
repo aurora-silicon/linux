@@ -5,6 +5,7 @@
 
 #include <kunit/device.h>
 #include <kunit/of.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -15,8 +16,10 @@
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/spmi.h>
 #include <linux/suspend.h>
+#include <linux/unaligned.h>
 
 #include "tps6598x.h"
 
@@ -43,7 +46,21 @@ struct sn201202x_test {
 	unsigned int wakeups;
 	bool irq_enabled_at_wakeup;
 	suspend_state_t saved_target;
+	/* The event registers and the port status, as the controller keeps them */
+	bool events;
+	__le64 event, mask;
+	__le32 status;
+	/* The controller refuses every command */
+	bool cmd_refused;
 };
+
+#define SN201202X_TEST_CMD1		0x08
+#define SN201202X_TEST_INT_EVENT1	0x14
+#define SN201202X_TEST_INT_MASK1	0x16
+#define SN201202X_TEST_INT_CLEAR1	0x18
+#define SN201202X_TEST_STATUS		0x1a
+/* The mask that the driver sets */
+#define SN201202X_TEST_MASK	(tipd_hw_variants[TIPD_VARIANT_SN201202X]->irq_mask1)
 
 static bool sn201202x_test_irq_enabled(struct sn201202x_test *t)
 {
@@ -94,6 +111,16 @@ static int sn201202x_test_read_cmd(struct spmi_controller *ctrl, u8 opcode, u8 s
 	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 &&
 		 t->selected == TPS_REG_MODE)
 		memcpy(buf, "APP ", min(len, 4));
+	else if (opcode == SPMI_CMD_EXT_READ && addr == 0x20 && t->events) {
+		if (t->selected == SN201202X_TEST_INT_EVENT1)
+			memcpy(buf, &t->event, min(len, sizeof(t->event)));
+		else if (t->selected == SN201202X_TEST_INT_MASK1)
+			memcpy(buf, &t->mask, min(len, sizeof(t->mask)));
+		else if (t->selected == SN201202X_TEST_STATUS)
+			memcpy(buf, &t->status, min(len, sizeof(t->status)));
+		else if (t->selected == SN201202X_TEST_CMD1 && t->cmd_refused)
+			memcpy(buf, "!CMD", min(len, 4));
+	}
 
 	return 0;
 }
@@ -105,6 +132,13 @@ static int sn201202x_test_write_cmd(struct spmi_controller *ctrl, u8 opcode, u8 
 
 	if (opcode == SPMI_CMD_ZERO_WRITE && !t->asleep)
 		t->selected = buf[0];
+	if (opcode == SPMI_CMD_EXT_WRITE && addr == 0xa0 && t->events && !t->asleep &&
+	    len == sizeof(u64)) {
+		if (t->selected == SN201202X_TEST_INT_MASK1)
+			memcpy(&t->mask, buf, len);
+		else if (t->selected == SN201202X_TEST_INT_CLEAR1)
+			t->event &= ~get_unaligned((const __le64 *)buf);
+	}
 
 	return 0;
 }
@@ -606,6 +640,268 @@ static void sn201202x_watched_sleep_from_idle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->sn.sleep_watch);
 	KUNIT_EXPECT_FALSE(test, t->asleep);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
+}
+
+/* A T6041 port: its event interrupt is a wakeup, without the sleep event filter */
+static struct sn201202x_test *sn201202x_test_wake_port(struct kunit *test)
+{
+	struct sn201202x_test *t = __sn201202x_test_port(test, false);
+
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_wakeup_off,
+							t->dev), 0);
+	t->sn.cd.tps.wakeup = true;
+	t->events = true;
+	t->mask = cpu_to_le64(SN201202X_TEST_MASK);
+	t->status = cpu_to_le32(TPS_STATUS_PLUG_PRESENT);
+	t->sn.cd.sleep_plug = true;
+	/* As the PM core calls it: the prepare before the suspend */
+	cd321x_pm_prepare(&t->sn.cd.pm);
+	return t;
+}
+
+static unsigned long sn201202x_test_wakeups(struct sn201202x_test *t)
+{
+	return t->dev->power.wakeup->event_count;
+}
+
+/* What the port reports while the system enters sleep neither stays pending nor wakes it. */
+static void sn201202x_sleep_mask_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
+			       APPLE_CD_REG_INT_POWER_STATUS_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->asleep);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.tps.irq_wake_armed);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+
+	/* Latched in sleep: left for the resume's revalidation */
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+}
+
+/* A cable that came or went during the entry aborts the sleep, a stale plug event does not. */
+static void sn201202x_sleep_mask_plug_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* Another cable may be in: the wake doesn't take the port as quiet */
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.sleep_plug);
+
+	t->sn.cd.sleep_plug = true;
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
+	t->status = 0;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+}
+
+static unsigned int sn201202x_test_plug_reports;
+
+static void sn201202x_test_plug_changed(struct device *dev)
+{
+	sn201202x_test_plug_reports++;
+}
+
+static void sn201202x_test_clear_dark_wake(void *unused)
+{
+	pm_suspend_clear_flags();
+}
+
+static struct sn201202x_test *sn201202x_test_dark_wake_port(struct kunit *test)
+{
+	struct sn201202x_test *t;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
+
+	t = sn201202x_test_wake_port(test);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sn201202x_test_clear_dark_wake,
+							NULL), 0);
+	kunit_activate_static_stub(test, apple_sleep_plug_changed, sn201202x_test_plug_changed);
+	return t;
+}
+
+/* One sleep and its wake, with @event latched meanwhile. Returns the resume's reports of a cable. */
+static unsigned int sn201202x_test_plug_wake(struct sn201202x_test *t, bool dark, u64 event,
+					     int wakeup_error)
+{
+	pm_suspend_clear_flags();
+	t->wakeup_error = 0;
+	KUNIT_ASSERT_EQ(t->test, sn201202x_suspend(t->dev), 0);
+	t->event = cpu_to_le64(event);
+	t->wakeup_error = wakeup_error;
+	if (dark)
+		pm_set_dark_wake();
+	sn201202x_test_plug_reports = 0;
+	KUNIT_EXPECT_EQ(t->test, sn201202x_resume(t->dev), wakeup_error);
+	return sn201202x_test_plug_reports;
+}
+
+/* In a dark wake the port reports a plug event, or that it can't be read, and nothing else. */
+static void sn201202x_dark_wake_plug_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_dark_wake_port(test);
+
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true,
+						       APPLE_CD_REG_INT_DATA_STATUS_UPDATE, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, APPLE_CD_REG_INT_PLUG_EVENT, 0),
+			1);
+	/* Still latched, for the resume work */
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->event), APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, -EIO), 1);
+}
+
+/* A plug event that the wake's first reads took counts for that wake, and for no later one. */
+static void sn201202x_dark_wake_taken_event_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_dark_wake_port(test);
+
+	t->sn.cd.plug_moved = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+
+	/* A full wake forgets it too. */
+	t->sn.cd.plug_moved = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, false, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_plug_wake(t, true, 0, 0), 0);
+}
+
+static unsigned int sn201202x_test_refreshes;
+static enum typec_contaminant sn201202x_test_contaminant;
+
+static void sn201202x_test_refresh(struct tps6598x *tps)
+{
+	sn201202x_test_refreshes++;
+	tps->contaminant = sn201202x_test_contaminant;
+	if (tps->contaminant != TYPEC_CONTAMINANT_NONE)
+		sn201202x_ldcm_set_mitigation(tps, true);
+}
+
+/* With liquid detection, a result wakes the system, and one from the entry is applied. */
+static void sn201202x_sleep_mask_liquid_test(struct kunit *test)
+{
+	static const struct tipd_contaminant_ops ops = {
+		.refresh = sn201202x_test_refresh,
+	};
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	struct tps6598x *tps = &t->sn.cd.tps;
+
+	tps->contaminant_ops = &ops;
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	sn201202x_test_refreshes = 0;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask),
+			APPLE_CD_REG_INT_PLUG_EVENT | SN201202X_INT_LDCM_UPDATE);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_refreshes, 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+
+	/* It turned out wet during the entry: applied, and no reason to stay awake */
+	sn201202x_test_contaminant = TYPEC_CONTAMINANT_LIQUID;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_refreshes, 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.ldcm_mitigated);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* The plug still in a port known as wet is no new cable */
+	t->sn.cd.sleep_plug = false;
+	t->event = cpu_to_le64(APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	/* Wet, and the controller refuses to mitigate it: no sleep */
+	tps->contaminant = TYPEC_CONTAMINANT_NONE;
+	t->sn.ldcm_mitigated = false;
+	t->cmd_refused = true;
+	t->event = cpu_to_le64(SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, t->sn.ldcm_mitigated);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_wakeups(t), 1);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	tps->contaminant_ops = NULL;
+}
+
+/* A controller that was reset in sleep keeps its default mask, by which the setup check sees it. */
+static void sn201202x_sleep_mask_reset_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	t->mask = 0;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+}
+
+/* One reset between the prepare and the mask is seen by the sleep's mask, which stays. */
+static void sn201202x_sleep_mask_entry_reset_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	/* Its default mask, and an event that the driver never enables */
+	t->mask = 0;
+	t->event = cpu_to_le64(BIT_ULL(63));
+	KUNIT_ASSERT_EQ(test, SN201202X_TEST_MASK & BIT_ULL(63), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_NE(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+}
+
+/* The mask is put back after a failed suspend, and after a wake that failed it is set up again. */
+static void sn201202x_sleep_mask_failure_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	t->sleep_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_suspend(t->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+
+	t->sleep_error = 0;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	t->wakeup_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, t->sn.cd.pm.setup_pending);
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.tps.sleep_masked);
+}
+
+/* With USB wake armed, or not a wakeup, the controller's events stay as they were. */
+static void sn201202x_sleep_mask_not_armed_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	t->sn.cd.tps.usbw_armed = true;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
+
+	t->sn.cd.tps.usbw_armed = false;
+	KUNIT_ASSERT_EQ(test, device_set_wakeup_enable(t->dev, false), 0);
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t->mask), SN201202X_TEST_MASK);
+	KUNIT_ASSERT_EQ(test, sn201202x_resume(t->dev), 0);
 }
 
 /* As read on a J713, the dock aside */
@@ -2090,6 +2386,15 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_from_idle_test),
 	KUNIT_CASE(sn201202x_sleep_from_idle_failed_wakeup_test),
 	KUNIT_CASE(sn201202x_watched_sleep_from_idle_test),
+	KUNIT_CASE(sn201202x_sleep_mask_test),
+	KUNIT_CASE(sn201202x_sleep_mask_plug_test),
+	KUNIT_CASE(sn201202x_dark_wake_plug_test),
+	KUNIT_CASE(sn201202x_dark_wake_taken_event_test),
+	KUNIT_CASE(sn201202x_sleep_mask_liquid_test),
+	KUNIT_CASE(sn201202x_sleep_mask_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_entry_reset_test),
+	KUNIT_CASE(sn201202x_sleep_mask_failure_test),
+	KUNIT_CASE(sn201202x_sleep_mask_not_armed_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
 	{}
 };

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * SD card reader of the Mac Studios, on PCIe port 1. The M2 Pro Mac mini shares
+ * their base (t600x-j375.dtsi) but has no reader.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+&port01 {
+	sdhci0: mmc@0,0 {
+		compatible = "pci17a0,9755";
+		reg = <0x20000 0x0 0x0 0x0 0x0>;
+		cd-inverted;
+		wp-inverted;
+	};
+};

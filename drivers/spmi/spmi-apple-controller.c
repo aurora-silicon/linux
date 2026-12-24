@@ -194,10 +194,18 @@ static inline u32 apple_spmi_pack_cmd(u8 opc, u8 sid, u16 param)
 	return opc | sid << 8 | (u32)param << 16 | (1 << 15);
 }
 
+#if IS_ENABLED(CONFIG_SPMI_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+/* Not a KUnit static stub: its lookup takes a spinlock_t, and fault_lock is raw. */
+static u32 (*apple_spmi_fault_readl_stub)(void __iomem *reg);
+#endif
+
 static u32 apple_spmi_fault_readl(void __iomem *reg)
 {
 #if IS_ENABLED(CONFIG_SPMI_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
-	KUNIT_STATIC_STUB_REDIRECT(apple_spmi_fault_readl, reg);
+	u32 (*stub)(void __iomem *reg) = READ_ONCE(apple_spmi_fault_readl_stub);
+
+	if (stub)
+		return stub(reg);
 #endif
 	return readl(reg);
 }
@@ -1373,10 +1381,9 @@ static void apple_spmi_drain_faults_serialized_test(struct kunit *test)
 	ctx->queued = 1;
 	test->priv = ctx;
 
-	kunit_activate_static_stub(test, apple_spmi_fault_readl,
-				   apple_spmi_test_fault_readl);
-
+	WRITE_ONCE(apple_spmi_fault_readl_stub, apple_spmi_test_fault_readl);
 	apple_spmi_drain_faults(dev, spmi);
+	WRITE_ONCE(apple_spmi_fault_readl_stub, NULL);
 
 	KUNIT_EXPECT_TRUE(test, ctx->saw_irqs_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->underflows, 0U);

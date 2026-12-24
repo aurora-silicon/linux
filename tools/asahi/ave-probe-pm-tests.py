@@ -30,7 +30,7 @@ struct device { bool enabled, suspended; unsigned supplier_refs; struct ave_dev 
     const void *of_node; void *pm_domain; };
 struct platform_device { struct device dev; };
 struct iommu_domain { unsigned type; };
-struct ave_dev { struct device *dev; const void *variant; int hw_lock;
+struct ave_dev { struct device *dev; const void *variant; int hw_lock, usage;
     void *codec, *mbox, *coproc, *pd_list; struct iommu_domain *domain; };
 struct dev_pm_domain_attach_data {
     const char *const *pd_names; unsigned num_pd_names, pd_flags;
@@ -64,6 +64,7 @@ static void *devm_kzalloc(struct device *d, size_t n, int f)
 { (void)d; (void)f; assert(n == sizeof(context)); return &context; }
 static const void *of_device_get_match_data(struct device *d) { return d; }
 static void mutex_init(int *m) { *m = 0; }
+static void ave_usage_init(int *u) { *u = 0; }
 static void platform_set_drvdata(struct platform_device *p, void *v) { p->dev.data = v; }
 static void *devm_platform_ioremap_resource_byname(struct platform_device *p, const char *n)
 { (void)p; return (void *)n; }

@@ -46,6 +46,8 @@ allOf:
         dr_mode:
           const: host
       required:
+        - clocks
+        - clock-names
         - dr_mode
     else:
       properties:
@@ -167,6 +169,16 @@ properties:
   iommus:
     maxItems: 2
 
+  clocks:
+    items:
+      - description:
+          Suspend clock. It runs the part of the core that watches a suspended
+          port, and its rate gives the core's power-down scale.
+
+  clock-names:
+    items:
+      - const: suspend
+
   resets:
     maxItems: 1
 
@@ -249,6 +261,8 @@ examples:
       reg = <0x82430000 0xcd00>;
       interrupts = <AIC_IRQ 1763 IRQ_TYPE_LEVEL_HIGH>;
       iommus = <&dwc3_2_dart_0 0>, <&dwc3_2_dart_1 1>;
+      clocks = <&clk_usb_suspend>;
+      clock-names = "suspend";
       dr_mode = "host";
       maximum-speed = "high-speed";
       snps,dis_u2_susphy_quirk;

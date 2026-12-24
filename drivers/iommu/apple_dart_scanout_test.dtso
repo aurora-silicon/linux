@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	kunit-dart-scanout {
+		fw: fw-iommu {
+			#iommu-cells = <1>;
+		};
+
+		disp: disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		ext_disp: ext-disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		held_disp: held-disp-iommu {
+			#iommu-cells = <1>;
+		};
+
+		storage: storage-iommu {
+			#iommu-cells = <1>;
+		};
+
+		display-subsystem {
+			compatible = "apple,display-subsystem";
+			iommus = <&disp 0>, <&ext_disp 0>;
+		};
+
+		/* As the staged display gate leaves it until its DARTs are bound. */
+		held-display-subsystem {
+			compatible = "apple,display-subsystem";
+			iommus = <&held_disp 0>;
+			status = "disabled";
+		};
+
+		dcp {
+			compatible = "apple,dcp";
+			iommus = <&fw 0>;
+
+			piodma {
+				iommus = <&disp 4>;
+			};
+		};
+
+		nvme {
+			iommus = <&storage 0>;
+		};
+	};
+};

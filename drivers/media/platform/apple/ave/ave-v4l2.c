@@ -926,6 +926,7 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 		}
 	}
 	ave->sessions[idx] = NULL;
+	ave_usage_session_end(&ave->usage, sess->busy);
 	if (!ave_session_count(ave))
 		ave_fw_halt(ave);
 }
@@ -984,6 +985,7 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	sess->frames = 0;
 	sess->nudged = false;
 	ave->sessions[idx] = ctx;
+	ave_usage_session_begin(&ave->usage);
 	ret = ctx->mctf ? ave_sess_mctf_borrow(ctx) : 0;
 	if (!ret)
 		ret = ave_cmd_open(ctx);
@@ -1829,6 +1831,7 @@ static void ave_session_end_quiesces_poll_work_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sess);
 
 	mutex_init(&ave->hw_lock);
+	ave_usage_init(&ave->usage);
 	ave->fw_state = AVE_FW_OFF;
 	ave->wq = alloc_ordered_workqueue("ave-kunit-sess", 0);
 	KUNIT_ASSERT_NOT_NULL(test, ave->wq);
@@ -1883,11 +1886,12 @@ static void ave_v4l2_teardown_drains_wq_before_m2m_release_test(struct kunit *te
 	tw.m2m_alive = false;
 	tw.mctf_alive = false;
 	init_completion(&tw.started);
-	INIT_WORK(&tw.work, ave_teardown_test_work_fn);
+	INIT_WORK_ONSTACK(&tw.work, ave_teardown_test_work_fn);
 	queue_work(ave->wq, &tw.work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&tw.started, HZ) > 0);
 
 	ave_v4l2_quiesce_and_release(ave, false);
+	destroy_work_on_stack(&tw.work);
 
 	KUNIT_EXPECT_TRUE(test, tw.m2m_alive);
 	KUNIT_EXPECT_TRUE(test, tw.mctf_alive);
