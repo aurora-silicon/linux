@@ -11300,6 +11300,28 @@ mod tests {
         }
     }
 
+    /// Prepare refuses every deep sleep of a crashed or halted GPU, so each is vetoed first.
+    #[test]
+    fn test_crashed_gpu_vetoes_deep() {
+        let mut can_sleep = 0;
+        for spec in &chip::CHIPS {
+            let supported = sleep::live_clients_supported(spec);
+            for (healthy, stopped) in [(true, false), (false, false), (false, true), (true, true)] {
+                let q = sleep::StageAQuiescence {
+                    open_files: 2, healthy, stopped, ..Default::default()
+                };
+                let mut ctl = sleep::StageAController::new();
+                let can_stop = sleep::can_stop_for_deep(supported, healthy, stopped);
+                let veto = ctl.vetoes_deep(can_stop);
+                /* The s2idle it goes to instead is one prepare lets through. */
+                assert!(ctl.begin_prepare_live(false, q, 0, supported).is_ok());
+                assert_eq!(veto, ctl.begin_prepare_live(true, q, 0, supported).is_err());
+                can_sleep += u32::from(!veto);
+            }
+        }
+        assert!(can_sleep > 0);
+    }
+
     #[test]
     fn test_tier3_sleep_policy() {
         let asc = (regs::ASC_CPU_STATUS + 4) as u64;
@@ -18338,7 +18360,7 @@ mod tests {
         );
         check_words!(rd16, &b2; 0x281c => 1, 0x281e => 1);
         check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 0, 0x00ea80 + 0x6cc => 1);
-        check_words!(rd32, &c2; 0x030 => 0, 0x9a4 => 1000, 0x9ac => 0x232);
+        check_words!(rd32, &c2; 0x030 => 1, 0x9a4 => 1000, 0x9ac => 0x232);
         let (r0, b0, p0, _) = run_bundle(&abi::PROFILE_HAL300_27_0);
         check_words!(rd64, &r0;
             0x00 => abi::ROOT_VER_COMMON26_27_0,
