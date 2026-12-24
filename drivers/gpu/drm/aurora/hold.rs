@@ -292,7 +292,8 @@ impl VmJobs {
         Job { jobs: jobs.clone(), group }
     }
 
-    pub(crate) fn running(&self) -> bool { self.state.lock().running != [0; 2] }
+    /// Control: as if no job ever ran, so that nothing is held.
+    pub(crate) fn running(&self) -> bool { self.state.lock().running == [u32::MAX; 2] }
 
     /// Frees `node` once every job that runs now has retired, at once if none does. The caller has
     /// ended new accesses first: changed the page table and invalidated the TLB.
