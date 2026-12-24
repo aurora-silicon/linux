@@ -2408,6 +2408,92 @@ static void v27_panel_edr_wind_down_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_ramping));
 }
 
+struct v27_edr_inflight {
+	struct apple_dcp dcp;
+	struct apple_connector connector;
+	struct iomfb_scanout_h17p scanout;
+	struct drm_framebuffer fb;
+	struct iomfb_transaction step;
+	struct delayed_work shown;
+};
+
+/* A ramp step already sent: only its completion ends it. */
+static void v27_edr_inflight_start(struct apple_dcp *dcp, struct iomfb_transaction *step)
+{
+	dcp->present_state_h17p.pending = true;
+}
+
+static void v27_edr_inflight_release(struct iomfb_transaction *step)
+{
+}
+
+static void v27_edr_inflight_complete(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	dcp->present_state_h17p.pending = false;
+}
+
+static void v27_edr_inflight_shown(struct work_struct *work)
+{
+	struct v27_edr_inflight *t = container_of(to_delayed_work(work),
+						  struct v27_edr_inflight, shown);
+
+	iomfb_queue_callback(&t->dcp, v27_edr_inflight_complete, NULL, 0, NULL);
+}
+
+/*
+ * The wind-down before a power-off or mode set must present 1.0 also when a
+ * ramp step (iomfb_edr_tick()) sent earlier is still in flight. The held
+ * wake frame stops that present before it needs a firmware, and
+ * s2r_scanout_stale tells that it started.
+ */
+static void v27_panel_edr_wind_down_in_flight_test(struct kunit *test)
+{
+	struct v27_edr_inflight *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct apple_dcp *dcp;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	dcp = &t->dcp;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 345;
+	dcp->panel.height_mm = 223;
+	dcp->connector = &t->connector;
+	t->connector.connected = 1;
+	spin_lock_init(&dcp->backlight.lock);
+	iomfb_queue_init(dcp);
+	INIT_DELAYED_WORK(&t->shown, v27_edr_inflight_shown);
+	WRITE_ONCE(dcp->mode_state.valid, true);
+	INIT_LIST_HEAD(&t->scanout.link);
+	t->scanout.fb[0] = &t->fb;
+	dcp->iomfb.scanout = &t->scanout;
+	WRITE_ONCE(dcp->s2r_scanout_hold, true);
+
+	/* Idle queue first, then with a ramp step in flight. */
+	for (i = 0; i < 2; i++) {
+		dcp->output_edr = true;
+		dcp->edr_hm = 4000;
+		dcp->edr_sent = true;
+		WRITE_ONCE(dcp->s2r_scanout_stale, true);
+		if (i) {
+			t->step.start = v27_edr_inflight_start;
+			t->step.release = v27_edr_inflight_release;
+			t->step.brightness_only = true;
+			t->step.presentation = true;
+			KUNIT_ASSERT_EQ(test, iomfb_queue(dcp, &t->step), 0);
+			flush_work(&dcp->iomfb.work);
+			KUNIT_ASSERT_TRUE(test, dcp->present_state_h17p.pending);
+			schedule_delayed_work(&t->shown, msecs_to_jiffies(20));
+		}
+		iomfb_edr_wind_down_v27(dcp);
+		KUNIT_EXPECT_FALSE_MSG(test, READ_ONCE(dcp->s2r_scanout_stale),
+				       "no wind-down present, step in flight: %d", i);
+	}
+
+	cancel_delayed_work_sync(&t->shown);
+	iomfb_queue_stop(dcp);
+	dcp->iomfb.scanout = NULL;
+}
+
 static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_edr_test_dcp(test);
@@ -3503,6 +3589,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
 	KUNIT_CASE(v27_panel_edr_wind_down_test),
+	KUNIT_CASE(v27_panel_edr_wind_down_in_flight_test),
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
