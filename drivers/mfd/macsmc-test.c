@@ -36,7 +36,7 @@ struct macsmc_test_context {
 	/* Sleeps ended for an event that was read. */
 	unsigned int ended;
 	/* The wait for a quiet port: its steps, and up to which one events come. */
-	unsigned int steps, busy_steps;
+	unsigned int steps, busy_steps, detach_step, attach_step;
 };
 
 #define MACSMC_TEST_AP_IDLE	0
@@ -1655,7 +1655,8 @@ static void macsmc_test_port_step(struct apple_smc *smc)
 	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
 
 	ctx->steps++;
-	if (ctx->steps <= ctx->busy_steps)
+	if (ctx->steps <= ctx->busy_steps || ctx->steps == ctx->detach_step ||
+	    ctx->steps == ctx->attach_step)
 		atomic_inc(&smc->notifications);
 }
 
@@ -1687,6 +1688,16 @@ static void macsmc_port_settle_test(struct kunit *test)
 	ctx->busy_steps = 10;
 	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->steps, quiet + 10);
+
+	/* A Mac that restarts on the cable: its second round, 7.7 and 9.6 s after the first. */
+	ctx->steps = 0;
+	ctx->busy_steps = 0;
+	ctx->detach_step = 7700 / SMC_PORT_STEP_MS;
+	ctx->attach_step = 9600 / SMC_PORT_STEP_MS;
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, ctx->attach_step + quiet);
+	ctx->detach_step = 0;
+	ctx->attach_step = 0;
 
 	/* Never quiet: no sleep, after a bounded wait. */
 	ctx->steps = 0;
