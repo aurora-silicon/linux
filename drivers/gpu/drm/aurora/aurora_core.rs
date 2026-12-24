@@ -17004,6 +17004,49 @@ mod tests {
         assert!(!tr.outranked(low, 20));
     }
 
+    /// A long compute held by the gap and a render it outranks sleep on their gates while the
+    /// engine is idle: only the waiter timer can end that.
+    #[test]
+    fn test_classic_long_compute_gap_arms_timer() {
+        use kernel::dma_fence::RawDmaFence;
+
+        let now = 1_000_000_000u64;
+        let long = fw::ClassicTurn { queue: 1, prio: 2 };
+        let low = fw::ClassicTurn { queue: 2, prio: 3 };
+        let render = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let mut tr = ok!(fw::ClassicEngineTrack::new());
+        tr.set_sep_long_for_test(true);
+        let kind = fw::ClassicWaitKind::LongCompute { rt: false };
+        let gate_long = ok!(tr.register_waiter(long, 1, kind, None, now));
+        let gate_low = ok!(tr.register_waiter(low, 2, render, None, now));
+
+        // Inside the gap nobody wakes, so the timer has to be armed, without spinning.
+        tr.set_long_compute_gap_for_test(fence::now_ns() + 10_000_000_000);
+        let mut wakes = [None, None];
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 0);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+
+        // Work in flight or being published wakes the waiters itself.
+        ok!(tr.claim_render(3, false));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+        tr.release_render(3, false);
+
+        // Once the gap is over the long compute runs first, then the render.
+        tr.set_long_compute_gap_for_test(fence::now_ns().saturating_sub(1));
+        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+        assert_eq!(n, 1);
+        assert_eq!(delay, Some(fw::CLASSIC_WAITER_GRACE_NS));
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_long.raw()));
+        assert!(!shim::fence_is_signaled(gate_low.raw()));
+        let (_, n, _) = tr.forget_waiter_batch(long.queue, now, &mut wakes);
+        assert_eq!(n, 1);
+        ok!(wakes[0].take()).signal();
+        assert!(shim::fence_is_signaled(gate_low.raw()));
+        assert!(tr.next_grace_delay_ns(now).is_none());
+    }
+
     #[test]
     fn test_classic_long_compute_render_separation() {
         use fence::note_compute_ewma_us;
