@@ -943,6 +943,7 @@ ASAHI_TESTS = {
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-arena-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
+    'centauri-bt-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-bt-sco-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-recovery-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-physical-recovery-tests.py': [(out(), PASS)]
