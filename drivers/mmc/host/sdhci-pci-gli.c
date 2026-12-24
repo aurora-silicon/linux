@@ -12,6 +12,7 @@
 #include <linux/pci.h>
 #include <linux/mmc/mmc.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/iopoll.h>
 #include "sdhci.h"
@@ -925,7 +926,12 @@ static void gl9755_request_done(struct sdhci_host *host,
 	mmc_request_done(host->mmc, mrq);
 }
 
-static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
+static bool t6050_skip_resume_d3hot;
+module_param(t6050_skip_resume_d3hot, bool, 0444);
+MODULE_PARM_DESC(t6050_skip_resume_d3hot,
+		 "Skip the GL9755 L1.2 power cycle on T6050 system resume");
+
+static void gl9755_hw_setting(struct sdhci_pci_slot *slot, bool toggle_pm)
 {
 	struct pci_dev *pdev = slot->chip->pdev;
 	u32 value;
@@ -957,9 +963,11 @@ static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
 			    GLI_9755_CFG2_L1DLY_VALUE);
 	pci_write_config_dword(pdev, PCI_GLI_9755_CFG2, value);
 
-	/* toggle PM state to allow GL9755 to enter ASPM L1.2 */
-	pci_set_power_state(pdev, PCI_D3hot);
-	pci_set_power_state(pdev, PCI_D0);
+	/* Toggle PM state to allow GL9755 to enter ASPM L1.2. */
+	if (toggle_pm) {
+		pci_set_power_state(pdev, PCI_D3hot);
+		pci_set_power_state(pdev, PCI_D0);
+	}
 
 	/* mask the replay timer timeout of AER */
 	sdhci_gli_mask_replay_timer_timeout(pdev);
@@ -1723,7 +1731,7 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
 	struct sdhci_host *host = slot->host;
 
-	gl9755_hw_setting(slot);
+	gl9755_hw_setting(slot, true);
 	gli_pcie_enable_msi(slot);
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
 	host->mmc_host_ops.execute_tuning = gl9755_execute_tuning;
@@ -2080,15 +2088,28 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
 	struct sdhci_host *host = slot->host;
+	bool t6050 = of_machine_is_compatible("apple,t6050");
+	bool skip = t6050 && t6050_skip_resume_d3hot;
 	u32 val;
 	int ret;
+
+	/* A failed port restore can still reach the driver's resume callback. */
+	if (t6050 && !pci_device_is_present(chip->pdev)) {
+		pci_err(chip->pdev, "GL9755 inaccessible before resume setup\n");
+		return -ENODEV;
+	}
 
 	/*
 	 * A sleep that takes the reader's power resets its vendor configuration,
 	 * which the PCI core's state restore does not cover: set it up again as
 	 * at probe before the host resumes.
 	 */
-	gl9755_hw_setting(slot);
+	gl9755_hw_setting(slot, !skip);
+	if (t6050 && !pci_device_is_present(chip->pdev)) {
+		pci_err(chip->pdev, "GL9755 inaccessible after resume setup (D3hot %s)\n",
+			skip ? "skipped" : "requested");
+		return -ENODEV;
+	}
 	gl9755_vendor_init(host);
 
 	ret = sdhci_pci_gli_resume(chip);
