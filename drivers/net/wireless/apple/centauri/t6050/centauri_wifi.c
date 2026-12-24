@@ -579,6 +579,42 @@ static void post_receive(struct centauri_t6050_wifi *wifi, unsigned int ring,
 	put_unaligned_le32(slot + 1, descriptor + 12);
 }
 
+/*
+ * Whether the next consumed slot of @ring can be posted again. A descriptor's
+ * done flag can be visible before the firmware publishes the tail that releases
+ * its slot, and the posted head must not pass that tail.
+ */
+static bool refill_ready(struct centauri_t6050_wifi *wifi, unsigned int ring)
+{
+	u16 next = (READ_ONCE(wifi->rx_head[ring]) + 1) % ring_size[ring];
+
+	/* Nothing was consumed yet, so no slot is owed. */
+	if (!READ_ONCE(wifi->rx_seen[ring]))
+		return false;
+	return next != READ_ONCE(wifi->rx_next[ring]) &&
+	       next != index_read(wifi, 1, ring);
+}
+
+/*
+ * Post the consumed slots of @ring again, up to the firmware's tail. The next
+ * drain posts what is left.
+ */
+static bool refill_receive(struct centauri_t6050_wifi *wifi, unsigned int ring)
+{
+	bool posted = false;
+
+	while (refill_ready(wifi, ring)) {
+		u16 slot = wifi->rx_head[ring];
+
+		post_receive(wifi, ring, slot);
+		WRITE_ONCE(wifi->rx_head[ring], (slot + 1) % ring_size[ring]);
+		dma_wmb();
+		index_write(wifi, 3, ring, wifi->rx_head[ring]);
+		posted = true;
+	}
+	return posted;
+}
+
 static bool data_rx_frame(const u8 *packet, unsigned int capacity,
 			  unsigned int length, u32 footer, unsigned int *offset,
 			  unsigned int *frame_length)
@@ -1203,6 +1239,7 @@ static void drain(struct centauri_t6050_wifi *wifi)
 	for (ring = 2; ring <= 4; ring++) {
 		unsigned int budget = ring_size[ring];
 
+		posted |= refill_receive(wifi, ring);
 		while (budget--) {
 			u16 slot = wifi->rx_next[ring], size, status, sequence;
 			u32 command, wire_command;
@@ -1211,7 +1248,9 @@ static void drain(struct centauri_t6050_wifi *wifi)
 			u8 *packet = wifi->a.window + rx_buffer[ring] +
 				     slot * BUFFER_SIZE;
 
-			if (!(READ_ONCE(descriptor[15]) & 4))
+			/* A slot not posted again yet keeps its old done flag. */
+			if (slot == wifi->rx_head[ring] ||
+			    !(READ_ONCE(descriptor[15]) & 4))
 				break;
 			dma_rmb();
 			size = get_unaligned_le16(packet + 0x10);
@@ -1219,7 +1258,7 @@ static void drain(struct centauri_t6050_wifi *wifi)
 			sequence = get_unaligned_le16(packet + 0x12);
 			wire_command = get_unaligned_le32(packet + 0x14);
 			command = wire_command & ~BIT(30);
-			wifi->rx_seen[ring]++;
+			WRITE_ONCE(wifi->rx_seen[ring], wifi->rx_seen[ring] + 1);
 			WRITE_ONCE(wifi->rx_next[ring],
 				   (slot + 1) % ring_size[ring]);
 			if (size < 24 || size > BUFFER_SIZE)
@@ -1283,12 +1322,7 @@ static void drain(struct centauri_t6050_wifi *wifi)
 				}
 			}
 refill:
-			post_receive(wifi, ring, wifi->rx_head[ring]);
-			wifi->rx_head[ring] =
-				(wifi->rx_head[ring] + 1) % ring_size[ring];
-			dma_wmb();
-			index_write(wifi, 3, ring, wifi->rx_head[ring]);
-			posted = true;
+			posted |= refill_receive(wifi, ring);
 		}
 	}
 	completions(wifi);
@@ -3077,10 +3111,22 @@ static bool control_pending(struct centauri_t6050_wifi *wifi)
 		const u8 *descriptor = wifi->a.window + TR_BASE +
 				       (ring - 1) * RING_SPAN + slot * 16;
 
-		if (READ_ONCE(descriptor[15]) & 4)
+		/* A slot not posted again yet keeps its old done flag. */
+		if (slot != READ_ONCE(wifi->rx_head[ring]) &&
+		    READ_ONCE(descriptor[15]) & 4)
 			return true;
 	}
 	return false;
+}
+
+/*
+ * Whether a refill that stopped at the firmware's tail can go on: a hint, read
+ * without wifi->lock.
+ */
+static bool refill_pending(struct centauri_t6050_wifi *wifi)
+{
+	return refill_ready(wifi, 2) || refill_ready(wifi, 3) ||
+	       refill_ready(wifi, 4);
 }
 
 irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
@@ -3099,15 +3145,15 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	/*
 	 * The data vectors go straight to rx_napi, whose poll takes both the
 	 * TX completions and the RX ring. The link worker runs for every
-	 * other vector, for a control message seen on a data vector, and
-	 * whenever rx_napi cannot take the data rings.
+	 * other vector, for a control message or an unfinished refill seen on
+	 * a data vector, and whenever rx_napi cannot take the data rings.
 	 */
 	data_only = irq == wifi->data_irq[0] || irq == wifi->data_irq[1];
 	if (READ_ONCE(wifi->rx_napi_on) && !READ_ONCE(wifi->data_paused))
 		napi_schedule(&wifi->rx_napi);
 	else
 		data_only = false;
-	if (!data_only || control_pending(wifi))
+	if (!data_only || control_pending(wifi) || refill_pending(wifi))
 		schedule_work(&wifi->link_work);
 	return IRQ_HANDLED;
 }
