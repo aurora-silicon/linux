@@ -109,6 +109,11 @@ def main():
                                    ('ave_dart_audit_mappings', 'ave_dart_audit_debugfs'))
         code += '#define ave_dart_audit_debugfs(ave) ave_dart_audit(ave, "debugfs")\n'
     has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
+    if 'ave_free_session(' in (src / 'ave-v4l2.c').read_text():
+        code += re.search(r'^#define AVE_STOPPED_LIMIT .*', header, re.M)[0] + '\n'
+        code += function((src / 'ave-v4l2.c').read_text(), 'ave_free_session')
+    else:
+        code += '#define AVE_STOPPED_LIMIT AVE_MAX_SESSIONS\n'
     for filename, names in groups.items():
         text = (src / filename).read_text()
         for name in names:

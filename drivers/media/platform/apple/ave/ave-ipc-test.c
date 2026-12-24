@@ -629,6 +629,10 @@ static void ave_ipc_test_buf_of(struct kunit *test)
 					-EPROTO);
 		}
 		KUNIT_EXPECT_EQ(test, prev_end, (size_t)ave_ipc_command_end(ave));
+		/* The final Process buffer is above bit 31. */
+		ave->unacked = BIT_ULL(AVE_BUF_COUNT - 1);
+		KUNIT_EXPECT_EQ(test, ave->unacked, BIT_ULL(AVE_BUF_COUNT - 1));
+		ave->unacked = 0;
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, 0), -EPROTO);
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, T_FW_BASE - 1), -EPROTO);
 		KUNIT_EXPECT_EQ(test, ave_ipc_buf_of(ave, T_FW_BASE), -EPROTO);
