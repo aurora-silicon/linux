@@ -862,6 +862,7 @@ struct apple_pcie_port {
 	bool			needs_stop;
 	bool			link_failed;
 	atomic64_t		kept_cfg_failure;
+	atomic_t		root_pmcsr;
 	bool			sleep_clock_failed;
 	bool			irq_disabled;
 	/* Parent masked for a while: asserted with nothing pending, see apple_pcie_port_note_empty() */
@@ -5108,6 +5109,29 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 }
 
 /*
+ * A failed power-state read can mean the host refused config access
+ * or the mapped word itself was all ones. Keep the first failure for
+ * the reader's root port independently of its endpoint link check.
+ * A nonzero PMCSR offset arms the observation until PM_POST_SUSPEND.
+ */
+#define T6050_RP_REFUSED	BIT(12)
+#define T6050_RP_ONES		BIT(13)
+
+static void apple_pcie_t6050_note_root_pmcsr(struct apple_pcie *pcie, unsigned int devfn,
+					     int where, int ret)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (devfn != PCI_DEVFN(port->idx, 0))
+			continue;
+		atomic_cmpxchg(&port->root_pmcsr, where,
+			       where | (ret ? T6050_RP_REFUSED : T6050_RP_ONES));
+		break;
+	}
+}
+
+/*
  * While the link comes back after a sleep, the PCI core's resume_noirq asks the functions for
  * their power state. A function out of reset is in D0, so that is the answer until they are.
  */
@@ -5128,8 +5152,13 @@ static int apple_pcie_config_read(struct pci_bus *bus, unsigned int devfn, int w
 			return PCIBIOS_SUCCESSFUL;
 		}
 	}
-	if (!pcie || !pcie->cio_dart)
-		return pci_generic_config_read(bus, devfn, where, size, val);
+	if (!pcie || !pcie->cio_dart) {
+		ret = pci_generic_config_read(bus, devfn, where, size, val);
+		if (size == 2 && where > 0 && !bus->number && pcie && pcie->t6050_port &&
+		    (ret || *val == U16_MAX))
+			apple_pcie_t6050_note_root_pmcsr(pcie, devfn, where, ret);
+		return ret;
+	}
 	/* A deep-sleep stop closes config space under this lock. */
 	raw_spin_lock_irqsave(&pcie->cio_cfg_lock, flags);
 	ret = pci_generic_config_read(bus, devfn, where, size, val);
@@ -6904,6 +6933,22 @@ static void apple_pcie_t6050_park_kept(struct apple_pcie *pcie)
 	}
 }
 
+/* Called with the rescan lock held, before removal or runtime suspend. */
+static void apple_pcie_t6050_watch_roots(struct apple_pcie *pcie, struct pci_bus *bus)
+{
+	struct apple_pcie_port *port;
+	struct pci_dev *rp;
+
+	list_for_each_entry(rp, &bus->devices, bus_list) {
+		if (PCI_FUNC(rp->devfn) || !rp->pm_cap)
+			continue;
+		port = apple_pcie_port_from_root(pcie, rp);
+		if (port && port != pcie->t6050_port && port->pwren &&
+		    !(pcie->t6050_parked & BIT(port->idx)))
+			atomic_set(&port->root_pmcsr, rp->pm_cap + PCI_PM_CTRL);
+	}
+}
+
 static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
@@ -6911,6 +6956,7 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 	struct pci_dev *dev, *tmp;
 
 	pci_lock_rescan_remove();
+	apple_pcie_t6050_watch_roots(pcie, bridge->bus);
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (port == pcie->t6050_port || !port->pwren ||
 		    ((pcie->t6050_parked | pcie->t6050_keep) & BIT(port->idx)))
@@ -7411,7 +7457,12 @@ static void apple_pcie_t6050_report_kept(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		u64 failure = atomic64_xchg(&port->kept_cfg_failure, 0);
 		int offset = failure & (PCI_CFG_SPACE_EXP_SIZE - 1);
+		int root = atomic_xchg(&port->root_pmcsr, 0);
 
+		if (root & (T6050_RP_REFUSED | T6050_RP_ONES))
+			dev_info(pcie->dev, "port %d: first root PMCSR read failure at %#x (%s)\n",
+				 port->idx, root & (PCI_CFG_SPACE_EXP_SIZE - 1),
+				 root & T6050_RP_REFUSED ? "config refused" : "read all ones");
 		if (!failure || failure == (u64)T6050_CFG_ARMED)
 			continue;
 		if (failure & T6050_CFG_LATCHED)
