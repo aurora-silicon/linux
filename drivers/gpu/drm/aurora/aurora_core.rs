@@ -15006,7 +15006,6 @@ mod tests {
             },
         ];
         let pwr = V27_2PowerParams {
-            perf_states: &states,
             perf_base_pstate: 1,
             perf_max_pstate: 2,
             min_sram_microvolt: 750_000,
@@ -15050,9 +15049,6 @@ mod tests {
             se_kp: SoftF32::from_bits(0x3f80_0000),
             se_kp_1: SoftF32::from_bits(0x3f40_0000),
             se_reset_criteria: 2,
-            power_zones: &[],
-            aux_cs: Some(&states),
-            aux_afr: Some(&states),
         };
 
         let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -15115,6 +15111,10 @@ mod tests {
                 id_clusters: id_cl,
                 copy_bytes: 0x10000,
                 has_sram_table: !soc.is_g13,
+                perf_states: &states,
+                power_zones: &[],
+                aux_cs: Some(&states),
+                aux_afr: Some(&states),
                 pwr: &pwr,
             };
 
