@@ -1057,6 +1057,77 @@ static void centauri_test_link_worker(struct work_struct *work)
 	atomic_inc(&centauri_test_kick_runs);
 }
 
+/* The last buffer of the pool is used, and the ring and its cookies wrap. */
+static void centauri_rx_ring_wrap_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	const u16 last = DATA_RX_SLOTS - 1;
+	u16 post = last;
+	unsigned int processed = 0;
+	struct sk_buff_head frames;
+	bool reposted = false;
+	struct pci_dev *pdev;
+	u8 *descriptor;
+
+	/* The driver names its device when it reports a bad cookie. */
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->dev.init_name = "centauri-test";
+	wifi->control->pdev = pdev;
+
+	__skb_queue_head_init(&frames);
+	/* The last cookie, one past it, and the first. */
+	centauri_test_rx_completion(wifi, last, last);
+	centauri_test_rx_completion(wifi, 0, DATA_RX_SLOTS);
+	centauri_test_rx_completion(wifi, 1, 1);
+	index_write(wifi, 2, 207, last);
+	index_write(wifi, 0, 207, 2);
+	index_write(wifi, 1, 12, 3);
+	KUNIT_EXPECT_TRUE(test, drain_rx_ring(wifi, 207, 0x240000, 12, 0x520000,
+					      DATA_RX_BUFFER, &post, &processed,
+					      &reposted, &frames));
+
+	KUNIT_EXPECT_EQ(test, processed, 3);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_bad, 1);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_reposted, 2);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), 2);
+	KUNIT_EXPECT_EQ(test, post, 1);
+	descriptor = wifi->a.window + 0x520000 + last * 16;
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(descriptor + 4),
+			(u64)DATA_RX_BUFFER + (last - 1) * 4096);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(descriptor + 12), last);
+}
+
+/* A pass that stops at the budget has link_work take what is left. */
+static void centauri_rx_budget_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	const u16 count = DATA_RX_BUDGET + 10;
+	u16 i;
+
+	atomic_set(&centauri_test_kick_runs, 0);
+	INIT_DELAYED_WORK(&wifi->link_work, centauri_test_link_worker);
+	writel(2, wifi->a.bar + 8);
+	wifi->data_probe_done = BIT(4);
+	wifi->connected = true;
+	for (i = 0; i < count; i++)
+		centauri_test_rx_completion(wifi, i, i + 1);
+	index_write(wifi, 0, 207, count);
+	index_write(wifi, 1, 12, count);
+
+	drain_data_rx(wifi);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), DATA_RX_BUDGET);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+
+	drain_data_rx(wifi);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), count);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_reposted, count);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_bad, 0);
+}
+
 static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 {
 	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
@@ -1148,6 +1219,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_rx_queue_limit_test),
+	KUNIT_CASE(centauri_rx_ring_wrap_test),
+	KUNIT_CASE(centauri_rx_budget_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
