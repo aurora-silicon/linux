@@ -78,16 +78,9 @@ pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_SHARED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 
 /// Leaf attributes of the memory of a Classic render pair that only the GPU touches while a VM
-/// maps it: no firmware mapping, and no CPU write before the pair is unmapped. Generation 15 keeps
-/// it in the GPU's L2 and the SLC, as `drm/asahi` does (g15/vm.rs, `LEAF_CACHED`). Its generation
-/// 16 allocator maps it uncached, so that stays as it is.
-pub(crate) const fn classic_gpu_only_pte(g15_abi: bool) -> u64 {
-    if g15_abi {
-        PTE_GPU_CACHED_RW
-    } else {
-        PTE_GPU_SHARED_RW
-    }
-}
+/// maps it: no firmware mapping, and no CPU write before the pair is unmapped. Both generation 15
+/// and generation 16 keep it in the GPU's L2 and the SLC (`LEAF_CACHED` in `drm/asahi`).
+pub(crate) const CLASSIC_GPU_ONLY_PTE: u64 = PTE_GPU_CACHED_RW;
 
 pub(super) const R_POOL_GVA: u64 = 0x70_1000_0000;
 
@@ -1150,9 +1143,8 @@ impl Vm {
     }
 
     fn map_classic_slot(
-        pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64), g15_abi: bool,
+        pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64),
     ) -> Result {
-        let gpu_only = classic_gpu_only_pte(g15_abi);
         for (base_va, pages) in [
             (sl.pre_gva[0], sl.pre0.pages()),
             (sl.pre_gva[1], sl.pre1.pages()),
@@ -1160,7 +1152,7 @@ impl Vm {
             (sl.heap_gva, sl.heap_meta.pages()),
             (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
         ] {
-            Self::map_within_attr(pt, span, base_va, pages, gpu_only)?;
+            Self::map_within_attr(pt, span, base_va, pages, CLASSIC_GPU_ONLY_PTE)?;
         }
         /* The CPU zeroes the TPC buffer after a GPU recovery, while it is mapped. */
         for (base_va, pages) in [
@@ -1213,7 +1205,7 @@ impl Vm {
                 let map_res: Result<u32> = (|| {
                     let mut g = self.inner.lock();
                     for (sl, &span) in new_slots.iter().zip(pass_ranges.iter()) {
-                        Self::map_classic_slot(&mut g.pt, sl, span, is_g15_abi)?;
+                        Self::map_classic_slot(&mut g.pt, sl, span)?;
                     }
                     Ok(g.binding.asid())
                 })();
@@ -1353,7 +1345,7 @@ impl Vm {
                     range,
                     range.0,
                     pages.pages(),
-                    classic_gpu_only_pte(rp.is_g15_abi),
+                    CLASSIC_GPU_ONLY_PTE,
                 )?;
                 Ok(g.binding.asid())
             })();
@@ -1410,10 +1402,16 @@ impl Vm {
                 ranges[0],
                 ranges[0].0,
                 rp.pb_heap.pages(),
-                classic_gpu_only_pte(rp.is_g15_abi),
+                CLASSIC_GPU_ONLY_PTE,
             )?;
-            for (&range, pages) in ranges[1..].iter().zip([
+            Self::map_within_attr(
+                &mut g.pt,
+                ranges[1],
+                ranges[1].0,
                 rp.uma_pool.pages(),
+                CLASSIC_GPU_ONLY_PTE,
+            )?;
+            for (&range, pages) in ranges[2..].iter().zip([
                 rp.uma_state.pages(),
                 rp.uma_list.pages(),
                 rp.managers.uma_aux_fw.pages.as_slice(),
@@ -1428,7 +1426,7 @@ impl Vm {
                         range,
                         range.0,
                         pages.pages(),
-                        classic_gpu_only_pte(rp.is_g15_abi),
+                        CLASSIC_GPU_ONLY_PTE,
                     )?;
                 }
             }
@@ -1437,7 +1435,7 @@ impl Vm {
                 .iter()
                 .zip(ranges[6..].iter())
             {
-                Self::map_classic_slot(&mut g.pt, sl, span, rp.is_g15_abi)?;
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
             if let Some(ref ct) = rp.ct {
                 Self::map_within_attr(
