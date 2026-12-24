@@ -2116,6 +2116,24 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 		return -ENODEV;
 	}
 
+	/* A readable vendor ID alone does not mean the BAR can answer. */
+	if (t6050) {
+		struct pci_dev *pdev = chip->pdev;
+		u16 command, pmcsr;
+
+		if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+		    PCI_POSSIBLE_ERROR(command) || !(command & PCI_COMMAND_MEMORY)) {
+			pci_err(pdev, "GL9755 memory decode unavailable on resume\n");
+			return -ENODEV;
+		}
+		if (pdev->pm_cap &&
+		    (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+		     (pmcsr & PCI_PM_CTRL_STATE_MASK))) {
+			pci_err(pdev, "GL9755 D0 not confirmed on resume\n");
+			return -ENODEV;
+		}
+	}
+
 	ret = sdhci_pci_gli_resume(chip);
 	if (ret)
 		return ret;
