@@ -37,6 +37,17 @@ const MAX_VMS_PER_FILE: usize = 64;
 /// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
 const MAX_DEVICE_VMS: u32 = 512;
 
+/// Return `DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS` when `spec`'s submission tier keeps every
+/// fragment pass (including tiler-heap OOM partial renders) ordered behind its fragment priors.
+#[inline]
+pub(crate) fn ordered_partial_renders_feat(spec: &ChipSpec) -> u64 {
+    if spec.ordered_partial_renders() {
+        u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS)
+    } else {
+        0
+    }
+}
+
 /// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
 #[inline]
 pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
@@ -786,6 +797,8 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }
+        /* Every fragment pass (including OOM partial renders) stays behind its fragment priors. */
+        args.feat_compat |= ordered_partial_renders_feat(reg.spec);
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
                 | u64::from(
