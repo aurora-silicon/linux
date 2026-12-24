@@ -2111,6 +2111,10 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 		return -ENODEV;
 	}
 	gl9755_vendor_init(host);
+	if (t6050 && !pci_device_is_present(chip->pdev)) {
+		pci_err(chip->pdev, "GL9755 inaccessible after vendor init\n");
+		return -ENODEV;
+	}
 
 	ret = sdhci_pci_gli_resume(chip);
 	if (ret)
@@ -2122,10 +2126,16 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	 * right after resume would take the card that sat in the slot for
 	 * removed. Wait for that card to show up again.
 	 */
-	if (host->mmc->card)
+	if (host->mmc->card) {
 		read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
 				  10000, 1500000, false, host,
 				  SDHCI_PRESENT_STATE);
+		/* An inaccessible reader can also report the card-present bit. */
+		if (t6050 && PCI_POSSIBLE_ERROR(val)) {
+			pci_err(chip->pdev, "GL9755 invalid card status on resume\n");
+			return -ENODEV;
+		}
+	}
 
 	return 0;
 }
