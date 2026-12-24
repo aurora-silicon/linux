@@ -14321,6 +14321,90 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_render_handover_fairness() {
+        use v27_2_rt::{Tier3RenderHandover, TIER3_HANDOVER_GRACE_NS};
+
+        let mut ho = Tier3RenderHandover::new();
+        let t0 = 10_000_000u64;
+
+        /* Single-VM fast path: empty queue never yields. */
+        checks!(
+            ho.is_empty(),
+            ho.head().is_none(),
+            !ho.should_yield(1, false, t0),
+            !ho.should_yield(1, true, t0)
+        );
+
+        /* VM 2 blocked behind VM 1's active renders: VM 1 must yield even across a long
+         * in-flight frame (> grace), because the grace timer only runs once the pipe is idle. */
+        ho.note_waiting(2);
+        ho.note_waiting(2);
+        ho.note_waiting(0);
+        eqs!(ho.head() => Some(2));
+        checks!(
+            !ho.is_empty(),
+            ho.should_yield(1, false, t0),
+            ho.should_yield(1, false, t0 + TIER3_HANDOVER_GRACE_NS * 4)
+        );
+
+        /* Pipe drains (idle = true): VM 1 starts VM 2's grace window and yields throughout it,
+         * while VM 2 enters immediately and clears its reservation on commit. */
+        let t_idle = t0 + TIER3_HANDOVER_GRACE_NS * 5;
+        checks!(
+            ho.should_yield(1, true, t_idle),
+            ho.should_yield(1, true, t_idle + TIER3_HANDOVER_GRACE_NS - 1),
+            !ho.should_yield(2, true, t_idle + TIER3_HANDOVER_GRACE_NS - 1)
+        );
+        ho.remove(2);
+        checks!(ho.is_empty(), !ho.should_yield(2, false, t_idle + TIER3_HANDOVER_GRACE_NS));
+
+        /* 3-VM FIFO order: VM 2 and VM 3 queue; VM 3 yields to VM 2 while idle. */
+        ho.note_waiting(2);
+        ho.note_waiting(3);
+        ho.note_waiting(2);
+        eqs!(ho.head() => Some(2));
+        checks!(
+            ho.should_yield(1, true, t_idle),
+            ho.should_yield(3, true, t_idle + 1_000),
+            !ho.should_yield(2, true, t_idle + 2_000)
+        );
+        /* VM 2 commits -> head advances to VM 3 with a fresh idle grace window. */
+        ho.remove(2);
+        eqs!(ho.head() => Some(3));
+        checks!(
+            ho.should_yield(2, false, t_idle + 3_000),
+            ho.should_yield(2, true, t_idle + 4_000),
+            !ho.should_yield(3, true, t_idle + 5_000)
+        );
+        ho.remove(3);
+        checks!(ho.is_empty());
+
+        /* Abandoned head waiter expires after TIER3_HANDOVER_GRACE_NS while idle and advances
+         * to the next waiter with a fresh grace window, then clears when that also expires. */
+        ho.note_waiting(4);
+        ho.note_waiting(5);
+        checks!(
+            ho.should_yield(1, true, t0),
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS - 1),
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS)
+        );
+        eqs!(ho.head() => Some(5));
+        checks!(
+            ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS * 2 - 1),
+            !ho.should_yield(1, true, t0 + TIER3_HANDOVER_GRACE_NS * 2),
+            ho.is_empty()
+        );
+
+        /* Queue teardown (drain_vm) and abort_in_flight clear waiting entries immediately. */
+        ho.note_waiting(6);
+        ho.note_waiting(7);
+        ho.remove(6);
+        eqs!(ho.head() => Some(7));
+        ho.clear();
+        checks!(ho.is_empty(), ho.head().is_none());
+    }
+
+    #[test]
     fn test_tier3_vm_switch_and_drain_cursor_gate() {
         /* Same VM pipelines freely even with active flights or undrained DM cursor. */
         checks!(
@@ -15587,6 +15671,191 @@ mod tests {
             ok!(wakes[0].as_ref()).signal();
             assert!(shim::fence_is_signaled(gate_b.raw()));
             assert!(!shim::fence_is_signaled(gate_a.raw()));
+        }
+    }
+
+    #[test]
+    fn test_classic_render_yields_to_peer_and_same_vm_long() {
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let now = 5_000_000u64;
+        let rend = fw::ClassicWaitKind::Render { mesh: false, initbm: false };
+        let mesh = fw::ClassicWaitKind::Render { mesh: true, initbm: false };
+        let comp = fw::ClassicWaitKind::Compute { rt: false };
+        let long = fw::ClassicWaitKind::LongCompute { rt: false };
+        let mut wakes: [Option<Fence>; 4] = [const { None }; 4];
+
+        /* 1. Equal-priority peer compute waiter must not sit out CLASSIC_AGE_TURNS renders:
+         *    VM 1 render yields immediately once contended, stays blocked in waiter_blocked
+         *    while its own active renders drain, and VM 2 compute wakes first. */
+        {
+            let mut tr = ok!(fw::ClassicEngineTrack::new());
+            let slot_r = stamp_slot!(20);
+            let (r1, _) = ok!(slot_r.push(false));
+            let (r2, _) = ok!(slot_r.push(false));
+            ok!(tr.note_render_for_test(1, r1, false, false));
+            ok!(tr.note_render_for_test(1, r2, false, false));
+            let q1 = fw::ClassicTurn { queue: 1, prio: 2 };
+            let q2 = fw::ClassicTurn { queue: 2, prio: 2 };
+            tr.note_contention(now);
+            let gate_c = ok!(tr.register_waiter(q2, 2, comp, None, now));
+
+            assert!(tr.render_yields_to_waiter(q1, 1, false, false, now));
+            assert!(!tr.render_yields_to_waiter(
+                q1,
+                1,
+                false,
+                false,
+                now + fw::CLASSIC_SHARE_WINDOW_NS,
+            ));
+            let gate_r = ok!(tr.register_waiter(q1, 1, rend, None, now + 1_000));
+
+            /* Both renders active, then 1 active: VM 1 render must NOT wake ahead of VM 2 compute. */
+            assert_eq!(tr.take_next_wakes(now + 2_000, &mut wakes).0, 0);
+            assert_eq!(slot_r.retire_hardirq(1, 1), 1);
+            assert_eq!(tr.take_next_wakes(now + 3_000, &mut wakes).0, 0);
+            assert!(!shim::fence_is_signaled(gate_r.raw()));
+            assert!(!shim::fence_is_signaled(gate_c.raw()));
+
+            /* Final in-flight render retires: VM 2 compute wakes first, VM 1 stays parked. */
+            assert_eq!(slot_r.retire_hardirq(2, 2), 1);
+            let (n, delay) = tr.take_next_wakes(now + 4_000, &mut wakes);
+            assert_eq!(n, 1);
+            assert!(delay.is_some());
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(gate_c.raw()));
+            assert!(!shim::fence_is_signaled(gate_r.raw()));
+
+            /* Expired unpruned woken waiter no longer blocks fresh renders. */
+            assert!(!tr.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 9, prio: 2 },
+                1,
+                false,
+                false,
+                now + 4_000 + fw::CLASSIC_WAITER_GRACE_NS,
+            ));
+
+            /* Passing baton from VM 2 wakes VM 1 render. */
+            let (_, n, _) = tr.forget_waiter_batch(q2.queue, now + 5_000, &mut wakes);
+            assert_eq!(n, 1);
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(gate_r.raw()));
+        }
+
+        /* 2. Priority order and non-mesh render concurrency preserved under contention;
+         *    mesh renders yield to/from conflicting peer renders. */
+        {
+            let mut tr2 = ok!(fw::ClassicEngineTrack::new());
+            tr2.note_contention(now);
+            let _g_low_c = ok!(tr2.register_waiter(
+                fw::ClassicTurn { queue: 10, prio: 2 },
+                2,
+                comp,
+                None,
+                now,
+            ));
+            let hi_r = fw::ClassicTurn { queue: 11, prio: 1 };
+            assert!(!tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+            tr2.advance_pub_turn_for_test(fw::CLASSIC_AGE_TURNS - 1);
+            assert!(!tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+            tr2.advance_pub_turn_for_test(1);
+            assert!(tr2.render_yields_to_waiter(hi_r, 1, false, false, now));
+        }
+        {
+            let mut tr3 = ok!(fw::ClassicEngineTrack::new());
+            tr3.note_contention(now);
+            let _g_peer_r = ok!(tr3.register_waiter(
+                fw::ClassicTurn { queue: 20, prio: 2 },
+                2,
+                rend,
+                None,
+                now,
+            ));
+            assert!(!tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                false,
+                false,
+                now,
+            ));
+            assert!(tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                true,
+                false,
+                now,
+            ));
+            let _g_peer_m = ok!(tr3.register_waiter(
+                fw::ClassicTurn { queue: 22, prio: 2 },
+                3,
+                mesh,
+                None,
+                now + 1_000,
+            ));
+            assert!(tr3.render_yields_to_waiter(
+                fw::ClassicTurn { queue: 21, prio: 2 },
+                1,
+                false,
+                false,
+                now + 1_000,
+            ));
+        }
+
+        /* 3. Concurrent non-mesh renders queued ahead of a compute waiter still batch-wake. */
+        {
+            let mut tr4 = ok!(fw::ClassicEngineTrack::new());
+            let slot_c = stamp_slot!(21);
+            let (fc, _) = ok!(slot_c.push(true));
+            ok!(tr4.note_compute_for_test(9, fc, false));
+            tr4.note_contention(now);
+            let g_r1 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 30, prio: 2 }, 1, rend, None, now));
+            let g_r2 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 31, prio: 2 }, 2, rend, None, now + 1_000));
+            let g_c3 = ok!(tr4.register_waiter(fw::ClassicTurn { queue: 32, prio: 2 }, 3, comp, None, now + 2_000));
+            assert_eq!(slot_c.retire_hardirq(1, 1), 1);
+            let (n, _) = tr4.take_next_wakes(now + 3_000, &mut wakes);
+            assert_eq!(n, 2);
+            for f in wakes[..n].iter_mut().filter_map(Option::take) {
+                f.signal();
+            }
+            checks!(
+                shim::fence_is_signaled(g_r1.raw()),
+                shim::fence_is_signaled(g_r2.raw()),
+                !shim::fence_is_signaled(g_c3.raw())
+            );
+        }
+
+        /* 4. Same-VM LongCompute when sep_long is true: higher priority yields immediately,
+         *    equal/lower priority yields once aged by CLASSIC_AGE_TURNS. */
+        for (r_prio, l_prio, age_turns) in [
+            (2u8, 1u8, 0u64),
+            (2, 2, fw::CLASSIC_AGE_TURNS),
+            (0, 0, fw::CLASSIC_AGE_TURNS),
+            (2, 3, fw::CLASSIC_AGE_TURNS),
+        ] {
+            let mut tr5 = ok!(fw::ClassicEngineTrack::new());
+            tr5.set_sep_long_for_test(true);
+            tr5.note_contention(now);
+            let slot_sr = stamp_slot!(22);
+            let (fr, _) = ok!(slot_sr.push(false));
+            ok!(tr5.note_render_for_test(1, fr, false, false));
+            let r_turn = fw::ClassicTurn { queue: 40, prio: r_prio };
+            let l_turn = fw::ClassicTurn { queue: 41, prio: l_prio };
+            let g_long = ok!(tr5.register_waiter(l_turn, 1, long, None, now));
+            if age_turns > 0 {
+                assert!(!tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+                tr5.advance_pub_turn_for_test(age_turns - 1);
+                assert!(!tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+                tr5.advance_pub_turn_for_test(1);
+            }
+            assert!(tr5.render_yields_to_waiter(r_turn, 1, false, false, now));
+            let g_rend = ok!(tr5.register_waiter(r_turn, 1, rend, None, now + 1_000));
+            assert_eq!(tr5.take_next_wakes(now + 2_000, &mut wakes).0, 0);
+            assert_eq!(slot_sr.retire_hardirq(1, 1), 1);
+            let (n, _) = tr5.take_next_wakes(now + 3_000, &mut wakes);
+            assert_eq!(n, 1);
+            ok!(wakes[0].take()).signal();
+            assert!(shim::fence_is_signaled(g_long.raw()));
+            assert!(!shim::fence_is_signaled(g_rend.raw()));
         }
     }
 
