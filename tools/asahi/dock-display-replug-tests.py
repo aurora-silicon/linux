@@ -78,8 +78,13 @@ MUTATIONS = {
     'poweroff-ignores-fw-unplug': ('dcp', '\t\tif (!display_gone)\n\t\t\tdisplay_gone = dcp_typec_fw_unplugs(dcp) !=\n'
                                    '\t\t\t\t       READ_ONCE(dcp->crtc_fw_unplugs);\n', ''),
     # The check outside the queue's lock: acceptance can slip between it and the cancel.
-    'unlocked-check': ('iomfb', '\tguard(mutex)(&dcp->iomfb.lock);\n\tif (state->pending && state->accepted) {',
-                       '\tif (state->pending && state->accepted) {'),
+    'unlocked-check': ('iomfb', '\tguard(mutex)(&dcp->iomfb.lock);\n'
+                       '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {',
+                       '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {'),
+    # A crashed or stopped processor still keeps and re-arms a doomed swap watchdog.
+    'crashed-still-keeps': ('iomfb', '\tif (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {\n'
+                            '\t\tcancel_delayed_work(&dcp->swap_watchdog_wq);\n'
+                            '\t\treturn false;\n\t}\n', ''),
     # The retired present of a display that went retrains what is plugged in now.
     'lost-retrains': ('dcp', '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n\t\tdcp_drm_crtc_vblank(dcp->crtc);\n\t\treturn;\n',
                       '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n'),
@@ -616,12 +621,37 @@ static void started_before_detach(void)
 	puts("ok a detach between the retirement and the retrain: the replacement left alone");
 }
 
+static void crashed_no_watchdog(void)
+{
+	struct apple_dcp *d;
+
+	/* Crashed processor with an accepted present: never keeps or re-arms the watchdog. */
+	d = pipe(DRM_MODE_CONNECTOR_USB);
+	accept();
+	d->crashed = true;
+	assert(!iomfb_present_lost(d, false));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	assert(!iomfb_present_lost(d, true));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	dcp_swap_watchdog_arm(d);
+	assert(!d->swap_watchdog_wq.pending);
+
+	/* Stopped queue with an accepted present: same. */
+	d = pipe(DRM_MODE_CONNECTOR_USB);
+	accept();
+	d->iomfb.stopped = true;
+	assert(!iomfb_present_lost(d, false));
+	assert(!d->swap_watchdog_wq.pending && !infos);
+	puts("ok crashed/stopped processor: present lost cancels watchdog without spamming");
+}
+
 int main(void)
 {
 	lost_display();
 	started_before_detach();
 	acceptance_during_poweroff();
 	live_outputs();
+	crashed_no_watchdog();
 	puts("PASS a dock display's present in flight across its unplug, power-off and replug");
 	return 0;
 }

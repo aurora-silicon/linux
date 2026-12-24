@@ -1580,6 +1580,7 @@ struct apple_dcp {
     void *dev;
     int fw_compat;
     bool main_display;
+    bool crashed;
     bool desktop_external;
     bool ext272_pipe_off;
     struct dcp_desktop *desktop;
