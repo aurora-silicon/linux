@@ -450,6 +450,9 @@ bool apple_sleep_radio_port_ready(void);
  */
 void apple_sleep_apcie_ports_owned(bool owned);
 
+/* T8132: the shared block failed to power back up on a deep wake. */
+bool apple_sleep_apcie_raise_failed(void);
+
 /* One APCIe port's host has that port back after a real sleep, so the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx);
 
@@ -842,6 +845,11 @@ static inline void apple_sleep_radio_port_up(void)
 
 static inline void apple_sleep_apcie_ports_owned(bool owned)
 {
+}
+
+static inline bool apple_sleep_apcie_raise_failed(void)
+{
+	return false;
 }
 
 static inline void apple_sleep_apcie_port_up(unsigned int idx)

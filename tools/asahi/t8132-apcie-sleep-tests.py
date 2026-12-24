@@ -39,6 +39,9 @@ actual = [table.group(), define.group()] + [
     )
 ]
 
+sleep = (root / "drivers/soc/apple/sleep.c").read_text()
+actual.insert(0, function(sleep, "apple_sleep_apcie_raise_failed"))
+
 # The wake's hook: in the host's resume, outside the adopted-link hosts' block.
 resume = function(src, "apple_pcie_resume_noirq")
 hook = resume.index("\tif (pcie->t8132_sleep_down)\n\t\treturn apple_pcie_t8132_resume_noirq(pcie);")

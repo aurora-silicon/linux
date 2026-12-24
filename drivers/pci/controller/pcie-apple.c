@@ -6625,6 +6625,7 @@ static int apple_pcie_t8132_port_restore_begin(struct apple_pcie_port *port)
 static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, bool touch_mmio)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
+	const char *reason = "sleep";
 	struct pci_dev *rp;
 
 	gpiod_direction_output(port->sleep_perst, 1);
@@ -6638,9 +6639,12 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, 
 		pci_dev_set_disconnected(rp, NULL);
 		pci_dev_put(rp);
 	}
+	if (!touch_mmio)
+		reason = pm_resume_via_firmware() ? "deep APCIe raise failure" :
+						    "s2idle APCIe raise failure";
 	dev_err(port->pcie->dev,
 		"port %d: not back after %s: %d; its functions are out of reach until a restart\n",
-		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
+		port->idx, reason, err);
 }
 
 /*
@@ -6659,7 +6663,8 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 
 	pcie->t8132_sleep_down = false;
 
-	if (s2idle_lowered && apple_sleep_s2idle_ans_failed()) {
+	if (apple_sleep_apcie_raise_failed() ||
+	    (s2idle_lowered && apple_sleep_s2idle_ans_failed())) {
 		list_for_each_entry(port, &pcie->ports, entry)
 			if (!READ_ONCE(port->link_failed))
 				apple_pcie_t8132_port_failed(port, -EIO, false);

@@ -1806,6 +1806,15 @@ static bool apple_sleep_deep_vetoed(void)
 	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 
+bool apple_sleep_apcie_raise_failed(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && pm_resume_via_firmware() && READ_ONCE(s->pcie_ans_stopped) &&
+	       READ_ONCE(s->pcie_ans_on_ret);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_apcie_raise_failed);
+
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
 void apple_sleep_apcie_port_up(unsigned int idx)
 {

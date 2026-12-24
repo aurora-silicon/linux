@@ -346,6 +346,11 @@ static bool pm_resume_via_firmware(void)
 	return via_firmware;
 }
 
+static struct apple_sleep {
+	bool pcie_ans_stopped;
+	int pcie_ans_on_ret;
+} wake, *apple_sleep = &wake;
+
 static bool s2idle_apcie_lowered;
 static bool s2idle_ans_failed;
 
@@ -546,6 +551,14 @@ int main(void)
 		}
 	}
 
+	/* A prior error is irrelevant if this wake did not power-cycle the block. */
+	boot();
+	wake.pcie_ans_on_ret = -ETIMEDOUT;
+	sleep_and_wake();
+	for (int i = 0; i < PORTS; i++)
+		check_up(i);
+	wake.pcie_ans_stopped = true;
+
 	/* A refused sleep: nothing was lost and nothing is written */
 	boot();
 	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
@@ -554,6 +567,7 @@ int main(void)
 	assert(!apple_pcie_t8132_resume_noirq(&pcie));
 	for (int i = 0; i < PORTS; i++)
 		assert(!ports[i].irq_disabled && !writes[i] && !ups[i] && !darts[i].resumed);
+	wake.pcie_ans_on_ret = 0;
 
 	/*
 	 * Either port failing at each wait: both clock acks, ready, not busy, link up. The other
@@ -601,6 +615,17 @@ int main(void)
 	sleep_and_wake();
 	check_lost(1);
 	check_up(0);
+
+	/* Deep wake failed before the shared block was ready for port MMIO. */
+	boot();
+	wake.pcie_ans_stopped = true;
+	wake.pcie_ans_on_ret = -ETIMEDOUT;
+	sleep_and_wake();
+	for (int i = 0; i < PORTS; i++) {
+		check_lost(i);
+		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
+		assert(!ups[i] && !darts[i].resumed);
+	}
 
 	/* s2idle APCIe power-cycle restores both ports without pm_resume_via_firmware() */
 	boot();
