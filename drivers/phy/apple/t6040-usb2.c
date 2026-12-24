@@ -3861,9 +3861,10 @@ static bool __t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy, bool e
 	       !tphy->usb3_lent && tphy->usb3_up == tphy->pipe_switched;
 }
 
+/* The disk veto and prepare run before the display releases its lanes. */
 static bool t6040_can_sleep_in_place(const struct t6040_usb2_phy *tphy)
 {
-	return __t6040_can_sleep_in_place(tphy, false);
+	return __t6040_can_sleep_in_place(tphy, true);
 }
 
 /* Room for every name of t6040_sleep_in_place_misses() at once. */
@@ -3903,7 +3904,7 @@ bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
 		return false;
 
 	guard(mutex)(&tphy->lock);
-	return __t6040_can_sleep_in_place(tphy, true);
+	return t6040_can_sleep_in_place(tphy);
 }
 EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
 
@@ -3915,7 +3916,7 @@ int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&tphy->lock);
-	if (!__t6040_can_sleep_in_place(tphy, true)) {
+	if (!t6040_can_sleep_in_place(tphy)) {
 		char why[T6040_SLEEP_MISSES_LEN];
 
 		t6040_sleep_in_place_misses(tphy, why, sizeof(why));
@@ -3944,7 +3945,8 @@ static int t6040_sleep_enter_locked(struct t6040_usb2_phy *tphy)
 
 	lockdep_assert_held(&tphy->lock);
 	/* The mux moved since the prepare: that mode's clients don't come back this way. */
-	if (!t6040_can_sleep_in_place(tphy)) {
+	/* At entry the promised link teardown must have happened. */
+	if (!__t6040_can_sleep_in_place(tphy, false)) {
 		char why[T6040_SLEEP_MISSES_LEN];
 
 		t6040_sleep_in_place_misses(tphy, why, sizeof(why));
