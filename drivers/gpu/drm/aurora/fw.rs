@@ -14234,10 +14234,13 @@ impl Firmware {
         self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
-    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one.
+    /// Asked before a deep sleep starts: this GPU's firmware can't be stopped for one, or it has
+    /// crashed.
     pub(crate) fn stage_a_vetoes_deep(&self) -> bool {
-        let can_stop =
+        let supported =
             crate::sleep::live_clients_supported(self.spec) && self.stage_a_available();
+        let can_stop =
+            crate::sleep::can_stop_for_deep(supported, self.is_healthy(), self.stopped());
         self.stage_a.lock().vetoes_deep(can_stop)
     }
 
