@@ -524,6 +524,20 @@ static void hotplug_expect_other_live(struct kunit *test, struct hotplug_fixture
 	KUNIT_EXPECT_EQ(test, other->mode_probes, 0U);
 }
 
+static struct hotplug_fixture *hotplug_add_fixed(struct kunit *test, int type)
+{
+	struct hotplug_fixture *dp = test->priv;
+	struct hotplug_fixture *fixed;
+
+	fixed = drmm_kzalloc(dp->drm, sizeof(*fixed), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixed);
+	fixed->drm = dp->drm;
+	KUNIT_ASSERT_EQ(test, hotplug_init_output(test, fixed, type), 0);
+	fixed->dcp.fixed_connector = &fixed->connector;
+	fixed->dcp.fixed_connector_type = type;
+	return fixed;
+}
+
 static void hotplug_pair_timeout(struct kunit *test, bool bounce_hdmi, unsigned int cycles)
 {
 	struct hotplug_fixture *dp = test->priv;
@@ -531,12 +545,7 @@ static void hotplug_pair_timeout(struct kunit *test, bool bounce_hdmi, unsigned 
 	struct apple_connector *con;
 
 	/* Both clients observe the same DRM device on every hotplug. */
-	hdmi = drmm_kzalloc(dp->drm, sizeof(*hdmi), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, hdmi);
-	hdmi->drm = dp->drm;
-	KUNIT_ASSERT_EQ(test, hotplug_init_output(test, hdmi, DRM_MODE_CONNECTOR_HDMIA), 0);
-	hdmi->dcp.fixed_connector = &hdmi->connector;
-	hdmi->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	hdmi = hotplug_add_fixed(test, DRM_MODE_CONNECTOR_HDMIA);
 	output = bounce_hdmi ? hdmi : dp;
 	other = bounce_hdmi ? dp : hdmi;
 	con = &output->connector;
@@ -592,9 +601,91 @@ static void hotplug_hdmi_bounce_beside_dp(struct kunit *test)
 	hotplug_pair_timeout(test, true, 1);
 }
 
+/*
+ * Both sinks lose power. HDMI comes back first but its DCP times out.
+ * A client probing all outputs when DP returns or the panel becomes
+ * available must not include the crashed HDMI pipe in its next commit.
+ */
+static void hotplug_dual_loss_panel_return(struct kunit *test)
+{
+	struct hotplug_fixture *dp = test->priv;
+	struct hotplug_fixture *hdmi, *panel;
+	struct apple_connector *out;
+
+	hdmi = hotplug_add_fixed(test, DRM_MODE_CONNECTOR_HDMIA);
+	out = &hdmi->connector;
+	panel = hotplug_add_fixed(test, DRM_MODE_CONNECTOR_eDP);
+	panel->dcp.main_display = true;
+	panel->connector.base.status = connector_status_disconnected;
+
+	out->base.status = connector_status_connected;
+	out->connected = true;
+	dp->connector.base.status = connector_status_connected;
+	dp->connector.connected = true;
+	dcp_mode_begin(&dp->dcp.mode_state);
+	disconnected_hpd_event(out);
+	flush_work(&out->hotplug_wq);
+	disconnected_hpd_event(&dp->connector);
+	flush_work(&dp->connector.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, hdmi->observed_status, connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, dp->observed_status, connector_status_disconnected);
+
+	out->connected = true;
+	dcp_hotplug(&out->hotplug_wq);
+	KUNIT_ASSERT_EQ(test, hdmi->observed_status, connector_status_connected);
+	hdmi->dcp.iomfb.active = (struct iomfb_transaction *)1;
+	hdmi->dcp.iomfb.deadline = jiffies - 1;
+	iomfb_queue_timeout(&hdmi->dcp.iomfb.timeout.work);
+	flush_work(&out->hotplug_wq);
+	flush_work(&hdmi->dcp.vblank_wq);
+	KUNIT_ASSERT_TRUE(test, hdmi->dcp.crashed);
+	KUNIT_ASSERT_EQ(test, hdmi->observed_status, connector_status_disconnected);
+
+	/* Stale HDMI signal before its own hotplug work gets to clear it. */
+	out->connected = true;
+	KUNIT_EXPECT_EQ(test, dcp_mode_hotplug(&dp->dcp.mode_state, true,
+					       &dp->connector.connected), 0U);
+	KUNIT_EXPECT_FALSE(test, dp->connector.connected);
+	KUNIT_EXPECT_TRUE(test, dcp_mode_finish(&dp->dcp.mode_state, true,
+						&dp->connector.connected) & DCP_HOTPLUG_NOTIFY);
+	KUNIT_EXPECT_FALSE(test, dp->dcp.mode_state.valid);
+	dcp_hotplug(&dp->connector.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, dp->observed_status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, apple_connector_detect(&out->base, false),
+			connector_status_disconnected);
+
+	/* Model panel availability, without a lid interrupt or real scanout. */
+	panel->connector.connected = true;
+	dcp_hotplug(&panel->connector.hotplug_wq);
+	hotplug_expect_other_live(test, panel);
+	KUNIT_EXPECT_EQ(test, apple_connector_detect(&dp->connector.base, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, apple_connector_detect(&out->base, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, hdmi->notifications, 6U);
+	KUNIT_EXPECT_EQ(test, panel->notifications, 6U);
+	KUNIT_EXPECT_EQ(test, dp->notifications, 6U);
+
+	dcp_hotplug(&out->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, out->connected);
+	KUNIT_EXPECT_EQ(test, hdmi->observed_status, connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, hdmi->notifications, 7U);
+	dcp_s2r_forget_crash(&hdmi->dcp);
+	out->connected = true;
+	dcp_s2r_restart_done(&hdmi->dcp, 0);
+	flush_work(&out->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, hdmi->observed_status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, dp->observed_status, connector_status_connected);
+	hotplug_expect_other_live(test, panel);
+	KUNIT_EXPECT_EQ(test, hdmi->notifications, 8U);
+	KUNIT_EXPECT_EQ(test, panel->notifications, 8U);
+	KUNIT_EXPECT_EQ(test, dp->notifications, 8U);
+}
+
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_replug_beside_hdmi),
 	KUNIT_CASE(hotplug_hdmi_bounce_beside_dp),
+	KUNIT_CASE(hotplug_dual_loss_panel_return),
 	KUNIT_CASE(hotplug_external_restart),
 	KUNIT_CASE(hotplug_external_replug_during_restart),
 	KUNIT_CASE(hotplug_route_failure_notify),
