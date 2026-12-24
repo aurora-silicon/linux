@@ -2163,7 +2163,12 @@ struct v27_panel_curve_wire {
 	u32 set_status;
 	unsigned int get_calls;
 	unsigned int set_calls;
-	u64 set_masks[4];
+	u64 set_masks[8];
+	u32 set_stages[8];
+	u32 set_types[8];
+	u32 set_params[8][5];
+	/* Refuse this A119 call, counted from 1. */
+	unsigned int refuse_call;
 	u32 last_in_len;
 	u32 last_out_len;
 	u32 last_block_type;
@@ -2209,13 +2214,19 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
-		if (w->set_calls < ARRAY_SIZE(w->set_masks))
+		if (w->set_calls < ARRAY_SIZE(w->set_masks)) {
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
+			w->set_stages[w->set_calls] = get_unaligned_le64(in + 0x18);
+			w->set_types[w->set_calls] = get_unaligned_le32(in + 0x5c);
+			for (int i = 0; i < 5; i++)
+				w->set_params[w->set_calls][i] =
+					get_unaligned_le32(in + 0x60 + 4 * i);
+		}
 		w->set_calls++;
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
-		put_unaligned_le32(w->set_status, out);
+		put_unaligned_le32(w->set_calls == w->refuse_call ? 1 : w->set_status, out);
 	} else {
 		return 0;
 	}
@@ -2348,6 +2359,95 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	WRITE_ONCE(dcp->panel_curve_checked, false);
 	KUNIT_EXPECT_EQ(test, dcp_panel_clear_layer0_curve(dcp), 0);
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
+}
+
+static void v27_expect_curve(struct kunit *test, const struct v27_panel_curve_wire *w,
+			     unsigned int call, u32 stage, u64 mask, u32 type)
+{
+	KUNIT_EXPECT_EQ(test, w->set_stages[call], stage);
+	KUNIT_EXPECT_EQ(test, w->set_masks[call], mask);
+	KUNIT_EXPECT_EQ(test, w->set_types[call], type);
+}
+
+/* PQ sets the blend and output curves; the next mode set clears both once. */
+static void v27_pq_curves_set_clear_test(struct kunit *test)
+{
+	/* 2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045 */
+	static const u32 srgb[] = { 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6 };
+	static const u32 none[5];
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	/* No PQ mode was set: an SDR mode set sends nothing. */
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 2U);
+	v27_expect_curve(test, w, 0, 0xc, 7, 4);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[0], srgb, sizeof(srgb));
+	v27_expect_curve(test, w, 1, 0xf, 7, 6);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[1], none, sizeof(none));
+	KUNIT_EXPECT_EQ(test, w->last_block_type, 0x34U);
+	KUNIT_EXPECT_EQ(test, w->last_param_count, 4U);
+	KUNIT_EXPECT_EQ(test, w->last_data_size, 0x290ULL);
+	KUNIT_EXPECT_EQ(test, w->last_curve_version, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 2, 0xf, 7, 0);
+	v27_expect_curve(test, w, 3, 0xf, 1, 0);
+	v27_expect_curve(test, w, 4, 0xc, 7, 0);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 6U);
+}
+
+/* A lone blend curve garbles the picture: a refused output curve removes it. */
+static void v27_pq_curves_refused_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->refuse_call = 2;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Curves that may be left behind fail the mode set and are cleared later. */
+static void v27_pq_curves_clear_error_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->set_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), -EREMOTEIO);
+
+	w->set_status = 0;
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Without the block methods or a queue the firmware's own mode stays. */
+static void v27_pq_curves_unsupported_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
 }
 
 static void v27_external_backlight_update_test(struct kunit *test)
@@ -3502,6 +3602,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_pq_curves_set_clear_test),
+	KUNIT_CASE(v27_pq_curves_refused_test),
+	KUNIT_CASE(v27_pq_curves_clear_error_test),
+	KUNIT_CASE(v27_pq_curves_unsupported_test),
 	KUNIT_CASE(v27_panel_edr_wind_down_test),
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
