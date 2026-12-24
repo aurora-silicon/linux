@@ -1619,7 +1619,7 @@ impl PgTable {
             return Err(e);
         }
         let attrs = self.store_pte(attrs);
-        self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attrs));
+        self.write_leaves(va, size, None, false, |i| encode_fw_pte(pages[i], attrs));
         shim::dsb_sy();
         Ok(())
     }
