@@ -5,6 +5,7 @@
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_client.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_modeset_lock.h>
 
@@ -90,25 +91,14 @@ static void hotplug_cleanup(void *data)
 	mutex_destroy(&fixture->dcp.iomfb.lock);
 }
 
-static int hotplug_test_init(struct kunit *test)
+static int hotplug_init_output(struct kunit *test, struct hotplug_fixture *fixture, int type)
 {
-	struct hotplug_fixture *fixture;
 	struct drm_connector *connector;
-	struct device *dev;
 	int ret;
 
-	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, fixture);
-	test->priv = fixture;
-	dev = drm_kunit_helper_alloc_device(test);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	fixture->drm = __drm_kunit_helper_alloc_drm_device(test, dev,
-							   sizeof(*fixture->drm), 0,
-							   DRIVER_MODESET | DRIVER_ATOMIC);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fixture->drm);
 	connector = &fixture->connector.base;
 	ret = drmm_connector_init(fixture->drm, connector, &hotplug_connector_funcs,
-				  DRM_MODE_CONNECTOR_DisplayPort, NULL);
+				  type, NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	drm_connector_helper_add(connector, &hotplug_connector_helper_funcs);
 	connector->polled = DRM_CONNECTOR_POLL_HPD;
@@ -121,7 +111,7 @@ static int hotplug_test_init(struct kunit *test)
 	mutex_init(&fixture->dcp.iomfb.lock);
 	INIT_LIST_HEAD(&fixture->dcp.iomfb.pending);
 	INIT_DELAYED_WORK(&fixture->dcp.iomfb.timeout, iomfb_queue_timeout);
-	fixture->dcp.dev = dev;
+	fixture->dcp.dev = fixture->drm->dev;
 	fixture->dcp.connector = &fixture->connector;
 	fixture->dcp.nr_modes = 1;
 	spin_lock_init(&fixture->dcp.mode_state.lock);
@@ -135,6 +125,23 @@ static int hotplug_test_init(struct kunit *test)
 	list_add(&fixture->observer.list, &fixture->drm->clientlist);
 	mutex_unlock(&fixture->drm->clientlist_mutex);
 	return kunit_add_action_or_reset(test, hotplug_cleanup, fixture);
+}
+
+static int hotplug_test_init(struct kunit *test)
+{
+	struct hotplug_fixture *fixture;
+	struct device *dev;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	test->priv = fixture;
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	fixture->drm = __drm_kunit_helper_alloc_drm_device(test, dev,
+							   sizeof(*fixture->drm), 0,
+							   DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fixture->drm);
+	return hotplug_init_output(test, fixture, DRM_MODE_CONNECTOR_DisplayPort);
 }
 
 static void hotplug_expect_notification(struct kunit *test,
@@ -507,7 +514,87 @@ static void hotplug_external_replug_during_restart(struct kunit *test)
 	hotplug_expect_notification(test, connector_status_connected);
 }
 
+static void hotplug_expect_other_live(struct kunit *test, struct hotplug_fixture *other)
+{
+	KUNIT_EXPECT_EQ(test, other->observed_status, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, other->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_TRUE(test, dcp_connector_connected(&other->connector));
+	KUNIT_EXPECT_FALSE(test, other->dcp.crashed);
+	KUNIT_EXPECT_TRUE(test, other->dcp.mode_state.valid);
+	KUNIT_EXPECT_EQ(test, other->mode_probes, 0U);
+}
+
+static void hotplug_pair_timeout(struct kunit *test, bool bounce_hdmi, unsigned int cycles)
+{
+	struct hotplug_fixture *dp = test->priv;
+	struct hotplug_fixture *hdmi, *output, *other;
+	struct apple_connector *con;
+
+	/* Both clients observe the same DRM device on every hotplug. */
+	hdmi = drmm_kzalloc(dp->drm, sizeof(*hdmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	hdmi->drm = dp->drm;
+	KUNIT_ASSERT_EQ(test, hotplug_init_output(test, hdmi, DRM_MODE_CONNECTOR_HDMIA), 0);
+	hdmi->dcp.fixed_connector = &hdmi->connector;
+	hdmi->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	output = bounce_hdmi ? hdmi : dp;
+	other = bounce_hdmi ? dp : hdmi;
+	con = &output->connector;
+	other->connector.base.status = connector_status_connected;
+	other->connector.connected = true;
+	con->base.status = connector_status_connected;
+	con->connected = true;
+
+	for (unsigned int i = 0; i < cycles; i++) {
+		con->connected = false;
+		dcp_hotplug(&con->hotplug_wq);
+		KUNIT_EXPECT_EQ(test, output->observed_status, connector_status_disconnected);
+		hotplug_expect_other_live(test, other);
+		con->connected = true;
+		dcp_hotplug(&con->hotplug_wq);
+		KUNIT_EXPECT_EQ(test, output->observed_status, connector_status_connected);
+		hotplug_expect_other_live(test, other);
+	}
+	KUNIT_EXPECT_EQ(test, other->notifications, 2 * cycles);
+
+	/* A timed-out output must stay disconnected even on a stale HPD. */
+	output->dcp.iomfb.active = (struct iomfb_transaction *)1;
+	output->dcp.iomfb.deadline = jiffies - 1;
+	iomfb_queue_timeout(&output->dcp.iomfb.timeout.work);
+	flush_work(&con->hotplug_wq);
+	flush_work(&output->dcp.vblank_wq);
+	KUNIT_ASSERT_TRUE(test, output->dcp.crashed);
+	KUNIT_EXPECT_EQ(test, output->observed_status, connector_status_disconnected);
+	hotplug_expect_other_live(test, other);
+	con->connected = true;
+	dcp_hotplug(&con->hotplug_wq);
+	KUNIT_EXPECT_FALSE(test, con->connected);
+	KUNIT_EXPECT_EQ(test, output->observed_status, connector_status_disconnected);
+	hotplug_expect_other_live(test, other);
+
+	dcp_s2r_forget_crash(&output->dcp);
+	con->connected = true;
+	dcp_s2r_restart_done(&output->dcp, 0);
+	flush_work(&con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, output->observed_status, connector_status_connected);
+	hotplug_expect_other_live(test, other);
+	KUNIT_EXPECT_EQ(test, output->notifications, 2 * cycles + 3);
+	KUNIT_EXPECT_EQ(test, other->notifications, 2 * cycles + 3);
+}
+
+static void hotplug_replug_beside_hdmi(struct kunit *test)
+{
+	hotplug_pair_timeout(test, false, 6);
+}
+
+static void hotplug_hdmi_bounce_beside_dp(struct kunit *test)
+{
+	hotplug_pair_timeout(test, true, 1);
+}
+
 static struct kunit_case hotplug_test_cases[] = {
+	KUNIT_CASE(hotplug_replug_beside_hdmi),
+	KUNIT_CASE(hotplug_hdmi_bounce_beside_dp),
 	KUNIT_CASE(hotplug_external_restart),
 	KUNIT_CASE(hotplug_external_replug_during_restart),
 	KUNIT_CASE(hotplug_route_failure_notify),
