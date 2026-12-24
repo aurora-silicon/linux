@@ -152,6 +152,8 @@ struct audiosrv_data {
 	bool warned_get_elements;
 	bool warned_get_product_attrs;
 	bool is_open;
+	/* Published instance belongs to the boot loader's adopted display (plug_lock). */
+	bool srv_adopted;
 	bool ready;
 	/*
 	 * A classic Open the firmware refused (-EINVAL), judged once the
@@ -230,7 +232,7 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 	struct apple_dcp *dcp = service->ep->dcp;
 	struct audiosrv_data *asrv = READ_ONCE(dcp->audiosrv);
 	struct apple_epic_service *old;
-	bool queue_start, was_open;
+	bool adopted, queue_start, was_open;
 
 	if (!asrv)
 		return;
@@ -241,6 +243,13 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 		return;
 
 	mutex_lock(&asrv->plug_lock);
+
+	/*
+	 * A fixed-port adopted display is about to be released by
+	 * dcp_release_adopted_dptx(): do not open its audio service, or the
+	 * firmware holds the link until Close is sent and the release times out.
+	 */
+	adopted = READ_ONCE(dcp->adopted_dptx_up);
 
 	/*
 	 * A classic Open is its instance's: clear is_open before publishing
@@ -256,7 +265,7 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	WRITE_ONCE(asrv->gen, asrv->gen + 1);
 #endif
-	queue_start = !asrv->reports_stopped;
+	queue_start = !asrv->reports_stopped && !adopted;
 	up_write(&asrv->srv_rwsem);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	wake_up_all(&asrv->gen_wq);
@@ -278,7 +287,8 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 	if (old)
 		afk_service_put(old);
 
-	asrv->plugged = true;
+	asrv->srv_adopted = adopted;
+	asrv->plugged = !adopted;
 	/* A new instance, maybe a new sink: its catalog is asked for afresh. */
 	WRITE_ONCE(asrv->elements_empty, false);
 	mutex_unlock(&asrv->plug_lock);
@@ -310,6 +320,7 @@ static void av_audiosrv_teardown(struct apple_epic_service *service)
 	/* A stale generation must not unplug its successor. */
 	if (owned) {
 		asrv->plugged = false;
+		asrv->srv_adopted = false;
 		WRITE_ONCE(asrv->is_open, false);
 		if (asrv->audio_dev)
 			dcpaud_disconnect(asrv->audio_dev);
@@ -1406,11 +1417,15 @@ void av_service_connect(struct apple_dcp *dcp)
 			return;
 	}
 
-	/* open AV audio service */
-	dev_info(dcp->dev, "%s: starting audio service, plugged:%d\n", __func__,  asrv->plugged);
 	scoped_guard(mutex, &asrv->plug_lock) {
-		opened = asrv->is_open || asrv->closing_srv == service;
+		opened = asrv->is_open || asrv->closing_srv == service ||
+			 asrv->srv_adopted || READ_ONCE(dcp->adopted_dptx_up) ||
+			 !av_audiosrv_published(asrv, service);
 		commits = asrv->open_commits;
+		if (!opened)
+			dev_info(dcp->dev,
+				 "%s: starting audio service, plugged:%d\n",
+				 __func__, asrv->plugged);
 	}
 	if (opened)
 		goto out;
