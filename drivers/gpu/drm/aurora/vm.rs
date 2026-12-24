@@ -2278,6 +2278,7 @@ impl Vm {
         let mut skipped = [0usize; 8];
         let mut skipped_n = 0usize;
         let mut bo_freed = 0u64;
+        let mut any_displaced = false;
 
         for _ in 0..MAX_VICTIMS_PER_VM {
             if bo_freed.saturating_add(spare_freed) >= target {
@@ -2305,6 +2306,7 @@ impl Vm {
                 }
                 break;
             }
+            any_displaced = true;
             mappings.displace(pt, self.scratch_page_dma,
                 |m| m._bo.as_ref().is_some_and(|b| core::ptr::eq(&**b, &*bo)),
                 || if asid != 0 { self.tlbi_bound(asid); } else { shim::dsb_sy(); },
@@ -2323,7 +2325,7 @@ impl Vm {
                 }
             }
         }
-        if bo_freed == 0 && newly_closed {
+        if !any_displaced && newly_closed {
             self.residency.reopen();
         }
         bo_freed.saturating_add(spare_freed)
