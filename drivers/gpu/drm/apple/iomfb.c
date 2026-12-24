@@ -6092,9 +6092,13 @@ bool dcp_edr_live(struct platform_device *pdev)
 #define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
 #define DCP_IOMFB_COLOR_CURVE_VERSION	1U
 #define DCP_COLOR_CURVE_NONE		0U
+#define DCP_COLOR_CURVE_PARAMETRIC	4U
+#define DCP_COLOR_CURVE_PQ_ENCODE	6U
 #define DCP_COLOR_CURVE_PARAMS		5U
 /* Curve slots. */
 #define DCP_COLOR_STAGE_LAYER		0U
+#define DCP_COLOR_STAGE_BLEND		0xcU
+#define DCP_COLOR_STAGE_OUTPUT		0xfU
 
 struct dcp_iomfb_get_block_req {
 	struct dcp_iomfb_block_args args;
@@ -6462,6 +6466,63 @@ static int dcp_clear_color_curve(struct apple_dcp *dcp, u32 stage)
 {
 	return dcp_set_color_curve(dcp, stage, 7, DCP_COLOR_CURVE_NONE, NULL) ?:
 	       dcp_set_color_curve(dcp, stage, 1, DCP_COLOR_CURVE_NONE, NULL);
+}
+
+/*
+ * The inverse of the sRGB curve, x < d ? c * x : (a * x + b)^g, as the
+ * single precision words g, a, b, c, d.
+ */
+static const u32 dcp_srgb_decode[DCP_COLOR_CURVE_PARAMS] = {
+	0x4019999a,	/* 2.4 */
+	0x3f72a76e,	/* 1 / 1.055 */
+	0x3d558919,	/* 0.055 / 1.055 */
+	0x3d9e8391,	/* 1 / 12.92 */
+	0x3d25aee6,	/* 0.04045 */
+};
+
+/* Remove what dcp_set_pq_curves() wrote. */
+int dcp_clear_pq_curves(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->pq_curves)
+		return 0;
+	ret = dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_OUTPUT) ?:
+	      dcp_clear_color_curve(dcp, DCP_COLOR_STAGE_BLEND);
+	if (!ret)
+		dcp->pq_curves = false;
+	return ret;
+}
+
+/*
+ * Give an external output in a PQ mode the PQ encoding it ends with.  In its
+ * own colour manager mode the firmware may send linear light instead, which
+ * the display shows as black.
+ *
+ * That alone garbles the picture: layers are blended in sRGB encoding, so the
+ * blend slot has to turn them back into linear light first.
+ *
+ * Curves the firmware refuses are removed again, and the output keeps the
+ * firmware's own mode.  Fails only if curves may be left behind.
+ */
+int dcp_set_pq_curves(struct apple_dcp *dcp)
+{
+	int ret;
+
+	/* Only queue pipes serialise the calls against swaps. */
+	if (!iomfb_uses_queue(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return 0;
+
+	dcp->pq_curves = true;
+	ret = dcp_set_color_curve(dcp, DCP_COLOR_STAGE_BLEND, 7,
+				  DCP_COLOR_CURVE_PARAMETRIC, dcp_srgb_decode) ?:
+	      dcp_set_color_curve(dcp, DCP_COLOR_STAGE_OUTPUT, 7,
+				  DCP_COLOR_CURVE_PQ_ENCODE, NULL);
+	if (!ret)
+		return 0;
+	dev_warn(dcp->dev, "PQ output curves not set: %d\n", ret);
+	return dcp_clear_pq_curves(dcp);
 }
 
 /*
