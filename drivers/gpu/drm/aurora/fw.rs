@@ -4135,10 +4135,14 @@ impl M5ThermalState {
 }
 
 pub(crate) struct FeedDetector {
+    counter_hz: u64,
     max_refill_ticks: u64,
     min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
+    last_start: AtomicU64,
+    exec_ticks: AtomicU64,
+    unmeasured_pass: AtomicBool,
     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
     context_end: [AtomicU64; crate::chip::MAX_ASIDS],
     context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
@@ -4169,10 +4173,14 @@ impl FeedDetector {
 
     const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
         Self {
+            counter_hz,
             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
             last_end: AtomicU64::new(0),
+            last_start: AtomicU64::new(0),
+            exec_ticks: AtomicU64::new(0),
+            unmeasured_pass: AtomicBool::new(false),
             context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
             context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
             context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
@@ -4202,11 +4210,35 @@ impl FeedDetector {
         next
     }
 
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+        self.note_pass(context, start, end, now_ns, true);
+    }
+
+    pub(crate) fn note_pass(
+        &self, context: u32, start: u64, end: u64, now_ns: u64, measured: bool,
+    ) {
+        if !measured {
+            self.unmeasured_pass.store(true, Ordering::Release);
+        }
         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
-        if global_prev != 0 && end <= global_prev { return; }
+        if global_prev != 0 && end <= global_prev {
+            if measured {
+                self.unmeasured_pass.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if measured {
+            let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
+            if prev_start != 0 && start < prev_start {
+                self.unmeasured_pass.store(true, Ordering::Release);
+            } else {
+                let eff_start = start.max(global_prev);
+                self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
+            }
+        }
         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
         let ctx_prev = if prev_tag == context {
             self.context_end[slot].fetch_max(end, Ordering::AcqRel)
@@ -4308,6 +4340,12 @@ impl FeedDetector {
 
     #[inline]
     pub(crate) fn take_pending(&self) -> bool { self.pending.swap(false, Ordering::AcqRel) }
+
+    pub(crate) fn take_clpc_exec(&self) -> (u64, bool) {
+        let ticks = self.exec_ticks.swap(0, Ordering::AcqRel);
+        let unmeasured = self.unmeasured_pass.swap(false, Ordering::AcqRel);
+        (shim::counter_to_ns(ticks, self.counter_hz), unmeasured)
+    }
 
     pub(crate) fn begin_shutdown(&self) { self.stopping.store(true, Ordering::Release); }
 }
@@ -7380,6 +7418,7 @@ impl Firmware {
         {
             let mut p = self.classic_power.lock();
             p.gov = Governor::new(top);
+            let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
             p.ready = true;
         }
@@ -8014,8 +8053,8 @@ impl Firmware {
                 & 0x00ff_ffff;
             if delta == 0 || delta >= 0x0080_0000 { continue; }
             let asid = ent.asid;
-            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                self.feed.note(asid, start, end, now_ns);
+            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end, measured| {
+                self.feed.note_pass(asid, start, end, now_ns, measured);
             });
             retired += r;
             if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
@@ -9181,9 +9220,11 @@ impl Firmware {
                     return;
                 }
                 let asid = ent.asid;
-                let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                    self.feed.note(asid, start, end, now_ns);
-                });
+                let retired = ent.slot.retire_hardirq_with_feed(
+                    hw_stamp, gpu_ts, |start, end, measured| {
+                        self.feed.note_pass(asid, start, end, now_ns, measured);
+                    },
+                );
                 if ent.slot.in_flight() == 0 {
                     self.clear_slot_if_idle(ev, &ent.slot);
                 }
@@ -9218,9 +9259,11 @@ impl Firmware {
             let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
             let asid = ent.asid;
-            let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                    self.feed.note(asid, start, end, now_ns);
-                });
+            let retired = ent.slot.retire_hardirq_with_feed(
+                hw_stamp, gpu_ts, |start, end, measured| {
+                    self.feed.note_pass(asid, start, end, now_ns, measured);
+                },
+            );
             let left = ent.slot.in_flight();
             if left == 0 {
                 self.clear_slot_if_idle(ev, &ent.slot);
@@ -9401,6 +9444,8 @@ impl Firmware {
                 self.classic_publish_pstate(target);
                 p.effective = target;
             }
+            let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
+            p.clpc_busy.record_exec(exec_ns, unmeasured);
             let clpc_action = if publishing {
                 p.gov.busy(now);
                 p.clpc_busy.on_publish(now)
@@ -9473,6 +9518,8 @@ impl Firmware {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
             p.gov.idle(now);
+            let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
+            p.clpc_busy.record_exec(exec_ns, unmeasured);
             let clpc_action = p.clpc_busy.on_drain(now);
             self.classic_power_steady.store(0, Ordering::Release);
             let next = power::classic_next_check(
@@ -10754,6 +10801,8 @@ impl Firmware {
         let now = self.power_now();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
+            p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_publish(now);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -10767,6 +10816,8 @@ impl Firmware {
         let now = self.power_now();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
+            p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_drain(now);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -10781,6 +10832,8 @@ impl Firmware {
         let active = self.any_work_in_flight();
         let (action, next) = {
             let mut p = self.classic_power.lock();
+            let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
+            p.clpc_busy.record_exec(exec_ns, unmeasured);
             let action = p.clpc_busy.on_service(now, active);
             let next = p.clpc_busy.next_check(now);
             (action, next)
@@ -10791,7 +10844,11 @@ impl Firmware {
 
     fn sksm_clpc_busy_clear(&self) {
         if self.spec.is_classic() { return; }
-        self.classic_power.lock().clpc_busy.clear_active();
+        {
+            let mut p = self.classic_power.lock();
+            let _ = self.feed.take_clpc_exec();
+            p.clpc_busy.clear_active();
+        }
         self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
     }
 
@@ -14198,6 +14255,7 @@ impl Firmware {
         let before = {
             let mut p = self.classic_power.lock();
             p.ready = false;
+            let _ = self.feed.take_clpc_exec();
             p.clpc_busy.clear_active();
             p.effective
         };
@@ -14816,7 +14874,11 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         if self.spec.is_classic() {
-            self.classic_power.lock().clpc_busy.clear_active();
+            {
+                let mut p = self.classic_power.lock();
+                let _ = self.feed.take_clpc_exec();
+                p.clpc_busy.clear_active();
+            }
             self.classic_power_steady.store(0, Ordering::Release);
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
