@@ -1283,8 +1283,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
-	    isp->hw->peer_doorbell) {
+	if (isp->hw->fw_idle_ms || isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
 		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
 		isp->pm_nb.priority = 1;
@@ -1727,6 +1726,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.shared_size = 0xdec00000,
 	.fw_restore = true,
 	.deferred_start = true,
+	.fw_idle_ms = 5000,
 	.desk_view = true,
 	.tile_gdc = true,
 	.fps60 = true,
