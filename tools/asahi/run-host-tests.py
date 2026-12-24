@@ -876,7 +876,9 @@ ASAHI_TESTS = {
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',
             'drop-worker-carrier-guard',
-            'drop-disconnect-wedge', 'drop-link-down-wedge'), out()),
+            'drop-disconnect-wedge', 'drop-link-down-wedge',
+            'carrier-on-given-up', 'carrier-on-given-up-roam', 'drop-ibss-carrier',
+            'drop-awdl-carrier', 'drop-awdl-carrier-roam'), out()),
     'brcmf-suspend-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('country-gate', 'queue-reasons', 'worker-gate',
                                    'resume-order', 'tx-drain', 'lpas-resume',
