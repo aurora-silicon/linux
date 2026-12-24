@@ -769,7 +769,7 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 	bool open = false;
 	u64 gen = 0;
 
-	if (READ_ONCE(dcp->crashed))
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down))
 		return ERR_PTR(-ENODEV);
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {

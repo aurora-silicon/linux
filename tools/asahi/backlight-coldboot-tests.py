@@ -146,6 +146,8 @@ static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void
 static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
 static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *p) { (void)p;return 1; }
+static int dcp_wait_hdmi_wake_hpd(struct apple_dcp *p,int hpd) { (void)p;return hpd; }
+static void dcp_hdmi_dpms_refresh_connector(struct apple_dcp *p) { (void)p; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
 static bool gpiod_get_value_cansleep(void *p) { return p!=NULL; }
 static int dcp_fixed_hdmi_hpd_level(struct apple_dcp *p) { return gpiod_get_value_cansleep(p->hdmi_hpd); }

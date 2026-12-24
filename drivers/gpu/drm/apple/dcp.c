@@ -7812,6 +7812,8 @@ static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
 static int dcp_ext_dpms_wake(struct apple_dcp *dcp, bool reinit_hdmi, bool enable_irq);
 static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp);
 static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *dcp);
+static int dcp_wait_hdmi_wake_hpd(struct apple_dcp *dcp, int hpd);
+static void dcp_hdmi_dpms_refresh_connector(struct apple_dcp *dcp);
 static bool dcp_dpms_power_off(struct apple_dcp *dcp);
 static bool dcp_dpms_power_on(struct apple_dcp *dcp);
 static void dcp_s2r_prewarm_work(struct work_struct *work);
@@ -8073,7 +8075,16 @@ int dcp_poweron(struct platform_device *pdev)
 	} else if (dcp->hdmi_hpd) {
 		bool dpms_disconnected = xchg(&dcp->hdmi_dpms_disconnected, false);
 		int hpd = dcp_fixed_hdmi_hpd_level(dcp);
-		bool connected = hpd > 0;
+		bool connected;
+
+		/*
+		 * Displays and DP-to-HDMI converters can hold HPD low for a
+		 * second or two around standby or converter power-up; wait
+		 * through a bounded window before reporting an unplug.
+		 */
+		if (dpms_disconnected && hpd == 0 && !READ_ONCE(dcp->hdmi_yielded))
+			hpd = dcp_wait_hdmi_wake_hpd(dcp, hpd);
+		connected = hpd > 0;
 
 		if (hpd < 0)
 			dev_warn(dcp->dev, "%s: failed to read DP2HDMI HPD: %d\n",
@@ -8094,10 +8105,20 @@ int dcp_poweron(struct platform_device *pdev)
 					dev_warn(dcp->dev,
 						 "HDMI IOMFB hotplug not ready on wake\n");
 				WRITE_ONCE(dcp->typec_poweron_hpd, false);
+				/*
+				 * HPD IRQ stayed off while powered down, so a
+				 * different monitor may have been swapped in;
+				 * invalidate cached EDID and notify userspace
+				 * without marking the link bad.
+				 */
+				if (!ret)
+					dcp_hdmi_dpms_refresh_connector(dcp);
 			} else {
 				dcp_dptx_connect(dcp, 0);
 			}
-		} else if (dpms_disconnected && hpd == 0) {
+		} else if (dpms_disconnected && hpd == 0 &&
+			   !READ_ONCE(dcp->hdmi_yielded) &&
+			   !READ_ONCE(dcp->crashed)) {
 			if (dcp->connector)
 				disconnected_hpd_event(dcp->connector);
 			dcp_fabric_hdmi_converter_idle(dcp);
@@ -16314,6 +16335,42 @@ static void dcp_ext_dpms_reinit_hdmi(struct apple_dcp *dcp)
 		if (dcp->dp2hdmi_pwren)
 			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 	}
+}
+
+#define DCP_HDMI_WAKE_HPD_POLL_MS	50
+
+static void dcp_hdmi_wake_hpd_delay(unsigned int ms)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_wake_hpd_delay, ms);
+	msleep(ms);
+}
+
+static int dcp_wait_hdmi_wake_hpd(struct apple_dcp *dcp, int hpd)
+{
+	unsigned int waited = 0;
+
+	while (hpd == 0 && waited < DCP_HDMI_OFF_UNPLUG_MS &&
+	       !READ_ONCE(dcp->hdmi_yielded) && !READ_ONCE(dcp->crashed)) {
+		unsigned int step = min_t(unsigned int, DCP_HDMI_WAKE_HPD_POLL_MS,
+					  DCP_HDMI_OFF_UNPLUG_MS - waited);
+
+		dcp_hdmi_wake_hpd_delay(step);
+		waited += step;
+		hpd = dcp_fixed_hdmi_hpd_level(dcp);
+	}
+	return hpd;
+}
+
+static void dcp_hdmi_dpms_refresh_connector(struct apple_dcp *dcp)
+{
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+
+	if (!con)
+		return;
+	scoped_guard(mutex, &dcp->dcpavserv.lock)
+		dcpavserv_edid_retry_reset(dcp);
+	apple_connector_invalidate_edid(con);
+	dcp_queue_hotplug_refresh(con);
 }
 
 static unsigned long dcp_wait_hdmi_hpd_ready(struct apple_dcp *dcp)

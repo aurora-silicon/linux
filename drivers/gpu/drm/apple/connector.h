@@ -17,6 +17,7 @@ struct apple_connector;
 void dcp_hotplug(struct work_struct *work);
 bool dcp_connector_connected(struct apple_connector *connector);
 void dcp_queue_hotplug(struct apple_connector *connector);
+void dcp_queue_hotplug_refresh(struct apple_connector *connector);
 void dcp_route_failure_notify(struct apple_connector *connector);
 void dcp_retrain_oob(struct apple_connector *connector);
 void dcp_typec_probe_dropped(struct apple_connector *connector);

@@ -1579,6 +1579,8 @@ struct dcp_s2r_ext_hdmi_dpms_ctx {
 	struct platform_device pdev;
 	u32 coproc_regs[0x50 / sizeof(u32)];
 	int hpd_level;
+	unsigned int hpd_low_reads;
+	int hpd_after_low;
 	int disconnect_ret;
 	int a500_ret;
 	int rtkit_stop_ret;
@@ -1590,6 +1592,10 @@ struct dcp_s2r_ext_hdmi_dpms_ctx {
 	bool dptx_connect_saw_poweron_hpd;
 	unsigned int poweroff_calls;
 	unsigned int poweron_calls;
+	unsigned int hpd_reads;
+	unsigned int wake_hpd_delay_calls;
+	unsigned int wake_hpd_waited_ms;
+	unsigned int refresh_hotplug_calls;
 	unsigned int disable_work_calls;
 	unsigned int enable_work_calls;
 	unsigned int irq_disable_calls;
@@ -1652,7 +1658,31 @@ static int dcp_s2r_ext_hdmi_dpms_stub_hpd(struct apple_dcp *dcp)
 {
 	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
 
+	ctx->hpd_reads++;
+	if (ctx->hpd_low_reads) {
+		ctx->hpd_low_reads--;
+		if (!ctx->hpd_low_reads)
+			ctx->hpd_level = ctx->hpd_after_low;
+		return 0;
+	}
 	return ctx->hpd_level;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_wake_hpd_delay(unsigned int ms)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(NULL);
+
+	ctx->wake_hpd_delay_calls++;
+	ctx->wake_hpd_waited_ms += ms;
+}
+
+static void dcp_s2r_ext_hdmi_dpms_stub_refresh_hotplug(struct apple_connector *con)
+{
+	struct kunit *test;
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, con, &ctx->connector);
+	ctx->refresh_hotplug_calls++;
 }
 
 static void dcp_s2r_ext_hdmi_dpms_stub_disable_work(struct apple_dcp *dcp,
@@ -1947,6 +1977,7 @@ dcp_s2r_ext_hdmi_dpms_setup(struct kunit *test)
 	mutex_init(&dcp->hdmi_off_lock);
 	mutex_init(&dcp->ext_idle_lock);
 	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->dcpavserv.lock);
 	mutex_init(&dcp->iomfb.lock);
 	mutex_init(&dcp->s2r_prewarm_lock);
 	INIT_LIST_HEAD(&dcp->iomfb.pending);
@@ -2019,6 +2050,10 @@ dcp_s2r_ext_hdmi_dpms_setup(struct kunit *test)
 				   dcp_s2r_ext_hdmi_dpms_stub_dptx_connect);
 	kunit_activate_static_stub(test, dcp_wait_hdmi_hpd_ready,
 				   dcp_s2r_ext_hdmi_dpms_stub_wait_hpd);
+	kunit_activate_static_stub(test, dcp_hdmi_wake_hpd_delay,
+				   dcp_s2r_ext_hdmi_dpms_stub_wake_hpd_delay);
+	kunit_activate_static_stub(test, dcp_queue_hotplug_refresh,
+				   dcp_s2r_ext_hdmi_dpms_stub_refresh_hotplug);
 	kunit_activate_static_stub(test, disconnected_hpd_event,
 				   dcp_s2r_ext_hdmi_dpms_stub_disconnected);
 
@@ -2061,6 +2096,7 @@ static void dcp_s2r_ext_hdmi_dpms_power_down_and_wake(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->iomfb.presentation_paused);
 	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
 
+	dcp->dcpavserv.edid_failures = DCPAVSERV_EDID_RETRIES;
 	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
 
 	KUNIT_EXPECT_EQ(test, ctx->domains_on_calls, 1U);
@@ -2069,10 +2105,14 @@ static void dcp_s2r_ext_hdmi_dpms_power_down_and_wake(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->rtkit_wake_cycled_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->enable_work_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->reinit_hdmi_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_delay_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, ctx->dptx_connect_saw_poweron_hpd);
 	KUNIT_EXPECT_EQ(test, ctx->wait_hpd_ready_calls, 1U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_poweron_hpd));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_EQ(test, dcp->dcpavserv.edid_failures, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
@@ -2084,7 +2124,44 @@ static void dcp_s2r_ext_hdmi_dpms_power_down_and_wake(struct kunit *test)
 }
 
 /*
- * HDMI unplugged while DPMS-powered-off: DPMS on must wake the firmware, report
+ * Transient low-HPD blink on wake: a display or converter that drops HPD for
+ * about a second around standby or power-up must not report an unplug when HPD
+ * rises within DCP_HDMI_OFF_UNPLUG_MS; it must reconnect cleanly and refresh
+ * the connector metadata.
+ */
+static void dcp_s2r_ext_hdmi_dpms_transient_low_hpd_on_wake(struct kunit *test)
+{
+	struct dcp_s2r_ext_hdmi_dpms_ctx *ctx = dcp_s2r_ext_hdmi_dpms_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_poweroff(&ctx->pdev);
+	KUNIT_ASSERT_TRUE(test, dcp->dpms_powered_off);
+
+	ctx->hpd_reads = 0;
+	ctx->hpd_low_reads = 20;
+	ctx->hpd_after_low = 1;
+	KUNIT_ASSERT_EQ(test, dcp_poweron(&ctx->pdev), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_waited_ms, 20U * DCP_HDMI_WAKE_HPD_POLL_MS);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_reads, 21U);
+	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->dptx_connect_saw_poweron_hpd);
+	KUNIT_EXPECT_EQ(test, ctx->wait_hpd_ready_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_poweron_hpd));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->poweron_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+}
+
+/*
+ * HDMI unplugged while DPMS-powered-off: DPMS on must wake the firmware, wait
+ * through DCP_HDMI_OFF_UNPLUG_MS with HPD staying low, report
  * disconnected_hpd_event(), re-enable HPD IRQ, and skip DPTX connect / poweron.
  */
 static void dcp_s2r_ext_hdmi_dpms_unplugged_on_wake(struct kunit *test)
@@ -2101,7 +2178,10 @@ static void dcp_s2r_ext_hdmi_dpms_unplugged_on_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->hdmi_dpms_disconnected));
+	KUNIT_EXPECT_EQ(test, ctx->wake_hpd_waited_ms,
+			(unsigned int)DCP_HDMI_OFF_UNPLUG_MS);
 	KUNIT_EXPECT_EQ(test, ctx->disconnected_hpd_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->refresh_hotplug_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->irq_enable_calls, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->dptx_connect_calls, 0U);
@@ -2302,6 +2382,7 @@ static void dcp_s2r_ext_hdmi_dpms_non_eligible(struct kunit *test)
 
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_power_down_and_wake),
+	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_transient_low_hpd_on_wake),
 	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_unplugged_on_wake),
 	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_audio_and_fabric_wake),
 	KUNIT_CASE(dcp_s2r_ext_hdmi_dpms_sleep_and_s2idle),

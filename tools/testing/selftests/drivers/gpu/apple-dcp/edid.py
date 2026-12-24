@@ -105,7 +105,7 @@ struct apple_epic_service {
 struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;int compact_orphan_wq;unsigned int *late_reply_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown,j516s_panel_service;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
-    bool dptx_tunnel;
+    bool dptx_tunnel, s2r_fw_down;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
     void *desktop;
     bool external_physically_absent,hpd_mutex,quiescing,crashed,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
@@ -743,7 +743,7 @@ struct apple_connector { void *dcp; struct { int registration_state; } base; boo
 struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; bool wire_v2; };
 struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int users; bool enabled,torndown; struct { u64 generation,epoch; } admission; void *cookie; unsigned int channel; };
 struct apple_dcp {
-    bool dptx_tunnel;
+    bool dptx_tunnel, s2r_fw_down;
     struct apple_dcp_afkep *dcpavservep, *dptxep, *avep, *systemep, *ibootep, *dptx_controller_ep;
     struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
              u64 opened_epoch, close_gen, terminated_epoch; bool opening, late_notify; } dcpavserv;
