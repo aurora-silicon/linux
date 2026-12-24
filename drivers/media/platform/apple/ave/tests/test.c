@@ -514,6 +514,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifndef TEST_BASELINE
+	assert(ARRAY_SIZE(dev.sessions) >= 3);
 	t6050_avc_metadata(1152, 640, 65536);
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);
