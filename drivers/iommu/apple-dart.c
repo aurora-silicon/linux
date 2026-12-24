@@ -12021,7 +12021,15 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 			return 0;
 		if (dart->display_saved && !apple_dart_state_retained(dart)) {
 			if (apple_dart_is_locked(dart)) {
-				dev_err(dart->dev, "translations lost at the power-down, and locked\n");
+				dev_err(dart->dev, "translations lost at the power-down, and locked (cfg=%#x en=%#x)\n",
+					apple_dart_readl(dart, dart->hw->lock),
+					readl(dart->regs + DART_T8110_ENABLE_STREAMS));
+				for_each_set_bit(sid, &bits, dart->num_streams)
+					dev_err(dart->dev, "SID%u TCR %#x/%#x TTBR0 %#x/%#x (live/saved)\n",
+						sid, apple_dart_readl(dart, DART_TCR(dart, sid)),
+						dart->save_tcr[sid],
+						apple_dart_readl(dart, DART_TTBR(dart, sid, 0)),
+						dart->save_ttbr[sid][0]);
 				return -EIO;
 			}
 			ret = apple_dart_hw_reset(dart);
