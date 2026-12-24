@@ -1338,9 +1338,14 @@ static u32 apple_clpc_floor(struct apple_clpc *clpc, const unsigned int *state)
 
 static enum cpuhp_state apple_clpc_cpuhp_state;
 
+/*
+ * The timer wheel runs a timer on the first tick past its expiry. A timer
+ * re-armed from its own tick one jiffy short of a sample is thus due one
+ * sample later, which is the next tick at HZ=250 and below.
+ */
 static unsigned long apple_clpc_idle_step(void)
 {
-	return max_t(unsigned long, msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 2);
+	return msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS) - 1;
 }
 
 static void apple_clpc_idle_timer_fn(struct timer_list *timer)
@@ -1363,7 +1368,8 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 		return;
 	}
 	dw = wall - t->last_wall;
-	if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL) {
+	/* Ticks one sample apart can read as slightly less than a sample. */
+	if (dw < APPLE_CLPC_SAMPLE_MS * 1000ULL / 2) {
 		mod_timer(&t->timer, jiffies + step);
 		return;
 	}
