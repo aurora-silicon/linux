@@ -19,6 +19,7 @@
  */
 
 #include <dt-bindings/gpio/gpio.h>
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
@@ -6832,7 +6833,8 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 	struct pci_dev *dev, *tmp;
 	int slot;
 
-	pci_lock_rescan_remove();
+	KUNIT_STATIC_STUB_REDIRECT(apple_pcie_t6050_park_cold, pcie);
+
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool link_up;
 
@@ -6871,7 +6873,6 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 		dev_info(pcie->dev, "port %d: parked for the sleep, its functions removed%s\n", port->idx,
 			 port->cold_dart ? ", its DART saved and gated" : "");
 	}
-	pci_unlock_rescan_remove();
 }
 
 /*
@@ -7151,24 +7152,13 @@ static int apple_pcie_t6050_disk_in_use(struct device *dev, void *data)
 	return device_for_each_child(dev, NULL, apple_pcie_t6050_disk_in_use);
 }
 
-/*
- * Asked before a deep sleep starts. apple_pcie_t6050_park_cold() would remove the functions
- * behind a port, and with them a disk in use, such as a mounted SD card: what was still being
- * written to it is lost. Suspend-to-idle parks no port, so the sleep goes there instead.
- */
-static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
+/* Check every candidate before removing any function. Caller holds the PCI rescan lock. */
+static bool apple_pcie_t6050_cold_disk_busy(struct device *dev, struct pci_host_bridge *bridge)
 {
-	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
 	struct apple_pcie_port *port;
-	struct apple_pcie *pcie;
 	struct pci_dev *pdev;
-	bool in_use = false;
 
-	if (!bridge || !bridge->bus)
-		return false;
-	pcie = pci_host_bridge_priv(bridge);
-
-	pci_lock_rescan_remove();
 	list_for_each_entry(port, &pcie->ports, entry) {
 		/* The ports that apple_pcie_t6050_park_cold() takes */
 		if (port == pcie->t6050_port || !port->pwren ||
@@ -7180,13 +7170,42 @@ static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
 				continue;
 			dev_info(dev, "port %d: a disk is in use and would be lost in a deep sleep\n",
 				 port->idx);
-			in_use = true;
-			break;
+			return true;
 		}
 	}
-	pci_unlock_rescan_remove();
+	return false;
+}
 
+/* Select suspend-to-idle before the suspend notifiers run. */
+static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	bool in_use;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	pci_lock_rescan_remove();
+	in_use = apple_pcie_t6050_cold_disk_busy(dev, bridge);
+	pci_unlock_rescan_remove();
 	return in_use;
+}
+
+static int apple_pcie_t6050_prepare_cold(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	bool busy;
+
+	/*
+	 * Sync and the previous wake's rescan can both run after the veto.
+	 * Check again before the first removal. The lock stabilizes the PCI
+	 * tree, but does not exclude a later block open.
+	 */
+	pci_lock_rescan_remove();
+	busy = apple_pcie_t6050_cold_disk_busy(pcie->dev, bridge);
+	if (!busy)
+		apple_pcie_t6050_park_cold(pcie);
+	pci_unlock_rescan_remove();
+	return busy ? -EBUSY : 0;
 }
 
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
@@ -7234,7 +7253,10 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 					return NOTIFY_BAD;
 				}
 		}
-		apple_pcie_t6050_park_cold(pcie);
+		if (apple_pcie_t6050_prepare_cold(pcie)) {
+			pm_set_suspend_fallback_s2idle();
+			return notifier_from_errno(-EBUSY);
+		}
 	}
 	return NOTIFY_DONE;
 }

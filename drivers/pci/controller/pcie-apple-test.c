@@ -661,6 +661,11 @@ static void apple_pcie_disk_test_unlink(void *data)
 	bridge->bus = NULL;
 }
 
+static void apple_pcie_disk_test_park(struct apple_pcie *pcie)
+{
+	pcie->t6050_parked |= BIT(1);
+}
+
 /* A card behind a port that a deep sleep parks makes it a light one only while it is in use. */
 static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 {
@@ -697,6 +702,8 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	pcie->dev = &host->dev;
+	kunit_activate_static_stub(test, apple_pcie_t6050_park_cold, apple_pcie_disk_test_park);
 	platform_set_drvdata(host, bridge);
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 
@@ -736,6 +743,10 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 
 	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	/* The disk acquired its first opener after the early veto. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
+	pcie->t6050_parked = 0;
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 	/* Ports that a deep sleep leaves alone, or that are parked already */
 	pcie->t6050_port = port;
@@ -752,6 +763,8 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	/* A kernel thread's last fput is deferred. */
 	flush_delayed_fput();
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), 0);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, BIT(1));
 }
 #endif
 
