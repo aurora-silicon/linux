@@ -1501,6 +1501,8 @@ struct apple_dcp {
 	bool prc_cal_checked_running;
 	bool prc_cal_uploaded;
 	bool prc_disabled_in_fw;
+	/* dcp_dither_enable in debugfs switched the output's dither off. */
+	bool dither_off;
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in 16.16 nits it was given for, and a power off since, after
