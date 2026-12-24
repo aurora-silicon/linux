@@ -97,7 +97,7 @@ static unsigned long estimate_ro_vars_size(efi_char16_t *name_buf)
 	if (est > LINUX_EFI_RO_VARS_MAX_SIZE - SZ_16K)
 		est = LINUX_EFI_RO_VARS_MAX_SIZE;
 	else
-		est = ALIGN(est + SZ_16K, EFI_PAGE_SIZE);
+		est = ALIGN(est + SZ_16K, max_t(unsigned long, EFI_ALLOC_ALIGN, EFI_PAGE_SIZE));
 
 	if (est < SZ_64K)
 		est = SZ_64K;
@@ -150,12 +150,17 @@ void efi_prepare_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx)
 	ctx->name_buf = name_buf;
 }
 
-void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx)
+void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx, bool uninstall_table)
 {
 	if (!ctx->hdr)
 		return;
 
-	efi_bs_call(install_configuration_table, &ro_vars_table_guid, NULL);
+	/*
+	 * After a failed ExitBootServices() call, UEFI only allows memory
+	 * allocation/free Boot Services; skip InstallConfigurationTable().
+	 */
+	if (uninstall_table)
+		efi_bs_call(install_configuration_table, &ro_vars_table_guid, NULL);
 	efi_free(ctx->alloc_size, (unsigned long)ctx->hdr);
 	if (ctx->name_buf)
 		efi_bs_call(free_pool, ctx->name_buf);

@@ -449,6 +449,7 @@ static int __init efipostcore_init(void)
 
 	if (!efi_enabled(EFI_RUNTIME_SERVICES))
 		efi_ro_vars_activate();
+	efi_ro_vars_free();
 
 	return 0;
 }
@@ -671,7 +672,7 @@ static const efi_config_table_type_t common_tables[] __initconst = {
 #ifdef CONFIG_LOAD_UEFI_KEYS
 	{LINUX_EFI_MOK_VARIABLE_TABLE_GUID,	&efi.mokvar_table,	"MOKvar"	},
 #endif
-#ifdef CONFIG_EFI_PARAMS_FROM_FDT
+#ifdef CONFIG_EFI_RO_VARS_SNAPSHOT
 	{LINUX_EFI_RO_VARS_TABLE_GUID,		&efi.ro_vars,		"ROVARS"	},
 #endif
 #ifdef CONFIG_EFI_COCO_SECRET

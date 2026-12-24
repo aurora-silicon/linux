@@ -1175,7 +1175,7 @@ efi_enable_reset_attack_mitigation(void) { }
 
 void efi_retrieve_eventlog(void);
 
-#ifdef CONFIG_EFI_PARAMS_FROM_FDT
+#ifdef CONFIG_EFI_RO_VARS_SNAPSHOT
 struct efi_ro_vars_ctx {
 	struct linux_efi_ro_vars_header *hdr;
 	unsigned long alloc_size;
@@ -1184,12 +1184,13 @@ struct efi_ro_vars_ctx {
 
 void efi_prepare_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx);
 void efi_capture_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx);
-void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx);
+void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx, bool uninstall_table);
 #else
 struct efi_ro_vars_ctx { };
 static inline void efi_prepare_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx) { }
 static inline void efi_capture_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx) { }
-static inline void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx) { }
+static inline void efi_free_ro_vars_snapshot(struct efi_ro_vars_ctx *ctx,
+					     bool uninstall_table) { }
 #endif
 
 struct sysfb_display_info *alloc_primary_display(void);

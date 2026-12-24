@@ -3,15 +3,16 @@
  * Read-only fallback EFI variable backend served from the post-ExitBootServices
  * snapshot captured by the EFI stub.
  *
- * Used only when native EFI runtime services are disabled (e.g. under
- * ARM64_VMSA_CAP_NO_EFI_RUNTIME or strict SPRR W^X enforcement) so userspace
- * (/sys/firmware/efi/efivars), IMA/integrity Secure Boot checks, and UEFI
- * db/dbx certificate loading continue to work without ever mapping or
- * executing firmware runtime code in the kernel.
+ * Used only when native EFI runtime services are disabled (e.g. efi=noruntime,
+ * PREEMPT_RT, or hypervisor/page-table monitors that disallow runtime firmware
+ * execution) so userspace (/sys/firmware/efi/efivars), IMA/integrity Secure
+ * Boot checks, and UEFI db/dbx certificate loading continue to work without
+ * ever mapping or executing firmware runtime code in the kernel.
  */
 
 #define pr_fmt(fmt) "efi: " fmt
 
+#include <kunit/visibility.h>
 #include <linux/efi.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -24,15 +25,9 @@
 
 #include <asm/early_ioremap.h>
 
-struct efi_ro_var_view {
-	efi_guid_t guid;
-	u32 attributes;
-	u32 name_size;
-	u32 data_size;
-	const efi_char16_t *name;
-	const u8 *data;
-};
+#include "ro-vars.h"
 
+static size_t efi_ro_vars_used_size __initdata;
 static size_t efi_ro_vars_reserved_size __initdata;
 static void *efi_ro_vars_buf;
 static struct efi_ro_var_view *efi_ro_vars_index;
@@ -43,13 +38,26 @@ void __init efi_ro_vars_reserve(void)
 	struct linux_efi_ro_vars_header hdr;
 	const struct linux_efi_ro_vars_header *mapped;
 	efi_memory_desc_t md;
+	size_t reserve_size;
 	u64 md_end;
 
 	if (!efi_enabled(EFI_MEMMAP) || efi.ro_vars == EFI_INVALID_TABLE_ADDR)
 		return;
 
+	if (!IS_ALIGNED(efi.ro_vars, PAGE_SIZE)) {
+		pr_warn("ro-vars snapshot table is not page-aligned\n");
+		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
+		return;
+	}
+
 	if (efi_mem_desc_lookup(efi.ro_vars, &md)) {
 		pr_warn("ro-vars snapshot table is outside the EFI memory map\n");
+		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
+		return;
+	}
+
+	if (md.type != EFI_LOADER_DATA) {
+		pr_warn("ro-vars snapshot table is not in EFI_LOADER_DATA memory\n");
 		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
 		return;
 	}
@@ -81,13 +89,40 @@ void __init efi_ro_vars_reserve(void)
 		return;
 	}
 
-	if (memblock_reserve(efi.ro_vars, hdr.used_size)) {
+	reserve_size = PAGE_ALIGN(hdr.used_size);
+	if (reserve_size < hdr.used_size ||
+	    reserve_size > hdr.total_size ||
+	    reserve_size > md_end - efi.ro_vars ||
+	    !memblock_is_region_memory(efi.ro_vars, reserve_size) ||
+	    !memblock_is_map_memory(efi.ro_vars) ||
+	    memblock_is_region_reserved(efi.ro_vars, reserve_size)) {
+		pr_warn("cannot exclusively reserve ro-vars snapshot table\n");
+		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
+		return;
+	}
+
+	if (memblock_reserve(efi.ro_vars, reserve_size)) {
 		pr_warn("failed to reserve ro-vars snapshot table\n");
 		efi.ro_vars = EFI_INVALID_TABLE_ADDR;
 		return;
 	}
 
-	efi_ro_vars_reserved_size = hdr.used_size;
+	efi_ro_vars_used_size = hdr.used_size;
+	efi_ro_vars_reserved_size = reserve_size;
+}
+
+void __init efi_ro_vars_free(void)
+{
+	if (!efi_ro_vars_reserved_size ||
+	    efi.ro_vars == EFI_INVALID_TABLE_ADDR)
+		return;
+
+	free_reserved_area(__va(efi.ro_vars),
+			   __va(efi.ro_vars + efi_ro_vars_reserved_size),
+			   -1, NULL);
+	efi_ro_vars_used_size = 0;
+	efi_ro_vars_reserved_size = 0;
+	efi.ro_vars = EFI_INVALID_TABLE_ADDR;
 }
 
 static bool ro_var_name_equals(const struct efi_ro_var_view *v,
@@ -102,15 +137,17 @@ static bool ro_var_name_equals(const struct efi_ro_var_view *v,
 	return memcmp(v->name, name, v->name_size) == 0;
 }
 
-static const struct efi_ro_var_view *find_ro_var(const efi_char16_t *name,
+static const struct efi_ro_var_view *find_ro_var(const struct efi_ro_var_view *index,
+						 u32 count,
+						 const efi_char16_t *name,
 						 const efi_guid_t *vendor,
 						 size_t max_chars,
 						 u32 *idx_out)
 {
 	u32 i;
 
-	for (i = 0; i < efi_ro_vars_count; i++) {
-		const struct efi_ro_var_view *v = &efi_ro_vars_index[i];
+	for (i = 0; i < count; i++) {
+		const struct efi_ro_var_view *v = &index[i];
 
 		if (efi_guidcmp(v->guid, *vendor) == 0 &&
 		    ro_var_name_equals(v, name, max_chars)) {
@@ -123,11 +160,14 @@ static const struct efi_ro_var_view *find_ro_var(const efi_char16_t *name,
 	return NULL;
 }
 
-static efi_status_t efi_ro_vars_get_variable(efi_char16_t *name,
-					     efi_guid_t *vendor,
-					     u32 *attr,
-					     unsigned long *data_size,
-					     void *data)
+VISIBLE_IF_KUNIT
+efi_status_t efi_ro_vars_get_variable_from(const struct efi_ro_var_view *index,
+					   u32 count,
+					   efi_char16_t *name,
+					   efi_guid_t *vendor,
+					   u32 *attr,
+					   unsigned long *data_size,
+					   void *data)
 {
 	const struct efi_ro_var_view *v;
 
@@ -136,7 +176,8 @@ static efi_status_t efi_ro_vars_get_variable(efi_char16_t *name,
 	if (!name[0])
 		return EFI_NOT_FOUND;
 
-	v = find_ro_var(name, vendor, LINUX_EFI_RO_VARS_NAME_LEN, NULL);
+	v = find_ro_var(index, count, name, vendor,
+			LINUX_EFI_RO_VARS_NAME_LEN, NULL);
 	if (!v)
 		return EFI_NOT_FOUND;
 
@@ -157,10 +198,26 @@ static efi_status_t efi_ro_vars_get_variable(efi_char16_t *name,
 
 	return EFI_SUCCESS;
 }
+EXPORT_SYMBOL_IF_KUNIT(efi_ro_vars_get_variable_from);
 
-static efi_status_t efi_ro_vars_get_next_variable(unsigned long *name_size,
-						  efi_char16_t *name,
-						  efi_guid_t *vendor)
+static efi_status_t efi_ro_vars_get_variable(efi_char16_t *name,
+					     efi_guid_t *vendor,
+					     u32 *attr,
+					     unsigned long *data_size,
+					     void *data)
+{
+	return efi_ro_vars_get_variable_from(efi_ro_vars_index,
+					     efi_ro_vars_count,
+					     name, vendor, attr,
+					     data_size, data);
+}
+
+VISIBLE_IF_KUNIT
+efi_status_t efi_ro_vars_get_next_variable_from(const struct efi_ro_var_view *index,
+						u32 count,
+						unsigned long *name_size,
+						efi_char16_t *name,
+						efi_guid_t *vendor)
 {
 	const struct efi_ro_var_view *next;
 	size_t max_chars;
@@ -174,15 +231,15 @@ static efi_status_t efi_ro_vars_get_next_variable(unsigned long *name_size,
 		return EFI_INVALID_PARAMETER;
 
 	if (name[0] == 0) {
-		if (efi_ro_vars_count == 0)
+		if (count == 0)
 			return EFI_NOT_FOUND;
-		next = &efi_ro_vars_index[0];
+		next = &index[0];
 	} else {
-		if (!find_ro_var(name, vendor, max_chars, &idx))
+		if (!find_ro_var(index, count, name, vendor, max_chars, &idx))
 			return EFI_INVALID_PARAMETER;
-		if (idx + 1 >= efi_ro_vars_count)
+		if (idx + 1 >= count)
 			return EFI_NOT_FOUND;
-		next = &efi_ro_vars_index[idx + 1];
+		next = &index[idx + 1];
 	}
 
 	if (*name_size < next->name_size) {
@@ -195,23 +252,47 @@ static efi_status_t efi_ro_vars_get_next_variable(unsigned long *name_size,
 	*vendor = next->guid;
 	return EFI_SUCCESS;
 }
+EXPORT_SYMBOL_IF_KUNIT(efi_ro_vars_get_next_variable_from);
 
-static int __init parse_ro_vars_snapshot(const void *buf, size_t len,
-					 struct efi_ro_var_view **index_out,
-					 u32 *count_out, u32 *flags_out)
+static efi_status_t efi_ro_vars_get_next_variable(unsigned long *name_size,
+						  efi_char16_t *name,
+						  efi_guid_t *vendor)
+{
+	return efi_ro_vars_get_next_variable_from(efi_ro_vars_index,
+						  efi_ro_vars_count,
+						  name_size, name, vendor);
+}
+
+VISIBLE_IF_KUNIT
+int efi_ro_vars_parse_snapshot(const void *buf, size_t len,
+			       struct efi_ro_var_view **index_out,
+			       u32 *count_out)
 {
 	const struct linux_efi_ro_vars_header *hdr = buf;
 	struct efi_ro_var_view *index;
 	size_t pos = sizeof(*hdr);
 	u32 i;
 
+	if (!buf || !index_out || !count_out)
+		return -EINVAL;
+
 	if (len < sizeof(*hdr) ||
 	    hdr->magic != LINUX_EFI_RO_VARS_MAGIC ||
 	    hdr->version != LINUX_EFI_RO_VARS_VERSION ||
 	    hdr->used_size != len ||
 	    hdr->used_size > hdr->total_size ||
+	    hdr->total_size > LINUX_EFI_RO_VARS_MAX_SIZE ||
 	    hdr->nr_vars == 0 ||
 	    hdr->nr_vars > LINUX_EFI_RO_VARS_MAX_COUNT)
+		return -EINVAL;
+
+	/*
+	 * Refuse truncated snapshots: missing security variables such as dbx
+	 * or SecureBoot must not appear as empty or absent.
+	 */
+	if (hdr->flags & LINUX_EFI_RO_VARS_FLAG_TRUNCATED)
+		return -E2BIG;
+	if (hdr->flags != 0)
 		return -EINVAL;
 
 	index = kcalloc(hdr->nr_vars, sizeof(*index), GFP_KERNEL);
@@ -257,43 +338,49 @@ static int __init parse_ro_vars_snapshot(const void *buf, size_t len,
 			pos = end;
 	}
 
+	if (pos != len)
+		goto err_inval;
+
 	*index_out = index;
 	*count_out = hdr->nr_vars;
-	*flags_out = hdr->flags;
 	return 0;
 
 err_inval:
 	kfree(index);
 	return -EINVAL;
 }
+EXPORT_SYMBOL_IF_KUNIT(efi_ro_vars_parse_snapshot);
 
 int __init efi_ro_vars_activate(void)
 {
 	void *mapped, *copy;
 	struct efi_ro_var_view *index = NULL;
-	u32 count = 0, flags = 0;
+	u32 count = 0;
 	int ret;
 
-	if (efi_ro_vars_reserved_size == 0 ||
+	if (efi_ro_vars_used_size == 0 ||
 	    efi.ro_vars == EFI_INVALID_TABLE_ADDR)
 		return -ENOENT;
 
-	mapped = memremap(efi.ro_vars, efi_ro_vars_reserved_size, MEMREMAP_WB);
+	mapped = memremap(efi.ro_vars, efi_ro_vars_used_size, MEMREMAP_WB);
 	if (!mapped)
 		return -ENOMEM;
 
-	copy = kvmalloc(efi_ro_vars_reserved_size, GFP_KERNEL);
+	copy = kvmalloc(efi_ro_vars_used_size, GFP_KERNEL);
 	if (!copy) {
 		memunmap(mapped);
 		return -ENOMEM;
 	}
-	memcpy(copy, mapped, efi_ro_vars_reserved_size);
+	memcpy(copy, mapped, efi_ro_vars_used_size);
 	memunmap(mapped);
 
-	ret = parse_ro_vars_snapshot(copy, efi_ro_vars_reserved_size,
-				     &index, &count, &flags);
+	ret = efi_ro_vars_parse_snapshot(copy, efi_ro_vars_used_size,
+					 &index, &count);
 	if (ret) {
-		pr_warn("ignoring invalid ro-vars snapshot (%d)\n", ret);
+		if (ret == -E2BIG)
+			pr_err("refusing truncated ro-vars snapshot (security variables such as dbx/SecureBoot may be incomplete)\n");
+		else
+			pr_warn("ignoring invalid ro-vars snapshot (%d)\n", ret);
 		kvfree(copy);
 		return ret;
 	}
@@ -304,7 +391,7 @@ int __init efi_ro_vars_activate(void)
 
 	/*
 	 * Ensure no stale native runtime pointers remain when native runtime
-	 * services were set up early and later disabled by SPRR/PTMon/CTXR.
+	 * services were set up early and later disabled.
 	 */
 	efi.get_time = NULL;
 	efi.set_time = NULL;
@@ -324,7 +411,7 @@ int __init efi_ro_vars_activate(void)
 	efi.runtime_supported_mask = EFI_RT_SUPPORTED_GET_VARIABLE |
 				     EFI_RT_SUPPORTED_GET_NEXT_VARIABLE_NAME;
 
-	pr_info("using read-only post-ExitBootServices variable snapshot (%u vars%s)\n",
-		count, (flags & LINUX_EFI_RO_VARS_FLAG_TRUNCATED) ? ", truncated" : "");
+	pr_info("using read-only post-ExitBootServices variable snapshot (%u vars)\n",
+		count);
 	return 0;
 }
