@@ -55,12 +55,10 @@ static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_limit) == 0x2f4);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_scale) == 0x2fc);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_headroom) == 0x363);
 
-static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits)
+static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits_q16)
 {
-	u64 bits = nits ? dcp_binary64_ratio(nits, 1) : 0;
-
 	swap->bl_flags[0] = 1;
-	put_unaligned_le64(bits, &swap->bl_nits);
+	put_unaligned_le64(dcp_nits_binary64(nits_q16), &swap->bl_nits);
 }
 
 /*
@@ -84,7 +82,7 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 		return;
 	dcp->edr_restart = false;
 	if (dcp->output_edr)
-		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -110,7 +108,8 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 	}
 	if (next != target && next != cur) {
 		swap->bl_flags[1] = 1;
-		put_unaligned_le64(dcp_binary64_ratio(bri * 13, 10), &swap->bl_limit);
+		put_unaligned_le64(dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT),
+				   &swap->bl_limit);
 	}
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
 }
@@ -201,23 +200,11 @@ static dcp_bool_arg_t dcp_bool_arg(bool value)
 	};
 }
 
-/*
- * Brightness and display-off swaps carry the level in nits, as a binary64.
- * Every u32 is exactly representable, so no kernel floating point is needed.
- */
-static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits)
+/* Brightness and display-off swaps carry the level in nits, as a binary64. */
+static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits_q16)
 {
-	u64 bits = 0;
-
-	if (nits) {
-		unsigned int exponent = fls(nits) - 1;
-
-		bits = (u64)(exponent + 1023) << 52;
-		bits |= ((u64)nits << (52 - exponent)) & GENMASK_ULL(51, 0);
-	}
-
 	swap->bl_update = 1;
-	put_unaligned_le64(bits, &swap->bl_nits);
+	put_unaligned_le64(dcp_nits_binary64(nits_q16), &swap->bl_nits);
 }
 
 /*
@@ -243,17 +230,17 @@ static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits
 	} while (0)
 
 /*
- * @nits is the level a swap carries itself (@carries: a brightness change
+ * @nits_q16 is the level a swap carries itself (@carries: a brightness change
  * or power on), else the current one stands.  A swap that turns the panel
  * off keeps its zero.  After a power off the ramp starts again from 1.0:
  * asking for the peak at once does not take after a power on, on macOS
  * either.
  */
 static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) *swap,
-			    bool carries, u32 nits)
+			    bool carries, u32 nits_q16)
 {
 	u32 peak = READ_ONCE(dcp->panel.peak_nits);
-	u32 sdr = carries ? nits : dcp_backlight_desktop_nits(dcp);
+	u32 sdr = carries ? nits_q16 : dcp_backlight_desktop_level(dcp);
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, next, bri;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
@@ -278,7 +265,7 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 		return;
 	}
 	if (dcp->output_edr)
-		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
+		target = dcp_edr_target(peak * DCP_BL_NIT, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
@@ -307,7 +294,8 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 	}
 	if (next != target && next != cur) {
 		swap->bl_flags[1] = 1;
-		put_unaligned_le64(dcp_binary64_ratio(bri * 13, 10), &swap->bl_limit);
+		put_unaligned_le64(dcp_binary64_ratio((u64)bri * 13, 10 * DCP_BL_NIT),
+				   &swap->bl_limit);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == 1000) ? 0 : next;
@@ -525,7 +513,8 @@ static void dcp_flip_clock_start(struct apple_dcp *dcp, u32 id)
  * above 400 nits.  H follows macOS's ramp in time, up and down
  * (dcp_edr_next_timed()); short of its target, a still frame gets
  * brightness-only presents to carry it on (iomfb_edr_tick()).  @carries:
- * the swap already carries a brightness change; @sdr: its SDR white.
+ * the swap already carries a brightness change; @sdr: its SDR white, in 16.16
+ * nits.
  */
 VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 					  struct dcp_swap_v27 *swap,
@@ -547,7 +536,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		WRITE_ONCE(dcp->edr_wind_down, false);
 		WRITE_ONCE(dcp->v27_blm_edr, true);
 		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->brightness_nits = dcp_nits_binary64(sdr);
 		swap->bl_flags[2] = 1;
 		swap->edr_scale = dcp_binary64_ratio(1, 1);
 		swap->bl_flags[4] = 1;
@@ -572,7 +561,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	if (restart && (READ_ONCE(dcp->edr_bl_off) || dcp->output_edr)) {
 		WRITE_ONCE(dcp->v27_blm_edr, true);
 		swap->brightness_update = 1;
-		swap->brightness_nits = dcp_binary64_ratio(sdr, 1);
+		swap->brightness_nits = dcp_nits_binary64(sdr);
 		swap->bl_flags[2] = 1;
 		swap->edr_scale = dcp_binary64_ratio(1, 1);
 		swap->bl_flags[4] = 1;
@@ -584,7 +573,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		if (READ_ONCE(dcp->edr_bl_off)) {
 			dcp->edr_restart = true;
 		} else if (dcp->output_edr &&
-			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr,
+			   dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
 					  dcp->panel.edr_ceiling) > DCP_EDR_UNITY) {
 			WRITE_ONCE(dcp->edr_ramping, true);
 			mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
@@ -592,7 +581,8 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		}
 		return;
 	}
-	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr, dcp->panel.edr_ceiling);
+	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits) * DCP_BL_NIT, sdr,
+			     dcp->panel.edr_ceiling);
 	if (dcp->output_edr)
 		target = cap;
 	dcp->edr_sdr = sdr;
@@ -607,7 +597,7 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
 	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
-	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
+	swap->brightness_nits = dcp_binary64_ratio(bri, DCP_BL_NIT);
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
@@ -620,9 +610,9 @@ VISIBLE_IF_KUNIT void dcp_edr_prepare_v27(struct apple_dcp *dcp,
 		swap->edr_headroom = dcp_binary64_ratio(1, 1);
 		dcp->edr_sent = false;
 	}
-	if (bri * 13 > 4000) {
+	if (bri * 13 > 4000 * DCP_BL_NIT) {
 		swap->bl_flags[1] = 1;
-		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10);
+		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10 * DCP_BL_NIT);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
 	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
@@ -4327,16 +4317,16 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	if (dcp_has_panel(dcp)) {
-		u32 nits = 0;
+		u32 nits_q16 = 0;
 		bool have_surface = false, carries;
 
 		for (unsigned int i = 0; i < SWAP_SURFACES; i++)
 			have_surface |= !DCP_FW_SWAP(dcp).surf_null[i];
 		carries = dcp_backlight_desktop_prepare(dcp, resp->swap_id,
-							have_surface, &nits);
+							have_surface, &nits_q16);
 		if (carries)
-			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits);
-		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits);
+			dcp_swap_set_brightness(&DCP_FW_SWAP(dcp).swap, nits_q16);
+		dcp_edr_prepare(dcp, &DCP_FW_SWAP(dcp).swap, carries, nits_q16);
 	} else if (xchg(&dcp->brightness.update, false)) {
 		struct DCP_FW_NAME(dcp_swap) *swap = &DCP_FW_SWAP(dcp).swap;
 		u64 nits;
@@ -4767,7 +4757,7 @@ static void dcp_edr_wind_down(struct apple_dcp *dcp)
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
 		dcp_swap_start_request(dcp);
 	typeof(DCP_FW_SWAP(dcp)) *swap = &DCP_FW_SWAP(dcp);
-	u32 sdr = dcp_backlight_desktop_nits(dcp);
+	u32 sdr = dcp_backlight_desktop_level(dcp);
 	struct dcp_swap_cookie *cookie;
 
 	if (!dcp_has_panel(dcp) || dcp->edr_restart ||
@@ -5955,11 +5945,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->brightness.update = false;
 #else
 	/* update brightness if changed */
-	update_brightness = dcp_has_panel(dcp) && dcp->brightness.update;
+	update_brightness = dcp_has_panel(dcp) &&
 #if DCP_FW_H17(DCP_FW_VER)
-	update_brightness = update_brightness &&
-			    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
+			    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
 #endif
+			    dcp_backlight_take(dcp);
 	if (update_brightness) {
 #if DCP_FW_H17(DCP_FW_VER)
 		/*
@@ -5967,15 +5957,19 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * same swap bytes as H17P. Without a requested or reported
 		 * level, send nothing rather than 0 nits.
 		 */
-		int nits = dcp->brightness.bl_dev ?
-			   dcp->brightness.bl_dev->props.brightness :
-			   dcp->brightness.nits;
+		u32 nits_q16 = dcp->brightness.level_q16;
 
-		if (nits > 0) {
-			iomfb_encode_backlight_swap_h17p((u8 *)&req->swap, nits,
+		/* The backlight core's 0 for a blank or suspend is not sent. */
+		if (!nits_q16)
+			nits_q16 = max(dcp->brightness.bl_dev ?
+				       dcp->brightness.bl_dev->props.brightness :
+				       dcp->brightness.nits, 0) * DCP_BL_NIT;
+
+		if (nits_q16) {
+			iomfb_encode_backlight_swap_h17p((u8 *)&req->swap, nits_q16,
 							 dcp->brightness.maximum,
 							 true);
-			dcp_backlight_presented(dcp, nits);
+			dcp_backlight_presented(dcp, nits_q16);
 		}
 #elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		/*
@@ -5988,7 +5982,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		put_unaligned_le64(((u64)(dcp->brightness.off ? 0 : 0x40) << 56) |
 				   ((u64)dcp->brightness.dac << 24),
 				   &req->swap.bl_nits);
-		dcp_backlight_presented(dcp, dcp->brightness.level);
+		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;
@@ -5997,14 +5991,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
 		req->swap.bl_power = dcp->brightness.off ? 0 : 0x40;
-		dcp_backlight_presented(dcp, dcp->brightness.level);
+		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
 #endif
-		dcp->brightness.update = false;
 	}
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 	if (dcp_has_panel(dcp) && has_surface) {
-		u32 sdr = READ_ONCE(dcp->brightness.level) ?:
-			  max(READ_ONCE(dcp->brightness.nits), 0);
+		u32 sdr = READ_ONCE(dcp->brightness.level_q16) ?:
+			  max(READ_ONCE(dcp->brightness.nits), 0) * DCP_BL_NIT;
 
 		dcp_edr_prepare_v13_5(dcp, &req->swap, update_brightness, sdr);
 	}

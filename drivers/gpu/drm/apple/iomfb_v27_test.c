@@ -2386,11 +2386,11 @@ static void v27_panel_edr_wind_down_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 	WRITE_ONCE(dcp->edr_wind_down, true);
 
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_wind_down));
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
@@ -2411,7 +2411,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2429,7 +2429,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	/* Wake presents before D598 hold brightness at SDR white and EDR at 1.0. */
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 1);
@@ -2451,7 +2451,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.edr_scale, dcp_binary64_ratio(1, 1));
@@ -2461,7 +2461,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
@@ -2475,7 +2475,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2493,7 +2493,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
@@ -2506,7 +2506,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
@@ -2525,7 +2525,7 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_bl_off));
 
 	/* An SDR-only wake present leaves the EDR fields untouched. */
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 0);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[4], 0);

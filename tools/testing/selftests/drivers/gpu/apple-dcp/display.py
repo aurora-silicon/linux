@@ -467,21 +467,26 @@ def backlight(root):
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint8_t u8;
+#define U16_MAX 65535U
 #define min(a,b) ((a)<(b)?(a):(b))
-#define mul_u32_u32(a,b) ((u64)(a)*(b))
 #define div_u64(a,b) ((a)/(b))
 ''' + header + r'''
+/* A request at @now, and the level @ms into the 250 of a fade that began with it. */
+static inline __attribute__((unused)) int request(struct dcp_backlight_state *s,u32 nits,u64 now)
+{dcp_bl_fade_step(s,now);return dcp_bl_request(s,nits,false,false);}
+static inline __attribute__((unused)) bool step(struct dcp_backlight_state *s,u64 start,u32 ms)
+{return dcp_bl_fade_step(s,start-DCP_BL_STEP_US+ms*1000);}
 static void completed(struct dcp_backlight_state *s, struct dcp_backlight_swap *p,
                       u32 id, bool early)
 {
-    u32 old=s->actual;
+    u32 old=s->actual_q16;
     if(early) {
         assert(!dcp_bl_swap_finish(s,p,id,false,true));
-        assert(s->actual==old && s->in_flight);
+        assert(s->actual_q16==old && s->in_flight);
         assert(dcp_bl_swap_finish(s,p,id,true,true));
     } else {
         assert(!dcp_bl_swap_finish(s,p,id,true,true));
-        assert(s->actual==old && s->in_flight);
+        assert(s->actual_q16==old && s->in_flight);
         assert(dcp_bl_swap_finish(s,p,id,false,true));
     }
     assert(!dcp_bl_swap_finish(s,p,id,false,true));
@@ -491,6 +496,7 @@ int main(void)
     struct dcp_backlight_state s;
     struct dcp_backlight_swap p={0};
     u32 id=1, nits;
+    u64 now=1000000;
     assert(!dcp_bl_takeover_nits(600,600000,&nits) && nits==600);
     /* A registration default must never change the loader's visible level. */
     assert(!dcp_bl_init(&s,600,false,0,true,300)); s.fade=true;s.preserve_inherited=true;
@@ -499,42 +505,47 @@ int main(void)
     assert(!dcp_bl_request(&s,300,false,false));
     assert(!s.controlled && !s.dirty && dcp_bl_actual(&s)==300);
     assert(dcp_bl_swap_prepare(&s,&p,id,true)==-EALREADY);
-    assert(!dcp_bl_request(&s,250,false,false));
-    assert(s.fading && !s.dirty);
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==275);
-    assert(!dcp_bl_fade_step(&s,250,250) && s.level==250);
+    assert(!request(&s,250,now));
+    assert(s.ramp.running && !s.dirty);
+    /* Halfway in lightness, the cube root of the level. */
+    assert(step(&s,now,125) && dcp_bl_effective(&s)==274);
+    assert(!step(&s,now,250) && s.level_q16==250*DCP_BL_NIT);
     assert(dcp_bl_swap_prepare(&s,&p,id,false)==-ENODATA);
     assert(!dcp_bl_swap_prepare(&s,&p,id,true));
     completed(&s,&p,id++,true);
-    assert(s.actual==250 && s.level_known && dcp_bl_actual(&s)==250);
+    assert(s.actual_q16==250*DCP_BL_NIT && s.level_known && dcp_bl_actual(&s)==250);
     assert(!dcp_bl_seed(&s,300));
     /* Same state as a slider request or an ALS retarget through backlight. */
-    assert(!dcp_bl_request(&s,600,false,false) && s.fading);
+    now+=1000000;
+    assert(!request(&s,600,now) && s.ramp.running);
     for(u32 t=16;t<250;t+=16) {
-        u32 before=s.level;
-        assert(dcp_bl_fade_step(&s,t,250));
-        assert(s.level>=before && s.level<600);
+        u32 before=s.level_q16;
+        assert(step(&s,now,t));
+        assert(s.level_q16>=before && s.level_q16<600*DCP_BL_NIT);
         if(t==16) {
             assert(!dcp_bl_swap_prepare(&s,&p,id,true));
             assert(dcp_bl_swap_finish(&s,&p,id++,true,false));
-            assert(s.actual==250 && s.dirty && dcp_bl_retry_delay(&s)==100);
+            assert(dcp_bl_actual(&s)==250 && s.dirty && dcp_bl_retry_delay(&s)==100);
         }
     }
-    assert(!dcp_bl_fade_step(&s,250,250));
+    assert(!step(&s,now,250));
     assert(!dcp_bl_swap_prepare(&s,&p,id,true));
     assert(!dcp_bl_swap_finish(&s,&p,id+100,false,true));
-    completed(&s,&p,id++,false); assert(s.actual==600);
+    completed(&s,&p,id++,false); assert(s.actual_q16==600*DCP_BL_NIT);
     assert(dcp_bl_request(&s,601,false,false)==-ERANGE);
-    assert(!dcp_bl_request(&s,0,false,false));
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==300);
-    assert(!dcp_bl_request(&s,100,false,false) && s.fade_from==300);
-    assert(dcp_bl_fade_step(&s,125,250) && s.level==200);
+    now+=1000000;
+    assert(!request(&s,0,now));
+    assert(step(&s,now,125) && dcp_bl_effective(&s)==75);
+    /* A new level turns the fade round where it is. */
+    now+=117000;
+    assert(!request(&s,100,now) && dcp_bl_effective(&s)==75);
+    assert(dcp_bl_fade_step(&s,now+88000) && dcp_bl_effective(&s)==87);
     assert(!dcp_bl_request(&s,100,true,false));
-    assert(!s.fading && dcp_bl_effective(&s)==0);
+    assert(!s.ramp.running && dcp_bl_effective(&s)==0);
     assert(!dcp_bl_request(&s,450,true,false) && dcp_bl_effective(&s)==0);
-    assert(!dcp_bl_request(&s,450,false,false) && s.level==450);
+    assert(!dcp_bl_request(&s,450,false,false) && s.level_q16==450*DCP_BL_NIT);
     assert(!dcp_bl_request(&s,0,false,true) && dcp_bl_effective(&s)==0);
-    assert(!dcp_bl_request(&s,450,false,false) && s.level==450);
+    assert(!dcp_bl_request(&s,450,false,false) && s.level_q16==450*DCP_BL_NIT);
     assert(!dcp_bl_dpms(&s,false) && dcp_bl_effective(&s)==0);
     assert(!dcp_bl_dpms(&s,true) && dcp_bl_effective(&s)==450);
     assert(!dcp_bl_resend(&s));
@@ -564,7 +575,7 @@ int main(void)
 
 
 def dac_words(root):
-    """The production DAC tables, interpolate() and calculate_dac() at every level."""
+    """The production DAC tables, interpolate() and calculate_dac() at every level and between them."""
     import re
     source = (root / 'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
     defines = '\n'.join(re.findall(r'^#define (?:MIN|MAX)_BRIGHTNESS_PART[12]\s.*$', source, re.M))
@@ -581,6 +592,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WARN(c, ...) (c)
 #define SCALE_FACTOR (1 << 10)
+#define DCP_BL_NIT (1U << 16)
+#define NITS(n) ((n) * DCP_BL_NIT)
 struct apple_dcp;
 """ + defines + '\n' + tables + '\n' + functions + r"""
 /* Every word is two 16-bit DAC halves, each a table value times 16. */
@@ -606,12 +619,12 @@ int main(void)
     gap = widest(brightness_part12, ARRAY_SIZE(brightness_part12), gap);
     gap = widest(brightness_part2, ARRAY_SIZE(brightness_part2), gap);
     /* The table points themselves, as before. */
-    assert(calculate_dac(NULL, 2) == 0);
+    assert(calculate_dac(NULL, NITS(2)) == 0);
     assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART1) == 16 * brightness_part1[ARRAY_SIZE(brightness_part1) - 1]);
     assert(calculate_dac(NULL, MIN_BRIGHTNESS_PART2) == 16 * brightness_part2[0]);
     assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART2) == 16 * brightness_part2[ARRAY_SIZE(brightness_part2) - 1]);
-    for (int nits = 0; nits <= (int)MAX_BRIGHTNESS_PART2; nits++) {
-        check_word(calculate_dac(NULL, nits), &hi, &lo);
+    for (u32 level = 0; level <= MAX_BRIGHTNESS_PART2 + NITS(1); level += DCP_BL_NIT / 64) {
+        check_word(calculate_dac(NULL, level), &hi, &lo);
         /* Both halves rise with the level; neither picks up the other's fraction. */
         assert(hi >= prev_hi && lo >= prev_lo);
         /* The lower half stays the half step below, as in the table. */
@@ -619,8 +632,11 @@ int main(void)
         prev_hi = hi;
         prev_lo = lo;
     }
+    /* From 10 to 15 nits, a tenth of a nit is a step of its own. */
+    for (u32 tenths = 100; tenths < 150; tenths++)
+        assert(calculate_dac(NULL, NITS(tenths + 1) / 10) > calculate_dac(NULL, NITS(tenths) / 10));
     /* 370 nits (J313): the lower half was 0x10a0, a 4 to 5 nit value. */
-    check_word(calculate_dac(NULL, 370), &hi, &lo);
+    check_word(calculate_dac(NULL, NITS(370)), &hi, &lo);
     assert(hi > 0x7800 && lo > 0x7800);
     return 0;
 }
@@ -1501,22 +1517,26 @@ struct drm_crtc_state {bool active,color_mgmt_changed,planes_changed;void *gamma
 struct drm_crtc {void *dev;int mutex;};
 struct drm_modeset_acquire_ctx {int unused;};
 struct drm_atomic_commit {struct drm_modeset_acquire_ctx *acquire_ctx;};
+struct apple_atomic_state {struct drm_atomic_commit base;bool brightness_only;};
+#define to_apple_atomic_state(c) ((struct apple_atomic_state *)(c))
 struct apple_dcp {bool desktop,pending;struct {bool update;} brightness;struct {struct drm_crtc base;} *crtc;};
-static struct drm_atomic_commit commit;
+static struct apple_atomic_state commit;
 static struct drm_crtc_state state;
 static unsigned allocations,commits,planes;
 static bool fail_alloc;
 static bool dcp_backlight_desktop(struct apple_dcp *d) {return d->desktop;}
 static bool dcp_backlight_pending(struct apple_dcp *d) {return d->pending;}
 static struct drm_atomic_commit *drm_atomic_commit_alloc(void *dev)
-{allocations++;return fail_alloc?NULL:&commit;}
+{allocations++;commit.brightness_only=false;return fail_alloc?NULL:&commit.base;}
 static void drm_modeset_acquire_init(struct drm_modeset_acquire_ctx *c,int flags) {}
 static int drm_modeset_lock(int *m,struct drm_modeset_acquire_ctx *c) {assert(!*m);*m=1;return 0;}
 static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *a,struct drm_crtc *c)
 {assert(c->mutex);return &state;}
 static int drm_atomic_add_affected_planes(struct drm_atomic_commit *a,struct drm_crtc *c)
 {assert(c->mutex);planes++;return 0;}
-static int drm_atomic_commit(struct drm_atomic_commit *a) {commits++;return 0;}
+/* Its flush must not pass for a frame of the compositor's. */
+static int drm_atomic_commit(struct drm_atomic_commit *a)
+{assert(to_apple_atomic_state(a)->brightness_only);commits++;return 0;}
 static void drm_atomic_commit_clear(struct drm_atomic_commit *a) {assert(false);}
 static int drm_modeset_backoff(struct drm_modeset_acquire_ctx *c) {assert(false);return 0;}
 static void drm_atomic_commit_put(struct drm_atomic_commit *a) {}
