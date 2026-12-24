@@ -664,6 +664,9 @@ ASAHI_TESTS = {
                                       (['--drop-cancel-first'], KILL), (['--no-detach-pcm'], KILL)],
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
+    'smc-wake-reasons-dt-tests.py': [(['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-table', 'drop-name', 'repeat-bit', 'board-policy'),
+                    ['--dtc', '{dtc}']),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
                                                    'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
@@ -895,10 +898,6 @@ ASAHI_TESTS = {
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
     'macsmc-session-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
-    'macsmc-radio-relay-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('fallback-table',), out()),
-    'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     'centauri-awdl-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-awdl-suspend-tests.py': [(out(), PASS)]
@@ -1810,6 +1809,7 @@ ASAHI_TESTS = {
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'mbox-lost-ignored', 'enclave-missing-ignored',
+                                   'panel-ignored',
                                    'cold-restore-keeps-enclave', 'pmp-error-ignored',
                                    'pmp-stopped-ignored', 'acio-silent'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.

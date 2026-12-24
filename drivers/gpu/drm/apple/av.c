@@ -1284,9 +1284,7 @@ static void av_iboot_retire_previous(struct apple_epic_service *service)
 		if (!old->enabled || old->ops != service->ops ||
 		    old->cookie != service->cookie)
 			continue;
-		old->enabled = false;
-		old->torndown = true;
-		afk_service_abort_waiters_locked(old);
+		afk_service_replaced_locked(old);
 	}
 }
 

@@ -1485,6 +1485,9 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 		/* Registered before xHCI, so this is before the root port resumes. */
 		tipd_usb_wake(tps, false);
 		err = tipd_resume(tps);
+	} else {
+		/* It can't say whether a cable came or went. */
+		apple_sleep_plug_changed(dev);
 	}
 	/* The resume revalidation acknowledges events latched while asleep. */
 	if (tps->irq)

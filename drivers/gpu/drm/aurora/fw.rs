@@ -1904,10 +1904,9 @@ impl ClassicEngineTrack {
     /// after releasing the lock.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn take_next_wake(&mut self, now: u64) -> Option<Fence> {
-        self.sweep_active();
-        self.prune_drain(now);
-        self.prune_waiters(now);
-        self.take_one_wake_locked(now)
+        let mut gate = [None];
+        self.take_next_wakes(now, &mut gate);
+        gate[0].take()
     }
 
     /// Broadcast drain for error/reset/recovery/S2R/shutdown: clears `drain_for`
@@ -1939,10 +1938,9 @@ impl ClassicEngineTrack {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn forget_waiter(&mut self, queue: u32, now: u64) -> (Option<Fence>, Option<Fence>) {
-        self.release_drain(queue);
-        let own = self.remove_waiter(queue);
-        let next = self.take_next_wake(now);
-        (own, next)
+        let mut gate = [None];
+        let (own, _, _) = self.forget_waiter_batch(queue, now, &mut gate);
+        (own, gate[0].take())
     }
 
     /// A publishing claim counts against the budget even before it has a fence.
@@ -2460,6 +2458,8 @@ pub(crate) enum KickGateStep {
     Enter,
     Keep,
     Wait,
+    /// The work fails with `EIO`.
+    Refuse,
 }
 
 pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGateStep {
@@ -2480,12 +2480,14 @@ pub(crate) enum AtSleep {
     ServeDrain,
 }
 
-/// `paused`: no new work goes to firmware. `drained`: firmware has none left either.
+/// `paused`: no new work goes to firmware. `drained`: firmware has none left either. `refused`: a
+/// refused sleep left firmware stopped with user space running, and nothing says when it is back.
 pub(crate) const fn kick_gate_sleep_step(
-    paused: bool, drained: bool, at_sleep: AtSleep,
+    paused: bool, drained: bool, refused: bool, at_sleep: AtSleep,
 ) -> KickGateStep {
     match (paused, at_sleep) {
         (false, _) => KickGateStep::Enter,
+        _ if refused => KickGateStep::Refuse,
         (true, AtSleep::ServeDrain) if !drained => KickGateStep::Enter,
         (true, AtSleep::Leave | AtSleep::ServeDrain) => KickGateStep::Keep,
         (true, AtSleep::Wait) => KickGateStep::Wait,
@@ -4149,9 +4151,6 @@ impl FeedDetector {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) const fn new(counter_hz: u64) -> Self { Self::new_gated(counter_hz) }
-
     pub(crate) const fn new_gated(counter_hz: u64) -> Self {
         Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
@@ -4689,17 +4688,6 @@ pub(crate) struct ClassicTxCoalescer {
 impl ClassicTxCoalescer {
     pub(crate) const fn new() -> Self {
         Self { pending: None }
-    }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) const fn matches_event(&self, ev: u32) -> bool {
-        match self.pending {
-            Some(PendingClassicTx::Compute { event_id, .. }) => event_id as u32 == ev,
-            Some(PendingClassicTx::Render { fs_event_id, ta_event_id, .. }) => {
-                fs_event_id as u32 == ev || ta_event_id as u32 == ev
-            }
-            None => false,
-        }
     }
 
     pub(crate) const fn should_drain_ahead(&self, ev: u32, left: usize) -> bool {
@@ -5795,6 +5783,11 @@ pub(crate) struct Firmware {
     classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<KBox<SksmTxState>>,
+    /// Last fragment kick `(fs_qid << 40) | (kick_ts & 0xff_ffff_ffff)` published on a J813/J704
+    /// board: every cross-pair TA kick waits on it with class 2 (stock `CrossPairOrder::All`).
+    /// Taken before `sksm_tx`.
+    #[pin]
+    pub(crate) j813_last_fragment: Mutex<u64>,
     #[pin]
     qids: SpinLockIrq<QidPool>,
     qid_ts: KBox<[AtomicU64; MAX_QIDS as usize]>,
@@ -5827,6 +5820,8 @@ pub(crate) struct Firmware {
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
     sleep_drained: AtomicBool,
+    /// With `sleep_paused`: the sleep was refused and firmware stays stopped until the next one.
+    sleep_refused: AtomicBool,
     s2idle_paused: AtomicBool,
     sleep_epoch: AtomicU64,
     hib_state: AtomicU8,
@@ -6089,6 +6084,7 @@ impl Firmware {
     #[inline(always)]
     fn unpause_sleep(&self) {
         self.s2idle_paused.store(false, Ordering::Release);
+        self.sleep_refused.store(false, Ordering::Release);
         self.sleep_paused.store(false, Ordering::Release);
         self.progress.notify();
         self.classic_wake_all_waiters();
@@ -6480,6 +6476,7 @@ impl Firmware {
                 classic_draws: AtomicU64::new(0), classic_computes: AtomicU64::new(0),
                 classic_initbm_live,
                 sksm_tx <- new_mutex!(sksm_tx_init),
+                j813_last_fragment <- new_mutex!(0),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
                 }),
@@ -6500,7 +6497,7 @@ impl Firmware {
                 stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
                 sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
-                s2idle_paused: AtomicBool::new(false),
+                sleep_refused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
                 hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
             }),
@@ -10898,23 +10895,30 @@ impl Firmware {
         let pb_cpu = load_ptr::<u8>(&self.sksm_pb_cpu);
         let off = (pb_slot as usize) * 0x10;
         if pb_cpu.is_null() || off + 0x10 > PAGE_SIZE { return; }
-        const COUNT: u32 = 0x003f_ffff;
-        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
-        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
-            | ((page_list_client >> 3) & 0x80_0000_0000);
         // SAFETY: `off + 0x10 <= PAGE_SIZE` inside `pb_desc`.
         unsafe {
             shim::flush_inval_range(pb_cpu.add(off & !63), 64);
             let p = pb_cpu.add(off);
             let prev: [u32; 4] = core::array::from_fn(|i| rd_u32(p.add(i * 4)));
-            let next = [
-                (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
-                (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
-                prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
-            ];
+            let next = Self::sksm_pb_row(prev, page_list_client, pages);
             for (i, &w) in next.iter().enumerate() { wr_u32(p.add(i * 4), w); }
             shim::clean_range(pb_cpu.add(off & !63), 64);
         }
+    }
+
+    /// The parameter-buffer row for a page list, with the bits of `prev` that stay.
+    pub(crate) const fn sksm_pb_row(
+        prev: [u32; 4], page_list_client: u64, pages: u32,
+    ) -> [u32; 4] {
+        const COUNT: u32 = 0x003f_ffff;
+        let bias = if (page_list_client & (1u64 << 42)) == 0 { 0x70_0000_0000u64 } else { 0 };
+        let seg = (page_list_client.wrapping_add(bias) & 0x70_0000_0000)
+            | ((page_list_client >> 3) & 0x80_0000_0000);
+        [
+            (((page_list_client >> 4) as u32) & !7) | (prev[0] & 6),
+            (((seg >> 8) as u32) & 0xf000_0000) | (prev[1] & 0x0fc0_0000) | (pages & COUNT),
+            prev[2] & !COUNT, prev[3] & !(COUNT | 0x8000_0000),
+        ]
     }
 
     /// # Safety
@@ -11662,6 +11666,7 @@ impl Firmware {
         kick_gate_sleep_step(
             self.sleep_paused.load(Ordering::Acquire),
             self.sleep_drained.load(Ordering::Acquire),
+            self.sleep_refused.load(Ordering::Acquire),
             at_sleep,
         )
     }
@@ -11672,6 +11677,7 @@ impl Firmware {
         let mut waited_ms: u32 = 0;
         loop {
             match self.sleep_step(at_sleep) {
+                KickGateStep::Refuse => return Err(EIO),
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -11683,6 +11689,7 @@ impl Firmware {
             }
             let recovering = self.classic_recovery_active.load(Ordering::Acquire);
             match kick_gate_step(recovering, from_kick) {
+                KickGateStep::Refuse => return Err(EIO),
                 KickGateStep::Keep => return Ok(None),
                 KickGateStep::Wait => {
                     if !self.healthy.load(Ordering::Acquire) { return Err(EIO); }
@@ -14281,7 +14288,8 @@ impl Firmware {
         self.stage_a.lock().holds_genpd_noirq_for(via_fw, prep)
     }
 
-    /// Lowers the domain of a GPU that a dark wake left parked, for the sleep that follows it.
+    /// Lowers the domain of a parked GPU (after a dark wake or a refused sleep) for the sleep that
+    /// follows it.
     pub(crate) fn stage_a_suspend_noirq(&self) -> Result {
         // Tier 3 firmware already idled this domain before the first commit.
         if self.spec.is_tier3()
@@ -14416,8 +14424,11 @@ impl Firmware {
         let primary = data.pri_ctrl_state;
         let secondary = data.sec_ctrl_state;
         drop(store);
+        /*
+         * `work_reserved` may be set: a kick reserves its room before it waits at the gate, and
+         * tries again after the sleep. Only a kick inside the gate writes to a ring.
+         */
         let tx = self.sksm_tx.lock();
-        if tx.work_reserved != [0; 12] { return Err(EBUSY); }
         let work = tx.work_states.iter().copied().zip(tx.work_prod);
         let ctrl_count = if dual { 2 } else { 1 };
         let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
@@ -14895,6 +14906,7 @@ impl Firmware {
                 }
             }
             crate::sleep::CompleteAction::DeferDarkWake => {}
+            crate::sleep::CompleteAction::ParkRefused => self.stage_a_park_refused(),
             crate::sleep::CompleteAction::AbortedBeforeStop => {
                 if self.spec.is_tier3() {
                     let rt = self.tier3.lock().clone();
@@ -14947,6 +14959,40 @@ impl Firmware {
         }
     }
 
+    /// Powers the GPU on again after a stop, with automatic PM still off.
+    fn stage_a_raise_domain(&self) -> Result {
+        shim::g16_tvm_enable(self.raw_dev)?;
+        shim::sleep_power_raise(
+            self.raw_dev, self.stage_a_saved_ps.load(Ordering::Acquire),
+            crate::sleep::policy_flags(self.spec),
+        )
+    }
+
+    /// Keeps the firmware stopped after a refused sleep and fails all GPU work until a real wake
+    /// restarts it. The GPU goes back on for the driver's register reads, without automatic PM:
+    /// no firmware is there to keep it on.
+    fn stage_a_park_refused(&self) {
+        if let Err(e) = self.stage_a_raise_domain() {
+            self.stage_a.lock().park_failed();
+            if let Some(dev) = self.dev() {
+                dev_err!(dev, "GPU power not back on after a refused sleep: {:?}\n", e);
+            }
+            self.fail_stop("Stage A refused sleep: GPU domain lost");
+            self.unpause_sleep();
+            return;
+        }
+        self.sleep_refused.store(true, Ordering::Release);
+        /* Work kept for later fails now: nothing else wakes it before the next sleep. */
+        self.progress.notify();
+        self.classic_wake_all_waiters();
+        if let Some(dev) = self.dev() {
+            dev_warn!(
+                dev,
+                "sleep refused with the GPU firmware stopped: GPU work fails until the next deep sleep\n"
+            );
+        }
+    }
+
     fn stage_a_warm_restart_tier3(&self) -> Result {
         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
@@ -14973,10 +15019,7 @@ impl Firmware {
         **self.classic_scs_bound.lock() =
             [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
-        shim::g16_tvm_enable(self.raw_dev)?;
-        shim::sleep_power_raise(
-            self.raw_dev, saved_ps, crate::sleep::policy_flags(self.spec),
-        )?;
+        self.stage_a_raise_domain()?;
         if !self.sgx_base.is_null() {
             self.stage_a.lock().fabric.restore(
                 self.spec, self.sgx_size,
@@ -15043,7 +15086,9 @@ impl Firmware {
     pub(crate) fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::AcqRel) { return; }
         if !self.raw_dev.is_null() { shim::stage_a_sysfs_unregister(self.raw_dev); }
-        let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        /* Firmware that a refused sleep left stopped answers no shutdown handshake. */
+        let parked = self.sleep_refused.load(Ordering::Acquire);
+        let was_healthy = self.healthy.swap(false, Ordering::AcqRel) && !parked;
         self.unpause_sleep();
         let pending_commit: *mut c_void = swap_ptr(&self.stage_a_commit);
         if !pending_commit.is_null() {

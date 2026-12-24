@@ -1203,7 +1203,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	disp->hdmi = source >= 0 && source == disp->dp_source;
 	if (disp->hdmi && dev->of_node != hdmi_np)
 		dev_info(dev, "HDMI from the main DCP (no USB-C display at boot)\n");
-	/* Read only: the pin belongs to a controller the AOP runs. */
+	/* An input already; iboot_request_hpd_irq() sets up its interrupt. */
 	disp->hpd_gpio = NULL;
 	if (disp->hdmi)
 		disp->hpd_gpio = devm_fwnode_gpiod_get(dev, of_fwnode_handle(hdmi_np),

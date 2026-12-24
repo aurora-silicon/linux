@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
+            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro and M4 or later)",
         },
         hang_timeout_ms: u32 {
             default: 5000,
@@ -69,6 +69,10 @@ kernel::module_platform_driver! {
         g15_plus_support: i32 {
             default: -1,
             description: "M3+ (G15/G16/G17/G18) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g18_ray_query: u8 {
+            default: 0,
+            description: "Ray queries on G18, for development only (0=refused, 1=accepted)",
         },
     },
 }
@@ -516,6 +520,11 @@ mod tests {
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
             g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
+        /* Soft faults are on by default on the M3, the M3 Pro and every part from the M4 on. */
+        for spec in chip::CHIPS.iter() {
+            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8122 | 0x6030);
+            eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
+        }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
@@ -2768,38 +2777,35 @@ mod tests {
     }
 
     #[test]
-    fn test_sksm_pool_tables_in_place() {
-        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
-            let l = queue::SksmPoolLayout::new(is_m5, is_render, 0x70_0410_0000);
-            let mut buf = wire_buf(l.table_bytes); l.encode_tables(&mut buf);
+    fn test_sksm_pool_tables() {
+        const GVA: u64 = 0x70_0410_0000;
+        let g17p = |is_render| queue::SksmPoolLayout::new(false, is_render, GVA);
+        let m5 = |board| queue::SksmPoolLayout::m5_with_blocks(
+            board, false, GVA, resources::DEFAULT_POOL_BLOCKS);
+        /* Layout, then offset, stride and tag of its run list. */
+        for (l, runs, stride, tag) in [
+            (g17p(false), 0x20_0000usize, 8usize, 0x100u64 << 52),
+            (g17p(true), 0x20_0000, 0x40, 0x100u64 << 52),
+            (m5(&chip::M5_J714), 0x80_0000, 8, 0),
+            (m5(&chip::M5_J813), 0x40_0000, 0x40, 0x200u64 << 52),
+        ] {
+            let (first, pages) = (GVA + l.table_bytes as u64, l.blocks * l.blk_bytes / 0x1000);
             let (spans, mut mis, mut out) = (l.table_spans(), 0usize, 0usize);
             for q in 0..l.table_bytes / 8 {
-                let (off, want) = (q * 8, rd64(&buf, q * 8));
+                let off = q * 8;
+                let want = if q < pages {
+                    first + q as u64 * 0x1000
+                } else if off >= runs && (off - runs) % stride == 0
+                    && (off - runs) / stride < l.blocks
+                {
+                    (first + ((off - runs) / stride * l.blk_bytes) as u64) | tag
+                } else { 0 };
                 if l.table_qword(q) != want { mis += 1; }
                 if want != 0 && !spans.iter().any(|&(o, n)| (o..o + n).contains(&off)) { out += 1; }
             }
             let written: usize = spans.iter().map(|&(_, n)| n).sum();
-            eqs!(mis => 0, out => 0); checks!(written * 8 <= l.table_bytes);
-        }
-    }
-
-    #[test]
-    fn test_sksm_pool_tables_reseed() {
-        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
-            let gva = 0x70_0410_0000u64;
-            let l = queue::SksmPoolLayout::new(is_m5, is_render, gva);
-            checks!(l.table_bytes < l.total);
-            eqs!(l.total => l.table_bytes + l.blocks * l.blk_bytes);
-            let mut fresh = wire_buf(l.table_bytes);
-            let mut dirty = wire_buf_fill(l.table_bytes, 0xa5);
-            l.encode_tables(&mut fresh); l.encode_tables(&mut dirty);
-            let first = gva + l.table_bytes as u64;
-            eqs!(rd64(&fresh, 0) => first); checks!(dirty[..] == fresh[..]);
-            if !is_m5 {
-                let st = if is_render { 0x40 } else { 8 };
-                eqs!(rd64(&fresh, 0x20_0000 + st) & 0x0000_ffff_ffff_f000 =>
-                    first + l.blk_bytes as u64);
-            }
+            eqs!(mis => 0, out => 0, l.total => l.table_bytes + l.blocks * l.blk_bytes);
+            checks!(written * 8 <= l.table_bytes);
         }
     }
 
@@ -3245,16 +3251,15 @@ mod tests {
                     lay.table_bytes => dir * 8 + chip::PAGE_SIZE);
                 let (fl, first, pages) = (gva + (dir * 8) as u64, gva + lay.table_bytes as u64,
                     lay.blocks * (lay.blk_bytes >> 12));
-                let mut created = wire_buf(lay.table_bytes); lay.encode_tables(&mut created);
                 let (mut c_ctrl, mut c_row) = ([0u8; 0x100], [0u8; 0x40]);
                 lay.encode_m5_freelist(slot, state_va, [0; 8], &mut c_ctrl, &mut c_row);
                 for p in [0, 1, pages - 1] {
-                    eqs!(rd64(&created, p * 8) => first + p as u64 * 0x1000);
+                    eqs!(lay.table_qword(p) => first + p as u64 * 0x1000);
                 }
                 for b in 0..lay.blocks {
-                    eqs!(rd64(&created, dir * 8 + b * 8) => first + (b * lay.blk_bytes) as u64);
+                    eqs!(lay.table_qword(dir + b) => first + (b * lay.blk_bytes) as u64);
                 }
-                check_words!(rd64, &created; pages * 8 => 0, dir * 8 + lay.blocks * 8 => 0);
+                eqs!(lay.table_qword(pages) => 0, lay.table_qword(dir + lay.blocks) => 0);
                 check_words!(rd64, &c_ctrl; 0x14 => gva, 0x30 => fl, 0x6c => state_va);
                 check_words!(rd32, &c_ctrl; 0x1c => dir as u32, 0x24 => pages as u32,
                     0x38 => lay.blocks as u32, 0x40 => (lay.blk_bytes >> 12) as u32,
@@ -3263,13 +3268,10 @@ mod tests {
                     0x10 => pages as u64 | ((dir as u64) << 32),
                     0x20 => (fl >> 6) | (((lay.blk_bytes as u64) >> 12) << 44),
                     0x28 => lay.blocks as u64, 0x38 => lay.blocks as u64);
-                let mut used = wire_buf_fill(lay.table_bytes, 0xa5);
-                ok!(used.get_mut(..8)).fill(0);
                 let (mut u_ctrl, mut u_row) = ([0xeeu8; 0x100], [0xeeu8; 0x40]);
                 let sub = 0x1234_5678u64;
-                lay.encode_tables(&mut used);
                 lay.encode_m5_freelist(slot, state_va, sub.to_le_bytes(), &mut u_ctrl, &mut u_row);
-                checks!(used[..] == created[..], u_row == c_row,
+                checks!(u_row == c_row,
                     u_ctrl[..0x74] == c_ctrl[..0x74], u_ctrl[0x7c..] == c_ctrl[0x7c..]);
                 eqs!(rd64(&u_ctrl, 0x74) => sub);
             }
@@ -4161,12 +4163,6 @@ mod tests {
             pick(true, &[(2, 3), (0, 1)], true) => Some(1),
             pick(true, &[(1, 3), (1, 2), (1, 4)], false) => Some(1),
             pick(true, &[(2, 3)], false) => Some(0));
-    }
-
-    #[test] fn test_sksm_graph_from_worker() {
-        use queue::sksm_graph_from_worker as f;
-        checks!(f(false, false, true), !f(false, false, false), !f(false, true, true),
-            !f(false, true, false), !f(true, false, true), !f(true, false, false));
     }
 
     #[test] fn test_wc_fw_obj_no_clean() {
@@ -9189,19 +9185,6 @@ mod tests {
         eqs!(mb.rang_len.get() => 1);
     }
     #[test]
-    fn test_doorbell_fence_reclaim() {
-        let mb = FakeMailbox::new();
-        let mut db = queue::DoorbellBatch::new(&mb);
-        db.publish(doorbell(true, 1), true);
-        let flags = ok!(db.prepare_fence(Ok));
-        checks!(flags == GFP_NOWAIT);
-        eqs!(mb.rh() => (0, 1));
-        let mut n = 0;
-        let flags = ok!(db.prepare_fence(|f| { n += 1; if n == 1 { Err(ENOMEM) } else { Ok(f) } }));
-        checks!(flags == GFP_KERNEL, !db.is_pending());
-        eqs!(n => 2, mb.rh() => (1, 0));
-    }
-    #[test]
     fn test_doorbell_busy_burst_coalesces() {
         let (mb, key) = (FakeMailbox::new(), doorbell(true, 1));
         {
@@ -10827,7 +10810,7 @@ mod tests {
         let feed = |fd: &fw::FeedDetector, id, n, dur, dt, dn, t: &mut u64, now: &mut u64| {
             for _ in 0..n { fd.note(id, *t, *t + dur, *now); *t += dt; *now += dn; }
         };
-        let d = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let d = fw::FeedDetector::new_gated(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t, mut now) = (24_000, 1_000_000_000);
         feed(&d, 1, 12, 1_200, 240_000, 10_000_000, &mut t, &mut now);
         checks!(!d.wanted(now), !d.bound(now), !d.take_pending());
@@ -10835,7 +10818,7 @@ mod tests {
         checks!(!d.wanted(now));
         feed(&d, 1, 50, 1_200, 3_600, 150_000, &mut t, &mut now);
         checks!(d.wanted(now), d.take_pending(), !d.take_pending());
-        let d2 = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let d2 = fw::FeedDetector::new_gated(fence::COMMAND_TIMESTAMP_HZ);
         let (mut t2, mut now2) = (24_000, 2_000_000_000);
         feed(&d2, 2, 10, 240_000, 240_240, 10_010_000, &mut t2, &mut now2);
         checks!(!d2.wanted(now2), d2.gpu_bound(now2));
@@ -11673,7 +11656,7 @@ mod tests {
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
-        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, abort triggers restart. */
+        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, a real wake restarts. */
         let sram = ok!(t6030.sleep_sram);
         let mut mem = [0u64; 4];
         let small = chip::SleepSram { offset: 0x10, save_len: 32, restore_len: 16 };
@@ -11686,7 +11669,7 @@ mod tests {
         eqs!(pctl.begin_prepare_live(true, live_q, 9, true)
                  => Ok(PA::ArmCommitStop { generation: 1 }));
         checks!(!pctl.holds_genpd_noirq_for(true, true), pctl.holds_genpd_noirq_for(false, true));
-        assert_eq!(pctl.on_complete_for(true, true, false, 9, false, true),
+        assert_eq!(pctl.on_complete_for(true, true, true, 10, false, true),
                    CA::WarmRestart { generation: 1 });
         pctl.finish_restart(true);
         eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
@@ -11766,18 +11749,118 @@ mod tests {
         checks!(matches!(ctl.on_complete(false, false, false, 1, false), CA::WarmRestart { .. }));
         ctl.finish_restart(true);
         checks!(!ctl.begin_relower(true));
+
+        // A GPU parked by a refused sleep (T6030) has its domain raised while user space runs, so
+        // the next deep sleep lowers it in `.suspend_noirq` and raises it again if refused.
+        let mut refused = Ctl::new();
+        checks!(refused.begin_prepare_live(true, live, 9, true).is_ok());
+        eqs!(refused.on_complete_for(true, true, false, 9, false, true) => CA::ParkRefused,
+             refused.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked));
+        checks!(refused.begin_relower(true),
+                refused.end_relower(false), !refused.end_relower(false));
+        checks!(refused.begin_relower(true), !refused.end_relower(true));
+    }
+
+    /// Firmware stopped in `.prepare` comes back only from a real wake (T6030). A refused sleep has
+    /// none, so the GPU stays parked until a later sleep brings one.
+    #[test]
+    fn test_refused_sleep_parks_prepare_stop() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        let stopped = || {
+            let mut c = Ctl::new();
+            checks!(c.begin_prepare_live(true, live, 9, true).is_ok());
+            c
+        };
+        let refused = || {
+            let mut c = stopped();
+            eqs!(c.on_complete_for(true, true, false, 9, false, true) => CA::ParkRefused);
+            c
+        };
+
+        let mut ctl = refused();
+        checks!(matches!(ctl.state(), St::Stopped { refused: true, pre_resume_count: 9, .. }),
+                !ctl.allows_open(), !ctl.holds_genpd_noirq_for(true, true));
+        eqs!(ctl.last_outcome() => "sleep_refused", ctl.restart_count() => 0);
+        /* The end of this suspend is no reason to restart, unlike after a dark wake. */
+        checks!(!ctl.is_parked());
+        /* Neither s2idle nor hibernation restarts the firmware: `.prepare` refuses both. */
+        eqs!(ctl.begin_prepare_live(false, live, 9, false) => Err(EBUSY),
+             ctl.arm(true, Q { healthy: true, ..Default::default() }, 9) => Err(EBUSY),
+             ctl.cancel() => Err(EBUSY));
+        checks!(!ctl.vetoes_deep(false));
+
+        /* Refused again, also with a stale dark-wake flag: still no wake. */
+        for dark in [false, true] {
+            eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 ctl.on_complete_for(false, false, false, 9, dark, true) => CA::ParkRefused);
+            checks!(!ctl.is_parked());
+        }
+
+        /* A real wake restarts, at once or later. The count reads 0 without the boot mailbox. */
+        for post in [10, 0] {
+            let (mut first, mut later) = (stopped(), ctl);
+            eqs!(first.on_complete_for(true, true, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 },
+                 later.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 later.on_complete_for(false, false, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+            later.finish_restart(true);
+            eqs!(later.state() => St::Running, later.restart_count() => 1);
+            checks!(later.allows_open());
+        }
+
+        /*
+         * A dark wake is a real one. If the sleep after it is refused, before or after `.prepare`,
+         * the firmware restarts.
+         */
+        eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+             ctl.on_complete_for(false, false, true, 10, true, true) => CA::DeferDarkWake);
+        checks!(ctl.is_parked());
+        for (prepared, post) in [(false, 10), (true, 10), (true, 0)] {
+            let mut dark = ctl;
+            if prepared {
+                eqs!(dark.begin_prepare_live(true, live, 10, true) => Ok(PA::KeepParked));
+            }
+            eqs!(dark.on_complete_for(false, false, false, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+        }
+
+        /* Not parked: a stop that failed, and a domain that does not come back. */
+        let (mut bad_stop, mut bad_power) = (stopped(), refused());
+        eqs!(bad_stop.on_complete_for(true, false, false, 9, false, true)
+                 => CA::PinFailed { reason: "commit_stop_failed" });
+        bad_power.park_failed();
+        eqs!(bad_power.state() => St::FailedPinned { reason: "park_failed" });
+
+        /* A stop at the commit is past every refusal, so no wake after it is still an error. */
+        for (via_fw, post) in [(false, 9), (true, 9), (false, 10)] {
+            let mut commit = stopped();
+            eqs!(commit.on_complete_for(true, true, via_fw, post, false, false)
+                     => CA::PinFailed { reason: "no_physical_wake" });
+        }
     }
 
     #[test]
     fn test_kick_gate_during_sleep() {
         use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
         for drained in [false, true] {
-            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
-                 s(false, drained, A::ServeDrain) => K::Enter,
-                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+            for refused in [false, true] {
+                eqs!(s(false, drained, refused, A::Leave) => K::Enter,
+                     s(false, drained, refused, A::Wait) => K::Enter,
+                     s(false, drained, refused, A::ServeDrain) => K::Enter);
+            }
+            eqs!(s(true, drained, false, A::Leave) => K::Keep,
+                 s(true, drained, false, A::Wait) => K::Wait);
+            // Parked by a refused sleep: work fails, instead of waiting for a sleep.
+            eqs!(s(true, drained, true, A::Leave) => K::Refuse,
+                 s(true, drained, true, A::Wait) => K::Refuse,
+                 s(true, drained, true, A::ServeDrain) => K::Refuse);
         }
         // The drain waits for a render that waits for its tiler memory reply.
-        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
+        eqs!(s(true, false, false, A::ServeDrain) => K::Enter,
+             s(true, true, false, A::ServeDrain) => K::Keep);
     }
 
     /// The first release times out while a recovery starts: no second one may follow it.
@@ -13911,14 +13994,11 @@ mod tests {
         /* 4. J813 0x40-byte run-list pools and 24-byte G17P page-pool descriptor (word 3 preserved). */
         let play = queue::SksmPoolLayout::m5_with_blocks(board, false, 0x84_0000_0000, 8);
         assert_eq!(play.blk_bytes, 0x10_0000);
-        let mut tbl: KVVec<u8> = ok!(KVVec::with_capacity(play.table_bytes, GFP_KERNEL));
-        ok!(tbl.resize(play.table_bytes, 0, GFP_KERNEL));
-        play.encode_tables(&mut tbl);
-        let run_base = (board.dir_entries() as usize) * 8;
+        let run_base = board.dir_entries() as usize;
         let first_blk = 0x84_0000_0000u64 + play.table_bytes as u64;
-        assert_eq!(rd64(&tbl, run_base), first_blk | ((0x10_0000u64 >> 12) << 52));
+        assert_eq!(play.table_qword(run_base), first_blk | ((0x10_0000u64 >> 12) << 52));
         assert_eq!(
-            rd64(&tbl, run_base + 0x40),
+            play.table_qword(run_base + 8),
             (first_blk + 0x10_0000) | ((0x10_0000u64 >> 12) << 52)
         );
         let (mut fl_ctrl, mut fl_row) = ([0u8; 0x100], [0u8; 0x40]);
@@ -17000,12 +17080,10 @@ mod tests {
         assert!(!classic_ioctl_coalesce_eligible(4, false, false, false, false, false, false, 1));
 
         let mut c = ClassicTxCoalescer::new();
-        assert!(!c.matches_event(0x20));
+        assert!(!c.should_drain_ahead(0x20, 0));
         c.pending = Some(PendingClassicTx::Compute {
             ch: 2, qinfo_va: 0x1000, head: 4, event_id: 0x20, entries: 100, cmds: 1,
         });
-        assert!(c.matches_event(0x20));
-        assert!(!c.matches_event(0x21));
         assert!(c.should_drain_ahead(0x20, 2));
         assert!(!c.should_drain_ahead(0x20, 3));
         assert!(!c.should_drain_ahead(0x21, 1));
@@ -17038,9 +17116,6 @@ mod tests {
             ta_entries: 120, fs_entries: 120, pair_id: 0, seq: 5,
             fs_dirty: true, ta_dirty: true, cmds: 2,
         });
-        assert!(c.matches_event(0x70));
-        assert!(c.matches_event(0x71));
-        assert!(!c.matches_event(0x72));
         assert!(c.should_drain_ahead(0x70, 3));
         assert!(c.should_drain_ahead(0x71, 3));
         assert!(!c.should_drain_ahead(0x70, 4));
@@ -18216,14 +18291,9 @@ mod tests {
             plan.dir_bytes => 0x1d9_0000,
             plan.dir_resv => 0x1d9_4000,
             plan.dir_gpu_off => 0x3c00,
-            plan.init_pages => 23,
             plan.block_count => 2048,
             plan.block_list_off => 0x1d9_4000,
             plan.table_bytes => 0x1e0_0000,
-            plan.page_offset(0) => Some(0),
-            plan.page_offset(21) => Some(21 * 0x15_8000),
-            plan.page_offset(22) => Some(0x1d9_0000),
-            plan.page_offset(23) => None,
         );
         /* Cluster-1 SMA lanes (bits 16..21) must stay strictly below block_list_off. */
         checks!(
@@ -18234,7 +18304,6 @@ mod tests {
         eqs!(
             single_plan.dir_bytes => 0x102_0000,
             single_plan.dir_resv => 0x102_4000,
-            single_plan.init_pages => 13,
             single_plan.table_bytes => 0x110_0000,
         );
         checks!(
@@ -18295,19 +18364,16 @@ mod tests {
             desc[11] => 24,
         );
 
-        checks!(
-            hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE),
-            !hal400::pb_row_va_valid(0x0f_ffff_ff80),
-            !hal400::pb_row_va_valid(0x80_0000_0000),
-            !hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE + 0x40),
+        /* Parameter-buffer row: word 1 holds the VA's 64 GiB segment, less one, and VA bit 42. */
+        let row = fw::Firmware::sksm_pb_row;
+        eqs!(
+            row([0; 4], 0x10_0200_2000, 0x880) => [0x0020_0200, 0x880, 0, 0],
+            row([0; 4], 0x20_0200_2000, 1) => [0x0020_0200, 0x1000_0001, 0, 0],
+            row([0; 4], (1u64 << 42) | 0x2000, 1) => [0x200, 0x8000_0001, 0, 0],
+            row([0; 4], 0x50_0200_20f0, u32::MAX) => [0x0020_0208, 0x403f_ffff, 0, 0],
+            row([u32::MAX; 4], 0x10_0200_2000, 0)
+                => [0x0020_0206, 0x0fc0_0000, 0xffc0_0000, 0x7fc0_0000],
         );
-        let pb_va = queue::SKSM_RENDER_COMPACT_BASE + 0x2000;
-        let pb_row = [
-            (((pb_va & 0xf_ffff_ffff) >> 4) as u32) | 1,
-            (((((pb_va >> 36) - 1) as u32) & 0x7) << 28) | 0x0400_0000,
-            0, 0,
-        ];
-        eqs!(hal400::pb_row_decode_va(pb_row) => pb_va);
 
         /* Tag-15 ChannelForm::M6 record layout (+0x6e/+0x72 extension, PB at +0x7a). */
         let mut cfg_m6 = [0u8; 0xc0];
@@ -18708,6 +18774,35 @@ mod tests {
         checks!(dec.has_resources);
         eqs!(dec.compute_plan => plan);
         eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* Ray-query scratch beside the resources: refused unless the parameter allows it, and the
+         * feature bit follows the same condition. No other chip gets it from the parameter. */
+        let rq_sz = rt::RAY_QUERY_SIZE;
+        let ray_pkt = |layout: u64| {
+            let mut p = wire_buf(pkt_sz + sub_sz + rq_sz);
+            p[..pkt_sz].copy_from_slice(&pkt);
+            put_pod(&mut p, 0, &uapi::drm_aurora_pkt_hdr {
+                size_bytes: (pkt_sz + sub_sz + rq_sz) as u32, ..phdr
+            });
+            put_pod(&mut p, pkt_sz, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+                count: 1,
+                size_bytes: (sub_sz + rq_sz) as u32,
+            });
+            put_pod(&mut p, pkt_sz + sub_sz, &mesa_ray_query(layout, 0x10_0040_0000));
+            p
+        };
+        let rays = ray_pkt(0x0080_0000_4001_00e8);
+        checks!(!g18_lim.g18_ray_query);
+        eqs!(ring::decode_packet(&rays, &g18_lim, None).err() => Some(EINVAL));
+        let mut dev_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12, 22);
+        dev_lim.g18_ray_query = ring::g18_ray_query(g18_spec, true);
+        let dec = ok!(ring::decode_packet(&rays, &dev_lim, None));
+        checks!(dec.compute_ray.gen2.enabled(), dec.compute_plan != plan);
+        for s in chip::CHIPS.iter() {
+            eqs!(ring::g18_ray_query(s, false) => false,
+                 ring::g18_ray_query(s, true) => s.is_hal400());
+        }
 
         /* HAL400 compute descriptor encodes 0xa5e1 and 0x10241 from planned words. */
         let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);

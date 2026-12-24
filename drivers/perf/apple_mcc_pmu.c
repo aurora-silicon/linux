@@ -27,9 +27,14 @@
 #define PLANE_STRIDE	0x40000
 #define PERF_OFFSET	0x28000
 #define PERF_SIZE	0x4000
-#define AMCC_DCS_READ	0x1020
-#define AMCC_DCS_WRITE	0x1028
-#define AMCC_DCS_MASK	(BIT_ULL(4) | BIT_ULL(5))
+
+/*
+ * The plane counters use 64-bit registers. Bit n of the control register
+ * enables count n. Reads and writes have a count each, next to each other.
+ */
+#define AMCC_COUNT(n)	(0x1000 + 8 * (n))
+#define T6050_AMCC_SLOT	4
+#define T8142_AMCC_SLOT	5
 
 /* The channel counters use 32-bit controls and 64-bit event counts. */
 #define DCS_CONTROL	0x580
@@ -84,6 +89,8 @@ struct apple_mcc_pmu {
 	/* The same counters on the second die of a two-die T6050, or NULL. */
 	void __iomem *regs_die1;
 	const struct dcs_layout *dcs;
+	/* The plane count for reads. The one for writes follows it. */
+	unsigned int amcc_slot;
 	unsigned int scale;
 	unsigned int users;
 	bool running;
@@ -102,6 +109,7 @@ static const struct of_device_id apple_mcc_pmu_of_match[] = {
 	{ .compatible = "apple,t6050-mcc" },
 	{ .compatible = "apple,t8103-mcc" },
 	{ .compatible = "apple,t8132-mcc" },
+	{ .compatible = "apple,t8142-mcc" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_mcc_pmu_of_match);
@@ -225,6 +233,11 @@ static int dcs_read(struct apple_mcc_pmu *mcc, u64 *raw)
 	return 0;
 }
 
+static u64 amcc_mask(struct apple_mcc_pmu *mcc)
+{
+	return 3ULL << mcc->amcc_slot;
+}
+
 /* Only release our settings. Never reset the counters themselves. */
 static void amcc_stop_die(struct apple_mcc_pmu *mcc, void __iomem *regs, u64 *owned)
 {
@@ -250,17 +263,18 @@ static void amcc_stop(struct apple_mcc_pmu *mcc)
 
 static int amcc_start_die(struct apple_mcc_pmu *mcc, void __iomem *regs, u64 *owned)
 {
+	u64 mask = amcc_mask(mcc);
 	u64 val = readq(regs);
 
 	if (val == U64_MAX)
 		return -EIO;
-	if ((val & AMCC_DCS_MASK) == AMCC_DCS_MASK)
+	if ((val & mask) == mask)
 		return 0;
 
-	*owned |= AMCC_DCS_MASK & ~val;
-	writeq(val | AMCC_DCS_MASK, regs);
+	*owned |= mask & ~val;
+	writeq(val | mask, regs);
 	val = readq(regs);
-	if (val == U64_MAX || (val & AMCC_DCS_MASK) != AMCC_DCS_MASK) {
+	if (val == U64_MAX || (val & mask) != mask) {
 		amcc_stop_die(mcc, regs, owned);
 		return -EIO;
 	}
@@ -277,18 +291,19 @@ static int amcc_start(struct apple_mcc_pmu *mcc)
 	return ret;
 }
 
-static int amcc_read_die(void __iomem *regs, u64 *raw)
+static int amcc_read_die(struct apple_mcc_pmu *mcc, void __iomem *regs, u64 *raw)
 {
+	u64 mask = amcc_mask(mcc);
 	u64 val = readq(regs);
 	u64 rd, wr;
 
 	if (val == U64_MAX)
 		return -EIO;
 	/* Something else disabled the counters. Start again later. */
-	if ((val & AMCC_DCS_MASK) != AMCC_DCS_MASK)
+	if ((val & mask) != mask)
 		return -EAGAIN;
-	rd = readq(regs + AMCC_DCS_READ);
-	wr = readq(regs + AMCC_DCS_WRITE);
+	rd = readq(regs + AMCC_COUNT(mcc->amcc_slot));
+	wr = readq(regs + AMCC_COUNT(mcc->amcc_slot + 1));
 	/* The sum over the dies would hide an unpowered register. */
 	if (rd == U64_MAX || wr == U64_MAX)
 		return -EIO;
@@ -303,9 +318,9 @@ static int amcc_read(struct apple_mcc_pmu *mcc, u64 *raw)
 
 	raw[MCC_PMU_READ] = 0;
 	raw[MCC_PMU_WRITE] = 0;
-	ret = amcc_read_die(mcc->regs, raw);
+	ret = amcc_read_die(mcc, mcc->regs, raw);
 	if (!ret && mcc->regs_die1)
-		ret = amcc_read_die(mcc->regs_die1, raw);
+		ret = amcc_read_die(mcc, mcc->regs_die1, raw);
 	return ret;
 }
 
@@ -555,7 +570,7 @@ static void __iomem *amcc_map_die(struct apple_mcc_pmu *mcc, struct device_node 
 	return devm_ioremap_resource(mcc->dev, &bank);
 }
 
-static int amcc_map(struct apple_mcc_pmu *mcc, struct device_node *np)
+static int amcc_map(struct apple_mcc_pmu *mcc, struct device_node *np, unsigned int slot)
 {
 	int planes = of_address_count(np);
 
@@ -584,6 +599,7 @@ static int amcc_map(struct apple_mcc_pmu *mcc, struct device_node *np)
 	 * by the planes of one die would report half the traffic there.
 	 */
 	mcc->scale = planes;
+	mcc->amcc_slot = slot;
 	return 0;
 }
 
@@ -658,8 +674,11 @@ static int apple_mcc_pmu_probe(struct platform_device *pdev)
 	raw_spin_lock_init(&mcc->lock);
 	mcc->retry = jiffies;
 
+	/* The M5 family counts per controller plane, the others per channel. */
 	if (of_device_is_compatible(np, "apple,t6050-mcc"))
-		ret = amcc_map(mcc, np);
+		ret = amcc_map(mcc, np, T6050_AMCC_SLOT);
+	else if (of_device_is_compatible(np, "apple,t8142-mcc"))
+		ret = amcc_map(mcc, np, T8142_AMCC_SLOT);
 	else
 		ret = dcs_map(mcc, np);
 	if (ret)
