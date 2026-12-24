@@ -25,7 +25,7 @@ struct dcp_s2r_test_ctx {
 	struct device dcp_dart;
 	struct device disp_dart;
 	struct device_node node;
-	enum dcp_s2r_test_op ops[8];
+	enum dcp_s2r_test_op ops[16];
 	u32 coproc_regs[0x50 / sizeof(u32)];
 	u32 dcp_streams;
 	u32 disp_streams;
@@ -36,6 +36,9 @@ struct dcp_s2r_test_ctx {
 	unsigned int a500_calls;
 	int idle_ret;
 	int streams_ret;
+	int restore_failures;
+	int drain_error;
+	unsigned int drained;
 	int power_ret;
 	unsigned int power_calls;
 	bool power_d572;
@@ -288,6 +291,80 @@ static void dcp_s2r_t8103_dcpext_wake_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[2], DCP_S2R_TEST_DCP_STREAMS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[3], DCP_S2R_TEST_DISP_STREAMS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_EXT_RTKIT_SLEEP);
+}
+
+static int dcp_s2r_test_saved_streams(struct apple_dcp *dcp, struct device *dev,
+				      u32 streams, bool on, bool flush)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_EQ(test, streams, dev == &ctx->disp_dart ? BIT(0) | BIT(4) : BIT(5));
+	if (!on) {
+		KUNIT_EXPECT_TRUE(test, flush);
+		KUNIT_EXPECT_PTR_EQ(test, dev, ctx->drained % 2 ? &ctx->dcp_dart : &ctx->disp_dart);
+		ctx->drained++;
+		return ctx->drain_error;
+	}
+	dcp_s2r_test_display_streams(dev, streams, on, flush);
+	if (dev == &ctx->disp_dart && ctx->restore_failures > 0) {
+		ctx->restore_failures--;
+		return -EIO;
+	}
+	return 0;
+}
+
+static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8122_dcpext);
+
+	ctx->dcp->hw.s2r_ext = true;
+	ctx->dcp->hw.s2r_dart_save_restore = true;
+	ctx->dcp->s2r_fw_down = true;
+	ctx->dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	ctx->restore_failures = 1;
+	kunit_activate_static_stub(test, dcp_s2r_dart_streams, dcp_s2r_test_saved_streams);
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+	return ctx;
+}
+
+static void dcp_s2r_t8122_retry(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_start(ctx->dcp, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->drained, 2U);
+	KUNIT_ASSERT_EQ(test, ctx->nops, 10U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[4], DCP_S2R_TEST_DOMAINS_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->ops[7], DCP_S2R_TEST_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[8], DCP_S2R_TEST_DISP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[9], DCP_S2R_TEST_EXT_RTKIT_CYCLED);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_dart_parked);
+}
+
+static void dcp_s2r_t8122_park(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->restore_failures = 2;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_ext_start(dcp, false), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->drained, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 9U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_dart_parked);
+	dcp->crashed = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(&dcp->s2r_pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+}
+
+static void dcp_s2r_t8122_failed_drain(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_t8122(test);
+
+	ctx->drain_error = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_start(ctx->dcp, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_dart_parked);
 }
 
 /* External DCPs without s2r_disp_dart_with_dcp clear dark mode after domain power-on. */
@@ -1579,6 +1656,9 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_suspend_missing_dcp_dart),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_missing_dcp_dart),
+	KUNIT_CASE(dcp_s2r_t8122_retry),
+	KUNIT_CASE(dcp_s2r_t8122_park),
+	KUNIT_CASE(dcp_s2r_t8122_failed_drain),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
