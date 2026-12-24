@@ -21795,6 +21795,24 @@ static void dcp_ext_plug_work(struct work_struct *work)
 
 enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };
 
+static int dcp_t6041_start_internal(bool cold)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_start_internal, cold);
+	return driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
+				      dcp_t6041_start_one);
+}
+
+/*
+ * The external DCPs that the sleep stopped: on T6040 all of them, on T6041 those
+ * whose chain names them (dcp_ext_chain()).
+ */
+static int dcp_t6041_start_externals(bool cold)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_start_externals, cold);
+	return driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
+				      dcp_ext_start_one);
+}
+
 /*
  * The display back up after dcp_t6041_s2r_all(false): the domains and DARTs as after a sleep,
  * then the firmware's warm return, or (@cold, through a boot) the new handshake.
@@ -21810,15 +21828,10 @@ static int dcp_t6041_start(bool cold)
 		return 0;
 	WRITE_ONCE(dcp_t6041_down, false);
 	dcp_t6041_words = false;
-	ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
-				     dcp_t6041_start_one);
-	/*
-	 * The external DCPs once the internal display runs again: on T6040 all of them,
-	 * on T6041 those whose chain names them (dcp_ext_chain()).
-	 */
+	ret = dcp_t6041_start_internal(cold);
+	/* The external DCPs once the internal display runs again. */
 	if (!ret)
-		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &cold,
-					     dcp_ext_start_one);
+		ret = dcp_t6041_start_externals(cold);
 	return ret;
 }
 
@@ -21930,6 +21943,7 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 	unsigned int i;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t6041_s2r_step, step);
 	if (!host)
 		return -ENODEV;
 
