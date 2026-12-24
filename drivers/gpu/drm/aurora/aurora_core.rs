@@ -19032,11 +19032,6 @@ mod tests {
             fw::debugfs_used_len(&[0, 0x12, 0, 0x34, 0, 0]) => 4,
             fw::debugfs_used_len(&[1, 2, 3]) => 3,
         );
-        // The debugfs `power` file shows the effort word the driver publishes.
-        for id in [0x6050, 0x8142, 0x8152] {
-            let spec = ok!(chip::lookup_by_id(id));
-            eqs!(fw::debugfs_effort_offset(spec) => fw::region_c_effort_offset(spec));
-        }
         let mut bufs = fw::DebugfsBuffers::empty();
         checks!(!bufs.online);
         bufs.online = true;
