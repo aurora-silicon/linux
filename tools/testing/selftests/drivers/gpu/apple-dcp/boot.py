@@ -485,7 +485,7 @@ struct apple_dcp_hw_data {
     /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
     unsigned int ready_timeout_ms;
     bool pinned_dual_stream;
-    bool fw27_xrgb_alpha_only;
+    bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
     const struct dcp_expected_reg *expected_regs;
     size_t num_expected_regs;

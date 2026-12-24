@@ -11611,16 +11611,17 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 /*
  * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
  * dcp->xrgb_x_alpha), from the final method profile, the firmware and the
- * match data (hw.fw27_xrgb_alpha_only, hw.external_processor).
+ * match data (hw.fw27_xrgb_alpha_only, hw.fw27_xrgb_x_alpha).
  *
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
  * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
  * and cyans black on the panel): their primaries offer alpha formats only
- * unless opaque-X is verified for the build. Every firmware 27 internal
- * panel blends X as alpha whenever a second surface is in the swap
- * (linux#4453, linux#7089), so every non-external firmware 27 pipe sends
- * the opaque-X property when it has a panel (iomfb_v27_opaque_x_id()).
+ * unless opaque-X is verified for the build. The T6050 and T8122 panels
+ * blend X as alpha too while offering XRGB (K114s linux#4453, J615
+ * linux#7914) and are verified to accept A352 0x4f on firmware 27.2.
+ * Other chips (e.g. T8112/J493) refuse 0x4f, so fw27_xrgb_x_alpha stays
+ * opt-in per verified chip.
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 					 enum dcp_firmware_version fw_compat)
@@ -11631,7 +11632,7 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
 		(fw27 && dcp->hw.fw27_xrgb_alpha_only);
 	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
-		(fw27 && !dcp->hw.external_processor);
+		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
@@ -19683,6 +19684,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t8122,
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 };
 
 /* The internal panel only, through the 14.x or 27.2 IOMFB, as on T6030. */
@@ -19799,6 +19801,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
 	 */
 	.v27_idle_cache = true,
+	.fw27_xrgb_x_alpha = true,
 	.v27_sleep_transport = true,
 };
 
