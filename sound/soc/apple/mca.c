@@ -399,6 +399,67 @@ static bool mca_fe_clocks_in_use_locked(struct mca_cluster *cl)
 	return false;
 }
 
+/*
+ * An open PCM can get new hw_params with its clocks still running, as they
+ * only stop in mca_be_shutdown(). Stop them here so that the new rate can be
+ * set, unless a user of the clocks did not get new hw_params as well. The other
+ * direction is no user once its hw_params are freed.
+ *
+ * This powers the cluster down, so also leave the clocks if the other direction
+ * has its hw_params, even if none of its back ends uses the clocks now: its
+ * registers could be lost.
+ */
+static void mca_fe_release_clocks(struct mca_cluster *cl,
+				  struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
+	struct mca_data *mca = cl->host;
+	struct snd_soc_dpcm *dpcm;
+	enum snd_soc_dpcm_state other = fe->dpcm[!substream->stream].state;
+	int stream, i, ports = 0;
+
+	switch (other) {
+	case SND_SOC_DPCM_STATE_NEW:
+	case SND_SOC_DPCM_STATE_OPEN:
+	case SND_SOC_DPCM_STATE_HW_FREE:
+	case SND_SOC_DPCM_STATE_CLOSE:
+		break;
+	default:
+		return;
+	}
+
+	for_each_dpcm_be(fe, substream->stream, dpcm)
+		if (dpcm->be->dpcm[substream->stream].state == SND_SOC_DPCM_STATE_HW_PARAMS)
+			ports |= BIT(mca_dai_to_cluster(snd_soc_rtd_to_cpu(dpcm->be, 0))->no);
+
+	guard(mutex)(&mca->port_mutex);
+
+	if (!mca_fe_clocks_in_use_locked(cl))
+		return;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		if (mca->clusters[i].port_clk_driver != cl->no)
+			continue;
+
+		for_each_pcm_streams(stream) {
+			if (!mca->clusters[i].clocks_in_use[stream])
+				continue;
+			if (stream == substream->stream ? !(ports & BIT(i)) :
+			    other != SND_SOC_DPCM_STATE_HW_FREE)
+				return;
+		}
+	}
+
+	for (i = 0; i < mca->nclusters; i++)
+		if (mca->clusters[i].port_clk_driver == cl->no)
+			for_each_pcm_streams(stream)
+				mca->clusters[i].clocks_in_use[stream] = false;
+
+	mca_fe_disable_clocks(cl);
+	/* Do not leave the power-down pending while hw_params writes the registers */
+	pm_runtime_suspend(cl->pd_dev);
+}
+
 static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
@@ -770,6 +831,8 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 	portmask = mca_fe_get_portmask(substream);
 	if (!portmask)
 		return -EINVAL;
+
+	mca_fe_release_clocks(cl, substream);
 
 	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
 				   tdm_mask, tdm_slots, params_channels(params),

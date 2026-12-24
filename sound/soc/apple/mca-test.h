@@ -4,9 +4,11 @@
  * for an advance of the DMA, laps included. And how late a capture samples,
  * from the apple,rx-delay-bclks of its source ports.
  */
+#include <kunit/clk.h>
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/clk-provider.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
 #include <linux/sched/task.h>
@@ -1056,6 +1058,218 @@ static void mca_pm_ops_skips_runtime_suspended_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fe->saved_kind, (u8)2);
 }
 
+#ifdef CONFIG_COMMON_CLK
+struct mca_test_clk {
+	struct clk_hw hw;
+	unsigned long rate;
+	unsigned int enable_calls;
+	unsigned int disable_calls;
+};
+
+static int mca_test_clk_enable(struct clk_hw *hw)
+{
+	container_of(hw, struct mca_test_clk, hw)->enable_calls++;
+	return 0;
+}
+
+static void mca_test_clk_disable(struct clk_hw *hw)
+{
+	container_of(hw, struct mca_test_clk, hw)->disable_calls++;
+}
+
+static unsigned long mca_test_clk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return container_of(hw, struct mca_test_clk, hw)->rate;
+}
+
+static int mca_test_clk_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	return 0;
+}
+
+static int mca_test_clk_set_rate(struct clk_hw *hw, unsigned long rate,
+				 unsigned long parent_rate)
+{
+	container_of(hw, struct mca_test_clk, hw)->rate = rate;
+	return 0;
+}
+
+static const struct clk_ops mca_test_clk_ops = {
+	.enable = mca_test_clk_enable,
+	.disable = mca_test_clk_disable,
+	.recalc_rate = mca_test_clk_recalc_rate,
+	.determine_rate = mca_test_clk_determine_rate,
+	.set_rate = mca_test_clk_set_rate,
+};
+
+static int mca_test_fe_hw_params(struct kunit *test, struct mca_test_env *env,
+				 unsigned int rate, snd_pcm_format_t format)
+{
+	struct snd_pcm_hw_params *params;
+
+	params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->min = rate;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->max = rate;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 2;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 2;
+	snd_mask_set_format(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT), format);
+
+	return mca_fe_hw_params(&env->fe_sub[0], params, &env->fe_dai[0]);
+}
+
+/* FE 0 plays to both ports at 48 kHz, prepared, then its hw_params are freed */
+static struct mca_test_clk *mca_test_play_and_free(struct kunit *test,
+						   struct mca_test_env *env)
+{
+	const int stream = SNDRV_PCM_STREAM_PLAYBACK;
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	struct clk_init_data init = {
+		.name = "mca-test-clk",
+		.ops = &mca_test_clk_ops,
+	};
+	struct mca_test_clk *clk;
+	int i;
+
+	clk = kunit_kzalloc(test, sizeof(*clk), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clk);
+	clk->hw.init = &init;
+	KUNIT_ASSERT_EQ(test, clk_hw_register_kunit(test, NULL, &clk->hw), 0);
+	cl->clk_parent = clk_hw_get_clk_kunit(test, &clk->hw, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cl->clk_parent);
+	cl->clk_provider = true;
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++) {
+		mca_test_link_dpcm(env, i, 0, i, stream);
+		KUNIT_ASSERT_EQ(test, mca_be_startup(&env->be_sub[i], &env->be_dai[i]), 0);
+		env->be_rtd[i]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	}
+	KUNIT_ASSERT_EQ(test, mca_test_fe_hw_params(test, env, 48000, SNDRV_PCM_FORMAT_S16_LE), 0);
+	KUNIT_ASSERT_EQ(test, clk->rate, 48000UL * 32);
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++) {
+		KUNIT_ASSERT_EQ(test, mca_be_prepare(&env->be_sub[i], &env->be_dai[i]), 0);
+		env->be_rtd[i]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_FREE;
+	}
+	KUNIT_ASSERT_EQ(test, clk->enable_calls, 1U);
+	KUNIT_ASSERT_EQ(test, mca_fe_hw_free(&env->fe_sub[0], &env->fe_dai[0]), 0);
+
+	return clk;
+}
+
+/* A PCM kept open gets the clock and frame period of its new hw_params */
+static void mca_fe_hw_params_new_rate_test(struct kunit *test)
+{
+	const int stream = SNDRV_PCM_STREAM_PLAYBACK;
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_test_clk *clk = mca_test_play_and_free(test, env);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	int i;
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++)
+		env->be_rtd[i]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	KUNIT_EXPECT_EQ(test, mca_test_fe_hw_params(test, env, 44100, SNDRV_PCM_FORMAT_S32_LE), 0);
+	if (IS_ENABLED(CONFIG_PM))
+		KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(cl->pd_dev));
+	KUNIT_EXPECT_EQ(test, clk->rate, 44100UL * 64);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(cl->base + REG_SYNCGEN_HI_PERIOD), 31U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(cl->base + REG_SYNCGEN_LO_PERIOD), 31U);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 1U);
+	KUNIT_EXPECT_NULL(test, cl->pd_link);
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++)
+		KUNIT_EXPECT_EQ(test, mca_be_prepare(&env->be_sub[i], &env->be_dai[i]), 0);
+	KUNIT_EXPECT_EQ(test, clk->enable_calls, 2U);
+	KUNIT_EXPECT_NOT_NULL(test, cl->pd_link);
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++)
+		mca_be_shutdown(&env->be_sub[i], &env->be_dai[i]);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 2U);
+	KUNIT_EXPECT_NULL(test, cl->pd_link);
+}
+
+/* A direction that is open, but freed, does not keep its old rate for the other */
+static void mca_fe_hw_params_other_freed_test(struct kunit *test)
+{
+	const int stream = SNDRV_PCM_STREAM_CAPTURE;
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_test_clk *clk = mca_test_play_and_free(test, env);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	struct snd_pcm_substream cap_be = env->be_sub[0];
+	struct snd_soc_dpcm *cap;
+	int i;
+
+	cap = kunit_kzalloc(test, sizeof(*cap), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cap);
+	cap->fe = env->fe_rtd[0];
+	cap->be = env->be_rtd[0];
+	env->fe_rtd[0]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].state = SND_SOC_DPCM_STATE_HW_FREE;
+	list_add_tail(&cap->list_be, &env->fe_rtd[0]->dpcm[stream].be_clients);
+	list_add_tail(&cap->list_fe, &env->be_rtd[0]->dpcm[stream].fe_clients);
+	cap_be.stream = stream;
+	KUNIT_EXPECT_EQ(test, mca_be_startup(&cap_be, &env->be_dai[0]), 0);
+	env->be_rtd[0]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+
+	env->fe_sub[0].stream = stream;
+	KUNIT_EXPECT_EQ(test, mca_test_fe_hw_params(test, env, 44100, SNDRV_PCM_FORMAT_S16_LE), 0);
+	KUNIT_EXPECT_EQ(test, clk->rate, 44100UL * 32);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 1U);
+
+	KUNIT_EXPECT_EQ(test, mca_be_prepare(&cap_be, &env->be_dai[0]), 0);
+	KUNIT_EXPECT_EQ(test, clk->enable_calls, 2U);
+
+	/* Closing the playback leaves the clocks to the capture */
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++)
+		mca_be_shutdown(&env->be_sub[i], &env->be_dai[i]);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 1U);
+	KUNIT_EXPECT_NOT_NULL(test, cl->pd_link);
+	mca_be_shutdown(&cap_be, &env->be_dai[0]);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 2U);
+	KUNIT_EXPECT_NULL(test, cl->pd_link);
+}
+
+/* The clocks stay on for the other direction, or a BE without the new hw_params */
+static void mca_fe_hw_params_keeps_used_clocks_test(struct kunit *test)
+{
+	static const enum snd_soc_dpcm_state configured[] = {
+		SND_SOC_DPCM_STATE_HW_PARAMS, SND_SOC_DPCM_STATE_START,
+	};
+	const int stream = SNDRV_PCM_STREAM_PLAYBACK;
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_test_clk *clk = mca_test_play_and_free(test, env);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	int i;
+
+	env->be_rtd[0]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	env->be_rtd[1]->dpcm[stream].state = SND_SOC_DPCM_STATE_PREPARE;
+	KUNIT_EXPECT_EQ(test, mca_test_fe_hw_params(test, env, 44100, SNDRV_PCM_FORMAT_S16_LE), 0);
+	KUNIT_EXPECT_EQ(test, clk->rate, 48000UL * 32);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 0U);
+
+	env->be_rtd[1]->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] = true;
+	KUNIT_EXPECT_EQ(test, mca_test_fe_hw_params(test, env, 44100, SNDRV_PCM_FORMAT_S16_LE), 0);
+	KUNIT_EXPECT_EQ(test, clk->rate, 48000UL * 32);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, cl->clocks_in_use[stream]);
+	KUNIT_EXPECT_TRUE(test, env->mca->clusters[1].clocks_in_use[stream]);
+	cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] = false;
+
+	/* A capture not prepared yet, or routed to no BE, uses no clocks */
+	for (i = 0; i < ARRAY_SIZE(configured); i++) {
+		env->fe_rtd[0]->dpcm[SNDRV_PCM_STREAM_CAPTURE].state = configured[i];
+		KUNIT_EXPECT_EQ(test, mca_test_fe_hw_params(test, env, 48000,
+							    SNDRV_PCM_FORMAT_S16_LE), 0);
+		KUNIT_EXPECT_EQ(test, clk->disable_calls, 0U);
+		KUNIT_EXPECT_NOT_NULL(test, cl->pd_link);
+	}
+	env->fe_rtd[0]->dpcm[SNDRV_PCM_STREAM_CAPTURE].state = SND_SOC_DPCM_STATE_HW_FREE;
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++)
+		mca_be_shutdown(&env->be_sub[i], &env->be_dai[i]);
+	KUNIT_EXPECT_EQ(test, clk->disable_calls, 1U);
+}
+#endif
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
@@ -1080,6 +1294,11 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_pm_ops_save_restore_all_sleep_phases_test),
 	KUNIT_CASE(mca_pm_ops_restore_disables_before_config_test),
 	KUNIT_CASE(mca_pm_ops_skips_runtime_suspended_test),
+#ifdef CONFIG_COMMON_CLK
+	KUNIT_CASE(mca_fe_hw_params_new_rate_test),
+	KUNIT_CASE(mca_fe_hw_params_other_freed_test),
+	KUNIT_CASE(mca_fe_hw_params_keeps_used_clocks_test),
+#endif
 	{}
 };
 
