@@ -419,7 +419,14 @@ static const struct hw_info t6041_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
+	.refbuf_off		= true,
 	.s2r_noirq		= true,
+	/*
+	 * GP pcie_dart nodes on T6040/T6041 are standard (non-tunneled,
+	 * non-power_retained, non-sleep_saved, non-cold_ane), satisfying
+	 * apple_dart_set_host_resumes() at probe.
+	 */
+	.host_resumes_dart	= true,
 	.s2r_rc_setup		= true,
 };
 
