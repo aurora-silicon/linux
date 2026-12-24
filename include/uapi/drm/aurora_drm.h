@@ -148,21 +148,23 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
  * earlier render on this queue, as a compute packet does: the stage waits for
  * that render and those before it, and can start while later ones still run.
- * The kernel may wait for more. On Classic and HAL200, a render that fills the
- * tiler heap runs fragment work (a partial render) while it still tiles, so
- * tiling with a non-zero ta_prior_render waits for the later of the renders
- * the two counts name. With a ta_prior_render of 0, tiling there waits for the
- * render frag_prior_render names only when a render with a non-zero
- * ta_prior_render came between the two, except on a HAL200 queue with two
- * render pairs. Otherwise a partial render can run before the render
- * frag_prior_render names has ended. On Classic, a queue's fragment stages
- * otherwise run in order. On HAL300, tiling honors its own render count on the
- * same render pair while fragment dependencies and overlapping attachment
- * writes remain ordered on the fragment stage. On the other pair, overlapping
- * attachment writes remain ordered. From HAL300 on, a queue with one render
- * pair does not report this bit. On Tier 3, tiling waits for the previous
- * render when ta_prior_render is not 0, whatever the count, and for no render
- * when it is 0.
+ * The kernel may wait for more. On Classic and HAL200, tiling with a non-zero
+ * ta_prior_render waits for the later of the renders the two counts name, and
+ * with a ta_prior_render of 0 waits for the render frag_prior_render names
+ * when a render with a non-zero ta_prior_render came between the two (except
+ * on a HAL200 queue with two render pairs). On HAL200, a render that fills
+ * the tiler heap runs fragment work (a partial render) while it still tiles,
+ * so without that tiling wait a partial render can run before the render
+ * frag_prior_render names has ended. On Classic, fragment-only render priors
+ * emit an explicit fragment-stage barrier and partial renders stay ordered
+ * behind prior fragment work (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On
+ * HAL300 and HAL400, tiling honors its own render count on the same render
+ * pair while fragment dependencies and overlapping attachment writes remain
+ * ordered on the fragment stage. On the other pair, overlapping attachment
+ * writes remain ordered. From HAL300 on, a queue with one render pair does
+ * not report this bit. On Tier 3, tiling waits for the previous render when
+ * ta_prior_render is not 0, whatever the count, and for no render when it is
+ * 0.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
@@ -198,6 +200,15 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
  * with EINVAL.
+ *
+ * DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * overflows, stays ordered behind its fragment priors: earlier fragment work
+ * on the queue and the prior renders/computes named by frag_prior_render and
+ * frag_prior_compute. Userspace may therefore order fragment-stage attachment
+ * loads and stores against earlier work without waiting in the tiling stage.
+ * Advertised on Classic, HAL300, and HAL400; not advertised on HAL200 or
+ * Tier 3.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -252,6 +263,7 @@ enum drm_aurora_feat_compat_flags {
 	/* Bit 27 is reserved for DRM_AURORA_FEAT_IDLE_VM_RECLAIM. */
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
+	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
 };
 
 enum drm_aurora_sched_tier {
