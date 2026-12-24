@@ -83,7 +83,7 @@ static void mutex_drop(int **l) { assert(**l); **l = 0; }
 #define guard_mutex(l) int *__attribute__((cleanup(mutex_drop))) CAT(_g, __LINE__) = mutex_take(l)
 #define scoped_guard(t, l) \
     for (int *__attribute__((cleanup(mutex_drop))) _sg = mutex_take(l), *_once = _sg; _once; _once = NULL)
-struct device { void *drvdata; bool wakeup; };
+struct device { void *drvdata; bool wakeup, driver, locked; };
 struct platform_device { struct device dev; };
 struct phy_ops { int unused; };
 struct phy { const struct phy_ops *ops; void *drvdata; int count; };
@@ -172,7 +172,22 @@ static const typeof(*((struct dwc3_apple *)0)->hw) t6040_hw;
 static struct platform_device xhci;
 static struct device glue_dev;
 static struct dwc3_apple A;
-static bool s2idle_stop, disk_open;
+static bool s2idle_stop = true, disk_open;
+static struct usb_device usb2_root, usb3_root, usb2_hub;
+struct usb_hcd {
+    struct { struct usb_device *root_hub; } self;
+    struct usb_hcd *shared_hcd;
+};
+static struct usb_hcd primary, shared;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define platform_get_drvdata(p) dev_get_drvdata(&(p)->dev)
+static void device_lock(struct device *d) { assert(!d->locked); d->locked = true; }
+static void device_unlock(struct device *d) { assert(d->locked); d->locked = false; }
+#define usb_lock_device(u) device_lock(&(u)->dev)
+#define usb_unlock_device(u) device_unlock(&(u)->dev)
+#define usb_hub_for_each_child(root, port, child) \
+    for ((port) = 1; (port) <= 2; (port)++) \
+        if (((child) = (root)->children[(port) - 1]) != NULL)
 static unsigned lost;
 static struct dwc3_apple *to_dwc3_apple(void *d) { return d; }
 static int dwc3_apple_disk_in_use(struct device *d, void *data) { (void)d; (void)data; return disk_open; }
@@ -185,7 +200,6 @@ static u32 dwc3_readl(struct dwc3 *d, int reg) { (void)d; (void)reg; assert(!hw.
 static void dwc3_writel(struct dwc3 *d, int reg, u32 v) { (void)d; (void)reg; assert(!hw.core_reset); hw.guid = v; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { (void)d; (void)on; assert(!hw.core_reset); }
 static bool dwc3_apple_xhci_suspended(struct dwc3_apple *a) { (void)a; return true; }
-static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return true; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
@@ -276,6 +290,7 @@ struct usb_config_descriptor { __le16 wTotalLength; u8 bConfigurationValue; } __
 struct usb_bos_descriptor { __le16 wTotalLength; u8 capability; } __attribute__((packed));
 struct usb_host_bos { struct usb_bos_descriptor *desc; };
 struct usb_device {
+    struct usb_device *children[2];
     struct device dev;
     struct usb_device_descriptor descriptor;
     struct usb_host_bos *bos;
@@ -326,6 +341,10 @@ static void plug_hub(bool open)
     device_init(&disk, 0, 0x04e8, 0x61f5, "S5SY");
     dwc3_apple_start_after_sleep(&A, DWC3_APPLE_HOST);
     disk_open = open; lost = 0; after_prepare = NULL;
+    xhci.dev.driver = true; xhci.dev.drvdata = &primary;
+    primary.self.root_hub = &usb2_root; primary.shared_hcd = &shared;
+    shared.self.root_hub = &usb3_root;
+    usb2_root.children[1] = &usb2_hub; usb3_root.children[1] = &hub;
 }
 
 /* A monitor on the hub: pin assignment D, or C with DisplayPort on all four lanes. */
@@ -356,9 +375,12 @@ static enum outcome mac_sleep(bool display_first)
     bool kept = false;
     int ret;
 
-    /* The PM core asks before anything else, and takes suspend-to-idle then: the host stays. */
-    if (dwc3_apple_vetoes_deep(&glue_dev))
-        return LIGHT;
+    /* A veto still runs the worker, which may stop an empty host. */
+    if (dwc3_apple_vetoes_deep(&glue_dev)) {
+        A.sleep_deep = false;
+        ret = dwc3_apple_sleep_prepare_work(&A);
+        return ret ? REFUSED : LIGHT;
+    }
     A.sleep_deep = true;
     assert(!dwc3_apple_sleep_prepare_work(&A));
     if (after_prepare)
@@ -424,7 +446,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..10");
+    puts("TAP version 13\n1..12");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -545,6 +567,50 @@ int main(void)
         }
     }
     result(10, "a monitor or disk opener arriving between veto and prepare costs no disk");
+    /* A native port with neither PHY keep path available, as on T6050 by default. */
+    for (int primary_only = 0; primary_only < 2; primary_only++) {
+        plug_hub(true);
+        struct phy other_phy = {0};
+        A.usb2_phy = &other_phy;
+        if (primary_only)
+            usb3_root.children[1] = NULL;
+        else
+            usb2_root.children[1] = NULL;
+        for (int i = 0; i < 3; i++) {
+            check("disk veto with a populated root", mac_sleep(false), LIGHT, 0);
+            if (lost || A.sleep_stopped || A.dwc.xhci != &xhci) {
+                failed = true;
+                break;
+            }
+        }
+        assert(!xhci.dev.locked && !usb2_root.dev.locked && !usb3_root.dev.locked);
+    }
+    result(11, "either root hub keeps the host through repeated light sleeps");
+
+    enum { EMPTY, UNBOUND, NO_HCD, NO_PRIMARY_ROOT, NO_SHARED_ROOT, STOP_DISABLED, SINGLE_HCD };
+    for (int i = EMPTY; i <= SINGLE_HCD; i++) {
+        plug_hub(false);
+        usb2_root.children[1] = usb3_root.children[1] = NULL;
+        if (i == UNBOUND)
+            xhci.dev.driver = false;
+        if (i == NO_HCD)
+            xhci.dev.drvdata = NULL;
+        if (i == NO_PRIMARY_ROOT)
+            primary.self.root_hub = NULL;
+        if (i == NO_SHARED_ROOT)
+            shared.self.root_hub = NULL;
+        if (i == SINGLE_HCD)
+            primary.shared_hcd = NULL;
+        s2idle_stop = i != STOP_DISABLED;
+        bool stop = i == EMPTY || i == SINGLE_HCD;
+        if (dwc3_apple_sleep_prepare_work(&A) || A.sleep_stopped != stop ||
+            lost != stop || (A.dwc.xhci == NULL) != stop) {
+            printf("# light sleep host case %d: stops %u\n", i, lost);
+            failed = true;
+        }
+        assert(!xhci.dev.locked && !usb2_root.dev.locked && !usb3_root.dev.locked);
+    }
+    result(12, "light sleep stops only a known empty host with stopping enabled");
     return any_failed;
 }
 '''
@@ -591,7 +657,8 @@ def main():
         "t6040_usb2_resume",
     ], ["__t6040_can_sleep_in_place", "t6040_sleep_enter_locked",
         "apple_t6040_atcphy_dp_leaves", "t6040_sleep_enter_after_dp"])
-    program += block(states, "enum dwc3_apple_state {") + GLUE_MOCKS + functions(glue, [
+    program += block(states, "enum dwc3_apple_state {") + USB_MOCKS + GLUE_MOCKS + functions(glue, [
+        "dwc3_apple_host_has_devices",
         "dwc3_apple_restart_result", "dwc3_apple_restart_resume", "dwc3_apple_sleep_stop",
         "dwc3_apple_sleep_take_role", "dwc3_apple_sleep_start", "dwc3_apple_sleep_kept",
         "dwc3_apple_restart_begin", "dwc3_apple_sleep_finish", "dwc3_apple_vetoes_deep",
@@ -602,13 +669,18 @@ def main():
                                   "dcp_typec_phy_release"],
                          ["dcp_typec_phy_leaves", "dcp_typec_phy_tell_leaves"])
     program += functions(dcp, ["dcp_ext_link_down"])
-    program += USB_MOCKS + "".join(
+    program += "".join(
         re.findall(r"^#define USB_VENDOR_REALTEK\w*\s+0x[0-9a-f]{4}\n", hub, re.M))
     program += functions(hub, ["descriptors_changed"],
                          ["usb_vendor_is_realtek_hub", "usb_device_descriptor_changed"])
     program += TESTS
 
     mutants = {
+        "skip-shared-root": ("{ hcd, hcd->shared_hcd }", "{ hcd }", "not ok 11 "),
+        "skip-primary-root": ("{ hcd, hcd->shared_hcd }", "{ hcd->shared_hcd }", "not ok 11 "),
+        "ignore-stop-option": ("!READ_ONCE(s2idle_stop)", "false", "not ok 12 "),
+        "unknown-host-empty": ("bool attached = true;", "bool attached = false;", "not ok 12 "),
+        "empty-host-kept": ("attached = false;", "attached = true;", "not ok 12 "),
         "late-disk-unchecked": ("if (appledwc->state == DWC3_APPLE_HOST && appledwc->dwc.xhci &&",
                                 "if (false &&", "not ok 10 "),
         # The veto asks whether the PHY could go down now, with the monitor still on.
