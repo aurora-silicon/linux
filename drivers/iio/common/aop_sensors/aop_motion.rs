@@ -79,8 +79,10 @@ fn start_or_undo<E>(
 
 /// How a service's reports are started, chosen by its compatible.
 struct Protocol {
-    /// The report interval, in microseconds.
-    interval_us: u32,
+    /// The rates the reports can be started at, in Hz.
+    rates_hz: &'static [i32],
+    /// The rate until someone sets another one.
+    default_hz: i32,
     /// Send the companion properties around the interval.
     companions: bool,
     /// The packets are known to give the time of the sample.
@@ -89,15 +91,19 @@ struct Protocol {
 
 /// Calibration, then the interval: 50 Hz.
 static PROTOCOL_V1: Protocol = Protocol {
-    interval_us: 20_000,
+    rates_hz: &[50],
+    default_hz: 50,
     companions: false,
     packet_time: false,
 };
 
 /// The M5 (T8142) firmware: the companion properties, and 100 Hz, the
-/// interval macOS sends (10000 us, from the AOP message trace).
+/// interval macOS sends (10000 us, from the AOP message trace). The sensor
+/// runs at 800 Hz whatever the interval; the firmware passes on every sample
+/// or every second, fourth or eighth one.
 static PROTOCOL_T8142: Protocol = Protocol {
-    interval_us: 10_000,
+    rates_hz: &[100, 200, 400, 800],
+    default_hz: 100,
     companions: true,
     packet_time: true,
 };
@@ -155,13 +161,6 @@ struct Kind {
     protocol: &'static Protocol,
 }
 
-impl Kind {
-    /// The rate the reports are started at, in Hz.
-    fn rate_hz(&self) -> i32 {
-        (1_000_000 / self.protocol.interval_us) as i32
-    }
-}
-
 /// 9.80665 / 65536 m/s^2 per count.
 static ACCEL: Kind = Kind {
     name: c"aop-sensors-accel",
@@ -191,6 +190,11 @@ static GYRO_T8142: Kind = Kind {
     scale_nano: 266,
     protocol: &PROTOCOL_T8142,
 };
+
+/// The report interval of a rate, in microseconds.
+fn interval_us(hz: i32) -> u32 {
+    1_000_000 / hz.unsigned_abs().max(1)
+}
 
 /// Decodes a sample report into its X, Y and Z counts.
 fn decode(report: &[u8]) -> Option<[i32; 3]> {
@@ -335,6 +339,8 @@ struct Control {
     packets: [KVec<u8>; 3],
     /// How the reports are started.
     protocol: &'static Protocol,
+    /// The rate of the next start, in Hz: one of the protocol's. Changed under the stream lock.
+    rate_hz: Atomic<i32>,
     /// Serializes starting and stopping the reports.
     #[pin]
     stream: Mutex<Stream<Instant<Monotonic>>>,
@@ -379,6 +385,7 @@ impl Control {
                 service,
                 packets,
                 protocol,
+                rate_hz: Atomic::new(protocol.default_hz),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
@@ -465,7 +472,7 @@ impl Control {
     fn start_reports(&self) -> Result {
         start_or_undo(
             self.companions(&START_COMPANIONS),
-            (PROP_INTERVAL, self.protocol.interval_us),
+            (PROP_INTERVAL, interval_us(self.rate_hz.load(Relaxed))),
             |(prop, value)| self.set(prop, &value.to_le_bytes()),
             || self.undo_start(),
         )
@@ -535,6 +542,24 @@ impl Control {
             }
             SyncAction::None => Ok(()),
         }
+    }
+
+    /// Sets the rate of the reports. A buffer keeps the rate it was enabled with; reports that
+    /// run for direct reads start again at the new one.
+    fn set_rate(&self, hz: i32) -> Result {
+        if !self.protocol.rates_hz.contains(&hz) {
+            return Err(EINVAL);
+        }
+        let mut s = self.stream.lock();
+        if s.buffer_on {
+            return Err(EBUSY);
+        }
+        if self.rate_hz.xchg(hz, Relaxed) == hz || !s.active {
+            return Ok(());
+        }
+        self.stop_reports()?;
+        s.active = false;
+        self.sync_locked(&mut s)
     }
 
     fn schedule_idle(self: &Arc<Self>, delay_ms: u32) {
@@ -809,7 +834,11 @@ unsafe extern "C" fn motion_read_raw(
     } else if mask == bindings::BINDINGS_IIO_CHAN_INFO_SCALE as isize {
         (0, state.kind.scale_nano, bindings::IIO_VAL_INT_PLUS_NANO)
     } else if mask == bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize {
-        (state.kind.rate_hz(), 0, bindings::IIO_VAL_INT)
+        (
+            state.control.rate_hz.load(Relaxed),
+            0,
+            bindings::IIO_VAL_INT,
+        )
     } else {
         return EINVAL.to_errno();
     };
@@ -819,6 +848,57 @@ unsafe extern "C" fn motion_read_raw(
         *val2 = frac;
     }
     ret as i32
+}
+
+/// The `read_avail` callback of both devices: the rates of the service's firmware.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`]; `vals`, `val_type` and `len` are valid result pointers.
+unsafe extern "C" fn motion_read_avail(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    vals: *mut *const i32,
+    val_type: *mut i32,
+    len: *mut i32,
+    mask: isize,
+) -> i32 {
+    if mask != bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    let rates = state.kind.protocol.rates_hz;
+    // SAFETY: By the caller's contract; the list is static.
+    unsafe {
+        *vals = rates.as_ptr();
+        *val_type = bindings::IIO_VAL_INT as i32;
+        *len = rates.len() as i32;
+    }
+    bindings::iio_available_type_IIO_AVAIL_LIST as i32
+}
+
+/// The `write_raw` callback of both devices, which sets the rate.
+///
+/// # Safety
+///
+/// As [`motion_read_raw`].
+unsafe extern "C" fn motion_write_raw(
+    indio_dev: *mut bindings::iio_dev,
+    _chan: *const bindings::iio_chan_spec,
+    val: c_int,
+    val2: c_int,
+    mask: isize,
+) -> c_int {
+    if mask != bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ as isize || val2 != 0 {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: As in `motion_read_raw()`.
+    let state = unsafe { Arc::<State>::borrow((*indio_dev).priv_.cast()) };
+    match state.control.set_rate(val) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
 }
 
 /// Starts the reports for an enabled buffer.
@@ -874,6 +954,7 @@ fn axis_channel(chan_type: u32, modifier: u32, index: i32) -> bindings::iio_chan
         info_mask_separate: 1usize << bindings::BINDINGS_IIO_CHAN_INFO_RAW,
         info_mask_shared_by_type: (1usize << bindings::BINDINGS_IIO_CHAN_INFO_SCALE)
             | (1usize << bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ),
+        info_mask_shared_by_type_available: 1usize << bindings::BINDINGS_IIO_CHAN_INFO_SAMP_FREQ,
         ..Default::default()
     };
     chan.set_modified(1);
@@ -958,6 +1039,8 @@ impl MotionIio {
                 ],
                 info: bindings::iio_info {
                     read_raw: Some(motion_read_raw),
+                    read_avail: Some(motion_read_avail),
+                    write_raw: Some(motion_write_raw),
                     // The buffer fills from the AOP's reports, not from a
                     // trigger, so only the device's own trigger fits it.
                     validate_trigger: Some(bindings::iio_validate_own_trigger),
@@ -1398,6 +1481,20 @@ mod tests {
         fn remove(&self) {}
     }
 
+    /// The default rate is one of the rates on offer, and every rate has the interval that the
+    /// firmware was seen to take for it.
+    #[test]
+    fn rates() {
+        for protocol in [&PROTOCOL_V1, &PROTOCOL_T8142] {
+            assert!(protocol.rates_hz.contains(&protocol.default_hz));
+        }
+        assert_eq!(interval_us(PROTOCOL_V1.default_hz), 20_000);
+        assert_eq!(interval_us(PROTOCOL_T8142.default_hz), 10_000);
+        assert_eq!(interval_us(200), 5_000);
+        assert_eq!(interval_us(400), 2_500);
+        assert_eq!(interval_us(800), 1_250);
+    }
+
     /// A device resource registered after the IIO device is set up, so that
     /// it is released first: it notes whether the IIO device's private data
     /// was already freed when the release of the resources began.
@@ -1439,6 +1536,7 @@ mod tests {
                 },
                 packets: [KVec::new(), KVec::new(), KVec::new()],
                 protocol: ACCEL.protocol,
+                rate_hz: Atomic::new(ACCEL.protocol.default_hz),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
             }),
