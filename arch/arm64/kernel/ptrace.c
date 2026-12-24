@@ -2661,13 +2661,14 @@ static int valid_compat_regs(struct user_pt_regs *regs)
 	return 0;
 }
 
-static int valid_native_regs(struct user_pt_regs *regs)
+static int valid_native_regs(struct user_pt_regs *regs, struct task_struct *task)
 {
 	u64 res0 = SPSR_EL1_AARCH64_RES0_BITS;
 
-	/* Apple's x86 parity and adjust flags live in bits 27:26 */
+	/* Bits 27:26 hold Apple's x86 flags in threads that turned them on */
 	if (IS_ENABLED(CONFIG_ARM64_APPLE_X86_FLAGS) &&
-	    alternative_has_cap_unlikely(ARM64_HAS_APFLG_APPLE))
+	    alternative_has_cap_unlikely(ARM64_HAS_APFLG_APPLE) &&
+	    test_tsk_thread_flag(task, TIF_APPLE_APFLG))
 		res0 &= ~(PSR_APPLE_PF_BIT | PSR_APPLE_AF_BIT);
 
 	regs->pstate &= ~res0;
@@ -2698,5 +2699,5 @@ int valid_user_regs(struct user_pt_regs *regs, struct task_struct *task)
 	if (is_compat_thread(task_thread_info(task)))
 		return valid_compat_regs(regs);
 	else
-		return valid_native_regs(regs);
+		return valid_native_regs(regs, task);
 }
