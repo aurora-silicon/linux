@@ -77,12 +77,19 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_pm_nb), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
 							&pcie->t6050_pm_nb), 0);
+	pcie->t6050_check_nb.notifier_call = apple_pcie_test_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_check_nb), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
+							&pcie->t6050_check_nb), 0);
 
 	apple_pcie_quiesce_sleep(pcie, true);
 
 	KUNIT_EXPECT_NULL(test, pcie->t6050_pm_nb.notifier_call);
-	if (IS_ENABLED(CONFIG_PM_SLEEP))
+	KUNIT_EXPECT_NULL(test, pcie->t6050_check_nb.notifier_call);
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
 		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_pm_nb), -ENOENT);
+		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_check_nb), -ENOENT);
+	}
 	KUNIT_EXPECT_FALSE(test, queue_work(system_freezable_wq, &pcie->t6050_unpark_work));
 }
 
@@ -114,6 +121,10 @@ static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_pm_nb), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
 							&pcie->t6050_pm_nb), 0);
+	pcie->t6050_check_nb.notifier_call = apple_pcie_test_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_check_nb), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
+							&pcie->t6050_check_nb), 0);
 
 	apple_pcie_quiesce_sleep(pcie, false);
 
@@ -123,6 +134,7 @@ static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
 	/* Shutdown keeps PM notifier state intact until device remove. */
 	KUNIT_EXPECT_PTR_EQ(test, pcie->neo_pm_nb.notifier_call, &apple_pcie_test_pm_notify);
 	KUNIT_EXPECT_PTR_EQ(test, pcie->t6050_pm_nb.notifier_call, &apple_pcie_test_pm_notify);
+	KUNIT_EXPECT_PTR_EQ(test, pcie->t6050_check_nb.notifier_call, &apple_pcie_test_pm_notify);
 }
 
 static void apple_pcie_radio_sleep_managed_test(struct kunit *test)
