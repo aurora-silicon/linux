@@ -27,6 +27,7 @@ assert define, "no link-up timeout"
 actual = [table.group(), define.group()] + [
     function(src, name)
     for name in (
+        "apple_pcie_disable_device",
         "apple_pcie_t8132_port_lost",
         "apple_pcie_t8132_dbi",
         "apple_pcie_t8132_suspend_noirq",

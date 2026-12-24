@@ -91,6 +91,7 @@ struct apple_tunable {
 
 struct pci_bus;
 struct pci_dev {
+	struct device dev;
 	unsigned int devfn;
 	bool disconnected, restored;
 	struct pci_bus *subordinate;
@@ -112,6 +113,7 @@ struct pci_config_window {
 
 struct hw_info {
 	u32 port_msiaddr, port_msiaddr_hi, port_msimap, port_perst;
+	bool adopt_link;
 };
 
 struct apple_pcie {
@@ -126,7 +128,8 @@ struct apple_pcie_port {
 	struct apple_pcie *pcie;
 	char *base, *phy;
 	int idx, sid_map_sz;
-	bool link_failed, irq_disabled;
+	bool link_failed, irq_disabled, sleep_clock_failed, managed;
+	u32 sid_map;
 	u32 saved_intmask, saved_rid2sid[RIDS];
 	struct gpio_desc *sleep_perst, *sleep_clkreq;
 	struct device *sleep_dart;
@@ -445,7 +448,36 @@ static void msleep(unsigned int ms)
 	(void)ms;
 }
 
+/* One allocated RID slot per endpoint for the final pci_disable_device(). */
+#define pci_dev_id(dev) (0x100U + (unsigned int)((dev) - fns))
+#define mutex_lock(...) ((void)0)
+#define mutex_unlock(...) ((void)0)
+#define apple_radio_writer_closed(p) ((void)(p), false)
+#define apple_radio_terminal() assert(0)
+#define dev_dbg(...) ((void)0)
+#define for_each_set_bit(i, map, size) \
+	for ((i) = 0; (i) < (size) && ((map) & BIT(i)); (i)++)
+#define bitmap_release_region(map, i, order) ((void)(order), (map) &= ~BIT(i))
+
+static struct apple_pcie_port *apple_pcie_get_port(struct pci_dev *dev)
+{
+	return &ports[dev - fns];
+}
+
 /* ACTUAL_FUNCTIONS */
+
+static void check_disable(int i, bool available)
+{
+	unsigned int before = reads[i], written = writes[i];
+
+	ports[i].sid_map = BIT(0);
+	if (available)
+		regs[i][RID2SID / 4] = pci_dev_id(&fns[i]);
+	apple_pcie_disable_device(&host_bridge, &fns[i]);
+	assert(reads[i] == before + available);
+	assert(writes[i] == written + available);
+	assert(ports[i].sid_map == (available ? 0 : BIT(0)));
+}
 
 static u32 *ecam_reg(int i, u32 off)
 {
@@ -612,6 +644,9 @@ int main(void)
 		}
 	}
 
+	for (int i = 0; i < PORTS; i++)
+		check_disable(i, true);
+
 	/* A prior error is irrelevant if this wake did not power-cycle the block. */
 	boot();
 	wake.pcie_ans_on_ret = -ETIMEDOUT;
@@ -684,6 +719,7 @@ int main(void)
 	sleep_and_wake();
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
+		check_disable(i, false);
 		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
 		assert(!ups[i] && !darts[i].resumed);
 	}
@@ -712,6 +748,7 @@ int main(void)
 	check_next_stop();
 	for (int i = 0; i < PORTS; i++) {
 		check_lost(i);
+		check_disable(i, false);
 		assert(perst[i].asserted && !reads[i] && !writes[i] && !dbi_writes[i]);
 		assert(!ups[i] && !darts[i].resumed);
 	}
