@@ -1136,16 +1136,20 @@ static void check_read_error(void) {
 }
 
 static void check_t8140_sustain(void) {
- struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3};
- struct apple_clpc_cluster cl={0};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3,
+		      .max_capacity_dmips=1024};
+ struct apple_clpc_cluster cl={.capacity_dmips=712};
  assert(c.hw->sustain == 3);
+ assert(c.hw->e_cluster_max_capacity == 0);
  /* Lower-half bursts need 3 consecutive busy samples to lift DCS. */
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
- /* Upper-half burst outside low-power lifts on the first busy sample. */
+ assert(cl.request[APPLE_CLPC_SOC] == 0);
+ /* Upper-half burst on T8140's 4-core E-cluster reaches DCS 4 / SOC 0. */
  cl.streak = 0;
- apple_clpc_cluster_step(&c, &cl, 80, 75); assert(cl.request[APPLE_CLPC_DCS] == 4);
+ apple_clpc_cluster_step(&c, &cl, 80, 75);
+ assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 0);
 }
 
 static void check_t8140(void) {
@@ -1544,6 +1548,8 @@ int main(void) {
             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                         'if (false)')),
             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
+            ('t8140-ecluster-cap', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,',
+                                                '\t.e_cluster_max_capacity = 720,\n\t.sustain = 3,\n\t.gpu_demand = true,')),
             ('t8152-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
                                               '\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*')),
             ('t8152-no-idle-on-time', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
