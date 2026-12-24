@@ -19,6 +19,7 @@
  */
 
 #include <dt-bindings/gpio/gpio.h>
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
@@ -703,6 +704,7 @@ struct apple_pcie {
 	bool			t6050_smc_locked;
 	/* Ports Linux powers and trains, parked over a firmware sleep: their functions removed */
 	struct notifier_block	t6050_pm_nb;
+	struct notifier_block	t6050_check_nb;
 	/* Those ports back, and their functions looked for, once the resume is over */
 	struct work_struct	t6050_unpark_work;
 	/* Serializes radio port recycle against deferred sibling cold-port wake */
@@ -6832,7 +6834,8 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 	struct pci_dev *dev, *tmp;
 	int slot;
 
-	pci_lock_rescan_remove();
+	KUNIT_STATIC_STUB_REDIRECT(apple_pcie_t6050_park_cold, pcie);
+
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool link_up;
 
@@ -6871,7 +6874,6 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 		dev_info(pcie->dev, "port %d: parked for the sleep, its functions removed%s\n", port->idx,
 			 port->cold_dart ? ", its DART saved and gated" : "");
 	}
-	pci_unlock_rescan_remove();
 }
 
 /*
@@ -7151,24 +7153,13 @@ static int apple_pcie_t6050_disk_in_use(struct device *dev, void *data)
 	return device_for_each_child(dev, NULL, apple_pcie_t6050_disk_in_use);
 }
 
-/*
- * Asked before a deep sleep starts. apple_pcie_t6050_park_cold() would remove the functions
- * behind a port, and with them a disk in use, such as a mounted SD card: what was still being
- * written to it is lost. Suspend-to-idle parks no port, so the sleep goes there instead.
- */
-static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
+/* Check every candidate before removing any function. Caller holds the PCI rescan lock. */
+static bool apple_pcie_t6050_cold_disk_busy(struct device *dev, struct pci_host_bridge *bridge)
 {
-	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
 	struct apple_pcie_port *port;
-	struct apple_pcie *pcie;
 	struct pci_dev *pdev;
-	bool in_use = false;
 
-	if (!bridge || !bridge->bus)
-		return false;
-	pcie = pci_host_bridge_priv(bridge);
-
-	pci_lock_rescan_remove();
 	list_for_each_entry(port, &pcie->ports, entry) {
 		/* The ports that apple_pcie_t6050_park_cold() takes */
 		if (port == pcie->t6050_port || !port->pwren ||
@@ -7180,13 +7171,63 @@ static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
 				continue;
 			dev_info(dev, "port %d: a disk is in use and would be lost in a deep sleep\n",
 				 port->idx);
-			in_use = true;
-			break;
+			return true;
 		}
 	}
-	pci_unlock_rescan_remove();
+	return false;
+}
 
+/* Select suspend-to-idle before the suspend notifiers run. */
+static bool apple_pcie_t6050_vetoes_deep(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	bool in_use;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	pci_lock_rescan_remove();
+	in_use = apple_pcie_t6050_cold_disk_busy(dev, bridge);
+	pci_unlock_rescan_remove();
 	return in_use;
+}
+
+static int apple_pcie_t6050_prepare_cold(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	bool busy;
+
+	/*
+	 * Sync and the previous wake's rescan can both run after the veto.
+	 * Check again before the first removal. The lock stabilizes the PCI
+	 * tree, but does not exclude a later block open.
+	 */
+	pci_lock_rescan_remove();
+	busy = apple_pcie_t6050_cold_disk_busy(pcie->dev, bridge);
+	if (!busy)
+		apple_pcie_t6050_park_cold(pcie);
+	pci_unlock_rescan_remove();
+	return busy ? -EBUSY : 0;
+}
+
+/*
+ * Check after sync, before USB can queue asynchronous stop work. Otherwise
+ * the immediate suspend-to-idle retry can race USB's rollback and fail.
+ * Keep parking and its final check at the original notifier priority.
+ */
+static int apple_pcie_t6050_check_notify(struct notifier_block *nb, unsigned long action,
+					 void *unused)
+{
+	struct apple_pcie *pcie = container_of(nb, struct apple_pcie, t6050_check_nb);
+
+	if (action != PM_SUSPEND_PREPARE || pm_suspend_default_s2idle() || pm_suspend_no_platform())
+		return NOTIFY_DONE;
+
+	flush_work(&pcie->t6050_unpark_work);
+	if (!apple_pcie_t6050_vetoes_deep(pcie->dev))
+		return NOTIFY_DONE;
+
+	pm_set_suspend_fallback_s2idle();
+	return notifier_from_errno(-EBUSY);
 }
 
 static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
@@ -7234,7 +7275,10 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 					return NOTIFY_BAD;
 				}
 		}
-		apple_pcie_t6050_park_cold(pcie);
+		if (apple_pcie_t6050_prepare_cold(pcie)) {
+			pm_set_suspend_fallback_s2idle();
+			return notifier_from_errno(-EBUSY);
+		}
 	}
 	return NOTIFY_DONE;
 }
@@ -7312,10 +7356,19 @@ static void apple_pcie_t6050_sleep_probe(struct platform_device *pdev, struct ap
 	mutex_init(&pcie->t6050_recycle_lock);
 	INIT_WORK(&pcie->t6050_unpark_work, apple_pcie_t6050_unpark_work);
 	pcie->t6050_pm_nb.notifier_call = apple_pcie_t6050_pm_notify;
-	if (register_pm_notifier(&pcie->t6050_pm_nb))
+	if (register_pm_notifier(&pcie->t6050_pm_nb)) {
 		pcie->t6050_pm_nb.notifier_call = NULL;
-	else if (devm_apple_sleep_deep_veto(&pdev->dev, apple_pcie_t6050_vetoes_deep))
-		dev_warn(&pdev->dev, "a deep sleep will remove a mounted SD card\n");
+	} else {
+		/* Alongside the CIO PCIe check, ahead of the USB session notifiers. */
+		pcie->t6050_check_nb.priority = 120;
+		pcie->t6050_check_nb.notifier_call = apple_pcie_t6050_check_notify;
+		if (register_pm_notifier(&pcie->t6050_check_nb)) {
+			pcie->t6050_check_nb.notifier_call = NULL;
+			dev_warn(&pdev->dev, "disk use will be rechecked only at parking\n");
+		}
+		if (devm_apple_sleep_deep_veto(&pdev->dev, apple_pcie_t6050_vetoes_deep))
+			dev_warn(&pdev->dev, "disk use will be checked only during prepare\n");
+	}
 	apple_pcie_t6050_warm_reset_probe(pdev, pcie, port);
 	/* The host can probe before its DART: the notifier looks again when a sleep starts */
 	pcie->t6050_dart = apple_pcie_neo_dart(&pdev->dev, !!pcie->t6050_pm_nb.notifier_call);
@@ -8712,6 +8765,10 @@ static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm
 		}
 	}
 
+	if (unregister_pm && pcie->t6050_check_nb.notifier_call) {
+		unregister_pm_notifier(&pcie->t6050_check_nb);
+		pcie->t6050_check_nb.notifier_call = NULL;
+	}
 	if (unregister_pm && pcie->t6050_pm_nb.notifier_call) {
 		unregister_pm_notifier(&pcie->t6050_pm_nb);
 		pcie->t6050_pm_nb.notifier_call = NULL;

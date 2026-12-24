@@ -8,6 +8,8 @@
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/file.h>
+#include <linux/fs_context.h>
+#include <linux/mount.h>
 
 static void apple_pcie_test_noop_work(struct work_struct *work)
 {
@@ -77,12 +79,19 @@ static void apple_pcie_remove_quiesces_t6050_sleep_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_pm_nb), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
 							&pcie->t6050_pm_nb), 0);
+	pcie->t6050_check_nb.notifier_call = apple_pcie_test_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_check_nb), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
+							&pcie->t6050_check_nb), 0);
 
 	apple_pcie_quiesce_sleep(pcie, true);
 
 	KUNIT_EXPECT_NULL(test, pcie->t6050_pm_nb.notifier_call);
-	if (IS_ENABLED(CONFIG_PM_SLEEP))
+	KUNIT_EXPECT_NULL(test, pcie->t6050_check_nb.notifier_call);
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
 		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_pm_nb), -ENOENT);
+		KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&pcie->t6050_check_nb), -ENOENT);
+	}
 	KUNIT_EXPECT_FALSE(test, queue_work(system_freezable_wq, &pcie->t6050_unpark_work));
 }
 
@@ -114,6 +123,10 @@ static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_pm_nb), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
 							&pcie->t6050_pm_nb), 0);
+	pcie->t6050_check_nb.notifier_call = apple_pcie_test_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&pcie->t6050_check_nb), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_test_unregister_pm,
+							&pcie->t6050_check_nb), 0);
 
 	apple_pcie_quiesce_sleep(pcie, false);
 
@@ -123,6 +136,7 @@ static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
 	/* Shutdown keeps PM notifier state intact until device remove. */
 	KUNIT_EXPECT_PTR_EQ(test, pcie->neo_pm_nb.notifier_call, &apple_pcie_test_pm_notify);
 	KUNIT_EXPECT_PTR_EQ(test, pcie->t6050_pm_nb.notifier_call, &apple_pcie_test_pm_notify);
+	KUNIT_EXPECT_PTR_EQ(test, pcie->t6050_check_nb.notifier_call, &apple_pcie_test_pm_notify);
 }
 
 static void apple_pcie_radio_sleep_managed_test(struct kunit *test)
@@ -631,6 +645,52 @@ static const struct block_device_operations apple_pcie_disk_test_fops = {
 	.submit_bio = apple_pcie_disk_test_submit_bio,
 };
 
+/*
+ * Mount only the synthetic disk, without a device node or any on-disk
+ * metadata. Let the VFS acquire and release the block device itself.
+ */
+static int apple_pcie_disk_test_tree(struct fs_context *fc)
+{
+	static const struct tree_descr empty[] = { { .name = "" } };
+	struct gendisk *disk = fc->fs_private;
+	struct super_block *sb;
+	int ret;
+
+	sb = sget_dev(fc, disk_devt(disk));
+	if (IS_ERR(sb))
+		return PTR_ERR(sb);
+
+	ret = setup_bdev_super(sb, fc->sb_flags, fc);
+	if (!ret)
+		ret = simple_fill_super(sb, 0x50434945, empty);
+	if (ret) {
+		deactivate_locked_super(sb);
+		return ret;
+	}
+
+	sb->s_flags |= SB_ACTIVE;
+	fc->root = dget(sb->s_root);
+	return 0;
+}
+
+static int apple_pcie_disk_test_init_context(struct fs_context *fc)
+{
+	static const struct fs_context_operations ops = {
+		.get_tree = apple_pcie_disk_test_tree,
+	};
+
+	fc->ops = &ops;
+	return 0;
+}
+
+static struct file_system_type apple_pcie_disk_test_fs = {
+	.owner = THIS_MODULE,
+	.name = "apple-pcie-test",
+	.init_fs_context = apple_pcie_disk_test_init_context,
+	.kill_sb = kill_block_super,
+	.fs_flags = FS_REQUIRES_DEV,
+};
+
 static void apple_pcie_disk_test_remove(void *data)
 {
 	struct gendisk *disk = data;
@@ -661,17 +721,24 @@ static void apple_pcie_disk_test_unlink(void *data)
 	bridge->bus = NULL;
 }
 
+static void apple_pcie_disk_test_park(struct apple_pcie *pcie)
+{
+	pcie->t6050_parked |= BIT(1) | BIT(2);
+}
+
 /* A card behind a port that a deep sleep parks makes it a light one only while it is in use. */
 static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 {
 	struct platform_device *host, *reader;
-	struct apple_pcie_port *port, *radio;
+	struct apple_pcie_port *port, *radio, *idle;
 	struct pci_host_bridge *bridge;
 	struct apple_pcie *pcie;
 	struct gendisk *disk;
 	struct pci_dev *rp;
 	struct pci_bus *bus;
-	struct file *file;
+	struct file *file, *second;
+	struct fs_context *fc;
+	struct vfsmount *mnt;
 
 	bridge = pci_alloc_host_bridge(sizeof(*pcie));
 	KUNIT_ASSERT_NOT_NULL(test, bridge);
@@ -686,10 +753,16 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, port);
 	radio = kunit_kzalloc(test, sizeof(*radio), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, radio);
+	idle = kunit_kzalloc(test, sizeof(*idle), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, idle);
 	/* Only compared with NULL */
 	port->pwren = (struct gpio_desc *)port;
 	port->idx = 1;
+	idle->pwren = (struct gpio_desc *)idle;
+	idle->idx = 2;
 	list_add_tail(&radio->entry, &pcie->ports);
+	/* An empty candidate is visited before the reader. Neither may be parked. */
+	list_add_tail(&idle->entry, &pcie->ports);
 	list_add_tail(&port->entry, &pcie->ports);
 	pcie->t6050_port = radio;
 
@@ -697,6 +770,8 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	pcie->dev = &host->dev;
+	kunit_activate_static_stub(test, apple_pcie_t6050_park_cold, apple_pcie_disk_test_park);
 	platform_set_drvdata(host, bridge);
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 
@@ -734,8 +809,32 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	/* In the reader, not in use */
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 
+	/* No open files on the mount. The superblock alone holds the reader. */
+	fc = fs_context_for_mount(&apple_pcie_disk_test_fs, SB_KERNMOUNT | SB_RDONLY);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fc);
+	fc->fs_private = disk;
+	mnt = fc_mount(fc);
+	put_fs_context(fc);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mnt);
+	KUNIT_EXPECT_PTR_EQ(test, mnt->mnt_sb->s_bdev, disk->part0);
+	KUNIT_EXPECT_TRUE(test, sb_rdonly(mnt->mnt_sb));
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
+	mntput(mnt);
+	flush_delayed_fput();
+	pcie->t6050_parked = 0;
+	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), 0);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, BIT(1) | BIT(2));
+	pcie->t6050_parked = 0;
+
 	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	/* The disk acquired its first opener after the early veto. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
+	pcie->t6050_parked = 0;
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 	/* Ports that a deep sleep leaves alone, or that are parked already */
 	pcie->t6050_port = port;
@@ -748,10 +847,27 @@ static void apple_pcie_t6050_disk_in_use_veto_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
 	port->pwren = (struct gpio_desc *)port;
 	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	/* A second user keeps the veto across the first close. */
+	second = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(second)) {
+		bdev_fput(file);
+		flush_delayed_fput();
+		KUNIT_FAIL_AND_ABORT(test, "second open failed");
+	}
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
 	bdev_fput(file);
+	flush_delayed_fput();
+	KUNIT_EXPECT_TRUE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), -EBUSY);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, 0UL);
+	bdev_fput(second);
 	/* A kernel thread's last fput is deferred. */
 	flush_delayed_fput();
 	KUNIT_EXPECT_FALSE(test, apple_pcie_t6050_vetoes_deep(&host->dev));
+	KUNIT_EXPECT_EQ(test, apple_pcie_t6050_prepare_cold(pcie), 0);
+	KUNIT_EXPECT_EQ(test, pcie->t6050_parked, BIT(1) | BIT(2));
 }
 #endif
 
