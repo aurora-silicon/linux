@@ -5298,6 +5298,12 @@ mod tests {
         ] { eqs!(wait(done, kick, elapsed, B) => exp); }
     }
 
+    /// Whether lockdep still checks locks. Its first report turns it off until reboot.
+    fn lockdep_on() -> bool {
+        // SAFETY: `debug_locks` is a static int that every configuration has.
+        unsafe { core::ptr::read_volatile(&raw const kernel::bindings::debug_locks) != 0 }
+    }
+
     #[test] fn test_m5_install_retry_on_event_pass() {
         use core::sync::atomic::{AtomicU32, Ordering};
         use kernel::dma_fence::RawDmaFence;
@@ -5343,8 +5349,32 @@ mod tests {
             wait_runs(2);
         }
         shim::work_disable(pw); shim::work_destroy(pw);
+        // The timer signals this one, in a context that allows the fence's locks.
+        let lockdep = lockdep_on();
         let h = ok!(ok!(p.wait(p.observe(), 1_000_000)));
         checks!(shim::fence_wait(h.raw(), 1000).is_ok());
+        eqs!(lockdep_on() => lockdep);
+    }
+
+    #[test] fn test_hrtimer_callback_signals_fence() {
+        use kernel::dma_fence::RawDmaFence;
+        /// # Safety
+        /// `ctx` points to the test's `shim::Progress`, which outlives the timer.
+        unsafe extern "C" fn fire(ctx: *mut core::ffi::c_void) -> u64 {
+            // SAFETY: `ctx` is the test's progress object, which outlives the timer.
+            unsafe { &*ctx.cast::<shim::Progress>() }.notify();
+            0
+        }
+        let (lockdep, p) = (lockdep_on(), ok!(shim::Progress::new()));
+        let f = ok!(ok!(p.wait(p.observe(), 1_000_000_000_000)));
+        let t = shim::hrtimer_alloc(fire, (&raw const p).cast_mut().cast());
+        checks!(!t.is_null()); if t.is_null() { return; }
+        let armed = shim::hrtimer_arm(t, 1_000_000);
+        let signalled = armed && shim::fence_wait(f.raw(), 1000).is_ok();
+        // A failed check ends the test at once, so stop the timer first: it points to `p`.
+        shim::hrtimer_destroy(t);
+        checks!(armed, signalled);
+        eqs!(lockdep_on() => lockdep);
     }
 
     /// A completion event, handled as the mailbox's interrupt handler does it.
