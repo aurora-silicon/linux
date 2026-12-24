@@ -13636,6 +13636,7 @@ static int dcp_s2r_dart_display_streams(struct device *dev, u32 streams, bool on
 static int dcp_s2r_dart_streams(struct apple_dcp *dcp, struct device *dev, u32 streams,
 				bool on, bool flush)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_dart_streams, dcp, dev, streams, on, flush);
 	if (dcp->hw.s2r_dart_save_restore)
 		return apple_dart_display_streams_saved(dev, streams, on, flush);
 	return dcp_s2r_dart_display_streams(dev, streams, on, flush);
