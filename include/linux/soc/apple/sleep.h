@@ -235,6 +235,14 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 bool apple_sleep_driver_vetoes_deep(struct device *dev);
 
 /*
+ * For the sleep drivers: the Mac has an internal panel whose display was not handed over, so a
+ * deep sleep would wake with it dark. Asked before each deep sleep, as the handoff can come late.
+ */
+bool apple_sleep_panel_not_handed_over(void);
+/* At probe, after suspend_set_ops(): s2idle is the default there, not a deep sleep. */
+void apple_sleep_panel_default(struct device *dev);
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
