@@ -353,9 +353,12 @@ fn reclaim_vms(
     vms: &[(Arc<Vm>, Queues)],
     requester: Option<&Arc<Vm>>,
     target: u64,
+    reaper: Option<&TsReaper>,
     release: impl FnOnce(TsDropList),
 ) -> u64 {
-    let purged = free_from(vms.iter(), target, |(vm, _), want| vm.purge_advised_pages(want));
+    let purged = free_from(vms.iter(), target, |(vm, _), want| {
+        vm.purge_advised_pages(want, reaper)
+    });
     if purged >= target {
         return purged;
     }
@@ -498,7 +501,14 @@ impl IdleShrinker {
             let Some(list) = owner.candidates.try_lock() else {
                 return SHRINK_STOP;
             };
-            reclaim_vms(&owner.fw, &list, None, target, |retired| owner.reaper.defer(retired))
+            reclaim_vms(
+                &owner.fw,
+                &list,
+                None,
+                target,
+                Some(&owner.reaper),
+                |retired| owner.reaper.defer(retired),
+            )
         };
         if total_freed < target {
             owner.fw.request_pressure_shrink();
@@ -561,7 +571,7 @@ impl IdleVms {
                 if snapshot.push((vm.clone(), queues.clone()), GFP_KERNEL).is_err() { break; }
             }
         }
-        if reclaim_vms(&reg.fw, &snapshot, requester, target, drop) < target {
+        if reclaim_vms(&reg.fw, &snapshot, requester, target, None, drop) < target {
             reg.fw.request_pressure_shrink();
         }
     }
@@ -1541,5 +1551,25 @@ mod tests {
         slot.take_retired_timestamps(&mut retired);
         reaper.defer(retired);
         drop(reaper);
+    }
+
+    #[test]
+    fn test_ts_reaper_bo_slot_reservation() -> Result {
+        let reaper = TsReaper::new()?;
+        let mut slots = KVec::with_capacity(crate::fence::REAPER_BO_SLOTS, GFP_KERNEL)?;
+        for _ in 0..crate::fence::REAPER_BO_SLOTS {
+            let slot = reaper.try_reserve_bo().ok_or(ENOSPC)?;
+            slots.push(slot, GFP_KERNEL)?;
+        }
+        /* Capacity reached: further reservations fail without blocking or allocating. */
+        assert!(reaper.try_reserve_bo().is_none());
+        /* Dropping an unused slot immediately returns its reservation. */
+        drop(slots.pop());
+        let again = reaper.try_reserve_bo();
+        assert!(again.is_some());
+        drop(again);
+        drop(slots);
+        assert_eq!(reaper.flush(), 0);
+        Ok(())
     }
 }
