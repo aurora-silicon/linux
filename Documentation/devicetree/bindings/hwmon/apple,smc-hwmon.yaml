@@ -161,6 +161,14 @@ properties:
       maximum go back to the SMC. Must be below the limit. Needed with
       apple,fan-guard-keys, as the driver has no built-in margin.
 
+  apple,fan-firmware-curve:
+    type: boolean
+    description:
+      The SMC keeps setting the fans by the die temperature. The driver then
+      registers no fan curve of its own. Manual targets, their temperature
+      guard and requests from the GPU's thermal policy work as without the
+      property.
+
   apple,thermal-pressure-key:
     $ref: /schemas/types.yaml#/definitions/string
     pattern: "^[A-Za-z0-9]{4}$"
