@@ -439,7 +439,7 @@ static int typec_mux_end(void *m) { (void)m;return 0; }
 static void typec_unregister_partner(void *p) { (void)p; }
 static void *typec_register_partner(void *p, struct typec_partner_desc *d)
 { (void)p; (void)d; return (void *)1; }
-static void typec_partner_set_identity(void *p) { (void)p; }
+static void typec_partner_set_identity(void *p, const struct usb_pd_identity *id) { (void)p; (void)id; }
 #ifndef USB_TYPEC_DP_SID
 #define USB_TYPEC_DP_SID 0xff01
 #endif
