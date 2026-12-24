@@ -8,6 +8,7 @@
  * system sleep.
  */
 
+#include <linux/cleanup.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -21,6 +22,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_domain.h>
@@ -68,6 +70,26 @@
 #define PMP_BOOT_TIMEOUT_MS		2000
 #define PMP_QUERY_TIMEOUT_MS		1000
 #define PMP_SLEEP_IDLE_US		50000
+
+/*
+ * T8103 PMPv1's autonomous DCS frequency governor reads DRAM transfer counters
+ * from DCS0 counter slots 7 (reads) and 8 (writes), mapped into PMP's DART via
+ * reg[8] (0x200204000), while PMP has no mapping for the DCS0 counter control
+ * and selector registers at 0x200200000. Without those two slots enabled, the
+ * counters stay at zero and PMP pins the memory fabric at its idle P-state.
+ */
+#define PMP_DCS_MAP_SIZE		0x1000U
+#define PMP_DCS_CONTROL			0x580U
+#define PMP_DCS_CONTROL_VAL		0x71U
+#define PMP_DCS_ENABLE			0x584U
+#define PMP_DCS_BW_FIRST_SLOT		7U
+#define PMP_DCS_BW_MASK			(3U << PMP_DCS_BW_FIRST_SLOT)
+#define PMP_DCS_BW_SELECTOR		0x618U
+#define PMP_DCS_BW_STRIDE		20U
+#define PMP_DCS_BW_TRANSFER		0x03ff001aU
+#define PMP_DCS_BW_FILTER_OFF		0x8U
+#define PMP_DCS_BW_FILTER_RD		0x31U
+#define PMP_DCS_BW_FILTER_WR		0x32U
 
 struct t8103_pmp_aperture {
 	u8 slot;
@@ -120,6 +142,9 @@ struct t8103_pmp {
 	struct device *dev;
 	void __iomem *asc;
 	void __iomem *sram;
+	void __iomem *dcs;
+	bool dcs_bw_active;
+	bool dcs_bw_owned;
 	struct apple_rtkit *rtk;
 	struct iommu_domain *domain;
 	void *shared;
@@ -321,6 +346,192 @@ static int t8103_pmp_setup_shared(struct platform_device *pdev, struct t8103_pmp
 		p->mapped_count++;
 		put_unaligned_le64(a->iova, p->shared + PMP_APERTURE_OFF + a->slot * 16);
 		put_unaligned_le64(size, p->shared + PMP_APERTURE_OFF + a->slot * 16 + 8);
+	}
+
+	return 0;
+}
+
+static void t8103_pmp_unmap_dcs(void *data)
+{
+	iounmap((void __iomem *)data);
+}
+
+static bool t8103_pmp_dcs_bw_slots_match(void __iomem *dcs, bool active)
+{
+	void __iomem *base = dcs + PMP_DCS_BW_SELECTOR;
+	unsigned int i, offset;
+
+	for (i = 0; i < 2; i++, base += PMP_DCS_BW_STRIDE) {
+		for (offset = 0; offset < PMP_DCS_BW_STRIDE; offset += sizeof(u32)) {
+			u32 expected = 0;
+
+			if (active && !offset)
+				expected = PMP_DCS_BW_TRANSFER;
+			if (active && offset == PMP_DCS_BW_FILTER_OFF)
+				expected = i ? PMP_DCS_BW_FILTER_WR : PMP_DCS_BW_FILTER_RD;
+			if (readl(base + offset) != expected)
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool t8103_pmp_dcs_bw_counting(void __iomem *dcs)
+{
+	u32 enabled = readl(dcs + PMP_DCS_ENABLE);
+
+	return enabled != U32_MAX &&
+	       (enabled & PMP_DCS_BW_MASK) == PMP_DCS_BW_MASK &&
+	       readl(dcs + PMP_DCS_CONTROL) == PMP_DCS_CONTROL_VAL &&
+	       t8103_pmp_dcs_bw_slots_match(dcs, true);
+}
+
+static int t8103_pmp_dcs_bw_program(void __iomem *dcs, u32 keep_enabled)
+{
+	void __iomem *base = dcs + PMP_DCS_BW_SELECTOR;
+
+	writel(keep_enabled & ~PMP_DCS_BW_MASK, dcs + PMP_DCS_ENABLE);
+	writel(PMP_DCS_BW_TRANSFER, base);
+	writel(PMP_DCS_BW_FILTER_RD, base + PMP_DCS_BW_FILTER_OFF);
+	writel(PMP_DCS_BW_TRANSFER, base + PMP_DCS_BW_STRIDE);
+	writel(PMP_DCS_BW_FILTER_WR, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);
+	if (!t8103_pmp_dcs_bw_slots_match(dcs, true))
+		goto fail;
+
+	writel(PMP_DCS_CONTROL_VAL, dcs + PMP_DCS_CONTROL);
+	writel(keep_enabled | PMP_DCS_BW_MASK, dcs + PMP_DCS_ENABLE);
+	if (!t8103_pmp_dcs_bw_counting(dcs))
+		goto fail;
+
+	return 0;
+
+fail:
+	writel(keep_enabled & ~PMP_DCS_BW_MASK, dcs + PMP_DCS_ENABLE);
+	writel(0, base);
+	writel(0, base + PMP_DCS_BW_FILTER_OFF);
+	writel(0, base + PMP_DCS_BW_STRIDE);
+	writel(0, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);
+	if (!(keep_enabled & ~PMP_DCS_BW_MASK))
+		writel(0, dcs + PMP_DCS_CONTROL);
+	return -EIO;
+}
+
+static int t8103_pmp_dcs_bw_enable(struct t8103_pmp *p)
+{
+	int ret;
+
+	if (!p->dcs)
+		return 0;
+
+	if (t8103_pmp_dcs_bw_counting(p->dcs)) {
+		p->dcs_bw_active = true;
+		return 0;
+	}
+
+	/* Leave counters alone if another owner already configured them. */
+	if (readl(p->dcs + PMP_DCS_ENABLE) || readl(p->dcs + PMP_DCS_CONTROL) ||
+	    !t8103_pmp_dcs_bw_slots_match(p->dcs, false))
+		return -EBUSY;
+
+	ret = t8103_pmp_dcs_bw_program(p->dcs, 0);
+	if (ret)
+		return ret;
+
+	p->dcs_bw_active = true;
+	p->dcs_bw_owned = true;
+	return 0;
+}
+
+static int t8103_pmp_dcs_bw_restore(struct t8103_pmp *p)
+{
+	u32 enabled;
+
+	if (!p->dcs || !p->dcs_bw_active)
+		return 0;
+
+	if (t8103_pmp_dcs_bw_counting(p->dcs))
+		return 0;
+
+	enabled = readl(p->dcs + PMP_DCS_ENABLE);
+	if (enabled == U32_MAX)
+		return -EIO;
+
+	/*
+	 * After SLP_DDR=0 deep sleep, sleep-t8103 restores DCS_ENABLE while
+	 * DCS_CONTROL and the slot selectors reset to zero. Reprogram them
+	 * only if they are idle so another owner's configuration is untouched.
+	 */
+	if (readl(p->dcs + PMP_DCS_CONTROL) ||
+	    !t8103_pmp_dcs_bw_slots_match(p->dcs, false))
+		return -EBUSY;
+
+	return t8103_pmp_dcs_bw_program(p->dcs, enabled & ~PMP_DCS_BW_MASK);
+}
+
+static void t8103_pmp_dcs_bw_disable(void *data)
+{
+	struct t8103_pmp *p = data;
+	void __iomem *base;
+	u32 enabled;
+
+	if (!p->dcs || !p->dcs_bw_owned)
+		return;
+
+	p->dcs_bw_owned = false;
+	p->dcs_bw_active = false;
+
+	enabled = readl(p->dcs + PMP_DCS_ENABLE);
+	if (enabled == U32_MAX ||
+	    readl(p->dcs + PMP_DCS_CONTROL) != PMP_DCS_CONTROL_VAL ||
+	    !t8103_pmp_dcs_bw_slots_match(p->dcs, true))
+		return;
+
+	base = p->dcs + PMP_DCS_BW_SELECTOR;
+	writel(enabled & ~PMP_DCS_BW_MASK, p->dcs + PMP_DCS_ENABLE);
+	enabled = readl(p->dcs + PMP_DCS_ENABLE);
+	if (enabled & PMP_DCS_BW_MASK)
+		return;
+
+	writel(0, base);
+	writel(0, base + PMP_DCS_BW_FILTER_OFF);
+	writel(0, base + PMP_DCS_BW_STRIDE);
+	writel(0, base + PMP_DCS_BW_STRIDE + PMP_DCS_BW_FILTER_OFF);
+	if (!enabled)
+		writel(0, p->dcs + PMP_DCS_CONTROL);
+}
+
+static int t8103_pmp_setup_dcs_bw(struct t8103_pmp *p)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "apple,t8103-mcc");
+	struct resource res;
+	int ret;
+
+	if (!np || !of_device_is_available(np) ||
+	    of_address_to_resource(np, 2, &res) ||
+	    resource_size(&res) < PMP_DCS_MAP_SIZE) {
+		dev_warn(p->dev,
+			 "DCS0 aperture unavailable; leaving bandwidth counters untouched\n");
+		return 0;
+	}
+
+	p->dcs = ioremap_np(res.start, PMP_DCS_MAP_SIZE);
+	if (!p->dcs)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(p->dev, t8103_pmp_unmap_dcs, (void __force *)p->dcs);
+	if (ret)
+		return ret;
+
+	ret = t8103_pmp_dcs_bw_enable(p);
+	if (ret) {
+		dev_warn(p->dev, "cannot enable DCS0 bandwidth counters for PMP: %d\n", ret);
+		return 0;
+	}
+
+	if (p->dcs_bw_owned) {
+		ret = devm_add_action_or_reset(p->dev, t8103_pmp_dcs_bw_disable, p);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -703,6 +914,10 @@ static int t8103_pmp_resume_early(struct device *dev)
 		return ret;
 	}
 
+	ret = t8103_pmp_dcs_bw_restore(p);
+	if (ret)
+		dev_warn(dev, "failed to restore DCS0 bandwidth counters across wake: %d\n", ret);
+
 	p->rx_held = false;
 	ret = apple_rtkit_sleep_return(p->rtk, p->asc + ASC_CPU_CONTROL);
 	if (ret) {
@@ -769,6 +984,10 @@ static int t8103_pmp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EBUSY, "PMP CPU already running (ctl=%#x)\n", ctl);
 
 	ret = t8103_pmp_setup_shared(pdev, p);
+	if (ret)
+		return ret;
+
+	ret = t8103_pmp_setup_dcs_bw(p);
 	if (ret)
 		return ret;
 
