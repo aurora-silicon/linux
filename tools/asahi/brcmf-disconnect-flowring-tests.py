@@ -294,6 +294,12 @@ static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *c, const struct brcmf
 	return notify_nonetwork;
 }
 static bool brcmf_is_apmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ap; }
+/* brcmf-old-link-tests.py covers the link an earlier join left. */
+static bool brcmf_is_old_link_event(struct brcmf_cfg80211_vif *v, const struct brcmf_event_msg *e)
+{
+	(void)v; (void)e;
+	return false;
+}
 static bool brcmf_is_ibssmode(struct brcmf_cfg80211_vif *v) { (void)v; return notify_ibss; }
 static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) { (void)v; return false; }
 static s32 brcmf_notify_connect_status_ap(struct brcmf_cfg80211_info *c, struct net_device *d,
