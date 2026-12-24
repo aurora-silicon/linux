@@ -252,6 +252,27 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 }
 
 /*
+ * Whether an -ENODATA sample only means that there was no reading yet.
+ *
+ * Right after a bind the hold has no last reading, and every sensor can be dark
+ * because its cluster is power-gated. That is a failed sensor only once it
+ * lasts APPLE_PMP_GATED_HOLD_NS, as for a hold while the CPUs work. Call this
+ * for every raw sample. *@by_ns is when the wait ends, 0 before the first
+ * sample since the bind. A reading or any other error ends the wait for good.
+ *
+ * This is only for reporting: the sample is still an error to the policy, which
+ * keeps the CPUs and the GPU at their floor.
+ */
+static inline bool apple_pmp_first_pending(u64 *by_ns, int ret, u64 now)
+{
+	if (ret != -ENODATA)
+		*by_ns = now;
+	else if (!*by_ns)
+		*by_ns = now + APPLE_PMP_GATED_HOLD_NS;
+	return now < *by_ns;
+}
+
+/*
  * Whether a zone disable comes from the thermal core giving up on the sensor.
  * thermal_zone_broken_disable() runs in the task whose temperature read just
  * failed, inside that same update, and the core's updates that back off and

@@ -29,11 +29,12 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
+const SPLIT_EMPTY_TILES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SPLIT_EMPTY_TILES;
 /// Render flags every tier takes before capability checks (stock g16/command.rs:573-592,
 /// g17/command.rs:65-72).
 const BASE_RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES;
 /// Render flags every SKSM tier takes.
-const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT;
+const RENDER_FLAGS: u32 = BASE_RENDER_FLAGS | MESH_OUTPUT | SPLIT_EMPTY_TILES;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -162,9 +163,10 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                let scratch = if spec.is_tier3() { VERTEX_SCRATCH } else { 0 };
+                /* Tier 3 has its own render encoder, which doesn't know SPLIT_EMPTY_TILES. */
+                let tier = if spec.is_tier3() { VERTEX_SCRATCH } else { SPLIT_EMPTY_TILES };
                 (
-                    BASE_RENDER_FLAGS | mesh | clustering | scratch,
+                    BASE_RENDER_FLAGS | mesh | clustering | tier,
                     as_build | NO_QUERY_ACCESS | visible,
                 )
             }
@@ -225,6 +227,12 @@ impl RenderLimits {
             limits.g18_compute_dir_lanes = dir_lanes;
         }
         limits
+    }
+
+    /// Render packets take `DRM_AURORA_RENDER_SPLIT_EMPTY_TILES`
+    /// (`DRM_AURORA_FEAT_SPLIT_EMPTY_TILES`).
+    pub(crate) fn takes_split_empty_tiles(&self) -> bool {
+        self.render_flags & SPLIT_EMPTY_TILES != 0
     }
 
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {

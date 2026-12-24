@@ -52,7 +52,8 @@ pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
 pub(crate) enum QuotaKind {
     /// A user ASID, held by a VM from its first queue to its last (`vm::AsidBinding`).
     Vm,
-    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue.
+    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue, or
+    /// by the Classic pipe that a VM's queues share once the queue that opened it is gone.
     Queue,
     /// An SKSM render graph (one `(TA, FS)` QID pair), held by a queue.
     SksmRenderGraph,
@@ -688,6 +689,10 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         }
+        if render_limits.takes_split_empty_tiles() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_SPLIT_EMPTY_TILES);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
             args.feat_compat |= u64::from(
@@ -1236,7 +1241,8 @@ impl AuroraFile {
             args.render_scs_layout,
         )?;
         let vm = file.inner().find_vm(args.vm_id)?;
-        /* The queue holds this claim for its compute QID; a quarantine takes it over. */
+        /* The queue holds this claim for its compute QID; a quarantine, or a pipe that the VM's
+         * other queues still share, takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
         let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;

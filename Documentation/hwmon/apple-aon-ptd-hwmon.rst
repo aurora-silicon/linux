@@ -5,8 +5,8 @@ Kernel driver apple-aon-ptd-hwmon
 
 Supported hardware
 
-    * Apple MacBook Pro 16-inch (M4 Pro, J616s, T6041)
-    * Apple MacBook Air 15-inch (M5, J815, T8142)
+    * Macs with an M4 (T8132, T6040, T6041), M5 (T8142, T6050) or M6 (T8152)
+      chip whose device tree has one of the record properties below
 
 Description
 -----------

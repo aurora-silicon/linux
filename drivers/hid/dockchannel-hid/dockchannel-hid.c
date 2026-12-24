@@ -242,7 +242,7 @@ struct dchid_iface {
 	void *fw_buf;
 	dma_addr_t fw_dma;
 
-	/* Powered off for a firmware-driven sleep: started again after the wake. */
+	/* Powered off for a system sleep: started again after the wake. */
 	bool off_for_sleep;
 	struct work_struct restart_work;
 };
@@ -1298,8 +1298,10 @@ static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
  * the host (kiwi) loses that firmware in a firmware-driven sleep. Its GPIO
  * lines keep their levels, but the chip comes back in its boot state, and the
  * MTP firmware, which keeps running, reports it as crashed after the wake.
- * Nothing in the MTP sends the firmware again. Such an interface, once started,
- * is powered off for the sleep and started again after the wake.
+ * Nothing in the MTP sends the firmware again. In suspend-to-idle it keeps its
+ * firmware and keeps sending frames, and each one wakes a CPU. Such an
+ * interface, once started, is powered off for either sleep and started again
+ * after the wake.
  */
 static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
 {
@@ -1307,7 +1309,7 @@ static bool dchid_needs_restart_after_sleep(struct dchid_iface *iface)
 	       completion_done(&iface->ready);
 }
 
-/* The start sequence of dchid_open(), run again after a firmware-driven sleep. */
+/* The start sequence of dchid_open(), run again after a system sleep. */
 static void dchid_restart_work(struct work_struct *work)
 {
 	struct dchid_iface *iface = container_of(work, struct dchid_iface, restart_work);
@@ -2791,9 +2793,9 @@ static void dchid_send_sleep_reports(struct dockchannel_hid *dchid)
 }
 
 /*
- * Power off, through the MTP, each interface that a firmware-driven sleep
- * leaves without its firmware (see dchid_needs_restart_after_sleep()), and
- * mark it for a restart after the wake.
+ * Power off, through the MTP, each interface that should not run through a
+ * system sleep (see dchid_needs_restart_after_sleep()), and mark it for a
+ * restart after the wake.
  */
 static void dchid_power_off_for_sleep(struct dockchannel_hid *dchid)
 {
@@ -2843,8 +2845,10 @@ static int dockchannel_hid_suspend(struct device *dev)
 		if (ret)
 			goto unwind;
 	}
-	if (pm_suspend_via_firmware()) {
+	/* Not for hibernation, whose freeze and poweroff also come here. */
+	if (pm_suspend_in_progress())
 		dchid_power_off_for_sleep(dchid);
+	if (pm_suspend_via_firmware()) {
 		dchid_send_sleep_reports(dchid);
 		/* A firmware that doesn't answer isn't a reason to stay awake. */
 		ret = dchid_host_state(dchid, HOST_STATE_SLEEP);

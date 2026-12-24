@@ -22,6 +22,8 @@ MUTATIONS = {
     "mbox-lost-ignored": ("apple_sleep_deep_vetoed", "READ_ONCE(s->mbox_lost)", "false"),
     # SoCs that require apple_sep skip the pre-freeze deep veto while unbound.
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
+    # An internal panel that was not handed over goes dark in a deep sleep all the same.
+    "panel-ignored": ("sleep_panel_refuses", "apple_sleep_panel_not_handed_over()", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
     # A restore over a kernel whose buffers the enclave holds.
@@ -80,6 +82,7 @@ functions |= {
         "apple_sleep_deep_veto_drop",
         "devm_apple_sleep_deep_veto",
         "apple_sleep_driver_vetoes_deep",
+        "sleep_panel_refuses",
         "apple_sleep_deep_vetoed",
     )
 }
@@ -127,6 +130,9 @@ body = re.search(
 )
 assert body and ".deep_vetoed = t6041_sleep_deep_vetoed," in body[1], "t6041_sleep_ops"
 assert "return apple_sleep_driver_vetoes_deep(" in function(t6041, "t6041_sleep_deep_vetoed")
+# It asks for the panel too, and again for a sleep that doesn't go through pm_suspend().
+for name in ("t6041_sleep_deep_vetoed", "t6041_sleep_begin"):
+    assert "if (apple_sleep_panel_not_handed_over()) {" in function(t6041, name), name
 
 # Only a port that a deep sleep takes down, and whose own driver stops it, asks.
 assert re.search(

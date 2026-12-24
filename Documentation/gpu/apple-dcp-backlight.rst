@@ -38,8 +38,10 @@ asynchronous registration could otherwise win the race.
 
 ``brightness`` is the requested restore target. ``actual_brightness`` is the
 last completed commanded level, initially the inherited/default estimate. This
-is not a photometric measurement. Updates step immediately; no kernel fade or
-initial-brightness/blank-level override is introduced.
+is not a photometric measurement. A new level for a lit panel fades in over
+250 ms. Blanking and unblanking step at once, and so do all changes on the M4
+(T8132) panel and with firmware 14.7. No initial-brightness or blank-level
+override is introduced.
 
 Queue and lifetime contract
 ---------------------------

@@ -314,7 +314,7 @@ static void hibernation_backstop_arm(const char *when)
 		pr_err("%s backstop not armed (%d); continuing\n", when, error);
 }
 
-static void hibernation_backstop_disarm(void)
+void hibernation_backstop_disarm(void)
 {
 	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
 
@@ -857,17 +857,16 @@ int hibernation_restore(int platform_mode)
 {
 	int error;
 
+	/*
+	 * Arm the backstop before dpm_suspend_start() so a hang inside
+	 * PMSG_QUIESCE still triggers a hardware reset; apple_wdt_freeze()
+	 * leaves an active hibernation backstop ticking across the jump.
+	 */
+	hibernation_backstop_arm("restore");
 	pm_prepare_console();
 	console_suspend_all();
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
-		/*
-		 * Arm the backstop once the devices are quiesced (so no driver
-		 * callback stops it) and the image is in memory. It runs on
-		 * across the jump, so a hang in the restore then resets the
-		 * machine within its bound.
-		 */
-		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -1248,9 +1247,9 @@ int hibernate(void)
 	hibernate_release();
  Unlock:
 	/*
-	 * Back in the running system: the image was not written or this is a
-	 * test resume. After a real restore the watchdog's restore callback
-	 * has already disarmed the backstop.
+	 * Back in the running system: disarm any still-armed hibernation
+	 * backstop (from a failed write, test resume, or a real restore where
+	 * apple_wdt_restore() kept it armed through PM_POST_HIBERNATION).
 	 */
 	hibernation_backstop_disarm();
 	unlock_system_sleep(sleep_flags);
