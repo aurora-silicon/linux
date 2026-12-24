@@ -352,6 +352,7 @@ TESTS = r'''
 enum outcome { LIGHT, DEEP, REFUSED };
 static const char *const outcomes[] = { "light", "deep", "refused" };
 static struct usb_device hub, disk;
+static unsigned resets, usb2_lost;
 static struct usb_host_bos *old_hub_bos;
 static void (*after_prepare)(void);
 static bool failed, any_failed;
@@ -385,7 +386,9 @@ static void plug_hub(bool open)
     D.desktop_external = true;
     D.dev = &glue_dev; D.active_typec_route = &R; R.phy_powered = false; dp_phy.count = 0;
     old_hub_bos = NULL;
-    device_init(&hub, USB_CLASS_HUB, 0x0bda, 0x5423, NULL);
+    device_init(&usb2_hub, USB_CLASS_HUB, 0x0bda, 0x5423, NULL);
+    device_init(&hub, USB_CLASS_HUB, 0x0bda, 0x0423, NULL);
+    resets = usb2_lost = 0;
     device_init(&disk, 0, 0x04e8, 0x61f5, "S5SY");
     dwc3_apple_start_after_sleep(&A, DWC3_APPLE_HOST);
     lost = 0; after_prepare = NULL;
@@ -425,6 +428,9 @@ static void display_suspend(void)
 /* A hub that comes up again gives the devices behind it their own comparison. */
 static void usb_reset_resume(void)
 {
+    resets++;
+    if (descriptors_changed(&usb2_hub, &usb2_hub.now, NULL))
+        usb2_lost++;
     if (descriptors_changed(&hub, &hub.now, old_hub_bos) || descriptors_changed(&disk, &disk.now, NULL))
         lost++;
 }
@@ -562,7 +568,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..17");
+    puts("TAP version 13\n1..18");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -819,6 +825,35 @@ int main(void)
     check_dock_half(0x0423, 31, true);
     check_dock_half(0x5423, 41, true);
     result(17, "a matching buffer cannot mask incomplete dock configuration reads");
+    /* Two light prepares before the first deep wake, with and without a vendor change. */
+    s2idle_stop = true;
+    for (int cached = 0; cached < 2; cached++) {
+        plug_hub(true);
+        if (cached)
+            hub.descriptor.idVendor = usb2_hub.descriptor.idVendor = 0x0b00;
+        hub.now.idVendor = usb2_hub.now.idVendor = 0x0b00;
+        A.sleep_deep = false;
+        for (int i = 0; i < 2; i++)
+            if (dwc3_apple_sleep_prepare_work(&A) || A.sleep_stopped ||
+                A.dwc.xhci != &xhci || lost || resets)
+                failed = true;
+        for (unsigned i = 1; i <= 63; i++) {
+            check("paired dock hubs", mac_sleep(i & 1), DEEP, 0);
+            if (resets != i || usb2_lost)
+                failed = true;
+        }
+        /* Only the SuperSpeed hub has the disk downstream. */
+        usb2_hub.now_config.desc.bConfigurationValue = 2;
+        check("USB2 hub changed", mac_sleep(false), DEEP, 0);
+        if (usb2_lost != 1)
+            failed = true;
+        usb2_hub.now_config.desc.bConfigurationValue = 1;
+        hub.now_config.desc.bConfigurationValue = 2;
+        check("USB3 hub changed", mac_sleep(true), DEEP, 1);
+        if (usb2_lost != 1 || resets != 65)
+            failed = true;
+    }
+    result(18, "both dock hubs survive repeated resets and detect independent changes");
     return any_failed;
 }
 '''
@@ -924,6 +959,10 @@ def main():
                                 "\treturn __t6040_can_sleep_in_place(tphy, false);\n}\n",
                                 "not ok 1 "),
         "hub-id-is-another-hub": ("\t\tsame.idVendor = new->idVendor;", "\t\t;", "not ok 1 "),
+        "skip-reset": ("usb_reset_resume();", "(void)0;", "not ok 18 "),
+        "ignore-usb2-config": ("memcmp(buf, udev->rawdescriptors[index], old_length)",
+                               "udev->descriptor.idProduct != 0x5423 && "
+                               "memcmp(buf, udev->rawdescriptors[index], old_length)", "not ok 18 "),
         "short-device": ("memcmp(&same, new, sizeof(same))",
                          "memcmp(&same, new, sizeof(same) - 1)", "not ok 15 "),
         "accept-short": ("if (length != old_length)", "if (length < 0)", "not ok 17 "),
