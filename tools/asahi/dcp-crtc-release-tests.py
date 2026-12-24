@@ -50,8 +50,7 @@ ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prep
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
-         'dcp_typec_clamshell_move'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]

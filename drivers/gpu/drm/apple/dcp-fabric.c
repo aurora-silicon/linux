@@ -7483,13 +7483,6 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp)
 	}
 }
 
-int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
-{
-	guard(mutex)(&dcp_typec_fabric_lock);
-	return enabled ? dcp_dptx_connect_oob(pdev, 0) :
-			 dcp_dptx_disconnect_oob(pdev, 0);
-}
-
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 #include "dcp-fabric-topology-test.c"
 #include "dcp-fabric-pmp-test.c"

@@ -1096,7 +1096,6 @@ bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 swap_id)
 	if (!READ_ONCE(dcp->peer_owner) || READ_ONCE(dcp->active_typec_route))
 		return false;
 	WRITE_ONCE(dcp->last_swap_id, swap_id);
-	WRITE_ONCE(dcp->have_swap_complete, true);
 	if (!dcp->peer_complete_logged) {
 		dcp->peer_complete_logged = true;
 		dev_info(dcp->dev, "peer pipe completed swap %u\n", swap_id);
