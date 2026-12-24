@@ -668,15 +668,6 @@ fn validate_render_entry(
         return Err(EINVAL);
     }
     check_geometry(cmd, cfg.num_clusters, cfg.gpu_generation)?;
-    // Timestamp copies are reserved for another runtime. No copy
-    // feature is advertised, and zero handles do not waive MBZ offsets.
-    if cmd
-        .ts_frag_end_copies
-        .iter()
-        .any(|ts| ts.handle != 0 || ts.offset != 0)
-    {
-        return Err(EINVAL);
-    }
     // Never discard unflagged high words, nor accept the flag without them.
     if cmd.flags & RSRC_SPEC_HI != 0 && entry.payload.len() < RSRC_SPEC_HI_MIN {
         return Err(EINVAL);
@@ -711,13 +702,6 @@ fn validate_compute_entry(
             cmd.cdm_ctrl_stream_end - cmd.cdm_ctrl_stream_base,
             range,
         )
-    {
-        return Err(EINVAL);
-    }
-    if cmd
-        .ts_end_copies
-        .iter()
-        .any(|ts| ts.handle != 0 || ts.offset != 0)
     {
         return Err(EINVAL);
     }
@@ -1675,6 +1659,7 @@ impl ParsedStream {
                     render.timestamp_outputs = crate::timestamp::Destinations::resolve_aligned(
                         objects,
                         &[render.cmd.ts_vtx, render.cmd.ts_frag],
+                        &render.cmd.ts_frag_end_copies,
                     )?;
                     (RENDER, [render.cmd.prior_vdm, render.cmd.prior_cdm])
                 }
@@ -1682,6 +1667,7 @@ impl ParsedStream {
                     compute.timestamp_outputs = crate::timestamp::Destinations::resolve_aligned(
                         objects,
                         &[compute.cmd.ts],
+                        &compute.cmd.ts_end_copies,
                     )?;
                     (COMPUTE, [compute.cmd.prior_vdm, compute.cmd.prior_cdm])
                 }

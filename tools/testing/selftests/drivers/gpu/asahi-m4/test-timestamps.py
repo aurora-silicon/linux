@@ -2,8 +2,22 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Exercise actual shared timestamp stores and G16 retirement publication with host memory."""
 from common import kernel_root, output_dir, rustc
+import argparse
+import re
 import subprocess
 
+# Each mutation breaks one rule of the end timestamp copies; the suite must fail on every one.
+MUTATIONS = {
+    'drop-copy-fanout': ('copy.write(end, frequency_hz);', 'let _ = (copy, end);'),
+    'wrong-end-slot': ('last_end: 2 * timestamps.len() - 1,', 'last_end: 2 * timestamps.len() - 2,'),
+    'copies-not-outputs': (' && self.copies.is_empty()', ''),
+    'allow-zero-handle-offset': ('.any(|copy| copy.handle == 0 && copy.offset != 0)', '.any(|_| false)'),
+    'allow-misaligned-copy': ('Destination::resolve(objects, copy, true)?', 'Destination::resolve(objects, copy, false)?'),
+    'allow-out-of-bounds-copy': ('if end > size {', 'if !aligned && end > size {'),
+}
+options = argparse.ArgumentParser(description=__doc__)
+options.add_argument('--mutation', choices=sorted(MUTATIONS))
+args = options.parse_args()
 root = kernel_root()
 out = output_dir()
 backend = root / 'drivers/gpu/drm/asahi'
@@ -21,7 +35,12 @@ def function(source, marker):
 
 mmu = (backend / 'mmu.rs').read_text()
 shared = (backend / 'timestamp.rs').read_text()
+if args.mutation:
+    before, after = MUTATIONS[args.mutation]
+    assert shared.count(before) == 1, args.mutation
+    shared = shared.replace(before, after)
 poll = (backend / 'g16/poll.rs').read_text()
+command = (backend / 'g16/command.rs').read_text()
 obj = (backend / 'g16/object.rs').read_text()
 assert 'TimestampMapping' not in mmu and 'timestamp_mapping' not in mmu
 assert 'TimestampMapping' not in shared and 'timestamp_mapping' not in shared
@@ -33,10 +52,11 @@ cpu_ctor = function(shared, 'pub(crate) fn cpu(')
 dest_resolve = function(shared, 'fn resolve(')
 write = function(shared, 'fn write(&self, ticks: u64, frequency_hz: u64)')
 checked_offset = function(shared, 'fn checked_offset(')
-resolve_aligned = function(shared, 'pub(crate) fn resolve_aligned(')
-resolve_unaligned = function(shared, 'pub(crate) fn resolve_unaligned(')
-resolve_inner = function(shared, 'fn resolve_inner(')
-publish = function(shared, 'pub(crate) fn publish(&self, ticks: [u64; 4], frequency_hz: u64)')
+# The whole prepared-destination type, with both backends configured.
+destinations = '\n'.join(re.sub(r'^\s*#\[cfg\(.*\)\]\n', '', function(shared, marker), flags=re.M)
+                         for marker in ('pub(crate) struct Destinations {', 'impl Destinations {'))
+prepare = function(command, 'pub(crate) fn prepare(')
+assert '&render.cmd.ts_frag_end_copies,' in prepare and '&compute.cmd.ts_end_copies,' in prepare
 retire = function(poll, 'fn publish_timestamps(&self, flight: &Flight, claims: &super::slots::Claims)')
 compute_ticks = function(poll, 'fn compute_ticks(&self, unit: &super::slots::ComputeSlot)')
 unit_ticks = function(poll, 'fn unit_ticks(')
@@ -249,6 +269,15 @@ mod xarray {
     }
 }
 type KBox<T> = T;
+const GFP_KERNEL: u32 = 0;
+#[derive(Default)]
+struct KVec<T>(Vec<T>);
+impl<T> KVec<T> {
+    const fn new() -> Self { Self(Vec::new()) }
+    fn with_capacity(capacity: usize, _flags: u32) -> Result<Self> { Ok(Self(Vec::with_capacity(capacity))) }
+    fn push(&mut self, value: T, _flags: u32) -> Result { self.0.push(value); Ok(()) }
+}
+impl<T> Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
 
 struct Destination {
     buffer: Arc<Bound>,
@@ -258,15 +287,10 @@ impl Destination {
     __DEST_RESOLVE__
     __WRITE__
 }
-struct Destinations([Option<Destination>;4]);
-impl Destinations {
-    fn is_empty(&self)->bool{self.0.iter().all(Option::is_none)}
-    fn iter(&self)->core::slice::Iter<'_,Option<Destination>>{self.0.iter()}
-    __RESOLVE_ALIGNED__
-    __RESOLVE_UNALIGNED__
-    __RESOLVE_INNER__
-    __PUBLISH__
-}
+__DESTINATIONS__
+type Stamp = uapi::drm_asahi_timestamp;
+const UNUSED: [Stamp; 8] = [Stamp { handle: 0, offset: 0 }; 8];
+const NO_STAGE: uapi::drm_asahi_timestamps = uapi::drm_asahi_timestamps { start: UNUSED[0], end: UNUSED[0] };
 
 fn backing_sized(words: usize, flags: u32) -> Arc<Backing> {
     let mut vec = Vec::with_capacity(words);
@@ -301,7 +325,7 @@ fn destination(memory:&Arc<Backing>,offset:usize)->Destination{
     Destination { buffer: Arc::new(Bound(buf)), offset }
 }
 fn outputs(memory:&Arc<Backing>)->Destinations{
-    Destinations(core::array::from_fn(|i|Some(destination(memory,i*8))))
+    Destinations{endpoints:core::array::from_fn(|i|Some(destination(memory,i*8))),..Destinations::empty()}
 }
 fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
 #[test]fn cacheable_queries_are_cleaned_and_every_store_completes_before_publication(){
@@ -346,6 +370,7 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
                     end: uapi::drm_asahi_timestamp { handle: 7, offset: 24 },
                 },
             ],
+            &UNUSED,
         ).unwrap();
         g16.publish([10 + iter, 20 + iter, 30 + iter, 40 + iter], 24_000_000);
         drop(g16);
@@ -381,6 +406,7 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
             start: uapi::drm_asahi_timestamp { handle: 7, offset: 0 },
             end: uapi::drm_asahi_timestamp { handle: 0, offset: 0 },
         }],
+        &UNUSED,
     ).unwrap();
     drop(objects.remove(7));
     assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed), 0);
@@ -446,8 +472,8 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
     });
 }
 #[test]fn absent_endpoints_remain_untouched(){
-    let memory=backing();let mut destinations=Destinations(core::array::from_fn(|_|None));
-    destinations.0[1]=Some(destination(&memory,8));
+    let memory=backing();let mut destinations=Destinations::empty();
+    destinations.endpoints[1]=Some(destination(&memory,8));
     destinations.publish([11,22,33,44],24_000_000);
     assert_eq!(memory.words[0].load(Ordering::Relaxed),u64::MAX);
     assert_eq!(memory.words[1].load(Ordering::Relaxed),expected(22));
@@ -604,11 +630,111 @@ fn resources()->Resources{Resources{
 }
 #[test]fn empty_timestamp_outputs_skip_hardware_cell_reads(){
     let flight=Flight{job:Job{commands:vec![
-        command::Command::Compute(command::Compute{timestamp_outputs:Destinations(core::array::from_fn(|_|None))}),
-        command::Command::Render(command::Render{timestamp_outputs:Destinations(core::array::from_fn(|_|None))}),
+        command::Command::Compute(command::Compute{timestamp_outputs:Destinations::empty()}),
+        command::Command::Render(command::Render{timestamp_outputs:Destinations::empty()}),
     ],resources:Resources{compute:vec![],passes:vec![]}},group:vec![],first:0,count:2,renders:1};
     let claims=slots::Claims{slot:[0;16],slot_count:1,pass:[0,0,0,0]};
     firmware().publish_timestamps(&flight,&claims).unwrap();
+}
+/// Two buffers of a page each, bound as handles 7 and 9.
+fn bound_pair()->(Arc<Backing>,Arc<Backing>,xarray::XArray<file::Object>){
+    let page=mmu::UAT_PGSZ;
+    let (a,b)=(backing_sized(page/8,0),backing_sized(page/8,0));
+    let objects=xarray::XArray::new();
+    objects.insert(7,file::Object::TimestampBuffer(bind_cpu(&a,0..page)));
+    objects.insert(9,file::Object::TimestampBuffer(bind_cpu(&b,0..page)));
+    (a,b,objects)
+}
+fn word(memory:&Backing,offset:u32)->u64{memory.words[offset as usize/8].load(Ordering::Relaxed)}
+fn written(memory:&Backing)->usize{memory.words.iter().filter(|w|w.load(Ordering::Relaxed)!=u64::MAX).count()}
+fn stamp(handle:u32,offset:u32)->Stamp{Stamp{handle,offset}}
+#[test]fn copies_repeat_the_last_stage_end_beside_the_endpoints(){
+    // A render's copies take the fragment end, a compute's the compute end.
+    for (stages,end) in [(2,44),(1,22)] {
+        let (a,b,objects)=bound_pair();
+        let mut timestamps=[NO_STAGE;2];
+        timestamps[stages-1].end=stamp(7,0);
+        let mut copies=UNUSED;
+        // Sparse slots, the same and another buffer, the last word, and one repeated place.
+        copies[0]=stamp(7,64);copies[3]=stamp(9,0);copies[4]=stamp(9,0);copies[7]=stamp(9,16376);
+        let outputs=Destinations::resolve_aligned(Pin::new(&objects),&timestamps[..stages],&copies).unwrap();
+        assert!(!outputs.is_empty());
+        assert_eq!(outputs.copies.len(),4);
+        outputs.publish([11,22,33,44],24_000_000);
+        for (memory,offset) in [(&a,0),(&a,64),(&b,0),(&b,16376)] {
+            assert_eq!(word(memory,offset),expected(end),"stages {stages} offset {offset}");
+        }
+        assert_eq!((written(&a),written(&b)),(2,2));
+    }
+}
+#[test]fn a_command_with_only_copies_has_outputs_in_every_slot(){
+    for slot in 0..8 {
+        let (a,b,objects)=bound_pair();
+        let mut copies=UNUSED;copies[slot]=stamp(9,slot as u32*8);
+        let outputs=Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE],&copies).unwrap();
+        assert!(!outputs.is_empty(),"slot {slot}");
+        outputs.publish([11,22,0,0],24_000_000);
+        assert_eq!(word(&b,slot as u32*8),expected(22));
+        assert_eq!((written(&a),written(&b)),(0,1));
+    }
+    let (a,_b,objects)=bound_pair();
+    let all:[Stamp;8]=core::array::from_fn(|i|stamp(7,i as u32*8));
+    let outputs=Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE;2],&all).unwrap();
+    outputs.publish([11,22,33,44],24_000_000);
+    assert!((0..8).all(|i|word(&a,i*8)==expected(44)));
+    assert_eq!(written(&a),8);
+    // No slot used: no output and no allocation.
+    let none=Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE;2],&UNUSED).unwrap();
+    assert!(none.is_empty()&&none.copies.capacity()==0);
+}
+#[test]fn bad_copy_slots_are_refused_before_anything_is_written(){
+    let (a,b,objects)=bound_pair();
+    for stages in 1..=2 {
+        for slot in 0..8 {
+            for (copy,error) in [
+                (stamp(0,8),EINVAL),(stamp(0,1),EINVAL),(stamp(0,u32::MAX),EINVAL),
+                (stamp(7,1),EINVAL),(stamp(7,4),EINVAL),(stamp(7,16380),EINVAL),
+                (stamp(7,16384),EINVAL),(stamp(7,u32::MAX&!7),EINVAL),(stamp(7,u32::MAX),EINVAL),
+                (stamp(8,0),ENOENT),(stamp(u32::MAX,0),ENOENT),
+            ] {
+                let mut copies=[stamp(9,0);8];copies[slot]=copy;
+                let refused=Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE;2][..stages],&copies);
+                assert_eq!(refused.err(),Some(error),"slot {slot} handle {} offset {}",copy.handle,copy.offset);
+            }
+        }
+    }
+    assert_eq!((written(&a),written(&b)),(0,0));
+    // The refused commands kept no reference: unbinding releases both mappings.
+    for handle in [7,9] { drop(objects.remove(handle)); }
+    for memory in [&a,&b] { assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed),1); }
+}
+#[test]fn copies_keep_an_unbound_buffer_until_the_command_is_dropped(){
+    let (_a,b,objects)=bound_pair();
+    let mut copies=UNUSED;copies[5]=stamp(9,8);
+    let outputs=Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE],&copies).unwrap();
+    drop(objects.remove(9));
+    assert_eq!(b.counters.vunmap_calls.load(Ordering::Relaxed),0);
+    outputs.publish([11,22,0,0],24_000_000);
+    assert_eq!(word(&b,8),expected(22));
+    drop(outputs);
+    assert_eq!(b.counters.vunmap_calls.load(Ordering::Relaxed),1);
+    assert_eq!(b.kernel_mappings.load(Ordering::Relaxed),0);
+}
+#[test]fn retirement_publishes_copy_only_commands_from_their_own_cells(){
+    let (a,b,objects)=bound_pair();
+    let copy=|stages:usize,handle,offset|{let mut copies=UNUSED;copies[2]=stamp(handle,offset);
+        Destinations::resolve_aligned(Pin::new(&objects),&[NO_STAGE;2][..stages],&copies).unwrap()};
+    let compute=|offset|command::Command::Compute(command::Compute{timestamp_outputs:copy(1,7,offset)});
+    let render=|offset|command::Command::Render(command::Render{timestamp_outputs:copy(2,9,offset)});
+    let member=|commands|Job{commands,resources:Resources{compute:vec![],passes:vec![]}};
+    // The oldest job's commands and those of a grouped job, each with its own claimed cells.
+    let flight=Flight{job:Job{commands:vec![compute(0),render(0)],resources:resources()},
+        group:vec![member(vec![compute(8),render(8)])],first:0,count:2,renders:2};
+    let mut slot=[0u8;16];slot[0]=2;slot[1]=1;
+    firmware().publish_timestamps(&flight,&slots::Claims{slot,slot_count:2,pass:[1,2,0,0]}).unwrap();
+    assert_eq!([word(&a,0),word(&a,8)],[expected(60),expected(40)]);
+    assert_eq!([word(&b,0),word(&b,8)],[expected(800),expected(1200)]);
+    assert_eq!((written(&a),written(&b)),(2,2));
 }
 #[test]fn compute_timestamps_come_from_the_uncached_its_pair_on_every_abi(){
     // 26B123 also keeps its internal ticks in the ASC-cached work image, where the host can read
@@ -779,13 +905,16 @@ mod r64_scope {
         assert_eq!(obj.read_calls.get(), 2);
     }
 }
-'''.replace('__BOUND_SIZE__', bound_size).replace('__HOST_OFFSET__', host_offset).replace('__CHECKED_OFFSET__', checked_offset).replace('__CPU_CTOR__', cpu_ctor.replace('crate::cleanup::', 'cleanup::')).replace('__DEST_RESOLVE__', dest_resolve.replace('timestamp.handle.try_into()?', 'usize::try_from(timestamp.handle).map_err(|_| EINVAL)?')).replace('__RESOLVE_ALIGNED__', resolve_aligned).replace('__RESOLVE_UNALIGNED__', resolve_unaligned).replace('__RESOLVE_INNER__', resolve_inner).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()').replace('crate::pgtable::', 'super::pgtable::')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__PUBLISH__', publish).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__UNIT_TICKS__', unit_ticks).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
+'''.replace('__BOUND_SIZE__', bound_size).replace('__HOST_OFFSET__', host_offset).replace('__CHECKED_OFFSET__', checked_offset).replace('__CPU_CTOR__', cpu_ctor.replace('crate::cleanup::', 'cleanup::')).replace('__DEST_RESOLVE__', dest_resolve.replace('timestamp.handle.try_into()?', 'usize::try_from(timestamp.handle).map_err(|_| EINVAL)?')).replace('__DESTINATIONS__', destinations).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()').replace('crate::pgtable::', 'super::pgtable::')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__UNIT_TICKS__', unit_ticks).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
 path = out / 'timestamps-host.rs'
 path.write_text(source)
 subprocess.run(rustc() + ['--edition=2021', '--test', str(path), '-o', str(out / 'timestamps-host')], check=True)
-subprocess.run([str(out / 'timestamps-host')], check=True)
+# A failed assertion is the suite's result, not a crash of this script: a mutation run relies on it.
+status = subprocess.run([str(out / 'timestamps-host')]).returncode
+if status:
+    raise SystemExit(status)
 # The hardware retirement method is the authority; never publish an aborted/error result.
 retirement = function(poll, 'pub(crate) fn retire_oldest(')
 assert retirement.index('self.slots.retire(') < retirement.index('self.publish_timestamps(') < retirement.index('f.job.command_retired(')
 assert 'if result.is_ok() {\n            if let Err(error) = self.publish_timestamps' in retirement
-print('Actual shared stores/conversion and G16 publisher passed; retirement/fence integration still requires hardware tests')
+print('Actual shared stores/conversion, end copies and G16 publisher passed; retirement/fence integration still requires hardware tests')

@@ -346,29 +346,45 @@ impl Destination {
 /// Dropping one releases only buffer references; each buffer defers its own
 /// CPU mapping release on the cleanup queue.
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-pub(crate) struct Destinations([Option<Destination>; 4]);
+pub(crate) struct Destinations {
+    /// Start and end of each stage, in the order of the ticks given to [`Self::publish`].
+    endpoints: [Option<Destination>; 4],
+    /// More places for the last stage's end (`ts_frag_end_copies`, `ts_end_copies`).
+    /// Commands without copies allocate nothing.
+    copies: KVec<Destination>,
+    /// The endpoint that `copies` repeat.
+    last_end: usize,
+}
 
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
 impl Destinations {
     /// Empty placeholder before timestamp destinations are resolved.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) const fn empty() -> Self {
-        Self([None, None, None, None])
+        Self {
+            endpoints: [None, None, None, None],
+            copies: KVec::new(),
+            last_end: 0,
+        }
     }
 
     /// No timestamp is written for this command.
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.endpoints.iter().all(Option::is_none) && self.copies.is_empty()
     }
 
-    /// G16 retains its eight-byte destination alignment and EINVAL contract.
+    /// G16 retains its eight-byte destination alignment and EINVAL contract, for the end
+    /// timestamp copies too.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) fn resolve_aligned(
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
         timestamps: &[uapi::drm_asahi_timestamps],
+        copies: &[uapi::drm_asahi_timestamp; 8],
     ) -> Result<Self> {
-        Self::resolve_inner(objects, timestamps, true)
+        let mut destinations = Self::resolve_inner(objects, timestamps, true)?;
+        destinations.copies = Self::resolve_copies(objects, copies)?;
+        Ok(destinations)
     }
 
     /// G18 keeps module 1134's rule: any in-range offset, ERANGE beyond the buffer.
@@ -388,25 +404,52 @@ impl Destinations {
         if timestamps.is_empty() || timestamps.len() > 2 {
             return Err(EINVAL);
         }
-        let mut destinations = core::array::from_fn(|_| None);
+        let mut endpoints = core::array::from_fn(|_| None);
         for (index, timestamp) in timestamps.iter().enumerate() {
-            destinations[2 * index] = Destination::resolve(objects, timestamp.start, aligned)?;
-            destinations[2 * index + 1] = Destination::resolve(objects, timestamp.end, aligned)?;
+            endpoints[2 * index] = Destination::resolve(objects, timestamp.start, aligned)?;
+            endpoints[2 * index + 1] = Destination::resolve(objects, timestamp.end, aligned)?;
         }
-        Ok(Self(destinations))
+        Ok(Self {
+            endpoints,
+            copies: KVec::new(),
+            last_end: 2 * timestamps.len() - 1,
+        })
+    }
+
+    /// An unused copy slot is all zero: an offset without a handle is refused, not ignored.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    fn resolve_copies(
+        objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        copies: &[uapi::drm_asahi_timestamp; 8],
+    ) -> Result<KVec<Destination>> {
+        if copies
+            .iter()
+            .any(|copy| copy.handle == 0 && copy.offset != 0)
+        {
+            return Err(EINVAL);
+        }
+        let used = copies.iter().filter(|copy| copy.handle != 0).count();
+        let mut resolved = KVec::with_capacity(used, GFP_KERNEL)?;
+        for &copy in copies {
+            if let Some(destination) = Destination::resolve(objects, copy, true)? {
+                resolved.push(destination, GFP_KERNEL)?;
+            }
+        }
+        Ok(resolved)
     }
 
     /// Publish measured timestamps before signalling completion or releasing dependent work.
     pub(crate) fn publish(&self, ticks: [u64; 4], frequency_hz: u64) {
-        for (destination, ticks) in self.iter().zip(ticks) {
+        for (destination, ticks) in self.endpoints.iter().zip(ticks) {
             if let Some(destination) = destination {
                 destination.write(ticks, frequency_hz);
             }
         }
-    }
-
-    fn iter(&self) -> core::slice::Iter<'_, Option<Destination>> {
-        self.0.iter()
+        if let Some(&end) = ticks.get(self.last_end) {
+            for copy in self.copies.iter() {
+                copy.write(end, frequency_hz);
+            }
+        }
     }
 }
 
@@ -438,5 +481,59 @@ mod tests {
         assert_eq!(host_offset(PAGE, PAGE, PAGE - 4), Err(ERANGE));
         assert_eq!(host_offset(PAGE, PAGE, PAGE), Err(ERANGE));
         assert_eq!(host_offset(0, PAGE, usize::MAX - 2), Err(EOVERFLOW));
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn a_g16_stamp_is_aligned_and_inside_the_buffer() {
+        assert_eq!(checked_offset(0, PAGE, true), Ok(0));
+        assert_eq!(checked_offset(PAGE as u64 - 8, PAGE, true), Ok(PAGE - 8));
+        // Misaligned, though inside the buffer.
+        for offset in [1, 4, 7, PAGE as u64 - 12] {
+            assert_eq!(checked_offset(offset, PAGE, true), Err(EINVAL));
+        }
+        // Past the end, up to the largest offset a copy slot can name, and wrapping.
+        for offset in [PAGE as u64, u64::from(u32::MAX) & !7, u64::MAX & !7] {
+            assert_eq!(checked_offset(offset, PAGE, true), Err(EINVAL));
+        }
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn end_timestamp_copy_slots_are_checked() -> Result {
+        let objects = KBox::pin_init(
+            xarray::XArray::<KBox<file::Object>>::new(xarray::AllocKind::Alloc1),
+            GFP_KERNEL,
+        )?;
+        let objects = objects.as_ref();
+        let slot = |handle, offset| uapi::drm_asahi_timestamp { handle, offset };
+        let none = uapi::drm_asahi_timestamps::default();
+        let render = [none, none];
+        let compute = [none];
+
+        // Unused slots leave a command without timestamps, and allocate nothing.
+        let unused = [slot(0, 0); 8];
+        for stages in [&render[..], &compute[..]] {
+            let destinations = Destinations::resolve_aligned(objects, stages, &unused)?;
+            assert!(destinations.is_empty());
+            assert_eq!(destinations.copies.capacity(), 0);
+            assert_eq!(destinations.last_end, 2 * stages.len() - 1);
+        }
+        for index in 0..unused.len() {
+            // An offset without a handle is not an unused slot.
+            let mut copies = unused;
+            copies[index] = slot(0, 8);
+            for stages in [&render[..], &compute[..]] {
+                let refused = Destinations::resolve_aligned(objects, stages, &copies);
+                assert_eq!(refused.err(), Some(EINVAL));
+            }
+            // A handle this file has not bound.
+            copies[index] = slot(1, 0);
+            for stages in [&render[..], &compute[..]] {
+                let refused = Destinations::resolve_aligned(objects, stages, &copies);
+                assert_eq!(refused.err(), Some(ENOENT));
+            }
+        }
+        Ok(())
     }
 }
