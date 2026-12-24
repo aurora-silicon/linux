@@ -125,7 +125,7 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   enum drm_plane_type type,
 				   bool interchange,
 				   bool premultiplied, bool native26,
-				   bool element_geometry);
+				   bool element_geometry, bool rgb_only);
 struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 unsigned long possible_crtcs,
 					 u32 iomfb_surf,
