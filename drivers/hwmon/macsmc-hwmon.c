@@ -1997,6 +1997,11 @@ static int macsmc_hwmon_create_die_sensor(struct macsmc_hwmon *hwmon, const char
 		dev_info(hwmon->dev, "SoC die key %s is not a readable float; ignored\n", key);
 		return -EINVAL;
 	}
+	/* Older M3 trees list Tg0 keys only in apple,soc-die-keys. */
+	if (!strncmp(key, "Tg0", 3) && of_machine_is_compatible("apple,t8122")) {
+		sensor->has_no_data_below = true;
+		sensor->no_data_below = 10000;
+	}
 	snprintf(sensor->label, sizeof(sensor->label), "SoC die %s", key);
 	sensor->attrs = HWMON_T_INPUT | HWMON_T_LABEL;
 	sensor->die = true;
