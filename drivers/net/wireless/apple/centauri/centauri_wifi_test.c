@@ -977,6 +977,79 @@ static void centauri_eht_band_caps_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, data.eht_cap.has_eht);
 }
 
+/* Put a received station frame of 64 bytes in @slot of completion ring 15. */
+static void centauri_test_rx_completion(struct centauri_wifi *wifi, u16 slot,
+					u16 cookie)
+{
+	u8 *entry = wifi->a.window + 0x240000 + slot * 32;
+
+	memset(entry, 0, 32);
+	put_unaligned_le32(12 << 16, entry);
+	put_unaligned_le32(cookie | 64 << 16, entry + 4);
+	put_unaligned_le32(BIT(7), entry + 12);
+}
+
+static struct centauri_wifi *centauri_test_data_alloc(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	struct centauri_wifi *wifi = f->wifi;
+	unsigned int i;
+
+	wifi->a.window = vzalloc(DATA_RX_BUFFER + DATA_RX_SLOTS * 4096);
+	KUNIT_ASSERT_NOT_NULL(test, wifi->a.window);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  centauri_pm_fixture_vfree,
+						  wifi->a.window), 0);
+	for (i = 0; i < ARRAY_SIZE(wifi->a.index); i++)
+		wifi->a.index[i] = i * SZ_1K;
+	skb_queue_head_init(&wifi->rx_gro_queue);
+	/* Every buffer but one is posted, as after the ring is opened. */
+	index_write(wifi, 3, 12, DATA_RX_SLOTS - 1);
+	return wifi;
+}
+
+/* Frames past the queue limit are dropped, and their buffers still go back. */
+static void centauri_rx_queue_limit_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = centauri_test_data_alloc(test);
+	u16 post = DATA_RX_SLOTS - 1;
+	unsigned int processed = 0, i;
+	struct sk_buff_head frames;
+	bool reposted = false;
+
+	__skb_queue_head_init(&frames);
+	wifi->connected = true;
+	set_bit(__LINK_STATE_START, &wifi->netdev->state);
+	for (i = 0; i < DATA_RX_QUEUE_LIMIT - 1; i++) {
+		struct sk_buff *skb = alloc_skb(0, GFP_KERNEL);
+
+		if (!skb)
+			break;
+		skb_queue_tail(&wifi->rx_gro_queue, skb);
+	}
+	KUNIT_EXPECT_EQ(test, i, DATA_RX_QUEUE_LIMIT - 1);
+
+	for (i = 0; i < 3; i++)
+		centauri_test_rx_completion(wifi, i, i + 1);
+	index_write(wifi, 0, 207, 3);
+	index_write(wifi, 1, 12, 3);
+	KUNIT_EXPECT_TRUE(test, drain_rx_ring(wifi, 207, 0x240000, 12, 0x520000,
+					      DATA_RX_BUFFER, &post, &processed,
+					      &reposted, &frames));
+
+	KUNIT_EXPECT_EQ(test, skb_queue_len(&frames), 1);
+	KUNIT_EXPECT_EQ(test, wifi->netdev->stats.rx_dropped, 2);
+	KUNIT_EXPECT_TRUE(test, reposted);
+	KUNIT_EXPECT_EQ(test, wifi->data_rx_reposted, 3);
+	KUNIT_EXPECT_EQ(test, post, 2);
+	KUNIT_EXPECT_EQ(test, index_read(wifi, 2, 207), 3);
+
+	clear_bit(__LINK_STATE_START, &wifi->netdev->state);
+	__skb_queue_purge(&frames);
+	skb_queue_purge(&wifi->rx_gro_queue);
+}
+
 static atomic_t centauri_test_kick_runs;
 
 static void centauri_test_link_worker(struct work_struct *work)
@@ -1074,6 +1147,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_mic_failure_key_test),
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
+	KUNIT_CASE(centauri_rx_queue_limit_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	KUNIT_CASE(centauri_link_poll_delay_test),
 	{}
