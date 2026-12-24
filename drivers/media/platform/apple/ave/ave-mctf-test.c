@@ -1379,6 +1379,17 @@ static void ave_mctf_t6031_26b123_stream0(struct kunit *test)
 						     surf, &f), -EINVAL);
 }
 
+static void ave_mctf_t6034_26b123_stream0(struct kunit *test)
+{
+	const struct ave_mctf_layout *l =
+		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6034_26B123);
+
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	KUNIT_EXPECT_EQ(test, l->stream, 0U);
+	KUNIT_EXPECT_FALSE(test, l->qualified);
+	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6034_26B123));
+}
+
 static struct kunit_case ave_mctf_cases[] = {
 	KUNIT_CASE(ave_mctf_start_image),
 	KUNIT_CASE(ave_mctf_process_frames),
@@ -1395,6 +1406,7 @@ static struct kunit_case ave_mctf_cases[] = {
 	KUNIT_CASE(ave_mctf_input_offset),
 	KUNIT_CASE(ave_mctf_lossless_only_formats),
 	KUNIT_CASE(ave_mctf_t6031_26b123_stream0),
+	KUNIT_CASE(ave_mctf_t6034_26b123_stream0),
 	{}
 };
 

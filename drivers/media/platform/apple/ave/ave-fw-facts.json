@@ -33,6 +33,26 @@
    "text_crc": "0xbe797089"
   },
   {
+   "soc": "t6031",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x134000",
+   "text_crc": "0xd9f7ebdf"
+  },
+  {
+   "soc": "t6034",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x134000",
+   "text_crc": "0xf8a96367"
+  },
+  {
    "soc": "t6040",
    "build": "25G83",
    "text_size": "0x14c000",

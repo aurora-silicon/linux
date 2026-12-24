@@ -53,6 +53,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
 	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T6031_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6031 */
+	AVE_FW_TEXT_CRC_T6034_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T6034 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000 */
@@ -432,17 +433,22 @@ const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,
 
 /*
  * T6034 inherits the T6031 peripheral nodes (compatible = "apple,t6031-ave")
- * but runs a distinct firmware build and device ID. Keep T6034 and any
- * non-T6031 root strictly probe-only.
+ * but runs its own firmware build (CRC f8a96367) and device ID (21). Select
+ * ave_t6034 on T6034 machines, keep ave_t6031 on T6031 machines, and force
+ * any other or ambiguous root (including T6032) onto probe-only ave_m3.
  */
 const struct ave_variant *ave_fw_guard_variant(const struct ave_variant *v,
 					       bool is_t6031_compat,
 					       bool is_t6031_machine,
 					       bool is_t6034_machine)
 {
-	if (is_t6031_compat && (is_t6034_machine || !is_t6031_machine))
-		return &ave_m3;
-	return v;
+	if (!is_t6031_compat)
+		return v;
+	if (is_t6034_machine && !is_t6031_machine)
+		return &ave_t6034;
+	if (is_t6031_machine && !is_t6034_machine)
+		return v;
+	return &ave_m3;
 }
 
 int ave_t6031_engine_index(u64 codec_base)
@@ -503,20 +509,20 @@ int ave_fw_probe(struct ave_dev *ave)
 					    of_machine_is_compatible("apple,t6031") &&
 					    !of_machine_is_compatible("apple,t6032"),
 					    of_machine_is_compatible("apple,t6034"));
-	if (ave->variant == &ave_t6031) {
+	if (ave->variant == &ave_t6031 || ave->variant == &ave_t6034) {
 		struct platform_device *pdev = to_platform_device(dev);
 		struct resource *codec_res =
 			platform_get_resource_byname(pdev, IORESOURCE_MEM, "codec");
 
 		if (!codec_res)
 			return dev_err_probe(dev, -ENODEV,
-					     "missing T6031 codec resource\n");
+					     "missing T6031/T6034 codec resource\n");
 		ret = ave_t6031_check_resources(codec_res->start, ave->n_darts,
 						ave->dart_phys,
 						ave->dart_map_err);
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
-					     "unexpected T6031 engine resources (codec %pa, %u DARTs)\n",
+					     "unexpected T6031/T6034 engine resources (codec %pa, %u DARTs)\n",
 					     &codec_res->start, ave->n_darts);
 		ave->engine_index = ret;
 	}
