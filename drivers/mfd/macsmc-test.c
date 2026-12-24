@@ -25,6 +25,18 @@ struct macsmc_test_context {
 	smc_key last_write_key;
 	size_t last_write_size;
 	u8 last_write_byte;
+	/* The saved lane's outbox, and when an event joins it. */
+	u64 outbox[16];
+	unsigned int outbox_in, outbox_out;
+	u32 event_at_key;
+	bool event_before_idle, event_behind_idle;
+	/* RTKit took an event out of it. */
+	bool event;
+	int idle_result;
+	/* Sleeps ended for an event that was read. */
+	unsigned int ended;
+	/* The wait for a quiet port: its steps, and up to which one events come. */
+	unsigned int steps, busy_steps;
 };
 
 #define MACSMC_TEST_AP_IDLE	0
@@ -85,6 +97,12 @@ static int macsmc_test_init(struct kunit *test)
 	kunit_activate_static_stub(test, apple_smc_cmd_locked, macsmc_test_command);
 	kunit_activate_static_stub(test, apple_smc_read_sram, macsmc_test_read_sram);
 	return 0;
+}
+
+static void macsmc_test_exit(struct kunit *test)
+{
+	/* Some tests end between the sleep notice and the wake. */
+	apple_sleep_set_smc_look(NULL, NULL);
 }
 
 static void macsmc_value_test(struct kunit *test)
@@ -1351,6 +1369,333 @@ static void macsmc_write_noirq_polled_refcount_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->smc.polled_count, 0U);
 }
 
+static const struct apple_sleep_smc_policy macsmc_test_saved_policy = { .pmvc = 0x101 };
+
+#define MACSMC_TEST_PORT_EVENT	(FIELD_PREP(SMC_DATA, 0x72030100) | SMC_MSG_NOTIFICATION)
+
+static void macsmc_test_saved_put(struct macsmc_test_context *ctx, u64 msg)
+{
+	/* Interrupts are off here: no assertion, which would end the thread. */
+	KUNIT_EXPECT_LT(kunit_get_current_test(), ctx->outbox_in, ARRAY_SIZE(ctx->outbox));
+	if (ctx->outbox_in < ARRAY_SIZE(ctx->outbox))
+		ctx->outbox[ctx->outbox_in++] = msg;
+}
+
+static int macsmc_test_saved_recv(struct apple_smc *smc)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	if (ctx->outbox_out == ctx->outbox_in)
+		return 0;
+	/* RTKit keeps what the early handler doesn't take, and remembers that it did. */
+	if (!apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT, ctx->outbox[ctx->outbox_out++]))
+		ctx->event = true;
+	return 1;
+}
+
+static int macsmc_test_saved_send(struct apple_smc *smc, u64 msg)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
+		ctx->seen[ctx->seen_count++] = FIELD_GET(SMC_DATA, msg);
+	if (ctx->event_at_key == FIELD_GET(SMC_DATA, msg))
+		macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	macsmc_test_saved_put(ctx, FIELD_PREP(SMC_ID, FIELD_GET(SMC_ID, msg)));
+	return 0;
+}
+
+static int macsmc_test_saved_ap_idle(struct apple_smc *smc, u64 *sent, u64 *ack)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
+		ctx->seen[ctx->seen_count++] = MACSMC_TEST_AP_IDLE;
+	*sent = 1;
+	if (ctx->event_before_idle)
+		ctx->event = true;
+	if (ctx->idle_result)
+		return ctx->idle_result;
+	*ack = 2;
+	if (ctx->event_behind_idle)
+		macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	return 0;
+}
+
+static bool macsmc_test_saved_event(struct apple_smc *smc)
+{
+	return container_of(smc, struct macsmc_test_context, smc)->event;
+}
+
+/* A held scope with the policy's notice still to come, as the sleep driver's .enter finds it. */
+static struct apple_smc *macsmc_test_saved_scope(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	if (!smc->dev) {
+		macsmc_test_attach_dev(test, ctx);
+		kunit_activate_static_stub(test, apple_smc_saved_recv, macsmc_test_saved_recv);
+		kunit_activate_static_stub(test, apple_smc_saved_send, macsmc_test_saved_send);
+		kunit_activate_static_stub(test, apple_smc_saved_ap_idle,
+					   macsmc_test_saved_ap_idle);
+		kunit_activate_static_stub(test, apple_smc_saved_event, macsmc_test_saved_event);
+	}
+	smc->boot_stage = APPLE_SMC_INITIALIZED;
+	smc->sleep_policy = &macsmc_test_saved_policy;
+	smc->saved_enabled = true;
+	smc->saved_scope = true;
+	smc->sleep_warned = true;
+	smc->saved_committed = false;
+	smc->saved_pmvc_sent = false;
+	smc->ap_notified = false;
+	ctx->outbox_in = 0;
+	ctx->outbox_out = 0;
+	ctx->event = false;
+	ctx->idle_result = 0;
+	ctx->event_at_key = 0;
+	ctx->event_before_idle = false;
+	ctx->event_behind_idle = false;
+	ctx->seen_count = 0;
+	return smc;
+}
+
+static int macsmc_test_saved_run(struct apple_smc *smc, int (*step)(void *data))
+{
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&smc->mutex);
+	local_irq_save(flags);
+	ret = step(smc);
+	local_irq_restore(flags);
+	mutex_unlock(&smc->mutex);
+	return ret;
+}
+
+static int macsmc_test_commit(void *data)
+{
+	u64 sent = 0, ack = 0;
+	int ret = apple_smc_sleep_commit_notice(data, &sent, &ack);
+
+	/* The sleep driver takes the notice for given only with both. */
+	return ret < 0 || (sent && ack >= sent) ? ret : -EPROTO;
+}
+
+static int macsmc_test_late(void *data)
+{
+	u64 sent, ack;
+
+	return apple_smc_sleep_late_notice(data, &sent, &ack);
+}
+
+/*
+ * Past the point of no return, an event must still end the sleep: it waits in the outbox, or, if
+ * the lane had to read it, the sleep driver hears of it (1).
+ */
+static void macsmc_commit_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+
+	/* Nothing happens: the sleep has nothing to return for. */
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
+	KUNIT_EXPECT_TRUE(test, smc->ap_notified);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(pmVC));
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(MBSE));
+	KUNIT_EXPECT_EQ(test, ctx->seen[2], (u32)MACSMC_TEST_AP_IDLE);
+	/* Once told, not again. */
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), -EINVAL);
+
+	/* Behind the answer to AP IDLE: nobody reads it. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_behind_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 0);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_in - ctx->outbox_out, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->event);
+
+	/* In front of slpa's reply, which has to be read. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_at_key = SMC_KEY(MBSE);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
+	KUNIT_EXPECT_EQ(test, ctx->outbox_out, ctx->outbox_in);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 3U);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, 0);
+
+	/* While the answer to AP IDLE is awaited. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
+
+	/* An event is no excuse for an SMC that doesn't answer: that stays the caller's panic. */
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	ctx->idle_result = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, smc->saved_notice_error, -ETIMEDOUT);
+
+	/* This lane is past refusing: the PM core has no part in it. */
+	KUNIT_EXPECT_FALSE(test, smc->sleep_told);
+}
+
+/* The same events while the sleep can still be refused: it is, as before. */
+static void macsmc_reversible_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+
+	macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_check), -ECANCELED);
+
+	smc = macsmc_test_saved_scope(test);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_check), 0);
+	KUNIT_EXPECT_FALSE(test, smc->saved_committed);
+
+	ctx->event_at_key = SMC_KEY(MBSE);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_late), -ECANCELED);
+	KUNIT_EXPECT_FALSE(test, smc->ap_notified);
+	KUNIT_EXPECT_EQ(test, ctx->seen_count, 2U);
+
+	smc = macsmc_test_saved_scope(test);
+	ctx->event_before_idle = true;
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_late), -ECANCELED);
+}
+
+/* pmVC after the irreversible stops is written whatever the SMC has to say by then. */
+static void macsmc_saved_pmvc_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = macsmc_test_saved_scope(test);
+
+	KUNIT_ASSERT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_check), 0);
+	macsmc_test_saved_put(ctx, MACSMC_TEST_PORT_EVENT);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_pmvc), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_pmvc), 0);
+	KUNIT_EXPECT_TRUE(test, smc->saved_pmvc_sent);
+	KUNIT_EXPECT_TRUE(test, smc->saved_committed);
+
+	/* The notice follows, without a third pmVC, and the event still ends the sleep. */
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, macsmc_test_commit), 1);
+	KUNIT_ASSERT_EQ(test, ctx->seen_count, 4U);
+	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(pmVC));
+	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(pmVC));
+	KUNIT_EXPECT_EQ(test, ctx->seen[2], SMC_KEY(MBSE));
+	KUNIT_EXPECT_EQ(test, ctx->seen[3], (u32)MACSMC_TEST_AP_IDLE);
+
+	/* Not after AP IDLE. */
+	KUNIT_EXPECT_EQ(test, macsmc_test_saved_run(smc, apple_smc_sleep_saved_pmvc), -EINVAL);
+}
+
+static void macsmc_test_end_sleep(struct apple_smc *smc)
+{
+	container_of(smc, struct macsmc_test_context, smc)->ended++;
+}
+
+/* The SMC posts an event and the mailbox's interrupt, or a poll, takes it. */
+static void macsmc_test_event(struct kunit *test, struct apple_smc *smc)
+{
+	/* Whatever else it does, its handler gets it. */
+	KUNIT_EXPECT_FALSE(test, apple_smc_rtkit_recv_early(smc, SMC_ENDPOINT,
+							    FIELD_PREP(SMC_DATA, 0x72030100) |
+							    SMC_MSG_NOTIFICATION));
+}
+
+/* The ordinary lane: an event read between slpa and the commit refuses the sleep. */
+static void macsmc_told_event_test(struct kunit *test)
+{
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_end_sleep, macsmc_test_end_sleep);
+	smc->boot_stage = APPLE_SMC_INITIALIZED;
+	ctx->result = 8;
+	pm_suspend_clear_flags();
+
+	/* Awake, and warned: the event's own handler decides, as ever. */
+	macsmc_test_event(test, smc);
+	apple_smc_sleep_warn(smc);
+	macsmc_test_event(test, smc);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0U);
+
+	KUNIT_ASSERT_EQ(test, apple_smc_sleep_commit(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 0U);
+	macsmc_test_event(test, smc);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 1U);
+
+	/* The firmware's wake comes before AP ON: an event then is no reason for a full wake. */
+	pm_set_resume_via_firmware();
+	macsmc_test_event(test, smc);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 1U);
+	pm_suspend_clear_flags();
+
+	/* Told of the wake. */
+	apple_smc_sleep_wake(smc, false);
+	macsmc_test_event(test, smc);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 1U);
+
+	/* A sleep the SMC didn't take leaves nothing behind either. */
+	ctx->ap_power_result = -ETIME;
+	KUNIT_EXPECT_EQ(test, apple_smc_sleep_commit(smc), -ETIME);
+	macsmc_test_event(test, smc);
+	KUNIT_EXPECT_EQ(test, ctx->ended, 1U);
+
+	/* Each one counted, for the wait before a port's next sleep. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&smc->notifications), 6);
+}
+
+static void macsmc_test_port_step(struct apple_smc *smc)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	ctx->steps++;
+	if (ctx->steps <= ctx->busy_steps)
+		atomic_inc(&smc->notifications);
+}
+
+/* A port's dark wake sleeps again once the port is quiet, and any other sleep at once. */
+static void macsmc_port_settle_test(struct kunit *test)
+{
+	const unsigned int quiet = SMC_PORT_QUIET_MS / SMC_PORT_STEP_MS;
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_port_step, macsmc_test_port_step);
+
+	/* The first sleep, and the one after the radio's dark wake. */
+	smc->wake_record = BIT_ULL(42); /* USB-C_plug */
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	smc->dark_wakes = 1;
+	smc->wake_record = BIT_ULL(23); /* wifibt */
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, 0U);
+
+	/* Quiet already: the shortest wait. */
+	smc->wake_record = BIT_ULL(42);
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, quiet);
+
+	/* Each event starts it again. */
+	ctx->steps = 0;
+	ctx->busy_steps = 10;
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, quiet + 10);
+
+	/* Never quiet: no sleep, after a bounded wait. */
+	ctx->steps = 0;
+	ctx->busy_steps = UINT_MAX;
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->steps, (unsigned int)(SMC_PORT_SETTLE_MS / SMC_PORT_STEP_MS));
+	KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -1386,12 +1731,18 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
+	KUNIT_CASE(macsmc_commit_event_test),
+	KUNIT_CASE(macsmc_reversible_event_test),
+	KUNIT_CASE(macsmc_saved_pmvc_event_test),
+	KUNIT_CASE(macsmc_told_event_test),
+	KUNIT_CASE(macsmc_port_settle_test),
 	{}
 };
 
 static struct kunit_suite macsmc_parser_suite = {
 	.name = "macsmc-parser",
 	.init = macsmc_test_init,
+	.exit = macsmc_test_exit,
 	.test_cases = macsmc_parser_cases,
 };
 
