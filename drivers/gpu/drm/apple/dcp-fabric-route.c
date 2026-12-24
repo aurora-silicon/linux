@@ -233,7 +233,8 @@ void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
-						    !iomfb_m4_ext_failed(dcp);
+						    !iomfb_m4_ext_failed(dcp) &&
+						    !dcp_ext_crashed(dcp);
 		pipeline->external = dcp->external;
 		route->core.pipeline = pipeline;
 		route->core.tunnel = route->tunnel;
@@ -1142,8 +1143,12 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
-			port->preferred_route = port->owner;
+		    dcp_t8142_ext(dcp) ||
+		    dcp_ext_crashed(dcp)) {
+			if (!dcp_ext_crashed(dcp))
+				port->preferred_route = port->owner;
+			else if (port->preferred_route == port->owner)
+				port->preferred_route = NULL;
 			port->hpd = false;
 			/*
 			 * Not waiting for a pipeline either until HPD returns:
@@ -1189,7 +1194,10 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		if (port->owner) {
 			struct apple_dcp *dcp = port->owner->dcp;
 
-			port->preferred_route = port->owner;
+			if (!dcp_ext_crashed(dcp))
+				port->preferred_route = port->owner;
+			else if (port->preferred_route == port->owner)
+				port->preferred_route = NULL;
 			port->hpd = false;
 			ret = dcp_typec_route_deactivate(port->owner);
 			if (ret)

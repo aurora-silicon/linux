@@ -197,7 +197,8 @@ bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 	struct apple_dcp *dcp = route->dcp;
 
 	return dcp_typec_route_fixed_output_busy(route) ||
-	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
+	       (dcp->external_native && iomfb_v14_7_external_failed(dcp)) ||
+	       dcp_ext_crashed(dcp);
 }
 
 bool dcp_typec_route_available(struct apple_dcp_typec_route *route)

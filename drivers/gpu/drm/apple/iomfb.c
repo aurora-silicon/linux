@@ -620,6 +620,7 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 	if (iomfb_enqueue_opaque_x(dcp)) {
 		WRITE_ONCE(dcp->crashed, true);
 		iomfb_discard_pending(dcp);
+		dcp_swap_watchdog_cancel(dcp);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -736,6 +737,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_timeout(struct work_struct *work)
 				h->in_len, h->out_len);
 		}
 		iomfb_discard_pending(dcp);
+		dcp_swap_watchdog_cancel(dcp);
 		schedule_work(&dcp->vblank_wq);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
@@ -9455,6 +9457,10 @@ bool iomfb_present_lost(struct apple_dcp *dcp, bool poweroff)
 		return false;
 	}
 	guard(mutex)(&dcp->iomfb.lock);
+	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
+		cancel_delayed_work(&dcp->swap_watchdog_wq);
+		return false;
+	}
 	if (state->pending && state->accepted) {
 		dcp_swap_watchdog_keep(dcp);
 		return true;
@@ -10097,6 +10103,7 @@ bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
 void iomfb_watch_unplugged_present_h17p(struct apple_dcp *dcp)
 {
 	if (iomfb_uses_queue(dcp) && dcp_is_typec_output(dcp) &&
+	    !READ_ONCE(dcp->crashed) &&
 	    READ_ONCE(dcp->present_state_h17p.pending) &&
 	    READ_ONCE(dcp->present_state_h17p.accepted))
 		dcp_swap_watchdog_arm(dcp);
