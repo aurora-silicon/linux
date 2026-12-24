@@ -174,7 +174,7 @@ MUTATIONS = {
     'late-rerelease-forgotten': ('dcp', '\t\tif (ret == -ETIMEDOUT)\n\t\t\tdcp_typec_release_late_locked(dcp, port);\n', ''),
     # Every unanswered release starts the time again: the tries never end.
     'late-release-extended': ('dcp', '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\treturn;\n',
-                              '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\t;\n'),
+                              '\t     time_before(jiffies, dcp->typec_late_release.until)))\n\t\t(void)0;\n'),
     # A retry whose release goes unanswered past the end of the time starts it again.
     'late-release-extended-by-retry': ('dcp', '\t    (current_work() == &dcp->typec_reconnect_wq.work ||\n'
                                        '\t     time_before(jiffies, dcp->typec_late_release.until)))\n',
