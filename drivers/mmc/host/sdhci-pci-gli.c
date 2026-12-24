@@ -2132,6 +2132,13 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 			pci_err(pdev, "GL9755 D0 not confirmed on resume\n");
 			return -ENODEV;
 		}
+
+		/* Check the BAR before host reset, even with an empty slot. */
+		val = sdhci_readl(host, SDHCI_PRESENT_STATE);
+		if (PCI_POSSIBLE_ERROR(val)) {
+			pci_err(pdev, "GL9755 invalid present state before host reset\n");
+			return -ENODEV;
+		}
 	}
 
 	ret = sdhci_pci_gli_resume(chip);
