@@ -11504,6 +11504,7 @@ impl Queue {
                 }
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
+                    let prep_sleep_epoch = self.fw.sleep_epoch();
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
                     let is_compute =
@@ -12108,7 +12109,13 @@ impl Queue {
                     };
                     if !self.fw.is_healthy() { return Err(EIO); }
                     if self.vm.is_faulted() { return Err(EIO); }
-                    if self.fw.reset_generation() != prep_rgen {
+                    /*
+                     * A restart after a system sleep advances only the sleep epoch. A submission
+                     * that waited at the gate through one has to register its queue again.
+                     */
+                    if self.fw.reset_generation() != prep_rgen
+                        || self.fw.sleep_epoch() != prep_sleep_epoch
+                    {
                         db.flush();
                         continue 'retry;
                     }
