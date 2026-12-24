@@ -222,6 +222,40 @@ static void avd_hevc_no_tiles_test(struct kunit *test)
 			0);
 }
 
+struct avd_hevc_tile_scratch_case {
+	const char *desc;
+	u16 width;
+	u16 cols;
+	u16 tile_height;
+	struct avd_hevc_tile_scratch size;
+};
+
+/* Tile columns only, 32x32 CTBs */
+static const struct avd_hevc_tile_scratch_case avd_hevc_tile_scratch_cases[] = {
+	{ "1280x720", 1280, 2, 736,
+	  { 6768, 1656, 3008, 39744 } },
+	{ "1920x1080", 1920, 3, 1088,
+	  { 9936, 2448, 4576, 58752 } },
+	{ "3840x2160", 3840, 5, 2176,
+	  { 19728, 4896, 9152, 117504 } },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_tile_scratch, avd_hevc_tile_scratch_cases,
+		       desc);
+
+static void avd_hevc_tile_scratch_test(struct kunit *test)
+{
+	const struct avd_hevc_tile_scratch_case *c = test->param_value;
+	struct avd_hevc_tile_scratch size;
+
+	avd_hevc_tile_scratch_sizes(c->width, c->cols, c->tile_height, &size);
+
+	KUNIT_EXPECT_EQ(test, size.lf_left, c->size.lf_left);
+	KUNIT_EXPECT_EQ(test, size.lf_left_info, c->size.lf_left_info);
+	KUNIT_EXPECT_EQ(test, size.az_above, c->size.az_above);
+	KUNIT_EXPECT_EQ(test, size.sw_left, c->size.sw_left);
+}
+
 struct avd_hevc_slices_case {
 	const char *desc;
 	bool tiles;
@@ -632,6 +666,8 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_tiles_test, avd_hevc_tiles_gen_params),
 	KUNIT_CASE(avd_hevc_tiles_array_test),
 	KUNIT_CASE(avd_hevc_no_tiles_test),
+	KUNIT_CASE_PARAM(avd_hevc_tile_scratch_test,
+			 avd_hevc_tile_scratch_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
