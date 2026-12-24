@@ -1445,6 +1445,126 @@ pub(crate) const fn tier3_render_needs_fs_barrier(
     frag_prior_render != 0 && active_scenes > 0 && last_fs_stamp.is_some()
 }
 
+/// Grace window (ns) a waiting Tier 3 render VM holds the render pipe after the previous VM
+/// finishes draining (`active_scenes == 0 && dm_drained`). Matches `CLASSIC_WAITER_GRACE_NS`:
+/// long enough for a woken deferred worker to enter `submit_render`, short enough that an
+/// abandoned waiter cannot wedge another VM once the pipe drains.
+pub(crate) const TIER3_HANDOVER_GRACE_NS: u64 = 20_000_000;
+const TIER3_HANDOVER_CAP: usize = 8;
+
+/// FIFO cross-VM handover queue for Tier 3 renders.
+///
+/// While `last_vm_uid` holds in-flight scenes or unread firmware DM cursors, a
+/// foreign VM is refused by `tier3_vm_switch_blocked` and registers here so the
+/// active VM drains its current in-flight batch instead of starving waiting VMs.
+/// The head waiter's grace timer (`TIER3_HANDOVER_GRACE_NS`) only ticks while
+/// the render pipe is idle (`active_scenes == 0 && dm_drained`), so a long
+/// in-flight frame never expires a waiter before it can enter.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Tier3RenderHandover {
+    waiters: [u64; TIER3_HANDOVER_CAP],
+    len: usize,
+    head_idle_since_ns: Option<u64>,
+}
+
+impl Tier3RenderHandover {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiters: [0; TIER3_HANDOVER_CAP],
+            len: 0,
+            head_idle_since_ns: None,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn note_waiting(&mut self, vm_uid: u64) {
+        if vm_uid == 0 || self.waiters[..self.len].contains(&vm_uid) {
+            return;
+        }
+        if self.len < TIER3_HANDOVER_CAP {
+            self.waiters[self.len] = vm_uid;
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        self.waiters.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.waiters[self.len] = 0;
+        self.head_idle_since_ns = None;
+    }
+
+    pub(crate) fn remove(&mut self, vm_uid: u64) {
+        let Some(pos) = self.waiters[..self.len].iter().position(|&u| u == vm_uid) else {
+            return;
+        };
+        self.waiters.copy_within(pos + 1..self.len, pos);
+        self.len -= 1;
+        self.waiters[self.len] = 0;
+        if pos == 0 {
+            self.head_idle_since_ns = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.waiters = [0; TIER3_HANDOVER_CAP];
+        self.len = 0;
+        self.head_idle_since_ns = None;
+    }
+
+    /// Returns true when `vm_uid` must yield to a queued render handover waiter.
+    /// `idle` is true only when both `active_scenes == 0` and all TA/FS DM cursors
+    /// have drained (`retired_cursor == head`).
+    pub(crate) fn should_yield(&mut self, vm_uid: u64, idle: bool, now_ns: u64) -> bool {
+        if self.len == 0 {
+            self.head_idle_since_ns = None;
+            return false;
+        }
+        if !idle {
+            self.head_idle_since_ns = None;
+            return self.waiters[0] != vm_uid;
+        }
+        if self.waiters[0] == vm_uid {
+            self.head_idle_since_ns = Some(now_ns);
+            return false;
+        }
+        match self.head_idle_since_ns {
+            None => {
+                self.head_idle_since_ns = Some(now_ns);
+                true
+            }
+            Some(since) if now_ns.saturating_sub(since) < TIER3_HANDOVER_GRACE_NS => true,
+            Some(_) => {
+                self.pop_front();
+                if self.len == 0 {
+                    false
+                } else if self.waiters[0] == vm_uid {
+                    self.head_idle_since_ns = Some(now_ns);
+                    false
+                } else {
+                    self.head_idle_since_ns = Some(now_ns);
+                    true
+                }
+            }
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) const fn head(&self) -> Option<u64> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.waiters[0])
+        }
+    }
+}
+
 /// Device-scoped Tier 3 parameter buffer and 16-slot render command pool (per-VM render
 /// scratch lives in `Vm::ensure_tier3_render_scratch` so VM switches never scrub).
 struct Tier3RenderState {
@@ -1465,6 +1585,7 @@ struct Tier3RenderState {
     counter_seq: u32,
     last_fs: Option<(usize, u32, bool)>,
     last_vm_uid: u64,
+    handover: Tier3RenderHandover,
     mapped_vms: KVec<(u64, u32)>,
     active_render_vm: Option<Arc<Vm>>,
     records_late_since: Option<Instant<Monotonic>>,
@@ -1538,6 +1659,7 @@ impl Tier3RenderState {
                 counter_seq: 0,
                 last_fs: None,
                 last_vm_uid: 0,
+                handover: Tier3RenderHandover::new(),
                 mapped_vms: KVec::new(),
                 active_render_vm: None,
                 records_late_since: None,
@@ -2219,6 +2341,7 @@ impl Tier3Runtime {
             let _ = retire(cs, rs);
             let done = {
                 let mut s = self.submit.lock();
+                s.render.handover.remove(vm_uid);
                 self.reap_retired_locked(&mut s);
                 let comp_slot_busy = s
                     .comp_slot_vm
@@ -2438,6 +2561,7 @@ impl Tier3Runtime {
             s.comp_tx_pending_mask = 0;
             s.comp_records_late_since = None;
             s.render.records_late_since = None;
+            s.render.handover.clear();
             for bidx in 0..RENDER_PASS_SLOTS {
                 if matches!(s.render.slot_state[bidx], RenderSlotState::InFlight { .. }) {
                     s.render.slot_state[bidx] = RenderSlotState::Free;
@@ -4076,19 +4200,46 @@ impl Tier3Runtime {
         }
         self.reap_retired_locked(&mut s);
 
-        if s.render.last_vm_uid != vm_uid
-            && tier3_vm_switch_blocked(
+        if s.render.last_vm_uid != vm_uid {
+            let dm_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
+                && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head);
+            if tier3_vm_switch_blocked(
                 s.render.last_vm_uid,
                 vm_uid,
                 s.render.active_scenes,
-                s.ta_queue.retired_cursor() == s.ta_queue.head
-                    && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head),
-            )
-        {
-            return Ok(self
-                .render_slot
-                .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                dm_drained,
+            ) {
+                s.render.handover.note_waiting(vm_uid);
+                return Ok(self
+                    .render_slot
+                    .latest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
+            if !s.render.handover.is_empty()
+                && s.render.handover.should_yield(
+                    vm_uid,
+                    s.render.active_scenes == 0 && dm_drained,
+                    crate::fence::now_ns(),
+                )
+            {
+                return Ok(self
+                    .render_slot
+                    .latest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
+        } else if !s.render.handover.is_empty() {
+            let render_idle = s.render.active_scenes == 0
+                && s.ta_queue.retired_cursor() == s.ta_queue.head
+                && s.fs_queues.iter().all(|q| q.retired_cursor() == q.head);
+            if s.render
+                .handover
+                .should_yield(vm_uid, render_idle, crate::fence::now_ns())
+            {
+                return Ok(self
+                    .render_slot
+                    .latest_pending()
+                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            }
         }
         if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
@@ -4318,9 +4469,12 @@ impl Tier3Runtime {
                 .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
         }
 
-        s.render.ensure_tvb_mapped(vm)?;
+        if let Err(e) = s.render.ensure_tvb_mapped(vm) {
+            s.render.handover.remove(vm_uid);
+            return Err(e);
+        }
         if need_large_tpc || need_large_tilemap {
-            vm.ensure_tier3_large_render_scratch(
+            if let Err(e) = vm.ensure_tier3_large_render_scratch(
                 if need_large_tpc {
                     scratch_layout.tpc_bytes
                 } else {
@@ -4331,7 +4485,10 @@ impl Tier3Runtime {
                 } else {
                     0
                 },
-            )?;
+            ) {
+                s.render.handover.remove(vm_uid);
+                return Err(e);
+            }
         }
         let prev_active_vm = s.render.active_render_vm.is_some();
         if !prev_active_vm {
@@ -4358,6 +4515,7 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(ENOMEM);
             }
         }
@@ -4368,18 +4526,29 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(EBUSY);
             };
             (tok, rebind, true)
         } else {
             let Some(tok) = s.render.pb_token else {
+                s.render.handover.remove(vm_uid);
                 return Err(EIO);
             };
             (tok, false, false)
         };
 
         let spare = render_spare_side(s.render.cmd_pub_side[cidx]);
-        let off = render_cmd_offsets(cidx, spare).ok_or(EIO)?;
+        let Some(off) = render_cmd_offsets(cidx, spare) else {
+            if acquired_tok {
+                s.render.pb_slots.release(tok);
+            }
+            if !prev_active_vm {
+                s.render.active_render_vm = None;
+            }
+            s.render.handover.remove(vm_uid);
+            return Err(EIO);
+        };
         slice_mut(&s.render.cmd_pool.stamps)[off.ta_stamps..off.ta_stamps + 16].fill(0);
         slice_mut(&s.render.cmd_pool.stamps)[off.fs_stamps..off.fs_stamps + 16].fill(0);
         // SAFETY: `off.{ta,fs}_stamps` lie within `cmd_pool.stamps`.
@@ -4399,6 +4568,7 @@ impl Tier3Runtime {
                 if !prev_active_vm {
                     s.render.active_render_vm = None;
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(e);
             }
         };
@@ -4529,10 +4699,12 @@ impl Tier3Runtime {
                     s.render.active_render_vm = None;
                     s.render.pb_slots.release(tok);
                 }
+                s.render.handover.remove(vm_uid);
                 return Err(e);
             }
         };
 
+        s.render.handover.remove(vm_uid);
         s.render.cmd_pub_side[cidx] = spare;
         s.render.cmd_state[cidx] = RenderCmdSlotState::InFlight {
             fs_stamp: fs_stamp_val,
