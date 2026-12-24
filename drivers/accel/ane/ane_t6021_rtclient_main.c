@@ -1607,6 +1607,9 @@ ane_t6021_sec_copy_alloc(struct ane_rtclient *ane, u64 size)
 		atomic64_sub(alloc, &ane_t6021_bo_total_bytes);
 		return ERR_PTR(-ENOSPC);
 	}
+	/* As for a BO: one BO can back every section, so this is new memory. */
+	if (!ane_mem_has_headroom(alloc))
+		goto err_account;
 	c = kzalloc_obj(*c);
 	if (!c)
 		goto err_account;
@@ -1618,7 +1621,8 @@ ane_t6021_sec_copy_alloc(struct ane_rtclient *ane, u64 size)
 		goto err_free;
 	/* Zeroed: the device reads the tail past the section too. */
 	for (i = 0; i < c->npages; i++) {
-		c->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		c->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO |
+					 __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 		if (!c->pages[i])
 			goto err_pages;
 	}
