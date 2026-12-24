@@ -38,4 +38,10 @@ struct page **ane_fw_pages_alloc(size_t size, unsigned int min_order,
 				 unsigned int max_order, gfp_t gfp);
 void ane_fw_pages_free(struct page **pages, size_t size);
 
+struct drm_mm;
+struct drm_mm_node;
+
+int ane_fw_window_insert(struct drm_mm *window, struct drm_mm_node *node, size_t size,
+			 u64 start, u64 end, u64 *next);
+
 #endif

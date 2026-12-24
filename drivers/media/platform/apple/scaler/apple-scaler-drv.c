@@ -88,6 +88,7 @@ struct apple_scaler_variant {
 	bool msr20;
 	bool fw_fronted;
 	bool postoffice_mbox;
+	bool stay_on;		/* keep the engine powered once it has run a job */
 	const char *fw_name;
 	const struct msr23_wr *powerup;
 	unsigned int num_powerup;
@@ -1220,6 +1221,7 @@ VISIBLE_IF_KUNIT int asc_runtime_resume(struct device *dev)
 EXPORT_SYMBOL_IF_KUNIT(asc_runtime_resume);
 
 static void msr23_flush_work(struct msr23 *m);
+static void msr23_unhold(struct msr23 *m);
 
 VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
 {
@@ -1237,8 +1239,11 @@ VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
 	cancel_delayed_work_sync(&asc->watchdog);
-	if (asc->msr)
+	if (asc->msr) {
 		msr23_flush_work(asc->msr);
+		/* Nothing to resume at the wake: the next job turns it on. */
+		msr23_unhold(asc->msr);
+	}
 	if (asc->perf_dev)
 		pm_runtime_suspend(asc->perf_dev);
 	ret = asc_force_suspend(dev);
@@ -1493,6 +1498,7 @@ struct msr23 {
 	bool window;		/* IOVAs are inside the 1 << 40 window */
 	bool probed;		/* probe bring-up finished; runtime resume restarts the core */
 	bool started;		/* core is powered up and S3 saw LIVE/STAR */
+	bool held;		/* stay_on: a runtime PM reference is held between jobs */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
 	struct work_struct work;
@@ -2141,6 +2147,28 @@ out:
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
+/*
+ * On T6050 the ASE core domain does not always come back after a power-off, and
+ * the job that needed it ends with an error. Why is not known. So let a job
+ * switch it on once, and off again only for a system sleep, for unbind, or to
+ * restart a core that failed.
+ */
+static void msr23_hold(struct msr23 *m)
+{
+	if (m->asc->variant->stay_on && !m->held) {
+		pm_runtime_get_noresume(m->dev);
+		m->held = true;
+	}
+}
+
+static void msr23_unhold(struct msr23 *m)
+{
+	if (m->held) {
+		m->held = false;
+		pm_runtime_put_noidle(m->dev);
+	}
+}
+
 static void msr23_work(struct work_struct *work)
 {
 	struct msr23 *m = container_of(work, struct msr23, work);
@@ -2180,9 +2208,11 @@ put_suspend:
 		 * Core is out of service (restart failed or job aborted/timed out):
 		 * power off synchronously before handing buffers back.
 		 */
+		msr23_unhold(m);
 		pm_runtime_put_sync_suspend(m->dev);
 		powered_off = true;
 	} else {
+		msr23_hold(m);
 		pm_runtime_mark_last_busy(m->dev);
 	}
 
@@ -2455,6 +2485,7 @@ VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
 	cancel_delayed_work_sync(&asc->watchdog);
 	if (asc->msr) {
 		cancel_work_sync(&asc->msr->work);
+		msr23_unhold(asc->msr);
 		pm_runtime_dont_use_autosuspend(asc->dev);
 		pm_runtime_suspend(asc->dev);
 	}
@@ -2712,6 +2743,20 @@ static const struct apple_scaler_variant asc_kunit_fw_variant = {
 	.fw_fronted = true,
 };
 
+static const struct apple_scaler_variant asc_kunit_stay_on_variant = {
+	.hw_version = 24,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+	.stay_on = true,
+};
+
+void asc_kunit_stay_on(struct apple_scaler *asc)
+{
+	asc->variant = &asc_kunit_stay_on_variant;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_stay_on);
+
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,
@@ -2953,6 +2998,7 @@ static const struct apple_scaler_variant apple_scaler_t6050 = {
 	.num_reg = 10,
 	.msr20 = true,
 	.fw_fronted = true,
+	.stay_on = true,
 	.fw_name = "apple/msr-t6050.bin",
 	.powerup = msr23_t8142_powerup,
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
