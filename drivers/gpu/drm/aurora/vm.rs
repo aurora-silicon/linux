@@ -554,6 +554,51 @@ pub(crate) fn classic_render_drained<T>(
     pipe.as_ref().is_none_or(idle)
 }
 
+/// Keeps renders off a VM whose render pair is `idle` while the result is held: no submit is
+/// inside `gate` and none left a command behind, so the next render first prepares the pair,
+/// which takes `prep`. The caller holds the VM lock.
+pub(crate) fn hold_idle_pair<'a>(
+    gate: &Residency, prep: &'a Mutex<()>, idle: impl FnOnce() -> bool,
+) -> Option<MutexGuard<'a, ()>> {
+    let newly_closed = gate.close_idle()?;
+    let held = if idle() { prep.try_lock() } else { None };
+    if newly_closed {
+        gate.reopen();
+    }
+    held
+}
+
+/// What the scrub work did with the pool of a render pair that an open VM holds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPairStep {
+    /// The VM has no pool to give back.
+    Skip,
+    /// Look again after this long.
+    Wait(Delta),
+    /// The pool can be freed, or was.
+    Trim,
+}
+
+impl OpenPairStep {
+    pub(crate) fn new(has_pool: bool, since_submit: Delta, idle: Delta) -> Self {
+        if !has_pool {
+            Self::Skip
+        } else if since_submit < idle {
+            Self::Wait(idle - since_submit)
+        } else {
+            Self::Trim
+        }
+    }
+
+    /// The step for several VMs that were all left alone.
+    pub(crate) fn earliest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Wait(a), Self::Wait(b)) => Self::Wait(a.min(b)),
+            (Self::Skip, step) | (step, _) => step,
+        }
+    }
+}
+
 pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scrub: bool) -> bool {
     pool && mapped && !recovery_scrub
 }
@@ -630,11 +675,11 @@ impl ClassicRenderPool {
         }
     }
 
-    /// Frees the pool of a cached pair that no VM maps and firmware has finished with, keeping
-    /// its managers for the pair's next pool. The pass slots, PB heap and UMA pool (about
-    /// 250 MiB) reach the GPU only through the VM that holds the pair, which unmapped them
-    /// before the pair was returned; firmware reads a pass slot's scene and TPC only for a render
-    /// queued on it, and the pair came back only after its stamp slot was finished.
+    /// Frees a pool that no VM maps and firmware has finished with, keeping its managers for the
+    /// pair's next pool. The pass slots, PB heap and UMA pool (up to about 450 MiB) reach the GPU
+    /// only through the VM that holds the pair, which unmapped them before it returned the pair
+    /// or gave back the pool; firmware reads a pass slot's scene and TPC only for a render queued
+    /// on it, and both happen only once every render of the pair has retired.
     #[inline(never)]
     pub(crate) fn trim(pool: KBox<Self>) -> KBox<ClassicRenderManagers> {
         KBox::into_inner(pool).managers
@@ -2552,6 +2597,73 @@ impl Vm {
         }
     }
 
+    /// Frees the pool of this VM's render pair once the VM has submitted nothing for `idle`. The
+    /// VM keeps the pair, so its next render only builds a new pool and never waits for a pair.
+    pub(crate) fn trim_idle_classic_render(
+        &self, idle: Delta, drained: impl FnOnce(u32) -> bool,
+    ) -> OpenPairStep {
+        let has_pool = match self.classic_render_pipe.try_lock() {
+            /* The preparation has the pair and may have armed the work before this run. */
+            Some(pipe) if pipe.is_none()
+                && self.classic_render_preparing.load(Ordering::Acquire) =>
+            {
+                return OpenPairStep::Wait(idle);
+            }
+            Some(pipe) => pipe.as_ref().is_some_and(|st| st.pipe.pool.is_some()),
+            None => return OpenPairStep::Wait(idle),
+        };
+        let since_submit = shim::counter_to_ns(
+            shim::timer_counter().saturating_sub(self.last_submit.load(Ordering::Relaxed)),
+            shim::timer_freq(),
+        );
+        let step = OpenPairStep::new(has_pool, Delta::from_nanos(since_submit as i64), idle);
+        if step != OpenPairStep::Trim {
+            return step;
+        }
+        let held = {
+            let Some(_inner) = self.inner.try_lock() else { return OpenPairStep::Wait(idle) };
+            hold_idle_pair(&self.residency, &self.classic_render_prep, || {
+                self.idle_reclaim_eligible(drained)
+            })
+        };
+        let Some(_prep) = held else { return OpenPairStep::Wait(idle) };
+        let pool = {
+            /* Only try: a submit that has this lock can be waiting at the kick gate, held here. */
+            let Some(mut pipe) = self.classic_render_pipe.try_lock() else {
+                return OpenPairStep::Wait(idle);
+            };
+            /* The last queue can have closed meanwhile. A pair it quarantined stays mapped. */
+            let Some(st) = (*pipe).as_mut() else { return OpenPairStep::Skip };
+            /* A ring that userspace rewrote after its preparation can publish a render without
+             * the preparation lock. Look again; it finds no pool once this lock is dropped. */
+            if st.stamp_slot.in_flight() != 0
+                || !st.fw.is_healthy()
+                || st.fw.stopped()
+                || !Self::classic_render_idle(st)
+            {
+                return OpenPairStep::Wait(idle);
+            }
+            /* A long render can have ended just now: keep the quiet time of a returned pair. */
+            let quiet = crate::fence::now_ns().saturating_sub(st.stamp_slot.retired_at_ns());
+            if quiet < CLASSIC_REINIT_IDLE.as_nanos() as u64 {
+                return OpenPairStep::Wait(CLASSIC_REINIT_IDLE);
+            }
+            st.pipe.pool.take()
+        };
+        let Some(pool) = pool else { return OpenPairStep::Skip };
+        /* The unmap and freeing the pages take a while, so not under the pipe lock. */
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+            self.unmap_classic_render_ranges();
+            self.classic_render_mapped_pair.store(u32::MAX, Ordering::Release);
+        }
+        let managers = ClassicRenderPool::trim(pool);
+        if let Some(st) = (*self.classic_render_pipe.lock()).as_mut() {
+            st.pipe.keep_managers(managers);
+            st.pipe.idle_since = Some(Instant::now());
+        }
+        OpenPairStep::Trim
+    }
+
     fn reclaim_before_lease(&self, fw: &Firmware) -> Result {
         fw.reclaim_quarantined_classic();
         while self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
@@ -3789,6 +3901,9 @@ impl Vm {
         if st.pipe.pool.is_none() {
             let pair_id = st.pipe.pair_id;
             let initial = classic_render_target_slots(0, min_slots);
+            if st.pipe.managers.is_some() {
+                Self::wait_classic_reinit_idle(st.pipe.idle_since);
+            }
             match Self::create_classic_render_pool(
                 ddev, fw, self.spec, pair_id, initial, &mut st.pipe.managers,
             ) {
@@ -3841,6 +3956,7 @@ impl Vm {
             st.pipe.render_template.invalidate_all();
         }
         let mapped = self.map_classic_pair(&st);
+        fw.arm_classic_trim();
         (Some(st), mapped)
     }
 

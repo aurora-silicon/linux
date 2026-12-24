@@ -320,6 +320,21 @@ int main(void) {
     assert(!c.low_power_sent && c.high_power_sent && smc_writes == 2); record2(false, true, 2);
     assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); record2(true, false, 3);
     stop(); assert(smc_writes == 4 && !c.low_power_sent); record(false, 4);
+    /* Without High Power, low power to performance only clears the Low Power notice. */
+    reset(); c.high_power = false; c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(c.low_power_sent && !c.high_power_sent && c.low_power); record2(true, false, 1);
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!c.low_power_sent && !c.high_power_sent && !c.low_power);
+    assert(c.profile == PLATFORM_PROFILE_PERFORMANCE && smc_writes == 2); record2(false, false, 2);
+    stop(); assert(smc_writes == 2);
+    /* A failed off-notice on low power to performance without High Power still succeeds. */
+    reset(); c.high_power = false; c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); smc_result = -EIO;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!c.low_power && c.profile == PLATFORM_PROFILE_PERFORMANCE && c.low_power_sent &&
+           !c.high_power_sent && warnings == 1);
+    smc_result = 0; stop(); assert(smc_writes == 3 && !c.low_power_sent); record(false, 3);
     /* A failed notice still applies the profile and leaves nothing to withdraw. */
     reset(); c.low_power_notice = true; c.low_power_khz = 2220000; smc_result = -EIO;
     assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));

@@ -2635,6 +2635,64 @@ static void rtk_test_saved_idle_timeout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, rtk->m5_saved.ap_pending);
 }
 
+/* An OSLOG counter a refused sleep took from the mailbox is echoed when the sleep hands it back. */
+static void rtk_test_late_disarm_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+	struct apple_rtkit_v27_scope *s = kzalloc_obj(*s);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	ctx->mbox.dev = get_device(rtk->dev);
+	ctx->mbox.irq_recv_not_empty = -1;
+	rtk->mbox = &ctx->mbox;
+	rtk->oslog_echo = true;
+
+	/* As apple_rtkit_v27_arm() leaves it, with one message kept. */
+	mutex_lock(&ctx->mbox.lifecycle_lock);
+	s->rtk = rtk;
+	s->held = true;
+	INIT_KFIFO(s->deferred);
+	kfifo_put(&s->deferred, msg);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_v27_disarm(s, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+}
+
+/*
+ * The same for the saved scope, whose receive is live again as its work runs: a newer counter
+ * that is owed already keeps its place, and its own echo answers both.
+ */
+static void rtk_test_saved_work_echoes_oslog(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 counter = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 0x10;
+	struct apple_mbox_msg msg = { .msg0 = counter, .msg1 = APPLE_RTKIT_EP_OSLOG };
+
+	rtk->oslog_echo = true;
+	atomic_set(&rtk->v27_jobs, 2);
+
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, APPLE_RTKIT_EP_OSLOG, counter);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, 0ULL);
+
+	rtk->oslog_owed = counter + 1;
+	kfifo_put(&rtk->m5_saved.deferred, msg);
+	apple_rtkit_m5_saved_work(&rtk->m5_saved.work);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_EQ(test, rtk->oslog_owed, counter + 1);
+	rtk->oslog_owed = 0;
+	atomic_set(&rtk->v27_jobs, 0);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -2698,6 +2756,8 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_polled_end_hands_off),
 	KUNIT_CASE(rtk_test_hold_rx_flushes_sync_ack_without_sync_syslog_ack),
 	KUNIT_CASE(rtk_test_readopt_balances_saved_jobs_on_cancel),
+	KUNIT_CASE(rtk_test_late_disarm_echoes_oslog),
+	KUNIT_CASE(rtk_test_saved_work_echoes_oslog),
 	KUNIT_CASE(rtk_test_saved_idle_quiet),
 	KUNIT_CASE(rtk_test_saved_idle_event_first),
 	KUNIT_CASE(rtk_test_saved_idle_two_events),

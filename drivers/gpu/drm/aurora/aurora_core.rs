@@ -56,7 +56,7 @@ kernel::module_platform_driver! {
     params: {
         soft_faults: u8 {
             default: 2,
-            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
+            description: "Soft faults (0=off, 1=on, 2=auto: on for M3, M3 Pro and M4 or later)",
         },
         hang_timeout_ms: u32 {
             default: 5000,
@@ -69,6 +69,10 @@ kernel::module_platform_driver! {
         g15_plus_support: i32 {
             default: -1,
             description: "M3+ (G15/G16/G17/G18) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
+        },
+        g18_ray_query: u8 {
+            default: 0,
+            description: "Ray queries on G18, for development only (0=refused, 1=accepted)",
         },
     },
 }
@@ -516,6 +520,11 @@ mod tests {
             g15g.has_flag(chip::CHIP_F_ADT_OPPS),
             g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
             g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
+        /* Soft faults are on by default on the M3, the M3 Pro and every part from the M4 on. */
+        for spec in chip::CHIPS.iter() {
+            let on = spec.gpu_gen >= 16 || matches!(spec.chip_id, 0x8122 | 0x6030);
+            eqs!(spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT) => on);
+        }
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
@@ -5293,6 +5302,41 @@ mod tests {
         checks!(drained());
     }
 
+    #[test] fn test_classic_open_pair_step() {
+        use kernel::time::Delta;
+        use vm::OpenPairStep::{self, *};
+        let ms = Delta::from_millis;
+        let step = |pool, since| OpenPairStep::new(pool, ms(since), fw::WARM_POOL_IDLE);
+        eqs!(step(false, 60_000) => Skip, step(true, 0) => Wait(ms(30_000)),
+            step(true, 29_999) => Wait(ms(1)), step(true, 30_000) => Trim,
+            Skip.earliest(Skip) => Skip, Skip.earliest(Wait(ms(7))) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Skip) => Wait(ms(7)),
+            Wait(ms(7)).earliest(Wait(ms(3))) => Wait(ms(3)));
+    }
+
+    #[test] fn test_classic_hold_idle_pair() {
+        use vm::{hold_idle_pair as hold, Residency};
+        let gate = Residency::new();
+        let prep = ok!(KBox::pin_init(kernel::new_mutex!(()), GFP_KERNEL));
+        // A submit that has prepared the pair and not yet published on it holds a lease.
+        let submit = ok!(gate.enter(|| Err(EINVAL)));
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(submit);
+        // A pair with work, or one being prepared or returned, stays.
+        checks!(hold(&gate, &prep, || false).is_none(), !gate.closed());
+        let preparing = prep.lock();
+        checks!(hold(&gate, &prep, || true).is_none(), !gate.closed());
+        drop(preparing);
+        // Submits wait at the gate during the check, and for the preparation lock after it.
+        let held = hold(&gate, &prep, || gate.closed());
+        checks!(held.is_some(), !gate.closed(), prep.try_lock().is_none());
+        drop(held);
+        checks!(prep.try_lock().is_some());
+        // Buffers evicted earlier are still to be restored by the next submit.
+        eqs!(gate.close_idle() => Some(true));
+        checks!(hold(&gate, &prep, || true).is_some(), gate.closed());
+    }
+
     #[test] fn test_classic_kick_during_preparation() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use vm::{kick_lease, prepare_unlocked};
@@ -5997,8 +6041,10 @@ mod tests {
     fn test_firmware_ownership() {
         for base in chip::CHIPS.iter() {
             for ver in [[26, 6, 2], [27, 0, 0], [27, 1, 9], [27, 2, 0], [27, 3, 0]] {
-                let spec = chip::select_sksm_for_fw(base, ver);
-                let prof = abi::select_profile(spec, Some(ver));
+                let Some((spec, prof)) = abi::select_firmware(base, Some(ver), true) else {
+                    checks!(matches!(base.chip_id, 0x8140 | 0x8142), ver == [27, 3, 0]);
+                    continue;
+                };
                 let eligible = driver::should_bind_generation(spec.gpu_gen, true, -1, -1)
                     && !abi::firmware_predates_profile(spec, prof, ver)
                     && !(spec.chip_id == 0x8142 && crate::fw_compat::legacy_m5(false, Some(ver)));
@@ -7234,6 +7280,39 @@ mod tests {
         eqs!(held_p.len() as u32 => pairs - sr(pairs));
         checks!(Q::Vm.kept(), Q::ClassicRenderPair.kept(),
             !Q::Queue.kept(), !Q::SksmRenderGraph.kept());
+    }
+    #[test]
+    fn test_second_render_graphs_leave_first_ones_their_share() {
+        use file::QuotaKind::{SksmRenderGraph as First, SksmSecondGraph as Second};
+        let quota = ok!(file::FileQuota::new(ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a))));
+        let (desktop, program) = (1usize, 2usize);
+        let mut held = KVec::new();
+        let mut take = |process: usize, kind| -> bool {
+            quota.claim_as(process, None, kind)
+                .is_ok_and(|claim| held.push(claim, GFP_KERNEL).is_ok())
+        };
+        for _ in 0..2 { checks!(take(desktop, First), take(desktop, Second)); }
+        /* One program with a context per window, each with two graphs while the share allows it.
+         * The second graphs of the first windows must not cost the later ones their first. */
+        let mut seconds = 0;
+        for _ in 0..26 {
+            checks!(take(program, First)); seconds += u32::from(take(program, Second));
+        }
+        eqs!(seconds => 12);
+        /* First graphs alone still leave the others their part of the 32. */
+        checks!(!take(program, First), !take(program, Second), take(desktop, First));
+    }
+    #[test]
+    fn test_quarantined_second_graph_counts_as_first() {
+        use file::QuotaKind::{SksmRenderGraph as First, SksmSecondGraph as Second};
+        let quota = ok!(file::FileQuota::new(ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a))));
+        let claim = ok!(quota.claim(Second));
+        eqs!(quota.held(Second) => 1, quota.held(First) => 0);
+        let claim = claim.quarantined().quarantined();
+        eqs!(quota.held(Second) => 0, quota.held(First) => 1);
+        drop(claim); eqs!(quota.held(First) => 0);
+        let claim = ok!(quota.claim(First)).quarantined();
+        eqs!(quota.held(First) => 1); drop(claim); eqs!(quota.held(First) => 0);
     }
     #[test]
     fn test_tier3_queue_pool_and_lease() {
@@ -11258,6 +11337,28 @@ mod tests {
         }
     }
 
+    /// Prepare refuses every deep sleep of a crashed or halted GPU, so each is vetoed first.
+    #[test]
+    fn test_crashed_gpu_vetoes_deep() {
+        let mut can_sleep = 0;
+        for spec in &chip::CHIPS {
+            let supported = sleep::live_clients_supported(spec);
+            for (healthy, stopped) in [(true, false), (false, false), (false, true), (true, true)] {
+                let q = sleep::StageAQuiescence {
+                    open_files: 2, healthy, stopped, ..Default::default()
+                };
+                let mut ctl = sleep::StageAController::new();
+                let can_stop = sleep::can_stop_for_deep(supported, healthy, stopped);
+                let veto = ctl.vetoes_deep(can_stop);
+                /* The s2idle it goes to instead is one prepare lets through. */
+                assert!(ctl.begin_prepare_live(false, q, 0, supported).is_ok());
+                assert_eq!(veto, ctl.begin_prepare_live(true, q, 0, supported).is_err());
+                can_sleep += u32::from(!veto);
+            }
+        }
+        assert!(can_sleep > 0);
+    }
+
     #[test]
     fn test_tier3_sleep_policy() {
         let asc = (regs::ASC_CPU_STATUS + 4) as u64;
@@ -11650,7 +11751,7 @@ mod tests {
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
-        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, abort triggers restart. */
+        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, a real wake restarts. */
         let sram = ok!(t6030.sleep_sram);
         let mut mem = [0u64; 4];
         let small = chip::SleepSram { offset: 0x10, save_len: 32, restore_len: 16 };
@@ -11663,7 +11764,7 @@ mod tests {
         eqs!(pctl.begin_prepare_live(true, live_q, 9, true)
                  => Ok(PA::ArmCommitStop { generation: 1 }));
         checks!(!pctl.holds_genpd_noirq_for(true, true), pctl.holds_genpd_noirq_for(false, true));
-        assert_eq!(pctl.on_complete_for(true, true, false, 9, false, true),
+        assert_eq!(pctl.on_complete_for(true, true, true, 10, false, true),
                    CA::WarmRestart { generation: 1 });
         pctl.finish_restart(true);
         eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
@@ -11725,16 +11826,106 @@ mod tests {
         eqs!(ctl.begin_prepare_live(true, live, 8, true) => Err(EBUSY));
     }
 
+    /// Firmware stopped in `.prepare` comes back only from a real wake (T6030). A refused sleep has
+    /// none, so the GPU stays parked until a later sleep brings one.
+    #[test]
+    fn test_refused_sleep_parks_prepare_stop() {
+        use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        let stopped = || {
+            let mut c = Ctl::new();
+            checks!(c.begin_prepare_live(true, live, 9, true).is_ok());
+            c
+        };
+        let refused = || {
+            let mut c = stopped();
+            eqs!(c.on_complete_for(true, true, false, 9, false, true) => CA::ParkRefused);
+            c
+        };
+
+        let mut ctl = refused();
+        checks!(matches!(ctl.state(), St::Stopped { refused: true, pre_resume_count: 9, .. }),
+                !ctl.allows_open(), !ctl.holds_genpd_noirq_for(true, true));
+        eqs!(ctl.last_outcome() => "sleep_refused", ctl.restart_count() => 0);
+        /* The end of this suspend is no reason to restart, unlike after a dark wake. */
+        checks!(!ctl.is_parked());
+        /* Neither s2idle nor hibernation restarts the firmware: `.prepare` refuses both. */
+        eqs!(ctl.begin_prepare_live(false, live, 9, false) => Err(EBUSY),
+             ctl.arm(true, Q { healthy: true, ..Default::default() }, 9) => Err(EBUSY),
+             ctl.cancel() => Err(EBUSY));
+        checks!(!ctl.vetoes_deep(false));
+
+        /* Refused again, also with a stale dark-wake flag: still no wake. */
+        for dark in [false, true] {
+            eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 ctl.on_complete_for(false, false, false, 9, dark, true) => CA::ParkRefused);
+            checks!(!ctl.is_parked());
+        }
+
+        /* A real wake restarts, at once or later. The count reads 0 without the boot mailbox. */
+        for post in [10, 0] {
+            let (mut first, mut later) = (stopped(), ctl);
+            eqs!(first.on_complete_for(true, true, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 },
+                 later.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+                 later.on_complete_for(false, false, true, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+            later.finish_restart(true);
+            eqs!(later.state() => St::Running, later.restart_count() => 1);
+            checks!(later.allows_open());
+        }
+
+        /*
+         * A dark wake is a real one. If the sleep after it is refused, before or after `.prepare`,
+         * the firmware restarts.
+         */
+        eqs!(ctl.begin_prepare_live(true, live, 9, true) => Ok(PA::KeepParked),
+             ctl.on_complete_for(false, false, true, 10, true, true) => CA::DeferDarkWake);
+        checks!(ctl.is_parked());
+        for (prepared, post) in [(false, 10), (true, 10), (true, 0)] {
+            let mut dark = ctl;
+            if prepared {
+                eqs!(dark.begin_prepare_live(true, live, 10, true) => Ok(PA::KeepParked));
+            }
+            eqs!(dark.on_complete_for(false, false, false, post, false, true)
+                     => CA::WarmRestart { generation: 1 });
+        }
+
+        /* Not parked: a stop that failed, and a domain that does not come back. */
+        let (mut bad_stop, mut bad_power) = (stopped(), refused());
+        eqs!(bad_stop.on_complete_for(true, false, false, 9, false, true)
+                 => CA::PinFailed { reason: "commit_stop_failed" });
+        bad_power.park_failed();
+        eqs!(bad_power.state() => St::FailedPinned { reason: "park_failed" });
+
+        /* A stop at the commit is past every refusal, so no wake after it is still an error. */
+        for (via_fw, post) in [(false, 9), (true, 9), (false, 10)] {
+            let mut commit = stopped();
+            eqs!(commit.on_complete_for(true, true, via_fw, post, false, false)
+                     => CA::PinFailed { reason: "no_physical_wake" });
+        }
+    }
+
     #[test]
     fn test_kick_gate_during_sleep() {
         use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};
         for drained in [false, true] {
-            eqs!(s(false, drained, A::Leave) => K::Enter, s(false, drained, A::Wait) => K::Enter,
-                 s(false, drained, A::ServeDrain) => K::Enter,
-                 s(true, drained, A::Leave) => K::Keep, s(true, drained, A::Wait) => K::Wait);
+            for refused in [false, true] {
+                eqs!(s(false, drained, refused, A::Leave) => K::Enter,
+                     s(false, drained, refused, A::Wait) => K::Enter,
+                     s(false, drained, refused, A::ServeDrain) => K::Enter);
+            }
+            eqs!(s(true, drained, false, A::Leave) => K::Keep,
+                 s(true, drained, false, A::Wait) => K::Wait);
+            // Parked by a refused sleep: work fails, instead of waiting for a sleep.
+            eqs!(s(true, drained, true, A::Leave) => K::Refuse,
+                 s(true, drained, true, A::Wait) => K::Refuse,
+                 s(true, drained, true, A::ServeDrain) => K::Refuse);
         }
         // The drain waits for a render that waits for its tiler memory reply.
-        eqs!(s(true, false, A::ServeDrain) => K::Enter, s(true, true, A::ServeDrain) => K::Keep);
+        eqs!(s(true, false, false, A::ServeDrain) => K::Enter,
+             s(true, true, false, A::ServeDrain) => K::Keep);
     }
 
     /// The first release times out while a recovery starts: no second one may follow it.
@@ -15786,8 +15977,8 @@ mod tests {
         // Multi-queue FS gating: each pass slot uses its own 3D DM queue at depth <= 1 and
         // MUST NOT retire when fw_stamp + positions advance ahead of user_stamp.
         let mut mg = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
-        mg.push_render_q(1, 0, 1, 1, 2);
-        mg.push_render_q(2, 1, 1, 2, 3);
+        mg.push_render_q(1, 1, 0, 1, 1, 2);
+        mg.push_render_q(2, 2, 1, 1, 2, 3);
         let mut rfs = [0u32; v27_2_rt::FS_QUEUES];
         let mut ffw = [0u64; v27_2_rt::FS_QUEUES];
         let mut fusr = [0u64; v27_2_rt::FS_QUEUES];
@@ -15838,8 +16029,8 @@ mod tests {
 
         // ChannelError on a 3D queue marks only the matching flight failed and allows retirement
         // on cursor advance even when firmware does not advance user_stamp/fw_stamp.
-        mg.push_render_q(3, 2, 1, 3, 2);
-        mg.push_render_q(4, 3, 1, 4, 2);
+        mg.push_render_q(3, 3, 2, 1, 3, 2);
+        mg.push_render_q(4, 4, 3, 1, 4, 2);
         eqs!(mg.mark_render_flight_failed(2, 99) => None);
         eqs!(mg.mark_render_flight_failed(2, 1) => Some(3));
         rfs[2] = 2;
@@ -15885,6 +16076,69 @@ mod tests {
             !v27_2_rt::tier3_fs_q_stamp_aborted(4, 4, 5),
             v27_2_rt::tier3_fs_q_stamp_aborted(5, 4, 5),
             !v27_2_rt::tier3_fs_q_stamp_aborted(6, 4, 5)
+        );
+    }
+
+    #[test]
+    fn test_tier3_tiling_error_after_failed_submit() {
+        let slot = stamp_slot!(v27_2_rt::FS_EVENT_SLOT);
+        let mut g = ok!(v27_2_rt::Tier3CursorGate::new_boxed(1, 0));
+
+        // Render 1 is submitted while both counters still agree.
+        let (f1, s1) = ok!(slot.push(false));
+        g.push_render_q(s1, 1, 0, 1, 1, 1);
+        eqs!(s1 => 1, g.render_stamp_of_ta(1) => Some(1));
+
+        // Two submissions fail. The first one fails before it has a flight, the second one after
+        // its TA command got into the queue. Each gives back its render stamp but not its TA stamp.
+        let (_, s) = ok!(slot.push(false));
+        checks!(slot.rollback(s, EINVAL));
+        let (_, s) = ok!(slot.push(false));
+        g.push_render_q(s, 3, 1, 1, 2, 1);
+        g.pop_back_render();
+        checks!(slot.rollback(s, EBUSY));
+
+        // The next renders carry TA stamps 4 to 6, with render stamps 2 to 4.
+        let (f2, s2) = ok!(slot.push(false));
+        g.push_render_q(s2, 4, 1, 2, 3, 2);
+        let (f3, s3) = ok!(slot.push(false));
+        g.push_render_q(s3, 5, 2, 1, 4, 1);
+        let (f4, s4) = ok!(slot.push(false));
+        g.push_render_q(s4, 6, 3, 1, 5, 1);
+        eqs!((s2, s3, s4) => (2, 3, 4));
+
+        // TA stamp 4 is render 2, and not render 4, which has that number as its render stamp.
+        let failed = g.render_stamp_of_ta(4);
+        eqs!(failed => Some(s2));
+        checks!(slot.mark_entry_failed(ok!(failed), EIO));
+
+        // A TA command of a failed submission belongs to no render.
+        eqs!(g.render_stamp_of_ta(2) => None, g.render_stamp_of_ta(3) => None);
+
+        // The flight of the failed render still waits for its 3D stamp.
+        let mut fs = [(1u32, 1u64, 1u64); 4];
+        fs[1].0 = 2;
+        eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s1, false));
+        fs[1] = (2, 2, 2);
+        eqs!(g.completed_render_q(5, |qi| fs[qi], |_, _| {}) => (s4, false));
+        eqs!(slot.retire_hardirq(s4, 1) => 4);
+        eqs!(
+            c4_fence_err(&f1) => 0,
+            c4_fence_err(&f2) => EIO.to_errno(),
+            c4_fence_err(&f3) => 0,
+            c4_fence_err(&f4) => 0
+        );
+        // Retired renders are no longer found.
+        eqs!(g.render_stamp_of_ta(6) => None);
+
+        // An event has only the low 24 bits of the TA stamp.
+        let wrap = 1u64 << 24;
+        g.push_render_q(5, wrap - 1, 0, 2, 6, 2);
+        g.push_render_q(6, wrap + 1, 1, 3, 7, 3);
+        eqs!(
+            g.render_stamp_of_ta(wrap - 1) => Some(5),
+            g.render_stamp_of_ta(0) => None,
+            g.render_stamp_of_ta(1) => Some(6)
         );
     }
 
@@ -17754,6 +18008,51 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_firmware_is_refused() {
+        use abi::FwAbiId::{V26_6_2, V27_0, V27_2, V27_3};
+
+        /* What the boot loader writes for a release without a layout is not a version. */
+        eqs!(
+            crate::fw_compat::parse_os_fw_version(b"unknown\0") => None,
+            crate::fw_compat::parse_os_fw_version(b"27.3 beta\0") => None,
+        );
+        /* Chip, parsed release, whether anything was reported, and the layout (None: refused). */
+        for (id, ver, reported, want) in [
+            /* Unknown, or a beta that is only named in text. */
+            (0x6050, None, true, None),
+            (0x8140, None, true, None),
+            (0x8142, None, true, None),
+            /* The 27.3 beta by number: runs on T6050 with the 27.2 layout. */
+            (0x6050, Some([27, 2, 98]), true, Some(V27_2)),
+            /* 27.3 has a layout on T6050 only. */
+            (0x6050, Some([27, 3, 0]), true, Some(V27_3)),
+            (0x8140, Some([27, 3, 0]), true, None),
+            (0x8142, Some([27, 3, 0]), true, None),
+            /* The releases in use. */
+            (0x6050, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x6050, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x6050, Some([27, 2, 1]), true, Some(V27_2)),
+            (0x8140, Some([26, 6, 2]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 0, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 1, 0]), true, Some(V26_6_2)),
+            (0x8140, Some([27, 2, 0]), true, Some(V27_2)),
+            (0x8142, Some([27, 0, 0]), true, Some(V27_0)),
+            (0x8142, Some([27, 2, 0]), true, Some(V27_2)),
+            /* No version property at all keeps the default. */
+            (0x6050, None, false, Some(V27_0)),
+            (0x8140, None, false, Some(V26_6_2)),
+            (0x8142, None, false, Some(V27_0)),
+            /* Fixed layouts and T8152 do not depend on it. */
+            (0x8132, None, true, Some(V27_2)),
+            (0x6041, None, true, Some(V27_2)),
+            (0x8152, None, true, Some(V27_2)),
+        ] {
+            let got = abi::select_firmware(ok!(chip::lookup_by_id(id)), ver, reported);
+            eqs!(got.map(|(_, prof)| prof.abi_id) => want);
+        }
+    }
+
+    #[test]
     fn test_sksm_gating_tables_and_tally() {
         let j813 = ok!(chip::select_t8142_for_opp_count(13));
         let j704 = ok!(chip::select_t8142_for_opp_count(14));
@@ -18131,7 +18430,7 @@ mod tests {
         );
         check_words!(rd16, &b2; 0x281c => 1, 0x281e => 1);
         check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 0, 0x00ea80 + 0x6cc => 1);
-        check_words!(rd32, &c2; 0x030 => 0, 0x9a4 => 1000, 0x9ac => 0x232);
+        check_words!(rd32, &c2; 0x030 => 1, 0x9a4 => 1000, 0x9ac => 0x232);
         let (r0, b0, p0, _) = run_bundle(&abi::PROFILE_HAL300_27_0);
         check_words!(rd64, &r0;
             0x00 => abi::ROOT_VER_COMMON26_27_0,
@@ -18648,6 +18947,35 @@ mod tests {
         checks!(dec.has_resources);
         eqs!(dec.compute_plan => plan);
         eqs!(ring::decode_packet(&pkt, &m5_lim, None).err() => Some(EOPNOTSUPP));
+
+        /* Ray-query scratch beside the resources: refused unless the parameter allows it, and the
+         * feature bit follows the same condition. No other chip gets it from the parameter. */
+        let rq_sz = rt::RAY_QUERY_SIZE;
+        let ray_pkt = |layout: u64| {
+            let mut p = wire_buf(pkt_sz + sub_sz + rq_sz);
+            p[..pkt_sz].copy_from_slice(&pkt);
+            put_pod(&mut p, 0, &uapi::drm_aurora_pkt_hdr {
+                size_bytes: (pkt_sz + sub_sz + rq_sz) as u32, ..phdr
+            });
+            put_pod(&mut p, pkt_sz, &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+                count: 1,
+                size_bytes: (sub_sz + rq_sz) as u32,
+            });
+            put_pod(&mut p, pkt_sz + sub_sz, &mesa_ray_query(layout, 0x10_0040_0000));
+            p
+        };
+        let rays = ray_pkt(0x0080_0000_4001_00e8);
+        checks!(!g18_lim.g18_ray_query);
+        eqs!(ring::decode_packet(&rays, &g18_lim, None).err() => Some(EINVAL));
+        let mut dev_lim = ring::RenderLimits::for_queue_uscs(g18_spec, 1, 12, 22);
+        dev_lim.g18_ray_query = ring::g18_ray_query(g18_spec, true);
+        let dec = ok!(ring::decode_packet(&rays, &dev_lim, None));
+        checks!(dec.compute_ray.gen2.enabled(), dec.compute_plan != plan);
+        for s in chip::CHIPS.iter() {
+            eqs!(ring::g18_ray_query(s, false) => false,
+                 ring::g18_ray_query(s, true) => s.is_hal400());
+        }
 
         /* HAL400 compute descriptor encodes 0xa5e1 and 0x10241 from planned words. */
         let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);

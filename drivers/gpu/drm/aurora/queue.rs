@@ -1923,6 +1923,18 @@ fn m5_dependency_class(is_m5: bool) -> u64 {
 struct GrownPool {
     obj: GrownObj,
     blocks: usize,
+    /// When a kick last needed a pool of this size, see [`pool_needed_ns`].
+    needed_ns: u64,
+}
+
+impl GrownPool {
+    fn new(obj: GrownObj, blocks: usize) -> Self {
+        Self { obj, blocks, needed_ns: shim::coarse_now_ns() }
+    }
+    fn note_need(&mut self, blocks: usize) {
+        self.needed_ns =
+            pool_needed_ns(self.needed_ns, self.blocks, blocks, shim::coarse_now_ns());
+    }
 }
 
 type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
@@ -2579,6 +2591,22 @@ pub(crate) fn engine_last_pub_ns(
     first: Option<u64>, siblings: impl Iterator<Item = u64>,
 ) -> u64 {
     siblings.fold(first.unwrap_or(0), u64::max)
+}
+
+/// When a kick last needed a grown pool of `pool_blocks` blocks: `now_ns` if this one asks for at
+/// least half of them. Smaller steps are not worth a reclaim, which costs the next kick some ms.
+pub(crate) const fn pool_needed_ns(
+    needed_ns: u64, pool_blocks: usize, blocks: usize, now_ns: u64,
+) -> u64 {
+    if blocks.saturating_mul(2) >= pool_blocks { now_ns } else { needed_ns }
+}
+
+/// When one graph of an engine counts as last used. Its memory stays while the engine works, as
+/// the next kick would restore it. But a kick only restores a grown pool in the size it asks for,
+/// so a grown pool counts as used only by jobs that need about its size: a shader with a lot of
+/// private memory can make it hundreds of MiB per graph.
+pub(crate) fn graph_last_use_ns(engine_ns: u64, needed_ns: Option<u64>) -> u64 {
+    needed_ns.unwrap_or(engine_ns)
 }
 
 pub(crate) const fn sksm_bulk_reclaim_due(
@@ -4405,7 +4433,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_compute_pool_grown(self.qid, asid, pool.blocks, new_obj.gva);
             self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-            self.grown_pool.replace(GrownPool { obj: new_obj, blocks: pool.blocks })
+            self.grown_pool.replace(GrownPool::new(new_obj, pool.blocks))
         } else {
             if self.pool_blocks() < hwm.blocks { return Err(EINVAL); }
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -4440,7 +4468,7 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
         }
         self.grown_pool_last_pub_ns = shim::coarse_now_ns();
-        Ok(self.grown_pool.replace(GrownPool { obj, blocks }))
+        Ok(self.grown_pool.replace(GrownPool::new(obj, blocks)))
     }
     fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
         if self.grown_pool.is_none() || self.is_m5 { return None; }
@@ -5081,7 +5109,7 @@ impl SksmRenderGraph {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
         }
-        let old = self.plan_pool.replace(GrownPool { obj, blocks });
+        let old = self.plan_pool.replace(GrownPool::new(obj, blocks));
         self.plan_pool_used = false;
         self.plan_pool_last_pub_ns = shim::coarse_now_ns();
         Ok(old)
@@ -6450,6 +6478,13 @@ pub(crate) fn vacate_open_g17p_render_pools(
     (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
 }
 
+/// Whether a queue's second render graph has to stay for now ([`Queue::reclaim_render_siblings`]).
+/// Without its bulk memory (`has_bulk`), a submit may be mapping the graph's fixed ranges, or the
+/// idle shrink unmapping them, outside the queue lock. Both hold the render claim (`claimed`).
+pub(crate) const fn render_sibling_pinned(has_bulk: bool, claimed: bool) -> bool {
+    !has_bulk && claimed
+}
+
 /// [`Queue::qid`] of a queue that holds no compute QID.
 pub(crate) const NO_QID: u32 = u32::MAX;
 
@@ -6488,6 +6523,19 @@ pub(crate) enum Park {
     Render,
     /// Its compute QID, with its compute graph if it has one.
     Qid,
+}
+
+/// Whether what `park` names can come back from a queue that keeps working: a render graph, where
+/// queues hold a second one (`pairs`).
+pub(crate) const fn second_graph_serves(park: Park, pairs: usize) -> bool {
+    matches!(park, Park::Render) && pairs > 1
+}
+
+/// The render graphs a queue starts work on: also its second one if it has it (`claimed`), unless
+/// a queue waits for its first (`awaited`). That lets the second ones run dry, so that
+/// [`Queue::reclaim_render_siblings`] finds an idle one also among queues that never rest.
+pub(crate) const fn usable_render_pairs(claimed: bool, awaited: bool) -> usize {
+    if claimed && !awaited { 2 } else { 1 }
 }
 
 /// When `q` (`g` its locked state) last used what `park` names, if it holds it and may give it
@@ -8301,7 +8349,7 @@ impl Queue {
         q.inner.lock().qid_claim = hold.keep();
         if !q.spec.is_classic_or_tier3() {
             q.fw.note_sksm_queue(true);
-            if q.render_pairs > 1 { q.reclaim_render_siblings(); }
+            if q.render_pairs > 1 { q.reclaim_render_siblings(crate::fw::SKSM_RENDER_GRAPH_SLOTS); }
         }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
@@ -13571,7 +13619,9 @@ impl Queue {
         } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
             g.render_sibling_claimed = self.try_claim_render_sibling();
         }
-        let held = if g.render_sibling_claimed { 2 } else { 1 };
+        let held = usable_render_pairs(
+            g.render_sibling_claimed, self.fw.first_graph_waits().load(Ordering::Acquire) != 0,
+        );
         let spread = spread && g.render_sibling.is_some();
         let mut pair =
             render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
@@ -14045,7 +14095,7 @@ impl Queue {
                     && g.render_sibling_claimed
             };
             if want_rsib {
-                if let Ok(claim) = self.quota.claim(QuotaKind::SksmRenderGraph) {
+                if let Ok(claim) = self.quota.claim(QuotaKind::SksmSecondGraph) {
                     if let Ok(mut sib) = self.build_render_sibling(ddev, claim) {
                         let sized = self.presize_new_render_sibling(
                             ddev, &mut sib.graph, &render_targets, need_m5_mesh, max_m5_rend,
@@ -14261,12 +14311,13 @@ impl Queue {
         hwm: hal400::ComputePoolHwm,
     ) -> Result {
         let target = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
-            let sc = if ch == 0 { g.sksm_compute.as_deref() } else {
-                g.sksm_siblings.get(ch - 1).map(|s| &*s.graph)
+            let sc = if ch == 0 { g.sksm_compute.as_deref_mut() } else {
+                g.sksm_siblings.get_mut(ch - 1).map(|s| &mut *s.graph)
             };
             let Some(sc) = sc else { return Ok(()); };
+            if let Some(p) = sc.grown_pool.as_mut() { p.note_need(hwm.blocks); }
             match sc.g18_hwm {
                 Some(cur) if cur.covers(&hwm) && sc.pool_blocks() >= cur.blocks => return Ok(()),
                 Some(cur) => {
@@ -14486,20 +14537,24 @@ impl Queue {
         m5_geom: Option<PoolGeometry>, blocks: usize,
     ) -> Result {
         let need = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
             if g.closed != Closed::Open || self.vm.is_faulted() { return Ok(()); }
             if render {
-                let sr = if idx == 0 { g.sksm_render.as_deref() } else {
-                    g.render_sibling.as_ref().map(|s| &*s.graph)
+                let sr = if idx == 0 { g.sksm_render.as_deref_mut() } else {
+                    g.render_sibling.as_mut().map(|s| &mut *s.graph)
                 };
                 sr.is_some_and(|sr| {
+                    if let Some(p) = sr.plan_pool.as_mut() { p.note_need(blocks); }
                     m5_geom.map_or(blocks > sr.g17p_pool_blocks(), |gm| !sr.plan_pool_holds(&gm))
                 })
             } else {
-                let sc = if idx == 0 { g.sksm_compute.as_deref() } else {
-                    g.sksm_siblings.get(idx - 1).map(|s| &*s.graph)
+                let sc = if idx == 0 { g.sksm_compute.as_deref_mut() } else {
+                    g.sksm_siblings.get_mut(idx - 1).map(|s| &mut *s.graph)
                 };
-                sc.is_some_and(|sc| sc.pool_blocks() < blocks)
+                sc.is_some_and(|sc| {
+                    if let Some(p) = sc.grown_pool.as_mut() { p.note_need(blocks); }
+                    sc.pool_blocks() < blocks
+                })
             }
         };
         if !need { return Ok(()); }
@@ -14665,7 +14720,8 @@ impl Queue {
         Ok(())
     }
     /// Claims both engines for a submit (`[compute, render]`);
-    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use.
+    /// [`Queue::prepare_kick_unlocked`] gives back the one it does not use. The idle shrink holds
+    /// both while it unmaps what it took ([`Queue::run_tvb_idle_shrink`]).
     fn claim_g17p_submit(&self) -> [Option<G17pCompPoolClaim<'_>>; 2] {
         [&self.g17p_comp_pool_claimed, &self.g17p_render_claimed].map(|c| {
             c.fetch_add(1, Ordering::AcqRel);
@@ -14730,19 +14786,28 @@ impl Queue {
     /// as long as a submit may wait for the GPU (`wait_timeout_ms`, at least
     /// `G17P_PRESSURE_WAIT_NS`): with more clients rendering at once than slots, they take
     /// turns instead of failing.
+    ///
+    /// Where queues hold a second render graph, an idle one of any queue goes back first.
     fn park_retry<T>(
         &self, park: Park, full: impl Fn() -> bool, mut take: impl FnMut() -> Result<T>,
     ) -> Result<T> {
         let wait_ns = (u64::from(self.wait_timeout_ms()) * 1_000_000).max(G17P_PRESSURE_WAIT_NS);
         let deadline = fence::now_ns().saturating_add(wait_ns);
+        let siblings = second_graph_serves(park, self.render_pairs);
+        let mut awaited = None;
         let mut turn = None;
         let mut not_full = 0u32;
         loop {
             let e = match take() {
-                Err(e) if e == ENOSPC && self.fw.is_g17p() => e,
+                Err(e) if e == ENOSPC && (siblings || self.fw.is_g17p()) => e,
                 res => return res,
             };
             if !self.fw.is_healthy() || self.vm.is_faulted() { return Err(e); }
+            if siblings && awaited.is_none() {
+                let waits = self.fw.first_graph_waits();
+                waits.fetch_add(1, Ordering::AcqRel);
+                awaited = Some(G17pCompPoolClaim(waits));
+            }
             if turn.is_none() { turn = self.fw.sksm_park_turn().try_lock(); }
             let parked = match park_retry_step(full(), turn.is_some(), &mut not_full) {
                 ParkStep::Retry => continue,
@@ -14751,7 +14816,10 @@ impl Queue {
                 ParkStep::Park => {
                     /* Parking releases a graph: a firmware request, never while it sleeps. */
                     let Some(_gate) = self.fw.try_enter_kick_gate() else { return Err(e); };
-                    park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
+                    /* One second graph at a time: a GPU restart waits for the gate. */
+                    if siblings { self.reclaim_render_siblings(1); }
+                    (siblings && !full())
+                        || park_idle_queue(&self.fw, core::ptr::from_ref(self), park)
                 }
             };
             if !parked {
@@ -15161,7 +15229,7 @@ impl Queue {
         let mut discarded: [Option<KVec<GrownObj>>; RENDER_PAIRS_MAX] = [None, None];
         let mut next_ms: Option<u32> = None;
         let mut any_shrunk = false;
-        {
+        let unmap_claim = {
             let Some(mut g) = self.inner.try_lock() else {
                 if pressed {
                     self.tvb_pressure_shrink.store(true, Ordering::Release);
@@ -15219,7 +15287,10 @@ impl Queue {
                     restart_pending: slot.kept_since().is_some(),
                     m5_install_pending: sc.m5_install_end.is_some(),
                 };
-                match sksm_bulk_reclaim_due(state, now, comp_last_pub_ns, pressed) {
+                let last_use_ns = graph_last_use_ns(
+                    comp_last_pub_ns, sc.grown_pool.as_ref().map(|p| p.needed_ns),
+                );
+                match sksm_bulk_reclaim_due(state, now, last_use_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sc.reclaim_open_bulk_take() {
                             *out = Some(reclaimed);
@@ -15278,7 +15349,10 @@ impl Queue {
                     restart_pending,
                     m5_install_pending,
                 };
-                match sksm_bulk_reclaim_due(bulk_state, now, render_last_pub_ns, pressed) {
+                let last_use_ns = graph_last_use_ns(
+                    render_last_pub_ns, sr.plan_pool.as_ref().map(|p| p.needed_ns),
+                );
+                match sksm_bulk_reclaim_due(bulk_state, now, last_use_ns, pressed) {
                     BulkReclaimDecision::ReclaimNow => {
                         if let Some(reclaimed) = sr.reclaim_open_bulk_take() {
                             *bulk_out = Some(reclaimed);
@@ -15357,7 +15431,10 @@ impl Queue {
             if any_shrunk {
                 inner.want_tvb_promote = false;
             }
-        }
+            // Claimed under `self.inner`, as a park checks it: a graph parked before its ranges
+            // are unmapped could go to another queue of this VM, which maps the same ranges.
+            self.claim_g17p_submit()
+        };
         // Discard reclaimed bulk objects and TVB extensions strictly outside `self.inner`
         // (while still holding `_kick_guard`) to preserve lock ordering with `self.vm.inner`.
         let mut drop_g17p_comp_claim = false;
@@ -15385,12 +15462,15 @@ impl Queue {
                 ext.discard(&self.vm);
             }
         }
+        drop(unmap_claim);
         drop(_kick_guard);
         if let Some(ms) = next_ms {
             self.arm_tvb_idle_work(ms);
         }
     }
-    fn reclaim_render_siblings(&self) {
+    /// Gives idle second render graphs back while the open queues want more graphs than there are,
+    /// at most `max` of them.
+    fn reclaim_render_siblings(&self, max: usize) {
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
@@ -15399,15 +15479,28 @@ impl Queue {
             let mut owners = self.fw.render_sibling_owners().lock();
             'outer: for bound in [false, true] {
                 let mut i = 0;
-                while i < owners.len() && self.fw.render_pair_demand(owners.len())
-                        > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
+                while i < owners.len() && reclaimed.len() < max
+                    && self.fw.render_pair_demand(owners.len()) > crate::fw::SKSM_RENDER_GRAPH_SLOTS
+                {
                     // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`),
                     // and the list's lock is held.
                     let q = unsafe { &*owners[i].0 };
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                                && !g.render_sibling.as_ref().is_some_and(|sib| {
+                                    render_sibling_pinned(
+                                        sib.graph.bulk.is_some(), q.g17p_claimed(true),
+                                    )
+                                })
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
+                            // The firmware may still have to read an install item of a graph that
+                            // has no work yet.
+                            if g.render_sibling.as_ref().is_some_and(|s| !s.graph.items_consumed())
+                            {
+                                i += 1;
+                                continue;
+                            }
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
@@ -15639,7 +15732,7 @@ impl Queue {
         );
         sr.quarantine_rgen = fw.reset_generation();
         sr.pinned_vm = Some(vm.clone());
-        sr.quarantine_claim = claim.take();
+        sr.quarantine_claim = claim.take().map(QuotaClaim::quarantined);
         fw.quarantine_sksm_render_graph(slot_id, sr);
         true
     }
@@ -16062,6 +16155,32 @@ mod render_overlap_tests {
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8132).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x6050).unwrap()));
         assert!(!crate::fw::Firmware::spec_is_g17p(crate::chip::lookup_by_id(0x8142).unwrap()));
+    }
+    #[test]
+    fn test_first_graph_outranks_second_ones() {
+        /* The M5 Max waits for a second graph to come back, the M5 Pro has none. */
+        let serves = |cores_id, core_id| {
+            let pairs = crate::chip::select_t6050(cores_id, core_id).unwrap().render_pairs();
+            [Park::Render, Park::Qid].map(|park| second_graph_serves(park, pairs))
+        };
+        assert_eq!(serves(0x0b04_1100, 0x0011_040a), [true, false]);
+        assert_eq!(serves(0x0b03_1100, 0x0011_020a), [false, false]);
+        /* While a queue waits, a busy client starts nothing on its second graph, so it runs dry.
+         * It fills its first one as a queue does that never had a second. */
+        let depth = render_depth(true, 2);
+        let busy = [(depth, 5, true), (1, 6, true)];
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, false)], depth, None, true), 1);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, None, true), 0);
+        assert_eq!(render_pair(&busy[..usable_render_pairs(true, true)], depth, Some(1), true), 0);
+        assert_eq!([usable_render_pairs(false, false), usable_render_pairs(false, true)], [1, 1]);
+        /* The idle shrink took a second graph's bulk memory, or a submit brings it back: the
+         * graph stays for now. With nothing being mapped it goes back, also from a queue that
+         * submits. */
+        assert_eq!(
+            [(false, true), (false, false), (true, true), (true, false)]
+                .map(|(has_bulk, claimed)| render_sibling_pinned(has_bulk, claimed)),
+            [true, false, false, false],
+        );
     }
     #[test]
     fn test_tvb_defer_ignores_eagain_race() {
@@ -16964,6 +17083,26 @@ mod sksm_base_mem_tests {
         );
         assert_eq!(engine_last_pub_ns(Some(t0), [0, busy].into_iter()), busy);
         assert_eq!(engine_last_pub_ns(None, core::iter::empty()), 0);
+
+        // The same graph, now with a pool that grew for a large job at `t0`. Small jobs need less
+        // than half of it, so it goes back although the engine works, whichever graph they use.
+        let needed = pool_needed_ns(t0, 74, 14, busy);
+        assert_eq!(needed, t0);
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy, graph_last_use_ns(last, Some(needed)), false),
+            BulkReclaimDecision::ReclaimNow,
+        );
+        // Jobs that need about this size keep it: the next one would grow it again.
+        for blocks in [7, 13, 14, 20] {
+            assert_eq!(pool_needed_ns(t0, 14, blocks, busy), busy);
+        }
+        assert_eq!(pool_needed_ns(t0, 14, 6, busy), t0);
+        assert_eq!(
+            sksm_bulk_reclaim_due(idle, busy, graph_last_use_ns(last, Some(busy)), false),
+            BulkReclaimDecision::Wait(SKSM_BULK_RECLAIM_IDLE_NS),
+        );
+        // Without a grown pool only the engine's time counts.
+        assert_eq!(graph_last_use_ns(last, None), last);
 
         // Every safety guard blocks both idle expiry and pressure reclaim.
         let guards: [&dyn Fn(&mut BulkReclaimState); 13] = [

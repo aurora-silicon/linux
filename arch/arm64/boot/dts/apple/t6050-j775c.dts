@@ -863,6 +863,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
+				apple,power-key-id = "PHPC";
 				apple,ane-cpu-opp = <&t6050_p_opp_4188>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
