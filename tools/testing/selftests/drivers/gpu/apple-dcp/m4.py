@@ -678,6 +678,7 @@ struct iomfb_m4 {
     void *active_fb;
     bool ctm_set,ctm_pending;
     bool adapt_active,adapt_pending;
+    bool curve_checked;
     bool gate_capable,gated,display_off,powered_off;
     struct delayed_work gate_work;
     u64 gate_cycles;
@@ -1301,6 +1302,7 @@ struct iomfb_m4 {
     struct work_struct adapt_work;
     s64 adapt[9];
     bool adapt_active,adapt_pending;
+    bool curve_checked;
     bool powered_off;
     bool display_off;
     u64 display_off_cycles;
@@ -1453,6 +1455,12 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     if(order) d590_done(r,&swap);
     else assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
     assert(dcp_m4_swap_take_completion(&swap)==1);
+    return 0;
+}
+static int iomfb_m4_clear_curve(struct iomfb_m4 *dcp)
+{
+    assert(dcp->lock==1);
+    dcp->curve_checked=true;
     return 0;
 }
 ''' + functions + '\n' + bl_wait + '\n' + '\n'.join(block(backend, name) for name in (
