@@ -857,6 +857,7 @@
 
 /* The PMP, with its values from the boot loader */
 #include "t6050-pmp.dtsi"
+#include "t6050-pro-dram.dtsi"
 
 &aop_accel {
 	label = "accel-base";
