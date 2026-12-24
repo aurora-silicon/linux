@@ -1442,12 +1442,12 @@ static J873_POLICY_WORDS: &[(usize, u32)] = &[
     (0x6520, 1), (0x6c6c, 0x4336_6667), (0x6cac, 0x44e5_c000), (0x6cec, 0x42f0_0000),
 ];
 
-/// J873 G18G Common26 Region-C overrides: idle policy 0 (managed via DevCtl), ADT tunables,
-/// detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
+/// J873 G18G Common26 Region-C overrides: ADT power/standby tunables (keeping the Common26
+/// idle power-off default 1 at +0x30 so firmware does not re-disable idle power-off on cold
+/// wakes), detailed TA/CL progress sampler (0x232 at +0x9ac), and raised compute progress limit
 /// (1000 at +0x9a4, ~3.0 s vs default 250 / ~758 ms) so legitimate long compute dispatches
 /// complete while real hangs still trip the host 2 s watchdog and firmware mode-2 recovery.
-static J873_REGION_C_WORDS: [(usize, u32); 9] = [
-    (0x0030, 0),
+static J873_REGION_C_WORDS: [(usize, u32); 8] = [
     (0x0088, 0x8f16),
     (0x008c, 1300),
     (0x0090, 1300),
