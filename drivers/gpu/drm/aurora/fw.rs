@@ -5741,6 +5741,8 @@ pub(crate) struct Firmware {
     held_kills: Mutex<KVec<HeldKill>>,
     kill_beside_at: AtomicU64,
     sksm_queues: AtomicU32,
+    /// Queues that wait for their first render graph (`Queue::park_retry`).
+    first_graph_waits: AtomicU32,
     #[pin]
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
@@ -6445,6 +6447,7 @@ impl Firmware {
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
                 held_kills <- new_mutex!(KVec::new()),
                 kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
+                first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 g17p_comp_pool_owners <- new_mutex!(KVec::new()),
                 g17p_render_pool_owners <- new_mutex!(KVec::new()),
@@ -13151,6 +13154,8 @@ impl Firmware {
             self.sksm_queues.fetch_add(1, Ordering::Relaxed);
         } else { self.sksm_queues.fetch_sub(1, Ordering::Relaxed); }
     }
+
+    pub(crate) fn first_graph_waits(&self) -> &AtomicU32 { &self.first_graph_waits }
 
     pub(crate) fn render_sibling_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
         &self.render_sibling_owners
