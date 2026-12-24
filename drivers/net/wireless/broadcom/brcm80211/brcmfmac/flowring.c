@@ -4,6 +4,7 @@
  */
 
 
+#include <linux/bitmap.h>
 #include <linux/types.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
@@ -173,7 +174,8 @@ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 	}
 	if (found) {
 		for (i = 0; i < flow->nrofrings; i++) {
-			if (!flow->rings[i])
+			if (!flow->rings[i] &&
+			    !test_bit(i, flow->quarantined))
 				break;
 		}
 		if (i < flow->nrofrings) {
@@ -206,7 +208,7 @@ u8 brcmf_flowring_tid(struct brcmf_flowring *flow, u16 flowid)
 	spin_lock_irqsave(&flow->block_lock, flags);
 	if (flowid < flow->nrofrings) {
 		ring = flow->rings[flowid];
-		if (ring)
+		if (ring && ring->status != RING_CLOSING)
 			tid = flow->hash[ring->hash_id].fifo;
 	}
 	spin_unlock_irqrestore(&flow->block_lock, flags);
@@ -258,7 +260,8 @@ static void brcmf_flowring_block_locked(struct brcmf_flowring *flow, u16 flowid,
 	brcmf_txflowblock_if(ifp, BRCMF_NETIF_STOP_REASON_FLOW, blocked);
 }
 
-void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
+static void brcmf_flowring_delete_common(struct brcmf_flowring *flow,
+					 u16 flowid, bool quarantine)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
 	struct brcmf_flowring_ring *ring;
@@ -276,6 +279,9 @@ void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
 		spin_unlock_irqrestore(&flow->block_lock, flags);
 		return;
 	}
+
+	if (quarantine)
+		__set_bit(flowid, flow->quarantined);
 
 	ring = flow->rings[flowid];
 	if (!ring) {
@@ -299,6 +305,26 @@ void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
 		brcmf_txfinalize(ifp, skb, false);
 
 	kfree(ring);
+}
+
+void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid)
+{
+	brcmf_flowring_delete_common(flow, flowid, false);
+}
+
+void brcmf_flowring_quarantine(struct brcmf_flowring *flow, u16 flowid)
+{
+	brcmf_flowring_delete_common(flow, flowid, true);
+}
+
+void brcmf_flowring_unquarantine(struct brcmf_flowring *flow, u16 flowid)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&flow->block_lock, flags);
+	if (flowid < flow->nrofrings)
+		__clear_bit(flowid, flow->quarantined);
+	spin_unlock_irqrestore(&flow->block_lock, flags);
 }
 
 u32 brcmf_flowring_enqueue(struct brcmf_flowring *flow, u16 flowid,
@@ -455,15 +481,22 @@ struct brcmf_flowring *brcmf_flowring_attach(struct device *dev, u16 nrofrings)
 	u32 i;
 
 	flow = kzalloc_flex(*flow, rings, nrofrings);
-	if (flow) {
-		flow->nrofrings = nrofrings;
-		flow->dev = dev;
-		spin_lock_init(&flow->block_lock);
-		for (i = 0; i < ARRAY_SIZE(flow->addr_mode); i++)
-			flow->addr_mode[i] = ADDR_INDIRECT;
-		for (i = 0; i < ARRAY_SIZE(flow->hash); i++)
-			flow->hash[i].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
+	if (!flow)
+		return NULL;
+
+	flow->quarantined = bitmap_zalloc(nrofrings, GFP_KERNEL);
+	if (!flow->quarantined) {
+		kfree(flow);
+		return NULL;
 	}
+
+	flow->nrofrings = nrofrings;
+	flow->dev = dev;
+	spin_lock_init(&flow->block_lock);
+	for (i = 0; i < ARRAY_SIZE(flow->addr_mode); i++)
+		flow->addr_mode[i] = ADDR_INDIRECT;
+	for (i = 0; i < ARRAY_SIZE(flow->hash); i++)
+		flow->hash[i].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
 
 	return flow;
 }
@@ -497,6 +530,7 @@ void brcmf_flowring_detach(struct brcmf_flowring *flow)
 		search = search->next;
 		kfree(remove);
 	}
+	bitmap_free(flow->quarantined);
 	kfree(flow);
 }
 
