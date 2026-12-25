@@ -4139,7 +4139,11 @@ pub(crate) struct FeedDetector {
     max_refill_ticks: u64,
     min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
+    busy_window_ticks: u64,
     last_end: AtomicU64,
+    busy_win_start: AtomicU64,
+    busy_win_prev: AtomicU64,
+    busy_win_cur: AtomicU64,
     last_start: AtomicU64,
     exec_ticks: AtomicU64,
     unmeasured_pass: AtomicBool,
@@ -4161,6 +4165,9 @@ pub(crate) struct FeedDetector {
 impl FeedDetector {
     const MAX_REFILL_PER_SEC: u64 = 500;
     const FEED_MIN_RUN_PER_SEC: u64 = 125;
+    const BUSY_WINDOW_PER_SEC: u64 = 5;
+    const TURNAROUND_ENTER_BUSY_PERMILLE: u32 = 600;
+    const TURNAROUND_HOLD_BUSY_PERMILLE: u32 = 450;
     const EWMA_WINDOW: u64 = 8;
     const STREAK_ON: u32 = 8;
     const STREAK_MAX: u32 = 64;
@@ -4177,7 +4184,11 @@ impl FeedDetector {
             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
+            busy_window_ticks: counter_hz / Self::BUSY_WINDOW_PER_SEC,
             last_end: AtomicU64::new(0),
+            busy_win_start: AtomicU64::new(0),
+            busy_win_prev: AtomicU64::new(0),
+            busy_win_cur: AtomicU64::new(0),
             last_start: AtomicU64::new(0),
             exec_ticks: AtomicU64::new(0),
             unmeasured_pass: AtomicBool::new(false),
@@ -4210,6 +4221,97 @@ impl FeedDetector {
         next
     }
 
+    fn busy_share_permille(prev: u64, cur: u64, offset: u64, w: u64) -> u32 {
+        if w == 0 {
+            return 0;
+        }
+        let prev = prev.min(w);
+        let cur = cur.min(w);
+        let prev_weight = w.saturating_sub(offset.min(w));
+        let prev_contrib = match prev.checked_mul(prev_weight) {
+            Some(prod) => prod / w,
+            None => (prev / 1000).saturating_mul(prev_weight) / (w / 1000).max(1),
+        };
+        crate::power::permille_of(cur.saturating_add(prev_contrib).min(w), w)
+    }
+
+    fn note_busy_window(&self, eff_start: u64, end: u64) -> u32 {
+        let w = self.busy_window_ticks;
+        if w == 0 || end <= eff_start {
+            return 0;
+        }
+        let global_busy = end - eff_start;
+        let mut win_start = self.busy_win_start.load(Ordering::Acquire);
+        if win_start == 0 {
+            win_start = match self.busy_win_start.compare_exchange(
+                0,
+                eff_start,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => eff_start,
+                Err(actual) => actual,
+            };
+        }
+        let elapsed = end.saturating_sub(win_start);
+        if elapsed < w {
+            let cur = self
+                .busy_win_cur
+                .fetch_add(global_busy, Ordering::AcqRel)
+                .saturating_add(global_busy);
+            let prev = self.busy_win_prev.load(Ordering::Acquire);
+            return Self::busy_share_permille(prev, cur, elapsed, w);
+        }
+        let steps = elapsed / w;
+        let (new_start, in_old, in_prev, in_new) = if steps == 1 {
+            let boundary = win_start.saturating_add(w);
+            let in_old = boundary.saturating_sub(eff_start.max(win_start));
+            let in_new = end.saturating_sub(eff_start.max(boundary));
+            (boundary, in_old, 0, in_new)
+        } else if eff_start >= win_start.saturating_add(w.saturating_mul(2)) {
+            let pass_span = end.saturating_sub(eff_start);
+            if pass_span >= w {
+                let rem = pass_span % w;
+                (end.saturating_sub(rem), 0, w, rem)
+            } else {
+                (eff_start, 0, 0, pass_span)
+            }
+        } else {
+            let boundary = win_start.saturating_add(steps.saturating_mul(w));
+            let prev_start = boundary.saturating_sub(w);
+            let in_prev = boundary.saturating_sub(eff_start.max(prev_start));
+            let in_new = end.saturating_sub(eff_start.max(boundary));
+            (boundary, 0, in_prev, in_new)
+        };
+        let new_cur = in_new.min(w);
+        if self
+            .busy_win_start
+            .compare_exchange(win_start, new_start, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let old_cur = self.busy_win_cur.swap(new_cur, Ordering::AcqRel);
+            let new_prev = if steps == 1 {
+                old_cur.saturating_add(in_old).min(w)
+            } else {
+                in_prev.min(w)
+            };
+            self.busy_win_prev.store(new_prev, Ordering::Release);
+            return Self::busy_share_permille(
+                new_prev,
+                new_cur,
+                end.saturating_sub(new_start),
+                w,
+            );
+        }
+        let cur = self
+            .busy_win_cur
+            .fetch_add(global_busy, Ordering::AcqRel)
+            .saturating_add(global_busy);
+        let cur_start = self.busy_win_start.load(Ordering::Acquire);
+        let prev = self.busy_win_prev.load(Ordering::Acquire);
+        Self::busy_share_permille(prev, cur, end.saturating_sub(cur_start), w)
+    }
+
     #[cfg(CONFIG_KUNIT)]
     pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
         self.note_pass(context, start, end, now_ns, true);
@@ -4230,12 +4332,13 @@ impl FeedDetector {
             }
             return;
         }
+        let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
+        let busy_permille = self.note_busy_window(eff_start, end);
         if measured {
             let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
             if prev_start != 0 && start < prev_start {
                 self.unmeasured_pass.store(true, Ordering::Release);
             } else {
-                let eff_start = start.max(global_prev);
                 self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
             }
         }
@@ -4305,11 +4408,16 @@ impl FeedDetector {
         };
         if streak < Self::STREAK_ON { return; }
         let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
-        let turnaround_div = if self.active.load(Ordering::Acquire) {
-            Self::TURNAROUND_HOLD_DIV
-        } else { Self::TURNAROUND_ENTER_DIV };
-        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+        let hold = self.active.load(Ordering::Acquire)
+            && now_ns < self.until.load(Ordering::Acquire);
+        let (turnaround_div, turnaround_busy_min) = if hold {
+            (Self::TURNAROUND_HOLD_DIV, Self::TURNAROUND_HOLD_BUSY_PERMILLE)
+        } else {
+            (Self::TURNAROUND_ENTER_DIV, Self::TURNAROUND_ENTER_BUSY_PERMILLE)
+        };
+        let turnaround_candidate = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        let turnaround_exposed = turnaround_candidate && busy_permille >= turnaround_busy_min;
         if refill_bound || turnaround_exposed {
             if ctx_sustained {
                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
@@ -4317,7 +4425,7 @@ impl FeedDetector {
                     self.pending.store(true, Ordering::Release);
                 }
             }
-        } else {
+        } else if !turnaround_candidate {
             self.bound_until
                 .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
         }
