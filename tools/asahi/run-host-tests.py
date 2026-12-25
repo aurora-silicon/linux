@@ -741,7 +741,9 @@ ASAHI_TESTS = {
     'hibernate-layout-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
                                    'mbox-nomap-not-kept', 'no-t8103-exclude',
-                                   'reject-identity-dma-ranges'), out()),
+                                   'reject-identity-dma-ranges',
+                                   'layout-not-required', 'sep-handoff-ignored',
+                                   'blocks-other-machines'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-fixed-only',
                                    'pmc7-anywhere', 'expose-8-9',
