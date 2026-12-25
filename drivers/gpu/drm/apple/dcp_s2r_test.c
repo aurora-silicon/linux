@@ -323,7 +323,7 @@ static int dcp_s2r_test_stop_powered(struct device *dev, u32 streams)
 }
 
 /* Exercise the deep-sleep veto even on a guest that defaults to s2idle. */
-static bool dcp_s2r_test_platform_sleep(void)
+static bool dcp_s2r_test_deep_selected(void)
 {
 	return true;
 }
@@ -337,7 +337,7 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_t8122(struct kunit *test)
 	ctx->dcp->s2r_fw_down = true;
 	ctx->dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
 	ctx->restore_failures = 1;
-	kunit_activate_static_stub(test, dcp_s2r_platform_sleep, dcp_s2r_test_platform_sleep);
+	kunit_activate_static_stub(test, dcp_s2r_deep_selected, dcp_s2r_test_deep_selected);
 	kunit_activate_static_stub(test, dcp_s2r_stop_powered, dcp_s2r_test_stop_powered);
 	kunit_activate_static_stub(test, dcp_s2r_dart_streams, dcp_s2r_test_saved_streams);
 	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
