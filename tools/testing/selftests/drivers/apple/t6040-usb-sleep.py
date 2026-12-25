@@ -175,7 +175,7 @@ struct dwc3_apple {
     u32 sleep_guid;
     int sleep_phase, sleep_stop_ret;
     bool sleep_syscore;
-    bool sleep_tunnel, sleep_tunnel_taken;
+    bool sleep_tunnel, sleep_tunnel_taken, sleep_tunnel_pending;
     int sleep_tunnel_role, sleep_tunnel_result;
     struct work_struct sleep_tunnel_work;
 };
@@ -623,7 +623,7 @@ static void hdmi_monitor_comes(void) { plug_monitor(true, true); }
 
 int main(void)
 {
-    puts("TAP version 13\n1..25");
+    puts("TAP version 13\n1..26");
     for (int display_first = 0; display_first < 2; display_first++) {
         plug_hub(true); plug_monitor(true, false);
         for (int i = 0; i < 3; i++) {
@@ -1140,6 +1140,38 @@ int main(void)
         }
     }
     result(25, "the USB4 worker restores the requested host, device or disconnected state");
+    /* The role switch can run after finish unlocks and before the worker takes the lock. */
+    for (int outcome = APPLE_T6050_CIO_USB_KEPT; outcome <= DWC3_APPLE_TUNNEL_REINIT; outcome++) {
+        if (outcome == APPLE_T6050_CIO_USB_LOST)
+            continue;
+        for (int first = USB_ROLE_NONE; first <= USB_ROLE_DEVICE; first++) {
+            if (first == USB_ROLE_HOST)
+                continue;
+            plug_hub(false);
+            A.hw = &ss;
+            A.usb2_phy = &native;
+            A.role_sw = A.sleep_deep = A.core_active = true;
+            A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+            restarts = 0;
+            if (dwc3_apple_sleep_prepare_work(&A) || !A.sleep_tunnel ||
+                dwc3_usb_role_switch_set(&sw, first))
+                failed = true;
+            tunnel_result = outcome;
+            scoped_guard(mutex, &A.lock)
+                dwc3_apple_tunnel_done(&A);
+            A.sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+            if (restarts != 1 || dwc3_usb_role_switch_get(&sw) != first)
+                failed = true;
+            if (dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST))
+                failed = true;
+            dwc3_apple_tunnel_work(&A.sleep_tunnel_work);
+            if (A.sleep_tunnel_pending || dwc3_usb_role_switch_get(&sw) != USB_ROLE_HOST ||
+                A.dwc.xhci != &xhci ||
+                lost != (outcome == APPLE_T6050_CIO_USB_PARKED))
+                failed = true;
+        }
+    }
+    result(26, "a host request before tunnel work keeps a live host and restarts a parked one");
     return any_failed;
 }
 '''
@@ -1198,7 +1230,8 @@ def main():
     program += functions(states, ["dwc3_apple_state_for_role"])
     program += functions(glue, [
         "dwc3_usb_role_switch_set", "dwc3_usb_role_switch_get", "dwc3_apple_sleep_role",
-        "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume", "dwc3_apple_tunnel_done",
+        "dwc3_apple_tunnel_keep", "dwc3_apple_tunnel_resume",
+        "dwc3_apple_tunnel_host_live", "dwc3_apple_tunnel_done",
         "dwc3_apple_tunnel_work",
         "dwc3_apple_t6050_can_keep", "dwc3_apple_t6050_prepare",
         "dwc3_apple_host_has_devices", "dwc3_apple_disk_in_use",
@@ -1219,6 +1252,10 @@ def main():
     program += TESTS
 
     mutants = {
+        "forget-queued-role": ("appledwc->sleep_tunnel_pending = true;", "", "not ok 26 "),
+        "stale-queued-role": ("if (appledwc->sleep_tunnel || appledwc->sleep_tunnel_pending)",
+                              "if (appledwc->sleep_tunnel)", "not ok 26 "),
+        "worker-still-pending": ("appledwc->sleep_tunnel_pending = false;", "", "not ok 26 "),
         "drop-tunnel-device": ("if (appledwc->sleep_tunnel_role != USB_ROLE_NONE)",
                                "if (appledwc->sleep_tunnel_role == USB_ROLE_HOST)", "not ok 25 "),
         "stale-admission-role": ("appledwc->sleep_role_pending = false;\n\t\tappledwc->sleep_tunnel_role = role;",
