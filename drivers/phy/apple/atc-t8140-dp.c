@@ -1,7 +1,26 @@
-/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
-/* Copyright 2026 Aurora Silicon */
-#ifndef APPLE_ATC_T8140_DP_H
-#define APPLE_ATC_T8140_DP_H
+// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+/*
+ * DisplayPort main-link sequences for the T8140 generation of the Apple Type-C
+ * PHY, and the USB lane context they save and restore on fixed-hub ports.
+ *
+ * Copyright 2026 Aurora Silicon
+ */
+
+#include <linux/array_size.h>
+#include <linux/bitops.h>
+#include <linux/bits.h>
+#include <linux/build_bug.h>
+#include <linux/cleanup.h>
+#include <linux/delay.h>
+#include <linux/dev_printk.h>
+#include <linux/errno.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/mutex.h>
+#include <linux/phy/phy.h>
+#include <linux/types.h>
+
+#include "atc-internal.h"
 
 /* Masks are the union of writes in the public J700 DP start/voltage/stop paths. */
 struct j700_usb_field {
@@ -51,7 +70,7 @@ static void j700_usb_field(unsigned int index, unsigned int lane, u32 *offset, u
 }
 
 /* Capture before the first DP tunable or idle write; never replace a retained context. */
-static int j700_usb_capture(struct apple_atcphy *p, enum atcphy_mode mode)
+int atcphy_j700_usb_capture(struct apple_atcphy *p, enum atcphy_mode mode)
 {
 	const struct atcphy_mode_configuration *cfg = atcphy_get_mode_config(p, mode);
 
@@ -85,7 +104,7 @@ static int j700_usb_field_update(struct apple_atcphy *p, u32 offset, u32 mask,
 }
 
 /* Restore only DP-owned bits, with the PIPE parked and the DP PMA idle. */
-static int j700_usb_restore(struct apple_atcphy *p, enum atcphy_mode mode)
+int atcphy_j700_usb_restore(struct apple_atcphy *p, enum atcphy_mode mode)
 {
 	const struct atcphy_mode_configuration *cfg = atcphy_get_mode_config(p, mode);
 	const unsigned int power_order[] = { 2, 1, 0, 3 };
@@ -157,14 +176,14 @@ static int j700_usb_restore(struct apple_atcphy *p, enum atcphy_mode mode)
 }
 
 /* Retry only the idle operations claimed by an incomplete route change. */
-static int j700_dp_idle_pending(struct apple_atcphy *p)
+int atcphy_j700_dp_idle_pending(struct apple_atcphy *p)
 {
 	int ret;
 
 	for (unsigned int lane = 0; lane < 2; lane++) {
 		if (!(p->dp_idle_pmas & BIT(lane)))
 			continue;
-		ret = j700_pma_idle(p, lane);
+		ret = atcphy_j700_pma_idle(p, lane);
 		if (ret)
 			return ret;
 		p->dp_idle_pmas &= ~BIT(lane);
@@ -173,7 +192,7 @@ static int j700_dp_idle_pending(struct apple_atcphy *p)
 }
 
 /* Preserve the upper routing state established by the platform firmware. */
-static int j700_dp_route(struct apple_atcphy *p, bool four_lanes)
+int atcphy_j700_dp_route(struct apple_atcphy *p, bool four_lanes)
 {
 	u32 protocols = four_lanes ? 0x492 : (p->swap_lanes ? 0x252 : 0x489);
 
@@ -189,7 +208,7 @@ static int j700_dp_route(struct apple_atcphy *p, bool four_lanes)
 			continue;
 		p->dp_idle_pmas |= BIT(lane);
 	}
-	return j700_dp_idle_pending(p);
+	return atcphy_j700_dp_idle_pending(p);
 }
 
 /* Register facts from the authorized J700 hardware audit. */
@@ -375,7 +394,7 @@ static void j700_dp_outputs_off(struct apple_atcphy *p, unsigned int lane)
 	}
 }
 
-static int j700_dp_stop(struct apple_atcphy *p)
+int atcphy_j700_dp_stop(struct apple_atcphy *p)
 {
 	int ret;
 
@@ -400,7 +419,7 @@ static int j700_dp_stop(struct apple_atcphy *p)
 	for (unsigned int i = 0; i < 2; i++) {
 		if (!(p->dp_owned_pmas & BIT(i)))
 			continue;
-		ret = j700_pma_idle(p, i);
+		ret = atcphy_j700_pma_idle(p, i);
 		if (ret)
 			return ret;
 	}
@@ -468,7 +487,7 @@ static int j700_dp_start(struct apple_atcphy *p, unsigned int pmas, int rate, bo
 	return 0;
 }
 
-static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_opts_dp *o)
+int atcphy_j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_opts_dp *o)
 {
 	const struct atcphy_mode_configuration *mode;
 	unsigned int pmas, capacity, first, table;
@@ -491,7 +510,7 @@ static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_
 	if (ret)
 		return ret;
 	if ((o->set_rate && !o->link_rate) || (o->set_lanes && !o->lanes))
-		return o->set_voltages ? -EINVAL : j700_dp_stop(p);
+		return o->set_voltages ? -EINVAL : atcphy_j700_dp_stop(p);
 	/* The last completed mode cannot describe a partially changed lane route. */
 	if (p->mode_dirty || p->pipe_pending || p->usb_off_pending)
 		return -EBUSY;
@@ -522,12 +541,12 @@ static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_
 			return -EINVAL;
 		if (p->dp_link_rate != rate || p->dp_owned_pmas != pmas ||
 		    p->dp_spread_spectrum != o->ssc) {
-			ret = j700_dp_stop(p);
+			ret = atcphy_j700_dp_stop(p);
 			if (ret)
 				return ret;
 			ret = j700_dp_start(p, pmas, rate, o->ssc);
 			if (ret) {
-				int cleanup = j700_dp_stop(p);
+				int cleanup = atcphy_j700_dp_stop(p);
 
 				dev_err(p->dev, "DP setup failed: %d, cleanup: %d\n", ret, cleanup);
 				return ret;
@@ -547,5 +566,3 @@ static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_
 				 p->dp_presets[table][4 * o->voltage[i] + o->pre[i]]);
 	return 0;
 }
-
-#endif

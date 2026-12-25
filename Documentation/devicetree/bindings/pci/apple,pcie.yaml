@@ -296,6 +296,22 @@ patternProperties:
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
 
+      apple,pwren-off-ms:
+        default: 250
+        description:
+          Discharge hold time in milliseconds with pwren-gpios driven low
+          before powering on a cold-trained T6050 endpoint. Set to 0 when
+          the endpoint does not need a power-off discharge cycle, in which
+          case pwren-gpios is asserted high directly.
+
+      apple,pwren-on-ms:
+        minimum: 100
+        default: 150
+        description:
+          Power-on settle time in milliseconds after asserting pwren-gpios
+          before releasing PERST# on a cold-trained T6050 port (at least
+          PCIe CEM r5.0 Tpvperl of 100 ms).
+
       apple,no-refclk-gating:
         type: boolean
         description:
@@ -489,6 +505,8 @@ allOf:
         "^pci@":
           properties:
             apple,link-trained-by-bootloader: false
+            apple,pwren-off-ms: false
+            apple,pwren-on-ms: false
             apple,apcie-config-tunables: false
             apple,pcie-rc-tunables: false
             apple,pcie-rc-gen3-shadow-tunables: false
