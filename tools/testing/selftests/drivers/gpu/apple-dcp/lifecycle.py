@@ -1312,14 +1312,14 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
-    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.c'
     sleep = v27.read_text() if v27.exists() else ''
     replug_call = 'dcp_v27_hdmi_replug(dcp, '
     if replug_call in sleep:
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
-    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.c'
     native = ext272.read_text() if ext272.exists() else ''
     reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
     if reinit_call in native:
