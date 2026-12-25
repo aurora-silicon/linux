@@ -1565,7 +1565,10 @@ void aurora_shim_huge_mnt_create(struct drm_device *ddev)
 	if (ret)
 		dev_warn(ddev->dev,
 			 "drm_aurora: huge shmem mount failed (%d)\n", ret);
-	else if (mnt)
+	else if (mnt) {
+		drm_gem_huge_mnt_set_compact_order(ddev, get_order(SZ_2M));
 		dev_info(ddev->dev,
-			 "drm_aurora: huge shmem mount active (within_size)\n");
+			 "drm_aurora: huge shmem mount active (within_size, compact_order=%u)\n",
+			 drm_gem_get_huge_compact_order(ddev));
+	}
 }

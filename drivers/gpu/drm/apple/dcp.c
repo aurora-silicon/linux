@@ -6143,6 +6143,7 @@ MODULE_PARM_DESC(panel_hdr,
  */
 static const char * const dcp_panel_hdr_seen[] = {
 	"apple,j516c",		/* firmware 27.2, linux#5675 */
+	"apple,j714s",		/* firmware 27.2 */
 	"apple,j716c",		/* firmware 27.2 */
 };
 

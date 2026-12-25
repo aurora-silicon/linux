@@ -1512,6 +1512,9 @@ struct apple_dcp {
 	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
 	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
+	/* Last requested surface ratio and registered notification target. */
+	u32 fp16_hm;
+	struct device *fp16_kdev;
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
@@ -2087,7 +2090,7 @@ struct apple_dcp {
 		void (*kick)(struct apple_dcp *dcp);
 		/* Steps a running fade when no frame does. */
 		struct delayed_work fade_work;
-		/* The last commit that was not for the level alone. */
+		/* Last compositor frame that could carry a backlight change. */
 		ktime_t last_frame;
 		struct work_struct notify_work;
 		struct delayed_work retry_work;
