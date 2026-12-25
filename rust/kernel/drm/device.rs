@@ -297,7 +297,8 @@ pub struct Device<T: drm::Driver, C: DeviceContext = Normal> {
 }
 
 impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
-    pub(crate) fn as_raw(&self) -> *mut bindings::drm_device {
+    /// Returns the raw `struct drm_device` pointer.
+    pub fn as_raw(&self) -> *mut bindings::drm_device {
         self.dev.get()
     }
 

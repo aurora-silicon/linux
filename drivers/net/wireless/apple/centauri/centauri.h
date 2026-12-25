@@ -10,6 +10,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
+#define CEN_ALPHA_WINDOW_SIZE SZ_32M
 #define CEN_ALPHA_SCRATCH_OFFSET SZ_8M
 #define CEN_ALPHA_SCRATCH_SIZE (5 * SZ_1M)
 
@@ -45,12 +46,14 @@ struct centauri {
 	/* Restart of a stopped firmware: requested by the Wi-Fi code, confirmed and run here */
 	struct delayed_work recover_work;
 	struct delayed_work boot_work;	/* the probe-time bring-up, run once */
+	struct list_head owner_node;	/* entry in centauri_owners for Beta fault routing */
 	spinlock_t recover_lock;	/* protects recovery/PM sleep state below */
 	struct notifier_block pm_nb;
 	unsigned long recover_at[3];
 	unsigned long recover_deadline;
 	unsigned long recover_deferred_delay;
 	unsigned int recover_active;	/* N1 recovery or debugfs boot step currently running */
+	bool owner_registered;
 	bool pm_nb_registered;
 	bool pm_sleeping;	/* system sleep or hibernation transition active */
 	bool aspm_sleep_held;	/* ASPM L0s/L1 suppressed across system sleep */
@@ -62,6 +65,7 @@ struct centauri {
 	bool restart_failed;	/* the last restart failed with the link up: try again */
 	bool warm_reset;	/* the root port describes the N1's warm reset: restart on a stop */
 	bool inject_stall;	/* debugfs test: the next check finds the firmware stopped */
+	bool beta_fault;	/* Beta transport reported firmware stop; confirm as stall */
 	bool wowlan_irq_wake;	/* Alpha MSI wake enabled across s2idle WoWLAN */
 };
 

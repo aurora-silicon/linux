@@ -9,6 +9,7 @@
 
 #include "avd.h"
 #include "avd-apple-protocol.h"
+#include "avd-apple-t6040.h"
 #include "avd-queue-internal.h"
 
 /* Borage 128-bit mailbox channel configuration table. */
@@ -73,6 +74,7 @@ const struct avd_apple_hw avd_t6040_apple_hw = {
 	.receive_ack = 0x010a804c,
 	.receive_ack_value = BIT(3),
 	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
+	.dma_addr_bits = AVD_T6040_IOVA_BITS,
 	.verified = false,
 };
 
@@ -117,11 +119,16 @@ const struct avd_apple_hw avd_borage_hw = {
 	.receive_status = 0x01558020,
 	.receive_mask = 0xf,
 	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
+	.dma_addr_bits = AVD_T6040_IOVA_BITS,
 	.verified = false,
 };
 
 struct avd_apple {
 	void __iomem *regs;
+	void __iomem *code;
+	void __iomem *sram;
+	void __iomem *mbox;
+	u32 mbox_base;
 	const struct avd_apple_hw *hw;
 	const struct firmware *image;
 	u32 shadow[AVD_APPLE_SHADOW_SIZE];
@@ -135,7 +142,15 @@ struct avd_apple {
 static inline void __iomem *avd_apple_reg(const struct avd_apple *apple,
 					  u32 offset)
 {
-	return apple->regs + (offset - apple->hw->aperture_origin);
+	const struct avd_apple_hw *hw = apple->hw;
+
+	if (apple->regs)
+		return apple->regs + (offset - hw->aperture_origin);
+	if (offset >= hw->imem && offset - hw->imem < hw->imem_size)
+		return apple->code + (offset - hw->imem);
+	if (offset >= hw->dmem && offset - hw->dmem < hw->dmem_size)
+		return apple->sram + (offset - hw->dmem);
+	return apple->mbox + (offset - apple->mbox_base);
 }
 
 static void avd_apple_release_image(void *data)
@@ -164,6 +179,44 @@ static int avd_apple_image_present(struct avd_apple *apple)
 	return 0;
 }
 
+static int avd_apple_map_windows(struct avd_dev *avd, struct avd_apple *apple)
+{
+	const struct avd_apple_hw *hw = apple->hw;
+	struct resource *res, *code, *sram, *mbox;
+
+	res = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "apple");
+	if (res) {
+		apple->regs = devm_ioremap_resource(avd->dev, res);
+		return PTR_ERR_OR_ZERO(apple->regs);
+	}
+	if (hw->transport != AVD_APPLE_TRANSPORT_M3)
+		return -ENXIO;
+
+	code = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "code");
+	sram = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "sram");
+	mbox = platform_get_resource_byname(avd->pdev, IORESOURCE_MEM, "mbox");
+	if (!avd->code || !avd->mbox || !code || !sram || !mbox ||
+	    resource_size(code) < hw->imem_size ||
+	    resource_size(sram) < hw->dmem_size ||
+	    resource_size(mbox) < 0x100)
+		return -ENXIO;
+	if (!avd->sram) {
+		avd->sram = devm_ioremap_resource(avd->dev, sram);
+		if (IS_ERR(avd->sram)) {
+			int ret = PTR_ERR(avd->sram);
+
+			avd->sram = NULL;
+			return ret;
+		}
+		avd->sram_size = resource_size(sram);
+	}
+	apple->code = avd->code;
+	apple->sram = avd->sram;
+	apple->mbox = avd->mbox;
+	apple->mbox_base = hw->mcpu_ctrl & ~0xfffU;
+	return 0;
+}
+
 static int avd_apple_probe(struct avd_dev *avd)
 {
 	const struct avd_apple_hw *hw = avd->variant->apple;
@@ -178,9 +231,9 @@ static int avd_apple_probe(struct avd_dev *avd)
 	if (!apple)
 		return -ENOMEM;
 	apple->hw = hw;
-	apple->regs = devm_platform_ioremap_resource_byname(avd->pdev, "apple");
-	if (IS_ERR(apple->regs))
-		return PTR_ERR(apple->regs);
+	ret = avd_apple_map_windows(avd, apple);
+	if (ret)
+		return ret;
 	/* Firmware bytes remain in vendorfw; this driver never embeds an image. */
 	ret = firmware_request_nowarn(&apple->image, hw->fw_name, avd->dev);
 	if (ret && ret != -ENOENT)
@@ -272,6 +325,8 @@ static int avd_apple_boot(struct avd_dev *avd)
 		dev_info(avd->dev, "Apple MCPU firmware %u.%u.%u (%08x)\n",
 			 apple->version >> 8, (apple->version >> 4) & 0xf,
 			 apple->version & 0xf, apple->version);
+	if (hw->transport == AVD_APPLE_TRANSPORT_M3)
+		avd_pm_prepare_piodma_apple(avd);
 	avd_apple_mcpu_enable(apple);
 	ret = readl_poll_timeout(avd_apple_reg(apple, hw->ready), value,
 				 value == 1, 10, 10000);
@@ -295,6 +350,19 @@ static int avd_apple_boot(struct avd_dev *avd)
 			if (ret)
 				return ret;
 		}
+	}
+	if (hw->transport == AVD_APPLE_TRANSPORT_M3) {
+		u32 dma_cfg[AVD_T6040_DMEM_DMA_CFG_WORDS];
+		unsigned int i;
+
+		avd_t6040_fill_dma_config(dma_cfg, 0);
+		for (i = 0; i < ARRAY_SIZE(dma_cfg); i++)
+			writel(dma_cfg[i],
+			       avd_apple_reg(apple,
+					     AVD_T6040_DMEM_DMA_CFG_BASE +
+					     i * 4));
+		/* Ensure the DMEM DMA config table is visible before ring use. */
+		wmb();
 	}
 	apple->producer = 0;
 	apple->consumer = 0;
@@ -514,10 +582,12 @@ static irqreturn_t avd_apple_irq(struct avd_dev *avd)
 	bool completed = false;
 	u32 addr;
 
-	while (budget-- && avd_apple_rx_pop(apple, &addr)) {
+	while (budget--) {
 		unsigned int next = (apple->shadow_write + 1) & 63;
 
 		if (next == apple->shadow_read)
+			break;
+		if (!avd_apple_rx_pop(apple, &addr))
 			break;
 		apple->shadow[apple->shadow_write] = addr;
 		apple->shadow_write = next;

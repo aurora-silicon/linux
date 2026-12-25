@@ -922,15 +922,10 @@ static void ave_debugfs_init(struct ave_dev *ave)
 	ave_debugfs_mctf(ave);
 }
 
-/*
- * The encoder pipes, the DMA block and the motion engines, then optionally
- * "perf": a performance floor the encoder needs to run at full speed, such
- * as the SoC rail floor on the M4 Pro. It is held while the encoder is
- * powered, like the other domains, so it ends with the last session.
- */
+/* Power domains required whenever the encoder is active. */
 static const char *const ave_pd_names[] = { "dma", "pipe4", "pipe5", "me0",
-					    "me1", "perf" };
-static const char *const ave_core_pd_names[] = { "core", "perf" };
+					    "me1" };
+static const char *const ave_core_pd_names[] = { "core" };
 
 /*
  * Map the address filter a DART of the encoder names ("dapf"), read-only,
@@ -1073,18 +1068,39 @@ static int ave_attach_dma_faults(struct ave_dev *ave)
 					ave->dma_faults);
 }
 
+static void ave_detach_perf(void *perf_dev)
+{
+	pm_runtime_dont_use_autosuspend(perf_dev);
+	dev_pm_domain_detach(perf_dev, false);
+}
+
+/*
+ * Attach the optional "perf" domain independently rather than as a supplier,
+ * so the performance floor is only raised under heavy load instead of burning
+ * power whenever the encoder is open.
+ */
+static int ave_attach_perf(struct ave_dev *ave)
+{
+	struct device *perf_dev = dev_pm_domain_attach_by_name(ave->dev, "perf");
+
+	if (IS_ERR_OR_NULL(perf_dev))
+		return PTR_ERR_OR_ZERO(perf_dev);
+	pm_runtime_set_autosuspend_delay(perf_dev, AVE_PERF_WINDOW_MS);
+	pm_runtime_use_autosuspend(perf_dev);
+	ave->perf_dev = perf_dev;
+	return devm_add_action_or_reset(ave->dev, ave_detach_perf, perf_dev);
+}
+
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	bool core_pd = of_property_match_string(dev->of_node,
 						"power-domain-names",
 						"core") >= 0;
-	bool perf = of_property_match_string(dev->of_node, "power-domain-names",
-					     "perf") >= 0;
 	const struct dev_pm_domain_attach_data pd_data = {
 		.pd_names = core_pd ? ave_core_pd_names : ave_pd_names,
-		.num_pd_names = (core_pd ? ARRAY_SIZE(ave_core_pd_names) :
-				 ARRAY_SIZE(ave_pd_names)) - !perf,
+		.num_pd_names = core_pd ? ARRAY_SIZE(ave_core_pd_names) :
+				ARRAY_SIZE(ave_pd_names),
 		.pd_flags = PD_FLAG_DEV_LINK_ON,
 	};
 	struct ave_dev *ave;
@@ -1126,6 +1142,10 @@ static int ave_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return dev_err_probe(dev, ret,
 					     "cannot attach power domains\n");
+		ret = ave_attach_perf(ave);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "cannot attach the perf domain\n");
 	}
 
 	ret = ave_attach_dma_faults(ave);
@@ -1542,7 +1562,7 @@ static void ave_suspend_failure_resumes_mctf_test(struct kunit *test)
 {
 	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
 
-	t->ave.fw_state = AVE_FW_RECOVERING;
+	t->ave.fw_state = AVE_FW_BROKEN;
 	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), -EBUSY);
 
 	t->enc_ready = true;
@@ -1566,10 +1586,28 @@ static void ave_suspend_without_mctf_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
 }
 
+/* Runtime recovery has stopped the firmware: sleep must work before the next encode. */
+static void ave_suspend_after_recovery_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, false);
+
+	t->ave.fw_state = AVE_FW_RECOVERING;
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	t->enc_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	/* The next start still has to confirm the power cycle. */
+	KUNIT_EXPECT_EQ(test, t->ave.fw_state, AVE_FW_RECOVERING);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+}
+
 static struct kunit_case ave_suspend_test_cases[] = {
 	KUNIT_CASE(ave_suspend_pauses_and_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
 	KUNIT_CASE(ave_suspend_without_mctf_test),
+	KUNIT_CASE(ave_suspend_after_recovery_test),
 	{}
 };
 

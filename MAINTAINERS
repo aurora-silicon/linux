@@ -2134,6 +2134,7 @@ L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
 F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-fp16-headroom
 F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
@@ -2901,6 +2902,7 @@ F:	tools/asahi/bcm4377-sleep-config-tests.*
 F:	drivers/clk/clk-apple-nco.c
 F:	drivers/cpufreq/apple-soc-cpufreq.c
 F:	drivers/dma/apple-admac.c
+F:	include/linux/dma/apple-admac.h
 F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c

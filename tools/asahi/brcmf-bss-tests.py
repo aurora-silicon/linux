@@ -13,7 +13,7 @@ DRIVER = 'drivers/net/wireless/broadcom/brcm80211/brcmfmac/'
 
 
 def function(source, name):
-    pattern = r'static\s+(?:bool|s32|struct brcmf_bss_info_le \*)\s*' + name + r'\('
+    pattern = r'static\s+(?:bool|s32|u8 \*|struct brcmf_bss_info_le \*)\s*' + name + r'\('
     match = re.search(pattern, source)
     if not match:
         return ''
@@ -62,7 +62,36 @@ typedef uint16_t __le16; typedef uint32_t __le32;
 #define BRCMF_E_STATUS_PARTIAL 2
 #define BRCMF_E_STATUS_SUCCESS 0
 #define WL_ESCAN_STATE_IDLE 0
-#define CFG80211_BSS_FTYPE_UNKNOWN 0
+#define WLAN_EID_SSID 0
+enum cfg80211_bss_frame_type {
+ CFG80211_BSS_FTYPE_UNKNOWN,
+ CFG80211_BSS_FTYPE_BEACON,
+ CFG80211_BSS_FTYPE_PRESP,
+};
+struct element { u8 id; u8 datalen; u8 data[]; } __packed;
+static const struct element *cfg80211_find_elem(u8 eid, const u8 *ies, size_t len)
+{
+ size_t pos = 0;
+ while (pos + 2 <= len) {
+  const struct element *elem = (const struct element *)(ies + pos);
+  if (pos + 2 + elem->datalen > len)
+   return NULL;
+  if (elem->id == eid)
+   return elem;
+  pos += 2 + elem->datalen;
+ }
+ return NULL;
+}
+static void *memchr_inv(const void *s, int c, size_t n)
+{
+ const u8 *p = s;
+ for (size_t i = 0; i < n; i++)
+  if (p[i] != (u8)c)
+   return (void *)(p + i);
+ return NULL;
+}
+static void *kmalloc(size_t n, int flags) { (void)flags; return malloc(n ? n : 1); }
+static void kfree(const void *p) { free((void *)p); }
 #define bphy_err(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define brcmf_dbg(...) ((void)0)
@@ -86,15 +115,16 @@ struct brcmf_cfg80211_info {
  unsigned long scan_status;int int_escan_map;void *scan_request;
 };
 static int reported,p2p_calls,completed;static u8 captured[64];static size_t captured_len;
+static enum cfg80211_bss_frame_type captured_ftype;
 static struct cfg80211_bss result;static struct ieee80211_channel channel;
 static struct wiphy *cfg_to_wiphy(struct brcmf_cfg80211_info *cfg){return &cfg->wiphy;}
 static int ieee80211_channel_to_frequency(int ch,enum nl80211_band b){return 2407+ch*5+b*1000;}
 static struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w,int f){(void)w;(void)f;return &channel;}
 static long ktime_get_boottime(void){return 1;}
 static long ktime_to_ns(long t){return t;}
-static struct cfg80211_bss *cfg80211_inform_bss_data(struct wiphy *w,struct cfg80211_inform_bss *d,int t,const u8 *b,int ts,u16 cap,u16 period,const u8 *ie,size_t len,int flags){
- (void)w;(void)d;(void)t;(void)b;(void)ts;(void)cap;(void)period;(void)flags;
- assert(len<=sizeof(captured));memcpy(captured,ie,len);captured_len=len;reported++;return &result;
+static struct cfg80211_bss *cfg80211_inform_bss_data(struct wiphy *w,struct cfg80211_inform_bss *d,enum cfg80211_bss_frame_type t,const u8 *b,int ts,u16 cap,u16 period,const u8 *ie,size_t len,int flags){
+ (void)w;(void)d;(void)b;(void)ts;(void)cap;(void)period;(void)flags;
+ assert(len<=sizeof(captured));memcpy(captured,ie,len);captured_len=len;captured_ftype=t;reported++;return &result;
 }
 static void cfg80211_put_bss(struct wiphy *w,struct cfg80211_bss *b){(void)w;(void)b;}
 static bool brcmf_p2p_scan_finding_common_channel(struct brcmf_cfg80211_info *cfg,struct brcmf_bss_info_le *b){(void)cfg;if(b)p2p_calls++;return false;}
@@ -113,7 +143,7 @@ static void reset(void){
  cfg.d11inf.decchspec=decode;cfg.wiphy.interface_modes=BIT(NL80211_IFTYPE_ADHOC);
  cfg.scan_status=BIT(BRCMF_SCAN_STATUS_BUSY);cfg.scan_request=&cfg;
  ((struct brcmf_scan_results *)cfg.escan_info.escan_buf)->buflen=sizeof(struct brcmf_scan_results);
- reported=p2p_calls=completed=0;captured_len=0;ev=event_storage;
+ reported=p2p_calls=completed=0;captured_len=0;captured_ftype=CFG80211_BSS_FTYPE_UNKNOWN;ev=event_storage;
 }
 static void put16(u8 *p,u16 v){p[0]=v;p[1]=v>>8;}
 static void put32(u8 *p,u32 v){p[0]=v;p[1]=v>>8;p[2]=v>>16;p[3]=v>>24;}
@@ -138,7 +168,7 @@ static void positive(u32 version,u32 fixed,bool unaligned){
  reset();event_one(version,fixed,unaligned);partial(12+fixed+3);
  struct brcmf_scan_results *l=(void *)cfg.escan_info.escan_buf;
  assert(p2p_calls==1&&l->count==1);assert(brcmf_inform_bss(&cfg)==0);
- assert(reported==1&&captured_len==3&&captured[2]=='x');
+ assert(reported==1&&captured_len==3&&captured[2]=='x'&&captured_ftype==CFG80211_BSS_FTYPE_UNKNOWN);
  /* A duplicate goes through the real SSID/RSSI comparison without appending. */
  put16(ev+12+78,(u16)-40);partial(12+fixed+3);assert(l->count==1);
  assert((s16)le16_to_cpu(l->bss_info_le->RSSI)==-40);
@@ -191,7 +221,21 @@ int main(int argc,char **argv){
   else if(!strcmp(t,"version115"))put32(p,115);
   else if(!strcmp(t,"version117"))put32(p,117);
   else if(!strcmp(t,"big-endian")){p[0]=0;p[3]=116;}
-  else if(!strcmp(t,"zero-ie")){put32(p+120,0);partial(event_len);assert(p2p_calls==1);assert(brcmf_inform_bss(&cfg)==0&&reported==1&&captured_len==0);return 0;}
+  else if(!strcmp(t,"zero-ie")){put32(p+120,0);partial(event_len);assert(p2p_calls==1);assert(brcmf_inform_bss(&cfg)==0&&reported==1&&captured_len==5&&captured[0]==WLAN_EID_SSID&&captured[1]==3&&!memcmp(captured+2,"air",3)&&captured_ftype==CFG80211_BSS_FTYPE_PRESP);return 0;}
+  else if(!strcmp(t,"hidden-nul")){
+   put32(p+4,172+6);put32(p+120,6);put32(ev,12+172+6);
+   p[172]=WLAN_EID_SSID;p[173]=4;memset(p+174,0,4);
+   partial(12+172+6);assert(p2p_calls==1);
+   assert(brcmf_inform_bss(&cfg)==0&&reported==1&&captured_len==5&&captured[0]==WLAN_EID_SSID&&captured[1]==3&&!memcmp(captured+2,"air",3)&&captured_ftype==CFG80211_BSS_FTYPE_PRESP);
+   return 0;
+  }
+  else if(!strcmp(t,"hidden-unknown")){
+   p[18]=0;put32(p+4,172+2);put32(p+120,2);put32(ev,12+172+2);
+   p[172]=WLAN_EID_SSID;p[173]=0;
+   partial(12+172+2);assert(p2p_calls==1);
+   assert(brcmf_inform_bss(&cfg)==0&&reported==1&&captured_len==2&&captured[0]==WLAN_EID_SSID&&captured[1]==0&&captured_ftype==CFG80211_BSS_FTYPE_UNKNOWN);
+   return 0;
+  }
   else abort();
   partial(event_len);assert(p2p_calls==0&&((struct brcmf_scan_results *)cfg.escan_info.escan_buf)->count==0);
  }
@@ -203,7 +247,8 @@ CASES = ['v116', 'v116-unaligned', 'v109', 'v109-long', 'v110', 'v111', 'v112',
          'list-version', 'event-count', 'mixed-version', 'empty', 'ssid', 'rates',
          'ie-header', 'ie-offset', 'ie-length', 'ie-overflow', 'short116',
          'length-zero', 'length-overflow', 'event-truncated', 'event-small',
-         'version113', 'version114', 'version115', 'version117', 'big-endian', 'zero-ie']
+         'version113', 'version114', 'version115', 'version117', 'big-endian', 'zero-ie',
+         'hidden-nul', 'hidden-unknown']
 
 
 def main():
@@ -222,6 +267,7 @@ def main():
     code = PREFIX.replace('static bool brcmf_p2p_scan', 'struct brcmf_bss_info_le;\nstatic bool brcmf_p2p_scan')
     code += structs + constants + '\n#define WL_ESCAN_RESULTS_FIXED_SIZE 12\n'
     for name in ['brcmf_bss_info_version_supported', 'brcmf_bss_info_valid',
+                 'brcmf_ie_ssid_is_hidden', 'brcmf_alloc_ie_with_ssid',
                  'brcmf_inform_single_bss', 'next_bss_le', 'brcmf_inform_bss',
                  'brcmf_compare_update_same_bss', 'brcmf_cfg80211_escan_handler']:
         code += function(source, name)

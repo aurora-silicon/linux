@@ -25,6 +25,7 @@
 #include "p2p.h"
 #include "pno.h"
 #include "cfg80211.h"
+#include "btcoex.h"
 #include "fwil.h"
 #include "feature.h"
 #include "proto.h"
@@ -116,18 +117,13 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
-		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
 	/* Try to set and enable ARP offload feature, this may fail, then it  */
 	/* is simply not supported and err 0 will be returned                 */
 	err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	if (err && (mode & BRCMF_ARP_OL_SNOOP)) {
-		mode &= ~BRCMF_ARP_OL_SNOOP;
-		err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
-	}
 	if (err) {
 		ret = err;
 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",
@@ -1240,6 +1236,9 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
 		  ifp->ifidx);
 	ifidx = ifp->ifidx;
 
+	if (drvr->config && ifp->vif)
+		brcmf_btcoex_vif_removed(drvr->config, ifp->vif);
+
 	if (ifp->ndev) {
 		if (bsscfgidx == 0) {
 			if (ifp->ndev->netdev_ops == &brcmf_netdev_ops_pri) {
@@ -1816,6 +1815,7 @@ void brcmf_detach(struct device *dev)
 		/* It reports joins on the primary interface removed below. */
 		brcmf_cfg80211_join_watchdog_stop(drvr->config);
 		brcmf_cfg80211_escan_stop(drvr->config);
+		brcmf_btcoex_stop(drvr->config);
 	}
 	/* make sure primary interface removed last */
 	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
