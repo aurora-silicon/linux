@@ -65,7 +65,15 @@ def main() -> None:
             "apple_pcie_hib_port_start",
         )
     ]
-    actual += [function(t6040, name) for name in ("t6040_gp_port_stop", "t6040_gp_pcie_clk")]
+    actual += [
+        function(t6040, name)
+        for name in (
+            "t6040_gp_port_active",
+            "t6040_gp_port_expect_ready",
+            "t6040_gp_port_stop",
+            "t6040_gp_pcie_clk",
+        )
+    ]
 
     code = Path(__file__).with_suffix(".c").read_text()
     code = code.replace("/* ACTUAL_DEFINES */", "\n".join(defines))
