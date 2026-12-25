@@ -8,7 +8,7 @@ import re
 
 
 def function(text, name):
-    match = re.search(r'^static int ' + re.escape(name) + r'\(', text, re.M)
+    match = re.search(r'^static (?:int|void) ' + re.escape(name) + r'\(', text, re.M)
     start = text.index('{', match.start())
     depth = 1
     end = start + 1
@@ -23,7 +23,9 @@ def main():
     parser.add_argument('--source', type=Path,
                         default=Path(__file__).resolve().parents[2] / 'drivers/iommu/apple-dart.c')
     args = parser.parse_args()
-    production = function(args.source.read_text(), 'apple_dart_domain_flush_tlb_range')
+    text = args.source.read_text()
+    production = '\n'.join(function(text, name) for name in (
+        'apple_dart_flush_writer_put', 'apple_dart_domain_flush_tlb_range')) + '\n'
     source = r'''
 #include <assert.h>
 #include <stdbool.h>

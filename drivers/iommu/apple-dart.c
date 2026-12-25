@@ -3371,6 +3371,24 @@ static void apple_dart_retire_check(struct apple_dart_domain *domain,
 }
 
 /*
+ * Ends the admission of a flush: its sleep gate first (@gate; 0 holds none),
+ * then the count that a display power-down (@dark: its power-up) waits for.
+ * No register of the DART is touched after this.
+ */
+static void apple_dart_flush_writer_put(struct apple_dart *dart, int gate, bool dark)
+{
+	unsigned long flags;
+
+	apple_dart_sleep_writer_put(dart, gate);
+	spin_lock_irqsave(&dart->managed_lock, flags);
+	if (dark)
+		dart->display_dark_writers--;
+	else
+		dart->display_writers--;
+	spin_unlock_irqrestore(&dart->managed_lock, flags);
+}
+
+/*
  * @retire, for a flush whose caller frees what was unmapped: a DART that fails
  * to publish or invalidate has its streams stopped, or is stuck. See
  * apple_dart_retire_check().
@@ -3419,38 +3437,24 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 			stream.dart->display_writers++;
 		}
 		spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
-		if (dark) {
+		/* Dark, its power-up flushes it: the sleep gate is not taken. */
+		gate = dark ? 0 : apple_dart_sleep_writer_get(stream.dart);
+		if (gate < 0)
+			apple_dart_sleep_release_failed();
+		/* Closed for its owner's power cycle: likewise, the owner flushes it. */
+		if (dark || gate == APPLE_DART_WRITER_CLOSED) {
 			ret = stream.dart->locked ?
 				apple_dart_hw_sync_locked(cfg, &stream, true, false) : 0;
 			/* Unpublished, the tables its power-up walks still map them. */
 			apple_dart_retire_fail(retire, &stream, ret, false);
-			spin_lock_irqsave(&stream.dart->managed_lock, flags);
-			stream.dart->display_dark_writers--;
-			spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
-			err = err ?: ret;
-			continue;
-		}
-		gate = apple_dart_sleep_writer_get(stream.dart);
-		if (gate < 0)
-			apple_dart_sleep_release_failed();
-		/* Closed for its owner's power cycle: likewise, the owner flushes it. */
-		if (gate == APPLE_DART_WRITER_CLOSED) {
-			ret = stream.dart->locked ?
-				apple_dart_hw_sync_locked(cfg, &stream, true, false) : 0;
-			apple_dart_retire_fail(retire, &stream, ret, false);
-			apple_dart_sleep_writer_put(stream.dart, gate);
-			spin_lock_irqsave(&stream.dart->managed_lock, flags);
-			stream.dart->display_writers--;
-			spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
+			apple_dart_flush_writer_put(stream.dart, gate, dark);
 			err = err ?: ret;
 			continue;
 		}
 		ret = pm_runtime_resume_and_get(stream.dart->dev);
 		if (ret < 0) {
-			apple_dart_sleep_writer_put(stream.dart, gate);
-			spin_lock_irqsave(&stream.dart->managed_lock, flags);
-			stream.dart->display_writers--;
-			spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
+			/* Nothing was touched: leave before reporting and retiring. */
+			apple_dart_flush_writer_put(stream.dart, gate, false);
 			dev_err_ratelimited(stream.dart->dev,
 				"failed to power DART for TLB synchronization: %d\n", ret);
 			/* Unpowered by us, its TLB cannot be shown dropped. */
@@ -3489,10 +3493,7 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 				       published ?: (ret == -EHOSTDOWN ? 0 : ret),
 				       !READ_ONCE(stream.dart->commands_gated));
 		pm_runtime_put(stream.dart->dev);
-		apple_dart_sleep_writer_put(stream.dart, gate);
-		spin_lock_irqsave(&stream.dart->managed_lock, flags);
-		stream.dart->display_writers--;
-		spin_unlock_irqrestore(&stream.dart->managed_lock, flags);
+		apple_dart_flush_writer_put(stream.dart, gate, false);
 		err = err ?: ret;
 	}
 	return err;

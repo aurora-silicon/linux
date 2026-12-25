@@ -430,6 +430,7 @@ static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
                  'static int apple_dart_attach_dev_paging_unguarded(',
                  'static int apple_dart_attach_dev_paging_v27(',
                  'static int apple_dart_attach_dev_paging(',
+                 'static void apple_dart_flush_writer_put(',
                  'static int apple_dart_domain_flush_tlb_range('):
         # This definition has its static int return type on a preceding line.
         body = definition(dart, name)
