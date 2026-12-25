@@ -729,7 +729,33 @@ static int t6050_dp_configure(struct phy *phy, union phy_configure_opts *opts)
 	return 0;
 }
 
+static int t6050_dp_power_on(struct phy *phy)
+{
+	struct t6050_dp *dp = phy_get_drvdata(phy);
+
+	if (dp->typec || dp->combo)
+		return 0;
+	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
+	return atc_start(dp);
+}
+
+static int t6050_dp_power_off(struct phy *phy)
+{
+	struct t6050_dp *dp = phy_get_drvdata(phy);
+
+	if (dp->typec || dp->combo)
+		return 0;
+	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
+	return atc_stop(dp);
+}
+
 static const struct phy_ops t6050_dp_ops = {
+	.power_on = t6050_dp_power_on,
+	.power_off = t6050_dp_power_off,
 	.set_mode = t6050_dp_set_mode,
 	.validate = t6050_dp_validate,
 	.configure = t6050_dp_configure,

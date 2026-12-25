@@ -4481,13 +4481,16 @@ static void aurora_clpc_wake_fn(struct work_struct *work)
 	mutex_unlock(&ctx->lock);
 }
 
-static void aurora_clpc_clear_busy(struct aurora_clpc_ctx *ctx, bool put_pmgr)
+/*
+ * Leave the busy share alone: power::ClpcBusyShare owns it and keeps it across
+ * gaps shorter than CLPC_BUSY_IDLE_RESET_NS, which is longer than
+ * AURORA_CLPC_IDLE_MS.
+ */
+static void aurora_clpc_clear_active(struct aurora_clpc_ctx *ctx, bool put_pmgr)
 {
 	lockdep_assert_held(&ctx->lock);
-	if (ctx->gpu) {
+	if (ctx->gpu)
 		apple_clpc_gpu_set_active(ctx->gpu, false);
-		apple_clpc_gpu_clear_busy(ctx->gpu);
-	}
 	if (put_pmgr)
 		apple_pmgr_gpu_busy_put();
 }
@@ -4510,7 +4513,9 @@ void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx)
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
-	aurora_clpc_clear_busy(ctx, put_pmgr);
+	aurora_clpc_clear_active(ctx, put_pmgr);
+	if (ctx->gpu)
+		apple_clpc_gpu_clear_busy(ctx->gpu);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -4570,7 +4575,7 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	put_pmgr = ctx->pmgr_busy;
 	WRITE_ONCE(ctx->pmgr_busy, false);
 	spin_unlock_irqrestore(&ctx->state_lock, flags);
-	aurora_clpc_clear_busy(ctx, put_pmgr);
+	aurora_clpc_clear_active(ctx, put_pmgr);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -4718,7 +4723,7 @@ void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 	 * DCS, and display rails synchronously before ringing the GPU doorbell
 	 * and retry on the next poke if a prior call raced suspend (-EAGAIN).
 	 * Checking need_wake || !smp_load_acquire(&ctx->pmgr_busy) serializes
-	 * behind any in-progress idle/quiesce clear_busy() under ctx->lock.
+	 * behind any in-progress idle/quiesce clear_active() under ctx->lock.
 	 */
 	if (ctx->pmgr_tracked &&
 	    unlikely(need_wake || !smp_load_acquire(&ctx->pmgr_busy))) {
@@ -7352,9 +7357,12 @@ void aurora_shim_huge_mnt_create(struct drm_device *ddev)
 	if (ret)
 		dev_warn(ddev->dev,
 			 "drm_aurora: huge shmem mount failed (%d)\n", ret);
-	else if (mnt)
+	else if (mnt) {
+		drm_gem_huge_mnt_set_compact_order(ddev, get_order(SZ_2M));
 		dev_info(ddev->dev,
-			 "drm_aurora: huge shmem mount active (within_size)\n");
+			 "drm_aurora: huge shmem mount active (within_size, compact_order=%u)\n",
+			 drm_gem_get_huge_compact_order(ddev));
+	}
 }
 
 static int aurora_sysfs_register(struct device *dev, const char *name,

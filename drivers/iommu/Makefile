@@ -36,6 +36,7 @@ obj-$(CONFIG_IOMMU_SVA) += iommu-sva.o
 obj-$(CONFIG_IOMMU_IOPF) += io-pgfault.o
 obj-$(CONFIG_SPRD_IOMMU) += sprd-iommu.o
 obj-$(CONFIG_APPLE_DART) += apple-dart.o
+apple-dart-y := apple-dart-core.o apple-dart-sleep.o apple-dart-cio.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_ave_text_test.dtbo.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_clients_test.dtbo.o
 obj-$(CONFIG_APPLE_DART_KUNIT_TEST) += apple_dart_crash_display_test.dtbo.o

@@ -41,7 +41,7 @@ def function(source, name, optional=False):
 def constants(source, header, internal):
     out = [line for line in source.splitlines() if re.match(r'#define APPLE_RTKIT_CA_\w+ ', line)]
     out += [f'#define APPLE_RTKIT_{name} {value}'
-            for name, value in re.findall(r'^\tAPPLE_RTKIT_(EP_\w+) = (\w+),', source, re.M)]
+            for name, value in re.findall(r'^\tAPPLE_RTKIT_(EP_\w+) = (\w+),', internal + source, re.M)]
     out += [line for line in header.splitlines()
             if re.match(r'#define APPLE_RTKIT_NEEDS_COREANALYTICS\b', line)]
     out += [line for line in internal.splitlines()
