@@ -2791,8 +2791,8 @@ mod tests {
     #[test]
     fn test_graph_range_tables_and_classic_spans() {
         use queue::{
-            ClientPerm as Cp, CompObj as Co, RendObj as Ro, SksmComputeLayout as CLay,
-            SksmRenderLayout as RLay,
+            ClientPerm as Cp, CompObj as Co, LowerMap as Lm, RendObj as Ro,
+            SksmComputeLayout as CLay, SksmRenderLayout as RLay,
         };
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
@@ -2826,12 +2826,27 @@ mod tests {
         }
         for m in &queue::SKSM_COMPUTE_MAPS {
             checks!(m.perm(true) != Cp::FwRw);
+            for m5 in [false, true] {
+                checks!(m.perm(m5) != Cp::CachedRw);
+                eqs!(m.lower_map(m5, false) => Lm::None,
+                    m.lower_map(m5, true) => Lm::SharedRw);
+            }
             if matches!(m.obj, Co::KickRing | Co::Descriptors) {
                 for m5 in [false, true] { checks!(matches!(m.perm(m5), Cp::Ro | Cp::None)); }
             }
         }
         for m in &queue::SKSM_RENDER_MAPS {
             checks!(m.perm(true) != Cp::FwRw);
+            for m5 in [false, true] {
+                eqs!(m.lower_map(m5, false) => Lm::None);
+                if matches!(m.obj, Ro::Tvb) {
+                    eqs!(m.perm(m5) => Cp::CachedRw,
+                        m.lower_map(m5, true) => Lm::CachedRw);
+                } else {
+                    checks!(m.perm(m5) != Cp::CachedRw);
+                    eqs!(m.lower_map(m5, true) => Lm::SharedRw);
+                }
+            }
             if matches!(m.obj, Ro::TaKickRing | Ro::FsKickRing | Ro::Descriptors) {
                 for m5 in [false, true] { eqs!(m.perm(m5) => Cp::Ro); }
             }
