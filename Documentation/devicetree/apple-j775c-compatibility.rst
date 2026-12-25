@@ -5,9 +5,14 @@ J775c loader compatibility and DT validation
 
 The J775c (Mac Studio M5 Max) board has one final description in
 ``arch/arm64/boot/dts/apple/t6050-j775c.dts``. The staging fragments and
-separate ANE trial wrapper are not part of the board source. Consolidating
-the resolved description preserves the normal board's compiled DTB byte
-for byte, including its enabled and disabled device policy.
+separate ANE trial wrapper are not part of the board source.
+
+The board file includes the shared T6050 files and adds the board's own
+devices. ``t6050-j775c-compat.dtsi``, included last, holds every other
+difference between this board's tree and the shared files. The compiled tree
+has the same nodes, properties and values as the standalone description it
+replaced, including its enabled and disabled device policy; the order of
+nodes and properties, and the phandle numbers, are not the same.
 
 The description retains the GPU layout required by the installed Aura
 b6e6faf4 loader: the GPU path below ``/soc@2300000000``, the

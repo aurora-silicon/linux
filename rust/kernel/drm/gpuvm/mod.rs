@@ -18,7 +18,7 @@ use kernel::{
     bindings,
     drm,
     drm::gem::{
-        BaseObject,
+        BaseObjectPrivate,
         IntoGEMObject, //
     },
     error::to_result,
@@ -71,16 +71,20 @@ unsafe fn exec_lock_vm_raw(vm_exec: &mut bindings::drm_gpuvm_exec) -> core::ffi:
     // SAFETY: Per the safety requirements, `exec` belongs to a valid `drm_gpuvm_exec`.
     unsafe { bindings::drm_exec_init(exec, vm_exec.flags, 0) };
     let mut ret = 0;
-    // SAFETY (whole loop): `exec` was initialized above and `vm_exec.vm` is a valid GPUVM.
-    // `drm_exec_cleanup()` drops all locks and restarts after contention, as the C macros do.
+    // SAFETY: `exec` was initialized above; `drm_exec_cleanup()` drops all held locks on
+    // contention and drives the retry loop, matching `drm_exec_until_all_locked()`.
     while unsafe { bindings::drm_exec_cleanup(exec) } {
+        // SAFETY: `vm_exec.vm` is a valid `drm_gpuvm` and `exec` is an active `drm_exec` context.
         ret = unsafe { bindings::drm_gpuvm_prepare_vm(vm_exec.vm, exec, vm_exec.num_fences) };
+        // SAFETY: `exec` is an initialized `drm_exec` context.
         if unsafe { bindings::drm_exec_is_contended(exec) } {
             continue;
         }
         if ret == 0 {
             if let Some(extra) = vm_exec.extra.fn_ {
+                // SAFETY: Per the safety requirements, `vm_exec` is valid for `extra.fn_`.
                 ret = unsafe { extra(vm_exec) };
+                // SAFETY: `exec` is an initialized `drm_exec` context.
                 if unsafe { bindings::drm_exec_is_contended(exec) } {
                     continue;
                 }
@@ -284,15 +288,26 @@ impl<T: DriverGpuVm> GpuVm<T> {
         unsafe { bindings::drm_gpuvm_is_extobj(self.as_raw(), obj.as_raw()) }
     }
 
-    /// HACK: added for the asahi downstream driver. Validate a range against the immutable
-    /// address-space bounds and the kernel cutout.
+    /// Returns whether `addr..addr + range` lies within the VM's address-space bounds and does not
+    /// overlap the reserved kernel cutout.
     pub fn range_valid(&self, addr: u64, range: u64) -> bool {
-        // SAFETY: The borrowed VM retains its immutable geometry.
+        // SAFETY: The borrowed VM retains its immutable geometry (`mm_start`, `mm_range`, and
+        // `kernel_alloc_node`).
         unsafe { bindings::drm_gpuvm_range_valid(self.as_raw(), addr, range) }
     }
 
-    /// HACK: added for compatibility with asahi downstream driver. Only safe to use
-    /// when the gpuvm user forgot the UniqueRefGpuVm it got from `GpuVm::new()`.
+    /// Lock the VM's shared reservation and all external objects via `drm_gpuvm_exec_lock()`,
+    /// returning a [`GpuVmExec`] guard with exclusive access to the VM.
+    ///
+    /// Downstream reservation-locked extension for drivers that coordinate exclusive GPUVM access
+    /// via `DRM_GPUVM_RESV_PROTECTED` instead of holding a static [`UniqueRefGpuVm`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no [`UniqueRefGpuVm`] obtained from [`GpuVm::new()`] remains live
+    /// alongside reservation-locked guards (e.g., it was converted to an `ARef<GpuVm<T>>` and
+    /// discarded), so that the VM's shared reservation is the sole gate for exclusive access to
+    /// `data` and the interval tree.
     pub unsafe fn exec_lock<'a>(
         &'a self,
         obj: Option<&T::Object>,
@@ -302,13 +317,14 @@ impl<T: DriverGpuVm> GpuVm<T> {
         unsafe { self.exec_lock_impl(obj, interruptible, true) }
     }
 
-    /// HACK: added for the asahi downstream driver. Like [`GpuVm::exec_lock`], but locks only
-    /// the VM's shared reservation (and `obj` if it is external), not every external object.
+    /// Like [`GpuVm::exec_lock`], but locks only the VM's shared reservation (and `obj` if it is
+    /// external), not every external object.
     ///
-    /// Enough for VA updates of this immediate-mode, `DRM_GPUVM_RESV_PROTECTED` VM: they need
-    /// the VM reservation and each object's gpuva lock, which the link and unlink paths take.
-    /// Callers must not need external objects' reservations (fences, validation, eviction).
-    /// Locking all of them made each update cost O(external objects).
+    /// Downstream reservation-locked extension. Sufficient for VA updates of an immediate-mode,
+    /// `DRM_GPUVM_RESV_PROTECTED` VM: they need the VM reservation and each object's `gpuva.lock`,
+    /// which the link and unlink paths take. Callers must not need external objects' reservations
+    /// (fences, validation, eviction). Locking all external objects makes each update O(external
+    /// objects).
     ///
     /// # Safety
     ///
@@ -322,6 +338,11 @@ impl<T: DriverGpuVm> GpuVm<T> {
         unsafe { self.exec_lock_impl(obj, interruptible, false) }
     }
 
+    /// Shared implementation of [`GpuVm::exec_lock`] and [`GpuVm::exec_lock_vm`].
+    ///
+    /// # Safety
+    ///
+    /// Same as [`GpuVm::exec_lock`].
     unsafe fn exec_lock_impl<'a>(
         &'a self,
         obj: Option<&T::Object>,
@@ -395,12 +416,14 @@ impl<T: DriverGpuVm> GpuVm<T> {
 }
 
 impl<T: DriverGpuVm> GpuVm<T> {
-    /// HACK: added for the asahi downstream driver. Lock only the VM's shared reservation.
+    /// Lock only the VM's shared reservation, without locking external BO reservations or
+    /// allocating an exec context.
     ///
-    /// This takes the same shared reservation as [`GpuVm::exec_lock`], but does not lock
-    /// external BO reservations or allocate an exec context. The returned guard exposes only the
-    /// driver data, not GPUVA operations requiring those other reservations. Callers must not
-    /// already hold a reservation lock.
+    /// Downstream reservation-locked extension. This takes the same shared reservation as
+    /// [`GpuVm::exec_lock`], exposing driver data and immediate-mode unmap helpers that do not
+    /// require external BO reservations. Callers must not already hold a reservation lock, and
+    /// must follow the reservation-locked exclusivity discipline (no live static
+    /// [`UniqueRefGpuVm`]).
     pub fn lock_inner(&self) -> GpuVmInnerGuard<'_, T> {
         // SAFETY: The borrowed GPUVM retains `r_obj` and its reservation for the guard's lifetime.
         // A non-interruptible single-reservation lock without a ww context cannot fail.
@@ -442,11 +465,11 @@ impl<T: DriverGpuVm> GpuVm<T> {
         Ok(())
     }
 
-    /// HACK: added for the asahi downstream driver. Try to lock only the VM reservation, without
-    /// allocation or waiting.
+    /// Try to lock only the VM's shared reservation, without allocation or waiting.
     ///
-    /// The guard protects VM metadata and private BOs, not external backing. Callers must not
-    /// already hold a reservation lock.
+    /// Downstream reservation-locked extension. The guard protects VM metadata and private BOs,
+    /// not external backing. Callers must not already hold a reservation lock, and must follow
+    /// the reservation-locked exclusivity discipline (no live static [`UniqueRefGpuVm`]).
     pub fn try_lock_private(&self) -> Option<PrivateGpuVmGuard<'_, T>> {
         let resv = self.raw_resv();
         // SAFETY: The reservation outlives the returned borrow and guard.
@@ -462,8 +485,9 @@ impl<T: DriverGpuVm> GpuVm<T> {
 }
 
 impl<T: DriverGpuVm> GpuVmExec<T> {
-    /// HACK: added for the asahi downstream driver. Mark the exact retained logical mapping after
-    /// page-table restoration.
+    /// Set or clear `INVALIDATED` on the exact retained logical mapping `addr..addr + range`.
+    ///
+    /// Downstream reservation-locked extension used after page-table restoration.
     pub fn set_invalidated(&mut self, addr: u64, range: u64, invalidated: bool) -> Result {
         // SAFETY: The exec guard owns the VM reservation.
         unsafe {
@@ -473,11 +497,10 @@ impl<T: DriverGpuVm> GpuVmExec<T> {
     }
 }
 
-/// HACK: added for the asahi downstream driver. Logical binding retained independently of
-/// hardware page-table residency.
+/// Snapshot of a logical GPUVA binding retained independently of hardware page-table residency.
 ///
-/// Owns a GEM reference and copied metadata, never a [`GpuVmBo`] reference. Driver metadata
-/// cloning must not introduce a reservation-taking destructor.
+/// Downstream extension. Owns a GEM reference and copied metadata, never a [`GpuVmBo`] reference.
+/// Driver metadata cloning must not introduce a reservation-taking destructor.
 pub struct MappingSnapshot<T: DriverGpuVm>
 where
     T::Object: AlwaysRefCounted,
@@ -496,8 +519,9 @@ where
     pub inner: T::VaData,
 }
 
-/// HACK: added for the asahi downstream driver. Nonblocking reservation ownership for pressure
-/// scans of private objects.
+/// Nonblocking reservation ownership guard for memory-pressure scans of private objects.
+///
+/// Downstream reservation-locked extension returned by [`GpuVm::try_lock_private`].
 pub struct PrivateGpuVmGuard<'a, T: DriverGpuVm> {
     gpuvm: &'a GpuVm<T>,
     resv: *mut bindings::dma_resv,
@@ -672,10 +696,7 @@ impl<T: DriverGpuVm> PrivateGpuVmGuard<'_, T> {
             }
             *cursor = end;
             let required = u32::from(required_flags);
-            if va.flags & required != required
-                || va.gem.obj.is_null()
-                || va.vm_bo.is_null()
-            {
+            if va.flags & required != required || va.gem.obj.is_null() || va.vm_bo.is_null() {
                 continue;
             }
             // SAFETY: The linked VA retains this driver's object.
@@ -722,8 +743,10 @@ impl<T: DriverGpuVm> Drop for PrivateGpuVmGuard<'_, T> {
     }
 }
 
-/// HACK: added for the asahi downstream driver. Access to the VM driver data under its shared
-/// reservation, without external BO locks.
+/// Guard providing access to the VM's driver data under its shared reservation, without external
+/// BO locks.
+///
+/// Downstream reservation-locked extension returned by [`GpuVm::lock_inner`].
 pub struct GpuVmInnerGuard<'a, T: DriverGpuVm> {
     gpuvm: &'a GpuVm<T>,
     // Reservation locks must be released by the task that acquired them.
@@ -942,16 +965,21 @@ pub trait DriverGpuVm: Sized + Send + Sync {
     ) -> Result<OpRemapped<'op, Self>, Error>;
 }
 
-/// HACK: added for compatibility with asahi downstream driver.
+/// Guard holding a `drm_gpuvm_exec` lock transaction and exposing a [`UniqueRefGpuVm`].
+///
+/// Downstream reservation-locked extension returned by [`GpuVm::exec_lock`] and
+/// [`GpuVm::exec_lock_vm`].
 pub struct GpuVmExec<T: DriverGpuVm> {
     vm_exec: KBox<bindings::drm_gpuvm_exec>,
-    /// alternative way to get UniqueRefGpuVm when using `GpuVm::exec_lock()`.
+    /// Unique handle to the locked GPUVM for the duration of this exec transaction.
     pub unique_gpuvm: UniqueRefGpuVm<T>,
 }
 
 impl<T: DriverGpuVm> Drop for GpuVmExec<T> {
     fn drop(&mut self) {
-        // SAFETY: We hold the lock, so it's safe to unlock
+        // SAFETY: `self.vm_exec` was locked by `drm_gpuvm_exec_lock()` or `exec_lock_vm_raw()`,
+        // and `self.unique_gpuvm` keeps the VM and its reservation object alive until after
+        // `Drop::drop()` finishes.
         unsafe {
             bindings::drm_gpuvm_exec_unlock(&mut *self.vm_exec);
         }
@@ -985,22 +1013,23 @@ impl<T: DriverGpuVm> UniqueRefGpuVm<T> {
         unsafe { &mut *self.0.data.get() }
     }
 
-    /// Get the [`GpuVmBo`] for this gem object if it exists.
+    /// Get the [`GpuVmBo`] for this GEM object if it exists.
     pub fn find_bo(&mut self, obj: &T::Object) -> Option<ARef<GpuVmBo<T>>> {
-        obj.lock_gpuva();
-        // SAFETY: drm_gem_object.gpuva.lock was just locked.
-        let ptr = unsafe {
-            bindings::drm_gpuvm_bo_find(self.as_raw() as *mut _, obj.as_raw() as *const _ as *mut _)
-        };
-        obj.unlock_gpuva();
+        let _gpuva_guard = obj.lock_gpuva();
+        // SAFETY: Both `self` and `obj` are valid, and `obj`'s `gpuva.lock` mutex is held by
+        // `_gpuva_guard` as required for immediate-mode GPUVM lookups.
+        let ptr = unsafe { bindings::drm_gpuvm_bo_find(self.as_raw(), obj.as_raw()) };
+        drop(_gpuva_guard);
         if ptr.is_null() {
             None
         } else {
-            // SAFETY: we just checked that ptr is non-null
+            // SAFETY: We just checked that `ptr` is non-null.
             let nonnull = unsafe { NonNull::new_unchecked(ptr.cast()) };
 
-            // INVARIANTS: `drm_gpuvm_bo_obtain_prealloc` ensures that the bo is in the GEM list.
-            // SAFETY: We received one refcount from `drm_gpuvm_bo_obtain_prealloc`.
+            // INVARIANT: `drm_gpuvm_bo_find()` searches `obj->gpuva.list`, so any found BO is
+            // present in the GEM list.
+            // SAFETY: `drm_gpuvm_bo_find()` acquired a reference via `drm_gpuvm_bo_get()` on
+            // success, which we transfer into `ARef`.
             Some(unsafe { ARef::<GpuVmBo<T>>::from_raw(nonnull) })
         }
     }

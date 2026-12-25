@@ -46,6 +46,7 @@
 #include <linux/of_iommu.h>
 #include <linux/of_pci.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/panic.h>
@@ -3521,6 +3522,89 @@ static void apple_dart_set_locked_window(struct apple_dart_domain *domain,
 		WRITE_ONCE(dart->locked_window[sid], start);
 }
 
+/*
+ * The page tables a boot loader used for the MTP session it hands over on
+ * stream @sid ("mtp-scm-live-v1"), or 0. U-Boot puts them into a root slot the
+ * firmware left empty, and reserves them until the OS has replaced the entry.
+ */
+static phys_addr_t apple_dart_boot_tables(struct apple_dart *dart, int sid)
+{
+	struct device_node *client;
+
+	for_each_node_with_property(client, "apple,rtkit-handoff") {
+		struct of_phandle_args args;
+		const char *handoff;
+		struct resource res;
+		bool match;
+
+		if (!of_device_is_available(client) ||
+		    of_property_read_string(client, "apple,rtkit-handoff", &handoff) ||
+		    strcmp(handoff, "mtp-scm-live-v1") ||
+		    of_parse_phandle_with_args(client, "iommus", "#iommu-cells", 0, &args))
+			continue;
+		match = args.np == dart->dev->of_node && args.args_count == 1 &&
+			args.args[0] == sid &&
+			!of_reserved_mem_region_to_resource_byname(client, "tables", &res);
+		of_node_put(args.np);
+		if (match) {
+			of_node_put(client);
+			return res.start;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Own the root entry that points at the boot loader's @tables, so that
+ * publishing replaces it in one write. The core has mapped the session's
+ * reserved memory at the same addresses in @ours by now; without a
+ * replacement the entry stays, and with it the running firmware's memory.
+ */
+static bool apple_dart_claim_boot_slot(const struct apple_dart *dart, const u64 *live,
+				       u64 *owned, const u64 *ours, size_t entries,
+				       phys_addr_t tables)
+{
+	phys_addr_t phys;
+	size_t i;
+
+	for (i = 0; i < entries; i++) {
+		u64 pte = READ_ONCE(live[i]);
+
+		if (!apple_dart_fw_table_pte(dart, pte, &phys) || phys != tables)
+			continue;
+		if (owned[i] || !READ_ONCE(ours[i]))
+			return false;
+		WRITE_ONCE(owned[i], pte);
+		return true;
+	}
+	return false;
+}
+
+static void apple_dart_claim_boot_slots(struct apple_dart_stream_map *stream_map,
+					const u64 *ours)
+{
+	struct apple_dart *dart = stream_map->dart;
+	int sid;
+
+	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+		phys_addr_t tables = apple_dart_boot_tables(dart, sid);
+		unsigned long flags;
+		bool claimed;
+
+		if (!tables)
+			continue;
+		spin_lock_irqsave(&dart->lock, flags);
+		claimed = dart->locked_ttbr[sid][0] && dart->locked_owned[sid][0] && ours &&
+			  apple_dart_claim_boot_slot(dart, dart->locked_ttbr[sid][0],
+						     dart->locked_owned[sid][0], ours,
+						     dart->pgsize / sizeof(*ours), tables);
+		spin_unlock_irqrestore(&dart->lock, flags);
+		if (claimed)
+			dev_info(dart->dev, "stream %d: replacing the boot loader's page tables\n",
+				 sid);
+	}
+}
+
 static int
 apple_dart_setup_translation_locked(struct apple_dart_domain *domain,
 				    struct apple_dart_stream_map *stream_map)
@@ -3534,6 +3618,7 @@ apple_dart_setup_translation_locked(struct apple_dart_domain *domain,
 		if (ret)
 			goto unmap;
 	}
+	apple_dart_claim_boot_slots(stream_map, cfg->apple_dart_cfg.ttbr[0]);
 	ret = apple_dart_hw_sync_locked(cfg, stream_map, false, false);
 	if (!ret)
 		ret = stream_map->dart->hw->invalidate_tlb(stream_map);

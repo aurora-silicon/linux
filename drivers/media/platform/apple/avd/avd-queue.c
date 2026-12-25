@@ -59,7 +59,9 @@ static void avd_retire_vp(struct avd_dev *avd)
 		    f->vp_retired)
 			continue;
 		if (!f->ctx || !f->ctx->coded_fmt_desc ||
-		    f->ctx->coded_fmt_desc->frame_ops) {
+		    (f->ctx->coded_fmt_desc->frame_ops &&
+		     (avd_backend_is_apple(avd) ||
+		      !f->ctx->coded_fmt_desc->ops))) {
 			f->vp_retired = true;
 			continue;
 		}
