@@ -87,11 +87,12 @@ struct cen_bt {
 	struct delayed_work fault_work;
 	bool ipc_requested, running, removing, faulted;
 	bool transport_paused, transport_sleep_sent;
+	unsigned int idle_polls;
 	struct cen_sleep_msi sleep_msi;
 };
 
-static int system_percpu_wq;
-static int system_freezable_wq;
+/* Distinct, so that work put on the wrong queue is noticed. */
+enum { system_power_efficient_wq = 1, system_freezable_wq };
 
 static struct cen_bt *active;
 static unsigned int bar_exec, bar_ipc;
@@ -130,7 +131,7 @@ static void cancel_delayed_work_sync(struct delayed_work *dw)
 
 static bool mod_delayed_work(int wq, struct delayed_work *dw, unsigned long delay)
 {
-	(void)wq;
+	assert(wq == system_power_efficient_wq);
 	dw->queued = 1;
 	dw->delay = delay;
 	poll_mod_calls++;
@@ -221,14 +222,18 @@ int main(void)
 	struct hci_dev hdev;
 	char bar[0x100];
 
-	/* 1. Healthy sleep and wake resumes polling without faulting. */
+	/* 1. Healthy sleep and wake resumes polling at once, without the idle
+	 * back-off from before the sleep and without faulting.
+	 */
 	reset_env(&bt, &pdev, &hdev, bar);
+	bt.idle_polls = 100;
 	assert(cen_suspend(&pdev.dev) == 0);
 	assert(bt.transport_sleep_sent && bt.transport_paused);
 	assert(cen_resume(&pdev.dev) == 0);
 	assert(!bt.transport_sleep_sent && !bt.transport_paused);
 	assert(bt.running && !bt.faulted && fault_queue_calls == 0);
 	assert(poll_mod_calls == 1 && bt.poll.queued == 1);
+	assert(bt.poll.delay == 0 && bt.idle_polls == 0);
 
 	/* 2. Beta firmware dies during sleep (exec=0): wake fails, unpauses,
 	 * stops transport, marks faulted, queues fault_work, and blocks open.
@@ -337,6 +342,11 @@ def main():
 
         if args.negative_controls:
             controls = {
+                "resume-keeps-poll-backoff": (
+                    "\tif (bt->running) {\n\t\tbt->idle_polls = 0;\n",
+                    "\tif (bt->running) {\n",
+                    "bt.poll.delay == 0 && bt.idle_polls == 0",
+                ),
                 "early-return-before-unpause": (
                     "\t\tif (ret) {\n"
                     "\t\t\tu32 exec = readl(bt->bar + 0x18);\n"
