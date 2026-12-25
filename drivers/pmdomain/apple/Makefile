@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_APPLE_CLUSTER_PWRGATE)	+= apple-cluster-pwrgate.o
+apple-cluster-pwrgate-y			:= cluster-pwrgate.o
 obj-$(CONFIG_APPLE_PMGR_PWRSTATE)	+= pmgr-pwrstate.o
 obj-$(CONFIG_APPLE_PMGR_PWRSTATE)	+= gfx-tvm.o
 obj-$(CONFIG_APPLE_T6041_CIO_RECONFIG) += t6041-cio-reconfig.o
