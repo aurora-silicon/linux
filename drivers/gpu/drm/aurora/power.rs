@@ -444,12 +444,104 @@ const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
 /// Wall-time share at or above which `ClpcBusyShare` reports wall time directly,
 /// guarding heavy workloads against under-reporting from out-of-order pass retirements.
 const CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE: u32 = 500;
+/// Full CLPC firmware effort request (16.16 fixed-point 1.0).
+pub(crate) const CLPC_FULL_EFFORT: u32 = 0x10000;
+
+/// Maximum number of active OPP effort entries passed to the CLPC effort controller.
+pub(crate) const CLPC_EFFORT_TABLE_MAX: usize = 16;
+
+/// Derive the sorted active OPP effort table (16.16 fixed-point, ending at
+/// [`CLPC_FULL_EFFORT`]) from a raw OPP MHz table and performance-state index
+/// map.
+///
+/// The `base_pstate` entry is included (rounded down via `base * 0x10000 / top`
+/// so `(top * effort) >> 16 <= base` and firmware never rounds up into the next
+/// state) only when the base-to-active frequency jump is at least 50% (e.g.
+/// T6041's 338 -> 618 MHz gap). Intermediate active states round up
+/// (`freq * 0x10000 / top`) so `(top * effort) >> 16 == freq`, and the top
+/// state is [`CLPC_FULL_EFFORT`] (`0x10000`).
+///
+/// Returns the number of entries written to `out` (`>= 2`), or `0` (disabled)
+/// when the table is malformed, non-monotonic, or lacks at least two ascending
+/// active states.
+pub(crate) fn clpc_effort_table(
+    opp_freq_mhz: &[u32],
+    states: &[u8],
+    base_pstate: usize,
+    out: &mut [u32; CLPC_EFFORT_TABLE_MAX],
+) -> usize {
+    let active_state = base_pstate.saturating_add(1);
+    if states.len() <= active_state + 1 {
+        return 0;
+    }
+    let freq_at = |state: usize| -> Option<u64> {
+        let idx = usize::from(*states.get(state)?);
+        Some(u64::from(*opp_freq_mhz.get(idx)?))
+    };
+    let (Some(base), Some(active), Some(top)) = (
+        freq_at(base_pstate),
+        freq_at(active_state),
+        freq_at(states.len() - 1),
+    ) else {
+        return 0;
+    };
+    if base == 0 || active <= base || active >= top {
+        return 0;
+    }
+    let include_base = active.saturating_sub(base) >= base.div_ceil(2);
+    let start_state = if include_base { base_pstate } else { active_state };
+    let count = states.len() - start_state;
+    if count < 2 || count > CLPC_EFFORT_TABLE_MAX {
+        return 0;
+    }
+
+    let mut prev_freq = 0u64;
+    let mut prev_effort = 0u32;
+    let mut n = 0usize;
+    for state in start_state..states.len() {
+        let Some(freq) = freq_at(state) else {
+            return 0;
+        };
+        if freq <= prev_freq || freq > top {
+            return 0;
+        }
+        let effort = if state == states.len() - 1 {
+            CLPC_FULL_EFFORT
+        } else if state == base_pstate {
+            let e = freq.saturating_mul(u64::from(CLPC_FULL_EFFORT)) / top;
+            if e == 0 || e >= u64::from(CLPC_FULL_EFFORT) {
+                return 0;
+            }
+            e as u32
+        } else {
+            let e = freq.saturating_mul(u64::from(CLPC_FULL_EFFORT)).div_ceil(top);
+            if e == 0 || e >= u64::from(CLPC_FULL_EFFORT) {
+                return 0;
+            }
+            e as u32
+        };
+        if effort <= prev_effort {
+            return 0;
+        }
+        out[n] = effort;
+        n += 1;
+        prev_freq = freq;
+        prev_effort = effort;
+    }
+    if n < 2 || out[n - 1] != CLPC_FULL_EFFORT {
+        return 0;
+    }
+    n
+}
 
 /// Action to apply to the CLPC GPU busy-share input strictly outside `classic_power.lock()`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ClpcBusyAction {
     /// Publish a measured or lifted busy share (0..=1000 permille).
     Set(u32),
+    /// Reset an idle or stale window to 0 permille for CLPC's memory ladder while
+    /// returning effort classification to full until a fresh window is measured.
+    IdleReset,
     /// Clear any cached busy share so active work starts at the top column.
     Clear,
 }
@@ -592,8 +684,15 @@ pub(crate) struct ClpcBusyShare {
     idle_since: Option<u64>,
     busy_ns: u64,
     exec_ns: u64,
+    run_wall_ns: u64,
+    run_exec_ns: u64,
+    max_run_ns: u64,
+    last_exec_permille: u32,
+    last_max_run_us: u32,
     has_measured_exec: bool,
     unmeasured_pass: bool,
+    run_has_measured: bool,
+    run_unmeasured: bool,
     below_top: bool,
 }
 
@@ -606,10 +705,22 @@ impl ClpcBusyShare {
             idle_since: None,
             busy_ns: 0,
             exec_ns: 0,
+            run_wall_ns: 0,
+            run_exec_ns: 0,
+            max_run_ns: 0,
+            last_exec_permille: 1000,
+            last_max_run_us: 0,
             has_measured_exec: false,
             unmeasured_pass: false,
+            run_has_measured: false,
+            run_unmeasured: false,
             below_top: false,
         }
+    }
+
+    #[inline]
+    fn ns_to_us(ns: u64) -> u32 {
+        (ns / 1_000).min(u64::from(u32::MAX)) as u32
     }
 
     pub(crate) fn clear_active(&mut self) {
@@ -619,9 +730,28 @@ impl ClpcBusyShare {
         self.idle_since = None;
         self.busy_ns = 0;
         self.exec_ns = 0;
+        self.run_wall_ns = 0;
+        self.run_exec_ns = 0;
+        self.max_run_ns = 0;
+        self.last_exec_permille = 1000;
+        self.last_max_run_us = 0;
         self.has_measured_exec = false;
         self.unmeasured_pass = false;
+        self.run_has_measured = false;
+        self.run_unmeasured = false;
         self.below_top = false;
+    }
+
+    /// Execution-only busy share (0..=1000 permille) from the most recent window
+    /// or lift, falling back to wall time only on long runs or unmeasured windows.
+    pub(crate) fn last_exec_permille(&self) -> u32 {
+        self.last_exec_permille
+    }
+
+    /// Longest single continuous GPU execution run (in microseconds) observed
+    /// during the most recent closed window or early lift.
+    pub(crate) fn last_max_run_us(&self) -> u32 {
+        self.last_max_run_us
     }
 
     /// Accumulate hardware-measured GPU execution time for the active window.
@@ -634,10 +764,24 @@ impl ClpcBusyShare {
         if exec_ns != 0 {
             self.exec_ns = self.exec_ns.saturating_add(exec_ns);
             self.has_measured_exec = true;
+            if self.busy_since.is_some() {
+                self.run_exec_ns = self.run_exec_ns.saturating_add(exec_ns);
+                self.run_has_measured = true;
+            } else {
+                self.max_run_ns = self.max_run_ns.max(exec_ns);
+            }
         }
         if unmeasured {
             self.unmeasured_pass = true;
+            if self.busy_since.is_some() {
+                self.run_unmeasured = true;
+            }
         }
+    }
+
+    fn reset_idle(&mut self) {
+        self.clear_active();
+        self.below_top = true;
     }
 
     fn is_long_run(&self, now: u64) -> bool {
@@ -653,7 +797,7 @@ impl ClpcBusyShare {
             return false;
         };
         if now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS {
-            self.clear_active();
+            self.reset_idle();
             true
         } else {
             false
@@ -667,14 +811,24 @@ impl ClpcBusyShare {
                 self.window_start = Some(now);
                 self.busy_ns = 0;
                 self.exec_ns = 0;
+                self.max_run_ns = 0;
                 self.has_measured_exec = false;
                 self.unmeasured_pass = false;
             }
             self.busy_since = Some(now);
             self.continuous_since = Some(now);
+            self.run_wall_ns = 0;
+            self.run_exec_ns = 0;
+            self.run_has_measured = false;
+            self.run_unmeasured = false;
         }
         if self.below_top && self.is_long_run(now) {
             self.below_top = false;
+            self.last_exec_permille = 1000;
+            self.last_max_run_us = Self::ns_to_us(
+                self.continuous_since
+                    .map_or(CLPC_BUSY_LONG_NS, |s| now.saturating_sub(s)),
+            );
             Some(1000)
         } else {
             None
@@ -683,7 +837,19 @@ impl ClpcBusyShare {
 
     fn idle(&mut self, now: u64) {
         if let Some(since) = self.busy_since.take() {
-            self.busy_ns = self.busy_ns.saturating_add(now.saturating_sub(since));
+            let seg = now.saturating_sub(since);
+            self.busy_ns = self.busy_ns.saturating_add(seg);
+            let wall_run = self.run_wall_ns.saturating_add(seg);
+            let eff_run = if self.run_unmeasured || !self.run_has_measured {
+                wall_run
+            } else {
+                wall_run.min(self.run_exec_ns)
+            };
+            self.max_run_ns = self.max_run_ns.max(eff_run);
+            self.run_wall_ns = 0;
+            self.run_exec_ns = 0;
+            self.run_has_measured = false;
+            self.run_unmeasured = false;
             self.continuous_since = None;
             self.idle_since = Some(now);
         }
@@ -706,6 +872,9 @@ impl ClpcBusyShare {
                     && permille_of(actual_busy, elapsed) >= CLPC_BUSY_LIFT_PERMILLE;
                 if long_run || high_duty {
                     self.below_top = false;
+                    self.last_exec_permille = 1000;
+                    let cur_run = self.continuous_since.map_or(0, |s| now.saturating_sub(s));
+                    self.last_max_run_us = Self::ns_to_us(self.max_run_ns.max(cur_run));
                     return Some(ClpcBusyAction::Set(1000));
                 }
             }
@@ -714,40 +883,70 @@ impl ClpcBusyShare {
         let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
         if let Some(since) = self.busy_since.as_mut() {
             self.busy_ns = self.busy_ns.saturating_add(in_flight);
+            self.run_wall_ns = self.run_wall_ns.saturating_add(in_flight);
             *since = now;
         }
+        let active_run_ns = if self.busy_since.is_some() {
+            if self.run_unmeasured || !self.run_has_measured {
+                self.run_wall_ns
+            } else {
+                self.run_wall_ns
+                    .min(self.run_exec_ns.saturating_add(in_flight))
+            }
+        } else {
+            0
+        };
+        let win_max_run_ns = self.max_run_ns.max(active_run_ns);
         let busy = self.busy_ns;
         let exec_ns = self.exec_ns.saturating_add(in_flight);
         let has_measured = self.has_measured_exec;
         let unmeasured = self.unmeasured_pass;
         self.busy_ns = 0;
         self.exec_ns = 0;
+        self.max_run_ns = 0;
         self.has_measured_exec = false;
         self.unmeasured_pass = false;
         self.window_start = Some(now);
         if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
-            self.below_top = false;
-            return Some(ClpcBusyAction::Clear);
+            self.below_top = true;
+            self.last_exec_permille = 1000;
+            self.last_max_run_us = 0;
+            return Some(ClpcBusyAction::IdleReset);
         }
         let wall = permille_of(busy, elapsed);
         let exec = permille_of(exec_ns, elapsed);
-        let permille = if long_run {
+        let exec_share = if long_run {
             1000
-        } else if wall >= CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE || unmeasured || !has_measured {
+        } else if unmeasured || !has_measured {
             wall
         } else {
             wall.min(exec)
         };
+        let permille = if long_run {
+            1000
+        } else if wall >= CLPC_BUSY_EXEC_WALL_GUARD_PERMILLE {
+            wall
+        } else {
+            exec_share
+        };
+        self.last_exec_permille = exec_share;
+        self.last_max_run_us = Self::ns_to_us(if long_run {
+            win_max_run_ns.max(CLPC_BUSY_LONG_NS)
+        } else {
+            win_max_run_ns
+        });
         self.below_top = permille < 1000;
         Some(ClpcBusyAction::Set(permille))
     }
 
     /// Record a Classic work publication at `now`.
     pub(crate) fn on_publish(&mut self, now: u64) -> Option<ClpcBusyAction> {
-        let cleared = self.resume_if_stale(now);
+        let reset = self.resume_if_stale(now);
         let lifted = self.busy(now).map(ClpcBusyAction::Set);
         let sampled = self.sample(now, true);
-        sampled.or(lifted).or(cleared.then_some(ClpcBusyAction::Clear))
+        sampled
+            .or(lifted)
+            .or(reset.then_some(ClpcBusyAction::IdleReset))
     }
 
     /// Record Classic drain at `now`.
@@ -763,8 +962,8 @@ impl ClpcBusyShare {
                 .idle_since
                 .is_some_and(|since| now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS)
         {
-            self.clear_active();
-            return Some(ClpcBusyAction::Clear);
+            self.reset_idle();
+            return Some(ClpcBusyAction::IdleReset);
         }
         self.sample(now, active)
     }

@@ -45,7 +45,23 @@ int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved);
 int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu);
 bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
 				   const struct aurora_sleep_peer *peers);
+typedef bool (*aurora_clpc_in_flight_fn)(void *arg);
+
 void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_in_flight_cb(struct aurora_clpc_ctx *ctx,
+				       aurora_clpc_in_flight_fn fn, void *arg);
+void aurora_shim_clpc_set_effort_table(struct aurora_clpc_ctx *ctx,
+				       const u32 *efforts, u32 count);
+void aurora_shim_clpc_set_force_full(struct aurora_clpc_ctx *ctx,
+				     bool force_full, bool boost_busy);
+void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
+				    u32 permille, u32 exec_permille,
+				    u32 max_run_us);
+void aurora_shim_clpc_idle_reset(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_repoke_effort(struct aurora_clpc_ctx *ctx);
+bool aurora_shim_clpc_is_ultra_light(const struct aurora_clpc_ctx *ctx);
+u64 aurora_shim_clpc_poke_seq(const struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_drained(struct aurora_clpc_ctx *ctx, u64 poke_seq);
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev);
 int aurora_shim_sleep_pmp_restore(struct device *dev, bool required);
 void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
