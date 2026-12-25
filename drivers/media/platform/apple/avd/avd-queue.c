@@ -243,14 +243,17 @@ static void avd_retire(struct avd_dev *avd)
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
 					ctx->hw_errors);
 			}
-			if (ctx->coded_fmt_desc->frame_ops) {
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) {
 				if (ctx->coded_fmt_desc->frame_ops->retire)
 					ctx->coded_fmt_desc->frame_ops->retire(ctx, f, state);
 			} else if (ctx->coded_fmt_desc->ops->done) {
 				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
 			}
 			avd_frame_put_refs(f);
-			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
+			if (ctx->coded_fmt_desc->frame_ops &&
+			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops) &&
+			    f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
 			avd_frame_signal_dst_fence(f, f->status);
@@ -525,8 +528,12 @@ int avd_queue_ready(void *priv)
 	 */
 	ready = !READ_ONCE(ctx->draining) && !READ_ONCE(avd->stopping);
 	if (ready && ctx->next_dep == AVD_DEP_PREV_DONE) {
+		bool use_frame_ops = ctx->coded_fmt_desc &&
+				     ctx->coded_fmt_desc->frame_ops &&
+				     (avd_backend_is_apple(avd) ||
+				      !ctx->coded_fmt_desc->ops);
 		/* Legacy codecs may hold several pictures in separate banks. */
-		unsigned int limit = ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops ?
+		unsigned int limit = ctx->coded_fmt_desc && !use_frame_ops ?
 				     max(ctx->max_frames, 1U) : 1, held = 0;
 
 		for (i = 0; i < AVD_MAX_FRAMES; i++)
@@ -535,7 +542,9 @@ int avd_queue_ready(void *priv)
 				held++;
 		ready = held < limit;
 	}
-	if (ready && ctx->coded_fmt_desc && !ctx->coded_fmt_desc->frame_ops &&
+	if (ready && ctx->coded_fmt_desc &&
+	    !(ctx->coded_fmt_desc->frame_ops &&
+	      (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) &&
 	    ctx->coded_fmt_desc->ops->ready)
 		ready = ctx->coded_fmt_desc->ops->ready(ctx);
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -557,7 +566,10 @@ static void avd_queue_submit_work(struct work_struct *work)
 {
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
-	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
+	const struct avd_codec_frame_ops *ops =
+		(ctx->coded_fmt_desc->frame_ops &&
+		 (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) ?
+		ctx->coded_fmt_desc->frame_ops : NULL;
 	struct vb2_v4l2_buffer *src, *dst;
 	struct dma_buf *dbufs[VIDEO_MAX_PLANES];
 	struct avd_frame *f = NULL;
@@ -611,7 +623,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		goto unlock;
 	}
-	ret = avd_slot_reserve(f, ctx, ++avd->frame_seq);
+	ret = avd_slot_reserve(f, ctx, avd_seq_next(&avd->frame_seq));
 	if (!ret)
 		avd->inflight++;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
@@ -688,7 +700,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 			if (ret)
 				goto fail;
 		}
+		avd->building = f;
 		ret = ops->prepare(ctx, f);
+		avd->building = NULL;
 	} else {
 		avd->building = f;
 		avd->compat_held = false;

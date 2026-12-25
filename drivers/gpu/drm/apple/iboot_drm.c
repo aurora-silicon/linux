@@ -16,6 +16,7 @@
 #include <kunit/static_stub.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/iosys-map.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
@@ -399,6 +400,8 @@ void dcp_iboot_update_edid(struct dcp_iboot *ib)
 
 #define IBOOT_HDMI_REPROBE_DELAY	(2 * HZ)
 #define IBOOT_HDMI_REPROBE_MAX		5
+/* DisplayPort: HPD low for up to 2 ms is IRQ_HPD */
+#define IBOOT_IRQ_HPD_MAX_US		2000
 
 static int iboot_hpd_gpio_value(struct gpio_desc *hpd_gpio)
 {
@@ -531,12 +534,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool link_changed = false;
 	bool hdmi_recover = false;
 	int prev_hpd;
+	int shared_hpd;
 	int hpd;
 
 	mutex_lock(&ib->lock);
-	t8152_hdmi_port_poll(disp);
+	shared_hpd = t8152_hdmi_port_poll(disp);
 	if (disp->hpd_gpio) {
-		hpd = iboot_hpd_gpio_value(disp->hpd_gpio);
+		/* A second read could see a different level after arbitration. */
+		hpd = disp->on_hdmi ? shared_hpd :
+			iboot_hpd_gpio_value(disp->hpd_gpio);
 	} else if (disp->phy->detect) {
 		hpd = disp->phy->detect(disp, &flipped);
 	} else if (disp->hdmi && ib->hdmi_link_needs_recovery) {
@@ -554,6 +560,15 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	if (hpd < 0) {
 		status = connector_status_unknown;
 		goto out;
+	}
+	/*
+	 * HDMI: the sink was gone and is back before anyone looked. It expects
+	 * the link anew: release it now, and take the plug at the next look.
+	 */
+	if ((disp->hdmi || disp->on_hdmi) &&
+	    xchg(&disp->hpd_bounced, false) && hpd && disp->hpd) {
+		hpd = 0;
+		dcp_iboot_hpd_event(ib);
 	}
 	if (!hpd) {
 		ib->hpd_bounce_count = 0;
@@ -648,6 +663,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					}
 				}
 			}
+			if (!hpd && disp->phy->sink_gone)
+				disp->phy->sink_gone(disp);
 			/*
 			 * A plug while the display stayed on (unplug and plug
 			 * between two polls): start the PHY cold again, the
@@ -1097,26 +1114,43 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 }
 
 /*
- * The boot mode again: a display powered on without SET_MODE counts as idle
- * to the firmware's AV stack, which powers the link off after 30 s.
+ * The mode the bootloader set: the fastest of the boot picture's size, up to
+ * 60 Hz. One that a converter added on its own (see iboot_preferred()) is not
+ * the sink's, and the bootloader skips it too, so it is the last choice.
  */
-int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
+static const struct iboot_timing_mode *iboot_boot_mode(struct dcp_iboot *ib)
 {
 	const struct iboot_timing_mode *best = NULL;
-	const struct iboot_color_mode *c;
-	int ret = -ENOENT;
 
-	mutex_lock(&ib->lock);
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		const struct iboot_timing_mode *t = &ib->tmodes[i];
+		bool added = t->flags[0] & 0x40;
+		bool best_added = best && (best->flags[0] & 0x40);
 
 		if (!t->valid || le32_to_cpu(t->width) != ib->boot_w ||
 		    le32_to_cpu(t->height) != ib->boot_h ||
 		    iboot_refresh(t) > 60)
 			continue;
-		if (!best || le32_to_cpu(t->fps) > le32_to_cpu(best->fps))
+		if (!best || (best_added && !added) ||
+		    (best_added == added &&
+		     le32_to_cpu(t->fps) > le32_to_cpu(best->fps)))
 			best = t;
 	}
+	return best;
+}
+
+/*
+ * The boot mode again: a display powered on without SET_MODE counts as idle
+ * to the firmware's AV stack, which powers the link off after 30 s.
+ */
+int dcp_iboot_set_boot_mode(struct dcp_iboot *ib)
+{
+	const struct iboot_timing_mode *best;
+	const struct iboot_color_mode *c;
+	int ret = -ENOENT;
+
+	mutex_lock(&ib->lock);
+	best = iboot_boot_mode(ib);
 	c = iboot_find_color(ib);
 	if (best && c)
 		ret = iboot_set_mode_locked(ib, best, c);
@@ -1302,8 +1336,18 @@ static const struct drm_encoder_funcs iboot_encoder_funcs = {
 
 static void iboot_atomic_commit_tail(struct drm_atomic_commit *state)
 {
-	drm_atomic_helper_commit_tail_rpm(state);
+	struct drm_device *dev = state->dev;
+
+	/* drm_atomic_helper_commit_tail_rpm() with one step more */
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	/* Once the hardware is done, the next commit may free this state. */
 	dcp_hdcp_iboot_commit(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
 /* Modeset before the plane update, which copies at the new geometry. */
@@ -1416,8 +1460,8 @@ static void iboot_hpd_work(struct work_struct *work)
 		return;
 	drm_helper_hpd_irq_event(&ib->drm);
 	/*
-	 * USB-C changes come from the ports' display switches. The HDMI port's
-	 * HPD line has no interrupt: poll it while this DCP can take the port.
+	 * USB-C changes come from the ports' display switches. Look at the HDMI
+	 * port while this DCP can take it: that also depends on the other DCPs.
 	 */
 	if (READ_ONCE(ib->ready) && ib->disp.hdmi_port)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
@@ -1434,6 +1478,52 @@ void dcp_iboot_hpd_event(struct dcp_iboot *ib)
 	if (READ_ONCE(ib->ready))
 		mod_delayed_work(system_freezable_wq, &ib->hpd_work,
 				 msecs_to_jiffies(100));
+}
+
+/*
+ * Both edges of the HDMI port's HPD line. A sink that wants the link anew, as
+ * a TV waking up does, pulls HPD low for a moment and gives up on the source
+ * if nothing happens; polling misses that. Up to 2 ms is a DisplayPort service
+ * request of the converter instead, not an unplug.
+ */
+static void iboot_hdmi_hpd_edge(struct dcp_iboot *ib, bool high, ktime_t now)
+{
+	if (!high)
+		ib->hpd_fell = now;
+	else if (ktime_us_delta(now, ib->hpd_fell) <= IBOOT_IRQ_HPD_MAX_US)
+		return;
+	/* On a shared port, the sink of this DCP may be a USB-C display. */
+	else if (ib->disp.hdmi || READ_ONCE(ib->disp.on_hdmi))
+		WRITE_ONCE(ib->disp.hpd_bounced, true);
+	dcp_iboot_hpd_event(ib);
+}
+
+static irqreturn_t iboot_hpd_irq(int irq, void *data)
+{
+	struct dcp_iboot *ib = data;
+
+	iboot_hdmi_hpd_edge(ib, gpiod_get_value(ib->hpd_line), ktime_get());
+	return IRQ_HANDLED;
+}
+
+/* Without the interrupt, the line is still polled. */
+static void iboot_request_hpd_irq(struct dcp_iboot *ib)
+{
+	struct device *dev = ib->dcp->dev;
+	int irq, ret;
+
+	ib->hpd_line = t8152_hdmi_hpd_line(&ib->disp);
+	if (!ib->hpd_line || gpiod_cansleep(ib->hpd_line))
+		return;
+	irq = gpiod_to_irq(ib->hpd_line);
+	if (irq < 0)
+		return;
+	/* Every DCP that may take a shared port watches its line. */
+	ret = devm_request_irq(dev, irq, iboot_hpd_irq,
+			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+			       IRQF_SHARED, "hdmi-hpd", ib);
+	if (ret)
+		dev_warn(dev, "HDMI: no HPD interrupt: %d\n", ret);
 }
 
 void dcp_iboot_kms_stop(struct dcp_iboot *ib)
@@ -1475,6 +1565,7 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	ret = devm_add_action_or_reset(ib->dcp->dev, iboot_swap_stop, ib);
 	if (ret)
 		return ret;
+	iboot_request_hpd_irq(ib);
 
 	for (unsigned int i = 0; i < ib->nr_tmodes; i++) {
 		max_w = max(max_w, le32_to_cpu(ib->tmodes[i].width));
@@ -1729,6 +1820,39 @@ static int iboot_test_slow_relink_release(struct dcp_iboot *ib)
 		complete(&tctx->relink_entered);
 	msleep(50);
 	return 0;
+}
+
+static void iboot_test_boot_mode(struct kunit *test)
+{
+	/* What a J873g's converter lists for a 4K TV, rates in 16.16 */
+	struct iboot_timing_mode modes[] = {
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(1920), .height = cpu_to_le32(1080),
+		  .fps = cpu_to_le32(60 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(60 << 16), .flags = { 0x40 } },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(30 << 16) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32((60 << 16) - 200) },
+		{ .valid = cpu_to_le32(1), .width = cpu_to_le32(3840), .height = cpu_to_le32(2160),
+		  .fps = cpu_to_le32(120 << 16) },
+	};
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	ib->tmodes = modes;
+	ib->nr_tmodes = ARRAY_SIZE(modes);
+	ib->boot_w = 3840;
+	ib->boot_h = 2160;
+	/* The sink's own 59.997 Hz, not the converter's 60 Hz */
+	KUNIT_EXPECT_PTR_EQ(test, iboot_boot_mode(ib), &modes[3]);
+	/* The converter's, if the sink has none that fits */
+	modes[2].valid = 0;
+	modes[3].valid = 0;
+	KUNIT_EXPECT_PTR_EQ(test, iboot_boot_mode(ib), &modes[1]);
+	ib->boot_w = 2560;
+	ib->boot_h = 1440;
+	KUNIT_EXPECT_NULL(test, iboot_boot_mode(ib));
 }
 
 static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
@@ -2008,6 +2132,41 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
+static bool iboot_test_hdcp_after_hw_done;
+static unsigned int iboot_test_hdcp_commits;
+
+static void iboot_test_hdcp_commit(struct drm_atomic_commit *state)
+{
+	iboot_test_hdcp_commits++;
+	iboot_test_hdcp_after_hw_done = completion_done(&state->fake_commit->hw_done);
+}
+
+/* The next commit may free the state once this one says the hardware is done. */
+static void iboot_test_hdcp_commit_before_hw_done(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp-order");
+	struct drm_crtc_commit *commit = kunit_kzalloc(test, sizeof(*commit), GFP_KERNEL);
+	struct drm_atomic_commit *state;
+
+	KUNIT_ASSERT_NOT_NULL(test, commit);
+	init_completion(&commit->hw_done);
+	init_completion(&commit->flip_done);
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(tctx->ib), 0);
+	state = drm_atomic_commit_alloc(&tctx->ib->drm);
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	state->fake_commit = commit;
+
+	iboot_test_hdcp_commits = 0;
+	kunit_activate_static_stub(test, dcp_hdcp_iboot_commit, iboot_test_hdcp_commit);
+	iboot_atomic_commit_tail(state);
+	KUNIT_EXPECT_EQ(test, iboot_test_hdcp_commits, 1);
+	KUNIT_EXPECT_FALSE(test, iboot_test_hdcp_after_hw_done);
+	KUNIT_EXPECT_TRUE(test, completion_done(&commit->hw_done));
+
+	state->fake_commit = NULL;
+	drm_atomic_commit_put(state);
+}
+
 static void iboot_test_hdcp_atomic_check(struct kunit *test)
 {
 	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-hdcp");
@@ -2095,6 +2254,8 @@ out:
 #endif
 
 struct iboot_hdmi_test_state {
+	unsigned int hpd_reads;
+	bool hpd_pulse;
 	int hpd_gpio_val;
 	int wait_hpd_ret;
 	int get_modes_ret;
@@ -2107,6 +2268,7 @@ struct iboot_hdmi_test_state {
 	unsigned int nr_cmodes;
 	unsigned int phy_activates;
 	unsigned int phy_deactivates;
+	unsigned int phy_sink_gone;
 	unsigned int dptx_connects;
 	unsigned int dptx_disconnects;
 	unsigned int dptx_hpd_highs;
@@ -2136,9 +2298,20 @@ static int iboot_hdmi_test_phy_deactivate(struct t8152_display *disp)
 	return 0;
 }
 
+static void iboot_hdmi_test_phy_sink_gone(struct t8152_display *disp)
+{
+	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
+
+	/* Only once the firmware has let go of the link. */
+	KUNIT_EXPECT_GT(kunit_get_current_test(), st->dptx_disconnects,
+			st->phy_sink_gone);
+	st->phy_sink_gone++;
+}
+
 static const struct t8152_phy_ops iboot_hdmi_test_phy_ops = {
 	.activate = iboot_hdmi_test_phy_activate,
 	.deactivate = iboot_hdmi_test_phy_deactivate,
+	.sink_gone = iboot_hdmi_test_phy_sink_gone,
 	.max_lane_count = iboot_test_max_lanes_4,
 	.max_link_rate = 40,
 };
@@ -2147,6 +2320,10 @@ static int iboot_hdmi_stub_gpio(struct gpio_desc *hpd_gpio)
 {
 	struct iboot_hdmi_test_state *st = kunit_get_current_test()->priv;
 
+	/* A pulse can end between arbitration and a redundant read. */
+	st->hpd_reads++;
+	if (st->hpd_pulse && st->hpd_reads > 1)
+		return 1;
 	return st->hpd_gpio_val;
 }
 
@@ -2348,6 +2525,42 @@ iboot_hdmi_test_setup(struct kunit *test, const char *name,
 	return tctx;
 }
 
+static void iboot_test_hdmi_shared_sample(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *ctx;
+	struct dcp_iboot *ib;
+
+	ctx = iboot_hdmi_test_setup(test, "iboot-shared-hpd", &st);
+	ib = ctx->ib;
+	ib->disp.dev = ib->dcp->dev;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	ib->disp.hpd = 1;
+	ib->nr_tmodes = 1;
+	st->hpd_pulse = true;
+	t8152_hdmi_test_bind_owner(test, &ib->disp, iboot_hdmi_stub_gpio);
+
+	/* A read error must not turn into a successful detect on retry. */
+	st->hpd_gpio_val = -EIO;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_unknown);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
+
+	/* A brief low still reaches the disconnect path of the owner. */
+	st->hpd_reads = 0;
+	st->hpd_gpio_val = 0;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, true),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->hpd_reads, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 0);
+	KUNIT_EXPECT_TRUE(test, ib->disp.on_hdmi);
+}
+
 static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
 {
 	struct iboot_hdmi_test_state *st;
@@ -2366,6 +2579,82 @@ static void iboot_test_hdmi_boot_lit_noop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->phy_activates, 0U);
 	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 0U);
 	KUNIT_EXPECT_EQ(test, st->wait_hpd_calls, 0U);
+}
+
+/* Gone and back between two looks: the link is released, then connected anew. */
+static void iboot_test_hdmi_bounce(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-hdmi-bounce", &st);
+	struct dcp_iboot *ib = tctx->ib;
+
+	st->hpd_gpio_val = 1;
+	ib->disp.hpd = 1;
+	ib->disp.hpd_bounced = true;
+	ib->powered = true;
+	ib->mode_set = true;
+	ib->nr_tmodes = 1;
+	ib->nr_cmodes = 1;
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_disconnected);
+	KUNIT_EXPECT_EQ(test, st->dptx_disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 0U);
+	KUNIT_EXPECT_EQ(test, st->phy_sink_gone, 1U);
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	/* Nothing else looks again: the line is high and stays high. */
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_EQ(test, st->dptx_connects, 1U);
+	KUNIT_EXPECT_EQ(test, st->dptx_hpd_highs, 1U);
+	KUNIT_EXPECT_EQ(test, st->phy_sink_gone, 1U);
+
+	/* The rise of an ordinary plug is no bounce. */
+	ib->disp.hpd = 0;
+	ib->disp.hpd_bounced = true;
+	KUNIT_EXPECT_EQ(test, iboot_connector_detect(&ib->connector, false),
+			connector_status_connected);
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_EQ(test, ib->disp.hpd, 1);
+	cancel_delayed_work_sync(&ib->hpd_work);
+}
+
+static void iboot_test_hdmi_hpd_edge(struct kunit *test)
+{
+	struct iboot_hdmi_test_state *st;
+	struct iboot_test_ctx *tctx = iboot_hdmi_test_setup(test, "iboot-hdmi-edge", &st);
+	struct dcp_iboot *ib = tctx->ib;
+	ktime_t t = ms_to_ktime(1000);
+
+	/* A service request of the converter */
+	iboot_hdmi_hpd_edge(ib, false, t);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_us(t, 1000));
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_FALSE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* The sink asks for the link anew */
+	iboot_hdmi_hpd_edge(ib, false, t);
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_TRUE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* The same on a shared port, while this DCP drives a USB-C display */
+	ib->disp.hpd_bounced = false;
+	ib->disp.hdmi = false;
+	ib->disp.usbc = true;
+	iboot_hdmi_hpd_edge(ib, false, t);
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_FALSE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
+
+	/* ... and once it has the port */
+	ib->disp.on_hdmi = true;
+	iboot_hdmi_hpd_edge(ib, true, ktime_add_ms(t, 100));
+	KUNIT_EXPECT_TRUE(test, ib->disp.hpd_bounced);
+	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&ib->hpd_work));
 }
 
 static void iboot_test_hdmi_slow_sink_recovery(struct kunit *test)
@@ -2736,12 +3025,17 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
+	KUNIT_CASE(iboot_test_boot_mode),
 	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
 #if IS_ENABLED(CONFIG_DRM_APPLE_HDCP)
 	KUNIT_CASE(iboot_test_hdcp_atomic_check),
+	KUNIT_CASE(iboot_test_hdcp_commit_before_hw_done),
 #endif
+	KUNIT_CASE(iboot_test_hdmi_shared_sample),
 	KUNIT_CASE(iboot_test_hdmi_boot_lit_noop),
+	KUNIT_CASE(iboot_test_hdmi_bounce),
+	KUNIT_CASE(iboot_test_hdmi_hpd_edge),
 	KUNIT_CASE(iboot_test_hdmi_slow_sink_recovery),
 	KUNIT_CASE(iboot_test_hdmi_partial_disconnect_s2r),
 	KUNIT_CASE(iboot_test_hdmi_recovery_without_hpd_gpio),

@@ -287,7 +287,11 @@ static void dchid_report_size_clamp_test(struct kunit *test)
 
 static void dchid_test_destroy_hid(void *data)
 {
-	hid_destroy_device(data);
+	struct hid_device *hid = data;
+
+	/* No driver is bound whose removal would close the report: rdesc is dev_rdesc. */
+	hid->rdesc = NULL;
+	hid_destroy_device(hid);
 }
 
 struct dchid_test_report {
@@ -601,6 +605,32 @@ static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iface->starting);
 }
 
+static void dchid_stm_id_error_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dockchannel_hid *dchid = iface->dchid;
+	u8 pkt[] = { EVENT_READY, 1 };
+
+	iface->name = "stm";
+	iface->out_report = -1;
+	mutex_init(&iface->out_mutex);
+	mutex_init(&dchid->tx_mutex);
+	init_completion(&iface->ready);
+	/* Without an RTKit instance every command fails with -ENODEV. */
+	dchid->use_scm_mailbox = true;
+	dchid->device_id.product_id = 0xffff;
+
+	dchid_handle_ready(dchid, pkt, sizeof(pkt));
+	KUNIT_EXPECT_EQ(test, dchid->device_id.vendor_id, HOST_VENDOR_ID_APPLE);
+	KUNIT_EXPECT_EQ(test, dchid->device_id.product_id, 0);
+	KUNIT_EXPECT_TRUE(test, dchid->id_ready);
+
+	/* A later failure keeps the ID already read */
+	dchid->device_id.product_id = 0x0362;
+	dchid_handle_ready(dchid, pkt, sizeof(pkt));
+	KUNIT_EXPECT_EQ(test, dchid->device_id.product_id, 0x0362);
+}
+
 static void dchid_report_ts_wake_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -824,6 +854,7 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_restart_after_sleep_selection_test),
 	KUNIT_CASE(dchid_restart_work_skips_when_stopping_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
+	KUNIT_CASE(dchid_stm_id_error_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),

@@ -163,6 +163,7 @@ tas2764_mute_test_setup_opts(struct kunit *test, bool grouped,
 						   &tas2764_mute_test_regmap_config);
 		KUNIT_ASSERT_FALSE(test, IS_ERR(tas2764->regmap));
 
+		mutex_init(&amp->component.io_mutex);
 		amp->component.dev = dev;
 		amp->component.regmap = tas2764->regmap;
 		snd_soc_component_set_drvdata(&amp->component, tas2764);

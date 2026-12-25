@@ -7,9 +7,9 @@
  * One T6050 die (t6050-max.dtsi). Nobody has booted Linux on this board
  * yet. Beyond the SoC this file adds the board's hardware inventory
  * (t6050-peripherals.dtsi, all of it disabled), the onboard Ethernet and
- * the N1 (Wi-Fi and Bluetooth) on PCIe, and rear USB-C ports 1-3, from
- * the board's ADT. The SMC hwmon keys (one fan) follow the other Mac
- * minis.
+ * the N1 (Wi-Fi and Bluetooth) on PCIe, the HDMI port, and rear USB-C
+ * ports 1-3 with their displays, from the board's ADT. The SMC hwmon keys
+ * (one fan) follow the other Mac minis.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -32,12 +32,39 @@
 		bluetooth0 = &n1_beta;
 		atcphy1 = &atc1_phy;
 		atcphy2 = &atc2_phy;
+		/*
+		 * The boot loader brings the HDMI port up on dcpext0 and leaves it running. It
+		 * describes that session through this alias, and stops the boot without it.
+		 */
+		dcpext0 = &dcpext0;
+		/* asahi-bless and the boot loader find the NVRAM partition by this alias */
+		nvram = &nvram;
 	};
 
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by the loader */
+			/* Format properties will be added by the loader */
+			/* Scanned out on the HDMI port by dcpext0, handed off or not */
+			display = <&dcpext0>;
+			status = "disabled";
+		};
+	};
+
+	/*
+	 * No built-in panel. The boot loader enables this with dcpext0 once its checks of the
+	 * running engine pass, and appends the display DART of each other engine it hands over.
+	 * Until then the display stays on framebuffer0.
+	 */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&dart_dispext0 0>;
+		status = "disabled";
 	};
 };
 
@@ -47,6 +74,8 @@
  */
 #define T6050_DESKTOP_HPM1_LABEL "USB-C Back-left"
 #define T6050_DESKTOP_HPM2_LABEL "USB-C Back-right"
+/* The boot loader writes the USB-C display routes of dcpext1..3 (below) */
+#define T6050_DESKTOP_LOADER_ROUTES
 #include "t6050-desktop.dtsi"
 
 /*
@@ -142,21 +171,13 @@
  */
 
 /*
- * SMC sensors, as on the other Mac minis: the shared power, voltage and current
- * keys and the single fan, plus every readable float T* key through
- * apple,discover-temperatures in t6050-die0.dtsi. A key this SMC lacks only
- * drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway), as on J714s/J716s.
+ * SMC sensors: the shared keys and, as on the other Mac minis, a single fan. A key this SMC lacks
+ * only drops its channel.
  */
-#include "hwmon-common.dtsi"
-#include "hwmon-mini.dtsi"
+#include "t6050-hwmon.dtsi"
+#include "hwmon-fan.dtsi"
 
 &smc_hwmon {
-	/delete-node/ temperature-th0x;
-	/delete-node/ temperature-tw0p;
-
 	/*
 	 * The T6050 SMC spells the fan mode key F0md, as on J714s, J716s, K116s
 	 * and J775d.
@@ -167,15 +188,81 @@
 	};
 };
 
+#include "t6050-qspi-nvram.dtsi"
+
 #define T6050_J873S
 /* ADT /arm-io/acio0 and acio1: rear ports 1 and 2's USB4/Thunderbolt routers (end of file) */
 #define T6050_ATC0_USB4_ROUTER
 #define T6050_ATC1_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * Mac mini (M5 Pro, J873s) has no Touch ID sensor; enable SEP without
+ * biometrics for /aliases/sep, hwrng, and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
 
 /* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
 #include "t6050-jack.dtsi"
+
+/*
+ * The jack's sound card. The speaker amplifier is left out, so the card
+ * carries the jack alone and nothing here can drive the speaker.
+ */
+/ {
+	sound-jack {
+		compatible = "apple,j873s-macaudio-jack", "apple,macaudio";
+		model = "Mac mini J873s Jack";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+/*
+ * The AOP, which owns the audio fabric, with its RTKit mailbox, its DART and
+ * the audio DMA controller, booted over the RTKit mailbox alone as on the
+ * Mac Studio (J775c, J775d): the ADT nodes have the same resources there.
+ */
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&admac_base_ns {
+	status = "okay";
+};
+
+&aop {
+	mboxes = <&aop_mbox>;
+	mbox-names = "mbox";
+	status = "okay";
+};
+
+/* The jack's channels alone: the speaker's stay out until it is supported. */
+&aop_audio {
+	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>;
+	dma-names = "cout", "cin";
+};
 
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
@@ -183,31 +270,141 @@
  * with the interrupts the T6050 laptops' have (J775c, J714s, K114s), and the laptops' router,
  * NHI, DART and tunnel tunables and host DROM body are the same on every T6050 board checked
  * (K114s, K116s, J714s, J716c). Rear port 1's PHY gets its tables from the boot loader on a normal
- * boot (aura#574). The CIO RX_TOP values are not in hand for this board and are left unset (the
- * PHY driver skips an absent CIO80 tunable).
+ * boot (aura#574).
  */
 #include "t6050-desktop-usb4.dtsi"
+
+/*
+ * The PHYs' CIO80 tunables (ADT atc-phy0..2 tunable_UC_REGS, LN0/LN1_RX_TOP and LN0/LN1_RX_EQ,
+ * each _CIO_DFLT), the same on the three rear ports in the 27.0 and 27.3 ADTs of a running J873s.
+ */
+&atc0_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
+
+&atc1_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
+
+&atc2_phy {
+	apple,tunable-uc-regs-cio = <0x1c 0xffffffff 0x290>;
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x200>;
+	apple,tunable-lane0-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+	apple,tunable-lane1-rx-eq-cio = <0x8 0xffffffff 0x10000000>;
+};
 
 &atc0_typec {
 	label = "USB-C Back-middle";
 };
 
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
-};
-
-/* LSTX on AOP GPIOs 77, 79 and 81 for acio0..2. */
+/* HDMI hotplug on AOP GPIO 14 and LSTX on 77, 79 and 81 for acio0..2. */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+};
+
+/* The HDMI converter's power (ADT dp2hdmi-gpio0): line 0 hdmi_pwr_en, line 1 dp2hdmi_pwr_en */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x000f000000800000 0x001a000000000000>;
+};
+
+/*
+ * The internal display engine drives nothing here. The J775c lost HDMI while its node was
+ * present, even disabled, so this board does not describe it.
+ */
+/delete-node/ &dcp;
+
+/*
+ * The HDMI port: lpdptx-phy0 behind the DP-to-HDMI converter, with the ADT nodes of the J775c.
+ * Its display crossbar can route any engine there; the boot loader takes the lowest input,
+ * dcpext0.
+ */
+&dcpext0 {
+	apple,connector-type = "HDMI-A";
+	apple,dptx-die = <0>;
+	apple,dptx-phy = <4>;
+	phys = <&lpdptx_phy0>;
+	phy-names = "dp-phy";
+	hdmi-hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * The PLL core calibration (apple,pll-*) is not in the ADT Apple ships, only (if anywhere) in
+ * the running machine's: the boot loader copies it from there.
+ */
+&lpdptx_phy0 {
+	apple,pclkdrv-select = <1>;
+	/* dispext0: crossbar input 0, source select 1 */
+	apple,ufp-endpoint = <0>;
+};
+
+&ps_dptx_phy {
+	/* The HDMI port's display engine keeps driving this PHY through s2idle, as on the J775d. */
+	apple,sleep-wakeup-path;
+};
+
+/*
+ * The other display engines, for the three rear USB-C ports. Each empty typec-routes asks the
+ * boot loader to write the engine's routes from the ADT, as on the J775d. (macOS drives up to
+ * three displays: ADT display-crossbar0 allowed-disp-count.)
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext3 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+/*
+ * dcpext0, not the internal DCP, scans out the boot framebuffer: cache allocation waits for the
+ * display subsystem and for a swap of dcpext0's own.
+ */
+&mcc {
+	apple,boot-dma-devices = <&display>, <&dcpext0>;
 };
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * M5 Pro (G17S) GPU and loader-filled OPP/voltage tables (matching K114s/K116s).
+ * GPU, mailbox, and reserved-memory nodes stay disabled until aura validates
+ * the ADT and GPU firmware digest at boot.
+ */
+#include "t6050-k114-k116-gpu.dtsi"
+#include "t6050-g17s-gpu-opp.dtsi"
+#include "t6050-pro-dram.dtsi"
+
+#include "t6050-desktop-wake-reasons.dtsi"

@@ -2133,6 +2133,18 @@ brcmf_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 	return 0;
 }
 
+static bool
+brcmf_has_unsupported_akm(const struct cfg80211_crypto_settings *crypto)
+{
+	int i;
+
+	for (i = 0; i < crypto->n_akm_suites; i++) {
+		if (crypto->akm_suites[i] == WLAN_AKM_SUITE_OWE)
+			return true;
+	}
+	return false;
+}
+
 static s32 brcmf_set_wpa_version(struct net_device *ndev,
 				 struct cfg80211_connect_params *sme)
 {
@@ -2143,6 +2155,11 @@ static s32 brcmf_set_wpa_version(struct net_device *ndev,
 	s32 val;
 	s32 err;
 
+	if (brcmf_has_unsupported_akm(&sme->crypto)) {
+		brcmf_dbg(CONN, "OWE AKM is not supported\n");
+		return -EOPNOTSUPP;
+	}
+
 	if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_1) {
 		val = WPA_AUTH_PSK | WPA_AUTH_UNSPECIFIED;
 	} else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_2) {
@@ -2151,8 +2168,6 @@ static s32 brcmf_set_wpa_version(struct net_device *ndev,
 			val = WPA3_AUTH_SAE_PSK;
 		else if (sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE)
 			val = WPA3_AUTH_SAE_PSK;
-		else if (sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE)
-			val = WPA3_AUTH_OWE;
 		else
 			val = WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED;
 	} else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_3) {
@@ -2520,9 +2535,8 @@ brcmf_set_key_mgmt(struct net_device *ndev, struct cfg80211_connect_params *sme)
 			profile->use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
 			break;
 		case WLAN_AKM_SUITE_OWE:
-			val = WPA3_AUTH_OWE;
-			profile->use_fwsup = BRCMF_PROFILE_FWSUP_ROAM;
-			break;
+			brcmf_dbg(CONN, "OWE AKM is not supported\n");
+			return -EOPNOTSUPP;
 		case WLAN_AKM_SUITE_8021X_SUITE_B_192:
 			val = WPA3_AUTH_1X_SUITE_B_SHA384;
 			if (sme->want_1x)
@@ -2763,12 +2777,75 @@ static void brcmf_set_join_pref(struct brcmf_if *ifp,
  * a working AP for up to two minutes while it retried the one that failed.
  */
 static void brcmf_connect_set_target(struct brcmf_cfg80211_profile *profile,
-				     const u8 *bssid)
+				     const u8 *bssid, const u8 *ssid,
+				     size_t ssid_len)
 {
 	if (bssid)
 		memcpy(profile->bssid, bssid, ETH_ALEN);
 	else
 		eth_zero_addr(profile->bssid);
+
+	if (ssid && ssid_len) {
+		profile->ssid_len = min_t(size_t, ssid_len,
+					  IEEE80211_MAX_SSID_LEN);
+		memcpy(profile->ssid, ssid, profile->ssid_len);
+	} else {
+		profile->ssid_len = 0;
+	}
+}
+
+/*
+ * When the handshake of a join fails, the host is told so while the firmware
+ * still has the link. The link down follows only when the next join replaces
+ * that link, and it names no BSS. Mark a join that starts with such a link, so
+ * that the end of the link is not taken for a failure of the join.
+ */
+static void brcmf_mark_old_link(struct brcmf_cfg80211_vif *vif)
+{
+	/* A reassociation does fail when the current link is lost. */
+	if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+		return;
+	}
+
+	set_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+	/*
+	 * Pairs with the barrier in brcmf_is_old_link_event(): either the link
+	 * down sees the mark, or the mark is removed here.
+	 */
+	smp_mb__after_atomic();
+	if (!test_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state))
+		clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+}
+
+/*
+ * Track the firmware's link. Returns true if @e is about the link that was up
+ * before the current join, which is so until that link goes down or the new one
+ * comes up.
+ */
+static bool brcmf_is_old_link_event(struct brcmf_cfg80211_vif *vif,
+				    const struct brcmf_event_msg *e)
+{
+	switch (e->event_code) {
+	case BRCMF_E_LINK:
+		if (e->flags & BRCMF_EVENT_MSG_LINK) {
+			set_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state);
+			clear_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+			return false;
+		}
+		clear_bit(BRCMF_VIF_STATUS_FW_LINK, &vif->sme_state);
+		/* Pairs with the barrier in brcmf_mark_old_link(). */
+		smp_mb__after_atomic();
+		return test_and_clear_bit(BRCMF_VIF_STATUS_OLD_LINK,
+					  &vif->sme_state);
+	case BRCMF_E_DEAUTH:
+	case BRCMF_E_DEAUTH_IND:
+	case BRCMF_E_DISASSOC_IND:
+	case BRCMF_E_PSK_SUP:
+		return test_bit(BRCMF_VIF_STATUS_OLD_LINK, &vif->sme_state);
+	default:
+		return false;
+	}
 }
 
 static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *vif)
@@ -2921,13 +2998,19 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		return -EOPNOTSUPP;
 	}
 
+	if (brcmf_has_unsupported_akm(&params->crypto)) {
+		brcmf_dbg(CONN, "OWE AKM is not supported\n");
+		return -EOPNOTSUPP;
+	}
+
 	if (params->channel_hint)
 		chan = params->channel_hint;
 
 	if (params->bssid_hint)
 		params->bssid = params->bssid_hint;
 
-	brcmf_connect_set_target(profile, params->bssid);
+	brcmf_connect_set_target(profile, params->bssid,
+				 params->ssid, params->ssid_len);
 
 	if (ifp->vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif) {
 		/* A normal (non P2P) connection request setup. */
@@ -2958,6 +3041,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	else
 		brcmf_dbg(TRACE, "Applied Vndr IEs for Assoc request\n");
 
+	brcmf_mark_old_link(ifp->vif);
 	set_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 
 	if (chan) {
@@ -4275,6 +4359,68 @@ static bool brcmf_bss_info_valid(const struct brcmf_bss_info_le *bi,
 		ie_length <= length - ie_offset;
 }
 
+static bool brcmf_ie_ssid_is_hidden(const struct element *ssid_elem)
+{
+	if (!ssid_elem || !ssid_elem->datalen)
+		return true;
+
+	return !memchr_inv(ssid_elem->data, 0, ssid_elem->datalen);
+}
+
+/*
+ * Firmware BSS info for a hidden-SSID AP carries the joined SSID in bi->SSID
+ * while its saved beacon IEs still contain a zero-length or NUL-filled SSID
+ * element. Replace a hidden SSID element with the known SSID so cfg80211
+ * indexes the BSS under the SSID __cfg80211_connect_result() looks up.
+ */
+static u8 *brcmf_alloc_ie_with_ssid(const u8 *ie, size_t ie_len,
+				    const u8 *ssid, u8 ssid_len,
+				    size_t *out_len)
+{
+	const struct element *ssid_elem;
+	size_t prefix_len, old_elem_len, suffix_len, new_len;
+	u8 *new_ie;
+
+	if (!ssid || !ssid_len || ssid_len > IEEE80211_MAX_SSID_LEN ||
+	    !memchr_inv(ssid, 0, ssid_len))
+		return NULL;
+
+	ssid_elem = cfg80211_find_elem(WLAN_EID_SSID, ie, ie_len);
+	if (!brcmf_ie_ssid_is_hidden(ssid_elem))
+		return NULL;
+
+	if (ssid_elem) {
+		prefix_len = (const u8 *)ssid_elem - ie;
+		old_elem_len = sizeof(*ssid_elem) + ssid_elem->datalen;
+		suffix_len = ie_len - prefix_len - old_elem_len;
+		new_len = prefix_len + 2 + ssid_len + suffix_len;
+		new_ie = kmalloc(new_len, GFP_KERNEL);
+		if (!new_ie)
+			return NULL;
+
+		memcpy(new_ie, ie, prefix_len);
+		new_ie[prefix_len] = WLAN_EID_SSID;
+		new_ie[prefix_len + 1] = ssid_len;
+		memcpy(new_ie + prefix_len + 2, ssid, ssid_len);
+		memcpy(new_ie + prefix_len + 2 + ssid_len,
+		       ie + prefix_len + old_elem_len, suffix_len);
+	} else {
+		new_len = 2 + ssid_len + ie_len;
+		new_ie = kmalloc(new_len, GFP_KERNEL);
+		if (!new_ie)
+			return NULL;
+
+		new_ie[0] = WLAN_EID_SSID;
+		new_ie[1] = ssid_len;
+		memcpy(new_ie + 2, ssid, ssid_len);
+		if (ie_len)
+			memcpy(new_ie + 2 + ssid_len, ie, ie_len);
+	}
+
+	*out_len = new_len;
+	return new_ie;
+}
+
 static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 				   struct brcmf_bss_info_le *bi,
 				   size_t available)
@@ -4282,6 +4428,7 @@ static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
 	struct brcmf_pub *drvr = cfg->pub;
 	struct cfg80211_bss *bss;
+	enum cfg80211_bss_frame_type ftype = CFG80211_BSS_FTYPE_UNKNOWN;
 	enum nl80211_band band;
 	struct brcmu_chan ch;
 	u16 chanspec;
@@ -4290,6 +4437,7 @@ static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 	u16 notify_capability;
 	u16 notify_interval;
 	u8 *notify_ie;
+	u8 *patched_ie = NULL;
 	size_t notify_ielen;
 	struct cfg80211_inform_bss bss_data = {};
 
@@ -4348,12 +4496,21 @@ static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 	brcmf_dbg(CONN, "Beacon interval: %d\n", notify_interval);
 	brcmf_dbg(CONN, "Signal: %d\n", bss_data.signal);
 
+	patched_ie = brcmf_alloc_ie_with_ssid(notify_ie, notify_ielen,
+					      bi->SSID, bi->SSID_len,
+					      &notify_ielen);
+	if (patched_ie) {
+		notify_ie = patched_ie;
+		ftype = CFG80211_BSS_FTYPE_PRESP;
+	}
+
 	bss = cfg80211_inform_bss_data(wiphy, &bss_data,
-				       CFG80211_BSS_FTYPE_UNKNOWN,
+				       ftype,
 				       (const u8 *)bi->BSSID,
 				       0, notify_capability,
 				       notify_interval, notify_ie,
 				       notify_ielen, GFP_KERNEL);
+	kfree(patched_ie);
 
 	if (!bss)
 		return -ENOMEM;
@@ -5011,6 +5168,7 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	u8 ssid_len;
 	u32 result_count;
+	s32 err;
 
 	brcmf_dbg(SCAN, "Enter\n");
 
@@ -5033,9 +5191,15 @@ static s32 brcmf_wowl_nd_results(struct brcmf_if *ifp,
 			 result_count);
 		return -EINVAL;
 	}
-
-	drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len, &channel,
-					 &band);
+	/* Without a layout for its version, get_result_info() fills nothing in. */
+	err = drvr->pno_handler.validate_pfn_results(data, e->datalen);
+	if (!err)
+		err = drvr->pno_handler.get_result_info(data, 0, &ssid, &ssid_len,
+							&channel, &band);
+	if (err) {
+		bphy_err(drvr, "Invalid net detect results (%d)\n", err);
+		return err;
+	}
 	memcpy(cfg->wowl.nd->ssid.ssid, ssid, ssid_len);
 	cfg->wowl.nd->ssid.ssid_len = ssid_len;
 	cfg->wowl.nd->n_channels = 1;
@@ -8652,14 +8816,16 @@ done:
 	return err;
 }
 
-/* Whether cfg80211 has a BSS entry for @bssid (the firmware's may be gone). */
-static bool brcmf_bss_known(struct brcmf_cfg80211_info *cfg, const u8 *bssid)
+/* Whether cfg80211 has a BSS entry matching __cfg80211_connect_result(). */
+static bool brcmf_bss_known(struct brcmf_cfg80211_info *cfg, const u8 *bssid,
+			    const u8 *ssid, size_t ssid_len)
 {
 	struct cfg80211_bss *bss;
 
 	if (is_zero_ether_addr(bssid))
 		return false;
-	bss = cfg80211_get_bss(cfg_to_wiphy(cfg), NULL, bssid, NULL, 0,
+	bss = cfg80211_get_bss(cfg_to_wiphy(cfg), NULL, bssid,
+			       ssid_len ? ssid : NULL, ssid_len,
 			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
 	if (!bss)
 		return false;
@@ -8717,17 +8883,17 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		memset(&conn_params, 0, sizeof(conn_params));
 		if (completed) {
 			brcmf_get_assoc_ies(cfg, ifp);
-			if (brcmf_update_bss_info(cfg, ifp) &&
-			    !brcmf_bss_known(cfg, profile->bssid)) {
+			brcmf_update_bss_info(cfg, ifp);
+			if (!brcmf_bss_known(cfg, profile->bssid,
+					     profile->ssid,
+					     profile->ssid_len)) {
 				/*
-				 * A link-up that raced the join's teardown (a
-				 * disconnect for system sleep, say) leaves the
-				 * firmware with no BSS to report, and cfg80211
-				 * has none either: it would reject the success
-				 * with a WARN in __cfg80211_connect_result and
-				 * another in __cfg80211_port_authorized. Report
-				 * the join as failed and drop the firmware's
-				 * half-made association instead.
+				 * A link-up that raced the join's teardown or
+				 * a BSS whose SSID is missing from cfg80211's
+				 * cache would make __cfg80211_connect_result()
+				 * hit WARN_ON(bss_not_found) and leave wdev
+				 * disconnected. Report the join as failed and
+				 * drop the firmware association instead.
 				 */
 				brcmf_dbg(CONN, "connected BSS %pM unknown, join failed\n",
 					  profile->bssid);
@@ -8957,7 +9123,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 	struct net_device *ndev = ifp->ndev;
 	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct ieee80211_channel *chan;
+	bool old_link = false;
 	s32 err = 0;
+
+	/* Before the cancel below returns, so that no link event is missed. */
+	if (!brcmf_is_apmode(ifp->vif))
+		old_link = brcmf_is_old_link_event(ifp->vif, e);
 
 	if ((e->event_code == BRCMF_E_DEAUTH) ||
 	    (e->event_code == BRCMF_E_DEAUTH_IND) ||
@@ -8977,6 +9148,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 
 		if (terminal)
 			complete(&ifp->vif->join_cancel_done);
+		return 0;
+	}
+
+	if (old_link) {
+		brcmf_dbg(CONN, "event %s (%u) is for the link before this join\n",
+			  brcmf_fweh_event_name(e->event_code), e->event_code);
 		return 0;
 	}
 
@@ -9008,6 +9185,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 				  &ifp->vif->sme_state);
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
+			brcmf_net_setcarrier(ifp, true);
+		} else if (ifp->is_awdl) {
+			/*
+			 * The firmware starts AWDL without a cfg80211 connect:
+			 * there is no join to report or to have given up.
+			 */
 			brcmf_net_setcarrier(ifp, true);
 		} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {
 			/*
@@ -9069,6 +9252,9 @@ brcmf_notify_roaming_status(struct brcmf_if *ifp,
 		if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
 			     &ifp->vif->sme_state)) {
 			brcmf_bss_roaming_done(cfg, ifp->ndev, e);
+		} else if (ifp->is_awdl) {
+			/* No join to report, see brcmf_notify_connect_status(). */
+			brcmf_net_setcarrier(ifp, true);
 		} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {
 			/* Not when the watchdog already reported it failed. */
 			brcmf_net_setcarrier(ifp, true);
@@ -10418,11 +10604,9 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
 		gscan = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN);
 		brcmf_pno_wiphy_params(wiphy, gscan);
 	}
-	/* vendor commands/events support; awdl=0 leaves out the AWDL command */
+	/* vendor commands/events support; awdl=0 gates CREATE dynamically */
 	wiphy->vendor_commands = brcmf_vendor_cmds;
-	wiphy->n_vendor_commands = ifp->drvr->settings->awdl_enable ?
-				   BRCMF_VNDR_CMDS_LAST - 1 :
-				   BRCMF_VNDR_CMDS_AWDL - 1;
+	wiphy->n_vendor_commands = BRCMF_VNDR_CMDS_LAST - 1;
 
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL) ||
 	    (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_LPAS) &&
@@ -11212,7 +11396,7 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	err = brcmf_setup_wiphybands(cfg);
 	if (err) {
 		bphy_err(drvr, "Setting wiphy bands failed (%d)\n", err);
-		goto wiphy_unreg_out;
+		goto priv_out;
 	}
 
 	err = wiphy_register(wiphy);
@@ -11701,11 +11885,235 @@ static struct kunit_suite brcmf_fwsup_roam_suite = {
 	.test_cases = brcmf_fwsup_roam_cases,
 };
 
+/* A net detect event whose layout is not known names no network. */
+static void brcmf_wowl_nd_results_version_test(struct kunit *test)
+{
+	struct {
+		struct brcmf_pno_scanresults_v2_le hdr;
+		struct brcmf_pno_net_info_le net;
+	} __packed event = {
+		.hdr.count = cpu_to_le32(1),
+		.net.channel = 6,
+		.net.SSID_len = 4,
+		.net.SSID = "home",
+	};
+	struct brcmf_event_msg e = {
+		.event_code = BRCMF_E_PFN_NET_FOUND,
+		.datalen = sizeof(event),
+	};
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	drvr = kunit_kzalloc(test, sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr);
+	ifp = kunit_kzalloc(test, sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ifp);
+	drvr->wiphy = kunit_kzalloc(test, sizeof(*drvr->wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, drvr->wiphy);
+	cfg->wowl.nd = kunit_kzalloc(test, sizeof(*cfg->wowl.nd) + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->wowl.nd);
+	cfg->wowl.nd_info = kunit_kzalloc(test, sizeof(*cfg->wowl.nd_info) +
+					  sizeof(cfg->wowl.nd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cfg->wowl.nd_info);
+	init_waitqueue_head(&cfg->wowl.nd_data_wait);
+	drvr->config = cfg;
+	ifp->drvr = drvr;
+	KUNIT_ASSERT_EQ(test, brcmf_pno_setup_for_version(drvr, 2), 0);
+
+	/* The version 3 layout while the version 2 handlers are in use. */
+	event.hdr.version = cpu_to_le32(3);
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.nd_data_completed);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd_info->n_matches, 0);
+
+	/* One entry, less its last byte. */
+	event.hdr.version = cpu_to_le32(2);
+	e.datalen = sizeof(event) - 1;
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, cfg->wowl.nd_data_completed);
+
+	e.datalen = sizeof(event);
+	KUNIT_EXPECT_EQ(test, brcmf_wowl_nd_results(ifp, &e, &event), 0);
+	KUNIT_EXPECT_TRUE(test, cfg->wowl.nd_data_completed);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd->ssid.ssid_len, 4);
+	KUNIT_EXPECT_MEMEQ(test, cfg->wowl.nd->ssid.ssid, "home", 4);
+	KUNIT_EXPECT_EQ(test, cfg->wowl.nd->channels[0], 2437);
+}
+
+static void brcmf_owe_akm_rejected_test(struct kunit *test)
+{
+	struct cfg80211_crypto_settings crypto = {};
+	struct cfg80211_connect_params params = {};
+	struct brcmf_cfg80211_profile *saved_profile;
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct wiphy *wiphy;
+	static const u8 ssid[] = "guest-owe";
+	static const u8 old_bssid[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const u8 old_ssid[] = "prior-net";
+
+	KUNIT_EXPECT_FALSE(test, brcmf_has_unsupported_akm(&crypto));
+
+	crypto.n_akm_suites = 1;
+	crypto.akm_suites[0] = WLAN_AKM_SUITE_PSK;
+	KUNIT_EXPECT_FALSE(test, brcmf_has_unsupported_akm(&crypto));
+
+	crypto.akm_suites[0] = WLAN_AKM_SUITE_SAE;
+	KUNIT_EXPECT_FALSE(test, brcmf_has_unsupported_akm(&crypto));
+
+	crypto.akm_suites[0] = WLAN_AKM_SUITE_OWE;
+	KUNIT_EXPECT_TRUE(test, brcmf_has_unsupported_akm(&crypto));
+
+	crypto.n_akm_suites = 2;
+	crypto.akm_suites[0] = WLAN_AKM_SUITE_PSK;
+	crypto.akm_suites[1] = WLAN_AKM_SUITE_OWE;
+	KUNIT_EXPECT_TRUE(test, brcmf_has_unsupported_akm(&crypto));
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, sizeof(*ndev) + sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+
+	drvr = wiphy_priv(wiphy);
+	drvr->wiphy = wiphy;
+	drvr->config = cfg;
+	cfg->pub = drvr;
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	ifp->ndev = ndev;
+	vif->ifp = ifp;
+	vif->wdev.iftype = NL80211_IFTYPE_STATION;
+	set_bit(BRCMF_VIF_STATUS_READY, &vif->sme_state);
+
+	saved_profile = kunit_kzalloc(test, sizeof(*saved_profile), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved_profile);
+
+	memcpy(vif->profile.bssid, old_bssid, ETH_ALEN);
+	memcpy(vif->profile.ssid, old_ssid, sizeof(old_ssid) - 1);
+	vif->profile.ssid_len = sizeof(old_ssid) - 1;
+	vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_PSK;
+	memcpy(saved_profile, &vif->profile, sizeof(*saved_profile));
+
+	params.ssid = ssid;
+	params.ssid_len = sizeof(ssid) - 1;
+	params.crypto.wpa_versions = NL80211_WPA_VERSION_2;
+	params.crypto.n_akm_suites = 1;
+	params.crypto.akm_suites[0] = WLAN_AKM_SUITE_OWE;
+
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_connect(wiphy, ndev, &params),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, test_bit(BRCMF_VIF_STATUS_CONNECTING,
+					  &vif->sme_state));
+	KUNIT_EXPECT_MEMEQ(test, &vif->profile, saved_profile,
+			   sizeof(*saved_profile));
+}
+
+static void brcmf_alloc_ie_with_ssid_test(struct kunit *test)
+{
+	static const u8 visible_ie[] = {
+		WLAN_EID_SSID, 4, 't', 'e', 's', 't',
+		WLAN_EID_SUPP_RATES, 2, 0x82, 0x84,
+	};
+	static const u8 hidden_empty_ie[] = {
+		WLAN_EID_SSID, 0,
+		WLAN_EID_SUPP_RATES, 2, 0x82, 0x84,
+	};
+	static const u8 hidden_nul_ie[] = {
+		WLAN_EID_DS_PARAMS, 1, 6,
+		WLAN_EID_SSID, 4, 0, 0, 0, 0,
+		WLAN_EID_SUPP_RATES, 2, 0x82, 0x84,
+	};
+	static const u8 no_ssid_ie[] = {
+		WLAN_EID_SUPP_RATES, 2, 0x82, 0x84,
+	};
+	static const u8 real_ssid[] = "hidden-net";
+	static const u8 nul_ssid[4] = { 0, 0, 0, 0 };
+	size_t out_len = 0;
+	u8 *patched;
+
+	/* Already-visible SSID needs no copy */
+	KUNIT_EXPECT_NULL(test, brcmf_alloc_ie_with_ssid(visible_ie,
+							 sizeof(visible_ie),
+							 real_ssid,
+							 sizeof(real_ssid) - 1,
+							 &out_len));
+
+	/* Empty or NUL-only firmware SSID cannot replace a hidden IE */
+	KUNIT_EXPECT_NULL(test, brcmf_alloc_ie_with_ssid(hidden_empty_ie,
+							 sizeof(hidden_empty_ie),
+							 real_ssid, 0,
+							 &out_len));
+	KUNIT_EXPECT_NULL(test, brcmf_alloc_ie_with_ssid(hidden_empty_ie,
+							 sizeof(hidden_empty_ie),
+							 nul_ssid,
+							 sizeof(nul_ssid),
+							 &out_len));
+
+	/* Zero-length hidden SSID element is replaced and trailing IEs kept */
+	patched = brcmf_alloc_ie_with_ssid(hidden_empty_ie,
+					   sizeof(hidden_empty_ie),
+					   real_ssid, sizeof(real_ssid) - 1,
+					   &out_len);
+	KUNIT_ASSERT_NOT_NULL(test, patched);
+	KUNIT_EXPECT_EQ(test, out_len,
+			(size_t)(2 + (sizeof(real_ssid) - 1) + 4));
+	KUNIT_EXPECT_EQ(test, patched[0], (u8)WLAN_EID_SSID);
+	KUNIT_EXPECT_EQ(test, patched[1], (u8)(sizeof(real_ssid) - 1));
+	KUNIT_EXPECT_MEMEQ(test, patched + 2, real_ssid, sizeof(real_ssid) - 1);
+	KUNIT_EXPECT_MEMEQ(test, patched + 2 + sizeof(real_ssid) - 1,
+			   hidden_empty_ie + 2, 4);
+	kfree(patched);
+
+	/* All-NUL hidden SSID element is replaced, keeping prefix and suffix */
+	patched = brcmf_alloc_ie_with_ssid(hidden_nul_ie,
+					   sizeof(hidden_nul_ie),
+					   real_ssid, sizeof(real_ssid) - 1,
+					   &out_len);
+	KUNIT_ASSERT_NOT_NULL(test, patched);
+	KUNIT_EXPECT_EQ(test, out_len,
+			(size_t)(3 + 2 + (sizeof(real_ssid) - 1) + 4));
+	KUNIT_EXPECT_MEMEQ(test, patched, hidden_nul_ie, 3);
+	KUNIT_EXPECT_EQ(test, patched[3], (u8)WLAN_EID_SSID);
+	KUNIT_EXPECT_EQ(test, patched[4], (u8)(sizeof(real_ssid) - 1));
+	KUNIT_EXPECT_MEMEQ(test, patched + 5, real_ssid, sizeof(real_ssid) - 1);
+	KUNIT_EXPECT_MEMEQ(test, patched + 5 + sizeof(real_ssid) - 1,
+			   hidden_nul_ie + 9, 4);
+	kfree(patched);
+
+	/* Missing SSID element is prepended */
+	patched = brcmf_alloc_ie_with_ssid(no_ssid_ie, sizeof(no_ssid_ie),
+					   real_ssid, sizeof(real_ssid) - 1,
+					   &out_len);
+	KUNIT_ASSERT_NOT_NULL(test, patched);
+	KUNIT_EXPECT_EQ(test, out_len,
+			(size_t)(2 + (sizeof(real_ssid) - 1) + sizeof(no_ssid_ie)));
+	KUNIT_EXPECT_EQ(test, patched[0], (u8)WLAN_EID_SSID);
+	KUNIT_EXPECT_EQ(test, patched[1], (u8)(sizeof(real_ssid) - 1));
+	KUNIT_EXPECT_MEMEQ(test, patched + 2, real_ssid, sizeof(real_ssid) - 1);
+	KUNIT_EXPECT_MEMEQ(test, patched + 2 + sizeof(real_ssid) - 1,
+			   no_ssid_ie, sizeof(no_ssid_ie));
+	kfree(patched);
+}
+
 static struct kunit_case brcmf_ie_parse_cases[] = {
 	KUNIT_CASE(brcmf_rsn_mfp_pmkid_overflow_test),
 	KUNIT_CASE(brcmf_parse_vndr_ies_bounds_test),
 	KUNIT_CASE(brcmf_parse_wpaie_bounds_test),
 	KUNIT_CASE(brcmf_mgmt_tx_short_frame_test),
+	KUNIT_CASE(brcmf_wowl_nd_results_version_test),
+	KUNIT_CASE(brcmf_owe_akm_rejected_test),
+	KUNIT_CASE(brcmf_alloc_ie_with_ssid_test),
 	{}
 };
 
