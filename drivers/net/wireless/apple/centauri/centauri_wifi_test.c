@@ -1096,6 +1096,43 @@ static void centauri_ps_window_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
 }
 
+/* The light traffic of a desktop at rest lets a hold end, a transfer keeps it. */
+static void centauri_ps_idle_rate_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	unsigned long busy_at;
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	wifi->netdev = kunit_kzalloc(test, sizeof(*wifi->netdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi->netdev);
+	mutex_init(&wifi->lock);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_test_noop);
+	wifi->configured = true;
+	wifi->connected = true;
+	wifi->ps_user = true;
+	wifi->ps_suppressed = true;
+
+	/* 60 frames a second: the time of the last traffic stays. */
+	busy_at = jiffies - PS_SAMPLE;
+	wifi->ps_busy_at = busy_at;
+	wifi->ps_sampled_at = jiffies - PS_SAMPLE;
+	wifi->netdev->stats.rx_packets = 20;
+	wifi->netdev->stats.tx_packets = 10;
+	ps_worker(&wifi->ps_work.work);
+	cancel_delayed_work_sync(&wifi->ps_work);
+	KUNIT_EXPECT_EQ(test, wifi->ps_busy_at, busy_at);
+	KUNIT_EXPECT_EQ(test, wifi->ps_frames, 30UL);
+	KUNIT_EXPECT_TRUE(test, wifi->ps_suppressed);
+
+	/* A transfer renews it. */
+	wifi->ps_sampled_at = jiffies - PS_SAMPLE;
+	wifi->netdev->stats.rx_packets += PS_IDLE_FRAMES;
+	ps_worker(&wifi->ps_work.work);
+	cancel_delayed_work_sync(&wifi->ps_work);
+	KUNIT_EXPECT_NE(test, wifi->ps_busy_at, busy_at);
+	KUNIT_EXPECT_TRUE(test, wifi->ps_suppressed);
+}
+
 /* Teardown: nothing arms ps_work, and a late run leaves the netdev alone. */
 static void centauri_ps_stopping_test(struct kunit *test)
 {
@@ -1340,6 +1377,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_mic_failure_key_test),
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_ps_window_test),
+	KUNIT_CASE(centauri_ps_idle_rate_test),
 	KUNIT_CASE(centauri_ps_stopping_test),
 	KUNIT_CASE(centauri_eht_band_caps_test),
 	KUNIT_CASE(centauri_rx_queue_limit_test),
