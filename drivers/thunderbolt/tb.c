@@ -11,7 +11,6 @@
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/export.h>
-#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/stringify.h>
 #include <linux/suspend.h>
@@ -1247,6 +1246,8 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 			    struct tb_port *dst_port, bool keep_asym)
 {
 	bool clx = false, clx_disabled = false, downstream;
+	int own_up = 0, own_down = 0;
+	struct tb_tunnel *tunnel;
 	struct tb_switch *sw;
 	struct tb_port *up;
 	int ret = 0;
@@ -1260,6 +1261,17 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 		sw = dst_port->sw;
 	else
 		sw = src_port->sw;
+
+	/*
+	 * tb_consumed_dp_bandwidth() leaves out the tunnel between @src_port
+	 * and @dst_port. If it is still there the link must carry it too.
+	 */
+	tunnel = tb_find_tunnel(tb, TB_TUNNEL_DP, src_port, dst_port);
+	if (tunnel) {
+		ret = tb_tunnel_consumed_bandwidth(tunnel, &own_up, &own_down);
+		if (ret)
+			return ret;
+	}
 
 	tb_for_each_upstream_port_on_path(src_port, dst_port, up) {
 		int consumed_up, consumed_down;
@@ -1275,6 +1287,9 @@ static int tb_configure_sym(struct tb *tb, struct tb_port *src_port,
 					       &consumed_up, &consumed_down);
 		if (ret)
 			break;
+
+		consumed_up += own_up;
+		consumed_down += own_down;
 
 		if (downstream) {
 			/*

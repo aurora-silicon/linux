@@ -10,7 +10,11 @@ import test_m3_flow as flow
 PRO = Path(__file__).resolve().parent.parent / 'pro'
 IDENTITY = 'profile=legacy chip=0x6030 G15S rev=0x11 dies=1 clusters=2 USC3 HAL0 params=600 match=1'
 
-@unittest.skipUnless(shutil.which('bwrap'), 'bubblewrap is required')
+# It can be installed and still be refused the user namespace it needs, as on Ubuntu 24.04.
+BWRAP = shutil.which('bwrap') and subprocess.run(
+    ['bwrap', '--ro-bind', '/', '/', '--bind', '/tmp', '/usr/lib/modules', 'true'], capture_output=True).returncode == 0
+
+@unittest.skipUnless(BWRAP, 'a working bubblewrap is required')
 class ProProfile(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

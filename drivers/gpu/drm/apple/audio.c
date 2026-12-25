@@ -57,6 +57,8 @@
  * more periods fails START with -ENOMEM.
  */
 #define DCPAUD_PERIODS_MAX		16
+/* As much as ALSA lets a card with a sink have (max_alloc_per_card). */
+#define DCPAUD_VOID_BUFFER_MAX		SZ_32M
 
 /*
  * The silence a held link plays between streams, as the SIO channel's idle
@@ -341,7 +343,8 @@ static void dcpaud_fill_fmt_sieve(struct snd_pcm_hw_params *params,
 				SNDRV_PCM_HW_PARAM_FORMAT);
 	int i;
 
-	sieve->nchans = GENMASK(c->max, c->min);
+	/* HW_REFINE may leave the channels open: they run up to UINT_MAX then. */
+	sieve->nchans = c->min < 32 ? GENMASK(min(c->max, 31U), c->min) : 0;
 	sieve->formats = f->bits[0] | ((u64) f->bits[1]) << 32; /* TODO: don't open-code */
 
 	sieve->rates = 0;
@@ -691,6 +694,11 @@ refine:
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = SIZE_MAX; // TODO dma_get_max_seg_size(dma_dev);
 	hw.buffer_bytes_max = SIZE_MAX;
+	if (!have_dma) {
+		/* ALSA's limit per card doesn't cover dcpaud_alloc_void_buffer(). */
+		hw.period_bytes_max = DCPAUD_VOID_BUFFER_MAX;
+		hw.buffer_bytes_max = DCPAUD_VOID_BUFFER_MAX;
+	}
 	hw.fifo_size = 16;
 	if (have_dma) {
 		ret = snd_dmaengine_pcm_refine_runtime_hwparams(substream, &dma_data,
@@ -1647,11 +1655,21 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret;
+
+	/* STOP or SUSPEND without a sink; sync_stop waits for the work */
+	if (cpriv->void_running) {
+		cpriv->void_running = false;
+		return 0;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (cpriv->open_unplugged)
+			return dcpaud_void_start(substream);
+
 		/*
 		 * Balanced by STOP, which the PCM core also sends after a
 		 * failed start; sync_stop then drains the DMA and completes
@@ -1693,7 +1711,13 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct dcpaud_card *cpriv = dcpaud_substream_card(substream);
 	int ret = 0;
+
+	cancel_delayed_work_sync(&cpriv->void_work);
+	/* Such a stream has no DMA or link: one held now is a later sink's. */
+	if (cpriv->open_unplugged)
+		return 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
 	if (READ_ONCE(dcpaud->dma_cleared)) {
