@@ -3217,13 +3217,6 @@ impl SksmPoolLayout {
         fl_ctrl.clean_range(0, 0x100);
         fw.sksm_install_page_pool_m5(fl_slot, &row);
     }
-    fn reinstall_g17p(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
-        let mut completed = [0u8; 8];
-        fl_ctrl.sync_for_cpu(0x40, 64);
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
-        unsafe { core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8); }
-        self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
-    }
     fn reinstall_g17p_submitted(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj,
     ) {
@@ -3301,16 +3294,17 @@ fn sksm_freelist_counters_settled(
 }
 
 pub(crate) fn sksm_pool_settled(
-    is_m5: bool, pool_used: bool, counters_settled: impl FnOnce() -> bool,
+    is_m5: bool, pool_used: bool, cur_rgen: u64, fl_synced_rgen: u64,
+    counters_settled: impl FnOnce() -> bool,
 ) -> bool {
-    is_m5 || !pool_used || counters_settled()
+    is_m5 || !pool_used || cur_rgen != fl_synced_rgen || counters_settled()
 }
 
 pub(crate) fn sksm_render_pool_settled(
     is_m5: bool, pool_used: bool, cur_rgen: u64, fl_synced_rgen: u64,
     counters_settled: impl FnOnce() -> bool,
 ) -> bool {
-    is_m5 || !pool_used || cur_rgen != fl_synced_rgen || counters_settled()
+    sksm_pool_settled(is_m5, pool_used, cur_rgen, fl_synced_rgen, counters_settled)
 }
 
 pub(crate) fn sksm_render_pool_rgen_on_kick(
@@ -3374,6 +3368,8 @@ pub(crate) struct SksmComputeGraph {
     grown_pool_last_pub_ns: u64,
     fl_slot: u32,
     fl_gen: u64,
+    /// Reset generation at which `fl_ctrl + 0x54` was last known synced with `fl_state + 0`.
+    fl_synced_rgen: u64,
     pool_used: bool,
     item_prod: u32,
     desc_slots: usize,
@@ -4211,15 +4207,8 @@ impl SksmComputeGraph {
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            let mut submitted = [0u8; 8];
-            self.fl_state.sync_for_cpu(0, 64);
-            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; submitted count is at +0.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
-            }
-            pool.reinstall_g17p_completed(
-                &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state, submitted,
-            );
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
         }
         self.bulk_scrub.fresh();
         self.bulk_scrub.mapped();
@@ -4296,14 +4285,8 @@ impl SksmComputeGraph {
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            let mut submitted = [0u8; 8];
-            self.fl_state.sync_for_cpu(0, 64);
-            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is
-            // its first u64, little endian.
-            unsafe { core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8); }
-            pool.reinstall_g17p_completed(
-                &self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state, submitted,
-            );
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
         }
         self.fw.sync_and_tlbi_fw();
         if self.mapped_asid != vm.asid() {
@@ -4485,7 +4468,8 @@ impl SksmComputeGraph {
                 pool_bytes: lay.pool().total,
                 grown_pool: None, g18_hwm: None,
                 comp_last_pub_ns: shim::coarse_now_ns(), grown_pool_last_pub_ns: 0,
-                fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots: lay.desc_slots(),
+                fl_slot, fl_gen: 1, fl_synced_rgen: 0, pool_used: false, item_prod: 0,
+                desc_slots: lay.desc_slots(),
                 rec_item_end <- pin_init::init_array_from_fn(|_| None),
                 desc_item_end <- pin_init::init_array_from_fn(|_| None),
                 last_target_stamp: None, submitted: 0, binding_start: 0, wn_since: None,
@@ -4535,6 +4519,7 @@ impl SksmComputeGraph {
             qid, g.graph.gpu_va, (g.graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF,
         );
         g.last_reset_gen = g.fw.reset_generation();
+        g.fl_synced_rgen = g.last_reset_gen;
         Ok(g)
     }
     fn append_item(&mut self, item_va: u64) {
@@ -4654,7 +4639,8 @@ impl SksmComputeGraph {
             self.fw.sync_and_tlbi_fw();
             self.fw.log_m5_compute_pool_grown(self.qid, asid, blocks, obj.gva);
         } else {
-            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
             self.fw.sync_and_tlbi_fw();
         }
         self.grown_pool_last_pub_ns = shim::coarse_now_ns();
@@ -4689,7 +4675,10 @@ impl SksmComputeGraph {
         let pool = self.layout().pool();
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-        } else { pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state); }
+        } else {
+            pool.reinstall_g17p_submitted(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fl_synced_rgen = self.fw.reset_generation();
+        }
         self.fw.sync_and_tlbi_fw();
     }
     fn reset_for_pool(&mut self) {
@@ -4754,9 +4743,12 @@ impl SksmComputeGraph {
         )
     }
     fn pool_settled(&self) -> bool {
-        sksm_pool_settled(self.is_m5, self.pool_used, || self.freelist_counters_settled())
+        sksm_pool_settled(
+            self.is_m5, self.pool_used, self.fw.reset_generation(), self.fl_synced_rgen,
+            || self.freelist_counters_settled(),
+        )
     }
-    fn items_consumed(&self) -> bool {
+    fn item_cursors(&self) -> (u32, u32, u32) {
         self.graph.sync_for_cpu(SKSM_GRAPH_CURSORS_OFF, 0x80);
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000`.
         unsafe {
@@ -4764,10 +4756,14 @@ impl SksmComputeGraph {
                 self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF).cast::<u32>(),
             ));
             let read = u32::from_le(core::ptr::read_volatile(
-                self.graph .cpu .add(SKSM_GRAPH_CURSORS_OFF + 0x30) .cast::<u32>(),
+                self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF + 0x30).cast::<u32>(),
             ));
-            done == self.item_prod && read == self.item_prod
+            (done, read, self.item_prod)
         }
+    }
+    fn items_consumed(&self) -> bool {
+        let (done, read, prod) = self.item_cursors();
+        done == prod && read == prod
     }
     fn stored_stamp(&self) -> u32 {
         self.support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
@@ -6264,7 +6260,7 @@ impl SksmRenderGraph {
             }
         }
     }
-    fn items_consumed(&self) -> bool {
+    fn item_cursors(&self) -> [(u32, u32, u32); 2] {
         self.queues.sync_for_cpu(0x9000, 0x100);
         // SAFETY: `0x9000..0x9100` lies inside `queues`.
         unsafe {
@@ -6280,9 +6276,12 @@ impl SksmRenderGraph {
             let r_fs = u32::from_le(core::ptr::read_volatile(
                 self.queues.cpu.add(0x90b0).cast::<u32>(),
             ));
-            d_ta == self.ta_item_prod && r_ta == self.ta_item_prod
-                && d_fs == self.fs_item_prod && r_fs == self.fs_item_prod
+            [(d_ta, r_ta, self.ta_item_prod), (d_fs, r_fs, self.fs_item_prod)]
         }
+    }
+    fn items_consumed(&self) -> bool {
+        let [(d_ta, r_ta, p_ta), (d_fs, r_fs, p_fs)] = self.item_cursors();
+        d_ta == p_ta && r_ta == p_ta && d_fs == p_fs && r_fs == p_fs
     }
     fn is_drained(&self) -> bool {
         if !self.owner_published() { return true; }
@@ -6453,6 +6452,7 @@ struct RenderSibling {
     // sibling acquires the same physical QID. Drop its history with it.
     retained: KVVec<Option<Retained>>,
     replay_seen: u64,
+    drain_wait_since: u64,
 }
 
 struct G17pCompPoolClaim<'a>(&'a AtomicU32);
@@ -7015,6 +7015,7 @@ struct QueueInner {
     classic_room_since: Option<u64>,
     classic_slot_since: Option<u64>,
     replay_seen: [u64; 2],
+    drain_wait_since: [u64; 2],
     destroyed: bool,
     closed: Closed,
     cmds_scratch: KVVec<DecodedCmd>,
@@ -7551,6 +7552,7 @@ struct Deferred {
     waits: KVec<Fence>,
     inputs: KVec<Fence>,
     gate: Option<Fence>,
+    gate_fails: bool,
     failed: bool,
     no_query_access: bool,
     cmds: KVVec<DecodedCmd>,
@@ -7685,7 +7687,7 @@ impl Deferred {
     }
 
     fn pending_wait(&mut self) -> Option<Fence> {
-        let own = next_wait(&mut self.gate, &mut self.waits, &mut self.failed);
+        let own = next_wait_gated(&mut self.gate, self.gate_fails, &mut self.waits, &mut self.failed);
         if own.is_some() || !self.shared_waits { return own; }
         self.parts.as_ref()?.next_wait(&mut self.failed)
     }
@@ -7712,7 +7714,7 @@ pub(crate) fn drain_classic_for_test(part: PlannedPart) -> Result<(usize, usize)
     let budget = QueueBudget::new()?;
     let units = deferred_budget_units(part.cmds.len(), 0, 0);
     let d = Deferred {
-        waits: KVec::new(), inputs: KVec::new(), gate: part.gate, failed: false,
+        waits: KVec::new(), inputs: KVec::new(), gate: part.gate, gate_fails: false, failed: false,
         no_query_access: false, cmds: part.cmds, next: 0, out: None, replay: KVec::new(),
         parked_at: 0, lane: part.lane, seq: 0, after: None, nowait_retries: 0,
         ts_writes: KVec::new(), parts: None, shared_waits: false, _charge: budget.charge(units),
@@ -7748,7 +7750,7 @@ pub(crate) struct PartForTest(Deferred);
 impl PartForTest {
     pub(crate) fn new(parts: &Arc<KickParts>, budget: &Arc<QueueBudget>) -> Self {
         Self(Deferred {
-            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            waits: KVec::new(), inputs: KVec::new(), gate: None, gate_fails: false, failed: false,
             no_query_access: false, cmds: KVVec::new(), next: 0, out: None, replay: KVec::new(),
             parked_at: 0, lane: 0, seq: 0, after: None, nowait_retries: 0, ts_writes: KVec::new(),
             parts: Some(parts.clone()), shared_waits: true, _charge: budget.charge(0),
@@ -7977,11 +7979,94 @@ pub(crate) fn surviving_kick(last: Option<(u32, u64)>, kept: Option<u64>) -> Opt
     last.zip(kept).map(|((qid, _), ts)| (qid, ts))
 }
 
-pub(crate) fn next_wait(
-    gate: &mut Option<Fence>, waits: &mut KVec<Fence>, failed: &mut bool,
+pub(crate) fn g17p_uncovered_render_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, through: Through,
+) -> Option<Fence> {
+    match through {
+        Through::Nothing => None,
+        Through::At(m) => {
+            if last_kick.is_some_and(|(_, ts)| ts >= m.kick)
+                && !slot.has_recovery_cancelled_through(m.stamp)
+            {
+                return None;
+            }
+            slot.pending_fence(m.stamp)
+        }
+        Through::Newest => {
+            if last_kick.is_some() && !slot.has_recovery_cancelled() {
+                return None;
+            }
+            slot.latest_pending()
+        }
+    }
+}
+
+pub(crate) fn g17p_uncovered_compute_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, through: CompThrough,
+) -> Option<Fence> {
+    match through {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) => {
+            if last_kick.is_some_and(|(_, ts)| ts >= m.kick)
+                && !slot.has_recovery_cancelled_through(m.stamp)
+            {
+                return None;
+            }
+            slot.pending_fence(m.stamp)
+        }
+        CompThrough::Newest => {
+            if last_kick.is_some() && !slot.has_recovery_cancelled() {
+                return None;
+            }
+            slot.latest_pending()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G17pWaitAction {
+    Watch,
+    PollLater,
+    FailKeptCompute,
+    FailCancelledDrain,
+}
+
+pub(crate) fn g17p_wait_action(
+    waiting_drain: bool, live_uncovered: bool, kept_compute: bool, now: u64, kept_at: u64,
+    drain_since: &mut u64,
+) -> G17pWaitAction {
+    if kept_compute {
+        *drain_since = 0;
+        return if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
+            G17pWaitAction::PollLater
+        } else {
+            G17pWaitAction::FailKeptCompute
+        };
+    }
+    if !waiting_drain || live_uncovered {
+        *drain_since = 0;
+        return G17pWaitAction::Watch;
+    }
+    if *drain_since == 0 || *drain_since < kept_at {
+        *drain_since = now;
+        return G17pWaitAction::PollLater;
+    }
+    if now.saturating_sub(*drain_since) < KEPT_COMPUTE_NS {
+        G17pWaitAction::PollLater
+    } else {
+        *drain_since = 0;
+        G17pWaitAction::FailCancelledDrain
+    }
+}
+
+pub(crate) fn next_wait_gated(
+    gate: &mut Option<Fence>, gate_fails: bool, waits: &mut KVec<Fence>, failed: &mut bool,
 ) -> Option<Fence> {
     if let Some(f) = gate.as_ref() {
         if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
+        if gate_fails {
+            *failed |= shim::fence_error(f.raw()) < 0;
+        }
         *gate = None;
     }
     while let Some(f) = waits.last() {
@@ -7990,6 +8075,12 @@ pub(crate) fn next_wait(
         waits.pop();
     }
     None
+}
+
+pub(crate) fn next_wait(
+    gate: &mut Option<Fence>, waits: &mut KVec<Fence>, failed: &mut bool,
+) -> Option<Fence> {
+    next_wait_gated(gate, false, waits, failed)
 }
 
 /// Moves the value out of `b` and keeps the memory for the next one.
@@ -8708,7 +8799,7 @@ impl Queue {
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
                     last_sksm_reset_gen: 0, classic_room_since: None, classic_slot_since: None,
-                    replay_seen: [0; 2],
+                    replay_seen: [0; 2], drain_wait_since: [0; 2],
                     destroyed: false, closed: Closed::Open, cmds_scratch, retained,
                     replay_members, mesh_ticket: [None, None], backlog, lane_seq: [1; LANES],
                     lane_done: [0; LANES], head_box: Some(head_box), worker: None,
@@ -11951,6 +12042,7 @@ impl Queue {
             waits,
             inputs: KVec::new(),
             gate,
+            gate_fails: false,
             failed: false,
             no_query_access: kick_no_query_access,
             cmds: rem_cmds,
@@ -12862,6 +12954,36 @@ impl Queue {
                             g.forget_live(0, pairs);
                             g.forget_live(1, pairs);
                         }
+                        if !self.spec.is_m5_family() {
+                            if let Some(dep) =
+                                self.g17p_missing_kick_wait(&g, cmd, is_compute, rend_pair)
+                            {
+                                if !shim::fence_is_signaled(dep.raw()) {
+                                    blocked = Some((ci, tmp_cons, Some(dep), KeepReason::Replay));
+                                    continue 'cmds;
+                                }
+                                if shim::fence_error(dep.raw()) < 0 {
+                                    return Err(ECANCELED);
+                                }
+                            }
+                            if replay.is_none() {
+                                let target_slot = if is_compute { &comp_slot } else { &rend_slot };
+                                if target_slot.has_recovery_cancelled() {
+                                    if let Some(dep) = target_slot.latest_recovery_cancelled_fence()
+                                    {
+                                        if !shim::fence_is_signaled(dep.raw()) {
+                                            blocked = Some((
+                                                ci,
+                                                tmp_cons,
+                                                Some(dep),
+                                                KeepReason::BehindEngine,
+                                            ));
+                                            continue 'cmds;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if is_compute {
                             let need = self.compute_pool_need(cmd)?;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
@@ -12870,6 +12992,10 @@ impl Queue {
                             }
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
+                                sc.fl_synced_rgen = sksm_render_pool_rgen_on_kick(
+                                    sc.is_m5, sc.pool_used, sc.fl_synced_rgen, prep_rgen,
+                                    || sc.freelist_counters_settled(),
+                                );
                                 sc.needs_reconfig = true;
                                 sc.registered = None;
                                 sc.kick_parent.clear();
@@ -13258,6 +13384,7 @@ impl Queue {
                     requeued = Some(blocked_next(
                         blocker.as_ref(), reason, other || advanced_replay,
                     ));
+                    h.gate_fails = blocker.is_some() && reason == KeepReason::Replay;
                     h.gate = blocker;
                     Self::requeue_boxed(&mut g, h);
                 }
@@ -13588,7 +13715,8 @@ impl Queue {
             } else { p.cmds.len() };
             let units = deferred_budget_units(retained, w.len(), i.len());
             let d = Deferred {
-                waits: w, inputs: i, gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
+                waits: w, inputs: i, gate_fails: p.gate.is_some() && p.why.0 == KeepReason::Replay,
+                gate: p.gate, failed: false, no_query_access, cmds: p.cmds,
                 next: 0, out: Some(fence.clone()), replay: KVec::new(), parked_at: 0, lane: p.lane,
                 seq, after, nowait_retries: 0, ts_writes, parts: shared.clone(),
                 shared_waits: shared.is_some(),
@@ -13730,23 +13858,64 @@ impl Queue {
             .is_some_and(|s| core::ptr::eq(&*s.slot, &**slot)) {
             return None;
         }
+        let (ring_drained, cursors, ring_count) = match engine {
+            RETAINED_COMPUTE => match g.sksm_compute.as_ref() {
+                Some(c) => {
+                    let cur = c.item_cursors();
+                    (cur.0 == cur.2 && cur.1 == cur.2, [cur, (0, 0, 0)], 1)
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            RETAINED_RENDER => match g.sksm_render.as_ref() {
+                Some(r) => {
+                    let cur = r.item_cursors();
+                    (
+                        cur[0].0 == cur[0].2 && cur[0].1 == cur[0].2
+                            && cur[1].0 == cur[1].2 && cur[1].1 == cur[1].2,
+                        cur,
+                        2,
+                    )
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            RETAINED_SIBLING => match g.render_sibling.as_ref() {
+                Some(s) => {
+                    let cur = s.graph.item_cursors();
+                    (
+                        cur[0].0 == cur[0].2 && cur[0].1 == cur[0].2
+                            && cur[1].0 == cur[1].2 && cur[1].1 == cur[1].2,
+                        cur,
+                        2,
+                    )
+                }
+                None => (false, [(0, 0, 0); 2], 0),
+            },
+            _ => (false, [(0, 0, 0); 2], 0),
+        };
+        let what = if engine == RETAINED_COMPUTE { "compute" } else { "render" };
         let mut members = core::mem::take(&mut g.replay_members);
         members.clear();
-        slot.restart_set(&mut members);
+        slot.restart_set(&mut members, ring_drained);
         let set = || members.iter().filter(|m| !m.released);
         if let Some(ran) = set().take_while(|m| m.group.innocent && m.group.ran).last() {
             let through = ran.published;
+            if engine == RETAINED_SIBLING {
+                if let Some(s) = g.render_sibling.as_mut() { s.drain_wait_since = 0; }
+            } else if let Some(d) = g.drain_wait_since.get_mut(engine) {
+                *d = 0;
+            }
             g.replay_members = members;
             drop(g);
-            slot.release_kept(through);
+            slot.release_kept(through, ring_drained);
             return Some(Next::Later);
         }
-        let seen = if engine == RETAINED_SIBLING {
-            g.render_sibling.as_mut().map(|s| &mut s.replay_seen)
+        let timers = if engine == RETAINED_SIBLING {
+            g.render_sibling.as_mut().map(|s| (&mut s.replay_seen, &mut s.drain_wait_since))
         } else {
-            g.replay_seen.get_mut(engine)
+            let QueueInner { replay_seen, drain_wait_since, .. } = &mut *g;
+            replay_seen.get_mut(engine).zip(drain_wait_since.get_mut(engine))
         };
-        let Some(seen) = seen else {
+        let Some((seen, drain_since)) = timers else {
             g.replay_members = members;
             return None;
         };
@@ -13755,28 +13924,58 @@ impl Queue {
         match decision {
             ReplayDecision::Wait => {
                 *seen = 0;
-                if !set().any(|m| m.kept_compute) {
-                    g.replay_members = members;
-                    slot.watch_restart(true);
-                    return None;
+                let waiting_drain = set().any(|m| m.waiting_ring_drain);
+                let live_uncovered = set().any(|m| m.live_uncovered);
+                let kept_compute = set().any(|m| m.kept_compute);
+                match g17p_wait_action(
+                    waiting_drain, live_uncovered, kept_compute, now, kept_at, drain_since,
+                ) {
+                    G17pWaitAction::Watch => {
+                        g.replay_members = members;
+                        slot.watch_restart(true);
+                        return None;
+                    }
+                    G17pWaitAction::PollLater => {
+                        g.replay_members = members;
+                        return Some(Next::Later);
+                    }
+                    G17pWaitAction::FailKeptCompute => {
+                        g.replay_members = members;
+                        drop(g);
+                        if waiting_drain {
+                            self.fw.note_recovery_drain(
+                                self.qid(), self.vm.asid(), what,
+                                "timed out waiting for ring drain", cursors, ring_count,
+                            );
+                        }
+                        slot.fail_kept_compute(ECANCELED);
+                        self.fw.maybe_clear_pmp_gpu_busy();
+                        return Some(Next::Later);
+                    }
+                    G17pWaitAction::FailCancelledDrain => {
+                        g.replay_members = members;
+                        drop(g);
+                        self.fw.note_recovery_drain(
+                            self.qid(), self.vm.asid(), what,
+                            "timed out waiting for ring drain", cursors, ring_count,
+                        );
+                        slot.fail_kept_recovery_cancelled(ECANCELED);
+                        self.fw.maybe_clear_pmp_gpu_busy();
+                        return Some(Next::Later);
+                    }
                 }
-                if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
-                    g.replay_members = members;
-                    return Some(Next::Later);
-                }
-                g.replay_members = members;
-                drop(g);
-                slot.fail_kept_compute(ECANCELED);
-                return Some(Next::Later);
             }
             ReplayDecision::Refuse => {
                 *seen = 0;
+                *drain_since = 0;
                 g.replay_members = members;
                 drop(g);
-                slot.release_kept(u64::MAX);
+                slot.release_kept(u64::MAX, ring_drained);
                 return None;
             }
-            ReplayDecision::Replay | ReplayDecision::Fail => {}
+            ReplayDecision::Replay | ReplayDecision::Fail => {
+                *drain_since = 0;
+            }
         }
         if *seen == 0 || now.saturating_sub(*seen) < ABANDON_GRACE_NS {
             if *seen == 0 {
@@ -13790,6 +13989,7 @@ impl Queue {
             return Some(Next::Later);
         }
         *seen = 0;
+        let had_recov_cancelled = slot.has_recovery_cancelled();
         let mut cmds: KVVec<DecodedCmd> = KVVec::new();
         let mut replay: KVec<Replayed> = KVec::new();
         let mut parked: KVec<Parked> = KVec::new();
@@ -13800,15 +14000,17 @@ impl Queue {
             && replay.reserve(members.len(), GFP_KERNEL).is_ok()
             && parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok() && g.backlog
                 .get_mut(lane).is_some_and(|b| b.reserve().is_ok());
-        let what = if engine == RETAINED_COMPUTE { "compute" } else {
-            "render"
-        };
         if !ready {
             let mut list = RestartList::new();
             for m in members.iter() { list.push(m, g.retained(engine, m.stamp).is_some()); }
             let count = members.len();
             g.replay_members = members;
             drop(g);
+            if had_recov_cancelled {
+                self.fw.note_recovery_drain(
+                    self.qid(), self.vm.asid(), what, "settled to fail", cursors, ring_count,
+                );
+            }
             slot.abort_all(ENODATA);
             self.fw.maybe_clear_pmp_gpu_busy();
             let how = if exhausted { "were published again too often and fail" } else {
@@ -13846,7 +14048,7 @@ impl Queue {
         let n = cmds.len();
         let seq = g.lane_done.get(lane).copied().unwrap_or(0);
         let d = Deferred {
-            waits: KVec::new(), inputs: KVec::new(), gate: None, failed: false,
+            waits: KVec::new(), inputs: KVec::new(), gate: None, gate_fails: false, failed: false,
             no_query_access: false, cmds, next: 0, out: None, replay, parked_at: now, lane, seq,
             after: None, nowait_retries: 0, ts_writes: KVec::new(), parts: None,
             shared_waits: false,
@@ -13868,6 +14070,11 @@ impl Queue {
             order_render_replays(&mut g.backlog[lane]);
         }
         drop(g);
+        if had_recov_cancelled {
+            self.fw.note_recovery_drain(
+                self.qid(), self.vm.asid(), what, "drained for replay", cursors, ring_count,
+            );
+        }
         self.fw.note_restart_replay(
             self.qid(), self.vm.asid(), n, what, "are published again", "", words,
         );
@@ -13894,7 +14101,7 @@ impl Queue {
     fn close_backlog(&self) {
         for slot in [&self.stamp_slot, &self.render_stamp_slot] {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX);
+            slot.release_kept(u64::MAX, false);
         }
         let (worker, sibling) = {
             let mut g = self.inner.lock();
@@ -13904,7 +14111,7 @@ impl Queue {
         };
         if let Some(slot) = sibling {
             slot.set_replay_worker(core::ptr::null_mut());
-            slot.release_kept(u64::MAX);
+            slot.release_kept(u64::MAX, false);
         }
         drop(worker);
         // Replay slots are released and the worker is joined. An empty
@@ -14004,6 +14211,70 @@ impl Queue {
             self.render_stamp_slot.retired_lockless(),
             g.render_sibling.as_ref().map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ]
+    }
+    #[inline(never)]
+    fn g17p_missing_kick_wait(
+        &self, g: &QueueInner, cmd: &DecodedCmd, is_compute: bool, rend_pair: usize,
+    ) -> Option<Fence> {
+        if is_compute {
+            let target = ring::render_target(cmd)?;
+            for pair in 0..self.render_pairs {
+                let slot = match pair {
+                    0 => &self.render_stamp_slot,
+                    _ => match g.render_sibling.as_ref() {
+                        Some(sib) => &sib.slot,
+                        None => continue,
+                    },
+                };
+                if g.last_fs_kick[pair].is_some() && !slot.has_recovery_cancelled() {
+                    continue;
+                }
+                if !self.render_busy(g, pair) {
+                    continue;
+                }
+                let through = g.render_log.through(target, pair);
+                if let Some(f) = g17p_uncovered_render_fence(slot, g.last_fs_kick[pair], through) {
+                    return Some(f);
+                }
+            }
+            return None;
+        }
+        let (ta, frag) = ring::render_compute_targets(cmd);
+        if let Some(target) = ta.max(frag) {
+            if (g.last_comp_kick[0].is_none() || self.stamp_slot.has_recovery_cancelled())
+                && self.stamp_slot.in_flight() > 0
+            {
+                let through = g.comp_log.through(target, 0);
+                if let Some(f) =
+                    g17p_uncovered_compute_fence(&self.stamp_slot, g.last_comp_kick[0], through)
+                {
+                    return Some(f);
+                }
+            }
+        }
+        if self.render_pairs > 1 {
+            let other_pair = 1 - rend_pair;
+            let prefix = render_prefix_target(cmd);
+            if prefix != 0 {
+                let slot = match other_pair {
+                    0 => Some(&self.render_stamp_slot),
+                    _ => g.render_sibling.as_ref().map(|sib| &sib.slot),
+                };
+                if let Some(slot) = slot {
+                    if (g.last_fs_kick[other_pair].is_none() || slot.has_recovery_cancelled())
+                        && self.render_busy(g, other_pair)
+                    {
+                        let through = g.render_log.through(prefix, other_pair);
+                        if let Some(f) =
+                            g17p_uncovered_render_fence(slot, g.last_fs_kick[other_pair], through)
+                        {
+                            return Some(f);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
     fn keep_surviving_kicks(&self, g: &mut QueueInner) {
         let QueueInner { last_comp_kick, last_fs_kick, sksm_siblings, render_sibling, .. } = g;
@@ -14109,7 +14380,9 @@ impl Queue {
             ddev, self.fw.clone(), &self.vm, self.spec, &self.policy, self.owner_pid,
             self.sksm_ctx()?, &slot, 1,
         )?;
-        Ok(RenderSibling { graph, slot, claim: Some(claim), retained, replay_seen: 0 })
+        Ok(RenderSibling {
+            graph, slot, claim: Some(claim), retained, replay_seen: 0, drain_wait_since: 0,
+        })
     }
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
