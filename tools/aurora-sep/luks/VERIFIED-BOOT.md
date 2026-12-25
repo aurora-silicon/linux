@@ -41,9 +41,9 @@ Apple SEP Silicon (apple_sep.ko, read-only in initrd, 0 xART writes)   |
      envelope carrying `(policy_flags, bank_mask, policy_digest, os_uuid,
      pin_salt, pin_tag, secret)`, and ECIES-encrypts the envelope under this
      Mac's SEP machine reference key (`oecd`).
-   - Encodes the 32-byte secret as a 64-character hex passphrase (256 bits of
-     entropy), adds a dedicated LUKS2 keyslot, and stores the sealed envelope
-     and policy metadata in an `"aurora-sep-verified"` LUKS2 token.
+   - Adds a dedicated LUKS2 slot and stores an `"aurora-sep-verified"` token.
+     Without a PIN, the passphrase is the hex-encoded 32-byte secret. With
+     a PIN, userspace derives the passphrase as described below.
 
 2. **Boot-time unseal (`aurora-sep-luks open` / initramfs):**
    - Reads `"aurora-sep-verified"` tokens from the LUKS2 header and submits
@@ -61,27 +61,82 @@ Apple SEP Silicon (apple_sep.ko, read-only in initrd, 0 xART writes)   |
      - The canonical SHA-384 policy digest recomputed from the **live** kernel
        MBL, locked CSR, `pnon`, and `os_uuid` must match the sealed digest in
        constant time (`-EKEYREJECTED`).
-     - If `SEP_POLICY_FLAG_PIN_AUTH` was sealed, the PBKDF2-HMAC-SHA256 PIN
-       authentication tag must match in constant time (`-ENOANO` if omitted,
+     - If `SEP_POLICY_FLAG_PIN_AUTH` was sealed, the PIN authentication
+       tag must match in constant time (`-ENOANO` if omitted,
        `-EACCES` if wrong).
-   - If the policy matches, the LUKS2 keyslot opens automatically (zero prompt
-     when no PIN is required; single `"SEP Policy PIN: "` prompt when PIN-gated).
+   - Userspace constructs the same slot passphrase as at enrollment, using
+     the PIN from the terminal or `--pin-file` for a PIN-protected token.
    - If any check fails, `aurora-sep-luks open` prints the exact reason and
      falls back cleanly to passphrase / recovery-key entry (or exits with code
      `4` when `--no-fallback` is passed).
 
-## Native SEP Banks & Safe Non-Quote TPM2 Translations
+## What Stage 2 measured
 
-Every disk-encryption primitive that maps faithfully onto native Apple SEP
-hardware is supported. Convenience `--pcrs LIST` syntax translates **only**
-safe, non-quote TPM2 PCR indices whose measurements are genuinely captured by
-Aura's SEP CSR handoff and SEP LocalPolicy:
+Check `aurora-sep-luks policy-status` before enrolling. The `banks` line lists
+what the kernel has, and the event names identify the inputs to the locked
+`AURMBL01` log. A token marked `MATCH` matches the selected measurements.
+It says nothing about files loaded after the log was locked or whether the
+user knows a required PIN.
+
+* **Direct boot.** When Stage 2 loads and measures Linux directly, its
+  kernel event covers the bytes that Stage 2 measured. The initramfs and
+  command line each need their own event to be covered independently. On
+  a direct UKI boot, a measured `uki` covers the contents of that image.
+  An external initrd or command-line override is outside that measurement.
+* **U-Boot handoff.** A common log contains `dtb`, `kernel`, `prev-stage-0`,
+  `stage1-info` and `secboot-policy`. In this boot path the payload named
+  `kernel` is **U-Boot**. Stage 2 locks the log before U-Boot loads Linux.
+  Changes to the later Linux kernel, initramfs and command line can leave
+  the entire log unchanged. Adding `csr` or requiring enforcement cannot
+  extend the log past that point. Verify those later stages separately.
+
+Without a bank list, enrollment selects the available boot events, OS UUID
+and LocalPolicy digest, warning about omitted banks. The `default` alias
+selects available boot events and OS UUID. Explicit banks, including names
+combined with `default`, `boot`, `all`, translated PCRs and inherited banks,
+must be present. A missing bank aborts the request before a keyslot is added.
+The kernel also rejects missing banks on live seal, predicted seal and
+unseal. A selected event bank must contain at least one event.
+
+## PIN-protected slots
+
+The optional PIN is part of the LUKS passphrase derivation. For version 2
+PIN tokens the tool uses a fresh 16-byte salt per token and a 32-byte
+PBKDF2-HMAC-SHA256 key. The following domains include a terminating zero
+byte. The token salt is distinct from the kernel's internal tag salt.
+
+```
+K = PBKDF2-HMAC-SHA256(PIN, token.pin_salt, token.pin_iterations, 32)
+pin_auth = HMAC-SHA256(K, "AURORA-SEP-LUKS-PIN-AUTH-V2\0")
+passphrase = hex(HMAC-SHA256(K, "AURORA-SEP-LUKS-KEYSLOT-V2\0" || secret))
+```
+
+Only `pin_auth` goes to the policy ioctl. The kernel checks its tag to
+report a missing or incorrect PIN. Userspace needs both `K` and the unsealed
+secret to open the slot. A decrypted envelope alone does not supply the
+passphrase. The PIN still needs sufficient entropy because a party with
+the decrypted envelope can check guesses offline. A compromised running
+kernel can also capture credentials entered into it.
+
+**Upgrading from an earlier development build.** Version 1 PIN tokens used
+the raw secret as the slot passphrase. This tool refuses them. Before
+upgrading, verify a recovery key or passphrase. Rebuild the initramfs with
+the new binary, enroll a fresh PIN token using that recovery credential,
+test it and remove the obsolete token and slot with `unenroll --token ID`.
+Version 1 tokens without a PIN retain their original format. Each token
+authorizes a separate keyslot, so adding a PIN token leaves any other
+PIN-free unlock routes in place.
+
+## Native SEP banks and safe non-quote TPM2 translations
+
+The `--pcrs LIST` aliases select the following native measurements. They
+require every listed bank for the specified PCR, except optional `pnon`.
 
 | Safe TPM2 PCR | Native SEP Bank(s) | Measurement Source |
 | --- | --- | --- |
 | `0` | `stage1`, `stage2` | Aura Stage 1 info + Stage 2 binary (`AURMBL01` types 1, 2) |
 | `2` | `uboot` | U-Boot payload (`AURMBL01` type 3) |
-| `4` | `kernel`, `uki` | Linux kernel image & UKI (`AURMBL01` types 5, 9) |
+| `4` | `kernel`, `uki` | Stage 2 payload (possibly U-Boot) and UKI (`AURMBL01` types 5, 9) |
 | `7` | `secboot` (+ `local-policy` when `pnon` present) | Verified-boot policy + SEP LocalPolicy nonce digest (`AURMBL01` type 8 + `pnon`) |
 | `9` | `dtb`, `initramfs` | Device tree blob & initramfs (`AURMBL01` types 4, 6) |
 | `12` | `cmdline` | Kernel command line (`AURMBL01` type 7) |
@@ -130,14 +185,13 @@ sudo aurora-sep-luks policy-status /dev/nvme0n1p7
 ### Enroll a volume (ANS or Software LUKS2)
 
 ```sh
-# Default native SEP policy (full boot chain + os-uuid + local-policy when available)
-# and also generate an offline 256-bit recovery key:
+# Enroll the available defaults and generate an offline recovery key
 sudo aurora-sep-luks enroll --require-enforcing --recovery-key /dev/nvme0n1p7
 
-# Using safe non-quote TPM2 PCR aliases:
+# Use these aliases only if all the mapped events are present
 sudo aurora-sep-luks enroll --pcrs 0+2+4+7+9+12 --require-enforcing /dev/nvme0n1p7
 
-# Adding a knowledge factor (PIN + measured-boot policy):
+# Alternatively, create a PIN-protected slot and require LocalPolicy
 sudo aurora-sep-luks enroll --banks default,local-policy --pin /dev/nvme0n1p7
 ```
 
@@ -153,8 +207,27 @@ sudo aurora-sep-luks open --no-fallback --test /dev/nvme0n1p7
 
 ### Kernel / initramfs upgrade workflow (`reseal`)
 
-Before rebooting into a newly installed kernel/initramfs/DTB/cmdline, pre-seal
-a new token alongside the currently active one:
+`reseal` adds a token and inherits the previous policy's PIN requirement
+and enforcement even when changing the bank list. For a PIN token it
+verifies the current PIN against the inherited slot. Supply `--pin-file FILE`
+(or `--pin-file -` for stdin) or answer the terminal prompt. A recovery
+passphrase alone cannot replace that check. If the inherited token no longer
+matches, use `enroll --pin` with a recovery credential to make a new policy.
+
+To intentionally add a PIN-free slot, use
+`reseal --drop-pin --key-file FILE DEVICE` with a current LUKS passphrase.
+This explicit option conflicts with `--pin` and `--pin-file`. Older tokens
+remain valid until removed.
+
+Each prediction replaces a single existing event covered by the policy
+directly or through `csr`. The boot must measure the same bytes, with the
+same event name, order and verdict on the next boot. A generic `kernel`
+event cannot distinguish Linux from U-Boot. The tool refuses Linux
+predictions for ambiguous payloads. It recognizes direct kernel events
+named `esp-kernel`, `linux`, `vmlinuz` or `vmlinuz-*`. Use `--predict-uki`
+when Stage 2 measures a UKI, and only predict components Stage 2 measures.
+
+For a direct Linux boot with all four measurements, pre-seal before rebooting.
 
 ```sh
 sudo aurora-sep-luks reseal \
@@ -165,9 +238,9 @@ sudo aurora-sep-luks reseal \
   /dev/nvme0n1p7
 ```
 
-Both the old boot and the new boot now unlock automatically. After rebooting
-into the new kernel and confirming it works, prune stale tokens from previous
-boots:
+The original token remains available on the old boot. After rebooting,
+check the new token with `policy-status` and `open --no-fallback --test`
+before pruning stale tokens.
 
 ```sh
 sudo aurora-sep-luks reseal --prune-stale /dev/nvme0n1p7
@@ -192,46 +265,26 @@ pass on the kernel command line:
 - **FileVault SEP ANS root:** `aurora.sep.ans.uuid=<UUID> aurora.sep.ans.name=root`
 - **Software LUKS2 root with SEP verified-boot unlock:** `aurora.sep.luks.uuid=<UUID> aurora.sep.luks.name=root`
 
-Both hooks load `apple_sep` and attempt native SEP verified-boot autounlock
-first, falling back to interactive TTY or `systemd-ask-password` passphrase /
-recovery-key entry if the boot chain changed.
+Both hooks run the installed `aurora-sep-luks open` for ANS and software
+LUKS2. They share the same PIN prompt and key derivation. Rebuild the
+initramfs after upgrading the tool. Keep the PIN out of the image and the
+kernel command line. Use a terminal for PIN entry and retain a passphrase
+or recovery key for fallback.
 
-## Threat Model & Security Boundaries
+## Threat model and security boundaries
 
-What this protects against:
+The machine reference key binds the envelope to the Mac. The SEP does
+not evaluate the Linux policy inside `oecd`. A trusted kernel checks the
+locked handoff, selected measurements and any requested OS UUID, enforcing
+verdict and PIN tag. `--require-enforcing` requires a verified boot-security
+record with a verified, enforcing Stage 1 entry. That flag cannot establish
+the integrity of Linux or the initramfs loaded later by U-Boot.
 
-- **Offline disk theft / foreign-Mac attacks:** The sealed `AURSEPP1` envelope
-  is encrypted under this Mac's SEP machine reference key (`oecd`, derived from
-  Apple silicon UID). Moving the disk or LUKS2 header to another machine cannot
-  decrypt the sealed envelope (and for ANS volumes, the storage key itself
-  cannot be unwrapped on another Mac even with the passphrase).
-- **Evil-maid boot-chain tampering:** Replacing Stage 2, U-Boot, DTB, kernel,
-  initramfs, UKI, kernel command line, LocalPolicy (`pnon`), or booting an
-  unverified/unlocked chain causes the kernel's policy digest or lock check to
-  mismatch and refuse unsealing.
-- **Cross-OS-install replay:** Binding `os-uuid` prevents another Linux
-  installation on the same Mac from unsealing this installation's tokens
-  (`-EXDEV`).
-- **Two-factor local presence (`--pin`):** Adding `--pin` requires both an
-  intact measured boot chain AND the user's PIN before releasing the keyslot
-  secret.
+Use a boot chain that verifies every stage through the kernel and initramfs.
+An untrusted kernel can skip software policy checks. With a PIN-protected
+slot, obtaining the envelope plaintext alone still leaves the PIN-derived
+key missing. Only enter the PIN in a trusted boot environment.
 
-Honest boundary (what kernel-enforced policy sealing relies on):
-
-- Unlike a discrete TPM2 chip that checks PCR registers inside the TPM silicon
-  itself, Apple's SEP hardware does not evaluate arbitrary Linux PCR policies
-  inside `oecd`. Instead, the SEP silicon enforces **machine UID binding** (via
-  `oecd` decryption) and **immutable boot-time CSR locking** (via Aura Stage 2's
-  locked SKS CSR), while the **verified Linux kernel** enforces the `AURMBL01` /
-  `pnon` / `os_uuid` / PIN policy comparison before releasing the plaintext
-  keyslot secret to userspace.
-- Security therefore rests on the **enforcing verified-boot chain** (`Stage 1`
-  -> `Stage 2` -> `U-Boot` -> signed kernel + initramfs, verified by
-  `--require-enforcing`) and kernel integrity lockdown: an attacker who boots an
-  unsigned/attacker-controlled kernel is blocked by Stage 1/2 signature
-  enforcement (or, under audit/permissive policy, cannot be stopped by kernel
-  checks alone — which is why `--require-enforcing` and/or `--pin` should be
-  used for high-assurance deployments).
-- Always keep an offline **recovery key** (`aurora-sep-luks recovery-key`) or
-  strong passphrase enrolled so a firmware, LocalPolicy, or bootloader update
-  never locks you out of your data.
+Keep a tested offline recovery key or strong passphrase. Firmware, boot
+component or LocalPolicy changes can invalidate a policy. ANS storage
+encryption also depends on the original Mac's hardware.

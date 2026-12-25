@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Tests for native SEP verified-boot LUKS2 autounlock and safe non-quote TPM2 PCR aliases."""
 
+import base64
+import errno
 import hashlib
+import hmac
 import json
 import os
 import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -60,6 +64,19 @@ def tamper_mbl_event(mbl: bytes, event_type: int, new_digest: bytes | None = Non
     return recompute_mbl_csr(bytes(buf))
 
 
+def select_events(mbl, events):
+    buf = bytearray(mbl[:MBL_HEADER_LEN])
+    for index, (event_type, name) in enumerate(events):
+        offset = MBL_HEADER_LEN + (event_type - 1) * MBL_ENTRY_LEN
+        entry = bytearray(mbl[offset:offset + MBL_ENTRY_LEN])
+        struct.pack_into("<I", entry, 0, index)
+        entry[64:] = name.encode().ljust(64, b"\0")
+        buf.extend(entry)
+    struct.pack_into("<I", buf, 12, len(events))
+    struct.pack_into("<I", buf, 20, len(buf))
+    return recompute_mbl_csr(buf)
+
+
 class VerifiedBootTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="aurora-sep-vb-")
@@ -98,11 +115,11 @@ class VerifiedBootTest(unittest.TestCase):
         self.assertEqual(run.returncode, want, (args, run.stdout.decode(), run.stderr.decode()))
         return run
 
-    def at_a_terminal(self, *args):
+    def at_a_terminal(self, *args, program=TOOL):
         pid, tty = pty.fork()
         if not pid:
             os.environ["MOCK_DIR"] = self.mock
-            os.execv(TOOL, [TOOL, *args])
+            os.execv(program, [program, *args])
         self.addCleanup(os.close, tty)
         return pid, tty
 
@@ -305,6 +322,187 @@ class VerifiedBootTest(unittest.TestCase):
         # Clean state restores autounlock.
         self.run_tool("open", "--no-fallback", "--test", disk)
 
+    def policies(self, disk):
+        return [t for t in self.dump_luks_json(disk)["tokens"].values()
+                if t["type"] == "aurora-sep-verified"]
+
+    def test_reseal_keeps_pin_until_explicitly_dropped(self):
+        pin = self.write("pin", b"246810\n")
+        wrong = self.write("wrong", b"incorrect\n")
+        for fmt in (self.format_ans, self.format_sw):
+            with self.subTest(fmt=fmt.__name__):
+                disk = self.new_disk(fmt.__name__)
+                fmt(disk)
+                self.run_tool("enroll", "--pin-file", pin, "--require-enforcing",
+                              "--key-file", self.pass_file, disk)
+                original = self.dump_luks_json(disk)
+                for args in ([], ["--key-file", self.pass_file, "--banks", "kernel"],
+                             ["--pin-file", wrong, "--key-file", self.pass_file]):
+                    self.run_tool("reseal", *args, disk, want=4)
+                    self.assertEqual(self.dump_luks_json(disk), original)
+                self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+
+                result = self.run_tool("reseal", "--pin-file", pin, disk)
+                self.assertIn(b"pin=yes", result.stderr)
+                policies = self.policies(disk)
+                self.assertEqual(len(policies), 2)
+                self.assertTrue(all(t["pin"] and t["require_enforcing"] for t in policies))
+                self.assertNotEqual(policies[0]["pin_salt"], policies[1]["pin_salt"])
+                self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+                self.run_tool("open", "--no-fallback", "--pin-file", pin, "--test", disk)
+                self.run_tool("enroll", "--drop-pin", disk, want=2)
+                self.run_tool("reseal", "--drop-pin", "--pin-file", pin, disk, want=2)
+                dropped = self.run_tool("reseal", "--drop-pin", "--key-file", self.pass_file, disk)
+                self.assertIn(b"pin=no", dropped.stderr)
+                self.run_tool("open", "--no-fallback", "--test", disk)
+
+    def test_reseal_checks_the_inherited_pin_even_with_other_live_tokens(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        old_pin = self.write("old", b"first pin")
+        pin = self.write("current", b"second pin")
+        for args in ([], ["--pin-file", old_pin], ["--pin-file", pin]):
+            self.run_tool("enroll", "--key-file", self.pass_file, *args, disk)
+        self.run_tool("reseal", "--pin-file", old_pin, disk, want=4)
+        self.assertEqual(len(self.policies(disk)), 3)
+        self.run_tool("reseal", "--pin-file", pin, disk)
+        self.assertEqual(len(self.policies(disk)), 4)
+
+    def test_old_pin_format_requires_reenrollment(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        pin = self.write("pin", b"246810")
+        self.run_tool("enroll", "--key-file", self.pass_file, "--pin-file", pin, disk)
+        token, = self.policies(disk)
+        token["version"] = 1
+        legacy = self.write("legacy.json", json.dumps(token).encode())
+        subprocess.run(["cryptsetup", "token", "import", "--token-id", "0",
+                        "--token-replace", "--json-file", legacy, disk],
+                       check=True, capture_output=True, timeout=30)
+        self.assertIn(b"reenrollment", self.run_tool("policy-status", disk).stdout)
+        result = self.run_tool("open", "--test", "--no-fallback", "--pin-file", pin,
+                               disk, want=4)
+        self.assertIn(b"reenrollment", result.stderr)
+        self.run_tool("reseal", "--key-file", self.pass_file, disk, want=4)
+        self.run_tool("open", "--test", "--key-file", self.pass_file, disk)
+        self.run_tool("enroll", "--key-file", self.pass_file, "--pin-file", pin, disk)
+        self.run_tool("unenroll", "--token", "0", disk)
+        self.run_tool("open", "--test", "--no-fallback", "--pin-file", pin, disk)
+
+    def test_pin_reseal_prediction_and_stdin(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        pin = b"correct pin\n"
+        self.run_tool("enroll", "--key-file", self.pass_file, "--pin-file", "-", disk,
+                      stdin=pin)
+        digest = hashlib.sha384(b"next kernel").digest()
+        self.run_tool("reseal", "--banks", "kernel", "--pin-file", "-",
+                      "--predict-kernel", "sha384:" + digest.hex(), disk, stdin=pin)
+        self.write_mbl(tamper_mbl_event(self.read_mbl(), 5, digest))
+        self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+        self.run_tool("open", "--no-fallback", "--test", "--pin-file", "-", disk, stdin=pin)
+        self.run_tool("reseal", "--prune-stale", "--pin-file", "-", disk, stdin=pin)
+        self.assertTrue(all(t["pin"] for t in self.policies(disk)))
+        self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+
+    def test_pin_keyslot_uses_both_inputs(self):
+        pin = b"correct pin"
+        for fmt in (self.format_ans, self.format_sw):
+            with self.subTest(fmt=fmt.__name__):
+                disk = self.new_disk(fmt.__name__)
+                fmt(disk)
+                self.run_tool("enroll", "--key-file", self.pass_file, "--pin-file", "-", disk,
+                              stdin=pin)
+                token, = self.policies(disk)
+                self.assertEqual(token["version"], 2)
+                # Observe the mock's authenticated plaintext before the kernel tag check.
+                capture = self.touch_mock("capture-policy-payload")
+                self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+                payload = self.read_bytes(capture)
+                self.assertEqual(payload[:8], b"AURSEPP1")
+                secret = payload[136:]
+                self.assertEqual(len(secret), 32)
+                key = hashlib.pbkdf2_hmac("sha256", pin, base64.b64decode(token["pin_salt"]),
+                                          token["pin_iterations"])
+                expected = hmac.digest(key, b"AURORA-SEP-LUKS-KEYSLOT-V2\0" + secret, "sha256")
+                self.assertNotIn(key, payload)
+                self.assertNotIn(expected, payload)
+                # Exercise the actual LUKS keyslot independently of SEP policy unseal.
+                for material, status in ((secret, 3), (key, 3), (expected, 0)):
+                    keyfile = self.write("candidate", material.hex().encode())
+                    self.run_tool("open", "--test", "--key-file", keyfile, disk, want=status)
+
+    def test_missing_banks_reject_explicit_inherited_and_predicted_policies(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        self.run_tool("enroll", "--banks", "kernel,initramfs,cmdline",
+                      "--key-file", self.pass_file, disk)
+        original = self.dump_luks_json(disk)
+        self.write_mbl(select_events(self.read_mbl(), [(1, "stage1-info"), (8, "secboot-policy")]))
+        self.remove_mock("calls")
+        for command in ("enroll", "reseal"):
+            for args in (["--banks", "kernel,initramfs,cmdline"], ["--banks", "default,kernel"],
+                         ["--banks", "boot"], ["--banks", "all"], ["--pcrs", "9"]):
+                res = self.run_tool(command, *args, "--key-file", self.pass_file, disk, want=4)
+                self.assertIn(b"not measured", res.stderr)
+            for bank in ("kernel", "initramfs", "cmdline", "uki", "dtb"):
+                res = self.run_tool(command, "--banks", "csr", "--predict-" + bank,
+                                    "sha384:" + "aa" * 48, disk, want=4)
+                self.assertIn(b"did not measure " + bank.encode(), res.stderr)
+        self.run_tool("reseal", "--key-file", self.pass_file, disk, want=4)
+        self.assertNotIn(b"policy-seal\n", self.read_bytes(self.mock_path("calls")))
+        self.assertEqual(self.dump_luks_json(disk), original)
+        self.assertIn(b"status=MISMATCH", self.run_tool("policy-status", disk).stdout)
+        self.run_tool("open", "--no-fallback", "--test", disk, want=4)
+
+    def test_unavailable_anchors_require_explicit_omission_or_defaults(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        self.touch_mock("sep-no-pnon")
+        self.touch_mock("sep-no-os-uuid")
+        for bank in ("local-policy", "os-uuid"):
+            res = self.run_tool("enroll", "--banks", "default," + bank,
+                                "--key-file", self.pass_file, disk, want=4)
+            self.assertIn(bank.encode(), res.stderr)
+        result = self.run_tool("enroll", "--key-file", self.pass_file, disk)
+        self.assertIn(b"local-policy,os-uuid", result.stderr)
+        token, = self.policies(disk)
+        self.assertNotIn("local-policy", token["banks"])
+        self.assertNotIn("os-uuid", token["banks"])
+        self.run_tool("open", "--no-fallback", "--test", disk)
+
+    def test_default_banks_warn_on_uboot_and_refuse_linux_prediction(self):
+        disk = self.new_disk()
+        self.format_ans(disk)
+        self.run_tool("policy-status")
+        self.write_mbl(select_events(self.read_mbl(), [
+            (4, "dtb"), (5, "kernel"), (2, "prev-stage-0"), (1, "stage1-info"),
+            (8, "secboot-policy"),
+        ]))
+        for args in ([], ["--banks", "default"]):
+            result = self.run_tool("enroll", *args, "--key-file", self.pass_file, disk)
+            self.assertIn(b"not measured by this boot and not protected", result.stderr)
+            self.assertIn(b"uboot,initramfs,cmdline,uki", result.stderr)
+            self.assertIn(b"U-Boot", result.stderr)
+        for token in self.policies(disk):
+            self.assertEqual(set(token["banks"]) - {"local-policy"},
+                             {"dtb", "kernel", "stage1", "stage2", "secboot", "os-uuid"})
+        self.run_tool("open", "--no-fallback", "--test", disk)
+        res = self.run_tool("reseal", "--predict-kernel", "sha384:" + "11" * 48, disk, want=4)
+        self.assertIn(b"U-Boot", res.stderr)
+        self.assertEqual(len(self.policies(disk)), 2)
+
+    def test_prediction_requires_a_unique_selected_measurement(self):
+        disk = self.new_disk()
+        self.format_sw(disk)
+        self.run_tool("policy-status")
+        args = ["--predict-kernel", "sha384:" + "11" * 48, "--key-file", self.pass_file, disk]
+        result = self.run_tool("enroll", "--banks", "dtb", *args, want=4)
+        self.assertIn(b"does not cover kernel", result.stderr)
+        self.write_mbl(select_events(self.read_mbl(), [(5, "vmlinuz"), (5, "vmlinuz-new")]))
+        self.run_tool("enroll", *args, want=4)
+        self.assertEqual(self.policies(disk), [])
+
     def test_pin_gated_policy_and_tty_fallback(self):
         disk = self.new_disk("pin.img")
         self.format_ans(disk)
@@ -476,6 +674,62 @@ class VerifiedBootTest(unittest.TestCase):
         meta = self.dump_luks_json(disk)
         ver_after = [v for v in meta["tokens"].values() if v.get("type") == "aurora-sep-verified"]
         self.assertEqual(ver_after, [])
+
+    def answer_pin(self, pid, tty):
+        data = b""
+        try:
+            while b"SEP Policy PIN: " not in data:
+                self.assertTrue(select.select([tty], [], [], 10)[0], data)
+                data += os.read(tty, 4096)
+            os.write(tty, b"246810\n")
+            while True:
+                self.assertTrue(select.select([tty], [], [], 10)[0], data)
+                try:
+                    block = os.read(tty, 4096)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not block:
+                    break
+                data += block
+                self.assertNotIn(b"Passphrase: ", data)
+                self.assertEqual(data.count(b"SEP Policy PIN: "), 1, data)
+        except BaseException:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, data)
+
+    def test_interactive_reseal_and_initrd_pin_unlock(self):
+        hooks = [
+            ("dracut/90aurora-sep-luks/aurora-sep-luks-open.sh", "unlock_volume", "/bin/bash"),
+            ("mkinitcpio/hooks/aurora-sep-luks", "_aurora_sep_unlock", "/bin/sh"),
+        ]
+        os.symlink(TOOL, self.path("aurora-sep-luks"))
+        pin = self.write("pin", b"246810\n")
+        for fmt in (self.format_ans, self.format_sw):
+            disk = self.new_disk(fmt.__name__)
+            fmt(disk)
+            self.run_tool("enroll", "--key-file", self.pass_file, "--pin-file", pin, disk)
+            self.answer_pin(*self.at_a_terminal("reseal", disk))
+            self.assertEqual([t["pin"] for t in self.policies(disk)], [True, True])
+            for hook, function, shell in hooks:
+                with self.subTest(fmt=fmt.__name__, hook=hook):
+                    # Run the hook's unlock function against a file-backed mock device.
+                    script = self.read_bytes(os.path.join(LUKS_DIR, "initrd", hook)).decode()
+                    start = script.index(function + "() {")
+                    body = script[start:script.index("\n}", start) + 2]
+                    body = body.replace("/dev/disk/by-uuid/", "$mockroot/")
+                    body = body.replace('-b "$dev"', '-f "$dev"')
+                    name = function.strip("_") + fmt.__name__
+                    cmd = 'mockroot=$1; PATH=$mockroot:$PATH; allow_discards=""\n' + body
+                    cmd += f'\n{function} "$2" "$3" ""'
+                    self.answer_pin(*self.at_a_terminal("-c", cmd, "hook", self.dir,
+                                                        fmt.__name__, name, program=shell))
+                    self.assertTrue(os.path.exists(self.mock_path("map-" + name)))
+                    self.remove_mock("map-" + name)
 
     def test_initrd_hooks_syntax_and_install(self):
         bash_scripts = [
