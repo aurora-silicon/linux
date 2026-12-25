@@ -632,6 +632,12 @@ impl<I: XartIo> Store<I> {
         self.base
     }
 
+    /// Current revision of the `kind=1` root record (`Key::root(1)`), or
+    /// `None` if absent.
+    pub(crate) fn kind1_revision(&self) -> Option<u64> {
+        self.find(&Key::root(1)).map(|idx| self.slots[idx].revision)
+    }
+
     pub(crate) fn summary(&self) -> (usize, usize, u64, usize, usize, usize, bool) {
         (
             self.slots.len(),

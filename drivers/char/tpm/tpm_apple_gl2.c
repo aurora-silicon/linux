@@ -1121,14 +1121,18 @@ static DEVICE_ATTR_RO(nv_dirty);
 
 struct gl2_ftpm_nv_file_ctx {
 	struct mutex lock;
-	u64 sep_xart_rev_floor;
-	bool floor_set;
+	u64 expected_floor;
+	bool has_expected_floor;
 };
 
 static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
-				     u64 sep_xart_rev_floor,
+				     u64 caller_floor,
+				     u64 *floor_out,
+				     u64 *dirty_gen_out,
 				     struct gl2_ftpm_nv_blob *out)
 {
+	u64 sep_xart_rev_floor = 0;
+	u64 dirty_gen;
 	int ret;
 	s64 rc;
 
@@ -1143,7 +1147,18 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 	if (ret)
 		return ret;
 
+	ret = apple_sep_fv_xart_kind1_revision(&sep_xart_rev_floor);
+	if (ret) {
+		tpm_put_ops(priv->chip);
+		return ret;
+	}
+	if (caller_floor && caller_floor != sep_xart_rev_floor) {
+		tpm_put_ops(priv->chip);
+		return -EINVAL;
+	}
+
 	mutex_lock(&priv->lock);
+	dirty_gen = (u64)atomic64_read(&priv->nv_dirty);
 	memzero_explicit(priv->mbox->resp_buf, sizeof(*out));
 	rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NV, sep_xart_rev_floor, 0, 0);
 	if (rc == (s64)sizeof(*out) || rc == 0) {
@@ -1167,6 +1182,10 @@ static int gl2_ftpm_export_nv_locked(struct gl2_ftpm_priv *priv,
 		memzero_explicit(out, sizeof(*out));
 		return -EPROTO;
 	}
+	if (floor_out)
+		*floor_out = sep_xart_rev_floor;
+	if (dirty_gen_out)
+		*dirty_gen_out = dirty_gen;
 	return 0;
 }
 
@@ -1223,7 +1242,8 @@ static ssize_t gl2_ftpm_nv_write(struct file *file, const char __user *ubuf,
 				 size_t count, loff_t *ppos)
 {
 	struct gl2_ftpm_nv_file_ctx *ctx = file->private_data;
-	u64 floor;
+	u64 floor, live_floor = 0;
+	int rc;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -1232,9 +1252,15 @@ static ssize_t gl2_ftpm_nv_write(struct file *file, const char __user *ubuf,
 	if (copy_from_user(&floor, ubuf, sizeof(floor)))
 		return -EFAULT;
 
+	rc = apple_sep_fv_xart_kind1_revision(&live_floor);
+	if (rc)
+		return rc;
+	if (floor && floor != live_floor)
+		return -EINVAL;
+
 	mutex_lock(&ctx->lock);
-	ctx->sep_xart_rev_floor = floor;
-	ctx->floor_set = true;
+	ctx->expected_floor = floor;
+	ctx->has_expected_floor = floor != 0;
 	*ppos = 0;
 	mutex_unlock(&ctx->lock);
 	return sizeof(floor);
@@ -1246,7 +1272,7 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 	struct gl2_ftpm_nv_file_ctx *ctx = file->private_data;
 	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
 	struct gl2_ftpm_nv_blob *blob;
-	u64 floor;
+	u64 caller_floor;
 	int rc;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -1255,10 +1281,6 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&ctx->lock);
-	if (!ctx->floor_set) {
-		mutex_unlock(&ctx->lock);
-		return -EINVAL;
-	}
 	if (*ppos >= (loff_t)sizeof(*blob)) {
 		mutex_unlock(&ctx->lock);
 		return 0;
@@ -1267,7 +1289,7 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 		mutex_unlock(&ctx->lock);
 		return -EINVAL;
 	}
-	floor = ctx->sep_xart_rev_floor;
+	caller_floor = ctx->has_expected_floor ? ctx->expected_floor : 0;
 
 	blob = kzalloc_obj(*blob, GFP_KERNEL);
 	if (!blob) {
@@ -1275,7 +1297,7 @@ static ssize_t gl2_ftpm_nv_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 	}
 
-	rc = gl2_ftpm_export_nv_locked(priv, floor, blob);
+	rc = gl2_ftpm_export_nv_locked(priv, caller_floor, NULL, NULL, blob);
 	if (!rc) {
 		if (copy_to_user(ubuf, blob, sizeof(*blob)))
 			rc = -EFAULT;
@@ -1299,26 +1321,24 @@ static long gl2_ftpm_nv_ioctl(struct file *file, unsigned int cmd,
 	switch (cmd) {
 	case APPLE_GL2_FTPM_NV_IOC_EXPORT: {
 		struct apple_gl2_ftpm_nv_export_req *req;
-		u64 floor;
+		u64 caller_floor;
 		int rc;
 
 		if (!priv || !READ_ONCE(priv->active))
 			return -ENODEV;
-		if (copy_from_user(&floor, uarg, sizeof(floor)))
+		if (copy_from_user(&caller_floor, uarg, sizeof(caller_floor)))
 			return -EFAULT;
 
 		req = kzalloc_obj(*req, GFP_KERNEL);
 		if (!req)
 			return -ENOMEM;
 
-		req->sep_xart_rev_floor = floor;
-		rc = gl2_ftpm_export_nv_locked(priv, floor, &req->blob);
-		if (!rc) {
-			req->nv_dirty_gen =
-				(u64)atomic64_read(&priv->nv_dirty);
-			if (copy_to_user(uarg, req, sizeof(*req)))
-				rc = -EFAULT;
-		}
+		rc = gl2_ftpm_export_nv_locked(priv, caller_floor,
+					       &req->sep_xart_rev_floor,
+					       &req->nv_dirty_gen,
+					       &req->blob);
+		if (!rc && copy_to_user(uarg, req, sizeof(*req)))
+			rc = -EFAULT;
 		kfree_sensitive(req);
 		return rc;
 	}

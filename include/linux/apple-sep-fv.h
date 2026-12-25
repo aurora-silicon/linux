@@ -2,6 +2,7 @@
 #ifndef _LINUX_APPLE_SEP_FV_H
 #define _LINUX_APPLE_SEP_FV_H
 
+#include <linux/errno.h>
 #include <linux/types.h>
 
 #define APPLE_SEP_FV_OPAQUE_KEY_SIZE 64
@@ -59,5 +60,20 @@ int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
 int apple_sep_fv_retire_volume_key(const u8 volume_uuid[16], const u8 *record,
 				   size_t record_len);
 int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped);
+
+#if IS_ENABLED(CONFIG_APPLE_SEP_FV_INTERFACE)
+int apple_sep_fv_xart_kind1_revision(u64 *rev_out);
+int apple_sep_fv_xart_kind1_revision_noblock(u64 *rev_out);
+#else
+static inline int apple_sep_fv_xart_kind1_revision(u64 *rev_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_sep_fv_xart_kind1_revision_noblock(u64 *rev_out)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 #endif

@@ -135,6 +135,7 @@ struct KernelOps {
     new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
     retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> c_int,
     new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
+    xart_kind1_revision: unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int,
 }
 
 extern "C" {
@@ -152,6 +153,7 @@ static KERNEL_OPS: KernelOps = KernelOps {
     new_volume_key: kernel_new_volume_key,
     retire_volume_key: kernel_retire_volume_key,
     new_media_key: kernel_new_media_key,
+    xart_kind1_revision: kernel_xart_kind1_revision,
 };
 
 const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
@@ -887,9 +889,12 @@ impl SepData {
 
     pub(crate) fn register_fv_kernel(&self) -> Result<()> {
         let context = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        let rev = self.xart_kind1_revision();
         // SAFETY: `KERNEL_OPS` is static and `remove()` unregisters this
         // pointer before the driver's `Arc<SepData>` can be dropped.
-        kernel::error::to_result(unsafe { sep_fv_register_v2(context, &KERNEL_OPS) })
+        kernel::error::to_result(unsafe { sep_fv_register_v2(context, &KERNEL_OPS) })?;
+        crate::shim::set_xart_kind1_revision(rev);
+        Ok(())
     }
 
     pub(crate) fn unregister_fv_kernel(&self) {
@@ -2139,6 +2144,31 @@ unsafe extern "C" fn kernel_new_media_key(
         // SAFETY: `wrapped` is non-null and valid for writes of
         // `WRAPPED_KEY_LEN` bytes per this function's contract.
         unsafe { core::ptr::copy_nonoverlapping(made.as_ptr(), wrapped, WRAPPED_KEY_LEN) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `rev_out` is valid for writes of one `u64`.
+unsafe extern "C" fn kernel_xart_kind1_revision(
+    context: *mut c_void,
+    rev_out: *mut u64,
+) -> c_int {
+    let result: Result<()> = (|| {
+        if rev_out.is_null() {
+            return Err(EINVAL);
+        }
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        let rev = this.xart_kind1_revision().ok_or(ENODEV)?;
+        // SAFETY: `rev_out` is non-null and valid for writes of one `u64`
+        // per this function's contract.
+        unsafe { *rev_out = rev };
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)

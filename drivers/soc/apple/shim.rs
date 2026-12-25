@@ -28,6 +28,12 @@ extern "C" {
         >,
     );
     fn sep_gl2_unregister_attest(ctx: *mut c_void);
+    fn sep_fv_set_xart_kind1_revision(valid: bool, rev: u64);
+}
+
+pub(crate) fn set_xart_kind1_revision(rev: Option<u64>) {
+    // SAFETY: updates an atomic shadow word in `fv_shim.c` with no pointer arguments.
+    unsafe { sep_fv_set_xart_kind1_revision(rev.is_some(), rev.unwrap_or(0)) };
 }
 
 pub(crate) fn gl2_dak_gated() -> bool {

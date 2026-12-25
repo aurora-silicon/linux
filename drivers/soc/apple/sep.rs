@@ -1487,6 +1487,7 @@ impl SepData {
                 let (slots, records, revision, malformed, duplicates, repaired, writable) =
                     store.summary();
                 let base = store.base();
+                shim::set_xart_kind1_revision(store.kind1_revision());
                 dev_info_ratelimited!(
                     dev,
                     "xART: APFS-resolved .gl extent (base {:#x}); {} slots, {} live records, max revision {}, {} malformed, {} duplicate, {} repaired; writes {}\n",
@@ -2862,7 +2863,14 @@ impl SepData {
     fn with_store<R>(&self, f: impl FnOnce(&mut xart_store::Store) -> R) -> Option<R> {
         let mut guard = self.store.lock();
         let store: &mut Option<xart_store::Store> = &mut guard;
-        store.as_mut().map(f)
+        let out = store.as_mut().map(f);
+        shim::set_xart_kind1_revision(store.as_ref().and_then(|s| s.kind1_revision()));
+        out
+    }
+
+    /// Live `Key::root(1)` revision from the attached xART store.
+    pub(crate) fn xart_kind1_revision(&self) -> Option<u64> {
+        self.with_store(|store| store.kind1_revision()).flatten()
     }
 
     /// Whether the enclave's xART writes reach the store.
@@ -3866,6 +3874,7 @@ impl SepData {
                 if let Some(ro_store) = ro.as_mut() {
                     ro_store.replay_delivered_reads(&prior_reads);
                 }
+                shim::set_xart_kind1_revision(ro.as_ref().and_then(|s| s.kind1_revision()));
                 *store = ro;
                 // xars_attach() reads the store under its lock: release it first.
                 drop(store);
@@ -3878,6 +3887,7 @@ impl SepData {
         };
         let writable = new.writes_enabled();
         let guard = new.guard_state();
+        shim::set_xart_kind1_revision(new.kind1_revision());
         *store = Some(new);
         drop(store);
         *self.host_store.lock() = Some(host);

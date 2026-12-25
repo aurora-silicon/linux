@@ -16,6 +16,7 @@
 #define pr_fmt(fmt) "apple_gl2_ptmon: " fmt
 
 #include <clocksource/arm_arch_timer.h>
+#include <linux/apple-sep-fv.h>
 #include <linux/apple_gl2_dma.h>
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
@@ -2408,11 +2409,39 @@ static int ptmon_hib_alloc_save_bufs(void)
 	return 0;
 }
 
+static int ptmon_hib_check_sep_xart_floor(bool noblock)
+{
+	u64 floor = apple_gl2_ptmon_sep_rev_floor();
+	u64 live_rev = 0;
+	int rc;
+
+	rc = noblock ? apple_sep_fv_xart_kind1_revision_noblock(&live_rev) :
+		       apple_sep_fv_xart_kind1_revision(&live_rev);
+	if (rc) {
+		if (!floor)
+			return 0;
+		pr_err("hibernate: SEP xART kind-1 revision unavailable (%d) with active GL2 floor (%llu); refusing snapshot\n",
+		       rc, floor);
+		return rc;
+	}
+	if (live_rev != floor) {
+		pr_err("hibernate: SEP xART kind-1 revision (%llu) differs from GL2 floor (%llu); persist fTPM NV before hibernating\n",
+		       live_rev, floor);
+		return -ESTALE;
+	}
+	return 0;
+}
+
 static int ptmon_hib_pm_notify(struct notifier_block *nb, unsigned long action,
 			       void *unused)
 {
+	int rc;
+
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+		rc = ptmon_hib_check_sep_xart_floor(false);
+		if (rc)
+			return notifier_from_errno(rc);
 		if (ptmon_hib_alloc_save_bufs()) {
 			pr_err("hibernate: failed to pre-allocate monitor snapshot buffers\n");
 			return notifier_from_errno(-ENOMEM);
@@ -2465,7 +2494,12 @@ static int ptmon_hibernate_snapshot_begin(void)
 {
 	struct mm_struct *mm = current->active_mm;
 	struct apple_gl2_ret ret;
+	int rc;
 	u32 i;
+
+	rc = ptmon_hib_check_sep_xart_floor(true);
+	if (rc)
+		return rc;
 
 	if (!ptmon_hib_snap_count || !ptmon_hib_begin_req ||
 	    !ptmon_hib_hash_batch || !ptmon_hib_hdr_buf) {
