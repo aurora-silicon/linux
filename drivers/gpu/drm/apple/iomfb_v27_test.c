@@ -2742,7 +2742,10 @@ static void v27_fp16_retained_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 0U);
 	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.dirty);
 	KUNIT_ASSERT_FALSE(test, tx.backlight_reserved);
+	KUNIT_EXPECT_EQ(test, dcp->backlight.last_frame, 0);
 
+	/* A replay applies the level without suppressing the next fade step. */
+	tx.brightness_only = true;
 	req->swap.swap_enabled |= BIT(0);
 	req->surf_null[0] = 0;
 	req->surf[0].base = shown->request.surf[0].base;
@@ -2751,6 +2754,14 @@ static void v27_fp16_retained_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
 	KUNIT_EXPECT_TRUE(test, tx.backlight_reserved);
 	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, dcp->backlight.last_frame, 0);
+	KUNIT_ASSERT_TRUE(test, dcp_backlight_complete(dcp, tx.backlight.sequence, true));
+
+	/* An ordinary frame can carry the next level even if none is due yet. */
+	tx = (struct iomfb_transaction){};
+	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	KUNIT_EXPECT_EQ(test, update, 0);
+	KUNIT_EXPECT_GT(test, dcp->backlight.last_frame, 0);
 }
 
 static void v27_panel_edr_wind_down_test(struct kunit *test)

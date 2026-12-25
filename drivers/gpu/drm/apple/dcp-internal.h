@@ -2090,7 +2090,7 @@ struct apple_dcp {
 		void (*kick)(struct apple_dcp *dcp);
 		/* Steps a running fade when no frame does. */
 		struct delayed_work fade_work;
-		/* The last commit that was not for the level alone. */
+		/* Last compositor frame that could carry a backlight change. */
 		ktime_t last_frame;
 		struct work_struct notify_work;
 		struct delayed_work retry_work;
