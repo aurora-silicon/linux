@@ -1292,6 +1292,36 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 	}
 
 	/*
+	 * Verify halving straight away after the first retry covers a 512 -> 1
+	 * backoff within DART_CLEAR_MAX_EAGAIN_FLUSHES (16) flushes.
+	 */
+	{
+		unsigned int tlb0 = t->tlb_other;
+
+		mock.reported_tlbi_cap = 512;
+		mock.max_clear_chunk = 1;
+		mapped = 0;
+		KUNIT_ASSERT_EQ(test,
+				ops->map_pages(ops, 1024 * SZ_16K, 0x80000000,
+					       SZ_16K, 512,
+					       IOMMU_READ | IOMMU_WRITE,
+					       GFP_KERNEL, &mapped),
+				0);
+		KUNIT_EXPECT_EQ(test, mapped, (size_t)(512 * SZ_16K));
+		KUNIT_EXPECT_EQ(test,
+				ops->unmap_pages(ops, 1024 * SZ_16K, SZ_16K,
+						 512, NULL),
+				(size_t)(512 * SZ_16K));
+		KUNIT_EXPECT_EQ(test, t->tlb_other - tlb0, 10U);
+		KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 1024 * SZ_16K), 0ULL);
+		KUNIT_EXPECT_EQ(test,
+				ops->iova_to_phys(ops, (1024 + 511) * SZ_16K),
+				0ULL);
+		mock.max_clear_chunk = 0;
+		mock.reported_tlbi_cap = 0;
+	}
+
+	/*
 	 * Teardown with live leaves remaining must clear leaves and parent
 	 * branch entries before untyping every promoted table.
 	 */

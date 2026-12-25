@@ -333,7 +333,7 @@ static int gl2_dma_dart_write_range(phys_addr_t table_pa, u32 start_idx,
 	return (int)ret.rc;
 }
 
-static bool gl2_dma_dart_inv_unmediated(phys_addr_t pa_base, size_t size)
+static bool gl2_dma_inv_unmediated(u16 kind, phys_addr_t pa_base, size_t size)
 {
 	const struct gl2_pt_dma_inv_view *iv = apple_gl2_ptmon_dma_inv();
 	unsigned int cnt, i;
@@ -349,7 +349,7 @@ static bool gl2_dma_dart_inv_unmediated(phys_addr_t pa_base, size_t size)
 
 		if (!(st & GL2_DMA_INV_S_BOOT_INV))
 			continue;
-		if (READ_ONCE(e->kind) == GL2_DMA_INV_KIND_DART &&
+		if (READ_ONCE(e->kind) == kind &&
 		    READ_ONCE(e->pa_base) == (u64)pa_base &&
 		    (u64)READ_ONCE(e->size) == (u64)size)
 			return (st & (GL2_DMA_INV_S_UNMEDIATED |
@@ -357,6 +357,16 @@ static bool gl2_dma_dart_inv_unmediated(phys_addr_t pa_base, size_t size)
 			       !(st & GL2_DMA_INV_S_DEFER_USB);
 	}
 	return false;
+}
+
+static bool gl2_dma_dart_inv_unmediated(phys_addr_t pa_base, size_t size)
+{
+	return gl2_dma_inv_unmediated(GL2_DMA_INV_KIND_DART, pa_base, size);
+}
+
+static bool gl2_dma_sart_inv_unmediated(phys_addr_t pa_base, size_t size)
+{
+	return gl2_dma_inv_unmediated(GL2_DMA_INV_KIND_SART, pa_base, size);
 }
 
 static int gl2_dma_dart_register_mmio(phys_addr_t pa_base, size_t size,
@@ -412,6 +422,15 @@ static int gl2_dma_sart_register_mmio(phys_addr_t pa_base, size_t size,
 {
 	struct apple_gl2_ret ret;
 	int rc;
+
+	/*
+	 * Skip calling GL2_PT_OP_SART_REGISTER_MMIO when the monitor's sealed
+	 * RO_VIEW inventory already marks this exact SART window UNMEDIATED or
+	 * RO_ONLY (and not DEFER_USB): the monitor would unconditionally return
+	 * GL2_PT_ERR_OPNOTSUPP (-EOPNOTSUPP) and increment per-CPU last_err_seq.
+	 */
+	if (gl2_dma_sart_inv_unmediated(pa_base, size))
+		return -EOPNOTSUPP;
 
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SART_REGISTER_MMIO, (u64)pa_base,
 				   (u64)size, version_flag, 0, 0);

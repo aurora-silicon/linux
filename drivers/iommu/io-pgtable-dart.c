@@ -474,8 +474,9 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
  * deferred-TLBI quarantine table may be smaller than APPLE_GL2_DART_MAX_RANGE
  * (e.g. 64 vs 512) or filled by prior chunks / other DARTs, returning -EAGAIN
  * before mutating. Flush this domain's IOTLB on every -EAGAIN retry (up to a
- * bounded count), retrying the same chunk once before halving down to 1, so
- * large unmaps complete without leaking DMA-pinned pages.
+ * bounded count), retrying the initial chunk once after the first flush and
+ * then halving immediately down to 1 so 16 flushes cover 512 -> 1 as well as
+ * 64 -> 1 without leaking DMA-pinned pages.
  */
 #define DART_CLEAR_MAX_EAGAIN_FLUSHES	16
 
@@ -492,7 +493,7 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 	while (done < count) {
 		u32 chunk = min_t(u32, count - done, max_chunk);
 		unsigned int flushes = 0;
-		bool flushed_this_chunk = false;
+		bool retried_initial = false;
 		int rc;
 
 		for (;;) {
@@ -505,17 +506,15 @@ static int dart_clear_range_mediated(struct dart_io_pgtable *data,
 				break;
 			io_pgtable_tlb_flush_all(&data->iop);
 			flushes++;
-			if (!flushed_this_chunk) {
-				/* Retry same chunk once after flushing quarantine. */
-				flushed_this_chunk = true;
+			if (!retried_initial) {
+				/* Retry initial chunk once after flushing quarantine. */
+				retried_initial = true;
 				continue;
 			}
-			if (chunk > 1) {
+			if (chunk > 1)
 				chunk >>= 1;
-				flushed_this_chunk = false;
-			} else {
+			else
 				cpu_relax();
-			}
 		}
 		if (rc) {
 			if (cleared_out)
