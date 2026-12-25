@@ -33,7 +33,7 @@
 	status = "disabled";
 };
 
-&{/soc@200000000} {
+&die0 {
 	/* acio-phy-cpu0 reg[0]: the PHY firmware's mailbox (it runs, pre-loaded by iBoot) */
 	atc0_phy_mbox: mailbox@2a3148000 {
 		status = "disabled";
@@ -204,7 +204,7 @@
 	};
 };
 
-&{/soc@200000000} {
+&die0 {
 	/* /arm-io/acio-cpu0 reg[0]: the router CPU's mailbox, inside its wrapper */
 	acio0_mbox: mailbox@2a1108000 {
 		status = "disabled";
