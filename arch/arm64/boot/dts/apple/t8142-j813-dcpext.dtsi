@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * External displays of the T8142 MacBook Airs (J813, J815): DisplayPort alt
- * mode on the two USB-C ports.
+ * mode and USB4 DP tunnels on the two USB-C ports.
  *
  * iBoot preloads both external display processors with the internal DCP's
  * image and leaves them running idle. The boot loader checks each one and
@@ -9,9 +9,10 @@
  * the processor, its mailbox, its DARTs and its Type-C route together. Until
  * then everything here stays disabled and the ports are plain USB.
  *
- * dcpext0 serves the front port (ATC0), dcpext1 the rear port (ATC1): one
- * processor per port, so two displays need no arbitration. Crossbar source
- * numbers are twice the ADT dp-switch-ufp-endpoint (dcpext0 1, dcpext1 2).
+ * Direct DP keeps dcpext0 on the front port and dcpext1 on the rear.
+ * Each can also drive the other port's DP INs for two independent USB4
+ * tunnels on the same cable. Crossbar sources are twice the ADT
+ * dp-switch-ufp-endpoint (dcpext0 1, dcpext1 2).
  * Addresses and interrupts are from the J815AP ADT (the J813AP 27.0 ADT is
  * identical in every node used here); the bandwidth scratch
  * slots are the /arm-io/pmgr bwr-agent indexes of DISP_EXT0 (3) and DISP_EXT1
@@ -77,12 +78,16 @@
 		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,dcp-index = <1>;
 		apple,connector-type = "USB-C";
-		apple,typec-dptx-phys = <0>;
-		apple,typec-mux-indices = <2>;
-		phys = <&atcphy0 PHY_TYPE_DP>;
-		phy-names = "typec0";
-		mux-controls = <&dpxbar0 0>;
-		mux-control-names = "typec0";
+		apple,typec-dptx-phys = <0 1>;
+		apple,typec-mux-indices = <2 2>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1";
+		mux-controls = <&dpxbar0 0>, <&dpxbar1 0>,
+			       <&dpxbar0 1>, <&dpxbar0 2>,
+			       <&dpxbar1 1>, <&dpxbar1 2>;
+		mux-control-names = "typec0", "typec1",
+				    "typec0-dpin0", "typec0-dpin1",
+				    "typec1-dpin0", "typec1-dpin1";
 		/* Enabled by the boot loader once it has checked the session. */
 		status = "disabled";
 
@@ -102,6 +107,18 @@
 				port {
 					dcpext0_typec0: endpoint {
 						remote-endpoint = <&typec0_display>;
+					};
+				};
+			};
+
+			route@1 {
+				reg = <1>;
+				apple,tunnel-only;
+				status = "disabled";
+
+				port {
+					dcpext0_typec1: endpoint {
+						remote-endpoint = <&typec1_tunnel>;
 					};
 				};
 			};
@@ -145,12 +162,16 @@
 		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,dcp-index = <2>;
 		apple,connector-type = "USB-C";
-		apple,typec-dptx-phys = <1>;
-		apple,typec-mux-indices = <4>;
-		phys = <&atcphy1 PHY_TYPE_DP>;
-		phy-names = "typec0";
-		mux-controls = <&dpxbar1 0>;
-		mux-control-names = "typec0";
+		apple,typec-dptx-phys = <1 0>;
+		apple,typec-mux-indices = <4 4>;
+		phys = <&atcphy1 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1";
+		mux-controls = <&dpxbar1 0>, <&dpxbar0 0>,
+			       <&dpxbar1 1>, <&dpxbar1 2>,
+			       <&dpxbar0 1>, <&dpxbar0 2>;
+		mux-control-names = "typec0", "typec1",
+				    "typec0-dpin0", "typec0-dpin1",
+				    "typec1-dpin0", "typec1-dpin1";
 		/* Enabled by the boot loader once it has checked the session. */
 		status = "disabled";
 
@@ -170,6 +191,18 @@
 				port {
 					dcpext1_typec1: endpoint {
 						remote-endpoint = <&typec1_display>;
+					};
+				};
+			};
+
+			route@1 {
+				reg = <1>;
+				apple,tunnel-only;
+				status = "disabled";
+
+				port {
+					dcpext1_typec0: endpoint {
+						remote-endpoint = <&typec0_tunnel>;
 					};
 				};
 			};
@@ -220,9 +253,17 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec0_display: endpoint {
+			typec0_display: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_tunnel: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec0>;
 			};
 		};
 	};
@@ -232,9 +273,17 @@
 	ports {
 		port@3 {
 			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			typec1_display: endpoint {
+			typec1_display: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&dcpext1_typec1>;
+			};
+
+			typec1_tunnel: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext0_typec1>;
 			};
 		};
 	};

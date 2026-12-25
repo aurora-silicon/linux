@@ -2648,21 +2648,9 @@ T8122_SLEEP_FIXTURE = r'''
 #include <string.h>
 struct apple_dpin_policy { int unused; };
 static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2,
-    apple_dpin_m3 __attribute__((unused));
-struct apple_cio_hw {
-    bool sleep_removes_domains;
-    bool restart_on_wake;
-    bool phy_shared_with_dwc3;
-    bool strict_power_cycle;
-    bool mxwrap;
-    bool lstx_explicit;
-    bool strict_fw_ready;
-    bool psd_power_cycle;
-    bool stop_at_reboot;
-    bool sleep_router_on_stop;
-    bool sleep_displays_first;
-    const struct apple_dpin_policy *dp;
-};
+    apple_dpin_m3 __attribute__((unused)), apple_dpin_m4 __attribute__((unused)),
+    apple_dpin_disabled __attribute__((unused));
+/* PRODUCTION_HW_TYPE */
 struct notifier_block { int (*notifier_call)(void); int priority; };
 struct apple_cio { const struct apple_cio_hw *hw; struct notifier_block pm_notifier; };
 struct dwc3_apple { struct notifier_block pm_nb; };
@@ -2808,8 +2796,10 @@ def test_shared_phy_cio_sleep(out, acio, soc):
                    if c in (compat, 'apple,t6020-usb4-acio', 'apple,t8103-usb4-acio')]
     assert len(match_lines) == 3, match_lines
     code = T8122_SLEEP_FIXTURE.replace('t8122', soc).replace('T8122', soc.upper())
-    # T8122 routers take the M3 DP IN policy (same ATC generation as T6030); T8112 keeps M1.
-    code = code.replace('SOC_DP', {'t8122': 'm3', 't8112': 'm1'}[soc])
+    dp = {'t8112': 'm1', 't8122': 'm3', 't8142': 'm4'}[soc]
+    code = code.replace('SOC_DP', dp)
+    hw_type = re.search(r'^struct apple_cio_hw \{.*?\n\};', acio, re.M | re.S)
+    code = code.replace('/* PRODUCTION_HW_TYPE */', hw_type.group())
     code = code.replace('/* PRODUCTION_HW */', '\n'.join(hw_defs))
     code = code.replace('/* MATCH_ENTRIES */', '\n'.join(match_lines))
     code = code.replace('/* PRODUCTION_FN */',
@@ -2822,24 +2812,20 @@ def test_shared_phy_cio_sleep(out, acio, soc):
         'ret = register_pm_notifier(&appledwc->pm_nb);'))
     muts = {
         f'{soc}-drop-match': (f'    {{ "{compat}", &{hw_sym} }},', ''),
-        f'{soc}-drop-sleep-removes-domains': (
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n',
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'),
         't6020-drop-sleep-removes-domains': (
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'
             '\t.sleep_removes_domains = true,\n',
             'static const struct apple_cio_hw apple_cio_t6020_hw = {\n'),
         't6020-drop-displays-first': ('\t.sleep_displays_first = true,\n', ''),
-        f'{soc}-drop-phy-shared': (
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n'
-            '\t.restart_on_wake = true,\n'
-            '\t.phy_shared_with_dwc3 = true,\n',
-            f'static const struct apple_cio_hw {hw_sym} = {{\n'
-            '\t.sleep_removes_domains = true,\n'
-            '\t.restart_on_wake = true,\n'),
     }
+    # T8142 has the sleep fields after the router startup controls.
+    router = hw_defs[1]
+    for name, old, new in (
+            ('drop-sleep-removes-domains', '.sleep_removes_domains = true,', ''),
+            ('drop-phy-shared', '.phy_shared_with_dwc3 = true,', ''),
+            ('disable-dpin', f'.dp = &apple_dpin_{dp},', '.dp = &apple_dpin_disabled,')):
+        assert router.count(old) == 1, name
+        muts[f'{soc}-{name}'] = (router, router.replace(old, new))
     if soc == 't8122':
         muts['t8103-drop-sleep-removes-domains'] = (
             'static const struct apple_cio_hw apple_cio_t8103_hw = {\n'
@@ -4374,6 +4360,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_pm_order(out, acio)
         test_shared_phy_cio_sleep(out, acio, 't8122')
         test_shared_phy_cio_sleep(out, acio, 't8112')
+        test_shared_phy_cio_sleep(out, acio, 't8142')
         test_cio_stop(out, acio)
         test_cio_tbt_switch_recheck(out, acio)
         test_cio_link_retry(out, acio)
