@@ -10761,6 +10761,25 @@ mod tests {
         eqs!(cl4.segment_control => 0x0028_0540, cl4.segment_index => 4, cl4.pb_pages => 0x5c);
         assert!(cl4.meta_bytes <= cmd::CLASSIC_CT_META_4C_BYTES as u64);
 
+        /* Grown Classic G15 PB heaps (128 MiB / 256 MiB) must stay within 2C and 4C meta caps. */
+        for blocks in [vm::PB_HEAP_TIER1_BLOCKS, vm::PB_HEAP_MAX_BLOCKS] {
+            let pb_bytes = u64::from(blocks) * vm::PB_HEAP_BLOCK_BYTES as u64;
+            let cl2_grown = ok!(cmd::ClassicClusterLayout::new_for(
+                &geo, 0x70_8000_0000, 0x70_2006_0000, 2, pb_bytes,
+            )
+            .ok_or(EINVAL));
+            eqs!(cl2_grown.pb_pages => 0x3c, cl2_grown.m1 - cl2_grown.m4 => 0x1c00);
+            assert!(cl2_grown.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
+            assert!(cl2_grown.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
+
+            let cl4_grown = ok!(cmd::ClassicClusterLayout::new_for(
+                &geo, 0x70_8000_0000, 0x70_2006_0000, 4, pb_bytes,
+            )
+            .ok_or(EINVAL));
+            eqs!(cl4_grown.pb_pages => 0x5c);
+            assert!(cl4_grown.meta_bytes <= cmd::CLASSIC_CT_META_4C_BYTES as u64);
+        }
+
         let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
         let none = rt::StageRay::default();
@@ -18032,6 +18051,45 @@ mod tests {
             rd32(&pp, 1024 * 4 * 4) => (base + 1024 * 4) as u32,
             rd32(&pp, 8191 * 4) => (base + 8191) as u32
         );
+
+        /* Verify PB manager encoding across all tiers for both G15 (s=0) and G16G (s=4). */
+        let mut mgr = [0u8; 0xc0];
+        for (is_g15s, s) in [(true, 0usize), (false, 4usize)] {
+            for &blocks in &PB_HEAP_TIER_BLOCKS {
+                let pages = blocks * 4;
+                cmd::encode_classic_pb_manager(
+                    &mut mgr,
+                    is_g15s,
+                    0x21,
+                    0x10_1100_0000,
+                    0x70_1204_0000,
+                    0x10_1200_0000,
+                    0x10_1300_0000,
+                    0x10_1400_0000,
+                    blocks,
+                );
+                if is_g15s {
+                    eqs!(rd32(&mgr, 0x08) => 0x21);
+                } else {
+                    eqs!(rd32(&mgr, 0x0c) => 0x21, rd32(&mgr, 0x10) => 0x21);
+                }
+                eqs!(
+                    rd64(&mgr, 0x1c + s) => 0x10_1100_0000,
+                    rd64(&mgr, 0x24 + s) => 0x70_1204_0000,
+                    rd32(&mgr, 0x2c + s) => 0x8000,
+                    rd32(&mgr, 0x30 + s) => pages,
+                    rd32(&mgr, 0x34 + s) => 4096,
+                    rd32(&mgr, 0x38 + s) => blocks,
+                    rd64(&mgr, 0x40 + s) => 0x10_1200_0000,
+                    rd64(&mgr, 0x48 + s) => 0x10_1300_0000,
+                    rd32(&mgr, 0x50 + s) => pages - 1,
+                    rd32(&mgr, 0x54 + s) => 0x20000,
+                    rd64(&mgr, 0x60 + s) => 0x10_1400_0000,
+                    rd32(&mgr, 0x78 + s) => pages,
+                    rd32(&mgr, 0x7c + s) => pages
+                );
+            }
+        }
     }
 
     #[test]

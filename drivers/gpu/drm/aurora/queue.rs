@@ -9886,7 +9886,7 @@ impl Queue {
         {
             cmd::ClassicClusterLayout::new_for(
                 &geo, acq.ct_gva, acq.ct_meta_gva, self.num_clusters,
-                crate::vm::PB_HEAP_BYTES as u64,
+                u64::from(acq.pb_init_blocks) * crate::vm::PB_HEAP_BLOCK_BYTES as u64,
             )
             .filter(|c| c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes)
         } else {
