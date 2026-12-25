@@ -4002,6 +4002,7 @@ const fn rtkit_ops(flags: u32) -> bindings::apple_rtkit_ops {
     bindings::apple_rtkit_ops {
         flags,
         syslog_is_debug: None,
+        syslog_rx: None,
         crashed: Some(rtkit_crashed_cb),
         recv_message: Some(rtkit_recv_cb),
         recv_message_timed: None,
