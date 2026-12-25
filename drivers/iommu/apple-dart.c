@@ -11592,7 +11592,7 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 EXPORT_SYMBOL_GPL(apple_dart_display_keep);
 
 static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams, bool on,
-					    bool flush)
+					    bool flush, bool powered_stop)
 {
 	struct apple_dart_stream_map map = { .dart = dart };
 	unsigned long bits = streams;
@@ -11650,7 +11650,7 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 		return 0;
 	}
 
-	if (READ_ONCE(dart->host_off))
+	if (!powered_stop && READ_ONCE(dart->host_off))
 		return 0;
 	if (!READ_ONCE(dart->display_dark)) {
 		apple_dart_save_state(dart);
@@ -11672,10 +11672,29 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 		}
 		dart->sleep_flushed = true;
 	}
+	if (powered_stop && (readl(dart->regs + DART_T8110_ENABLE_STREAMS) & streams))
+		return -EBUSY;
 	WRITE_ONCE(dart->host_off, true);
 
 	return 0;
 }
+
+/*
+ * A failed wake may leave host_off set from before sleep even though
+ * firmware brought streams back. Only the owner with power restored
+ * and the coprocessor stopped may force another disable and flush.
+ */
+int apple_dart_display_stop_powered(struct device *dev, u32 streams)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart)
+		return -ENODEV;
+	if (dart->hw->type != DART_T8110)
+		return -EINVAL;
+	return apple_dart_t8112_display_streams(dart, streams, false, true, true);
+}
+EXPORT_SYMBOL_GPL(apple_dart_display_stop_powered);
 
 int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on, bool flush)
 {
@@ -11683,7 +11702,7 @@ int apple_dart_display_streams_saved(struct device *dev, u32 streams, bool on, b
 
 	if (!dart)
 		return -ENODEV;
-	return apple_dart_t8112_display_streams(dart, streams, on, flush);
+	return apple_dart_t8112_display_streams(dart, streams, on, flush, false);
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_streams_saved);
 
@@ -11698,7 +11717,7 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 	if (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
 	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
-		return apple_dart_t8112_display_streams(dart, streams, on, flush);
+		return apple_dart_t8112_display_streams(dart, streams, on, flush, false);
 	/* Gen3 display DARTs are SPTM-locked; mark dark without touching T8110 regs. */
 	if (dart->hw->gen3)
 		return on ? apple_dart_display_dark_exit(dart) :
