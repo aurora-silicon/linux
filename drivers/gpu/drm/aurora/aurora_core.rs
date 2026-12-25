@@ -20464,17 +20464,91 @@ mod tests {
             heavy_plan.ideal_bytes <= (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64),
         );
 
-        /* Envelope outside single-sample, single-layer 32x32 is refused EOPNOTSUPP. */
-        let msaa_pkt = uapi::drm_aurora_pkt_render { samples: 4, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12).err() => Some(EOPNOTSUPP));
-        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 2, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12).err() => Some(EOPNOTSUPP));
-        let utile16_pkt = uapi::drm_aurora_pkt_render { utile_width_px: 16, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &utile16_pkt, 12).err() => Some(EOPNOTSUPP));
+        /* Multi-MRT single-sample tiles up to 128 KiB and multi-layer renders. */
+        let owned_bytes =
+            (hal400::DEFAULT_RENDER_BLOCKS as u64) * (hal400::UMA_BLOCK_BYTES as u64);
+        for ssz in [16u16, 32, 64, 128] {
+            let mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: ssz, ..rpkt };
+            let mrt_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &mrt_pkt, 12));
+            checks!(
+                mrt_plan.stages[0].resource_flags != 0,
+                mrt_plan.stages[1].resource_flags != 0,
+                mrt_plan.ideal_bytes <= owned_bytes,
+            );
+        }
+        let max_mrt_pkt = uapi::drm_aurora_pkt_render { sample_size_bytes: 128, ..rpkt };
+        let heavy_mrt = uapi::drm_aurora_g18_render_resources {
+            fragment_registers_16: 128,
+            fragment_scratch_bytes: 4096,
+            ..base_res
+        };
+        let heavy_mrt_plan = ok!(hal400::plan_render_scratch_uapi(&heavy_mrt, &max_mrt_pkt, 12));
+        checks!(
+            heavy_mrt_plan.stages[1].resource_flags != 0,
+            heavy_mrt_plan.ideal_bytes <= owned_bytes,
+        );
+
+        /* Layered renders (layers >= 1) and 2x/4x MSAA with 32x16 / 16x16 utiles. */
+        let layered_pkt = uapi::drm_aurora_pkt_render { layers: 4, ..rpkt };
+        let layered_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &layered_pkt, 12));
+        eqs!(layered_plan => plan);
+
+        let msaa_min_first = hal400::MSAA4_FRAGMENT_RESOURCE_WORD & 0xffff;
+        let msaa_min_hdr = hal400::MSAA4_FRAGMENT_RESOURCE_WORD >> 16;
+        for (samples, uw, uh, ssz) in [
+            (2u16, 32u8, 32u8, 8u16),
+            (2, 32, 32, 48),
+            (2, 32, 16, 16),
+            (4, 32, 16, 8),
+            (4, 32, 16, 16),
+            (4, 32, 16, 48),
+            (4, 16, 16, 8),
+            (4, 16, 16, 48),
+        ] {
+            let msaa_pkt = uapi::drm_aurora_pkt_render {
+                samples,
+                utile_width_px: uw,
+                utile_height_px: uh,
+                sample_size_bytes: ssz,
+                ..rpkt
+            };
+            let msaa_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &msaa_pkt, 12));
+            let fs_rw = msaa_plan.stages[1].resource_flags;
+            checks!(
+                msaa_plan.stages[0].resource_flags != 0,
+                (fs_rw & 0xffff) >= msaa_min_first,
+                (fs_rw >> 16) >= msaa_min_hdr,
+                msaa_plan.ideal_bytes <= owned_bytes,
+            );
+        }
+
+        /* Negative envelope boundary checks are refused EINVAL. */
+        for bad_pkt in [
+            uapi::drm_aurora_pkt_render { samples: 0, ..rpkt },
+            uapi::drm_aurora_pkt_render { samples: 3, ..rpkt },
+            uapi::drm_aurora_pkt_render { samples: 8, ..rpkt },
+            uapi::drm_aurora_pkt_render { layers: 0, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 16, utile_height_px: 32, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 8, utile_height_px: 8, ..rpkt },
+            uapi::drm_aurora_pkt_render { utile_width_px: 64, utile_height_px: 32, ..rpkt },
+            uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt },
+            /* 1x > 128 KiB (32 * 32 * 1 * 136 = 139264). */
+            uapi::drm_aurora_pkt_render { sample_size_bytes: 136, ..rpkt },
+            /* 4x MSAA > 96 KiB (32 * 16 * 4 * 52 = 106496). */
+            uapi::drm_aurora_pkt_render {
+                samples: 4,
+                utile_width_px: 32,
+                utile_height_px: 16,
+                sample_size_bytes: 52,
+                ..rpkt
+            },
+            /* 2x MSAA > 96 KiB (32 * 32 * 2 * 52 = 106496). */
+            uapi::drm_aurora_pkt_render { samples: 2, sample_size_bytes: 52, ..rpkt },
+        ] {
+            eqs!(hal400::plan_render_scratch_uapi(&base_res, &bad_pkt, 12).err() => Some(EINVAL));
+        }
 
         /* Malformed metadata or zero scratch on both stages is refused EINVAL. */
-        let zero_tile = uapi::drm_aurora_pkt_render { sample_size_bytes: 0, ..rpkt };
-        eqs!(hal400::plan_render_scratch_uapi(&base_res, &zero_tile, 12).err() => Some(EINVAL));
         for bad in [
             uapi::drm_aurora_g18_render_resources { version: 2, ..base_res },
             uapi::drm_aurora_g18_render_resources { flags: 1, ..base_res },
@@ -20486,6 +20560,11 @@ mod tests {
         ] {
             eqs!(hal400::plan_render_scratch_uapi(&bad, &rpkt, 12).err() => Some(EINVAL));
         }
+
+        eqs!(
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE)
+                => 1u64 << 31
+        );
 
         /* Packet decode: accepted on HAL400 render, refused EOPNOTSUPP on M5. */
         let g18_spec = ok!(chip::lookup_by_id(0x8152));
@@ -20538,6 +20617,29 @@ mod tests {
         checks!(
             ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == plan.stages[0].resource_flags),
             fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == plan.stages[1].resource_flags),
+        );
+
+        /* MSAA4 + g18_has_resources programs 0xa5f1 from planned stage word (with MSAA floor). */
+        let msaa4_pkt = uapi::drm_aurora_pkt_render {
+            samples: 4,
+            utile_width_px: 32,
+            utile_height_px: 16,
+            sample_size_bytes: 48,
+            ..rpkt
+        };
+        let msaa4_plan = ok!(hal400::plan_render_scratch_uapi(&base_res, &msaa4_pkt, 12));
+        let margs = cmd::SksmRenderArgs {
+            num_clusters: 2,
+            j813: true,
+            stages: msaa4_plan.stages,
+            g18_has_resources: true,
+            ..render_args(&msaa4_pkt)
+        };
+        let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &margs, true);
+        let mfs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            mfs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_plan.stages[1].resource_flags),
+            mfs_regs.iter().any(|&(r, v)| r == 0x10051 && v == 0x8_0000),
         );
     }
 
